@@ -79,3 +79,6 @@ $RECYCLE.BIN/
 *.user
 *.userosscache
 *.sln.docstates
+
+# --- Rust Overlay Build Artifacts ---
+vrfusion_overlay/target/

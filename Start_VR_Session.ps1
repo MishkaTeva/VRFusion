@@ -115,6 +115,28 @@ if (!$vrProc) {
     Start-Sleep -Seconds 6
 }
 
+# Launch Rust VR Safety & Proximity Radar Overlay (vrfusion_overlay.exe)
+$overlayExe = Join-Path $PSScriptRoot 'vrfusion_overlay\target\release\vrfusion_overlay.exe'
+if ((Test-Path $overlayExe) -and !(Get-Process -Name 'vrfusion_overlay' -ErrorAction SilentlyContinue)) {
+    Write-Host '[+] Zapusk Rust VR Overlay (radar prepyatstviy i pol v VR)...' -ForegroundColor Cyan
+    Start-Process -FilePath $overlayExe -WorkingDirectory $PSScriptRoot -WindowStyle Hidden
+}
+
+# Auto-launch VRFusion Control Center UI if not already open
+$uiRunning = Get-CimInstance Win32_Process -Filter "Name like 'python%.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -match 'VRFusion_Control_Center\.py' }
+if (!$uiRunning) {
+    $ccPy = Join-Path $PSScriptRoot 'VRFusion_Control_Center.py'
+    if (Test-Path $ccPy) {
+        Write-Host '[+] Zapusk UI menyu upravleniya (VRFusion Control Center)...' -ForegroundColor Cyan
+        $pyw = Get-Command pythonw -ErrorAction SilentlyContinue
+        if ($pyw) {
+            Start-Process -FilePath $pyw.Source -ArgumentList "`"$ccPy`"" -WorkingDirectory $PSScriptRoot
+        } else {
+            Start-Process -FilePath 'python' -ArgumentList "`"$ccPy`"" -WorkingDirectory $PSScriptRoot -WindowStyle Minimized
+        }
+    }
+}
+
 # 5. Connect to SteamVR Stereo Named Pipe (\\.\pipe\vrfusion_stream)
 Write-Host '[5/5] Podklyuchenie k pryamomu stereo-kanalu SteamVR (Named Pipe)...' -ForegroundColor Yellow
 $pipePath = '\\.\pipe\vrfusion_stream'

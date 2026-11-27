@@ -1,4 +1,4 @@
-﻿#!/usr/bin/env python3
+#!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
 VRFusion Control Center
@@ -386,6 +386,26 @@ class VRFusionControlCenter:
                                          relief="flat", padx=6, pady=3, cursor="hand2", command=self.action_toggle_cam_preview)
         self.btn_cam_preview.pack(side=tk.RIGHT, fill=tk.X, expand=True, padx=(2, 0))
 
+        # Rust VR Overlay (Proximity Radar & Floor Grid)
+        k_vr_row = tk.Frame(kinect_card, bg="#121318")
+        k_vr_row.pack(fill=tk.X, pady=(4, 2))
+        self.radar_mode = 1
+        self.floor_mode = 1
+        self.obs_dist = 99.0
+        self.btn_vr_radar = tk.Button(k_vr_row, text="🛡️ РАДАР В VR: АВТО", font=("Segoe UI", 8, "bold"),
+                                      bg="#0f766e", fg="#ffffff", relief="flat", padx=6, pady=3, cursor="hand2",
+                                      command=self.action_toggle_vr_radar)
+        self.btn_vr_radar.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 2))
+
+        self.btn_vr_floor = tk.Button(k_vr_row, text="🌐 ПОЛ В VR: АВТО", font=("Segoe UI", 8, "bold"),
+                                      bg="#0f766e", fg="#ffffff", relief="flat", padx=6, pady=3, cursor="hand2",
+                                      command=self.action_toggle_vr_floor)
+        self.btn_vr_floor.pack(side=tk.RIGHT, fill=tk.X, expand=True, padx=(2, 0))
+
+        self.lbl_obs_dist = tk.Label(kinect_card, text="Ближайший объект: чисто", font=("Segoe UI", 8, "bold"),
+                                     bg="#121318", fg="#94a3b8", anchor="w")
+        self.lbl_obs_dist.pack(fill=tk.X, pady=(2, 0))
+
         # 4. Bottom Activity Log
         log_frame = tk.Frame(self.root, bg="#1a1d26", padx=12, pady=6)
         log_frame.pack(fill=tk.X, padx=16, pady=(10, 16))
@@ -702,6 +722,31 @@ class VRFusionControlCenter:
             except Exception as e:
                 self.log(f"Ошибка запуска предпросмотра камеры: {e}")
 
+    def send_overlay_command(self, cmd):
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s.settimeout(0.1)
+            s.sendto(cmd.encode("utf-8"), ("127.0.0.1", 9557))
+            s.close()
+        except Exception:
+            pass
+
+    def action_toggle_vr_radar(self):
+        self.radar_mode = (getattr(self, "radar_mode", 1) + 1) % 3
+        self.send_overlay_command(f"RADAR_MODE={self.radar_mode}")
+        labels = ["🛡️ РАДАР В VR: ВЫКЛ", "🛡️ РАДАР В VR: АВТО", "🛡️ РАДАР В VR: ВСЕГДА"]
+        colors = ["#334155", "#0f766e", "#2563eb"]
+        self.btn_vr_radar.config(text=labels[self.radar_mode], bg=colors[self.radar_mode])
+        self.log(f"Режим радара в VR: {labels[self.radar_mode]}")
+
+    def action_toggle_vr_floor(self):
+        self.floor_mode = (getattr(self, "floor_mode", 1) + 1) % 3
+        self.send_overlay_command(f"FLOOR_MODE={self.floor_mode}")
+        labels = ["🌐 ПОЛ В VR: ВЫКЛ", "🌐 ПОЛ В VR: АВТО", "🌐 ПОЛ В VR: ВСЕГДА"]
+        colors = ["#334155", "#0f766e", "#2563eb"]
+        self.btn_vr_floor.config(text=labels[self.floor_mode], bg=colors[self.floor_mode])
+        self.log(f"Режим сетки пола в VR: {labels[self.floor_mode]}")
+
     # ════════════════════════════════════════════════════════════════
     # Communication Layer (ADB + Direct Sockets)
     # ════════════════════════════════════════════════════════════════
@@ -982,6 +1027,8 @@ class VRFusionControlCenter:
                             self.phone_ip = v
                     elif k == "IMU_ALIVE":
                         self.imu_alive = (v == "1")
+                    elif k == "OBS":
+                        self.obs_dist = float(v)
 
         except Exception:
             pass
@@ -1033,6 +1080,15 @@ class VRFusionControlCenter:
         cam_names = ["ВЫКЛ", "RGB ЦВЕТ", "3D ГЛУБИНА", "IR ИК НОЧЬ", "PIP ОКНО"]
         if hasattr(self, 'btn_cam_mode') and self.cam_mode < len(cam_names):
             self.btn_cam_mode.config(text=f"📷 КАМЕРА: {cam_names[self.cam_mode]}")
+
+        if hasattr(self, 'lbl_obs_dist'):
+            d = getattr(self, 'obs_dist', 99.0)
+            if d < 0.85:
+                self.lbl_obs_dist.config(text=f"⚠ ПРЕПЯТСТВИЕ РЯДОМ: {d:.2f} м", fg="#f87171")
+            elif d < 5.0:
+                self.lbl_obs_dist.config(text=f"Ближайший объект: {d:.2f} м", fg="#34d399")
+            else:
+                self.lbl_obs_dist.config(text="Ближайший объект: чисто", fg="#94a3b8")
 
         if self.cam_preview_proc and self.cam_preview_proc.poll() is not None:
             self.cam_preview_proc = None

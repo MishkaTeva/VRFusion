@@ -1,0 +1,618 @@
+use std::ffi::{c_void, CString};
+use std::net::UdpSocket;
+use std::thread;
+use std::time::{Duration, Instant};
+
+// ─────────────────────────────────────────────────────────────────────
+//  Windows Dynamic Loading FFI (kernel32.dll) -> openvr_api.dll
+// ─────────────────────────────────────────────────────────────────────
+#[link(name = "kernel32")]
+extern "system" {
+    fn LoadLibraryA(lpLibFileName: *const u8) -> *mut c_void;
+    fn GetProcAddress(hModule: *mut c_void, lpProcName: *const u8) -> *mut c_void;
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct HmdMatrix34 {
+    m: [[f32; 4]; 3],
+}
+
+type FnVRInitInternal = unsafe extern "C" fn(*mut i32, i32) -> usize;
+type FnVRShutdownInternal = unsafe extern "C" fn();
+type FnVRGetGenericInterface = unsafe extern "C" fn(*const u8, *mut i32) -> *const *mut c_void;
+
+// Exact FnTable:IVROverlay_028 slots (verified from openvr_capi.h)
+type FnCreateOverlay = unsafe extern "C" fn(*const u8, *const u8, *mut u64) -> i32;
+type FnDestroyOverlay = unsafe extern "C" fn(u64) -> i32;
+type FnSetOverlayAlpha = unsafe extern "C" fn(u64, f32) -> i32;
+type FnSetOverlayWidthInMeters = unsafe extern "C" fn(u64, f32) -> i32;
+type FnSetOverlayTransformAbsolute = unsafe extern "C" fn(u64, i32, *const HmdMatrix34) -> i32;
+type FnSetOverlayTransformTrackedDeviceRelative = unsafe extern "C" fn(u64, u32, *const HmdMatrix34) -> i32;
+type FnShowOverlay = unsafe extern "C" fn(u64) -> i32;
+type FnHideOverlay = unsafe extern "C" fn(u64) -> i32;
+type FnSetOverlayRaw = unsafe extern "C" fn(u64, *const c_void, u32, u32, u32) -> i32;
+
+struct VrOverlayApi {
+    vtable: *const *mut c_void,
+    shutdown: FnVRShutdownInternal,
+}
+
+impl VrOverlayApi {
+    unsafe fn slot<T>(&self, idx: usize) -> T {
+        let ptr = *self.vtable.add(idx);
+        std::mem::transmute_copy(&ptr)
+    }
+
+    fn init() -> Option<Self> {
+        unsafe {
+            let paths = [
+                b"openvr_api.dll\0".as_slice(),
+                b"C:\\Program Files (x86)\\Steam\\steamapps\\common\\SteamVR\\bin\\win64\\openvr_api.dll\0".as_slice(),
+                b"C:\\Program Files (x86)\\Steam\\steamapps\\common\\SteamVR\\bin\\vrwebhelper\\win64\\openvr_api.dll\0".as_slice(),
+            ];
+            let mut hmod: *mut c_void = std::ptr::null_mut();
+            for p in &paths {
+                hmod = LoadLibraryA(p.as_ptr());
+                if !hmod.is_null() {
+                    break;
+                }
+            }
+            if hmod.is_null() {
+                return None;
+            }
+
+            let p_init = GetProcAddress(hmod, b"VR_InitInternal\0".as_ptr());
+            let p_shut = GetProcAddress(hmod, b"VR_ShutdownInternal\0".as_ptr());
+            let p_get = GetProcAddress(hmod, b"VR_GetGenericInterface\0".as_ptr());
+            if p_init.is_null() || p_shut.is_null() || p_get.is_null() {
+                return None;
+            }
+
+            let vr_init: FnVRInitInternal = std::mem::transmute(p_init);
+            let vr_shut: FnVRShutdownInternal = std::mem::transmute(p_shut);
+            let vr_get: FnVRGetGenericInterface = std::mem::transmute(p_get);
+
+            let mut err = 0i32;
+            // VRApplication_Overlay = 2
+            let _token = vr_init(&mut err, 2);
+            if err != 0 {
+                return None;
+            }
+
+            let iface = vr_get(b"FnTable:IVROverlay_028\0".as_ptr(), &mut err);
+            if iface.is_null() || err != 0 {
+                vr_shut();
+                return None;
+            }
+
+            Some(Self {
+                vtable: iface,
+                shutdown: vr_shut,
+            })
+        }
+    }
+
+    fn create_overlay(&self, key: &str, name: &str) -> Option<u64> {
+        let c_key = CString::new(key).ok()?;
+        let c_name = CString::new(name).ok()?;
+        let mut handle = 0u64;
+        unsafe {
+            let f: FnCreateOverlay = self.slot(1);
+            if f(c_key.as_ptr() as *const u8, c_name.as_ptr() as *const u8, &mut handle) == 0 {
+                Some(handle)
+            } else {
+                None
+            }
+        }
+    }
+
+    fn destroy_overlay(&self, handle: u64) {
+        unsafe {
+            let f: FnDestroyOverlay = self.slot(3);
+            f(handle);
+        }
+    }
+
+    fn set_alpha(&self, handle: u64, alpha: f32) {
+        unsafe {
+            let f: FnSetOverlayAlpha = self.slot(16);
+            f(handle, alpha);
+        }
+    }
+
+    fn set_width(&self, handle: u64, width_m: f32) {
+        unsafe {
+            let f: FnSetOverlayWidthInMeters = self.slot(22);
+            f(handle, width_m);
+        }
+    }
+
+    fn set_transform_absolute(&self, handle: u64, origin: i32, mat: &HmdMatrix34) {
+        unsafe {
+            let f: FnSetOverlayTransformAbsolute = self.slot(33);
+            f(handle, origin, mat as *const HmdMatrix34);
+        }
+    }
+
+    fn set_transform_device_relative(&self, handle: u64, dev_idx: u32, mat: &HmdMatrix34) {
+        unsafe {
+            let f: FnSetOverlayTransformTrackedDeviceRelative = self.slot(35);
+            f(handle, dev_idx, mat as *const HmdMatrix34);
+        }
+    }
+
+    fn show(&self, handle: u64) {
+        unsafe {
+            let f: FnShowOverlay = self.slot(43);
+            f(handle);
+        }
+    }
+
+    fn hide(&self, handle: u64) {
+        unsafe {
+            let f: FnHideOverlay = self.slot(44);
+            f(handle);
+        }
+    }
+
+    fn set_raw(&self, handle: u64, rgba: &[u8], w: u32, h: u32) {
+        unsafe {
+            let f: FnSetOverlayRaw = self.slot(62);
+            f(handle, rgba.as_ptr() as *const c_void, w, h, 4);
+        }
+    }
+}
+
+impl Drop for VrOverlayApi {
+    fn drop(&mut self) {
+        unsafe { (self.shutdown)(); }
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────
+//  VFRadarPacket (matches C++ driver_vrfusion.cpp #pragma pack(1))
+// ─────────────────────────────────────────────────────────────────────
+#[repr(C, packed)]
+#[derive(Clone, Copy)]
+struct VFRadarPacket {
+    magic: [u8; 4],
+    seq: u32,
+    head_x: f32,
+    head_y: f32,
+    head_z: f32,
+    lhand_x: f32,
+    lhand_y: f32,
+    lhand_z: f32,
+    rhand_x: f32,
+    rhand_y: f32,
+    rhand_z: f32,
+    min_obs_dist: f32,
+    nearest_obs_x: f32,
+    nearest_obs_z: f32,
+    floor_y: f32,
+    tilt_deg: f32,
+    kinect_tracking: u8,
+    imu_alive: u8,
+    grid_w: u8,
+    grid_h: u8,
+    grid: [u8; 64 * 48],
+}
+
+// ─────────────────────────────────────────────────────────────────────
+//  Minimal 2D RGBA Software Renderer + 5x7 Bitmap Font
+// ─────────────────────────────────────────────────────────────────────
+struct Canvas {
+    w: usize,
+    h: usize,
+    buf: Vec<u8>,
+}
+
+impl Canvas {
+    fn new(w: usize, h: usize) -> Self {
+        Self { w, h, buf: vec![0; w * h * 4] }
+    }
+
+    fn clear(&mut self, r: u8, g: u8, b: u8, a: u8) {
+        for px in self.buf.chunks_exact_mut(4) {
+            px[0] = r; px[1] = g; px[2] = b; px[3] = a;
+        }
+    }
+
+    #[inline]
+    fn blend_px(&mut self, x: isize, y: isize, r: u8, g: u8, b: u8, a: u8) {
+        if x < 0 || y < 0 || x >= self.w as isize || y >= self.h as isize {
+            return;
+        }
+        let idx = ((y as usize) * self.w + (x as usize)) * 4;
+        if a == 255 {
+            self.buf[idx] = r; self.buf[idx + 1] = g; self.buf[idx + 2] = b; self.buf[idx + 3] = 255;
+        } else if a > 0 {
+            let af = a as f32 / 255.0;
+            let inv = 1.0 - af;
+            self.buf[idx] = (r as f32 * af + self.buf[idx] as f32 * inv) as u8;
+            self.buf[idx + 1] = (g as f32 * af + self.buf[idx + 1] as f32 * inv) as u8;
+            self.buf[idx + 2] = (b as f32 * af + self.buf[idx + 2] as f32 * inv) as u8;
+            self.buf[idx + 3] = self.buf[idx + 3].saturating_add(a);
+        }
+    }
+
+    fn fill_rect(&mut self, x0: isize, y0: isize, rw: isize, rh: isize, r: u8, g: u8, b: u8, a: u8) {
+        for y in y0..(y0 + rh) {
+            for x in x0..(x0 + rw) {
+                self.blend_px(x, y, r, g, b, a);
+            }
+        }
+    }
+
+    fn fill_circle(&mut self, cx: isize, cy: isize, rad: isize, r: u8, g: u8, b: u8, a: u8) {
+        let r2 = rad * rad;
+        for dy in -rad..=rad {
+            for dx in -rad..=rad {
+                if dx * dx + dy * dy <= r2 {
+                    self.blend_px(cx + dx, cy + dy, r, g, b, a);
+                }
+            }
+        }
+    }
+
+    fn stroke_circle(&mut self, cx: isize, cy: isize, rad: isize, thick: isize, r: u8, g: u8, b: u8, a: u8) {
+        let outer = rad * rad;
+        let inner = (rad - thick).max(0) * (rad - thick).max(0);
+        for dy in -rad..=rad {
+            for dx in -rad..=rad {
+                let d2 = dx * dx + dy * dy;
+                if d2 <= outer && d2 >= inner {
+                    self.blend_px(cx + dx, cy + dy, r, g, b, a);
+                }
+            }
+        }
+    }
+
+    fn draw_char(&mut self, x: isize, y: isize, ch: char, scale: isize, r: u8, g: u8, b: u8, a: u8) {
+        let glyph: [u8; 5] = match ch.to_ascii_uppercase() {
+            '0' => [0x3E, 0x51, 0x49, 0x45, 0x3E],
+            '1' => [0x00, 0x42, 0x7F, 0x40, 0x00],
+            '2' => [0x42, 0x61, 0x51, 0x49, 0x46],
+            '3' => [0x21, 0x41, 0x45, 0x4B, 0x31],
+            '4' => [0x18, 0x14, 0x12, 0x7F, 0x10],
+            '5' => [0x27, 0x45, 0x45, 0x45, 0x39],
+            '6' => [0x3C, 0x4A, 0x49, 0x49, 0x30],
+            '7' => [0x01, 0x71, 0x09, 0x05, 0x03],
+            '8' => [0x36, 0x49, 0x49, 0x49, 0x36],
+            '9' => [0x06, 0x49, 0x49, 0x29, 0x1E],
+            'A' => [0x7E, 0x11, 0x11, 0x11, 0x7E],
+            'B' => [0x7F, 0x49, 0x49, 0x49, 0x36],
+            'C' => [0x3E, 0x41, 0x41, 0x41, 0x22],
+            'D' => [0x7F, 0x41, 0x41, 0x22, 0x1C],
+            'E' => [0x7F, 0x49, 0x49, 0x49, 0x41],
+            'F' => [0x7F, 0x09, 0x09, 0x09, 0x01],
+            'G' => [0x3E, 0x41, 0x49, 0x49, 0x7A],
+            'H' => [0x7F, 0x08, 0x08, 0x08, 0x7F],
+            'I' => [0x00, 0x41, 0x7F, 0x41, 0x00],
+            'K' => [0x7F, 0x08, 0x14, 0x22, 0x41],
+            'L' => [0x7F, 0x40, 0x40, 0x40, 0x40],
+            'M' => [0x7F, 0x02, 0x0C, 0x02, 0x7F],
+            'N' => [0x7F, 0x04, 0x08, 0x10, 0x7F],
+            'O' => [0x3E, 0x41, 0x41, 0x41, 0x3E],
+            'P' => [0x7F, 0x09, 0x09, 0x09, 0x06],
+            'R' => [0x7F, 0x09, 0x19, 0x29, 0x46],
+            'S' => [0x46, 0x49, 0x49, 0x49, 0x31],
+            'T' => [0x01, 0x01, 0x7F, 0x01, 0x01],
+            'U' => [0x3F, 0x40, 0x40, 0x40, 0x3F],
+            'V' => [0x1F, 0x20, 0x40, 0x20, 0x1F],
+            'W' => [0x3F, 0x40, 0x38, 0x40, 0x3F],
+            'X' => [0x63, 0x14, 0x08, 0x14, 0x63],
+            'Y' => [0x07, 0x08, 0x70, 0x08, 0x07],
+            '.' => [0x00, 0x60, 0x60, 0x00, 0x00],
+            ':' => [0x00, 0x36, 0x36, 0x00, 0x00],
+            '-' => [0x08, 0x08, 0x08, 0x08, 0x08],
+            '+' => [0x08, 0x08, 0x3E, 0x08, 0x08],
+            '/' => [0x20, 0x10, 0x08, 0x04, 0x02],
+            '!' => [0x00, 0x00, 0x5F, 0x00, 0x00],
+            _   => [0x00, 0x00, 0x00, 0x00, 0x00],
+        };
+        for (col, bits) in glyph.iter().enumerate() {
+            for row in 0..7 {
+                if (bits >> row) & 1 != 0 {
+                    self.fill_rect(
+                        x + col as isize * scale,
+                        y + row as isize * scale,
+                        scale,
+                        scale,
+                        r, g, b, a,
+                    );
+                }
+            }
+        }
+    }
+
+    fn draw_text(&mut self, mut x: isize, y: isize, text: &str, scale: isize, r: u8, g: u8, b: u8, a: u8) {
+        for ch in text.chars() {
+            self.draw_char(x, y, ch, scale, r, g, b, a);
+            x += 6 * scale;
+        }
+    }
+}
+
+fn render_floor_grid(c: &mut Canvas, pkt: &VFRadarPacket, alert_dist: f32) {
+    c.clear(0, 0, 0, 0);
+    let w = c.w as isize;
+    let h = c.h as isize;
+
+    // Subtle holographic floor grid (8x8 cells = 4m x 4m)
+    for i in 0..=8 {
+        let x = i * (w / 8);
+        let y = i * (h / 8);
+        c.fill_rect(x, 0, 2, h, 0, 210, 255, 70);
+        c.fill_rect(0, y, w, 2, 0, 210, 255, 70);
+    }
+
+    // Draw Kinect 64x48 real-world floor & obstacle cells
+    let cw = (w / 64).max(1);
+    let ch = (h / 48).max(1);
+    for gz in 0..48 {
+        for gx in 0..64 {
+            let val = pkt.grid[gz * 64 + gx];
+            if val == 1 {
+                c.fill_rect(gx as isize * cw, gz as isize * ch, cw, ch, 0, 180, 220, 32);
+            } else if val > 1 {
+                let intensity = ((val - 80).max(0) as f32 / 175.0).clamp(0.2, 1.0);
+                let r = (255.0 * intensity) as u8;
+                let g = (180.0 * (1.0 - intensity * 0.7)) as u8;
+                c.fill_rect(gx as isize * cw, gz as isize * ch, cw, ch, r, g, 30, 185);
+            }
+        }
+    }
+
+    // User safety ring around Head XZ
+    let ux = ((pkt.head_x + 2.0) / 4.0 * w as f32) as isize;
+    let uz = ((pkt.head_z + 1.6) / 3.2 * h as f32) as isize;
+    let warn = pkt.min_obs_dist < alert_dist;
+    if warn {
+        c.stroke_circle(ux, uz, 34, 3, 255, 65, 65, 220);
+    } else {
+        c.stroke_circle(ux, uz, 26, 2, 0, 240, 180, 160);
+    }
+}
+
+fn render_radar_hud(c: &mut Canvas, pkt: &VFRadarPacket, alert_dist: f32) {
+    c.clear(14, 17, 26, 220);
+    let w = c.w as isize;
+    let h = c.h as isize;
+
+    let min_obs = pkt.min_obs_dist;
+    let floor_y = pkt.floor_y;
+    let tilt_deg = pkt.tilt_deg;
+
+    let warn = min_obs < alert_dist;
+    let border_col = if warn { (255, 70, 70) } else { (0, 210, 255) };
+    c.fill_rect(0, 0, w, 3, border_col.0, border_col.1, border_col.2, 255);
+    c.fill_rect(0, h - 3, w, 3, border_col.0, border_col.1, border_col.2, 255);
+    c.fill_rect(0, 0, 3, h, border_col.0, border_col.1, border_col.2, 255);
+    c.fill_rect(w - 3, 0, 3, h, border_col.0, border_col.1, border_col.2, 255);
+
+    // Header
+    if warn {
+        c.fill_rect(3, 3, w - 6, 28, 170, 25, 25, 230);
+        let msg = format!("OBJECT NEAR: {:.2}M", min_obs);
+        c.draw_text(12, 10, &msg, 2, 255, 255, 255, 255);
+    } else {
+        c.fill_rect(3, 3, w - 6, 28, 20, 35, 55, 230);
+        c.draw_text(12, 10, "VRFUSION ROOM RADAR", 2, 0, 230, 255, 255);
+    }
+
+    // Radar map area: x=10..202 (192px), y=38..182 (144px) -> 3x scale of 64x48
+    let rx0 = 10isize;
+    let ry0 = 38isize;
+    c.fill_rect(rx0, ry0, 192, 144, 8, 10, 16, 255);
+    for gz in 0..48 {
+        for gx in 0..64 {
+            let val = pkt.grid[gz * 64 + gx];
+            if val == 1 {
+                c.fill_rect(rx0 + gx as isize * 3, ry0 + gz as isize * 3, 3, 3, 20, 65, 85, 160);
+            } else if val > 1 {
+                let intensity = ((val - 80).max(0) as f32 / 175.0).clamp(0.25, 1.0);
+                let r = (255.0 * intensity) as u8;
+                let g = (190.0 * (1.0 - intensity * 0.7)) as u8;
+                c.fill_rect(rx0 + gx as isize * 3, ry0 + gz as isize * 3, 3, 3, r, g, 35, 245);
+            }
+        }
+    }
+
+    // Head & Hands on radar
+    let map_pt = |px: f32, pz: f32| -> (isize, isize) {
+        let gx = ((px + 2.0) / 4.0 * 192.0).clamp(2.0, 189.0) as isize;
+        let gz = ((pz + 1.6) / 3.2 * 144.0).clamp(2.0, 141.0) as isize;
+        (rx0 + gx, ry0 + gz)
+    };
+    let (hx, hz) = map_pt(pkt.head_x, pkt.head_z);
+    let (lx, lz) = map_pt(pkt.lhand_x, pkt.lhand_z);
+    let (rx, rz) = map_pt(pkt.rhand_x, pkt.rhand_z);
+
+    c.fill_circle(lx, lz, 4, 0, 240, 120, 255);
+    c.fill_circle(rx, rz, 4, 0, 240, 120, 255);
+    c.fill_circle(hx, hz, 6, 0, 220, 255, 255);
+
+    // Right column telemetry
+    let tx = 212isize;
+    let obs_str = if min_obs < 10.0 {
+        format!("OBS:{:.2}M", min_obs)
+    } else {
+        "OBS:CLR".to_string()
+    };
+    let flr_str = format!("HGT:{:.2}M", floor_y);
+    let tlt_str = format!("TLT:{:+.0}", tilt_deg);
+    let kin_str = if pkt.kinect_tracking != 0 { "KIN:OK" } else { "KIN:--" };
+    let imu_str = if pkt.imu_alive != 0 { "IMU:OK" } else { "IMU:--" };
+
+    c.draw_text(tx, 44, &obs_str, 2, if warn { 255 } else { 220 }, if warn { 90 } else { 240 }, 90, 255);
+    c.draw_text(tx, 68, &flr_str, 2, 180, 230, 255, 255);
+    c.draw_text(tx, 92, &tlt_str, 2, 180, 230, 255, 255);
+    c.draw_text(tx, 124, kin_str, 2, if pkt.kinect_tracking != 0 { 0 } else { 180 }, 240, 140, 255);
+    c.draw_text(tx, 148, imu_str, 2, if pkt.imu_alive != 0 { 0 } else { 180 }, 240, 140, 255);
+
+    // Floor proximity bar at bottom
+    let min_hand_y = pkt.lhand_y.min(pkt.rhand_y);
+    let floor_warn = min_hand_y < 0.35 && pkt.kinect_tracking != 0;
+    let flr_msg = if floor_warn {
+        format!("FLOOR CLOSE: {:.2}M", min_hand_y)
+    } else {
+        format!("FLOOR LEVEL: 0.00M (HAND {:.2}M)", min_hand_y)
+    };
+    c.draw_text(12, 198, &flr_msg, 2, if floor_warn { 255 } else { 140 }, if floor_warn { 190 } else { 210 }, 120, 255);
+}
+
+fn main() {
+    println!("[VRFusion Overlay] Starting Rust VR Safety & HUD Overlay...");
+
+    // Wait for SteamVR to be ready (retry OpenVR init cleanly)
+    let vr = loop {
+        if let Some(api) = VrOverlayApi::init() {
+            break api;
+        }
+        thread::sleep(Duration::from_secs(2));
+    };
+    println!("[VRFusion Overlay] Connected to SteamVR IVROverlay_028!");
+
+    let floor_handle = vr.create_overlay("vrfusion.floor_grid", "VRFusion Floor & Obstacles");
+    let hud_handle = vr.create_overlay("vrfusion.radar_hud", "VRFusion Room Radar HUD");
+
+    if let Some(h) = floor_handle {
+        vr.set_width(h, 3.6);
+        // Lie flat on the real floor (y = 0.01m), facing upward (+Y)
+        let floor_mat = HmdMatrix34 {
+            m: [
+                [1.0,  0.0, 0.0, 0.0],
+                [0.0,  0.0, 1.0, 0.01],
+                [0.0, -1.0, 0.0, 0.0],
+            ],
+        };
+        // TrackingUniverseStanding = 1
+        vr.set_transform_absolute(h, 1, &floor_mat);
+        vr.set_alpha(h, 0.0);
+        vr.hide(h);
+    }
+
+    if let Some(h) = hud_handle {
+        vr.set_width(h, 0.42);
+        // Attach to HMD (device 0) slightly below-left of center so it doesn't block main view
+        let hud_mat = HmdMatrix34 {
+            m: [
+                [1.0, 0.0, 0.0, -0.26],
+                [0.0, 1.0, 0.0, -0.20],
+                [0.0, 0.0, 1.0, -1.05],
+            ],
+        };
+        vr.set_transform_device_relative(h, 0, &hud_mat);
+        vr.set_alpha(h, 0.0);
+        vr.hide(h);
+    }
+
+    let radar_sock = UdpSocket::bind("127.0.0.1:9556").expect("bind 9556");
+    radar_sock.set_nonblocking(true).ok();
+
+    let cmd_sock = UdpSocket::bind("127.0.0.1:9557").expect("bind 9557");
+    cmd_sock.set_nonblocking(true).ok();
+
+    // Modes: 0=Off, 1=Auto on proximity, 2=Always On
+    let mut radar_mode: u8 = 1;
+    let mut floor_mode: u8 = 1;
+    let mut alert_dist: f32 = 0.85;
+
+    let mut pkt: VFRadarPacket = unsafe { std::mem::zeroed() };
+    pkt.min_obs_dist = 99.0;
+    pkt.floor_y = 1.65;
+
+    let mut floor_canvas = Canvas::new(256, 256);
+    let mut hud_canvas = Canvas::new(320, 224);
+    let mut floor_alpha: f32 = 0.0;
+    let mut hud_alpha: f32 = 0.0;
+    let mut last_packet_time = Instant::now() - Duration::from_secs(10);
+    let mut raw_buf = [0u8; 4096];
+    let mut cmd_buf = [0u8; 256];
+
+    loop {
+        // 1. Process UDP control commands from Control Center
+        while let Ok((n, src)) = cmd_sock.recv_from(&mut cmd_buf) {
+            let cmd = String::from_utf8_lossy(&cmd_buf[..n]).trim().to_string();
+            if cmd == "PING" {
+                let resp = format!("OVERLAY_OK;RADAR={};FLOOR={};DIST={:.2}", radar_mode, floor_mode, alert_dist);
+                cmd_sock.send_to(resp.as_bytes(), src).ok();
+            } else if let Some(v) = cmd.strip_prefix("RADAR_MODE=") {
+                if let Ok(m) = v.parse::<u8>() { radar_mode = m; }
+            } else if let Some(v) = cmd.strip_prefix("FLOOR_MODE=") {
+                if let Ok(m) = v.parse::<u8>() { floor_mode = m; }
+            } else if let Some(v) = cmd.strip_prefix("ALERT_DIST=") {
+                if let Ok(d) = v.parse::<f32>() { alert_dist = d.clamp(0.3, 2.0); }
+            } else if cmd == "QUIT" {
+                if let Some(h) = floor_handle { vr.destroy_overlay(h); }
+                if let Some(h) = hud_handle { vr.destroy_overlay(h); }
+                return;
+            }
+        }
+
+        // 2. Drain latest VFRadarPacket on port 9556
+        let mut got_pkt = false;
+        while let Ok((n, _)) = radar_sock.recv_from(&mut raw_buf) {
+            if n >= std::mem::size_of::<VFRadarPacket>() && &raw_buf[..4] == b"VFRD" {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        raw_buf.as_ptr(),
+                        &mut pkt as *mut VFRadarPacket as *mut u8,
+                        std::mem::size_of::<VFRadarPacket>(),
+                    );
+                }
+                got_pkt = true;
+                last_packet_time = Instant::now();
+            }
+        }
+
+        let active_stream = last_packet_time.elapsed() < Duration::from_secs(2);
+        let min_hand_y = pkt.lhand_y.min(pkt.rhand_y);
+        let near_obs = active_stream && pkt.min_obs_dist < alert_dist;
+        let near_floor = active_stream && pkt.kinect_tracking != 0 && min_hand_y < 0.35;
+
+        let target_floor_alpha = match floor_mode {
+            2 => 0.85,
+            1 if near_obs || near_floor => 0.85,
+            _ => 0.0,
+        };
+        let target_hud_alpha = match radar_mode {
+            2 => 0.90,
+            1 if near_obs || near_floor => 0.92,
+            _ => 0.0,
+        };
+
+        floor_alpha += (target_floor_alpha - floor_alpha) * 0.22;
+        hud_alpha += (target_hud_alpha - hud_alpha) * 0.22;
+
+        if let Some(h) = floor_handle {
+            if floor_alpha > 0.03 {
+                if got_pkt || floor_mode == 2 {
+                    render_floor_grid(&mut floor_canvas, &pkt, alert_dist);
+                    vr.set_raw(h, &floor_canvas.buf, floor_canvas.w as u32, floor_canvas.h as u32);
+                }
+                vr.set_alpha(h, floor_alpha);
+                vr.show(h);
+            } else {
+                vr.hide(h);
+            }
+        }
+
+        if let Some(h) = hud_handle {
+            if hud_alpha > 0.03 {
+                if got_pkt || radar_mode == 2 {
+                    render_radar_hud(&mut hud_canvas, &pkt, alert_dist);
+                    vr.set_raw(h, &hud_canvas.buf, hud_canvas.w as u32, hud_canvas.h as u32);
+                }
+                vr.set_alpha(h, hud_alpha);
+                vr.show(h);
+            } else {
+                vr.hide(h);
+            }
+        }
+
+        thread::sleep(Duration::from_millis(33));
+    }
+}

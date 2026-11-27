@@ -1,6 +1,7 @@
 @echo off
 echo Ostanovka vseh processov VRFusion, FFmpeg i SteamVR...
 taskkill /F /IM ffmpeg.exe 2>nul
+taskkill /F /IM vrfusion_overlay.exe 2>nul
 taskkill /F /IM vrcompositor.exe 2>nul
 taskkill /F /IM vrmonitor.exe 2>nul
 taskkill /F /IM vrserver.exe 2>nul
