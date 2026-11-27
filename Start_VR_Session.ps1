@@ -122,9 +122,9 @@ if ((Test-Path $overlayExe) -and !(Get-Process -Name 'vrfusion_overlay' -ErrorAc
     Start-Process -FilePath $overlayExe -WorkingDirectory $PSScriptRoot -WindowStyle Hidden
 }
 
-# Auto-launch VRFusion Control Center UI if not already open
-$uiRunning = Get-CimInstance Win32_Process -Filter "Name like 'python%.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -match 'VRFusion_Control_Center\.py' }
-if (!$uiRunning) {
+# Auto-launch VRFusion Control Center UI if no visible window is already open
+$uiVisible = Get-Process -Name 'python','pythonw' -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowTitle -match 'VRFusion' }
+if (!$uiVisible) {
     $ccPy = Join-Path $PSScriptRoot 'VRFusion_Control_Center.py'
     if (Test-Path $ccPy) {
         Write-Host '[+] Zapusk UI menyu upravleniya (VRFusion Control Center)...' -ForegroundColor Cyan
