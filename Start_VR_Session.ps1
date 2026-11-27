@@ -48,9 +48,6 @@ if ($usbDev) {
     $isUsbMode = $true
     Write-Host "[+] USB podklyuchenie obnaruzheno: $serial" -ForegroundColor Green
 
-    # Enable wireless ADB port 5555 so Wi-Fi ADB is primed if cable is unplugged
-    & $adb -s $serial tcpip 5555 2>$null | Out-Null
-
     # Forward ports for USB low latency & 0 packet loss
     Write-Host '[1/5] Probros USB portov (6004, 9550, 9552)...' -ForegroundColor Yellow
     & $adb -s $serial forward tcp:6004 tcp:6004
