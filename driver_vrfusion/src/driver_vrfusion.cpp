@@ -625,6 +625,10 @@ public:
         props->SetBoolProperty  (m_container, Prop_IsOnDesktop_Bool,           false);
         props->SetBoolProperty  (m_container, Prop_HasVirtualDisplayComponent_Bool, true);
         props->SetBoolProperty  (m_container, Prop_DisplayDebugMode_Bool,      false);
+        props->SetBoolProperty  (m_container, Prop_ContainsProximitySensor_Bool, true);
+        props->SetBoolProperty  (m_container, Prop_DeviceProvidesBatteryStatus_Bool, false);
+        props->SetBoolProperty  (m_container, Prop_DeviceCanPowerOff_Bool,     true);
+        props->SetBoolProperty  (m_container, Prop_DeviceIsWireless_Bool,      true);
         props->SetBoolProperty  (m_container, Prop_ReportsTimeSinceVSync_Bool, true);
         props->SetBoolProperty  (m_container, Prop_DisplaySuppressed_Bool,     false);
         props->SetUint64Property(m_container, Prop_CurrentUniverseId_Uint64,   2);
@@ -632,6 +636,14 @@ public:
         props->SetFloatProperty (m_container, Prop_DisplayFrequency_Float,     120.0f);
         props->SetFloatProperty (m_container, Prop_UserIpdMeters_Float,        0.063f);
         props->SetStringProperty(m_container, Prop_InputProfilePath_String,    "{vrfusion}/input/vrfusion_hmd_profile.json");
+
+        m_userPresent = true;
+        m_inStandby = false;
+        m_lastHeadMovement = std::chrono::steady_clock::now();
+        if (auto vrinput = VRDriverInput()) {
+            vrinput->CreateBooleanComponent(m_container, "/input/proximity/click", &m_hProximity);
+            vrinput->UpdateBooleanComponent(m_hProximity, true, 0.0);
+        }
 
         m_activated = true;
         m_lastVsyncTime = std::chrono::steady_clock::now();
@@ -645,8 +657,12 @@ public:
         m_deviceId = k_unTrackedDeviceIndexInvalid;
     }
 
-    void EnterStandby() override {}
-    void LeaveStandby() {}
+    void EnterStandby() override {
+        m_inStandby = true;
+    }
+    void LeaveStandby() {
+        m_inStandby = false;
+    }
 
     void* GetComponent(const char* pchComponentNameAndVersion) override {
         if (pchComponentNameAndVersion) {
@@ -686,14 +702,41 @@ public:
     }
 
     void UpdateOrientation(float qw, float qx, float qy, float qz, float gx = 0.0f, float gy = 0.0f, float gz = 0.0f) {
-        std::lock_guard<std::mutex> lk(m_mutex);
-        m_qw = qw;
-        m_qx = qx;
-        m_qy = qy;
-        m_qz = qz;
-        m_gx = gx;
-        m_gy = gy;
-        m_gz = gz;
+        auto now = std::chrono::steady_clock::now();
+        bool presenceChanged = false;
+        bool newPresence = true;
+        {
+            std::lock_guard<std::mutex> lk(m_mutex);
+            float gyroMag = std::abs(gx) + std::abs(gy) + std::abs(gz);
+            float d = std::abs(m_qw - qw) + std::abs(m_qx - qx) + std::abs(m_qy - qy) + std::abs(m_qz - qz);
+            if (d > 0.001f || gyroMag > 0.02f) {
+                m_lastHeadMovement = now;
+                if (!m_userPresent) {
+                    m_userPresent = true;
+                    presenceChanged = true;
+                    newPresence = true;
+                }
+            } else {
+                auto idleSec = std::chrono::duration_cast<std::chrono::seconds>(now - m_lastHeadMovement).count();
+                if (m_userPresent && idleSec >= 20) {
+                    m_userPresent = false;
+                    presenceChanged = true;
+                    newPresence = false;
+                }
+            }
+            m_qw = qw;
+            m_qx = qx;
+            m_qy = qy;
+            m_qz = qz;
+            m_gx = gx;
+            m_gy = gy;
+            m_gz = gz;
+        }
+        if (presenceChanged && m_hProximity != k_ulInvalidInputComponentHandle) {
+            if (auto vrinput = VRDriverInput()) {
+                vrinput->UpdateBooleanComponent(m_hProximity, newPresence, 0.0);
+            }
+        }
     }
 
     void UpdatePosition(float px, float py, float pz) {
@@ -793,6 +836,10 @@ private:
     uint64_t m_vsyncCounter = 0;
     std::chrono::steady_clock::time_point m_lastVsyncTime;
     CVRFusionMirrorPresenter m_mirrorPresenter;
+    bool m_userPresent = true;
+    bool m_inStandby = false;
+    std::chrono::steady_clock::time_point m_lastHeadMovement = std::chrono::steady_clock::now();
+    VRInputComponentHandle_t m_hProximity = k_ulInvalidInputComponentHandle;
 };
 
 // ════════════════════════════════════════════════════════════════════
@@ -1321,11 +1368,17 @@ static void KinectThread() {
             if (SafeGetSkeletonFrame(sensor, 100, &frame)) {
                 SafeSmoothSkeleton(sensor, &frame);
 
-                float floorY = 1.0f;
-                if (std::abs(frame.vFloorClipPlane.w) > 0.1f) {
-                    floorY = frame.vFloorClipPlane.w;
-                }
-                float yOffset = floorY + g_kinectHeightOffset.load();
+                bool hasFloorPlane = (std::abs(frame.vFloorClipPlane.w) > 0.1f && std::abs(frame.vFloorClipPlane.y) > 0.5f);
+                float heightOffset = g_kinectHeightOffset.load();
+                auto floorYOf = [&](const Vector4& pt) -> float {
+                    if (hasFloorPlane) {
+                        return frame.vFloorClipPlane.x * pt.x +
+                               frame.vFloorClipPlane.y * pt.y +
+                               frame.vFloorClipPlane.z * pt.z +
+                               frame.vFloorClipPlane.w + heightOffset;
+                    }
+                    return pt.y + 1.0f + heightOffset;
+                };
 
                 bool found = false;
                 for (int i = 0; i < NUI_SKELETON_COUNT; i++) {
@@ -1437,20 +1490,20 @@ static void KinectThread() {
                         float rdz = rhand.z - relbow.z;
                         vr::HmdQuaternion_t rrot = computeDirQuat(rdx, rdy, rdz);
 
-                        if (g_hmd)       g_hmd->UpdatePosition(head.x * mx, head.y + yOffset, head.z - g_kinectCenterZ);
-                        if (g_ctrlLeft)  g_ctrlLeft->UpdatePose(lhand.x * mx, lhand.y + yOffset, lhand.z - g_kinectCenterZ,
+                        if (g_hmd)       g_hmd->UpdatePosition(head.x * mx, floorYOf(head), head.z - g_kinectCenterZ);
+                        if (g_ctrlLeft)  g_ctrlLeft->UpdatePose(lhand.x * mx, floorYOf(lhand), lhand.z - g_kinectCenterZ,
                                                                 (float)lrot.w, (float)lrot.x, (float)lrot.y, (float)lrot.z);
-                        if (g_ctrlRight) g_ctrlRight->UpdatePose(rhand.x * mx, rhand.y + yOffset, rhand.z - g_kinectCenterZ,
+                        if (g_ctrlRight) g_ctrlRight->UpdatePose(rhand.x * mx, floorYOf(rhand), rhand.z - g_kinectCenterZ,
                                                                  (float)rrot.w, (float)rrot.x, (float)rrot.y, (float)rrot.z);
 
-                        if (g_trackerWaist)     g_trackerWaist->UpdatePosition(hip.x * mx, hip.y + yOffset, hip.z - g_kinectCenterZ, true);
-                        if (g_trackerChest)     g_trackerChest->UpdatePosition(chest.x * mx, chest.y + yOffset, chest.z - g_kinectCenterZ, true);
-                        if (g_trackerLeftFoot)  g_trackerLeftFoot->UpdatePosition(lfoot.x * mx, lfoot.y + yOffset, lfoot.z - g_kinectCenterZ, !g_kinectSeated);
-                        if (g_trackerRightFoot) g_trackerRightFoot->UpdatePosition(rfoot.x * mx, rfoot.y + yOffset, rfoot.z - g_kinectCenterZ, !g_kinectSeated);
-                        if (g_trackerLeftKnee)  g_trackerLeftKnee->UpdatePosition(lknee.x * mx, lknee.y + yOffset, lknee.z - g_kinectCenterZ, !g_kinectSeated);
-                        if (g_trackerRightKnee) g_trackerRightKnee->UpdatePosition(rknee.x * mx, rknee.y + yOffset, rknee.z - g_kinectCenterZ, !g_kinectSeated);
-                        if (g_trackerLeftElbow)  g_trackerLeftElbow->UpdatePosition(lelbow.x * mx, lelbow.y + yOffset, lelbow.z - g_kinectCenterZ, true);
-                        if (g_trackerRightElbow) g_trackerRightElbow->UpdatePosition(relbow.x * mx, relbow.y + yOffset, relbow.z - g_kinectCenterZ, true);
+                        if (g_trackerWaist)     g_trackerWaist->UpdatePosition(hip.x * mx, floorYOf(hip), hip.z - g_kinectCenterZ, true);
+                        if (g_trackerChest)     g_trackerChest->UpdatePosition(chest.x * mx, floorYOf(chest), chest.z - g_kinectCenterZ, true);
+                        if (g_trackerLeftFoot)  g_trackerLeftFoot->UpdatePosition(lfoot.x * mx, floorYOf(lfoot), lfoot.z - g_kinectCenterZ, !g_kinectSeated);
+                        if (g_trackerRightFoot) g_trackerRightFoot->UpdatePosition(rfoot.x * mx, floorYOf(rfoot), rfoot.z - g_kinectCenterZ, !g_kinectSeated);
+                        if (g_trackerLeftKnee)  g_trackerLeftKnee->UpdatePosition(lknee.x * mx, floorYOf(lknee), lknee.z - g_kinectCenterZ, !g_kinectSeated);
+                        if (g_trackerRightKnee) g_trackerRightKnee->UpdatePosition(rknee.x * mx, floorYOf(rknee), rknee.z - g_kinectCenterZ, !g_kinectSeated);
+                        if (g_trackerLeftElbow)  g_trackerLeftElbow->UpdatePosition(lelbow.x * mx, floorYOf(lelbow), lelbow.z - g_kinectCenterZ, true);
+                        if (g_trackerRightElbow) g_trackerRightElbow->UpdatePosition(relbow.x * mx, floorYOf(relbow), relbow.z - g_kinectCenterZ, true);
 
                         found = true;
                         break;
@@ -1897,8 +1950,12 @@ public:
     }
 
     bool ShouldBlockStandbyMode() override { return false; }
-    void EnterStandby() override {}
-    void LeaveStandby() override {}
+    void EnterStandby() override {
+        if (g_hmd) g_hmd->EnterStandby();
+    }
+    void LeaveStandby() override {
+        if (g_hmd) g_hmd->LeaveStandby();
+    }
 
 private:
     std::thread m_udpThread;

@@ -1,4 +1,11 @@
 {
   "jsonid": "input_profile",
-  "device_type": "hmd"
+  "device_type": "hmd",
+  "input_source": {
+    "/input/proximity": {
+      "type": "button",
+      "click": true,
+      "order": 1
+    }
+  }
 }
