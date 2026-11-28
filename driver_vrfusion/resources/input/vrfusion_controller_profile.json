@@ -1,5 +1,64 @@
 {
   "jsonid": "input_profile",
-  "controller_type": "vive_controller",
-  "legacy_profile": "vive_controller"
+  "controller_type": "knuckles",
+  "device_class": "TrackedDeviceClass_Controller",
+  "resource_root": "indexcontroller",
+  "legacy_binding": "{indexcontroller}/input/legacy_bindings_index_controller.json",
+  "input_bindingui_mode": "controller_handed",
+  "should_show_binding_errors": false,
+  "input_bindingui_left": {
+    "image": "{indexcontroller}/icons/indexcontroller_left.svg"
+  },
+  "input_bindingui_right": {
+    "image": "{indexcontroller}/icons/indexcontroller_right.svg"
+  },
+  "input_source": {
+    "/input/system": {
+      "type": "button",
+      "click": true,
+      "touch": true,
+      "binding_image_point": [ 34, 45 ],
+      "order": 1
+    },
+    "/input/a": {
+      "type": "button",
+      "click": true,
+      "touch": true,
+      "binding_image_point": [ 26, 42 ],
+      "order": 6
+    },
+    "/input/b": {
+      "type": "button",
+      "click": true,
+      "touch": true,
+      "binding_image_point": [ 18, 37 ],
+      "order": 5
+    },
+    "/input/trigger": {
+      "type": "trigger",
+      "click": true,
+      "touch": true,
+      "value": true,
+      "binding_image_point": [ 11, 60 ],
+      "order": 2
+    },
+    "/input/grip": {
+      "type": "trigger",
+      "click": true,
+      "force": true,
+      "value": true,
+      "touch": true,
+      "input_activity_path": "/input/grip/value",
+      "input_activity_threshold": 0.1,
+      "binding_image_point": [ 47, 86 ],
+      "order": 7
+    },
+    "/input/thumbstick": {
+      "type": "joystick",
+      "click": true,
+      "touch": true,
+      "binding_image_point": [ 31, 26 ],
+      "order": 4
+    }
+  }
 }

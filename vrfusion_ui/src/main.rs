@@ -1095,9 +1095,12 @@ impl eframe::App for VRFusionApp {
                         .rounding(8.0)
                         .min_size(egui::vec2(170.0, 38.0));
                     if ui.add(start_btn).clicked() {
-                        let bat = format!(r"{}\Start_VR_Session.bat", self.root_dir);
-                        let _ = Command::new("cmd").args(["/c", "start", "", &bat]).spawn();
-                        self.state.lock().unwrap().last_log = "Запуск VR-сессии...".into();
+                        let ps1 = format!(r"{}\Start_VR_Session.ps1", self.root_dir);
+                        let _ = Command::new("powershell")
+                            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", &ps1])
+                            .creation_flags(CREATE_NO_WINDOW)
+                            .spawn();
+                        self.state.lock().unwrap().last_log = "Запуск VR-сессии в фоне...".into();
                     }
                 });
             });

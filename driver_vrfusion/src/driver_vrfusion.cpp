@@ -1042,15 +1042,23 @@ public:
 
         auto vrinput = VRDriverInput();
         if (vrinput) {
-            vrinput->CreateBooleanComponent(m_container, "/input/trigger/click", &m_trigger);
-            vrinput->CreateBooleanComponent(m_container, "/input/grip/click",    &m_grip);
-            vrinput->CreateBooleanComponent(m_container, "/input/a/click",       &m_btnA);
-            vrinput->CreateBooleanComponent(m_container, "/input/b/click",       &m_btnB);
-            vrinput->CreateBooleanComponent(m_container, "/input/system/click",  &m_system);
-            vrinput->CreateBooleanComponent(m_container, "/input/joystick/click",&m_joyClick);
-            vrinput->CreateScalarComponent (m_container, "/input/trigger/value", &m_triggerAxis, VRScalarType_Absolute, VRScalarUnits_NormalizedOneSided);
-            vrinput->CreateScalarComponent (m_container, "/input/joystick/x",    &m_joyX, VRScalarType_Absolute, VRScalarUnits_NormalizedTwoSided);
-            vrinput->CreateScalarComponent (m_container, "/input/joystick/y",    &m_joyY, VRScalarType_Absolute, VRScalarUnits_NormalizedTwoSided);
+            vrinput->CreateBooleanComponent(m_container, "/input/trigger/click",    &m_trigger);
+            vrinput->CreateBooleanComponent(m_container, "/input/trigger/touch",    &m_triggerTouch);
+            vrinput->CreateBooleanComponent(m_container, "/input/grip/click",       &m_grip);
+            vrinput->CreateBooleanComponent(m_container, "/input/grip/touch",       &m_gripTouch);
+            vrinput->CreateBooleanComponent(m_container, "/input/a/click",          &m_btnA);
+            vrinput->CreateBooleanComponent(m_container, "/input/a/touch",          &m_btnATouch);
+            vrinput->CreateBooleanComponent(m_container, "/input/b/click",          &m_btnB);
+            vrinput->CreateBooleanComponent(m_container, "/input/b/touch",          &m_btnBTouch);
+            vrinput->CreateBooleanComponent(m_container, "/input/system/click",     &m_system);
+            vrinput->CreateBooleanComponent(m_container, "/input/system/touch",     &m_systemTouch);
+            vrinput->CreateBooleanComponent(m_container, "/input/thumbstick/click", &m_joyClick);
+            vrinput->CreateBooleanComponent(m_container, "/input/thumbstick/touch", &m_joyTouch);
+            vrinput->CreateScalarComponent (m_container, "/input/trigger/value",    &m_triggerAxis, VRScalarType_Absolute, VRScalarUnits_NormalizedOneSided);
+            vrinput->CreateScalarComponent (m_container, "/input/grip/value",       &m_gripValue,   VRScalarType_Absolute, VRScalarUnits_NormalizedOneSided);
+            vrinput->CreateScalarComponent (m_container, "/input/grip/force",       &m_gripForce,   VRScalarType_Absolute, VRScalarUnits_NormalizedOneSided);
+            vrinput->CreateScalarComponent (m_container, "/input/thumbstick/x",     &m_joyX, VRScalarType_Absolute, VRScalarUnits_NormalizedTwoSided);
+            vrinput->CreateScalarComponent (m_container, "/input/thumbstick/y",     &m_joyY, VRScalarType_Absolute, VRScalarUnits_NormalizedTwoSided);
             vrinput->CreateHapticComponent (m_container, "/output/haptic",       &m_haptic);
         }
 
@@ -1165,15 +1173,23 @@ public:
         float sy = (axY >= 0 && axY < 6) ? physAxes[axY] * (float)g_stickAxisInv[axBase + 1].load() : 0.0f;
         double now = 0.0;
 
-        if (m_triggerAxis) vrinput->UpdateScalarComponent(m_triggerAxis, trig, now);
-        if (m_trigger)     vrinput->UpdateBooleanComponent(m_trigger, trig > 0.5f, now);
-        if (m_grip)        vrinput->UpdateBooleanComponent(m_grip, grip, now);
-        if (m_joyX)        vrinput->UpdateScalarComponent(m_joyX, sx, now);
-        if (m_joyY)        vrinput->UpdateScalarComponent(m_joyY, sy, now);
-        if (m_joyClick)    vrinput->UpdateBooleanComponent(m_joyClick, joyClick, now);
-        if (m_btnA)        vrinput->UpdateBooleanComponent(m_btnA, bA, now);
-        if (m_btnB)        vrinput->UpdateBooleanComponent(m_btnB, bB, now);
-        if (m_system)      vrinput->UpdateBooleanComponent(m_system, sys, now);
+        if (m_triggerAxis)  vrinput->UpdateScalarComponent(m_triggerAxis, trig, now);
+        if (m_trigger)      vrinput->UpdateBooleanComponent(m_trigger, trig > 0.5f, now);
+        if (m_triggerTouch) vrinput->UpdateBooleanComponent(m_triggerTouch, trig > 0.1f, now);
+        if (m_grip)         vrinput->UpdateBooleanComponent(m_grip, grip, now);
+        if (m_gripTouch)    vrinput->UpdateBooleanComponent(m_gripTouch, grip, now);
+        if (m_gripValue)    vrinput->UpdateScalarComponent(m_gripValue, grip ? 1.0f : 0.0f, now);
+        if (m_gripForce)    vrinput->UpdateScalarComponent(m_gripForce, grip ? 1.0f : 0.0f, now);
+        if (m_joyX)         vrinput->UpdateScalarComponent(m_joyX, sx, now);
+        if (m_joyY)         vrinput->UpdateScalarComponent(m_joyY, sy, now);
+        if (m_joyClick)     vrinput->UpdateBooleanComponent(m_joyClick, joyClick, now);
+        if (m_joyTouch)     vrinput->UpdateBooleanComponent(m_joyTouch, joyClick || fabsf(sx) > 0.12f || fabsf(sy) > 0.12f, now);
+        if (m_btnA)         vrinput->UpdateBooleanComponent(m_btnA, bA, now);
+        if (m_btnATouch)    vrinput->UpdateBooleanComponent(m_btnATouch, bA, now);
+        if (m_btnB)         vrinput->UpdateBooleanComponent(m_btnB, bB, now);
+        if (m_btnBTouch)    vrinput->UpdateBooleanComponent(m_btnBTouch, bB, now);
+        if (m_system)       vrinput->UpdateBooleanComponent(m_system, sys, now);
+        if (m_systemTouch)  vrinput->UpdateBooleanComponent(m_systemTouch, sys, now);
     }
 
     bool IsActivated() const { return m_activated; }
@@ -1187,8 +1203,10 @@ private:
     std::mutex m_mutex;
     float m_px = 0.0f, m_py = 1.0f, m_pz = 0.0f;
     float m_qw = 1.0f, m_qx = 0.0f, m_qy = 0.0f, m_qz = 0.0f;
-    VRInputComponentHandle_t m_trigger = 0, m_grip = 0, m_btnA = 0, m_btnB = 0, m_system = 0, m_joyClick = 0;
-    VRInputComponentHandle_t m_triggerAxis = 0, m_joyX = 0, m_joyY = 0;
+    VRInputComponentHandle_t m_trigger = 0, m_triggerTouch = 0, m_grip = 0, m_gripTouch = 0;
+    VRInputComponentHandle_t m_btnA = 0, m_btnATouch = 0, m_btnB = 0, m_btnBTouch = 0, m_system = 0, m_systemTouch = 0;
+    VRInputComponentHandle_t m_joyClick = 0, m_joyTouch = 0;
+    VRInputComponentHandle_t m_triggerAxis = 0, m_gripValue = 0, m_gripForce = 0, m_joyX = 0, m_joyY = 0;
     VRInputComponentHandle_t m_haptic = 0;
 };
 
