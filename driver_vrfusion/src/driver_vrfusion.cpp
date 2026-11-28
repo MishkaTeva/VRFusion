@@ -56,8 +56,8 @@ struct VFRadarPacket {
     uint8_t  kinectTracking;   // 0 or 1
     uint8_t  imuAlive;         // 0 or 1
     uint8_t  gridW;            // 64
-    uint8_t  gridH;            // 48
-    uint8_t  grid[64 * 48];    // 0=empty, 1=floor, 2..255=obstacle height/intensity
+    uint8_t  gridH;            // 64
+    uint8_t  grid[64 * 64];    // 0=empty, 1=floor, 2..255=obstacle height/intensity
 };
 #pragma pack(pop)
 
@@ -1762,7 +1762,7 @@ static void KinectThread() {
                         memcpy(rp.magic, "VFRD", 4);
                         rp.seq = ++radarSeq;
                         rp.gridW = 64;
-                        rp.gridH = 48;
+                        rp.gridH = 64;
                         rp.minObstacleDist = 99.0f;
                         rp.tiltDeg = (float)g_kinectTiltAngle.load();
                         rp.kinectTracking = g_kinectTracking ? 1 : 0;
@@ -1783,6 +1783,8 @@ static void KinectThread() {
                         rp.floorY = hp[1];
 
                         bool hasFloor = (std::abs(fp[3]) > 0.1f && std::abs(fp[1]) > 0.5f);
+                        float bcNorm = hasFloor ? std::sqrt(fp[1]*fp[1] + fp[2]*fp[2]) : 1.0f;
+                        if (bcNorm < 1e-4f) bcNorm = 1.0f;
                         float mx = g_kinectMirror ? -1.0f : 1.0f;
                         float centerZ = (g_kinectCenterZ > 0.1f) ? g_kinectCenterZ : 2.0f;
 
@@ -1799,13 +1801,14 @@ static void KinectThread() {
                                 float y = (120.0f - dy) * z / 285.63f;
 
                                 float h = hasFloor ? (fp[0]*x + fp[1]*y + fp[2]*z + fp[3]) : (y + 1.0f);
+                                float zHoriz = hasFloor ? ((-fp[2] * y + fp[1] * z) / bcNorm) : z;
                                 float vrX = x * mx;
-                                float vrZ = z - centerZ;
+                                float vrZ = zHoriz - centerZ;
 
-                                // Map to 64x48 grid: vrX in [-2.0, 2.0], vrZ in [-1.6, 1.6]
+                                // Map to 64x64 square grid: vrX in [-2.0, 2.0], vrZ in [-2.0, 2.0] (4m x 4m)
                                 int gx = (int)((vrX + 2.0f) / 4.0f * 64.0f);
-                                int gz = (int)((vrZ + 1.6f) / 3.2f * 48.0f);
-                                if (gx >= 0 && gx < 64 && gz >= 0 && gz < 48) {
+                                int gz = (int)((vrZ + 2.0f) / 4.0f * 64.0f);
+                                if (gx >= 0 && gx < 64 && gz >= 0 && gz < 64) {
                                     int idx = gz * 64 + gx;
                                     if (h >= -0.15f && h < 0.09f) {
                                         if (rp.grid[idx] == 0) rp.grid[idx] = 1; // Floor

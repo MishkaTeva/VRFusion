@@ -386,21 +386,27 @@ class VRFusionControlCenter:
                                          relief="flat", padx=6, pady=3, cursor="hand2", command=self.action_toggle_cam_preview)
         self.btn_cam_preview.pack(side=tk.RIGHT, fill=tk.X, expand=True, padx=(2, 0))
 
-        # Rust VR Overlay (Proximity Radar & Floor Grid)
+        # Rust VR Overlay (Proximity Radar, Floor Grid & Kinect Camera in VR)
         k_vr_row = tk.Frame(kinect_card, bg="#121318")
         k_vr_row.pack(fill=tk.X, pady=(4, 2))
         self.radar_mode = 1
         self.floor_mode = 1
+        self.cam_vr_on = False
         self.obs_dist = 99.0
         self.btn_vr_radar = tk.Button(k_vr_row, text="🛡️ РАДАР В VR: АВТО", font=("Segoe UI", 8, "bold"),
-                                      bg="#0f766e", fg="#ffffff", relief="flat", padx=6, pady=3, cursor="hand2",
+                                      bg="#0f766e", fg="#ffffff", relief="flat", padx=4, pady=3, cursor="hand2",
                                       command=self.action_toggle_vr_radar)
         self.btn_vr_radar.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 2))
 
         self.btn_vr_floor = tk.Button(k_vr_row, text="🌐 ПОЛ В VR: АВТО", font=("Segoe UI", 8, "bold"),
-                                      bg="#0f766e", fg="#ffffff", relief="flat", padx=6, pady=3, cursor="hand2",
+                                      bg="#0f766e", fg="#ffffff", relief="flat", padx=4, pady=3, cursor="hand2",
                                       command=self.action_toggle_vr_floor)
-        self.btn_vr_floor.pack(side=tk.RIGHT, fill=tk.X, expand=True, padx=(2, 0))
+        self.btn_vr_floor.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=2)
+
+        self.btn_vr_cam = tk.Button(k_vr_row, text="🎥 КАМЕРА В VR: ВЫКЛ", font=("Segoe UI", 8, "bold"),
+                                    bg="#334155", fg="#ffffff", relief="flat", padx=4, pady=3, cursor="hand2",
+                                    command=self.action_toggle_vr_cam)
+        self.btn_vr_cam.pack(side=tk.RIGHT, fill=tk.X, expand=True, padx=(2, 0))
 
         self.lbl_obs_dist = tk.Label(kinect_card, text="Ближайший объект: чисто", font=("Segoe UI", 8, "bold"),
                                      bg="#121318", fg="#94a3b8", anchor="w")
@@ -746,6 +752,19 @@ class VRFusionControlCenter:
         colors = ["#334155", "#0f766e", "#2563eb"]
         self.btn_vr_floor.config(text=labels[self.floor_mode], bg=colors[self.floor_mode])
         self.log(f"Режим сетки пола в VR: {labels[self.floor_mode]}")
+
+    def action_toggle_vr_cam(self):
+        self.cam_vr_on = not getattr(self, "cam_vr_on", False)
+        self.send_overlay_command(f"CAM_VR={1 if self.cam_vr_on else 0}")
+        if self.cam_vr_on:
+            if getattr(self, "cam_mode", 0) == 0:
+                self.cam_mode = 1
+                self.send_driver_command("KINECT_CAM_MODE:1")
+            self.btn_vr_cam.config(text="🎥 КАМЕРА В VR: ВКЛ", bg="#0284c7")
+            self.log("Камера Kinect в VR включена (Passthrough окно).")
+        else:
+            self.btn_vr_cam.config(text="🎥 КАМЕРА В VR: ВЫКЛ", bg="#334155")
+            self.log("Камера Kinect в VR выключена.")
 
     # ════════════════════════════════════════════════════════════════
     # Communication Layer (ADB + Direct Sockets)

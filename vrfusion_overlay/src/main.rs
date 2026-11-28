@@ -196,7 +196,7 @@ struct VFRadarPacket {
     imu_alive: u8,
     grid_w: u8,
     grid_h: u8,
-    grid: [u8; 64 * 48],
+    grid: [u8; 64 * 64],
 }
 
 // ─────────────────────────────────────────────────────────────────────
@@ -348,10 +348,10 @@ fn render_floor_grid(c: &mut Canvas, pkt: &VFRadarPacket, alert_dist: f32) {
         c.fill_rect(0, y, w, 2, 0, 210, 255, 70);
     }
 
-    // Draw Kinect 64x48 real-world floor & obstacle cells
+    // Draw Kinect 64x64 real-world floor & obstacle cells (exact 4m x 4m square)
     let cw = (w / 64).max(1);
-    let ch = (h / 48).max(1);
-    for gz in 0..48 {
+    let ch = (h / 64).max(1);
+    for gz in 0..64 {
         for gx in 0..64 {
             let val = pkt.grid[gz * 64 + gx];
             if val == 1 {
@@ -365,9 +365,9 @@ fn render_floor_grid(c: &mut Canvas, pkt: &VFRadarPacket, alert_dist: f32) {
         }
     }
 
-    // User safety ring around Head XZ
+    // User safety ring around Head XZ (exact 4m x 4m -> [-2.0, +2.0])
     let ux = ((pkt.head_x + 2.0) / 4.0 * w as f32) as isize;
-    let uz = ((pkt.head_z + 1.6) / 3.2 * h as f32) as isize;
+    let uz = ((pkt.head_z + 2.0) / 4.0 * h as f32) as isize;
     let warn = pkt.min_obs_dist < alert_dist;
     if warn {
         c.stroke_circle(ux, uz, 34, 3, 255, 65, 65, 220);
@@ -402,11 +402,11 @@ fn render_radar_hud(c: &mut Canvas, pkt: &VFRadarPacket, alert_dist: f32) {
         c.draw_text(12, 10, "VRFUSION ROOM RADAR", 2, 0, 230, 255, 255);
     }
 
-    // Radar map area: x=10..202 (192px), y=38..182 (144px) -> 3x scale of 64x48
+    // Radar map area: x=10..202 (192px), y=38..230 (192px) -> 3x scale of 64x64 (4m x 4m)
     let rx0 = 10isize;
     let ry0 = 38isize;
-    c.fill_rect(rx0, ry0, 192, 144, 8, 10, 16, 255);
-    for gz in 0..48 {
+    c.fill_rect(rx0, ry0, 192, 192, 8, 10, 16, 255);
+    for gz in 0..64 {
         for gx in 0..64 {
             let val = pkt.grid[gz * 64 + gx];
             if val == 1 {
@@ -420,10 +420,10 @@ fn render_radar_hud(c: &mut Canvas, pkt: &VFRadarPacket, alert_dist: f32) {
         }
     }
 
-    // Head & Hands on radar
+    // Head & Hands on radar (exact 4m x 4m)
     let map_pt = |px: f32, pz: f32| -> (isize, isize) {
         let gx = ((px + 2.0) / 4.0 * 192.0).clamp(2.0, 189.0) as isize;
-        let gz = ((pz + 1.6) / 3.2 * 144.0).clamp(2.0, 141.0) as isize;
+        let gz = ((pz + 2.0) / 4.0 * 192.0).clamp(2.0, 189.0) as isize;
         (rx0 + gx, ry0 + gz)
     };
     let (hx, hz) = map_pt(pkt.head_x, pkt.head_z);
@@ -460,10 +460,14 @@ fn render_radar_hud(c: &mut Canvas, pkt: &VFRadarPacket, alert_dist: f32) {
     } else {
         format!("FLOOR LEVEL: 0.00M (HAND {:.2}M)", min_hand_y)
     };
-    c.draw_text(12, 198, &flr_msg, 2, if floor_warn { 255 } else { 140 }, if floor_warn { 190 } else { 210 }, 120, 255);
+    c.draw_text(12, 238, &flr_msg, 2, if floor_warn { 255 } else { 140 }, if floor_warn { 190 } else { 210 }, 120, 255);
 }
 
 fn main() {
+    use std::fs::OpenOptions;
+    use std::io::Read;
+    use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}};
+
     println!("[VRFusion Overlay] Starting Rust VR Safety & HUD Overlay...");
 
     // Wait for SteamVR to be ready (retry OpenVR init cleanly)
@@ -477,10 +481,11 @@ fn main() {
 
     let floor_handle = vr.create_overlay("vrfusion.floor_grid", "VRFusion Floor & Obstacles");
     let hud_handle = vr.create_overlay("vrfusion.radar_hud", "VRFusion Room Radar HUD");
+    let cam_handle = vr.create_overlay("vrfusion.kinect_cam", "VRFusion Kinect Camera");
 
     if let Some(h) = floor_handle {
-        vr.set_width(h, 3.6);
-        // Lie flat on the real floor (y = 0.01m), facing upward (+Y)
+        vr.set_width(h, 4.0);
+        // Lie flat on Kinect's real floor (y = 0.01m), facing upward (+Y)
         let floor_mat = HmdMatrix34 {
             m: [
                 [1.0,  0.0, 0.0, 0.0],
@@ -488,8 +493,8 @@ fn main() {
                 [0.0, -1.0, 0.0, 0.0],
             ],
         };
-        // TrackingUniverseStanding = 1
-        vr.set_transform_absolute(h, 1, &floor_mat);
+        // TrackingUniverseRawAndUncalibrated = 2 -> matches driver_vrfusion raw Kinect coordinates 1:1
+        vr.set_transform_absolute(h, 2, &floor_mat);
         vr.set_alpha(h, 0.0);
         vr.hide(h);
     }
@@ -509,6 +514,53 @@ fn main() {
         vr.hide(h);
     }
 
+    if let Some(h) = cam_handle {
+        vr.set_width(h, 0.52);
+        // Attach to HMD (device 0) slightly right of center for Kinect passthrough view
+        let cam_mat = HmdMatrix34 {
+            m: [
+                [1.0, 0.0, 0.0,  0.26],
+                [0.0, 1.0, 0.0, -0.10],
+                [0.0, 0.0, 1.0, -1.05],
+            ],
+        };
+        vr.set_transform_device_relative(h, 0, &cam_mat);
+        vr.set_alpha(h, 0.95);
+        vr.hide(h);
+    }
+
+    // Shared Kinect Camera frame buffer (640x480 RGBA)
+    let cam_vr_enabled = Arc::new(AtomicBool::new(false));
+    let cam_frame: Arc<Mutex<(Vec<u8>, u64)>> = Arc::new(Mutex::new((vec![0u8; 640 * 480 * 4], 0)));
+    {
+        let cam_enabled_bg = Arc::clone(&cam_vr_enabled);
+        let cam_frame_bg = Arc::clone(&cam_frame);
+        thread::spawn(move || {
+            let frame_bytes = 640 * 480 * 4;
+            let mut local_buf = vec![0u8; frame_bytes];
+            loop {
+                if !cam_enabled_bg.load(Ordering::Relaxed) {
+                    thread::sleep(Duration::from_millis(100));
+                    continue;
+                }
+                match OpenOptions::new().read(true).open(r"\\.\pipe\vrfusion_kinect_cam") {
+                    Ok(mut pipe) => {
+                        while cam_enabled_bg.load(Ordering::Relaxed) {
+                            if pipe.read_exact(&mut local_buf).is_err() {
+                                break;
+                            }
+                            if let Ok(mut guard) = cam_frame_bg.lock() {
+                                guard.0.copy_from_slice(&local_buf);
+                                guard.1 = guard.1.wrapping_add(1);
+                            }
+                        }
+                    }
+                    Err(_) => thread::sleep(Duration::from_millis(250)),
+                }
+            }
+        });
+    }
+
     let radar_sock = UdpSocket::bind("127.0.0.1:9556").expect("bind 9556");
     radar_sock.set_nonblocking(true).ok();
 
@@ -525,11 +577,12 @@ fn main() {
     pkt.floor_y = 1.65;
 
     let mut floor_canvas = Canvas::new(256, 256);
-    let mut hud_canvas = Canvas::new(320, 224);
+    let mut hud_canvas = Canvas::new(320, 260);
     let mut floor_alpha: f32 = 0.0;
     let mut hud_alpha: f32 = 0.0;
+    let mut last_cam_seq: u64 = 0;
     let mut last_packet_time = Instant::now() - Duration::from_secs(10);
-    let mut raw_buf = [0u8; 4096];
+    let mut raw_buf = [0u8; 4608];
     let mut cmd_buf = [0u8; 256];
 
     loop {
@@ -537,18 +590,37 @@ fn main() {
         while let Ok((n, src)) = cmd_sock.recv_from(&mut cmd_buf) {
             let cmd = String::from_utf8_lossy(&cmd_buf[..n]).trim().to_string();
             if cmd == "PING" {
-                let resp = format!("OVERLAY_OK;RADAR={};FLOOR={};DIST={:.2}", radar_mode, floor_mode, alert_dist);
+                let cv = if cam_vr_enabled.load(Ordering::Relaxed) { 1 } else { 0 };
+                let resp = format!("OVERLAY_OK;RADAR={};FLOOR={};CAM_VR={};DIST={:.2}", radar_mode, floor_mode, cv, alert_dist);
                 cmd_sock.send_to(resp.as_bytes(), src).ok();
             } else if let Some(v) = cmd.strip_prefix("RADAR_MODE=") {
                 if let Ok(m) = v.parse::<u8>() { radar_mode = m; }
             } else if let Some(v) = cmd.strip_prefix("FLOOR_MODE=") {
                 if let Ok(m) = v.parse::<u8>() { floor_mode = m; }
+            } else if let Some(v) = cmd.strip_prefix("CAM_VR=") {
+                if let Ok(c) = v.parse::<u8>() { cam_vr_enabled.store(c != 0, Ordering::Relaxed); }
             } else if let Some(v) = cmd.strip_prefix("ALERT_DIST=") {
                 if let Ok(d) = v.parse::<f32>() { alert_dist = d.clamp(0.3, 2.0); }
             } else if cmd == "QUIT" {
                 if let Some(h) = floor_handle { vr.destroy_overlay(h); }
                 if let Some(h) = hud_handle { vr.destroy_overlay(h); }
+                if let Some(h) = cam_handle { vr.destroy_overlay(h); }
                 return;
+            }
+        }
+
+        // Update Kinect Camera VR Overlay
+        if let Some(h) = cam_handle {
+            if cam_vr_enabled.load(Ordering::Relaxed) {
+                if let Ok(guard) = cam_frame.lock() {
+                    if guard.1 != last_cam_seq && guard.1 > 0 {
+                        vr.set_raw(h, &guard.0, 640, 480);
+                        last_cam_seq = guard.1;
+                    }
+                }
+                vr.show(h);
+            } else {
+                vr.hide(h);
             }
         }
 
