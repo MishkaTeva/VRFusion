@@ -290,6 +290,7 @@ impl Canvas {
             'G' => [0x3E, 0x41, 0x49, 0x49, 0x7A],
             'H' => [0x7F, 0x08, 0x08, 0x08, 0x7F],
             'I' => [0x00, 0x41, 0x7F, 0x41, 0x00],
+            'J' => [0x20, 0x40, 0x41, 0x3F, 0x01],
             'K' => [0x7F, 0x08, 0x14, 0x22, 0x41],
             'L' => [0x7F, 0x40, 0x40, 0x40, 0x40],
             'M' => [0x7F, 0x02, 0x0C, 0x02, 0x7F],
@@ -309,6 +310,8 @@ impl Canvas {
             '-' => [0x08, 0x08, 0x08, 0x08, 0x08],
             '+' => [0x08, 0x08, 0x3E, 0x08, 0x08],
             '/' => [0x20, 0x10, 0x08, 0x04, 0x02],
+            '(' => [0x00, 0x1C, 0x22, 0x41, 0x00],
+            ')' => [0x00, 0x41, 0x22, 0x1C, 0x00],
             '!' => [0x00, 0x00, 0x5F, 0x00, 0x00],
             _   => [0x00, 0x00, 0x00, 0x00, 0x00],
         };
@@ -458,7 +461,7 @@ fn render_radar_hud(c: &mut Canvas, pkt: &VFRadarPacket, alert_dist: f32) {
     let flr_msg = if floor_warn {
         format!("FLOOR CLOSE: {:.2}M", min_hand_y)
     } else {
-        format!("FLOOR LEVEL: 0.00M (HAND {:.2}M)", min_hand_y)
+        format!("FLOOR: 0.00M  HAND: {:.2}M", min_hand_y)
     };
     c.draw_text(12, 238, &flr_msg, 2, if floor_warn { 255 } else { 140 }, if floor_warn { 190 } else { 210 }, 120, 255);
 }
@@ -642,7 +645,7 @@ fn main() {
 
         let active_stream = last_packet_time.elapsed() < Duration::from_secs(2);
         let min_hand_y = pkt.lhand_y.min(pkt.rhand_y);
-        let near_obs = active_stream && pkt.min_obs_dist < alert_dist;
+        let near_obs = active_stream && pkt.kinect_tracking != 0 && pkt.min_obs_dist < alert_dist;
         let near_floor = active_stream && pkt.kinect_tracking != 0 && min_hand_y < 0.35;
 
         let target_floor_alpha = match floor_mode {
