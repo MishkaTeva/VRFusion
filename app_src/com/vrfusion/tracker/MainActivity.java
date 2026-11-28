@@ -234,47 +234,48 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         FrameLayout eye = new FrameLayout(this);
         eye.setBackgroundColor(Color.TRANSPARENT);
 
-        // Optical Crosshair
+        // Optical Reticle (subtle modern crosshair)
         TextView crosshair = new TextView(this);
-        crosshair.setText("+");
-        crosshair.setTextSize(26);
-        crosshair.setTextColor(Color.parseColor("#8000F2FE")); // clear cyan
+        crosshair.setText("◎");
+        crosshair.setTextSize(20);
+        crosshair.setTextColor(Color.parseColor("#5500D2FF"));
         crosshair.setGravity(Gravity.CENTER);
         FrameLayout.LayoutParams crossParams = new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         crossParams.gravity = Gravity.CENTER;
         eye.addView(crosshair, crossParams);
 
-        // Eye Info Card
+        // Modern Glassmorphic Eye HUD Card
         LinearLayout infoBox = new LinearLayout(this);
         infoBox.setOrientation(LinearLayout.VERTICAL);
-        infoBox.setPadding(25, 20, 25, 20);
+        infoBox.setPadding(28, 18, 28, 18);
 
         GradientDrawable bg = new GradientDrawable();
-        bg.setColor(Color.parseColor("#90000000")); // pure deep dark
-        bg.setCornerRadius(16);
-        bg.setStroke(1, Color.parseColor("#3000F2FE"));
+        bg.setColor(Color.parseColor("#CC0B101B"));
+        bg.setCornerRadius(24);
+        bg.setStroke(2, Color.parseColor("#4500D2FF"));
         infoBox.setBackground(bg);
 
         TextView title = new TextView(this);
-        title.setText("VRFUSION HMD • " + eyeName);
+        title.setText("VRFUSION  •  " + eyeName);
         title.setTextSize(11);
-        title.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
-        title.setTextColor(Color.parseColor("#00F2FE"));
+        title.setTypeface(Typeface.SANS_SERIF, Typeface.BOLD);
+        title.setTextColor(Color.parseColor("#38BDF8"));
         infoBox.addView(title);
 
         TextView status = new TextView(this);
-        status.setText("ВИДЕОПОТОК: ОЖИДАНИЕ (120 HZ)");
+        status.setText("ПОТОК: ОЖИДАНИЕ (120 HZ)");
         status.setTextSize(10);
-        status.setTypeface(Typeface.MONOSPACE);
-        status.setTextColor(Color.parseColor("#FFB800"));
+        status.setTypeface(Typeface.SANS_SERIF, Typeface.BOLD);
+        status.setTextColor(Color.parseColor("#FBBF24"));
+        status.setPadding(0, 4, 0, 4);
         infoBox.addView(status);
 
         TextView hud = new TextView(this);
-        hud.setText("YAW: 0° | PITCH: 0° | ROLL: 0°\n120 HZ AMOLED | 2340x1080");
+        hud.setText("YAW: 0°  |  PITCH: 0°  |  ROLL: 0°\n120 HZ AMOLED  •  2340×1080");
         hud.setTextSize(10);
         hud.setTypeface(Typeface.MONOSPACE);
-        hud.setTextColor(Color.WHITE);
+        hud.setTextColor(Color.parseColor("#E2E8F0"));
         infoBox.addView(hud);
 
         FrameLayout.LayoutParams infoParams = new FrameLayout.LayoutParams(
@@ -301,47 +302,52 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     private LinearLayout buildBottomControls() {
         LinearLayout bar = new LinearLayout(this);
         bar.setOrientation(LinearLayout.HORIZONTAL);
-        bar.setPadding(20, 10, 20, 10);
+        bar.setGravity(Gravity.CENTER_VERTICAL);
+        bar.setPadding(18, 12, 18, 12);
 
         GradientDrawable barBg = new GradientDrawable();
-        barBg.setColor(Color.parseColor("#C00A0E17"));
-        barBg.setCornerRadius(20);
-        barBg.setStroke(1, Color.parseColor("#5000F2FE"));
+        barBg.setColor(Color.parseColor("#E60D121D"));
+        barBg.setCornerRadius(32);
+        barBg.setStroke(2, Color.parseColor("#5500D2FF"));
         bar.setBackground(barBg);
 
         ipInput = new EditText(this);
         ipInput.setText("192.168.31.2");
-        ipInput.setTextColor(Color.WHITE);
+        ipInput.setTextColor(Color.parseColor("#E2E8F0"));
         ipInput.setTextSize(11);
-        ipInput.setPadding(20, 10, 20, 10);
+        ipInput.setPadding(16, 8, 16, 8);
         ipInput.setTypeface(Typeface.MONOSPACE);
+        GradientDrawable ipBg = new GradientDrawable();
+        ipBg.setColor(Color.parseColor("#1E293B"));
+        ipBg.setCornerRadius(16);
+        ipInput.setBackground(ipBg);
         bar.addView(ipInput);
 
-        startBtn = createStyledButton("СТАРТ", Color.parseColor("#00C853"));
+        startBtn = createStyledButton("▶ СТАРТ", Color.parseColor("#059669"));
         startBtn.setOnClickListener(this);
         bar.addView(startBtn);
 
-        centerBtn = createStyledButton("ЦЕНТР", Color.parseColor("#00B0FF"));
+        centerBtn = createStyledButton("🎯 ЦЕНТР", Color.parseColor("#0284C7"));
         centerBtn.setOnClickListener(this);
         bar.addView(centerBtn);
 
-        micBtn = createStyledButton("МИКРОФОН", Color.parseColor("#37474F"));
+        micBtn = createStyledButton("🎙 МИК", Color.parseColor("#334155"));
         micBtn.setOnClickListener(this);
         bar.addView(micBtn);
 
-        hudBtn = createStyledButton("HUD", Color.parseColor("#7C4DFF"));
+        hudBtn = createStyledButton("HUD", Color.parseColor("#6366F1"));
         hudBtn.setOnClickListener(this);
         bar.addView(hudBtn);
 
-        flipBtn = createStyledButton("180°", Color.parseColor("#E65100"));
+        flipBtn = createStyledButton("180°", Color.parseColor("#D97706"));
         flipBtn.setOnClickListener(this);
         bar.addView(flipBtn);
 
-        settingsBtn = createStyledButton("ГЛАЗА ⚙", Color.parseColor("#FF6D00"));
+        settingsBtn = createStyledButton("⚙ ЛИНЗЫ", Color.parseColor("#EA580C"));
         settingsBtn.setOnClickListener(this);
         bar.addView(settingsBtn);
 
-        camBtn = createStyledButton("📷 КАМЕРА", Color.parseColor("#00838F"));
+        camBtn = createStyledButton("📷 КАМЕРА", Color.parseColor("#0F766E"));
         camBtn.setOnClickListener(this);
         bar.addView(camBtn);
 
@@ -353,17 +359,18 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         btn.setText(text);
         btn.setTextSize(10);
         btn.setTextColor(Color.WHITE);
-        btn.setTypeface(Typeface.DEFAULT_BOLD);
-        btn.setPadding(25, 8, 25, 8);
+        btn.setTypeface(Typeface.SANS_SERIF, Typeface.BOLD);
+        btn.setAllCaps(false);
+        btn.setPadding(22, 10, 22, 10);
 
         GradientDrawable gd = new GradientDrawable();
         gd.setColor(color);
-        gd.setCornerRadius(14);
+        gd.setCornerRadius(22);
         btn.setBackground(gd);
 
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lp.leftMargin = 10;
+        lp.leftMargin = 8;
         btn.setLayoutParams(lp);
         return btn;
     }

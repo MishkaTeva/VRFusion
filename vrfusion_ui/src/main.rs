@@ -1,0 +1,761 @@
+#![windows_subsystem = "windows"]
+
+use eframe::egui;
+use std::net::UdpSocket;
+use std::os::windows::process::CommandExt;
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const DRIVER_PORT: u16 = 9555;
+const PHONE_PORT: u16 = 9552;
+const OVERLAY_PORT: u16 = 9557;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Tab {
+    Dashboard,
+    Optics,
+    Kinect,
+    Overlay,
+}
+
+#[derive(Clone)]
+struct AppState {
+    // Connection & Status
+    driver_ok: bool,
+    overlay_ok: bool,
+    phone_connected: bool,
+    conn_type: String,
+    serial: String,
+    phone_ip: String,
+    imu_alive: bool,
+    batt: Option<i32>,
+    batt_charging: bool,
+
+    // Telemetry
+    yaw: f32,
+    pitch: f32,
+    roll: f32,
+    kinect_tracking: bool,
+    kinect_mirror: bool,
+    kinect_tilt: i32,
+    kinect_seated: bool,
+    kinect_height: f32,
+    kinect_auto_tilt: bool,
+    kinect_motor_locked: bool,
+    cam_mode: i32,
+    kx: f32,
+    ky: f32,
+    kz: f32,
+    kpitch: f32,
+    kroll: f32,
+    obs_dist: f32,
+
+    // Overlay state
+    radar_mode: i32,
+    floor_mode: i32,
+    cam_vr: bool,
+    alert_dist: f32,
+
+    // Local UI slider states
+    ipd_mm: f32,
+    ipd_shift: i32,
+    lens_scale: f32,
+    offset_y: i32,
+    divider_px: i32,
+    hud_scale: f32,
+    flip_180: bool,
+    roll_inv: bool,
+    mic_on: bool,
+    tilt_target: i32,
+
+    last_log: String,
+}
+
+impl Default for AppState {
+    fn default() -> Self {
+        Self {
+            driver_ok: false,
+            overlay_ok: false,
+            phone_connected: false,
+            conn_type: "NONE".into(),
+            serial: "R5CRC476JPV".into(),
+            phone_ip: "192.168.31.6".into(),
+            imu_alive: false,
+            batt: None,
+            batt_charging: false,
+            yaw: 0.0,
+            pitch: 0.0,
+            roll: 0.0,
+            kinect_tracking: false,
+            kinect_mirror: false,
+            kinect_tilt: 0,
+            kinect_seated: false,
+            kinect_height: 0.0,
+            kinect_auto_tilt: true,
+            kinect_motor_locked: false,
+            cam_mode: 0,
+            kx: 0.0,
+            ky: -1.0,
+            kz: 0.0,
+            kpitch: 0.0,
+            kroll: 0.0,
+            obs_dist: 99.0,
+            radar_mode: 1,
+            floor_mode: 1,
+            cam_vr: false,
+            alert_dist: 0.85,
+            ipd_mm: 63.0,
+            ipd_shift: 0,
+            lens_scale: 1.0,
+            offset_y: 0,
+            divider_px: 0,
+            hud_scale: 1.0,
+            flip_180: false,
+            roll_inv: false,
+            mic_on: false,
+            tilt_target: 0,
+            last_log: "Панель управления готова.".into(),
+        }
+    }
+}
+
+fn vr_root_dir() -> String {
+    if let Ok(exe) = std::env::current_exe() {
+        // Check if running from vrfusion_ui/target/release/vrfusion_ui.exe or repo root
+        for anc in exe.ancestors() {
+            if anc.join("Start_VR_Session.bat").exists() {
+                return anc.to_string_lossy().to_string();
+            }
+        }
+    }
+    r"F:\source\repos\VRFusion".to_string()
+}
+
+fn send_udp(port: u16, msg: &str) {
+    let msg = msg.to_string();
+    thread::spawn(move || {
+        if let Ok(s) = UdpSocket::bind("0.0.0.0:0") {
+            let _ = s.set_write_timeout(Some(Duration::from_millis(150)));
+            let _ = s.send_to(msg.as_bytes(), format!("127.0.0.1:{}", port));
+        }
+    });
+}
+
+fn send_phone_cmd(phone_ip: &str, cmd: &str) {
+    let ip = phone_ip.to_string();
+    let payload = format!("{}\n", cmd);
+    thread::spawn(move || {
+        if let Ok(s) = UdpSocket::bind("0.0.0.0:0") {
+            let _ = s.send_to(payload.as_bytes(), format!("127.0.0.1:{}", PHONE_PORT));
+            if !ip.is_empty() && !ip.starts_with("127.") {
+                let _ = s.send_to(payload.as_bytes(), format!("{}:{}", ip, PHONE_PORT));
+            }
+        }
+    });
+}
+
+fn start_telemetry_thread(state: Arc<Mutex<AppState>>, root: String) {
+    thread::spawn(move || {
+        let adb_path = format!(r"{}\platform-tools\adb.exe", root);
+        let mut last_adb = Instant::now() - Duration::from_secs(10);
+        let mut last_batt = Instant::now() - Duration::from_secs(10);
+
+        loop {
+            // 1. Poll Driver (9555)
+            let mut drv_ok = false;
+            if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
+                let _ = sock.set_read_timeout(Some(Duration::from_millis(250)));
+                if sock.send_to(b"GET_STAT", format!("127.0.0.1:{}", DRIVER_PORT)).is_ok() {
+                    let mut buf = [0u8; 1024];
+                    if let Ok((n, _)) = sock.recv_from(&mut buf) {
+                        let resp = String::from_utf8_lossy(&buf[..n]);
+                        if let Some(body) = resp.strip_prefix("STAT:") {
+                            drv_ok = true;
+                            if let Ok(mut st) = state.lock() {
+                                for pair in body.trim().split(';') {
+                                    if let Some((k, v)) = pair.split_once('=') {
+                                        match k {
+                                            "YAW" => if let Ok(x) = v.parse() { st.yaw = x; },
+                                            "PITCH" => if let Ok(x) = v.parse() { st.pitch = x; },
+                                            "ROLL" => if let Ok(x) = v.parse() { st.roll = x; },
+                                            "KINECT" => st.kinect_tracking = v == "1",
+                                            "KMIRROR" => st.kinect_mirror = v == "1",
+                                            "TILT" => if let Ok(x) = v.parse() { st.kinect_tilt = x; },
+                                            "SEATED" => st.kinect_seated = v == "1",
+                                            "HEIGHT" => if let Ok(x) = v.parse() { st.kinect_height = x; },
+                                            "AUTOTILT" => st.kinect_auto_tilt = v == "1",
+                                            "CAM" => if let Ok(x) = v.parse() { st.cam_mode = x; },
+                                            "KX" => if let Ok(x) = v.parse() { st.kx = x; },
+                                            "KY" => if let Ok(x) = v.parse() { st.ky = x; },
+                                            "KZ" => if let Ok(x) = v.parse() { st.kz = x; },
+                                            "KPITCH" => if let Ok(x) = v.parse() { st.kpitch = x; },
+                                            "KROLL" => if let Ok(x) = v.parse() { st.kroll = x; },
+                                            "MLOCK" => st.kinect_motor_locked = v == "1",
+                                            "PHONE_IP" => if !v.is_empty() && !v.starts_with("127.") { st.phone_ip = v.to_string(); },
+                                            "IMU_ALIVE" => st.imu_alive = v == "1",
+                                            "OBS" => if let Ok(x) = v.parse() { st.obs_dist = x; },
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 2. Poll Rust VR Overlay (9557)
+            let mut ovl_ok = false;
+            if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
+                let _ = sock.set_read_timeout(Some(Duration::from_millis(150)));
+                if sock.send_to(b"PING", format!("127.0.0.1:{}", OVERLAY_PORT)).is_ok() {
+                    let mut buf = [0u8; 256];
+                    if let Ok((n, _)) = sock.recv_from(&mut buf) {
+                        let resp = String::from_utf8_lossy(&buf[..n]);
+                        if resp.starts_with("OVERLAY_OK") {
+                            ovl_ok = true;
+                            if let Ok(mut st) = state.lock() {
+                                for pair in resp.trim().split(';') {
+                                    if let Some((k, v)) = pair.split_once('=') {
+                                        match k {
+                                            "RADAR" => if let Ok(x) = v.parse() { st.radar_mode = x; },
+                                            "FLOOR" => if let Ok(x) = v.parse() { st.floor_mode = x; },
+                                            "CAM_VR" => st.cam_vr = v == "1",
+                                            "DIST" => if let Ok(x) = v.parse() { st.alert_dist = x; },
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 3. Poll ADB connection & real phone battery
+            let mut active_serial = String::new();
+            if last_adb.elapsed() >= Duration::from_secs(2) && std::path::Path::new(&adb_path).exists() {
+                last_adb = Instant::now();
+                let out = Command::new(&adb_path)
+                    .arg("devices")
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .output();
+                if let Ok(o) = out {
+                    let txt = String::from_utf8_lossy(&o.stdout);
+                    let mut usb_dev = None;
+                    let mut wifi_dev = None;
+                    for line in txt.lines() {
+                        if line.contains("192.168.31.124") || line.starts_with("List of") {
+                            continue;
+                        }
+                        let parts: Vec<&str> = line.split_whitespace().collect();
+                        if parts.len() >= 2 && parts[1] == "device" {
+                            if !parts[0].contains(':') {
+                                usb_dev = Some(parts[0].to_string());
+                            } else {
+                                wifi_dev = Some(parts[0].to_string());
+                            }
+                        }
+                    }
+                    if let Ok(mut st) = state.lock() {
+                        if let Some(u) = usb_dev {
+                            st.serial = u.clone();
+                            st.conn_type = "USB".into();
+                            st.phone_connected = true;
+                            active_serial = u;
+                        } else if let Some(w) = wifi_dev {
+                            st.serial = w.clone();
+                            st.conn_type = "WI-FI (ADB)".into();
+                            st.phone_connected = true;
+                            active_serial = w;
+                        } else if st.imu_alive {
+                            st.conn_type = "WI-FI".into();
+                            st.phone_connected = true;
+                        } else {
+                            st.conn_type = "NONE".into();
+                            st.phone_connected = false;
+                        }
+                    }
+                }
+            } else if let Ok(st) = state.lock() {
+                if st.phone_connected {
+                    active_serial = st.serial.clone();
+                }
+            }
+
+            if !active_serial.is_empty() && last_batt.elapsed() >= Duration::from_secs(5) {
+                last_batt = Instant::now();
+                if let Ok(o) = Command::new(&adb_path)
+                    .args(["-s", &active_serial, "shell", "dumpsys", "battery"])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .output()
+                {
+                    let txt = String::from_utf8_lossy(&o.stdout);
+                    let mut lvl: Option<i32> = None;
+                    let mut chg = false;
+                    for l in txt.lines() {
+                        let t = l.trim();
+                        if let Some(rest) = t.strip_prefix("level:") {
+                            if let Ok(v) = rest.trim().parse::<i32>() {
+                                lvl = Some(v);
+                            }
+                        } else if t.contains("AC powered: true") || t.contains("USB powered: true") || t.contains("Wireless powered: true") {
+                            chg = true;
+                        }
+                    }
+                    if let Some(b) = lvl {
+                        if let Ok(mut st) = state.lock() {
+                            st.batt = Some(b);
+                            st.batt_charging = chg;
+                        }
+                        if drv_ok {
+                            send_udp(DRIVER_PORT, &format!("PHONE_BATT {} {}", b, if chg { 1 } else { 0 }));
+                        }
+                    }
+                }
+            }
+
+            if let Ok(mut st) = state.lock() {
+                st.driver_ok = drv_ok;
+                st.overlay_ok = ovl_ok;
+            }
+
+            thread::sleep(Duration::from_millis(350));
+        }
+    });
+}
+
+struct VRFusionApp {
+    state: Arc<Mutex<AppState>>,
+    tab: Tab,
+    root_dir: String,
+}
+
+impl VRFusionApp {
+    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        // Load Segoe UI font for crisp Cyrillic rendering
+        let mut fonts = egui::FontDefinitions::default();
+        if let Ok(font_bytes) = std::fs::read(r"C:\Windows\Fonts\segoeui.ttf") {
+            fonts.font_data.insert("segoeui".to_owned(), egui::FontData::from_owned(font_bytes));
+            fonts.families.entry(egui::FontFamily::Proportional).or_default().insert(0, "segoeui".to_owned());
+            fonts.families.entry(egui::FontFamily::Monospace).or_default().insert(0, "segoeui".to_owned());
+        }
+        cc.egui_ctx.set_fonts(fonts);
+
+        let mut visuals = egui::Visuals::dark();
+        visuals.window_fill = egui::Color32::from_rgb(11, 14, 20);
+        visuals.panel_fill = egui::Color32::from_rgb(11, 14, 20);
+        visuals.widgets.noninteractive.bg_fill = egui::Color32::from_rgb(20, 25, 36);
+        visuals.widgets.inactive.bg_fill = egui::Color32::from_rgb(28, 35, 50);
+        visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(38, 48, 68);
+        visuals.widgets.active.bg_fill = egui::Color32::from_rgb(0, 160, 210);
+        visuals.selection.bg_fill = egui::Color32::from_rgb(0, 180, 230);
+        cc.egui_ctx.set_visuals(visuals);
+
+        let root_dir = vr_root_dir();
+        let state = Arc::new(Mutex::new(AppState::default()));
+        start_telemetry_thread(Arc::clone(&state), root_dir.clone());
+
+        Self {
+            state,
+            tab: Tab::Dashboard,
+            root_dir,
+        }
+    }
+
+    fn status_pill(ui: &mut egui::Ui, label: &str, ok: bool, ok_color: egui::Color32) {
+        let bg = if ok { ok_color.linear_multiply(0.18) } else { egui::Color32::from_rgb(30, 36, 48) };
+        let fg = if ok { ok_color } else { egui::Color32::from_rgb(148, 163, 184) };
+        egui::Frame::none()
+            .fill(bg)
+            .rounding(egui::Rounding::same(8.0))
+            .stroke(egui::Stroke::new(1.0, if ok { ok_color } else { egui::Color32::from_rgb(51, 65, 85) }))
+            .inner_margin(egui::Margin::symmetric(10.0, 5.0))
+            .show(ui, |ui| {
+                ui.label(egui::RichText::new(label).color(fg).strong().size(12.0));
+            });
+    }
+
+    fn card(ui: &mut egui::Ui, title: &str, add_contents: impl FnOnce(&mut egui::Ui)) {
+        egui::Frame::none()
+            .fill(egui::Color32::from_rgb(19, 24, 34))
+            .rounding(egui::Rounding::same(12.0))
+            .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(38, 47, 66)))
+            .inner_margin(egui::Margin::same(14.0))
+            .show(ui, |ui| {
+                ui.label(egui::RichText::new(title).color(egui::Color32::from_rgb(0, 210, 255)).strong().size(14.0));
+                ui.add_space(8.0);
+                add_contents(ui);
+            });
+    }
+}
+
+impl eframe::App for VRFusionApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        ctx.request_repaint_after(Duration::from_millis(120));
+        let mut st = self.state.lock().unwrap().clone();
+
+        // Top Header
+        egui::TopBottomPanel::top("top_bar")
+            .frame(egui::Frame::none().fill(egui::Color32::from_rgb(15, 19, 28)).inner_margin(egui::Margin::symmetric(16.0, 12.0)))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(egui::RichText::new("VRFUSION CONTROL CENTER").size(18.0).strong().color(egui::Color32::WHITE));
+                        ui.label(egui::RichText::new("Samsung S21 FE • 120Hz • SteamVR • Kinect 360 FBT • Rust HUD").size(11.5).color(egui::Color32::from_rgb(148, 163, 184)));
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let batt_txt = match st.batt {
+                            Some(b) => format!("Батарея: {}%{}", b, if st.batt_charging { " ⚡" } else { "" }),
+                            None => "Батарея: —".into(),
+                        };
+                        let batt_col = match st.batt {
+                            Some(b) if b >= 50 => egui::Color32::from_rgb(52, 211, 153),
+                            Some(b) if b >= 20 => egui::Color32::from_rgb(251, 191, 36),
+                            Some(_) => egui::Color32::from_rgb(248, 113, 113),
+                            None => egui::Color32::from_rgb(148, 163, 184),
+                        };
+                        Self::status_pill(ui, &batt_txt, st.batt.is_some(), batt_col);
+                        Self::status_pill(ui, if st.overlay_ok { "VR Оверлей: ON" } else { "VR Оверлей: OFF" }, st.overlay_ok, egui::Color32::from_rgb(56, 189, 248));
+                        Self::status_pill(ui, if st.driver_ok { "SteamVR: OK" } else { "SteamVR: OFF" }, st.driver_ok, egui::Color32::from_rgb(52, 211, 153));
+                        let phone_lbl = if st.phone_connected { format!("Телефон: {}", st.conn_type) } else { "Телефон: OFF".into() };
+                        Self::status_pill(ui, &phone_lbl, st.phone_connected, egui::Color32::from_rgb(52, 211, 153));
+                    });
+                });
+            });
+
+        // Bottom Status Log
+        egui::TopBottomPanel::bottom("log_bar")
+            .frame(egui::Frame::none().fill(egui::Color32::from_rgb(15, 19, 28)).inner_margin(egui::Margin::symmetric(16.0, 8.0)))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("СТАТУС:").strong().size(11.5).color(egui::Color32::from_rgb(100, 116, 139)));
+                    ui.label(egui::RichText::new(&st.last_log).size(12.0).color(egui::Color32::from_rgb(203, 213, 225)));
+                });
+            });
+
+        // Left Sidebar Navigation
+        egui::SidePanel::left("sidebar")
+            .exact_width(195.0)
+            .frame(egui::Frame::none().fill(egui::Color32::from_rgb(14, 18, 26)).inner_margin(egui::Margin::same(12.0)))
+            .show(ctx, |ui| {
+                ui.add_space(6.0);
+                let mut nav_btn = |tab: Tab, label: &str| {
+                    let selected = self.tab == tab;
+                    let fill = if selected { egui::Color32::from_rgb(0, 130, 180) } else { egui::Color32::TRANSPARENT };
+                    let btn = egui::Button::new(egui::RichText::new(label).size(13.5).strong().color(if selected { egui::Color32::WHITE } else { egui::Color32::from_rgb(180, 195, 215) }))
+                        .fill(fill)
+                        .rounding(8.0)
+                        .min_size(egui::vec2(170.0, 38.0));
+                    if ui.add(btn).clicked() {
+                        self.tab = tab;
+                    }
+                    ui.add_space(4.0);
+                };
+
+                nav_btn(Tab::Dashboard, "🏠  Главная");
+                nav_btn(Tab::Optics,    "🥽  Шлем и Линзы");
+                nav_btn(Tab::Kinect,    "🦴  Kinect 360 FBT");
+                nav_btn(Tab::Overlay,   "🛡  VR Оверлей (Rust)");
+
+                ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
+                    let stop_btn = egui::Button::new(egui::RichText::new("⏹  Остановить VR").strong().color(egui::Color32::WHITE))
+                        .fill(egui::Color32::from_rgb(185, 28, 28))
+                        .rounding(8.0)
+                        .min_size(egui::vec2(170.0, 36.0));
+                    if ui.add(stop_btn).clicked() {
+                        let bat = format!(r"{}\Stop_VR_Session.bat", self.root_dir);
+                        let _ = Command::new("cmd").args(["/c", &bat]).creation_flags(CREATE_NO_WINDOW).spawn();
+                        self.state.lock().unwrap().last_log = "Остановка VR-сессии и ИК-подсветки Kinect...".into();
+                    }
+                    ui.add_space(6.0);
+                    let start_btn = egui::Button::new(egui::RichText::new("▶  Запустить VR").strong().color(egui::Color32::WHITE))
+                        .fill(egui::Color32::from_rgb(5, 150, 105))
+                        .rounding(8.0)
+                        .min_size(egui::vec2(170.0, 38.0));
+                    if ui.add(start_btn).clicked() {
+                        let bat = format!(r"{}\Start_VR_Session.bat", self.root_dir);
+                        let _ = Command::new("cmd").args(["/c", "start", "", &bat]).spawn();
+                        self.state.lock().unwrap().last_log = "Запуск VR-сессии...".into();
+                    }
+                });
+            });
+
+        // Main Content Area
+        egui::CentralPanel::default().show(ctx, |ui| {
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                ui.add_space(6.0);
+                match self.tab {
+                    Tab::Dashboard => {
+                        ui.columns(2, |cols| {
+                            Self::card(&mut cols[0], "Ориентация шлема (120Hz IMU)", |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(egui::RichText::new(format!("Yaw: {:+.1}°", st.yaw)).size(15.0).strong().color(egui::Color32::from_rgb(56, 189, 248)));
+                                    ui.add_space(12.0);
+                                    ui.label(egui::RichText::new(format!("Pitch: {:+.1}°", st.pitch)).size(15.0).strong().color(egui::Color32::from_rgb(52, 211, 153)));
+                                    ui.add_space(12.0);
+                                    ui.label(egui::RichText::new(format!("Roll: {:+.1}°", st.roll)).size(15.0).strong().color(egui::Color32::from_rgb(251, 191, 36)));
+                                });
+                                ui.add_space(10.0);
+                                if ui.add(egui::Button::new("🎯 Центрировать взгляд (Recenter)").min_size(egui::vec2(240.0, 34.0))).clicked() {
+                                    send_phone_cmd(&st.phone_ip, "RECENTER");
+                                    self.state.lock().unwrap().last_log = "Центр взгляда сброшен.".into();
+                                }
+                            });
+
+                            Self::card(&mut cols[1], "Kinect 360 & Безопасность комнаты", |ui| {
+                                let k_txt = if st.kinect_tracking { "Скелет: ЗАХВАЧЕН (8/8 трекеров)" } else { "Скелет: ожидание игрока..." };
+                                let k_col = if st.kinect_tracking { egui::Color32::from_rgb(52, 211, 153) } else { egui::Color32::from_rgb(251, 191, 36) };
+                                ui.label(egui::RichText::new(k_txt).strong().size(14.0).color(k_col));
+                                ui.add_space(4.0);
+                                let obs_txt = if st.obs_dist < st.alert_dist {
+                                    format!("⚠ Препятствие рядом: {:.2} м!", st.obs_dist)
+                                } else if st.obs_dist < 5.0 {
+                                    format!("Ближайший объект: {:.2} м", st.obs_dist)
+                                } else {
+                                    "Пространство вокруг чистое".into()
+                                };
+                                ui.label(egui::RichText::new(obs_txt).size(13.0).color(if st.obs_dist < st.alert_dist { egui::Color32::from_rgb(248, 113, 113) } else { egui::Color32::from_rgb(203, 213, 225) }));
+                                ui.add_space(4.0);
+                                ui.label(egui::RichText::new(format!("Наклон: {:+}° (Физ: {:+.1}°) • Крен: {:+.1}°", st.kinect_tilt, st.kpitch, st.kroll)).size(12.0).color(egui::Color32::from_rgb(148, 163, 184)));
+                            });
+                        });
+
+                        ui.add_space(12.0);
+                        Self::card(ui, "Быстрые действия", |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                if ui.button("🚀 Открыть приложение на телефоне").clicked() {
+                                    let adb = format!(r"{}\platform-tools\adb.exe", self.root_dir);
+                                    let ser = st.serial.clone();
+                                    thread::spawn(move || {
+                                        let _ = Command::new(&adb)
+                                            .args(["-s", &ser, "shell", "am start -n com.vrfusion.tracker/.MainActivity"])
+                                            .creation_flags(CREATE_NO_WINDOW)
+                                            .status();
+                                    });
+                                    self.state.lock().unwrap().last_log = "Запуск VRFusion на телефоне...".into();
+                                }
+                                if ui.button("📡 Включить/Выкл Микрофон (WO Mic)").clicked() {
+                                    st.mic_on = !st.mic_on;
+                                    self.state.lock().unwrap().mic_on = st.mic_on;
+                                    send_phone_cmd(&st.phone_ip, if st.mic_on { "MIC_ON" } else { "MIC_OFF" });
+                                }
+                                if ui.button("🎥 Камера Kinect в VR").clicked() {
+                                    let next = !st.cam_vr;
+                                    send_udp(OVERLAY_PORT, &format!("CAM_VR={}", if next { 1 } else { 0 }));
+                                    if next && st.cam_mode == 0 {
+                                        send_udp(DRIVER_PORT, "SET_CAM_MODE 1");
+                                    }
+                                    self.state.lock().unwrap().cam_vr = next;
+                                }
+                            });
+                        });
+                    }
+
+                    Tab::Optics => {
+                        Self::card(ui, "Оптика и дисплей телефона", |ui| {
+                            let mut changed_ipd = false;
+                            ui.horizontal(|ui| {
+                                ui.label("Межзрачковое расстояние (IPD, мм):");
+                                if ui.add(egui::Slider::new(&mut st.ipd_mm, 50.0..=80.0).step_by(0.5)).changed() {
+                                    changed_ipd = true;
+                                }
+                            });
+                            if changed_ipd {
+                                self.state.lock().unwrap().ipd_mm = st.ipd_mm;
+                                send_udp(DRIVER_PORT, &format!("SET_IPD {:.4}", st.ipd_mm / 1000.0));
+                            }
+
+                            let mut changed_scale = false;
+                            ui.horizontal(|ui| {
+                                ui.label("Масштаб изображения под линзы:");
+                                if ui.add(egui::Slider::new(&mut st.lens_scale, 0.50..=1.30).step_by(0.01)).changed() {
+                                    changed_scale = true;
+                                }
+                            });
+                            if changed_scale {
+                                self.state.lock().unwrap().lens_scale = st.lens_scale;
+                                send_phone_cmd(&st.phone_ip, &format!("SCALE {:.2}", st.lens_scale));
+                            }
+
+                            let mut changed_off = false;
+                            ui.horizontal(|ui| {
+                                ui.label("Вертикальное смещение (px):");
+                                if ui.add(egui::Slider::new(&mut st.offset_y, -300..=300)).changed() {
+                                    changed_off = true;
+                                }
+                            });
+                            if changed_off {
+                                self.state.lock().unwrap().offset_y = st.offset_y;
+                                send_phone_cmd(&st.phone_ip, &format!("OFFSET_Y {}", st.offset_y));
+                            }
+
+                            let mut changed_div = false;
+                            ui.horizontal(|ui| {
+                                ui.label("Ширина разделителя (px):");
+                                if ui.add(egui::Slider::new(&mut st.divider_px, 0..=200)).changed() {
+                                    changed_div = true;
+                                }
+                            });
+                            if changed_div {
+                                self.state.lock().unwrap().divider_px = st.divider_px;
+                                send_phone_cmd(&st.phone_ip, &format!("DIVIDER {}", st.divider_px));
+                            }
+
+                            let mut changed_hud = false;
+                            ui.horizontal(|ui| {
+                                ui.label("Масштаб HUD на телефоне:");
+                                if ui.add(egui::Slider::new(&mut st.hud_scale, 0.50..=1.50).step_by(0.05)).changed() {
+                                    changed_hud = true;
+                                }
+                            });
+                            if changed_hud {
+                                self.state.lock().unwrap().hud_scale = st.hud_scale;
+                                send_phone_cmd(&st.phone_ip, &format!("UI_SCALE {:.2}", st.hud_scale));
+                            }
+
+                            ui.add_space(10.0);
+                            ui.horizontal(|ui| {
+                                if ui.button("🔄 Перевернуть 180°").clicked() {
+                                    st.flip_180 = !st.flip_180;
+                                    self.state.lock().unwrap().flip_180 = st.flip_180;
+                                    send_phone_cmd(&st.phone_ip, "FLIP_180");
+                                }
+                                if ui.button("🔁 Инверсия Roll").clicked() {
+                                    st.roll_inv = !st.roll_inv;
+                                    self.state.lock().unwrap().roll_inv = st.roll_inv;
+                                    send_phone_cmd(&st.phone_ip, if st.roll_inv { "ROLL_INV 1" } else { "ROLL_INV 0" });
+                                }
+                                if ui.button("↺ Сброс настроек линз").clicked() {
+                                    {
+                                        let mut g = self.state.lock().unwrap();
+                                        g.ipd_mm = 63.0; g.lens_scale = 1.0; g.offset_y = 0; g.divider_px = 0; g.hud_scale = 1.0;
+                                    }
+                                    send_udp(DRIVER_PORT, "SET_IPD 0.0630");
+                                    send_phone_cmd(&st.phone_ip, "SCALE 1.0");
+                                    send_phone_cmd(&st.phone_ip, "OFFSET_Y 0");
+                                    send_phone_cmd(&st.phone_ip, "DIVIDER 0");
+                                }
+                            });
+                        });
+                    }
+
+                    Tab::Kinect => {
+                        Self::card(ui, "Kinect 360 Full Body Tracking", |ui| {
+                            ui.horizontal(|ui| {
+                                let mode_lbl = if st.kinect_seated { "Режим: СИДЯ (Seated)" } else { "Режим: СТОЯ (Полный FBT)" };
+                                if ui.button(mode_lbl).clicked() {
+                                    send_udp(DRIVER_PORT, "TOGGLE_KINECT_SEATED");
+                                }
+                                let mir_lbl = if st.kinect_mirror { "Зеркало: ВКЛ" } else { "Зеркало: ВЫКЛ" };
+                                if ui.button(mir_lbl).clicked() {
+                                    send_udp(DRIVER_PORT, "TOGGLE_KINECT_MIRROR");
+                                }
+                                let at_lbl = if st.kinect_auto_tilt { "🎯 Авто-фокус: ВКЛ" } else { "🎯 Авто-фокус: ВЫКЛ" };
+                                if ui.button(at_lbl).clicked() {
+                                    send_udp(DRIVER_PORT, "TOGGLE_KINECT_AUTO_TILT");
+                                }
+                                let lk_lbl = if st.kinect_motor_locked { "🔒 Мотор: БЛОК" } else { "🔓 Мотор: РАЗРЕШЁН" };
+                                if ui.button(lk_lbl).clicked() {
+                                    send_udp(DRIVER_PORT, "TOGGLE_KINECT_MOTOR_LOCK");
+                                }
+                            });
+
+                            ui.add_space(10.0);
+                            ui.horizontal(|ui| {
+                                ui.label(format!("Наклон мотора (текущий: {:+}°):", st.kinect_tilt));
+                                if ui.add(egui::Slider::new(&mut st.tilt_target, -27..=27)).changed() {
+                                    self.state.lock().unwrap().tilt_target = st.tilt_target;
+                                    send_udp(DRIVER_PORT, &format!("KINECT_TILT_SET {}", st.tilt_target));
+                                }
+                                if ui.button("Горизонт (0°)").clicked() {
+                                    self.state.lock().unwrap().tilt_target = 0;
+                                    send_udp(DRIVER_PORT, "KINECT_TILT_ZERO");
+                                }
+                            });
+
+                            ui.add_space(8.0);
+                            ui.horizontal(|ui| {
+                                ui.label(format!("Коррекция уровня пола: {:+.2} м", st.kinect_height));
+                                if ui.button("+5 см").clicked() { send_udp(DRIVER_PORT, "KINECT_HEIGHT_UP"); }
+                                if ui.button("Сброс (0)").clicked() { send_udp(DRIVER_PORT, "KINECT_HEIGHT_ZERO"); }
+                                if ui.button("-5 см").clicked() { send_udp(DRIVER_PORT, "KINECT_HEIGHT_DOWN"); }
+                            });
+
+                            ui.add_space(8.0);
+                            let cam_names = ["ВЫКЛ", "RGB Цвет", "3D Глубина", "ИК Ночь", "PIP Окно"];
+                            let cur_cam = cam_names.get(st.cam_mode as usize).copied().unwrap_or("ВЫКЛ");
+                            ui.horizontal(|ui| {
+                                ui.label(format!("Режим камеры: {}", cur_cam));
+                                if ui.button("Переключить режим камеры").clicked() {
+                                    send_udp(DRIVER_PORT, "TOGGLE_CAM_MODE");
+                                }
+                            });
+                        });
+                    }
+
+                    Tab::Overlay => {
+                        Self::card(ui, "Rust VR Оверлей: Радар препятствий, Пол и Камера в VR", |ui| {
+                            let mode_txt = ["ВЫКЛ", "АВТО (при сближении)", "ВСЕГДА ВКЛ"];
+                            ui.horizontal(|ui| {
+                                ui.label("🛡 Радар комнаты в VR:");
+                                for (m, name) in mode_txt.iter().enumerate() {
+                                    if ui.selectable_label(st.radar_mode == m as i32, *name).clicked() {
+                                        send_udp(OVERLAY_PORT, &format!("RADAR_MODE={}", m));
+                                    }
+                                }
+                            });
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                ui.label("🌐 Сетка пола и объектов в VR:");
+                                for (m, name) in mode_txt.iter().enumerate() {
+                                    if ui.selectable_label(st.floor_mode == m as i32, *name).clicked() {
+                                        send_udp(OVERLAY_PORT, &format!("FLOOR_MODE={}", m));
+                                    }
+                                }
+                            });
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                ui.label("🎥 Камера Kinect (Passthrough) в VR:");
+                                if ui.selectable_label(!st.cam_vr, "ВЫКЛ").clicked() {
+                                    send_udp(OVERLAY_PORT, "CAM_VR=0");
+                                }
+                                if ui.selectable_label(st.cam_vr, "ВКЛ").clicked() {
+                                    send_udp(OVERLAY_PORT, "CAM_VR=1");
+                                    if st.cam_mode == 0 {
+                                        send_udp(DRIVER_PORT, "SET_CAM_MODE 1");
+                                    }
+                                }
+                            });
+                            ui.add_space(10.0);
+                            ui.horizontal(|ui| {
+                                ui.label("Дистанция предупреждения (м):");
+                                if ui.add(egui::Slider::new(&mut st.alert_dist, 0.30..=2.00).step_by(0.05)).changed() {
+                                    self.state.lock().unwrap().alert_dist = st.alert_dist;
+                                    send_udp(OVERLAY_PORT, &format!("ALERT_DIST={:.2}", st.alert_dist));
+                                }
+                            });
+                        });
+                    }
+                }
+            });
+        });
+    }
+}
+
+fn main() -> eframe::Result<()> {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([1020.0, 680.0])
+            .with_min_inner_size([860.0, 580.0]),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "VRFusion Control Center",
+        options,
+        Box::new(|cc| Ok(Box::new(VRFusionApp::new(cc)))),
+    )
+}

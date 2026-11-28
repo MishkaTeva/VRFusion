@@ -122,17 +122,25 @@ if ((Test-Path $overlayExe) -and !(Get-Process -Name 'vrfusion_overlay' -ErrorAc
     Start-Process -FilePath $overlayExe -WorkingDirectory $PSScriptRoot -WindowStyle Hidden
 }
 
-# Auto-launch VRFusion Control Center UI if no visible window is already open
-$uiVisible = Get-Process -Name 'python','pythonw' -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowTitle -match 'VRFusion' }
-if (!$uiVisible) {
-    $ccPy = Join-Path $PSScriptRoot 'VRFusion_Control_Center.py'
-    if (Test-Path $ccPy) {
-        Write-Host '[+] Zapusk UI menyu upravleniya (VRFusion Control Center)...' -ForegroundColor Cyan
-        $pyw = Get-Command pythonw -ErrorAction SilentlyContinue
-        if ($pyw) {
-            Start-Process -FilePath $pyw.Source -ArgumentList "`"$ccPy`"" -WorkingDirectory $PSScriptRoot
-        } else {
-            Start-Process -FilePath 'python' -ArgumentList "`"$ccPy`"" -WorkingDirectory $PSScriptRoot -WindowStyle Minimized
+# Auto-launch VRFusion Control Center UI (Native Rust GPU UI preferred, fallback to Python)
+$uiExe = Join-Path $PSScriptRoot 'vrfusion_ui\target\release\vrfusion_ui.exe'
+if (Test-Path $uiExe) {
+    if (!(Get-Process -Name 'vrfusion_ui' -ErrorAction SilentlyContinue)) {
+        Write-Host '[+] Zapusk novogo Rust UI menyu (vrfusion_ui.exe)...' -ForegroundColor Cyan
+        Start-Process -FilePath $uiExe -WorkingDirectory $PSScriptRoot
+    }
+} else {
+    $uiVisible = Get-Process -Name 'python','pythonw' -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowTitle -match 'VRFusion' }
+    if (!$uiVisible) {
+        $ccPy = Join-Path $PSScriptRoot 'VRFusion_Control_Center.py'
+        if (Test-Path $ccPy) {
+            Write-Host '[+] Zapusk UI menyu upravleniya (VRFusion Control Center)...' -ForegroundColor Cyan
+            $pyw = Get-Command pythonw -ErrorAction SilentlyContinue
+            if ($pyw) {
+                Start-Process -FilePath $pyw.Source -ArgumentList "`"$ccPy`"" -WorkingDirectory $PSScriptRoot
+            } else {
+                Start-Process -FilePath 'python' -ArgumentList "`"$ccPy`"" -WorkingDirectory $PSScriptRoot -WindowStyle Minimized
+            }
         }
     }
 }

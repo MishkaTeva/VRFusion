@@ -82,3 +82,4 @@ $RECYCLE.BIN/
 
 # --- Rust Overlay Build Artifacts ---
 vrfusion_overlay/target/
+vrfusion_ui/target/
