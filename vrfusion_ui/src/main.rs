@@ -1005,8 +1005,9 @@ impl VRFusionApp {
                         *binding_prev_mask = pad_mask;
                     }
                     if let Some(&first_phys) = mapped_phys.first() {
+                        let _ = first_phys;
                         if ui.small_button("×").on_hover_text("Очистить").clicked() {
-                            *on_clear = Some(first_phys);
+                            *on_clear = Some(*act_id as usize);
                         }
                     }
                 });
@@ -1449,13 +1450,24 @@ impl eframe::App for VRFusionApp {
                             self.binding_prev_mask = eff_mask;
                             if newly_pressed != 0 {
                                 if let Some(phys_idx) = (0..16).find(|&b| (newly_pressed & (1u32 << b)) != 0) {
+                                    let mut cleared_old = Vec::new();
                                     {
                                         let mut g = self.state.lock().unwrap();
+                                        for i in 0..16 {
+                                            if g.pad_map[i] == target_act && i != phys_idx {
+                                                g.pad_map[i] = 0;
+                                                st.pad_map[i] = 0;
+                                                cleared_old.push(i);
+                                            }
+                                        }
                                         g.pad_map[phys_idx] = target_act;
                                         g.last_log = format!("Кнопка #{} назначена на VR-действие #{}.", phys_idx, target_act);
                                         save_ui_cfg(&self.root_dir, &g);
                                     }
                                     st.pad_map[phys_idx] = target_act;
+                                    for i in cleared_old {
+                                        send_udp(DRIVER_PORT, &format!("MAP_BTN {} 0", i));
+                                    }
                                     send_udp(DRIVER_PORT, &format!("MAP_BTN {} {}", phys_idx, target_act));
                                     self.binding_vr_action = None;
                                 }
@@ -1526,13 +1538,23 @@ impl eframe::App for VRFusionApp {
                                 send_udp(DRIVER_PORT, &format!("MAP_AXIS {} {} {}", vr_ax, p_ax, inv));
                             }
 
-                            if let Some(p_idx) = clear_phys {
+                            if let Some(act_id_u) = clear_phys {
+                                let act_id = act_id_u as i32;
+                                let mut cleared = Vec::new();
                                 {
                                     let mut g = self.state.lock().unwrap();
-                                    g.pad_map[p_idx] = 0;
+                                    for i in 0..16 {
+                                        if g.pad_map[i] == act_id {
+                                            g.pad_map[i] = 0;
+                                            st.pad_map[i] = 0;
+                                            cleared.push(i);
+                                        }
+                                    }
                                     save_ui_cfg(&self.root_dir, &g);
                                 }
-                                send_udp(DRIVER_PORT, &format!("MAP_BTN {} 0", p_idx));
+                                for i in cleared {
+                                    send_udp(DRIVER_PORT, &format!("MAP_BTN {} 0", i));
+                                }
                             }
 
                             ui.add_space(10.0);
