@@ -83,3 +83,8 @@ $RECYCLE.BIN/
 # --- Rust Overlay Build Artifacts ---
 vrfusion_overlay/target/
 vrfusion_ui/target/
+
+# --- Local Runtime Settings ---
+vrfusion_stream_cfg.json
+vrfusion_ui_cfg.json
+vrfusion_ui_win.json
