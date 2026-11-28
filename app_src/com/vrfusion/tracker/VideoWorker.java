@@ -155,7 +155,7 @@ public class VideoWorker implements Runnable {
                         Log.i(TAG, "MediaCodec Decoder Output Format: " + codec.getOutputFormat());
                     }
                 } catch (IllegalStateException ignored) {
-                    break;
+                    try { Thread.sleep(20); } catch (Exception e2) {}
                 } catch (Exception e) {
                     if (isRunning) {
                         Log.e(TAG, "Output drain error: " + e.getMessage());
@@ -183,8 +183,27 @@ public class VideoWorker implements Runnable {
     }
 
     private void feedToCodec(byte[] data, int offset, int length) {
+        if (length <= 4) return;
+
+        int startLen = 0;
+        if (data[offset] == 0 && data[offset + 1] == 0) {
+            startLen = (data[offset + 2] == 1) ? 3 : 4;
+        }
+        int nalByte = (startLen > 0 && offset + startLen < offset + length) ? (data[offset + startLen] & 0xFF) : -1;
+
+        // Auto-detect HEVC VPS (0x40: (b>>1)&0x3F == 32, forbidden_zero_bit == 0) vs H.264 SPS (0x67/0x27)
+        if (nalByte >= 0) {
+            int hevcType = (nalByte >> 1) & 0x3F;
+            int avcType = nalByte & 0x1F;
+            if ((nalByte & 0x80) == 0 && hevcType == 32 && offset + startLen + 1 < offset + length && (data[offset + startLen + 1] & 0x07) == 1) {
+                activity.ensureVideoCodecSync(android.media.MediaFormat.MIMETYPE_VIDEO_HEVC);
+            } else if ((nalByte == 0x67 || nalByte == 0x27) && avcType == 7) {
+                activity.ensureVideoCodecSync(android.media.MediaFormat.MIMETYPE_VIDEO_AVC);
+            }
+        }
+
         MediaCodec codec = activity.getMediaCodec();
-        if (codec == null || length <= 4) return;
+        if (codec == null) return;
 
         try {
             int inIndex = codec.dequeueInputBuffer(10000);
@@ -196,20 +215,24 @@ public class VideoWorker implements Runnable {
                     inputBuffer.clear();
                     inputBuffer.put(data, offset, length);
 
-                    int nalType = -1;
-                    if (data[offset] == 0 && data[offset + 1] == 0) {
-                        int startLen = (data[offset + 2] == 1) ? 3 : 4;
-                        if (offset + startLen < offset + length) {
-                            nalType = data[offset + startLen] & 0x1F;
-                        }
-                    }
-
                     int flags = 0;
-                    if (nalType == 7 || nalType == 8) {
-                        // Crucial for Qualcomm Snapdragon: marks SPS/PPS parameter set
-                        flags = MediaCodec.BUFFER_FLAG_CODEC_CONFIG;
-                    } else if (nalType == 5) {
-                        flags = MediaCodec.BUFFER_FLAG_KEY_FRAME;
+                    if (nalByte >= 0) {
+                        boolean isHevc = android.media.MediaFormat.MIMETYPE_VIDEO_HEVC.equals(MainActivity.videoCodecMime);
+                        if (isHevc) {
+                            int ht = (nalByte >> 1) & 0x3F;
+                            if (ht == 32 || ht == 33 || ht == 34) {
+                                flags = MediaCodec.BUFFER_FLAG_CODEC_CONFIG;
+                            } else if (ht >= 19 && ht <= 21) {
+                                flags = MediaCodec.BUFFER_FLAG_KEY_FRAME;
+                            }
+                        } else {
+                            int at = nalByte & 0x1F;
+                            if (at == 7 || at == 8) {
+                                flags = MediaCodec.BUFFER_FLAG_CODEC_CONFIG;
+                            } else if (at == 5) {
+                                flags = MediaCodec.BUFFER_FLAG_KEY_FRAME;
+                            }
+                        }
                     }
 
                     codec.queueInputBuffer(inIndex, 0, length, System.nanoTime() / 1000L, flags);

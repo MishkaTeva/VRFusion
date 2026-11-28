@@ -63,6 +63,8 @@ struct AppState {
 
     // Local UI slider states
     ipd_mm: f32,
+    neck_offset_cm: f32,
+    ctrl_orient_mode: i32,
     ipd_shift: i32,
     lens_scale: f32,
     offset_y: i32,
@@ -127,6 +129,8 @@ impl Default for AppState {
             cam_vr: false,
             alert_dist: 0.85,
             ipd_mm: 63.0,
+            neck_offset_cm: 9.0,
+            ctrl_orient_mode: 0,
             ipd_shift: 0,
             lens_scale: 1.0,
             offset_y: 0,
@@ -204,8 +208,8 @@ fn save_ui_cfg(root: &str, st: &AppState) {
     let ax_str: Vec<String> = st.stick_axis_map.iter().map(|v| v.to_string()).collect();
     let ainv_str: Vec<String> = st.stick_axis_inv.iter().map(|v| v.to_string()).collect();
     let json = format!(
-        "{{\n  \"ipd_mm\": {:.1},\n  \"ipd_shift\": {},\n  \"lens_scale\": {:.2},\n  \"offset_y\": {},\n  \"divider_px\": {},\n  \"hud_scale\": {:.2},\n  \"flip_180\": {},\n  \"roll_inv\": {},\n  \"phone_audio_muted\": {},\n  \"mic_on\": {},\n  \"radar_mode\": {},\n  \"floor_mode\": {},\n  \"cam_vr\": {},\n  \"alert_dist\": {:.2},\n  \"xinput_slot\": {},\n  \"left_stick_src\": {},\n  \"right_stick_src\": {},\n  \"stick_axis_map\": [{}],\n  \"stick_axis_inv\": [{}],\n  \"pad_map\": [{}]\n}}\n",
-        st.ipd_mm, st.ipd_shift, st.lens_scale, st.offset_y, st.divider_px, st.hud_scale,
+        "{{\n  \"ipd_mm\": {:.1},\n  \"neck_offset_cm\": {:.1},\n  \"ctrl_orient_mode\": {},\n  \"ipd_shift\": {},\n  \"lens_scale\": {:.2},\n  \"offset_y\": {},\n  \"divider_px\": {},\n  \"hud_scale\": {:.2},\n  \"flip_180\": {},\n  \"roll_inv\": {},\n  \"phone_audio_muted\": {},\n  \"mic_on\": {},\n  \"radar_mode\": {},\n  \"floor_mode\": {},\n  \"cam_vr\": {},\n  \"alert_dist\": {:.2},\n  \"xinput_slot\": {},\n  \"left_stick_src\": {},\n  \"right_stick_src\": {},\n  \"stick_axis_map\": [{}],\n  \"stick_axis_inv\": [{}],\n  \"pad_map\": [{}]\n}}\n",
+        st.ipd_mm, st.neck_offset_cm, st.ctrl_orient_mode, st.ipd_shift, st.lens_scale, st.offset_y, st.divider_px, st.hud_scale,
         st.flip_180, st.roll_inv, st.phone_audio_muted, st.mic_on,
         st.radar_mode, st.floor_mode, st.cam_vr, st.alert_dist,
         st.xinput_slot, st.left_stick_src, st.right_stick_src, ax_str.join(","), ainv_str.join(","), map_str.join(",")
@@ -238,6 +242,8 @@ fn load_ui_cfg(root: &str, st: &mut AppState) {
     let path = format!(r"{}\vrfusion_ui_cfg.json", root);
     if let Ok(txt) = std::fs::read_to_string(path) {
         if let Some(v) = json_num(&txt, "ipd_mm").and_then(|s| s.parse().ok()) { st.ipd_mm = v; }
+        if let Some(v) = json_num(&txt, "neck_offset_cm").and_then(|s| s.parse().ok()) { st.neck_offset_cm = v; }
+        if let Some(v) = json_num(&txt, "ctrl_orient_mode").and_then(|s| s.parse().ok()) { st.ctrl_orient_mode = v; }
         if let Some(v) = json_num(&txt, "ipd_shift").and_then(|s| s.parse().ok()) { st.ipd_shift = v; }
         if let Some(v) = json_num(&txt, "lens_scale").and_then(|s| s.parse().ok()) { st.lens_scale = v; }
         if let Some(v) = json_num(&txt, "offset_y").and_then(|s| s.parse().ok()) { st.offset_y = v; }
@@ -291,6 +297,8 @@ fn load_ui_cfg(root: &str, st: &mut AppState) {
 
 fn apply_saved_driver_cfg(st: &AppState) {
     send_udp(DRIVER_PORT, &format!("SET_IPD {:.4}", st.ipd_mm / 1000.0));
+    send_udp(DRIVER_PORT, &format!("SET_NECK_OFFSET {:.3}", st.neck_offset_cm / 100.0));
+    send_udp(DRIVER_PORT, &format!("SET_CTRL_MODE {}", st.ctrl_orient_mode));
     send_udp(DRIVER_PORT, &format!("SET_XINPUT_IDX {}", st.xinput_slot));
     for i in 0..4 {
         send_udp(DRIVER_PORT, &format!("MAP_AXIS {} {} {}", i, st.stick_axis_map[i], st.stick_axis_inv[i]));
@@ -1249,6 +1257,18 @@ impl eframe::App for VRFusionApp {
                                 send_udp(DRIVER_PORT, &format!("SET_IPD {:.4}", st.ipd_mm / 1000.0));
                             }
 
+                            let mut changed_neck = false;
+                            ui.horizontal(|ui| {
+                                ui.label("Смещение оси поворота головы (см):");
+                                if ui.add(egui::Slider::new(&mut st.neck_offset_cm, 0.0..=15.0).step_by(0.5)).changed() {
+                                    changed_neck = true;
+                                }
+                            });
+                            if changed_neck {
+                                { let mut g = self.state.lock().unwrap(); g.neck_offset_cm = st.neck_offset_cm; save_ui_cfg(&self.root_dir, &g); }
+                                send_udp(DRIVER_PORT, &format!("SET_NECK_OFFSET {:.3}", st.neck_offset_cm / 100.0));
+                            }
+
                             let mut changed_scale = false;
                             ui.horizontal(|ui| {
                                 ui.label("Масштаб изображения под линзы:");
@@ -1494,6 +1514,23 @@ impl eframe::App for VRFusionApp {
                                     }
                                 }
                             });
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                ui.label("Поворот контроллеров (Kinect):");
+                                if ui.selectable_label(st.ctrl_orient_mode == 0, "Плечо-Предплечье-Кисть").clicked() {
+                                    st.ctrl_orient_mode = 0;
+                                    { let mut g = self.state.lock().unwrap(); g.ctrl_orient_mode = 0; save_ui_cfg(&self.root_dir, &g); }
+                                    send_udp(DRIVER_PORT, "SET_CTRL_MODE 0");
+                                }
+                                if ui.selectable_label(st.ctrl_orient_mode == 1, "Только Кисть").clicked() {
+                                    st.ctrl_orient_mode = 1;
+                                    { let mut g = self.state.lock().unwrap(); g.ctrl_orient_mode = 1; save_ui_cfg(&self.root_dir, &g); }
+                                    send_udp(DRIVER_PORT, "SET_CTRL_MODE 1");
+                                }
+                            });
+                            if st.ctrl_orient_mode == 1 {
+                                ui.label(egui::RichText::new("⚠ Внимание: в режиме «Только Кисть» Kinect 360 даёт сильную дрожь и скачки при повороте руки.").size(11.5).color(egui::Color32::from_rgb(251, 191, 36)));
+                            }
                             ui.add_space(4.0);
                             ui.horizontal(|ui| {
                                 if ui.button("🔄 Поменять оси стиков (L <-> R)").clicked() {

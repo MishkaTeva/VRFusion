@@ -765,7 +765,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         @Override
         public void run() {
             boolean hasVideo = (System.currentTimeMillis() - activity.lastVideoPacketTime) < 1500;
-            String statusText = hasVideo ? "ВИДЕОПОТОК: АКТИВЕН (120 HZ H.264)" : "ВИДЕОПОТОК: ОЖИДАНИЕ (120 HZ)";
+            String codecLbl = android.media.MediaFormat.MIMETYPE_VIDEO_HEVC.equals(videoCodecMime) ? "HEVC" : "H.264";
+            String statusText = hasVideo ? ("ВИДЕОПОТОК: АКТИВЕН (120 HZ " + codecLbl + ")") : ("ВИДЕОПОТОК: ОЖИДАНИЕ (" + codecLbl + ")");
             int statusColor = hasVideo ? Color.parseColor("#00E676") : Color.parseColor("#FFB800");
             if (activity.leftEyeStatus != null) {
                 activity.leftEyeStatus.setText(statusText);
@@ -1485,6 +1486,12 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     public static void setRemoteVideoCodec(final String mime) {
         if (mime == null || mime.equals(videoCodecMime)) return;
         videoCodecMime = mime;
+        android.content.Context ctx = activeMainActivity != null ? activeMainActivity : VRFusionService.activeService;
+        if (ctx != null) {
+            try {
+                ctx.getSharedPreferences("vr_settings", MODE_PRIVATE).edit().putString("video_codec", mime).apply();
+            } catch (Throwable ignored) {}
+        }
         if (activeMainActivity != null) {
             activeMainActivity.runOnUiThread(new Runnable() {
                 @Override
@@ -1498,6 +1505,20 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
                 }
             });
         }
+    }
+
+    public synchronized void ensureVideoCodecSync(String mime) {
+        if (mime == null || mime.equals(videoCodecMime)) return;
+        videoCodecMime = mime;
+        try {
+            getSharedPreferences("vr_settings", MODE_PRIVATE).edit().putString("video_codec", mime).apply();
+        } catch (Throwable ignored) {}
+        releaseMediaCodec();
+        if (renderSurface != null) {
+            initMediaCodec();
+        }
+        final String label = MediaFormat.MIMETYPE_VIDEO_HEVC.equals(mime) ? "HEVC (H.265)" : "H.264";
+        runOnUiThread(() -> showCenteredNotice("КОДЕК: " + label));
     }
 
     public static void setPhoneAudioMute(final boolean mute) {

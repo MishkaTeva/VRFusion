@@ -727,6 +727,8 @@ private:
 // ════════════════════════════════════════════════════════════════════
 //  HMD Device
 // ════════════════════════════════════════════════════════════════════
+static std::atomic<float> g_neckOffsetMeters{ 0.09f }; // Eye-to-neck pivot offset (meters)
+
 class CVRFusionHMD : public ITrackedDeviceServerDriver, public IVRDisplayComponent, public IVRVirtualDisplay {
 public:
     EVRInitError Activate(uint32_t unObjectId) override {
@@ -810,9 +812,21 @@ public:
 
         std::lock_guard<std::mutex> lk(m_mutex);
         pose.qRotation = { m_qw, m_qx, m_qy, m_qz };
-        pose.vecPosition[0] = m_px;
-        pose.vecPosition[1] = m_py;
-        pose.vecPosition[2] = m_pz;
+        float neckOff = g_neckOffsetMeters.load();
+        if (neckOff > 0.001f) {
+            // Rotate local eye offset (0, +0.03, -neckOff) by HMD quaternion so rotation pivots around the neck
+            float vx = 0.0f, vy = 0.03f, vz = -neckOff;
+            float tx = 2.0f * (m_qy * vz - m_qz * vy);
+            float ty = 2.0f * (m_qz * vx - m_qx * vz);
+            float tz = 2.0f * (m_qx * vy - m_qy * vx);
+            pose.vecPosition[0] = m_px + vx + m_qw * tx + (m_qy * tz - m_qz * ty);
+            pose.vecPosition[1] = m_py + vy + m_qw * ty + (m_qz * tx - m_qx * tz);
+            pose.vecPosition[2] = m_pz + vz + m_qw * tz + (m_qx * ty - m_qy * tx);
+        } else {
+            pose.vecPosition[0] = m_px;
+            pose.vecPosition[1] = m_py;
+            pose.vecPosition[2] = m_pz;
+        }
         pose.vecAngularVelocity[0] = m_gx;
         pose.vecAngularVelocity[1] = m_gy;
         pose.vecAngularVelocity[2] = m_gz;
@@ -985,6 +999,7 @@ private:
 static std::atomic<int>  g_xinputSlot{ -1 }; // -1 = Auto (0..3)
 static std::atomic<int>  g_activePadSlot{ -1 };
 static std::atomic<uint32_t> g_lastPadMask{ 0 };
+static std::atomic<int>   g_ctrlOrientMode{ 0 };     // 0=Shoulder-Forearm-Hand, 1=Hand-Wrist only
 static std::atomic<bool> g_swapSticks{ false };
 static std::atomic<int>  g_leftStickSrc{ 1 };  // legacy
 static std::atomic<int>  g_rightStickSrc{ 2 }; // legacy
@@ -1034,7 +1049,7 @@ public:
         props->SetStringProperty(m_container, Prop_ModelNumber_String,        isLeft ? "VRFusion Left" : "VRFusion Right");
         props->SetStringProperty(m_container, Prop_SerialNumber_String,       isLeft ? "vrfusion_ctrl_left" : "vrfusion_ctrl_right");
         props->SetStringProperty(m_container, Prop_InputProfilePath_String,   "{vrfusion}/input/vrfusion_controller_profile.json");
-        props->SetStringProperty(m_container, Prop_RenderModelName_String,    isLeft ? "{indexcontroller}/rendermodels/valve_controller_knu_1_0_left" : "{indexcontroller}/rendermodels/valve_controller_knu_1_0_right");
+        props->SetStringProperty(m_container, Prop_RenderModelName_String,    isLeft ? "{vrlink}/rendermodels/pico_4_controller_left" : "{vrlink}/rendermodels/pico_4_controller_right");
         props->SetStringProperty(m_container, Prop_ControllerType_String,     "knuckles");
         props->SetInt32Property (m_container, Prop_ControllerRoleHint_Int32,  m_role);
         props->SetUint64Property(m_container, Prop_CurrentUniverseId_Uint64,  2);
@@ -1805,6 +1820,8 @@ static void KinectThread() {
                         auto& shCenter  = skel.SkeletonPositions[NUI_SKELETON_POSITION_SHOULDER_CENTER];
                         auto& lankle    = skel.SkeletonPositions[NUI_SKELETON_POSITION_ANKLE_LEFT];
                         auto& rankle    = skel.SkeletonPositions[NUI_SKELETON_POSITION_ANKLE_RIGHT];
+                        auto& lwrist    = skel.SkeletonPositions[NUI_SKELETON_POSITION_WRIST_LEFT];
+                        auto& rwrist    = skel.SkeletonPositions[NUI_SKELETON_POSITION_WRIST_RIGHT];
 
                         float mx = g_kinectMirror ? -1.0f : 1.0f;
 
@@ -1842,14 +1859,32 @@ static void KinectThread() {
                         float shUx = (shCenter.x - chest.x) * mx, shUy = shCenter.y - chest.y, shUz = shCenter.z - chest.z;
                         vr::HmdQuaternion_t chestQuat = MakeQuatFromAxes(shRx, shRy, shRz, shUx, shUy, shUz);
 
-                        // 3. Left & Right Controllers (forearm direction + upper-arm plane up-hint)
-                        float lFwdX = (lhand.x - lelbow.x) * mx, lFwdY = lhand.y - lelbow.y, lFwdZ = lhand.z - lelbow.z;
-                        float lArmUx = (lshoulder.x - lelbow.x) * mx, lArmUy = lshoulder.y - lelbow.y, lArmUz = lshoulder.z - lelbow.z;
-                        vr::HmdQuaternion_t lrot = quatFromFwdUp(lFwdX, lFwdY, lFwdZ, lArmUx * 0.35f, lArmUy * 0.35f + 0.65f, lArmUz * 0.35f);
-
-                        float rFwdX = (rhand.x - relbow.x) * mx, rFwdY = rhand.y - relbow.y, rFwdZ = rhand.z - relbow.z;
-                        float rArmUx = (rshoulder.x - relbow.x) * mx, rArmUy = rshoulder.y - relbow.y, rArmUz = rshoulder.z - relbow.z;
-                        vr::HmdQuaternion_t rrot = quatFromFwdUp(rFwdX, rFwdY, rFwdZ, rArmUx * 0.35f, rArmUy * 0.35f + 0.65f, rArmUz * 0.35f);
+                        // 3. Left & Right Controllers (0 = Shoulder-Forearm-Hand, 1 = Hand-Wrist only)
+                        int cmode = g_ctrlOrientMode.load();
+                        auto calcCtrlRot = [&](const Vector4& sh, const Vector4& el, const Vector4& wr, const Vector4& ha, float& outFx, float& outFy, float& outFz, float& outUx, float& outUy, float& outUz) -> vr::HmdQuaternion_t {
+                            float fx = (ha.x - el.x) * mx, fy = ha.y - el.y, fz = ha.z - el.z;
+                            float fl = std::sqrt(fx*fx + fy*fy + fz*fz);
+                            if (fl > 1e-4f) { fx /= fl; fy /= fl; fz /= fl; }
+                            float wx = (ha.x - wr.x) * mx, wy = ha.y - wr.y, wz = ha.z - wr.z;
+                            float wl = std::sqrt(wx*wx + wy*wy + wz*wz);
+                            if (wl > 0.025f) {
+                                wx /= wl; wy /= wl; wz /= wl;
+                                if (cmode == 1) {
+                                    fx = wx; fy = wy; fz = wz;
+                                } else {
+                                    fx = fx * 0.65f + wx * 0.35f;
+                                    fy = fy * 0.65f + wy * 0.35f;
+                                    fz = fz * 0.65f + wz * 0.35f;
+                                }
+                            }
+                            outFx = fx; outFy = fy; outFz = fz;
+                            outUx = (sh.x - el.x) * mx; outUy = sh.y - el.y; outUz = sh.z - el.z;
+                            return quatFromFwdUp(fx, fy, fz, outUx * 0.35f, outUy * 0.35f + 0.65f, outUz * 0.35f);
+                        };
+                        float lFwdX=0, lFwdY=0, lFwdZ=0, lArmUx=0, lArmUy=0, lArmUz=0;
+                        float rFwdX=0, rFwdY=0, rFwdZ=0, rArmUx=0, rArmUy=0, rArmUz=0;
+                        vr::HmdQuaternion_t lrot = calcCtrlRot(lshoulder, lelbow, lwrist, lhand, lFwdX, lFwdY, lFwdZ, lArmUx, lArmUy, lArmUz);
+                        vr::HmdQuaternion_t rrot = calcCtrlRot(rshoulder, relbow, rwrist, rhand, rFwdX, rFwdY, rFwdZ, rArmUx, rArmUy, rArmUz);
 
                         // 4. Left & Right Elbows
                         vr::HmdQuaternion_t lelbQuat = quatFromFwdUp(lFwdX, lFwdY, lFwdZ, lArmUx, lArmUy + 0.3f, lArmUz);
@@ -2345,6 +2380,16 @@ static void DriverCommandThread() {
             } else if (cmd.find("TOGGLE_CAM_MODE") != std::string::npos) {
                 int next = (g_kinectCamMode.load() + 1) % 5;
                 g_kinectCamMode = next;
+            } else if (cmd.rfind("SET_NECK_OFFSET ", 0) == 0) {
+                try {
+                    float v = std::stof(cmd.substr(16));
+                    if (v >= 0.0f && v <= 0.25f) g_neckOffsetMeters.store(v);
+                } catch (...) {}
+            } else if (cmd.rfind("SET_CTRL_MODE ", 0) == 0) {
+                try {
+                    int m = std::stoi(cmd.substr(14));
+                    g_ctrlOrientMode.store(m == 1 ? 1 : 0);
+                } catch (...) {}
             } else if (cmd.rfind("SET_XINPUT_IDX ", 0) == 0) {
                 try { g_xinputSlot.store(std::stoi(cmd.substr(15))); } catch (...) {}
             } else if (cmd.rfind("SWAP_STICKS ", 0) == 0) {
@@ -2417,7 +2462,7 @@ static void DriverCommandThread() {
 
                 char statBuf[512];
                 snprintf(statBuf, sizeof(statBuf),
-                         "STAT:YAW=%.1f;PITCH=%.1f;ROLL=%.1f;IPD=%.1f;SHIFT=%d;KINECT=%d;KMIRROR=%d;TILT=%ld;SEATED=%d;HEIGHT=%.2f;AUTOTILT=%d;CAM=%d;KX=%.2f;KY=%.2f;KZ=%.2f;KPITCH=%.1f;KROLL=%.1f;MLOCK=%d;PHONE_IP=%s;IMU_ALIVE=%d;IMU_AGE=%d;OBS=%.2f",
+                         "STAT:YAW=%.1f;PITCH=%.1f;ROLL=%.1f;IPD=%.1f;SHIFT=%d;KINECT=%d;KMIRROR=%d;TILT=%ld;SEATED=%d;HEIGHT=%.2f;AUTOTILT=%d;CAM=%d;KX=%.2f;KY=%.2f;KZ=%.2f;KPITCH=%.1f;KROLL=%.1f;MLOCK=%d;PHONE_IP=%s;IMU_ALIVE=%d;IMU_AGE=%d;OBS=%.2f;NECK=%.2f;CMODE=%d",
                          g_telemYaw.load(), g_telemPitch.load(), g_telemRoll.load(),
                          g_userIpdMeters * 1000.0f, g_viewportIpdShift,
                          g_kinectTracking ? 1 : 0, g_kinectMirror ? 1 : 0,
@@ -2427,7 +2472,7 @@ static void DriverCommandThread() {
                          g_kinectAccX.load(), g_kinectAccY.load(), g_kinectAccZ.load(),
                          g_kinectPitch.load(), g_kinectRoll.load(),
                          g_kinectMotorLocked.load() ? 1 : 0,
-                         currentPhoneIp.c_str(), imuAlive, imuAgeMs, g_nearestObstacleDist.load());
+                         currentPhoneIp.c_str(), imuAlive, imuAgeMs, g_nearestObstacleDist.load(), g_neckOffsetMeters.load(), g_ctrlOrientMode.load());
                 reply = statBuf;
             }
             sendto(sock, reply.c_str(), (int)reply.size(), 0, (sockaddr*)&clientAddr, clientLen);
