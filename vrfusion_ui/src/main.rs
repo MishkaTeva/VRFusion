@@ -167,7 +167,7 @@ fn load_stream_cfg(root: &str, st: &mut AppState) {
             let rest = &txt[pos + 15..];
             let num: String = rest.chars().skip_while(|c| !c.is_ascii_digit()).take_while(|c| c.is_ascii_digit()).collect();
             if let Ok(v) = num.parse::<i32>() {
-                if (5..=80).contains(&v) { st.bitrate_mbps = v; }
+                if v == 0 || (5..=150).contains(&v) { st.bitrate_mbps = v; }
             }
         }
         if let Some(pos) = txt.find("\"fps\":") {
@@ -462,10 +462,91 @@ fn start_telemetry_thread(state: Arc<Mutex<AppState>>, root: String) {
     });
 }
 
+#[repr(C)]
+#[derive(Default)]
+struct XInputGamepad {
+    w_buttons: u16,
+    b_left_trigger: u8,
+    b_right_trigger: u8,
+    s_thumb_lx: i16,
+    s_thumb_ly: i16,
+    s_thumb_rx: i16,
+    s_thumb_ry: i16,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct XInputState {
+    dw_packet_number: u32,
+    gamepad: XInputGamepad,
+}
+
+extern "system" {
+    fn LoadLibraryA(lp_lib_file_name: *const u8) -> isize;
+    fn GetProcAddress(h_module: isize, lp_proc_name: *const u8) -> *const std::ffi::c_void;
+}
+
+type XInputGetStateFn = unsafe extern "system" fn(u32, *mut XInputState) -> u32;
+
+fn get_xinput_fn() -> Option<XInputGetStateFn> {
+    static FN_CACHE: std::sync::OnceLock<Option<XInputGetStateFn>> = std::sync::OnceLock::new();
+    *FN_CACHE.get_or_init(|| unsafe {
+        for dll in [b"xinput1_4.dll\0".as_ptr(), b"xinput9_1_0.dll\0".as_ptr()] {
+            let h = LoadLibraryA(dll);
+            if h != 0 {
+                let p = GetProcAddress(h, b"XInputGetState\0".as_ptr());
+                if !p.is_null() {
+                    return Some(std::mem::transmute::<*const std::ffi::c_void, XInputGetStateFn>(p));
+                }
+            }
+        }
+        None
+    })
+}
+
+fn poll_local_xinput(req_slot: i32) -> (i32, u32) {
+    let Some(xinput_get_state) = get_xinput_fn() else {
+        return (-1, 0);
+    };
+    let slots: Vec<u32> = if (0..=3).contains(&req_slot) {
+        vec![req_slot as u32]
+    } else {
+        vec![0, 1, 2, 3]
+    };
+    for s in slots {
+        let mut xs = XInputState::default();
+        let res = unsafe { xinput_get_state(s, &mut xs) };
+        if res == 0 {
+            let b = xs.gamepad.w_buttons;
+            let mut mask = 0u32;
+            if (b & 0x1000) != 0 { mask |= 1 << 0; } // A
+            if (b & 0x2000) != 0 { mask |= 1 << 1; } // B
+            if (b & 0x4000) != 0 { mask |= 1 << 2; } // X
+            if (b & 0x8000) != 0 { mask |= 1 << 3; } // Y
+            if (b & 0x0100) != 0 { mask |= 1 << 4; } // LB
+            if (b & 0x0200) != 0 { mask |= 1 << 5; } // RB
+            if (b & 0x0020) != 0 { mask |= 1 << 6; } // Back
+            if (b & 0x0010) != 0 { mask |= 1 << 7; } // Start
+            if (b & 0x0040) != 0 { mask |= 1 << 8; } // L3
+            if (b & 0x0080) != 0 { mask |= 1 << 9; } // R3
+            if (b & 0x0001) != 0 { mask |= 1 << 10; } // D-Up
+            if (b & 0x0002) != 0 { mask |= 1 << 11; } // D-Down
+            if (b & 0x0004) != 0 { mask |= 1 << 12; } // D-Left
+            if (b & 0x0008) != 0 { mask |= 1 << 13; } // D-Right
+            if xs.gamepad.b_left_trigger > 120 { mask |= 1 << 14; } // LT
+            if xs.gamepad.b_right_trigger > 120 { mask |= 1 << 15; } // RT
+            return (s as i32, mask);
+        }
+    }
+    (-1, 0)
+}
+
 struct VRFusionApp {
     state: Arc<Mutex<AppState>>,
     tab: Tab,
     root_dir: String,
+    binding_vr_action: Option<i32>,
+    binding_prev_mask: u32,
 }
 
 impl VRFusionApp {
@@ -499,7 +580,174 @@ impl VRFusionApp {
             state,
             tab: Tab::Dashboard,
             root_dir,
+            binding_vr_action: None,
+            binding_prev_mask: 0,
         }
+    }
+
+    fn draw_vr_controller(
+        ui: &mut egui::Ui,
+        is_left: bool,
+        pad_map: &[i32; 16],
+        pad_mask: u32,
+        binding_vr_action: &mut Option<i32>,
+        binding_prev_mask: &mut u32,
+        on_clear: &mut Option<usize>,
+    ) {
+        let phys_short = [
+            "A", "B", "X", "Y", "LB", "RB", "Back", "Start",
+            "L3", "R3", "D-Up", "D-Dn", "D-Lt", "D-Rt", "LT", "RT"
+        ];
+        // VR actions for this controller: (act_id, label, center_norm_x, center_norm_y)
+        let actions: [(i32, &str, f32, f32); 5] = if is_left {
+            [
+                (1, "Trigger (Курок)", 0.50, 0.16),
+                (4, "Y / B (Верхняя)", 0.42, 0.34),
+                (3, "X / A (Нижняя)",  0.34, 0.43),
+                (5, "Menu (Меню)",     0.58, 0.44),
+                (2, "Grip (Хват)",     0.66, 0.68),
+            ]
+        } else {
+            [
+                (6,  "Trigger (Курок)", 0.50, 0.16),
+                (9,  "B (Верхняя)",     0.58, 0.34),
+                (8,  "A (Нижняя)",      0.66, 0.43),
+                (10, "System (Меню)",   0.42, 0.44),
+                (7,  "Grip (Хват)",     0.34, 0.68),
+            ]
+        };
+
+        let title = if is_left { "🕹 Левый VR-контроллер" } else { "🕹 Правый VR-контроллер" };
+        ui.vertical(|ui| {
+            ui.label(egui::RichText::new(title).size(15.0).strong().color(egui::Color32::from_rgb(56, 189, 248)));
+            ui.add_space(6.0);
+
+            let desired = egui::vec2(260.0, 230.0);
+            let (rect, _) = ui.allocate_exact_size(desired, egui::Sense::hover());
+            let painter = ui.painter_at(rect);
+
+            // Card backdrop
+            painter.rect_filled(rect, 10.0, egui::Color32::from_rgb(13, 18, 28));
+            painter.rect_stroke(rect, 10.0, egui::Stroke::new(1.0, egui::Color32::from_rgb(35, 45, 65)));
+
+            let cx = rect.center().x;
+            let top = rect.top();
+            let w = rect.width();
+            let h = rect.height();
+
+            // Tracking ring
+            let ring_center = egui::pos2(cx, top + h * 0.27);
+            painter.circle_stroke(ring_center, 46.0, egui::Stroke::new(8.0, egui::Color32::from_rgb(45, 55, 75)));
+            painter.circle_stroke(ring_center, 46.0, egui::Stroke::new(1.5, egui::Color32::from_rgb(80, 100, 130)));
+
+            // Faceplate + Handle body
+            let plate_rect = egui::Rect::from_center_size(egui::pos2(cx, top + h * 0.38), egui::vec2(78.0, 56.0));
+            painter.rect_filled(plate_rect, 22.0, egui::Color32::from_rgb(28, 35, 50));
+            painter.rect_stroke(plate_rect, 22.0, egui::Stroke::new(1.5, egui::Color32::from_rgb(65, 80, 105)));
+
+            let handle_x = if is_left { cx + 4.0 } else { cx - 4.0 };
+            let handle_rect = egui::Rect::from_center_size(egui::pos2(handle_x, top + h * 0.69), egui::vec2(44.0, 96.0));
+            painter.rect_filled(handle_rect, 16.0, egui::Color32::from_rgb(24, 30, 44));
+            painter.rect_stroke(handle_rect, 16.0, egui::Stroke::new(1.5, egui::Color32::from_rgb(60, 75, 98)));
+
+            // Thumbstick (visual)
+            let stick_pos = egui::pos2(if is_left { cx + 14.0 } else { cx - 14.0 }, top + h * 0.33);
+            painter.circle_filled(stick_pos, 11.0, egui::Color32::from_rgb(40, 50, 70));
+            painter.circle_stroke(stick_pos, 11.0, egui::Stroke::new(1.5, egui::Color32::from_rgb(100, 116, 139)));
+
+            // Interactive hotspots on controller diagram
+            for (act_id, short_lbl, nx, ny) in &actions {
+                let pos = egui::pos2(rect.left() + w * nx, top + h * ny);
+                let is_waiting = *binding_vr_action == Some(*act_id);
+                let mapped_phys: Vec<usize> = pad_map.iter().enumerate()
+                    .filter(|(_, &a)| a == *act_id)
+                    .map(|(i, _)| i)
+                    .collect();
+                let is_pressed = mapped_phys.iter().any(|&i| (pad_mask & (1u32 << i)) != 0);
+
+                let btn_rect = egui::Rect::from_center_size(pos, egui::vec2(30.0, 22.0));
+                let resp = ui.interact(btn_rect, ui.id().with(("vr_dot", *act_id)), egui::Sense::click());
+                if resp.clicked() {
+                    *binding_vr_action = Some(*act_id);
+                    *binding_prev_mask = pad_mask;
+                }
+
+                let fill = if is_waiting {
+                    egui::Color32::from_rgb(245, 158, 11)
+                } else if is_pressed {
+                    egui::Color32::from_rgb(16, 185, 129)
+                } else if !mapped_phys.is_empty() {
+                    egui::Color32::from_rgb(14, 116, 144)
+                } else {
+                    egui::Color32::from_rgb(38, 48, 68)
+                };
+                let stroke_col = if is_waiting || resp.hovered() {
+                    egui::Color32::WHITE
+                } else {
+                    egui::Color32::from_rgb(125, 211, 252)
+                };
+
+                painter.rect_filled(btn_rect, 7.0, fill);
+                painter.rect_stroke(btn_rect, 7.0, egui::Stroke::new(1.5, stroke_col));
+
+                let badge_txt = if is_waiting {
+                    "...".to_string()
+                } else if let Some(&p) = mapped_phys.first() {
+                    phys_short[p].to_string()
+                } else {
+                    "—".to_string()
+                };
+                painter.text(
+                    pos,
+                    egui::Align2::CENTER_CENTER,
+                    badge_txt,
+                    egui::FontId::proportional(11.0),
+                    egui::Color32::WHITE,
+                );
+                resp.on_hover_text(format!("{} — нажмите, чтобы переназначить", short_lbl));
+            }
+
+            ui.add_space(8.0);
+            for (act_id, label, _, _) in &actions {
+                let is_waiting = *binding_vr_action == Some(*act_id);
+                let mapped_phys: Vec<usize> = pad_map.iter().enumerate()
+                    .filter(|(_, &a)| a == *act_id)
+                    .map(|(i, _)| i)
+                    .collect();
+                let is_pressed = mapped_phys.iter().any(|&i| (pad_mask & (1u32 << i)) != 0);
+
+                ui.horizontal(|ui| {
+                    let mapped_str = if mapped_phys.is_empty() {
+                        "Не назначено".to_string()
+                    } else {
+                        mapped_phys.iter().map(|&i| phys_short[i]).collect::<Vec<_>>().join(" + ")
+                    };
+                    let btn_txt = if is_waiting {
+                        format!("⏳ {}: Нажмите кнопку...", label)
+                    } else {
+                        format!("{}: [{}]", label, mapped_str)
+                    };
+                    let btn = egui::Button::new(egui::RichText::new(btn_txt).size(12.5).color(egui::Color32::WHITE))
+                        .fill(if is_waiting {
+                            egui::Color32::from_rgb(180, 83, 9)
+                        } else if is_pressed {
+                            egui::Color32::from_rgb(5, 150, 105)
+                        } else {
+                            egui::Color32::from_rgb(28, 35, 50)
+                        })
+                        .min_size(egui::vec2(226.0, 28.0));
+                    if ui.add(btn).clicked() {
+                        *binding_vr_action = Some(*act_id);
+                        *binding_prev_mask = pad_mask;
+                    }
+                    if let Some(&first_phys) = mapped_phys.first() {
+                        if ui.small_button("✕").on_hover_text("Очистить").clicked() {
+                            *on_clear = Some(first_phys);
+                        }
+                    }
+                });
+            }
+        });
     }
 
     fn status_pill(ui: &mut egui::Ui, label: &str, ok: bool, ok_color: egui::Color32) {
@@ -819,12 +1067,22 @@ impl eframe::App for VRFusionApp {
 
                             ui.add_space(6.0);
                             let mut changed_br = false;
+                            let mut slider_val = if st.bitrate_mbps == 0 { 150 } else { st.bitrate_mbps };
                             ui.horizontal(|ui| {
-                                ui.label("Битрейт видео (Мбит/с):");
-                                if ui.add(egui::Slider::new(&mut st.bitrate_mbps, 10..=50)).changed() {
+                                ui.label("Битрейт видео:");
+                                if ui.add_enabled(st.bitrate_mbps != 0, egui::Slider::new(&mut slider_val, 10..=150).suffix(" Мбит/с")).changed() {
+                                    st.bitrate_mbps = slider_val;
+                                    changed_br = true;
+                                }
+                                let unlim = st.bitrate_mbps == 0;
+                                if ui.selectable_label(unlim, "∞ Без лимита (CQP)").clicked() {
+                                    st.bitrate_mbps = if unlim { 50 } else { 0 };
                                     changed_br = true;
                                 }
                             });
+                            if st.bitrate_mbps == 0 {
+                                ui.label(egui::RichText::new("⚠ Режим без лимита (CQP 18) рекомендуется только по USB-кабелю — по Wi-Fi возможны фризы.").size(11.5).color(egui::Color32::from_rgb(251, 191, 36)));
+                            }
                             if changed_br {
                                 self.state.lock().unwrap().bitrate_mbps = st.bitrate_mbps;
                                 save_stream_cfg(&self.root_dir, &st.video_codec, st.bitrate_mbps, st.stream_fps);
@@ -860,14 +1118,44 @@ impl eframe::App for VRFusionApp {
                     }
 
                     Tab::Controller => {
+                        ctx.request_repaint_after(Duration::from_millis(16));
+
+                        // Direct XInput polling so controller works even when SteamVR is OFF
+                        let (local_slot, local_mask) = poll_local_xinput(st.xinput_slot);
+                        let eff_slot = if st.driver_ok && st.active_pad_slot >= 0 { st.active_pad_slot } else { local_slot };
+                        let eff_mask = if local_slot >= 0 { local_mask } else { st.pad_mask };
+
+                        // Handle ESC to cancel Wait-for-Key
+                        if self.binding_vr_action.is_some() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                            self.binding_vr_action = None;
+                        }
+
+                        // Handle Wait-for-Key button capture
+                        if let Some(target_act) = self.binding_vr_action {
+                            let newly_pressed = eff_mask & !self.binding_prev_mask;
+                            self.binding_prev_mask = eff_mask;
+                            if newly_pressed != 0 {
+                                if let Some(phys_idx) = (0..16).find(|&b| (newly_pressed & (1u32 << b)) != 0) {
+                                    {
+                                        let mut g = self.state.lock().unwrap();
+                                        g.pad_map[phys_idx] = target_act;
+                                        g.last_log = format!("Кнопка #{} назначена на VR-действие #{}.", phys_idx, target_act);
+                                    }
+                                    st.pad_map[phys_idx] = target_act;
+                                    send_udp(DRIVER_PORT, &format!("MAP_BTN {} {}", phys_idx, target_act));
+                                    self.binding_vr_action = None;
+                                }
+                            }
+                        }
+
                         Self::card(ui, "Контроллер (XInput -> Виртуальные VR-контроллеры)", |ui| {
                             ui.horizontal(|ui| {
-                                let slot_txt = if st.active_pad_slot >= 0 {
-                                    format!("Подключён геймпад: Слот #{}", st.active_pad_slot)
+                                let slot_txt = if eff_slot >= 0 {
+                                    format!("Подключён геймпад: Слот #{}", eff_slot)
                                 } else {
                                     "Геймпад XInput не обнаружен (проверьте USB / Bluetooth / эмулятор)".into()
                                 };
-                                let slot_col = if st.active_pad_slot >= 0 { egui::Color32::from_rgb(52, 211, 153) } else { egui::Color32::from_rgb(251, 191, 36) };
+                                let slot_col = if eff_slot >= 0 { egui::Color32::from_rgb(52, 211, 153) } else { egui::Color32::from_rgb(251, 191, 36) };
                                 ui.label(egui::RichText::new(slot_txt).strong().color(slot_col));
                             });
                             ui.add_space(6.0);
@@ -875,6 +1163,7 @@ impl eframe::App for VRFusionApp {
                                 ui.label("Выбор контроллера (XInput слот):");
                                 for (val, name) in [(-1, "Авто"), (0, "Слот 0"), (1, "Слот 1"), (2, "Слот 2"), (3, "Слот 3")] {
                                     if ui.selectable_label(st.xinput_slot == val, name).clicked() {
+                                        self.state.lock().unwrap().xinput_slot = val;
                                         send_udp(DRIVER_PORT, &format!("SET_XINPUT_IDX {}", val));
                                     }
                                 }
@@ -883,50 +1172,37 @@ impl eframe::App for VRFusionApp {
                             ui.horizontal(|ui| {
                                 let swap_lbl = if st.swap_sticks { "🔄 Поменять стики (L <-> R): ВКЛ" } else { "🔄 Поменять стики (L <-> R): ВЫКЛ" };
                                 if ui.button(swap_lbl).clicked() {
-                                    send_udp(DRIVER_PORT, &format!("SWAP_STICKS {}", if st.swap_sticks { 0 } else { 1 }));
+                                    let nxt = !st.swap_sticks;
+                                    self.state.lock().unwrap().swap_sticks = nxt;
+                                    send_udp(DRIVER_PORT, &format!("SWAP_STICKS {}", if nxt { 1 } else { 0 }));
                                 }
                                 if ui.button("↺ Сбросить раскладку по умолчанию").clicked() {
+                                    let def_map = [8, 9, 3, 4, 2, 7, 10, 5, 0, 0, 0, 0, 0, 0, 1, 6];
+                                    self.state.lock().unwrap().pad_map = def_map;
+                                    st.pad_map = def_map;
+                                    self.binding_vr_action = None;
                                     send_udp(DRIVER_PORT, "RESET_MAP");
                                 }
                             });
                         });
 
                         ui.add_space(10.0);
-                        Self::card(ui, "Назначение физических кнопок на VR-действия", |ui| {
-                            let phys_names = [
-                                "A", "B", "X", "Y", "LB", "RB", "Back", "Start",
-                                "L3 (Стик)", "R3 (Стик)", "D-Up", "D-Down", "D-Left", "D-Right", "LT (Курок)", "RT (Курок)"
-                            ];
-                            let vr_actions = [
-                                "Нет (Откл)",
-                                "L: Trigger", "L: Grip", "L: A / X", "L: B / Y", "L: System/Menu",
-                                "R: Trigger", "R: Grip", "R: A", "R: B", "R: System/Menu"
-                            ];
+                        Self::card(ui, "Назначение кнопок (нажмите на кнопку на контроллере, затем нажмите клавишу на геймпаде)", |ui| {
+                            if self.binding_vr_action.is_some() {
+                                ui.label(egui::RichText::new("⏳ Ожидание нажатия кнопки на геймпаде... (ESC — отмена)").strong().size(14.0).color(egui::Color32::from_rgb(251, 191, 36)));
+                                ui.add_space(6.0);
+                            }
 
-                            egui::Grid::new("pad_map_grid").striped(true).spacing([16.0, 6.0]).show(ui, |ui| {
-                                ui.label(egui::RichText::new("Кнопка геймпада").strong());
-                                ui.label(egui::RichText::new("Состояние").strong());
-                                ui.label(egui::RichText::new("Действие в VR").strong());
-                                ui.end_row();
-
-                                for (idx, pname) in phys_names.iter().enumerate() {
-                                    let pressed = (st.pad_mask & (1u32 << idx)) != 0;
-                                    ui.label(egui::RichText::new(*pname).strong().color(if pressed { egui::Color32::from_rgb(56, 189, 248) } else { egui::Color32::from_rgb(226, 232, 240) }));
-                                    ui.label(egui::RichText::new(if pressed { "● НАЖАТА" } else { "○" }).color(if pressed { egui::Color32::from_rgb(52, 211, 153) } else { egui::Color32::from_rgb(100, 116, 139) }));
-
-                                    let cur_act = st.pad_map[idx].clamp(0, 10) as usize;
-                                    egui::ComboBox::from_id_salt(format!("map_cb_{}", idx))
-                                        .selected_text(vr_actions[cur_act])
-                                        .show_ui(ui, |ui| {
-                                            for (act_id, act_name) in vr_actions.iter().enumerate() {
-                                                if ui.selectable_label(cur_act == act_id, *act_name).clicked() {
-                                                    send_udp(DRIVER_PORT, &format!("MAP_BTN {} {}", idx, act_id));
-                                                }
-                                            }
-                                        });
-                                    ui.end_row();
-                                }
+                            let mut clear_phys: Option<usize> = None;
+                            ui.columns(2, |cols| {
+                                Self::draw_vr_controller(&mut cols[0], true,  &st.pad_map, eff_mask, &mut self.binding_vr_action, &mut self.binding_prev_mask, &mut clear_phys);
+                                Self::draw_vr_controller(&mut cols[1], false, &st.pad_map, eff_mask, &mut self.binding_vr_action, &mut self.binding_prev_mask, &mut clear_phys);
                             });
+
+                            if let Some(p_idx) = clear_phys {
+                                self.state.lock().unwrap().pad_map[p_idx] = 0;
+                                send_udp(DRIVER_PORT, &format!("MAP_BTN {} 0", p_idx));
+                            }
                         });
                     }
 

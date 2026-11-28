@@ -191,23 +191,27 @@ if (Test-Path $cfgPath) {
     try {
         $cfg = Get-Content $cfgPath -Raw | ConvertFrom-Json
         if ($cfg.codec -eq "hevc") { $streamCodec = "hevc" }
-        if ($cfg.bitrate_mbps -ge 5 -and $cfg.bitrate_mbps -le 80) { $streamBitrate = [int]$cfg.bitrate_mbps }
+        if ($null -ne $cfg.bitrate_mbps -and ($cfg.bitrate_mbps -eq 0 -or ($cfg.bitrate_mbps -ge 5 -and $cfg.bitrate_mbps -le 150))) { $streamBitrate = [int]$cfg.bitrate_mbps }
         if ($cfg.fps -in @(60, 90, 120)) { $streamFps = [int]$cfg.fps }
     } catch {}
 }
 $nvencCodec = if ($streamCodec -eq "hevc") { "hevc_nvenc" } else { "h264_nvenc" }
 $nvencFmt = if ($streamCodec -eq "hevc") { "hevc" } else { "h264" }
-$maxBitrate = [int]([math]::Round($streamBitrate * 1.5))
+
+$rateArgs = if ($streamBitrate -eq 0) {
+    @('-rc', 'constqp', '-qp', '18')
+} else {
+    $maxBitrate = [int]([math]::Round($streamBitrate * 1.5))
+    @('-b:v', "${streamBitrate}M", '-maxrate', "${maxBitrate}M", '-bufsize', '2M')
+}
 
 $nvencArgs = @(
     '-c:v', $nvencCodec,
     '-preset', 'p1',
     '-tune', 'ull',
     '-zerolatency', '1',
-    '-r', "$streamFps",
-    '-b:v', "${streamBitrate}M",
-    '-maxrate', "${maxBitrate}M",
-    '-bufsize', '2M',
+    '-r', "$streamFps"
+) + $rateArgs + @(
     '-g', '30',
     '-forced-idr', '1',
     '-bsf:v', 'dump_extra=freq=keyframe',
