@@ -872,23 +872,24 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     private void showSettingsDialog() {
         AlertDialog.Builder builder = new AlertDialog.Builder(this);
         final ScrollView scroll = new ScrollView(this);
+        scroll.setFillViewport(true);
         LinearLayout layout = new LinearLayout(this);
         layout.setOrientation(LinearLayout.VERTICAL);
-        layout.setPadding(35, 25, 35, 25);
+        layout.setPadding(36, 26, 36, 26);
 
         GradientDrawable bg = new GradientDrawable();
-        bg.setColor(Color.parseColor("#F20A0E17"));
-        bg.setCornerRadius(20);
-        bg.setStroke(2, Color.parseColor("#00F2FE"));
+        bg.setColor(Color.parseColor("#F50B101B"));
+        bg.setCornerRadius(28);
+        bg.setStroke(2, Color.parseColor("#6600D2FF"));
         layout.setBackground(bg);
 
         TextView title = new TextView(this);
-        title.setText("⚙ НАСТРОЙКИ ЭКРАНА И ГЛАЗ");
-        title.setTextColor(Color.parseColor("#00F2FE"));
-        title.setTextSize(15);
-        title.setTypeface(Typeface.DEFAULT_BOLD);
+        title.setText("⚙  НАСТРОЙКИ ЭКРАНА И ЛИНЗ");
+        title.setTextColor(Color.parseColor("#38BDF8"));
+        title.setTextSize(14);
+        title.setTypeface(Typeface.SANS_SERIF, Typeface.BOLD);
         title.setGravity(Gravity.CENTER);
-        title.setPadding(0, 0, 0, 15);
+        title.setPadding(0, 0, 0, 14);
         layout.addView(title);
 
         // 1. Scale Row
@@ -1041,14 +1042,13 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     public void updateDialogSize(AlertDialog dialog, View scroll) {
         if (dialog == null || dialog.getWindow() == null) return;
         int screenW = getResources().getDisplayMetrics().widthPixels;
-        int baseW = Math.min((int)(screenW * 0.60f), 1300);
-        int targetW = (int)(baseW * Math.min(uiScale, 1.3f));
-        dialog.getWindow().setLayout(targetW, ViewGroup.LayoutParams.WRAP_CONTENT);
+        int screenH = getResources().getDisplayMetrics().heightPixels;
+        int targetW = Math.min((int)(screenW * 0.72f), 1450);
+        int targetH = Math.min((int)(screenH * 0.88f), 940);
+        dialog.getWindow().setLayout(targetW, targetH);
         if (scroll != null) {
-            scroll.setScaleX(uiScale);
-            scroll.setScaleY(uiScale);
-            scroll.setPivotX(targetW / 2.0f);
-            scroll.setPivotY(0.0f);
+            scroll.setScaleX(1.0f);
+            scroll.setScaleY(1.0f);
         }
     }
 
