@@ -84,6 +84,8 @@ struct AppState {
     active_pad_slot: i32,
     pad_mask: u32,
     swap_sticks: bool,
+    left_stick_src: i32,
+    right_stick_src: i32,
     pad_map: [i32; 16],
 
     last_log: String,
@@ -140,7 +142,9 @@ impl Default for AppState {
             active_pad_slot: -1,
             pad_mask: 0,
             swap_sticks: false,
-            pad_map: [8, 9, 3, 4, 2, 7, 5, 10, 0, 0, 0, 0, 0, 0, 1, 6],
+            left_stick_src: 1,
+            right_stick_src: 2,
+            pad_map: [8, 9, 3, 4, 2, 7, 10, 5, 11, 12, 0, 0, 0, 0, 1, 6],
             last_log: "Панель управления готова.".into(),
         }
     }
@@ -178,6 +182,116 @@ fn load_stream_cfg(root: &str, st: &mut AppState) {
             }
         }
     }
+}
+
+fn ensure_rtss_exclusion() {
+    let dir = r"C:\Program Files (x86)\RivaTuner Statistics Server\Profiles";
+    if std::path::Path::new(dir).exists() {
+        let cfg = format!(r"{}\vrfusion_ui.exe.cfg", dir);
+        if !std::path::Path::new(&cfg).exists() {
+            let _ = std::fs::write(cfg, "[Hooking]\r\nEnableHooking=0\r\n");
+        }
+    }
+}
+
+fn save_ui_cfg(root: &str, st: &AppState) {
+    let path = format!(r"{}\vrfusion_ui_cfg.json", root);
+    let map_str: Vec<String> = st.pad_map.iter().map(|v| v.to_string()).collect();
+    let json = format!(
+        "{{\n  \"ipd_mm\": {:.1},\n  \"ipd_shift\": {},\n  \"lens_scale\": {:.2},\n  \"offset_y\": {},\n  \"divider_px\": {},\n  \"hud_scale\": {:.2},\n  \"flip_180\": {},\n  \"roll_inv\": {},\n  \"phone_audio_muted\": {},\n  \"mic_on\": {},\n  \"radar_mode\": {},\n  \"floor_mode\": {},\n  \"cam_vr\": {},\n  \"alert_dist\": {:.2},\n  \"xinput_slot\": {},\n  \"left_stick_src\": {},\n  \"right_stick_src\": {},\n  \"pad_map\": [{}]\n}}\n",
+        st.ipd_mm, st.ipd_shift, st.lens_scale, st.offset_y, st.divider_px, st.hud_scale,
+        st.flip_180, st.roll_inv, st.phone_audio_muted, st.mic_on,
+        st.radar_mode, st.floor_mode, st.cam_vr, st.alert_dist,
+        st.xinput_slot, st.left_stick_src, st.right_stick_src, map_str.join(",")
+    );
+    let _ = std::fs::write(path, json);
+}
+
+fn json_num(txt: &str, key: &str) -> Option<String> {
+    let pat = format!("\"{}\":", key);
+    let pos = txt.find(&pat)?;
+    let rest = &txt[pos + pat.len()..];
+    let val: String = rest
+        .chars()
+        .skip_while(|c| c.is_whitespace())
+        .take_while(|c| c.is_ascii_digit() || *c == '-' || *c == '.')
+        .collect();
+    if val.is_empty() { None } else { Some(val) }
+}
+
+fn json_bool(txt: &str, key: &str) -> Option<bool> {
+    let pat = format!("\"{}\":", key);
+    let pos = txt.find(&pat)?;
+    let rest = &txt[pos + pat.len()..].trim_start();
+    if rest.starts_with("true") { Some(true) }
+    else if rest.starts_with("false") { Some(false) }
+    else { None }
+}
+
+fn load_ui_cfg(root: &str, st: &mut AppState) {
+    let path = format!(r"{}\vrfusion_ui_cfg.json", root);
+    if let Ok(txt) = std::fs::read_to_string(path) {
+        if let Some(v) = json_num(&txt, "ipd_mm").and_then(|s| s.parse().ok()) { st.ipd_mm = v; }
+        if let Some(v) = json_num(&txt, "ipd_shift").and_then(|s| s.parse().ok()) { st.ipd_shift = v; }
+        if let Some(v) = json_num(&txt, "lens_scale").and_then(|s| s.parse().ok()) { st.lens_scale = v; }
+        if let Some(v) = json_num(&txt, "offset_y").and_then(|s| s.parse().ok()) { st.offset_y = v; }
+        if let Some(v) = json_num(&txt, "divider_px").and_then(|s| s.parse().ok()) { st.divider_px = v; }
+        if let Some(v) = json_num(&txt, "hud_scale").and_then(|s| s.parse().ok()) { st.hud_scale = v; }
+        if let Some(v) = json_bool(&txt, "flip_180") { st.flip_180 = v; }
+        if let Some(v) = json_bool(&txt, "roll_inv") { st.roll_inv = v; }
+        if let Some(v) = json_bool(&txt, "phone_audio_muted") { st.phone_audio_muted = v; }
+        if let Some(v) = json_bool(&txt, "mic_on") { st.mic_on = v; }
+        if let Some(v) = json_num(&txt, "radar_mode").and_then(|s| s.parse().ok()) { st.radar_mode = v; }
+        if let Some(v) = json_num(&txt, "floor_mode").and_then(|s| s.parse().ok()) { st.floor_mode = v; }
+        if let Some(v) = json_bool(&txt, "cam_vr") { st.cam_vr = v; }
+        if let Some(v) = json_num(&txt, "alert_dist").and_then(|s| s.parse().ok()) { st.alert_dist = v; }
+        if let Some(v) = json_num(&txt, "xinput_slot").and_then(|s| s.parse().ok()) { st.xinput_slot = v; }
+        if let Some(v) = json_num(&txt, "left_stick_src").and_then(|s| s.parse().ok()) { st.left_stick_src = v; }
+        if let Some(v) = json_num(&txt, "right_stick_src").and_then(|s| s.parse().ok()) { st.right_stick_src = v; }
+        if let Some(pos) = txt.find("\"pad_map\":") {
+            if let Some(lb) = txt[pos..].find('[') {
+                if let Some(rb) = txt[pos + lb..].find(']') {
+                    let inner = &txt[pos + lb + 1..pos + lb + rb];
+                    for (i, tok) in inner.split(',').enumerate() {
+                        if i < 16 {
+                            if let Ok(v) = tok.trim().parse::<i32>() {
+                                st.pad_map[i] = v;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn apply_saved_driver_cfg(st: &AppState) {
+    send_udp(DRIVER_PORT, &format!("SET_IPD {:.4}", st.ipd_mm / 1000.0));
+    send_udp(DRIVER_PORT, &format!("SET_XINPUT_IDX {}", st.xinput_slot));
+    send_udp(DRIVER_PORT, &format!("SET_STICK_SRC 0 {}", st.left_stick_src));
+    send_udp(DRIVER_PORT, &format!("SET_STICK_SRC 1 {}", st.right_stick_src));
+    for (i, &act) in st.pad_map.iter().enumerate() {
+        send_udp(DRIVER_PORT, &format!("MAP_BTN {} {}", i, act));
+    }
+}
+
+fn apply_saved_overlay_cfg(st: &AppState) {
+    send_udp(OVERLAY_PORT, &format!("RADAR_MODE={}", st.radar_mode));
+    send_udp(OVERLAY_PORT, &format!("FLOOR_MODE={}", st.floor_mode));
+    send_udp(OVERLAY_PORT, &format!("CAM_VR={}", if st.cam_vr { 1 } else { 0 }));
+    send_udp(OVERLAY_PORT, &format!("ALERT_DIST={:.2}", st.alert_dist));
+}
+
+fn apply_saved_phone_cfg(st: &AppState) {
+    send_phone_cmd(&st.phone_ip, &format!("SCALE {:.2}", st.lens_scale));
+    send_phone_cmd(&st.phone_ip, &format!("OFFSET_Y {}", st.offset_y));
+    send_phone_cmd(&st.phone_ip, &format!("DIVIDER {}", st.divider_px));
+    send_phone_cmd(&st.phone_ip, &format!("IPD_SHIFT {}", st.ipd_shift));
+    send_phone_cmd(&st.phone_ip, &format!("UI_SCALE {:.2}", st.hud_scale));
+    send_phone_cmd(&st.phone_ip, if st.roll_inv { "ROLL_INV 1" } else { "ROLL_INV 0" });
+    send_phone_cmd(&st.phone_ip, if st.video_codec == "hevc" { "CODEC HEVC" } else { "CODEC H264" });
+    send_phone_cmd(&st.phone_ip, if st.phone_audio_muted { "AUDIO_MUTE" } else { "AUDIO_UNMUTE" });
+    send_phone_cmd(&st.phone_ip, if st.mic_on { "MIC_ON" } else { "MIC_OFF" });
 }
 
 fn vr_root_dir() -> String {
@@ -232,6 +346,9 @@ fn start_telemetry_thread(state: Arc<Mutex<AppState>>, root: String) {
         let adb_path = format!(r"{}\platform-tools\adb.exe", root);
         let mut last_adb = Instant::now() - Duration::from_secs(10);
         let mut last_batt = Instant::now() - Duration::from_secs(10);
+        let mut prev_drv_ok = false;
+        let mut prev_ovl_ok = false;
+        let mut prev_phone_ok = false;
 
         loop {
             // 1. Poll Driver (9555)
@@ -288,6 +405,8 @@ fn start_telemetry_thread(state: Arc<Mutex<AppState>>, root: String) {
                                                     "REQ" => if let Ok(x) = v.parse() { st.xinput_slot = x; },
                                                     "MASK" => if let Ok(x) = v.parse() { st.pad_mask = x; },
                                                     "SWAP" => st.swap_sticks = v == "1",
+                                                    "LSTK" => if let Ok(x) = v.parse() { st.left_stick_src = x; },
+                                                    "RSTK" => if let Ok(x) = v.parse() { st.right_stick_src = x; },
                                                     "MAP" => {
                                                         for (i, num) in v.split(',').enumerate() {
                                                             if i < 16 {
@@ -348,6 +467,8 @@ fn start_telemetry_thread(state: Arc<Mutex<AppState>>, root: String) {
                                                     "REQ" => if let Ok(x) = v.parse() { st.xinput_slot = x; },
                                                     "MASK" => if let Ok(x) = v.parse() { st.pad_mask = x; },
                                                     "SWAP" => st.swap_sticks = v == "1",
+                                                    "LSTK" => if let Ok(x) = v.parse() { st.left_stick_src = x; },
+                                                    "RSTK" => if let Ok(x) = v.parse() { st.right_stick_src = x; },
                                                     "MAP" => {
                                                         for (i, num) in v.split(',').enumerate() {
                                                             if i < 16 {
@@ -455,6 +576,18 @@ fn start_telemetry_thread(state: Arc<Mutex<AppState>>, root: String) {
             if let Ok(mut st) = state.lock() {
                 st.driver_ok = drv_ok;
                 st.overlay_ok = ovl_ok;
+                if drv_ok && !prev_drv_ok {
+                    apply_saved_driver_cfg(&st);
+                }
+                if ovl_ok && !prev_ovl_ok {
+                    apply_saved_overlay_cfg(&st);
+                }
+                if st.phone_connected && !prev_phone_ok {
+                    apply_saved_phone_cfg(&st);
+                }
+                prev_drv_ok = drv_ok;
+                prev_ovl_ok = ovl_ok;
+                prev_phone_ok = st.phone_connected;
             }
 
             thread::sleep(Duration::from_millis(350));
@@ -572,7 +705,9 @@ impl VRFusionApp {
 
         let root_dir = vr_root_dir();
         let mut init_state = AppState::default();
+        ensure_rtss_exclusion();
         load_stream_cfg(&root_dir, &mut init_state);
+        load_ui_cfg(&root_dir, &mut init_state);
         let state = Arc::new(Mutex::new(init_state));
         start_telemetry_thread(Arc::clone(&state), root_dir.clone());
 
@@ -590,6 +725,8 @@ impl VRFusionApp {
         is_left: bool,
         pad_map: &[i32; 16],
         pad_mask: u32,
+        stick_src: &mut i32,
+        on_stick_changed: &mut Option<(i32, i32)>,
         binding_vr_action: &mut Option<i32>,
         binding_prev_mask: &mut u32,
         on_clear: &mut Option<usize>,
@@ -598,26 +735,27 @@ impl VRFusionApp {
             "A", "B", "X", "Y", "LB", "RB", "Back", "Start",
             "L3", "R3", "D-Up", "D-Dn", "D-Lt", "D-Rt", "LT", "RT"
         ];
-        // VR actions for this controller: (act_id, label, center_norm_x, center_norm_y)
-        let actions: [(i32, &str, f32, f32); 5] = if is_left {
+        let actions: [(i32, &str, f32, f32); 6] = if is_left {
             [
-                (1, "Trigger (Курок)", 0.50, 0.16),
-                (4, "Y / B (Верхняя)", 0.42, 0.34),
-                (3, "X / A (Нижняя)",  0.34, 0.43),
-                (5, "Menu (Меню)",     0.58, 0.44),
-                (2, "Grip (Хват)",     0.66, 0.68),
+                (1,  "Trigger (Курок)",    0.50, 0.14),
+                (11, "Stick Click (Наж.)", 0.56, 0.31),
+                (4,  "Y / B (Верхняя)",    0.40, 0.33),
+                (3,  "X / A (Нижняя)",     0.32, 0.43),
+                (5,  "Menu (Меню)",        0.58, 0.45),
+                (2,  "Grip (Хват)",        0.67, 0.68),
             ]
         } else {
             [
-                (6,  "Trigger (Курок)", 0.50, 0.16),
-                (9,  "B (Верхняя)",     0.58, 0.34),
-                (8,  "A (Нижняя)",      0.66, 0.43),
-                (10, "System (Меню)",   0.42, 0.44),
-                (7,  "Grip (Хват)",     0.34, 0.68),
+                (6,  "Trigger (Курок)",    0.50, 0.14),
+                (12, "Stick Click (Наж.)", 0.44, 0.31),
+                (9,  "B (Верхняя)",        0.60, 0.33),
+                (8,  "A (Нижняя)",         0.68, 0.43),
+                (10, "System (Меню)",      0.42, 0.45),
+                (7,  "Grip (Хват)",        0.33, 0.68),
             ]
         };
 
-        let title = if is_left { "🕹 Левый VR-контроллер" } else { "🕹 Правый VR-контроллер" };
+        let title = if is_left { "[L] Левый VR-контроллер" } else { "[R] Правый VR-контроллер" };
         ui.vertical(|ui| {
             ui.label(egui::RichText::new(title).size(15.0).strong().color(egui::Color32::from_rgb(56, 189, 248)));
             ui.add_space(6.0);
@@ -626,7 +764,6 @@ impl VRFusionApp {
             let (rect, _) = ui.allocate_exact_size(desired, egui::Sense::hover());
             let painter = ui.painter_at(rect);
 
-            // Card backdrop
             painter.rect_filled(rect, 10.0, egui::Color32::from_rgb(13, 18, 28));
             painter.rect_stroke(rect, 10.0, egui::Stroke::new(1.0, egui::Color32::from_rgb(35, 45, 65)));
 
@@ -635,13 +772,11 @@ impl VRFusionApp {
             let w = rect.width();
             let h = rect.height();
 
-            // Tracking ring
-            let ring_center = egui::pos2(cx, top + h * 0.27);
+            let ring_center = egui::pos2(cx, top + h * 0.26);
             painter.circle_stroke(ring_center, 46.0, egui::Stroke::new(8.0, egui::Color32::from_rgb(45, 55, 75)));
             painter.circle_stroke(ring_center, 46.0, egui::Stroke::new(1.5, egui::Color32::from_rgb(80, 100, 130)));
 
-            // Faceplate + Handle body
-            let plate_rect = egui::Rect::from_center_size(egui::pos2(cx, top + h * 0.38), egui::vec2(78.0, 56.0));
+            let plate_rect = egui::Rect::from_center_size(egui::pos2(cx, top + h * 0.38), egui::vec2(82.0, 58.0));
             painter.rect_filled(plate_rect, 22.0, egui::Color32::from_rgb(28, 35, 50));
             painter.rect_stroke(plate_rect, 22.0, egui::Stroke::new(1.5, egui::Color32::from_rgb(65, 80, 105)));
 
@@ -650,12 +785,6 @@ impl VRFusionApp {
             painter.rect_filled(handle_rect, 16.0, egui::Color32::from_rgb(24, 30, 44));
             painter.rect_stroke(handle_rect, 16.0, egui::Stroke::new(1.5, egui::Color32::from_rgb(60, 75, 98)));
 
-            // Thumbstick (visual)
-            let stick_pos = egui::pos2(if is_left { cx + 14.0 } else { cx - 14.0 }, top + h * 0.33);
-            painter.circle_filled(stick_pos, 11.0, egui::Color32::from_rgb(40, 50, 70));
-            painter.circle_stroke(stick_pos, 11.0, egui::Stroke::new(1.5, egui::Color32::from_rgb(100, 116, 139)));
-
-            // Interactive hotspots on controller diagram
             for (act_id, short_lbl, nx, ny) in &actions {
                 let pos = egui::pos2(rect.left() + w * nx, top + h * ny);
                 let is_waiting = *binding_vr_action == Some(*act_id);
@@ -665,7 +794,7 @@ impl VRFusionApp {
                     .collect();
                 let is_pressed = mapped_phys.iter().any(|&i| (pad_mask & (1u32 << i)) != 0);
 
-                let btn_rect = egui::Rect::from_center_size(pos, egui::vec2(30.0, 22.0));
+                let btn_rect = egui::Rect::from_center_size(pos, egui::vec2(32.0, 22.0));
                 let resp = ui.interact(btn_rect, ui.id().with(("vr_dot", *act_id)), egui::Sense::click());
                 if resp.clicked() {
                     *binding_vr_action = Some(*act_id);
@@ -695,7 +824,7 @@ impl VRFusionApp {
                 } else if let Some(&p) = mapped_phys.first() {
                     phys_short[p].to_string()
                 } else {
-                    "—".to_string()
+                    "-".to_string()
                 };
                 painter.text(
                     pos,
@@ -707,7 +836,18 @@ impl VRFusionApp {
                 resp.on_hover_text(format!("{} — нажмите, чтобы переназначить", short_lbl));
             }
 
-            ui.add_space(8.0);
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("Стик (оси):").size(12.5).color(egui::Color32::from_rgb(148, 163, 184)));
+                for (src_id, src_lbl) in [(1, "Лев. стик"), (2, "Прав. стик"), (3, "D-Pad"), (0, "Выкл")] {
+                    if ui.selectable_label(*stick_src == src_id, src_lbl).clicked() {
+                        *stick_src = src_id;
+                        *on_stick_changed = Some((if is_left { 0 } else { 1 }, src_id));
+                    }
+                }
+            });
+
+            ui.add_space(4.0);
             for (act_id, label, _, _) in &actions {
                 let is_waiting = *binding_vr_action == Some(*act_id);
                 let mapped_phys: Vec<usize> = pad_map.iter().enumerate()
@@ -735,13 +875,13 @@ impl VRFusionApp {
                         } else {
                             egui::Color32::from_rgb(28, 35, 50)
                         })
-                        .min_size(egui::vec2(226.0, 28.0));
+                        .min_size(egui::vec2(226.0, 27.0));
                     if ui.add(btn).clicked() {
                         *binding_vr_action = Some(*act_id);
                         *binding_prev_mask = pad_mask;
                     }
                     if let Some(&first_phys) = mapped_phys.first() {
-                        if ui.small_button("✕").on_hover_text("Очистить").clicked() {
+                        if ui.small_button("×").on_hover_text("Очистить").clicked() {
                             *on_clear = Some(first_phys);
                         }
                     }
@@ -840,11 +980,11 @@ impl eframe::App for VRFusionApp {
                     ui.add_space(4.0);
                 };
 
-                nav_btn(Tab::Dashboard,  "🏠  Главная");
-                nav_btn(Tab::Optics,     "🥽  Шлем, Видео и Звук");
-                nav_btn(Tab::Controller, "🎮  Контроллер");
-                nav_btn(Tab::Kinect,     "🦴  Kinect 360 FBT");
-                nav_btn(Tab::Overlay,    "🛡  VR Оверлей (Rust)");
+                nav_btn(Tab::Dashboard,  "◈  Главная");
+                nav_btn(Tab::Optics,     "◎  Шлем, Видео и Звук");
+                nav_btn(Tab::Controller, "◈  Контроллер");
+                nav_btn(Tab::Kinect,     "◈  Kinect 360 FBT");
+                nav_btn(Tab::Overlay,    "◈  VR Оверлей (Rust)");
 
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
                     let stop_btn = egui::Button::new(egui::RichText::new("⏹  Остановить VR").strong().color(egui::Color32::WHITE))
@@ -875,8 +1015,11 @@ impl eframe::App for VRFusionApp {
                 ui.add_space(6.0);
                 match self.tab {
                     Tab::Dashboard => {
+                        let (local_slot, _) = poll_local_xinput(st.xinput_slot);
+                        let eff_slot = if st.driver_ok && st.active_pad_slot >= 0 { st.active_pad_slot } else { local_slot };
+
                         ui.columns(2, |cols| {
-                            Self::card(&mut cols[0], "Ориентация шлема (120Hz IMU)", |ui| {
+                            Self::card(&mut cols[0], "Шлем, Поток и Телеметрия (120Hz)", |ui| {
                                 ui.horizontal(|ui| {
                                     ui.label(egui::RichText::new(format!("Yaw: {:+.1}°", st.yaw)).size(15.0).strong().color(egui::Color32::from_rgb(56, 189, 248)));
                                     ui.add_space(12.0);
@@ -884,20 +1027,30 @@ impl eframe::App for VRFusionApp {
                                     ui.add_space(12.0);
                                     ui.label(egui::RichText::new(format!("Roll: {:+.1}°", st.roll)).size(15.0).strong().color(egui::Color32::from_rgb(251, 191, 36)));
                                 });
-                                ui.add_space(10.0);
-                                if ui.add(egui::Button::new("🎯 Центрировать взгляд (Recenter)").min_size(egui::vec2(240.0, 34.0))).clicked() {
+                                ui.add_space(6.0);
+                                let br_txt = if st.bitrate_mbps == 0 { "Без лимита (CQP 18)".into() } else { format!("{} Мбит/с", st.bitrate_mbps) };
+                                let codec_txt = if st.video_codec == "hevc" { "HEVC (H.265)" } else { "H.264 (AVC)" };
+                                ui.label(egui::RichText::new(format!("Поток: {} • {} • {} Гц", codec_txt, br_txt, st.stream_fps)).size(13.0).color(egui::Color32::from_rgb(203, 213, 225)));
+                                let imu_txt = if st.imu_alive { "IMU: Активен (120 Гц)" } else { "IMU: Ожидание потока..." };
+                                let batt_txt = match st.batt {
+                                    Some(b) => format!("Батарея: {}%{}", b, if st.batt_charging { " (зарядка)" } else { "" }),
+                                    None => "Батарея: --".into(),
+                                };
+                                ui.label(egui::RichText::new(format!("{} • IP: {} • {}", imu_txt, st.phone_ip, batt_txt)).size(12.0).color(egui::Color32::from_rgb(148, 163, 184)));
+                                ui.add_space(8.0);
+                                if ui.add(egui::Button::new("Центрировать взгляд (Recenter)").min_size(egui::vec2(230.0, 32.0))).clicked() {
                                     send_phone_cmd(&st.phone_ip, "RECENTER");
                                     self.state.lock().unwrap().last_log = "Центр взгляда сброшен.".into();
                                 }
                             });
 
-                            Self::card(&mut cols[1], "Kinect 360 & Безопасность комнаты", |ui| {
+                            Self::card(&mut cols[1], "Kinect 360 & Пространство комнаты", |ui| {
                                 let k_txt = if st.kinect_tracking { "Скелет: ЗАХВАЧЕН (8/8 трекеров)" } else { "Скелет: ожидание игрока..." };
                                 let k_col = if st.kinect_tracking { egui::Color32::from_rgb(52, 211, 153) } else { egui::Color32::from_rgb(251, 191, 36) };
                                 ui.label(egui::RichText::new(k_txt).strong().size(14.0).color(k_col));
                                 ui.add_space(4.0);
                                 let obs_txt = if st.obs_dist < st.alert_dist {
-                                    format!("⚠ Препятствие рядом: {:.2} м!", st.obs_dist)
+                                    format!("! Препятствие рядом: {:.2} м (порог {:.2} м)", st.obs_dist, st.alert_dist)
                                 } else if st.obs_dist < 5.0 {
                                     format!("Ближайший объект: {:.2} м", st.obs_dist)
                                 } else {
@@ -905,42 +1058,51 @@ impl eframe::App for VRFusionApp {
                                 };
                                 ui.label(egui::RichText::new(obs_txt).size(13.0).color(if st.obs_dist < st.alert_dist { egui::Color32::from_rgb(248, 113, 113) } else { egui::Color32::from_rgb(203, 213, 225) }));
                                 ui.add_space(4.0);
-                                ui.label(egui::RichText::new(format!("Наклон: {:+}° (Физ: {:+.1}°) • Крен: {:+.1}°", st.kinect_tilt, st.kpitch, st.kroll)).size(12.0).color(egui::Color32::from_rgb(148, 163, 184)));
+                                ui.label(egui::RichText::new(format!("Позиция док-станции: X={:+.2} Y={:+.2} Z={:+.2} м", st.kx, st.ky, st.kz)).size(12.0).color(egui::Color32::from_rgb(148, 163, 184)));
+                                ui.label(egui::RichText::new(format!("Наклон: {:+}° (Физ: {:+.1}°) • Крен: {:+.1}° • Пол: {:+.2} м ({})",
+                                    st.kinect_tilt, st.kpitch, st.kroll, st.kinect_height, if st.kinect_seated { "Сидя" } else { "Стоя" })).size(12.0).color(egui::Color32::from_rgb(148, 163, 184)));
                             });
                         });
 
                         ui.add_space(12.0);
-                        Self::card(ui, "Быстрые действия", |ui| {
-                            ui.horizontal_wrapped(|ui| {
-                                if ui.button("🚀 Открыть приложение на телефоне").clicked() {
-                                    let adb = format!(r"{}\platform-tools\adb.exe", self.root_dir);
-                                    let ser = st.serial.clone();
-                                    thread::spawn(move || {
-                                        let _ = Command::new(&adb)
-                                            .args(["-s", &ser, "shell", "am start -n com.vrfusion.tracker/.MainActivity"])
-                                            .creation_flags(CREATE_NO_WINDOW)
-                                            .status();
-                                    });
-                                    self.state.lock().unwrap().last_log = "Запуск VRFusion на телефоне...".into();
-                                }
-                                let mic_lbl = if st.mic_on { "🎙 Микрофон телефона: ВКЛ" } else { "🎙 Микрофон телефона: ВЫКЛ" };
-                                if ui.button(mic_lbl).clicked() {
-                                    st.mic_on = !st.mic_on;
-                                    self.state.lock().unwrap().mic_on = st.mic_on;
-                                    send_phone_cmd(&st.phone_ip, if st.mic_on { "MIC_ON" } else { "MIC_OFF" });
-                                }
-                                let aud_lbl = if st.phone_audio_muted { "🔇 Звук на телефоне: ВЫКЛ" } else { "🔊 Звук на телефоне: ВКЛ" };
-                                if ui.button(aud_lbl).clicked() {
-                                    st.phone_audio_muted = !st.phone_audio_muted;
-                                    self.state.lock().unwrap().phone_audio_muted = st.phone_audio_muted;
-                                    send_phone_cmd(&st.phone_ip, if st.phone_audio_muted { "AUDIO_MUTE" } else { "AUDIO_UNMUTE" });
-                                }
-                                let cam_vr_lbl = if st.cam_vr { "🎥 Камера Kinect в VR: ВКЛ" } else { "🎥 Камера Kinect в VR: ВЫКЛ" };
-                                if ui.button(cam_vr_lbl).clicked() {
-                                    let next = !st.cam_vr;
-                                    send_udp(OVERLAY_PORT, &format!("CAM_VR={}", if next { 1 } else { 0 }));
-                                    self.state.lock().unwrap().cam_vr = next;
-                                }
+                        ui.columns(2, |cols| {
+                            Self::card(&mut cols[0], "Сводка активных модулей", |ui| {
+                                let pad_txt = if eff_slot >= 0 { format!("Подключён (Слот #{})", eff_slot) } else { "Не найден".into() };
+                                let stick_names = ["Выкл", "Лев. стик", "Прав. стик", "D-Pad"];
+                                let l_stk = stick_names.get(st.left_stick_src as usize).copied().unwrap_or("Лев.");
+                                let r_stk = stick_names.get(st.right_stick_src as usize).copied().unwrap_or("Прав.");
+                                ui.label(egui::RichText::new(format!("Геймпад: {} (Стики: L={} / R={})", pad_txt, l_stk, r_stk)).size(13.0));
+                                ui.label(egui::RichText::new(format!("Звук на телефоне: {} • Микрофон: {}",
+                                    if st.phone_audio_muted { "ВЫКЛ" } else { "ВКЛ" },
+                                    if st.mic_on { "ВКЛ" } else { "ВЫКЛ" })).size(13.0));
+                                let m_names = ["ВЫКЛ", "АВТО", "ВКЛ"];
+                                let rad = m_names.get(st.radar_mode as usize).copied().unwrap_or("АВТО");
+                                let flr = m_names.get(st.floor_mode as usize).copied().unwrap_or("АВТО");
+                                ui.label(egui::RichText::new(format!("VR Оверлей: Радар={} • Пол={} • Камера в VR={}",
+                                    rad, flr, if st.cam_vr { "ВКЛ" } else { "ВЫКЛ" })).size(13.0));
+                            });
+
+                            Self::card(&mut cols[1], "Быстрые действия сессии", |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    if ui.button("Открыть приложение на телефоне").clicked() {
+                                        let adb = format!(r"{}\platform-tools\adb.exe", self.root_dir);
+                                        let ser = st.serial.clone();
+                                        thread::spawn(move || {
+                                            let _ = Command::new(&adb)
+                                                .args(["-s", &ser, "shell", "am start -n com.vrfusion.tracker/.MainActivity"])
+                                                .creation_flags(CREATE_NO_WINDOW)
+                                                .status();
+                                        });
+                                        self.state.lock().unwrap().last_log = "Запуск VRFusion на телефоне...".into();
+                                    }
+                                    if ui.button("Сбросить пол Kinect (0)").clicked() {
+                                        send_udp(DRIVER_PORT, "KINECT_HEIGHT_ZERO");
+                                    }
+                                    if ui.button("Горизонт Kinect (0°)").clicked() {
+                                        self.state.lock().unwrap().tilt_target = 0;
+                                        send_udp(DRIVER_PORT, "KINECT_TILT_ZERO");
+                                    }
+                                });
                             });
                         });
                     }
@@ -955,7 +1117,7 @@ impl eframe::App for VRFusionApp {
                                 }
                             });
                             if changed_ipd {
-                                self.state.lock().unwrap().ipd_mm = st.ipd_mm;
+                                { let mut g = self.state.lock().unwrap(); g.ipd_mm = st.ipd_mm; save_ui_cfg(&self.root_dir, &g); }
                                 send_udp(DRIVER_PORT, &format!("SET_IPD {:.4}", st.ipd_mm / 1000.0));
                             }
 
@@ -967,7 +1129,7 @@ impl eframe::App for VRFusionApp {
                                 }
                             });
                             if changed_scale {
-                                self.state.lock().unwrap().lens_scale = st.lens_scale;
+                                { let mut g = self.state.lock().unwrap(); g.lens_scale = st.lens_scale; save_ui_cfg(&self.root_dir, &g); }
                                 send_phone_cmd(&st.phone_ip, &format!("SCALE {:.2}", st.lens_scale));
                             }
 
@@ -979,7 +1141,7 @@ impl eframe::App for VRFusionApp {
                                 }
                             });
                             if changed_off {
-                                self.state.lock().unwrap().offset_y = st.offset_y;
+                                { let mut g = self.state.lock().unwrap(); g.offset_y = st.offset_y; save_ui_cfg(&self.root_dir, &g); }
                                 send_phone_cmd(&st.phone_ip, &format!("OFFSET_Y {}", st.offset_y));
                             }
 
@@ -991,7 +1153,7 @@ impl eframe::App for VRFusionApp {
                                 }
                             });
                             if changed_div {
-                                self.state.lock().unwrap().divider_px = st.divider_px;
+                                { let mut g = self.state.lock().unwrap(); g.divider_px = st.divider_px; save_ui_cfg(&self.root_dir, &g); }
                                 send_phone_cmd(&st.phone_ip, &format!("DIVIDER {}", st.divider_px));
                             }
 
@@ -1003,7 +1165,7 @@ impl eframe::App for VRFusionApp {
                                 }
                             });
                             if changed_shift {
-                                self.state.lock().unwrap().ipd_shift = st.ipd_shift;
+                                { let mut g = self.state.lock().unwrap(); g.ipd_shift = st.ipd_shift; save_ui_cfg(&self.root_dir, &g); }
                                 send_phone_cmd(&st.phone_ip, &format!("IPD_SHIFT {}", st.ipd_shift));
                             }
 
@@ -1015,7 +1177,7 @@ impl eframe::App for VRFusionApp {
                                 }
                             });
                             if changed_hud {
-                                self.state.lock().unwrap().hud_scale = st.hud_scale;
+                                { let mut g = self.state.lock().unwrap(); g.hud_scale = st.hud_scale; save_ui_cfg(&self.root_dir, &g); }
                                 send_phone_cmd(&st.phone_ip, &format!("UI_SCALE {:.2}", st.hud_scale));
                             }
 
@@ -1023,18 +1185,18 @@ impl eframe::App for VRFusionApp {
                             ui.horizontal(|ui| {
                                 if ui.button("🔄 Перевернуть 180°").clicked() {
                                     st.flip_180 = !st.flip_180;
-                                    self.state.lock().unwrap().flip_180 = st.flip_180;
+                                    { let mut g = self.state.lock().unwrap(); g.flip_180 = st.flip_180; save_ui_cfg(&self.root_dir, &g); }
                                     send_phone_cmd(&st.phone_ip, "FLIP_180");
                                 }
                                 if ui.button("🔁 Инверсия Roll").clicked() {
                                     st.roll_inv = !st.roll_inv;
-                                    self.state.lock().unwrap().roll_inv = st.roll_inv;
+                                    { let mut g = self.state.lock().unwrap(); g.roll_inv = st.roll_inv; save_ui_cfg(&self.root_dir, &g); }
                                     send_phone_cmd(&st.phone_ip, if st.roll_inv { "ROLL_INV 1" } else { "ROLL_INV 0" });
                                 }
                                 if ui.button("↺ Сброс настроек линз").clicked() {
                                     {
                                         let mut g = self.state.lock().unwrap();
-                                        g.ipd_mm = 63.0; g.ipd_shift = 0; g.lens_scale = 1.0; g.offset_y = 0; g.divider_px = 0; g.hud_scale = 1.0;
+                                        g.ipd_mm = 63.0; g.ipd_shift = 0; g.lens_scale = 1.0; g.offset_y = 0; g.divider_px = 0; g.hud_scale = 1.0; save_ui_cfg(&self.root_dir, &g);
                                     }
                                     send_udp(DRIVER_PORT, "SET_IPD 0.0630");
                                     send_phone_cmd(&st.phone_ip, "IPD_SHIFT 0");
@@ -1101,16 +1263,16 @@ impl eframe::App for VRFusionApp {
 
                             ui.add_space(8.0);
                             ui.horizontal(|ui| {
-                                let aud_lbl = if st.phone_audio_muted { "🔇 Звук на телефоне: ВЫКЛ (нажмите чтобы включить)" } else { "🔊 Звук на телефоне: ВКЛ (нажмите чтобы выключить)" };
+                                let aud_lbl = if st.phone_audio_muted { "Звук на телефоне: ВЫКЛ (нажмите чтобы включить)" } else { "Звук на телефоне: ВКЛ (нажмите чтобы выключить)" };
                                 if ui.button(aud_lbl).clicked() {
                                     st.phone_audio_muted = !st.phone_audio_muted;
-                                    self.state.lock().unwrap().phone_audio_muted = st.phone_audio_muted;
+                                    { let mut g = self.state.lock().unwrap(); g.phone_audio_muted = st.phone_audio_muted; save_ui_cfg(&self.root_dir, &g); }
                                     send_phone_cmd(&st.phone_ip, if st.phone_audio_muted { "AUDIO_MUTE" } else { "AUDIO_UNMUTE" });
                                 }
-                                let mic_lbl = if st.mic_on { "🎙 Микрофон телефона: ВКЛ" } else { "🎙 Микрофон телефона: ВЫКЛ" };
+                                let mic_lbl = if st.mic_on { "Микрофон телефона: ВКЛ" } else { "Микрофон телефона: ВЫКЛ" };
                                 if ui.button(mic_lbl).clicked() {
                                     st.mic_on = !st.mic_on;
-                                    self.state.lock().unwrap().mic_on = st.mic_on;
+                                    { let mut g = self.state.lock().unwrap(); g.mic_on = st.mic_on; save_ui_cfg(&self.root_dir, &g); }
                                     send_phone_cmd(&st.phone_ip, if st.mic_on { "MIC_ON" } else { "MIC_OFF" });
                                 }
                             });
@@ -1140,6 +1302,7 @@ impl eframe::App for VRFusionApp {
                                         let mut g = self.state.lock().unwrap();
                                         g.pad_map[phys_idx] = target_act;
                                         g.last_log = format!("Кнопка #{} назначена на VR-действие #{}.", phys_idx, target_act);
+                                        save_ui_cfg(&self.root_dir, &g);
                                     }
                                     st.pad_map[phys_idx] = target_act;
                                     send_udp(DRIVER_PORT, &format!("MAP_BTN {} {}", phys_idx, target_act));
@@ -1163,25 +1326,26 @@ impl eframe::App for VRFusionApp {
                                 ui.label("Выбор контроллера (XInput слот):");
                                 for (val, name) in [(-1, "Авто"), (0, "Слот 0"), (1, "Слот 1"), (2, "Слот 2"), (3, "Слот 3")] {
                                     if ui.selectable_label(st.xinput_slot == val, name).clicked() {
-                                        self.state.lock().unwrap().xinput_slot = val;
+                                        { let mut g = self.state.lock().unwrap(); g.xinput_slot = val; save_ui_cfg(&self.root_dir, &g); }
                                         send_udp(DRIVER_PORT, &format!("SET_XINPUT_IDX {}", val));
                                     }
                                 }
                             });
                             ui.add_space(4.0);
                             ui.horizontal(|ui| {
-                                let swap_lbl = if st.swap_sticks { "🔄 Поменять стики (L <-> R): ВКЛ" } else { "🔄 Поменять стики (L <-> R): ВЫКЛ" };
-                                if ui.button(swap_lbl).clicked() {
-                                    let nxt = !st.swap_sticks;
-                                    self.state.lock().unwrap().swap_sticks = nxt;
-                                    send_udp(DRIVER_PORT, &format!("SWAP_STICKS {}", if nxt { 1 } else { 0 }));
-                                }
-                                if ui.button("↺ Сбросить раскладку по умолчанию").clicked() {
-                                    let def_map = [8, 9, 3, 4, 2, 7, 10, 5, 0, 0, 0, 0, 0, 0, 1, 6];
-                                    self.state.lock().unwrap().pad_map = def_map;
-                                    st.pad_map = def_map;
-                                    self.binding_vr_action = None;
-                                    send_udp(DRIVER_PORT, "RESET_MAP");
+                                if ui.button("🔄 Поменять стики (L <-> R)").clicked() {
+                                    let l_old = st.left_stick_src;
+                                    let r_old = st.right_stick_src;
+                                    st.left_stick_src = r_old;
+                                    st.right_stick_src = l_old;
+                                    {
+                                        let mut g = self.state.lock().unwrap();
+                                        g.left_stick_src = st.left_stick_src;
+                                        g.right_stick_src = st.right_stick_src;
+                                        save_ui_cfg(&self.root_dir, &g);
+                                    }
+                                    send_udp(DRIVER_PORT, &format!("SET_STICK_SRC 0 {}", st.left_stick_src));
+                                    send_udp(DRIVER_PORT, &format!("SET_STICK_SRC 1 {}", st.right_stick_src));
                                 }
                             });
                         });
@@ -1194,15 +1358,49 @@ impl eframe::App for VRFusionApp {
                             }
 
                             let mut clear_phys: Option<usize> = None;
+                            let mut stick_changed: Option<(i32, i32)> = None;
                             ui.columns(2, |cols| {
-                                Self::draw_vr_controller(&mut cols[0], true,  &st.pad_map, eff_mask, &mut self.binding_vr_action, &mut self.binding_prev_mask, &mut clear_phys);
-                                Self::draw_vr_controller(&mut cols[1], false, &st.pad_map, eff_mask, &mut self.binding_vr_action, &mut self.binding_prev_mask, &mut clear_phys);
+                                Self::draw_vr_controller(&mut cols[0], true,  &st.pad_map, eff_mask, &mut st.left_stick_src,  &mut stick_changed, &mut self.binding_vr_action, &mut self.binding_prev_mask, &mut clear_phys);
+                                Self::draw_vr_controller(&mut cols[1], false, &st.pad_map, eff_mask, &mut st.right_stick_src, &mut stick_changed, &mut self.binding_vr_action, &mut self.binding_prev_mask, &mut clear_phys);
                             });
 
+                            if let Some((side, src)) = stick_changed {
+                                {
+                                    let mut g = self.state.lock().unwrap();
+                                    if side == 0 { g.left_stick_src = src; } else { g.right_stick_src = src; }
+                                    save_ui_cfg(&self.root_dir, &g);
+                                }
+                                send_udp(DRIVER_PORT, &format!("SET_STICK_SRC {} {}", side, src));
+                            }
+
                             if let Some(p_idx) = clear_phys {
-                                self.state.lock().unwrap().pad_map[p_idx] = 0;
+                                {
+                                    let mut g = self.state.lock().unwrap();
+                                    g.pad_map[p_idx] = 0;
+                                    save_ui_cfg(&self.root_dir, &g);
+                                }
                                 send_udp(DRIVER_PORT, &format!("MAP_BTN {} 0", p_idx));
                             }
+
+                            ui.add_space(10.0);
+                            ui.horizontal(|ui| {
+                                if ui.add(egui::Button::new("↺ Сбросить настройки обоих контроллеров (Reset)").min_size(egui::vec2(320.0, 32.0))).clicked() {
+                                    let def_map = [8, 9, 3, 4, 2, 7, 10, 5, 11, 12, 0, 0, 0, 0, 1, 6];
+                                    {
+                                        let mut g = self.state.lock().unwrap();
+                                        g.pad_map = def_map;
+                                        g.left_stick_src = 1;
+                                        g.right_stick_src = 2;
+                                        g.last_log = "Раскладка обоих VR-контроллеров сброшена.".into();
+                                        save_ui_cfg(&self.root_dir, &g);
+                                    }
+                                    st.pad_map = def_map;
+                                    st.left_stick_src = 1;
+                                    st.right_stick_src = 2;
+                                    self.binding_vr_action = None;
+                                    send_udp(DRIVER_PORT, "RESET_MAP");
+                                }
+                            });
                         });
                     }
 
@@ -1269,6 +1467,7 @@ impl eframe::App for VRFusionApp {
                                 ui.label("🛡 Радар комнаты в VR:");
                                 for (m, name) in mode_txt.iter().enumerate() {
                                     if ui.selectable_label(st.radar_mode == m as i32, *name).clicked() {
+                                        { let mut g = self.state.lock().unwrap(); g.radar_mode = m as i32; save_ui_cfg(&self.root_dir, &g); }
                                         send_udp(OVERLAY_PORT, &format!("RADAR_MODE={}", m));
                                     }
                                 }
@@ -1278,6 +1477,7 @@ impl eframe::App for VRFusionApp {
                                 ui.label("🌐 Сетка пола и объектов в VR:");
                                 for (m, name) in mode_txt.iter().enumerate() {
                                     if ui.selectable_label(st.floor_mode == m as i32, *name).clicked() {
+                                        { let mut g = self.state.lock().unwrap(); g.floor_mode = m as i32; save_ui_cfg(&self.root_dir, &g); }
                                         send_udp(OVERLAY_PORT, &format!("FLOOR_MODE={}", m));
                                     }
                                 }
@@ -1286,9 +1486,11 @@ impl eframe::App for VRFusionApp {
                             ui.horizontal(|ui| {
                                 ui.label("🎥 Камера Kinect (Passthrough) в VR:");
                                 if ui.selectable_label(!st.cam_vr, "ВЫКЛ").clicked() {
+                                    { let mut g = self.state.lock().unwrap(); g.cam_vr = false; save_ui_cfg(&self.root_dir, &g); }
                                     send_udp(OVERLAY_PORT, "CAM_VR=0");
                                 }
                                 if ui.selectable_label(st.cam_vr, "ВКЛ").clicked() {
+                                    { let mut g = self.state.lock().unwrap(); g.cam_vr = true; save_ui_cfg(&self.root_dir, &g); }
                                     send_udp(OVERLAY_PORT, "CAM_VR=1");
                                 }
                             });
@@ -1296,7 +1498,7 @@ impl eframe::App for VRFusionApp {
                             ui.horizontal(|ui| {
                                 ui.label("Дистанция предупреждения (м):");
                                 if ui.add(egui::Slider::new(&mut st.alert_dist, 0.30..=2.00).step_by(0.05)).changed() {
-                                    self.state.lock().unwrap().alert_dist = st.alert_dist;
+                                    { let mut g = self.state.lock().unwrap(); g.alert_dist = st.alert_dist; save_ui_cfg(&self.root_dir, &g); }
                                     send_udp(OVERLAY_PORT, &format!("ALERT_DIST={:.2}", st.alert_dist));
                                 }
                             });

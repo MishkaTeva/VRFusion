@@ -986,6 +986,8 @@ static std::atomic<int>  g_xinputSlot{ -1 }; // -1 = Auto (0..3)
 static std::atomic<int>  g_activePadSlot{ -1 };
 static std::atomic<uint32_t> g_lastPadMask{ 0 };
 static std::atomic<bool> g_swapSticks{ false };
+static std::atomic<int>  g_leftStickSrc{ 1 };  // 0=None, 1=LeftStick, 2=RightStick, 3=DPad
+static std::atomic<int>  g_rightStickSrc{ 2 }; // 0=None, 1=LeftStick, 2=RightStick, 3=DPad
 static std::mutex g_padMapMutex;
 static int g_padMap[16] = {
     8,  // 0: A -> R_A
@@ -996,16 +998,19 @@ static int g_padMap[16] = {
     7,  // 5: RB -> R_Grip
     10, // 6: Back -> R_Sys
     5,  // 7: Start -> L_Sys
-    0,  // 8: L3
-    0,  // 9: R3
+    11, // 8: L3 -> L_StickClick
+    12, // 9: R3 -> R_StickClick
     0, 0, 0, 0, // 10..13: D-Pad
     1,  // 14: LT -> L_Trig
     6   // 15: RT -> R_Trig
 };
 static void ResetPadMapDefaults() {
     std::lock_guard<std::mutex> lk(g_padMapMutex);
-    int def[16] = { 8, 9, 3, 4, 2, 7, 10, 5, 0, 0, 0, 0, 0, 0, 1, 6 };
+    int def[16] = { 8, 9, 3, 4, 2, 7, 10, 5, 11, 12, 0, 0, 0, 0, 1, 6 };
     memcpy(g_padMap, def, sizeof(def));
+    g_leftStickSrc.store(1);
+    g_rightStickSrc.store(2);
+    g_swapSticks.store(false);
 }
 
 //  Controller Device (Left or Right)
@@ -1037,6 +1042,7 @@ public:
             vrinput->CreateBooleanComponent(m_container, "/input/a/click",       &m_btnA);
             vrinput->CreateBooleanComponent(m_container, "/input/b/click",       &m_btnB);
             vrinput->CreateBooleanComponent(m_container, "/input/system/click",  &m_system);
+            vrinput->CreateBooleanComponent(m_container, "/input/joystick/click",&m_joyClick);
             vrinput->CreateScalarComponent (m_container, "/input/trigger/value", &m_triggerAxis, VRScalarType_Absolute, VRScalarUnits_NormalizedOneSided);
             vrinput->CreateScalarComponent (m_container, "/input/joystick/x",    &m_joyX, VRScalarType_Absolute, VRScalarUnits_NormalizedTwoSided);
             vrinput->CreateScalarComponent (m_container, "/input/joystick/y",    &m_joyY, VRScalarType_Absolute, VRScalarUnits_NormalizedTwoSided);
@@ -1132,8 +1138,9 @@ public:
         }
 
         float trig = 0.0f;
-        bool grip = false, bA = false, bB = false, sys = false;
+        bool grip = false, bA = false, bB = false, sys = false, joyClick = false;
         int baseAct = isLeft ? 1 : 6;
+        int stickClickAct = isLeft ? 11 : 12;
         for (int i = 0; i < 16; i++) {
             int act = mapCopy[i];
             float v = physVal[i];
@@ -1142,11 +1149,17 @@ public:
             else if (act == baseAct + 2 && v > 0.5f) bA = true;
             else if (act == baseAct + 3 && v > 0.5f) bB = true;
             else if (act == baseAct + 4 && v > 0.5f) sys = true;
+            else if (act == stickClickAct && v > 0.5f) joyClick = true;
         }
 
-        bool useLeftStick = isLeft ^ g_swapSticks.load();
-        float sx = useLeftStick ? lx : rx;
-        float sy = useLeftStick ? ly : ry;
+        int stickSrc = isLeft ? g_leftStickSrc.load() : g_rightStickSrc.load();
+        float sx = 0.0f, sy = 0.0f;
+        if (stickSrc == 1) { sx = lx; sy = ly; }
+        else if (stickSrc == 2) { sx = rx; sy = ry; }
+        else if (stickSrc == 3) {
+            sx = ((btn & XINPUT_GAMEPAD_DPAD_RIGHT) ? 1.0f : 0.0f) - ((btn & XINPUT_GAMEPAD_DPAD_LEFT) ? 1.0f : 0.0f);
+            sy = ((btn & XINPUT_GAMEPAD_DPAD_UP) ? 1.0f : 0.0f) - ((btn & XINPUT_GAMEPAD_DPAD_DOWN) ? 1.0f : 0.0f);
+        }
         double now = 0.0;
 
         if (m_triggerAxis) vrinput->UpdateScalarComponent(m_triggerAxis, trig, now);
@@ -1154,6 +1167,7 @@ public:
         if (m_grip)        vrinput->UpdateBooleanComponent(m_grip, grip, now);
         if (m_joyX)        vrinput->UpdateScalarComponent(m_joyX, sx, now);
         if (m_joyY)        vrinput->UpdateScalarComponent(m_joyY, sy, now);
+        if (m_joyClick)    vrinput->UpdateBooleanComponent(m_joyClick, joyClick, now);
         if (m_btnA)        vrinput->UpdateBooleanComponent(m_btnA, bA, now);
         if (m_btnB)        vrinput->UpdateBooleanComponent(m_btnB, bB, now);
         if (m_system)      vrinput->UpdateBooleanComponent(m_system, sys, now);
@@ -1170,7 +1184,7 @@ private:
     std::mutex m_mutex;
     float m_px = 0.0f, m_py = 1.0f, m_pz = 0.0f;
     float m_qw = 1.0f, m_qx = 0.0f, m_qy = 0.0f, m_qz = 0.0f;
-    VRInputComponentHandle_t m_trigger = 0, m_grip = 0, m_btnA = 0, m_btnB = 0, m_system = 0;
+    VRInputComponentHandle_t m_trigger = 0, m_grip = 0, m_btnA = 0, m_btnB = 0, m_system = 0, m_joyClick = 0;
     VRInputComponentHandle_t m_triggerAxis = 0, m_joyX = 0, m_joyY = 0;
     VRInputComponentHandle_t m_haptic = 0;
 };
@@ -2313,11 +2327,22 @@ static void DriverCommandThread() {
             } else if (cmd.rfind("SET_XINPUT_IDX ", 0) == 0) {
                 try { g_xinputSlot.store(std::stoi(cmd.substr(15))); } catch (...) {}
             } else if (cmd.rfind("SWAP_STICKS ", 0) == 0) {
-                try { g_swapSticks.store(std::stoi(cmd.substr(12)) != 0); } catch (...) {}
+                try {
+                    bool sw = (std::stoi(cmd.substr(12)) != 0);
+                    g_swapSticks.store(sw);
+                    g_leftStickSrc.store(sw ? 2 : 1);
+                    g_rightStickSrc.store(sw ? 1 : 2);
+                } catch (...) {}
+            } else if (cmd.rfind("SET_STICK_SRC ", 0) == 0) {
+                int side = -1, src = 0;
+                if (sscanf_s(cmd.c_str() + 14, "%d %d", &side, &src) == 2 && src >= 0 && src <= 3) {
+                    if (side == 0) g_leftStickSrc.store(src);
+                    else if (side == 1) g_rightStickSrc.store(src);
+                }
             } else if (cmd.rfind("MAP_BTN ", 0) == 0) {
                 int phys = -1, act = 0;
                 if (sscanf_s(cmd.c_str() + 8, "%d %d", &phys, &act) == 2) {
-                    if (phys >= 0 && phys < 16 && act >= 0 && act <= 10) {
+                    if (phys >= 0 && phys < 16 && act >= 0 && act <= 12) {
                         std::lock_guard<std::mutex> lk(g_padMapMutex);
                         g_padMap[phys] = act;
                     }
@@ -2343,8 +2368,9 @@ static void DriverCommandThread() {
                 }
                 char padBuf[256];
                 snprintf(padBuf, sizeof(padBuf),
-                         "PAD:SLOT=%d;REQ=%d;MASK=%u;SWAP=%d;MAP=%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d",
+                         "PAD:SLOT=%d;REQ=%d;MASK=%u;SWAP=%d;LSTK=%d;RSTK=%d;MAP=%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d",
                          g_activePadSlot.load(), g_xinputSlot.load(), g_lastPadMask.load(), g_swapSticks.load() ? 1 : 0,
+                         g_leftStickSrc.load(), g_rightStickSrc.load(),
                          mapCopy[0], mapCopy[1], mapCopy[2], mapCopy[3], mapCopy[4], mapCopy[5], mapCopy[6], mapCopy[7],
                          mapCopy[8], mapCopy[9], mapCopy[10], mapCopy[11], mapCopy[12], mapCopy[13], mapCopy[14], mapCopy[15]);
                 reply = padBuf;
