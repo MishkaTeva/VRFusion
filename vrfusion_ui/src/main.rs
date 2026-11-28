@@ -86,6 +86,8 @@ struct AppState {
     swap_sticks: bool,
     left_stick_src: i32,
     right_stick_src: i32,
+    stick_axis_map: [i32; 4],
+    stick_axis_inv: [i32; 4],
     pad_map: [i32; 16],
 
     last_log: String,
@@ -144,6 +146,8 @@ impl Default for AppState {
             swap_sticks: false,
             left_stick_src: 1,
             right_stick_src: 2,
+            stick_axis_map: [0, 1, 2, 3],
+            stick_axis_inv: [1, 1, 1, 1],
             pad_map: [8, 9, 3, 4, 2, 7, 10, 5, 11, 12, 0, 0, 0, 0, 1, 6],
             last_log: "Панель управления готова.".into(),
         }
@@ -197,12 +201,14 @@ fn ensure_rtss_exclusion() {
 fn save_ui_cfg(root: &str, st: &AppState) {
     let path = format!(r"{}\vrfusion_ui_cfg.json", root);
     let map_str: Vec<String> = st.pad_map.iter().map(|v| v.to_string()).collect();
+    let ax_str: Vec<String> = st.stick_axis_map.iter().map(|v| v.to_string()).collect();
+    let ainv_str: Vec<String> = st.stick_axis_inv.iter().map(|v| v.to_string()).collect();
     let json = format!(
-        "{{\n  \"ipd_mm\": {:.1},\n  \"ipd_shift\": {},\n  \"lens_scale\": {:.2},\n  \"offset_y\": {},\n  \"divider_px\": {},\n  \"hud_scale\": {:.2},\n  \"flip_180\": {},\n  \"roll_inv\": {},\n  \"phone_audio_muted\": {},\n  \"mic_on\": {},\n  \"radar_mode\": {},\n  \"floor_mode\": {},\n  \"cam_vr\": {},\n  \"alert_dist\": {:.2},\n  \"xinput_slot\": {},\n  \"left_stick_src\": {},\n  \"right_stick_src\": {},\n  \"pad_map\": [{}]\n}}\n",
+        "{{\n  \"ipd_mm\": {:.1},\n  \"ipd_shift\": {},\n  \"lens_scale\": {:.2},\n  \"offset_y\": {},\n  \"divider_px\": {},\n  \"hud_scale\": {:.2},\n  \"flip_180\": {},\n  \"roll_inv\": {},\n  \"phone_audio_muted\": {},\n  \"mic_on\": {},\n  \"radar_mode\": {},\n  \"floor_mode\": {},\n  \"cam_vr\": {},\n  \"alert_dist\": {:.2},\n  \"xinput_slot\": {},\n  \"left_stick_src\": {},\n  \"right_stick_src\": {},\n  \"stick_axis_map\": [{}],\n  \"stick_axis_inv\": [{}],\n  \"pad_map\": [{}]\n}}\n",
         st.ipd_mm, st.ipd_shift, st.lens_scale, st.offset_y, st.divider_px, st.hud_scale,
         st.flip_180, st.roll_inv, st.phone_audio_muted, st.mic_on,
         st.radar_mode, st.floor_mode, st.cam_vr, st.alert_dist,
-        st.xinput_slot, st.left_stick_src, st.right_stick_src, map_str.join(",")
+        st.xinput_slot, st.left_stick_src, st.right_stick_src, ax_str.join(","), ainv_str.join(","), map_str.join(",")
     );
     let _ = std::fs::write(path, json);
 }
@@ -248,6 +254,24 @@ fn load_ui_cfg(root: &str, st: &mut AppState) {
         if let Some(v) = json_num(&txt, "xinput_slot").and_then(|s| s.parse().ok()) { st.xinput_slot = v; }
         if let Some(v) = json_num(&txt, "left_stick_src").and_then(|s| s.parse().ok()) { st.left_stick_src = v; }
         if let Some(v) = json_num(&txt, "right_stick_src").and_then(|s| s.parse().ok()) { st.right_stick_src = v; }
+        if let Some(pos) = txt.find("\"stick_axis_map\":") {
+            if let Some(lb) = txt[pos..].find('[') {
+                if let Some(rb) = txt[pos + lb..].find(']') {
+                    for (i, tok) in txt[pos + lb + 1..pos + lb + rb].split(',').enumerate() {
+                        if i < 4 { if let Ok(v) = tok.trim().parse::<i32>() { st.stick_axis_map[i] = v; } }
+                    }
+                }
+            }
+        }
+        if let Some(pos) = txt.find("\"stick_axis_inv\":") {
+            if let Some(lb) = txt[pos..].find('[') {
+                if let Some(rb) = txt[pos + lb..].find(']') {
+                    for (i, tok) in txt[pos + lb + 1..pos + lb + rb].split(',').enumerate() {
+                        if i < 4 { if let Ok(v) = tok.trim().parse::<i32>() { st.stick_axis_inv[i] = if v < 0 { -1 } else { 1 }; } }
+                    }
+                }
+            }
+        }
         if let Some(pos) = txt.find("\"pad_map\":") {
             if let Some(lb) = txt[pos..].find('[') {
                 if let Some(rb) = txt[pos + lb..].find(']') {
@@ -268,8 +292,9 @@ fn load_ui_cfg(root: &str, st: &mut AppState) {
 fn apply_saved_driver_cfg(st: &AppState) {
     send_udp(DRIVER_PORT, &format!("SET_IPD {:.4}", st.ipd_mm / 1000.0));
     send_udp(DRIVER_PORT, &format!("SET_XINPUT_IDX {}", st.xinput_slot));
-    send_udp(DRIVER_PORT, &format!("SET_STICK_SRC 0 {}", st.left_stick_src));
-    send_udp(DRIVER_PORT, &format!("SET_STICK_SRC 1 {}", st.right_stick_src));
+    for i in 0..4 {
+        send_udp(DRIVER_PORT, &format!("MAP_AXIS {} {} {}", i, st.stick_axis_map[i], st.stick_axis_inv[i]));
+    }
     for (i, &act) in st.pad_map.iter().enumerate() {
         send_udp(DRIVER_PORT, &format!("MAP_BTN {} {}", i, act));
     }
@@ -407,6 +432,16 @@ fn start_telemetry_thread(state: Arc<Mutex<AppState>>, root: String) {
                                                     "SWAP" => st.swap_sticks = v == "1",
                                                     "LSTK" => if let Ok(x) = v.parse() { st.left_stick_src = x; },
                                                     "RSTK" => if let Ok(x) = v.parse() { st.right_stick_src = x; },
+                                                    "AXES" => {
+                                                        for (i, num) in v.split(',').enumerate() {
+                                                            if i < 4 { if let Ok(x) = num.trim().parse::<i32>() { st.stick_axis_map[i] = x; } }
+                                                        }
+                                                    }
+                                                    "AINV" => {
+                                                        for (i, num) in v.split(',').enumerate() {
+                                                            if i < 4 { if let Ok(x) = num.trim().parse::<i32>() { st.stick_axis_inv[i] = if x < 0 { -1 } else { 1 }; } }
+                                                        }
+                                                    }
                                                     "MAP" => {
                                                         for (i, num) in v.split(',').enumerate() {
                                                             if i < 16 {
@@ -469,6 +504,16 @@ fn start_telemetry_thread(state: Arc<Mutex<AppState>>, root: String) {
                                                     "SWAP" => st.swap_sticks = v == "1",
                                                     "LSTK" => if let Ok(x) = v.parse() { st.left_stick_src = x; },
                                                     "RSTK" => if let Ok(x) = v.parse() { st.right_stick_src = x; },
+                                                    "AXES" => {
+                                                        for (i, num) in v.split(',').enumerate() {
+                                                            if i < 4 { if let Ok(x) = num.trim().parse::<i32>() { st.stick_axis_map[i] = x; } }
+                                                        }
+                                                    }
+                                                    "AINV" => {
+                                                        for (i, num) in v.split(',').enumerate() {
+                                                            if i < 4 { if let Ok(x) = num.trim().parse::<i32>() { st.stick_axis_inv[i] = if x < 0 { -1 } else { 1 }; } }
+                                                        }
+                                                    }
                                                     "MAP" => {
                                                         for (i, num) in v.split(',').enumerate() {
                                                             if i < 16 {
@@ -637,9 +682,9 @@ fn get_xinput_fn() -> Option<XInputGetStateFn> {
     })
 }
 
-fn poll_local_xinput(req_slot: i32) -> (i32, u32) {
+fn poll_local_xinput(req_slot: i32) -> (i32, u32, [f32; 6]) {
     let Some(xinput_get_state) = get_xinput_fn() else {
-        return (-1, 0);
+        return (-1, 0, [0.0; 6]);
     };
     let slots: Vec<u32> = if (0..=3).contains(&req_slot) {
         vec![req_slot as u32]
@@ -668,10 +713,18 @@ fn poll_local_xinput(req_slot: i32) -> (i32, u32) {
             if (b & 0x0008) != 0 { mask |= 1 << 13; } // D-Right
             if xs.gamepad.b_left_trigger > 120 { mask |= 1 << 14; } // LT
             if xs.gamepad.b_right_trigger > 120 { mask |= 1 << 15; } // RT
-            return (s as i32, mask);
+            let axes = [
+                xs.gamepad.s_thumb_lx as f32 / 32767.0,
+                xs.gamepad.s_thumb_ly as f32 / 32767.0,
+                xs.gamepad.s_thumb_rx as f32 / 32767.0,
+                xs.gamepad.s_thumb_ry as f32 / 32767.0,
+                xs.gamepad.b_left_trigger as f32 / 255.0,
+                xs.gamepad.b_right_trigger as f32 / 255.0,
+            ];
+            return (s as i32, mask, axes);
         }
     }
-    (-1, 0)
+    (-1, 0, [0.0; 6])
 }
 
 struct VRFusionApp {
@@ -680,6 +733,7 @@ struct VRFusionApp {
     root_dir: String,
     binding_vr_action: Option<i32>,
     binding_prev_mask: u32,
+    binding_vr_axis: Option<usize>,
 }
 
 impl VRFusionApp {
@@ -717,6 +771,7 @@ impl VRFusionApp {
             root_dir,
             binding_vr_action: None,
             binding_prev_mask: 0,
+            binding_vr_axis: None,
         }
     }
 
@@ -725,8 +780,11 @@ impl VRFusionApp {
         is_left: bool,
         pad_map: &[i32; 16],
         pad_mask: u32,
-        stick_src: &mut i32,
-        on_stick_changed: &mut Option<(i32, i32)>,
+        axis_map: &[i32; 4],
+        axis_inv: &[i32; 4],
+        phys_axes: &[f32; 6],
+        binding_vr_axis: &mut Option<usize>,
+        on_axis_action: &mut Option<(usize, i32, i32)>,
         binding_vr_action: &mut Option<i32>,
         binding_prev_mask: &mut u32,
         on_clear: &mut Option<usize>,
@@ -797,6 +855,7 @@ impl VRFusionApp {
                 let btn_rect = egui::Rect::from_center_size(pos, egui::vec2(32.0, 22.0));
                 let resp = ui.interact(btn_rect, ui.id().with(("vr_dot", *act_id)), egui::Sense::click());
                 if resp.clicked() {
+                    *binding_vr_axis = None;
                     *binding_vr_action = Some(*act_id);
                     *binding_prev_mask = pad_mask;
                 }
@@ -837,15 +896,48 @@ impl VRFusionApp {
             }
 
             ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("Стик (оси):").size(12.5).color(egui::Color32::from_rgb(148, 163, 184)));
-                for (src_id, src_lbl) in [(1, "Лев. стик"), (2, "Прав. стик"), (3, "D-Pad"), (0, "Выкл")] {
-                    if ui.selectable_label(*stick_src == src_id, src_lbl).clicked() {
-                        *stick_src = src_id;
-                        *on_stick_changed = Some((if is_left { 0 } else { 1 }, src_id));
+            let axis_names = ["LS-X", "LS-Y", "RS-X", "RS-Y", "LT", "RT"];
+            let ax_base = if is_left { 0 } else { 2 };
+            for (sub, ax_lbl) in [(0usize, "Ось стика X (Влево/Вправо)"), (1usize, "Ось стика Y (Вверх/Вниз)")] {
+                let vr_ax = ax_base + sub;
+                let cur_p = axis_map[vr_ax];
+                let cur_inv = axis_inv[vr_ax];
+                let is_wait = *binding_vr_axis == Some(vr_ax);
+                let live_val = if cur_p >= 0 && cur_p < 6 { phys_axes[cur_p as usize].abs() } else { 0.0 };
+                let p_txt = if cur_p >= 0 && cur_p < 6 {
+                    format!("{}{}", if cur_inv < 0 { "-" } else { "" }, axis_names[cur_p as usize])
+                } else {
+                    "Не назначено".into()
+                };
+                let b_txt = if is_wait {
+                    format!("⏳ {}: Отклоните стик...", ax_lbl)
+                } else {
+                    format!("{}: [{}]", ax_lbl, p_txt)
+                };
+                ui.horizontal(|ui| {
+                    let btn = egui::Button::new(egui::RichText::new(b_txt).size(12.0).color(egui::Color32::WHITE))
+                        .fill(if is_wait {
+                            egui::Color32::from_rgb(180, 83, 9)
+                        } else if live_val > 0.25 {
+                            egui::Color32::from_rgb(5, 150, 105)
+                        } else {
+                            egui::Color32::from_rgb(24, 34, 52)
+                        })
+                        .min_size(egui::vec2(204.0, 26.0));
+                    if ui.add(btn).clicked() {
+                        *binding_vr_action = None;
+                        *binding_vr_axis = Some(vr_ax);
                     }
-                }
-            });
+                    if cur_p >= 0 {
+                        if ui.small_button(if cur_inv < 0 { "-1" } else { "+1" }).on_hover_text("Инверсия оси").clicked() {
+                            *on_axis_action = Some((vr_ax, cur_p, -cur_inv));
+                        }
+                        if ui.small_button("×").on_hover_text("Отключить ось").clicked() {
+                            *on_axis_action = Some((vr_ax, -1, 1));
+                        }
+                    }
+                });
+            }
 
             ui.add_space(4.0);
             for (act_id, label, _, _) in &actions {
@@ -877,6 +969,7 @@ impl VRFusionApp {
                         })
                         .min_size(egui::vec2(226.0, 27.0));
                     if ui.add(btn).clicked() {
+                        *binding_vr_axis = None;
                         *binding_vr_action = Some(*act_id);
                         *binding_prev_mask = pad_mask;
                     }
@@ -1015,7 +1108,7 @@ impl eframe::App for VRFusionApp {
                 ui.add_space(6.0);
                 match self.tab {
                     Tab::Dashboard => {
-                        let (local_slot, _) = poll_local_xinput(st.xinput_slot);
+                        let (local_slot, _, _) = poll_local_xinput(st.xinput_slot);
                         let eff_slot = if st.driver_ok && st.active_pad_slot >= 0 { st.active_pad_slot } else { local_slot };
 
                         ui.columns(2, |cols| {
@@ -1283,13 +1376,37 @@ impl eframe::App for VRFusionApp {
                         ctx.request_repaint_after(Duration::from_millis(16));
 
                         // Direct XInput polling so controller works even when SteamVR is OFF
-                        let (local_slot, local_mask) = poll_local_xinput(st.xinput_slot);
+                        let (local_slot, local_mask, local_axes) = poll_local_xinput(st.xinput_slot);
                         let eff_slot = if st.driver_ok && st.active_pad_slot >= 0 { st.active_pad_slot } else { local_slot };
                         let eff_mask = if local_slot >= 0 { local_mask } else { st.pad_mask };
 
-                        // Handle ESC to cancel Wait-for-Key
-                        if self.binding_vr_action.is_some() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        // Handle ESC to cancel Wait-for-Key / Wait-for-Axis
+                        if (self.binding_vr_action.is_some() || self.binding_vr_axis.is_some()) && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
                             self.binding_vr_action = None;
+                            self.binding_vr_axis = None;
+                        }
+
+                        // Handle Wait-for-Axis capture
+                        if let Some(vr_ax) = self.binding_vr_axis {
+                            let mut best_p: Option<(usize, f32)> = None;
+                            for (p_idx, &val) in local_axes.iter().enumerate() {
+                                if val.abs() > 0.55 {
+                                    if best_p.map_or(true, |(_, bv)| val.abs() > bv) {
+                                        best_p = Some((p_idx, val.abs()));
+                                    }
+                                }
+                            }
+                            if let Some((p_idx, _)) = best_p {
+                                {
+                                    let mut g = self.state.lock().unwrap();
+                                    g.stick_axis_map[vr_ax] = p_idx as i32;
+                                    g.last_log = format!("Ось #{} назначена на VR-ось #{}.", p_idx, vr_ax);
+                                    save_ui_cfg(&self.root_dir, &g);
+                                }
+                                st.stick_axis_map[vr_ax] = p_idx as i32;
+                                send_udp(DRIVER_PORT, &format!("MAP_AXIS {} {} {}", vr_ax, p_idx, st.stick_axis_inv[vr_ax]));
+                                self.binding_vr_axis = None;
+                            }
                         }
 
                         // Handle Wait-for-Key button capture
@@ -1333,44 +1450,46 @@ impl eframe::App for VRFusionApp {
                             });
                             ui.add_space(4.0);
                             ui.horizontal(|ui| {
-                                if ui.button("🔄 Поменять стики (L <-> R)").clicked() {
-                                    let l_old = st.left_stick_src;
-                                    let r_old = st.right_stick_src;
-                                    st.left_stick_src = r_old;
-                                    st.right_stick_src = l_old;
+                                if ui.button("🔄 Поменять оси стиков (L <-> R)").clicked() {
+                                    st.stick_axis_map.swap(0, 2);
+                                    st.stick_axis_map.swap(1, 3);
+                                    st.stick_axis_inv.swap(0, 2);
+                                    st.stick_axis_inv.swap(1, 3);
                                     {
                                         let mut g = self.state.lock().unwrap();
-                                        g.left_stick_src = st.left_stick_src;
-                                        g.right_stick_src = st.right_stick_src;
+                                        g.stick_axis_map = st.stick_axis_map;
+                                        g.stick_axis_inv = st.stick_axis_inv;
                                         save_ui_cfg(&self.root_dir, &g);
                                     }
-                                    send_udp(DRIVER_PORT, &format!("SET_STICK_SRC 0 {}", st.left_stick_src));
-                                    send_udp(DRIVER_PORT, &format!("SET_STICK_SRC 1 {}", st.right_stick_src));
+                                    for i in 0..4 {
+                                        send_udp(DRIVER_PORT, &format!("MAP_AXIS {} {} {}", i, st.stick_axis_map[i], st.stick_axis_inv[i]));
+                                    }
                                 }
                             });
                         });
 
                         ui.add_space(10.0);
                         Self::card(ui, "Назначение кнопок (нажмите на кнопку на контроллере, затем нажмите клавишу на геймпаде)", |ui| {
-                            if self.binding_vr_action.is_some() {
+                            if self.binding_vr_action.is_some() || self.binding_vr_axis.is_some() {
                                 ui.label(egui::RichText::new("⏳ Ожидание нажатия кнопки на геймпаде... (ESC — отмена)").strong().size(14.0).color(egui::Color32::from_rgb(251, 191, 36)));
                                 ui.add_space(6.0);
                             }
 
                             let mut clear_phys: Option<usize> = None;
-                            let mut stick_changed: Option<(i32, i32)> = None;
+                            let mut axis_action: Option<(usize, i32, i32)> = None;
                             ui.columns(2, |cols| {
-                                Self::draw_vr_controller(&mut cols[0], true,  &st.pad_map, eff_mask, &mut st.left_stick_src,  &mut stick_changed, &mut self.binding_vr_action, &mut self.binding_prev_mask, &mut clear_phys);
-                                Self::draw_vr_controller(&mut cols[1], false, &st.pad_map, eff_mask, &mut st.right_stick_src, &mut stick_changed, &mut self.binding_vr_action, &mut self.binding_prev_mask, &mut clear_phys);
+                                Self::draw_vr_controller(&mut cols[0], true,  &st.pad_map, eff_mask, &st.stick_axis_map, &st.stick_axis_inv, &local_axes, &mut self.binding_vr_axis, &mut axis_action, &mut self.binding_vr_action, &mut self.binding_prev_mask, &mut clear_phys);
+                                Self::draw_vr_controller(&mut cols[1], false, &st.pad_map, eff_mask, &st.stick_axis_map, &st.stick_axis_inv, &local_axes, &mut self.binding_vr_axis, &mut axis_action, &mut self.binding_vr_action, &mut self.binding_prev_mask, &mut clear_phys);
                             });
 
-                            if let Some((side, src)) = stick_changed {
+                            if let Some((vr_ax, p_ax, inv)) = axis_action {
                                 {
                                     let mut g = self.state.lock().unwrap();
-                                    if side == 0 { g.left_stick_src = src; } else { g.right_stick_src = src; }
+                                    g.stick_axis_map[vr_ax] = p_ax;
+                                    g.stick_axis_inv[vr_ax] = inv;
                                     save_ui_cfg(&self.root_dir, &g);
                                 }
-                                send_udp(DRIVER_PORT, &format!("SET_STICK_SRC {} {}", side, src));
+                                send_udp(DRIVER_PORT, &format!("MAP_AXIS {} {} {}", vr_ax, p_ax, inv));
                             }
 
                             if let Some(p_idx) = clear_phys {
@@ -1395,9 +1514,11 @@ impl eframe::App for VRFusionApp {
                                         save_ui_cfg(&self.root_dir, &g);
                                     }
                                     st.pad_map = def_map;
-                                    st.left_stick_src = 1;
-                                    st.right_stick_src = 2;
+                                    st.stick_axis_map = [0, 1, 2, 3];
+                                    st.stick_axis_inv = [1, 1, 1, 1];
+                                    if let Ok(mut g) = self.state.lock() { g.stick_axis_map = [0, 1, 2, 3]; g.stick_axis_inv = [1, 1, 1, 1]; save_ui_cfg(&self.root_dir, &g); }
                                     self.binding_vr_action = None;
+                                    self.binding_vr_axis = None;
                                     send_udp(DRIVER_PORT, "RESET_MAP");
                                 }
                             });

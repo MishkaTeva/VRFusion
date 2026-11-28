@@ -986,8 +986,10 @@ static std::atomic<int>  g_xinputSlot{ -1 }; // -1 = Auto (0..3)
 static std::atomic<int>  g_activePadSlot{ -1 };
 static std::atomic<uint32_t> g_lastPadMask{ 0 };
 static std::atomic<bool> g_swapSticks{ false };
-static std::atomic<int>  g_leftStickSrc{ 1 };  // 0=None, 1=LeftStick, 2=RightStick, 3=DPad
-static std::atomic<int>  g_rightStickSrc{ 2 }; // 0=None, 1=LeftStick, 2=RightStick, 3=DPad
+static std::atomic<int>  g_leftStickSrc{ 1 };  // legacy
+static std::atomic<int>  g_rightStickSrc{ 2 }; // legacy
+static std::atomic<int>  g_stickAxisMap[4] = { 0, 1, 2, 3 }; // [L_X, L_Y, R_X, R_Y] -> phys 0..5 (LX,LY,RX,RY,LT,RT), -1=Off
+static std::atomic<int>  g_stickAxisInv[4] = { 1, 1, 1, 1 }; // +1 or -1
 static std::mutex g_padMapMutex;
 static int g_padMap[16] = {
     8,  // 0: A -> R_A
@@ -1010,6 +1012,9 @@ static void ResetPadMapDefaults() {
     memcpy(g_padMap, def, sizeof(def));
     g_leftStickSrc.store(1);
     g_rightStickSrc.store(2);
+    g_stickAxisMap[0].store(0); g_stickAxisMap[1].store(1);
+    g_stickAxisMap[2].store(2); g_stickAxisMap[3].store(3);
+    for (int i = 0; i < 4; i++) g_stickAxisInv[i].store(1);
     g_swapSticks.store(false);
 }
 
@@ -1152,14 +1157,12 @@ public:
             else if (act == stickClickAct && v > 0.5f) joyClick = true;
         }
 
-        int stickSrc = isLeft ? g_leftStickSrc.load() : g_rightStickSrc.load();
-        float sx = 0.0f, sy = 0.0f;
-        if (stickSrc == 1) { sx = lx; sy = ly; }
-        else if (stickSrc == 2) { sx = rx; sy = ry; }
-        else if (stickSrc == 3) {
-            sx = ((btn & XINPUT_GAMEPAD_DPAD_RIGHT) ? 1.0f : 0.0f) - ((btn & XINPUT_GAMEPAD_DPAD_LEFT) ? 1.0f : 0.0f);
-            sy = ((btn & XINPUT_GAMEPAD_DPAD_UP) ? 1.0f : 0.0f) - ((btn & XINPUT_GAMEPAD_DPAD_DOWN) ? 1.0f : 0.0f);
-        }
+        float physAxes[6] = { lx, ly, rx, ry, lt, rt };
+        int axBase = isLeft ? 0 : 2;
+        int axX = g_stickAxisMap[axBase].load();
+        int axY = g_stickAxisMap[axBase + 1].load();
+        float sx = (axX >= 0 && axX < 6) ? physAxes[axX] * (float)g_stickAxisInv[axBase].load() : 0.0f;
+        float sy = (axY >= 0 && axY < 6) ? physAxes[axY] * (float)g_stickAxisInv[axBase + 1].load() : 0.0f;
         double now = 0.0;
 
         if (m_triggerAxis) vrinput->UpdateScalarComponent(m_triggerAxis, trig, now);
@@ -2336,8 +2339,15 @@ static void DriverCommandThread() {
             } else if (cmd.rfind("SET_STICK_SRC ", 0) == 0) {
                 int side = -1, src = 0;
                 if (sscanf_s(cmd.c_str() + 14, "%d %d", &side, &src) == 2 && src >= 0 && src <= 3) {
-                    if (side == 0) g_leftStickSrc.store(src);
-                    else if (side == 1) g_rightStickSrc.store(src);
+                    if (side == 0) { g_leftStickSrc.store(src); g_stickAxisMap[0].store(src==1?0:2); g_stickAxisMap[1].store(src==1?1:3); }
+                    else if (side == 1) { g_rightStickSrc.store(src); g_stickAxisMap[2].store(src==1?0:2); g_stickAxisMap[3].store(src==1?1:3); }
+                }
+            } else if (cmd.rfind("MAP_AXIS ", 0) == 0) {
+                int vrAx = -1, physAx = -1, inv = 1;
+                int n = sscanf_s(cmd.c_str() + 9, "%d %d %d", &vrAx, &physAx, &inv);
+                if (n >= 2 && vrAx >= 0 && vrAx < 4 && physAx >= -1 && physAx < 6) {
+                    g_stickAxisMap[vrAx].store(physAx);
+                    if (n == 3) g_stickAxisInv[vrAx].store(inv < 0 ? -1 : 1);
                 }
             } else if (cmd.rfind("MAP_BTN ", 0) == 0) {
                 int phys = -1, act = 0;
@@ -2368,9 +2378,11 @@ static void DriverCommandThread() {
                 }
                 char padBuf[256];
                 snprintf(padBuf, sizeof(padBuf),
-                         "PAD:SLOT=%d;REQ=%d;MASK=%u;SWAP=%d;LSTK=%d;RSTK=%d;MAP=%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d",
+                         "PAD:SLOT=%d;REQ=%d;MASK=%u;SWAP=%d;LSTK=%d;RSTK=%d;AXES=%d,%d,%d,%d;AINV=%d,%d,%d,%d;MAP=%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d",
                          g_activePadSlot.load(), g_xinputSlot.load(), g_lastPadMask.load(), g_swapSticks.load() ? 1 : 0,
                          g_leftStickSrc.load(), g_rightStickSrc.load(),
+                         g_stickAxisMap[0].load(), g_stickAxisMap[1].load(), g_stickAxisMap[2].load(), g_stickAxisMap[3].load(),
+                         g_stickAxisInv[0].load(), g_stickAxisInv[1].load(), g_stickAxisInv[2].load(), g_stickAxisInv[3].load(),
                          mapCopy[0], mapCopy[1], mapCopy[2], mapCopy[3], mapCopy[4], mapCopy[5], mapCopy[6], mapCopy[7],
                          mapCopy[8], mapCopy[9], mapCopy[10], mapCopy[11], mapCopy[12], mapCopy[13], mapCopy[14], mapCopy[15]);
                 reply = padBuf;
