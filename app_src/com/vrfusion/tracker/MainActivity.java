@@ -112,8 +112,13 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         // 1. Force strict fixed Landscape (never flips upside down)
         setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE);
 
-        // 2. Keep screen ON, Fullscreen, and Show When Locked (for VR Goggles)
+        // 2. Keep screen ON, Fullscreen, Ignore Display Cutout (camera notch), and Show When Locked
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            WindowManager.LayoutParams lp = getWindow().getAttributes();
+            lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+            getWindow().setAttributes(lp);
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
             setShowWhenLocked(true);
             setTurnScreenOn(true);
