@@ -43,7 +43,9 @@ class VRFusionControlCenter:
         self.yaw = 0.0
         self.pitch = 0.0
         self.roll = 0.0
-        self.batt = 100
+        self.batt = None
+        self.batt_charging = False
+        self._last_batt_poll = 0.0
         self.roll_inv = False
         self.flip_180 = False
         self.kinect_mirror = False
@@ -282,7 +284,7 @@ class VRFusionControlCenter:
         row4 = tk.Frame(telem_card, bg="#121318")
         row4.pack(fill=tk.X, pady=3)
         tk.Label(row4, text="Батарея S21 FE:", font=("Segoe UI", 9), bg="#121318", fg="#94a3b8").pack(side=tk.LEFT)
-        self.lbl_batt = tk.Label(row4, text="100%", font=("Segoe UI", 10, "bold"), bg="#121318", fg="#38bdf8")
+        self.lbl_batt = tk.Label(row4, text="—", font=("Segoe UI", 10, "bold"), bg="#121318", fg="#64748b")
         self.lbl_batt.pack(side=tk.RIGHT)
 
         # Kinect Control & Status Box
@@ -759,7 +761,7 @@ class VRFusionControlCenter:
         if self.cam_vr_on:
             if getattr(self, "cam_mode", 0) == 0:
                 self.cam_mode = 1
-                self.send_driver_command("KINECT_CAM_MODE:1")
+                self.send_driver_command("SET_CAM_MODE 1")
             self.btn_vr_cam.config(text="🎥 КАМЕРА В VR: ВКЛ", bg="#0284c7")
             self.log("Камера Kinect в VR включена (Passthrough окно).")
         else:
@@ -939,6 +941,36 @@ class VRFusionControlCenter:
                 pass
             self.driver_connected = driver_ok
 
+            # Poll real phone battery every 5 seconds via ADB
+            now_t = time.time()
+            if self.serial and os.path.exists(ADB_PATH) and (now_t - self._last_batt_poll >= 5.0):
+                self._last_batt_poll = now_t
+                try:
+                    bres = subprocess.run([ADB_PATH, "-s", self.serial, "shell", "dumpsys", "battery"],
+                                          capture_output=True, text=True, timeout=1.5, creationflags=CREATE_NO_WINDOW)
+                    if bres.returncode == 0 and bres.stdout:
+                        lvl = None
+                        chg = False
+                        for bline in bres.stdout.splitlines():
+                            bline = bline.strip()
+                            if bline.startswith("level:"):
+                                lvl = int(bline.split(":", 1)[1].strip())
+                            elif ("AC powered: true" in bline or "USB powered: true" in bline or "Wireless powered: true" in bline):
+                                chg = True
+                        if lvl is not None:
+                            self.batt = lvl
+                            self.batt_charging = chg
+                            if driver_ok:
+                                try:
+                                    bs = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                                    bs.settimeout(0.1)
+                                    bs.sendto(f"PHONE_BATT {lvl} {1 if chg else 0}".encode("utf-8"), ("127.0.0.1", DRIVER_CMD_PORT))
+                                    bs.close()
+                                except Exception:
+                                    pass
+                except Exception:
+                    pass
+
             # If driver reports active IMU stream, phone is definitively online
             if getattr(self, 'imu_alive', False):
                 self.is_connected = True
@@ -1069,7 +1101,12 @@ class VRFusionControlCenter:
         self.lbl_yaw.config(text=f"{self.yaw:+.1f}°")
         self.lbl_pitch.config(text=f"{self.pitch:+.1f}°")
         self.lbl_roll.config(text=f"{self.roll:+.1f}°")
-        self.lbl_batt.config(text=f"{self.batt}%")
+        if self.batt is None:
+            self.lbl_batt.config(text="—", fg="#64748b")
+        else:
+            chg_sym = " ⚡" if getattr(self, "batt_charging", False) else ""
+            b_col = "#34d399" if self.batt >= 50 else ("#fbbf24" if self.batt >= 20 else "#f87171")
+            self.lbl_batt.config(text=f"{self.batt}%{chg_sym}", fg=b_col)
 
         if getattr(self, "kinect_tracking", False):
             self.lbl_kinect_status.config(text="ЧЕЛОВЕК ЗАХВАЧЕН (ТРЕКИНГ АКТИВЕН)", fg="#00e676")

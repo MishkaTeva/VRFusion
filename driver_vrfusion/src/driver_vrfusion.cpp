@@ -742,7 +742,9 @@ public:
         props->SetBoolProperty  (m_container, Prop_HasVirtualDisplayComponent_Bool, true);
         props->SetBoolProperty  (m_container, Prop_DisplayDebugMode_Bool,      false);
         props->SetBoolProperty  (m_container, Prop_ContainsProximitySensor_Bool, true);
-        props->SetBoolProperty  (m_container, Prop_DeviceProvidesBatteryStatus_Bool, false);
+        props->SetBoolProperty  (m_container, Prop_DeviceProvidesBatteryStatus_Bool, true);
+        props->SetFloatProperty (m_container, Prop_DeviceBatteryPercentage_Float,   1.0f);
+        props->SetBoolProperty  (m_container, Prop_DeviceIsCharging_Bool,          false);
         props->SetBoolProperty  (m_container, Prop_DeviceCanPowerOff_Bool,     true);
         props->SetBoolProperty  (m_container, Prop_DeviceIsWireless_Bool,      true);
         props->SetBoolProperty  (m_container, Prop_ReportsTimeSinceVSync_Bool, true);
@@ -868,6 +870,15 @@ public:
     void SetIPD(float ipd) {
         if (m_container != k_ulInvalidPropertyContainer) {
             VRProperties()->SetFloatProperty(m_container, Prop_UserIpdMeters_Float, ipd);
+        }
+    }
+
+    void SetBattery(float pct01, bool charging) {
+        if (m_container != k_ulInvalidPropertyContainer) {
+            if (pct01 < 0.0f) pct01 = 0.0f;
+            if (pct01 > 1.0f) pct01 = 1.0f;
+            VRProperties()->SetFloatProperty(m_container, Prop_DeviceBatteryPercentage_Float, pct01);
+            VRProperties()->SetBoolProperty(m_container, Prop_DeviceIsCharging_Bool, charging);
         }
     }
 
@@ -2228,6 +2239,13 @@ static void DriverCommandThread() {
             } else if (cmd.find("TOGGLE_CAM_MODE") != std::string::npos) {
                 int next = (g_kinectCamMode.load() + 1) % 5;
                 g_kinectCamMode = next;
+            } else if (cmd.rfind("PHONE_BATT ", 0) == 0) {
+                try {
+                    int pct = 100, chg = 0;
+                    if (sscanf_s(cmd.c_str() + 11, "%d %d", &pct, &chg) >= 1 && g_hmd) {
+                        g_hmd->SetBattery((float)pct / 100.0f, chg != 0);
+                    }
+                } catch (...) {}
             }
             std::string reply = "OK";
             if (cmd.find("GET_STAT") != std::string::npos || cmd.find("GET_TELEMETRY") != std::string::npos || cmd.find("PING") != std::string::npos) {
