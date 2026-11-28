@@ -1188,6 +1188,83 @@ private:
     double m_qw = 1.0, m_qx = 0.0, m_qy = 0.0, m_qz = 0.0;
 };
 
+// ════════════════════════════════════════════════════════════════════
+//  Kinect 360 Base Station / Tracking Reference (Visible in VR World)
+// ════════════════════════════════════════════════════════════════════
+class CVRFusionBaseStation : public ITrackedDeviceServerDriver {
+public:
+    EVRInitError Activate(uint32_t id) override {
+        m_deviceId = id;
+        auto props = VRProperties();
+        m_container = props->TrackedDeviceToPropertyContainer(m_deviceId);
+
+        props->SetStringProperty(m_container, Prop_TrackingSystemName_String, "VRFusion");
+        props->SetStringProperty(m_container, Prop_ManufacturerName_String,   "Microsoft");
+        props->SetStringProperty(m_container, Prop_ModelNumber_String,        "Kinect 360 Sensor");
+        props->SetStringProperty(m_container, Prop_SerialNumber_String,       "vrfusion_kinect_basestation");
+        props->SetStringProperty(m_container, Prop_RenderModelName_String,    "lh_basestation_valve_gen2");
+        props->SetInt32Property (m_container, Prop_DeviceClass_Int32,         TrackedDeviceClass_TrackingReference);
+        props->SetUint64Property(m_container, Prop_CurrentUniverseId_Uint64,  2);
+        props->SetBoolProperty  (m_container, Prop_DeviceIsWireless_Bool,     false);
+        props->SetFloatProperty (m_container, Prop_FieldOfViewLeftDegrees_Float,    28.5f);
+        props->SetFloatProperty (m_container, Prop_FieldOfViewRightDegrees_Float,   28.5f);
+        props->SetFloatProperty (m_container, Prop_FieldOfViewTopDegrees_Float,     21.5f);
+        props->SetFloatProperty (m_container, Prop_FieldOfViewBottomDegrees_Float,  21.5f);
+        props->SetFloatProperty (m_container, Prop_TrackingRangeMinimumMeters_Float, 0.8f);
+        props->SetFloatProperty (m_container, Prop_TrackingRangeMaximumMeters_Float, 4.0f);
+
+        m_activated = true;
+        return VRInitError_None;
+    }
+
+    void Deactivate() override {
+        m_activated = false;
+        m_deviceId = k_unTrackedDeviceIndexInvalid;
+    }
+
+    void EnterStandby() override {}
+    void* GetComponent(const char*) override { return nullptr; }
+    void DebugRequest(const char*, char*, uint32_t) override {}
+
+    DriverPose_t GetPose() override {
+        DriverPose_t pose{};
+        pose.poseIsValid = m_connected;
+        pose.result = m_connected ? TrackingResult_Running_OK : TrackingResult_Uninitialized;
+        pose.deviceIsConnected = m_connected;
+        pose.qWorldFromDriverRotation = { 1, 0, 0, 0 };
+        pose.qDriverFromHeadRotation  = { 1, 0, 0, 0 };
+        pose.poseTimeOffset = 0.0;
+        pose.shouldApplyHeadModel = false;
+        pose.willDriftInYaw = false;
+
+        std::lock_guard<std::mutex> lk(m_mutex);
+        pose.qRotation = { m_qw, m_qx, m_qy, m_qz };
+        pose.vecPosition[0] = m_x;
+        pose.vecPosition[1] = m_y;
+        pose.vecPosition[2] = m_z;
+        return pose;
+    }
+
+    void UpdatePose(float x, float y, float z, const vr::HmdQuaternion_t& q, bool connected) {
+        std::lock_guard<std::mutex> lk(m_mutex);
+        m_x = x; m_y = y; m_z = z;
+        m_qw = q.w; m_qx = q.x; m_qy = q.y; m_qz = q.z;
+        m_connected = connected;
+    }
+
+    bool IsActivated() const { return m_activated; }
+    uint32_t GetDeviceId() const { return m_deviceId; }
+
+private:
+    uint32_t m_deviceId = k_unTrackedDeviceIndexInvalid;
+    PropertyContainerHandle_t m_container = k_ulInvalidPropertyContainer;
+    std::atomic<bool> m_activated{false};
+    std::atomic<bool> m_connected{true};
+    std::mutex m_mutex;
+    float m_x = 0.0f, m_y = 1.0f, m_z = -2.0f;
+    double m_qw = 0.0, m_qx = 0.0, m_qy = 1.0, m_qz = 0.0; // Facing +Z toward user
+};
+
 // Global device instances
 static CVRFusionHMD*        g_hmd              = nullptr;
 static CVRFusionController* g_ctrlLeft         = nullptr;
@@ -1200,6 +1277,7 @@ static CVRFusionTracker*    g_trackerLeftKnee  = nullptr;
 static CVRFusionTracker*    g_trackerRightKnee = nullptr;
 static CVRFusionTracker*    g_trackerLeftElbow = nullptr;
 static CVRFusionTracker*    g_trackerRightElbow= nullptr;
+static CVRFusionBaseStation* g_baseStation      = nullptr;
 
 static std::atomic<bool> g_running{false};
 static std::atomic<float> g_telemYaw{0.0f};
@@ -1508,6 +1586,14 @@ static void KinectThread() {
 
                 bool hasFloorPlane = (std::abs(frame.vFloorClipPlane.w) > 0.1f && std::abs(frame.vFloorClipPlane.y) > 0.5f);
                 float heightOffset = g_kinectHeightOffset.load();
+
+                if (g_baseStation) {
+                    float camY = (hasFloorPlane ? frame.vFloorClipPlane.w : 1.0f) + heightOffset;
+                    float cz = (g_kinectCenterZ > 0.1f) ? g_kinectCenterZ : 2.0f;
+                    float pitchRad = g_kinectPitch.load() * 0.01745329f;
+                    vr::HmdQuaternion_t camQ = MakeQuatFromAxes(-1.0f, 0.0f, 0.0f, 0.0f, std::cos(pitchRad), -std::sin(pitchRad));
+                    g_baseStation->UpdatePose(0.0f, camY, -cz, camQ, true);
+                }
                 auto floorYOf = [&](const Vector4& pt) -> float {
                     if (hasFloorPlane) {
                         return frame.vFloorClipPlane.x * pt.x +
@@ -2235,6 +2321,10 @@ public:
         VRServerDriverHost()->TrackedDeviceAdded("vrfusion_tracker_left_elbow",  TrackedDeviceClass_GenericTracker, g_trackerLeftElbow);
         VRServerDriverHost()->TrackedDeviceAdded("vrfusion_tracker_right_elbow", TrackedDeviceClass_GenericTracker, g_trackerRightElbow);
 
+        // 4. Register Kinect 360 Sensor as a SteamVR Tracking Reference (Base Station visible in VR)
+        g_baseStation = new CVRFusionBaseStation();
+        VRServerDriverHost()->TrackedDeviceAdded("vrfusion_kinect_basestation", TrackedDeviceClass_TrackingReference, g_baseStation);
+
         // Start threads
         g_running = true;
         m_udpThread     = std::thread(UdpReceiverThread);
@@ -2294,6 +2384,9 @@ public:
 
         if (g_trackerRightElbow && g_trackerRightElbow->IsActivated())
             VRServerDriverHost()->TrackedDevicePoseUpdated(g_trackerRightElbow->GetDeviceId(), g_trackerRightElbow->GetPose(), sizeof(DriverPose_t));
+
+        if (g_baseStation && g_baseStation->IsActivated())
+            VRServerDriverHost()->TrackedDevicePoseUpdated(g_baseStation->GetDeviceId(), g_baseStation->GetPose(), sizeof(DriverPose_t));
 
         // Yield processor & pace RunFrame (~200 Hz), preventing 100% CPU lock and system lag
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
