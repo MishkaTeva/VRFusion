@@ -81,6 +81,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     private int dividerWidth = 0;
     private int eyeSepX = 0;
     public static volatile int camMode = 0; // 0: OFF, 1: RGB, 2: DEPTH, 3: IR, 4: PIP
+    public static volatile String videoCodecMime = MediaFormat.MIMETYPE_VIDEO_AVC;
+    public static volatile boolean phoneAudioMuted = false;
     private Button camBtn = null;
     private boolean autoRecenterOnVideo = true;
     private boolean hasAutoRecenteredOnVideo = false;
@@ -630,9 +632,10 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         releaseMediaCodec();
     }
 
-    private void initMediaCodec() {
+    private synchronized void initMediaCodec() {
         try {
-            MediaFormat format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, 1920, 1080);
+            String mime = videoCodecMime != null ? videoCodecMime : MediaFormat.MIMETYPE_VIDEO_AVC;
+            MediaFormat format = MediaFormat.createVideoFormat(mime, 1920, 1080);
             format.setInteger(MediaFormat.KEY_COLOR_FORMAT, android.media.MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
             format.setInteger(MediaFormat.KEY_FRAME_RATE, 120);
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.KITKAT) {
@@ -650,16 +653,16 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
                 try { format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1); } catch (Throwable ignored) {}
             }
 
-            mediaCodec = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC);
+            mediaCodec = MediaCodec.createDecoderByType(mime);
             mediaCodec.configure(format, renderSurface, null, 0);
             mediaCodec.start();
-            Log.i(TAG, "Hardware H.264 MediaCodec started for 120Hz stereo display (adaptive up to 2560x1440)");
+            Log.i(TAG, "Hardware MediaCodec (" + mime + ") started for 120Hz stereo display");
         } catch (Exception e) {
             Log.e(TAG, "MediaCodec init failed", e);
         }
     }
 
-    private void releaseMediaCodec() {
+    private synchronized void releaseMediaCodec() {
         if (mediaCodec != null) {
             try {
                 mediaCodec.stop();
@@ -1477,5 +1480,56 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         if (activeMainActivity != null) {
             activeMainActivity.runOnUiThread(new ResetDefaultsTask(activeMainActivity));
         }
+    }
+
+    public static void setRemoteVideoCodec(final String mime) {
+        if (mime == null || mime.equals(videoCodecMime)) return;
+        videoCodecMime = mime;
+        if (activeMainActivity != null) {
+            activeMainActivity.runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+                    activeMainActivity.releaseMediaCodec();
+                    if (activeMainActivity.renderSurface != null) {
+                        activeMainActivity.initMediaCodec();
+                    }
+                    String label = MediaFormat.MIMETYPE_VIDEO_HEVC.equals(mime) ? "HEVC (H.265)" : "H.264";
+                    activeMainActivity.showCenteredNotice("КОДЕК: " + label);
+                }
+            });
+        }
+    }
+
+    public static void setPhoneAudioMute(final boolean mute) {
+        phoneAudioMuted = mute;
+        android.content.Context ctx = activeMainActivity != null ? activeMainActivity : VRFusionService.activeService;
+        if (ctx != null) {
+            try {
+                android.media.AudioManager am = (android.media.AudioManager) ctx.getSystemService(android.content.Context.AUDIO_SERVICE);
+                if (am != null) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                        am.adjustStreamVolume(
+                            android.media.AudioManager.STREAM_MUSIC,
+                            mute ? android.media.AudioManager.ADJUST_MUTE : android.media.AudioManager.ADJUST_UNMUTE,
+                            0
+                        );
+                    } else {
+                        am.setStreamMute(android.media.AudioManager.STREAM_MUSIC, mute);
+                    }
+                }
+            } catch (Throwable ignored) {}
+        }
+        if (activeMainActivity != null) {
+            activeMainActivity.runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+                    activeMainActivity.showCenteredNotice(mute ? "ЗВУК ТЕЛЕФОНА: ВЫКЛ" : "ЗВУК ТЕЛЕФОНА: ВКЛ");
+                }
+            });
+        }
+    }
+
+    public static void togglePhoneAudioMute() {
+        setPhoneAudioMute(!phoneAudioMuted);
     }
 }

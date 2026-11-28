@@ -931,14 +931,23 @@ public:
     }
 
     void WaitForPresent() override {
-        // High-precision 120 FPS vsync pacing (8333.33 microseconds) without CPU busy-wait
+        // Locked 120 Hz (8333us) vsync grid with coarse Sleep + sub-ms YieldProcessor
         using namespace std::chrono;
-        auto target = m_lastVsyncTime + microseconds(8333);
         auto now = steady_clock::now();
-        if (target > now) {
-            std::this_thread::sleep_until(target);
+        auto target = m_lastVsyncTime + microseconds(8333);
+        if (now > target + microseconds(16666)) {
+            target = now + microseconds(8333);
         }
-        m_lastVsyncTime = steady_clock::now();
+        if (target > now) {
+            auto diffUs = duration_cast<microseconds>(target - now).count();
+            if (diffUs > 2000) {
+                Sleep((DWORD)((diffUs - 1500) / 1000));
+            }
+            while (steady_clock::now() < target) {
+                YieldProcessor();
+            }
+        }
+        m_lastVsyncTime = target;
     }
 
     bool GetTimeSinceLastVsync(float *pfSecondsSinceLastVsync, uint64_t *pulFrameCounter) override {
@@ -970,6 +979,35 @@ private:
 };
 
 // ════════════════════════════════════════════════════════════════════
+//  Dynamic XInput -> OpenVR Controller Remapper
+//  Physical idx: 0:A 1:B 2:X 3:Y 4:LB 5:RB 6:Back 7:Start 8:L3 9:R3 10:Up 11:Down 12:Left 13:Right 14:LT 15:RT
+//  VR Action:    0:None 1:L_Trig 2:L_Grip 3:L_A 4:L_B 5:L_Sys 6:R_Trig 7:R_Grip 8:R_A 9:R_B 10:R_Sys
+static std::atomic<int>  g_xinputSlot{ -1 }; // -1 = Auto (0..3)
+static std::atomic<int>  g_activePadSlot{ -1 };
+static std::atomic<uint32_t> g_lastPadMask{ 0 };
+static std::atomic<bool> g_swapSticks{ false };
+static std::mutex g_padMapMutex;
+static int g_padMap[16] = {
+    8,  // 0: A -> R_A
+    9,  // 1: B -> R_B
+    3,  // 2: X -> L_A
+    4,  // 3: Y -> L_B
+    2,  // 4: LB -> L_Grip
+    7,  // 5: RB -> R_Grip
+    10, // 6: Back -> R_Sys
+    5,  // 7: Start -> L_Sys
+    0,  // 8: L3
+    0,  // 9: R3
+    0, 0, 0, 0, // 10..13: D-Pad
+    1,  // 14: LT -> L_Trig
+    6   // 15: RT -> R_Trig
+};
+static void ResetPadMapDefaults() {
+    std::lock_guard<std::mutex> lk(g_padMapMutex);
+    int def[16] = { 8, 9, 3, 4, 2, 7, 10, 5, 0, 0, 0, 0, 0, 0, 1, 6 };
+    memcpy(g_padMap, def, sizeof(def));
+}
+
 //  Controller Device (Left or Right)
 // ════════════════════════════════════════════════════════════════════
 class CVRFusionController : public ITrackedDeviceServerDriver {
@@ -1068,27 +1106,57 @@ public:
         float ry = state.Gamepad.sThumbRY / 32767.0f;
         WORD btn = state.Gamepad.wButtons;
 
+        float physVal[16] = {
+            (btn & XINPUT_GAMEPAD_A) ? 1.0f : 0.0f,
+            (btn & XINPUT_GAMEPAD_B) ? 1.0f : 0.0f,
+            (btn & XINPUT_GAMEPAD_X) ? 1.0f : 0.0f,
+            (btn & XINPUT_GAMEPAD_Y) ? 1.0f : 0.0f,
+            (btn & XINPUT_GAMEPAD_LEFT_SHOULDER) ? 1.0f : 0.0f,
+            (btn & XINPUT_GAMEPAD_RIGHT_SHOULDER) ? 1.0f : 0.0f,
+            (btn & XINPUT_GAMEPAD_BACK) ? 1.0f : 0.0f,
+            (btn & XINPUT_GAMEPAD_START) ? 1.0f : 0.0f,
+            (btn & XINPUT_GAMEPAD_LEFT_THUMB) ? 1.0f : 0.0f,
+            (btn & XINPUT_GAMEPAD_RIGHT_THUMB) ? 1.0f : 0.0f,
+            (btn & XINPUT_GAMEPAD_DPAD_UP) ? 1.0f : 0.0f,
+            (btn & XINPUT_GAMEPAD_DPAD_DOWN) ? 1.0f : 0.0f,
+            (btn & XINPUT_GAMEPAD_DPAD_LEFT) ? 1.0f : 0.0f,
+            (btn & XINPUT_GAMEPAD_DPAD_RIGHT) ? 1.0f : 0.0f,
+            lt,
+            rt
+        };
+
+        int mapCopy[16];
+        {
+            std::lock_guard<std::mutex> lk(g_padMapMutex);
+            memcpy(mapCopy, g_padMap, sizeof(mapCopy));
+        }
+
+        float trig = 0.0f;
+        bool grip = false, bA = false, bB = false, sys = false;
+        int baseAct = isLeft ? 1 : 6;
+        for (int i = 0; i < 16; i++) {
+            int act = mapCopy[i];
+            float v = physVal[i];
+            if (act == baseAct + 0 && v > trig) trig = v;
+            else if (act == baseAct + 1 && v > 0.5f) grip = true;
+            else if (act == baseAct + 2 && v > 0.5f) bA = true;
+            else if (act == baseAct + 3 && v > 0.5f) bB = true;
+            else if (act == baseAct + 4 && v > 0.5f) sys = true;
+        }
+
+        bool useLeftStick = isLeft ^ g_swapSticks.load();
+        float sx = useLeftStick ? lx : rx;
+        float sy = useLeftStick ? ly : ry;
         double now = 0.0;
 
-        if (isLeft) {
-            if (m_triggerAxis) vrinput->UpdateScalarComponent(m_triggerAxis, lt, now);
-            if (m_trigger)     vrinput->UpdateBooleanComponent(m_trigger, lt > 0.5f, now);
-            if (m_grip)        vrinput->UpdateBooleanComponent(m_grip, (btn & XINPUT_GAMEPAD_LEFT_SHOULDER) != 0, now);
-            if (m_joyX)        vrinput->UpdateScalarComponent(m_joyX, lx, now);
-            if (m_joyY)        vrinput->UpdateScalarComponent(m_joyY, ly, now);
-            if (m_btnA)        vrinput->UpdateBooleanComponent(m_btnA, (btn & XINPUT_GAMEPAD_X) != 0, now);
-            if (m_btnB)        vrinput->UpdateBooleanComponent(m_btnB, (btn & XINPUT_GAMEPAD_Y) != 0, now);
-            if (m_system)      vrinput->UpdateBooleanComponent(m_system, (btn & XINPUT_GAMEPAD_START) != 0, now);
-        } else {
-            if (m_triggerAxis) vrinput->UpdateScalarComponent(m_triggerAxis, rt, now);
-            if (m_trigger)     vrinput->UpdateBooleanComponent(m_trigger, rt > 0.5f, now);
-            if (m_grip)        vrinput->UpdateBooleanComponent(m_grip, (btn & XINPUT_GAMEPAD_RIGHT_SHOULDER) != 0, now);
-            if (m_joyX)        vrinput->UpdateScalarComponent(m_joyX, rx, now);
-            if (m_joyY)        vrinput->UpdateScalarComponent(m_joyY, ry, now);
-            if (m_btnA)        vrinput->UpdateBooleanComponent(m_btnA, (btn & XINPUT_GAMEPAD_A) != 0, now);
-            if (m_btnB)        vrinput->UpdateBooleanComponent(m_btnB, (btn & XINPUT_GAMEPAD_B) != 0, now);
-            if (m_system)      vrinput->UpdateBooleanComponent(m_system, (btn & XINPUT_GAMEPAD_BACK) != 0, now);
-        }
+        if (m_triggerAxis) vrinput->UpdateScalarComponent(m_triggerAxis, trig, now);
+        if (m_trigger)     vrinput->UpdateBooleanComponent(m_trigger, trig > 0.5f, now);
+        if (m_grip)        vrinput->UpdateBooleanComponent(m_grip, grip, now);
+        if (m_joyX)        vrinput->UpdateScalarComponent(m_joyX, sx, now);
+        if (m_joyY)        vrinput->UpdateScalarComponent(m_joyY, sy, now);
+        if (m_btnA)        vrinput->UpdateBooleanComponent(m_btnA, bA, now);
+        if (m_btnB)        vrinput->UpdateBooleanComponent(m_btnB, bB, now);
+        if (m_system)      vrinput->UpdateBooleanComponent(m_system, sys, now);
     }
 
     bool IsActivated() const { return m_activated; }
@@ -2242,6 +2310,20 @@ static void DriverCommandThread() {
             } else if (cmd.find("TOGGLE_CAM_MODE") != std::string::npos) {
                 int next = (g_kinectCamMode.load() + 1) % 5;
                 g_kinectCamMode = next;
+            } else if (cmd.rfind("SET_XINPUT_IDX ", 0) == 0) {
+                try { g_xinputSlot.store(std::stoi(cmd.substr(15))); } catch (...) {}
+            } else if (cmd.rfind("SWAP_STICKS ", 0) == 0) {
+                try { g_swapSticks.store(std::stoi(cmd.substr(12)) != 0); } catch (...) {}
+            } else if (cmd.rfind("MAP_BTN ", 0) == 0) {
+                int phys = -1, act = 0;
+                if (sscanf_s(cmd.c_str() + 8, "%d %d", &phys, &act) == 2) {
+                    if (phys >= 0 && phys < 16 && act >= 0 && act <= 10) {
+                        std::lock_guard<std::mutex> lk(g_padMapMutex);
+                        g_padMap[phys] = act;
+                    }
+                }
+            } else if (cmd.find("RESET_MAP") != std::string::npos) {
+                ResetPadMapDefaults();
             } else if (cmd.find("SHUTDOWN_KINECT") != std::string::npos) {
                 g_running = false;
             } else if (cmd.rfind("PHONE_BATT ", 0) == 0) {
@@ -2253,7 +2335,20 @@ static void DriverCommandThread() {
                 } catch (...) {}
             }
             std::string reply = "OK";
-            if (cmd.find("GET_STAT") != std::string::npos || cmd.find("GET_TELEMETRY") != std::string::npos || cmd.find("PING") != std::string::npos) {
+            if (cmd.find("GET_PAD") != std::string::npos) {
+                int mapCopy[16];
+                {
+                    std::lock_guard<std::mutex> lk(g_padMapMutex);
+                    memcpy(mapCopy, g_padMap, sizeof(mapCopy));
+                }
+                char padBuf[256];
+                snprintf(padBuf, sizeof(padBuf),
+                         "PAD:SLOT=%d;REQ=%d;MASK=%u;SWAP=%d;MAP=%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d",
+                         g_activePadSlot.load(), g_xinputSlot.load(), g_lastPadMask.load(), g_swapSticks.load() ? 1 : 0,
+                         mapCopy[0], mapCopy[1], mapCopy[2], mapCopy[3], mapCopy[4], mapCopy[5], mapCopy[6], mapCopy[7],
+                         mapCopy[8], mapCopy[9], mapCopy[10], mapCopy[11], mapCopy[12], mapCopy[13], mapCopy[14], mapCopy[15]);
+                reply = padBuf;
+            } else if (cmd.find("GET_STAT") != std::string::npos || cmd.find("GET_TELEMETRY") != std::string::npos || cmd.find("PING") != std::string::npos) {
                 std::string currentPhoneIp;
                 {
                     std::lock_guard<std::mutex> lock(g_phoneIpMutex);
@@ -2291,16 +2386,54 @@ static void DriverCommandThread() {
 static void GamepadThread() {
     DWORD keepAliveCounter = 0;
     while (g_running) {
+        int reqSlot = g_xinputSlot.load();
+        int foundSlot = -1;
         XINPUT_STATE state{};
-        if (XInputGetState(0, &state) == ERROR_SUCCESS) {
+        if (reqSlot >= 0 && reqSlot <= 3) {
+            if (XInputGetState((DWORD)reqSlot, &state) == ERROR_SUCCESS) {
+                foundSlot = reqSlot;
+            }
+        } else {
+            for (DWORD sIdx = 0; sIdx < 4; sIdx++) {
+                if (XInputGetState(sIdx, &state) == ERROR_SUCCESS) {
+                    foundSlot = (int)sIdx;
+                    break;
+                }
+            }
+        }
+        g_activePadSlot.store(foundSlot);
+
+        if (foundSlot >= 0) {
+            uint32_t mask = 0;
+            WORD b = state.Gamepad.wButtons;
+            if (b & XINPUT_GAMEPAD_A) mask |= (1u << 0);
+            if (b & XINPUT_GAMEPAD_B) mask |= (1u << 1);
+            if (b & XINPUT_GAMEPAD_X) mask |= (1u << 2);
+            if (b & XINPUT_GAMEPAD_Y) mask |= (1u << 3);
+            if (b & XINPUT_GAMEPAD_LEFT_SHOULDER) mask |= (1u << 4);
+            if (b & XINPUT_GAMEPAD_RIGHT_SHOULDER) mask |= (1u << 5);
+            if (b & XINPUT_GAMEPAD_BACK) mask |= (1u << 6);
+            if (b & XINPUT_GAMEPAD_START) mask |= (1u << 7);
+            if (b & XINPUT_GAMEPAD_LEFT_THUMB) mask |= (1u << 8);
+            if (b & XINPUT_GAMEPAD_RIGHT_THUMB) mask |= (1u << 9);
+            if (b & XINPUT_GAMEPAD_DPAD_UP) mask |= (1u << 10);
+            if (b & XINPUT_GAMEPAD_DPAD_DOWN) mask |= (1u << 11);
+            if (b & XINPUT_GAMEPAD_DPAD_LEFT) mask |= (1u << 12);
+            if (b & XINPUT_GAMEPAD_DPAD_RIGHT) mask |= (1u << 13);
+            if (state.Gamepad.bLeftTrigger > 120) mask |= (1u << 14);
+            if (state.Gamepad.bRightTrigger > 120) mask |= (1u << 15);
+            g_lastPadMask.store(mask);
+
             if (g_ctrlLeft  && g_ctrlLeft->IsActivated())  g_ctrlLeft->UpdateFromXInput(state, true);
             if (g_ctrlRight && g_ctrlRight->IsActivated()) g_ctrlRight->UpdateFromXInput(state, false);
 
-            if (++keepAliveCounter >= 500) { // every 5 seconds (500 * 10ms)
+            if (++keepAliveCounter >= 500) {
                 XINPUT_VIBRATION vib{};
-                XInputSetState(0, &vib);
+                XInputSetState((DWORD)foundSlot, &vib);
                 keepAliveCounter = 0;
             }
+        } else {
+            g_lastPadMask.store(0);
         }
         Sleep(10);
     }

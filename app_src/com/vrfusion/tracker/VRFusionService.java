@@ -451,6 +451,20 @@ public class VRFusionService extends Service implements SensorEventListener {
             sendUdpToDriver("TOGGLE_CAM_MODE");
         } else if ("TOGGLE_MIC".equalsIgnoreCase(cmd)) {
             toggleMic();
+        } else if ("MIC_ON".equalsIgnoreCase(cmd)) {
+            setMicEnabled(true);
+        } else if ("MIC_OFF".equalsIgnoreCase(cmd)) {
+            setMicEnabled(false);
+        } else if ("AUDIO_MUTE".equalsIgnoreCase(cmd)) {
+            MainActivity.setPhoneAudioMute(true);
+        } else if ("AUDIO_UNMUTE".equalsIgnoreCase(cmd)) {
+            MainActivity.setPhoneAudioMute(false);
+        } else if ("AUDIO_TOGGLE".equalsIgnoreCase(cmd)) {
+            MainActivity.togglePhoneAudioMute();
+        } else if ("CODEC H264".equalsIgnoreCase(cmd) || "CODEC AVC".equalsIgnoreCase(cmd)) {
+            MainActivity.setRemoteVideoCodec(android.media.MediaFormat.MIMETYPE_VIDEO_AVC);
+        } else if ("CODEC HEVC".equalsIgnoreCase(cmd) || "CODEC H265".equalsIgnoreCase(cmd)) {
+            MainActivity.setRemoteVideoCodec(android.media.MediaFormat.MIMETYPE_VIDEO_HEVC);
         } else if ("TOGGLE_HUD".equalsIgnoreCase(cmd)) {
             MainActivity.toggleRemoteHud();
         } else if ("RESET".equalsIgnoreCase(cmd)) {
@@ -468,7 +482,11 @@ public class VRFusionService extends Service implements SensorEventListener {
     }
 
     private synchronized void toggleMic() {
-        if (!isMicStreaming) {
+        setMicEnabled(!isMicStreaming);
+    }
+
+    private synchronized void setMicEnabled(boolean enable) {
+        if (enable && !isMicStreaming) {
             try {
                 int sampleRate = 48000;
                 int bufferSize = AudioRecord.getMinBufferSize(sampleRate,
@@ -487,7 +505,7 @@ public class VRFusionService extends Service implements SensorEventListener {
             } catch (Exception e) {
                 Log.e(TAG, "Microphone start error", e);
             }
-        } else {
+        } else if (!enable && isMicStreaming) {
             isMicStreaming = false;
             activeMic = false;
             if (audioRecord != null) {

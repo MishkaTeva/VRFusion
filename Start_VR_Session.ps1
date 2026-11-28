@@ -183,19 +183,35 @@ Write-Host ' Dlya skrytiya interfeysa na telefone kosnis ekrana.' -ForegroundCol
 Write-Host '======================================================' -ForegroundColor Green
 Write-Host ''
 
+$streamCodec = "h264"
+$streamBitrate = 20
+$streamFps = 120
+$cfgPath = Join-Path $PSScriptRoot "vrfusion_stream_cfg.json"
+if (Test-Path $cfgPath) {
+    try {
+        $cfg = Get-Content $cfgPath -Raw | ConvertFrom-Json
+        if ($cfg.codec -eq "hevc") { $streamCodec = "hevc" }
+        if ($cfg.bitrate_mbps -ge 5 -and $cfg.bitrate_mbps -le 80) { $streamBitrate = [int]$cfg.bitrate_mbps }
+        if ($cfg.fps -in @(60, 90, 120)) { $streamFps = [int]$cfg.fps }
+    } catch {}
+}
+$nvencCodec = if ($streamCodec -eq "hevc") { "hevc_nvenc" } else { "h264_nvenc" }
+$nvencFmt = if ($streamCodec -eq "hevc") { "hevc" } else { "h264" }
+$maxBitrate = [int]([math]::Round($streamBitrate * 1.5))
+
 $nvencArgs = @(
-    '-c:v', 'h264_nvenc',
+    '-c:v', $nvencCodec,
     '-preset', 'p1',
     '-tune', 'ull',
     '-zerolatency', '1',
-    '-r', '120',
-    '-b:v', '20M',
-    '-maxrate', '30M',
+    '-r', "$streamFps",
+    '-b:v', "${streamBitrate}M",
+    '-maxrate', "${maxBitrate}M",
     '-bufsize', '2M',
     '-g', '30',
     '-forced-idr', '1',
     '-bsf:v', 'dump_extra=freq=keyframe',
-    '-f', 'h264',
+    '-f', $nvencFmt,
     $target
 )
 
@@ -209,7 +225,7 @@ try {
             '-f', 'rawvideo',
             '-pixel_format', 'rgba',
             '-video_size', '1920x1080',
-            '-framerate', '120',
+            '-framerate', "$streamFps",
             '-i', $pipePath,
             '-vf', 'scale=in_range=full:out_range=full,format=yuv420p',
             '-color_range', 'pc'
