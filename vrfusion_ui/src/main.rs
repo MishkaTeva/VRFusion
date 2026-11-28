@@ -734,6 +734,8 @@ struct VRFusionApp {
     binding_vr_action: Option<i32>,
     binding_prev_mask: u32,
     binding_vr_axis: Option<usize>,
+    last_win_sig: String,
+    last_win_save: Instant,
 }
 
 impl VRFusionApp {
@@ -772,6 +774,8 @@ impl VRFusionApp {
             binding_vr_action: None,
             binding_prev_mask: 0,
             binding_vr_axis: None,
+            last_win_sig: String::new(),
+            last_win_save: Instant::now(),
         }
     }
 
@@ -842,6 +846,33 @@ impl VRFusionApp {
             let handle_rect = egui::Rect::from_center_size(egui::pos2(handle_x, top + h * 0.69), egui::vec2(44.0, 96.0));
             painter.rect_filled(handle_rect, 16.0, egui::Color32::from_rgb(24, 30, 44));
             painter.rect_stroke(handle_rect, 16.0, egui::Stroke::new(1.5, egui::Color32::from_rgb(60, 75, 98)));
+
+            // Live stick tilt visualizer
+            let ax_base = if is_left { 0 } else { 2 };
+            let ax_x = axis_map[ax_base];
+            let ax_y = axis_map[ax_base + 1];
+            let sx = if ax_x >= 0 && ax_x < 6 { (phys_axes[ax_x as usize] * axis_inv[ax_base] as f32).clamp(-1.0, 1.0) } else { 0.0 };
+            let sy = if ax_y >= 0 && ax_y < 6 { (phys_axes[ax_y as usize] * axis_inv[ax_base + 1] as f32).clamp(-1.0, 1.0) } else { 0.0 };
+
+            let joy_viz_c = egui::pos2(if is_left { rect.left() + 42.0 } else { rect.right() - 42.0 }, rect.bottom() - 48.0);
+            let joy_r = 25.0;
+            painter.circle_filled(joy_viz_c, joy_r, egui::Color32::from_rgb(18, 24, 38));
+            painter.circle_stroke(joy_viz_c, joy_r, egui::Stroke::new(1.2, egui::Color32::from_rgb(65, 85, 115)));
+            painter.line_segment([egui::pos2(joy_viz_c.x - joy_r, joy_viz_c.y), egui::pos2(joy_viz_c.x + joy_r, joy_viz_c.y)], egui::Stroke::new(0.8, egui::Color32::from_rgb(45, 58, 80)));
+            painter.line_segment([egui::pos2(joy_viz_c.x, joy_viz_c.y - joy_r), egui::pos2(joy_viz_c.x, joy_viz_c.y + joy_r)], egui::Stroke::new(0.8, egui::Color32::from_rgb(45, 58, 80)));
+
+            let dot_pos = egui::pos2(joy_viz_c.x + sx * (joy_r - 5.0), joy_viz_c.y - sy * (joy_r - 5.0));
+            let active_tilt = sx.abs() > 0.12 || sy.abs() > 0.12;
+            let dot_col = if active_tilt { egui::Color32::from_rgb(52, 211, 153) } else { egui::Color32::from_rgb(56, 189, 248) };
+            painter.line_segment([joy_viz_c, dot_pos], egui::Stroke::new(1.5, dot_col));
+            painter.circle_filled(dot_pos, 4.5, dot_col);
+            painter.text(
+                egui::pos2(joy_viz_c.x, rect.bottom() - 12.0),
+                egui::Align2::CENTER_CENTER,
+                format!("{:+.2} {:+.2}", sx, sy),
+                egui::FontId::monospace(9.5),
+                egui::Color32::from_rgb(148, 163, 184),
+            );
 
             for (act_id, short_lbl, nx, ny) in &actions {
                 let pos = egui::pos2(rect.left() + w * nx, top + h * ny);
@@ -1631,14 +1662,52 @@ impl eframe::App for VRFusionApp {
                 }
             });
         });
+
+        // Persist window size, position, and maximized state
+        let win_rect = ctx.input(|i| i.viewport().inner_rect);
+        let win_max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+        let close_req = ctx.input(|i| i.viewport().close_requested());
+        if let Some(r) = win_rect {
+            let sig = format!("{:.0},{:.0},{:.0},{:.0},{}", r.min.x, r.min.y, r.width(), r.height(), if win_max { 1 } else { 0 });
+            if (sig != self.last_win_sig && self.last_win_save.elapsed() >= Duration::from_millis(400)) || close_req {
+                self.last_win_sig = sig;
+                self.last_win_save = Instant::now();
+                let wpath = format!(r"{}\vrfusion_ui_win.json", self.root_dir);
+                let json = format!(
+                    "{{\"x\":{:.0},\"y\":{:.0},\"w\":{:.0},\"h\":{:.0},\"max\":{}}}\n",
+                    r.min.x, r.min.y, r.width(), r.height(), if win_max { "true" } else { "false" }
+                );
+                let _ = std::fs::write(wpath, json);
+            }
+        }
     }
 }
 
 fn main() -> eframe::Result<()> {
+    let root = vr_root_dir();
+    let wpath = format!(r"{}\vrfusion_ui_win.json", root);
+    let mut vp = egui::ViewportBuilder::default()
+        .with_inner_size([1020.0, 680.0])
+        .with_min_inner_size([860.0, 580.0]);
+    if let Ok(txt) = std::fs::read_to_string(&wpath) {
+        let w = json_num(&txt, "w").and_then(|s| s.parse::<f32>().ok()).unwrap_or(1020.0).max(860.0);
+        let h = json_num(&txt, "h").and_then(|s| s.parse::<f32>().ok()).unwrap_or(680.0).max(580.0);
+        vp = vp.with_inner_size([w, h]);
+        if let (Some(x), Some(y)) = (
+            json_num(&txt, "x").and_then(|s| s.parse::<f32>().ok()),
+            json_num(&txt, "y").and_then(|s| s.parse::<f32>().ok()),
+        ) {
+            if x > -2000.0 && y > -2000.0 && x < 6000.0 && y < 4000.0 {
+                vp = vp.with_position([x, y]);
+            }
+        }
+        if json_bool(&txt, "max").unwrap_or(false) {
+            vp = vp.with_maximized(true);
+        }
+    }
+
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1020.0, 680.0])
-            .with_min_inner_size([860.0, 580.0]),
+        viewport: vp,
         ..Default::default()
     };
     eframe::run_native(
