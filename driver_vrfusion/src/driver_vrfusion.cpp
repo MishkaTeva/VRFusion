@@ -1551,9 +1551,10 @@ static void KinectThread() {
         g_kinectSensor = sensor;
     }
 
+    sensor->NuiSetForceInfraredEmitterOff(FALSE);
+
     // Spawn dedicated elevation thread (matching Microsoft SDK)
     std::thread elevThread(KinectElevationThread, sensor);
-    elevThread.detach();
 
     g_hKinectSkelEvent = CreateEvent(nullptr, TRUE, FALSE, nullptr);
     DWORD skelFlags = g_kinectSeated ? NUI_SKELETON_TRACKING_FLAG_ENABLE_SEATED_SUPPORT : 0;
@@ -2109,7 +2110,9 @@ static void KinectThread() {
         std::lock_guard<std::mutex> lk(g_kinectSensorMutex);
         g_kinectSensor = nullptr;
     }
+    if (elevThread.joinable()) elevThread.join();
     if (radarSock != INVALID_SOCKET) closesocket(radarSock);
+    sensor->NuiSetForceInfraredEmitterOff(TRUE);
     sensor->NuiShutdown();
     sensor->Release();
     if (g_hKinectSkelEvent) {
@@ -2239,6 +2242,8 @@ static void DriverCommandThread() {
             } else if (cmd.find("TOGGLE_CAM_MODE") != std::string::npos) {
                 int next = (g_kinectCamMode.load() + 1) % 5;
                 g_kinectCamMode = next;
+            } else if (cmd.find("SHUTDOWN_KINECT") != std::string::npos) {
+                g_running = false;
             } else if (cmd.rfind("PHONE_BATT ", 0) == 0) {
                 try {
                     int pct = 100, chg = 0;
@@ -2429,6 +2434,16 @@ private:
 //  DLL exports
 // ════════════════════════════════════════════════════════════════════
 static CVRFusionServerDriver g_driverProvider;
+
+extern "C" __declspec(dllexport)
+void CALLBACK ShutdownKinectIR(HWND, HINSTANCE, LPSTR, int) {
+    INuiSensor* s = nullptr;
+    if (SUCCEEDED(NuiCreateSensorByIndex(0, &s)) && s) {
+        s->NuiSetForceInfraredEmitterOff(TRUE);
+        s->NuiShutdown();
+        s->Release();
+    }
+}
 
 extern "C" __declspec(dllexport)
 void* HmdDriverFactory(const char* pInterfaceName, int* pReturnCode) {
