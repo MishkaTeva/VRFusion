@@ -1902,7 +1902,7 @@ static void KinectThread() {
                         auto& lwrist    = skel.SkeletonPositions[NUI_SKELETON_POSITION_WRIST_LEFT];
                         auto& rwrist    = skel.SkeletonPositions[NUI_SKELETON_POSITION_WRIST_RIGHT];
 
-                        float mx = g_kinectMirror ? 1.0f : -1.0f;
+                        float mx = g_kinectMirror ? -1.0f : 1.0f;
 
                         // Helper: build full 3D orientation with Forward (-Z) as primary axis and Up (+Y) as hint
                         auto quatFromFwdUp = [](float fx, float fy, float fz, float ux, float uy, float uz) -> vr::HmdQuaternion_t {
@@ -2124,7 +2124,7 @@ static void KinectThread() {
                         bool hasFloor = (std::abs(fp[3]) > 0.1f && std::abs(fp[1]) > 0.5f);
                         float bcNorm = hasFloor ? std::sqrt(fp[1]*fp[1] + fp[2]*fp[2]) : 1.0f;
                         if (bcNorm < 1e-4f) bcNorm = 1.0f;
-                        float mx = g_kinectMirror ? 1.0f : -1.0f;
+                        float mx = g_kinectMirror ? -1.0f : 1.0f;
                         float centerZ = (g_kinectCenterZ > 0.1f) ? g_kinectCenterZ : 2.0f;
 
                         float heightOff = g_kinectHeightOffset.load();
