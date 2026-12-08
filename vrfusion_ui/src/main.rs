@@ -378,6 +378,7 @@ fn start_telemetry_thread(state: Arc<Mutex<AppState>>, root: String) {
     thread::spawn(move || {
         let adb_path = format!(r"{}\platform-tools\adb.exe", root);
         let mut last_adb = Instant::now() - Duration::from_secs(10);
+        let mut last_adb_auto = Instant::now() - Duration::from_secs(10);
         let mut last_batt = Instant::now() - Duration::from_secs(10);
         let mut prev_drv_ok = false;
         let mut prev_ovl_ok = false;
@@ -561,11 +562,65 @@ fn start_telemetry_thread(state: Arc<Mutex<AppState>>, root: String) {
                         }
                         let parts: Vec<&str> = line.split_whitespace().collect();
                         if parts.len() >= 2 && parts[1] == "device" {
-                            if !parts[0].contains(':') {
+                            if !parts[0].contains(':') && !parts[0].contains("._adb-") {
                                 usb_dev = Some(parts[0].to_string());
                             } else {
                                 wifi_dev = Some(parts[0].to_string());
                             }
+                        }
+                    }
+
+                    // Auto-reconnect Wireless ADB (port 5555 -> fallback to mDNS TLS + tcpip 5555)
+                    if usb_dev.is_none() && wifi_dev.is_none() && last_adb_auto.elapsed() >= Duration::from_secs(6) {
+                        last_adb_auto = Instant::now();
+                        let cur_ip = state.lock().map(|s| s.phone_ip.clone()).unwrap_or_else(|_| "192.168.31.6".into());
+                        let ep5555 = format!("{}:5555", cur_ip);
+                        let c_out = Command::new(&adb_path)
+                            .args(["connect", &ep5555])
+                            .creation_flags(CREATE_NO_WINDOW)
+                            .output();
+                        let mut connected_ep = None;
+                        if let Ok(co) = c_out {
+                            let ct = String::from_utf8_lossy(&co.stdout);
+                            if ct.contains("connected to") {
+                                connected_ep = Some(ep5555.clone());
+                            }
+                        }
+                        if connected_ep.is_none() {
+                            if let Ok(mo) = Command::new(&adb_path)
+                                .args(["mdns", "services"])
+                                .creation_flags(CREATE_NO_WINDOW)
+                                .output()
+                            {
+                                let mt = String::from_utf8_lossy(&mo.stdout);
+                                for ml in mt.lines() {
+                                    if ml.contains("_adb-tls-connect._tcp") && !ml.contains("192.168.31.124") {
+                                        if let Some(ep) = ml.split_whitespace().last() {
+                                            if ep.contains(':') {
+                                                let _ = Command::new(&adb_path).args(["connect", ep]).creation_flags(CREATE_NO_WINDOW).output();
+                                                thread::sleep(Duration::from_millis(300));
+                                                let _ = Command::new(&adb_path).args(["-s", ep, "tcpip", "5555"]).creation_flags(CREATE_NO_WINDOW).output();
+                                                thread::sleep(Duration::from_millis(1200));
+                                                let _ = Command::new(&adb_path).args(["disconnect", ep]).creation_flags(CREATE_NO_WINDOW).output();
+                                                let new_ip = ep.split(':').next().unwrap_or(&cur_ip).to_string();
+                                                let new_5555 = format!("{}:5555", new_ip);
+                                                if let Ok(c2) = Command::new(&adb_path).args(["connect", &new_5555]).creation_flags(CREATE_NO_WINDOW).output() {
+                                                    if String::from_utf8_lossy(&c2.stdout).contains("connected to") {
+                                                        connected_ep = Some(new_5555);
+                                                        if let Ok(mut st) = state.lock() {
+                                                            st.phone_ip = new_ip;
+                                                        }
+                                                    }
+                                                }
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(ep) = connected_ep {
+                            wifi_dev = Some(ep);
                         }
                     }
                     if let Ok(mut st) = state.lock() {
