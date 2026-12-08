@@ -92,8 +92,10 @@ struct AppState {
     stick_axis_inv: [i32; 4],
     pad_map: [i32; 16],
     stick_deadzone: f32,
+    stick_sens: f32,
     haptic_strength: f32,
     kinect_smooth: f32,
+    kinect_center_z: f32,
 
     last_log: String,
 }
@@ -135,8 +137,10 @@ impl Default for AppState {
             neck_offset_cm: 9.0,
             ctrl_orient_mode: 0,
             stick_deadzone: 0.08,
+            stick_sens: 1.0,
             haptic_strength: 0.85,
             kinect_smooth: 0.35,
+            kinect_center_z: 2.0,
             ipd_shift: 0,
             lens_scale: 1.0,
             offset_y: 0,
@@ -214,8 +218,8 @@ fn save_ui_cfg(root: &str, st: &AppState) {
     let ax_str: Vec<String> = st.stick_axis_map.iter().map(|v| v.to_string()).collect();
     let ainv_str: Vec<String> = st.stick_axis_inv.iter().map(|v| v.to_string()).collect();
     let json = format!(
-        "{{\n  \"ipd_mm\": {:.1},\n  \"neck_offset_cm\": {:.1},\n  \"ctrl_orient_mode\": {},\n  \"stick_deadzone\": {:.2},\n  \"haptic_strength\": {:.2},\n  \"kinect_smooth\": {:.2},\n  \"kinect_seated\": {},\n  \"kinect_mirror\": {},\n  \"kinect_auto_tilt\": {},\n  \"kinect_motor_locked\": {},\n  \"kinect_height\": {:.2},\n  \"cam_mode\": {},\n  \"ipd_shift\": {},\n  \"lens_scale\": {:.2},\n  \"offset_y\": {},\n  \"divider_px\": {},\n  \"hud_scale\": {:.2},\n  \"flip_180\": {},\n  \"roll_inv\": {},\n  \"phone_audio_muted\": {},\n  \"mic_on\": {},\n  \"radar_mode\": {},\n  \"floor_mode\": {},\n  \"cam_vr\": {},\n  \"alert_dist\": {:.2},\n  \"xinput_slot\": {},\n  \"left_stick_src\": {},\n  \"right_stick_src\": {},\n  \"stick_axis_map\": [{}],\n  \"stick_axis_inv\": [{}],\n  \"pad_map\": [{}]\n}}\n",
-        st.ipd_mm, st.neck_offset_cm, st.ctrl_orient_mode, st.stick_deadzone, st.haptic_strength, st.kinect_smooth,
+        "{{\n  \"ipd_mm\": {:.1},\n  \"neck_offset_cm\": {:.1},\n  \"ctrl_orient_mode\": {},\n  \"stick_deadzone\": {:.2},\n  \"stick_sens\": {:.2},\n  \"haptic_strength\": {:.2},\n  \"kinect_smooth\": {:.2},\n  \"kinect_center_z\": {:.2},\n  \"kinect_seated\": {},\n  \"kinect_mirror\": {},\n  \"kinect_auto_tilt\": {},\n  \"kinect_motor_locked\": {},\n  \"kinect_height\": {:.2},\n  \"cam_mode\": {},\n  \"ipd_shift\": {},\n  \"lens_scale\": {:.2},\n  \"offset_y\": {},\n  \"divider_px\": {},\n  \"hud_scale\": {:.2},\n  \"flip_180\": {},\n  \"roll_inv\": {},\n  \"phone_audio_muted\": {},\n  \"mic_on\": {},\n  \"radar_mode\": {},\n  \"floor_mode\": {},\n  \"cam_vr\": {},\n  \"alert_dist\": {:.2},\n  \"xinput_slot\": {},\n  \"left_stick_src\": {},\n  \"right_stick_src\": {},\n  \"stick_axis_map\": [{}],\n  \"stick_axis_inv\": [{}],\n  \"pad_map\": [{}]\n}}\n",
+        st.ipd_mm, st.neck_offset_cm, st.ctrl_orient_mode, st.stick_deadzone, st.stick_sens, st.haptic_strength, st.kinect_smooth, st.kinect_center_z,
         st.kinect_seated, st.kinect_mirror, st.kinect_auto_tilt, st.kinect_motor_locked, st.kinect_height, st.cam_mode,
         st.ipd_shift, st.lens_scale, st.offset_y, st.divider_px, st.hud_scale,
         st.flip_180, st.roll_inv, st.phone_audio_muted, st.mic_on,
@@ -253,8 +257,10 @@ fn load_ui_cfg(root: &str, st: &mut AppState) {
         if let Some(v) = json_num(&txt, "neck_offset_cm").and_then(|s| s.parse().ok()) { st.neck_offset_cm = v; }
         if let Some(v) = json_num(&txt, "ctrl_orient_mode").and_then(|s| s.parse().ok()) { st.ctrl_orient_mode = v; }
         if let Some(v) = json_num(&txt, "stick_deadzone").and_then(|s| s.parse().ok()) { st.stick_deadzone = v; }
+        if let Some(v) = json_num(&txt, "stick_sens").and_then(|s| s.parse().ok()) { st.stick_sens = v; }
         if let Some(v) = json_num(&txt, "haptic_strength").and_then(|s| s.parse().ok()) { st.haptic_strength = v; }
         if let Some(v) = json_num(&txt, "kinect_smooth").and_then(|s| s.parse().ok()) { st.kinect_smooth = v; }
+        if let Some(v) = json_num(&txt, "kinect_center_z").and_then(|s| s.parse().ok()) { st.kinect_center_z = v; }
         if let Some(v) = json_bool(&txt, "kinect_seated") { st.kinect_seated = v; }
         if let Some(v) = json_bool(&txt, "kinect_mirror") { st.kinect_mirror = v; }
         if let Some(v) = json_bool(&txt, "kinect_auto_tilt") { st.kinect_auto_tilt = v; }
@@ -317,8 +323,10 @@ fn apply_saved_driver_cfg(st: &AppState) {
     send_udp(DRIVER_PORT, &format!("SET_NECK_OFFSET {:.3}", st.neck_offset_cm / 100.0));
     send_udp(DRIVER_PORT, &format!("SET_CTRL_MODE {}", st.ctrl_orient_mode));
     send_udp(DRIVER_PORT, &format!("SET_DEADZONE {:.2}", st.stick_deadzone));
+    send_udp(DRIVER_PORT, &format!("SET_STICK_SENS {:.2}", st.stick_sens));
     send_udp(DRIVER_PORT, &format!("SET_HAPTIC {:.2}", st.haptic_strength));
     send_udp(DRIVER_PORT, &format!("SET_SMOOTH {:.2}", st.kinect_smooth));
+    send_udp(DRIVER_PORT, &format!("SET_CENTER_Z {:.2}", st.kinect_center_z));
     send_udp(DRIVER_PORT, &format!("SET_KINECT_SEATED {}", if st.kinect_seated { 1 } else { 0 }));
     send_udp(DRIVER_PORT, &format!("SET_KINECT_MIRROR {}", if st.kinect_mirror { 1 } else { 0 }));
     send_udp(DRIVER_PORT, &format!("SET_KINECT_AUTO_TILT {}", if st.kinect_auto_tilt { 1 } else { 0 }));
@@ -347,6 +355,7 @@ fn apply_saved_phone_cfg(st: &AppState) {
     send_phone_cmd(&st.phone_ip, &format!("DIVIDER {}", st.divider_px));
     send_phone_cmd(&st.phone_ip, &format!("IPD_SHIFT {}", st.ipd_shift));
     send_phone_cmd(&st.phone_ip, &format!("UI_SCALE {:.2}", st.hud_scale));
+    send_phone_cmd(&st.phone_ip, if st.flip_180 { "SET_FLIP 1" } else { "SET_FLIP 0" });
     send_phone_cmd(&st.phone_ip, if st.roll_inv { "ROLL_INV 1" } else { "ROLL_INV 0" });
     send_phone_cmd(&st.phone_ip, if st.video_codec == "hevc" { "CODEC HEVC" } else { "CODEC H264" });
     send_phone_cmd(&st.phone_ip, if st.phone_audio_muted { "AUDIO_MUTE" } else { "AUDIO_UNMUTE" });
@@ -763,6 +772,11 @@ impl VRFusionApp {
             fonts.families.entry(egui::FontFamily::Proportional).or_default().insert(0, "segoeui".to_owned());
             fonts.families.entry(egui::FontFamily::Monospace).or_default().insert(0, "segoeui".to_owned());
         }
+        if let Ok(sym_bytes) = std::fs::read(r"C:\Windows\Fonts\seguisym.ttf") {
+            fonts.font_data.insert("seguisym".to_owned(), egui::FontData::from_owned(sym_bytes));
+            fonts.families.entry(egui::FontFamily::Proportional).or_default().insert(1, "seguisym".to_owned());
+            fonts.families.entry(egui::FontFamily::Monospace).or_default().insert(1, "seguisym".to_owned());
+        }
         cc.egui_ctx.set_fonts(fonts);
 
         let mut visuals = egui::Visuals::dark();
@@ -1145,11 +1159,11 @@ impl eframe::App for VRFusionApp {
                         ui.add_space(4.0);
                     };
 
-                    nav_btn(Tab::Overlay,    "◈  VR Оверлей (Rust)");
-                    nav_btn(Tab::Kinect,     "◈  Kinect 360 FBT");
-                    nav_btn(Tab::Controller, "◈  Контроллер");
+                    nav_btn(Tab::Overlay,    "🛡  VR Оверлей (Rust)");
+                    nav_btn(Tab::Kinect,     "📷  Kinect 360 FBT");
+                    nav_btn(Tab::Controller, "🎮  Контроллер");
                     nav_btn(Tab::Optics,     "◎  Шлем, Видео и Звук");
-                    nav_btn(Tab::Dashboard,  "◈  Главная");
+                    nav_btn(Tab::Dashboard,  "⌂  Главная");
                 });
             });
 
@@ -1174,7 +1188,11 @@ impl eframe::App for VRFusionApp {
                                 ui.add_space(6.0);
                                 let br_txt = if st.bitrate_mbps == 0 { "Без лимита (CQP 18)".into() } else { format!("{} Мбит/с", st.bitrate_mbps) };
                                 let codec_txt = if st.video_codec == "hevc" { "HEVC (H.265)" } else { "H.264 (AVC)" };
-                                ui.label(egui::RichText::new(format!("Поток: {} • {} • {} Гц", codec_txt, br_txt, st.stream_fps)).size(13.0).color(egui::Color32::from_rgb(203, 213, 225)));
+                                ui.label(egui::RichText::new(format!("Поток: {} • {} • {} Гц • 180°: {} • Roll Inv: {}",
+                                    codec_txt, br_txt, st.stream_fps,
+                                    if st.flip_180 { "ВКЛ" } else { "ВЫКЛ" },
+                                    if st.roll_inv { "ВКЛ" } else { "ВЫКЛ" }
+                                )).size(13.0).color(egui::Color32::from_rgb(203, 213, 225)));
                                 let imu_txt = if st.imu_alive { "IMU: Активен (120 Гц)" } else { "IMU: Ожидание потока..." };
                                 let batt_txt = match st.batt {
                                     Some(b) => format!("Батарея: {}%{}", b, if st.batt_charging { " (зарядка)" } else { "" }),
@@ -1360,12 +1378,14 @@ impl eframe::App for VRFusionApp {
 
                             ui.add_space(10.0);
                             ui.horizontal(|ui| {
-                                if ui.button("🔄 Перевернуть 180°").clicked() {
+                                let flip_lbl = if st.flip_180 { "🔄 Перевернуть 180°: ВКЛ" } else { "🔄 Перевернуть 180°: ВЫКЛ" };
+                                if ui.selectable_label(st.flip_180, flip_lbl).clicked() {
                                     st.flip_180 = !st.flip_180;
                                     { let mut g = self.state.lock().unwrap(); g.flip_180 = st.flip_180; save_ui_cfg(&self.root_dir, &g); }
-                                    send_phone_cmd(&st.phone_ip, "FLIP_180");
+                                    send_phone_cmd(&st.phone_ip, if st.flip_180 { "SET_FLIP 1" } else { "SET_FLIP 0" });
                                 }
-                                if ui.button("🔁 Инверсия Roll").clicked() {
+                                let roll_lbl = if st.roll_inv { "🔁 Инверсия Roll: ВКЛ" } else { "🔁 Инверсия Roll: ВЫКЛ" };
+                                if ui.selectable_label(st.roll_inv, roll_lbl).clicked() {
                                     st.roll_inv = !st.roll_inv;
                                     { let mut g = self.state.lock().unwrap(); g.roll_inv = st.roll_inv; save_ui_cfg(&self.root_dir, &g); }
                                     send_phone_cmd(&st.phone_ip, if st.roll_inv { "ROLL_INV 1" } else { "ROLL_INV 0" });
@@ -1387,6 +1407,28 @@ impl eframe::App for VRFusionApp {
 
                         ui.add_space(12.0);
                         Self::card(ui, "Видеопоток, Кодек (Декодер) и Аудио", |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label("Быстрые пресеты:");
+                                if ui.button("⚡ Мин. задержка (H.264 • 25M • 120Гц)").clicked() {
+                                    st.video_codec = "h264".into(); st.bitrate_mbps = 25; st.stream_fps = 120;
+                                    { let mut g = self.state.lock().unwrap(); g.video_codec = "h264".into(); g.bitrate_mbps = 25; g.stream_fps = 120; }
+                                    save_stream_cfg(&self.root_dir, "h264", 25, 120);
+                                    send_phone_cmd(&st.phone_ip, "CODEC H264");
+                                }
+                                if ui.button("⚖ Баланс (HEVC • 50M • 90Гц)").clicked() {
+                                    st.video_codec = "hevc".into(); st.bitrate_mbps = 50; st.stream_fps = 90;
+                                    { let mut g = self.state.lock().unwrap(); g.video_codec = "hevc".into(); g.bitrate_mbps = 50; g.stream_fps = 90; }
+                                    save_stream_cfg(&self.root_dir, "hevc", 50, 90);
+                                    send_phone_cmd(&st.phone_ip, "CODEC HEVC");
+                                }
+                                if ui.button("💎 Макс. чёткость (HEVC • CQP • 120Гц)").clicked() {
+                                    st.video_codec = "hevc".into(); st.bitrate_mbps = 0; st.stream_fps = 120;
+                                    { let mut g = self.state.lock().unwrap(); g.video_codec = "hevc".into(); g.bitrate_mbps = 0; g.stream_fps = 120; }
+                                    save_stream_cfg(&self.root_dir, "hevc", 0, 120);
+                                    send_phone_cmd(&st.phone_ip, "CODEC HEVC");
+                                }
+                            });
+                            ui.add_space(4.0);
                             ui.horizontal(|ui| {
                                 ui.label("Видеокодек (NVENC / MediaCodec):");
                                 if ui.selectable_label(st.video_codec == "h264", "H.264 (AVC) — мин. задержка").clicked() {
@@ -1452,6 +1494,36 @@ impl eframe::App for VRFusionApp {
                                     st.mic_on = !st.mic_on;
                                     { let mut g = self.state.lock().unwrap(); g.mic_on = st.mic_on; save_ui_cfg(&self.root_dir, &g); }
                                     send_phone_cmd(&st.phone_ip, if st.mic_on { "MIC_ON" } else { "MIC_OFF" });
+                                }
+                            });
+                        });
+
+                        ui.add_space(12.0);
+                        Self::card(ui, "Подключение телефона (Wi-Fi / ADB)", |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label("IP телефона:");
+                                let mut ip_buf = st.phone_ip.clone();
+                                if ui.add(egui::TextEdit::singleline(&mut ip_buf).desired_width(130.0)).changed() {
+                                    self.state.lock().unwrap().phone_ip = ip_buf.clone();
+                                }
+                                if ui.button("🔌 Переподключить ADB").clicked() {
+                                    let adb = format!(r"{}\platform-tools\adb.exe", self.root_dir);
+                                    let ep = format!("{}:5555", st.phone_ip);
+                                    let st_arc = Arc::clone(&self.state);
+                                    thread::spawn(move || {
+                                        let _ = Command::new(&adb).args(["connect", &ep]).creation_flags(CREATE_NO_WINDOW).output();
+                                        if let Ok(mut g) = st_arc.lock() {
+                                            g.last_log = format!("Запрос подключения ADB к {} отправлен.", ep);
+                                        }
+                                    });
+                                }
+                                if ui.button("📱 Перезапустить VRFusion на телефоне").clicked() {
+                                    let adb = format!(r"{}\platform-tools\adb.exe", self.root_dir);
+                                    let ser = st.serial.clone();
+                                    thread::spawn(move || {
+                                        let _ = Command::new(&adb).args(["-s", &ser, "shell", "am force-stop com.vrfusion.tracker; am start -n com.vrfusion.tracker/.MainActivity"]).creation_flags(CREATE_NO_WINDOW).status();
+                                    });
+                                    self.state.lock().unwrap().last_log = "Перезапуск VRFusion на телефоне...".into();
                                 }
                             });
                         });
@@ -1563,22 +1635,31 @@ impl eframe::App for VRFusionApp {
                             }
                             ui.add_space(4.0);
                             ui.horizontal(|ui| {
-                                ui.label("Мёртвая зона стиков:");
+                                ui.label("Мёртвая зона:");
                                 let mut dz = st.stick_deadzone;
                                 if ui.add(egui::Slider::new(&mut dz, 0.0..=0.30).step_by(0.01).custom_formatter(|v, _| format!("{:.0}%", v * 100.0))).changed() {
                                     { let mut g = self.state.lock().unwrap(); g.stick_deadzone = dz; save_ui_cfg(&self.root_dir, &g); }
                                     send_udp(DRIVER_PORT, &format!("SET_DEADZONE {:.2}", dz));
                                 }
-                                ui.add_space(12.0);
+                                ui.add_space(10.0);
+                                ui.label("Чувствительность:");
+                                let mut sens = st.stick_sens;
+                                if ui.add(egui::Slider::new(&mut sens, 0.50..=1.50).step_by(0.05).custom_formatter(|v, _| format!("{:.0}%", v * 100.0))).changed() {
+                                    { let mut g = self.state.lock().unwrap(); g.stick_sens = sens; save_ui_cfg(&self.root_dir, &g); }
+                                    send_udp(DRIVER_PORT, &format!("SET_STICK_SENS {:.2}", sens));
+                                }
+                            });
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
                                 ui.label("Виброотдача (Haptics):");
                                 let mut hap = st.haptic_strength;
                                 if ui.add(egui::Slider::new(&mut hap, 0.0..=1.0).step_by(0.05).custom_formatter(|v, _| format!("{:.0}%", v * 100.0))).changed() {
                                     { let mut g = self.state.lock().unwrap(); g.haptic_strength = hap; save_ui_cfg(&self.root_dir, &g); }
                                     send_udp(DRIVER_PORT, &format!("SET_HAPTIC {:.2}", hap));
                                 }
-                                if ui.button("📳 Тест вибрации").clicked() {
-                                    send_udp(DRIVER_PORT, "TEST_HAPTIC");
-                                }
+                                if ui.button("📳 L").clicked() { send_udp(DRIVER_PORT, "TEST_HAPTIC_L"); }
+                                if ui.button("📳 R").clicked() { send_udp(DRIVER_PORT, "TEST_HAPTIC_R"); }
+                                if ui.button("📳 Оба").clicked() { send_udp(DRIVER_PORT, "TEST_HAPTIC"); }
                             });
                             ui.add_space(4.0);
                             ui.horizontal(|ui| {
@@ -1596,6 +1677,20 @@ impl eframe::App for VRFusionApp {
                                     for i in 0..4 {
                                         send_udp(DRIVER_PORT, &format!("MAP_AXIS {} {} {}", i, st.stick_axis_map[i], st.stick_axis_inv[i]));
                                     }
+                                }
+                                ui.add_space(8.0);
+                                ui.label("Пресеты:");
+                                if ui.button("🎮 Стандарт").clicked() {
+                                    let m = [8, 9, 3, 4, 2, 7, 5, 10, 11, 12, 0, 0, 0, 0, 1, 6];
+                                    { let mut g = self.state.lock().unwrap(); g.pad_map = m; save_ui_cfg(&self.root_dir, &g); }
+                                    st.pad_map = m;
+                                    for (i, &act) in m.iter().enumerate() { send_udp(DRIVER_PORT, &format!("MAP_BTN {} {}", i, act)); }
+                                }
+                                if ui.button("💬 VRChat (D-Pad)").clicked() {
+                                    let m = [8, 9, 0, 0, 2, 7, 5, 10, 11, 12, 0, 3, 4, 0, 1, 6];
+                                    { let mut g = self.state.lock().unwrap(); g.pad_map = m; save_ui_cfg(&self.root_dir, &g); }
+                                    st.pad_map = m;
+                                    for (i, &act) in m.iter().enumerate() { send_udp(DRIVER_PORT, &format!("MAP_BTN {} {}", i, act)); }
                                 }
                             });
                         });
@@ -1706,9 +1801,32 @@ impl eframe::App for VRFusionApp {
                                     self.state.lock().unwrap().tilt_target = st.tilt_target;
                                     send_udp(DRIVER_PORT, &format!("KINECT_TILT_SET {}", st.tilt_target));
                                 }
+                                if ui.button("▲ +5°").clicked() {
+                                    st.tilt_target = (st.tilt_target + 5).clamp(-27, 27);
+                                    self.state.lock().unwrap().tilt_target = st.tilt_target;
+                                    send_udp(DRIVER_PORT, &format!("KINECT_TILT_SET {}", st.tilt_target));
+                                }
+                                if ui.button("▼ -5°").clicked() {
+                                    st.tilt_target = (st.tilt_target - 5).clamp(-27, 27);
+                                    self.state.lock().unwrap().tilt_target = st.tilt_target;
+                                    send_udp(DRIVER_PORT, &format!("KINECT_TILT_SET {}", st.tilt_target));
+                                }
                                 if ui.button("Горизонт (0°)").clicked() {
                                     self.state.lock().unwrap().tilt_target = 0;
                                     send_udp(DRIVER_PORT, "KINECT_TILT_ZERO");
+                                }
+                            });
+
+                            ui.add_space(8.0);
+                            ui.horizontal(|ui| {
+                                ui.label("Центр игровой зоны (дистанция Z, м):");
+                                let mut cz = st.kinect_center_z;
+                                if ui.add(egui::Slider::new(&mut cz, 1.0..=3.5).step_by(0.05)).changed() {
+                                    { let mut g = self.state.lock().unwrap(); g.kinect_center_z = cz; save_ui_cfg(&self.root_dir, &g); }
+                                    send_udp(DRIVER_PORT, &format!("SET_CENTER_Z {:.2}", cz));
+                                }
+                                if ui.button("📍 Я сейчас в центре").clicked() {
+                                    send_udp(DRIVER_PORT, "RECENTER_KINECT");
                                 }
                             });
 

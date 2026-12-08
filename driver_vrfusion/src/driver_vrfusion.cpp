@@ -1001,6 +1001,7 @@ static std::atomic<int>  g_activePadSlot{ -1 };
 static std::atomic<uint32_t> g_lastPadMask{ 0 };
 static std::atomic<int>   g_ctrlOrientMode{ 0 };     // 0=Shoulder-Forearm-Hand, 1=Hand-Wrist only
 static std::atomic<float> g_stickDeadzone{ 0.08f };
+static std::atomic<float> g_stickSens{ 1.0f };
 static std::atomic<float> g_hapticStrength{ 0.85f };
 static std::atomic<float> g_kinectSmooth{ 0.35f };
 static std::atomic<uint64_t> g_hapticLeftEndMs{ 0 };
@@ -1204,16 +1205,16 @@ public:
         float sx = (axX >= 0 && axX < 6) ? physAxes[axX] * (float)g_stickAxisInv[axBase].load() : 0.0f;
         float sy = (axY >= 0 && axY < 6) ? physAxes[axY] * (float)g_stickAxisInv[axBase + 1].load() : 0.0f;
         float dz = g_stickDeadzone.load();
-        if (dz > 0.001f) {
-            auto applyDz = [&](float v) -> float {
-                float av = fabsf(v);
-                if (av <= dz) return 0.0f;
-                float s = (av - dz) / (1.0f - dz);
-                return (v >= 0.0f) ? s : -s;
-            };
-            sx = applyDz(sx);
-            sy = applyDz(sy);
-        }
+        float sens = g_stickSens.load();
+        auto shapeAxis = [&](float v) -> float {
+            float av = fabsf(v);
+            if (av <= dz) return 0.0f;
+            float s = ((av - dz) / (1.0f - dz)) * sens;
+            if (s > 1.0f) s = 1.0f;
+            return (v >= 0.0f) ? s : -s;
+        };
+        sx = shapeAxis(sx);
+        sy = shapeAxis(sy);
         bool joyTouch = joyClick || fabsf(sx) > 0.12f || fabsf(sy) > 0.12f;
         double now = 0.0;
 
@@ -2493,11 +2494,27 @@ static void DriverCommandThread() {
                     float v = std::stof(cmd.substr(13));
                     if (v >= 0.0f && v <= 0.4f) g_stickDeadzone.store(v);
                 } catch (...) {}
+            } else if (cmd.rfind("SET_STICK_SENS ", 0) == 0) {
+                try {
+                    float v = std::stof(cmd.substr(15));
+                    if (v >= 0.3f && v <= 2.0f) g_stickSens.store(v);
+                } catch (...) {}
+            } else if (cmd.rfind("SET_CENTER_Z ", 0) == 0) {
+                try {
+                    float v = std::stof(cmd.substr(13));
+                    if (v >= 0.8f && v <= 4.0f) g_kinectCenterZ = v;
+                } catch (...) {}
             } else if (cmd.rfind("SET_HAPTIC ", 0) == 0) {
                 try {
                     float v = std::stof(cmd.substr(11));
                     if (v >= 0.0f && v <= 1.0f) g_hapticStrength.store(v);
                 } catch (...) {}
+            } else if (cmd.find("TEST_HAPTIC_L") != std::string::npos) {
+                g_hapticLeftAmp.store(1.0f);
+                g_hapticLeftEndMs.store(GetTickCount64() + 300);
+            } else if (cmd.find("TEST_HAPTIC_R") != std::string::npos) {
+                g_hapticRightAmp.store(1.0f);
+                g_hapticRightEndMs.store(GetTickCount64() + 300);
             } else if (cmd.find("TEST_HAPTIC") != std::string::npos) {
                 uint64_t endMs = GetTickCount64() + 300;
                 g_hapticLeftAmp.store(1.0f);

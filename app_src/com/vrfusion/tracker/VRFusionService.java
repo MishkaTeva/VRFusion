@@ -379,6 +379,16 @@ public class VRFusionService extends Service implements SensorEventListener {
             flipYaw180 = !flipYaw180;
             requestRecenter();
             saveSettings();
+        } else if (cmd.startsWith("SET_FLIP")) {
+            String[] parts = cmd.split(" ");
+            if (parts.length > 1) {
+                boolean want = "1".equals(parts[1]) || "true".equalsIgnoreCase(parts[1]);
+                if (flipYaw180 != want) {
+                    flipYaw180 = want;
+                    requestRecenter();
+                    saveSettings();
+                }
+            }
         } else if ("TOGGLE_ROLL".equalsIgnoreCase(cmd)) {
             invertRoll = !invertRoll;
             saveSettings();

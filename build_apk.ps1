@@ -1,3 +1,4 @@
+param([switch]$SkipInstall)
 $ErrorActionPreference = "Stop"
 
 $scriptDir = $PSScriptRoot
@@ -68,6 +69,7 @@ try {
 
     & $apksigner sign --ks "$root\debug.keystore" --ks-pass pass:android --key-pass pass:android $finalApk
 
+    if (-not $SkipInstall) {
     Write-Host ">>> 7. Installing to Samsung S21 FE..." -ForegroundColor Green
     $devs = @(& $adb devices | Where-Object { $_ -match "\bdevice\b" -and $_ -notmatch "List of" -and $_ -notmatch "192\.168\.31\.124" })
     $devSerial = if ($devs.Count -gt 0) { ($devs[0].Trim() -split '\s+')[0] } else { 'R5CRC476JPV' }
@@ -77,6 +79,7 @@ try {
 
     Write-Host ">>> 8. Restarting VRFusion tracker app on phone..." -ForegroundColor Green
     & $adb -s $devSerial shell "am force-stop com.vrfusion.tracker; am start -n com.vrfusion.tracker/.MainActivity"
+    }
 
     Write-Host ">>> VRFusion.apk BUILD AND DEPLOY SUCCESSFUL! <<<" -ForegroundColor Green
 }
