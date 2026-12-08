@@ -822,12 +822,16 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         }
         if (centerDivider != null) {
             if (dividerWidth <= 0) {
-                centerDivider.setVisibility(View.GONE);
+                if (centerDivider.getVisibility() != View.GONE) {
+                    centerDivider.setVisibility(View.GONE);
+                }
             } else {
-                centerDivider.setVisibility(View.VISIBLE);
-                centerDivider.setBackgroundColor(Color.BLACK);
+                if (centerDivider.getVisibility() != View.VISIBLE) {
+                    centerDivider.setVisibility(View.VISIBLE);
+                    centerDivider.setBackgroundColor(Color.BLACK);
+                }
                 LinearLayout.LayoutParams lp = (LinearLayout.LayoutParams) centerDivider.getLayoutParams();
-                if (lp != null) {
+                if (lp != null && lp.width != dividerWidth) {
                     lp.width = dividerWidth;
                     centerDivider.setLayoutParams(lp);
                 }
@@ -1339,7 +1343,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         SetDividerTask(MainActivity act, int div) { this.act = act; this.div = div; }
         @Override
         public void run() {
-            act.dividerWidth = Math.max(0, Math.min(50, div));
+            act.dividerWidth = Math.max(0, Math.min(200, div));
             act.applyDisplaySettings();
             act.saveDisplaySettings();
         }
@@ -1428,7 +1432,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         } else if (VRFusionService.activeService != null) {
             try {
                 VRFusionService.activeService.getSharedPreferences("vr_settings", MODE_PRIVATE)
-                    .edit().putInt("divider_width", Math.max(0, Math.min(50, div))).apply();
+                    .edit().putInt("divider_width", Math.max(0, Math.min(200, div))).apply();
             } catch (Throwable ignored) {}
         }
     }

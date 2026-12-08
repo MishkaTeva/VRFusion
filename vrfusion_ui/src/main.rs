@@ -361,6 +361,19 @@ fn send_udp(port: u16, msg: &str) {
     });
 }
 
+fn send_phone_cmd_udp(phone_ip: &str, cmd: &str) {
+    let ip = phone_ip.to_string();
+    let payload = format!("{}\n", cmd);
+    thread::spawn(move || {
+        if let Ok(s) = UdpSocket::bind("0.0.0.0:0") {
+            let _ = s.send_to(payload.as_bytes(), format!("127.0.0.1:{}", PHONE_PORT));
+            if !ip.is_empty() && !ip.starts_with("127.") {
+                let _ = s.send_to(payload.as_bytes(), format!("{}:{}", ip, PHONE_PORT));
+            }
+        }
+    });
+}
+
 fn send_phone_cmd(phone_ip: &str, cmd: &str) {
     let ip = phone_ip.to_string();
     let payload = format!("{}\n", cmd);
@@ -1337,62 +1350,82 @@ impl eframe::App for VRFusionApp {
                             }
 
                             let mut changed_scale = false;
+                            let mut stopped_scale = false;
                             ui.horizontal(|ui| {
                                 ui.label("Масштаб изображения под линзы:");
-                                if ui.add(egui::Slider::new(&mut st.lens_scale, 0.50..=1.30).step_by(0.01)).changed() {
-                                    changed_scale = true;
-                                }
+                                let r = ui.add(egui::Slider::new(&mut st.lens_scale, 0.50..=1.30).step_by(0.01));
+                                if r.changed() { changed_scale = true; }
+                                if r.drag_stopped() { stopped_scale = true; }
                             });
                             if changed_scale {
                                 { let mut g = self.state.lock().unwrap(); g.lens_scale = st.lens_scale; save_ui_cfg(&self.root_dir, &g); }
+                                send_phone_cmd_udp(&st.phone_ip, &format!("SCALE {:.2}", st.lens_scale));
+                            }
+                            if stopped_scale {
                                 send_phone_cmd(&st.phone_ip, &format!("SCALE {:.2}", st.lens_scale));
                             }
 
                             let mut changed_off = false;
+                            let mut stopped_off = false;
                             ui.horizontal(|ui| {
                                 ui.label("Вертикальное смещение (px):");
-                                if ui.add(egui::Slider::new(&mut st.offset_y, -300..=300)).changed() {
-                                    changed_off = true;
-                                }
+                                let r = ui.add(egui::Slider::new(&mut st.offset_y, -300..=300));
+                                if r.changed() { changed_off = true; }
+                                if r.drag_stopped() { stopped_off = true; }
                             });
                             if changed_off {
                                 { let mut g = self.state.lock().unwrap(); g.offset_y = st.offset_y; save_ui_cfg(&self.root_dir, &g); }
+                                send_phone_cmd_udp(&st.phone_ip, &format!("OFFSET_Y {}", st.offset_y));
+                            }
+                            if stopped_off {
                                 send_phone_cmd(&st.phone_ip, &format!("OFFSET_Y {}", st.offset_y));
                             }
 
                             let mut changed_div = false;
+                            let mut stopped_div = false;
                             ui.horizontal(|ui| {
                                 ui.label("Ширина разделителя (px):");
-                                if ui.add(egui::Slider::new(&mut st.divider_px, 0..=200)).changed() {
-                                    changed_div = true;
-                                }
+                                let r = ui.add(egui::Slider::new(&mut st.divider_px, 0..=200));
+                                if r.changed() { changed_div = true; }
+                                if r.drag_stopped() { stopped_div = true; }
                             });
                             if changed_div {
                                 { let mut g = self.state.lock().unwrap(); g.divider_px = st.divider_px; save_ui_cfg(&self.root_dir, &g); }
+                                send_phone_cmd_udp(&st.phone_ip, &format!("DIVIDER {}", st.divider_px));
+                            }
+                            if stopped_div {
                                 send_phone_cmd(&st.phone_ip, &format!("DIVIDER {}", st.divider_px));
                             }
 
                             let mut changed_shift = false;
+                            let mut stopped_shift = false;
                             ui.horizontal(|ui| {
                                 ui.label("Сдвиг IPD на телефоне (px):");
-                                if ui.add(egui::Slider::new(&mut st.ipd_shift, -100..=100)).changed() {
-                                    changed_shift = true;
-                                }
+                                let r = ui.add(egui::Slider::new(&mut st.ipd_shift, -100..=100));
+                                if r.changed() { changed_shift = true; }
+                                if r.drag_stopped() { stopped_shift = true; }
                             });
                             if changed_shift {
                                 { let mut g = self.state.lock().unwrap(); g.ipd_shift = st.ipd_shift; save_ui_cfg(&self.root_dir, &g); }
+                                send_phone_cmd_udp(&st.phone_ip, &format!("IPD_SHIFT {}", st.ipd_shift));
+                            }
+                            if stopped_shift {
                                 send_phone_cmd(&st.phone_ip, &format!("IPD_SHIFT {}", st.ipd_shift));
                             }
 
                             let mut changed_hud = false;
+                            let mut stopped_hud = false;
                             ui.horizontal(|ui| {
                                 ui.label("Масштаб HUD на телефоне:");
-                                if ui.add(egui::Slider::new(&mut st.hud_scale, 0.50..=1.50).step_by(0.05)).changed() {
-                                    changed_hud = true;
-                                }
+                                let r = ui.add(egui::Slider::new(&mut st.hud_scale, 0.50..=1.50).step_by(0.05));
+                                if r.changed() { changed_hud = true; }
+                                if r.drag_stopped() { stopped_hud = true; }
                             });
                             if changed_hud {
                                 { let mut g = self.state.lock().unwrap(); g.hud_scale = st.hud_scale; save_ui_cfg(&self.root_dir, &g); }
+                                send_phone_cmd_udp(&st.phone_ip, &format!("UI_SCALE {:.2}", st.hud_scale));
+                            }
+                            if stopped_hud {
                                 send_phone_cmd(&st.phone_ip, &format!("UI_SCALE {:.2}", st.hud_scale));
                             }
 
@@ -1418,6 +1451,7 @@ impl eframe::App for VRFusionApp {
                                     send_phone_cmd(&st.phone_ip, "SCALE 1.0");
                                     send_phone_cmd(&st.phone_ip, "OFFSET_Y 0");
                                     send_phone_cmd(&st.phone_ip, "DIVIDER 0");
+                                    send_phone_cmd(&st.phone_ip, "UI_SCALE 1.0");
                                 }
                             });
                         });

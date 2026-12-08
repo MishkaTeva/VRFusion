@@ -382,7 +382,7 @@ public class VRFusionService extends Service implements SensorEventListener {
         } else if ("TOGGLE_ROLL".equalsIgnoreCase(cmd)) {
             invertRoll = !invertRoll;
             saveSettings();
-        } else if (cmd.startsWith("SET_ROLL")) {
+        } else if (cmd.startsWith("SET_ROLL") || cmd.startsWith("ROLL_INV")) {
             String[] parts = cmd.split(" ");
             if (parts.length > 1) {
                 invertRoll = "1".equals(parts[1]) || "true".equalsIgnoreCase(parts[1]);
