@@ -261,8 +261,8 @@ try {
             '-video_size', '1920x1080',
             '-framerate', "$streamFps",
             '-i', $pipePath,
-            '-vf', 'scale=in_range=full:out_range=full,format=yuv420p',
-            '-color_range', 'pc'
+            '-pix_fmt', 'yuv420p',
+            '-sws_flags', 'fast_bilinear'
         ) + $nvencArgs
 
         $psi = New-Object System.Diagnostics.ProcessStartInfo

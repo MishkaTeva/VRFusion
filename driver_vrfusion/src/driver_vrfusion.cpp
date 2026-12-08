@@ -397,8 +397,12 @@ private:
                                     if (shift > 120) shift = 120;
 
                                     if (shift == 0) {
-                                        for (uint32_t y = 0; y < copyH; y++) {
-                                            memcpy(m_frameBuffer.data() + y * dstPitch, pSrc + y * mapped.RowPitch, copyPitch);
+                                        if (mapped.RowPitch == dstPitch && copyH == STREAM_HEIGHT && copyW == STREAM_WIDTH) {
+                                            memcpy(m_frameBuffer.data(), pSrc, STREAM_FRAME_BYTES);
+                                        } else {
+                                            for (uint32_t y = 0; y < copyH; y++) {
+                                                memcpy(m_frameBuffer.data() + y * dstPitch, pSrc + y * mapped.RowPitch, copyPitch);
+                                            }
                                         }
                                     } else {
                                         memset(m_frameBuffer.data(), 0, STREAM_FRAME_BYTES);
@@ -543,7 +547,7 @@ private:
             }
 
             m_pipeConnected = true;
-            std::vector<uint8_t> sendBuf;
+            std::vector<uint8_t> sendBuf(STREAM_FRAME_BYTES);
             uint64_t lastSentCounter = 0;
 
             while (m_running && m_pipeConnected) {
@@ -556,7 +560,9 @@ private:
                     if (m_frameCounter == lastSentCounter) continue;
 
                     lastSentCounter = m_frameCounter;
-                    sendBuf = m_frameBuffer;
+                    if (m_frameBuffer.size() == STREAM_FRAME_BYTES) {
+                        memcpy(sendBuf.data(), m_frameBuffer.data(), STREAM_FRAME_BYTES);
+                    }
                 }
 
                 if (!sendBuf.empty()) {
@@ -2123,6 +2129,8 @@ static void KinectThread() {
 
                         float heightOff = g_kinectHeightOffset.load();
 
+                        float minDistSq = 99.0f * 99.0f;
+
                         // Scan 320x240 at stride 2
                         for (int dy = 0; dy < 240; dy += 2) {
                             for (int dx = 0; dx < 320; dx += 2) {
@@ -2153,18 +2161,18 @@ static void KinectThread() {
                                         uint8_t val = (uint8_t)(80 + hVal);
                                         if (val > rp.grid[idx]) rp.grid[idx] = val;
 
-                                        // Distance to user (head or either hand in XZ)
-                                        auto dist2d = [&](float px, float pz) {
+                                        // Squared distance to user (head or either hand in XZ) - avoid sqrt per pixel
+                                        auto dist2dSq = [&](float px, float pz) {
                                             float ddx = vrX - px, ddz = vrZ - pz;
-                                            return std::sqrt(ddx*ddx + ddz*ddz);
+                                            return ddx*ddx + ddz*ddz;
                                         };
-                                        float d0 = dist2d(hp[0], hp[2]);
-                                        float d1 = dist2d(lp[0], lp[2]);
-                                        float d2 = dist2d(rhp[0], rhp[2]);
-                                        float dMin = d0 < d1 ? d0 : d1;
-                                        if (d2 < dMin) dMin = d2;
-                                        if (dMin < rp.minObstacleDist) {
-                                            rp.minObstacleDist = dMin;
+                                        float d0 = dist2dSq(hp[0], hp[2]);
+                                        float d1 = dist2dSq(lp[0], lp[2]);
+                                        float d2 = dist2dSq(rhp[0], rhp[2]);
+                                        float dMinSq = d0 < d1 ? d0 : d1;
+                                        if (d2 < dMinSq) dMinSq = d2;
+                                        if (dMinSq < minDistSq) {
+                                            minDistSq = dMinSq;
                                             rp.nearestObsX = vrX;
                                             rp.nearestObsZ = vrZ;
                                         }
@@ -2172,6 +2180,8 @@ static void KinectThread() {
                                 }
                             }
                         }
+
+                        rp.minObstacleDist = (minDistSq < 9000.0f) ? std::sqrt(minDistSq) : 99.0f;
 
                         g_nearestObstacleDist.store(rp.minObstacleDist);
                         if (radarSock != INVALID_SOCKET) {
