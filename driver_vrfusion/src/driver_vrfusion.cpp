@@ -1938,10 +1938,13 @@ static void KinectThread() {
                         float hipUx = (chest.x - hip.x) * mx, hipUy = chest.y - hip.y, hipUz = chest.z - hip.z;
                         vr::HmdQuaternion_t waistQuat = MakeQuatFromAxes(hipRx, hipRy, hipRz, hipUx, hipUy, hipUz);
 
-                        // Pelvis forward (-Z = Up x Right) as fallback for knees/feet
+                        // Pelvis forward (-Z = Up x Right), normalized for knees/feet/elbows
                         float pelvFx = hipUy * hipRz - hipUz * hipRy;
                         float pelvFy = hipUz * hipRx - hipUx * hipRz;
                         float pelvFz = hipUx * hipRy - hipUy * hipRx;
+                        float pelvLen = std::sqrt(pelvFx*pelvFx + pelvFy*pelvFy + pelvFz*pelvFz);
+                        if (pelvLen > 1e-4f) { pelvFx /= pelvLen; pelvFy /= pelvLen; pelvFz /= pelvLen; }
+                        else { pelvFx = 0.0f; pelvFy = 0.0f; pelvFz = -1.0f; }
 
                         // 2. Chest (Torso) 3D orientation
                         float shRx = (rshoulder.x - lshoulder.x) * mx, shRy = rshoulder.y - lshoulder.y, shRz = rshoulder.z - lshoulder.z;
@@ -1968,7 +1971,7 @@ static void KinectThread() {
                             }
                             outFx = fx; outFy = fy; outFz = fz;
                             outUx = (sh.x - el.x) * mx; outUy = sh.y - el.y; outUz = sh.z - el.z;
-                            return quatFromFwdUp(fx, fy, fz, outUx * 0.35f, outUy * 0.35f + 0.65f, outUz * 0.35f);
+                            return quatFromFwdUp(fx, fy, fz, outUx * 0.35f + pelvFx * 0.1f, outUy * 0.35f + 0.65f, outUz * 0.35f + pelvFz * 0.1f);
                         };
                         float lFwdX=0, lFwdY=0, lFwdZ=0, lArmUx=0, lArmUy=0, lArmUz=0;
                         float rFwdX=0, rFwdY=0, rFwdZ=0, rArmUx=0, rArmUy=0, rArmUz=0;
@@ -1976,35 +1979,37 @@ static void KinectThread() {
                         vr::HmdQuaternion_t rrot = calcCtrlRot(rshoulder, relbow, rwrist, rhand, rFwdX, rFwdY, rFwdZ, rArmUx, rArmUy, rArmUz);
 
                         // 4. Left & Right Elbows
-                        vr::HmdQuaternion_t lelbQuat = quatFromFwdUp(lFwdX, lFwdY, lFwdZ, lArmUx, lArmUy + 0.3f, lArmUz);
-                        vr::HmdQuaternion_t relbQuat = quatFromFwdUp(rFwdX, rFwdY, rFwdZ, rArmUx, rArmUy + 0.3f, rArmUz);
+                        vr::HmdQuaternion_t lelbQuat = quatFromFwdUp(lFwdX + pelvFx * 0.15f, lFwdY, lFwdZ + pelvFz * 0.15f, lArmUx, lArmUy + 0.35f, lArmUz + pelvFz * 0.15f);
+                        vr::HmdQuaternion_t relbQuat = quatFromFwdUp(rFwdX + pelvFx * 0.15f, rFwdY, rFwdZ + pelvFz * 0.15f, rArmUx, rArmUy + 0.35f, rArmUz + pelvFz * 0.15f);
 
-                        // 5. Left & Right Feet (ankle -> foot direction + shin up)
+                        // 5. Left & Right Feet (ankle -> foot direction + sanity check against backwards noise)
                         float lfFx = (lfoot.x - lankle.x) * mx, lfFy = lfoot.y - lankle.y, lfFz = lfoot.z - lankle.z;
                         float lShinUx = (lknee.x - lankle.x) * mx, lShinUy = lknee.y - lankle.y, lShinUz = lknee.z - lankle.z;
                         float lfLen = std::sqrt(lfFx*lfFx + lfFy*lfFy + lfFz*lfFz);
-                        vr::HmdQuaternion_t lfootQuat = (lfLen > 0.04f)
+                        bool lfValid = (lfLen > 0.04f) && ((lfFx * pelvFx + lfFy * pelvFy + lfFz * pelvFz) / lfLen > -0.2f);
+                        vr::HmdQuaternion_t lfootQuat = lfValid
                             ? quatFromFwdUp(lfFx, lfFy, lfFz, lShinUx * 0.4f, lShinUy * 0.4f + 0.6f, lShinUz * 0.4f)
-                            : waistQuat;
+                            : quatFromFwdUp(pelvFx, pelvFy * 0.3f - 0.15f, pelvFz, lShinUx * 0.4f, lShinUy * 0.4f + 0.6f, lShinUz * 0.4f);
 
                         float rfFx = (rfoot.x - rankle.x) * mx, rfFy = rfoot.y - rankle.y, rfFz = rfoot.z - rankle.z;
                         float rShinUx = (rknee.x - rankle.x) * mx, rShinUy = rknee.y - rankle.y, rShinUz = rknee.z - rankle.z;
                         float rfLen = std::sqrt(rfFx*rfFx + rfFy*rfFy + rfFz*rfFz);
-                        vr::HmdQuaternion_t rfootQuat = (rfLen > 0.04f)
+                        bool rfValid = (rfLen > 0.04f) && ((rfFx * pelvFx + rfFy * pelvFy + rfFz * pelvFz) / rfLen > -0.2f);
+                        vr::HmdQuaternion_t rfootQuat = rfValid
                             ? quatFromFwdUp(rfFx, rfFy, rfFz, rShinUx * 0.4f, rShinUy * 0.4f + 0.6f, rShinUz * 0.4f)
-                            : waistQuat;
+                            : quatFromFwdUp(pelvFx, pelvFy * 0.3f - 0.15f, pelvFz, rShinUx * 0.4f, rShinUy * 0.4f + 0.6f, rShinUz * 0.4f);
 
-                        // 6. Left & Right Knees (thigh up + shin/pelvis forward)
+                        // 6. Left & Right Knees (thigh up + normalized pelvis/shin forward)
                         float lkUx = (lhip.x - lknee.x) * mx, lkUy = lhip.y - lknee.y, lkUz = lhip.z - lknee.z;
-                        float lkFx = (lknee.x - lankle.x) * mx + pelvFx * 0.4f;
-                        float lkFy = (lknee.y - lankle.y) * 0.2f + pelvFy * 0.4f;
-                        float lkFz = (lknee.z - lankle.z) + pelvFz * 0.4f;
+                        float lkFx = (lknee.x - lankle.x) * mx * 0.4f + pelvFx * 0.7f;
+                        float lkFy = pelvFy * 0.7f;
+                        float lkFz = (lknee.z - lankle.z) * 0.4f + pelvFz * 0.7f;
                         vr::HmdQuaternion_t lkneeQuat = quatFromFwdUp(lkFx, lkFy, lkFz, lkUx, lkUy, lkUz);
 
                         float rkUx = (rhip.x - rknee.x) * mx, rkUy = rhip.y - rknee.y, rkUz = rhip.z - rknee.z;
-                        float rkFx = (rknee.x - rankle.x) * mx + pelvFx * 0.4f;
-                        float rkFy = (rknee.y - rankle.y) * 0.2f + pelvFy * 0.4f;
-                        float rkFz = (rknee.z - rankle.z) + pelvFz * 0.4f;
+                        float rkFx = (rknee.x - rankle.x) * mx * 0.4f + pelvFx * 0.7f;
+                        float rkFy = pelvFy * 0.7f;
+                        float rkFz = (rknee.z - rankle.z) * 0.4f + pelvFz * 0.7f;
                         vr::HmdQuaternion_t rkneeQuat = quatFromFwdUp(rkFx, rkFy, rkFz, rkUx, rkUy, rkUz);
 
                         float hx = head.x * mx, hy = floorYOf(head), hz = zHorizOf(head);
