@@ -214,8 +214,10 @@ fn save_ui_cfg(root: &str, st: &AppState) {
     let ax_str: Vec<String> = st.stick_axis_map.iter().map(|v| v.to_string()).collect();
     let ainv_str: Vec<String> = st.stick_axis_inv.iter().map(|v| v.to_string()).collect();
     let json = format!(
-        "{{\n  \"ipd_mm\": {:.1},\n  \"neck_offset_cm\": {:.1},\n  \"ctrl_orient_mode\": {},\n  \"stick_deadzone\": {:.2},\n  \"haptic_strength\": {:.2},\n  \"kinect_smooth\": {:.2},\n  \"ipd_shift\": {},\n  \"lens_scale\": {:.2},\n  \"offset_y\": {},\n  \"divider_px\": {},\n  \"hud_scale\": {:.2},\n  \"flip_180\": {},\n  \"roll_inv\": {},\n  \"phone_audio_muted\": {},\n  \"mic_on\": {},\n  \"radar_mode\": {},\n  \"floor_mode\": {},\n  \"cam_vr\": {},\n  \"alert_dist\": {:.2},\n  \"xinput_slot\": {},\n  \"left_stick_src\": {},\n  \"right_stick_src\": {},\n  \"stick_axis_map\": [{}],\n  \"stick_axis_inv\": [{}],\n  \"pad_map\": [{}]\n}}\n",
-        st.ipd_mm, st.neck_offset_cm, st.ctrl_orient_mode, st.stick_deadzone, st.haptic_strength, st.kinect_smooth, st.ipd_shift, st.lens_scale, st.offset_y, st.divider_px, st.hud_scale,
+        "{{\n  \"ipd_mm\": {:.1},\n  \"neck_offset_cm\": {:.1},\n  \"ctrl_orient_mode\": {},\n  \"stick_deadzone\": {:.2},\n  \"haptic_strength\": {:.2},\n  \"kinect_smooth\": {:.2},\n  \"kinect_seated\": {},\n  \"kinect_mirror\": {},\n  \"kinect_auto_tilt\": {},\n  \"kinect_motor_locked\": {},\n  \"kinect_height\": {:.2},\n  \"cam_mode\": {},\n  \"ipd_shift\": {},\n  \"lens_scale\": {:.2},\n  \"offset_y\": {},\n  \"divider_px\": {},\n  \"hud_scale\": {:.2},\n  \"flip_180\": {},\n  \"roll_inv\": {},\n  \"phone_audio_muted\": {},\n  \"mic_on\": {},\n  \"radar_mode\": {},\n  \"floor_mode\": {},\n  \"cam_vr\": {},\n  \"alert_dist\": {:.2},\n  \"xinput_slot\": {},\n  \"left_stick_src\": {},\n  \"right_stick_src\": {},\n  \"stick_axis_map\": [{}],\n  \"stick_axis_inv\": [{}],\n  \"pad_map\": [{}]\n}}\n",
+        st.ipd_mm, st.neck_offset_cm, st.ctrl_orient_mode, st.stick_deadzone, st.haptic_strength, st.kinect_smooth,
+        st.kinect_seated, st.kinect_mirror, st.kinect_auto_tilt, st.kinect_motor_locked, st.kinect_height, st.cam_mode,
+        st.ipd_shift, st.lens_scale, st.offset_y, st.divider_px, st.hud_scale,
         st.flip_180, st.roll_inv, st.phone_audio_muted, st.mic_on,
         st.radar_mode, st.floor_mode, st.cam_vr, st.alert_dist,
         st.xinput_slot, st.left_stick_src, st.right_stick_src, ax_str.join(","), ainv_str.join(","), map_str.join(",")
@@ -253,6 +255,12 @@ fn load_ui_cfg(root: &str, st: &mut AppState) {
         if let Some(v) = json_num(&txt, "stick_deadzone").and_then(|s| s.parse().ok()) { st.stick_deadzone = v; }
         if let Some(v) = json_num(&txt, "haptic_strength").and_then(|s| s.parse().ok()) { st.haptic_strength = v; }
         if let Some(v) = json_num(&txt, "kinect_smooth").and_then(|s| s.parse().ok()) { st.kinect_smooth = v; }
+        if let Some(v) = json_bool(&txt, "kinect_seated") { st.kinect_seated = v; }
+        if let Some(v) = json_bool(&txt, "kinect_mirror") { st.kinect_mirror = v; }
+        if let Some(v) = json_bool(&txt, "kinect_auto_tilt") { st.kinect_auto_tilt = v; }
+        if let Some(v) = json_bool(&txt, "kinect_motor_locked") { st.kinect_motor_locked = v; }
+        if let Some(v) = json_num(&txt, "kinect_height").and_then(|s| s.parse().ok()) { st.kinect_height = v; }
+        if let Some(v) = json_num(&txt, "cam_mode").and_then(|s| s.parse().ok()) { st.cam_mode = v; }
         if let Some(v) = json_num(&txt, "ipd_shift").and_then(|s| s.parse().ok()) { st.ipd_shift = v; }
         if let Some(v) = json_num(&txt, "lens_scale").and_then(|s| s.parse().ok()) { st.lens_scale = v; }
         if let Some(v) = json_num(&txt, "offset_y").and_then(|s| s.parse().ok()) { st.offset_y = v; }
@@ -311,6 +319,12 @@ fn apply_saved_driver_cfg(st: &AppState) {
     send_udp(DRIVER_PORT, &format!("SET_DEADZONE {:.2}", st.stick_deadzone));
     send_udp(DRIVER_PORT, &format!("SET_HAPTIC {:.2}", st.haptic_strength));
     send_udp(DRIVER_PORT, &format!("SET_SMOOTH {:.2}", st.kinect_smooth));
+    send_udp(DRIVER_PORT, &format!("SET_KINECT_SEATED {}", if st.kinect_seated { 1 } else { 0 }));
+    send_udp(DRIVER_PORT, &format!("SET_KINECT_MIRROR {}", if st.kinect_mirror { 1 } else { 0 }));
+    send_udp(DRIVER_PORT, &format!("SET_KINECT_AUTO_TILT {}", if st.kinect_auto_tilt { 1 } else { 0 }));
+    send_udp(DRIVER_PORT, &format!("SET_KINECT_MOTOR_LOCK {}", if st.kinect_motor_locked { 1 } else { 0 }));
+    send_udp(DRIVER_PORT, &format!("SET_KINECT_HEIGHT {:.2}", st.kinect_height));
+    send_udp(DRIVER_PORT, &format!("SET_CAM_MODE {}", st.cam_mode));
     send_udp(DRIVER_PORT, &format!("SET_XINPUT_IDX {}", st.xinput_slot));
     for i in 0..4 {
         send_udp(DRIVER_PORT, &format!("MAP_AXIS {} {} {}", i, st.stick_axis_map[i], st.stick_axis_inv[i]));
@@ -428,18 +442,12 @@ fn start_telemetry_thread(state: Arc<Mutex<AppState>>, root: String) {
                                             "PITCH" => if let Ok(x) = v.parse() { st.pitch = x; },
                                             "ROLL" => if let Ok(x) = v.parse() { st.roll = x; },
                                             "KINECT" => st.kinect_tracking = v == "1",
-                                            "KMIRROR" => st.kinect_mirror = v == "1",
                                             "TILT" => if let Ok(x) = v.parse() { st.kinect_tilt = x; },
-                                            "SEATED" => st.kinect_seated = v == "1",
-                                            "HEIGHT" => if let Ok(x) = v.parse() { st.kinect_height = x; },
-                                            "AUTOTILT" => st.kinect_auto_tilt = v == "1",
-                                            "CAM" => if let Ok(x) = v.parse() { st.cam_mode = x; },
                                             "KX" => if let Ok(x) = v.parse() { st.kx = x; },
                                             "KY" => if let Ok(x) = v.parse() { st.ky = x; },
                                             "KZ" => if let Ok(x) = v.parse() { st.kz = x; },
                                             "KPITCH" => if let Ok(x) = v.parse() { st.kpitch = x; },
                                             "KROLL" => if let Ok(x) = v.parse() { st.kroll = x; },
-                                            "MLOCK" => st.kinect_motor_locked = v == "1",
                                             "PHONE_IP" => if !v.is_empty() && !v.starts_with("127.") { st.phone_ip = v.to_string(); },
                                             "IMU_ALIVE" => st.imu_alive = v == "1",
                                             "OBS" => if let Ok(x) = v.parse() { st.obs_dist = x; },
@@ -1094,54 +1102,54 @@ impl eframe::App for VRFusionApp {
                 });
             });
 
-        // Left Sidebar Navigation
+        // Left Sidebar Navigation (VR controls on top, tabs at bottom-left)
         egui::SidePanel::left("sidebar")
             .exact_width(195.0)
             .frame(egui::Frame::none().fill(egui::Color32::from_rgb(14, 18, 26)).inner_margin(egui::Margin::same(12.0)))
             .show(ctx, |ui| {
                 ui.add_space(6.0);
-                let mut nav_btn = |tab: Tab, label: &str| {
-                    let selected = self.tab == tab;
-                    let fill = if selected { egui::Color32::from_rgb(0, 130, 180) } else { egui::Color32::TRANSPARENT };
-                    let btn = egui::Button::new(egui::RichText::new(label).size(13.5).strong().color(if selected { egui::Color32::WHITE } else { egui::Color32::from_rgb(180, 195, 215) }))
-                        .fill(fill)
-                        .rounding(8.0)
-                        .min_size(egui::vec2(170.0, 38.0));
-                    if ui.add(btn).clicked() {
-                        self.tab = tab;
-                    }
-                    ui.add_space(4.0);
-                };
-
-                nav_btn(Tab::Dashboard,  "◈  Главная");
-                nav_btn(Tab::Optics,     "◎  Шлем, Видео и Звук");
-                nav_btn(Tab::Controller, "◈  Контроллер");
-                nav_btn(Tab::Kinect,     "◈  Kinect 360 FBT");
-                nav_btn(Tab::Overlay,    "◈  VR Оверлей (Rust)");
+                let start_btn = egui::Button::new(egui::RichText::new("▶  Запустить VR").strong().color(egui::Color32::WHITE))
+                    .fill(egui::Color32::from_rgb(5, 150, 105))
+                    .rounding(8.0)
+                    .min_size(egui::vec2(170.0, 38.0));
+                if ui.add(start_btn).clicked() {
+                    let ps1 = format!(r"{}\Start_VR_Session.ps1", self.root_dir);
+                    let _ = Command::new("powershell")
+                        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", &ps1])
+                        .creation_flags(CREATE_NO_WINDOW)
+                        .spawn();
+                    self.state.lock().unwrap().last_log = "Запуск VR-сессии в фоне...".into();
+                }
+                ui.add_space(6.0);
+                let stop_btn = egui::Button::new(egui::RichText::new("⏹  Остановить VR").strong().color(egui::Color32::WHITE))
+                    .fill(egui::Color32::from_rgb(185, 28, 28))
+                    .rounding(8.0)
+                    .min_size(egui::vec2(170.0, 36.0));
+                if ui.add(stop_btn).clicked() {
+                    let bat = format!(r"{}\Stop_VR_Session.bat", self.root_dir);
+                    let _ = Command::new("cmd").args(["/c", &bat]).creation_flags(CREATE_NO_WINDOW).spawn();
+                    self.state.lock().unwrap().last_log = "Остановка VR-сессии и ИК-подсветки Kinect...".into();
+                }
 
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
-                    let stop_btn = egui::Button::new(egui::RichText::new("⏹  Остановить VR").strong().color(egui::Color32::WHITE))
-                        .fill(egui::Color32::from_rgb(185, 28, 28))
-                        .rounding(8.0)
-                        .min_size(egui::vec2(170.0, 36.0));
-                    if ui.add(stop_btn).clicked() {
-                        let bat = format!(r"{}\Stop_VR_Session.bat", self.root_dir);
-                        let _ = Command::new("cmd").args(["/c", &bat]).creation_flags(CREATE_NO_WINDOW).spawn();
-                        self.state.lock().unwrap().last_log = "Остановка VR-сессии и ИК-подсветки Kinect...".into();
-                    }
-                    ui.add_space(6.0);
-                    let start_btn = egui::Button::new(egui::RichText::new("▶  Запустить VR").strong().color(egui::Color32::WHITE))
-                        .fill(egui::Color32::from_rgb(5, 150, 105))
-                        .rounding(8.0)
-                        .min_size(egui::vec2(170.0, 38.0));
-                    if ui.add(start_btn).clicked() {
-                        let ps1 = format!(r"{}\Start_VR_Session.ps1", self.root_dir);
-                        let _ = Command::new("powershell")
-                            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", &ps1])
-                            .creation_flags(CREATE_NO_WINDOW)
-                            .spawn();
-                        self.state.lock().unwrap().last_log = "Запуск VR-сессии в фоне...".into();
-                    }
+                    let mut nav_btn = |tab: Tab, label: &str| {
+                        let selected = self.tab == tab;
+                        let fill = if selected { egui::Color32::from_rgb(0, 130, 180) } else { egui::Color32::TRANSPARENT };
+                        let btn = egui::Button::new(egui::RichText::new(label).size(13.5).strong().color(if selected { egui::Color32::WHITE } else { egui::Color32::from_rgb(180, 195, 215) }))
+                            .fill(fill)
+                            .rounding(8.0)
+                            .min_size(egui::vec2(170.0, 38.0));
+                        if ui.add(btn).clicked() {
+                            self.tab = tab;
+                        }
+                        ui.add_space(4.0);
+                    };
+
+                    nav_btn(Tab::Overlay,    "◈  VR Оверлей (Rust)");
+                    nav_btn(Tab::Kinect,     "◈  Kinect 360 FBT");
+                    nav_btn(Tab::Controller, "◈  Контроллер");
+                    nav_btn(Tab::Optics,     "◎  Шлем, Видео и Звук");
+                    nav_btn(Tab::Dashboard,  "◈  Главная");
                 });
             });
 
@@ -1232,6 +1240,7 @@ impl eframe::App for VRFusionApp {
                                         self.state.lock().unwrap().last_log = "Запуск VRFusion на телефоне...".into();
                                     }
                                     if ui.button("Сбросить пол Kinect (0)").clicked() {
+                                        { let mut g = self.state.lock().unwrap(); g.kinect_height = 0.0; save_ui_cfg(&self.root_dir, &g); }
                                         send_udp(DRIVER_PORT, "KINECT_HEIGHT_ZERO");
                                     }
                                     if ui.button("Горизонт Kinect (0°)").clicked() {
@@ -1666,19 +1675,27 @@ impl eframe::App for VRFusionApp {
                             ui.horizontal(|ui| {
                                 let mode_lbl = if st.kinect_seated { "Режим: СИДЯ (Seated)" } else { "Режим: СТОЯ (Полный FBT)" };
                                 if ui.button(mode_lbl).clicked() {
-                                    send_udp(DRIVER_PORT, "TOGGLE_KINECT_SEATED");
+                                    st.kinect_seated = !st.kinect_seated;
+                                    { let mut g = self.state.lock().unwrap(); g.kinect_seated = st.kinect_seated; save_ui_cfg(&self.root_dir, &g); }
+                                    send_udp(DRIVER_PORT, &format!("SET_KINECT_SEATED {}", if st.kinect_seated { 1 } else { 0 }));
                                 }
                                 let mir_lbl = if st.kinect_mirror { "Зеркало: ВКЛ" } else { "Зеркало: ВЫКЛ" };
                                 if ui.button(mir_lbl).clicked() {
-                                    send_udp(DRIVER_PORT, "TOGGLE_KINECT_MIRROR");
+                                    st.kinect_mirror = !st.kinect_mirror;
+                                    { let mut g = self.state.lock().unwrap(); g.kinect_mirror = st.kinect_mirror; save_ui_cfg(&self.root_dir, &g); }
+                                    send_udp(DRIVER_PORT, &format!("SET_KINECT_MIRROR {}", if st.kinect_mirror { 1 } else { 0 }));
                                 }
                                 let at_lbl = if st.kinect_auto_tilt { "🎯 Авто-фокус: ВКЛ" } else { "🎯 Авто-фокус: ВЫКЛ" };
                                 if ui.button(at_lbl).clicked() {
-                                    send_udp(DRIVER_PORT, "TOGGLE_KINECT_AUTO_TILT");
+                                    st.kinect_auto_tilt = !st.kinect_auto_tilt;
+                                    { let mut g = self.state.lock().unwrap(); g.kinect_auto_tilt = st.kinect_auto_tilt; save_ui_cfg(&self.root_dir, &g); }
+                                    send_udp(DRIVER_PORT, &format!("SET_KINECT_AUTO_TILT {}", if st.kinect_auto_tilt { 1 } else { 0 }));
                                 }
                                 let lk_lbl = if st.kinect_motor_locked { "🔒 Мотор: БЛОК" } else { "🔓 Мотор: РАЗРЕШЁН" };
                                 if ui.button(lk_lbl).clicked() {
-                                    send_udp(DRIVER_PORT, "TOGGLE_KINECT_MOTOR_LOCK");
+                                    st.kinect_motor_locked = !st.kinect_motor_locked;
+                                    { let mut g = self.state.lock().unwrap(); g.kinect_motor_locked = st.kinect_motor_locked; save_ui_cfg(&self.root_dir, &g); }
+                                    send_udp(DRIVER_PORT, &format!("SET_KINECT_MOTOR_LOCK {}", if st.kinect_motor_locked { 1 } else { 0 }));
                                 }
                             });
 
@@ -1698,9 +1715,21 @@ impl eframe::App for VRFusionApp {
                             ui.add_space(8.0);
                             ui.horizontal(|ui| {
                                 ui.label(format!("Коррекция уровня пола: {:+.2} м", st.kinect_height));
-                                if ui.button("+5 см").clicked() { send_udp(DRIVER_PORT, "KINECT_HEIGHT_UP"); }
-                                if ui.button("Сброс (0)").clicked() { send_udp(DRIVER_PORT, "KINECT_HEIGHT_ZERO"); }
-                                if ui.button("-5 см").clicked() { send_udp(DRIVER_PORT, "KINECT_HEIGHT_DOWN"); }
+                                if ui.button("+5 см").clicked() {
+                                    st.kinect_height += 0.05;
+                                    { let mut g = self.state.lock().unwrap(); g.kinect_height = st.kinect_height; save_ui_cfg(&self.root_dir, &g); }
+                                    send_udp(DRIVER_PORT, &format!("SET_KINECT_HEIGHT {:.2}", st.kinect_height));
+                                }
+                                if ui.button("Сброс (0)").clicked() {
+                                    st.kinect_height = 0.0;
+                                    { let mut g = self.state.lock().unwrap(); g.kinect_height = 0.0; save_ui_cfg(&self.root_dir, &g); }
+                                    send_udp(DRIVER_PORT, "SET_KINECT_HEIGHT 0.00");
+                                }
+                                if ui.button("-5 см").clicked() {
+                                    st.kinect_height -= 0.05;
+                                    { let mut g = self.state.lock().unwrap(); g.kinect_height = st.kinect_height; save_ui_cfg(&self.root_dir, &g); }
+                                    send_udp(DRIVER_PORT, &format!("SET_KINECT_HEIGHT {:.2}", st.kinect_height));
+                                }
                             });
 
                             ui.add_space(8.0);
@@ -1720,6 +1749,8 @@ impl eframe::App for VRFusionApp {
                                 ui.label("Замена экрана телефона на Kinect:");
                                 for (m, name) in cam_names.iter().enumerate() {
                                     if ui.selectable_label(st.cam_mode == m as i32, *name).clicked() {
+                                        st.cam_mode = m as i32;
+                                        { let mut g = self.state.lock().unwrap(); g.cam_mode = m as i32; save_ui_cfg(&self.root_dir, &g); }
                                         send_udp(DRIVER_PORT, &format!("SET_CAM_MODE {}", m));
                                         send_phone_cmd(&st.phone_ip, &format!("SET_CAM_MODE {}", m));
                                     }
@@ -1735,6 +1766,7 @@ impl eframe::App for VRFusionApp {
                                 ui.label("🛡 Радар комнаты в VR:");
                                 for (m, name) in mode_txt.iter().enumerate() {
                                     if ui.selectable_label(st.radar_mode == m as i32, *name).clicked() {
+                                        st.radar_mode = m as i32;
                                         { let mut g = self.state.lock().unwrap(); g.radar_mode = m as i32; save_ui_cfg(&self.root_dir, &g); }
                                         send_udp(OVERLAY_PORT, &format!("RADAR_MODE={}", m));
                                     }
@@ -1745,6 +1777,7 @@ impl eframe::App for VRFusionApp {
                                 ui.label("🌐 Сетка пола и объектов в VR:");
                                 for (m, name) in mode_txt.iter().enumerate() {
                                     if ui.selectable_label(st.floor_mode == m as i32, *name).clicked() {
+                                        st.floor_mode = m as i32;
                                         { let mut g = self.state.lock().unwrap(); g.floor_mode = m as i32; save_ui_cfg(&self.root_dir, &g); }
                                         send_udp(OVERLAY_PORT, &format!("FLOOR_MODE={}", m));
                                     }
@@ -1754,10 +1787,12 @@ impl eframe::App for VRFusionApp {
                             ui.horizontal(|ui| {
                                 ui.label("🎥 Камера Kinect (Passthrough) в VR:");
                                 if ui.selectable_label(!st.cam_vr, "ВЫКЛ").clicked() {
+                                    st.cam_vr = false;
                                     { let mut g = self.state.lock().unwrap(); g.cam_vr = false; save_ui_cfg(&self.root_dir, &g); }
                                     send_udp(OVERLAY_PORT, "CAM_VR=0");
                                 }
                                 if ui.selectable_label(st.cam_vr, "ВКЛ").clicked() {
+                                    st.cam_vr = true;
                                     { let mut g = self.state.lock().unwrap(); g.cam_vr = true; save_ui_cfg(&self.root_dir, &g); }
                                     send_udp(OVERLAY_PORT, "CAM_VR=1");
                                 }
