@@ -461,30 +461,7 @@ fn start_telemetry_thread(state: Arc<Mutex<AppState>>, root: String) {
                                             if let Some((k, v)) = pair.split_once('=') {
                                                 match k {
                                                     "SLOT" => if let Ok(x) = v.parse() { st.active_pad_slot = x; },
-                                                    "REQ" => if let Ok(x) = v.parse() { st.xinput_slot = x; },
                                                     "MASK" => if let Ok(x) = v.parse() { st.pad_mask = x; },
-                                                    "SWAP" => st.swap_sticks = v == "1",
-                                                    "LSTK" => if let Ok(x) = v.parse() { st.left_stick_src = x; },
-                                                    "RSTK" => if let Ok(x) = v.parse() { st.right_stick_src = x; },
-                                                    "AXES" => {
-                                                        for (i, num) in v.split(',').enumerate() {
-                                                            if i < 4 { if let Ok(x) = num.trim().parse::<i32>() { st.stick_axis_map[i] = x; } }
-                                                        }
-                                                    }
-                                                    "AINV" => {
-                                                        for (i, num) in v.split(',').enumerate() {
-                                                            if i < 4 { if let Ok(x) = num.trim().parse::<i32>() { st.stick_axis_inv[i] = if x < 0 { -1 } else { 1 }; } }
-                                                        }
-                                                    }
-                                                    "MAP" => {
-                                                        for (i, num) in v.split(',').enumerate() {
-                                                            if i < 16 {
-                                                                if let Ok(x) = num.trim().parse::<i32>() {
-                                                                    st.pad_map[i] = x;
-                                                                }
-                                                            }
-                                                        }
-                                                    }
                                                     _ => {}
                                                 }
                                             }
@@ -507,63 +484,6 @@ fn start_telemetry_thread(state: Arc<Mutex<AppState>>, root: String) {
                         let resp = String::from_utf8_lossy(&buf[..n]);
                         if resp.starts_with("OVERLAY_OK") {
                             ovl_ok = true;
-                            if let Ok(mut st) = state.lock() {
-                                for pair in resp.trim().split(';') {
-                                    if let Some((k, v)) = pair.split_once('=') {
-                                        match k {
-                                            "RADAR" => if let Ok(x) = v.parse() { st.radar_mode = x; },
-                                            "FLOOR" => if let Ok(x) = v.parse() { st.floor_mode = x; },
-                                            "CAM_VR" => st.cam_vr = v == "1",
-                                            "DIST" => if let Ok(x) = v.parse() { st.alert_dist = x; },
-                                            _ => {}
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if drv_ok {
-                        if sock.send_to(b"GET_PAD", format!("127.0.0.1:{}", DRIVER_PORT)).is_ok() {
-                            let mut pbuf = [0u8; 512];
-                            if let Ok((pn, _)) = sock.recv_from(&mut pbuf) {
-                                let presp = String::from_utf8_lossy(&pbuf[..pn]);
-                                if let Some(pbody) = presp.strip_prefix("PAD:") {
-                                    if let Ok(mut st) = state.lock() {
-                                        for pair in pbody.trim().split(';') {
-                                            if let Some((k, v)) = pair.split_once('=') {
-                                                match k {
-                                                    "SLOT" => if let Ok(x) = v.parse() { st.active_pad_slot = x; },
-                                                    "REQ" => if let Ok(x) = v.parse() { st.xinput_slot = x; },
-                                                    "MASK" => if let Ok(x) = v.parse() { st.pad_mask = x; },
-                                                    "SWAP" => st.swap_sticks = v == "1",
-                                                    "LSTK" => if let Ok(x) = v.parse() { st.left_stick_src = x; },
-                                                    "RSTK" => if let Ok(x) = v.parse() { st.right_stick_src = x; },
-                                                    "AXES" => {
-                                                        for (i, num) in v.split(',').enumerate() {
-                                                            if i < 4 { if let Ok(x) = num.trim().parse::<i32>() { st.stick_axis_map[i] = x; } }
-                                                        }
-                                                    }
-                                                    "AINV" => {
-                                                        for (i, num) in v.split(',').enumerate() {
-                                                            if i < 4 { if let Ok(x) = num.trim().parse::<i32>() { st.stick_axis_inv[i] = if x < 0 { -1 } else { 1 }; } }
-                                                        }
-                                                    }
-                                                    "MAP" => {
-                                                        for (i, num) in v.split(',').enumerate() {
-                                                            if i < 16 {
-                                                                if let Ok(x) = num.trim().parse::<i32>() {
-                                                                    st.pad_map[i] = x;
-                                                                }
-                                                            }
-                                                        }
-                                                    }
-                                                    _ => {}
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
                         }
                     }
                 }
@@ -1733,6 +1653,9 @@ impl eframe::App for VRFusionApp {
                                     self.binding_vr_action = None;
                                     self.binding_vr_axis = None;
                                     send_udp(DRIVER_PORT, "RESET_MAP");
+                                    for i in 0..4 {
+                                        send_udp(DRIVER_PORT, &format!("MAP_AXIS {} {} 1", i, i));
+                                    }
                                 }
                             });
                         });

@@ -1329,6 +1329,11 @@ public:
         m_tracked = tracked;
     }
 
+    void SetTracked(bool tracked) {
+        std::lock_guard<std::mutex> lk(m_mutex);
+        m_tracked = tracked;
+    }
+
     void UpdatePose(float x, float y, float z, const vr::HmdQuaternion_t& qTarget, bool tracked) {
         std::lock_guard<std::mutex> lk(m_mutex);
         m_x = x;
@@ -2035,8 +2040,13 @@ static void KinectThread() {
                     }
                 }
 
-                g_kinectTracking = found;
-                if (!found) {
+                static int skelHoldFrames = 0;
+                if (found) {
+                    skelHoldFrames = 0;
+                    g_kinectTracking = true;
+                    lostFrames = 0;
+                } else {
+                    skelHoldFrames++;
                     tiltUpFrames = 0;
                     tiltDownFrames = 0;
                     if (g_kinectAutoTilt.load() && !g_kinectMotorLocked.load()) {
@@ -2051,16 +2061,18 @@ static void KinectThread() {
                             lostFrames = 0;
                         }
                     }
-                    if (g_trackerWaist)      g_trackerWaist->UpdatePosition(0, 0, 0, false);
-                    if (g_trackerChest)      g_trackerChest->UpdatePosition(0, 0, 0, false);
-                    if (g_trackerLeftFoot)   g_trackerLeftFoot->UpdatePosition(0, 0, 0, false);
-                    if (g_trackerRightFoot)  g_trackerRightFoot->UpdatePosition(0, 0, 0, false);
-                    if (g_trackerLeftKnee)   g_trackerLeftKnee->UpdatePosition(0, 0, 0, false);
-                    if (g_trackerRightKnee)  g_trackerRightKnee->UpdatePosition(0, 0, 0, false);
-                    if (g_trackerLeftElbow)  g_trackerLeftElbow->UpdatePosition(0, 0, 0, false);
-                    if (g_trackerRightElbow) g_trackerRightElbow->UpdatePosition(0, 0, 0, false);
-                } else {
-                    lostFrames = 0;
+                    // Hold last valid pose for ~1.1 sec (35 frames) so brief Kinect dropouts don't flicker trackers or overlay
+                    if (skelHoldFrames >= 35) {
+                        g_kinectTracking = false;
+                        if (g_trackerWaist)      g_trackerWaist->SetTracked(false);
+                        if (g_trackerChest)      g_trackerChest->SetTracked(false);
+                        if (g_trackerLeftFoot)   g_trackerLeftFoot->SetTracked(false);
+                        if (g_trackerRightFoot)  g_trackerRightFoot->SetTracked(false);
+                        if (g_trackerLeftKnee)   g_trackerLeftKnee->SetTracked(false);
+                        if (g_trackerRightKnee)  g_trackerRightKnee->SetTracked(false);
+                        if (g_trackerLeftElbow)  g_trackerLeftElbow->SetTracked(false);
+                        if (g_trackerRightElbow) g_trackerRightElbow->SetTracked(false);
+                    }
                 }
             }
         }

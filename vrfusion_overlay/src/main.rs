@@ -585,6 +585,10 @@ fn main() {
     let mut hud_canvas = Canvas::new(320, 260);
     let mut floor_alpha: f32 = 0.0;
     let mut hud_alpha: f32 = 0.0;
+    let mut floor_visible = false;
+    let mut hud_visible = false;
+    let mut near_confirm: u32 = 0;
+    let mut hold_until = Instant::now() - Duration::from_secs(5);
     let mut last_cam_seq: u64 = 0;
     let mut last_packet_time = Instant::now() - Duration::from_secs(10);
     let mut raw_buf = [0u8; 4608];
@@ -661,18 +665,28 @@ fn main() {
         }
 
         let active_stream = last_packet_time.elapsed() < Duration::from_secs(2);
+        let has_valid_skel = pkt.kinect_tracking != 0 && pkt.head_y > 0.25;
         let min_hand_y = pkt.lhand_y.min(pkt.rhand_y);
-        let near_obs = active_stream && pkt.kinect_tracking != 0 && pkt.min_obs_dist < alert_dist;
-        let near_floor = active_stream && pkt.kinect_tracking != 0 && min_hand_y < 0.35;
+        let raw_near_obs = active_stream && has_valid_skel && pkt.min_obs_dist < alert_dist;
+        let raw_near_floor = active_stream && has_valid_skel && min_hand_y < 0.35;
+        if raw_near_obs || raw_near_floor {
+            near_confirm = near_confirm.saturating_add(1);
+            if near_confirm >= 4 {
+                hold_until = Instant::now() + Duration::from_millis(1200);
+            }
+        } else {
+            near_confirm = 0;
+        }
+        let show_auto = active_stream && (near_confirm >= 4 || Instant::now() < hold_until);
 
         let target_floor_alpha = match floor_mode {
             2 => 0.85,
-            1 if near_obs || near_floor => 0.85,
+            1 if show_auto => 0.85,
             _ => 0.0,
         };
         let target_hud_alpha = match radar_mode {
             2 => 0.90,
-            1 if near_obs || near_floor => 0.92,
+            1 if show_auto => 0.92,
             _ => 0.0,
         };
 
@@ -686,9 +700,13 @@ fn main() {
                     vr.set_raw(h, &floor_canvas.buf, floor_canvas.w as u32, floor_canvas.h as u32);
                 }
                 vr.set_alpha(h, floor_alpha);
-                vr.show(h);
-            } else {
+                if !floor_visible {
+                    vr.show(h);
+                    floor_visible = true;
+                }
+            } else if floor_visible {
                 vr.hide(h);
+                floor_visible = false;
             }
         }
 
@@ -699,9 +717,13 @@ fn main() {
                     vr.set_raw(h, &hud_canvas.buf, hud_canvas.w as u32, hud_canvas.h as u32);
                 }
                 vr.set_alpha(h, hud_alpha);
-                vr.show(h);
-            } else {
+                if !hud_visible {
+                    vr.show(h);
+                    hud_visible = true;
+                }
+            } else if hud_visible {
                 vr.hide(h);
+                hud_visible = false;
             }
         }
 
