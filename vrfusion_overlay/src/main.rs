@@ -578,6 +578,8 @@ fn main() {
     let mut pkt: VFRadarPacket = unsafe { std::mem::zeroed() };
     pkt.min_obs_dist = 99.0;
     pkt.floor_y = 1.65;
+    let mut grid_mem = [0u8; 64 * 64];
+    let mut grid_ttl = [0u8; 64 * 64];
 
     let mut floor_canvas = Canvas::new(256, 256);
     let mut hud_canvas = Canvas::new(320, 260);
@@ -640,6 +642,21 @@ fn main() {
                 }
                 got_pkt = true;
                 last_packet_time = Instant::now();
+            }
+        }
+
+        if got_pkt {
+            for i in 0..(64 * 64) {
+                let v = pkt.grid[i];
+                if v > 0 {
+                    grid_mem[i] = v;
+                    grid_ttl[i] = 50; // ~2 sec memory when occluded by player
+                } else if grid_ttl[i] > 0 {
+                    grid_ttl[i] -= 1;
+                    pkt.grid[i] = grid_mem[i];
+                } else {
+                    grid_mem[i] = 0;
+                }
             }
         }
 

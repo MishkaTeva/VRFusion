@@ -1709,16 +1709,30 @@ static void KinectThread() {
             SafeEnableSkeleton(sensor, g_hKinectSkelEvent, flags);
         }
 
+        static float s_lastFloorPlane[4] = { 0.0f, 1.0f, 0.0f, 1.0f };
+        static bool  s_hasLastFloor = false;
+
         if (WaitForSingleObject(g_hKinectSkelEvent, 200) == WAIT_OBJECT_0) {
             NUI_SKELETON_FRAME frame{};
             if (SafeGetSkeletonFrame(sensor, 100, &frame)) {
                 SafeSmoothSkeleton(sensor, &frame);
 
-                bool hasFloorPlane = (std::abs(frame.vFloorClipPlane.w) > 0.1f && std::abs(frame.vFloorClipPlane.y) > 0.5f);
+                bool rawHasFloor = (std::abs(frame.vFloorClipPlane.w) > 0.1f && std::abs(frame.vFloorClipPlane.y) > 0.5f);
+                if (rawHasFloor) {
+                    s_lastFloorPlane[0] = frame.vFloorClipPlane.x;
+                    s_lastFloorPlane[1] = frame.vFloorClipPlane.y;
+                    s_lastFloorPlane[2] = frame.vFloorClipPlane.z;
+                    s_lastFloorPlane[3] = frame.vFloorClipPlane.w;
+                    s_hasLastFloor = true;
+                }
+                const float* fpActive = s_hasLastFloor ? s_lastFloorPlane : nullptr;
+                bool hasFloorPlane = (fpActive != nullptr);
+                float fpBcNorm = hasFloorPlane ? std::sqrt(fpActive[1]*fpActive[1] + fpActive[2]*fpActive[2]) : 1.0f;
+                if (fpBcNorm < 1e-4f) fpBcNorm = 1.0f;
                 float heightOffset = g_kinectHeightOffset.load();
 
                 if (g_baseStation) {
-                    float camY = (hasFloorPlane ? frame.vFloorClipPlane.w : 1.0f) + heightOffset;
+                    float camY = (hasFloorPlane ? fpActive[3] : 1.0f) + heightOffset;
                     float cz = (g_kinectCenterZ > 0.1f) ? g_kinectCenterZ : 2.0f;
                     float pitchRad = g_kinectPitch.load() * 0.01745329f;
                     vr::HmdQuaternion_t camQ = MakeQuatFromAxes(-1.0f, 0.0f, 0.0f, 0.0f, std::cos(pitchRad), -std::sin(pitchRad));
@@ -1726,12 +1740,16 @@ static void KinectThread() {
                 }
                 auto floorYOf = [&](const Vector4& pt) -> float {
                     if (hasFloorPlane) {
-                        return frame.vFloorClipPlane.x * pt.x +
-                               frame.vFloorClipPlane.y * pt.y +
-                               frame.vFloorClipPlane.z * pt.z +
-                               frame.vFloorClipPlane.w + heightOffset;
+                        return fpActive[0] * pt.x +
+                               fpActive[1] * pt.y +
+                               fpActive[2] * pt.z +
+                               fpActive[3] + heightOffset;
                     }
                     return pt.y + 1.0f + heightOffset;
+                };
+                auto zHorizOf = [&](const Vector4& pt) -> float {
+                    float zh = hasFloorPlane ? ((-fpActive[2] * pt.y + fpActive[1] * pt.z) / fpBcNorm) : pt.z;
+                    return zh - g_kinectCenterZ;
                 };
 
                 bool found = false;
@@ -1825,23 +1843,33 @@ static void KinectThread() {
 
                         float mx = g_kinectMirror ? -1.0f : 1.0f;
 
-                        // Helper: build full 3D orientation from Forward (-Z) and Up (+Y) vectors
+                        // Helper: build full 3D orientation with Forward (-Z) as primary axis and Up (+Y) as hint
                         auto quatFromFwdUp = [](float fx, float fy, float fz, float ux, float uy, float uz) -> vr::HmdQuaternion_t {
                             float flen = std::sqrt(fx*fx + fy*fy + fz*fz);
                             if (flen < 1e-4f) return { 1.0, 0.0, 0.0, 0.0 };
                             fx /= flen; fy /= flen; fz /= flen;
-                            // Right = Forward x Up
+                            // Z = -Forward (OpenVR +Z is backward, -Z is forward)
+                            float zx = -fx, zy = -fy, zz = -fz;
+                            // Right (+X) = Forward x UpHint
                             float rx = fy * uz - fz * uy;
                             float ry = fz * ux - fx * uz;
                             float rz = fx * uy - fy * ux;
                             float rlen = std::sqrt(rx*rx + ry*ry + rz*rz);
                             if (rlen < 1e-4f) {
-                                // Fallback if parallel to up
-                                rx = 1.0f; ry = 0.0f; rz = 0.0f;
-                            } else {
-                                rx /= rlen; ry /= rlen; rz /= rlen;
+                                // Fallback UpHint if pointing straight up/down along UpHint
+                                float ax = 0.0f, ay = 0.0f, az = 1.0f;
+                                rx = fy * az - fz * ay;
+                                ry = fz * ax - fx * az;
+                                rz = fx * ay - fy * ax;
+                                rlen = std::sqrt(rx*rx + ry*ry + rz*rz);
+                                if (rlen < 1e-4f) { rx = 1.0f; ry = 0.0f; rz = 0.0f; rlen = 1.0f; }
                             }
-                            return MakeQuatFromAxes(rx, ry, rz, ux, uy, uz);
+                            rx /= rlen; ry /= rlen; rz /= rlen;
+                            // Re-orthonormalize Up (+Y = Z x X) so Forward (-Z) stays exact!
+                            float oux = zy * rz - zz * ry;
+                            float ouy = zz * rx - zx * rz;
+                            float ouz = zx * ry - zy * rx;
+                            return MakeQuatFromAxes(rx, ry, rz, oux, ouy, ouz);
                         };
 
                         // 1. Waist (Pelvis) 3D orientation
@@ -1918,16 +1946,23 @@ static void KinectThread() {
                         float rkFz = (rknee.z - rankle.z) + pelvFz * 0.4f;
                         vr::HmdQuaternion_t rkneeQuat = quatFromFwdUp(rkFx, rkFy, rkFz, rkUx, rkUy, rkUz);
 
-                        float hx = head.x * mx, hy = floorYOf(head), hz = head.z - g_kinectCenterZ;
-                        float lhx = lhand.x * mx, lhy = floorYOf(lhand), lhz = lhand.z - g_kinectCenterZ;
-                        float rhx = rhand.x * mx, rhy = floorYOf(rhand), rhz = rhand.z - g_kinectCenterZ;
+                        float hx = head.x * mx, hy = floorYOf(head), hz = zHorizOf(head);
+                        float lhx = lhand.x * mx, lhy = floorYOf(lhand), lhz = zHorizOf(lhand);
+                        float rhx = rhand.x * mx, rhy = floorYOf(rhand), rhz = zHorizOf(rhand);
 
                         {
                             std::lock_guard<std::mutex> rlk(g_radarStateMutex);
-                            g_radarFloorPlane[0] = frame.vFloorClipPlane.x;
-                            g_radarFloorPlane[1] = frame.vFloorClipPlane.y;
-                            g_radarFloorPlane[2] = frame.vFloorClipPlane.z;
-                            g_radarFloorPlane[3] = frame.vFloorClipPlane.w;
+                            if (hasFloorPlane) {
+                                g_radarFloorPlane[0] = fpActive[0];
+                                g_radarFloorPlane[1] = fpActive[1];
+                                g_radarFloorPlane[2] = fpActive[2];
+                                g_radarFloorPlane[3] = fpActive[3];
+                            } else {
+                                g_radarFloorPlane[0] = 0.0f;
+                                g_radarFloorPlane[1] = 1.0f;
+                                g_radarFloorPlane[2] = 0.0f;
+                                g_radarFloorPlane[3] = 1.0f;
+                            }
                             g_radarHeadPos[0] = hx; g_radarHeadPos[1] = hy; g_radarHeadPos[2] = hz;
                             g_radarLHandPos[0] = lhx; g_radarLHandPos[1] = lhy; g_radarLHandPos[2] = lhz;
                             g_radarRHandPos[0] = rhx; g_radarRHandPos[1] = rhy; g_radarRHandPos[2] = rhz;
@@ -1937,14 +1972,14 @@ static void KinectThread() {
                         if (g_ctrlLeft)  g_ctrlLeft->UpdatePose(lhx, lhy, lhz, (float)lrot.w, (float)lrot.x, (float)lrot.y, (float)lrot.z);
                         if (g_ctrlRight) g_ctrlRight->UpdatePose(rhx, rhy, rhz, (float)rrot.w, (float)rrot.x, (float)rrot.y, (float)rrot.z);
 
-                        if (g_trackerWaist)     g_trackerWaist->UpdatePose(hip.x * mx, floorYOf(hip), hip.z - g_kinectCenterZ, waistQuat, true);
-                        if (g_trackerChest)     g_trackerChest->UpdatePose(chest.x * mx, floorYOf(chest), chest.z - g_kinectCenterZ, chestQuat, true);
-                        if (g_trackerLeftFoot)  g_trackerLeftFoot->UpdatePose(lfoot.x * mx, floorYOf(lfoot), lfoot.z - g_kinectCenterZ, lfootQuat, !g_kinectSeated);
-                        if (g_trackerRightFoot) g_trackerRightFoot->UpdatePose(rfoot.x * mx, floorYOf(rfoot), rfoot.z - g_kinectCenterZ, rfootQuat, !g_kinectSeated);
-                        if (g_trackerLeftKnee)  g_trackerLeftKnee->UpdatePose(lknee.x * mx, floorYOf(lknee), lknee.z - g_kinectCenterZ, lkneeQuat, !g_kinectSeated);
-                        if (g_trackerRightKnee) g_trackerRightKnee->UpdatePose(rknee.x * mx, floorYOf(rknee), rknee.z - g_kinectCenterZ, rkneeQuat, !g_kinectSeated);
-                        if (g_trackerLeftElbow)  g_trackerLeftElbow->UpdatePose(lelbow.x * mx, floorYOf(lelbow), lelbow.z - g_kinectCenterZ, lelbQuat, true);
-                        if (g_trackerRightElbow) g_trackerRightElbow->UpdatePose(relbow.x * mx, floorYOf(relbow), relbow.z - g_kinectCenterZ, relbQuat, true);
+                        if (g_trackerWaist)     g_trackerWaist->UpdatePose(hip.x * mx, floorYOf(hip), zHorizOf(hip), waistQuat, true);
+                        if (g_trackerChest)     g_trackerChest->UpdatePose(chest.x * mx, floorYOf(chest), zHorizOf(chest), chestQuat, true);
+                        if (g_trackerLeftFoot)  g_trackerLeftFoot->UpdatePose(lfoot.x * mx, floorYOf(lfoot), zHorizOf(lfoot), lfootQuat, !g_kinectSeated);
+                        if (g_trackerRightFoot) g_trackerRightFoot->UpdatePose(rfoot.x * mx, floorYOf(rfoot), zHorizOf(rfoot), rfootQuat, !g_kinectSeated);
+                        if (g_trackerLeftKnee)  g_trackerLeftKnee->UpdatePose(lknee.x * mx, floorYOf(lknee), zHorizOf(lknee), lkneeQuat, !g_kinectSeated);
+                        if (g_trackerRightKnee) g_trackerRightKnee->UpdatePose(rknee.x * mx, floorYOf(rknee), zHorizOf(rknee), rkneeQuat, !g_kinectSeated);
+                        if (g_trackerLeftElbow)  g_trackerLeftElbow->UpdatePose(lelbow.x * mx, floorYOf(lelbow), zHorizOf(lelbow), lelbQuat, true);
+                        if (g_trackerRightElbow) g_trackerRightElbow->UpdatePose(relbow.x * mx, floorYOf(relbow), zHorizOf(relbow), relbQuat, true);
 
                         found = true;
                         break;
@@ -2024,6 +2059,8 @@ static void KinectThread() {
                         float mx = g_kinectMirror ? -1.0f : 1.0f;
                         float centerZ = (g_kinectCenterZ > 0.1f) ? g_kinectCenterZ : 2.0f;
 
+                        float heightOff = g_kinectHeightOffset.load();
+
                         // Scan 320x240 at stride 2
                         for (int dy = 0; dy < 240; dy += 2) {
                             for (int dx = 0; dx < 320; dx += 2) {
@@ -2036,7 +2073,7 @@ static void KinectThread() {
                                 float x = (dx - 160.0f) * z / 285.63f;
                                 float y = (120.0f - dy) * z / 285.63f;
 
-                                float h = hasFloor ? (fp[0]*x + fp[1]*y + fp[2]*z + fp[3]) : (y + 1.0f);
+                                float h = (hasFloor ? (fp[0]*x + fp[1]*y + fp[2]*z + fp[3]) : (y + 1.0f)) + heightOff;
                                 float zHoriz = hasFloor ? ((-fp[2] * y + fp[1] * z) / bcNorm) : z;
                                 float vrX = x * mx;
                                 float vrZ = zHoriz - centerZ;
