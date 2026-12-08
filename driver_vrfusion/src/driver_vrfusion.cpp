@@ -1000,6 +1000,13 @@ static std::atomic<int>  g_xinputSlot{ -1 }; // -1 = Auto (0..3)
 static std::atomic<int>  g_activePadSlot{ -1 };
 static std::atomic<uint32_t> g_lastPadMask{ 0 };
 static std::atomic<int>   g_ctrlOrientMode{ 0 };     // 0=Shoulder-Forearm-Hand, 1=Hand-Wrist only
+static std::atomic<float> g_stickDeadzone{ 0.08f };
+static std::atomic<float> g_hapticStrength{ 0.85f };
+static std::atomic<float> g_kinectSmooth{ 0.35f };
+static std::atomic<uint64_t> g_hapticLeftEndMs{ 0 };
+static std::atomic<uint64_t> g_hapticRightEndMs{ 0 };
+static std::atomic<float> g_hapticLeftAmp{ 0.0f };
+static std::atomic<float> g_hapticRightAmp{ 0.0f };
 static std::atomic<bool> g_swapSticks{ false };
 static std::atomic<int>  g_leftStickSrc{ 1 };  // legacy
 static std::atomic<int>  g_rightStickSrc{ 2 }; // legacy
@@ -1065,15 +1072,25 @@ public:
             vrinput->CreateBooleanComponent(m_container, "/input/a/touch",          &m_btnATouch);
             vrinput->CreateBooleanComponent(m_container, "/input/b/click",          &m_btnB);
             vrinput->CreateBooleanComponent(m_container, "/input/b/touch",          &m_btnBTouch);
+            if (isLeft) {
+                vrinput->CreateBooleanComponent(m_container, "/input/x/click",      &m_btnX);
+                vrinput->CreateBooleanComponent(m_container, "/input/x/touch",      &m_btnXTouch);
+                vrinput->CreateBooleanComponent(m_container, "/input/y/click",      &m_btnY);
+                vrinput->CreateBooleanComponent(m_container, "/input/y/touch",      &m_btnYTouch);
+            }
             vrinput->CreateBooleanComponent(m_container, "/input/system/click",     &m_system);
             vrinput->CreateBooleanComponent(m_container, "/input/system/touch",     &m_systemTouch);
             vrinput->CreateBooleanComponent(m_container, "/input/thumbstick/click", &m_joyClick);
             vrinput->CreateBooleanComponent(m_container, "/input/thumbstick/touch", &m_joyTouch);
+            vrinput->CreateBooleanComponent(m_container, "/input/joystick/click",   &m_joyLegacyClick);
+            vrinput->CreateBooleanComponent(m_container, "/input/joystick/touch",   &m_joyLegacyTouch);
             vrinput->CreateScalarComponent (m_container, "/input/trigger/value",    &m_triggerAxis, VRScalarType_Absolute, VRScalarUnits_NormalizedOneSided);
             vrinput->CreateScalarComponent (m_container, "/input/grip/value",       &m_gripValue,   VRScalarType_Absolute, VRScalarUnits_NormalizedOneSided);
             vrinput->CreateScalarComponent (m_container, "/input/grip/force",       &m_gripForce,   VRScalarType_Absolute, VRScalarUnits_NormalizedOneSided);
             vrinput->CreateScalarComponent (m_container, "/input/thumbstick/x",     &m_joyX, VRScalarType_Absolute, VRScalarUnits_NormalizedTwoSided);
             vrinput->CreateScalarComponent (m_container, "/input/thumbstick/y",     &m_joyY, VRScalarType_Absolute, VRScalarUnits_NormalizedTwoSided);
+            vrinput->CreateScalarComponent (m_container, "/input/joystick/x",       &m_joyLegacyX, VRScalarType_Absolute, VRScalarUnits_NormalizedTwoSided);
+            vrinput->CreateScalarComponent (m_container, "/input/joystick/y",       &m_joyLegacyY, VRScalarType_Absolute, VRScalarUnits_NormalizedTwoSided);
             vrinput->CreateHapticComponent (m_container, "/output/haptic",       &m_haptic);
         }
 
@@ -1186,29 +1203,51 @@ public:
         int axY = g_stickAxisMap[axBase + 1].load();
         float sx = (axX >= 0 && axX < 6) ? physAxes[axX] * (float)g_stickAxisInv[axBase].load() : 0.0f;
         float sy = (axY >= 0 && axY < 6) ? physAxes[axY] * (float)g_stickAxisInv[axBase + 1].load() : 0.0f;
+        float dz = g_stickDeadzone.load();
+        if (dz > 0.001f) {
+            auto applyDz = [&](float v) -> float {
+                float av = fabsf(v);
+                if (av <= dz) return 0.0f;
+                float s = (av - dz) / (1.0f - dz);
+                return (v >= 0.0f) ? s : -s;
+            };
+            sx = applyDz(sx);
+            sy = applyDz(sy);
+        }
+        bool joyTouch = joyClick || fabsf(sx) > 0.12f || fabsf(sy) > 0.12f;
         double now = 0.0;
 
-        if (m_triggerAxis)  vrinput->UpdateScalarComponent(m_triggerAxis, trig, now);
-        if (m_trigger)      vrinput->UpdateBooleanComponent(m_trigger, trig > 0.5f, now);
-        if (m_triggerTouch) vrinput->UpdateBooleanComponent(m_triggerTouch, trig > 0.1f, now);
-        if (m_grip)         vrinput->UpdateBooleanComponent(m_grip, grip, now);
-        if (m_gripTouch)    vrinput->UpdateBooleanComponent(m_gripTouch, grip, now);
-        if (m_gripValue)    vrinput->UpdateScalarComponent(m_gripValue, grip ? 1.0f : 0.0f, now);
-        if (m_gripForce)    vrinput->UpdateScalarComponent(m_gripForce, grip ? 1.0f : 0.0f, now);
-        if (m_joyX)         vrinput->UpdateScalarComponent(m_joyX, sx, now);
-        if (m_joyY)         vrinput->UpdateScalarComponent(m_joyY, sy, now);
-        if (m_joyClick)     vrinput->UpdateBooleanComponent(m_joyClick, joyClick, now);
-        if (m_joyTouch)     vrinput->UpdateBooleanComponent(m_joyTouch, joyClick || fabsf(sx) > 0.12f || fabsf(sy) > 0.12f, now);
-        if (m_btnA)         vrinput->UpdateBooleanComponent(m_btnA, bA, now);
-        if (m_btnATouch)    vrinput->UpdateBooleanComponent(m_btnATouch, bA, now);
-        if (m_btnB)         vrinput->UpdateBooleanComponent(m_btnB, bB, now);
-        if (m_btnBTouch)    vrinput->UpdateBooleanComponent(m_btnBTouch, bB, now);
-        if (m_system)       vrinput->UpdateBooleanComponent(m_system, sys, now);
-        if (m_systemTouch)  vrinput->UpdateBooleanComponent(m_systemTouch, sys, now);
+        if (m_triggerAxis)    vrinput->UpdateScalarComponent(m_triggerAxis, trig, now);
+        if (m_trigger)        vrinput->UpdateBooleanComponent(m_trigger, trig > 0.5f, now);
+        if (m_triggerTouch)   vrinput->UpdateBooleanComponent(m_triggerTouch, trig > 0.1f, now);
+        if (m_grip)           vrinput->UpdateBooleanComponent(m_grip, grip, now);
+        if (m_gripTouch)      vrinput->UpdateBooleanComponent(m_gripTouch, grip, now);
+        if (m_gripValue)      vrinput->UpdateScalarComponent(m_gripValue, grip ? 1.0f : 0.0f, now);
+        if (m_gripForce)      vrinput->UpdateScalarComponent(m_gripForce, grip ? 1.0f : 0.0f, now);
+        if (m_joyX)           vrinput->UpdateScalarComponent(m_joyX, sx, now);
+        if (m_joyY)           vrinput->UpdateScalarComponent(m_joyY, sy, now);
+        if (m_joyClick)       vrinput->UpdateBooleanComponent(m_joyClick, joyClick, now);
+        if (m_joyTouch)       vrinput->UpdateBooleanComponent(m_joyTouch, joyTouch, now);
+        if (m_joyLegacyX)     vrinput->UpdateScalarComponent(m_joyLegacyX, sx, now);
+        if (m_joyLegacyY)     vrinput->UpdateScalarComponent(m_joyLegacyY, sy, now);
+        if (m_joyLegacyClick) vrinput->UpdateBooleanComponent(m_joyLegacyClick, joyClick, now);
+        if (m_joyLegacyTouch) vrinput->UpdateBooleanComponent(m_joyLegacyTouch, joyTouch, now);
+        if (m_btnA)           vrinput->UpdateBooleanComponent(m_btnA, bA, now);
+        if (m_btnATouch)      vrinput->UpdateBooleanComponent(m_btnATouch, bA, now);
+        if (m_btnB)           vrinput->UpdateBooleanComponent(m_btnB, bB, now);
+        if (m_btnBTouch)      vrinput->UpdateBooleanComponent(m_btnBTouch, bB, now);
+        if (m_btnX)           vrinput->UpdateBooleanComponent(m_btnX, bA, now);
+        if (m_btnXTouch)      vrinput->UpdateBooleanComponent(m_btnXTouch, bA, now);
+        if (m_btnY)           vrinput->UpdateBooleanComponent(m_btnY, bB, now);
+        if (m_btnYTouch)      vrinput->UpdateBooleanComponent(m_btnYTouch, bB, now);
+        if (m_system)         vrinput->UpdateBooleanComponent(m_system, sys, now);
+        if (m_systemTouch)    vrinput->UpdateBooleanComponent(m_systemTouch, sys, now);
     }
 
     bool IsActivated() const { return m_activated; }
     uint32_t GetDeviceId() const { return m_deviceId; }
+    PropertyContainerHandle_t GetContainer() const { return m_container; }
+    VRInputComponentHandle_t GetHapticHandle() const { return m_haptic; }
 
 private:
     ETrackedControllerRole m_role;
@@ -1220,8 +1259,9 @@ private:
     float m_qw = 1.0f, m_qx = 0.0f, m_qy = 0.0f, m_qz = 0.0f;
     VRInputComponentHandle_t m_trigger = 0, m_triggerTouch = 0, m_grip = 0, m_gripTouch = 0;
     VRInputComponentHandle_t m_btnA = 0, m_btnATouch = 0, m_btnB = 0, m_btnBTouch = 0, m_system = 0, m_systemTouch = 0;
-    VRInputComponentHandle_t m_joyClick = 0, m_joyTouch = 0;
-    VRInputComponentHandle_t m_triggerAxis = 0, m_gripValue = 0, m_gripForce = 0, m_joyX = 0, m_joyY = 0;
+    VRInputComponentHandle_t m_btnX = 0, m_btnXTouch = 0, m_btnY = 0, m_btnYTouch = 0;
+    VRInputComponentHandle_t m_joyClick = 0, m_joyTouch = 0, m_joyLegacyClick = 0, m_joyLegacyTouch = 0;
+    VRInputComponentHandle_t m_triggerAxis = 0, m_gripValue = 0, m_gripForce = 0, m_joyX = 0, m_joyY = 0, m_joyLegacyX = 0, m_joyLegacyY = 0;
     VRInputComponentHandle_t m_haptic = 0;
 };
 
@@ -1548,8 +1588,17 @@ static bool SafeGetSkeletonFrame(INuiSensor* s, DWORD ms, NUI_SKELETON_FRAME* pF
 
 static bool SafeSmoothSkeleton(INuiSensor* s, NUI_SKELETON_FRAME* pFrame) {
     if (!s || !pFrame) return false;
+    float sm = g_kinectSmooth.load();
+    if (sm < 0.0f) sm = 0.0f;
+    if (sm > 0.9f) sm = 0.9f;
+    NUI_TRANSFORM_SMOOTH_PARAMETERS sp{};
+    sp.fSmoothing = sm;
+    sp.fCorrection = 0.35f + (1.0f - sm) * 0.45f;
+    sp.fPrediction = 0.25f * (1.0f - sm * 0.5f);
+    sp.fJitterRadius = 0.02f + sm * 0.08f;
+    sp.fMaxDeviationRadius = 0.03f + sm * 0.07f;
     __try {
-        return SUCCEEDED(s->NuiTransformSmooth(pFrame, nullptr));
+        return SUCCEEDED(s->NuiTransformSmooth(pFrame, &sp));
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
     }
@@ -2427,6 +2476,27 @@ static void DriverCommandThread() {
                     int m = std::stoi(cmd.substr(14));
                     g_ctrlOrientMode.store(m == 1 ? 1 : 0);
                 } catch (...) {}
+            } else if (cmd.rfind("SET_DEADZONE ", 0) == 0) {
+                try {
+                    float v = std::stof(cmd.substr(13));
+                    if (v >= 0.0f && v <= 0.4f) g_stickDeadzone.store(v);
+                } catch (...) {}
+            } else if (cmd.rfind("SET_HAPTIC ", 0) == 0) {
+                try {
+                    float v = std::stof(cmd.substr(11));
+                    if (v >= 0.0f && v <= 1.0f) g_hapticStrength.store(v);
+                } catch (...) {}
+            } else if (cmd.find("TEST_HAPTIC") != std::string::npos) {
+                uint64_t endMs = GetTickCount64() + 300;
+                g_hapticLeftAmp.store(1.0f);
+                g_hapticRightAmp.store(1.0f);
+                g_hapticLeftEndMs.store(endMs);
+                g_hapticRightEndMs.store(endMs);
+            } else if (cmd.rfind("SET_SMOOTH ", 0) == 0) {
+                try {
+                    float v = std::stof(cmd.substr(11));
+                    if (v >= 0.0f && v <= 0.9f) g_kinectSmooth.store(v);
+                } catch (...) {}
             } else if (cmd.rfind("SET_XINPUT_IDX ", 0) == 0) {
                 try { g_xinputSlot.store(std::stoi(cmd.substr(15))); } catch (...) {}
             } else if (cmd.rfind("SWAP_STICKS ", 0) == 0) {
@@ -2565,9 +2635,22 @@ static void GamepadThread() {
             if (g_ctrlLeft  && g_ctrlLeft->IsActivated())  g_ctrlLeft->UpdateFromXInput(state, true);
             if (g_ctrlRight && g_ctrlRight->IsActivated()) g_ctrlRight->UpdateFromXInput(state, false);
 
-            if (++keepAliveCounter >= 500) {
+            uint64_t nowH = GetTickCount64();
+            float str = g_hapticStrength.load();
+            float lAmp = (nowH < g_hapticLeftEndMs.load()) ? g_hapticLeftAmp.load() * str : 0.0f;
+            float rAmp = (nowH < g_hapticRightEndMs.load()) ? g_hapticRightAmp.load() * str : 0.0f;
+            if (lAmp > 1.0f) lAmp = 1.0f;
+            if (rAmp > 1.0f) rAmp = 1.0f;
+            static WORD s_prevL = 0, s_prevR = 0;
+            WORD curL = (WORD)(lAmp * 65535.0f);
+            WORD curR = (WORD)(rAmp * 65535.0f);
+            if (curL != s_prevL || curR != s_prevR || ++keepAliveCounter >= 500) {
                 XINPUT_VIBRATION vib{};
+                vib.wLeftMotorSpeed = curL;
+                vib.wRightMotorSpeed = curR;
                 XInputSetState((DWORD)foundSlot, &vib);
+                s_prevL = curL;
+                s_prevR = curR;
                 keepAliveCounter = 0;
             }
         } else {
@@ -2641,9 +2724,26 @@ public:
     const char* const* GetInterfaceVersions() override { return k_InterfaceVersions; }
 
     void RunFrame() override {
-        // Drain events to keep SteamVR message pump responsive
+        // Drain events & dispatch VR haptic vibration to XInput gamepad
         VREvent_t vrEvent;
         while (VRServerDriverHost()->PollNextEvent(&vrEvent, sizeof(vrEvent))) {
+            if (vrEvent.eventType == VREvent_Input_HapticVibration) {
+                auto& hv = vrEvent.data.hapticVibration;
+                uint64_t durMs = (uint64_t)(hv.fDurationSeconds * 1000.0f);
+                if (durMs < 25) durMs = 25;
+                if (durMs > 1500) durMs = 1500;
+                uint64_t endMs = GetTickCount64() + durMs;
+                float amp = hv.fAmplitude;
+                if (amp < 0.0f) amp = 0.0f;
+                if (amp > 1.0f) amp = 1.0f;
+                if (g_ctrlLeft && (hv.componentHandle == g_ctrlLeft->GetHapticHandle() || hv.containerHandle == g_ctrlLeft->GetContainer())) {
+                    g_hapticLeftAmp.store(amp);
+                    g_hapticLeftEndMs.store(endMs);
+                } else if (g_ctrlRight && (hv.componentHandle == g_ctrlRight->GetHapticHandle() || hv.containerHandle == g_ctrlRight->GetContainer())) {
+                    g_hapticRightAmp.store(amp);
+                    g_hapticRightEndMs.store(endMs);
+                }
+            }
         }
 
         if (g_hmd && g_hmd->IsActivated())

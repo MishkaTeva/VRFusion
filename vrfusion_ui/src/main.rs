@@ -91,6 +91,9 @@ struct AppState {
     stick_axis_map: [i32; 4],
     stick_axis_inv: [i32; 4],
     pad_map: [i32; 16],
+    stick_deadzone: f32,
+    haptic_strength: f32,
+    kinect_smooth: f32,
 
     last_log: String,
 }
@@ -131,6 +134,9 @@ impl Default for AppState {
             ipd_mm: 63.0,
             neck_offset_cm: 9.0,
             ctrl_orient_mode: 0,
+            stick_deadzone: 0.08,
+            haptic_strength: 0.85,
+            kinect_smooth: 0.35,
             ipd_shift: 0,
             lens_scale: 1.0,
             offset_y: 0,
@@ -208,8 +214,8 @@ fn save_ui_cfg(root: &str, st: &AppState) {
     let ax_str: Vec<String> = st.stick_axis_map.iter().map(|v| v.to_string()).collect();
     let ainv_str: Vec<String> = st.stick_axis_inv.iter().map(|v| v.to_string()).collect();
     let json = format!(
-        "{{\n  \"ipd_mm\": {:.1},\n  \"neck_offset_cm\": {:.1},\n  \"ctrl_orient_mode\": {},\n  \"ipd_shift\": {},\n  \"lens_scale\": {:.2},\n  \"offset_y\": {},\n  \"divider_px\": {},\n  \"hud_scale\": {:.2},\n  \"flip_180\": {},\n  \"roll_inv\": {},\n  \"phone_audio_muted\": {},\n  \"mic_on\": {},\n  \"radar_mode\": {},\n  \"floor_mode\": {},\n  \"cam_vr\": {},\n  \"alert_dist\": {:.2},\n  \"xinput_slot\": {},\n  \"left_stick_src\": {},\n  \"right_stick_src\": {},\n  \"stick_axis_map\": [{}],\n  \"stick_axis_inv\": [{}],\n  \"pad_map\": [{}]\n}}\n",
-        st.ipd_mm, st.neck_offset_cm, st.ctrl_orient_mode, st.ipd_shift, st.lens_scale, st.offset_y, st.divider_px, st.hud_scale,
+        "{{\n  \"ipd_mm\": {:.1},\n  \"neck_offset_cm\": {:.1},\n  \"ctrl_orient_mode\": {},\n  \"stick_deadzone\": {:.2},\n  \"haptic_strength\": {:.2},\n  \"kinect_smooth\": {:.2},\n  \"ipd_shift\": {},\n  \"lens_scale\": {:.2},\n  \"offset_y\": {},\n  \"divider_px\": {},\n  \"hud_scale\": {:.2},\n  \"flip_180\": {},\n  \"roll_inv\": {},\n  \"phone_audio_muted\": {},\n  \"mic_on\": {},\n  \"radar_mode\": {},\n  \"floor_mode\": {},\n  \"cam_vr\": {},\n  \"alert_dist\": {:.2},\n  \"xinput_slot\": {},\n  \"left_stick_src\": {},\n  \"right_stick_src\": {},\n  \"stick_axis_map\": [{}],\n  \"stick_axis_inv\": [{}],\n  \"pad_map\": [{}]\n}}\n",
+        st.ipd_mm, st.neck_offset_cm, st.ctrl_orient_mode, st.stick_deadzone, st.haptic_strength, st.kinect_smooth, st.ipd_shift, st.lens_scale, st.offset_y, st.divider_px, st.hud_scale,
         st.flip_180, st.roll_inv, st.phone_audio_muted, st.mic_on,
         st.radar_mode, st.floor_mode, st.cam_vr, st.alert_dist,
         st.xinput_slot, st.left_stick_src, st.right_stick_src, ax_str.join(","), ainv_str.join(","), map_str.join(",")
@@ -244,6 +250,9 @@ fn load_ui_cfg(root: &str, st: &mut AppState) {
         if let Some(v) = json_num(&txt, "ipd_mm").and_then(|s| s.parse().ok()) { st.ipd_mm = v; }
         if let Some(v) = json_num(&txt, "neck_offset_cm").and_then(|s| s.parse().ok()) { st.neck_offset_cm = v; }
         if let Some(v) = json_num(&txt, "ctrl_orient_mode").and_then(|s| s.parse().ok()) { st.ctrl_orient_mode = v; }
+        if let Some(v) = json_num(&txt, "stick_deadzone").and_then(|s| s.parse().ok()) { st.stick_deadzone = v; }
+        if let Some(v) = json_num(&txt, "haptic_strength").and_then(|s| s.parse().ok()) { st.haptic_strength = v; }
+        if let Some(v) = json_num(&txt, "kinect_smooth").and_then(|s| s.parse().ok()) { st.kinect_smooth = v; }
         if let Some(v) = json_num(&txt, "ipd_shift").and_then(|s| s.parse().ok()) { st.ipd_shift = v; }
         if let Some(v) = json_num(&txt, "lens_scale").and_then(|s| s.parse().ok()) { st.lens_scale = v; }
         if let Some(v) = json_num(&txt, "offset_y").and_then(|s| s.parse().ok()) { st.offset_y = v; }
@@ -299,6 +308,9 @@ fn apply_saved_driver_cfg(st: &AppState) {
     send_udp(DRIVER_PORT, &format!("SET_IPD {:.4}", st.ipd_mm / 1000.0));
     send_udp(DRIVER_PORT, &format!("SET_NECK_OFFSET {:.3}", st.neck_offset_cm / 100.0));
     send_udp(DRIVER_PORT, &format!("SET_CTRL_MODE {}", st.ctrl_orient_mode));
+    send_udp(DRIVER_PORT, &format!("SET_DEADZONE {:.2}", st.stick_deadzone));
+    send_udp(DRIVER_PORT, &format!("SET_HAPTIC {:.2}", st.haptic_strength));
+    send_udp(DRIVER_PORT, &format!("SET_SMOOTH {:.2}", st.kinect_smooth));
     send_udp(DRIVER_PORT, &format!("SET_XINPUT_IDX {}", st.xinput_slot));
     for i in 0..4 {
         send_udp(DRIVER_PORT, &format!("MAP_AXIS {} {} {}", i, st.stick_axis_map[i], st.stick_axis_inv[i]));
@@ -1588,6 +1600,25 @@ impl eframe::App for VRFusionApp {
                             }
                             ui.add_space(4.0);
                             ui.horizontal(|ui| {
+                                ui.label("Мёртвая зона стиков:");
+                                let mut dz = st.stick_deadzone;
+                                if ui.add(egui::Slider::new(&mut dz, 0.0..=0.30).step_by(0.01).custom_formatter(|v, _| format!("{:.0}%", v * 100.0))).changed() {
+                                    { let mut g = self.state.lock().unwrap(); g.stick_deadzone = dz; save_ui_cfg(&self.root_dir, &g); }
+                                    send_udp(DRIVER_PORT, &format!("SET_DEADZONE {:.2}", dz));
+                                }
+                                ui.add_space(12.0);
+                                ui.label("Виброотдача (Haptics):");
+                                let mut hap = st.haptic_strength;
+                                if ui.add(egui::Slider::new(&mut hap, 0.0..=1.0).step_by(0.05).custom_formatter(|v, _| format!("{:.0}%", v * 100.0))).changed() {
+                                    { let mut g = self.state.lock().unwrap(); g.haptic_strength = hap; save_ui_cfg(&self.root_dir, &g); }
+                                    send_udp(DRIVER_PORT, &format!("SET_HAPTIC {:.2}", hap));
+                                }
+                                if ui.button("📳 Тест вибрации").clicked() {
+                                    send_udp(DRIVER_PORT, "TEST_HAPTIC");
+                                }
+                            });
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
                                 if ui.button("🔄 Поменять оси стиков (L <-> R)").clicked() {
                                     st.stick_axis_map.swap(0, 2);
                                     st.stick_axis_map.swap(1, 3);
@@ -1713,6 +1744,17 @@ impl eframe::App for VRFusionApp {
                                 if ui.button("+5 см").clicked() { send_udp(DRIVER_PORT, "KINECT_HEIGHT_UP"); }
                                 if ui.button("Сброс (0)").clicked() { send_udp(DRIVER_PORT, "KINECT_HEIGHT_ZERO"); }
                                 if ui.button("-5 см").clicked() { send_udp(DRIVER_PORT, "KINECT_HEIGHT_DOWN"); }
+                            });
+
+                            ui.add_space(8.0);
+                            ui.horizontal(|ui| {
+                                ui.label("Сглаживание скелета (Kinect):");
+                                let mut sm = st.kinect_smooth;
+                                if ui.add(egui::Slider::new(&mut sm, 0.0..=0.90).step_by(0.05).custom_formatter(|v, _| format!("{:.0}%", v * 100.0))).changed() {
+                                    { let mut g = self.state.lock().unwrap(); g.kinect_smooth = sm; save_ui_cfg(&self.root_dir, &g); }
+                                    send_udp(DRIVER_PORT, &format!("SET_SMOOTH {:.2}", sm));
+                                }
+                                ui.label(egui::RichText::new("(0% = макс. реакция, 70%+ = без дрожи)").size(11.0).color(egui::Color32::from_rgb(148, 163, 184)));
                             });
 
                             ui.add_space(8.0);

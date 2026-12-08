@@ -6,7 +6,8 @@ cl.exe /nologo /LD /O2 /EHsc /std:c++17 /IV:\driver_vrfusion\openvr /I"C:\Progra
 if %ERRORLEVEL% EQU 0 (
     echo [OK] Driver compiled successfully!
     copy /Y "V:\driver_vrfusion\bin\win64\driver_vrfusion.dll" "C:\Program Files (x86)\Steam\steamapps\common\SteamVR\drivers\vrfusion\bin\win64\driver_vrfusion.dll"
-    echo [OK] Copied driver_vrfusion.dll to SteamVR!
+    copy /Y "V:\driver_vrfusion\resources\input\*.json" "C:\Program Files (x86)\Steam\steamapps\common\SteamVR\drivers\vrfusion\resources\input\"
+    echo [OK] Copied driver_vrfusion.dll and input profiles to SteamVR!
 ) else (
     echo [ERROR] Driver compilation failed!
 )

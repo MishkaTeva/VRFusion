@@ -34,6 +34,22 @@
       "binding_image_point": [ 18, 37 ],
       "order": 5
     },
+    "/input/x": {
+      "type": "button",
+      "side": "left",
+      "click": true,
+      "touch": true,
+      "binding_image_point": [ 26, 42 ],
+      "order": 8
+    },
+    "/input/y": {
+      "type": "button",
+      "side": "left",
+      "click": true,
+      "touch": true,
+      "binding_image_point": [ 18, 37 ],
+      "order": 9
+    },
     "/input/trigger": {
       "type": "trigger",
       "click": true,
@@ -59,6 +75,25 @@
       "touch": true,
       "binding_image_point": [ 31, 26 ],
       "order": 4
+    },
+    "/input/joystick": {
+      "type": "joystick",
+      "click": true,
+      "touch": true,
+      "binding_image_point": [ 31, 26 ],
+      "order": 10
+    },
+    "/output/haptic": {
+      "type": "vibration",
+      "binding_image_point": [ 25, 25 ]
+    },
+    "/pose/raw": {
+      "type": "pose",
+      "binding_image_point": [ 25, 25 ]
+    },
+    "/pose/base": {
+      "type": "pose",
+      "binding_image_point": [ 25, 25 ]
     }
   }
 }
