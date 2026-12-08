@@ -79,8 +79,38 @@ if ($usbDev) {
     Start-Sleep -Milliseconds 400
 
     $wifiDev = @(& $adb devices | Where-Object { $_ -match [regex]::Escape("${phoneWifiIp}:5555") -and $_ -match "\bdevice\b" })
+
+    # If port 5555 failed (e.g. after phone reboot), discover dynamic Wireless Debugging port via mDNS
+    if ($wifiDev.Count -eq 0) {
+        $mdnsOut = @(& $adb mdns services 2>$null)
+        $mdnsMatch = $mdnsOut | Where-Object { $_ -match '_adb-tls-connect\._tcp' -and $_ -notmatch '192\.168\.31\.124' } | Select-Object -First 1
+        if ($mdnsMatch -and $mdnsMatch -match '([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+):([0-9]+)') {
+            $phoneWifiIp = $matches[1]
+            $tlsEndpoint = "$($matches[1]):$($matches[2])"
+            Write-Host "[i] Nayden Wireless Debugging po mDNS ($tlsEndpoint), vklyuchaem tcpip 5555..." -ForegroundColor Cyan
+            & $adb connect $tlsEndpoint 2>$null | Out-Null
+            Start-Sleep -Milliseconds 500
+            $tlsDev = @(& $adb devices | Where-Object { $_ -match [regex]::Escape($tlsEndpoint) -and $_ -match "\bdevice\b" })
+            if ($tlsDev.Count -gt 0) {
+                & $adb -s $tlsEndpoint tcpip 5555 2>$null | Out-Null
+                Start-Sleep -Milliseconds 1500
+                & $adb disconnect $tlsEndpoint 2>$null | Out-Null
+                & $adb connect "${phoneWifiIp}:5555" 2>$null | Out-Null
+                Start-Sleep -Milliseconds 400
+                $wifiDev = @(& $adb devices | Where-Object { $_ -match [regex]::Escape("${phoneWifiIp}:5555") -and $_ -match "\bdevice\b" })
+                if ($wifiDev.Count -eq 0) {
+                    # Fallback: reconnect directly to TLS endpoint if 5555 did not come up
+                    & $adb connect $tlsEndpoint 2>$null | Out-Null
+                    Start-Sleep -Milliseconds 300
+                    $wifiDev = @(& $adb devices | Where-Object { $_ -match [regex]::Escape($tlsEndpoint) -and $_ -match "\bdevice\b" })
+                    if ($wifiDev.Count -gt 0) { $serial = $tlsEndpoint }
+                }
+            }
+        }
+    }
+
     if ($wifiDev.Count -gt 0) {
-        $serial = "${phoneWifiIp}:5555"
+        if (-not $serial) { $serial = "${phoneWifiIp}:5555" }
         Write-Host "[+] Wireless ADB uspeshno podklyuchen: $serial" -ForegroundColor Green
 
         # Forward command port 9552
