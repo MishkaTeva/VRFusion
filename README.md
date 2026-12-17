@@ -35,7 +35,7 @@
 ## 📥 Загрузка (Quick Download)
 
 Готовый клиент для Android доступен в разделе релизов:
-* **[Скачать VRFusion.apk (v2.0.0)](https://github.com/MishkaTeva/VRFusion/releases/latest)**
+* **[Скачать VRFusion.apk (v2.1.0)](https://github.com/MishkaTeva/VRFusion/releases/latest)**
 
 ---
 
