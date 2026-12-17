@@ -56,6 +56,7 @@ public class VRFusionService extends Service implements SensorEventListener {
     private Handler sensorHandler;
 
     private Sensor rotVectorSensor;
+    private Sensor gyroSensor;
     private DatagramSocket imuSocket;
     private DatagramSocket audioSocket;
     private DatagramSocket cmdSocket;
@@ -75,6 +76,8 @@ public class VRFusionService extends Service implements SensorEventListener {
     private Thread audioThread;
 
     private final float[] curQuat = new float[]{1.0f, 0.0f, 0.0f, 0.0f};
+    private final float[] curGyro = new float[]{0.0f, 0.0f, 0.0f};
+    private final float[] curRotMat = new float[]{1,0,0, 0,1,0, 0,0,1};
     private float yawOffset = 0.0f;
     private volatile boolean hasInitialYaw = false;
     private volatile boolean needRecenter = true;
@@ -94,11 +97,14 @@ public class VRFusionService extends Service implements SensorEventListener {
     public static volatile int batteryPercent = 100;
     public static volatile boolean invertRoll = false;
     public static volatile boolean flipYaw180 = false; // Default false: looking straight ahead at 0 deg Yaw
+    public static volatile boolean langEn = !java.util.Locale.getDefault().getLanguage().toLowerCase().startsWith("ru");
     public static volatile VRFusionService activeService = null;
     private static volatile boolean staticNeedRecenter = true;
+    private static volatile int recenterFlagPackets = 0;
 
     public static void requestRecenter() {
         staticNeedRecenter = true;
+        recenterFlagPackets = 10;
     }
 
     public static void sendUdpToDriver(final String driverCmd) {
@@ -175,6 +181,7 @@ public class VRFusionService extends Service implements SensorEventListener {
             SharedPreferences prefs = getSharedPreferences("vr_settings", Context.MODE_PRIVATE);
             invertRoll = prefs.getBoolean("invert_roll", false);
             flipYaw180 = prefs.getBoolean("flip_yaw_180", false);
+            langEn = prefs.getBoolean("lang_en", !java.util.Locale.getDefault().getLanguage().toLowerCase().startsWith("ru"));
         } catch (Throwable ignored) {}
 
         PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
@@ -196,6 +203,7 @@ public class VRFusionService extends Service implements SensorEventListener {
         if (rotVectorSensor == null) {
             rotVectorSensor = sensorManager.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR);
         }
+        gyroSensor = sensorManager.getDefaultSensor(Sensor.TYPE_GYROSCOPE);
 
         sensorThread = new HandlerThread("VRFusionSensorThread");
         sensorThread.start();
@@ -318,6 +326,9 @@ public class VRFusionService extends Service implements SensorEventListener {
 
             int delay = isScreenOff ? SensorManager.SENSOR_DELAY_GAME : SensorManager.SENSOR_DELAY_FASTEST;
             sensorManager.registerListener(this, rotVectorSensor, delay, sensorHandler);
+            if (gyroSensor != null) {
+                sensorManager.registerListener(this, gyroSensor, SensorManager.SENSOR_DELAY_FASTEST, sensorHandler);
+            }
 
             isRunning = true;
             isServiceActive = true;
@@ -366,6 +377,7 @@ public class VRFusionService extends Service implements SensorEventListener {
 
     private void recenterOrientation() {
         needRecenter = true;
+        recenterFlagPackets = 10;
         Log.i(TAG, "Recenter requested");
     }
 
@@ -479,6 +491,12 @@ public class VRFusionService extends Service implements SensorEventListener {
             MainActivity.toggleRemoteHud();
         } else if ("RESET".equalsIgnoreCase(cmd)) {
             MainActivity.resetToDefaults();
+        } else if ("LANG EN".equalsIgnoreCase(cmd)) {
+            langEn = true;
+            saveSettings();
+        } else if ("LANG RU".equalsIgnoreCase(cmd)) {
+            langEn = false;
+            saveSettings();
         }
     }
 
@@ -487,6 +505,7 @@ public class VRFusionService extends Service implements SensorEventListener {
             SharedPreferences prefs = getSharedPreferences("vr_settings", Context.MODE_PRIVATE);
             prefs.edit().putBoolean("invert_roll", invertRoll)
                         .putBoolean("flip_yaw_180", flipYaw180)
+                        .putBoolean("lang_en", langEn)
                         .apply();
         } catch (Throwable ignored) {}
     }
@@ -536,6 +555,29 @@ public class VRFusionService extends Service implements SensorEventListener {
     @Override
     public void onSensorChanged(SensorEvent event) {
         if (!isRunning) return;
+
+        if (event.sensor.getType() == Sensor.TYPE_GYROSCOPE) {
+            float wx = event.values[0];
+            float wy = event.values[1];
+            float wz = event.values[2];
+            float hx, hy, hz;
+            if (isLandscapeFlipped) {
+                hx =  wy;
+                hy = -wx;
+                hz =  wz;
+            } else {
+                hx = -wy;
+                hy =  wx;
+                hz =  wz;
+            }
+            synchronized (curQuat) {
+                curGyro[0] = curRotMat[0] * hx + curRotMat[1] * hy + curRotMat[2] * hz;
+                curGyro[1] = curRotMat[3] * hx + curRotMat[4] * hy + curRotMat[5] * hz;
+                curGyro[2] = curRotMat[6] * hx + curRotMat[7] * hy + curRotMat[8] * hz;
+                if (invertRoll) curGyro[2] = -curGyro[2];
+            }
+            return;
+        }
 
         if (event.sensor.getType() == Sensor.TYPE_GAME_ROTATION_VECTOR ||
             event.sensor.getType() == Sensor.TYPE_ROTATION_VECTOR) {
@@ -637,6 +679,9 @@ public class VRFusionService extends Service implements SensorEventListener {
                 curQuat[1] = qx;
                 curQuat[2] = qy;
                 curQuat[3] = invertRoll ? -qz : qz;
+                curRotMat[0] = c00; curRotMat[1] = c01; curRotMat[2] = c02;
+                curRotMat[3] = c10; curRotMat[4] = c11; curRotMat[5] = c12;
+                curRotMat[6] = c20; curRotMat[7] = c21; curRotMat[8] = c22;
             }
 
             // Physical Euler angles for UI
@@ -652,9 +697,10 @@ public class VRFusionService extends Service implements SensorEventListener {
     private void sendImuPacket() {
         if (imuSocket == null || pcAddress == null) return;
 
-        float qw, qx, qy, qz;
+        float qw, qx, qy, qz, gx, gy, gz;
         synchronized (curQuat) {
             qw = curQuat[0]; qx = curQuat[1]; qy = curQuat[2]; qz = curQuat[3];
+            gx = curGyro[0]; gy = curGyro[1]; gz = curGyro[2];
         }
 
         // BinaryIMUPacket (64 bytes)
@@ -663,7 +709,12 @@ public class VRFusionService extends Service implements SensorEventListener {
 
         bb.put((byte) 'K'); bb.put((byte) 'V'); bb.put((byte) 'R'); bb.put((byte) 'I');
         bb.putShort((short) 1);
-        bb.putShort((short) 0);
+        short flags = 0;
+        if (recenterFlagPackets > 0) {
+            flags = 1;
+            recenterFlagPackets--;
+        }
+        bb.putShort(flags);
         bb.putLong(System.nanoTime() / 1000L);
 
         bb.putFloat(qw);
@@ -671,7 +722,7 @@ public class VRFusionService extends Service implements SensorEventListener {
         bb.putFloat(qy);
         bb.putFloat(qz);
 
-        bb.putFloat(0f); bb.putFloat(0f); bb.putFloat(0f); // Gyro
+        bb.putFloat(gx); bb.putFloat(gy); bb.putFloat(gz); // Gyro (rad/s in OpenVR world)
         bb.putFloat(0f); bb.putFloat(0f); bb.putFloat(0f); // Accel
         bb.putFloat(30.0f); // Temp
 

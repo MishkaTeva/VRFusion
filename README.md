@@ -15,6 +15,23 @@
 
 ---
 
+## 🇬🇧 English Quick Start & Features
+
+- **Hardware:** Any modern Android phone (AMOLED 90/120Hz, MediaCodec H.264/HEVC), NVIDIA GPU (NVENC), optional Xbox 360 Kinect for Full Body Tracking (8 trackers) + XInput gamepad for VR controllers.
+- **Language:** Auto-detects Windows/Android OS locale (`EN` / `RU`) with instant **`🌐 EN | RU`** toggle in the Control Center header.
+- **Key Features:**
+  - **Direct SteamVR Virtual Display** (`1920x1080` stereo @ up to 120 FPS via Named Pipe -> NVENC `H.264`/`HEVC` -> phone `MediaCodec` over USB or Wi-Fi).
+  - **6DoF / Sensor Fusion:** Phone `GAME_ROTATION_VECTOR` + real `TYPE_GYROSCOPE` prediction, Neck-Pivot rotation model, automatic Yaw-drift compensation, and 180° back-facing Kinect auto-flip.
+  - **30→120 Hz Interpolation & Haptics:** Smooth pose interpolation for controllers & FBT trackers + real SteamVR haptic vibration forwarded to XInput gamepad.
+  - **Rust VR Safety Overlay:** Real-time 3D depth room radar & holographic floor grid inside SteamVR.
+- **1-Click Launch:**
+  1. Install [`VRFusion.apk`](https://github.com/MishkaTeva/VRFusion/releases/latest) on your Android phone (enable USB or Wireless Debugging).
+  2. Copy `driver_vrfusion` to `<SteamVR>\drivers\vrfusion` (or run `build_driver.bat`).
+  3. Launch `vrfusion_ui/target/release/vrfusion_ui.exe` and click **`▶ Start VR`**.
+  4. Press **Volume +/-** on the phone to recenter your view.
+
+---
+
 ## 📥 Загрузка (Quick Download)
 
 Готовый клиент для Android доступен в разделе релизов:

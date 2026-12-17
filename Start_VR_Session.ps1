@@ -273,9 +273,15 @@ try {
         $psi.RedirectStandardError = $true
         $psi.CreateNoWindow = $true
 
-        $proc = [System.Diagnostics.Process]::Start($psi)
+        $errQueue = [System.Collections.Concurrent.ConcurrentQueue[string]]::new()
+        $proc = New-Object System.Diagnostics.Process
+        $proc.StartInfo = $psi
+        $errSub = Register-ObjectEvent -InputObject $proc -EventName ErrorDataReceived -Action {
+            if ($EventArgs.Data) { $Event.MessageData.Enqueue($EventArgs.Data) }
+        } -MessageData $errQueue
+        [void]$proc.Start()
+        $proc.BeginErrorReadLine()
         $reader = $proc.StandardOutput
-        $errReader = $proc.StandardError
 
         $curFrame = "0"
         $curFps = "0"
@@ -294,15 +300,18 @@ try {
             }
         }
         $proc.WaitForExit()
+        Unregister-Event -SourceIdentifier $errSub.Name -ErrorAction SilentlyContinue
+        Remove-Job -Job $errSub -Force -ErrorAction SilentlyContinue
         [Console]::WriteLine("")
 
         if ($proc.ExitCode -ne 0) {
-            $errContent = $errReader.ReadToEnd()
-            if ($errContent) {
-                $errLines = $errContent -split "`r?`n" | Where-Object { $_ -match "(error|failed|refused|cannot|unable)" }
-                if ($errLines) {
-                    Write-Host "[FFmpeg Error] $($errLines[-1])" -ForegroundColor Red
-                }
+            $errLines = @()
+            $msg = $null
+            while ($errQueue.TryDequeue([ref]$msg)) {
+                if ($msg -match "(error|failed|refused|cannot|unable)") { $errLines += $msg }
+            }
+            if ($errLines.Count -gt 0) {
+                Write-Host "[FFmpeg Error] $($errLines[-1])" -ForegroundColor Red
             }
         }
 

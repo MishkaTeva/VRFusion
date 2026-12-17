@@ -38,6 +38,7 @@ import java.nio.ByteBuffer;
 public class MainActivity extends Activity implements SurfaceHolder.Callback, Runnable, View.OnClickListener {
     private static final String TAG = "VRFusionActivity";
     private static final int VIDEO_PORT = 6004;
+    private static String tr(String ru, String en) { return VRFusionService.langEn ? en : ru; }
 
     private SurfaceView surfaceView;
     private Surface renderSurface;
@@ -211,7 +212,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         root.addView(stereoContainer, stereoParams);
 
         // Left Eye (50% width)
-        leftEyeOverlay = createEyeView("ЛЕВЫЙ ГЛАЗ (L)");
+        leftEyeOverlay = createEyeView(tr("ЛЕВЫЙ ГЛАЗ (L)", "LEFT EYE (L)"));
         LinearLayout.LayoutParams leftParams = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1.0f);
         stereoContainer.addView(leftEyeOverlay, leftParams);
 
@@ -222,7 +223,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         stereoContainer.addView(centerDivider, divParams);
 
         // Right Eye (50% width)
-        rightEyeOverlay = createEyeView("ПРАВЫЙ ГЛАЗ (R)");
+        rightEyeOverlay = createEyeView(tr("ПРАВЫЙ ГЛАЗ (R)", "RIGHT EYE (R)"));
         LinearLayout.LayoutParams rightParams = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1.0f);
         stereoContainer.addView(rightEyeOverlay, rightParams);
 
@@ -291,7 +292,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         infoParams.topMargin = 30;
         eye.addView(infoBox, infoParams);
 
-        if ("ЛЕВЫЙ ГЛАЗ (L)".equals(eyeName)) {
+        if (tr("ЛЕВЫЙ ГЛАЗ (L)", "LEFT EYE (L)").equals(eyeName)) {
             leftCrosshair = crosshair;
             leftEyeHud = hud;
             leftEyeStatus = status;
@@ -411,7 +412,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     public void cycleCamMode() {
         camMode = (camMode + 1) % 5;
         updateCamButtonState();
-        showCenteredNotice("КАМЕРА: " + getCamModeFullName(camMode));
+        showCenteredNotice(tr("КАМЕРА: ", "CAM: ") + getCamModeFullName(camMode));
         VRFusionService.sendUdpToDriver("SET_CAM_MODE " + camMode);
     }
 
@@ -423,19 +424,19 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
 
     public static String getCamModeShortName(int mode) {
         switch (mode) {
-            case 1: return "RGB ЦВЕТ";
+            case 1: return tr("RGB ЦВЕТ", "RGB COLOR");
             case 2: return "3D ГЛУБ";
             case 3: return "IR ИК";
-            case 4: return "PIP ОКНО";
+            case 4: return tr("PIP ОКНО", "PIP WIN");
             default: return "КАМЕРА";
         }
     }
 
     public static String getCamModeFullName(int mode) {
         switch (mode) {
-            case 1: return "RGB ЦВЕТ (PASSTHROUGH)";
-            case 2: return "3D ГЛУБИНА (DEPTH MAP)";
-            case 3: return "IR НОЧНОЕ ВИДЕНИЕ";
+            case 1: return tr("RGB ЦВЕТ (PASSTHROUGH)", "RGB COLOR (PASSTHROUGH)");
+            case 2: return tr("3D ГЛУБИНА (DEPTH MAP)", "3D DEPTH MAP");
+            case 3: return tr("IR НОЧНОЕ ВИДЕНИЕ", "IR NIGHT VISION");
             case 4: return "PIP (КАРТИНКА В УГЛУ)";
             default: return "ВЫКЛЮЧЕНА (STEAMVR)";
         }
@@ -454,7 +455,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             intent.setAction(VRFusionService.ACTION_STOP);
             startService(intent);
             stopVideoReceiver();
-            startBtn.setText("СТАРТ");
+            startBtn.setText(tr("СТАРТ", "START"));
         } else {
             intent.setAction(VRFusionService.ACTION_START);
             intent.putExtra(VRFusionService.EXTRA_IP, ipInput.getText().toString().trim());
@@ -464,7 +465,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
                 startService(intent);
             }
             startVideoReceiver();
-            startBtn.setText("СТОП");
+            startBtn.setText(tr("СТОП", "STOP"));
         }
     }
 
@@ -550,7 +551,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         }
 
         if (startBtn != null) {
-            startBtn.setText(VRFusionService.isServiceActive ? "СТОП" : "СТАРТ");
+            startBtn.setText(VRFusionService.isServiceActive ? tr("СТОП", "STOP") : tr("СТАРТ", "START"));
         }
     }
 
@@ -928,7 +929,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         uiLabel.setTextColor(Color.WHITE);
         uiLabel.setTextSize(11);
         uiLabel.setTypeface(Typeface.MONOSPACE);
-        uiLabel.setText("МАСШТАБ ИНТЕРФЕЙСА: " + Math.round(uiScale * 100) + "%");
+        uiLabel.setText(tr("МАСШТАБ ИНТЕРФЕЙСА: ", "HUD SCALE: ") + Math.round(uiScale * 100) + "%");
         layout.addView(uiLabel);
 
         LinearLayout uiRow = new LinearLayout(this);
@@ -973,7 +974,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         ipdRow.setPadding(0, 4, 0, 10);
 
         Button btnIpdMinus = createStyledButton("– 0.5 мм (–6px)", Color.parseColor("#37474F"));
-        Button btnIpdPlus = createStyledButton("+ 0.5 мм (+6px)", Color.parseColor("#37474F"));
+        Button btnIpdPlus = createStyledButton(tr("+ 0.5 мм (+6px)", "+ 0.5 mm (+6px)"), Color.parseColor("#37474F"));
         ipdRow.addView(btnIpdMinus);
         ipdRow.addView(btnIpdPlus);
         layout.addView(ipdRow);
@@ -983,7 +984,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         divLabel.setTextColor(Color.WHITE);
         divLabel.setTextSize(11);
         divLabel.setTypeface(Typeface.MONOSPACE);
-        divLabel.setText("РАЗДЕЛИТЕЛЬ ЭКРАНА: " + dividerWidth + " px" + (dividerWidth == 0 ? " (ВЫКЛ)" : ""));
+        divLabel.setText("РАЗДЕЛИТЕЛЬ ЭКРАНА: " + dividerWidth + " px" + (dividerWidth == 0 ? tr(" (ВЫКЛ)", " (OFF)") : ""));
         layout.addView(divLabel);
 
         LinearLayout divRow = new LinearLayout(this);
@@ -997,7 +998,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         layout.addView(divRow);
 
         // 6. Kinect Camera Mode
-        Button btnCamMode = createStyledButton("КАМЕРА KINECT: " + getCamModeShortName(camMode), Color.parseColor("#00838F"));
+        Button btnCamMode = createStyledButton(tr("КАМЕРА KINECT: ", "KINECT CAM: ") + getCamModeShortName(camMode), Color.parseColor("#00838F"));
         LinearLayout.LayoutParams camLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         camLp.topMargin = 4;
         camLp.bottomMargin = 8;
@@ -1014,7 +1015,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         layout.addView(btnRoll);
 
         // 8. Auto-Recenter on Video Start Toggle
-        Button btnAutoRecenter = createStyledButton("АВТО-ЦЕНТР ПОТОКА: " + (autoRecenterOnVideo ? "ВКЛ (1.5 сек)" : "ВЫКЛ"),
+        Button btnAutoRecenter = createStyledButton("АВТО-ЦЕНТР ПОТОКА: " + (autoRecenterOnVideo ? tr("ВКЛ (1.5 сек)", "ON (1.5s)") : tr("ВЫКЛ", "OFF")),
                 autoRecenterOnVideo ? Color.parseColor("#0288D1") : Color.parseColor("#546E7A"));
         LinearLayout.LayoutParams autoLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         autoLp.bottomMargin = 14;
@@ -1026,9 +1027,9 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         actRow.setOrientation(LinearLayout.HORIZONTAL);
         actRow.setGravity(Gravity.CENTER);
 
-        Button btnRecenterNow = createStyledButton("ЦЕНТР", Color.parseColor("#00B0FF"));
-        Button btnReset = createStyledButton("СБРОС", Color.parseColor("#D32F2F"));
-        Button btnClose = createStyledButton("ЗАКРЫТЬ", Color.parseColor("#455A64"));
+        Button btnRecenterNow = createStyledButton(tr("ЦЕНТР", "CENTER"), Color.parseColor("#00B0FF"));
+        Button btnReset = createStyledButton(tr("СБРОС", "RESET"), Color.parseColor("#D32F2F"));
+        Button btnClose = createStyledButton(tr("ЗАКРЫТЬ", "CLOSE"), Color.parseColor("#455A64"));
 
         actRow.addView(btnRecenterNow);
         actRow.addView(btnReset);
@@ -1157,13 +1158,13 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
                 act.saveDisplaySettings();
             } else if (v == btnUiMinus) {
                 act.uiScale = Math.max(0.60f, Math.round((act.uiScale - 0.10f) * 100.0f) / 100.0f);
-                uiLabel.setText("МАСШТАБ ИНТЕРФЕЙСА: " + Math.round(act.uiScale * 100) + "%");
+                uiLabel.setText(tr("МАСШТАБ ИНТЕРФЕЙСА: ", "HUD SCALE: ") + Math.round(act.uiScale * 100) + "%");
                 act.updateDialogSize(dialog, scroll);
                 act.applyDisplaySettings();
                 act.saveDisplaySettings();
             } else if (v == btnUiPlus) {
                 act.uiScale = Math.min(1.60f, Math.round((act.uiScale + 0.10f) * 100.0f) / 100.0f);
-                uiLabel.setText("МАСШТАБ ИНТЕРФЕЙСА: " + Math.round(act.uiScale * 100) + "%");
+                uiLabel.setText(tr("МАСШТАБ ИНТЕРФЕЙСА: ", "HUD SCALE: ") + Math.round(act.uiScale * 100) + "%");
                 act.updateDialogSize(dialog, scroll);
                 act.applyDisplaySettings();
                 act.saveDisplaySettings();
@@ -1193,17 +1194,17 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
                 VRFusionService.sendUdpToDriver("SET_IPD_SHIFT " + act.eyeSepX);
             } else if (v == btnDivMinus) {
                 act.dividerWidth = Math.max(0, act.dividerWidth - 2);
-                divLabel.setText("РАЗДЕЛИТЕЛЬ ЭКРАНА: " + act.dividerWidth + " px" + (act.dividerWidth == 0 ? " (ВЫКЛ)" : ""));
+                divLabel.setText("РАЗДЕЛИТЕЛЬ ЭКРАНА: " + act.dividerWidth + " px" + (act.dividerWidth == 0 ? tr(" (ВЫКЛ)", " (OFF)") : ""));
                 act.applyDisplaySettings();
                 act.saveDisplaySettings();
             } else if (v == btnDivPlus) {
                 act.dividerWidth = Math.min(100, act.dividerWidth + 2);
-                divLabel.setText("РАЗДЕЛИТЕЛЬ ЭКРАНА: " + act.dividerWidth + " px" + (act.dividerWidth == 0 ? " (ВЫКЛ)" : ""));
+                divLabel.setText("РАЗДЕЛИТЕЛЬ ЭКРАНА: " + act.dividerWidth + " px" + (act.dividerWidth == 0 ? tr(" (ВЫКЛ)", " (OFF)") : ""));
                 act.applyDisplaySettings();
                 act.saveDisplaySettings();
             } else if (v == btnCamMode) {
                 act.cycleCamMode();
-                btnCamMode.setText("КАМЕРА KINECT: " + getCamModeShortName(camMode));
+                btnCamMode.setText(tr("КАМЕРА KINECT: ", "KINECT CAM: ") + getCamModeShortName(camMode));
             } else if (v == btnRoll) {
                 VRFusionService.invertRoll = !VRFusionService.invertRoll;
                 btnRoll.setText("НАКЛОН (ROLL): " + (VRFusionService.invertRoll ? "РЕЖИМ 1 (СТАНДАРТ)" : "РЕЖИМ 2 (ИНВЕРСИЯ)"));
@@ -1214,7 +1215,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
                 act.saveDisplaySettings();
             } else if (v == btnAutoRecenter) {
                 act.autoRecenterOnVideo = !act.autoRecenterOnVideo;
-                btnAutoRecenter.setText("АВТО-ЦЕНТР ПОТОКА: " + (act.autoRecenterOnVideo ? "ВКЛ (1.5 сек)" : "ВЫКЛ"));
+                btnAutoRecenter.setText("АВТО-ЦЕНТР ПОТОКА: " + (act.autoRecenterOnVideo ? tr("ВКЛ (1.5 сек)", "ON (1.5s)") : tr("ВЫКЛ", "OFF")));
                 GradientDrawable gd = new GradientDrawable();
                 gd.setColor(act.autoRecenterOnVideo ? Color.parseColor("#0288D1") : Color.parseColor("#546E7A"));
                 gd.setCornerRadius(14);
@@ -1237,7 +1238,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
                 yLabel.setText("СМЕЩЕНИЕ Y (ВЫСОТА): 0 px");
                 ipdLabel.setText("МЕЖГЛАЗНОЕ IPD: 63.0 мм (+0 px)");
                 divLabel.setText("РАЗДЕЛИТЕЛЬ ЭКРАНА: 0 px (ВЫКЛ)");
-                btnCamMode.setText("КАМЕРА KINECT: " + getCamModeShortName(camMode));
+                btnCamMode.setText(tr("КАМЕРА KINECT: ", "KINECT CAM: ") + getCamModeShortName(camMode));
                 btnRoll.setText("НАКЛОН (ROLL): РЕЖИМ 1 (СТАНДАРТ)");
                 GradientDrawable gdRoll = new GradientDrawable();
                 gdRoll.setColor(Color.parseColor("#2E7D32"));
@@ -1455,7 +1456,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
                 @Override
                 public void run() {
                     activeMainActivity.updateCamButtonState();
-                    activeMainActivity.showCenteredNotice("КАМЕРА: " + getCamModeFullName(camMode));
+                    activeMainActivity.showCenteredNotice(tr("КАМЕРА: ", "CAM: ") + getCamModeFullName(camMode));
                 }
             });
         }
@@ -1505,7 +1506,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
                         activeMainActivity.initMediaCodec();
                     }
                     String label = MediaFormat.MIMETYPE_VIDEO_HEVC.equals(mime) ? "HEVC (H.265)" : "H.264";
-                    activeMainActivity.showCenteredNotice("КОДЕК: " + label);
+                    activeMainActivity.showCenteredNotice(tr("КОДЕК: ", "CODEC: ") + label);
                 }
             });
         }
@@ -1522,7 +1523,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             initMediaCodec();
         }
         final String label = MediaFormat.MIMETYPE_VIDEO_HEVC.equals(mime) ? "HEVC (H.265)" : "H.264";
-        runOnUiThread(() -> showCenteredNotice("КОДЕК: " + label));
+        runOnUiThread(() -> showCenteredNotice(tr("КОДЕК: ", "CODEC: ") + label));
     }
 
     public static void setPhoneAudioMute(final boolean mute) {
@@ -1548,7 +1549,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             activeMainActivity.runOnUiThread(new Runnable() {
                 @Override
                 public void run() {
-                    activeMainActivity.showCenteredNotice(mute ? "ЗВУК ТЕЛЕФОНА: ВЫКЛ" : "ЗВУК ТЕЛЕФОНА: ВКЛ");
+                    activeMainActivity.showCenteredNotice(mute ? tr("ЗВУК ТЕЛЕФОНА: ВЫКЛ", "PHONE AUDIO: MUTED") : tr("ЗВУК ТЕЛЕФОНА: ВКЛ", "PHONE AUDIO: ON"));
                 }
             });
         }

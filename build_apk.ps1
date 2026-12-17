@@ -2,12 +2,14 @@ param([switch]$SkipInstall)
 $ErrorActionPreference = "Stop"
 
 $scriptDir = $PSScriptRoot
-# Mount virtual drive X: purely during build to satisfy AAPT2 ASCII requirements
-subst X: /d 2>$null
-subst X: $scriptDir
+$useSubst = $false
+if (!(Test-Path "X:\")) {
+    subst X: $scriptDir 2>$null
+    if (Test-Path "X:\app_src") { $useSubst = $true }
+}
 
 try {
-    $root = "X:"
+    $root = if ($useSubst) { "X:" } else { $scriptDir }
     $javac = "C:\Program Files\Microsoft\jdk-25.0.2.10-hotspot\bin\javac.exe"
     $jar = "C:\Program Files\Microsoft\jdk-25.0.2.10-hotspot\bin\jar.exe"
     $buildTools = "$root\sdk\build-tools\34.0.0"
@@ -84,6 +86,5 @@ try {
     Write-Host ">>> VRFusion.apk BUILD AND DEPLOY SUCCESSFUL! <<<" -ForegroundColor Green
 }
 finally {
-    # Clean up virtual drive X: automatically
-    subst X: /d 2>$null
+    if ($useSubst) { subst X: /d 2>$null }
 }
