@@ -6,13 +6,18 @@ on:
   pull_request:
     branches: [ master, main ]
 
+permissions:
+  contents: read
+
 jobs:
   validate:
-    runs-on: windows-latest
+    runs-on: windows-2025
 
     steps:
     - name: Checkout code
       uses: actions/checkout@v4
+      with:
+        persist-credentials: false
 
     - name: Set up Python
       uses: actions/setup-python@v5
@@ -20,13 +25,82 @@ jobs:
         python-version: '3.11'
 
     - name: Validate Python Control Center Syntax
-      run: |
-        python -m py_compile VRFusion_Control_Center.py
+      run: python -m py_compile VRFusion_Control_Center.py
 
     - name: Validate PowerShell Scripts
       shell: pwsh
       run: |
-        Get-ChildItem -Filter "*.ps1" -Recurse | ForEach-Object {
+        Get-ChildItem -Filter '*.ps1' -Recurse | ForEach-Object {
             Write-Host "Validating $($_.Name)..."
             [scriptblock]::Create((Get-Content $_.FullName -Raw)) | Out-Null
         }
+
+    # Never discover the Kinect hardware diagnostics in tests/ by default.
+    - name: Test APK build options without hardware
+      run: python -m unittest discover -s tests -p test_build_apk.py -v
+
+    - name: Test Control Center and metadata without hardware
+      run: python -m unittest discover -s tests -p test_offline_metadata.py -v
+
+    - name: Check Rust Control Center and test code
+      run: cargo check --locked --tests --manifest-path vrfusion_ui/Cargo.toml
+
+    - name: Check Rust overlay and test code
+      run: cargo check --locked --tests --manifest-path vrfusion_overlay/Cargo.toml
+
+  headless:
+    runs-on: ubuntu-24.04
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+      with:
+        persist-credentials: false
+
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: '3.11'
+
+    - name: Test launcher and APK build options with offline fixtures
+      run: |
+        python -m unittest discover -s tests -p test_build_apk.py -v
+        command -v pwsh
+        python -B tests/test_session_launcher.py
+
+    - name: Test driver math and haptic adapter without hardware
+      run: |
+        python -B tests/test_driver_pose.py
+        g++ -std=c++17 -Wall -Wextra -Werror -pedantic tests/test_driver_haptic.cpp -o "$RUNNER_TEMP/vrfusion-haptic-test"
+        "$RUNNER_TEMP/vrfusion-haptic-test"
+
+    - name: Test Rust telemetry and radar without SteamVR
+      run: |
+        for module in vrfusion_ui/src/telemetry.rs vrfusion_overlay/src/radar.rs; do
+          printf '#[path = "%s/%s"]\nmod tested;\n' "$PWD" "$module" > "$RUNNER_TEMP/fixture.rs"
+          rustc --edition=2021 --test "$RUNNER_TEMP/fixture.rs" -o "$RUNNER_TEMP/vrfusion-rust-fixture"
+          "$RUNNER_TEMP/vrfusion-rust-fixture"
+        done
+
+    - name: Set up JDK
+      uses: actions/setup-java@v4
+      with:
+        distribution: temurin
+        java-version: '17'
+
+    - name: Test codec parser and KVRI wire format without Android
+      run: |
+        classes="$(mktemp -d)"
+        javac --release 8 -d "$classes" \
+          app_src/com/vrfusion/tracker/AnnexBReader.java \
+          app_src/com/vrfusion/tracker/KvriPacket.java tests/android/*.java
+        java -cp "$classes" com.vrfusion.tracker.AnnexBReaderTest
+        java -cp "$classes" com.vrfusion.tracker.KvriPacketTest
+
+    - name: Set up Android SDK packages
+      run: sdkmanager 'platforms;android-34' 'build-tools;34.0.0'
+
+    - name: Build and verify APK without deploying
+      shell: pwsh
+      run: |
+        ./build_apk.ps1 -SkipInstall -OutputPath (Join-Path $env:RUNNER_TEMP 'VRFusion-ci.apk')

@@ -9,6 +9,9 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+mod telemetry;
+use telemetry::DriverSample;
+
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 #[inline]
 fn tr<'a>(en: bool, ru: &'a str, eng: &'a str) -> &'a str {
@@ -72,7 +75,7 @@ struct AppState {
     kz: f32,
     kpitch: f32,
     kroll: f32,
-    obs_dist: f32,
+    driver_sample: Option<DriverSample>,
 
     // Overlay state
     radar_mode: i32,
@@ -150,7 +153,7 @@ impl Default for AppState {
             kz: 0.0,
             kpitch: 0.0,
             kroll: 0.0,
-            obs_dist: 99.0,
+            driver_sample: None,
             radar_mode: 1,
             floor_mode: 1,
             cam_vr: false,
@@ -464,6 +467,7 @@ fn start_telemetry_thread(state: Arc<Mutex<AppState>>, root: String) {
         loop {
             // 1. Poll Driver (9555)
             let mut drv_ok = false;
+            let mut driver_sample = None;
             if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
                 let _ = sock.set_read_timeout(Some(Duration::from_millis(250)));
                 if sock.send_to(b"GET_STAT", format!("127.0.0.1:{}", DRIVER_PORT)).is_ok() {
@@ -472,6 +476,7 @@ fn start_telemetry_thread(state: Arc<Mutex<AppState>>, root: String) {
                         let resp = String::from_utf8_lossy(&buf[..n]);
                         if let Some(body) = resp.strip_prefix("STAT:") {
                             drv_ok = true;
+                            driver_sample = Some(DriverSample::parse(body, Instant::now()));
                             if let Ok(mut st) = state.lock() {
                                 for pair in body.trim().split(';') {
                                     if let Some((k, v)) = pair.split_once('=') {
@@ -487,8 +492,6 @@ fn start_telemetry_thread(state: Arc<Mutex<AppState>>, root: String) {
                                             "KPITCH" => if let Ok(x) = v.parse() { st.kpitch = x; },
                                             "KROLL" => if let Ok(x) = v.parse() { st.kroll = x; },
                                             "PHONE_IP" => if !v.is_empty() && !v.starts_with("127.") { st.phone_ip = v.to_string(); },
-                                            "IMU_ALIVE" => st.imu_alive = v == "1",
-                                            "OBS" => if let Ok(x) = v.parse() { st.obs_dist = x; },
                                             "BACK" => st.facing_back = v == "1",
                                             "YAWFIX" => if let Ok(x) = v.parse() { st.yaw_fix_deg = x; },
                                             _ => {}
@@ -519,6 +522,22 @@ fn start_telemetry_thread(state: Arc<Mutex<AppState>>, root: String) {
                             }
                         }
                     }
+                }
+            }
+
+            // Publish the current sample before potentially slow ADB commands.
+            if let Ok(mut st) = state.lock() {
+                st.driver_ok = drv_ok;
+                st.imu_alive = driver_sample.is_some_and(|sample| sample.imu_is_current(Instant::now()));
+                st.driver_sample = driver_sample;
+                if !drv_ok {
+                    st.kinect_tracking = false;
+                    st.active_pad_slot = -1;
+                    st.pad_mask = 0;
+                }
+                if st.conn_type == "WI-FI" && !st.imu_alive {
+                    st.conn_type = "NONE".into();
+                    st.phone_connected = false;
                 }
             }
 
@@ -627,10 +646,12 @@ fn start_telemetry_thread(state: Arc<Mutex<AppState>>, root: String) {
                             st.conn_type = "WI-FI (ADB)".into();
                             st.phone_connected = true;
                             active_serial = w;
-                        } else if st.imu_alive {
+                        } else if st.driver_sample.is_some_and(|sample| sample.imu_is_current(Instant::now())) {
+                            st.serial.clear();
                             st.conn_type = "WI-FI".into();
                             st.phone_connected = true;
                         } else {
+                            st.serial.clear();
                             st.conn_type = "NONE".into();
                             st.phone_connected = false;
                         }
@@ -675,7 +696,6 @@ fn start_telemetry_thread(state: Arc<Mutex<AppState>>, root: String) {
             }
 
             if let Ok(mut st) = state.lock() {
-                st.driver_ok = drv_ok;
                 st.overlay_ok = ovl_ok;
                 if drv_ok && !prev_drv_ok {
                     apply_saved_driver_cfg(&st);
@@ -1107,6 +1127,13 @@ impl eframe::App for VRFusionApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         ctx.request_repaint_after(Duration::from_millis(120));
         let mut st = self.state.lock().unwrap().clone();
+        let now = Instant::now();
+        st.driver_ok = st.driver_sample.is_some_and(|sample| sample.is_current(now));
+        st.imu_alive = st.driver_sample.is_some_and(|sample| sample.imu_is_current(now));
+        st.kinect_tracking &= st.driver_ok;
+        if st.conn_type == "WI-FI" && !st.imu_alive {
+            st.phone_connected = false;
+        }
         let en = st.lang_en;
 
         // Top Header
@@ -1141,7 +1168,7 @@ impl eframe::App for VRFusionApp {
                         };
                         Self::status_pill(ui, &batt_txt, st.batt.is_some(), batt_col);
                         Self::status_pill(ui, if st.overlay_ok { "VR Оверлей: ON" } else { "VR Оверлей: OFF" }, st.overlay_ok, egui::Color32::from_rgb(56, 189, 248));
-                        Self::status_pill(ui, if st.driver_ok { "SteamVR: OK" } else { "SteamVR: OFF" }, st.driver_ok, egui::Color32::from_rgb(52, 211, 153));
+                        Self::status_pill(ui, if st.driver_ok { tr(en, "Драйвер VRFusion: OK", "VRFusion driver: OK") } else { tr(en, "Драйвер VRFusion: нет ответа", "VRFusion driver: no response") }, st.driver_ok, egui::Color32::from_rgb(52, 211, 153));
                         let phone_lbl = if st.phone_connected { format!("Телефон: {}", st.conn_type) } else { "Телефон: OFF".into() };
                         Self::status_pill(ui, &phone_lbl, st.phone_connected, egui::Color32::from_rgb(52, 211, 153));
                     });
@@ -1170,11 +1197,14 @@ impl eframe::App for VRFusionApp {
                     .min_size(egui::vec2(170.0, 38.0));
                 if ui.add(start_btn).clicked() {
                     let ps1 = format!(r"{}\Start_VR_Session.ps1", self.root_dir);
-                    let _ = Command::new("powershell")
+                    let started = Command::new("powershell")
                         .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", &ps1])
                         .creation_flags(CREATE_NO_WINDOW)
                         .spawn();
-                    self.state.lock().unwrap().last_log = "Запуск VR-сессии в фоне...".into();
+                    self.state.lock().unwrap().last_log = match started {
+                        Ok(_) => tr(en, "Выполняется запуск VR-сессии", "Starting VR session").into(),
+                        Err(error) => format!("{}: {}", tr(en, "Не удалось запустить сценарий", "Could not start the launcher"), error),
+                    };
                 }
                 ui.add_space(6.0);
                 let stop_btn = egui::Button::new(egui::RichText::new(tr(en, "⏹  Остановить VR", "⏹  Stop VR")).strong().color(egui::Color32::WHITE))
@@ -1182,9 +1212,15 @@ impl eframe::App for VRFusionApp {
                     .rounding(8.0)
                     .min_size(egui::vec2(170.0, 36.0));
                 if ui.add(stop_btn).clicked() {
-                    let bat = format!(r"{}\Stop_VR_Session.bat", self.root_dir);
-                    let _ = Command::new("cmd").args(["/c", &bat]).creation_flags(CREATE_NO_WINDOW).spawn();
-                    self.state.lock().unwrap().last_log = "Остановка VR-сессии и ИК-подсветки Kinect...".into();
+                    let ps1 = format!(r"{}\Start_VR_Session.ps1", self.root_dir);
+                    let stopped = Command::new("powershell")
+                        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", &ps1, "-Stop"])
+                        .creation_flags(CREATE_NO_WINDOW)
+                        .spawn();
+                    self.state.lock().unwrap().last_log = match stopped {
+                        Ok(_) => tr(en, "Отправлена команда остановки VR-сессии", "VR session stop requested").into(),
+                        Err(error) => format!("{}: {}", tr(en, "Не удалось запустить сценарий остановки", "Could not launch the stop script"), error),
+                    };
                 }
 
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
@@ -1235,7 +1271,7 @@ impl eframe::App for VRFusionApp {
                                     if st.flip_180 { "ВКЛ" } else { "ВЫКЛ" },
                                     if st.roll_inv { "ВКЛ" } else { "ВЫКЛ" }
                                 )).size(13.0).color(egui::Color32::from_rgb(203, 213, 225)));
-                                let imu_txt = if st.imu_alive { "IMU: Активен (120 Гц)" } else { "IMU: Ожидание потока..." };
+                                let imu_txt = if st.imu_alive { tr(en, "IMU: активен", "IMU: active") } else { tr(en, "IMU: нет свежих данных", "IMU: no recent data") };
                                 let batt_txt = match st.batt {
                                     Some(b) => format!("Батарея: {}%{}", b, if st.batt_charging { " (зарядка)" } else { "" }),
                                     None => "Батарея: --".into(),
@@ -1263,14 +1299,19 @@ impl eframe::App for VRFusionApp {
                                     ui.label(egui::RichText::new(format!("• Yaw Fix: {:+.1}°", st.yaw_fix_deg)).size(12.0).color(egui::Color32::from_rgb(148, 163, 184)));
                                 });
                                 ui.add_space(4.0);
-                                let obs_txt = if st.obs_dist < st.alert_dist {
-                                    format!("! Препятствие рядом: {:.2} м (порог {:.2} м)", st.obs_dist, st.alert_dist)
-                                } else if st.obs_dist < 5.0 {
-                                    format!("Ближайший объект: {:.2} м", st.obs_dist)
-                                } else {
-                                    "Пространство вокруг чистое".into()
+                                let distance = st.driver_sample.and_then(|sample| sample.obstacle_distance(now));
+                                let near = distance.is_some_and(|distance| distance < st.alert_dist);
+                                let obs_txt = match distance {
+                                    Some(distance) if near => {
+                                        format!("{}: {:.2} {} ({} {:.2} {})", tr(en, "Препятствие рядом", "Obstacle nearby"), distance, tr(en, "м", "m"), tr(en, "порог", "threshold"), st.alert_dist, tr(en, "м", "m"))
+                                    }
+                                    Some(distance) if distance < 99.0 => {
+                                        format!("{}: {:.2} {}", tr(en, "Ближайший объект", "Nearest object"), distance, tr(en, "м", "m"))
+                                    }
+                                    Some(_) => tr(en, "Радар не обнаружил препятствий", "Radar detected no obstacles").into(),
+                                    None => tr(en, "Нет свежих данных радара", "No recent radar data").into(),
                                 };
-                                ui.label(egui::RichText::new(obs_txt).size(13.0).color(if st.obs_dist < st.alert_dist { egui::Color32::from_rgb(248, 113, 113) } else { egui::Color32::from_rgb(203, 213, 225) }));
+                                ui.label(egui::RichText::new(obs_txt).size(13.0).color(if near { egui::Color32::from_rgb(248, 113, 113) } else { egui::Color32::from_rgb(203, 213, 225) }));
                                 ui.add_space(4.0);
                                 ui.label(egui::RichText::new(format!("Позиция док-станции: X={:+.2} Y={:+.2} Z={:+.2} м", st.kx, st.ky, st.kz)).size(12.0).color(egui::Color32::from_rgb(148, 163, 184)));
                                 ui.label(egui::RichText::new(format!("Наклон: {:+}° (Физ: {:+.1}°) • Крен: {:+.1}° • Пол: {:+.2} м ({})",
@@ -1587,7 +1628,7 @@ impl eframe::App for VRFusionApp {
                         // Direct XInput polling so controller works even when SteamVR is OFF
                         let (local_slot, local_mask, local_axes) = poll_local_xinput(st.xinput_slot);
                         let eff_slot = if st.driver_ok && st.active_pad_slot >= 0 { st.active_pad_slot } else { local_slot };
-                        let eff_mask = if local_slot >= 0 { local_mask } else { st.pad_mask };
+                        let eff_mask = if local_slot >= 0 { local_mask } else if st.driver_ok { st.pad_mask } else { 0 };
 
                         // Handle ESC to cancel Wait-for-Key / Wait-for-Axis
                         if (self.binding_vr_action.is_some() || self.binding_vr_axis.is_some()) && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {

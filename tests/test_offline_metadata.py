@@ -1,0 +1,98 @@
+"""Offline entry point and configuration checks. No sockets or subprocesses."""
+
+import json
+from pathlib import Path
+import re
+import runpy
+import unittest
+from unittest.mock import Mock, patch
+from xml.etree import ElementTree
+
+import VRFusion_Control_Center as control
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+class LegacyControlCenterTests(unittest.TestCase):
+    def setUp(self):
+        # Do not create a Tk window or start polling in tests.
+        self.ui = control.VRFusionControlCenter.__new__(control.VRFusionControlCenter)
+        self.ui.connection_type = "WI-FI"
+        self.ui.is_connected = True
+
+    def test_driver_timeout_clears_radar_and_direct_imu(self):
+        with patch.object(control.time, "monotonic", return_value=42):
+            self.assertTrue(self.ui._parse_stat("STAT:OBS=0.42;OBS_AGE=500;IMU_ALIVE=1;KINECT=1"))
+            self.assertEqual(self.ui._current_obstacle_distance(), 0.42)
+            self.assertFalse(self.ui._parse_stat(""))
+            self.assertIsNone(self.ui._current_obstacle_distance())
+            self.assertFalse(self.ui.imu_alive)
+            self.assertFalse(self.ui.kinect_tracking)
+            self.assertFalse(self.ui.is_connected)
+
+    def test_valid_sample_expires_without_a_new_poll(self):
+        with patch.object(control.time, "monotonic", return_value=10):
+            self.ui._parse_stat("STAT:OBS=99;OBS_AGE=750")
+            self.assertEqual(self.ui._current_obstacle_distance(), 99)
+        with patch.object(control.time, "monotonic", return_value=10.25):
+            self.assertIsNone(self.ui._current_obstacle_distance())
+
+    def test_expired_imu_does_not_count_as_a_direct_phone_link(self):
+        self.ui._parse_stat("STAT:IMU_ALIVE=1;IMU_AGE=2000")
+        self.assertFalse(self.ui.imu_alive)
+        self.assertFalse(self.ui.is_connected)
+
+    def test_legacy_or_invalid_radar_is_unknown(self):
+        for stat in ("OBS=99", "OBS=NaN;OBS_AGE=100", "OBS=99;OBS_AGE=-5", "OBS=99;OBS_AGE=1000"):
+            with self.subTest(stat=stat):
+                self.ui._parse_stat("STAT:" + stat)
+                self.assertIsNone(self.ui._current_obstacle_distance())
+
+    def test_never_selects_an_ambiguous_or_unrelated_adb_device(self):
+        rows = "List of devices attached\nUSB-01\tdevice\nUSB-02\tdevice\n192.168.31.124:5555\tdevice\n192.0.2.15:37117\tdevice\n"
+        select = control._adb_serial_for_phone
+        self.assertIsNone(select(rows, "", None))
+        self.assertEqual(select(rows, "", "USB-02"), "USB-02")
+        self.assertIsNone(select(rows, "", "USB-missing"))
+        self.assertEqual(select(rows, "192.0.2.15", None), "192.0.2.15:37117")
+        self.assertIsNone(select(rows, "192.168.31.124", "192.168.31.124:5555"))
+
+    def test_start_and_stop_buttons_use_the_session_wrappers(self):
+        self.ui.log = Mock()
+        with patch.object(control.os, "startfile", create=True) as startfile:
+            self.ui.action_start_vr()
+            self.ui.action_stop_vr()
+        names = [Path(call.args[0]).name for call in startfile.call_args_list]
+        self.assertEqual(names, ["Start_VR_Session.bat", "Stop_VR_Session.bat"])
+
+
+class MetadataTests(unittest.TestCase):
+    def test_import_of_hardware_diagnostic_does_not_contact_driver(self):
+        with patch.object(control.socket, "socket") as socket:
+            runpy.run_path(str(ROOT / "tests/test_kinect_functions.py"))
+        socket.assert_not_called()
+
+    def test_dual_controller_bindings_are_present_in_profile_and_driver(self):
+        path = ROOT / "driver_vrfusion/resources/input/vrfusion_controller_profile.json"
+        sources = json.loads(path.read_text(encoding="utf-8"))["input_source"]
+        code = (ROOT / "driver_vrfusion/src/driver_vrfusion.cpp").read_text(encoding="utf-8-sig")
+        registered = set(re.findall(r'Create(?:Boolean|Scalar|Haptic)Component\s*\([^,]+,\s*"([^"]+)"', code))
+        for name in ("a", "b", "x", "y", "thumbstick", "joystick"):
+            with self.subTest(name=name):
+                self.assertIn(f"/input/{name}", sources)
+                self.assertIn(f"/input/{name}/click", registered)
+        self.assertEqual(sources["/output/haptic"]["type"], "vibration")
+        self.assertIn("/output/haptic", registered)
+
+    def test_android_launcher_targets_components_in_the_built_manifest(self):
+        manifest = ElementTree.parse(ROOT / "app_src/AndroidManifest.xml").getroot()
+        namespace = "{http://schemas.android.com/apk/res/android}"
+        launcher = (ROOT / "Start_VR_Session.ps1").read_text(encoding="utf-8-sig")
+        for tag in ("activity", "service"):
+            component = manifest.find(f"application/{tag}").attrib[f"{namespace}name"]
+            self.assertIn(f"{manifest.attrib['package']}/{component}", launcher)
+
+
+if __name__ == "__main__":
+    unittest.main()

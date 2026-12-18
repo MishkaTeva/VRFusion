@@ -34,6 +34,8 @@
 #include <NuiApi.h>
 #include <Xinput.h>
 
+#include "haptic_output.h"
+
 using namespace vr;
 
 // Network constants
@@ -61,7 +63,10 @@ struct VFRadarPacket {
 };
 #pragma pack(pop)
 
-static std::atomic<float> g_nearestObstacleDist{ 99.0f };
+// Read and publish distance plus sample time as one snapshot.
+static std::mutex g_obstacleSampleMutex;
+static float g_nearestObstacleDist = 99.0f;
+static uint64_t g_lastObstacleSampleMs = 0;
 static std::mutex g_radarStateMutex;
 static float g_radarFloorPlane[4] = { 0.0f, 1.0f, 0.0f, 1.0f };
 static float g_radarHeadPos[3] = { 0.0f, 1.65f, 0.0f };
@@ -777,12 +782,15 @@ struct PoseInterpolator {
             float ry = (y - currPos[1]) / dt;
             float rz = (z - currPos[2]) / dt;
             float vMag = std::sqrt(rx * rx + ry * ry + rz * rz);
-            if (vMag > maxVel || isInferred) {
-                rx = ry = rz = 0.0f;
+            if (isInferred) {
+                // Inferred joints must not extrapolate using a past tracked sample.
+                ZeroVelocity();
+            } else {
+                if (vMag > maxVel) rx = ry = rz = 0.0f;
+                vel[0] = vel[0] * 0.45f + rx * 0.55f;
+                vel[1] = vel[1] * 0.45f + ry * 0.55f;
+                vel[2] = vel[2] * 0.45f + rz * 0.55f;
             }
-            vel[0] = vel[0] * 0.45f + rx * 0.55f;
-            vel[1] = vel[1] * 0.45f + ry * 0.55f;
-            vel[2] = vel[2] * 0.45f + rz * 0.55f;
 
             prevPos[0] = currPos[0]; prevPos[1] = currPos[1]; prevPos[2] = currPos[2];
             currPos[0] = x; currPos[1] = y; currPos[2] = z;
@@ -1124,6 +1132,8 @@ static std::atomic<float> g_stickDeadzone{ 0.08f };
 static std::atomic<float> g_stickSens{ 1.0f };
 static std::atomic<float> g_hapticStrength{ 0.85f };
 static std::atomic<float> g_kinectSmooth{ 0.35f };
+// Protect each amplitude/deadline pair and cancel pending pulses on slot change.
+static std::mutex g_hapticMutex;
 static std::atomic<uint64_t> g_hapticLeftEndMs{ 0 };
 static std::atomic<uint64_t> g_hapticRightEndMs{ 0 };
 static std::atomic<float> g_hapticLeftAmp{ 0.0f };
@@ -2420,6 +2430,7 @@ static void KinectThread() {
                         float heightOff = g_kinectHeightOffset.load();
 
                         float minDistSq = 99.0f * 99.0f;
+                        bool hasGridData = false;
 
                         // Scan 320x240 at stride 2
                         for (int dy = 0; dy < 240; dy += 2) {
@@ -2444,8 +2455,10 @@ static void KinectThread() {
                                 if (gx >= 0 && gx < 64 && gz >= 0 && gz < 64) {
                                     int idx = gz * 64 + gx;
                                     if (h >= -0.15f && h < 0.09f) {
+                                        hasGridData = true;
                                         if (rp.grid[idx] == 0) rp.grid[idx] = 1; // Floor
                                     } else if (h >= 0.09f && h <= 2.15f) {
+                                        hasGridData = true;
                                         int hVal = (int)(h * 110.0f);
                                         if (hVal > 175) hVal = 175;
                                         uint8_t val = (uint8_t)(80 + hVal);
@@ -2473,7 +2486,12 @@ static void KinectThread() {
 
                         rp.minObstacleDist = (minDistSq < 9000.0f) ? std::sqrt(minDistSq) : 99.0f;
 
-                        g_nearestObstacleDist.store(rp.minObstacleDist);
+                        {
+                            std::lock_guard<std::mutex> lk(g_obstacleSampleMutex);
+                            g_nearestObstacleDist = rp.minObstacleDist;
+                            g_lastObstacleSampleMs = (rp.kinectTracking && hasGridData
+                                && std::isfinite(rp.headY) && rp.headY > 0.1f) ? GetTickCount64() : 0;
+                        }
                         if (radarSock != INVALID_SOCKET) {
                             sendto(radarSock, (const char*)&rp, sizeof(rp), 0, (sockaddr*)&radarDest, sizeof(radarDest));
                         }
@@ -2820,13 +2838,16 @@ static void DriverCommandThread() {
                     if (v >= 0.0f && v <= 1.0f) g_hapticStrength.store(v);
                 } catch (...) {}
             } else if (cmd.find("TEST_HAPTIC_L") != std::string::npos) {
+                std::lock_guard<std::mutex> lk(g_hapticMutex);
                 g_hapticLeftAmp.store(1.0f);
                 g_hapticLeftEndMs.store(GetTickCount64() + 300);
             } else if (cmd.find("TEST_HAPTIC_R") != std::string::npos) {
+                std::lock_guard<std::mutex> lk(g_hapticMutex);
                 g_hapticRightAmp.store(1.0f);
                 g_hapticRightEndMs.store(GetTickCount64() + 300);
             } else if (cmd.find("TEST_HAPTIC") != std::string::npos) {
                 uint64_t endMs = GetTickCount64() + 300;
+                std::lock_guard<std::mutex> lk(g_hapticMutex);
                 g_hapticLeftAmp.store(1.0f);
                 g_hapticRightAmp.store(1.0f);
                 g_hapticLeftEndMs.store(endMs);
@@ -2906,9 +2927,18 @@ static void DriverCommandThread() {
                 int imuAlive = (lastImuMs > 0 && (nowMs - lastImuMs) < 2000) ? 1 : 0;
                 int imuAgeMs = (lastImuMs > 0) ? (int)(nowMs - lastImuMs) : 99999;
 
+                float obstacleDist;
+                int obstacleAgeMs;
+                {
+                    std::lock_guard<std::mutex> lk(g_obstacleSampleMutex);
+                    obstacleDist = g_nearestObstacleDist;
+                    uint64_t elapsed = GetTickCount64() - g_lastObstacleSampleMs;
+                    obstacleAgeMs = (g_lastObstacleSampleMs && elapsed < 99999) ? static_cast<int>(elapsed) : 99999;
+                }
+
                 char statBuf[1024];
                 snprintf(statBuf, sizeof(statBuf),
-                         "STAT:YAW=%.1f;PITCH=%.1f;ROLL=%.1f;IPD=%.1f;SHIFT=%d;KINECT=%d;KMIRROR=%d;TILT=%ld;SEATED=%d;HEIGHT=%.2f;AUTOTILT=%d;CAM=%d;KX=%.2f;KY=%.2f;KZ=%.2f;KPITCH=%.1f;KROLL=%.1f;MLOCK=%d;PHONE_IP=%s;IMU_ALIVE=%d;IMU_AGE=%d;OBS=%.2f;NECK=%.2f;CMODE=%d;BACK=%d;YAWFIX=%.1f",
+                         "STAT:YAW=%.1f;PITCH=%.1f;ROLL=%.1f;IPD=%.1f;SHIFT=%d;KINECT=%d;KMIRROR=%d;TILT=%ld;SEATED=%d;HEIGHT=%.2f;AUTOTILT=%d;CAM=%d;KX=%.2f;KY=%.2f;KZ=%.2f;KPITCH=%.1f;KROLL=%.1f;MLOCK=%d;PHONE_IP=%s;IMU_ALIVE=%d;IMU_AGE=%d;OBS=%.2f;OBS_AGE=%d;NECK=%.2f;CMODE=%d;BACK=%d;YAWFIX=%.1f",
                          g_telemYaw.load(), g_telemPitch.load(), g_telemRoll.load(),
                          g_userIpdMeters * 1000.0f, g_viewportIpdShift,
                          g_kinectTracking ? 1 : 0, g_kinectMirror ? 1 : 0,
@@ -2918,7 +2948,7 @@ static void DriverCommandThread() {
                          g_kinectAccX.load(), g_kinectAccY.load(), g_kinectAccZ.load(),
                          g_kinectPitch.load(), g_kinectRoll.load(),
                          g_kinectMotorLocked.load() ? 1 : 0,
-                         currentPhoneIp.c_str(), imuAlive, imuAgeMs, g_nearestObstacleDist.load(), g_neckOffsetMeters.load(), g_ctrlOrientMode.load(),
+                         currentPhoneIp.c_str(), imuAlive, imuAgeMs, obstacleDist, obstacleAgeMs, g_neckOffsetMeters.load(), g_ctrlOrientMode.load(),
                          g_isFacingBack.load() ? 1 : 0, g_hmdYawCorrectionRad.load() * 57.29578f);
                 reply = statBuf;
             }
@@ -2932,7 +2962,14 @@ static void DriverCommandThread() {
 //  Gamepad Polling + Keep-Alive Thread
 // ════════════════════════════════════════════════════════════════════
 static void GamepadThread() {
-    DWORD keepAliveCounter = 0;
+    vrfusion::MotorOutput motorOutput;
+    int lastSlot = -1;
+    auto sendMotors = [](int slot, std::uint16_t left, std::uint16_t right) {
+        XINPUT_VIBRATION vib{};
+        vib.wLeftMotorSpeed = left;
+        vib.wRightMotorSpeed = right;
+        return XInputSetState(static_cast<DWORD>(slot), &vib) == ERROR_SUCCESS;
+    };
     while (g_running) {
         int reqSlot = g_xinputSlot.load();
         int foundSlot = -1;
@@ -2949,8 +2986,15 @@ static void GamepadThread() {
                 }
             }
         }
+        if (foundSlot != lastSlot) {
+            std::lock_guard<std::mutex> lk(g_hapticMutex);
+            g_hapticLeftEndMs.store(0);
+            g_hapticRightEndMs.store(0);
+            lastSlot = foundSlot;
+        }
         g_activePadSlot.store(foundSlot);
 
+        std::uint16_t curL = 0, curR = 0;
         if (foundSlot >= 0) {
             uint32_t mask = 0;
             WORD b = state.Gamepad.wButtons;
@@ -2975,29 +3019,23 @@ static void GamepadThread() {
             if (g_ctrlLeft  && g_ctrlLeft->IsActivated())  g_ctrlLeft->UpdateFromXInput(state, true);
             if (g_ctrlRight && g_ctrlRight->IsActivated()) g_ctrlRight->UpdateFromXInput(state, false);
 
+            std::lock_guard<std::mutex> lk(g_hapticMutex);
             uint64_t nowH = GetTickCount64();
             float str = g_hapticStrength.load();
             float lAmp = (nowH < g_hapticLeftEndMs.load()) ? g_hapticLeftAmp.load() * str : 0.0f;
             float rAmp = (nowH < g_hapticRightEndMs.load()) ? g_hapticRightAmp.load() * str : 0.0f;
             if (lAmp > 1.0f) lAmp = 1.0f;
             if (rAmp > 1.0f) rAmp = 1.0f;
-            static WORD s_prevL = 0, s_prevR = 0;
-            WORD curL = (WORD)(lAmp * 65535.0f);
-            WORD curR = (WORD)(rAmp * 65535.0f);
-            if (curL != s_prevL || curR != s_prevR || ++keepAliveCounter >= 500) {
-                XINPUT_VIBRATION vib{};
-                vib.wLeftMotorSpeed = curL;
-                vib.wRightMotorSpeed = curR;
-                XInputSetState((DWORD)foundSlot, &vib);
-                s_prevL = curL;
-                s_prevR = curR;
-                keepAliveCounter = 0;
-            }
+            curL = static_cast<std::uint16_t>(lAmp * 65535.0f);
+            curR = static_cast<std::uint16_t>(rAmp * 65535.0f);
         } else {
             g_lastPadMask.store(0);
         }
+        motorOutput.Update(foundSlot, curL, curR, sendMotors);
         Sleep(10);
     }
+    motorOutput.Update(-1, 0, 0, sendMotors);
+    g_activePadSlot.store(-1);
 }
 
 // ════════════════════════════════════════════════════════════════════
@@ -3069,13 +3107,12 @@ public:
         while (VRServerDriverHost()->PollNextEvent(&vrEvent, sizeof(vrEvent))) {
             if (vrEvent.eventType == VREvent_Input_HapticVibration) {
                 auto& hv = vrEvent.data.hapticVibration;
-                uint64_t durMs = (uint64_t)(hv.fDurationSeconds * 1000.0f);
-                if (durMs < 25) durMs = 25;
-                if (durMs > 1500) durMs = 1500;
+                uint64_t durMs = vrfusion::HapticDurationMs(hv.fDurationSeconds);
                 uint64_t endMs = GetTickCount64() + durMs;
                 float amp = hv.fAmplitude;
-                if (amp < 0.0f) amp = 0.0f;
+                if (!(amp >= 0.0f)) amp = 0.0f;
                 if (amp > 1.0f) amp = 1.0f;
+                std::lock_guard<std::mutex> lk(g_hapticMutex);
                 if (g_ctrlLeft && (hv.componentHandle == g_ctrlLeft->GetHapticHandle() || hv.containerHandle == g_ctrlLeft->GetContainer())) {
                     g_hapticLeftAmp.store(amp);
                     g_hapticLeftEndMs.store(endMs);

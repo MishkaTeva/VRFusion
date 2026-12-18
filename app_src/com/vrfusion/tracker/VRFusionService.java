@@ -34,8 +34,6 @@ import java.net.DatagramSocket;
 import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
-import java.nio.ByteBuffer;
-import java.nio.ByteOrder;
 
 public class VRFusionService extends Service implements SensorEventListener {
     private static final String TAG = "VRFusionService";
@@ -57,16 +55,16 @@ public class VRFusionService extends Service implements SensorEventListener {
 
     private Sensor rotVectorSensor;
     private Sensor gyroSensor;
-    private DatagramSocket imuSocket;
+    private volatile DatagramSocket imuSocket;
     private DatagramSocket audioSocket;
     private DatagramSocket cmdSocket;
     private Thread cmdThread;
     private ServerSocket tcpCmdServer;
     private Thread tcpCmdThread;
-    private InetAddress pcAddress;
+    private volatile InetAddress pcAddress;
     private int imuPort = 9550;
     private int audioPort = 6002;
-    private String targetIp = "192.168.31.2";
+    private static final String DEFAULT_TARGET_IP = "192.168.31.2";
 
     private volatile boolean isRunning = false;
     private volatile boolean isMicStreaming = false;
@@ -81,7 +79,7 @@ public class VRFusionService extends Service implements SensorEventListener {
     private float yawOffset = 0.0f;
     private volatile boolean hasInitialYaw = false;
     private volatile boolean needRecenter = true;
-    private final byte[] packetBuffer = new byte[64];
+    private final byte[] packetBuffer = new byte[KvriPacket.SIZE];
     private long packetCounter = 0;
     private long lastSendNanos = 0;
 
@@ -113,9 +111,9 @@ public class VRFusionService extends Service implements SensorEventListener {
             public void run() {
                 try {
                     byte[] data = driverCmd.getBytes("UTF-8");
-                    String ip = (activeService != null && activeService.targetIp != null) ?
-                                 activeService.targetIp : "192.168.31.2";
-                    InetAddress addr = InetAddress.getByName(ip);
+                    VRFusionService service = activeService;
+                    InetAddress addr = service == null ? null : service.pcAddress;
+                    if (addr == null) addr = InetAddress.getByName(DEFAULT_TARGET_IP);
                     DatagramPacket p = new DatagramPacket(data, data.length, addr, 9555);
                     DatagramSocket s = new DatagramSocket();
                     s.send(p);
@@ -223,11 +221,11 @@ public class VRFusionService extends Service implements SensorEventListener {
         }
     }
 
-    private void applyPowerSavingPolicy(boolean screenOff) {
+    private synchronized void applyPowerSavingPolicy(boolean screenOff) {
         if (!isRunning) return;
         sensorManager.unregisterListener(this);
         int delay = screenOff ? SensorManager.SENSOR_DELAY_GAME : SensorManager.SENSOR_DELAY_FASTEST;
-        sensorManager.registerListener(this, rotVectorSensor, delay, sensorHandler);
+        registerTrackingSensors(delay);
         Log.i(TAG, "Power policy updated: screenOff=" + screenOff + ", delay=" + delay);
     }
 
@@ -285,39 +283,71 @@ public class VRFusionService extends Service implements SensorEventListener {
         }
 
         String ip = intent.getStringExtra(EXTRA_IP);
-        if (ip != null && !ip.isEmpty()) targetIp = ip;
-
-        startForeground(NOTIF_ID, buildNotification("Активен: передача на " + targetIp + ":" + imuPort));
-        startTracking();
+        // Keep the existing destination when a repeated start omits it.
+        InetAddress current = pcAddress;
+        String displayAddress = current != null ? current.getHostAddress() : DEFAULT_TARGET_IP;
+        startForeground(NOTIF_ID, buildNotification("Передача на " + displayAddress + ":" + imuPort));
+        if (!startTracking(ip)) {
+            stopSelf(startId);
+            return START_NOT_STICKY;
+        }
+        InetAddress activeAddress = pcAddress;
+        startForeground(NOTIF_ID, buildNotification("Активен: передача на " + activeAddress.getHostAddress() + ":" + imuPort));
         return START_STICKY;
     }
 
-    private synchronized void startTracking() {
-        if (isRunning) return;
+    private boolean registerTrackingSensors(int delay) {
+        boolean rotationRegistered = rotVectorSensor != null
+                && sensorManager.registerListener(this, rotVectorSensor, delay, sensorHandler);
+        if (gyroSensor != null) {
+            sensorManager.registerListener(this, gyroSensor, SensorManager.SENSOR_DELAY_FASTEST, sensorHandler);
+        }
+        return rotationRegistered;
+    }
+
+    private synchronized boolean startTracking(String requestedIp) {
+        String ip = requestedIp == null ? "" : requestedIp.trim();
+        InetAddress destination = pcAddress;
+        if (!isRunning || !ip.isEmpty()) {
+            try {
+                destination = InetAddress.getByName(ip.isEmpty() ? DEFAULT_TARGET_IP : ip);
+            } catch (Exception e) {
+                Log.e(TAG, "Cannot resolve requested tracking destination", e);
+                return isRunning;
+            }
+        }
+        if (isRunning) {
+            pcAddress = destination;
+            return true;
+        }
 
         try {
-            pcAddress = InetAddress.getByName(targetIp);
+            pcAddress = destination;
             imuSocket = new DatagramSocket();
             imuSocket.setSendBufferSize(64 * 1024);
 
             try {
                 cmdSocket = new DatagramSocket(CMD_PORT);
                 cmdSocket.setReceiveBufferSize(32 * 1024);
-                cmdThread = new Thread(new CommandWorker(this));
+                cmdThread = new Thread(new CommandWorker(this, cmdSocket), "VRFusion-UDP-Commands");
                 cmdThread.setDaemon(true);
-                cmdThread.start();
-                Log.i(TAG, "Command UDP listener started on port " + CMD_PORT);
             } catch (Exception ce) {
+                if (cmdSocket != null) cmdSocket.close();
+                cmdSocket = null;
+                cmdThread = null;
                 Log.w(TAG, "Command UDP port " + CMD_PORT + " bind warning: " + ce.getMessage());
             }
 
             try {
                 tcpCmdServer = new ServerSocket(CMD_PORT);
-                tcpCmdThread = new Thread(new TcpCommandWorker(this));
+                tcpCmdThread = new Thread(new TcpCommandWorker(this, tcpCmdServer), "VRFusion-TCP-Commands");
                 tcpCmdThread.setDaemon(true);
-                tcpCmdThread.start();
-                Log.i(TAG, "Command TCP listener started on port " + CMD_PORT);
             } catch (Exception te) {
+                if (tcpCmdServer != null) {
+                    try { tcpCmdServer.close(); } catch (Exception ignored) {}
+                }
+                tcpCmdServer = null;
+                tcpCmdThread = null;
                 Log.w(TAG, "Command TCP port " + CMD_PORT + " bind warning: " + te.getMessage());
             }
 
@@ -325,22 +355,26 @@ public class VRFusionService extends Service implements SensorEventListener {
             if (wifiLock != null && !wifiLock.isHeld()) wifiLock.acquire();
 
             int delay = isScreenOff ? SensorManager.SENSOR_DELAY_GAME : SensorManager.SENSOR_DELAY_FASTEST;
-            sensorManager.registerListener(this, rotVectorSensor, delay, sensorHandler);
-            if (gyroSensor != null) {
-                sensorManager.registerListener(this, gyroSensor, SensorManager.SENSOR_DELAY_FASTEST, sensorHandler);
+            if (!registerTrackingSensors(delay)) {
+                throw new IllegalStateException("No rotation-vector sensor could be registered");
             }
 
+            // Both workers read isRunning. Publish the initialized state before starting them.
             isRunning = true;
+            if (cmdThread != null) cmdThread.start();
+            if (tcpCmdThread != null) tcpCmdThread.start();
             isServiceActive = true;
-            Log.i(TAG, "Tracking started wirelessly to " + targetIp);
+            Log.i(TAG, "Tracking started wirelessly to " + destination.getHostAddress());
+            return true;
         } catch (Exception e) {
             Log.e(TAG, "Error starting tracking", e);
+            stopTracking();
+            return false;
         }
     }
 
     private synchronized void stopTracking() {
-        if (!isRunning) return;
-
+        // Cleanup is required even if startup failed before publishing isRunning.
         isRunning = false;
         isServiceActive = false;
         sensorManager.unregisterListener(this);
@@ -365,10 +399,10 @@ public class VRFusionService extends Service implements SensorEventListener {
         if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
         if (wifiLock != null && wifiLock.isHeld()) wifiLock.release();
 
-        if (imuSocket != null && !imuSocket.isClosed()) {
-            imuSocket.close();
-            imuSocket = null;
-        }
+        DatagramSocket sender = imuSocket;
+        imuSocket = null;
+        pcAddress = null;
+        if (sender != null) sender.close();
 
         if (isMicStreaming) toggleMic();
         stopForeground(true);
@@ -695,7 +729,9 @@ public class VRFusionService extends Service implements SensorEventListener {
     }
 
     private void sendImuPacket() {
-        if (imuSocket == null || pcAddress == null) return;
+        DatagramSocket sender = imuSocket;
+        InetAddress destination = pcAddress;
+        if (sender == null || destination == null) return;
 
         float qw, qx, qy, qz, gx, gy, gz;
         synchronized (curQuat) {
@@ -703,39 +739,16 @@ public class VRFusionService extends Service implements SensorEventListener {
             gx = curGyro[0]; gy = curGyro[1]; gz = curGyro[2];
         }
 
-        // BinaryIMUPacket (64 bytes)
-        ByteBuffer bb = ByteBuffer.wrap(packetBuffer);
-        bb.order(ByteOrder.LITTLE_ENDIAN);
-
-        bb.put((byte) 'K'); bb.put((byte) 'V'); bb.put((byte) 'R'); bb.put((byte) 'I');
-        bb.putShort((short) 1);
         short flags = 0;
         if (recenterFlagPackets > 0) {
             flags = 1;
             recenterFlagPackets--;
         }
-        bb.putShort(flags);
-        bb.putLong(System.nanoTime() / 1000L);
-
-        bb.putFloat(qw);
-        bb.putFloat(qx);
-        bb.putFloat(qy);
-        bb.putFloat(qz);
-
-        bb.putFloat(gx); bb.putFloat(gy); bb.putFloat(gz); // Gyro (rad/s in OpenVR world)
-        bb.putFloat(0f); bb.putFloat(0f); bb.putFloat(0f); // Accel
-        bb.putFloat(30.0f); // Temp
-
-        int cs = 0;
-        for (int i = 0; i < 60; i++) {
-            cs ^= (packetBuffer[i] & 0xFF);
-            cs = ((cs << 1) | (cs >>> 31));
-        }
-        bb.putInt(cs);
+        KvriPacket.write(packetBuffer, flags, System.nanoTime() / 1000L, qw, qx, qy, qz, gx, gy, gz);
 
         try {
-            DatagramPacket pkt = new DatagramPacket(packetBuffer, 64, pcAddress, imuPort);
-            imuSocket.send(pkt);
+            DatagramPacket pkt = new DatagramPacket(packetBuffer, KvriPacket.SIZE, destination, imuPort);
+            sender.send(pkt);
             packetCounter++;
             activePackets = packetCounter;
         } catch (Exception ignored) {}
@@ -768,9 +781,10 @@ public class VRFusionService extends Service implements SensorEventListener {
             while (service.isMicStreaming) {
                 if (service.audioRecord == null) break;
                 int read = service.audioRecord.read(buffer, 0, buffer.length);
-                if (read > 0 && service.pcAddress != null && service.audioSocket != null) {
+                InetAddress destination = service.pcAddress;
+                if (read > 0 && destination != null && service.audioSocket != null) {
                     try {
-                        DatagramPacket packet = new DatagramPacket(buffer, read, service.pcAddress, service.audioPort);
+                        DatagramPacket packet = new DatagramPacket(buffer, read, destination, service.audioPort);
                         service.audioSocket.send(packet);
                     } catch (Exception ignored) {}
                 }
@@ -794,18 +808,20 @@ public class VRFusionService extends Service implements SensorEventListener {
 
     static class CommandWorker implements Runnable {
         private final VRFusionService service;
-        CommandWorker(VRFusionService service) {
+        private final DatagramSocket socket;
+        CommandWorker(VRFusionService service, DatagramSocket socket) {
             this.service = service;
+            this.socket = socket;
         }
 
         @Override
         public void run() {
             byte[] buf = new byte[1024];
-            while (service.isRunning) {
+            while (service.isRunning && !socket.isClosed()) {
                 try {
-                    if (service.cmdSocket == null || service.cmdSocket.isClosed()) break;
                     DatagramPacket packet = new DatagramPacket(buf, buf.length);
-                    service.cmdSocket.receive(packet);
+                    socket.receive(packet);
+                    if (socket.isClosed() || !service.isRunning) break;
                     String msg = new String(packet.getData(), packet.getOffset(), packet.getLength(), "UTF-8").trim();
                     String cmd = msg.startsWith("CMD:") ? msg.substring(4).trim() : msg;
                     if (!cmd.isEmpty() && !cmd.equalsIgnoreCase("PING") && !cmd.equalsIgnoreCase("GET_STAT")) {
@@ -814,7 +830,7 @@ public class VRFusionService extends Service implements SensorEventListener {
                     String resp = getStatusString();
                     byte[] respBytes = resp.getBytes("UTF-8");
                     DatagramPacket reply = new DatagramPacket(respBytes, respBytes.length, packet.getAddress(), packet.getPort());
-                    service.cmdSocket.send(reply);
+                    socket.send(reply);
                 } catch (Exception e) {
                     if (!service.isRunning) break;
                 }
@@ -824,17 +840,22 @@ public class VRFusionService extends Service implements SensorEventListener {
 
     static class TcpCommandWorker implements Runnable {
         private final VRFusionService service;
-        TcpCommandWorker(VRFusionService service) {
+        private final ServerSocket server;
+        TcpCommandWorker(VRFusionService service, ServerSocket server) {
             this.service = service;
+            this.server = server;
         }
 
         @Override
         public void run() {
-            while (service.isRunning) {
+            while (service.isRunning && !server.isClosed()) {
                 try {
-                    if (service.tcpCmdServer == null || service.tcpCmdServer.isClosed()) break;
-                    Socket client = service.tcpCmdServer.accept();
-                    new Thread(new TcpClientHandler(service, client)).start();
+                    Socket client = server.accept();
+                    if (server.isClosed() || !service.isRunning) {
+                        client.close();
+                        break;
+                    }
+                    new Thread(new TcpClientHandler(service, client, server)).start();
                 } catch (Exception e) {
                     if (!service.isRunning) break;
                 }
@@ -845,19 +866,21 @@ public class VRFusionService extends Service implements SensorEventListener {
     static class TcpClientHandler implements Runnable {
         private final VRFusionService service;
         private final Socket socket;
-        TcpClientHandler(VRFusionService service, Socket socket) {
+        private final ServerSocket server;
+        TcpClientHandler(VRFusionService service, Socket socket, ServerSocket server) {
             this.service = service;
             this.socket = socket;
+            this.server = server;
         }
 
         @Override
         public void run() {
-            try {
-                socket.setSoTimeout(2000);
+            try (Socket client = socket) {
+                client.setSoTimeout(2000);
                 BufferedReader reader = new BufferedReader(new InputStreamReader(socket.getInputStream(), "UTF-8"));
                 BufferedWriter writer = new BufferedWriter(new OutputStreamWriter(socket.getOutputStream(), "UTF-8"));
                 String line = reader.readLine();
-                if (line != null) {
+                if (line != null && !server.isClosed() && service.isRunning) {
                     String msg = line.trim();
                     String cmd = msg.startsWith("CMD:") ? msg.substring(4).trim() : msg;
                     if (!cmd.isEmpty() && !cmd.equalsIgnoreCase("PING") && !cmd.equalsIgnoreCase("GET_STAT")) {
@@ -867,7 +890,6 @@ public class VRFusionService extends Service implements SensorEventListener {
                     writer.write(resp);
                     writer.flush();
                 }
-                socket.close();
             } catch (Exception ignored) {}
         }
     }

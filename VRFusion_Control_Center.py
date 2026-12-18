@@ -19,8 +19,27 @@ VR_DIR = os.path.dirname(os.path.abspath(__file__))
 ADB_PATH = os.path.join(VR_DIR, "platform-tools", "adb.exe")
 PHONE_CMD_PORT = 9552
 DRIVER_CMD_PORT = 9555
-DEFAULT_SERIAL = "R5CRC476JPV"
 CREATE_NO_WINDOW = 0x08000000
+
+def _flag(value):
+    return value == "1"
+
+
+def _adb_serial_for_phone(output, phone_ip, requested_serial):
+    devices = []
+    for line in output.splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[1] == "device":
+            serial = parts[0]
+            if not serial.startswith("emulator-") and serial.split(":", 1)[0] != "192.168.31.124":
+                devices.append(serial)
+    if requested_serial:
+        return requested_serial if requested_serial in devices else None
+    matching = [serial for serial in devices if ":" in serial and serial.split(":", 1)[0] == phone_ip]
+    if len(matching) == 1:
+        return matching[0]
+    return devices[0] if len(devices) == 1 and ":" not in devices[0] else None
+
 
 class VRFusionControlCenter:
     def __init__(self, root):
@@ -31,10 +50,11 @@ class VRFusionControlCenter:
         self.root.configure(bg="#121318")
 
         # Connection & State
-        self.serial = DEFAULT_SERIAL
-        self.phone_ip = "192.168.31.6"
+        self.serial = None
+        self.phone_ip = os.environ.get("VRFUSION_PHONE_IP", "")
         self.connection_type = "NONE"
         self.imu_alive = False
+        self.radar_sample = None
         self.is_connected = False
         self.driver_connected = False
         self.polling_active = True
@@ -75,7 +95,6 @@ class VRFusionControlCenter:
 
         self._init_styles()
         self._build_ui()
-        self._detect_device()
 
         # Background telemetry poller
         self.telemetry_thread = threading.Thread(target=self._telemetry_worker, daemon=True)
@@ -394,7 +413,6 @@ class VRFusionControlCenter:
         self.radar_mode = 1
         self.floor_mode = 1
         self.cam_vr_on = False
-        self.obs_dist = 99.0
         self.btn_vr_radar = tk.Button(k_vr_row, text="🛡️ РАДАР В VR: АВТО", font=("Segoe UI", 8, "bold"),
                                       bg="#0f766e", fg="#ffffff", relief="flat", padx=4, pady=3, cursor="hand2",
                                       command=self.action_toggle_vr_radar)
@@ -410,7 +428,7 @@ class VRFusionControlCenter:
                                     command=self.action_toggle_vr_cam)
         self.btn_vr_cam.pack(side=tk.RIGHT, fill=tk.X, expand=True, padx=(2, 0))
 
-        self.lbl_obs_dist = tk.Label(kinect_card, text="Ближайший объект: чисто", font=("Segoe UI", 8, "bold"),
+        self.lbl_obs_dist = tk.Label(kinect_card, text="Радар: нет свежих данных", font=("Segoe UI", 8, "bold"),
                                      bg="#121318", fg="#94a3b8", anchor="w")
         self.lbl_obs_dist.pack(fill=tk.X, pady=(2, 0))
 
@@ -524,19 +542,25 @@ class VRFusionControlCenter:
     # ════════════════════════════════════════════════════════════════
     def action_start_vr(self):
         bat_path = os.path.join(VR_DIR, "Start_VR_Session.bat")
-        if os.path.exists(bat_path):
-            os.startfile(bat_path)
-            self.log("Запущен 1-Click лаунчер Start_VR_Session.bat")
-        else:
-            ps1_path = os.path.join(VR_DIR, "Start_VR_Session.ps1")
-            subprocess.Popen(["powershell", "-NoExit", "-ExecutionPolicy", "Bypass", "-File", ps1_path])
-            self.log("Запущен Start_VR_Session.ps1")
+        try:
+            if os.path.exists(bat_path):
+                os.startfile(bat_path)
+            else:
+                ps1_path = os.path.join(VR_DIR, "Start_VR_Session.ps1")
+                if not os.path.isfile(ps1_path):
+                    raise FileNotFoundError(ps1_path)
+                subprocess.Popen(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", ps1_path])
+            self.log("Запрошен запуск VR-сессии")
+        except OSError as exc:
+            self.log(f"Не удалось запустить VR-сессию: {exc}")
 
     def action_stop_vr(self):
         bat_path = os.path.join(VR_DIR, "Stop_VR_Session.bat")
-        if os.path.exists(bat_path):
+        try:
             os.startfile(bat_path)
-        self.log("Остановка всех процессов VR и трансляции...")
+            self.log("Запрошена остановка VR-сессии")
+        except OSError as exc:
+            self.log(f"Не удалось вызвать остановку VR-сессии: {exc}")
 
     def action_recenter(self):
         self.send_phone_command("RECENTER")
@@ -771,77 +795,6 @@ class VRFusionControlCenter:
     # ════════════════════════════════════════════════════════════════
     # Communication Layer (ADB + Direct Sockets)
     # ════════════════════════════════════════════════════════════════
-    def _detect_device(self):
-        def worker():
-            try:
-                # Disconnect stray TV
-                subprocess.run([ADB_PATH, "disconnect", "192.168.31.124:5555"],
-                               capture_output=True, timeout=2, creationflags=CREATE_NO_WINDOW)
-
-                res = subprocess.run([ADB_PATH, "devices"], capture_output=True, text=True,
-                                     timeout=3, creationflags=CREATE_NO_WINDOW)
-                lines = [l.strip() for l in res.stdout.splitlines() if "192.168.31.124" not in l]
-                usb_dev = None
-                for line in lines:
-                    parts = line.split()
-                    if len(parts) >= 2 and parts[1] == "device" and ":" not in parts[0]:
-                        usb_dev = parts[0]
-                        break
-
-                if usb_dev:
-                    self.serial = usb_dev
-                    self.connection_type = "USB"
-                    self.is_connected = True
-
-                    # Prime wireless adb port
-                    subprocess.run([ADB_PATH, "-s", self.serial, "tcpip", "5555"],
-                                   capture_output=True, timeout=2, creationflags=CREATE_NO_WINDOW)
-
-                    # Forward ports
-                    subprocess.run([ADB_PATH, "-s", self.serial, "forward", f"tcp:{PHONE_CMD_PORT}", f"tcp:{PHONE_CMD_PORT}"],
-                                   capture_output=True, timeout=2, creationflags=CREATE_NO_WINDOW)
-                    subprocess.run([ADB_PATH, "-s", self.serial, "forward", "tcp:6004", "tcp:6004"],
-                                   capture_output=True, timeout=2, creationflags=CREATE_NO_WINDOW)
-                    subprocess.run([ADB_PATH, "-s", self.serial, "forward", "tcp:9550", "tcp:9550"],
-                                   capture_output=True, timeout=2, creationflags=CREATE_NO_WINDOW)
-
-                    # Query real Wi-Fi IP from phone
-                    try:
-                        ip_res = subprocess.run([ADB_PATH, "-s", self.serial, "shell", "ip -4 addr show wlan0"],
-                                                capture_output=True, text=True, timeout=2, creationflags=CREATE_NO_WINDOW)
-                        import re
-                        m = re.search(r'inet\s+([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)', ip_res.stdout)
-                        if m:
-                            self.phone_ip = m.group(1)
-                    except Exception:
-                        pass
-
-                    # Wake up and ensure app is foreground
-                    subprocess.run([ADB_PATH, "-s", self.serial, "shell",
-                                    "input keyevent KEYCODE_WAKEUP; wm dismiss-keyguard; am start -n com.vrfusion.tracker/.MainActivity; am start-foreground-service -a com.vrfusion.tracker.START -n com.vrfusion.tracker/.VRFusionService --es extra_ip 192.168.31.2"],
-                                   capture_output=True, timeout=3, creationflags=CREATE_NO_WINDOW)
-
-                    self.log(f"Телефон подключен по USB ({self.serial}). IP: {self.phone_ip}")
-                else:
-                    # Wi-Fi mode
-                    subprocess.run([ADB_PATH, "connect", f"{self.phone_ip}:5555"],
-                                   capture_output=True, timeout=2, creationflags=CREATE_NO_WINDOW)
-                    self.serial = f"{self.phone_ip}:5555"
-                    self.connection_type = "WI-FI (ADB)"
-                    self.is_connected = True
-
-                    subprocess.run([ADB_PATH, "-s", self.serial, "forward", f"tcp:{PHONE_CMD_PORT}", f"tcp:{PHONE_CMD_PORT}"],
-                                   capture_output=True, timeout=2, creationflags=CREATE_NO_WINDOW)
-                    subprocess.run([ADB_PATH, "-s", self.serial, "shell",
-                                    "input keyevent KEYCODE_WAKEUP; wm dismiss-keyguard; am start -n com.vrfusion.tracker/.MainActivity; am start-foreground-service -a com.vrfusion.tracker.START -n com.vrfusion.tracker/.VRFusionService --es extra_ip 192.168.31.2"],
-                                   capture_output=True, timeout=3, creationflags=CREATE_NO_WINDOW)
-
-                    self.log(f"Телефон подключен по Wi-Fi ({self.phone_ip}:5555).")
-            except Exception as e:
-                self.log(f"Статус подключения: {e}")
-
-        threading.Thread(target=worker, daemon=True).start()
-
     def send_phone_command(self, cmd):
         def worker():
             data = (cmd + "\n").encode("utf-8")
@@ -902,17 +855,14 @@ class VRFusionControlCenter:
     def send_driver_command(self, cmd):
         def worker():
             try:
-                s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-                s.settimeout(0.3)
-                s.sendto(cmd.encode("utf-8"), ("127.0.0.1", DRIVER_CMD_PORT))
-                resp, _ = s.recvfrom(512)
-                s.close()
+                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                    s.settimeout(0.3)
+                    s.connect(("127.0.0.1", DRIVER_CMD_PORT))
+                    s.send(cmd.encode("utf-8"))
+                    resp = s.recv(1024)
                 resp_str = resp.decode("utf-8", errors="ignore")
                 if resp_str.startswith("STAT:"):
                     self._parse_stat(resp_str)
-                    self.driver_connected = True
-                elif resp_str.startswith("OK"):
-                    self.driver_connected = True
             except Exception:
                 pass
 
@@ -922,24 +872,19 @@ class VRFusionControlCenter:
     # Telemetry Poller
     # ════════════════════════════════════════════════════════════════
     def _telemetry_worker(self):
-        adb_check_counter = 0
+        adb_check_counter = 3
         while self.polling_active:
             # 1. Query SteamVR driver via UDP port 9555
-            driver_ok = False
+            resp_str = ""
             try:
-                d = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-                d.settimeout(0.3)
-                d.sendto(b"GET_STAT", ("127.0.0.1", DRIVER_CMD_PORT))
-                resp, _ = d.recvfrom(512)
-                d.close()
-                if resp:
-                    resp_str = resp.decode("utf-8", errors="ignore")
-                    if resp_str.startswith("STAT:"):
-                        self._parse_stat(resp_str)
-                    driver_ok = True
-            except Exception:
+                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as d:
+                    d.settimeout(0.3)
+                    d.connect(("127.0.0.1", DRIVER_CMD_PORT))
+                    d.send(b"GET_STAT")
+                    resp_str = d.recv(1024).decode("utf-8", errors="ignore")
+            except OSError:
                 pass
-            self.driver_connected = driver_ok
+            driver_ok = self._parse_stat(resp_str)
 
             # Poll real phone battery every 5 seconds via ADB
             now_t = time.time()
@@ -977,112 +922,83 @@ class VRFusionControlCenter:
                 if self.connection_type == "NONE":
                     self.connection_type = "WI-FI"
 
-            # 2. Check phone presence every 1.6 seconds via ADB
+            # 2. Observe ADB devices, but leave forwarding and app startup to the launcher.
             adb_check_counter += 1
             if adb_check_counter >= 4:
                 adb_check_counter = 0
-                try:
-                    res = subprocess.run([ADB_PATH, "devices"], capture_output=True, text=True,
-                                         timeout=1.5, creationflags=CREATE_NO_WINDOW)
-                    lines = [l.strip() for l in res.stdout.splitlines() if "192.168.31.124" not in l]
-                    usb_found = None
-                    wifi_found = None
-                    for line in lines:
-                        parts = line.split()
-                        if len(parts) >= 2 and parts[1] == "device":
-                            dev_id = parts[0]
-                            if ":" not in dev_id:
-                                usb_found = dev_id
-                            elif self.phone_ip in dev_id:
-                                wifi_found = dev_id
-
-                    if usb_found:
-                        self.serial = usb_found
-                        self.connection_type = "USB"
-                        self.is_connected = True
-                    elif wifi_found:
-                        self.serial = wifi_found
-                        self.connection_type = "WI-FI (ADB)"
-                        self.is_connected = True
-                    else:
-                        # Auto-reconnect wireless ADB if disconnected
-                        if not self.is_connected:
-                            try:
-                                subprocess.run([ADB_PATH, "connect", f"{self.phone_ip}:5555"],
-                                               capture_output=True, timeout=1.0, creationflags=CREATE_NO_WINDOW)
-                            except Exception:
-                                pass
-                        if getattr(self, 'imu_alive', False):
-                            self.connection_type = "WI-FI"
-                            self.is_connected = True
-                        else:
-                            self.connection_type = "NONE"
-                            self.is_connected = False
-                except Exception:
-                    if getattr(self, 'imu_alive', False):
-                        self.connection_type = "WI-FI"
-                        self.is_connected = True
-                    else:
-                        self.is_connected = False
+                self.serial = None
+                if os.path.isfile(ADB_PATH):
+                    try:
+                        res = subprocess.run([ADB_PATH, "devices"], capture_output=True, text=True,
+                                             timeout=1.5, creationflags=CREATE_NO_WINDOW)
+                        if res.returncode == 0:
+                            self.serial = _adb_serial_for_phone(
+                                res.stdout, self.phone_ip, os.environ.get("VRFUSION_ADB_SERIAL")
+                            )
+                    except (OSError, subprocess.SubprocessError):
+                        pass
+                if self.serial:
+                    self.connection_type = "WI-FI (ADB)" if ":" in self.serial else "USB"
+                else:
+                    self.connection_type = "WI-FI" if self.imu_alive else "NONE"
+                self.is_connected = self.connection_type != "NONE"
 
             self.root.after(0, self._update_gui_telemetry)
             time.sleep(0.4)
 
     def _parse_stat(self, stat_str):
-        try:
-            body = stat_str.strip()
-            if body.startswith("STAT:"):
-                body = body[5:]
-            parts = body.split(";")
-            for p in parts:
-                if "=" in p:
-                    k, v = p.split("=", 1)
-                    k = k.strip().upper()
-                    v = v.strip()
-                    if k == "YAW":
-                        self.yaw = float(v)
-                    elif k == "PITCH":
-                        self.pitch = float(v)
-                    elif k == "ROLL":
-                        self.roll = float(v)
-                    elif k == "BATT":
-                        self.batt = int(v)
-                    elif k == "KINECT":
-                        self.kinect_tracking = (v == "1")
-                    elif k == "KMIRROR":
-                        self.kinect_mirror = (v == "1")
-                    elif k == "TILT":
-                        self.kinect_tilt = int(v)
-                    elif k == "SEATED":
-                        self.kinect_seated = (v == "1")
-                    elif k == "HEIGHT":
-                        self.kinect_height = float(v)
-                    elif k == "AUTOTILT":
-                        self.kinect_auto_tilt = (v == "1")
-                    elif k == "CAM":
-                        self.cam_mode = int(v)
-                    elif k == "KX":
-                        self.kinect_ax = float(v)
-                    elif k == "KY":
-                        self.kinect_ay = float(v)
-                    elif k == "KZ":
-                        self.kinect_az = float(v)
-                    elif k == "KPITCH":
-                        self.kinect_pitch = float(v)
-                    elif k == "KROLL":
-                        self.kinect_roll = float(v)
-                    elif k == "MLOCK":
-                        self.kinect_motor_locked = (v == "1")
-                    elif k == "PHONE_IP":
-                        if v and not v.startswith("127."):
-                            self.phone_ip = v
-                    elif k == "IMU_ALIVE":
-                        self.imu_alive = (v == "1")
-                    elif k == "OBS":
-                        self.obs_dist = float(v)
+        self.driver_connected = stat_str.startswith("STAT:")
+        self.imu_alive = False
+        self.kinect_tracking = False
+        self.radar_sample = None
+        fields = {}
+        if self.driver_connected:
+            for item in stat_str[5:].strip().split(";"):
+                key, sep, value = item.partition("=")
+                if sep:
+                    fields[key.strip().upper()] = value.strip()
 
-        except Exception:
+        try:
+            self.imu_alive = fields.get("IMU_ALIVE") == "1" and 0 <= int(fields.get("IMU_AGE", "0")) < 2000
+        except ValueError:
+            self.imu_alive = False
+        if not self.imu_alive and self.connection_type == "WI-FI":
+            self.connection_type = "NONE"
+            self.is_connected = False
+        self.kinect_tracking = fields.get("KINECT") == "1"
+        try:
+            age = int(fields["OBS_AGE"])
+            distance = float(fields["OBS"])
+            if 0 <= age < 1000 and 0 <= distance <= 99:
+                self.radar_sample = (distance, time.monotonic() + (1000 - age) / 1000)
+        except (KeyError, ValueError):
+            # Older drivers and incomplete replies do not prove a clear radar.
             pass
+
+        for key, attr, cast in (
+            ("YAW", "yaw", float), ("PITCH", "pitch", float), ("ROLL", "roll", float),
+            ("BATT", "batt", int), ("KMIRROR", "kinect_mirror", _flag),
+            ("TILT", "kinect_tilt", int), ("SEATED", "kinect_seated", _flag),
+            ("HEIGHT", "kinect_height", float), ("AUTOTILT", "kinect_auto_tilt", _flag),
+            ("CAM", "cam_mode", int), ("KX", "kinect_ax", float), ("KY", "kinect_ay", float),
+            ("KZ", "kinect_az", float), ("KPITCH", "kinect_pitch", float),
+            ("KROLL", "kinect_roll", float), ("MLOCK", "kinect_motor_locked", _flag),
+        ):
+            if key in fields:
+                try:
+                    setattr(self, attr, cast(fields[key]))
+                except ValueError:
+                    pass
+        phone_ip = fields.get("PHONE_IP", "")
+        if phone_ip and not phone_ip.startswith("127."):
+            self.phone_ip = phone_ip
+        return self.driver_connected
+
+    def _current_obstacle_distance(self):
+        sample = self.radar_sample
+        if self.driver_connected and sample is not None and time.monotonic() < sample[1]:
+            return sample[0]
+        return None
 
     def _update_gui_telemetry(self):
         if self.is_connected:
@@ -1138,13 +1054,15 @@ class VRFusionControlCenter:
             self.btn_cam_mode.config(text=f"📷 КАМЕРА: {cam_names[self.cam_mode]}")
 
         if hasattr(self, 'lbl_obs_dist'):
-            d = getattr(self, 'obs_dist', 99.0)
-            if d < 0.85:
+            d = self._current_obstacle_distance()
+            if d is None:
+                self.lbl_obs_dist.config(text="Радар: нет свежих данных", fg="#fbbf24")
+            elif d < 0.85:
                 self.lbl_obs_dist.config(text=f"⚠ ПРЕПЯТСТВИЕ РЯДОМ: {d:.2f} м", fg="#f87171")
-            elif d < 5.0:
+            elif d < 99.0:
                 self.lbl_obs_dist.config(text=f"Ближайший объект: {d:.2f} м", fg="#34d399")
             else:
-                self.lbl_obs_dist.config(text="Ближайший объект: чисто", fg="#94a3b8")
+                self.lbl_obs_dist.config(text="Радар: препятствия не обнаружены", fg="#94a3b8")
 
         if self.cam_preview_proc and self.cam_preview_proc.poll() is not None:
             self.cam_preview_proc = None

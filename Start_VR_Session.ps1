@@ -1,324 +1,338 @@
-# VRFusion 1-Click VR Launcher & Streamer
-# Samsung S21 FE + SteamVR + Kinect 360 FBT + 120Hz NVENC Stereo Stream
+param(
+    [switch]$Stop,
+    [string]$PhoneAddress = $env:VRFUSION_PHONE_IP,
+    [string]$PcAddress = $env:VRFUSION_PC_IP,
+    [string]$AdbSerial = $env:VRFUSION_ADB_SERIAL
+)
 
-$ErrorActionPreference = 'Continue'
-$vrDir = $PSScriptRoot
-if (!$vrDir) { $vrDir = (Get-Location).Path }
-Set-Location $vrDir
+$ErrorActionPreference = 'Stop'
+$root = $PSScriptRoot
+$keyPath = [IO.Path]::GetFullPath($root)
+if ($env:OS -eq 'Windows_NT') { $keyPath = $keyPath.ToUpperInvariant() }
+$hash = [Security.Cryptography.SHA256]::Create()
+try { $key = [BitConverter]::ToString($hash.ComputeHash([Text.Encoding]::UTF8.GetBytes($keyPath))).Replace('-', '') }
+finally { $hash.Dispose() }
+$state = Join-Path ([IO.Path]::GetTempPath()) "vrfusion-$key.session"
+$gate = [Threading.Mutex]::new($false, "VRFusion-Gate-$key")
+$owner = [Threading.Mutex]::new($false, "VRFusion-Owner-$key")
 
-try {
-    if ($Host.UI.RawUI) {
-        $buf = $Host.UI.RawUI.BufferSize
-        if ($buf.Width -lt 125) {
-            $buf.Width = 125
-            $Host.UI.RawUI.BufferSize = $buf
+function Enter-Lock($Mutex, [int]$Timeout) {
+    try { return $Mutex.WaitOne($Timeout) }
+    catch [Threading.AbandonedMutexException] { return $true }
+}
+
+if ($Stop) {
+    try {
+        if (!(Enter-Lock $gate 5000)) { throw 'Timed out waiting for session startup.' }
+        try {
+            if (Enter-Lock $owner 0) {
+                $owner.ReleaseMutex()
+                Write-Host 'No running VRFusion session.'
+                exit 0
+            }
+            $token = [IO.File]::ReadAllText($state)
+            if ($token -notmatch '^[a-f0-9]{32}$') { throw 'Invalid VRFusion session state.' }
+            $request = "$state.$token.stop"
+            [IO.File]::WriteAllText($request, '')
+        } finally { $gate.ReleaseMutex() }
+        $timer = [Diagnostics.Stopwatch]::StartNew()
+        while ([IO.File]::Exists($request) -and $timer.Elapsed.TotalSeconds -lt 15) {
+            Start-Sleep -Milliseconds 100
         }
-        $win = $Host.UI.RawUI.WindowSize
-        if ($win.Width -lt 120) {
-            $win.Width = 120
-            $Host.UI.RawUI.WindowSize = $win
+        if ([IO.File]::Exists($request)) { throw 'Stop requested, but the launcher has not confirmed cleanup.' }
+        Write-Host 'VRFusion stream stopped.'
+        exit 0
+    } catch { Write-Error $_ -ErrorAction Continue; exit 1 }
+    finally { $owner.Dispose(); $gate.Dispose() }
+}
+
+function Test-Cancelled { return ($request -and [IO.File]::Exists($request)) }
+function Wait-Session([int]$Milliseconds) {
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    while (!(Test-Cancelled) -and $timer.ElapsedMilliseconds -lt $Milliseconds) {
+        Start-Sleep -Milliseconds 50
+    }
+}
+
+function Confirm-IPv4([string]$Address) {
+    $parsed = $null
+    if ($Address -notmatch '^\d{1,3}(\.\d{1,3}){3}$' -or
+        ![Net.IPAddress]::TryParse($Address, [ref]$parsed) -or
+        [Net.IPAddress]::IsLoopback($parsed) -or $parsed.Equals([Net.IPAddress]::Any)) {
+        throw "Expected a non-loopback IPv4 address, got '$Address'."
+    }
+    return $parsed.ToString()
+}
+
+function Get-AdbDevices([string]$Adb) {
+    $rows = @(& $Adb devices)
+    if ($LASTEXITCODE -eq 0) {
+        $rows | ForEach-Object {
+            if ($_ -match '^(\S+)\s+device(?:\s|$)') { $matches[1] }
         }
     }
-} catch {}
+}
 
-Write-Host '======================================================' -ForegroundColor Cyan
-Write-Host '         VRFUSION UNIFIED VR SYSTEM 1-CLICK           ' -ForegroundColor Green
-Write-Host '======================================================' -ForegroundColor Cyan
-Write-Host ''
+function Find-ConnectedPhone([string[]]$Devices, [string]$Address) {
+    $Devices | Where-Object { $_ -match ('^{0}:\d+$' -f [regex]::Escape($Address)) } | Select-Object -First 1
+}
 
-$adb = Join-Path $vrDir 'platform-tools\adb.exe'
-$ffmpeg = Join-Path $vrDir 'ffmpeg.exe'
-# Stop any orphaned ffmpeg processes from previous sessions
-Stop-Process -Name ffmpeg -Force -ErrorAction SilentlyContinue
+function Find-ReleaseExe([string]$Name) {
+    return @((Join-Path $root "$Name.exe"), (Join-Path $root "$Name/target/release/$Name.exe")) |
+        Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+}
 
-# Disconnect any stray TV device (192.168.31.124) from ADB
-& $adb disconnect 192.168.31.124:5555 2>$null | Out-Null
-
-$defaultPhoneIp = '192.168.31.6'
-$phoneWifiIp = $defaultPhoneIp
-
-# Check currently attached ADB devices
-$devs = @(& $adb devices | Where-Object { $_ -match "\bdevice\b" -and $_ -notmatch "List of" -and $_ -notmatch "192\.168\.31\.124" })
-
-# Check if there is a physical USB device (serial has no colon or dot)
-$usbDev = $devs | Where-Object { $_ -notmatch ":" } | ForEach-Object { ($_ -split '\s+')[0] } | Select-Object -First 1
-
-if ($usbDev) {
-    $serial = $usbDev
-    $isUsbMode = $true
-    Write-Host "[+] USB podklyuchenie obnaruzheno: $serial" -ForegroundColor Green
-
-    # Forward ports for USB low latency & 0 packet loss
-    Write-Host '[1/5] Probros USB portov (6004, 9550, 9552)...' -ForegroundColor Yellow
-    & $adb -s $serial forward tcp:6004 tcp:6004
-    & $adb -s $serial forward tcp:9550 tcp:9550
-    & $adb -s $serial forward tcp:9552 tcp:9552
-
-    # Query real phone Wi-Fi IP dynamically from device
+function Stop-OwnedProcess($Process) {
+    if ($null -eq $Process) { return }
     try {
-        $ipOut = & $adb -s $serial shell "ip -4 addr show wlan0"
-        if ($ipOut -match 'inet\s+([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)') {
-            $phoneWifiIp = $matches[1]
+        if (!$Process.HasExited) {
+            try { $Process.Kill() }
+            catch [InvalidOperationException] { if (!$Process.HasExited) { throw } }
         }
-    } catch {}
-    Write-Host "Wi-Fi IP telefona: $phoneWifiIp" -ForegroundColor Cyan
+        if (!$Process.WaitForExit(3000)) { throw 'A VRFusion child did not exit within three seconds.' }
+    } finally { $Process.Dispose() }
+}
 
-    # Wake up, unlock and launch app on phone
-    Write-Host '[2/5] Zapusk prilozheniya VRFusion na telefone (USB)...' -ForegroundColor Yellow
-    & $adb -s $serial shell 'input keyevent KEYCODE_WAKEUP; wm dismiss-keyguard; am start -n com.vrfusion.tracker/.MainActivity; am start-foreground-service -a com.vrfusion.tracker.START -n com.vrfusion.tracker/.VRFusionService --es extra_ip 192.168.31.2'
+$owned = $false
+$request = $null
+$ffmpegProcess = $null
+$overlayProcess = $null
+$forwards = @()
+$serial = $null
+$result = 0
 
-    $target = 'tcp://127.0.0.1:6004'
-    Write-Host "[OK] Rezhim svyazi: USB (127.0.0.1:6004) - 0 poter, 120 FPS!" -ForegroundColor Green
-} else {
-    $isUsbMode = $false
-    Write-Host "[!] USB kabel ne obnaruzhen. Rabotaem v besprovodnom rezhime WI-FI!" -ForegroundColor Yellow
+try {
+    # Never signal a later session: the state file names a fresh token per run.
+    if (!(Enter-Lock $gate 5000)) { throw 'Timed out waiting for session startup.' }
+    try {
+        if (!(Enter-Lock $owner 0)) { Write-Host 'VRFusion is already running.'; exit 0 }
+        $owned = $true
+        $token = [Guid]::NewGuid().ToString('N')
+        $request = "$state.$token.stop"
+        [IO.File]::WriteAllText($state, $token)
+    } finally { $gate.ReleaseMutex() }
 
-    # Attempt to connect Wireless ADB to phone
-    Write-Host "Podklyuchenie Wireless ADB k ${phoneWifiIp}:5555..." -ForegroundColor Cyan
-    & $adb connect "${phoneWifiIp}:5555" 2>$null | Out-Null
-    Start-Sleep -Milliseconds 400
-
-    $wifiDev = @(& $adb devices | Where-Object { $_ -match [regex]::Escape("${phoneWifiIp}:5555") -and $_ -match "\bdevice\b" })
-
-    # If port 5555 failed (e.g. after phone reboot), discover dynamic Wireless Debugging port via mDNS
-    if ($wifiDev.Count -eq 0) {
-        $mdnsOut = @(& $adb mdns services 2>$null)
-        $mdnsMatch = $mdnsOut | Where-Object { $_ -match '_adb-tls-connect\._tcp' -and $_ -notmatch '192\.168\.31\.124' } | Select-Object -First 1
-        if ($mdnsMatch -and $mdnsMatch -match '([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+):([0-9]+)') {
-            $phoneWifiIp = $matches[1]
-            $tlsEndpoint = "$($matches[1]):$($matches[2])"
-            Write-Host "[i] Nayden Wireless Debugging po mDNS ($tlsEndpoint), vklyuchaem tcpip 5555..." -ForegroundColor Cyan
-            & $adb connect $tlsEndpoint 2>$null | Out-Null
-            Start-Sleep -Milliseconds 500
-            $tlsDev = @(& $adb devices | Where-Object { $_ -match [regex]::Escape($tlsEndpoint) -and $_ -match "\bdevice\b" })
-            if ($tlsDev.Count -gt 0) {
-                & $adb -s $tlsEndpoint tcpip 5555 2>$null | Out-Null
-                Start-Sleep -Milliseconds 1500
-                & $adb disconnect $tlsEndpoint 2>$null | Out-Null
-                & $adb connect "${phoneWifiIp}:5555" 2>$null | Out-Null
-                Start-Sleep -Milliseconds 400
-                $wifiDev = @(& $adb devices | Where-Object { $_ -match [regex]::Escape("${phoneWifiIp}:5555") -and $_ -match "\bdevice\b" })
-                if ($wifiDev.Count -eq 0) {
-                    # Fallback: reconnect directly to TLS endpoint if 5555 did not come up
-                    & $adb connect $tlsEndpoint 2>$null | Out-Null
-                    Start-Sleep -Milliseconds 300
-                    $wifiDev = @(& $adb devices | Where-Object { $_ -match [regex]::Escape($tlsEndpoint) -and $_ -match "\bdevice\b" })
-                    if ($wifiDev.Count -gt 0) { $serial = $tlsEndpoint }
+    $ffmpeg = Join-Path $root 'ffmpeg.exe'
+    if (!(Test-Path -LiteralPath $ffmpeg -PathType Leaf)) {
+        $ffmpegCommand = Get-Command 'ffmpeg.exe' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        if (!$ffmpegCommand) { throw 'FFmpeg with NVENC not found. Put ffmpeg.exe next to the launcher or on PATH.' }
+        $ffmpeg = $ffmpegCommand.Source
+    }
+    if (Test-Cancelled) { exit 0 }
+    if (Get-Process -Name 'VRFusion_Server' -ErrorAction SilentlyContinue) {
+        throw 'Close the standalone VRFusion_Server before starting the SteamVR driver; both use the same Kinect and IMU port.'
+    }
+    $adb = Join-Path $root 'platform-tools/adb.exe'
+    $hasAdb = Test-Path -LiteralPath $adb -PathType Leaf
+    $devices = if ($hasAdb) { @(Get-AdbDevices $adb) } else { @() }
+    if (Test-Cancelled) { exit 0 }
+    if ($AdbSerial) {
+        if ($AdbSerial -notin $devices) { throw 'Selected ADB device is not connected/authorized.' }
+        $serial = $AdbSerial
+    } elseif (!$PhoneAddress) {
+        # The old launcher explicitly excluded a known TV. Do not select any
+        # network endpoint implicitly; use the phone IP or exact ADB serial.
+        $usbDevices = @($devices | Where-Object { $_ -notmatch '[:.]' -and $_ -notmatch '^emulator-' })
+        if ($usbDevices.Count -gt 1) { throw 'Multiple ADB devices found. Set VRFUSION_ADB_SERIAL or VRFUSION_PHONE_IP.' }
+        if ($usbDevices.Count -eq 1) { $serial = $usbDevices[0] }
+    } else {
+        $PhoneAddress = Confirm-IPv4 $PhoneAddress
+        if ($hasAdb) {
+            $serial = Find-ConnectedPhone $devices $PhoneAddress
+            if (!$serial) {
+                & $adb connect "$($PhoneAddress):5555" | Out-Null
+                $serial = Find-ConnectedPhone @(Get-AdbDevices $adb) $PhoneAddress
+            }
+            if (!$serial -and !(Test-Cancelled)) {
+                $mdnsRows = @(& $adb mdns services)
+                if ($LASTEXITCODE -eq 0) {
+                    $endpointPattern = '_adb-tls-connect\._tcp\.?\s+({0}:\d+)(?:\s|$)' -f [regex]::Escape($PhoneAddress)
+                    $endpoint = $mdnsRows | ForEach-Object {
+                        if ($_ -match $endpointPattern) { $matches[1] }
+                    } | Select-Object -First 1
+                    if ($endpoint) {
+                        & $adb connect $endpoint | Out-Null
+                        $serial = Find-ConnectedPhone @(Get-AdbDevices $adb) $PhoneAddress
+                    }
                 }
             }
         }
     }
+    if (!$PhoneAddress -and $serial) {
+        if ($serial -match '^(\d+\.\d+\.\d+\.\d+):\d+$') { $PhoneAddress = $matches[1] }
+        else {
+            $deviceIp = (& $adb -s $serial shell 'ip -4 addr show wlan0') -join ' '
+            if ($deviceIp -match '\binet\s+(\d+\.\d+\.\d+\.\d+)/') { $PhoneAddress = $matches[1] }
+        }
+    }
+    if (!$PhoneAddress) {
+        throw 'No phone Wi-Fi address found. Connect a phone with ADB or set VRFUSION_PHONE_IP and open VRFusion on the phone. USB forwards video/control, but IMU uses the network.'
+    }
+    $PhoneAddress = Confirm-IPv4 $PhoneAddress
+    if ($PcAddress) { $PcAddress = Confirm-IPv4 $PcAddress }
+    elseif ($serial) {
+        # UDP Connect selects the local route without sending a datagram.
+        $route = [Net.Sockets.UdpClient]::new()
+        try {
+            $route.Connect($PhoneAddress, 9550)
+            $PcAddress = Confirm-IPv4 ($route.Client.LocalEndPoint.Address.ToString())
+        } finally { $route.Close() }
+    }
 
-    if ($wifiDev.Count -gt 0) {
-        if (-not $serial) { $serial = "${phoneWifiIp}:5555" }
-        Write-Host "[+] Wireless ADB uspeshno podklyuchen: $serial" -ForegroundColor Green
-
-        # Forward command port 9552
-        & $adb -s $serial forward tcp:9552 tcp:9552 2>$null
-
-        # Wake up, dismiss lockscreen and launch VRFusion app over Wi-Fi
-        Write-Host '[2/5] Zapusk prilozheniya VRFusion na telefone (Wi-Fi ADB)...' -ForegroundColor Yellow
-        & $adb -s $serial shell 'input keyevent KEYCODE_WAKEUP; wm dismiss-keyguard; am start -n com.vrfusion.tracker/.MainActivity; am start-foreground-service -a com.vrfusion.tracker.START -n com.vrfusion.tracker/.VRFusionService --es extra_ip 192.168.31.2'
+    $isUsb = $serial -and $serial -notmatch '[:.]' -and $serial -notmatch '^emulator-'
+    $target = "tcp://$($PhoneAddress):6004"
+    if ($serial) {
+        if ($isUsb) {
+            # ADB TCP cannot forward the phone-to-PC UDP IMU channel.
+            foreach ($port in @(6004, 9552)) {
+                if (Test-Cancelled) { exit 0 }
+                & $adb -s $serial forward --no-rebind "tcp:$port" "tcp:$port" | Out-Null
+                if ($LASTEXITCODE -ne 0) { throw "Cannot create ADB TCP forward for port $port." }
+                $forwards += $port
+            }
+            $target = 'tcp://127.0.0.1:6004'
+        }
+        if (Test-Cancelled) { exit 0 }
+        & $adb -s $serial shell "input keyevent KEYCODE_WAKEUP; wm dismiss-keyguard; am start -n com.vrfusion.tracker/.MainActivity && am start-foreground-service -a com.vrfusion.tracker.START -n com.vrfusion.tracker/.VRFusionService --es extra_ip $PcAddress" | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw 'ADB could not launch VRFusion on the phone.' }
     } else {
-        Write-Host "[i] Wireless ADB ne otvetil. Ozhidanie pryamogo Wi-Fi soedineniya..." -ForegroundColor DarkYellow
+        Write-Host "Using Wi-Fi: open VRFusion on $PhoneAddress and configure the PC address on the phone."
     }
 
-    $target = "tcp://${phoneWifiIp}:6004"
-    Write-Host "[OK] Rezhim svyazi: WI-FI DIRECT ($target) - 120 FPS NVENC Stereo!" -ForegroundColor Green
-}
-
-# 3. Stop standalone server to ensure driver_vrfusion.dll has exclusive Kinect 360 & Port 9550 access
-Write-Host '[3/5] Podgotovka drayvera VRFusion (Kinect 360 FBT + 120Hz IMU)...' -ForegroundColor Yellow
-Stop-Process -Name 'VRFusion_Server' -Force -ErrorAction SilentlyContinue
-
-# 4. Start SteamVR
-$steamChap = 'C:\Program Files (x86)\Steam\config\chaperone_info.vrchap'
-$repoChap  = Join-Path $PSScriptRoot 'chaperone_info.vrchap'
-if ((Test-Path $repoChap) -and !(Test-Path $steamChap)) {
-    Copy-Item $repoChap $steamChap -Force -ErrorAction SilentlyContinue
-}
-Write-Host '[4/5] Zapusk SteamVR...' -ForegroundColor Yellow
-$vrProc = Get-Process -Name 'vrcompositor' -ErrorAction SilentlyContinue
-if (!$vrProc) {
-    Start-Process -FilePath 'C:\Program Files (x86)\Steam\steam.exe' -ArgumentList '-applaunch 250820'
-    Write-Host 'Ozhidanie inicializacii SteamVR (6 sek)...' -ForegroundColor Gray
-    Start-Sleep -Seconds 6
-}
-
-# Launch Rust VR Safety & Proximity Radar Overlay (vrfusion_overlay.exe)
-$overlayExe = Join-Path $PSScriptRoot 'vrfusion_overlay\target\release\vrfusion_overlay.exe'
-if ((Test-Path $overlayExe) -and !(Get-Process -Name 'vrfusion_overlay' -ErrorAction SilentlyContinue)) {
-    Write-Host '[+] Zapusk Rust VR Overlay (radar prepyatstviy i pol v VR)...' -ForegroundColor Cyan
-    Start-Process -FilePath $overlayExe -WorkingDirectory $PSScriptRoot -WindowStyle Hidden
-}
-
-# Auto-launch VRFusion Control Center UI (Native Rust GPU UI preferred, fallback to Python)
-$uiExe = Join-Path $PSScriptRoot 'vrfusion_ui\target\release\vrfusion_ui.exe'
-if (Test-Path $uiExe) {
-    if (!(Get-Process -Name 'vrfusion_ui' -ErrorAction SilentlyContinue)) {
-        Write-Host '[+] Zapusk novogo Rust UI menyu (vrfusion_ui.exe)...' -ForegroundColor Cyan
-        Start-Process -FilePath $uiExe -WorkingDirectory $PSScriptRoot
-    }
-} else {
-    $uiVisible = Get-Process -Name 'python','pythonw' -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowTitle -match 'VRFusion' }
-    if (!$uiVisible) {
-        $ccPy = Join-Path $PSScriptRoot 'VRFusion_Control_Center.py'
-        if (Test-Path $ccPy) {
-            Write-Host '[+] Zapusk UI menyu upravleniya (VRFusion Control Center)...' -ForegroundColor Cyan
-            $pyw = Get-Command pythonw -ErrorAction SilentlyContinue
-            if ($pyw) {
-                Start-Process -FilePath $pyw.Source -ArgumentList "`"$ccPy`"" -WorkingDirectory $PSScriptRoot
-            } else {
-                Start-Process -FilePath 'python' -ArgumentList "`"$ccPy`"" -WorkingDirectory $PSScriptRoot -WindowStyle Minimized
+    if (Test-Cancelled) { exit 0 }
+    if (!(Get-Process -Name 'vrcompositor' -ErrorAction SilentlyContinue)) {
+        $steamPath = $env:VRFUSION_STEAM_EXE
+        if (!$steamPath -and $env:OS -eq 'Windows_NT') {
+            $steam = Get-ItemProperty -Path 'HKCU:\Software\Valve\Steam' -ErrorAction SilentlyContinue
+            if ($steam.SteamExe) { $steamPath = $steam.SteamExe }
+            elseif ([Environment]::GetEnvironmentVariable('ProgramFiles(x86)')) {
+                $steamPath = Join-Path ([Environment]::GetEnvironmentVariable('ProgramFiles(x86)')) 'Steam/steam.exe'
             }
         }
-    }
-}
-
-# 5. Connect to SteamVR Stereo Named Pipe (\\.\pipe\vrfusion_stream)
-Write-Host '[5/5] Podklyuchenie k pryamomu stereo-kanalu SteamVR (Named Pipe)...' -ForegroundColor Yellow
-$pipePath = '\\.\pipe\vrfusion_stream'
-
-# Wait for phone video receiver port 6004 to be ready (prevents ffmpeg connection drops)
-$checkHost = if ($target -match '//([^:]+):') { $matches[1] } else { '127.0.0.1' }
-Write-Host "Proverka gotovnosti videopriyomnika ($checkHost : 6004)..." -ForegroundColor Gray
-$portReady = $false
-for ($i = 0; $i -lt 16; $i++) {
-    try {
-        $sock = New-Object System.Net.Sockets.TcpClient
-        $iar = $sock.BeginConnect($checkHost, 6004, $null, $null)
-        if ($iar.AsyncWaitHandle.WaitOne(400, $false) -and $sock.Connected) {
-            $sock.EndConnect($iar)
-            $sock.Close()
-            $portReady = $true
-            break
+        if (!$steamPath -or !(Test-Path -LiteralPath $steamPath -PathType Leaf)) {
+            throw 'Steam executable not found. Open SteamVR or set VRFUSION_STEAM_EXE.'
         }
-        $sock.Close()
-    } catch {}
-    Start-Sleep -Milliseconds 400
-}
+        $steamChap = Join-Path (Split-Path -Parent $steamPath) 'config/chaperone_info.vrchap'
+        $repoChap = Join-Path $root 'chaperone_info.vrchap'
+        if ((Test-Path -LiteralPath $repoChap) -and !(Test-Path -LiteralPath $steamChap) -and
+            (Test-Path -LiteralPath (Split-Path -Parent $steamChap))) {
+            Copy-Item -LiteralPath $repoChap -Destination $steamChap -ErrorAction SilentlyContinue
+        }
+        Start-Process -FilePath $steamPath -ArgumentList '-applaunch 250820'
+        Wait-Session 6000
+    }
+    if (Test-Cancelled) { exit 0 }
 
-if ($portReady) {
-    Write-Host "[OK] Videopriyomnik telefona gotov k priyomu 120 FPS potoka!" -ForegroundColor Green
-} else {
-    Write-Host "[!] Port 6004 eshche ne otvechaet, popytka pryamogo podklyucheniya..." -ForegroundColor DarkYellow
-}
+    $overlayExe = Find-ReleaseExe 'vrfusion_overlay'
+    if ($overlayExe -and !(Get-Process -Name 'vrfusion_overlay' -ErrorAction SilentlyContinue)) {
+        $overlayProcess = Start-Process -FilePath $overlayExe -WorkingDirectory $root -WindowStyle Hidden -PassThru
+    }
+    $uiExe = Find-ReleaseExe 'vrfusion_ui'
+    if ($uiExe) {
+        if (!(Get-Process -Name 'vrfusion_ui' -ErrorAction SilentlyContinue)) {
+            Start-Process -FilePath $uiExe -WorkingDirectory $root
+        }
+    } else {
+        $uiVisible = Get-Process -Name 'python','pythonw' -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowTitle -match 'VRFusion' }
+        $ccPy = Join-Path $root 'VRFusion_Control_Center.py'
+        if (!$uiVisible -and (Test-Path -LiteralPath $ccPy)) {
+            $pyw = Get-Command pythonw -ErrorAction SilentlyContinue
+            if ($pyw) { Start-Process -FilePath $pyw.Source -ArgumentList ('"{0}"' -f $ccPy) -WorkingDirectory $root }
+            else { Start-Process -FilePath 'python' -ArgumentList ('"{0}"' -f $ccPy) -WorkingDirectory $root -WindowStyle Minimized }
+        }
+    }
 
-Write-Host ''
-Write-Host '======================================================' -ForegroundColor Green
-Write-Host ' Translyaciya 120 FPS NVENC Stereo na telefon aktivna!' -ForegroundColor Cyan
-Write-Host ' Na telefone vyvoditsya stereo 3D: 2340x1080 (oba glaza).' -ForegroundColor Cyan
-Write-Host ' Pervyy zapusk: dlya centrirovaniya nazhmi gromkost +/-' -ForegroundColor Yellow
-Write-Host ' Dlya skrytiya interfeysa na telefone kosnis ekrana.' -ForegroundColor Yellow
-Write-Host '======================================================' -ForegroundColor Green
-Write-Host ''
+    $streamCodec = 'h264'
+    $streamBitrate = 20
+    $streamFps = 120
+    $cfgPath = Join-Path $root 'vrfusion_stream_cfg.json'
+    if (Test-Path -LiteralPath $cfgPath) {
+        try {
+            $cfg = Get-Content -LiteralPath $cfgPath -Raw | ConvertFrom-Json
+            if ($cfg.codec -eq 'hevc') { $streamCodec = 'hevc' }
+            if ($null -ne $cfg.bitrate_mbps -and ($cfg.bitrate_mbps -eq 0 -or ($cfg.bitrate_mbps -ge 5 -and $cfg.bitrate_mbps -le 150))) { $streamBitrate = [int]$cfg.bitrate_mbps }
+            if ($cfg.fps -in @(60, 90, 120)) { $streamFps = [int]$cfg.fps }
+        } catch { Write-Warning 'Cannot read stream configuration; using defaults for invalid values.' }
+    }
+    $rateArgs = if ($streamBitrate -eq 0) {
+        @('-rc', 'constqp', '-qp', '18')
+    } else {
+        $maxBitrate = [int]([math]::Round($streamBitrate * 1.5))
+        @('-b:v', "$($streamBitrate)M", '-maxrate', "$($maxBitrate)M", '-bufsize', '2M')
+    }
+    $ffArgs = @(
+        '-hide_banner', '-nostdin', '-nostats', '-progress', 'pipe:1',
+        '-f', 'rawvideo', '-pixel_format', 'rgba', '-video_size', '1920x1080',
+        '-framerate', "$streamFps", '-i', '\\.\pipe\vrfusion_stream',
+        '-pix_fmt', 'yuv420p', '-sws_flags', 'fast_bilinear', '-c:v', "$($streamCodec)_nvenc",
+        '-preset', 'p1', '-tune', 'ull', '-zerolatency', '1', '-r', "$streamFps"
+    ) + $rateArgs + @('-g', '30', '-forced-idr', '1', '-bsf:v', 'dump_extra=freq=keyframe', '-f', $streamCodec, $target)
 
-$streamCodec = "h264"
-$streamBitrate = 20
-$streamFps = 120
-$cfgPath = Join-Path $PSScriptRoot "vrfusion_stream_cfg.json"
-if (Test-Path $cfgPath) {
-    try {
-        $cfg = Get-Content $cfgPath -Raw | ConvertFrom-Json
-        if ($cfg.codec -eq "hevc") { $streamCodec = "hevc" }
-        if ($null -ne $cfg.bitrate_mbps -and ($cfg.bitrate_mbps -eq 0 -or ($cfg.bitrate_mbps -ge 5 -and $cfg.bitrate_mbps -le 150))) { $streamBitrate = [int]$cfg.bitrate_mbps }
-        if ($cfg.fps -in @(60, 90, 120)) { $streamFps = [int]$cfg.fps }
-    } catch {}
-}
-$nvencCodec = if ($streamCodec -eq "hevc") { "hevc_nvenc" } else { "h264_nvenc" }
-$nvencFmt = if ($streamCodec -eq "hevc") { "hevc" } else { "h264" }
-
-$rateArgs = if ($streamBitrate -eq 0) {
-    @('-rc', 'constqp', '-qp', '18')
-} else {
-    $maxBitrate = [int]([math]::Round($streamBitrate * 1.5))
-    @('-b:v', "${streamBitrate}M", '-maxrate', "${maxBitrate}M", '-bufsize', '2M')
-}
-
-$nvencArgs = @(
-    '-c:v', $nvencCodec,
-    '-preset', 'p1',
-    '-tune', 'ull',
-    '-zerolatency', '1',
-    '-r', "$streamFps"
-) + $rateArgs + @(
-    '-g', '30',
-    '-forced-idr', '1',
-    '-bsf:v', 'dump_extra=freq=keyframe',
-    '-f', $nvencFmt,
-    $target
-)
-
-try {
-    while ($true) {
-        Write-Host 'Zapusk pryamoy stereo-translyacii glaz SteamVR (120 FPS NVENC)...' -ForegroundColor Green
-        $ffArgs = @(
-            '-hide_banner',
-            '-nostats',
-            '-progress', 'pipe:1',
-            '-f', 'rawvideo',
-            '-pixel_format', 'rgba',
-            '-video_size', '1920x1080',
-            '-framerate', "$streamFps",
-            '-i', $pipePath,
-            '-pix_fmt', 'yuv420p',
-            '-sws_flags', 'fast_bilinear'
-        ) + $nvencArgs
-
-        $psi = New-Object System.Diagnostics.ProcessStartInfo
+    while (!(Test-Cancelled)) {
+        Write-Host "Starting NVENC stream to $target ($streamFps FPS configured)."
+        $psi = [Diagnostics.ProcessStartInfo]::new()
         $psi.FileName = $ffmpeg
-        $psi.Arguments = ($ffArgs -join ' ')
+        $psi.Arguments = $ffArgs -join ' '
+        $psi.WorkingDirectory = $root
         $psi.UseShellExecute = $false
         $psi.RedirectStandardOutput = $true
         $psi.RedirectStandardError = $true
         $psi.CreateNoWindow = $true
 
-        $errQueue = [System.Collections.Concurrent.ConcurrentQueue[string]]::new()
-        $proc = New-Object System.Diagnostics.Process
-        $proc.StartInfo = $psi
-        $errSub = Register-ObjectEvent -InputObject $proc -EventName ErrorDataReceived -Action {
-            if ($EventArgs.Data) { $Event.MessageData.Enqueue($EventArgs.Data) }
-        } -MessageData $errQueue
-        [void]$proc.Start()
-        $proc.BeginErrorReadLine()
-        $reader = $proc.StandardOutput
-
-        $curFrame = "0"
-        $curFps = "0"
-        $curSpeed = "0"
-        $curTime = "00:00:00"
-
-        while (!$proc.HasExited) {
-            $line = $reader.ReadLine()
-            if ($null -eq $line) { break }
-            if ($line -match '^frame=(\d+)') { $curFrame = $matches[1] }
-            elseif ($line -match '^fps=([\d\.]+)') { $curFps = $matches[1] }
-            elseif ($line -match '^out_time=(\d+:\d+:\d+)') { $curTime = $matches[1] }
-            elseif ($line -match '^speed=([\d\.]+x)') { $curSpeed = $matches[1] }
-            elseif ($line -eq 'progress=continue') {
-                [Console]::Write("`r[VR 120 FPS] Kadr: $curFrame | FPS: $curFps | Vremya: $curTime | Skorost: $curSpeed     ")
+        $ffmpegProcess = [Diagnostics.Process]::Start($psi)
+        $outLine = $ffmpegProcess.StandardOutput.ReadLineAsync()
+        $errLine = $ffmpegProcess.StandardError.ReadLineAsync()
+        $lastError = $null
+        while (!(Test-Cancelled) -and (!$ffmpegProcess.HasExited -or $outLine -or $errLine)) {
+            # Drain both pipes without blocking on an encoder awaiting its input.
+            if ($outLine -and $outLine.IsCompleted) {
+                $line = $outLine.GetAwaiter().GetResult()
+                $outLine = if ($null -ne $line) { $ffmpegProcess.StandardOutput.ReadLineAsync() }
+                if ($line -match '^fps=([\d.]+)\s*$') { [Console]::Write(([char]13 + "[VR] FPS: $($matches[1])    ")) }
+            }
+            if ($errLine -and $errLine.IsCompleted) {
+                $line = $errLine.GetAwaiter().GetResult()
+                $errLine = if ($null -ne $line) { $ffmpegProcess.StandardError.ReadLineAsync() }
+                if ($line) { $lastError = $line }
+            }
+            if ((!$outLine -or !$outLine.IsCompleted) -and (!$errLine -or !$errLine.IsCompleted)) {
+                Start-Sleep -Milliseconds 50
             }
         }
-        $proc.WaitForExit()
-        Unregister-Event -SourceIdentifier $errSub.Name -ErrorAction SilentlyContinue
-        Remove-Job -Job $errSub -Force -ErrorAction SilentlyContinue
-        [Console]::WriteLine("")
-
-        if ($proc.ExitCode -ne 0) {
-            $errLines = @()
-            $msg = $null
-            while ($errQueue.TryDequeue([ref]$msg)) {
-                if ($msg -match "(error|failed|refused|cannot|unable)") { $errLines += $msg }
-            }
-            if ($errLines.Count -gt 0) {
-                Write-Host "[FFmpeg Error] $($errLines[-1])" -ForegroundColor Red
-            }
-        }
-
-        Write-Host 'Translyaciya perervana. Perezapusk cherez 1 sek...' -ForegroundColor DarkYellow
-        Start-Sleep -Seconds 1
+        if (Test-Cancelled) { break }
+        [Console]::WriteLine()
+        if ($ffmpegProcess.ExitCode -ne 0) { Write-Warning "FFmpeg exited ($($ffmpegProcess.ExitCode)): $lastError" }
+        $ffmpegProcess.Dispose()
+        $ffmpegProcess = $null
+        Wait-Session 1000
     }
+} catch {
+    Write-Error $_ -ErrorAction Continue
+    $result = 1
 } finally {
-    Write-Host 'Ostanovka translyacii i FFmpeg...' -ForegroundColor Yellow
-    Stop-Process -Name ffmpeg -Force -ErrorAction SilentlyContinue
+    if ($owned) {
+        try { Stop-OwnedProcess $ffmpegProcess } catch { Write-Warning $_; $result = 1 }
+        # Leave SteamVR and its driver alone. SHUTDOWN_KINECT stops the driver
+        # worker threads until SteamVR is restarted, not just the IR emitter.
+        try { Stop-OwnedProcess $overlayProcess } catch { Write-Warning $_; $result = 1 }
+        foreach ($port in $forwards) {
+            try {
+                & $adb -s $serial forward --remove "tcp:$port" | Out-Null
+                if ($LASTEXITCODE -ne 0) { Write-Warning "Cannot remove ADB TCP forward for port $port." }
+            } catch { Write-Warning "Cannot remove ADB TCP forward for port $($port): $_" }
+        }
+        if (Enter-Lock $gate 5000) {
+            try {
+                [IO.File]::Delete($state)
+                if ($request -and $result -eq 0) { [IO.File]::Delete($request) }
+            } finally { $owner.ReleaseMutex(); $gate.ReleaseMutex() }
+        } else {
+            $owner.ReleaseMutex()
+            Write-Warning 'Could not clear VRFusion session state.'
+            $result = 1
+        }
+    }
+    $owner.Dispose()
+    $gate.Dispose()
 }
+exit $result

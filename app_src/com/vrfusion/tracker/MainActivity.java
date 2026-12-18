@@ -41,8 +41,18 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     private static String tr(String ru, String en) { return VRFusionService.langEn ? en : ru; }
 
     private SurfaceView surfaceView;
-    private Surface renderSurface;
-    private MediaCodec mediaCodec;
+    private volatile Surface renderSurface;
+    static final class ActiveDecoder {
+        final MediaCodec codec;
+        final String mime;
+
+        ActiveDecoder(MediaCodec codec, String mime) {
+            this.codec = codec;
+            this.mime = mime;
+        }
+    }
+
+    private volatile ActiveDecoder activeDecoder;
     private Thread videoReceiverThread;
     private volatile boolean isDecoding = false;
     private DatagramSocket videoSocket;
@@ -82,7 +92,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     private int dividerWidth = 0;
     private int eyeSepX = 0;
     public static volatile int camMode = 0; // 0: OFF, 1: RGB, 2: DEPTH, 3: IR, 4: PIP
-    public static volatile String videoCodecMime = MediaFormat.MIMETYPE_VIDEO_AVC;
+    private static volatile String preferredVideoMime = MediaFormat.MIMETYPE_VIDEO_AVC;
     public static volatile boolean phoneAudioMuted = false;
     private Button camBtn = null;
     private boolean autoRecenterOnVideo = true;
@@ -104,11 +114,15 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     private long appStartTime = 0;
 
     private Handler uiHandler;
-    private long lastVideoPacketTime = 0;
+    private volatile long lastVideoPacketTime = 0;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        String savedMime = getSharedPreferences("vr_settings", MODE_PRIVATE).getString(
+                "video_codec", MediaFormat.MIMETYPE_VIDEO_AVC);
+        preferredVideoMime = MediaFormat.MIMETYPE_VIDEO_HEVC.equals(savedMime)
+                ? MediaFormat.MIMETYPE_VIDEO_HEVC : MediaFormat.MIMETYPE_VIDEO_AVC;
         appStartTime = System.currentTimeMillis();
         hudHideTime = 0; // Always keep HUD and controls visible on startup until video begins!
 
@@ -390,7 +404,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             toggleTrackingService();
         } else if (v == centerBtn) {
             VRFusionService.requestRecenter();
-            showCenteredNotice("ВЗГЛЯД ОТЦЕНТРОВАН");
+            showCenteredNotice(tr("ВЗГЛЯД ОТЦЕНТРОВАН", "VIEW RECENTERED"));
         } else if (v == micBtn) {
             Intent intent = new Intent(this, VRFusionService.class);
             intent.setAction(VRFusionService.ACTION_TOGGLE_MIC);
@@ -533,22 +547,13 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         }
 
         String hudText = "YAW: " + ((int) VRFusionService.yawDeg) + "° | PITCH: " + ((int) VRFusionService.pitchDeg) + "° | ROLL: " + ((int) VRFusionService.rollDeg) + "°\n"
-                + "120 HZ AMOLED | АКБ: " + VRFusionService.batteryPercent + "% | ПАКЕТОВ: " + VRFusionService.activePackets;
+                + tr("АКБ: ", "BATTERY: ") + VRFusionService.batteryPercent + "%"
+                + tr(" | ПАКЕТОВ: ", " | PACKETS: ") + VRFusionService.activePackets;
 
         if (leftEyeHud != null) leftEyeHud.setText(hudText);
         if (rightEyeHud != null) rightEyeHud.setText(hudText);
 
-        String statusText = hasVideo ? "ВИДЕОПОТОК: АКТИВЕН (120 HZ H.264)" : "ВИДЕОПОТОК: ОЖИДАНИЕ (120 HZ)";
-        int statusColor = hasVideo ? Color.parseColor("#00E676") : Color.parseColor("#FFB800");
-
-        if (leftEyeStatus != null) {
-            leftEyeStatus.setText(statusText);
-            leftEyeStatus.setTextColor(statusColor);
-        }
-        if (rightEyeStatus != null) {
-            rightEyeStatus.setText(statusText);
-            rightEyeStatus.setTextColor(statusColor);
-        }
+        updateVideoStatus(hasVideo);
 
         if (startBtn != null) {
             startBtn.setText(VRFusionService.isServiceActive ? tr("СТОП", "STOP") : tr("СТАРТ", "START"));
@@ -585,7 +590,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             long now = System.currentTimeMillis();
             if (now - lastTapTime < 350) {
                 VRFusionService.requestRecenter();
-                showCenteredNotice("ВЗГЛЯД ОТЦЕНТРОВАН");
+                showCenteredNotice(tr("ВЗГЛЯД ОТЦЕНТРОВАН", "VIEW RECENTERED"));
                 lastTapTime = 0;
                 enableImmersiveMode();
                 return true;
@@ -629,13 +634,20 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
 
     @Override
     public void surfaceDestroyed(SurfaceHolder holder) {
+        renderSurface = null;
         stopVideoReceiver();
         releaseMediaCodec();
     }
 
     private synchronized void initMediaCodec() {
+        initMediaCodec(preferredVideoMime);
+    }
+
+    private void initMediaCodec(String mime) {
+        Surface surface = renderSurface;
+        if (surface == null) return;
+        MediaCodec candidate = null;
         try {
-            String mime = videoCodecMime != null ? videoCodecMime : MediaFormat.MIMETYPE_VIDEO_AVC;
             MediaFormat format = MediaFormat.createVideoFormat(mime, 1920, 1080);
             format.setInteger(MediaFormat.KEY_COLOR_FORMAT, android.media.MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
             format.setInteger(MediaFormat.KEY_FRAME_RATE, 120);
@@ -654,22 +666,25 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
                 try { format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1); } catch (Throwable ignored) {}
             }
 
-            mediaCodec = MediaCodec.createDecoderByType(mime);
-            mediaCodec.configure(format, renderSurface, null, 0);
-            mediaCodec.start();
+            candidate = MediaCodec.createDecoderByType(mime);
+            candidate.configure(format, surface, null, 0);
+            candidate.start();
+            activeDecoder = new ActiveDecoder(candidate, mime);
             Log.i(TAG, "Hardware MediaCodec (" + mime + ") started for 120Hz stereo display");
         } catch (Exception e) {
             Log.e(TAG, "MediaCodec init failed", e);
+            if (candidate != null) {
+                try { candidate.release(); } catch (Exception ignored) {}
+            }
         }
     }
 
     private synchronized void releaseMediaCodec() {
-        if (mediaCodec != null) {
-            try {
-                mediaCodec.stop();
-                mediaCodec.release();
-            } catch (Exception ignored) {}
-            mediaCodec = null;
+        ActiveDecoder decoder = activeDecoder;
+        activeDecoder = null;
+        if (decoder != null) {
+            try { decoder.codec.stop(); } catch (Exception ignored) {}
+            try { decoder.codec.release(); } catch (Exception ignored) {}
         }
     }
 
@@ -699,7 +714,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     }
 
     public boolean isDecodingActive() { return isDecoding; }
-    public MediaCodec getMediaCodec() { return mediaCodec; }
+    ActiveDecoder getActiveDecoder() { return activeDecoder; }
     public void setVideoSocket(DatagramSocket sock) { this.videoSocket = sock; }
 
     public void markVideoPacketReceived() {
@@ -719,7 +734,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         @Override
         public void run() {
             VRFusionService.requestRecenter();
-            activity.showCenteredNotice("АВТО-ЦЕНТРОВКА ВЗГЛЯДА");
+            activity.showCenteredNotice(tr("АВТО-ЦЕНТРОВКА ВЗГЛЯДА", "VIEW AUTO-RECENTERED"));
         }
     }
 
@@ -727,7 +742,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     public boolean onKeyDown(int keyCode, KeyEvent event) {
         if (keyCode == KeyEvent.KEYCODE_VOLUME_UP || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) {
             VRFusionService.requestRecenter();
-            showCenteredNotice("ВЗГЛЯД ОТЦЕНТРОВАН");
+            showCenteredNotice(tr("ВЗГЛЯД ОТЦЕНТРОВАН", "VIEW RECENTERED"));
             return true;
         }
         return super.onKeyDown(keyCode, event);
@@ -760,23 +775,31 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         }
     }
 
+    private void updateVideoStatus(boolean receiving) {
+        ActiveDecoder decoder = getActiveDecoder();
+        String status = receiving
+                ? tr("ВИДЕОПОТОК: ПРИЁМ", "VIDEO: RECEIVING")
+                : tr("ВИДЕОПОТОК: ОЖИДАНИЕ", "VIDEO: WAITING");
+        if (receiving && decoder != null) {
+            status += MediaFormat.MIMETYPE_VIDEO_HEVC.equals(decoder.mime) ? " (HEVC)" : " (H.264)";
+        }
+        int color = Color.parseColor(receiving ? "#00E676" : "#FFB800");
+        if (leftEyeStatus != null) {
+            leftEyeStatus.setText(status);
+            leftEyeStatus.setTextColor(color);
+        }
+        if (rightEyeStatus != null) {
+            rightEyeStatus.setText(status);
+            rightEyeStatus.setTextColor(color);
+        }
+    }
+
     static class ResetStatusTask implements Runnable {
         private final MainActivity activity;
         ResetStatusTask(MainActivity activity) { this.activity = activity; }
         @Override
         public void run() {
-            boolean hasVideo = (System.currentTimeMillis() - activity.lastVideoPacketTime) < 1500;
-            String codecLbl = android.media.MediaFormat.MIMETYPE_VIDEO_HEVC.equals(videoCodecMime) ? "HEVC" : "H.264";
-            String statusText = hasVideo ? ("ВИДЕОПОТОК: АКТИВЕН (120 HZ " + codecLbl + ")") : ("ВИДЕОПОТОК: ОЖИДАНИЕ (" + codecLbl + ")");
-            int statusColor = hasVideo ? Color.parseColor("#00E676") : Color.parseColor("#FFB800");
-            if (activity.leftEyeStatus != null) {
-                activity.leftEyeStatus.setText(statusText);
-                activity.leftEyeStatus.setTextColor(statusColor);
-            }
-            if (activity.rightEyeStatus != null) {
-                activity.rightEyeStatus.setText(statusText);
-                activity.rightEyeStatus.setTextColor(statusColor);
-            }
+            activity.updateVideoStatus((System.currentTimeMillis() - activity.lastVideoPacketTime) < 1500);
         }
     }
 
@@ -1223,7 +1246,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
                 act.saveDisplaySettings();
             } else if (v == btnRecenterNow) {
                 VRFusionService.requestRecenter();
-                act.showCenteredNotice("ВЗГЛЯД ОТЦЕНТРОВАН");
+                act.showCenteredNotice(tr("ВЗГЛЯД ОТЦЕНТРОВАН", "VIEW RECENTERED"));
             } else if (v == btnReset) {
                 act.eyeScale = 1.0f;
                 act.uiScale = 1.0f;
@@ -1489,41 +1512,27 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     }
 
     public static void setRemoteVideoCodec(final String mime) {
-        if (mime == null || mime.equals(videoCodecMime)) return;
-        videoCodecMime = mime;
+        if (mime == null || mime.equals(preferredVideoMime)) return;
+        preferredVideoMime = mime;
         android.content.Context ctx = activeMainActivity != null ? activeMainActivity : VRFusionService.activeService;
         if (ctx != null) {
             try {
                 ctx.getSharedPreferences("vr_settings", MODE_PRIVATE).edit().putString("video_codec", mime).apply();
             } catch (Throwable ignored) {}
         }
-        if (activeMainActivity != null) {
-            activeMainActivity.runOnUiThread(new Runnable() {
-                @Override
-                public void run() {
-                    activeMainActivity.releaseMediaCodec();
-                    if (activeMainActivity.renderSurface != null) {
-                        activeMainActivity.initMediaCodec();
-                    }
-                    String label = MediaFormat.MIMETYPE_VIDEO_HEVC.equals(mime) ? "HEVC (H.265)" : "H.264";
-                    activeMainActivity.showCenteredNotice(tr("КОДЕК: ", "CODEC: ") + label);
-                }
-            });
-        }
+        // A PC selection is a preference, not proof the encoder changed. Until a new
+        // SPS/VPS arrives, keep decoding the existing stream with the existing decoder.
     }
 
     public synchronized void ensureVideoCodecSync(String mime) {
-        if (mime == null || mime.equals(videoCodecMime)) return;
-        videoCodecMime = mime;
-        try {
-            getSharedPreferences("vr_settings", MODE_PRIVATE).edit().putString("video_codec", mime).apply();
-        } catch (Throwable ignored) {}
+        ActiveDecoder decoder = activeDecoder;
+        if (mime == null || (decoder != null && mime.equals(decoder.mime))) return;
         releaseMediaCodec();
-        if (renderSurface != null) {
-            initMediaCodec();
+        initMediaCodec(mime);
+        if (activeDecoder != null) {
+            final String label = MediaFormat.MIMETYPE_VIDEO_HEVC.equals(mime) ? "HEVC (H.265)" : "H.264";
+            runOnUiThread(() -> showCenteredNotice(tr("КОДЕК: ", "CODEC: ") + label));
         }
-        final String label = MediaFormat.MIMETYPE_VIDEO_HEVC.equals(mime) ? "HEVC (H.265)" : "H.264";
-        runOnUiThread(() -> showCenteredNotice(tr("КОДЕК: ", "CODEC: ") + label));
     }
 
     public static void setPhoneAudioMute(final boolean mute) {

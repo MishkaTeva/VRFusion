@@ -3,6 +3,9 @@ use std::net::UdpSocket;
 use std::thread;
 use std::time::{Duration, Instant};
 
+mod radar;
+use radar::{has_current_radar, RADAR_MAX_AGE};
+
 // ─────────────────────────────────────────────────────────────────────
 //  Windows Dynamic Loading FFI (kernel32.dll) -> openvr_api.dll
 // ─────────────────────────────────────────────────────────────────────
@@ -338,7 +341,7 @@ impl Canvas {
     }
 }
 
-fn render_floor_grid(c: &mut Canvas, pkt: &VFRadarPacket, alert_dist: f32) {
+fn render_floor_grid(c: &mut Canvas, pkt: Option<&VFRadarPacket>, alert_dist: f32) {
     c.clear(0, 0, 0, 0);
     let w = c.w as isize;
     let h = c.h as isize;
@@ -350,6 +353,8 @@ fn render_floor_grid(c: &mut Canvas, pkt: &VFRadarPacket, alert_dist: f32) {
         c.fill_rect(x, 0, 2, h, 0, 210, 255, 70);
         c.fill_rect(0, y, w, 2, 0, 210, 255, 70);
     }
+
+    let Some(pkt) = pkt else { return };
 
     // Draw Kinect 64x64 real-world floor & obstacle cells (exact 4m x 4m square)
     let cw = (w / 64).max(1);
@@ -442,7 +447,7 @@ fn render_radar_hud(c: &mut Canvas, pkt: &VFRadarPacket, alert_dist: f32) {
     let obs_str = if min_obs < 10.0 {
         format!("OBS:{:.2}M", min_obs)
     } else {
-        "OBS:CLR".to_string()
+        "OBS:NONE".to_string()
     };
     let flr_str = format!("HGT:{:.2}M", floor_y);
     let tlt_str = format!("TLT:{:+.0}", tilt_deg);
@@ -591,6 +596,9 @@ fn main() {
     let mut hold_until = Instant::now() - Duration::from_secs(5);
     let mut last_cam_seq: u64 = 0;
     let mut last_packet_time = Instant::now() - Duration::from_secs(10);
+    let mut has_current_grid = false;
+    let mut rendered_live_floor = false;
+    let mut rendered_live_hud = false;
     let mut raw_buf = [0u8; 4608];
     let mut cmd_buf = [0u8; 256];
 
@@ -644,12 +652,17 @@ fn main() {
                         std::mem::size_of::<VFRadarPacket>(),
                     );
                 }
+                if last_packet_time.elapsed() >= RADAR_MAX_AGE {
+                    grid_mem.fill(0);
+                    grid_ttl.fill(0);
+                }
                 got_pkt = true;
                 last_packet_time = Instant::now();
             }
         }
 
         if got_pkt {
+            has_current_grid = pkt.grid.iter().any(|&cell| cell != 0);
             for i in 0..(64 * 64) {
                 let v = pkt.grid[i];
                 if v > 0 {
@@ -664,10 +677,13 @@ fn main() {
             }
         }
 
-        let active_stream = last_packet_time.elapsed() < Duration::from_secs(2);
+        let packet_age = last_packet_time.elapsed();
+        let active_stream = packet_age < RADAR_MAX_AGE;
         let has_valid_skel = pkt.kinect_tracking != 0 && pkt.head_y > 0.25;
+        let radar_live =
+            has_current_radar(packet_age, has_valid_skel, has_current_grid, pkt.min_obs_dist);
         let min_hand_y = pkt.lhand_y.min(pkt.rhand_y);
-        let raw_near_obs = active_stream && has_valid_skel && pkt.min_obs_dist < alert_dist;
+        let raw_near_obs = radar_live && pkt.min_obs_dist < alert_dist;
         let raw_near_floor = active_stream && has_valid_skel && min_hand_y < 0.35;
         if raw_near_obs || raw_near_floor {
             near_confirm = near_confirm.saturating_add(1);
@@ -695,8 +711,9 @@ fn main() {
 
         if let Some(h) = floor_handle {
             if floor_alpha > 0.03 {
-                if got_pkt || floor_mode == 2 {
-                    render_floor_grid(&mut floor_canvas, &pkt, alert_dist);
+                if got_pkt || !floor_visible || rendered_live_floor != radar_live {
+                    render_floor_grid(&mut floor_canvas, radar_live.then_some(&pkt), alert_dist);
+                    rendered_live_floor = radar_live;
                     vr.set_raw(h, &floor_canvas.buf, floor_canvas.w as u32, floor_canvas.h as u32);
                 }
                 vr.set_alpha(h, floor_alpha);
@@ -712,8 +729,15 @@ fn main() {
 
         if let Some(h) = hud_handle {
             if hud_alpha > 0.03 {
-                if got_pkt || radar_mode == 2 {
-                    render_radar_hud(&mut hud_canvas, &pkt, alert_dist);
+                if got_pkt || !hud_visible || rendered_live_hud != radar_live {
+                    if radar_live {
+                        render_radar_hud(&mut hud_canvas, &pkt, alert_dist);
+                    } else {
+                        hud_canvas.clear(14, 17, 26, 220);
+                        hud_canvas.draw_text(12, 12, "VRFUSION ROOM RADAR", 2, 0, 230, 255, 255);
+                        hud_canvas.draw_text(12, 44, "NO CURRENT RADAR DATA", 2, 255, 195, 90, 255);
+                    }
+                    rendered_live_hud = radar_live;
                     vr.set_raw(h, &hud_canvas.buf, hud_canvas.w as u32, hud_canvas.h as u32);
                 }
                 vr.set_alpha(h, hud_alpha);

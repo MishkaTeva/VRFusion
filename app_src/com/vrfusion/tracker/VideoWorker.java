@@ -41,8 +41,7 @@ public class VideoWorker implements Runnable {
     @Override
     public void run() {
         byte[] readBuf = new byte[65536];
-        byte[] streamBuf = new byte[2 * 1024 * 1024]; // 2MB stream buffer
-        int streamLen = 0;
+        AnnexBReader reader = new AnnexBReader(2 * 1024 * 1024, this::feedToCodec);
 
         // Dedicated background thread to continuously pull and render decoded video frames
         startOutputDrainThread();
@@ -65,47 +64,19 @@ public class VideoWorker implements Runnable {
                     client.setReceiveBufferSize(2 * 1024 * 1024);
                     InputStream in = client.getInputStream();
                     Log.i(TAG, "Video Stream Connected from " + client.getRemoteSocketAddress());
-                    streamLen = 0;
+                    reader.reset();
 
                     while (activity.isDecodingActive() && isRunning) {
                         int read = in.read(readBuf);
-                        if (read <= 0) break;
+                        if (!activity.isDecodingActive() || !isRunning) break;
+                        if (read < 0) {
+                            reader.finish();
+                            break;
+                        }
+                        if (read == 0) continue;
 
                         activity.markVideoPacketReceived();
-
-                        if (streamLen + read > streamBuf.length) {
-                            byte[] newBuf = new byte[Math.max(streamBuf.length * 2, streamLen + read + 65536)];
-                            System.arraycopy(streamBuf, 0, newBuf, 0, streamLen);
-                            streamBuf = newBuf;
-                        }
-                        System.arraycopy(readBuf, 0, streamBuf, streamLen, read);
-                        streamLen += read;
-
-                        int nalStart = findNalStart(streamBuf, 0, streamLen);
-                        while (nalStart >= 0) {
-                            if (nalStart > 0) {
-                                int remaining = streamLen - nalStart;
-                                System.arraycopy(streamBuf, nalStart, streamBuf, 0, remaining);
-                                streamLen = remaining;
-                                nalStart = 0;
-                            }
-
-                            int nextNal = findNalStart(streamBuf, 3, streamLen);
-                            if (nextNal < 0) {
-                                if (streamLen > 2 * 1024 * 1024) {
-                                    streamLen = 0;
-                                }
-                                break;
-                            }
-
-                            int nalLen = nextNal;
-                            feedToCodec(streamBuf, 0, nalLen);
-
-                            int remaining = streamLen - nextNal;
-                            System.arraycopy(streamBuf, nextNal, streamBuf, 0, remaining);
-                            streamLen = remaining;
-                            nalStart = findNalStart(streamBuf, 0, streamLen);
-                        }
+                        reader.append(readBuf, read);
                     }
                 } catch (SocketTimeoutException ignored) {
                 } catch (Exception e) {
@@ -136,12 +107,13 @@ public class VideoWorker implements Runnable {
         outputThread = new Thread(() -> {
             MediaCodec.BufferInfo bufferInfo = new MediaCodec.BufferInfo();
             while (activity.isDecodingActive() && isRunning) {
-                MediaCodec codec = activity.getMediaCodec();
-                if (codec == null) {
+                MainActivity.ActiveDecoder decoder = activity.getActiveDecoder();
+                if (decoder == null) {
                     try { Thread.sleep(10); } catch (Exception ignored) {}
                     continue;
                 }
 
+                MediaCodec codec = decoder.codec;
                 try {
                     int outIndex = codec.dequeueOutputBuffer(bufferInfo, 10000); // 10ms wait
                     if (outIndex >= 0) {
@@ -168,42 +140,25 @@ public class VideoWorker implements Runnable {
         outputThread.start();
     }
 
-    private static int findNalStart(byte[] data, int start, int length) {
-        for (int i = start; i <= length - 4; i++) {
-            if (data[i] == 0 && data[i + 1] == 0) {
-                if (data[i + 2] == 1) {
-                    return i;
-                }
-                if (data[i + 2] == 0 && data[i + 3] == 1) {
-                    return i;
-                }
-            }
-        }
-        return -1;
-    }
-
     private void feedToCodec(byte[] data, int offset, int length) {
-        if (length <= 4) return;
-
-        int startLen = 0;
-        if (data[offset] == 0 && data[offset + 1] == 0) {
-            startLen = (data[offset + 2] == 1) ? 3 : 4;
-        }
-        int nalByte = (startLen > 0 && offset + startLen < offset + length) ? (data[offset + startLen] & 0xFF) : -1;
-
-        // Auto-detect HEVC VPS (0x40: (b>>1)&0x3F == 32, forbidden_zero_bit == 0) vs H.264 SPS (0x67/0x27)
-        if (nalByte >= 0) {
-            int hevcType = (nalByte >> 1) & 0x3F;
-            int avcType = nalByte & 0x1F;
-            if ((nalByte & 0x80) == 0 && hevcType == 32 && offset + startLen + 1 < offset + length && (data[offset + startLen + 1] & 0x07) == 1) {
+        if (!isRunning || !activity.isDecodingActive()) return;
+        int headerOffset = AnnexBReader.headerOffset(data, offset, length);
+        if (headerOffset < 0) return;
+        int nalByte = data[headerOffset] & 0xFF;
+        switch (AnnexBReader.codecMarker(data, headerOffset, offset + length)) {
+            case HEVC:
                 activity.ensureVideoCodecSync(android.media.MediaFormat.MIMETYPE_VIDEO_HEVC);
-            } else if ((nalByte == 0x67 || nalByte == 0x27) && avcType == 7) {
+                break;
+            case AVC:
                 activity.ensureVideoCodecSync(android.media.MediaFormat.MIMETYPE_VIDEO_AVC);
-            }
+                break;
+            default:
+                break;
         }
 
-        MediaCodec codec = activity.getMediaCodec();
-        if (codec == null) return;
+        MainActivity.ActiveDecoder decoder = activity.getActiveDecoder();
+        if (decoder == null) return;
+        MediaCodec codec = decoder.codec;
 
         try {
             int inIndex = codec.dequeueInputBuffer(10000);
@@ -217,7 +172,7 @@ public class VideoWorker implements Runnable {
 
                     int flags = 0;
                     if (nalByte >= 0) {
-                        boolean isHevc = android.media.MediaFormat.MIMETYPE_VIDEO_HEVC.equals(MainActivity.videoCodecMime);
+                        boolean isHevc = android.media.MediaFormat.MIMETYPE_VIDEO_HEVC.equals(decoder.mime);
                         if (isHevc) {
                             int ht = (nalByte >> 1) & 0x3F;
                             if (ht == 32 || ht == 33 || ht == 34) {

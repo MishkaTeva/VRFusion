@@ -29,6 +29,7 @@
   2. Copy `driver_vrfusion` to `<SteamVR>\drivers\vrfusion` (or run `build_driver.bat`).
   3. Launch `vrfusion_ui/target/release/vrfusion_ui.exe` and click **`▶ Start VR`**.
   4. Press **Volume +/-** on the phone to recenter your view.
+  5. USB carries video and TCP control. Keep the phone on the same network as the PC for UDP head tracking.
 
 ---
 
@@ -44,7 +45,7 @@
 * **⚡ Прямой стерео-стриминг до 120 FPS (H.264 / HEVC NVENC):**
   Захват кадров напрямую из виртуального дисплея композитора SteamVR через именованный пайп (`\\.\pipe\vrfusion_stream`). Аппаратное кодирование через NVIDIA NVENC (`h264_nvenc` / `hevc_nvenc`, профиль `ull`, настраиваемый битрейт `10–150 Мбит/с` или режим без лимита `CQP 18`) с передачей по USB (ADB) или Wi-Fi (порт 6004).
 * **📶 Двойной режим связи (USB + Wi-Fi):**
-  Полная поддержка работы как по USB-кабелю, так и по беспроводной сети Wi-Fi 5 ГГц. Автоматическое определение типа подключения, авто-пробуждение и проброс портов.
+  Видео и управляющий TCP-канал работают через USB (ADB) или общую сеть Wi-Fi. Трекинг головы (UDP) требует сетевого соединения с ПК даже при видео по USB.
 * **🎯 Full Body Tracking (FBT) на базе Xbox 360 Kinect:**
   Нативная C++ интеграция с Microsoft Kinect SDK 1.8 прямо внутри драйвера SteamVR: 8 виртуальных устройств (таз, грудь, колени, стопы, локти) и док-станция Kinect в VR.
 * **🛡️ Rust VR Оверлей (`vrfusion_overlay`):**
@@ -94,18 +95,23 @@
 ## 🚀 Быстрый старт
 
 ### 1. Подготовка оборудования
-1. Подключите смартфон к ПК по USB или подключите к общей сети Wi-Fi 5 ГГц (включите «Отладку по USB» в параметрах разработчика Android).
+1. Подключите телефон и ПК к общей сети. Для передачи видео по USB дополнительно подключите кабель и разрешите отладку по USB. Для автостарта приложения по Wi-Fi включите и заранее настройте Wireless Debugging.
 2. Подключите датчик Xbox 360 Kinect через USB-адаптер с питанием 12V.
+3. Установите FFmpeg с NVENC (`ffmpeg.exe` рядом с лаунчером или в `PATH`). Для автостарта Android положите ADB в `platform-tools`. Эти исполняемые файлы могут отсутствовать в ZIP релиза.
 
 ### 2. Запуск в 1 клик
 Запустите `VRFusion_Control_Center.bat` (или `Start_VR_Session.bat`).
 
 Центр управления автоматически:
-* Определит тип подключения (USB или Wi-Fi);
+* Использует один однозначно выбранный телефон через ADB или указанный адрес телефона для Wi-Fi;
 * Настроит проброс портов и свяжется с телефоном;
 * Запустит приложение `com.vrfusion.tracker` на смартфоне;
 * Инициализирует драйвер SteamVR с поддержкой Kinect FBT;
 * Поднимет NVENC 120 FPS стерео-трансляцию.
+
+Для прямого Wi-Fi укажите `VRFUSION_PHONE_IP`. При нескольких ADB-устройствах укажите `VRFUSION_ADB_SERIAL`; при неправильном выборе сетевого интерфейса задайте `VRFUSION_PC_IP`. Без ADB откройте VRFusion на телефоне сами и укажите IP ПК на экране трекинга. После изменения кодека перезапустите трансляцию: Android определяет новый поток по его заголовкам, но работающий NVENC-энкодер сам не переключается.
+
+**Stop VR** останавливает цикл трансляции, созданный им FFmpeg и запущенный им оверлей. Уже открытый SteamVR не закрывается. Для полной остановки драйвера и Kinect выйдите из SteamVR отдельно. Радар показывает отсутствие свежих данных, если не получал актуальную карту. Не используйте его вместо безопасной игровой зоны.
 
 ### 3. Калибровка в шлеме
 * Вставьте телефон в VR-кейс (очки).
@@ -118,10 +124,10 @@
 ## 🛠️ Сборка проекта
 
 ### Требования
-* **ОС:** Windows 10/11 x64
+* **ОС драйвера и Control Center:** Windows 10/11 x64
 * **Компилятор C++:** Visual Studio 2022 (MSVC v143 x64)
 * **SDK:** Microsoft Kinect for Windows SDK v1.8
-* **Android:** Java JDK 17+, Android SDK (Build-Tools 34)
+* **Android:** PowerShell на Windows или Linux, Java JDK 17+, Android SDK `android-34` и Build-Tools `34.0.0`
 * **Rust:** `cargo` / `rustc` (для сборки `vrfusion_ui` и `vrfusion_overlay`)
 
 ### Сборка Rust Control Center и VR Оверлея
@@ -138,11 +144,16 @@ build_driver.bat
 Скрипт автоматически скомпилирует `driver_vrfusion.dll` и скопирует его в директорию `SteamVR\drivers\vrfusion\bin\win64\`.
 
 ### Сборка приложения Android (`VRFusion.apk`)
-Выполните сборку через PowerShell:
+Соберите APK в отдельный файл через PowerShell:
 ```powershell
-.\build_apk.ps1
+./build_apk.ps1 -SkipInstall -OutputPath ./build/VRFusion-local.apk
 ```
-Скрипт скомпилирует исходники из `app_src`, создаст `classes.dex`, упакует ресурсы, выполнит `zipalign`, подпишет APK ключом `debug.keystore` и установит его на подключенное устройство через ADB.
+
+Скрипт собирает исходники из `app_src`, упаковывает ресурсы и проверяет подпись APK. По умолчанию пишет новый файл `build/VRFusion.apk`, не перезаписывает существующий APK и не обращается к телефону. `-Plan` проверяет пути без запуска сборки. `-JavaHome` и `-SdkRoot` позволяют указать расположение инструментов. Установка выполняется только по явной команде `-Deploy -DeviceSerial <serial>`.
+
+### Проверки без оборудования
+
+Обычная CI проверяет синтаксис PowerShell, сборку APK, математику трекинга и сценарии запуска с заглушками. Это не заменяет запуск SteamVR с телефоном, NVENC, Kinect и XInput. Скрипты диагностики Kinect в `tests/` отправляют команды реальному драйверу при явном запуске. Не включайте их в фоновый прогон.
 
 ---
 
@@ -151,7 +162,7 @@ build_driver.bat
 ```
 VRFusion/
 ├── .github/                     # GitHub Actions CI & шаблоны Issues
-│   ├── workflows/ci.yml         # Непрерывная интеграция и проверка синтаксиса
+│   ├── workflows/ci.yml         # Сборка APK и проверки без оборудования
 │   └── ISSUE_TEMPLATE/          # Шаблоны баг-репортов и предложений
 ├── AndroidApp/                  # Исходный Android-проект
 ├── app_src/                     # Исходный код приложения VRFusion (Java, AndroidManifest, res)
@@ -163,12 +174,12 @@ VRFusion/
 ├── tests/                       # Диагностические тесты Kinect и скрипты проверки
 ├── build_driver.bat             # Скрипт сборки драйвера SteamVR
 ├── build_driver.ps1             # PowerShell-сборщик драйвера
-├── build_apk.ps1                # Автоматический сборщик и установщик Android APK
+├── build_apk.ps1                # Сборщик Android APK; установка только по явному флагу
 ├── vrfusion_ui/                 # Нативный Rust GUI (VRFusion Control Center)
 ├── vrfusion_overlay/            # Нативный Rust OpenVR оверлей (радар, пол, камера)
 ├── Start_VR_Session.bat         # 1-Click запуск VR сессии
 ├── Start_VR_Session.ps1         # Логика запуска ADB, SteamVR и FFmpeg NVENC пайплайна
-├── Stop_VR_Session.bat          # Корректное завершение всех процессов сессии
+├── Stop_VR_Session.bat          # Остановка трансляции и дочерних процессов VRFusion
 ├── VRFusion_Control_Center.bat  # Быстрый запуск панели управления
 ├── CONTRIBUTING.md              # Руководство по участию в проекте
 ├── LICENSE                      # Лицензия MIT

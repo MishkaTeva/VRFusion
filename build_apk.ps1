@@ -1,90 +1,166 @@
-param([switch]$SkipInstall)
-$ErrorActionPreference = "Stop"
+<#
+.SYNOPSIS
+Build and verify a debug-signed APK without accessing a device.
+.DESCRIPTION
+Set -JavaHome or JAVA_HOME to a JDK (or put java, javac and jar on PATH).
+Set -SdkRoot, ANDROID_HOME or ANDROID_SDK_ROOT to Android SDK 34 with
+Build-Tools 34.0.0. The output defaults to build/VRFusion.apk and must not
+already exist. -SkipInstall is retained for compatibility; it is now the
+default behavior. To install, explicitly pass -Deploy -DeviceSerial <serial>.
+Use -Plan to validate paths and print the plan without executing build tools.
+#>
+[CmdletBinding()]
+param(
+    [switch]$SkipInstall,
+    [switch]$Deploy,
+    [string]$DeviceSerial,
+    [string]$JavaHome,
+    [string]$SdkRoot,
+    [string]$OutputPath,
+    [switch]$Plan
+)
+Set-StrictMode -Version 2
+$ErrorActionPreference = 'Stop'
+$onWindows = $env:OS -eq 'Windows_NT'
+$exe = if ($onWindows) { '.exe' } else { '' }
 
-$scriptDir = $PSScriptRoot
-$useSubst = $false
-if (!(Test-Path "X:\")) {
-    subst X: $scriptDir 2>$null
-    if (Test-Path "X:\app_src") { $useSubst = $true }
+function Get-FullPath([string]$Path) {
+    $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
 }
 
+function Require-File([string]$Path) {
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+        throw "Required file not found: $Path"
+    }
+}
+
+function Invoke-Native([string]$Tool, [string[]]$Arguments) {
+    & $Tool @Arguments
+    if ($LASTEXITCODE -ne 0) {
+        throw "$(Split-Path -Leaf $Tool) failed (exit code $LASTEXITCODE)."
+    }
+}
+
+if ($Deploy -and $SkipInstall) { throw 'Use -Deploy or -SkipInstall, not both.' }
+if ($Deploy -and [string]::IsNullOrWhiteSpace($DeviceSerial)) {
+    throw '-Deploy requires -DeviceSerial. No device is selected automatically.'
+}
+if ($DeviceSerial -and -not $Deploy) { throw '-DeviceSerial requires -Deploy.' }
+
+if (-not $OutputPath) { $OutputPath = Join-Path $PSScriptRoot 'build/VRFusion.apk' }
+$output = Get-FullPath $OutputPath
+if ([IO.Path]::GetExtension($output) -ine '.apk') { throw 'OutputPath must end in .apk.' }
+$shippedApk = Join-Path $PSScriptRoot 'VRFusion.apk'
+if ($output -ieq $shippedApk -or (Test-Path -LiteralPath $output)) {
+    throw "Refusing to overwrite an existing or release APK: $output. Choose another -OutputPath."
+}
+
+if (-not $JavaHome) { $JavaHome = $env:JAVA_HOME }
+if ($JavaHome) {
+    $jdk = Get-FullPath $JavaHome
+    $java = Join-Path $jdk "bin/java$exe"
+    $javac = Join-Path $jdk "bin/javac$exe"
+    $jar = Join-Path $jdk "bin/jar$exe"
+    foreach ($tool in @($java, $javac, $jar)) { Require-File $tool }
+} else {
+    $java = (Get-Command "java$exe" -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1)
+    $javac = (Get-Command "javac$exe" -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1)
+    $jar = (Get-Command "jar$exe" -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1)
+    if (-not ($java -and $javac -and $jar)) {
+        throw 'A JDK with java, javac and jar is required. Set -JavaHome or JAVA_HOME.'
+    }
+    $java = $java.Source
+    $javac = $javac.Source
+    $jar = $jar.Source
+}
+
+if (-not $SdkRoot) {
+    $SdkRoot = if ($env:ANDROID_HOME) { $env:ANDROID_HOME }
+               elseif ($env:ANDROID_SDK_ROOT) { $env:ANDROID_SDK_ROOT }
+               else { Join-Path $PSScriptRoot 'sdk' }
+}
+$sdk = Get-FullPath $SdkRoot
+$buildTools = Join-Path $sdk 'build-tools/34.0.0'
+$androidJar = Join-Path $sdk 'platforms/android-34/android.jar'
+$aapt2 = Join-Path $buildTools "aapt2$exe"
+$zipalign = Join-Path $buildTools "zipalign$exe"
+# The D8 bundled with Build-Tools 34.0.0 crashes on nested enum classes.
+# Use the repository's existing R8 8.2.33 from SDK Command-line Tools 12.0.
+$d8 = Join-Path $PSScriptRoot 'sdk/cmdline-tools/lib/r8.jar'
+$apksigner = Join-Path $buildTools 'lib/apksigner.jar'
+foreach ($tool in @($androidJar, $aapt2, $zipalign, $d8, $apksigner)) { Require-File $tool }
+
+$src = Join-Path $PSScriptRoot 'app_src'
+$manifest = Join-Path $src 'AndroidManifest.xml'
+$resources = Join-Path $src 'res'
+$keystore = Join-Path $PSScriptRoot 'debug.keystore'
+Require-File $manifest
+Require-File $keystore
+$manifestXml = [xml](Get-Content -LiteralPath $manifest -Raw)
+$usesSdk = $manifestXml.DocumentElement.SelectSingleNode('uses-sdk')
+if (-not $usesSdk) { throw 'AndroidManifest.xml must declare minSdkVersion.' }
+$minApi = $usesSdk.GetAttribute('minSdkVersion', 'http://schemas.android.com/apk/res/android')
+if ($minApi -notmatch '^[1-9][0-9]*$') { throw 'AndroidManifest.xml minSdkVersion must be numeric.' }
+$javaFiles = @(Get-ChildItem -LiteralPath (Join-Path $src 'com/vrfusion/tracker') -File -Filter '*.java' |
+    Sort-Object Name | ForEach-Object FullName)
+if ($javaFiles.Count -eq 0) { throw "No Java sources found in $src." }
+
+if ($Deploy) {
+    $adb = Join-Path $sdk "platform-tools/adb$exe"
+    Require-File $adb
+}
+
+Write-Host "JDK compiler: $javac"
+Write-Host "Android SDK: $sdk"
+Write-Host "APK output: $output"
+if ($Deploy) { Write-Host "Install target: $DeviceSerial" }
+else { Write-Host 'Device install disabled.' }
+if ($Plan) { return }
+
+# Each build gets an independent scratch directory, even when builds overlap.
+$work = Join-Path ([IO.Path]::GetTempPath()) "vrfusion-apk-$([guid]::NewGuid())"
+$null = New-Item -Path $work -ItemType Directory
 try {
-    $root = if ($useSubst) { "X:" } else { $scriptDir }
-    $javac = "C:\Program Files\Microsoft\jdk-25.0.2.10-hotspot\bin\javac.exe"
-    $jar = "C:\Program Files\Microsoft\jdk-25.0.2.10-hotspot\bin\jar.exe"
-    $buildTools = "$root\sdk\build-tools\34.0.0"
-    $platform = "$root\sdk\platforms\android-34"
-    $aapt2 = "$buildTools\aapt2.exe"
-    $d8 = "$buildTools\d8.bat"
-    $zipalign = "$buildTools\zipalign.exe"
-    $apksigner = "$buildTools\apksigner.bat"
-    $adb = "$root\platform-tools\adb.exe"
+    $classes = Join-Path $work 'classes'
+    $dex = Join-Path $work 'dex'
+    $null = New-Item -Path $classes, $dex -ItemType Directory
 
-    Write-Host ">>> 1. Compiling Java sources..." -ForegroundColor Cyan
-    $classesDir = "$root\bin\classes"
-    if (Test-Path $classesDir) { Remove-Item -Path $classesDir -Recurse -Force }
-    New-Item -ItemType Directory -Path $classesDir | Out-Null
+    Invoke-Native $javac (@('--release', '8', '-cp', $androidJar, '-d', $classes) + $javaFiles)
+    $classFiles = @(Get-ChildItem -LiteralPath $classes -File -Recurse -Filter '*.class' |
+        Sort-Object FullName | ForEach-Object FullName)
+    if ($classFiles.Count -eq 0) { throw 'javac produced no class files.' }
+    Invoke-Native $java (@('-cp', $d8, 'com.android.tools.r8.D8', '--min-api', $minApi, '--lib', $androidJar, '--output', $dex) + $classFiles)
 
-    $srcDir = "$root\app_src\com\vrfusion\tracker"
-    $javaFiles = Get-ChildItem -Path "$srcDir\*.java" | Select-Object -ExpandProperty FullName
-    & $javac -g:none --release 8 -cp "$platform\android.jar" -d $classesDir $javaFiles
-
-    Write-Host ">>> 2. Running D8 to create classes.dex..." -ForegroundColor Cyan
-    $dexDir = "$root\bin\dex"
-    if (Test-Path $dexDir) { Remove-Item -Path $dexDir -Recurse -Force }
-    New-Item -ItemType Directory -Path $dexDir | Out-Null
-
-    $classFiles = Get-ChildItem -Path $classesDir -Recurse -Filter "*.class" | Select-Object -ExpandProperty FullName
-    & $d8 --lib "$platform\android.jar" --output $dexDir $classFiles
-
-    Write-Host ">>> 3. Compiling and linking resources with AAPT2..." -ForegroundColor Cyan
-    $resZip = "$root\bin\res.zip"
-    if (Test-Path $resZip) { Remove-Item $resZip -Force }
-
-    if (Test-Path "$root\app_src\res") {
-        & $aapt2 compile --dir "$root\app_src\res" -o $resZip
+    $unaligned = Join-Path $work 'unaligned.apk'
+    $linkArgs = @('link', '-I', $androidJar, '--manifest', $manifest, '-o', $unaligned)
+    if (Test-Path -LiteralPath $resources -PathType Container) {
+        $compiled = Join-Path $work 'resources.zip'
+        Invoke-Native $aapt2 @('compile', '--dir', $resources, '-o', $compiled)
+        $linkArgs += @('--auto-add-overlay', $compiled)
     }
+    Invoke-Native $aapt2 $linkArgs
 
-    $unalignedApk = "$root\bin\VRFusion.unaligned.apk"
-    if (Test-Path $unalignedApk) { Remove-Item $unalignedApk -Force }
+    $dexFiles = @(Get-ChildItem -LiteralPath $dex -File -Filter '*.dex' | Sort-Object Name | ForEach-Object Name)
+    if ($dexFiles.Count -eq 0) { throw 'D8 produced no DEX files.' }
+    $jarArgs = @('uf', $unaligned)
+    foreach ($entry in $dexFiles) { $jarArgs += @('-C', $dex, $entry) }
+    Invoke-Native $jar $jarArgs
 
-    if (Test-Path $resZip) {
-        & $aapt2 link -I "$platform\android.jar" $resZip --manifest "$root\app_src\AndroidManifest.xml" -o $unalignedApk --auto-add-overlay
-    } else {
-        & $aapt2 link -I "$platform\android.jar" --manifest "$root\app_src\AndroidManifest.xml" -o $unalignedApk
-    }
+    $signed = Join-Path $work 'signed.apk'
+    Invoke-Native $zipalign @('-f', '4', $unaligned, $signed)
+    Invoke-Native $java @('-jar', $apksigner, 'sign', '--ks', $keystore,
+        '--ks-pass', 'pass:android', '--key-pass', 'pass:android', $signed)
+    Invoke-Native $java @('-jar', $apksigner, 'verify', $signed)
 
-    Write-Host ">>> 4. Adding classes.dex to APK..." -ForegroundColor Cyan
-    Push-Location $dexDir
-    & $jar -uf $unalignedApk classes.dex
-    Pop-Location
-
-    Write-Host ">>> 5. Zipaligning APK..." -ForegroundColor Cyan
-    $alignedApk = "$root\bin\VRFusion.aligned.apk"
-    if (Test-Path $alignedApk) { Remove-Item $alignedApk -Force }
-    & $zipalign -p -f -v 4 $unalignedApk $alignedApk | Out-Null
-
-    Write-Host ">>> 6. Signing APK with debug.keystore..." -ForegroundColor Cyan
-    $finalApk = "$root\VRFusion.apk"
-    if (Test-Path $finalApk) { Remove-Item $finalApk -Force }
-    Copy-Item $alignedApk $finalApk
-
-    & $apksigner sign --ks "$root\debug.keystore" --ks-pass pass:android --key-pass pass:android $finalApk
-
-    if (-not $SkipInstall) {
-    Write-Host ">>> 7. Installing to Samsung S21 FE..." -ForegroundColor Green
-    $devs = @(& $adb devices | Where-Object { $_ -match "\bdevice\b" -and $_ -notmatch "List of" -and $_ -notmatch "192\.168\.31\.124" })
-    $devSerial = if ($devs.Count -gt 0) { ($devs[0].Trim() -split '\s+')[0] } else { 'R5CRC476JPV' }
-    Write-Host "Target ADB device: $devSerial" -ForegroundColor Cyan
-    & $adb -s $devSerial install -r --user 0 $finalApk
-    & $adb -s $devSerial shell "pm uninstall --user 95 com.vrfusion.tracker 2>/dev/null"
-
-    Write-Host ">>> 8. Restarting VRFusion tracker app on phone..." -ForegroundColor Green
-    & $adb -s $devSerial shell "am force-stop com.vrfusion.tracker; am start -n com.vrfusion.tracker/.MainActivity"
-    }
-
-    Write-Host ">>> VRFusion.apk BUILD AND DEPLOY SUCCESSFUL! <<<" -ForegroundColor Green
+    $destination = Split-Path -Parent $output
+    $null = [IO.Directory]::CreateDirectory($destination)
+    [IO.File]::Copy($signed, $output, $false)
+} finally {
+    Remove-Item -LiteralPath $work -Recurse -Force
 }
-finally {
-    if ($useSubst) { subst X: /d 2>$null }
+
+Write-Host "APK built and signature verified: $output"
+if ($Deploy) {
+    Invoke-Native $adb @('-s', $DeviceSerial, 'install', '-r', '--user', '0', $output)
+    Write-Host "APK installed: $DeviceSerial"
 }
