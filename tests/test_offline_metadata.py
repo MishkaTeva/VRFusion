@@ -1,9 +1,12 @@
 """Offline entry point and configuration checks. No sockets or subprocesses."""
 
 import json
+import os
 from pathlib import Path
 import re
 import runpy
+import subprocess
+import tempfile
 import unittest
 from unittest.mock import Mock, patch
 from xml.etree import ElementTree
@@ -68,13 +71,58 @@ class LegacyControlCenterTests(unittest.TestCase):
         self.assertEqual(select(rows, "192.0.2.15", None), "192.0.2.15:37117")
         self.assertIsNone(select(rows, "192.168.31.124", "192.168.31.124:5555"))
 
-    def test_start_and_stop_buttons_use_the_session_wrappers(self):
+    def test_start_uses_the_shared_launcher_and_exact_phone(self):
         self.ui.log = Mock()
-        with patch.object(control.os, "startfile", create=True) as startfile:
+        self.ui.stop_result = None
+        self.ui.serial = "192.0.2.15:5555"
+        self.ui.adb_target = self.ui.serial
+        self.ui.adb_wifi_host = "192.0.2.15"
+        with patch.object(control.subprocess, "Popen") as start:
             self.ui.action_start_vr()
+        command = start.call_args.args[0]
+        self.assertEqual(Path(command[-1]).name, "Start_VR_Session.bat")
+        env = start.call_args.kwargs["env"]
+        self.assertEqual(env["VRFUSION_ADB_SERIAL"], "192.0.2.15:5555")
+        self.assertEqual(env["VRFUSION_PHONE_IP"], "192.0.2.15")
+
+    def test_stop_button_waits_for_confirmed_cleanup(self):
+        self.ui.log = Mock()
+        self.ui.root = Mock()
+        self.ui.stop_result = None
+        self.ui.start_process = None
+        completed = Mock(returncode=0, stdout="VRFUSION_STOP status=stopped\n")
+        with patch.object(control.subprocess, "run", return_value=completed) as stop, \
+                patch.object(control.threading, "Thread", side_effect=lambda *, target, daemon: Mock(start=target)):
             self.ui.action_stop_vr()
-        names = [Path(call.args[0]).name for call in startfile.call_args_list]
-        self.assertEqual(names, ["Start_VR_Session.bat", "Stop_VR_Session.bat"])
+            self.ui.action_stop_vr()  # No duplicate request while the result is pending.
+        stop.assert_called_once()
+        command = stop.call_args.args[0]
+        self.assertEqual(Path(command[-1]).name, "Stop_VR_Session.bat")
+        self.assertEqual(self.ui.log.call_args.args[0], "Останавливаю поток VRFusion…")
+        self.ui.root.after.call_args.args[1]()
+        self.assertEqual(self.ui.log.call_args.args[0], "Поток остановлен. SteamVR не закрывался.")
+
+    def test_stop_outcomes_do_not_mistake_idle_or_error_for_cleanup(self):
+        outcome = control._stop_outcome
+        self.assertEqual(outcome(0, "VRFUSION_STOP status=idle"), "idle")
+        self.assertEqual(outcome(2, "VRFUSION_STOP status=timeout"), "timeout")
+        self.assertEqual(outcome(1, "VRFUSION_STOP status=stopped"), "failed")
+        self.assertEqual(outcome(0, "No marker"), "failed")
+
+    @unittest.skipUnless(os.name == "nt", "requires Windows cmd")
+    def test_windows_fallback_can_read_stop_wrapper_in_a_path_with_spaces(self):
+        with tempfile.TemporaryDirectory(prefix="vrfusion stop fixture ") as directory:
+            path = Path(directory) / "Stop_VR_Session.bat"
+            path.write_text("@echo off\necho VRFUSION_STOP status=idle\nexit /b 0\n", encoding="ascii")
+            with patch.object(control, "VR_DIR", directory):
+                result = subprocess.run(self.ui._session_command(stop=True), capture_output=True,
+                                        text=True, timeout=5, cwd=directory)
+        self.assertEqual(control._stop_outcome(result.returncode, result.stdout), "idle", result.stderr)
+
+    def test_automatic_adb_target_must_be_an_exact_ordinary_ipv4_endpoint(self):
+        self.assertEqual(control._wifi_adb_endpoint("192.0.2.15:5555"), "192.0.2.15")
+        for value in ("192.168.31.124:5555", "127.0.0.1:5555", "192.0.2.15:65536", "adb-phone.local:5555", "USB01"):
+            self.assertIsNone(control._wifi_adb_endpoint(value))
 
 
 class MetadataTests(unittest.TestCase):

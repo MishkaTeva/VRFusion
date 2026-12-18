@@ -50,12 +50,19 @@ if ($ResolveUi -or $OpenUi) {
     } catch { Write-Error $_ -ErrorAction Continue; exit 1 }
 }
 
+$isWindowsHost = [Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT
 $keyPath = [IO.Path]::GetFullPath($root)
-if ($env:OS -eq 'Windows_NT') { $keyPath = $keyPath.ToUpperInvariant() }
+if ($isWindowsHost) { $keyPath = $keyPath.ToUpperInvariant() }
 $hash = [Security.Cryptography.SHA256]::Create()
 try { $key = [BitConverter]::ToString($hash.ComputeHash([Text.Encoding]::UTF8.GetBytes($keyPath))).Replace('-', '') }
 finally { $hash.Dispose() }
-$state = Join-Path ([IO.Path]::GetTempPath()) "vrfusion-$key.session"
+function Get-LegacySessionState {
+    return [IO.Path]::Combine([IO.Path]::GetTempPath(), "vrfusion-$key.session")
+}
+$eventPrefix = "Local\VRFusion-Session-$key"
+$stopEvent = $null
+$stoppedEvent = $null
+$failedEvent = $null
 $gate = [Threading.Mutex]::new($false, "VRFusion-Gate-$key")
 $owner = [Threading.Mutex]::new($false, "VRFusion-Owner-$key")
 
@@ -64,32 +71,112 @@ function Enter-Lock($Mutex, [int]$Timeout) {
     catch [Threading.AbandonedMutexException] { return $true }
 }
 
-if ($Stop) {
-    try {
-        if (!(Enter-Lock $gate 5000)) { throw 'Timed out waiting for session startup.' }
-        try {
-            if (Enter-Lock $owner 0) {
-                $owner.ReleaseMutex()
-                Write-Host 'No running VRFusion session.'
-                exit 0
-            }
-            $token = [IO.File]::ReadAllText($state)
-            if ($token -notmatch '^[a-f0-9]{32}$') { throw 'Invalid VRFusion session state.' }
-            $request = "$state.$token.stop"
-            [IO.File]::WriteAllText($request, '')
-        } finally { $gate.ReleaseMutex() }
-        $timer = [Diagnostics.Stopwatch]::StartNew()
-        while ([IO.File]::Exists($request) -and $timer.Elapsed.TotalSeconds -lt 15) {
-            Start-Sleep -Milliseconds 100
-        }
-        if ([IO.File]::Exists($request)) { throw 'Stop requested, but the launcher has not confirmed cleanup.' }
-        Write-Host 'VRFusion stream stopped.'
-        exit 0
-    } catch { Write-Error $_ -ErrorAction Continue; exit 1 }
-    finally { $owner.Dispose(); $gate.Dispose() }
+function Open-SessionEvent([string]$Suffix) {
+    $event = $null
+    if ([Threading.EventWaitHandle]::TryOpenExisting("$eventPrefix-$Suffix", [ref]$event)) { return $event }
+    return $null
 }
 
-function Test-Cancelled { return ($request -and [IO.File]::Exists($request)) }
+function New-SessionEvent([string]$Suffix) {
+    $event = [Threading.EventWaitHandle]::new($false, [Threading.EventResetMode]::ManualReset, "$eventPrefix-$Suffix")
+    [void]$event.Reset()
+    return $event
+}
+
+function Close-SessionEvents {
+    foreach ($event in @($stopEvent, $stoppedEvent, $failedEvent)) {
+        if ($null -ne $event) { $event.Dispose() }
+    }
+}
+
+function Request-FileStop {
+    # The caller holds the startup gate. The file protocol is only used for
+    # non-Windows tests and already-live pre-upgrade launchers in the same TEMP.
+    $state = Get-LegacySessionState
+    $token = [IO.File]::ReadAllText($state)
+    if ($token -notmatch '^[a-f0-9]{32}$') { throw 'Invalid VRFusion session state.' }
+    $path = "$state.$token.stop"
+    [IO.File]::WriteAllText($path, '')
+    return $path
+}
+
+function Wait-FileStop([string]$Path) {
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    while ([IO.File]::Exists($Path) -and $timer.Elapsed.TotalSeconds -lt 15) {
+        Start-Sleep -Milliseconds 100
+    }
+    return ![IO.File]::Exists($Path)
+}
+
+function Write-StopResult([string]$Status, [string]$Detail) {
+    Write-Output "VRFUSION_STOP status=$Status"
+    if ($Detail) { [Console]::Error.WriteLine($Detail) }
+}
+
+if ($Stop) {
+    $gateHeld = $false
+    try {
+        $gateHeld = Enter-Lock $gate 5000
+        if (!$gateHeld) {
+            Write-StopResult 'timeout' 'Timed out waiting for the VRFusion session startup or another Stop request.'
+            exit 2
+        }
+        if (Enter-Lock $owner 0) {
+            $owner.ReleaseMutex()
+            Write-StopResult 'idle'
+            exit 0
+        }
+        if ($isWindowsHost) {
+            # Include cleanup acknowledgement and protect this generation from
+            # a new Start until all Stop-side event handles are closed.
+            $stopEvent = Open-SessionEvent 'Stop'
+            $stoppedEvent = Open-SessionEvent 'Stopped'
+            $failedEvent = Open-SessionEvent 'Failed'
+            if ($stopEvent -and $stoppedEvent -and $failedEvent) {
+                [void]$stopEvent.Set()
+                $wait = [Threading.WaitHandle]::WaitAny([Threading.WaitHandle[]]@($stoppedEvent, $failedEvent), 15000)
+                if ($wait -eq 0 -and (Enter-Lock $owner 2000)) {
+                    $owner.ReleaseMutex()
+                    Write-StopResult 'stopped'
+                    exit 0
+                }
+                if ($wait -eq 1) { throw 'The VRFusion launcher could not finish cleanup. See the launcher output.' }
+            } elseif (Enter-Lock $owner 250) {
+                $owner.ReleaseMutex()
+                Write-StopResult 'idle'
+                exit 0
+            } elseif (![IO.File]::Exists((Get-LegacySessionState))) {
+                throw 'The active VRFusion launcher does not expose a compatible Stop channel. Stop the previous version from the console that launched it.'
+            } else {
+                $legacyRequest = Request-FileStop
+            }
+        } else {
+            $legacyRequest = Request-FileStop
+        }
+        if ($legacyRequest) {
+            $gate.ReleaseMutex()
+            $gateHeld = $false
+            if (Wait-FileStop $legacyRequest) {
+                Write-StopResult 'stopped'
+                exit 0
+            }
+        }
+        Write-StopResult 'timeout' 'Stop requested, but the launcher has not confirmed cleanup.'
+        exit 2
+    } catch { Write-StopResult 'failed' $_.Exception.Message; exit 1 }
+    finally {
+        Close-SessionEvents
+        if ($gateHeld) { $gate.ReleaseMutex() }
+        $owner.Dispose()
+        $gate.Dispose()
+    }
+}
+
+function Test-Cancelled {
+    if ($isWindowsHost) { return ($stopEvent -and $stopEvent.WaitOne(0)) }
+    return ($request -and [IO.File]::Exists($request))
+}
+
 function Wait-Session([int]$Milliseconds) {
     $timer = [Diagnostics.Stopwatch]::StartNew()
     while (!(Test-Cancelled) -and $timer.ElapsedMilliseconds -lt $Milliseconds) {
@@ -140,14 +227,24 @@ $serial = $null
 $result = 0
 
 try {
-    # Never signal a later session: the state file names a fresh token per run.
     if (!(Enter-Lock $gate 5000)) { throw 'Timed out waiting for session startup.' }
     try {
-        if (!(Enter-Lock $owner 0)) { Write-Host 'VRFusion is already running.'; exit 0 }
+        if (!(Enter-Lock $owner 0)) {
+            Write-Output 'VRFUSION_START status=already_running'
+            exit 0
+        }
         $owned = $true
-        $token = [Guid]::NewGuid().ToString('N')
-        $request = "$state.$token.stop"
-        [IO.File]::WriteAllText($state, $token)
+        if ($isWindowsHost) {
+            $stopEvent = New-SessionEvent 'Stop'
+            $stoppedEvent = New-SessionEvent 'Stopped'
+            $failedEvent = New-SessionEvent 'Failed'
+        } else {
+            $state = Get-LegacySessionState
+            $token = [Guid]::NewGuid().ToString('N')
+            $request = "$state.$token.stop"
+            [IO.File]::WriteAllText($state, $token)
+        }
+        Write-Output 'VRFUSION_START status=accepted'
     } finally { $gate.ReleaseMutex() }
 
     $ffmpeg = Join-Path $root 'ffmpeg.exe'
@@ -348,10 +445,16 @@ try {
         foreach ($port in $forwards) {
             try {
                 & $adb -s $serial forward --remove "tcp:$port" | Out-Null
-                if ($LASTEXITCODE -ne 0) { Write-Warning "Cannot remove ADB TCP forward for port $port." }
-            } catch { Write-Warning "Cannot remove ADB TCP forward for port $($port): $_" }
+                if ($LASTEXITCODE -ne 0) { throw "Cannot remove ADB TCP forward for port $port." }
+            } catch { Write-Warning "Cannot remove ADB TCP forward for port $($port): $_"; $result = 1 }
         }
-        if (Enter-Lock $gate 5000) {
+        if ($isWindowsHost) {
+            # Stop may hold the gate while waiting; cleanup cannot take it.
+            try {
+                if ($result -eq 0 -and $stoppedEvent) { [void]$stoppedEvent.Set() }
+                elseif ($failedEvent) { [void]$failedEvent.Set() }
+            } finally { $owner.ReleaseMutex() }
+        } elseif (Enter-Lock $gate 5000) {
             try {
                 [IO.File]::Delete($state)
                 if ($request -and $result -eq 0) { [IO.File]::Delete($request) }
@@ -362,6 +465,7 @@ try {
             $result = 1
         }
     }
+    Close-SessionEvents
     $owner.Dispose()
     $gate.Dispose()
 }

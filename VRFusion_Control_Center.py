@@ -6,8 +6,11 @@ VRFusion Control Center
 """
 
 import sys
+import ipaddress
+import json
 import math
 import os
+import queue
 import shutil
 import time
 import socket
@@ -21,6 +24,49 @@ ADB_PATH = os.path.join(VR_DIR, "platform-tools", "adb.exe")
 PHONE_CMD_PORT = 9552
 DRIVER_CMD_PORT = 9555
 CREATE_NO_WINDOW = 0x08000000
+DEFAULT_ADB_TARGET = "192.168.31.6:5555"
+
+
+def _configured_adb_target():
+    serial = os.environ.get("VRFUSION_ADB_SERIAL", "").strip()
+    if serial:
+        return serial
+    address = os.environ.get("VRFUSION_PHONE_IP", "").strip()
+    if address:
+        return f"{address}:5555" if _wifi_adb_endpoint(f"{address}:5555") else ""
+    try:
+        with open(os.path.join(VR_DIR, "vrfusion_ui_cfg.json"), encoding="utf-8") as file:
+            target = json.load(file).get("adb_target")
+            if isinstance(target, str):
+                return target.strip()
+    except (OSError, ValueError, AttributeError):
+        pass
+    return DEFAULT_ADB_TARGET
+
+
+def _wifi_adb_endpoint(target):
+    host, sep, port = target.partition(":")
+    if not sep or not 1 <= len(port) <= 5 or not port.isascii() or not port.isdigit() or not 1 <= int(port) <= 65535:
+        return None
+    try:
+        address = ipaddress.IPv4Address(host)
+    except ValueError:
+        return None
+    if address.is_loopback or address.is_multicast or address.is_unspecified or host == "192.168.31.124":
+        return None
+    return host
+
+
+def _stop_outcome(code, stdout):
+    markers = [line.strip() for line in stdout.splitlines() if line.startswith("VRFUSION_STOP status=")]
+    if len(markers) != 1:
+        return "failed"
+    status = markers[0].removeprefix("VRFUSION_STOP status=")
+    if code == 0 and status in ("stopped", "idle"):
+        return status
+    if code == 2 and status == "timeout":
+        return status
+    return "failed"
 
 def _flag(value):
     return value == "1"
@@ -52,13 +98,18 @@ class VRFusionControlCenter:
 
         # Connection & State
         self.serial = None
-        self.phone_ip = os.environ.get("VRFUSION_PHONE_IP", "")
+        self.adb_target = _configured_adb_target()
+        self.adb_wifi_host = _wifi_adb_endpoint(self.adb_target)
+        self.phone_ip = self.adb_wifi_host or ""
+        self.adb_waiting_for_auth = False
+        self.start_process = None
+        self.stop_result = None
         self.connection_type = "NONE"
         self.imu_alive = False
         self.radar_sample = None
         self.is_connected = False
         self.driver_connected = False
-        self.polling_active = True
+        self.polling_active = os.environ.get("VRFUSION_UI_OFFLINE_PREVIEW") != "1"
 
         # Headset & Tracking State
         self.orientation_sample = None
@@ -96,8 +147,17 @@ class VRFusionControlCenter:
         self._build_ui()
 
         # Background telemetry poller
-        self.telemetry_thread = threading.Thread(target=self._telemetry_worker, daemon=True)
-        self.telemetry_thread.start()
+        if self.polling_active:
+            self.telemetry_thread = threading.Thread(target=self._telemetry_worker, daemon=True)
+            self.telemetry_thread.start()
+        else:
+            self._disable_preview_controls(self.root)
+
+    def _disable_preview_controls(self, widget):
+        if isinstance(widget, (tk.Button, tk.Scale, tk.Checkbutton, ttk.Button, ttk.Scale, ttk.Checkbutton)):
+            widget.configure(state=tk.DISABLED)
+        for child in widget.winfo_children():
+            self._disable_preview_controls(child)
 
     def _init_styles(self):
         style = ttk.Style()
@@ -153,7 +213,7 @@ class VRFusionControlCenter:
                                       relief="flat", padx=14, pady=6, cursor="hand2", command=self.action_start_vr)
         self.btn_start_vr.pack(side=tk.LEFT, padx=3)
 
-        self.btn_stop_vr = tk.Button(btn_bar, text="⏹ ОСТАНОВИТЬ VR", font=("Segoe UI", 10, "bold"),
+        self.btn_stop_vr = tk.Button(btn_bar, text="⏹ ОСТАНОВИТЬ ПОТОК", font=("Segoe UI", 10, "bold"),
                                      bg="#dc2626", fg="#ffffff", activebackground="#ef4444", activeforeground="#ffffff",
                                      relief="flat", padx=14, pady=6, cursor="hand2", command=self.action_stop_vr)
         self.btn_stop_vr.pack(side=tk.LEFT, padx=3)
@@ -539,27 +599,85 @@ class VRFusionControlCenter:
     # ════════════════════════════════════════════════════════════════
     # Button Actions (Instant Visual Feedback)
     # ════════════════════════════════════════════════════════════════
+    def _session_command(self, stop=False):
+        script = os.path.join(VR_DIR, "Stop_VR_Session.bat" if stop else "Start_VR_Session.bat")
+        if not os.path.isfile(script):
+            raise FileNotFoundError(script)
+        cmd = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "cmd.exe")
+        return [cmd, "/d", "/c", script]
+
     def action_start_vr(self):
-        bat_path = os.path.join(VR_DIR, "Start_VR_Session.bat")
+        if getattr(self, "stop_result", None) is not None:
+            self.log("Дождитесь результата остановки")
+            return
+        if self.adb_target and not self.adb_wifi_host and not self.serial:
+            self.log("Выбранное ADB-устройство пока не подключено")
+            return
         try:
-            if os.path.exists(bat_path):
-                os.startfile(bat_path)
+            command = self._session_command()
+            env = dict(os.environ)
+            if self.serial:
+                env["VRFUSION_ADB_SERIAL"] = self.serial
             else:
-                ps1_path = os.path.join(VR_DIR, "Start_VR_Session.ps1")
-                if not os.path.isfile(ps1_path):
-                    raise FileNotFoundError(ps1_path)
-                subprocess.Popen(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", ps1_path])
+                env.pop("VRFUSION_ADB_SERIAL", None)
+            if self.adb_wifi_host and (not self.serial or ":" in self.serial):
+                env["VRFUSION_PHONE_IP"] = self.adb_wifi_host
+            else:
+                env.pop("VRFUSION_PHONE_IP", None)
+            self.start_process = subprocess.Popen(command, cwd=VR_DIR, env=env)
             self.log("Запрошен запуск VR-сессии")
         except OSError as exc:
             self.log(f"Не удалось запустить VR-сессию: {exc}")
 
     def action_stop_vr(self):
-        bat_path = os.path.join(VR_DIR, "Stop_VR_Session.bat")
+        if self.stop_result is not None:
+            return
         try:
-            os.startfile(bat_path)
-            self.log("Запрошена остановка VR-сессии")
+            command = self._session_command(stop=True)
         except OSError as exc:
             self.log(f"Не удалось вызвать остановку VR-сессии: {exc}")
+            return
+        result = self.stop_result = queue.Queue(maxsize=1)
+        own_start = self.start_process
+        self.log("Останавливаю поток VRFusion…")
+
+        def stop():
+            try:
+                for attempt in range(3):
+                    completed = subprocess.run(
+                        command, cwd=VR_DIR, capture_output=True, text=True, errors="replace",
+                        timeout=25, creationflags=CREATE_NO_WINDOW,
+                    )
+                    outcome = _stop_outcome(completed.returncode, completed.stdout)
+                    if outcome != "idle" or own_start is None or own_start.poll() is not None:
+                        result.put(outcome)
+                        return
+                    # A Start requested in this window may not have registered yet.
+                    if attempt < 2:
+                        time.sleep(0.35)
+                result.put("pending")
+            except subprocess.TimeoutExpired:
+                result.put("timeout")
+            except OSError:
+                result.put("failed")
+
+        threading.Thread(target=stop, daemon=True).start()
+        self.root.after(70, self._poll_stop_result)
+
+    def _poll_stop_result(self):
+        try:
+            outcome = self.stop_result.get_nowait()
+        except queue.Empty:
+            self.root.after(70, self._poll_stop_result)
+            return
+        self.stop_result = None
+        self.log({
+            "stopped": "Поток остановлен. SteamVR не закрывался.",
+            "idle": "Нет управляемой сессии VRFusion.",
+            "timeout": "Нет подтверждения остановки. Проверьте поток.",
+            "pending": "Запуск не подтвердился, остановка пока не проверена.",
+            "failed": "Не удалось подтвердить остановку потока.",
+        }[outcome])
 
     def action_recenter(self):
         self.send_phone_command("RECENTER")
@@ -872,6 +990,8 @@ class VRFusionControlCenter:
     # ════════════════════════════════════════════════════════════════
     def _telemetry_worker(self):
         adb_check_counter = 3
+        next_adb_attempt = 0.0
+        adb_backoff = 2.0
         while self.polling_active:
             # 1. Query SteamVR driver via UDP port 9555
             resp_str = ""
@@ -921,7 +1041,7 @@ class VRFusionControlCenter:
                 if self.connection_type == "NONE":
                     self.connection_type = "WI-FI"
 
-            # 2. Observe ADB devices, but leave forwarding and app startup to the launcher.
+            # 2. Reconnect only the configured endpoint on this background thread.
             adb_check_counter += 1
             if adb_check_counter >= 4:
                 adb_check_counter = 0
@@ -932,8 +1052,24 @@ class VRFusionControlCenter:
                                              timeout=1.5, creationflags=CREATE_NO_WINDOW)
                         if res.returncode == 0:
                             self.serial = _adb_serial_for_phone(
-                                res.stdout, self.phone_ip, os.environ.get("VRFUSION_ADB_SERIAL")
+                                res.stdout, self.adb_wifi_host or "", self.adb_target
                             )
+                            self.adb_waiting_for_auth = any(
+                                line.split()[:2] == [self.adb_target, "unauthorized"]
+                                for line in res.stdout.splitlines()
+                            )
+                            if self.serial:
+                                adb_backoff = 2.0
+                                next_adb_attempt = 0.0
+                            elif self.adb_wifi_host and not self.adb_waiting_for_auth:
+                                now = time.monotonic()
+                                if now >= next_adb_attempt:
+                                    next_adb_attempt = now + adb_backoff
+                                    adb_backoff = min(24.0, adb_backoff * 2)
+                                    subprocess.run(
+                                        [ADB_PATH, "connect", self.adb_target], capture_output=True,
+                                        text=True, timeout=2, creationflags=CREATE_NO_WINDOW,
+                                    )
                     except (OSError, subprocess.SubprocessError):
                         pass
                 if self.serial:
@@ -1020,7 +1156,13 @@ class VRFusionControlCenter:
             else:
                 self.lbl_phone_status.config(text=f"● ТЕЛЕФОН: WI-FI СВЯЗЬ АКТИВНА ({self.phone_ip})", bg="#065f46", fg="#34d399")
         else:
-            self.lbl_phone_status.config(text="● ТЕЛЕФОН: ОЖИДАНИЕ USB/WI-FI", bg="#1e293b", fg="#94a3b8")
+            if self.adb_waiting_for_auth:
+                status = "Подтвердите ADB на телефоне"
+            elif self.adb_wifi_host:
+                status = "Автоподключение к телефону…"
+            else:
+                status = "Телефон: ожидание"
+            self.lbl_phone_status.config(text=status, bg="#1e293b", fg="#94a3b8")
 
         if self.driver_connected:
             self.lbl_driver_status.config(text="● Драйвер VRFusion: отвечает", bg="#065f46", fg="#34d399")

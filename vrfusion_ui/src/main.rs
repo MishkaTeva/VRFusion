@@ -4,12 +4,18 @@ use eframe::egui;
 use std::io::Write;
 use std::net::{IpAddr, SocketAddr, TcpStream, UdpSocket};
 use std::os::windows::process::CommandExt;
+use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, TryRecvError};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+mod adb_auto;
+mod session_control;
 mod telemetry;
+use adb_auto::{AdbAuto, Status as AdbStatus};
+use session_control::{Operation, Outcome, Status as SessionStatus};
 use telemetry::DriverSample;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -63,8 +69,7 @@ struct AppState {
     driver_ok: bool,
     overlay_ok: bool,
     phone_connected: bool,
-    adb_pending: bool,
-    adb_checked: Option<Instant>,
+    adb_target: String,
     serial: String,
     phone_ip: String,
     imu_alive: bool,
@@ -144,9 +149,8 @@ impl Default for AppState {
             driver_ok: false,
             overlay_ok: false,
             phone_connected: false,
-            adb_pending: false,
-            adb_checked: None,
-            serial: "R5CRC476JPV".into(),
+            adb_target: "192.168.31.6:5555".into(),
+            serial: String::new(),
             phone_ip: "192.168.31.6".into(),
             imu_alive: false,
             batt: None,
@@ -250,8 +254,8 @@ fn save_ui_cfg(root: &str, st: &AppState) {
     let ax_str: Vec<String> = st.stick_axis_map.iter().map(|v| v.to_string()).collect();
     let ainv_str: Vec<String> = st.stick_axis_inv.iter().map(|v| v.to_string()).collect();
     let json = format!(
-        "{{\n  \"lang_en\": {},\n  \"auto_yaw_fix\": {},\n  \"ipd_mm\": {:.1},\n  \"neck_offset_cm\": {:.1},\n  \"ctrl_orient_mode\": {},\n  \"stick_deadzone\": {:.2},\n  \"stick_sens\": {:.2},\n  \"haptic_strength\": {:.2},\n  \"kinect_smooth\": {:.2},\n  \"kinect_center_z\": {:.2},\n  \"kinect_seated\": {},\n  \"kinect_mirror\": {},\n  \"kinect_auto_tilt\": {},\n  \"kinect_motor_locked\": {},\n  \"kinect_height\": {:.2},\n  \"cam_mode\": {},\n  \"ipd_shift\": {},\n  \"lens_scale\": {:.2},\n  \"offset_y\": {},\n  \"divider_px\": {},\n  \"hud_scale\": {:.2},\n  \"flip_180\": {},\n  \"roll_inv\": {},\n  \"phone_audio_muted\": {},\n  \"mic_on\": {},\n  \"radar_mode\": {},\n  \"floor_mode\": {},\n  \"cam_vr\": {},\n  \"alert_dist\": {:.2},\n  \"xinput_slot\": {},\n  \"left_stick_src\": {},\n  \"right_stick_src\": {},\n  \"stick_axis_map\": [{}],\n  \"stick_axis_inv\": [{}],\n  \"pad_map\": [{}]\n}}\n",
-        st.lang_en, st.auto_yaw_fix, st.ipd_mm, st.neck_offset_cm, st.ctrl_orient_mode, st.stick_deadzone, st.stick_sens, st.haptic_strength, st.kinect_smooth, st.kinect_center_z,
+        "{{\n  \"adb_target\": \"{}\",\n  \"lang_en\": {},\n  \"auto_yaw_fix\": {},\n  \"ipd_mm\": {:.1},\n  \"neck_offset_cm\": {:.1},\n  \"ctrl_orient_mode\": {},\n  \"stick_deadzone\": {:.2},\n  \"stick_sens\": {:.2},\n  \"haptic_strength\": {:.2},\n  \"kinect_smooth\": {:.2},\n  \"kinect_center_z\": {:.2},\n  \"kinect_seated\": {},\n  \"kinect_mirror\": {},\n  \"kinect_auto_tilt\": {},\n  \"kinect_motor_locked\": {},\n  \"kinect_height\": {:.2},\n  \"cam_mode\": {},\n  \"ipd_shift\": {},\n  \"lens_scale\": {:.2},\n  \"offset_y\": {},\n  \"divider_px\": {},\n  \"hud_scale\": {:.2},\n  \"flip_180\": {},\n  \"roll_inv\": {},\n  \"phone_audio_muted\": {},\n  \"mic_on\": {},\n  \"radar_mode\": {},\n  \"floor_mode\": {},\n  \"cam_vr\": {},\n  \"alert_dist\": {:.2},\n  \"xinput_slot\": {},\n  \"left_stick_src\": {},\n  \"right_stick_src\": {},\n  \"stick_axis_map\": [{}],\n  \"stick_axis_inv\": [{}],\n  \"pad_map\": [{}]\n}}\n",
+        st.adb_target, st.lang_en, st.auto_yaw_fix, st.ipd_mm, st.neck_offset_cm, st.ctrl_orient_mode, st.stick_deadzone, st.stick_sens, st.haptic_strength, st.kinect_smooth, st.kinect_center_z,
         st.kinect_seated, st.kinect_mirror, st.kinect_auto_tilt, st.kinect_motor_locked, st.kinect_height, st.cam_mode,
         st.ipd_shift, st.lens_scale, st.offset_y, st.divider_px, st.hud_scale,
         st.flip_180, st.roll_inv, st.phone_audio_muted, st.mic_on,
@@ -285,6 +289,11 @@ fn json_bool(txt: &str, key: &str) -> Option<bool> {
 fn load_ui_cfg(root: &str, st: &mut AppState) {
     let path = format!(r"{}\vrfusion_ui_cfg.json", root);
     if let Ok(txt) = std::fs::read_to_string(path) {
+        if let Some((_, rest)) = txt.split_once("\"adb_target\":") {
+            if let Some((target, _)) = rest.trim_start().strip_prefix('"').and_then(|value| value.split_once('"')) {
+                if target.is_empty() || exact_adb_target(target).is_some() { st.adb_target = target.to_owned(); }
+            }
+        }
         if let Some(v) = json_bool(&txt, "lang_en") { st.lang_en = v; }
         if let Some(v) = json_bool(&txt, "auto_yaw_fix") { st.auto_yaw_fix = v; }
         if let Some(v) = json_num(&txt, "ipd_mm").and_then(|s| s.parse().ok()) { st.ipd_mm = v; }
@@ -458,23 +467,47 @@ fn send_phone_cmd(phone_ip: &str, cmd: &str) {
     });
 }
 
+fn apply_adb_snapshot(st: &mut AppState, status: AdbStatus, preview: bool) -> AdbStatus {
+    st.serial.clear();
+    st.batt = None;
+    st.batt_charging = false;
+    let status = if preview || st.adb_target.is_empty() { AdbStatus::Disabled } else { status };
+    if let AdbStatus::Connected { endpoint, ip, battery, charging } = &status {
+        if !exact_adb_target(&st.adb_target).is_some_and(|(current, target_ip)| current == *endpoint && target_ip == *ip) {
+            st.phone_connected = st.imu_alive;
+            return AdbStatus::Waiting;
+        }
+        st.serial.clone_from(endpoint);
+        st.batt = *battery;
+        st.batt_charging = *charging;
+        if let Some(ip) = ip { st.phone_ip = ip.to_string(); }
+    }
+    st.phone_connected = !st.serial.is_empty() || st.imu_alive;
+    status
+}
+
+fn start_destination(st: &AppState) -> Option<(Option<String>, Option<String>)> {
+    if st.adb_target.is_empty() {
+        return Some((None, None)); // Explicit single-USB mode.
+    }
+    let (target, ip) = exact_adb_target(&st.adb_target)?;
+    let serial = (st.serial == target).then(|| st.serial.clone());
+    if serial.is_none() && ip.is_none() { return None; }
+    Some((serial, ip.map(|ip| ip.to_string())))
+}
+
 fn exact_adb_target(value: &str) -> Option<(String, Option<IpAddr>)> {
+    if let Ok(ip) = value.parse::<IpAddr>() {
+        return adb_auto::allowed_wifi_ip(ip).then(|| (SocketAddr::new(ip, 5555).to_string(), Some(ip)));
+    }
     if let Ok(endpoint) = value.parse::<SocketAddr>() {
-        return (endpoint.port() != 0 && !endpoint.ip().is_unspecified())
-            .then(|| (value.to_string(), Some(endpoint.ip())));
+        return (endpoint.port() != 0 && adb_auto::allowed_wifi_ip(endpoint.ip()))
+            .then(|| (endpoint.to_string(), Some(endpoint.ip())));
     }
     // A USB serial is an exact identifier, never a discovery pattern or a command flag.
     (value.len() <= 128 && !value.is_empty() && !value.starts_with('-')
         && value.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
         .then(|| (value.to_string(), None))
-}
-
-fn parse_battery(output: &str) -> (Option<i32>, bool) {
-    let level = output.lines().find_map(|line| line.trim().strip_prefix("level:")
-        .and_then(|value| value.trim().parse::<i32>().ok()))
-        .filter(|level| (0..=100).contains(level));
-    let charging = output.lines().any(|line| matches!(line.trim(), "AC powered: true" | "USB powered: true" | "Wireless powered: true"));
-    (level, charging)
 }
 
 fn start_telemetry_thread(state: Arc<Mutex<AppState>>) {
@@ -675,6 +708,12 @@ struct VRFusionApp {
     preview: bool,
     close_after: Option<Instant>,
     adb_target: String,
+    adb_auto: Option<AdbAuto>,
+    starting: Option<Receiver<Outcome>>,
+    stopping: Option<Receiver<Outcome>>,
+    session_outcome: Option<Outcome>,
+    retry_stop_after_start: bool,
+    manual_wifi_start: bool,
 }
 
 impl VRFusionApp {
@@ -694,13 +733,13 @@ impl VRFusionApp {
         cc.egui_ctx.set_fonts(fonts);
 
         let mut visuals = egui::Visuals::dark();
-        visuals.window_fill = egui::Color32::from_rgb(11, 14, 20);
-        visuals.panel_fill = egui::Color32::from_rgb(11, 14, 20);
-        visuals.widgets.noninteractive.bg_fill = egui::Color32::from_rgb(20, 25, 36);
-        visuals.widgets.inactive.bg_fill = egui::Color32::from_rgb(28, 35, 50);
-        visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(38, 48, 68);
-        visuals.widgets.active.bg_fill = egui::Color32::from_rgb(0, 160, 210);
-        visuals.selection.bg_fill = egui::Color32::from_rgb(0, 180, 230);
+        visuals.window_fill = Self::BG;
+        visuals.panel_fill = Self::BG;
+        visuals.widgets.noninteractive.bg_fill = Self::PANEL;
+        visuals.widgets.inactive.bg_fill = egui::Color32::from_rgb(35, 46, 61);
+        visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(47, 64, 82);
+        visuals.widgets.active.bg_fill = egui::Color32::from_rgb(40, 100, 97);
+        visuals.selection.bg_fill = egui::Color32::from_rgb(41, 96, 95);
         cc.egui_ctx.set_visuals(visuals);
 
         let root_dir = vr_root_dir();
@@ -709,10 +748,21 @@ impl VRFusionApp {
             load_stream_cfg(&root_dir, &mut init_state);
             load_ui_cfg(&root_dir, &mut init_state);
         }
-        let state = Arc::new(Mutex::new(init_state));
         if !preview {
-            start_telemetry_thread(Arc::clone(&state));
+            let from_env = std::env::var("VRFUSION_ADB_SERIAL").ok()
+                .or_else(|| std::env::var("VRFUSION_PHONE_IP").ok());
+            if let Some((target, _)) = from_env.as_deref().and_then(exact_adb_target) {
+                init_state.adb_target = target;
+            }
         }
+        let adb_target = init_state.adb_target.clone();
+        let state = Arc::new(Mutex::new(init_state));
+        let adb_auto = (!preview).then(|| {
+            start_telemetry_thread(Arc::clone(&state));
+            let worker = AdbAuto::new(PathBuf::from(&root_dir).join("platform-tools").join("adb.exe"));
+            worker.set_target(&adb_target);
+            worker
+        });
 
         Self {
             state,
@@ -725,57 +775,83 @@ impl VRFusionApp {
             last_win_save: Instant::now(),
             preview,
             close_after,
-            adb_target: std::env::var("VRFUSION_ADB_SERIAL").ok().filter(|s| !s.trim().is_empty())
-                .or_else(|| std::env::var("VRFUSION_PHONE_IP").ok().and_then(|host| host.parse::<IpAddr>().ok())
-                    .map(|host| SocketAddr::new(host, 5555).to_string()))
-                .unwrap_or_else(|| "192.168.31.6:5555".into()),
+            adb_target,
+            adb_auto,
+            starting: None,
+            stopping: None,
+            session_outcome: None,
+            retry_stop_after_start: false,
+            manual_wifi_start: false,
         }
     }
 
-    fn check_adb(&mut self, en: bool) {
-        let target = self.adb_target.trim();
-        let Some((serial, endpoint)) = exact_adb_target(target) else {
-            self.state.lock().unwrap().last_log = tr(en, "Некорректный IP:порт или USB-ID", "Invalid IP:port or USB serial").into();
+    fn set_adb_target(&mut self, en: bool) {
+        let Some(worker) = &self.adb_auto else { return };
+        let draft = self.adb_target.trim();
+        let target = if draft.is_empty() {
+            String::new()
+        } else if let Some((target, _)) = exact_adb_target(draft) {
+            target
+        } else {
+            self.state.lock().unwrap().last_log = tr(en, "Некорректный адрес или USB-ID", "Invalid address or USB serial").into();
             return;
         };
-        let adb = format!(r"{}\platform-tools\adb.exe", self.root_dir);
-        let state = Arc::clone(&self.state);
         {
-            let mut s = state.lock().unwrap();
-            s.adb_pending = true;
-            s.adb_checked = None;
-            s.serial.clear();
-            s.batt = None;
-            s.last_log = tr(en, "Проверка выбранного устройства…", "Checking the selected device…").into();
+            let mut s = self.state.lock().unwrap();
+            s.adb_target = target.clone();
+            save_ui_cfg(&self.root_dir, &s);
+            s.last_log = if target.is_empty() {
+                tr(en, "Автоподключение ADB выключено", "ADB auto-connect disabled")
+            } else {
+                tr(en, "Адрес сохранён, проверяю телефон", "Target saved, checking phone")
+            }.into();
         }
-        thread::spawn(move || {
-            if endpoint.is_some() {
-                let _ = Command::new(&adb).args(["connect", &serial])
-                    .creation_flags(CREATE_NO_WINDOW).output();
+        self.adb_target = target.clone();
+        worker.set_target(&target);
+        worker.retry_now();
+    }
+
+    fn poll_operation(slot: &mut Option<Receiver<Outcome>>, operation: Operation) -> Option<Outcome> {
+        let result = slot.as_ref()?.try_recv();
+        match result {
+            Ok(outcome) => { *slot = None; Some(outcome) }
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => {
+                *slot = None;
+                Some(Outcome { operation, status: SessionStatus::Failed, detail: String::new() })
             }
-            let ready = Command::new(&adb).args(["-s", &serial, "get-state"])
-                .creation_flags(CREATE_NO_WINDOW).output().ok()
-                .is_some_and(|out| out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "device");
-            let battery = if ready {
-                Command::new(&adb).args(["-s", &serial, "shell", "dumpsys", "battery"])
-                    .creation_flags(CREATE_NO_WINDOW).output().ok().filter(|out| out.status.success())
-                    .map(|out| parse_battery(&String::from_utf8_lossy(&out.stdout)))
-                    .unwrap_or_default()
-            } else { (None, false) };
-            if let Ok(mut s) = state.lock() {
-                s.adb_pending = false;
-                if ready {
-                    if let Some(ip) = endpoint { s.phone_ip = ip.to_string(); }
-                    s.serial = serial;
-                    s.adb_checked = Some(Instant::now());
-                    s.batt = battery.0;
-                    s.batt_charging = battery.1;
-                    s.last_log = tr(en, "Выбранное устройство отвечает", "Selected device is responding").into();
-                } else {
-                    s.last_log = tr(en, "ADB не подтвердил выбранное устройство", "ADB could not verify the selected device").into();
-                }
-            }
-        });
+        }
+    }
+
+    fn session_status(&self, en: bool) -> (&str, egui::Color32) {
+        if self.preview {
+            return (tr(en, "Автономный просмотр", "Offline preview"), Self::MUTED);
+        }
+        if self.retry_stop_after_start {
+            return (tr(en, "Остановлю после регистрации", "Stop queued for startup"), Self::AMBER);
+        }
+        if self.stopping.is_some() {
+            return (tr(en, "Останавливаю…", "Stopping…"), Self::AMBER);
+        }
+        if self.starting.is_some() {
+            return (if self.manual_wifi_start { tr(en, "Запуск по Wi-Fi. Открой VRFusion на телефоне.", "Starting over Wi-Fi. Open VRFusion on the phone.") }
+                else { tr(en, "Запускаю…", "Starting…") }, Self::ACCENT);
+        }
+        let Some(outcome) = &self.session_outcome else {
+            return (tr(en, "Нет активной команды", "No command pending"), Self::MUTED);
+        };
+        match (&outcome.operation, &outcome.status) {
+            (Operation::Start, SessionStatus::Started) if self.manual_wifi_start =>
+                (tr(en, "Запуск принят. Открой VRFusion на телефоне.", "Launch accepted. Open VRFusion on the phone."), Self::ACCENT),
+            (_, SessionStatus::Started) => (tr(en, "Запуск принят", "Launch accepted"), Self::ACCENT),
+            (_, SessionStatus::AlreadyRunning) => (tr(en, "Сессия уже запущена", "Session already running"), Self::ACCENT),
+            (_, SessionStatus::Stopped) => (tr(en, "Поток остановлен. SteamVR не закрывали", "Stream stopped. SteamVR was not closed"), Self::ACCENT),
+            (_, SessionStatus::Idle) => (tr(en, "Нет управляемой сессии VRFusion", "No managed VRFusion session"), Self::MUTED),
+            (Operation::Stop, SessionStatus::TimedOut) => (tr(en, "Остановка не подтверждена", "Stop not confirmed"), Self::AMBER),
+            (Operation::Start, SessionStatus::TimedOut) => (tr(en, "Запуск не подтверждён", "Start not confirmed"), Self::AMBER),
+            (Operation::Stop, SessionStatus::Failed) => (tr(en, "Ошибка остановки", "Stop failed"), Self::ALERT),
+            (Operation::Start, SessionStatus::Failed) => (tr(en, "Ошибка запуска", "Start failed"), Self::ALERT),
+        }
     }
 
     fn open_phone(&self, serial: &str, restart: bool, en: bool) {
@@ -1037,27 +1113,128 @@ impl VRFusionApp {
         });
     }
 
-    fn status_pill(ui: &mut egui::Ui, label: &str, ok: bool, ok_color: egui::Color32) {
-        let bg = if ok { ok_color.linear_multiply(0.18) } else { egui::Color32::from_rgb(30, 36, 48) };
-        let fg = if ok { ok_color } else { egui::Color32::from_rgb(148, 163, 184) };
+    const BG: egui::Color32 = egui::Color32::from_rgb(15, 20, 29);
+    const PANEL: egui::Color32 = egui::Color32::from_rgb(25, 32, 45);
+    const BORDER: egui::Color32 = egui::Color32::from_rgb(43, 56, 71);
+    const ACCENT: egui::Color32 = egui::Color32::from_rgb(100, 228, 199);
+    const INK: egui::Color32 = egui::Color32::from_rgb(231, 238, 246);
+    const MUTED: egui::Color32 = egui::Color32::from_rgb(157, 175, 193);
+    const ALERT: egui::Color32 = egui::Color32::from_rgb(255, 139, 128);
+    const AMBER: egui::Color32 = egui::Color32::from_rgb(254, 200, 125);
+
+    fn status_chip(ui: &mut egui::Ui, name: &str, value: &str, color: egui::Color32, hint: &str) {
         egui::Frame::none()
-            .fill(bg)
-            .rounding(egui::Rounding::same(8.0))
-            .stroke(egui::Stroke::new(1.0, if ok { ok_color } else { egui::Color32::from_rgb(51, 65, 85) }))
-            .inner_margin(egui::Margin::symmetric(10.0, 5.0))
+            .fill(Self::PANEL)
+            .rounding(6.0)
+            .inner_margin(egui::Margin::symmetric(8.0, 3.0))
             .show(ui, |ui| {
-                ui.label(egui::RichText::new(label).color(fg).strong().size(12.0));
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(name).color(Self::MUTED).size(12.0));
+                    ui.label(egui::RichText::new(value).color(color).size(12.0).strong());
+                });
+            })
+            .response
+            .on_hover_text(hint);
+    }
+
+    fn top_status_bar(&self, ctx: &egui::Context, st: &AppState, adb: &AdbStatus, en: bool) {
+        let (phone, phone_color) = if self.preview {
+            (tr(en, "Просмотр", "Preview"), Self::MUTED)
+        } else {
+            match adb {
+                AdbStatus::Connected { ip: Some(_), .. } => ("Wi-Fi ADB", Self::ACCENT),
+                AdbStatus::Connected { .. } => ("USB ADB", Self::ACCENT),
+                _ if st.imu_alive => (tr(en, "Только IMU", "IMU only"), Self::ACCENT),
+                AdbStatus::Waiting => (tr(en, "Подключаюсь…", "Connecting…"), Self::AMBER),
+                AdbStatus::Unauthorized => (tr(en, "Нужен доступ", "Authorize"), Self::AMBER),
+                AdbStatus::Offline => (tr(en, "Повтор…", "Retrying…"), Self::AMBER),
+                AdbStatus::Unavailable(_) => (tr(en, "ADB недоступен", "ADB unavailable"), Self::ALERT),
+                AdbStatus::Disabled => (tr(en, "Нет связи", "Offline"), Self::MUTED),
+            }
+        };
+        let battery = st.batt.map_or_else(|| "—".into(), |b| {
+            format!("{b}%{}", if st.batt_charging { " ⚡" } else { "" })
+        });
+        let battery_color = match st.batt {
+            Some(0..=15) if !st.batt_charging => Self::ALERT,
+            Some(_) => Self::ACCENT,
+            None => Self::MUTED,
+        };
+        let health = |ready| if ready {
+            (tr(en, "На связи", "Online"), Self::ACCENT)
+        } else {
+            (tr(en, "Нет ответа", "No response"), Self::MUTED)
+        };
+        let (driver, driver_color) = health(st.driver_ok);
+        let (overlay, overlay_color) = health(st.overlay_ok);
+        let log = if self.preview {
+            tr(en, "Автономный просмотр: действия отключены", "Offline preview: actions are disabled")
+        } else if st.last_log.is_empty() {
+            tr(en, "Готово", "Ready")
+        } else {
+            &st.last_log
+        };
+
+        // This top-level panel is outside the page's scrolling area and never
+        // depends on the selected tab. No "off" claim without a live probe.
+        egui::TopBottomPanel::top("system_status")
+            .frame(egui::Frame::none().fill(Self::BG).inner_margin(egui::Margin::symmetric(16.0, 5.0)))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    Self::status_chip(ui, tr(en, "Телефон", "Phone"), phone, phone_color,
+                        tr(en, "Связь с телефоном по ADB или данные IMU", "Phone link via ADB or IMU packets"));
+                    Self::status_chip(ui, "SteamVR", driver, driver_color,
+                        tr(en, "Ответ драйвера VRFusion в SteamVR", "Response from the VRFusion driver in SteamVR"));
+                    Self::status_chip(ui, tr(en, "Оверлей", "Overlay"), overlay, overlay_color,
+                        tr(en, "Ответ VR-оверлея", "Response from the VR overlay"));
+                    Self::status_chip(ui, tr(en, "Заряд", "Battery"), &battery, battery_color,
+                        tr(en, "Заряд телефона из свежих данных ADB", "Phone battery from current ADB data"));
+                    ui.separator();
+                    ui.add(egui::Label::new(egui::RichText::new(log).size(12.0).color(Self::MUTED)).truncate())
+                        .on_hover_text(log);
+                });
             });
+    }
+
+    fn metric_card(ui: &mut egui::Ui, title: &str, body: impl FnOnce(&mut egui::Ui)) {
+        egui::Frame::none()
+            .fill(Self::PANEL)
+            .stroke(egui::Stroke::new(1.0, Self::BORDER))
+            .rounding(10.0)
+            .inner_margin(egui::Margin::symmetric(12.0, 10.0))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.set_min_height(107.0);
+                ui.label(egui::RichText::new(title).color(Self::INK).size(15.0).strong());
+                ui.add_space(5.0);
+                body(ui);
+            });
+    }
+
+    fn metric(ui: &mut egui::Ui, label: &str, value: impl Into<String>, color: egui::Color32) {
+        let value = value.into();
+        ui.horizontal(|ui| {
+            let label_width = ui.available_width() * 0.47;
+            ui.add_sized([label_width, 17.0], egui::Label::new(egui::RichText::new(label).color(Self::MUTED).size(12.0))
+                .truncate()).on_hover_text(label);
+            ui.add(egui::Label::new(egui::RichText::new(&value).color(color).size(13.0).strong())
+                .truncate()).on_hover_text(value);
+        });
+    }
+
+    fn health(ui: &mut egui::Ui, en: bool, label: &str, ready: bool) {
+        Self::metric(ui, label, if ready { tr(en, "На связи", "Online") } else { tr(en, "Нет ответа", "No response") },
+            if ready { Self::ACCENT } else { Self::MUTED });
     }
 
     fn card(ui: &mut egui::Ui, title: &str, add_contents: impl FnOnce(&mut egui::Ui)) {
         egui::Frame::none()
-            .fill(egui::Color32::from_rgb(19, 24, 34))
-            .rounding(egui::Rounding::same(12.0))
-            .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(38, 47, 66)))
+            .fill(Self::PANEL)
+            .rounding(9.0)
+            .stroke(egui::Stroke::new(1.0, Self::BORDER))
             .inner_margin(egui::Margin::same(14.0))
             .show(ui, |ui| {
-                ui.label(egui::RichText::new(title).color(egui::Color32::from_rgb(0, 210, 255)).strong().size(14.0));
+                ui.label(egui::RichText::new(title).color(Self::INK).strong().size(14.0));
                 ui.add_space(8.0);
                 add_contents(ui);
             });
@@ -1073,32 +1250,47 @@ impl eframe::App for VRFusionApp {
 impl VRFusionApp {
     fn paint(&mut self, ctx: &egui::Context) {
         ctx.request_repaint_after(Duration::from_millis(120));
-        let mut st = self.state.lock().unwrap().clone();
         let now = Instant::now();
         if self.close_after.is_some_and(|deadline| now >= deadline) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             return;
         }
+        let start_was_pending = self.starting.is_some();
+        if let Some(outcome) = Self::poll_operation(&mut self.starting, Operation::Start) {
+            self.session_outcome = Some(outcome);
+        }
+        if let Some(outcome) = Self::poll_operation(&mut self.stopping, Operation::Stop) {
+            if outcome.status == SessionStatus::Idle && start_was_pending {
+                // Stop can beat the new launcher to the ownership lock. Retry once
+                // after the handshake rather than reporting a false successful Stop.
+                self.retry_stop_after_start = true;
+            } else {
+                // A late Start cannot replace the result of the user's newer Stop.
+                self.starting = None;
+                self.session_outcome = Some(outcome);
+            }
+        }
+        if self.retry_stop_after_start && self.starting.is_none() {
+            self.retry_stop_after_start = false;
+            self.stopping = Some(session_control::run(PathBuf::from(&self.root_dir), Operation::Stop, None, None));
+        }
+        let adb_status = self.adb_auto.as_ref().map(AdbAuto::status).unwrap_or(AdbStatus::Disabled);
+        let mut st = self.state.lock().unwrap().clone();
         st.driver_ok = st.driver_sample.is_some_and(|sample| sample.is_current(now));
         st.imu_alive = st.driver_sample.is_some_and(|sample| sample.imu_is_current(now));
         st.kinect_tracking &= st.driver_ok;
-        let adb_fresh = st.adb_checked.is_some_and(|checked| now.saturating_duration_since(checked) < Duration::from_secs(30));
-        if !adb_fresh || st.serial != self.adb_target.trim() {
-            st.serial.clear();
-            st.batt = None;
-        }
-        st.phone_connected = !st.serial.is_empty() || st.imu_alive;
+        let adb_status = apply_adb_snapshot(&mut st, adb_status, self.preview);
         let en = st.lang_en;
 
         egui::TopBottomPanel::top("top_bar")
             .frame(egui::Frame::none().fill(egui::Color32::from_rgb(15, 19, 28)).inner_margin(egui::Margin::symmetric(18.0, 12.0)))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.label(egui::RichText::new("VRFusion").size(23.0).strong())
-                            .on_hover_text(std::env::current_exe().map(|path| path.display().to_string()).unwrap_or_default());
-                        ui.label(tr(en, "Панель управления VR", "VR Control Center"));
-                    });
+                    ui.label(egui::RichText::new("VR").size(20.0).strong().color(Self::ACCENT));
+                    ui.label(egui::RichText::new("Fusion").size(20.0).strong().color(Self::INK))
+                        .on_hover_text(std::env::current_exe().map(|path| path.display().to_string()).unwrap_or_default());
+                    ui.separator();
+                    ui.label(egui::RichText::new(tr(en, "Панель управления", "Control Center")).color(Self::MUTED).size(13.0));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let label = if en { "EN  /  RU" } else { "RU  /  EN" };
                         if ui.button(label).on_hover_text(tr(en, "Переключить язык", "Switch language")).clicked() {
@@ -1110,70 +1302,48 @@ impl VRFusionApp {
                 });
             });
 
-        // Bottom Status Log
-        egui::TopBottomPanel::bottom("log_bar")
-            .frame(egui::Frame::none().fill(egui::Color32::from_rgb(15, 19, 28)).inner_margin(egui::Margin::symmetric(16.0, 8.0)))
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new(tr(en, "СТАТУС:", "STATUS:")).strong().size(11.5).color(egui::Color32::from_rgb(100, 116, 139)));
-                    let status = if self.preview {
-                        tr(en, "Автономный просмотр: действия отключены", "Offline preview: actions are disabled")
-                    } else if st.last_log.is_empty() {
-                        tr(en, "Готово", "Ready")
-                    } else {
-                        &st.last_log
-                    };
-                    ui.label(egui::RichText::new(status).size(12.0).color(egui::Color32::from_rgb(203, 213, 225)));
-                });
-            });
+        self.top_status_bar(ctx, &st, &adb_status, en);
 
         // Left Sidebar Navigation (VR controls on top, tabs at bottom-left)
         egui::SidePanel::left("sidebar")
             .exact_width(195.0)
             .frame(egui::Frame::none().fill(egui::Color32::from_rgb(14, 18, 26)).inner_margin(egui::Margin::same(12.0)))
             .show(ctx, |ui| {
+                ui.label(egui::RichText::new(tr(en, "СЕССИЯ", "SESSION")).small().strong().color(Self::MUTED));
                 ui.add_space(6.0);
-                let start_btn = egui::Button::new(egui::RichText::new(tr(en, "▶  Запустить VR", "▶  Start VR")).strong().color(egui::Color32::WHITE))
-                    .fill(egui::Color32::from_rgb(5, 150, 105))
+                let any_pending = self.starting.is_some() || self.stopping.is_some() || self.retry_stop_after_start;
+                let destination = start_destination(&st);
+                let can_start = !self.preview && !any_pending && destination.is_some();
+                let start_btn = egui::Button::new(egui::RichText::new(tr(en, "▶  Запустить VR", "▶  Start VR")).strong().color(egui::Color32::from_rgb(10, 30, 30)))
+                    .fill(Self::ACCENT)
                     .rounding(8.0)
-                    .min_size(egui::vec2(170.0, 38.0));
-                let can_start = !self.preview && (!st.serial.is_empty() || self.adb_target.trim().is_empty());
+                    .min_size(egui::vec2(170.0, 40.0));
                 if ui.add_enabled(can_start, start_btn)
-                    .on_disabled_hover_text(tr(en, "Проверь выбранный ADB-адрес или очисти поле для USB.", "Check the selected ADB target, or clear the field for USB."))
+                    .on_disabled_hover_text(tr(en, "Укажи Wi-Fi IP или подтверди выбранный USB-ID.", "Specify a Wi-Fi IP or verify the selected USB serial."))
                     .clicked() {
-                    let ps1 = format!(r"{}\Start_VR_Session.ps1", self.root_dir);
-                    let mut launch = Command::new("powershell");
-                    launch.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", &ps1]);
-                    if !st.serial.is_empty() {
-                        launch.args(["-AdbSerial", &st.serial]);
-                        if let Ok(endpoint) = st.serial.parse::<SocketAddr>() {
-                            launch.args(["-PhoneAddress", &endpoint.ip().to_string()]);
-                        }
+                    if let Some((serial, ip)) = destination {
+                        self.manual_wifi_start = serial.is_none() && ip.is_some();
+                        self.session_outcome = None;
+                        self.starting = Some(session_control::run(PathBuf::from(&self.root_dir), Operation::Start, serial, ip));
                     }
-                    let started = launch.creation_flags(CREATE_NO_WINDOW).spawn();
-                    self.state.lock().unwrap().last_log = match started {
-                        Ok(_) => tr(en, "Выполняется запуск VR-сессии", "Starting VR session").into(),
-                        Err(error) => format!("{}: {}", tr(en, "Не удалось запустить сценарий", "Could not start the launcher"), error),
-                    };
                 }
-                ui.add_space(6.0);
-                let stop_btn = egui::Button::new(egui::RichText::new(tr(en, "⏹  Остановить VR", "⏹  Stop VR")).strong().color(egui::Color32::WHITE))
-                    .fill(egui::Color32::from_rgb(185, 28, 28))
+                ui.add_space(5.0);
+                let stop_btn = egui::Button::new(egui::RichText::new(tr(en, "■  Остановить поток", "■  Stop stream")).strong().color(egui::Color32::from_rgb(252, 184, 176)))
+                    .fill(egui::Color32::from_rgb(51, 30, 37))
+                    .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(104, 49, 56)))
                     .rounding(8.0)
                     .min_size(egui::vec2(170.0, 36.0));
-                if ui.add_enabled(!self.preview, stop_btn).clicked() {
-                    let ps1 = format!(r"{}\Start_VR_Session.ps1", self.root_dir);
-                    let stopped = Command::new("powershell")
-                        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", &ps1, "-Stop"])
-                        .creation_flags(CREATE_NO_WINDOW)
-                        .spawn();
-                    self.state.lock().unwrap().last_log = match stopped {
-                        Ok(_) => tr(en, "Отправлена команда остановки VR-сессии", "VR session stop requested").into(),
-                        Err(error) => format!("{}: {}", tr(en, "Не удалось запустить сценарий остановки", "Could not launch the stop script"), error),
-                    };
+                if ui.add_enabled(!self.preview && self.stopping.is_none() && !self.retry_stop_after_start, stop_btn).on_hover_text(tr(en, "SteamVR остаётся открыт", "SteamVR stays open")).clicked() {
+                    self.session_outcome = None;
+                    self.stopping = Some(session_control::run(PathBuf::from(&self.root_dir), Operation::Stop, None, None));
+                }
+                let (session, color) = self.session_status(en);
+                let response = ui.label(egui::RichText::new(session).color(color).size(12.0));
+                if let Some(outcome) = &self.session_outcome {
+                    if !outcome.detail.is_empty() { response.on_hover_text(&outcome.detail); }
                 }
 
-                ui.add_space(12.0);
+                ui.add_space(9.0);
                 ui.separator();
                 ui.add_space(8.0);
                 ui.label(egui::RichText::new(tr(en, "РАЗДЕЛЫ", "SECTIONS")).small().strong());
@@ -1185,8 +1355,9 @@ impl VRFusionApp {
                     (Tab::Overlay, "VR-оверлей", "VR overlay"),
                 ] {
                     let selected = self.tab == tab;
-                    let fill = if selected { egui::Color32::from_rgb(0, 102, 145) } else { egui::Color32::from_rgb(24, 31, 44) };
-                    let button = egui::Button::new(egui::RichText::new(tr(en, ru, eng)).strong())
+                    let fill = if selected { egui::Color32::from_rgb(32, 66, 70) } else { Self::PANEL };
+                    let button = egui::Button::new(egui::RichText::new(tr(en, ru, eng)).strong()
+                        .color(if selected { Self::ACCENT } else { Self::INK }))
                         .fill(fill).rounding(7.0).min_size(egui::vec2(170.0, 32.0));
                     if ui.add(button).clicked() { self.tab = tab; }
                     ui.add_space(3.0);
@@ -1194,7 +1365,9 @@ impl VRFusionApp {
             });
 
         // Main Content Area
-        egui::CentralPanel::default().show(ctx, |ui| {
+        egui::CentralPanel::default()
+            .frame(egui::Frame::none().fill(Self::BG).inner_margin(egui::Margin::symmetric(16.0, 12.0)))
+            .show(ctx, |ui| {
             egui::ScrollArea::vertical().id_salt(self.tab as u8).show(ui, |ui| {
                 ui.add_space(6.0);
                 ui.heading(tr(en, self.tab.title().0, self.tab.title().1));
@@ -1202,103 +1375,105 @@ impl VRFusionApp {
                 ui.add_enabled_ui(!self.preview || self.tab == Tab::Dashboard, |ui| {
                 match self.tab {
                     Tab::Dashboard => {
-                        ui.horizontal_wrapped(|ui| {
-                            Self::status_pill(ui,
-                                if st.driver_ok { tr(en, "Драйвер отвечает", "Driver online") } else { tr(en, "Драйвер не отвечает", "Driver offline") },
-                                st.driver_ok, egui::Color32::from_rgb(59, 228, 163));
-                            Self::status_pill(ui,
-                                if st.overlay_ok { tr(en, "Оверлей отвечает", "Overlay online") } else { tr(en, "Оверлей не отвечает", "Overlay offline") },
-                                st.overlay_ok, egui::Color32::from_rgb(98, 185, 255));
-                            Self::status_pill(ui,
-                                if st.imu_alive { tr(en, "Движение шлема", "Head tracking") } else { tr(en, "Нет данных IMU", "No IMU data") },
-                                st.imu_alive, egui::Color32::from_rgb(105, 217, 240));
-                        });
-                        ui.add_space(12.0);
                         ui.columns(2, |cols| {
-                            Self::card(&mut cols[0], tr(en, "Шлем и поток", "Headset & stream"), |ui| {
+                            Self::metric_card(&mut cols[0], tr(en, "Устройства", "Devices"), |ui| {
+                                Self::health(ui, en, tr(en, "Драйвер", "Driver"), st.driver_ok);
+                                Self::health(ui, en, tr(en, "VR-оверлей", "VR overlay"), st.overlay_ok);
+                                let skeleton = if !st.driver_ok { "—" } else if st.kinect_tracking {
+                                    tr(en, "Трекинг активен", "Tracking")
+                                } else { tr(en, "Нет трекинга", "Not tracking") };
+                                Self::metric(ui, "Kinect", skeleton, if st.kinect_tracking { Self::ACCENT } else { Self::MUTED });
+                            });
+
+                            Self::metric_card(&mut cols[1], tr(en, "Шлем и видео", "Headset & video"), |ui| {
                                 let codec = if st.video_codec == "hevc" { "HEVC" } else { "H.264" };
-                                ui.label(format!("{}: {} · {} FPS", tr(en, "Настроено", "Configured"), codec, st.stream_fps));
-                                ui.label(tr(en, "Фактический FPS не измеряется", "Actual FPS is not measured"));
-                                ui.separator();
-                                if st.imu_alive {
-                                    ui.label(format!("{} {:+.1}°   {} {:+.1}°   {} {:+.1}°",
-                                        tr(en, "Поворот", "Yaw"), st.yaw, tr(en, "Наклон", "Pitch"), st.pitch,
-                                        tr(en, "Крен", "Roll"), st.roll));
-                                } else {
-                                    ui.label(tr(en, "Ориентация: нет свежих данных", "Orientation: no recent data"));
-                                }
-                                if ui.add_enabled(!self.preview && st.imu_alive, egui::Button::new(tr(en, "Центрировать взгляд", "Recenter view"))).clicked() {
+                                Self::metric(ui, tr(en, "Настройки потока", "Stream settings"), format!("{codec} · {} FPS", st.stream_fps), Self::INK);
+                                Self::metric(ui, tr(en, "Фактический FPS", "Actual FPS"), "—", Self::MUTED);
+                                let pose = if st.imu_alive { format!("{:+.0}°   {:+.0}°   {:+.0}°", st.yaw, st.pitch, st.roll) } else { "—  /  —  /  —".into() };
+                                Self::metric(ui, tr(en, "Поворот / наклон / крен", "Yaw / pitch / roll"), pose, if st.imu_alive { Self::ACCENT } else { Self::MUTED });
+                                if ui.add_enabled(!self.preview && st.imu_alive, egui::Button::new(tr(en, "Центрировать", "Recenter"))).clicked() {
                                     send_phone_cmd(&st.phone_ip, "RECENTER");
                                     self.state.lock().unwrap().last_log = tr(en, "Запрошено центрирование взгляда", "Recenter requested").into();
                                 }
                             });
-                            Self::card(&mut cols[1], tr(en, "Kinect и радар", "Kinect & radar"), |ui| {
-                                ui.label(if !st.driver_ok {
-                                    tr(en, "Трекинг: нет связи с драйвером", "Tracking: driver unavailable")
-                                } else if st.kinect_tracking {
-                                    tr(en, "Трекинг тела активен", "Body tracking active")
-                                } else {
-                                    tr(en, "Трекинг тела не активен", "Body tracking inactive")
-                                });
+                        });
+                        ui.add_space(9.0);
+                        ui.columns(2, |cols| {
+                            Self::metric_card(&mut cols[0], tr(en, "Комната и пол", "Room & floor"), |ui| {
                                 let dist = st.driver_sample.and_then(|sample| sample.obstacle_distance(now));
-                                let text = match dist {
-                                    Some(d) if d < st.alert_dist => format!("{}: {:.2} {}", tr(en, "Препятствие рядом", "Obstacle nearby"), d, tr(en, "м", "m")),
-                                    Some(d) if d < 99.0 => format!("{}: {:.2} {}", tr(en, "Ближайшее препятствие", "Nearest obstacle"), d, tr(en, "м", "m")),
-                                    Some(_) => tr(en, "Радар не обнаружил препятствий в зоне обзора", "Radar found no obstacles in view").into(),
-                                    None => tr(en, "Радар: нет свежих измерений", "Radar: no recent measurements").into(),
+                                let near = dist.is_some_and(|d| d < st.alert_dist);
+                                let radar = match dist {
+                                    Some(d) if d < 99.0 => format!("{:.2} {}", d, tr(en, "м", "m")),
+                                    Some(_) => tr(en, "В поле обзора нет объектов", "None detected in view").into(),
+                                    None => tr(en, "Нет свежих данных", "No recent data").into(),
                                 };
-                                if dist.is_some_and(|d| d < st.alert_dist) {
-                                    ui.colored_label(egui::Color32::from_rgb(255, 131, 118), text);
-                                } else { ui.label(text); }
-                                ui.label(format!("{}: {:+.2} {}", tr(en, "Поправка пола (настройка)", "Floor offset (setting)"), st.kinect_height, tr(en, "м", "m")));
-                                if let Some(distance) = st.driver_sample.and_then(|sample| sample.floor_distance(now)) {
-                                    ui.label(format!("{}: {:.3} {}", tr(en, "Оптический центр Kinect → плоскость пола", "Kinect optical center → floor plane"), distance, tr(en, "м", "m")));
+                                Self::metric(ui, if near { tr(en, "Препятствие рядом", "Obstacle nearby") } else { tr(en, "Радар", "Radar") }, radar, if near { Self::ALERT } else { Self::MUTED });
+                                let floor = st.driver_sample.and_then(|sample| sample.floor_distance(now))
+                                    .map(|distance| format!("{distance:.3} {}", tr(en, "м", "m"))).unwrap_or_else(|| "—".into());
+                                Self::metric(ui, tr(en, "Kinect → плоскость пола", "Kinect → floor plane"), floor, Self::INK);
+                                Self::metric(ui, tr(en, "Поправка (настройка)", "Offset (setting)"), format!("{:+.2} {}", st.kinect_height, tr(en, "м", "m")), Self::INK);
+                                ui.label(egui::RichText::new(tr(en, "Совпадение реального и VR-пола не проверено", "Physical and VR floors not verified against each other")).size(11.0).color(Self::MUTED));
+                            });
+
+                            Self::metric_card(&mut cols[1], tr(en, "Телефон · ADB", "Phone · ADB"), |ui| {
+                                let target_changed = self.adb_target.trim() != st.adb_target;
+                                let (connection, color) = if self.preview {
+                                    (tr(en, "Выключено в просмотре", "Disabled in preview"), Self::MUTED)
                                 } else {
-                                    ui.label(tr(en, "Измерение пола: нет свежих данных", "Floor measurement: no recent data"));
+                                    match &adb_status {
+                                        AdbStatus::Connected { .. } => (tr(en, "Подключён", "Connected"), Self::ACCENT),
+                                        AdbStatus::Waiting => (tr(en, "Подключаюсь…", "Connecting…"), Self::AMBER),
+                                        AdbStatus::Unauthorized => (tr(en, "Подтверди на телефоне", "Authorize on phone"), Self::AMBER),
+                                        AdbStatus::Offline => (tr(en, "Нет связи, повторяю", "Offline, retrying"), Self::AMBER),
+                                        AdbStatus::Disabled => (tr(en, "Авто отключено", "Auto-connect off"), Self::MUTED),
+                                        AdbStatus::Unavailable(_) => (tr(en, "ADB недоступен", "ADB unavailable"), Self::ALERT),
+                                    }
+                                };
+                                Self::metric(ui, tr(en, "Автоподключение", "Auto-connect"), connection, color);
+                                if let AdbStatus::Unavailable(reason) = &adb_status {
+                                    if !reason.is_empty() { ui.label(egui::RichText::new(tr(en, "Подробнее об ошибке", "Error details")).size(11.0).color(Self::ALERT)).on_hover_text(reason); }
                                 }
-                                ui.label(tr(en, "Совпадение с реальным полом не проверено", "Physical floor alignment not verified"));
+                                let battery = st.batt.map(|b| format!("{b}%{}", if st.batt_charging { " ↗" } else { "" })).unwrap_or_else(|| "—".into());
+                                Self::metric(ui, tr(en, "Заряд", "Battery"), battery, Self::INK);
+                                ui.add_space(3.0);
+                                ui.horizontal(|ui| {
+                                    let input_width = (ui.available_width() - 112.0).max(85.0);
+                                    let field = egui::TextEdit::singleline(&mut self.adb_target)
+                                        .hint_text("IP:5555 / USB-ID").char_limit(128).desired_width(input_width);
+                                    let input = ui.add_enabled(!self.preview, field);
+                                    let submit = ui.add_enabled(!self.preview,
+                                        egui::Button::new(if target_changed { tr(en, "Сохранить", "Save") } else { tr(en, "Проверить", "Retry") }));
+                                    if submit.clicked() || (!self.preview && input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
+                                        self.set_adb_target(en);
+                                    }
+                                });
+                                if st.adb_target.is_empty() && !self.preview {
+                                    ui.label(egui::RichText::new(tr(en, "Режим одного USB-устройства", "Single USB device mode")).size(11.0).color(Self::MUTED));
+                                }
                             });
                         });
-                        ui.add_space(12.0);
-                        Self::card(ui, tr(en, "Телефон · ADB", "Phone · ADB"), |ui| {
-                            ui.label(tr(en, "Укажи IP:порт или точный USB-ID. Очисти поле, чтобы запустить с единственным USB-устройством.", "Enter IP:port or an exact USB serial. Clear the field to start with a single USB device."));
-                            ui.horizontal_wrapped(|ui| {
-                                ui.add_enabled(!self.preview && !st.adb_pending, egui::TextEdit::singleline(&mut self.adb_target).desired_width(170.0));
-                                if ui.add_enabled(!self.preview && !st.adb_pending && !self.adb_target.trim().is_empty(),
-                                    egui::Button::new(tr(en, "Подключить / проверить", "Connect / check"))).clicked() {
-                                    self.check_adb(en);
-                                }
-                                if ui.add_enabled(!self.preview && !st.serial.is_empty(), egui::Button::new(tr(en, "Открыть на телефоне", "Open on phone"))).clicked() {
-                                    self.open_phone(&st.serial, false, en);
-                                }
-                            });
-                            if !st.serial.is_empty() {
-                                let battery = st.batt.map(|b| format!(" · {} {}%{}", tr(en, "заряд", "battery"), b, if st.batt_charging { " ↗" } else { "" })).unwrap_or_default();
-                                ui.label(format!("ADB: {}{}", st.serial, battery));
-                            } else {
-                                ui.label(tr(en, "ADB: нет подтверждённого устройства", "ADB: no verified device"));
+
+                        ui.add_space(8.0);
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.add_enabled(!self.preview && !st.serial.is_empty(), egui::Button::new(tr(en, "Открыть на телефоне", "Open on phone"))).clicked() {
+                                self.open_phone(&st.serial, false, en);
                             }
-                        });
-                        ui.add_space(12.0);
-                        Self::card(ui, tr(en, "Настройки сессии", "Session settings"), |ui| {
-                            ui.horizontal_wrapped(|ui| {
-                                if ui.add_enabled(!self.preview && (st.driver_ok || st.overlay_ok || st.phone_connected), egui::Button::new(tr(en, "Применить сохранённые настройки", "Apply saved settings"))).clicked() {
-                                    if st.driver_ok { apply_saved_driver_cfg(&st); }
-                                    if st.overlay_ok { apply_saved_overlay_cfg(&st); }
-                                    if st.phone_connected { apply_saved_phone_cfg(&st); }
-                                    self.state.lock().unwrap().last_log = tr(en, "Настройки отправлены отвечающим модулям", "Settings sent to responding modules").into();
-                                }
-                                if ui.add_enabled(!self.preview && st.driver_ok, egui::Button::new(tr(en, "Сбросить поправку пола", "Reset floor offset"))).clicked() {
-                                    let mut g = self.state.lock().unwrap();
-                                    g.kinect_height = 0.0;
-                                    save_ui_cfg(&self.root_dir, &g);
-                                    send_udp(DRIVER_PORT, "KINECT_HEIGHT_ZERO");
-                                }
-                                if ui.add_enabled(!self.preview && st.driver_ok, egui::Button::new(tr(en, "Горизонт Kinect (0°)", "Level Kinect (0°)"))).clicked() {
-                                    self.state.lock().unwrap().tilt_target = 0;
-                                    send_udp(DRIVER_PORT, "KINECT_TILT_ZERO");
-                                }
-                            });
+                            if ui.add_enabled(!self.preview && (st.driver_ok || st.overlay_ok || st.phone_connected), egui::Button::new(tr(en, "Применить настройки", "Apply settings"))).clicked() {
+                                if st.driver_ok { apply_saved_driver_cfg(&st); }
+                                if st.overlay_ok { apply_saved_overlay_cfg(&st); }
+                                if st.phone_connected { apply_saved_phone_cfg(&st); }
+                                self.state.lock().unwrap().last_log = tr(en, "Настройки отправлены отвечающим модулям", "Settings sent to responding modules").into();
+                            }
+                            if ui.add_enabled(!self.preview && st.driver_ok, egui::Button::new(tr(en, "Сбросить поправку пола", "Reset floor offset"))).clicked() {
+                                let mut g = self.state.lock().unwrap();
+                                g.kinect_height = 0.0;
+                                save_ui_cfg(&self.root_dir, &g);
+                                send_udp(DRIVER_PORT, "KINECT_HEIGHT_ZERO");
+                            }
+                            if ui.add_enabled(!self.preview && st.driver_ok, egui::Button::new(tr(en, "Горизонт Kinect", "Level Kinect"))).clicked() {
+                                self.state.lock().unwrap().tilt_target = 0;
+                                send_udp(DRIVER_PORT, "KINECT_TILT_ZERO");
+                            }
                         });
                     }
 
@@ -1538,7 +1713,7 @@ impl VRFusionApp {
                                 if ui.add(egui::TextEdit::singleline(&mut ip_buf).desired_width(130.0)).changed() {
                                     self.state.lock().unwrap().phone_ip = ip_buf.clone();
                                 }
-                                if ui.button(tr(en, "🔌 Переподключить ADB", "🔌 Reconnect ADB")).clicked() {
+                                if ui.button(tr(en, "Открыть VRFusion", "Open VRFusion")).clicked() {
                                     if !st.serial.is_empty() { self.open_phone(&st.serial, true, en); }
                                 }
                             });
@@ -2000,11 +2175,11 @@ fn main() -> eframe::Result<()> {
     let root = vr_root_dir();
     let wpath = format!(r"{}\vrfusion_ui_win.json", root);
     let mut vp = egui::ViewportBuilder::default()
-        .with_inner_size([1020.0, 680.0])
+        .with_inner_size([1024.0, 800.0])
         .with_min_inner_size([860.0, 580.0]);
     if let Some(txt) = (!preview).then(|| std::fs::read_to_string(&wpath).ok()).flatten() {
-        let w = json_num(&txt, "w").and_then(|s| s.parse::<f32>().ok()).unwrap_or(1020.0).max(860.0);
-        let h = json_num(&txt, "h").and_then(|s| s.parse::<f32>().ok()).unwrap_or(680.0).max(580.0);
+        let w = json_num(&txt, "w").and_then(|s| s.parse::<f32>().ok()).unwrap_or(1024.0).max(860.0);
+        let h = json_num(&txt, "h").and_then(|s| s.parse::<f32>().ok()).unwrap_or(800.0).max(580.0);
         vp = vp.with_inner_size([w, h]);
         if let (Some(x), Some(y)) = (
             json_num(&txt, "x").and_then(|s| s.parse::<f32>().ok()),
@@ -2040,10 +2215,50 @@ mod tests {
         let wifi = exact_adb_target("192.0.2.10:5555").unwrap();
         assert_eq!(wifi.0, "192.0.2.10:5555");
         assert_eq!(wifi.1, Some("192.0.2.10".parse().unwrap()));
+        assert_eq!(exact_adb_target("192.0.2.10").unwrap().0, "192.0.2.10:5555");
         assert_eq!(exact_adb_target("Exact_Usb-123").unwrap().1, None);
-        for rejected in ["", "-d", "--transport-id", "192.0.2.10", "0.0.0.0:5555", "192.0.2.10:0", "abc *", "wrong:65536"] {
+        for rejected in ["", "-d", "--transport-id", "192.0.2.900", "0.0.0.0:5555", "192.0.2.10:0", "abc *", "wrong:65536"] {
             assert!(exact_adb_target(rejected).is_none(), "{rejected}");
         }
+    }
+
+    #[test]
+    fn only_a_current_connected_adb_target_supplies_device_and_battery() {
+        let mut st = AppState::default();
+        assert!(st.serial.is_empty());
+        st.adb_target = "192.0.2.10:5555".into();
+        let connected = AdbStatus::Connected {
+            endpoint: st.adb_target.clone(),
+            ip: Some("192.0.2.10".parse().unwrap()),
+            battery: Some(81),
+            charging: true,
+        };
+        for status in [AdbStatus::Waiting, AdbStatus::Offline, AdbStatus::Unauthorized, AdbStatus::Disabled] {
+            apply_adb_snapshot(&mut st, connected.clone(), false);
+            assert!(st.phone_connected);
+            assert_eq!(st.batt, Some(81));
+            apply_adb_snapshot(&mut st, status, false);
+            assert!(st.serial.is_empty() && st.batt.is_none() && !st.batt_charging && !st.phone_connected);
+        }
+        st.adb_target = "192.0.2.11:5555".into();
+        st.imu_alive = true;
+        assert_eq!(apply_adb_snapshot(&mut st, connected.clone(), false), AdbStatus::Waiting);
+        assert!(st.serial.is_empty() && st.batt.is_none() && st.phone_connected);
+        assert_eq!(apply_adb_snapshot(&mut st, connected, true), AdbStatus::Disabled);
+    }
+
+    #[test]
+    fn direct_wifi_uses_saved_ip_without_a_stale_serial() {
+        let mut st = AppState::default();
+        st.adb_target = "192.0.2.10:5555".into();
+        st.serial = "StaleUsb".into();
+        assert_eq!(start_destination(&st), Some((None, Some("192.0.2.10".into()))));
+        st.adb_target = "192.168.31.124:5555".into();
+        assert_eq!(start_destination(&st), None);
+        st.adb_target = "ExactUSB".into();
+        assert_eq!(start_destination(&st), None);
+        st.serial = "ExactUSB".into();
+        assert_eq!(start_destination(&st), Some((Some("ExactUSB".into()), None)));
     }
 
     #[test]
@@ -2063,16 +2278,47 @@ mod tests {
             preview: true,
             close_after: None,
             adb_target: "192.0.2.10:5555".into(),
+            adb_auto: None,
+            starting: None,
+            stopping: None,
+            session_outcome: None,
+            retry_stop_after_start: false,
+            manual_wifi_start: false,
         };
         for en in [false, true] {
             app.state.lock().unwrap().lang_en = en;
-            for tab in [Tab::Dashboard, Tab::Optics, Tab::Controller, Tab::Kinect, Tab::Overlay] {
-                app.tab = tab;
-                let output = ctx.run(egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(860.0, 580.0))),
-                    ..Default::default()
-                }, |ctx| app.paint(ctx));
-                assert!(!output.shapes.is_empty());
+            let labels = [
+                tr(en, "Телефон", "Phone"), "SteamVR", tr(en, "Оверлей", "Overlay"), tr(en, "Заряд", "Battery"),
+            ];
+            for size in [[860.0, 580.0], [1024.0, 800.0]] {
+                let mut fixed_row = None;
+                for tab in [Tab::Dashboard, Tab::Optics, Tab::Controller, Tab::Kinect, Tab::Overlay] {
+                    app.tab = tab;
+                    for scroll in [false, true] {
+                        let output = ctx.run(egui::RawInput {
+                            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(size[0], size[1]))),
+                            events: if scroll { vec![
+                                egui::Event::PointerMoved(egui::pos2(size[0] * 0.6, size[1] * 0.6)),
+                                egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point,
+                                    delta: egui::vec2(0.0, -180.0), modifiers: egui::Modifiers::NONE },
+                            ] } else { Vec::new() },
+                            ..Default::default()
+                        }, |ctx| app.paint(ctx));
+                        let row = labels.map(|label| {
+                            output.shapes.iter().find_map(|clipped| match &clipped.shape {
+                                egui::Shape::Text(text) if text.galley.text() == label && text.pos.y < 90.0 => {
+                                    let bounds = text.visual_bounding_rect();
+                                    assert!(bounds.left() >= 0.0 && bounds.right() <= size[0], "{label} left viewport");
+                                    assert!(clipped.clip_rect.contains_rect(bounds), "{label} clipped");
+                                    Some(text.pos)
+                                }
+                                _ => None,
+                            }).unwrap_or_else(|| panic!("missing sticky status: {label}"))
+                        });
+                        if let Some(first) = fixed_row { assert_eq!(row, first, "sticky status moved"); }
+                        else { fixed_row = Some(row); }
+                    }
+                }
             }
         }
         assert!(!dummy_root.exists());

@@ -42,8 +42,11 @@ jobs:
     - name: Test Control Center and metadata without hardware
       run: python -m unittest discover -s tests -p test_offline_metadata.py -v
 
-    - name: Check Rust Control Center and test code
-      run: cargo check --locked --tests --manifest-path vrfusion_ui/Cargo.toml
+    - name: Test Windows launcher session ownership
+      run: python -B tests/test_session_launcher.py
+
+    - name: Test Rust Control Center
+      run: cargo test --locked --manifest-path vrfusion_ui/Cargo.toml
 
     - name: Check Rust overlay and test code
       run: cargo check --locked --tests --manifest-path vrfusion_overlay/Cargo.toml

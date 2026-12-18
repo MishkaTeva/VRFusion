@@ -180,7 +180,7 @@ class Launcher(unittest.TestCase):
     def assert_clean_stop(self, launcher):
         stop_result = self.stop()
         self.assertEqual(stop_result.returncode, 0, (stop_result.stdout, stop_result.stderr))
-        self.assertIn("stream stopped", stop_result.stdout)
+        self.assertIn("VRFUSION_STOP status=stopped", stop_result.stdout)
         output = launcher.communicate(timeout=7)[0]
         self.assertEqual(launcher.returncode, 0, output)
         for row in self.encoders():
@@ -200,7 +200,7 @@ class Launcher(unittest.TestCase):
         launcher = self.start()
         self.wait_encoder(launcher)
         duplicate = self.start()
-        self.assertIn("already running", duplicate.communicate(timeout=5)[0])
+        self.assertIn("VRFUSION_START status=already_running", duplicate.communicate(timeout=5)[0])
         self.assertEqual(duplicate.returncode, 0)
         self.assertEqual(len(self.encoders()), 1)
         self.assertIn("127.0.0.1:6004", self.encoders()[0])
@@ -208,7 +208,7 @@ class Launcher(unittest.TestCase):
         self.assertIsNone(foreign.poll())
         idle = self.stop()
         self.assertEqual(idle.returncode, 0)
-        self.assertIn("No running", idle.stdout)
+        self.assertIn("VRFUSION_STOP status=idle", idle.stdout)
         log = (self.root / "adb.log").read_text()
         self.assertIn("extra_ip 192.0.2.99", log)
         self.assertIn("forward --remove tcp:6004", log)
@@ -258,6 +258,245 @@ class Launcher(unittest.TestCase):
         self.assertIn("No phone Wi-Fi address", launcher.communicate(timeout=8)[0])
         self.assertEqual(launcher.returncode, 1)
         self.assertEqual((self.root / "adb.log").read_text().splitlines(), ["devices"])
+
+
+WINDOWS_CONTROL_PEER = r"""
+param([ValidateSet('legacy','failed','timeout')][string]$Mode)
+$ErrorActionPreference = 'Stop'
+$root = $PSScriptRoot
+$hash = [Security.Cryptography.SHA256]::Create()
+try {
+    $key = [BitConverter]::ToString($hash.ComputeHash([Text.Encoding]::UTF8.GetBytes([IO.Path]::GetFullPath($root).ToUpperInvariant()))).Replace('-', '')
+} finally { $hash.Dispose() }
+$owner = [Threading.Mutex]::new($false, "VRFusion-Owner-$key")
+if (!$owner.WaitOne(0)) { throw 'Fixture owner mutex unexpectedly held.' }
+try {
+    if ($Mode -eq 'legacy') {
+        $state = Join-Path ([IO.Path]::GetTempPath()) "vrfusion-$key.session"
+        $token = [Guid]::NewGuid().ToString('N')
+        $request = "$state.$token.stop"
+        [IO.File]::WriteAllText($state, $token)
+        [IO.File]::WriteAllText((Join-Path $root 'peer.ready'), '')
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        while (![IO.File]::Exists($request) -and $clock.Elapsed.TotalSeconds -lt 12) { Start-Sleep -Milliseconds 50 }
+        if (![IO.File]::Exists($request)) { throw 'Fixture never received the legacy Stop request.' }
+        [IO.File]::Delete($state)
+        [IO.File]::Delete($request)
+    } else {
+        $prefix = "Local\VRFusion-Session-$key"
+        $stop = [Threading.EventWaitHandle]::new($false, [Threading.EventResetMode]::ManualReset, "$prefix-Stop")
+        $stopped = [Threading.EventWaitHandle]::new($false, [Threading.EventResetMode]::ManualReset, "$prefix-Stopped")
+        $failed = [Threading.EventWaitHandle]::new($false, [Threading.EventResetMode]::ManualReset, "$prefix-Failed")
+        try {
+            [IO.File]::WriteAllText((Join-Path $root 'peer.ready'), '')
+            if (!$stop.WaitOne(10000)) { throw 'Fixture never received the Stop event.' }
+            if ($Mode -eq 'failed') { [void]$failed.Set() }
+            else { Start-Sleep -Seconds 18 }
+        } finally { $stop.Dispose(); $stopped.Dispose(); $failed.Dispose() }
+    }
+} finally { $owner.ReleaseMutex(); $owner.Dispose() }
+"""
+
+
+@unittest.skipUnless(sys.platform == "win32" and shutil.which("powershell.exe"), "requires Windows PowerShell")
+class WindowsStop(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix="vrfusion stop fixture ")
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.launcher = self.root / LAUNCHER.name
+        self.bat = self.root / "Stop_VR_Session.bat"
+        shutil.copyfile(LAUNCHER, self.launcher)
+        shutil.copyfile(LAUNCHER.with_name(self.bat.name), self.bat)
+        self.mock_launcher = self.root / "mock.ps1"
+        self.mock_launcher.write_text(WRAPPER)
+        self.encoder = self.root / "ffmpeg.exe"
+        compiler = self.root / "compile.ps1"
+        compiler.write_text("""param([string]$Source, [string]$Path)
+$ErrorActionPreference = 'Stop'
+Add-Type -OutputType ConsoleApplication -OutputAssembly $Path -Path $Source
+""")
+        source = self.root / "mock.cs"
+        source.write_text("""
+using System;
+using System.IO;
+using System.Diagnostics;
+using System.Threading;
+public class MockEncoder {
+    public static void Main() {
+        var path = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "encoder.pid");
+        File.WriteAllText(path, Process.GetCurrentProcess().Id.ToString());
+        Thread.Sleep(Timeout.Infinite);
+    }
+}
+""")
+        subprocess.run(self.shell(compiler, "-Source", str(source), "-Path", str(self.encoder)), check=True, timeout=15)
+
+    def shell(self, script, *args):
+        return ["powershell.exe", "-NoProfile", "-NonInteractive", "-File", str(script), *args]
+
+    def env(self, name):
+        temp_path = self.root / name
+        temp_path.mkdir(exist_ok=True)
+        env = {**os.environ, "TEMP": str(temp_path), "TMP": str(temp_path)}
+        for key in ("VRFUSION_PHONE_IP", "VRFUSION_PC_IP", "VRFUSION_ADB_SERIAL", "VRFUSION_STEAM_EXE"):
+            env.pop(key, None)
+        return env
+
+    def stop(self, temp="stop"):
+        return subprocess.run(
+            ["cmd.exe", "/d", "/c", "call", str(self.bat)], cwd=self.root,
+            env=self.env(temp), capture_output=True, text=True, timeout=24,
+        )
+
+    def start(self, slow=False):
+        env = self.env("start")
+        if slow:
+            self.mock_launcher.write_text(WRAPPER.replace(
+                "{ 'FakeSteamVR' }",
+                "{ [IO.File]::WriteAllText((Join-Path (Split-Path -Parent $Path) 'starting'), ''); Start-Sleep -Seconds 3; 'FakeSteamVR' }",
+            ))
+        launcher = subprocess.Popen(
+            self.shell(self.mock_launcher, "-Path", str(self.launcher), "-Phone", "192.0.2.33"),
+            env=env, cwd=self.root,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        self.addCleanup(self.cleanup_launcher, launcher)
+        return launcher
+
+    @staticmethod
+    def cleanup_launcher(launcher):
+        if launcher.poll() is None:
+            subprocess.run(
+                ["taskkill.exe", "/T", "/F", "/PID", str(launcher.pid)],
+                capture_output=True, timeout=8, creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+        launcher.communicate(timeout=8)
+
+    def wait_encoder_pid(self, launcher):
+        until = time.monotonic() + 10
+        pidfile = self.root / "encoder.pid"
+        while time.monotonic() < until:
+            if launcher.poll() is not None:
+                self.fail(launcher.communicate()[0])
+            if pidfile.exists() and (pid := pidfile.read_text().strip()).isdigit():
+                return int(pid)
+            time.sleep(0.05)
+        self.fail("mock encoder did not start")
+
+    def encoder_handle(self, pid):
+        # Hold an actual Windows handle so PID reuse cannot affect the test or cleanup.
+        import ctypes
+        from ctypes import wintypes
+
+        api = ctypes.WinDLL("kernel32", use_last_error=True)
+        api.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        api.OpenProcess.restype = wintypes.HANDLE
+        api.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        api.WaitForSingleObject.restype = wintypes.DWORD
+        api.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+        api.CloseHandle.argtypes = [wintypes.HANDLE]
+        handle = api.OpenProcess(0x00100001, False, pid)  # SYNCHRONIZE | PROCESS_TERMINATE
+        self.assertTrue(handle, ctypes.get_last_error())
+
+        def close():
+            if api.WaitForSingleObject(handle, 0) == 258:
+                api.TerminateProcess(handle, 1)
+            api.CloseHandle(handle)
+
+        self.addCleanup(close)
+        return lambda millis: api.WaitForSingleObject(handle, millis) == 0
+
+    def test_stop_from_batch_with_different_temp(self):
+        foreign_dir = self.root / "foreign"
+        foreign_dir.mkdir()
+        foreign_exe = foreign_dir / self.encoder.name
+        shutil.copyfile(self.encoder, foreign_exe)
+        foreign = subprocess.Popen([str(foreign_exe)], creationflags=subprocess.CREATE_NO_WINDOW)
+
+        def close_foreign():
+            if foreign.poll() is None:
+                foreign.kill()
+            foreign.wait(timeout=5)
+
+        self.addCleanup(close_foreign)
+        launcher = self.start()
+        encoder_exited = self.encoder_handle(self.wait_encoder_pid(launcher))
+        duplicate = self.start()
+        self.assertIn("VRFUSION_START status=already_running", duplicate.communicate(timeout=6)[0])
+        self.assertEqual(duplicate.returncode, 0)
+        stop_result = self.stop()
+        self.assertEqual(stop_result.returncode, 0, (stop_result.stdout, stop_result.stderr))
+        self.assertEqual(stop_result.stdout.strip(), "VRFUSION_STOP status=stopped")
+        self.assertTrue(encoder_exited(3000))
+        out, _ = launcher.communicate(timeout=7)
+        self.assertEqual(launcher.returncode, 0, out)
+        self.assertIn("VRFUSION_START status=accepted", out)
+        self.assertIsNone(foreign.poll())
+        idle = self.stop()
+        self.assertEqual(idle.returncode, 0, (idle.stdout, idle.stderr))
+        self.assertEqual(idle.stdout.strip(), "VRFUSION_STOP status=idle")
+
+
+
+    def wait_ready(self, owner, marker):
+        until = time.monotonic() + 8
+        while not (self.root / marker).exists() and time.monotonic() < until:
+            if owner.poll() is not None:
+                self.fail(owner.communicate()[0])
+            time.sleep(0.05)
+        self.assertTrue((self.root / marker).exists())
+
+    def start_peer(self, mode):
+        script = self.root / "control_peer.ps1"
+        script.write_text(WINDOWS_CONTROL_PEER)
+        peer = subprocess.Popen(
+            self.shell(script, "-Mode", mode), env=self.env("start"), cwd=self.root,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        self.addCleanup(self.cleanup_launcher, peer)
+        self.wait_ready(peer, "peer.ready")
+        return peer
+
+    def test_stop_during_startup_and_second_stop_are_consistent(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        launcher = self.start(slow=True)
+        self.wait_ready(launcher, "starting")
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            clients = [pool.submit(self.stop, "stop" + str(i)) for i in range(2)]
+            results = [client.result() for client in clients]
+        self.assertTrue(all(result.returncode == 0 for result in results))
+        self.assertEqual(
+            {result.stdout.strip() for result in results},
+            {"VRFUSION_STOP status=stopped", "VRFUSION_STOP status=idle"},
+        )
+        self.assertIn("VRFUSION_START status=accepted", launcher.communicate(timeout=6)[0])
+        self.assertFalse((self.root / "encoder.pid").exists())
+
+    def test_old_local_launcher_receives_only_exact_token(self):
+        peer = self.start_peer("legacy")
+        stop_result = self.stop(temp="start")
+        self.assertEqual(stop_result.returncode, 0, (stop_result.stdout, stop_result.stderr))
+        self.assertEqual(stop_result.stdout.strip(), "VRFUSION_STOP status=stopped")
+        out = peer.communicate(timeout=5)[0]
+        self.assertEqual(peer.returncode, 0, out)
+
+    def test_stop_reports_cleanup_failure(self):
+        self.start_peer("failed")
+        stop_result = self.stop()
+        self.assertEqual(stop_result.returncode, 1, (stop_result.stdout, stop_result.stderr))
+        self.assertEqual(stop_result.stdout.strip(), "VRFUSION_STOP status=failed")
+        self.assertIn("could not finish cleanup", stop_result.stderr)
+
+    def test_stop_without_acknowledgement_times_out(self):
+        self.start_peer("timeout")
+        stop_result = self.stop()
+        self.assertEqual(stop_result.returncode, 2, (stop_result.stdout, stop_result.stderr))
+        self.assertEqual(stop_result.stdout.strip(), "VRFUSION_STOP status=timeout")
+        self.assertIn("not confirmed cleanup", stop_result.stderr)
 
 
 if __name__ == "__main__":
