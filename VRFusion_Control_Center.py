@@ -6,6 +6,7 @@ VRFusion Control Center
 """
 
 import sys
+import math
 import os
 import shutil
 import time
@@ -60,9 +61,7 @@ class VRFusionControlCenter:
         self.polling_active = True
 
         # Headset & Tracking State
-        self.yaw = 0.0
-        self.pitch = 0.0
-        self.roll = 0.0
+        self.orientation_sample = None
         self.batt = None
         self.batt_charging = False
         self._last_batt_poll = 0.0
@@ -132,7 +131,7 @@ class VRFusionControlCenter:
         title_box.pack(side=tk.LEFT)
 
         ttk.Label(title_box, text="⚡ VRFUSION CONTROL CENTER", style="Header.TLabel").pack(anchor="w")
-        ttk.Label(title_box, text="Samsung Galaxy S21 FE • 120Hz AMOLED • SteamVR • Kinect 360 FBT", style="SubHeader.TLabel").pack(anchor="w")
+        ttk.Label(title_box, text="Запасная панель • SteamVR • Kinect 360 FBT", style="SubHeader.TLabel").pack(anchor="w")
 
         status_box = tk.Frame(header_frame, bg="#121318")
         status_box.pack(side=tk.RIGHT)
@@ -141,7 +140,7 @@ class VRFusionControlCenter:
                                          bg="#1e293b", fg="#fbbf24", padx=10, pady=4)
         self.lbl_phone_status.pack(side=tk.LEFT, padx=4)
 
-        self.lbl_driver_status = tk.Label(status_box, text="● STEAMVR: ОЖИДАНИЕ", font=("Segoe UI", 9, "bold"),
+        self.lbl_driver_status = tk.Label(status_box, text="● Драйвер VRFusion: ожидание", font=("Segoe UI", 9, "bold"),
                                           bg="#1e293b", fg="#94a3b8", padx=10, pady=4)
         self.lbl_driver_status.pack(side=tk.LEFT, padx=4)
 
@@ -285,19 +284,19 @@ class VRFusionControlCenter:
         row1 = tk.Frame(telem_card, bg="#121318")
         row1.pack(fill=tk.X, pady=2)
         tk.Label(row1, text="Yaw (Курс):", font=("Segoe UI", 9), bg="#121318", fg="#94a3b8").pack(side=tk.LEFT)
-        self.lbl_yaw = tk.Label(row1, text="0.0°", font=("Segoe UI", 10, "bold"), bg="#121318", fg="#00e676")
+        self.lbl_yaw = tk.Label(row1, text="—", font=("Segoe UI", 10, "bold"), bg="#121318", fg="#00e676")
         self.lbl_yaw.pack(side=tk.RIGHT)
 
         row2 = tk.Frame(telem_card, bg="#121318")
         row2.pack(fill=tk.X, pady=2)
         tk.Label(row2, text="Pitch (Тангаж вверх/вниз):", font=("Segoe UI", 9), bg="#121318", fg="#94a3b8").pack(side=tk.LEFT)
-        self.lbl_pitch = tk.Label(row2, text="0.0°", font=("Segoe UI", 10, "bold"), bg="#121318", fg="#00e676")
+        self.lbl_pitch = tk.Label(row2, text="—", font=("Segoe UI", 10, "bold"), bg="#121318", fg="#00e676")
         self.lbl_pitch.pack(side=tk.RIGHT)
 
         row3 = tk.Frame(telem_card, bg="#121318")
         row3.pack(fill=tk.X, pady=2)
         tk.Label(row3, text="Roll (Наклон влево/вправо):", font=("Segoe UI", 9), bg="#121318", fg="#94a3b8").pack(side=tk.LEFT)
-        self.lbl_roll = tk.Label(row3, text="0.0°", font=("Segoe UI", 10, "bold"), bg="#121318", fg="#00e676")
+        self.lbl_roll = tk.Label(row3, text="—", font=("Segoe UI", 10, "bold"), bg="#121318", fg="#00e676")
         self.lbl_roll.pack(side=tk.RIGHT)
 
         row4 = tk.Frame(telem_card, bg="#121318")
@@ -949,6 +948,7 @@ class VRFusionControlCenter:
     def _parse_stat(self, stat_str):
         self.driver_connected = stat_str.startswith("STAT:")
         self.imu_alive = False
+        self.orientation_sample = None
         self.kinect_tracking = False
         self.radar_sample = None
         fields = {}
@@ -959,9 +959,17 @@ class VRFusionControlCenter:
                     fields[key.strip().upper()] = value.strip()
 
         try:
-            self.imu_alive = fields.get("IMU_ALIVE") == "1" and 0 <= int(fields.get("IMU_AGE", "0")) < 2000
+            imu_age = int(fields.get("IMU_AGE", "0"))
         except ValueError:
-            self.imu_alive = False
+            imu_age = 2000
+        self.imu_alive = fields.get("IMU_ALIVE") == "1" and 0 <= imu_age < 2000
+        if self.imu_alive:
+            try:
+                angles = tuple(float(fields[key]) for key in ("YAW", "PITCH", "ROLL"))
+                if all(math.isfinite(angle) for angle in angles):
+                    self.orientation_sample = (angles, time.monotonic() + (2000 - imu_age) / 1000)
+            except (KeyError, ValueError):
+                pass
         if not self.imu_alive and self.connection_type == "WI-FI":
             self.connection_type = "NONE"
             self.is_connected = False
@@ -976,7 +984,6 @@ class VRFusionControlCenter:
             pass
 
         for key, attr, cast in (
-            ("YAW", "yaw", float), ("PITCH", "pitch", float), ("ROLL", "roll", float),
             ("BATT", "batt", int), ("KMIRROR", "kinect_mirror", _flag),
             ("TILT", "kinect_tilt", int), ("SEATED", "kinect_seated", _flag),
             ("HEIGHT", "kinect_height", float), ("AUTOTILT", "kinect_auto_tilt", _flag),
@@ -1000,6 +1007,12 @@ class VRFusionControlCenter:
             return sample[0]
         return None
 
+    def _orientation_labels(self):
+        sample = self.orientation_sample
+        if self.driver_connected and sample is not None and time.monotonic() < sample[1]:
+            return tuple(f"{angle:+.1f}°" for angle in sample[0])
+        return "—", "—", "—"
+
     def _update_gui_telemetry(self):
         if self.is_connected:
             if "USB" in getattr(self, 'connection_type', ''):
@@ -1010,13 +1023,12 @@ class VRFusionControlCenter:
             self.lbl_phone_status.config(text="● ТЕЛЕФОН: ОЖИДАНИЕ USB/WI-FI", bg="#1e293b", fg="#94a3b8")
 
         if self.driver_connected:
-            self.lbl_driver_status.config(text="● STEAMVR: ПОДКЛЮЧЕН", bg="#065f46", fg="#34d399")
+            self.lbl_driver_status.config(text="● Драйвер VRFusion: отвечает", bg="#065f46", fg="#34d399")
         else:
-            self.lbl_driver_status.config(text="● STEAMVR: НЕ ЗАПУЩЕН", bg="#1e293b", fg="#94a3b8")
+            self.lbl_driver_status.config(text="● Драйвер VRFusion: нет ответа", bg="#1e293b", fg="#94a3b8")
 
-        self.lbl_yaw.config(text=f"{self.yaw:+.1f}°")
-        self.lbl_pitch.config(text=f"{self.pitch:+.1f}°")
-        self.lbl_roll.config(text=f"{self.roll:+.1f}°")
+        for label, value in zip((self.lbl_yaw, self.lbl_pitch, self.lbl_roll), self._orientation_labels()):
+            label.config(text=value)
         if self.batt is None:
             self.lbl_batt.config(text="—", fg="#64748b")
         else:
@@ -1024,8 +1036,10 @@ class VRFusionControlCenter:
             b_col = "#34d399" if self.batt >= 50 else ("#fbbf24" if self.batt >= 20 else "#f87171")
             self.lbl_batt.config(text=f"{self.batt}%{chg_sym}", fg=b_col)
 
-        if getattr(self, "kinect_tracking", False):
-            self.lbl_kinect_status.config(text="ЧЕЛОВЕК ЗАХВАЧЕН (ТРЕКИНГ АКТИВЕН)", fg="#00e676")
+        if not self.driver_connected:
+            self.lbl_kinect_status.config(text="Нет данных Kinect", fg="#94a3b8")
+        elif self.kinect_tracking:
+            self.lbl_kinect_status.config(text="Скелет отслеживается", fg="#00e676")
         else:
             self.lbl_kinect_status.config(text="Ожидание скелета...", fg="#fbbf24")
 

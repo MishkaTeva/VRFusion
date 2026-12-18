@@ -9,6 +9,7 @@ pub(super) struct DriverSample {
     imu_alive: bool,
     imu_age: Duration,
     radar: Option<(f32, Duration)>,
+    floor: Option<(f32, Duration)>,
 }
 
 impl DriverSample {
@@ -17,6 +18,8 @@ impl DriverSample {
         let mut imu_age = Duration::ZERO;
         let mut distance = None;
         let mut age = None;
+        let mut floor_m = None;
+        let mut floor_age = None;
         for (key, value) in status.trim().split(';').filter_map(|p| p.split_once('=')) {
             match key {
                 "IMU_ALIVE" => imu_alive = value == "1",
@@ -33,6 +36,13 @@ impl DriverSample {
                         .filter(|d| (0.0..=99.0).contains(d))
                 }
                 "OBS_AGE" => age = value.parse::<u64>().ok().map(Duration::from_millis),
+                "FLOOR_DIST" => {
+                    floor_m = value
+                        .parse::<f32>()
+                        .ok()
+                        .filter(|d| d.is_finite() && *d > 0.0)
+                }
+                "FLOOR_AGE" => floor_age = value.parse::<u64>().ok().map(Duration::from_millis),
                 _ => {}
             }
         }
@@ -41,6 +51,7 @@ impl DriverSample {
             imu_alive,
             imu_age,
             radar: distance.zip(age),
+            floor: floor_m.zip(floor_age),
         }
     }
 
@@ -54,6 +65,14 @@ impl DriverSample {
                 .imu_age
                 .saturating_add(now.saturating_duration_since(self.received))
                 < DRIVER_TTL
+    }
+
+    pub(super) fn floor_distance(self, now: Instant) -> Option<f32> {
+        self.floor
+            .filter(|&(_, age)| {
+                age.saturating_add(now.saturating_duration_since(self.received)) < RADAR_TTL
+            })
+            .map(|(distance, _)| distance)
     }
 
     pub(super) fn obstacle_distance(self, now: Instant) -> Option<f32> {
@@ -82,6 +101,25 @@ mod tests {
                 DriverSample::parse(status, now).obstacle_distance(now),
                 None
             );
+        }
+    }
+
+    #[test]
+    fn floor_measurement_needs_valid_distance_and_age() {
+        let now = Instant::now();
+        let sample = DriverSample::parse("FLOOR_DIST=1.35;FLOOR_AGE=500", now);
+        assert_eq!(sample.floor_distance(now), Some(1.35));
+        assert_eq!(
+            sample.floor_distance(now + Duration::from_millis(500)),
+            None
+        );
+        for bad in [
+            "FLOOR_DIST=1.20",
+            "FLOOR_DIST=0;FLOOR_AGE=5",
+            "FLOOR_DIST=NaN;FLOOR_AGE=5",
+            "FLOOR_DIST=1.20;FLOOR_AGE=99999",
+        ] {
+            assert_eq!(DriverSample::parse(bad, now).floor_distance(now), None);
         }
     }
 

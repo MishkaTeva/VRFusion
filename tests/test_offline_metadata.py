@@ -43,6 +43,16 @@ class LegacyControlCenterTests(unittest.TestCase):
         self.assertFalse(self.ui.imu_alive)
         self.assertFalse(self.ui.is_connected)
 
+    def test_orientation_expires_and_missing_sample_is_not_zero(self):
+        with patch.object(control.time, "monotonic", return_value=33):
+            self.ui._parse_stat("STAT:IMU_ALIVE=1;IMU_AGE=500;YAW=0;PITCH=-2.5;ROLL=1")
+            self.assertEqual(self.ui._orientation_labels(), ("+0.0°", "-2.5°", "+1.0°"))
+        with patch.object(control.time, "monotonic", return_value=34.5):
+            self.assertEqual(self.ui._orientation_labels(), ("—", "—", "—"))
+            for stat in ("", "STAT:IMU_ALIVE=1;YAW=0", "STAT:IMU_ALIVE=1;YAW=inf;PITCH=0;ROLL=0"):
+                self.ui._parse_stat(stat)
+                self.assertEqual(self.ui._orientation_labels(), ("—", "—", "—"))
+
     def test_legacy_or_invalid_radar_is_unknown(self):
         for stat in ("OBS=99", "OBS=NaN;OBS_AGE=100", "OBS=99;OBS_AGE=-5", "OBS=99;OBS_AGE=1000"):
             with self.subTest(stat=stat):

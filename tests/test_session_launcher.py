@@ -1,7 +1,7 @@
-"""Linux PowerShell integration, with fake ADB, SteamVR and FFmpeg only.
+"""Passive UI selection on Windows/Linux and mock session lifecycle on Linux.
 
 Run: python tests/test_session_launcher.py (set PWSH if not on PATH).
-The Windows BAT wrappers call the same PS1, but are not executed here.
+The UI selector tests never open an executable or touch hardware.
 """
 import os
 from pathlib import Path
@@ -14,7 +14,7 @@ import time
 import unittest
 
 
-PWSH = os.environ.get("PWSH") or shutil.which("pwsh")
+PWSH = os.environ.get("PWSH") or shutil.which("pwsh") or shutil.which("powershell")
 LAUNCHER = Path(__file__).resolve().parents[1] / "Start_VR_Session.ps1"
 FAKE_ENCODER = r"""
 import os, pathlib, sys, time
@@ -66,6 +66,55 @@ if ($Phone) { & $Path -PhoneAddress $Phone -PcAddress '192.0.2.99' }
 else { & $Path -PcAddress '192.0.2.99' }
 exit $LASTEXITCODE
 """
+
+
+@unittest.skipUnless(PWSH, "requires PowerShell")
+class UiSelection(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix="vrfusion ui selection ")
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.launcher = self.root / LAUNCHER.name
+        self.bat = self.root / "VRFusion_Control_Center.bat"
+        shutil.copyfile(LAUNCHER, self.launcher)
+        shutil.copyfile(LAUNCHER.with_name(self.bat.name), self.bat)
+
+    def invoke(self, batch=False):
+        if batch:
+            args = ["cmd.exe", "/d", "/c", "call", str(self.bat), "-ResolveUi"]
+        else:
+            args = [PWSH, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(self.launcher), "-ResolveUi"]
+        env = os.environ.copy()
+        env.update({key: str(self.root) for key in ("TEMP", "TMP", "TMPDIR")})
+        return subprocess.run(args, cwd=self.root, env=env, capture_output=True, text=True, timeout=15)
+
+    def assert_selects(self, path):
+        for batch in ([False, True] if sys.platform == "win32" else [False]):
+            result = self.invoke(batch)
+            self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
+            resolved = Path(result.stdout.strip())
+            self.assertTrue(resolved.is_absolute(), result.stdout)
+            self.assertTrue(os.path.samefile(resolved, path), (resolved, path))
+        self.assertFalse(any(self.root.glob("*.session*")))
+
+    def test_prefers_checkout_then_root_then_python_without_running_any(self):
+        root_exe = self.root / "vrfusion_ui.exe"
+        checkout_exe = self.root / "vrfusion_ui" / "target" / "release" / root_exe.name
+        python_source = self.root / "VRFusion_Control_Center.py"
+        checkout_exe.parent.mkdir(parents=True)
+        for file in (root_exe, checkout_exe, python_source):
+            file.write_text("invalid executable: the resolver must not run this")
+        self.assert_selects(checkout_exe)
+        checkout_exe.unlink()
+        self.assert_selects(root_exe)
+        root_exe.unlink()
+        self.assert_selects(python_source)
+
+    def test_missing_ui_has_nonzero_exit(self):
+        for batch in ([False, True] if sys.platform == "win32" else [False]):
+            result = self.invoke(batch)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("not found", result.stderr)
 
 
 @unittest.skipUnless(sys.platform.startswith("linux") and PWSH, "requires Linux and pwsh")

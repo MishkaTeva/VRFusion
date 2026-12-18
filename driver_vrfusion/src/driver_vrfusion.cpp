@@ -35,6 +35,7 @@
 #include <Xinput.h>
 
 #include "haptic_output.h"
+#include "floor_geometry.h"
 
 using namespace vr;
 
@@ -69,6 +70,7 @@ static float g_nearestObstacleDist = 99.0f;
 static uint64_t g_lastObstacleSampleMs = 0;
 static std::mutex g_radarStateMutex;
 static float g_radarFloorPlane[4] = { 0.0f, 1.0f, 0.0f, 1.0f };
+static uint64_t g_lastRadarFloorSampleMs = 0;
 static float g_radarHeadPos[3] = { 0.0f, 1.65f, 0.0f };
 static float g_radarLHandPos[3] = { -0.3f, 1.1f, 0.0f };
 static float g_radarRHandPos[3] = { 0.3f, 1.1f, 0.0f };
@@ -1894,13 +1896,13 @@ static void KinectThread() {
             if (SafeGetSkeletonFrame(sensor, 100, &frame)) {
                 SafeSmoothSkeleton(sensor, &frame);
 
-                bool rawHasFloor = (std::abs(frame.vFloorClipPlane.w) > 0.1f && std::abs(frame.vFloorClipPlane.y) > 0.5f);
-                if (rawHasFloor) {
-                    s_lastFloorPlane[0] = frame.vFloorClipPlane.x;
-                    s_lastFloorPlane[1] = frame.vFloorClipPlane.y;
-                    s_lastFloorPlane[2] = frame.vFloorClipPlane.z;
-                    s_lastFloorPlane[3] = frame.vFloorClipPlane.w;
+                const auto& floor = frame.vFloorClipPlane;
+                if (vrfusion::NormalizeKinectFloor(floor.x, floor.y, floor.z, floor.w, s_lastFloorPlane)) {
                     s_hasLastFloor = true;
+                    // Kinect estimates its floor even when no person is tracked.
+                    std::lock_guard<std::mutex> rlk(g_radarStateMutex);
+                    memcpy(g_radarFloorPlane, s_lastFloorPlane, sizeof(g_radarFloorPlane));
+                    g_lastRadarFloorSampleMs = GetTickCount64();
                 }
                 const float* fpActive = s_hasLastFloor ? s_lastFloorPlane : nullptr;
                 bool hasFloorPlane = (fpActive != nullptr);
@@ -2288,17 +2290,6 @@ static void KinectThread() {
 
                         {
                             std::lock_guard<std::mutex> rlk(g_radarStateMutex);
-                            if (hasFloorPlane) {
-                                g_radarFloorPlane[0] = fpActive[0];
-                                g_radarFloorPlane[1] = fpActive[1];
-                                g_radarFloorPlane[2] = fpActive[2];
-                                g_radarFloorPlane[3] = fpActive[3];
-                            } else {
-                                g_radarFloorPlane[0] = 0.0f;
-                                g_radarFloorPlane[1] = 1.0f;
-                                g_radarFloorPlane[2] = 0.0f;
-                                g_radarFloorPlane[3] = 1.0f;
-                            }
                             g_radarHeadPos[0] = hx; g_radarHeadPos[1] = hy; g_radarHeadPos[2] = hz;
                             g_radarLHandPos[0] = lhx; g_radarLHandPos[1] = lhy; g_radarLHandPos[2] = lhz;
                             g_radarRHandPos[0] = rhx; g_radarRHandPos[1] = rhy; g_radarRHandPos[2] = rhz;
@@ -2393,8 +2384,9 @@ static void KinectThread() {
                 INuiFrameTexture* pTex = imgFrame.pFrameTexture;
                 if (pTex) {
                     NUI_LOCKED_RECT lockedRect{};
-                    if (SUCCEEDED(pTex->LockRect(0, &lockedRect, nullptr, 0)) && lockedRect.pBits) {
-                        const USHORT* pDepth = (const USHORT*)lockedRect.pBits;
+                    const bool depthLocked = SUCCEEDED(pTex->LockRect(0, &lockedRect, nullptr, 0));
+                    if (depthLocked && lockedRect.pBits &&
+                        vrfusion::HasKinectDepthCapacity(lockedRect.Pitch, lockedRect.size)) {
 
                         // Build VFRadarPacket
                         VFRadarPacket rp{};
@@ -2409,8 +2401,11 @@ static void KinectThread() {
                         rp.imuAlive = (g_lastImuPacketTime.load() > 0 && age < 2000) ? 1 : 0;
 
                         float fp[4], hp[3], lp[3], rhp[3];
+                        bool floorFresh;
                         {
                             std::lock_guard<std::mutex> rlk(g_radarStateMutex);
+                            floorFresh = vrfusion::FloorSampleAgeMs(g_lastRadarFloorSampleMs, GetTickCount64())
+                                <= vrfusion::kMaxFloorAgeMs;
                             memcpy(fp, g_radarFloorPlane, sizeof(fp));
                             memcpy(hp, g_radarHeadPos, sizeof(hp));
                             memcpy(lp, g_radarLHandPos, sizeof(lp));
@@ -2421,21 +2416,20 @@ static void KinectThread() {
                         rp.rhandX = rhp[0]; rp.rhandY = rhp[1]; rp.rhandZ = rhp[2];
                         rp.floorY = hp[1];
 
-                        bool hasFloor = (std::abs(fp[3]) > 0.1f && std::abs(fp[1]) > 0.5f);
-                        float bcNorm = hasFloor ? std::sqrt(fp[1]*fp[1] + fp[2]*fp[2]) : 1.0f;
+                        // Keep depth/camera I/O alive, but do not publish radar data without a current plane.
+                        if (!floorFresh) rp.kinectTracking = 0;
+                        float bcNorm = floorFresh ? std::sqrt(fp[1]*fp[1] + fp[2]*fp[2]) : 1.0f;
                         if (bcNorm < 1e-4f) bcNorm = 1.0f;
                         float mx = g_kinectMirror ? -1.0f : 1.0f;
                         float centerZ = (g_kinectCenterZ > 0.1f) ? g_kinectCenterZ : 2.0f;
 
-                        float heightOff = g_kinectHeightOffset.load();
-
                         float minDistSq = 99.0f * 99.0f;
                         bool hasGridData = false;
 
-                        // Scan 320x240 at stride 2
-                        for (int dy = 0; dy < 240; dy += 2) {
+                        // Scan 320x240 at stride 2 only with a measured recent floor plane.
+                        for (int dy = 0; floorFresh && dy < 240; dy += 2) {
                             for (int dx = 0; dx < 320; dx += 2) {
-                                USHORT raw = pDepth[dy * 320 + dx];
+                                USHORT raw = vrfusion::KinectDepthPixel(lockedRect.pBits, lockedRect.Pitch, dx, dy);
                                 int player = raw & 7;
                                 int depthMm = raw >> 3;
                                 if (player > 0 || depthMm < 450 || depthMm > 3800) continue;
@@ -2444,8 +2438,9 @@ static void KinectThread() {
                                 float x = (dx - 160.0f) * z / 285.63f;
                                 float y = (120.0f - dy) * z / 285.63f;
 
-                                float h = (hasFloor ? (fp[0]*x + fp[1]*y + fp[2]*z + fp[3]) : (y + 1.0f)) + heightOff;
-                                float zHoriz = hasFloor ? ((-fp[2] * y + fp[1] * z) / bcNorm) : z;
+                                // Classify depth above the physical floor, not the avatar height offset.
+                                float h = vrfusion::PhysicalFloorHeight(fp, x, y, z);
+                                float zHoriz = (-fp[2] * y + fp[1] * z) / bcNorm;
                                 float vrX = x * mx;
                                 float vrZ = zHoriz - centerZ;
 
@@ -2505,7 +2500,7 @@ static void KinectThread() {
                             uint8_t* pDst = g_kinectCamFrame.data();
                             for (int dy = 0; dy < 240; dy++) {
                                 for (int dx = 0; dx < 320; dx++) {
-                                    USHORT raw = pDepth[dy * 320 + dx];
+                                    USHORT raw = vrfusion::KinectDepthPixel(lockedRect.pBits, lockedRect.Pitch, dx, dy);
                                     int player = raw & 7;
                                     int depthMm = raw >> 3;
                                     uint8_t r = 0, g = 0, b = 0;
@@ -2535,8 +2530,8 @@ static void KinectThread() {
                             g_kinectCamCounter++;
                             g_kinectCamCv.notify_all();
                         }
-                        pTex->UnlockRect(0);
                     }
+                    if (depthLocked) pTex->UnlockRect(0);
                 }
                 SafeReleaseImageFrame(sensor, hDepthStream, &imgFrame);
             }
@@ -2927,18 +2922,26 @@ static void DriverCommandThread() {
                 int imuAlive = (lastImuMs > 0 && (nowMs - lastImuMs) < 2000) ? 1 : 0;
                 int imuAgeMs = (lastImuMs > 0) ? (int)(nowMs - lastImuMs) : 99999;
 
+                int floorAgeMs;
+                float floorDistM;
+                {
+                    std::lock_guard<std::mutex> rlk(g_radarStateMutex);
+                    floorAgeMs = vrfusion::FloorSampleAgeMs(g_lastRadarFloorSampleMs, GetTickCount64());
+                    floorDistM = g_lastRadarFloorSampleMs ? vrfusion::CameraToFloorMeters(g_radarFloorPlane) : 0.0f;
+                }
                 float obstacleDist;
                 int obstacleAgeMs;
                 {
                     std::lock_guard<std::mutex> lk(g_obstacleSampleMutex);
                     obstacleDist = g_nearestObstacleDist;
-                    uint64_t elapsed = GetTickCount64() - g_lastObstacleSampleMs;
-                    obstacleAgeMs = (g_lastObstacleSampleMs && elapsed < 99999) ? static_cast<int>(elapsed) : 99999;
+                    obstacleAgeMs = (floorAgeMs <= vrfusion::kMaxFloorAgeMs)
+                        ? vrfusion::FloorSampleAgeMs(g_lastObstacleSampleMs, GetTickCount64())
+                        : vrfusion::kUnknownFloorAgeMs;
                 }
 
                 char statBuf[1024];
                 snprintf(statBuf, sizeof(statBuf),
-                         "STAT:YAW=%.1f;PITCH=%.1f;ROLL=%.1f;IPD=%.1f;SHIFT=%d;KINECT=%d;KMIRROR=%d;TILT=%ld;SEATED=%d;HEIGHT=%.2f;AUTOTILT=%d;CAM=%d;KX=%.2f;KY=%.2f;KZ=%.2f;KPITCH=%.1f;KROLL=%.1f;MLOCK=%d;PHONE_IP=%s;IMU_ALIVE=%d;IMU_AGE=%d;OBS=%.2f;OBS_AGE=%d;NECK=%.2f;CMODE=%d;BACK=%d;YAWFIX=%.1f",
+                         "STAT:YAW=%.1f;PITCH=%.1f;ROLL=%.1f;IPD=%.1f;SHIFT=%d;KINECT=%d;KMIRROR=%d;TILT=%ld;SEATED=%d;HEIGHT=%.2f;AUTOTILT=%d;CAM=%d;KX=%.2f;KY=%.2f;KZ=%.2f;KPITCH=%.1f;KROLL=%.1f;MLOCK=%d;PHONE_IP=%s;IMU_ALIVE=%d;IMU_AGE=%d;OBS=%.2f;OBS_AGE=%d;NECK=%.2f;CMODE=%d;BACK=%d;YAWFIX=%.1f;FLOOR_AGE=%d;FLOOR_DIST=%.3f",
                          g_telemYaw.load(), g_telemPitch.load(), g_telemRoll.load(),
                          g_userIpdMeters * 1000.0f, g_viewportIpdShift,
                          g_kinectTracking ? 1 : 0, g_kinectMirror ? 1 : 0,
@@ -2949,7 +2952,7 @@ static void DriverCommandThread() {
                          g_kinectPitch.load(), g_kinectRoll.load(),
                          g_kinectMotorLocked.load() ? 1 : 0,
                          currentPhoneIp.c_str(), imuAlive, imuAgeMs, obstacleDist, obstacleAgeMs, g_neckOffsetMeters.load(), g_ctrlOrientMode.load(),
-                         g_isFacingBack.load() ? 1 : 0, g_hmdYawCorrectionRad.load() * 57.29578f);
+                         g_isFacingBack.load() ? 1 : 0, g_hmdYawCorrectionRad.load() * 57.29578f, floorAgeMs, floorDistM);
                 reply = statBuf;
             }
             sendto(sock, reply.c_str(), (int)reply.size(), 0, (sockaddr*)&clientAddr, clientLen);

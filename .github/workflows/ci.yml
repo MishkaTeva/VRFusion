@@ -15,12 +15,12 @@ jobs:
 
     steps:
     - name: Checkout code
-      uses: actions/checkout@v4
+      uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       with:
         persist-credentials: false
 
     - name: Set up Python
-      uses: actions/setup-python@v5
+      uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
       with:
         python-version: '3.11'
 
@@ -53,12 +53,12 @@ jobs:
 
     steps:
     - name: Checkout code
-      uses: actions/checkout@v4
+      uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       with:
         persist-credentials: false
 
     - name: Set up Python
-      uses: actions/setup-python@v5
+      uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
       with:
         python-version: '3.11'
 
@@ -73,6 +73,8 @@ jobs:
         python -B tests/test_driver_pose.py
         g++ -std=c++17 -Wall -Wextra -Werror -pedantic tests/test_driver_haptic.cpp -o "$RUNNER_TEMP/vrfusion-haptic-test"
         "$RUNNER_TEMP/vrfusion-haptic-test"
+        g++ -std=c++17 -Wall -Wextra -Werror -pedantic tests/test_driver_floor.cpp -o "$RUNNER_TEMP/vrfusion-floor-test"
+        "$RUNNER_TEMP/vrfusion-floor-test"
 
     - name: Test Rust telemetry and radar without SteamVR
       run: |
@@ -83,10 +85,11 @@ jobs:
         done
 
     - name: Set up JDK
-      uses: actions/setup-java@v4
+      uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
       with:
         distribution: temurin
         java-version: '17'
+        overwrite-settings: false
 
     - name: Test codec parser and KVRI wire format without Android
       run: |
@@ -98,9 +101,59 @@ jobs:
         java -cp "$classes" com.vrfusion.tracker.KvriPacketTest
 
     - name: Set up Android SDK packages
-      run: sdkmanager 'platforms;android-34' 'build-tools;34.0.0'
+      shell: bash
+      run: |
+        set -euo pipefail
+
+        # The Ubuntu image installs sdkmanager under the SDK, not necessarily on PATH.
+        sdk_roots=("${ANDROID_HOME:-}" "${ANDROID_SDK_ROOT:-}" /usr/local/lib/android/sdk)
+
+        platform_ready() {
+          [[ -f "$1/platforms/android-34/android.jar" && -r "$1/platforms/android-34/android.jar" ]]
+        }
+        build_tools_ready() {
+          local tools="$1/build-tools/34.0.0"
+          [[ -f "$tools/aapt2" && -x "$tools/aapt2" &&
+             -f "$tools/zipalign" && -x "$tools/zipalign" &&
+             -f "$tools/lib/apksigner.jar" && -r "$tools/lib/apksigner.jar" ]]
+        }
+        use_sdk() {
+          printf 'Using Android SDK at %s\n' "$1"
+          printf 'VRFUSION_CI_ANDROID_SDK=%s\n' "$1" >> "$GITHUB_ENV"
+        }
+
+        # Reuse the runner's installed packages without accessing the package server.
+        for sdk in "${sdk_roots[@]}"; do
+          if [[ -n "$sdk" ]] && platform_ready "$sdk" && build_tools_ready "$sdk"; then
+            use_sdk "$sdk"
+            exit 0
+          fi
+        done
+
+        # Install only missing packages, using the hosted image's accepted licenses.
+        for sdk in "${sdk_roots[@]}"; do
+          [[ -n "$sdk" ]] || continue
+          for sdkmanager in "$sdk/cmdline-tools/latest/bin/sdkmanager" "$sdk"/cmdline-tools/*/bin/sdkmanager; do
+            [[ -f "$sdkmanager" && -x "$sdkmanager" ]] || continue
+            packages=()
+            if ! platform_ready "$sdk"; then packages+=('platforms;android-34'); fi
+            if ! build_tools_ready "$sdk"; then packages+=('build-tools;34.0.0'); fi
+            # Keep both SDK environment variables consistent with the explicit root.
+            ANDROID_HOME="$sdk" ANDROID_SDK_ROOT="$sdk" \
+              "$sdkmanager" --sdk_root="$sdk" --install "${packages[@]}"
+            if ! platform_ready "$sdk" || ! build_tools_ready "$sdk"; then
+              echo '::error::sdkmanager did not provide Android API 34 and Build-Tools 34.0.0.'
+              exit 1
+            fi
+            use_sdk "$sdk"
+            exit 0
+          done
+        done
+
+        echo '::error::No complete Android SDK or executable sdkmanager found on the Ubuntu runner.'
+        exit 1
 
     - name: Build and verify APK without deploying
       shell: pwsh
       run: |
-        ./build_apk.ps1 -SkipInstall -OutputPath (Join-Path $env:RUNNER_TEMP 'VRFusion-ci.apk')
+        ./build_apk.ps1 -SkipInstall -SdkRoot $env:VRFUSION_CI_ANDROID_SDK -OutputPath (Join-Path $env:RUNNER_TEMP 'VRFusion-ci.apk')

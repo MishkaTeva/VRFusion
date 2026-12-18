@@ -1,5 +1,7 @@
 param(
     [switch]$Stop,
+    [switch]$ResolveUi,
+    [switch]$OpenUi,
     [string]$PhoneAddress = $env:VRFUSION_PHONE_IP,
     [string]$PcAddress = $env:VRFUSION_PC_IP,
     [string]$AdbSerial = $env:VRFUSION_ADB_SERIAL
@@ -7,6 +9,47 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $root = $PSScriptRoot
+
+function Find-ReleaseExe([string]$Name) {
+    # Prefer the source checkout build. A standalone release has only the root exe.
+    return @((Join-Path $root "$Name/target/release/$Name.exe"), (Join-Path $root "$Name.exe")) |
+        Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+}
+
+function Find-ControlCenter {
+    $exe = Find-ReleaseExe 'vrfusion_ui'
+    if ($exe) { return $exe }
+    $py = Join-Path $root 'VRFusion_Control_Center.py'
+    if (Test-Path -LiteralPath $py -PathType Leaf) { return $py }
+}
+
+function Open-ControlCenter([string]$Path) {
+    if ([IO.Path]::GetExtension($Path) -eq '.exe') {
+        Start-Process -FilePath $Path -WorkingDirectory $root
+    } else {
+        $python = Get-Command pythonw -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        if (!$python) {
+            $python = Get-Command python -CommandType Application -ErrorAction Stop | Select-Object -First 1
+        }
+        Start-Process -FilePath $python.Source -ArgumentList ('"{0}"' -f $Path) -WorkingDirectory $root
+    }
+}
+
+# UI-only modes never acquire the session lock, start SteamVR, or touch ADB.
+if ($ResolveUi -or $OpenUi) {
+    if ($Stop -or ($ResolveUi -and $OpenUi)) {
+        Write-Error 'Choose exactly one of -ResolveUi, -OpenUi or -Stop.' -ErrorAction Continue
+        exit 1
+    }
+    try {
+        $uiPath = Find-ControlCenter
+        if (!$uiPath) { throw 'Control Center executable and Python source were not found.' }
+        if ($ResolveUi) { Write-Output $uiPath }
+        else { Open-ControlCenter $uiPath }
+        exit 0
+    } catch { Write-Error $_ -ErrorAction Continue; exit 1 }
+}
+
 $keyPath = [IO.Path]::GetFullPath($root)
 if ($env:OS -eq 'Windows_NT') { $keyPath = $keyPath.ToUpperInvariant() }
 $hash = [Security.Cryptography.SHA256]::Create()
@@ -75,11 +118,6 @@ function Get-AdbDevices([string]$Adb) {
 
 function Find-ConnectedPhone([string[]]$Devices, [string]$Address) {
     $Devices | Where-Object { $_ -match ('^{0}:\d+$' -f [regex]::Escape($Address)) } | Select-Object -First 1
-}
-
-function Find-ReleaseExe([string]$Name) {
-    return @((Join-Path $root "$Name.exe"), (Join-Path $root "$Name/target/release/$Name.exe")) |
-        Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
 }
 
 function Stop-OwnedProcess($Process) {
@@ -212,12 +250,7 @@ try {
         if (!$steamPath -or !(Test-Path -LiteralPath $steamPath -PathType Leaf)) {
             throw 'Steam executable not found. Open SteamVR or set VRFUSION_STEAM_EXE.'
         }
-        $steamChap = Join-Path (Split-Path -Parent $steamPath) 'config/chaperone_info.vrchap'
-        $repoChap = Join-Path $root 'chaperone_info.vrchap'
-        if ((Test-Path -LiteralPath $repoChap) -and !(Test-Path -LiteralPath $steamChap) -and
-            (Test-Path -LiteralPath (Split-Path -Parent $steamChap))) {
-            Copy-Item -LiteralPath $repoChap -Destination $steamChap -ErrorAction SilentlyContinue
-        }
+        # Room bounds must come from SteamVR Room Setup, not a bundled template.
         Start-Process -FilePath $steamPath -ArgumentList '-applaunch 250820'
         Wait-Session 6000
     }
@@ -227,18 +260,15 @@ try {
     if ($overlayExe -and !(Get-Process -Name 'vrfusion_overlay' -ErrorAction SilentlyContinue)) {
         $overlayProcess = Start-Process -FilePath $overlayExe -WorkingDirectory $root -WindowStyle Hidden -PassThru
     }
-    $uiExe = Find-ReleaseExe 'vrfusion_ui'
-    if ($uiExe) {
-        if (!(Get-Process -Name 'vrfusion_ui' -ErrorAction SilentlyContinue)) {
-            Start-Process -FilePath $uiExe -WorkingDirectory $root
-        }
-    } else {
-        $uiVisible = Get-Process -Name 'python','pythonw' -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowTitle -match 'VRFusion' }
-        $ccPy = Join-Path $root 'VRFusion_Control_Center.py'
-        if (!$uiVisible -and (Test-Path -LiteralPath $ccPy)) {
-            $pyw = Get-Command pythonw -ErrorAction SilentlyContinue
-            if ($pyw) { Start-Process -FilePath $pyw.Source -ArgumentList ('"{0}"' -f $ccPy) -WorkingDirectory $root }
-            else { Start-Process -FilePath 'python' -ArgumentList ('"{0}"' -f $ccPy) -WorkingDirectory $root -WindowStyle Minimized }
+    $uiPath = Find-ControlCenter
+    if ($uiPath) {
+        if ([IO.Path]::GetExtension($uiPath) -eq '.exe') {
+            if (!(Get-Process -Name 'vrfusion_ui' -ErrorAction SilentlyContinue)) {
+                Open-ControlCenter $uiPath
+            }
+        } else {
+            $uiVisible = Get-Process -Name 'python','pythonw' -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowTitle -match 'VRFusion' }
+            if (!$uiVisible) { Open-ControlCenter $uiPath }
         }
     }
 
