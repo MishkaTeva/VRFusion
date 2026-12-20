@@ -39,6 +39,19 @@ fn default_lang_en() -> bool {
 const DRIVER_PORT: u16 = 9555;
 const PHONE_PORT: u16 = 9552;
 const OVERLAY_PORT: u16 = 9557;
+const RADAR_ALERT_MIN_METERS: f32 = 0.10;
+const RADAR_ALERT_MAX_METERS: f32 = 2.00;
+
+fn radar_alert_slider(distance: &mut f32) -> egui::Slider<'_> {
+    egui::Slider::new(distance, RADAR_ALERT_MIN_METERS..=RADAR_ALERT_MAX_METERS)
+        .step_by(0.01)
+        .fixed_decimals(2)
+}
+
+fn radar_alert_command(distance: f32) -> String {
+    format!("ALERT_DIST={distance:.2}")
+}
+
 
 #[derive(Clone, Copy, PartialEq)]
 enum Tab {
@@ -300,6 +313,12 @@ fn json_bool(txt: &str, key: &str) -> Option<bool> {
     else { None }
 }
 
+fn saved_radar_alert_distance(txt: &str) -> Option<f32> {
+    let raw = txt.split_once("\"alert_dist\":")?.1.split([',', '}']).next()?.trim();
+    let v = raw.parse::<f32>().ok()?;
+    v.is_finite().then(|| v.clamp(RADAR_ALERT_MIN_METERS, RADAR_ALERT_MAX_METERS))
+}
+
 fn load_ui_cfg(root: &str, st: &mut AppState) {
     let path = format!(r"{}\vrfusion_ui_cfg.json", root);
     if let Ok(txt) = std::fs::read_to_string(path) {
@@ -336,7 +355,7 @@ fn load_ui_cfg(root: &str, st: &mut AppState) {
         if let Some(v) = json_num(&txt, "radar_mode").and_then(|s| s.parse().ok()) { st.radar_mode = v; }
         if let Some(v) = json_num(&txt, "floor_mode").and_then(|s| s.parse().ok()) { st.floor_mode = v; }
         if let Some(v) = json_bool(&txt, "cam_vr") { st.cam_vr = v; }
-        if let Some(v) = json_num(&txt, "alert_dist").and_then(|s| s.parse().ok()) { st.alert_dist = v; }
+        if let Some(v) = saved_radar_alert_distance(&txt) { st.alert_dist = v; }
         if let Some(v) = json_num(&txt, "xinput_slot").and_then(|s| s.parse().ok()) { st.xinput_slot = v; }
         if let Some(v) = json_num(&txt, "left_stick_src").and_then(|s| s.parse().ok()) { st.left_stick_src = v; }
         if let Some(v) = json_num(&txt, "right_stick_src").and_then(|s| s.parse().ok()) { st.right_stick_src = v; }
@@ -404,7 +423,7 @@ fn apply_saved_overlay_cfg(st: &AppState) {
     send_udp(OVERLAY_PORT, &format!("RADAR_MODE={}", st.radar_mode));
     send_udp(OVERLAY_PORT, &format!("FLOOR_MODE={}", st.floor_mode));
     send_udp(OVERLAY_PORT, &format!("CAM_VR={}", if st.cam_vr { 1 } else { 0 }));
-    send_udp(OVERLAY_PORT, &format!("ALERT_DIST={:.2}", st.alert_dist));
+    send_udp(OVERLAY_PORT, &radar_alert_command(st.alert_dist));
 }
 
 fn apply_saved_phone_cfg(st: &AppState) {
@@ -2143,9 +2162,9 @@ if ui.button(Text::SetCurrentAsCenter.get(en)).clicked() {
                             ui.add_space(10.0);
                             ui.horizontal(|ui| {
                                 ui.label(Text::ProximityAlertDistanceM.get(en));
-                                if ui.add(egui::Slider::new(&mut st.alert_dist, 0.30..=2.00).step_by(0.05)).changed() {
+                                if ui.add(radar_alert_slider(&mut st.alert_dist)).changed() {
                                     { let mut g = self.state.lock().unwrap(); g.alert_dist = st.alert_dist; save_ui_cfg(&self.root_dir, &g); }
-                                    send_udp(OVERLAY_PORT, &format!("ALERT_DIST={:.2}", st.alert_dist));
+                                    send_udp(OVERLAY_PORT, &radar_alert_command(st.alert_dist));
                                 }
                             });
                         });
@@ -2230,6 +2249,53 @@ mod tests {
         let mapped = Notice::Mapping { label: Text::Axis, from: 2, to: 5 };
         assert_eq!(mapped.render(false), "Ось #2 → VR #5");
         assert_eq!(mapped.render(true), "Axis #2 → VR #5");
+    }
+
+    #[test]
+    fn radar_alert_distance_accepts_centimeters_below_thirty() {
+        assert_eq!(AppState::default().alert_dist, 0.85);
+        for (stored, expected, command) in [
+            ("0.10", 0.10, "ALERT_DIST=0.10"),
+            ("0.17", 0.17, "ALERT_DIST=0.17"),
+            ("-1", 0.10, "ALERT_DIST=0.10"),
+            ("3", 2.00, "ALERT_DIST=2.00"),
+        ] {
+            let config = format!(r#"{{"alert_dist": {stored}}}"#);
+            assert_eq!(saved_radar_alert_distance(&config), Some(expected));
+            assert_eq!(radar_alert_command(expected), command);
+        }
+        assert_eq!(saved_radar_alert_distance("{}"), None);
+        assert_eq!(saved_radar_alert_distance(r#"{"alert_dist": NaN}"#), None);
+        assert_eq!(saved_radar_alert_distance(r#"{"alert_dist": 1e309}"#), None);
+        assert_eq!(saved_radar_alert_distance(r#"{"alert_dist": 0.17junk}"#), None);
+        let huge = format!(r#"{{"alert_dist": {}}}"#, "9".repeat(60));
+        assert_eq!(saved_radar_alert_distance(&huge), None);
+    }
+
+    #[test]
+    fn actual_radar_slider_reaches_its_new_minimum() {
+        let ctx = egui::Context::default();
+        let mut distance = AppState::default().alert_dist;
+        let mut frame = |events| {
+            let mut rect = egui::Rect::NOTHING;
+            let _ = ctx.run(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 100.0))),
+                events,
+                ..Default::default()
+            }, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    rect = ui.add(radar_alert_slider(&mut distance)).rect;
+                });
+            });
+            rect
+        };
+        let pos = frame(Vec::new()).left_center() + egui::vec2(2.0, 0.0);
+        let click = |pressed| egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+        };
+        frame(vec![egui::Event::PointerMoved(pos), click(true)]);
+        frame(vec![click(false)]);
+        assert_eq!(distance, 0.10);
     }
 
     #[test]
