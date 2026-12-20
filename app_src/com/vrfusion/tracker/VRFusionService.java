@@ -79,7 +79,10 @@ public class VRFusionService extends Service implements SensorEventListener {
     private float yawOffset = 0.0f;
     private volatile boolean hasInitialYaw = false;
     private volatile boolean needRecenter = true;
+    // The sensor HandlerThread owns these buffers; DatagramSocket.send is synchronous.
+    private final float[] sensorRotationMatrix = new float[9];
     private final byte[] packetBuffer = new byte[KvriPacket.SIZE];
+    private final DatagramPacket imuDatagram = new DatagramPacket(packetBuffer, KvriPacket.SIZE);
     private long packetCounter = 0;
     private long lastSendNanos = 0;
 
@@ -633,7 +636,7 @@ public class VRFusionService extends Service implements SensorEventListener {
             }
             lastSendNanos = now;
 
-            float[] inR = new float[9];
+            float[] inR = sensorRotationMatrix;
             SensorManager.getRotationMatrixFromVector(inR, event.values);
 
             // Transform Android sensor frame into OpenVR world and headset frame:
@@ -758,8 +761,9 @@ public class VRFusionService extends Service implements SensorEventListener {
         KvriPacket.write(packetBuffer, flags, System.nanoTime() / 1000L, qw, qx, qy, qz, gx, gy, gz);
 
         try {
-            DatagramPacket pkt = new DatagramPacket(packetBuffer, KvriPacket.SIZE, destination, imuPort);
-            sender.send(pkt);
+            imuDatagram.setAddress(destination);
+            imuDatagram.setPort(imuPort);
+            sender.send(imuDatagram);
             packetCounter++;
             activePackets = packetCounter;
         } catch (Exception ignored) {}
