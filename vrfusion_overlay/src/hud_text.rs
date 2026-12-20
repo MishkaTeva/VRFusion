@@ -13,7 +13,7 @@ pub(super) fn object_near(meters: f32) -> String {
 pub(super) fn obstacle(meters: Option<f32>) -> String {
     match meters {
         Some(value) => format!("OBS:{value:.2}M"),
-        None => "OBS:NONE".to_string(),
+        None => "OBS:--".to_string(),
     }
 }
 
@@ -33,11 +33,11 @@ pub(super) fn imu(alive: bool) -> &'static str {
     if alive { "IMU:OK" } else { "IMU:--" }
 }
 
-pub(super) fn hand(meters: f32, warning: bool) -> String {
-    if warning {
-        format!("FLOOR CLOSE: {meters:.2}M")
-    } else {
-        format!("FLOOR: 0.00M  HAND: {meters:.2}M")
+pub(super) fn hand(meters: Option<f32>, warning: bool) -> String {
+    match meters {
+        Some(value) if warning => format!("FLOOR CLOSE: {value:.2}M"),
+        Some(value) => format!("FLOOR: 0.00M  HAND: {value:.2}M"),
+        None => "HAND: --".to_string(),
     }
 }
 
@@ -49,14 +49,15 @@ mod tests {
     fn hud_copy_preserves_values_and_placeholders() {
         assert_eq!(object_near(0.55), "OBJECT NEAR: 0.55M");
         assert_eq!(obstacle(Some(1.0)), "OBS:1.00M");
-        assert_eq!(obstacle(None), "OBS:NONE");
+        assert_eq!(obstacle(None), "OBS:--");
         assert_eq!(height(-0.5), "HGT:-0.50M");
         assert_eq!(tilt(5.2), "TLT:+5");
         assert_eq!(kinect(true), "KIN:OK");
         assert_eq!(kinect(false), "KIN:--");
         assert_eq!(imu(true), "IMU:OK");
         assert_eq!(imu(false), "IMU:--");
-        assert_eq!(hand(0.25, true), "FLOOR CLOSE: 0.25M");
-        assert_eq!(hand(1.25, false), "FLOOR: 0.00M  HAND: 1.25M");
+        assert_eq!(hand(Some(0.25), true), "FLOOR CLOSE: 0.25M");
+        assert_eq!(hand(Some(1.25), false), "FLOOR: 0.00M  HAND: 1.25M");
+        assert_eq!(hand(None, false), "HAND: --");
     }
 }

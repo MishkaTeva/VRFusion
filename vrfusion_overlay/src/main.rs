@@ -5,7 +5,12 @@ use std::time::{Duration, Instant};
 
 mod hud_text;
 mod radar;
-use radar::{has_current_radar, RADAR_MAX_AGE};
+use radar::{accepts_sequence, has_current_radar, measured_hand, ProximityAlert, RADAR_MAX_AGE};
+
+fn parse_alert_distance(value: &str) -> Option<f32> {
+    let distance = value.parse::<f32>().ok()?;
+    distance.is_finite().then(|| distance.clamp(0.10, 2.00))
+}
 
 // ─────────────────────────────────────────────────────────────────────
 //  Windows Dynamic Loading FFI (kernel32.dll) -> openvr_api.dll
@@ -385,6 +390,19 @@ fn render_floor_grid(c: &mut Canvas, pkt: Option<&VFRadarPacket>, alert_dist: f3
     }
 }
 
+fn measured_hands(pkt: &VFRadarPacket) -> [Option<[f32; 3]>; 2] {
+    let head = [pkt.head_x, pkt.head_y, pkt.head_z];
+    let tracked = pkt.kinect_tracking != 0;
+    [
+        measured_hand(tracked, head, [pkt.lhand_x, pkt.lhand_y, pkt.lhand_z]),
+        measured_hand(tracked, head, [pkt.rhand_x, pkt.rhand_y, pkt.rhand_z]),
+    ]
+}
+
+fn lowest_hand(hands: [Option<[f32; 3]>; 2]) -> Option<f32> {
+    hands.into_iter().flatten().map(|p| p[1]).reduce(f32::min)
+}
+
 fn render_radar_hud(c: &mut Canvas, pkt: &VFRadarPacket, alert_dist: f32) {
     c.clear(14, 17, 26, 220);
     let w = c.w as isize;
@@ -436,11 +454,11 @@ fn render_radar_hud(c: &mut Canvas, pkt: &VFRadarPacket, alert_dist: f32) {
         (rx0 + gx, ry0 + gz)
     };
     let (hx, hz) = map_pt(pkt.head_x, pkt.head_z);
-    let (lx, lz) = map_pt(pkt.lhand_x, pkt.lhand_z);
-    let (rx, rz) = map_pt(pkt.rhand_x, pkt.rhand_z);
-
-    c.fill_circle(lx, lz, 4, 0, 240, 120, 255);
-    c.fill_circle(rx, rz, 4, 0, 240, 120, 255);
+    let hands = measured_hands(pkt);
+    for [x, _, z] in hands.into_iter().flatten() {
+        let (px, pz) = map_pt(x, z);
+        c.fill_circle(px, pz, 4, 0, 240, 120, 255);
+    }
     c.fill_circle(hx, hz, 6, 0, 220, 255, 255);
 
     // Right column telemetry
@@ -458,8 +476,8 @@ fn render_radar_hud(c: &mut Canvas, pkt: &VFRadarPacket, alert_dist: f32) {
     c.draw_text(tx, 148, imu_str, 2, if pkt.imu_alive != 0 { 0 } else { 180 }, 240, 140, 255);
 
     // Floor proximity bar at bottom
-    let min_hand_y = pkt.lhand_y.min(pkt.rhand_y);
-    let floor_warn = min_hand_y < 0.35 && pkt.kinect_tracking != 0;
+    let min_hand_y = lowest_hand(hands);
+    let floor_warn = min_hand_y.is_some_and(|y| y < 0.35);
     let flr_msg = hud_text::hand(min_hand_y, floor_warn);
     c.draw_text(12, 238, &flr_msg, 2, if floor_warn { 255 } else { 140 }, if floor_warn { 190 } else { 210 }, 120, 255);
 }
@@ -585,8 +603,8 @@ fn main() {
     let mut hud_alpha: f32 = 0.0;
     let mut floor_visible = false;
     let mut hud_visible = false;
-    let mut near_confirm: u32 = 0;
-    let mut hold_until = Instant::now() - Duration::from_secs(5);
+    let mut proximity = ProximityAlert::default();
+    let start = Instant::now();
     let mut last_cam_seq: u64 = 0;
     let mut last_packet_time = Instant::now() - Duration::from_secs(10);
     let mut has_current_grid = false;
@@ -597,6 +615,7 @@ fn main() {
 
     loop {
         // 1. Process UDP control commands from Control Center
+        let mut alert_distance_changed = false;
         while let Ok((n, src)) = cmd_sock.recv_from(&mut cmd_buf) {
             let cmd = String::from_utf8_lossy(&cmd_buf[..n]).trim().to_string();
             if cmd == "PING" {
@@ -610,7 +629,10 @@ fn main() {
             } else if let Some(v) = cmd.strip_prefix("CAM_VR=") {
                 if let Ok(c) = v.parse::<u8>() { cam_vr_enabled.store(c != 0, Ordering::Relaxed); }
             } else if let Some(v) = cmd.strip_prefix("ALERT_DIST=") {
-                if let Ok(d) = v.parse::<f32>() { alert_dist = d.clamp(0.3, 2.0); }
+                if let Some(d) = parse_alert_distance(v) {
+                    alert_distance_changed |= d != alert_dist;
+                    alert_dist = d;
+                }
             } else if cmd == "QUIT" {
                 if let Some(h) = floor_handle { vr.destroy_overlay(h); }
                 if let Some(h) = hud_handle { vr.destroy_overlay(h); }
@@ -637,18 +659,16 @@ fn main() {
         // 2. Drain latest VFRadarPacket on port 9556
         let mut got_pkt = false;
         while let Ok((n, _)) = radar_sock.recv_from(&mut raw_buf) {
-            if n >= std::mem::size_of::<VFRadarPacket>() && &raw_buf[..4] == b"VFRD" {
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        raw_buf.as_ptr(),
-                        &mut pkt as *mut VFRadarPacket as *mut u8,
-                        std::mem::size_of::<VFRadarPacket>(),
-                    );
-                }
-                if last_packet_time.elapsed() >= RADAR_MAX_AGE {
+            if n == std::mem::size_of::<VFRadarPacket>() && &raw_buf[..4] == b"VFRD" {
+                let next = unsafe { std::ptr::read_unaligned(raw_buf.as_ptr().cast::<VFRadarPacket>()) };
+                let age = last_packet_time.elapsed();
+                if !accepts_sequence(pkt.seq, next.seq, age) || next.grid_w != 64 || next.grid_h != 64 { continue; }
+                if age >= RADAR_MAX_AGE {
                     grid_mem.fill(0);
                     grid_ttl.fill(0);
+                    proximity = ProximityAlert::default();
                 }
+                pkt = next;
                 got_pkt = true;
                 last_packet_time = Instant::now();
             }
@@ -675,18 +695,12 @@ fn main() {
         let has_valid_skel = pkt.kinect_tracking != 0 && pkt.head_y > 0.25;
         let radar_live =
             has_current_radar(packet_age, has_valid_skel, has_current_grid, pkt.min_obs_dist);
-        let min_hand_y = pkt.lhand_y.min(pkt.rhand_y);
         let raw_near_obs = radar_live && pkt.min_obs_dist < alert_dist;
-        let raw_near_floor = active_stream && has_valid_skel && min_hand_y < 0.35;
-        if raw_near_obs || raw_near_floor {
-            near_confirm = near_confirm.saturating_add(1);
-            if near_confirm >= 4 {
-                hold_until = Instant::now() + Duration::from_millis(1200);
-            }
-        } else {
-            near_confirm = 0;
-        }
-        let show_auto = active_stream && (near_confirm >= 4 || Instant::now() < hold_until);
+        let raw_near_floor = active_stream && has_valid_skel
+            && lowest_hand(measured_hands(&pkt)).is_some_and(|y| y < 0.35);
+        if alert_distance_changed { proximity = ProximityAlert::default(); }
+        let show_auto = proximity.update(start.elapsed(), active_stream && has_valid_skel,
+            got_pkt, raw_near_obs || raw_near_floor);
 
         let target_floor_alpha = match floor_mode {
             2 => 0.85,
@@ -704,7 +718,7 @@ fn main() {
 
         if let Some(h) = floor_handle {
             if floor_alpha > 0.03 {
-                if got_pkt || !floor_visible || rendered_live_floor != radar_live {
+                if got_pkt || (radar_live && alert_distance_changed) || !floor_visible || rendered_live_floor != radar_live {
                     render_floor_grid(&mut floor_canvas, radar_live.then_some(&pkt), alert_dist);
                     rendered_live_floor = radar_live;
                     vr.set_raw(h, &floor_canvas.buf, floor_canvas.w as u32, floor_canvas.h as u32);
@@ -722,7 +736,7 @@ fn main() {
 
         if let Some(h) = hud_handle {
             if hud_alpha > 0.03 {
-                if got_pkt || !hud_visible || rendered_live_hud != radar_live {
+                if got_pkt || (radar_live && alert_distance_changed) || !hud_visible || rendered_live_hud != radar_live {
                     if radar_live {
                         render_radar_hud(&mut hud_canvas, &pkt, alert_dist);
                     } else {
@@ -745,5 +759,66 @@ fn main() {
         }
 
         thread::sleep(Duration::from_millis(33));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn alert_distance_command_stays_finite_and_accepts_shorter_values() {
+        for (text, expected) in [
+            ("0.10", Some(0.10)), ("0.17", Some(0.17)), ("0.85", Some(0.85)),
+            ("0.01", Some(0.10)), ("2.50", Some(2.00)), ("NaN", None), ("inf", None),
+            ("-inf", None), ("", None), ("0.20 m", None),
+        ] {
+            assert_eq!(parse_alert_distance(text), expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn shorter_alert_keeps_the_object_drawn_and_warns_when_close() {
+        let mut pkt: VFRadarPacket = unsafe { std::mem::zeroed() };
+        pkt.min_obs_dist = 0.20;
+        pkt.grid[10 * 64 + 12] = 100;
+        let mut canvas = Canvas::new(320, 260);
+        let cell = (69 * 320 + 47) * 4;
+
+        render_radar_hud(&mut canvas, &pkt, 0.85);
+        assert_eq!(&canvas.buf[..4], &[255, 70, 70, 255]);
+        let drawn = canvas.buf[cell..cell + 4].to_vec();
+        assert_ne!(drawn, [8, 10, 16, 255]);
+
+        render_radar_hud(&mut canvas, &pkt, 0.10);
+        assert_eq!(&canvas.buf[..4], &[0, 210, 255, 255]);
+        assert_eq!(&canvas.buf[cell..cell + 4], drawn);
+
+        pkt.min_obs_dist = 0.09;
+        render_radar_hud(&mut canvas, &pkt, 0.10);
+        assert_eq!(&canvas.buf[..4], &[255, 70, 70, 255]);
+        assert!(!has_current_radar(RADAR_MAX_AGE, true, true, 0.09));
+    }
+
+    #[test]
+    fn floor_warning_and_hand_markers_follow_measured_hands_only() {
+        assert_eq!(std::mem::size_of::<VFRadarPacket>(), 4164);
+        let mut pkt: VFRadarPacket = unsafe { std::mem::zeroed() };
+        pkt.kinect_tracking = 1;
+        pkt.head_y = 0.30; // Valid skeleton; missing hands must not inherit the low head.
+        pkt.lhand_y = pkt.head_y;
+        pkt.rhand_y = pkt.head_y;
+        pkt.min_obs_dist = 99.0;
+        let mut canvas = Canvas::new(340, 260);
+        let count = |c: &Canvas, rgba: [u8; 4]| c.buf.chunks_exact(4).filter(|p| *p == rgba).count();
+        render_radar_hud(&mut canvas, &pkt, 0.85);
+        assert_eq!(count(&canvas, [0, 240, 120, 255]), 0);
+        assert_eq!(count(&canvas, [255, 190, 120, 255]), 0);
+        assert_eq!(lowest_hand(measured_hands(&pkt)), None);
+        pkt.rhand_x = 1.0;
+        assert_eq!(lowest_hand(measured_hands(&pkt)), Some(0.30));
+        render_radar_hud(&mut canvas, &pkt, 0.85);
+        assert!(count(&canvas, [0, 240, 120, 255]) > 0);
+        assert!(count(&canvas, [255, 190, 120, 255]) > 0);
     }
 }
