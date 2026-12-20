@@ -36,6 +36,9 @@
 
 #include "haptic_output.h"
 #include "floor_geometry.h"
+#include "kinect_camera.h"
+#include "kinect_camera_pipe.h"
+#include "hmd_imu.h"
 
 using namespace vr;
 
@@ -63,17 +66,17 @@ struct VFRadarPacket {
     uint8_t  grid[64 * 64];    // 0=empty, 1=floor, 2..255=obstacle height/intensity
 };
 #pragma pack(pop)
+static_assert(sizeof(VFRadarPacket) == 4164, "Preserve the VFRD wire layout");
 
 // Read and publish distance plus sample time as one snapshot.
 static std::mutex g_obstacleSampleMutex;
 static float g_nearestObstacleDist = 99.0f;
 static uint64_t g_lastObstacleSampleMs = 0;
+static uint64_t g_lastDepthCoverageMs = 0;
+static int g_depthCoverage[3] = { -1, -1, -1 };
 static std::mutex g_radarStateMutex;
 static float g_radarFloorPlane[4] = { 0.0f, 1.0f, 0.0f, 1.0f };
 static uint64_t g_lastRadarFloorSampleMs = 0;
-static float g_radarHeadPos[3] = { 0.0f, 1.65f, 0.0f };
-static float g_radarLHandPos[3] = { -0.3f, 1.1f, 0.0f };
-static float g_radarRHandPos[3] = { 0.3f, 1.1f, 0.0f };
 
 // Build a normalized OpenVR quaternion from Right (+X), Up (+Y) basis vectors
 static vr::HmdQuaternion_t MakeQuatFromAxes(
@@ -173,7 +176,7 @@ static float g_kinectCenterZ = 0.0f;
 static float g_lastHeadZ = 2.0f;
 
 // ── Kinect Camera Stream & Passthrough ──
-static std::atomic<int> g_kinectCamMode{ 0 }; // 0: OFF, 1: RGB, 2: DEPTH, 3: IR, 4: PIP
+static std::atomic<uint64_t> g_kinectCamSelection{ 0 }; // 0: OFF, 1: RGB, 2: DEPTH, 3: IR, 4: PIP
 static std::atomic<bool> g_kinectCamPipeActive{ false };
 static std::atomic<float> g_kinectAccX{ 0.0f };
 static std::atomic<float> g_kinectAccY{ -1.0f };
@@ -182,26 +185,152 @@ static std::atomic<float> g_kinectPitch{ 0.0f };
 static std::atomic<float> g_kinectRoll{ 0.0f };
 static std::vector<uint8_t> g_kinectCamFrame(640 * 480 * 4, 0);
 static std::mutex g_kinectCamMutex;
-static uint64_t g_kinectCamCounter = 0;
+static vrfusion::CameraFrameStamp g_kinectCamStamp;
 static std::condition_variable g_kinectCamCv;
 
-#pragma pack(push, 1)
-struct BinaryIMUPacket {
-    char magic[4];           // "KVRI"
-    uint16_t version;
-    uint16_t reserved;
-    uint64_t timestamp_us;
-    float qw, qx, qy, qz;
-    float gx, gy, gz;
-    float ax, ay, az;
-    float temperature;
-    uint32_t checksum_val;
-};
-#pragma pack(pop)
+static void SetKinectCameraMode(int mode) {
+    std::lock_guard<std::mutex> lk(g_kinectCamMutex);
+    const auto previous = g_kinectCamSelection.load();
+    g_kinectCamSelection.store(vrfusion::SelectCameraMode(previous,
+        mode < 0 ? (vrfusion::CameraMode(previous) + 1) % 5 : mode));
+}
 
 // ════════════════════════════════════════════════════════════════════
 //  DirectX 11 Headless Stereo Named Pipe Streamer (Zero Windows)
 // ════════════════════════════════════════════════════════════════════
+// Phone display only. Reasons change under m_frameMutex; Present can take a
+// lock-free generation snapshot. Odd epochs are standby, even are awake.
+// Timing of the Windows handoff only; these times do not include encode or display.
+static std::atomic<int64_t> g_phonePipeWriteStartedUs{0}, g_phonePipeWriteEndedUs{0}, g_phonePipeWriteDurationUs{-1};
+
+static std::atomic<int64_t> g_phonePipeCaptureAgeUs{-1}, g_phonePipeSceneFpsMilli{-1};
+
+static int64_t PhonePipeNowUs() {
+    return std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+class PhoneFrameGate {
+public:
+    enum class Reason : unsigned { Device = 1, Runtime = 2 };
+    static constexpr uint64_t kInitialEpoch = 2;
+
+    bool Set(Reason reason, bool standby) {
+        const bool wasInStandby = m_reasons != 0;
+        const unsigned bit = static_cast<unsigned>(reason);
+        m_reasons = standby ? (m_reasons | bit) : (m_reasons & ~bit);
+        if (wasInStandby == (m_reasons != 0)) return false;
+        ++m_epoch;
+        return true;
+    }
+
+    uint64_t Epoch() const { return m_epoch.load(); }
+
+    static bool NeedsBlack(uint64_t epoch, uint64_t readyEpoch) {
+        return (epoch & 1) != 0 || (epoch != kInitialEpoch && readyEpoch != epoch);
+    }
+
+    static bool IsHmdWakeEvent(const VREvent_t &event, uint32_t deviceId) {
+        return deviceId != k_unTrackedDeviceIndexInvalid && event.trackedDeviceIndex == deviceId &&
+            (event.eventType == VREvent_LeaveStandbyMode || event.eventType == VREvent_TrackedDeviceUserInteractionStarted);
+    }
+
+private:
+    unsigned m_reasons = 0;
+    std::atomic<uint64_t> m_epoch{kInitialEpoch};
+};
+
+struct PhoneFrameCursor {
+    static int64_t CaptureAgeAtWrite(int64_t presentedUs, int64_t startedUs, uint64_t frameEpoch, uint64_t currentEpoch) {
+        return presentedUs > 0 && presentedUs <= startedUs && frameEpoch == currentEpoch ? startedUs - presentedUs : -1;
+    }
+
+    using Clock = std::chrono::steady_clock;
+    enum class Output { Wait, Frame, Black };
+    uint64_t blackEpoch = 0, lastCounter = 0;
+    Clock::time_point nextBlack{};
+
+    Output Select(uint64_t epoch, uint64_t readyEpoch, uint64_t frameEpoch, uint64_t counter, Clock::time_point now) {
+        if (PhoneFrameGate::NeedsBlack(epoch, readyEpoch)) {
+            if (blackEpoch == epoch && now < nextBlack) return Output::Wait;
+            blackEpoch = epoch;
+            nextBlack = now + std::chrono::milliseconds(100);
+            return Output::Black;
+        }
+        blackEpoch = 0;
+        if (frameEpoch != epoch || lastCounter == counter) return Output::Wait;
+        lastCounter = counter;
+        return Output::Frame;
+    }
+};
+
+// The proximity timer and the local wake fallback use recent physical motion,
+// not per-packet quaternion jitter or its equivalent negative representation.
+class PhoneStandbyActivity {
+public:
+    void Reset(uint64_t nowMs) {
+        m_lastMovementMs = nowMs;
+        ResetMotion();
+    }
+
+    void ResetMotion() { m_hasAnchor = false; }
+
+    bool Observe(const vr::HmdQuaternion_t &q, double gyroSq, uint64_t nowMs, bool continuous) {
+        if (!continuous || !m_hasAnchor || nowMs < m_anchorMs || nowMs - m_anchorMs > 200) {
+            SetAnchor(q, nowMs);
+            return false;
+        }
+        constexpr double kCosHalfDegree = 0.999961923; // 1 degree of actual rotation.
+        const double dot = m_anchor.w*q.w + m_anchor.x*q.x + m_anchor.y*q.y + m_anchor.z*q.z;
+        if (std::abs(dot) > kCosHalfDegree) return false;
+        SetAnchor(q, nowMs);
+        if (!(gyroSq >= 0.15 * 0.15)) return false;
+        m_lastMovementMs = nowMs;
+        return true;
+    }
+
+    bool PresentAt(uint64_t nowMs) const {
+        return nowMs >= m_lastMovementMs && nowMs - m_lastMovementMs < 20000;
+    }
+
+private:
+    void SetAnchor(const vr::HmdQuaternion_t &q, uint64_t nowMs) {
+        m_anchor = q;
+        m_anchorMs = nowMs;
+        m_hasAnchor = true;
+    }
+
+    vr::HmdQuaternion_t m_anchor{1, 0, 0, 0};
+    uint64_t m_anchorMs = 0, m_lastMovementMs = 0;
+    bool m_hasAnchor = false;
+};
+
+// Only successful SteamVR scene writes count. A standby, camera-only frame,
+// reconnect, or long pause starts a new window instead of reusing old FPS.
+struct PhoneSceneRate {
+    int64_t Observe(int64_t nowUs, uint64_t epoch, bool scene) {
+        if (!scene || nowUs <= 0) {
+            *this = {};
+        } else if (epoch != epoch_ || startedUs_ == 0 || nowUs < startedUs_ || nowUs - startedUs_ > 2500000) {
+            *this = {};
+            epoch_ = epoch;
+            startedUs_ = nowUs;
+        } else {
+            ++frames_;
+            const int64_t elapsedUs = nowUs - startedUs_;
+            if (elapsedUs >= 1000000) {
+                last_ = frames_ * 1000000000LL / elapsedUs;
+                frames_ = 0;
+                startedUs_ = nowUs;
+            }
+        }
+        return last_;
+    }
+private:
+    uint64_t epoch_ = 0;
+    int64_t startedUs_ = 0, frames_ = 0, last_ = -1;
+};
+
 class CVRFusionMirrorPresenter {
 public:
     static const uint32_t STREAM_WIDTH = 1920;
@@ -215,7 +344,18 @@ public:
         if (m_running.exchange(true)) return;
         m_width = width;
         m_height = height;
-        m_frameBuffer.assign(STREAM_FRAME_BYTES, 0);
+        {
+            std::lock_guard<std::mutex> lk(m_presentMutex);
+            m_pendingHandle = 0;
+            m_pendingEpoch = 0;
+            m_pendingPresentedUs = 0;
+        }
+        {
+            std::lock_guard<std::mutex> lk(m_frameMutex);
+            m_frameEpoch = m_readyEpoch = 0;
+            m_framePresentedUs = 0;
+            m_frameBuffer.assign(STREAM_FRAME_BYTES, 0);
+        }
         m_thread = std::thread(&CVRFusionMirrorPresenter::ThreadProc, this);
         m_pipeThread = std::thread(&CVRFusionMirrorPresenter::PipeThreadProc, this);
         m_mirrorPipeThread = std::thread(&CVRFusionMirrorPresenter::MirrorPipeThreadProc, this);
@@ -240,12 +380,6 @@ public:
             CloseHandle(m_hMirrorPipe);
             m_hMirrorPipe = INVALID_HANDLE_VALUE;
         }
-        if (m_hCamPipe != INVALID_HANDLE_VALUE) {
-            CancelIoEx(m_hCamPipe, nullptr);
-            DisconnectNamedPipe(m_hCamPipe);
-            CloseHandle(m_hCamPipe);
-            m_hCamPipe = INVALID_HANDLE_VALUE;
-        }
         if (m_thread.joinable()) {
             m_thread.join();
         }
@@ -260,11 +394,29 @@ public:
         }
     }
 
-    void PresentTexture(SharedTextureHandle_t handle) {
+    void SetPhoneStandby(PhoneFrameGate::Reason reason, bool standby) {
+        bool changed;
+        {
+            std::lock_guard<std::mutex> lk(m_frameMutex);
+            changed = m_phoneGate.Set(reason, standby);
+        }
+        if (changed) {
+            g_phonePipeCaptureAgeUs.store(-1);
+            g_phonePipeSceneFpsMilli.store(-1);
+            m_frameCv.notify_all();
+        }
+    }
+
+    uint64_t PhoneEpoch() const { return m_phoneGate.Epoch(); }
+
+    void PresentTexture(SharedTextureHandle_t handle, uint64_t epoch) {
         if (!m_running || !handle) return;
+        const int64_t presentedUs = PhonePipeNowUs();
         {
             std::lock_guard<std::mutex> lk(m_presentMutex);
             m_pendingHandle = handle;
+            m_pendingEpoch = epoch;
+            m_pendingPresentedUs = presentedUs;
         }
         m_presentCv.notify_one();
     }
@@ -299,6 +451,8 @@ private:
 
         while (m_running) {
             SharedTextureHandle_t curHandle = 0;
+            uint64_t curEpoch = 0;
+            int64_t curPresentedUs = 0;
             {
                 std::unique_lock<std::mutex> lk(m_presentMutex);
                 m_presentCv.wait_for(lk, std::chrono::milliseconds(50), [this]() {
@@ -306,11 +460,13 @@ private:
                 });
                 if (!m_running) break;
                 curHandle = m_pendingHandle;
+                curEpoch = m_pendingEpoch;
+                curPresentedUs = m_pendingPresentedUs;
                 m_pendingHandle = 0;
             }
 
             if (curHandle != 0 && m_pDevice && m_pContext) {
-                if (curHandle != activeHandle) {
+                if (!pSharedTex || curHandle != activeHandle) {
                     if (pSharedTex) {
                         pSharedTex->Release();
                         pSharedTex = nullptr;
@@ -337,19 +493,28 @@ private:
                     int writeStg = m_stagingIdx;
                     int readStg = 1 - m_stagingIdx;
 
+                    m_stagingEpoch[writeStg] = 0;
+                    m_stagingPresentedUs[writeStg] = 0;
+                    const auto copyToStaging = [&]() {
+                        if (!m_pStagingTex[writeStg]) return;
+                        m_pContext->CopyResource(m_pStagingTex[writeStg], pSharedTex);
+                        m_stagingEpoch[writeStg] = curEpoch;
+                        m_stagingPresentedUs[writeStg] = curPresentedUs;
+                    };
                     IDXGIKeyedMutex* pKeyed = nullptr;
                     if (SUCCEEDED(pSharedTex->QueryInterface(__uuidof(IDXGIKeyedMutex), (void**)&pKeyed)) && pKeyed) {
                         if (pKeyed->AcquireSync(0, 10) == S_OK) {
-                            if (m_pStagingTex[writeStg]) m_pContext->CopyResource(m_pStagingTex[writeStg], pSharedTex);
+                            copyToStaging();
                             pKeyed->ReleaseSync(0);
                         }
                         pKeyed->Release();
                     } else {
-                        if (m_pStagingTex[writeStg]) m_pContext->CopyResource(m_pStagingTex[writeStg], pSharedTex);
+                        copyToStaging();
                     }
 
-                    // Map previous frame's staging texture (already completed on GPU = 0ms wait)
-                    if (m_pStagingTex[readStg]) {
+                    // An allocated staging texture is not valid until a copy was queued.
+                    // Map can still wait for the GPU; measure that in capture age.
+                    if (m_pStagingTex[readStg] && m_stagingEpoch[readStg] != 0) {
                         D3D11_MAPPED_SUBRESOURCE mapped = {};
                         if (SUCCEEDED(m_pContext->Map(m_pStagingTex[readStg], 0, D3D11_MAP_READ, 0, &mapped))) {
                             const uint8_t* pSrc = (const uint8_t*)mapped.pData;
@@ -364,16 +529,23 @@ private:
                                     m_frameBuffer.assign(STREAM_FRAME_BYTES, 0);
                                 }
 
-                                int camMode = g_kinectCamMode.load();
+                                const auto camSelection = g_kinectCamSelection.load();
+                                const int camMode = vrfusion::CameraMode(camSelection);
+                                bool hasCamera = false;
+                                if (camMode != 0) {
+                                    std::lock_guard<std::mutex> camLk(g_kinectCamMutex);
+                                    hasCamera = camSelection == g_kinectCamSelection.load() &&
+                                        g_kinectCamStamp.Current(camSelection, std::chrono::steady_clock::now());
+                                    if (hasCamera && m_camCopySequence != g_kinectCamStamp.sequence) {
+                                        m_camCopyBuf = g_kinectCamFrame;
+                                        m_camCopySequence = g_kinectCamStamp.sequence;
+                                    }
+                                }
 
                                 if (camMode >= 1 && camMode <= 3) {
                                     // Full-Screen Stereo Passthrough: 640x480 camera feed scaled to both eyes (960x720 centered in 960x1080)
                                     memset(m_frameBuffer.data(), 0, STREAM_FRAME_BYTES);
-                                    {
-                                        std::lock_guard<std::mutex> camLk(g_kinectCamMutex);
-                                        m_camCopyBuf.assign(g_kinectCamFrame.begin(), g_kinectCamFrame.end());
-                                    }
-                                    if (m_camCopyBuf.size() == 640 * 480 * 4) {
+                                    if (hasCamera) {
                                         const uint8_t* pCam = m_camCopyBuf.data();
                                         for (int y = 0; y < 720; y++) {
                                             int srcY = (y * 480) / 720;
@@ -453,11 +625,7 @@ private:
 
                                     // Mode 4: Picture-in-Picture (PIP) camera preview in bottom corner of each eye
                                     if (camMode == 4) {
-                                        {
-                                            std::lock_guard<std::mutex> camLk(g_kinectCamMutex);
-                                            m_camCopyBuf.assign(g_kinectCamFrame.begin(), g_kinectCamFrame.end());
-                                        }
-                                        if (m_camCopyBuf.size() == 640 * 480 * 4) {
+                                        if (hasCamera) {
                                             const uint8_t* pCam = m_camCopyBuf.data();
                                             int pipW = 320;
                                             int pipH = 240;
@@ -484,6 +652,10 @@ private:
                                     }
                                 }
 
+                                m_frameEpoch = m_stagingEpoch[readStg];
+                                // Full-screen passthrough does not show the SteamVR frame.
+                                m_framePresentedUs = (camMode >= 1 && camMode <= 3) ? 0 : m_stagingPresentedUs[readStg];
+                                if (m_frameEpoch == m_phoneGate.Epoch()) m_readyEpoch = m_frameEpoch;
                                 m_hasNewFrame = true;
                                 m_frameCounter++;
                             }
@@ -506,6 +678,8 @@ private:
     }
 
     void CreateStagingTextures() {
+        m_stagingEpoch[0] = m_stagingEpoch[1] = 0;
+        m_stagingPresentedUs[0] = m_stagingPresentedUs[1] = 0;
         if (!m_pDevice) return;
         for (int i = 0; i < 2; i++) {
             if (m_pStagingTex[i]) {
@@ -533,7 +707,9 @@ private:
                     PIPE_ACCESS_OUTBOUND,
                     PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
                     1,
-                    16 * 1024 * 1024,
+                    // Keep the byte-mode quota below one frame so a stalled reader
+                    // does not replay a queue of old frames after resuming.
+                    64 * 1024,
                     4096,
                     0,
                     nullptr
@@ -551,33 +727,71 @@ private:
                 continue;
             }
 
+            g_phonePipeWriteEndedUs.store(0);
+            g_phonePipeCaptureAgeUs.store(-1);
+            g_phonePipeSceneFpsMilli.store(-1);
             m_pipeConnected = true;
             std::vector<uint8_t> sendBuf(STREAM_FRAME_BYTES);
-            uint64_t lastSentCounter = 0;
+            bool sendBufBlack = true;
+            PhoneFrameCursor cursor;
+            PhoneSceneRate sceneRate;
 
             while (m_running && m_pipeConnected) {
+                PhoneFrameCursor::Output output;
+                uint64_t epoch;
+                int64_t presentedUs = 0;
                 {
                     std::unique_lock<std::mutex> lk(m_frameMutex);
-                    m_frameCv.wait_for(lk, std::chrono::milliseconds(25), [this, lastSentCounter]() {
-                        return m_frameCounter != lastSentCounter || !m_running;
-                    });
+                    for (;;) {
+                        epoch = m_phoneGate.Epoch();
+                        output = cursor.Select(epoch, m_readyEpoch, m_frameEpoch, m_frameCounter, PhoneFrameCursor::Clock::now());
+                        if (!m_running || output != PhoneFrameCursor::Output::Wait) break;
+                        if (cursor.blackEpoch) m_frameCv.wait_until(lk, cursor.nextBlack);
+                        else m_frameCv.wait_for(lk, std::chrono::milliseconds(25));
+                    }
                     if (!m_running) break;
-                    if (m_frameCounter == lastSentCounter) continue;
-
-                    lastSentCounter = m_frameCounter;
-                    if (m_frameBuffer.size() == STREAM_FRAME_BYTES) {
+                    if (output == PhoneFrameCursor::Output::Frame) {
+                        if (m_frameBuffer.size() != STREAM_FRAME_BYTES) continue;
                         memcpy(sendBuf.data(), m_frameBuffer.data(), STREAM_FRAME_BYTES);
+                        presentedUs = m_framePresentedUs;
+                        sendBufBlack = false;
                     }
                 }
+                if (output == PhoneFrameCursor::Output::Black && !sendBufBlack) {
+                    memset(sendBuf.data(), 0, STREAM_FRAME_BYTES);
+                    sendBufBlack = true;
+                }
 
-                if (!sendBuf.empty()) {
+                // Recheck before handing off; once a raw frame starts, finish it
+                // intact before the next selection, without any state lock held.
+                if (epoch != m_phoneGate.Epoch()) continue;
+                const int64_t writeStartedUs = PhonePipeNowUs();
+                g_phonePipeWriteStartedUs.store(writeStartedUs);
+                DWORD offset = 0;
+                while (offset < STREAM_FRAME_BYTES) {
                     DWORD written = 0;
-                    BOOL ok = WriteFile(m_hPipe, sendBuf.data(), (DWORD)sendBuf.size(), &written, nullptr);
-                    if (!ok) {
-                        m_pipeConnected = false;
-                        DisconnectNamedPipe(m_hPipe);
-                        break;
-                    }
+                    const DWORD remaining = STREAM_FRAME_BYTES - offset;
+                    if (!WriteFile(m_hPipe, sendBuf.data() + offset, remaining, &written, nullptr) ||
+                        written == 0 || written > remaining) break;
+                    offset += written;
+                }
+                const int64_t writeEndedUs = PhonePipeNowUs();
+                if (offset == STREAM_FRAME_BYTES) {
+                    const int64_t captureAge = PhoneFrameCursor::CaptureAgeAtWrite(presentedUs, writeStartedUs, epoch, m_phoneGate.Epoch());
+                    g_phonePipeCaptureAgeUs.store(captureAge);
+                    g_phonePipeSceneFpsMilli.store(sceneRate.Observe(writeEndedUs, epoch, captureAge >= 0));
+                    g_phonePipeWriteDurationUs.store(writeEndedUs - writeStartedUs);
+                    g_phonePipeWriteEndedUs.store(writeEndedUs);
+                } else {
+                    g_phonePipeCaptureAgeUs.store(-1);
+                    g_phonePipeSceneFpsMilli.store(-1);
+                    g_phonePipeWriteEndedUs.store(0);
+                }
+                g_phonePipeWriteStartedUs.store(0);
+                if (offset != STREAM_FRAME_BYTES) {
+                    m_pipeConnected = false;
+                    DisconnectNamedPipe(m_hPipe);
+                    break;
                 }
             }
         }
@@ -650,60 +864,57 @@ private:
     }
 
     void KinectCamPipeThreadProc() {
+        const HANDLE event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!event) return;
+        HANDLE pipe = INVALID_HANDLE_VALUE;
+        std::vector<uint8_t> sendBuf;
         while (m_running) {
-            if (m_hCamPipe == INVALID_HANDLE_VALUE) {
-                m_hCamPipe = CreateNamedPipeA(
+            if (pipe == INVALID_HANDLE_VALUE) {
+                pipe = CreateNamedPipeA(
                     "\\\\.\\pipe\\vrfusion_kinect_cam",
-                    PIPE_ACCESS_OUTBOUND,
+                    PIPE_ACCESS_OUTBOUND | FILE_FLAG_OVERLAPPED,
                     PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
                     1,
-                    4 * 1024 * 1024,
+                    vrfusion::kCameraPipeQuota,
                     4096,
                     0,
                     nullptr
                 );
             }
-            if (m_hCamPipe == INVALID_HANDLE_VALUE) {
-                Sleep(500);
+            if (pipe == INVALID_HANDLE_VALUE) {
+                Sleep(40);
                 continue;
             }
-            BOOL connected = ConnectNamedPipe(m_hCamPipe, nullptr) ? TRUE : (GetLastError() == ERROR_PIPE_CONNECTED);
-            if (!connected) {
-                Sleep(200);
+            if (!vrfusion::ConnectCameraPipe(pipe, event, m_running)) {
+                DisconnectNamedPipe(pipe);
+                if (m_running) Sleep(40);
                 continue;
             }
 
             g_kinectCamPipeActive.store(true);
-            std::vector<uint8_t> sendBuf;
             uint64_t lastCounter = 0;
             while (m_running) {
                 {
                     std::unique_lock<std::mutex> lk(g_kinectCamMutex);
                     g_kinectCamCv.wait_for(lk, std::chrono::milliseconds(40), [this, lastCounter]() {
-                        return g_kinectCamCounter != lastCounter || !m_running;
+                        return g_kinectCamStamp.sequence != lastCounter || !m_running;
                     });
                     if (!m_running) break;
-                    if (g_kinectCamCounter == lastCounter) continue;
-                    lastCounter = g_kinectCamCounter;
+                    if (g_kinectCamStamp.sequence == lastCounter) continue;
+                    lastCounter = g_kinectCamStamp.sequence;
+                    if (!g_kinectCamStamp.Current(g_kinectCamSelection.load(), std::chrono::steady_clock::now())) continue;
                     sendBuf = g_kinectCamFrame;
                 }
-                if (!sendBuf.empty()) {
-                    DWORD written = 0;
-                    BOOL ok = WriteFile(m_hCamPipe, sendBuf.data(), (DWORD)sendBuf.size(), &written, nullptr);
-                    if (!ok) {
-                        g_kinectCamPipeActive.store(false);
-                        DisconnectNamedPipe(m_hCamPipe);
-                        break;
-                    }
-                }
+                if (!vrfusion::WriteCameraPipeFrame(pipe, event, sendBuf.data(),
+                    static_cast<DWORD>(sendBuf.size()), m_running)) break;
             }
             g_kinectCamPipeActive.store(false);
+            // A short/cancelled byte-stream frame cannot be followed by
+            // another frame on this connection: let the reader reconnect.
+            DisconnectNamedPipe(pipe);
         }
-        if (m_hCamPipe != INVALID_HANDLE_VALUE) {
-            DisconnectNamedPipe(m_hCamPipe);
-            CloseHandle(m_hCamPipe);
-            m_hCamPipe = INVALID_HANDLE_VALUE;
-        }
+        if (pipe != INVALID_HANDLE_VALUE) CloseHandle(pipe);
+        CloseHandle(event);
     }
 
     std::atomic<bool> m_running{false};
@@ -714,6 +925,8 @@ private:
     std::mutex m_presentMutex;
     std::condition_variable m_presentCv;
     SharedTextureHandle_t m_pendingHandle = 0;
+    uint64_t m_pendingEpoch = 0;
+    int64_t m_pendingPresentedUs = 0;
 
     uint32_t m_width = 1920;
     uint32_t m_height = 1080;
@@ -723,17 +936,22 @@ private:
     ID3D11DeviceContext* m_pContext = nullptr;
     ID3D11Texture2D* m_pStagingTex[2] = { nullptr, nullptr };
     int m_stagingIdx = 0;
+    uint64_t m_stagingEpoch[2] = {};
+    int64_t m_stagingPresentedUs[2] = {};
 
     HANDLE m_hPipe = INVALID_HANDLE_VALUE;
     HANDLE m_hMirrorPipe = INVALID_HANDLE_VALUE;
-    HANDLE m_hCamPipe = INVALID_HANDLE_VALUE;
     std::atomic<bool> m_pipeConnected{false};
     std::mutex m_frameMutex;
     std::condition_variable m_frameCv;
     bool m_hasNewFrame = false;
     uint64_t m_frameCounter = 0;
+    PhoneFrameGate m_phoneGate;
+    uint64_t m_frameEpoch = 0, m_readyEpoch = 0; // latest composed frame, first-ready generation
+    int64_t m_framePresentedUs = 0;
     std::vector<uint8_t> m_frameBuffer;
     std::vector<uint8_t> m_camCopyBuf;
+    uint64_t m_camCopySequence = 0;
 };
 
 // ════════════════════════════════════════════════════════════════════
@@ -837,6 +1055,81 @@ struct PoseInterpolator {
     }
 };
 
+enum class KinectLegPhase { Missing, Measured, Held, Expired };
+
+// Kinect reports inferred positions even when a joint is occluded. Don't feed
+// those into interpolation or extend the lifetime of the last real sample.
+class MeasuredKinectLeg {
+public:
+    KinectLegPhase Phase(uint64_t nowMs) const {
+        if (!m_hasSample || nowMs < m_lastMeasuredMs) return KinectLegPhase::Missing;
+        const auto age = nowMs - m_lastMeasuredMs;
+        if (age >= 250) return KinectLegPhase::Expired; // Same horizon as the existing pose reset.
+        if (m_holding || age >= 50) return KinectLegPhase::Held; // Prediction already ends at 45 ms.
+        return KinectLegPhase::Measured;
+    }
+
+    void Clear() { m_hasSample = m_holding = false; }
+
+    void Update(PoseInterpolator &interp, uint64_t nowMs, bool enabled, bool measured,
+                float x, float y, float z, const vr::HmdQuaternion_t &q) {
+        if (!enabled) {
+            Clear();
+            return;
+        }
+        if (!measured || !std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z) ||
+            !std::isfinite(q.w) || !std::isfinite(q.x) || !std::isfinite(q.y) || !std::isfinite(q.z)) {
+            Hold(interp);
+            return;
+        }
+        if (Phase(nowMs) == KinectLegPhase::Measured)
+            interp.OnKinectSample(x, y, z, q, false, true, 4.5f);
+        else
+            interp.Reset(x, y, z, q); // Reacquire from the real position with no pre-loss velocity.
+        m_hasSample = true;
+        m_holding = false;
+        m_lastMeasuredMs = nowMs;
+    }
+
+    void FillPose(PoseInterpolator &interp, vr::DriverPose_t &pose, uint64_t nowMs, bool enabled) {
+        if (!enabled) {
+            Hold(interp);
+            Clear();
+        }
+        const auto phase = Phase(nowMs);
+        if (phase == KinectLegPhase::Held || phase == KinectLegPhase::Expired) Hold(interp);
+        interp.FillPose(pose);
+        pose.poseIsValid = phase == KinectLegPhase::Measured || phase == KinectLegPhase::Held;
+        pose.result = pose.poseIsValid ? TrackingResult_Running_OK :
+            (phase == KinectLegPhase::Expired ? TrackingResult_Running_OutOfRange : TrackingResult_Uninitialized);
+        if (phase != KinectLegPhase::Measured)
+            pose.vecVelocity[0] = pose.vecVelocity[1] = pose.vecVelocity[2] = 0.0;
+    }
+
+private:
+    void Hold(PoseInterpolator &interp) {
+        if (!m_hasSample || m_holding) return;
+        vr::DriverPose_t displayed{};
+        interp.FillPose(displayed);
+        // Freeze the pose that was already being published, not the new
+        // inferred coordinates; this avoids a snap back from prediction.
+        interp.Reset(float(displayed.vecPosition[0]), float(displayed.vecPosition[1]),
+                     float(displayed.vecPosition[2]), displayed.qRotation);
+        m_holding = true; // Doesn't change the last-measured timestamp.
+    }
+
+    uint64_t m_lastMeasuredMs = 0;
+    bool m_hasSample = false, m_holding = false;
+};
+
+static bool HasMeasuredHeadPosition(bool tracked, float x, float y, float z) {
+    return tracked && std::isfinite(x) && std::isfinite(y) && std::isfinite(z);
+}
+
+static bool KinectObservationFresh(uint64_t sampleMs, uint64_t nowMs, uint64_t timeoutMs) {
+    return sampleMs != 0 && nowMs >= sampleMs && nowMs - sampleMs < timeoutMs;
+}
+
 class CVRFusionHMD : public ITrackedDeviceServerDriver, public IVRDisplayComponent, public IVRVirtualDisplay {
 public:
     EVRInitError Activate(uint32_t unObjectId) override {
@@ -851,7 +1144,6 @@ public:
         props->SetBoolProperty  (m_container, Prop_IsOnDesktop_Bool,           false);
         props->SetBoolProperty  (m_container, Prop_HasVirtualDisplayComponent_Bool, true);
         props->SetBoolProperty  (m_container, Prop_DisplayDebugMode_Bool,      false);
-        props->SetBoolProperty  (m_container, Prop_ContainsProximitySensor_Bool, true);
         props->SetBoolProperty  (m_container, Prop_DeviceProvidesBatteryStatus_Bool, true);
         props->SetFloatProperty (m_container, Prop_DeviceBatteryPercentage_Float,   1.0f);
         props->SetBoolProperty  (m_container, Prop_DeviceIsCharging_Bool,          false);
@@ -865,12 +1157,22 @@ public:
         props->SetFloatProperty (m_container, Prop_UserIpdMeters_Float,        0.063f);
         props->SetStringProperty(m_container, Prop_InputProfilePath_String,    "{vrfusion}/input/vrfusion_hmd_profile.json");
 
-        m_userPresent = true;
-        m_inStandby = false;
-        m_lastHeadMovement = std::chrono::steady_clock::now();
+        auto proximity = k_ulInvalidInputComponentHandle;
         if (auto vrinput = VRDriverInput()) {
-            vrinput->CreateBooleanComponent(m_container, "/input/proximity/click", &m_hProximity);
-            vrinput->UpdateBooleanComponent(m_hProximity, true, 0.0);
+            // Valve reserves this exact input path for HMD standby/wake.
+            if (vrinput->CreateBooleanComponent(m_container, "/proximity", &proximity) == VRInputError_None &&
+                proximity != k_ulInvalidInputComponentHandle) {
+                vrinput->UpdateBooleanComponent(proximity, true, 0.0);
+            } else {
+                proximity = k_ulInvalidInputComponentHandle;
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lk(m_mutex);
+            m_hProximity = proximity;
+            m_userPresent = true;
+            m_phoneActivity.Reset(GetTickCount64());
+            SetDeviceStandbyLocked(false);
         }
 
         m_activated = true;
@@ -886,10 +1188,16 @@ public:
     }
 
     void EnterStandby() override {
-        m_inStandby = true;
+        std::lock_guard<std::mutex> lk(m_mutex);
+        m_phoneActivity.ResetMotion();
+        SetDeviceStandbyLocked(true);
     }
-    void LeaveStandby() {
-        m_inStandby = false;
+    void LeaveDeviceStandby() {
+        std::lock_guard<std::mutex> lk(m_mutex);
+        SetDeviceStandbyLocked(false);
+    }
+    void SetRuntimeStandby(bool standby) {
+        m_mirrorPresenter.SetPhoneStandby(PhoneFrameGate::Reason::Runtime, standby);
     }
 
     void* GetComponent(const char* pchComponentNameAndVersion) override {
@@ -908,94 +1216,79 @@ public:
 
     DriverPose_t GetPose() override {
         DriverPose_t pose{};
-        pose.poseIsValid = true;
-        pose.result = TrackingResult_Running_OK;
-        pose.deviceIsConnected = true;
+        std::lock_guard<std::mutex> lk(m_mutex);
+        const auto phase = m_imu.Phase(GetTickCount64());
+        const auto &sample = m_imu.Last();
+        pose.poseIsValid = phase == vrfusion::ImuPhase::Live || phase == vrfusion::ImuPhase::Held;
+        pose.result = pose.poseIsValid ? TrackingResult_Running_OK :
+            (phase == vrfusion::ImuPhase::Missing ? TrackingResult_Uninitialized : TrackingResult_Running_OutOfRange);
+        pose.deviceIsConnected = true; // The virtual display remains available without phone tracking.
 
-        float halfYaw = g_hmdYawCorrectionRad.load() * 0.5f;
-        float wc = std::cos(halfYaw), ws = std::sin(halfYaw);
-        pose.qWorldFromDriverRotation = { wc, 0.0, ws, 0.0 };
+        const double yaw = g_hmdYawCorrectionRad.load();
+        // Only the phone's orientation needs aligning. A nonidentity world
+        // transform also rotates the already-aligned Kinect position in OpenVR.
+        pose.qWorldFromDriverRotation = { 1, 0, 0, 0 };
         pose.qDriverFromHeadRotation  = { 1, 0, 0, 0 };
         pose.poseTimeOffset = 0.0;
         pose.shouldApplyHeadModel = false;
         pose.willDriftInYaw = false;
 
-        std::lock_guard<std::mutex> lk(m_mutex);
-        pose.qRotation = { m_qw, m_qx, m_qy, m_qz };
-        float neckOff = g_neckOffsetMeters.load();
-        if (neckOff > 0.001f) {
-            // Rotate local eye offset (0, +0.03, -neckOff) by effective world quaternion (qWorld * qRaw)
-            float eqw = wc * m_qw - ws * m_qy;
-            float eqx = wc * m_qx + ws * m_qz;
-            float eqy = wc * m_qy + ws * m_qw;
-            float eqz = wc * m_qz - ws * m_qx;
-            float vx = 0.0f, vy = 0.03f, vz = -neckOff;
-            float tx = 2.0f * (eqy * vz - eqz * vy);
-            float ty = 2.0f * (eqz * vx - eqx * vz);
-            float tz = 2.0f * (eqx * vy - eqy * vx);
-            pose.vecPosition[0] = m_px + vx + eqw * tx + (eqy * tz - eqz * ty);
-            pose.vecPosition[1] = m_py + vy + eqw * ty + (eqz * tx - eqx * tz);
-            pose.vecPosition[2] = m_pz + vz + eqw * tz + (eqx * ty - eqy * tx);
-        } else {
-            pose.vecPosition[0] = m_px;
-            pose.vecPosition[1] = m_py;
-            pose.vecPosition[2] = m_pz;
+        const auto rotation = vrfusion::CorrectHmdOrientation(sample, yaw);
+        pose.qRotation = { rotation.w, rotation.x, rotation.y, rotation.z };
+        const auto eye = vrfusion::HmdEyePosition({ m_px, m_py, m_pz }, rotation, g_neckOffsetMeters.load());
+        pose.vecPosition[0] = eye.x;
+        pose.vecPosition[1] = eye.y;
+        pose.vecPosition[2] = eye.z;
+        if (phase == vrfusion::ImuPhase::Live) {
+            const auto gyro = vrfusion::CorrectHmdAngularVelocity(sample, yaw);
+            pose.vecAngularVelocity[0] = gyro.x;
+            pose.vecAngularVelocity[1] = gyro.y;
+            pose.vecAngularVelocity[2] = gyro.z;
         }
-        pose.vecAngularVelocity[0] = m_gx;
-        pose.vecAngularVelocity[1] = m_gy;
-        pose.vecAngularVelocity[2] = m_gz;
         return pose;
     }
 
-    vr::HmdQuaternion_t GetRawRotation(float* outGyroMag = nullptr) {
-        float halfYaw = g_hmdYawCorrectionRad.load() * 0.5f;
-        float wc = std::cos(halfYaw), ws = std::sin(halfYaw);
+    vr::HmdQuaternion_t GetRawRotation(double &gyroMag, bool &live) {
         std::lock_guard<std::mutex> lk(m_mutex);
-        if (outGyroMag) {
-            *outGyroMag = std::sqrt(m_gx * m_gx + m_gy * m_gy + m_gz * m_gz);
-        }
-        return {
-            (double)(wc * m_qw - ws * m_qy),
-            (double)(wc * m_qx + ws * m_qz),
-            (double)(wc * m_qy + ws * m_qw),
-            (double)(wc * m_qz - ws * m_qx)
-        };
+        const auto &sample = m_imu.Last();
+        live = m_imu.Phase(GetTickCount64()) == vrfusion::ImuPhase::Live;
+        gyroMag = std::sqrt(double(sample.gx)*sample.gx + double(sample.gy)*sample.gy + double(sample.gz)*sample.gz);
+        const auto q = vrfusion::CorrectHmdOrientation(sample, g_hmdYawCorrectionRad.load());
+        return { q.w, q.x, q.y, q.z };
     }
 
-    void UpdateOrientation(float qw, float qx, float qy, float qz, float gx = 0.0f, float gy = 0.0f, float gz = 0.0f) {
-        auto now = std::chrono::steady_clock::now();
-        bool presenceChanged = false;
-        bool newPresence = true;
+    bool ReceiveImu(const void *data, int bytes, uint64_t peer, uint64_t nowMs, vrfusion::ImuSample &sample) {
+        std::lock_guard<std::mutex> lk(m_mutex);
+        const bool continuous = m_imu.Phase(nowMs) == vrfusion::ImuPhase::Live;
+        if (!m_imu.Receive(data, bytes, peer, nowMs)) return false;
+        sample = m_imu.Last();
+        const bool recenter = (sample.flags & 1) != 0;
+        if (recenter) g_hmdYawCorrectionRad.store(0.0f);
+        const double gyroSq = double(sample.gx)*sample.gx + double(sample.gy)*sample.gy + double(sample.gz)*sample.gz;
+        if (m_phoneActivity.Observe({sample.qw, sample.qx, sample.qy, sample.qz}, gyroSq, nowMs,
+                                    continuous && !recenter) && m_activated) {
+            // The runtime may omit a per-device wake event or already see
+            // proximity=true. Never undo an independent provider standby.
+            SetDeviceStandbyLocked(false);
+        }
+        return true;
+    }
+
+    // Only the UDP thread publishes periodic proximity, including socket timeouts.
+    void RefreshPhonePresence(uint64_t nowMs) {
+        VRInputComponentHandle_t proximity;
+        bool present;
         {
             std::lock_guard<std::mutex> lk(m_mutex);
-            float gyroMag = std::abs(gx) + std::abs(gy) + std::abs(gz);
-            float d = std::abs(m_qw - qw) + std::abs(m_qx - qx) + std::abs(m_qy - qy) + std::abs(m_qz - qz);
-            if (d > 0.001f || gyroMag > 0.02f) {
-                m_lastHeadMovement = now;
-                if (!m_userPresent) {
-                    m_userPresent = true;
-                    presenceChanged = true;
-                    newPresence = true;
-                }
-            } else {
-                auto idleSec = std::chrono::duration_cast<std::chrono::seconds>(now - m_lastHeadMovement).count();
-                if (m_userPresent && idleSec >= 20) {
-                    m_userPresent = false;
-                    presenceChanged = true;
-                    newPresence = false;
-                }
-            }
-            m_qw = qw;
-            m_qx = qx;
-            m_qy = qy;
-            m_qz = qz;
-            m_gx = gx;
-            m_gy = gy;
-            m_gz = gz;
+            proximity = m_hProximity;
+            if (!m_activated || proximity == k_ulInvalidInputComponentHandle) return;
+            present = m_phoneActivity.PresentAt(nowMs);
+            if (present == m_userPresent) return;
+            m_userPresent = present;
         }
-        if (presenceChanged && m_hProximity != k_ulInvalidInputComponentHandle) {
+        if (m_activated) {
             if (auto vrinput = VRDriverInput()) {
-                vrinput->UpdateBooleanComponent(m_hProximity, newPresence, 0.0);
+                vrinput->UpdateBooleanComponent(proximity, present, 0.0);
             }
         }
     }
@@ -1066,10 +1359,9 @@ public:
 
     // ── IVRVirtualDisplay ─────────────────────────────────────────────
     void Present(const PresentInfo_t *pPresentInfo, uint32_t unPresentInfoSize) override {
+        const uint64_t epoch = m_mirrorPresenter.PhoneEpoch();
         if (pPresentInfo && pPresentInfo->backbufferTextureHandle) {
-            m_lastFrameId = pPresentInfo->nFrameId;
-            m_backbuffer = pPresentInfo->backbufferTextureHandle;
-            m_mirrorPresenter.PresentTexture(m_backbuffer);
+            m_mirrorPresenter.PresentTexture(pPresentInfo->backbufferTextureHandle, epoch);
         }
     }
 
@@ -1104,21 +1396,24 @@ public:
     }
 
 private:
-    uint32_t m_deviceId = k_unTrackedDeviceIndexInvalid;
+    void SetDeviceStandbyLocked(bool standby) {
+        if (m_deviceStandby == standby) return; // Avoid the frame lock during ordinary head motion.
+        m_deviceStandby = standby;
+        m_mirrorPresenter.SetPhoneStandby(PhoneFrameGate::Reason::Device, standby);
+    }
+
+    std::atomic<uint32_t> m_deviceId{k_unTrackedDeviceIndexInvalid};
     PropertyContainerHandle_t m_container = k_ulInvalidPropertyContainer;
     std::atomic<bool> m_activated{false};
     std::mutex m_mutex;
-    float m_qw = 1.0f, m_qx = 0.0f, m_qy = 0.0f, m_qz = 0.0f;
-    float m_gx = 0.0f, m_gy = 0.0f, m_gz = 0.0f;
+    bool m_deviceStandby = false; // Under m_mutex, like the motion detector.
+    vrfusion::HmdImuStream m_imu; // guarded together with position by m_mutex
     float m_px = 0.0f, m_py = 1.65f, m_pz = 0.0f;
-    uint64_t m_lastFrameId = 0;
-    SharedTextureHandle_t m_backbuffer = 0;
     std::atomic<uint64_t> m_vsyncCounter{0};
     std::chrono::steady_clock::time_point m_lastVsyncTime;
     CVRFusionMirrorPresenter m_mirrorPresenter;
     bool m_userPresent = true;
-    bool m_inStandby = false;
-    std::chrono::steady_clock::time_point m_lastHeadMovement = std::chrono::steady_clock::now();
+    PhoneStandbyActivity m_phoneActivity;
     VRInputComponentHandle_t m_hProximity = k_ulInvalidInputComponentHandle;
 };
 
@@ -1398,8 +1693,9 @@ private:
 // ════════════════════════════════════════════════════════════════════
 class CVRFusionTracker : public ITrackedDeviceServerDriver {
 public:
-    CVRFusionTracker(const std::string& serial, const std::string& roleStr)
-        : m_serial(serial), m_roleStr(roleStr) {}
+    CVRFusionTracker(const std::string& serial, const std::string& roleStr,
+                     const std::atomic<bool>* legSeated = nullptr)
+        : m_serial(serial), m_roleStr(roleStr), m_legSeated(legSeated) {}
 
     EVRInitError Activate(uint32_t id) override {
         m_deviceId = id;
@@ -1432,8 +1728,6 @@ public:
 
     DriverPose_t GetPose() override {
         DriverPose_t pose{};
-        pose.poseIsValid = m_tracked;
-        pose.result = m_tracked ? TrackingResult_Running_OK : TrackingResult_Uninitialized;
         pose.deviceIsConnected = true;
         pose.qWorldFromDriverRotation = { 1, 0, 0, 0 };
         pose.qDriverFromHeadRotation  = { 1, 0, 0, 0 };
@@ -1442,8 +1736,30 @@ public:
         pose.willDriftInYaw = false;
 
         std::lock_guard<std::mutex> lk(m_mutex);
-        m_interp.FillPose(pose);
+        if (m_legSeated) {
+            m_leg.FillPose(m_interp, pose, GetTickCount64(), !m_legSeated->load());
+        } else {
+            pose.poseIsValid = m_tracked;
+            pose.result = m_tracked ? TrackingResult_Running_OK : TrackingResult_Uninitialized;
+            m_interp.FillPose(pose);
+        }
         return pose;
+    }
+
+    void UpdateMeasuredLeg(uint64_t frameMs, bool measured, float x, float y, float z,
+                           const vr::HmdQuaternion_t& q) {
+        std::lock_guard<std::mutex> lk(m_mutex);
+        if (m_legSeated) m_leg.Update(m_interp, frameMs, !m_legSeated->load(), measured, x, y, z, q);
+    }
+
+    char LegStatusAt(uint64_t nowMs) {
+        std::lock_guard<std::mutex> lk(m_mutex);
+        if (!m_legSeated || m_legSeated->load()) return '-';
+        switch (m_leg.Phase(nowMs)) {
+            case KinectLegPhase::Measured: return 'M';
+            case KinectLegPhase::Held: return 'H';
+            default: return '-';
+        }
     }
 
     void UpdatePosition(float x, float y, float z, bool tracked) {
@@ -1456,7 +1772,10 @@ public:
     void SetTracked(bool tracked) {
         std::lock_guard<std::mutex> lk(m_mutex);
         m_tracked = tracked;
-        if (!tracked) m_interp.ZeroVelocity();
+        if (!tracked) {
+            m_interp.ZeroVelocity();
+            m_leg.Clear();
+        }
     }
 
     void HoldPoseZeroVel() {
@@ -1476,6 +1795,8 @@ public:
 private:
     std::string m_serial;
     std::string m_roleStr;
+    const std::atomic<bool>* const m_legSeated;
+    MeasuredKinectLeg m_leg;
     uint32_t m_deviceId = k_unTrackedDeviceIndexInvalid;
     PropertyContainerHandle_t m_container = k_ulInvalidPropertyContainer;
     std::atomic<bool> m_activated{false};
@@ -1597,9 +1918,10 @@ static HANDLE             g_hKinectSkelEvent = nullptr;
 // ════════════════════════════════════════════════════════════════════
 static void UdpReceiverThread() {
     WSADATA wsa;
-    WSAStartup(MAKEWORD(2, 2), &wsa);
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return;
 
     SOCKET sock = socket(AF_INET, SOCK_DGRAM, 0);
+    if (sock == INVALID_SOCKET) { WSACleanup(); return; }
     int optval = 1;
     setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, (char*)&optval, sizeof(optval));
 
@@ -1607,61 +1929,43 @@ static void UdpReceiverThread() {
     addr.sin_family      = AF_INET;
     addr.sin_addr.s_addr = INADDR_ANY;
     addr.sin_port        = htons(IMU_PORT);
-    bind(sock, (sockaddr*)&addr, sizeof(addr));
-
     DWORD timeout = 200;
-    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, (char*)&timeout, sizeof(timeout));
+    if (bind(sock, (sockaddr*)&addr, sizeof(addr)) == SOCKET_ERROR ||
+        setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, (char*)&timeout, sizeof(timeout)) == SOCKET_ERROR) {
+        closesocket(sock);
+        WSACleanup();
+        return;
+    }
 
     char buf[256];
     sockaddr_in fromAddr{};
-    int fromLen = sizeof(fromAddr);
     while (g_running) {
-        fromLen = sizeof(fromAddr);
-        int r = recvfrom(sock, buf, sizeof(buf), 0, (sockaddr*)&fromAddr, &fromLen);
-        if (r >= sizeof(BinaryIMUPacket)) {
-            auto* pkt = reinterpret_cast<BinaryIMUPacket*>(buf);
-            if (memcmp(pkt->magic, "KVRI", 4) == 0 && g_hmd) {
-                char ipStr[64] = {0};
-                inet_ntop(AF_INET, &fromAddr.sin_addr, ipStr, sizeof(ipStr));
-                if (ipStr[0] != '\0') {
-                    std::lock_guard<std::mutex> lock(g_phoneIpMutex);
-                    g_phoneSenderIp = ipStr;
-                }
-                g_lastImuPacketTime = GetTickCount64();
-                if ((pkt->reserved & 1) != 0) {
-                    g_hmdYawCorrectionRad.store(0.0f);
-                }
+        int fromLen = sizeof(fromAddr);
+        const int bytes = recvfrom(sock, buf, sizeof(buf), 0, (sockaddr*)&fromAddr, &fromLen);
+        if (!g_hmd) continue;
+        const uint64_t receivedMs = GetTickCount64();
+        vrfusion::ImuSample sample;
+        const uint64_t peer = (uint64_t(fromAddr.sin_addr.s_addr) << 16) | fromAddr.sin_port;
+        const bool accepted = bytes == vrfusion::kKvriBytes &&
+            g_hmd->ReceiveImu(buf, bytes, peer, receivedMs, sample);
+        g_hmd->RefreshPhonePresence(receivedMs); // Also expire presence when the phone stops sending.
+        if (!accepted) continue;
 
-                // Phone sends OpenVR-standard quaternion (X=right, Y=up, -Z=fwd) and angular velocity:
-                g_hmd->UpdateOrientation(pkt->qw, pkt->qx, pkt->qy, pkt->qz, pkt->gx, pkt->gy, pkt->gz);
-                if (g_hmd->IsActivated()) {
-                    VRServerDriverHost()->TrackedDevicePoseUpdated(g_hmd->GetDeviceId(), g_hmd->GetPose(), sizeof(DriverPose_t));
-                }
-
-                // Calculate Euler angles for telemetry
-                float qw = pkt->qw, qx = pkt->qx, qy = pkt->qy, qz = pkt->qz;
-                float sqw = qw * qw, sqx = qx * qx, sqy = qy * qy, sqz = qz * qz;
-                float unit = sqx + sqy + sqz + sqw;
-                float test = qx * qy + qz * qw;
-                float y, p, r;
-                if (test > 0.499f * unit) {
-                    y = 2.0f * atan2(qx, qw);
-                    p = 3.14159265f / 2.0f;
-                    r = 0.0f;
-                } else if (test < -0.499f * unit) {
-                    y = -2.0f * atan2(qx, qw);
-                    p = -3.14159265f / 2.0f;
-                    r = 0.0f;
-                } else {
-                    y = atan2(2.0f * qy * qw - 2.0f * qx * qz, sqx - sqy - sqz + sqw);
-                    p = asin(2.0f * test / unit);
-                    r = atan2(2.0f * qx * qw - 2.0f * qy * qz, -sqx + sqy - sqz + sqw);
-                }
-                g_telemYaw = y * (180.0f / 3.14159265f);
-                g_telemPitch = p * (180.0f / 3.14159265f);
-                g_telemRoll = r * (180.0f / 3.14159265f);
-            }
+        char ipStr[64] = {0};
+        inet_ntop(AF_INET, &fromAddr.sin_addr, ipStr, sizeof(ipStr));
+        if (ipStr[0] != '\0') {
+            std::lock_guard<std::mutex> lock(g_phoneIpMutex);
+            g_phoneSenderIp = ipStr;
         }
+        g_lastImuPacketTime.store(receivedMs); // legacy radar/STAT liveness, never the pose's clock
+        if (g_hmd->IsActivated()) {
+            VRServerDriverHost()->TrackedDevicePoseUpdated(g_hmd->GetDeviceId(), g_hmd->GetPose(), sizeof(DriverPose_t));
+        }
+
+        const auto display = vrfusion::GetImuDisplayAngles(sample);
+        g_telemYaw = display.yaw;
+        g_telemPitch = display.pitch;
+        g_telemRoll = display.roll;
     }
 
     closesocket(sock);
@@ -1872,6 +2176,19 @@ static void KinectThread() {
     int tiltUpFrames = 0;
     int tiltDownFrames = 0;
     int lostFrames = 0;
+    uint64_t lastTrackedBodyMs = 0;
+    uint64_t lastMeasuredRadarHeadMs = 0;
+    vrfusion::RadarSkeleton radarSkeleton;
+    const auto invalidateBody = [&]() {
+        // Keep controller input and phone orientation available, but don't
+        // continue moving or reporting body trackers on stale Kinect poses.
+        if (!g_kinectTracking.exchange(false)) return;
+        if (g_ctrlLeft)  g_ctrlLeft->HoldPoseZeroVel();
+        if (g_ctrlRight) g_ctrlRight->HoldPoseZeroVel();
+        for (auto *tracker : {g_trackerWaist, g_trackerChest, g_trackerLeftFoot, g_trackerRightFoot,
+                             g_trackerLeftKnee, g_trackerRightKnee, g_trackerLeftElbow, g_trackerRightElbow})
+            if (tracker) tracker->SetTracked(false);
+    };
 
     SOCKET radarSock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     sockaddr_in radarDest{};
@@ -1879,12 +2196,30 @@ static void KinectThread() {
     radarDest.sin_port = htons(RADAR_UDP_PORT);
     inet_pton(AF_INET, "127.0.0.1", &radarDest.sin_addr);
     uint32_t radarSeq = 0;
+    bool lastLegSeated = g_kinectSeated.load();
     auto lastRadarSend = std::chrono::steady_clock::now();
+    std::vector<uint8_t> cameraScratch(vrfusion::kCameraRgbaBytes);
+    const auto publishCamera = [&](uint64_t selection, std::chrono::steady_clock::time_point acquired) {
+        {
+            std::lock_guard<std::mutex> lk(g_kinectCamMutex);
+            if (g_kinectCamSelection.load() != selection ||
+                (vrfusion::CameraMode(selection) == 0 && !g_kinectCamPipeActive.load())) return;
+            g_kinectCamFrame.swap(cameraScratch);
+            g_kinectCamStamp = {selection, g_kinectCamStamp.sequence + 1, acquired};
+        }
+        g_kinectCamCv.notify_all();
+    };
 
     while (g_running) {
         // Safe single-threaded hardware settings update between frames
         if (g_pendingSeatedChange.exchange(false)) {
-            DWORD flags = g_kinectSeated ? NUI_SKELETON_TRACKING_FLAG_ENABLE_SEATED_SUPPORT : 0;
+            const bool seated = g_kinectSeated.load();
+            if (lastLegSeated != seated) {
+                for (auto *leg : {g_trackerLeftFoot, g_trackerRightFoot, g_trackerLeftKnee, g_trackerRightKnee})
+                    if (leg) leg->SetTracked(false);
+                lastLegSeated = seated;
+            }
+            DWORD flags = seated ? NUI_SKELETON_TRACKING_FLAG_ENABLE_SEATED_SUPPORT : 0;
             SafeEnableSkeleton(sensor, g_hKinectSkelEvent, flags);
         }
 
@@ -1894,6 +2229,7 @@ static void KinectThread() {
         if (WaitForSingleObject(g_hKinectSkelEvent, 200) == WAIT_OBJECT_0) {
             NUI_SKELETON_FRAME frame{};
             if (SafeGetSkeletonFrame(sensor, 100, &frame)) {
+                radarSkeleton.ClearHands(); // A newer inferred/empty frame must not retain old hands.
                 SafeSmoothSkeleton(sensor, &frame);
 
                 const auto& floor = frame.vFloorClipPlane;
@@ -2046,9 +2382,10 @@ static void KinectThread() {
                         static int  s_flipConfirmFrames = 0;
 
                         float hmdFwdX = 0.0f, hmdFwdY = 0.0f, hmdFwdZ = -1.0f;
-                        float hmdGyroMag = 0.0f;
+                        double hmdGyroMag = 0.0;
+                        bool hmdLive = false;
                         if (g_hmd) {
-                            vr::HmdQuaternion_t hq = g_hmd->GetRawRotation(&hmdGyroMag);
+                            vr::HmdQuaternion_t hq = g_hmd->GetRawRotation(hmdGyroMag, hmdLive);
                             hmdFwdX = (float)(-2.0 * (hq.x * hq.z + hq.w * hq.y));
                             hmdFwdY = (float)(-2.0 * (hq.y * hq.z - hq.w * hq.x));
                             hmdFwdZ = (float)(-(1.0 - 2.0 * (hq.x * hq.x + hq.y * hq.y)));
@@ -2076,7 +2413,7 @@ static void KinectThread() {
                             rawBodyFwdZ = -1.0f;
                         }
 
-                        if (hmdHorizValid &&
+                        if (hmdHorizValid && hmdLive &&
                             st_lsh == NUI_SKELETON_POSITION_TRACKED &&
                             st_rsh == NUI_SKELETON_POSITION_TRACKED &&
                             std::abs(rshoulder.x - lshoulder.x) > 0.18f)
@@ -2118,7 +2455,7 @@ static void KinectThread() {
                         }
 
                         // 2.4 Auto Yaw-Drift Fix (ultra-slow integrator only when looking calmly straight ahead)
-                        if (g_autoYawDriftFix.load() && !s_isFacingBack &&
+                        if (g_autoYawDriftFix.load() && hmdLive && !s_isFacingBack &&
                             st_lsh == NUI_SKELETON_POSITION_TRACKED &&
                             st_rsh == NUI_SKELETON_POSITION_TRACKED &&
                             st_head == NUI_SKELETON_POSITION_TRACKED &&
@@ -2288,14 +2625,15 @@ static void KinectThread() {
                         float lhx = lhand.x * mx, lhy = floorYOf(lhand), lhz = zHorizOf(lhand);
                         float rhx = rhand.x * mx, rhy = floorYOf(rhand), rhz = zHorizOf(rhand);
 
-                        {
-                            std::lock_guard<std::mutex> rlk(g_radarStateMutex);
-                            g_radarHeadPos[0] = hx; g_radarHeadPos[1] = hy; g_radarHeadPos[2] = hz;
-                            g_radarLHandPos[0] = lhx; g_radarLHandPos[1] = lhy; g_radarLHandPos[2] = lhz;
-                            g_radarRHandPos[0] = rhx; g_radarRHandPos[1] = rhy; g_radarRHandPos[2] = rhz;
+                        const bool headMeasured = HasMeasuredHeadPosition(st_head == NUI_SKELETON_POSITION_TRACKED, hx, hy, hz);
+                        if (headMeasured) {
+                            lastMeasuredRadarHeadMs = GetTickCount64();
+                            radarSkeleton.Observe({hx, hy, hz}, {lhx, lhy, lhz},
+                                st_lhand == NUI_SKELETON_POSITION_TRACKED, {rhx, rhy, rhz},
+                                st_rhand == NUI_SKELETON_POSITION_TRACKED);
                         }
 
-                        if (g_hmd) g_hmd->UpdatePosition(hx, hy, hz);
+                        if (g_hmd && headMeasured) g_hmd->UpdatePosition(hx, hy, hz);
 
                         if (g_ctrlLeft) {
                             if (st_lhand == NUI_SKELETON_POSITION_NOT_TRACKED) g_ctrlLeft->HoldPoseZeroVel();
@@ -2308,22 +2646,15 @@ static void KinectThread() {
 
                         if (g_trackerWaist)     g_trackerWaist->UpdatePose(hip.x * mx, floorYOf(hip), zHorizOf(hip), waistQuat, true, hipConf < 0.5f);
                         if (g_trackerChest)     g_trackerChest->UpdatePose(chest.x * mx, floorYOf(chest), zHorizOf(chest), chestQuat, true, chestConf < 0.5f);
-                        if (g_trackerLeftFoot) {
-                            if (st_lfoot == NUI_SKELETON_POSITION_NOT_TRACKED) g_trackerLeftFoot->HoldPoseZeroVel();
-                            else g_trackerLeftFoot->UpdatePose(lfoot.x * mx, floorYOf(lfoot), zHorizOf(lfoot), lfootQuat, !g_kinectSeated, st_lfoot == NUI_SKELETON_POSITION_INFERRED);
-                        }
-                        if (g_trackerRightFoot) {
-                            if (st_rfoot == NUI_SKELETON_POSITION_NOT_TRACKED) g_trackerRightFoot->HoldPoseZeroVel();
-                            else g_trackerRightFoot->UpdatePose(rfoot.x * mx, floorYOf(rfoot), zHorizOf(rfoot), rfootQuat, !g_kinectSeated, st_rfoot == NUI_SKELETON_POSITION_INFERRED);
-                        }
-                        if (g_trackerLeftKnee) {
-                            if (st_lknee == NUI_SKELETON_POSITION_NOT_TRACKED) g_trackerLeftKnee->HoldPoseZeroVel();
-                            else g_trackerLeftKnee->UpdatePose(lknee.x * mx, floorYOf(lknee), zHorizOf(lknee), lkneeQuat, !g_kinectSeated, st_lknee == NUI_SKELETON_POSITION_INFERRED);
-                        }
-                        if (g_trackerRightKnee) {
-                            if (st_rknee == NUI_SKELETON_POSITION_NOT_TRACKED) g_trackerRightKnee->HoldPoseZeroVel();
-                            else g_trackerRightKnee->UpdatePose(rknee.x * mx, floorYOf(rknee), zHorizOf(rknee), rkneeQuat, !g_kinectSeated, st_rknee == NUI_SKELETON_POSITION_INFERRED);
-                        }
+                        const uint64_t legFrameMs = GetTickCount64();
+                        if (g_trackerLeftFoot) g_trackerLeftFoot->UpdateMeasuredLeg(legFrameMs,
+                            st_lfoot == NUI_SKELETON_POSITION_TRACKED, lfoot.x * mx, floorYOf(lfoot), zHorizOf(lfoot), lfootQuat);
+                        if (g_trackerRightFoot) g_trackerRightFoot->UpdateMeasuredLeg(legFrameMs,
+                            st_rfoot == NUI_SKELETON_POSITION_TRACKED, rfoot.x * mx, floorYOf(rfoot), zHorizOf(rfoot), rfootQuat);
+                        if (g_trackerLeftKnee) g_trackerLeftKnee->UpdateMeasuredLeg(legFrameMs,
+                            st_lknee == NUI_SKELETON_POSITION_TRACKED, lknee.x * mx, floorYOf(lknee), zHorizOf(lknee), lkneeQuat);
+                        if (g_trackerRightKnee) g_trackerRightKnee->UpdateMeasuredLeg(legFrameMs,
+                            st_rknee == NUI_SKELETON_POSITION_TRACKED, rknee.x * mx, floorYOf(rknee), zHorizOf(rknee), rkneeQuat);
                         if (g_trackerLeftElbow) {
                             if (st_lelbow == NUI_SKELETON_POSITION_NOT_TRACKED) g_trackerLeftElbow->HoldPoseZeroVel();
                             else g_trackerLeftElbow->UpdatePose(lelbow.x * mx, floorYOf(lelbow), zHorizOf(lelbow), lelbQuat, true, st_lelbow == NUI_SKELETON_POSITION_INFERRED);
@@ -2338,13 +2669,11 @@ static void KinectThread() {
                     }
                 }
 
-                static int skelHoldFrames = 0;
                 if (found) {
-                    skelHoldFrames = 0;
+                    lastTrackedBodyMs = GetTickCount64();
                     g_kinectTracking = true;
                     lostFrames = 0;
                 } else {
-                    skelHoldFrames++;
                     tiltUpFrames = 0;
                     tiltDownFrames = 0;
                     if (g_kinectAutoTilt.load() && !g_kinectMotorLocked.load()) {
@@ -2359,26 +2688,24 @@ static void KinectThread() {
                             lostFrames = 0;
                         }
                     }
-                    // Hold last valid pose for ~1.1 sec (35 frames) so brief Kinect dropouts don't flicker trackers or overlay
-                    if (skelHoldFrames >= 35) {
-                        g_kinectTracking = false;
-                        if (g_trackerWaist)      g_trackerWaist->SetTracked(false);
-                        if (g_trackerChest)      g_trackerChest->SetTracked(false);
-                        if (g_trackerLeftFoot)   g_trackerLeftFoot->SetTracked(false);
-                        if (g_trackerRightFoot)  g_trackerRightFoot->SetTracked(false);
-                        if (g_trackerLeftKnee)   g_trackerLeftKnee->SetTracked(false);
-                        if (g_trackerRightKnee)  g_trackerRightKnee->SetTracked(false);
-                        if (g_trackerLeftElbow)  g_trackerLeftElbow->SetTracked(false);
-                        if (g_trackerRightElbow) g_trackerRightElbow->SetTracked(false);
-                    }
                 }
             }
         }
+        // The SDK may stop delivering frames altogether. A frame counter would
+        // never advance in that case; use elapsed time in the polling loop.
+        if (!KinectObservationFresh(lastTrackedBodyMs, GetTickCount64(), 1150)) invalidateBody();
 
         // ── Continuous 3D Depth Room Radar & Obstacle Detection (for Rust VR Overlay) ──
         auto nowRadar = std::chrono::steady_clock::now();
         bool radarDue = (std::chrono::duration_cast<std::chrono::milliseconds>(nowRadar - lastRadarSend).count() >= 40);
-        if (radarDue && hDepthStream != INVALID_HANDLE_VALUE && WaitForSingleObject(hDepthEvent, 0) == WAIT_OBJECT_0) {
+        const auto camSelection = g_kinectCamSelection.load();
+        const int camMode = vrfusion::CameraMode(camSelection);
+        const int activeMode = camMode ? camMode : (g_kinectCamPipeActive.load() ? 1 : 0);
+        const bool depthPreview = activeMode == 2 || activeMode == 3;
+        // The radar and the preview share a single depth read, so neither consumes
+        // a frame from under the other when depth preview is active.
+        if ((radarDue || depthPreview) && hDepthStream != INVALID_HANDLE_VALUE &&
+            WaitForSingleObject(hDepthEvent, 0) == WAIT_OBJECT_0) {
             NUI_IMAGE_FRAME imgFrame{};
             if (SafeGetImageFrame(sensor, hDepthStream, &imgFrame)) {
                 INuiFrameTexture* pTex = imgFrame.pFrameTexture;
@@ -2388,148 +2715,114 @@ static void KinectThread() {
                     if (depthLocked && lockedRect.pBits &&
                         vrfusion::HasKinectDepthCapacity(lockedRect.Pitch, lockedRect.size)) {
 
-                        // Build VFRadarPacket
-                        VFRadarPacket rp{};
-                        memcpy(rp.magic, "VFRD", 4);
-                        rp.seq = ++radarSeq;
-                        rp.gridW = 64;
-                        rp.gridH = 64;
-                        rp.minObstacleDist = 99.0f;
-                        rp.tiltDeg = (float)g_kinectTiltAngle.load();
-                        rp.kinectTracking = g_kinectTracking ? 1 : 0;
-                        ULONGLONG age = GetTickCount64() - g_lastImuPacketTime.load();
-                        rp.imuAlive = (g_lastImuPacketTime.load() > 0 && age < 2000) ? 1 : 0;
+                        if (radarDue) {
+                            // Build VFRadarPacket
+                            VFRadarPacket rp{};
+                            memcpy(rp.magic, "VFRD", 4);
+                            rp.seq = ++radarSeq;
+                            rp.gridW = 64;
+                            rp.gridH = 64;
+                            rp.minObstacleDist = 99.0f;
+                            rp.tiltDeg = (float)g_kinectTiltAngle.load();
+                            rp.kinectTracking = (g_kinectTracking &&
+                                KinectObservationFresh(lastMeasuredRadarHeadMs, GetTickCount64(), 250)) ? 1 : 0;
+                            ULONGLONG age = GetTickCount64() - g_lastImuPacketTime.load();
+                            rp.imuAlive = (g_lastImuPacketTime.load() > 0 && age < 2000) ? 1 : 0;
 
-                        float fp[4], hp[3], lp[3], rhp[3];
-                        bool floorFresh;
-                        {
-                            std::lock_guard<std::mutex> rlk(g_radarStateMutex);
-                            floorFresh = vrfusion::FloorSampleAgeMs(g_lastRadarFloorSampleMs, GetTickCount64())
-                                <= vrfusion::kMaxFloorAgeMs;
-                            memcpy(fp, g_radarFloorPlane, sizeof(fp));
-                            memcpy(hp, g_radarHeadPos, sizeof(hp));
-                            memcpy(lp, g_radarLHandPos, sizeof(lp));
-                            memcpy(rhp, g_radarRHandPos, sizeof(rhp));
-                        }
-                        rp.headX = hp[0]; rp.headY = hp[1]; rp.headZ = hp[2];
-                        rp.lhandX = lp[0]; rp.lhandY = lp[1]; rp.lhandZ = lp[2];
-                        rp.rhandX = rhp[0]; rp.rhandY = rhp[1]; rp.rhandZ = rhp[2];
-                        rp.floorY = hp[1];
-
-                        // Keep depth/camera I/O alive, but do not publish radar data without a current plane.
-                        if (!floorFresh) rp.kinectTracking = 0;
-                        float bcNorm = floorFresh ? std::sqrt(fp[1]*fp[1] + fp[2]*fp[2]) : 1.0f;
-                        if (bcNorm < 1e-4f) bcNorm = 1.0f;
-                        float mx = g_kinectMirror ? -1.0f : 1.0f;
-                        float centerZ = (g_kinectCenterZ > 0.1f) ? g_kinectCenterZ : 2.0f;
-
-                        float minDistSq = 99.0f * 99.0f;
-                        bool hasGridData = false;
-
-                        // Scan 320x240 at stride 2 only with a measured recent floor plane.
-                        for (int dy = 0; floorFresh && dy < 240; dy += 2) {
-                            for (int dx = 0; dx < 320; dx += 2) {
-                                USHORT raw = vrfusion::KinectDepthPixel(lockedRect.pBits, lockedRect.Pitch, dx, dy);
-                                int player = raw & 7;
-                                int depthMm = raw >> 3;
-                                if (player > 0 || depthMm < 450 || depthMm > 3800) continue;
-
-                                float z = depthMm * 0.001f;
-                                float x = (dx - 160.0f) * z / 285.63f;
-                                float y = (120.0f - dy) * z / 285.63f;
-
-                                // Classify depth above the physical floor, not the avatar height offset.
-                                float h = vrfusion::PhysicalFloorHeight(fp, x, y, z);
-                                float zHoriz = (-fp[2] * y + fp[1] * z) / bcNorm;
-                                float vrX = x * mx;
-                                float vrZ = zHoriz - centerZ;
-
-                                // Map to 64x64 square grid: vrX in [-2.0, 2.0], vrZ in [-2.0, 2.0] (4m x 4m)
-                                int gx = (int)((vrX + 2.0f) / 4.0f * 64.0f);
-                                int gz = (int)((vrZ + 2.0f) / 4.0f * 64.0f);
-                                if (gx >= 0 && gx < 64 && gz >= 0 && gz < 64) {
-                                    int idx = gz * 64 + gx;
-                                    if (h >= -0.15f && h < 0.09f) {
-                                        hasGridData = true;
-                                        if (rp.grid[idx] == 0) rp.grid[idx] = 1; // Floor
-                                    } else if (h >= 0.09f && h <= 2.15f) {
-                                        hasGridData = true;
-                                        int hVal = (int)(h * 110.0f);
-                                        if (hVal > 175) hVal = 175;
-                                        uint8_t val = (uint8_t)(80 + hVal);
-                                        if (val > rp.grid[idx]) rp.grid[idx] = val;
-
-                                        // Squared distance to user (head or either hand in XZ) - avoid sqrt per pixel
-                                        auto dist2dSq = [&](float px, float pz) {
-                                            float ddx = vrX - px, ddz = vrZ - pz;
-                                            return ddx*ddx + ddz*ddz;
-                                        };
-                                        float d0 = dist2dSq(hp[0], hp[2]);
-                                        float d1 = dist2dSq(lp[0], lp[2]);
-                                        float d2 = dist2dSq(rhp[0], rhp[2]);
-                                        float dMinSq = d0 < d1 ? d0 : d1;
-                                        if (d2 < dMinSq) dMinSq = d2;
-                                        if (dMinSq < minDistSq) {
-                                            minDistSq = dMinSq;
-                                            rp.nearestObsX = vrX;
-                                            rp.nearestObsZ = vrZ;
-                                        }
-                                    }
-                                }
+                            float fp[4];
+                            bool floorFresh;
+                            {
+                                std::lock_guard<std::mutex> rlk(g_radarStateMutex);
+                                floorFresh = vrfusion::FloorSampleAgeMs(g_lastRadarFloorSampleMs, GetTickCount64())
+                                    <= vrfusion::kMaxFloorAgeMs;
+                                memcpy(fp, g_radarFloorPlane, sizeof(fp));
                             }
-                        }
+                            // Keep depth/camera I/O alive without publishing a usable pose without a current plane.
+                            if (!floorFresh) rp.kinectTracking = 0;
+                            if (!rp.kinectTracking) radarSkeleton.ClearHands();
+                            const auto& hp = radarSkeleton.head;
+                            const auto& lp = radarSkeleton.left;
+                            const auto& rhp = radarSkeleton.right;
+                            rp.headX = hp[0]; rp.headY = hp[1]; rp.headZ = hp[2];
+                            rp.lhandX = lp[0]; rp.lhandY = lp[1]; rp.lhandZ = lp[2];
+                            rp.rhandX = rhp[0]; rp.rhandY = rhp[1]; rp.rhandZ = rhp[2];
+                            rp.floorY = hp[1];
 
-                        rp.minObstacleDist = (minDistSq < 9000.0f) ? std::sqrt(minDistSq) : 99.0f;
+                            float bcNorm = floorFresh ? std::sqrt(fp[1]*fp[1] + fp[2]*fp[2]) : 1.0f;
+                            if (bcNorm < 1e-4f) bcNorm = 1.0f;
+                            float mx = g_kinectMirror ? -1.0f : 1.0f;
+                            float centerZ = (g_kinectCenterZ > 0.1f) ? g_kinectCenterZ : 2.0f;
 
-                        {
-                            std::lock_guard<std::mutex> lk(g_obstacleSampleMutex);
-                            g_nearestObstacleDist = rp.minObstacleDist;
-                            g_lastObstacleSampleMs = (rp.kinectTracking && hasGridData
-                                && std::isfinite(rp.headY) && rp.headY > 0.1f) ? GetTickCount64() : 0;
-                        }
-                        if (radarSock != INVALID_SOCKET) {
-                            sendto(radarSock, (const char*)&rp, sizeof(rp), 0, (sockaddr*)&radarDest, sizeof(radarDest));
-                        }
-                        lastRadarSend = nowRadar;
+                            float minDistSq = 99.0f * 99.0f;
+                            bool hasGridData = false;
+                            vrfusion::DepthCoverage coverage;
 
-                        // Also feed camera preview if Depth/IR mode is active
-                        int cMode = g_kinectCamMode.load();
-                        bool cPipe = g_kinectCamPipeActive.load();
-                        if ((cMode == 2 || cMode == 3) && (cMode != 0 || cPipe)) {
-                            std::lock_guard<std::mutex> camLk(g_kinectCamMutex);
-                            uint8_t* pDst = g_kinectCamFrame.data();
-                            for (int dy = 0; dy < 240; dy++) {
-                                for (int dx = 0; dx < 320; dx++) {
+                            // Depth coverage is diagnostic even without a floor or skeleton;
+                            // classify floor and obstacles only with a recent measured plane.
+                            for (int dy = 0; dy < 240; dy += 2) {
+                                for (int dx = 0; dx < 320; dx += 2) {
                                     USHORT raw = vrfusion::KinectDepthPixel(lockedRect.pBits, lockedRect.Pitch, dx, dy);
                                     int player = raw & 7;
                                     int depthMm = raw >> 3;
-                                    uint8_t r = 0, g = 0, b = 0;
-                                    if (cMode == 3) {
-                                        if (depthMm > 500 && depthMm < 4500) {
-                                            float norm = 1.0f - ((float)(depthMm - 500) / 4000.0f);
-                                            r = g = b = (uint8_t)(norm * 255.0f);
+                                    coverage.Add(dx, depthMm);
+                                    if (!floorFresh || player > 0 || !vrfusion::DepthInRadarRange(depthMm)) continue;
+
+                                    float z = depthMm * 0.001f;
+                                    float x = (dx - 160.0f) * z / 285.63f;
+                                    float y = (120.0f - dy) * z / 285.63f;
+
+                                    // Classify depth above the physical floor, not the avatar height offset.
+                                    float h = vrfusion::PhysicalFloorHeight(fp, x, y, z);
+                                    float zHoriz = (-fp[2] * y + fp[1] * z) / bcNorm;
+                                    float vrX = x * mx;
+                                    float vrZ = zHoriz - centerZ;
+
+                                    // Map to 64x64 square grid: vrX in [-2.0, 2.0], vrZ in [-2.0, 2.0] (4m x 4m)
+                                    int gx = vrfusion::RadarGridAxis(vrX);
+                                    int gz = vrfusion::RadarGridAxis(vrZ);
+                                    if (gx >= 0 && gz >= 0) {
+                                        int idx = gz * 64 + gx;
+                                        if (h >= -0.15f && h < 0.09f) {
+                                            hasGridData = true;
+                                            if (rp.grid[idx] == 0) rp.grid[idx] = 1; // Floor
+                                        } else if (h >= 0.09f && h <= 2.15f) {
+                                            hasGridData = true;
+                                            int hVal = (int)(h * 110.0f);
+                                            if (hVal > 175) hVal = 175;
+                                            uint8_t val = (uint8_t)(80 + hVal);
+                                            if (val > rp.grid[idx]) rp.grid[idx] = val;
+
+                                            // Squared distance to user (head or either hand in XZ) - avoid sqrt per pixel
+                                            if (!rp.kinectTracking) continue;
+                                            const float dMinSq = radarSkeleton.DistanceSquared(vrX, vrZ);
+                                            if (dMinSq < minDistSq) {
+                                                minDistSq = dMinSq;
+                                                rp.nearestObsX = vrX;
+                                                rp.nearestObsZ = vrZ;
+                                            }
                                         }
-                                    } else {
-                                        if (player > 0) { r = 0; g = 255; b = 120; }
-                                        else if (depthMm > 500 && depthMm < 4500) {
-                                            float norm = (float)(depthMm - 500) / 4000.0f;
-                                            if (norm < 0.25f) { r = 0; g = (uint8_t)(norm * 4.0f * 255.0f); b = 255; }
-                                            else if (norm < 0.5f) { r = 0; g = 255; b = (uint8_t)((1.0f - (norm - 0.25f) * 4.0f) * 255.0f); }
-                                            else if (norm < 0.75f) { r = (uint8_t)((norm - 0.5f) * 4.0f * 255.0f); g = 255; b = 0; }
-                                            else { r = 255; g = (uint8_t)((1.0f - (norm - 0.75f) * 4.0f) * 255.0f); b = 0; }
-                                        }
-                                    }
-                                    int outY0 = dy * 2, outX0 = dx * 2;
-                                    for (int oy = 0; oy < 2; oy++) {
-                                        uint8_t* row = pDst + ((outY0 + oy) * 640 + outX0) * 4;
-                                        row[0] = r; row[1] = g; row[2] = b; row[3] = 255;
-                                        row[4] = r; row[5] = g; row[6] = b; row[7] = 255;
                                     }
                                 }
                             }
-                            g_kinectCamCounter++;
-                            g_kinectCamCv.notify_all();
+
+                            rp.minObstacleDist = (minDistSq < 9000.0f) ? std::sqrt(minDistSq) : 99.0f;
+
+                            {
+                                std::lock_guard<std::mutex> lk(g_obstacleSampleMutex);
+                                g_nearestObstacleDist = rp.minObstacleDist;
+                                g_lastDepthCoverageMs = GetTickCount64();
+                                for (int i = 0; i < 3; ++i) g_depthCoverage[i] = coverage.Percent(i);
+                                g_lastObstacleSampleMs = (rp.kinectTracking && hasGridData
+                                    && std::isfinite(rp.headY) && rp.headY > 0.1f) ? GetTickCount64() : 0;
+                            }
+                            if (radarSock != INVALID_SOCKET) {
+                                sendto(radarSock, (const char*)&rp, sizeof(rp), 0, (sockaddr*)&radarDest, sizeof(radarDest));
+                            }
+                            lastRadarSend = nowRadar;
                         }
+                        if (depthPreview && vrfusion::ConvertKinectDepth(lockedRect.pBits,
+                            lockedRect.Pitch, lockedRect.size, activeMode == 3,
+                            cameraScratch.data(), cameraScratch.size())) publishCamera(camSelection, nowRadar);
                     }
                     if (depthLocked) pTex->UnlockRect(0);
                 }
@@ -2537,125 +2830,26 @@ static void KinectThread() {
             }
         }
 
-        // ── Kinect Camera Stream Capture ──
-        int camMode = g_kinectCamMode.load();
-        bool camPipeActive = g_kinectCamPipeActive.load();
-        if (camMode != 0 || camPipeActive) {
-            int activeMode = (camMode != 0) ? camMode : 1; // Default to RGB Color for PC preview if phone is OFF
-            if (activeMode == 1 || activeMode == 4) { // RGB Color or PIP
-                if (hColorStream != INVALID_HANDLE_VALUE && WaitForSingleObject(hColorEvent, 0) == WAIT_OBJECT_0) {
-                    NUI_IMAGE_FRAME imgFrame{};
-                    if (SafeGetImageFrame(sensor, hColorStream, &imgFrame)) {
-                        INuiFrameTexture* pTex = imgFrame.pFrameTexture;
-                        if (pTex) {
-                            NUI_LOCKED_RECT lockedRect{};
-                            if (SUCCEEDED(pTex->LockRect(0, &lockedRect, nullptr, 0)) && lockedRect.pBits) {
-                                std::lock_guard<std::mutex> camLk(g_kinectCamMutex);
-                                const uint8_t* pSrc = (const uint8_t*)lockedRect.pBits;
-                                uint8_t* pDst = g_kinectCamFrame.data();
-                                for (int i = 0; i < 640 * 480; i++) {
-                                    pDst[i * 4 + 0] = pSrc[i * 4 + 2]; // R
-                                    pDst[i * 4 + 1] = pSrc[i * 4 + 1]; // G
-                                    pDst[i * 4 + 2] = pSrc[i * 4 + 0]; // B
-                                    pDst[i * 4 + 3] = 255;             // A
-                                }
-                                g_kinectCamCounter++;
-                                pTex->UnlockRect(0);
-                            }
-                        }
-                        SafeReleaseImageFrame(sensor, hColorStream, &imgFrame);
-                        g_kinectCamCv.notify_all();
+        if ((activeMode == 1 || activeMode == 4) && hColorStream != INVALID_HANDLE_VALUE &&
+            WaitForSingleObject(hColorEvent, 0) == WAIT_OBJECT_0) {
+            const auto acquired = std::chrono::steady_clock::now();
+            NUI_IMAGE_FRAME imgFrame{};
+            if (SafeGetImageFrame(sensor, hColorStream, &imgFrame)) {
+                if (auto* tex = imgFrame.pFrameTexture) {
+                    NUI_LOCKED_RECT rect{};
+                    if (SUCCEEDED(tex->LockRect(0, &rect, nullptr, 0))) {
+                        const bool converted = vrfusion::ConvertKinectColor(rect.pBits,
+                            rect.Pitch, rect.size, cameraScratch.data(), cameraScratch.size());
+                        tex->UnlockRect(0);
+                        if (converted) publishCamera(camSelection, acquired);
                     }
                 }
-            } else if (activeMode == 2) { // 3D Depth Map (Colorized)
-                if (hDepthStream != INVALID_HANDLE_VALUE && WaitForSingleObject(hDepthEvent, 0) == WAIT_OBJECT_0) {
-                    NUI_IMAGE_FRAME imgFrame{};
-                    if (SafeGetImageFrame(sensor, hDepthStream, &imgFrame)) {
-                        INuiFrameTexture* pTex = imgFrame.pFrameTexture;
-                        if (pTex) {
-                            NUI_LOCKED_RECT lockedRect{};
-                            if (SUCCEEDED(pTex->LockRect(0, &lockedRect, nullptr, 0)) && lockedRect.pBits) {
-                                std::lock_guard<std::mutex> camLk(g_kinectCamMutex);
-                                const USHORT* pDepth = (const USHORT*)lockedRect.pBits;
-                                uint8_t* pDst = g_kinectCamFrame.data();
-                                for (int dy = 0; dy < 240; dy++) {
-                                    for (int dx = 0; dx < 320; dx++) {
-                                        USHORT raw = pDepth[dy * 320 + dx];
-                                        int player = raw & 7;
-                                        int depthMm = raw >> 3;
-                                        uint8_t r = 0, g = 0, b = 0;
-                                        if (player > 0) {
-                                            r = 0; g = 255; b = 120; // Neon green/cyan for human player
-                                        } else if (depthMm > 500 && depthMm < 4500) {
-                                            float norm = (float)(depthMm - 500) / 4000.0f;
-                                            if (norm < 0.25f) {
-                                                r = 0; g = (uint8_t)(norm * 4.0f * 255.0f); b = 255;
-                                            } else if (norm < 0.5f) {
-                                                r = 0; g = 255; b = (uint8_t)((1.0f - (norm - 0.25f) * 4.0f) * 255.0f);
-                                            } else if (norm < 0.75f) {
-                                                r = (uint8_t)((norm - 0.5f) * 4.0f * 255.0f); g = 255; b = 0;
-                                            } else {
-                                                r = 255; g = (uint8_t)((1.0f - (norm - 0.75f) * 4.0f) * 255.0f); b = 0;
-                                            }
-                                        }
-                                        int outY0 = dy * 2;
-                                        int outX0 = dx * 2;
-                                        for (int oy = 0; oy < 2; oy++) {
-                                            uint8_t* row = pDst + ((outY0 + oy) * 640 + outX0) * 4;
-                                            row[0] = r; row[1] = g; row[2] = b; row[3] = 255;
-                                            row[4] = r; row[5] = g; row[6] = b; row[7] = 255;
-                                        }
-                                    }
-                                }
-                                g_kinectCamCounter++;
-                                pTex->UnlockRect(0);
-                            }
-                        }
-                        SafeReleaseImageFrame(sensor, hDepthStream, &imgFrame);
-                        g_kinectCamCv.notify_all();
-                    }
-                }
-            } else if (activeMode == 3) { // IR Night-vision
-                if (hDepthStream != INVALID_HANDLE_VALUE && WaitForSingleObject(hDepthEvent, 0) == WAIT_OBJECT_0) {
-                    NUI_IMAGE_FRAME imgFrame{};
-                    if (SafeGetImageFrame(sensor, hDepthStream, &imgFrame)) {
-                        INuiFrameTexture* pTex = imgFrame.pFrameTexture;
-                        if (pTex) {
-                            NUI_LOCKED_RECT lockedRect{};
-                            if (SUCCEEDED(pTex->LockRect(0, &lockedRect, nullptr, 0)) && lockedRect.pBits) {
-                                std::lock_guard<std::mutex> camLk(g_kinectCamMutex);
-                                const USHORT* pDepth = (const USHORT*)lockedRect.pBits;
-                                uint8_t* pDst = g_kinectCamFrame.data();
-                                for (int dy = 0; dy < 240; dy++) {
-                                    for (int dx = 0; dx < 320; dx++) {
-                                        USHORT raw = pDepth[dy * 320 + dx];
-                                        int depthMm = raw >> 3;
-                                        uint8_t gray = 0;
-                                        if (depthMm > 500 && depthMm < 4500) {
-                                            float norm = 1.0f - ((float)(depthMm - 500) / 4000.0f);
-                                            gray = (uint8_t)(norm * 255.0f);
-                                        }
-                                        int outY0 = dy * 2;
-                                        int outX0 = dx * 2;
-                                        for (int oy = 0; oy < 2; oy++) {
-                                            uint8_t* row = pDst + ((outY0 + oy) * 640 + outX0) * 4;
-                                            row[0] = gray; row[1] = gray; row[2] = gray; row[3] = 255;
-                                            row[4] = gray; row[5] = gray; row[6] = gray; row[7] = 255;
-                                        }
-                                    }
-                                }
-                                g_kinectCamCounter++;
-                                pTex->UnlockRect(0);
-                            }
-                        }
-                        SafeReleaseImageFrame(sensor, hDepthStream, &imgFrame);
-                        g_kinectCamCv.notify_all();
-                    }
-                }
+                SafeReleaseImageFrame(sensor, hColorStream, &imgFrame);
             }
         }
     }
 
+    invalidateBody();
     {
         std::lock_guard<std::mutex> lk(g_kinectSensorMutex);
         g_kinectSensor = nullptr;
@@ -2793,11 +2987,10 @@ static void DriverCommandThread() {
                     int mode = std::stoi(cmd.substr(13));
                     if (mode < 0) mode = 0;
                     if (mode > 4) mode = 4;
-                    g_kinectCamMode = mode;
+                    SetKinectCameraMode(mode);
                 } catch (...) {}
             } else if (cmd.find("TOGGLE_CAM_MODE") != std::string::npos) {
-                int next = (g_kinectCamMode.load() + 1) % 5;
-                g_kinectCamMode = next;
+                SetKinectCameraMode(-1);
             } else if (cmd.rfind("SET_NECK_OFFSET ", 0) == 0) {
                 try {
                     float v = std::stof(cmd.substr(16));
@@ -2923,36 +3116,59 @@ static void DriverCommandThread() {
                 int imuAgeMs = (lastImuMs > 0) ? (int)(nowMs - lastImuMs) : 99999;
 
                 int floorAgeMs;
-                float floorDistM;
+                float floorDistM, floorSideDeg;
                 {
                     std::lock_guard<std::mutex> rlk(g_radarStateMutex);
                     floorAgeMs = vrfusion::FloorSampleAgeMs(g_lastRadarFloorSampleMs, GetTickCount64());
                     floorDistM = g_lastRadarFloorSampleMs ? vrfusion::CameraToFloorMeters(g_radarFloorPlane) : 0.0f;
+                    floorSideDeg = vrfusion::FloorSideTiltDegrees(g_radarFloorPlane);
                 }
                 float obstacleDist;
                 int obstacleAgeMs;
+                int depthCoverageAgeMs, depthCoverage[3];
                 {
                     std::lock_guard<std::mutex> lk(g_obstacleSampleMutex);
                     obstacleDist = g_nearestObstacleDist;
                     obstacleAgeMs = (floorAgeMs <= vrfusion::kMaxFloorAgeMs)
                         ? vrfusion::FloorSampleAgeMs(g_lastObstacleSampleMs, GetTickCount64())
                         : vrfusion::kUnknownFloorAgeMs;
+                    depthCoverageAgeMs = vrfusion::FloorSampleAgeMs(g_lastDepthCoverageMs, GetTickCount64());
+                    memcpy(depthCoverage, g_depthCoverage, sizeof(depthCoverage));
                 }
 
+                // Feet then knees, left then right. Each value is the current driver
+                // quality at this poll, not proof the game has consumed the pose.
+                const uint64_t legNow = GetTickCount64();
+                const char legStatus[] = {
+                    g_trackerLeftFoot ? g_trackerLeftFoot->LegStatusAt(legNow) : '-',
+                    g_trackerRightFoot ? g_trackerRightFoot->LegStatusAt(legNow) : '-',
+                    g_trackerLeftKnee ? g_trackerLeftKnee->LegStatusAt(legNow) : '-',
+                    g_trackerRightKnee ? g_trackerRightKnee->LegStatusAt(legNow) : '-',
+                    '\0'
+                };
+                const int64_t pipeEnded = g_phonePipeWriteEndedUs.load();
+                const int64_t pipeStarted = g_phonePipeWriteStartedUs.load();
+                const int64_t pipeNow = PhonePipeNowUs();
                 char statBuf[1024];
                 snprintf(statBuf, sizeof(statBuf),
-                         "STAT:YAW=%.1f;PITCH=%.1f;ROLL=%.1f;IPD=%.1f;SHIFT=%d;KINECT=%d;KMIRROR=%d;TILT=%ld;SEATED=%d;HEIGHT=%.2f;AUTOTILT=%d;CAM=%d;KX=%.2f;KY=%.2f;KZ=%.2f;KPITCH=%.1f;KROLL=%.1f;MLOCK=%d;PHONE_IP=%s;IMU_ALIVE=%d;IMU_AGE=%d;OBS=%.2f;OBS_AGE=%d;NECK=%.2f;CMODE=%d;BACK=%d;YAWFIX=%.1f;FLOOR_AGE=%d;FLOOR_DIST=%.3f",
+                         "STAT:YAW=%.1f;PITCH=%.1f;ROLL=%.1f;IPD=%.1f;SHIFT=%d;KINECT=%d;KMIRROR=%d;TILT=%ld;SEATED=%d;HEIGHT=%.2f;AUTOTILT=%d;CAM=%d;KX=%.2f;KY=%.2f;KZ=%.2f;KPITCH=%.1f;KROLL=%.1f;MLOCK=%d;PHONE_IP=%s;IMU_ALIVE=%d;IMU_AGE=%d;OBS=%.2f;OBS_AGE=%d;NECK=%.2f;CMODE=%d;BACK=%d;YAWFIX=%.1f;FLOOR_AGE=%d;FLOOR_DIST=%.3f;FBT_LEGS=%s;PIPE_WRITE_US=%lld;PIPE_BUSY_US=%lld;PIPE_AGE_MS=%lld;PIPE_CAPTURE_US=%lld;PIPE_SCENE_FPS_MILLI=%lld;FLOOR_SIDE_DEG=%.2f;DEPTH_COV=%d,%d,%d;DEPTH_AGE=%d",
                          g_telemYaw.load(), g_telemPitch.load(), g_telemRoll.load(),
                          g_userIpdMeters * 1000.0f, g_viewportIpdShift,
                          g_kinectTracking ? 1 : 0, g_kinectMirror ? 1 : 0,
                          g_kinectTiltAngle.load(), g_kinectSeated ? 1 : 0, g_kinectHeightOffset.load(),
                          g_kinectAutoTilt.load() ? 1 : 0,
-                         g_kinectCamMode.load(),
+                         vrfusion::CameraMode(g_kinectCamSelection.load()),
                          g_kinectAccX.load(), g_kinectAccY.load(), g_kinectAccZ.load(),
                          g_kinectPitch.load(), g_kinectRoll.load(),
                          g_kinectMotorLocked.load() ? 1 : 0,
                          currentPhoneIp.c_str(), imuAlive, imuAgeMs, obstacleDist, obstacleAgeMs, g_neckOffsetMeters.load(), g_ctrlOrientMode.load(),
-                         g_isFacingBack.load() ? 1 : 0, g_hmdYawCorrectionRad.load() * 57.29578f, floorAgeMs, floorDistM);
+                         g_isFacingBack.load() ? 1 : 0, g_hmdYawCorrectionRad.load() * 57.29578f, floorAgeMs, floorDistM, legStatus,
+                         static_cast<long long>(pipeEnded ? g_phonePipeWriteDurationUs.load() : -1),
+                         static_cast<long long>(pipeStarted ? pipeNow - pipeStarted : -1),
+                         static_cast<long long>(pipeEnded ? (pipeNow - pipeEnded) / 1000 : -1),
+                         static_cast<long long>(pipeEnded ? g_phonePipeCaptureAgeUs.load() : -1),
+                         static_cast<long long>(pipeEnded ? g_phonePipeSceneFpsMilli.load() : -1),
+                         floorSideDeg, depthCoverage[0], depthCoverage[1], depthCoverage[2], depthCoverageAgeMs);
                 reply = statBuf;
             }
             sendto(sock, reply.c_str(), (int)reply.size(), 0, (sockaddr*)&clientAddr, clientLen);
@@ -3051,6 +3267,7 @@ public:
         timeBeginPeriod(1);
 
         // 1. Register HMD
+        g_lastImuPacketTime.store(0);
         g_hmd = new CVRFusionHMD();
         VRServerDriverHost()->TrackedDeviceAdded("vrfusion_hmd", TrackedDeviceClass_HMD, g_hmd);
 
@@ -3063,10 +3280,10 @@ public:
         // 3. Register Full Body Trackers (Waist, Chest, Feet, Knees, Elbows)
         g_trackerWaist      = new CVRFusionTracker("vrfusion_tracker_waist", "TrackerRole_Waist");
         g_trackerChest      = new CVRFusionTracker("vrfusion_tracker_chest", "TrackerRole_Chest");
-        g_trackerLeftFoot   = new CVRFusionTracker("vrfusion_tracker_left_foot", "TrackerRole_LeftFoot");
-        g_trackerRightFoot  = new CVRFusionTracker("vrfusion_tracker_right_foot", "TrackerRole_RightFoot");
-        g_trackerLeftKnee   = new CVRFusionTracker("vrfusion_tracker_left_knee", "TrackerRole_LeftKnee");
-        g_trackerRightKnee  = new CVRFusionTracker("vrfusion_tracker_right_knee", "TrackerRole_RightKnee");
+        g_trackerLeftFoot   = new CVRFusionTracker("vrfusion_tracker_left_foot", "TrackerRole_LeftFoot", &g_kinectSeated);
+        g_trackerRightFoot  = new CVRFusionTracker("vrfusion_tracker_right_foot", "TrackerRole_RightFoot", &g_kinectSeated);
+        g_trackerLeftKnee   = new CVRFusionTracker("vrfusion_tracker_left_knee", "TrackerRole_LeftKnee", &g_kinectSeated);
+        g_trackerRightKnee  = new CVRFusionTracker("vrfusion_tracker_right_knee", "TrackerRole_RightKnee", &g_kinectSeated);
         g_trackerLeftElbow  = new CVRFusionTracker("vrfusion_tracker_left_elbow", "TrackerRole_LeftElbow");
         g_trackerRightElbow = new CVRFusionTracker("vrfusion_tracker_right_elbow", "TrackerRole_RightElbow");
 
@@ -3108,6 +3325,9 @@ public:
         // Drain events & dispatch VR haptic vibration to XInput gamepad
         VREvent_t vrEvent;
         while (VRServerDriverHost()->PollNextEvent(&vrEvent, sizeof(vrEvent))) {
+            if (g_hmd && g_hmd->IsActivated() && PhoneFrameGate::IsHmdWakeEvent(vrEvent, g_hmd->GetDeviceId())) {
+                g_hmd->LeaveDeviceStandby();
+            }
             if (vrEvent.eventType == VREvent_Input_HapticVibration) {
                 auto& hv = vrEvent.data.hapticVibration;
                 uint64_t durMs = vrfusion::HapticDurationMs(hv.fDurationSeconds);
@@ -3165,10 +3385,10 @@ public:
 
     bool ShouldBlockStandbyMode() override { return false; }
     void EnterStandby() override {
-        if (g_hmd) g_hmd->EnterStandby();
+        if (g_hmd) g_hmd->SetRuntimeStandby(true);
     }
     void LeaveStandby() override {
-        if (g_hmd) g_hmd->LeaveStandby();
+        if (g_hmd) g_hmd->SetRuntimeStandby(false);
     }
 
 private:

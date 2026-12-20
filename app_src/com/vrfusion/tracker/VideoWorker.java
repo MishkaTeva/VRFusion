@@ -1,201 +1,236 @@
 package com.vrfusion.tracker;
 
 import android.media.MediaCodec;
+import android.media.MediaCodecInfo;
+import android.media.MediaFormat;
 import android.os.Build;
 import android.util.Log;
-import java.io.InputStream;
-import java.net.ServerSocket;
-import java.net.Socket;
-import java.net.SocketTimeoutException;
+import android.view.Display;
+import android.view.Surface;
+import java.io.IOException;
+import java.lang.ref.WeakReference;
+import java.net.InetSocketAddress;
 import java.nio.ByteBuffer;
+import java.nio.channels.ServerSocketChannel;
+import java.nio.channels.SocketChannel;
 
-public class VideoWorker implements Runnable {
+/** Transport and MediaCodec adapters for one immutable Surface generation. */
+final class VideoWorker extends VideoSession {
     private static final String TAG = "VideoWorker";
-    private final MainActivity activity;
+    private final WeakReference<MainActivity> activity;
+    private final Surface surface;
     private final int port;
-    private ServerSocket serverSocket;
-    private Thread outputThread;
-    private volatile boolean isRunning = true;
-    private volatile Socket currentClient;
-    private long totalRenderedFrames = 0;
+    volatile long lastPacketTime;
+    volatile long connectedPeer;
+    private long rendered;
 
-    public VideoWorker(MainActivity activity, int port) {
-        this.activity = activity;
+    VideoWorker(MainActivity activity, Surface surface, int port, String initialMime) {
+        super(initialMime);
+        this.activity = new WeakReference<>(activity);
+        this.surface = surface;
         this.port = port;
     }
 
-    public void close() {
-        isRunning = false;
-        try {
-            if (currentClient != null && !currentClient.isClosed()) {
-                currentClient.close();
+    @Override void receive() throws InterruptedException {
+        ByteBuffer bytes = ByteBuffer.wrap(chunk);
+        long sequence = 0;
+        while (!stopped()) {
+            // NIO accept and read are interruptible. The TCP reader owns and closes both
+            // channels even if Stop happened just before bind or just after accept.
+            try (ServerSocketChannel listener = ServerSocketChannel.open()) {
+                if (stopped()) return;
+                listener.socket().setReuseAddress(true);
+                listener.bind(new InetSocketAddress(port));
+                Log.i(TAG, "TCP Video Server listening on port " + port + " (USB/Wi-Fi)");
+                while (!stopped()) {
+                    boolean announced = false;
+                    try (SocketChannel client = listener.accept()) {
+                        if (stopped()) return;
+                        client.socket().setTcpNoDelay(true);
+                        client.socket().setReceiveBufferSize(2 * 1024 * 1024);
+                        connectedPeer = ++sequence;
+                        Log.i(TAG, "Video stream connected");
+                        if (!deliver(CONNECT)) return;
+                        announced = true;
+                        while (!stopped()) {
+                            bytes.clear();
+                            int count = client.read(bytes);
+                            if (stopped()) return;
+                            if (count < 0) break;
+                            if (count == 0) continue;
+                            lastPacketTime = System.currentTimeMillis();
+                            if (!deliver(count)) return;
+                        }
+                    } catch (IOException e) {
+                        if (stopped()) return;
+                        if (!listener.isOpen()) throw e;
+                        error("TCP client", e);
+                    } finally {
+                        connectedPeer = 0;
+                        lastPacketTime = 0;
+                        if (announced && !stopped()) deliver(EOF);
+                    }
+                }
+            } catch (IOException e) {
+                if (stopped()) return;
+                error("TCP listener (retry in 500ms)", e);
+                Thread.sleep(500);
             }
-        } catch (Exception ignored) {}
-        try {
-            if (serverSocket != null && !serverSocket.isClosed()) {
-                serverSocket.close();
-            }
-        } catch (Exception ignored) {}
+        }
     }
 
-    @Override
-    public void run() {
-        byte[] readBuf = new byte[65536];
-        AnnexBReader reader = new AnnexBReader(2 * 1024 * 1024, this::feedToCodec);
+    @Override Decoder openDecoder(String mime) throws Exception {
+        if (stopped() || !surface.isValid()) return null;
+        MediaFormat format = MediaFormat.createVideoFormat(mime, 1920, 1080);
+        format.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
+        format.setInteger(MediaFormat.KEY_FRAME_RATE, 120);
+        format.setInteger(MediaFormat.KEY_MAX_WIDTH, 2560);
+        format.setInteger(MediaFormat.KEY_MAX_HEIGHT, 1440);
+        format.setInteger(MediaFormat.KEY_OPERATING_RATE, 120);
+        format.setInteger(MediaFormat.KEY_PRIORITY, 0);
+        format.setInteger(MediaFormat.KEY_COLOR_RANGE, 1);
+        if (Build.VERSION.SDK_INT >= 30) format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1);
 
-        // Dedicated background thread to continuously pull and render decoded video frames
-        startOutputDrainThread();
+        MediaCodec candidate = MediaCodec.createDecoderByType(mime);
+        boolean transferred = false;
+        try {
+            if (stopped() || !surface.isValid()) return null;
+            candidate.configure(format, surface, null, 0);
+            if (stopped() || !surface.isValid()) return null;
+            candidate.start();
+            Decoder result = new AndroidDecoder(candidate, HEVC.equals(mime));
+            transferred = true;
+            String codecName = mime;
+            try { codecName = candidate.getName(); }
+            catch (RuntimeException ignored) { /* Decoder diagnostics must not stop playback. */ }
+            Log.i(TAG, "MediaCodec " + codecName + " (" + mime + ") started");
+            return result;
+        } finally {
+            // An ordinarily unsupported codec can be retried on the next SPS/VPS. Never
+            // advertise that another decoder is safe if releasing a partial candidate fails.
+            if (!transferred) release(candidate);
+        }
+    }
 
-        while (activity.isDecodingActive() && isRunning) {
+    private void release(MediaCodec codec) {
+        boolean released = false;
+        try {
+            codec.release();
+            released = true;
+        } finally {
+            if (!released) {
+                Log.e(TAG, "Decoder release did not complete; video remains disabled until process restart");
+                releaseUncertain();
+            }
+        }
+    }
+
+    @Override void switched(String mime) {
+        MainActivity target = activity.get();
+        if (target != null) target.videoCodecChanged(this, mime);
+    }
+    @Override void error(String where, Exception failure) { Log.w(TAG, where, failure); }
+
+    private final class AndroidDecoder implements Decoder, DecodedOutputDrain.CodecOutput {
+        private final MediaCodec codec;
+        private final boolean hevc;
+        private final MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
+        private final DecodedOutputDrain outputDrain = new DecodedOutputDrain();
+        private static final long REPORT_INTERVAL_NS = 2_000_000_000L;
+        private long sampleFrom;
+        private int queuedPictures, inputTimeouts, inputTooLarge, ready, coalesced, submitted;
+
+        AndroidDecoder(MediaCodec codec, boolean hevc) { this.codec = codec; this.hevc = hevc; }
+
+        @Override public void feed(byte[] nal, int offset, int length, int header) {
+            int first = nal[header] & 0xFF;
+            int type = hevc ? (first >> 1) & 0x3F : first & 0x1F;
+            boolean picture = hevc ? type <= 31 : type >= 1 && type <= 5;
+            if (picture && sampleFrom == 0) sampleFrom = System.nanoTime();
+            int index = codec.dequeueInputBuffer(10000);
+            if (index < 0 && !stopped()) {
+                drain();
+                if (!stopped()) index = codec.dequeueInputBuffer(10000);
+            }
+            if (stopped()) return;
+            if (index < 0) {
+                if (picture) inputTimeouts++;
+                return;
+            }
+            ByteBuffer input = codec.getInputBuffer(index);
+            if (input != null) input.clear();
+            if (input == null || input.remaining() < length) {
+                if (!stopped()) {
+                    codec.queueInputBuffer(index, 0, 0, 0L, 0);
+                    if (picture) inputTooLarge++;
+                }
+                return;
+            }
+            input.put(nal, offset, length);
+            boolean config = hevc ? type >= 32 && type <= 34 : type == 7 || type == 8;
+            boolean key = hevc ? type >= 19 && type <= 21 : type == 5;
+            int flags = config ? MediaCodec.BUFFER_FLAG_CODEC_CONFIG : key ? MediaCodec.BUFFER_FLAG_KEY_FRAME : 0;
+            if (!stopped()) {
+                codec.queueInputBuffer(index, 0, length, System.nanoTime() / 1000L, flags);
+                if (picture) queuedPictures++;
+            }
+        }
+
+        @Override public void drain() {
+            boolean display = outputDrain.drain(this);
+            ready += outputDrain.readyFrames();
+            coalesced += outputDrain.coalescedFrames();
+            if (display) {
+                submitted++;
+                if (++rendered == 1 || rendered % 120 == 0) {
+                    Log.i(TAG, "Submitted frame #" + rendered + " to SurfaceView");
+                }
+            }
+            if (sampleFrom != 0 && !stopped()) reportVideoSample();
+        }
+
+        private void reportVideoSample() {
+            long now = System.nanoTime();
+            long elapsed = now - sampleFrom;
+            if (elapsed < REPORT_INTERVAL_NS) return;
+            // Do not repeatedly log while connected but idle.
+            if (queuedPictures + inputTimeouts + inputTooLarge + ready == 0) {
+                sampleFrom = 0;
+                return;
+            }
+            float refresh = Float.NaN;
             try {
-                if (serverSocket == null || serverSocket.isClosed()) {
-                    serverSocket = new ServerSocket();
-                    serverSocket.setReuseAddress(true);
-                    serverSocket.bind(new java.net.InetSocketAddress(port));
-                    serverSocket.setSoTimeout(1000);
-                    Log.i(TAG, "TCP Video Server listening on port " + port + " (ready for USB/Wi-Fi stream)");
-                }
-
-                Socket client = null;
-                try {
-                    client = serverSocket.accept();
-                    currentClient = client;
-                    client.setTcpNoDelay(true);
-                    client.setReceiveBufferSize(2 * 1024 * 1024);
-                    InputStream in = client.getInputStream();
-                    Log.i(TAG, "Video Stream Connected from " + client.getRemoteSocketAddress());
-                    reader.reset();
-
-                    while (activity.isDecodingActive() && isRunning) {
-                        int read = in.read(readBuf);
-                        if (!activity.isDecodingActive() || !isRunning) break;
-                        if (read < 0) {
-                            reader.finish();
-                            break;
-                        }
-                        if (read == 0) continue;
-
-                        activity.markVideoPacketReceived();
-                        reader.append(readBuf, read);
-                    }
-                } catch (SocketTimeoutException ignored) {
-                } catch (Exception e) {
-                    if (activity.isDecodingActive() && isRunning) {
-                        Log.e(TAG, "Client connection error: " + e.getMessage());
-                    }
-                } finally {
-                    if (client != null) {
-                        try { client.close(); } catch (Exception ignored) {}
-                    }
-                    currentClient = null;
-                }
-            } catch (Exception e) {
-                if (activity.isDecodingActive() && isRunning) {
-                    Log.w(TAG, "Server socket error on port " + port + ": " + e.getMessage() + ", retrying in 500ms...");
-                }
-                if (serverSocket != null) {
-                    try { serverSocket.close(); } catch (Exception ignored) {}
-                    serverSocket = null;
-                }
-                try { Thread.sleep(500); } catch (Exception ignored) {}
-            }
-        }
-        close();
-    }
-
-    private void startOutputDrainThread() {
-        outputThread = new Thread(() -> {
-            MediaCodec.BufferInfo bufferInfo = new MediaCodec.BufferInfo();
-            while (activity.isDecodingActive() && isRunning) {
-                MainActivity.ActiveDecoder decoder = activity.getActiveDecoder();
-                if (decoder == null) {
-                    try { Thread.sleep(10); } catch (Exception ignored) {}
-                    continue;
-                }
-
-                MediaCodec codec = decoder.codec;
-                try {
-                    int outIndex = codec.dequeueOutputBuffer(bufferInfo, 10000); // 10ms wait
-                    if (outIndex >= 0) {
-                        // Render directly to surface!
-                        codec.releaseOutputBuffer(outIndex, true);
-                        totalRenderedFrames++;
-                        if (totalRenderedFrames == 1 || totalRenderedFrames % 120 == 0) {
-                            Log.i(TAG, "RENDERED frame #" + totalRenderedFrames + " directly to SurfaceView!");
-                        }
-                    } else if (outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                        Log.i(TAG, "MediaCodec Decoder Output Format: " + codec.getOutputFormat());
-                    }
-                } catch (IllegalStateException ignored) {
-                    try { Thread.sleep(20); } catch (Exception e2) {}
-                } catch (Exception e) {
-                    if (isRunning) {
-                        Log.e(TAG, "Output drain error: " + e.getMessage());
-                    }
-                }
-            }
-        });
-        outputThread.setName("VRFusion-OutputDrainer");
-        outputThread.setPriority(Thread.MAX_PRIORITY);
-        outputThread.start();
-    }
-
-    private void feedToCodec(byte[] data, int offset, int length) {
-        if (!isRunning || !activity.isDecodingActive()) return;
-        int headerOffset = AnnexBReader.headerOffset(data, offset, length);
-        if (headerOffset < 0) return;
-        int nalByte = data[headerOffset] & 0xFF;
-        switch (AnnexBReader.codecMarker(data, headerOffset, offset + length)) {
-            case HEVC:
-                activity.ensureVideoCodecSync(android.media.MediaFormat.MIMETYPE_VIDEO_HEVC);
-                break;
-            case AVC:
-                activity.ensureVideoCodecSync(android.media.MediaFormat.MIMETYPE_VIDEO_AVC);
-                break;
-            default:
-                break;
+                MainActivity target = activity.get();
+                Display display = target == null ? null : target.getWindowManager().getDefaultDisplay();
+                Display.Mode mode = display == null ? null : display.getMode();
+                if (mode != null) refresh = mode.getRefreshRate();
+            } catch (RuntimeException ignored) { /* The display might be gone. */ }
+            Log.i(TAG, "Video sample ms=" + elapsed / 1_000_000L
+                    + " pictureNalsQueued=" + queuedPictures + " inputTimeout=" + inputTimeouts
+                    + " inputTooLarge=" + inputTooLarge + " decodedReady=" + ready
+                    + " coalesced=" + coalesced + " submitted=" + submitted + " displayHz=" + refresh);
+            sampleFrom = now;
+            queuedPictures = inputTimeouts = inputTooLarge = ready = coalesced = submitted = 0;
         }
 
-        MainActivity.ActiveDecoder decoder = activity.getActiveDecoder();
-        if (decoder == null) return;
-        MediaCodec codec = decoder.codec;
+        @Override public int pollOutput() { return codec.dequeueOutputBuffer(info, 0L); }
+        @Override public long presentationTimeUs() { return info.presentationTimeUs; }
+        @Override public boolean displayable() {
+            return (info.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0;
+        }
+        @Override public void formatChanged() {
+            Log.i(TAG, "MediaCodec Decoder Output Format: " + codec.getOutputFormat());
+        }
+        @Override public boolean stopped() { return VideoWorker.this.stopped(); }
+        @Override public boolean canRender() { return surface.isValid(); }
+        @Override public void releaseOutput(int id, boolean render) {
+            codec.releaseOutputBuffer(id, render);
+        }
 
-        try {
-            int inIndex = codec.dequeueInputBuffer(10000);
-            if (inIndex >= 0) {
-                ByteBuffer inputBuffer = (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP)
-                        ? codec.getInputBuffer(inIndex)
-                        : codec.getInputBuffers()[inIndex];
-                if (inputBuffer != null) {
-                    inputBuffer.clear();
-                    inputBuffer.put(data, offset, length);
-
-                    int flags = 0;
-                    if (nalByte >= 0) {
-                        boolean isHevc = android.media.MediaFormat.MIMETYPE_VIDEO_HEVC.equals(decoder.mime);
-                        if (isHevc) {
-                            int ht = (nalByte >> 1) & 0x3F;
-                            if (ht == 32 || ht == 33 || ht == 34) {
-                                flags = MediaCodec.BUFFER_FLAG_CODEC_CONFIG;
-                            } else if (ht >= 19 && ht <= 21) {
-                                flags = MediaCodec.BUFFER_FLAG_KEY_FRAME;
-                            }
-                        } else {
-                            int at = nalByte & 0x1F;
-                            if (at == 7 || at == 8) {
-                                flags = MediaCodec.BUFFER_FLAG_CODEC_CONFIG;
-                            } else if (at == 5) {
-                                flags = MediaCodec.BUFFER_FLAG_KEY_FRAME;
-                            }
-                        }
-                    }
-
-                    codec.queueInputBuffer(inIndex, 0, length, System.nanoTime() / 1000L, flags);
-                }
-            }
-        } catch (IllegalStateException ignored) {
-        } catch (Exception e) {
-            Log.e(TAG, "Codec feed error: " + e.getMessage());
+        @Override public void close() {
+            try { codec.stop(); }
+            catch (RuntimeException e) { error("codec stop", e); }
+            finally { release(codec); }
         }
     }
 }

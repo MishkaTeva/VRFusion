@@ -4,7 +4,12 @@ param(
     [switch]$OpenUi,
     [string]$PhoneAddress = $env:VRFUSION_PHONE_IP,
     [string]$PcAddress = $env:VRFUSION_PC_IP,
-    [string]$AdbSerial = $env:VRFUSION_ADB_SERIAL
+    [string]$AdbSerial = $env:VRFUSION_ADB_SERIAL,
+    [ValidateSet('h264', 'hevc')][string]$Codec,
+    [ValidateSet('60', '90', '120')][int]$OutputFps,
+    [ValidateScript({ $_ -eq 0 -or ($_ -ge 5 -and $_ -le 150) })][int]$BitrateMbps,
+    [ValidateRange(1, 240)][int]$SourceFps,
+    [switch]$ExperimentalFrameMarker
 )
 
 $ErrorActionPreference = 'Stop'
@@ -284,6 +289,7 @@ function Stop-OwnedProcess($Process) {
 $owned = $false
 $request = $null
 $ffmpegProcess = $null
+$markerSocket = $null
 $overlayProcess = $null
 $forwards = @()
 $serial = $null
@@ -315,6 +321,9 @@ try {
         $ffmpegCommand = Get-Command 'ffmpeg.exe' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
         if (!$ffmpegCommand) { throw 'FFmpeg with NVENC not found. Put ffmpeg.exe next to the launcher or on PATH.' }
         $ffmpeg = $ffmpegCommand.Source
+    }
+    if ($ExperimentalFrameMarker -and !('VrfusionFrameMarker' -as [type])) {
+        Add-Type -Path (Join-Path $root 'Video_Frame_Marker.cs')
     }
     if (Test-Cancelled) { exit 0 }
     if (Get-Process -Name 'VRFusion_Server' -ErrorAction SilentlyContinue) {
@@ -454,22 +463,38 @@ try {
             if ($cfg.fps -in @(60, 90, 120)) { $streamFps = [int]$cfg.fps }
         } catch { Write-Warning 'Cannot read stream configuration; using defaults for invalid values.' }
     }
+    # Raw video has no timestamps. Unless explicitly set, use the same nominal
+    # input rate as the saved (legacy) configuration, not the output override.
+    $inputFps = $streamFps
+    if ($PSBoundParameters.ContainsKey('Codec')) { $streamCodec = $Codec.ToLowerInvariant() }
+    if ($PSBoundParameters.ContainsKey('OutputFps')) { $streamFps = $OutputFps }
+    if ($PSBoundParameters.ContainsKey('BitrateMbps')) { $streamBitrate = $BitrateMbps }
+    if ($PSBoundParameters.ContainsKey('SourceFps')) { $inputFps = $SourceFps }
+    $fpsArgs = if ($inputFps -eq $streamFps) { @('-r', "$streamFps") } else { @('-vf', "fps=$streamFps") }
+    $fpsDescription = if ($inputFps -eq $streamFps) { "$streamFps FPS configured" } else { "$inputFps FPS source -> $streamFps FPS output" }
     $rateArgs = if ($streamBitrate -eq 0) {
         @('-rc', 'constqp', '-qp', '18')
     } else {
         $maxBitrate = [int]([math]::Round($streamBitrate * 1.5))
         @('-b:v', "$($streamBitrate)M", '-maxrate', "$($maxBitrate)M", '-bufsize', '2M')
     }
+    $progressPipe = 'pipe:1'
+    $outputArgs = @('-f', $streamCodec, $target)
+    if ($ExperimentalFrameMarker) {
+        $progressPipe = 'pipe:2'
+        $markerTarget = [uri]$target
+        $outputArgs = @('-map', '0:v:0', '-f', 'tee', "[f=framecrc:flush_packets=1]pipe:1|[f=${streamCodec}:flush_packets=1]pipe:1")
+    }
     $ffArgs = @(
-        '-hide_banner', '-nostdin', '-nostats', '-progress', 'pipe:1',
+        '-hide_banner', '-nostdin', '-nostats', '-progress', $progressPipe,
         '-f', 'rawvideo', '-pixel_format', 'rgba', '-video_size', '1920x1080',
-        '-framerate', "$streamFps", '-i', '\\.\pipe\vrfusion_stream',
+        '-framerate', "$inputFps", '-i', '\\.\pipe\vrfusion_stream',
         '-pix_fmt', 'yuv420p', '-sws_flags', 'fast_bilinear', '-c:v', "$($streamCodec)_nvenc",
-        '-preset', 'p1', '-tune', 'ull', '-zerolatency', '1', '-r', "$streamFps"
-    ) + $rateArgs + @('-g', '30', '-forced-idr', '1', '-bsf:v', 'dump_extra=freq=keyframe', '-f', $streamCodec, $target)
+        '-preset', 'p1', '-tune', 'ull', '-zerolatency', '1'
+    ) + $fpsArgs + $rateArgs + @('-g', '30', '-forced-idr', '1', '-bsf:v', 'dump_extra=freq=keyframe') + $outputArgs
 
     while (!(Test-Cancelled)) {
-        Write-Host "Starting NVENC stream to $target ($streamFps FPS configured)."
+        Write-Host "Starting NVENC stream to $target ($fpsDescription)."
         $psi = [Diagnostics.ProcessStartInfo]::new()
         $psi.FileName = $ffmpeg
         $psi.Arguments = $ffArgs -join ' '
@@ -480,10 +505,19 @@ try {
         $psi.CreateNoWindow = $true
 
         $ffmpegProcess = [Diagnostics.Process]::Start($psi)
-        $outLine = $ffmpegProcess.StandardOutput.ReadLineAsync()
+        $outLine = $null
+        $markerTask = $null
+        if ($ExperimentalFrameMarker) {
+            $markerSocket = [Net.Sockets.TcpClient]::new()
+            $markerTask = [VrfusionFrameMarker]::Start($ffmpegProcess.StandardOutput.BaseStream,
+                $markerSocket, $markerTarget.Host, $markerTarget.Port, ($streamCodec -eq 'hevc'))
+        } else {
+            $outLine = $ffmpegProcess.StandardOutput.ReadLineAsync()
+        }
         $errLine = $ffmpegProcess.StandardError.ReadLineAsync()
         $lastError = $null
-        while (!(Test-Cancelled) -and (!$ffmpegProcess.HasExited -or $outLine -or $errLine)) {
+        while (!(Test-Cancelled) -and (!$ffmpegProcess.HasExited -or $outLine -or $errLine -or ($markerTask -and !$markerTask.IsCompleted))) {
+            if ($markerTask -and $markerTask.IsFaulted) { break }
             # Drain both pipes without blocking on an encoder awaiting its input.
             if ($outLine -and $outLine.IsCompleted) {
                 $line = $outLine.GetAwaiter().GetResult()
@@ -493,7 +527,11 @@ try {
             if ($errLine -and $errLine.IsCompleted) {
                 $line = $errLine.GetAwaiter().GetResult()
                 $errLine = if ($null -ne $line) { $ffmpegProcess.StandardError.ReadLineAsync() }
-                if ($line) { $lastError = $line }
+                if ($ExperimentalFrameMarker -and $line -match '^fps=([\d.]+)\s*$') {
+                    [Console]::Write(([char]13 + "[VR] FPS: $($matches[1])    "))
+                } elseif ($line -and (!$ExperimentalFrameMarker -or $line -notmatch '^(frame|fps|stream_\d+_\d+_q|bitrate|total_size|out_time(_us|_ms)?|dup_frames|drop_frames|speed|progress)=')) {
+                    $lastError = $line
+                }
             }
             if ((!$outLine -or !$outLine.IsCompleted) -and (!$errLine -or !$errLine.IsCompleted)) {
                 Start-Sleep -Milliseconds 50
@@ -501,8 +539,14 @@ try {
         }
         if (Test-Cancelled) { break }
         [Console]::WriteLine()
-        if ($ffmpegProcess.ExitCode -ne 0) { Write-Warning "FFmpeg exited ($($ffmpegProcess.ExitCode)): $lastError" }
-        $ffmpegProcess.Dispose()
+        if ($markerSocket) { $markerSocket.Dispose(); $markerSocket = $null }
+        if ($markerTask -and $markerTask.IsFaulted) {
+            Write-Warning "Experimental frame marker: $($markerTask.Exception.GetBaseException().Message)"
+            Stop-OwnedProcess $ffmpegProcess
+        } else {
+            if ($ffmpegProcess.ExitCode -ne 0) { Write-Warning "FFmpeg exited ($($ffmpegProcess.ExitCode)): $lastError" }
+            $ffmpegProcess.Dispose()
+        }
         $ffmpegProcess = $null
         Wait-Session 1000
     }
@@ -511,6 +555,7 @@ try {
     $result = 1
 } finally {
     if ($owned) {
+        if ($markerSocket) { $markerSocket.Dispose() }
         try { Stop-OwnedProcess $ffmpegProcess } catch { Write-Warning $_; $result = 1 }
         # Leave SteamVR and its driver alone. SHUTDOWN_KINECT stops the driver
         # worker threads until SteamVR is restarted, not just the IR emitter.

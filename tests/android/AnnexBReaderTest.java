@@ -31,6 +31,21 @@ public final class AnnexBReaderTest {
         }
     }
 
+    private static void awaitDelimiter(byte[] picture, byte[] delimiter) {
+        List<byte[]> units = new ArrayList<>();
+        AnnexBReader live = new AnnexBReader(64,
+                (data, offset, length) -> units.add(Arrays.copyOfRange(data, offset, offset + length)));
+        for (int split = 0; split <= delimiter.length; split++) {
+            live.append(picture, picture.length);
+            expect(units); // TCP read boundaries cannot tell the parser that a NAL is complete.
+            live.append(delimiter, split);
+            byte[] rest = Arrays.copyOfRange(delimiter, split, delimiter.length);
+            live.append(rest, rest.length);
+            expect(units, picture); // No next picture or EOF needed.
+            live.reset();
+        }
+    }
+
     public static void main(String[] args) {
         List<byte[]> units = new ArrayList<>();
         AnnexBReader reader = new AnnexBReader(8,
@@ -70,6 +85,9 @@ public final class AnnexBReaderTest {
         expectCodec(AnnexBReader.CodecMarker.NONE, 0, 0, 1, 0x40);
         expectCodec(AnnexBReader.CodecMarker.NONE, 0, 0, 0, 1, 0x40, 0, 7);
         expectCodec(AnnexBReader.CodecMarker.NONE, 0, 0, 1, 0x65, 2);
+
+        awaitDelimiter(bytes(0, 0, 1, 0x65, 2), bytes(0, 0, 0, 1, 0x09, 0xf0));
+        awaitDelimiter(bytes(0, 0, 1, 0x26, 1, 2), bytes(0, 0, 0, 1, 0x46, 1, 0x50));
 
         System.out.println("AnnexBReader regression fixtures passed");
     }

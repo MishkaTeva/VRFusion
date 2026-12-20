@@ -31,6 +31,7 @@ BATTERY: %4$d%% | PACKETS: %5$d</string>
     <string name="camera_rgb_full">RGB COLOR (PASSTHROUGH)</string>
     <string name="camera_depth_full">3D DEPTH MAP</string>
     <string name="camera_ir_full">IR NIGHT VISION</string>
+    <string name="status_stopping">STOPPING…</string>
     <string name="status_stop">STOP</string>
     <string name="status_start">START</string>
     <string name="view_auto_recentered">VIEW AUTO-RECENTERED</string>
@@ -66,7 +67,6 @@ BATTERY: %4$d%% | PACKETS: %5$d</string>
     <string name="codec_hevc_long">HEVC (H.265)</string>
     <string name="codec_avc">H.264</string>
     <string name="codec_hevc">HEVC</string>
-    <string name="status_start_icon">▶ START</string>
     <string name="notification_channel">VRFusion Tracking Service</string>
     <string name="notification_channel_description">Background wireless motion tracking for VR</string>
     <string name="notification_title">VRFusion VR tracking</string>

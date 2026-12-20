@@ -7,15 +7,18 @@ import os
 from pathlib import Path
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+import zlib
 
 
 PWSH = os.environ.get("PWSH") or shutil.which("pwsh") or shutil.which("powershell")
 LAUNCHER = Path(__file__).resolve().parents[1] / "Start_VR_Session.ps1"
+MARKER = LAUNCHER.with_name("Video_Frame_Marker.cs")
 FAKE_ENCODER = r"""
 import os, pathlib, sys, time
 directory = pathlib.Path(__file__).parent
@@ -66,6 +69,52 @@ if ($Phone) { & $Path -PhoneAddress $Phone -PcAddress '192.0.2.99' }
 else { & $Path -PcAddress '192.0.2.99' }
 exit $LASTEXITCODE
 """
+
+
+@unittest.skipUnless(PWSH, "requires PowerShell")
+class FrameMarker(unittest.TestCase):
+    @staticmethod
+    def record(payload, checksum=None):
+        if checksum is None:
+            checksum = zlib.adler32(payload, 0)
+        return f"0, 0, 0, 1, {len(payload)}, 0x{checksum:08x}, F=0x0\n".encode() + payload
+
+    def relay(self, content, hevc=False):
+        with tempfile.TemporaryDirectory(prefix="vrfusion marker test ") as directory:
+            root = Path(directory)
+            (root / "input.bin").write_bytes(content)
+            (root / "relay.ps1").write_text("""
+param([string]$Source, [string]$Dir, [string]$Hevc)
+$ErrorActionPreference = 'Stop'
+Add-Type -Path $Source
+$inputStream = [IO.File]::OpenRead((Join-Path $Dir 'input.bin'))
+$outputStream = [IO.File]::Create((Join-Path $Dir 'output.bin'))
+try { [VrfusionFrameMarker]::Relay($inputStream, $outputStream, ($Hevc -eq 'yes')) }
+finally { $outputStream.Dispose(); $inputStream.Dispose() }
+""", encoding="ascii")
+            result = subprocess.run(
+                [PWSH, "-NoProfile", "-File", str(root / "relay.ps1"),
+                 str(MARKER), str(root), "yes" if hevc else "no"],
+                capture_output=True, timeout=30
+            )
+            return result, (root / "output.bin").read_bytes()
+
+    def test_exact_payload_and_markers_for_both_codecs(self):
+        for hevc, header, marker in [(False, b"\x65", bytes.fromhex("0000000109f0")),
+                                     (True, b"\x26\x01", bytes.fromhex("00000001460150"))]:
+            a = b"\0\0\1" + header + b"A" * 80000
+            b = b"\0\0\0\1" + header + b"B\n0, 0, 0"
+            r, out = self.relay(b"#codec_id 0: video\n" + self.record(a) + self.record(b), hevc)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(out, a + marker + b + marker)
+
+    def test_corrupted_or_truncated_packet_is_never_forwarded(self):
+        a = b"\0\0\1\x65abc"
+        marker = bytes.fromhex("0000000109f0")
+        for broken in (self.record(a, 0), self.record(a)[:-1], b"0, 0, 0, 1, 9000000, 0x00000000\n"):
+            r, out = self.relay(self.record(a) + broken)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertEqual(out, a + marker)
 
 
 @unittest.skipUnless(PWSH, "requires PowerShell")
@@ -442,12 +491,21 @@ public class MockAdb {
             env=self.env(temp), capture_output=True, text=True, timeout=24,
         )
 
-    def start(self, slow=False):
+    def start(self, slow=False, marker_port=None):
         env = self.env("start")
         if slow:
             self.mock_launcher.write_text(WRAPPER.replace(
                 "{ 'FakeSteamVR' }",
                 "{ [IO.File]::WriteAllText((Join-Path (Split-Path -Parent $Path) 'starting'), ''); Start-Sleep -Seconds 3; 'FakeSteamVR' }",
+            ))
+        if marker_port is not None:
+            shutil.copyfile(MARKER, self.root / MARKER.name)
+            self.launcher.write_text(LAUNCHER.read_text(encoding="utf-8").replace(
+                '$target = "tcp://$($PhoneAddress):6004"',
+                f'$target = "tcp://127.0.0.1:{marker_port}"'
+            ), encoding="utf-8")
+            self.mock_launcher.write_text(WRAPPER.replace(
+                "-PhoneAddress $Phone", "-ExperimentalFrameMarker -PhoneAddress $Phone"
             ))
         launcher = subprocess.Popen(
             self.shell(self.mock_launcher, "-Path", str(self.launcher), "-Phone", "192.0.2.33"),
@@ -500,6 +558,23 @@ public class MockAdb {
 
         self.addCleanup(close)
         return lambda millis: api.WaitForSingleObject(handle, millis) == 0
+
+    def test_stop_while_experimental_encoder_waits_for_video(self):
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            listener.settimeout(10)
+            launcher = self.start(marker_port=listener.getsockname()[1])
+            encoder_exited = self.encoder_handle(self.wait_encoder_pid(launcher))
+            with listener.accept()[0] as peer:
+                # Encoder opens its pipes but writes nothing. Stop must end the blocked read.
+                stopped = self.stop()
+                self.assertEqual(stopped.returncode, 0, (stopped.stdout, stopped.stderr))
+                self.assertTrue(encoder_exited(3000))
+                peer.settimeout(3)
+                self.assertEqual(peer.recv(1), b"")
+                launcher.communicate(timeout=7)
+                self.assertEqual(launcher.returncode, 0)
 
     def test_stop_interrupts_hung_adb_discovery(self):
         self.install_adb_fixture("hang-devices")

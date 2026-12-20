@@ -1,8 +1,13 @@
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub(super) const RADAR_MAX_AGE: Duration = Duration::from_secs(1);
+pub(super) const CAMERA_MAX_AGE: Duration = Duration::from_millis(500);
 const CONFIRM_GAP: Duration = Duration::from_millis(250);
 const ALERT_HOLD: Duration = Duration::from_millis(1200);
+
+pub(super) fn camera_frame_current(captured: Instant, enabled: Instant, now: Instant) -> bool {
+    captured >= enabled && now.checked_duration_since(captured).is_some_and(|age| age < CAMERA_MAX_AGE)
+}
 
 pub(super) fn measured_hand(tracked: bool, head: [f32; 3], hand: [f32; 3]) -> Option<[f32; 3]> {
     // The driver encodes a missing hand as an exact copy of the head, keeping
@@ -126,4 +131,13 @@ mod tests {
         assert!(a.update(Duration::from_millis(285), true, true, true));
     }
 
+    #[test]
+    fn camera_never_reuses_previous_enablement_or_expired_frame() {
+        let t = Instant::now();
+        let enabled = t + Duration::from_millis(20);
+        assert!(!camera_frame_current(t, enabled, enabled));
+        assert!(camera_frame_current(enabled, enabled, enabled));
+        assert!(!camera_frame_current(enabled, enabled, enabled + CAMERA_MAX_AGE));
+        assert!(!camera_frame_current(enabled + CAMERA_MAX_AGE, enabled, enabled));
+    }
 }

@@ -31,6 +31,7 @@
     <string name="camera_rgb_full">RGB ЦВЕТ (PASSTHROUGH)</string>
     <string name="camera_depth_full">3D ГЛУБИНА (DEPTH MAP)</string>
     <string name="camera_ir_full">IR НОЧНОЕ ВИДЕНИЕ</string>
+    <string name="status_stopping">ОСТАНОВКА…</string>
     <string name="status_stop">СТОП</string>
     <string name="status_start">СТАРТ</string>
     <string name="view_auto_recentered">АВТО-ЦЕНТРОВКА ВЗГЛЯДА</string>
@@ -66,7 +67,6 @@
     <string name="codec_hevc_long">HEVC (H.265)</string>
     <string name="codec_avc">H.264</string>
     <string name="codec_hevc">HEVC</string>
-    <string name="status_start_icon">▶ СТАРТ</string>
     <string name="notification_channel">Отслеживание VRFusion</string>
     <string name="notification_channel_description">Беспроводная передача данных движения для VR в фоновом режиме</string>
     <string name="notification_title">VRFusion VR-трекинг</string>

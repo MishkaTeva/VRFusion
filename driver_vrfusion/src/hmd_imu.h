@@ -1,0 +1,161 @@
+#pragma once
+
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <limits>
+
+namespace vrfusion {
+
+// KVRI v1 is little-endian. The sender clock is in microseconds, not a local
+// arrival time or a 32-bit sequence number. The checksum detects corruption.
+constexpr int kKvriBytes = 64;
+struct ImuSample {
+    std::uint64_t stampUs = 0;
+    std::uint16_t flags = 0;
+    float qw = 1, qx = 0, qy = 0, qz = 0;
+    float gx = 0, gy = 0, gz = 0;
+};
+
+struct HmdOrientation { double w, x, y, z; };
+struct HmdVector { double x, y, z; };
+
+// The drift correction maps the phone's reference frame into the Kinect/VR
+// frame. It is not a transform of the Kinect skeleton or its origin.
+inline HmdOrientation CorrectHmdOrientation(const ImuSample &sample, double yawRadians) {
+    const double c = std::cos(yawRadians * 0.5), s = std::sin(yawRadians * 0.5);
+    return {c*sample.qw - s*sample.qy, c*sample.qx + s*sample.qz,
+            c*sample.qy + s*sample.qw, c*sample.qz - s*sample.qx};
+}
+
+inline HmdVector CorrectHmdAngularVelocity(const ImuSample &sample, double yawRadians) {
+    // Android already sends angular velocity in the same frame as its quaternion.
+    const double c = std::cos(yawRadians), s = std::sin(yawRadians);
+    return {c*sample.gx + s*sample.gz, sample.gy, c*sample.gz - s*sample.gx};
+}
+
+inline HmdVector HmdEyePosition(HmdVector kinectAnchor, HmdOrientation q, float neckOffset) {
+    if (neckOffset <= 0.001f) return kinectAnchor;
+    // Rotate only the local eye offset; the Kinect anchor is already in VR space.
+    constexpr double y = 0.03;
+    const double z = -neckOffset;
+    const double tx = 2.0 * (q.y*z - q.z*y), ty = -2.0*q.x*z, tz = 2.0*q.x*y;
+    return {kinectAnchor.x + q.w*tx + q.y*tz - q.z*ty,
+            kinectAnchor.y + y + q.w*ty + q.z*tx - q.x*tz,
+            kinectAnchor.z + z + q.w*tz + q.x*ty - q.y*tx};
+}
+
+inline std::uint32_t KvriU32(const std::uint8_t *p) {
+    return std::uint32_t(p[0]) | (std::uint32_t(p[1]) << 8) |
+           (std::uint32_t(p[2]) << 16) | (std::uint32_t(p[3]) << 24);
+}
+
+inline bool DecodeKvri(const void *data, int bytes, ImuSample &out) {
+    static_assert(sizeof(float) == 4 && std::numeric_limits<float>::is_iec559, "KVRI uses IEEE binary32");
+    const auto *p = static_cast<const std::uint8_t *>(data);
+    if (bytes != kKvriBytes || !p || std::memcmp(p, "KVRI", 4) != 0 || p[4] != 1 || p[5] != 0)
+        return false;
+    std::uint32_t sum = 0;
+    for (int i = 0; i < 60; ++i) {
+        sum ^= p[i];
+        sum = (sum << 1) | (sum >> 31);
+    }
+    if (sum != KvriU32(p + 60)) return false;
+
+    float v[11]; // quaternion, angular velocity, acceleration, temperature
+    for (int i = 0; i < 11; ++i) {
+        const auto bits = KvriU32(p + 16 + 4*i);
+        std::memcpy(&v[i], &bits, sizeof(float));
+        if (!std::isfinite(v[i])) return false;
+    }
+    const double n2 = double(v[0])*v[0] + double(v[1])*v[1] + double(v[2])*v[2] + double(v[3])*v[3];
+    // Both senders produce unit quaternions; allow numerical drift, not an
+    // unusable near-zero direction or arbitrary out-of-scale coordinates.
+    if (n2 < 0.25 || n2 > 4.0) return false;
+    const double n = std::sqrt(n2);
+    out = {std::uint64_t(KvriU32(p + 8)) | (std::uint64_t(KvriU32(p + 12)) << 32),
+           static_cast<std::uint16_t>(p[6] | (std::uint16_t(p[7]) << 8)),
+           float(v[0]/n), float(v[1]/n), float(v[2]/n), float(v[3]/n), v[4], v[5], v[6]};
+    return true;
+}
+
+// Display-only Euler decomposition, matching Android's R = Ry(yaw)Rx(pitch)Rz(roll).
+// This is not used to reconstruct or modify the submitted OpenVR quaternion.
+struct ImuDisplayAngles { float yaw, pitch, roll; };
+inline ImuDisplayAngles GetImuDisplayAngles(const ImuSample &sample) {
+    const double w = sample.qw, x = sample.qx, y = sample.qy, z = sample.qz;
+    const double n2 = w*w + x*x + y*y + z*z;
+    const double r02 = 2.0 * (x*z + w*y), r22 = n2 - 2.0 * (x*x + y*y);
+    const double cosPitch = std::hypot(r02, r22);
+    const double pitch = std::atan2(2.0 * (w*x - y*z), cosPitch);
+    constexpr double radToDeg = 57.29577951308232;
+    if (cosPitch <= 1e-6 * n2) {
+        // Yaw and roll are not separately identifiable at +/-90 degrees pitch.
+        // Set roll to zero and keep the equivalent combined yaw.
+        const double r20 = 2.0 * (x*z - w*y), r00 = n2 - 2.0 * (y*y + z*z);
+        return {float(std::atan2(-r20, r00)*radToDeg), float(pitch*radToDeg), 0.0f};
+    }
+    const double r10 = 2.0 * (x*y + w*z), r11 = n2 - 2.0 * (x*x + z*z);
+    return {float(std::atan2(r02, r22)*radToDeg), float(pitch*radToDeg),
+            float(std::atan2(r10, r11)*radToDeg)};
+}
+
+enum class ImuPhase { Missing, Live, Held, Stale };
+
+// Confined to the HMD pose mutex by the driver. Peers are UDP endpoints,
+// not device identities. KVRI has no session ID, so a clock restart or peer
+// change requires quiet plus two consistent samples, not a recenter flag.
+class HmdImuStream {
+public:
+    static constexpr std::uint64_t kGyroHoldMs = 50;
+    static constexpr std::uint64_t kRestartQuietMs = 1000;
+    static constexpr std::uint64_t kStaleMs = 2000;
+
+    const ImuSample &Last() const { return last_; }
+
+    ImuPhase Phase(std::uint64_t nowMs) const {
+        if (!seen_) return ImuPhase::Missing;
+        if (nowMs < acceptedMs_ || nowMs - acceptedMs_ >= kStaleMs) return ImuPhase::Stale;
+        return nowMs - acceptedMs_ < kGyroHoldMs ? ImuPhase::Live : ImuPhase::Held;
+    }
+
+    bool Receive(const void *data, int bytes, std::uint64_t peer, std::uint64_t nowMs) {
+        ImuSample next;
+        if (!DecodeKvri(data, bytes, next)) return false;
+        if (seen_) {
+            if (nowMs < acceptedMs_ || (peer == peer_ && next.stampUs == last_.stampUs)) return false;
+            const auto gap = nowMs - acceptedMs_;
+            if (peer != peer_ || !Advances(last_.stampUs, next.stampUs, gap)) {
+                if (gap < kRestartQuietMs) return false;
+                const bool confirm = pending_ && peer == candidatePeer_ && nowMs >= candidateMs_ &&
+                    nowMs - candidateMs_ < kRestartQuietMs &&
+                    Advances(candidateUs_, next.stampUs, nowMs - candidateMs_);
+                if (!confirm) {
+                    if (!pending_ || peer != candidatePeer_ || next.stampUs != candidateUs_ ||
+                        (nowMs >= candidateMs_ && nowMs - candidateMs_ >= kRestartQuietMs)) {
+                        pending_ = true;
+                        candidatePeer_ = peer; candidateUs_ = next.stampUs; candidateMs_ = nowMs;
+                    }
+                    return false;
+                }
+            }
+        }
+        last_ = next; peer_ = peer; acceptedMs_ = nowMs;
+        seen_ = true; pending_ = false;
+        return true;
+    }
+
+private:
+    static bool Advances(std::uint64_t previous, std::uint64_t next, std::uint64_t elapsedMs) {
+        if (next <= previous) return false;
+        // A delayed sample from the old clock must not leap the new watermark
+        // far ahead after a restart. Compare intervals, never absolute clocks.
+        const auto stepMs = (next - previous) / 1000;
+        return stepMs <= elapsedMs || stepMs - elapsedMs <= kRestartQuietMs;
+    }
+    ImuSample last_{};
+    bool seen_ = false, pending_ = false;
+    std::uint64_t peer_ = 0, acceptedMs_ = 0;
+    std::uint64_t candidatePeer_ = 0, candidateUs_ = 0, candidateMs_ = 0;
+};
+} // namespace vrfusion

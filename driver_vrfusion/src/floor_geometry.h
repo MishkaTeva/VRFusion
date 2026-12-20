@@ -1,4 +1,5 @@
 #pragma once
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstring>
@@ -29,10 +30,13 @@ inline bool NormalizeKinectFloor(float a, float b, float c, float d, float (&pla
     return true;
 }
 
+constexpr bool HasImageCapacity(int pitchBytes, int sizeBytes, int rowBytes, int rows) {
+    return rowBytes > 0 && rows > 0 && pitchBytes >= rowBytes && sizeBytes >= rowBytes
+        && (sizeBytes - rowBytes) / pitchBytes >= rows - 1;
+}
+
 constexpr bool HasKinectDepthCapacity(int pitchBytes, int sizeBytes) {
-    constexpr int rowBytes = 320 * sizeof(std::uint16_t);
-    return pitchBytes >= rowBytes && sizeBytes >= rowBytes
-        && (sizeBytes - rowBytes) / pitchBytes >= 239;
+    return HasImageCapacity(pitchBytes, sizeBytes, 320 * sizeof(std::uint16_t), 240);
 }
 
 inline std::uint16_t KinectDepthPixel(const std::uint8_t* bits, int pitchBytes, int x, int y) {
@@ -46,6 +50,62 @@ inline float CameraToFloorMeters(const float (&plane)[4]) {
     return std::isfinite(norm) && norm > 0.0001f && std::isfinite(plane[3])
         ? std::abs(plane[3]) / norm : 0.0f;
 }
+
+// Inclination of camera-horizontal relative to the measured floor normal.
+// Not the motor pitch, saved floor offset, or SteamVR Standing tilt.
+inline float FloorSideTiltDegrees(const float (&plane)[4]) {
+    constexpr float radToDeg = 57.29577951308232f;
+    return std::atan2(plane[0], plane[1]) * radToDeg;
+}
+
+constexpr bool DepthInRadarRange(int mm) { return mm >= 450 && mm <= 3800; }
+
+struct DepthCoverage {
+    int total[3]{}, measured[3]{};
+    void Add(int column, int mm) {
+        const int third = column * 3 / 320; // 320x240 Kinect depth format, sampled left to right.
+        ++total[third];
+        if (DepthInRadarRange(mm)) ++measured[third];
+    }
+    int Percent(int third) const {
+        return total[third] ? (100 * measured[third] + total[third]/2) / total[third] : -1;
+    }
+};
+
+inline int RadarGridAxis(float meters) {
+    if (!(meters >= -2.0f && meters < 2.0f)) return -1;
+    const int cell = static_cast<int>((meters + 2.0f) * 16.0f);
+    return cell < 64 ? cell : 63; // Float rounding immediately inside the upper edge.
+}
+
+using RadarPoint = std::array<float, 3>;
+
+struct RadarSkeleton {
+    RadarPoint head{0.0f, 1.65f, 0.0f}, left = head, right = head;
+
+    // VFRD has no hand-validity fields. A duplicate head contributes no
+    // extra distance and the legacy renderer paints over it with the head.
+    void ClearHands() { left = right = head; }
+    void Observe(RadarPoint measuredHead, RadarPoint l, bool leftTracked,
+                 RadarPoint r, bool rightTracked) {
+        head = measuredHead;
+        left = leftTracked && Finite(l) ? l : head;
+        right = rightTracked && Finite(r) ? r : head;
+    }
+    float DistanceSquared(float x, float z) const {
+        const auto sq = [&](const RadarPoint& p) {
+            const float dx = x - p[0], dz = z - p[2];
+            return dx*dx + dz*dz;
+        };
+        const float h = sq(head), l = sq(left), r = sq(right);
+        const float hl = h < l ? h : l;
+        return hl < r ? hl : r;
+    }
+private:
+    static bool Finite(const RadarPoint& p) {
+        return std::isfinite(p[0]) && std::isfinite(p[1]) && std::isfinite(p[2]);
+    }
+};
 
 constexpr float PhysicalFloorHeight(const float (&plane)[4], float x, float y, float z) {
     return plane[0]*x + plane[1]*y + plane[2]*z + plane[3];

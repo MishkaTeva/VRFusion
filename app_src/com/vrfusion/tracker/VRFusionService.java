@@ -76,6 +76,11 @@ public class VRFusionService extends Service implements SensorEventListener {
     private final float[] curQuat = new float[]{1.0f, 0.0f, 0.0f, 0.0f};
     private final float[] curGyro = new float[]{0.0f, 0.0f, 0.0f};
     private final float[] curRotMat = new float[]{1,0,0, 0,1,0, 0,0,1};
+    private final float[] correctedRotMat = new float[9];
+    private float rollCorrection;
+    private boolean poseInverted;
+    private float lastLocalWx, lastLocalWy, lastLocalWz;
+
     private float yawOffset = 0.0f;
     private volatile boolean hasInitialYaw = false;
     private volatile boolean needRecenter = true;
@@ -286,6 +291,7 @@ public class VRFusionService extends Service implements SensorEventListener {
         String action = intent.getAction();
         if (ACTION_STOP.equals(action)) {
             stopTracking();
+            MainActivity.videoStopHandled(intent.getLongExtra(MainActivity.EXTRA_VIDEO_STOP, 0));
             stopSelf();
             return START_NOT_STICKY;
         } else if (ACTION_RECENTER.equals(action)) {
@@ -305,6 +311,7 @@ public class VRFusionService extends Service implements SensorEventListener {
             stopSelf(startId);
             return START_NOT_STICKY;
         }
+        if (ACTION_START.equals(action)) MainActivity.explicitVideoStart();
         InetAddress activeAddress = pcAddress;
         startForeground(NOTIF_ID, buildNotification(uiStrings.get(R.string.notification_tracking, activeAddress.getHostAddress(), imuPort)));
         return START_STICKY;
@@ -619,10 +626,8 @@ public class VRFusionService extends Service implements SensorEventListener {
                 hz =  wz;
             }
             synchronized (curQuat) {
-                curGyro[0] = curRotMat[0] * hx + curRotMat[1] * hy + curRotMat[2] * hz;
-                curGyro[1] = curRotMat[3] * hx + curRotMat[4] * hy + curRotMat[5] * hz;
-                curGyro[2] = curRotMat[6] * hx + curRotMat[7] * hy + curRotMat[8] * hz;
-                if (invertRoll) curGyro[2] = -curGyro[2];
+                lastLocalWx = hx; lastLocalWy = hy; lastLocalWz = hz;
+                RollInversion.worldGyro(curRotMat, hx, hy, hz, poseInverted, curGyro);
             }
             return;
         }
@@ -688,6 +693,27 @@ public class VRFusionService extends Service implements SensorEventListener {
             float c21 = sy * r01 + cy * r21;
             float c22 = sy * r02 + cy * r22;
 
+            // Keep the unreflected basis for gyro math. One snapshot selects
+            // both quaternion and prediction convention for this sample.
+            boolean invert = invertRoll;
+            synchronized (curQuat) {
+                curRotMat[0] = c00; curRotMat[1] = c01; curRotMat[2] = c02;
+                curRotMat[3] = c10; curRotMat[4] = c11; curRotMat[5] = c12;
+                curRotMat[6] = c20; curRotMat[7] = c21; curRotMat[8] = c22;
+                if (invert) {
+                    rollCorrection = RollInversion.correct(curRotMat, correctedRotMat, rollCorrection);
+                    c00 = correctedRotMat[0]; c01 = correctedRotMat[1]; c02 = correctedRotMat[2];
+                    c10 = correctedRotMat[3]; c11 = correctedRotMat[4]; c12 = correctedRotMat[5];
+                    c20 = correctedRotMat[6]; c21 = correctedRotMat[7]; c22 = correctedRotMat[8];
+                } else {
+                    rollCorrection = 0f;
+                }
+                if (invert || poseInverted) {
+                    RollInversion.worldGyro(curRotMat, lastLocalWx, lastLocalWy, lastLocalWz, invert, curGyro);
+                }
+                poseInverted = invert;
+            }
+
             // Numerically stable matrix-to-quaternion (Shepperd algorithm)
             float trace = c00 + c11 + c22;
             float qw, qx, qy, qz;
@@ -726,17 +752,13 @@ public class VRFusionService extends Service implements SensorEventListener {
                 curQuat[0] = qw;
                 curQuat[1] = qx;
                 curQuat[2] = qy;
-                curQuat[3] = invertRoll ? -qz : qz;
-                curRotMat[0] = c00; curRotMat[1] = c01; curRotMat[2] = c02;
-                curRotMat[3] = c10; curRotMat[4] = c11; curRotMat[5] = c12;
-                curRotMat[6] = c20; curRotMat[7] = c21; curRotMat[8] = c22;
+                curQuat[3] = qz;
             }
 
             // Physical Euler angles for UI
             pitchDeg = (float) Math.toDegrees(Math.asin(Math.max(-1.0, Math.min(1.0, -c12))));
             yawDeg   = (float) Math.toDegrees(Math.atan2(c02, c22));
             rollDeg  = (float) Math.toDegrees(Math.atan2(c10, c11));
-            if (invertRoll) rollDeg = -rollDeg;
 
             sendImuPacket();
         }

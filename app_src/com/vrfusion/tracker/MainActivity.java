@@ -6,7 +6,6 @@ import android.content.pm.ActivityInfo;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
-import android.media.MediaCodec;
 import android.media.MediaFormat;
 import android.os.Build;
 import android.os.Bundle;
@@ -31,9 +30,7 @@ import android.app.AlertDialog;
 import android.content.SharedPreferences;
 import android.graphics.drawable.ColorDrawable;
 import android.view.KeyEvent;
-import java.net.DatagramPacket;
-import java.net.DatagramSocket;
-import java.nio.ByteBuffer;
+import com.vrfusion.tracker.VideoSession.Requests.ButtonAction;
 
 public class MainActivity extends Activity implements SurfaceHolder.Callback, Runnable, View.OnClickListener {
     private static final String TAG = "VRFusionActivity";
@@ -43,28 +40,27 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     private String text(int id, Object... args) {
         return uiStrings.get(id, args);
     }
-
     private String rollLabel() {
         return VRFusionService.invertRoll ? text(R.string.roll_inverted)
                 : text(R.string.roll_standard);
     }
 
-    private SurfaceView surfaceView;
-    private volatile Surface renderSurface;
-    static final class ActiveDecoder {
-        final MediaCodec codec;
-        final String mime;
-
-        ActiveDecoder(MediaCodec codec, String mime) {
-            this.codec = codec;
-            this.mime = mime;
-        }
+    private static int rollColor() {
+        return Color.parseColor(VRFusionService.invertRoll ? "#E65100" : "#2E7D32");
     }
 
-    private volatile ActiveDecoder activeDecoder;
-    private Thread videoReceiverThread;
-    private volatile boolean isDecoding = false;
-    private DatagramSocket videoSocket;
+
+    private SurfaceView surfaceView;
+    // Activity and Surface desires are set only on the main looper. Every new worker is
+    // also a generation token; the process gate survives overlapping Activity instances.
+    private static final VideoSession.Gate VIDEO = new VideoSession.Gate();
+    private static final VideoSession.Requests VIDEO_REQUESTS = new VideoSession.Requests();
+    static final String EXTRA_VIDEO_STOP = "com.vrfusion.tracker.VIDEO_STOP_TOKEN";
+    private SurfaceHolder videoHolder;
+    private Surface renderSurface;
+    private VideoWorker videoWorker;
+    private boolean videoResumed;
+    private Runnable pendingVideoRecenter;
 
     // Dual-eye HUDs
     private TextView leftEyeHud;
@@ -82,6 +78,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
 
     private EditText ipInput;
     private Button startBtn;
+    private ButtonAction startButtonAction;
     private Button centerBtn;
     private Button micBtn;
     private Button hudBtn;
@@ -90,7 +87,6 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     private View centerDivider;
     private boolean isHudVisible = true;
     private boolean isFlippedLandscape = false;
-    private VideoWorker currentVideoWorker;
     private LinearLayout bottomBar;
     private LinearLayout stereoContainer;
 
@@ -123,7 +119,6 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     private long appStartTime = 0;
 
     private Handler uiHandler;
-    private volatile long lastVideoPacketTime = 0;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -160,14 +155,15 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         // 3. Force 120Hz display mode on Samsung S21 FE
         force120HzDisplayMode();
 
+        makeCurrentActivity();
+        uiHandler = new Handler(Looper.getMainLooper());
+        VIDEO_REQUESTS.restore(savedInstanceState == null || savedInstanceState.getBoolean("video_requested", true));
+
         // 4. Build Stereo VR UI
         buildStereoVRUI();
 
         // 5. Load custom display settings (Scale, Y Offset, IPD Divider)
         loadDisplaySettings();
-
-        activeMainActivity = this;
-        uiHandler = new Handler(Looper.getMainLooper());
     }
 
     private void enableImmersiveMode() {
@@ -356,8 +352,9 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         ipInput.setBackground(ipBg);
         bar.addView(ipInput);
 
-        startBtn = createStyledButton(text(R.string.status_start_icon), Color.parseColor("#059669"));
+        startBtn = createStyledButton("", Color.parseColor("#059669"));
         startBtn.setOnClickListener(this);
+        updateStartButton();
         bar.addView(startBtn);
 
         centerBtn = createStyledButton(text(R.string.button_center), Color.parseColor("#0284C7"));
@@ -475,22 +472,48 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     }
 
     private void toggleTrackingService() {
+        if (activeMainActivity != this) return;
+        ButtonAction action = VIDEO_REQUESTS.clickAction(startButtonAction, VRFusionService.isServiceActive);
+        if (action == null) {
+            updateStartButton();
+            return;
+        }
+
         Intent intent = new Intent(this, VRFusionService.class);
-        if (VRFusionService.isServiceActive) {
+        if (action == ButtonAction.STOP) {
             intent.setAction(VRFusionService.ACTION_STOP);
-            startService(intent);
+            long token = VIDEO_REQUESTS.manualStop();
+            intent.putExtra(EXTRA_VIDEO_STOP, token);
+            updateStartButton();
             stopVideoReceiver();
-            startBtn.setText(text(R.string.status_start));
+            if (!dispatchTrackingIntent(intent)) videoStopHandled(token);
         } else {
             intent.setAction(VRFusionService.ACTION_START);
             intent.putExtra(VRFusionService.EXTRA_IP, ipInput.getText().toString().trim());
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                startForegroundService(intent);
-            } else {
-                startService(intent);
-            }
-            startVideoReceiver();
-            startBtn.setText(text(R.string.status_stop));
+            if (dispatchTrackingIntent(intent) && VIDEO_REQUESTS.acceptedStart()) startVideoReceiver();
+            updateStartButton();
+        }
+    }
+
+    private boolean dispatchTrackingIntent(Intent intent) {
+        try {
+            if ((Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && VRFusionService.ACTION_START.equals(intent.getAction())
+                    ? startForegroundService(intent) : startService(intent)) != null) return true;
+            Log.w(TAG, "Tracking service dispatch returned no component");
+        } catch (RuntimeException failure) {
+            Log.w(TAG, "Tracking service dispatch failed", failure);
+        }
+        return false;
+    }
+
+    private void updateStartButton() {
+        if (startBtn == null) return;
+        startButtonAction = VIDEO_REQUESTS.buttonAction(VRFusionService.isServiceActive);
+        startBtn.setEnabled(startButtonAction != ButtonAction.STOPPING);
+        switch (startButtonAction) {
+            case STOPPING: startBtn.setText(text(R.string.status_stopping)); break;
+            case STOP: startBtn.setText(text(R.string.status_stop)); break;
+            case START: startBtn.setText(text(R.string.status_start)); break;
         }
     }
 
@@ -506,7 +529,20 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         enableImmersiveMode();
 
         long now = System.currentTimeMillis();
-        boolean hasVideo = (now - lastVideoPacketTime) < 1500;
+        boolean hasVideo = receivingVideo(now);
+        if (hasVideo && autoRecenterOnVideo && !hasAutoRecenteredOnVideo && pendingVideoRecenter == null) {
+            final VideoWorker session = videoWorker;
+            final long peer = session.connectedPeer;
+            pendingVideoRecenter = () -> {
+                pendingVideoRecenter = null;
+                if (!currentVideo(session) || peer == 0 || peer != session.connectedPeer ||
+                        !receivingVideo(System.currentTimeMillis()) || !autoRecenterOnVideo) return;
+                hasAutoRecenteredOnVideo = true;
+                VRFusionService.requestRecenter();
+                showCenteredNotice(text(R.string.view_auto_recentered));
+            };
+            uiHandler.postDelayed(pendingVideoRecenter, 1500);
+        }
 
         // 1. Anti-OLED Pixel Orbiting: Shift static HUD by +/- 2 pixels every 25 seconds
         if (now - lastOrbitShiftTime > 25000) {
@@ -564,9 +600,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
 
         updateVideoStatus(hasVideo);
 
-        if (startBtn != null) {
-            startBtn.setText(VRFusionService.isServiceActive ? text(R.string.status_stop) : text(R.string.status_start));
-        }
+        updateStartButton();
     }
 
     private void setScreenBrightness(float brightness) {
@@ -628,13 +662,16 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     // ── SurfaceHolder & MediaCodec Low-Latency H.264 Decoder ────────────────
     @Override
     public void surfaceCreated(SurfaceHolder holder) {
-        renderSurface = holder.getSurface();
+        if (holder != surfaceView.getHolder()) return;
+        Surface next = holder.getSurface();
+        stopVideoReceiver(); // CREATED is a generation boundary even if the Java Surface is reused.
+        videoHolder = holder;
+        renderSurface = next;
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && renderSurface != null) {
             try {
                 renderSurface.setFrameRate(120.0f, android.view.Surface.FRAME_RATE_COMPATIBILITY_DEFAULT);
             } catch (Throwable ignored) {}
         }
-        initMediaCodec();
         startVideoReceiver();
     }
 
@@ -643,108 +680,66 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
 
     @Override
     public void surfaceDestroyed(SurfaceHolder holder) {
+        if (holder != videoHolder) return;
+        videoHolder = null;
         renderSurface = null;
-        stopVideoReceiver();
-        releaseMediaCodec();
+        stopVideoReceiver(); // Surface loss is not a request to stop IMU tracking.
     }
 
-    private synchronized void initMediaCodec() {
-        initMediaCodec(preferredVideoMime);
+    private void startVideoReceiver() {
+        if (activeMainActivity != this || !videoResumed || !VIDEO_REQUESTS.wanted() || renderSurface == null ||
+                !renderSurface.isValid() || (videoWorker != null && !videoWorker.stopped())) return;
+        videoWorker = new VideoWorker(this, renderSurface, VIDEO_PORT, preferredVideoMime);
+        VIDEO.start(videoWorker);
     }
 
-    private void initMediaCodec(String mime) {
-        Surface surface = renderSurface;
-        if (surface == null) return;
-        MediaCodec candidate = null;
-        try {
-            MediaFormat format = MediaFormat.createVideoFormat(mime, 1920, 1080);
-            format.setInteger(MediaFormat.KEY_COLOR_FORMAT, android.media.MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
-            format.setInteger(MediaFormat.KEY_FRAME_RATE, 120);
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.KITKAT) {
-                format.setInteger(MediaFormat.KEY_MAX_WIDTH, 2560);
-                format.setInteger(MediaFormat.KEY_MAX_HEIGHT, 1440);
-            }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                format.setInteger(MediaFormat.KEY_OPERATING_RATE, 120);
-                format.setInteger(MediaFormat.KEY_PRIORITY, 0); // Realtime priority
-            }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                try { format.setInteger(MediaFormat.KEY_COLOR_RANGE, 1); } catch (Throwable ignored) {} // COLOR_RANGE_FULL = 1
-            }
-            if (Build.VERSION.SDK_INT >= 30) {
-                try { format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1); } catch (Throwable ignored) {}
-            }
+    private void stopVideoReceiver() {
+        VideoWorker old = videoWorker;
+        videoWorker = null;
+        if (old != null) VIDEO.stop(old);
+        cancelVideoRecenter();
+    }
 
-            candidate = MediaCodec.createDecoderByType(mime);
-            candidate.configure(format, surface, null, 0);
-            candidate.start();
-            activeDecoder = new ActiveDecoder(candidate, mime);
-            Log.i(TAG, "Hardware MediaCodec (" + mime + ") started for 120Hz stereo display");
-        } catch (Exception e) {
-            Log.e(TAG, "MediaCodec init failed", e);
-            if (candidate != null) {
-                try { candidate.release(); } catch (Exception ignored) {}
-            }
+    private void cancelVideoRecenter() {
+        if (pendingVideoRecenter != null) uiHandler.removeCallbacks(pendingVideoRecenter);
+        pendingVideoRecenter = null;
+    }
+
+    private boolean currentVideo(VideoWorker session) {
+        return activeMainActivity == this && videoResumed && videoWorker == session && session != null && !session.stopped();
+    }
+
+    // Both Activity input and Service.onStartCommand run on the Android main looper.
+    static void videoStopHandled(long token) {
+        VIDEO_REQUESTS.stopHandled(token);
+        if (activeMainActivity != null) activeMainActivity.updateStartButton();
+    }
+
+    static void explicitVideoStart() {
+        boolean accepted = VIDEO_REQUESTS.acceptedStart();
+        if (activeMainActivity != null) {
+            if (accepted) activeMainActivity.startVideoReceiver();
+            activeMainActivity.updateStartButton();
         }
     }
 
-    private synchronized void releaseMediaCodec() {
-        ActiveDecoder decoder = activeDecoder;
-        activeDecoder = null;
-        if (decoder != null) {
-            try { decoder.codec.stop(); } catch (Exception ignored) {}
-            try { decoder.codec.release(); } catch (Exception ignored) {}
-        }
+    private String hudText() {
+        return text(R.string.telemetry_hud, (int) VRFusionService.yawDeg, (int) VRFusionService.pitchDeg,
+                (int) VRFusionService.rollDeg, VRFusionService.batteryPercent, VRFusionService.activePackets);
     }
 
-    private synchronized void startVideoReceiver() {
-        if (currentVideoWorker != null && videoReceiverThread != null && videoReceiverThread.isAlive()) {
-            Log.i(TAG, "VideoReceiver is already running, skipping duplicate start");
-            return;
-        }
-        stopVideoReceiver();
-        isDecoding = true;
-        currentVideoWorker = new VideoWorker(this, VIDEO_PORT);
-        videoReceiverThread = new Thread(currentVideoWorker, "VRFusion-VideoWorker");
-        videoReceiverThread.setPriority(Thread.MAX_PRIORITY);
-        videoReceiverThread.start();
+    private boolean receivingVideo(long now) {
+        VideoWorker session = videoWorker;
+        return currentVideo(session) && session.connectedPeer != 0 &&
+                session.lastPacketTime != 0 && now - session.lastPacketTime < 1500;
     }
 
-    private synchronized void stopVideoReceiver() {
-        isDecoding = false;
-        if (currentVideoWorker != null) {
-            currentVideoWorker.close();
-            currentVideoWorker = null;
-        }
-        if (videoReceiverThread != null) {
-            try { videoReceiverThread.join(300); } catch (Exception ignored) {}
-            videoReceiverThread = null;
-        }
-    }
-
-    public boolean isDecodingActive() { return isDecoding; }
-    ActiveDecoder getActiveDecoder() { return activeDecoder; }
-    public void setVideoSocket(DatagramSocket sock) { this.videoSocket = sock; }
-
-    public void markVideoPacketReceived() {
-        long now = System.currentTimeMillis();
-        if (lastVideoPacketTime == 0 && autoRecenterOnVideo && !hasAutoRecenteredOnVideo) {
-            hasAutoRecenteredOnVideo = true;
-            if (uiHandler != null) {
-                uiHandler.postDelayed(new AutoRecenterTask(this), 1500);
-            }
-        }
-        this.lastVideoPacketTime = now;
-    }
-
-    static class AutoRecenterTask implements Runnable {
-        private final MainActivity activity;
-        AutoRecenterTask(MainActivity activity) { this.activity = activity; }
-        @Override
-        public void run() {
-            VRFusionService.requestRecenter();
-            activity.showCenteredNotice(activity.text(R.string.view_auto_recentered));
-        }
+    void videoCodecChanged(VideoWorker session, String mime) {
+        runOnUiThread(() -> {
+            if (!currentVideo(session) || !mime.equals(session.mime())) return;
+            String label = MediaFormat.MIMETYPE_VIDEO_HEVC.equals(mime) ? text(R.string.codec_hevc_long) : text(R.string.codec_avc);
+            showCenteredNotice(text(R.string.codec_notice, label));
+        });
     }
 
     @Override
@@ -784,11 +779,6 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         }
     }
 
-    private String hudText() {
-        return text(R.string.telemetry_hud, (int) VRFusionService.yawDeg, (int) VRFusionService.pitchDeg,
-                (int) VRFusionService.rollDeg, VRFusionService.batteryPercent, VRFusionService.activePackets);
-    }
-
     private String dividerLabel() {
         return dividerWidth == 0 ? text(R.string.divider_off)
                 : text(R.string.divider_value, dividerWidth);
@@ -800,12 +790,12 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     }
 
     private void updateVideoStatus(boolean receiving) {
-        ActiveDecoder decoder = getActiveDecoder();
+        String mime = videoWorker != null ? videoWorker.mime() : null;
         String status = receiving
                 ? text(R.string.video_receiving)
                 : text(R.string.video_waiting);
-        if (receiving && decoder != null) {
-            status = text(R.string.video_status_codec, status, MediaFormat.MIMETYPE_VIDEO_HEVC.equals(decoder.mime)
+        if (receiving && mime != null) {
+            status = text(R.string.video_status_codec, status, MediaFormat.MIMETYPE_VIDEO_HEVC.equals(mime)
                     ? text(R.string.codec_hevc) : text(R.string.codec_avc));
         }
         int color = Color.parseColor(receiving ? "#00E676" : "#FFB800");
@@ -821,10 +811,12 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
 
     static class ResetStatusTask implements Runnable {
         private final MainActivity activity;
-        ResetStatusTask(MainActivity activity) { this.activity = activity; }
+        private final VideoWorker session;
+        ResetStatusTask(MainActivity activity) { this.activity = activity; session = activity.videoWorker; }
         @Override
         public void run() {
-            activity.updateVideoStatus((System.currentTimeMillis() - activity.lastVideoPacketTime) < 1500);
+            if (activeMainActivity == activity && activity.videoResumed && activity.videoWorker == session)
+                activity.updateVideoStatus(activity.receivingVideo(System.currentTimeMillis()));
         }
     }
 
@@ -836,7 +828,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             eyeOffsetY = prefs.getInt("eye_offset_y", 0);
             dividerWidth = prefs.getInt("divider_width", 0);
             eyeSepX = prefs.getInt("eye_sep_x", 0);
-            VRFusionService.invertRoll = prefs.getBoolean("invert_roll", true);
+            VRFusionService.invertRoll = prefs.getBoolean("invert_roll", false);
             autoRecenterOnVideo = prefs.getBoolean("auto_recenter_video", true);
             applyDisplaySettings();
         } catch (Throwable ignored) {}
@@ -1054,8 +1046,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         layout.addView(btnCamMode);
 
         // 7. Roll Inversion
-        Button btnRoll = createStyledButton(rollLabel(),
-                !VRFusionService.invertRoll ? Color.parseColor("#2E7D32") : Color.parseColor("#E65100"));
+        Button btnRoll = createStyledButton(rollLabel(), rollColor());
         LinearLayout.LayoutParams rollLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         rollLp.topMargin = 4;
         rollLp.bottomMargin = 8;
@@ -1257,7 +1248,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
                 VRFusionService.invertRoll = !VRFusionService.invertRoll;
                 btnRoll.setText(act.rollLabel());
                 GradientDrawable gd = new GradientDrawable();
-                gd.setColor(VRFusionService.invertRoll ? Color.parseColor("#2E7D32") : Color.parseColor("#E65100"));
+                gd.setColor(rollColor());
                 gd.setCornerRadius(14);
                 btnRoll.setBackground(gd);
                 act.saveDisplaySettings();
@@ -1279,7 +1270,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
                 act.dividerWidth = 0;
                 act.eyeSepX = 0;
                 camMode = 0;
-                VRFusionService.invertRoll = true;
+                VRFusionService.invertRoll = false;
                 act.autoRecenterOnVideo = true;
                 scaleLabel.setText(act.text(R.string.display_scale, Math.round(act.eyeScale * 100)));
                 uiLabel.setText(act.text(R.string.hud_scale, Math.round(act.uiScale * 100)));
@@ -1289,7 +1280,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
                 btnCamMode.setText(act.text(R.string.camera_settings, act.getCamModeShortName(camMode)));
                 btnRoll.setText(act.rollLabel());
                 GradientDrawable gdRoll = new GradientDrawable();
-                gdRoll.setColor(Color.parseColor("#2E7D32"));
+                gdRoll.setColor(rollColor());
                 gdRoll.setCornerRadius(14);
                 btnRoll.setBackground(gdRoll);
                 btnAutoRecenter.setText(act.autoRecenterLabel());
@@ -1310,9 +1301,19 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         }
     }
 
+    private void makeCurrentActivity() {
+        MainActivity previous = activeMainActivity;
+        if (previous != null && previous != this) previous.stopVideoReceiver();
+        activeMainActivity = this;
+    }
+
     @Override
     protected void onResume() {
         super.onResume();
+        makeCurrentActivity(); // a previous Activity can return from the back stack
+        videoResumed = true;
+        startVideoReceiver();
+        updateStartButton();
         enableImmersiveMode();
         if (uiHandler != null) uiHandler.post(this);
     }
@@ -1320,14 +1321,22 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     @Override
     protected void onPause() {
         super.onPause();
-        hasAutoRecenteredOnVideo = false;
+        videoResumed = false;
+        cancelVideoRecenter();
         if (uiHandler != null) uiHandler.removeCallbacks(this);
+    }
+
+    @Override
+    protected void onSaveInstanceState(Bundle state) {
+        super.onSaveInstanceState(state);
+        state.putBoolean("video_requested", VIDEO_REQUESTS.wanted());
     }
 
     @Override
     protected void onDestroy() {
         if (activeMainActivity == this) activeMainActivity = null;
         stopVideoReceiver();
+        if (uiHandler != null) uiHandler.removeCallbacksAndMessages(null);
         super.onDestroy();
     }
 
@@ -1430,7 +1439,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             act.dividerWidth = 0;
             act.eyeSepX = 0;
             camMode = 0;
-            VRFusionService.invertRoll = true;
+            VRFusionService.invertRoll = false;
             VRFusionService.flipYaw180 = false;
             VRFusionService.requestRecenter();
             act.applyDisplaySettings();
@@ -1547,17 +1556,6 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         }
         // A PC selection is a preference, not proof the encoder changed. Until a new
         // SPS/VPS arrives, keep decoding the existing stream with the existing decoder.
-    }
-
-    public synchronized void ensureVideoCodecSync(String mime) {
-        ActiveDecoder decoder = activeDecoder;
-        if (mime == null || (decoder != null && mime.equals(decoder.mime))) return;
-        releaseMediaCodec();
-        initMediaCodec(mime);
-        if (activeDecoder != null) {
-            final String label = MediaFormat.MIMETYPE_VIDEO_HEVC.equals(mime) ? text(R.string.codec_hevc_long) : text(R.string.codec_avc);
-            runOnUiThread(() -> showCenteredNotice(text(R.string.codec_notice, label)));
-        }
     }
 
     public static void setPhoneAudioMute(final boolean mute) {

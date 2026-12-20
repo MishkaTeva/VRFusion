@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 mod hud_text;
 mod radar;
-use radar::{accepts_sequence, has_current_radar, measured_hand, ProximityAlert, RADAR_MAX_AGE};
+use radar::{accepts_sequence, camera_frame_current, has_current_radar, measured_hand, ProximityAlert, RADAR_MAX_AGE};
 
 fn parse_alert_distance(value: &str) -> Option<f32> {
     let distance = value.parse::<f32>().ok()?;
@@ -165,10 +165,10 @@ impl VrOverlayApi {
         }
     }
 
-    fn set_raw(&self, handle: u64, rgba: &[u8], w: u32, h: u32) {
+    fn set_raw(&self, handle: u64, rgba: &[u8], w: u32, h: u32) -> bool {
         unsafe {
             let f: FnSetOverlayRaw = self.slot(62);
-            f(handle, rgba.as_ptr() as *const c_void, w, h, 4);
+            f(handle, rgba.as_ptr() as *const c_void, w, h, 4) == 0
         }
     }
 }
@@ -550,7 +550,7 @@ fn main() {
 
     // Shared Kinect Camera frame buffer (640x480 RGBA)
     let cam_vr_enabled = Arc::new(AtomicBool::new(false));
-    let cam_frame: Arc<Mutex<(Vec<u8>, u64)>> = Arc::new(Mutex::new((vec![0u8; 640 * 480 * 4], 0)));
+    let cam_frame = Arc::new(Mutex::new((vec![0u8; 640 * 480 * 4], 0u64, None::<Instant>)));
     {
         let cam_enabled_bg = Arc::clone(&cam_vr_enabled);
         let cam_frame_bg = Arc::clone(&cam_frame);
@@ -564,13 +564,18 @@ fn main() {
                 }
                 match OpenOptions::new().read(true).open(r"\\.\pipe\vrfusion_kinect_cam") {
                     Ok(mut pipe) => {
+                        // The driver can send its last buffered frame on a new pipe.
+                        // Wait for a subsequent frame before making the camera visible.
+                        if pipe.read_exact(&mut local_buf).is_err() { continue; }
                         while cam_enabled_bg.load(Ordering::Relaxed) {
+                            let started = Instant::now();
                             if pipe.read_exact(&mut local_buf).is_err() {
                                 break;
                             }
                             if let Ok(mut guard) = cam_frame_bg.lock() {
-                                guard.0.copy_from_slice(&local_buf);
+                                std::mem::swap(&mut guard.0, &mut local_buf);
                                 guard.1 = guard.1.wrapping_add(1);
+                                guard.2 = Some(started);
                             }
                         }
                     }
@@ -601,11 +606,17 @@ fn main() {
     let mut hud_canvas = Canvas::new(320, 260);
     let mut floor_alpha: f32 = 0.0;
     let mut hud_alpha: f32 = 0.0;
+    let mut floor_sent_alpha: f32 = 0.0;
+    let mut hud_sent_alpha: f32 = 0.0;
     let mut floor_visible = false;
     let mut hud_visible = false;
     let mut proximity = ProximityAlert::default();
     let start = Instant::now();
     let mut last_cam_seq: u64 = 0;
+    let mut last_uploaded_camera = None;
+    let mut cam_enabled_since = None;
+    let mut camera_visible = false;
+    let mut camera_upload = vec![0u8; 640 * 480 * 4];
     let mut last_packet_time = Instant::now() - Duration::from_secs(10);
     let mut has_current_grid = false;
     let mut rendered_live_floor = false;
@@ -627,7 +638,11 @@ fn main() {
             } else if let Some(v) = cmd.strip_prefix("FLOOR_MODE=") {
                 if let Ok(m) = v.parse::<u8>() { floor_mode = m; }
             } else if let Some(v) = cmd.strip_prefix("CAM_VR=") {
-                if let Ok(c) = v.parse::<u8>() { cam_vr_enabled.store(c != 0, Ordering::Relaxed); }
+                if let Ok(c) = v.parse::<u8>() {
+                    if c != 0 && cam_enabled_since.is_none() { cam_enabled_since = Some(Instant::now()); }
+                    if c == 0 { cam_enabled_since = None; }
+                    cam_vr_enabled.store(c != 0, Ordering::Relaxed);
+                }
             } else if let Some(v) = cmd.strip_prefix("ALERT_DIST=") {
                 if let Some(d) = parse_alert_distance(v) {
                     alert_distance_changed |= d != alert_dist;
@@ -643,16 +658,25 @@ fn main() {
 
         // Update Kinect Camera VR Overlay
         if let Some(h) = cam_handle {
-            if cam_vr_enabled.load(Ordering::Relaxed) {
-                if let Ok(guard) = cam_frame.lock() {
-                    if guard.1 != last_cam_seq && guard.1 > 0 {
-                        vr.set_raw(h, &guard.0, 640, 480);
+            let mut upload = None;
+            if let Some(enabled) = cam_enabled_since {
+                if let Ok(mut guard) = cam_frame.try_lock() {
+                    if guard.1 != last_cam_seq && guard.2.is_some_and(|captured| camera_frame_current(captured, enabled, Instant::now())) {
+                        std::mem::swap(&mut guard.0, &mut camera_upload);
                         last_cam_seq = guard.1;
+                        upload = guard.2;
                     }
                 }
-                vr.show(h);
-            } else {
-                vr.hide(h);
+            }
+            // Do not block the camera producer during OpenVR calls.
+            if let Some(captured) = upload {
+                last_uploaded_camera = vr.set_raw(h, &camera_upload, 640, 480).then_some(captured);
+            }
+            let fresh = cam_enabled_since.zip(last_uploaded_camera)
+                .is_some_and(|(enabled, captured)| camera_frame_current(captured, enabled, Instant::now()));
+            if fresh != camera_visible {
+                if fresh { vr.show(h); } else { vr.hide(h); }
+                camera_visible = fresh;
             }
         }
 
@@ -718,12 +742,15 @@ fn main() {
 
         if let Some(h) = floor_handle {
             if floor_alpha > 0.03 {
-                if got_pkt || (radar_live && alert_distance_changed) || !floor_visible || rendered_live_floor != radar_live {
+                if (radar_live && (got_pkt || alert_distance_changed)) || !floor_visible || rendered_live_floor != radar_live {
                     render_floor_grid(&mut floor_canvas, radar_live.then_some(&pkt), alert_dist);
                     rendered_live_floor = radar_live;
                     vr.set_raw(h, &floor_canvas.buf, floor_canvas.w as u32, floor_canvas.h as u32);
                 }
-                vr.set_alpha(h, floor_alpha);
+                if !floor_visible || (floor_alpha - floor_sent_alpha).abs() >= 0.001 {
+                    vr.set_alpha(h, floor_alpha);
+                    floor_sent_alpha = floor_alpha;
+                }
                 if !floor_visible {
                     vr.show(h);
                     floor_visible = true;
@@ -736,7 +763,7 @@ fn main() {
 
         if let Some(h) = hud_handle {
             if hud_alpha > 0.03 {
-                if got_pkt || (radar_live && alert_distance_changed) || !hud_visible || rendered_live_hud != radar_live {
+                if (radar_live && (got_pkt || alert_distance_changed)) || !hud_visible || rendered_live_hud != radar_live {
                     if radar_live {
                         render_radar_hud(&mut hud_canvas, &pkt, alert_dist);
                     } else {
@@ -747,7 +774,10 @@ fn main() {
                     rendered_live_hud = radar_live;
                     vr.set_raw(h, &hud_canvas.buf, hud_canvas.w as u32, hud_canvas.h as u32);
                 }
-                vr.set_alpha(h, hud_alpha);
+                if !hud_visible || (hud_alpha - hud_sent_alpha).abs() >= 0.001 {
+                    vr.set_alpha(h, hud_alpha);
+                    hud_sent_alpha = hud_alpha;
+                }
                 if !hud_visible {
                     vr.show(h);
                     hud_visible = true;

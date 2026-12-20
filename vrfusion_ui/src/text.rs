@@ -101,7 +101,6 @@ catalog! {
     Tracking => ("Трекинг активен", "Tracking"),
     NotTracking => ("Нет трекинга", "Not tracking"),
     StreamSettings => ("Настройки потока", "Stream settings"),
-    ActualFPS => ("Фактический FPS", "Actual FPS"),
     YawPitchRoll => ("Поворот / наклон / крен", "Yaw / pitch / roll"),
     Recenter => ("Центрировать", "Recenter"),
     RecenterRequested => ("Запрошено центрирование взгляда", "Recenter requested"),
@@ -238,4 +237,49 @@ catalog! {
     HapticTestLeft => ("📳 Л", "📳 L"),
     HapticTestRight => ("📳 П", "📳 R"),
     VrchatDpadPreset => ("💬 VRChat (крестовина)", "💬 VRChat (D-Pad)"),
+    VRChatFloorFBTTrackers => ("VRChat: пол и трекеры FBT", "VRChat: floor & FBT trackers"),
+    VRChatIsActiveInSteamVR => ("VRChat сейчас в SteamVR", "VRChat is active in SteamVR"),
+    VRChatIsNotActiveInSteamVR => ("VRChat не активен в SteamVR", "VRChat is not active in SteamVR"),
+    SteamVRAppCouldNotBeIdentified => ("Приложение SteamVR не определено", "SteamVR app could not be identified"),
+    SteamVROpenVRUnavailable => ("SteamVR / OpenVR недоступен", "SteamVR / OpenVR unavailable"),
+    NoCurrentSteamVRSample => ("Нет свежего замера SteamVR", "No current SteamVR sample"),
+    MeasuredFloorSideTiltInCamera => ("Боковой наклон пола в камере", "Measured floor side tilt in camera"),
+    NoCurrentKinectFloorMeasurement => ("Нет свежего замера пола Kinect", "No current Kinect floor measurement"),
+    FloorComparisonUnavailable => ("Сопоставление полов недоступно", "Floor comparison unavailable"),
+    VRFusionPoint => ("Точка VRFusion", "VRFusion point"),
+    HeightFromSteamVRZero => ("Высота от нуля SteamVR", "Height from SteamVR zero"),
+    KinectAtLastPoll => ("Kinect при опросе", "Kinect at last poll"),
+    Cm => ("см", "cm"),
+    NotDetected => ("Не обнаружен", "Not detected"),
+    NoValidPose => ("Нет валидной позы", "No valid pose"),
+    NoCurrentKinectFBT => ("Нет свежего FBT Kinect", "No current Kinect FBT"),
+    Measured => ("Измерена", "Measured"),
+    Held => ("Удерживается", "Held"),
+    Unavailable => ("Недоступна", "Unavailable"),
+    SteamVRPointsNotAvatarBonesOpenVRMay => ("Точки SteamVR, не кости аватара. OpenVR может удерживать позу отдельного трекера. Пол и кости внутри VRChat недоступны. Стороны и подошвы можно проверить в зеркале игры.", "SteamVR points, not avatar bones. OpenVR may hold individual poses. The VRChat floor and avatar bones are not available. Use an in-game mirror to check sides and soles."),
+    SteamVRFramesToFFmpeg => ("Кадры SteamVR в FFmpeg", "SteamVR frames to FFmpeg"),
+    SteamVRFrameToFFmpeg => ("Кадр SteamVR до FFmpeg", "SteamVR frame to FFmpeg"),
+    Ms => ("мс", "ms"),
+    FrameHandoffToFFmpeg => ("Передача кадра в FFmpeg", "Frame handoff to FFmpeg"),
+    WriteStillPendingAtPoll => ("Запись не завершена на момент опроса", "Write still pending at poll"),
+    ValidDepthLCR => ("Замеры глубины · Л / Ц / П", "Valid depth · L / C / R"),
+    MissingDepthDoesNotMeanClearSpace => ("Пропуски не означают, что там свободно.", "Missing depth does not mean clear space."),
+    ShorterDistanceMeansALaterAlertFloor => ("Меньше дистанция — позже предупреждение. Распознавание объектов и пола не меняется.", "Shorter distance means a later alert. Floor and object detection are unchanged."),
+    SteamVrStandingZero => ("Начало координат SteamVR: Y = 0", "SteamVR Standing: Y = 0"),
+    TrackerWaist => ("Таз", "Waist"),
+    TrackerChest => ("Грудь", "Chest"),
+    TrackerLeftFoot => ("Левая стопа", "Left foot"),
+    TrackerRightFoot => ("Правая стопа", "Right foot"),
+    TrackerLeftKnee => ("Левое колено", "Left knee"),
+    TrackerRightKnee => ("Правое колено", "Right knee"),
+    TrackerLeftElbow => ("Левый локоть", "Left elbow"),
+    TrackerRightElbow => ("Правый локоть", "Right elbow"),
+}
+
+pub(crate) fn floor_comparison(english: bool, height_cm: f32, tilt: f32) -> String {
+    if english {
+        format!("Kinect floor vs Standing at VRFusion origin: {height_cm:+.0} cm · tilt {tilt:.1}°")
+    } else {
+        format!("Пол Kinect относительно Standing у начала VRFusion: {height_cm:+.0} см · наклон {tilt:.1}°")
+    }
 }

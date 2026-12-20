@@ -1,0 +1,264 @@
+package com.vrfusion.tracker;
+
+/** One Surface generation: interruptible TCP input, and one exclusive decoder owner. */
+abstract class VideoSession {
+    static final String AVC = "video/avc", HEVC = "video/hevc";
+    static final int CONNECT = -2, EOF = -1;
+    private static final int EMPTY = -3;
+    private static final long NO_CONFIGURE_FAILURE = Long.MIN_VALUE;
+    private static final long CONFIGURE_RETRY_NANOS = 1_000_000_000L;
+
+    interface Decoder {
+        void feed(byte[] data, int offset, int length, int header);
+        void drain();
+        void close();
+    }
+
+    /** Main-looper intent order, independent of Surface churn or service "already active". */
+    static final class Requests {
+        enum ButtonAction { START, STOP, STOPPING }
+
+        private boolean initialized, wanted = true;
+        private long sequence, pendingStop;
+        boolean wanted() { return wanted; }
+        void restore(boolean saved) { if (!initialized) { wanted = saved; initialized = true; } }
+        long manualStop() { initialized = true; wanted = false; return pendingStop = ++sequence; }
+        void stopHandled(long token) { if (pendingStop == token) pendingStop = 0; }
+
+        ButtonAction buttonAction(boolean serviceActive) {
+            if (pendingStop != 0) return ButtonAction.STOPPING;
+            return serviceActive ? ButtonAction.STOP : ButtonAction.START;
+        }
+
+        ButtonAction clickAction(ButtonAction shown, boolean serviceActive) {
+            // If an asynchronous service change made the displayed intent stale, refresh
+            // the button without interpreting this tap as a request for the opposite action.
+            return shown != ButtonAction.STOPPING && shown == buttonAction(serviceActive) ? shown : null;
+        }
+
+        boolean acceptedStart() {
+            if (pendingStop != 0) return false; // an older queued start cannot undo a local Stop
+            initialized = wanted = true;
+            return true;
+        }
+    }
+
+    /** Process-wide in the Activity. Only the newest request survives a retiring session. */
+    static final class Gate {
+        private VideoSession active, wanted;
+        private boolean quarantined;
+
+        synchronized void start(VideoSession next) {
+            if (next == wanted || next.stopped()) return;
+            if (quarantined) {
+                next.cancel();
+                return;
+            }
+            if (wanted != null && wanted != active) wanted.cancel();
+            wanted = next;
+            if (active == null) launch();
+            else active.cancel();
+        }
+
+        synchronized void stop(VideoSession session) {
+            if (wanted == session) wanted = null;
+            session.cancel(); // never joins, closes a socket or calls a codec on this thread
+        }
+
+        private void launch() {
+            active = wanted;
+            if (active != null) active.launchWorkers(this);
+        }
+
+        private synchronized void finished(VideoSession session) {
+            if (active != session) return;
+            if (wanted == session) wanted = null;
+            active = null;
+            if (session.releaseFailed) {
+                // A failed native release is not proof that its resources are available again.
+                quarantined = true;
+                if (wanted != null) wanted.cancel();
+                wanted = null;
+            } else {
+                launch();
+            }
+        }
+    }
+
+    private final String initialMime;
+    // The TCP reader does not reuse this buffer until the parser consumes the entire chunk.
+    final byte[] chunk = new byte[65536];
+    private int message = EMPTY;
+    private volatile boolean cancelled;
+    private volatile boolean releaseFailed;
+    private volatile String currentMime;
+    private Thread receiver;
+    private int remaining = 2;
+    private Decoder decoder; // accessed only on the decoder thread
+    private long avcConfigureFailedAt = NO_CONFIGURE_FAILURE;
+    private long hevcConfigureFailedAt = NO_CONFIGURE_FAILURE;
+
+    VideoSession(String initialMime) { this.initialMime = initialMime; }
+    final boolean stopped() { return cancelled; }
+    final String mime() { return currentMime; }
+
+    abstract void receive() throws Exception;
+    abstract Decoder openDecoder(String mime) throws Exception;
+    abstract void error(String where, Exception failure);
+    void switched(String mime) {}
+    long nowNanos() { return System.nanoTime(); }
+
+    private void launchWorkers(Gate gate) {
+        receiver = new Thread(() -> runWorker(gate, true), "VRFusion-VideoReceiver");
+        Thread codec = new Thread(() -> runWorker(gate, false), "VRFusion-Decoder");
+        codec.setPriority(Thread.MAX_PRIORITY);
+        receiver.start();
+        codec.start();
+    }
+
+    private void runWorker(Gate gate, boolean read) {
+        try {
+            if (!stopped()) {
+                if (read) receive();
+                else decode();
+            }
+        } catch (Exception e) {
+            if (!stopped()) error(read ? "receiver" : "decoder", e);
+        } finally {
+            cancel();
+            boolean finished;
+            synchronized (this) { finished = --remaining == 0; }
+            if (finished) gate.finished(this);
+        }
+    }
+
+    private synchronized void cancel() {
+        if (cancelled) return;
+        cancelled = true;
+        notifyAll();
+        // Interrupting NIO can itself close a channel. Neither that close nor vendor cleanup
+        // belongs on the UI thread. A blocked codec is deliberately NOT interrupted/released.
+        if (receiver != null && receiver != Thread.currentThread()) {
+            new Thread(receiver::interrupt, "VRFusion-VideoWake").start();
+        }
+    }
+
+    final void releaseUncertain() {
+        releaseFailed = true;
+        cancel();
+    }
+
+    /** Single producer; wait for consumption or Stop, never queue/drop arbitrary NALs. */
+    final synchronized boolean deliver(int size) throws InterruptedException {
+        if (cancelled) return false;
+        message = size;
+        notifyAll();
+        while (!cancelled && message != EMPTY) wait();
+        return !cancelled;
+    }
+
+    private void decode() throws InterruptedException {
+        AnnexBReader reader = new AnnexBReader(2 * 1024 * 1024, this::feed);
+        try {
+            selectCodec(initialMime, false);
+            boolean hasPeer = false;
+            String preferredMime = initialMime;
+            while (!stopped()) {
+                int next;
+                synchronized (this) {
+                    if (!cancelled && message == EMPTY) wait(decoder != null ? 8L : 0L);
+                    if (cancelled) break;
+                    next = message;
+                }
+                if (next == CONNECT) {
+                    reader.reset();
+                    avcConfigureFailedAt = hevcConfigureFailedAt = NO_CONFIGURE_FAILURE;
+                    if (hasPeer) {
+                        if (currentMime != null) preferredMime = currentMime;
+                        closeDecoder(); // no delayed output from a superseded peer
+                        if (!stopped()) selectCodec(preferredMime, false);
+                    }
+                    hasPeer = true;
+                } else if (next == EOF) {
+                    // Retire this whole generation, including its undelimited tail.
+                    // Do not feed or drain the retired stream into the active Surface.
+                    reader.reset();
+                    if (currentMime != null) preferredMime = currentMime;
+                    closeDecoder();
+                }
+                else if (next > 0) reader.append(chunk, next);
+                if (next != EMPTY) {
+                    synchronized (this) { message = EMPTY; notifyAll(); }
+                }
+                // Drain also between chunks; don't add a 10 ms stall per NAL.
+                if (!stopped() && decoder != null) decoder.drain();
+            }
+        } finally {
+            closeDecoder();
+        }
+    }
+
+    private void feed(byte[] nal, int offset, int length) {
+        if (stopped()) return;
+        int header = AnnexBReader.headerOffset(nal, offset, length);
+        if (header < 0) return;
+        switch (AnnexBReader.codecMarker(nal, header, offset + length)) {
+            case AVC: selectCodec(AVC, true); break;
+            case HEVC: selectCodec(HEVC, true); break;
+            default: break;
+        }
+        if (!stopped() && decoder != null) {
+            decoder.drain(); // one TCP chunk can contain many NALs, even on a small codec pool
+            if (!stopped()) decoder.feed(nal, offset, length, header);
+        }
+    }
+
+    private void selectCodec(String mime, boolean notify) {
+        if (stopped() || mime.equals(currentMime)) return;
+        closeDecoder();
+        if (stopped()) return;
+        // A startup preference is speculative; let the first real SPS/VPS try again.
+        // If that fails too, discard input until a later header instead of configuring
+        // on every repeated header. A different codec or a new peer can try immediately.
+        boolean avc = AVC.equals(mime);
+        long failedAt = avc ? avcConfigureFailedAt : hevcConfigureFailedAt;
+        if (notify && failedAt != NO_CONFIGURE_FAILURE && nowNanos() - failedAt < CONFIGURE_RETRY_NANOS) return;
+        try {
+            decoder = openDecoder(mime);
+        } catch (Exception e) {
+            if (!stopped()) {
+                if (notify) {
+                    if (avc) avcConfigureFailedAt = nowNanos();
+                    else hevcConfigureFailedAt = nowNanos();
+                }
+                error("configure", e);
+            }
+            return;
+        }
+        if (decoder == null) {
+            // The Surface adapter only skips opening when its Surface is gone
+            // or Stop already won. Don't leave a listener attached to a dead Surface.
+            cancel();
+            return;
+        }
+        if (stopped()) return;
+        if (avc) avcConfigureFailedAt = NO_CONFIGURE_FAILURE;
+        else hevcConfigureFailedAt = NO_CONFIGURE_FAILURE;
+        currentMime = mime;
+        if (notify) switched(mime);
+    }
+
+    private void closeDecoder() {
+        Decoder old = decoder;
+        decoder = null;
+        currentMime = null;
+        if (old == null) return;
+        boolean released = false;
+        try {
+            old.close();
+            released = true;
+        } finally {
+            if (!released) releaseUncertain();
+        }
+    }
+}

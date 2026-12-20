@@ -17,6 +17,7 @@ mod text;
 use text::Text;
 mod session_control;
 mod telemetry;
+mod vrchat;
 use adb_auto::{AdbAuto, Status as AdbStatus};
 use session_control::{Operation, Outcome, Status as SessionStatus};
 use telemetry::DriverSample;
@@ -51,7 +52,6 @@ fn radar_alert_slider(distance: &mut f32) -> egui::Slider<'_> {
 fn radar_alert_command(distance: f32) -> String {
     format!("ALERT_DIST={distance:.2}")
 }
-
 
 #[derive(Clone, Copy, PartialEq)]
 enum Tab {
@@ -540,7 +540,7 @@ fn start_destination(st: &AppState) -> Option<(Option<String>, Option<String>)> 
 
 fn exact_adb_target(value: &str) -> Option<(String, Option<IpAddr>)> {
     if let Ok(ip) = value.parse::<IpAddr>() {
-        return adb_auto::allowed_wifi_ip(ip).then(|| (SocketAddr::new(ip, 5555).to_string(), Some(ip)));
+        return adb_auto::allowed_wifi_ip(ip).then(|| (ip.to_string(), Some(ip)));
     }
     if let Ok(endpoint) = value.parse::<SocketAddr>() {
         return (endpoint.port() != 0 && adb_auto::allowed_wifi_ip(endpoint.ip()))
@@ -756,6 +756,7 @@ struct VRFusionApp {
     session_outcome: Option<Outcome>,
     retry_stop_after_start: bool,
     manual_wifi_start: bool,
+    vrchat_probe: Option<vrchat::Probe>,
 }
 
 impl VRFusionApp {
@@ -824,6 +825,7 @@ impl VRFusionApp {
             session_outcome: None,
             retry_stop_after_start: false,
             manual_wifi_start: false,
+            vrchat_probe: None,
         }
     }
 
@@ -1288,6 +1290,81 @@ impl eframe::App for VRFusionApp {
 }
 
 impl VRFusionApp {
+    fn vrchat_card(ui: &mut egui::Ui, en: bool, result: Option<vrchat::Sample>, st: &AppState, now: Instant) {
+        use vrchat::{Sample, Scene, Tracker};
+        Self::card(ui, Text::VRChatFloorFBTTrackers.get(en), |ui| {
+            let reading = if let Some(Sample::Reading(value)) = result { Some(value) } else { None };
+            let status = match result {
+                Some(Sample::Reading(value)) => match value.scene {
+                    Scene::Vrchat => Text::VRChatIsActiveInSteamVR.get(en),
+                    Scene::OtherOrNone => Text::VRChatIsNotActiveInSteamVR.get(en),
+                    Scene::Unknown => Text::SteamVRAppCouldNotBeIdentified.get(en),
+                },
+                Some(Sample::Unavailable) => Text::SteamVROpenVRUnavailable.get(en),
+                None => Text::NoCurrentSteamVRSample.get(en),
+            };
+            ui.label(status);
+            if reading.is_some() {
+                ui.label(Text::SteamVrStandingZero.get(en));
+            }
+            if let Some(distance) = st.driver_sample.and_then(|sample| sample.floor_distance(now)) {
+                ui.label(format!("{}: {:.3} {}", Text::KinectFloorPlane.get(en), distance, Text::M.get(en)));
+                if let Some(side) = st.driver_sample.and_then(|sample| sample.floor_side_tilt(now)) {
+                    ui.label(format!("{}: {side:+.1}°", Text::MeasuredFloorSideTiltInCamera.get(en)));
+                }
+            } else {
+                ui.weak(Text::NoCurrentKinectFloorMeasurement.get(en));
+            }
+            let floor = st.driver_sample.and_then(|sample| sample.measured_floor_offset(now))
+                .and_then(|height| reading?.floor_reference(height));
+            if let Some((center, tilt)) = floor {
+                ui.label(text::floor_comparison(en, center * 100.0, tilt));
+            } else {
+                ui.weak(Text::FloorComparisonUnavailable.get(en));
+            }
+
+            let legs = st.driver_sample.and_then(|sample| sample.fbt_legs_at_poll(now));
+            if reading.is_some() || legs.is_some() {
+                let body_current = st.kinect_tracking && st.driver_sample.is_some_and(|sample| sample.is_current(now));
+                egui::Grid::new("vrchat_tracker_heights").striped(true).show(ui, |ui| {
+                    use telemetry::LegQuality;
+                    ui.strong(Text::VRFusionPoint.get(en));
+                    ui.strong(Text::HeightFromSteamVRZero.get(en));
+                    if legs.is_some() {
+                        ui.strong(Text::KinectAtLastPoll.get(en));
+                    }
+                    ui.end_row();
+                    for (i, (_, label)) in vrchat::BODY_POINTS.iter().enumerate() {
+                        ui.label(label.get(en));
+                        let quality = i.checked_sub(2).and_then(|leg| legs?.get(leg).copied());
+                        let unreliable_leg = matches!(quality, Some(LegQuality::Held | LegQuality::Unavailable));
+                        match reading.map(|value| value.trackers[i]) {
+                            Some(Tracker::StandingY(y)) if body_current && !unreliable_leg => {
+                                ui.monospace(format!("{:+.1} {}", y * 100.0, Text::Cm.get(en)));
+                            }
+                            Some(Tracker::Missing) => { ui.weak(Text::NotDetected.get(en)); }
+                            Some(Tracker::Untracked) => { ui.weak(Text::NoValidPose.get(en)); }
+                            Some(Tracker::StandingY(_)) if !unreliable_leg => {
+                                ui.weak(Text::NoCurrentKinectFBT.get(en));
+                            }
+                            _ => { ui.weak("—"); }
+                        }
+                        if legs.is_some() {
+                            ui.weak(match quality {
+                                Some(LegQuality::Measured) => Text::Measured.get(en),
+                                Some(LegQuality::Held) => Text::Held.get(en),
+                                Some(LegQuality::Unavailable) => Text::Unavailable.get(en),
+                                None => "—",
+                            });
+                        }
+                        ui.end_row();
+                    }
+                });
+            }
+            ui.weak(Text::SteamVRPointsNotAvatarBonesOpenVRMay.get(en));
+        });
+    }
+
     fn paint(&mut self, ctx: &egui::Context) {
         ctx.request_repaint_after(Duration::from_millis(120));
         let now = Instant::now();
@@ -1362,7 +1439,7 @@ impl VRFusionApp {
                     .on_disabled_hover_text(Text::SpecifyAWiFiIPOrVerify.get(en))
                     .clicked() {
                     if let Some((serial, ip)) = destination {
-                        self.manual_wifi_start = serial.is_none() && ip.is_some();
+                        self.manual_wifi_start = serial.is_none() && ip.is_some() && st.serial.is_empty();
                         self.session_outcome = None;
                         self.starting = Some(session_control::run(PathBuf::from(&self.root_dir), Operation::Start, serial, ip));
                     }
@@ -1428,7 +1505,23 @@ impl VRFusionApp {
                             Self::metric_card(&mut cols[1], Text::NavOptics.get(en), |ui| {
                                 let codec = if st.video_codec == "hevc" { "HEVC" } else { "H.264" };
                                 Self::metric(ui, Text::StreamSettings.get(en), format!("{codec} · {} FPS", st.stream_fps), Self::INK);
-                                Self::metric(ui, Text::ActualFPS.get(en), "—", Self::MUTED);
+                                let fps = st.driver_sample.and_then(|sample| sample.pipe_scene_fps_at_poll(now));
+                                Self::metric(ui, Text::SteamVRFramesToFFmpeg.get(en),
+                                    fps.map(|v| format!("{v:.1} FPS")).unwrap_or_else(|| "—".into()),
+                                    if fps.is_some() { Self::INK } else { Self::MUTED });
+                                let (last_write, busy) = st.driver_sample.map(|sample| sample.pipe_timings_at_poll(now)).unwrap_or_default();
+                                if let Some(age) = st.driver_sample.and_then(|sample| sample.pipe_capture_at_poll(now)) {
+                                    Self::metric(ui, Text::SteamVRFrameToFFmpeg.get(en),
+                                        format!("{age:.1} {}", Text::Ms.get(en)), Self::INK);
+                                }
+                                if let Some(write) = last_write {
+                                    Self::metric(ui, Text::FrameHandoffToFFmpeg.get(en),
+                                        format!("{write:.1} {}", Text::Ms.get(en)), Self::INK);
+                                }
+                                if let Some(wait) = busy.filter(|wait| *wait >= 25.0) {
+                                    Self::metric(ui, Text::WriteStillPendingAtPoll.get(en),
+                                        format!("{wait:.0} {}", Text::Ms.get(en)), Self::AMBER);
+                                }
                                 let pose = if st.imu_alive { format!("{:+.0}°   {:+.0}°   {:+.0}°", st.yaw, st.pitch, st.roll) } else { "—  /  —  /  —".into() };
                                 Self::metric(ui, Text::YawPitchRoll.get(en), pose, if st.imu_alive { Self::ACCENT } else { Self::MUTED });
                                 if ui.add_enabled(!self.preview && st.imu_alive, egui::Button::new(Text::Recenter.get(en))).clicked() {
@@ -1448,6 +1541,11 @@ impl VRFusionApp {
                                     None => Text::NoRecentData.get(en).into(),
                                 };
                                 Self::metric(ui, if near { Text::ObstacleNearby.get(en) } else { Text::Radar.get(en) }, radar, if near { Self::ALERT } else { Self::MUTED });
+                                if let Some([l, c, r]) = st.driver_sample.and_then(|sample| sample.depth_coverage(now)) {
+                                    Self::metric(ui, Text::ValidDepthLCR.get(en),
+                                        format!("{l}% / {c}% / {r}%"), Self::INK);
+                                    ui.weak(Text::MissingDepthDoesNotMeanClearSpace.get(en));
+                                }
                                 let floor = st.driver_sample.and_then(|sample| sample.floor_distance(now))
                                     .map(|distance| format!("{distance:.3} {}", Text::M.get(en))).unwrap_or_else(|| "—".into());
                                 Self::metric(ui, Text::KinectFloorPlane.get(en), floor, Self::INK);
@@ -1997,6 +2095,11 @@ impl VRFusionApp {
                     }
 
                     Tab::Kinect => {
+                        if !self.preview && self.vrchat_probe.is_none() {
+                            self.vrchat_probe = vrchat::Probe::start(now);
+                        }
+                        let result = self.vrchat_probe.as_mut().and_then(|probe| probe.poll(now));
+                        Self::vrchat_card(ui, en, result, &st, now);
                         Self::card(ui, Text::Kinect360FullBodyTracking.get(en), |ui| {
                             ui.horizontal(|ui| {
                                 let mode_lbl = if st.kinect_seated { Text::ModeSeated.get(en) } else { Text::ModeStandingFullBody.get(en) };
@@ -2176,6 +2279,7 @@ if ui.button(Text::SetCurrentAsCenter.get(en)).clicked() {
                                     send_udp(OVERLAY_PORT, &radar_alert_command(st.alert_dist));
                                 }
                             });
+                            ui.weak(Text::ShorterDistanceMeansALaterAlertFloor.get(en));
                         });
                     }
                 }
@@ -2261,6 +2365,75 @@ mod tests {
     }
 
     #[test]
+    fn exact_adb_selection_rejects_flags_and_invalid_endpoints() {
+        let wifi = exact_adb_target("192.0.2.10:5555").unwrap();
+        assert_eq!(wifi.0, "192.0.2.10:5555");
+        assert_eq!(wifi.1, Some("192.0.2.10".parse().unwrap()));
+        assert_eq!(exact_adb_target("192.0.2.10").unwrap().0, "192.0.2.10");
+        assert_eq!(exact_adb_target("Exact_Usb-123").unwrap().1, None);
+        for rejected in ["", "-d", "--transport-id", "192.0.2.900", "0.0.0.0:5555", "192.0.2.10:0", "abc *", "wrong:65536"] {
+            assert!(exact_adb_target(rejected).is_none(), "{rejected}");
+        }
+    }
+
+    #[test]
+    fn only_a_current_connected_adb_target_supplies_device_and_battery() {
+        let mut st = AppState::default();
+        assert!(st.serial.is_empty());
+        st.adb_target = "192.0.2.10:5555".into();
+        let connected = AdbStatus::Connected {
+            endpoint: st.adb_target.clone(),
+            ip: Some("192.0.2.10".parse().unwrap()),
+            battery: Some(81),
+            charging: true,
+        };
+        for status in [AdbStatus::Waiting, AdbStatus::Offline, AdbStatus::Unauthorized, AdbStatus::Disabled] {
+            apply_adb_snapshot(&mut st, connected.clone(), false);
+            assert!(st.phone_connected);
+            assert_eq!(st.batt, Some(81));
+            apply_adb_snapshot(&mut st, status, false);
+            assert!(st.serial.is_empty() && st.batt.is_none() && !st.batt_charging && !st.phone_connected);
+        }
+        st.adb_target = "192.0.2.11:5555".into();
+        st.imu_alive = true;
+        assert_eq!(apply_adb_snapshot(&mut st, connected.clone(), false), AdbStatus::Waiting);
+        assert!(st.serial.is_empty() && st.batt.is_none() && st.phone_connected);
+        assert_eq!(apply_adb_snapshot(&mut st, connected, true), AdbStatus::Disabled);
+    }
+
+    #[test]
+    fn direct_wifi_uses_saved_ip_without_a_stale_serial() {
+        let mut st = AppState::default();
+        st.adb_target = "192.0.2.10".into();
+        st.serial = "StaleUsb".into();
+        assert_eq!(start_destination(&st), Some((None, Some("192.0.2.10".into()))));
+        st.adb_target = "192.168.31.124:5555".into();
+        assert_eq!(start_destination(&st), None);
+        st.adb_target = "ExactUSB".into();
+        assert_eq!(start_destination(&st), None);
+        st.serial = "ExactUSB".into();
+        assert_eq!(start_destination(&st), Some((Some("ExactUSB".into()), None)));
+    }
+
+    #[test]
+    fn bare_wifi_ip_is_resolved_fresh_but_an_explicit_endpoint_is_pinned() {
+        let mut st = AppState::default();
+        st.adb_target = "192.0.2.10".into();
+        for cached in ["adb-old._adb-tls-connect._tcp", "192.0.2.10:38587"] {
+            st.serial = cached.into();
+            assert_eq!(start_destination(&st), Some((None, Some("192.0.2.10".into()))));
+        }
+        st.adb_target = "192.0.2.10:38587".into();
+        for cached in ["", "192.0.2.10:39501", "192.0.2.10:38587"] {
+            st.serial = cached.into();
+            assert_eq!(
+                start_destination(&st),
+                Some((Some("192.0.2.10:38587".into()), Some("192.0.2.10".into())))
+            );
+        }
+    }
+
+    #[test]
     fn radar_alert_distance_accepts_centimeters_below_thirty() {
         assert_eq!(AppState::default().alert_dist, 0.85);
         for (stored, expected, command) in [
@@ -2308,72 +2481,33 @@ mod tests {
     }
 
     #[test]
-    fn bare_wifi_ip_is_resolved_fresh_but_an_explicit_endpoint_is_pinned() {
-        let mut st = AppState::default();
-        st.adb_target = "192.0.2.10".into();
-        for cached in ["adb-old._adb-tls-connect._tcp", "192.0.2.10:38587"] {
-            st.serial = cached.into();
-            assert_eq!(start_destination(&st), Some((None, Some("192.0.2.10".into()))));
-        }
-        st.adb_target = "192.0.2.10:38587".into();
-        for cached in ["", "192.0.2.10:39501", "192.0.2.10:38587"] {
-            st.serial = cached.into();
-            assert_eq!(
-                start_destination(&st),
-                Some((Some("192.0.2.10:38587".into()), Some("192.0.2.10".into())))
-            );
-        }
-    }
-
-    #[test]
-    fn exact_adb_selection_rejects_flags_and_invalid_endpoints() {
-        let wifi = exact_adb_target("192.0.2.10:5555").unwrap();
-        assert_eq!(wifi.0, "192.0.2.10:5555");
-        assert_eq!(wifi.1, Some("192.0.2.10".parse().unwrap()));
-        assert_eq!(exact_adb_target("192.0.2.10").unwrap().0, "192.0.2.10:5555");
-        assert_eq!(exact_adb_target("Exact_Usb-123").unwrap().1, None);
-        for rejected in ["", "-d", "--transport-id", "192.0.2.900", "0.0.0.0:5555", "192.0.2.10:0", "abc *", "wrong:65536"] {
-            assert!(exact_adb_target(rejected).is_none(), "{rejected}");
-        }
-    }
-
-    #[test]
-    fn only_a_current_connected_adb_target_supplies_device_and_battery() {
-        let mut st = AppState::default();
-        assert!(st.serial.is_empty());
-        st.adb_target = "192.0.2.10:5555".into();
-        let connected = AdbStatus::Connected {
-            endpoint: st.adb_target.clone(),
-            ip: Some("192.0.2.10".parse().unwrap()),
-            battery: Some(81),
-            charging: true,
+    fn vrchat_card_distinguishes_kinect_held_from_measured_without_openvr() {
+        let now = Instant::now();
+        let st = AppState {
+            driver_sample: Some(DriverSample::parse(
+                "FBT_LEGS=MH-M;FLOOR_DIST=0.81;FLOOR_AGE=20;FLOOR_SIDE_DEG=-4.25", now)),
+            ..Default::default()
         };
-        for status in [AdbStatus::Waiting, AdbStatus::Offline, AdbStatus::Unauthorized, AdbStatus::Disabled] {
-            apply_adb_snapshot(&mut st, connected.clone(), false);
-            assert!(st.phone_connected);
-            assert_eq!(st.batt, Some(81));
-            apply_adb_snapshot(&mut st, status, false);
-            assert!(st.serial.is_empty() && st.batt.is_none() && !st.batt_charging && !st.phone_connected);
+        let ctx = egui::Context::default();
+        for en in [false, true] {
+            let frame = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    VRFusionApp::vrchat_card(ui, en, None, &st, now);
+                });
+            });
+            for label in [
+                Text::KinectAtLastPoll.get(en),
+                Text::Measured.get(en),
+                Text::Held.get(en),
+                Text::Unavailable.get(en),
+            ] {
+                assert!(frame.shapes.iter().any(|entry| matches!(&entry.shape,
+                    egui::Shape::Text(text) if text.galley.text() == label)), "{label}");
+            }
+            let side = Text::MeasuredFloorSideTiltInCamera.get(en);
+            assert!(frame.shapes.iter().any(|entry| matches!(&entry.shape,
+                egui::Shape::Text(text) if text.galley.text().starts_with(side))), "{side}");
         }
-        st.adb_target = "192.0.2.11:5555".into();
-        st.imu_alive = true;
-        assert_eq!(apply_adb_snapshot(&mut st, connected.clone(), false), AdbStatus::Waiting);
-        assert!(st.serial.is_empty() && st.batt.is_none() && st.phone_connected);
-        assert_eq!(apply_adb_snapshot(&mut st, connected, true), AdbStatus::Disabled);
-    }
-
-    #[test]
-    fn direct_wifi_uses_saved_ip_without_a_stale_serial() {
-        let mut st = AppState::default();
-        st.adb_target = "192.0.2.10".into();
-        st.serial = "StaleUsb".into();
-        assert_eq!(start_destination(&st), Some((None, Some("192.0.2.10".into()))));
-        st.adb_target = "192.168.31.124:5555".into();
-        assert_eq!(start_destination(&st), None);
-        st.adb_target = "ExactUSB".into();
-        assert_eq!(start_destination(&st), None);
-        st.serial = "ExactUSB".into();
-        assert_eq!(start_destination(&st), Some((Some("ExactUSB".into()), None)));
     }
 
     #[test]
@@ -2399,6 +2533,7 @@ mod tests {
             session_outcome: None,
             retry_stop_after_start: false,
             manual_wifi_start: false,
+            vrchat_probe: None,
         };
         for en in [false, true] {
             app.state.lock().unwrap().lang_en = en;
