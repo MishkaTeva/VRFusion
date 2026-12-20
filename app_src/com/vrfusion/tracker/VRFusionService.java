@@ -95,7 +95,17 @@ public class VRFusionService extends Service implements SensorEventListener {
     public static volatile int batteryPercent = 100;
     public static volatile boolean invertRoll = false;
     public static volatile boolean flipYaw180 = false; // Default false: looking straight ahead at 0 deg Yaw
-    public static volatile boolean langEn = !java.util.Locale.getDefault().getLanguage().toLowerCase().startsWith("ru");
+    static volatile boolean langEn = languageDefault();
+    private UiStrings uiStrings;
+
+    private static boolean languageDefault() {
+        return !"ru".equals(java.util.Locale.getDefault().getLanguage());
+    }
+
+    static void loadLanguage(Context context) {
+        langEn = context.getSharedPreferences("vr_settings", MODE_PRIVATE)
+                .getBoolean("lang_en", languageDefault());
+    }
     public static volatile VRFusionService activeService = null;
     private static volatile boolean staticNeedRecenter = true;
     private static volatile int recenterFlagPackets = 0;
@@ -174,12 +184,13 @@ public class VRFusionService extends Service implements SensorEventListener {
     public void onCreate() {
         super.onCreate();
         activeService = this;
+        loadLanguage(this);
+        uiStrings = new UiStrings(this);
         createNotificationChannel();
         try {
             SharedPreferences prefs = getSharedPreferences("vr_settings", Context.MODE_PRIVATE);
             invertRoll = prefs.getBoolean("invert_roll", false);
             flipYaw180 = prefs.getBoolean("flip_yaw_180", false);
-            langEn = prefs.getBoolean("lang_en", !java.util.Locale.getDefault().getLanguage().toLowerCase().startsWith("ru"));
         } catch (Throwable ignored) {}
 
         PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
@@ -233,10 +244,10 @@ public class VRFusionService extends Service implements SensorEventListener {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             NotificationChannel channel = new NotificationChannel(
                     CHANNEL_ID,
-                    "VRFusion Tracking Service",
+                    uiStrings.get(R.string.notification_channel),
                     NotificationManager.IMPORTANCE_LOW
             );
-            channel.setDescription("Background high-rate wireless IMU streaming for VR");
+            channel.setDescription(uiStrings.get(R.string.notification_channel_description));
             NotificationManager nm = getSystemService(NotificationManager.class);
             if (nm != null) nm.createNotificationChannel(channel);
         }
@@ -257,7 +268,7 @@ public class VRFusionService extends Service implements SensorEventListener {
         }
 
         return builder
-                .setContentTitle("VRFusion VR-трекинг")
+                .setContentTitle(uiStrings.get(R.string.notification_title))
                 .setContentText(text)
                 .setSmallIcon(android.R.drawable.ic_menu_compass)
                 .setContentIntent(pendingIntent)
@@ -286,13 +297,13 @@ public class VRFusionService extends Service implements SensorEventListener {
         // Keep the existing destination when a repeated start omits it.
         InetAddress current = pcAddress;
         String displayAddress = current != null ? current.getHostAddress() : DEFAULT_TARGET_IP;
-        startForeground(NOTIF_ID, buildNotification("Передача на " + displayAddress + ":" + imuPort));
+        startForeground(NOTIF_ID, buildNotification(uiStrings.get(R.string.notification_starting, displayAddress, imuPort)));
         if (!startTracking(ip)) {
             stopSelf(startId);
             return START_NOT_STICKY;
         }
         InetAddress activeAddress = pcAddress;
-        startForeground(NOTIF_ID, buildNotification("Активен: передача на " + activeAddress.getHostAddress() + ":" + imuPort));
+        startForeground(NOTIF_ID, buildNotification(uiStrings.get(R.string.notification_tracking, activeAddress.getHostAddress(), imuPort)));
         return START_STICKY;
     }
 

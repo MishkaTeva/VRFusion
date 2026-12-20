@@ -1,0 +1,76 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roll_inverted">ROLL: INVERTED</string>
+    <string name="roll_standard">ROLL: STANDARD</string>
+    <string name="eye_left">LEFT EYE (L)</string>
+    <string name="eye_right">RIGHT EYE (R)</string>
+    <string name="eye_title">VRFUSION  •  %1$s</string>
+    <string name="crosshair">◎</string>
+    <string name="video_waiting">VIDEO: WAITING</string>
+    <string name="telemetry_hud">YAW: %1$d° | PITCH: %2$d° | ROLL: %3$d°
+BATTERY: %4$d%% | PACKETS: %5$d</string>
+    <string name="button_center">🎯 CENTER</string>
+    <string name="button_mic">🎙 MIC</string>
+    <string name="button_hud">HUD</string>
+    <string name="button_flip">180°</string>
+    <string name="button_lenses">⚙ LENSES</string>
+    <string name="button_camera">📷 CAMERA</string>
+    <string name="settings_title">⚙  DISPLAY AND LENS SETTINGS</string>
+    <string name="scale_minus" formatted="false">– 5%</string>
+    <string name="scale_plus" formatted="false">+ 5%</string>
+    <string name="hud_minus" formatted="false">– 10%</string>
+    <string name="hud_plus" formatted="false">+ 10%</string>
+    <string name="offset_up">▲ UP (–10)</string>
+    <string name="offset_down">▼ DOWN (+10)</string>
+    <string name="ipd_minus">– 0.5 mm (–6 px)</string>
+    <string name="divider_minus">– 2 px</string>
+    <string name="divider_plus">+ 2 px</string>
+    <string name="view_recentered">VIEW RECENTERED</string>
+    <string name="camera_rgb">RGB COLOR</string>
+    <string name="camera_pip">PIP WIN</string>
+    <string name="camera_rgb_full">RGB COLOR (PASSTHROUGH)</string>
+    <string name="camera_depth_full">3D DEPTH MAP</string>
+    <string name="camera_ir_full">IR NIGHT VISION</string>
+    <string name="status_stop">STOP</string>
+    <string name="status_start">START</string>
+    <string name="view_auto_recentered">VIEW AUTO-RECENTERED</string>
+    <string name="video_receiving">VIDEO: RECEIVING</string>
+    <string name="ipd_plus">+ 0.5 mm (+6px)</string>
+    <string name="settings_center">CENTER</string>
+    <string name="settings_reset">RESET</string>
+    <string name="settings_close">CLOSE</string>
+    <string name="audio_muted">PHONE AUDIO: MUTED</string>
+    <string name="audio_on">PHONE AUDIO: ON</string>
+    <string name="view_standard">VIEW: STANDARD (0°)</string>
+    <string name="view_flipped">VIEW: FLIPPED (180°)</string>
+    <string name="camera_depth">3D DEPTH</string>
+    <string name="camera_ir">IR</string>
+    <string name="camera_off_label">CAMERA</string>
+    <string name="camera_pip_full">PIP (PICTURE-IN-PICTURE)</string>
+    <string name="camera_off_full">OFF (STEAMVR)</string>
+    <string name="settings_reset_notice">DEFAULT SETTINGS RESTORED</string>
+    <string name="camera_notice">CAM: %1$s</string>
+    <string name="camera_button">📷 %1$s</string>
+    <string name="camera_settings">KINECT CAM: %1$s</string>
+    <string name="codec_notice">CODEC: %1$s</string>
+    <string name="notice_success">✓ %1$s</string>
+    <string name="display_scale">DISPLAY SCALE: %1$d%%</string>
+    <string name="hud_scale">HUD SCALE: %1$d%%</string>
+    <string name="offset_y">Y OFFSET (HEIGHT): %1$d px</string>
+    <string name="ipd_value">IPD: %1$.1f mm (%2$+d px)</string>
+    <string name="divider_off">SCREEN DIVIDER: 0 px (OFF)</string>
+    <string name="divider_value">SCREEN DIVIDER: %1$d px</string>
+    <string name="auto_recenter_on">VIDEO AUTO-RECENTER: ON (1.5 s)</string>
+    <string name="auto_recenter_off">VIDEO AUTO-RECENTER: OFF</string>
+    <string name="video_status_codec">%1$s (%2$s)</string>
+    <string name="codec_hevc_long">HEVC (H.265)</string>
+    <string name="codec_avc">H.264</string>
+    <string name="codec_hevc">HEVC</string>
+    <string name="status_start_icon">▶ START</string>
+    <string name="notification_channel">VRFusion Tracking Service</string>
+    <string name="notification_channel_description">Background wireless motion tracking for VR</string>
+    <string name="notification_title">VRFusion VR tracking</string>
+    <string name="notification_starting">Connecting to %1$s:%2$d</string>
+    <string name="notification_tracking">Tracking: streaming to %1$s:%2$d</string>
+    <string name="app_name">VRFusion</string>
+</resources>

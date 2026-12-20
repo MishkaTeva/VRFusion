@@ -1,0 +1,76 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="roll_inverted">НАКЛОН (ROLL): ИНВЕРСИЯ</string>
+    <string name="roll_standard">НАКЛОН (ROLL): СТАНДАРТ</string>
+    <string name="eye_left">ЛЕВЫЙ ГЛАЗ (L)</string>
+    <string name="eye_right">ПРАВЫЙ ГЛАЗ (R)</string>
+    <string name="eye_title">VRFUSION  •  %1$s</string>
+    <string name="crosshair">◎</string>
+    <string name="video_waiting">ВИДЕОПОТОК: ОЖИДАНИЕ</string>
+    <string name="telemetry_hud">YAW: %1$d° | PITCH: %2$d° | ROLL: %3$d°
+АКБ: %4$d%% | ПАКЕТОВ: %5$d</string>
+    <string name="button_center">🎯 ЦЕНТР</string>
+    <string name="button_mic">🎙 МИК</string>
+    <string name="button_hud">HUD</string>
+    <string name="button_flip">180°</string>
+    <string name="button_lenses">⚙ ЛИНЗЫ</string>
+    <string name="button_camera">📷 КАМЕРА</string>
+    <string name="settings_title">⚙  НАСТРОЙКИ ЭКРАНА И ЛИНЗ</string>
+    <string name="scale_minus" formatted="false">– 5%</string>
+    <string name="scale_plus" formatted="false">+ 5%</string>
+    <string name="hud_minus" formatted="false">– 10%</string>
+    <string name="hud_plus" formatted="false">+ 10%</string>
+    <string name="offset_up">▲ ВВЕРХ (–10)</string>
+    <string name="offset_down">▼ ВНИЗ (+10)</string>
+    <string name="ipd_minus">– 0.5 мм (–6 px)</string>
+    <string name="divider_minus">– 2 px</string>
+    <string name="divider_plus">+ 2 px</string>
+    <string name="view_recentered">ВЗГЛЯД ОТЦЕНТРОВАН</string>
+    <string name="camera_rgb">RGB ЦВЕТ</string>
+    <string name="camera_pip">PIP ОКНО</string>
+    <string name="camera_rgb_full">RGB ЦВЕТ (PASSTHROUGH)</string>
+    <string name="camera_depth_full">3D ГЛУБИНА (DEPTH MAP)</string>
+    <string name="camera_ir_full">IR НОЧНОЕ ВИДЕНИЕ</string>
+    <string name="status_stop">СТОП</string>
+    <string name="status_start">СТАРТ</string>
+    <string name="view_auto_recentered">АВТО-ЦЕНТРОВКА ВЗГЛЯДА</string>
+    <string name="video_receiving">ВИДЕОПОТОК: ПРИЁМ</string>
+    <string name="ipd_plus">+ 0.5 мм (+6px)</string>
+    <string name="settings_center">ЦЕНТР</string>
+    <string name="settings_reset">СБРОС</string>
+    <string name="settings_close">ЗАКРЫТЬ</string>
+    <string name="audio_muted">ЗВУК ТЕЛЕФОНА: ВЫКЛ</string>
+    <string name="audio_on">ЗВУК ТЕЛЕФОНА: ВКЛ</string>
+    <string name="view_standard">ВЗГЛЯД: СТАНДАРТ (0°)</string>
+    <string name="view_flipped">ВЗГЛЯД: РАЗВЕРНУТ (180°)</string>
+    <string name="camera_depth">3D ГЛУБ</string>
+    <string name="camera_ir">IR ИК</string>
+    <string name="camera_off_label">КАМЕРА</string>
+    <string name="camera_pip_full">PIP (КАРТИНКА В УГЛУ)</string>
+    <string name="camera_off_full">ВЫКЛЮЧЕНА (STEAMVR)</string>
+    <string name="settings_reset_notice">СБРОШЕНО ПО УМОЛЧАНИЮ</string>
+    <string name="camera_notice">КАМЕРА: %1$s</string>
+    <string name="camera_button">📷 %1$s</string>
+    <string name="camera_settings">КАМЕРА KINECT: %1$s</string>
+    <string name="codec_notice">КОДЕК: %1$s</string>
+    <string name="notice_success">✓ %1$s</string>
+    <string name="display_scale">МАСШТАБ ЭКРАНА: %1$d%%</string>
+    <string name="hud_scale">МАСШТАБ ИНТЕРФЕЙСА: %1$d%%</string>
+    <string name="offset_y">СМЕЩЕНИЕ Y (ВЫСОТА): %1$d px</string>
+    <string name="ipd_value">МЕЖГЛАЗНОЕ IPD: %1$.1f мм (%2$+d px)</string>
+    <string name="divider_off">РАЗДЕЛИТЕЛЬ ЭКРАНА: 0 px (ВЫКЛ)</string>
+    <string name="divider_value">РАЗДЕЛИТЕЛЬ ЭКРАНА: %1$d px</string>
+    <string name="auto_recenter_on">АВТО-ЦЕНТР ПОТОКА: ВКЛ (1.5 сек)</string>
+    <string name="auto_recenter_off">АВТО-ЦЕНТР ПОТОКА: ВЫКЛ</string>
+    <string name="video_status_codec">%1$s (%2$s)</string>
+    <string name="codec_hevc_long">HEVC (H.265)</string>
+    <string name="codec_avc">H.264</string>
+    <string name="codec_hevc">HEVC</string>
+    <string name="status_start_icon">▶ СТАРТ</string>
+    <string name="notification_channel">Отслеживание VRFusion</string>
+    <string name="notification_channel_description">Беспроводная передача данных движения для VR в фоновом режиме</string>
+    <string name="notification_title">VRFusion VR-трекинг</string>
+    <string name="notification_starting">Подключение к %1$s:%2$d</string>
+    <string name="notification_tracking">Активен: передача на %1$s:%2$d</string>
+    <string name="app_name">VRFusion</string>
+</resources>

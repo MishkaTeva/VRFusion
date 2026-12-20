@@ -125,20 +125,24 @@ try {
     $dex = Join-Path $work 'dex'
     $null = New-Item -Path $classes, $dex -ItemType Directory
 
-    Invoke-Native $javac (@('--release', '8', '-cp', $androidJar, '-d', $classes) + $javaFiles)
-    $classFiles = @(Get-ChildItem -LiteralPath $classes -File -Recurse -Filter '*.class' |
-        Sort-Object FullName | ForEach-Object FullName)
-    if ($classFiles.Count -eq 0) { throw 'javac produced no class files.' }
-    Invoke-Native $java (@('-cp', $d8, 'com.android.tools.r8.D8', '--min-api', $minApi, '--lib', $androidJar, '--output', $dex) + $classFiles)
-
     $unaligned = Join-Path $work 'unaligned.apk'
-    $linkArgs = @('link', '-I', $androidJar, '--manifest', $manifest, '-o', $unaligned)
+    $generated = Join-Path $work 'generated'
+    $null = New-Item -Path $generated -ItemType Directory
+    $linkArgs = @('link', '--java', $generated, '-I', $androidJar, '--manifest', $manifest, '-o', $unaligned)
     if (Test-Path -LiteralPath $resources -PathType Container) {
         $compiled = Join-Path $work 'resources.zip'
         Invoke-Native $aapt2 @('compile', '--dir', $resources, '-o', $compiled)
         $linkArgs += @('--auto-add-overlay', $compiled)
     }
     Invoke-Native $aapt2 $linkArgs
+    $resourceJava = @(Get-ChildItem -LiteralPath $generated -File -Recurse -Filter '*.java' |
+        Sort-Object FullName | ForEach-Object FullName)
+
+    Invoke-Native $javac (@('--release', '8', '-cp', $androidJar, '-d', $classes) + $javaFiles + $resourceJava)
+    $classFiles = @(Get-ChildItem -LiteralPath $classes -File -Recurse -Filter '*.class' |
+        Sort-Object FullName | ForEach-Object FullName)
+    if ($classFiles.Count -eq 0) { throw 'javac produced no class files.' }
+    Invoke-Native $java (@('-cp', $d8, 'com.android.tools.r8.D8', '--min-api', $minApi, '--lib', $androidJar, '--output', $dex) + $classFiles)
 
     $dexFiles = @(Get-ChildItem -LiteralPath $dex -File -Filter '*.dex' | Sort-Object Name | ForEach-Object Name)
     if ($dexFiles.Count -eq 0) { throw 'D8 produced no DEX files.' }
