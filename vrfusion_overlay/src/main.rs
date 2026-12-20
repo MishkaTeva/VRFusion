@@ -3,6 +3,7 @@ use std::net::UdpSocket;
 use std::thread;
 use std::time::{Duration, Instant};
 
+mod hud_text;
 mod radar;
 use radar::{has_current_radar, RADAR_MAX_AGE};
 
@@ -403,11 +404,11 @@ fn render_radar_hud(c: &mut Canvas, pkt: &VFRadarPacket, alert_dist: f32) {
     // Header
     if warn {
         c.fill_rect(3, 3, w - 6, 28, 170, 25, 25, 230);
-        let msg = format!("OBJECT NEAR: {:.2}M", min_obs);
+        let msg = hud_text::object_near(min_obs);
         c.draw_text(12, 10, &msg, 2, 255, 255, 255, 255);
     } else {
         c.fill_rect(3, 3, w - 6, 28, 20, 35, 55, 230);
-        c.draw_text(12, 10, "VRFUSION ROOM RADAR", 2, 0, 230, 255, 255);
+        c.draw_text(12, 10, hud_text::RADAR_TITLE, 2, 0, 230, 255, 255);
     }
 
     // Radar map area: x=10..202 (192px), y=38..230 (192px) -> 3x scale of 64x64 (4m x 4m)
@@ -444,15 +445,11 @@ fn render_radar_hud(c: &mut Canvas, pkt: &VFRadarPacket, alert_dist: f32) {
 
     // Right column telemetry
     let tx = 212isize;
-    let obs_str = if min_obs < 10.0 {
-        format!("OBS:{:.2}M", min_obs)
-    } else {
-        "OBS:NONE".to_string()
-    };
-    let flr_str = format!("HGT:{:.2}M", floor_y);
-    let tlt_str = format!("TLT:{:+.0}", tilt_deg);
-    let kin_str = if pkt.kinect_tracking != 0 { "KIN:OK" } else { "KIN:--" };
-    let imu_str = if pkt.imu_alive != 0 { "IMU:OK" } else { "IMU:--" };
+    let obs_str = hud_text::obstacle((min_obs < 10.0).then_some(min_obs));
+    let flr_str = hud_text::height(floor_y);
+    let tlt_str = hud_text::tilt(tilt_deg);
+    let kin_str = hud_text::kinect(pkt.kinect_tracking != 0);
+    let imu_str = hud_text::imu(pkt.imu_alive != 0);
 
     c.draw_text(tx, 44, &obs_str, 2, if warn { 255 } else { 220 }, if warn { 90 } else { 240 }, 90, 255);
     c.draw_text(tx, 68, &flr_str, 2, 180, 230, 255, 255);
@@ -463,11 +460,7 @@ fn render_radar_hud(c: &mut Canvas, pkt: &VFRadarPacket, alert_dist: f32) {
     // Floor proximity bar at bottom
     let min_hand_y = pkt.lhand_y.min(pkt.rhand_y);
     let floor_warn = min_hand_y < 0.35 && pkt.kinect_tracking != 0;
-    let flr_msg = if floor_warn {
-        format!("FLOOR CLOSE: {:.2}M", min_hand_y)
-    } else {
-        format!("FLOOR: 0.00M  HAND: {:.2}M", min_hand_y)
-    };
+    let flr_msg = hud_text::hand(min_hand_y, floor_warn);
     c.draw_text(12, 238, &flr_msg, 2, if floor_warn { 255 } else { 140 }, if floor_warn { 190 } else { 210 }, 120, 255);
 }
 
@@ -487,9 +480,9 @@ fn main() {
     };
     println!("[VRFusion Overlay] Connected to SteamVR IVROverlay_028!");
 
-    let floor_handle = vr.create_overlay("vrfusion.floor_grid", "VRFusion Floor & Obstacles");
-    let hud_handle = vr.create_overlay("vrfusion.radar_hud", "VRFusion Room Radar HUD");
-    let cam_handle = vr.create_overlay("vrfusion.kinect_cam", "VRFusion Kinect Camera");
+    let floor_handle = vr.create_overlay("vrfusion.floor_grid", hud_text::FLOOR_OVERLAY_NAME);
+    let hud_handle = vr.create_overlay("vrfusion.radar_hud", hud_text::RADAR_OVERLAY_NAME);
+    let cam_handle = vr.create_overlay("vrfusion.kinect_cam", hud_text::CAMERA_OVERLAY_NAME);
 
     if let Some(h) = floor_handle {
         vr.set_width(h, 4.0);
@@ -734,8 +727,8 @@ fn main() {
                         render_radar_hud(&mut hud_canvas, &pkt, alert_dist);
                     } else {
                         hud_canvas.clear(14, 17, 26, 220);
-                        hud_canvas.draw_text(12, 12, "VRFUSION ROOM RADAR", 2, 0, 230, 255, 255);
-                        hud_canvas.draw_text(12, 44, "NO CURRENT RADAR DATA", 2, 255, 195, 90, 255);
+                        hud_canvas.draw_text(12, 12, hud_text::RADAR_TITLE, 2, 0, 230, 255, 255);
+                        hud_canvas.draw_text(12, 44, hud_text::RADAR_NO_DATA, 2, 255, 195, 90, 255);
                     }
                     rendered_live_hud = radar_live;
                     vr.set_raw(h, &hud_canvas.buf, hud_canvas.w as u32, hud_canvas.h as u32);

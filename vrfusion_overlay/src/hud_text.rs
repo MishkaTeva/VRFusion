@@ -1,0 +1,62 @@
+//! User-facing copy for the OpenVR overlay. Radar uses the built-in ASCII bitmap font.
+
+pub(super) const FLOOR_OVERLAY_NAME: &str = "VRFusion Floor & Obstacles";
+pub(super) const RADAR_OVERLAY_NAME: &str = "VRFusion Room Radar HUD";
+pub(super) const CAMERA_OVERLAY_NAME: &str = "VRFusion Kinect Camera";
+pub(super) const RADAR_TITLE: &str = "VRFUSION ROOM RADAR";
+pub(super) const RADAR_NO_DATA: &str = "NO CURRENT RADAR DATA";
+
+pub(super) fn object_near(meters: f32) -> String {
+    format!("OBJECT NEAR: {meters:.2}M")
+}
+
+pub(super) fn obstacle(meters: Option<f32>) -> String {
+    match meters {
+        Some(value) => format!("OBS:{value:.2}M"),
+        None => "OBS:NONE".to_string(),
+    }
+}
+
+pub(super) fn height(meters: f32) -> String {
+    format!("HGT:{meters:.2}M")
+}
+
+pub(super) fn tilt(degrees: f32) -> String {
+    format!("TLT:{degrees:+.0}")
+}
+
+pub(super) fn kinect(tracked: bool) -> &'static str {
+    if tracked { "KIN:OK" } else { "KIN:--" }
+}
+
+pub(super) fn imu(alive: bool) -> &'static str {
+    if alive { "IMU:OK" } else { "IMU:--" }
+}
+
+pub(super) fn hand(meters: f32, warning: bool) -> String {
+    if warning {
+        format!("FLOOR CLOSE: {meters:.2}M")
+    } else {
+        format!("FLOOR: 0.00M  HAND: {meters:.2}M")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hud_copy_preserves_values_and_placeholders() {
+        assert_eq!(object_near(0.55), "OBJECT NEAR: 0.55M");
+        assert_eq!(obstacle(Some(1.0)), "OBS:1.00M");
+        assert_eq!(obstacle(None), "OBS:NONE");
+        assert_eq!(height(-0.5), "HGT:-0.50M");
+        assert_eq!(tilt(5.2), "TLT:+5");
+        assert_eq!(kinect(true), "KIN:OK");
+        assert_eq!(kinect(false), "KIN:--");
+        assert_eq!(imu(true), "IMU:OK");
+        assert_eq!(imu(false), "IMU:--");
+        assert_eq!(hand(0.25, true), "FLOOR CLOSE: 0.25M");
+        assert_eq!(hand(1.25, false), "FLOOR: 0.00M  HAND: 1.25M");
+    }
+}
