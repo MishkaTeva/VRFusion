@@ -27,6 +27,7 @@ pub(crate) enum Status {
 struct Target {
     serial: String,
     ip: Option<IpAddr>,
+    discover_port: bool,
 }
 
 pub(crate) fn allowed_wifi_ip(ip: IpAddr) -> bool {
@@ -40,6 +41,7 @@ pub(crate) fn allowed_wifi_ip(ip: IpAddr) -> bool {
 impl Target {
     fn parse(value: &str) -> Option<Self> {
         let value = value.trim();
+        let discover_port = value.parse::<IpAddr>().is_ok();
         let endpoint = value.parse::<SocketAddr>().ok().or_else(|| {
             value
                 .parse::<IpAddr>()
@@ -51,6 +53,7 @@ impl Target {
             return (endpoint.port() != 0 && allowed_wifi_ip(ip)).then(|| Self {
                 serial: endpoint.to_string(),
                 ip: Some(ip),
+                discover_port,
             });
         }
         // USB IDs are only matched literally and never passed to adb connect.
@@ -63,6 +66,7 @@ impl Target {
         .then(|| Self {
             serial: value.to_owned(),
             ip: None,
+            discover_port: false,
         })
     }
 }
@@ -218,19 +222,74 @@ fn transport(reply: &Reply) -> Transport {
     }
 }
 
+fn wireless_service(text: &str, ip: IpAddr) -> Option<(String, String)> {
+    const SERVICE: &str = "_adb-tls-connect._tcp";
+    let mut matched = None;
+    for row in text.lines() {
+        let parts: Vec<_> = row.split_ascii_whitespace().collect();
+        let [label, service, address] = parts.as_slice() else { continue };
+        if service.trim_end_matches('.') != SERVICE { continue; }
+        let Ok(address) = address.parse::<SocketAddr>() else { continue };
+        if address.ip() != ip || address.port() == 0 { continue; }
+        let label = label.trim_end_matches('.');
+        if label.len() > 63 || !label.starts_with("adb-") ||
+            !label.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')) { continue; }
+        let candidate = (format!("{label}.{SERVICE}"), address.to_string());
+        if matched.as_ref().is_some_and(|existing| existing != &candidate) { return None; }
+        matched = Some(candidate);
+    }
+    matched
+}
+
+pub(crate) fn matches_connected_target(value: &str, endpoint: &str, ip: Option<IpAddr>) -> bool {
+    Target::parse(value).is_some_and(|target| target.ip == ip && (target.serial == endpoint || target.discover_port && (
+        endpoint.parse::<SocketAddr>().is_ok_and(|addr| Some(addr.ip()) == ip && addr.port() != 0) ||
+        endpoint.strip_suffix("._adb-tls-connect._tcp").is_some_and(|label| label.starts_with("adb-") && label.len() <= 63 &&
+            label.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')))
+    )))
+}
+
 fn probe_target(target: &Target, mut adb: impl FnMut(&[&str]) -> io::Result<Reply>) -> Status {
     let get_state = ["-s", &target.serial, "get-state"];
     let result = (|| {
+        let mut serial = target.serial.clone();
         let mut current = transport(&adb(&get_state)?);
         if matches!(current, Transport::Missing | Transport::Offline) && target.ip.is_some() {
-            // Connect only to the explicitly configured endpoint. Do not select devices/mDNS
-            // matches, change adbd mode, disconnect other transports, or attempt pairing.
-            let reply = adb(&["connect", &target.serial])?;
-            current = if transport(&reply) == Transport::Unauthorized {
-                Transport::Unauthorized
+            // Prefer a paired, advertised TLS endpoint for bare IP input. A
+            // closed legacy port 5555 must not delay an already connected phone.
+            let discovered = if target.discover_port { adb(&["mdns", "services"]).ok()
+                .filter(|reply| reply.success)
+                .and_then(|reply| wireless_service(&reply.text, target.ip.unwrap())) } else { None };
+            if let Some((service, endpoint)) = discovered {
+                serial = service;
+                current = transport(&adb(&["-s", &serial, "get-state"])?);
+                if matches!(current, Transport::Missing | Transport::Offline) {
+                    // ADB may know the same phone by either service name or IP:port.
+                    current = transport(&adb(&["-s", &endpoint, "get-state"])?);
+                    if matches!(current, Transport::Missing | Transport::Offline) {
+                        current = if transport(&adb(&["connect", &endpoint])?) == Transport::Unauthorized {
+                            Transport::Unauthorized
+                        } else {
+                            transport(&adb(&["-s", &endpoint, "get-state"])?)
+                        };
+                        // Some ADB versions expose only the mDNS name after connecting.
+                        if matches!(current, Transport::Missing | Transport::Offline) {
+                            current = transport(&adb(&["-s", &serial, "get-state"])?);
+                        } else {
+                            serial = endpoint;
+                        }
+                    } else {
+                        serial = endpoint;
+                    }
+                }
             } else {
-                transport(&adb(&get_state)?)
-            };
+                // Explicit IP:port or legacy 5555 fallback. Never pair here.
+                current = if transport(&adb(&["connect", &target.serial])?) == Transport::Unauthorized {
+                    Transport::Unauthorized
+                } else {
+                    transport(&adb(&get_state)?)
+                };
+            }
         }
         Ok(match current {
             Transport::Unauthorized => Status::Unauthorized,
@@ -238,13 +297,13 @@ fn probe_target(target: &Target, mut adb: impl FnMut(&[&str]) -> io::Result<Repl
             Transport::Missing => Status::Waiting,
             Transport::Device => {
                 let (battery, charging) =
-                    adb(&["-s", &target.serial, "shell", "dumpsys", "battery"])
+                    adb(&["-s", &serial, "shell", "dumpsys", "battery"])
                         .ok()
                         .filter(|reply| reply.success)
                         .map(|reply| parse_battery(&reply.text))
                         .unwrap_or_default();
                 Status::Connected {
-                    endpoint: target.serial.clone(),
+                    endpoint: serial,
                     ip: target.ip,
                     battery,
                     charging,
@@ -345,6 +404,7 @@ mod tests {
                     false,
                     "error: device not found",
                 ),
+                ("mdns services", false, "not available"),
                 (
                     "connect 192.0.2.6:5555",
                     true,
@@ -400,6 +460,53 @@ mod tests {
             ),
             Status::Unauthorized
         );
+    }
+
+    #[test]
+    fn bare_ip_reuses_the_authorized_wireless_service_name() {
+        let rows = "adb-unrelated _adb-tls-connect._tcp. 192.0.2.60:30033\n\
+                    adb-phone _adb-tls-pairing._tcp. 192.0.2.6:30011\n\
+                    adb-phone _adb-tls-connect._tcp. 192.0.2.6:38587\n";
+        let status = scripted("192.0.2.6", &[
+            ("-s 192.0.2.6:5555 get-state", false, "not found"),
+            ("mdns services", true, rows),
+            ("-s adb-phone._adb-tls-connect._tcp get-state", true, "device"),
+            ("-s adb-phone._adb-tls-connect._tcp shell dumpsys battery", true, "level: 55"),
+        ]);
+        let Status::Connected { endpoint, ip, battery, .. } = status else { panic!("not connected") };
+        assert_eq!(battery, Some(55));
+        assert!(matches_connected_target("192.0.2.6", &endpoint, ip));
+        assert!(!matches_connected_target("192.0.2.7", &endpoint, ip));
+        assert!(!matches_connected_target("192.0.2.6:5555", &endpoint, ip));
+    }
+
+    #[test]
+    fn wireless_discovery_rejects_ambiguous_services_and_pairing_only() {
+        let ip = "192.0.2.6".parse().unwrap();
+        let one = "adb-phone _adb-tls-connect._tcp. 192.0.2.6:38587";
+        assert!(wireless_service(&format!("{one}\n{one}"), ip).is_some());
+        assert!(wireless_service(&format!("{one}\nadb-phone _adb-tls-connect._tcp. 192.0.2.6:38588"), ip).is_none());
+        assert!(wireless_service("adb-phone _adb-tls-pairing._tcp. 192.0.2.6:38587", ip).is_none());
+        assert!(wireless_service("adb-phone _adb-tls-connect._tcp. 192.0.2.60:38587", ip).is_none());
+    }
+
+    #[test]
+    fn bare_ip_retries_only_the_new_advertised_port() {
+        for (port, rows, read, connect, battery) in [
+            (38587, "adb-phone _adb-tls-connect._tcp. 192.0.2.6:38587", "-s 192.0.2.6:38587 get-state", "connect 192.0.2.6:38587", "-s 192.0.2.6:38587 shell dumpsys battery"),
+            (39501, "adb-phone _adb-tls-connect._tcp. 192.0.2.6:39501", "-s 192.0.2.6:39501 get-state", "connect 192.0.2.6:39501", "-s 192.0.2.6:39501 shell dumpsys battery"),
+        ] {
+            let status = scripted("192.0.2.6", &[
+                ("-s 192.0.2.6:5555 get-state", false, "offline"),
+                ("mdns services", true, rows),
+                ("-s adb-phone._adb-tls-connect._tcp get-state", false, "not found"),
+                (read, false, "not found"),
+                (connect, true, "connected"),
+                (read, true, "device"),
+                (battery, true, "level: 55"),
+            ]);
+            assert!(matches!(status, Status::Connected { endpoint, .. } if endpoint == format!("192.0.2.6:{port}")));
+        }
     }
 
     #[test]

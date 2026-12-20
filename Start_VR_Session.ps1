@@ -194,17 +194,80 @@ function Confirm-IPv4([string]$Address) {
     return $parsed.ToString()
 }
 
+function Invoke-SessionAdb([string]$Executable, [string[]]$Arguments, [int]$TimeoutMs = 5000,
+                          [switch]$FinishOnStop, [switch]$ExitCodeOnly) {
+    if (!$FinishOnStop -and (Test-Cancelled)) {
+        return [pscustomobject]@{ Code = 124; Lines = @(); Cancelled = $true }
+    }
+    $psi = [Diagnostics.ProcessStartInfo]::new()
+    $psi.FileName = $Executable
+    # Windows PowerShell 5.1 lacks ArgumentList. Quote each native argument,
+    # including the single remote shell command, without invoking a PC shell.
+    $psi.Arguments = ($Arguments | ForEach-Object {
+        '"' + ($_ -replace '(\\*)"', '$1$1\"' -replace '(\\+)$', '$1$1') + '"'
+    }) -join ' '
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    $client = [Diagnostics.Process]::Start($psi)
+    try {
+        $stdout = $client.StandardOutput.ReadToEndAsync()
+        $stderr = $client.StandardError.ReadToEndAsync()
+        while ($true) {
+            if ($client.HasExited -and ($ExitCodeOnly -or ($stdout.IsCompleted -and $stderr.IsCompleted))) {
+                # Once the ADB client exits, forward ownership comes from its
+                # exit code; a daemon holding a pipe cannot hide that ACK.
+                $lines = if (!$ExitCodeOnly) { @($stdout.GetAwaiter().GetResult() -split '\r?\n') }
+                return [pscustomobject]@{ Code = $client.ExitCode; Lines = $lines; Cancelled = $false }
+            }
+            $cancelled = !$FinishOnStop -and (Test-Cancelled)
+            if ($cancelled -or $timer.ElapsedMilliseconds -ge $TimeoutMs) {
+                if (!$client.HasExited) {
+                    try { $client.Kill() }
+                    catch { if (!$client.HasExited) { throw } }
+                    if (!$client.WaitForExit(500)) { throw 'The VRFusion ADB client did not exit after cancellation.' }
+                }
+                if (!$cancelled) { Write-Warning "ADB command timed out after $($TimeoutMs) ms." }
+                return [pscustomobject]@{ Code = 124; Lines = @(); Cancelled = $cancelled }
+            }
+            Start-Sleep -Milliseconds 40
+        }
+    } finally {
+        $client.StandardOutput.Dispose()
+        $client.StandardError.Dispose()
+        $client.Dispose()
+    }
+}
+
 function Get-AdbDevices([string]$Adb) {
-    $rows = @(& $Adb devices)
-    if ($LASTEXITCODE -eq 0) {
-        $rows | ForEach-Object {
+    $reply = Invoke-SessionAdb $Adb @('devices')
+    # A slow ADB startup can exceed the first deadline. Re-read once without
+    # pairing, reconnecting, or accepting a different configured device.
+    if ($reply.Code -eq 124 -and !$reply.Cancelled -and !(Test-Cancelled)) {
+        $reply = Invoke-SessionAdb $Adb @('devices')
+    }
+    if ($reply.Code -eq 0) {
+        $reply.Lines | ForEach-Object {
             if ($_ -match '^(\S+)\s+device(?:\s|$)') { $matches[1] }
         }
     }
 }
 
 function Find-ConnectedPhone([string[]]$Devices, [string]$Address) {
-    $Devices | Where-Object { $_ -match ('^{0}:\d+$' -f [regex]::Escape($Address)) } | Select-Object -First 1
+    $matched = @($Devices | Where-Object { $_ -match ('^{0}:\d{{1,5}}$' -f [regex]::Escape($Address)) } | Select-Object -Unique)
+    if ($matched.Count -eq 1) { return $matched[0] }
+}
+
+function Find-WirelessDebugService([string[]]$Rows, [string]$Address) {
+    $pattern = '^\s*(adb-[a-zA-Z0-9_-]{{1,59}})\.?\s+_adb-tls-connect\._tcp\.?\s+({0}:(\d{{1,5}}))\s*$' -f [regex]::Escape($Address)
+    $services = @($Rows | ForEach-Object {
+        if ($_ -cmatch $pattern -and [int]$matches[3] -ge 1 -and [int]$matches[3] -le 65535) {
+            "$($matches[1])._adb-tls-connect._tcp|$($matches[2])"
+        }
+    } | Select-Object -Unique)
+    if ($services.Count -eq 1) { return ($services[0] -split '\|', 2) }
 }
 
 function Stop-OwnedProcess($Process) {
@@ -274,29 +337,35 @@ try {
         $PhoneAddress = Confirm-IPv4 $PhoneAddress
         if ($hasAdb) {
             $serial = Find-ConnectedPhone $devices $PhoneAddress
-            if (!$serial) {
-                & $adb connect "$($PhoneAddress):5555" | Out-Null
-                $serial = Find-ConnectedPhone @(Get-AdbDevices $adb) $PhoneAddress
-            }
+            $endpoint = $null
             if (!$serial -and !(Test-Cancelled)) {
-                $mdnsRows = @(& $adb mdns services)
-                if ($LASTEXITCODE -eq 0) {
-                    $endpointPattern = '_adb-tls-connect\._tcp\.?\s+({0}:\d+)(?:\s|$)' -f [regex]::Escape($PhoneAddress)
-                    $endpoint = $mdnsRows | ForEach-Object {
-                        if ($_ -match $endpointPattern) { $matches[1] }
-                    } | Select-Object -First 1
+                $mdns = Invoke-SessionAdb $adb @('mdns', 'services')
+                if ($mdns.Code -eq 0) {
+                    $service, $endpoint = Find-WirelessDebugService $mdns.Lines $PhoneAddress
                     if ($endpoint) {
-                        & $adb connect $endpoint | Out-Null
-                        $serial = Find-ConnectedPhone @(Get-AdbDevices $adb) $PhoneAddress
+                        $devices = @(Get-AdbDevices $adb)
+                        if ($service -notin $devices -and $endpoint -notin $devices -and !(Test-Cancelled)) {
+                            $null = Invoke-SessionAdb $adb @('connect', $endpoint) -ExitCodeOnly
+                            if (!(Test-Cancelled)) { $devices = @(Get-AdbDevices $adb) }
+                        }
+                        if ($service -cin $devices) { $serial = $service }
+                        elseif ($endpoint -cin $devices) { $serial = $endpoint }
                     }
                 }
             }
+            if (!$serial -and !$endpoint -and !(Test-Cancelled)) {
+                $null = Invoke-SessionAdb $adb @('connect', "$($PhoneAddress):5555") -ExitCodeOnly
+                if (!(Test-Cancelled)) { $serial = Find-ConnectedPhone @(Get-AdbDevices $adb) $PhoneAddress }
+            }
         }
     }
+    if (Test-Cancelled) { exit 0 }
     if (!$PhoneAddress -and $serial) {
         if ($serial -match '^(\d+\.\d+\.\d+\.\d+):\d+$') { $PhoneAddress = $matches[1] }
         else {
-            $deviceIp = (& $adb -s $serial shell 'ip -4 addr show wlan0') -join ' '
+            $reply = Invoke-SessionAdb $adb @('-s', $serial, 'shell', 'ip -4 addr show wlan0')
+            if ($reply.Cancelled) { exit 0 }
+            $deviceIp = $reply.Lines -join ' '
             if ($deviceIp -match '\binet\s+(\d+\.\d+\.\d+\.\d+)/') { $PhoneAddress = $matches[1] }
         }
     }
@@ -321,15 +390,19 @@ try {
             # ADB TCP cannot forward the phone-to-PC UDP IMU channel.
             foreach ($port in @(6004, 9552)) {
                 if (Test-Cancelled) { exit 0 }
-                & $adb -s $serial forward --no-rebind "tcp:$port" "tcp:$port" | Out-Null
-                if ($LASTEXITCODE -ne 0) { throw "Cannot create ADB TCP forward for port $port." }
+                # Let a quick in-flight create return its ACK before cleanup.
+                # If it times out, never assume ownership of an unconfirmed mapping.
+                $reply = Invoke-SessionAdb $adb @('-s', $serial, 'forward', '--no-rebind', "tcp:$port", "tcp:$port") -TimeoutMs 3000 -FinishOnStop -ExitCodeOnly
+                if ($reply.Code -eq 124) { throw "ADB did not confirm the TCP forward for port $port; mapping ownership is unknown." }
+                if ($reply.Code -ne 0) { throw "Cannot create ADB TCP forward for port $port." }
                 $forwards += $port
             }
             $target = 'tcp://127.0.0.1:6004'
         }
         if (Test-Cancelled) { exit 0 }
-        & $adb -s $serial shell "input keyevent KEYCODE_WAKEUP; wm dismiss-keyguard; am start -n com.vrfusion.tracker/.MainActivity && am start-foreground-service -a com.vrfusion.tracker.START -n com.vrfusion.tracker/.VRFusionService --es extra_ip $PcAddress" | Out-Null
-        if ($LASTEXITCODE -ne 0) { throw 'ADB could not launch VRFusion on the phone.' }
+        $reply = Invoke-SessionAdb $adb @('-s', $serial, 'shell', "input keyevent KEYCODE_WAKEUP; wm dismiss-keyguard; am start -n com.vrfusion.tracker/.MainActivity && am start-foreground-service -a com.vrfusion.tracker.START -n com.vrfusion.tracker/.VRFusionService --es extra_ip $PcAddress") -ExitCodeOnly
+        if ($reply.Cancelled) { exit 0 }
+        if ($reply.Code -ne 0) { throw 'ADB could not launch VRFusion on the phone.' }
     } else {
         Write-Host "Using Wi-Fi: open VRFusion on $PhoneAddress and configure the PC address on the phone."
     }
@@ -444,8 +517,8 @@ try {
         try { Stop-OwnedProcess $overlayProcess } catch { Write-Warning $_; $result = 1 }
         foreach ($port in $forwards) {
             try {
-                & $adb -s $serial forward --remove "tcp:$port" | Out-Null
-                if ($LASTEXITCODE -ne 0) { throw "Cannot remove ADB TCP forward for port $port." }
+                $reply = Invoke-SessionAdb $adb @('-s', $serial, 'forward', '--remove', "tcp:$port") -TimeoutMs 2000 -FinishOnStop -ExitCodeOnly
+                if ($reply.Code -ne 0) { throw "Cannot remove ADB TCP forward for port $port." }
             } catch { Write-Warning "Cannot remove ADB TCP forward for port $($port): $_"; $result = 1 }
         }
         if ($isWindowsHost) {

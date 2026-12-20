@@ -47,8 +47,8 @@ if args == ["devices"]:
         if (directory / "connected").exists():
             print("192.0.2.33:38587\tdevice")
 elif args == ["mdns", "services"]:
-    print("other _adb-tls-connect._tcp. 192.0.2.88:39111")
-    print("wanted _adb-tls-connect._tcp. 192.0.2.33:38587")
+    print("adb-other _adb-tls-connect._tcp. 192.0.2.88:39111")
+    print("adb-wanted _adb-tls-connect._tcp. 192.0.2.33:38587")
 elif args == ["connect", "192.0.2.33:38587"]:
     (directory / "connected").touch()
 elif "ip -4 addr show wlan0" in args:
@@ -115,6 +115,28 @@ class UiSelection(unittest.TestCase):
             result = self.invoke(batch)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("not found", result.stderr)
+
+    def test_wireless_discovery_selects_only_unique_connect_service(self):
+        script = self.root / "check-discovery.ps1"
+        script.write_text(r'''
+param([string]$Launcher)
+$ErrorActionPreference = 'Stop'
+$tokens = $null; $errors = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($Launcher, [ref]$tokens, [ref]$errors)
+if ($errors.Count) { throw $errors[0] }
+$node = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq 'Find-WirelessDebugService' }, $false)
+. ([scriptblock]::Create($node.Extent.Text))
+$wanted = 'adb-phone _adb-tls-connect._tcp. 192.0.2.6:38587'
+$other = 'adb-other _adb-tls-connect._tcp. 192.0.2.60:38587'
+$pair = 'adb-phone _adb-tls-pairing._tcp. 192.0.2.6:39999'
+$name, $port = Find-WirelessDebugService @($wanted, $other, $pair, $wanted) '192.0.2.6'
+if ($name -cne 'adb-phone._adb-tls-connect._tcp' -or $port -ne '192.0.2.6:38587') { throw 'Wrong connection service' }
+if (Find-WirelessDebugService @($wanted, $wanted.Replace('38587', '38588')) '192.0.2.6') { throw 'Ambiguous service selected' }
+if (Find-WirelessDebugService @($pair, $other, $wanted.Replace('38587', '65536')) '192.0.2.6') { throw 'Unusable service selected' }
+''', encoding="ascii")
+        result = subprocess.run([PWSH, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+                                 str(script), str(self.launcher)], capture_output=True, text=True, timeout=15)
+        self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
 
 
 @unittest.skipUnless(sys.platform.startswith("linux") and PWSH, "requires Linux and pwsh")
@@ -332,6 +354,77 @@ public class MockEncoder {
 """)
         subprocess.run(self.shell(compiler, "-Source", str(source), "-Path", str(self.encoder)), check=True, timeout=15)
 
+    def install_adb_fixture(self, mode):
+        adb_dir = self.root / "platform-tools"
+        adb_dir.mkdir()
+        (self.root / "adb-mode").write_text(mode)
+        source = self.root / "adb_mock.cs"
+        source.write_text(r'''
+using System;
+using System.Diagnostics;
+using System.IO;
+using System.Threading;
+public class MockAdb {
+    public static void Main(string[] args) {
+        var root = Path.GetFullPath(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, ".."));
+        if (args.Length == 1 && args[0] == "pipe-holder") {
+            Thread.Sleep(Timeout.Infinite);
+            return;
+        }
+        var mode = File.ReadAllText(Path.Combine(root, "adb-mode"));
+        File.AppendAllText(Path.Combine(root, "adb-args"), String.Join("|", args) + "\n");
+        bool listing = args.Length == 1 && args[0] == "devices";
+        if (listing && mode == "slow-first-list") {
+            var first = Path.Combine(root, "first-list");
+            if (!File.Exists(first)) {
+                File.WriteAllText(first, "1");
+                Thread.Sleep(Timeout.Infinite);
+            }
+        }
+        bool removal = args.Length == 5 && args[3] == "--remove";
+        bool creating = args.Length == 6 && args[3] == "--no-rebind";
+        if ((listing && mode == "hang-devices") || (removal && mode == "hang-cleanup" && args[4] == "tcp:6004")) {
+            File.WriteAllText(Path.Combine(root, "adb-hang.pid"), Process.GetCurrentProcess().Id.ToString());
+            Thread.Sleep(Timeout.Infinite);
+        }
+        if (creating && mode == "slow-forward" && args[4] == "tcp:6004") {
+            File.WriteAllText(Path.Combine(root, "forward-started"), "1");
+            Thread.Sleep(1500);
+        }
+        if (creating && mode == "inherit-pipe" && args[4] == "tcp:6004") {
+            var start = new ProcessStartInfo(Process.GetCurrentProcess().MainModule.FileName, "pipe-holder");
+            start.UseShellExecute = false;
+            start.CreateNoWindow = true;
+            using (var child = Process.Start(start)) {
+                File.WriteAllText(Path.Combine(root, "adb-hang.pid"), child.Id.ToString());
+            }
+        }
+        if (mode == "rotated-wireless") {
+            if (listing) Console.WriteLine("List of devices attached\nMockUSB\tdevice" +
+                (File.Exists(Path.Combine(root, "new-port")) ? "\n192.0.2.33:39501\tdevice" : ""));
+            if (args.Length == 2 && args[0] == "mdns" && args[1] == "services")
+                Console.WriteLine("adb-new _adb-tls-connect._tcp. 192.0.2.33:39501");
+            if (args.Length == 2 && args[0] == "connect" && args[1] == "192.0.2.33:39501")
+                File.WriteAllText(Path.Combine(root, "new-port"), "1");
+        } else if (listing) Console.WriteLine("List of devices attached\nMockUSB\tdevice");
+    }
+}
+''', encoding="ascii")
+        subprocess.run(self.shell(self.root / "compile.ps1", "-Source", str(source), "-Path", str(adb_dir / "adb.exe")),
+                       check=True, timeout=15)
+        self.mock_launcher.write_text(WRAPPER.replace("-PhoneAddress $Phone", "-PhoneAddress $Phone -AdbSerial MockUSB"))
+
+    def wait_adb_pid(self, launcher):
+        until = time.monotonic() + 10
+        pidfile = self.root / "adb-hang.pid"
+        while time.monotonic() < until:
+            if pidfile.exists() and (pid := pidfile.read_text().strip()).isdigit():
+                return int(pid)
+            if launcher.poll() is not None:
+                self.fail(launcher.communicate()[0])
+            time.sleep(0.02)
+        self.fail("mock ADB did not reach blocked command")
+
     def shell(self, script, *args):
         return ["powershell.exe", "-NoProfile", "-NonInteractive", "-File", str(script), *args]
 
@@ -407,6 +500,110 @@ public class MockEncoder {
 
         self.addCleanup(close)
         return lambda millis: api.WaitForSingleObject(handle, millis) == 0
+
+    def test_stop_interrupts_hung_adb_discovery(self):
+        self.install_adb_fixture("hang-devices")
+        launcher = self.start()
+        wait = self.encoder_handle(self.wait_adb_pid(launcher))
+        before = time.monotonic()
+        stopped = self.stop()
+        launch_output, _ = launcher.communicate(timeout=5)
+        self.assertEqual(stopped.returncode, 0, (stopped.stdout, stopped.stderr, launch_output))
+        self.assertIn("status=stopped", stopped.stdout)
+        self.assertLess(time.monotonic() - before, 4)
+        self.assertTrue(wait(0))
+        self.assertEqual(launcher.wait(timeout=5), 0)
+        self.assertFalse((self.root / "encoder.pid").exists())
+
+    def test_wireless_start_resolves_rotated_port_without_switching_explicit_serial(self):
+        self.install_adb_fixture("rotated-wireless")
+        adb_args = self.root / "adb-args"
+        self.mock_launcher.write_text(WRAPPER.replace("-PhoneAddress $Phone",
+            "-PhoneAddress $Phone -AdbSerial adb-old._adb-tls-connect._tcp"))
+        exact = self.start()
+        self.assertIn("Selected ADB device", exact.communicate(timeout=10)[0])
+        self.assertNotEqual(exact.returncode, 0)
+        self.assertEqual(adb_args.read_text().splitlines(), ["devices"])
+
+        self.mock_launcher.write_text(WRAPPER)
+        automatic = self.start()
+        self.wait_encoder_pid(automatic)
+        stopped = self.stop()
+        self.assertEqual(stopped.returncode, 0, (stopped.stdout, stopped.stderr))
+        automatic.communicate(timeout=7)
+        self.assertEqual(automatic.returncode, 0)
+        rows = adb_args.read_text().splitlines()
+        self.assertEqual([row for row in rows if row.startswith("connect|")], ["connect|192.0.2.33:39501"])
+        self.assertEqual([row.split("|")[:3] for row in rows if "|shell|" in row],
+                         [["-s", "192.0.2.33:39501", "shell"]])
+        self.assertFalse(any("|forward|" in row for row in rows))
+
+    def test_stop_reports_hung_adb_cleanup_and_still_removes_other_owned_port(self):
+        from concurrent.futures import ThreadPoolExecutor
+        self.install_adb_fixture("hang-cleanup")
+        launcher = self.start()
+        wait_encoder = self.encoder_handle(self.wait_encoder_pid(launcher))
+        before = time.monotonic()
+        with ThreadPoolExecutor() as pool:
+            stopping = pool.submit(self.stop)
+            wait_adb = self.encoder_handle(self.wait_adb_pid(launcher))
+            stopped = stopping.result(timeout=12)
+        self.assertEqual(stopped.returncode, 1, (stopped.stdout, stopped.stderr))
+        self.assertIn("status=failed", stopped.stdout)
+        self.assertLess(time.monotonic() - before, 8)
+        self.assertTrue(wait_encoder(0))
+        self.assertTrue(wait_adb(0))
+        self.assertEqual(launcher.wait(timeout=5), 1)
+        rows = (self.root / "adb-args").read_text().splitlines()
+        shell = next(row for row in rows if row.startswith("-s|MockUSB|shell|"))
+        self.assertEqual(shell.count("|"), 3)  # One remote command, no Windows shell re-interpretation.
+        self.assertTrue(shell.endswith("--es extra_ip 192.0.2.99"))
+        removal = [row for row in rows if "|--remove|" in row]
+        self.assertEqual(removal, ["-s|MockUSB|forward|--remove|tcp:6004", "-s|MockUSB|forward|--remove|tcp:9552"])
+
+    def test_stop_during_forward_creation_removes_only_acknowledged_port(self):
+        self.install_adb_fixture("slow-forward")
+        launcher = self.start()
+        marker = self.root / "forward-started"
+        until = time.monotonic() + 8
+        while not marker.exists() and launcher.poll() is None and time.monotonic() < until:
+            time.sleep(0.02)
+        self.assertTrue(marker.exists())
+        stopped = self.stop()
+        launch_output, _ = launcher.communicate(timeout=6)
+        self.assertEqual(stopped.returncode, 0, (stopped.stdout, stopped.stderr, launch_output))
+        self.assertIn("status=stopped", stopped.stdout)
+        self.assertEqual(launcher.returncode, 0)
+        self.assertFalse((self.root / "encoder.pid").exists())
+        rows = (self.root / "adb-args").read_text().splitlines()
+        self.assertEqual([row for row in rows if "|forward|" in row], [
+            "-s|MockUSB|forward|--no-rebind|tcp:6004|tcp:6004", "-s|MockUSB|forward|--remove|tcp:6004",
+        ])
+
+    def test_device_listing_recovers_from_one_timeout_without_reconnecting(self):
+        self.install_adb_fixture("slow-first-list")
+        launcher = self.start()
+        self.encoder_handle(self.wait_encoder_pid(launcher))
+        stopped = self.stop()
+        self.assertEqual(stopped.returncode, 0, (stopped.stdout, stopped.stderr))
+        self.assertEqual(launcher.wait(timeout=5), 0)
+        rows = (self.root / "adb-args").read_text().splitlines()
+        self.assertEqual(rows.count("devices"), 2)
+        self.assertFalse(any(row.startswith("connect|") for row in rows))
+
+    def test_forward_ack_is_not_blocked_by_a_process_holding_adb_output(self):
+        self.install_adb_fixture("inherit-pipe")
+        launcher = self.start()
+        wait_daemon = self.encoder_handle(self.wait_adb_pid(launcher))
+        wait_encoder = self.encoder_handle(self.wait_encoder_pid(launcher))
+        stopped = self.stop()
+        self.assertEqual(stopped.returncode, 0, (stopped.stdout, stopped.stderr))
+        self.assertIn("status=stopped", stopped.stdout)
+        self.assertTrue(wait_encoder(0))
+        self.assertFalse(wait_daemon(0))  # Stop never kills the peer holding the streams.
+        self.assertEqual(launcher.wait(timeout=5), 0)
+        rows = (self.root / "adb-args").read_text().splitlines()
+        self.assertIn("-s|MockUSB|forward|--remove|tcp:6004", rows)
 
     def test_stop_from_batch_with_different_temp(self):
         foreign_dir = self.root / "foreign"

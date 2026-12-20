@@ -506,7 +506,7 @@ fn apply_adb_snapshot(st: &mut AppState, status: AdbStatus, preview: bool) -> Ad
     st.batt_charging = false;
     let status = if preview || st.adb_target.is_empty() { AdbStatus::Disabled } else { status };
     if let AdbStatus::Connected { endpoint, ip, battery, charging } = &status {
-        if !exact_adb_target(&st.adb_target).is_some_and(|(current, target_ip)| current == *endpoint && target_ip == *ip) {
+        if !adb_auto::matches_connected_target(&st.adb_target, endpoint, *ip) {
             st.phone_connected = st.imu_alive;
             return AdbStatus::Waiting;
         }
@@ -524,9 +524,18 @@ fn start_destination(st: &AppState) -> Option<(Option<String>, Option<String>)> 
         return Some((None, None)); // Explicit single-USB mode.
     }
     let (target, ip) = exact_adb_target(&st.adb_target)?;
-    let serial = (st.serial == target).then(|| st.serial.clone());
-    if serial.is_none() && ip.is_none() { return None; }
-    Some((serial, ip.map(|ip| ip.to_string())))
+    // A bare IP authorizes fresh discovery, not a particular ADB transport.
+    // Android can replace the cached service name or port before Start runs.
+    if let Ok(address) = st.adb_target.parse::<IpAddr>() {
+        return Some((None, Some(address.to_string())));
+    }
+    // An explicitly configured port is a strict choice. Never turn it into
+    // bare-IP discovery because the local ADB status is stale or unready.
+    if let Some(address) = ip {
+        return Some((Some(target), Some(address.to_string())));
+    }
+    let serial = adb_auto::matches_connected_target(&st.adb_target, &st.serial, ip).then(|| st.serial.clone());
+    serial.map(|serial| (Some(serial), None))
 }
 
 fn exact_adb_target(value: &str) -> Option<(String, Option<IpAddr>)> {
@@ -2299,6 +2308,24 @@ mod tests {
     }
 
     #[test]
+    fn bare_wifi_ip_is_resolved_fresh_but_an_explicit_endpoint_is_pinned() {
+        let mut st = AppState::default();
+        st.adb_target = "192.0.2.10".into();
+        for cached in ["adb-old._adb-tls-connect._tcp", "192.0.2.10:38587"] {
+            st.serial = cached.into();
+            assert_eq!(start_destination(&st), Some((None, Some("192.0.2.10".into()))));
+        }
+        st.adb_target = "192.0.2.10:38587".into();
+        for cached in ["", "192.0.2.10:39501", "192.0.2.10:38587"] {
+            st.serial = cached.into();
+            assert_eq!(
+                start_destination(&st),
+                Some((Some("192.0.2.10:38587".into()), Some("192.0.2.10".into())))
+            );
+        }
+    }
+
+    #[test]
     fn exact_adb_selection_rejects_flags_and_invalid_endpoints() {
         let wifi = exact_adb_target("192.0.2.10:5555").unwrap();
         assert_eq!(wifi.0, "192.0.2.10:5555");
@@ -2338,7 +2365,7 @@ mod tests {
     #[test]
     fn direct_wifi_uses_saved_ip_without_a_stale_serial() {
         let mut st = AppState::default();
-        st.adb_target = "192.0.2.10:5555".into();
+        st.adb_target = "192.0.2.10".into();
         st.serial = "StaleUsb".into();
         assert_eq!(start_destination(&st), Some((None, Some("192.0.2.10".into()))));
         st.adb_target = "192.168.31.124:5555".into();
