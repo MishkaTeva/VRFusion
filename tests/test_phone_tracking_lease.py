@@ -1,0 +1,228 @@
+"""Exercise the Android PC-owned tracking lease using real PowerShell and
+a lightweight loopback socket. No Android, SteamVR, ADB or built EXEs."""
+from pathlib import Path
+import os
+import shutil
+import socket
+import subprocess
+import tempfile
+import threading
+import unittest
+import xml.etree.ElementTree as ET
+
+ROOT=Path(__file__).resolve().parents[1]
+PWSH=shutil.which("powershell.exe") or shutil.which("pwsh") or shutil.which("powershell")
+TOKEN="0123456789abcdef0123456789abcdef"
+
+PREAMBLE=r"""
+param([string]$Launcher,[int]$Port)
+$ErrorActionPreference='Stop'
+$tokens=$null; $errors=$null
+$ast=[System.Management.Automation.Language.Parser]::ParseFile($Launcher,[ref]$tokens,[ref]$errors)
+if($errors.Count){throw $errors[0]}
+foreach($node in $ast.FindAll({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst]},$true)) {
+    . ([scriptblock]::Create($node.Extent.Text))
+}
+$script:cancelled=$false
+function Test-Cancelled { return $script:cancelled }
+function Equal($Actual,$Expected,[string]$Why){
+    if($Actual -cne $Expected){throw "$Why : expected '$Expected', got '$Actual'"}
+}
+"""
+
+class ReplyPeer:
+    """One exact reply per connection, recording only synthetic test tokens."""
+    def __init__(self,replies):
+        self.replies=list(replies)
+        self.requests=[]
+        self.done=threading.Event()
+        self.sock=socket.socket()
+        self.sock.bind(("127.0.0.1",0))
+        self.sock.listen(4)
+        self.sock.settimeout(.1)
+        self.port=self.sock.getsockname()[1]
+        self.thread=threading.Thread(target=self.serve,daemon=True)
+        self.thread.start()
+
+    def serve(self):
+        while not self.done.is_set():
+            try: client,_=self.sock.accept()
+            except socket.timeout: continue
+            except OSError: break
+            with client:
+                client.settimeout(.5)
+                request=b""
+                try:
+                    while b"\n" not in request and len(request)<128:
+                        part=client.recv(128)
+                        if not part: break
+                        request+=part
+                    if not request: continue
+                    self.requests.append(request)
+                    if self.replies:
+                        reply=self.replies.pop(0)
+                        # Fragment the ACK to exercise complete-line parsing.
+                        client.sendall(reply[:3]); client.sendall(reply[3:])
+                except OSError: pass
+
+    def close(self):
+        self.done.set()
+        self.sock.close()
+        self.thread.join(1)
+
+@unittest.skipUnless(PWSH,"PowerShell unavailable")
+class PhoneTrackingLeaseTests(unittest.TestCase):
+    def run_ps(self,checks,port=1):
+        with tempfile.TemporaryDirectory(prefix="vrfusion pure lease ") as temp:
+            path=Path(temp)/"lease.ps1"
+            path.write_text(PREAMBLE+checks,encoding="utf-8-sig")
+            result=subprocess.run([PWSH,"-NoProfile","-NonInteractive","-File",str(path),
+                str(ROOT/"Start_VR_Session.ps1"),str(port)],
+                capture_output=True,text=True,timeout=20)
+            self.assertEqual(result.returncode,0,(result.stdout,result.stderr))
+            return result.stdout
+
+    def test_exact_owned_renew_and_stop_after_cancellation(self):
+        peer=ReplyPeer([b"PC_SESSION:OWNED\n",b"PC_SESSION:OWNED\n",b"PC_SESSION:STOPPED\n"])
+        self.addCleanup(peer.close)
+        self.run_ps(r"""
+$lease=New-PhoneTrackingLease '127.0.0.1' $Port
+$lease.Token='0123456789abcdef0123456789abcdef'
+Confirm-PhoneTrackingLease $lease
+Equal $lease.Mode 'Owned' 'initial owned ACK'
+$lease.Clock=@{ElapsedMilliseconds=3000L};$lease.LastAck=0L;$lease.LastAttempt=0L
+Update-PhoneTrackingLease $lease
+Equal $lease.LastAck 3000L 'renew ACK'
+$script:cancelled=$true
+Equal (Invoke-PhoneTrackingLeaseCommand $lease 'PC_RENEW') 'CANCELLED' 'stop suppresses renew'
+Stop-PhoneTrackingLease $lease
+""",peer.port)
+        self.assertEqual(peer.requests,[f"PC_RENEW {TOKEN}\n".encode()]*2+[f"PC_STOP {TOKEN}\n".encode()])
+
+    def test_manual_legacy_and_malformed_advertised_do_not_claim(self):
+        peer=ReplyPeer([b"PC_SESSION:MANUAL\n",b"STAT:YAW=0;DISPLAY_HZ=60\n",
+                        b"STAT:YAW=0;PC_SESSION_V1=1;PC_SESSION_V1=1\n",
+                        b"PC_SESSION:STALE\n"])
+        self.addCleanup(peer.close)
+        self.run_ps(r"""
+foreach($expected in @('Manual','Legacy')){
+    $lease=New-PhoneTrackingLease '127.0.0.1' $Port
+    Confirm-PhoneTrackingLease $lease
+    Equal $lease.Mode $expected 'independent/manual classification'
+    Stop-PhoneTrackingLease $lease
+}
+foreach($bad in @('invalid modern marker','stale lease')){
+    $lease=New-PhoneTrackingLease '127.0.0.1' $Port
+    $failed=$false
+    try { Confirm-PhoneTrackingLease $lease } catch { $failed=$true }
+    Equal $failed $true $bad
+    Equal $lease.Mode 'Attempted' 'not owned after refusal'
+}
+""",peer.port)
+        self.assertEqual(len(peer.requests),4)
+        self.assertTrue(all(x.startswith(b"PC_RENEW ") for x in peer.requests))
+
+    def test_manual_tracker_audio_release_preserves_manual_owner(self):
+        peer=ReplyPeer([b"PC_SESSION:MANUAL\n",b"PC_SESSION:MANUAL\n"])
+        self.addCleanup(peer.close)
+        self.run_ps(r"""
+$lease=New-PhoneTrackingLease '127.0.0.1' $Port
+$lease.Token='0123456789abcdef0123456789abcdef'
+Confirm-PhoneTrackingLease $lease
+Equal $lease.Mode 'Manual' 'manual tracking preserved'
+Stop-PhoneTrackingLease $lease -ReleaseAudio
+""",peer.port)
+        self.assertEqual(peer.requests,[f"PC_RENEW {TOKEN}\n".encode(),f"PC_STOP {TOKEN}\n".encode()])
+
+    def test_manual_audio_renewal_is_explicit_and_never_claims_tracker(self):
+        self.run_ps(r"""
+$script:requests=@()
+$script:state='MANUAL'
+function Invoke-PhoneTrackingLeaseCommand($Lease,$Verb,[int]$TimeoutMs=700,[switch]$FinishOnStop) {
+    $script:requests+=@($Verb)
+    return $script:state
+}
+$lease=New-PhoneTrackingLease '127.0.0.1' 12345
+$lease.Mode='Manual';$lease.Clock=@{ElapsedMilliseconds=3000L};$lease.LastAck=0L;$lease.LastAttempt=0L
+Update-PhoneTrackingLease $lease
+Equal $script:requests.Count 0 'manual video-only tracker never renewed'
+$lease.AudioRequested=$true
+Update-PhoneTrackingLease $lease
+Equal $script:requests.Count 1 'manual audio offer renewed'
+Equal $lease.LastAck 3000L 'manual exact acknowledgment'
+$lease.Clock.ElapsedMilliseconds=6000L;$script:state='OWNED'
+$failed=$false;try { Update-PhoneTrackingLease $lease } catch [OperationCanceledException] {$failed=$true}
+Equal $failed $true 'changed tracker ownership stops audio/video rather than claiming new owner'
+$lease.Clock.ElapsedMilliseconds=12000L;$script:state='UNKNOWN'
+$failed=$false;try { Update-PhoneTrackingLease $lease } catch [OperationCanceledException] {$failed=$true}
+Equal $failed $true 'manual audio lease also expires before Android TTL'
+""")
+
+    def test_timing_loss_and_stop_outcomes(self):
+        self.run_ps(r"""
+$script:requests=@()
+$script:state='OWNED'
+function Invoke-PhoneTrackingLeaseCommand($Lease,$Verb,[int]$TimeoutMs=700,[switch]$FinishOnStop) {
+    $script:requests+=@($Verb)
+    return $script:state
+}
+$lease=New-PhoneTrackingLease '127.0.0.1' 12345
+$lease.Mode='Owned';$lease.Clock=@{ElapsedMilliseconds=1000L};$lease.LastAck=0L;$lease.LastAttempt=0L
+Update-PhoneTrackingLease $lease
+Equal $script:requests.Count 0 'no early renewal'
+$lease.Clock.ElapsedMilliseconds=2000L
+Update-PhoneTrackingLease $lease
+Equal $lease.LastAck 2000L 'successful heartbeat'
+$script:state='UNKNOWN'
+$lease.Clock.ElapsedMilliseconds=4000L
+Update-PhoneTrackingLease $lease
+Equal $lease.LastAck 2000L 'timeout retains confirmed heartbeat'
+$lease.Clock.ElapsedMilliseconds=4250L
+Update-PhoneTrackingLease $lease
+Equal $script:requests.Count 2 'failed heartbeat retry throttled'
+$lease.Clock.ElapsedMilliseconds=10000L
+$failed=$false
+try {Update-PhoneTrackingLease $lease}catch{$failed=$true}
+Equal $failed $true 'stop before 15s phone expiry'
+$script:state='STALE'
+Stop-PhoneTrackingLease $lease
+Equal $script:requests[-1] 'PC_STOP' 'stale token conditional stop only'
+$script:state='UNKNOWN'
+$failed=$false
+try {Stop-PhoneTrackingLease $lease}catch{$failed=$true}
+Equal $failed $true 'owned stop timeout is not success'
+""")
+
+    def test_native_capability_probes_propagate_ownership_loss(self):
+        self.run_ps(r"""
+function Invoke-SessionAdb { throw [System.OperationCanceledException]::new('ownership-lost-test') }
+foreach($probe in @('Test-NativeH264Helper','Test-Native10BitHelper','Test-NativeHdr10PlusHelper','Test-NativeDoviHelper')){
+    $failed=$false
+    try { $null=& $probe 'unexecuted.exe' } catch [System.OperationCanceledException] { $failed=$true }
+    Equal $failed $true "$probe failed closed on ownership loss"
+}
+function Invoke-SessionAdb { throw 'ordinary helper failure' }
+foreach($probe in @('Test-NativeH264Helper','Test-Native10BitHelper','Test-NativeHdr10PlusHelper','Test-NativeDoviHelper')){
+    Equal (& $probe 'unexecuted.exe') $false "$probe ordinary helper failure"
+}
+""")
+
+
+class LeaseWiringTests(unittest.TestCase):
+    def test_package_scoped_action_and_stop_before_forward_release(self):
+        manifest=ET.parse(ROOT/"app_src/AndroidManifest.xml")
+        ns="{http://schemas.android.com/apk/res/android}"
+        service=manifest.find(".//service")
+        self.assertEqual(service.get(ns+"exported"),"true")
+        actions=[a.get(ns+"name") for a in service.findall("./intent-filter/action")]
+        self.assertIn("com.vrfusion.tracker.PC_START",actions)
+        launcher=(ROOT/"Start_VR_Session.ps1").read_text(encoding="utf-8-sig")
+        self.assertIn("-a com.vrfusion.tracker.PC_START -p com.vrfusion.tracker --es extra_pc_session",launcher)
+        self.assertNotIn("-a com.vrfusion.tracker.START -n com.vrfusion.tracker/.VRFusionService",launcher)
+        self.assertLess(launcher.index("try { Stop-PhoneTrackingLease $phoneTrackingLease -ReleaseAudio:$audioRequested }"),
+                        launcher.index("foreach ($port in $forwards)"))
+        self.assertNotIn("am force-stop com.vrfusion.tracker",launcher)
+        self.assertNotIn("am stopservice --user 0 -n com.vrfusion.tracker/.VRFusionService",launcher)
+
+if __name__=="__main__":
+    unittest.main(verbosity=2)

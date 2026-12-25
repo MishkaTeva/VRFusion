@@ -42,9 +42,11 @@
 #include "hmd_imu.h"
 #include "imu_session.h"
 #include "stereo_layout.h"
+#include "display_settings_command.h"
 #include "stereo_frame_pool.h"
 #include "gpu_stream_producer.h"
 #include "gpu_stream_gate.h"
+#include "audio_endpoints_win.h"
 
 using namespace vr;
 
@@ -193,12 +195,46 @@ static std::vector<uint8_t> g_kinectCamFrame(640 * 480 * 4, 0);
 static std::mutex g_kinectCamMutex;
 static vrfusion::CameraFrameStamp g_kinectCamStamp;
 static std::condition_variable g_kinectCamCv;
+// Protected by the same camera mutex as selection/stamp; successful SDK
+// stream open is distinct from a fresh camera frame.
+static bool g_kinectColorAvailable=false, g_kinectDepthAvailable=false;
 
 static void SetKinectCameraMode(int mode) {
     std::lock_guard<std::mutex> lk(g_kinectCamMutex);
     const auto previous = g_kinectCamSelection.load();
     g_kinectCamSelection.store(vrfusion::SelectCameraMode(previous,
         mode < 0 ? (vrfusion::CameraMode(previous) + 1) % 5 : mode));
+}
+
+static bool RequestKinectCameraMode(int mode,int& applied) {
+    std::lock_guard<std::mutex> lk(g_kinectCamMutex);
+    const auto previous=g_kinectCamSelection.load();
+    applied=vrfusion::CameraMode(previous);
+    const int requested=mode<0?(applied+1)%5:mode;
+    if(!vrfusion::CameraModeAvailable(requested,g_kinectColorAvailable,g_kinectDepthAvailable))return false;
+    g_kinectCamSelection.store(vrfusion::SelectCameraMode(previous,requested));
+    applied=requested;
+    return true;
+}
+
+struct KinectCameraSnapshot { int mode; int64_t frameAgeMs; };
+static KinectCameraSnapshot GetKinectCameraSnapshot() {
+    std::lock_guard<std::mutex> lk(g_kinectCamMutex);
+    const auto selection=g_kinectCamSelection.load();
+    const auto now=std::chrono::steady_clock::now();
+    KinectCameraSnapshot state{vrfusion::CameraMode(selection),-1};
+    if(state.mode!=0 && vrfusion::CameraModeAvailable(state.mode,g_kinectColorAvailable,g_kinectDepthAvailable) &&
+       g_kinectCamStamp.Current(selection,now))
+        state.frameAgeMs=std::chrono::duration_cast<std::chrono::milliseconds>(now-g_kinectCamStamp.captured).count();
+    return state;
+}
+
+static void SetKinectCameraAvailability(bool color,bool depth) {
+    std::lock_guard<std::mutex> lk(g_kinectCamMutex);
+    g_kinectColorAvailable=color; g_kinectDepthAvailable=depth;
+    const auto selection=g_kinectCamSelection.load();
+    if(!vrfusion::CameraModeAvailable(vrfusion::CameraMode(selection),color,depth))
+        g_kinectCamSelection.store(vrfusion::SelectCameraMode(selection,0));
 }
 
 // ════════════════════════════════════════════════════════════════════
@@ -496,7 +532,7 @@ private:
         m_native.Stop();SetNativeActive(false);m_native.Close();
     }
     bool NativeAllowed() const {
-        return g_viewportIpdShift.load()==0 && vrfusion::CameraMode(g_kinectCamSelection.load())==0 &&
+        return vrfusion::CameraMode(g_kinectCamSelection.load())==0 &&
             !m_pipeConnected.load() && !m_mirrorConnected.load();
     }
     void EnsureNativeMapping(uint64_t epoch) {
@@ -511,7 +547,7 @@ private:
         }
     }
     bool PublishNative(ID3D11Texture2D* source,uint64_t epoch) {
-        if(!m_native.Copy(m_pContext,source,epoch)){
+        if(!m_native.Copy(m_pContext,source,epoch,g_viewportIpdShift.load())){
             g_nativeDrops.fetch_add(1,std::memory_order_relaxed);return false;
         }
         g_nativePublished.fetch_add(1,std::memory_order_relaxed);
@@ -580,7 +616,7 @@ private:
             if(m_nativeGate.CanRestoreBlack(liveEpoch))EnsureNativeMapping(liveEpoch);
             if(m_native.HasMapping()){
                 if(m_native.Status()==vrfusion_gpu_stream::kStopped || !NativeAllowed()){
-                    RetireNative(!NativeAllowed()?"raw reader, camera or IPD transform":"producer or reader stopped");
+                    RetireNative(!NativeAllowed()?"raw reader or camera composition":"producer or reader stopped");
                 } else {
                     m_native.Tick(true,liveEpoch,false);
                     if(m_native.Status()==vrfusion_gpu_stream::kStopped) RetireNative("reader claim/heartbeat lost");
@@ -629,7 +665,8 @@ private:
 
                 if (pSharedTex) {
                     // Only exact RGBA8 stereo (no implicit conversion), no
-                    // camera/viewport transform and no raw mirror consumers.
+                    // camera composition and no raw mirror consumers. Optical
+                    // shift is handled by clipped GPU copies in the producer.
                     const bool exact=vrfusion_gpu_stream::Producer::Exact(pSharedTex);
                     m_nativeGate.RememberSource(exact);
                     if(!exact&&!m_nativeUnsupportedLogged){
@@ -650,7 +687,7 @@ private:
                             else SetNativeActive(m_native.Status()==vrfusion_gpu_stream::kActive);
                         }
                     } else if(!NativeAllowed() && m_native.HasMapping()){
-                        RetireNative("raw reader, camera or IPD transform during source publication");
+                        RetireNative("raw reader or camera composition during source publication");
                     }
                     if(m_nativeActive.load()){
                         if(!exact || !NativeAllowed()){
@@ -1254,6 +1291,30 @@ public:
         props->SetStringProperty(m_container, Prop_ModelNumber_String,         "VRFusion HMD");
         props->SetStringProperty(m_container, Prop_SerialNumber_String,        "vrfusion_hmd");
         props->SetStringProperty(m_container, Prop_TrackingSystemName_String,  "VRFusion");
+        // SteamVR may switch to a real, dedicated HMD render/capture pair.
+        // Never substitute default PC devices, a renamed cable, or an
+        // invented endpoint ID when the VRFusion audio adapter is absent.
+        props->EraseProperty(m_container,Prop_Audio_DefaultPlaybackDeviceId_String);
+        props->EraseProperty(m_container,Prop_Audio_DefaultRecordingDeviceId_String);
+        try {
+            const auto dedicated=vrfusion::DiscoverDedicatedAudioEndpoints();
+            if(dedicated.Valid()) {
+                const auto playback=vrfusion::AudioEndpointUtf8(dedicated.playbackId);
+                const auto recording=vrfusion::AudioEndpointUtf8(dedicated.recordingId);
+                if(!playback.empty()&&!recording.empty() &&
+                    props->SetStringProperty(m_container,Prop_Audio_DefaultPlaybackDeviceId_String,playback.c_str())==TrackedProp_Success &&
+                    props->SetStringProperty(m_container,Prop_Audio_DefaultRecordingDeviceId_String,recording.c_str())==TrackedProp_Success) {
+                    if(auto log=VRDriverLog())log->Log("VRFusion HMD: verified dedicated audio endpoints advertised");
+                } else {
+                    props->EraseProperty(m_container,Prop_Audio_DefaultPlaybackDeviceId_String);
+                    props->EraseProperty(m_container,Prop_Audio_DefaultRecordingDeviceId_String);
+                }
+            } else if(auto log=VRDriverLog())log->Log("VRFusion HMD: dedicated audio adapter pair absent; audio properties not advertised");
+        } catch(...) {
+            props->EraseProperty(m_container,Prop_Audio_DefaultPlaybackDeviceId_String);
+            props->EraseProperty(m_container,Prop_Audio_DefaultRecordingDeviceId_String);
+            if(auto log=VRDriverLog())log->Log("VRFusion HMD: dedicated audio detection unavailable");
+        }
         props->SetBoolProperty  (m_container, Prop_IsOnDesktop_Bool,           false);
         props->SetBoolProperty  (m_container, Prop_HasVirtualDisplayComponent_Bool, true);
         props->SetBoolProperty  (m_container, Prop_DisplayDebugMode_Bool,      false);
@@ -2146,6 +2207,10 @@ static std::mutex g_imuSessionMutex;
 static vrfusion::ImuSession g_imuSession;
 static void ResetPhoneImuSessionLocked(uint64_t now) {
     g_lastImuPacketTime.store(0);
+    // A selected phone's optical/camera settings must never affect its successor.
+    // The launcher restores the new phone's validated preferences after binding.
+    g_viewportIpdShift.store(0);
+    SetKinectCameraMode(0);
     { std::lock_guard<std::mutex> lock(g_phoneIpMutex); g_phoneSenderIp.clear(); }
     g_telemYaw=0; g_telemPitch=0; g_telemRoll=0;
     if(g_hmd) {
@@ -2411,13 +2476,21 @@ static void KinectThread() {
     HANDLE hColorEvent = CreateEvent(nullptr, TRUE, FALSE, nullptr);
     HANDLE hDepthStream = INVALID_HANDLE_VALUE;
     HANDLE hDepthEvent = CreateEvent(nullptr, TRUE, FALSE, nullptr);
+    bool colorOpened=false,depthOpened=false;
 
-    if (nuiFlags & NUI_INITIALIZE_FLAG_USES_COLOR) {
-        sensor->NuiImageStreamOpen(NUI_IMAGE_TYPE_COLOR, NUI_IMAGE_RESOLUTION_640x480, 0, 2, hColorEvent, &hColorStream);
+    if ((nuiFlags & NUI_INITIALIZE_FLAG_USES_COLOR) && hColorEvent) {
+        colorOpened=SUCCEEDED(sensor->NuiImageStreamOpen(NUI_IMAGE_TYPE_COLOR, NUI_IMAGE_RESOLUTION_640x480, 0, 2, hColorEvent, &hColorStream)) &&
+            hColorStream!=INVALID_HANDLE_VALUE && hColorStream!=nullptr;
     }
-    if (nuiFlags & NUI_INITIALIZE_FLAG_USES_DEPTH_AND_PLAYER_INDEX) {
-        sensor->NuiImageStreamOpen(NUI_IMAGE_TYPE_DEPTH_AND_PLAYER_INDEX, NUI_IMAGE_RESOLUTION_320x240, 0, 2, hDepthEvent, &hDepthStream);
+    if ((nuiFlags & NUI_INITIALIZE_FLAG_USES_DEPTH_AND_PLAYER_INDEX) && hDepthEvent) {
+        depthOpened=SUCCEEDED(sensor->NuiImageStreamOpen(NUI_IMAGE_TYPE_DEPTH_AND_PLAYER_INDEX, NUI_IMAGE_RESOLUTION_320x240, 0, 2, hDepthEvent, &hDepthStream)) &&
+            hDepthStream!=INVALID_HANDLE_VALUE && hDepthStream!=nullptr;
     }
+    if(!colorOpened)hColorStream=INVALID_HANDLE_VALUE;
+    if(!depthOpened)hDepthStream=INVALID_HANDLE_VALUE;
+    auto lastCameraStatus=std::chrono::steady_clock::now();
+    bool cameraConnected=sensor->NuiStatus()==S_OK;
+    SetKinectCameraAvailability(cameraConnected&&colorOpened,cameraConnected&&depthOpened);
 
     int tiltUpFrames = 0;
     int tiltDownFrames = 0;
@@ -2462,6 +2535,15 @@ static void KinectThread() {
     };
 
     while (g_running) {
+        const auto cameraStatusNow=std::chrono::steady_clock::now();
+        if(cameraStatusNow-lastCameraStatus>=std::chrono::milliseconds(250)) {
+            lastCameraStatus=cameraStatusNow;
+            const bool connected=sensor->NuiStatus()==S_OK;
+            if(connected!=cameraConnected) {
+                cameraConnected=connected;
+                SetKinectCameraAvailability(connected&&colorOpened,connected&&depthOpened);
+            }
+        }
         // Safe single-threaded hardware settings update between frames
         if (g_pendingSeatedChange.exchange(false)) {
             const bool seated = g_kinectSeated.load();
@@ -3255,6 +3337,7 @@ static void KinectThread() {
     }
 
     invalidateBody();
+    SetKinectCameraAvailability(false,false);
     {
         std::lock_guard<std::mutex> lk(g_kinectSensorMutex);
         g_kinectSensor = nullptr;
@@ -3349,6 +3432,26 @@ static void DriverCommandThread() {
                 ++g_imuSession.cmdRejected;
                 const char reply[]="ERROR:imu-session-not-selected";
                 sendto(sock,reply,sizeof(reply)-1,0,(sockaddr*)&clientAddr,clientLen);
+                continue;
+            }
+            const auto display=vrfusion::ParseDisplayCommand(cmd);
+            if(display.kind!=vrfusion::DisplayCommandKind::None) {
+                std::string reply="ERROR:invalid-display-setting";
+                if(display.valid) {
+                    if(display.kind==vrfusion::DisplayCommandKind::Shift) {
+                        g_viewportIpdShift.store(display.value);
+                        reply="OK:IPD_SHIFT="+std::to_string(display.value);
+                    } else if(display.kind==vrfusion::DisplayCommandKind::Query) {
+                        const auto camera=GetKinectCameraSnapshot();
+                        reply=vrfusion::FormatDisplayControls(g_viewportIpdShift.load(),camera.mode,camera.frameAgeMs>=0);
+                    } else {
+                        int applied=0;
+                        if(RequestKinectCameraMode(display.kind==vrfusion::DisplayCommandKind::ToggleCamera?-1:display.value,applied))
+                            reply="OK:CAM_MODE="+std::to_string(applied);
+                        else reply="ERROR:camera-unavailable";
+                    }
+                }
+                sendto(sock,reply.c_str(),static_cast<int>(reply.size()),0,(sockaddr*)&clientAddr,clientLen);
                 continue;
             }
             if(cmd=="FBT_FREEZE_CAPTURE"||cmd=="FBT_FREEZE_CAPTURE_ALL"||cmd=="FBT_FREEZE_RELEASE"||cmd=="FBT_FREEZE_RENEW"||cmd=="FBT_FREEZE_DESKTOP CONFIRM_HEADSET_REMOVED"||cmd=="GET_FBT_FREEZE") {
@@ -3501,11 +3604,6 @@ static void DriverCommandThread() {
                         g_hmd->SetIPD(ipd);
                     }
                 } catch (...) {}
-            } else if (cmd.rfind("SET_IPD_SHIFT ", 0) == 0) {
-                try {
-                    int shift = std::stoi(cmd.substr(14));
-                    g_viewportIpdShift = shift;
-                } catch (...) {}
             } else if (cmd.find("TOGGLE_KINECT_AUTO_TILT") != std::string::npos) {
                 g_kinectAutoTilt = !g_kinectAutoTilt;
             } else if (cmd.rfind("SET_KINECT_AUTO_TILT ", 0) == 0) {
@@ -3518,15 +3616,6 @@ static void DriverCommandThread() {
                 try {
                     g_kinectMirror = (std::stoi(cmd.substr(18)) != 0);
                 } catch (...) {}
-            } else if (cmd.rfind("SET_CAM_MODE ", 0) == 0) {
-                try {
-                    int mode = std::stoi(cmd.substr(13));
-                    if (mode < 0) mode = 0;
-                    if (mode > 4) mode = 4;
-                    SetKinectCameraMode(mode);
-                } catch (...) {}
-            } else if (cmd.find("TOGGLE_CAM_MODE") != std::string::npos) {
-                SetKinectCameraMode(-1);
             } else if (cmd.rfind("SET_NECK_OFFSET ", 0) == 0) {
                 try {
                     float v = std::stof(cmd.substr(16));
@@ -3679,6 +3768,10 @@ static void DriverCommandThread() {
                 int imuAlive = (lastImuMs > 0 && (nowMs - lastImuMs) < 2000) ? 1 : 0;
                 int imuAgeMs = (lastImuMs > 0) ? (int)(nowMs - lastImuMs) : 99999;
 
+                // A selected passthrough mode is not proof of an available
+                // camera image. Report only a fresh frame from this revision.
+                const auto camera=GetKinectCameraSnapshot();
+
                 int floorAgeMs;
                 float floorDistM, floorSideDeg;
                 {
@@ -3721,7 +3814,7 @@ static void DriverCommandThread() {
                          g_kinectTracking ? 1 : 0, g_kinectMirror ? 1 : 0,
                          g_kinectTiltAngle.load(), g_kinectSeated ? 1 : 0, g_kinectHeightOffset.load(),
                          g_kinectAutoTilt.load() ? 1 : 0,
-                         vrfusion::CameraMode(g_kinectCamSelection.load()),
+                         camera.mode,
                          g_kinectAccX.load(), g_kinectAccY.load(), g_kinectAccZ.load(),
                          g_kinectPitch.load(), g_kinectRoll.load(),
                          g_kinectMotorLocked.load() ? 1 : 0,
@@ -3747,6 +3840,8 @@ static void DriverCommandThread() {
                         +";GPU_NATIVE_AGE_MS="+std::to_string(nativeAge)
                         +";GPU_NATIVE_PUBLISHED="+std::to_string(g_nativePublished.load())
                         +";GPU_NATIVE_DROPS="+std::to_string(g_nativeDrops.load())
+                        +";CAM_READY="+(camera.frameAgeMs>=0?"1":"0")
+                        +";CAM_FRAME_AGE_MS="+std::to_string(camera.frameAgeMs)
                         + ";FBT_PROFILE=" + vrfusion::FormatFbtProfile(g_fbtProfile)
                          + ";FBT_CAL=" + vrfusion::FbtStatusName(g_fbtAuto.status)
                         + ";FBT_SAMPLES=" + std::to_string(g_fbtAuto.count)

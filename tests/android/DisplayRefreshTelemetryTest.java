@@ -39,6 +39,32 @@ public final class DisplayRefreshTelemetryTest {
             equal("", DisplayRefreshTelemetry.physicalSizeFields(16385, 1080));
             equal("", DisplayRefreshTelemetry.physicalSizeFields(1080, Integer.MAX_VALUE));
             equal(";DISPLAY_WIDTH=16384;DISPLAY_HEIGHT=16384", DisplayRefreshTelemetry.physicalSizeFields(16384, 16384));
+            // A linked 70% image lowers only the next render recommendation;
+            // disabling the link or enlarging the image never raises the physical cap.
+            equal(";RENDER_SCALE_PERCENT=70", DisplayRefreshTelemetry.renderScaleField(true, .7f));
+            equal(";RENDER_SCALE_PERCENT=50", DisplayRefreshTelemetry.renderScaleField(true, .5f));
+            equal(";RENDER_SCALE_PERCENT=100", DisplayRefreshTelemetry.renderScaleField(true, 1.5f));
+            equal(";RENDER_SCALE_PERCENT=100", DisplayRefreshTelemetry.renderScaleField(false, .7f));
+            equal(";RENDER_SCALE_PERCENT=100", DisplayRefreshTelemetry.renderScaleField(true, Float.NaN));
+            equal(";RENDER_SCALE_PERCENT=100", DisplayRefreshTelemetry.renderScaleField(true, Float.POSITIVE_INFINITY));
+            equal(";RENDER_SCALE_PERCENT=100", DisplayRefreshTelemetry.renderScaleField(true, -.5f));
+            equal(";RENDER_SCALE_PERCENT=100", DisplayRefreshTelemetry.renderScaleField(true, .499f));
+            equal(";RENDER_SCALE_PERCENT=100", DisplayRefreshTelemetry.renderScaleField(true, 1.501f));
+            DisplayRefreshTelemetry.DriverDisplayState driver = DisplayRefreshTelemetry.parseDriverDisplayState(
+                    "DISPLAY_CONTROLS:SHIFT=-25;CAM_MODE=3;CAM_READY=1");
+            if (driver == null || driver.shift != -25 || driver.cameraMode != 3 || !driver.cameraReady)
+                throw new AssertionError("Valid fresh driver camera report rejected");
+            driver = DisplayRefreshTelemetry.parseDriverDisplayState("DISPLAY_CONTROLS:SHIFT=0;CAM_MODE=4;CAM_READY=0");
+            if (driver == null || driver.cameraReady) throw new AssertionError("Requested camera claimed ready");
+            for (String invalid : new String[]{null, "ERROR:camera-unavailable", "OK:CAM_MODE=3",
+                    "DISPLAY_CONTROLS:SHIFT=101;CAM_MODE=1;CAM_READY=1",
+                    "DISPLAY_CONTROLS:SHIFT=0;CAM_MODE=0;CAM_READY=1",
+                    "DISPLAY_CONTROLS:SHIFT=0;CAM_MODE=5;CAM_READY=0",
+                    "DISPLAY_CONTROLS:SHIFT=-0;CAM_MODE=1;CAM_READY=0",
+                    "DISPLAY_CONTROLS:SHIFT=0;CAM_MODE=1;CAM_READY=1;CAM_READY=0"}) {
+                if (DisplayRefreshTelemetry.parseDriverDisplayState(invalid) != null)
+                    throw new AssertionError("Invalid driver camera report accepted: " + invalid);
+            }
             // Higher refresh at another physical resolution cannot raise the same-res maximum.
             float max = 0f;
             max = DisplayRefreshTelemetry.includeMode(max, 2160, 1080, 2160, 1080, 60f);

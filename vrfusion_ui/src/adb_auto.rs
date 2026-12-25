@@ -18,6 +18,9 @@ pub(crate) enum Status {
     Connected {
         endpoint: String,
         ip: Option<IpAddr>,
+        // USB serial stays the device identity; this separately verified
+        // Wi-Fi address is used for control, never as an ADB serial match.
+        control_ip: Option<IpAddr>,
         battery: Option<i32>,
         charging: bool,
     },
@@ -302,9 +305,15 @@ fn probe_target(target: &Target, mut adb: impl FnMut(&[&str]) -> io::Result<Repl
                         .filter(|reply| reply.success)
                         .map(|reply| parse_battery(&reply.text))
                         .unwrap_or_default();
+                let control_ip = target.ip.or_else(|| {
+                    adb(&["-s", &serial, "shell", "ip", "-4", "addr", "show", "wlan0"])
+                        .ok().filter(|reply| reply.success)
+                        .and_then(|reply| parse_usb_wifi_ip(&reply.text))
+                });
                 Status::Connected {
                     endpoint: serial,
                     ip: target.ip,
+                    control_ip,
                     battery,
                     charging,
                 }
@@ -312,6 +321,17 @@ fn probe_target(target: &Target, mut adb: impl FnMut(&[&str]) -> io::Result<Repl
         })
     })();
     result.unwrap_or_else(|e: io::Error| Status::Unavailable(e.to_string()))
+}
+
+fn parse_usb_wifi_ip(text: &str) -> Option<IpAddr> {
+    let mut ips = text.lines().filter_map(|line| {
+        let (address,prefix) = line.trim().strip_prefix("inet ")?.split_whitespace().next()?.split_once('/')?;
+        if prefix.parse::<u8>().ok().filter(|n| *n <= 32).is_none() { return None; }
+        let ip = address.parse::<IpAddr>().ok()?;
+        allowed_wifi_ip(ip).then_some(ip)
+    }).collect::<Vec<_>>();
+    ips.sort(); ips.dedup();
+    (ips.len() == 1).then(|| ips[0])
 }
 
 fn parse_battery(text: &str) -> (Option<i32>, bool) {
@@ -423,6 +443,7 @@ mod tests {
             Status::Connected {
                 endpoint: "192.0.2.6:5555".into(),
                 ip: Some("192.0.2.6".parse().unwrap()),
+                control_ip: Some("192.0.2.6".parse().unwrap()),
                 battery: Some(75),
                 charging: true,
             }
@@ -507,6 +528,21 @@ mod tests {
             ]);
             assert!(matches!(status, Status::Connected { endpoint, .. } if endpoint == format!("192.0.2.6:{port}")));
         }
+    }
+
+    #[test]
+    fn selected_usb_wifi_address_is_read_only_and_unambiguous() {
+        assert_eq!(parse_usb_wifi_ip("    inet 192.168.4.5/24 scope global wlan0"),
+            Some("192.168.4.5".parse().unwrap()));
+        assert_eq!(parse_usb_wifi_ip("inet 192.168.4.5/24\ninet 192.168.4.6/24"), None);
+        assert_eq!(parse_usb_wifi_ip("inet 192.168.4.5/bad"), None);
+        let status=scripted("ExactUSB", &[
+            ("-s ExactUSB get-state",true,"device"),
+            ("-s ExactUSB shell dumpsys battery",true,"level: 75"),
+            ("-s ExactUSB shell ip -4 addr show wlan0",true,"inet 192.168.4.5/24"),
+        ]);
+        assert_eq!(status,Status::Connected{endpoint:"ExactUSB".into(),ip:None,
+            control_ip:Some("192.168.4.5".parse().unwrap()),battery:Some(75),charging:false});
     }
 
     #[test]

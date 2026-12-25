@@ -15,6 +15,7 @@ const PHONE_PORT: u16 = 9552;
 const QUERY_TIMEOUT: Duration = Duration::from_millis(350);
 const POLL_INTERVAL: Duration = Duration::from_millis(1200);
 const SAMPLE_TTL: Duration = Duration::from_secs(3);
+const IDLE_CAPS_TTL: Duration = Duration::from_secs(45);
 const ADB_TIMEOUT: Duration = Duration::from_millis(1800);
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -30,6 +31,7 @@ pub(crate) struct Capabilities {
     main10: Option<bool>,
     pub(crate) hdr10plus_decode: Option<bool>,
     pub(crate) hdr10plus_au: Option<bool>,
+    pub(crate) audio_duplex: Option<bool>,
     pub(crate) dv_hw_decode: Option<bool>,
     pub(crate) dv_stream_decode: Option<bool>,
     pub(crate) dovi_p81_decode: Option<bool>,
@@ -86,7 +88,7 @@ impl Capabilities {
             DecoderCapability { supported, advertised_max_millifps }
         };
         Some(Self { hdr_types, main10: parse_flag("HEVC_MAIN10"), hdr10plus_decode: parse_flag("HDR10PLUS_DECODE"),
-            hdr10plus_au: parse_flag("HDR10PLUS_AU"), dv_hw_decode: parse_flag("DV_HW_DECODE"), dv_stream_decode: parse_flag("DV_2160X1080_DECODE"),
+            hdr10plus_au: parse_flag("HDR10PLUS_AU"), audio_duplex: parse_flag("AUDIO_DUPLEX"), dv_hw_decode: parse_flag("DV_HW_DECODE"), dv_stream_decode: parse_flag("DV_2160X1080_DECODE"),
             dovi_p81_decode: parse_flag("DOVI_P81_DECODE"), dovi_p81_max_millifps: parse_rate("DOVI_P81_MAX_FPS"),
             dovi_p81_au: parse_flag("DOVI_P81_AU"), dovi_p81_requested: parse_flag("DOVI_P81_REQUESTED"), dovi_p81_active: parse_flag("DOVI_P81_ACTIVE"),
             display_millihz: parse_rate("DISPLAY_HZ"), display_max_millihz: parse_rate("DISPLAY_MAX_HZ"),
@@ -326,12 +328,26 @@ impl DoviHelperProbe {
 pub(crate) enum PhoneKey {
     Wifi { target: String, ip: IpAddr, connected_serial: Option<String> },
     Usb { serial: String },
+    UsbLan { serial: String, ip: Ipv4Addr },
+}
+
+impl PhoneKey {
+    /// Idle discovery only targets private IPv4 endpoints. Exact USB/WLAN
+    /// ties its address to the selected current ADB serial.
+    pub(crate) fn idle_caps_ip(&self) -> Option<Ipv4Addr> {
+        match self {
+            Self::Wifi {ip: IpAddr::V4(ip), ..} | Self::UsbLan {ip, ..} if ip.is_private() => Some(*ip),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Default)]
 struct Cache {
     key: Option<PhoneKey>,
     sample: Option<(Instant, Capabilities)>,
+    last_verified: Option<(Instant, Capabilities)>,
+    idle: bool,
 }
 
 impl Cache {
@@ -339,18 +355,29 @@ impl Cache {
         if self.key == key { return false; }
         self.key = key;
         self.sample = None;
+        self.last_verified = None;
         true
     }
 
     fn update(&mut self, key: PhoneKey, at: Instant, caps: Option<Capabilities>) {
         if self.key.as_ref() == Some(&key) {
+            if let Some(caps)=caps.as_ref().filter(|c| c.hdr_types_known() && c.main10_known()) {
+                let mut retained=caps.clone();
+                // A retained hardware survey is never proof of current negotiated intent or decoder activity.
+                retained.dovi_p81_requested=None; retained.dovi_p81_active=None;
+                self.last_verified=Some((at,retained));
+            }
             self.sample = caps.map(|caps| (at, caps));
         }
     }
 
+    fn retained(&self) -> Option<&Capabilities> {
+        self.last_verified.as_ref().map(|(_, caps)| caps)
+    }
+
     fn current(&self, now: Instant) -> Option<&Capabilities> {
         let (at, caps) = self.sample.as_ref()?;
-        (now.saturating_duration_since(*at) <= SAMPLE_TTL).then_some(caps)
+        (now.saturating_duration_since(*at) <= if self.idle { IDLE_CAPS_TTL } else { SAMPLE_TTL }).then_some(caps)
     }
 }
 
@@ -365,8 +392,26 @@ pub(crate) struct Probe {
 }
 
 impl Probe {
-    pub(crate) fn tick(&mut self, key: Option<PhoneKey>, now: Instant, adb: PathBuf) -> Option<Capabilities> {
-        if self.cache.select(key.clone()) {
+    pub(crate) fn idle_verified(&self, now: Instant) -> bool { self.cache.idle && self.cache.current(now).is_some() }
+
+    pub(crate) fn last_verified(&self) -> Option<Capabilities> { self.cache.retained().cloned() }
+
+    pub(crate) fn clear_selection(&mut self) {
+        self.cache.select(None);
+        self.reset_idle_refresh();
+    }
+
+    pub(crate) fn reset_idle_refresh(&mut self) {
+        self.cache.sample = None;
+        self.generation = self.generation.wrapping_add(1);
+        self.last_query = None;
+    }
+
+    pub(crate) fn tick_controlled(&mut self, key: Option<PhoneKey>, now: Instant, adb: PathBuf, allow_poll: bool, idle: bool) -> Option<Capabilities> {
+        let changed = self.cache.select(key.clone());
+        if changed || self.cache.idle != idle {
+            self.cache.idle = idle;
+            self.cache.sample = None;
             self.last_query = None;
             self.generation = self.generation.wrapping_add(1);
         }
@@ -385,7 +430,7 @@ impl Probe {
         }
         // At most one background query. Switch selection invalidates old results immediately;
         // the bounded old worker can finish without ever updating the new phone's capabilities.
-        if self.pending.is_none()
+        if allow_poll && (!idle || self.cache.current(now).is_none()) && self.pending.is_none()
             && self.last_query.is_none_or(|last| now.saturating_duration_since(last) >= POLL_INTERVAL)
         {
             if let Some(key) = key {
@@ -393,7 +438,10 @@ impl Probe {
                 self.last_query = Some(now);
                 let generation = self.generation;
                 if thread::Builder::new().name("vrfusion-phone-hdr".into()).spawn(move || {
-                    let caps = query_phone(&adb, &key);
+                    let caps = if idle {
+                        key.idle_caps_ip().and_then(crate::lan_discovery::query_selected_caps).and_then(|status| Capabilities::parse(&status))
+                            .or_else(|| if let PhoneKey::UsbLan {serial,..}=&key {query_usb(&adb,serial)} else {None})
+                    } else { query_phone(&adb, &key) };
                     let _ = tx.send((generation, key, Instant::now(), caps));
                 }).is_ok() { self.pending = Some(rx); }
             }
@@ -443,7 +491,7 @@ fn query_phone(adb: &Path, key: &PhoneKey) -> Option<Capabilities> {
             let addr = SocketAddr::new(*ip, PHONE_PORT);
             query_tcp(addr).or_else(|| query_udp(addr))
         }
-        PhoneKey::Usb { serial } => query_usb(adb, serial),
+        PhoneKey::Usb { serial } | PhoneKey::UsbLan { serial, .. } => query_usb(adb, serial),
     }
 }
 
@@ -499,6 +547,14 @@ fn query_usb_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn audio_capability_is_static_optional_and_duplicate_closed() {
+        assert_eq!(Capabilities::parse("STAT:AUDIO_DUPLEX=1").unwrap().audio_duplex, Some(true));
+        assert_eq!(Capabilities::parse("STAT:HDR_TYPES=2;HEVC_MAIN10=1").unwrap().audio_duplex, None);
+        assert_eq!(Capabilities::parse("STAT:AUDIO_DUPLEX=0").unwrap().audio_duplex, Some(false));
+        assert_eq!(Capabilities::parse("STAT:AUDIO_DUPLEX=1;AUDIO_DUPLEX=0").unwrap().audio_duplex, None);
+    }
+
     #[test]
     fn actual_modes_require_decoder_and_relevant_display_type() {
         let caps = Capabilities::parse("STAT:YAW=0;HDR_TYPES=2,3,4;HEVC_MAIN10=1;HDR10PLUS_DECODE=1;HDR10PLUS_AU=1").unwrap();
@@ -763,6 +819,48 @@ mod tests {
         assert!(cache.current(now).is_none());
     }
 
+    #[test]
+    fn idle_capability_cache_is_short_lived_and_exactly_selected() {
+        let now=Instant::now(); let mut cache=Cache::default(); cache.idle=true;
+        let key=PhoneKey::Wifi {target:"192.168.4.5".into(),ip:"192.168.4.5".parse().unwrap(),connected_serial:None};
+        let other=PhoneKey::Wifi {target:"192.168.4.6".into(),ip:"192.168.4.6".parse().unwrap(),connected_serial:None};
+        let caps=Capabilities::parse("STAT:HDR_TYPES=2;HEVC_MAIN10=1").unwrap();
+        cache.select(Some(key.clone())); cache.update(key.clone(),now,Some(caps.clone()));
+        assert!(cache.current(now+Duration::from_secs(10)).unwrap().supports_mode("hevc_hdr10"));
+        assert!(cache.current(now+IDLE_CAPS_TTL+Duration::from_millis(1)).is_none());
+        cache.select(Some(other)); cache.update(key,now,Some(caps)); assert!(cache.current(now).is_none());
+    }
+    #[test]
+    fn live_to_stop_retains_only_selected_hardware_not_runtime_proof() {
+        let now=Instant::now();
+        let key=PhoneKey::Wifi {target:"192.168.4.5".into(),ip:"192.168.4.5".parse().unwrap(),connected_serial:None};
+        let other=PhoneKey::Wifi {target:"192.168.4.6".into(),ip:"192.168.4.6".parse().unwrap(),connected_serial:None};
+        let changed_route=PhoneKey::Wifi {target:"192.168.4.5".into(),ip:"192.168.4.5".parse().unwrap(),connected_serial:Some("new-port".into())};
+        let caps=Capabilities::parse("STAT:HDR_TYPES=1,2,3;HEVC_MAIN10=1;DOVI_P81_REQUESTED=1;DOVI_P81_ACTIVE=1;DISPLAY_HZ=120;DISPLAY_MAX_HZ=120;DISPLAY_WIDTH=1080;DISPLAY_HEIGHT=2400").unwrap();
+        let mut probe=Probe::default(); probe.cache.select(Some(key.clone())); probe.cache.update(key.clone(),now,Some(caps.clone()));
+        assert!(probe.cache.current(now).unwrap().dovi_p81_active==Some(true));
+        assert!(probe.tick_controlled(Some(key.clone()),now,PathBuf::new(),false,true).is_none());
+        assert!(probe.last_verified().unwrap().supports_mode("hevc_hdr10"));
+        assert_eq!(probe.last_verified().unwrap().dovi_p81_active,None);
+        assert_eq!(probe.last_verified().unwrap().dovi_p81_requested,None);
+        assert!(!probe.idle_verified(now));
+        probe.cache.update(key.clone(),now,None); // phone closes after Stop
+        assert!(probe.last_verified().unwrap().supports_mode("hevc_hlg"));
+        probe.reset_idle_refresh(); // fresh selected CAPS verification does not erase last good sample
+        assert!(probe.last_verified().is_some());
+        let negative=Capabilities::parse("STAT:HDR_TYPES=;HEVC_MAIN10=0").unwrap();
+        probe.cache.update(key.clone(),now,Some(negative));
+        assert!(!probe.last_verified().unwrap().supports_mode("hevc_hdr10"));
+        assert!(probe.tick_controlled(Some(changed_route),now,PathBuf::new(),false,true).is_none());
+        assert!(probe.last_verified().is_none());
+        probe.cache.update(key.clone(),now,Some(caps.clone())); // late old reply ignored
+        assert!(probe.last_verified().is_none());
+        probe.tick_controlled(Some(key.clone()),now,PathBuf::new(),false,true);
+        probe.cache.update(key,now,Some(caps));
+        probe.tick_controlled(Some(other),now,PathBuf::new(),false,true);
+        assert!(probe.last_verified().is_none());
+        assert!(probe.pending.is_none()); // no network in fixture/preview
+    }
     #[test]
     fn usb_forward_is_reused_only_for_exact_transport() {
         let list = "OTHER tcp:9552 tcp:9552\nUSB1 tcp:9999 tcp:9552\nUSB1 tcp:12345 tcp:12345";

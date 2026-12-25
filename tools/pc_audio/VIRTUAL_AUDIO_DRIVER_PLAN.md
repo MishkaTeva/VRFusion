@@ -1,0 +1,46 @@
+# Dedicated VRFusion Windows audio adapter (not installed)
+
+## Current supported behavior
+
+The VRFusion OpenVR HMD advertises Valve's `Prop_Audio_DefaultPlaybackDeviceId_String` (2300) and `Prop_Audio_DefaultRecordingDeviceId_String` (2301) **only if** a complete, active, same-adapter MMDevice render/capture pair is found. The adapter's PnP hardware ID must be exactly `ROOT\VRFUSIONAUDIO`. Friendly names, default PC devices, arbitrary loopback/input devices, and invented IDs do not qualify. The IDs are freshly obtained from `IMMDevice::GetId`, not persisted. If no pair is found, the properties are removed and SteamVR remains under its existing audio settings; VRFusion changes no Windows default roles. Re-activate the HMD after an adapter install or removal. This is the HMD-side integration, not the Windows audio driver itself.
+
+The existing user-mode audio bridge remains available for explicitly selected real Windows audio endpoints. It is not a virtual microphone driver and must not advertise arbitrary selected devices as VRFusion HMD endpoints.
+
+## Future signed driver design
+
+Base the Windows audio adapter on Microsoft's official [SysVAD WDM/PortCls WaveRT sample](https://learn.microsoft.com/en-us/samples/microsoft/windows-driver-samples/sysvad-virtual-audio-device-driver-sample/) ([upstream source](https://github.com/microsoft/Windows-driver-samples/tree/main/audio/sysvad)). Pin a reviewed source revision and retain its license notices. Use a uniquely named package, service and KS/topology identifiers; do not install the unchanged sample and relabel its synthetic devices.
+
+1. One root-enumerated MEDIA adapter (`ROOT\VRFUSIONAUDIO`) exposes exactly one render endpoint (VRFusion Headphones, 48 kHz stereo) and one capture endpoint (VRFusion Microphone, 48 kHz mono). Include their WaveRT/PortCls topology, supported data formats, proper presentation clock/notification behavior, start/pause/stop, power/PnP teardown, and audio engine format handling. Begin with PCM, shared mode; reject unsupported exclusive formats explicitly.
+2. The VRFusion user-mode bridge captures only the dedicated render endpoint through WASAPI loopback as instructed by the active selected phone/session. Verify that the implemented virtual renderer actually produces mix/loopback samples; do not rely on SysVAD sample save/discard behavior. The bridge sends the existing VRA1 playback packets to the selected phone. No PC-wide/default-render capture fallback.
+3. Selected phone microphone samples enter the authenticated session's existing bridge, are converted to PCM16 mono at 48 kHz, then sent over a separately secured driver control interface. The WaveRT capture pin reads the bounded ring on its own sample clock. Silence on underflow, session loss, close or power transition; drop oldest on overflow rather than accumulating delay. Never inject audio into arbitrary Windows endpoints or route stale mic audio across sessions. No file/audio data logging.
+4. The control object must be distinct from ordinary public audio endpoints/KS pin access, have a restrictive ACL (SYSTEM/explicit bridge service identity), enforce single writer per active session, validate exact `METHOD_BUFFERED` IOCTL lengths/access, avoid pageable memory at raised IRQL, and release queued data/locks on cancellation, cleanup, stop/remove and process exit. Do not treat a user-supplied path, PID, endpoint name, or the IOCTL access bits alone as authorization. Review PortCls IRP forwarding and the control object lifecycle carefully; no blind sample dispatch replacement.
+
+The source-only `virtual_audio_kernel_protocol.h` defines a proposed local control ABI and allocation-free bounded mic ring with pure tests, **not an installed or fully implemented kernel driver**. Interface GUID: `{0F178303-5E50-4CA9-BADD-5C7184E2F59D}`. `QUERY` (`0x00226000`, read access) is a future ABI/capability negotiation, `WRITE_MIC` (`0x0022A004`, write access) accepts an exact VRM1 little-endian v1 packet, `FLUSH_MIC` (`0x0022A008`, write access) clears the mic buffer/sequence within the writer's authorized session. The input ring has four 10 ms blocks maximum, sequence starts at zero for each new writer lease. The ring requires caller synchronization and validated copied input; it deliberately does not implement a kernel lock, WDM dispatch, installer, capture miniport, interface registration, service or signing.
+
+### VRM1 write block (all values little endian)
+
+| Bytes | Field |
+|---|---|
+| 0–3 | `VRM1` |
+| 4–5 | ABI version 1 |
+| 6–7 | header size 20 |
+| 8–11 | consecutive uint32 sequence per writer lease |
+| 12–13 | frame count 1–480 |
+| 14 | channels = 1 |
+| 15 | reserved = 0 |
+| 16–19 | sample rate = 48000 |
+| 20… | exact frame count × 2 bytes signed PCM16 |
+
+Do not invoke this IOCTL from the released bridge until a real checked driver/control interface is present, the negotiated ABI matches, and the PCM path is tested end to end. A failed discovery/handshake disables native mic injection instead of selecting a different endpoint.
+
+## Build, signing and verification gates
+
+This PC currently has Visual Studio 2022 and SDK 10.0.26100.0 user-mode headers/libraries, but no WDK kernel headers (`ntddk.h`, `wdm.h`, `portcls.h`), kernel libraries (`ntoskrnl.lib`, `portcls.lib`), WDK project toolset or `Inf2Cat`/`InfVerif`. There is no dedicated audio adapter pair. A metadata-only Windows fixture observed 11 active render + 11 active capture devices: all 22 whole opaque IDs round-trip to their present PnP nodes, and zero matched a dedicated VRFusion pair. No audio streams opened. The ordinary HMD driver and pure identity policy build locally; that is not evidence that a kernel audio package builds or runs.
+
+- Microsoft offers the [WDK as an x64 NuGet package](https://learn.microsoft.com/en-us/windows-hardware/drivers/install-the-wdk-using-nuget) (starting with the 26100 generation), and [compatible SDK/WDK/EWDK combinations](https://learn.microsoft.com/en-us/windows-hardware/drivers/other-wdk-downloads). The latter currently lists 26100.6584 as the supported default kit for VS2022. Pin that compatible build (or a reviewed supported successor) with its matching SDK and toolchain in isolated CI/build/test environment; the newest generic WDK NuGet instructions currently assume VS2026. Official WDK uses MSBuild; `dotnet build` is not a supported substitute. No target-machine driver install is needed merely to compile. A source build cannot be reported as a working endpoint without hardware/runtime verification.
+- To load a new kernel-mode driver on ordinary modern Windows with protections enabled, follow Microsoft's [kernel-mode code-signing requirements](https://learn.microsoft.com/en-us/windows-hardware/drivers/install/kernel-mode-code-signing-requirements--windows-vista-and-later-) and [driver-signing options](https://learn.microsoft.com/en-us/windows-hardware/drivers/dashboard/driver-signing-offerings). A legitimate Microsoft Hardware Dev Center account and the required signing credentials/certificates are separate prerequisites. HLK/WHCP certification and Dashboard signing are the production route; supported attestation signing for applicable desktop/testing scenarios is documented [here](https://learn.microsoft.com/en-us/windows-hardware/drivers/dashboard/code-signing-attestation). A self-signed local `.sys`, generic SysVAD sample, or renamed virtual cable is not a certified VRFusion endpoint. Do not disable Secure Boot, memory integrity, or signature verification, and do not enable test-signing on the user's PC.
+- Before any authorized target desktop install, verify the package's official signature/identity, exact hardware ID, INF and catalog, rollback/uninstall procedure, and isolated tests. Run driver verifier/HLK audio tests in the designated test environment, not the user's production machine. Confirm both exact MMDevice IDs, actual playback loopback and capture samples with synthetic audio only (no microphone recording), expected format/clock/latency, security access checks, unplug/power/restart behavior, no unintended default-device changes, and SteamVR's real HMD-device selection. Do not claim native endpoints or SteamVR auto-routing until this passes. The source-only design and HMD property binding can be tested now without these system changes.
+
+## Alternatives and limitations
+
+An existing, legitimately signed vendor virtual cable can provide ordinary explicitly selected Windows playback/capture routing without a mixer application. For example, [VB-CABLE A+B](https://vb-audio.com/Cable/) provides two independent virtual audio paths; its endpoints remain the vendor's and must not be impersonated as the dedicated VRFusion adapter. Package signature/compatibility and installation authorization must be verified separately. A commercial/OEM collaboration producing a real VRFusion-specific, correctly signed adapter is another possible native path. WASAPI alone operates on available endpoints; Microsoft's alternative [ACX audio framework](https://learn.microsoft.com/en-us/windows-hardware/drivers/audio/acx-audio-class-extensions-overview) is also kernel mode. Neither is a user-mode shortcut to creating the dedicated capture device.

@@ -147,9 +147,21 @@ class MetadataTests(unittest.TestCase):
         manifest = ElementTree.parse(ROOT / "app_src/AndroidManifest.xml").getroot()
         namespace = "{http://schemas.android.com/apk/res/android}"
         launcher = (ROOT / "Start_VR_Session.ps1").read_text(encoding="utf-8-sig")
-        for tag in ("activity", "service"):
-            component = manifest.find(f"application/{tag}").attrib[f"{namespace}name"]
-            self.assertIn(f"{manifest.attrib['package']}/{component}", launcher)
+        package=manifest.attrib['package']
+        activity=manifest.find("application/activity")
+        self.assertIn(f"{package}/{activity.attrib[f'{namespace}name']}",launcher)
+        # Modern PC ownership intentionally launches the service by a
+        # package-scoped manifest action; an explicit old component would
+        # bypass the new-PC-session intent contract on legacy APKs.
+        service=manifest.find("application/service")
+        self.assertEqual(service.attrib[f"{namespace}name"],".VRFusionService")
+        self.assertEqual(service.attrib[f"{namespace}exported"],"true")
+        self.assertEqual(service.attrib[f"{namespace}enabled"],"true")
+        actions={node.attrib[f"{namespace}name"] for node in service.findall("intent-filter/action")}
+        expected=f"{package}.PC_START"
+        self.assertIn(expected,actions)
+        self.assertIn(f"-a {expected} -p {package}",launcher)
+        self.assertNotIn(f"start-foreground-service --user 0 -a {package}.START",launcher)
 
 
 if __name__ == "__main__":

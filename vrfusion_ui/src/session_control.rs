@@ -1,5 +1,6 @@
 //! Launch the normal session controller without blocking the egui frame.
 use std::io::{BufRead, BufReader, Read};
+use crate::audio_ui::Selection as AudioSelection;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -42,14 +43,36 @@ pub fn run(
     adb_serial: Option<String>,
     phone_address: Option<String>,
 ) -> Receiver<Outcome> {
-    run_with_timeout(root, operation, adb_serial, phone_address, WAIT_LIMIT)
+    run_with_audio(root, operation, adb_serial, phone_address, AudioSelection::default())
 }
 
+pub fn run_with_audio(
+    root: PathBuf,
+    operation: Operation,
+    adb_serial: Option<String>,
+    phone_address: Option<String>,
+    audio: AudioSelection,
+) -> Receiver<Outcome> {
+    run_with_audio_timeout(root, operation, adb_serial, phone_address, audio, WAIT_LIMIT)
+}
+
+#[cfg(test)]
 fn run_with_timeout(
     root: PathBuf,
     operation: Operation,
     adb_serial: Option<String>,
     phone_address: Option<String>,
+    timeout: Duration,
+) -> Receiver<Outcome> {
+    run_with_audio_timeout(root, operation, adb_serial, phone_address, AudioSelection::default(), timeout)
+}
+
+fn run_with_audio_timeout(
+    root: PathBuf,
+    operation: Operation,
+    adb_serial: Option<String>,
+    phone_address: Option<String>,
+    audio: AudioSelection,
     timeout: Duration,
 ) -> Receiver<Outcome> {
     let (tx, rx) = mpsc::channel();
@@ -62,6 +85,7 @@ fn run_with_timeout(
                 operation,
                 adb_serial.as_deref(),
                 phone_address.as_deref(),
+                &audio,
             );
             match result {
                 Ok(child) => supervise(child, operation, timeout, tx),
@@ -81,6 +105,7 @@ fn launch(
     operation: Operation,
     adb_serial: Option<&str>,
     phone_address: Option<&str>,
+    audio: &AudioSelection,
 ) -> std::io::Result<Child> {
     let script_path = root.join("Start_VR_Session.ps1");
     if !script_path.is_file() {
@@ -121,6 +146,18 @@ fn launch(
             }
             if let Some(address) = phone_address.filter(|s| !s.is_empty()) {
                 command.arg("-PhoneAddress").arg(address);
+            }
+            if !audio.valid() {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "Invalid session audio selection"));
+            }
+            if let Some(endpoint) = &audio.playback_endpoint {
+                command.arg("-AudioPlaybackEndpoint").arg(endpoint);
+            }
+            if audio.mic {
+                command.arg("-AudioMic");
+                if let Some(endpoint) = &audio.mic_render_endpoint {
+                    command.arg("-AudioMicRenderEndpoint").arg(endpoint);
+                }
             }
         }
     }
@@ -437,6 +474,36 @@ Start-Sleep -Milliseconds 500
         );
         let result = rx.recv_timeout(Duration::from_secs(15)).unwrap();
         assert_eq!(result.status, Status::Started, "{}", result.detail);
+    }
+
+    #[test]
+    fn audio_arguments_only_when_explicit_and_never_on_stop() {
+        let start = Stub::new(r#"
+param([string]$AudioPlaybackEndpoint, [switch]$AudioMic, [string]$AudioMicRenderEndpoint)
+if ($AudioPlaybackEndpoint -ne '{endpoint A}' -or !$AudioMic -or $AudioMicRenderEndpoint -ne '{endpoint B}') { exit 7 }
+Write-Output 'VRFUSION_START status=accepted'
+"#);
+        let selected = AudioSelection {
+            playback_endpoint: Some("{endpoint A}".into()), mic: true,
+            mic_render_endpoint: Some("{endpoint B}".into()),
+        };
+        let result = run_with_audio(start.0.clone(), Operation::Start, None, None, selected.clone())
+            .recv_timeout(Duration::from_secs(15)).unwrap();
+        assert_eq!(result.status, Status::Started, "{}", result.detail);
+        let stop = Stub::new(r#"
+param([switch]$Stop,[string]$AudioPlaybackEndpoint,[switch]$AudioMic,[string]$AudioMicRenderEndpoint)
+if (!$Stop -or $AudioPlaybackEndpoint -or $AudioMic -or $AudioMicRenderEndpoint) { exit 7 }
+Write-Output 'VRFUSION_STOP status=stopped'
+"#);
+        let result = run_with_audio(stop.0.clone(), Operation::Stop, None, None, selected)
+            .recv_timeout(Duration::from_secs(15)).unwrap();
+        assert_eq!(result.status, Status::Stopped, "{}", result.detail);
+        let silent = Stub::new(r#"
+param([string]$AudioPlaybackEndpoint,[switch]$AudioMic,[string]$AudioMicRenderEndpoint)
+if ($AudioPlaybackEndpoint -or $AudioMic -or $AudioMicRenderEndpoint) { exit 7 }
+Write-Output 'VRFUSION_START status=accepted'
+"#);
+        assert_eq!(silent.run(Operation::Start).status, Status::Started);
     }
 
     #[test]

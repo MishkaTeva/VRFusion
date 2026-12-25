@@ -6,6 +6,12 @@ namespace vrfusion {
 constexpr int kCameraWidth = 640, kCameraHeight = 480;
 constexpr std::size_t kCameraRgbaBytes = kCameraWidth * kCameraHeight * 4;
 
+// Color passthrough/PIP need the opened RGB stream; the two depth
+// visualisations share the opened depth stream. OFF is always available.
+constexpr bool CameraModeAvailable(int mode,bool color,bool depth) {
+    return mode==0 || ((mode==1 || mode==4) && color) || ((mode==2 || mode==3) && depth);
+}
+
 // Store mode and revision in one word: RGB -> depth -> RGB must still
 // invalidate a conversion that began under the first RGB selection.
 constexpr int CameraMode(std::uint64_t selection) { return int(selection & 7); }

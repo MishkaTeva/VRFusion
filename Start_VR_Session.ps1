@@ -9,7 +9,10 @@ param(
     [ValidateScript({ $_ -ge 1 -and $_ -le 240 })][double]$OutputFps,
     [ValidateScript({ $_ -eq 0 -or ($_ -ge 5 -and $_ -le 150) })][int]$BitrateMbps,
     [ValidateRange(1, 240)][int]$SourceFps,
-    [switch]$ExperimentalFrameMarker
+    [switch]$ExperimentalFrameMarker,
+    [string]$AudioPlaybackEndpoint,
+    [switch]$AudioMic,
+    [string]$AudioMicRenderEndpoint
 )
 
 $ErrorActionPreference = 'Stop'
@@ -182,10 +185,186 @@ function Test-Cancelled {
     return ($request -and [IO.File]::Exists($request))
 }
 
+# Android service ownership is independent of the SteamVR driver lease.
+# Tokens are opaque correlation IDs, never logged or published. The phone
+# expires a launcher-owned service after 15 seconds without renewal.
+function New-PhoneTrackingLease([string]$Address,[int]$Port) {
+    return @{Address=$Address;Port=$Port;Token=[Guid]::NewGuid().ToString('N');Mode='Attempted';AudioRequested=$false;
+        Clock=[Diagnostics.Stopwatch]::StartNew();LastAck=0L;LastAttempt=-2000L}
+}
+
+function Invoke-PhoneTrackingLeaseCommand($Lease,[ValidateSet('PC_RENEW','PC_STOP')][string]$Verb,
+        [int]$TimeoutMs=700,[switch]$FinishOnStop) {
+    if (!$Lease -or $Lease.Token -cnotmatch '^[0-9a-f]{32}$') { throw 'Invalid Android tracking lease.' }
+    if (!$FinishOnStop -and (Test-Cancelled)) { return 'CANCELLED' }
+    $probe=New-RefreshProbe $Lease.Address $Lease.Port "$Verb $($Lease.Token)" -RequestTimeoutMs $TimeoutMs
+    $clock=[Diagnostics.Stopwatch]::StartNew()
+    try {
+        while ($clock.ElapsedMilliseconds -lt ($TimeoutMs+150)) {
+            if (!$FinishOnStop -and (Test-Cancelled)) { return 'CANCELLED' }
+            $reply=Poll-DisplayRefresh $probe
+            if ($reply -and $reply.SessionReply) { return [string]$reply.SessionReply }
+            if ($reply -and $reply.StatusReceived) {
+                if ($reply.PcLeaseAdvertised) { return 'INVALID' }
+                return 'LEGACY'
+            }
+            if ($reply -and !$probe.Client) { return 'UNKNOWN' }
+            Start-Sleep -Milliseconds 20
+        }
+        return 'UNKNOWN'
+    } finally { Close-RefreshProbe $probe }
+}
+
+function Confirm-PhoneTrackingLease($Lease) {
+    $clock=[Diagnostics.Stopwatch]::StartNew()
+    while (!(Test-Cancelled) -and $clock.ElapsedMilliseconds -lt 2500) {
+        $state=Invoke-PhoneTrackingLeaseCommand $Lease 'PC_RENEW'
+        if ($state -eq 'CANCELLED') { return }
+        if ($state -eq 'OWNED') {
+            $Lease.Mode='Owned'; $Lease.LastAck=$Lease.Clock.ElapsedMilliseconds; $Lease.LastAttempt=$Lease.LastAck
+            Write-Host 'Android tracking/video service owned by this PC stream; automatic stop and expiry enabled.'
+            return
+        }
+        if ($state -eq 'MANUAL') {
+            $Lease.Mode='Manual'; $Lease.LastAck=$Lease.Clock.ElapsedMilliseconds; $Lease.LastAttempt=$Lease.LastAck
+            Write-Host 'Using independent manual Android tracking; stopping this PC stream will preserve that tracker.'
+            return
+        }
+        if ($state -eq 'LEGACY') {
+            $Lease.Mode='Legacy'
+            Write-Warning 'Legacy Android client cannot prove conditional tracking ownership. Stop tracking on the phone manually or update the APK.'
+            return
+        }
+        if ($state -cin @('STALE','EXPIRED','DENIED','INVALID','STOPPED')) {
+            throw 'Selected Android tracker refused this PC ownership lease. Stop the prior tracking session or reconnect the selected phone.'
+        }
+        Start-Sleep -Milliseconds 100
+    }
+    # The initial GET_STAT below may still arrive late or identify an old APK.
+    # Never start a modern stream while its ownership remains unconfirmed.
+    $Lease.Mode='Unconfirmed'
+}
+
+function Update-PhoneTrackingLease($Lease) {
+    if (!$Lease -or (Test-Cancelled)) { return }
+    # The independent manual sensor tracker is never claimed by this PC.
+    # An explicitly requested audio offer has its own exact-token TTL even
+    # when that sensor tracker is manual; only that offer needs renewal.
+    $manualAudio=($Lease.Mode -eq 'Manual' -and $Lease.AudioRequested -eq $true)
+    if ($Lease.Mode -ne 'Owned' -and !$manualAudio) { return }
+    $expected=if($manualAudio){'MANUAL'}else{'OWNED'}
+    $now=$Lease.Clock.ElapsedMilliseconds
+    if ($now-$Lease.LastAck -lt 2000 -or $now-$Lease.LastAttempt -lt 500) { return }
+    if ($now-$Lease.LastAck -ge 8000) { throw [System.OperationCanceledException]::new('Selected Android tracking/audio lease lost; stopping the PC stream before the phone lease expires.') }
+    $Lease.LastAttempt=$now
+    $state=Invoke-PhoneTrackingLeaseCommand $Lease 'PC_RENEW'
+    if ($state -eq 'CANCELLED') { return }
+    if ($state -ceq $expected) { $Lease.LastAck=$Lease.Clock.ElapsedMilliseconds; return }
+    if ($state -ne 'UNKNOWN') { throw [System.OperationCanceledException]::new('Android tracking/audio ownership changed; stopping the PC stream without touching the newer/manual tracker.') }
+}
+
+function Stop-PhoneTrackingLease($Lease,[switch]$ReleaseAudio) {
+    if (!$Lease -or $Lease.Mode -eq 'Legacy' -or ($Lease.Mode -eq 'Manual' -and !$ReleaseAudio)) { return }
+    # The exact token is safe even if an interrupted startup command reached
+    # the Android service. Never issue broad am stopservice/force-stop.
+    $state=Invoke-PhoneTrackingLeaseCommand $Lease 'PC_STOP' -TimeoutMs 1900 -FinishOnStop
+    if ($state -eq 'STOPPED') { Write-Host 'Selected Android owned sensor, settings, microphone and video service stopped (acknowledged).'; return }
+    if ($state -cin @('MANUAL','STALE')) { Write-Host 'Selected Android tracker no longer belongs to this stream; preserved.'; return }
+    if ($state -eq 'LEGACY') { Write-Warning 'Legacy Android tracker cannot be stopped conditionally; stop it on the phone.'; return }
+    if ($Lease.Mode -eq 'Owned') { throw 'Android owned stop not acknowledged; its 15-second lease watchdog will release tracking when renewals cease.' }
+    Write-Warning 'Android startup ownership was not confirmed; a modern partially-started service will expire automatically.'
+}
+
+# Audio transport is explicitly armed per launch (never read saved old mic
+# flags). The selected tracking token is passed to the owned native helper
+# over stdin, not in command line, status, files, or logs.
+function Get-ReportedAudioCapabilities([string]$Line) {
+    if (!$Line.StartsWith('STAT:', [StringComparison]::Ordinal)) { return }
+    $fields=$Line.Substring(5) -split ';'
+    $result=@{}
+    foreach($key in @('AUDIO_DUPLEX','AUDIO_READY','AUDIO_CONNECTED','AUDIO_PLAYBACK','AUDIO_MIC')) {
+        $items=@($fields | Where-Object { $_.StartsWith("$key=", [StringComparison]::Ordinal) })
+        if ($items.Count -eq 1 -and $items[0] -cmatch ("^"+[regex]::Escape($key)+"=([01])$")) { $result[$key]=($matches[1] -eq '1') }
+        else { $result[$key]=$null }
+    }
+    return $result
+}
+
+function Test-PhoneAudioReady($Capabilities) {
+    return ($Capabilities -and $Capabilities.AUDIO_DUPLEX -eq $true -and $Capabilities.AUDIO_READY -eq $true)
+}
+
+function Start-PcAudioBridge([string]$Helper,[string]$Address,[string]$Playback,[bool]$Mic,[string]$MicRender,$TrackingLease) {
+    if (!$TrackingLease -or $TrackingLease.Mode -notin @('Owned','Manual') -or $TrackingLease.Token -cnotmatch '^[0-9a-f]{32}$') {
+        throw 'Audio requires an authenticated selected Android PC tracking lease. No microphone or PC audio started.'
+    }
+    $stop=Join-Path ([IO.Path]::GetTempPath()) ("vrfusion-audio-{0}.stop" -f [Guid]::NewGuid().ToString('N'))
+    $parent=Microsoft.PowerShell.Management\Get-Process -Id $PID -ErrorAction Stop
+    try { $filetime=$parent.StartTime.ToUniversalTime().ToFileTimeUtc() } finally { $parent.Dispose() }
+    $eventName='Local\VRFusion-Audio-'+[Guid]::NewGuid().ToString('N')
+    $created=$false
+    $heartbeat=[Threading.EventWaitHandle]::new($true,[Threading.EventResetMode]::AutoReset,$eventName,[ref]$created)
+    if (!$created) { $heartbeat.Dispose(); throw 'Audio heartbeat identity already exists.' }
+    $args=@('--host',$Address,'--port','6005','--stop-file',$stop,'--parent-pid',[string]$PID,'--parent-filetime',[string]$filetime,'--heartbeat-event',$eventName)
+    if ($Playback) { $args+=@('--playback-endpoint',$Playback) }
+    if ($Mic) { $args+='--mic' }
+    if ($MicRender) { $args+=@('--mic-render-endpoint',$MicRender) }
+    $psi=[Diagnostics.ProcessStartInfo]::new()
+    $psi.FileName=$Helper
+    $psi.Arguments=($args | ForEach-Object { '"' + ($_ -replace '(\\*)"', '$1$1\"' -replace '(\\+)$', '$1$1') + '"' }) -join ' '
+    $psi.WorkingDirectory=$root; $psi.UseShellExecute=$false; $psi.CreateNoWindow=$true
+    $psi.RedirectStandardInput=$true; $psi.RedirectStandardOutput=$true; $psi.RedirectStandardError=$true
+    $proc=$null
+    try {
+        $proc=[Diagnostics.Process]::Start($psi)
+        $proc.StandardInput.WriteLine($TrackingLease.Token); $proc.StandardInput.Close()
+        return @{Process=$proc;StopFile=$stop;Heartbeat=$heartbeat;Out=$proc.StandardOutput.ReadLineAsync();
+            Err=$proc.StandardError.ReadLineAsync();Active=$false;LastError=$null}
+    } catch {
+        try { if ($proc) { Stop-OwnedProcess $proc } } finally { $heartbeat.Dispose() }
+        if ([IO.File]::Exists($stop)) { [IO.File]::Delete($stop) }
+        throw
+    }
+}
+
+function Update-PcAudioBridge($Audio) {
+    if (!$Audio -or (Test-Cancelled)) { return }
+    foreach($stream in @('Out','Err')) {
+        if (!$Audio[$stream] -or !$Audio[$stream].IsCompleted) { continue }
+        $line=$Audio[$stream].GetAwaiter().GetResult()
+        if ($null -eq $line) { $Audio[$stream]=$null; continue }
+        $Audio[$stream]=if($stream -eq 'Out'){$Audio.Process.StandardOutput.ReadLineAsync()}else{$Audio.Process.StandardError.ReadLineAsync()}
+        if ($line -cmatch '^VRAUDIO_CONNECTED desired_playback=[01] desired_mic=[01] mic_route=(none|explicit-render)$') {
+            $Audio.Active=$true
+            Write-Host "Audio transport authenticated. $line"
+        } elseif ($line -cmatch '^VRAUDIO_STATUS playback_actual=[01] mic_actual=[01] mic_channels=[012] tx_frames=[0-9]+ rx_frames=[0-9]+ dropped=[0-9]+ mic_route=(none|explicit-render)$') {
+            Write-Host $line
+        } elseif ($line.StartsWith('VRAUDIO_FAILED:',[StringComparison]::Ordinal)) { $Audio.LastError=$line }
+    }
+    if ($Audio.Process.HasExited) { throw "Requested audio bridge stopped ($($Audio.Process.ExitCode)). $($Audio.LastError) No automatic audio restart." }
+    [void]$Audio.Heartbeat.Set()
+}
+
+function Stop-PcAudioBridge($Audio) {
+    if (!$Audio) { return }
+    try {
+        if (!$Audio.Process.HasExited) {
+            [IO.File]::WriteAllText($Audio.StopFile,'')
+            [void]$Audio.Process.WaitForExit(1000)
+        }
+        Stop-OwnedProcess $Audio.Process
+    } finally {
+        if ($Audio.Heartbeat) { $Audio.Heartbeat.Dispose() }
+        if ([IO.File]::Exists($Audio.StopFile)) { [IO.File]::Delete($Audio.StopFile) }
+    }
+}
+
 function Wait-Session([int]$Milliseconds) {
     $timer = [Diagnostics.Stopwatch]::StartNew()
     while (!(Test-Cancelled) -and $timer.ElapsedMilliseconds -lt $Milliseconds) {
         Update-ImuSession $imuSession
+        Update-PhoneTrackingLease $phoneTrackingLease
+        Update-PcAudioBridge $pcAudio
         Start-Sleep -Milliseconds 50
     }
 }
@@ -265,14 +444,14 @@ function Update-ImuSession($Lease) {
     $elapsed=$Lease.Clock.ElapsedMilliseconds-$Lease.LastAck
     if ($elapsed -lt 1000) { return }
     # Driver TTL=6000ms. Never silently rebind after a stale/expired lease.
-    if ($elapsed -ge 5000) { throw 'Selected IMU source lease expired or renewal became unsafe; stopping video session.' }
+    if ($elapsed -ge 5000) { throw [System.OperationCanceledException]::new('Selected IMU source lease expired or renewal became unsafe; stopping video session.') }
     for ($i=0;$i -lt 2;$i++) {
         $result=Invoke-ImuSessionCommand "RENEW_IMU_SESSION $($Lease.Nonce)" 'OK:IMU_SESSION_RENEWED'
         if ($result.Cancelled) { return }
         if ($result.Ok) { $Lease.LastAck=$Lease.Clock.ElapsedMilliseconds; return }
         if ($null -ne $result.Reply) { break }
     }
-    throw 'SteamVR driver lost or rejected the selected IMU session renewal; stopping video session.'
+    throw [System.OperationCanceledException]::new('SteamVR driver lost or rejected the selected IMU session renewal; stopping video session.')
 }
 
 function Stop-ImuSession($Lease) {
@@ -309,7 +488,7 @@ function Invoke-SessionAdb([string]$Executable, [string[]]$Arguments, [int]$Time
         $stdout = $client.StandardOutput.ReadToEndAsync()
         $stderr = $client.StandardError.ReadToEndAsync()
         while ($true) {
-            try { Update-ImuSession $imuSession } catch {
+            try { Update-ImuSession $imuSession; Update-PhoneTrackingLease $phoneTrackingLease; Update-PcAudioBridge $pcAudio } catch {
                 # A lease loss while waiting for an owned ADB/helper child
                 # must not leave that child running after the session aborts.
                 if (!$client.HasExited) { $client.Kill(); [void]$client.WaitForExit(500) }
@@ -422,6 +601,90 @@ function Get-SquareEyeCap($Dimensions) {
     return [int](2 * [Math]::Floor([Math]::Min(1080.0,[Math]::Min([Math]::Max($w,$h)/2.0,[Math]::Min($w,$h)))/2.0))
 }
 
+# Modern phones can request a reduced render recommendation at session start.
+# Never infer it from old SCALE telemetry or use it to raise the physical cap.
+function Get-ReportedRenderScalePercent([string]$Line) {
+    if (!$Line.StartsWith('STAT:', [StringComparison]::Ordinal)) { return }
+    $values=@($Line.Substring(5) -split ';' | Where-Object { $_.StartsWith('RENDER_SCALE_PERCENT=', [StringComparison]::Ordinal) })
+    if ($values.Count -ne 1 -or $values[0] -cnotmatch '^RENDER_SCALE_PERCENT=([5-9][0-9]|100)$') { return }
+    return [int]$matches[1]
+}
+
+# Modern Android status reports the persisted viewport source shift and
+# currently requested (not confirmed physical capture) camera mode.
+function Get-ReportedOpticalControls([string]$Line) {
+    if (!$Line.StartsWith('STAT:', [StringComparison]::Ordinal)) { return }
+    $fields=$Line.Substring(5) -split ';'
+    $shifts=@($fields | Where-Object { $_.StartsWith('IPD_SHIFT=', [StringComparison]::Ordinal) })
+    $cameras=@($fields | Where-Object { $_.StartsWith('CAM_MODE=', [StringComparison]::Ordinal) })
+    if ($shifts.Count -ne 1 -or $cameras.Count -ne 1 -or $shifts[0] -cnotmatch '^IPD_SHIFT=(0|-?(?:[1-9][0-9]?|100))$') { return }
+    $shift=[int]$matches[1]
+    if ($cameras[0] -cnotmatch '^CAM_MODE=([0-4])$') { return }
+    return @{ Shift=$shift; Camera=[int]$matches[1] }
+}
+
+# Only actual driver-applied state can trigger camera path changes.
+# A phone request or rejected camera command cannot force raw fallback.
+function Get-ReportedDriverDisplayControls([string]$Line) {
+    if ($Line -cnotmatch '^DISPLAY_CONTROLS:SHIFT=(0|-?(?:[1-9][0-9]?|100));CAM_MODE=([0-4]);CAM_READY=([01])$') { return }
+    $mode=[int]$matches[2]
+    $ready=$matches[3] -ceq '1'
+    if ($mode -eq 0 -and $ready) { return }
+    return @{ Shift=[int]$matches[1]; Camera=$mode; Ready=$ready }
+}
+
+function Read-DriverDisplayControls {
+    $reply=Invoke-ImuSessionCommand 'GET_DISPLAY_CONTROLS' '' -TimeoutMs 180
+    if ($reply.Cancelled -or !$reply.Reply) { return }
+    return Get-ReportedDriverDisplayControls $reply.Reply
+}
+
+function Get-AppliedCameraMode([int]$Previous, $Controls) {
+    if (!$Controls) { return $Previous }
+    $mode=$Controls.Camera
+    if (($mode -isnot [int] -and $mode -isnot [long]) -or $mode -lt 0 -or $mode -gt 4) { return $Previous }
+    return [int]$mode
+}
+
+function Initialize-SelectedPhoneOpticalControls($Controls, [string]$ColorMode) {
+    # Old peers do not report their settings. The matching driver initializes
+    # a new binding at zero/off; do not infer settings from another phone.
+    if (!$Controls) { return 0 }
+    $shift=[int]$Controls.Shift
+    $camera=[int]$Controls.Camera
+    if ($shift -lt -100 -or $shift -gt 100 -or $camera -lt 0 -or $camera -gt 4) {
+        throw 'Invalid selected phone optical control settings.'
+    }
+    if ($ColorMode -eq 'hevc_dovi_p81' -and $camera -ne 0) {
+        throw 'Disable the selected phone camera mode before starting experimental Dolby Vision.'
+    }
+    # Local loopback after the IMU lease is acknowledged. Explicit values are
+    # idempotent and only the active selected phone can modify them thereafter.
+    foreach ($setting in @(
+        @{Command="SET_IPD_SHIFT $shift"; Ack="OK:IPD_SHIFT=$shift"},
+        @{Command="SET_CAM_MODE $camera"; Ack="OK:CAM_MODE=$camera"}
+    )) {
+        $result=Invoke-ImuSessionCommand $setting.Command $setting.Ack
+        if ($result.Cancelled) { return }
+        if (!$result.Ok) {
+            if ($setting.Command.StartsWith('SET_CAM_MODE ') -and $result.Reply -ceq 'ERROR:camera-unavailable') {
+                Write-Warning 'Selected phone requested a camera mode but Kinect camera is unavailable; camera remains off.'
+                $camera=0
+                break
+            }
+            throw 'SteamVR driver did not acknowledge selected phone optical controls. Update the matching driver and reconnect.'
+        }
+    }
+    Write-Host "Selected phone optical settings initialized: shift $shift source pixels per eye; driver camera mode $camera."
+    return $camera
+}
+
+function Get-ScaledEyeCap([int]$PhysicalCap, $Percent) {
+    if ($PhysicalCap -lt 2 -or $PhysicalCap -gt 1080 -or ($PhysicalCap % 2 -ne 0)) { throw 'Invalid physical stereo ceiling.' }
+    if ($null -eq $Percent -or ($Percent -isnot [int] -and $Percent -isnot [long]) -or $Percent -lt 50 -or $Percent -gt 100) { return $PhysicalCap }
+    return [int][Math]::Max(2, 2 * [Math]::Floor($PhysicalCap * $Percent / 200.0))
+}
+
 function Get-AdbDisplayCap([string[]]$Lines) {
     $physical=@($Lines | Where-Object { $_.StartsWith('Physical size:', [StringComparison]::Ordinal) })
     $override=@($Lines | Where-Object { $_.StartsWith('Override size:', [StringComparison]::Ordinal) })
@@ -520,7 +783,7 @@ function Test-NativeH264Helper([string]$Path) {
         if ($cap.Cancelled -or $cap.Code -ne 0) { return $false }
         $lines = @($cap.Lines | Where-Object { $_ -ne '' })
         return ($lines.Count -eq 1) -and ($lines[0] -ceq 'GPU_NATIVE_CAPS:H264=1;HEVC=1')
-    } catch { return $false }
+    } catch [System.OperationCanceledException] { throw } catch { return $false }
 }
 
 function Test-Native10BitHelper([string]$Path) {
@@ -532,7 +795,7 @@ function Test-Native10BitHelper([string]$Path) {
         if ($cap.Cancelled -or $cap.Code -ne 0) { return $false }
         $lines = @($cap.Lines | Where-Object { $_ -ne '' })
         return ($lines.Count -eq 1) -and ($lines[0] -ceq 'GPU_NATIVE_10BIT_CAPS:SDR10=1;HDR10=1;HLG=1')
-    } catch { return $false }
+    } catch [System.OperationCanceledException] { throw } catch { return $false }
 }
 
 function Test-NativeHdr10PlusHelper([string]$Path) {
@@ -541,7 +804,7 @@ function Test-NativeHdr10PlusHelper([string]$Path) {
         if ($cap.Cancelled -or $cap.Code -ne 0) { return $false }
         $lines = @($cap.Lines | Where-Object { $_ -ne '' })
         return ($lines.Count -eq 1) -and ($lines[0] -ceq 'GPU_NATIVE_HDR10PLUS_CAPS:HDR10PLUS=1')
-    } catch { return $false }
+    } catch [System.OperationCanceledException] { throw } catch { return $false }
 }
 
 function Test-NativeDoviHelper([string]$Path) {
@@ -550,7 +813,7 @@ function Test-NativeDoviHelper([string]$Path) {
         if ($cap.Cancelled -or $cap.Code -ne 0) { return $false }
         $lines = @($cap.Lines | Where-Object { $_ -ne '' })
         return ($lines.Count -eq 1) -and ($lines[0] -ceq 'GPU_NATIVE_DOVI_CAPS:P81=1')
-    } catch { return $false }
+    } catch [System.OperationCanceledException] { throw } catch { return $false }
 }
 
 function Get-NativeDoviRecord([string]$Line) {
@@ -669,10 +932,11 @@ function Format-FrameRate([double]$Rate) {
 }
 
 function New-RefreshProbe([string]$Address, [int]$Port,
-    [ValidateScript({ $_ -cin @('GET_STAT','CODEC H264','CODEC HEVC','CODEC HEVC_HDR10PLUS') -or $_ -cmatch '^CODEC DOVI_P81 [0-9]{1,3}(?:\.[0-9]{1,3})? [0-9a-f]{48}$' })][string]$Command = 'GET_STAT') {
+    [ValidateScript({ $_ -cin @('GET_STAT','CODEC H264','CODEC HEVC','CODEC HEVC_HDR10PLUS') -or $_ -cmatch '^CODEC DOVI_P81 [0-9]{1,3}(?:\.[0-9]{1,3})? [0-9a-f]{48}$' -or $_ -cmatch '^PC_(?:RENEW|STOP) [0-9a-f]{32}$' })][string]$Command = 'GET_STAT',
+    [ValidateRange(100,3000)][int]$RequestTimeoutMs=500) {
     return @{
         Address = $Address; Port = $Port; Clock = [Diagnostics.Stopwatch]::StartNew()
-        Client = $null; Task = $null; Phase = ''; Deadline = 0L; Next = 0L
+        Client = $null; Task = $null; Phase = ''; Deadline = 0L; Next = 0L; RequestTimeoutMs=$RequestTimeoutMs
         Buffer = [byte[]]::new(2048); Used = 0
         Request = [Text.Encoding]::ASCII.GetBytes(($Command + [char]10))
     }
@@ -697,7 +961,7 @@ function Poll-DisplayRefresh($Probe) {
             $Probe.Client = [Net.Sockets.TcpClient]::new([Net.Sockets.AddressFamily]::InterNetwork)
             $Probe.Task = $Probe.Client.ConnectAsync([Net.IPAddress]::Parse($Probe.Address), $Probe.Port)
             $Probe.Phase = 'connect'
-            $Probe.Deadline = $now + 500
+            $Probe.Deadline = $now + $Probe.RequestTimeoutMs
         }
         if ($now -ge $Probe.Deadline) {
             Close-RefreshProbe $Probe
@@ -723,11 +987,21 @@ function Poll-DisplayRefresh($Probe) {
                         $newline = $text.IndexOf([char]10)
                         if ($newline -ge 0) {
                             $statusLine = $text.Substring(0, $newline).TrimEnd([char]13)
+                            if ($statusLine -cmatch '^PC_SESSION:(OWNED|MANUAL|STALE|EXPIRED|STOPPED|DENIED|INVALID|PENDING)$') {
+                                $state=$matches[1]
+                                Close-RefreshProbe $Probe
+                                return @{ SessionReply=$state }
+                            }
+                            $leaseFields=@($statusLine.Substring([Math]::Min(5,$statusLine.Length)) -split ';' | Where-Object { $_ -cnotmatch '^$' -and $_.StartsWith('PC_SESSION_V1=',[StringComparison]::Ordinal) })
+                            $pcLeaseSupported=($leaseFields.Count -eq 1 -and $leaseFields[0] -ceq 'PC_SESSION_V1=1')
                             $hz = Get-ReportedDisplayHz $statusLine
                             $dimensions = Get-ReportedDisplayDimensions $statusLine
+                            $renderScalePercent = Get-ReportedRenderScalePercent $statusLine
+                            $optical = Get-ReportedOpticalControls $statusLine
                             $hdr = Get-ReportedHdrCapabilities $statusLine
+                            $audio = Get-ReportedAudioCapabilities $statusLine
                             Close-RefreshProbe $Probe
-                            return @{ Hz = $hz; Dimensions = $dimensions; Hdr = $hdr; StatusReceived = $statusLine.StartsWith('STAT:', [StringComparison]::Ordinal) }
+                            return @{ Audio=$audio; Hz = $hz; Dimensions = $dimensions; RenderScalePercent = $renderScalePercent; Optical = $optical; PcLeaseSupported = $pcLeaseSupported; PcLeaseAdvertised = ($leaseFields.Count -gt 0); Hdr = $hdr; StatusReceived = $statusLine.StartsWith('STAT:', [StringComparison]::Ordinal) }
                         }
                     }
                     if ($count -le 0 -or $Probe.Used -ge $Probe.Buffer.Length) {
@@ -788,6 +1062,8 @@ function Invoke-PhoneCodecIntent([string]$Address, [int]$Port, [string]$Mode, [b
         # parallel command socket; cancellation is checked between polls.
         while (!(Test-Cancelled) -and $clock.ElapsedMilliseconds -lt 2000) {
             Update-ImuSession $imuSession
+            Update-PhoneTrackingLease $phoneTrackingLease
+            Update-PcAudioBridge $pcAudio
             $reply = Poll-DisplayRefresh $probe
             if ($reply -and $reply.StatusReceived) {
                 if ($reply.Hdr.HdrIntentFieldsPresent) { $modern = $true }
@@ -854,6 +1130,9 @@ $refreshProbe = $null
 $overlayProcess = $null
 $renderCapLease = $null
 $imuSession = $null
+$phoneTrackingLease = $null
+$pcAudio = $null
+$audioRequested = $false
 $imuDriverPort = 9555
 $forwards = @()
 $serial = $null
@@ -902,6 +1181,18 @@ try {
         }
         if (Test-Cancelled) { exit 0 }
         if (!$nativeDoviSupported) { throw 'Experimental Dolby Vision P8.1 requires the verified native sender and sibling DLL. No stream started; saved profile unchanged.' }
+    }
+    $audioRequested=[bool]($AudioPlaybackEndpoint -or $AudioMic)
+    $audioHelper=Join-Path $root 'tools/pc_audio/vrfusion_audio_bridge.exe'
+    if ($AudioMicRenderEndpoint -and !$AudioMic) { throw 'Phone microphone destination requires explicit microphone opt-in.' }
+    if ($AudioPlaybackEndpoint -and $AudioMicRenderEndpoint -and $AudioPlaybackEndpoint -eq $AudioMicRenderEndpoint) {
+        throw 'Choose separate playback and microphone render endpoints to prevent audio feedback.'
+    }
+    foreach($endpoint in @($AudioPlaybackEndpoint,$AudioMicRenderEndpoint)) {
+        if ($endpoint -and ($endpoint.Length -gt 512 -or $endpoint -match '[\x00-\x1f]')) { throw 'Invalid explicit audio endpoint ID.' }
+    }
+    if ($audioRequested -and (!$isWindowsHost -or !(Test-Path -LiteralPath $audioHelper -PathType Leaf))) {
+        throw 'Requested PC audio requires the native Windows audio helper; no audio capture started.'
     }
     $ffmpeg = Join-Path $root 'ffmpeg.exe'
     if (!(Test-Path -LiteralPath $ffmpeg -PathType Leaf)) {
@@ -994,7 +1285,9 @@ try {
     if ($serial) {
         if ($isUsb) {
             # ADB TCP cannot forward the phone-to-PC UDP IMU channel.
-            foreach ($port in @(6004, 9552)) {
+            $sessionPorts=@(6004,9552)
+            if ($audioRequested) { $sessionPorts+=6005 }
+            foreach ($port in $sessionPorts) {
                 if (Test-Cancelled) { exit 0 }
                 # Let a quick in-flight create return its ACK before cleanup.
                 # If it times out, never assume ownership of an unconfirmed mapping.
@@ -1007,21 +1300,30 @@ try {
             $statusAddress = '127.0.0.1'
         }
         if (Test-Cancelled) { exit 0 }
-        $reply = Invoke-SessionAdb $adb @('-s', $serial, 'shell', "input keyevent KEYCODE_WAKEUP; wm dismiss-keyguard; am start --user 0 -n com.vrfusion.tracker/.MainActivity && am start-foreground-service --user 0 -a com.vrfusion.tracker.START -n com.vrfusion.tracker/.VRFusionService --es extra_ip $PcAddress") -ExitCodeOnly
+        $phoneTrackingLease=New-PhoneTrackingLease $statusAddress $statusPort
+        $phoneTrackingLease.AudioRequested=$audioRequested
+        $reply = Invoke-SessionAdb $adb @('-s', $serial, 'shell', "input keyevent KEYCODE_WAKEUP; wm dismiss-keyguard; am start --user 0 -n com.vrfusion.tracker/.MainActivity && am start-foreground-service --user 0 -a com.vrfusion.tracker.PC_START -p com.vrfusion.tracker --es extra_pc_session $($phoneTrackingLease.Token) --es extra_ip $PcAddress") -ExitCodeOnly
         if ($reply.Cancelled) { exit 0 }
-        if ($reply.Code -ne 0) { throw 'ADB could not launch VRFusion on the phone.' }
+        # A legacy APK has no package-scoped PC_START action. Do not start
+        # its old, unconditional service; an already-running manual tracker
+        # is still usable (confirmed by the selected status endpoint).
+        if ($reply.Code -ne 0) { Write-Warning 'Android PC-start action unavailable; checking whether independent tracking is already active.' }
+        Confirm-PhoneTrackingLease $phoneTrackingLease
     } else {
         Write-Host "Using Wi-Fi: open VRFusion on $PhoneAddress and configure the PC address on the phone."
     }
 
     if (Test-Cancelled) { exit 0 }
+    if ($audioRequested -and !$phoneTrackingLease) {
+        throw 'Requested phone audio requires the selected ADB PC tracking lease (USB or wireless ADB). No audio capture started.'
+    }
     if ($isWindowsHost) {
         $renderCapModule=Join-Path $root 'SteamVR_Render_Cap.ps1'
         if (!(Test-Path -LiteralPath $renderCapModule -PathType Leaf)) { throw 'SteamVR render ceiling helper missing; no uncapped stream started.' }
         . $renderCapModule
     }
     $sessionPrerequisites = {
-    if ($isWindowsHost) { Prepare-VrfusionRenderCapLease }
+    if ($isWindowsHost) { Prepare-VrfusionRenderCapLease -Heartbeat { Update-PhoneTrackingLease $phoneTrackingLease; Update-ImuSession $imuSession } }
     if (!(Get-Process -Name 'vrcompositor' -ErrorAction SilentlyContinue)) {
         $steamPath = $env:VRFUSION_STEAM_EXE
         if (!$steamPath -and $env:OS -eq 'Windows_NT') {
@@ -1039,12 +1341,14 @@ try {
         Wait-Session 6000
     }
     if (Test-Cancelled) { exit 0 }
+    Update-PhoneTrackingLease $phoneTrackingLease
 
     if ($isWindowsHost) {
-        $renderCapLease=Start-VrfusionRenderCapLease $phoneEyeCap
+        $renderCapLease=Start-VrfusionRenderCapLease $requestedEyeCap -Heartbeat { Update-PhoneTrackingLease $phoneTrackingLease; Update-ImuSession $imuSession }
         if (Test-Cancelled) { exit 0 }
         if (!$renderCapLease) { throw 'SteamVR render recommendation ceiling not established.' }
     }
+    Update-PhoneTrackingLease $phoneTrackingLease
     $overlayExe = Find-ReleaseExe 'vrfusion_overlay'
     if ($overlayExe -and !(Get-Process -Name 'vrfusion_overlay' -ErrorAction SilentlyContinue)) {
         $overlayProcess = Start-Process -FilePath $overlayExe -WorkingDirectory $root -WindowStyle Hidden -PassThru
@@ -1125,6 +1429,7 @@ try {
     $displayDimensions = $null
     $initialClock = [Diagnostics.Stopwatch]::StartNew()
     while (!(Test-Cancelled) -and $initialClock.ElapsedMilliseconds -lt 2000) {
+        Update-PhoneTrackingLease $phoneTrackingLease
         $sample = Poll-DisplayRefresh $refreshProbe
         if ($null -ne $sample) {
             if ($sample.StatusReceived) { $initial = $sample }
@@ -1133,12 +1438,27 @@ try {
             if ($null -ne $sample.Hz) {
                 $refreshState.Rate = Get-InitialStreamFps $fpsCeiling $sample.Hz
                 $refreshState.ConfirmedHz = [double]$sample.Hz
-                if (!$isWindowsHost -or $displayDimensions) { break }
+                if ((!$isWindowsHost -or $displayDimensions) -and (!$audioRequested -or (Test-PhoneAudioReady $sample.Audio))) { break }
             }
         }
         Start-Sleep -Milliseconds 25
     }
     if (Test-Cancelled) { exit 0 }
+    if ($phoneTrackingLease -and $phoneTrackingLease.Mode -eq 'Unconfirmed') {
+        if ($initial -and $initial.PcLeaseSupported) {
+            Confirm-PhoneTrackingLease $phoneTrackingLease
+            if (Test-Cancelled) { exit 0 }
+            if ($phoneTrackingLease.Mode -notin @('Owned','Manual')) { throw 'Modern Android tracker did not confirm conditional ownership; no video encoder started.' }
+        } elseif ($initial -and $initial.StatusReceived -and !$initial.PcLeaseAdvertised) {
+            $phoneTrackingLease.Mode='Legacy'
+            Write-Warning 'Legacy Android client cannot prove conditional tracking ownership. Stop tracking on the phone manually or update the APK.'
+        } else {
+            throw 'Selected Android tracking ownership unavailable. Update VRFusion on the phone or start tracking manually; no video encoder started.'
+        }
+    }
+    if ($audioRequested -and ($phoneTrackingLease.Mode -notin @('Owned','Manual') -or !(Test-PhoneAudioReady $initial.Audio))) {
+        throw 'Selected phone did not confirm authenticated duplex audio readiness. Update VRFusion on the phone; no microphone or PC audio started.'
+    }
     $phoneEyeCap=Get-SquareEyeCap $displayDimensions
     if ($isWindowsHost -and $null -eq $phoneEyeCap -and $serial) {
         # Old APK: exact selected ADB device only, no implicit network/other
@@ -1151,7 +1471,13 @@ try {
     if ($isWindowsHost -and $null -eq $phoneEyeCap) {
         throw 'Selected phone display dimensions unavailable. Update VRFusion on the phone or connect the exact ADB device; no uncapped SteamVR stream started.'
     }
-    if ($phoneEyeCap) { Write-Host "Selected phone physical stereo square ceiling: $phoneEyeCap px per eye; transport unchanged." }
+    if ($phoneEyeCap) {
+        $requestedEyeCap=Get-ScaledEyeCap $phoneEyeCap $initial.RenderScalePercent
+        Write-Host "Selected phone physical stereo square ceiling: $phoneEyeCap px per eye; transport unchanged."
+        if ($requestedEyeCap -lt $phoneEyeCap) {
+            Write-Host "Linked optical scale $($initial.RenderScalePercent)%: requested SteamVR ceiling $requestedEyeCap px per eye for this session."
+        }
+    }
     if ($null -eq $refreshState.ConfirmedHz) {
         Write-Host ("Phone refresh not confirmed; starting at conservative {0} FPS until measured." -f (Format-FrameRate $refreshState.Rate))
     }
@@ -1232,6 +1558,9 @@ try {
         }
     }
     $nativeFailed = $false
+    $driverCameraMode=0
+    $driverDisplayPolling=$false
+    $driverDisplayClock=[Diagnostics.Stopwatch]::StartNew()
     $nativeMissingLogged = $false
     $nativeTarget = [uri]$target
     Write-Host 'Square stereo (2160x1080) requires the matching SteamVR driver. If no video arrives after an update, restart SteamVR.'
@@ -1242,6 +1571,8 @@ try {
             $refreshState.Pending = $null; $refreshState.Count = 0
         }
         Update-ImuSession $imuSession
+        Update-PhoneTrackingLease $phoneTrackingLease
+        Update-PcAudioBridge $pcAudio
         if ($renderCapLease) { Test-VrfusionRenderCapLease $renderCapLease }
         $reply = Poll-DisplayRefresh $refreshProbe
         if ($null -ne $reply) {
@@ -1289,11 +1620,42 @@ try {
                 continue
             }
         }
+        # Start requested audio after selected phone/SteamVR preflight but
+        # before the short IMU lease: cold Windows process startup can block.
+        if ($audioRequested -and !$pcAudio) {
+            Update-PhoneTrackingLease $phoneTrackingLease
+            $pcAudio=Start-PcAudioBridge $audioHelper $statusAddress $AudioPlaybackEndpoint ([bool]$AudioMic) $AudioMicRenderEndpoint $phoneTrackingLease
+            $audioClock=[Diagnostics.Stopwatch]::StartNew()
+            while (!(Test-Cancelled) -and !$pcAudio.Active -and $audioClock.ElapsedMilliseconds -lt 5000) {
+                Update-ImuSession $imuSession; Update-PhoneTrackingLease $phoneTrackingLease
+                Update-PcAudioBridge $pcAudio
+                Start-Sleep -Milliseconds 25
+            }
+            if (Test-Cancelled) { exit 0 }
+            if (!$pcAudio.Active) { throw 'Requested audio bridge did not authenticate and initialize within five seconds.' }
+        }
+        if (!$imuSession) {
+            $imuSession=New-ImuSession $PhoneAddress
+            Bind-ImuSession $imuSession
+            if (Test-Cancelled) { exit 0 }
+            if (!$imuSession.Bound) { throw 'Selected phone IMU binding was not established.' }
+            $opticalControls=if ($intentReply -and $intentReply.Optical) { $intentReply.Optical } elseif ($initial) { $initial.Optical }
+            $driverCameraMode=Initialize-SelectedPhoneOpticalControls $opticalControls $colorMode
+            if (Test-Cancelled) { exit 0 }
+            $driverDisplay=Read-DriverDisplayControls
+            $driverDisplayPolling=($null -ne $driverDisplay) -or ($null -ne $opticalControls)
+            $driverCameraMode=Get-AppliedCameraMode $driverCameraMode $driverDisplay
+            $driverDisplayClock.Restart()
+        } else { Update-ImuSession $imuSession }
         $streamFps = $refreshState.Rate
         $nativeCompatible = Test-NativeStreamMode $requestedColorMode $inputFps $streamFps $refreshState.ConfirmedHz ([bool]$ExperimentalFrameMarker) ($nativeH264Supported -and $h264PhoneConfirmed) $native10Supported $nativeHdr10PlusSupported $nativeDoviSupported
-        $useNative = $nativeAvailable -and !$nativeFailed -and $nativeCompatible
+        # Kinect camera composition uses the compatible raw path. Switching
+        # only the owned encoder for an explicit camera request avoids a
+        # native timeout and restores the GPU path when the camera is off.
+        $useNative = $nativeAvailable -and !$nativeFailed -and $nativeCompatible -and $driverCameraMode -eq 0
+        if ($driverCameraMode -ne 0) { Write-Host 'Driver confirmed Kinect camera mode; using compatible stream path while camera is on.' }
         if ($colorMode -eq 'hevc_dovi_p81' -and !$useNative) { throw 'Native Dolby Vision P8.1 path unavailable; no SDR or HEVC fallback allowed.' }
-        if ($nativeCompatible -and !$nativeAvailable -and !$nativeMissingLogged) {
+        if ($nativeCompatible -and !$nativeAvailable -and !$nativeMissingLogged -and $driverCameraMode -eq 0) {
             Write-Warning 'Native GPU HEVC helper unavailable; using compatible FFmpeg raw stream.'
             $nativeMissingLogged = $true
         }
@@ -1365,12 +1727,6 @@ try {
         $psi.RedirectStandardError = $true
         $psi.CreateNoWindow = $true
 
-        if (!$imuSession) {
-            $imuSession=New-ImuSession $PhoneAddress
-            Bind-ImuSession $imuSession
-            if (Test-Cancelled) { exit 0 }
-            if (!$imuSession.Bound) { throw 'Selected phone IMU binding was not established.' }
-        } else { Update-ImuSession $imuSession }
         try { $ffmpegProcess = [Diagnostics.Process]::Start($psi) }
         catch {
             if (!$useNative -or $colorMode -eq 'hevc_dovi_p81') { throw }
@@ -1433,8 +1789,18 @@ try {
                 break
             }
             Update-ImuSession $imuSession
+            Update-PhoneTrackingLease $phoneTrackingLease
+            Update-PcAudioBridge $pcAudio
             if ($renderCapLease) { Test-VrfusionRenderCapLease $renderCapLease }
             $reply = Poll-DisplayRefresh $refreshProbe
+            $cameraPathChanged=$false
+            if ($driverDisplayPolling -and $driverDisplayClock.ElapsedMilliseconds -ge 250) {
+                $driverDisplayClock.Restart()
+                $nextCameraMode=Get-AppliedCameraMode $driverCameraMode (Read-DriverDisplayControls)
+                if ($colorMode -eq 'hevc_dovi_p81' -and $nextCameraMode -ne 0) { throw 'Camera mode is incompatible with native Dolby Vision; stopping without SDR fallback.' }
+                $cameraPathChanged=($nextCameraMode -eq 0) -ne ($driverCameraMode -eq 0)
+                $driverCameraMode=$nextCameraMode
+            }
             $newEyeCap=Get-SquareEyeCap $reply.Dimensions
             if ($renderCapLease -and $newEyeCap -and $newEyeCap -lt $renderCapLease.Cap) { throw 'Phone display resolution decreased; restart the session to establish the smaller SteamVR ceiling.' }
             # A late explicit negative must not continue an unsupported
@@ -1461,14 +1827,18 @@ try {
                 if ($doviReceiverActive -and $nativeStartupClock.ElapsedMilliseconds - $doviReceiverLastAck -ge 8000) { throw 'Phone Dolby Vision P8.1 active decoder status became stale; stopping without fallback.' }
             }
             $rateChanged = Update-RefreshRate $refreshState $reply $fpsCeiling
-            $wantNative = $nativeAvailable -and !$nativeFailed -and (Test-NativeStreamMode $requestedColorMode $inputFps $refreshState.Rate $refreshState.ConfirmedHz ([bool]$ExperimentalFrameMarker) ($nativeH264Supported -and $h264PhoneConfirmed) $native10Supported $nativeHdr10PlusSupported $nativeDoviSupported)
+            $wantNative = $nativeAvailable -and !$nativeFailed -and $driverCameraMode -eq 0 -and (Test-NativeStreamMode $requestedColorMode $inputFps $refreshState.Rate $refreshState.ConfirmedHz ([bool]$ExperimentalFrameMarker) ($nativeH264Supported -and $h264PhoneConfirmed) $native10Supported $nativeHdr10PlusSupported $nativeDoviSupported)
             # Even with an unchanged capped output rate, confirmed actual Hz
             # may enter/leave the compatible range. Switch only the
             # owned encoder; never restart the phone or SteamVR. An already
             # exited native helper is an unplanned failure, not a rate switch.
             if (($rateChanged -or ($useNative -ne $wantNative)) -and !($useNative -and $ffmpegProcess.HasExited)) {
                 [Console]::WriteLine()
-                Write-Host ("Display refresh/stream path changed: {0} -> {1} FPS. Switching only NVENC." -f $rateText, (Format-FrameRate $refreshState.Rate))
+                if ($cameraPathChanged) {
+                    Write-Host ("Selected phone camera path changed (mode {0}). Switching only the owned encoder." -f $driverCameraMode)
+                } else {
+                    Write-Host ("Display refresh/stream path changed: {0} -> {1} FPS. Switching only NVENC." -f $rateText, (Format-FrameRate $refreshState.Rate))
+                }
                 $plannedRateChange = $true
                 break
             }
@@ -1477,6 +1847,17 @@ try {
             }
         }
         if (Test-Cancelled) { break }
+        # The driver may retire the native mapping immediately when a
+        # camera is enabled, before the next 250 ms poll. An applied mode is
+        # sufficient to classify this exit as a planned camera path change.
+        if ($useNative -and $driverDisplayPolling -and !$plannedRateChange -and !$nativeStartupTimeout) {
+            $driverCameraMode=Get-AppliedCameraMode $driverCameraMode (Read-DriverDisplayControls)
+            if ($driverCameraMode -ne 0) {
+                if ($colorMode -eq 'hevc_dovi_p81') { throw 'Camera mode is incompatible with native Dolby Vision; stopping without SDR fallback.' }
+                Write-Host 'Driver confirmed camera mode during native retirement; switching to compatible stream path.'
+                $plannedRateChange=$true
+            }
+        }
         [Console]::WriteLine()
         if ($markerSocket) { $markerSocket.Dispose(); $markerSocket = $null }
         if ($nativeStartupTimeout) {
@@ -1513,7 +1894,12 @@ try {
     if ($owned) {
         Close-RefreshProbe $refreshProbe
         if ($markerSocket) { $markerSocket.Dispose() }
+        try { Stop-PcAudioBridge $pcAudio } catch { Write-Warning $_; $result = 1 }
+        $pcAudio=$null
         try { Stop-StreamProcess $ffmpegProcess $streamStopFile } catch { Write-Warning $_; $result = 1 }
+        # The selected status endpoint/ADB forward still exists at this point.
+        try { Stop-PhoneTrackingLease $phoneTrackingLease -ReleaseAudio:$audioRequested } catch { Write-Warning $_; $result = 1 }
+        $phoneTrackingLease=$null
         try { Stop-ImuSession $imuSession } catch { Write-Warning $_; $result = 1 }
         $imuSession=$null
         try { if ($renderCapLease) { Stop-VrfusionRenderCapLease $renderCapLease } } catch { Write-Warning "SteamVR render ceiling restore pending: $_"; $result = 1 }

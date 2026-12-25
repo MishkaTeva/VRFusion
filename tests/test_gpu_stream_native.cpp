@@ -2,6 +2,7 @@
 #include <d3d11_1.h>
 #include "../driver_vrfusion/src/gpu_stream_producer.h"
 #include "../driver_vrfusion/src/gpu_stream_gate.h"
+#include "../driver_vrfusion/src/stereo_layout.h"
 #include <cassert>
 #include <cstdio>
 #include <array>
@@ -70,6 +71,29 @@ struct Reader{
         }
         return n;
     }
+    unsigned DrainExact(uint64_t expectedEpoch,const std::vector<std::uint8_t>& expected){
+        assert(expected.size()==vrfusion::kStereoFrameBytes);
+        unsigned n=0;
+        for(unsigned i=0;i<kSlots;i++) {
+            const HRESULT result=mutexes[i]->AcquireSync(1,0);
+            if(result==WAIT_TIMEOUT)continue;
+            assert(result==S_OK);
+            assert(Load64(&s->slots[i].seq)>0);
+            if(uint64_t(Load64(&s->slots[i].epoch))==expectedEpoch) {
+                gpu.c->CopyResource(staging.Get(),textures[i].Get());
+                D3D11_MAPPED_SUBRESOURCE m{};
+                assert(SUCCEEDED(gpu.c->Map(staging.Get(),0,D3D11_MAP_READ,0,&m)));
+                assert(m.RowPitch>=vrfusion::kStereoPitch);
+                for(unsigned y=0;y<kHeight;++y) {
+                    const auto* actual=static_cast<const std::uint8_t*>(m.pData)+std::size_t(y)*m.RowPitch;
+                    assert(std::memcmp(actual,expected.data()+std::size_t(y)*vrfusion::kStereoPitch,vrfusion::kStereoPitch)==0);
+                }
+                gpu.c->Unmap(staging.Get(),0);++n;
+            }
+            assert(mutexes[i]->ReleaseSync(0)==S_OK);
+        }
+        return n;
+    }
 };
 static void NoExistingProducer(){
     HANDLE old=OpenFileMappingW(FILE_MAP_READ,FALSE,kMapName);
@@ -82,6 +106,22 @@ static void SelfTest(){
         Reader reader;const auto firstGen=reader.s->generation;
         assert(producer.Tick(true,2,false));assert(producer.Status()==kActive);
         src.Color(dev,0,1,0);assert(producer.Copy(dev.c.Get(),src.t.Get(),2));assert(reader.Drain(2,0,255,0)==1);
+        // Every RGBA byte must match the independent CPU compose operation,
+        // including both clipped edges, exact eye isolation and black alpha.
+        std::vector<std::uint8_t> gradient(vrfusion::kStereoFrameBytes), expected(gradient.size());
+        for(unsigned y=0;y<kHeight;++y)for(unsigned x=0;x<kWidth;++x) {
+            auto* p=gradient.data()+std::size_t(y)*vrfusion::kStereoPitch+x*4;
+            p[0]=static_cast<std::uint8_t>(x);p[1]=static_cast<std::uint8_t>(y);
+            p[2]=x<kWidth/2?31:227;p[3]=255;
+        }
+        dev.c->UpdateSubresource(src.t.Get(),0,nullptr,gradient.data(),vrfusion::kStereoPitch,0);
+        for(int shift:{-999,-120,-1,0,1,120,999,0}) {
+            reader.Beat();assert(producer.Tick(true,2,false));
+            vrfusion::CopyStereoRgba(expected.data(),gradient.data(),kWidth,kHeight,vrfusion::kStereoPitch,shift);
+            assert(producer.Copy(dev.c.Get(),src.t.Get(),2,shift));assert(reader.DrainExact(2,expected)==1);
+            assert(producer.Status()==kActive);
+        }
+        src.Color(dev,0,1,0);
         // Keep one old scene queued while standby epoch advances, then publish clear.
         assert(producer.Copy(dev.c.Get(),src.t.Get(),2));producer.UpdateEpoch(3);
         assert(Load64(&reader.s->epoch)==3);assert(!producer.Copy(dev.c.Get(),src.t.Get(),2));
@@ -124,7 +164,7 @@ static void SelfTest(){
         producer.UpdateEpoch(6);assert(producer.Copy(dev.c.Get(),src.t.Get(),6));
         assert(nextSleeping.Drain(6,0,0,255)==1);
     }
-    producer.Close();std::puts("native GPU D3D11: exact shared RGBA, black and wake epochs, stale exclusion, nonblocking ring full, awake and standby reconnect pass");
+    producer.Close();std::puts("native GPU D3D11: exact shared RGBA, clipped per-eye optical shifts (full RGBA comparison), black and wake epochs, stale exclusion, nonblocking ring full, awake and standby reconnect pass");
 }
 struct FixtureTimer {
     HANDLE timer=CreateWaitableTimerExW(nullptr,nullptr,CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,TIMER_MODIFY_STATE|SYNCHRONIZE);

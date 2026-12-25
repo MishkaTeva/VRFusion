@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <cstring>
 #include "kinect_camera.h"
+#include "eye_shift_regions.h"
 
 namespace vrfusion {
 // SteamVR renders each eye at its native square target. Both raw pipe
@@ -34,8 +35,7 @@ inline void CopyStereoRgba(std::uint8_t* dst, const std::uint8_t* src,
         std::memset(dst, 0, kStereoFrameBytes);
         return;
     }
-    if (shift < -120) shift = -120;
-    if (shift > 120) shift = 120;
+    shift = ClampViewportShift(shift);
     if (srcWidth == kStereoWidth && srcHeight == kStereoHeight && shift == 0) {
         if (srcPitch == kStereoPitch) std::memcpy(dst, src, kStereoFrameBytes);
         else for (int y = 0; y < kStereoHeight; ++y)

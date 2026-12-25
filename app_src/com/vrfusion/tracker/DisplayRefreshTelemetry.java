@@ -33,6 +33,41 @@ final class DisplayRefreshTelemetry {
         return ";DISPLAY_WIDTH=" + width + ";DISPLAY_HEIGHT=" + height;
     }
 
+    /** Optical image scale may request a smaller recommendation on the next PC session.
+     * This does not resize the encoded stereo transport; enlarging the displayed image
+     * cannot increase the physical per-eye ceiling. Invalid saved values default to 100%. */
+    static String renderScaleField(boolean linked, float imageScale) {
+        int percent = 100;
+        if (linked && !Float.isNaN(imageScale) && !Float.isInfinite(imageScale)
+                && imageScale >= 0.5f && imageScale <= 1.5f) {
+            percent = Math.min(100, Math.round(imageScale * 100f));
+        }
+        return ";RENDER_SCALE_PERCENT=" + percent;
+    }
+
+    static final class DriverDisplayState {
+        final int shift, cameraMode;
+        final boolean cameraReady;
+        DriverDisplayState(int shift, int cameraMode, boolean cameraReady) {
+            this.shift = shift;
+            this.cameraMode = cameraMode;
+            this.cameraReady = cameraReady;
+        }
+    }
+
+    /** Selected driver response: strict grammar, unknown on any malformed
+     * field; a camera command acceptance is not evidence of fresh imagery. */
+    static DriverDisplayState parseDriverDisplayState(String reply) {
+        if (reply == null) return null;
+        java.util.regex.Matcher m = java.util.regex.Pattern.compile(
+                "DISPLAY_CONTROLS:SHIFT=(0|-?(?:[1-9][0-9]?|100));CAM_MODE=([0-4]);CAM_READY=([01])").matcher(reply);
+        if (!m.matches()) return null;
+        int shift = Integer.parseInt(m.group(1)), mode = Integer.parseInt(m.group(2));
+        boolean ready = "1".equals(m.group(3));
+        if (mode == 0 && ready) return null;
+        return new DriverDisplayState(shift, mode, ready);
+    }
+
     private static String decimalHz(float hz) {
         return new BigDecimal(Float.toString(hz)).toPlainString();
     }

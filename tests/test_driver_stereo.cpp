@@ -1,6 +1,7 @@
 #include "../driver_vrfusion/src/stereo_layout.h"
 #include "../driver_vrfusion/src/stereo_frame_pool.h"
 #include "../driver_vrfusion/src/gpu_stream_gate.h"
+#include "../driver_vrfusion/src/display_settings_command.h"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -8,6 +9,8 @@
 #include <iterator>
 #include <thread>
 #include <utility>
+#include <limits>
+#include <string>
 #include <cassert>
 #include <cstdio>
 #include <vector>
@@ -20,6 +23,70 @@ static void fillEyes(std::vector<std::uint8_t>& v, int width, int height, int pi
     for (int y=0; y<height; ++y) {
         std::memset(v.data()+std::size_t(y)*pitch, 17, width/2*4);
         std::memset(v.data()+std::size_t(y)*pitch+width/2*4, 223, width/2*4);
+    }
+}
+
+static void testExactGpuEyeRegions() {
+    const int limits[]={ (std::numeric_limits<int>::min)(), -121, 121,
+        (std::numeric_limits<int>::max)() };
+    for (int input=-120;input<=120;++input) {
+        for (int eye=0;eye<2;++eye) {
+            const auto r=ExactEyeShift(eye,kEyeWidth,input);
+            const int origin=eye*kEyeWidth, delta=(eye==0 ? -input : input);
+            assert(r.width==kEyeWidth-std::abs(delta));
+            assert(r.sourceX>=origin && r.sourceX+r.width<=origin+kEyeWidth);
+            assert(r.destinationX>=origin && r.destinationX+r.width<=origin+kEyeWidth);
+            assert(r.destinationX-r.sourceX==delta);
+            // Independent CPU pixel model: no wrap or eye crossover.
+            for(int x=origin;x<origin+kEyeWidth;++x) {
+                const int src=x-delta;
+                const bool valid=src>=origin && src<origin+kEyeWidth;
+                const bool covered=x>=r.destinationX && x<r.destinationX+r.width;
+                assert(valid==covered);
+                if(covered)assert(r.sourceX+x-r.destinationX==src);
+            }
+        }
+    }
+    for(int input:limits) {
+        const auto r=ExactEyeShift(0,kEyeWidth,input);
+        const auto clamped=ExactEyeShift(0,kEyeWidth,input<0?-120:120);
+        assert(r.sourceX==clamped.sourceX && r.destinationX==clamped.destinationX && r.width==clamped.width);
+    }
+    assert(ExactEyeShift(0,20,120).width==0);
+}
+
+static void testDisplaySettingsCommand() {
+    auto shift=ParseDisplayCommand("SET_IPD_SHIFT -61");
+    assert(shift.kind==DisplayCommandKind::Shift && shift.valid && shift.value==-61);
+    assert(ParseDisplayCommand("SET_IPD_SHIFT 1000").value==100);
+    assert(ParseDisplayCommand("SET_IPD_SHIFT -1000").value==-100);
+    for (const char* command:{"SET_IPD_SHIFT", "SET_IPD_SHIFT -", "SET_IPD_SHIFT 99junk",
+        "SET_IPD_SHIFT  12", "SET_IPD_SHIFT 12 ", "SET_IPD_SHIFT 2147483648",
+        "SET_IPD_SHIFT -2147483649", "SET_IPD_SHIFT\t12", "SET_IPD_SHIFT aGET_STAT"}) {
+        const auto actual=ParseDisplayCommand(command);
+        assert(actual.kind==DisplayCommandKind::Shift && !actual.valid);
+    }
+    for(int mode=0;mode<=4;++mode) {
+        const auto camera=ParseDisplayCommand("SET_CAM_MODE "+std::to_string(mode));
+        assert(camera.kind==DisplayCommandKind::Camera && camera.valid && camera.value==mode);
+    }
+    assert(ParseDisplayCommand("SET_CAM_MODE 5").value==4);
+    assert(ParseDisplayCommand("SET_CAM_MODE -1").value==0);
+    assert(!ParseDisplayCommand("SET_CAM_MODE 1extra").valid);
+    assert(!ParseDisplayCommand("SET_CAM_MODE").valid);
+    assert(ParseDisplayCommand("TOGGLE_CAM_MODE").kind==DisplayCommandKind::ToggleCamera);
+    assert(ParseDisplayCommand("TOGGLE_CAM_MODE").valid);
+    assert(ParseDisplayCommand("GET_STAT").kind==DisplayCommandKind::None);
+    assert(ParseDisplayCommand("GET_DISPLAY_CONTROLS").kind==DisplayCommandKind::Query);
+    assert(ParseDisplayCommand("GET_DISPLAY_CONTROLS").valid);
+    assert(FormatDisplayControls(-100,0,true)=="DISPLAY_CONTROLS:SHIFT=-100;CAM_MODE=0;CAM_READY=0");
+    assert(FormatDisplayControls(100,4,true)=="DISPLAY_CONTROLS:SHIFT=100;CAM_MODE=4;CAM_READY=1");
+    assert(FormatDisplayControls(0,2,false)=="DISPLAY_CONTROLS:SHIFT=0;CAM_MODE=2;CAM_READY=0");
+    for (int mode=0;mode<=4;++mode) {
+        assert(CameraModeAvailable(mode,false,false)==(mode==0));
+        assert(CameraModeAvailable(mode,true,false)==(mode==0 || mode==1 || mode==4));
+        assert(CameraModeAvailable(mode,false,true)==(mode==0 || mode==2 || mode==3));
+        assert(CameraModeAvailable(mode,true,true));
     }
 }
 
@@ -184,6 +251,8 @@ static void testNativeFrameGate() {
     assert(!reconnect.CanRestoreBlack(5));
 }
 int main(int argc, char** argv) {
+    testExactGpuEyeRegions();
+    testDisplaySettingsCommand();
     testNativeFrameGate();
     testImmutableFramePool();
     if (argc > 1 && std::strcmp(argv[1], "--benchmark-handoff") == 0) benchmarkFrameHandoff();

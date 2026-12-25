@@ -15,16 +15,15 @@ import android.hardware.display.DisplayManager;
 import android.hardware.SensorEvent;
 import android.hardware.SensorEventListener;
 import android.hardware.SensorManager;
-import android.media.AudioFormat;
-import android.media.AudioRecord;
-import android.media.MediaRecorder;
 import android.net.wifi.WifiManager;
 import android.os.BatteryManager;
 import android.os.Build;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.IBinder;
+import android.os.Looper;
 import android.os.PowerManager;
+import android.os.SystemClock;
 import android.util.Log;
 import android.view.Display;
 import java.io.BufferedReader;
@@ -36,18 +35,25 @@ import java.net.DatagramSocket;
 import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 public class VRFusionService extends Service implements SensorEventListener {
     private static final String TAG = "VRFusionService";
-    private static final String BUILD_ID = "display-mode-5ac8f71b";
+    private static final String BUILD_ID = "audio-2.2.0-fresh-92c7e4b1";
     private static final String CHANNEL_ID = "vrfusion_channel";
     private static final int NOTIF_ID = 1001;
 
     public static final String ACTION_START = "com.vrfusion.tracker.START";
+    public static final String ACTION_PC_START = "com.vrfusion.tracker.PC_START";
     public static final String ACTION_STOP = "com.vrfusion.tracker.STOP";
     public static final String ACTION_RECENTER = "com.vrfusion.tracker.RECENTER";
     public static final String ACTION_TOGGLE_MIC = "com.vrfusion.tracker.TOGGLE_MIC";
     public static final String EXTRA_IP = "extra_ip";
+    public static final String EXTRA_PC_SESSION = "extra_pc_session";
     public static final int CMD_PORT = 9552;
 
     private PowerManager.WakeLock wakeLock;
@@ -59,25 +65,55 @@ public class VRFusionService extends Service implements SensorEventListener {
     private Sensor rotVectorSensor;
     private Sensor gyroSensor;
     private volatile DatagramSocket imuSocket;
-    private DatagramSocket audioSocket;
     private DatagramSocket cmdSocket;
     private Thread cmdThread;
     private ServerSocket tcpCmdServer;
     private Thread tcpCmdThread;
     private volatile InetAddress pcAddress;
     private int imuPort = 9550;
-    private int audioPort = 6002;
     private static final String DEFAULT_TARGET_IP = "192.168.31.2";
 
     private volatile boolean isRunning = false;
-    private volatile boolean isMicStreaming = false;
+    private final PcTrackingLease pcTrackingLease = new PcTrackingLease();
+    // Main-looper generation for service shutdown: stopSelfResult refuses
+    // to kill the service if Android has queued a newer start request.
+    private int latestServiceStartId;
+    private final Handler pcLeaseHandler = new Handler(Looper.getMainLooper());
+    private final Runnable pcLeaseWatchdog = new Runnable() {
+        @Override public void run() {
+            if (pcTrackingLease.expire(SystemClock.elapsedRealtime())) {
+                Log.i(TAG, "PC tracking lease expired; stopping owned service and video");
+                int stoppedStartId = latestServiceStartId;
+                stopTracking();
+                MainActivity.pcSessionVideoStopped();
+                stopSelfResult(stoppedStartId);
+            } else if (pcTrackingLease.isPcOwned() && isRunning) {
+                pcLeaseHandler.postDelayed(this, 500L);
+            }
+        }
+    };
+    private volatile AudioDuplex audioDuplex;
+    private final Runnable audioLeaseWatchdog = new Runnable() {
+        @Override public void run() { checkAudioLease(); }
+    };
+    private synchronized void checkAudioLease() {
+        AudioDuplex audio=audioDuplex;
+        if (audio==null) return;
+        if (audio.expire(SystemClock.elapsedRealtime())) {
+            Log.i(TAG,"PC audio lease expired; closing audio only");
+            stopAudioSession();
+        } else pcLeaseHandler.postDelayed(audioLeaseWatchdog,500L);
+    }
     private volatile boolean isScreenOff = false;
     private volatile String codecCapabilityFields = "";
+    private volatile DisplayRefreshTelemetry.DriverDisplayState driverDisplayState;
+    private volatile long driverDisplayAtMs;
+    private volatile long driverDisplayNextPoll;
+    private volatile long driverDisplayGeneration;
+    private volatile boolean driverDisplayPollQueued;
     private volatile HdrStatusTelemetry.DecoderCapabilities hdrDecoderCapabilities =
             HdrStatusTelemetry.DecoderCapabilities.UNKNOWN;
 
-    private AudioRecord audioRecord;
-    private Thread audioThread;
 
     private final float[] curQuat = new float[]{1.0f, 0.0f, 0.0f, 0.0f};
     private final float[] curGyro = new float[]{0.0f, 0.0f, 0.0f};
@@ -101,7 +137,6 @@ public class VRFusionService extends Service implements SensorEventListener {
     public static volatile boolean isServiceActive = false;
     public static volatile boolean isLandscapeFlipped = false;
     public static volatile long activePackets = 0;
-    public static volatile boolean activeMic = false;
     public static volatile float yawDeg = 0;
     public static volatile float pitchDeg = 0;
     public static volatile float rollDeg = 0;
@@ -129,22 +164,100 @@ public class VRFusionService extends Service implements SensorEventListener {
         recenterFlagPackets = 10;
     }
 
-    public static void sendUdpToDriver(final String driverCmd) {
-        new Thread(new Runnable() {
-            @Override
-            public void run() {
-                try {
-                    byte[] data = driverCmd.getBytes("UTF-8");
-                    VRFusionService service = activeService;
-                    InetAddress addr = service == null ? null : service.pcAddress;
-                    if (addr == null) addr = InetAddress.getByName(DEFAULT_TARGET_IP);
-                    DatagramPacket p = new DatagramPacket(data, data.length, addr, 9555);
-                    DatagramSocket s = new DatagramSocket();
-                    s.send(p);
-                    s.close();
+    /** Display actual local streaming state, not the last requested toggle. */
+    public static boolean isMicActive() {
+        VRFusionService service = activeService;
+        AudioDuplex audio = service == null ? null : service.audioDuplex;
+        return service != null && service.isRunning && audio != null && audio.micChannels() > 0;
+    }
+
+    /** Empty when there is no active tracking destination. */
+    public static String getTrackingDestination() {
+        VRFusionService service = activeService;
+        InetAddress address = service != null && service.isRunning ? service.pcAddress : null;
+        return address == null ? "" : address.getHostAddress();
+    }
+
+    // One ordered sender avoids reordering rapid camera selections. Never route
+    // an inactive/stale phone's command to the hard-coded default PC.
+    private static final ExecutorService driverCommandExecutor = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "VRFusion-DriverCommands");
+        t.setDaemon(true);
+        return t;
+    });
+
+    private static DisplayRefreshTelemetry.DriverDisplayState freshDriverDisplay() {
+        VRFusionService service = activeService;
+        if (service == null || !service.isRunning || service.pcAddress == null) return null;
+        service.scheduleDriverDisplayPoll();
+        if (SystemClock.elapsedRealtime() - service.driverDisplayAtMs > 1500) return null;
+        return service.driverDisplayState;
+    }
+
+    public static int getCameraAppliedMode() {
+        DisplayRefreshTelemetry.DriverDisplayState state = freshDriverDisplay();
+        return state == null ? -1 : state.cameraMode;
+    }
+
+    public static int getAppliedEyeShift() {
+        DisplayRefreshTelemetry.DriverDisplayState state = freshDriverDisplay();
+        return state == null ? Integer.MIN_VALUE : state.shift;
+    }
+
+    public static boolean isCameraReady() {
+        DisplayRefreshTelemetry.DriverDisplayState state = freshDriverDisplay();
+        return state != null && state.cameraMode != 0 && state.cameraReady;
+    }
+
+    private synchronized void resetDriverDisplayState() {
+        driverDisplayGeneration++;
+        driverDisplayState = null;
+        driverDisplayAtMs = 0;
+        driverDisplayNextPoll = 0;
+    }
+
+    private synchronized void scheduleDriverDisplayPoll() {
+        final long now = SystemClock.elapsedRealtime();
+        final InetAddress address = pcAddress;
+        if (!isRunning || address == null || driverDisplayPollQueued || now < driverDisplayNextPoll) return;
+        driverDisplayNextPoll = now + 500;
+        driverDisplayPollQueued = true;
+        final long generation = driverDisplayGeneration;
+        driverCommandExecutor.execute(() -> {
+            try {
+                if (activeService != this || !isRunning || generation != driverDisplayGeneration || !address.equals(pcAddress)) return;
+                DisplayRefreshTelemetry.DriverDisplayState state = null;
+                try (DatagramSocket socket = new DatagramSocket()) {
+                    socket.connect(address, 9555);
+                    socket.setSoTimeout(180);
+                    byte[] data = "GET_DISPLAY_CONTROLS".getBytes("US-ASCII");
+                    socket.send(new DatagramPacket(data, data.length, address, 9555));
+                    byte[] reply = new byte[128];
+                    DatagramPacket packet = new DatagramPacket(reply, reply.length);
+                    socket.receive(packet);
+                    state = DisplayRefreshTelemetry.parseDriverDisplayState(
+                            new String(reply, 0, packet.getLength(), "US-ASCII"));
                 } catch (Exception ignored) {}
-            }
-        }).start();
+                if (activeService == this && isRunning && generation == driverDisplayGeneration && address.equals(pcAddress)) {
+                    driverDisplayState = state;
+                    driverDisplayAtMs = SystemClock.elapsedRealtime();
+                }
+            } finally { driverDisplayPollQueued = false; }
+        });
+    }
+
+    public static void sendUdpToDriver(final String driverCmd) {
+        final VRFusionService service = activeService;
+        final InetAddress address = service != null && service.isRunning ? service.pcAddress : null;
+        if (address == null) return;
+        final long generation = service.driverDisplayGeneration;
+        driverCommandExecutor.execute(() -> {
+            if (service != activeService || !service.isRunning || generation != service.driverDisplayGeneration || !address.equals(service.pcAddress)) return;
+            try (DatagramSocket socket = new DatagramSocket()) {
+                byte[] data = driverCmd.getBytes("UTF-8");
+                socket.send(new DatagramPacket(data, data.length, address, 9555));
+            } catch (Exception ignored) {}
+        });
     }
 
     private final ScreenStateReceiver screenStateReceiver = new ScreenStateReceiver(this);
@@ -304,34 +417,80 @@ public class VRFusionService extends Service implements SensorEventListener {
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
-        if (intent == null) return START_STICKY;
+        latestServiceStartId = startId;
+        if (intent == null) return START_NOT_STICKY;
 
         String action = intent.getAction();
         if (ACTION_STOP.equals(action)) {
             stopTracking();
             MainActivity.videoStopHandled(intent.getLongExtra(MainActivity.EXTRA_VIDEO_STOP, 0));
-            stopSelf();
+            stopSelfResult(startId);
             return START_NOT_STICKY;
         } else if (ACTION_RECENTER.equals(action)) {
             recenterOrientation();
-            return START_STICKY;
+            return pcTrackingLease.isPcOwned() ? START_NOT_STICKY : START_STICKY;
         } else if (ACTION_TOGGLE_MIC.equals(action)) {
             toggleMic();
-            return START_STICKY;
+            return pcTrackingLease.isPcOwned() ? START_NOT_STICKY : START_STICKY;
         }
 
         String ip = intent.getStringExtra(EXTRA_IP);
+        String pcToken = intent.getStringExtra(EXTRA_PC_SESSION);
+        boolean pcStart = ACTION_PC_START.equals(action);
+        if (pcStart) {
+            boolean sameDestination = !isRunning;
+            try {
+                sameDestination = !isRunning || (ip != null && !ip.trim().isEmpty()
+                        && InetAddress.getByName(ip.trim()).equals(pcAddress));
+            } catch (Exception ignored) {}
+            if (ip == null || ip.trim().isEmpty() || !PcTrackingLease.validToken(pcToken)) {
+                if (!isRunning) stopSelf(startId);
+                return pcTrackingLease.isPcOwned() ? START_NOT_STICKY : START_STICKY;
+            }
+            PcTrackingLease.Claim claim = pcTrackingLease.claim(pcToken, sameDestination,
+                    SystemClock.elapsedRealtime());
+            if (claim == PcTrackingLease.Claim.MANUAL) {
+                // A launcher may use this independently started tracker;
+                // neither its stop nor timeout may tear it down.
+                Log.i(TAG, "PC launcher using independent manual tracking");
+                startAudioSession(pcToken);
+                return START_STICKY;
+            }
+            if (claim != PcTrackingLease.Claim.OWNED) {
+                Log.w(TAG, "Refusing to replace existing tracking owner or destination");
+                if (!isRunning) stopSelf(startId);
+                return pcTrackingLease.isPcOwned() ? START_NOT_STICKY : START_STICKY;
+            }
+        } else {
+            // An untagged delayed start cannot convert a still-running
+            // PC-owned service into an independent manual service.
+            if (pcTrackingLease.isPcOwned() && isRunning) return START_NOT_STICKY;
+            pcTrackingLease.manualStart();
+            stopAudioSession();
+        }
         // Keep the existing destination when a repeated start omits it.
         InetAddress current = pcAddress;
         String displayAddress = current != null ? current.getHostAddress() : DEFAULT_TARGET_IP;
-        startForeground(NOTIF_ID, buildNotification(uiStrings.get(R.string.notification_starting, displayAddress, imuPort)));
+        startTrackingForeground(buildNotification(uiStrings.get(R.string.notification_starting, displayAddress, imuPort)), false);
         if (!startTracking(ip)) {
             stopSelf(startId);
             return START_NOT_STICKY;
         }
-        if (ACTION_START.equals(action)) MainActivity.explicitVideoStart();
+        if (pcStart) startAudioSession(pcToken);
+        if (ACTION_START.equals(action) || pcStart) {
+            resetDriverDisplayState();
+            // Lens geometry persists, but do not unexpectedly reactivate a
+            // room-facing Kinect camera from the previous PC session.
+            MainActivity.setRemoteCamMode(0);
+            MainActivity.explicitVideoStart();
+        }
         InetAddress activeAddress = pcAddress;
-        startForeground(NOTIF_ID, buildNotification(uiStrings.get(R.string.notification_tracking, activeAddress.getHostAddress(), imuPort)));
+        startTrackingForeground(buildNotification(uiStrings.get(R.string.notification_tracking, activeAddress.getHostAddress(), imuPort)), isMicActive());
+        pcLeaseHandler.removeCallbacks(pcLeaseWatchdog);
+        if (pcTrackingLease.isPcOwned()) {
+            pcLeaseHandler.postDelayed(pcLeaseWatchdog, 500L);
+            return START_NOT_STICKY; // never resurrect an unowned PC lease
+        }
         return START_STICKY;
     }
 
@@ -356,6 +515,7 @@ public class VRFusionService extends Service implements SensorEventListener {
             }
         }
         if (isRunning) {
+            if (!destination.equals(pcAddress)) resetDriverDisplayState();
             pcAddress = destination;
             return true;
         }
@@ -414,8 +574,13 @@ public class VRFusionService extends Service implements SensorEventListener {
 
     private synchronized void stopTracking() {
         // Cleanup is required even if startup failed before publishing isRunning.
+        boolean stoppedPcOwner = pcTrackingLease.isPcOwned();
+        pcTrackingLease.clear();
+        pcLeaseHandler.removeCallbacks(pcLeaseWatchdog);
         isRunning = false;
         isServiceActive = false;
+        resetDriverDisplayState();
+        MainActivity.setRemoteCamMode(0);
         sensorManager.unregisterListener(this);
 
         if (cmdSocket != null && !cmdSocket.isClosed()) {
@@ -443,9 +608,10 @@ public class VRFusionService extends Service implements SensorEventListener {
         pcAddress = null;
         if (sender != null) sender.close();
 
-        if (isMicStreaming) toggleMic();
+        stopAudioSession();
         stopForeground(true);
         Log.i(TAG, "Tracking stopped");
+        if (stoppedPcOwner) MainActivity.pcSessionVideoStopped();
     }
 
     private void recenterOrientation() {
@@ -457,6 +623,9 @@ public class VRFusionService extends Service implements SensorEventListener {
     public void handleRemoteCommand(String cmd) {
         if (cmd == null) return;
         cmd = cmd.trim();
+        // Lease commands are accepted only by the selected-peer TCP path.
+        // Never log their per-session opaque token.
+        if (cmd.startsWith("PC_RENEW") || cmd.startsWith("PC_STOP")) return;
         Log.i(TAG, "Remote Command: " + cmd);
         if ("RECENTER".equalsIgnoreCase(cmd)) {
             requestRecenter();
@@ -488,7 +657,7 @@ public class VRFusionService extends Service implements SensorEventListener {
             if (parts.length > 1) {
                 try {
                     float s = Float.parseFloat(parts[1]);
-                    MainActivity.setRemoteEyeScale(s);
+                    if (!Float.isNaN(s) && !Float.isInfinite(s)) MainActivity.setRemoteEyeScale(s);
                 } catch (Exception ignored) {}
             }
         } else if (cmd.startsWith("OFFSET_Y")) {
@@ -504,7 +673,7 @@ public class VRFusionService extends Service implements SensorEventListener {
             if (parts.length > 1) {
                 try {
                     float u = Float.parseFloat(parts[1]);
-                    MainActivity.setRemoteUiScale(u);
+                    if (!Float.isNaN(u) && !Float.isInfinite(u)) MainActivity.setRemoteUiScale(u);
                 } catch (Exception ignored) {}
             }
         } else if (cmd.startsWith("DIVIDER")) {
@@ -520,16 +689,18 @@ public class VRFusionService extends Service implements SensorEventListener {
             if (parts.length > 1) {
                 try {
                     float valMm = Float.parseFloat(parts[1]);
-                    int shift = Math.round((valMm - 63.0f) * 12.0f);
-                    MainActivity.setRemoteIpdShift(shift);
+                    if (!Float.isNaN(valMm) && !Float.isInfinite(valMm)) {
+                        int shift = Math.round((valMm - 63.0f) * 12.0f);
+                        applyRemoteIpdShift(shift);
+                    }
                 } catch (Exception ignored) {}
             }
-        } else if (cmd.startsWith("IPD_SHIFT ")) {
+        } else if (cmd.startsWith("IPD_SHIFT ") || cmd.startsWith("SET_IPD_SHIFT ")) {
             String[] parts = cmd.split(" ");
             if (parts.length > 1) {
                 try {
                     int shift = Integer.parseInt(parts[1]);
-                    MainActivity.setRemoteIpdShift(shift);
+                    applyRemoteIpdShift(shift);
                 } catch (Exception ignored) {}
             }
         } else if (cmd.startsWith("SET_CAM_MODE ")) {
@@ -537,19 +708,19 @@ public class VRFusionService extends Service implements SensorEventListener {
             if (parts.length > 1) {
                 try {
                     int m = Integer.parseInt(parts[1]);
-                    MainActivity.setRemoteCamMode(m);
-                    sendUdpToDriver(cmd);
+                    if (m >= 0 && m <= 4 && (m == 0 || (MainActivity.remoteDoviP81() == null && !MainActivity.doviP81Active()))) {
+                        MainActivity.setRemoteCamMode(m);
+                        sendUdpToDriver("SET_CAM_MODE " + m);
+                    }
                 } catch (Exception ignored) {}
             }
         } else if ("TOGGLE_CAM_MODE".equalsIgnoreCase(cmd)) {
-            MainActivity.toggleRemoteCamMode();
-            sendUdpToDriver("TOGGLE_CAM_MODE");
-        } else if ("TOGGLE_MIC".equalsIgnoreCase(cmd)) {
-            toggleMic();
-        } else if ("MIC_ON".equalsIgnoreCase(cmd)) {
-            setMicEnabled(true);
-        } else if ("MIC_OFF".equalsIgnoreCase(cmd)) {
-            setMicEnabled(false);
+            // The MainActivity method sends the resulting explicit mode itself.
+            // A second toggle packet would advance the driver one mode too far.
+            if (MainActivity.remoteDoviP81() == null && !MainActivity.doviP81Active()) MainActivity.toggleRemoteCamMode();
+        } else if ("TOGGLE_MIC".equalsIgnoreCase(cmd) || "MIC_ON".equalsIgnoreCase(cmd) || "MIC_OFF".equalsIgnoreCase(cmd)) {
+            // Legacy unauthenticated commands cannot start/stop microphone capture.
+            // Use the authenticated audio socket CONTROL flags instead.
         } else if ("AUDIO_MUTE".equalsIgnoreCase(cmd)) {
             MainActivity.setPhoneAudioMute(true);
         } else if ("AUDIO_UNMUTE".equalsIgnoreCase(cmd)) {
@@ -580,6 +751,15 @@ public class VRFusionService extends Service implements SensorEventListener {
         }
     }
 
+    /** Remote optical source shift follows the same clamped geometry as a
+     * local slider. The Activity updates its local preview/HUD only; the
+     * selected driver's source crop is requested exactly once here. */
+    private static void applyRemoteIpdShift(int requested) {
+        int shift = Math.max(-100, Math.min(100, requested));
+        MainActivity.setRemoteIpdShift(shift);
+        sendUdpToDriver("SET_IPD_SHIFT " + shift);
+    }
+
     private void saveSettings() {
         try {
             SharedPreferences prefs = getSharedPreferences("vr_settings", Context.MODE_PRIVATE);
@@ -590,44 +770,46 @@ public class VRFusionService extends Service implements SensorEventListener {
         } catch (Throwable ignored) {}
     }
 
-    private synchronized void toggleMic() {
-        setMicEnabled(!isMicStreaming);
+    private void startTrackingForeground(Notification notification, boolean microphone) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            int type = android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE;
+            if (microphone && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R)
+                type |= android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE;
+            startForeground(NOTIF_ID, notification, type);
+        } else startForeground(NOTIF_ID, notification);
     }
 
-    private synchronized void setMicEnabled(boolean enable) {
-        if (enable && !isMicStreaming) {
-            try {
-                int sampleRate = 48000;
-                int bufferSize = AudioRecord.getMinBufferSize(sampleRate,
-                        AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
-                audioRecord = new AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION,
-                        sampleRate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, bufferSize * 2);
-
-                audioSocket = new DatagramSocket();
-                audioRecord.startRecording();
-                isMicStreaming = true;
-                activeMic = true;
-
-                audioThread = new Thread(new AudioStreamer(this));
-                audioThread.setPriority(Thread.MAX_PRIORITY);
-                audioThread.start();
-            } catch (Exception e) {
-                Log.e(TAG, "Microphone start error", e);
-            }
-        } else if (!enable && isMicStreaming) {
-            isMicStreaming = false;
-            activeMic = false;
-            if (audioRecord != null) {
-                try { audioRecord.stop(); } catch (Exception ignored) {}
-                audioRecord.release();
-                audioRecord = null;
-            }
-            if (audioSocket != null && !audioSocket.isClosed()) {
-                audioSocket.close();
-                audioSocket = null;
-            }
+    /** Add microphone foreground type only on authenticated, explicit capture activation. */
+    synchronized boolean prepareAudioMic(AudioDuplex expected) {
+        if (!isRunning || audioDuplex != expected || pcAddress == null
+                || checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) != android.content.pm.PackageManager.PERMISSION_GRANTED) return false;
+        try {
+            startTrackingForeground(buildNotification(uiStrings.get(R.string.notification_tracking,pcAddress.getHostAddress(),imuPort)), true);
+            return true;
+        } catch (RuntimeException unavailable) { Log.w(TAG,"Microphone foreground permission unavailable"); return false; }
+    }
+    synchronized void finishAudioMic(AudioDuplex expected) {
+        if (isRunning && audioDuplex == expected && pcAddress != null) {
+            try { startTrackingForeground(buildNotification(uiStrings.get(R.string.notification_tracking,pcAddress.getHostAddress(),imuPort)), false); }
+            catch (RuntimeException ignored) {}
         }
     }
+    private synchronized void startAudioSession(String token) {
+        if (!isRunning || pcAddress == null || !PcTrackingLease.validToken(token)) return;
+        AudioDuplex old=audioDuplex;
+        if (old!=null && old.matches(token,pcAddress)) return;
+        stopAudioSession();
+        audioDuplex=new AudioDuplex(this,pcAddress,token);
+        audioDuplex.start();
+        pcLeaseHandler.removeCallbacks(audioLeaseWatchdog);
+        pcLeaseHandler.postDelayed(audioLeaseWatchdog,500L);
+    }
+    private synchronized void stopAudioSession() {
+        pcLeaseHandler.removeCallbacks(audioLeaseWatchdog);
+        AudioDuplex old=audioDuplex;audioDuplex=null;
+        if(old!=null)old.close();
+    }
+    private void toggleMic() { AudioDuplex audio=audioDuplex;if(audio!=null)audio.toggleLocalMic(); }
 
     @Override
     public void onAccuracyChanged(Sensor sensor, int accuracy) {}
@@ -831,29 +1013,6 @@ public class VRFusionService extends Service implements SensorEventListener {
         return null;
     }
 
-    static class AudioStreamer implements Runnable {
-        private final VRFusionService service;
-        AudioStreamer(VRFusionService service) {
-            this.service = service;
-        }
-
-        @Override
-        public void run() {
-            byte[] buffer = new byte[1024];
-            while (service.isMicStreaming) {
-                if (service.audioRecord == null) break;
-                int read = service.audioRecord.read(buffer, 0, buffer.length);
-                InetAddress destination = service.pcAddress;
-                if (read > 0 && destination != null && service.audioSocket != null) {
-                    try {
-                        DatagramPacket packet = new DatagramPacket(buffer, read, destination, service.audioPort);
-                        service.audioSocket.send(packet);
-                    } catch (Exception ignored) {}
-                }
-            }
-        }
-    }
-
     /**
      * Query the built-in active display on demand; never report the requested window mode.
      * Battery saver, Android thermal limits and refresh policies can change it at runtime.
@@ -914,10 +1073,51 @@ public class VRFusionService extends Service implements SensorEventListener {
         return DisplayRefreshTelemetry.capabilityFields(powerSave, maxHz) + physicalSize;
     }
 
+    /** Saved optical scale is independent of UI scale, eye offsets and overlays.
+     * The selected PC launcher samples it before creating its scoped render ceiling. */
+    private static String renderScaleStatus(Context context) {
+        if (context == null) return "";
+        try {
+            SharedPreferences prefs = context.getSharedPreferences("vr_settings", Context.MODE_PRIVATE);
+            return DisplayRefreshTelemetry.renderScaleField(
+                    prefs.getBoolean("link_render_scale", true), prefs.getFloat("eye_scale", 1.0f));
+        } catch (RuntimeException ignored) {
+            // Unknown preference type/state; do not lower resolution unexpectedly.
+            return "";
+        }
+    }
+
+    /** Source-shift is persisted independently of Activity lifetime. Camera
+     * is a current-session request (not a proof of an active camera image). */
+    private static String opticalControlStatus(Context context) {
+        if (context == null) return "";
+        try {
+            SharedPreferences prefs = context.getSharedPreferences("vr_settings", Context.MODE_PRIVATE);
+            int shift = Math.max(-100, Math.min(100, prefs.getInt("eye_sep_x", 0)));
+            int camera = Math.max(0, Math.min(4, MainActivity.getRemoteCamMode()));
+            DisplayRefreshTelemetry.DriverDisplayState driver = freshDriverDisplay();
+            String confirmation = driver == null ? "" : ";IPD_APPLIED=" + driver.shift
+                    + ";CAM_APPLIED=" + driver.cameraMode + ";CAM_READY=" + (driver.cameraReady ? 1 : 0);
+            return ";IPD_SHIFT=" + shift + ";CAM_MODE=" + camera + confirmation;
+        } catch (RuntimeException ignored) {
+            return "";
+        }
+    }
+
     private static String doviRequestStatus() {
         DolbyP81Config request = MainActivity.remoteDoviP81();
         return ";DOVI_P81_AU=1;DOVI_P81_REQUESTED=" + (request == null ? "0" : "1;DOVI_P81_LEVEL=" + request.levelId)
                 + ";DOVI_P81_ACTIVE=" + (MainActivity.doviP81Active() ? 1 : 0);
+    }
+
+    private static String audioStatus(VRFusionService service) {
+        AudioDuplex audio=service==null?null:service.audioDuplex;
+        boolean connected=audio!=null&&audio.connected();
+        int channels=connected?audio.micChannels():0;
+        return ";AUDIO_DUPLEX=1;AUDIO_READY="+(audio!=null&&audio.ready()?1:0)
+                +";AUDIO_CONNECTED="+(connected?1:0)+";AUDIO_PLAYBACK="+(connected&&audio.playing()?1:0)
+                +";AUDIO_MIC="+(channels>0?1:0)+";AUDIO_MIC_CHANNELS="+channels
+                +";AUDIO_MUTED="+(MainActivity.phoneAudioMuted?1:0);
     }
 
     public static String getStatusString() {
@@ -928,14 +1128,18 @@ public class VRFusionService extends Service implements SensorEventListener {
                ";ROLL=" + Math.round(rollDeg) +
                ";ROLL_INV=" + (invertRoll ? 1 : 0) +
                ";FLIP_180=" + (flipYaw180 ? 1 : 0) +
-               ";MIC=" + (activeMic ? 1 : 0) +
+               ";MIC=" + (isMicActive() ? 1 : 0) +
+               audioStatus(service) +
                ";SCALE=" + MainActivity.getRemoteEyeScale() +
                ";OFFSET_Y=" + MainActivity.getRemoteOffsetY() +
                ";UI_SCALE=" + MainActivity.getRemoteUiScale() +
                ";DIVIDER=" + MainActivity.getRemoteDivider() +
+               opticalControlStatus(service) +
                ";BATT=" + batteryPercent +
                DisplayRefreshTelemetry.statusField(refresh) +
                displayCapabilityStatus(service) +
+               renderScaleStatus(service) +
+               ";PC_SESSION_V1=1" +
                ";BUILD_ID=" + BUILD_ID +
                ";HDR10PLUS_AU=1;HDR10PLUS_REQUESTED=" + (MainActivity.remoteHdr10PlusRequested() ? 1 : 0) +
                doviRequestStatus() +
@@ -974,6 +1178,53 @@ public class VRFusionService extends Service implements SensorEventListener {
                 }
             }
         }
+    }
+
+    private boolean isAllowedPcLeasePeer(InetAddress source) {
+        InetAddress selected = pcAddress;
+        return isRunning && selected != null && source != null
+                && (selected.equals(source) || source.isLoopbackAddress());
+    }
+
+    /** Exact selected-PC TCP lease protocol. Conditional stop is serialized
+     * on the main looper with Activity starts/stops, and ACK follows cleanup. */
+    private String handlePcLeaseCommand(String command, InetAddress source) {
+        if (!isAllowedPcLeasePeer(source)) return "PC_SESSION:DENIED";
+        String[] parts = command.split(" ", -1);
+        if (parts.length != 2 || !PcTrackingLease.validToken(parts[1])) return "PC_SESSION:INVALID";
+        String token = parts[1];
+        if ("PC_RENEW".equals(parts[0])) {
+            long now=SystemClock.elapsedRealtime();
+            PcTrackingLease.Status status=pcTrackingLease.renew(token,now);
+            AudioDuplex audio=audioDuplex;
+            if(audio!=null&&(status==PcTrackingLease.Status.OWNED||status==PcTrackingLease.Status.MANUAL))
+                audio.renew(token,now); // exact audio token only; manual tracker remains independent
+            return "PC_SESSION:"+status.name();
+        }
+        if (!"PC_STOP".equals(parts[0])) return "PC_SESSION:INVALID";
+        CountDownLatch done = new CountDownLatch(1);
+        AtomicReference<String> result = new AtomicReference<>("PC_SESSION:PENDING");
+        pcLeaseHandler.post(() -> {
+            try {
+                if (activeService != this || !isAllowedPcLeasePeer(source)) {
+                    result.set("PC_SESSION:STALE");
+                    return;
+                }
+                PcTrackingLease.Status status = pcTrackingLease.release(token);
+                AudioDuplex audio=audioDuplex;
+                if(audio!=null&&audio.matchesToken(token))stopAudioSession();
+                if (status == PcTrackingLease.Status.STOPPED) {
+                    int stoppedStartId = latestServiceStartId;
+                    stopTracking();
+                    MainActivity.pcSessionVideoStopped();
+                    stopSelfResult(stoppedStartId);
+                }
+                result.set("PC_SESSION:" + status.name());
+            } finally { done.countDown(); }
+        });
+        try { done.await(1500L, TimeUnit.MILLISECONDS); }
+        catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); }
+        return result.get();
     }
 
     static class TcpCommandWorker implements Runnable {
@@ -1021,10 +1272,16 @@ public class VRFusionService extends Service implements SensorEventListener {
                 if (line != null && !server.isClosed() && service.isRunning) {
                     String msg = line.trim();
                     String cmd = msg.startsWith("CMD:") ? msg.substring(4).trim() : msg;
-                    if (!cmd.isEmpty() && !cmd.equalsIgnoreCase("PING") && !cmd.equalsIgnoreCase("GET_STAT")) {
-                        service.handleRemoteCommand(cmd);
+                    boolean leaseCommand = cmd.startsWith("PC_RENEW") || cmd.startsWith("PC_STOP");
+                    String resp;
+                    if (leaseCommand) {
+                        resp = service.handlePcLeaseCommand(cmd, client.getInetAddress()) + "\n";
+                    } else {
+                        if (!cmd.isEmpty() && !cmd.equalsIgnoreCase("PING") && !cmd.equalsIgnoreCase("GET_STAT")) {
+                            service.handleRemoteCommand(cmd);
+                        }
+                        resp = getStatusString() + "\n";
                     }
-                    String resp = getStatusString() + "\n";
                     writer.write(resp);
                     writer.flush();
                 }

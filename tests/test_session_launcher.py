@@ -85,6 +85,11 @@ class FakeImuDriver:
         self.bound=None
         self.bind_mode="ok"
         self.renew_mode="ok"
+        self.display_supported=False
+        self.camera_available=True
+        self.camera_mode=0
+        self.camera_ready=False
+        self.shift=0
         self.done=threading.Event()
         self.thread=threading.Thread(target=self.serve,daemon=True)
         self.thread.start()
@@ -101,6 +106,9 @@ class FakeImuDriver:
             response=None
             if len(parts)==3 and parts[0]=="BIND_IMU_SESSION" and re.fullmatch("[0-9a-f]{32}",parts[2]):
                 self.bound=(parts[1],parts[2])
+                self.shift=0
+                self.camera_mode=0
+                self.camera_ready=False
                 if self.bind_mode=="ok": response="OK:IMU_SESSION_BOUND"
                 elif self.bind_mode=="bad": response="OK:IMU_SESSION_BOUND unexpected"
             elif len(parts)==2 and parts[0]=="RENEW_IMU_SESSION":
@@ -112,6 +120,19 @@ class FakeImuDriver:
                     self.bound=None
                     response="OK:IMU_SESSION_UNBOUND"
                 else: response="ERROR:imu-session-mismatch"
+            elif self.bound and self.display_supported and len(parts)==2 and parts[0]=="SET_IPD_SHIFT":
+                self.shift=max(-100,min(100,int(parts[1])))
+                response=f"OK:IPD_SHIFT={self.shift}"
+            elif self.bound and self.display_supported and len(parts)==2 and parts[0]=="SET_CAM_MODE":
+                value=max(0,min(4,int(parts[1])))
+                if value and not self.camera_available:
+                    response="ERROR:camera-unavailable"
+                else:
+                    self.camera_mode=value
+                    self.camera_ready=bool(value and self.camera_available)
+                    response=f"OK:CAM_MODE={self.camera_mode}"
+            elif self.bound and self.display_supported and command=="GET_DISPLAY_CONTROLS":
+                response=f"DISPLAY_CONTROLS:SHIFT={self.shift};CAM_MODE={self.camera_mode};CAM_READY={int(self.camera_ready)}"
             else: response="ERROR:invalid-imu-session"
             if response:
                 try: self.socket.sendto(response.encode("ascii"),peer)
@@ -138,6 +159,10 @@ class FakeDisplayPeer:
         self.reply = b"STAT:YAW=0\n"
         self.requests = []
         self.codec_commands = []
+        self.pc_lease_commands = []
+        self.pc_lease_supported = True
+        self.pc_manual = False
+        self.pc_token = None
         self.codec_intent_supported = True
         self.codec_intent_requested = False
         self.codec_intent_accept = True
@@ -173,7 +198,32 @@ class FakeDisplayPeer:
                     if not chunk:
                         break
                     request += chunk
-                if request == b"GET_STAT\n":
+                if request.startswith((b"PC_RENEW ", b"PC_STOP ")):
+                    import re
+                    command, sep, token = request.rstrip(b"\r\n").partition(b" ")
+                    self.pc_lease_commands.append((command, token))
+                    if self.pc_lease_supported:
+                        if not sep or re.fullmatch(b"[0-9a-f]{32}", token) is None:
+                            state = b"INVALID"
+                        elif self.pc_manual:
+                            state = b"MANUAL"
+                        elif command == b"PC_RENEW":
+                            # Simulate ADB-started modern service acquiring its
+                            # launcher token, without launching a real APK.
+                            if self.pc_token is None:
+                                self.pc_token = token
+                            state = b"OWNED" if self.pc_token == token else b"STALE"
+                        elif self.pc_token == token:
+                            self.pc_token = None
+                            state = b"STOPPED"
+                        else:
+                            state = b"STALE"
+                        try: client.sendall(b"PC_SESSION:" + state + b"\n")
+                        except OSError: pass
+                        continue
+                    # An older APK answers an unknown command with STAT;
+                    # it never executes an unconditional stop.
+                elif request == b"GET_STAT\n":
                     self.requests.append(request)
                 elif request in (b"CODEC H264\n", b"CODEC HEVC\n", b"CODEC HEVC_HDR10PLUS\n"):
                     self.codec_commands.append(request)
@@ -192,6 +242,8 @@ class FakeDisplayPeer:
                 response = self.reply
                 if response is not None and self.append_dimensions and response.startswith(b"STAT:"):
                     response=response.rstrip(b"\r\n")+self.dimensions+b"\n"
+                if response is not None and self.pc_lease_supported and response.startswith(b"STAT:"):
+                    response=response.rstrip(b"\r\n")+b";PC_SESSION_V1=1\n"
                 if response is not None and self.codec_intent_supported and response.startswith(b"STAT:"):
                     response = response.rstrip(b"\r\n") + b";HDR10PLUS_AU=1;HDR10PLUS_REQUESTED=" + (b"1" if self.codec_intent_requested else b"0") + b"\n"
                 if response is not None and self.dovi_history_path is not None and response.startswith(b"STAT:"):
@@ -321,6 +373,23 @@ class UiSelection(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("not found", result.stderr)
 
+    def test_audio_capabilities_requires_exact_duplex_ready(self):
+        script=self.root / "audio-capabilities.ps1"
+        script.write_text(r"""
+param([string]$Launcher)
+$ErrorActionPreference='Stop'
+$ast=[System.Management.Automation.Language.Parser]::ParseFile($Launcher,[ref]$null,[ref]$null)
+foreach($n in $ast.FindAll({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in @('Get-ReportedAudioCapabilities','Test-PhoneAudioReady')},$true)) {
+    . ([scriptblock]::Create($n.Extent.Text))
+}
+if (!(Test-PhoneAudioReady (Get-ReportedAudioCapabilities 'STAT:AUDIO_DUPLEX=1;AUDIO_READY=1'))){throw 'verified audio denied'}
+foreach($line in @('STAT:DISPLAY_HZ=60','STAT:AUDIO_DUPLEX=1','STAT:AUDIO_DUPLEX=0;AUDIO_READY=1','STAT:AUDIO_DUPLEX=1;AUDIO_READY=0','STAT:AUDIO_DUPLEX=1;AUDIO_READY=1;AUDIO_READY=1','STAT:AUDIO_DUPLEX=yes;AUDIO_READY=1','BAD:AUDIO_DUPLEX=1;AUDIO_READY=1')){
+    if(Test-PhoneAudioReady (Get-ReportedAudioCapabilities $line)){throw "invalid/legacy audio enabled: $line"}
+}
+""",encoding="ascii")
+        result=subprocess.run([PWSH,"-NoProfile","-ExecutionPolicy","Bypass","-File",str(script),str(self.launcher)],capture_output=True,text=True,timeout=15)
+        self.assertEqual(result.returncode,0,(result.stdout,result.stderr))
+
     def test_selected_adb_wifi_address_is_unambiguous_unicast(self):
         script=self.root / "wifi-address.ps1"
         script.write_text(r"""
@@ -373,7 +442,7 @@ class Launcher(unittest.TestCase):
         self.addCleanup(self.display.close)
         self.imu = FakeImuDriver()
         self.addCleanup(self.imu.close)
-        self.script.write_text(LAUNCHER.read_text(encoding='utf-8').replace('$statusPort = 9552', f'$statusPort = {self.display.port}').replace('$imuDriverPort = 9555', f'$imuDriverPort = {self.imu.port}'), encoding='utf-8')
+        self.script.write_text(LAUNCHER.read_text(encoding='utf-8').replace('$statusAddress = $PhoneAddress', "$statusAddress = '127.0.0.1'").replace('$statusPort = 9552', f'$statusPort = {self.display.port}').replace('$imuDriverPort = 9555', f'$imuDriverPort = {self.imu.port}'), encoding='utf-8')
         self.mock_launcher = self.root / "mock.ps1"
         self.mock_launcher.write_text(WRAPPER)
         self.env = os.environ.copy()
@@ -562,7 +631,7 @@ class WindowsStop(unittest.TestCase):
         self.addCleanup(self.display.close)
         self.imu = FakeImuDriver()
         self.addCleanup(self.imu.close)
-        self.launcher.write_text(LAUNCHER.read_text(encoding='utf-8').replace('$statusPort = 9552', f'$statusPort = {self.display.port}').replace('$imuDriverPort = 9555', f'$imuDriverPort = {self.imu.port}'), encoding='utf-8')
+        self.launcher.write_text(LAUNCHER.read_text(encoding='utf-8').replace('$statusAddress = $PhoneAddress', "$statusAddress = '127.0.0.1'").replace('$statusPort = 9552', f'$statusPort = {self.display.port}').replace('$imuDriverPort = 9555', f'$imuDriverPort = {self.imu.port}'), encoding='utf-8')
         shutil.copyfile(LAUNCHER.with_name(self.bat.name), self.bat)
         # Production runtime API is tested independently. The launcher's
         # exact lifecycle uses this isolated fixture instead of live SteamVR.
@@ -682,7 +751,7 @@ public class MockAdb {
             if pidfile.exists() and (pid := pidfile.read_text().strip()).isdigit():
                 return int(pid)
             if launcher.poll() is not None:
-                self.fail(launcher.communicate()[0])
+                self.fail(self._launcher_failure_output(launcher))
             time.sleep(0.02)
         self.fail("mock ADB did not reach blocked command")
 
@@ -715,7 +784,7 @@ public class MockAdb {
             self.launcher.write_text(LAUNCHER.read_text(encoding="utf-8").replace(
                 '$target = "tcp://$($PhoneAddress):6004"',
                 f'$target = "tcp://127.0.0.1:{marker_port}"'
-            ).replace('$statusPort = 9552', f'$statusPort = {self.display.port}').replace('$imuDriverPort = 9555', f'$imuDriverPort = {self.imu.port}'), encoding="utf-8")
+            ).replace('$statusAddress = $PhoneAddress', "$statusAddress = '127.0.0.1'").replace('$statusPort = 9552', f'$statusPort = {self.display.port}').replace('$imuDriverPort = 9555', f'$imuDriverPort = {self.imu.port}'), encoding="utf-8")
             self.mock_launcher.write_text(WRAPPER.replace(
                 "-PhoneAddress $Phone", "-ExperimentalFrameMarker -PhoneAddress $Phone"
             ))
@@ -728,21 +797,100 @@ public class MockAdb {
         self.addCleanup(self.cleanup_launcher, launcher)
         return launcher
 
-    @staticmethod
-    def cleanup_launcher(launcher):
+    def _stop_fixture_children(self):
+        # A failed/killed launcher may leave a fixture child holding its
+        # inherited stdout pipe. Never wait unboundedly for that pipe or
+        # terminate an unrelated reused PID. Stop only exact fixture paths
+        # and validated per-fixture stop tokens recorded by the mock itself.
+        import ctypes
+        from ctypes import wintypes
+        import json
+        root=self.root.resolve()
+        candidates={}
+        def own_stop(value):
+            if not isinstance(value,str):return
+            path=Path(value).resolve()
+            if path.is_relative_to(root) and path.suffix==".stop":
+                try:path.touch()
+                except OSError:pass
+        for history,exe in (
+            ("native.history",root/"tools/native_nvenc/vrfusion_gpu_consumer.exe"),
+            ("audio.history",root/"tools/pc_audio/vrfusion_audio_bridge.exe"),
+            ("encoder.history",root/"ffmpeg.exe"),
+        ):
+            file=root/history
+            if not file.exists():continue
+            for line in file.read_text(errors="replace").splitlines():
+                parts=line.split("\t")
+                if parts and parts[0].isdigit():candidates[int(parts[0])]=exe
+                if "--stop-file" in parts:
+                    ix=parts.index("--stop-file")
+                    if ix+1<len(parts):own_stop(parts[ix+1])
+        helper=root/"helper.history"
+        if helper.exists():
+            for line in helper.read_text(errors="replace").splitlines():
+                try:own_stop(json.loads(line).get("--stop-file"))
+                except (ValueError,TypeError):pass
+        for filename,exe in (("encoder.pid",root/"ffmpeg.exe"),("adb-hang.pid",root/"platform-tools/adb.exe")):
+            file=root/filename
+            if file.exists():
+                value=file.read_text(errors="replace").strip()
+                if value.isdigit():candidates[int(value)]=exe
+        if not candidates:return
+        time.sleep(.15)
+        api=ctypes.WinDLL("kernel32",use_last_error=True)
+        api.OpenProcess.argtypes=[wintypes.DWORD,wintypes.BOOL,wintypes.DWORD]
+        api.OpenProcess.restype=wintypes.HANDLE
+        api.QueryFullProcessImageNameW.argtypes=[wintypes.HANDLE,wintypes.DWORD,wintypes.LPWSTR,ctypes.POINTER(wintypes.DWORD)]
+        api.QueryFullProcessImageNameW.restype=wintypes.BOOL
+        api.WaitForSingleObject.argtypes=[wintypes.HANDLE,wintypes.DWORD]
+        api.WaitForSingleObject.restype=wintypes.DWORD
+        api.TerminateProcess.argtypes=[wintypes.HANDLE,wintypes.UINT]
+        api.TerminateProcess.restype=wintypes.BOOL
+        api.CloseHandle.argtypes=[wintypes.HANDLE]
+        for pid,expected in candidates.items():
+            # PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE | PROCESS_TERMINATE
+            handle=api.OpenProcess(0x00101001,False,pid)
+            if not handle:continue
+            try:
+                if api.WaitForSingleObject(handle,0)!=258:continue
+                buffer=ctypes.create_unicode_buffer(32768)
+                length=wintypes.DWORD(len(buffer))
+                if not api.QueryFullProcessImageNameW(handle,0,buffer,ctypes.byref(length)):continue
+                try:matched=os.path.samefile(buffer.value,expected)
+                except OSError:matched=False
+                if not matched:continue
+                api.TerminateProcess(handle,1)
+                api.WaitForSingleObject(handle,1000)
+            finally:api.CloseHandle(handle)
+
+    def _launcher_failure_output(self,launcher):
+        self._stop_fixture_children()
+        try:return f"Launcher exit code: {launcher.returncode}\n"+launcher.communicate(timeout=5)[0]
+        except subprocess.TimeoutExpired as e:
+            partial=e.output or ""
+            if isinstance(partial,bytes):partial=partial.decode(errors="replace")
+            return f"Launcher exit code: {launcher.returncode}\n"+partial+"\nFixture launcher exited but stdout did not drain within five seconds."
+
+    def cleanup_launcher(self, launcher):
         if launcher.poll() is None:
             subprocess.run(
                 ["taskkill.exe", "/T", "/F", "/PID", str(launcher.pid)],
                 capture_output=True, timeout=8, creationflags=subprocess.CREATE_NO_WINDOW,
             )
+        self._stop_fixture_children()
         launcher.communicate(timeout=8)
 
     def wait_encoder_pid(self, launcher):
-        until = time.monotonic() + 10
+        # Initial launch includes ADB discovery/forwards, Android ownership,
+        # display and codec preflight, each with its own production deadline.
+        # Allow that bounded multi-stage startup; Stop latency is measured
+        # separately once the encoder/blocked socket is actually present.
+        until = time.monotonic() + 30
         pidfile = self.root / "encoder.pid"
         while time.monotonic() < until:
             if launcher.poll() is not None:
-                self.fail(launcher.communicate()[0])
+                self.fail(self._launcher_failure_output(launcher))
             if pidfile.exists() and (pid := pidfile.read_text().strip()).isdigit():
                 return int(pid)
             time.sleep(0.05)
@@ -773,11 +921,12 @@ public class MockAdb {
 
 
     def wait_encoder_history(self, launcher, count):
-        until = time.monotonic() + 10
         path = self.root / "encoder.history"
+        initial=count==1 and not path.exists() and not (self.root/"native.history").exists()
+        until=time.monotonic()+(30 if initial else 12)
         while time.monotonic() < until:
             if launcher.poll() is not None:
-                self.fail(launcher.communicate()[0])
+                self.fail(self._launcher_failure_output(launcher))
             rows = path.read_text().splitlines() if path.exists() else []
             if len(rows) >= count:
                 return [row.split("\t") for row in rows]
@@ -909,11 +1058,12 @@ public class MockNative {
         (self.root / "vrfusion_stream_cfg.json").write_text('{"codec":"hevc","fps":120,"bitrate_mbps":50}', encoding="ascii")
 
     def wait_native_history(self, launcher, count):
-        until = time.monotonic() + 12
         path = self.root / "native.history"
+        initial=count==1 and not path.exists() and not (self.root/"encoder.history").exists()
+        until=time.monotonic()+(30 if initial else 12)
         while time.monotonic() < until:
             if launcher.poll() is not None:
-                self.fail(launcher.communicate()[0])
+                self.fail(self._launcher_failure_output(launcher))
             rows = path.read_text().splitlines() if path.exists() else []
             if len(rows) >= count:
                 return [row.split("\t") for row in rows]
@@ -1124,6 +1274,50 @@ public class MockNative {
         self.assertEqual(launcher.wait(timeout=5),0)
         self.assertTrue(wait(1000))
 
+    def test_linked_scale_and_applied_camera_switch_only_owned_encoder(self):
+        self.install_adb_fixture("usb")
+        self.install_native_fixture("ok")
+        self.imu.display_supported=True
+        self.imu.camera_available=False
+        # A requested camera with no available Kinect must not force a raw
+        # launch. The selected phone's saved shift and scaled render cap do
+        # apply before the first encoder starts.
+        self.display.reply=b"STAT:DISPLAY_HZ=120;RENDER_SCALE_PERCENT=70;IPD_SHIFT=-25;CAM_MODE=2\n"
+        launcher=self.start()
+        first=self.wait_native_history(launcher,1)[0]
+        self.assertEqual(self.imu.shift,-25)
+        self.assertEqual(self.imu.camera_mode,0)
+        self.assertEqual((self.root/"render-cap.history").read_text().splitlines(),["START:756"])
+        first_exit=self.encoder_handle(int(first[0]))
+        time.sleep(1.0)
+        self.assertFalse((self.root/"encoder.history").exists())
+        self.assertEqual(len(self.wait_native_history(launcher,1)),1)
+        # Driver applies an explicit mode, even while the first fresh camera
+        # frame has yet to arrive. Leave the VR/IMU session active.
+        self.imu.camera_available=True
+        self.imu.camera_mode=2
+        raw=self.wait_encoder_history(launcher,1)[0]
+        self.assertTrue(first_exit(1000))
+        self.assertEqual(self.encoder_rate(raw),"120")
+        raw_exit=self.encoder_handle(int(raw[0]))
+        self.imu.camera_ready=True
+        time.sleep(.5)
+        self.assertEqual(len(self.wait_encoder_history(launcher,1)),1)
+        self.imu.camera_mode=0
+        self.imu.camera_ready=False
+        second=self.wait_native_history(launcher,2)[1]
+        self.assertTrue(raw_exit(1000))
+        self.assertEqual(second[second.index("--fps")+1],"120")
+        last_exit=self.encoder_handle(int(second[0]))
+        stopped=self.stop()
+        self.assertEqual(stopped.returncode,0,(stopped.stdout,stopped.stderr))
+        self.assertEqual(launcher.wait(timeout=5),0)
+        self.assertTrue(last_exit(1000))
+        self.assertEqual((self.root/"render-cap.history").read_text().splitlines(),["START:756","STOP:756"])
+        self.assertEqual(sum(r.startswith("BIND_IMU_SESSION ") for r in self.imu.requests),1)
+        self.assertEqual(sum(r.startswith("UNBIND_IMU_SESSION ") for r in self.imu.requests),1)
+        self.assertEqual(sum("|shell|" in row and "am start" in row for row in (self.root/"adb-args").read_text().splitlines()),1)
+
     def test_native_all_display_rates_restart_only_consumer(self):
         self.install_adb_fixture("usb")
         self.install_native_fixture("ok")
@@ -1177,10 +1371,21 @@ public class MockNative {
         self.assertEqual(native[native.index("--fps")+1], "59.94")
         self.assertTrue(raw_exit(1000))
         native_exit = self.encoder_handle(int(native[0]))
+        # Native mock records its PID before the parent finishes starting
+        # the process. Wait for one post-launch status poll before injecting
+        # malformed telemetry, rather than assuming process-start timing.
+        before=len(self.display.requests)
+        until=time.monotonic()+6
+        while len(self.display.requests)==before and time.monotonic()<until:
+            if launcher.poll() is not None:self.fail(self._launcher_failure_output(launcher))
+            time.sleep(.05)
+        self.assertGreater(len(self.display.requests),before,"launcher did not enter the native polling loop")
         self.display.reply = b"STAT:DISPLAY_HZ=NaN\n"
         before=len(self.display.requests)
-        until=time.monotonic()+3
-        while len(self.display.requests)<before+2 and time.monotonic()<until:time.sleep(.05)
+        until=time.monotonic()+6
+        while len(self.display.requests)<before+2 and time.monotonic()<until:
+            if launcher.poll() is not None:self.fail(self._launcher_failure_output(launcher))
+            time.sleep(.05)
         self.assertGreaterEqual(len(self.display.requests),before+2)
         self.assertEqual(len(self.wait_native_history(launcher,1)),1)
         self.assertEqual(len(self.wait_encoder_history(launcher,1)),1)
@@ -1231,6 +1436,88 @@ public class MockNative {
         self.assertTrue(last_exit(1000))
         self.assertIn("Falling back to FFmpeg for this session", " ".join(launcher.stdout.read().split()))
         self.assertEqual(sum("|shell|" in row and "am start" in row for row in (self.root / "adb-args").read_text().splitlines()), 1)
+
+    def install_audio_fixture(self, mode="ok", directions="-AudioPlaybackEndpoint 'fixture-render-A' -AudioMic"):
+        self.install_adb_fixture("usb")
+        helper=self.root / "tools/pc_audio/vrfusion_audio_bridge.exe"
+        helper.parent.mkdir(parents=True)
+        (self.root / "audio-mode").write_text(mode,encoding="ascii")
+        source=self.root / "audio_mock.cs"
+        source.write_text(r"""
+using System;
+using System.IO;
+using System.Diagnostics;
+using System.Threading;
+using System.Security.Cryptography;
+using System.Text;
+public class MockAudio {
+    public static int Main(string[] args) {
+        var root=Path.GetFullPath(Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"..",".."));
+        string token=Console.ReadLine();
+        if(token==null || token.Length!=32)return 2;
+        using(var sha=SHA256.Create()) File.WriteAllText(Path.Combine(root,"audio.tokenhash"),BitConverter.ToString(sha.ComputeHash(Encoding.ASCII.GetBytes(token))).Replace("-","").ToLowerInvariant());
+        File.AppendAllText(Path.Combine(root,"audio.history"),Process.GetCurrentProcess().Id+"\t"+String.Join("\t",args)+"\n");
+        int parentIndex=Array.IndexOf(args,"--parent-pid"), timeIndex=Array.IndexOf(args,"--parent-filetime");
+        if(parentIndex<0||timeIndex<0)return 3;
+        using(var parent=Process.GetProcessById(Int32.Parse(args[parentIndex+1]))) {
+            if(parent.StartTime.ToUniversalTime().ToFileTimeUtc()!=Int64.Parse(args[timeIndex+1]))return 4;
+        }
+        if(File.ReadAllText(Path.Combine(root,"audio-mode"))=="fail"){Console.Error.WriteLine("VRAUDIO_FAILED: fixture handshake rejected");return 1;}
+        int playback=Array.IndexOf(args,"--playback-endpoint")>=0?1:0, mic=Array.IndexOf(args,"--mic")>=0?1:0;
+        string route=Array.IndexOf(args,"--mic-render-endpoint")>=0?"explicit-render":"none";
+        Console.WriteLine("VRAUDIO_CONNECTED desired_playback="+playback+" desired_mic="+mic+" mic_route="+route);
+        Console.WriteLine("VRAUDIO_STATUS playback_actual="+playback+" mic_actual="+mic+" mic_channels="+mic+" tx_frames=480 rx_frames=480 dropped=0 mic_route="+route);
+        int index=Array.IndexOf(args,"--stop-file");if(index<0)return 5;
+        while(!File.Exists(args[index+1]))Thread.Sleep(20);
+        File.WriteAllText(Path.Combine(root,"audio.stopped"),"yes");return 0;
+    }
+}
+""",encoding="ascii")
+        subprocess.run(self.shell(self.root/"compile.ps1","-Source",str(source),"-Path",str(helper)),check=True,timeout=15)
+        wrapper=self.mock_launcher.read_text()
+        self.mock_launcher.write_text(wrapper.replace("-PcAddress '192.0.2.99'",directions+" -PcAddress '192.0.2.99'"))
+        self.display.reply=b"STAT:DISPLAY_HZ=60;AUDIO_DUPLEX=1;AUDIO_READY=1\n"
+
+    def test_audio_explicit_usb_owns_port_token_and_child_stop(self):
+        import hashlib
+        self.install_audio_fixture()
+        launcher=self.start()
+        self.wait_encoder_history(launcher,1)
+        row=(self.root/"audio.history").read_text().strip().split("\t")
+        self.assertEqual(row[row.index("--host")+1],"127.0.0.1")
+        self.assertEqual(row[row.index("--port")+1],"6005")
+        self.assertEqual(row[row.index("--playback-endpoint")+1],"fixture-render-A")
+        self.assertIn("--mic",row);self.assertNotIn("--mic-render-endpoint",row)
+        self.assertNotIn(self.display.pc_token.decode(),row)
+        self.assertEqual((self.root/"audio.tokenhash").read_text(),hashlib.sha256(self.display.pc_token).hexdigest())
+        audio_exit=self.encoder_handle(int(row[0]))
+        token=Path(row[row.index("--stop-file")+1])
+        stopped=self.stop()
+        self.assertEqual(stopped.returncode,0,(stopped.stdout,stopped.stderr))
+        self.assertEqual(launcher.wait(timeout=5),0)
+        self.assertTrue(audio_exit(1000));self.assertTrue((self.root/"audio.stopped").exists());self.assertFalse(token.exists())
+        commands=(self.root/"adb-args").read_text().splitlines()
+        self.assertIn("-s|MockUSB|forward|--no-rebind|tcp:6005|tcp:6005",commands)
+        self.assertIn("-s|MockUSB|forward|--remove|tcp:6005",commands)
+
+    def test_audio_requested_legacy_status_rejects_without_capture(self):
+        self.install_audio_fixture()
+        self.display.reply=b"STAT:DISPLAY_HZ=60\n"
+        launcher=self.start()
+        self.assertEqual(launcher.wait(timeout=20),1)
+        self.assertFalse((self.root/"audio.history").exists())
+        self.assertFalse((self.root/"encoder.history").exists())
+        self.assertIn("tcp:6005",(self.root/"adb-args").read_text())
+
+    def test_audio_requested_helper_failure_no_video_or_audio_retry(self):
+        self.install_audio_fixture("fail",directions="-AudioMic")
+        launcher=self.start()
+        self.assertEqual(launcher.wait(timeout=20),1)
+        self.assertEqual(len((self.root/"audio.history").read_text().splitlines()),1)
+        row=(self.root/"audio.history").read_text().strip().split("\t")
+        self.assertIn("--mic",row);self.assertNotIn("--playback-endpoint",row)
+        self.assertFalse((self.root/"encoder.history").exists())
+        self.assertIn("Requestedaudiobridgestopped", "".join(launcher.stdout.read().split()))
 
     def test_imu_usb_binds_physical_phone_renews_and_reconnects_with_new_nonce(self):
         self.install_adb_fixture("usb")
@@ -1481,13 +1768,13 @@ public class MockNative {
         config.write_text('{"codec":"hevc_hdr10plus","fps":120,"bitrate_mbps":50}', encoding="ascii")
         helper=self.root / "tools" / "hdr10plus" / "stream.py"
         helper.parent.mkdir(parents=True)
-        helper.write_text("import sys,time\nfrom pathlib import Path\nargs=dict(zip(sys.argv[1::2],sys.argv[2::2]))\nPath('helper.fps').write_text(args['--fps'])\nwhile not Path(args['--stop-file']).exists(): time.sleep(.025)\n",encoding="ascii")
+        helper.write_text("import sys,time,os,json\nfrom pathlib import Path\nargs=dict(zip(sys.argv[1::2],sys.argv[2::2]))\nPath('helper.history').write_text(json.dumps({'pid':os.getpid(),**args})+'\\n')\nPath('helper.fps').write_text(args['--fps'])\nwhile not Path(args['--stop-file']).exists(): time.sleep(.025)\n",encoding="ascii")
         self.display.reply=b"STAT:DISPLAY_HZ=120;HDR_TYPES=4;HEVC_MAIN10=1;HDR10PLUS_DECODE=1\n"
         launcher=self.start()
         self.wait_native_history(launcher,1)
         deadline=time.monotonic()+15
         while not (self.root / "helper.fps").exists() and time.monotonic()<deadline:
-            if launcher.poll() is not None: self.fail(launcher.communicate()[0])
+            if launcher.poll() is not None: self.fail(self._launcher_failure_output(launcher))
             time.sleep(.05)
         self.assertEqual((self.root / "helper.fps").read_text(),"60")
         self.assertEqual(self.display.codec_commands,[b"CODEC HEVC_HDR10PLUS\n"]*2)
@@ -1525,7 +1812,7 @@ with open('helper.stopped','a',encoding='utf-8') as f:
             path = self.root / 'helper.history'
             while time.monotonic() < until:
                 if launcher.poll() is not None:
-                    self.fail(launcher.communicate()[0])
+                    self.fail(self._launcher_failure_output(launcher))
                 rows = path.read_text().splitlines() if path.exists() else []
                 if len(rows) >= n:
                     return [json.loads(row) for row in rows]

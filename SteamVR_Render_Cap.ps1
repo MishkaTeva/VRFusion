@@ -1,4 +1,4 @@
-﻿# Scoped SteamVR recommendation ceiling. The only modified SteamVR setting is
+# Scoped SteamVR recommendation ceiling. The only modified SteamVR setting is
 # steamvr.maxRecommendedResolution, via the verified active VRFusion HMD's
 # IVRSettings API. No default, per-app, other HMD, transport or user profile edit.
 function Get-RenderCapPlan([int]$PhoneEyeCap, [int]$CurrentCap) {
@@ -48,10 +48,18 @@ function Open-RenderCapApi($Paths) {
     return [VrfusionRenderSettings]::new($Paths.Dll)
 }
 
-function Enter-RenderCapMutex {
+function Invoke-RenderCapHeartbeat([scriptblock]$Heartbeat) {
+    if ($Heartbeat) { & $Heartbeat }
+}
+
+function Enter-RenderCapMutex([scriptblock]$Heartbeat) {
     $m = [Threading.Mutex]::new($false,'Local\VRFusion-Render-Cap-Lease-v1')
     try {
-        try { $held=$m.WaitOne(5000) } catch [Threading.AbandonedMutexException] { $held=$true }
+        $clock=[Diagnostics.Stopwatch]::StartNew(); $held=$false
+        while (!$held -and $clock.ElapsedMilliseconds -lt 5000) {
+            Invoke-RenderCapHeartbeat $Heartbeat
+            try { $held=$m.WaitOne(100) } catch [Threading.AbandonedMutexException] { $held=$true }
+        }
         if (!$held) { throw 'SteamVR render ceiling lease busy.' }
         return $m
     } catch { $m.Dispose(); throw }
@@ -125,12 +133,14 @@ function Restore-RenderCapOffline($Paths,$Record) {
     } finally { if ([IO.File]::Exists($tmp)) { [IO.File]::Delete($tmp) } }
 }
 
-function Restore-RenderCapRecord($Paths,$Record,$Api=$null) {
+function Restore-RenderCapRecord($Paths,$Record,$Api=$null,[scriptblock]$Heartbeat) {
     # Compare-and-restore only our exact leased value. A user's changed
     # cap is authoritative, even if they lowered it further mid-session.
     $ownedApi=$null
     try {
+        Invoke-RenderCapHeartbeat $Heartbeat
         if (!$Api) { $ownedApi=Open-RenderCapApi $Paths; $Api=$ownedApi }
+        Invoke-RenderCapHeartbeat $Heartbeat
         if ($Api) {
             if ($Api.GetCap() -eq $Record.Applied) {
                 if ($Record.OriginalPresent) { $Api.SetCap([int]$Record.Original) }
@@ -141,6 +151,7 @@ function Restore-RenderCapRecord($Paths,$Record,$Api=$null) {
             # journal if its persisted file still holds the leased value.
             $clock=[Diagnostics.Stopwatch]::StartNew()
             while ($clock.ElapsedMilliseconds -lt 2500) {
+                Invoke-RenderCapHeartbeat $Heartbeat
                 $saved=Read-RenderCapFile $Paths.Config
                 if (!$saved.Present -or $saved.Value -ne $Record.Applied) { return }
                 Start-Sleep -Milliseconds 100
@@ -150,19 +161,19 @@ function Restore-RenderCapRecord($Paths,$Record,$Api=$null) {
     } finally { if ($ownedApi) { $ownedApi.Dispose() } }
 }
 
-function Recover-RenderCapLease($Paths, [switch]$CurrentOwner, $Api=$null) {
-    $mutex=Enter-RenderCapMutex
+function Recover-RenderCapLease($Paths, [switch]$CurrentOwner, $Api=$null, [scriptblock]$Heartbeat) {
+    $mutex=Enter-RenderCapMutex $Heartbeat
     try {
         $r=Read-RenderCapJournal $Paths
         if (!$r) { return }
         if (!$CurrentOwner -and (Test-RenderCapOwner $r)) { throw 'Another VRFusion render ceiling lease is active.' }
         if ($CurrentOwner -and ($r.OwnerPid -ne $PID -or !(Test-RenderCapOwner $r))) { throw 'Render ceiling lease owner differs; no setting modified.' }
-        Restore-RenderCapRecord $Paths $r $Api
+        Restore-RenderCapRecord $Paths $r $Api $Heartbeat
         [IO.File]::Delete($Paths.Journal)
     } finally { $mutex.ReleaseMutex(); $mutex.Dispose() }
 }
 
-function Start-RenderCapWatchdog($Paths) {
+function Start-RenderCapWatchdog($Paths,[scriptblock]$Heartbeat) {
     $script=Join-Path $PSScriptRoot 'SteamVR_Render_Cap_Watchdog.ps1'
     if (!(Test-Path -LiteralPath $script -PathType Leaf)) { throw 'SteamVR render ceiling recovery watchdog missing.' }
     $shell=(Get-Process -Id $PID -ErrorAction Stop).Path
@@ -174,7 +185,10 @@ function Start-RenderCapWatchdog($Paths) {
     if (!$watch) { throw 'Could not start SteamVR render ceiling recovery watchdog.' }
     try {
         $clock=[Diagnostics.Stopwatch]::StartNew()
-        while (!$watch.HasExited -and ![IO.File]::Exists($ready) -and $clock.ElapsedMilliseconds -lt 3000) { Start-Sleep -Milliseconds 50 }
+        while (!$watch.HasExited -and ![IO.File]::Exists($ready) -and $clock.ElapsedMilliseconds -lt 3000) {
+            Invoke-RenderCapHeartbeat $Heartbeat
+            Start-Sleep -Milliseconds 50
+        }
         if ($watch.HasExited -or ![IO.File]::Exists($ready)) { throw 'SteamVR render ceiling recovery watchdog did not acknowledge startup.' }
     } finally {
         if ([IO.File]::Exists($ready)) { [IO.File]::Delete($ready) }
@@ -182,19 +196,20 @@ function Start-RenderCapWatchdog($Paths) {
     }
 }
 
-function Prepare-VrfusionRenderCapLease {
+function Prepare-VrfusionRenderCapLease([scriptblock]$Heartbeat) {
     # Restore a crashed prior session before SteamVR can load its settings.
-    Recover-RenderCapLease (Get-RenderCapPaths)
+    Recover-RenderCapLease (Get-RenderCapPaths) -Heartbeat $Heartbeat
 }
 
-function Start-VrfusionRenderCapLease([int]$PhoneEyeCap) {
+function Start-VrfusionRenderCapLease([int]$PhoneEyeCap,[scriptblock]$Heartbeat) {
     $paths=Get-RenderCapPaths
     # Restore a crashed prior session before touching any new profile.
-    Recover-RenderCapLease $paths
+    Recover-RenderCapLease $paths -Heartbeat $Heartbeat
     $api=$null; $journalWritten=$false
     try {
         $clock=[Diagnostics.Stopwatch]::StartNew()
         while (!(Test-Cancelled) -and $clock.ElapsedMilliseconds -lt 5000) {
+            Invoke-RenderCapHeartbeat $Heartbeat
             try {
                 $api=Open-RenderCapApi $paths
                 if ($api -and $api.IsVrfusionHmd()) { break }
@@ -202,10 +217,12 @@ function Start-VrfusionRenderCapLease([int]$PhoneEyeCap) {
             if ($api) { $api.Dispose(); $api=$null }
             Start-Sleep -Milliseconds 100
         }
+        Invoke-RenderCapHeartbeat $Heartbeat
         if (Test-Cancelled) { return }
         if (!$api -or !$api.IsVrfusionHmd()) { throw 'Active headset is not verified VRFusion; no global SteamVR render setting changed.' }
-        $mutex=Enter-RenderCapMutex
+        $mutex=Enter-RenderCapMutex $Heartbeat
         try {
+            Invoke-RenderCapHeartbeat $Heartbeat
             if (Read-RenderCapJournal $paths) { throw 'Another render ceiling lease appeared; no setting changed.' }
             $original=$api.GetCap()
             $cap=Get-RenderCapPlan $PhoneEyeCap $original
@@ -216,16 +233,20 @@ function Start-VrfusionRenderCapLease([int]$PhoneEyeCap) {
                 $r=@{Version=1;Config=$paths.Config;OriginalPresent=$saved.Present;Original=$original;Applied=$cap;
                     OwnerPid=$PID;OwnerTicks=(Get-Process -Id $PID).StartTime.ToUniversalTime().Ticks.ToString()}
                 Write-RenderCapJournal $paths $r; $journalWritten=$true
-                Start-RenderCapWatchdog $paths
+                Start-RenderCapWatchdog $paths $Heartbeat
+                Invoke-RenderCapHeartbeat $Heartbeat
                 if (!$api.IsVrfusionHmd() -or $api.GetCap() -ne $original) { throw 'Active HMD or SteamVR cap changed before lease activation.' }
                 $api.SetCap($cap)
                 if ($api.GetCap() -ne $cap) { throw 'SteamVR render ceiling was not applied.' }
             }
         } finally { $mutex.ReleaseMutex(); $mutex.Dispose() }
+        Invoke-RenderCapHeartbeat $Heartbeat
         $clock.Restart(); $size=$api.GetRecommendedSize()
         while (!(Test-Cancelled) -and ($size[0] -gt $cap -or $size[1] -gt $cap) -and $clock.ElapsedMilliseconds -lt 2500) {
+            Invoke-RenderCapHeartbeat $Heartbeat
             Start-Sleep -Milliseconds 100; $size=$api.GetRecommendedSize()
         }
+        Invoke-RenderCapHeartbeat $Heartbeat
         if (Test-Cancelled) {
             if ($journalWritten) { Recover-RenderCapLease $paths -CurrentOwner -Api $api }
             $api.Dispose()

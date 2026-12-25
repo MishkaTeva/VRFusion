@@ -1,5 +1,6 @@
 #pragma once
 #include "gpu_stream_protocol.h"
+#include "eye_shift_regions.h"
 #include <d3d11.h>
 #include <dxgi1_2.h>
 #include <aclapi.h>
@@ -147,7 +148,7 @@ public:
     }
     // Never block on output ring or SteamVR source texture key. Source lacking
     // keyed mutex follows existing producer's non-keyed path.
-    bool Copy(ID3D11DeviceContext* ctx,ID3D11Texture2D* source,uint64_t epoch) {
+    bool Copy(ID3D11DeviceContext* ctx,ID3D11Texture2D* source,uint64_t epoch,int viewportShift=0) {
         const bool black=(epoch&1)!=0;
         if(!state||Load32(&state->status)!=kActive||uint64_t(Load64(&state->epoch))!=epoch||
             (black?source!=nullptr:!Exact(source)))return false;
@@ -165,8 +166,24 @@ public:
                     InterlockedIncrement64(&state->ringDrops);return false;
                 }
             }else if(qhr!=E_NOINTERFACE){mutexes[i]->ReleaseSync(0);Stop();return false;}
-            if(black){const float blackColor[4]={0,0,0,0};ctx->ClearRenderTargetView(rtvs[i].Get(),blackColor);}
-            else ctx->CopyResource(textures[i].Get(),source);
+            // Exact RGBA stereo shift is two clipped GPU copies onto black.
+            // No staging texture or CPU readback is needed for either eye.
+            viewportShift=vrfusion::ClampViewportShift(viewportShift);
+            if(black || viewportShift!=0) {
+                const float blackColor[4]={0,0,0,0};
+                ctx->ClearRenderTargetView(rtvs[i].Get(),blackColor);
+                if(!black) {
+                    static_assert(kWidth%2==0);
+                    for(int eye=0;eye<2;++eye) {
+                        const auto region=vrfusion::ExactEyeShift(eye,kWidth/2,viewportShift);
+                        if(region.width<=0)continue;
+                        const D3D11_BOX box{static_cast<UINT>(region.sourceX),0,0,
+                            static_cast<UINT>(region.sourceX+region.width),kHeight,1};
+                        ctx->CopySubresourceRegion(textures[i].Get(),0,
+                            static_cast<UINT>(region.destinationX),0,0,source,0,&box);
+                    }
+                }
+            } else ctx->CopyResource(textures[i].Get(),source);
             // Flush submissions before handing ownership to the other device.
             ctx->Flush();
             if(sourceKey&&sourceKey->ReleaseSync(0)!=S_OK){mutexes[i]->ReleaseSync(0);Stop();return false;}

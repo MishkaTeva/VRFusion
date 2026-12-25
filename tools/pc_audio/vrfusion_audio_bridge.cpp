@@ -1,0 +1,364 @@
+﻿#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#include <mmdeviceapi.h>
+#include <audioclient.h>
+#include <functiondiscoverykeys_devpkey.h>
+#include <propvarutil.h>
+#include <wrl/client.h>
+#include <algorithm>
+#include <chrono>
+#include <cwctype>
+#include <deque>
+#include <iostream>
+#include <limits>
+#include <memory>
+#include <string>
+#include <vector>
+#include "audio_protocol.h"
+using Microsoft::WRL::ComPtr;
+using namespace vraudio;
+using Clock=std::chrono::steady_clock;
+using Ms=std::chrono::milliseconds;
+
+namespace {
+void require(HRESULT hr,const char* context){
+    if(FAILED(hr))throw std::runtime_error(std::string(context)+" HRESULT="+std::to_string(static_cast<uint32_t>(hr)));
+}
+struct Com {Com(){require(CoInitializeEx(nullptr,COINIT_MULTITHREADED),"COM init");}~Com(){CoUninitialize();}};
+struct Net {Net(){WSADATA w{};if(WSAStartup(MAKEWORD(2,2),&w))throw std::runtime_error("Winsock init failed");}~Net(){WSACleanup();}};
+struct Socket{
+    SOCKET value=INVALID_SOCKET;
+    Socket(){value=socket(AF_INET,SOCK_STREAM,IPPROTO_TCP);if(value==INVALID_SOCKET)throw std::runtime_error("audio socket failed");}
+    ~Socket(){if(value!=INVALID_SOCKET){shutdown(value,SD_BOTH);closesocket(value);}}
+};
+std::string utf8(const std::wstring& s){
+    if(s.empty())return {};
+    int n=WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,s.data(),static_cast<int>(s.size()),nullptr,0,nullptr,nullptr);
+    if(n<=0)throw std::runtime_error("invalid endpoint metadata");
+    std::string r(static_cast<size_t>(n),'\0');
+    if(WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,s.data(),static_cast<int>(s.size()),r.data(),n,nullptr,nullptr)!=n)throw std::runtime_error("endpoint metadata conversion failed");
+    for(auto& c:r)if(c=='\t'||c=='\r'||c=='\n')c=' ';
+    return r;
+}
+ComPtr<IMMDeviceEnumerator> enumerator(){
+    ComPtr<IMMDeviceEnumerator> e;
+    require(CoCreateInstance(__uuidof(MMDeviceEnumerator),nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&e)),"MMDevice enumeration");
+    return e;
+}
+std::wstring device_name(IMMDevice* d){
+    ComPtr<IPropertyStore> p;require(d->OpenPropertyStore(STGM_READ,&p),"endpoint properties");
+    PROPVARIANT v;PropVariantInit(&v);
+    HRESULT hr=p->GetValue(PKEY_Device_FriendlyName,&v);
+    std::wstring name;
+    if(SUCCEEDED(hr)&&v.vt==VT_LPWSTR&&v.pwszVal)name=v.pwszVal;
+    PropVariantClear(&v);require(hr,"endpoint friendly name");return name;
+}
+bool excluded(std::wstring name){
+    std::transform(name.begin(),name.end(),name.begin(),[](wchar_t c){return static_cast<wchar_t>(std::towlower(c));});
+    return name.find(L"voicemeeter")!=std::wstring::npos;
+}
+ComPtr<IMMDevice> get_render(const std::wstring& id){
+    if(id.empty()||id.size()>512)throw std::runtime_error("explicit render endpoint required");
+    auto e=enumerator();ComPtr<IMMDevice> d;require(e->GetDevice(id.c_str(),&d),"selected endpoint unavailable");
+    DWORD state=0;require(d->GetState(&state),"endpoint state");
+    ComPtr<IMMEndpoint> endpoint;require(d.As(&endpoint),"endpoint direction");
+    EDataFlow flow=eAll;require(endpoint->GetDataFlow(&flow),"endpoint flow");
+    if(state!=DEVICE_STATE_ACTIVE||flow!=eRender||excluded(device_name(d.Get())))throw std::runtime_error("selected render endpoint inactive, incompatible, or excluded");
+    return d;
+}
+int list_endpoints(){
+    Com com;auto e=enumerator();ComPtr<IMMDeviceCollection> collection;
+    require(e->EnumAudioEndpoints(eRender,DEVICE_STATE_ACTIVE,&collection),"active render endpoints");
+    UINT count=0;require(collection->GetCount(&count),"endpoint count");
+    for(UINT i=0;i<count&&i<256;++i){
+        ComPtr<IMMDevice> d;require(collection->Item(i,&d),"endpoint entry");
+        const auto name=device_name(d.Get());if(excluded(name))continue;
+        LPWSTR raw=nullptr;require(d->GetId(&raw),"endpoint ID");
+        std::wstring id=raw?raw:L"";CoTaskMemFree(raw);
+        if(id.empty()||id.size()>512||id.find_first_of(L"\t\r\n")!=std::wstring::npos)continue;
+        std::cout<<"VRAUDIO_ENDPOINT\t"<<utf8(id)<<"\t"<<utf8(name)<<std::endl;
+    }
+    return 0;
+}
+WAVEFORMATEX format(){
+    WAVEFORMATEX f{};f.wFormatTag=WAVE_FORMAT_PCM;f.nChannels=2;f.nSamplesPerSec=sample_rate;
+    f.wBitsPerSample=16;f.nBlockAlign=4;f.nAvgBytesPerSec=sample_rate*4;return f;
+}
+class AudioClient{
+protected:
+    ComPtr<IAudioClient> client_;bool started_=false;
+    void init(const std::wstring& id,DWORD flags){
+        auto d=get_render(id);require(d->Activate(__uuidof(IAudioClient),CLSCTX_INPROC_SERVER,nullptr,reinterpret_cast<void**>(client_.GetAddressOf())),"WASAPI endpoint activation");
+        auto f=format();
+        require(client_->Initialize(AUDCLNT_SHAREMODE_SHARED,
+            flags|AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM|AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+            400000,0,&f,nullptr),"WASAPI shared PCM16 48k stereo initialization");
+    }
+    void start(){require(client_->Start(),"WASAPI stream start");started_=true;}
+public:
+    ~AudioClient(){if(started_)client_->Stop();}
+};
+using Bytes=std::vector<uint8_t>;
+class Queue{
+    static constexpr size_t limit=6;
+    std::deque<Bytes> q_;size_t offset_=0;
+public:
+    uint64_t dropped=0;
+    void push(Bytes b){
+        if(b.empty()||b.size()>max_payload||b.size()%4)throw std::runtime_error("invalid bounded stereo queue sample");
+        if(q_.size()>=limit){q_.pop_front();offset_=0;++dropped;}
+        q_.push_back(std::move(b));
+    }
+    bool empty()const{return q_.empty();}
+    void clear(){q_.clear();offset_=0;}
+    Bytes pop(){if(q_.empty())return {};auto b=std::move(q_.front());q_.pop_front();if(offset_){b.erase(b.begin(),b.begin()+static_cast<std::ptrdiff_t>(offset_));offset_=0;}return b;}
+    size_t read(uint8_t* out,size_t n){
+        size_t used=0;
+        while(used<n&&!q_.empty()){
+            auto& b=q_.front();size_t k=std::min(n-used,b.size()-offset_);
+            std::memcpy(out+used,b.data()+offset_,k);used+=k;offset_+=k;
+            if(offset_==b.size()){q_.pop_front();offset_=0;}
+        }
+        return used;
+    }
+};
+class Capture:public AudioClient{
+    ComPtr<IAudioCaptureClient> capture_;
+public:
+    explicit Capture(const std::wstring& id){
+        init(id,AUDCLNT_STREAMFLAGS_LOOPBACK);
+        require(client_->GetService(IID_PPV_ARGS(&capture_)),"WASAPI loopback service");start();
+    }
+    void pump(Queue& q){
+        for(unsigned i=0;i<8;++i){
+            UINT32 frames=0;require(capture_->GetNextPacketSize(&frames),"WASAPI capture packet");if(!frames)break;
+            BYTE* data=nullptr;DWORD flags=0;require(capture_->GetBuffer(&data,&frames,&flags,nullptr,nullptr),"WASAPI capture buffer");
+            try{
+                if(frames>sample_rate)throw std::runtime_error("unexpectedly large WASAPI packet");
+                for(UINT32 at=0;at<frames;){
+                    const UINT32 take=std::min<UINT32>(frames-at,max_frames);
+                    Bytes out(size_t(take)*4,0);
+                    if(!(flags&AUDCLNT_BUFFERFLAGS_SILENT)){
+                        if(!data)throw std::runtime_error("null WASAPI capture buffer");
+                        std::memcpy(out.data(),data+size_t(at)*4,out.size());
+                    }
+                    q.push(std::move(out));at+=take;
+                }
+            }catch(...){capture_->ReleaseBuffer(frames);throw;}
+            require(capture_->ReleaseBuffer(frames),"WASAPI capture release");
+        }
+    }
+};
+class Render:public AudioClient{
+    ComPtr<IAudioRenderClient> render_;UINT32 capacity_=0;
+public:
+    explicit Render(const std::wstring& id){
+        init(id,0);require(client_->GetService(IID_PPV_ARGS(&render_)),"WASAPI render service");
+        require(client_->GetBufferSize(&capacity_),"WASAPI render buffer size");
+        if(!capacity_||capacity_>sample_rate)throw std::runtime_error("unexpected WASAPI render capacity");start();
+    }
+    void pump(Queue& q){
+        UINT32 padded=0;require(client_->GetCurrentPadding(&padded),"WASAPI render padding");
+        if(padded>capacity_)throw std::runtime_error("invalid WASAPI render padding");
+        // Keep only ~20 ms scheduled, rather than filling a potentially large endpoint buffer.
+        const UINT32 target=std::min<UINT32>(capacity_,960);
+        if(padded>=target)return;
+        UINT32 frames=target-padded;BYTE* out=nullptr;
+        require(render_->GetBuffer(frames,&out),"WASAPI render buffer");
+        const size_t n=size_t(frames)*4;
+        size_t got=q.read(out,n);
+        if(got<n)std::memset(out+got,0,n-got);
+        require(render_->ReleaseBuffer(frames,got?0:AUDCLNT_BUFFERFLAGS_SILENT),"WASAPI render release");
+    }
+};
+struct Args{
+    std::wstring host, playback, mic_render, stop, heartbeat;unsigned port=6005,seconds=0,parent=0;
+    uint64_t parent_time=0;bool mic=false,synthetic=false,synth_playback=false;
+};
+uint64_t number(const std::wstring& s,uint64_t max){
+    if(s.empty())throw std::runtime_error("invalid numeric argument");uint64_t v=0;
+    for(wchar_t c:s){if(c<L'0'||c>L'9'||v>(max-static_cast<unsigned>(c-L'0'))/10)throw std::runtime_error("invalid numeric argument");v=v*10+static_cast<unsigned>(c-L'0');}
+    if(v>max)throw std::runtime_error("numeric argument out of range");return v;
+}
+Args parse(int argc,wchar_t** argv){
+    Args a;
+    for(int i=1;i<argc;++i){
+        std::wstring k=argv[i];
+        if(k==L"--mic"){a.mic=true;continue;}
+        if(k==L"--synthetic-test"){a.synthetic=true;continue;}
+        if(k==L"--synthetic-playback"){a.synth_playback=true;continue;}
+        if(i+1==argc)throw std::runtime_error("missing audio argument");std::wstring v=argv[++i];
+        if(k==L"--host")a.host=v;else if(k==L"--port")a.port=static_cast<unsigned>(number(v,65535));
+        else if(k==L"--playback-endpoint")a.playback=v;else if(k==L"--mic-render-endpoint")a.mic_render=v;
+        else if(k==L"--stop-file")a.stop=v;else if(k==L"--heartbeat-event")a.heartbeat=v;else if(k==L"--parent-pid")a.parent=static_cast<unsigned>(number(v,UINT32_MAX));
+        else if(k==L"--parent-filetime")a.parent_time=number(v,UINT64_MAX);else if(k==L"--seconds")a.seconds=static_cast<unsigned>(number(v,10));
+        else throw std::runtime_error("unknown audio argument");
+    }
+    if(a.host.empty()||!a.port||a.stop.empty()||(!a.mic&&!a.synth_playback&&a.playback.empty())||(!a.mic&& !a.mic_render.empty())||
+        (!a.mic_render.empty()&&_wcsicmp(a.mic_render.c_str(),a.playback.c_str())==0))throw std::runtime_error("invalid audio directions/endpoints");
+    if(a.synthetic){
+        if(a.host!=L"127.0.0.1"||!a.seconds||!a.playback.empty()||!a.mic_render.empty())throw std::runtime_error("synthetic mode is bounded loopback-only, never opens audio endpoints");
+    }else if(a.synth_playback||a.seconds||a.port!=6005||!a.parent||!a.parent_time||a.heartbeat.empty())throw std::runtime_error("production audio requires parent ownership and port6005");
+    if(!a.heartbeat.empty()){
+        const std::wstring prefix=L"Local\\VRFusion-Audio-";
+        if(a.heartbeat.size()!=prefix.size()+32||a.heartbeat.compare(0,prefix.size(),prefix)!=0)throw std::runtime_error("invalid audio heartbeat event");
+        for(size_t i=prefix.size();i<a.heartbeat.size();++i){wchar_t c=a.heartbeat[i];if(!((c>=L'0'&&c<=L'9')||(c>=L'a'&&c<=L'f')))throw std::runtime_error("invalid audio heartbeat event");}
+    }
+    return a;
+}
+class Lifetime{
+    HANDLE parent_=nullptr,heartbeat_=nullptr;const Args& a_;Clock::time_point start_=Clock::now();mutable Clock::time_point last_beat_=start_;
+public:
+    explicit Lifetime(const Args& a):a_(a){
+        if(a.parent){
+            parent_=OpenProcess(SYNCHRONIZE|PROCESS_QUERY_LIMITED_INFORMATION,FALSE,a.parent);
+            FILETIME c{},e{},k{},u{};ULARGE_INTEGER value{};
+            if(!parent_||!GetProcessTimes(parent_,&c,&e,&k,&u)){if(parent_)CloseHandle(parent_);parent_=nullptr;throw std::runtime_error("audio parent unavailable");}
+            value.LowPart=c.dwLowDateTime;value.HighPart=c.dwHighDateTime;
+            if(value.QuadPart!=a.parent_time){CloseHandle(parent_);parent_=nullptr;throw std::runtime_error("audio parent identity changed");}
+        }
+        if(!a.heartbeat.empty()){
+            heartbeat_=OpenEventW(SYNCHRONIZE,FALSE,a.heartbeat.c_str());
+            if(!heartbeat_){if(parent_)CloseHandle(parent_);parent_=nullptr;throw std::runtime_error("audio owner heartbeat unavailable");}
+        }
+    }
+    ~Lifetime(){if(heartbeat_)CloseHandle(heartbeat_);if(parent_)CloseHandle(parent_);}
+    bool stopped()const{
+        if(heartbeat_){
+            DWORD result=WaitForSingleObject(heartbeat_,0);
+            if(result==WAIT_OBJECT_0)last_beat_=Clock::now();
+            else if(result!=WAIT_TIMEOUT)return true;
+            if(Clock::now()-last_beat_>=Ms(6000))return true;
+        }
+        return GetFileAttributesW(a_.stop.c_str())!=INVALID_FILE_ATTRIBUTES ||
+            (parent_&&WaitForSingleObject(parent_,0)!=WAIT_TIMEOUT) ||
+            (a_.seconds&&Clock::now()-start_>=std::chrono::seconds(a_.seconds));
+    }
+};
+void nonblocking(Socket& s){u_long one=1;if(ioctlsocket(s.value,FIONBIO,&one))throw std::runtime_error("audio nonblocking failed");int yes=1;setsockopt(s.value,IPPROTO_TCP,TCP_NODELAY,reinterpret_cast<char*>(&yes),sizeof(yes));}
+bool ready(Socket& s,bool write,int wait_ms=20){
+    fd_set fd;FD_ZERO(&fd);FD_SET(s.value,&fd);timeval tv{wait_ms/1000,(wait_ms%1000)*1000};
+    int r=select(0,write?nullptr:&fd,write?&fd:nullptr,nullptr,&tv);
+    if(r==SOCKET_ERROR)throw std::runtime_error("audio select failed");return r>0;
+}
+void connect_phone(Socket& s,const Args& a,const Lifetime& life){
+    sockaddr_in peer{};peer.sin_family=AF_INET;peer.sin_port=htons(static_cast<uint16_t>(a.port));
+    if(InetPtonW(AF_INET,a.host.c_str(),&peer.sin_addr)!=1)throw std::runtime_error("numeric selected phone IPv4 required");
+    nonblocking(s);
+    if(connect(s.value,reinterpret_cast<sockaddr*>(&peer),sizeof(peer))==SOCKET_ERROR){
+        int e=WSAGetLastError();if(e!=WSAEWOULDBLOCK&&e!=WSAEINPROGRESS)throw std::runtime_error("audio TCP connect failed");
+        auto deadline=Clock::now()+Ms(2000);
+        while(Clock::now()<deadline&&!life.stopped()){
+            if(!ready(s,true))continue;
+            int error=0,len=sizeof(error);if(getsockopt(s.value,SOL_SOCKET,SO_ERROR,reinterpret_cast<char*>(&error),&len)||error)throw std::runtime_error("audio TCP connection rejected");
+            return;
+        }
+        if(!life.stopped())throw std::runtime_error("audio TCP connect timeout");
+    }
+}
+void handshake(Socket& s,const std::string& token,const Lifetime& life){
+    std::string request="VRA1 "+token+"\n";size_t at=0;auto end=Clock::now()+Ms(2000);
+    while(at<request.size()&&Clock::now()<end&&!life.stopped()){
+        if(!ready(s,true))continue;
+        int n=send(s.value,request.data()+at,static_cast<int>(request.size()-at),0);
+        if(n>0)at+=static_cast<size_t>(n);else if(n==0||WSAGetLastError()!=WSAEWOULDBLOCK)throw std::runtime_error("audio handshake send failed");
+    }
+    std::fill(request.begin(),request.end(),'\0');
+    if(life.stopped())return;
+    if(at!=request.size())throw std::runtime_error("audio handshake send timeout");
+    std::string reply;
+    while(reply.size()<16&&Clock::now()<end&&!life.stopped()){
+        if(!ready(s,false))continue;char c=0;int n=recv(s.value,&c,1,0);
+        if(n==1){reply.push_back(c);if(c=='\n')break;}
+        else if(n==0||WSAGetLastError()!=WSAEWOULDBLOCK)throw std::runtime_error("phone audio handshake closed");
+    }
+    if(!life.stopped()&&reply!="VRA1 OK\n")throw std::runtime_error("phone rejected audio tracking lease or audio protocol");
+}
+Bytes stereo(const Header& h,const uint8_t* p){
+    Bytes b(size_t(h.frames)*4);
+    if(h.channels==2)std::memcpy(b.data(),p,b.size());
+    else for(size_t i=0;i<h.frames;++i){b[4*i]=p[2*i];b[4*i+1]=p[2*i+1];b[4*i+2]=p[2*i];b[4*i+3]=p[2*i+1];}
+    return b;
+}
+int bridge(const Args& a,std::string token){
+    Lifetime life(a);Net net;Socket s;connect_phone(s,a,life);if(life.stopped())return 0;
+    handshake(s,token,life);std::fill(token.begin(),token.end(),'\0');if(life.stopped())return 0;
+    // No endpoint is activated until the selected phone accepted this lease.
+    std::unique_ptr<Com> com;std::unique_ptr<Capture> capture;std::unique_ptr<Render> render;
+    if(!a.synthetic&&(!a.playback.empty()||!a.mic_render.empty()))com=std::make_unique<Com>();
+    if(!a.playback.empty())capture=std::make_unique<Capture>(a.playback);
+    if(!a.mic_render.empty())render=std::make_unique<Render>(a.mic_render);
+    const uint32_t desired=(!a.playback.empty()||a.synth_playback?1u:0u)|(a.mic?2u:0u);
+    std::cout<<"VRAUDIO_CONNECTED desired_playback="<<(desired&1u?1:0)<<" desired_mic="<<(desired&2u?1:0)<<" mic_route="<<(render?"explicit-render":"none")<<std::endl;
+    Queue tx,rx;Decoder decoder;Sequence txseq,rxseq;Bytes sending;size_t sent=0;uint16_t sending_frames=0;
+    uint64_t tx_frames=0,rx_frames=0;uint32_t actual=0;unsigned mic_channels=0;
+    auto now=Clock::now(),last_status=now,last_control=now-Ms(1000),last_report=now,sending_since=now,next_synth=now;
+    while(!life.stopped()){
+        now=Clock::now();
+        if(now-last_status>Ms(2500))throw std::runtime_error("phone audio status timeout");
+        if(now-last_report>=Ms(1000)){
+            std::cout<<"VRAUDIO_STATUS playback_actual="<<(actual&1u?1:0)<<" mic_actual="<<(actual&2u?1:0)
+                <<" mic_channels="<<mic_channels<<" tx_frames="<<tx_frames<<" rx_frames="<<rx_frames
+                <<" dropped="<<tx.dropped+rx.dropped<<" mic_route="<<(render?"explicit-render":"none")<<std::endl;
+            last_report=now;
+        }
+        if(capture)capture->pump(tx);
+        if(a.synth_playback&&now>=next_synth){
+            Bytes b(max_payload);for(size_t i=0;i<b.size();++i)b[i]=static_cast<uint8_t>((i+tx_frames)%251);
+            tx.push(std::move(b));next_synth=now+Ms(10);
+        }
+        for(unsigned i=0;i<8;++i){
+            std::array<uint8_t,8192> input{};int n=recv(s.value,reinterpret_cast<char*>(input.data()),static_cast<int>(input.size()),0);
+            if(n==0)throw std::runtime_error("phone audio disconnected");
+            if(n<0){if(WSAGetLastError()==WSAEWOULDBLOCK)break;throw std::runtime_error("audio receive failed");}
+            decoder.feed(input.data(),static_cast<size_t>(n),[&](Header h,const uint8_t* p,size_t){
+                if(h.kind==Kind::Status){
+                    if(h.seq&~desired)throw std::runtime_error("phone reported unrequested audio direction");
+                    actual=h.seq;mic_channels=h.channels;last_status=Clock::now();
+                    if(!(actual&2u)){rx.clear();}
+                }else if(h.kind==Kind::Mic){
+                    if(!(desired&2u))throw std::runtime_error("unrequested phone microphone frame");
+                    rxseq.accept(h.seq);rx_frames+=h.frames;
+                    if(render&&(actual&2u))rx.push(stereo(h,p));
+                }else throw std::runtime_error("invalid phone audio frame direction");
+            });
+        }
+        if(render)render->pump(rx);
+        if(sending.empty()){
+            if(now-last_control>=Ms(800)){sending=packet({Kind::Desired,0,0,desired});sending_frames=0;last_control=now;}
+            else if(!tx.empty()){
+                Bytes b=tx.pop();sending_frames=static_cast<uint16_t>(b.size()/4);
+                sending=packet({Kind::Playback,2,sending_frames,txseq.take()},b.data());
+            }
+            if(!sending.empty()){sent=0;sending_since=now;}
+        }
+        if(!sending.empty()){
+            if(now-sending_since>Ms(500))throw std::runtime_error("audio network backpressure timeout");
+            int n=send(s.value,reinterpret_cast<const char*>(sending.data()+sent),static_cast<int>(sending.size()-sent),0);
+            if(n>0){sent+=static_cast<size_t>(n);if(sent==sending.size()){tx_frames+=sending_frames;sending.clear();}}
+            else if(n==0||WSAGetLastError()!=WSAEWOULDBLOCK)throw std::runtime_error("audio send failed");
+        }
+        Sleep(2);
+    }
+    std::cout<<"VRAUDIO_STOPPED tx_frames="<<tx_frames<<" rx_frames="<<rx_frames<<std::endl;
+    return 0;
+}
+}
+int wmain(int argc,wchar_t** argv){
+    try{
+        if(argc==2&&std::wstring(argv[1])==L"--list-endpoints")return list_endpoints();
+        auto a=parse(argc,argv);std::string token;
+        // Never put tracking token in process arguments, logs or files.
+        for(size_t i=0;i<34;++i){
+            int c=std::cin.get();if(c==EOF)throw std::runtime_error("audio lease token missing");
+            if(c=='\n')break;
+            token.push_back(static_cast<char>(c));
+        }
+        if(!token.empty()&&token.back()=='\r')token.pop_back();
+        if(!valid_token(token))throw std::runtime_error("invalid audio lease token");
+        return bridge(a,std::move(token));
+    }catch(const std::exception& e){std::cerr<<"VRAUDIO_FAILED: "<<e.what()<<std::endl;return 1;}
+}

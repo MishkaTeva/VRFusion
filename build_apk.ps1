@@ -35,9 +35,33 @@ function Require-File([string]$Path) {
 }
 
 function Invoke-Native([string]$Tool, [string[]]$Arguments) {
-    & $Tool @Arguments
-    if ($LASTEXITCODE -ne 0) {
-        throw "$(Split-Path -Leaf $Tool) failed (exit code $LASTEXITCODE)."
+    # Resolve an actual native application. On Unix, invoking an arbitrary
+    # non-executable path with the call operator can open it in a desktop
+    # application (xdg-open), leaving LASTEXITCODE unset.
+    $application = Get-Command -Name $Tool -CommandType Application -ErrorAction SilentlyContinue
+    if (!$application) { throw "Required native tool is not executable: $Tool" }
+    if (!$onWindows) {
+        # PowerShell on POSIX uses .NET with ArgumentList; start directly
+        # through the OS, without opening documents or invoking a shell.
+        $startInfo=[Diagnostics.ProcessStartInfo]::new()
+        $startInfo.FileName=$application.Source
+        $startInfo.UseShellExecute=$false
+        foreach ($argument in $Arguments) { [void]$startInfo.ArgumentList.Add($argument) }
+        $process=$null
+        try {
+            $process=[Diagnostics.Process]::Start($startInfo)
+            if (!$process) { throw 'No process returned.' }
+            $process.WaitForExit()
+            $exitStatus=$process.ExitCode
+        } catch { throw "Required native tool is not executable or could not start: $Tool ($($_.Exception.Message))" }
+        finally { if ($process) { $process.Dispose() } }
+    } else {
+        & $application @Arguments
+        $exitStatus=Get-Variable -Name LASTEXITCODE -ValueOnly -ErrorAction SilentlyContinue
+        if ($null -eq $exitStatus) { throw "$(Split-Path -Leaf $Tool) returned no native exit status." }
+    }
+    if ($exitStatus -ne 0) {
+        throw "$(Split-Path -Leaf $Tool) failed (exit code $exitStatus)."
     }
 }
 

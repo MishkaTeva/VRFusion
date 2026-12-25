@@ -48,4 +48,135 @@ final class StereoGeometry {
     static float eyeCenterX(int panelWidth, int fittedWidth, float scale, boolean left) {
         return panelWidth * 0.5f + (left ? -1 : 1) * fittedWidth * 0.25f * scale;
     }
+
+    // Keep preference, remote command and preview limits identical.
+    // NaN and infinity are rejected instead of poisoning View transforms.
+    static float clampPictureScale(float value) {
+        return Float.isNaN(value) || Float.isInfinite(value) ? 1f
+                : Math.max(0.5f, Math.min(1.5f, value));
+    }
+
+    static float clampHudScale(float value) {
+        return Float.isNaN(value) || Float.isInfinite(value) ? 1f
+                : Math.max(0.5f, Math.min(1.6f, value));
+    }
+
+    static int clampVerticalOffset(int value) { return Math.max(-400, Math.min(400, value)); }
+    static int clampDivider(int value) { return Math.max(0, Math.min(200, value)); }
+    static int clampEyeShift(int value) { return Math.max(-100, Math.min(100, value)); }
+
+    /** Continuous rectangle in viewport pixels (not density-independent UI units). */
+    static final class Rect {
+        final float left, top, right, bottom;
+
+        Rect(float left, float top, float right, float bottom) {
+            this.left = left;
+            this.top = top;
+            this.right = Math.max(left, right);
+            this.bottom = Math.max(top, bottom);
+        }
+
+        float width() { return right - left; }
+        float height() { return bottom - top; }
+
+        Rect intersect(Rect bounds) {
+            float l = clamp(left, bounds.left, bounds.right);
+            float r = clamp(right, bounds.left, bounds.right);
+            float t = clamp(top, bounds.top, bounds.bottom);
+            float b = clamp(bottom, bounds.top, bounds.bottom);
+            return new Rect(l, t, r, b);
+        }
+
+        private static float clamp(float value, float lo, float hi) {
+            return Math.max(lo, Math.min(hi, value));
+        }
+    }
+
+    static final class Placement {
+        final Size fitted;
+        /** Unclipped video bounds: may exceed the viewport when deliberately zoomed. */
+        final Rect frame;
+        final Rect visibleFrame;
+        /** Independent black physical-pixel strip, anchored to the viewport center. */
+        final Rect divider;
+        /** Visible image content in each half, excluding source padding/divider/crop. */
+        final Rect leftEye, rightEye;
+        /** Optical content centers, including the driver's source-pixel shift. */
+        final float leftCenterX, rightCenterX, centerY;
+        final int dividerWidth;
+        final float pictureScale;
+
+        Placement(Size fitted, Rect frame, Rect visibleFrame, Rect divider,
+                  Rect leftEye, Rect rightEye, float leftCenterX, float rightCenterX,
+                  float centerY, int dividerWidth, float pictureScale) {
+            this.fitted = fitted;
+            this.frame = frame;
+            this.visibleFrame = visibleFrame;
+            this.divider = divider;
+            this.leftEye = leftEye;
+            this.rightEye = rightEye;
+            this.leftCenterX = leftCenterX;
+            this.rightCenterX = rightCenterX;
+            this.centerY = centerY;
+            this.dividerWidth = dividerWidth;
+            this.pictureScale = pictureScale;
+        }
+    }
+
+    /**
+     * Single authority for the live surface, reticles and settings schematic.
+     * The uniform zoom is relative to aspect-fit; positive vertical offset moves down
+     * in viewport pixels. A positive source-pixel shift moves the left content left
+     * and right content right, cropping/padding each source eye separately as the
+     * driver does. It does NOT represent biometric IPD in millimeters.
+     * The divider masks the exact requested viewport-pixel width independent of zoom.
+     * Preview should use the actual viewport dimensions here, then scale this whole
+     * placement to its own canvas, rather than reinterpreting offsets as canvas pixels.
+     */
+    static Placement layout(int panelWidth, int panelHeight, int sourceWidth, int sourceHeight,
+                            float pictureScale, int offsetY, int dividerPx, int sourceEyeShiftPx) {
+        final float scale = clampPictureScale(pictureScale);
+        if (panelWidth <= 0 || panelHeight <= 0) {
+            Rect empty = new Rect(0, 0, 0, 0);
+            return new Placement(new Size(0, 0), empty, empty, empty, empty, empty,
+                    0, 0, 0, 0, scale);
+        }
+        if (sourceWidth <= 0 || sourceHeight <= 0) {
+            sourceWidth = STREAM_WIDTH;
+            sourceHeight = STREAM_HEIGHT;
+        }
+        Size fitted = fit(panelWidth, panelHeight, sourceWidth, sourceHeight);
+        // Match FrameLayout CENTER gravity and the view center pivot, including odd dimensions.
+        float cx = (panelWidth - fitted.width) / 2 + fitted.width * 0.5f;
+        float cy = (panelHeight - fitted.height) / 2 + fitted.height * 0.5f + clampVerticalOffset(offsetY);
+        float halfWidth = fitted.width * scale * 0.5f;
+        float halfHeight = fitted.height * scale * 0.5f;
+        Rect panel = new Rect(0, 0, panelWidth, panelHeight);
+        Rect frame = new Rect(cx - halfWidth, cy - halfHeight, cx + halfWidth, cy + halfHeight);
+        Rect visibleFrame = frame.intersect(panel);
+
+        int dw = Math.min(panelWidth, clampDivider(dividerPx));
+        // Match gravity=CENTER_HORIZONTAL integer layout for odd pixel widths.
+        int dl = (panelWidth - dw) / 2;
+        Rect divider = new Rect(dl, 0, dl + dw, panelHeight);
+        Rect leftPanel = new Rect(0, 0, dl, panelHeight);
+        Rect rightPanel = new Rect(dl + dw, 0, panelWidth, panelHeight);
+        // With no divider, the eye seam stays exactly at the frame center, even on odd widths.
+        if (dw == 0) {
+            leftPanel = new Rect(0, 0, cx, panelHeight);
+            rightPanel = new Rect(cx, 0, panelWidth, panelHeight);
+        }
+
+        float shift = sourceOffsetToPanel(clampEyeShift(sourceEyeShiftPx), sourceWidth, fitted.width, scale);
+        Rect leftSource = new Rect(frame.left, frame.top, cx, frame.bottom);
+        Rect rightSource = new Rect(cx, frame.top, frame.right, frame.bottom);
+        Rect leftContent = new Rect(leftSource.left - shift, frame.top, leftSource.right - shift, frame.bottom)
+                .intersect(leftSource).intersect(leftPanel);
+        Rect rightContent = new Rect(rightSource.left + shift, frame.top, rightSource.right + shift, frame.bottom)
+                .intersect(rightSource).intersect(rightPanel);
+        float leftCenter = cx - halfWidth * 0.5f - shift;
+        float rightCenter = cx + halfWidth * 0.5f + shift;
+        return new Placement(fitted, frame, visibleFrame, divider, leftContent, rightContent,
+                leftCenter, rightCenter, cy, dw, scale);
+    }
 }

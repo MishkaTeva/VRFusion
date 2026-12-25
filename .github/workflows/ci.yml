@@ -51,6 +51,9 @@ jobs:
     - name: Test Windows render ceiling lease and watchdog with isolated fixtures
       run: python -B tests/test_render_cap.py
 
+    - name: Test Android tracking ownership over isolated loopback
+      run: python -B tests/test_phone_tracking_lease.py
+
     - name: Test cross-component square stereo contract
       run: python -B tests/test_stereo_contract.py
 
@@ -81,6 +84,18 @@ jobs:
         cl /nologo /W4 /WX /EHsc /std:c++17 /Fo"%RUNNER_TEMP%\hdr10plus-metadata.obj" /Fe"%RUNNER_TEMP%\hdr10plus-metadata.exe" tools\native_nvenc\test_hdr10plus_metadata.cpp || exit /b 1
         "%RUNNER_TEMP%\hdr10plus-metadata.exe"
 
+    - name: Test Windows audio transport and dedicated headset endpoint policy without live audio
+      timeout-minutes: 5
+      shell: cmd
+      run: |
+        for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do call "%%i\VC\Auxiliary\Build\vcvars64.bat"
+        powershell.exe -NoProfile -File tools\pc_audio\build.ps1 -OutputDir "%RUNNER_TEMP%\vrfusion-pc-audio" || exit /b 1
+        python -B tools\pc_audio\test_synthetic_tcp.py --exe "%RUNNER_TEMP%\vrfusion-pc-audio\vrfusion_audio_bridge.exe" || exit /b 1
+        cl /nologo /W4 /WX /EHsc /std:c++17 /Fo"%RUNNER_TEMP%\audio-endpoint-policy.obj" /Fe"%RUNNER_TEMP%\audio-endpoint-policy.exe" tests\test_audio_endpoint_policy.cpp || exit /b 1
+        "%RUNNER_TEMP%\audio-endpoint-policy.exe" || exit /b 1
+        cl /nologo /W4 /WX /EHsc /std:c++17 /Fo"%RUNNER_TEMP%\virtual-audio-protocol.obj" /Fe"%RUNNER_TEMP%\virtual-audio-protocol.exe" tests\test_virtual_audio_kernel_protocol.cpp || exit /b 1
+        "%RUNNER_TEMP%\virtual-audio-protocol.exe"
+
     - name: Test Rust Control Center
       run: cargo test --locked --manifest-path vrfusion_ui/Cargo.toml
 
@@ -110,6 +125,7 @@ jobs:
         command -v pwsh
         python -B tests/test_session_launcher.py
         python -B tests/test_hdr_launcher.py
+        python -B tests/test_phone_tracking_lease.py
 
     - name: Test driver math and haptic adapter without hardware
       run: |
@@ -146,7 +162,7 @@ jobs:
 
     - name: Test Rust telemetry and radar without SteamVR
       run: |
-        for module in vrfusion_ui/src/telemetry.rs vrfusion_overlay/src/radar.rs; do
+        for module in vrfusion_ui/src/telemetry.rs vrfusion_overlay/src/radar.rs vrfusion_ui/src/lan_discovery.rs; do
           printf '#[path = "%s/%s"]\nmod tested;\n' "$PWD" "$module" > "$RUNNER_TEMP/fixture.rs"
           rustc --edition=2021 --test "$RUNNER_TEMP/fixture.rs" -o "$RUNNER_TEMP/vrfusion-rust-fixture"
           "$RUNNER_TEMP/vrfusion-rust-fixture"
@@ -176,10 +192,16 @@ jobs:
           app_src/com/vrfusion/tracker/Hdr10PlusSeiProbe.java \
           app_src/com/vrfusion/tracker/Hdr10PlusFrameTracker.java \
           app_src/com/vrfusion/tracker/HevcAccessUnit.java \
+          app_src/com/vrfusion/tracker/PcTrackingLease.java \
+          app_src/com/vrfusion/tracker/DiscoveryProtocol.java \
+          app_src/com/vrfusion/tracker/AudioWire.java \
           app_src/com/vrfusion/tracker/VideoSession.java tests/android/*.java
         java -cp "$classes" com.vrfusion.tracker.AnnexBReaderTest
         java -cp "$classes" com.vrfusion.tracker.KvriPacketTest
         java -cp "$classes" com.vrfusion.tracker.VideoSessionTest
+        java -cp "$classes" com.vrfusion.tracker.PcTrackingLeaseTest
+        java -cp "$classes" com.vrfusion.tracker.DiscoveryProtocolTest
+        java -cp "$classes" com.vrfusion.tracker.AudioWireTest
         java -cp "$classes" com.vrfusion.tracker.RollInversionTest
         java -cp "$classes" com.vrfusion.tracker.DecodedOutputDrainTest
         java -cp "$classes" com.vrfusion.tracker.StereoGeometryTest

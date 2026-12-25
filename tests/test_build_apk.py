@@ -85,8 +85,42 @@ class BuildApkTests(unittest.TestCase):
         self.assert_failed(self.run_script("-Deploy", "-SkipInstall"), "not both")
         self.assert_failed(self.run_script("-DeviceSerial", "unused"), "requires -Deploy")
 
+    def test_native_runner_reports_actual_exit_status(self):
+        # Exercise the production native invocation helper with a real
+        # executable on either platform, without packaging/installation.
+        script = self.root / "native-runner.ps1"
+        script.write_text(r"""
+param([string]$BuildScript,[string]$Shell)
+$ErrorActionPreference='Stop'
+$onWindows=$env:OS -eq 'Windows_NT'
+$ast=[System.Management.Automation.Language.Parser]::ParseFile($BuildScript,[ref]$null,[ref]$null)
+$node=$ast.Find({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Invoke-Native'},$false)
+. ([scriptblock]::Create($node.Extent.Text))
+Invoke-Native $Shell @('-NoProfile','-NonInteractive','-Command','exit 17')
+""", encoding="ascii")
+        result = subprocess.run(
+            [PWSH, "-NoProfile", "-NonInteractive", "-File", str(script),
+             str(REPO / "build_apk.ps1"), PWSH],
+            cwd=self.root, text=True, errors="replace", timeout=15,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        )
+        self.assert_failed(result, "exit code 17")
+
+    @unittest.skipIf(os.name == "nt", "POSIX executable permission")
+    def test_non_executable_native_tool_is_not_opened_as_document(self):
+        result = self.run_script("-OutputPath", str(self.output))
+        self.assert_failed(result, "not executable")
+        self.assertNotIn("xdg-open", result.stdout)
+        self.assertFalse(self.output.exists())
+
     @unittest.skipIf(os.name == "nt", "uses a POSIX stub executable")
     def test_native_failure_does_not_publish_success_or_create_an_apk(self):
+        # aapt2 executes before javac. Supply an executable success stub
+        # rather than making PowerShell hand an empty non-executable file
+        # to xdg-open. We intend to exercise javac's native exit status.
+        aapt2 = self.sdk / "build-tools" / "34.0.0" / "aapt2"
+        aapt2.write_text("#!/bin/sh\nexit 0\n", encoding="ascii")
+        aapt2.chmod(0o700)
         compiler = self.java / "bin" / "javac"
         compiler.write_text("#!/bin/sh\nexit 17\n", encoding="ascii")
         compiler.chmod(0o700)

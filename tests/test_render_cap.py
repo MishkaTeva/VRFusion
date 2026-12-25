@@ -53,6 +53,120 @@ if($null -ne (Get-AdbDisplayCap @('Physical size: 1080x2340','Override size: gar
 if($null -ne (Get-AdbDisplayCap @('Physical size: 1080x2340','Physical size: 720x1600'))){throw 'duplicate physical accepted'}
 """)
 
+    def test_linked_phone_optical_scale_only_lowers_next_session_ceiling(self):
+        self.run_ps(r"""
+$launcher=Join-Path $env:VRF_TEST_ROOT 'Start_VR_Session.ps1'
+$ast=[System.Management.Automation.Language.Parser]::ParseFile($launcher,[ref]$null,[ref]$null)
+foreach($n in $ast.FindAll({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in @('Get-ReportedRenderScalePercent','Get-ScaledEyeCap')},$true)) {
+    . ([ScriptBlock]::Create($n.Extent.Text))
+}
+. (Join-Path $env:VRF_TEST_ROOT 'SteamVR_Render_Cap.ps1')
+foreach($case in @(
+    @{line='STAT:SCALE=0.7;RENDER_SCALE_PERCENT=70';cap=756},
+    @{line='STAT:RENDER_SCALE_PERCENT=50';cap=540},
+    @{line='STAT:RENDER_SCALE_PERCENT=99';cap=1068},
+    @{line='STAT:RENDER_SCALE_PERCENT=100';cap=1080},
+    @{line='STAT:SCALE=0.7';cap=1080},
+    @{line='STAT:RENDER_SCALE_PERCENT=150';cap=1080},
+    @{line='STAT:RENDER_SCALE_PERCENT=49';cap=1080},
+    @{line='STAT:RENDER_SCALE_PERCENT=50;RENDER_SCALE_PERCENT=70';cap=1080},
+    @{line='STAT:RENDER_SCALE_PERCENT=50.0';cap=1080},
+    @{line='STAT:RENDER_SCALE_PERCENT=+50';cap=1080},
+    @{line='STAT:render_scale_percent=50';cap=1080},
+    @{line='NOTSTAT:RENDER_SCALE_PERCENT=50';cap=1080}
+)){
+    $cap=Get-ScaledEyeCap 1080 (Get-ReportedRenderScalePercent $case.line)
+    if($cap -ne $case.cap){throw "Unexpected linked cap $cap for $($case.line)"}
+}
+if((Get-ScaledEyeCap 720 70) -ne 504){throw 'scale did not preserve smaller phone physical cap'}
+if((Get-ScaledEyeCap 722 77) -ne 554){throw 'scale did not round down to even pixel size'}
+if((Get-RenderCapPlan (Get-ScaledEyeCap 1080 70) 600) -ne 600){throw 'linked scale raised lower user cap'}
+if((Get-ScaledEyeCap 1080 '70') -ne 1080){throw 'unvalidated scale type accepted'}
+""")
+
+    def test_selected_optical_controls_are_strict_and_acknowledged(self):
+        self.run_ps(r"""
+$ast=[System.Management.Automation.Language.Parser]::ParseFile((Join-Path $env:VRF_TEST_ROOT 'Start_VR_Session.ps1'),[ref]$null,[ref]$null)
+foreach($n in $ast.FindAll({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in @('Get-ReportedOpticalControls','Initialize-SelectedPhoneOpticalControls','Get-ReportedDriverDisplayControls','Get-AppliedCameraMode')},$true)) {
+    . ([ScriptBlock]::Create($n.Extent.Text))
+}
+$script:requests=@()
+$script:fail=$false
+$script:cameraUnavailable=$false
+function Invoke-ImuSessionCommand($Command,$Expected){
+    $script:requests+=@($Command,$Expected)
+    if($script:cameraUnavailable -and $Command.StartsWith('SET_CAM_MODE ')){return @{Ok=$false;Reply='ERROR:camera-unavailable';Cancelled=$false}}
+    return @{Ok=!$script:fail;Cancelled=$false}
+}
+$controls=Get-ReportedOpticalControls 'STAT:IPD_SHIFT=-25;CAM_MODE=0'
+if($controls.Shift -ne -25 -or $controls.Camera -ne 0){throw 'valid selected display settings rejected'}
+if((Initialize-SelectedPhoneOpticalControls $controls 'hevc') -ne 0){throw 'wrong returned camera mode'}
+if(($script:requests -join '|') -cne 'SET_IPD_SHIFT -25|OK:IPD_SHIFT=-25|SET_CAM_MODE 0|OK:CAM_MODE=0'){throw 'wrong or duplicate driver setting request'}
+foreach($line in @(
+    'STAT:IPD_SHIFT=-101;CAM_MODE=0',
+    'STAT:IPD_SHIFT=0;CAM_MODE=5',
+    'STAT:IPD_SHIFT=25;CAM_MODE=0;CAM_MODE=2',
+    'STAT:IPD_SHIFT=0;IPD_SHIFT=1;CAM_MODE=0',
+    'STAT:IPD_SHIFT=+25;CAM_MODE=3',
+    'STAT:IPD_SHIFT=-0;CAM_MODE=0',
+    'STAT:IPD_SHIFT=25.0;CAM_MODE=0',
+    'STAT:SCALE=1.0;CAM_MODE=0',
+    'NOTSTAT:IPD_SHIFT=0;CAM_MODE=0'
+)){
+    if($null -ne (Get-ReportedOpticalControls $line)){throw "Malformed optical report accepted: $line"}
+}
+$script:requests=@()
+if((Initialize-SelectedPhoneOpticalControls $null 'hevc') -ne 0){throw 'legacy camera not off'}
+if($script:requests.Count -ne 0){throw 'legacy phone triggered settings copy'}
+$controls=Get-ReportedOpticalControls 'STAT:CAM_MODE=3;IPD_SHIFT=100'
+$driver=Get-ReportedDriverDisplayControls 'DISPLAY_CONTROLS:SHIFT=100;CAM_MODE=3;CAM_READY=0'
+if($driver.Shift -ne 100 -or $driver.Camera -ne 3 -or $driver.Ready){throw 'applied camera state malformed'}
+if((Get-AppliedCameraMode 0 $driver) -ne 3){throw 'applied camera mode ignored'}
+if((Get-AppliedCameraMode 3 $null) -ne 3){throw 'poll timeout changed camera path'}
+if((Get-AppliedCameraMode 3 @{Camera=5}) -ne 3){throw 'malformed camera mode changed path'}
+if((Get-AppliedCameraMode 3 (Get-ReportedDriverDisplayControls 'DISPLAY_CONTROLS:SHIFT=100;CAM_MODE=0;CAM_READY=0')) -ne 0){throw 'camera off did not restore native eligibility'}
+if($null -ne (Get-ReportedDriverDisplayControls 'DISPLAY_CONTROLS:SHIFT=0;CAM_MODE=0;CAM_READY=1')){throw 'off camera falsely ready'}
+if($null -ne (Get-ReportedDriverDisplayControls 'ERROR:camera-unavailable')){throw 'rejected camera interpreted as applied'}
+if($null -ne (Get-ReportedDriverDisplayControls 'DISPLAY_CONTROLS:SHIFT=101;CAM_MODE=1;CAM_READY=1')){throw 'invalid driver shift accepted'}
+$rejected=$false
+try { Initialize-SelectedPhoneOpticalControls $controls 'hevc_dovi_p81' } catch { $rejected=$true }
+if(!$rejected -or $script:requests.Count -ne 0){throw 'DV camera enabled or invalid acknowledgement'}
+$script:cameraUnavailable=$true
+if((Initialize-SelectedPhoneOpticalControls $controls 'hevc') -ne 0){throw 'unavailable camera unexpectedly selected'}
+$script:cameraUnavailable=$false
+$script:requests=@()
+$script:fail=$true
+$rejected=$false
+try { Initialize-SelectedPhoneOpticalControls $controls 'hevc' } catch { $rejected=$true }
+if(!$rejected -or $script:requests.Count -ne 2){throw 'failed shift acknowledgement continued'}
+""")
+
+    def test_startup_render_cap_waits_renew_and_ownership_loss_propagates(self):
+        self.run_ps(r"""
+. (Join-Path $env:VRF_TEST_ROOT 'SteamVR_Render_Cap.ps1')
+$script:beats=0; $script:attempts=0; $script:sizes=0; $script:disposed=$false
+function Test-Cancelled { return $false }
+function Get-RenderCapPaths { return @{Config='fixture';Journal='fixture'} }
+function Recover-RenderCapLease { param($paths,[scriptblock]$Heartbeat) Invoke-RenderCapHeartbeat $Heartbeat }
+function Read-RenderCapJournal { return }
+function Open-RenderCapApi {
+    $script:attempts++
+    if($script:attempts -lt 3){return}
+    $api=[pscustomobject]@{}
+    $api | Add-Member ScriptMethod IsVrfusionHmd { return $true }
+    $api | Add-Member ScriptMethod GetCap { return 800 }
+    $api | Add-Member ScriptMethod GetRecommendedSize { $script:sizes++; if($script:sizes -lt 3){ return @(900,900) }; return @(800,800) }
+    $api | Add-Member ScriptMethod Dispose { $script:disposed=$true }
+    return $api
+}
+$lease=Start-VrfusionRenderCapLease 900 -Heartbeat { $script:beats++ }
+if($lease.Cap -ne 800 -or $script:beats -lt 7 -or $script:attempts -ne 3 -or $script:sizes -ne 3){throw 'render wait failed heartbeat or cap semantics'}
+$script:attempts=0;$script:beats=0;$failed=$false
+try { $null=Start-VrfusionRenderCapLease 900 -Heartbeat { $script:beats++; if($script:beats -eq 3){throw [System.OperationCanceledException]::new('ownership-lost-test')} } }
+catch [System.OperationCanceledException] { $failed=$true }
+if(!$failed){throw 'render startup swallowed ownership loss'}
+""")
+
     def test_plan_and_restore_preserve_other_settings_and_user_change(self):
         with tempfile.TemporaryDirectory(prefix="vrfusion render lease fixture ") as directory:
             env={**os.environ,"VRF_TEST_ROOT":str(ROOT),"VRF_TEST_TEMP":directory}

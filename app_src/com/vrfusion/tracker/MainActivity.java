@@ -1,6 +1,23 @@
 package com.vrfusion.tracker;
 
 import android.app.Activity;
+import android.app.Dialog;
+import android.Manifest;
+import android.content.pm.PackageManager;
+import android.content.res.ColorStateList;
+import android.graphics.Canvas;
+import android.graphics.Paint;
+import android.graphics.drawable.RippleDrawable;
+import android.widget.SeekBar;
+import android.widget.Checkable;
+import android.view.accessibility.AccessibilityEvent;
+import android.view.accessibility.AccessibilityNodeInfo;
+import android.text.InputType;
+import android.text.TextUtils;
+import android.util.TypedValue;
+import java.util.ArrayList;
+import java.util.function.IntConsumer;
+import java.util.function.IntSupplier;
 import android.content.Intent;
 import android.content.pm.ActivityInfo;
 import android.graphics.Color;
@@ -30,6 +47,7 @@ import android.app.AlertDialog;
 import android.content.SharedPreferences;
 import android.graphics.drawable.ColorDrawable;
 import android.view.KeyEvent;
+import android.view.Window;
 import com.vrfusion.tracker.VideoSession.Requests.ButtonAction;
 
 public class MainActivity extends Activity implements SurfaceHolder.Callback, Runnable, View.OnClickListener {
@@ -65,8 +83,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     private Runnable pendingVideoRecenter;
 
     // Dual-eye HUDs
-    private TextView leftEyeHud;
-    private TextView rightEyeHud;
+    private TextView leftEyeTitle, rightEyeTitle;
+    private HudMetric[] leftMetrics, rightMetrics;
     private TextView leftEyeStatus;
     private TextView rightEyeStatus;
     private FrameLayout leftEyeOverlay;
@@ -88,9 +106,22 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     private Button settingsBtn;
     private View centerDivider;
     private boolean isHudVisible = true;
-    private boolean isFlippedLandscape = false;
     private LinearLayout bottomBar;
+    private ScrollView controlViewport;
+    private LinearLayout primaryActions, secondaryActions;
+    private boolean compactActions;
     private LinearLayout stereoContainer;
+    private TextView connectionStatus;
+    private SettingsPanel settingsPanel;
+    private Dialog settingsDialog;
+    private AlertDialog cameraDialog;
+    private long noticeUntil;
+    private boolean linkRenderScale = true;
+    private int lastReportedEyeShift = Integer.MIN_VALUE, lastReportedCamera = -1;
+    private static final int MIC_PERMISSION_REQUEST = 41;
+    private static final int UI_BG = 0xff101722, UI_CARD = 0xff192434, UI_BORDER = 0xff30445a;
+    private static final int UI_TEXT = 0xfff0f5ff, UI_MUTED = 0xffa5b5c8, UI_ACCENT = 0xff176cb0;
+    private static final int UI_OK = 0xff176b55, UI_WARN = 0xff9d442f;
 
     // Eye and Display Tuning
     private float eyeScale = 1.0f;
@@ -123,6 +154,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     private long appStartTime = 0;
 
     private Handler uiHandler;
+    private ForegroundDiscoveryResponder discoveryResponder;
+    private boolean discoveryVisible;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -143,7 +176,9 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             WindowManager.LayoutParams lp = getWindow().getAttributes();
-            lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+            lp.layoutInDisplayCutoutMode = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+                    ? WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+                    : WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
             getWindow().setAttributes(lp);
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
@@ -228,6 +263,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
 
         FrameLayout root = new FrameLayout(this);
         root.setBackgroundColor(Color.BLACK);
+        root.setFocusableInTouchMode(true);
+        root.setFitsSystemWindows(false);
         this.rootLayout = root;
 
         // 1. Hardware video surface, aspect-fitted inside the physical phone panel.
@@ -244,6 +281,13 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
                 applyDisplaySettings();
         });
 
+        // The barrier belongs to the video, not the HUD. Hiding HUD or OLED pixel
+        // orbit must never move/remove this physical-pixel mask.
+        centerDivider = new View(this);
+        centerDivider.setBackgroundColor(Color.BLACK);
+        centerDivider.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        centerDivider.setVisibility(View.GONE);
+
         // 2. Dual-Eye Container (Side-by-Side: 50% Left Eye, 50% Right Eye)
         stereoContainer = new LinearLayout(this);
         stereoContainer.setOrientation(LinearLayout.HORIZONTAL);
@@ -257,26 +301,34 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         LinearLayout.LayoutParams leftParams = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1.0f);
         stereoContainer.addView(leftEyeOverlay, leftParams);
 
-        // Center Divider (adjustable width to isolate lenses)
-        centerDivider = new View(this);
-        centerDivider.setBackgroundColor(Color.BLACK);
-        LinearLayout.LayoutParams divParams = new LinearLayout.LayoutParams(dividerWidth, ViewGroup.LayoutParams.MATCH_PARENT);
-        stereoContainer.addView(centerDivider, divParams);
-
         // Right Eye (50% width)
         rightEyeOverlay = createEyeView(false);
         LinearLayout.LayoutParams rightParams = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1.0f);
         stereoContainer.addView(rightEyeOverlay, rightParams);
+        root.addView(centerDivider, new FrameLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.MATCH_PARENT, Gravity.CENTER));
 
         // 3. Floating Bottom Control Bar (semi-transparent)
         bottomBar = buildBottomControls();
+        controlViewport = new ScrollView(this);
+        controlViewport.setFillViewport(false);
+        controlViewport.setClipToPadding(true);
+        controlViewport.setVerticalScrollBarEnabled(true);
+        controlViewport.addView(bottomBar, new ScrollView.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         FrameLayout.LayoutParams barParams = new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         barParams.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
-        barParams.bottomMargin = 20;
-        root.addView(bottomBar, barParams);
+        barParams.bottomMargin = dp(8);
+        barParams.leftMargin = dp(12);
+        barParams.rightMargin = dp(12);
+        root.addView(controlViewport, barParams);
+        controlViewport.addOnLayoutChangeListener((v,l,t,r,b,ol,ot,or,ob) -> {
+            if (r-l != or-ol || b-t != ob-ot) fitControlBar();
+        });
 
         setContentView(root);
+        root.requestFocus();
     }
 
     private FrameLayout createEyeView(boolean left) {
@@ -294,135 +346,325 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         crossParams.gravity = Gravity.CENTER;
         eye.addView(crosshair, crossParams);
 
-        // Modern Glassmorphic Eye HUD Card
-        LinearLayout infoBox = new LinearLayout(this);
-        infoBox.setOrientation(LinearLayout.VERTICAL);
-        infoBox.setPadding(28, 18, 28, 18);
+        // A compact instrument card: large numerical values and separate labels.
+        LinearLayout infoBox = column();
+        infoBox.setPadding(dp(9), dp(6), dp(9), dp(6));
+        infoBox.setBackground(rounded(0xeb0b101b, 0xff30445a, 12));
 
-        GradientDrawable bg = new GradientDrawable();
-        bg.setColor(Color.parseColor("#CC0B101B"));
-        bg.setCornerRadius(24);
-        bg.setStroke(2, Color.parseColor("#4500D2FF"));
-        infoBox.setBackground(bg);
-
-        TextView title = new TextView(this);
-        title.setText(text(R.string.eye_title, left ? text(R.string.eye_left) : text(R.string.eye_right)));
-        title.setTextSize(11);
-        title.setTypeface(Typeface.SANS_SERIF, Typeface.BOLD);
-        title.setTextColor(Color.parseColor("#38BDF8"));
+        TextView title = label(text(R.string.eye_title,
+                left ? text(R.string.eye_hud_left) : text(R.string.eye_hud_right)), 14, 0xff86d6ff, true);
+        title.setSingleLine(true);
+        title.setEllipsize(TextUtils.TruncateAt.END);
         infoBox.addView(title);
 
-        TextView status = new TextView(this);
-        status.setText(text(R.string.video_waiting));
-        status.setTextSize(10);
-        status.setTypeface(Typeface.SANS_SERIF, Typeface.BOLD);
-        status.setTextColor(Color.parseColor("#FBBF24"));
-        status.setPadding(0, 4, 0, 4);
+        TextView status = label(text(R.string.video_waiting), 14, 0xffffcc78, true);
+        status.setMaxLines(2);
+        status.setEllipsize(TextUtils.TruncateAt.END);
+        status.setPadding(0, dp(1), 0, dp(3));
         infoBox.addView(status);
 
-        TextView hud = new TextView(this);
-        hud.setText(hudText());
-        hud.setTextSize(10);
-        hud.setTypeface(Typeface.MONOSPACE);
-        hud.setTextColor(Color.parseColor("#E2E8F0"));
-        infoBox.addView(hud);
+        HudMetric[] metrics = new HudMetric[] {
+                new HudMetric(R.string.hud_yaw), new HudMetric(R.string.hud_pitch),
+                new HudMetric(R.string.hud_roll), new HudMetric(R.string.hud_battery),
+                new HudMetric(R.string.hud_packets)
+        };
+        LinearLayout angles = row();
+        for (int i = 0; i < 3; i++) addWeighted(angles, metrics[i].tile, 1f);
+        infoBox.addView(angles);
+        LinearLayout counters = row();
+        counters.setPadding(0, dp(2), 0, 0);
+        addWeighted(counters, metrics[3].tile, 1f);
+        addWeighted(counters, metrics[4].tile, 1.4f);
+        infoBox.addView(counters);
 
         FrameLayout.LayoutParams infoParams = new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                dp(300), ViewGroup.LayoutParams.WRAP_CONTENT);
         infoParams.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
-        infoParams.topMargin = 30;
+        infoParams.topMargin = dp(8);
         eye.addView(infoBox, infoParams);
 
         if (left) {
             leftCrosshair = crosshair;
-            leftEyeHud = hud;
+            leftEyeTitle = title;
+            leftMetrics = metrics;
             leftEyeStatus = status;
             leftEyeInfoBox = infoBox;
         } else {
             rightCrosshair = crosshair;
-            rightEyeHud = hud;
+            rightEyeTitle = title;
+            rightMetrics = metrics;
             rightEyeStatus = status;
             rightEyeInfoBox = infoBox;
         }
-
+        updateHudMetrics();
         return eye;
     }
 
-    private LinearLayout buildBottomControls() {
-        LinearLayout bar = new LinearLayout(this);
-        bar.setOrientation(LinearLayout.HORIZONTAL);
-        bar.setGravity(Gravity.CENTER_VERTICAL);
-        bar.setPadding(18, 12, 18, 12);
+    private final class HudMetric {
+        final LinearLayout tile;
+        final TextView name, value;
+        HudMetric(int resource) {
+            tile = column();
+            tile.setPadding(dp(3), dp(1), dp(3), dp(2));
+            tile.setBackground(rounded(0xff172332, UI_BORDER, 6));
+            name = label(text(resource), 11, 0xff9cb7ce, true);
+            name.setGravity(Gravity.CENTER_HORIZONTAL);
+            name.setSingleLine(true);
+            name.setEllipsize(TextUtils.TruncateAt.END);
+            name.setIncludeFontPadding(false);
+            value = label("0", 22, UI_TEXT, true);
+            value.setTypeface(Typeface.create("sans-serif-condensed", Typeface.BOLD));
+            value.setGravity(Gravity.CENTER_HORIZONTAL);
+            value.setSingleLine(true);
+            value.setEllipsize(TextUtils.TruncateAt.END);
+            value.setIncludeFontPadding(false);
+            tile.addView(name);
+            tile.addView(value);
+        }
+    }
 
-        GradientDrawable barBg = new GradientDrawable();
-        barBg.setColor(Color.parseColor("#E60D121D"));
-        barBg.setCornerRadius(32);
-        barBg.setStroke(2, Color.parseColor("#5500D2FF"));
-        bar.setBackground(barBg);
+    private void updateHudMetrics() {
+        String[] readings = {
+                ((int) VRFusionService.yawDeg) + "\u00b0",
+                ((int) VRFusionService.pitchDeg) + "\u00b0",
+                ((int) VRFusionService.rollDeg) + "\u00b0",
+                VRFusionService.batteryPercent + "%",
+                String.valueOf(VRFusionService.activePackets)
+        };
+        if (leftMetrics != null)
+            for (int i = 0; i < readings.length; i++) setTextIfChanged(leftMetrics[i].value, readings[i]);
+        if (rightMetrics != null)
+            for (int i = 0; i < readings.length; i++) setTextIfChanged(rightMetrics[i].value, readings[i]);
+        if (rootLayout != null && leftMetrics != null && rightMetrics != null
+                && rootLayout.getWidth() > 0) {
+            for (HudMetric metric : leftMetrics) {
+                if (metric.value.getWidth() > 0
+                        && metric.value.getPaint().measureText(metric.value.getText().toString()) > metric.value.getWidth()) {
+                    fitHudCards(rootLayout.getWidth(), rootLayout.getHeight());
+                    break;
+                }
+            }
+        }
+    }
+
+    private int dp(float value) {
+        return Math.max(0, Math.round(value * getResources().getDisplayMetrics().density));
+    }
+
+    private GradientDrawable rounded(int fill, int stroke, float radius) {
+        GradientDrawable background = new GradientDrawable();
+        background.setColor(fill);
+        background.setCornerRadius(dp(radius));
+        if (stroke != 0) background.setStroke(Math.max(1, dp(1)), stroke);
+        return background;
+    }
+
+    private LinearLayout column() {
+        LinearLayout layout = new LinearLayout(this);
+        layout.setOrientation(LinearLayout.VERTICAL);
+        return layout;
+    }
+
+    private LinearLayout row() {
+        LinearLayout layout = new LinearLayout(this);
+        layout.setOrientation(LinearLayout.HORIZONTAL);
+        layout.setGravity(Gravity.CENTER_VERTICAL);
+        return layout;
+    }
+
+    private TextView label(String value, int size, int color, boolean bold) {
+        TextView view = new TextView(this);
+        view.setText(value);
+        view.setTextColor(color);
+        view.setTextSize(size);
+        view.setTypeface(Typeface.SANS_SERIF, bold ? Typeface.BOLD : Typeface.NORMAL);
+        return view;
+    }
+
+    private void setTextIfChanged(TextView view, String value) {
+        if (view != null && !value.contentEquals(view.getText())) view.setText(value);
+    }
+
+    private void addWeighted(LinearLayout row, View child, float weight) {
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, weight);
+        params.leftMargin = dp(3);
+        params.rightMargin = dp(3);
+        row.addView(child, params);
+    }
+
+    private LinearLayout buildBottomControls() {
+        LinearLayout bar = column();
+        bar.setPadding(dp(8), dp(5), dp(8), dp(5));
+        bar.setBackground(rounded(0xf2101722, UI_BORDER, 16));
+
+        LinearLayout connectionRow = row();
+        TextView name = label(text(R.string.app_name), 14, UI_TEXT, true);
+        name.setPadding(dp(5), 0, dp(8), 0);
+        connectionRow.addView(name);
+
+        connectionStatus = label(text(R.string.video_waiting), 14, UI_MUTED, true);
+        connectionStatus.setMaxLines(2);
+        connectionStatus.setEllipsize(TextUtils.TruncateAt.END);
+        connectionStatus.setGravity(Gravity.CENTER_VERTICAL);
+        addWeighted(connectionRow, connectionStatus, 1.0f);
 
         ipInput = new EditText(this);
-        ipInput.setText("192.168.31.2");
-        ipInput.setTextColor(Color.parseColor("#E2E8F0"));
-        ipInput.setTextSize(11);
-        ipInput.setPadding(16, 8, 16, 8);
-        ipInput.setTypeface(Typeface.MONOSPACE);
-        GradientDrawable ipBg = new GradientDrawable();
-        ipBg.setColor(Color.parseColor("#1E293B"));
-        ipBg.setCornerRadius(16);
-        ipInput.setBackground(ipBg);
-        bar.addView(ipInput);
+        ipInput.setText(getSharedPreferences("vr_settings", MODE_PRIVATE).getString("ui_pc_draft", ""));
+        ipInput.setHint(text(R.string.ui_pc_address));
+        ipInput.setContentDescription(text(R.string.ui_pc_address));
+        ipInput.setSingleLine(true);
+        ipInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+        ipInput.setSelectAllOnFocus(true);
+        ipInput.setTextColor(UI_TEXT);
+        ipInput.setHintTextColor(UI_MUTED);
+        ipInput.setTextSize(12);
+        ipInput.setPadding(dp(8), 0, dp(8), 0);
+        ipInput.setMinHeight(dp(48));
+        ipInput.setBackground(rounded(UI_CARD, UI_BORDER, 9));
+        addWeighted(connectionRow, ipInput, 1.5f);
 
-        startBtn = createStyledButton("", Color.parseColor("#059669"));
+        startBtn = createStyledButton("", UI_OK);
         startBtn.setOnClickListener(this);
+        addWeighted(connectionRow, startBtn, 1.1f);
         updateStartButton();
-        bar.addView(startBtn);
+        bar.addView(connectionRow);
 
-        centerBtn = createStyledButton(text(R.string.button_center), Color.parseColor("#0284C7"));
-        centerBtn.setOnClickListener(this);
-        bar.addView(centerBtn);
-
-        micBtn = createStyledButton(text(R.string.button_mic), Color.parseColor("#334155"));
-        micBtn.setOnClickListener(this);
-        bar.addView(micBtn);
-
-        hudBtn = createStyledButton(text(R.string.button_hud), Color.parseColor("#6366F1"));
-        hudBtn.setOnClickListener(this);
-        bar.addView(hudBtn);
-
-        flipBtn = createStyledButton(text(R.string.button_flip), Color.parseColor("#D97706"));
-        flipBtn.setOnClickListener(this);
-        bar.addView(flipBtn);
-
-        settingsBtn = createStyledButton(text(R.string.button_lenses), Color.parseColor("#EA580C"));
-        settingsBtn.setOnClickListener(this);
-        bar.addView(settingsBtn);
-
-        camBtn = createStyledButton(text(R.string.button_camera), Color.parseColor("#0F766E"));
-        camBtn.setOnClickListener(this);
-        bar.addView(camBtn);
-
+        primaryActions = row();
+        primaryActions.setPadding(0, dp(3), 0, 0);
+        secondaryActions = row();
+        secondaryActions.setPadding(0, dp(3), 0, 0);
+        secondaryActions.setVisibility(View.GONE);
+        centerBtn = createStyledButton(text(R.string.button_center), UI_CARD);
+        micBtn = createStyledButton(text(R.string.button_mic), UI_CARD);
+        hudBtn = createStyledButton(text(R.string.button_hud), UI_CARD);
+        flipBtn = createStyledButton(text(R.string.button_flip), UI_CARD);
+        settingsBtn = createStyledButton(text(R.string.button_lenses), UI_ACCENT);
+        camBtn = createStyledButton(text(R.string.button_camera), UI_CARD);
+        for (Button button : new Button[] {centerBtn, micBtn, hudBtn, flipBtn, settingsBtn, camBtn}) {
+            button.setOnClickListener(this);
+            addWeighted(primaryActions, button, 1f);
+        }
+        bar.addView(primaryActions);
+        bar.addView(secondaryActions);
+        updateCamButtonState();
         return bar;
     }
 
-    private Button createStyledButton(String text, int color) {
-        Button btn = new Button(this);
-        btn.setText(text);
-        btn.setTextSize(10);
-        btn.setTextColor(Color.WHITE);
-        btn.setTypeface(Typeface.SANS_SERIF, Typeface.BOLD);
-        btn.setAllCaps(false);
-        btn.setPadding(22, 10, 22, 10);
+    private Button createStyledButton(String title, int color) {
+        Button button = new Button(this);
+        button.setText(title);
+        button.setContentDescription(title);
+        button.setTextSize(13);
+        button.setTextColor(new ColorStateList(new int[][] {
+                new int[] {-android.R.attr.state_enabled}, new int[] {}
+        }, new int[] {UI_MUTED, UI_TEXT}));
+        button.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        button.setAllCaps(false);
+        button.setMinWidth(0);
+        button.setMinimumWidth(0);
+        button.setMinHeight(dp(48));
+        button.setMinimumHeight(dp(48));
+        button.setPadding(dp(5), dp(3), dp(5), dp(3));
+        button.setMaxLines(2);
+        button.setGravity(Gravity.CENTER);
+        colorButton(button, color);
+        return button;
+    }
 
-        GradientDrawable gd = new GradientDrawable();
-        gd.setColor(color);
-        gd.setCornerRadius(22);
-        btn.setBackground(gd);
+    private void colorButton(Button button, int color) {
+        if (button == null) return;
+        if (Integer.valueOf(color).equals(button.getTag())) return;
+        button.setTag(color);
+        button.setBackground(new RippleDrawable(ColorStateList.valueOf(0x33ffffff),
+                rounded(color, UI_BORDER, 9), rounded(Color.WHITE, 0, 9)));
+    }
 
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lp.leftMargin = 8;
-        btn.setLayoutParams(lp);
-        return btn;
+    private void fitControlBar() {
+        if (rootLayout == null || controlViewport == null || rootLayout.getWidth() == 0) return;
+        int available = Math.max(1, rootLayout.getWidth() - dp(24));
+        int safeLeft = dp(12), safeRight = dp(12);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && rootLayout.getRootWindowInsets() != null
+                && rootLayout.getRootWindowInsets().getDisplayCutout() != null) {
+            android.view.DisplayCutout cutout = rootLayout.getRootWindowInsets().getDisplayCutout();
+            safeLeft = safeRight = Math.max(dp(12),
+                    Math.max(cutout.getSafeInsetLeft(), cutout.getSafeInsetRight()));
+            available = Math.max(1, rootLayout.getWidth() - safeLeft - safeRight);
+        }
+        int width = Math.min(available, dp(740 * uiScale));
+        // Never shrink targets below an accessible size just to honour HUD zoom.
+        width = Math.max(Math.min(available, dp(440)), width);
+        FrameLayout.LayoutParams params = (FrameLayout.LayoutParams) controlViewport.getLayoutParams();
+        if (params.width != width || params.leftMargin != safeLeft || params.rightMargin != safeRight) {
+            params.width = width;
+            params.leftMargin = safeLeft;
+            params.rightMargin = safeRight;
+            controlViewport.setLayoutParams(params);
+        }
+        float systemFont = getResources().getConfiguration().fontScale;
+        boolean wantCompact = width < dp(620 * Math.max(1f, systemFont));
+        if (compactActions != wantCompact && primaryActions != null && secondaryActions != null) {
+            compactActions = wantCompact;
+            for (Button button : new Button[] {flipBtn, settingsBtn, camBtn}) {
+                ((ViewGroup) button.getParent()).removeView(button);
+                addWeighted(compactActions ? secondaryActions : primaryActions, button, 1f);
+            }
+            secondaryActions.setVisibility(compactActions ? View.VISIBLE : View.GONE);
+        }
+        float font = Math.max(11f, Math.min(14f, 13f * uiScale));
+        if (width < dp(560)) font = Math.min(font, 12f);
+        for (Button button : new Button[] {startBtn, centerBtn, micBtn, hudBtn, flipBtn, settingsBtn, camBtn})
+            if (button != null && Math.abs(button.getTextSize() / getResources().getDisplayMetrics().scaledDensity - font) > .05f)
+                button.setTextSize(font);
+    }
+
+    private void refreshControlStates() {
+        if (camBtn != null) {
+            boolean available = hasCameraDestination() && ((preferredDoviP81 == null && !doviP81Active()) || camMode != 0);
+            camBtn.setEnabled(available);
+            if (!available) camBtn.setContentDescription(text(!hasCameraDestination()
+                    ? R.string.ui_camera_requires_tracking : R.string.ui_camera_dovi));
+            else camBtn.setContentDescription(text(R.string.ui_camera_requested) + ": " + getCamModeFullName(camMode));
+        }
+        if (micBtn != null) {
+            boolean active = VRFusionService.isMicActive();
+            String title = text(active ? R.string.ui_mic_active : R.string.ui_mic_inactive);
+            setTextIfChanged(micBtn, title);
+            micBtn.setContentDescription(title);
+            colorButton(micBtn, active ? UI_OK : UI_CARD);
+        }
+        if (flipBtn != null) {
+            String title = text(VRFusionService.flipYaw180 ? R.string.ui_flip_active : R.string.ui_flip_standard);
+            setTextIfChanged(flipBtn, title);
+            flipBtn.setContentDescription(title);
+            colorButton(flipBtn, VRFusionService.flipYaw180 ? UI_ACCENT : UI_CARD);
+        }
+    }
+
+    private void toggleMicrophone() {
+        if (!VRFusionService.isServiceActive) {
+            showCenteredNotice(text(R.string.ui_mic_requires_tracking));
+            return;
+        }
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[] { Manifest.permission.RECORD_AUDIO }, MIC_PERMISSION_REQUEST);
+            return;
+        }
+        Intent intent = new Intent(this, VRFusionService.class);
+        intent.setAction(VRFusionService.ACTION_TOGGLE_MIC);
+        if (!dispatchTrackingIntent(intent)) showCenteredNotice(text(R.string.ui_action_failed));
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] results) {
+        super.onRequestPermissionsResult(requestCode, permissions, results);
+        if (requestCode == MIC_PERMISSION_REQUEST) {
+            if (results.length > 0 && results[0] == PackageManager.PERMISSION_GRANTED) {
+                if (!VRFusionService.isMicActive()) toggleMicrophone();
+            } else {
+                showCenteredNotice(text(R.string.ui_mic_permission_denied));
+            }
+        }
     }
 
     @Override
@@ -434,33 +676,81 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             VRFusionService.requestRecenter();
             showCenteredNotice(text(R.string.view_recentered));
         } else if (v == micBtn) {
-            Intent intent = new Intent(this, VRFusionService.class);
-            intent.setAction(VRFusionService.ACTION_TOGGLE_MIC);
-            startService(intent);
+            toggleMicrophone();
         } else if (v == hudBtn) {
             toggleHud();
         } else if (v == flipBtn) {
             VRFusionService.flipYaw180 = !VRFusionService.flipYaw180;
             VRFusionService.requestRecenter();
             saveDisplaySettings();
+            refreshControlStates();
             showCenteredNotice(!VRFusionService.flipYaw180 ? text(R.string.view_standard) : text(R.string.view_flipped));
         } else if (v == settingsBtn) {
             showSettingsDialog();
         } else if (v == camBtn) {
-            cycleCamMode();
+            showCameraPicker();
         }
     }
 
+    private boolean hasCameraDestination() {
+        String destination = VRFusionService.getTrackingDestination();
+        return VRFusionService.isServiceActive && destination != null && !destination.isEmpty();
+    }
+
     public void cycleCamMode() {
-        camMode = (camMode + 1) % 5;
+        selectCamMode((camMode + 1) % 5, true);
+    }
+
+    private void selectCamMode(int requested, boolean transmit) {
+        if (transmit && requested != 0 && !hasCameraDestination()) {
+            showCenteredNotice(text(R.string.ui_camera_requires_tracking));
+            return;
+        }
+        if (transmit && requested != 0 && (preferredDoviP81 != null || doviP81Active())) {
+            showCenteredNotice(text(R.string.ui_camera_dovi));
+            return;
+        }
+        camMode = Math.max(0, Math.min(4, requested));
         updateCamButtonState();
+        if (transmit && hasCameraDestination()) VRFusionService.sendUdpToDriver("SET_CAM_MODE " + camMode);
+        applyDisplaySettings();
         showCenteredNotice(text(R.string.camera_notice, getCamModeFullName(camMode)));
-        VRFusionService.sendUdpToDriver("SET_CAM_MODE " + camMode);
+    }
+
+    private void showCameraPicker() {
+        if (cameraDialog != null && cameraDialog.isShowing()) return;
+        if (!hasCameraDestination()) {
+            showCenteredNotice(text(R.string.ui_camera_requires_tracking));
+            return;
+        }
+        if ((preferredDoviP81 != null || doviP81Active()) && camMode == 0) {
+            showCenteredNotice(text(R.string.ui_camera_dovi));
+            return;
+        }
+        String[] choices = new String[5];
+        for (int i = 0; i < choices.length; i++) choices[i] = getCamModeFullName(i);
+        AlertDialog picker = new AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
+                .setTitle(text(R.string.ui_camera_requested))
+                .setSingleChoiceItems(choices, Math.max(0, Math.min(4, camMode)), (dialog, selected) -> {
+                    selectCamMode(selected, true);
+                    dialog.dismiss();
+                })
+                .setNegativeButton(text(R.string.settings_close), (dialog, which) -> dialog.dismiss())
+                .create();
+        cameraDialog = picker;
+        picker.setOnDismissListener(dialog -> {
+            if (cameraDialog == picker) cameraDialog = null;
+            enableImmersiveMode();
+        });
+        picker.show();
     }
 
     public void updateCamButtonState() {
         if (camBtn != null) {
-            camBtn.setText(text(R.string.camera_button, getCamModeShortName(camMode)));
+            String title = text(R.string.camera_button, getCamModeShortName(camMode));
+            setTextIfChanged(camBtn, title);
+            camBtn.setContentDescription(text(R.string.ui_camera_requested) + ": " + getCamModeFullName(camMode));
+            colorButton(camBtn, camMode == 0 ? UI_CARD : UI_ACCENT);
         }
     }
 
@@ -509,7 +799,9 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             if (!dispatchTrackingIntent(intent)) videoStopHandled(token);
         } else {
             intent.setAction(VRFusionService.ACTION_START);
-            intent.putExtra(VRFusionService.EXTRA_IP, ipInput.getText().toString().trim());
+            String destination = ipInput.getText().toString().trim();
+            getSharedPreferences("vr_settings", MODE_PRIVATE).edit().putString("ui_pc_draft", destination).apply();
+            intent.putExtra(VRFusionService.EXTRA_IP, destination);
             if (dispatchTrackingIntent(intent) && VIDEO_REQUESTS.acceptedStart()) startVideoReceiver();
             updateStartButton();
         }
@@ -530,10 +822,22 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         if (startBtn == null) return;
         startButtonAction = VIDEO_REQUESTS.buttonAction(VRFusionService.isServiceActive);
         startBtn.setEnabled(startButtonAction != ButtonAction.STOPPING);
+        String title;
         switch (startButtonAction) {
-            case STOPPING: startBtn.setText(text(R.string.status_stopping)); break;
-            case STOP: startBtn.setText(text(R.string.status_stop)); break;
-            case START: startBtn.setText(text(R.string.status_start)); break;
+            case STOPPING: title = text(R.string.status_stopping); break;
+            case STOP: title = text(R.string.status_stop); break;
+            default: title = text(R.string.status_start); break;
+        }
+        setTextIfChanged(startBtn, title);
+        startBtn.setContentDescription(title);
+        colorButton(startBtn, startButtonAction == ButtonAction.START ? UI_OK : UI_WARN);
+        if (ipInput != null) {
+            boolean active = VRFusionService.isServiceActive;
+            if (active) {
+                String destination = VRFusionService.getTrackingDestination();
+                if (destination != null && !destination.isEmpty()) setTextIfChanged(ipInput, destination);
+            }
+            ipInput.setEnabled(!active);
         }
     }
 
@@ -567,10 +871,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         // 1. Anti-OLED Pixel Orbiting: Shift static HUD by +/- 2 pixels every 25 seconds
         if (now - lastOrbitShiftTime > 25000) {
             orbitIndex = (orbitIndex + 1) % ORBIT_OFFSETS.length;
-            if (stereoContainer != null) {
-                stereoContainer.setTranslationX(ORBIT_OFFSETS[orbitIndex][0]);
-                stereoContainer.setTranslationY(ORBIT_OFFSETS[orbitIndex][1]);
-            }
+            if (leftEyeInfoBox != null) leftEyeInfoBox.setTranslationY(ORBIT_OFFSETS[orbitIndex][1]);
+            if (rightEyeInfoBox != null) rightEyeInfoBox.setTranslationY(ORBIT_OFFSETS[orbitIndex][1]);
             lastOrbitShiftTime = now;
         }
 
@@ -590,7 +892,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         }
 
         // Auto-hide only when video is actively streaming and timer has expired
-        if (hasVideo && hudHideTime > 0 && now >= hudHideTime) {
+        if (hasVideo && settingsDialog == null && cameraDialog == null && hudHideTime > 0 && now >= hudHideTime) {
             hudHideTime = 0;
             setHudVisibility(false);
         }
@@ -607,20 +909,37 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
                 setScreenDim(false);
             }
         } else {
-            if (!isScreenDimmed && lastMoveTime > 0 && (now - lastMoveTime > 45000)) {
+            if (settingsDialog != null || cameraDialog != null) {
+                lastMoveTime = now;
+                if (isScreenDimmed) {
+                    isScreenDimmed = false;
+                    setScreenDim(false);
+                }
+            } else if (!isScreenDimmed && lastMoveTime > 0 && (now - lastMoveTime > 45000)) {
                 isScreenDimmed = true;
                 setScreenDim(true);
             }
         }
 
-        String hudText = hudText();
-
-        if (leftEyeHud != null) leftEyeHud.setText(hudText);
-        if (rightEyeHud != null) rightEyeHud.setText(hudText);
+        if (!hasCameraDestination() && camMode != 0) {
+            camMode = 0;
+            updateCamButtonState();
+            applyDisplaySettings();
+        }
+        updateHudMetrics();
 
         updateVideoStatus(hasVideo);
 
         updateStartButton();
+        refreshControlStates();
+        int appliedShift = VRFusionService.getAppliedEyeShift();
+        int appliedCamera = VRFusionService.getCameraAppliedMode();
+        if (lastReportedEyeShift != appliedShift || lastReportedCamera != appliedCamera) {
+            lastReportedEyeShift = appliedShift;
+            lastReportedCamera = appliedCamera;
+            applyDisplaySettings();
+        }
+        if (settingsPanel != null) settingsPanel.refreshSwitchStates();
     }
 
     private void setScreenBrightness(float brightness) {
@@ -638,7 +957,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     private void setHudVisibility(boolean visible) {
         isHudVisible = visible;
         if (stereoContainer != null) stereoContainer.setVisibility(visible ? View.VISIBLE : View.GONE);
-        if (bottomBar != null) bottomBar.setVisibility(visible ? View.VISIBLE : View.GONE);
+        if (controlViewport != null) controlViewport.setVisibility(visible ? View.VISIBLE : View.GONE);
     }
 
     @Override
@@ -661,13 +980,13 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             lastTapTime = now;
 
             // If click landed on bottomBar, let the buttons handle it directly
-            if (bottomBar != null && bottomBar.getVisibility() == View.VISIBLE) {
+            if (controlViewport != null && controlViewport.getVisibility() == View.VISIBLE) {
                 int[] loc = new int[2];
-                bottomBar.getLocationOnScreen(loc);
+                controlViewport.getLocationOnScreen(loc);
                 float x = event.getRawX();
                 float y = event.getRawY();
-                if (x >= loc[0] && x <= (loc[0] + bottomBar.getWidth()) &&
-                    y >= loc[1] && y <= (loc[1] + bottomBar.getHeight())) {
+                if (x >= loc[0] && x <= (loc[0] + controlViewport.getWidth()) &&
+                    y >= loc[1] && y <= (loc[1] + controlViewport.getHeight())) {
                     return super.onTouchEvent(event);
                 }
             }
@@ -743,17 +1062,22 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         if (activeMainActivity != null) activeMainActivity.updateStartButton();
     }
 
+    /** Invoked on the main looper only after the matching PC tracking
+     * lease has been released. No Surface recreate may revive its listener. */
+    static void pcSessionVideoStopped() {
+        long token = VIDEO_REQUESTS.manualStop();
+        MainActivity activity = activeMainActivity;
+        if (activity != null) activity.stopVideoReceiver();
+        VIDEO_REQUESTS.stopHandled(token);
+        if (activity != null) activity.updateStartButton();
+    }
+
     static void explicitVideoStart() {
         boolean accepted = VIDEO_REQUESTS.acceptedStart();
         if (activeMainActivity != null) {
             if (accepted) activeMainActivity.startVideoReceiver();
             activeMainActivity.updateStartButton();
         }
-    }
-
-    private String hudText() {
-        return text(R.string.telemetry_hud, (int) VRFusionService.yawDeg, (int) VRFusionService.pitchDeg,
-                (int) VRFusionService.rollDeg, VRFusionService.batteryPercent, VRFusionService.activePackets);
     }
 
     private boolean receivingVideo(long now) {
@@ -802,13 +1126,16 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         }
         @Override
         public void run() {
+            activity.noticeUntil = System.currentTimeMillis() + 2500;
+            if (activity.settingsPanel != null)
+                activity.settingsPanel.notice.setText(text);
             if (activity.leftEyeStatus != null) {
-                activity.leftEyeStatus.setText(activity.text(R.string.notice_success, text));
-                activity.leftEyeStatus.setTextColor(Color.parseColor("#00E676"));
+                activity.leftEyeStatus.setText(text);
+                activity.leftEyeStatus.setTextColor(0xff94d3ff);
             }
             if (activity.rightEyeStatus != null) {
-                activity.rightEyeStatus.setText(activity.text(R.string.notice_success, text));
-                activity.rightEyeStatus.setTextColor(Color.parseColor("#00E676"));
+                activity.rightEyeStatus.setText(text);
+                activity.rightEyeStatus.setTextColor(0xff94d3ff);
             }
             if (activity.uiHandler != null) {
                 activity.uiHandler.postDelayed(new ResetStatusTask(activity), 2500);
@@ -835,15 +1162,15 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             status = text(R.string.video_status_codec, status, MediaFormat.MIMETYPE_VIDEO_HEVC.equals(mime)
                     ? text(R.string.codec_hevc) : text(R.string.codec_avc));
         }
-        int color = Color.parseColor(receiving ? "#00E676" : "#FFB800");
-        if (leftEyeStatus != null) {
-            leftEyeStatus.setText(status);
-            leftEyeStatus.setTextColor(color);
-        }
-        if (rightEyeStatus != null) {
-            rightEyeStatus.setText(status);
-            rightEyeStatus.setTextColor(color);
-        }
+        int color = receiving ? 0xff77e4b5 : 0xffffcc78;
+        setTextIfChanged(connectionStatus, status);
+        if (connectionStatus != null) connectionStatus.setTextColor(color);
+        if (System.currentTimeMillis() < noticeUntil) return;
+        setTextIfChanged(leftEyeStatus, status);
+        setTextIfChanged(rightEyeStatus, status);
+        if (leftEyeStatus != null) leftEyeStatus.setTextColor(color);
+        if (rightEyeStatus != null) rightEyeStatus.setTextColor(color);
+        if (settingsPanel != null) setTextIfChanged(settingsPanel.notice, text(R.string.ui_calibration_hint));
     }
 
     static class ResetStatusTask implements Runnable {
@@ -860,11 +1187,13 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     private void loadDisplaySettings() {
         try {
             SharedPreferences prefs = getSharedPreferences("vr_settings", MODE_PRIVATE);
-            eyeScale = prefs.getFloat("eye_scale", 1.0f);
-            uiScale = prefs.getFloat("ui_scale", 1.0f);
-            eyeOffsetY = prefs.getInt("eye_offset_y", 0);
-            dividerWidth = prefs.getInt("divider_width", 0);
-            eyeSepX = prefs.getInt("eye_sep_x", 0);
+            eyeScale = StereoGeometry.clampPictureScale(prefs.getFloat("eye_scale", 1.0f));
+            uiScale = StereoGeometry.clampHudScale(prefs.getFloat("ui_scale", 1.0f));
+            eyeOffsetY = StereoGeometry.clampVerticalOffset(prefs.getInt("eye_offset_y", 0));
+            dividerWidth = StereoGeometry.clampDivider(prefs.getInt("divider_width", 0));
+            eyeSepX = StereoGeometry.clampEyeShift(prefs.getInt("eye_sep_x", 0));
+            linkRenderScale = prefs.getBoolean("link_render_scale", true);
+            VRFusionService.flipYaw180 = prefs.getBoolean("flip_yaw_180", false);
             VRFusionService.invertRoll = prefs.getBoolean("invert_roll", false);
             autoRecenterOnVideo = prefs.getBoolean("auto_recenter_video", true);
             applyDisplaySettings();
@@ -881,488 +1210,718 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
                 .putInt("divider_width", dividerWidth)
                 .putInt("eye_sep_x", eyeSepX)
                 .putBoolean("invert_roll", VRFusionService.invertRoll)
+                .putBoolean("flip_yaw_180", VRFusionService.flipYaw180)
+                .putBoolean("link_render_scale", linkRenderScale)
                 .putBoolean("auto_recenter_video", autoRecenterOnVideo)
                 .apply();
         } catch (Throwable ignored) {}
     }
 
+    private StereoGeometry.Placement displayPlacement(boolean preview) {
+        int appliedCam = VRFusionService.getCameraAppliedMode();
+        int appliedShift = VRFusionService.getAppliedEyeShift();
+        int cameraMode = !preview && appliedCam >= 0 ? appliedCam : camMode;
+        int sourceShift = !preview && appliedShift != Integer.MIN_VALUE ? appliedShift : eyeSepX;
+        int effectiveShift = cameraMode >= 1 && cameraMode <= 3 ? 0 : sourceShift;
+        return StereoGeometry.layout(rootLayout == null ? 0 : rootLayout.getWidth(),
+                rootLayout == null ? 0 : rootLayout.getHeight(), videoSize.width, videoSize.height,
+                eyeScale, eyeOffsetY, dividerWidth, effectiveShift);
+    }
+
     private void applyDisplaySettings() {
-        int screenW = rootLayout != null ? rootLayout.getWidth() : 0;
-        int screenH = rootLayout != null ? rootLayout.getHeight() : 0;
-        StereoGeometry.Size fitted = StereoGeometry.fit(screenW, screenH, videoSize.width, videoSize.height);
+        fitControlBar();
+        StereoGeometry.Placement placement = displayPlacement(false);
+        int screenW = rootLayout == null ? 0 : rootLayout.getWidth();
+        int screenH = rootLayout == null ? 0 : rootLayout.getHeight();
+        StereoGeometry.Size fitted = placement.fitted;
+        if (fitted.width <= 0 || fitted.height <= 0) return;
         if (surfaceView != null) {
-            if (fitted.width > 0 && fitted.height > 0) {
-                FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) surfaceView.getLayoutParams();
-                if (lp.width != fitted.width || lp.height != fitted.height) {
-                    lp.width = fitted.width;
-                    lp.height = fitted.height;
-                    surfaceView.setLayoutParams(lp);
-                }
+            FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) surfaceView.getLayoutParams();
+            if (lp.width != fitted.width || lp.height != fitted.height) {
+                lp.width = fitted.width;
+                lp.height = fitted.height;
+                surfaceView.setLayoutParams(lp);
             }
-            // User zoom is uniform, relative to the aspect-fitted frame.
-            surfaceView.setScaleX(eyeScale);
-            surfaceView.setScaleY(eyeScale);
-            surfaceView.setTranslationY(eyeOffsetY);
-        }
-        if (bottomBar != null) {
-            bottomBar.setPivotX(bottomBar.getWidth() / 2.0f);
-            bottomBar.setPivotY(bottomBar.getHeight());
-            bottomBar.setScaleX(uiScale);
-            bottomBar.setScaleY(uiScale);
+            // Keep the hardware SurfaceView and decoder path. Zoom is uniform;
+            // the display viewport clips intentional magnification.
+            surfaceView.setScaleX(placement.pictureScale);
+            surfaceView.setScaleY(placement.pictureScale);
+            surfaceView.setTranslationX(0);
+            surfaceView.setTranslationY(StereoGeometry.clampVerticalOffset(eyeOffsetY));
         }
         if (centerDivider != null) {
-            if (dividerWidth <= 0) {
-                if (centerDivider.getVisibility() != View.GONE) {
-                    centerDivider.setVisibility(View.GONE);
-                }
-            } else {
-                if (centerDivider.getVisibility() != View.VISIBLE) {
-                    centerDivider.setVisibility(View.VISIBLE);
-                    centerDivider.setBackgroundColor(Color.BLACK);
-                }
-                LinearLayout.LayoutParams lp = (LinearLayout.LayoutParams) centerDivider.getLayoutParams();
-                if (lp != null && lp.width != dividerWidth) {
-                    lp.width = dividerWidth;
-                    centerDivider.setLayoutParams(lp);
-                }
+            centerDivider.setVisibility(placement.dividerWidth > 0 ? View.VISIBLE : View.GONE);
+            FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) centerDivider.getLayoutParams();
+            if (lp.width != placement.dividerWidth) {
+                lp.width = placement.dividerWidth;
+                centerDivider.setLayoutParams(lp);
             }
         }
-
-        if (fitted.width <= 0 || fitted.height <= 0) return; // root layout callback will finish setup
-        // The driver applies IPD shift in source pixels; transform it with the same
-        // fit and zoom as the image so reticles stay over the shifted stereo content.
-        float panelEyeShift = StereoGeometry.sourceOffsetToPanel(eyeSepX, videoSize.width, fitted.width, eyeScale);
-        float leftEyeVideoCenterX = StereoGeometry.eyeCenterX(screenW, fitted.width, eyeScale, true) - panelEyeShift;
-        float rightEyeVideoCenterX = StereoGeometry.eyeCenterX(screenW, fitted.width, eyeScale, false) + panelEyeShift;
-
-        // Compute from the requested divider immediately, rather than stale measured children.
-        int available = screenW - Math.max(0, Math.min(screenW, dividerWidth));
-        int leftW = available / 2;
-        int rightW = available - leftW;
-
-        float leftOverlayCenterX = leftW * 0.5f;
-        float rightOverlayCenterX = (screenW - rightW) + rightW * 0.5f;
-
-        float leftShiftX = leftEyeVideoCenterX - leftOverlayCenterX;
-        float rightShiftX = rightEyeVideoCenterX - rightOverlayCenterX;
-
+        // Stereo HUD halves do not participate in the divider layout.
+        // Optical shift is in encoded source pixels (driver), not physical mm.
+        float leftShift = placement.leftCenterX - screenW * .25f;
+        float rightShift = placement.rightCenterX - screenW * .75f;
+        float shiftY = placement.centerY - screenH * .5f;
         if (leftCrosshair != null) {
-            leftCrosshair.setTranslationX(leftShiftX);
-            leftCrosshair.setTranslationY(eyeOffsetY);
-            leftCrosshair.setScaleX(1.0f);
-            leftCrosshair.setScaleY(1.0f);
+            leftCrosshair.setTranslationX(leftShift);
+            leftCrosshair.setTranslationY(shiftY);
+            leftCrosshair.setVisibility(inside(placement.leftEye, placement.leftCenterX, placement.centerY)
+                    ? View.VISIBLE : View.INVISIBLE);
         }
         if (rightCrosshair != null) {
-            rightCrosshair.setTranslationX(rightShiftX);
-            rightCrosshair.setTranslationY(eyeOffsetY);
-            rightCrosshair.setScaleX(1.0f);
-            rightCrosshair.setScaleY(1.0f);
+            rightCrosshair.setTranslationX(rightShift);
+            rightCrosshair.setTranslationY(shiftY);
+            rightCrosshair.setVisibility(inside(placement.rightEye, placement.rightCenterX, placement.centerY)
+                    ? View.VISIBLE : View.INVISIBLE);
+        }
+        fitHudCards(screenW, screenH);
+        if (settingsPanel != null) settingsPanel.refresh();
+    }
+
+    private float textPixels(float sp) {
+        return TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, sp, getResources().getDisplayMetrics());
+    }
+
+    private void fitTextPixels(TextView view, float targetPx, int availablePx, String reserve) {
+        if (view == null) return;
+        Paint measurement = new Paint(view.getPaint());
+        measurement.setTextSize(targetPx);
+        float needed = Math.max(measurement.measureText(reserve),
+                measurement.measureText(view.getText().toString()));
+        float fitted = needed <= 0f ? targetPx : Math.min(targetPx,
+                targetPx * Math.max(1f, availablePx) / needed);
+        if (Math.abs(view.getTextSize() - fitted) > .25f)
+            view.setTextSize(TypedValue.COMPLEX_UNIT_PX, Math.max(1f, fitted));
+    }
+
+    private void fitHudCards(int screenW, int screenH) {
+        if (screenW < 2 || screenH < 1 || rootLayout == null) return;
+        float scale = StereoGeometry.clampHudScale(uiScale);
+        int safe = dp(12);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && rootLayout.getRootWindowInsets() != null
+                && rootLayout.getRootWindowInsets().getDisplayCutout() != null) {
+            android.view.DisplayCutout cutout = rootLayout.getRootWindowInsets().getDisplayCutout();
+            safe += Math.max(cutout.getSafeInsetLeft(), cutout.getSafeInsetRight());
+        }
+        // Keep both instrument cards inside their half-panel and out of the
+        // physical center divider, even at maximum divider width/HUD scale.
+        int innerMargin = Math.max(safe, (StereoGeometry.clampDivider(dividerWidth) + 1) / 2 + dp(6));
+        int maxWidth = Math.max(1, screenW / 2 - 2 * innerMargin);
+        float systemFont = Math.max(1f, getResources().getConfiguration().fontScale);
+        int desiredWidth = dp(320f * Math.max(.74f, scale) * Math.min(1.25f, systemFont));
+        int width = Math.min(maxWidth, desiredWidth);
+        float titlePx = textPixels(Math.max(11f, 14f * scale));
+        float labelPx = textPixels(Math.max(10f, 11f * scale));
+        float valuePx = textPixels(Math.max(13f, 22f * scale));
+        // Bound the vertical footprint for short landscapes / large font sizes.
+        // Two metric rows and at most two lines of status text remain inside.
+        float predicted = 1.24f * (3f * titlePx + 2f * labelPx + 2f * valuePx) + dp(34);
+        float heightBudget = Math.max(1f, screenH * .49f);
+        float heightFactor = Math.min(1f, heightBudget / Math.max(1f, predicted));
+        titlePx *= heightFactor;
+        labelPx *= heightFactor;
+        valuePx *= heightFactor;
+        fitHudCard(leftEyeInfoBox, leftEyeTitle, leftEyeStatus, leftMetrics,
+                width, titlePx, labelPx, valuePx);
+        fitHudCard(rightEyeInfoBox, rightEyeTitle, rightEyeStatus, rightMetrics,
+                width, titlePx, labelPx, valuePx);
+    }
+
+    private void fitHudCard(LinearLayout card, TextView title, TextView status,
+                            HudMetric[] metrics, int width, float titlePx, float labelPx, float valuePx) {
+        if (card == null || metrics == null) return;
+        FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) card.getLayoutParams();
+        if (lp.width != width) {
+            lp.width = width;
+            card.setLayoutParams(lp);
+        }
+        int content = Math.max(1, width - card.getPaddingLeft() - card.getPaddingRight());
+        fitTextPixels(title, titlePx, content, title.getText().toString());
+        // Status allows two lines; prefer readable text over squeezing long notices.
+        if (Math.abs(status.getTextSize() - titlePx) > .25f)
+            status.setTextSize(TypedValue.COMPLEX_UNIT_PX, titlePx);
+        int angleWidth = Math.max(1, (content - dp(18)) / 3 - dp(6));
+        int batteryWidth = Math.max(1, Math.round((content - dp(12)) / 2.4f) - dp(6));
+        int packetsWidth = Math.max(1, Math.round((content - dp(12)) * 1.4f / 2.4f) - dp(6));
+        for (int i = 0; i < metrics.length; i++) {
+            int cellWidth = i < 3 ? angleWidth : i == 3 ? batteryWidth : packetsWidth;
+            HudMetric metric = metrics[i];
+            fitTextPixels(metric.name, labelPx, cellWidth, metric.name.getText().toString());
+            String sample = i < 3 ? "-360\u00b0" : i == 3 ? "100%" : "999999";
+            fitTextPixels(metric.value, valuePx, cellWidth, sample);
+        }
+    }
+
+    private static boolean inside(StereoGeometry.Rect r, float x, float y) {
+        return x >= r.left && x < r.right && y >= r.top && y < r.bottom;
+    }
+
+    // Draw the same geometry used by the video into a bounded physical-panel
+    // outline; the preview size never changes the pixel unit of a control.
+    private final class CalibrationPreview extends View {
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        CalibrationPreview() {
+            super(MainActivity.this);
+            setContentDescription(text(R.string.ui_preview_description));
+            setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_YES);
         }
 
-        if (leftEyeInfoBox != null) {
-            leftEyeInfoBox.setTranslationX(leftShiftX);
-            leftEyeInfoBox.setPivotX(leftEyeInfoBox.getWidth() / 2.0f);
-            leftEyeInfoBox.setPivotY(0.0f);
-            leftEyeInfoBox.setScaleX(uiScale);
-            leftEyeInfoBox.setScaleY(uiScale);
+        private void box(Canvas canvas, StereoGeometry.Rect r, int color, float stroke) {
+            if (r.width() <= 0 || r.height() <= 0) return;
+            paint.setColor(color);
+            paint.setStyle(stroke == 0 ? Paint.Style.FILL : Paint.Style.STROKE);
+            paint.setStrokeWidth(stroke);
+            canvas.drawRect(r.left, r.top, r.right, r.bottom, paint);
         }
-        if (rightEyeInfoBox != null) {
-            rightEyeInfoBox.setTranslationX(rightShiftX);
-            rightEyeInfoBox.setPivotX(rightEyeInfoBox.getWidth() / 2.0f);
-            rightEyeInfoBox.setPivotY(0.0f);
-            rightEyeInfoBox.setScaleX(uiScale);
-            rightEyeInfoBox.setScaleY(uiScale);
+
+        private void marker(Canvas canvas, float x, float y, String title, int color, float unit) {
+            paint.setColor(color);
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeWidth(1.6f / unit);
+            float radius = dp(7) / unit;
+            canvas.drawCircle(x, y, radius, paint);
+            canvas.drawLine(x - radius * 1.7f, y, x + radius * 1.7f, y, paint);
+            canvas.drawLine(x, y - radius * 1.7f, x, y + radius * 1.7f, paint);
+            paint.setStyle(Paint.Style.FILL);
+            paint.setTextSize(dp(11) / unit);
+            paint.setTextAlign(Paint.Align.CENTER);
+            canvas.drawText(title, x, y - radius * 2.2f, paint);
         }
+
+        @Override protected void onDraw(Canvas canvas) {
+            super.onDraw(canvas);
+            int panelW = rootLayout == null ? 0 : rootLayout.getWidth();
+            int panelH = rootLayout == null ? 0 : rootLayout.getHeight();
+            if (panelW <= 0 || panelH <= 0 || getWidth() <= dp(16) || getHeight() <= dp(16)) return;
+            StereoGeometry.Placement p = displayPlacement(true);
+            float unit = Math.min((getWidth() - dp(16f)) / (float) panelW,
+                    (getHeight() - dp(16f)) / (float) panelH);
+            if (unit <= 0f) return;
+            float left = (getWidth() - panelW * unit) * .5f;
+            float top = (getHeight() - panelH * unit) * .5f;
+            int save = canvas.save();
+            canvas.translate(left, top);
+            canvas.scale(unit, unit);
+            canvas.clipRect(0, 0, panelW, panelH);
+            paint.setStyle(Paint.Style.FILL);
+            paint.setColor(Color.BLACK);
+            canvas.drawRect(0, 0, panelW, panelH, paint);
+            box(canvas, p.leftEye, 0xff1a4c73, 0);
+            box(canvas, p.rightEye, 0xff204d52, 0);
+            box(canvas, p.visibleFrame, 0xff8ca4bc, 1.3f / unit);
+            box(canvas, p.divider, Color.BLACK, 0);
+            if (inside(p.leftEye, p.leftCenterX, p.centerY))
+                marker(canvas, p.leftCenterX, p.centerY, "L", 0xff6fd7ff, unit);
+            if (inside(p.rightEye, p.rightCenterX, p.centerY))
+                marker(canvas, p.rightCenterX, p.centerY, "R", 0xff91f6c6, unit);
+            box(canvas, p.divider, Color.BLACK, 0);
+            canvas.restoreToCount(save);
+            paint.setColor(0xff6c8198);
+            paint.setStrokeWidth(dp(1));
+            paint.setStyle(Paint.Style.STROKE);
+            canvas.drawRect(left, top, left + panelW * unit, top + panelH * unit, paint);
+        }
+    }
+
+    // A non-floating full-window host uses the window manager's measured
+    // safe area. A fixed-size Dialog based on the physical display can be
+    // translated by landscape cutout insets while retaining the old width,
+    // leaving a portion off-screen on Samsung/One UI.
+    private int[] settingsInsets(View view) {
+        int left = dp(12), top = dp(8), right = dp(12), bottom = dp(8);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && view.getRootWindowInsets() != null
+                && view.getRootWindowInsets().getDisplayCutout() != null) {
+            android.view.DisplayCutout cutout = view.getRootWindowInsets().getDisplayCutout();
+            int side = Math.max(cutout.getSafeInsetLeft(), cutout.getSafeInsetRight());
+            int vertical = Math.max(cutout.getSafeInsetTop(), cutout.getSafeInsetBottom());
+            left += side;
+            right += side;
+            top += vertical;
+            bottom += vertical;
+        }
+        return new int[] {left, top, right, bottom};
     }
 
     private void showSettingsDialog() {
-        AlertDialog.Builder builder = new AlertDialog.Builder(this);
-        final ScrollView scroll = new ScrollView(this);
-        scroll.setFillViewport(true);
-        LinearLayout layout = new LinearLayout(this);
-        layout.setOrientation(LinearLayout.VERTICAL);
-        layout.setPadding(36, 26, 36, 26);
+        if (settingsDialog != null && settingsDialog.isShowing()) return;
+        Dialog dialog = new Dialog(this, android.R.style.Theme_Material_NoActionBar_Fullscreen);
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        SettingsPanel panel = new SettingsPanel(dialog);
+        settingsPanel = panel;
+        settingsDialog = dialog;
 
-        GradientDrawable bg = new GradientDrawable();
-        bg.setColor(Color.parseColor("#F50B101B"));
-        bg.setCornerRadius(28);
-        bg.setStroke(2, Color.parseColor("#6600D2FF"));
-        layout.setBackground(bg);
-
-        TextView title = new TextView(this);
-        title.setText(text(R.string.settings_title));
-        title.setTextColor(Color.parseColor("#38BDF8"));
-        title.setTextSize(14);
-        title.setTypeface(Typeface.SANS_SERIF, Typeface.BOLD);
-        title.setGravity(Gravity.CENTER);
-        title.setPadding(0, 0, 0, 14);
-        layout.addView(title);
-
-        // 1. Scale Row
-        TextView scaleLabel = new TextView(this);
-        scaleLabel.setTextColor(Color.WHITE);
-        scaleLabel.setTextSize(11);
-        scaleLabel.setTypeface(Typeface.MONOSPACE);
-        scaleLabel.setText(text(R.string.display_scale, Math.round(eyeScale * 100)));
-        layout.addView(scaleLabel);
-
-        LinearLayout scaleRow = new LinearLayout(this);
-        scaleRow.setOrientation(LinearLayout.HORIZONTAL);
-        scaleRow.setPadding(0, 4, 0, 10);
-
-        Button btnScaleMinus = createStyledButton(text(R.string.scale_minus), Color.parseColor("#37474F"));
-        Button btnScalePlus = createStyledButton(text(R.string.scale_plus), Color.parseColor("#37474F"));
-        scaleRow.addView(btnScaleMinus);
-        scaleRow.addView(btnScalePlus);
-        layout.addView(scaleRow);
-
-        // 2. UI Scale Row (Interface size)
-        TextView uiLabel = new TextView(this);
-        uiLabel.setTextColor(Color.WHITE);
-        uiLabel.setTextSize(11);
-        uiLabel.setTypeface(Typeface.MONOSPACE);
-        uiLabel.setText(text(R.string.hud_scale, Math.round(uiScale * 100)));
-        layout.addView(uiLabel);
-
-        LinearLayout uiRow = new LinearLayout(this);
-        uiRow.setOrientation(LinearLayout.HORIZONTAL);
-        uiRow.setPadding(0, 4, 0, 10);
-
-        Button btnUiMinus = createStyledButton(text(R.string.hud_minus), Color.parseColor("#37474F"));
-        Button btnUiPlus = createStyledButton(text(R.string.hud_plus), Color.parseColor("#37474F"));
-        uiRow.addView(btnUiMinus);
-        uiRow.addView(btnUiPlus);
-        layout.addView(uiRow);
-
-        // 3. Vertical Offset (Y)
-        TextView yLabel = new TextView(this);
-        yLabel.setTextColor(Color.WHITE);
-        yLabel.setTextSize(11);
-        yLabel.setTypeface(Typeface.MONOSPACE);
-        yLabel.setText(text(R.string.offset_y, eyeOffsetY));
-        layout.addView(yLabel);
-
-        LinearLayout yRow = new LinearLayout(this);
-        yRow.setOrientation(LinearLayout.HORIZONTAL);
-        yRow.setPadding(0, 4, 0, 10);
-
-        Button btnYUp = createStyledButton(text(R.string.offset_up), Color.parseColor("#37474F"));
-        Button btnYDown = createStyledButton(text(R.string.offset_down), Color.parseColor("#37474F"));
-        yRow.addView(btnYUp);
-        yRow.addView(btnYDown);
-        layout.addView(yRow);
-
-        // 4. IPD Separation (True Eye Optical Center Distance)
-        TextView ipdLabel = new TextView(this);
-        ipdLabel.setTextColor(Color.WHITE);
-        ipdLabel.setTextSize(11);
-        ipdLabel.setTypeface(Typeface.MONOSPACE);
-        float currentIpdMm = 63.0f + (eyeSepX / 12.0f);
-        ipdLabel.setText(text(R.string.ipd_value, currentIpdMm, eyeSepX));
-        layout.addView(ipdLabel);
-
-        LinearLayout ipdRow = new LinearLayout(this);
-        ipdRow.setOrientation(LinearLayout.HORIZONTAL);
-        ipdRow.setPadding(0, 4, 0, 10);
-
-        Button btnIpdMinus = createStyledButton(text(R.string.ipd_minus), Color.parseColor("#37474F"));
-        Button btnIpdPlus = createStyledButton(text(R.string.ipd_plus), Color.parseColor("#37474F"));
-        ipdRow.addView(btnIpdMinus);
-        ipdRow.addView(btnIpdPlus);
-        layout.addView(ipdRow);
-
-        // 5. Divider Width (Center Barrier Line)
-        TextView divLabel = new TextView(this);
-        divLabel.setTextColor(Color.WHITE);
-        divLabel.setTextSize(11);
-        divLabel.setTypeface(Typeface.MONOSPACE);
-        divLabel.setText(dividerLabel());
-        layout.addView(divLabel);
-
-        LinearLayout divRow = new LinearLayout(this);
-        divRow.setOrientation(LinearLayout.HORIZONTAL);
-        divRow.setPadding(0, 4, 0, 10);
-
-        Button btnDivMinus = createStyledButton(text(R.string.divider_minus), Color.parseColor("#37474F"));
-        Button btnDivPlus = createStyledButton(text(R.string.divider_plus), Color.parseColor("#37474F"));
-        divRow.addView(btnDivMinus);
-        divRow.addView(btnDivPlus);
-        layout.addView(divRow);
-
-        // 6. Kinect Camera Mode
-        Button btnCamMode = createStyledButton(text(R.string.camera_settings, getCamModeShortName(camMode)), Color.parseColor("#00838F"));
-        LinearLayout.LayoutParams camLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        camLp.topMargin = 4;
-        camLp.bottomMargin = 8;
-        btnCamMode.setLayoutParams(camLp);
-        layout.addView(btnCamMode);
-
-        // 7. Roll Inversion
-        Button btnRoll = createStyledButton(rollLabel(), rollColor());
-        LinearLayout.LayoutParams rollLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        rollLp.topMargin = 4;
-        rollLp.bottomMargin = 8;
-        btnRoll.setLayoutParams(rollLp);
-        layout.addView(btnRoll);
-
-        // 8. Auto-Recenter on Video Start Toggle
-        Button btnAutoRecenter = createStyledButton(autoRecenterLabel(),
-                autoRecenterOnVideo ? Color.parseColor("#0288D1") : Color.parseColor("#546E7A"));
-        LinearLayout.LayoutParams autoLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        autoLp.bottomMargin = 14;
-        btnAutoRecenter.setLayoutParams(autoLp);
-        layout.addView(btnAutoRecenter);
-
-        // 9. Action buttons: Recenter Now, Reset, Close
-        LinearLayout actRow = new LinearLayout(this);
-        actRow.setOrientation(LinearLayout.HORIZONTAL);
-        actRow.setGravity(Gravity.CENTER);
-
-        Button btnRecenterNow = createStyledButton(text(R.string.settings_center), Color.parseColor("#00B0FF"));
-        Button btnReset = createStyledButton(text(R.string.settings_reset), Color.parseColor("#D32F2F"));
-        Button btnClose = createStyledButton(text(R.string.settings_close), Color.parseColor("#455A64"));
-
-        actRow.addView(btnRecenterNow);
-        actRow.addView(btnReset);
-        actRow.addView(btnClose);
-        layout.addView(actRow);
-
-        scroll.addView(layout);
-        builder.setView(scroll);
-
-        final AlertDialog dialog = builder.create();
-        if (dialog.getWindow() != null) {
-            dialog.getWindow().setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+        FrameLayout host = new FrameLayout(this);
+        host.setClipChildren(true);
+        host.setClipToPadding(true);
+        int[] padding = settingsInsets(rootLayout);
+        host.setPadding(padding[0], padding[1], padding[2], padding[3]);
+        host.addView(panel.contentView, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT, Gravity.CENTER));
+        host.setOnApplyWindowInsetsListener((view, insets) -> {
+            int l = dp(12), t = dp(8), r = dp(12), b = dp(8);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && insets.getDisplayCutout() != null) {
+                android.view.DisplayCutout cutout = insets.getDisplayCutout();
+                int side = Math.max(cutout.getSafeInsetLeft(), cutout.getSafeInsetRight());
+                int vertical = Math.max(cutout.getSafeInsetTop(), cutout.getSafeInsetBottom());
+                l += side; r += side; t += vertical; b += vertical;
+            }
+            if (view.getPaddingLeft() != l || view.getPaddingTop() != t
+                    || view.getPaddingRight() != r || view.getPaddingBottom() != b)
+                view.setPadding(l, t, r, b);
+            return insets;
+        });
+        dialog.setContentView(host);
+        dialog.setOnDismissListener(d -> {
+            if (settingsDialog == dialog) {
+                settingsDialog = null;
+                settingsPanel = null;
+            }
+            hudHideTime = System.currentTimeMillis() + 10000;
+            enableImmersiveMode();
+        });
+        Window window = dialog.getWindow();
+        if (window != null) {
+            window.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+            window.addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND | WindowManager.LayoutParams.FLAG_FULLSCREEN);
+            window.setDimAmount(.15f);
+            WindowManager.LayoutParams attrs = window.getAttributes();
+            attrs.width = WindowManager.LayoutParams.MATCH_PARENT;
+            attrs.height = WindowManager.LayoutParams.MATCH_PARENT;
+            attrs.gravity = Gravity.FILL;
+            attrs.x = 0;
+            attrs.y = 0;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P)
+                attrs.layoutInDisplayCutoutMode = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+                        ? WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+                        : WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+            window.setAttributes(attrs);
+            window.getDecorView().setSystemUiVisibility(getWindow().getDecorView().getSystemUiVisibility());
         }
-
-        new SettingsDialogController(this, dialog, scroll, scaleLabel, uiLabel, yLabel, ipdLabel, divLabel,
-                btnRoll, btnAutoRecenter, btnCamMode, btnScaleMinus, btnScalePlus,
-                btnUiMinus, btnUiPlus, btnYUp, btnYDown, btnIpdMinus, btnIpdPlus,
-                btnDivMinus, btnDivPlus, btnRecenterNow, btnReset, btnClose);
-
         dialog.show();
-        updateDialogSize(dialog, scroll);
+        if (window != null) {
+            // MATCH_PARENT is resolved against this dialog window, never the physical panel.
+            window.setLayout(WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT);
+            window.setGravity(Gravity.FILL);
+            window.getDecorView().setSystemUiVisibility(getWindow().getDecorView().getSystemUiVisibility());
+        }
+        host.requestApplyInsets();
+        panel.refresh();
     }
 
-    public void updateDialogSize(AlertDialog dialog, View scroll) {
-        if (dialog == null || dialog.getWindow() == null) return;
-        int screenW = getResources().getDisplayMetrics().widthPixels;
-        int screenH = getResources().getDisplayMetrics().heightPixels;
-        int targetW = Math.min((int)(screenW * 0.72f), 1450);
-        int targetH = Math.min((int)(screenH * 0.88f), 940);
-        dialog.getWindow().setLayout(targetW, targetH);
-        if (scroll != null) {
-            scroll.setScaleX(1.0f);
-            scroll.setScaleY(1.0f);
+    /** One accessible checkable target with separate, measured label/chip.
+     * A native Switch in the legacy Android theme can draw its text directly
+     * over the settings label on some One UI devices.
+     */
+    private final class ToggleRow extends LinearLayout implements Checkable {
+        private final String title;
+        private final TextView chip;
+        private boolean checked;
+
+        ToggleRow(int labelRes, boolean initial) {
+            super(MainActivity.this);
+            title = text(labelRes);
+            setOrientation(HORIZONTAL);
+            setGravity(Gravity.CENTER_VERTICAL);
+            setPadding(dp(9), dp(3), dp(6), dp(3));
+            setMinimumHeight(dp(54));
+            setFocusable(true);
+            setClickable(true);
+            setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_YES);
+            setBackground(new RippleDrawable(ColorStateList.valueOf(0x33ffffff),
+                    rounded(UI_CARD, UI_BORDER, 9), rounded(Color.WHITE, 0, 9)));
+
+            TextView labelView = label(title, 14, UI_TEXT, true);
+            labelView.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+            LinearLayout.LayoutParams labelLp = new LinearLayout.LayoutParams(0,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            labelLp.rightMargin = dp(10);
+            addView(labelView, labelLp);
+
+            chip = label("", 14, UI_TEXT, true);
+            chip.setGravity(Gravity.CENTER);
+            chip.setMinHeight(dp(48));
+            chip.setMinWidth(dp(70));
+            chip.setPadding(dp(10), dp(3), dp(10), dp(3));
+            chip.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+            addView(chip, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT));
+            setChecked(initial);
+        }
+
+        @Override public boolean isChecked() { return checked; }
+        @Override public void toggle() { setChecked(!checked); }
+        @Override public void setChecked(boolean value) {
+            checked = value;
+            setSelected(value);
+            String state = text(value ? R.string.ui_toggle_on : R.string.ui_toggle_off);
+            setTextIfChanged(chip, state);
+            chip.setBackground(rounded(value ? UI_OK : 0xff29374b, UI_BORDER, 8));
+            setContentDescription(title + ": " + state);
+        }
+        @Override public void onInitializeAccessibilityNodeInfo(AccessibilityNodeInfo info) {
+            super.onInitializeAccessibilityNodeInfo(info);
+            info.setClassName("android.widget.Switch");
+            info.setCheckable(true);
+            info.setChecked(checked);
+        }
+        @Override public void onInitializeAccessibilityEvent(AccessibilityEvent event) {
+            super.onInitializeAccessibilityEvent(event);
+            event.setClassName("android.widget.Switch");
+            event.setChecked(checked);
         }
     }
 
-    static class SettingsDialogController implements View.OnClickListener {
-        final MainActivity act;
-        final AlertDialog dialog;
-        final ScrollView scroll;
-        final TextView scaleLabel;
-        final TextView uiLabel;
-        final TextView yLabel;
-        final TextView ipdLabel;
-        final TextView divLabel;
-        final Button btnRoll;
-        final Button btnAutoRecenter;
-        final Button btnCamMode;
-        final Button btnScaleMinus;
-        final Button btnScalePlus;
-        final Button btnUiMinus;
-        final Button btnUiPlus;
-        final Button btnYUp;
-        final Button btnYDown;
-        final Button btnIpdMinus;
-        final Button btnIpdPlus;
-        final Button btnDivMinus;
-        final Button btnDivPlus;
-        final Button btnRecenterNow;
-        final Button btnReset;
-        final Button btnClose;
+    private final class SettingsPanel {
+        final Dialog dialog;
+        final LinearLayout root;
+        final View contentView;
+        final CalibrationPreview preview;
+        final TextView previewInfo;
+        final TextView notice;
+        final ArrayList<AdjustmentRow> adjustments = new ArrayList<>();
+        final ToggleRow linkScale;
+        final ToggleRow roll;
+        final ToggleRow auto;
+        final ToggleRow flip;
+        final Button camera;
+        final Button livePreview;
+        final TextView shiftStatus, cameraStatus;
+        boolean refreshing;
 
-        SettingsDialogController(MainActivity act, AlertDialog dialog, ScrollView scroll,
-                                 TextView scaleLabel, TextView uiLabel, TextView yLabel, TextView ipdLabel, TextView divLabel,
-                                 Button btnRoll, Button btnAutoRecenter, Button btnCamMode,
-                                 Button btnScaleMinus, Button btnScalePlus,
-                                 Button btnUiMinus, Button btnUiPlus,
-                                 Button btnYUp, Button btnYDown,
-                                 Button btnIpdMinus, Button btnIpdPlus,
-                                 Button btnDivMinus, Button btnDivPlus,
-                                 Button btnRecenterNow, Button btnReset, Button btnClose) {
-            this.act = act;
+        SettingsPanel(Dialog dialog) {
             this.dialog = dialog;
-            this.scroll = scroll;
-            this.scaleLabel = scaleLabel;
-            this.uiLabel = uiLabel;
-            this.yLabel = yLabel;
-            this.ipdLabel = ipdLabel;
-            this.divLabel = divLabel;
-            this.btnRoll = btnRoll;
-            this.btnAutoRecenter = btnAutoRecenter;
-            this.btnCamMode = btnCamMode;
-            this.btnScaleMinus = btnScaleMinus;
-            this.btnScalePlus = btnScalePlus;
-            this.btnUiMinus = btnUiMinus;
-            this.btnUiPlus = btnUiPlus;
-            this.btnYUp = btnYUp;
-            this.btnYDown = btnYDown;
-            this.btnIpdMinus = btnIpdMinus;
-            this.btnIpdPlus = btnIpdPlus;
-            this.btnDivMinus = btnDivMinus;
-            this.btnDivPlus = btnDivPlus;
-            this.btnRecenterNow = btnRecenterNow;
-            this.btnReset = btnReset;
-            this.btnClose = btnClose;
+            root = column();
+            root.setPadding(dp(12), dp(8), dp(12), dp(8));
+            root.setBackground(rounded(UI_BG, UI_BORDER, 16));
+            float systemFont = Math.max(1f, getResources().getConfiguration().fontScale);
+            int[] safe = settingsInsets(rootLayout);
+            int usableWidth = Math.max(0, rootLayout.getWidth() - safe[0] - safe[2]);
+            int usableHeight = Math.max(0, rootLayout.getHeight() - safe[1] - safe[3]);
+            boolean wide = usableWidth >= dp(620 * Math.min(systemFont, 1.35f))
+                    && usableHeight >= dp(275 * systemFont);
+            if (wide) {
+                contentView = root;
+            } else {
+                // On tiny landscape viewports or large text, avoid a fixed header/footer
+                // consuming the entire weighted body. Everything lives in one scroll view.
+                ScrollView entirePanel = new ScrollView(MainActivity.this);
+                entirePanel.setFillViewport(false);
+                entirePanel.setVerticalScrollBarEnabled(true);
+                entirePanel.addView(root, new ScrollView.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+                contentView = entirePanel;
+            }
+            TextView title = label(text(R.string.settings_title), 18, UI_TEXT, true);
+            title.setPadding(dp(3), 0, 0, dp(3));
+            root.addView(title);
 
-            btnScaleMinus.setOnClickListener(this);
-            btnScalePlus.setOnClickListener(this);
-            btnUiMinus.setOnClickListener(this);
-            btnUiPlus.setOnClickListener(this);
-            btnYUp.setOnClickListener(this);
-            btnYDown.setOnClickListener(this);
-            btnIpdMinus.setOnClickListener(this);
-            btnIpdPlus.setOnClickListener(this);
-            btnDivMinus.setOnClickListener(this);
-            btnDivPlus.setOnClickListener(this);
-            btnCamMode.setOnClickListener(this);
-            btnRoll.setOnClickListener(this);
-            btnAutoRecenter.setOnClickListener(this);
-            btnRecenterNow.setOnClickListener(this);
-            btnReset.setOnClickListener(this);
-            btnClose.setOnClickListener(this);
+            LinearLayout body = row();
+            root.addView(body, wide ? new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+                    : new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+            ScrollView controlsScroll = new ScrollView(MainActivity.this);
+            controlsScroll.setFillViewport(false);
+            controlsScroll.setClipToPadding(true);
+            controlsScroll.setVerticalScrollBarEnabled(true);
+            LinearLayout controls = column();
+            controls.setPadding(dp(4), 0, dp(6), 0);
+            if (wide) controlsScroll.addView(controls, new ScrollView.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+            LinearLayout diagram = column();
+            diagram.setPadding(dp(8), dp(7), dp(8), dp(7));
+            diagram.setBackground(rounded(UI_CARD, UI_BORDER, 12));
+            TextView diagramTitle = label(text(R.string.ui_preview_title), 15, UI_TEXT, true);
+            diagram.addView(diagramTitle);
+            preview = new CalibrationPreview();
+            previewInfo = label("", 12, UI_MUTED, false);
+            livePreview = createStyledButton(text(R.string.ui_live_preview), UI_CARD);
+            livePreview.setOnClickListener(v -> {
+                if (!receivingVideo(System.currentTimeMillis())) return;
+                dialog.dismiss();
+                setHudVisibility(false);
+                hudHideTime = 0;
+            });
+            if (wide) {
+                diagram.addView(preview, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
+                diagram.addView(previewInfo);
+                diagram.addView(livePreview);
+                LinearLayout.LayoutParams left = new LinearLayout.LayoutParams(0,
+                        ViewGroup.LayoutParams.MATCH_PARENT, 1f);
+                left.rightMargin = dp(8);
+                body.addView(diagram, left);
+                body.addView(controlsScroll, new LinearLayout.LayoutParams(0,
+                        ViewGroup.LayoutParams.MATCH_PARENT, 1.25f));
+            } else {
+                body.addView(controls, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT));
+                diagram.addView(preview, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(112)));
+                diagram.addView(previewInfo);
+                diagram.addView(livePreview);
+                controls.addView(diagram);
+            }
+
+            addSection(controls, R.string.ui_optics_section);
+            addAdjustment(controls, R.string.ui_picture_scale, 50, 150, 5,
+                    () -> Math.round(eyeScale * 100), v -> eyeScale = v / 100f, "%", false);
+            addAdjustment(controls, R.string.ui_vertical_offset, -400, 400, 10,
+                    () -> eyeOffsetY, v -> eyeOffsetY = v, " px", true);
+            addAdjustment(controls, R.string.ui_eye_shift, -100, 100, 2,
+                    () -> eyeSepX, v -> { eyeSepX = v; VRFusionService.sendUdpToDriver("SET_IPD_SHIFT " + v); },
+                    " px", true);
+            addAdjustment(controls, R.string.ui_screen_divider, 0, 200, 2,
+                    () -> dividerWidth, v -> dividerWidth = v, " px", false);
+            shiftStatus = label("", 11, UI_MUTED, false);
+            controls.addView(shiftStatus);
+            addHint(controls, R.string.ui_eye_shift_hint);
+            linkScale = addSwitch(controls, R.string.ui_link_render_scale, linkRenderScale, value -> {
+                linkRenderScale = value;
+                saveDisplaySettings();
+            });
+            addHint(controls, R.string.ui_link_render_hint);
+
+            addSection(controls, R.string.ui_interface_section);
+            addAdjustment(controls, R.string.ui_hud_scale, 50, 160, 5,
+                    () -> Math.round(uiScale * 100), v -> uiScale = v / 100f, "%", false);
+
+            addSection(controls, R.string.ui_tracking_section);
+            roll = addSwitch(controls, R.string.ui_roll_inversion, VRFusionService.invertRoll, value -> {
+                VRFusionService.invertRoll = value;
+                saveDisplaySettings();
+            });
+            flip = addSwitch(controls, R.string.ui_flip_orientation, VRFusionService.flipYaw180, value -> {
+                VRFusionService.flipYaw180 = value;
+                VRFusionService.requestRecenter();
+                saveDisplaySettings();
+                refreshControlStates();
+            });
+            auto = addSwitch(controls, R.string.ui_auto_recenter, autoRecenterOnVideo, value -> {
+                autoRecenterOnVideo = value;
+                if (!value) cancelVideoRecenter();
+                saveDisplaySettings();
+            });
+            addSection(controls, R.string.ui_camera_requested);
+            camera = createStyledButton("", UI_CARD);
+            camera.setOnClickListener(v -> showCameraPicker());
+            controls.addView(camera, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT));
+            cameraStatus = label("", 11, UI_MUTED, false);
+            controls.addView(cameraStatus);
+            addHint(controls, R.string.ui_camera_hint);
+
+            notice = label(text(R.string.ui_calibration_hint), 11, UI_MUTED, false);
+            notice.setMaxLines(2);
+            notice.setPadding(dp(3), dp(3), dp(3), 0);
+            root.addView(notice);
+            LinearLayout footer = row();
+            Button recenter = createStyledButton(text(R.string.settings_center), UI_CARD);
+            recenter.setOnClickListener(v -> {
+                VRFusionService.requestRecenter();
+                showCenteredNotice(text(R.string.view_recentered));
+            });
+            Button reset = createStyledButton(text(R.string.settings_reset), UI_WARN);
+            reset.setOnClickListener(v -> resetDisplayDefaults());
+            Button close = createStyledButton(text(R.string.settings_close), UI_ACCENT);
+            close.setOnClickListener(v -> dialog.dismiss());
+            addWeighted(footer, recenter, 1f);
+            addWeighted(footer, reset, 1f);
+            addWeighted(footer, close, 1.2f);
+            root.addView(footer);
         }
 
-        @Override
-        public void onClick(View v) {
-            if (v == btnScaleMinus) {
-                act.eyeScale = Math.max(0.70f, Math.round((act.eyeScale - 0.05f) * 100.0f) / 100.0f);
-                scaleLabel.setText(act.text(R.string.display_scale, Math.round(act.eyeScale * 100)));
-                act.applyDisplaySettings();
-                act.saveDisplaySettings();
-            } else if (v == btnScalePlus) {
-                act.eyeScale = Math.min(1.50f, Math.round((act.eyeScale + 0.05f) * 100.0f) / 100.0f);
-                scaleLabel.setText(act.text(R.string.display_scale, Math.round(act.eyeScale * 100)));
-                act.applyDisplaySettings();
-                act.saveDisplaySettings();
-            } else if (v == btnUiMinus) {
-                act.uiScale = Math.max(0.60f, Math.round((act.uiScale - 0.10f) * 100.0f) / 100.0f);
-                uiLabel.setText(act.text(R.string.hud_scale, Math.round(act.uiScale * 100)));
-                act.updateDialogSize(dialog, scroll);
-                act.applyDisplaySettings();
-                act.saveDisplaySettings();
-            } else if (v == btnUiPlus) {
-                act.uiScale = Math.min(1.60f, Math.round((act.uiScale + 0.10f) * 100.0f) / 100.0f);
-                uiLabel.setText(act.text(R.string.hud_scale, Math.round(act.uiScale * 100)));
-                act.updateDialogSize(dialog, scroll);
-                act.applyDisplaySettings();
-                act.saveDisplaySettings();
-            } else if (v == btnYUp) {
-                act.eyeOffsetY = Math.max(-300, act.eyeOffsetY - 10);
-                yLabel.setText(act.text(R.string.offset_y, act.eyeOffsetY));
-                act.applyDisplaySettings();
-                act.saveDisplaySettings();
-            } else if (v == btnYDown) {
-                act.eyeOffsetY = Math.min(300, act.eyeOffsetY + 10);
-                yLabel.setText(act.text(R.string.offset_y, act.eyeOffsetY));
-                act.applyDisplaySettings();
-                act.saveDisplaySettings();
-            } else if (v == btnIpdMinus) {
-                act.eyeSepX = Math.max(-100, act.eyeSepX - 6);
-                float ipdMm = 63.0f + (act.eyeSepX / 12.0f);
-                ipdLabel.setText(act.text(R.string.ipd_value, ipdMm, act.eyeSepX));
-                act.applyDisplaySettings();
-                act.saveDisplaySettings();
-                VRFusionService.sendUdpToDriver("SET_IPD_SHIFT " + act.eyeSepX);
-            } else if (v == btnIpdPlus) {
-                act.eyeSepX = Math.min(100, act.eyeSepX + 6);
-                float ipdMm = 63.0f + (act.eyeSepX / 12.0f);
-                ipdLabel.setText(act.text(R.string.ipd_value, ipdMm, act.eyeSepX));
-                act.applyDisplaySettings();
-                act.saveDisplaySettings();
-                VRFusionService.sendUdpToDriver("SET_IPD_SHIFT " + act.eyeSepX);
-            } else if (v == btnDivMinus) {
-                act.dividerWidth = Math.max(0, act.dividerWidth - 2);
-                divLabel.setText(act.dividerLabel());
-                act.applyDisplaySettings();
-                act.saveDisplaySettings();
-            } else if (v == btnDivPlus) {
-                act.dividerWidth = Math.min(100, act.dividerWidth + 2);
-                divLabel.setText(act.dividerLabel());
-                act.applyDisplaySettings();
-                act.saveDisplaySettings();
-            } else if (v == btnCamMode) {
-                act.cycleCamMode();
-                btnCamMode.setText(act.text(R.string.camera_settings, act.getCamModeShortName(camMode)));
-            } else if (v == btnRoll) {
-                VRFusionService.invertRoll = !VRFusionService.invertRoll;
-                btnRoll.setText(act.rollLabel());
-                GradientDrawable gd = new GradientDrawable();
-                gd.setColor(rollColor());
-                gd.setCornerRadius(14);
-                btnRoll.setBackground(gd);
-                act.saveDisplaySettings();
-            } else if (v == btnAutoRecenter) {
-                act.autoRecenterOnVideo = !act.autoRecenterOnVideo;
-                btnAutoRecenter.setText(act.autoRecenterLabel());
-                GradientDrawable gd = new GradientDrawable();
-                gd.setColor(act.autoRecenterOnVideo ? Color.parseColor("#0288D1") : Color.parseColor("#546E7A"));
-                gd.setCornerRadius(14);
-                btnAutoRecenter.setBackground(gd);
-                act.saveDisplaySettings();
-            } else if (v == btnRecenterNow) {
-                VRFusionService.requestRecenter();
-                act.showCenteredNotice(act.text(R.string.view_recentered));
-            } else if (v == btnReset) {
-                act.eyeScale = 1.0f;
-                act.uiScale = 1.0f;
-                act.eyeOffsetY = 0;
-                act.dividerWidth = 0;
-                act.eyeSepX = 0;
-                camMode = 0;
-                VRFusionService.invertRoll = false;
-                act.autoRecenterOnVideo = true;
-                scaleLabel.setText(act.text(R.string.display_scale, Math.round(act.eyeScale * 100)));
-                uiLabel.setText(act.text(R.string.hud_scale, Math.round(act.uiScale * 100)));
-                yLabel.setText(act.text(R.string.offset_y, act.eyeOffsetY));
-                ipdLabel.setText(act.text(R.string.ipd_value, 63.0f, act.eyeSepX));
-                divLabel.setText(act.dividerLabel());
-                btnCamMode.setText(act.text(R.string.camera_settings, act.getCamModeShortName(camMode)));
-                btnRoll.setText(act.rollLabel());
-                GradientDrawable gdRoll = new GradientDrawable();
-                gdRoll.setColor(rollColor());
-                gdRoll.setCornerRadius(14);
-                btnRoll.setBackground(gdRoll);
-                btnAutoRecenter.setText(act.autoRecenterLabel());
-                GradientDrawable gdAuto = new GradientDrawable();
-                gdAuto.setColor(Color.parseColor("#0288D1"));
-                gdAuto.setCornerRadius(14);
-                btnAutoRecenter.setBackground(gdAuto);
-                act.updateDialogSize(dialog, scroll);
-                act.applyDisplaySettings();
-                act.saveDisplaySettings();
-                act.updateCamButtonState();
-                VRFusionService.sendUdpToDriver("SET_IPD_SHIFT 0");
-                VRFusionService.sendUdpToDriver("SET_CAM_MODE 0");
-            } else if (v == btnClose) {
-                dialog.dismiss();
-                act.enableImmersiveMode();
+        void addSection(LinearLayout parent, int id) {
+            TextView section = label(text(id), 13, 0xff87c7fe, true);
+            section.setPadding(dp(3), dp(8), 0, dp(2));
+            parent.addView(section);
+        }
+        void addHint(LinearLayout parent, int id) {
+            TextView hint = label(text(id), 11, UI_MUTED, false);
+            hint.setPadding(dp(4), dp(2), dp(4), dp(4));
+            parent.addView(hint);
+        }
+        ToggleRow addSwitch(LinearLayout parent, int id, boolean initial,
+                            java.util.function.Consumer<Boolean> setter) {
+            ToggleRow toggle = new ToggleRow(id, initial);
+            toggle.setOnClickListener(v -> {
+                if (!refreshing) {
+                    toggle.toggle();
+                    setter.accept(toggle.isChecked());
+                }
+            });
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            lp.topMargin = dp(3);
+            lp.bottomMargin = dp(3);
+            parent.addView(toggle, lp);
+            return toggle;
+        }
+        void addAdjustment(LinearLayout parent, int id, int min, int max, int step,
+                           IntSupplier get, IntConsumer set, String unit, boolean signed) {
+            AdjustmentRow adjustment = new AdjustmentRow(id, min, max, step, get, set, unit, signed);
+            adjustments.add(adjustment);
+            parent.addView(adjustment.layout, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT));
+        }
+        void refresh() {
+            refreshing = true;
+            for (AdjustmentRow adjustment : adjustments) adjustment.refresh();
+            refreshing = false;
+            refreshSwitchStates();
+            setTextIfChanged(previewInfo, text(R.string.ui_preview_size,
+                    rootLayout.getWidth(), rootLayout.getHeight(), videoSize.width, videoSize.height));
+            preview.invalidate();
+        }
+        void refreshSwitchStates() {
+            refreshing = true;
+            livePreview.setEnabled(receivingVideo(System.currentTimeMillis()));
+            if (linkScale.isChecked() != linkRenderScale) linkScale.setChecked(linkRenderScale);
+            if (roll.isChecked() != VRFusionService.invertRoll) roll.setChecked(VRFusionService.invertRoll);
+            if (flip.isChecked() != VRFusionService.flipYaw180) flip.setChecked(VRFusionService.flipYaw180);
+            if (auto.isChecked() != autoRecenterOnVideo) auto.setChecked(autoRecenterOnVideo);
+            setTextIfChanged(camera, getCamModeFullName(camMode));
+            camera.setEnabled(hasCameraDestination() && ((preferredDoviP81 == null && !doviP81Active()) || camMode != 0));
+            camera.setContentDescription(text(R.string.ui_camera_requested) + ": " + getCamModeFullName(camMode));
+            int appliedShift = VRFusionService.getAppliedEyeShift();
+            setTextIfChanged(shiftStatus, appliedShift == Integer.MIN_VALUE
+                    ? text(R.string.ui_driver_pending)
+                    : text(R.string.ui_driver_shift, appliedShift));
+            int appliedCam = VRFusionService.getCameraAppliedMode();
+            String status = !hasCameraDestination() ? text(R.string.ui_camera_requires_tracking)
+                    : (preferredDoviP81 != null || doviP81Active()) ? text(R.string.ui_camera_dovi)
+                    : appliedCam < 0 ? text(R.string.ui_driver_pending)
+                    : appliedCam == 0 ? text(R.string.ui_camera_driver_off)
+                    : text(VRFusionService.isCameraReady() ? R.string.ui_camera_driver_ready : R.string.ui_camera_driver_waiting,
+                            getCamModeShortName(appliedCam));
+            setTextIfChanged(cameraStatus, status);
+            refreshing = false;
+        }
+
+        final class AdjustmentRow {
+            final LinearLayout layout;
+            final TextView value;
+            final SeekBar slider;
+            final Button minus, plus;
+            final int min, max, step;
+            final IntSupplier get;
+            final IntConsumer set;
+            final String unit;
+            final boolean signed;
+            AdjustmentRow(int id, int min, int max, int step, IntSupplier get, IntConsumer set,
+                          String unit, boolean signed) {
+                this.min = min; this.max = max; this.step = step; this.get = get; this.set = set;
+                this.unit = unit; this.signed = signed;
+                layout = column();
+                layout.setPadding(dp(2), dp(2), dp(2), dp(3));
+                LinearLayout header = row();
+                TextView name = label(text(id), 13, UI_TEXT, true);
+                addWeighted(header, name, 1);
+                value = label("", 13, 0xff94d3ff, true);
+                value.setGravity(Gravity.END);
+                header.addView(value);
+                layout.addView(header);
+                LinearLayout adjust = row();
+                minus = createStyledButton("-", UI_CARD);
+                plus = createStyledButton("+", UI_CARD);
+                minus.setContentDescription(text(R.string.ui_decrease, text(id)));
+                plus.setContentDescription(text(R.string.ui_increase, text(id)));
+                adjust.addView(minus, new LinearLayout.LayoutParams(dp(48), dp(48)));
+                slider = new SeekBar(MainActivity.this);
+                slider.setContentDescription(text(id));
+                slider.setMax(max - min);
+                slider.setPadding(dp(8), 0, dp(8), 0);
+                slider.setProgressTintList(ColorStateList.valueOf(0xff6cb8f7));
+                slider.setThumbTintList(ColorStateList.valueOf(0xff94d3ff));
+                adjust.addView(slider, new LinearLayout.LayoutParams(0, dp(48), 1f));
+                adjust.addView(plus, new LinearLayout.LayoutParams(dp(48), dp(48)));
+                layout.addView(adjust);
+                minus.setOnClickListener(v -> change(get.getAsInt() - step));
+                plus.setOnClickListener(v -> change(get.getAsInt() + step));
+                slider.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+                    public void onProgressChanged(SeekBar bar, int progress, boolean fromUser) {
+                        if (fromUser && !refreshing) change(min + progress);
+                    }
+                    public void onStartTrackingTouch(SeekBar bar) {}
+                    public void onStopTrackingTouch(SeekBar bar) {}
+                });
+            }
+            void change(int requested) {
+                int next = Math.max(min, Math.min(max, requested));
+                if (next == get.getAsInt()) return;
+                set.accept(next);
+                applyDisplaySettings();
+                saveDisplaySettings();
+            }
+            void refresh() {
+                int current = Math.max(min, Math.min(max, get.getAsInt()));
+                if (slider.getProgress() != current - min) slider.setProgress(current - min);
+                setTextIfChanged(value, (signed && current > 0 ? "+" : "") + current + unit);
+                value.setContentDescription(value.getText());
+                minus.setEnabled(current > min);
+                plus.setEnabled(current < max);
             }
         }
+    }
+
+    private void resetDisplayDefaults() {
+        eyeScale = 1f;
+        uiScale = 1f;
+        eyeOffsetY = dividerWidth = eyeSepX = 0;
+        linkRenderScale = true;
+        VRFusionService.invertRoll = false;
+        VRFusionService.flipYaw180 = false;
+        autoRecenterOnVideo = true;
+        selectCamMode(0, true);
+        VRFusionService.sendUdpToDriver("SET_IPD_SHIFT 0");
+        VRFusionService.requestRecenter();
+        applyDisplaySettings();
+        saveDisplaySettings();
+        refreshControlStates();
+        showCenteredNotice(text(R.string.settings_reset_notice));
     }
 
     private void makeCurrentActivity() {
         MainActivity previous = activeMainActivity;
-        if (previous != null && previous != this) previous.stopVideoReceiver();
+        if (previous != null && previous != this) {
+            previous.stopVideoReceiver();
+            previous.stopDiscovery();
+        }
         activeMainActivity = this;
+    }
+
+    @Override
+    protected void onStart() {
+        super.onStart();
+        // Discovery is available while the app is visible, even without tracking.
+        // It never starts the tracking service or requests any sensor/mic.
+        discoveryVisible = true;
+        makeCurrentActivity();
+        ensureDiscovery();
+    }
+
+    private void ensureDiscovery() {
+        if (discoveryVisible && activeMainActivity == this && discoveryResponder == null) {
+            discoveryResponder = new ForegroundDiscoveryResponder(this);
+            discoveryResponder.start();
+        }
+    }
+
+    private void stopDiscovery() {
+        ForegroundDiscoveryResponder old = discoveryResponder;
+        discoveryResponder = null;
+        if (old != null) old.close();
+    }
+
+    @Override
+    protected void onStop() {
+        discoveryVisible = false;
+        stopDiscovery();
+        super.onStop();
     }
 
     @Override
     protected void onResume() {
         super.onResume();
         makeCurrentActivity(); // a previous Activity can return from the back stack
+        ensureDiscovery(); // handles an overlapping visible Activity returning to the foreground
         videoResumed = true;
         startVideoReceiver();
         updateStartButton();
@@ -1386,7 +1945,11 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
 
     @Override
     protected void onDestroy() {
+        discoveryVisible = false;
+        stopDiscovery();
         if (activeMainActivity == this) activeMainActivity = null;
+        if (cameraDialog != null) cameraDialog.dismiss();
+        if (settingsDialog != null) settingsDialog.dismiss();
         stopVideoReceiver();
         if (uiHandler != null) uiHandler.removeCallbacksAndMessages(null);
         super.onDestroy();
@@ -1417,7 +1980,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         SetEyeScaleTask(MainActivity act, float scale) { this.act = act; this.scale = scale; }
         @Override
         public void run() {
-            act.eyeScale = Math.max(0.5f, Math.min(1.5f, scale));
+            if (activeMainActivity != act) return;
+            act.eyeScale = StereoGeometry.clampPictureScale(scale);
             act.applyDisplaySettings();
             act.saveDisplaySettings();
         }
@@ -1429,7 +1993,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         SetOffsetYTask(MainActivity act, int offY) { this.act = act; this.offY = offY; }
         @Override
         public void run() {
-            act.eyeOffsetY = Math.max(-400, Math.min(400, offY));
+            if (activeMainActivity != act) return;
+            act.eyeOffsetY = StereoGeometry.clampVerticalOffset(offY);
             act.applyDisplaySettings();
             act.saveDisplaySettings();
         }
@@ -1441,7 +2006,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         SetUiScaleTask(MainActivity act, float ui) { this.act = act; this.ui = ui; }
         @Override
         public void run() {
-            act.uiScale = Math.max(0.5f, Math.min(1.6f, ui));
+            if (activeMainActivity != act) return;
+            act.uiScale = StereoGeometry.clampHudScale(ui);
             act.applyDisplaySettings();
             act.saveDisplaySettings();
         }
@@ -1453,7 +2019,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         SetDividerTask(MainActivity act, int div) { this.act = act; this.div = div; }
         @Override
         public void run() {
-            act.dividerWidth = Math.max(0, Math.min(200, div));
+            if (activeMainActivity != act) return;
+            act.dividerWidth = StereoGeometry.clampDivider(div);
             act.applyDisplaySettings();
             act.saveDisplaySettings();
         }
@@ -1465,7 +2032,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         SetIpdShiftTask(MainActivity act, int shift) { this.act = act; this.shift = shift; }
         @Override
         public void run() {
-            act.eyeSepX = Math.max(-100, Math.min(100, shift));
+            if (activeMainActivity != act) return;
+            act.eyeSepX = StereoGeometry.clampEyeShift(shift);
             act.applyDisplaySettings();
             act.saveDisplaySettings();
         }
@@ -1476,6 +2044,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         ToggleHudTask(MainActivity act) { this.act = act; }
         @Override
         public void run() {
+            if (activeMainActivity != act) return;
             act.toggleHud();
         }
     }
@@ -1483,24 +2052,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     static class ResetDefaultsTask implements Runnable {
         private final MainActivity act;
         ResetDefaultsTask(MainActivity act) { this.act = act; }
-        @Override
-        public void run() {
-            act.eyeScale = 1.0f;
-            act.uiScale = 1.0f;
-            act.eyeOffsetY = 0;
-            act.dividerWidth = 0;
-            act.eyeSepX = 0;
-            camMode = 0;
-            VRFusionService.invertRoll = false;
-            VRFusionService.flipYaw180 = false;
-            VRFusionService.requestRecenter();
-            act.applyDisplaySettings();
-            act.saveDisplaySettings();
-            act.updateCamButtonState();
-            VRFusionService.sendUdpToDriver("SET_IPD_SHIFT 0");
-            VRFusionService.sendUdpToDriver("SET_CAM_MODE 0");
-            act.showCenteredNotice(act.text(R.string.settings_reset_notice));
-        }
+        @Override public void run() { if (activeMainActivity == act) act.resetDisplayDefaults(); }
     }
 
     public static void setRemoteEyeScale(float scale) {
@@ -1509,7 +2061,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         } else if (VRFusionService.activeService != null) {
             try {
                 VRFusionService.activeService.getSharedPreferences("vr_settings", MODE_PRIVATE)
-                    .edit().putFloat("eye_scale", Math.max(0.5f, Math.min(1.5f, scale))).apply();
+                    .edit().putFloat("eye_scale", StereoGeometry.clampPictureScale(scale)).apply();
             } catch (Throwable ignored) {}
         }
     }
@@ -1520,7 +2072,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         } else if (VRFusionService.activeService != null) {
             try {
                 VRFusionService.activeService.getSharedPreferences("vr_settings", MODE_PRIVATE)
-                    .edit().putInt("eye_offset_y", Math.max(-400, Math.min(400, offY))).apply();
+                    .edit().putInt("eye_offset_y", StereoGeometry.clampVerticalOffset(offY)).apply();
             } catch (Throwable ignored) {}
         }
     }
@@ -1531,7 +2083,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         } else if (VRFusionService.activeService != null) {
             try {
                 VRFusionService.activeService.getSharedPreferences("vr_settings", MODE_PRIVATE)
-                    .edit().putFloat("ui_scale", Math.max(0.5f, Math.min(1.6f, ui))).apply();
+                    .edit().putFloat("ui_scale", StereoGeometry.clampHudScale(ui)).apply();
             } catch (Throwable ignored) {}
         }
     }
@@ -1542,7 +2094,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         } else if (VRFusionService.activeService != null) {
             try {
                 VRFusionService.activeService.getSharedPreferences("vr_settings", MODE_PRIVATE)
-                    .edit().putInt("divider_width", Math.max(0, Math.min(200, div))).apply();
+                    .edit().putInt("divider_width", StereoGeometry.clampDivider(div)).apply();
             } catch (Throwable ignored) {}
         }
     }
@@ -1553,33 +2105,25 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         } else if (VRFusionService.activeService != null) {
             try {
                 VRFusionService.activeService.getSharedPreferences("vr_settings", MODE_PRIVATE)
-                    .edit().putInt("eye_sep_x", Math.max(-100, Math.min(100, shift))).apply();
+                    .edit().putInt("eye_sep_x", StereoGeometry.clampEyeShift(shift)).apply();
             } catch (Throwable ignored) {}
         }
     }
 
     public static void setRemoteCamMode(final int mode) {
-        camMode = mode;
-        if (activeMainActivity != null) {
-            activeMainActivity.runOnUiThread(new Runnable() {
-                @Override
-                public void run() {
-                    activeMainActivity.updateCamButtonState();
-                    activeMainActivity.showCenteredNotice(activeMainActivity.text(R.string.camera_notice, activeMainActivity.getCamModeFullName(camMode)));
-                }
-            });
-        }
+        int requested = Math.max(0, Math.min(4, mode));
+        camMode = requested;
+        MainActivity activity = activeMainActivity;
+        if (activity != null) activity.runOnUiThread(() -> {
+            if (activeMainActivity == activity && camMode == requested) activity.selectCamMode(requested, false);
+        });
     }
 
     public static void toggleRemoteCamMode() {
-        if (activeMainActivity != null) {
-            activeMainActivity.runOnUiThread(new Runnable() {
-                @Override
-                public void run() {
-                    activeMainActivity.cycleCamMode();
-                }
-            });
-        } else {
+        MainActivity activity = activeMainActivity;
+        if (activity != null) activity.runOnUiThread(() -> {
+            if (activeMainActivity == activity) activity.cycleCamMode();
+        }); else {
             camMode = (camMode + 1) % 5;
             VRFusionService.sendUdpToDriver("SET_CAM_MODE " + camMode);
         }
@@ -1633,23 +2177,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
 
     public static void setPhoneAudioMute(final boolean mute) {
         phoneAudioMuted = mute;
-        android.content.Context ctx = activeMainActivity != null ? activeMainActivity : VRFusionService.activeService;
-        if (ctx != null) {
-            try {
-                android.media.AudioManager am = (android.media.AudioManager) ctx.getSystemService(android.content.Context.AUDIO_SERVICE);
-                if (am != null) {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                        am.adjustStreamVolume(
-                            android.media.AudioManager.STREAM_MUSIC,
-                            mute ? android.media.AudioManager.ADJUST_MUTE : android.media.AudioManager.ADJUST_UNMUTE,
-                            0
-                        );
-                    } else {
-                        am.setStreamMute(android.media.AudioManager.STREAM_MUSIC, mute);
-                    }
-                }
-            } catch (Throwable ignored) {}
-        }
+        // VRFusion's AudioTrack owns its gain; never mute Android's entire music stream.
         if (activeMainActivity != null) {
             activeMainActivity.runOnUiThread(new Runnable() {
                 @Override
