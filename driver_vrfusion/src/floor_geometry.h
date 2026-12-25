@@ -30,6 +30,35 @@ inline bool NormalizeKinectFloor(float a, float b, float c, float d, float (&pla
     return true;
 }
 
+// Orthonormal camera-to-level basis: retain the old depth direction in the
+// camera YZ plane, but also level X using the full plane normal (including roll).
+// Reflection is a separate optional horizontal mirror, applied after rotation.
+struct FloorVec3 {float x=0,y=0,z=0;};
+constexpr float FloorDot(FloorVec3 a,FloorVec3 b) {return a.x*b.x+a.y*b.y+a.z*b.z;}
+constexpr FloorVec3 FloorCross(FloorVec3 a,FloorVec3 b) {return {a.y*b.z-a.z*b.y,a.z*b.x-a.x*b.z,a.x*b.y-a.y*b.x};}
+struct KinectFloorBasis {
+    FloorVec3 right{1,0,0}, up{0,1,0}, depth{0,0,1};
+    float distance=1.f;
+    bool measured=false;
+    static KinectFloorBasis FromPlane(const float* plane) {
+        KinectFloorBasis f{};
+        if(!plane) return f;
+        float normalized[4]{};
+        if(!NormalizeKinectFloor(plane[0],plane[1],plane[2],plane[3],normalized)) return f;
+        const FloorVec3 n{normalized[0],normalized[1],normalized[2]};
+        const float bc=std::sqrt(n.y*n.y+n.z*n.z);
+        if(!std::isfinite(bc)||bc<.0001f) return f;
+        f.up=n; f.depth={0,-n.z/bc,n.y/bc}; f.right=FloorCross(f.up,f.depth);
+        f.distance=normalized[3]; f.measured=true; return f;
+    }
+    FloorVec3 Vector(FloorVec3 p,bool mirror) const {
+        return {FloorDot(right,p)*(mirror?-1.f:1.f), FloorDot(up,p), FloorDot(depth,p)};
+    }
+    FloorVec3 Point(FloorVec3 p,bool mirror,float centerZ,float heightOffset) const {
+        auto v=Vector(p,mirror); v.y+=distance+heightOffset; v.z-=centerZ; return v;
+    }
+};
+
 constexpr bool HasImageCapacity(int pitchBytes, int sizeBytes, int rowBytes, int rows) {
     return rowBytes > 0 && rows > 0 && pitchBytes >= rowBytes && sizeBytes >= rowBytes
         && (sizeBytes - rowBytes) / pitchBytes >= rows - 1;

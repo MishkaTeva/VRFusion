@@ -5,6 +5,9 @@
 # --- Large Binaries, Archives & Executables ---
 *.exe
 *.dll.manifest
+# Local optional experimental Dolby P8.1 serializer; do not stage built DLL.
+/tools/native_nvenc/vrfusion_dovi_live.dll
+/tools/dolby_vision/target/
 archives/
 screenshots/
 *.zip

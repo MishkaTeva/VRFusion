@@ -39,6 +39,7 @@ import java.net.Socket;
 
 public class VRFusionService extends Service implements SensorEventListener {
     private static final String TAG = "VRFusionService";
+    private static final String BUILD_ID = "display-mode-5ac8f71b";
     private static final String CHANNEL_ID = "vrfusion_channel";
     private static final int NOTIF_ID = 1001;
 
@@ -71,6 +72,9 @@ public class VRFusionService extends Service implements SensorEventListener {
     private volatile boolean isRunning = false;
     private volatile boolean isMicStreaming = false;
     private volatile boolean isScreenOff = false;
+    private volatile String codecCapabilityFields = "";
+    private volatile HdrStatusTelemetry.DecoderCapabilities hdrDecoderCapabilities =
+            HdrStatusTelemetry.DecoderCapabilities.UNKNOWN;
 
     private AudioRecord audioRecord;
     private Thread audioThread;
@@ -193,6 +197,7 @@ public class VRFusionService extends Service implements SensorEventListener {
     @Override
     public void onCreate() {
         super.onCreate();
+        Log.i(TAG, "VRFusion build=" + BUILD_ID);
         activeService = this;
         loadLanguage(this);
         uiStrings = new UiStrings(this);
@@ -240,6 +245,17 @@ public class VRFusionService extends Service implements SensorEventListener {
         } else {
             registerReceiver(commandReceiver, cmdFilter);
         }
+
+        // MediaCodecList is a one-time read-only device survey, not part of the polling
+        // path or UI thread. Until complete, omit codec fields rather than guessing.
+        new Thread(() -> {
+            hdrDecoderCapabilities = AndroidHdrCapabilities.inspectHardwareHevc(
+                    StereoGeometry.STREAM_WIDTH, StereoGeometry.STREAM_HEIGHT);
+            codecCapabilityFields = AndroidCodecCapabilities.inspect()
+                    + AndroidHdrCapabilities.inspectDolbyDecoders(StereoGeometry.STREAM_WIDTH, StereoGeometry.STREAM_HEIGHT)
+                    + AndroidHdrCapabilities.inspectP81();
+        },
+                "VRFusion-HdrCapabilities").start();
     }
 
     private synchronized void applyPowerSavingPolicy(boolean screenOff) {
@@ -542,6 +558,13 @@ public class VRFusionService extends Service implements SensorEventListener {
             MainActivity.togglePhoneAudioMute();
         } else if ("CODEC H264".equalsIgnoreCase(cmd) || "CODEC AVC".equalsIgnoreCase(cmd)) {
             MainActivity.setRemoteVideoCodec(android.media.MediaFormat.MIMETYPE_VIDEO_AVC);
+        } else if (cmd.equalsIgnoreCase("CODEC DOVI_P81") || cmd.regionMatches(true,0,"CODEC DOVI_P81 ",0,15)) {
+            DolbyP81Config config = DolbyP81Config.acceptCommand(cmd,
+                    StereoGeometry.STREAM_WIDTH,StereoGeometry.STREAM_HEIGHT,
+                    request -> AndroidHdrCapabilities.findP81Decoder(this,request) != null);
+            MainActivity.setRemoteDoviP81(config);
+        } else if ("CODEC HEVC_HDR10PLUS".equalsIgnoreCase(cmd)) {
+            MainActivity.setRemoteVideoCodec(android.media.MediaFormat.MIMETYPE_VIDEO_HEVC, true);
         } else if ("CODEC HEVC".equalsIgnoreCase(cmd) || "CODEC H265".equalsIgnoreCase(cmd)) {
             MainActivity.setRemoteVideoCodec(android.media.MediaFormat.MIMETYPE_VIDEO_HEVC);
         } else if ("TOGGLE_HUD".equalsIgnoreCase(cmd)) {
@@ -854,6 +877,49 @@ public class VRFusionService extends Service implements SensorEventListener {
         }
     }
 
+    /** Read independent capabilities even when the screen is off; never change its policy. */
+    static String displayCapabilityStatus(Context context) {
+        Boolean powerSave = null;
+        float maxHz = 0f;
+        String physicalSize = "";
+        if (context == null) return "";
+        try {
+            PowerManager power = context.getSystemService(PowerManager.class);
+            if (power != null) powerSave = power.isPowerSaveMode();
+        } catch (RuntimeException ignored) {
+            // Unknown; absence is distinct from verified battery saver off.
+        }
+        try {
+            DisplayManager manager = context.getSystemService(DisplayManager.class);
+            Display display = manager == null ? null : manager.getDisplay(Display.DEFAULT_DISPLAY);
+            if (display != null && display.isValid()) {
+                Display.Mode current = display.getMode();
+                if (current != null) {
+                    physicalSize = DisplayRefreshTelemetry.physicalSizeFields(
+                            current.getPhysicalWidth(), current.getPhysicalHeight());
+                    Display.Mode[] supported = display.getSupportedModes();
+                    if (supported != null) {
+                        for (Display.Mode mode : supported) {
+                            if (mode == null) continue;
+                            maxHz = DisplayRefreshTelemetry.includeMode(maxHz,
+                                    current.getPhysicalWidth(), current.getPhysicalHeight(),
+                                    mode.getPhysicalWidth(), mode.getPhysicalHeight(), mode.getRefreshRate());
+                        }
+                    }
+                }
+            }
+        } catch (RuntimeException ignored) {
+            maxHz = 0f;
+        }
+        return DisplayRefreshTelemetry.capabilityFields(powerSave, maxHz) + physicalSize;
+    }
+
+    private static String doviRequestStatus() {
+        DolbyP81Config request = MainActivity.remoteDoviP81();
+        return ";DOVI_P81_AU=1;DOVI_P81_REQUESTED=" + (request == null ? "0" : "1;DOVI_P81_LEVEL=" + request.levelId)
+                + ";DOVI_P81_ACTIVE=" + (MainActivity.doviP81Active() ? 1 : 0);
+    }
+
     public static String getStatusString() {
         VRFusionService service = activeService;
         float refresh = readActiveDisplayRefreshHz(service);
@@ -868,7 +934,14 @@ public class VRFusionService extends Service implements SensorEventListener {
                ";UI_SCALE=" + MainActivity.getRemoteUiScale() +
                ";DIVIDER=" + MainActivity.getRemoteDivider() +
                ";BATT=" + batteryPercent +
-               DisplayRefreshTelemetry.statusField(refresh);
+               DisplayRefreshTelemetry.statusField(refresh) +
+               displayCapabilityStatus(service) +
+               ";BUILD_ID=" + BUILD_ID +
+               ";HDR10PLUS_AU=1;HDR10PLUS_REQUESTED=" + (MainActivity.remoteHdr10PlusRequested() ? 1 : 0) +
+               doviRequestStatus() +
+               (service == null ? "" : HdrStatusTelemetry.statusFields(
+                       AndroidHdrCapabilities.displayTypes(service), service.hdrDecoderCapabilities)
+                       + service.codecCapabilityFields);
     }
 
     static class CommandWorker implements Runnable {

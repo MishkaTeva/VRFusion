@@ -24,7 +24,7 @@ $ErrorActionPreference = 'Stop'
 $tokens = $null; $errors = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($Launcher, [ref]$tokens, [ref]$errors)
 if ($errors.Count) { throw $errors[0] }
-foreach ($name in @('Get-ReportedDisplayHz','Format-FrameRate','Update-RefreshRate')) {
+foreach ($name in @('Get-ReportedDisplayHz','Format-FrameRate','Update-RefreshRate','Get-InitialStreamFps')) {
     $nodes = @($ast.FindAll({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $name }, $false))
     if ($nodes.Count -ne 1) { throw "Expected exactly one $name function" }
     . ([scriptblock]::Create($nodes[0].Extent.Text))
@@ -83,6 +83,20 @@ foreach ($line in @(
 }
 """)
 
+    def test_initial_unknown_is_conservative_but_confirmed_rate_is_exact(self):
+        self.run_checks(r"""
+Assert-Equal (Get-InitialStreamFps 120 $null) 60 'unknown phone never receives startup 120fps'
+Assert-Equal (Get-InitialStreamFps 48.5 $null) 48.5 'unknown preserves lower configured/source cap'
+Assert-Equal (Get-InitialStreamFps 120 59.94) 59.94 'confirmed fractional rate is exact'
+Assert-Equal (Get-InitialStreamFps 120 120) 120 'confirmed high refresh can start at full cap'
+Assert-Equal (Get-InitialStreamFps 89.9 120) 89.9 'confirmed mode still respects cap'
+$state = @{ Rate = (Get-InitialStreamFps 120 $null); Pending = $null; Count = 0 }
+Assert-Equal (Update-RefreshRate $state @{ Hz=120 } 120) $false 'one late high-rate sample does not raise startup cap yet'
+Assert-Equal $state.Rate 60 'unknown startup cap retained during debounce'
+Assert-Equal (Update-RefreshRate $state @{ Hz=120 } 120) $true 'two confirmed samples unlock actual high rate'
+Assert-Equal $state.Rate 120 'not permanently capped at 60'
+""")
+
     def test_rate_changes_require_consistent_samples_and_never_raise_ceiling(self):
         self.run_checks(r"""
 $state = @{ Rate = 120.0; Pending = $null; Count = 0 }
@@ -104,6 +118,11 @@ Assert-Equal (Update-RefreshRate $state @{ Hz=120 } 89.9) $false 'first higher s
 Assert-Equal (Update-RefreshRate $state @{ Hz=144 } 89.9) $true 'two equivalent capped modes'
 Assert-Equal $state.Rate 89.9 'manual/source ceiling enforced'
 Assert-Equal (Update-RefreshRate $state @{ Hz=144 } 89.9) $false 'already capped mode is unchanged'
+Assert-Equal $state.ConfirmedHz 144 'actual raw display mode separately confirmed above cap'
+Assert-Equal (Update-RefreshRate $state @{ Hz=120 } 89.9) $false 'first same-cap display mode'
+Assert-Equal $state.ConfirmedHz 144 'do not change native eligibility on one actual-Hz sample'
+Assert-Equal (Update-RefreshRate $state @{ Hz=120 } 89.9) $false 'same effective output cap'
+Assert-Equal $state.ConfirmedHz 120 'actual native eligibility updates independently of output cap'
 """)
 
 

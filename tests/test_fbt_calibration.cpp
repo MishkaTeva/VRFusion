@@ -1,0 +1,192 @@
+#include "../driver_vrfusion/src/fbt_calibration.h"
+#include <cassert>
+#include <limits>
+using namespace vrfusion;
+struct Point { float x,y,z,w; };
+int main() {
+    FbtProfile p{1,2,3,4,5,6,7,8};
+    assert(ParseFbtProfile("0,10,20,30,40,50,60,100", p));
+    assert(p[7] == 100 && FormatFbtProfile(p) == "0,10,20,30,40,50,60,100");
+    auto saved = p;
+    for (const char* bad : {"1,2,3,4,5,6,7", "1,2,3,4,5,6,7,101", "1,2,3,4,5,6,7,-1", "1,2,3,4,5,6,7,8,9", "1,2,3,4,5,6,7,8xx"}) {
+        assert(!ParseFbtProfile(bad,p)); assert(p == saved);
+    }
+    Point a{0,0,0,1}, b{0,.4f,0,1};
+    assert(FbtPoint(a,b,25).y > .0999f && FbtPoint(a,b,25).y < .1001f);
+    assert(FbtPoint(a,b,0).y == 0 && FbtPoint(a,b,100).y == b.y);
+    assert(FbtPoint(a,a,100).y == 0);
+    FbtAuto cal;
+    FbtLengths lengths{.20f,.30f,.15f,.15f,.40f,.35f,.28f,.30f};
+    cal.Begin(1000);
+    for (int i=0;i<12;i++) assert(!cal.Observe(1000+i*33,true,lengths,p));
+    assert(!cal.Observe(1400,false,lengths,p));
+    assert(p==saved);
+    for(int i=0;i<23;i++) assert(!cal.Observe(1433+i*33,true,lengths,p));
+    assert(cal.Observe(1433+23*33,true,lengths,p));
+    assert(cal.status==FbtStatus::Ready);
+    assert(p[0]==saved[0] && p[1]==27 && p[2]==saved[2] && p[3]==saved[3] && p[4]==25 && p[5]==29 && p[6]==29 && p[7]==27);
+    cal.Begin(3000); saved=p;
+    lengths[6]=std::numeric_limits<float>::quiet_NaN();
+    for(int i=0;i<40;i++) assert(!cal.Observe(3000+i*33,true,lengths,p));
+    cal.Tick(18000);
+    assert(cal.status==FbtStatus::Timeout && saved==p);
+    cal.Begin(20000); lengths[6]=.28f; lengths[2]=0.0f;
+    for(int i=0;i<23;i++) assert(!cal.Observe(20000+i*33,true,lengths,p));
+    lengths[4]=.49f;
+    assert(!cal.Observe(21000,true,lengths,p));
+    assert(cal.count==1 && saved==p);
+
+    // Explicit, role-ordered avatar measurements. Invalid profile never mutates output.
+    FbtAvatarTargets targets{};
+    const std::string code="VRFAV1:0,550,0,800,-100,30,100,30,-100,350,100,350,-300,820,300,820";
+    assert(ParseFbtAvatarTargets(code,targets));
+    const auto targetCopy=targets;
+    assert(!ParseFbtAvatarTargets(code+",10",targets));
+    assert(!ParseFbtAvatarTargets("VRFAV2:0,550",targets));
+    assert(!ParseFbtAvatarTargets("VRFAV1:0,550,0,800,-100,30,100,30,-100,350,100,350,300,820,-300,820",targets));
+    assert(targets[6].x==targetCopy[6].x);
+    // Synthetic camera frame (units of head-to-foot height), 90° yaw to exercise anatomical X.
+    std::array<FbtPoint3,8> joints{{{0,.50f,0},{0,.70f,0},{0,0,-.10f},{0,0,.10f},{0,.30f,-.10f},{0,.30f,.10f},{0,.82f,-.40f},{0,.82f,.40f}}};
+    std::array<FbtPoint3,8> proximal{{{0,.70f,0},{0,.90f,0},{0,.06f,-.10f},{0,.06f,.10f},{0,.50f,-.10f},{0,.50f,.10f},{0,.82f,-.20f},{0,.82f,.20f}}};
+    FbtAvatarPose pose{};
+    assert(FbtNormalisePose({0,1,0},{0,.50f,0},{0,.82f,-.20f},{0,.82f,.20f},joints,proximal,pose));
+    auto squat=joints; squat[4].x=.3f;
+    assert(!FbtNormalisePose({0,1,0},{0,.50f,0},{0,.82f,-.20f},{0,.82f,.20f},squat,proximal,pose));
+    FbtProfile fitProfile{};
+    auto fit=FitFbtAvatar(targets,pose,fitProfile);
+    assert(fit.limited==0 && fit.errorPermille<=2);
+    assert((fitProfile==FbtProfile{25,50,50,50,25,25,50,50}));
+    auto limited=targets; limited[2].y=-.01f;
+    fit=FitFbtAvatar(limited,pose,fitProfile);
+    assert((fit.limited&(1u<<2)) && fitProfile[2]==0 && fit.errorPermille==10);
+    // Avatar mode needs all joints and keeps prior settings on a gross mismatch.
+    FbtAuto avatar;
+    FbtLengths all{.20f,.20f,.06f,.06f,.20f,.20f,.20f,.20f};
+    avatar.BeginAvatar(30000, targets);
+    saved=p;
+    for(int i=0;i<24;i++) assert(!avatar.Observe(30000+i*33,true,all,p,nullptr));
+    assert(p==saved);
+    for(int i=0;i<23;i++) assert(!avatar.Observe(31000+i*33,true,all,p,&pose));
+    assert(avatar.Observe(31000+23*33,true,all,p,&pose));
+    assert(avatar.status==FbtStatus::Ready && p[2]==50 && p[6]==50);
+    avatar.BeginAvatar(34000, limited);
+    for(int i=0;i<23;i++) assert(!avatar.Observe(34000+i*33,true,all,p,&pose));
+    assert(avatar.Observe(34000+23*33,true,all,p,&pose));
+    assert(avatar.status==FbtStatus::FitLimited && p[2]==0 && avatar.fit.errorPermille==10);
+    auto badFit=targets; badFit[6].x=-.85f;
+    saved=p;
+    avatar.BeginAvatar(37000,badFit);
+    for(int i=0;i<24;i++) assert(!avatar.Observe(37000+i*33,true,all,p,&pose));
+    assert(avatar.status==FbtStatus::BadFit && avatar.fit.errorPermille>180 && p==saved);
+
+    // Independent XYZ profile has exact 24-value format, signed cm, and bounded vector length.
+    FbtOffsets offsets{};
+    offsets[0]={-12,5,8}; offsets[7]={20,0,-15};
+    const auto offsetCode=FormatFbtOffsets(offsets);
+    FbtOffsets decoded{};
+    assert(ParseFbtOffsets(offsetCode,decoded)&&decoded==offsets);
+    assert(!ParseFbtOffsets(offsetCode+",0",decoded)&&decoded==offsets);
+    assert(!ParseFbtOffsets("0,0,0",decoded)&&decoded==offsets);
+    auto illegal=offsets; illegal[1]={21,0,0};
+    assert(!ParseFbtOffsets(FormatFbtOffsets(illegal),decoded)&&decoded==offsets);
+    illegal[1]={20,20,20};
+    assert(!ParseFbtOffsets(FormatFbtOffsets(illegal),decoded)&&decoded==offsets);
+    FbtFrame body{};
+    assert(BuildFbtFrame({.3f,0,0},{0,.4f,0},body));
+    bool applied=false;
+    auto pos=ApplyFbtOffset({1,2,3},{10,-5,15},body,true,applied);
+    auto close=[](float a,float b){return std::abs(a-b)<.0001f;};
+    assert(applied&&close(pos.x,1.1f)&&close(pos.y,1.95f)&&close(pos.z,2.85f));
+    auto mirroredOffset=ApplyFbtOffset({1,2,3},{10,-5,15},body,true,applied,true);
+    assert(applied&&close(mirroredOffset.x,-pos.x)&&close(mirroredOffset.y,pos.y)&&close(mirroredOffset.z,pos.z));
+    mirroredOffset=ApplyFbtOffset({1,2,3},{10,-5,15},body,false,applied,true);
+    assert(!applied&&close(mirroredOffset.x,-1)&&close(mirroredOffset.y,2)&&close(mirroredOffset.z,3));
+    pos=ApplyFbtOffset({1,2,3},{10,-5,15},body,false,applied);
+    assert(!applied&&pos.x==1&&pos.y==2&&pos.z==3);
+    pos=ApplyFbtOffset({1,2,3},{0,0,0},body,true,applied);
+    assert(!applied&&pos.x==1&&pos.y==2&&pos.z==3);
+    assert(!BuildFbtFrame({.3f,0,0},{.4f,0,0},body));
+    assert(!BuildFbtFrame({0,0,0},{0,.4f,0},body));
+    // 90° turn maintains the anatomical right axis; roll maintains orthonormal lengths.
+    FbtFrame turned{},rolled{};
+    assert(BuildFbtFrame({0,0,.3f},{0,.4f,0},turned));
+    pos=ApplyFbtOffset({}, {10,0,0},turned,true,applied);
+    assert(applied&&close(pos.z,.1f)&&close(pos.x,0));
+    assert(BuildFbtFrame({.212132f,.212132f,0},{-.282843f,.282843f,0},rolled));
+    pos=ApplyFbtOffset({}, {10,0,0},rolled,true,applied);
+    assert(applied&&close(pos.x,.0707107f)&&close(pos.y,.0707107f));
+    FbtFrame rear{};
+    assert(BuildFbtFrame({-.3f,0,0},{0,.4f,0},rear));
+    pos=ApplyFbtOffset({}, {10,0,0},rear,true,applied);
+    assert(applied&&close(pos.x,-.1f));
+    // Lowered right and left upper arms rotate the local correction alongside their measured limb.
+    FbtFrame armR{},armL{};
+    assert(SwingFbtFrame(body,body.right,{0,-.3f,0},armR));
+    assert(SwingFbtFrame(body,FbtMul(body.right,-1.f),{0,-.3f,0},armL));
+    pos=ApplyFbtOffset({}, {10,0,0},armR,true,applied);
+    assert(applied&&close(pos.y,-.1f)&&close(pos.x,0));
+    pos=ApplyFbtOffset({}, {10,0,0},armL,true,applied);
+    assert(applied&&close(pos.y,.1f)&&close(pos.x,0));
+    assert(!SwingFbtFrame(body,body.right,{-.3f,0,0},armR));
+    assert(!SwingFbtFrame(body,body.right,{0,0,0},armR));
+    // A bend rotates the correction but keeps its physical magnitude.
+    FbtFrame knee{}; assert(SwingFbtFrame(body,body.up,{0,.2f,.2f},knee));
+    pos=ApplyFbtOffset({}, {0,20,15},knee,true,applied);
+    assert(applied&&close(std::sqrt(FbtDot(pos,pos)),.25f));
+
+    // Freeze captures actual T-pose joints, not the adjusted position, and is session-only.
+    FbtFreezeFrame frame{};
+    frame.joints=joints; frame.proximal=proximal; frame.axes.fill(body);
+    for(auto& q:frame.proximalOrientation) q={std::sqrt(.5),0,std::sqrt(.5),0};
+    // The test pose is a 90° yaw fixture, but axes may be set independently here; all are unit bases.
+    assert(ValidFreezeFrame(frame));
+    FbtFreeze freeze;
+    freeze.Begin(100000);
+    assert(!freeze.Observe(99999,true,frame)); // frame acquired before request is not counted.
+    for(int i=0;i<10;i++) assert(!freeze.Observe(100000+i*33,true,frame));
+    auto displaced=frame; displaced.joints[6].x+=.09f; displaced.proximal[6].x+=.09f;
+    assert(!freeze.Observe(100350,true,displaced)&&freeze.count==1);
+    assert(!freeze.Observe(100390,false,frame)&&freeze.count==0);
+    for(int i=0;i<23;i++) assert(!freeze.Observe(100500+i*33,true,frame));
+    assert(freeze.Observe(100500+23*33,true,frame)&&freeze.status==FbtFreezeStatus::Frozen);
+    assert(freeze.count==24 && freeze.LeftMs(freeze.frozenAt)==kFbtFreezeHoldMs);
+    FbtProfile heldProfile{};FbtOffsets heldOffsets{};FbtFrozenPose held{};
+    assert(freeze.Resolve(0,heldProfile,heldOffsets,held)&&close(held.position.y,.5f)&&held.orientation.w==1);
+    heldProfile[0]=50;heldOffsets[0]={10,0,0};
+    assert(freeze.Resolve(0,heldProfile,heldOffsets,held)&&close(held.position.y,.6f)&&close(held.position.x,.1f)&&close(float(held.orientation.y),float(std::sqrt(.5))));
+    assert(!freeze.Observe(freeze.frozenAt+20,true,displaced)); // Live samples cannot change hold.
+    FbtFrozenPose old=held;assert(freeze.Resolve(0,heldProfile,heldOffsets,held)&&close(old.position.x,held.position.x)&&close(old.position.y,held.position.y));
+    assert(!freeze.Resolve(8,heldProfile,heldOffsets,held));
+    const uint64_t expire=freeze.frozenAt+kFbtFreezeHoldMs;
+    assert(freeze.Renew(expire-100));freeze.Tick(expire+100);
+    assert(freeze.status==FbtFreezeStatus::Frozen&&freeze.LeftMs(expire+100)==kFbtFreezeHoldMs-200);
+    freeze.Tick(expire-100+kFbtFreezeHoldMs);
+    assert(freeze.status==FbtFreezeStatus::Expired&&!freeze.Resolve(0,heldProfile,heldOffsets,held)&&!freeze.Renew(expire+kFbtFreezeHoldMs));
+    freeze.Release();assert(freeze.status==FbtFreezeStatus::Idle&&!freeze.Busy());
+    frame.desktopValid=true; frame.desktop[0]={{0,1.7f,0},{.8,0,.6,0}};
+    frame.desktop[1]={{-.65f,1.4f,0},{1,0,0,0}}; frame.desktop[2]={{.65f,1.4f,0},{1,0,0,0}};
+    freeze.Begin(200000);
+    for(int i=0;i<24;i++)freeze.Observe(200000+i*33,true,frame);
+    assert(freeze.DesktopAvailable()&&!freeze.desktopLocked&&!freeze.ResolveDesktop(0,held));
+    assert(freeze.LockDesktop(201000)&&freeze.ResolveDesktop(0,held)&&close(held.position.y,1.7f)&&held.orientation.y==.6);
+    assert(freeze.ResolveDesktop(1,held)&&close(held.position.x,-.65f));
+    assert(freeze.ResolveDesktop(2,held)&&close(held.position.x,.65f)&&!freeze.ResolveDesktop(3,held));
+    freeze.Tick(201000+kFbtFreezeHoldMs);assert(!freeze.desktopLocked&&!freeze.ResolveDesktop(0,held));
+    freeze.Begin(600000);frame.desktopValid=false;
+    for(int i=0;i<24;i++)freeze.Observe(600000+i*33,true,frame);
+    assert(freeze.status==FbtFreezeStatus::Frozen&&!freeze.DesktopAvailable()&&!freeze.LockDesktop(601000));
+    freeze.Release();
+    freeze.Begin(700000,true); frame.desktopValid=false;
+    for(int i=0;i<30;i++) assert(!freeze.Observe(700000+i*33,true,frame));
+    assert(freeze.status==FbtFreezeStatus::Capturing && freeze.count==30 && freeze.desktopCount==0);
+    frame.desktopValid=true;
+    for(int i=30;i<35;i++) assert(!freeze.Observe(700000+i*33,true,frame));
+    assert(freeze.Observe(700000+35*33,true,frame)&&freeze.DesktopAvailable());
+    freeze.Begin(800000,true); for(int i=0;i<5;i++) assert(!freeze.Observe(800000+i*33,true,frame));
+    assert(freeze.Observe(800000+5*33,true,frame)&&freeze.DesktopAvailable());
+    freeze.Release();
+    freeze.Begin(1000); freeze.Tick(1000+kFbtFreezeCaptureMs);assert(freeze.status==FbtFreezeStatus::Timeout);
+    auto badFrame=frame;badFrame.legacyOrientation[5].w=std::numeric_limits<double>::quiet_NaN();
+    freeze.Begin(2000);for(int i=0;i<24;i++)assert(!freeze.Observe(2000+i*33,true,badFrame));
+    assert(freeze.count==0&&freeze.status==FbtFreezeStatus::Capturing);
+}

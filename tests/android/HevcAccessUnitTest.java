@@ -1,0 +1,81 @@
+package com.vrfusion.tracker;
+
+import java.io.ByteArrayOutputStream;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+
+public final class HevcAccessUnitTest {
+    private static void check(boolean ok, String message) { if (!ok) throw new AssertionError(message); }
+    private static byte[] nal(int type, int payload) {
+        return new byte[] {0, 0, 0, 1, (byte)(type << 1), 1, (byte)payload, 0x55};
+    }
+    private static byte[] join(byte[]... nals) {
+        ByteArrayOutputStream b = new ByteArrayOutputStream();
+        for (byte[] n : nals) b.write(n, 0, n.length);
+        return b.toByteArray();
+    }
+    private static final class Record implements HevcAccessUnit.Sink {
+        final List<byte[]> units = new ArrayList<>();
+        final List<String> info = new ArrayList<>();
+        int losses;
+        final List<Integer> dolbyRpu = new ArrayList<>();
+        @Override public void complete(byte[] data, int length, boolean idr, boolean headers, int hdr) {
+            units.add(Arrays.copyOf(data, length));
+            info.add(idr + ":" + headers + ":" + hdr);
+        }
+        @Override public void completeDolby(byte[] data,int length,boolean idr,boolean headers,int hdr,int rpu) {
+            dolbyRpu.add(rpu); complete(data,length,idr,headers,hdr);
+        }
+        @Override public void lost() { losses++; }
+    }
+    private static void add(HevcAccessUnit a, byte[] nal) { a.accept(nal, 0, nal.length, 4, 0); }
+    public static void main(String[] args) {
+        byte[] aud = nal(35,0x10), vps=nal(32,0x40), sps=nal(33,0x40), pps=nal(34,0x40);
+        byte[] prefix=nal(39,0x55), suffix=nal(40,0x33), idr=nal(19,0x80), slice=nal(19,0x20);
+        byte[] p=nal(1,0x80), p2=nal(1,0x81);
+        Record r = new Record();
+        HevcAccessUnit a = new HevcAccessUnit(256, r);
+        add(a,aud); add(a,vps); add(a,sps); add(a,pps);
+        a.accept(prefix, 0, prefix.length, 4, 2);
+        add(a,idr); add(a,slice); a.accept(suffix,0,suffix.length,4,1);
+        check(r.units.isEmpty(), "must not submit incomplete access unit");
+        add(a,aud);
+        check(r.units.size()==1 && Arrays.equals(r.units.get(0),join(aud,vps,sps,pps,prefix,idr,slice,suffix)),"exact bytes incl prefix and suffix metadata");
+        check("true:true:3".equals(r.info.get(0)),"IDR, config and metadata counters");
+        add(a,p); add(a,p2); // legacy stream without AUD uses first-slice boundary
+        check(r.units.size()==2 && Arrays.equals(r.units.get(1),join(aud,p)), "first-slice boundary without AUD");
+        add(a,vps); add(a,sps); add(a,pps); add(a,aud); // headers may precede AUD
+        check(r.units.size()==3 && Arrays.equals(r.units.get(2),p2), "prefix belongs to next picture");
+        add(a,idr); add(a,p);
+        check(r.units.size()==4 && Arrays.equals(r.units.get(3),join(vps,sps,pps,aud,idr)), "headers preceding AUD retained");
+        a.lostNal(); a.lostNal(); add(a,slice); // report only one loss during discarding
+        check(r.losses==1, "drop and ignore continuations");
+        add(a,vps); add(a,sps); add(a,pps); add(a,idr); add(a,p);
+        check(r.units.size()==5 && Arrays.equals(r.units.get(4),join(vps,sps,pps,idr)), "recover only from original complete frame data");
+        Record small = new Record(); HevcAccessUnit bounded = new HevcAccessUnit(16, small);
+        add(bounded,aud); add(bounded,idr); add(bounded,slice); // overflow
+        add(bounded,slice); add(bounded,p); add(bounded,p2);
+        check(small.losses==1 && small.units.size()==1 && Arrays.equals(small.units.get(0),p), "overflow bounded and no partial emission");
+        byte[] invalid=nal(1,0x80); invalid[5]=0; add(bounded,invalid);
+        check(small.losses==2, "invalid HEVC header detected");
+        Record dv = new Record(); HevcAccessUnit dolby = new HevcAccessUnit(256,dv);
+        byte[] rpu=nal(62,0x19);
+        add(dolby,vps);add(dolby,sps);add(dolby,pps);add(dolby,idr);add(dolby,rpu);add(dolby,aud);
+        check(dv.dolbyRpu.get(0)==1 && Arrays.equals(dv.units.get(0),join(vps,sps,pps,idr,rpu)),"exact one RPU preserved");
+        add(dolby,p);add(dolby,rpu);add(dolby,rpu);add(dolby,aud);
+        check(dv.dolbyRpu.get(1)==2,"duplicate RPU detected");
+        add(dolby,p);add(dolby,aud);check(dv.dolbyRpu.get(2)==0,"missing RPU detected");
+        add(dolby,rpu);add(dolby,p);add(dolby,aud);check(dv.dolbyRpu.get(3)==-1,"RPU before first picture invalid");
+        int[] dropped={0}; AnnexBReader reader = new AnnexBReader(8,(n,o,l)->{},()->dropped[0]++);
+        byte[] giant=join(nal(1,0x80),new byte[]{5,5,5,5,5,5,5,5},nal(35,0x10));
+        reader.append(giant,giant.length); check(dropped[0]==1,"oversized NAL loss signal");
+        HevcAccessUnit.Recovery gate = new HevcAccessUnit.Recovery();
+        check(!gate.accept(false,true) && !gate.accept(true,false) && gate.accept(true,true),"initial real IDR plus config required");
+        gate.submitted(); check(gate.accept(false,false) && !gate.awaiting(),"healthy P frame allowed");
+        check(gate.lost(false) && gate.awaiting() && !gate.accept(false,true),"loss flushes and blocks P frames");
+        check(!gate.lost(false) && gate.lost(true),"hold release requires flush even while awaiting IDR");
+        check(gate.accept(true,true),"recovery IDR accepted");
+        System.out.println("Legacy HEVC full AU: exact bytes/SEI, multi-slice, AUD-less, bounded loss, IDR recovery passed");
+    }
+}

@@ -51,6 +51,53 @@ void measured_side_tilt_is_not_camera_pitch() {
     assert(near(vrfusion::FloorSideTiltDegrees(plane), -26.56505f));
 }
 
+void floor_basis_preserves_lengths_and_height_under_pitch_roll_and_mirror() {
+    using namespace vrfusion;
+    const float flat[4]={0,1,0,1};
+    const auto identity=KinectFloorBasis::FromPlane(flat);
+    assert(identity.measured);
+    auto p=identity.Point({.4f,.3f,2},false,1.8f,.05f);
+    assert(near(p.x,.4f)&&near(p.y,1.35f)&&near(p.z,.2f));
+    auto invalid=KinectFloorBasis::FromPlane(nullptr);
+    assert(!invalid.measured);
+    p=invalid.Point({.4f,.3f,2},false,1.8f,.05f);
+    assert(near(p.x,.4f)&&near(p.y,1.35f)&&near(p.z,.2f));
+    // Pitch-only retains the original x and z formula.
+    const float pitch[4]={0,.8f,-.6f,1};
+    const auto pitched=KinectFloorBasis::FromPlane(pitch);
+    auto v=pitched.Vector({.2f,.3f,2},false);
+    assert(near(v.x,.2f)&&near(v.z,.6f*.3f+.8f*2));
+    // Pure roll: points along the actual horizontal floor axis stay level and metrically correct.
+    const float roll[4]={.6f,.8f,0,1};
+    const auto rolled=KinectFloorBasis::FromPlane(roll);
+    const auto aligned=rolled.Vector({.8f,-.6f,0},false);
+    assert(near(aligned.x,1)&&near(aligned.y,0)&&near(aligned.z,0));
+    const auto mirrored=rolled.Vector({.8f,-.6f,0},true);
+    assert(near(mirrored.x,-1)&&near(mirrored.y,0)&&near(mirrored.z,0));
+    const auto vertical=rolled.Vector({.6f,.8f,0},false);
+    assert(near(vertical.x,0)&&near(vertical.y,1)&&near(vertical.z,0));
+    // Combined pitch and roll, all transformed vectors orthogonal, unit and right-handed.
+    float combined[4]{}; assert(NormalizeKinectFloor(.3f,.85f,-.4f,1,combined));
+    const auto basis=KinectFloorBasis::FromPlane(combined);
+    assert(basis.measured&&near(FloorDot(basis.up,basis.up),1)&&near(FloorDot(basis.right,basis.right),1)&&near(FloorDot(basis.depth,basis.depth),1));
+    assert(near(FloorDot(basis.right,basis.up),0)&&near(FloorDot(basis.right,basis.depth),0)&&near(FloorDot(basis.up,basis.depth),0));
+    assert(near(FloorDot(FloorCross(basis.right,basis.up),basis.depth),1));
+    const FloorVec3 a{.22f,.33f,2.1f}, b{-.15f,.12f,1.8f};
+    const FloorVec3 delta{a.x-b.x,a.y-b.y,a.z-b.z};
+    for(bool mirror:{false,true}) {
+        const auto aw=basis.Point(a,mirror,2,.07f), bw=basis.Point(b,mirror,2,.07f), dw=basis.Vector(delta,mirror);
+        assert(near(aw.x-bw.x,dw.x)&&near(aw.y-bw.y,dw.y)&&near(aw.z-bw.z,dw.z));
+        assert(near(FloorDot(dw,dw),FloorDot(delta,delta)));
+        // Radar and skeleton use the same x/z; radar uses physical floor height without avatar height offset.
+        const auto radar=basis.Point(a,mirror,2,0);
+        assert(near(radar.x,aw.x)&&near(radar.z,aw.z)&&near(radar.y+.07f,aw.y));
+        assert(near(radar.y,PhysicalFloorHeight(combined,a.x,a.y,a.z)));
+        RadarSkeleton skeleton;
+        skeleton.Observe({aw.x,aw.y,aw.z},{bw.x,bw.y,bw.z},true,{0,0,0},false);
+        assert(near(skeleton.DistanceSquared(radar.x,radar.z),0));
+    }
+}
+
 void radar_grid_edges_and_depth_gaps() {
     assert(vrfusion::RadarGridAxis(-2.01f) == -1);
     assert(vrfusion::RadarGridAxis(-2.0f) == 0);
@@ -132,7 +179,7 @@ void depth_preview_matches_old_palette_for_every_raw_value() {
     constexpr int pitch = 320*2 + 20, exact = pitch*239 + 320*2;
     std::vector<std::uint8_t> in(exact, 0xc3), out(vrfusion::kCameraRgbaBytes, 0x42);
     for (unsigned i = 0; i < 65536; i++) {
-        std::uint16_t raw = i;
+        std::uint16_t raw = static_cast<std::uint16_t>(i);
         std::memcpy(in.data() + (i/320)*pitch + (i%320)*2, &raw, 2);
     }
     assert(!vrfusion::ConvertKinectDepth(in.data(), pitch, exact-1, false, out.data(), out.size()));
@@ -165,6 +212,7 @@ int main() {
     measured_plane_is_upward_and_scale_independent();
     storage_must_cover_the_last_padded_depth_row();
     measured_side_tilt_is_not_camera_pitch();
+    floor_basis_preserves_lengths_and_height_under_pitch_roll_and_mirror();
     radar_grid_edges_and_depth_gaps();
     radar_distances_ignore_only_unmeasured_hands();
     color_conversion_respects_padded_and_truncated_frames();

@@ -17,10 +17,12 @@ mod text;
 use text::Text;
 mod session_control;
 mod telemetry;
+mod phone_hdr;
+mod avatar_profile;
 mod vrchat;
 use adb_auto::{AdbAuto, Status as AdbStatus};
 use session_control::{Operation, Outcome, Status as SessionStatus};
-use telemetry::DriverSample;
+use telemetry::{DriverSample, FrameDeliveryPath};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 fn default_lang_en() -> bool {
@@ -47,6 +49,59 @@ const RADAR_ALERT_MAX_METERS: f32 = 2.00;
 const STREAM_FPS_MIN: f64 = 1.0;
 const STREAM_FPS_MAX: f64 = 240.0;
 const STREAM_FPS_DEFAULT: f64 = 120.0;
+
+fn format_phone_refresh(caps: Option<&phone_hdr::Capabilities>, en: bool) -> String {
+    let fmt = |milli: Option<u64>| milli.map(|v| {
+        let text = format!("{}.{:03}", v / 1000, v % 1000);
+        let number = text.trim_end_matches('0').trim_end_matches('.');
+        if en { number.to_owned() } else { number.replace('.', ",") }
+    }).unwrap_or_else(|| "—".into());
+    format!("{} / {} {}", fmt(caps.and_then(|c| c.display_millihz)),
+        fmt(caps.and_then(|c| c.display_max_millihz)), Text::DisplayHz.get(en))
+}
+
+fn format_decoder_capability(cap: phone_hdr::DecoderCapability, en: bool) -> String {
+    match cap.supported {
+        Some(true) => match cap.advertised_max_millifps {
+            Some(max) => {
+                let text = format!("{}.{:03}", max / 1000, max % 1000);
+                let number = text.trim_end_matches('0').trim_end_matches('.');
+                let number = if en { number.to_owned() } else { number.replace('.', ",") };
+                format!("{} ({} {number} FPS)", Text::DecoderSupported.get(en), Text::DecoderAdvertisedUpTo.get(en))
+            },
+            None => Text::DecoderSupported.get(en).into(),
+        },
+        Some(false) => Text::DecoderUnsupported.get(en).into(),
+        None => "—".into(),
+    }
+}
+
+fn dolby_check_label(value: Option<bool>, en: bool) -> &'static str {
+    match value { Some(true) => Text::DecoderSupported.get(en), Some(false) => Text::DecoderUnsupported.get(en), None => Text::DolbyCheckUnknown.get(en) }
+}
+
+fn format_dolby_check_rate(millifps: Option<u64>, en: bool) -> String {
+    millifps.map(|v| {
+        let text = format!("{}.{:03}", v / 1000, v % 1000);
+        let number = text.trim_end_matches('0').trim_end_matches('.');
+        if en { number.to_owned() } else { number.replace('.', ",") }
+    }).unwrap_or_else(|| "—".into())
+}
+
+fn valid_profile_bitrate(codec: &str, bitrate: i32) -> bool {
+    // Native P8.1 supports CBR only; zero is the user's existing CQP preference
+    // for other modes. Never silently rewrite that preference when selecting DV.
+    if codec == "hevc_dovi_p81" { (5..=150).contains(&bitrate) }
+    else { bitrate == 0 || (5..=150).contains(&bitrate) }
+}
+
+fn format_phone_render_ceiling(caps: Option<&phone_hdr::Capabilities>) -> (String, String) {
+    let resolution = caps.and_then(|c| c.display_dimensions)
+        .map(|(width, height)| format!("{width}×{height}")).unwrap_or_else(|| "—".into());
+    let square = caps.and_then(|c| c.recommended_eye_ceiling())
+        .map(|edge| format!("{edge}×{edge}")).unwrap_or_else(|| "—".into());
+    (resolution, square)
+}
 
 fn valid_fps_cap(v: f64) -> Option<f64> {
     (v.is_finite() && (STREAM_FPS_MIN..=STREAM_FPS_MAX).contains(&v))
@@ -280,7 +335,17 @@ fn save_stream_cfg(root: &str, codec: &str, bitrate: i32, fps: f64) {
 fn load_stream_cfg(root: &str, st: &mut AppState) {
     let path = format!(r"{}\vrfusion_stream_cfg.json", root);
     if let Ok(txt) = std::fs::read_to_string(path) {
-        if txt.contains("\"hevc\"") {
+        if txt.contains("\"hevc_dovi_p81\"") {
+            st.video_codec = "hevc_dovi_p81".into();
+        } else if txt.contains("\"hevc_hdr10plus\"") {
+            st.video_codec = "hevc_hdr10plus".into();
+        } else if txt.contains("\"hevc_hdr10\"") {
+            st.video_codec = "hevc_hdr10".into();
+        } else if txt.contains("\"hevc_hlg\"") {
+            st.video_codec = "hevc_hlg".into();
+        } else if txt.contains("\"hevc10\"") {
+            st.video_codec = "hevc10".into();
+        } else if txt.contains("\"hevc\"") {
             st.video_codec = "hevc".into();
         } else if txt.contains("\"h264\"") {
             st.video_codec = "h264".into();
@@ -447,18 +512,35 @@ fn apply_saved_overlay_cfg(st: &AppState) {
     send_udp(OVERLAY_PORT, &radar_alert_command(st.alert_dist));
 }
 
+// The launcher exclusively negotiates the selected video codec with the phone
+// before starting (or restarting) the encoder. Reapplying unrelated phone
+// settings must not asynchronously change the negotiated decoder intent.
+fn saved_phone_commands(st: &AppState) -> Vec<String> {
+    vec![
+        format!("SCALE {:.2}", st.lens_scale),
+        format!("OFFSET_Y {}", st.offset_y),
+        format!("DIVIDER {}", st.divider_px),
+        format!("IPD_SHIFT {}", st.ipd_shift),
+        format!("UI_SCALE {:.2}", st.hud_scale),
+        if st.flip_180 { "SET_FLIP 1" } else { "SET_FLIP 0" }.into(),
+        if st.roll_inv { "ROLL_INV 1" } else { "ROLL_INV 0" }.into(),
+        if st.phone_audio_muted { "AUDIO_MUTE" } else { "AUDIO_UNMUTE" }.into(),
+        if st.mic_on { "MIC_ON" } else { "MIC_OFF" }.into(),
+        if st.lang_en { "LANG EN" } else { "LANG RU" }.into(),
+    ]
+}
+
 fn apply_saved_phone_cfg(st: &AppState) {
-    send_phone_cmd(&st.phone_ip, &format!("SCALE {:.2}", st.lens_scale));
-    send_phone_cmd(&st.phone_ip, &format!("OFFSET_Y {}", st.offset_y));
-    send_phone_cmd(&st.phone_ip, &format!("DIVIDER {}", st.divider_px));
-    send_phone_cmd(&st.phone_ip, &format!("IPD_SHIFT {}", st.ipd_shift));
-    send_phone_cmd(&st.phone_ip, &format!("UI_SCALE {:.2}", st.hud_scale));
-    send_phone_cmd(&st.phone_ip, if st.flip_180 { "SET_FLIP 1" } else { "SET_FLIP 0" });
-    send_phone_cmd(&st.phone_ip, if st.roll_inv { "ROLL_INV 1" } else { "ROLL_INV 0" });
-    send_phone_cmd(&st.phone_ip, if st.video_codec == "hevc" { "CODEC HEVC" } else { "CODEC H264" });
-    send_phone_cmd(&st.phone_ip, if st.phone_audio_muted { "AUDIO_MUTE" } else { "AUDIO_UNMUTE" });
-    send_phone_cmd(&st.phone_ip, if st.mic_on { "MIC_ON" } else { "MIC_OFF" });
-    send_phone_cmd(&st.phone_ip, if st.lang_en { "LANG EN" } else { "LANG RU" });
+    for cmd in saved_phone_commands(st) { send_phone_cmd(&st.phone_ip, &cmd); }
+}
+
+// Package version is compiled into the binary. An opt-in release identifier is
+// deliberately bounded and sanitized; never query Git or launch tools at runtime.
+fn ui_build_version(build_id: Option<&str>) -> String {
+    let release = format!("v{}", env!("CARGO_PKG_VERSION"));
+    if let Some(id) = build_id.filter(|s| !s.is_empty() && s.len() <= 16 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')) {
+        format!("{release} · {id}")
+    } else { release }
 }
 
 fn vr_root_dir() -> String {
@@ -559,6 +641,18 @@ fn start_destination(st: &AppState) -> Option<(Option<String>, Option<String>)> 
     serial.map(|serial| (Some(serial), None))
 }
 
+fn selected_phone_key(st: &AppState, preview: bool) -> Option<phone_hdr::PhoneKey> {
+    if preview || st.adb_target.is_empty() { return None; }
+    let (target, ip) = exact_adb_target(&st.adb_target)?;
+    if let Some(ip) = ip {
+        let connected_serial = (!st.serial.is_empty()).then(|| st.serial.clone());
+        return Some(phone_hdr::PhoneKey::Wifi { target, ip, connected_serial });
+    }
+    // A selected USB serial is accepted only if the current ADB status confirms it.
+    adb_auto::matches_connected_target(&st.adb_target, &st.serial, None)
+        .then(|| phone_hdr::PhoneKey::Usb { serial: st.serial.clone() })
+}
+
 fn exact_adb_target(value: &str) -> Option<(String, Option<IpAddr>)> {
     if let Ok(ip) = value.parse::<IpAddr>() {
         return adb_auto::allowed_wifi_ip(ip).then(|| (ip.to_string(), Some(ip)));
@@ -582,7 +676,7 @@ fn start_telemetry_thread(state: Arc<Mutex<AppState>>) {
             if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
                 let _ = sock.set_read_timeout(Some(Duration::from_millis(250)));
                 if sock.send_to(b"GET_STAT", format!("127.0.0.1:{}", DRIVER_PORT)).is_ok() {
-                    let mut buf = [0u8; 1024];
+                    let mut buf = [0u8; 2048];
                     if let Ok((n, _)) = sock.recv_from(&mut buf) {
                         let resp = String::from_utf8_lossy(&buf[..n]);
                         if let Some(body) = resp.strip_prefix("STAT:") {
@@ -778,6 +872,14 @@ struct VRFusionApp {
     retry_stop_after_start: bool,
     manual_wifi_start: bool,
     vrchat_probe: Option<vrchat::Probe>,
+    phone_hdr_probe: phone_hdr::Probe,
+    dovi_helper_probe: phone_hdr::DoviHelperProbe,
+    fbt_draft: Option<[u8; 8]>,
+    desktop_freeze_confirm: bool,
+    fbt_last_profile: Option<[u8; 8]>,
+    fbt_avatar_code: String,
+    fbt_xyz_draft: Option<telemetry::FbtOffsets>,
+    fbt_xyz_last: Option<telemetry::FbtOffsets>,
 }
 
 impl VRFusionApp {
@@ -847,6 +949,14 @@ impl VRFusionApp {
             retry_stop_after_start: false,
             manual_wifi_start: false,
             vrchat_probe: None,
+            phone_hdr_probe: phone_hdr::Probe::default(),
+            dovi_helper_probe: phone_hdr::DoviHelperProbe::default(),
+            fbt_draft: None,
+            desktop_freeze_confirm: false,
+            fbt_last_profile: None,
+            fbt_xyz_draft: None,
+            fbt_xyz_last: None,
+            fbt_avatar_code: String::new(),
         }
     }
 
@@ -1418,6 +1528,17 @@ impl VRFusionApp {
         st.imu_alive = st.driver_sample.is_some_and(|sample| sample.imu_is_current(now));
         st.kinect_tracking &= st.driver_ok;
         let adb_status = apply_adb_snapshot(&mut st, adb_status, self.preview);
+        let phone_caps = self.phone_hdr_probe.tick(
+            selected_phone_key(&st, self.preview), now,
+            PathBuf::from(&self.root_dir).join("platform-tools").join("adb.exe"),
+        );
+        let hdr10plus_helper = phone_hdr::hdr10plus_helper_present(std::path::Path::new(&self.root_dir));
+        let phone_dovi = phone_hdr::DolbyP81Checks::evaluate(phone_caps.as_ref(), st.stream_fps, None);
+        let dovi_helper = self.dovi_helper_probe.tick(std::path::Path::new(&self.root_dir), phone_dovi.phone_eligible(), self.preview, now);
+        let dovi = phone_hdr::DolbyP81Checks::evaluate(phone_caps.as_ref(), st.stream_fps, dovi_helper);
+        let mode_available = |mode: &str| phone_hdr::mode_available_with_dovi(phone_caps.as_ref(), mode, hdr10plus_helper, dovi);
+        let selected_mode_available = mode_available(&st.video_codec);
+        let selected_bitrate_valid = valid_profile_bitrate(&st.video_codec, st.bitrate_mbps);
         let en = st.lang_en;
 
         egui::TopBottomPanel::top("top_bar")
@@ -1429,6 +1550,7 @@ impl VRFusionApp {
                         .on_hover_text(std::env::current_exe().map(|path| path.display().to_string()).unwrap_or_default());
                     ui.separator();
                     ui.label(egui::RichText::new(Text::ControlCenter.get(en)).color(Self::MUTED).size(13.0));
+                    ui.label(egui::RichText::new(ui_build_version(option_env!("VRFUSION_UI_BUILD_ID"))).color(Self::MUTED).size(11.0));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let label = Text::LanguageToggle.get(en);
                         if ui.button(label).on_hover_text(Text::SwitchLanguage.get(en)).clicked() {
@@ -1451,19 +1573,26 @@ impl VRFusionApp {
                 ui.add_space(6.0);
                 let any_pending = self.starting.is_some() || self.stopping.is_some() || self.retry_stop_after_start;
                 let destination = start_destination(&st);
-                let can_start = !self.preview && !any_pending && destination.is_some();
+                let can_start = !self.preview && !any_pending && destination.is_some() && selected_mode_available && selected_bitrate_valid;
                 let start_btn = egui::Button::new(egui::RichText::new(Text::StartVR.get(en)).strong().color(egui::Color32::from_rgb(10, 30, 30)))
                     .fill(Self::ACCENT)
                     .rounding(8.0)
                     .min_size(egui::vec2(170.0, 40.0));
                 if ui.add_enabled(can_start, start_btn)
-                    .on_disabled_hover_text(Text::SpecifyAWiFiIPOrVerify.get(en))
+                    .on_disabled_hover_text(if !selected_mode_available {
+                        Text::HdrSavedModeUnavailable.get(en)
+                    } else if !selected_bitrate_valid { Text::DolbyP81CbrOnly.get(en) } else { Text::SpecifyAWiFiIPOrVerify.get(en) })
                     .clicked() {
                     if let Some((serial, ip)) = destination {
                         self.manual_wifi_start = serial.is_none() && ip.is_some() && st.serial.is_empty();
                         self.session_outcome = None;
                         self.starting = Some(session_control::run(PathBuf::from(&self.root_dir), Operation::Start, serial, ip));
                     }
+                }
+                if !selected_mode_available {
+                    ui.label(egui::RichText::new(Text::HdrSavedModeUnavailable.get(en)).size(11.5).color(Self::AMBER));
+                } else if !selected_bitrate_valid {
+                    ui.label(egui::RichText::new(Text::DolbyP81CbrOnly.get(en)).size(11.5).color(Self::AMBER));
                 }
                 ui.add_space(5.0);
                 let stop_btn = egui::Button::new(egui::RichText::new(Text::StopStream.get(en)).strong().color(egui::Color32::from_rgb(252, 184, 176)))
@@ -1524,24 +1653,44 @@ impl VRFusionApp {
                             });
 
                             Self::metric_card(&mut cols[1], Text::NavOptics.get(en), |ui| {
-                                let codec = if st.video_codec == "hevc" { "HEVC" } else { "H.264" };
-                                Self::metric(ui, Text::StreamSettings.get(en), format!("{codec} · {} FPS", st.stream_fps), Self::INK);
-                                let fps = st.driver_sample.and_then(|sample| sample.pipe_scene_fps_at_poll(now));
+                                let codec = match st.video_codec.as_str() { "hevc_dovi_p81" => "Dolby Vision P8.1 (exp.)", "hevc_hdr10plus" => "HDR10+ (exp.)", "hevc_hdr10" => "HDR10", "hevc_hlg" => "HLG", "hevc10" => "HEVC 10-bit SDR", "hevc" => "HEVC", _ => "H.264" };
+                                Self::metric(ui, Text::StreamSettings.get(en), format!("{codec} · ≤ {} FPS", st.stream_fps), Self::INK);
+                                Self::metric(ui, Text::PhoneDisplayCurrentMax.get(en), format_phone_refresh(phone_caps.as_ref(), en),
+                                    if phone_caps.as_ref().is_some_and(|c| c.display_millihz.is_some()) { Self::INK } else { Self::MUTED });
+                                let (physical_display, eye_ceiling) = format_phone_render_ceiling(phone_caps.as_ref());
+                                Self::metric(ui, Text::PhoneDisplayPhysicalResolution.get(en), physical_display, Self::INK);
+                                Self::metric(ui, Text::RecommendedEyeRenderCeiling.get(en), eye_ceiling, Self::INK);
+                                if phone_caps.as_ref().is_some_and(|c| c.display_reduced_in_power_save()) {
+                                    ui.label(egui::RichText::new(Text::PhonePowerSaveReduced.get(en)).size(11.5).color(Self::AMBER));
+                                }
+                                let (path, fps) = st.driver_sample.map(|sample| sample.frame_delivery_at_poll(now)).unwrap_or_default();
+                                let path_label = match path {
+                                    Some(FrameDeliveryPath::NativeGpu) => Text::NativeGpuNvencPath.get(en),
+                                    Some(FrameDeliveryPath::FFmpeg) => Text::FFmpegFallbackPath.get(en),
+                                    None => "—",
+                                };
+                                Self::metric(ui, Text::FrameDeliveryPath.get(en), path_label, if path.is_some() { Self::INK } else { Self::MUTED });
                                 Self::metric(ui, Text::SteamVRFramesToFFmpeg.get(en),
                                     fps.map(|v| format!("{v:.1} FPS")).unwrap_or_else(|| "—".into()),
                                     if fps.is_some() { Self::INK } else { Self::MUTED });
-                                let (last_write, busy) = st.driver_sample.map(|sample| sample.pipe_timings_at_poll(now)).unwrap_or_default();
-                                if let Some(age) = st.driver_sample.and_then(|sample| sample.pipe_capture_at_poll(now)) {
-                                    Self::metric(ui, Text::SteamVRFrameToFFmpeg.get(en),
-                                        format!("{age:.1} {}", Text::Ms.get(en)), Self::INK);
+                                ui.weak(Text::FrameDeliveryNotGameFps.get(en));
+                                if let Some((published, drops)) = st.driver_sample.and_then(|sample| sample.native_counters_at_poll(now)) {
+                                    Self::metric(ui, Text::NativeGpuPublishedDropped.get(en), format!("{published} / {drops}"), Self::INK);
                                 }
-                                if let Some(write) = last_write {
-                                    Self::metric(ui, Text::FrameHandoffToFFmpeg.get(en),
-                                        format!("{write:.1} {}", Text::Ms.get(en)), Self::INK);
-                                }
-                                if let Some(wait) = busy.filter(|wait| *wait >= 25.0) {
-                                    Self::metric(ui, Text::WriteStillPendingAtPoll.get(en),
-                                        format!("{wait:.0} {}", Text::Ms.get(en)), Self::AMBER);
+                                if path == Some(FrameDeliveryPath::FFmpeg) {
+                                    let (last_write, busy) = st.driver_sample.map(|sample| sample.pipe_timings_at_poll(now)).unwrap_or_default();
+                                    if let Some(age) = st.driver_sample.and_then(|sample| sample.pipe_capture_at_poll(now)) {
+                                        Self::metric(ui, Text::SteamVRFrameToFFmpeg.get(en),
+                                            format!("{age:.1} {}", Text::Ms.get(en)), Self::INK);
+                                    }
+                                    if let Some(write) = last_write {
+                                        Self::metric(ui, Text::FrameHandoffToFFmpeg.get(en),
+                                            format!("{write:.1} {}", Text::Ms.get(en)), Self::INK);
+                                    }
+                                    if let Some(wait) = busy.filter(|wait| *wait >= 25.0) {
+                                        Self::metric(ui, Text::WriteStillPendingAtPoll.get(en),
+                                            format!("{wait:.0} {}", Text::Ms.get(en)), Self::AMBER);
+                                    }
                                 }
                                 let pose = if st.imu_alive { format!("{:+.0}°   {:+.0}°   {:+.0}°", st.yaw, st.pitch, st.roll) } else { "—  /  —  /  —".into() };
                                 Self::metric(ui, Text::YawPitchRoll.get(en), pose, if st.imu_alive { Self::ACCENT } else { Self::MUTED });
@@ -1773,62 +1922,143 @@ impl VRFusionApp {
 
                         ui.add_space(12.0);
                         Self::card(ui, Text::VideoStreamCodecAudio.get(en), |ui| {
+                            // Avoid writing a new profile while the launcher is reading it
+                            // during start/stop. Once running, selection still stages the next session.
+                            let profile_editable = self.starting.is_none() && self.stopping.is_none() && !self.retry_stop_after_start;
+                            ui.add_enabled_ui(profile_editable, |ui| {
                             ui.horizontal(|ui| {
                                 ui.label(Text::QuickPresets.get(en));
-                                if ui.button(Text::LowLatencyH26425Mbps.get(en)).clicked() {
+                                if mode_available("h264") && ui.button(Text::LowLatencyH26425Mbps.get(en)).clicked() {
                                     st.video_codec = "h264".into(); st.bitrate_mbps = 25;
                                     { let mut g = self.state.lock().unwrap(); g.video_codec = "h264".into(); g.bitrate_mbps = 25; }
                                     save_stream_cfg(&self.root_dir, "h264", 25, st.stream_fps);
-                                    send_phone_cmd(&st.phone_ip, "CODEC H264");
+                                    self.state.lock().unwrap().last_log = Some(Notice::Message(Text::StreamProfileSavedNextSession));
                                 }
-                                if ui.button(Text::BalancedHEVC50Mbps.get(en)).clicked() {
+                                if mode_available("hevc") && ui.button(Text::BalancedHEVC50Mbps.get(en)).clicked() {
                                     st.video_codec = "hevc".into(); st.bitrate_mbps = 50;
                                     { let mut g = self.state.lock().unwrap(); g.video_codec = "hevc".into(); g.bitrate_mbps = 50; }
                                     save_stream_cfg(&self.root_dir, "hevc", 50, st.stream_fps);
-                                    send_phone_cmd(&st.phone_ip, "CODEC HEVC");
+                                    self.state.lock().unwrap().last_log = Some(Notice::Message(Text::StreamProfileSavedNextSession));
                                 }
-                                if ui.button(Text::MaxDetailHEVCCQP.get(en)).clicked() {
+                                if mode_available("hevc") && ui.button(Text::MaxDetailHEVCCQP.get(en)).clicked() {
                                     st.video_codec = "hevc".into(); st.bitrate_mbps = 0;
                                     { let mut g = self.state.lock().unwrap(); g.video_codec = "hevc".into(); g.bitrate_mbps = 0; }
                                     save_stream_cfg(&self.root_dir, "hevc", 0, st.stream_fps);
-                                    send_phone_cmd(&st.phone_ip, "CODEC HEVC");
+                                    self.state.lock().unwrap().last_log = Some(Notice::Message(Text::StreamProfileSavedNextSession));
                                 }
                             });
                             ui.add_space(4.0);
                             ui.horizontal(|ui| {
                                 ui.label(Text::VideoCodecNVENCMediaCodec.get(en));
-                                if ui.selectable_label(st.video_codec == "h264", Text::H264AVCLowLatency.get(en)).clicked() {
+                                if mode_available("h264") && ui.selectable_label(st.video_codec == "h264", Text::H264AVCLowLatency.get(en)).clicked() {
                                     st.video_codec = "h264".into();
                                     self.state.lock().unwrap().video_codec = "h264".into();
                                     save_stream_cfg(&self.root_dir, &st.video_codec, st.bitrate_mbps, st.stream_fps);
-                                    send_phone_cmd(&st.phone_ip, "CODEC H264");
-                                    self.state.lock().unwrap().last_log = Some(Notice::Message(Text::H264SelectedRestartTheVRSession));
+                                    self.state.lock().unwrap().last_log = Some(Notice::Message(Text::StreamProfileSavedNextSession));
                                 }
-                                if ui.selectable_label(st.video_codec == "hevc", Text::HEVCH265HigherDetail.get(en)).clicked() {
+                                if mode_available("hevc") && ui.selectable_label(st.video_codec == "hevc", Text::HEVCH265HigherDetail.get(en)).clicked() {
                                     st.video_codec = "hevc".into();
                                     self.state.lock().unwrap().video_codec = "hevc".into();
                                     save_stream_cfg(&self.root_dir, &st.video_codec, st.bitrate_mbps, st.stream_fps);
-                                    send_phone_cmd(&st.phone_ip, "CODEC HEVC");
-                                    self.state.lock().unwrap().last_log = Some(Notice::Message(Text::HEVCSelectedRestartTheVRSessionTo));
+                                    self.state.lock().unwrap().last_log = Some(Notice::Message(Text::StreamProfileSavedNextSession));
                                 }
                             });
 
                             ui.add_space(6.0);
+                            ui.horizontal_wrapped(|ui| {
+                                for (mode, ru, eng) in [("hevc10", "HEVC 10 бит SDR", "HEVC 10-bit SDR"), ("hevc_hdr10", "HDR10 (SDR → PQ)", "HDR10 (SDR → PQ)"), ("hevc_hlg", "HLG (SDR → HLG)", "HLG (SDR → HLG)"), ("hevc_hdr10plus", "HDR10+ (эксперимент, SDR → PQ)", "HDR10+ (experimental, SDR → PQ)"), ("hevc_dovi_p81", Text::DolbyP81Mode.get(false), Text::DolbyP81Mode.get(true))] {
+                                    if !mode_available(mode) { continue; }
+                                    if ui.selectable_label(st.video_codec == mode, if en { eng } else { ru }).clicked() {
+                                        st.video_codec = mode.into();
+                                        self.state.lock().unwrap().video_codec = mode.into();
+                                        save_stream_cfg(&self.root_dir, mode, st.bitrate_mbps, st.stream_fps);
+                                        self.state.lock().unwrap().last_log = Some(Notice::Message(Text::StreamProfileSavedNextSession));
+                                    }
+                                }
+                            });
+                            });
+                            ui.weak(Text::StreamCodecNextSession.get(en));
+                            ui.weak(Text::HardwareDecoderDiagnostics.get(en));
+                            let dec = phone_caps.as_ref().cloned().unwrap_or_default();
+                            for (name, ordinary, uhd) in [("H.264", dec.h264, dec.h264_4k), ("HEVC Main", dec.hevc, dec.hevc_4k)] {
+                                ui.label(format!("{name} · 2160×1080: {} · 4K (3840×2160): {}", format_decoder_capability(ordinary, en), format_decoder_capability(uhd, en)));
+                            }
+                            ui.weak(Text::DecoderAdvertisedNotSustained.get(en));
+                            if let Some(caps) = &phone_caps {
+                                if !caps.hdr_types_known() || !caps.main10_known() {
+                                    ui.weak(Text::HdrCapabilitiesUnknown.get(en));
+                                } else if !mode_available("hevc_hdr10") && !mode_available("hevc_hlg") && !mode_available("hevc_hdr10plus") && !mode_available("hevc_dovi_p81") {
+                                    ui.weak(Text::HdrNoCompatibleModes.get(en));
+                                }
+                                if caps.supports_hdr_type(1) {
+                                    ui.weak(Text::DolbyVisionDetected.get(en));
+                                    let dv_flag = |flag: Option<bool>| format_decoder_capability(phone_hdr::DecoderCapability { supported: flag, advertised_max_millifps: None }, en);
+                                    ui.label(format!("{}: {} · 2160×1080: {}", Text::DolbyVisionHardwareDecoder.get(en), dv_flag(caps.dv_hw_decode), dv_flag(caps.dv_stream_decode)));
+                                }
+                                if caps.supports_hdr_type(4) {
+                                    ui.weak(match caps.hdr10plus_decode {
+                                        Some(true) if mode_available("hevc_hdr10plus") => Text::Hdr10PlusDecoderDetected,
+                                        Some(true) if !caps.supports_mode("hevc10") => Text::Hdr10PlusMain10Required,
+                                        Some(true) if caps.hdr10plus_au != Some(true) => Text::Hdr10PlusAuRequired,
+                                        Some(true) => Text::Hdr10PlusHelperMissing,
+                                        Some(false) => Text::Hdr10PlusDisplayOnly,
+                                        None => Text::Hdr10PlusDisplayUnknownDecoder,
+                                    }.get(en));
+                                }
+                            } else {
+                                ui.weak(Text::HdrCapabilitiesUnknown.get(en));
+                            }
+                            let dv = dovi;
+                            ui.add_space(4.0);
+                            ui.label(egui::RichText::new(Text::DolbyP81Checks.get(en)).strong());
+                            Self::metric(ui, Text::DolbyDisplayCheck.get(en), dolby_check_label(dv.display, en), Self::INK);
+                            Self::metric(ui, Text::DolbyP81DecoderCheck.get(en), dolby_check_label(dv.exact_decoder_rate, en), Self::INK);
+                            Self::metric(ui, Text::DolbyP81RateCheck.get(en), format!("{} / {} FPS", format_dolby_check_rate(dv.requested_millifps, en), format_dolby_check_rate(dv.advertised_max_millifps, en)), Self::INK);
+                            Self::metric(ui, Text::DolbyProtocolCheck.get(en), dolby_check_label(dv.protocol, en), Self::INK);
+                            Self::metric(ui, Text::DolbyIntentCheck.get(en), dolby_check_label(dv.accepted_intent, en), Self::INK);
+                            Self::metric(ui, Text::DolbyActiveCheck.get(en), dolby_check_label(dv.decoder_active, en), Self::INK);
+                            Self::metric(ui, Text::DolbySenderCheck.get(en), dolby_check_label(dv.production_helper, en), Self::INK);
+                            if !dv.positively_eligible() { ui.weak(Text::DolbyP81Unavailable.get(en)); }
+                            else { ui.weak(Text::DolbyP81Experimental.get(en)); }
+                            ui.weak(Text::DolbyP81IntentRequired.get(en));
+                            if !mode_available(&st.video_codec) {
+                                ui.label(egui::RichText::new(Text::HdrSavedModeUnavailable.get(en)).color(Self::AMBER));
+                                let mut choices = 0;
+                                for (codec, label) in [("hevc", Text::ChooseHevcSdr), ("h264", Text::ChooseH264Sdr), ("hevc10", Text::ChooseHevc10Sdr)] {
+                                    if !mode_available(codec) { continue; }
+                                    choices += 1;
+                                    if ui.add_enabled(profile_editable, egui::Button::new(label.get(en))).clicked() {
+                                        st.video_codec = codec.into();
+                                        self.state.lock().unwrap().video_codec = st.video_codec.clone();
+                                        save_stream_cfg(&self.root_dir, &st.video_codec, st.bitrate_mbps, st.stream_fps);
+                                        self.state.lock().unwrap().last_log = Some(Notice::Message(Text::StreamProfileSavedNextSession));
+                                    }
+                                }
+                                if choices == 0 { ui.weak(Text::NoSupportedSdrDecoder.get(en)); }
+                            }
+                            if mode_available("hevc10") {
+                                ui.weak(Text::Main10SdrNotice.get(en));
+                            }
+                            if mode_available("hevc_hdr10") || mode_available("hevc_hlg") || mode_available("hevc_hdr10plus") || mode_available("hevc_dovi_p81") {
+                                ui.weak(Text::HdrConversionNotice.get(en));
+                            }
                             let mut changed_br = false;
                             let mut slider_val = if st.bitrate_mbps == 0 { 150 } else { st.bitrate_mbps };
                             ui.horizontal(|ui| {
                                 ui.label(Text::VideoBitrate.get(en));
-                                if ui.add_enabled(st.bitrate_mbps != 0, egui::Slider::new(&mut slider_val, 10..=150).suffix(Text::Mbps.get(en))).changed() {
+                                if ui.add_enabled(profile_editable && st.bitrate_mbps != 0, egui::Slider::new(&mut slider_val, (if st.video_codec == "hevc_dovi_p81" { 5 } else { 10 })..=150).suffix(Text::Mbps.get(en))).changed() {
                                     st.bitrate_mbps = slider_val;
                                     changed_br = true;
                                 }
                                 let unlim = st.bitrate_mbps == 0;
-                                if ui.selectable_label(unlim, Text::NoBitrateCapCQP.get(en)).clicked() {
+                                if ui.add_enabled(profile_editable && (st.video_codec != "hevc_dovi_p81" || unlim), egui::SelectableLabel::new(unlim, Text::NoBitrateCapCQP.get(en))).clicked() {
                                     st.bitrate_mbps = if unlim { 50 } else { 0 };
                                     changed_br = true;
                                 }
                             });
-                            if st.bitrate_mbps == 0 {
+                            if st.video_codec == "hevc_dovi_p81" {
+                                ui.label(egui::RichText::new(Text::DolbyP81CbrOnly.get(en)).size(11.5).color(if valid_profile_bitrate(&st.video_codec, st.bitrate_mbps) { Self::MUTED } else { Self::AMBER }));
+                            } else if st.bitrate_mbps == 0 {
                                 ui.label(egui::RichText::new(Text::CQP18WorksBestOverUSBVideo.get(en)).size(11.5).color(egui::Color32::from_rgb(251, 191, 36)));
                             }
                             if changed_br {
@@ -1839,7 +2069,7 @@ impl VRFusionApp {
                             ui.horizontal(|ui| {
                                 ui.label(Text::ConfiguredStreamRateFPS.get(en));
                                 let mut cap = st.stream_fps;
-                                if ui.add(fps_cap_control(&mut cap)).changed() {
+                                if ui.add_enabled(profile_editable, fps_cap_control(&mut cap)).changed() {
                                     if let Some(cap) = valid_fps_cap(cap) {
                                         st.stream_fps = cap;
                                         self.state.lock().unwrap().stream_fps = cap;
@@ -1848,6 +2078,21 @@ impl VRFusionApp {
                                 }
                             });
                             ui.label(egui::RichText::new(Text::AdaptiveStreamRateHint.get(en)).size(11.5).color(Self::MUTED));
+                            Self::metric(ui, Text::PhoneDisplayCurrentMax.get(en), format_phone_refresh(phone_caps.as_ref(), en),
+                                if phone_caps.as_ref().is_some_and(|c| c.display_millihz.is_some()) { Self::INK } else { Self::MUTED });
+                            let (physical_display, eye_ceiling) = format_phone_render_ceiling(phone_caps.as_ref());
+                            Self::metric(ui, Text::PhoneDisplayPhysicalResolution.get(en), physical_display, Self::INK);
+                            Self::metric(ui, Text::RecommendedEyeRenderCeiling.get(en), eye_ceiling, Self::INK);
+                            ui.weak(Text::EyeRenderCeilingNotRuntime.get(en));
+                            if phone_caps.as_ref().and_then(|c| c.recommended_eye_ceiling()).is_none() {
+                                ui.weak(Text::EyeRenderCeilingUnknown.get(en));
+                            }
+                            if phone_caps.as_ref().is_some_and(|c| c.display_reduced_in_power_save()) {
+                                ui.label(egui::RichText::new(Text::PhonePowerSaveReduced.get(en)).size(11.5).color(Self::AMBER));
+                            }
+                            if st.video_codec == "hevc_hdr10plus" {
+                                ui.weak(Text::Hdr10PlusRateLimit.get(en));
+                            }
 
                             ui.add_space(8.0);
                             ui.horizontal(|ui| {
@@ -2123,6 +2368,170 @@ impl VRFusionApp {
                         }
                         let result = self.vrchat_probe.as_mut().and_then(|probe| probe.poll(now));
                         Self::vrchat_card(ui, en, result, &st, now);
+                        Self::card(ui, Text::FbtCalibrationTitle.get(en), |ui| {
+                            use telemetry::FbtCalibration::*;
+                            ui.label(Text::FbtDescription.get(en));
+                            ui.weak(Text::FbtAvatarLimit.get(en));
+                            if let Some((profile, status)) = st.driver_sample.and_then(|sample| sample.fbt_profile_at_poll(now)) {
+                                if self.fbt_last_profile != Some(profile) {
+                                    self.fbt_last_profile = Some(profile);
+                                    self.fbt_draft = Some(profile);
+                                }
+                                let label = match status {
+                                    Idle => Text::FbtIdle,
+                                    Sampling => Text::FbtSampling,
+                                    Ready => Text::FbtReady,
+                                    FitLimited => Text::FbtFitLimited,
+                                    BadFit => Text::FbtBadFit,
+                                    Timeout => Text::FbtTimeout,
+                                    SaveError => Text::FbtSaveError,
+                                };
+                                ui.label(egui::RichText::new(label.get(en)).strong());
+                                let sampling = status == Sampling;
+                                let freeze=st.driver_sample.and_then(|sample|sample.fbt_freeze_at_poll(now));
+                                use telemetry::FbtFreezeStatus as Freeze;
+                                let freeze_capturing=freeze.map(|f|f.status)==Some(Freeze::Capturing);
+                                let frozen=freeze.map(|f|f.status)==Some(Freeze::Frozen);
+                                let freeze_busy=freeze_capturing||frozen;
+                                let manual_busy=sampling||freeze_capturing;
+                                if sampling { self.fbt_draft = Some(profile); }
+                                ui.separator();ui.heading(Text::FbtFreezeTitle.get(en));ui.label(Text::FbtFreezeHelp.get(en));
+                                if let Some(f)=freeze {
+                                    let label=match f.status {Freeze::Idle=>Text::FbtFreezeIdle,Freeze::Capturing=>Text::FbtFreezeCapturing,Freeze::Frozen=>Text::FbtFreezeActive,Freeze::Timeout=>Text::FbtFreezeTimeout,Freeze::Expired=>Text::FbtFreezeExpired};
+                                    if !frozen||f.desktop_locked||!f.desktop_ready {self.desktop_freeze_confirm=false;}
+                                    if f.desktop_locked {ui.colored_label(egui::Color32::RED,Text::FbtDesktopActive.get(en));}
+                                    if frozen&&!f.desktop_locked {ui.label(Text::FbtDesktopWarning.get(en));ui.add_enabled(f.desktop_ready&&!self.preview,egui::Checkbox::new(&mut self.desktop_freeze_confirm,Text::FbtDesktopConfirm.get(en)));
+                                        if ui.add_enabled(f.desktop_ready&&self.desktop_freeze_confirm&&!self.preview,egui::Button::new(Text::FbtDesktopLock.get(en))).clicked(){send_udp(DRIVER_PORT,"FBT_FREEZE_DESKTOP CONFIRM_HEADSET_REMOVED");self.desktop_freeze_confirm=false;}
+                                        if !f.desktop_ready {ui.weak(Text::FbtDesktopMissing.get(en));}}
+                                    if frozen {ui.colored_label(egui::Color32::YELLOW,egui::RichText::new(label.get(en)).strong());} else {ui.label(label.get(en));}
+                                    if freeze_busy {
+                                        let seconds=f.left.as_secs();
+                                        ui.label(format!("{}: {:02}:{:02} · {}: {}",Text::FbtFreezeLeft.get(en),seconds/60,seconds%60,Text::FbtFreezeSamples.get(en),f.samples));
+                                        if frozen&&f.left<Duration::from_secs(30) {ui.colored_label(egui::Color32::YELLOW,Text::FbtFreezeEnding.get(en));}
+                                    }
+                                    ui.horizontal_wrapped(|ui| {
+                                        if ui.add_enabled(!self.preview&&!sampling&&!freeze_busy,egui::Button::new(Text::FbtFreezeStart.get(en))).clicked(){send_udp(DRIVER_PORT,"FBT_FREEZE_CAPTURE");}
+                                        if ui.add_enabled(!self.preview&&!sampling&&!freeze_busy,egui::Button::new(if en {"Capture all 11 poses"} else {"Захватить все 11 поз"})).clicked(){send_udp(DRIVER_PORT,"FBT_FREEZE_CAPTURE_ALL");}
+                                        if ui.add_enabled(!self.preview&&freeze_busy,egui::Button::new(Text::FbtFreezeRelease.get(en))).clicked(){send_udp(DRIVER_PORT,"FBT_FREEZE_RELEASE");}
+                                        if ui.add_enabled(!self.preview&&frozen,egui::Button::new(Text::FbtFreezeRenew.get(en))).clicked(){send_udp(DRIVER_PORT,"FBT_FREEZE_RENEW");}
+                                    });
+                                } else {self.desktop_freeze_confirm=false;ui.weak(Text::FbtFreezeUnavailable.get(en));if ui.add_enabled(!self.preview,egui::Button::new(Text::FbtFreezeRelease.get(en))).clicked(){send_udp(DRIVER_PORT,"FBT_FREEZE_RELEASE");}}
+                                ui.separator();
+                                ui.horizontal(|ui| {
+                                    if ui.add_enabled(!sampling && !freeze_busy && !self.preview, egui::Button::new(Text::FbtAuto.get(en))).clicked() {
+                                        self.fbt_draft = None;
+                                        send_udp(DRIVER_PORT, "FBT_AUTO");
+                                    }
+                                    if ui.add_enabled(sampling && !self.preview, egui::Button::new(Text::FbtCancel.get(en))).clicked() {
+                                        self.fbt_draft = None;
+                                        send_udp(DRIVER_PORT, "FBT_CANCEL");
+                                    }
+                                    if ui.add_enabled(!manual_busy && !self.preview, egui::Button::new(Text::FbtReset.get(en))).clicked() {
+                                        self.fbt_draft = Some([0; 8]);
+                                        send_udp(DRIVER_PORT, "FBT_RESET");
+                                    }
+                                });
+                                ui.separator();
+                                ui.label(Text::FbtAvatarInput.get(en));
+                                ui.weak(Text::FbtAvatarExplanation.get(en));
+                                let avatar_fit = st.driver_sample.and_then(|sample| sample.fbt_avatar_fit_at_poll(now));
+                                ui.add_enabled(!sampling && !freeze_busy && !self.preview,
+                                    egui::TextEdit::singleline(&mut self.fbt_avatar_code).char_limit(160).desired_width(f32::INFINITY).hint_text("VRFAV1:…"));
+                                let code = avatar_profile::validated_code(&self.fbt_avatar_code);
+                                if !self.fbt_avatar_code.trim().is_empty() && code.is_none() {
+                                    ui.weak(Text::FbtAvatarInvalid.get(en));
+                                }
+                                if avatar_fit.is_none() { ui.weak(Text::FbtAvatarDriverUnavailable.get(en)); }
+                                if ui.add_enabled(!sampling && !freeze_busy && !self.preview && avatar_fit.is_some() && code.is_some(), egui::Button::new(Text::FbtAvatarAuto.get(en))).clicked() {
+                                    if let Some(code) = code { send_udp(DRIVER_PORT, &format!("FBT_AUTO_AVATAR {}",code)); self.fbt_draft=None; }
+                                }
+                                if let Some((true,error,_))=avatar_fit.filter(|_| matches!(status,Ready|FitLimited|BadFit)) {
+                                    ui.label(format!("{}: {:.1}%", Text::FbtFitError.get(en), error as f32/10.0));
+                                }
+                                let limits=avatar_fit.filter(|(avatar,_,_)| *avatar && matches!(status,Ready|FitLimited|BadFit)).map(|(_,_,limits)|limits).unwrap_or(0);
+                                let fit_errors=st.driver_sample.and_then(|sample| sample.fbt_errors_at_poll(now)).filter(|_| matches!(status,Ready|FitLimited|BadFit));
+                                let mut draft = self.fbt_draft.unwrap_or(profile);
+                                if ui.add_enabled(!manual_busy && !self.preview, egui::Button::new(Text::FbtExactProximal.get(en))).clicked() {
+                                    draft[4] = 35; draft[5] = 35; draft[6] = 100; draft[7] = 100;
+                                }
+
+                                let labels = [Text::FbtWaist, Text::FbtChest, Text::FbtLeftFoot, Text::FbtRightFoot,
+                                    Text::FbtLeftKnee, Text::FbtRightKnee, Text::FbtLeftArm, Text::FbtRightArm];
+                                egui::Grid::new("fbt_placement").striped(true).show(ui, |ui| {
+                                    for (i, label) in labels.iter().enumerate() {
+                                        ui.label(label.get(en));
+                                        ui.add_enabled(!manual_busy && !self.preview, egui::Slider::new(&mut draft[i], 0..=100).suffix("%"));
+                                        ui.monospace(format!("{}%", profile[i]));
+                                        if let Some(errors)=fit_errors { ui.monospace(format!("{:.1}% Δ",errors[i] as f32/10.0)); } else { ui.label(""); }
+                                        if limits&(1u8<<i)!=0 { ui.label(Text::FbtFitRestricted.get(en)); } else { ui.label(""); }
+                                        ui.end_row();
+                                    }
+                                });
+                                self.fbt_draft = Some(draft);
+                                ui.horizontal(|ui| {
+                                    if ui.add_enabled(!manual_busy && !self.preview && draft != profile, egui::Button::new(Text::FbtApply.get(en))).clicked() {
+                                        let values = draft.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(",");
+                                        send_udp(DRIVER_PORT, &format!("SET_FBT_PROFILE {}", values));
+                                    }
+                                    if ui.add_enabled(!sampling, egui::Button::new(Text::FbtReload.get(en))).clicked() {
+                                        self.fbt_draft = Some(profile);
+                                    }
+                                });
+                            } else {
+                                self.fbt_draft = None;
+                                self.fbt_last_profile = None;
+                                ui.weak(Text::FbtUnavailable.get(en));
+                            }
+                        });
+                        Self::card(ui,Text::FbtXyzTitle.get(en),|ui| {
+                            ui.label(Text::FbtXyzHelp.get(en));
+                            let freeze=st.driver_sample.and_then(|sample|sample.fbt_freeze_at_poll(now));
+                            if freeze.map(|f|f.status)==Some(telemetry::FbtFreezeStatus::Frozen){ui.colored_label(egui::Color32::YELLOW,Text::FbtFreezeLiveDiag.get(en));}
+                            let xyz_busy=freeze.map(|f|f.status)==Some(telemetry::FbtFreezeStatus::Capturing);
+                            let active=st.driver_sample.and_then(|sample|sample.fbt_offsets_at_poll(now));
+                            if let Some((confirmed,status))=active {
+                                if self.fbt_xyz_last!=Some(confirmed) {self.fbt_xyz_last=Some(confirmed);self.fbt_xyz_draft=Some(confirmed);}
+                                use telemetry::FbtXyzStatus::*;
+                                match status {
+                                    Saved=>{ui.weak(Text::FbtXyzSaved.get(en));},
+                                    SaveError=>{ui.colored_label(egui::Color32::LIGHT_RED,Text::FbtXyzSaveError.get(en));},
+                                    InvalidSaved=>{ui.colored_label(egui::Color32::YELLOW,Text::FbtXyzInvalidSaved.get(en));},
+                                    Idle=>{},
+                                }
+                                let diag=st.driver_sample.and_then(|sample|sample.fbt_xyz_diagnostic_at_poll(now));
+                                let mut draft=self.fbt_xyz_draft.unwrap_or(confirmed);
+                                let labels=[Text::FbtWaist,Text::FbtChest,Text::FbtLeftFoot,Text::FbtRightFoot,Text::FbtLeftKnee,Text::FbtRightKnee,Text::FbtLeftArm,Text::FbtRightArm];
+                                egui::Grid::new("fbt_xyz_offsets").striped(true).show(ui,|ui| {
+                                    ui.label(""); ui.label("X"); ui.label("Y"); ui.label("Z"); ui.label(Text::FbtXyzConfirmed.get(en)); ui.label(Text::FbtXyzRaw.get(en)); ui.label(Text::FbtXyzSegment.get(en)); ui.label(Text::FbtXyzBasis.get(en)); ui.end_row();
+                                    for i in 0..8 {
+                                        ui.label(labels[i].get(en));
+                                        for j in 0..3 {ui.add_enabled(!self.preview&&!xyz_busy,egui::DragValue::new(&mut draft[i][j]).range(-20..=20).speed(0.5));}
+                                        ui.monospace(format!("{}/{}/{}",confirmed[i][0],confirmed[i][1],confirmed[i][2]));
+                                        if let Some(d)=diag {
+                                            let bit=1u8<<i;
+                                            ui.label(if d.joints&bit!=0 {Text::FbtXyzMeasured.get(en)} else {Text::FbtXyzMissing.get(en)});
+                                            ui.label(if d.segments&bit!=0 {Text::FbtXyzMeasured.get(en)} else {Text::FbtXyzMissing.get(en)});
+                                            let msg=if d.applied&bit!=0 {Text::FbtXyzApplied} else if d.frames&bit!=0 {Text::FbtXyzMeasured} else {Text::FbtXyzFallback};
+                                            ui.label(msg.get(en));
+                                        } else {ui.label("—"); ui.label("—"); ui.label("—");}
+                                        ui.end_row();
+                                    }
+                                });
+                                if diag.is_none() {ui.weak(Text::FbtXyzNoFresh.get(en));}
+                                let valid=telemetry::valid_fbt_offsets(&draft);
+                                if !valid {ui.colored_label(egui::Color32::YELLOW,Text::FbtXyzInvalid.get(en));}
+                                self.fbt_xyz_draft=Some(draft);
+                                ui.horizontal(|ui| {
+                                    if ui.add_enabled(!self.preview && !xyz_busy && valid && draft!=confirmed,egui::Button::new(Text::FbtXyzApply.get(en))).clicked() {
+                                        send_udp(DRIVER_PORT,&format!("SET_FBT_OFFSETS {}",telemetry::format_fbt_offsets(&draft)));
+                                    }
+                                    if ui.add_enabled(!self.preview&&!xyz_busy,egui::Button::new(Text::FbtXyzReset.get(en))).clicked() {
+                                        self.fbt_xyz_draft=Some([[0;3];8]);send_udp(DRIVER_PORT,"RESET_FBT_OFFSETS");
+                                    }
+                                    if ui.button(Text::FbtReload.get(en)).clicked(){self.fbt_xyz_draft=Some(confirmed);}
+                                });
+                            } else { self.fbt_xyz_last=None;self.fbt_xyz_draft=None;ui.weak(Text::FbtXyzUnavailable.get(en)); }
+                        });
                         Self::card(ui, Text::Kinect360FullBodyTracking.get(en), |ui| {
                             ui.horizontal(|ui| {
                                 let mode_lbl = if st.kinect_seated { Text::ModeSeated.get(en) } else { Text::ModeStandingFullBody.get(en) };
@@ -2378,6 +2787,95 @@ mod tests {
     use super::*;
 
     #[test]
+    fn dolby_p81_cbr_is_required_without_mutating_other_codec_profiles() {
+        assert!(!valid_profile_bitrate("hevc_dovi_p81", 0));
+        for bitrate in [5, 50, 150] { assert!(valid_profile_bitrate("hevc_dovi_p81", bitrate)); }
+        assert!(!valid_profile_bitrate("hevc_dovi_p81", 4));
+        assert!(!valid_profile_bitrate("hevc_dovi_p81", 151));
+        for mode in ["h264", "hevc", "hevc10", "hevc_hdr10", "hevc_hlg", "hevc_hdr10plus"] { assert!(valid_profile_bitrate(mode, 0)); }
+    }
+
+    #[test]
+    fn dolby_p81_diagnostics_distinguish_unknown_unsupported_and_fractional_rate() {
+        assert_eq!(dolby_check_label(Some(false), false), "нет");
+        assert_eq!(dolby_check_label(None, false), "неизвестно");
+        assert_eq!(dolby_check_label(Some(true), true), "yes");
+        assert_eq!(format_dolby_check_rate(Some(59940), false), "59,94");
+        assert_eq!(format_dolby_check_rate(Some(120000), true), "120");
+        assert_eq!(format_dolby_check_rate(None, false), "—");
+    }
+
+    #[test]
+    fn hdr10plus_rate_and_dolby_help_remain_honest_in_both_languages() {
+        for en in [false, true] {
+            let rate = Text::Hdr10PlusRateLimit.get(en);
+            assert!(rate.contains("120 FPS"));
+            assert!(rate.contains("60 FPS"));
+            assert!(rate.contains(if en { "fallback" } else { "резервный" }));
+            assert!(Text::Hdr10PlusDecoderDetected.get(en).contains("SDR"));
+            assert!(Text::DolbyP81Unavailable.get(en).contains(if en { "unavailable" } else { "недоступен" }));
+            assert!(Text::DolbyP81Experimental.get(en).contains(if en { "not yet verified" } else { "не подтверждён" }));
+        }
+        assert_eq!(format_decoder_capability(phone_hdr::DecoderCapability { supported: Some(false), advertised_max_millifps: None }, false), "нет");
+    }
+
+    #[test]
+    fn reapplying_phone_settings_preserves_negotiated_codec_for_every_video_mode() {
+        let mut st = AppState::default();
+        let mut baseline = None;
+        for mode in ["h264", "hevc", "hevc10", "hevc_hdr10", "hevc_hlg", "hevc_hdr10plus", "hevc_dovi_p81"] {
+            st.video_codec = mode.into();
+            let commands = saved_phone_commands(&st);
+            assert!(!commands.iter().any(|cmd| cmd.starts_with("CODEC ")), "{mode}");
+            assert!(commands.iter().any(|cmd| cmd.starts_with("SCALE ")));
+            assert!(commands.iter().any(|cmd| cmd.starts_with("AUDIO_")));
+            assert!(commands.iter().any(|cmd| cmd.starts_with("LANG ")));
+            if let Some(expected) = &baseline { assert_eq!(expected, &commands); }
+            baseline = Some(commands);
+        }
+    }
+
+    #[test]
+    fn version_label_accepts_only_short_safe_optional_release_id() {
+        let base = format!("v{}", env!("CARGO_PKG_VERSION"));
+        assert_eq!(ui_build_version(None), base);
+        assert_eq!(ui_build_version(Some("test-abc123")), format!("{base} · test-abc123"));
+        for invalid in ["", "too-long-build-identifier", "bad path", "a/b", "1\n2", "тест"] {
+            assert_eq!(ui_build_version(Some(invalid)), base);
+        }
+    }
+
+    #[test]
+    fn decoder_diagnostics_do_not_invent_rates_or_support() {
+        let yes = phone_hdr::DecoderCapability { supported: Some(true), advertised_max_millifps: Some(59940) };
+        assert_eq!(format_decoder_capability(yes, true), "yes (up to 59.94 FPS)");
+        let no = phone_hdr::DecoderCapability { supported: Some(false), advertised_max_millifps: Some(120000) };
+        assert_eq!(format_decoder_capability(no, true), "no");
+        assert_eq!(format_decoder_capability(phone_hdr::DecoderCapability::default(), true), "—");
+    }
+
+    #[test]
+    fn physical_display_diagnostic_shows_reported_orientation_and_recommended_square_only() {
+        let portrait = phone_hdr::Capabilities::parse("STAT:DISPLAY_WIDTH=1080;DISPLAY_HEIGHT=1920").unwrap();
+        assert_eq!(format_phone_render_ceiling(Some(&portrait)), ("1080×1920".into(), "960×960".into()));
+        let landscape = phone_hdr::Capabilities::parse("STAT:DISPLAY_WIDTH=2400;DISPLAY_HEIGHT=1080").unwrap();
+        assert_eq!(format_phone_render_ceiling(Some(&landscape)), ("2400×1080".into(), "1080×1080".into()));
+        let legacy = phone_hdr::Capabilities::parse("STAT:DISPLAY_HZ=60").unwrap();
+        assert_eq!(format_phone_render_ceiling(Some(&legacy)), ("—".into(), "—".into()));
+        assert_eq!(format_phone_render_ceiling(None), ("—".into(), "—".into()));
+    }
+
+    #[test]
+    fn display_refresh_shows_actual_and_maximum_without_guessing() {
+        let caps = phone_hdr::Capabilities::parse("STAT:DISPLAY_HZ=59.94;DISPLAY_MAX_HZ=120;POWER_SAVE=1").unwrap();
+        assert_eq!(format_phone_refresh(Some(&caps), true), "59.94 / 120 Hz");
+        assert_eq!(format_phone_refresh(Some(&caps), false), "59,94 / 120 Гц");
+        let old = phone_hdr::Capabilities::parse("STAT:DISPLAY_HZ=75.5").unwrap();
+        assert_eq!(format_phone_refresh(Some(&old), true), "75.5 / — Hz");
+        assert_eq!(format_phone_refresh(None, true), "— / — Hz");
+    }
+
+    #[test]
     fn stream_fps_cap_accepts_any_numeric_rate_without_presets() {
         for (raw, expected) in [
             ("60", 60.0), ("90", 90.0), ("120", 120.0), ("75.5", 75.5),
@@ -2413,6 +2911,42 @@ mod tests {
         assert_eq!(st.video_codec, "hevc");
         assert_eq!(st.bitrate_mbps, 50);
         assert!(text.contains(r#""fps":75.5"#), "{text}");
+    }
+
+    #[test]
+    fn main10_and_hdr_profiles_roundtrip() {
+        let path = std::env::temp_dir().join(format!("vrfusion-hdr-test-{}", std::process::id()));
+        std::fs::create_dir(&path).unwrap();
+        let root = path.to_str().unwrap();
+        for mode in ["h264", "hevc", "hevc10", "hevc_hdr10", "hevc_hlg", "hevc_hdr10plus", "hevc_dovi_p81"] {
+            save_stream_cfg(root, mode, 50, 120.0);
+            let mut st = AppState::default();
+            load_stream_cfg(root, &mut st);
+            assert_eq!(st.video_codec, mode);
+            assert_eq!(st.bitrate_mbps, 50);
+            assert_eq!(st.stream_fps, 120.0);
+        }
+        std::fs::remove_file(path.join("vrfusion_stream_cfg.json")).unwrap();
+        std::fs::remove_dir(path).unwrap();
+    }
+
+    #[test]
+    fn phone_hdr_query_targets_selected_phone_not_old_driver_ip() {
+        let mut st = AppState::default();
+        st.phone_ip = "192.0.2.99".into();
+        st.adb_target = "192.0.2.10".into();
+        assert_eq!(selected_phone_key(&st, false), Some(phone_hdr::PhoneKey::Wifi {
+            target: "192.0.2.10".into(), ip: "192.0.2.10".parse().unwrap(), connected_serial: None
+        }));
+        st.serial = "adb-new._adb-tls-connect._tcp".into();
+        assert!(matches!(selected_phone_key(&st, false), Some(phone_hdr::PhoneKey::Wifi { connected_serial: Some(_), .. })));
+        st.adb_target = "USB1".into();
+        assert_eq!(selected_phone_key(&st, false), None);
+        st.serial = "USB1".into();
+        assert_eq!(selected_phone_key(&st, false), Some(phone_hdr::PhoneKey::Usb { serial: "USB1".into() }));
+        assert_eq!(selected_phone_key(&st, true), None);
+        st.adb_target.clear();
+        assert_eq!(selected_phone_key(&st, false), None);
     }
 
     #[test]
@@ -2595,6 +3129,14 @@ mod tests {
             retry_stop_after_start: false,
             manual_wifi_start: false,
             vrchat_probe: None,
+            phone_hdr_probe: phone_hdr::Probe::default(),
+            dovi_helper_probe: phone_hdr::DoviHelperProbe::default(),
+            fbt_draft: None,
+            desktop_freeze_confirm: false,
+            fbt_last_profile: None,
+            fbt_xyz_draft: None,
+            fbt_xyz_last: None,
+            fbt_avatar_code: "VRFAV1:0,550,0,800,-100,30,100,30,-100,350,100,350,-300,820,300,820".into(),
         };
         for en in [false, true] {
             app.state.lock().unwrap().lang_en = en;
@@ -2606,6 +3148,9 @@ mod tests {
                 for tab in [Tab::Dashboard, Tab::Optics, Tab::Controller, Tab::Kinect, Tab::Overlay] {
                     app.tab = tab;
                     for scroll in [false, true] {
+                        // Render the live avatar-fit result branch in safe, side-effect-free preview.
+                        app.state.lock().unwrap().driver_sample=Some(DriverSample::parse(
+                            "FBT_PROFILE=25,50,50,50,25,25,50,50;FBT_CAL=fit_limited;FBT_MODE=avatar;FBT_ERROR_PM=71;FBT_LIMITS=32;FBT_ERRORS_PM=1,2,3,4,5,71,7,8;FBT_OFFSETS_CM=0,0,0,1,-2,3,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0;FBT_XYZ_STATUS=saved;FBT_JOINTS=255;FBT_SEGMENTS=127;FBT_FRAMES=63;FBT_XYZ_APPLIED=2;FBT_POSE_AGE_MS=20;FBT_FREEZE=frozen;FBT_FREEZE_SAMPLES=24;FBT_FREEZE_LEFT_MS=298000",Instant::now()));
                         let output = ctx.run(egui::RawInput {
                             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(size[0], size[1]))),
                             events: if scroll { vec![

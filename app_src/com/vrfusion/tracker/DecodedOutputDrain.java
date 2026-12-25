@@ -1,11 +1,46 @@
 package com.vrfusion.tracker;
 
+import java.nio.ByteBuffer;
+import java.util.Arrays;
+
 /** Coalesce only outputs that have already been decoded and are ready now. */
 final class DecodedOutputDrain {
     static final int TRY_AGAIN = -1;
     static final int FORMAT_CHANGED = -2;
     static final int BUFFERS_CHANGED = -3;
     private static final int MAX_POLLS = 8;
+
+    /** Codec-thread static output-format signature. Dynamic HDR metadata is deliberately excluded. */
+    static final class FormatSignature {
+        private final int[] previous;
+        private boolean initialized;
+        private int hdrStaticSize;
+        private long hdrStaticHash;
+
+        FormatSignature(int fieldCount) { previous = new int[fieldCount]; }
+
+        boolean changed(int[] values, ByteBuffer hdrStaticInfo) {
+            int size = hdrStaticInfo == null ? 0 : hdrStaticInfo.remaining();
+            long hash = 0xcbf29ce484222325L;
+            // CTA-861.3 static metadata is small. A bounded diagnostic never walks large vendor data.
+            if (hdrStaticInfo != null) {
+                int end = hdrStaticInfo.position() + Math.min(size, 256);
+                for (int i = hdrStaticInfo.position(); i < end; i++) {
+                    hash ^= hdrStaticInfo.get(i) & 255;
+                    hash *= 0x100000001b3L;
+                }
+            }
+            boolean changed = !initialized || !Arrays.equals(previous, values)
+                    || size != hdrStaticSize || hash != hdrStaticHash;
+            if (changed) {
+                System.arraycopy(values, 0, previous, 0, previous.length);
+                hdrStaticSize = size;
+                hdrStaticHash = hash;
+                initialized = true;
+            }
+            return changed;
+        }
+    }
 
     interface CodecOutput {
         int pollOutput();

@@ -1,0 +1,11 @@
+[package]
+name="vrfusion_dovi_poc"
+version="0.1.0"
+edition="2024"
+publish=false
+[dependencies]
+dolby_vision="=3.4.0"
+
+[lib]
+name="vrfusion_dovi_live"
+crate-type=["cdylib","rlib"]

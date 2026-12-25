@@ -60,7 +60,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     static final String EXTRA_VIDEO_STOP = "com.vrfusion.tracker.VIDEO_STOP_TOKEN";
     private SurfaceHolder videoHolder;
     private Surface renderSurface;
-    private VideoWorker videoWorker;
+    private volatile VideoWorker videoWorker;
     private boolean videoResumed;
     private Runnable pendingVideoRecenter;
 
@@ -100,6 +100,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     private int eyeSepX = 0;
     public static volatile int camMode = 0; // 0: OFF, 1: RGB, 2: DEPTH, 3: IR, 4: PIP
     private static volatile String preferredVideoMime = MediaFormat.MIMETYPE_VIDEO_AVC;
+    private static volatile boolean preferredHdr10Plus;
+    private static volatile DolbyP81Config preferredDoviP81;
     public static volatile boolean phoneAudioMuted = false;
     private Button camBtn = null;
     private boolean autoRecenterOnVideo = true;
@@ -1595,7 +1597,28 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         }
     }
 
+    static boolean remoteHdr10PlusRequested() { return preferredHdr10Plus; }
+    static DolbyP81Config remoteDoviP81() { return preferredDoviP81; }
+    static boolean doviP81Active() {
+        MainActivity activity = activeMainActivity;
+        VideoWorker worker = activity == null ? null : activity.videoWorker;
+        return worker != null && !worker.stopped() && worker.connectedPeer != 0 && worker.doviDecoderStarted;
+    }
+    static void setRemoteDoviP81(DolbyP81Config config) {
+        preferredHdr10Plus = false;
+        preferredDoviP81 = config;
+        if (config != null) preferredVideoMime = MediaFormat.MIMETYPE_VIDEO_HEVC;
+    }
+
     public static void setRemoteVideoCodec(final String mime) {
+        setRemoteVideoCodec(mime, false);
+    }
+
+    public static void setRemoteVideoCodec(final String mime, boolean hdr10Plus) {
+        if (mime == null) return;
+        // Applies only to a new TCP peer. Never change a live decoder due to a PC preference.
+        preferredDoviP81 = null;
+        preferredHdr10Plus = hdr10Plus && MediaFormat.MIMETYPE_VIDEO_HEVC.equals(mime);
         if (mime == null || mime.equals(preferredVideoMime)) return;
         preferredVideoMime = mime;
         android.content.Context ctx = activeMainActivity != null ? activeMainActivity : VRFusionService.activeService;

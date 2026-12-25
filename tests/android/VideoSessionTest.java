@@ -25,7 +25,7 @@ public final class VideoSessionTest {
     private static final class Chunk {
         final byte[] bytes;
         final int command;
-        final CountDownLatch done = new CountDownLatch(1);
+        final CountDownLatch done = new CountDownLatch(1), copied = new CountDownLatch(1);
         Chunk(int command, byte[] bytes) { this.command = command; this.bytes = bytes; }
     }
 
@@ -39,7 +39,7 @@ public final class VideoSessionTest {
         final List<String> events;
         final String name;
         volatile int opens, closes, fed;
-        volatile boolean emitIdle, failFirstOpen, failRelease, rejectAvc, surfaceLost;
+        volatile boolean emitIdle, failFirstOpen, failRelease, rejectAvc, surfaceLost, pipeline, profileChanged;
         volatile long testTime;
 
         Fake(String name, String mime, String pauseAt, List<String> events) {
@@ -64,8 +64,10 @@ public final class VideoSessionTest {
             try {
                 while (!stopped()) {
                     Chunk next = chunks.take();
-                    if (next.bytes != null) System.arraycopy(next.bytes, 0, chunk, 0, next.bytes.length);
+                    if (next.bytes != null) System.arraycopy(next.bytes, 0, receiveBuffer().array(), 0, next.bytes.length);
+                    next.copied.countDown();
                     if (!deliver(next.command)) return;
+                    if (!pipeline && !awaitDrained()) return;
                     next.done.countDown();
                 }
             } finally {
@@ -104,6 +106,7 @@ public final class VideoSessionTest {
                     fed++;
                     outputPending = true;
                     events.add(name + ":nal:" + mime + ":" + (b[header] & 255));
+                    if (len > header - offset + 1) events.add(name + ":payload:" + (b[header + 1] & 255));
                 }
                 @Override public void drain() {
                     ownerOnly();
@@ -125,6 +128,7 @@ public final class VideoSessionTest {
         }
         @Override void error(String where, Exception failure) { events.add(name + ":" + where + ":error"); }
         @Override long nowNanos() { return testTime; }
+        @Override boolean newPeerPreferenceChanged() { boolean changed = profileChanged; profileChanged = false; return changed; }
     }
 
     private static List<String> log() { return Collections.synchronizedList(new ArrayList<>()); }
@@ -172,8 +176,10 @@ public final class VideoSessionTest {
         gate.start(a);
         await(a.receiving, phase + " initial port");
         if ("input".equals(phase)) {
+            await(a.send(VideoSession.CONNECT).done, "input peer");
             a.send(9, (byte)0,(byte)0,(byte)1,(byte)0x65,(byte)1,(byte)0,(byte)0,(byte)1,(byte)0x61);
         }
+        if ("output".equals(phase)) a.send(VideoSession.CONNECT);
         if (Arrays.asList("stop","release","socketClose").contains(phase)) {
             await(a.created, phase + " open");
             gate.stop(a);
@@ -211,6 +217,67 @@ public final class VideoSessionTest {
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
         while (!b.stopped() && System.nanoTime() < deadline) Thread.sleep(1);
         check(b.stopped() && b.opens == 0 && a.closes == 1, "failed release must quarantine the gate");
+    }
+
+    private static void doubleBuffer(boolean cancelWhileFull) throws Exception {
+        VideoSession.Gate gate = new VideoSession.Gate();
+        Fake f = new Fake("pipeline", VideoSession.AVC, "input", log());
+        f.pipeline = true;
+        gate.start(f);
+        try {
+            await(f.send(VideoSession.CONNECT).done, "pipeline peer");
+            Chunk first = f.send(10, (byte)0,(byte)0,(byte)1,(byte)0x65,(byte)11,
+                    (byte)0,(byte)0,(byte)1,(byte)0x61,(byte)22);
+            await(first.done, "first slot published before consume");
+            await(f.held, "codec stalled on first chunk");
+            Chunk second = f.send(5,(byte)0,(byte)0,(byte)1,(byte)0x61,(byte)33);
+            await(second.copied, "receiver overlaps decoder");
+            Chunk third = f.send(5,(byte)0,(byte)0,(byte)1,(byte)0x61,(byte)44);
+            check(!third.copied.await(50, TimeUnit.MILLISECONDS), "third chunk must wait for released slot");
+            if (cancelWhileFull) {
+                gate.stop(f);
+                await(f.rxExit, "full queue cancellation wakes receiver");
+                check(f.closes == 0, "codec cannot retire during blocked feed");
+                f.resume.countDown();
+                await(f.closed, "full queue decoder retired");
+                check(!f.events.contains("pipeline:payload:22") && !f.events.contains("pipeline:payload:33"),
+                        "cancel must not feed queued chunks");
+            } else {
+                f.resume.countDown();
+                await(second.done, "alternate slot released");
+                await(third.done, "third slot ready");
+                await(f.send(VideoSession.EOF).done, "ordered EOF");
+                check(f.fed == 3 && f.events.contains("pipeline:payload:11") &&
+                        f.events.indexOf("pipeline:payload:11") < f.events.indexOf("pipeline:payload:22") &&
+                        f.events.indexOf("pipeline:payload:22") < f.events.indexOf("pipeline:payload:33") &&
+                        !f.events.contains("pipeline:payload:44"), "byte order and undelimited EOF tail");
+                await(f.send(VideoSession.CONNECT).done, "replacement peer");
+                await(f.send(10,(byte)0,(byte)0,(byte)1,(byte)0x65,(byte)55,
+                        (byte)0,(byte)0,(byte)1,(byte)0x61,(byte)66).done, "replacement bytes");
+                await(f.send(VideoSession.EOF).done, "replacement EOF");
+                check(f.events.contains("pipeline:payload:55") && !f.events.contains("pipeline:payload:44"),
+                        "no old-peer data after reconnect");
+            }
+        } finally {
+            f.resume.countDown();
+            gate.stop(f);
+            await(f.rxExit, "pipeline receiver exits");
+        }
+    }
+
+    private static void firstPeerProfileChange() throws Exception {
+        VideoSession.Gate gate = new VideoSession.Gate();
+        Fake f = new Fake("profile", VideoSession.HEVC, "", log());
+        gate.start(f);
+        try {
+            await(f.created, "initial speculative HEVC");
+            f.profileChanged = true;
+            await(f.send(VideoSession.CONNECT).done, "explicit profile first TCP peer");
+            check(f.opens == 2 && f.closes == 1, "profile change must retire speculative decoder at new peer");
+        } finally {
+            gate.stop(f);
+            await(f.rxExit, "profile receiver exits");
+        }
     }
 
     private static void reconnect() throws Exception {
@@ -290,6 +357,19 @@ public final class VideoSessionTest {
         }
     }
 
+    private static void polling() {
+        check(VideoSession.outputPollMillis(120f) == 2, "120 Hz poll budget");
+        check(VideoSession.outputPollMillis(60f) == 4, "60 Hz poll budget");
+        check(VideoSession.outputPollMillis(90f) == 2, "90 Hz poll budget");
+        check(VideoSession.outputPollMillis(144f) == 1, "arbitrary high refresh");
+        check(VideoSession.outputPollMillis(119.88f) == 2, "fractional refresh");
+        check(VideoSession.outputPollMillis(1f) == 8, "low-rate bounded latency");
+        check(VideoSession.outputPollMillis(Float.MAX_VALUE) == 1, "bounded non-spinning high value");
+        check(VideoSession.outputPollMillis(Float.NaN) == 2 &&
+              VideoSession.outputPollMillis(Float.POSITIVE_INFINITY) == 2 &&
+              VideoSession.outputPollMillis(0f) == 2, "unknown rate fallback");
+    }
+
     private static void requests() {
         VideoSession.Requests requests = new VideoSession.Requests();
         requests.restore(true);
@@ -334,8 +414,12 @@ public final class VideoSessionTest {
         Thread.setDefaultUncaughtExceptionHandler((thread, thrown) -> failure.compareAndSet(null, thrown));
         Thread suite = new Thread(() -> {
             try {
+                polling();
                 requests();
                 playback();
+                doubleBuffer(false);
+                doubleBuffer(true);
+                firstPeerProfileChange();
                 reconnect();
                 configureBackoff();
                 surfaceLostAtConfigure();

@@ -1,0 +1,212 @@
+// Native SDR direct consumer for VRFusion shared GPU textures (D3D11 only).
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#include <d3d11_1.h>
+#include <dxgi1_2.h>
+#include <wrl/client.h>
+#include <nvEncodeAPI.h>
+#include <cwchar>
+#include "gpu_stream_protocol.h"
+#include "stream_policy.h"
+#include "mapping_wait.h"
+#include "gpu_hdr.h"
+#include "gpu_hdr10plus.h"
+#include "hdr10plus_metadata.h"
+#include "gpu_dovi_luma.h"
+#include "dovi_bridge.h"
+#include <memory>
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cmath>
+#include <cstring>
+#include <deque>
+#include <iomanip>
+#include <iostream>
+#include <numeric>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <vector>
+using Microsoft::WRL::ComPtr;
+using namespace vrfusion_gpu_stream;
+using Clock=std::chrono::steady_clock;
+
+struct Stop:std::exception{};
+// Windows can round Sleep(1) to 15.6ms when no other process raises timer
+// resolution. A high-resolution waitable timer is private to this process;
+// it avoids global timer changes and keeps native capture polling responsive.
+class NativePollWait {
+ HANDLE timer=CreateWaitableTimerExW(nullptr,nullptr,CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,TIMER_MODIFY_STATE|SYNCHRONIZE);
+public:
+ ~NativePollWait(){if(timer)CloseHandle(timer);}
+ void OneMs(){
+  LARGE_INTEGER due{};due.QuadPart=-10000;
+  if(timer&&SetWaitableTimer(timer,&due,0,nullptr,nullptr,FALSE)&&WaitForSingleObject(timer,100)==WAIT_OBJECT_0)return;
+  std::this_thread::sleep_for(std::chrono::milliseconds(1));
+ }
+};
+static void req(bool v,const char* s){if(!v)throw std::runtime_error(s);}
+static void hr(HRESULT r,const char* s){if(FAILED(r))throw std::runtime_error(std::string(s)+" HRESULT="+std::to_string(static_cast<unsigned>(r)));}
+static double ms(Clock::duration d){return std::chrono::duration<double,std::milli>(d).count();}
+static LONG64 ticks(){LARGE_INTEGER t{};QueryPerformanceCounter(&t);return t.QuadPart;}
+struct Args{std::wstring host,stopFile,codec=L"hevc",hdr=L"off";int port=6004,bitrate=50,seconds=0;double fps=120;};
+static Args parse(int argc,wchar_t**argv){Args a;for(int i=1;i<argc;i+=2){if(i+1==argc)throw std::invalid_argument("missing value");std::wstring k=argv[i],v=argv[i+1];size_t pos=0;
+    if(k==L"--host")a.host=v;else if(k==L"--codec")a.codec=v;else if(k==L"--hdr")a.hdr=v;else if(k==L"--stop-file")a.stopFile=v;else if(k==L"--port"){a.port=std::stoi(v,&pos);if(pos!=v.size())throw std::invalid_argument("port");}else if(k==L"--bitrate"){a.bitrate=std::stoi(v,&pos);if(pos!=v.size())throw std::invalid_argument("bitrate");}else if(k==L"--seconds"){a.seconds=std::stoi(v,&pos);if(pos!=v.size())throw std::invalid_argument("seconds");}else if(k==L"--fps"){a.fps=std::stod(v,&pos);if(pos!=v.size())throw std::invalid_argument("fps");}else throw std::invalid_argument("unknown argument");}
+    if((a.codec!=L"hevc"&&a.codec!=L"h264")||(a.hdr!=L"off"&&a.hdr!=L"sdr10"&&a.hdr!=L"hdr10"&&a.hdr!=L"hlg"&&a.hdr!=L"hdr10plus"&&a.hdr!=L"dovi_p81")||(a.hdr!=L"off"&&a.codec!=L"hevc")||a.host.empty()||a.stopFile.empty()||a.port!=6004||a.seconds<0||a.seconds>120||(a.seconds>0&&a.seconds<5)||!std::isfinite(a.fps)||a.fps<1||a.fps>120||(a.bitrate!=0&&(a.bitrate<5||a.bitrate>150)))throw std::invalid_argument("invalid codec/host/stop-file/port/rate/duration");if(a.hdr==L"dovi_p81")vrfusion_native::DoviP81Config(a.fps,a.bitrate);return a;}
+struct Sock {SOCKET s=INVALID_SOCKET;bool started=false;~Sock(){if(s!=INVALID_SOCKET){shutdown(s,SD_BOTH);closesocket(s);}if(started)WSACleanup();}
+ void connectTo(const Args& a){WSADATA w{};req(WSAStartup(MAKEWORD(2,2),&w)==0,"Winsock startup");started=true;SOCKADDR_IN addr{};addr.sin_family=AF_INET;addr.sin_port=htons(static_cast<u_short>(a.port));req(InetPtonW(AF_INET,a.host.c_str(),&addr.sin_addr)==1,"host must be numeric IPv4");
+  s=socket(AF_INET,SOCK_STREAM,IPPROTO_TCP);req(s!=INVALID_SOCKET,"create socket");u_long nonblock=1;req(ioctlsocket(s,FIONBIO,&nonblock)==0,"nonblocking socket");if(connect(s,reinterpret_cast<SOCKADDR*>(&addr),sizeof(addr))!=0){req(WSAGetLastError()==WSAEWOULDBLOCK,"connect failed");fd_set wr{},er{};FD_SET(s,&wr);FD_SET(s,&er);timeval tv{2,0};req(select(0,nullptr,&wr,&er,&tv)>0&&FD_ISSET(s,&wr)&&!FD_ISSET(s,&er),"connect timed out/failed");int err=0,len=sizeof(err);req(getsockopt(s,SOL_SOCKET,SO_ERROR,reinterpret_cast<char*>(&err),&len)==0&&err==0,"connect SO_ERROR");}
+  nonblock=0;req(ioctlsocket(s,FIONBIO,&nonblock)==0,"blocking socket");DWORD timeout=500;BOOL noDelay=TRUE;req(setsockopt(s,SOL_SOCKET,SO_SNDTIMEO,reinterpret_cast<const char*>(&timeout),sizeof(timeout))==0,"TCP send timeout");req(setsockopt(s,IPPROTO_TCP,TCP_NODELAY,reinterpret_cast<const char*>(&noDelay),sizeof(noDelay))==0,"TCP_NODELAY"); }
+};
+struct SlotIn{ComPtr<ID3D11Texture2D> texture;ComPtr<IDXGIKeyedMutex> key;ComPtr<ID3D11ShaderResourceView> sourceView;vrfusion_native::GpuHdrP010::Surface converted;NV_ENC_REGISTERED_PTR reg=nullptr;NV_ENC_INPUT_PTR mapped=nullptr;bool held=false,inFlight=false;LONG64 seq=0,epoch=0,qpc=0;};
+struct Consumer{
+ Args a;HANDLE mapping=nullptr;State* st=nullptr;uint64_t gen=0;uint32_t pid=0,producer=0;LONG64 epoch=0;bool claimed=false,active=false;
+ ComPtr<ID3D11Device> device;ComPtr<ID3D11DeviceContext> ctx;ComPtr<ID3D11Device1> dev1;std::array<SlotIn,kSlots> slots;std::unique_ptr<vrfusion_native::GpuHdrP010> converter;std::unique_ptr<vrfusion_native::GpuHdr10PlusAnalysis> dynamicAnalysis;std::unique_ptr<vrfusion_native::GpuDoviLuma> doviAnalysis;std::unique_ptr<vrfusion_native::DoviRpu> doviRpu;uint64_t doviNormalized=0,doviLoggedEpoch=0;NV_ENC_BUFFER_FORMAT inputFormat=NV_ENC_BUFFER_FORMAT_ABGR;
+ HMODULE dll=nullptr;NV_ENCODE_API_FUNCTION_LIST api{};void* enc=nullptr;NV_ENC_OUTPUT_PTR bitstream=nullptr;HANDLE event=nullptr,eos=nullptr;bool eventRegistered=false,eosRegistered=false,locked=false,abandoned=false;
+ Sock tcp;NativePollWait pollWait;std::vector<char> packet;Clock::time_point deadline{},started{};LONG64 lastSeq=0;uint64_t sent=0,skipped=0,bytes=0;struct Stats{double total=0;uint64_t n=0;std::deque<double> recent;void push(double v){total+=v;++n;recent.push_back(v);if(recent.size()>600)recent.pop_front();}double mean()const{return n?total/n:0;}double p95()const{if(recent.empty())return 0;auto v=std::vector<double>(recent.begin(),recent.end());std::sort(v.begin(),v.end());return v[std::min(v.size()-1,v.size()*95/100)];}} lag,age;vrfusion_native::EpochPolicy epochs;LARGE_INTEGER qpf{};
+ explicit Consumer(Args args):a(std::move(args)),pid(GetCurrentProcessId()){QueryPerformanceFrequency(&qpf);}
+ void check(NVENCSTATUS status,const char* op){if(status!=NV_ENC_SUCCESS){const char* detail=enc&&api.nvEncGetLastErrorString?api.nvEncGetLastErrorString(enc):nullptr;throw std::runtime_error(std::string(op)+" NVENC="+std::to_string(status)+(detail?std::string(" ")+detail:""));}}
+ bool cancelled(){return !a.stopFile.empty()&&GetFileAttributesW(a.stopFile.c_str())!=INVALID_FILE_ATTRIBUTES;}
+ bool alive(bool requireActive){if(!st||st->generation!=gen||st->producerPid!=producer)return false;const LONG status=Load32(&st->status);const LONG64 hb=Load64(&st->producerHeartbeatMs);const auto now=GetTickCount64();if(hb<=0||now<static_cast<ULONGLONG>(hb)||now-static_cast<ULONGLONG>(hb)>kHeartbeatTimeoutMs)return false;
+  if(claimed&&Load32(&st->consumerPid)!=static_cast<LONG>(pid))return false;
+  if(requireActive)return status==kActive;
+  if(!claimed)return status==kReady&&Load32(&st->consumerPid)==0;
+  return status==kReady||status==kActive;}
+ void heartbeat(){if(claimed&&st->generation==gen&&Load32(&st->consumerPid)==static_cast<LONG>(pid))Store64(&st->consumerHeartbeatMs,static_cast<LONG64>(GetTickCount64()));}
+ void guard(bool requireActive){if(cancelled()||(active&&a.seconds&&Clock::now()>=deadline))throw Stop();if(!alive(requireActive))throw std::runtime_error("producer generation/epoch/status/heartbeat changed");heartbeat();}
+ void attach(){
+  vrfusion_native::MappingView ready;vrfusion_native::WaitReadyMapping(ready,kMapName,std::chrono::seconds(5),
+    [&]{if(cancelled())throw Stop();},[&](const std::string& reason){std::cout<<"GPU_NATIVE_WAIT_READY reason="<<reason<<"\n"<<std::flush;});
+  ready.Transfer(mapping,st);gen=st->generation;producer=st->producerPid;guard(false);
+  ComPtr<IDXGIFactory1> factory;hr(CreateDXGIFactory1(IID_PPV_ARGS(&factory)),"factory");ComPtr<IDXGIAdapter1> adapter;
+  for(UINT i=0;;++i){ComPtr<IDXGIAdapter1> ad;auto r=factory->EnumAdapters1(i,&ad);if(r==DXGI_ERROR_NOT_FOUND)break;hr(r,"enumerate adapters");DXGI_ADAPTER_DESC1 d{};hr(ad->GetDesc1(&d),"adapter desc");if(d.AdapterLuid.HighPart==st->adapterLuid.HighPart&&d.AdapterLuid.LowPart==st->adapterLuid.LowPart&&d.VendorId==0x10de){adapter=ad;break;}}
+  req(bool(adapter),"matching NVIDIA adapter unavailable");const D3D_FEATURE_LEVEL levels[]={D3D_FEATURE_LEVEL_11_1,D3D_FEATURE_LEVEL_11_0};D3D_FEATURE_LEVEL actual{};hr(D3D11CreateDevice(adapter.Get(),D3D_DRIVER_TYPE_UNKNOWN,nullptr,D3D11_CREATE_DEVICE_BGRA_SUPPORT,levels,2,D3D11_SDK_VERSION,&device,&actual,&ctx),"create encoder device");hr(device.As(&dev1),"D3D11.1 encoder device");
+  for(uint32_t i=0;i<kSlots;++i){wchar_t name[128];TextureName(name,producer,gen,i);auto& sl=slots[i];hr(dev1->OpenSharedResourceByName(name,DXGI_SHARED_RESOURCE_READ|DXGI_SHARED_RESOURCE_WRITE,IID_PPV_ARGS(&sl.texture)),"open named texture");D3D11_TEXTURE2D_DESC d{};sl.texture->GetDesc(&d);req(d.Width==kWidth&&d.Height==kHeight&&d.Format==static_cast<DXGI_FORMAT>(kFormat)&&d.ArraySize==1&&d.MipLevels==1&&d.SampleDesc.Count==1,"shared texture descriptor mismatch");hr(sl.texture.As(&sl.key),"keyed mutex");}
+ }
+ void initEncoder(){dll=LoadLibraryExW(L"nvEncodeAPI64.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32);req(dll!=nullptr,"NVENC DLL unavailable");auto maxVersion=reinterpret_cast<NVENCSTATUS(NVENCAPI*)(uint32_t*)>(GetProcAddress(dll,"NvEncodeAPIGetMaxSupportedVersion"));auto create=reinterpret_cast<NVENCSTATUS(NVENCAPI*)(NV_ENCODE_API_FUNCTION_LIST*)>(GetProcAddress(dll,"NvEncodeAPICreateInstance"));req(maxVersion&&create,"NVENC exports");uint32_t v=0;check(maxVersion(&v),"max API");req(v>=((NVENCAPI_MAJOR_VERSION<<4)|NVENCAPI_MINOR_VERSION),"driver API too old");api.version=NV_ENCODE_API_FUNCTION_LIST_VER;check(create(&api),"create API");
+  NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS open{};open.version=NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_VER;open.device=device.Get();open.deviceType=NV_ENC_DEVICE_TYPE_DIRECTX;open.apiVersion=NVENCAPI_VERSION;check(api.nvEncOpenEncodeSessionEx(&open,&enc),"open NVENC");
+  const bool h264=a.codec==L"h264",main10=a.hdr!=L"off";const GUID codec=h264?NV_ENC_CODEC_H264_GUID:NV_ENC_CODEC_HEVC_GUID;
+  NV_ENC_PRESET_CONFIG p{};p.version=NV_ENC_PRESET_CONFIG_VER;p.presetCfg.version=NV_ENC_CONFIG_VER;check(api.nvEncGetEncodePresetConfigEx(enc,codec,NV_ENC_PRESET_P1_GUID,NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY,&p),"preset");NV_ENC_CONFIG cfg=p.presetCfg;cfg.version=NV_ENC_CONFIG_VER;cfg.profileGUID=h264?NV_ENC_H264_PROFILE_HIGH_GUID:(main10?NV_ENC_HEVC_PROFILE_MAIN10_GUID:NV_ENC_HEVC_PROFILE_MAIN_GUID);cfg.gopLength=std::max(1u,static_cast<unsigned>(std::lround(a.fps/4)));cfg.frameIntervalP=1;
+  cfg.rcParams.enableLookahead=0;cfg.rcParams.lookaheadDepth=0;cfg.rcParams.zeroReorderDelay=1;cfg.rcParams.enableAQ=0;cfg.rcParams.enableTemporalAQ=0;cfg.rcParams.multiPass=NV_ENC_MULTI_PASS_DISABLED;
+  if(a.bitrate==0){cfg.rcParams.rateControlMode=NV_ENC_PARAMS_RC_CONSTQP;cfg.rcParams.constQP={18,18,18};}else{cfg.rcParams.rateControlMode=NV_ENC_PARAMS_RC_CBR;cfg.rcParams.averageBitRate=static_cast<uint32_t>(a.bitrate)*1000000;cfg.rcParams.maxBitRate=cfg.rcParams.averageBitRate;cfg.rcParams.vbvBufferSize=2000000;cfg.rcParams.vbvInitialDelay=2000000;}
+  // Same SDR range/primaries/transfer for both codec-specific VUI structures.
+  auto configureVui=[](auto& vui){vui.videoSignalTypePresentFlag=1;vui.videoFormat=NV_ENC_VUI_VIDEO_FORMAT_UNSPECIFIED;vui.videoFullRangeFlag=0;vui.colourDescriptionPresentFlag=1;vui.colourPrimaries=NV_ENC_VUI_COLOR_PRIMARIES_BT709;vui.transferCharacteristics=NV_ENC_VUI_TRANSFER_CHARACTERISTIC_SRGB;vui.colourMatrix=NV_ENC_VUI_MATRIX_COEFFS_BT709;};
+  if(h264){auto& h=cfg.encodeCodecConfig.h264Config;h.idrPeriod=cfg.gopLength;h.chromaFormatIDC=1;h.repeatSPSPPS=1;h.outputAUD=1;h.inputBitDepth=NV_ENC_BIT_DEPTH_8;h.outputBitDepth=NV_ENC_BIT_DEPTH_8;configureVui(h.h264VUIParameters);}
+  else{auto& h=cfg.encodeCodecConfig.hevcConfig;h.idrPeriod=cfg.gopLength;h.chromaFormatIDC=1;h.repeatSPSPPS=1;h.outputAUD=1;h.inputBitDepth=main10?NV_ENC_BIT_DEPTH_10:NV_ENC_BIT_DEPTH_8;h.outputBitDepth=h.inputBitDepth;configureVui(h.hevcVUIParameters);
+   if(a.hdr==L"hdr10"||a.hdr==L"hdr10plus"||a.hdr==L"hlg"||a.hdr==L"dovi_p81"){auto& hdrVui=h.hevcVUIParameters;hdrVui.colourPrimaries=NV_ENC_VUI_COLOR_PRIMARIES_BT2020;hdrVui.colourMatrix=NV_ENC_VUI_MATRIX_COEFFS_BT2020_NCL;hdrVui.transferCharacteristics=a.hdr==L"hlg"?NV_ENC_VUI_TRANSFER_CHARACTERISTIC_ARIB_STD_B67:NV_ENC_VUI_TRANSFER_CHARACTERISTIC_SMPTE2084;}
+   if(a.hdr==L"hdr10"||a.hdr==L"hdr10plus"||a.hdr==L"dovi_p81"){h.outputMasteringDisplay=1;h.outputMaxCll=1;}
+   if(a.hdr==L"dovi_p81")h.tier=NV_ENC_TIER_HEVC_HIGH;
+  }
+  if(main10){converter=std::make_unique<vrfusion_native::GpuHdrP010>(device.Get(),kWidth,kHeight);inputFormat=NV_ENC_BUFFER_FORMAT_YUV420_10BIT;}
+  if(a.hdr==L"hdr10plus")dynamicAnalysis=std::make_unique<vrfusion_native::GpuHdr10PlusAnalysis>(device.Get(),kWidth,kHeight);
+  if(a.hdr==L"dovi_p81"){doviRpu=std::make_unique<vrfusion_native::DoviRpu>();doviAnalysis=std::make_unique<vrfusion_native::GpuDoviLuma>(device.Get(),kWidth,kHeight);}
+
+  NV_ENC_INITIALIZE_PARAMS init{};init.version=NV_ENC_INITIALIZE_PARAMS_VER;init.encodeGUID=codec;init.presetGUID=NV_ENC_PRESET_P1_GUID;init.tuningInfo=NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY;init.encodeWidth=kWidth;init.encodeHeight=kHeight;init.darWidth=kWidth;init.darHeight=kHeight;init.frameRateNum=static_cast<uint32_t>(std::lround(a.fps*1000));init.frameRateDen=1000;init.enableEncodeAsync=1;init.enablePTD=1;init.encodeConfig=&cfg;init.maxEncodeWidth=kWidth;init.maxEncodeHeight=kHeight;check(api.nvEncInitializeEncoder(enc,&init),h264?"initialize H264 High SDR":(main10?"initialize HEVC Main10":"initialize HEVC Main SDR"));
+  for(auto& sl:slots){
+   if(converter){hr(device->CreateShaderResourceView(sl.texture.Get(),nullptr,&sl.sourceView),"HDR source SRV");sl.converted=converter->CreateSurface();}
+   NV_ENC_REGISTER_RESOURCE reg{};reg.version=NV_ENC_REGISTER_RESOURCE_VER;reg.resourceType=NV_ENC_INPUT_RESOURCE_TYPE_DIRECTX;reg.width=kWidth;reg.height=kHeight;reg.resourceToRegister=converter?sl.converted.texture.Get():sl.texture.Get();reg.bufferFormat=inputFormat;reg.bufferUsage=NV_ENC_INPUT_IMAGE;check(api.nvEncRegisterResource(enc,&reg),"register GPU input");sl.reg=reg.registeredResource;}
+  NV_ENC_CREATE_BITSTREAM_BUFFER bs{};bs.version=NV_ENC_CREATE_BITSTREAM_BUFFER_VER;check(api.nvEncCreateBitstreamBuffer(enc,&bs),"output bitstream");bitstream=bs.bitstreamBuffer;
+  event=CreateEventW(nullptr,FALSE,FALSE,nullptr);eos=CreateEventW(nullptr,FALSE,FALSE,nullptr);req(event&&eos,"create NVENC event");NV_ENC_EVENT_PARAMS ev{};ev.version=NV_ENC_EVENT_PARAMS_VER;ev.completionEvent=event;check(api.nvEncRegisterAsyncEvent(enc,&ev),"register output event");eventRegistered=true;ev.completionEvent=eos;check(api.nvEncRegisterAsyncEvent(enc,&ev),"register EOS event");eosRegistered=true;
+ }
+ void claim(){guard(false);req(Load32(&st->status)==kReady,"producer no longer READY");req(InterlockedCompareExchange(&st->consumerPid,static_cast<LONG>(pid),0)==0,"reader claim failed");claimed=true;heartbeat();
+  const auto until=Clock::now()+std::chrono::seconds(3);while(Clock::now()<until){guard(false);if(Load32(&st->status)==kActive){epoch=Load64(&st->epoch);req(epoch!=0,"invalid active epoch");active=true;started=Clock::now();if(a.seconds)deadline=started+std::chrono::seconds(a.seconds);std::cout<<"GPU_NATIVE_ACTIVE generation="<<std::hex<<gen<<std::dec<<" producer="<<producer<<" epoch="<<epoch<<" codec="<<(a.codec==L"h264"?"h264":"hevc")<<"\n"<<std::flush;return;}std::this_thread::sleep_for(std::chrono::milliseconds(2));}throw std::runtime_error("producer didn't activate");}
+ void release(SlotIn& sl){if(sl.held){req(!sl.inFlight&&!sl.mapped,"unsafe texture release");hr(sl.key->ReleaseSync(0),"release producer key");sl.held=false;}}
+ int latest(){guard(true);int best=-1;for(uint32_t i=0;i<kSlots;i++){auto& sl=slots[i];req(!sl.held&&!sl.inFlight,"unexpected held slot");HRESULT r=sl.key->AcquireSync(1,0);if(r==WAIT_TIMEOUT)continue;if(r!=S_OK)throw std::runtime_error("keyed consumer acquire failed "+std::to_string(r));sl.held=true;auto& m=st->slots[i];sl.seq=Load64(&m.seq);sl.epoch=Load64(&m.epoch);sl.qpc=Load64(&m.frameQpc);
+   if(sl.epoch!=epoch||sl.seq<=lastSeq||sl.qpc<=0){release(sl);++skipped;continue;}if(best>=0){if(sl.seq<=slots[best].seq){release(sl);++skipped;continue;}release(slots[best]);++skipped;}best=static_cast<int>(i);}
+  return best;}
+ bool send(const char* p,size_t n,LONG64 auEpoch){
+  bool began=false;while(n){guard(true);if(Load64(&st->epoch)!=auEpoch){if(began)throw std::runtime_error("epoch changed mid-TCP access unit; restart transport");return false;}
+   int got=::send(tcp.s,p,static_cast<int>(std::min(n,size_t(65536))),0);req(got>0,"TCP send failed/timeout");began=true;p+=got;n-=static_cast<size_t>(got);}
+  // Already handed to TCP before this check; cannot retract in-flight bytes.
+  return true;
+ }
+ bool encode(SlotIn& sl){
+  guard(true);const LONG64 auEpoch=sl.epoch;
+  if(Load64(&st->epoch)!=auEpoch){lastSeq=sl.seq;release(sl);++skipped;return false;}
+  const auto capture=Clock::now();const auto tickNow=ticks();req(sl.qpc<=tickNow&&qpf.QuadPart>0,"invalid source timestamp");const double sourceAge=(tickNow-sl.qpc)*1000.0/qpf.QuadPart;
+  if(sourceAge>100){release(sl);++skipped;lastSeq=sl.seq;return false;}
+  const bool forceIdr=epochs.NeedsIdr(static_cast<uint64_t>(auEpoch));
+  vrfusion_native::hdr10plus::Payload dynamicPayload{};
+  if(dynamicAnalysis){
+   const auto measured=dynamicAnalysis->Analyze(ctx.Get(),sl.sourceView.Get(),static_cast<uint64_t>(sl.seq));
+   const auto stats=vrfusion_native::hdr10plus::ReduceSampled(measured.histogram,measured.maxScl,measured.sumMaxQ6,measured.count,(kWidth/12)*(kHeight/12));
+   dynamicPayload=vrfusion_native::hdr10plus::SerializeT35(stats);
+  }
+  vrfusion_native::DoviRpu::Result rpu{};
+  if(doviAnalysis){
+   const auto luma=doviAnalysis->Analyze(ctx.Get(),sl.sourceView.Get(),static_cast<uint64_t>(sl.seq));
+   rpu=doviRpu->Generate(luma.minNits,luma.maxNits,luma.meanNits);
+   if(rpu.stats.normalized)++doviNormalized;
+   if(doviLoggedEpoch!=static_cast<uint64_t>(auEpoch)){doviLoggedEpoch=static_cast<uint64_t>(auEpoch);const auto& stt=rpu.stats;
+    std::cout<<"GPU_NATIVE_DOVI_L1 epoch="<<auEpoch<<" measured="<<stt.measured_min<<","<<stt.measured_max<<","<<stt.measured_avg<<" encoded="<<stt.encoded_min<<","<<stt.encoded_max<<","<<stt.encoded_avg<<" normalized="<<stt.normalized<<" samples="<<luma.samples<<"\n"<<std::flush;}
+  }
+  if(converter){const auto mode=(a.hdr==L"hdr10"||a.hdr==L"hdr10plus"||a.hdr==L"dovi_p81")?vrfusion_native::HdrTransfer::PQ:(a.hdr==L"hlg"?vrfusion_native::HdrTransfer::HLG:vrfusion_native::HdrTransfer::SDR10);converter->Convert(ctx.Get(),sl.sourceView.Get(),sl.converted,mode);ctx->Flush();}
+  NV_ENC_MAP_INPUT_RESOURCE map{};map.version=NV_ENC_MAP_INPUT_RESOURCE_VER;map.registeredResource=sl.reg;check(api.nvEncMapInputResource(enc,&map),"map frame");sl.mapped=map.mappedResource;req(map.mappedBufferFmt==inputFormat,"mapped format mismatch");
+  NV_ENC_PIC_PARAMS p{};p.version=NV_ENC_PIC_PARAMS_VER;p.inputBuffer=sl.mapped;p.bufferFmt=inputFormat;p.inputWidth=kWidth;p.inputHeight=kHeight;p.outputBitstream=bitstream;p.completionEvent=event;p.pictureStruct=NV_ENC_PIC_STRUCT_FRAME;p.inputTimeStamp=static_cast<uint64_t>(sl.seq);p.inputDuration=1;p.frameIdx=static_cast<uint32_t>(sl.seq);
+  // SDR-derived PQ, nominal 203-nit mastering envelope. Static values
+  // are conservative transform bounds, not measurements of hardware/source HDR.
+  MASTERING_DISPLAY_INFO mastering{{8500,39850},{6550,2300},{35400,14600},{15635,16450},2030000,1};
+  CONTENT_LIGHT_LEVEL light{203,203};
+  if(a.hdr==L"dovi_p81"){mastering.maxLuma=10000000;light={0,0};}
+  if(a.hdr==L"hdr10"||a.hdr==L"hdr10plus"||a.hdr==L"dovi_p81"){p.codecPicParams.hevcPicParams.pMasteringDisplay=&mastering;p.codecPicParams.hevcPicParams.pMaxCll=&light;}
+  NV_ENC_SEI_PAYLOAD dynamicSei{};
+  if(dynamicAnalysis){dynamicSei.payloadType=4;dynamicSei.payloadSize=static_cast<uint32_t>(dynamicPayload.size());dynamicSei.payload=dynamicPayload.data();p.codecPicParams.hevcPicParams.seiPayloadArrayCnt=1;p.codecPicParams.hevcPicParams.seiPayloadArray=&dynamicSei;}
+  if(forceIdr)p.encodePicFlags=NV_ENC_PIC_FLAG_FORCEIDR|NV_ENC_PIC_FLAG_OUTPUT_SPSPPS;
+  sl.inFlight=true;const auto code=api.nvEncEncodePicture(enc,&p);if(code!=NV_ENC_SUCCESS){abandoned=true;check(code,"encode picture");}
+  const auto until=Clock::now()+std::chrono::seconds(1);bool stale=false;
+  for(;;){DWORD r=WaitForSingleObject(event,5);if(r==WAIT_OBJECT_0)break;if(r!=WAIT_TIMEOUT||Clock::now()>=until){abandoned=true;throw std::runtime_error("NVENC completion timeout; abandon generation");}
+   if(!alive(true)||Load64(&st->epoch)!=auEpoch||cancelled()||(a.seconds&&Clock::now()>=deadline))stale=true;
+   if(alive(true))heartbeat();}
+  sl.inFlight=false;NV_ENC_LOCK_BITSTREAM lock{};lock.version=NV_ENC_LOCK_BITSTREAM_VER;lock.outputBitstream=bitstream;lock.doNotWait=1;check(api.nvEncLockBitstream(enc,&lock),"lock bitstream");locked=true;
+  req(lock.outputTimeStamp==static_cast<uint64_t>(sl.seq)&&lock.pictureType!=NV_ENC_PIC_TYPE_B&&lock.bitstreamBufferPtr&&lock.bitstreamSizeInBytes>=5&&lock.bitstreamSizeInBytes<=8*1024*1024,"bad encoded frame identity");
+  req(a.codec==L"h264"?vrfusion_native::ValidH264Au(static_cast<const uint8_t*>(lock.bitstreamBufferPtr),lock.bitstreamSizeInBytes,forceIdr):vrfusion_native::ValidAu(static_cast<const uint8_t*>(lock.bitstreamBufferPtr),lock.bitstreamSizeInBytes,forceIdr),"invalid codec AU or missing epoch parameter sets/IDR");
+  if(dynamicAnalysis)req(vrfusion_native::hdr10plus::HasExactT35(static_cast<const uint8_t*>(lock.bitstreamBufferPtr),lock.bitstreamSizeInBytes,dynamicPayload),"HDR10+ NVENC missing/mismatched per-picture T.35");
+  // Only compressed pixels and compact per-frame statistics enter CPU RAM. Free producer surface before TCP send.
+  packet.assign(static_cast<const char*>(lock.bitstreamBufferPtr),static_cast<const char*>(lock.bitstreamBufferPtr)+lock.bitstreamSizeInBytes);
+  if(doviRpu)vrfusion_native::DoviRpu::Append(packet,rpu,forceIdr);
+  check(api.nvEncUnlockBitstream(enc,bitstream),"unlock output");locked=false;check(api.nvEncUnmapInputResource(enc,sl.mapped),"unmap frame");sl.mapped=nullptr;release(sl);lastSeq=sl.seq;
+  guard(true);if(stale||Load64(&st->epoch)!=auEpoch||sourceAge+ms(Clock::now()-capture)>100){epochs.DiscardEncoded();++skipped;return false;}
+  if(!send(packet.data(),packet.size(),auEpoch)){epochs.DiscardEncoded();++skipped;return false;}
+  epochs.Commit(static_cast<uint64_t>(auEpoch));bytes+=packet.size();++sent;lag.push(ms(Clock::now()-capture));age.push(sourceAge+ms(Clock::now()-capture));return true;
+ }
+ void run(){if(cancelled())throw Stop();attach();guard(false);initEncoder();guard(false);tcp.connectTo(a);claim();auto next=Clock::now();auto lastFresh=next;auto reportAt=next;const auto interval=std::chrono::nanoseconds(static_cast<int64_t>(std::llround(1e9/a.fps)));uint64_t sceneWindow=0;
+  try{while(true){guard(true);auto now=Clock::now();const LONG64 e=Load64(&st->epoch);req(e>0,"invalid epoch");if(e!=epoch){epoch=e;lastFresh=next=now;sceneWindow=0;reportAt=now;std::cout<<"GPU_NATIVE_EPOCH epoch="<<epoch<<" black="<<(epoch&1)<<"\n"<<std::flush;}
+    // Odd epochs contain GPU black from the producer at 10 fps; do not artificially sleep before clearing the screen.
+    if((epoch&1)==0&&a.fps<120.0&&now<next){
+      // A low-rate reader must still return ready slots so the 120-Hz producer
+      // cannot fill the four-slot ring and retain only ancient frames. Preserve
+      // a short window before the next deadline, then select the freshest.
+      if(next-now>std::chrono::milliseconds(20)){const int drop=latest();if(drop>=0){release(slots[drop]);++skipped;}}
+      pollWait.OneMs();continue;}
+    int i=latest();if(i<0){if(now-lastFresh>std::chrono::milliseconds(1000))throw std::runtime_error("no fresh GPU frame for 1000 ms");pollWait.OneMs();}
+    else{const bool scene=(slots[i].epoch&1)==0;if(encode(slots[i])){lastFresh=now;if(scene&&Load64(&st->epoch)==epoch)++sceneWindow;}else if(now-lastFresh>std::chrono::milliseconds(1000))throw std::runtime_error("only stale GPU frames for 1000 ms");
+      if((epoch&1)==0&&a.fps<120.0){next+=interval;if(next<=now)next=now+interval;}}
+    const auto reportNow=Clock::now();if(reportNow-reportAt>=std::chrono::seconds(1)){double sceneFps=(epoch&1)?0.0:sceneWindow/std::chrono::duration<double>(reportNow-reportAt).count();std::cout<<"GPU_NATIVE_PROGRESS frames="<<sent<<" fps="<<sceneFps<<" skipped="<<skipped<<" ringDrops="<<Load64(&st->ringDrops)<<" black="<<(epoch&1)<<"\n"<<std::flush;reportAt=reportNow;sceneWindow=0;}
+   }}catch(const Stop&){ }
+  const double elapsed=std::chrono::duration<double>(Clock::now()-started).count();
+  std::cout<<std::fixed<<std::setprecision(3)<<"GPU_NATIVE_RESULT frames="<<sent<<" fps="<<sent/elapsed<<" skipped="<<skipped<<" bytes="<<bytes<<" encode_send_avg_ms="<<lag.mean()<<" p95="<<lag.p95()<<" publication_to_send_avg_ms="<<age.mean()<<" p95="<<age.p95()<<" dovi_normalized="<<doviNormalized<<"\n"<<std::flush;
+ }
+ ~Consumer(){
+  // No slot may be returned before its encode completion. If hardware is stuck,
+  // invalidate claim and leave the generation abandoned; producer stops on heartbeat/reader loss.
+  if(claimed&&st&&st->generation==gen&&Load32(&st->consumerPid)==static_cast<LONG>(pid)){Store64(&st->consumerHeartbeatMs,0);InterlockedCompareExchange(&st->consumerPid,0,static_cast<LONG>(pid));claimed=false;}
+  if(enc){if(locked)api.nvEncUnlockBitstream(enc,bitstream);
+   if(!abandoned){for(auto& sl:slots){if(sl.mapped)api.nvEncUnmapInputResource(enc,sl.mapped);sl.mapped=nullptr;if(sl.held&&!sl.inFlight)sl.key->ReleaseSync(0);sl.held=false;}
+    if(eventRegistered){NV_ENC_EVENT_PARAMS ev{};ev.version=NV_ENC_EVENT_PARAMS_VER;ev.completionEvent=event;api.nvEncUnregisterAsyncEvent(enc,&ev);}if(eosRegistered){NV_ENC_EVENT_PARAMS ev{};ev.version=NV_ENC_EVENT_PARAMS_VER;ev.completionEvent=eos;api.nvEncUnregisterAsyncEvent(enc,&ev);}if(bitstream)api.nvEncDestroyBitstreamBuffer(enc,bitstream);for(auto& sl:slots)if(sl.reg)api.nvEncUnregisterResource(enc,sl.reg);}
+   api.nvEncDestroyEncoder(enc);}
+  if(event)CloseHandle(event);if(eos)CloseHandle(eos);if(dll)FreeLibrary(dll);if(st)UnmapViewOfFile(st);if(mapping)CloseHandle(mapping);
+ }
+};
+int wmain(int argc,wchar_t**argv){
+ if((argc==2&&std::wstring(argv[1])==L"--native-dovi-capabilities")||(argc==4&&std::wstring(argv[1])==L"--dovi-config")){
+  try{vrfusion_native::DoviRpu probe;if(argc==2){std::cout<<"GPU_NATIVE_DOVI_CAPS:P81=1\n";return 0;}
+   size_t fEnd=0,bEnd=0;std::wstring f=argv[2],b=argv[3];const double fps=std::stod(f,&fEnd);const int bitrate=std::stoi(b,&bEnd);
+   if(fEnd!=f.size()||bEnd!=b.size())throw std::invalid_argument("DOVI fps/bitrate");
+   std::cout<<"GPU_NATIVE_DOVI_CONFIG:"<<vrfusion_native::DoviRecordHex(vrfusion_native::DoviP81Config(fps,bitrate))<<"\n";return 0;
+  }catch(const std::exception&e){std::cerr<<"GPU_NATIVE_DOVI_UNAVAILABLE: "<<e.what()<<"\n";return 2;}
+ }
+if(argc==2&&std::wstring(argv[1])==L"--native-hdr10plus-capabilities"){std::cout<<"GPU_NATIVE_HDR10PLUS_CAPS:HDR10PLUS=1\n";return 0;}if(argc==2&&std::wstring(argv[1])==L"--native10-capabilities"){std::cout<<"GPU_NATIVE_10BIT_CAPS:SDR10=1;HDR10=1;HLG=1\n";return 0;}if(argc==2&&std::wstring(argv[1])==L"--capabilities"){std::cout<<"GPU_NATIVE_CAPS:H264=1;HEVC=1\n";return 0;}try{Args a=parse(argc,argv);Consumer c(std::move(a));c.run();return 0;}catch(const Stop&){return 0;}catch(const std::invalid_argument& e){std::cerr<<"GPU_NATIVE_ARGS: "<<e.what()<<"\n";return 2;}catch(const std::exception& e){std::cerr<<"GPU_NATIVE_FAILED: "<<e.what()<<"\n";return 1;}}

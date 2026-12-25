@@ -16,12 +16,16 @@ import java.nio.channels.SocketChannel;
 /** Transport and MediaCodec adapters for one immutable Surface generation. */
 final class VideoWorker extends VideoSession {
     private static final String TAG = "VideoWorker";
+    private static final int SOCKET_RECEIVE_BUFFER = 2 * 1024 * 1024;
     private final WeakReference<MainActivity> activity;
     private final Surface surface;
     private final int port;
     volatile long lastPacketTime;
     volatile long connectedPeer;
     private long rendered;
+    private DolbyP81Config peerDoviP81;
+    volatile boolean doviDecoderStarted;
+    private boolean peerHdr10Plus; // decoder-thread snapshot per TCP peer
 
     VideoWorker(MainActivity activity, Surface surface, int port, String initialMime) {
         super(initialMime);
@@ -31,7 +35,6 @@ final class VideoWorker extends VideoSession {
     }
 
     @Override void receive() throws InterruptedException {
-        ByteBuffer bytes = ByteBuffer.wrap(chunk);
         long sequence = 0;
         while (!stopped()) {
             // NIO accept and read are interruptible. The TCP reader owns and closes both
@@ -46,19 +49,45 @@ final class VideoWorker extends VideoSession {
                     try (SocketChannel client = listener.accept()) {
                         if (stopped()) return;
                         client.socket().setTcpNoDelay(true);
-                        client.socket().setReceiveBufferSize(2 * 1024 * 1024);
+                        client.socket().setReceiveBufferSize(SOCKET_RECEIVE_BUFFER);
                         connectedPeer = ++sequence;
-                        Log.i(TAG, "Video stream connected");
+                        Log.i(TAG, "Video stream connected, receiveBuffer=" + client.socket().getReceiveBufferSize());
                         if (!deliver(CONNECT)) return;
                         announced = true;
+                        long sampleFrom = System.nanoTime(), readNs = 0, handoffNs = 0;
+                        long maxReadNs = 0, maxHandoffNs = 0, receivedBytes = 0;
+                        int chunks = 0;
                         while (!stopped()) {
+                            ByteBuffer bytes = receiveBuffer();
                             bytes.clear();
+                            long readStarted = System.nanoTime();
                             int count = client.read(bytes);
+                            long readFinished = System.nanoTime();
                             if (stopped()) return;
                             if (count < 0) break;
                             if (count == 0) continue;
                             lastPacketTime = System.currentTimeMillis();
                             if (!deliver(count)) return;
+                            long handoffFinished = System.nanoTime();
+                            long read = readFinished - readStarted, handoff = handoffFinished - readFinished;
+                            readNs += read;
+                            handoffNs += handoff;
+                            maxReadNs = Math.max(maxReadNs, read);
+                            maxHandoffNs = Math.max(maxHandoffNs, handoff);
+                            receivedBytes += count;
+                            chunks++;
+                            long elapsed = handoffFinished - sampleFrom;
+                            if (elapsed >= 2_000_000_000L) {
+                                Log.i(TAG, "RX sample ms=" + elapsed / 1_000_000L
+                                        + " chunks=" + chunks + " bytes=" + receivedBytes
+                                        + " readTotalMs=" + readNs / 1_000_000L
+                                        + " handoffTotalMs=" + handoffNs / 1_000_000L
+                                        + " readMaxUs=" + maxReadNs / 1000L
+                                        + " handoffMaxUs=" + maxHandoffNs / 1000L);
+                                sampleFrom = handoffFinished;
+                                readNs = handoffNs = maxReadNs = maxHandoffNs = receivedBytes = 0;
+                                chunks = 0;
+                            }
                         }
                     } catch (IOException e) {
                         if (stopped()) return;
@@ -78,8 +107,22 @@ final class VideoWorker extends VideoSession {
         }
     }
 
+    @Override boolean newPeerPreferenceChanged() {
+        boolean next = MainActivity.remoteHdr10PlusRequested();
+        DolbyP81Config dovi = MainActivity.remoteDoviP81();
+        boolean changed = next != peerHdr10Plus || (dovi == null ? peerDoviP81 != null : !dovi.same(peerDoviP81));
+        peerDoviP81 = dovi;
+        peerHdr10Plus = next && dovi == null;
+        return changed;
+    }
+
     @Override Decoder openDecoder(String mime) throws Exception {
         if (stopped() || !surface.isValid()) return null;
+        if (peerDoviP81 != null) {
+            if (!HEVC.equals(mime)) throw new IllegalStateException("DOVI P8.1 requires HEVC Annex-B, no AVC fallback");
+            // Defer hardware initialization until original parameter sets + IDR + one RPU arrive.
+            return new DolbyDecoder(peerDoviP81);
+        }
         MediaFormat format = MediaFormat.createVideoFormat(mime,
                 StereoGeometry.STREAM_WIDTH, StereoGeometry.STREAM_HEIGHT);
         format.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
@@ -94,22 +137,33 @@ final class VideoWorker extends VideoSession {
         format.setInteger(MediaFormat.KEY_MAX_WIDTH, 2560);
         format.setInteger(MediaFormat.KEY_MAX_HEIGHT, 1440);
         format.setInteger(MediaFormat.KEY_PRIORITY, 0);
-        format.setInteger(MediaFormat.KEY_COLOR_RANGE, 1);
+        // Let SPS/VUI choose limited/full range; forcing full range breaks HDR and limited SDR.
         if (Build.VERSION.SDK_INT >= 30) format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1);
 
-        MediaCodec candidate = MediaCodec.createDecoderByType(mime);
+        boolean explicitHdrPlus = HEVC.equals(mime) && peerHdr10Plus;
+        String hdrDecoder = null;
+        if (explicitHdrPlus) {
+            hdrDecoder = AndroidHdrCapabilities.findHdr10PlusDecoder(
+                    StereoGeometry.STREAM_WIDTH, StereoGeometry.STREAM_HEIGHT);
+            if (hdrDecoder == null) throw new IllegalStateException("No explicit hardware HEVC HDR10+ decoder");
+            // HEVC ST 2094-40 comes in-band with each complete access unit. Android's
+            // PARAMETER_KEY_HDR10_PLUS_INFO is for OUT-OF-BAND profiles (not HEVC).
+            format.setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10Plus);
+        }
+        MediaCodec candidate = explicitHdrPlus ? MediaCodec.createByCodecName(hdrDecoder) : MediaCodec.createDecoderByType(mime);
         boolean transferred = false;
         try {
             if (stopped() || !surface.isValid()) return null;
             candidate.configure(format, surface, null, 0);
             if (stopped() || !surface.isValid()) return null;
             candidate.start();
-            Decoder result = new AndroidDecoder(candidate, HEVC.equals(mime));
-            transferred = true;
             String codecName = mime;
             try { codecName = candidate.getName(); }
             catch (RuntimeException ignored) { /* Decoder diagnostics must not stop playback. */ }
-            Log.i(TAG, "MediaCodec " + codecName + " (" + mime + ") started");
+            boolean legacyHevcAu = HEVC.equals(mime) && "OMX.qcom.video.decoder.hevc".equalsIgnoreCase(codecName);
+            Decoder result = new AndroidDecoder(candidate, HEVC.equals(mime), refresh, legacyHevcAu || explicitHdrPlus, explicitHdrPlus, false);
+            transferred = true;
+            Log.i(TAG, "MediaCodec " + codecName + " (" + mime + ") started legacyHevcAu=" + legacyHevcAu + " hdr10PlusExplicitAu=" + explicitHdrPlus);
             return result;
         } finally {
             // An ordinarily unsupported codec can be retried on the next SPS/VPS. Never
@@ -137,22 +191,150 @@ final class VideoWorker extends VideoSession {
     }
     @Override void error(String where, Exception failure) { Log.w(TAG, where, failure); }
 
+    /** Experimental Dolby path: no ordinary HEVC fallback, requires real DV configuration and IDR. */
+    private final class DolbyDecoder implements Decoder, HevcAccessUnit.Sink {
+        final DolbyP81Config config;
+        final HevcAccessUnit assembler;
+        AndroidDecoder decoder;
+        boolean notifiedInvalid, hardwareFailed;
+
+        DolbyDecoder(DolbyP81Config config) {
+            this.config = config;
+            assembler = new HevcAccessUnit(2 * 1024 * 1024, this);
+        }
+
+        @Override public void feed(byte[] nal, int offset, int length, int header) {
+            assembler.accept(nal, offset, length, header, 0);
+        }
+        @Override public void lostNal() { assembler.lostNal(); }
+        @Override public long outputPollMillis() { return VideoSession.outputPollMillis(config.fps); }
+        @Override public void drain() { if (decoder != null) decoder.drain(); }
+        @Override public void complete(byte[] data,int length,boolean idr,boolean headers,int hdr) {
+            // The assembler always invokes the extended method below.
+        }
+        @Override public void completeDolby(byte[] data,int length,boolean idr,boolean headers,int hdr,int rpuCount) {
+            if (stopped() || hardwareFailed) return;
+            if (rpuCount != 1) {
+                reject("missing, duplicate or structurally invalid single-layer RPU");
+                return;
+            }
+            if (decoder == null) {
+                if (!idr || !headers) return;
+                byte[] csd = DolbyP81Config.parameterSets(data,length);
+                if (csd == null) { reject("missing original bounded VPS/SPS/PPS"); return; }
+                AndroidHdrCapabilities.P81Candidate selected = AndroidHdrCapabilities.findP81Decoder(activity.get(),config);
+                if (selected == null) { reject("display/hardware/profile/rate no longer confirmed"); return; }
+                MediaFormat format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_DOLBY_VISION,
+                        StereoGeometry.STREAM_WIDTH,StereoGeometry.STREAM_HEIGHT);
+                format.setInteger(MediaFormat.KEY_PROFILE,MediaCodecInfo.CodecProfileLevel.DolbyVisionProfileDvheSt);
+                format.setInteger(MediaFormat.KEY_LEVEL,DolbyP81Config.androidLevel(config.levelId));
+                format.setFloat(MediaFormat.KEY_FRAME_RATE,config.fps);
+                format.setFloat(MediaFormat.KEY_OPERATING_RATE,config.fps);
+                format.setInteger(MediaFormat.KEY_COLOR_FORMAT,MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
+                format.setInteger(MediaFormat.KEY_PRIORITY,0);
+                if (Build.VERSION.SDK_INT >= 30) format.setInteger(MediaFormat.KEY_LOW_LATENCY,1);
+                format.setByteBuffer("csd-0",ByteBuffer.wrap(csd));
+                format.setByteBuffer("csd-2",ByteBuffer.wrap(config.configBytes()));
+                MediaCodec candidate = null;
+                boolean transferred = false;
+                try {
+                    candidate = MediaCodec.createByCodecName(selected.name);
+                    if (stopped() || !surface.isValid()) return;
+                    candidate.configure(format,surface,null,0);
+                    if (stopped() || !surface.isValid()) return;
+                    candidate.start();
+                    decoder = new AndroidDecoder(candidate,true,config.fps,true,false,true);
+                    transferred = true;
+                    doviDecoderStarted = true;
+                    notifiedInvalid = false;
+                    Log.i(TAG,"DOVI_P81 decoder started mime=video/dolby-vision codec=" + selected.name
+                            + " profile=256 levelId=" + config.levelId + " fps=" + config.fps + " csd0Bytes=" + csd.length + " csd2Bytes=24");
+                } catch (Exception failure) {
+                    hardwareFailed = true;
+                    reject("hardware Dolby configure/start failed: " + failure.getClass().getSimpleName());
+                    return;
+                } finally { if (!transferred && candidate != null) release(candidate); }
+            }
+            if (decoder != null) {
+                if (decoder.submitLegacyAu(data,length,idr,headers,0)) decoder.doviRpuQueued++;
+                else reject("Dolby AU input lost; restart only at real IDR with configuration");
+            }
+        }
+        @Override public void lost() { reject("oversized or malformed Dolby AU"); }
+        private void reject(String reason) {
+            if (!notifiedInvalid) { Log.w(TAG,"DOVI_P81 not decoding: " + reason); notifiedInvalid = true; }
+            close();
+        }
+        @Override public void close() {
+            doviDecoderStarted = false;
+            AndroidDecoder old = decoder; decoder = null;
+            if (old != null) old.close();
+        }
+    }
+
     private final class AndroidDecoder implements Decoder, DecodedOutputDrain.CodecOutput {
         private final MediaCodec codec;
         private final boolean hevc;
+        private final HevcAccessUnit legacyAu;
+        private final Hdr10PlusFrameTracker hdrFrameTracker;
+        private long lastAuPts;
+        private final HevcAccessUnit.Recovery auRecovery;
+        private int auLosses, auSkipped, doviRpuQueued;
+        private final boolean dolby;
         private final MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
         private final DecodedOutputDrain outputDrain = new DecodedOutputDrain();
+        private final String[] staticFormatKeys = {MediaFormat.KEY_WIDTH, MediaFormat.KEY_HEIGHT,
+                "crop-left", "crop-top", "crop-right", "crop-bottom", MediaFormat.KEY_COLOR_FORMAT,
+                MediaFormat.KEY_COLOR_STANDARD, MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.KEY_COLOR_RANGE,
+                MediaFormat.KEY_PROFILE, MediaFormat.KEY_LEVEL, "stride", "slice-height", "sar-width", "sar-height"};
+        private final int[] staticFormatValues = new int[staticFormatKeys.length];
+        private final DecodedOutputDrain.FormatSignature formatSignature =
+                new DecodedOutputDrain.FormatSignature(staticFormatKeys.length);
+        private int formatEvents, formatStaticChanges, formatHdr10PlusEvents, formatHdr10PlusMaxBytes;
         private static final long REPORT_INTERVAL_NS = 2_000_000_000L;
-        private long sampleFrom;
+        private long sampleFrom, outputPollMillis;
         private int queuedPictures, inputTimeouts, inputTooLarge, ready, coalesced, submitted;
+        private final Hdr10PlusSeiProbe hdr10PlusProbe = new Hdr10PlusSeiProbe();
+        private int hdr10PlusSeiReceived, hdr10PlusSeiQueued;
+        private boolean hdr10PlusSeen, pqOutput, hdrOutputProbeUnavailable;
+        private int hdrOutputFramesUntilProbe;
+        private int hdrOutputSamples, hdrOutputNonempty, hdrOutputMaxBytes, hdrOutputUnknown;
+        private int hdrOutputMatchedInputs, hdrOutputUnmatchedInputs, hdrOutputWithoutInputMetadata, hdrOutputChanges;
 
-        AndroidDecoder(MediaCodec codec, boolean hevc) { this.codec = codec; this.hevc = hevc; }
+        AndroidDecoder(MediaCodec codec, boolean hevc, float refresh, boolean completeHevcAu, boolean explicitHdrPlus, boolean dolby) {
+            this.codec = codec;
+            this.hevc = hevc;
+            this.dolby = dolby;
+            this.outputPollMillis = VideoSession.outputPollMillis(refresh);
+            hdrFrameTracker = explicitHdrPlus ? new Hdr10PlusFrameTracker() : null;
+            auRecovery = completeHevcAu ? new HevcAccessUnit.Recovery() : null;
+            legacyAu = completeHevcAu && !dolby ? new HevcAccessUnit(2 * 1024 * 1024, new HevcAccessUnit.Sink() {
+                @Override public void complete(byte[] data, int length, boolean idr, boolean parameterSets, int hdr) {
+                    submitLegacyAu(data, length, idr, parameterSets, hdr);
+                }
+                @Override public void lost() { recoverLegacyAu(false); }
+            }) : null;
+        }
+
+        @Override public long outputPollMillis() { return outputPollMillis; }
 
         @Override public void feed(byte[] nal, int offset, int length, int header) {
             int first = nal[header] & 0xFF;
             int type = hevc ? (first >> 1) & 0x3F : first & 0x1F;
             boolean picture = hevc ? type <= 31 : type >= 1 && type <= 5;
             if (picture && sampleFrom == 0) sampleFrom = System.nanoTime();
+            // Count only complete HEVC SEI with the HDR10+ T.35 application header.
+            // No raw metadata or video data is retained or logged by the diagnostic.
+            int hdrMessages = hevc && (type == 39 || type == 40)
+                    ? hdr10PlusProbe.count(nal, header, offset + length) : 0;
+            if (hdrMessages > 0) {
+                hdr10PlusSeiReceived += hdrMessages;
+                hdr10PlusSeen = true;
+            }
+            if (legacyAu != null) {
+                legacyAu.accept(nal, offset, length, header, hdrMessages);
+                return;
+            }
             int index = codec.dequeueInputBuffer(10000);
             if (index < 0 && !stopped()) {
                 drain();
@@ -179,7 +361,59 @@ final class VideoWorker extends VideoSession {
             if (!stopped()) {
                 codec.queueInputBuffer(index, 0, length, System.nanoTime() / 1000L, flags);
                 if (picture) queuedPictures++;
+                hdr10PlusSeiQueued += hdrMessages;
             }
+        }
+
+        @Override public void lostNal() {
+            if (legacyAu != null) legacyAu.lostNal();
+        }
+
+        private void recoverLegacyAu(boolean heldInput) {
+            auLosses++;
+            boolean flush = auRecovery.lost(heldInput);
+            // On a dropped reference AU, revoke pending output and await a real IDR
+            // plus its original repeated parameter sets (no invented configuration).
+            if (flush && !stopped()) {
+                codec.flush();
+                if (hdrFrameTracker != null) hdrFrameTracker.clear();
+            }
+        }
+
+        private boolean submitLegacyAu(byte[] data, int length, boolean idr, boolean parameterSets, int hdr) {
+            if (stopped()) return false;
+            if (!auRecovery.accept(idr, parameterSets)) { auSkipped++; return false; }
+            if (sampleFrom == 0) sampleFrom = System.nanoTime();
+            int index = codec.dequeueInputBuffer(10000);
+            if (index < 0 && !stopped()) {
+                drain();
+                if (!stopped()) index = codec.dequeueInputBuffer(10000);
+            }
+            if (stopped()) return false;
+            if (index < 0) {
+                inputTimeouts++;
+                recoverLegacyAu(false);
+                return false;
+            }
+            ByteBuffer input = codec.getInputBuffer(index);
+            if (input != null) input.clear();
+            if (input == null || input.remaining() < length) {
+                inputTooLarge++;
+                recoverLegacyAu(true); // flush returns the held buffer, do not queue an empty frame
+                return false;
+            }
+            input.put(data, 0, length);
+            if (!stopped()) {
+                long pts = Math.max(lastAuPts + 1, System.nanoTime() / 1000L);
+                lastAuPts = pts;
+                codec.queueInputBuffer(index, 0, length, pts, idr ? MediaCodec.BUFFER_FLAG_KEY_FRAME : 0);
+                if (hdrFrameTracker != null) hdrFrameTracker.record(pts, hdr);
+                auRecovery.submitted();
+                queuedPictures++;
+                hdr10PlusSeiQueued += hdr;
+                return true;
+            }
+            return false;
         }
 
         @Override public void drain() {
@@ -200,46 +434,136 @@ final class VideoWorker extends VideoSession {
             long elapsed = now - sampleFrom;
             if (elapsed < REPORT_INTERVAL_NS) return;
             // Do not repeatedly log while connected but idle.
-            if (queuedPictures + inputTimeouts + inputTooLarge + ready == 0) {
+            if (queuedPictures + inputTimeouts + inputTooLarge + ready + hdr10PlusSeiReceived + auLosses + auSkipped == 0) {
                 sampleFrom = 0;
                 return;
             }
             float refresh = VRFusionService.readActiveDisplayRefreshHz(activity.get());
+            outputPollMillis = VideoSession.outputPollMillis(refresh);
             Log.i(TAG, "Video sample ms=" + elapsed / 1_000_000L
                     + " pictureNalsQueued=" + queuedPictures + " inputTimeout=" + inputTimeouts
                     + " inputTooLarge=" + inputTooLarge + " decodedReady=" + ready
-                    + " coalesced=" + coalesced + " submitted=" + submitted + " displayHz=" + refresh);
+                    + " coalesced=" + coalesced + " submitted=" + submitted + " displayHz=" + refresh
+                    + " outputPollMillis=" + outputPollMillis
+                    + " formatEvents=" + formatEvents + " formatStaticChanges=" + formatStaticChanges
+                    + " formatHdr10PlusEvents=" + formatHdr10PlusEvents
+                    + " formatHdr10PlusMaxBytes=" + formatHdr10PlusMaxBytes
+                    + (auRecovery != null ? " auLosses=" + auLosses + " auSkipped=" + auSkipped
+                        + " waitingIdr=" + auRecovery.awaiting() : "")
+                    + (dolby ? " doviRpuQueued=" + doviRpuQueued : "")
+                    + (hevc && !dolby ? " hdr10PlusSeiReceived=" + hdr10PlusSeiReceived
+                        + " hdr10PlusSeiQueued=" + hdr10PlusSeiQueued
+                        + " hdr10PlusOutputSamples=" + hdrOutputSamples
+                        + " hdr10PlusOutputNonempty=" + hdrOutputNonempty
+                        + " hdr10PlusOutputMaxBytes=" + hdrOutputMaxBytes
+                        + " hdr10PlusOutputUnknown=" + hdrOutputUnknown
+                        + (hdrFrameTracker != null ? " hdr10PlusOutputMatchedInputs=" + hdrOutputMatchedInputs
+                            + " hdr10PlusOutputUnmatchedInputs=" + hdrOutputUnmatchedInputs
+                            + " hdr10PlusOutputWithoutInputMetadata=" + hdrOutputWithoutInputMetadata
+                            + " hdr10PlusOutputChanges=" + hdrOutputChanges : "") : ""));
             sampleFrom = now;
-            queuedPictures = inputTimeouts = inputTooLarge = ready = coalesced = submitted = 0;
+            queuedPictures = inputTimeouts = inputTooLarge = ready = coalesced = submitted = auLosses = auSkipped = 0;
+            hdr10PlusSeiReceived = hdr10PlusSeiQueued = doviRpuQueued = 0;
+            hdrOutputSamples = hdrOutputNonempty = hdrOutputMaxBytes = hdrOutputUnknown = 0;
+            hdrOutputMatchedInputs = hdrOutputUnmatchedInputs = hdrOutputWithoutInputMetadata = hdrOutputChanges = 0;
+            formatEvents = formatStaticChanges = formatHdr10PlusEvents = formatHdr10PlusMaxBytes = 0;
         }
 
-        @Override public int pollOutput() { return codec.dequeueOutputBuffer(info, 0L); }
+        @Override public int pollOutput() {
+            int id = codec.dequeueOutputBuffer(info, 0L);
+            if (id >= 0 && hdrFrameTracker != null && displayable() && !stopped()) {
+                // BufferInfo belongs to this exact output, before coalescing/release.
+                int expected = hdrFrameTracker.take(info.presentationTimeUs);
+                if (expected < 0) hdrOutputUnmatchedInputs++;
+                else if (expected == 0) hdrOutputWithoutInputMetadata++;
+                else {
+                    hdrOutputMatchedInputs++;
+                    if (!hdrOutputProbeUnavailable && hdrOutputFramesUntilProbe-- <= 0) {
+                        // Sample one out of 30 correlated frames, not every frame.
+                        hdrOutputFramesUntilProbe = 29;
+                        probeHdrOutput(id);
+                    }
+                }
+            }
+            return id;
+        }
         @Override public long presentationTimeUs() { return info.presentationTimeUs; }
         @Override public boolean displayable() {
             return (info.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0;
         }
+        private int formatInteger(MediaFormat format, String key) {
+            try { return format.containsKey(key) ? format.getInteger(key) : Integer.MIN_VALUE; }
+            catch (RuntimeException unavailable) { return Integer.MIN_VALUE; }
+        }
+
+        private ByteBuffer formatBuffer(MediaFormat format, String key) {
+            try { return format.containsKey(key) ? format.getByteBuffer(key) : null; }
+            catch (RuntimeException unavailable) { return null; }
+        }
+
         @Override public void formatChanged() {
             MediaFormat format = codec.getOutputFormat();
+            formatEvents++;
+            // Dynamic HDR metadata may generate one format event per output. Process every
+            // event but only print first/static changes, and sample dynamic sizes separately.
+            for (int i = 0; i < staticFormatKeys.length; i++)
+                staticFormatValues[i] = formatInteger(format, staticFormatKeys[i]);
+            pqOutput = staticFormatValues[8] == MediaFormat.COLOR_TRANSFER_ST2084;
+            ByteBuffer dynamic = formatBuffer(format, MediaFormat.KEY_HDR10_PLUS_INFO);
+            int dynamicBytes = dynamic == null ? 0 : dynamic.remaining();
+            if (dynamicBytes > 0) formatHdr10PlusEvents++;
+            formatHdr10PlusMaxBytes = Math.max(formatHdr10PlusMaxBytes, dynamicBytes);
+            boolean staticChanged = formatSignature.changed(staticFormatValues,
+                    formatBuffer(format, MediaFormat.KEY_HDR_STATIC_INFO));
+            if (!staticChanged) return;
+            formatStaticChanges++;
             Log.i(TAG, "MediaCodec Decoder Output Format: " + format);
-            if (!format.containsKey(MediaFormat.KEY_WIDTH) || !format.containsKey(MediaFormat.KEY_HEIGHT)) return;
-            int width = format.getInteger(MediaFormat.KEY_WIDTH);
-            int height = format.getInteger(MediaFormat.KEY_HEIGHT);
+            int width = staticFormatValues[0], height = staticFormatValues[1];
+            if (width <= 0 || height <= 0) return;
             StereoGeometry.Size visible = StereoGeometry.visibleSize(width, height,
-                    format.containsKey("crop-left") ? format.getInteger("crop-left") : 0,
-                    format.containsKey("crop-top") ? format.getInteger("crop-top") : 0,
-                    format.containsKey("crop-right") ? format.getInteger("crop-right") : width - 1,
-                    format.containsKey("crop-bottom") ? format.getInteger("crop-bottom") : height - 1);
-            // The SurfaceView is fitted to the visible frame by MainActivity, not to the
-            // phone panel. Do not select the cropping/scaling mode for fullscreen video.
+                    staticFormatValues[2] == Integer.MIN_VALUE ? 0 : staticFormatValues[2],
+                    staticFormatValues[3] == Integer.MIN_VALUE ? 0 : staticFormatValues[3],
+                    staticFormatValues[4] == Integer.MIN_VALUE ? width - 1 : staticFormatValues[4],
+                    staticFormatValues[5] == Integer.MIN_VALUE ? height - 1 : staticFormatValues[5]);
+            if (dolby && (visible.width != StereoGeometry.STREAM_WIDTH || visible.height != StereoGeometry.STREAM_HEIGHT))
+                throw new IllegalStateException("DOVI P8.1 output size differs from negotiated stream");
+            // Dynamic-only format changes do not change crop/scaling; keep the exact existing
+            // visible geometry policy and apply it on first/static changes only.
             try { codec.setVideoScalingMode(MediaCodec.VIDEO_SCALING_MODE_SCALE_TO_FIT); }
             catch (RuntimeException e) { Log.w(TAG, "Cannot set video scaling; using codec default", e); }
             MainActivity target = activity.get();
             if (target != null) target.videoFormatChanged(VideoWorker.this, visible);
         }
         @Override public boolean stopped() { return VideoWorker.this.stopped(); }
-        @Override public boolean canRender() { return surface.isValid(); }
+        @Override public boolean canRender() { return surface.isValid() && (auRecovery == null || !auRecovery.awaiting()); }
         @Override public void releaseOutput(int id, boolean render) {
+            // Only inspect the selected output before its buffer is released. One
+            // inexpensive metadata query per 120 rendered outputs; never touch pixels.
+            if (render && !dolby && hdrFrameTracker == null && hevc && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+                    && (pqOutput || hdr10PlusSeen) && !hdrOutputProbeUnavailable
+                    && hdrOutputFramesUntilProbe-- <= 0) {
+                hdrOutputFramesUntilProbe = 119;
+                probeHdrOutput(id);
+            }
             codec.releaseOutputBuffer(id, render);
+        }
+
+        private void probeHdrOutput(int id) {
+            try {
+                MediaFormat output = codec.getOutputFormat(id);
+                ByteBuffer metadata = output.containsKey(MediaFormat.KEY_HDR10_PLUS_INFO)
+                        ? output.getByteBuffer(MediaFormat.KEY_HDR10_PLUS_INFO) : null;
+                int bytes = metadata == null ? 0 : metadata.remaining();
+                hdrOutputSamples++;
+                if (bytes > 0) {
+                    hdrOutputNonempty++;
+                    if (hdrFrameTracker != null && hdrFrameTracker.changed(metadata)) hdrOutputChanges++;
+                }
+                hdrOutputMaxBytes = Math.max(hdrOutputMaxBytes, bytes);
+            } catch (RuntimeException unavailable) {
+                hdrOutputUnknown++;
+                hdrOutputProbeUnavailable = true;
+            }
         }
 
         @Override public void close() {

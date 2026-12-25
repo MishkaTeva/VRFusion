@@ -22,8 +22,10 @@ pose = section("struct PoseInterpolator {", "class CVRFusionHMD").replace(
 )
 hmd = section("class CVRFusionHMD", "bool ReceiveImu(")
 hmd = hmd[hmd.index("DriverPose_t GetPose() override"):].replace(" override", "")
+presence = section("    void RefreshPhonePresence(uint64_t nowMs)", "    void UpdatePosition(float px")
 flip = section("if (hmdHorizValid &&", "g_isFacingBack.store(s_isFacingBack);")
 yaw = section("if (g_autoYawDriftFix.load() &&", "// Helper: build full 3D orientation")
+frozen_pose = section("static bool TryFrozenFbtPose(size_t index,vr::DriverPose_t& pose) {", "static bool SaveFbtProfileLocked")
 
 fixture = r'''
 #include <atomic>
@@ -34,6 +36,7 @@ fixture = r'''
 #include <cstdint>
 #include <mutex>
 #include "hmd_imu.h"
+#include "fbt_calibration.h"
 
 enum { TrackingResult_Uninitialized = 1, TrackingResult_Running_OK = 200, TrackingResult_Running_OutOfRange = 201 };
 enum { VREvent_TrackedDeviceUserInteractionStarted = 103, VREvent_TrackedDeviceUserInteractionEnded = 104,
@@ -62,6 +65,35 @@ static bool near(double actual, double expected, double tolerance = 0.0001) {
 }
 
 static std::uint64_t GetTickCount64() { return 1000; }
+constexpr int FreezeMarker=42;
+static std::atomic<bool> g_running{true};
+static std::mutex g_fbtMutex;
+static vrfusion::FbtFreeze g_fbtFreeze;
+static vrfusion::FbtProfile g_fbtProfile;
+static vrfusion::FbtOffsets g_fbtOffsets;
+''' + frozen_pose + r'''
+static void testFrozenDriverEntryPoint() {
+    using namespace vrfusion;
+    g_fbtFreeze.status=FbtFreezeStatus::Frozen;g_fbtFreeze.renewedAt=1000;
+    FbtFrame body{};assert(BuildFbtFrame({1,0,0},{0,1,0},body));
+    for(size_t i=0;i<8;i++){g_fbtFreeze.snapshot.joints[i]={0,.5f,float(i)};g_fbtFreeze.snapshot.proximal[i]={0,.7f,float(i)};g_fbtFreeze.snapshot.axes[i]=body;}
+    for(size_t i=0;i<8;i++) {
+        vr::DriverPose_t p{};
+        p.vecVelocity[0]=FreezeMarker;p.vecAngularVelocity[1]=FreezeMarker;
+        assert(TryFrozenFbtPose(i,p));assert(p.poseIsValid&&p.result==TrackingResult_Running_OK);
+        assert(near(p.vecPosition[1],.5)&&near(p.vecPosition[2],double(i))&&p.vecVelocity[0]==0&&p.vecAngularVelocity[1]==0);
+    }
+    vr::DriverPose_t p{};g_fbtProfile[3]=50;g_fbtOffsets[3]={10,0,0};
+    assert(TryFrozenFbtPose(3,p)&&near(p.vecPosition[0],.1)&&near(p.vecPosition[1],.6)&&near(p.vecPosition[2],3));
+    assert(!TryFrozenFbtPose(8,p));
+    g_fbtFreeze.snapshot.desktopValid=true;
+    for(size_t i=0;i<3;i++)g_fbtFreeze.snapshot.desktop[i]={{float(i),1.5f,.2f},{.8,0,.6,0}};
+    assert(!TryFrozenDesktopPose(0,p));assert(g_fbtFreeze.LockDesktop(1000));
+    for(size_t i=0;i<3;i++){p.vecVelocity[0]=42;p.vecAngularVelocity[1]=42;assert(TryFrozenDesktopPose(i,p));assert(p.poseIsValid&&p.deviceIsConnected&&near(p.vecPosition[0],double(i))&&near(p.qRotation.y,.6)&&p.vecVelocity[0]==0&&p.vecAngularVelocity[1]==0);}
+    assert(!TryFrozenDesktopPose(3,p));
+    g_running=false;assert(!TryFrozenFbtPose(0,p));g_running=true;g_fbtFreeze.Release();
+    assert(!TryFrozenFbtPose(0,p));assert(!TryFrozenDesktopPose(0,p));
+}
 static std::atomic<float> g_hmdYawCorrectionRad{0.0f}, g_neckOffsetMeters{0.0f};
 struct FakeHmd {
     using DriverPose_t = vr::DriverPose_t;
@@ -272,6 +304,46 @@ static void testPhoneCaptureAge() {
     assert(PhoneFrameCursor::CaptureAgeAtWrite(18400, 18000, 2, 2) == -1);
 }
 
+
+using VRInputComponentHandle_t = uint64_t;
+constexpr auto k_ulInvalidInputComponentHandle = uint64_t(0);
+struct FakeVRInput {
+    unsigned writes=0; bool latest=true;
+    void UpdateBooleanComponent(VRInputComponentHandle_t, bool present, double){++writes;latest=present;}
+};
+static FakeVRInput testInput;
+static FakeVRInput* VRDriverInput(){return &testInput;}
+struct FakePresenceHmd {
+    bool m_activated=true,m_userPresent=true;
+    VRInputComponentHandle_t m_hProximity=1;
+    std::mutex m_mutex;
+    PhoneStandbyActivity m_phoneActivity;
+    struct {PhoneFrameGate gate;void SetPhoneStandby(PhoneFrameGate::Reason r,bool asleep){gate.Set(r,asleep);}} m_mirrorPresenter;
+''' + presence + r'''
+};
+static void testPresenceEntry() {
+    using Reason=PhoneFrameGate::Reason;using Output=PhoneFrameCursor::Output;
+    FakePresenceHmd h;h.m_phoneActivity.Reset(100);
+    PhoneFrameCursor cursor;auto& gate=h.m_mirrorPresenter.gate;
+    const auto at=[](int ms){return PhoneFrameCursor::Clock::time_point{}+std::chrono::milliseconds(ms);};
+    const auto epoch=gate.Epoch();
+    assert(cursor.Select(epoch,epoch,epoch,1,at(0))==Output::Frame);
+    h.RefreshPhonePresence(20099);assert(gate.Epoch()==epoch&&testInput.writes==0);
+    h.RefreshPhonePresence(20100);assert(gate.Epoch()!=epoch&&(gate.Epoch()&1)&&testInput.writes==1&&!testInput.latest);
+    assert(cursor.Select(gate.Epoch(),epoch,epoch,2,at(1))==Output::Black);
+    const auto asleep=gate.Epoch();h.RefreshPhonePresence(20110);assert(gate.Epoch()==asleep&&testInput.writes==1);
+    gate.Set(Reason::Runtime,true);gate.Set(Reason::Device,true);
+    h.m_phoneActivity.Reset(20120);h.RefreshPhonePresence(20120); // local presence restored
+    assert(testInput.latest&&testInput.writes==2&&gate.Epoch()==asleep);
+    gate.Set(Reason::Runtime,false);assert(gate.Epoch()==asleep);
+    gate.Set(Reason::Device,false);assert(!(gate.Epoch()&1));
+    const auto awake=gate.Epoch();assert(cursor.Select(awake,epoch,epoch,3,at(2))==Output::Black);
+    assert(cursor.Select(awake,awake,awake,4,at(3))==Output::Frame);
+    h.m_hProximity=k_ulInvalidInputComponentHandle;
+    h.RefreshPhonePresence(40120);assert(gate.Epoch()&1);assert(testInput.writes==2);
+    h.m_phoneActivity.Reset(40130);h.RefreshPhonePresence(40130);assert(!(gate.Epoch()&1));
+    h.m_activated=false;h.RefreshPhonePresence(60130);assert(!(gate.Epoch()&1));
+}
 static void testPhoneStandby() {
     using Reason = PhoneFrameGate::Reason;
     using Output = PhoneFrameCursor::Output;
@@ -485,10 +557,10 @@ static void testMeasuredKinectLeg() {
 }
 
 int main() {
-    testHmdWorldAlignment();
+    testHmdWorldAlignment(); testFrozenDriverEntryPoint();
     testKinectSilenceExpiresWithoutEmptyFrames();
     testPose(); testFlip(); testFacingNeedsFreshImu(); testYaw();
-    testPhoneSceneRate(); testPhoneCaptureAge(); testPhoneStandby(); testPhoneActivityAndHeadTranslation(); testMeasuredKinectLeg();
+    testPhoneSceneRate(); testPhoneCaptureAge(); testPresenceEntry(); testPhoneStandby(); testPhoneActivityAndHeadTranslation(); testMeasuredKinectLeg();
 }
 '''
 

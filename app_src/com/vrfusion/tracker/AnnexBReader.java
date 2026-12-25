@@ -29,11 +29,17 @@ final class AnnexBReader {
     private final byte[] pending;
     private final int maxNalSize;
     private final Consumer consumer;
+    private final Runnable dropped;
     private int size;
     private int prefixSize;
     private int zeroRun;
 
     AnnexBReader(int maxNalSize, Consumer consumer) {
+        this(maxNalSize, consumer, () -> {});
+    }
+
+    AnnexBReader(int maxNalSize, Consumer consumer, Runnable dropped) {
+        this.dropped = dropped;
         this.maxNalSize = maxNalSize;
         // Room to distinguish a NAL filling the buffer from its next start code.
         pending = new byte[maxNalSize + 3];
@@ -55,6 +61,7 @@ final class AnnexBReader {
                     pending[size++] = value;
                 } else {
                     // Ignore a too-large unit until a new start code. Retain the zero run.
+                    dropped.run();
                     prefixSize = 0;
                     size = 0;
                 }
@@ -75,7 +82,8 @@ final class AnnexBReader {
     }
 
     private void emit(int length) {
-        if (prefixSize != 0 && length > prefixSize && length <= maxNalSize) {
+        if (prefixSize != 0 && length > maxNalSize) dropped.run();
+        else if (prefixSize != 0 && length > prefixSize) {
             consumer.accept(pending, 0, length);
         }
     }

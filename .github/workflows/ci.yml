@@ -42,8 +42,14 @@ jobs:
     - name: Test Control Center and metadata without hardware
       run: python -m unittest discover -s tests -p test_offline_metadata.py -v
 
+    - name: Test VRChat FBT binding audit with synthetic logs
+      run: python -B tests/test_vrchat_fbt_audit.py
+
     - name: Test Windows launcher session ownership
       run: python -B tests/test_session_launcher.py
+
+    - name: Test Windows render ceiling lease and watchdog with isolated fixtures
+      run: python -B tests/test_render_cap.py
 
     - name: Test cross-component square stereo contract
       run: python -B tests/test_stereo_contract.py
@@ -51,16 +57,35 @@ jobs:
     - name: Test adaptive refresh parser and rate debounce
       run: python -B tests/test_adaptive_refresh_contract.py
 
-    - name: Test Windows camera pipe without hardware
+    - name: Test HDR and native SDR codec launcher capability policy
+      run: python -B tests/test_hdr_launcher.py
+
+    - name: Test Windows camera pipe and IMU session policy without hardware
       timeout-minutes: 2
       shell: cmd
       run: |
         for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do call "%%i\VC\Auxiliary\Build\vcvars64.bat"
         cl /nologo /W4 /EHsc /std:c++17 /Fo"%RUNNER_TEMP%\camera_pipe.obj" /Fe"%RUNNER_TEMP%\camera_pipe.exe" tests\test_driver_camera_pipe.cpp || exit /b 1
         "%RUNNER_TEMP%\camera_pipe.exe"
+        if errorlevel 1 exit /b 1
+        cl /nologo /W4 /WX /EHsc /std:c++17 /Fo"%RUNNER_TEMP%\hmd-imu.obj" /Fe"%RUNNER_TEMP%\hmd-imu.exe" tests\test_driver_hmd_imu.cpp || exit /b 1
+        "%RUNNER_TEMP%\hmd-imu.exe"
+
+    - name: Test native HEVC/H264 stream policy and HDR10+ metadata without GPU
+      shell: cmd
+      run: |
+        for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do call "%%i\VC\Auxiliary\Build\vcvars64.bat"
+        cl /nologo /W4 /WX /EHsc /std:c++17 /Fo"%RUNNER_TEMP%\native-stream-policy.obj" /Fe"%RUNNER_TEMP%\native-stream-policy.exe" tools\native_nvenc\test_stream_policy.cpp || exit /b 1
+        "%RUNNER_TEMP%\native-stream-policy.exe"
+        if errorlevel 1 exit /b 1
+        cl /nologo /W4 /WX /EHsc /std:c++17 /Fo"%RUNNER_TEMP%\hdr10plus-metadata.obj" /Fe"%RUNNER_TEMP%\hdr10plus-metadata.exe" tools\native_nvenc\test_hdr10plus_metadata.cpp || exit /b 1
+        "%RUNNER_TEMP%\hdr10plus-metadata.exe"
 
     - name: Test Rust Control Center
       run: cargo test --locked --manifest-path vrfusion_ui/Cargo.toml
+
+    - name: Test experimental Dolby metadata ABI without GPU
+      run: cargo test --locked --manifest-path tools/dolby_vision/Cargo.toml --lib
 
     - name: Check Rust overlay and test code
       run: cargo check --locked --tests --manifest-path vrfusion_overlay/Cargo.toml
@@ -84,20 +109,40 @@ jobs:
         python -m unittest discover -s tests -p test_build_apk.py -v
         command -v pwsh
         python -B tests/test_session_launcher.py
+        python -B tests/test_hdr_launcher.py
 
     - name: Test driver math and haptic adapter without hardware
       run: |
         python -B tests/test_stereo_contract.py
         python -B tests/test_adaptive_refresh_contract.py
         python -B tests/test_driver_pose.py
+        python -B tests/test_vrchat_fbt_audit.py
         g++ -std=c++17 -Wall -Wextra -Werror -pedantic tests/test_driver_stereo.cpp -o "$RUNNER_TEMP/vrfusion-stereo-test"
         "$RUNNER_TEMP/vrfusion-stereo-test"
         g++ -std=c++17 -Wall -Wextra -Werror -pedantic tests/test_driver_haptic.cpp -o "$RUNNER_TEMP/vrfusion-haptic-test"
         "$RUNNER_TEMP/vrfusion-haptic-test"
         g++ -std=c++17 -Wall -Wextra -Werror -pedantic tests/test_driver_floor.cpp -o "$RUNNER_TEMP/vrfusion-floor-test"
         "$RUNNER_TEMP/vrfusion-floor-test"
+        g++ -std=c++17 -Wall -Wextra -Werror -pedantic tests/test_fbt_calibration.cpp -o "$RUNNER_TEMP/vrfusion-fbt-calibration-test"
+        "$RUNNER_TEMP/vrfusion-fbt-calibration-test"
         g++ -std=c++17 -Wall -Wextra -Werror -pedantic tests/test_driver_hmd_imu.cpp -o "$RUNNER_TEMP/vrfusion-hmd-imu-test"
         "$RUNNER_TEMP/vrfusion-hmd-imu-test"
+        g++ -std=c++17 -Wall -Wextra -Werror -pedantic tools/native_nvenc/test_stream_policy.cpp -o "$RUNNER_TEMP/vrfusion-native-stream-policy-test"
+        "$RUNNER_TEMP/vrfusion-native-stream-policy-test"
+        g++ -std=c++17 -Wall -Wextra -Werror -pedantic tools/native_nvenc/test_hdr10plus_metadata.cpp -o "$RUNNER_TEMP/vrfusion-hdr10plus-metadata-test"
+        "$RUNNER_TEMP/vrfusion-hdr10plus-metadata-test"
+
+    - name: Test HDR10+ CPU metadata fixture when dependencies are available
+      shell: bash
+      run: |
+        if python -c "import numpy" && command -v ffmpeg && command -v ffprobe && \
+            ffmpeg -hide_banner -encoders 2>/dev/null | grep "libx265" >/dev/null && \
+            ffmpeg -hide_banner -filters 2>/dev/null | grep "zscale" >/dev/null; then
+          python -B -m unittest discover -s tools/hdr10plus -p test_stream.py
+          python -B tools/hdr10plus/test_metadata_ffprobe.py
+        else
+          echo "::notice::Optional HDR10+ CPU fixture skipped: NumPy, FFmpeg/libx265/zscale or ffprobe unavailable"
+        fi
 
     - name: Test Rust telemetry and radar without SteamVR
       run: |
@@ -124,6 +169,13 @@ jobs:
           app_src/com/vrfusion/tracker/DecodedOutputDrain.java \
           app_src/com/vrfusion/tracker/StereoGeometry.java \
           app_src/com/vrfusion/tracker/DisplayRefreshTelemetry.java \
+          app_src/com/vrfusion/tracker/HdrStatusTelemetry.java \
+          app_src/com/vrfusion/tracker/CodecStatusTelemetry.java \
+          app_src/com/vrfusion/tracker/DolbyDecoderTelemetry.java \
+          app_src/com/vrfusion/tracker/DolbyP81Config.java \
+          app_src/com/vrfusion/tracker/Hdr10PlusSeiProbe.java \
+          app_src/com/vrfusion/tracker/Hdr10PlusFrameTracker.java \
+          app_src/com/vrfusion/tracker/HevcAccessUnit.java \
           app_src/com/vrfusion/tracker/VideoSession.java tests/android/*.java
         java -cp "$classes" com.vrfusion.tracker.AnnexBReaderTest
         java -cp "$classes" com.vrfusion.tracker.KvriPacketTest
@@ -132,6 +184,13 @@ jobs:
         java -cp "$classes" com.vrfusion.tracker.DecodedOutputDrainTest
         java -cp "$classes" com.vrfusion.tracker.StereoGeometryTest
         java -cp "$classes" com.vrfusion.tracker.DisplayRefreshTelemetryTest
+        java -cp "$classes" com.vrfusion.tracker.HdrStatusTelemetryTest
+        java -cp "$classes" com.vrfusion.tracker.CodecStatusTelemetryTest
+        java -cp "$classes" com.vrfusion.tracker.DolbyDecoderTelemetryTest
+        java -cp "$classes" com.vrfusion.tracker.DolbyP81ConfigTest
+        java -cp "$classes" com.vrfusion.tracker.Hdr10PlusSeiProbeTest
+        java -cp "$classes" com.vrfusion.tracker.Hdr10PlusFrameTrackerTest
+        java -cp "$classes" com.vrfusion.tracker.HevcAccessUnitTest
 
     - name: Set up Android SDK packages
       shell: bash

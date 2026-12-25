@@ -1,4 +1,5 @@
 #include "../driver_vrfusion/src/hmd_imu.h"
+#include "../driver_vrfusion/src/imu_session.h"
 #include <array>
 #include <cassert>
 
@@ -141,9 +142,44 @@ void DisplayAxes() {
     test(52, -90, 38, 90, -90, 0);
 }
 
+void SelectedSessionLease() {
+    vrfusion::ImuSession lease;
+    constexpr uint32_t a=0xc0000206, b=0xc0000207;
+    const std::string n1(32,'a'),n2(32,'b'),n3(32,'c');
+    uint32_t parsed=0; bool changed=false;
+    assert(vrfusion::ParseImuSessionIp("192.0.2.6",parsed)&&parsed==a);
+    for(const char* ip:{"192.0.002.6","127.0.0.1","224.0.0.1","0.1.1.1","192.0.2.256","192.0.2.6 "})
+        assert(!vrfusion::ParseImuSessionIp(ip,parsed));
+    assert(!lease.Allows(a,1)&&!lease.Allows(b,1));
+    assert(lease.Bind("192.0.2.6",n1,100,changed)&&changed);
+    assert(!lease.Allows(a,99)&&lease.Allows(a,101)&&!lease.Allows(b,101));
+    assert(lease.Bind("192.0.2.6",n1,200,changed)&&!changed);
+    assert(!lease.Bind("192.0.2.7",n1,201,changed));
+    HmdImuStream pose;
+    auto receive=[&](uint32_t src,const Wire& w,uint64_t now){
+        return lease.Allows(src,now)&&Receive(pose,w,src,now);
+    };
+    assert(receive(a,Packet(100000),300));
+    assert(!receive(b,Packet(101000,true),301));
+    assert(pose.Last().flags==0);
+    assert(lease.Bind("192.0.2.7",n2,400,changed)&&changed);
+    if(changed) pose={};
+    assert(pose.Phase(400)==ImuPhase::Missing);
+    assert(!lease.Renew(n1,401)&&!lease.Unbind(n1,401));
+    assert(!lease.Bind("192.0.2.6",n1,402,changed));
+    assert(!receive(a,Packet(102000),403));
+    assert(receive(b,Packet(1),404));
+    assert(lease.Renew(n2,500)&&lease.LeftMs(500)==6000);
+    assert(!lease.Allows(b,6500)&&lease.Expire(6500));
+    pose={}; assert(pose.Phase(6500)==ImuPhase::Missing);
+    assert(!lease.Renew(n2,6501)&&!lease.Bind("192.0.2.7",n2,6501,changed));
+    assert(lease.Bind("192.0.2.6",n3,6600,changed)&&changed);
+    assert(lease.Unbind(n3,6601)&&!lease.Allows(a,6601));
+}
 }
 
 int main() {
+    SelectedSessionLease();
     DisplayAxes();
     JavaGolden();
     FreshnessAndOrdering();

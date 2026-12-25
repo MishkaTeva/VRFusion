@@ -1,0 +1,2 @@
+# Keep the pinned upstream NVIDIA SDK header byte-for-byte unchanged.
+tools/native_nvenc/third_party/nvEncodeAPI.h -text -whitespace

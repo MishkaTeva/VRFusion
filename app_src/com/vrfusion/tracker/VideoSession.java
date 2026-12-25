@@ -1,5 +1,7 @@
 package com.vrfusion.tracker;
 
+import java.nio.ByteBuffer;
+
 /** One Surface generation: interruptible TCP input, and one exclusive decoder owner. */
 abstract class VideoSession {
     static final String AVC = "video/avc", HEVC = "video/hevc";
@@ -11,7 +13,16 @@ abstract class VideoSession {
     interface Decoder {
         void feed(byte[] data, int offset, int length, int header);
         void drain();
+        default void lostNal() {}
+        default long outputPollMillis() { return 2L; }
         void close();
+    }
+
+    /** Poll finished codec outputs four times per refresh, regardless of TCP chunk timing.
+     * The floor avoids spinning; unknown display rates use the low-latency default. */
+    static long outputPollMillis(float refreshHz) {
+        if (!(refreshHz > 0f) || Float.isInfinite(refreshHz)) return 2L;
+        return Math.max(1L, Math.min(8L, (long)(250.0 / refreshHz)));
     }
 
     /** Main-looper intent order, independent of Surface churn or service "already active". */
@@ -86,9 +97,15 @@ abstract class VideoSession {
     }
 
     private final String initialMime;
-    // The TCP reader does not reuse this buffer until the parser consumes the entire chunk.
-    final byte[] chunk = new byte[65536];
+    // Exactly two transport chunks: one owned by the receiver and one by the parser,
+    // or one published and one owned by the parser. No extra data queue.
+    private final ByteBuffer[] chunks = { ByteBuffer.allocate(65536), ByteBuffer.allocate(65536) };
+    private int writeIndex, queuedIndex = -1, processingIndex = -1;
     private int message = EMPTY;
+    private boolean processing;
+
+    /** Receiver thread only; previous successful deliver has reserved the writable slot. */
+    final ByteBuffer receiveBuffer() { return chunks[writeIndex]; }
     private volatile boolean cancelled;
     private volatile boolean releaseFailed;
     private volatile String currentMime;
@@ -106,6 +123,7 @@ abstract class VideoSession {
     abstract Decoder openDecoder(String mime) throws Exception;
     abstract void error(String where, Exception failure);
     void switched(String mime) {}
+    boolean newPeerPreferenceChanged() { return false; }
     long nowNanos() { return System.nanoTime(); }
 
     private void launchWorkers(Gate gate) {
@@ -148,50 +166,84 @@ abstract class VideoSession {
         cancel();
     }
 
-    /** Single producer; wait for consumption or Stop, never queue/drop arbitrary NALs. */
+    /** Wait for all published work. Control marks use the same barrier across peers. */
+    final synchronized boolean awaitDrained() throws InterruptedException {
+        while (!cancelled && (message != EMPTY || processing)) wait();
+        return !cancelled;
+    }
+
+    /** Publish one complete byte chunk; never drop arbitrary encoded data. */
     final synchronized boolean deliver(int size) throws InterruptedException {
         if (cancelled) return false;
-        message = size;
-        notifyAll();
+        if (size == CONNECT || size == EOF) {
+            if (!awaitDrained()) return false;
+            message = size;
+            notifyAll();
+            // Old peer is fully retired before another socket can send bytes.
+            return awaitDrained();
+        }
+        if (size <= 0 || size > chunks[writeIndex].capacity()) throw new IllegalArgumentException("chunk size");
         while (!cancelled && message != EMPTY) wait();
+        if (cancelled) return false;
+        queuedIndex = writeIndex;
+        message = size;
+        writeIndex ^= 1;
+        notifyAll();
+        // If both slots are occupied, block before the next socket read. The parser
+        // keeps exclusive ownership until append returns (even when MediaCodec stalls).
+        while (!cancelled && (processingIndex == writeIndex || queuedIndex == writeIndex)) wait();
         return !cancelled;
     }
 
     private void decode() throws InterruptedException {
-        AnnexBReader reader = new AnnexBReader(2 * 1024 * 1024, this::feed);
+        AnnexBReader reader = new AnnexBReader(2 * 1024 * 1024, this::feed, () -> {
+            if (!stopped() && decoder != null) decoder.lostNal();
+        });
         try {
             selectCodec(initialMime, false);
-            boolean hasPeer = false;
+            boolean hasPeer = false, peerActive = false;
             String preferredMime = initialMime;
             while (!stopped()) {
-                int next;
+                int next, chunkIndex = -1;
                 synchronized (this) {
-                    if (!cancelled && message == EMPTY) wait(decoder != null ? 8L : 0L);
+                    if (!cancelled && message == EMPTY)
+                        wait(peerActive && decoder != null ? decoder.outputPollMillis() : 0L);
                     if (cancelled) break;
                     next = message;
+                    if (next != EMPTY) {
+                        chunkIndex = queuedIndex;
+                        processingIndex = chunkIndex;
+                        queuedIndex = -1;
+                        processing = true;
+                        message = EMPTY;
+                        notifyAll();
+                    }
                 }
                 if (next == CONNECT) {
                     reader.reset();
                     avcConfigureFailedAt = hevcConfigureFailedAt = NO_CONFIGURE_FAILURE;
-                    if (hasPeer) {
+                    boolean profileChanged = newPeerPreferenceChanged();
+                    if (hasPeer || profileChanged) {
                         if (currentMime != null) preferredMime = currentMime;
                         closeDecoder(); // no delayed output from a superseded peer
                         if (!stopped()) selectCodec(preferredMime, false);
                     }
                     hasPeer = true;
+                    peerActive = true;
                 } else if (next == EOF) {
+                    peerActive = false;
                     // Retire this whole generation, including its undelimited tail.
                     // Do not feed or drain the retired stream into the active Surface.
                     reader.reset();
                     if (currentMime != null) preferredMime = currentMime;
                     closeDecoder();
                 }
-                else if (next > 0) reader.append(chunk, next);
+                else if (next > 0) reader.append(chunks[chunkIndex].array(), next);
                 if (next != EMPTY) {
-                    synchronized (this) { message = EMPTY; notifyAll(); }
+                    synchronized (this) { processingIndex = -1; processing = false; notifyAll(); }
                 }
                 // Drain also between chunks; don't add a 10 ms stall per NAL.
-                if (!stopped() && decoder != null) decoder.drain();
+                if (!stopped() && peerActive && decoder != null) decoder.drain();
             }
         } finally {
             closeDecoder();

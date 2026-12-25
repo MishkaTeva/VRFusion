@@ -74,6 +74,55 @@ exit $LASTEXITCODE
 
 
 
+class FakeImuDriver:
+    """Isolated loopback driver command peer; never uses actual UDP9555."""
+    def __init__(self):
+        self.socket=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)
+        self.socket.bind(("127.0.0.1",0))
+        self.socket.settimeout(.1)
+        self.port=self.socket.getsockname()[1]
+        self.requests=[]
+        self.bound=None
+        self.bind_mode="ok"
+        self.renew_mode="ok"
+        self.done=threading.Event()
+        self.thread=threading.Thread(target=self.serve,daemon=True)
+        self.thread.start()
+
+    def serve(self):
+        import re
+        while not self.done.is_set():
+            try: data,peer=self.socket.recvfrom(1024)
+            except socket.timeout: continue
+            except OSError: break
+            command=data.decode("ascii")
+            self.requests.append(command)
+            parts=command.split()
+            response=None
+            if len(parts)==3 and parts[0]=="BIND_IMU_SESSION" and re.fullmatch("[0-9a-f]{32}",parts[2]):
+                self.bound=(parts[1],parts[2])
+                if self.bind_mode=="ok": response="OK:IMU_SESSION_BOUND"
+                elif self.bind_mode=="bad": response="OK:IMU_SESSION_BOUND unexpected"
+            elif len(parts)==2 and parts[0]=="RENEW_IMU_SESSION":
+                if self.bound is None or self.bound[1]!=parts[1]: response="ERROR:imu-session-mismatch"
+                elif self.renew_mode=="ok": response="OK:IMU_SESSION_RENEWED"
+                elif self.renew_mode=="bad": response="ERROR:imu-session-mismatch"
+            elif len(parts)==2 and parts[0]=="UNBIND_IMU_SESSION":
+                if self.bound and self.bound[1]==parts[1]:
+                    self.bound=None
+                    response="OK:IMU_SESSION_UNBOUND"
+                else: response="ERROR:imu-session-mismatch"
+            else: response="ERROR:invalid-imu-session"
+            if response:
+                try: self.socket.sendto(response.encode("ascii"),peer)
+                except OSError: pass
+
+    def close(self):
+        self.done.set()
+        self.socket.close()
+        self.thread.join(timeout=1)
+
+
 class FakeDisplayPeer:
     """Loopback-only GET_STAT peer for a fake ADB forwarded port.
 
@@ -88,6 +137,19 @@ class FakeDisplayPeer:
         self.port = self.listener.getsockname()[1]
         self.reply = b"STAT:YAW=0\n"
         self.requests = []
+        self.codec_commands = []
+        self.codec_intent_supported = True
+        self.codec_intent_requested = False
+        self.codec_intent_accept = True
+        self.dovi_history_path = None
+        self.append_dimensions = True
+        self.dimensions = b";DISPLAY_WIDTH=1080;DISPLAY_HEIGHT=2400"
+        self.dovi_requested = False
+        self.dovi_level = 0
+        self.dovi_baseline = 0
+        self.dovi_ack = True
+        self.dovi_wrong_level = False
+        self.dovi_activate = True
         self.done = threading.Event()
         self.thread = threading.Thread(target=self.serve, daemon=True)
         self.thread.start()
@@ -111,10 +173,34 @@ class FakeDisplayPeer:
                     if not chunk:
                         break
                     request += chunk
-                if request != b"GET_STAT\n":
+                if request == b"GET_STAT\n":
+                    self.requests.append(request)
+                elif request in (b"CODEC H264\n", b"CODEC HEVC\n", b"CODEC HEVC_HDR10PLUS\n"):
+                    self.codec_commands.append(request)
+                    if self.codec_intent_supported and self.codec_intent_accept:
+                        self.codec_intent_requested = request == b"CODEC HEVC_HDR10PLUS\n"
+                elif request.startswith(b"CODEC DOVI_P81 "):
+                    self.codec_commands.append(request)
+                    self.codec_intent_requested = False
+                    if self.dovi_history_path is not None and self.dovi_ack:
+                        self.dovi_requested = True
+                        record=bytes.fromhex(request.decode().split()[3])
+                        self.dovi_level=((record[2]&1)<<5)|(record[3]>>3)
+                        self.dovi_baseline=len(self.dovi_history_path.read_text().splitlines()) if self.dovi_history_path.exists() else 0
+                else:
                     continue
-                self.requests.append(request)
                 response = self.reply
+                if response is not None and self.append_dimensions and response.startswith(b"STAT:"):
+                    response=response.rstrip(b"\r\n")+self.dimensions+b"\n"
+                if response is not None and self.codec_intent_supported and response.startswith(b"STAT:"):
+                    response = response.rstrip(b"\r\n") + b";HDR10PLUS_AU=1;HDR10PLUS_REQUESTED=" + (b"1" if self.codec_intent_requested else b"0") + b"\n"
+                if response is not None and self.dovi_history_path is not None and response.startswith(b"STAT:"):
+                    count=len(self.dovi_history_path.read_text().splitlines()) if self.dovi_history_path.exists() else 0
+                    active=self.dovi_activate and count>self.dovi_baseline and self.dovi_requested
+                    response=response.rstrip(b"\r\n")+b";DOVI_P81_AU=1;DOVI_P81_REQUESTED="+(b"1" if self.dovi_requested else b"0")
+                    if self.dovi_requested:
+                        response+=b";DOVI_P81_LEVEL="+str(self.dovi_level+(1 if self.dovi_wrong_level else 0)).encode()
+                    response+=b";DOVI_P81_ACTIVE="+(b"1" if active else b"0")+b"\n"
                 if response is not None:
                     try:
                         # Two writes also exercise partial line handling.
@@ -235,6 +321,24 @@ class UiSelection(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("not found", result.stderr)
 
+    def test_selected_adb_wifi_address_is_unambiguous_unicast(self):
+        script=self.root / "wifi-address.ps1"
+        script.write_text(r"""
+param([string]$Launcher)
+$ErrorActionPreference='Stop'
+$ast=[System.Management.Automation.Language.Parser]::ParseFile($Launcher,[ref]$null,[ref]$null)
+foreach($n in $ast.FindAll({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in @('Confirm-IPv4','Get-AdbWifiAddress')},$true)) {
+    . ([scriptblock]::Create($n.Extent.Text))
+}
+if((Get-AdbWifiAddress @('wlan0: flags','    inet 192.0.2.33/24 scope global wlan0')) -cne '192.0.2.33'){throw 'unique Wi-Fi address not parsed'}
+if(Get-AdbWifiAddress @('inet 192.0.2.33/24','inet 192.0.2.44/24')){throw 'ambiguous address accepted'}
+foreach($line in @('inet 127.0.0.1/8','inet 0.0.0.0/0','inet 224.1.1.1/24','inet 255.255.255.255/32','inet 192.0.2.33/99','other inet 192.0.2.33/24')){
+    if(Get-AdbWifiAddress @($line)){throw "invalid source address accepted: $line"}
+}
+""",encoding="ascii")
+        result=subprocess.run([PWSH,"-NoProfile","-ExecutionPolicy","Bypass","-File",str(script),str(self.launcher)],capture_output=True,text=True,timeout=15)
+        self.assertEqual(result.returncode,0,(result.stdout,result.stderr))
+
     def test_wireless_discovery_selects_only_unique_connect_service(self):
         script = self.root / "check-discovery.ps1"
         script.write_text(r'''
@@ -267,7 +371,9 @@ class Launcher(unittest.TestCase):
         self.script = self.root / LAUNCHER.name
         self.display = FakeDisplayPeer()
         self.addCleanup(self.display.close)
-        self.script.write_text(LAUNCHER.read_text(encoding='utf-8').replace('$statusPort = 9552', f'$statusPort = {self.display.port}'), encoding='utf-8')
+        self.imu = FakeImuDriver()
+        self.addCleanup(self.imu.close)
+        self.script.write_text(LAUNCHER.read_text(encoding='utf-8').replace('$statusPort = 9552', f'$statusPort = {self.display.port}').replace('$imuDriverPort = 9555', f'$imuDriverPort = {self.imu.port}'), encoding='utf-8')
         self.mock_launcher = self.root / "mock.ps1"
         self.mock_launcher.write_text(WRAPPER)
         self.env = os.environ.copy()
@@ -454,8 +560,23 @@ class WindowsStop(unittest.TestCase):
         self.bat = self.root / "Stop_VR_Session.bat"
         self.display = FakeDisplayPeer()
         self.addCleanup(self.display.close)
-        self.launcher.write_text(LAUNCHER.read_text(encoding='utf-8').replace('$statusPort = 9552', f'$statusPort = {self.display.port}'), encoding='utf-8')
+        self.imu = FakeImuDriver()
+        self.addCleanup(self.imu.close)
+        self.launcher.write_text(LAUNCHER.read_text(encoding='utf-8').replace('$statusPort = 9552', f'$statusPort = {self.display.port}').replace('$imuDriverPort = 9555', f'$imuDriverPort = {self.imu.port}'), encoding='utf-8')
         shutil.copyfile(LAUNCHER.with_name(self.bat.name), self.bat)
+        # Production runtime API is tested independently. The launcher's
+        # exact lifecycle uses this isolated fixture instead of live SteamVR.
+        (self.root / "SteamVR_Render_Cap.ps1").write_text(r"""
+function Prepare-VrfusionRenderCapLease { }
+function Start-VrfusionRenderCapLease([int]$Eye) {
+    Add-Content -LiteralPath (Join-Path $PSScriptRoot 'render-cap.history') -Value "START:$Eye"
+    return @{Cap=$Eye}
+}
+function Test-VrfusionRenderCapLease($Lease) { }
+function Stop-VrfusionRenderCapLease($Lease) {
+    Add-Content -LiteralPath (Join-Path $PSScriptRoot 'render-cap.history') -Value "STOP:$($Lease.Cap)"
+}
+""",encoding="ascii")
         self.mock_launcher = self.root / "mock.ps1"
         self.mock_launcher.write_text(WRAPPER)
         self.encoder = self.root / "ffmpeg.exe"
@@ -529,6 +650,16 @@ public class MockAdb {
                 File.WriteAllText(Path.Combine(root, "adb-hang.pid"), child.Id.ToString());
             }
         }
+        if (args.Length==4 && args[2]=="shell" && args[3]=="ip -4 addr show wlan0") {
+            string file=Path.Combine(root,"adb-wifi");
+            Console.WriteLine(File.Exists(file) ? File.ReadAllText(file) : "    inet 192.0.2.33/24 scope global wlan0");
+            return;
+        }
+        if (args.Length==4 && args[2]=="shell" && args[3]=="wm size") {
+            string file=Path.Combine(root,"adb-display");
+            Console.WriteLine(File.Exists(file) ? File.ReadAllText(file) : "Physical size: 1080x2400");
+            return;
+        }
         if (mode == "rotated-wireless") {
             if (listing) Console.WriteLine("List of devices attached\nMockUSB\tdevice" +
                 (File.Exists(Path.Combine(root, "new-port")) ? "\n192.0.2.33:39501\tdevice" : ""));
@@ -584,7 +715,7 @@ public class MockAdb {
             self.launcher.write_text(LAUNCHER.read_text(encoding="utf-8").replace(
                 '$target = "tcp://$($PhoneAddress):6004"',
                 f'$target = "tcp://127.0.0.1:{marker_port}"'
-            ).replace('$statusPort = 9552', f'$statusPort = {self.display.port}'), encoding="utf-8")
+            ).replace('$statusPort = 9552', f'$statusPort = {self.display.port}').replace('$imuDriverPort = 9555', f'$imuDriverPort = {self.imu.port}'), encoding="utf-8")
             self.mock_launcher.write_text(WRAPPER.replace(
                 "-PhoneAddress $Phone", "-ExperimentalFrameMarker -PhoneAddress $Phone"
             ))
@@ -696,7 +827,7 @@ public class MockAdb {
         self.assertEqual(launcher.wait(timeout=5), 0)
         self.assertTrue(exits[-1](1000))
         rows = (self.root / "adb-args").read_text().splitlines()
-        self.assertEqual(sum("|shell|" in row for row in rows), 1)
+        self.assertEqual(sum("|shell|" in row and "am start" in row for row in rows), 1)
         self.assertTrue(any("am start --user 0" in row and "start-foreground-service --user 0" in row for row in rows))
         self.assertEqual(sum("|--no-rebind|" in row for row in rows), 2)
         self.assertEqual(sum("|--remove|" in row for row in rows), 2)
@@ -719,6 +850,797 @@ public class MockAdb {
         self.assertEqual(stopped.returncode, 0, (stopped.stdout, stopped.stderr))
         self.assertEqual(launcher.wait(timeout=5), 0)
         self.assertTrue(last(0))
+
+    def install_native_fixture(self, mode):
+        helper = self.root / "tools" / "native_nvenc" / "vrfusion_gpu_consumer.exe"
+        helper.parent.mkdir(parents=True)
+        (self.root / "native-mode").write_text(mode, encoding="ascii")
+        source = self.root / "native_mock.cs"
+        source.write_text(r'''
+using System;
+using System.IO;
+using System.Diagnostics;
+using System.Threading;
+public class MockNative {
+    public static int Main(string[] args) {
+        var root = Path.GetFullPath(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", ".."));
+        int pid = Process.GetCurrentProcess().Id;
+        if (args.Length==1 && args[0]=="--capabilities") {
+            File.AppendAllText(Path.Combine(root,"native.probe"),"probe\n");
+            if(File.ReadAllText(Path.Combine(root,"native-mode"))=="legacy") return 2;
+            Console.WriteLine("GPU_NATIVE_CAPS:H264=1;HEVC=1"); return 0;
+        }
+        if (args.Length==1 && args[0]=="--native10-capabilities") {
+            File.AppendAllText(Path.Combine(root,"native.probe10"),"probe10\n");
+            if(File.ReadAllText(Path.Combine(root,"native-mode"))=="legacy10") return 2;
+            Console.WriteLine("GPU_NATIVE_10BIT_CAPS:SDR10=1;HDR10=1;HLG=1"); return 0;
+        }
+        if (args.Length==1 && args[0]=="--native-hdr10plus-capabilities") {
+            File.AppendAllText(Path.Combine(root,"native.probeplus"),"probeplus\n");
+            if(File.ReadAllText(Path.Combine(root,"native-mode"))=="legacyplus") return 2;
+            if(File.ReadAllText(Path.Combine(root,"native-mode"))=="badplus") {
+                Console.WriteLine("GPU_NATIVE_HDR10PLUS_CAPS:HDR10PLUS=1;EXTRA=1"); return 0;
+            }
+            Console.WriteLine("GPU_NATIVE_HDR10PLUS_CAPS:HDR10PLUS=1"); return 0;
+        }
+        if (args.Length==1 && args[0]=="--native-dovi-capabilities") {
+            if(File.ReadAllText(Path.Combine(root,"native-mode"))=="legacydovi") return 2;
+            Console.WriteLine("GPU_NATIVE_DOVI_CAPS:P81=1"); return 0;
+        }
+        if (args.Length==3 && args[0]=="--dovi-config") {
+            double fps=Double.Parse(args[1],System.Globalization.CultureInfo.InvariantCulture);
+            Console.WriteLine(fps>85 ? "GPU_NATIVE_DOVI_CONFIG:010010451000000000000000000000000000000000000000" : "GPU_NATIVE_DOVI_CONFIG:010010351000000000000000000000000000000000000000"); return 0;
+        }
+        File.AppendAllText(Path.Combine(root, "native.history"), pid + "\t" + String.Join("\t", args) + "\n");
+        if (File.ReadAllText(Path.Combine(root,"native-mode")) == "fail") {
+            Console.Error.WriteLine("GPU_NATIVE_FAILED: fixture unsupported source"); return 1;
+        }
+        Console.WriteLine("GPU_NATIVE_ACTIVE generation=1 producer=1 epoch=2");
+        Console.WriteLine("GPU_NATIVE_PROGRESS frames=120 fps=120.0 black=0");
+        int index=Array.IndexOf(args,"--stop-file");
+        if(index<0||index+1>=args.Length) return 2;
+        while(!File.Exists(args[index+1])) Thread.Sleep(20);
+        File.AppendAllText(Path.Combine(root,"native.stopped"),pid+"\n");
+        return 0;
+    }
+}
+''', encoding="ascii")
+        subprocess.run(self.shell(self.root / "compile.ps1", "-Source", str(source), "-Path", str(helper)), check=True, timeout=15)
+        (self.root / "vrfusion_stream_cfg.json").write_text('{"codec":"hevc","fps":120,"bitrate_mbps":50}', encoding="ascii")
+
+    def wait_native_history(self, launcher, count):
+        until = time.monotonic() + 12
+        path = self.root / "native.history"
+        while time.monotonic() < until:
+            if launcher.poll() is not None:
+                self.fail(launcher.communicate()[0])
+            rows = path.read_text().splitlines() if path.exists() else []
+            if len(rows) >= count:
+                return [row.split("\t") for row in rows]
+            time.sleep(.05)
+        self.fail(f"native helper did not make {count} launches")
+
+    def test_decoder_guard_blocks_explicit_unsupported_before_encoder(self):
+        self.install_adb_fixture("usb")
+        self.install_native_fixture("ok")
+        config = self.root / "vrfusion_stream_cfg.json"
+        original = config.read_bytes()
+        self.display.reply = b"STAT:DISPLAY_HZ=60;HEVC_DECODE=0;H264_DECODE=1\n"
+        launcher = self.start()
+        self.assertEqual(launcher.wait(timeout=15), 1)
+        self.assertFalse((self.root / "native.history").exists())
+        self.assertFalse((self.root / "encoder.history").exists())
+        self.assertEqual(config.read_bytes(), original)
+        self.assertIn("no compatible hardware decoder for hevc", " ".join(launcher.stdout.read().split()))
+        rows = (self.root / "adb-args").read_text().splitlines()
+        self.assertEqual(sum("|--remove|" in row for row in rows), 2)
+
+    def test_decoder_guard_late_negative_stops_owned_native_and_no_fallback(self):
+        self.install_adb_fixture("usb")
+        self.install_native_fixture("ok")
+        self.display.reply = b"STAT:DISPLAY_HZ=60;HEVC_DECODE=1;H264_DECODE=1\n"
+        launcher = self.start()
+        first = self.wait_native_history(launcher, 1)[0]
+        wait = self.encoder_handle(int(first[0]))
+        token = Path(first[first.index("--stop-file")+1])
+        self.display.reply = b"STAT:DISPLAY_HZ=60;HEVC_DECODE=0;H264_DECODE=1\n"
+        self.assertEqual(launcher.wait(timeout=12), 1)
+        self.assertTrue(wait(1000))
+        self.assertFalse(token.exists())
+        self.assertEqual((self.root / "native.stopped").read_text().strip(), first[0])
+        self.assertFalse((self.root / "encoder.history").exists())
+        self.assertIn("no compatible hardware decoder for hevc", " ".join(launcher.stdout.read().split()))
+
+    def test_h264_native_requires_both_capabilities_and_keeps_rate(self):
+        self.install_adb_fixture("usb")
+        self.install_native_fixture("ok")
+        config = self.root / "vrfusion_stream_cfg.json"
+        config.write_text('{"codec":"h264","fps":120,"bitrate_mbps":50}', encoding="ascii")
+        self.display.reply = b"STAT:DISPLAY_HZ=60;H264_DECODE=1;HEVC_DECODE=0\n"
+        self.display.codec_intent_requested = True  # stale intent from previous HDR10+ session
+        launcher = self.start()
+        first = self.wait_native_history(launcher, 1)[0]
+        self.assertEqual(self.display.codec_commands, [b"CODEC H264\n"])
+        self.assertFalse(self.display.codec_intent_requested)
+        self.assertEqual(first[first.index("--codec")+1], "h264")
+        self.assertEqual(first[first.index("--fps")+1], "60")
+        self.assertEqual((self.root / "native.probe").read_text().splitlines(), ["probe"])
+        self.assertFalse((self.root / "encoder.history").exists())
+        first_exit = self.encoder_handle(int(first[0]))
+        self.display.reply = b"STAT:DISPLAY_HZ=59.94;H264_DECODE=1;HEVC_DECODE=0\n"
+        second = self.wait_native_history(launcher, 2)[1]
+        self.assertEqual(second[second.index("--codec")+1], "h264")
+        self.assertEqual(second[second.index("--fps")+1], "59.94")
+        self.assertTrue(first_exit(1000))
+        self.assertEqual((self.root / "native.probe").read_text().splitlines(), ["probe"])
+        last_exit = self.encoder_handle(int(second[0]))
+        stopped = self.stop()
+        self.assertEqual(stopped.returncode,0,(stopped.stdout,stopped.stderr))
+        self.assertEqual(launcher.wait(timeout=5),0)
+        self.assertTrue(last_exit(1000))
+        self.assertFalse((self.root / "encoder.history").exists())
+
+    def test_h264_native_old_helper_keeps_existing_ffmpeg_codec(self):
+        self.install_adb_fixture("usb")
+        self.install_native_fixture("legacy")
+        (self.root / "vrfusion_stream_cfg.json").write_text('{"codec":"h264","fps":120,"bitrate_mbps":50}', encoding="ascii")
+        self.display.reply = b"STAT:DISPLAY_HZ=60;H264_DECODE=1\n"
+        launcher = self.start()
+        first = self.wait_encoder_history(launcher, 1)[0]
+        self.assertEqual(first[first.index("-c:v")+1], "h264_nvenc")
+        self.assertEqual(self.encoder_rate(first), "60")
+        self.assertEqual((self.root / "native.probe").read_text().splitlines(), ["probe"])
+        self.assertFalse((self.root / "native.history").exists())
+        wait = self.encoder_handle(int(first[0]))
+        stopped = self.stop()
+        self.assertEqual(stopped.returncode,0,(stopped.stdout,stopped.stderr))
+        self.assertEqual(launcher.wait(timeout=5),0)
+        self.assertTrue(wait(1000))
+
+    def test_h264_native_unknown_phone_preserves_raw_until_positive(self):
+        self.install_adb_fixture("usb")
+        self.install_native_fixture("ok")
+        (self.root / "vrfusion_stream_cfg.json").write_text('{"codec":"h264","fps":120,"bitrate_mbps":50}', encoding="ascii")
+        self.display.reply = b"STAT:DISPLAY_HZ=60\n"
+        launcher = self.start()
+        first = self.wait_encoder_history(launcher,1)[0]
+        self.assertEqual(first[first.index("-c:v")+1], "h264_nvenc")
+        self.assertFalse((self.root / "native.history").exists())
+        first_exit = self.encoder_handle(int(first[0]))
+        self.display.reply = b"STAT:DISPLAY_HZ=60;H264_DECODE=1\n"
+        native = self.wait_native_history(launcher,1)[0]
+        self.assertEqual(native[native.index("--codec")+1], "h264")
+        self.assertEqual(native[native.index("--fps")+1], "60")
+        self.assertTrue(first_exit(1000))
+        wait = self.encoder_handle(int(native[0]))
+        stopped=self.stop()
+        self.assertEqual(stopped.returncode,0,(stopped.stdout,stopped.stderr))
+        self.assertEqual(launcher.wait(timeout=5),0)
+        self.assertTrue(wait(1000))
+
+    def test_h264_native_failure_preserves_raw_h264_once(self):
+        self.install_adb_fixture("usb")
+        self.install_native_fixture("fail")
+        (self.root / "vrfusion_stream_cfg.json").write_text('{"codec":"h264","fps":120,"bitrate_mbps":50}', encoding="ascii")
+        self.display.reply = b"STAT:DISPLAY_HZ=60;H264_DECODE=1\n"
+        launcher = self.start()
+        native = self.wait_native_history(launcher,1)[0]
+        self.assertEqual(native[native.index("--codec")+1], "h264")
+        first = self.wait_encoder_history(launcher,1)[0]
+        self.assertEqual(first[first.index("-c:v")+1], "h264_nvenc")
+        self.assertEqual(self.encoder_rate(first), "60")
+        first_exit=self.encoder_handle(int(first[0]))
+        self.display.reply = b"STAT:DISPLAY_HZ=90;H264_DECODE=1\n"
+        second=self.wait_encoder_history(launcher,2)[1]
+        self.assertEqual(second[second.index("-c:v")+1], "h264_nvenc")
+        self.assertEqual(self.encoder_rate(second),"90")
+        self.assertTrue(first_exit(1000))
+        self.assertEqual(len(self.wait_native_history(launcher,1)),1)
+        wait=self.encoder_handle(int(second[0]))
+        stopped=self.stop()
+        self.assertEqual(stopped.returncode,0,(stopped.stdout,stopped.stderr))
+        self.assertEqual(launcher.wait(timeout=5),0)
+        self.assertTrue(wait(1000))
+
+    def test_native_main10_all_modes_exact_rates_and_codec_intent(self):
+        self.install_adb_fixture("usb")
+        self.install_native_fixture("ok")
+        config=self.root / "vrfusion_stream_cfg.json"
+        count=0
+        for mode, flag, refresh, capabilities in (
+                ("hevc10","sdr10","60","HEVC_MAIN10=1;HEVC_DECODE=0"),
+                ("hevc_hdr10","hdr10","120","HEVC_MAIN10=1;HDR_TYPES=2;HEVC_DECODE=0"),
+                ("hevc_hlg","hlg","59.94","HEVC_MAIN10=1;HDR_TYPES=3;HEVC_DECODE=0")):
+            config.write_text('{"codec":"'+mode+'","fps":120,"bitrate_mbps":50}',encoding="ascii")
+            self.display.codec_intent_requested=True
+            self.display.reply=f"STAT:DISPLAY_HZ={refresh};{capabilities}\n".encode("ascii")
+            launcher=self.start()
+            count+=1
+            row=self.wait_native_history(launcher,count)[-1]
+            self.assertEqual(row[row.index("--hdr")+1],flag)
+            self.assertEqual(row[row.index("--fps")+1],refresh)
+            self.assertNotIn("--codec",row)
+            self.assertEqual(self.display.codec_commands[-1],b"CODEC HEVC\n")
+            self.assertFalse(self.display.codec_intent_requested)
+            previous=self.encoder_handle(int(row[0]))
+            if mode=="hevc10":
+                self.display.reply=f"STAT:DISPLAY_HZ=59.94;{capabilities}\n".encode("ascii")
+                count+=1
+                row=self.wait_native_history(launcher,count)[-1]
+                self.assertEqual(row[row.index("--hdr")+1],flag)
+                self.assertEqual(row[row.index("--fps")+1],"59.94")
+                self.assertTrue(previous(1000))
+                previous=self.encoder_handle(int(row[0]))
+            stopped=self.stop()
+            self.assertEqual(stopped.returncode,0,(stopped.stdout,stopped.stderr))
+            self.assertEqual(launcher.wait(timeout=5),0)
+            self.assertTrue(previous(1000))
+            self.assertFalse((self.root / "encoder.history").exists())
+        self.assertEqual((self.root / "native.probe10").read_text().splitlines(),["probe10"]*3)
+        self.assertFalse((self.root / "native.probe").exists())
+
+    def test_native_main10_legacy_helper_preserves_hdr10_raw(self):
+        self.install_adb_fixture("usb")
+        self.install_native_fixture("legacy10")
+        config=self.root / "vrfusion_stream_cfg.json"
+        config.write_text('{"codec":"hevc_hdr10","fps":120,"bitrate_mbps":50}',encoding="ascii")
+        self.display.reply=b"STAT:DISPLAY_HZ=60;HEVC_MAIN10=1;HDR_TYPES=2;HEVC_DECODE=0\n"
+        launcher=self.start()
+        row=self.wait_encoder_history(launcher,1)[0]
+        self.assertEqual(row[row.index("-c:v")+1],"hevc_nvenc")
+        self.assertEqual(row[row.index("-pix_fmt")+1],"p010le")
+        self.assertEqual(row[row.index("-profile:v")+1],"main10")
+        self.assertEqual(row[row.index("-color_trc")+1],"smpte2084")
+        self.assertIn("fps=60",row[row.index("-vf")+1])
+        self.assertIn("zscale",row[row.index("-vf")+1])
+        self.assertFalse((self.root / "native.history").exists())
+        self.assertEqual((self.root / "native.probe10").read_text().splitlines(),["probe10"])
+        wait=self.encoder_handle(int(row[0]))
+        stopped=self.stop()
+        self.assertEqual(stopped.returncode,0,(stopped.stdout,stopped.stderr))
+        self.assertEqual(launcher.wait(timeout=5),0)
+        self.assertTrue(wait(1000))
+
+    def test_native_main10_failure_keeps_hlg_raw(self):
+        self.install_adb_fixture("usb")
+        self.install_native_fixture("fail")
+        (self.root / "vrfusion_stream_cfg.json").write_text('{"codec":"hevc_hlg","fps":120,"bitrate_mbps":50}',encoding="ascii")
+        self.display.reply=b"STAT:DISPLAY_HZ=60;HEVC_MAIN10=1;HDR_TYPES=3\n"
+        launcher=self.start()
+        native=self.wait_native_history(launcher,1)[0]
+        self.assertEqual(native[native.index("--hdr")+1],"hlg")
+        row=self.wait_encoder_history(launcher,1)[0]
+        self.assertEqual(row[row.index("-pix_fmt")+1],"p010le")
+        self.assertEqual(row[row.index("-color_trc")+1],"arib-std-b67")
+        first_exit=self.encoder_handle(int(row[0]))
+        self.display.reply=b"STAT:DISPLAY_HZ=90;HEVC_MAIN10=1;HDR_TYPES=3\n"
+        next_row=self.wait_encoder_history(launcher,2)[1]
+        self.assertEqual(next_row[next_row.index("-color_trc")+1],"arib-std-b67")
+        self.assertTrue(first_exit(1000))
+        self.assertEqual(len(self.wait_native_history(launcher,1)),1)
+        wait=self.encoder_handle(int(next_row[0]))
+        stopped=self.stop()
+        self.assertEqual(stopped.returncode,0,(stopped.stdout,stopped.stderr))
+        self.assertEqual(launcher.wait(timeout=5),0)
+        self.assertTrue(wait(1000))
+
+    def test_native_all_display_rates_restart_only_consumer(self):
+        self.install_adb_fixture("usb")
+        self.install_native_fixture("ok")
+        # A 60-Hz phone should select the native GPU path from initial start,
+        # not allocate/start a temporary raw FFmpeg encoder first.
+        self.display.set_rate("60.000004")
+        launcher = self.start()
+        first = self.wait_native_history(launcher, 1)[0]
+        self.assertEqual(first[first.index("--host")+1], "127.0.0.1")
+        self.assertEqual(first[first.index("--port")+1], "6004")
+        self.assertEqual(first[first.index("--fps")+1], "60")
+        self.assertEqual(first[first.index("--bitrate")+1], "50")
+        self.assertNotIn("--seconds", first)
+        self.assertNotIn("--codec", first)
+        self.assertFalse((self.root / "native.probe").exists())
+        rows = [first]
+        exits = [self.encoder_handle(int(first[0]))]
+        tokens = [Path(first[first.index("--stop-file")+1])]
+        expected = ["60"]
+        for measured, normalized in [("59.94","59.94"),("120.000004","120"),("90","90"),("75.5","75.5"),("60","60"),("120","120")]:
+            self.display.set_rate(measured)
+            expected.append(normalized)
+            rows = self.wait_native_history(launcher, len(expected))
+            self.assertEqual([row[row.index("--fps")+1] for row in rows], expected)
+            self.assertTrue(exits[-1](1000), "old native helper not stopped before replacement")
+            self.assertFalse(tokens[-1].exists())
+            exits.append(self.encoder_handle(int(rows[-1][0])))
+            tokens.append(Path(rows[-1][rows[-1].index("--stop-file")+1]))
+            self.assertFalse((self.root / "encoder.history").exists(), "raw pipeline launched on supported display rate")
+        self.assertEqual(len(set(tokens)), len(tokens))
+        self.assertEqual(len(set(row[0] for row in rows)), len(rows))
+        stopped = self.stop()
+        self.assertEqual(stopped.returncode, 0, (stopped.stdout, stopped.stderr))
+        self.assertEqual(launcher.wait(timeout=5), 0)
+        self.assertTrue(exits[-1](1000))
+        self.assertFalse(tokens[-1].exists())
+        self.assertEqual((self.root / "native.stopped").read_text().splitlines(), [row[0] for row in rows])
+        self.assertEqual(sum("|shell|" in row and "am start" in row for row in (self.root / "adb-args").read_text().splitlines()), 1)
+
+    def test_native_waits_for_confirmed_display_and_uses_actual_rate(self):
+        self.install_adb_fixture("usb")
+        self.install_native_fixture("ok")
+        self.display.reply = b"STAT:OTHER=90\n"
+        launcher = self.start()
+        raw = self.wait_encoder_history(launcher, 1)[0]
+        self.assertEqual(self.encoder_rate(raw), "60")
+        self.assertFalse((self.root / "native.history").exists(), "unknown display falsely selected native")
+        raw_exit = self.encoder_handle(int(raw[0]))
+        self.display.set_rate("59.94")
+        native = self.wait_native_history(launcher, 1)[0]
+        self.assertEqual(native[native.index("--fps")+1], "59.94")
+        self.assertTrue(raw_exit(1000))
+        native_exit = self.encoder_handle(int(native[0]))
+        self.display.reply = b"STAT:DISPLAY_HZ=NaN\n"
+        before=len(self.display.requests)
+        until=time.monotonic()+3
+        while len(self.display.requests)<before+2 and time.monotonic()<until:time.sleep(.05)
+        self.assertGreaterEqual(len(self.display.requests),before+2)
+        self.assertEqual(len(self.wait_native_history(launcher,1)),1)
+        self.assertEqual(len(self.wait_encoder_history(launcher,1)),1)
+        stopped=self.stop()
+        self.assertEqual(stopped.returncode,0,(stopped.stdout,stopped.stderr))
+        self.assertEqual(launcher.wait(timeout=5),0)
+        self.assertTrue(native_exit(1000))
+
+    def test_native_uses_configured_fractional_cap(self):
+        self.install_adb_fixture("usb")
+        self.install_native_fixture("ok")
+        (self.root / "vrfusion_stream_cfg.json").write_text('{"codec":"hevc","fps":75.5,"bitrate_mbps":50}', encoding="ascii")
+        self.display.set_rate("144")
+        launcher = self.start()
+        first = self.wait_native_history(launcher, 1)[0]
+        self.assertEqual(first[first.index("--fps")+1], "75.5")
+        wait = self.encoder_handle(int(first[0]))
+        self.assertFalse((self.root / "encoder.history").exists())
+        stopped=self.stop()
+        self.assertEqual(stopped.returncode,0,(stopped.stdout,stopped.stderr))
+        self.assertEqual(launcher.wait(timeout=5),0)
+        self.assertTrue(wait(1000))
+
+    def test_native_unsupported_falls_back_once_and_stays_raw(self):
+        self.install_adb_fixture("usb")
+        self.install_native_fixture("fail")
+        self.display.set_rate("120")
+        launcher = self.start()
+        native = self.wait_native_history(launcher, 1)[0]
+        first = self.wait_encoder_history(launcher, 1)[0]
+        self.assertEqual(self.encoder_rate(first), "120")
+        self.assertFalse(Path(native[native.index("--stop-file")+1]).exists())
+        first_exit = self.encoder_handle(int(first[0]))
+        self.display.set_rate("60")
+        second = self.wait_encoder_history(launcher, 2)[1]
+        self.assertEqual(self.encoder_rate(second), "60")
+        self.assertTrue(first_exit(1000))
+        second_exit = self.encoder_handle(int(second[0]))
+        self.display.set_rate("120")
+        last = self.wait_encoder_history(launcher, 3)[2]
+        self.assertEqual(self.encoder_rate(last), "120")
+        self.assertTrue(second_exit(1000))
+        self.assertEqual(len(self.wait_native_history(launcher, 1)), 1)
+        last_exit = self.encoder_handle(int(last[0]))
+        stopped = self.stop()
+        self.assertEqual(stopped.returncode, 0, (stopped.stdout, stopped.stderr))
+        self.assertEqual(launcher.wait(timeout=5), 0)
+        self.assertTrue(last_exit(1000))
+        self.assertIn("Falling back to FFmpeg for this session", " ".join(launcher.stdout.read().split()))
+        self.assertEqual(sum("|shell|" in row and "am start" in row for row in (self.root / "adb-args").read_text().splitlines()), 1)
+
+    def test_imu_usb_binds_physical_phone_renews_and_reconnects_with_new_nonce(self):
+        self.install_adb_fixture("usb")
+        self.display.set_rate("60")
+        launcher=self.start()
+        self.wait_encoder_history(launcher,1)
+        first=self.imu.requests[0].split()
+        self.assertEqual(first[:2],["BIND_IMU_SESSION","192.0.2.33"])
+        self.assertRegex(first[2],r"^[0-9a-f]{32}$")
+        self.assertNotEqual(first[1],"127.0.0.1")
+        deadline=time.monotonic()+3
+        while not any(r.startswith("RENEW_IMU_SESSION ") for r in self.imu.requests) and time.monotonic()<deadline: time.sleep(.05)
+        self.assertIn("RENEW_IMU_SESSION "+first[2],self.imu.requests)
+        stopped=self.stop()
+        self.assertEqual(stopped.returncode,0,(stopped.stdout,stopped.stderr))
+        self.assertEqual(launcher.wait(timeout=5),0)
+        self.assertIn("UNBIND_IMU_SESSION "+first[2],self.imu.requests)
+        self.assertIsNone(self.imu.bound)
+        # Reconnect selected ADB phone with new physical Wi-Fi address.
+        (self.root / "adb-wifi").write_text("inet 192.0.2.44/24 scope global wlan0")
+        self.mock_launcher.write_text(WRAPPER.replace("-PhoneAddress $Phone","-PhoneAddress '192.0.2.44' -AdbSerial MockUSB"))
+        second=self.start()
+        self.wait_encoder_history(second,2)
+        binds=[r.split() for r in self.imu.requests if r.startswith("BIND_IMU_SESSION ")]
+        self.assertEqual(binds[-1][:2],["BIND_IMU_SESSION","192.0.2.44"])
+        self.assertNotEqual(binds[-1][2],first[2])
+        stopped=self.stop()
+        self.assertEqual(stopped.returncode,0,(stopped.stdout,stopped.stderr))
+        self.assertEqual(second.wait(timeout=5),0)
+        self.assertIn("UNBIND_IMU_SESSION "+binds[-1][2],self.imu.requests)
+
+    def test_imu_mismatched_usb_phone_rejected_before_forward_or_encoder(self):
+        self.install_adb_fixture("usb")
+        (self.root / "adb-wifi").write_text("inet 192.0.2.44/24 scope global wlan0")
+        launcher=self.start()
+        self.assertEqual(launcher.wait(timeout=12),1)
+        self.assertFalse(self.imu.requests)
+        self.assertFalse((self.root / "encoder.history").exists())
+        self.assertFalse(any("|forward|" in row for row in (self.root / "adb-args").read_text().splitlines()))
+
+    def test_imu_bind_ack_missing_no_encoder_and_owned_nonce_released(self):
+        self.install_adb_fixture("usb")
+        self.imu.bind_mode="silent"
+        launcher=self.start()
+        self.assertEqual(launcher.wait(timeout=20),1)
+        binds=[r.split() for r in self.imu.requests if r.startswith("BIND_IMU_SESSION ")]
+        self.assertGreater(len(binds),0)
+        self.assertEqual(len({r[2] for r in binds}),1)
+        self.assertIn("UNBIND_IMU_SESSION "+binds[0][2],self.imu.requests)
+        self.assertIsNone(self.imu.bound)
+        self.assertFalse((self.root / "encoder.history").exists())
+
+    def test_imu_renew_ack_loss_stops_without_rebind(self):
+        self.install_adb_fixture("usb")
+        self.display.set_rate("60")
+        self.imu.renew_mode="silent"
+        launcher=self.start()
+        row=self.wait_encoder_history(launcher,1)[0]
+        exit_wait=self.encoder_handle(int(row[0]))
+        self.assertEqual(launcher.wait(timeout=12),1)
+        self.assertTrue(exit_wait(1000))
+        binds=[r for r in self.imu.requests if r.startswith("BIND_IMU_SESSION ")]
+        self.assertEqual(len(binds),1)
+        self.assertIsNone(self.imu.bound)
+        self.assertEqual(len((self.root / "encoder.history").read_text().splitlines()),1)
+
+    def test_imu_stale_nonce_cannot_release_replacement_phone(self):
+        self.install_adb_fixture("usb")
+        self.display.set_rate("60")
+        launcher=self.start()
+        row=self.wait_encoder_history(launcher,1)[0]
+        exit_wait=self.encoder_handle(int(row[0]))
+        old=self.imu.bound[1]
+        replacement=("192.0.2.44","b"*32)
+        self.imu.bound=replacement
+        self.assertEqual(launcher.wait(timeout=12),1)
+        self.assertTrue(exit_wait(1000))
+        self.assertEqual(self.imu.bound,replacement)
+        self.assertIn("UNBIND_IMU_SESSION "+old,self.imu.requests)
+        self.assertEqual(len([r for r in self.imu.requests if r.startswith("BIND_IMU_SESSION ")]),1)
+
+    def test_phone_physical_render_cap_before_encoder_and_restore(self):
+        self.install_adb_fixture("usb")
+        self.display.dimensions=b";DISPLAY_WIDTH=1920;DISPLAY_HEIGHT=1080"
+        self.display.set_rate("60")
+        launcher=self.start()
+        self.wait_encoder_history(launcher,1)
+        history=self.root / "render-cap.history"
+        self.assertEqual(history.read_text().splitlines(),["START:960"])
+        self.assertFalse(any("wm size" in row for row in (self.root / "adb-args").read_text().splitlines()))
+        stopped=self.stop()
+        self.assertEqual(stopped.returncode,0,(stopped.stdout,stopped.stderr))
+        self.assertEqual(launcher.wait(timeout=5),0)
+        self.assertEqual(history.read_text().splitlines(),["START:960","STOP:960"])
+
+    def test_legacy_phone_render_cap_selected_adb_narrower_override(self):
+        self.install_adb_fixture("usb")
+        self.display.append_dimensions=False
+        self.display.set_rate("60")
+        (self.root / "adb-display").write_text("Physical size: 1440x2960\nOverride size: 720x1600")
+        launcher=self.start()
+        self.wait_encoder_history(launcher,1)
+        self.assertIn("-s|MockUSB|shell|wm size",(self.root / "adb-args").read_text().splitlines())
+        self.assertEqual((self.root / "render-cap.history").read_text().splitlines(),["START:720"])
+        stopped=self.stop()
+        self.assertEqual(stopped.returncode,0,(stopped.stdout,stopped.stderr))
+        self.assertEqual(launcher.wait(timeout=5),0)
+
+    def test_unknown_phone_render_dimensions_no_uncapped_encoder(self):
+        self.display.append_dimensions=False
+        self.display.set_rate("60")
+        launcher=self.start()
+        self.assertEqual(launcher.wait(timeout=10),1)
+        self.assertFalse((self.root / "encoder.history").exists())
+        self.assertFalse((self.root / "render-cap.history").exists())
+        self.assertIn("displaydimensionsunavailable", "".join(launcher.stdout.read().split()))
+
+    def test_reserved_dolby_mode_fails_closed_before_setup(self):
+        self.install_adb_fixture("usb")
+        config=self.root / "vrfusion_stream_cfg.json"
+        config.write_text('{"codec":"hevc_dovi_p81","fps":120}',encoding="ascii")
+        original=config.read_bytes()
+        launcher=self.start()
+        self.assertEqual(launcher.wait(timeout=10),1)
+        self.assertIn("Dolby Vision P8.1 requires the verified native sender", " ".join(launcher.stdout.read().split()))
+        self.assertFalse((self.root / "adb-args").exists())
+        self.assertFalse((self.root / "encoder.history").exists())
+        self.assertFalse((self.root / "native.history").exists())
+        self.assertEqual(config.read_bytes(),original)
+
+    def install_dovi_fixture(self, native_mode="ok", reply=None):
+        self.install_adb_fixture("usb")
+        self.install_native_fixture(native_mode)
+        (self.root / "tools/native_nvenc/vrfusion_dovi_live.dll").touch()
+        config=self.root / "vrfusion_stream_cfg.json"
+        config.write_text('{"codec":"hevc_dovi_p81","fps":120,"bitrate_mbps":50}',encoding="ascii")
+        self.display.dovi_history_path=self.root / "native.history"
+        self.display.reply=reply or b"STAT:DISPLAY_HZ=120;HDR_TYPES=1;DOVI_P81_DECODE=1;DOVI_P81_MAX_FPS=120\n"
+        return config
+
+    def test_dolby_gated_native_rate_renegotiates_and_activates(self):
+        config=self.install_dovi_fixture()
+        original=config.read_bytes()
+        launcher=self.start()
+        first=self.wait_native_history(launcher,1)[0]
+        self.assertEqual(first[first.index("--hdr")+1],"dovi_p81")
+        self.assertEqual(first[first.index("--fps")+1],"120")
+        self.assertEqual(self.display.codec_commands[-1],b"CODEC DOVI_P81 120 010010451000000000000000000000000000000000000000\n")
+        first_exit=self.encoder_handle(int(first[0]))
+        time.sleep(.8)
+        self.display.reply=b"STAT:DISPLAY_HZ=59.94;HDR_TYPES=1;DOVI_P81_DECODE=1;DOVI_P81_MAX_FPS=120\n"
+        second=self.wait_native_history(launcher,2)[1]
+        self.assertEqual(second[second.index("--fps")+1],"59.94")
+        self.assertEqual(self.display.codec_commands[-1],b"CODEC DOVI_P81 59.94 010010351000000000000000000000000000000000000000\n")
+        self.assertTrue(first_exit(1000))
+        time.sleep(.8)
+        stopped=self.stop()
+        self.assertEqual(stopped.returncode,0,(stopped.stdout,stopped.stderr))
+        self.assertEqual(launcher.wait(timeout=5),0)
+        self.assertIn("Phone Dolby Vision P8.1 hardware decoder active",launcher.stdout.read())
+        self.assertFalse((self.root / "encoder.history").exists())
+        self.assertEqual(config.read_bytes(),original)
+
+    def test_dolby_display_gate_denied(self):
+        config=self.install_dovi_fixture(reply=b"STAT:DISPLAY_HZ=120;HDR_TYPES=2;DOVI_P81_DECODE=1;DOVI_P81_MAX_FPS=120\n")
+        original=config.read_bytes()
+        launcher=self.start()
+        self.assertEqual(launcher.wait(timeout=15),1)
+        self.assertFalse((self.root / "native.history").exists())
+        self.assertFalse((self.root / "encoder.history").exists())
+        self.assertFalse(self.display.codec_commands)
+        self.assertEqual(config.read_bytes(),original)
+
+    def test_dolby_decoder_rate_gate_denied(self):
+        config=self.install_dovi_fixture(reply=b"STAT:DISPLAY_HZ=120;HDR_TYPES=1;DOVI_P81_DECODE=1;DOVI_P81_MAX_FPS=60\n")
+        launcher=self.start()
+        self.assertEqual(launcher.wait(timeout=15),1)
+        self.assertFalse((self.root / "native.history").exists())
+        self.assertFalse((self.root / "encoder.history").exists())
+        self.assertFalse(self.display.codec_commands)
+
+    def test_dolby_wrong_level_ack_denied(self):
+        self.install_dovi_fixture()
+        self.display.dovi_wrong_level=True
+        launcher=self.start()
+        self.assertEqual(launcher.wait(timeout=15),1)
+        self.assertFalse((self.root / "native.history").exists())
+        self.assertFalse((self.root / "encoder.history").exists())
+        self.assertIn("did not acknowledge exact Dolby Vision P8.1", " ".join(launcher.stdout.read().split()))
+
+    def test_dolby_legacy_native_probe_denied(self):
+        self.install_dovi_fixture("legacydovi")
+        launcher=self.start()
+        self.assertEqual(launcher.wait(timeout=10),1)
+        self.assertFalse((self.root / "adb-args").exists())
+        self.assertFalse((self.root / "native.history").exists())
+
+    def test_dolby_native_failure_never_falls_back(self):
+        self.install_dovi_fixture("fail")
+        launcher=self.start()
+        self.assertEqual(launcher.wait(timeout=20),1)
+        self.assertEqual(len((self.root / "native.history").read_text().splitlines()),1)
+        self.assertFalse((self.root / "encoder.history").exists())
+        self.assertIn("No fallback allowed",launcher.stdout.read())
+
+    def test_dolby_receiver_activation_timeout_never_falls_back(self):
+        self.install_dovi_fixture()
+        self.display.dovi_activate=False
+        launcher=self.start()
+        self.wait_native_history(launcher,1)
+        self.assertEqual(launcher.wait(timeout=30),1)
+        self.assertFalse((self.root / "encoder.history").exists())
+        self.assertIn("did not activate within 18 seconds", " ".join(launcher.stdout.read().split()))
+
+    def test_native_hdr10plus_rates_without_python_and_ack_each_connection(self):
+        self.install_adb_fixture("usb")
+        self.install_native_fixture("ok")
+        config=self.root / "vrfusion_stream_cfg.json"
+        config.write_text('{"codec":"hevc_hdr10plus","fps":120,"bitrate_mbps":50}', encoding="ascii")
+        caps=b";HDR_TYPES=4;HEVC_MAIN10=1;HDR10PLUS_DECODE=1\n"
+        self.display.reply=b"STAT:DISPLAY_HZ=120"+caps
+        launcher=self.start()
+        previous=None
+        for index, rate in enumerate(("120","59.94","90","120"),1):
+            self.display.reply=b"STAT:DISPLAY_HZ="+rate.encode()+caps
+            row=self.wait_native_history(launcher,index)[-1]
+            self.assertEqual(row[row.index("--fps")+1],rate)
+            self.assertEqual(row[row.index("--hdr")+1],"hdr10plus")
+            self.assertNotIn("--codec",row)
+            self.assertEqual(self.display.codec_commands,[b"CODEC HEVC_HDR10PLUS\n"]*index)
+            if previous: self.assertTrue(previous(1000))
+            previous=self.encoder_handle(int(row[0]))
+        self.assertEqual((self.root / "native.probeplus").read_text().splitlines(),["probeplus"])
+        self.assertFalse((self.root / "helper.history").exists())
+        self.assertFalse((self.root / "encoder.history").exists())
+        stopped=self.stop()
+        self.assertEqual(stopped.returncode,0,(stopped.stdout,stopped.stderr))
+        self.assertEqual(launcher.wait(timeout=5),0)
+        self.assertTrue(previous(1000))
+
+    def test_native_hdr10plus_failure_caps_raw_without_sdr_or_native_retry(self):
+        import importlib.util
+        if importlib.util.find_spec("numpy") is None:
+            self.skipTest("HDR10+ runtime not installed")
+        self.install_adb_fixture("usb")
+        self.install_native_fixture("fail")
+        config=self.root / "vrfusion_stream_cfg.json"
+        config.write_text('{"codec":"hevc_hdr10plus","fps":120,"bitrate_mbps":50}', encoding="ascii")
+        helper=self.root / "tools" / "hdr10plus" / "stream.py"
+        helper.parent.mkdir(parents=True)
+        helper.write_text("import sys,time\nfrom pathlib import Path\nargs=dict(zip(sys.argv[1::2],sys.argv[2::2]))\nPath('helper.fps').write_text(args['--fps'])\nwhile not Path(args['--stop-file']).exists(): time.sleep(.025)\n",encoding="ascii")
+        self.display.reply=b"STAT:DISPLAY_HZ=120;HDR_TYPES=4;HEVC_MAIN10=1;HDR10PLUS_DECODE=1\n"
+        launcher=self.start()
+        self.wait_native_history(launcher,1)
+        deadline=time.monotonic()+15
+        while not (self.root / "helper.fps").exists() and time.monotonic()<deadline:
+            if launcher.poll() is not None: self.fail(launcher.communicate()[0])
+            time.sleep(.05)
+        self.assertEqual((self.root / "helper.fps").read_text(),"60")
+        self.assertEqual(self.display.codec_commands,[b"CODEC HEVC_HDR10PLUS\n"]*2)
+        self.assertEqual(len((self.root / "native.history").read_text().splitlines()),1)
+        self.assertFalse((self.root / "encoder.history").exists())
+        stopped=self.stop()
+        self.assertEqual(stopped.returncode,0,(stopped.stdout,stopped.stderr))
+        self.assertEqual(launcher.wait(timeout=5),0)
+        self.assertIn("raw HDR10+ helper (up to 60 FPS)",launcher.stdout.read())
+
+    def test_hdr10plus_owned_helper_rate_and_stop_file(self):
+        import importlib.util
+        if importlib.util.find_spec("numpy") is None:
+            self.skipTest("HDR10+ runtime not installed")
+        self.install_adb_fixture("usb")
+        self.install_native_fixture("badplus")
+        (self.root / "vrfusion_stream_cfg.json").write_text('{"codec":"hevc_hdr10plus","fps":120,"bitrate_mbps":50}', encoding="ascii")
+        helper = self.root / "tools" / "hdr10plus" / "stream.py"
+        helper.parent.mkdir(parents=True)
+        helper.write_text(r'''
+import json, os, sys, time
+from pathlib import Path
+args = dict(zip(sys.argv[1::2], sys.argv[2::2]))
+with open('helper.history','a',encoding='utf-8') as f:
+    f.write(json.dumps({'pid':os.getpid(), **args})+'\n')
+while not Path(args['--stop-file']).exists(): time.sleep(.025)
+with open('helper.stopped','a',encoding='utf-8') as f:
+    f.write(str(os.getpid())+'\n')
+''', encoding="ascii")
+        self.display.reply = b"STAT:DISPLAY_HZ=120;HDR_TYPES=2,3,4;HEVC_MAIN10=1;HDR10PLUS_DECODE=1\n"
+        launcher = self.start()
+        import json
+        def history(n):
+            until = time.monotonic() + 12
+            path = self.root / 'helper.history'
+            while time.monotonic() < until:
+                if launcher.poll() is not None:
+                    self.fail(launcher.communicate()[0])
+                rows = path.read_text().splitlines() if path.exists() else []
+                if len(rows) >= n:
+                    return [json.loads(row) for row in rows]
+                time.sleep(.05)
+            self.fail("HDR10+ helper did not start")
+        first = history(1)[0]
+        self.assertEqual(first['--fps'], '60')
+        self.assertEqual(first['--source-fps'], '120')
+        self.assertEqual(self.display.codec_commands, [b"CODEC HEVC_HDR10PLUS\n"])
+        self.assertTrue(self.display.codec_intent_requested)
+        self.assertEqual(first['--host'], '127.0.0.1')
+        self.assertEqual(first['--port'], '6004')
+        self.assertEqual(first['--input'], r'\\.\pipe\vrfusion_stream_sbs2160')
+        self.assertEqual(first['--ffmpeg'], str(self.encoder))
+        first_exit = self.encoder_handle(first['pid'])
+        self.display.reply = b"STAT:DISPLAY_HZ=59.94;HDR_TYPES=4;HEVC_MAIN10=1;HDR10PLUS_DECODE=1\n"
+        second = history(2)[1]
+        self.assertEqual(second['--fps'], '59.94')
+        self.assertEqual(self.display.codec_commands, [b"CODEC HEVC_HDR10PLUS\n", b"CODEC HEVC_HDR10PLUS\n"])
+        self.assertTrue(self.display.codec_intent_requested)
+        self.assertNotEqual(first['--stop-file'], second['--stop-file'])
+        self.assertTrue(first_exit(1000))
+        self.assertFalse(Path(first['--stop-file']).exists())
+        second_exit = self.encoder_handle(second['pid'])
+        stopped = self.stop()
+        self.assertEqual(stopped.returncode, 0, (stopped.stdout, stopped.stderr))
+        self.assertEqual(launcher.wait(timeout=5), 0)
+        self.assertTrue(second_exit(1000))
+        self.assertFalse(Path(second['--stop-file']).exists())
+        self.assertEqual((self.root / 'helper.stopped').read_text().splitlines(), [str(first['pid']), str(second['pid'])])
+        self.assertFalse((self.root / 'encoder.history').exists())
+        self.assertEqual(sum('|shell|' in row and 'am start' in row for row in (self.root / 'adb-args').read_text().splitlines()), 1)
+
+    def test_hdr10plus_codec_intent_old_apk_refuses_before_encoder(self):
+        import importlib.util
+        if importlib.util.find_spec("numpy") is None:
+            self.skipTest("HDR10+ runtime not installed")
+        self.install_adb_fixture("usb")
+        config=self.root / "vrfusion_stream_cfg.json"
+        config.write_text('{"codec":"hevc_hdr10plus","fps":120,"bitrate_mbps":50}', encoding="ascii")
+        original=config.read_bytes()
+        helper=self.root / "tools" / "hdr10plus" / "stream.py"
+        helper.parent.mkdir(parents=True)
+        helper.write_text("from pathlib import Path; Path('unexpected.helper').touch()", encoding="ascii")
+        self.display.codec_intent_supported=False
+        self.display.reply=b"STAT:DISPLAY_HZ=120;HDR_TYPES=2,3,4;HEVC_MAIN10=1;HDR10PLUS_DECODE=1\n"
+        launcher=self.start()
+        self.assertEqual(launcher.wait(timeout=20),1)
+        self.assertIn(b"CODEC HEVC_HDR10PLUS\n",self.display.codec_commands)
+        self.assertFalse((self.root / "unexpected.helper").exists())
+        self.assertFalse((self.root / "encoder.history").exists())
+        self.assertEqual(config.read_bytes(),original)
+        self.assertIn("did not acknowledge HDR10+ AU intent", " ".join(launcher.stdout.read().split()))
+
+    def test_ordinary_codec_intent_legacy_ack_preserves_stream(self):
+        self.install_adb_fixture("usb")
+        self.display.codec_intent_supported=False
+        self.display.set_rate("60")
+        launcher=self.start()
+        row=self.wait_encoder_history(launcher,1)[0]
+        self.assertEqual(row[row.index("-c:v")+1],"h264_nvenc")
+        self.assertEqual(self.display.codec_commands,[b"CODEC H264\n"])
+        wait=self.encoder_handle(int(row[0]))
+        stopped=self.stop()
+        self.assertEqual(stopped.returncode,0,(stopped.stdout,stopped.stderr))
+        self.assertEqual(launcher.wait(timeout=5),0)
+        self.assertTrue(wait(1000))
+
+    def test_ordinary_codec_intent_modern_reset_refusal_blocks_stream(self):
+        self.install_adb_fixture("usb")
+        self.display.codec_intent_requested=True
+        self.display.codec_intent_accept=False
+        self.display.set_rate("60")
+        launcher=self.start()
+        self.assertEqual(launcher.wait(timeout=15),1)
+        self.assertIn(b"CODEC H264\n",self.display.codec_commands)
+        self.assertFalse((self.root / "encoder.history").exists())
+        self.assertIn("did not acknowledge ordinary codec intent reset", " ".join(launcher.stdout.read().split()))
+
+    def test_late_initial_h264_status_avoids_raw_startup_burst(self):
+        self.install_adb_fixture("usb")
+        self.install_native_fixture("ok")
+        (self.root / "vrfusion_stream_cfg.json").write_text('{"codec":"h264","fps":120,"bitrate_mbps":50}', encoding="ascii")
+        # The app can answer before the real display service is ready.
+        self.display.reply = b"STAT:H264_DECODE=1\n"
+        launcher = self.start()
+        until = time.monotonic() + 10
+        while len(self.display.requests) < 1 and time.monotonic() < until:
+            time.sleep(.025)
+        self.assertGreaterEqual(len(self.display.requests),1)
+        time.sleep(.6)  # intentionally later than the previous 550ms deadline
+        self.display.reply = b"STAT:DISPLAY_HZ=59.94;H264_DECODE=1\n"
+        native = self.wait_native_history(launcher,1)[0]
+        self.assertEqual(native[native.index("--codec")+1],"h264")
+        self.assertEqual(native[native.index("--fps")+1],"59.94")
+        self.assertFalse((self.root / "encoder.history").exists(),"raw encoder launched before late actual display status")
+        wait=self.encoder_handle(int(native[0]))
+        stopped=self.stop()
+        self.assertEqual(stopped.returncode,0,(stopped.stdout,stopped.stderr))
+        self.assertEqual(launcher.wait(timeout=5),0)
+        self.assertTrue(wait(1000))
+
+    def test_stop_interrupts_initial_refresh_wait_without_encoder(self):
+        self.install_adb_fixture("usb")
+        self.display.reply = None
+        launcher = self.start()
+        until=time.monotonic()+10
+        while not self.display.requests and time.monotonic()<until:time.sleep(.02)
+        self.assertTrue(self.display.requests)
+        before=time.monotonic()
+        stopped=self.stop()
+        self.assertEqual(stopped.returncode,0,(stopped.stdout,stopped.stderr))
+        self.assertLess(time.monotonic()-before,4)
+        self.assertEqual(launcher.wait(timeout=5),0)
+        self.assertFalse((self.root / "encoder.history").exists())
 
     def test_stop_with_silent_status_socket(self):
         self.install_adb_fixture("usb")
@@ -790,6 +1712,10 @@ public class MockAdb {
         self.assertEqual([row.split("|")[:3] for row in rows if "|shell|" in row],
                          [["-s", "192.0.2.33:39501", "shell"]])
         self.assertFalse(any("|forward|" in row for row in rows))
+        binds=[r.split() for r in self.imu.requests if r.startswith("BIND_IMU_SESSION ")]
+        self.assertEqual(len(binds),1)
+        self.assertEqual(binds[0][1],"192.0.2.33")
+        self.assertIn("UNBIND_IMU_SESSION "+binds[0][2],self.imu.requests)
 
     def test_stop_reports_hung_adb_cleanup_and_still_removes_other_owned_port(self):
         from concurrent.futures import ThreadPoolExecutor
@@ -808,7 +1734,7 @@ public class MockAdb {
         self.assertTrue(wait_adb(0))
         self.assertEqual(launcher.wait(timeout=5), 1)
         rows = (self.root / "adb-args").read_text().splitlines()
-        shell = next(row for row in rows if row.startswith("-s|MockUSB|shell|"))
+        shell = next(row for row in rows if row.startswith("-s|MockUSB|shell|") and "am start" in row)
         self.assertEqual(shell.count("|"), 3)  # One remote command, no Windows shell re-interpretation.
         self.assertTrue(shell.endswith("--es extra_ip 192.0.2.99"))
         removal = [row for row in rows if "|--remove|" in row]

@@ -1,5 +1,6 @@
 package com.vrfusion.tracker;
 
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -42,6 +43,14 @@ public final class DecodedOutputDrainTest {
     }
 
     public static void main(String[] args) {
+        DecodedOutputDrain.FormatSignature format = new DecodedOutputDrain.FormatSignature(3);
+        int[] values = {2160,1080,6};
+        ByteBuffer hdr = ByteBuffer.wrap(new byte[]{1,2,3}); hdr.position(1);
+        check(format.changed(values,hdr) && hdr.position()==1);
+        for (int i=0;i<120;i++) check(!format.changed(values,hdr)); // dynamic-only events
+        hdr.put(2,(byte)4); check(format.changed(values,hdr)); // static HDMI metadata changed
+        values[0]=1920; check(format.changed(values,hdr) && !format.changed(values,hdr));
+        check(format.changed(values,null) && !format.changed(values,null));
         DecodedOutputDrain drain = new DecodedOutputDrain();
         Fake single = new Fake(1);
         check(drain.drain(single));
