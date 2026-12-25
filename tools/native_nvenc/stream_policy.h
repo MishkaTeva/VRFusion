@@ -25,7 +25,11 @@ inline bool ValidAu(const uint8_t* p,size_t n,bool requireIdr) {
         if((p[h]&0x80)||(((p[h]&1)<<5)|(p[h+1]>>3))||!(p[h+1]&7))return false;
         const unsigned type=(p[h]>>1)&63;
         if(type==32)vps=true;else if(type==33)sps=true;else if(type==34)pps=true;
-        if(type<=31){const bool isFirst=(p[h+2]&0x80)!=0;if(!anyVcl&&(!isFirst||(requireIdr&&!(vps&&sps&&pps))))return false;if(isFirst&&first)return false;if(isFirst)first=true;anyVcl=true;
+        if(type<=31){const bool isFirst=(p[h+2]&0x80)!=0;
+            if(!anyVcl&&(!isFirst||(requireIdr&&!(vps&&sps&&pps))))return false;
+            if(isFirst&&first)return false;
+            if(isFirst)first=true;
+            anyVcl=true;
             if(type==19||type==20)idr=true;else if(requireIdr)return false;
         }
         i=h+2;
@@ -52,7 +56,9 @@ inline bool ValidH264Au(const uint8_t* p,size_t n,bool requireIdr) {
         if(type==7)sps=true;else if(type==8)pps=true;
         if(type==1||type==5){const bool isFirst=(p[h+1]&0x80)!=0;
             if(!anyVcl&&(!isFirst||(requireIdr&&!(sps&&pps))))return false;
-            if(isFirst&&first)return false;if(isFirst)first=true;anyVcl=true;
+            if(isFirst&&first)return false;
+            if(isFirst)first=true;
+            anyVcl=true;
             if(type==5)idr=true;else if(requireIdr)return false;
         }
         i=h+1;
