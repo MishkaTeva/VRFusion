@@ -51,6 +51,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
 
 
     private SurfaceView surfaceView;
+    private StereoGeometry.Size videoSize = new StereoGeometry.Size(
+            StereoGeometry.STREAM_WIDTH, StereoGeometry.STREAM_HEIGHT);
     // Activity and Surface desires are set only on the main looper. Every new worker is
     // also a generation token; the process gate survives overlapping Activity instances.
     private static final VideoSession.Gate VIDEO = new VideoSession.Gate();
@@ -152,8 +154,9 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         }
         enableImmersiveMode();
 
-        // 3. Force 120Hz display mode on Samsung S21 FE
-        force120HzDisplayMode();
+        // 3. Request the fastest known mode at the display's current physical resolution.
+        // Android power/thermal policies remain authoritative, and GET_STAT reports the actual mode.
+        requestPreferredDisplayMode();
 
         makeCurrentActivity();
         uiHandler = new Handler(Looper.getMainLooper());
@@ -178,30 +181,40 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         );
     }
 
-    private void force120HzDisplayMode() {
+    private Display.Mode preferredDisplayMode() {
         try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                Display display = getWindowManager().getDefaultDisplay();
-                if (display != null) {
-                    Display.Mode[] modes = display.getSupportedModes();
-                    Display.Mode bestMode = null;
-                    for (Display.Mode m : modes) {
-                        if (m.getRefreshRate() >= 119.0f) {
-                            if (bestMode == null || (m.getPhysicalWidth() * m.getPhysicalHeight() > bestMode.getPhysicalWidth() * bestMode.getPhysicalHeight())) {
-                                bestMode = m;
-                            }
-                        }
-                    }
-                    if (bestMode != null) {
-                        WindowManager.LayoutParams lp = getWindow().getAttributes();
-                        lp.preferredDisplayModeId = bestMode.getModeId();
-                        getWindow().setAttributes(lp);
-                        Log.i(TAG, "Forced 120Hz mode: " + bestMode.getPhysicalWidth() + "x" + bestMode.getPhysicalHeight() + " @ " + bestMode.getRefreshRate() + "Hz");
-                    }
+            Display display = getWindowManager().getDefaultDisplay();
+            if (display == null || !display.isValid()) return null;
+            Display.Mode current = display.getMode();
+            if (current == null) return null;
+            Display.Mode best = current;
+            for (Display.Mode mode : display.getSupportedModes()) {
+                // A refresh preference must never change physical resolution.
+                if (mode.getPhysicalWidth() == current.getPhysicalWidth()
+                        && mode.getPhysicalHeight() == current.getPhysicalHeight()
+                        && DisplayRefreshTelemetry.validHz(mode.getRefreshRate())
+                           > DisplayRefreshTelemetry.validHz(best.getRefreshRate())) {
+                    best = mode;
                 }
             }
-        } catch (Exception e) {
-            Log.e(TAG, "Error forcing 120Hz", e);
+            return DisplayRefreshTelemetry.validHz(best.getRefreshRate()) > 0f ? best : null;
+        } catch (RuntimeException e) {
+            return null;
+        }
+    }
+
+    private void requestPreferredDisplayMode() {
+        try {
+            Display.Mode mode = preferredDisplayMode();
+            if (mode != null) {
+                WindowManager.LayoutParams lp = getWindow().getAttributes();
+                lp.preferredDisplayModeId = mode.getModeId();
+                getWindow().setAttributes(lp);
+                Log.i(TAG, "Preferred display mode: " + mode.getPhysicalWidth() + "x"
+                        + mode.getPhysicalHeight() + " @ " + mode.getRefreshRate() + "Hz");
+            }
+        } catch (RuntimeException e) {
+            Log.w(TAG, "Cannot request preferred display mode", e);
         }
     }
 
@@ -215,14 +228,19 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         root.setBackgroundColor(Color.BLACK);
         this.rootLayout = root;
 
-        // 1. Hardware Video Surface (spans the entire landscape screen)
+        // 1. Hardware video surface, aspect-fitted inside the physical phone panel.
         surfaceView = new SurfaceView(this);
         surfaceView.setZOrderMediaOverlay(true);
         surfaceView.getHolder().addCallback(this);
         surfaceView.getHolder().setFormat(android.graphics.PixelFormat.OPAQUE);
         FrameLayout.LayoutParams surfParams = new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
+        surfParams.gravity = Gravity.CENTER;
         root.addView(surfaceView, surfParams);
+        root.addOnLayoutChangeListener((view, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom) -> {
+            if (right - left != oldRight - oldLeft || bottom - top != oldBottom - oldTop)
+                applyDisplaySettings();
+        });
 
         // 2. Dual-Eye Container (Side-by-Side: 50% Left Eye, 50% Right Eye)
         stereoContainer = new LinearLayout(this);
@@ -669,7 +687,13 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         renderSurface = next;
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && renderSurface != null) {
             try {
-                renderSurface.setFrameRate(120.0f, android.view.Surface.FRAME_RATE_COMPATIBILITY_DEFAULT);
+                Display.Mode mode = preferredDisplayMode();
+                // This hint is advisory. Do NOT lower it to the temporarily capped rate:
+                // that could prevent the mode from returning to a higher Hz after saver exits.
+                if (mode != null) {
+                    renderSurface.setFrameRate(mode.getRefreshRate(),
+                            android.view.Surface.FRAME_RATE_COMPATIBILITY_DEFAULT);
+                }
             } catch (Throwable ignored) {}
         }
         startVideoReceiver();
@@ -689,6 +713,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     private void startVideoReceiver() {
         if (activeMainActivity != this || !videoResumed || !VIDEO_REQUESTS.wanted() || renderSurface == null ||
                 !renderSurface.isValid() || (videoWorker != null && !videoWorker.stopped())) return;
+        // Retain the last negotiated geometry across Surface loss/resume. A later
+        // output-format event updates it if the incoming peer changes resolution.
         videoWorker = new VideoWorker(this, renderSurface, VIDEO_PORT, preferredVideoMime);
         VIDEO.start(videoWorker);
     }
@@ -732,6 +758,15 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         VideoWorker session = videoWorker;
         return currentVideo(session) && session.connectedPeer != 0 &&
                 session.lastPacketTime != 0 && now - session.lastPacketTime < 1500;
+    }
+
+    void videoFormatChanged(VideoWorker session, StereoGeometry.Size size) {
+        runOnUiThread(() -> {
+            if (!currentVideo(session)) return;
+            if (videoSize.width == size.width && videoSize.height == size.height) return;
+            videoSize = size;
+            applyDisplaySettings();
+        });
     }
 
     void videoCodecChanged(VideoWorker session, String mime) {
@@ -850,7 +885,19 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     }
 
     private void applyDisplaySettings() {
+        int screenW = rootLayout != null ? rootLayout.getWidth() : 0;
+        int screenH = rootLayout != null ? rootLayout.getHeight() : 0;
+        StereoGeometry.Size fitted = StereoGeometry.fit(screenW, screenH, videoSize.width, videoSize.height);
         if (surfaceView != null) {
+            if (fitted.width > 0 && fitted.height > 0) {
+                FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) surfaceView.getLayoutParams();
+                if (lp.width != fitted.width || lp.height != fitted.height) {
+                    lp.width = fitted.width;
+                    lp.height = fitted.height;
+                    surfaceView.setLayoutParams(lp);
+                }
+            }
+            // User zoom is uniform, relative to the aspect-fitted frame.
             surfaceView.setScaleX(eyeScale);
             surfaceView.setScaleY(eyeScale);
             surfaceView.setTranslationY(eyeOffsetY);
@@ -879,14 +926,17 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             }
         }
 
-        int screenW = (rootLayout != null && rootLayout.getWidth() > 0) ? rootLayout.getWidth() : 2340;
-        int screenH = (rootLayout != null && rootLayout.getHeight() > 0) ? rootLayout.getHeight() : 1080;
+        if (fitted.width <= 0 || fitted.height <= 0) return; // root layout callback will finish setup
+        // The driver applies IPD shift in source pixels; transform it with the same
+        // fit and zoom as the image so reticles stay over the shifted stereo content.
+        float panelEyeShift = StereoGeometry.sourceOffsetToPanel(eyeSepX, videoSize.width, fitted.width, eyeScale);
+        float leftEyeVideoCenterX = StereoGeometry.eyeCenterX(screenW, fitted.width, eyeScale, true) - panelEyeShift;
+        float rightEyeVideoCenterX = StereoGeometry.eyeCenterX(screenW, fitted.width, eyeScale, false) + panelEyeShift;
 
-        float leftEyeVideoCenterX = screenW * 0.5f - (screenW * 0.25f) * eyeScale - eyeSepX;
-        float rightEyeVideoCenterX = screenW * 0.5f + (screenW * 0.25f) * eyeScale + eyeSepX;
-
-        int leftW = (leftEyeOverlay != null && leftEyeOverlay.getWidth() > 0) ? leftEyeOverlay.getWidth() : (screenW / 2);
-        int rightW = (rightEyeOverlay != null && rightEyeOverlay.getWidth() > 0) ? rightEyeOverlay.getWidth() : (screenW / 2);
+        // Compute from the requested divider immediately, rather than stale measured children.
+        int available = screenW - Math.max(0, Math.min(screenW, dividerWidth));
+        int leftW = available / 2;
+        int rightW = available - leftW;
 
         float leftOverlayCenterX = leftW * 0.5f;
         float rightOverlayCenterX = (screenW - rightW) + rightW * 0.5f;

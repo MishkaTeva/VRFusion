@@ -6,7 +6,7 @@ param(
     [string]$PcAddress = $env:VRFUSION_PC_IP,
     [string]$AdbSerial = $env:VRFUSION_ADB_SERIAL,
     [ValidateSet('h264', 'hevc')][string]$Codec,
-    [ValidateSet('60', '90', '120')][int]$OutputFps,
+    [ValidateScript({ $_ -ge 1 -and $_ -le 240 })][double]$OutputFps,
     [ValidateScript({ $_ -eq 0 -or ($_ -ge 5 -and $_ -le 150) })][int]$BitrateMbps,
     [ValidateRange(1, 240)][int]$SourceFps,
     [switch]$ExperimentalFrameMarker
@@ -286,10 +286,132 @@ function Stop-OwnedProcess($Process) {
     } finally { $Process.Dispose() }
 }
 
+
+# Poll the selected phone's existing control endpoint using bounded asynchronous
+# socket operations. Never wait here: FFmpeg must drain continuously and Stop
+# must work even when a phone is silent or unreachable.
+function Get-ReportedDisplayHz([string]$Line) {
+    if (!$Line.StartsWith('STAT:', [StringComparison]::Ordinal)) { return }
+    $fields = @(($Line.Substring(5) -split ';') | Where-Object { $_.StartsWith('DISPLAY_HZ=', [StringComparison]::Ordinal) })
+    if ($fields.Count -ne 1 -or $fields[0] -cnotmatch '^DISPLAY_HZ=([0-9]{1,4}(?:\.[0-9]{1,15})?)$') { return }
+    $value = 0.0
+    if ([double]::TryParse($matches[1], [Globalization.NumberStyles]::AllowDecimalPoint,
+            [Globalization.CultureInfo]::InvariantCulture, [ref]$value) -and $value -ge 1 -and $value -le 1000) {
+        # Suppress insignificant device float jitter, not fractional modes
+        # such as 59.94 Hz. Do not select from a hard-coded list of rates.
+        $rounded = [Math]::Round($value, 3)
+        if ($rounded -ge 1) { return $rounded }
+    }
+}
+
+function Format-FrameRate([double]$Rate) {
+    return $Rate.ToString('0.###', [Globalization.CultureInfo]::InvariantCulture)
+}
+
+function New-RefreshProbe([string]$Address, [int]$Port) {
+    return @{
+        Address = $Address; Port = $Port; Clock = [Diagnostics.Stopwatch]::StartNew()
+        Client = $null; Task = $null; Phase = ''; Deadline = 0L; Next = 0L
+        Buffer = [byte[]]::new(2048); Used = 0
+        Request = [Text.Encoding]::ASCII.GetBytes(('GET_STAT' + [char]10))
+    }
+}
+
+function Close-RefreshProbe($Probe) {
+    if ($null -eq $Probe) { return }
+    if ($Probe.Client) { $Probe.Client.Dispose() }
+    if ($Probe.Task -and $Probe.Task.IsFaulted) { $null = $Probe.Task.Exception }
+    $Probe.Client = $null
+    $Probe.Task = $null
+    $Probe.Phase = ''
+    $Probe.Used = 0
+    $Probe.Next = $Probe.Clock.ElapsedMilliseconds + 250
+}
+
+function Poll-DisplayRefresh($Probe) {
+    try {
+        $now = $Probe.Clock.ElapsedMilliseconds
+        if (!$Probe.Client) {
+            if ($now -lt $Probe.Next) { return }
+            $Probe.Client = [Net.Sockets.TcpClient]::new([Net.Sockets.AddressFamily]::InterNetwork)
+            $Probe.Task = $Probe.Client.ConnectAsync([Net.IPAddress]::Parse($Probe.Address), $Probe.Port)
+            $Probe.Phase = 'connect'
+            $Probe.Deadline = $now + 500
+        }
+        if ($now -ge $Probe.Deadline) {
+            Close-RefreshProbe $Probe
+            return @{ Hz = $null }
+        }
+        while ($Probe.Task.IsCompleted) {
+            switch ($Probe.Phase) {
+                'connect' {
+                    $null = $Probe.Task.GetAwaiter().GetResult()
+                    $Probe.Task = $Probe.Client.GetStream().WriteAsync($Probe.Request, 0, $Probe.Request.Length)
+                    $Probe.Phase = 'write'
+                }
+                'write' {
+                    $null = $Probe.Task.GetAwaiter().GetResult()
+                    $Probe.Task = $Probe.Client.GetStream().ReadAsync($Probe.Buffer, 0, $Probe.Buffer.Length)
+                    $Probe.Phase = 'read'
+                }
+                'read' {
+                    $count = $Probe.Task.GetAwaiter().GetResult()
+                    if ($count -gt 0) {
+                        $Probe.Used += $count
+                        $text = [Text.Encoding]::ASCII.GetString($Probe.Buffer, 0, $Probe.Used)
+                        $newline = $text.IndexOf([char]10)
+                        if ($newline -ge 0) {
+                            $hz = Get-ReportedDisplayHz ($text.Substring(0, $newline).TrimEnd([char]13))
+                            Close-RefreshProbe $Probe
+                            return @{ Hz = $hz }
+                        }
+                    }
+                    if ($count -le 0 -or $Probe.Used -ge $Probe.Buffer.Length) {
+                        Close-RefreshProbe $Probe
+                        return @{ Hz = $null }
+                    }
+                    $Probe.Task = $Probe.Client.GetStream().ReadAsync(
+                        $Probe.Buffer, $Probe.Used, $Probe.Buffer.Length - $Probe.Used)
+                }
+                default { throw 'Unknown display probe phase.' }
+            }
+            if ($Probe.Clock.ElapsedMilliseconds -ge $Probe.Deadline) {
+                Close-RefreshProbe $Probe
+                return @{ Hz = $null }
+            }
+        }
+    } catch {
+        Close-RefreshProbe $Probe
+        return @{ Hz = $null }
+    }
+}
+
+# Last known good setting survives a transient disconnect, invalid reply or
+# an older phone with no DISPLAY_HZ. Require two matching valid readings
+# before moving to a different rate, to avoid rapid encoder churn.
+function Update-RefreshRate($State, $Reply, [double]$Ceiling) {
+    if ($null -eq $Reply) { return $false }
+    if ($null -eq $Reply.Hz) {
+        $State.Pending = $null; $State.Count = 0
+        return $false
+    }
+    $next = [Math]::Min($Ceiling, [double]$Reply.Hz)
+    if ($next -eq $State.Rate) {
+        $State.Pending = $null; $State.Count = 0
+        return $false
+    }
+    if ($next -ne $State.Pending) { $State.Pending = $next; $State.Count = 1 }
+    else { $State.Count++ }
+    if ($State.Count -lt 2) { return $false }
+    $State.Rate = $next; $State.Pending = $null; $State.Count = 0
+    return $true
+}
+
 $owned = $false
 $request = $null
 $ffmpegProcess = $null
 $markerSocket = $null
+$refreshProbe = $null
 $overlayProcess = $null
 $forwards = @()
 $serial = $null
@@ -394,6 +516,8 @@ try {
 
     $isUsb = $serial -and $serial -notmatch '[:.]' -and $serial -notmatch '^emulator-'
     $target = "tcp://$($PhoneAddress):6004"
+    $statusAddress = $PhoneAddress
+    $statusPort = 9552
     if ($serial) {
         if ($isUsb) {
             # ADB TCP cannot forward the phone-to-PC UDP IMU channel.
@@ -407,9 +531,10 @@ try {
                 $forwards += $port
             }
             $target = 'tcp://127.0.0.1:6004'
+            $statusAddress = '127.0.0.1'
         }
         if (Test-Cancelled) { exit 0 }
-        $reply = Invoke-SessionAdb $adb @('-s', $serial, 'shell', "input keyevent KEYCODE_WAKEUP; wm dismiss-keyguard; am start -n com.vrfusion.tracker/.MainActivity && am start-foreground-service -a com.vrfusion.tracker.START -n com.vrfusion.tracker/.VRFusionService --es extra_ip $PcAddress") -ExitCodeOnly
+        $reply = Invoke-SessionAdb $adb @('-s', $serial, 'shell', "input keyevent KEYCODE_WAKEUP; wm dismiss-keyguard; am start --user 0 -n com.vrfusion.tracker/.MainActivity && am start-foreground-service --user 0 -a com.vrfusion.tracker.START -n com.vrfusion.tracker/.VRFusionService --es extra_ip $PcAddress") -ExitCodeOnly
         if ($reply.Cancelled) { exit 0 }
         if ($reply.Code -ne 0) { throw 'ADB could not launch VRFusion on the phone.' }
     } else {
@@ -453,25 +578,39 @@ try {
 
     $streamCodec = 'h264'
     $streamBitrate = 20
-    $streamFps = 120
+    $maxStreamFps = 120.0
     $cfgPath = Join-Path $root 'vrfusion_stream_cfg.json'
     if (Test-Path -LiteralPath $cfgPath) {
         try {
             $cfg = Get-Content -LiteralPath $cfgPath -Raw | ConvertFrom-Json
             if ($cfg.codec -eq 'hevc') { $streamCodec = 'hevc' }
             if ($null -ne $cfg.bitrate_mbps -and ($cfg.bitrate_mbps -eq 0 -or ($cfg.bitrate_mbps -ge 5 -and $cfg.bitrate_mbps -le 150))) { $streamBitrate = [int]$cfg.bitrate_mbps }
-            if ($cfg.fps -in @(60, 90, 120)) { $streamFps = [int]$cfg.fps }
+            if (($cfg.fps -is [int] -or $cfg.fps -is [long] -or $cfg.fps -is [double] -or $cfg.fps -is [decimal]) -and
+                    $cfg.fps -ge 1 -and $cfg.fps -le 240) { $maxStreamFps = [double]$cfg.fps }
         } catch { Write-Warning 'Cannot read stream configuration; using defaults for invalid values.' }
     }
-    # Raw video has no timestamps. Unless explicitly set, use the same nominal
-    # input rate as the saved (legacy) configuration, not the output override.
-    $inputFps = $streamFps
+    # The current SteamVR driver produces the raw pipe on its nominal
+    # 120-Hz clock. Raw video has no timestamps: declaring a lower input
+    # rate would slow motion, not drop frames. SourceFps is a bench override.
+    $inputFps = 120
     if ($PSBoundParameters.ContainsKey('Codec')) { $streamCodec = $Codec.ToLowerInvariant() }
-    if ($PSBoundParameters.ContainsKey('OutputFps')) { $streamFps = $OutputFps }
+    if ($PSBoundParameters.ContainsKey('OutputFps')) { $maxStreamFps = $OutputFps }
     if ($PSBoundParameters.ContainsKey('BitrateMbps')) { $streamBitrate = $BitrateMbps }
     if ($PSBoundParameters.ContainsKey('SourceFps')) { $inputFps = $SourceFps }
-    $fpsArgs = if ($inputFps -eq $streamFps) { @('-r', "$streamFps") } else { @('-vf', "fps=$streamFps") }
-    $fpsDescription = if ($inputFps -eq $streamFps) { "$streamFps FPS configured" } else { "$inputFps FPS source -> $streamFps FPS output" }
+    $fpsCeiling = [Math]::Min([double]$inputFps, [Math]::Round($maxStreamFps, 3))
+    $refreshState = @{ Rate = $fpsCeiling; Pending = $null; Count = 0 }
+    $refreshProbe = New-RefreshProbe $statusAddress $statusPort
+    # Prefer the actual display mode on first launch, rather than spending a
+    # burst at the configured ceiling and immediately reconnecting the phone.
+    $initialClock = [Diagnostics.Stopwatch]::StartNew()
+    while (!(Test-Cancelled) -and $initialClock.ElapsedMilliseconds -lt 550) {
+        $initial = Poll-DisplayRefresh $refreshProbe
+        if ($null -ne $initial) {
+            if ($null -ne $initial.Hz) { $refreshState.Rate = [Math]::Min($fpsCeiling, [double]$initial.Hz) }
+            break
+        }
+        Start-Sleep -Milliseconds 25
+    }
     $rateArgs = if ($streamBitrate -eq 0) {
         @('-rc', 'constqp', '-qp', '18')
     } else {
@@ -485,16 +624,22 @@ try {
         $markerTarget = [uri]$target
         $outputArgs = @('-map', '0:v:0', '-f', 'tee', "[f=framecrc:flush_packets=1]pipe:1|[f=${streamCodec}:flush_packets=1]pipe:1")
     }
-    $ffArgs = @(
-        '-hide_banner', '-nostdin', '-nostats', '-progress', $progressPipe,
-        '-f', 'rawvideo', '-pixel_format', 'rgba', '-video_size', '1920x1080',
-        '-framerate', "$inputFps", '-i', '\\.\pipe\vrfusion_stream',
-        '-pix_fmt', 'yuv420p', '-sws_flags', 'fast_bilinear', '-c:v', "$($streamCodec)_nvenc",
-        '-preset', 'p1', '-tune', 'ull', '-zerolatency', '1'
-    ) + $fpsArgs + $rateArgs + @('-g', '30', '-forced-idr', '1', '-bsf:v', 'dump_extra=freq=keyframe') + $outputArgs
-
+    Write-Host 'Square stereo (2160x1080) requires the matching SteamVR driver. If no video arrives after an update, restart SteamVR.'
     while (!(Test-Cancelled)) {
-        Write-Host "Starting NVENC stream to $target ($fpsDescription)."
+        $null = Update-RefreshRate $refreshState (Poll-DisplayRefresh $refreshProbe) $fpsCeiling
+        $streamFps = $refreshState.Rate
+        $rateText = Format-FrameRate $streamFps
+        $sourceText = Format-FrameRate $inputFps
+        $fpsArgs = if ($inputFps -eq $streamFps) { @('-r', $rateText) } else { @('-vf', "fps=$rateText") }
+        $gop = [Math]::Max(1, [int][Math]::Round($streamFps / 4))
+        $ffArgs = @(
+            '-hide_banner', '-nostdin', '-nostats', '-progress', $progressPipe,
+            '-f', 'rawvideo', '-pixel_format', 'rgba', '-video_size', '2160x1080',
+            '-framerate', $sourceText, '-i', '\\.\pipe\vrfusion_stream_sbs2160',
+            '-pix_fmt', 'yuv420p', '-sws_flags', 'fast_bilinear', '-c:v', "$($streamCodec)_nvenc",
+            '-preset', 'p1', '-tune', 'ull', '-zerolatency', '1'
+        ) + $fpsArgs + $rateArgs + @('-g', [string]$gop, '-forced-idr', '1', '-bsf:v', 'dump_extra=freq=keyframe') + $outputArgs
+        Write-Host "Starting NVENC stream to $target ($sourceText FPS source -> $rateText FPS output)."
         $psi = [Diagnostics.ProcessStartInfo]::new()
         $psi.FileName = $ffmpeg
         $psi.Arguments = $ffArgs -join ' '
@@ -516,6 +661,7 @@ try {
         }
         $errLine = $ffmpegProcess.StandardError.ReadLineAsync()
         $lastError = $null
+        $plannedRateChange = $false
         while (!(Test-Cancelled) -and (!$ffmpegProcess.HasExited -or $outLine -or $errLine -or ($markerTask -and !$markerTask.IsCompleted))) {
             if ($markerTask -and $markerTask.IsFaulted) { break }
             # Drain both pipes without blocking on an encoder awaiting its input.
@@ -533,6 +679,12 @@ try {
                     $lastError = $line
                 }
             }
+            if (Update-RefreshRate $refreshState (Poll-DisplayRefresh $refreshProbe) $fpsCeiling) {
+                [Console]::WriteLine()
+                Write-Host ("Display refresh changed: {0} -> {1} FPS. Switching only NVENC." -f $rateText, (Format-FrameRate $refreshState.Rate))
+                $plannedRateChange = $true
+                break
+            }
             if ((!$outLine -or !$outLine.IsCompleted) -and (!$errLine -or !$errLine.IsCompleted)) {
                 Start-Sleep -Milliseconds 50
             }
@@ -540,7 +692,11 @@ try {
         if (Test-Cancelled) { break }
         [Console]::WriteLine()
         if ($markerSocket) { $markerSocket.Dispose(); $markerSocket = $null }
-        if ($markerTask -and $markerTask.IsFaulted) {
+        if ($plannedRateChange) {
+            # Disconnect the old raw pipe reader and TCP stream before a fresh
+            # encoder connects; keep SteamVR, ADB, the phone app and overlays.
+            Stop-OwnedProcess $ffmpegProcess
+        } elseif ($markerTask -and $markerTask.IsFaulted) {
             Write-Warning "Experimental frame marker: $($markerTask.Exception.GetBaseException().Message)"
             Stop-OwnedProcess $ffmpegProcess
         } else {
@@ -548,13 +704,14 @@ try {
             $ffmpegProcess.Dispose()
         }
         $ffmpegProcess = $null
-        Wait-Session 1000
+        if (!$plannedRateChange) { Wait-Session 1000 }
     }
 } catch {
     Write-Error $_ -ErrorAction Continue
     $result = 1
 } finally {
     if ($owned) {
+        Close-RefreshProbe $refreshProbe
         if ($markerSocket) { $markerSocket.Dispose() }
         try { Stop-OwnedProcess $ffmpegProcess } catch { Write-Warning $_; $result = 1 }
         # Leave SteamVR and its driver alone. SHUTDOWN_KINECT stops the driver

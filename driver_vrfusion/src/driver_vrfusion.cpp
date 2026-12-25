@@ -39,6 +39,7 @@
 #include "kinect_camera.h"
 #include "kinect_camera_pipe.h"
 #include "hmd_imu.h"
+#include "stereo_layout.h"
 
 using namespace vr;
 
@@ -333,9 +334,7 @@ private:
 
 class CVRFusionMirrorPresenter {
 public:
-    static const uint32_t STREAM_WIDTH = 1920;
-    static const uint32_t STREAM_HEIGHT = 1080;
-    static const uint32_t STREAM_FRAME_BYTES = STREAM_WIDTH * STREAM_HEIGHT * 4;
+    static const uint32_t STREAM_FRAME_BYTES = static_cast<uint32_t>(vrfusion::kStereoFrameBytes);
 
     CVRFusionMirrorPresenter() = default;
     ~CVRFusionMirrorPresenter() { Stop(); }
@@ -518,10 +517,6 @@ private:
                         D3D11_MAPPED_SUBRESOURCE mapped = {};
                         if (SUCCEEDED(m_pContext->Map(m_pStagingTex[readStg], 0, D3D11_MAP_READ, 0, &mapped))) {
                             const uint8_t* pSrc = (const uint8_t*)mapped.pData;
-                            uint32_t copyW = (m_width < STREAM_WIDTH) ? m_width : STREAM_WIDTH;
-                            uint32_t copyH = (m_height < STREAM_HEIGHT) ? m_height : STREAM_HEIGHT;
-                            uint32_t dstPitch = STREAM_WIDTH * 4;
-                            uint32_t copyPitch = copyW * 4;
 
                             {
                                 std::lock_guard<std::mutex> lk(m_frameMutex);
@@ -543,112 +538,14 @@ private:
                                 }
 
                                 if (camMode >= 1 && camMode <= 3) {
-                                    // Full-Screen Stereo Passthrough: 640x480 camera feed scaled to both eyes (960x720 centered in 960x1080)
-                                    memset(m_frameBuffer.data(), 0, STREAM_FRAME_BYTES);
-                                    if (hasCamera) {
-                                        const uint8_t* pCam = m_camCopyBuf.data();
-                                        for (int y = 0; y < 720; y++) {
-                                            int srcY = (y * 480) / 720;
-                                            const uint8_t* pSrcLine = pCam + srcY * (640 * 4);
-                                            uint8_t* pDstL = m_frameBuffer.data() + (y + 180) * dstPitch;
-                                            uint8_t* pDstR = pDstL + (960 * 4);
-                                            for (int x = 0; x < 960; x++) {
-                                                int srcX = (x * 640) / 960;
-                                                const uint8_t* px = pSrcLine + srcX * 4;
-                                                // Left Eye
-                                                pDstL[x * 4 + 0] = px[0];
-                                                pDstL[x * 4 + 1] = px[1];
-                                                pDstL[x * 4 + 2] = px[2];
-                                                pDstL[x * 4 + 3] = 255;
-                                                // Right Eye
-                                                pDstR[x * 4 + 0] = px[0];
-                                                pDstR[x * 4 + 1] = px[1];
-                                                pDstR[x * 4 + 2] = px[2];
-                                                pDstR[x * 4 + 3] = 255;
-                                            }
-                                        }
-                                    }
+                                    // Fit the unmodified 4:3 camera feed into each square eye.
+                                    vrfusion::DrawStereoCamera(m_frameBuffer.data(),
+                                        hasCamera ? m_camCopyBuf.data() : nullptr, false);
                                 } else {
-                                    // SteamVR Rendering with physical IPD eye separation and pure OLED black margins
-                                    int shift = g_viewportIpdShift;
-                                    if (shift < -120) shift = -120;
-                                    if (shift > 120) shift = 120;
-
-                                    if (shift == 0) {
-                                        if (mapped.RowPitch == dstPitch && copyH == STREAM_HEIGHT && copyW == STREAM_WIDTH) {
-                                            memcpy(m_frameBuffer.data(), pSrc, STREAM_FRAME_BYTES);
-                                        } else {
-                                            for (uint32_t y = 0; y < copyH; y++) {
-                                                memcpy(m_frameBuffer.data() + y * dstPitch, pSrc + y * mapped.RowPitch, copyPitch);
-                                            }
-                                        }
-                                    } else {
-                                        memset(m_frameBuffer.data(), 0, STREAM_FRAME_BYTES);
-                                        uint32_t halfW = STREAM_WIDTH / 2; // 960
-                                        for (uint32_t y = 0; y < copyH; y++) {
-                                            const uint8_t* srcRow = pSrc + y * mapped.RowPitch;
-                                            uint8_t* dstRow = m_frameBuffer.data() + y * dstPitch;
-
-                                            // Left Eye: shift outward by -shift
-                                            int dstLeftX = -shift;
-                                            int srcLeftX = 0;
-                                            int copyLeftW = (int)halfW;
-                                            if (dstLeftX < 0) {
-                                                srcLeftX = -dstLeftX;
-                                                copyLeftW += dstLeftX;
-                                                dstLeftX = 0;
-                                            }
-                                            if (dstLeftX + copyLeftW > (int)halfW) {
-                                                copyLeftW = (int)halfW - dstLeftX;
-                                            }
-                                            if (copyLeftW > 0) {
-                                                memcpy(dstRow + dstLeftX * 4, srcRow + srcLeftX * 4, copyLeftW * 4);
-                                            }
-
-                                            // Right Eye: shift outward by +shift
-                                            int dstRightX = (int)halfW + shift;
-                                            int srcRightX = (int)halfW;
-                                            int copyRightW = (int)halfW;
-                                            if (dstRightX < (int)halfW) {
-                                                srcRightX += ((int)halfW - dstRightX);
-                                                copyRightW -= ((int)halfW - dstRightX);
-                                                dstRightX = (int)halfW;
-                                            }
-                                            if (dstRightX + copyRightW > (int)STREAM_WIDTH) {
-                                                copyRightW = (int)STREAM_WIDTH - dstRightX;
-                                            }
-                                            if (copyRightW > 0) {
-                                                memcpy(dstRow + dstRightX * 4, srcRow + srcRightX * 4, copyRightW * 4);
-                                            }
-                                        }
-                                    }
-
-                                    // Mode 4: Picture-in-Picture (PIP) camera preview in bottom corner of each eye
-                                    if (camMode == 4) {
-                                        if (hasCamera) {
-                                            const uint8_t* pCam = m_camCopyBuf.data();
-                                            int pipW = 320;
-                                            int pipH = 240;
-                                            int pipY0 = 780;
-                                            for (int py = 0; py < pipH; py++) {
-                                                int srcY = (py * 480) / pipH;
-                                                const uint8_t* pSrcLine = pCam + srcY * (640 * 4);
-                                                uint8_t* pDstL = m_frameBuffer.data() + (pipY0 + py) * dstPitch + (320 * 4);
-                                                uint8_t* pDstR = m_frameBuffer.data() + (pipY0 + py) * dstPitch + ((960 + 320) * 4);
-                                                for (int px = 0; px < pipW; px++) {
-                                                    bool border = (py < 2 || py >= pipH - 2 || px < 2 || px >= pipW - 2);
-                                                    if (border) {
-                                                        pDstL[px * 4 + 0] = 0;   pDstL[px * 4 + 1] = 242; pDstL[px * 4 + 2] = 254; pDstL[px * 4 + 3] = 255;
-                                                        pDstR[px * 4 + 0] = 0;   pDstR[px * 4 + 1] = 242; pDstR[px * 4 + 2] = 254; pDstR[px * 4 + 3] = 255;
-                                                    } else {
-                                                        int srcX = (px * 640) / pipW;
-                                                        const uint8_t* pixel = pSrcLine + srcX * 4;
-                                                        memcpy(pDstL + px * 4, pixel, 4);
-                                                        memcpy(pDstR + px * 4, pixel, 4);
-                                                    }
-                                                }
-                                            }
-                                        }
+                                    vrfusion::CopyStereoRgba(m_frameBuffer.data(), pSrc,
+                                        m_width, m_height, mapped.RowPitch, g_viewportIpdShift);
+                                    if (camMode == 4 && hasCamera) {
+                                        vrfusion::DrawStereoCamera(m_frameBuffer.data(), m_camCopyBuf.data(), true);
                                     }
                                 }
 
@@ -703,7 +600,7 @@ private:
         while (m_running) {
             if (m_hPipe == INVALID_HANDLE_VALUE) {
                 m_hPipe = CreateNamedPipeA(
-                    "\\\\.\\pipe\\vrfusion_stream",
+                    "\\\\.\\pipe\\vrfusion_stream_sbs2160",
                     PIPE_ACCESS_OUTBOUND,
                     PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
                     1,
@@ -807,7 +704,7 @@ private:
         while (m_running) {
             if (m_hMirrorPipe == INVALID_HANDLE_VALUE) {
                 m_hMirrorPipe = CreateNamedPipeA(
-                    "\\\\.\\pipe\\vrfusion_mirror",
+                    "\\\\.\\pipe\\vrfusion_mirror_sbs2160",
                     PIPE_ACCESS_OUTBOUND,
                     PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
                     1,
@@ -928,8 +825,8 @@ private:
     uint64_t m_pendingEpoch = 0;
     int64_t m_pendingPresentedUs = 0;
 
-    uint32_t m_width = 1920;
-    uint32_t m_height = 1080;
+    uint32_t m_width = vrfusion::kStereoWidth;
+    uint32_t m_height = vrfusion::kStereoHeight;
     DXGI_FORMAT m_format = DXGI_FORMAT_R8G8B8A8_UNORM;
 
     ID3D11Device* m_pDevice = nullptr;
@@ -1177,7 +1074,7 @@ public:
 
         m_activated = true;
         m_lastVsyncTime = std::chrono::steady_clock::now();
-        m_mirrorPresenter.Start(1920, 1080);
+        m_mirrorPresenter.Start(vrfusion::kStereoWidth, vrfusion::kStereoHeight);
         return VRInitError_None;
     }
 
@@ -1320,20 +1217,20 @@ public:
 
     // ── IVRDisplayComponent ──────────────────────────────────────────
     void GetWindowBounds(int32_t* px, int32_t* py, uint32_t* pw, uint32_t* ph) override {
-        *px = 0; *py = 0; *pw = 1920; *ph = 1080;
+        *px = 0; *py = 0; *pw = vrfusion::kStereoWidth; *ph = vrfusion::kStereoHeight;
     }
 
     bool IsDisplayOnDesktop() override { return false; }
     bool IsDisplayRealDisplay() override { return false; }
 
     void GetRecommendedRenderTargetSize(uint32_t* pw, uint32_t* ph) override {
-        *pw = 1080; *ph = 1080;
+        *pw = vrfusion::kEyeWidth; *ph = vrfusion::kEyeHeight;
     }
 
     void GetEyeOutputViewport(EVREye eye, uint32_t* px, uint32_t* py, uint32_t* pw, uint32_t* ph) override {
-        *py = 0; *ph = 1080;
-        *pw = 960;
-        *px = (eye == Eye_Left) ? 0 : 960;
+        *py = 0; *ph = vrfusion::kEyeHeight;
+        *pw = vrfusion::kEyeWidth;
+        *px = (eye == Eye_Left) ? 0 : vrfusion::kEyeWidth;
     }
 
     void GetProjectionRaw(EVREye, float* pfLeft, float* pfRight, float* pfTop, float* pfBottom) override {

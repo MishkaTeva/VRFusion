@@ -11,6 +11,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import zlib
@@ -22,6 +23,7 @@ MARKER = LAUNCHER.with_name("Video_Frame_Marker.cs")
 FAKE_ENCODER = r"""
 import os, pathlib, sys, time
 directory = pathlib.Path(__file__).parent
+(directory / "encoder-args").write_text("\n".join(sys.argv[1:]))
 with (directory / "encoder.log").open("a") as log:
     log.write(f"{os.getpid()} {sys.argv[-1]}\n")
 if (directory / "retry").exists():
@@ -69,6 +71,74 @@ if ($Phone) { & $Path -PhoneAddress $Phone -PcAddress '192.0.2.99' }
 else { & $Path -PcAddress '192.0.2.99' }
 exit $LASTEXITCODE
 """
+
+
+
+class FakeDisplayPeer:
+    """Loopback-only GET_STAT peer for a fake ADB forwarded port.
+
+    The test rewrites its temporary launcher port, never the real phone port.
+    A None reply deliberately holds the connection until timeout/Stop.
+    """
+    def __init__(self):
+        self.listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.listener.bind(("127.0.0.1", 0))
+        self.listener.listen(4)
+        self.listener.settimeout(0.1)
+        self.port = self.listener.getsockname()[1]
+        self.reply = b"STAT:YAW=0\n"
+        self.requests = []
+        self.done = threading.Event()
+        self.thread = threading.Thread(target=self.serve, daemon=True)
+        self.thread.start()
+
+    def serve(self):
+        while not self.done.is_set():
+            try:
+                client, _ = self.listener.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            with client:
+                client.settimeout(0.1)
+                request = b""
+                while not self.done.is_set() and len(request) < 128 and b"\n" not in request:
+                    try:
+                        chunk = client.recv(128)
+                    except (socket.timeout, OSError):
+                        break
+                    if not chunk:
+                        break
+                    request += chunk
+                if request != b"GET_STAT\n":
+                    continue
+                self.requests.append(request)
+                response = self.reply
+                if response is not None:
+                    try:
+                        # Two writes also exercise partial line handling.
+                        client.sendall(response[:4])
+                        client.sendall(response[4:])
+                    except OSError:
+                        pass
+                else:
+                    while not self.done.is_set():
+                        try:
+                            if not client.recv(1):
+                                break
+                        except socket.timeout:
+                            continue
+                        except OSError:
+                            break
+
+    def close(self):
+        self.done.set()
+        self.listener.close()
+        self.thread.join(timeout=2)
+
+    def set_rate(self, value):
+        self.reply = f"STAT:YAW=0;DISPLAY_HZ={value}\n".encode("ascii")
 
 
 @unittest.skipUnless(PWSH, "requires PowerShell")
@@ -195,7 +265,9 @@ class Launcher(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
         self.script = self.root / LAUNCHER.name
-        shutil.copyfile(LAUNCHER, self.script)
+        self.display = FakeDisplayPeer()
+        self.addCleanup(self.display.close)
+        self.script.write_text(LAUNCHER.read_text(encoding='utf-8').replace('$statusPort = 9552', f'$statusPort = {self.display.port}'), encoding='utf-8')
         self.mock_launcher = self.root / "mock.ps1"
         self.mock_launcher.write_text(WRAPPER)
         self.env = os.environ.copy()
@@ -275,6 +347,9 @@ class Launcher(unittest.TestCase):
         self.assertEqual(duplicate.returncode, 0)
         self.assertEqual(len(self.encoders()), 1)
         self.assertIn("127.0.0.1:6004", self.encoders()[0])
+        ffmpeg_args = (self.root / "encoder-args").read_text().splitlines()
+        self.assertEqual(ffmpeg_args[ffmpeg_args.index("-video_size") + 1], "2160x1080")
+        self.assertEqual(ffmpeg_args[ffmpeg_args.index("-i") + 1], r"\\.\pipe\vrfusion_stream_sbs2160")
         self.assert_clean_stop(launcher)
         self.assertIsNone(foreign.poll())
         idle = self.stop()
@@ -377,7 +452,9 @@ class WindowsStop(unittest.TestCase):
         self.root = Path(temp.name).resolve()
         self.launcher = self.root / LAUNCHER.name
         self.bat = self.root / "Stop_VR_Session.bat"
-        shutil.copyfile(LAUNCHER, self.launcher)
+        self.display = FakeDisplayPeer()
+        self.addCleanup(self.display.close)
+        self.launcher.write_text(LAUNCHER.read_text(encoding='utf-8').replace('$statusPort = 9552', f'$statusPort = {self.display.port}'), encoding='utf-8')
         shutil.copyfile(LAUNCHER.with_name(self.bat.name), self.bat)
         self.mock_launcher = self.root / "mock.ps1"
         self.mock_launcher.write_text(WRAPPER)
@@ -388,15 +465,19 @@ $ErrorActionPreference = 'Stop'
 Add-Type -OutputType ConsoleApplication -OutputAssembly $Path -Path $Source
 """)
         source = self.root / "mock.cs"
-        source.write_text("""
+        source.write_text(r"""
 using System;
 using System.IO;
 using System.Diagnostics;
 using System.Threading;
 public class MockEncoder {
-    public static void Main() {
+    public static void Main(string[] args) {
+        File.WriteAllLines(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "encoder-args"), args);
         var path = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "encoder.pid");
         File.WriteAllText(path, Process.GetCurrentProcess().Id.ToString());
+        File.AppendAllText(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "encoder.history"),
+            Process.GetCurrentProcess().Id.ToString() + "\t" +
+            String.Join("\t", args) + "\n");
         Thread.Sleep(Timeout.Infinite);
     }
 }
@@ -503,7 +584,7 @@ public class MockAdb {
             self.launcher.write_text(LAUNCHER.read_text(encoding="utf-8").replace(
                 '$target = "tcp://$($PhoneAddress):6004"',
                 f'$target = "tcp://127.0.0.1:{marker_port}"'
-            ), encoding="utf-8")
+            ).replace('$statusPort = 9552', f'$statusPort = {self.display.port}'), encoding="utf-8")
             self.mock_launcher.write_text(WRAPPER.replace(
                 "-PhoneAddress $Phone", "-ExperimentalFrameMarker -PhoneAddress $Phone"
             ))
@@ -558,6 +639,103 @@ public class MockAdb {
 
         self.addCleanup(close)
         return lambda millis: api.WaitForSingleObject(handle, millis) == 0
+
+
+    def wait_encoder_history(self, launcher, count):
+        until = time.monotonic() + 10
+        path = self.root / "encoder.history"
+        while time.monotonic() < until:
+            if launcher.poll() is not None:
+                self.fail(launcher.communicate()[0])
+            rows = path.read_text().splitlines() if path.exists() else []
+            if len(rows) >= count:
+                return [row.split("\t") for row in rows]
+            time.sleep(0.05)
+        self.fail(f"encoder did not make {count} launches")
+
+    def encoder_rate(self, row):
+        self.assertIn("-framerate", row)
+        self.assertEqual(row[row.index("-framerate") + 1], "120")
+        if "-vf" in row:
+            return row[row.index("-vf") + 1].removeprefix("fps=")
+        return row[row.index("-r") + 1]
+
+    def test_auto_fps_follows_fractional_modes_and_keeps_same_session(self):
+        self.install_adb_fixture("usb")
+        self.display.set_rate("120.00001")
+        launcher = self.start()
+        initial = self.wait_encoder_history(launcher, 1)
+        self.assertEqual(self.encoder_rate(initial[0]), "120")
+        exits = [self.encoder_handle(int(initial[0][0]))]
+        expected = ["120"]
+        for measured, normalized in [
+            ("60.000004", "60"), ("90.000004", "90"), ("75.5", "75.5"),
+            ("59.94", "59.94"), ("120.00001", "120")
+        ]:
+            self.display.set_rate(measured)
+            expected.append(normalized)
+            rows = self.wait_encoder_history(launcher, len(expected))
+            self.assertEqual([self.encoder_rate(row) for row in rows], expected)
+            self.assertTrue(exits[-1](3000), "old encoder still running after planned switch")
+            exits.append(self.encoder_handle(int(rows[-1][0])))
+            self.assertEqual(rows[-1][rows[-1].index("-g") + 1], str(round(float(normalized) / 4)))
+        # Malformed, legacy and unavailable replies retain the last good rate.
+        for reply in [b"STAT:DISPLAY_HZ=60;DISPLAY_HZ=90\n",
+                      b"STAT:DISPLAY_HZ=NaN\n", b"STAT:DISPLAY_HZ=60,0\n",
+                      b"STAT:OTHER=90\n", None]:
+            self.display.reply = reply
+            before = len(self.display.requests)
+            until = time.monotonic() + 4
+            while len(self.display.requests) < before + 2 and time.monotonic() < until:
+                time.sleep(0.05)
+            self.assertGreaterEqual(len(self.display.requests), before + 2)
+            self.assertEqual(len(self.wait_encoder_history(launcher, len(expected))), len(expected))
+        # Frame process changes must not repeat phone/ADB setup.
+        stopped = self.stop()
+        self.assertEqual(stopped.returncode, 0, (stopped.stdout, stopped.stderr))
+        self.assertEqual(launcher.wait(timeout=5), 0)
+        self.assertTrue(exits[-1](1000))
+        rows = (self.root / "adb-args").read_text().splitlines()
+        self.assertEqual(sum("|shell|" in row for row in rows), 1)
+        self.assertTrue(any("am start --user 0" in row and "start-foreground-service --user 0" in row for row in rows))
+        self.assertEqual(sum("|--no-rebind|" in row for row in rows), 2)
+        self.assertEqual(sum("|--remove|" in row for row in rows), 2)
+
+    def test_initial_rate_and_numeric_cap_without_input_relabel(self):
+        self.install_adb_fixture("usb")
+        (self.root / "vrfusion_stream_cfg.json").write_text('{"fps":89.9}', encoding="ascii")
+        self.display.set_rate("60")
+        launcher = self.start()
+        rows = self.wait_encoder_history(launcher, 1)
+        self.assertEqual(self.encoder_rate(rows[0]), "60")
+        first = self.encoder_handle(int(rows[0][0]))
+        self.display.set_rate("144")
+        rows = self.wait_encoder_history(launcher, 2)
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(self.encoder_rate(rows[-1]), "89.9")
+        self.assertTrue(first(3000))
+        last = self.encoder_handle(int(rows[-1][0]))
+        stopped = self.stop()
+        self.assertEqual(stopped.returncode, 0, (stopped.stdout, stopped.stderr))
+        self.assertEqual(launcher.wait(timeout=5), 0)
+        self.assertTrue(last(0))
+
+    def test_stop_with_silent_status_socket(self):
+        self.install_adb_fixture("usb")
+        self.display.reply = None
+        launcher = self.start()
+        wait_encoder = self.encoder_handle(self.wait_encoder_pid(launcher))
+        before_count = len(self.display.requests)
+        until = time.monotonic() + 3
+        while len(self.display.requests) == before_count and time.monotonic() < until:
+            time.sleep(0.05)
+        self.assertGreater(len(self.display.requests), before_count)
+        before = time.monotonic()
+        stopped = self.stop()
+        self.assertEqual(stopped.returncode, 0, (stopped.stdout, stopped.stderr))
+        self.assertLess(time.monotonic() - before, 4)
+        self.assertTrue(wait_encoder(1000))
+        self.assertEqual(launcher.wait(timeout=5), 0)
 
     def test_stop_while_experimental_encoder_waits_for_video(self):
         with socket.socket() as listener:
@@ -695,6 +873,9 @@ public class MockAdb {
         self.addCleanup(close_foreign)
         launcher = self.start()
         encoder_exited = self.encoder_handle(self.wait_encoder_pid(launcher))
+        ffmpeg_args = (self.root / "encoder-args").read_text().splitlines()
+        self.assertEqual(ffmpeg_args[ffmpeg_args.index("-video_size") + 1], "2160x1080")
+        self.assertEqual(ffmpeg_args[ffmpeg_args.index("-i") + 1], r"\\.\pipe\vrfusion_stream_sbs2160")
         duplicate = self.start()
         self.assertIn("VRFUSION_START status=already_running", duplicate.communicate(timeout=6)[0])
         self.assertEqual(duplicate.returncode, 0)

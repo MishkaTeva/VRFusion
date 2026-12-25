@@ -42,6 +42,32 @@ const PHONE_PORT: u16 = 9552;
 const OVERLAY_PORT: u16 = 9557;
 const RADAR_ALERT_MIN_METERS: f32 = 0.10;
 const RADAR_ALERT_MAX_METERS: f32 = 2.00;
+// Match the launcher's finite decimal input range, not a list of display modes.
+// The driver's source rate and the phone's active refresh rate are separate runtime bounds.
+const STREAM_FPS_MIN: f64 = 1.0;
+const STREAM_FPS_MAX: f64 = 240.0;
+const STREAM_FPS_DEFAULT: f64 = 120.0;
+
+fn valid_fps_cap(v: f64) -> Option<f64> {
+    (v.is_finite() && (STREAM_FPS_MIN..=STREAM_FPS_MAX).contains(&v))
+        .then(|| (v * 1000.0).round() / 1000.0)
+}
+
+fn saved_fps_cap(txt: &str) -> Option<f64> {
+    let raw = txt.split_once("\"fps\"")?.1.trim_start().strip_prefix(':')?
+        .split([',', '}']).next()?.trim();
+    valid_fps_cap(raw.parse::<f64>().ok()?)
+}
+
+fn parse_fps_cap_input(input: &str) -> Option<f64> {
+    valid_fps_cap(input.trim().replace(',', ".").parse().ok()?)
+}
+
+fn fps_cap_control(fps: &mut f64) -> egui::DragValue<'_> {
+    egui::DragValue::new(fps).range(STREAM_FPS_MIN..=STREAM_FPS_MAX)
+        .speed(0.1).fixed_decimals(3)
+        .custom_parser(parse_fps_cap_input)
+}
 
 fn radar_alert_slider(distance: &mut f32) -> egui::Slider<'_> {
     egui::Slider::new(distance, RADAR_ALERT_MIN_METERS..=RADAR_ALERT_MAX_METERS)
@@ -146,7 +172,7 @@ struct AppState {
     // Video stream settings
     video_codec: String,
     bitrate_mbps: i32,
-    stream_fps: i32,
+    stream_fps: f64,
 
     // Controller remapper
     xinput_slot: i32,
@@ -223,7 +249,7 @@ impl Default for AppState {
             tilt_target: 0,
             video_codec: "h264".into(),
             bitrate_mbps: 20,
-            stream_fps: 120,
+            stream_fps: STREAM_FPS_DEFAULT,
             xinput_slot: -1,
             active_pad_slot: -1,
             pad_mask: 0,
@@ -241,7 +267,8 @@ impl Default for AppState {
     }
 }
 
-fn save_stream_cfg(root: &str, codec: &str, bitrate: i32, fps: i32) {
+fn save_stream_cfg(root: &str, codec: &str, bitrate: i32, fps: f64) {
+    let Some(fps) = valid_fps_cap(fps) else { return };
     let path = format!(r"{}\vrfusion_stream_cfg.json", root);
     let json = format!(
         "{{\"codec\":\"{}\",\"bitrate_mbps\":{},\"fps\":{}}}\n",
@@ -265,13 +292,7 @@ fn load_stream_cfg(root: &str, st: &mut AppState) {
                 if v == 0 || (5..=150).contains(&v) { st.bitrate_mbps = v; }
             }
         }
-        if let Some(pos) = txt.find("\"fps\":") {
-            let rest = &txt[pos + 6..];
-            let num: String = rest.chars().skip_while(|c| !c.is_ascii_digit()).take_while(|c| c.is_ascii_digit()).collect();
-            if let Ok(v) = num.parse::<i32>() {
-                if matches!(v, 60 | 90 | 120) { st.stream_fps = v; }
-            }
-        }
+        if let Some(v) = saved_fps_cap(&txt) { st.stream_fps = v; }
     }
 }
 
@@ -1754,22 +1775,22 @@ impl VRFusionApp {
                         Self::card(ui, Text::VideoStreamCodecAudio.get(en), |ui| {
                             ui.horizontal(|ui| {
                                 ui.label(Text::QuickPresets.get(en));
-                                if ui.button(Text::LowLatencyH26425Mbps120.get(en)).clicked() {
-                                    st.video_codec = "h264".into(); st.bitrate_mbps = 25; st.stream_fps = 120;
-                                    { let mut g = self.state.lock().unwrap(); g.video_codec = "h264".into(); g.bitrate_mbps = 25; g.stream_fps = 120; }
-                                    save_stream_cfg(&self.root_dir, "h264", 25, 120);
+                                if ui.button(Text::LowLatencyH26425Mbps.get(en)).clicked() {
+                                    st.video_codec = "h264".into(); st.bitrate_mbps = 25;
+                                    { let mut g = self.state.lock().unwrap(); g.video_codec = "h264".into(); g.bitrate_mbps = 25; }
+                                    save_stream_cfg(&self.root_dir, "h264", 25, st.stream_fps);
                                     send_phone_cmd(&st.phone_ip, "CODEC H264");
                                 }
-                                if ui.button(Text::BalancedHEVC50Mbps90FPS.get(en)).clicked() {
-                                    st.video_codec = "hevc".into(); st.bitrate_mbps = 50; st.stream_fps = 90;
-                                    { let mut g = self.state.lock().unwrap(); g.video_codec = "hevc".into(); g.bitrate_mbps = 50; g.stream_fps = 90; }
-                                    save_stream_cfg(&self.root_dir, "hevc", 50, 90);
+                                if ui.button(Text::BalancedHEVC50Mbps.get(en)).clicked() {
+                                    st.video_codec = "hevc".into(); st.bitrate_mbps = 50;
+                                    { let mut g = self.state.lock().unwrap(); g.video_codec = "hevc".into(); g.bitrate_mbps = 50; }
+                                    save_stream_cfg(&self.root_dir, "hevc", 50, st.stream_fps);
                                     send_phone_cmd(&st.phone_ip, "CODEC HEVC");
                                 }
-                                if ui.button(Text::MaxDetailHEVCCQP120FPS.get(en)).clicked() {
-                                    st.video_codec = "hevc".into(); st.bitrate_mbps = 0; st.stream_fps = 120;
-                                    { let mut g = self.state.lock().unwrap(); g.video_codec = "hevc".into(); g.bitrate_mbps = 0; g.stream_fps = 120; }
-                                    save_stream_cfg(&self.root_dir, "hevc", 0, 120);
+                                if ui.button(Text::MaxDetailHEVCCQP.get(en)).clicked() {
+                                    st.video_codec = "hevc".into(); st.bitrate_mbps = 0;
+                                    { let mut g = self.state.lock().unwrap(); g.video_codec = "hevc".into(); g.bitrate_mbps = 0; }
+                                    save_stream_cfg(&self.root_dir, "hevc", 0, st.stream_fps);
                                     send_phone_cmd(&st.phone_ip, "CODEC HEVC");
                                 }
                             });
@@ -1817,14 +1838,16 @@ impl VRFusionApp {
 
                             ui.horizontal(|ui| {
                                 ui.label(Text::ConfiguredStreamRateFPS.get(en));
-                                for fps in [60, 90, 120] {
-                                    if ui.selectable_label(st.stream_fps == fps, format!("{} FPS", fps)).clicked() {
-                                        st.stream_fps = fps;
-                                        self.state.lock().unwrap().stream_fps = fps;
-                                        save_stream_cfg(&self.root_dir, &st.video_codec, st.bitrate_mbps, st.stream_fps);
+                                let mut cap = st.stream_fps;
+                                if ui.add(fps_cap_control(&mut cap)).changed() {
+                                    if let Some(cap) = valid_fps_cap(cap) {
+                                        st.stream_fps = cap;
+                                        self.state.lock().unwrap().stream_fps = cap;
+                                        save_stream_cfg(&self.root_dir, &st.video_codec, st.bitrate_mbps, cap);
                                     }
                                 }
                             });
+                            ui.label(egui::RichText::new(Text::AdaptiveStreamRateHint.get(en)).size(11.5).color(Self::MUTED));
 
                             ui.add_space(8.0);
                             ui.horizontal(|ui| {
@@ -2353,6 +2376,44 @@ fn main() -> eframe::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stream_fps_cap_accepts_any_numeric_rate_without_presets() {
+        for (raw, expected) in [
+            ("60", 60.0), ("90", 90.0), ("120", 120.0), ("75.5", 75.5),
+            ("59.94", 59.94), ("89.999", 89.999), ("1", 1.0),
+            ("1e2", 100.0), ("240", 240.0), ("75.5678", 75.568),
+        ] {
+            let json = format!(r#"{{"fps" : {raw}, "codec":"hevc"}}"#);
+            assert_eq!(saved_fps_cap(&json), Some(expected), "{raw}");
+        }
+        for raw in ["0", "-75", "0.999", "240.01", "NaN", "inf", "1e309", "75.5junk", r#""75.5""#] {
+            let json = format!(r#"{{"fps": {raw}}}"#);
+            assert!(saved_fps_cap(&json).is_none(), "{raw}");
+        }
+        assert_eq!(saved_fps_cap("{}"), None);
+        assert_eq!(parse_fps_cap_input(" 59,94 "), Some(59.94));
+        assert_eq!(parse_fps_cap_input("75.5"), Some(75.5));
+        assert_eq!(parse_fps_cap_input("75,5.1"), None);
+    }
+
+    #[test]
+    fn arbitrary_stream_fps_cap_roundtrips_with_codec_and_bitrate() {
+        let path = std::env::temp_dir().join(format!("vrfusion-fps-cap-test-{}", std::process::id()));
+        std::fs::create_dir(&path).unwrap();
+        let root = path.to_str().unwrap();
+        save_stream_cfg(root, "hevc", 50, 75.5);
+        let mut st = AppState::default();
+        load_stream_cfg(root, &mut st);
+        let cfg_path = path.join("vrfusion_stream_cfg.json");
+        let text = std::fs::read_to_string(&cfg_path).unwrap();
+        std::fs::remove_file(cfg_path).unwrap();
+        std::fs::remove_dir(path).unwrap();
+        assert_eq!(st.stream_fps, 75.5);
+        assert_eq!(st.video_codec, "hevc");
+        assert_eq!(st.bitrate_mbps, 50);
+        assert!(text.contains(r#""fps":75.5"#), "{text}");
+    }
 
     #[test]
     fn stored_notice_uses_current_language() {

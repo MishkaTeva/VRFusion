@@ -5,7 +5,6 @@ import android.media.MediaCodecInfo;
 import android.media.MediaFormat;
 import android.os.Build;
 import android.util.Log;
-import android.view.Display;
 import android.view.Surface;
 import java.io.IOException;
 import java.lang.ref.WeakReference;
@@ -81,12 +80,19 @@ final class VideoWorker extends VideoSession {
 
     @Override Decoder openDecoder(String mime) throws Exception {
         if (stopped() || !surface.isValid()) return null;
-        MediaFormat format = MediaFormat.createVideoFormat(mime, 1920, 1080);
+        MediaFormat format = MediaFormat.createVideoFormat(mime,
+                StereoGeometry.STREAM_WIDTH, StereoGeometry.STREAM_HEIGHT);
         format.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
-        format.setInteger(MediaFormat.KEY_FRAME_RATE, 120);
+        // Incoming SPS/VPS still controls the actual encoded frame timing. These optional
+        // decoder scheduling hints reflect the real display at the start of this peer,
+        // not an assumed fixed refresh rate. Reconnection creates fresh hints.
+        float refresh = VRFusionService.readActiveDisplayRefreshHz(activity.get());
+        if (refresh > 0f) {
+            format.setFloat(MediaFormat.KEY_FRAME_RATE, refresh);
+            format.setFloat(MediaFormat.KEY_OPERATING_RATE, refresh);
+        }
         format.setInteger(MediaFormat.KEY_MAX_WIDTH, 2560);
         format.setInteger(MediaFormat.KEY_MAX_HEIGHT, 1440);
-        format.setInteger(MediaFormat.KEY_OPERATING_RATE, 120);
         format.setInteger(MediaFormat.KEY_PRIORITY, 0);
         format.setInteger(MediaFormat.KEY_COLOR_RANGE, 1);
         if (Build.VERSION.SDK_INT >= 30) format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1);
@@ -198,13 +204,7 @@ final class VideoWorker extends VideoSession {
                 sampleFrom = 0;
                 return;
             }
-            float refresh = Float.NaN;
-            try {
-                MainActivity target = activity.get();
-                Display display = target == null ? null : target.getWindowManager().getDefaultDisplay();
-                Display.Mode mode = display == null ? null : display.getMode();
-                if (mode != null) refresh = mode.getRefreshRate();
-            } catch (RuntimeException ignored) { /* The display might be gone. */ }
+            float refresh = VRFusionService.readActiveDisplayRefreshHz(activity.get());
             Log.i(TAG, "Video sample ms=" + elapsed / 1_000_000L
                     + " pictureNalsQueued=" + queuedPictures + " inputTimeout=" + inputTimeouts
                     + " inputTooLarge=" + inputTooLarge + " decodedReady=" + ready
@@ -219,7 +219,22 @@ final class VideoWorker extends VideoSession {
             return (info.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0;
         }
         @Override public void formatChanged() {
-            Log.i(TAG, "MediaCodec Decoder Output Format: " + codec.getOutputFormat());
+            MediaFormat format = codec.getOutputFormat();
+            Log.i(TAG, "MediaCodec Decoder Output Format: " + format);
+            if (!format.containsKey(MediaFormat.KEY_WIDTH) || !format.containsKey(MediaFormat.KEY_HEIGHT)) return;
+            int width = format.getInteger(MediaFormat.KEY_WIDTH);
+            int height = format.getInteger(MediaFormat.KEY_HEIGHT);
+            StereoGeometry.Size visible = StereoGeometry.visibleSize(width, height,
+                    format.containsKey("crop-left") ? format.getInteger("crop-left") : 0,
+                    format.containsKey("crop-top") ? format.getInteger("crop-top") : 0,
+                    format.containsKey("crop-right") ? format.getInteger("crop-right") : width - 1,
+                    format.containsKey("crop-bottom") ? format.getInteger("crop-bottom") : height - 1);
+            // The SurfaceView is fitted to the visible frame by MainActivity, not to the
+            // phone panel. Do not select the cropping/scaling mode for fullscreen video.
+            try { codec.setVideoScalingMode(MediaCodec.VIDEO_SCALING_MODE_SCALE_TO_FIT); }
+            catch (RuntimeException e) { Log.w(TAG, "Cannot set video scaling; using codec default", e); }
+            MainActivity target = activity.get();
+            if (target != null) target.videoFormatChanged(VideoWorker.this, visible);
         }
         @Override public boolean stopped() { return VideoWorker.this.stopped(); }
         @Override public boolean canRender() { return surface.isValid(); }

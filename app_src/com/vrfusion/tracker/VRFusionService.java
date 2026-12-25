@@ -11,6 +11,7 @@ import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.hardware.Sensor;
+import android.hardware.display.DisplayManager;
 import android.hardware.SensorEvent;
 import android.hardware.SensorEventListener;
 import android.hardware.SensorManager;
@@ -25,6 +26,7 @@ import android.os.HandlerThread;
 import android.os.IBinder;
 import android.os.PowerManager;
 import android.util.Log;
+import android.view.Display;
 import java.io.BufferedReader;
 import java.io.BufferedWriter;
 import java.io.InputStreamReader;
@@ -829,7 +831,32 @@ public class VRFusionService extends Service implements SensorEventListener {
         }
     }
 
+    /**
+     * Query the built-in active display on demand; never report the requested window mode.
+     * Battery saver, Android thermal limits and refresh policies can change it at runtime.
+     * A non-interactive/off display is not a valid new FPS request.
+     */
+    static float readActiveDisplayRefreshHz(Context context) {
+        if (context == null) return 0f;
+        try {
+            PowerManager power = context.getSystemService(PowerManager.class);
+            if (power == null || !power.isInteractive()) return 0f;
+            DisplayManager manager = context.getSystemService(DisplayManager.class);
+            Display display = manager == null ? null : manager.getDisplay(Display.DEFAULT_DISPLAY);
+            if (display == null || !display.isValid()
+                    || (display.getState() != Display.STATE_ON && display.getState() != Display.STATE_VR))
+                return 0f;
+            Display.Mode mode = display.getMode();
+            return DisplayRefreshTelemetry.validHz(mode == null ? 0f : mode.getRefreshRate());
+        } catch (RuntimeException e) {
+            // The display may disappear/transition while the service handles a status request.
+            return 0f;
+        }
+    }
+
     public static String getStatusString() {
+        VRFusionService service = activeService;
+        float refresh = readActiveDisplayRefreshHz(service);
         return "STAT:YAW=" + Math.round(yawDeg) +
                ";PITCH=" + Math.round(pitchDeg) +
                ";ROLL=" + Math.round(rollDeg) +
@@ -840,7 +867,8 @@ public class VRFusionService extends Service implements SensorEventListener {
                ";OFFSET_Y=" + MainActivity.getRemoteOffsetY() +
                ";UI_SCALE=" + MainActivity.getRemoteUiScale() +
                ";DIVIDER=" + MainActivity.getRemoteDivider() +
-               ";BATT=" + batteryPercent;
+               ";BATT=" + batteryPercent +
+               DisplayRefreshTelemetry.statusField(refresh);
     }
 
     static class CommandWorker implements Runnable {
