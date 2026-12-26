@@ -102,4 +102,8 @@
     <string name="hud_packets">Пакеты</string>
     <string name="ui_toggle_on">ВКЛ</string>
     <string name="ui_toggle_off">ВЫКЛ</string>
+    <string name="ui_mic_uncertain">Микрофон: остановка не подтверждена, перезапусти приложение</string>
+    <string name="status_stop_timeout">Остановка не подтверждена. Повтори попытку</string>
+    <string name="video_submitted">Кадр передан на экран</string>
+    <string name="video_waiting_frame">TCP подключён — ожидание декодированного кадра</string>
 </resources>

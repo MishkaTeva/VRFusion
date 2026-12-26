@@ -33,15 +33,15 @@ legacy/manual Wi-Fi without a selected ADB tracking token cannot arm audio.
 ## Wire/lifetime
 
 TCP6005 duplex, selected phone only. The tracking lease token goes through
-helper stdin, not command line or logs. Handshake is VRA1 plus the token and
+a private one-shot local pipe, not command line or logs. Both PIDs are checked; raw ASCII is independent of the console code page (including WinPS 5.1 UTF-8 BOM). Legacy direct CLI stdin remains supported. Handshake is VRA1 plus the token and
 exact acknowledgement. Frames use a 12-byte VRA1 header, PCM16LE 48 kHz,
 stereo PC playback and 1/2-channel phone microphone; up to 480 sample frames.
 Desired direction bits are refreshed every 800 ms; actual status is reported
 by the phone. PCM sequences are checked in both directions. Audio uses bounded
-queues (six 10 ms chunks maximum at the PC), nonblocking socket operations,
-500 ms send-progress deadline, and 2.5 s phone status timeout. A stop file,
+queues (2880 frames / 60 ms maximum at the PC), nonblocking socket operations,
+500 ms per-packet completion deadline, and 2.5 s phone status timeout. A stop file,
 exact parent PID/creation time and an owner heartbeat event stop the helper;
-the 6-second heartbeat timeout also stops audio if the parent is suspended.
+the 12-second heartbeat timeout also stops audio if the parent is suspended.
 No automatic reconnect or restart is attempted after a failed audio lease.
 The selected LAN TCP transport is not encrypted; use it only on a trusted
 local network or the selected USB forwarding route.

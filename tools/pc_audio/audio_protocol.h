@@ -1,5 +1,8 @@
 #pragma once
+#include <algorithm>
 #include <array>
+#include <deque>
+#include <utility>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -9,6 +12,60 @@
 
 namespace vraudio {
 constexpr unsigned sample_rate=48000, max_frames=480, header_bytes=12, max_payload=max_frames*2*2;
+// Keep at most 60 ms of unsent stereo PCM, independent of packet partitioning.
+constexpr size_t queue_frames=sample_rate*60/1000, stereo_frame_bytes=4;
+constexpr size_t endpoint_limit=128, endpoint_scan_limit=256, endpoint_list_bytes=64*1024;
+constexpr unsigned heartbeat_timeout_ms=12000;
+inline bool valid_endpoint_id(const std::string& id) {
+    if(id.empty()||id.size()>512||id.front()=='-')return false;
+    for(unsigned char c:id)if(c<0x20||c>0x7e)return false;
+    return true;
+}
+inline void sanitize_endpoint_name(std::wstring& name) {
+    for(auto& c:name)if(c<0x20||(c>=0x7f&&c<=0x9f))c=L' ';
+}
+inline bool nonblank_endpoint_name(const std::wstring& name) {
+    for(wchar_t c:name)if(c!=L' '&&c!=0xa0&&c!=0x1680&&!(c>=0x2000&&c<=0x200a)&&
+        c!=0x2028&&c!=0x2029&&c!=0x202f&&c!=0x205f&&c!=0x3000)return true;
+    return false;
+}
+using Bytes=std::vector<uint8_t>;
+class Queue {
+    static constexpr size_t limit=queue_frames*stereo_frame_bytes;
+    std::deque<Bytes> q_;
+    size_t offset_=0,bytes_=0;
+public:
+    uint64_t dropped=0;
+    void push(Bytes b) {
+        if(b.empty()||b.size()>max_payload||b.size()%stereo_frame_bytes)
+            throw std::runtime_error("invalid bounded stereo queue sample");
+        while(bytes_+b.size()>limit) {
+            bytes_-=q_.front().size()-offset_;
+            q_.pop_front();offset_=0;++dropped;
+        }
+        bytes_+=b.size();q_.push_back(std::move(b));
+    }
+    bool empty()const{return q_.empty();}
+    size_t pending_frames()const{return bytes_/stereo_frame_bytes;}
+    void clear(){q_.clear();offset_=0;bytes_=0;}
+    Bytes pop(){
+        if(q_.empty())return {};
+        auto b=std::move(q_.front());q_.pop_front();
+        bytes_-=b.size()-offset_;
+        if(offset_){b.erase(b.begin(),b.begin()+static_cast<std::ptrdiff_t>(offset_));offset_=0;}
+        return b;
+    }
+    size_t read(uint8_t* out,size_t n){
+        if(n%stereo_frame_bytes)throw std::runtime_error("unaligned stereo queue read");
+        size_t used=0;
+        while(used<n&&!q_.empty()){
+            auto& b=q_.front();size_t k=(std::min)(n-used,b.size()-offset_);
+            std::memcpy(out+used,b.data()+offset_,k);used+=k;offset_+=k;bytes_-=k;
+            if(offset_==b.size()){q_.pop_front();offset_=0;}
+        }
+        return used;
+    }
+};
 enum class Kind:uint8_t { Playback=1, Mic=2, Desired=3, Status=4 };
 struct Header { Kind kind; uint8_t channels; uint16_t frames; uint32_t seq; };
 inline bool valid(const Header& h){
@@ -73,4 +130,12 @@ public:
     void accept(uint32_t value){if(value!=next_)throw std::runtime_error("non-contiguous PCM sequence");++next_;}
     uint32_t take(){return next_++;}
 };
+// Called only when the previous pending wire packet is completely sent.
+// Dropped/cleared queue entries never consume a sequence number.
+inline Bytes take_playback_packet(Queue& queue, Sequence& outgoing, uint16_t& frames){
+    Bytes samples=queue.pop();
+    frames=static_cast<uint16_t>(samples.size()/stereo_frame_bytes);
+    if(samples.empty())return {};
+    return packet({Kind::Playback,2,frames,outgoing.take()},samples.data());
+}
 }

@@ -47,11 +47,37 @@ final class NumericIp {
      * preexisting asynchronous platform path for a syntactically valid scoped IPv6. */
     static boolean canResolveHost(String value) {
         if (value == null || value.isEmpty()) return false;
-        if (value.indexOf(':') < 0 && value.indexOf('[') < 0 && value.indexOf(']') < 0) return true;
+        if (value.indexOf(':') < 0 && value.indexOf('[') < 0 && value.indexOf(']') < 0)
+            return value.indexOf('%')<0&&(!looksNumericV4(value)||parseV4(value)!=null);
         String s = unbracket(value);
         int zone = s.indexOf('%');
         return zone > 0 && zone < s.length() - 1 && s.indexOf('%', zone + 1) < 0
-                && s.indexOf('[') < 0 && s.indexOf(']') < 0 && parseV6(s.substring(0, zone)) != null;
+                && s.indexOf('[') < 0 && s.indexOf(']') < 0 && validZone(s.substring(zone+1))
+                && parseV6(s.substring(0, zone)) != null;
+    }
+
+    private static boolean validZone(String zone) {
+        if(zone.isEmpty()||zone.length()>64||zone.charAt(0)=='.'||zone.charAt(0)=='-'||zone.charAt(0)=='_'
+                ||zone.endsWith(".")||zone.endsWith("-")||zone.contains(".."))return false;
+        for(int i=0;i<zone.length();i++){
+            char c=zone.charAt(i);
+            if(!((c>='0'&&c<='9')||(c>='a'&&c<='z')||(c>='A'&&c<='Z')||c=='_'||c=='-'||c=='.'))return false;
+        }
+        return true;
+    }
+
+    /** Reject ambiguous historic inet_aton decimal/octal/hex forms before platform DNS. */
+    private static boolean looksNumericV4(String value) {
+        for(String part:value.split("\\.",-1)){
+            int start=0;
+            boolean hexPart=part.length()>=2&&part.charAt(0)=='0'&&(part.charAt(1)=='x'||part.charAt(1)=='X');
+            if(hexPart)start=2;
+            for(int i=start;i<part.length();i++){
+                char c=part.charAt(i);
+                if(hexPart?hex(c)<0:(c<'0'||c>'9'))return false;
+            }
+        }
+        return true;
     }
 
     private static String unbracket(String value) {

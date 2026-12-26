@@ -9,6 +9,7 @@ using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
+using Microsoft.Win32.SafeHandles;
 
 // Experimental only. FFmpeg tee writes a flushed framecrc record and then its
 // flushed Annex B packet into the same stdout pipe. Never guess TCP boundaries.
@@ -19,7 +20,7 @@ public static class VrfusionFrameMarker
     static readonly byte[] HevcAud = {0, 0, 0, 1, 0x46, 1, 0x50};
     static readonly Regex Record = new Regex(
         @"^0, *-?\d+, *-?\d+, *\d+, *(\d+), *0x([0-9a-fA-F]{8})(?:,.*)?$",
-        RegexOptions.CultureInvariant);
+        RegexOptions.CultureInvariant | RegexOptions.Compiled);
 
     // The launcher gives us the fresh, exclusively owned Process stdout;
     // it does not read or dispose it until this task has joined. WinPS 5.1
@@ -32,6 +33,12 @@ public static class VrfusionFrameMarker
         readonly SafeHandle pipe;
         readonly bool asynchronous;
         readonly CancellationToken cancellation;
+        readonly byte[] scratch;
+        GCHandle scratchPin;
+        WaitHandle timer;
+        WaitHandle[] waits;
+        bool timerAttempted;
+        bool disposed;
 
         [DllImport("kernel32.dll", SetLastError = true)]
         static extern uint GetFileType(SafeHandle file);
@@ -44,6 +51,63 @@ public static class VrfusionFrameMarker
         static extern bool ReadFile(SafeHandle file, IntPtr buffer, uint size,
             out uint read, IntPtr overlapped);
 
+        // A per-reader high-resolution waitable timer avoids changing the
+        // system-wide timer period. Unsupported Windows versions fall back
+        // to the existing cancellation-aware wait.
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern SafeWaitHandle CreateWaitableTimerEx(IntPtr attributes, string name, uint flags, uint access);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        static extern bool SetWaitableTimer(SafeWaitHandle timer, ref long dueTime, int period,
+            IntPtr completion, IntPtr argument, bool resume);
+
+        sealed class PipeWaitTimer : WaitHandle {
+            public PipeWaitTimer(SafeWaitHandle handle) { SafeWaitHandle = handle; }
+        }
+
+        void WaitForData()
+        {
+            if (!timerAttempted)
+            {
+                timerAttempted = true;
+                SafeWaitHandle handle = null;
+                WaitHandle candidateTimer = null;
+                try
+                {
+                    handle = CreateWaitableTimerEx(IntPtr.Zero, null, 2, 0x00100002); // high resolution, synchronize + modify
+                    if (handle != null && !handle.IsInvalid)
+                    {
+                        candidateTimer = new PipeWaitTimer(handle);
+                        handle = null; // ownership transferred
+                        // Publish only after every allocation succeeds. The optional
+                        // high-resolution timer must never outlive a failed wait array.
+                        var candidateWaits = new WaitHandle[] { cancellation.WaitHandle, candidateTimer };
+                        waits = candidateWaits;
+                        timer = candidateTimer;
+                        candidateTimer = null;
+                    }
+                }
+                catch (EntryPointNotFoundException) { }
+                catch (OutOfMemoryException) { } // optional optimization; use the bounded fallback
+                finally
+                {
+                    if (candidateTimer != null) candidateTimer.Dispose();
+                    if (handle != null) handle.Dispose();
+                }
+            }
+            if (timer != null)
+            {
+                long due = -10000; // relative 1 ms, units 100 ns
+                if (SetWaitableTimer(timer.SafeWaitHandle, ref due, 0, IntPtr.Zero, IntPtr.Zero, false))
+                {
+                    WaitHandle.WaitAny(waits);
+                    return;
+                }
+                timer.Dispose(); timer = null; waits = null;
+            }
+            cancellation.WaitHandle.WaitOne(1);
+        }
+
         public ProcessOutputReader(Stream source, CancellationToken cancellation)
         {
             this.source = source;
@@ -55,12 +119,20 @@ public static class VrfusionFrameMarker
             else throw new NotSupportedException("Expected fresh redirected process stdout.");
             if (pipe.IsInvalid || pipe.IsClosed || GetFileType(pipe) != FileTypePipe)
                 throw new NotSupportedException("Expected a valid process stdout pipe.");
+            if (!asynchronous)
+            {
+                // One bounded pin for the adapter lifetime. The caller's
+                // adaptive frame buffer can grow without reallocating pins.
+                scratch = new byte[64 * 1024];
+                scratchPin = GCHandle.Alloc(scratch, GCHandleType.Pinned);
+            }
         }
 
-        static bool IsPipeEof(int error) { return error == 109 || error == 233; }
+        static bool IsPipeEof(int error) { return error == 109 || error == 232 || error == 233; }
 
         public override int Read(byte[] buffer, int offset, int count)
         {
+            if (disposed) throw new ObjectDisposedException("ProcessOutputReader");
             if (buffer == null) throw new ArgumentNullException("buffer");
             if (offset < 0 || count < 0 || offset > buffer.Length - count)
                 throw new ArgumentOutOfRangeException();
@@ -90,28 +162,37 @@ public static class VrfusionFrameMarker
                     cancellation.ThrowIfCancellationRequested();
                     uint received;
                     int error = 0;
-                    var pin = GCHandle.Alloc(buffer, GCHandleType.Pinned);
-                    try
-                    {
-                        if (!ReadFile(pipe, IntPtr.Add(pin.AddrOfPinnedObject(), offset),
-                            Math.Min((uint)count, available), out received, IntPtr.Zero))
-                            error = Marshal.GetLastWin32Error();
-                    }
-                    finally { pin.Free(); }
+                    if (!ReadFile(pipe, scratchPin.AddrOfPinnedObject(),
+                        Math.Min((uint)Math.Min(count, scratch.Length), available), out received, IntPtr.Zero))
+                        error = Marshal.GetLastWin32Error();
                     cancellation.ThrowIfCancellationRequested();
                     if (error != 0)
                     {
                         if (IsPipeEof(error)) return 0;
                         throw new IOException("Cannot read FFmpeg stdout pipe.", new Win32Exception(error));
                     }
-                    if (received != 0) return (int)received;
+                    if (received != 0)
+                    {
+                        Buffer.BlockCopy(scratch, 0, buffer, offset, (int)received);
+                        return (int)received;
+                    }
                     // A successful zero-byte pipe read is not proof of EOF.
                 }
-                cancellation.WaitHandle.WaitOne(1);
+                WaitForData();
             }
         }
 
-        // The launcher, not this adapter, owns the stream/handle.
+        // The launcher, not this adapter, owns the stream/pipe handle.
+        protected override void Dispose(bool disposing)
+        {
+            if (!disposed)
+            {
+                disposed = true;
+                if (scratchPin.IsAllocated) scratchPin.Free();
+                if (disposing && timer != null) { timer.Dispose(); timer = null; waits = null; }
+            }
+            base.Dispose(disposing);
+        }
         public override bool CanRead { get { return true; } }
         public override bool CanSeek { get { return false; } }
         public override bool CanWrite { get { return false; } }
@@ -144,13 +225,17 @@ public static class VrfusionFrameMarker
         return Task.Factory.StartNew(() =>
         {
             CancellationTokenRegistration registration = default(CancellationTokenRegistration);
+            ProcessOutputReader adapter = null;
             try
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 registration = cancellationToken.Register(() => { try { destination.Close(); } catch (ObjectDisposedException) { } });
                 cancellationToken.ThrowIfCancellationRequested();
                 if (processOutput && Environment.OSVersion.Platform == PlatformID.Win32NT)
-                    source = new ProcessOutputReader(source, cancellationToken);
+                {
+                    adapter = new ProcessOutputReader(source, cancellationToken);
+                    source = adapter;
+                }
                 var connect = destination.ConnectAsync(host, port);
                 connect.ContinueWith(t => { var _ = t.Exception; },
                     TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously);
@@ -169,7 +254,10 @@ public static class VrfusionFrameMarker
                     cancellationToken.ThrowIfCancellationRequested();
                 throw;
             }
-            finally { registration.Dispose(); }
+            finally {
+                try { if (adapter != null) adapter.Dispose(); }
+                finally { registration.Dispose(); }
+            }
         }, cancellationToken, TaskCreationOptions.LongRunning, TaskScheduler.Default);
     }
 

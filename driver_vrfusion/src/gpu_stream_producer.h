@@ -130,12 +130,14 @@ public:
         LONG status=Load32(&state->status);
         if(status==kStopped||status==kInitializing)return false;
         if(!supported||rawReaders){Stop();return false;}
-        // Epoch is published by parent as soon as the standby transition occurs.
-        // Never overwrite a newer epoch with stale data from capture.
+        // The heartbeat belongs to the live producer, independently of the
+        // capture epoch. A concurrent standby transition must not suppress it.
+        const uint64_t now=GetTickCount64();
+        Store64(&state->producerHeartbeatMs,now);
+        // Never overwrite/activate from a stale capture epoch.
         if(uint64_t(Load64(&state->epoch))!=epoch)return false;
         const LONG pid=Load32(&state->consumerPid);
-        const uint64_t now=GetTickCount64(),hb=Load64(&state->consumerHeartbeatMs);
-        Store64(&state->producerHeartbeatMs,now);
+        const uint64_t hb=Load64(&state->consumerHeartbeatMs);
         const bool reader=pid!=0 && hb!=0 && now>=hb && now-hb<=kHeartbeatTimeoutMs;
         if(status==kActive){
             if(!reader||pid!=activePid||rawReaders){Stop();return false;}

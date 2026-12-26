@@ -1,6 +1,8 @@
 package com.vrfusion.tracker;
 
 import java.math.BigDecimal;
+import java.util.function.Supplier;
+import java.util.function.LongSupplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -10,6 +12,34 @@ final class DisplayRefreshTelemetry {
             "DISPLAY_CONTROLS:SHIFT=(0|-?(?:[1-9][0-9]?|100));CAM_MODE=([0-4]);CAM_READY=([01])");
 
     private DisplayRefreshTelemetry() {}
+
+    /** Service-owned short-lived capability cache. Platform calls run outside the lock;
+     * a display/power event invalidating an in-flight read prevents its publication. */
+    static final class TimedCache<T> {
+        private final long ttlMs;
+        private long generation,sampledAt,nextRead,publishedRead;
+        private T value;
+        TimedCache(long ttlMs){if(ttlMs<=0)throw new IllegalArgumentException("TTL");this.ttlMs=ttlMs;}
+        synchronized void invalidate(){generation++;value=null;}
+        T get(LongSupplier clock,Supplier<T> read){
+            for(int attempt=0;attempt<2;attempt++){
+                final long epoch,ticket,now;
+                synchronized(this){
+                    now=clock.getAsLong(); // sample again on an invalidation retry
+                    if(value!=null&&now<sampledAt)return null;
+                    if(value!=null&&now-sampledAt<ttlMs)return value;
+                    epoch=generation;ticket=++nextRead;
+                }
+                T observed=read.get();
+                synchronized(this){
+                    if(epoch!=generation)continue; // one fresh read after an invalidation, never livelock
+                    if(ticket<publishedRead)return value; // even equal-ms calls retain the newer read
+                    publishedRead=ticket;value=observed;sampledAt=now;return value;
+                }
+            }
+            return null;
+        }
+    }
 
     static float validHz(float sample) {
         return sample > 0f && !Float.isInfinite(sample) && !Float.isNaN(sample) ? sample : 0f;

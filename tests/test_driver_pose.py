@@ -15,29 +15,27 @@ def section(start, end):
     return src[src.index(start):src.index(end, src.index(start))]
 
 
-phone = section("class PhoneFrameGate {", "class CVRFusionMirrorPresenter")
-slerp = section("static vr::HmdQuaternion_t SlerpQuat(", "static std::string g_phoneSenderIp")
-pose = section("struct PoseInterpolator {", "class CVRFusionHMD").replace(
-    "std::chrono::steady_clock", "FixtureClock"
-)
 hmd = section("class CVRFusionHMD", "bool ReceiveImu(")
 hmd = hmd[hmd.index("DriverPose_t GetPose() override"):].replace(" override", "")
 presence = section("    void RefreshPhonePresence(uint64_t nowMs)", "    void UpdatePosition(float px")
 flip = section("if (hmdHorizValid &&", "g_isFacingBack.store(s_isFacingBack);")
 raw_fwd = section("// Raw Kinect upper-body forward before swap,", "g_isFacingBack.store(s_isFacingBack);")
 yaw = section("if (g_autoYawDriftFix.load() &&", "// Helper: build full 3D orientation")
-frozen_pose = section("static bool TryFrozenFbtPose(size_t index,vr::DriverPose_t& pose) {", "static bool SaveFbtProfileLocked")
+frozen_pose = section("static bool TryFrozenFbtPose(size_t index,vr::DriverPose_t& pose) {", "// Caller holds the pose mutex.")
+fbt_persistence = section("static bool SaveFbtOffsets(", "static bool FbtDiagnosticFresh") + section("static void InvalidateFbtProfileWriteLocked(", "static std::atomic<bool>  g_kinectAutoTilt")
 pad_globals = section("static std::atomic<float> g_stickDeadzone", "static std::atomic<float> g_hapticStrength")
 pad_globals += section("static std::atomic<int>  g_stickAxisMap", "static void ResetPadMapDefaults")
 pad_input = section("    void UpdateFromXInput(", "    bool IsActivated() const")
 pad_members = section("    std::mutex m_inputMutex;", "\n};")
 pad_publish = section("static void PublishGamepadInputs(", "static void GamepadThread()")
-tilt_mailbox = section("static void CompleteKinectTiltRequest(", "static void KinectElevationThread(")
+tracker_updates = section("    void UpdateMeasuredLeg(uint64_t frameMs,", "    bool IsActivated() const")
 display_protocol = section("static void ExpirePhoneImuSessionLocked(", "static void UdpReceiverThread()")
 
 fixture = r'''
+#include <algorithm>
 #include <atomic>
 #include <cassert>
+#include <stdexcept>
 #include <chrono>
 #include <cmath>
 #include <limits>
@@ -47,31 +45,35 @@ fixture = r'''
 #include "hmd_imu.h"
 #include "imu_session.h"
 #include "display_settings_command.h"
+#include "driver_command_dispatch.h"
+#include <cstring>
+#include <array>
+#include <string>
+#include <vector>
 #include "fbt_calibration.h"
 #include "floor_geometry.h"
 
-enum { TrackingResult_Uninitialized = 1, TrackingResult_Running_OK = 200, TrackingResult_Running_OutOfRange = 201 };
-enum { VREvent_TrackedDeviceUserInteractionStarted = 103, VREvent_TrackedDeviceUserInteractionEnded = 104,
-       VREvent_EnterStandbyMode = 106, VREvent_LeaveStandbyMode = 107 };
-constexpr uint32_t k_unTrackedDeviceIndexInvalid = 0xffffffffu;
-struct VREvent_t { uint32_t eventType, trackedDeviceIndex; };
+#include "mirror_lifecycle.h"
+#include "kinect_tilt_mailbox.h"
+#include "pose_math.h"
+using vr::TrackingResult_Uninitialized;
+using vr::TrackingResult_Running_OK;
+using vr::TrackingResult_Running_OutOfRange;
+using vr::VREvent_TrackedDeviceUserInteractionStarted;
+using vr::VREvent_TrackedDeviceUserInteractionEnded;
+using vr::VREvent_EnterStandbyMode;
+using vr::VREvent_LeaveStandbyMode;
+using vr::k_unTrackedDeviceIndexInvalid;
 
-namespace vr {
-struct HmdQuaternion_t { double w, x, y, z; };
-struct DriverPose_t {
-    double vecPosition[3], vecVelocity[3], vecAngularVelocity[3], poseTimeOffset;
-    HmdQuaternion_t qRotation, qWorldFromDriverRotation, qDriverFromHeadRotation;
-    bool poseIsValid, deviceIsConnected, shouldApplyHeadModel, willDriftInYaw;
-    int result;
-};
-}
 struct FixtureClock {
     using time_point = std::chrono::steady_clock::time_point;
     inline static time_point value{};
     static time_point now() { return value; }
     static void step(int milliseconds) { value += std::chrono::milliseconds(milliseconds); }
 };
-''' + phone + slerp + pose + r'''
+using FixturePoseInterpolator = BasicPoseInterpolator<FixtureClock>;
+using FixtureMeasuredKinectLeg = BasicMeasuredKinectLeg<FixturePoseInterpolator>;
+
 static bool near(double actual, double expected, double tolerance = 0.0001) {
     return std::abs(actual - expected) < tolerance;
 }
@@ -88,7 +90,103 @@ static void SyncFbtFreezeActiveLocked() {
 }
 static vrfusion::FbtProfile g_fbtProfile;
 static vrfusion::FbtOffsets g_fbtOffsets;
-''' + frozen_pose + r'''
+static std::mutex g_fbtSettingsMutex;
+static uint64_t g_fbtProfileRevision=0,g_fbtOffsetRevision=0;
+static bool g_fbtProfileSaving=false;
+static vrfusion::FbtAuto g_fbtAuto;
+static const char* g_fbtOffsetStatus="idle";
+static int g_fbtDiagnostic=0;
+enum EVRSettingsError { VRSettingsError_None, VRSettingsError_WriteFailed };
+struct FakeFbtSettings {
+    bool fail=false;
+    unsigned writes=0,reads=0;
+    vrfusion::FbtProfile expectedProfile{};
+    vrfusion::FbtOffsets expectedOffsets{};
+    std::string storedProfile,storedOffsets;
+    void ProbeLocks() {
+        std::thread probe([&]{
+            bool gotPose=g_fbtMutex.try_lock();
+            assert(gotPose); // production writer never holds the pose mutex
+            assert(g_fbtProfile==expectedProfile && g_fbtOffsets==expectedOffsets);
+            g_fbtMutex.unlock();
+            bool gotSettings=g_fbtSettingsMutex.try_lock();
+            if(gotSettings)g_fbtSettingsMutex.unlock();
+            assert(!gotSettings); // serialize competing settings/lifecycle writes
+        });
+        probe.join();
+    }
+    void SetString(const char*,const char* key,const char* value,EVRSettingsError* error) {
+        ProbeLocks();++writes;
+        if(fail){*error=VRSettingsError_WriteFailed;return;}
+        if(std::string(key)=="fbt_profile_v1")storedProfile=value;
+        else {assert(std::string(key)=="fbt_offsets_cm_v1");storedOffsets=value;}
+        *error=VRSettingsError_None;
+    }
+    void GetString(const char*,const char* key,char* out,size_t size,EVRSettingsError* error) {
+        ProbeLocks();++reads;
+        const auto& text=std::string(key)=="fbt_profile_v1"?storedProfile:storedOffsets;
+        assert(text.size()<size);std::memcpy(out,text.c_str(),text.size()+1);
+        *error=VRSettingsError_None;
+    }
+};
+static FakeFbtSettings fixtureFbtSettings;
+static FakeFbtSettings* VRSettings(){return &fixtureFbtSettings;}
+''' + frozen_pose + fbt_persistence + r'''
+static void testFbtPersistenceWithoutPoseLock() {
+    using namespace vrfusion;
+    const FbtProfile initial{{1,2,3,4,5,6,7,8}},candidate{{2,3,4,5,6,7,8,9}},newer{{5,5,5,5,5,5,5,5}};
+    g_fbtProfile=initial;g_fbtOffsets={};g_fbtAuto.status=FbtStatus::Ready;
+    fixtureFbtSettings.expectedProfile=initial;fixtureFbtSettings.expectedOffsets={};
+    uint64_t revision=0;
+    {
+        std::lock_guard<std::mutex> poseLock(g_fbtMutex);
+        revision=BeginFbtProfileWriteLocked();
+        assert(g_fbtProfileSaving && g_fbtProfile==initial);
+    }
+    assert(SaveFbtAutoCandidate(candidate,revision));
+    assert(!g_fbtProfileSaving && g_fbtProfile==candidate && g_fbtAuto.status==FbtStatus::Ready);
+    assert(fixtureFbtSettings.storedProfile==FormatFbtProfile(candidate));
+    fixtureFbtSettings.expectedProfile=candidate;
+    // A real later lifecycle transition invalidates an older captured candidate.
+    {
+        std::lock_guard<std::mutex> poseLock(g_fbtMutex);
+        revision=BeginFbtProfileWriteLocked();
+    }
+    {
+        std::lock_guard<std::mutex> settings(g_fbtSettingsMutex);
+        {
+            std::lock_guard<std::mutex> poseLock(g_fbtMutex);
+            InvalidateFbtProfileWriteLocked();g_fbtAuto={};
+        }
+        assert(WriteFbtProfileWithSettingsLock(newer));
+    }
+    const auto writes=fixtureFbtSettings.writes;
+    assert(!SaveFbtAutoCandidate(initial,revision) && fixtureFbtSettings.writes==writes);
+    assert(g_fbtProfile==newer && fixtureFbtSettings.storedProfile==FormatFbtProfile(newer));
+    fixtureFbtSettings.expectedProfile=newer;fixtureFbtSettings.fail=true;
+    {
+        std::lock_guard<std::mutex> poseLock(g_fbtMutex);
+        g_fbtAuto.status=FbtStatus::Ready;revision=BeginFbtProfileWriteLocked();
+    }
+    assert(!SaveFbtAutoCandidate(candidate,revision));
+    assert(g_fbtProfile==newer && !g_fbtProfileSaving && g_fbtAuto.status==FbtStatus::SaveError);
+    assert(fixtureFbtSettings.storedProfile==FormatFbtProfile(newer));
+
+    FbtOffsets offsets{};offsets[3]={10,0,-5};
+    const auto offsetRevision=g_fbtOffsetRevision;
+    assert(!SaveFbtOffsets(offsets));
+    assert(g_fbtOffsets==FbtOffsets{} && g_fbtOffsetRevision==offsetRevision);
+    fixtureFbtSettings.fail=false;g_fbtDiagnostic=1;
+    assert(SaveFbtOffsets(offsets));
+    assert(g_fbtOffsets==offsets && g_fbtOffsetRevision==offsetRevision+1 && g_fbtDiagnostic==0);
+    assert(fixtureFbtSettings.storedOffsets==FormatFbtOffsets(offsets));
+    fixtureFbtSettings.expectedOffsets=offsets;
+    LoadFbtProfile();
+    assert(fixtureFbtSettings.reads==2 && g_fbtProfile==newer && g_fbtOffsets==offsets);
+    assert(!g_fbtProfileSaving && g_fbtAuto.status==FbtStatus::Idle);
+    g_fbtProfile={};g_fbtOffsets={}; // isolate subsequent existing fixture
+}
+
 static void testFrozenDriverEntryPoint() {
     using namespace vrfusion;
     g_fbtFreeze.status=FbtFreezeStatus::Frozen;g_fbtFreeze.renewedAt=1000;
@@ -180,7 +278,7 @@ static void testKinectSilenceExpiresWithoutEmptyFrames() {
 }
 
 static void testPose() {
-    PoseInterpolator p;
+    FixturePoseInterpolator p;
     vr::DriverPose_t output{};
     const vr::HmdQuaternion_t identity{1, 0, 0, 0};
     const vr::HmdQuaternion_t turn{0.707106781187, 0, 0.707106781187, 0};
@@ -219,7 +317,7 @@ static void testPose() {
     p.OnKinectSample(3, 1, 2, identity, false, true, 6);
     p.FillPose(output);
     assert(near(output.vecPosition[0], 3) && near(output.vecVelocity[0], 0));
-    PoseInterpolator sp;
+    FixturePoseInterpolator sp;
     sp.OnKinectSample(0, 1, 2, identity, false, true, 6);
     FixtureClock::step(33);
     sp.OnKinectSample(5.0f, 1, 2, identity, false, true, 6);
@@ -241,7 +339,7 @@ static void testPose() {
     sp.OnKinectSample(5.0f, 1, 2, identity, false, true, 6);
     sp.FillPose(output);
     assert(near(output.vecPosition[0], 5.0) && near(output.vecVelocity[0], 0));
-    PoseInterpolator rot;
+    FixturePoseInterpolator rot;
     const vr::HmdQuaternion_t smallTurn{std::cos(0.1), 0, std::sin(0.1), 0};
     rot.OnKinectSample(0, 1, 2, identity, false, true, 6);
     FixtureClock::step(33);
@@ -257,7 +355,7 @@ static void testPose() {
 struct FacingFixture {
     bool s_isFacingBack = false;
     int s_flipConfirmFrames = 0;
-    bool step(float dot, bool valid = true, bool hmdLive = true) {
+    bool step(float inputDot, bool valid = true, bool hmdLive = true) {
         const bool hmdHorizValid = valid;
         constexpr int NUI_SKELETON_POSITION_TRACKED = 1;
         const int st_lsh = 1, st_rsh = 1;
@@ -266,7 +364,7 @@ struct FacingFixture {
         const float rawShHorizLen = std::hypot(rshoulder.x - lshoulder.x, rshoulder.z - lshoulder.z);
 
         const float rawBodyFwdX = 0, rawBodyFwdZ = -1;
-        const float hmdUnitX = std::sqrt(1.0f - dot * dot), hmdUnitZ = -dot;
+        const float hmdUnitX = std::sqrt(1.0f - inputDot * inputDot), hmdUnitZ = -inputDot;
 ''' + flip + r'''
         return s_isFacingBack;
     }
@@ -333,10 +431,10 @@ static void testFacingNeedsFreshImu() {
     assert(!f.step(0.6f)); // The original exit rule still needs six fresh observations.
 }
 
-float yawStep(float correction, float bYaw, float hYaw, float hmdGyroMag = 0,
+float yawStep(float correction, float inputBodyYaw, float inputHmdYaw, float hmdGyroMag = 0,
               bool tracked = true, bool s_isFacingBack = false, bool enabled = true,
               bool hmdLive = true) {
-    std::atomic<float> g_hmdYawCorrectionRad{correction};
+    const auto previousCorrection=g_hmdYawCorrectionRad.exchange(correction);
     std::atomic<bool> g_autoYawDriftFix{enabled};
     constexpr int NUI_SKELETON_POSITION_TRACKED = 1;
     const int st_lsh = 1, st_rsh = 1, st_head = int(tracked);
@@ -345,11 +443,11 @@ float yawStep(float correction, float bYaw, float hYaw, float hmdGyroMag = 0,
     const float rawShHorizLen = std::hypot(rshoulder.x - lshoulder.x, rshoulder.z - lshoulder.z);
     const bool hmdHorizValid = true;
     const float hmdFwdY = 0;
-    const float rawBodyFwdX = -std::sin(bYaw), rawBodyFwdZ = -std::cos(bYaw);
-    hYaw += correction; // GetRawRotation() returns the world-corrected quaternion.
-    const float hmdUnitX = -std::sin(hYaw), hmdUnitZ = -std::cos(hYaw);
+    const float rawBodyFwdX = -std::sin(inputBodyYaw), rawBodyFwdZ = -std::cos(inputBodyYaw);
+    inputHmdYaw += correction; // GetRawRotation() returns the world-corrected quaternion.
+    const float hmdUnitX = -std::sin(inputHmdYaw), hmdUnitZ = -std::cos(inputHmdYaw);
 ''' + yaw + r'''
-    return g_hmdYawCorrectionRad.load();
+    return g_hmdYawCorrectionRad.exchange(previousCorrection);
 }
 static void testYaw() {
     assert(yawStep(0, 0.15f, 0.0f) > 0);
@@ -505,23 +603,96 @@ static void testPadInputSourceChanges() {
     g_ctrlLeft=nullptr;g_ctrlRight=nullptr;
 }
 
-''' + tilt_mailbox + r'''
+
 static void testKinectTiltMailbox() {
-    std::atomic<long> pending{12}, angle{0};
-    const long moving=pending.load();
-    pending.store(-8); // new manual request during motor settle
-    CompleteKinectTiltRequest(pending,moving);
-    assert(pending.load()==-8);
-    assert(!QueueKinectAutoTilt(pending,0));
-    assert(pending.load()==-8);
-    CompleteKinectTiltRequest(pending,-8);
-    assert(pending.load()==-999);
-    assert(QueueKinectAutoTilt(pending,0));
-    assert(pending.load()==0);
+    KinectTiltMailbox mailbox;
+    std::atomic<long> angle{0};
+    assert(mailbox.QueueManual(12));
+    const auto moving=mailbox.Claim();
+    assert(mailbox.ConfirmDispatch(moving));
+    assert(mailbox.QueueManual(-8)); // new manual request during motor settle
+    mailbox.Complete(moving);
+    assert(mailbox.Pending()==-8 && !mailbox.ConfirmDispatch(moving));
+    assert(!mailbox.QueueAuto(0));
+    const auto second=mailbox.Claim();
+    mailbox.Complete(second);
+    assert(mailbox.Pending()==-999);
+    assert(mailbox.QueueAuto(0));
+    const auto old=mailbox.Claim();
+    mailbox.SetLocked(true);
+    assert(mailbox.Locked() && mailbox.Pending()==-999);
+    assert(!mailbox.QueueManual(12) && !mailbox.QueueAuto(0) && !mailbox.QueueRelative(3,0));
+    assert(!mailbox.ConfirmDispatch(old));
+    mailbox.ToggleLock();
+    assert(!mailbox.Locked() && mailbox.Pending()==-999);
+    assert(mailbox.QueueAuto(0));
+    const auto replacement=mailbox.Claim();
+    mailbox.Complete(old); // same target, different generation
+    assert(mailbox.Pending()==0 && mailbox.ConfirmDispatch(replacement));
+    mailbox.Complete(replacement);
+    assert(mailbox.QueueRelative(3,26) && mailbox.Pending()==27);
+    assert(mailbox.QueueRelative(-3,0) && mailbox.Pending()==24);
+    mailbox.ToggleLock();
+    assert(mailbox.Locked() && mailbox.Pending()==-999);
+    mailbox.SetLocked(false);
+    auto idle=mailbox.Claim();
+    assert(mailbox.QueueRelative((std::numeric_limits<long>::max)(),27)&&mailbox.Pending()==27);
+    assert(!mailbox.PublishIdleAngle(idle,angle,-5));
+    assert(mailbox.QueueRelative((std::numeric_limits<long>::min)(),27)&&mailbox.Pending()==-27);
+    mailbox.Complete(mailbox.Claim());idle=mailbox.Claim();
+    assert(mailbox.PublishIdleAngle(idle,angle,0));
     RecordKinectTiltCommandResult(angle,12,false);
     assert(angle.load()==0);
     RecordKinectTiltCommandResult(angle,12,true);
     assert(angle.load()==12);
+}
+
+static void testSynchronizedTimerAndWorkerRestart() {
+    SynchronizedHandle<int> timer;
+    timer.CreateIfEmpty([]{return 17;});
+    timer.CreateIfEmpty([]{return 42;});
+    std::atomic<bool> inside{false}, release{false}, closeAttempt{false}, closed{false};
+    std::thread waiter([&]{
+        assert(timer.WithHandle([&](int h){
+            assert(h==17);inside=true;
+            while(!release.load())std::this_thread::yield();
+            assert(!closed.load());return true;
+        }));
+    });
+    while(!inside.load())std::this_thread::yield();
+    std::thread closer([&]{
+        closeAttempt=true;
+        timer.CloseHandleIfPresent([&](int h){assert(h==17);closed=true;});
+    });
+    while(!closeAttempt.load())std::this_thread::yield();
+    assert(!closed.load());release=true;waiter.join();closer.join();
+    assert(closed.load() && !timer.WithHandle([](int){assert(false);return true;}));
+    timer.CloseHandleIfPresent([](int){assert(false);});
+    timer.CreateIfEmpty([]{return 31;});assert(timer.WithHandle([](int h){return h==31;}));
+
+    MirrorWorkerLifecycle life;
+    std::atomic<bool> running{false};
+    std::thread worker;
+    int launches=0,joined=0;
+    auto reap=[&]{running=false;if(worker.joinable()){worker.join();++joined;}};
+    auto launch=[&]{assert(!worker.joinable());++launches;worker=std::thread([&]{
+        while(running.load())std::this_thread::yield();
+    });};
+    using Result=MirrorWorkerLifecycle::StartResult;
+    assert(life.Start(running,reap,launch)==Result::Started);
+    assert(life.Start(running,reap,launch)==Result::AlreadyRunning && launches==1);
+    running=false; // D3D startup failure; old worker can still be joinable
+    assert(life.Start(running,reap,launch)==Result::Started && joined==1 && launches==2);
+    life.Stop(reap);assert(joined==2 && !worker.joinable() && !running.load());
+    assert(life.Start(running,reap,[&]{launch();throw std::runtime_error("fixture partial startup");})==Result::Failed);
+    assert(joined==3 && !worker.joinable() && !running.load());
+    assert(life.Start(running,reap,launch)==Result::Started);
+    life.Stop(reap);assert(joined==4);
+
+    const auto up=ElbowUpHint(.2f,.3f,.4f,.8f,-.6f);
+    const auto yawed=ElbowUpHint(.4f,.3f,-.2f,-.6f,-.8f);
+    assert(near(up.x,.32)&&near(up.y,.65)&&near(up.z,.31));
+    assert(near(yawed.x,up.z)&&near(yawed.y,up.y)&&near(yawed.z,-up.x));
 }
 
 static std::mutex g_imuSessionMutex;
@@ -605,13 +776,13 @@ static void testPhoneStandby() {
     assert(!gate.Set(Reason::Runtime, true));
     assert(!gate.Set(Reason::Runtime, false)); // Runtime wakes; HMD can still be asleep.
     assert(gate.Epoch() == asleepEpoch);
-    assert(!PhoneFrameGate::IsHmdWakeEvent({VREvent_LeaveStandbyMode, 8}, 9));
-    assert(!PhoneFrameGate::IsHmdWakeEvent({VREvent_LeaveStandbyMode, k_unTrackedDeviceIndexInvalid},
+    assert(!PhoneFrameGate::IsHmdWakeEvent({VREvent_LeaveStandbyMode, 8, 0.0f, {}}, 9));
+    assert(!PhoneFrameGate::IsHmdWakeEvent({VREvent_LeaveStandbyMode, k_unTrackedDeviceIndexInvalid, 0.0f, {}},
                                            k_unTrackedDeviceIndexInvalid));
-    assert(!PhoneFrameGate::IsHmdWakeEvent({VREvent_TrackedDeviceUserInteractionEnded, 9}, 9));
-    assert(!PhoneFrameGate::IsHmdWakeEvent({VREvent_EnterStandbyMode, 9}, 9));
-    assert(PhoneFrameGate::IsHmdWakeEvent({VREvent_LeaveStandbyMode, 9}, 9));
-    assert(PhoneFrameGate::IsHmdWakeEvent({VREvent_TrackedDeviceUserInteractionStarted, 9}, 9));
+    assert(!PhoneFrameGate::IsHmdWakeEvent({VREvent_TrackedDeviceUserInteractionEnded, 9, 0.0f, {}}, 9));
+    assert(!PhoneFrameGate::IsHmdWakeEvent({VREvent_EnterStandbyMode, 9, 0.0f, {}}, 9));
+    assert(PhoneFrameGate::IsHmdWakeEvent({VREvent_LeaveStandbyMode, 9, 0.0f, {}}, 9));
+    assert(PhoneFrameGate::IsHmdWakeEvent({VREvent_TrackedDeviceUserInteractionStarted, 9, 0.0f, {}}, 9));
 
     assert(gate.Set(Reason::Device, false));
     assert(step(110) == Output::Black); // Awake, no new capture.
@@ -693,11 +864,88 @@ static void testPhoneActivityAndHeadTranslation() {
     publish(true, 2.0f, 1.7f, 0.5f);
     assert(heldX == 2.0f);
 }
+struct FixtureTrackerUpdates {
+    std::mutex m_mutex;
+    std::atomic<bool> m_tracked{false};
+    std::atomic<bool> seated{false};
+    const std::atomic<bool>* m_legSeated=&seated;
+    FixturePoseInterpolator m_interp;
+    FixtureMeasuredKinectLeg m_leg;
+    bool m_xyzStrict=false;
+    uint64_t m_xyzLastMeasured=0;
+''' + tracker_updates + r'''
+};
+static void testTrackerAcceptance() {
+    const vr::HmdQuaternion_t identity{1,0,0,0},zero{0,0,0,0};
+    const float nan=std::numeric_limits<float>::quiet_NaN();
+    const auto at=[](uint64_t ms){fixtureTickMs=ms;FixtureClock::value=FixtureClock::time_point{}+std::chrono::milliseconds(ms);};
+    FixtureTrackerUpdates tracker;
+    at(100);tracker.UpdatePose(0,0,0,zero,true,false,false,true);
+    assert(!tracker.m_tracked && tracker.m_xyzLastMeasured==0);
+    at(133);tracker.UpdatePose(0,0,0,identity,true,false,false,true);
+    assert(tracker.m_tracked && tracker.m_xyzLastMeasured==133);
+    at(138);tracker.UpdatePose(1,0,0,identity,true,false,false,true);
+    assert(tracker.m_xyzLastMeasured==133);
+    at(166);tracker.UpdatePosition(nan,0,0,true);
+    assert(tracker.m_xyzLastMeasured==133 && tracker.m_tracked);
+    at(199);tracker.UpdatePosition(4,0,0,true);
+    assert(tracker.m_xyzLastMeasured==133 && tracker.m_tracked);
+    at(232);tracker.UpdatePosition(0,0,0,false);
+    assert(!tracker.m_tracked && tracker.m_xyzLastMeasured==0);
+    at(265);tracker.UpdatePosition(nan,0,0,true);
+    assert(!tracker.m_tracked && tracker.m_xyzLastMeasured==0);
+    at(298);tracker.UpdatePose(.1f,0,0,identity,true,false,true,true);
+    assert(tracker.m_tracked&&tracker.m_xyzLastMeasured==298);
+    at(331);tracker.UpdatePose(0,0,0,zero,true,false,true,true);
+    assert(!tracker.m_tracked&&tracker.m_xyzLastMeasured==0);
+
+    FixtureTrackerUpdates leg;
+    at(400);leg.UpdateMeasuredLeg(400,true,0,0,0,identity,false,true);
+    assert(leg.m_xyzLastMeasured==400);
+    at(433);leg.UpdateMeasuredLeg(433,true,20,0,0,identity,false,true);
+    assert(leg.m_xyzLastMeasured==400);
+    vr::DriverPose_t output{};
+    at(451);leg.m_leg.FillPose(leg.m_interp,output,451,true);
+    assert(leg.m_leg.Phase(451)==KinectLegPhase::Held && output.vecPosition[0]==0);
+    at(466);leg.UpdateMeasuredLeg(466,true,20,0,0,identity,false,true);
+    assert(leg.m_xyzLastMeasured==400 && leg.m_interp.outlierFrames==2);
+    leg.m_leg.FillPose(leg.m_interp,output,466,true);
+    assert(output.vecPosition[0]==0 && output.vecVelocity[0]==0);
+    at(499);leg.UpdateMeasuredLeg(499,true,20,0,0,identity,false,true);
+    assert(leg.m_xyzLastMeasured==499 && leg.m_interp.outlierFrames==0);
+    leg.m_leg.FillPose(leg.m_interp,output,499,true);
+    assert(output.vecPosition[0]==20 && output.vecVelocity[0]==0);
+    at(532);leg.UpdateMeasuredLeg(532,false,0,0,0,identity,false,true);
+    assert(leg.m_xyzLastMeasured==0);
+    at(565);leg.UpdateMeasuredLeg(565,true,2,0,0,identity,false,true);
+    assert(leg.m_xyzLastMeasured==565);
+    leg.seated=true;at(598);leg.UpdateMeasuredLeg(598,true,2,0,0,identity,false,true);
+    assert(leg.m_xyzLastMeasured==565 && leg.m_leg.Phase(598)==KinectLegPhase::Missing);
+}
+static void testPoseValidation() {
+    const vr::HmdQuaternion_t identity{1,0,0,0}, zero{0,0,0,0};
+    const float nan=std::numeric_limits<float>::quiet_NaN();
+    FixturePoseInterpolator p;FixtureMeasuredKinectLeg leg;vr::DriverPose_t output{};
+    const auto at=[](uint64_t ms){FixtureClock::value=FixtureClock::time_point{}+std::chrono::milliseconds(ms);};
+    at(0);assert(p.OnKinectSample(0,0,0,identity,false,true,4.5f));
+    at(33);assert(!p.OnKinectSample(20,0,0,identity,false,true,4.5f));
+    at(66);assert(!p.OnKinectSample(20,0,0,identity,true,true,4.5f));
+    assert(!p.OnKinectSample(nan,0,0,identity,false,true,4.5f));
+    assert(!p.OnKinectSample(1,0,0,zero,false,true,4.5f));
+    p.FillPose(output);assert(output.vecPosition[0]==0&&output.qRotation.w==1);
+    assert(SlerpQuat(identity,zero,.5f).w==1);
+    FixturePoseInterpolator l;at(100);leg.Update(l,100,true,true,0,0,0,identity);
+    at(105);leg.Update(l,105,true,true,1,0,0,identity);
+    at(133);leg.Update(l,133,true,true,20,0,0,identity);
+    assert(leg.Phase(149)==KinectLegPhase::Measured);
+    assert(leg.Phase(150)==KinectLegPhase::Held);
+    assert(leg.Phase(350)==KinectLegPhase::Expired);
+}
 static void testMeasuredKinectLeg() {
     using Phase = KinectLegPhase;
     const vr::HmdQuaternion_t identity{1, 0, 0, 0}, rotated{0.8, 0.0, 0.6, 0.0};
-    MeasuredKinectLeg leg, otherLeg;
-    PoseInterpolator current, legacy, other;
+    FixtureMeasuredKinectLeg leg, otherLeg;
+    FixturePoseInterpolator current, legacy, other;
     vr::DriverPose_t output{}, expected{};
     const auto at = [](uint64_t ms) { FixtureClock::value = FixtureClock::time_point{} + std::chrono::milliseconds(ms); };
 
@@ -791,11 +1039,11 @@ static void testMeasuredKinectLeg() {
 }
 
 int main() {
-    testHmdWorldAlignment(); testFrozenDriverEntryPoint();
+    testHmdWorldAlignment(); testFbtPersistenceWithoutPoseLock(); testFrozenDriverEntryPoint();
     testKinectSilenceExpiresWithoutEmptyFrames();
     testPose(); testFlip(); testMirrorFacingAndHypot(); testFacingNeedsFreshImu(); testYaw();
-    testPhoneSceneRate(); testPhoneCaptureAge(); testPresenceEntry(); testPhoneStandby(); testPhoneActivityAndHeadTranslation(); testMeasuredKinectLeg();
-    testPadInputSourceChanges(); testKinectTiltMailbox(); testDisplayLeaseDispatch();
+    testPhoneSceneRate(); testPhoneCaptureAge(); testPresenceEntry(); testPhoneStandby(); testPhoneActivityAndHeadTranslation(); testMeasuredKinectLeg(); testPoseValidation(); testTrackerAcceptance();
+    testPadInputSourceChanges(); testKinectTiltMailbox(); testSynchronizedTimerAndWorkerRestart(); testDisplayLeaseDispatch();
 }
 '''
 
@@ -813,10 +1061,10 @@ class DriverPoseTests(unittest.TestCase):
             source.write_text(fixture, encoding="utf-8")
             binary = path / ("pose-fixture.exe" if os.name == "nt" else "pose-fixture")
             if msvc:
-                flags = ["/nologo", "/std:c++17", "/EHsc", "/utf-8", f"/I{root / 'driver_vrfusion/src'}", str(source), f"/Fe:{binary}"]
+                flags = ["/nologo", "/W4", "/WX", "/std:c++17", "/EHsc", "/utf-8", f"/I{root / 'driver_vrfusion/src'}", f"/external:I{root / 'driver_vrfusion/openvr'}", "/external:W0", str(source), f"/Fe:{binary}"]
             else:
                 flags = ["-std=c++17", "-Wall", "-Wextra", "-Werror", "-pedantic", "-pthread",
-                         "-I", str(root / "driver_vrfusion/src"), str(source), "-o", str(binary)]
+                         "-I", str(root / "driver_vrfusion/src"), "-isystem", str(root / "driver_vrfusion/openvr"), str(source), "-o", str(binary)]
             subprocess.run([compiler, *flags], cwd=path, check=True)
             subprocess.run([binary], cwd=path, check=True)
 

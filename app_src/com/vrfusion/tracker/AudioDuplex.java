@@ -39,6 +39,7 @@ final class AudioDuplex implements AutoCloseable {
     private volatile Socket accepting;
     private volatile Connection current;
     AudioDuplex(VRFusionService service,InetAddress selectedPc,String token){this.service=service;this.selectedPc=selectedPc;this.token=token;this.lease=new PcTrackingLease.AudioLease(token,SystemClock.elapsedRealtime());}
+    static boolean captureUncertain(){return CAPTURE.uncertain();}
     boolean matches(String t,InetAddress pc){return fresh()&&token.equals(t)&&selectedPc.equals(pc);}
     private boolean fresh(){return !closed&&lease.live(SystemClock.elapsedRealtime());}
     boolean renew(String requested,long now){return !closed&&lease.renew(requested,now);}
@@ -81,7 +82,9 @@ final class AudioDuplex implements AutoCloseable {
 
     private final class Connection implements AutoCloseable {
         final Socket peer;final InputStream in;final OutputStream out;
-        final ArrayDeque<AudioWire.Packet> playback=new ArrayDeque<>(4), mic=new ArrayDeque<>(2);
+        final AudioWire.FrameQueue playback=new AudioWire.FrameQueue(4*AudioWire.MAX_FRAMES); // 40ms at 48kHz
+        final ArrayDeque<AudioWire.Packet> mic=new ArrayDeque<>(2);
+        final AudioWire.MicSequence micSequence=new AudioWire.MicSequence();
         final ArrayDeque<byte[]> freeMicBuffers=new ArrayDeque<>(3);
         int activeMicBytes;
         final byte[] readHeader=new byte[AudioWire.HEADER], writeHeader=new byte[AudioWire.HEADER];
@@ -90,11 +93,12 @@ final class AudioDuplex implements AutoCloseable {
         volatile int micChannels;
         final AudioWire.ControlState control=new AudioWire.ControlState();
         final AudioWire.PlaybackFreshness playbackProof=new AudioWire.PlaybackFreshness();
-        int lastStatus=-1,lastChannels=-1, nextPlaybackSequence, nextMicSequence;
+        int lastStatus=-1,lastChannels=-1, nextPlaybackSequence;
         long lastControlAt, lastStatusAt;
         Thread playThread,micThread,writerThread;
         Connection(Socket peer,InputStream in,OutputStream out){this.peer=peer;this.in=in;this.out=out;}
         void run()throws IOException {
+            if(closed||!fresh())return;
             writerThread=new Thread(this::writeLoop,"VRFusion-AudioWriter");
             playThread=new Thread(this::playLoop,"VRFusion-AudioPlayback");
             micThread=new Thread(this::micLoop,"VRFusion-AudioMic");
@@ -106,7 +110,7 @@ final class AudioDuplex implements AutoCloseable {
                 else if(packet.type==AudioWire.PLAYBACK){
                     if(packet.sequence!=nextPlaybackSequence++)throw new IOException("invalid playback sequence");
                     if(SystemClock.elapsedRealtime()-lastControlAt>2500)throw new IOException("audio control lease expired");
-                    synchronized(this){if(playWanted){offerLatest(playback,packet,4);notifyAll();}}
+                    synchronized(this){if(playWanted){playback.offerLatest(packet);notifyAll();}}
                 }
                 else throw new IOException("unexpected PC audio packet");
             }
@@ -173,7 +177,7 @@ final class AudioDuplex implements AutoCloseable {
                     }
                     if(packet.type!=AudioWire.MIC)AudioWire.write(out,packet,writeHeader);
                     else{
-                        try{if(captureAllowed(intent)&&micChannels==packet.channels)AudioWire.write(out,packet,writeHeader);}
+                        try{if(captureAllowed(intent)&&micChannels==packet.channels)micSequence.write(out,packet,writeHeader);}
                         finally{synchronized(this){recycleMicBuffer(packet.data);}}
                     }
                 }
@@ -308,8 +312,7 @@ final class AudioDuplex implements AutoCloseable {
                         boolean queued=false;
                         synchronized(this){
                             if(captureAllowed(intent)){
-                                int seq=nextMicSequence++;
-                                AudioWire.Packet dropped=offerLatest(mic,new AudioWire.Packet(AudioWire.MIC,channels,AudioWire.MAX_FRAMES,seq,buffer),2);
+                                AudioWire.Packet dropped=offerLatest(mic,new AudioWire.Packet(AudioWire.MIC,channels,AudioWire.MAX_FRAMES,0,buffer),2);
                                 if(dropped!=null)recycleMicBuffer(dropped.data);
                                 statusMic(channels);
                                 notifyAll();
@@ -324,6 +327,19 @@ final class AudioDuplex implements AutoCloseable {
             finally{releaseRecord(record);statusMic(0);if(foreground)service.finishAudioMic(AudioDuplex.this);if(captureOwned)CAPTURE_OWNED.set(false);}
         }
         @Override public synchronized void close(){closed=true;playWanted=false;micIntent.setWanted(false);playbackProof.control(false);micChannels=0;playback.clear();mic.clear();notifyAll();try{peer.close();}catch(IOException ignored){}}
-        void awaitWorkers(){for(Thread t:new Thread[]{writerThread,playThread,micThread})if(t!=null)try{t.join(1000);}catch(InterruptedException ignored){Thread.currentThread().interrupt();}}
+        void awaitWorkers(){
+            boolean interrupted=Thread.interrupted();
+            try {
+                for(Thread t:new Thread[]{writerThread,playThread,micThread}){
+                    if(t==null)continue;
+                    long deadline=SystemClock.elapsedRealtime()+1000;
+                    while(t.isAlive()){
+                        long remaining=deadline-SystemClock.elapsedRealtime();
+                        if(remaining<=0)break;
+                        try{t.join(remaining);}catch(InterruptedException ignored){interrupted=true;}
+                    }
+                }
+            }finally{if(interrupted)Thread.currentThread().interrupt();}
+        }
     }
 }

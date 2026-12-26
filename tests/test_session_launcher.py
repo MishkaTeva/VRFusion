@@ -331,7 +331,7 @@ finally { $outputStream.Dispose(); $inputStream.Dispose() }
         # second packet open, or exits normally in the separate EOF case.
         import base64
         script = r"""
-param([string]$Source, [string]$FixtureData, [string]$Expected, [string]$Mode)
+param([string]$Source, [string]$FixturePath, [string]$ExpectedPath, [string]$Mode)
 $ErrorActionPreference = 'Stop'
 Add-Type -Path $Source
 $holder = $null; $reader = $null; $task = $null; $peer = $null
@@ -343,20 +343,26 @@ try {
     try { $shell = $self.Path } finally { $self.Dispose() }
     $psi = [Diagnostics.ProcessStartInfo]::new()
     $psi.FileName = $shell
-    $writer = '$raw=[Convert]::FromBase64String("' + $FixtureData + '"); $stdout=[Console]::OpenStandardOutput(); $stdout.Write($raw,0,$raw.Length); $stdout.Flush();'
+    $pathEncoded=[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($FixturePath))
+    $writer = '$raw=[IO.File]::ReadAllBytes([Text.Encoding]::Unicode.GetString([Convert]::FromBase64String("' + $pathEncoded + '"))); $stdout=[Console]::OpenStandardOutput(); $stdout.Write($raw,0,$raw.Length); $stdout.Flush();'
     if ($Mode -eq 'cancel') { $writer += ' Start-Sleep -Seconds 30' }
     $psi.Arguments = '-NoProfile -NonInteractive -EncodedCommand ' + [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($writer))
     $psi.UseShellExecute = $false
     $psi.CreateNoWindow = $true
     $psi.RedirectStandardOutput = $true
     $holder = [Diagnostics.Process]::Start($psi)
+    $pipeReader=[VrfusionFrameMarker].GetNestedType('ProcessOutputReader',[Reflection.BindingFlags]::NonPublic)
+    $eof=$pipeReader.GetMethod('IsPipeEof',([Reflection.BindingFlags]::NonPublic -bor [Reflection.BindingFlags]::Static))
+    foreach($code in @(109,232,233)){if(!$eof.Invoke($null,@([int]$code))){throw 'EOF classification rejected'}}
+    if($eof.Invoke($null,@([int]5))){throw 'access denied misclassified as EOF'}
     $reader = $holder.StandardOutput.BaseStream
     $listener.Start()
     $task = [VrfusionFrameMarker]::StartProcessOutput($reader, $markerSocket, '127.0.0.1', $listener.LocalEndpoint.Port, $false, $cts.Token)
     $accept = $listener.AcceptTcpClientAsync()
     if (!$accept.Wait(5000)) { throw 'Fixture did not connect.' }
     $peer = $accept.GetAwaiter().GetResult()
-    $data = [byte[]]::new([Convert]::FromBase64String($Expected).Length)
+    $expected=[IO.File]::ReadAllBytes($ExpectedPath)
+    $data = [byte[]]::new($expected.Length)
     $stream = $peer.GetStream()
     $stream.ReadTimeout = 5000
     for ($offset=0; $offset -lt $data.Length;) {
@@ -364,7 +370,7 @@ try {
         if ($count -le 0) { throw 'Marker stopped before forwarding the complete packet.' }
         $offset += $count
     }
-    if ([Convert]::ToBase64String($data) -cne $Expected) { throw 'Marker payload/AUD changed.' }
+    if ([Convert]::ToBase64String($data) -cne [Convert]::ToBase64String($expected)) { throw 'Marker payload/AUD changed.' }
     if ($Mode -eq 'cancel') {
         Start-Sleep -Milliseconds 100
         if ($task.IsCompleted -or $holder.HasExited) { throw 'Fixture did not remain open for the partial next packet.' }
@@ -396,17 +402,23 @@ try {
         payload = b"\x00\x00\x01\x65abc"
         completed = self.record(payload)
         pending = completed + self.record(b"\x00\x00\x01\x65other")[:-3]
-        expected = base64.b64encode(payload + bytes.fromhex("0000000109f0")).decode("ascii")
+        marker = bytes.fromhex("0000000109f0")
+        expected = payload + marker
+        large_frames = [b"\0\0\1\x65" + b"A" * 180000, b"\0\0\1\x65" + b"B" * 140000, payload]
+        large = b"".join(self.record(frame) for frame in large_frames)
+        large_expected = b"".join(frame + marker for frame in large_frames)
         shells = dict.fromkeys(filter(None, (shutil.which("powershell.exe"), shutil.which("pwsh"), PWSH)))
         with tempfile.TemporaryDirectory(prefix="vrfusion marker cancellation ") as directory:
             fixture = Path(directory) / "pending-reader.ps1"
             fixture.write_text(script, encoding="ascii")
             for shell in shells:
-                for mode, data in (("cancel", pending), ("eof", completed)):
+                for mode, data, wanted in (("cancel", pending, expected), ("eof", completed, expected), ("large", large, large_expected)):
                     with self.subTest(shell=shell, mode=mode):
+                        input_path=Path(directory)/"input.bin";expected_path=Path(directory)/"expected.bin"
+                        input_path.write_bytes(data);expected_path.write_bytes(wanted)
                         r = subprocess.run([shell, "-NoProfile", "-NonInteractive", "-File",
-                                            str(fixture), str(MARKER), base64.b64encode(data).decode("ascii"),
-                                            expected, mode], capture_output=True, timeout=30)
+                                            str(fixture), str(MARKER), str(input_path), str(expected_path), mode],
+                                           capture_output=True, timeout=30)
                         self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
 
 
@@ -457,6 +469,45 @@ class UiSelection(unittest.TestCase):
             result = self.invoke(batch)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("not found", result.stderr)
+
+    def test_strict_ipv4_bitrate_and_planned_stop_heartbeats(self):
+        script=self.root / "round2-pure.ps1"
+        script.write_text(r"""
+param([string]$Launcher,[string]$TempRoot)
+$ErrorActionPreference='Stop'
+$ast=[System.Management.Automation.Language.Parser]::ParseFile($Launcher,[ref]$null,[ref]$null)
+foreach($n in $ast.FindAll({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in @('Confirm-IPv4','Test-StreamBitrateValue','Wait-StreamExit','Stop-OwnedProcess','Stop-StreamProcess')},$true)) {
+    . ([scriptblock]::Create($n.Extent.Text))
+}
+if((Confirm-IPv4 '192.0.2.33') -cne '192.0.2.33'){throw 'valid IPv4 rejected'}
+foreach($address in @('192.168.010.1','192.168.1.01','192.168.256.1','127.0.0.1','0.0.0.0','224.1.1.1','192.168.1','192.168.1.1 ')){
+    $rejected=$false;try { $null=Confirm-IPv4 $address } catch {$rejected=$true};if(!$rejected){throw 'invalid IPv4 accepted'}
+}
+foreach($value in @([int]0,[long]5,[int]150)){if(!(Test-StreamBitrateValue $value)){throw 'integer bitrate rejected'}}
+foreach($value in @($false,$true,'0','20',20.5,20.0,4,151)){if(Test-StreamBitrateValue $value){throw 'invalid bitrate accepted'}}
+$script:beats=0;$script:cancelled=$false;$script:loseLease=$false
+function Test-Cancelled { return $script:cancelled }
+function Update-ImuSession($Lease) { if($script:loseLease){throw 'fixture lease lost'} }
+function Update-PhoneTrackingLease($Lease) { }
+function Update-PcAudioBridge($Audio) { $script:beats++ }
+function New-FakeProcess {
+    $proc=[pscustomobject]@{HasExited=$false;Killed=$false;Disposed=$false;Waits=0}
+    $proc | Add-Member ScriptMethod WaitForExit { param([int]$ms); $this.Waits++; if($this.Killed -or $this.Waits -ge 3){$this.HasExited=$true}; return $this.HasExited }
+    $proc | Add-Member ScriptMethod Kill { $this.Killed=$true;$this.HasExited=$true }
+    $proc | Add-Member ScriptMethod Dispose { $this.Disposed=$true }
+    return $proc
+}
+$stop=Join-Path $TempRoot 'synthetic.stop'
+$p=New-FakeProcess;Stop-StreamProcess $p $stop -KeepLeases
+if($script:beats -ne 3 -or !$p.Disposed -or $p.Killed -or (Test-Path $stop)){throw 'planned exit did not service leases'}
+$script:cancelled=$true;$script:beats=0;$p=New-FakeProcess;Stop-StreamProcess $p $stop -KeepLeases
+if($script:beats -ne 0 -or !$p.Disposed){throw 'cancelled stop renewed leases'}
+$script:cancelled=$false;$script:loseLease=$true;$p=New-FakeProcess;$failed=$false
+try { Stop-StreamProcess $p $stop -KeepLeases } catch { $failed=$_.Exception.Message -like '*fixture lease lost*' }
+if(!$failed -or !$p.Killed -or !$p.Disposed -or (Test-Path $stop)){throw 'lease loss masked or owned child leaked'}
+""",encoding="ascii")
+        result=subprocess.run([PWSH,"-NoProfile","-ExecutionPolicy","Bypass","-File",str(script),str(self.launcher),str(self.root)],capture_output=True,text=True,timeout=15)
+        self.assertEqual(result.returncode,0,(result.stdout,result.stderr))
 
     def test_audio_capabilities_requires_exact_duplex_ready(self):
         script=self.root / "audio-capabilities.ps1"
@@ -891,10 +942,34 @@ using System.Threading;
 using System.Security.Cryptography;
 using System.Text;
 public class MockAudio {
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet=System.Runtime.InteropServices.CharSet.Unicode, SetLastError=true)]
+    static extern Microsoft.Win32.SafeHandles.SafePipeHandle CreateFile(string path,uint access,uint share,IntPtr security,uint disposition,uint flags,IntPtr template);
     public static int Main(string[] args) {
         var root=Path.GetFullPath(Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"..",".."));
-        string token=Console.ReadLine();
-        if(token==null || token.Length!=32)return 2;
+        int pipeIndex=Array.IndexOf(args,"--lease-pipe");if(pipeIndex<0)return 2;
+        string token;
+        string path=@"\\.\pipe\"+args[pipeIndex+1];
+        // Generic write includes FILE_CREATE_PIPE_INSTANCE and must be denied.
+        using(var broad=CreateFile(path,0xc0000000,0,IntPtr.Zero,3,0x00110000,IntPtr.Zero)) {
+            int error=System.Runtime.InteropServices.Marshal.GetLastWin32Error();
+            if(!broad.IsInvalid || error!=5)return 6;
+        }
+        using(var handle=CreateFile(path,0x0012008b,0,IntPtr.Zero,3,0x00110000,IntPtr.Zero)) {
+            if(handle.IsInvalid)return 7;
+            using(var pipe=new System.IO.Pipes.NamedPipeClientStream(System.IO.Pipes.PipeDirection.InOut,false,true,handle)) {
+            var rules=pipe.GetAccessControl().GetAccessRules(true,true,typeof(System.Security.Principal.SecurityIdentifier));
+            if(rules.Count!=1)return 9;
+            var rule=(System.IO.Pipes.PipeAccessRule)rules[0];
+            using(var identity=System.Security.Principal.WindowsIdentity.GetCurrent()) {
+                if(rule.IdentityReference!=identity.User || rule.AccessControlType!=System.Security.AccessControl.AccessControlType.Allow || (int)rule.PipeAccessRights!=0x0012008b)return 9;
+            }
+            var bytes=new byte[33];int used=0;
+            while(used<bytes.Length){int n=pipe.Read(bytes,used,bytes.Length-used);if(n==0)return 2;used+=n;}
+            if(bytes[32]!=10)return 2;token=Encoding.ASCII.GetString(bytes,0,32);
+            foreach(char c in token)if(!(c>='0'&&c<='9'||c>='a'&&c<='f'))return 2;
+            pipe.WriteByte(1);pipe.Flush();
+            }
+        }
         using(var sha=SHA256.Create()) File.WriteAllText(Path.Combine(root,"audio.tokenhash"),BitConverter.ToString(sha.ComputeHash(Encoding.ASCII.GetBytes(token))).Replace("-","").ToLowerInvariant());
         File.AppendAllText(Path.Combine(root,"audio.history"),Process.GetCurrentProcess().Id+"\t"+String.Join("\t",args)+"\n");
         int parentIndex=Array.IndexOf(args,"--parent-pid"), timeIndex=Array.IndexOf(args,"--parent-filetime");
@@ -1635,7 +1710,12 @@ function Stop-VrfusionRenderCapLease($Lease) {
     def test_audio_explicit_usb_owns_port_token_and_child_stop(self):
         import hashlib
         self.install_audio_fixture()
-        launcher=self.start()
+        batch_root=self.root / "batch-entry";batch_root.mkdir()
+        batch=batch_root / "Start_VR_Session.bat"
+        shutil.copyfile(LAUNCHER.with_name(batch.name),batch)
+        shutil.copyfile(self.mock_launcher,batch_root / "Start_VR_Session.ps1")
+        launcher=subprocess.Popen(["cmd.exe","/d","/c","call",str(batch),"-Path",str(self.launcher),"-Phone","192.0.2.33"],env=self.env("start"),cwd=self.root,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,creationflags=subprocess.CREATE_NO_WINDOW)
+        self.addCleanup(self.cleanup_launcher,launcher)
         self.wait_encoder_history(launcher,1)
         row=(self.root/"audio.history").read_text().strip().split("\t")
         self.assertEqual(row[row.index("--host")+1],"127.0.0.1")
@@ -1972,7 +2052,12 @@ function Stop-VrfusionRenderCapLease($Lease) {
         self.assertEqual(self.display.codec_commands, [b"CODEC HEVC_HDR10PLUS\n"])
         self.assertFalse((self.root / "encoder.history").exists())
         self.assertEqual(config.read_bytes(), original)
-        self.assertIn("revoked support for active hevc_hdr10plus", " ".join(launcher.stdout.read().split()))
+        # WinPS 5.1 sometimes wraps the diagnostic inside "revoked".
+        # Match the entire expected message, allowing only CRLF/indentation.
+        import re
+        expected="Phone revoked support for active hevc_hdr10plus; stopping the owned encoder without fallback."
+        wrapped=r"(?:\r?\n[ \t]*)?".join(r"(?:[ \t]+|\r?\n[ \t]*)" if ch==" " else re.escape(ch) for ch in expected)
+        self.assertRegex(launcher.stdout.read(),wrapped)
 
     def test_native_hdr10plus_failure_caps_raw_without_sdr_or_native_retry(self):
         import importlib.util
@@ -2199,7 +2284,14 @@ with open('helper.stopped','a',encoding='utf-8') as f:
         self.mock_launcher.write_text(WRAPPER.replace("-PhoneAddress $Phone",
             "-PhoneAddress $Phone -AdbSerial adb-old._adb-tls-connect._tcp"))
         exact = self.start()
-        self.assertIn("Selected ADB device", exact.communicate(timeout=10)[0])
+        output=exact.communicate(timeout=10)[0]
+        # WinPS 5.1 can wrap the error message mid-word when a long fixture
+        # path consumes the terminal width. Match the complete diagnostic,
+        # allowing only the terminal's inserted line break/indentation.
+        import re
+        expected="Selected ADB device is not connected/authorized."
+        wrapped=r"(?:\r?\n[ \t]*)?".join(r"(?:[ \t]+|\r?\n[ \t]*)" if ch==" " else re.escape(ch) for ch in expected)
+        self.assertRegex(output,wrapped)
         self.assertNotEqual(exact.returncode, 0)
         self.assertEqual(adb_args.read_text().splitlines(), ["devices"])
 
@@ -2219,6 +2311,23 @@ with open('helper.stopped','a',encoding='utf-8') as f:
         self.assertEqual(len(binds),1)
         self.assertEqual(binds[0][1],"192.0.2.33")
         self.assertIn("UNBIND_IMU_SESSION "+binds[0][2],self.imu.requests)
+
+    def test_early_cancel_with_failed_cleanup_returns_nonzero(self):
+        self.install_adb_fixture("hang-cleanup")
+        # Inject cancellation immediately after a genuine owned forward ACK,
+        # before any encoder or phone command. Exercise the original next
+        # cancellation check inside the production nested forward loop.
+        text=self.launcher.read_text(encoding="utf-8")
+        anchor="$forwards += $port"
+        self.assertEqual(text.count(anchor),1)
+        self.launcher.write_text(text.replace(anchor,anchor+"; [void]$stopEvent.Set()"),encoding="utf-8")
+        launcher=self.start()
+        output,_=launcher.communicate(timeout=20)
+        self.assertEqual(launcher.returncode,1,output)
+        self.assertFalse((self.root / "encoder.pid").exists())
+        rows=(self.root / "adb-args").read_text().splitlines()
+        self.assertEqual([row for row in rows if "|forward|" in row],[
+            "-s|MockUSB|forward|--no-rebind|tcp:6004|tcp:6004", "-s|MockUSB|forward|--remove|tcp:6004"])
 
     def test_stop_reports_hung_adb_cleanup_and_still_removes_other_owned_port(self):
         from concurrent.futures import ThreadPoolExecutor

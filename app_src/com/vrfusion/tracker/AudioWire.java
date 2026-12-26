@@ -6,6 +6,7 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.util.ArrayDeque;
 
 /** VR audio wire protocol: bounded 48 kHz PCM16LE frames, never arbitrary-size data. */
 final class AudioWire {
@@ -43,6 +44,32 @@ final class AudioWire {
             this.type=type;this.channels=channels;this.frames=frames;this.sequence=sequence;this.data=data;
         }
     }
+    /** Bound by audio duration, not arbitrary TCP packet fragmentation. Caller serializes access. */
+    static final class FrameQueue {
+        private final ArrayDeque<Packet> packets = new ArrayDeque<>();
+        private final int limit;
+        private int frames;
+        FrameQueue(int limit) { if(limit<MAX_FRAMES)throw new IllegalArgumentException("frame limit");this.limit=limit; }
+        void offerLatest(Packet packet) {
+            if(packet.frames<1||packet.frames>MAX_FRAMES)throw new IllegalArgumentException("frame count");
+            while(frames+packet.frames>limit)pollFirst();
+            packets.addLast(packet);frames+=packet.frames;
+        }
+        Packet pollFirst() { Packet packet=packets.pollFirst();if(packet!=null)frames-=packet.frames;return packet; }
+        boolean isEmpty(){return packets.isEmpty();}
+        int frames(){return frames;}
+        void clear(){packets.clear();frames=0;}
+    }
+    /** Sequence belongs to the single writer, never to the capture/queue producer. */
+    static final class MicSequence {
+        private int next;
+        MicSequence(){this(0);}
+        MicSequence(int initial){next=initial;}
+        void write(OutputStream out,Packet packet,byte[] headerBuf)throws IOException {
+            if(packet.type!=MIC)throw new IOException("expected mic packet");
+            writeWithSequence(out,packet,next++,headerBuf);
+        }
+    }
     static boolean handshake(InputStream in,String token) throws IOException {
         if (!PcTrackingLease.validToken(token)) return false;
         byte[] expected=("VRA1 "+token+"\n").getBytes(StandardCharsets.US_ASCII);
@@ -78,12 +105,15 @@ final class AudioWire {
         write(out,p,new byte[HEADER]);
     }
     static void write(OutputStream out,Packet p,byte[] headerBuf)throws IOException {
+        writeWithSequence(out,p,p.sequence,headerBuf);
+    }
+    private static void writeWithSequence(OutputStream out,Packet p,int sequence,byte[] headerBuf)throws IOException {
         if(headerBuf==null||headerBuf.length<HEADER)throw new IllegalArgumentException("header buffer");
-        int size=bytesFor(p.type,p.channels,p.frames,p.sequence);
+        int size=bytesFor(p.type,p.channels,p.frames,sequence);
         if(p.data==null||p.data.length!=size)throw new IOException("bad audio payload length");
         System.arraycopy(MAGIC,0,headerBuf,0,4);headerBuf[4]=(byte)p.type;headerBuf[5]=(byte)p.channels;
         headerBuf[6]=(byte)p.frames;headerBuf[7]=(byte)(p.frames>>>8);
-        for(int i=0;i<4;i++)headerBuf[8+i]=(byte)(p.sequence>>>(i*8));
+        for(int i=0;i<4;i++)headerBuf[8+i]=(byte)(sequence>>>(i*8));
         out.write(headerBuf,0,HEADER);if(size>0)out.write(p.data);out.flush();
     }
     /** At most two independent DIRECT channels mapped from different physical microphones. */

@@ -46,7 +46,14 @@ fn encode(flags: u32, min: f32, max: f32, avg: f32) -> Result<(Vec<u8>, Vrfusion
     {
         return Err(-1);
     }
-    let measured = (pq_code(min), pq_code(max), pq_code(avg));
+    // Uniform/flat-limited frames often share luminance values. Reuse only
+    // identical f32 inputs; the exact PQ formula is unchanged for every other value.
+    let min_pq = pq_code(min);
+    let max_pq = if max.to_bits() == min.to_bits() { min_pq } else { pq_code(max) };
+    let avg_pq = if avg.to_bits() == min.to_bits() { min_pq }
+        else if avg.to_bits() == max.to_bits() { max_pq }
+        else { pq_code(avg) };
+    let measured = (min_pq, max_pq, avg_pq);
     // This is the explicitly documented upstream CM2.9 normalization, NOT a measurement.
     // Never claim that floors represent measured luminance. No creative trim is generated.
     let l1 = ExtMetadataBlockLevel1::from_stats_cm_version(
@@ -89,10 +96,9 @@ fn encode(flags: u32, min: f32, max: f32, avg: f32) -> Result<(Vec<u8>, Vrfusion
     if nal.len() < 3 || nal[..2] != [0x7c, 1] || nal.len() + 4 > MAX_NAL_BYTES {
         return Err(-3);
     }
-    let mut data = Vec::with_capacity(nal.len() + 4);
-    data.extend_from_slice(&[0, 0, 0, 1]);
-    data.extend_from_slice(&nal);
-    Ok((data, stats))
+    // Keep the upstream NAL allocation; the caller owns the Annex B
+    // destination. No second temporary Vec or full-payload intermediate copy.
+    Ok((nal, stats))
 }
 
 #[unsafe(no_mangle)]
@@ -131,11 +137,14 @@ pub unsafe extern "C" fn vrfusion_dovi_make_rpu(
         encode(flags, min_nits, max_nits, mean_nits)
     }));
     match result {
-        Ok(Ok((data, s))) => {
+        Ok(Ok((nal, s))) => {
+            // The NAL length and caller's complete output capacity were
+            // validated before writing any bytes; failure has no partial output.
             unsafe {
-                ptr::copy_nonoverlapping(data.as_ptr(), out, data.len());
+                ptr::copy_nonoverlapping([0, 0, 0, 1].as_ptr(), out, 4);
+                ptr::copy_nonoverlapping(nal.as_ptr(), out.add(4), nal.len());
                 ptr::write(stats, s);
-                ptr::write(written, data.len() as u32)
+                ptr::write(written, (nal.len() + 4) as u32)
             };
             0
         }
@@ -149,8 +158,8 @@ mod tests {
     use super::*;
     fn verify(min: f32, max: f32, avg: f32, flags: u32) -> VrfusionDoviStats {
         let (nal, s) = encode(flags, min, max, avg).unwrap();
-        assert_eq!(&nal[..6], &[0, 0, 0, 1, 0x7c, 1]);
-        let rpu = DoviRpu::parse_unspec62_nalu(&nal[4..]).unwrap();
+        assert_eq!(&nal[..2], &[0x7c, 1]);
+        let rpu = DoviRpu::parse_unspec62_nalu(&nal).unwrap();
         assert_eq!(rpu.dovi_profile, 8);
         assert!(rpu.header.disable_residual_flag);
         let dm = rpu.vdr_dm_data.unwrap();
@@ -221,6 +230,27 @@ mod tests {
             (2, 0., 0., 0.),
         ] {
             assert_eq!(encode(flags, min, max, avg).unwrap_err(), -1)
+        }
+    }
+    #[test]
+    fn annex_b_golden_bytes_and_exact_shared_luminance() {
+        // Full baseline ABI bytes, not just a successful parsed result.
+        for (flags, min, max, avg, golden) in [
+            (1, 0., 0., 0., "000000017c0119080908406136506f003ff801ffc00fffd0000008000006800000400000340000030200000301a2566000035ea2566f9fceb1c256644ca00000100000030080000003008000000301c36224301860a5e308e0514000001a63e5affff000000300000300000300060200f80e15103008004109998080500000030000030000030120c07d00002000000300006a1f109280"),
+            (0, 0., 203., 100., "000000017c0119080908406136506f003ff801ffc00fffd0000008000006800000400000340000030200000301c95980000d7a8959be7f3ac7095991328000004000000302000003000200000300070d8890c06182978c23814500000300698f96bfffc000000300000300000300180803e03854403008004a54108080500000030000030000030120c07d0000200000030000cd516eee80"),
+        ] {
+            let mut out = [0xa5; MAX_NAL_BYTES];
+            let mut written = 0;
+            let mut stats = VrfusionDoviStats::default();
+            let code = unsafe { vrfusion_dovi_make_rpu(flags,min,max,avg,out.as_mut_ptr(),MAX_NAL_BYTES as u32,&mut written,&mut stats) };
+            assert_eq!(code, 0);
+            let actual: String = out[..written as usize].iter().map(|b| format!("{b:02x}")).collect();
+            assert_eq!(actual, golden);
+            assert!(out[written as usize..].iter().all(|b| *b == 0xa5));
+        }
+        for (min, max, avg) in [(-0., 0., -0.),(0., 203., 0.),(0.,203.,203.),(1.,1.,1.),(0.001,0.02,0.005)] {
+            let (_, stats) = encode(0,min,max,avg).unwrap();
+            assert_eq!((stats.measured_min,stats.measured_max,stats.measured_avg),(pq_code(min),pq_code(max),pq_code(avg)));
         }
     }
     #[test]

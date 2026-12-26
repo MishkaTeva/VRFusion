@@ -121,9 +121,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     private volatile int dividerWidth = 0;
     private volatile int eyeSepX = 0;
     public static volatile int camMode = 0; // 0: OFF, 1: RGB, 2: DEPTH, 3: IR, 4: PIP
-    private static volatile String preferredVideoMime = MediaFormat.MIMETYPE_VIDEO_AVC;
-    private static volatile boolean preferredHdr10Plus;
-    private static volatile DolbyP81Config preferredDoviP81;
+    private static final VideoSession.Preferences VIDEO_PREFERENCES = new VideoSession.Preferences();
     public static volatile boolean phoneAudioMuted = false;
     private Button camBtn = null;
     private boolean autoRecenterOnVideo = true;
@@ -155,8 +153,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         uiStrings = new UiStrings(this);
         String savedMime = getSharedPreferences("vr_settings", MODE_PRIVATE).getString(
                 "video_codec", MediaFormat.MIMETYPE_VIDEO_AVC);
-        preferredVideoMime = MediaFormat.MIMETYPE_VIDEO_HEVC.equals(savedMime)
-                ? MediaFormat.MIMETYPE_VIDEO_HEVC : MediaFormat.MIMETYPE_VIDEO_AVC;
+        VIDEO_PREFERENCES.restore(savedMime);
+        lastMoveTime = SystemClock.elapsedRealtime();
         hudHideTime = 0; // Always keep HUD and controls visible on startup until video begins!
 
         // 1. Force strict fixed Landscape (never flips upside down)
@@ -610,7 +608,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
 
     private void refreshControlStates() {
         if (camBtn != null) {
-            boolean available = hasCameraDestination() && ((preferredDoviP81 == null && !doviP81Active()) || camMode != 0);
+            boolean available = hasCameraDestination() && ((remoteDoviP81() == null && !doviP81Active()) || camMode != 0);
             camBtn.setEnabled(available);
             if (!available) camBtn.setContentDescription(text(!hasCameraDestination()
                     ? R.string.ui_camera_requires_tracking : R.string.ui_camera_dovi));
@@ -618,10 +616,11 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         }
         if (micBtn != null) {
             boolean active = VRFusionService.isMicActive();
-            String title = text(active ? R.string.ui_mic_active : R.string.ui_mic_inactive);
+            boolean uncertain = AudioDuplex.captureUncertain();
+            String title = text(uncertain ? R.string.ui_mic_uncertain : active ? R.string.ui_mic_active : R.string.ui_mic_inactive);
             setTextIfChanged(micBtn, title);
             micBtn.setContentDescription(title);
-            colorButton(micBtn, active ? UI_OK : UI_CARD);
+            colorButton(micBtn, uncertain ? 0xffad6540 : active ? UI_OK : UI_CARD);
         }
         if (flipBtn != null) {
             String title = text(VRFusionService.flipYaw180 ? R.string.ui_flip_active : R.string.ui_flip_standard);
@@ -632,6 +631,10 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     }
 
     private void toggleMicrophone() {
+        if (AudioDuplex.captureUncertain() && !VRFusionService.isMicActive()) {
+            showCenteredNotice(text(R.string.ui_mic_uncertain));
+            return;
+        }
         if (!VRFusionService.isServiceActive) {
             showCenteredNotice(text(R.string.ui_mic_requires_tracking));
             return;
@@ -696,7 +699,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             showCenteredNotice(text(R.string.ui_camera_requires_tracking));
             return;
         }
-        if (transmit && requested != 0 && (preferredDoviP81 != null || doviP81Active())) {
+        if (transmit && requested != 0 && (remoteDoviP81() != null || doviP81Active())) {
             showCenteredNotice(text(R.string.ui_camera_dovi));
             return;
         }
@@ -714,7 +717,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             showCenteredNotice(text(R.string.ui_camera_requires_tracking));
             return;
         }
-        if ((preferredDoviP81 != null || doviP81Active()) && camMode == 0) {
+        if ((remoteDoviP81() != null || doviP81Active()) && camMode == 0) {
             showCenteredNotice(text(R.string.ui_camera_dovi));
             return;
         }
@@ -783,7 +786,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         Intent intent = new Intent(this, VRFusionService.class);
         if (action == ButtonAction.STOP) {
             intent.setAction(VRFusionService.ACTION_STOP);
-            long token = VIDEO_REQUESTS.manualStop();
+            long token = VIDEO_REQUESTS.manualStop(SystemClock.elapsedRealtime());
             intent.putExtra(EXTRA_VIDEO_STOP, token);
             updateStartButton();
             stopVideoReceiver();
@@ -845,6 +848,10 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         if (hudOrDialogVisible) enableImmersiveMode();
 
         long now = SystemClock.elapsedRealtime();
+        if (VIDEO_REQUESTS.expireStop(now)) {
+            updateStartButton();
+            showCenteredNotice(text(R.string.status_stop_timeout));
+        }
         VideoWorker activeSession = videoWorker;
         long activePeer = currentVideo(activeSession) ? activeSession.connectedPeer : 0;
         if (activePeer == 0) {
@@ -874,8 +881,14 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         // 1. Anti-OLED Pixel Orbiting: Shift static HUD by +/- 2 pixels every 25 seconds
         if (isHudVisible && now - lastOrbitShiftTime > 25000) {
             orbitIndex = (orbitIndex + 1) % ORBIT_OFFSETS.length;
-            if (leftEyeInfoBox != null) leftEyeInfoBox.setTranslationY(ORBIT_OFFSETS[orbitIndex][1]);
-            if (rightEyeInfoBox != null) rightEyeInfoBox.setTranslationY(ORBIT_OFFSETS[orbitIndex][1]);
+            if (leftEyeInfoBox != null) {
+                leftEyeInfoBox.setTranslationX(ORBIT_OFFSETS[orbitIndex][0]);
+                leftEyeInfoBox.setTranslationY(ORBIT_OFFSETS[orbitIndex][1]);
+            }
+            if (rightEyeInfoBox != null) {
+                rightEyeInfoBox.setTranslationX(ORBIT_OFFSETS[orbitIndex][0]);
+                rightEyeInfoBox.setTranslationY(ORBIT_OFFSETS[orbitIndex][1]);
+            }
             lastOrbitShiftTime = now;
         }
 
@@ -925,7 +938,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             refreshControlStates();
         }
         if (isHudVisible || settingsDialog != null) {
-            updateVideoStatus(hasVideo);
+            updateVideoStatus();
         }
         int appliedShift = VRFusionService.getAppliedEyeShift();
         int appliedCamera = VRFusionService.getCameraAppliedMode();
@@ -955,7 +968,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         if (controlViewport != null) controlViewport.setVisibility(visible ? View.VISIBLE : View.GONE);
         if (visible) {
             updateHudMetrics();
-            updateVideoStatus(receivingVideo(SystemClock.elapsedRealtime()));
+            updateVideoStatus();
             updateStartButton();
             refreshControlStates();
         }
@@ -1034,7 +1047,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
                 !renderSurface.isValid() || (videoWorker != null && !videoWorker.stopped())) return;
         // Retain the last negotiated geometry across Surface loss/resume. A later
         // output-format event updates it if the incoming peer changes resolution.
-        videoWorker = new VideoWorker(this, renderSurface, VIDEO_PORT, preferredVideoMime);
+        videoWorker = new VideoWorker(this, renderSurface, VIDEO_PORT, videoPreference().mime);
         VIDEO.start(videoWorker);
     }
 
@@ -1064,6 +1077,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
                 && !activity.isFinishing() && !activity.isDestroyed();
     }
 
+    static boolean isManualStopPending(long token) { return VIDEO_REQUESTS.pending(token); }
+
     static void videoStopHandled(long token) {
         VIDEO_REQUESTS.stopHandled(token);
         MainActivity activity = activeMainActivity;
@@ -1073,7 +1088,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     /** Invoked on the main looper only after the matching PC tracking
      * lease has been released. No Surface recreate may revive its listener. */
     static void pcSessionVideoStopped() {
-        long token = VIDEO_REQUESTS.manualStop();
+        long token = VIDEO_REQUESTS.manualStop(SystemClock.elapsedRealtime());
         MainActivity activity = activeMainActivity;
         if (activity != null) activity.stopVideoReceiver();
         VIDEO_REQUESTS.stopHandled(token);
@@ -1153,18 +1168,21 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         }
     }
 
-    private void updateVideoStatus(boolean receiving) {
+    private void updateVideoStatus() {
         VideoWorker worker = videoWorker;
         String mime = worker != null ? worker.mime() : null;
         boolean quarantined = VIDEO.isQuarantined();
+        boolean connected = currentVideo(worker) && worker.connectedPeer != 0;
+        boolean submitted = connected && worker.hasRecentOutput(SystemClock.elapsedRealtime());
         String status = quarantined
                 ? text(R.string.video_decoder_quarantined)
-                : receiving ? text(R.string.video_receiving) : text(R.string.video_waiting);
-        if (!quarantined && receiving && mime != null) {
+                : submitted ? text(R.string.video_submitted)
+                : connected ? text(R.string.video_waiting_frame) : text(R.string.video_waiting);
+        if (!quarantined && submitted && mime != null) {
             status = text(R.string.video_status_codec, status, MediaFormat.MIMETYPE_VIDEO_HEVC.equals(mime)
                     ? text(R.string.codec_hevc) : text(R.string.codec_avc));
         }
-        int color = quarantined ? 0xffff8a7a : receiving ? 0xff77e4b5 : 0xffffcc78;
+        int color = quarantined ? 0xffff8a7a : submitted ? 0xff77e4b5 : 0xffffcc78;
         setTextIfChanged(connectionStatus, status);
         if (connectionStatus != null) connectionStatus.setTextColor(color);
         if (SystemClock.elapsedRealtime() < noticeUntil) return;
@@ -1172,7 +1190,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         setTextIfChanged(rightEyeStatus, status);
         if (leftEyeStatus != null) leftEyeStatus.setTextColor(color);
         if (rightEyeStatus != null) rightEyeStatus.setTextColor(color);
-        if (settingsPanel != null) setTextIfChanged(settingsPanel.notice, text(R.string.ui_calibration_hint));
+        if (settingsPanel != null) setTextIfChanged(settingsPanel.notice,
+                quarantined ? text(R.string.video_decoder_quarantined) : text(R.string.ui_calibration_hint));
     }
 
     static class ResetStatusTask implements Runnable {
@@ -1182,7 +1201,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         @Override
         public void run() {
             if (isAlive(activity) && activity.videoResumed && activity.videoWorker == session)
-                activity.updateVideoStatus(activity.receivingVideo(SystemClock.elapsedRealtime()));
+                activity.updateVideoStatus();
         }
     }
 
@@ -1781,7 +1800,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             if (flip.isChecked() != VRFusionService.flipYaw180) flip.setChecked(VRFusionService.flipYaw180);
             if (auto.isChecked() != autoRecenterOnVideo) auto.setChecked(autoRecenterOnVideo);
             setTextIfChanged(camera, getCamModeFullName(camMode));
-            camera.setEnabled(hasCameraDestination() && ((preferredDoviP81 == null && !doviP81Active()) || camMode != 0));
+            camera.setEnabled(hasCameraDestination() && ((remoteDoviP81() == null && !doviP81Active()) || camMode != 0));
             camera.setContentDescription(text(R.string.ui_camera_requested) + ": " + getCamModeFullName(camMode));
             int appliedShift = VRFusionService.getAppliedEyeShift();
             setTextIfChanged(shiftStatus, appliedShift == Integer.MIN_VALUE
@@ -1789,7 +1808,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
                     : text(R.string.ui_driver_shift, appliedShift));
             int appliedCam = VRFusionService.getCameraAppliedMode();
             String status = !hasCameraDestination() ? text(R.string.ui_camera_requires_tracking)
-                    : (preferredDoviP81 != null || doviP81Active()) ? text(R.string.ui_camera_dovi)
+                    : (remoteDoviP81() != null || doviP81Active()) ? text(R.string.ui_camera_dovi)
                     : appliedCam < 0 ? text(R.string.ui_driver_pending)
                     : appliedCam == 0 ? text(R.string.ui_camera_driver_off)
                     : text(VRFusionService.isCameraReady() ? R.string.ui_camera_driver_ready : R.string.ui_camera_driver_waiting,
@@ -1933,6 +1952,10 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         makeCurrentActivity(); // a previous Activity can return from the back stack
         ensureDiscovery(); // handles an overlapping visible Activity returning to the foreground
         videoResumed = true;
+        lastMoveTime = SystemClock.elapsedRealtime();
+        lastStillYaw = VRFusionService.yawDeg;
+        lastStillPitch = VRFusionService.pitchDeg;
+        brightness.setDimmed(false);
         startVideoReceiver();
         syncBrightness(receivingVideo(SystemClock.elapsedRealtime()));
         updateStartButton();
@@ -2184,19 +2207,18 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         }
     }
 
-    static String getPreferredVideoMime() { return preferredVideoMime; }
-    static boolean remoteHdr10PlusRequested() { return preferredHdr10Plus; }
-    static DolbyP81Config remoteDoviP81() { return preferredDoviP81; }
+    static VideoSession.VideoPreference videoPreference() { return VIDEO_PREFERENCES.get(); }
+    static String getPreferredVideoMime() { return videoPreference().mime; }
+    static boolean remoteHdr10PlusRequested() { return videoPreference().hdr10Plus; }
+    static DolbyP81Config remoteDoviP81() { return videoPreference().dovi; }
     static boolean doviP81Active() {
         MainActivity activity = activeMainActivity;
         VideoWorker worker = activity == null ? null : activity.videoWorker;
         return worker != null && !worker.stopped() && worker.connectedPeer != 0 && worker.doviDecoderStarted;
     }
     static void setRemoteDoviP81(DolbyP81Config config) {
-        preferredHdr10Plus = false;
-        preferredDoviP81 = config;
+        VIDEO_PREFERENCES.dolby(config);
         if (config != null) {
-            preferredVideoMime = MediaFormat.MIMETYPE_VIDEO_HEVC;
             MainActivity activity = activeMainActivity;
             android.content.Context ctx = activity != null ? activity : VRFusionService.activeService;
             if (ctx != null) {
@@ -2215,10 +2237,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     public static void setRemoteVideoCodec(final String mime, boolean hdr10Plus) {
         if (mime == null) return;
         // Applies only to a new TCP peer. Never change a live decoder due to a PC preference.
-        preferredDoviP81 = null;
-        preferredHdr10Plus = hdr10Plus && MediaFormat.MIMETYPE_VIDEO_HEVC.equals(mime);
-        if (mime.equals(preferredVideoMime)) return;
-        preferredVideoMime = mime;
+        if (!VideoSession.AVC.equals(mime) && !VideoSession.HEVC.equals(mime)) return;
+        if (mime.equals(VIDEO_PREFERENCES.codec(mime, hdr10Plus).mime)) return;
         MainActivity activity = activeMainActivity;
         android.content.Context ctx = activity != null ? activity : VRFusionService.activeService;
         if (ctx != null) {

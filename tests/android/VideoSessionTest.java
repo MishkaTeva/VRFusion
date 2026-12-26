@@ -417,6 +417,35 @@ public final class VideoSessionTest {
               VideoSession.outputPollMillis(0f) == 2, "unknown rate fallback");
     }
 
+    private static void preferenceAndOutput() throws Exception {
+        VideoSession.Preferences prefs = new VideoSession.Preferences();
+        DolbyP81Config dovi = DolbyP81Config.parse("30", "0100102d1000000000000000000000000000000000000000", 1280,720);
+        check(dovi != null, "valid DV fixture");
+        prefs.dolby(dovi);
+        prefs.restore(VideoSession.AVC);
+        VideoSession.VideoPreference held = prefs.get();
+        check(held.dovi == dovi && VideoSession.HEVC.equals(held.mime), "late restore must not replace peer preference");
+        Thread writer = new Thread(() -> {
+            for (int i = 0; i < 20000; i++) {
+                prefs.codec(VideoSession.AVC, false); prefs.codec(VideoSession.HEVC, true); prefs.dolby(dovi);
+            }
+        });
+        writer.start();
+        for (int i = 0; i < 20000; i++) {
+            VideoSession.VideoPreference p = prefs.get();
+            check(VideoSession.AVC.equals(p.mime) ? !p.hdr10Plus && p.dovi == null :
+                    VideoSession.HEVC.equals(p.mime) && (p.hdr10Plus != (p.dovi != null)), "atomic profile");
+        }
+        writer.join();
+        check(held.dovi == dovi && !held.hdr10Plus, "old peer unchanged");
+        VideoSession.PeerOutput output = new VideoSession.PeerOutput(1);
+        check(!output.recent(1,100), "no submission");
+        output.submitted(100);
+        check(output.recent(1,1599) && !output.recent(1,1600) && !output.recent(2,101) && !output.recent(0,101), "peer-bound freshness");
+        VideoSession.PeerOutput next = new VideoSession.PeerOutput(2);
+        check(!next.recent(2,101), "new peer cannot reuse prior frames");
+    }
+
     private static void requests() {
         VideoSession.Requests requests = new VideoSession.Requests();
         requests.restore(true);
@@ -426,7 +455,7 @@ public final class VideoSessionTest {
                 "active button issues Stop");
         check(requests.clickAction(ButtonAction.START, true) == null &&
               requests.clickAction(ButtonAction.STOP, false) == null, "stale tap cannot invert the displayed action");
-        long first = requests.manualStop();
+        long first = requests.manualStop(100);
         requests.restore(true); // another Activity or a recreated Surface
         check(!requests.wanted() && !requests.acceptedStart(), "stale start before Stop acknowledgement");
         check(requests.buttonAction(true) == ButtonAction.STOPPING &&
@@ -442,7 +471,7 @@ public final class VideoSessionTest {
         check(requests.clickAction(requests.buttonAction(true), true) == ButtonAction.STOP,
                 "if dispatch was rejected, active IMU still offers retry Stop with video disabled");
         check(requests.acceptedStart() && requests.wanted(), "real later service/PC Start");
-        long second = requests.manualStop();
+        long second = requests.manualStop(100);
         requests.stopHandled(first);
         check(!requests.acceptedStart(), "old Stop acknowledged a newer request");
         requests.stopHandled(second);
@@ -450,6 +479,14 @@ public final class VideoSessionTest {
                 requests.acceptedStart(), "ordinary Start works after the matching Stop");
         requests.stopHandled(second);
         check(requests.wanted(), "late Stop must not undo newer manual Start");
+        long expired = requests.manualStop(1000);
+        check(requests.pending(expired) && !requests.expireStop(5999), "Stop remains pending until timeout");
+        check(requests.expireStop(6000) && !requests.pending(expired) && !requests.wanted(), "timeout preserves stopped intent");
+        check(requests.buttonAction(true) == ButtonAction.STOP && requests.buttonAction(false) == ButtonAction.START, "retry according to real state");
+        long retry = requests.manualStop(6100);
+        requests.stopHandled(expired);
+        check(requests.pending(retry) && !requests.pending(expired), "stale service token rejected");
+        requests.stopHandled(retry);
         VideoSession.Requests restored = new VideoSession.Requests();
         restored.restore(false);
         check(!restored.wanted() && restored.acceptedStart(), "restored manual stop and later explicit start");
@@ -500,6 +537,7 @@ public final class VideoSessionTest {
             try {
                 polling();
                 requests();
+                preferenceAndOutput();
                 brightness();
                 playback();
                 doubleBuffer(false);

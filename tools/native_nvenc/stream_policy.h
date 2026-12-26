@@ -1,7 +1,18 @@
 #pragma once
+#include <algorithm>
+#include <cmath>
 #include <cstddef>
+#include <stdexcept>
 #include <cstdint>
 namespace vrfusion_native {
+// Two output pictures (rather than a fixed 500 kbit minimum), with the
+// existing half-second upper cap for unusually low requested frame rates.
+inline uint32_t VbvBits(uint32_t bitsPerSecond,double fps) {
+    if(bitsPerSecond<5000000||bitsPerSecond>150000000||!std::isfinite(fps)||fps<1||fps>120)
+        throw std::invalid_argument("invalid CBR bitrate/fps");
+    return static_cast<uint32_t>((std::min)(std::llround(2.0*bitsPerSecond/fps),
+        static_cast<long long>(bitsPerSecond/2)));
+}
 // No encoder state may reference a discarded encoded picture at the next send.
 struct EpochPolicy {
     uint64_t committedEpoch=0;

@@ -11,7 +11,7 @@ function Get-RenderCapPlan([int]$PhoneEyeCap, [int]$CurrentCap) {
 function Get-RenderCapPaths {
     if (!$env:LOCALAPPDATA) { throw 'OpenVR registration path unavailable.' }
     $reg = Join-Path $env:LOCALAPPDATA 'openvr/openvrpaths.vrpath'
-    $paths = Get-Content -LiteralPath $reg -Raw | ConvertFrom-Json
+    $paths = [IO.File]::ReadAllText($reg, [Text.UTF8Encoding]::new($false)) | ConvertFrom-Json
     $runtime = @($paths.runtime | Where-Object { $_ -is [string] -and $_ -match '^[A-Za-z]:[\\/]' } |
         ForEach-Object { [IO.Path]::GetFullPath($_).TrimEnd('\','/') } | Sort-Object -Unique)
     $configs = @($paths.config | Where-Object { $_ -is [string] -and $_ -match '^[A-Za-z]:[\\/]' } |
@@ -76,7 +76,7 @@ function Test-RenderCapOwner($Record) {
 
 function Read-RenderCapJournal($Paths) {
     if (!(Test-Path -LiteralPath $Paths.Journal -PathType Leaf)) { return }
-    $r=Get-Content -LiteralPath $Paths.Journal -Raw | ConvertFrom-Json
+    $r=[IO.File]::ReadAllText($Paths.Journal, [Text.UTF8Encoding]::new($false)) | ConvertFrom-Json
     if (!$r -or $r.Version -ne 1 -or $r.Config -ne $Paths.Config -or
             $r.OriginalPresent -isnot [bool] -or ($r.Applied -isnot [int] -and $r.Applied -isnot [long]) -or $r.Applied -lt 1 -or $r.Applied -gt 1080 -or
             ($r.Original -isnot [int] -and $r.Original -isnot [long]) -or $r.Original -le $r.Applied -or $r.Original -gt 65536 -or
@@ -183,21 +183,47 @@ function Start-RenderCapWatchdog($Paths,[scriptblock]$Heartbeat) {
         $shell=$self.Path
         $ticks=$self.StartTime.ToUniversalTime().Ticks
     } finally { $self.Dispose() }
+    $native=Join-Path $PSScriptRoot 'tools/render_cap/vrfusion_render_cap_watchdog.exe'
+    $watchPath=$shell
     $arguments=@('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',('"' + $script + '"'),'-OwnerPid',[string]$PID,'-OwnerTicks',[string]$ticks)
+    if (Test-Path -LiteralPath $native) {
+        if (!(Test-Path -LiteralPath $native -PathType Leaf)) { throw 'SteamVR render ceiling native watchdog path is not a file.' }
+        # Existing lease mutex is held by the caller. Confirm the exact
+        # durable owner record before asking a tiny native watcher to wait.
+        $expectedJournal=Join-Path $env:LOCALAPPDATA 'VRFusion/render-cap-lease-v1.json'
+        $record=Read-RenderCapJournal $Paths
+        if ([IO.Path]::GetFullPath($Paths.Journal) -ne [IO.Path]::GetFullPath($expectedJournal) -or
+                !$record -or $record.OwnerPid -ne $PID -or $record.OwnerTicks -cne [string]$ticks) {
+            throw 'SteamVR render ceiling recovery watchdog owner mismatch.'
+        }
+        $watchPath=$native
+        $arguments=@('--owner-pid',[string]$PID,'--owner-ticks',[string]$ticks)
+    }
     $ready=Join-Path (Split-Path -Parent $Paths.Journal) ("render-cap-watchdog-$PID-$ticks.ready")
     if ([IO.File]::Exists($ready)) { [IO.File]::Delete($ready) }
-    $watch=Start-Process -FilePath $shell -ArgumentList $arguments -WindowStyle Hidden -PassThru
+    $watch=Start-Process -FilePath $watchPath -ArgumentList $arguments -WindowStyle Hidden -PassThru
     if (!$watch) { throw 'Could not start SteamVR render ceiling recovery watchdog.' }
+    $readyConfirmed=$false
+    $canCancel=[bool](Get-Command Test-Cancelled -ErrorAction SilentlyContinue)
     try {
         $clock=[Diagnostics.Stopwatch]::StartNew()
-        while (!$watch.HasExited -and ![IO.File]::Exists($ready) -and $clock.ElapsedMilliseconds -lt 3000) {
+        while (!($canCancel -and (Test-Cancelled)) -and !$watch.HasExited -and ![IO.File]::Exists($ready) -and $clock.ElapsedMilliseconds -lt 3000) {
             Invoke-RenderCapHeartbeat $Heartbeat
             Start-Sleep -Milliseconds 50
         }
+        if ($canCancel -and (Test-Cancelled)) { throw [OperationCanceledException]::new('Render ceiling startup cancelled.') }
         if ($watch.HasExited -or ![IO.File]::Exists($ready)) { throw 'SteamVR render ceiling recovery watchdog did not acknowledge startup.' }
+        $readyConfirmed=$true
     } finally {
-        if ([IO.File]::Exists($ready)) { [IO.File]::Delete($ready) }
-        $watch.Dispose()
+        try {
+            if (!$readyConfirmed -and !$watch.HasExited) {
+                try { $watch.Kill() } catch [InvalidOperationException] { if (!$watch.HasExited) { throw } }
+                if (!$watch.WaitForExit(2000)) { throw 'Unready render ceiling watchdog did not exit.' }
+            }
+        } finally {
+            try { if ([IO.File]::Exists($ready)) { [IO.File]::Delete($ready) } }
+            finally { $watch.Dispose() }
+        }
     }
 }
 
@@ -210,7 +236,7 @@ function Start-VrfusionRenderCapLease([int]$PhoneEyeCap,[scriptblock]$Heartbeat)
     $paths=Get-RenderCapPaths
     # Restore a crashed prior session before touching any new profile.
     Recover-RenderCapLease $paths -Heartbeat $Heartbeat
-    $api=$null; $journalWritten=$false
+    $api=$null; $journalWritten=$false; $leaseReturned=$false
     try {
         $clock=[Diagnostics.Stopwatch]::StartNew()
         $lastApiError=$null
@@ -232,6 +258,7 @@ function Start-VrfusionRenderCapLease([int]$PhoneEyeCap,[scriptblock]$Heartbeat)
         $mutex=Enter-RenderCapMutex $Heartbeat
         try {
             Invoke-RenderCapHeartbeat $Heartbeat
+            if (Test-Cancelled) { return }
             if (Read-RenderCapJournal $paths) { throw 'Another render ceiling lease appeared; no setting changed.' }
             $original=$api.GetCap()
             $cap=Get-RenderCapPlan $PhoneEyeCap $original
@@ -243,9 +270,11 @@ function Start-VrfusionRenderCapLease([int]$PhoneEyeCap,[scriptblock]$Heartbeat)
                 try { $ownerTicks=$self.StartTime.ToUniversalTime().Ticks.ToString() } finally { $self.Dispose() }
                 $r=@{Version=1;Config=$paths.Config;OriginalPresent=$saved.Present;Original=$original;Applied=$cap;
                     OwnerPid=$PID;OwnerTicks=$ownerTicks}
+                if (Test-Cancelled) { return }
                 Write-RenderCapJournal $paths $r; $journalWritten=$true
                 Start-RenderCapWatchdog $paths $Heartbeat
                 Invoke-RenderCapHeartbeat $Heartbeat
+                if (Test-Cancelled) { throw [OperationCanceledException]::new('Render ceiling startup cancelled.') }
                 if (!$api.IsVrfusionHmd() -or $api.GetCap() -ne $original) { throw 'Active HMD or SteamVR cap changed before lease activation.' }
                 $api.SetCap($cap)
                 if ($api.GetCap() -ne $cap) { throw 'SteamVR render ceiling was not applied.' }
@@ -259,19 +288,25 @@ function Start-VrfusionRenderCapLease([int]$PhoneEyeCap,[scriptblock]$Heartbeat)
         }
         Invoke-RenderCapHeartbeat $Heartbeat
         if (Test-Cancelled) {
-            if ($journalWritten) { Recover-RenderCapLease $paths -CurrentOwner -Api $api }
-            $api.Dispose()
+            if ($journalWritten) { Recover-RenderCapLease $paths -CurrentOwner -Api $api; $journalWritten=$false }
             return
         }
         if (!$size[0] -or !$size[1] -or $size[0] -gt $cap -or $size[1] -gt $cap) {
             throw "SteamVR runtime recommendation $($size[0])x$($size[1]) exceeds the $cap px per-eye ceiling."
         }
         Write-Host "SteamVR VRFusion recommendation $($size[0])x$($size[1]) per eye (ceiling $cap); stream stays 2160x1080."
+        $leaseReturned=$true
         return @{ Paths=$paths; Api=$api; Changed=$journalWritten; Cap=$cap; Clock=[Diagnostics.Stopwatch]::StartNew() }
     } catch {
-        if ($journalWritten) { try { Recover-RenderCapLease $paths -CurrentOwner -Api $api } catch { Write-Warning $_ } }
-        if ($api) { $api.Dispose() }
+        $cancelled=($_.Exception -is [OperationCanceledException]) -and (Test-Cancelled)
+        if ($journalWritten) {
+            try { Recover-RenderCapLease $paths -CurrentOwner -Api $api }
+            catch { if ($cancelled) { throw }; Write-Warning $_ }
+        }
+        if ($cancelled) { return }
         throw
+    } finally {
+        if (!$leaseReturned -and $api) { $api.Dispose() }
     }
 }
 

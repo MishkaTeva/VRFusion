@@ -128,6 +128,24 @@ public final class PcTrackingLeaseTest {
         equal(false, pendingOrder.matchesPendingTarget("fe80::1%WLAN0"));
         pendingOrder.cancel();
         equal(false, pendingOrder.matchesPendingTarget("fe80::1%wlan0"));
+        equal(true,PcTrackingLease.StartOrder.sameTarget("[FE80::1%wlan0]","fe80::1%wlan0"));
+        equal(false,PcTrackingLease.StartOrder.sameTarget("fe80::1%WLAN0","fe80::1%wlan0"));
+        equal(true,PcTrackingLease.StartOrder.sameTarget("PC.EXAMPLE","pc.example"));
+        equal(false,PcTrackingLease.StartOrder.sameTarget(null,"pc.example"));
+        PcTrackingLease.AudioLease borrowed=new PcTrackingLease.AudioLease(A,500000);
+        equal(PcTrackingLease.AudioOffer.REUSE,PcTrackingLease.audioOffer(borrowed.matches(A,500001),false));
+        equal(PcTrackingLease.AudioOffer.CONFLICT,PcTrackingLease.audioOffer(borrowed.matches(B,500001),borrowed.live(500001)));
+        equal("STALE",PcTrackingLease.renewReply(PcTrackingLease.Status.MANUAL,true,borrowed.renew(B,500002),false));
+        equal(true,borrowed.matches(A,500003));
+        equal("MANUAL",PcTrackingLease.renewReply(PcTrackingLease.Status.MANUAL,true,borrowed.renew(A,500004),true));
+        equal("EXPIRED",PcTrackingLease.renewReply(PcTrackingLease.Status.MANUAL,true,borrowed.renew(A,515004),true));
+        equal(PcTrackingLease.AudioOffer.REPLACE,PcTrackingLease.audioOffer(false,borrowed.live(515004)));
+        equal("PENDING",PcTrackingLease.renewReply(PcTrackingLease.Status.MANUAL,false,false,false));
+        equal("OWNED",PcTrackingLease.renewReply(PcTrackingLease.Status.OWNED,true,false,false)); // sensor ownership not audio readiness
+        equal("STALE",PcTrackingLease.renewReply(PcTrackingLease.Status.STALE,true,false,false));
+        equal(false,PcTrackingLease.validToken(A.toUpperCase(java.util.Locale.ROOT)));
+        equal(false,PcTrackingLease.validToken(A+"0"));
+        equal(false,PcTrackingLease.validToken(A.substring(0,31)+"g"));
         System.out.println("PC tracking ownership: stale stop/renew, replacement, expiry, manual preservation and pending starts passed");
     }
 }

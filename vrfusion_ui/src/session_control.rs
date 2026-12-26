@@ -4,7 +4,7 @@ use crate::audio_ui::Selection as AudioSelection;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -118,6 +118,9 @@ fn launch(
     phone_address: Option<&str>,
     audio: &AudioSelection,
 ) -> std::io::Result<Child> {
+    if operation == Operation::Start && [adb_serial, phone_address].into_iter().flatten().any(|s| s.starts_with('-')) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "Invalid launcher argument"));
+    }
     let script_path = root.join("Start_VR_Session.ps1");
     if !script_path.is_file() {
         return Err(std::io::Error::new(
@@ -188,30 +191,45 @@ enum Stream {
     Stderr,
 }
 
+// Cap input bytes before allocating, split both CR progress records and LF lines.
+// A truncated/unterminated oversized record must not become a valid protocol marker.
+fn bounded_records(mut reader: impl BufRead, mut record: impl FnMut(&[u8])) -> std::io::Result<()> {
+    let mut line = Vec::with_capacity(LOG_LIMIT);
+    let mut oversized = false;
+    loop {
+        let bytes = reader.fill_buf()?;
+        if bytes.is_empty() { break; }
+        for &b in bytes {
+            if b == b'\r' || b == b'\n' {
+                if !oversized && !line.is_empty() { record(&line); }
+                line.clear(); oversized = false;
+            } else if line.len() < LOG_LIMIT && !oversized {
+                line.push(b);
+            } else {
+                oversized = true;
+            }
+        }
+        let n = bytes.len();
+        reader.consume(n);
+    }
+    if !oversized && !line.is_empty() { record(&line); }
+    Ok(())
+}
+
 fn drain<R: Read + Send + 'static>(
     pipe: R,
     stream: Stream,
-    tx: Sender<(bool, String)>,
+    tx: SyncSender<(bool, String)>,
 ) -> std::io::Result<()> {
     let stdout = matches!(stream, Stream::Stdout);
     thread::Builder::new()
         .name("vrfusion-session-io".into())
         .spawn(move || {
-            let mut reader = BufReader::new(pipe);
-            let mut bytes = Vec::new();
-            loop {
-                bytes.clear();
-                match reader.read_until(b'\n', &mut bytes) {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) => {
-                        // Start may be long-lived. Keep draining even when the handshake receiver is dropped.
-                        if let Some(line) = String::from_utf8_lossy(&bytes).lines().next() {
-                            let line: String = line.chars().take(LOG_LIMIT).collect();
-                            let _ = tx.send((stdout, line));
-                        }
-                    }
-                }
-            }
+            // Start may be long-lived. Keep draining even when the handshake receiver is dropped.
+            let _ = bounded_records(BufReader::new(pipe), |bytes| {
+                let line = String::from_utf8_lossy(bytes).into_owned();
+                let _ = tx.send((stdout, line));
+            });
         })?;
     Ok(())
 }
@@ -302,8 +320,12 @@ fn terminate_stop_request(child: &mut Child) {
     }
 }
 
+fn deadline_exceeded(exit_observed: bool, now: Instant, deadline: Instant) -> bool {
+    !exit_observed && now >= deadline
+}
+
 fn supervise(mut child: Child, operation: Operation, timeout: Duration, result: Sender<Outcome>) {
-    let (lines_tx, lines) = mpsc::channel();
+    let (lines_tx, lines) = mpsc::sync_channel(128);
     let stdout_tx = lines_tx.clone();
     let started_readers = child
         .stdout
@@ -320,6 +342,7 @@ fn supervise(mut child: Child, operation: Operation, timeout: Duration, result: 
     if let Err(error) = started_readers {
         // The script may already own a VR session. Never force-terminate a Start launcher.
         let _ = result.send(outcome(operation, Status::Failed, error.to_string()));
+        drop(lines); // unblock any already-started bounded reader before waiting
         if operation == Operation::Stop {
             terminate_stop_request(&mut child);
         } else {
@@ -353,6 +376,7 @@ fn supervise(mut child: Child, operation: Operation, timeout: Duration, result: 
                         Status::Failed,
                         log.detail(error.to_string()),
                     ));
+                    drop(lines);
                     if operation == Operation::Stop {
                         terminate_stop_request(&mut child);
                     } else {
@@ -403,7 +427,7 @@ fn supervise(mut child: Child, operation: Operation, timeout: Duration, result: 
             }
         }
 
-        if Instant::now() >= deadline {
+        if deadline_exceeded(exit.is_some(), Instant::now(), deadline) {
             let _ = result.send(outcome(
                 operation,
                 Status::TimedOut,
@@ -428,6 +452,16 @@ mod tests {
     use super::*;
     use std::fs;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn bounded_records_preserve_cr_tail_and_reject_oversized_markers() {
+        let mut bytes = b"progress\rVRFUSION_STOP status=stopped\r\n".to_vec();
+        bytes.extend(std::iter::repeat_n(b'x', LOG_LIMIT + 10));
+        bytes.extend_from_slice(b"VRFUSION_STOP status=idle\nlast");
+        let mut lines = Vec::new();
+        bounded_records(BufReader::with_capacity(7, bytes.as_slice()), |r| lines.push(r.to_vec())).unwrap();
+        assert_eq!(lines, vec![b"progress".to_vec(), b"VRFUSION_STOP status=stopped".to_vec(), b"last".to_vec()]);
+    }
 
     struct Stub(PathBuf);
 
@@ -473,6 +507,19 @@ mod tests {
             let result = stub.run(Operation::Stop);
             assert_eq!(result.status, want, "{}", result.detail);
             assert_eq!(result.operation, Operation::Stop);
+        }
+    }
+
+    #[test]
+    fn exited_process_has_drain_grace_and_leading_flags_never_launch() {
+        let now = Instant::now();
+        assert!(deadline_exceeded(false, now, now));
+        assert!(!deadline_exceeded(true, now + EXIT_DRAIN, now));
+        assert!(!deadline_exceeded(false, now, now + POLL));
+        let stub = Stub::new("throw 'must not run'");
+        for (serial, address) in [(Some("-Stop"), None), (None, Some("-Stop"))] {
+            let error = launch(&stub.0, Operation::Start, serial, address, &AudioSelection::default()).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
         }
     }
 

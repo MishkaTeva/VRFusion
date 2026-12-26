@@ -125,6 +125,53 @@ Assert-Equal (Update-RefreshRate $state @{ Hz=120 } 89.9) $false 'same effective
 Assert-Equal $state.ConfirmedHz 120 'actual native eligibility updates independently of output cap'
 """)
 
+    def test_actual_loopback_probe_bound_and_prefix(self):
+        self.run_checks(r"""
+foreach($n in $ast.FindAll({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and ($n.Name -in @('Initialize-RefreshProbeObserver','New-RefreshProbe','Close-RefreshProbe','Poll-DisplayRefresh') -or $n.Name -like 'Get-Reported*')},$true)) {
+    . ([scriptblock]::Create($n.Extent.Text))
+}
+if ('VrfusionTaskObserver' -as [type]) { throw 'observer already compiled before initialization fixture' }
+Initialize-RefreshProbeObserver
+if (!('VrfusionTaskObserver' -as [type])) { throw 'observer was not initialized before probes' }
+# Disabling further Add-Type calls ensures no compiler can be invoked during cleanup.
+function Add-Type { throw 'unexpected runtime Add-Type after observer initialization' }
+function Probe-Line([string]$Line) {
+    $listener=[Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,0);$listener.Start()
+    $peer=$null;$probe=$null
+    try {
+        $probe=New-RefreshProbe '127.0.0.1' $listener.LocalEndpoint.Port -RequestTimeoutMs 2500
+        $accept=$listener.AcceptTcpClientAsync();$null=Poll-DisplayRefresh $probe
+        if(!$accept.Wait(2000)){throw 'fixture failed to accept'}
+        $peer=$accept.GetAwaiter().GetResult()
+        $bytes=[Text.Encoding]::ASCII.GetBytes($Line);$peer.GetStream().Write($bytes,0,$bytes.Length)
+        $clock=[Diagnostics.Stopwatch]::StartNew();$reply=$null
+        while(!$reply -and $clock.ElapsedMilliseconds -lt 2500){$reply=Poll-DisplayRefresh $probe;Start-Sleep -Milliseconds 5}
+        if(!$reply){throw 'probe no terminal reply'};return $reply
+    } finally { if($probe){Close-RefreshProbe $probe};if($peer){$peer.Dispose()};$listener.Stop() }
+}
+$reply=Probe-Line ('STAT:PAD='+('x'*3000)+';DISPLAY_HZ=90;PC_SESSION_V1=1'+[char]10)
+if(!$reply.StatusReceived -or !$reply.PcLeaseSupported -or $reply.Hz -ne 90){throw 'long valid STAT rejected'}
+$reply=Probe-Line ('WRONG:PC_SESSION_V1=1;DISPLAY_HZ=120'+[char]10)
+if($reply.StatusReceived -or $reply.PcLeaseSupported -or $null -ne $reply.Hz){throw 'invalid prefix accepted'}
+$reply=Probe-Line ('STAT:PAD='+('x'*4100)+[char]10)
+if($reply.StatusReceived -or $null -ne $reply.Hz){throw 'oversize accepted'}
+$pending=[Threading.Tasks.TaskCompletionSource[int]]::new()
+$probe=New-RefreshProbe '127.0.0.1' 1
+$probe.Task=$pending.Task;$probe.Client=[Net.Sockets.TcpClient]::new();$probe.Phase='read';$probe.Used=3;$probe.Deadline=1000
+Close-RefreshProbe $probe
+$pending.SetException([InvalidOperationException]::new('synthetic late fault'))
+if($probe.Task -or $probe.Client -or $probe.Phase -or $probe.Used -ne 0 -or $probe.Deadline -ne 0 -or $probe.Next -lt 250 -or !$pending.Task.IsFaulted){throw 'pending probe not detached and reset'}
+# A disposal exception must not skip observer attachment or field reset.
+$throwing=New-Object PSObject
+$throwing | Add-Member -MemberType ScriptMethod -Name Dispose -Value {throw 'fixture dispose fault'}
+$late=[Threading.Tasks.TaskCompletionSource[int]]::new()
+$probe=New-RefreshProbe '127.0.0.1' 1
+$probe.Client=$throwing;$probe.Task=$late.Task;$probe.Used=2;$probe.Phase='connect';$probe.Deadline=500
+$failed=$false;try {Close-RefreshProbe $probe}catch{$failed=$true}
+$late.SetException([InvalidOperationException]::new('late after disposal fault'))
+if(!$failed -or $probe.Client -or $probe.Task -or $probe.Phase -or $probe.Used -ne 0 -or $probe.Deadline -ne 0 -or $probe.Next -lt 250){throw 'faulting cleanup retained probe fields'}
+""")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -122,6 +122,56 @@ foreach($bad in @('invalid modern marker','stale lease')){
         self.assertEqual(len(peer.requests),4)
         self.assertTrue(all(x.startswith(b"PC_RENEW ") for x in peer.requests))
 
+    def test_round2_manual_pending_video_only_preserves_independent_tracker(self):
+        peer=ReplyPeer([b"PC_SESSION:PENDING\n"])
+        self.addCleanup(peer.close)
+        self.run_ps(r"""
+$lease=New-PhoneTrackingLease '127.0.0.1' $Port
+$lease.Token='0123456789abcdef0123456789abcdef'
+Confirm-PhoneTrackingLease $lease
+Equal $lease.Mode 'Manual' 'running manual tracker without audio is usable for video'
+$lease.Clock=@{ElapsedMilliseconds=3000L};$lease.LastAck=0L;$lease.LastAttempt=0L
+Update-PhoneTrackingLease $lease
+Stop-PhoneTrackingLease $lease
+""",peer.port)
+        self.assertEqual(peer.requests,[f"PC_RENEW {TOKEN}\n".encode()])
+
+    def test_round2_manual_pending_audio_requires_exact_offer(self):
+        peer=ReplyPeer([b"PC_SESSION:PENDING\n",b"PC_SESSION:MANUAL\n",b"PC_SESSION:MANUAL\n"])
+        self.addCleanup(peer.close)
+        self.run_ps(r"""
+$lease=New-PhoneTrackingLease '127.0.0.1' $Port
+$lease.Token='0123456789abcdef0123456789abcdef';$lease.AudioRequested=$true
+Confirm-PhoneTrackingLease $lease
+Equal $lease.Mode 'Manual' 'explicit audio confirmed only after exact offer'
+Stop-PhoneTrackingLease $lease -ReleaseAudio
+""",peer.port)
+        self.assertEqual(peer.requests,[f"PC_RENEW {TOKEN}\n".encode()]*2+[f"PC_STOP {TOKEN}\n".encode()])
+
+    def test_round2_pending_audio_timeout_and_foreign_offer_fail_closed(self):
+        pending=ReplyPeer([b"PC_SESSION:PENDING\n"]*100)
+        self.addCleanup(pending.close)
+        self.run_ps(r"""
+$lease=New-PhoneTrackingLease '127.0.0.1' $Port
+$lease.Token='0123456789abcdef0123456789abcdef';$lease.AudioRequested=$true
+Confirm-PhoneTrackingLease $lease
+Equal $lease.Mode 'Unconfirmed' 'pending audio never accepted'
+""",pending.port)
+        self.assertGreater(len(pending.requests),1)
+        self.assertTrue(all(x==f"PC_RENEW {TOKEN}\n".encode() for x in pending.requests))
+        stale=ReplyPeer([b"PC_SESSION:STALE\n",b"PC_SESSION:STALE\n"])
+        self.addCleanup(stale.close)
+        self.run_ps(r"""
+foreach($audio in @($false,$true)){
+    $lease=New-PhoneTrackingLease '127.0.0.1' $Port
+    $lease.Token='0123456789abcdef0123456789abcdef';$lease.AudioRequested=$audio
+    $failed=$false;try { Confirm-PhoneTrackingLease $lease } catch {$failed=$true}
+    Equal $failed $true 'foreign live audio offer must not be borrowed'
+    Equal $lease.Mode 'Attempted' 'stale offer must not imply manual'
+}
+""",stale.port)
+        self.assertEqual(stale.requests,[f"PC_RENEW {TOKEN}\n".encode()]*2)
+
     def test_manual_tracker_audio_release_preserves_manual_owner(self):
         peer=ReplyPeer([b"PC_SESSION:MANUAL\n",b"PC_SESSION:MANUAL\n"])
         self.addCleanup(peer.close)

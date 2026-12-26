@@ -1,6 +1,7 @@
 #include "stream_policy.h"
 #include <cassert>
 #include <initializer_list>
+#include <limits>
 #include <fstream>
 #include <iterator>
 #include <string>
@@ -11,6 +12,9 @@ static bool valid(const std::vector<uint8_t>& v,bool idr){return ValidAu(v.data(
 static void avcNal(std::vector<uint8_t>& v,unsigned t,bool first=false){v.insert(v.end(),{0,0,0,1,static_cast<uint8_t>((t==5?0x60:0x20)|t),static_cast<uint8_t>(first?0x80:0x42),0x55});}
 static bool avcValid(const std::vector<uint8_t>& v,bool idr){return ValidH264Au(v.data(),v.size(),idr);}
 int main(int argc,char**argv){
+ assert(VbvBits(5000000,120)==83333);assert(VbvBits(32000000,60)==1066667);
+ assert(VbvBits(150000000,120)==2500000);assert(VbvBits(5000000,1)==2500000);
+ for(double fps:{0.,121.,std::numeric_limits<double>::quiet_NaN()}){bool reject=false;try{(void)VbvBits(5000000,fps);}catch(const std::invalid_argument&){reject=true;}assert(reject);}
  EpochPolicy p;assert(p.NeedsIdr(2));p.Commit(2);assert(!p.NeedsIdr(2));assert(p.NeedsIdr(3));p.DiscardEncoded();assert(p.NeedsIdr(2));p.Commit(3);assert(!p.NeedsIdr(3));assert(p.NeedsIdr(4));
  std::vector<uint8_t> v;nal(v,35);nal(v,32);nal(v,33);nal(v,34);nal(v,19,true);assert(valid(v,true));assert(valid(v,false));
  auto extra=v;nal(extra,19,false);assert(valid(extra,true));nal(extra,19,true);assert(!valid(extra,true));

@@ -72,6 +72,7 @@ struct State {
     target: Option<Target>,
     revision: u64,
     status: Status,
+    read_cancel: Option<Arc<crate::adb_client::Cancel>>,
 }
 
 pub(crate) struct AdbAuto {
@@ -86,6 +87,7 @@ impl AdbAuto {
             target: None,
             revision: 0,
             status: Status::Disabled,
+            read_cancel:None,
         }));
         let (wake, rx) = mpsc::sync_channel(1);
         let shared = Arc::clone(&state);
@@ -99,6 +101,7 @@ impl AdbAuto {
         if value == state.target_text {
             return;
         }
+        if let Some(cancel)=state.read_cancel.take(){cancel.cancel();}
         state.target_text = value.to_owned();
         state.target = Target::parse(value);
         state.revision = state.revision.wrapping_add(1);
@@ -115,6 +118,7 @@ impl AdbAuto {
     pub(crate) fn retry_now(&self) {
         let mut state = crate::lock_unpoisoned(&self.state);
         if state.target.is_some() {
+            if let Some(cancel)=state.read_cancel.take(){cancel.cancel();}
             state.revision = state.revision.wrapping_add(1);
             state.status = Status::Waiting;
             let _ = self.wake.try_send(());
@@ -129,6 +133,7 @@ impl AdbAuto {
 impl Drop for AdbAuto {
     fn drop(&mut self) {
         let mut state = crate::lock_unpoisoned(&self.state);
+        if let Some(cancel)=state.read_cancel.take(){cancel.cancel();}
         state.revision = state.revision.wrapping_add(1);
         state.target = None;
     }
@@ -144,9 +149,11 @@ fn worker(adb: PathBuf, state: Arc<Mutex<State>>, wake: mpsc::Receiver<()>) {
     loop {
         // Collapse queued retries. The authoritative target is always the latest one.
         while wake.try_recv().is_ok() {}
-        let (new_revision, target) = {
-            let state = crate::lock_unpoisoned(&state);
-            (state.revision, state.target.clone())
+        let cancel=Arc::new(crate::adb_client::Cancel::default());
+        let (new_revision,target)={
+            let mut state=crate::lock_unpoisoned(&state);
+            if state.target.is_some(){state.read_cancel=Some(Arc::clone(&cancel));}
+            (state.revision,state.target.clone())
         };
         if new_revision != revision {
             revision = new_revision;
@@ -165,7 +172,7 @@ fn worker(adb: PathBuf, state: Arc<Mutex<State>>, wake: mpsc::Receiver<()>) {
                     "ADB target changed",
                 ));
             }
-            run_adb(&adb, args)
+            run_adb(&adb,args,&cancel)
         });
         let delay = if matches!(status, Status::Connected { .. }) {
             retry = FIRST_RETRY;
@@ -180,6 +187,7 @@ fn worker(adb: PathBuf, state: Arc<Mutex<State>>, wake: mpsc::Receiver<()>) {
             if state.revision != revision {
                 continue;
             }
+            state.read_cancel=None;
             state.status = status;
         }
         if matches!(
@@ -201,6 +209,7 @@ enum Transport {
     Device,
     Unauthorized,
     Offline,
+    Busy,
     Missing,
 }
 
@@ -208,13 +217,11 @@ fn transport(reply: &Reply) -> Transport {
     if reply.success && reply.text.lines().any(|line| line.trim() == "device") {
         return Transport::Device;
     }
-    let text = reply.text.to_ascii_lowercase();
-    if text.contains("unauthorized") || text.contains("failed to authenticate") {
-        Transport::Unauthorized
-    } else if text.contains("offline") {
-        Transport::Offline
-    } else {
-        Transport::Missing
+    match crate::adb_client::classify_failure(&reply.text) {
+        crate::adb_client::Rejection::Unauthorized=>Transport::Unauthorized,
+        crate::adb_client::Rejection::Offline=>Transport::Offline,
+        crate::adb_client::Rejection::Busy=>Transport::Busy,
+        _=>Transport::Missing,
     }
 }
 
@@ -290,6 +297,7 @@ fn probe_target(target: &Target, mut adb: impl FnMut(&[&str]) -> io::Result<Repl
         Ok(match current {
             Transport::Unauthorized => Status::Unauthorized,
             Transport::Offline => Status::Offline,
+            Transport::Busy => Status::Unavailable("ADB host is busy".into()),
             Transport::Missing => Status::Waiting,
             Transport::Device => {
                 let (battery, charging) =
@@ -345,7 +353,34 @@ fn parse_battery(text: &str) -> (Option<i32>, bool) {
     (level, charging)
 }
 
-fn run_adb(adb: &Path, args: &[&str]) -> io::Result<Reply> {
+fn smart_state_reply(result:Result<String,crate::adb_client::Error>)->io::Result<Option<Reply>> {
+    use crate::adb_client::{Error,Rejection};
+    match result {
+        Ok(state)=>Ok(Some(Reply{success:true,text:state})),
+        Err(Error::Unavailable)=>Ok(None), // only this class may use existing CLI fallback
+        Err(Error::Rejected(kind))=>Ok(Some(Reply{success:false,text:match kind {
+            Rejection::Unauthorized=>"unauthorized",
+            Rejection::Offline=>"offline",
+            Rejection::Busy=>"busy",
+            Rejection::Other=>"",
+        }.into()})),
+        Err(Error::Timeout)=>Err(io::Error::new(io::ErrorKind::TimedOut,"ADB host response timed out")),
+        Err(Error::Busy)=>Err(io::Error::new(io::ErrorKind::WouldBlock,"ADB host is busy")),
+        Err(Error::Protocol)=>Err(io::Error::new(io::ErrorKind::InvalidData,"Invalid ADB host response")),
+        Err(Error::Canceled)=>Err(io::Error::new(io::ErrorKind::Interrupted,"ADB target changed")),
+    }
+}
+
+fn run_adb(adb: &Path, args: &[&str],cancel:&crate::adb_client::Cancel) -> io::Result<Reply> {
+    if cancel.canceled(){return Err(io::Error::new(io::ErrorKind::Interrupted,"ADB target changed"));}
+    if let ["-s",serial,"get-state"]=args {
+        // Only exact USB IDs; Wi-Fi IP/mDNS and all shell/control actions retain
+        // the existing CLI transport behavior.
+        if crate::valid_usb_serial(serial) {
+            if let Some(reply)=smart_state_reply(crate::adb_client::get_state(serial,cancel))?{return Ok(reply);}
+            if cancel.canceled(){return Err(io::Error::new(io::ErrorKind::Interrupted,"ADB target changed"));}
+        }
+    }
     let out = crate::run_process_with_timeout(adb, args, Duration::from_secs(6), true)?;
     let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
     if !out.stderr.is_empty() {
@@ -362,6 +397,23 @@ fn run_adb(adb: &Path, args: &[&str]) -> io::Result<Reply> {
 mod tests {
     use super::*;
     use std::collections::VecDeque;
+    #[test]
+    fn smart_state_preserves_denial_and_only_unavailable_allows_cli() {
+        use crate::adb_client::{Error,Rejection};
+        assert_eq!(transport(&smart_state_reply(Ok("device".into())).unwrap().unwrap()),Transport::Device);
+        assert_eq!(transport(&smart_state_reply(Err(Error::Rejected(Rejection::Unauthorized))).unwrap().unwrap()),Transport::Unauthorized);
+        assert_eq!(transport(&smart_state_reply(Err(Error::Rejected(Rejection::Offline))).unwrap().unwrap()),Transport::Offline);
+        assert_eq!(transport(&smart_state_reply(Err(Error::Rejected(Rejection::Other))).unwrap().unwrap()),Transport::Missing);
+        assert!(smart_state_reply(Err(Error::Unavailable)).unwrap().is_none());
+        assert_eq!(smart_state_reply(Err(Error::Timeout)).err().unwrap().kind(),io::ErrorKind::TimedOut);
+        assert_eq!(smart_state_reply(Err(Error::Busy)).err().unwrap().kind(),io::ErrorKind::WouldBlock);
+        assert_eq!(transport(&Reply{success:false,text:"error: device 'offline-phone' not found".into()}),Transport::Missing);
+        assert_eq!(transport(&Reply{success:false,text:"error: device 'unauthorized-phone' not found".into()}),Transport::Missing);
+        assert_eq!(transport(&Reply{success:false,text:"error: device busy".into()}),Transport::Busy);
+        assert!(smart_state_reply(Err(Error::Protocol)).is_err());
+        assert!(smart_state_reply(Err(Error::Canceled)).is_err());
+    }
+
 
     fn scripted(target: &str, responses: &[(&str, bool, &str)]) -> Status {
         let mut expected = VecDeque::from(responses.to_vec());

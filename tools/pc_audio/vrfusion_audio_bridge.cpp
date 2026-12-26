@@ -42,7 +42,6 @@ std::string utf8(const std::wstring& s){
     if(n<=0)throw std::runtime_error("invalid endpoint metadata");
     std::string r(static_cast<size_t>(n),'\0');
     if(WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,s.data(),static_cast<int>(s.size()),r.data(),n,nullptr,nullptr)!=n)throw std::runtime_error("endpoint metadata conversion failed");
-    for(auto& c:r)if(c=='\t'||c=='\r'||c=='\n')c=' ';
     return r;
 }
 ComPtr<IMMDeviceEnumerator> enumerator(){
@@ -75,13 +74,29 @@ int list_endpoints(){
     Com com;auto e=enumerator();ComPtr<IMMDeviceCollection> collection;
     require(e->EnumAudioEndpoints(eRender,DEVICE_STATE_ACTIVE,&collection),"active render endpoints");
     UINT count=0;require(collection->GetCount(&count),"endpoint count");
-    for(UINT i=0;i<count&&i<256;++i){
-        ComPtr<IMMDevice> d;require(collection->Item(i,&d),"endpoint entry");
-        const auto name=device_name(d.Get());if(excluded(name))continue;
-        LPWSTR raw=nullptr;require(d->GetId(&raw),"endpoint ID");
-        std::wstring id=raw?raw:L"";CoTaskMemFree(raw);
-        if(id.empty()||id.size()>512||id.find_first_of(L"\t\r\n")!=std::wstring::npos)continue;
-        std::cout<<"VRAUDIO_ENDPOINT\t"<<utf8(id)<<"\t"<<utf8(name)<<std::endl;
+    size_t emittedBytes=0;
+    std::vector<std::string> ids;
+    for(UINT i=0;i<count&&i<endpoint_scan_limit&&ids.size()<endpoint_limit;++i){
+        try {
+            ComPtr<IMMDevice> d;require(collection->Item(i,&d),"endpoint entry");
+            if(!d)continue;
+            auto name=device_name(d.Get());if(excluded(name))continue;
+            sanitize_endpoint_name(name);
+            if(!nonblank_endpoint_name(name))continue;
+            LPWSTR raw=nullptr;const HRESULT result=d->GetId(&raw);
+            const auto free_id=[](wchar_t* p){CoTaskMemFree(p);};
+            std::unique_ptr<wchar_t,decltype(free_id)> owned(raw,free_id);
+            require(result,"endpoint ID");
+            const auto id=raw?utf8(raw):std::string{};
+            const auto friendly=utf8(name);
+            if(!valid_endpoint_id(id)||friendly.size()>1024||
+                std::find(ids.begin(),ids.end(),id)!=ids.end())continue;
+            const auto row="VRAUDIO_ENDPOINT\t"+id+"\t"+friendly;
+            // Windows stdout translates LF to CRLF. Keep the whole reply within UI's bound.
+            if(row.size()+2>endpoint_list_bytes-emittedBytes)continue;
+            ids.push_back(id);emittedBytes+=row.size()+2;
+            std::cout<<row<<std::endl;
+        }catch(const std::runtime_error&){continue;} // one unavailable/malformed endpoint
     }
     return 0;
 }
@@ -102,30 +117,6 @@ protected:
     void start(){require(client_->Start(),"WASAPI stream start");started_=true;}
 public:
     ~AudioClient(){if(started_)client_->Stop();}
-};
-using Bytes=std::vector<uint8_t>;
-class Queue{
-    static constexpr size_t limit=6;
-    std::deque<Bytes> q_;size_t offset_=0;
-public:
-    uint64_t dropped=0;
-    void push(Bytes b){
-        if(b.empty()||b.size()>max_payload||b.size()%4)throw std::runtime_error("invalid bounded stereo queue sample");
-        if(q_.size()>=limit){q_.pop_front();offset_=0;++dropped;}
-        q_.push_back(std::move(b));
-    }
-    bool empty()const{return q_.empty();}
-    void clear(){q_.clear();offset_=0;}
-    Bytes pop(){if(q_.empty())return {};auto b=std::move(q_.front());q_.pop_front();if(offset_){b.erase(b.begin(),b.begin()+static_cast<std::ptrdiff_t>(offset_));offset_=0;}return b;}
-    size_t read(uint8_t* out,size_t n){
-        size_t used=0;
-        while(used<n&&!q_.empty()){
-            auto& b=q_.front();size_t k=std::min(n-used,b.size()-offset_);
-            std::memcpy(out+used,b.data()+offset_,k);used+=k;offset_+=k;
-            if(offset_==b.size()){q_.pop_front();offset_=0;}
-        }
-        return used;
-    }
 };
 class Capture:public AudioClient{
     ComPtr<IAudioCaptureClient> capture_;
@@ -177,7 +168,7 @@ public:
     }
 };
 struct Args{
-    std::wstring host, playback, mic_render, stop, heartbeat;unsigned port=6005,seconds=0,parent=0;
+    std::wstring host, playback, mic_render, stop, heartbeat, lease_pipe;unsigned port=6005,seconds=0,parent=0;
     uint64_t parent_time=0;bool mic=false,synthetic=false,synth_playback=false;
 };
 uint64_t number(const std::wstring& s,uint64_t max){
@@ -195,8 +186,9 @@ Args parse(int argc,wchar_t** argv){
         if(i+1==argc)throw std::runtime_error("missing audio argument");std::wstring v=argv[++i];
         if(k==L"--host")a.host=v;else if(k==L"--port")a.port=static_cast<unsigned>(number(v,65535));
         else if(k==L"--playback-endpoint")a.playback=v;else if(k==L"--mic-render-endpoint")a.mic_render=v;
+        else if(k==L"--lease-pipe"){if(!a.lease_pipe.empty())throw std::runtime_error("duplicate audio lease pipe");a.lease_pipe=v;}
         else if(k==L"--stop-file")a.stop=v;else if(k==L"--heartbeat-event")a.heartbeat=v;else if(k==L"--parent-pid")a.parent=static_cast<unsigned>(number(v,UINT32_MAX));
-        else if(k==L"--parent-filetime")a.parent_time=number(v,UINT64_MAX);else if(k==L"--seconds")a.seconds=static_cast<unsigned>(number(v,10));
+        else if(k==L"--parent-filetime")a.parent_time=number(v,UINT64_MAX);else if(k==L"--seconds")a.seconds=static_cast<unsigned>(number(v,16));
         else throw std::runtime_error("unknown audio argument");
     }
     if(a.host.empty()||!a.port||a.stop.empty()||(!a.mic&&!a.synth_playback&&a.playback.empty())||(!a.mic&& !a.mic_render.empty())||
@@ -204,6 +196,12 @@ Args parse(int argc,wchar_t** argv){
     if(a.synthetic){
         if(a.host!=L"127.0.0.1"||!a.seconds||!a.playback.empty()||!a.mic_render.empty())throw std::runtime_error("synthetic mode is bounded loopback-only, never opens audio endpoints");
     }else if(a.synth_playback||a.seconds||a.port!=6005||!a.parent||!a.parent_time||a.heartbeat.empty())throw std::runtime_error("production audio requires parent ownership and port6005");
+    if(!a.lease_pipe.empty()){
+        const std::wstring prefix=L"VRFusion-AudioLease-";
+        if(!a.parent||!a.parent_time||a.lease_pipe.size()!=prefix.size()+32||a.lease_pipe.compare(0,prefix.size(),prefix)!=0||
+            !std::all_of(a.lease_pipe.begin()+prefix.size(),a.lease_pipe.end(),[](wchar_t c){return (c>=L'0'&&c<=L'9')||(c>=L'a'&&c<=L'f');}))
+            throw std::runtime_error("invalid audio lease pipe");
+    }
     if(!a.heartbeat.empty()){
         const std::wstring prefix=L"Local\\VRFusion-Audio-";
         if(a.heartbeat.size()!=prefix.size()+32||a.heartbeat.compare(0,prefix.size(),prefix)!=0)throw std::runtime_error("invalid audio heartbeat event");
@@ -233,7 +231,7 @@ public:
             DWORD result=WaitForSingleObject(heartbeat_,0);
             if(result==WAIT_OBJECT_0)last_beat_=Clock::now();
             else if(result!=WAIT_TIMEOUT)return true;
-            if(Clock::now()-last_beat_>=Ms(6000))return true;
+            if(Clock::now()-last_beat_>=Ms(heartbeat_timeout_ms))return true;
         }
         return GetFileAttributesW(a_.stop.c_str())!=INVALID_FILE_ATTRIBUTES ||
             (parent_&&WaitForSingleObject(parent_,0)!=WAIT_TIMEOUT) ||
@@ -252,8 +250,17 @@ struct TokenScrubber{
 };
 // The launcher and synthetic test harness pass the lease through redirected
 // stdin. Neither an unclosed pipe nor a partial line may outlive cancellation.
-bool read_lease_token(std::string& token,const Lifetime& life){
+bool read_lease_token(std::string& token,const Lifetime& life,const Args& args){
+    struct PipeOwner { HANDLE handle=INVALID_HANDLE_VALUE; ~PipeOwner(){if(handle!=INVALID_HANDLE_VALUE)CloseHandle(handle);} } owned;
     HANDLE input=GetStdHandle(STD_INPUT_HANDLE);
+    if(!args.lease_pipe.empty()){
+        const std::wstring path=L"\\\\.\\pipe\\"+args.lease_pipe;
+        owned.handle=CreateFileW(path.c_str(),FILE_GENERIC_READ|FILE_WRITE_DATA,0,nullptr,OPEN_EXISTING,SECURITY_SQOS_PRESENT|SECURITY_IDENTIFICATION,nullptr);
+        ULONG server=0;
+        if(owned.handle==INVALID_HANDLE_VALUE||!GetNamedPipeServerProcessId(owned.handle,&server)||server!=args.parent||life.stopped())
+            throw std::runtime_error("audio lease pipe server identity mismatch");
+        input=owned.handle;
+    }
     if(!input||input==INVALID_HANDLE_VALUE||GetFileType(input)!=FILE_TYPE_PIPE)
         throw std::runtime_error("audio lease token requires redirected stdin");
     const auto deadline=Clock::now()+Ms(2000);
@@ -276,6 +283,8 @@ bool read_lease_token(std::string& token,const Lifetime& life){
         if(c=='\n'){
             if(!token.empty()&&token.back()=='\r')token.pop_back();
             if(!valid_token(token))throw std::runtime_error("invalid audio lease token");
+            if(owned.handle!=INVALID_HANDLE_VALUE){const char ok=1;DWORD written=0;
+                if(!WriteFile(input,&ok,1,&written,nullptr)||written!=1)throw std::runtime_error("audio lease pipe acknowledgement failed");}
             return true;
         }
         token.push_back(c);
@@ -403,8 +412,7 @@ int bridge(const Args& a,std::string token,const Lifetime& life){
         if(sending.empty()){
             if(now-last_control>=Ms(800)){sending=packet({Kind::Desired,0,0,desired});sending_frames=0;last_control=now;}
             else if(!tx.empty()){
-                Bytes b=tx.pop();sending_frames=static_cast<uint16_t>(b.size()/4);
-                sending=packet({Kind::Playback,2,sending_frames,txseq.take()},b.data());
+                sending=take_playback_packet(tx,txseq,sending_frames);
             }
             if(!sending.empty()){sent=0;sending_since=now;}
         }
@@ -427,7 +435,7 @@ int wmain(int argc,wchar_t** argv){
         if(life.stopped())return 0;
         // Never put tracking token in process arguments, logs or files.
         std::string token;TokenScrubber token_guard(token);token.reserve(34);
-        if(!read_lease_token(token,life)||life.stopped())return 0;
+        if(!read_lease_token(token,life,a)||life.stopped())return 0;
         return bridge(a,std::move(token),life);
     }catch(const std::exception& e){std::cerr<<"VRAUDIO_FAILED: "<<e.what()<<std::endl;return 1;}
 }

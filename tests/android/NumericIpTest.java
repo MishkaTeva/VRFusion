@@ -31,6 +31,7 @@ public final class NumericIpTest {
         bytes(NumericIp.parseV6("1:2:3:4:5:6:192.0.2.1"), 0,1,0,2,0,3,0,4,0,5,0,6,192,0,2,1);
         // InetAddress.getByAddress normalizes an IPv4-mapped IPv6 address to Inet4Address.
         bytes(NumericIp.parseV6("::ffff:192.0.2.1"), 192,0,2,1);
+        bytes(NumericIp.parseV6("::ffff:c000:0201"), 192,0,2,1);
         for (String invalid : new String[]{null, "", ":", "1:2:3", "1::2::3", "1:::2", ":::",
                 "::::", "1:2:3:4:5:6:7:8:9", "1:2:3:4:5:6:7:8::", "12345::1",
                 ":1:2:3:4:5:6:7:8", "1:2:3:4:5:6:7:8:", "::1:", "::ffff:192.0.2.256",
@@ -44,6 +45,14 @@ public final class NumericIpTest {
         check(!NumericIp.canResolveHost("1:2:3%wlan0"), "malformed scoped literal");
         check(NumericIp.canResolveHost("fe80::1%wlan0"), "keep scoped address on legacy asynchronous path");
         check(NumericIp.canResolveHost("[fe80::1%1]"), "keep scoped bracketed address on asynchronous path");
+        for(String invalid:new String[]{"192.168.010.1","127.1","2130706433","0x7f000001","0x7f.0.0.1","0177.0.0.1","1.2.3.256","1.2.3.4.","1..2.3","fe80::1%","fe80::1%eth 0","fe80::1%foo/bar","fe80::1%foo%bar","fe80::1%foo[bar]","[fe80::1%wlan0"})
+            check(!NumericIp.canResolveHost(invalid),"ambiguous/malformed literal escaped to platform resolution: "+invalid);
+        for(String invalid:new String[]{"127.0.0.1%foo","host.example%zone","%zone","fe80::1%.-zone","fe80::1%-wlan0","[fe80::1%.wlan0]",
+                "fe80::1%wlan0.","fe80::1%wlan0-","fe80::1%wlan..0","fe80::1%_","fe80::1%_wlan0","[fe80::1%wlan0.]"})
+            check(!NumericIp.canResolveHost(invalid),"invalid zone allowed: "+invalid);
+        check(NumericIp.canResolveHost("0x7f.example.invalid"),"non-numeric DNS remains allowed");
+        check(NumericIp.canResolveHost("fe80::1%wlan-0.1"),"portable scoped interface name");
+        check(NumericIp.canResolveHost("fe80::1%wlan_0"),"internal underscore remains valid");
         System.out.println("Numeric IP: strict bytes, malformed literals and async hostname routing passed");
     }
 }

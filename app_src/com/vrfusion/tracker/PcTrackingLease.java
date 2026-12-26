@@ -53,6 +53,9 @@ final class PcTrackingLease {
         }
         void cancel() { pendingTarget = null; generation++; }
 
+        static boolean sameTarget(String a,String b) {
+            return a!=null&&b!=null&&normalizeTarget(a).equals(normalizeTarget(b));
+        }
         private static String normalizeTarget(String raw) {
             String s = raw == null ? "" : raw.trim();
             if (s.length() >= 2 && s.charAt(0) == '[' && s.charAt(s.length() - 1) == ']' && s.indexOf(':') >= 0)
@@ -70,7 +73,25 @@ final class PcTrackingLease {
     private long deadline;
 
     static boolean validToken(String token) {
-        return token != null && token.matches("[0-9a-f]{32}");
+        if(token==null||token.length()!=32)return false;
+        for(int i=0;i<32;i++){
+            char c=token.charAt(i);
+            if(!((c>='0'&&c<='9')||(c>='a'&&c<='f')))return false;
+        }
+        return true;
+    }
+
+    enum AudioOffer { REUSE, CONFLICT, REPLACE }
+    static AudioOffer audioOffer(boolean sameLiveOffer,boolean otherLiveOffer) {
+        if(sameLiveOffer)return AudioOffer.REUSE;
+        return otherLiveOffer?AudioOffer.CONFLICT:AudioOffer.REPLACE;
+    }
+    /** OWNED is independent sensor ownership; MANUAL needs exact audio offer proof. */
+    static String renewReply(Status tracking,boolean hasAudio,boolean renewedAudio,boolean sameAudioToken) {
+        if(tracking!=Status.MANUAL)return tracking.name();
+        if(renewedAudio)return Status.MANUAL.name();
+        if(!hasAudio)return "PENDING"; // initial explicit PC_START can still be queued on the looper
+        return sameAudioToken?Status.EXPIRED.name():Status.STALE.name();
     }
 
     /** Explicit Activity start owns the tracker independently of PC streaming. */

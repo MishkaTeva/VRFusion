@@ -6,6 +6,16 @@ final class KvriPacket {
 
     private KvriPacket() {}
 
+    // Preserve the previous uptime clock on the wire, but timestamp the actual
+    // sensor sample (Android SensorEvent uses elapsedRealtimeNanos, including sleep).
+    static long sensorStampUs(long eventNanos,long elapsedNow,long uptimeNow,long previousUs){
+        if(eventNanos<=0||elapsedNow<eventNanos||uptimeNow<=0)return 0;
+        long age=elapsedNow-eventNanos;
+        if(age>=2_000_000_000L||uptimeNow<=age)return 0; // PC HMD stale interval: 2s
+        long stamp=(uptimeNow-age)/1000L;
+        return stamp>previousUs?stamp:0;
+    }
+
     static void write(byte[] packet, short flags, long micros,
             float qw, float qx, float qy, float qz, float gx, float gy, float gz) {
         packet[0] = 'K';

@@ -102,4 +102,8 @@
     <string name="hud_packets">Packets</string>
     <string name="ui_toggle_on">ON</string>
     <string name="ui_toggle_off">OFF</string>
+    <string name="ui_mic_uncertain">Mic release uncertain — restart app</string>
+    <string name="status_stop_timeout">Stop not confirmed; try again</string>
+    <string name="video_submitted">Frame submitted to display</string>
+    <string name="video_waiting_frame">TCP connected — waiting for decoded frame</string>
 </resources>

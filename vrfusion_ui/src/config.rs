@@ -1,0 +1,531 @@
+//! Configuration encoding and durable atomic persistence, independent of egui.
+use crate::{AppState, audio_ui, exact_adb_target, send_udp, send_phone_cmd, radar_alert_command,
+    DRIVER_PORT, OVERLAY_PORT, RADAR_ALERT_MIN_METERS, RADAR_ALERT_MAX_METERS,
+    STREAM_FPS_MIN, STREAM_FPS_MAX, KINECT_HEIGHT_MIN, KINECT_HEIGHT_MAX, lock_unpoisoned};
+use std::io::{self, Write};
+use std::net::Ipv4Addr;
+use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+pub(super) fn valid_profile_bitrate(codec: &str, bitrate: i32) -> bool {
+    // Native P8.1 supports CBR only; zero is the user's existing CQP preference
+    // for other modes. Never silently rewrite that preference when selecting DV.
+    if codec == "hevc_dovi_p81" { (5..=150).contains(&bitrate) }
+    else { bitrate == 0 || (5..=150).contains(&bitrate) }
+}
+
+pub(super) fn valid_fps_cap(v: f64) -> Option<f64> {
+    (v.is_finite() && (STREAM_FPS_MIN..=STREAM_FPS_MAX).contains(&v))
+        .then(|| (v * 1000.0).round() / 1000.0)
+}
+
+pub(super) fn saved_fps_cap(txt: &str) -> Option<f64> {
+    let raw = txt.split_once("\"fps\"")?.1.trim_start().strip_prefix(':')?
+        .split([',', '}']).next()?.trim();
+    valid_fps_cap(raw.parse::<f64>().ok()?)
+}
+
+pub(super) fn parse_fps_cap_input(input: &str) -> Option<f64> {
+    valid_fps_cap(input.trim().replace(',', ".").parse().ok()?)
+}
+
+pub(super) fn write_file_atomic(path: &str, content: &str) -> std::io::Result<()> {
+    // Each writer owns a unique same-directory file. In particular, a second
+    // Control Center (or interrupted previous writer) must not truncate our
+    // staged payload or have its temporary file removed by us.
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+    let mut staging = None;
+    for _ in 0..32 {
+        let id = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+        let tmp = format!("{path}.tmp.{}.{id}", std::process::id());
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
+            Ok(file) => { staging = Some((tmp, file)); break; }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err),
+        }
+    }
+    let Some((tmp, mut file)) = staging else {
+        return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "could not reserve config temp file"));
+    };
+    let result = file.write_all(content.as_bytes()).and_then(|()| file.sync_all());
+    drop(file); // Windows must release this handle before the rename.
+    if let Err(err) = result {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    let mut last_err = None;
+    for attempt in 0..4 {
+        match std::fs::rename(&tmp, path) {
+            Ok(()) => { last_err = None; break; }
+            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied && attempt < 3 => {
+                last_err = Some(err);
+                thread::sleep(Duration::from_millis(15));
+            }
+            Err(err) => {
+                last_err = Some(err);
+                break;
+            }
+        }
+    }
+    if let Some(err) = last_err {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(())
+}
+
+pub(super) fn stream_json(codec: &str, bitrate: i32, fps: f64) -> std::io::Result<String> {
+    let fps = valid_fps_cap(fps).ok_or_else(||
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid stream FPS"))?;
+    let json = format!(
+        "{{\"codec\":\"{}\",\"bitrate_mbps\":{},\"fps\":{}}}\n",
+        codec, bitrate, fps
+    );
+    Ok(json)
+}
+
+#[cfg(test)]
+pub(super) fn save_stream_cfg(root: &str, codec: &str, bitrate: i32, fps: f64) -> std::io::Result<()> {
+    write_file_atomic(&config_path(root, ConfigKind::Stream), &stream_json(codec, bitrate, fps)?)
+}
+
+pub(super) fn load_stream_cfg(root: &str, st: &mut AppState) {
+    let path = format!(r"{}\vrfusion_stream_cfg.json", root);
+    if let Ok(txt) = std::fs::read_to_string(path) {
+        if txt.contains("\"hevc_dovi_p81\"") {
+            st.video_codec = "hevc_dovi_p81".into();
+        } else if txt.contains("\"hevc_hdr10plus\"") {
+            st.video_codec = "hevc_hdr10plus".into();
+        } else if txt.contains("\"hevc_hdr10\"") {
+            st.video_codec = "hevc_hdr10".into();
+        } else if txt.contains("\"hevc_hlg\"") {
+            st.video_codec = "hevc_hlg".into();
+        } else if txt.contains("\"hevc10\"") {
+            st.video_codec = "hevc10".into();
+        } else if txt.contains("\"hevc\"") {
+            st.video_codec = "hevc".into();
+        } else if txt.contains("\"h264\"") {
+            st.video_codec = "h264".into();
+        }
+        if let Some(v) = json_num(&txt, "bitrate_mbps").and_then(|s| s.parse::<i32>().ok()) {
+            if v == 0 || (5..=150).contains(&v) { st.bitrate_mbps = v; }
+        }
+        if let Some(v) = saved_fps_cap(&txt) { st.stream_fps = v; }
+    }
+}
+
+pub(super) fn ui_json(st: &AppState) -> String {
+    let map_str: Vec<String> = st.pad_map.iter().map(|v| v.to_string()).collect();
+    let ax_str: Vec<String> = st.stick_axis_map.iter().map(|v| v.to_string()).collect();
+    let ainv_str: Vec<String> = st.stick_axis_inv.iter().map(|v| v.to_string()).collect();
+    let json = format!(
+        "{{\n  \"adb_target\": \"{}\",\n  \"lan_selection\": {},\n  \"lang_en\": {},\n  \"auto_yaw_fix\": {},\n  \"ipd_mm\": {:.1},\n  \"neck_offset_cm\": {:.1},\n  \"ctrl_orient_mode\": {},\n  \"stick_deadzone\": {:.2},\n  \"stick_sens\": {:.2},\n  \"haptic_strength\": {:.2},\n  \"kinect_smooth\": {:.2},\n  \"kinect_center_z\": {:.2},\n  \"kinect_seated\": {},\n  \"kinect_mirror\": {},\n  \"kinect_auto_tilt\": {},\n  \"kinect_motor_locked\": {},\n  \"kinect_height\": {:.2},\n  \"cam_mode\": {},\n  \"ipd_shift\": {},\n  \"lens_scale\": {:.2},\n  \"offset_y\": {},\n  \"divider_px\": {},\n  \"hud_scale\": {:.2},\n  \"flip_180\": {},\n  \"roll_inv\": {},\n  \"audio_preferences_v1\": \"{}\",\n  \"radar_mode\": {},\n  \"floor_mode\": {},\n  \"cam_vr\": {},\n  \"alert_dist\": {:.2},\n  \"xinput_slot\": {},\n  \"left_stick_src\": {},\n  \"right_stick_src\": {},\n  \"stick_axis_map\": [{}],\n  \"stick_axis_inv\": [{}],\n  \"pad_map\": [{}]\n}}\n",
+        st.adb_target, st.lan_selection, st.lang_en, st.auto_yaw_fix, st.ipd_mm, st.neck_offset_cm, st.ctrl_orient_mode, st.stick_deadzone, st.stick_sens, st.haptic_strength, st.kinect_smooth, st.kinect_center_z,
+        st.kinect_seated, st.kinect_mirror, st.kinect_auto_tilt, st.kinect_motor_locked, st.kinect_height, st.cam_mode,
+        st.ipd_shift, st.lens_scale, st.offset_y, st.divider_px, st.hud_scale,
+        st.flip_180, st.roll_inv, st.audio_preferences.encode(),
+        st.radar_mode, st.floor_mode, st.cam_vr, st.alert_dist,
+        st.xinput_slot, st.left_stick_src, st.right_stick_src, ax_str.join(","), ainv_str.join(","), map_str.join(",")
+    );
+    json
+}
+
+pub(super) fn json_num(txt: &str, key: &str) -> Option<String> {
+    let pat = format!("\"{}\":", key);
+    let pos = txt.find(&pat)?;
+    let rest = txt[pos + pat.len()..].trim_start();
+    let val = rest.split([',', '}', ']']).next()?.trim();
+    if val.is_empty() { None } else { Some(val.to_owned()) }
+}
+
+fn json_f32_clamped(txt: &str, key: &str, min: f32, max: f32) -> Option<f32> {
+    let v = json_num(txt, key)?.parse::<f32>().ok()?;
+    v.is_finite().then(|| v.clamp(min, max))
+}
+
+fn json_i32_clamped(txt: &str, key: &str, min: i32, max: i32) -> Option<i32> {
+    Some(json_num(txt, key)?.parse::<i32>().ok()?.clamp(min, max))
+}
+
+pub(super) fn json_bool(txt: &str, key: &str) -> Option<bool> {
+    let pat = format!("\"{}\":", key);
+    let pos = txt.find(&pat)?;
+    let rest = &txt[pos + pat.len()..].trim_start();
+    if rest.starts_with("true") { Some(true) }
+    else if rest.starts_with("false") { Some(false) }
+    else { None }
+}
+
+pub(super) fn saved_radar_alert_distance(txt: &str) -> Option<f32> {
+    json_f32_clamped(txt, "alert_dist", RADAR_ALERT_MIN_METERS, RADAR_ALERT_MAX_METERS)
+}
+
+pub(super) fn load_ui_cfg(root: &str, st: &mut AppState) {
+    let path = format!(r"{}\vrfusion_ui_cfg.json", root);
+    if let Ok(txt) = std::fs::read_to_string(path) {
+        if let Some((_, rest)) = txt.split_once("\"adb_target\":") {
+            if let Some((target, _)) = rest.trim_start().strip_prefix('"').and_then(|value| value.split_once('"')) {
+                if target.is_empty() || exact_adb_target(target).is_some() { st.adb_target = target.to_owned(); }
+            }
+        }
+        st.lan_selection = json_bool(&txt, "lan_selection").unwrap_or(false)
+            && st.adb_target.parse::<Ipv4Addr>().is_ok_and(|ip| ip.is_private());
+        if let Some(v) = json_bool(&txt, "lang_en") { st.lang_en = v; }
+        if let Some(v) = json_bool(&txt, "auto_yaw_fix") { st.auto_yaw_fix = v; }
+        if let Some(v) = json_f32_clamped(&txt, "ipd_mm", 50.0, 80.0) { st.ipd_mm = v; }
+        if let Some(v) = json_f32_clamped(&txt, "neck_offset_cm", 0.0, 15.0) { st.neck_offset_cm = v; }
+        if let Some(v) = json_i32_clamped(&txt, "ctrl_orient_mode", 0, 1) { st.ctrl_orient_mode = v; }
+        if let Some(v) = json_f32_clamped(&txt, "stick_deadzone", 0.0, 0.30) { st.stick_deadzone = v; }
+        if let Some(v) = json_f32_clamped(&txt, "stick_sens", 0.50, 1.50) { st.stick_sens = v; }
+        if let Some(v) = json_f32_clamped(&txt, "haptic_strength", 0.0, 1.0) { st.haptic_strength = v; }
+        if let Some(v) = json_f32_clamped(&txt, "kinect_smooth", 0.0, 0.90) { st.kinect_smooth = v; }
+        if let Some(v) = json_f32_clamped(&txt, "kinect_center_z", 1.0, 3.5) { st.kinect_center_z = v; }
+        if let Some(v) = json_bool(&txt, "kinect_seated") { st.kinect_seated = v; }
+        if let Some(v) = json_bool(&txt, "kinect_mirror") { st.kinect_mirror = v; }
+        if let Some(v) = json_bool(&txt, "kinect_auto_tilt") { st.kinect_auto_tilt = v; }
+        if let Some(v) = json_bool(&txt, "kinect_motor_locked") { st.kinect_motor_locked = v; }
+        // Driver g_kinectHeightOffset is a signed floor offset centered at 0.0m.
+        if let Some(v) = json_f32_clamped(&txt, "kinect_height", KINECT_HEIGHT_MIN, KINECT_HEIGHT_MAX) { st.kinect_height = v; }
+        if let Some(v) = json_i32_clamped(&txt, "cam_mode", 0, 4) { st.cam_mode = v; }
+        if let Some(v) = json_i32_clamped(&txt, "ipd_shift", -100, 100) { st.ipd_shift = v; }
+        if let Some(v) = json_f32_clamped(&txt, "lens_scale", 0.50, 1.50) { st.lens_scale = v; }
+        if let Some(v) = json_i32_clamped(&txt, "offset_y", -400, 400) { st.offset_y = v; }
+        if let Some(v) = json_i32_clamped(&txt, "divider_px", 0, 200) { st.divider_px = v; }
+        if let Some(v) = json_f32_clamped(&txt, "hud_scale", 0.50, 1.60) { st.hud_scale = v; }
+        if let Some(v) = json_bool(&txt, "flip_180") { st.flip_180 = v; }
+        if let Some(v) = json_bool(&txt, "roll_inv") { st.roll_inv = v; }
+        st.audio_preferences = audio_ui::Preferences::from_ui_json(&txt);
+        if let Some(v) = json_i32_clamped(&txt, "radar_mode", 0, 2) { st.radar_mode = v; }
+        if let Some(v) = json_i32_clamped(&txt, "floor_mode", 0, 2) { st.floor_mode = v; }
+        if let Some(v) = json_bool(&txt, "cam_vr") { st.cam_vr = v; }
+        if let Some(v) = saved_radar_alert_distance(&txt) { st.alert_dist = v; }
+        if let Some(v) = json_i32_clamped(&txt, "xinput_slot", -1, 3) { st.xinput_slot = v; }
+        if let Some(v) = json_i32_clamped(&txt, "left_stick_src", 0, 2) { st.left_stick_src = v; }
+        if let Some(v) = json_i32_clamped(&txt, "right_stick_src", 0, 2) { st.right_stick_src = v; }
+        if let Some(pos) = txt.find("\"stick_axis_map\":") {
+            if let Some(lb) = txt[pos..].find('[') {
+                if let Some(rb) = txt[pos + lb..].find(']') {
+                    for (i, tok) in txt[pos + lb + 1..pos + lb + rb].split(',').enumerate() {
+                        if i < 4 { if let Ok(v) = tok.trim().parse::<i32>() { st.stick_axis_map[i] = v.clamp(-1, 5); } }
+                    }
+                }
+            }
+        }
+        if let Some(pos) = txt.find("\"stick_axis_inv\":") {
+            if let Some(lb) = txt[pos..].find('[') {
+                if let Some(rb) = txt[pos + lb..].find(']') {
+                    for (i, tok) in txt[pos + lb + 1..pos + lb + rb].split(',').enumerate() {
+                        if i < 4 { if let Ok(v) = tok.trim().parse::<i32>() { st.stick_axis_inv[i] = if v < 0 { -1 } else { 1 }; } }
+                    }
+                }
+            }
+        }
+        if let Some(pos) = txt.find("\"pad_map\":") {
+            if let Some(lb) = txt[pos..].find('[') {
+                if let Some(rb) = txt[pos + lb..].find(']') {
+                    let inner = &txt[pos + lb + 1..pos + lb + rb];
+                    for (i, tok) in inner.split(',').enumerate() {
+                        if i < 16 {
+                            if let Ok(v) = tok.trim().parse::<i32>() {
+                                st.pad_map[i] = v.clamp(0, 12);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub(super) fn apply_saved_driver_cfg(st: &AppState) {
+    send_udp(DRIVER_PORT, &format!("SET_IPD {:.4}", st.ipd_mm / 1000.0));
+    send_udp(DRIVER_PORT, &format!("SET_NECK_OFFSET {:.3}", st.neck_offset_cm / 100.0));
+    send_udp(DRIVER_PORT, &format!("SET_CTRL_MODE {}", st.ctrl_orient_mode));
+    send_udp(DRIVER_PORT, &format!("SET_DEADZONE {:.2}", st.stick_deadzone));
+    send_udp(DRIVER_PORT, &format!("SET_STICK_SENS {:.2}", st.stick_sens));
+    send_udp(DRIVER_PORT, &format!("SET_HAPTIC {:.2}", st.haptic_strength));
+    send_udp(DRIVER_PORT, &format!("SET_SMOOTH {:.2}", st.kinect_smooth));
+    send_udp(DRIVER_PORT, &format!("SET_CENTER_Z {:.2}", st.kinect_center_z));
+    send_udp(DRIVER_PORT, &format!("SET_AUTO_YAW_FIX {}", if st.auto_yaw_fix { 1 } else { 0 }));
+    send_udp(DRIVER_PORT, &format!("SET_KINECT_SEATED {}", if st.kinect_seated { 1 } else { 0 }));
+    send_udp(DRIVER_PORT, &format!("SET_KINECT_MIRROR {}", if st.kinect_mirror { 1 } else { 0 }));
+    send_udp(DRIVER_PORT, &format!("SET_KINECT_AUTO_TILT {}", if st.kinect_auto_tilt { 1 } else { 0 }));
+    send_udp(DRIVER_PORT, &format!("SET_KINECT_MOTOR_LOCK {}", if st.kinect_motor_locked { 1 } else { 0 }));
+    send_udp(DRIVER_PORT, &format!("SET_KINECT_HEIGHT {:.2}", st.kinect_height));
+    send_udp(DRIVER_PORT, &format!("SET_CAM_MODE {}", st.cam_mode));
+    send_udp(DRIVER_PORT, &format!("SET_XINPUT_IDX {}", st.xinput_slot));
+    for i in 0..4 {
+        send_udp(DRIVER_PORT, &format!("MAP_AXIS {} {} {}", i, st.stick_axis_map[i], st.stick_axis_inv[i]));
+    }
+    for (i, &act) in st.pad_map.iter().enumerate() {
+        send_udp(DRIVER_PORT, &format!("MAP_BTN {} {}", i, act));
+    }
+}
+
+pub(super) fn apply_saved_overlay_cfg(st: &AppState) {
+    send_udp(OVERLAY_PORT, &format!("RADAR_MODE={}", st.radar_mode));
+    send_udp(OVERLAY_PORT, &format!("FLOOR_MODE={}", st.floor_mode));
+    send_udp(OVERLAY_PORT, &format!("CAM_VR={}", if st.cam_vr { 1 } else { 0 }));
+    send_udp(OVERLAY_PORT, &radar_alert_command(st.alert_dist));
+}
+
+// The launcher exclusively negotiates the selected video codec with the phone
+// before starting (or restarting) the encoder. Reapplying unrelated phone
+// settings must not asynchronously change the negotiated decoder intent.
+pub(super) fn saved_phone_commands(st: &AppState) -> Vec<String> {
+    vec![
+        format!("SCALE {:.2}", st.lens_scale),
+        format!("OFFSET_Y {}", st.offset_y),
+        format!("DIVIDER {}", st.divider_px),
+        format!("IPD_SHIFT {}", st.ipd_shift),
+        format!("UI_SCALE {:.2}", st.hud_scale),
+        if st.flip_180 { "SET_FLIP 1" } else { "SET_FLIP 0" }.into(),
+        if st.roll_inv { "ROLL_INV 1" } else { "ROLL_INV 0" }.into(),
+        if st.lang_en { "LANG EN" } else { "LANG RU" }.into(),
+    ]
+}
+
+pub(super) fn apply_saved_phone_cfg(st: &AppState) {
+    for cmd in saved_phone_commands(st) { send_phone_cmd(&st.phone_ip, &cmd); }
+}
+
+// Package version is compiled into the binary. An opt-in release identifier is
+// deliberately bounded and sanitized; never query Git or launch tools at runtime.
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum ConfigKind { Ui, Stream, Window }
+impl ConfigKind {
+    pub(super) fn index(self) -> usize { self as usize }
+    fn filename(self) -> &'static str { match self {
+        Self::Ui => "vrfusion_ui_cfg.json", Self::Stream => "vrfusion_stream_cfg.json", Self::Window => "vrfusion_ui_win.json",
+    } }
+}
+/// Retry only automatic writes; UI edits/explicit save/close may request an immediate write.
+#[derive(Clone, Copy, Default)]
+pub(super) struct SaveRetry {
+    failures: u32,
+    after: Option<Instant>,
+}
+impl SaveRetry {
+    pub(super) fn ready(self, now: Instant) -> bool { self.after.is_none_or(|t| now >= t) }
+    pub(super) fn record(&mut self, success: bool, now: Instant) {
+        if success { *self = Self::default(); return; }
+        let delay = 400u64 << self.failures.min(7);
+        self.failures = self.failures.saturating_add(1);
+        self.after = Some(now + Duration::from_millis(delay.min(30_000)));
+    }
+}
+
+fn config_path(root: &str, kind: ConfigKind) -> String {
+    format!(r"{}\{}", root, kind.filename())
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct Completion { pub(super) kind: ConfigKind, pub(super) ticket: u64, pub(super) success: bool }
+struct Job { kind: ConfigKind, ticket: u64, payload: String }
+#[derive(Default)]
+struct Mailbox {
+    pending: [Option<Job>; 3], latest: [u64; 3], finished: [u64; 3],
+    completions: [Option<Completion>; 3], sequence: u64, closing: bool,
+}
+
+// On unexpected exit, fail every latest unfinished ticket (including a
+// queued replacement). No ticket can remain pending or imply durable success.
+struct WriterExit(Arc<(Mutex<Mailbox>, Condvar)>);
+impl Drop for WriterExit {
+    fn drop(&mut self) {
+        let mut state = lock_unpoisoned(&self.0.0);
+        state.closing = true;
+        for kind in [ConfigKind::Ui, ConfigKind::Stream, ConfigKind::Window] {
+            let i = kind.index();
+            state.pending[i] = None;
+            let ticket = state.latest[i];
+            if state.finished[i] != ticket {
+                state.finished[i] = ticket;
+                state.completions[i] = Some(Completion { kind, ticket, success: false });
+            }
+        }
+        self.0.1.notify_all();
+    }
+}
+
+/// One writer, three bounded latest-value slots. No state/UI lock is shared
+/// with this worker. Old in-flight writes finish before newer ones of the same kind.
+pub(super) struct ConfigWriter {
+    shared: Arc<(Mutex<Mailbox>, Condvar)>,
+    handle: Option<JoinHandle<()>>,
+}
+impl ConfigWriter {
+    pub(super) fn new(root: String) -> io::Result<Self> {
+        Self::with_sink(move |kind, payload| write_file_atomic(&config_path(&root, kind), payload))
+    }
+    fn with_sink(mut sink: impl FnMut(ConfigKind, &str) -> io::Result<()> + Send + 'static) -> io::Result<Self> {
+        let shared = Arc::new((Mutex::new(Mailbox::default()), Condvar::new()));
+        let worker = Arc::clone(&shared);
+        let handle = thread::Builder::new().name("vrfusion-config-writer".into()).spawn(move || {
+            let _exit = WriterExit(Arc::clone(&worker));
+            loop {
+                let job = {
+                    let (lock, cond) = &*worker;
+                    let mut state = lock_unpoisoned(lock);
+                    loop {
+                        if let Some(index) = state.pending.iter().enumerate().filter_map(|(i,j)| j.as_ref().map(|j|(i,j.ticket))).min_by_key(|(_,ticket)|*ticket).map(|(i,_)|i) {
+                            break state.pending[index].take().unwrap();
+                        }
+                        if state.closing { return; }
+                        state = cond.wait(state).unwrap_or_else(|e| e.into_inner());
+                    }
+                };
+                let success = sink(job.kind, &job.payload).is_ok(); // no lock held during I/O
+                let mut state = lock_unpoisoned(&worker.0);
+                let index = job.kind.index();
+                if state.latest[index] == job.ticket {
+                    state.finished[index] = job.ticket;
+                    state.completions[index] = Some(Completion {kind:job.kind,ticket:job.ticket,success});
+                    if state.closing && !success { eprintln!("VRFusion: final {:?} configuration write failed",job.kind); }
+                }
+            }
+        })?;
+        Ok(Self { shared, handle: Some(handle) })
+    }
+    pub(super) fn submit(&self, kind: ConfigKind, payload: String) -> Option<u64> {
+        let mut state = lock_unpoisoned(&self.shared.0);
+        if state.closing { return None; }
+        let ticket = state.sequence.checked_add(1)?;
+        state.sequence = ticket;
+        let index = kind.index();
+        state.latest[index] = ticket;
+        state.completions[index] = None;
+        state.pending[index] = Some(Job {kind,ticket,payload});
+        self.shared.1.notify_one();
+        Some(ticket)
+    }
+    pub(super) fn is_pending(&self, kind: ConfigKind) -> bool {
+        let state = lock_unpoisoned(&self.shared.0);
+        let i=kind.index(); state.latest[i]!=state.finished[i]
+    }
+    pub(super) fn is_latest(&self, kind: ConfigKind, ticket: u64) -> bool {
+        lock_unpoisoned(&self.shared.0).latest[kind.index()] == ticket
+    }
+    pub(super) fn completions(&self) -> [Option<Completion>;3] {
+        std::mem::take(&mut lock_unpoisoned(&self.shared.0).completions)
+    }
+    pub(super) fn finish(&mut self) {
+        { let mut state=lock_unpoisoned(&self.shared.0); state.closing=true; self.shared.1.notify_one(); }
+        if let Some(handle)=self.handle.take() {
+            if handle.join().is_err() { eprintln!("VRFusion: configuration writer terminated unexpectedly"); }
+            for done in lock_unpoisoned(&self.shared.0).completions.iter().flatten() {
+                if !done.success { eprintln!("VRFusion: final {:?} configuration write not confirmed",done.kind); }
+            }
+        }
+    }
+}
+impl Drop for ConfigWriter { fn drop(&mut self) { self.finish(); } }
+
+/// Only an exact, successful durable acknowledgement can consume a start intent.
+pub(super) fn resolve_start<T>(intent: &mut Option<(u64,T)>, completion: Completion) -> Option<T> {
+    if completion.kind != ConfigKind::Stream || !intent.as_ref().is_some_and(|(ticket,_)|*ticket==completion.ticket) { return None; }
+    let (_, payload)=intent.take().unwrap();
+    completion.success.then_some(payload)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+    #[test]
+    fn exponential_retry_is_bounded_and_resets() {
+        let start = Instant::now();
+        let mut retry = SaveRetry::default();
+        for delay in [400,800,1600,3200,6400,12800,25600,30000,30000] {
+            retry.record(false,start);
+            assert!(!retry.ready(start+Duration::from_millis(delay-1)));
+            assert!(retry.ready(start+Duration::from_millis(delay)));
+        }
+        retry.record(true,start);
+        assert!(retry.ready(start));
+        retry.record(false,start);
+        assert!(retry.ready(start+Duration::from_millis(400)));
+    }
+
+    #[test]
+    fn panic_guard_rejects_all_unfinished_latest_tickets() {
+        let (entered_tx,entered_rx)=mpsc::channel();
+        let (release_tx,release_rx)=mpsc::channel();
+        let mut writer=ConfigWriter::with_sink(move |_,_| {
+            entered_tx.send(()).unwrap();
+            release_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+            panic!("synthetic writer failure");
+        }).unwrap();
+        let old=writer.submit(ConfigKind::Stream,"old".into()).unwrap();
+        entered_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        let latest=writer.submit(ConfigKind::Stream,"latest".into()).unwrap();
+        let ui=writer.submit(ConfigKind::Ui,"ui".into()).unwrap();
+        let win=writer.submit(ConfigKind::Window,"win".into()).unwrap();
+        release_tx.send(()).unwrap();
+        writer.finish();
+        let done=writer.completions();
+        for (kind,ticket) in [(ConfigKind::Ui,ui),(ConfigKind::Stream,latest),(ConfigKind::Window,win)] {
+            assert_eq!(done[kind.index()],Some(Completion{kind,ticket,success:false}));
+            assert!(!writer.is_pending(kind));
+        }
+        assert!(!writer.is_latest(ConfigKind::Stream,old));
+        let mut start=Some((latest,"start"));
+        assert_eq!(resolve_start(&mut start,done[1].unwrap()),None);
+        assert!(start.is_none());
+        assert!(writer.submit(ConfigKind::Ui,"cannot queue".into()).is_none());
+    }
+
+    #[test]
+    fn blocked_writer_coalesces_latest_and_drop_flushes_all_kinds() {
+        let (entered_tx,entered_rx)=mpsc::channel(); let (release_tx,release_rx)=mpsc::channel();
+        let events=Arc::new(Mutex::new(Vec::new())); let seen=Arc::clone(&events);
+        let mut writer=ConfigWriter::with_sink(move |kind,payload| {
+            if payload=="first" { entered_tx.send(()).unwrap(); release_rx.recv_timeout(Duration::from_secs(3)).unwrap(); }
+            lock_unpoisoned(&seen).push((kind,payload.to_owned())); Ok(())
+        }).unwrap();
+        let first=writer.submit(ConfigKind::Ui,"first".into()).unwrap();
+        entered_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        writer.submit(ConfigKind::Ui,"obsolete".into()).unwrap();
+        let latest=writer.submit(ConfigKind::Ui,"latest".into()).unwrap();
+        let stream=writer.submit(ConfigKind::Stream,"profile".into()).unwrap();
+        writer.submit(ConfigKind::Window,"window".into()).unwrap();
+        assert!(writer.is_pending(ConfigKind::Ui)); assert!(!writer.is_latest(ConfigKind::Ui,first));
+        release_tx.send(()).unwrap(); writer.finish();
+        assert_eq!(*lock_unpoisoned(&events),vec![(ConfigKind::Ui,"first".into()),(ConfigKind::Ui,"latest".into()),(ConfigKind::Stream,"profile".into()),(ConfigKind::Window,"window".into())]);
+        let results=writer.completions(); assert_eq!(results[0].unwrap().ticket,latest); assert_eq!(results[1].unwrap().ticket,stream);
+        assert!(results.into_iter().flatten().all(|c|c.success)); assert!(!writer.is_pending(ConfigKind::Ui));
+        assert!(writer.submit(ConfigKind::Ui,"closed".into()).is_none());
+    }
+    #[test]
+    fn drop_drains_final_snapshot() {
+        let seen=Arc::new(Mutex::new(Vec::new())); let sink=Arc::clone(&seen);
+        {
+            let writer=ConfigWriter::with_sink(move |kind,payload| {
+                lock_unpoisoned(&sink).push((kind,payload.to_owned())); Ok(())
+            }).unwrap();
+            writer.submit(ConfigKind::Ui,"final-ui".into()).unwrap();
+            writer.submit(ConfigKind::Stream,"final-stream".into()).unwrap();
+            writer.submit(ConfigKind::Window,"final-window".into()).unwrap();
+        }
+        assert_eq!(*lock_unpoisoned(&seen),vec![(ConfigKind::Ui,"final-ui".into()),(ConfigKind::Stream,"final-stream".into()),(ConfigKind::Window,"final-window".into())]);
+    }
+    #[test]
+    fn stale_failed_or_cancelled_start_never_launches() {
+        let mut intent=Some((2,"new profile"));
+        let done=|ticket,success|Completion{kind:ConfigKind::Stream,ticket,success};
+        assert_eq!(resolve_start(&mut intent,done(1,true)),None);
+        assert_eq!(resolve_start(&mut intent,done(2,false)),None); assert!(intent.is_none());
+        intent=Some((3,"exact")); assert_eq!(resolve_start(&mut intent,done(3,true)),Some("exact"));
+        assert_eq!(resolve_start(&mut intent,done(3,true)),None);
+        intent=Some((4,"cancelled")); let _=intent.take(); assert_eq!(resolve_start(&mut intent,done(4,true)),None);
+    }
+    #[test]
+    fn latest_write_failure_is_reported_without_losing_other_kind() {
+        let mut writer=ConfigWriter::with_sink(|kind,_| if kind==ConfigKind::Stream {Err(io::Error::other("fixture"))} else {Ok(())}).unwrap();
+        let ticket=writer.submit(ConfigKind::Stream,"bad".into()).unwrap();
+        writer.submit(ConfigKind::Ui,"good".into()).unwrap(); writer.finish(); let done=writer.completions();
+        assert_eq!(done[1],Some(Completion{kind:ConfigKind::Stream,ticket,success:false})); assert!(done[0].unwrap().success);
+    }
+}

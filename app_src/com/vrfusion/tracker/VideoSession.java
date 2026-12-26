@@ -25,16 +25,69 @@ abstract class VideoSession {
         return Math.max(1L, Math.min(8L, (long)(250.0 / refreshHz)));
     }
 
+    /** Published atomically; a TCP peer owns one immutable preference for its lifetime. */
+    static final class VideoPreference {
+        final String mime;
+        final boolean hdr10Plus;
+        final DolbyP81Config dovi;
+        VideoPreference(String mime, boolean hdr10Plus, DolbyP81Config dovi) {
+            this.mime = dovi != null || HEVC.equals(mime) ? HEVC : AVC;
+            this.hdr10Plus = dovi == null && HEVC.equals(this.mime) && hdr10Plus;
+            this.dovi = dovi;
+        }
+    }
+
+    static final class Preferences {
+        private volatile VideoPreference value = new VideoPreference(AVC, false, null);
+        private boolean initialized;
+        VideoPreference get() { return value; }
+        synchronized void restore(String mime) {
+            if (!initialized) { value = new VideoPreference(mime, false, null); initialized = true; }
+        }
+        synchronized VideoPreference codec(String mime, boolean hdr) {
+            VideoPreference previous = value;
+            value = new VideoPreference(mime, hdr, null);
+            initialized = true;
+            return previous;
+        }
+        synchronized void dolby(DolbyP81Config dovi) {
+            value = new VideoPreference(value.mime, false, dovi);
+            initialized = true;
+        }
+    }
+
+    /** Timestamp belongs to the decoder's peer, never to the next connected socket. */
+    static final class PeerOutput {
+        final long peer;
+        private volatile long lastSubmitted = -1;
+        PeerOutput(long peer) { this.peer = peer; }
+        void submitted(long now) { lastSubmitted = now; }
+        boolean recent(long connected, long now) {
+            long at = lastSubmitted;
+            return peer != 0 && connected == peer && at >= 0 && now >= at && now - at < 1500;
+        }
+    }
+
     /** Main-looper intent order, independent of Surface churn or service "already active". */
     static final class Requests {
         enum ButtonAction { START, STOP, STOPPING }
 
         private boolean initialized, wanted = true;
-        private long sequence, pendingStop;
+        static final long STOP_TIMEOUT_MS = 5000;
+        private long sequence, pendingStop, stopAt;
         boolean wanted() { return wanted; }
         void restore(boolean saved) { if (!initialized) { wanted = saved; initialized = true; } }
-        long manualStop() { initialized = true; wanted = false; return pendingStop = ++sequence; }
-        void stopHandled(long token) { if (pendingStop == token) pendingStop = 0; }
+        long manualStop(long now) {
+            initialized = true; wanted = false; stopAt = now;
+            return pendingStop = ++sequence;
+        }
+        boolean pending(long token) { return token != 0 && pendingStop == token; }
+        void stopHandled(long token) { if (pending(token)) pendingStop = 0; }
+        boolean expireStop(long now) {
+            if (pendingStop == 0 || now < stopAt || now - stopAt < STOP_TIMEOUT_MS) return false;
+            pendingStop = 0;
+            return true; // wanted stays false; only a genuine later Start may revive video
+        }
 
         ButtonAction buttonAction(boolean serviceActive) {
             if (pendingStop != 0) return ButtonAction.STOPPING;

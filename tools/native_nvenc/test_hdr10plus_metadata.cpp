@@ -61,5 +61,20 @@ int main(){try{
  auto after=picture;after.insert(after.end(),sei.begin(),sei.end());req(!h::HasExactT35(after.data(),after.size(),payload),"post-picture T35 accepted");
  req(!h::HasExactT35(picture.data(),picture.size(),payload),"missing T35 accepted");
  req(!h::HasExactT35(sei.data(),sei.size(),payload),"missing VCL accepted");
+ auto terminal=[&](std::vector<std::uint8_t> in,unsigned kind,unsigned temporal=1){
+    in.insert(in.end(),{0,0,0,1,static_cast<std::uint8_t>(kind<<1),static_cast<std::uint8_t>(temporal)});return in;
+ };
+ const auto eos=terminal(au,36),eob=terminal(au,37),both=terminal(eos,37);
+ for(const auto& item:{eos,eob,both}){
+    req(vrfusion_native::ValidAu(item.data(),item.size(),false),"ordinary AU terminal");
+    req(h::HasExactT35(item.data(),item.size(),payload),"exact T35 terminal");
+ }
+ auto post=terminal(eob,36),wrongTid=terminal(au,36,2),shortOther=terminal(au,35);
+ auto nonempty=eos;nonempty.push_back(0x80);
+ auto before=terminal(sei,36);before.insert(before.end(),picture.begin(),picture.end());
+ for(const auto& item:{post,wrongTid,shortOther,nonempty,before}){
+    req(!vrfusion_native::ValidAu(item.data(),item.size(),false),"invalid ordinary terminal");
+    req(!h::HasExactT35(item.data(),item.size(),payload),"invalid T35 terminal");
+ }
  std::cout<<"HDR10+ pure reduction/serialization PASS\n";return 0;
  }catch(const std::exception& e){std::cerr<<e.what()<<"\n";return 1;}}

@@ -90,7 +90,9 @@ def run_case(exe,mode):
                                 msg=packet(2,1,480,seq,payload);seq+=1
                                 conn.sendall(msg[:5]);conn.sendall(msg[5:])
                                 counts["mic"]+=1
-                                if mode=="ok" and counts["playback"]>=90:
+                                # The helper emits its first status at 1s; 120
+                                # synthetic 10ms frames keep the session alive past it.
+                                if mode=="ok" and counts["playback"]>=120:
                                     stop.touch()
                         else: raise AssertionError(f"unexpected PC type {kind}")
             except (EOFError,ConnectionResetError,BrokenPipeError):
@@ -102,7 +104,7 @@ def run_case(exe,mode):
         begin=time.monotonic()
         try:
             p=subprocess.run([exe,"--host","127.0.0.1","--port",str(port),
-                "--stop-file",str(stop),"--synthetic-test","--mic","--seconds","8" if mode=="heartbeat" else "4",
+                "--stop-file",str(stop),"--synthetic-test","--mic","--seconds","16" if mode=="heartbeat" else "4",
                 *( [] if mode=="mic_only" else ["--synthetic-playback"]),*event_args],
                 input=TOKEN+"\n",capture_output=True,text=True,timeout=18)
         finally:
@@ -113,14 +115,14 @@ def run_case(exe,mode):
         if errors:raise AssertionError((mode,errors[0],p.returncode,p.stdout,p.stderr)) from errors[0]
         if mode=="ok":
             assert p.returncode==0,(p.stdout,p.stderr)
-            assert counts["playback"]>=90 and counts["mic"]>=90 and counts["controls"]>=2,counts
+            assert counts["playback"]>=120 and counts["mic"]>=120 and counts["controls"]>=2,counts
             assert "VRAUDIO_CONNECTED" in p.stdout and "mic_actual=1" in p.stdout and "VRAUDIO_STOPPED" in p.stdout,p.stdout
         elif mode=="mic_only":
             assert p.returncode==0,(p.stdout,p.stderr)
             assert counts["playback"]==0 and counts["mic"]>=2 and "mic_route=none" in p.stdout,counts
         elif mode=="heartbeat":
             assert p.returncode==0,(p.stdout,p.stderr)
-            assert 5.2<=elapsed<7.6,(elapsed,p.stdout,p.stderr)
+            assert 11.2<=elapsed<14.6,(elapsed,p.stdout,p.stderr)
             assert counts["playback"]>=100 and "VRAUDIO_STOPPED" in p.stdout,counts
         elif mode=="refused":
             assert p.returncode!=0,(p.stdout,p.stderr)
@@ -160,7 +162,81 @@ def run_pre_auth_cases(exe,scratch=None):
                     if pipe is not None:pipe.close()
             print(mode,"PASS")
 
+def run_named_pipe_case(exe,wrong_parent=False):
+    """Real helper entry point, local synthetic token and loopback only."""
+    import os
+    k=ctypes.WinDLL("kernel32",use_last_error=True)
+    k.CreateNamedPipeW.argtypes=[wintypes.LPCWSTR,wintypes.DWORD,wintypes.DWORD,wintypes.DWORD,wintypes.DWORD,wintypes.DWORD,wintypes.DWORD,ctypes.c_void_p]
+    k.CreateNamedPipeW.restype=wintypes.HANDLE
+    k.ConnectNamedPipe.argtypes=[wintypes.HANDLE,ctypes.c_void_p];k.ConnectNamedPipe.restype=wintypes.BOOL
+    k.GetNamedPipeClientProcessId.argtypes=[wintypes.HANDLE,ctypes.POINTER(wintypes.ULONG)]
+    k.GetCurrentProcess.restype=wintypes.HANDLE
+    k.GetProcessTimes.argtypes=[wintypes.HANDLE,*([ctypes.POINTER(wintypes.FILETIME)]*4)]
+    k.WriteFile.argtypes=[wintypes.HANDLE,ctypes.c_void_p,wintypes.DWORD,ctypes.POINTER(wintypes.DWORD),ctypes.c_void_p];k.ReadFile.argtypes=k.WriteFile.argtypes
+    k.CloseHandle.argtypes=[wintypes.HANDLE]
+    name="VRFusion-AudioLease-"+uuid.uuid4().hex
+    # Match the production protected, current-user-only DACL. The SID is
+    # used in memory solely for this test object, never printed or retained.
+    a=ctypes.WinDLL("advapi32",use_last_error=True)
+    a.OpenProcessToken.argtypes=[wintypes.HANDLE,wintypes.DWORD,ctypes.POINTER(wintypes.HANDLE)]
+    a.GetTokenInformation.argtypes=[wintypes.HANDLE,wintypes.DWORD,ctypes.c_void_p,wintypes.DWORD,ctypes.POINTER(wintypes.DWORD)]
+    a.ConvertSidToStringSidW.argtypes=[ctypes.c_void_p,ctypes.POINTER(wintypes.LPWSTR)]
+    a.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes=[wintypes.LPCWSTR,wintypes.DWORD,ctypes.POINTER(ctypes.c_void_p),ctypes.c_void_p]
+    k.LocalFree.argtypes=[ctypes.c_void_p];k.LocalFree.restype=ctypes.c_void_p
+    class SecurityAttributes(ctypes.Structure):
+        _fields_=[("length",wintypes.DWORD),("descriptor",ctypes.c_void_p),("inherit",wintypes.BOOL)]
+    token=wintypes.HANDLE();size=wintypes.DWORD();sid=wintypes.LPWSTR();descriptor=ctypes.c_void_p()
+    assert a.OpenProcessToken(k.GetCurrentProcess(),8,ctypes.byref(token))
+    try:
+        a.GetTokenInformation(token,1,None,0,ctypes.byref(size));assert size.value>0
+        token_user=ctypes.create_string_buffer(size.value)
+        assert a.GetTokenInformation(token,1,token_user,size,ctypes.byref(size))
+        assert a.ConvertSidToStringSidW(ctypes.cast(token_user,ctypes.POINTER(ctypes.c_void_p))[0],ctypes.byref(sid))
+        assert a.ConvertStringSecurityDescriptorToSecurityDescriptorW("D:P(A;;0x0012008B;;;"+sid.value+")",1,ctypes.byref(descriptor),None)
+        security=SecurityAttributes(ctypes.sizeof(SecurityAttributes),descriptor,False)
+        handle=k.CreateNamedPipeW("\\\\.\\pipe\\"+name,0x80003,9,1,128,128,0,ctypes.byref(security))
+    finally:
+        if descriptor.value:k.LocalFree(descriptor)
+        if sid:k.LocalFree(ctypes.cast(sid,ctypes.c_void_p))
+        k.CloseHandle(token)
+    assert handle and handle!=ctypes.c_void_p(-1).value
+    stamps=[wintypes.FILETIME() for _ in range(4)]
+    assert k.GetProcessTimes(k.GetCurrentProcess(),*[ctypes.byref(x) for x in stamps])
+    created=(stamps[0].dwHighDateTime<<32)|stamps[0].dwLowDateTime
+    with tempfile.TemporaryDirectory(prefix="audio-lease-pipe-") as temp:
+        listener=socket.socket();listener.bind(("127.0.0.1",0));listener.listen(1);listener.settimeout(4)
+        stop=pathlib.Path(temp)/"stop";port=listener.getsockname()[1]
+        p=subprocess.Popen([exe,"--host","127.0.0.1","--port",str(port),"--stop-file",str(stop),"--synthetic-test","--mic","--seconds","5","--parent-pid",str(os.getpid()),"--parent-filetime",str(created+(1 if wrong_parent else 0)),"--lease-pipe",name],stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.PIPE,creationflags=subprocess.CREATE_NO_WINDOW)
+        try:
+            if wrong_parent:
+                stdout,stderr=p.communicate(timeout=3);assert p.returncode!=0 and b"parent identity changed" in stderr and b"VRAUDIO_CONNECTED" not in stdout
+                print("named_pipe_wrong_parent PASS");return
+            deadline=time.monotonic()+3
+            while True:
+                if k.ConnectNamedPipe(handle,None) or ctypes.get_last_error()==535:break
+                assert ctypes.get_last_error()==536 and p.poll() is None and time.monotonic()<deadline
+                time.sleep(.01)
+            pid=wintypes.ULONG();assert k.GetNamedPipeClientProcessId(handle,ctypes.byref(pid)) and pid.value==p.pid
+            data=ctypes.create_string_buffer((TOKEN+"\n").encode());count=wintypes.DWORD()
+            assert k.WriteFile(handle,data,33,ctypes.byref(count),None) and count.value==33
+            ack=ctypes.create_string_buffer(1)
+            while not k.ReadFile(handle,ack,1,ctypes.byref(count),None):
+                assert ctypes.get_last_error()==232 and time.monotonic()<deadline;time.sleep(.01)
+            assert count.value==1 and ack.raw==b"\1"
+            conn,_=listener.accept()
+            with conn:
+                conn.settimeout(2);assert exact(conn,38)==("VRA1 "+TOKEN+"\n").encode();conn.sendall(b"VRA1 OK\n")
+                assert HEADER.unpack(exact(conn,HEADER.size))==(b"VRA1",3,0,0,2)
+                conn.sendall(packet(4,1,0,2));stop.touch();stdout,stderr=p.communicate(timeout=3)
+                assert p.returncode==0 and b"VRAUDIO_CONNECTED" in stdout and b"VRAUDIO_STOPPED" in stdout,(stdout,stderr)
+            print("named_pipe_auth PASS")
+        finally:
+            if p.poll() is None:p.kill();p.wait(timeout=3)
+            listener.close();k.CloseHandle(handle)
+
 if __name__=="__main__":
     ap=argparse.ArgumentParser();ap.add_argument("--exe",required=True);a=ap.parse_args()
     run_pre_auth_cases(a.exe)
+    run_named_pipe_case(a.exe)
+    run_named_pipe_case(a.exe,wrong_parent=True)
     for mode in ("ok","mic_only","reject","malformed","silent","refused","heartbeat"):run_case(a.exe,mode)

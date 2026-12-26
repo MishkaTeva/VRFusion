@@ -8,5 +8,8 @@ if($LASTEXITCODE -ne 0){exit $LASTEXITCODE}
 & cl.exe /nologo /std:c++17 /EHsc /O2 /W4 /WX /utf-8 "/Fo$stage\protocol.obj" "/Fe$stage\test_audio_protocol.exe" "$PSScriptRoot\test_audio_protocol.cpp"
 if($LASTEXITCODE -ne 0){exit $LASTEXITCODE}
 & "$stage\test_audio_protocol.exe";if($LASTEXITCODE -ne 0){exit $LASTEXITCODE}
+& cl.exe /nologo /std:c++17 /EHsc /O2 /W4 /WX /DNDEBUG /utf-8 "/Fo$stage\protocol-release.obj" "/Fe$stage\test_audio_protocol_release.exe" "$PSScriptRoot\test_audio_protocol.cpp"
+if($LASTEXITCODE -ne 0){exit $LASTEXITCODE}
+& "$stage\test_audio_protocol_release.exe";if($LASTEXITCODE -ne 0){exit $LASTEXITCODE}
 $sha=[Security.Cryptography.SHA256]::Create()
 try { $stream=[IO.File]::OpenRead("$stage\vrfusion_audio_bridge.exe"); try { [BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-','') } finally { $stream.Dispose() } } finally { $sha.Dispose() }

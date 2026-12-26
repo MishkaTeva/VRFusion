@@ -13,7 +13,7 @@ use std::io::Read;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use radar_texture::{RadarTexture, TextureBackend};
-use radar::{accepts_sequence, camera_frame_current, has_current_radar, measured_hand, ProximityAlert, RADAR_MAX_AGE};
+use radar::{accepts_sequence, camera_frame_current, floor_ring, has_current_radar, measured_hand, read_current_camera_frame, set_camera_enabled, GridMemory, ProximityAlert, RADAR_MAX_AGE};
 
 const HUD_W: usize = 340;
 const HUD_H: usize = 260;
@@ -349,6 +349,7 @@ impl TextureBackend for VrOverlayApi {
 
 impl Drop for VrOverlayApi {
     fn drop(&mut self) {
+        drop(self.gpu.get_mut().take());
         unsafe { (self.shutdown)(); }
     }
 }
@@ -592,10 +593,7 @@ fn render_floor_grid(c: &mut Canvas, pkt: Option<&VFRadarPacket>, alert_dist: f3
     }
 
     // User safety ring around Head XZ (exact 4m x 4m -> [-2.0, +2.0])
-    if pkt.head_x.is_finite() && pkt.head_z.is_finite() {
-        let ux = ((pkt.head_x + 2.0) / 4.0 * w as f32).clamp(0.0, w as f32) as isize;
-        let uz = ((pkt.head_z + 2.0) / 4.0 * h as f32).clamp(0.0, h as f32) as isize;
-        let warn = pkt.min_obs_dist.is_finite() && pkt.min_obs_dist < alert_dist;
+    if let Some((ux, uz, warn)) = floor_ring(pkt.head_x, pkt.head_z, pkt.min_obs_dist, alert_dist, w, h) {
         if warn {
             c.stroke_circle(ux, uz, 34, 3, 255, 65, 65, 220);
         } else {
@@ -708,8 +706,7 @@ fn render_radar_hud(c: &mut Canvas, pkt: &VFRadarPacket, alert_dist: f32) {
 
 fn main() {
     use std::fs::OpenOptions;
-    use std::io::Read;
-    use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}};
+    use std::sync::{Arc, Mutex, atomic::{AtomicU64, Ordering}};
 
     println!("[VRFusion Overlay] Starting Rust VR Safety & HUD Overlay...");
 
@@ -799,7 +796,7 @@ fn main() {
     cmd_sock.set_nonblocking(true).ok();
 
     // Shared Kinect Camera frame buffer (640x480 RGBA), allocated lazily when enabled.
-    let cam_vr_enabled = Arc::new(AtomicBool::new(false));
+    let cam_vr_enabled = Arc::new(AtomicU64::new(0));
     let cam_frame = Arc::new(Mutex::new((Vec::<u8>::new(), 0u64, None::<Instant>)));
     {
         let cam_enabled_bg = Arc::clone(&cam_vr_enabled);
@@ -807,7 +804,8 @@ fn main() {
         thread::spawn(move || {
             let mut local_buf = Vec::<u8>::new();
             loop {
-                if !cam_enabled_bg.load(Ordering::Relaxed) {
+                let epoch = cam_enabled_bg.load(Ordering::Acquire);
+                if epoch & 1 == 0 {
                     if !local_buf.is_empty() {
                         local_buf = Vec::new();
                     }
@@ -821,31 +819,35 @@ fn main() {
                     Ok(mut pipe) => {
                         // The driver can send its last buffered frame on a new pipe.
                         // Wait for a subsequent frame before making the camera visible.
-                        if pipe.read_exact(&mut local_buf).is_err() {
-                            thread::sleep(Duration::from_millis(200));
-                            continue;
+                        match read_current_camera_frame(&mut pipe, &mut local_buf, &cam_enabled_bg, epoch, Instant::now) {
+                            Ok(Some(_)) => {},
+                            Ok(None) => continue,
+                            Err(_) => {
+                                thread::sleep(Duration::from_millis(200));
+                                continue;
+                            }
                         }
-                        while cam_enabled_bg.load(Ordering::Relaxed) {
-                            let started = Instant::now();
+                        while cam_enabled_bg.load(Ordering::Acquire) == epoch {
                             if local_buf.len() != CAM_FRAME_BYTES {
                                 local_buf.resize(CAM_FRAME_BYTES, 0);
                             }
-                            if pipe.read_exact(&mut local_buf).is_err() {
-                                thread::sleep(Duration::from_millis(200));
-                                break;
-                            }
-                            if let Ok(mut guard) = cam_frame_bg.lock() {
-                                if !cam_enabled_bg.load(Ordering::Relaxed) {
-                                    guard.0 = Vec::new();
+                            let captured = match read_current_camera_frame(&mut pipe, &mut local_buf, &cam_enabled_bg, epoch, Instant::now) {
+                                Ok(Some(captured)) => captured,
+                                Ok(None) => break,
+                                Err(_) => {
+                                    thread::sleep(Duration::from_millis(200));
                                     break;
                                 }
+                            };
+                            if let Ok(mut guard) = cam_frame_bg.lock() {
+                                if cam_enabled_bg.load(Ordering::Acquire) != epoch { break; }
                                 if guard.0.len() != CAM_FRAME_BYTES {
                                     guard.0 = std::mem::take(&mut local_buf);
                                 } else {
                                     std::mem::swap(&mut guard.0, &mut local_buf);
                                 }
                                 guard.1 = guard.1.wrapping_add(1);
-                                guard.2 = Some(started);
+                                guard.2 = Some(captured);
                             }
                         }
                     }
@@ -863,8 +865,9 @@ fn main() {
     let mut pkt: VFRadarPacket = unsafe { std::mem::zeroed() };
     pkt.min_obs_dist = 99.0;
     pkt.floor_y = 1.65;
-    let mut grid_mem = [0u8; 64 * 64];
-    let mut grid_ttl = [0u8; 64 * 64];
+    let mut grid_memory = GridMemory::default();
+    let mut previous_grid = [0u8; 64 * 64];
+    let mut previous_ring = None;
 
     let mut floor_canvas = Canvas::new(256, 256);
     let mut hud_canvas = Canvas::new(HUD_W, HUD_H);
@@ -895,7 +898,7 @@ fn main() {
         while let Ok((n, src)) = cmd_sock.recv_from(&mut cmd_buf) {
             let cmd = String::from_utf8_lossy(&cmd_buf[..n]).trim().to_string();
             if cmd == "PING" {
-                let cv = if cam_vr_enabled.load(Ordering::Relaxed) { 1 } else { 0 };
+                let cv = (cam_vr_enabled.load(Ordering::Acquire) & 1) as u8;
                 let seq = pkt.seq;
                 let obs = pkt.min_obs_dist;
                 let age = last_packet_time.elapsed();
@@ -915,6 +918,7 @@ fn main() {
                     if c != 0 && cam_enabled_since.is_none() {
                         cam_enabled_since = Some(Instant::now());
                     }
+                    set_camera_enabled(&cam_vr_enabled, c != 0);
                     if c == 0 {
                         cam_enabled_since = None;
                         last_uploaded_camera = None;
@@ -924,7 +928,6 @@ fn main() {
                             guard.2 = None;
                         }
                     }
-                    cam_vr_enabled.store(c != 0, Ordering::Relaxed);
                 }
             } else if let Some(v) = cmd.strip_prefix("ALERT_DIST=") {
                 if let Some(d) = parse_alert_distance(v) {
@@ -993,38 +996,20 @@ fn main() {
                 let next = unsafe { std::ptr::read_unaligned(raw_buf.as_ptr().cast::<VFRadarPacket>()) };
                 let age = last_packet_time.elapsed();
                 if !accepts_sequence(pkt.seq, next.seq, age) || next.grid_w != 64 || next.grid_h != 64 { rejected_packets += 1; continue; }
-                if age >= RADAR_MAX_AGE || !has_current_radar(Duration::ZERO, tracked_radar_head(&next), next.grid.iter().any(|&v| v != 0), next.min_obs_dist) {
-                    grid_mem.fill(0);
-                    grid_ttl.fill(0);
+                let now = Instant::now();
+                has_current_grid = next.grid.iter().any(|&v| v != 0);
+                let measured = has_current_radar(Duration::ZERO, tracked_radar_head(&next), has_current_grid, next.min_obs_dist);
+                if age >= RADAR_MAX_AGE || !measured {
+                    grid_memory.clear();
                     proximity = ProximityAlert::default();
                 }
+                if measured { grid_memory.observe(&next.grid, now); }
                 packet_count += 1;
                 pkt = next;
                 got_pkt = true;
-                last_packet_time = Instant::now();
+                last_packet_time = now;
             } else {
                 rejected_packets += 1;
-            }
-        }
-
-        if got_pkt {
-            has_current_grid = pkt.grid.iter().any(|&cell| cell != 0);
-            if !has_current_radar(Duration::ZERO, tracked_radar_head(&pkt), has_current_grid, pkt.min_obs_dist) {
-                grid_mem.fill(0);
-                grid_ttl.fill(0);
-            } else {
-                for i in 0..(64 * 64) {
-                    let v = pkt.grid[i];
-                    if v > 0 {
-                        grid_mem[i] = v;
-                        grid_ttl[i] = 50; // ~2 sec memory when occluded by player
-                    } else if grid_ttl[i] > 0 {
-                        grid_ttl[i] -= 1;
-                        pkt.grid[i] = grid_mem[i];
-                    } else {
-                        grid_mem[i] = 0;
-                    }
-                }
             }
         }
 
@@ -1054,26 +1039,35 @@ fn main() {
         floor_alpha = smooth_alpha(floor_alpha, target_floor_alpha);
         hud_alpha = smooth_alpha(hud_alpha, target_hud_alpha);
 
-        let content_changed = previous_live != radar_live || alert_distance_changed || (radar_live && got_pkt);
+        let live_changed = previous_live != radar_live;
         previous_live = radar_live;
         if !radar_live {
-            grid_mem.fill(0);
-            grid_ttl.fill(0);
+            grid_memory.clear();
             // Never fade an expired radar surface for automatic/off modes.
             if target_floor_alpha == 0.0 { floor_alpha = 0.0; }
             if target_hud_alpha == 0.0 { hud_alpha = 0.0; }
         }
+        let mut render_pkt = pkt;
+        render_pkt.grid = *grid_memory.rendered(Instant::now());
+        let grid_changed = render_pkt.grid != previous_grid;
+        let ring = if radar_live {
+            floor_ring(pkt.head_x, pkt.head_z, pkt.min_obs_dist, alert_dist,
+                       floor_canvas.w as isize, floor_canvas.h as isize)
+        } else { None };
+        let floor_changed = live_changed || grid_changed || ring != previous_ring;
+        previous_grid = render_pkt.grid;
+        previous_ring = ring;
         if let Some(h) = floor_handle {
-            if content_changed { floor_texture.invalidate(); }
+            if floor_changed { floor_texture.invalidate(); }
             floor_texture.update(&vr, h, floor_alpha, &mut floor_canvas, |canvas| {
-                render_floor_grid(canvas, radar_live.then_some(&pkt), alert_dist);
+                render_floor_grid(canvas, radar_live.then_some(&render_pkt), alert_dist);
             });
         }
         if let Some(h) = hud_handle {
-            if content_changed { hud_texture.invalidate(); }
+            if live_changed || grid_changed || alert_distance_changed || (radar_live && got_pkt) { hud_texture.invalidate(); }
             hud_texture.update(&vr, h, hud_alpha, &mut hud_canvas, |hud_canvas| {
                 if radar_live {
-                    render_radar_hud(hud_canvas, &pkt, alert_dist);
+                    render_radar_hud(hud_canvas, &render_pkt, alert_dist);
                 } else {
                     hud_canvas.clear(14, 17, 26, 220);
                     hud_canvas.draw_text(12, 12, hud_text::RADAR_TITLE, 2, 0, 230, 255, 255);

@@ -30,12 +30,15 @@ final class VideoWorker extends VideoSession {
     private DolbyP81Config peerDoviP81;
     volatile boolean doviDecoderStarted;
     private boolean peerHdr10Plus; // decoder-thread snapshot per TCP peer
+    private VideoPreference peerPreference;
+    private volatile PeerOutput peerOutput;
 
     VideoWorker(MainActivity activity, Surface surface, int port, String initialMime) {
         super(initialMime);
         this.activity = new WeakReference<>(activity);
         this.surface = surface;
         this.port = port;
+        peerPreference = new VideoPreference(initialMime, false, null);
     }
 
     @Override void receive() throws InterruptedException {
@@ -140,7 +143,7 @@ final class VideoWorker extends VideoSession {
     }
 
     @Override String preferredMime() {
-        return MainActivity.getPreferredVideoMime();
+        return peerPreference.mime;
     }
 
     @Override boolean isTransientDecoderError(Exception failure) {
@@ -152,12 +155,20 @@ final class VideoWorker extends VideoSession {
     }
 
     @Override boolean newPeerPreferenceChanged() {
-        boolean next = MainActivity.remoteHdr10PlusRequested();
-        DolbyP81Config dovi = MainActivity.remoteDoviP81();
+        peerPreference = MainActivity.videoPreference();
+        peerOutput = new PeerOutput(connectedPeer);
+        boolean next = peerPreference.hdr10Plus;
+        DolbyP81Config dovi = peerPreference.dovi;
         boolean changed = next != peerHdr10Plus || (dovi == null ? peerDoviP81 != null : !dovi.same(peerDoviP81));
         peerDoviP81 = dovi;
         peerHdr10Plus = next && dovi == null;
         return changed;
+    }
+
+    boolean hasRecentOutput(long now) {
+        PeerOutput output = peerOutput;
+        long peer = connectedPeer;
+        return output != null && output.recent(peer, now) && connectedPeer == peer;
     }
 
     @Override Decoder openDecoder(String mime) throws Exception {
@@ -491,6 +502,8 @@ final class VideoWorker extends VideoSession {
             coalesced += outputDrain.coalescedFrames();
             if (display) {
                 submitted++;
+                PeerOutput output = peerOutput;
+                if (output != null) output.submitted(SystemClock.elapsedRealtime());
                 if (++rendered == 1 || rendered % 120 == 0) {
                     Log.i(TAG, "Submitted frame #" + rendered + " to SurfaceView");
                 }

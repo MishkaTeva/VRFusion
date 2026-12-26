@@ -125,6 +125,13 @@ static void SelfTest(){
         // Keep one old scene queued while standby epoch advances, then publish clear.
         assert(producer.Copy(dev.c.Get(),src.t.Get(),2));producer.UpdateEpoch(3);
         assert(Load64(&reader.s->epoch)==3);assert(!producer.Copy(dev.c.Get(),src.t.Get(),2));
+        // Deterministic stale capture race: heartbeat advances even though
+        // Tick refuses the old generation, without status or epoch mutation.
+        const auto heartbeatBefore=Load64(&reader.s->producerHeartbeatMs);
+        std::this_thread::sleep_for(std::chrono::milliseconds(32));
+        reader.Beat();assert(!producer.Tick(true,2,false));
+        assert(Load64(&reader.s->producerHeartbeatMs)>heartbeatBefore);
+        assert(Load64(&reader.s->epoch)==3&&producer.Status()==kActive);
         reader.Beat();assert(producer.Tick(true,3,false));
         assert(producer.Copy(dev.c.Get(),nullptr,3));assert(reader.Drain(3,0,0,0)==1);
         producer.UpdateEpoch(4);producer.UpdateEpoch(3);assert(Load64(&reader.s->epoch)==4);

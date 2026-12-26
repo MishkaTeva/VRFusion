@@ -2,6 +2,11 @@
 #include "../driver_vrfusion/src/stereo_frame_pool.h"
 #include "../driver_vrfusion/src/gpu_stream_gate.h"
 #include "../driver_vrfusion/src/display_settings_command.h"
+#include "../driver_vrfusion/src/driver_command_dispatch.h"
+#include "../driver_vrfusion/src/eye_shift_regions.h"
+#include <array>
+#include <cstdint>
+#include <cstring>
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -62,7 +67,7 @@ static void testDisplaySettingsCommand() {
     assert(ParseDisplayCommand("SET_IPD_SHIFT -1000").value==-100);
     for (const char* command:{"SET_IPD_SHIFT", "SET_IPD_SHIFT -", "SET_IPD_SHIFT 99junk",
         "SET_IPD_SHIFT  12", "SET_IPD_SHIFT 12 ", "SET_IPD_SHIFT 2147483648",
-        "SET_IPD_SHIFT -2147483649", "SET_IPD_SHIFT\t12", "SET_IPD_SHIFT aGET_STAT"}) {
+        "SET_IPD_SHIFT -2147483649", "SET_IPD_SHIFT aGET_STAT"}) {
         const auto actual=ParseDisplayCommand(command);
         assert(actual.kind==DisplayCommandKind::Shift && !actual.valid);
     }
@@ -77,6 +82,7 @@ static void testDisplaySettingsCommand() {
     assert(ParseDisplayCommand("TOGGLE_CAM_MODE").kind==DisplayCommandKind::ToggleCamera);
     assert(ParseDisplayCommand("TOGGLE_CAM_MODE").valid);
     assert(ParseDisplayCommand("GET_STAT").kind==DisplayCommandKind::None);
+    for(auto invalid:{"SET_IPD_SHIFT_FOO","SET_CAM_MODE2 1","SET_IPD_SHIFT\t12"})assert(ParseDisplayCommand(invalid).kind==DisplayCommandKind::None);
     assert(ParseDisplayCommand("GET_DISPLAY_CONTROLS").kind==DisplayCommandKind::Query);
     assert(ParseDisplayCommand("GET_DISPLAY_CONTROLS").valid);
     assert(FormatDisplayControls(-100,0,true)=="DISPLAY_CONTROLS:SHIFT=-100;CAM_MODE=0;CAM_READY=0");
@@ -250,7 +256,110 @@ static void testNativeFrameGate() {
     reconnect.RememberSource(false); // nonexact/open failure invalidates eligibility
     assert(!reconnect.CanRestoreBlack(5));
 }
+static void testLocalDriverControls() {
+    const std::string_view localOnly[] = {
+        "SET_KINECT_TILT -7","SET_KINECT_HEIGHT 0.3","SET_KINECT_MOTOR_LOCK 1",
+        "SET_KINECT_SEATED 0","SET_XINPUT_IDX 2","MAP_AXIS 1 2 -1","MAP_BTN 3 2",
+        "KINECT_TILT_UP","KINECT_TILT_DOWN","KINECT_TILT_ZERO",
+        "KINECT_HEIGHT_UP","KINECT_HEIGHT_DOWN","KINECT_HEIGHT_ZERO",
+        "TOGGLE_KINECT_MOTOR_LOCK","TOGGLE_KINECT_SEATED",
+        "TEST_HAPTIC","TEST_HAPTIC_L","TEST_HAPTIC_R","RESET_MAP","SHUTDOWN_KINECT",
+        "SHUTDOWN_KINECT junk","SET_KINECT_HEIGHT","TEST_HAPTIC_L junk",
+        "SWAP_STICKS 1","SET_STICK_SRC 0 2","TOGGLE_KINECT_AUTO_TILT","SET_KINECT_AUTO_TILT 1",
+        "SWAP_STICKS \t0","SET_STICK_SRC  1 0","SET_KINECT_AUTO_TILT \t1",
+        "TOGGLE_KINECT_AUTO_TILT junk",
+        "TOGGLE_KINECT_MIRROR","SET_KINECT_MIRROR 1","SET_SMOOTH .3",
+        "SET_CENTER_Z 2.0","SET_AUTO_YAW_FIX 1","SET_NECK_OFFSET .08"
+    };
+    for(const auto command:localOnly)assert(RequiresLoopbackDriverControl(command));
+    const std::string_view preserved[] = {
+        "GET_DISPLAY_CONTROLS","SET_IPD_SHIFT 20","SET_CAM_MODE 1","TOGGLE_CAM_MODE",
+        "GET_STAT","GET_TELEMETRY","PING","GET_CAPTURE_STAT","GET_PAD",
+        "RECENTER_KINECT","RESET_YAW_FIX","PHONE_BATT 90 0",
+        "SET_HAPTIC .5","SET_STICK_SENS 1.0","SET_DEADZONE .1","SET_CTRL_MODE 0",
+        "SET_IPD 0.064","GET_STAT SHUTDOWN_KINECT","NOT_TEST_HAPTIC", "MAP_BTNS 3 2",
+        "NOT_TOGGLE_KINECT_AUTO_TILT","GET_STAT TOGGLE_KINECT_AUTO_TILT",
+        "SWAP_STICKS\t1"," SET_STICK_SRC 1 1","SET_KINECT_AUTO_TILT\t1"
+    };
+    for(const auto command:preserved)assert(!RequiresLoopbackDriverControl(command));
+    // The production argument handlers require an exact verb and literal
+    // ASCII separator. Tabs before that separator and leading whitespace
+    // cannot enter those handlers, while tabs after it are fenced.
+    for(auto verb:{"SWAP_STICKS","SET_STICK_SRC","SET_KINECT_AUTO_TILT","MAP_AXIS","SET_KINECT_TILT"}) {
+        const std::string prefix=std::string(verb)+" ";
+        const std::string valid=prefix+"\t1";
+        const std::string tab=std::string(verb)+"\t1";
+        const std::string leading=" "+prefix+"1";
+        assert(valid.rfind(prefix,0)==0&&RequiresLoopbackDriverControl(valid));
+        assert(tab.rfind(prefix,0)!=0&&!RequiresLoopbackDriverControl(tab));
+        assert(leading.rfind(prefix,0)!=0&&!RequiresLoopbackDriverControl(leading));
+    }
+    for(auto display:{"GET_DISPLAY_CONTROLS","SET_IPD_SHIFT 20","SET_CAM_MODE 1","TOGGLE_CAM_MODE"})
+        assert(ParseDisplayCommand(display).valid);
+    using Cmd = DriverCommandKind;
+    // Test the production typed route, not a second hand-written dispatch.
+    for (const auto& spec : kDriverCommands) {
+        std::string text(spec.verb);
+        if (spec.form == DriverCommandForm::Arguments) {
+            switch(spec.kind){
+            case Cmd::SET_IPD:text+=" .064";break;
+            case Cmd::SET_NECK_OFFSET:case Cmd::SET_DEADZONE:case Cmd::SET_SMOOTH:text+=" .1";break;
+            case Cmd::MAP_AXIS:case Cmd::MAP_BTN:case Cmd::SET_STICK_SRC:text+=" 1 1";break;
+            default:text+=" 1";break;
+            }
+        }
+        if (spec.form == DriverCommandForm::FixedArgument) text += " " + std::string(spec.fixedArgument);
+        const auto dispatch = ParseDriverCommand(text);
+        assert(dispatch.Is(spec.kind) && dispatch.loopbackOnly == spec.loopbackOnly);
+        assert(!ParseDriverCommand("X" + text).valid);
+        assert(!ParseDriverCommand(" " + text).valid);
+        assert(!ParseDriverCommand(std::string(spec.verb) + "_X").valid);
+        assert(!ParseDriverCommand(std::string(spec.verb) + "\t1").valid);
+        auto withNul = text; withNul.push_back('\0'); withNul += "1";
+        assert(!ParseDriverCommand(withNul).valid);
+        assert(!ParseDriverCommand(text + "\n").valid);
+        if (spec.form != DriverCommandForm::Exact) assert(!ParseDriverCommand(spec.verb).valid);
+        else assert(!ParseDriverCommand(text + " junk").valid);
+    }
+    for (const auto text : {"GET_STAT", "GET_TELEMETRY", "PING", "GET_CAPTURE_STAT", "GET_PAD",
+                            "RECENTER_KINECT", "RESET_YAW_FIX", "TOGGLE_KINECT_MIRROR"}) {
+        const auto route = ParseDriverCommand(text);
+        assert(route.valid);
+        assert(!ParseDriverCommand(std::string("NOT_") + text).valid);
+        assert(!ParseDriverCommand(std::string(text) + "_EXTRA").valid);
+        assert(!ParseDriverCommand(std::string("PHONE_BATT ") + text).Is(route.kind));
+    }
+    assert(ParseDriverCommand("TOGGLE_KINECT_MIRROR").Is(Cmd::TOGGLE_KINECT_MIRROR));
+    assert(!ParseDriverCommand("toggle_kinect_mirror").valid);
+    assert(ParseDriverCommand("SET_KINECT_MIRROR 1").Is(Cmd::SET_KINECT_MIRROR));
+    assert(ParseDriverCommand("SET_SMOOTH .2").Is(Cmd::SET_SMOOTH));
+    assert(ParseDriverCommand("SET_CENTER_Z 2.1").Is(Cmd::SET_CENTER_Z));
+    assert(ParseDriverCommand("SET_AUTO_YAW_FIX 0").Is(Cmd::SET_AUTO_YAW_FIX));
+    assert(ParseDriverCommand("SET_NECK_OFFSET .1").Is(Cmd::SET_NECK_OFFSET));
+    assert(ParseDriverCommand("PHONE_BATT 90 0").Is(Cmd::PHONE_BATT));
+    assert(ParseDriverCommand("GET_IMU_SESSION").Is(Cmd::GET_IMU_SESSION));
+    int localFbt=0,localSession=0;
+    for(const auto& spec:kDriverCommands){
+        if(spec.verb.find("FBT")!=std::string_view::npos){assert(spec.loopbackOnly);++localFbt;}
+        if(spec.verb.find("IMU_SESSION")!=std::string_view::npos){assert(spec.loopbackOnly);++localSession;}
+    }
+    assert(localFbt==15&&localSession==4);
+    for(auto bad:{"SET_KINECT_TILT 5junk","SET_XINPUT_IDX 99","SET_CTRL_MODE 2","SET_IPD nan","SET_NECK_OFFSET inf",
+        "SET_HAPTIC 1.1","SET_SMOOTH .91","SET_KINECT_TILT  2","SET_KINECT_TILT \t2","SET_KINECT_TILT \v2",
+        "SET_KINECT_TILT \f2","SET_KINECT_TILT 2 ","MAP_AXIS 1 2 junk","MAP_BTN 1 2 extra","PHONE_BATT 101","SWAP_STICKS 1x"})
+        assert(!ParseDriverCommand(bad).valid);
+    assert(ParseDriverCommand("MAP_AXIS 1 2").count==2);
+    assert(ParseDriverCommand("PHONE_BATT 12").count==1);
+    assert(ParseDriverCommand("SET_KINECT_HEIGHT -2").number==-2.f);
+    assert(ParseDriverCommand("SET_XINPUT_IDX -1").ints[0]==-1);
+    assert(ParseDriverCommand("FBT_FREEZE_DESKTOP CONFIRM_HEADSET_REMOVED").Is(Cmd::FBT_FREEZE_DESKTOP));
+    assert(!ParseDriverCommand("FBT_FREEZE_DESKTOP CONFIRM_HEADSET_REMOVED extra").valid);
+    assert(std::string_view(DefaultDriverCommandReply(false)) == "ERROR:invalid-command");
+    assert(std::string_view(DefaultDriverCommandReply(true)) == "OK");
+}
+
 int main(int argc, char** argv) {
+    testLocalDriverControls();
     testExactGpuEyeRegions();
     testDisplaySettingsCommand();
     testNativeFrameGate();

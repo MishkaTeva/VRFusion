@@ -45,6 +45,30 @@ public final class AudioWireTest {
         out.reset();AudioWire.write(out,new AudioWire.Packet(AudioWire.PLAYBACK,2,480,0x11223344,tone),hdr);
         AudioWire.Packet reused=AudioWire.read(new ByteArrayInputStream(out.toByteArray()),hdr);
         check(reused.sequence==0x11223344&&Arrays.equals(reused.data,tone),"buffer-reusing read/write exact");
+        AudioWire.FrameQueue queue=new AudioWire.FrameQueue(1920);
+        for(int i=0;i<40;i++)queue.offerLatest(new AudioWire.Packet(AudioWire.PLAYBACK,2,48,i,new byte[192]));
+        check(queue.frames()==1920&&queue.pollFirst().sequence==0,"40 fragmented packets retain 40ms, not 4ms");
+        queue.offerLatest(new AudioWire.Packet(AudioWire.PLAYBACK,2,480,40,new byte[1920]));
+        check(queue.frames()==1920&&queue.pollFirst().sequence==10,"latency cap drops enough oldest frames");
+        queue.clear();check(queue.frames()==0&&queue.isEmpty()&&queue.pollFirst()==null,"clear resets duration");
+        AudioWire.MicSequence sequence=new AudioWire.MicSequence();
+        AudioWire.FrameQueue micQueue=new AudioWire.FrameQueue(960);
+        for(int i=0;i<3;i++)micQueue.offerLatest(new AudioWire.Packet(AudioWire.MIC,2,480,99+i,new byte[1920]));
+        out.reset();sequence.write(out,micQueue.pollFirst(),hdr); // first enqueued packet dropped
+        micQueue.clear(); // muted/revoked pending packet does not consume sequence
+        micQueue.offerLatest(new AudioWire.Packet(AudioWire.MIC,2,480,200,new byte[1920]));
+        micQueue.pollFirst(); // channel no longer active; not sent
+        sequence.write(out,new AudioWire.Packet(AudioWire.MIC,1,480,300,new byte[960]),hdr);
+        AudioWire.write(out,new AudioWire.Packet(AudioWire.STATUS,1,0,2,new byte[0]),hdr);
+        sequence.write(out,new AudioWire.Packet(AudioWire.MIC,1,480,301,new byte[960]),hdr);
+        ByteArrayInputStream stream=new ByteArrayInputStream(out.toByteArray());
+        check(AudioWire.read(stream).sequence==0&&AudioWire.read(stream).sequence==1,"drop, clear and route change keep real wire sequence contiguous");
+        check(AudioWire.read(stream).type==AudioWire.STATUS&&AudioWire.read(stream).sequence==2,"status independent of mic sequence");
+        sequence=new AudioWire.MicSequence(-1);out.reset();
+        AudioWire.Packet sample=new AudioWire.Packet(AudioWire.MIC,1,1,123,new byte[2]);
+        sequence.write(out,sample,hdr);sequence.write(out,sample,hdr);
+        stream=new ByteArrayInputStream(out.toByteArray());
+        check(AudioWire.read(stream).sequence==-1&&AudioWire.read(stream).sequence==0,"uint32 wire wrap without reset");
         System.out.println("Audio VRA1: synthetic PCM, fragmentation, bounds, exact token, stereo proof, buffer reuse and explicit controls passed");
     }
 }

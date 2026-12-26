@@ -4,6 +4,26 @@ import java.util.Arrays;
 
 public final class KvriPacketTest {
     public static void main(String[] args) {
+        // Sample 10ms before the callback; elapsed clock includes 9s of sleep.
+        long stamp=KvriPacket.sensorStampUs(10_990_000_000L,11_000_000_000L,2_000_000_000L,0);
+        if(stamp!=1_990_000L)throw new AssertionError("wrong sender time base or lost sample age");
+        long wake=KvriPacket.sensorStampUs(21_000_000_000L,21_000_000_000L,2_010_000_000L,stamp);
+        if(wake!=2_010_000L)throw new AssertionError("deep sleep caused clock jump");
+        if(KvriPacket.sensorStampUs(21_000_000_000L,21_000_000_000L,2_010_000_000L,wake)!=0
+                ||KvriPacket.sensorStampUs(20_999_999_999L,21_000_000_000L,2_010_000_000L,wake)!=0
+                ||KvriPacket.sensorStampUs(10,9,10,0)!=0
+                ||KvriPacket.sensorStampUs(0,10,10,0)!=0
+                ||KvriPacket.sensorStampUs(1,2_000_000_001L,3_000_000_000L,0)!=0
+                ||KvriPacket.sensorStampUs(1,10,2,0)!=0)
+            throw new AssertionError("invalid, duplicate, stale or regressing sample accepted");
+        // Nanosecond-to-microsecond boundary and clock-read skew must never
+        // manufacture a timestamp later than the sampled uptime.
+        if(KvriPacket.sensorStampUs(1,2_000_000_000L,3_000_000_000L,0)!=1_000_000L
+                ||KvriPacket.sensorStampUs(2_000_001L,2_000_001L,2_000_000L,2000)!=0
+                ||KvriPacket.sensorStampUs(2_001_000L,2_001_000L,2_001_000L,2000)!=2001
+                ||KvriPacket.sensorStampUs(1,Long.MAX_VALUE,Long.MAX_VALUE,0)!=0
+                ||KvriPacket.sensorStampUs(1,2,Long.MIN_VALUE,0)!=0)
+            throw new AssertionError("timestamp boundary or clock skew changed");
         byte[] packet = new byte[KvriPacket.SIZE];
         KvriPacket.write(packet, (short) 1, 0x0102030405060708L,
                 1f, 0.25f, -0.5f, 0.75f, 1.5f, -2.5f, 3.25f);

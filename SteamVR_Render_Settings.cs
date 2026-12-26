@@ -1,6 +1,7 @@
 using System;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Threading;
 
 // Valve openvr_capi.h: IVRSystem_026 and IVRSettings_003 FnTable ABI.
 // Background initialization fails if SteamVR is not running. This helper
@@ -20,7 +21,7 @@ public sealed class VrfusionRenderSettings : IDisposable {
     [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int GetInt(string section,string key,ref int error);
     [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate void SetInt(string section,string key,int value,ref int error);
     [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate void Remove(string section,string key,ref int error);
-    IntPtr module; bool initialized; Shutdown shutdown;
+    IntPtr module; bool initialized; Shutdown shutdown; int disposed;
     StringProperty property; Recommended recommended; GetInt getInt; SetInt setInt; Remove remove;
     const string Section = "steamvr", Key = "maxRecommendedResolution";
     static T Delegate<T>(IntPtr p) where T:class {
@@ -67,6 +68,7 @@ public sealed class VrfusionRenderSettings : IDisposable {
         Dispose(false);
     }
     void Dispose(bool disposing) {
+        if(Interlocked.Exchange(ref disposed,1)!=0) return;
         if(initialized) { initialized=false; try { shutdown(); } catch {} }
         if(module!=IntPtr.Zero) {
             IntPtr loaded=module;

@@ -189,10 +189,7 @@ fn hex_decode(value: &str) -> Option<Option<String>> {
         .map(|i| u8::from_str_radix(&value[i..i+2],16)).collect::<Result<_,_>>().ok()?;
     Some(Some(String::from_utf8(bytes).ok()?))
 }
-fn valid_usb_serial(v: &str) -> bool {
-    !v.is_empty() && v.len() <= 128 && !v.starts_with('-')
-        && v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-}
+use crate::valid_usb_serial;
 fn valid_wifi_target(v: &str) -> bool {
     v.len() <= 128 && (v.parse::<std::net::IpAddr>().is_ok()
         || v.parse::<std::net::SocketAddr>().is_ok_and(|v| v.port() != 0))
@@ -323,6 +320,14 @@ mod tests {
             b"VRAUDIO_ENDPOINT\tA\tBad\tExtra", b"VRAUDIO_ENDPOINT\tA\tName\nVRAUDIO_ENDPOINT\tA\tDup"] {
             assert_eq!(parse_endpoints(malformed), Err(ScanError::Malformed));
         }
+    }
+    #[test]
+    fn native_endpoint_bounds_and_control_name_contract() {
+        let rows: String = (0..MAX_ENDPOINTS).map(|i| format!("VRAUDIO_ENDPOINT\t{{{i}}}\tName {i}\n")).collect();
+        assert_eq!(parse_endpoints(rows.as_bytes()).unwrap().len(), MAX_ENDPOINTS);
+        assert_eq!(parse_endpoints(format!("{rows}VRAUDIO_ENDPOINT\t{{extra}}\tName\n").as_bytes()), Err(ScanError::Malformed));
+        assert!(parse_endpoints("VRAUDIO_ENDPOINT\t{A}\tName   with spaces\n".as_bytes()).is_ok());
+        assert_eq!(parse_endpoints("VRAUDIO_ENDPOINT\t{A}\tBad\u{0085}Name\n".as_bytes()), Err(ScanError::Malformed));
     }
     #[test]
     fn selections_are_opt_in_verified_and_explicit_with_feedback_guard() {

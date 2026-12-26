@@ -9,6 +9,40 @@ public final class DisplayRefreshTelemetryTest {
     }
 
     public static void main(String[] args) {
+        DisplayRefreshTelemetry.TimedCache<String> cache=new DisplayRefreshTelemetry.TimedCache<>(1000);
+        equal("60",cache.get(()->100L,()->"60"));
+        equal("60",cache.get(()->1099L,()->"120"));
+        equal("120",cache.get(()->1100L,()->"120"));
+        cache.invalidate();equal("90",cache.get(()->1101L,()->"90"));
+        cache.invalidate();
+        if(cache.get(()->1102L,()->{cache.invalidate();return "stale";})!=null)throw new AssertionError("invalidated in-flight display read published");
+        int[] reads={0};
+        equal("48",cache.get(()->1103L,()->{if(++reads[0]==1){cache.invalidate();return "stale";}return "48";}));
+        if(reads[0]!=2)throw new AssertionError("single invalidation did not retry exactly once");
+        cache.invalidate();reads[0]=0;
+        if(cache.get(()->1104L,()->{reads[0]++;cache.invalidate();return "stale";})!=null||reads[0]!=2)
+            throw new AssertionError("repeated invalidation did not terminate after exactly two reads");
+        equal("120",cache.get(()->1105L,()->{equal("120",cache.get(()->1105L,()->"120"));return "old";}));
+        equal("120",cache.get(()->1106L,()->"unexpected"));
+        if(cache.get(()->50L,()->"30")!=null)throw new AssertionError("clock regression published a future sample");
+        // A different reader can publish after invalidation and after the original
+        // call's initial timestamp. The retry must sample the real clock again.
+        cache.invalidate();
+        long[] now={2000L};
+        equal("fresh",cache.get(()->now[0],()->{
+            cache.invalidate();
+            now[0]=3100L;
+            equal("fresh",cache.get(()->now[0],()->"fresh"));
+            return "stale";
+        }));
+        cache.invalidate();reads[0]=0;
+        equal("retry",cache.get(()->now[0],()->{
+            if(++reads[0]==1){cache.invalidate();now[0]=4200L;return "stale";}
+            return "retry";
+        }));
+        if(reads[0]!=2)throw new AssertionError("expected one retry");
+        equal("retry",cache.get(()->5199L,()->"premature-expiry"));
+        equal("updated",cache.get(()->5200L,()->"updated"));
         Locale prior = Locale.getDefault();
         try {
             Locale.setDefault(Locale.GERMANY);

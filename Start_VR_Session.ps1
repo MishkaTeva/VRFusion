@@ -237,7 +237,10 @@ function Confirm-PhoneTrackingLease($Lease) {
             Write-Host 'Android tracking/video service owned by this PC stream; automatic stop and expiry enabled.'
             return
         }
-        if ($state -eq 'MANUAL') {
+        # Round2 PC_RENEW returns PENDING only for a running independent
+        # manual tracker with no audio offer yet. A video-only launcher can
+        # borrow that tracker, but an audio request needs an exact MANUAL ACK.
+        if ($state -eq 'MANUAL' -or ($state -eq 'PENDING' -and !$Lease.AudioRequested)) {
             $Lease.Mode='Manual'; $Lease.LastAck=$Lease.Clock.ElapsedMilliseconds; $Lease.LastAttempt=$Lease.LastAck
             Write-Host 'Using independent manual Android tracking; stopping this PC stream will preserve that tracker.'
             return
@@ -312,6 +315,14 @@ function Format-NativeArguments([string[]]$Arguments) {
     }) -join ' '
 }
 
+function Wait-AudioLeaseTask($Task,$Process,$Clock) {
+    while (!$Task.IsCompleted) {
+        if ($Process.HasExited -or (Test-Cancelled) -or $Clock.ElapsedMilliseconds -ge 2000) { throw 'Audio lease pipe transfer interrupted.' }
+        Start-Sleep -Milliseconds 10
+    }
+    $null=$Task.GetAwaiter().GetResult()
+}
+
 function Start-PcAudioBridge([string]$Helper,[string]$Address,[string]$Playback,[bool]$Mic,[string]$MicRender,$TrackingLease) {
     if (!$TrackingLease -or $TrackingLease.Mode -notin @('Owned','Manual') -or $TrackingLease.Token -cnotmatch '^[0-9a-f]{32}$') {
         throw 'Audio requires an authenticated selected Android PC tracking lease. No microphone or PC audio started.'
@@ -320,28 +331,41 @@ function Start-PcAudioBridge([string]$Helper,[string]$Address,[string]$Playback,
     $parent=Microsoft.PowerShell.Management\Get-Process -Id $PID -ErrorAction Stop
     try { $filetime=$parent.StartTime.ToUniversalTime().ToFileTimeUtc() } finally { $parent.Dispose() }
     $eventName='Local\VRFusion-Audio-'+[Guid]::NewGuid().ToString('N')
-    $created=$false
-    $heartbeat=[Threading.EventWaitHandle]::new($true,[Threading.EventResetMode]::AutoReset,$eventName,[ref]$created)
-    if (!$created) { $heartbeat.Dispose(); throw 'Audio heartbeat identity already exists.' }
-    $args=@('--host',$Address,'--port','6005','--stop-file',$stop,'--parent-pid',[string]$PID,'--parent-filetime',[string]$filetime,'--heartbeat-event',$eventName)
-    if ($Playback) { $args+=@('--playback-endpoint',$Playback) }
-    if ($Mic) { $args+='--mic' }
-    if ($MicRender) { $args+=@('--mic-render-endpoint',$MicRender) }
-    $psi=[Diagnostics.ProcessStartInfo]::new()
-    $psi.FileName=$Helper
-    $psi.Arguments=Format-NativeArguments $args
-    $psi.WorkingDirectory=$root; $psi.UseShellExecute=$false; $psi.CreateNoWindow=$true
-    $psi.RedirectStandardInput=$true; $psi.RedirectStandardOutput=$true; $psi.RedirectStandardError=$true
-    $proc=$null
+    $pipeName='VRFusion-AudioLease-'+[Guid]::NewGuid().ToString('N')
+    $heartbeat=$null; $pipe=$null; $proc=$null; $connect=$null; $write=$null; $ackRead=$null; $tokenBytes=$null
     try {
+        $created=$false
+        $heartbeat=[Threading.EventWaitHandle]::new($true,[Threading.EventResetMode]::AutoReset,$eventName,[ref]$created)
+        if (!$created) { throw 'Audio heartbeat identity already exists.' }
+        $pipe=[VrfusionAudioLeasePipe]::Create($pipeName)
+        $connect=$pipe.WaitForConnectionAsync()
+        $args=@('--host',$Address,'--port','6005','--stop-file',$stop,'--parent-pid',[string]$PID,'--parent-filetime',[string]$filetime,'--heartbeat-event',$eventName,'--lease-pipe',$pipeName)
+        if ($Playback) { $args+=@('--playback-endpoint',$Playback) }
+        if ($Mic) { $args+='--mic' }
+        if ($MicRender) { $args+=@('--mic-render-endpoint',$MicRender) }
+        $psi=[Diagnostics.ProcessStartInfo]::new()
+        $psi.FileName=$Helper; $psi.Arguments=Format-NativeArguments $args
+        $psi.WorkingDirectory=$root; $psi.UseShellExecute=$false; $psi.CreateNoWindow=$true
+        $psi.RedirectStandardOutput=$true; $psi.RedirectStandardError=$true
         $proc=[Diagnostics.Process]::Start($psi)
-        $proc.StandardInput.WriteLine($TrackingLease.Token); $proc.StandardInput.Close()
+        $clock=[Diagnostics.Stopwatch]::StartNew()
+        Wait-AudioLeaseTask $connect $proc $clock
+        if ($proc.HasExited -or ![VrfusionAudioLeasePipe]::IsExpectedClient($pipe,[uint32]$proc.Id)) { throw 'Audio lease pipe peer identity mismatch.' }
+        $tokenBytes=[Text.Encoding]::ASCII.GetBytes($TrackingLease.Token + [char]10)
+        $write=$pipe.WriteAsync($tokenBytes,0,$tokenBytes.Length)
+        Wait-AudioLeaseTask $write $proc $clock
+        $ack=[byte[]]::new(1);$ackRead=$pipe.ReadAsync($ack,0,1)
+        Wait-AudioLeaseTask $ackRead $proc $clock
+        if ($ackRead.GetAwaiter().GetResult() -ne 1 -or $ack[0] -ne 1) { throw 'Audio lease pipe acknowledgement missing.' }
         return @{Process=$proc;StopFile=$stop;Heartbeat=$heartbeat;Out=$proc.StandardOutput.ReadLineAsync();
             Err=$proc.StandardError.ReadLineAsync();Active=$false;LastError=$null}
     } catch {
-        try { if ($proc) { Stop-OwnedProcess $proc } } finally { $heartbeat.Dispose() }
+        try { if ($proc) { Stop-OwnedProcess $proc } } finally { if ($heartbeat) { $heartbeat.Dispose() } }
         if ([IO.File]::Exists($stop)) { [IO.File]::Delete($stop) }
         throw
+    } finally {
+        if ($tokenBytes) { [Array]::Clear($tokenBytes,0,$tokenBytes.Length) }
+        try { if ($pipe) { $pipe.Dispose() } } finally { foreach($task in @($connect,$write,$ackRead)) { Observe-AbandonedTask $task } }
     }
 }
 
@@ -378,6 +402,13 @@ function Stop-PcAudioBridge($Audio) {
         try { Stop-OwnedProcess $Audio.Process } catch {
             if (!$failure) { $failure=$_ } else { Write-Warning "Audio child cleanup failed: $_" }
         }
+        foreach($stream in @('Out','Err')) {
+            try {
+                $task=$Audio[$stream]
+                if ($task) { if ($task.IsCompleted) { if ($task.IsFaulted) { $null=$task.Exception } } else { [VrfusionTaskObserver]::Observe($task) } }
+            } catch { if (!$failure) { $failure=$_ } }
+            $Audio[$stream]=$null
+        }
         try { if ($Audio.Heartbeat) { $Audio.Heartbeat.Dispose() } } catch {
             if (!$failure) { $failure=$_ } else { Write-Warning "Audio heartbeat cleanup failed: $_" }
         }
@@ -398,9 +429,13 @@ function Wait-Session([int]$Milliseconds) {
     }
 }
 
+function Test-StreamBitrateValue($Value) {
+    return ($Value -is [int] -or $Value -is [long]) -and ($Value -eq 0 -or ($Value -ge 5 -and $Value -le 150))
+}
+
 function Confirm-IPv4([string]$Address) {
     $parsed = $null
-    if ($Address -notmatch '^\d{1,3}(\.\d{1,3}){3}$' -or
+    if ($Address -cnotmatch '^(?:0|[1-9][0-9]{0,2})(?:\.(?:0|[1-9][0-9]{0,2})){3}$' -or
         ![Net.IPAddress]::TryParse($Address, [ref]$parsed) -or
         [Net.IPAddress]::IsLoopback($parsed) -or $parsed.Equals([Net.IPAddress]::Any)) {
         throw "Expected a non-loopback IPv4 address, got '$Address'."
@@ -423,7 +458,7 @@ function Get-AdbWifiAddress([string[]]$Lines) {
 # Fresh connected UDP sockets prevent accepting a previous request's reply.
 function Invoke-ImuSessionCommand([string]$Command,[string]$Expected,[int]$TimeoutMs=400,[switch]$FinishOnStop) {
     if (!$FinishOnStop -and (Test-Cancelled)) { return @{Cancelled=$true;Ok=$false;Reply=$null} }
-    $udp=$null
+    $udp=$null; $pending=$null
     try {
         $udp=[Net.Sockets.UdpClient]::new([Net.Sockets.AddressFamily]::InterNetwork)
         $udp.Connect([Net.IPAddress]::Loopback,$imuDriverPort)
@@ -443,7 +478,7 @@ function Invoke-ImuSessionCommand([string]$Command,[string]$Expected,[int]$Timeo
         return @{Cancelled=$false;Ok=($reply -ceq $Expected);Reply=$reply}
     } catch {
         return @{Cancelled=$false;Ok=$false;Reply=$null}
-    } finally { if ($udp) { $udp.Dispose() } }
+    } finally { try { if ($udp) { $udp.Dispose() } } finally { Observe-AbandonedTask $pending } }
 }
 
 function New-ImuSession([string]$Address) {
@@ -511,6 +546,7 @@ function Invoke-SessionAdb([string]$Executable, [string[]]$Arguments, [int]$Time
     $psi.RedirectStandardError = $true
     $timer = [Diagnostics.Stopwatch]::StartNew()
     $client = [Diagnostics.Process]::Start($psi)
+    $stdout=$null; $stderr=$null
     try {
         $stdout = $client.StandardOutput.ReadToEndAsync()
         $stderr = $client.StandardError.ReadToEndAsync()
@@ -518,7 +554,10 @@ function Invoke-SessionAdb([string]$Executable, [string[]]$Arguments, [int]$Time
             try { Update-ImuSession $imuSession; Update-PhoneTrackingLease $phoneTrackingLease; Update-PcAudioBridge $pcAudio } catch {
                 # A lease loss while waiting for an owned ADB/helper child
                 # must not leave that child running after the session aborts.
-                if (!$client.HasExited) { $client.Kill(); [void]$client.WaitForExit(500) }
+                if (!$client.HasExited) {
+                    try { $client.Kill() } catch [InvalidOperationException] { if (!$client.HasExited) { throw } }
+                    [void]$client.WaitForExit(500)
+                }
                 throw
             }
             if ($client.HasExited -and ($ExitCodeOnly -or ($stdout.IsCompleted -and $stderr.IsCompleted))) {
@@ -547,9 +586,8 @@ function Invoke-SessionAdb([string]$Executable, [string[]]$Arguments, [int]$Time
             else { Start-Sleep -Milliseconds 10 }
         }
     } finally {
-        $client.StandardOutput.Dispose()
-        $client.StandardError.Dispose()
-        $client.Dispose()
+        try { $client.StandardOutput.Dispose() }
+        finally { try { $client.StandardError.Dispose() } finally { $client.Dispose(); Observe-AbandonedTask $stdout; Observe-AbandonedTask $stderr } }
     }
 }
 
@@ -582,14 +620,35 @@ function Find-WirelessDebugService([string[]]$Rows, [string]$Address) {
     if ($services.Count -eq 1) { return ($services[0] -split '\|', 2) }
 }
 
-function Stop-OwnedProcess($Process) {
+function Wait-StreamExit($Process, [int]$Milliseconds, [switch]$KeepLeases) {
+    if (!$KeepLeases) { return $Process.WaitForExit($Milliseconds) }
+    $clock=[Diagnostics.Stopwatch]::StartNew()
+    while (!$Process.HasExited -and $clock.ElapsedMilliseconds -lt $Milliseconds) {
+        if (!(Test-Cancelled)) {
+            Update-ImuSession $imuSession; Update-PhoneTrackingLease $phoneTrackingLease; Update-PcAudioBridge $pcAudio
+        }
+        if ($Process.WaitForExit([int][Math]::Max(0,[Math]::Min(50,$Milliseconds-$clock.ElapsedMilliseconds)))) { return $true }
+    }
+    return $Process.HasExited
+}
+
+function Stop-OwnedProcess($Process, [switch]$KeepLeases) {
     if ($null -eq $Process) { return }
     try {
         if (!$Process.HasExited) {
             try { $Process.Kill() }
             catch [InvalidOperationException] { if (!$Process.HasExited) { throw } }
         }
-        if (!$Process.WaitForExit(3000)) { throw 'A VRFusion child did not exit within three seconds.' }
+        if (!$KeepLeases) { $exited=$Process.WaitForExit(3000) }
+        else {
+            $waitClock=[Diagnostics.Stopwatch]::StartNew()
+            try { $exited=Wait-StreamExit $Process 3000 -KeepLeases }
+            catch {
+                [void]$Process.WaitForExit([int][Math]::Max(0,3000-$waitClock.ElapsedMilliseconds))
+                throw
+            }
+        }
+        if (!$exited) { throw 'A VRFusion child did not exit within three seconds.' }
     } finally { $Process.Dispose() }
 }
 
@@ -972,17 +1031,20 @@ function Get-Hdr10PlusRuntime([string]$Root) {
     return @{ Python = $python.Source; Helper = $helper }
 }
 
-function Stop-StreamProcess($Process, [string]$StopFile) {
+function Stop-StreamProcess($Process, [string]$StopFile, [switch]$KeepLeases) {
+    $failure=$null
     try {
         if ($Process -and $StopFile -and !$Process.HasExited) {
             # The helper terminates and joins its NVENC child, and owns it in
             # a Windows kill-on-close Job. Hard stop is the bounded fallback.
-            try {
-                [IO.File]::WriteAllText($StopFile, '')
-                [void]$Process.WaitForExit(3000)
-            } catch { Write-Warning "Stream helper graceful stop failed: $_" }
+            try { [IO.File]::WriteAllText($StopFile, '') }
+            catch { Write-Warning "Stream helper graceful stop failed: $_" }
+            try { [void](Wait-StreamExit $Process 3000 -KeepLeases:$KeepLeases) }
+            catch { $failure=$_ }
         }
-        Stop-OwnedProcess $Process
+        try { Stop-OwnedProcess $Process -KeepLeases:($KeepLeases -and !$failure) }
+        catch { if (!$failure) { $failure=$_ } else { Write-Warning "Stream child cleanup failed: $_" } }
+        if ($failure) { throw $failure }
     } finally {
         if ($StopFile) { [IO.File]::Delete($StopFile) }
     }
@@ -1010,26 +1072,87 @@ function Format-FrameRate([double]$Rate) {
     return $Rate.ToString('0.###', [Globalization.CultureInfo]::InvariantCulture)
 }
 
+function Initialize-RefreshProbeObserver {
+    # Native continuation: PowerShell script blocks have no I/O thread runspace.
+    if (!('VrfusionTaskObserver' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.Threading.Tasks;
+using System.IO.Pipes;
+using System.Runtime.InteropServices;
+using System.Security.Principal;
+using System.ComponentModel;
+using Microsoft.Win32.SafeHandles;
+public static class VrfusionTaskObserver { public static void Observe(Task task) { task.ContinueWith(t => { var ignored = t.Exception; }, TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously); } }
+public static class VrfusionAudioLeasePipe {
+    [StructLayout(LayoutKind.Sequential)] struct SecurityAttributes { public int Length; public IntPtr Descriptor; public int Inherit; }
+    [DllImport("advapi32.dll", CharSet=CharSet.Unicode, SetLastError=true)] static extern bool ConvertStringSecurityDescriptorToSecurityDescriptor(string s, uint rev, out IntPtr descriptor, IntPtr size);
+    [DllImport("kernel32.dll")] static extern IntPtr LocalFree(IntPtr p);
+    [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)] static extern SafePipeHandle CreateNamedPipe(string name, uint open, uint mode, uint max, uint output, uint input, uint timeout, ref SecurityAttributes security);
+    [DllImport("kernel32.dll", SetLastError=true)] static extern bool GetNamedPipeClientProcessId(SafePipeHandle pipe, out uint pid);
+    public static NamedPipeServerStream Create(string name) {
+        string sid;
+        using (var identity = WindowsIdentity.GetCurrent()) sid = identity.User.Value;
+        IntPtr descriptor;
+        // FILE_GENERIC_READ | FILE_WRITE_DATA; exclude FILE_APPEND_DATA,
+        // which aliases FILE_CREATE_PIPE_INSTANCE for named pipes.
+        if (!ConvertStringSecurityDescriptorToSecurityDescriptor("D:P(A;;0x0012008B;;;"+sid+")",1,out descriptor,IntPtr.Zero)) throw new Win32Exception(Marshal.GetLastWin32Error());
+        SafePipeHandle handle=null;
+        try {
+            var security=new SecurityAttributes { Length=Marshal.SizeOf(typeof(SecurityAttributes)), Descriptor=descriptor, Inherit=0 };
+            handle=CreateNamedPipe(@"\\.\pipe\"+name,0x40080003,8,1,128,128,0,ref security);
+            if(handle.IsInvalid) throw new Win32Exception(Marshal.GetLastWin32Error());
+            var stream=new NamedPipeServerStream(PipeDirection.InOut,true,false,handle);
+            handle=null;
+            return stream;
+        } finally { if(handle!=null)handle.Dispose(); LocalFree(descriptor); }
+    }
+    public static bool IsExpectedClient(NamedPipeServerStream pipe,uint expected) { uint actual; return GetNamedPipeClientProcessId(pipe.SafePipeHandle,out actual) && actual==expected; }
+}
+'@
+    }
+}
+
+function Observe-AbandonedTask($Task) {
+    if (!$Task) { return }
+    if ($Task.IsCompleted) { if ($Task.IsFaulted) { $null=$Task.Exception } }
+    else { [VrfusionTaskObserver]::Observe($Task) }
+}
+
 function New-RefreshProbe([string]$Address, [int]$Port,
     [ValidateScript({ $_ -cin @('GET_STAT','CODEC H264','CODEC HEVC','CODEC HEVC_HDR10PLUS') -or $_ -cmatch '^CODEC DOVI_P81 [0-9]{1,3}(?:\.[0-9]{1,3})? [0-9a-f]{48}$' -or $_ -cmatch '^PC_(?:RENEW|STOP) [0-9a-f]{32}$' })][string]$Command = 'GET_STAT',
     [ValidateRange(100,3000)][int]$RequestTimeoutMs=500) {
     return @{
         Address = $Address; Port = $Port; Clock = [Diagnostics.Stopwatch]::StartNew()
         Client = $null; Task = $null; Phase = ''; Deadline = 0L; Next = 0L; RequestTimeoutMs=$RequestTimeoutMs
-        Buffer = [byte[]]::new(2048); Used = 0
+        Buffer = [byte[]]::new(4096); Used = 0
         Request = [Text.Encoding]::ASCII.GetBytes(($Command + [char]10))
     }
 }
 
 function Close-RefreshProbe($Probe) {
     if ($null -eq $Probe) { return }
-    if ($Probe.Client) { $Probe.Client.Dispose() }
-    if ($Probe.Task -and $Probe.Task.IsFaulted) { $null = $Probe.Task.Exception }
-    $Probe.Client = $null
-    $Probe.Task = $null
-    $Probe.Phase = ''
-    $Probe.Used = 0
-    $Probe.Next = $Probe.Clock.ElapsedMilliseconds + 250
+    $client = $Probe.Client
+    $task = $Probe.Task
+    $failure=$null
+    try { if ($client) { $client.Dispose() } } catch { $failure=$_ }
+    finally {
+        try {
+            if ($task) {
+                if ($task.IsCompleted) { if ($task.IsFaulted) { $null = $task.Exception } }
+                else { [VrfusionTaskObserver]::Observe($task) }
+            }
+        } catch { if (!$failure) { $failure=$_ } }
+        finally {
+            $Probe.Client = $null
+            $Probe.Task = $null
+            $Probe.Phase = ''
+            $Probe.Used = 0
+            $Probe.Deadline = 0L
+            $Probe.Next = $Probe.Clock.ElapsedMilliseconds + 250
+        }
+    }
+    if ($failure) { throw $failure }
 }
 
 function Poll-DisplayRefresh($Probe) {
@@ -1071,7 +1194,11 @@ function Poll-DisplayRefresh($Probe) {
                                 Close-RefreshProbe $Probe
                                 return @{ SessionReply=$state }
                             }
-                            $leaseFields=@($statusLine.Substring([Math]::Min(5,$statusLine.Length)) -split ';' | Where-Object { $_ -cnotmatch '^$' -and $_.StartsWith('PC_SESSION_V1=',[StringComparison]::Ordinal) })
+                            if (!$statusLine.StartsWith('STAT:', [StringComparison]::Ordinal)) {
+                                Close-RefreshProbe $Probe
+                                return @{ Hz=$null; StatusReceived=$false }
+                            }
+                            $leaseFields=@($statusLine.Substring(5) -split ';' | Where-Object { $_ -cnotmatch '^$' -and $_.StartsWith('PC_SESSION_V1=',[StringComparison]::Ordinal) })
                             $pcLeaseSupported=($leaseFields.Count -eq 1 -and $leaseFields[0] -ceq 'PC_SESSION_V1=1')
                             $hz = Get-ReportedDisplayHz $statusLine
                             $dimensions = Get-ReportedDisplayDimensions $statusLine
@@ -1221,11 +1348,12 @@ $serial = $null
 $result = 0
 
 try {
+    :SessionBody do {
     if (!(Enter-Lock $gate 5000)) { throw 'Timed out waiting for session startup.' }
     try {
         if (!(Enter-Lock $owner 0)) {
             Write-Output 'VRFUSION_START status=already_running'
-            exit 0
+            break SessionBody
         }
         $owned = $true
         if ($isWindowsHost) {
@@ -1241,12 +1369,17 @@ try {
         Write-Output 'VRFUSION_START status=accepted'
     } finally { $gate.ReleaseMutex() }
 
+    # Compile the task observer before resource startup, never from probe
+    # cleanup or an owned phone lease's shutdown path.
+    Initialize-RefreshProbeObserver
+    if (Test-Cancelled) { break SessionBody }
+
     # Parse saved stream configuration once so preflight and launch agree.
     $streamCfg = $null
     $streamCfgReadFailed = $false
     $cfgPath = Join-Path $root 'vrfusion_stream_cfg.json'
     if (Test-Path -LiteralPath $cfgPath -PathType Leaf) {
-        try { $streamCfg = Get-Content -LiteralPath $cfgPath -Raw | ConvertFrom-Json }
+        try { $streamCfg = [IO.File]::ReadAllText($cfgPath, [Text.UTF8Encoding]::new($false)) | ConvertFrom-Json }
         catch { $streamCfgReadFailed = $true }
     }
     # Recognize the reserved Dolby mode in both CLI and saved profiles.
@@ -1264,7 +1397,7 @@ try {
             throw 'Dolby Vision P8.1 requires the native 120-FPS GPU source with no frame marker.'
         }
         $earlyBitrate = 20
-        if ($streamCfg -and $null -ne $streamCfg.bitrate_mbps -and ($streamCfg.bitrate_mbps -eq 0 -or ($streamCfg.bitrate_mbps -ge 5 -and $streamCfg.bitrate_mbps -le 150))) {
+        if ($streamCfg -and (Test-StreamBitrateValue $streamCfg.bitrate_mbps)) {
             $earlyBitrate = [int]$streamCfg.bitrate_mbps
         }
         if ($PSBoundParameters.ContainsKey('BitrateMbps')) { $earlyBitrate = $BitrateMbps }
@@ -1274,7 +1407,7 @@ try {
         if ($isWindowsHost -and (Test-Path -LiteralPath $doviHelper -PathType Leaf) -and (Test-Path -LiteralPath $doviDll -PathType Leaf)) {
             $nativeDoviSupported = Test-NativeDoviHelper $doviHelper
         }
-        if (Test-Cancelled) { exit 0 }
+        if (Test-Cancelled) { break SessionBody }
         if (!$nativeDoviSupported) { throw 'Experimental Dolby Vision P8.1 requires the verified native sender and sibling DLL. No stream started; saved profile unchanged.' }
     }
     $audioRequested=[bool]($AudioPlaybackEndpoint -or $AudioMic)
@@ -1301,14 +1434,14 @@ try {
     if ($ExperimentalFrameMarker -and !('VrfusionFrameMarker' -as [type])) {
         Add-Type -Path (Join-Path $root 'Video_Frame_Marker.cs')
     }
-    if (Test-Cancelled) { exit 0 }
+    if (Test-Cancelled) { break SessionBody }
     if (Get-Process -Name 'VRFusion_Server' -ErrorAction SilentlyContinue) {
         throw 'Close the standalone VRFusion_Server before starting the SteamVR driver; both use the same Kinect and IMU port.'
     }
     $adb = Join-Path $root 'platform-tools/adb.exe'
     $hasAdb = Test-Path -LiteralPath $adb -PathType Leaf
     $devices = if ($hasAdb) { @(Get-AdbDevices $adb) } else { @() }
-    if (Test-Cancelled) { exit 0 }
+    if (Test-Cancelled) { break SessionBody }
     if ($AdbSerial) {
         if ($AdbSerial -notin $devices) { throw 'Selected ADB device is not connected/authorized.' }
         $serial = $AdbSerial
@@ -1344,7 +1477,7 @@ try {
             }
         }
     }
-    if (Test-Cancelled) { exit 0 }
+    if (Test-Cancelled) { break SessionBody }
     if ($serial) {
         # USB forwards point at loopback; IMU comes from the physical phone.
         # Reject any supplied IP that conflicts with the exact ADB device.
@@ -1355,7 +1488,7 @@ try {
             $selectedWifi=Confirm-IPv4 $matches[1]
         } else {
             $reply = Invoke-SessionAdb $adb @('-s', $serial, 'shell', 'ip -4 addr show wlan0') -TimeoutMs 2500
-            if ($reply.Cancelled) { exit 0 }
+            if ($reply.Cancelled) { break SessionBody }
             if ($reply.Code -eq 0) { $selectedWifi=Get-AdbWifiAddress $reply.Lines }
         }
         if (!$selectedWifi) { throw 'Selected ADB phone Wi-Fi IPv4 is unavailable or ambiguous. No IMU/video session started.' }
@@ -1388,7 +1521,7 @@ try {
             $sessionPorts=@(6004,9552)
             if ($audioRequested) { $sessionPorts+=6005 }
             foreach ($port in $sessionPorts) {
-                if (Test-Cancelled) { exit 0 }
+                if (Test-Cancelled) { break SessionBody }
                 # Let a quick in-flight create return its ACK before cleanup.
                 # If it times out, never assume ownership of an unconfirmed mapping.
                 $reply = Invoke-SessionAdb $adb @('-s', $serial, 'forward', '--no-rebind', "tcp:$port", "tcp:$port") -TimeoutMs 3000 -FinishOnStop -ExitCodeOnly
@@ -1399,11 +1532,11 @@ try {
             $target = 'tcp://127.0.0.1:6004'
             $statusAddress = '127.0.0.1'
         }
-        if (Test-Cancelled) { exit 0 }
+        if (Test-Cancelled) { break SessionBody }
         $phoneTrackingLease=New-PhoneTrackingLease $statusAddress $statusPort
         $phoneTrackingLease.AudioRequested=$audioRequested
         $reply = Invoke-SessionAdb $adb @('-s', $serial, 'shell', "input keyevent KEYCODE_WAKEUP; wm dismiss-keyguard; am start --user 0 -n com.vrfusion.tracker/.MainActivity && am start-foreground-service --user 0 -a com.vrfusion.tracker.PC_START -p com.vrfusion.tracker --es extra_pc_session $($phoneTrackingLease.Token) --es extra_ip $PcAddress") -ExitCodeOnly
-        if ($reply.Cancelled) { exit 0 }
+        if ($reply.Cancelled) { break SessionBody }
         # A legacy APK has no package-scoped PC_START action. Do not start
         # its old, unconditional service; an already-running manual tracker
         # is still usable (confirmed by the selected status endpoint).
@@ -1413,7 +1546,7 @@ try {
         Write-Host "Using Wi-Fi: open VRFusion on $PhoneAddress and configure the PC address on the phone."
     }
 
-    if (Test-Cancelled) { exit 0 }
+    if (Test-Cancelled) { break SessionBody }
     if ($audioRequested -and !$phoneTrackingLease) {
         throw 'Requested phone audio requires the selected ADB PC tracking lease (USB or wireless ADB). No audio capture started.'
     }
@@ -1447,12 +1580,12 @@ try {
             Wait-Session 200
         }
     }
-    if (Test-Cancelled) { exit 0 }
+    if (Test-Cancelled) { break SessionBody }
     Update-PhoneTrackingLease $phoneTrackingLease
 
     if ($isWindowsHost) {
         $renderCapLease=Start-VrfusionRenderCapLease $requestedEyeCap -Heartbeat { Update-PhoneTrackingLease $phoneTrackingLease; Update-ImuSession $imuSession }
-        if (Test-Cancelled) { exit 0 }
+        if (Test-Cancelled) { break SessionBody }
         if (!$renderCapLease) { throw 'SteamVR render recommendation ceiling not established.' }
     }
     Update-PhoneTrackingLease $phoneTrackingLease
@@ -1482,7 +1615,7 @@ try {
         Write-Warning 'Cannot read stream configuration; using defaults for invalid values.'
     } elseif ($streamCfg) {
         if ($streamCfg.codec -in @('h264','hevc','hevc10','hevc_hdr10','hevc_hlg','hevc_hdr10plus','hevc_dovi_p81')) { $streamCodec = [string]$streamCfg.codec }
-        if ($null -ne $streamCfg.bitrate_mbps -and ($streamCfg.bitrate_mbps -eq 0 -or ($streamCfg.bitrate_mbps -ge 5 -and $streamCfg.bitrate_mbps -le 150))) { $streamBitrate = [int]$streamCfg.bitrate_mbps }
+        if (Test-StreamBitrateValue $streamCfg.bitrate_mbps) { $streamBitrate = [int]$streamCfg.bitrate_mbps }
         if (($streamCfg.fps -is [int] -or $streamCfg.fps -is [long] -or $streamCfg.fps -is [double] -or $streamCfg.fps -is [decimal]) -and
                 $streamCfg.fps -ge 1 -and $streamCfg.fps -le 240) { $maxStreamFps = [double]$streamCfg.fps }
     }
@@ -1548,11 +1681,11 @@ try {
         }
         Start-Sleep -Milliseconds 25
     }
-    if (Test-Cancelled) { exit 0 }
+    if (Test-Cancelled) { break SessionBody }
     if ($phoneTrackingLease -and $phoneTrackingLease.Mode -eq 'Unconfirmed') {
         if ($initial -and $initial.PcLeaseSupported) {
             Confirm-PhoneTrackingLease $phoneTrackingLease
-            if (Test-Cancelled) { exit 0 }
+            if (Test-Cancelled) { break SessionBody }
             if ($phoneTrackingLease.Mode -notin @('Owned','Manual')) { throw 'Modern Android tracker did not confirm conditional ownership; no video encoder started.' }
         } elseif ($initial -and $initial.StatusReceived -and !$initial.PcLeaseAdvertised) {
             $phoneTrackingLease.Mode='Legacy'
@@ -1569,7 +1702,7 @@ try {
         # Old APK: exact selected ADB device only, no implicit network/other
         # phone. Read physical and any narrower Android display override.
         $displayReply=Invoke-SessionAdb $adb @('-s',$serial,'shell','wm size') -TimeoutMs 2000
-        if (Test-Cancelled) { exit 0 }
+        if (Test-Cancelled) { break SessionBody }
         if ($displayReply.Code -eq 0) { $phoneEyeCap=Get-AdbDisplayCap $displayReply.Lines }
         if ($null -ne $phoneEyeCap) { Write-Host "Legacy phone display dimensions verified through selected ADB; ceiling $phoneEyeCap px per eye." }
     }
@@ -1636,7 +1769,7 @@ try {
     $h264PhoneConfirmed = ($initial.Hdr.H264Decode -eq $true)
     if ($requestedColorMode -eq 'h264' -and !$ExperimentalFrameMarker -and $inputFps -eq 120) {
         if ($nativeAvailable) { $nativeH264Supported = Test-NativeH264Helper $nativeHelper }
-        if (Test-Cancelled) { exit 0 }
+        if (Test-Cancelled) { break SessionBody }
         if (!$nativeH264Supported) { Write-Warning 'Native GPU H264 capability not confirmed by the installed helper; using compatible FFmpeg H264.' }
     }
     $native10Mode = Get-Native10Mode $colorMode
@@ -1645,7 +1778,7 @@ try {
     # to SDR never re-enters a native HDR mode.
     if ($native10Mode -and !$ExperimentalFrameMarker -and $inputFps -eq 120) {
         if ($nativeAvailable) { $native10Supported = Test-Native10BitHelper $nativeHelper }
-        if (Test-Cancelled) { exit 0 }
+        if (Test-Cancelled) { break SessionBody }
         if (!$native10Supported) { Write-Warning "Native GPU $colorMode capability not confirmed by the installed helper; using compatible FFmpeg Main10." }
     }
     $nativeHdr10PlusSupported = $false
@@ -1653,7 +1786,7 @@ try {
         if ($nativeAvailable -and $inputFps -eq 120) {
             $nativeHdr10PlusSupported = Test-NativeHdr10PlusHelper $nativeHelper
         }
-        if (Test-Cancelled) { exit 0 }
+        if (Test-Cancelled) { break SessionBody }
         $fpsCeiling = Get-StreamFpsCeiling $colorMode $inputFps $maxStreamFps $nativeHdr10PlusSupported
         $refreshState.Rate = [Math]::Min($fpsCeiling, [double]$refreshState.Rate)
         if ($nativeHdr10PlusSupported) {
@@ -1668,6 +1801,7 @@ try {
     $driverDisplayClock=[Diagnostics.Stopwatch]::StartNew()
     $nativeMissingLogged = $false
     $nativeTarget = [uri]$target
+    $pendingDoviConfig = $null
     Write-Host 'Square stereo (2160x1080) requires the matching SteamVR driver. If no video arrives after an update, restart SteamVR.'
     while (!(Test-Cancelled)) {
         if ($colorMode -eq 'hevc_hdr10plus' -and $nativeFailed) {
@@ -1697,11 +1831,15 @@ try {
         $doviConfig = $null
         $doviAckRate = $refreshState.Rate
         if ($colorMode -eq 'hevc_dovi_p81') {
-            $doviConfig = Get-NativeDoviConfig $nativeHelper $refreshState.Rate $streamBitrate
-            if (Test-Cancelled) { exit 0 }
+            # Reuse only the same-rate record once after startup prerequisites;
+            # still obtain a fresh phone ACK before opening a peer.
+            if ($pendingDoviConfig -and $pendingDoviConfig.Rate -eq $refreshState.Rate) { $doviConfig=$pendingDoviConfig.Record }
+            else { $doviConfig = Get-NativeDoviConfig $nativeHelper $refreshState.Rate $streamBitrate }
+            $pendingDoviConfig=$null
+            if (Test-Cancelled) { break SessionBody }
         }
         $intentReply = Invoke-PhoneCodecIntent $statusAddress $statusPort $colorMode $phoneIntentKnown $phoneDoviIntentKnown $doviConfig $refreshState.Rate
-        if (Test-Cancelled) { exit 0 }
+        if (Test-Cancelled) { break SessionBody }
         if ($null -ne $intentReply) {
             Assert-PhoneDecoderMode $colorMode $intentReply.Hdr
             Assert-LivePhoneColorMode $colorMode $intentReply.Hdr -IntentEstablished
@@ -1724,6 +1862,7 @@ try {
             if (!$sessionPrerequisitesStarted) {
                 . $sessionPrerequisites
                 $sessionPrerequisitesStarted = $true
+                $pendingDoviConfig=@{Rate=$doviAckRate;Record=$doviConfig}
                 continue
             }
         }
@@ -1738,17 +1877,17 @@ try {
                 Update-PcAudioBridge $pcAudio
                 Start-Sleep -Milliseconds 25
             }
-            if (Test-Cancelled) { exit 0 }
+            if (Test-Cancelled) { break SessionBody }
             if (!$pcAudio.Active) { throw 'Requested audio bridge did not authenticate and initialize within five seconds.' }
         }
         if (!$imuSession) {
             $imuSession=New-ImuSession $PhoneAddress
             Bind-ImuSession $imuSession
-            if (Test-Cancelled) { exit 0 }
+            if (Test-Cancelled) { break SessionBody }
             if (!$imuSession.Bound) { throw 'Selected phone IMU binding was not established.' }
             $opticalControls=if ($intentReply -and $intentReply.Optical) { $intentReply.Optical } elseif ($initial) { $initial.Optical }
             $driverCameraMode=Initialize-SelectedPhoneOpticalControls $opticalControls $colorMode
-            if (Test-Cancelled) { exit 0 }
+            if (Test-Cancelled) { break SessionBody }
             $driverDisplay=Read-DriverDisplayControls
             $driverDisplayPolling=($null -ne $driverDisplay) -or ($null -ne $opticalControls)
             $driverCameraMode=Get-AppliedCameraMode $driverCameraMode $driverDisplay
@@ -1771,7 +1910,7 @@ try {
             # raw HDR10+ faster than the validated 60-FPS software path.
             $streamFps = [Math]::Min(60.0, [double]$streamFps)
             if (!$hdrRuntime) { $hdrRuntime = Get-Hdr10PlusRuntime $root }
-            if (Test-Cancelled) { exit 0 }
+            if (Test-Cancelled) { break SessionBody }
             Write-Host 'Experimental raw HDR10+: SDR converted to PQ and measured sampled dynamic metadata, capped at 60 FPS.'
         }
         $rateText = Format-FrameRate $streamFps
@@ -1985,11 +2124,11 @@ try {
         Request-FrameMarkerStop $markerSocket $markerCts
         $markerSocket = $null
         if ($nativeStartupTimeout) {
-            Stop-StreamProcess $ffmpegProcess $streamStopFile
+            Stop-StreamProcess $ffmpegProcess $streamStopFile -KeepLeases
         } elseif ($plannedRateChange) {
             # Disconnect the old raw pipe reader and TCP stream before a fresh
             # encoder connects; keep SteamVR, ADB, the phone app and overlays.
-            Stop-StreamProcess $ffmpegProcess $streamStopFile
+            Stop-StreamProcess $ffmpegProcess $streamStopFile -KeepLeases
         } elseif ($markerError) {
             Write-Warning "Experimental frame marker: $markerError"
             Stop-OwnedProcess $ffmpegProcess
@@ -2005,7 +2144,7 @@ try {
                 $encoderName = if ($hdrRuntime) { 'HDR10+ helper' } else { 'FFmpeg' }
                 Write-Warning "$encoderName exited ($($ffmpegProcess.ExitCode)): $lastError"
             }
-            Stop-StreamProcess $ffmpegProcess $streamStopFile
+            Stop-StreamProcess $ffmpegProcess $streamStopFile -KeepLeases
         }
         $streamStopFile = $null
         $ffmpegProcess = $null
@@ -2015,6 +2154,7 @@ try {
         $markerCts = $null
         if (!$plannedRateChange -and !$useNative) { Wait-Session 1000 }
     }
+    } while ($false)
 } catch {
     Write-Error $_ -ErrorAction Continue
     $result = 1

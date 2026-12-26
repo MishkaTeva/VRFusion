@@ -11,6 +11,7 @@
 #include <limits>
 #include <stdexcept>
 #include <vector>
+#include "stream_policy.h"
 
 namespace vrfusion_native::hdr10plus {
 inline constexpr std::uint32_t kNominalNits = 203;
@@ -206,26 +207,26 @@ inline std::vector<std::uint8_t> PrefixSei(const Payload& payload) {
 inline bool HasExactT35(const std::uint8_t* data, std::size_t size, const Payload& expected) noexcept {
     try {
         if (!data || size < 6) return false;
-        struct Start {std::size_t pos, bytes;};
-        const auto find = [&](std::size_t from)->Start {
-            for (std::size_t i = from; i + 2 < size; ++i) {
-                if (data[i] || data[i+1]) continue;
-                if (i + 3 < size && data[i+2] == 0 && data[i+3] == 1) return {i,4};
-                if (data[i+2] == 1) return {i,3};
-            }
-            return {size,0};
-        };
-        auto start = find(0);
-        if (start.pos != 0 || !start.bytes) return false;
-        unsigned matches = 0;
+        std::size_t start = 0;
+        if(!AnnexBStartCodeSize(data,size,start))return false;
+        unsigned matches = 0, terminal = 0;
         bool picture = false;
-        for (; start.bytes;) {
-            const auto payload = start.pos + start.bytes;
-            const auto next = find(payload);
-            const auto end = next.pos;
-            if (end < payload + 3 || (data[payload] & 0x80u) ||
-                ((data[payload] & 1u) << 5) || (data[payload+1] >> 3) || !(data[payload+1] & 7u)) return false;
-            const auto type = (data[payload] >> 1) & 63u;
+        while(start<size) {
+            const auto code=AnnexBStartCodeSize(data,size,start);
+            if(!code)return false;
+            const auto payload=start+code;
+            const auto next=AnnexBNextStart(data,size,payload);
+            const auto end=AnnexBPayloadEnd(data,payload,next);
+            if(end-payload<2||(data[payload]&0x80u)||
+                ((data[payload]&1u)<<5)||(data[payload+1]>>3)||!(data[payload+1]&7u))return false;
+            const auto type=(data[payload]>>1)&63u;
+            // Match the ordinary AU validator's empty, terminal EOS/EOB rules.
+            if(terminal==37||(terminal==36&&type!=37))return false;
+            if(type==36||type==37){
+                if(!picture||end-payload!=2||(data[payload+1]&7u)!=1)return false;
+                terminal=type;start=next;continue;
+            }
+            if(end-payload<3)return false;
             if (type <= 31) picture = true;
             if (type == 39 || type == 40) {
                 std::vector<std::uint8_t> rbsp;
@@ -269,7 +270,7 @@ inline bool HasExactT35(const std::uint8_t* data, std::size_t size, const Payloa
                 }
                 if (!trailing) return false;
             }
-            start = next;
+            start=next;
         }
         return picture && matches == 1;
     } catch (...) { return false; }

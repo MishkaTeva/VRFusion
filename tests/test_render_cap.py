@@ -281,4 +281,316 @@ while($true){Start-Sleep -Seconds 1}
                 if proc.poll() is None:proc.terminate();proc.wait(timeout=5)
                 proc.stdout.close()
 
+    def test_utf8_registration_and_journal_paths(self):
+        with tempfile.TemporaryDirectory(prefix="vrfusion render utf8 ") as directory:
+            base=Path(directory);local=base/"local";runtime=base/"\u0440\u0430\u043d\u0442\u0430\u0439\u043c";config=base/"\u043a\u043e\u043d\u0444\u0438\u0433"
+            (local/"openvr").mkdir(parents=True);(runtime/"bin/win64").mkdir(parents=True);config.mkdir()
+            (runtime/"bin/win64/openvr_api.dll").touch();target=config/"steamvr.vrsettings"
+            target.write_text('{}')
+            (local/"openvr/openvrpaths.vrpath").write_text(json.dumps({"runtime":[str(runtime)],"config":[str(config)]},ensure_ascii=False),encoding="utf-8")
+            self.run_ps(r"""
+. (Join-Path $env:VRF_TEST_ROOT 'SteamVR_Render_Cap.ps1')
+$paths=Get-RenderCapPaths
+if([IO.Path]::GetFullPath($paths.Config) -cne [IO.Path]::GetFullPath($env:VRF_TEST_CONFIG)){
+    throw 'UTF8 registered config path changed'
+}
+$record=@{Version=1;Config=$paths.Config;OriginalPresent=$true;Original=8192;Applied=720;OwnerPid=1;OwnerTicks='123'}
+Write-RenderCapJournal $paths $record
+if((Read-RenderCapJournal $paths).Config -cne $paths.Config){throw 'UTF8 journal path changed'}
+""",env={**os.environ,"VRF_TEST_ROOT":str(ROOT),"LOCALAPPDATA":str(local),
+         "VRF_TEST_CONFIG":str(target.resolve(strict=True))})
+
+    @unittest.skipUnless(os.name=="nt","Windows watchdog and File.Replace")
+    def test_watchdog_initial_paths_and_journal_retry(self):
+        # Production recovery script/body, with only synthetic registry, settings,
+        # owner observations and transient read failures. No real OpenVR lookup,
+        # system process scans or shared runtime lease mutex.
+        for scenario in ("recovery-dead","normal-dead-after-ready","recovery-other-owner",
+                         "normal-other-owner","recovery-live","normal-not-live","recovery-empty"):
+            with self.subTest(scenario=scenario), tempfile.TemporaryDirectory(prefix="vrfusion watchdog retry ") as directory:
+                d=Path(directory).resolve(strict=True)
+                local=d/"local"; runtime=d/"runtime"; config=d/"config"
+                (local/"openvr").mkdir(parents=True)
+                (runtime/"bin/win64").mkdir(parents=True)
+                (runtime/"bin/win64/openvr_api.dll").touch()
+                config.mkdir()
+                (local/"openvr/openvrpaths.vrpath").write_text(
+                    json.dumps({"runtime":[str(runtime)],"config":[str(config)]}),encoding="utf-8")
+                target=config/"steamvr.vrsettings"
+                target.write_text(json.dumps({"steamvr":{"maxRecommendedResolution":720,
+                                                         "supersampleScale":1.5},
+                                              "unrelated":{"fixture":1}}),encoding="utf-8")
+                before=target.read_bytes()
+                journal=local/"VRFusion/render-cap-lease-v1.json"
+                journal.parent.mkdir()
+                owner_pid,owner_ticks=1234,"4321"
+                record={"Version":1,"Config":str(target),"OriginalPresent":True,
+                        "Original":900,"Applied":720,"OwnerPid":owner_pid,
+                        "OwnerTicks":"9999" if "other-owner" in scenario else owner_ticks}
+                if scenario!="recovery-empty":
+                    journal.write_text(json.dumps(record),encoding="utf-8")
+                    journal_before=journal.read_bytes()
+                ready=journal.parent/f"render-cap-watchdog-{owner_pid}-{owner_ticks}.ready"
+                calls=d/"calls.txt"
+                module=d/MODULE.name
+                module.write_text(MODULE.read_text(encoding="utf-8-sig")+r"""
+$script:originalPaths=${function:Get-RenderCapPaths}
+$script:originalJournal=${function:Read-RenderCapJournal}
+$script:pathReads=0; $script:journalReads=0; $script:sleeps=0
+function Get-RenderCapPaths {
+    $script:pathReads++
+    [IO.File]::AppendAllText($env:VRF_TEST_CALLS,"paths"+[Environment]::NewLine)
+    if($script:pathReads -eq 1){throw 'fixture transient registration read'}
+    & $script:originalPaths
+}
+function Read-RenderCapJournal($Paths) {
+    $script:journalReads++
+    [IO.File]::AppendAllText($env:VRF_TEST_CALLS,"journal"+[Environment]::NewLine)
+    if($script:journalReads -eq 1){throw 'fixture transient journal read'}
+    & $script:originalJournal $Paths
+}
+function Start-Sleep {
+    param($Milliseconds,$Seconds)
+    $script:sleeps++
+    if($script:sleeps -gt 8){throw 'fixture retry did not terminate'}
+    if($script:sleeps -le 2 -and [IO.File]::Exists($env:VRF_TEST_READY)){throw 'readiness before validated journal'}
+}
+function Test-RenderCapOwner($Record) {
+    if($env:VRF_TEST_CASE -eq 'recovery-live'){return $true}
+    if($env:VRF_TEST_CASE -eq 'normal-dead-after-ready'){return ![IO.File]::Exists($env:VRF_TEST_READY)}
+    return $false
+}
+function Enter-RenderCapMutex([scriptblock]$Heartbeat) {
+    $mutex=[Threading.Mutex]::new()
+    if(!$mutex.WaitOne(0)){throw 'fixture lock not acquired'}
+    return $mutex
+}
+function Open-RenderCapApi { param($Paths) }
+function Get-Process { param($Name,$Id,$ErrorAction) }
+""",encoding="utf-8-sig")
+                watchdog=d/"SteamVR_Render_Cap_Watchdog.ps1"
+                shutil.copyfile(ROOT/watchdog.name,watchdog)
+                environment={**os.environ,"LOCALAPPDATA":str(local),
+                             "VRF_TEST_CASE":scenario,"VRF_TEST_CALLS":str(calls),
+                             "VRF_TEST_READY":str(ready)}
+                command=[PWSH,"-NoProfile","-NonInteractive","-File",str(watchdog),
+                         "-OwnerPid",str(owner_pid),"-OwnerTicks",owner_ticks]
+                if scenario.startswith("recovery-"):
+                    command.append("-RecoveryOnly")
+                result=subprocess.run(command,cwd=d,env=environment,capture_output=True,text=True,timeout=12)
+                recovered=scenario in ("recovery-dead","normal-dead-after-ready")
+                rejected=scenario in ("normal-other-owner","recovery-live","normal-not-live")
+                self.assertEqual(result.returncode,1 if rejected else 0,(result.stdout,result.stderr))
+                self.assertEqual(calls.read_text().splitlines()[:5],
+                                 ["paths","paths","journal","paths","journal"],
+                                 "transient initial reads were not retried")
+                self.assertEqual(ready.exists(),scenario=="normal-dead-after-ready")
+                if recovered:
+                    self.assertFalse(journal.exists())
+                    restored=json.loads(target.read_text())
+                    self.assertEqual(restored["steamvr"]["maxRecommendedResolution"],900)
+                    self.assertEqual(restored["steamvr"]["supersampleScale"],1.5)
+                    self.assertEqual(restored["unrelated"]["fixture"],1)
+                else:
+                    self.assertEqual(target.read_bytes(),before)
+                    if scenario=="recovery-empty":
+                        self.assertFalse(journal.exists())
+                    else:
+                        self.assertEqual(journal.read_bytes(),journal_before)
+
+    @unittest.skipUnless(os.name=="nt","Windows watchdog")
+    def test_watchdog_directory_is_rejected_without_fallback(self):
+        with tempfile.TemporaryDirectory(prefix="vrfusion watchdog directory ") as directory:
+            fixture=Path(directory).resolve(strict=True)
+            shutil.copyfile(MODULE,fixture/MODULE.name)
+            watchdog=ROOT/"SteamVR_Render_Cap_Watchdog.ps1"
+            shutil.copyfile(watchdog,fixture/watchdog.name)
+            # A present non-file helper must fail closed instead of silently
+            # switching implementation. Intercept every attempted process start.
+            (fixture/"tools/render_cap/vrfusion_render_cap_watchdog.exe").mkdir(parents=True)
+            self.run_ps(r"""
+. (Join-Path $env:VRF_TEST_TEMP 'SteamVR_Render_Cap.ps1')
+$script:starts=0
+function Start-Process { $script:starts++; throw 'unexpected start' }
+$rejected=$false
+try { Start-RenderCapWatchdog @{Journal=(Join-Path $env:VRF_TEST_TEMP 'lease.json')} }
+catch {
+    if($_.Exception.Message -notmatch 'native watchdog path is not a file'){throw}
+    $rejected=$true
+}
+if(!$rejected -or $script:starts -ne 0){throw 'non-file native watchdog entered fallback'}
+""",directory=fixture,env={**os.environ,"VRF_TEST_TEMP":str(fixture)})
+
+    def test_unready_owned_watchdog_cancelled_or_timeout_is_retired(self):
+        self.run_ps(r"""
+. (Join-Path $env:VRF_TEST_ROOT 'SteamVR_Render_Cap.ps1')
+$script:cancelled=$false
+function Test-Cancelled { return $script:cancelled }
+function Start-Process {
+    param($FilePath,$ArgumentList,$WindowStyle,[switch]$PassThru)
+    $script:watch=[pscustomobject]@{HasExited=$false;Killed=$false;Disposed=$false}
+    $script:watch | Add-Member ScriptMethod Kill {$this.HasExited=$true;$this.Killed=$true}
+    $script:watch | Add-Member ScriptMethod WaitForExit {param($ms); return $this.HasExited}
+    $script:watch | Add-Member ScriptMethod Dispose {$this.Disposed=$true}
+    return $script:watch
+}
+$paths=@{Journal=(Join-Path $env:VRF_TEST_ROOT 'nonexistent-fixture-directory/lease.json')}
+foreach($scenario in @('cancel','timeout')){
+    $script:cancelled=$false;$failed=$false
+    try { Start-RenderCapWatchdog $paths { if($scenario -eq 'cancel'){$script:cancelled=$true} } } catch {$failed=$true}
+    if(!$failed -or !$script:watch.Killed -or !$script:watch.Disposed){throw 'unready watchdog escaped'}
+}
+""")
+
+
+    @unittest.skipUnless(os.name=="nt" and os.environ.get("VRF_RENDER_WATCHDOG_TEST_EXE"),
+                         "staged native Windows watchdog not supplied")
+    def test_native_watchdog_real_owner_handle_and_recovery_only(self):
+        # The staged executable is copied into a private repo-shaped fixture.
+        # It executes the production launcher path; only OpenVR/process scans
+        # inside the recovery script are mocked. All children are fixture-owned.
+        import ctypes
+        from ctypes import wintypes
+        kernel=ctypes.WinDLL("kernel32",use_last_error=True)
+        kernel.OpenProcess.argtypes=[wintypes.DWORD,wintypes.BOOL,wintypes.DWORD]
+        kernel.OpenProcess.restype=wintypes.HANDLE
+        kernel.QueryFullProcessImageNameW.argtypes=[wintypes.HANDLE,wintypes.DWORD,
+                                                   wintypes.LPWSTR,ctypes.POINTER(wintypes.DWORD)]
+        kernel.QueryFullProcessImageNameW.restype=wintypes.BOOL
+        kernel.WaitForSingleObject.argtypes=[wintypes.HANDLE,wintypes.DWORD]
+        kernel.WaitForSingleObject.restype=wintypes.DWORD
+        kernel.CloseHandle.argtypes=[wintypes.HANDLE]
+        kernel.CloseHandle.restype=wintypes.BOOL
+        class MemoryCounters(ctypes.Structure):
+            _fields_=[("cb",wintypes.DWORD),("PageFaultCount",wintypes.DWORD)]+[
+                (name,ctypes.c_size_t) for name in ("PeakWorkingSetSize","WorkingSetSize",
+                 "QuotaPeakPagedPoolUsage","QuotaPagedPoolUsage","QuotaPeakNonPagedPoolUsage",
+                 "QuotaNonPagedPoolUsage","PagefileUsage","PeakPagefileUsage","PrivateUsage")]
+        psapi=ctypes.WinDLL("psapi",use_last_error=True)
+        psapi.GetProcessMemoryInfo.argtypes=[wintypes.HANDLE,ctypes.POINTER(MemoryCounters),wintypes.DWORD]
+        psapi.GetProcessMemoryInfo.restype=wintypes.BOOL
+        kernel.GetProcessTimes.argtypes=[wintypes.HANDLE]+[ctypes.POINTER(wintypes.FILETIME)]*4
+        kernel.GetProcessTimes.restype=wintypes.BOOL
+        def working_set(handle):
+            data=MemoryCounters();data.cb=ctypes.sizeof(data)
+            return data.WorkingSetSize if psapi.GetProcessMemoryInfo(handle,ctypes.byref(data),data.cb) else None
+        def cpu_ticks(handle):
+            ts=[wintypes.FILETIME() for _ in range(4)]
+            if not kernel.GetProcessTimes(handle,*(ctypes.byref(t) for t in ts)):return None
+            return sum((t.dwHighDateTime<<32)+t.dwLowDateTime for t in ts[2:])
+        measurements={}
+        source=Path(os.environ["VRF_RENDER_WATCHDOG_TEST_EXE"])
+        self.assertTrue(source.is_file())
+        for scenario in ("crash","graceful","user-change","legacy-crash"):
+            with self.subTest(scenario=scenario), tempfile.TemporaryDirectory(prefix="vrfusion native \u0442\u0435\u0441\u0442 ") as directory:
+                d=Path(directory); local=d/"local"; runtime=d/"runtime"; config=d/"config"
+                (local/"openvr").mkdir(parents=True)
+                (runtime/"bin/win64").mkdir(parents=True)
+                (runtime/"bin/win64/openvr_api.dll").touch()
+                config.mkdir()
+                (local/"openvr/openvrpaths.vrpath").write_text(json.dumps({"runtime":[str(runtime)],"config":[str(config)]}),encoding="utf-8")
+                target=config/"steamvr.vrsettings"
+                target.write_text(json.dumps({"steamvr":{"maxRecommendedResolution":720,"supersampleScale":1.5},
+                                              "app":{"resolutionScale":80}}))
+                journal=local/"VRFusion/render-cap-lease-v1.json"
+                native=d/"tools/render_cap/vrfusion_render_cap_watchdog.exe"
+                native.parent.mkdir(parents=True)
+                if scenario!="legacy-crash":shutil.copyfile(source,native)
+                module=d/MODULE.name
+                module.write_text(MODULE.read_text(encoding="utf-8-sig")+r"""
+function Open-RenderCapApi { param($Paths) }
+function Get-Process {
+    param($Name,$Id,$ErrorAction)
+    if($PSBoundParameters.ContainsKey('Id')){Microsoft.PowerShell.Management\Get-Process -Id $Id -ErrorAction Stop}
+}
+function Start-Process {
+    param($FilePath,$ArgumentList,$WindowStyle,[switch]$PassThru)
+    $watch=Microsoft.PowerShell.Management\Start-Process -FilePath $FilePath -ArgumentList $ArgumentList -WindowStyle $WindowStyle -PassThru
+    [IO.File]::WriteAllText((Join-Path $PSScriptRoot 'watcher.pid'),[string]$watch.Id)
+    return $watch
+}
+""",encoding="utf-8-sig")
+                recovery=d/"SteamVR_Render_Cap_Watchdog.ps1"
+                recovery_text=(ROOT/recovery.name).read_text(encoding="utf-8-sig")
+                original="$ErrorActionPreference='Stop'"
+                self.assertIn(original,recovery_text)
+                recovery.write_text(recovery_text.replace(original,original+"""
+if($RecoveryOnly){[IO.File]::WriteAllText((Join-Path $PSScriptRoot 'recovery.invoked'),'')}
+""",1),encoding="utf-8-sig")
+                owner=d/"owner.ps1"
+                owner.write_text(r"""
+$ErrorActionPreference='Stop'
+. (Join-Path $PSScriptRoot 'SteamVR_Render_Cap.ps1')
+$paths=Get-RenderCapPaths
+$record=@{Version=1;Config=$paths.Config;OriginalPresent=$false;Original=8192;Applied=720;OwnerPid=$PID;OwnerTicks=(Microsoft.PowerShell.Management\Get-Process -Id $PID).StartTime.ToUniversalTime().Ticks.ToString()}
+Write-RenderCapJournal $paths $record
+Start-RenderCapWatchdog $paths
+[IO.File]::WriteAllText((Join-Path $PSScriptRoot 'owner.ready'),'')
+while(!(Test-Path -LiteralPath (Join-Path $PSScriptRoot 'owner.release'))){Start-Sleep -Milliseconds 50}
+Recover-RenderCapLease $paths -CurrentOwner
+""",encoding="utf-8-sig")
+                environment={**os.environ,"LOCALAPPDATA":str(local)}
+                # The exact staged copy must execute, not a local fallback.
+                watcher=None
+                with (d/"owner.log").open("w+b") as owner_log:
+                    proc=subprocess.Popen([PWSH,"-NoProfile","-NonInteractive","-File",str(owner)],
+                                          env=environment,stdout=owner_log,stderr=subprocess.STDOUT)
+                    try:
+                        deadline=time.monotonic()+12
+                        while not (d/"owner.ready").exists() and time.monotonic()<deadline:
+                            if proc.poll() is not None:
+                                owner_log.seek(0);self.fail(owner_log.read().decode(errors="replace"))
+                            time.sleep(.05)
+                        self.assertTrue((d/"owner.ready").exists(),"native watchdog readiness missing")
+                        pid=int((d/"watcher.pid").read_text())
+                        watcher=kernel.OpenProcess(0x00100000|0x0400|0x0010,False,pid)
+                        self.assertTrue(watcher,"watcher is not alive")
+                        image=ctypes.create_unicode_buffer(32768)
+                        size=wintypes.DWORD(len(image))
+                        self.assertTrue(kernel.QueryFullProcessImageNameW(watcher,0,image,ctypes.byref(size)))
+                        expected=Path(PWSH).resolve() if scenario=="legacy-crash" else native.resolve()
+                        self.assertEqual(os.path.normcase(image.value),os.path.normcase(str(expected)))
+                        self.assertEqual(kernel.WaitForSingleObject(watcher,0),0x102)
+                        self.assertFalse((d/"recovery.invoked").exists(),"recovery started before owner exit")
+                        if scenario in ("crash","legacy-crash"):
+                            # Compare idle resources on the actual owned watcher,
+                            # not a system-wide process list or SteamVR runtime.
+                            cpu_before=cpu_ticks(watcher);time.sleep(1.2);cpu_after=cpu_ticks(watcher)
+                            measurements[scenario]={"working_set_bytes":working_set(watcher),
+                                "cpu_100ns_delta":cpu_after-cpu_before if cpu_before is not None and cpu_after is not None else None}
+                        if scenario!="legacy-crash":
+                            # Wrong creation time must never acknowledge or restore.
+                            bad=subprocess.run([str(native),"--owner-pid",str(proc.pid),"--owner-ticks","1"],
+                                               env=environment,capture_output=True,timeout=5)
+                            self.assertNotEqual(bad.returncode,0)
+                            self.assertFalse((journal.parent/f"render-cap-watchdog-{proc.pid}-1.ready").exists())
+                        self.assertTrue(journal.exists())
+                        if scenario=="graceful":
+                            (d/"owner.release").touch()
+                            self.assertEqual(proc.wait(timeout=8),0)
+                        else:
+                            if scenario=="user-change":
+                                target.write_text(json.dumps({"steamvr":{"maxRecommendedResolution":600,
+                                                                       "supersampleScale":1.5},
+                                                               "app":{"resolutionScale":80}}))
+                            proc.terminate();proc.wait(timeout=5)
+                        self.assertEqual(kernel.WaitForSingleObject(watcher,16000),0,"native process did not exit")
+                        self.assertFalse(journal.exists(),"owned journal was not recovered")
+                        self.assertEqual((d/"recovery.invoked").exists(),scenario in ("crash","user-change"))
+                        restored=json.loads(target.read_text())
+                        if scenario=="user-change":
+                            self.assertEqual(restored["steamvr"]["maxRecommendedResolution"],600)
+                        else:
+                            self.assertNotIn("maxRecommendedResolution",restored["steamvr"])
+                        self.assertEqual(restored["steamvr"]["supersampleScale"],1.5)
+                        self.assertEqual(restored["app"]["resolutionScale"],80)
+                    finally:
+                        if proc.poll() is None:proc.terminate();proc.wait(timeout=5)
+                        if watcher:
+                            # After terminating our owner, the verified native watcher
+                            # finishes isolated recovery. Do not kill unknown processes.
+                            kernel.WaitForSingleObject(watcher,35000)
+                            kernel.CloseHandle(watcher)
+        print("WATCHDOG_IDLE_MEASUREMENTS",json.dumps(measurements,sort_keys=True))
+
 if __name__=="__main__":unittest.main()

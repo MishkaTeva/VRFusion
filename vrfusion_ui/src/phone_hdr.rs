@@ -1,16 +1,19 @@
 //! Capability discovery from the selected phone, independent of the driver's last-known IP.
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashSet},
     io::{Read, Write},
-    net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, UdpSocket},
+    net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpStream, UdpSocket},
     path::{Path, PathBuf},
-    sync::mpsc::{self, Receiver, TryRecvError},
+    sync::{Arc, Mutex, OnceLock, mpsc::{self, Receiver, TryRecvError}},
     thread,
     time::{Duration, Instant, SystemTime},
 };
 
 use crate::PHONE_PORT;
 const QUERY_TIMEOUT: Duration = Duration::from_millis(350);
+const TCP_POLL_BUDGET: Duration = Duration::from_millis(1050);
+const TCP_IDLE_LIMIT: Duration = Duration::from_millis(1750);
+const TCP_LIFETIME_LIMIT: Duration = Duration::from_secs(28);
 const POLL_INTERVAL: Duration = Duration::from_millis(1200);
 const IDLE_USB_POLL_INTERVAL: Duration = Duration::from_secs(12);
 const IDLE_USB_MAX_BACKOFF: Duration = Duration::from_secs(48);
@@ -446,12 +449,127 @@ impl Cache {
     }
 }
 
-type ProbeReply = (u64, PhoneKey, Instant, Option<Capabilities>);
+// Only one currently selected background query owns a socket. Closing the cloned
+// handle cancels its bounded TCP I/O immediately, without skipping ADB cleanup.
+#[derive(Default)]
+struct ProbeCancel {
+    phone: crate::adb_client::Cancel,
+    adb: crate::adb_client::Cancel,
+}
+impl ProbeCancel {
+    fn canceled(&self) -> bool { self.phone.canceled() }
+    fn attach(&self, stream: &TcpStream) -> Option<()> { self.phone.attach(stream).ok() }
+    fn close_socket(&self) { self.phone.close_socket(); }
+    fn cancel(&self) { self.phone.cancel(); self.adb.cancel(); }
+}
+
+struct LiveTcp {
+    stream: TcpStream,
+    opened: Instant,
+    last_used: Instant,
+    commands: usize,
+}
+#[derive(Default)]
+struct PhoneTcp {
+    address: Option<SocketAddr>,
+    hello_after: Option<Instant>,
+    hello_failures: u8,
+    live: Option<LiveTcp>,
+}
+impl PhoneTcp {
+    fn close_live(&mut self) {
+        if let Some(live) = self.live.take() { let _ = live.stream.shutdown(Shutdown::Both); }
+    }
+    fn reset(&mut self) {
+        self.close_live();
+        self.address = None;
+        self.hello_after=None;
+        self.hello_failures=0;
+    }
+    fn defer_hello(&mut self, now:Instant, old_stat:bool) {
+        self.hello_failures=self.hello_failures.saturating_add(1);
+        // Actual old STAT responses merit a longer cooldown. A modern server's
+        // temporary refusal or a timeout is not permanent lack of support.
+        let secs=if old_stat{60}else{(4u64 << self.hello_failures.saturating_sub(1).min(3)).min(30)};
+        self.hello_after=Some(now+Duration::from_secs(secs));
+    }
+    fn query(&mut self, address: SocketAddr, cancel: &ProbeCancel) -> Option<Capabilities> {
+        self.query_at(address,cancel,Instant::now())
+    }
+    fn query_at(&mut self,address:SocketAddr,cancel:&ProbeCancel,poll_now:Instant)->Option<Capabilities>{
+        self.query_at_with_connect(address,cancel,poll_now,connect_checked)
+    }
+    fn query_at_with_connect(&mut self,address:SocketAddr,cancel:&ProbeCancel,poll_now:Instant,
+        mut connect:impl FnMut(SocketAddr,Instant,&ProbeCancel)->Option<TcpStream>)->Option<Capabilities>{
+        if self.address != Some(address) {
+            self.reset();
+            self.address = Some(address);
+        }
+        let deadline = Instant::now() + TCP_POLL_BUDGET;
+        if cancel.canceled() { self.close_live(); return None; }
+        let now = Instant::now();
+        if self.live.as_ref().is_some_and(|live| {
+            now.saturating_duration_since(live.opened) >= TCP_LIFETIME_LIMIT ||
+            now.saturating_duration_since(live.last_used) >= TCP_IDLE_LIMIT ||
+            live.commands >= 126
+        }) { self.close_live(); }
+        if let Some(live) = self.live.as_mut() {
+            if cancel.attach(&live.stream).is_some() {
+                if let Some(caps) = command_reply(&mut live.stream,b"GET_STAT\n",deadline,cancel)
+                    .and_then(|line| Capabilities::parse(std::str::from_utf8(&line).ok()?))
+                {
+                    live.last_used=Instant::now();
+                    live.commands+=1;
+                    return Some(caps);
+                }
+            }
+            self.close_live(); // bounded read-only reconnect after EOF/timeout
+        }
+        if self.hello_after.is_none_or(|after|poll_now>=after) && !cancel.canceled() {
+            let opened=Instant::now();
+            let mut old_stat=false;
+            let Some(mut stream)=connect(address,deadline,cancel) else {
+                // No negotiation took place. A second connect to exactly the
+                // same endpoint cannot recover a legacy protocol rejection.
+                if !cancel.canceled(){self.defer_hello(poll_now,false);}
+                return None;
+            };
+            let negotiated=(|| {
+                let ack=command_reply(&mut stream,b"HELLO_V2\n",deadline,cancel)?;
+                if ack!=b"KEEPALIVE" {
+                    old_stat=std::str::from_utf8(&ack).ok().and_then(Capabilities::parse)
+                        .is_some_and(|caps|caps.hdr_types_known()||caps.main10_known()||caps.display_millihz.is_some());
+                    return None;
+                }
+                let line=command_reply(&mut stream,b"GET_STAT\n",deadline,cancel)?;
+                let caps=Capabilities::parse(std::str::from_utf8(&line).ok()?)?;
+                Some((caps,stream))
+            })();
+            if let Some((caps,stream))=negotiated {
+                self.live=Some(LiveTcp { stream,opened,last_used:Instant::now(),commands:2 });
+                self.hello_after=None;self.hello_failures=0;
+                return Some(caps);
+            }
+            // Never send a legacy request on a socket that declined negotiation.
+            // Bound re-probes even if the single fresh read-only fallback also fails.
+            cancel.close_socket();
+            if cancel.canceled(){return None;}
+            self.defer_hello(poll_now,old_stat);
+            return query_tcp_connected(connect(address,deadline,cancel)?,deadline,cancel);
+        }
+        query_tcp_connected(connect(address,deadline,cancel)?,deadline,cancel)
+    }
+}
+impl Drop for PhoneTcp { fn drop(&mut self) { self.close_live(); } }
+
+type ProbeReply = (u64, PhoneKey, Instant, Option<Capabilities>, PhoneTcp);
 
 #[derive(Default)]
 pub(crate) struct Probe {
     cache: Cache,
     pending: Option<Receiver<ProbeReply>>,
+    pending_cancel: Option<Arc<ProbeCancel>>,
+    tcp: PhoneTcp,
     last_query: Option<Instant>,
     idle_failures: u32,
     generation: u64,
@@ -476,7 +594,23 @@ impl Probe {
         self.reset_idle_refresh();
     }
 
+    fn pause_transport(&mut self) {
+        self.tcp.close_live();
+        if let Some(cancel)=&self.pending_cancel { cancel.cancel(); }
+    }
+    fn invalidate_transport(&mut self) {
+        self.tcp.reset();
+        if let Some(cancel)=&self.pending_cancel { cancel.cancel(); }
+    }
+    pub(crate) fn temporary_forward_uncertain(&self) -> bool {
+        match self.cache.key.as_ref() {
+            Some(PhoneKey::Usb{serial}|PhoneKey::UsbLan{serial,..})=>forward_uncertain(ephemeral_uncertain(),serial),
+            _=>false,
+        }
+    }
+
     pub(crate) fn reset_idle_refresh(&mut self) {
+        self.invalidate_transport();
         self.cache.sample = None;
         self.generation = self.generation.wrapping_add(1);
         self.last_query = None;
@@ -495,29 +629,46 @@ impl Probe {
     }
 
     pub(crate) fn tick_controlled(&mut self, key: Option<PhoneKey>, now: Instant, adb: PathBuf, allow_poll: bool, idle: bool) -> Option<Capabilities> {
+        self.tick_controlled_with_spawn(key,now,adb,allow_poll,idle,|job| {
+            thread::Builder::new().name("vrfusion-phone-hdr".into()).spawn(job).map(|_| ())
+        })
+    }
+
+    fn tick_controlled_with_spawn(&mut self, key: Option<PhoneKey>, now: Instant, adb: PathBuf, allow_poll: bool, idle: bool,
+        spawn: impl FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<()>) -> Option<Capabilities> {
         let changed = self.cache.select(key.clone());
         if changed || self.cache.idle != idle {
+            self.invalidate_transport();
             self.cache.idle = idle;
             self.cache.sample = None;
             self.last_query = None;
             self.idle_failures = 0;
             self.generation = self.generation.wrapping_add(1);
         }
+        if !allow_poll { self.pause_transport(); }
         if let Some(rx) = &self.pending {
             match rx.try_recv() {
-                Ok((generation, key, at, caps)) => {
+                Ok((generation, key, at, caps, mut tcp)) => {
                     self.pending = None;
-                    if generation == self.generation {
-                        if caps.is_some() {
-                            self.idle_failures = 0;
-                        } else if idle && matches!(key, PhoneKey::Usb { .. }) {
-                            self.idle_failures = self.idle_failures.saturating_add(1);
+                    let canceled=self.pending_cancel.take().is_some_and(|c|c.canceled());
+                    if generation == self.generation && self.cache.key.as_ref()==Some(&key) {
+                        // A suspended poll may return its scheduling history,
+                        // but no canceled sample or live handle is published.
+                        if canceled || idle || !allow_poll {tcp.close_live();}
+                        self.tcp=tcp;
+                        if !canceled && allow_poll {
+                            if caps.is_some() {
+                                self.idle_failures = 0;
+                            } else if idle && matches!(key, PhoneKey::Usb { .. }) {
+                                self.idle_failures = self.idle_failures.saturating_add(1);
+                            }
+                            self.cache.update(key, at, caps);
                         }
-                        self.cache.update(key, at, caps);
                     }
                 }
                 Err(TryRecvError::Disconnected) => {
                     self.pending = None;
+                    self.pending_cancel.take();
                     self.cache.sample = None;
                     if idle && matches!(key.as_ref(), Some(PhoneKey::Usb { .. })) {
                         self.idle_failures = self.idle_failures.saturating_add(1);
@@ -534,25 +685,43 @@ impl Probe {
                     let (tx, rx) = mpsc::sync_channel(1);
                     self.last_query = Some(now);
                     let generation = self.generation;
-                    if thread::Builder::new().name("vrfusion-phone-hdr".into()).spawn(move || {
+                    let cancel=Arc::new(ProbeCancel::default());
+                    let worker_cancel=Arc::clone(&cancel);
+                    // Builder::spawn drops its closure on failure. Keep the
+                    // transport recoverable until a worker actually takes it;
+                    // a failed spawn must not erase HELLO_V2 cooldown or the
+                    // current connection's ownership.
+                    let handoff=Arc::new(Mutex::new(Some(std::mem::take(&mut self.tcp))));
+                    let worker_handoff=Arc::clone(&handoff);
+                    if spawn(Box::new(move || {
+                        let mut tcp=crate::lock_unpoisoned(&worker_handoff).take().expect("single transport handoff");
                         let caps = if idle {
                             match &key {
-                                PhoneKey::Usb { serial } => query_usb(&adb, serial),
+                                PhoneKey::Usb { serial } => query_usb(&adb, serial,None,&worker_cancel),
                                 PhoneKey::UsbLan { serial, .. } => key
                                     .idle_caps_ip()
                                     .and_then(crate::lan_discovery::query_selected_caps)
                                     .and_then(|status| Capabilities::parse(&status))
-                                    .or_else(|| query_usb(&adb, serial)),
+                                    .or_else(|| query_usb(&adb, serial,None,&worker_cancel)),
                                 PhoneKey::Wifi { .. } => key
                                     .idle_caps_ip()
                                     .and_then(crate::lan_discovery::query_selected_caps)
                                     .and_then(|status| Capabilities::parse(&status)),
                             }
                         } else {
-                            query_phone(&adb, &key)
+                            query_phone(&adb, &key,&mut tcp,&worker_cancel)
                         };
-                        let _ = tx.send((generation, key, Instant::now(), caps));
-                    }).is_ok() { self.pending = Some(rx); }
+                        let caps=if worker_cancel.canceled() { tcp.close_live();None } else { caps };
+                        let _ = tx.send((generation, key, Instant::now(), caps,tcp));
+                    })).is_ok() {
+                        self.pending=Some(rx);
+                        self.pending_cancel=Some(cancel);
+                    } else {
+                        // No worker was started. Keep last_query's ordinary
+                        // throttle, but neither a pending result nor cancel
+                        // token may be published for this failed attempt.
+                        self.tcp=crate::lock_unpoisoned(&handoff).take().expect("failed spawn retains transport");
+                    }
                 }
             }
         }
@@ -560,27 +729,54 @@ impl Probe {
     }
 }
 
-fn query_tcp(address: SocketAddr) -> Option<Capabilities> {
-    let mut stream = TcpStream::connect_timeout(&address, QUERY_TIMEOUT).ok()?;
-    stream.set_write_timeout(Some(QUERY_TIMEOUT)).ok()?;
-    stream.write_all(b"GET_STAT\n").ok()?;
-    let deadline = Instant::now() + QUERY_TIMEOUT;
-    let mut reply = Vec::new();
-    let mut buf = [0u8; 512];
-    loop {
-        let remaining = deadline.checked_duration_since(Instant::now())?;
-        if remaining.is_zero() { return None; }
-        stream.set_read_timeout(Some(remaining)).ok()?;
-        let n = stream.read(&mut buf).ok()?;
-        if n == 0 { break; }
-        reply.extend_from_slice(&buf[..n]);
-        if reply.len() > 4096 { return None; }
-        if let Some(i) = reply.iter().position(|b| *b == b'\n') {
-            reply.truncate(i);
-            break;
-        }
+impl Drop for Probe { fn drop(&mut self) { self.invalidate_transport(); } }
+
+fn io_time_left(deadline: Instant,cancel: &ProbeCancel) -> Option<Duration> {
+    if cancel.canceled() { return None; }
+    let remaining=deadline.checked_duration_since(Instant::now())?.min(QUERY_TIMEOUT);
+    (!remaining.is_zero()).then_some(remaining)
+}
+fn connect_checked(address:SocketAddr,deadline:Instant,cancel:&ProbeCancel)->Option<TcpStream> {
+    let stream=TcpStream::connect_timeout(&address,io_time_left(deadline,cancel)?).ok()?;
+    cancel.attach(&stream)?;
+    Some(stream)
+}
+fn command_reply(stream:&mut TcpStream,command:&[u8],poll_deadline:Instant,cancel:&ProbeCancel)->Option<Vec<u8>> {
+    let deadline=poll_deadline.min(Instant::now()+QUERY_TIMEOUT);
+    let mut sent=0;
+    while sent<command.len() {
+        stream.set_write_timeout(Some(io_time_left(deadline,cancel)?)).ok()?;
+        let n=stream.write(&command[sent..]).ok()?;
+        if n==0 {return None;}
+        sent+=n;
     }
-    Capabilities::parse(std::str::from_utf8(&reply).ok()?)
+    let mut reply=Vec::new();
+    let mut buf=[0u8;512];
+    loop {
+        stream.set_read_timeout(Some(io_time_left(deadline,cancel)?)).ok()?;
+        let n=stream.read(&mut buf).ok()?;
+        if n==0 { return None; }
+        if let Some(i)=buf[..n].iter().position(|b|*b==b'\n') {
+            // One in-flight request: any extra unsolicited bytes are a protocol error.
+            if reply.len()+i>=4096||i+1!=n {return None;}
+            reply.extend_from_slice(&buf[..i]);return Some(reply);
+        }
+        if reply.len()+n>=4096 {return None;}
+        reply.extend_from_slice(&buf[..n]);
+    }
+}
+fn query_tcp_deadline(address:SocketAddr,deadline:Instant,cancel:&ProbeCancel)->Option<Capabilities> {
+    query_tcp_connected(connect_checked(address,deadline,cancel)?,deadline,cancel)
+}
+fn query_tcp_connected(mut stream:TcpStream,deadline:Instant,cancel:&ProbeCancel)->Option<Capabilities> {
+    let result=command_reply(&mut stream,b"GET_STAT\n",deadline,cancel)
+        .and_then(|line|Capabilities::parse(std::str::from_utf8(&line).ok()?));
+    let _=stream.shutdown(Shutdown::Both);
+    result
+}
+#[cfg(test)]
+fn query_tcp(address:SocketAddr)->Option<Capabilities> {
+    query_tcp_deadline(address,Instant::now()+TCP_POLL_BUDGET,&ProbeCancel::default())
 }
 
 fn query_udp(address: SocketAddr) -> Option<Capabilities> {
@@ -595,13 +791,13 @@ fn query_udp(address: SocketAddr) -> Option<Capabilities> {
     Capabilities::parse(std::str::from_utf8(&reply[..n]).ok()?)
 }
 
-fn query_phone(adb: &Path, key: &PhoneKey) -> Option<Capabilities> {
+fn query_phone(adb: &Path, key: &PhoneKey,tcp:&mut PhoneTcp,cancel:&ProbeCancel) -> Option<Capabilities> {
     match key {
         PhoneKey::Wifi { ip, .. } => {
             let addr = SocketAddr::new(*ip, PHONE_PORT);
-            query_tcp(addr).or_else(|| query_udp(addr))
+            tcp.query(addr,cancel).or_else(|| if cancel.canceled(){None}else{query_udp(addr)})
         }
-        PhoneKey::Usb { serial } | PhoneKey::UsbLan { serial, .. } => query_usb(adb, serial),
+        PhoneKey::Usb { serial } | PhoneKey::UsbLan { serial, .. } => query_usb(adb,serial,Some(tcp),cancel),
     }
 }
 
@@ -618,33 +814,128 @@ fn confirmed_forward(text: &str, serial: &str, local_port: u16) -> bool {
     })
 }
 
-fn query_usb(adb: &Path, serial: &str) -> Option<Capabilities> {
-    query_usb_with(serial, |args| run_adb(adb, args), query_tcp)
+fn ephemeral_uncertain()->&'static Mutex<HashSet<String>> {
+    static EPHEMERAL_UNCERTAIN: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    EPHEMERAL_UNCERTAIN.get_or_init(|| Mutex::new(HashSet::new()))
+}
+fn forward_uncertain(fence:&Mutex<HashSet<String>>,serial:&str)->bool {
+    // Unlike the cancel socket, an uncertain allocation fence must stay
+    // fail-closed if a previous owner panicked while modifying this set.
+    fence.lock().map_or(true,|set|set.contains(serial))
+}
+fn fence_forward(fence:&Mutex<HashSet<String>>,serial:&str) {
+    crate::lock_unpoisoned(fence).insert(serial.to_owned());
+}
+enum AdbRun { Skipped, Failed, Output(String) }
+impl AdbRun {
+    fn output(self)->Option<String> {if let Self::Output(text)=self{Some(text)}else{None}}
+}
+fn query_usb(adb: &Path, serial: &str,tcp:Option<&mut PhoneTcp>,cancel:&ProbeCancel) -> Option<Capabilities> {
+    // A failed or uncertain allocation/cleanup fences only this serial.
+    query_usb_poll_with(serial,ephemeral_uncertain(),tcp,cancel,
+        |args| {
+            // Never skip removal of a port already created by this worker.
+            let cleanup=args.get(2)==Some(&"forward")&&args.get(3)==Some(&"--remove");
+            if cancel.canceled()&&!cleanup {return AdbRun::Skipped;}
+            if let ["-s",selected,"get-state"]=args {
+                if crate::valid_usb_serial(selected) {
+                    match crate::adb_client::get_state(selected,&cancel.adb) {
+                        Ok(state)=>return AdbRun::Output(state),
+                        Err(crate::adb_client::Error::Unavailable) if !cancel.canceled()=>{},
+                        Err(_)=>return AdbRun::Failed, // refusal, malformed response or cancellation
+                    }
+                }
+            }
+            match run_adb(adb,args) {Some(output)=>AdbRun::Output(output),None=>AdbRun::Failed}
+        })
+}
+fn query_usb_poll_with(serial:&str,fence:&Mutex<HashSet<String>>,mut tcp:Option<&mut PhoneTcp>,cancel:&ProbeCancel,
+    run:impl FnMut(&[&str])->AdbRun)->Option<Capabilities> {
+    let result=query_usb_with_outcome(serial,fence,run,|addr,stable| {
+            if stable {
+                if let Some(tcp)=tcp.as_deref_mut() {return tcp.query(addr,cancel);}
+            } else if let Some(tcp)=tcp.as_deref_mut() {tcp.close_live();}
+            query_tcp_deadline(addr,Instant::now()+TCP_POLL_BUDGET,cancel)
+        });
+    if result.is_none() { if let Some(tcp)=tcp {tcp.close_live();} }
+    result
 }
 
-fn query_usb_with(
+#[cfg(test)]
+fn query_usb_with(serial:&str,fence:&Mutex<HashSet<String>>,mut run:impl FnMut(&[&str])->Option<String>,query:impl FnMut(SocketAddr,bool)->Option<Capabilities>)->Option<Capabilities> {
+    query_usb_with_outcome(serial,fence,|args|match run(args){Some(text)=>AdbRun::Output(text),None=>AdbRun::Failed},query)
+}
+fn query_usb_with_outcome(
     serial: &str,
-    mut run: impl FnMut(&[&str]) -> Option<String>,
-    mut query: impl FnMut(SocketAddr) -> Option<Capabilities>,
+    ephemeral_uncertain: &Mutex<HashSet<String>>,
+    mut run: impl FnMut(&[&str]) -> AdbRun,
+    mut query: impl FnMut(SocketAddr,bool) -> Option<Capabilities>,
 ) -> Option<Capabilities> {
     // Reconfirm the exact selected transport; never guess a device or reuse another's forward.
-    if run(&["-s", serial, "get-state"]).as_deref() != Some("device") { return None; }
-    if run(&["forward", "--list"]).as_deref().is_some_and(|text| confirmed_forward(text, serial, PHONE_PORT)) {
-        return query(SocketAddr::new(Ipv4Addr::LOCALHOST.into(), PHONE_PORT));
+    if run(&["-s", serial, "get-state"]).output().as_deref() != Some("device") { return None; }
+    let forwards=run(&["forward", "--list"]).output()?;
+    if confirmed_forward(&forwards, serial, PHONE_PORT) {
+        return query(SocketAddr::new(Ipv4Addr::LOCALHOST.into(), PHONE_PORT),true);
     }
-    // ADB allocates an unused local port. Only the exact confirmed created port is removed.
-    let port = run(&["-s", serial, "forward", "--no-rebind", "tcp:0", "tcp:9552"])?
-        .parse::<u16>().ok().filter(|port| *port >= 1024 && *port != PHONE_PORT)?;
+    if forward_uncertain(ephemeral_uncertain,serial) { return None; }
+    // A timed-out/malformed allocation may have already created a forward.
+    // Do not infer the port or retry mutation; record the exact serial fence.
+    let reply=run(&["-s", serial, "forward", "--no-rebind", "tcp:0", "tcp:9552"]);
+    let port=match reply {
+        AdbRun::Skipped=>return None,
+        AdbRun::Failed=>None,
+        AdbRun::Output(text) if !text.is_empty() && text.bytes().all(|b|b.is_ascii_digit())=>text.parse::<u16>().ok().filter(|port| *port >= 1024 && *port != PHONE_PORT),
+        AdbRun::Output(_)=>None,
+    };
+    let Some(port)=port else {fence_forward(ephemeral_uncertain,serial);return None;};
     let address = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), port);
     let forward = format!("tcp:{port}");
-    let result = query(address);
-    let _ = run(&["-s", serial, "forward", "--remove", &forward]);
+    let result = query(address,false);
+    if run(&["-s", serial, "forward", "--remove", &forward]).output().is_none() {
+        fence_forward(ephemeral_uncertain,serial);
+        return None;
+    }
     result
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_poll_spawn_preserves_owned_transport_history() {
+        let now=Instant::now();
+        let key=PhoneKey::Usb{serial:"SYNTHETIC_TEST".into()};
+        let mut probe=Probe::default();
+        probe.cache.select(Some(key.clone()));
+        let address="127.0.0.1:12345".parse::<SocketAddr>().unwrap();
+        probe.tcp.address=Some(address);
+        probe.tcp.defer_hello(now,false);
+        probe.tcp.defer_hello(now,false);
+        let mut attempts=0;
+        let mut fail=|job: Box<dyn FnOnce()+Send>| {
+            attempts+=1;
+            drop(job); // precise Builder failure ownership behavior; no network or ADB
+            Err(std::io::Error::other("synthetic spawn error"))
+        };
+        assert!(probe.tick_controlled_with_spawn(Some(key.clone()),now,PathBuf::new(),true,false,&mut fail).is_none());
+        assert_eq!(probe.tcp.address,Some(address));
+        assert_eq!(probe.tcp.hello_after,Some(now+Duration::from_secs(8)));
+        assert_eq!(probe.tcp.hello_failures,2);
+        assert!(probe.pending.is_none()&&probe.pending_cancel.is_none());
+        assert_eq!(probe.last_query,Some(now));
+        assert!(probe.tick_controlled_with_spawn(Some(key.clone()),now+Duration::from_millis(100),PathBuf::new(),true,false,&mut fail).is_none());
+        assert!(probe.tick_controlled_with_spawn(Some(key),now+POLL_INTERVAL,PathBuf::new(),true,false,&mut fail).is_none());
+        assert_eq!(attempts,2); // no spin, ordinary next interval may attempt
+        assert_eq!(probe.tcp.address,Some(address));
+        assert_eq!(probe.tcp.hello_after,Some(now+Duration::from_secs(8)));
+        assert_eq!(probe.tcp.hello_failures,2);
+        assert!(probe.pending.is_none()&&probe.pending_cancel.is_none());
+        probe.tick_controlled(Some(PhoneKey::Usb{serial:"SYNTHETIC_CHANGE".into()}),now,PathBuf::new(),false,false);
+        assert!(probe.tcp.address.is_none()&&probe.tcp.hello_after.is_none());
+        assert_eq!(probe.tcp.hello_failures,0);
+    }
+
     #[test]
     fn audio_capability_is_static_optional_and_duplicate_closed() {
         assert_eq!(Capabilities::parse("STAT:AUDIO_DUPLEX=1").unwrap().audio_duplex, Some(true));
@@ -971,7 +1262,7 @@ mod tests {
     #[test]
     fn usb_probe_uses_owned_ephemeral_forward_and_cleans_up_on_failure() {
         let mut commands = Vec::<Vec<String>>::new();
-        let reply = query_usb_with("USB1", |args| {
+        let reply = query_usb_with("USB1", &Mutex::new(HashSet::new()), |args| {
             commands.push(args.iter().map(|arg| arg.to_string()).collect());
             match args {
                 ["-s", "USB1", "get-state"] => Some("device".into()),
@@ -980,17 +1271,19 @@ mod tests {
                 ["-s", "USB1", "forward", "--remove", "tcp:49152"] => Some(String::new()),
                 _ => panic!("unexpected {args:?}"),
             }
-        }, |addr| {
+        }, |addr,stable| {
+            assert!(!stable);
             assert_eq!(addr, "127.0.0.1:49152".parse().unwrap());
             None
         });
         assert!(reply.is_none());
         assert_eq!(commands.len(), 4);
-        let caps = query_usb_with("USB1", |args| match args {
+        let caps = query_usb_with("USB1", &Mutex::new(HashSet::new()), |args| match args {
             ["-s", "USB1", "get-state"] => Some("device".into()),
             ["forward", "--list"] => Some("USB1 tcp:9552 tcp:9552".into()),
             _ => panic!("existing forward must not be modified: {args:?}"),
-        }, |addr| {
+        }, |addr,stable| {
+            assert!(stable);
             assert_eq!(addr, "127.0.0.1:9552".parse().unwrap());
             Capabilities::parse("STAT:HDR_TYPES=2;HEVC_MAIN10=1")
         }).unwrap();
@@ -1033,6 +1326,296 @@ mod tests {
         assert_eq!(probe.tick(root, false, false, now), Some(false));
         assert!(!probe.needs_inspect(root, now + Duration::from_millis(500)));
         assert!(probe.needs_inspect(root, now + DOVI_INSPECT_INTERVAL));
+    }
+
+    #[test]
+    fn tcp_probe_rejects_truncated_or_oversized_status() {
+        for response in [b"STAT:HDR_TYPES=2;HEVC_MAIN10=1".to_vec(), {
+            let mut v = b"STAT:HDR_TYPES=2;HEVC_MAIN10=1;".to_vec();
+            v.resize(4096, b'x'); v.push(b'\n'); v
+        }] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            let worker = thread::spawn(move || {
+                let (mut client, _) = listener.accept().unwrap();
+                let mut request = [0; 9]; client.read_exact(&mut request).unwrap();
+                let _ = client.write_all(&response);
+            });
+            assert!(query_tcp(address).is_none());
+            worker.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn usb_failed_ephemeral_remove_has_no_capability_result() {
+        let uncertain = Mutex::new(HashSet::new());
+        let reply = query_usb_with("USB1", &uncertain, |args| match args {
+            ["-s", "USB1", "get-state"] => Some("device".into()),
+            ["forward", "--list"] => Some(String::new()),
+            ["-s", "USB1", "forward", "--no-rebind", "tcp:0", "tcp:9552"] => Some("49152".into()),
+            ["-s", "USB1", "forward", "--remove", "tcp:49152"] => None,
+            _ => panic!("unexpected {args:?}"),
+        }, |_,_| Capabilities::parse("STAT:HDR_TYPES=2;HEVC_MAIN10=1"));
+        assert!(reply.is_none() && uncertain.lock().unwrap().contains("USB1"));
+        assert!(query_usb_with("USB1", &uncertain, |args| match args {
+            ["-s", "USB1", "get-state"] => Some("device".into()),
+            ["forward", "--list"] => Some(String::new()),
+            _ => panic!("must not allocate more forwards: {args:?}"),
+        }, |_,_| panic!("uncertain forward must not be queried")).is_none());
+        // A different physical serial still gets a normal owned temporary forward.
+        assert!(query_usb_with("USB2", &uncertain, |args| match args {
+            ["-s", "USB2", "get-state"] => Some("device".into()),
+            ["forward", "--list"] => Some(String::new()),
+            ["-s", "USB2", "forward", "--no-rebind", "tcp:0", "tcp:9552"] => Some("49153".into()),
+            ["-s", "USB2", "forward", "--remove", "tcp:49153"] => Some(String::new()),
+            _ => panic!("unexpected other-device command: {args:?}"),
+        }, |addr,stable| {
+            assert!(!stable);
+            assert_eq!(addr, "127.0.0.1:49153".parse().unwrap());
+            Capabilities::parse("STAT:HDR_TYPES=2;HEVC_MAIN10=1")
+        }).is_some());
+        // An explicitly verified shared mapping on the fenced serial is safe to use;
+        // it must not clear the fence or allocate/modify forwards.
+        assert!(query_usb_with("USB1", &uncertain, |args| match args {
+            ["-s", "USB1", "get-state"] => Some("device".into()),
+            ["forward", "--list"] => Some("USB1 tcp:9552 tcp:9552".into()),
+            _ => panic!("must not modify verified forward: {args:?}"),
+        }, |addr,stable| {
+            assert!(stable);
+            assert_eq!(addr, "127.0.0.1:9552".parse().unwrap());
+            Capabilities::parse("STAT:HDR_TYPES=2;HEVC_MAIN10=1")
+        }).is_some());
+        assert_eq!(*uncertain.lock().unwrap(), HashSet::from(["USB1".to_owned()]));
+    }
+
+    #[test]
+    fn failed_or_malformed_forward_is_fenced_but_skipped_allocation_is_not() {
+        let fence=Mutex::new(HashSet::new());
+        for (serial,allocation,blocked) in [
+            ("FAIL",AdbRun::Failed,true),
+            ("BAD",AdbRun::Output("unexpected port".into()),true),
+            ("SHARED",AdbRun::Output(PHONE_PORT.to_string()),true),
+            ("SKIPPED",AdbRun::Skipped,false),
+        ] {
+            let mut allocation=Some(allocation);
+            let mut attempts=0;
+            assert!(query_usb_with_outcome(serial,&fence,|args|match args {
+                ["-s",selected,"get-state"] if *selected==serial=>AdbRun::Output("device".into()),
+                ["forward","--list"]=>AdbRun::Output(String::new()),
+                ["-s",selected,"forward","--no-rebind","tcp:0","tcp:9552"] if *selected==serial=>{
+                    attempts+=1;allocation.take().unwrap()
+                },
+                _=>panic!("unexpected mutation"),
+            },|_,_|panic!("unknown forwarded port")).is_none());
+            assert_eq!(attempts,1);
+            assert_eq!(forward_uncertain(&fence,serial),blocked);
+        }
+        assert!(!forward_uncertain(&fence,"OTHER"));
+        // Failed read-only list must not allocate a blind temporary forward.
+        assert!(query_usb_with_outcome("OTHER",&fence,|args|match args {
+            ["-s","OTHER","get-state"]=>AdbRun::Output("device".into()),
+            ["forward","--list"]=>AdbRun::Failed,
+            _=>panic!("unverified list must not mutate"),
+        },|_,_|panic!("no verified port")).is_none());
+        assert!(!forward_uncertain(&fence,"OTHER"));
+    }
+
+    #[test]
+    fn transient_pause_retains_selected_hello_schedule_but_never_canceled_caps() {
+        let key=PhoneKey::Usb{serial:"TEST_PAUSE".into()};
+        let now=Instant::now();let address="127.0.0.1:9552".parse().unwrap();
+        let mut probe=Probe::default();probe.cache.select(Some(key.clone()));
+        probe.tcp.address=Some(address);probe.tcp.defer_hello(now,false);
+        probe.tick_controlled(Some(key.clone()),now,PathBuf::new(),false,false);
+        assert_eq!(probe.tcp.hello_after,Some(now+Duration::from_secs(4)));
+        // Simulate cancellation while a worker owns the same cooldown. No ADB
+        // command, socket or thread is needed to exercise result adoption.
+        let tcp=std::mem::take(&mut probe.tcp);let (tx,rx)=mpsc::sync_channel(1);
+        probe.pending=Some(rx);probe.pending_cancel=Some(Arc::new(ProbeCancel::default()));
+        assert!(tx.send((probe.generation,key.clone(),now,Capabilities::parse("STAT:HDR_TYPES=2;HEVC_MAIN10=1"),tcp)).is_ok());
+        assert!(probe.tick_controlled(Some(key.clone()),now,PathBuf::new(),false,false).is_none());
+        assert_eq!(probe.tcp.hello_after,Some(now+Duration::from_secs(4)));
+        assert_eq!(probe.tcp.hello_failures,1);assert!(probe.cache.sample.is_none());
+        probe.tick_controlled(Some(PhoneKey::Usb{serial:"OTHER_PAUSE".into()}),now,PathBuf::new(),false,false);
+        assert!(probe.tcp.hello_after.is_none());assert_eq!(probe.tcp.hello_failures,0);
+    }
+
+    #[test]
+    fn usb_state_and_list_failure_keep_hello_cooldown_without_touching_device() {
+        let now=Instant::now();let fence=Mutex::new(HashSet::new());let cancel=ProbeCancel::default();
+        let mut tcp=PhoneTcp::default();tcp.address=Some("127.0.0.1:9552".parse().unwrap());tcp.defer_hello(now,false);
+        for state_ok in [false,true] {
+            assert!(query_usb_poll_with("TEST_USB",&fence,Some(&mut tcp),&cancel,|args|match args {
+                ["-s","TEST_USB","get-state"] if state_ok=>AdbRun::Output("device".into()),
+                ["-s","TEST_USB","get-state"]|["forward","--list"]=>AdbRun::Failed,
+                _=>panic!("failed read-only probe must not allocate"),
+            }).is_none());
+            assert_eq!(tcp.hello_after,Some(now+Duration::from_secs(4)));assert_eq!(tcp.hello_failures,1);
+        }
+        assert!(!forward_uncertain(&fence,"TEST_USB"));
+    }
+
+    #[test]
+    fn failed_hello_connect_never_immediately_retries_same_endpoint() {
+        let mut tcp=PhoneTcp::default();let now=Instant::now();let cancel=ProbeCancel::default();
+        let address="127.0.0.1:1".parse().unwrap();let mut attempts=0;
+        assert!(tcp.query_at_with_connect(address,&cancel,now,|_,_,_|{attempts+=1;None}).is_none());
+        assert_eq!(attempts,1);assert_eq!(tcp.hello_after,Some(now+Duration::from_secs(4)));
+    }
+
+    fn expect_command(stream:&mut TcpStream,cmd:&[u8]) {
+        stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut received=vec![0;cmd.len()];
+        stream.read_exact(&mut received).unwrap();
+        assert_eq!(received,cmd);
+    }
+    const MOCK_STAT:&[u8]=b"STAT:HDR_TYPES=2;HEVC_MAIN10=1;HDR10PLUS_DECODE=0\n";
+
+    #[test]
+    fn tcp_keepalive_reuses_only_negotiated_selected_stream_and_closes_on_reset() {
+        let listener=std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address=listener.local_addr().unwrap();
+        let worker=thread::spawn(move || {
+            let (mut client,_)=listener.accept().unwrap();
+            expect_command(&mut client,b"HELLO_V2\n");
+            client.write_all(b"KEEP").unwrap();client.write_all(b"ALIVE\n").unwrap();
+            for _ in 0..2 {
+                expect_command(&mut client,b"GET_STAT\n");
+                client.write_all(MOCK_STAT).unwrap();
+            }
+            // Explicit selection reset must close the retained stream.
+            let mut end=[0u8;1];assert_eq!(client.read(&mut end).unwrap(),0);
+        });
+        let mut probe=Probe::default();
+        for _ in 0..2 {
+            assert!(probe.tcp.query(address,&ProbeCancel::default()).unwrap().supports_mode("hevc_hdr10"));
+        }
+        assert!(probe.tcp.live.is_some());
+        probe.clear_selection();
+        assert!(probe.tcp.live.is_none()&&probe.tcp.address.is_none());
+        worker.join().unwrap();
+    }
+    #[test]
+    fn tcp_keepalive_busy_recovers_after_cooldown_without_poll_handshake_storm() {
+        let listener=std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address=listener.local_addr().unwrap();
+        let worker=thread::spawn(move || {
+            let (mut first,_)=listener.accept().unwrap();
+            expect_command(&mut first,b"HELLO_V2\n");first.write_all(b"HELLO_V2:UNAVAILABLE\n").unwrap();
+            let mut end=[0u8;1];assert_eq!(first.read(&mut end).unwrap(),0);
+            for _ in 0..2 {
+                let (mut legacy,_)=listener.accept().unwrap();
+                expect_command(&mut legacy,b"GET_STAT\n");legacy.write_all(MOCK_STAT).unwrap();
+            }
+            // After the synthetic scheduling clock advances, a newly available
+            // persistent slot is negotiated and reused on the same connection.
+            let (mut modern,_)=listener.accept().unwrap();
+            expect_command(&mut modern,b"HELLO_V2\n");modern.write_all(b"KEEPALIVE\n").unwrap();
+            for _ in 0..2 {expect_command(&mut modern,b"GET_STAT\n");modern.write_all(MOCK_STAT).unwrap();}
+        });
+        let mut tcp=PhoneTcp::default();let now=Instant::now();
+        assert!(tcp.query_at(address,&ProbeCancel::default(),now).is_some());
+        assert_eq!(tcp.hello_after,Some(now+Duration::from_secs(4)));
+        assert!(tcp.query_at(address,&ProbeCancel::default(),now+Duration::from_secs(2)).is_some());
+        assert!(tcp.live.is_none());
+        assert!(tcp.query_at(address,&ProbeCancel::default(),now+Duration::from_secs(4)).is_some());
+        assert!(tcp.live.is_some()&&tcp.hello_after.is_none()&&tcp.hello_failures==0);
+        assert!(tcp.query_at(address,&ProbeCancel::default(),now+Duration::from_secs(5)).is_some());
+        worker.join().unwrap();
+    }
+    #[test]
+    fn tcp_keepalive_actual_legacy_stat_is_slowly_reprobed_not_permanently_latched() {
+        let listener=std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address=listener.local_addr().unwrap();
+        let worker=thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut first,_)=listener.accept().unwrap();
+                expect_command(&mut first,b"HELLO_V2\n");first.write_all(MOCK_STAT).unwrap();
+                let mut end=[0u8;1];assert_eq!(first.read(&mut end).unwrap(),0);
+                let (mut legacy,_)=listener.accept().unwrap();
+                expect_command(&mut legacy,b"GET_STAT\n");legacy.write_all(MOCK_STAT).unwrap();
+            }
+        });
+        let mut tcp=PhoneTcp::default();let now=Instant::now();
+        assert!(tcp.query_at(address,&ProbeCancel::default(),now).is_some());
+        assert_eq!(tcp.hello_after,Some(now+Duration::from_secs(60)));
+        assert!(tcp.query_at(address,&ProbeCancel::default(),now+Duration::from_secs(60)).is_some());
+        assert_eq!(tcp.hello_after,Some(now+Duration::from_secs(120)));
+        worker.join().unwrap();
+    }
+    #[test]
+    fn tcp_failed_negotiations_backoff_is_bounded_even_without_fallback_success() {
+        let listener=std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address=listener.local_addr().unwrap();
+        let worker=thread::spawn(move || {
+            let (mut first,_)=listener.accept().unwrap();
+            expect_command(&mut first,b"HELLO_V2\n");first.write_all(b"malformed\n").unwrap();
+            let (mut fallback,_)=listener.accept().unwrap();
+            expect_command(&mut fallback,b"GET_STAT\n");
+            let _=fallback.shutdown(Shutdown::Both);
+            let (mut only_stat,_)=listener.accept().unwrap();
+            expect_command(&mut only_stat,b"GET_STAT\n");only_stat.write_all(MOCK_STAT).unwrap();
+        });
+        let mut tcp=PhoneTcp::default();let now=Instant::now();
+        assert!(tcp.query_at(address,&ProbeCancel::default(),now).is_none());
+        assert_eq!(tcp.hello_after,Some(now+Duration::from_secs(4)));
+        assert!(tcp.query_at(address,&ProbeCancel::default(),now+Duration::from_secs(1)).is_some());
+        worker.join().unwrap();
+        for secs in [8,16,30,30,30] {
+            tcp.defer_hello(now,false);assert_eq!(tcp.hello_after,Some(now+Duration::from_secs(secs)));
+        }
+        tcp.reset();assert!(tcp.hello_after.is_none()&&tcp.hello_failures==0);
+    }
+    #[test]
+    fn tcp_hello_timeout_uses_one_fresh_stat_with_transient_cooldown() {
+        let listener=std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address=listener.local_addr().unwrap();
+        let worker=thread::spawn(move || {
+            let (mut delayed,_)=listener.accept().unwrap();
+            expect_command(&mut delayed,b"HELLO_V2\n");
+            let mut end=[0u8;1];assert_eq!(delayed.read(&mut end).unwrap(),0);
+            let (mut fresh,_)=listener.accept().unwrap();
+            expect_command(&mut fresh,b"GET_STAT\n");fresh.write_all(MOCK_STAT).unwrap();
+        });
+        let mut tcp=PhoneTcp::default();let now=Instant::now();
+        assert!(tcp.query_at(address,&ProbeCancel::default(),now).is_some());
+        assert_eq!(tcp.hello_after,Some(now+Duration::from_secs(4)));
+        worker.join().unwrap();
+    }
+    #[test]
+    fn tcp_keepalive_eof_reconnects_with_new_negotiation() {
+        let listener=std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address=listener.local_addr().unwrap();
+        let worker=thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut client,_)=listener.accept().unwrap();
+                expect_command(&mut client,b"HELLO_V2\n");client.write_all(b"KEEPALIVE\n").unwrap();
+                expect_command(&mut client,b"GET_STAT\n");client.write_all(MOCK_STAT).unwrap();
+                let _=client.shutdown(Shutdown::Both);
+            }
+        });
+        let mut tcp=PhoneTcp::default();
+        assert!(tcp.query(address,&ProbeCancel::default()).is_some());
+        assert!(tcp.query(address,&ProbeCancel::default()).is_some());
+        worker.join().unwrap();
+    }
+    #[test]
+    fn tcp_pending_selection_cancel_interrupts_read_and_does_not_fallback() {
+        let listener=std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address=listener.local_addr().unwrap();
+        let (ready_tx,ready_rx)=mpsc::channel();
+        let server=thread::spawn(move || {
+            let (mut client,_)=listener.accept().unwrap();
+            expect_command(&mut client,b"HELLO_V2\n");ready_tx.send(()).unwrap();
+            let mut end=[0u8;1];assert_eq!(client.read(&mut end).unwrap(),0);
+        });
+        let cancel=Arc::new(ProbeCancel::default());let worker_cancel=Arc::clone(&cancel);
+        let worker=thread::spawn(move || PhoneTcp::default().query(address,&worker_cancel));
+        ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let mut probe=Probe::default();probe.pending_cancel=Some(cancel);
+        probe.clear_selection();
+        assert!(worker.join().unwrap().is_none());
+        server.join().unwrap();
     }
 
     #[test]
