@@ -297,5 +297,52 @@ int main(int argc, char** argv) {
     assert(pixel(dst,379,800)==17 && pixel(dst,380,800)==0);
     assert(pixel(dst,382,800)==50 && pixel(dst,1080+382,800)==50);
     assert(pixel(dst,700,800)==17 && pixel(dst,1080+700,800)==223);
+    // Verify CopyStereoRgba clears exposed strips completely without stale sentinel bytes.
+    std::fill(dst.begin(), dst.end(), std::uint8_t{0xAB});
+    CopyStereoRgba(dst.data(), src.data(), kStereoWidth, kStereoHeight, kStereoPitch, 60);
+    for (int y = 0; y < kEyeHeight; ++y) {
+        assert(pixel(dst, 0, y) == 17 && pixel(dst, kEyeWidth - 61, y) == 17);
+        for (int x = kEyeWidth - 60; x < kEyeWidth + 60; ++x) assert(dst[std::size_t(y)*kStereoPitch + x*4] == 0 && dst[std::size_t(y)*kStereoPitch + x*4 + 3] == 0);
+        assert(pixel(dst, kEyeWidth + 60, y) == 223 && pixel(dst, kStereoWidth - 1, y) == 223);
+    }
+    // Poison the whole frame and compare every RGBA byte against an
+    // independent destination-to-source model, including padding and crop.
+    const std::pair<int,int> sizes[] = {{1920,999}, {2400,1201}, {2,1}, {kStereoWidth,kStereoHeight}};
+    for (const auto& size : sizes) {
+        const int width=size.first, height=size.second, pitch=width*4+32;
+        std::vector<std::uint8_t> padded(std::size_t(pitch)*height, 0xCD);
+        fillEyes(padded,width,height,pitch);
+        for (int shift : {-120,0,120}) {
+            std::fill(dst.begin(),dst.end(),std::uint8_t{0xAB});
+            CopyStereoRgba(dst.data(),padded.data(),width,height,pitch,shift);
+            for (int y=0;y<kEyeHeight;++y) {
+                const int sy=y-(kEyeHeight-height)/2;
+                for (int x=0;x<kStereoWidth;++x) {
+                    const int eye=x/kEyeWidth;
+                    const int sx=x%kEyeWidth-(kEyeWidth-width/2)/2-(eye==0?-shift:shift);
+                    const std::uint8_t expected=(sy>=0 && sy<height && sx>=0 && sx<width/2)
+                        ? static_cast<std::uint8_t>(eye==0?17:223) : 0;
+                    const auto offset=std::size_t(y)*kStereoPitch+x*4;
+                    assert(dst[offset]==expected && dst[offset+1]==expected &&
+                           dst[offset+2]==expected && dst[offset+3]==expected);
+                }
+            }
+        }
+    }
+    // Verify DrawStereoCamera full-frame clears letterbox bands completely with opaque alpha inside.
+    std::fill(dst.begin(), dst.end(), std::uint8_t{0xCD});
+    std::vector<std::uint8_t> camAlpha(kCameraRgbaBytes, 50);
+    for (std::size_t i = 3; i < camAlpha.size(); i += 4) camAlpha[i] = 17;
+    DrawStereoCamera(dst.data(), camAlpha.data(), false);
+    assert(pixel(dst, 0, 0) == 0 && dst[3] == 0 && pixel(dst, 2159, 1079) == 0);
+    assert(pixel(dst, 540, kCameraFullY) == 50 && dst[std::size_t(kCameraFullY)*kStereoPitch + 540*4 + 3] == 255);
+    assert(pixel(dst, 1620, kCameraFullY + kCameraFullHeight - 1) == 50);
+    // Verify DrawStereoCamera PIP border on top, bottom, left, right edges and interior.
+    CopyStereoRgba(dst.data(), src.data(), kStereoWidth, kStereoHeight, kStereoPitch, 0);
+    DrawStereoCamera(dst.data(), camera.data(), true);
+    assert(dst[std::size_t(kCameraPipY)*kStereoPitch + (kCameraPipX + 10)*4 + 1] == 242);
+    assert(dst[std::size_t(kCameraPipY + kCameraPipHeight - 1)*kStereoPitch + (kCameraPipX + 10)*4 + 2] == 254);
+    assert(dst[std::size_t(kCameraPipY + 10)*kStereoPitch + (kCameraPipX + kCameraPipWidth - 1)*4 + 1] == 242);
+    assert(dst[std::size_t(kCameraPipY + 10)*kStereoPitch + (kCameraPipX + 10)*4 + 0] == 50);
     std::puts("square stereo: copy, pitch, padding, IPD and camera geometry pass");
 }

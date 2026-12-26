@@ -55,11 +55,22 @@ class Producer {
     uint64_t claimSinceMs=0;
     LONG64 sequence=0;
     uint32_t next=0;
+
+    void CloseLocked() {
+        if(state){Store32(&state->status,kStopped);UnmapViewOfFile(state);state=nullptr;}
+        for(uint32_t i=0;i<kSlots;i++){
+            if(handles[i]){CloseHandle(handles[i]);handles[i]=nullptr;}
+            rtvs[i].Reset();mutexes[i].Reset();textures[i].Reset();
+        }
+        if(mapping){CloseHandle(mapping);mapping=nullptr;}
+        activePid=claimPid=0;claimSinceMs=0;sequence=0;next=0;
+        retryAfterMs=GetTickCount64()+1000;
+    }
 public:
     ~Producer(){Close();}
     static bool Exact(ID3D11Texture2D* source) {
         if(!source)return false;D3D11_TEXTURE2D_DESC d{};source->GetDesc(&d);
-        return d.Width==kWidth && d.Height==kHeight && d.Format==kFormat && d.ArraySize==1 && d.MipLevels==1 &&
+        return d.Width==kWidth && d.Height==kHeight && d.Format==static_cast<DXGI_FORMAT>(kFormat) && d.ArraySize==1 && d.MipLevels==1 &&
             d.SampleDesc.Count==1 && d.SampleDesc.Quality==0;
     }
     bool Init(ID3D11Device* device,uint64_t epoch) {
@@ -78,7 +89,7 @@ public:
         if(!mapping)return false;
         if(GetLastError()==ERROR_ALREADY_EXISTS){CloseHandle(mapping);mapping=nullptr;return false;}
         state=(State*)MapViewOfFile(mapping,FILE_MAP_READ|FILE_MAP_WRITE,0,0,sizeof(State));
-        if(!state)return false;
+        if(!state){CloseLocked();return false;}
         ZeroMemory(state,sizeof(State));
         state->magic=kMagic;state->version=kVersion;state->bytes=sizeof(State);state->slotCount=kSlots;
         state->width=kWidth;state->height=kHeight;state->format=kFormat;state->producerPid=GetCurrentProcessId();
@@ -94,7 +105,7 @@ public:
                 FAILED(textures[i].As(&mutexes[i]))||FAILED(textures[i].As(&resource))||
                 FAILED(device->CreateRenderTargetView(textures[i].Get(),nullptr,&rtvs[i]))||
                 FAILED(resource->CreateSharedHandle(&sec.sa,DXGI_SHARED_RESOURCE_READ|DXGI_SHARED_RESOURCE_WRITE,name,&handles[i]))){
-                Store32(&state->status,kStopped);return false;
+                CloseLocked();return false;
             }
         }
         Store64(&state->producerHeartbeatMs,GetTickCount64());
@@ -110,14 +121,7 @@ public:
     }
     void Close() {
         std::lock_guard<std::mutex> lk(mapLock);
-        if(state){Store32(&state->status,kStopped);UnmapViewOfFile(state);state=nullptr;}
-        for(uint32_t i=0;i<kSlots;i++){
-            if(handles[i]){CloseHandle(handles[i]);handles[i]=nullptr;}
-            rtvs[i].Reset();mutexes[i].Reset();textures[i].Reset();
-        }
-        if(mapping){CloseHandle(mapping);mapping=nullptr;}
-        activePid=claimPid=0;claimSinceMs=0;sequence=0;next=0;
-        retryAfterMs=GetTickCount64()+1000;
+        CloseLocked();
     }
     LONG Status() {return state?Load32(&state->status):kInitializing;} // capture thread
     bool HasMapping() {return mapping!=nullptr;} // capture thread
@@ -148,7 +152,8 @@ public:
     }
     // Never block on output ring or SteamVR source texture key. Source lacking
     // keyed mutex follows existing producer's non-keyed path.
-    bool Copy(ID3D11DeviceContext* ctx,ID3D11Texture2D* source,uint64_t epoch,int viewportShift=0) {
+    bool Copy(ID3D11DeviceContext* ctx,ID3D11Texture2D* source,uint64_t epoch,int viewportShift=0,
+              bool sourceKeyChecked=false,IDXGIKeyedMutex* cachedSourceKey=nullptr) {
         const bool black=(epoch&1)!=0;
         if(!state||Load32(&state->status)!=kActive||uint64_t(Load64(&state->epoch))!=epoch||
             (black?source!=nullptr:!Exact(source)))return false;
@@ -157,15 +162,24 @@ public:
             HRESULT hr=mutexes[i]->AcquireSync(0,0);
             if(hr==WAIT_TIMEOUT)continue;
             if(hr!=S_OK){Stop();return false;} // abandoned is fatal
-            Microsoft::WRL::ComPtr<IDXGIKeyedMutex> sourceKey;
-            HRESULT qhr=source?source->QueryInterface(IID_PPV_ARGS(&sourceKey)):E_NOINTERFACE;
-            if(SUCCEEDED(qhr)&&sourceKey){
+            Microsoft::WRL::ComPtr<IDXGIKeyedMutex> queriedSourceKey;
+            IDXGIKeyedMutex* sourceKey=nullptr;
+            if(source){
+                if(sourceKeyChecked){
+                    sourceKey=cachedSourceKey;
+                }else{
+                    HRESULT qhr=source->QueryInterface(IID_PPV_ARGS(&queriedSourceKey));
+                    if(SUCCEEDED(qhr)&&queriedSourceKey)sourceKey=queriedSourceKey.Get();
+                    else if(qhr!=E_NOINTERFACE){mutexes[i]->ReleaseSync(0);Stop();return false;}
+                }
+            }
+            if(sourceKey){
                 hr=sourceKey->AcquireSync(0,0);
                 if(hr!=S_OK){
                     if(mutexes[i]->ReleaseSync(0)!=S_OK || hr!=WAIT_TIMEOUT)Stop();
                     InterlockedIncrement64(&state->ringDrops);return false;
                 }
-            }else if(qhr!=E_NOINTERFACE){mutexes[i]->ReleaseSync(0);Stop();return false;}
+            }
             // Exact RGBA stereo shift is two clipped GPU copies onto black.
             // No staging texture or CPU readback is needed for either eye.
             viewportShift=vrfusion::ClampViewportShift(viewportShift);

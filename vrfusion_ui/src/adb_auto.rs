@@ -2,10 +2,9 @@ use std::{
     io,
     net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
-    process::{Command, Output, Stdio},
     sync::{mpsc, Arc, Mutex},
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -60,13 +59,7 @@ impl Target {
             });
         }
         // USB IDs are only matched literally and never passed to adb connect.
-        (!value.is_empty()
-            && value.len() <= 128
-            && !value.starts_with('-')
-            && value
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')))
-        .then(|| Self {
+        crate::valid_usb_serial(value).then(|| Self {
             serial: value.to_owned(),
             ip: None,
             discover_port: false,
@@ -102,7 +95,7 @@ impl AdbAuto {
 
     pub(crate) fn set_target(&self, value: &str) {
         let value = value.trim();
-        let mut state = self.state.lock().unwrap();
+        let mut state = crate::lock_unpoisoned(&self.state);
         if value == state.target_text {
             return;
         }
@@ -120,7 +113,7 @@ impl AdbAuto {
     }
 
     pub(crate) fn retry_now(&self) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = crate::lock_unpoisoned(&self.state);
         if state.target.is_some() {
             state.revision = state.revision.wrapping_add(1);
             state.status = Status::Waiting;
@@ -129,13 +122,13 @@ impl AdbAuto {
     }
 
     pub(crate) fn status(&self) -> Status {
-        self.state.lock().unwrap().status.clone()
+        crate::lock_unpoisoned(&self.state).status.clone()
     }
 }
 
 impl Drop for AdbAuto {
     fn drop(&mut self) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = crate::lock_unpoisoned(&self.state);
         state.revision = state.revision.wrapping_add(1);
         state.target = None;
     }
@@ -152,7 +145,7 @@ fn worker(adb: PathBuf, state: Arc<Mutex<State>>, wake: mpsc::Receiver<()>) {
         // Collapse queued retries. The authoritative target is always the latest one.
         while wake.try_recv().is_ok() {}
         let (new_revision, target) = {
-            let state = state.lock().unwrap();
+            let state = crate::lock_unpoisoned(&state);
             (state.revision, state.target.clone())
         };
         if new_revision != revision {
@@ -166,7 +159,7 @@ fn worker(adb: PathBuf, state: Arc<Mutex<State>>, wake: mpsc::Receiver<()>) {
             continue;
         };
         let status = probe_target(&target, |args| {
-            if state.lock().unwrap().revision != revision {
+            if crate::lock_unpoisoned(&state).revision != revision {
                 return Err(io::Error::new(
                     io::ErrorKind::Interrupted,
                     "ADB target changed",
@@ -183,7 +176,7 @@ fn worker(adb: PathBuf, state: Arc<Mutex<State>>, wake: mpsc::Receiver<()>) {
             delay
         };
         {
-            let mut state = state.lock().unwrap();
+            let mut state = crate::lock_unpoisoned(&state);
             if state.revision != revision {
                 continue;
             }
@@ -353,44 +346,14 @@ fn parse_battery(text: &str) -> (Option<i32>, bool) {
 }
 
 fn run_adb(adb: &Path, args: &[&str]) -> io::Result<Reply> {
-    let mut command = Command::new(adb);
-    command
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
-    let mut child = command.spawn()?;
-    let deadline = Instant::now() + Duration::from_secs(6);
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(25)),
-            result => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(result.err().unwrap_or_else(|| {
-                    io::Error::new(io::ErrorKind::TimedOut, "ADB command timed out")
-                }));
-            }
-        }
-    }
-    let Output {
-        status,
-        stdout,
-        stderr,
-    } = child.wait_with_output()?;
-    let mut text = String::from_utf8_lossy(&stdout).into_owned();
-    if !stderr.is_empty() {
+    let out = crate::run_process_with_timeout(adb, args, Duration::from_secs(6), true)?;
+    let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
+    if !out.stderr.is_empty() {
         text.push('\n');
-        text.push_str(&String::from_utf8_lossy(&stderr));
+        text.push_str(&String::from_utf8_lossy(&out.stderr));
     }
     Ok(Reply {
-        success: status.success(),
+        success: out.status.success(),
         text,
     })
 }

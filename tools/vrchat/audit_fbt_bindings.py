@@ -83,11 +83,17 @@ def main(argv=None):
     log = args.log
     if log is None:
         folder = Path.home() / "AppData/LocalLow/VRChat/VRChat"
-        candidates = sorted(folder.glob("output_log_*.txt"), key=lambda p: p.stat().st_mtime, reverse=True)
-        if not candidates:
+        stamped = []
+        for candidate in folder.glob("output_log_*.txt"):
+            try:
+                stamped.append((candidate.stat().st_mtime, candidate))
+            except OSError:
+                continue
+        if not stamped:
             print(json.dumps({"status": "no_log"}))
             return 2
-        log = candidates[0]
+        stamped.sort(key=lambda item: item[0], reverse=True)
+        log = stamped[0][1]
     try:
         with log.open("r", encoding="utf-8-sig", errors="replace") as stream:
             result = audit(stream)

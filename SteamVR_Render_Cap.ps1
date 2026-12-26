@@ -66,10 +66,12 @@ function Enter-RenderCapMutex([scriptblock]$Heartbeat) {
 }
 
 function Test-RenderCapOwner($Record) {
+    $p=$null
     try {
         $p=Get-Process -Id ([int]$Record.OwnerPid) -ErrorAction Stop
         return ($p.StartTime.ToUniversalTime().Ticks.ToString() -ceq [string]$Record.OwnerTicks)
     } catch { return $false }
+    finally { if ($p) { $p.Dispose() } }
 }
 
 function Read-RenderCapJournal($Paths) {
@@ -105,7 +107,8 @@ function Restore-RenderCapOffline($Paths,$Record) {
     $tmp=Join-Path $dir ('vrfusion-cap-'+[Guid]::NewGuid().ToString('N')+'.tmp')
     $bak=Join-Path $dir ('vrfusion-cap-'+[Guid]::NewGuid().ToString('N')+'.bak')
     try {
-        [IO.File]::WriteAllText($tmp,($snapshot.Json | ConvertTo-Json -Depth 100),[Text.UTF8Encoding]::new($false))
+        $expected=$snapshot.Json | ConvertTo-Json -Depth 100
+        [IO.File]::WriteAllText($tmp,$expected,[Text.UTF8Encoding]::new($false))
         if ([IO.File]::ReadAllText($Paths.Config) -cne $snapshot.Text -or
                 (Get-Process -Name 'vrserver','vrcompositor','vrmonitor' -ErrorAction SilentlyContinue)) {
             throw 'SteamVR settings changed during restore; lease retained for retry.'
@@ -114,7 +117,6 @@ function Restore-RenderCapOffline($Paths,$Record) {
         if ([IO.File]::ReadAllText($bak) -cne $snapshot.Text) {
             # File.Replace captured a concurrent editor's previous content;
             # put it back only if our just-written content is still current.
-            $expected=$snapshot.Json | ConvertTo-Json -Depth 100
             if ([IO.File]::ReadAllText($Paths.Config) -ceq $expected) {
                 # Windows PowerShell may bind $null to an empty backup
                 # path for File.Replace. Use a distinct owned backup and
@@ -176,9 +178,12 @@ function Recover-RenderCapLease($Paths, [switch]$CurrentOwner, $Api=$null, [scri
 function Start-RenderCapWatchdog($Paths,[scriptblock]$Heartbeat) {
     $script=Join-Path $PSScriptRoot 'SteamVR_Render_Cap_Watchdog.ps1'
     if (!(Test-Path -LiteralPath $script -PathType Leaf)) { throw 'SteamVR render ceiling recovery watchdog missing.' }
-    $shell=(Get-Process -Id $PID -ErrorAction Stop).Path
-    $ticks=(Get-Process -Id $PID).StartTime.ToUniversalTime().Ticks
-    $arguments=@('-NoProfile','-NonInteractive','-File',('"' + $script + '"'),'-OwnerPid',[string]$PID,'-OwnerTicks',[string]$ticks)
+    $self=Get-Process -Id $PID -ErrorAction Stop
+    try {
+        $shell=$self.Path
+        $ticks=$self.StartTime.ToUniversalTime().Ticks
+    } finally { $self.Dispose() }
+    $arguments=@('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',('"' + $script + '"'),'-OwnerPid',[string]$PID,'-OwnerTicks',[string]$ticks)
     $ready=Join-Path (Split-Path -Parent $Paths.Journal) ("render-cap-watchdog-$PID-$ticks.ready")
     if ([IO.File]::Exists($ready)) { [IO.File]::Delete($ready) }
     $watch=Start-Process -FilePath $shell -ArgumentList $arguments -WindowStyle Hidden -PassThru
@@ -208,18 +213,22 @@ function Start-VrfusionRenderCapLease([int]$PhoneEyeCap,[scriptblock]$Heartbeat)
     $api=$null; $journalWritten=$false
     try {
         $clock=[Diagnostics.Stopwatch]::StartNew()
+        $lastApiError=$null
         while (!(Test-Cancelled) -and $clock.ElapsedMilliseconds -lt 5000) {
             Invoke-RenderCapHeartbeat $Heartbeat
             try {
                 $api=Open-RenderCapApi $paths
                 if ($api -and $api.IsVrfusionHmd()) { break }
-            } catch {}
+            } catch { $lastApiError=$_.Exception.Message }
             if ($api) { $api.Dispose(); $api=$null }
             Start-Sleep -Milliseconds 100
         }
         Invoke-RenderCapHeartbeat $Heartbeat
         if (Test-Cancelled) { return }
-        if (!$api -or !$api.IsVrfusionHmd()) { throw 'Active headset is not verified VRFusion; no global SteamVR render setting changed.' }
+        if (!$api -or !$api.IsVrfusionHmd()) {
+            $detail=if ($lastApiError) { " Last error: $lastApiError" } else { '' }
+            throw "Active headset is not verified VRFusion; no global SteamVR render setting changed.$detail"
+        }
         $mutex=Enter-RenderCapMutex $Heartbeat
         try {
             Invoke-RenderCapHeartbeat $Heartbeat
@@ -230,8 +239,10 @@ function Start-VrfusionRenderCapLease([int]$PhoneEyeCap,[scriptblock]$Heartbeat)
                 $saved=Read-RenderCapFile $paths.Config
                 $expected=if($saved.Present){$saved.Value}else{(Read-RenderCapFile $paths.Default).Value}
                 if ($expected -ne $original) { throw 'SteamVR cap differs from saved/default settings; refusing to overwrite an untracked change.' }
+                $self=Get-Process -Id $PID -ErrorAction Stop
+                try { $ownerTicks=$self.StartTime.ToUniversalTime().Ticks.ToString() } finally { $self.Dispose() }
                 $r=@{Version=1;Config=$paths.Config;OriginalPresent=$saved.Present;Original=$original;Applied=$cap;
-                    OwnerPid=$PID;OwnerTicks=(Get-Process -Id $PID).StartTime.ToUniversalTime().Ticks.ToString()}
+                    OwnerPid=$PID;OwnerTicks=$ownerTicks}
                 Write-RenderCapJournal $paths $r; $journalWritten=$true
                 Start-RenderCapWatchdog $paths $Heartbeat
                 Invoke-RenderCapHeartbeat $Heartbeat

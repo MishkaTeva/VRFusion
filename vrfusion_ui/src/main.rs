@@ -2,13 +2,15 @@
 
 use eframe::egui;
 use std::borrow::Cow;
-use std::io::Write;
+use std::collections::VecDeque;
+use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, UdpSocket};
 use std::os::windows::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError};
-use std::process::Command;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -26,7 +28,117 @@ use adb_auto::{AdbAuto, Status as AdbStatus};
 use session_control::{Operation, Outcome, Status as SessionStatus};
 use telemetry::{DriverSample, FrameDeliveryPath};
 
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+pub(crate) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+pub(crate) fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub(crate) fn valid_usb_serial(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && !value.starts_with('-')
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
+// A child exit does not imply EOF: the ADB server or another descendant can
+// inherit the pipe's write handle. Never block waiting for that descendant.
+#[cfg(windows)]
+fn drain_available<R: Read + std::os::windows::io::AsRawHandle>(
+    reader: &mut Option<R>, out: &mut Vec<u8>, limit: usize,
+) -> std::io::Result<bool> {
+    use std::ffi::c_void;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn PeekNamedPipe(pipe: *mut c_void, buffer: *mut c_void, buffer_size: u32,
+            bytes_read: *mut u32, total_available: *mut u32, message_left: *mut u32) -> i32;
+    }
+    let Some(pipe) = reader.as_mut() else { return Ok(false); };
+    let mut available = 0u32;
+    let ok = unsafe { PeekNamedPipe(pipe.as_raw_handle(), std::ptr::null_mut(),
+        0, std::ptr::null_mut(), &mut available, std::ptr::null_mut()) };
+    if ok == 0 {
+        let err = std::io::Error::last_os_error();
+        // Broken, closing, or disconnected pipe: the writer has gone away.
+        if matches!(err.raw_os_error(), Some(109 | 232 | 233)) {
+            *reader = None;
+            return Ok(false);
+        }
+        return Err(err);
+    }
+    if available == 0 { return Ok(false); }
+    // This is the only reader; read no more than is already available.
+    let mut chunk = [0u8; 16 * 1024];
+    let take = chunk.len().min(available as usize);
+    let n = pipe.read(&mut chunk[..take])?;
+    if n == 0 {
+        *reader = None;
+        return Ok(false);
+    }
+    out.extend_from_slice(&chunk[..n.min(limit.saturating_sub(out.len()))]);
+    Ok(true)
+}
+
+/// Spawns a child, interleaves bounded stdout/stderr reads, and enforces a
+/// deadline even if its output pipes remain open in a descendant.
+pub(crate) fn run_process_with_timeout(
+    program: &Path,
+    args: &[&str],
+    timeout: Duration,
+    capture_stderr: bool,
+) -> std::io::Result<Output> {
+    const MAX_CAPTURE_BYTES: usize = 1024 * 1024;
+    let mut command = Command::new(program);
+    command
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(if capture_stderr { Stdio::piped() } else { Stdio::null() });
+    #[cfg(windows)]
+    command.creation_flags(CREATE_NO_WINDOW);
+    let mut child = command.spawn()?;
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let deadline = Instant::now() + timeout;
+    let result = (|| {
+        loop {
+            let status = child.try_wait()?;
+            if status.is_none() && Instant::now() >= deadline {
+                return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "command timed out"));
+            }
+            // Bound each pass independently so noisy stderr cannot starve stdout
+            // or prevent checking the child/deadline.
+            let stdout_progress = drain_available(&mut stdout_pipe, &mut stdout, MAX_CAPTURE_BYTES)?;
+            let stderr_progress = drain_available(&mut stderr_pipe, &mut stderr, MAX_CAPTURE_BYTES)?;
+            let progress = stdout_progress || stderr_progress;
+            if let Some(status) = status {
+                if !progress || Instant::now() >= deadline {
+                    return Ok(Output { status, stdout, stderr });
+                }
+            }
+            if !progress {
+                thread::sleep(deadline.saturating_duration_since(Instant::now())
+                    .min(Duration::from_millis(5)));
+            }
+        }
+    })();
+    if result.is_err() {
+        // Own only this Command child, not a daemon it may have started.
+        // Reap it if possible, with a bounded grace period, never an EOF join.
+        if matches!(child.try_wait(), Ok(None)) {
+            let _ = child.kill();
+            let reap_deadline = Instant::now() + Duration::from_millis(100);
+            while Instant::now() < reap_deadline && matches!(child.try_wait(), Ok(None)) {
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+    result
+}
 fn default_lang_en() -> bool {
     #[link(name = "kernel32")]
     extern "system" {
@@ -42,7 +154,28 @@ fn default_lang_en() -> bool {
 }
 
 const DRIVER_PORT: u16 = 9555;
-const PHONE_PORT: u16 = 9552;
+pub(crate) const PHONE_PORT: u16 = 9552;
+const DEFAULT_PAD_MAP: [i32; 16] = [8, 9, 3, 4, 2, 7, 10, 5, 11, 12, 0, 0, 0, 0, 1, 6];
+const VRCHAT_DPAD_PAD_MAP: [i32; 16] = [8, 9, 0, 0, 2, 7, 10, 5, 11, 12, 0, 3, 4, 0, 1, 6];
+const KINECT_TILT_MIN: i32 = -27;
+const KINECT_TILT_MAX: i32 = 27;
+const KINECT_HEIGHT_MIN: f32 = -2.0;
+const KINECT_HEIGHT_MAX: f32 = 2.0;
+const CFG_SAVE_DEBOUNCE: Duration = Duration::from_millis(350);
+const HELPER_CHECK_INTERVAL: Duration = Duration::from_secs(2);
+const VRCHAT_SPAWN_RETRY_BACKOFF: Duration = Duration::from_secs(10);
+
+fn kinect_tilt_command(deg: i32) -> String {
+    format!("SET_KINECT_TILT {}", deg.clamp(KINECT_TILT_MIN, KINECT_TILT_MAX))
+}
+
+fn apply_default_controller_layout(st: &mut AppState) {
+    st.pad_map = DEFAULT_PAD_MAP;
+    st.left_stick_src = 1;
+    st.right_stick_src = 2;
+    st.stick_axis_map = [0, 1, 2, 3];
+    st.stick_axis_inv = [1, 1, 1, 1];
+}
 const OVERLAY_PORT: u16 = 9557;
 const RADAR_ALERT_MIN_METERS: f32 = 0.10;
 const RADAR_ALERT_MAX_METERS: f32 = 2.00;
@@ -262,6 +395,10 @@ struct AppState {
     yaw_fix_deg: f32,
     auto_yaw_fix: bool,
     last_log: Option<Notice>,
+    ui_cfg_save_failed: bool,
+    stream_cfg_save_failed: bool,
+    win_cfg_save_failed: bool,
+    command_overload_until: Option<Instant>,
 }
 
 impl Default for AppState {
@@ -326,24 +463,74 @@ impl Default for AppState {
             right_stick_src: 2,
             stick_axis_map: [0, 1, 2, 3],
             stick_axis_inv: [1, 1, 1, 1],
-            pad_map: [8, 9, 3, 4, 2, 7, 10, 5, 11, 12, 0, 0, 0, 0, 1, 6],
+            pad_map: DEFAULT_PAD_MAP,
             lang_en: default_lang_en(),
             facing_back: false,
             yaw_fix_deg: 0.0,
             auto_yaw_fix: true,
             last_log: None,
+            ui_cfg_save_failed: false,
+            stream_cfg_save_failed: false,
+            win_cfg_save_failed: false,
+            command_overload_until: None,
         }
     }
 }
 
-fn save_stream_cfg(root: &str, codec: &str, bitrate: i32, fps: f64) {
-    let Some(fps) = valid_fps_cap(fps) else { return };
+fn write_file_atomic(path: &str, content: &str) -> std::io::Result<()> {
+    // Each writer owns a unique same-directory file. In particular, a second
+    // Control Center (or interrupted previous writer) must not truncate our
+    // staged payload or have its temporary file removed by us.
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+    let mut staging = None;
+    for _ in 0..32 {
+        let id = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+        let tmp = format!("{path}.tmp.{}.{id}", std::process::id());
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
+            Ok(file) => { staging = Some((tmp, file)); break; }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err),
+        }
+    }
+    let Some((tmp, mut file)) = staging else {
+        return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "could not reserve config temp file"));
+    };
+    let result = file.write_all(content.as_bytes());
+    drop(file); // Windows must release this handle before the rename.
+    if let Err(err) = result {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    let mut last_err = None;
+    for attempt in 0..4 {
+        match std::fs::rename(&tmp, path) {
+            Ok(()) => { last_err = None; break; }
+            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied && attempt < 3 => {
+                last_err = Some(err);
+                thread::sleep(Duration::from_millis(15));
+            }
+            Err(err) => {
+                last_err = Some(err);
+                break;
+            }
+        }
+    }
+    if let Some(err) = last_err {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn save_stream_cfg(root: &str, codec: &str, bitrate: i32, fps: f64) -> std::io::Result<()> {
+    let fps = valid_fps_cap(fps).ok_or_else(||
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid stream FPS"))?;
     let path = format!(r"{}\vrfusion_stream_cfg.json", root);
     let json = format!(
         "{{\"codec\":\"{}\",\"bitrate_mbps\":{},\"fps\":{}}}\n",
         codec, bitrate, fps
     );
-    let _ = std::fs::write(path, json);
+    write_file_atomic(&path, &json)
 }
 
 fn load_stream_cfg(root: &str, st: &mut AppState) {
@@ -364,18 +551,14 @@ fn load_stream_cfg(root: &str, st: &mut AppState) {
         } else if txt.contains("\"h264\"") {
             st.video_codec = "h264".into();
         }
-        if let Some(pos) = txt.find("\"bitrate_mbps\":") {
-            let rest = &txt[pos + 15..];
-            let num: String = rest.chars().skip_while(|c| !c.is_ascii_digit()).take_while(|c| c.is_ascii_digit()).collect();
-            if let Ok(v) = num.parse::<i32>() {
-                if v == 0 || (5..=150).contains(&v) { st.bitrate_mbps = v; }
-            }
+        if let Some(v) = json_num(&txt, "bitrate_mbps").and_then(|s| s.parse::<i32>().ok()) {
+            if v == 0 || (5..=150).contains(&v) { st.bitrate_mbps = v; }
         }
         if let Some(v) = saved_fps_cap(&txt) { st.stream_fps = v; }
     }
 }
 
-fn save_ui_cfg(root: &str, st: &AppState) {
+fn save_ui_cfg(root: &str, st: &AppState) -> std::io::Result<()> {
     let path = format!(r"{}\vrfusion_ui_cfg.json", root);
     let map_str: Vec<String> = st.pad_map.iter().map(|v| v.to_string()).collect();
     let ax_str: Vec<String> = st.stick_axis_map.iter().map(|v| v.to_string()).collect();
@@ -389,19 +572,30 @@ fn save_ui_cfg(root: &str, st: &AppState) {
         st.radar_mode, st.floor_mode, st.cam_vr, st.alert_dist,
         st.xinput_slot, st.left_stick_src, st.right_stick_src, ax_str.join(","), ainv_str.join(","), map_str.join(",")
     );
-    let _ = std::fs::write(path, json);
+    write_file_atomic(&path, &json)
+}
+
+// Immediate UI writes already hold the shared state lock. Keep their failure
+// state in that same snapshot; the normal debounce tick will retry it.
+fn persist_ui_cfg(root: &str, st: &mut AppState) {
+    st.ui_cfg_save_failed = save_ui_cfg(root, st).is_err();
 }
 
 fn json_num(txt: &str, key: &str) -> Option<String> {
     let pat = format!("\"{}\":", key);
     let pos = txt.find(&pat)?;
-    let rest = &txt[pos + pat.len()..];
-    let val: String = rest
-        .chars()
-        .skip_while(|c| c.is_whitespace())
-        .take_while(|c| c.is_ascii_digit() || *c == '-' || *c == '.')
-        .collect();
-    if val.is_empty() { None } else { Some(val) }
+    let rest = txt[pos + pat.len()..].trim_start();
+    let val = rest.split([',', '}', ']']).next()?.trim();
+    if val.is_empty() { None } else { Some(val.to_owned()) }
+}
+
+fn json_f32_clamped(txt: &str, key: &str, min: f32, max: f32) -> Option<f32> {
+    let v = json_num(txt, key)?.parse::<f32>().ok()?;
+    v.is_finite().then(|| v.clamp(min, max))
+}
+
+fn json_i32_clamped(txt: &str, key: &str, min: i32, max: i32) -> Option<i32> {
+    Some(json_num(txt, key)?.parse::<i32>().ok()?.clamp(min, max))
 }
 
 fn json_bool(txt: &str, key: &str) -> Option<bool> {
@@ -414,9 +608,7 @@ fn json_bool(txt: &str, key: &str) -> Option<bool> {
 }
 
 fn saved_radar_alert_distance(txt: &str) -> Option<f32> {
-    let raw = txt.split_once("\"alert_dist\":")?.1.split([',', '}']).next()?.trim();
-    let v = raw.parse::<f32>().ok()?;
-    v.is_finite().then(|| v.clamp(RADAR_ALERT_MIN_METERS, RADAR_ALERT_MAX_METERS))
+    json_f32_clamped(txt, "alert_dist", RADAR_ALERT_MIN_METERS, RADAR_ALERT_MAX_METERS)
 }
 
 fn load_ui_cfg(root: &str, st: &mut AppState) {
@@ -431,40 +623,41 @@ fn load_ui_cfg(root: &str, st: &mut AppState) {
             && st.adb_target.parse::<Ipv4Addr>().is_ok_and(|ip| ip.is_private());
         if let Some(v) = json_bool(&txt, "lang_en") { st.lang_en = v; }
         if let Some(v) = json_bool(&txt, "auto_yaw_fix") { st.auto_yaw_fix = v; }
-        if let Some(v) = json_num(&txt, "ipd_mm").and_then(|s| s.parse().ok()) { st.ipd_mm = v; }
-        if let Some(v) = json_num(&txt, "neck_offset_cm").and_then(|s| s.parse().ok()) { st.neck_offset_cm = v; }
-        if let Some(v) = json_num(&txt, "ctrl_orient_mode").and_then(|s| s.parse().ok()) { st.ctrl_orient_mode = v; }
-        if let Some(v) = json_num(&txt, "stick_deadzone").and_then(|s| s.parse().ok()) { st.stick_deadzone = v; }
-        if let Some(v) = json_num(&txt, "stick_sens").and_then(|s| s.parse().ok()) { st.stick_sens = v; }
-        if let Some(v) = json_num(&txt, "haptic_strength").and_then(|s| s.parse().ok()) { st.haptic_strength = v; }
-        if let Some(v) = json_num(&txt, "kinect_smooth").and_then(|s| s.parse().ok()) { st.kinect_smooth = v; }
-        if let Some(v) = json_num(&txt, "kinect_center_z").and_then(|s| s.parse().ok()) { st.kinect_center_z = v; }
+        if let Some(v) = json_f32_clamped(&txt, "ipd_mm", 50.0, 80.0) { st.ipd_mm = v; }
+        if let Some(v) = json_f32_clamped(&txt, "neck_offset_cm", 0.0, 15.0) { st.neck_offset_cm = v; }
+        if let Some(v) = json_i32_clamped(&txt, "ctrl_orient_mode", 0, 1) { st.ctrl_orient_mode = v; }
+        if let Some(v) = json_f32_clamped(&txt, "stick_deadzone", 0.0, 0.30) { st.stick_deadzone = v; }
+        if let Some(v) = json_f32_clamped(&txt, "stick_sens", 0.50, 1.50) { st.stick_sens = v; }
+        if let Some(v) = json_f32_clamped(&txt, "haptic_strength", 0.0, 1.0) { st.haptic_strength = v; }
+        if let Some(v) = json_f32_clamped(&txt, "kinect_smooth", 0.0, 0.90) { st.kinect_smooth = v; }
+        if let Some(v) = json_f32_clamped(&txt, "kinect_center_z", 1.0, 3.5) { st.kinect_center_z = v; }
         if let Some(v) = json_bool(&txt, "kinect_seated") { st.kinect_seated = v; }
         if let Some(v) = json_bool(&txt, "kinect_mirror") { st.kinect_mirror = v; }
         if let Some(v) = json_bool(&txt, "kinect_auto_tilt") { st.kinect_auto_tilt = v; }
         if let Some(v) = json_bool(&txt, "kinect_motor_locked") { st.kinect_motor_locked = v; }
-        if let Some(v) = json_num(&txt, "kinect_height").and_then(|s| s.parse().ok()) { st.kinect_height = v; }
-        if let Some(v) = json_num(&txt, "cam_mode").and_then(|s| s.parse().ok()) { st.cam_mode = v; }
-        if let Some(v) = json_num(&txt, "ipd_shift").and_then(|s| s.parse().ok()) { st.ipd_shift = v; }
-        if let Some(v) = json_num(&txt, "lens_scale").and_then(|s| s.parse().ok()) { st.lens_scale = v; }
-        if let Some(v) = json_num(&txt, "offset_y").and_then(|s| s.parse().ok()) { st.offset_y = v; }
-        if let Some(v) = json_num(&txt, "divider_px").and_then(|s| s.parse().ok()) { st.divider_px = v; }
-        if let Some(v) = json_num(&txt, "hud_scale").and_then(|s| s.parse().ok()) { st.hud_scale = v; }
+        // Driver g_kinectHeightOffset is a signed floor offset centered at 0.0m.
+        if let Some(v) = json_f32_clamped(&txt, "kinect_height", KINECT_HEIGHT_MIN, KINECT_HEIGHT_MAX) { st.kinect_height = v; }
+        if let Some(v) = json_i32_clamped(&txt, "cam_mode", 0, 4) { st.cam_mode = v; }
+        if let Some(v) = json_i32_clamped(&txt, "ipd_shift", -100, 100) { st.ipd_shift = v; }
+        if let Some(v) = json_f32_clamped(&txt, "lens_scale", 0.50, 1.50) { st.lens_scale = v; }
+        if let Some(v) = json_i32_clamped(&txt, "offset_y", -400, 400) { st.offset_y = v; }
+        if let Some(v) = json_i32_clamped(&txt, "divider_px", 0, 200) { st.divider_px = v; }
+        if let Some(v) = json_f32_clamped(&txt, "hud_scale", 0.50, 1.60) { st.hud_scale = v; }
         if let Some(v) = json_bool(&txt, "flip_180") { st.flip_180 = v; }
         if let Some(v) = json_bool(&txt, "roll_inv") { st.roll_inv = v; }
         st.audio_preferences = audio_ui::Preferences::from_ui_json(&txt);
-        if let Some(v) = json_num(&txt, "radar_mode").and_then(|s| s.parse().ok()) { st.radar_mode = v; }
-        if let Some(v) = json_num(&txt, "floor_mode").and_then(|s| s.parse().ok()) { st.floor_mode = v; }
+        if let Some(v) = json_i32_clamped(&txt, "radar_mode", 0, 2) { st.radar_mode = v; }
+        if let Some(v) = json_i32_clamped(&txt, "floor_mode", 0, 2) { st.floor_mode = v; }
         if let Some(v) = json_bool(&txt, "cam_vr") { st.cam_vr = v; }
         if let Some(v) = saved_radar_alert_distance(&txt) { st.alert_dist = v; }
-        if let Some(v) = json_num(&txt, "xinput_slot").and_then(|s| s.parse().ok()) { st.xinput_slot = v; }
-        if let Some(v) = json_num(&txt, "left_stick_src").and_then(|s| s.parse().ok()) { st.left_stick_src = v; }
-        if let Some(v) = json_num(&txt, "right_stick_src").and_then(|s| s.parse().ok()) { st.right_stick_src = v; }
+        if let Some(v) = json_i32_clamped(&txt, "xinput_slot", -1, 3) { st.xinput_slot = v; }
+        if let Some(v) = json_i32_clamped(&txt, "left_stick_src", 0, 2) { st.left_stick_src = v; }
+        if let Some(v) = json_i32_clamped(&txt, "right_stick_src", 0, 2) { st.right_stick_src = v; }
         if let Some(pos) = txt.find("\"stick_axis_map\":") {
             if let Some(lb) = txt[pos..].find('[') {
                 if let Some(rb) = txt[pos + lb..].find(']') {
                     for (i, tok) in txt[pos + lb + 1..pos + lb + rb].split(',').enumerate() {
-                        if i < 4 { if let Ok(v) = tok.trim().parse::<i32>() { st.stick_axis_map[i] = v; } }
+                        if i < 4 { if let Ok(v) = tok.trim().parse::<i32>() { st.stick_axis_map[i] = v.clamp(-1, 5); } }
                     }
                 }
             }
@@ -485,7 +678,7 @@ fn load_ui_cfg(root: &str, st: &mut AppState) {
                     for (i, tok) in inner.split(',').enumerate() {
                         if i < 16 {
                             if let Ok(v) = tok.trim().parse::<i32>() {
-                                st.pad_map[i] = v;
+                                st.pad_map[i] = v.clamp(0, 12);
                             }
                         }
                     }
@@ -568,14 +761,231 @@ fn vr_root_dir() -> String {
     r"F:\source\repos\VRFusion".to_string()
 }
 
-fn send_udp(port: u16, msg: &str) {
-    let msg = msg.to_string();
-    thread::spawn(move || {
-        if let Ok(s) = UdpSocket::bind("0.0.0.0:0") {
-            let _ = s.set_write_timeout(Some(Duration::from_millis(150)));
-            let _ = s.send_to(msg.as_bytes(), format!("127.0.0.1:{}", port));
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum OutboundCmd {
+    LocalUdp { port: u16, msg: String },
+    PhoneUdp { addr: SocketAddr, payload: String },
+    PhoneReliable { addr: SocketAddr, payload: String },
+}
+
+fn coalesce_prefix(msg: &str) -> Option<&'static str> {
+    [
+        "SET_IPD ",
+        "SET_NECK_OFFSET ",
+        "SET_DEADZONE ",
+        "SET_STICK_SENS ",
+        "SET_HAPTIC ",
+        "SET_SMOOTH ",
+        "SET_CENTER_Z ",
+        "SET_KINECT_HEIGHT ",
+        "SET_KINECT_TILT ",
+        "ALERT_DIST=",
+        "SCALE ",
+        "OFFSET_Y ",
+        "DIVIDER ",
+        "IPD_SHIFT ",
+        "UI_SCALE ",
+    ]
+    .into_iter()
+    .find(|prefix| msg.starts_with(prefix))
+}
+
+impl OutboundCmd {
+    fn same_destination(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::LocalUdp { port: a, .. }, Self::LocalUdp { port: b, .. }) => a == b,
+            (Self::PhoneUdp { addr: a, .. } | Self::PhoneReliable { addr: a, .. },
+                Self::PhoneUdp { addr: b, .. } | Self::PhoneReliable { addr: b, .. }) => a == b,
+            _ => false,
         }
+    }
+
+    fn coalescible(&self) -> bool {
+        match self {
+            Self::LocalUdp { msg, .. } => coalesce_prefix(msg).is_some(),
+            Self::PhoneUdp { payload, .. } | Self::PhoneReliable { payload, .. } =>
+                coalesce_prefix(payload).is_some(),
+        }
+    }
+
+    fn supersedes(&self, older: &Self) -> bool {
+        match (self, older) {
+            (Self::LocalUdp { port: p1, msg: m1 }, Self::LocalUdp { port: p2, msg: m2 }) => {
+                p1 == p2 && coalesce_prefix(m1).is_some_and(|k| coalesce_prefix(m2) == Some(k))
+            }
+            (Self::PhoneUdp { addr: a1, payload: m1 }, Self::PhoneUdp { addr: a2, payload: m2 })
+            | (Self::PhoneReliable { addr: a1, payload: m1 }, Self::PhoneUdp { addr: a2, payload: m2 })
+            | (Self::PhoneReliable { addr: a1, payload: m1 }, Self::PhoneReliable { addr: a2, payload: m2 }) => {
+                a1 == a2 && coalesce_prefix(m1).is_some_and(|k| coalesce_prefix(m2) == Some(k))
+            }
+            _ => false,
+        }
+    }
+}
+
+const MAX_COMMAND_QUEUE: usize = 512;
+static COMMAND_QUEUE_OVERLOADED: AtomicBool = AtomicBool::new(false);
+
+// Coalesce only after the last ordered operation for this destination.
+// E.g. SET_HAPTIC, TEST_HAPTIC, SET_HAPTIC must retain the first setting.
+fn enqueue_command(queue: &mut VecDeque<OutboundCmd>, cmd: OutboundCmd) -> bool {
+    let barrier = queue.iter().rposition(|older|
+        cmd.same_destination(older) && !older.coalescible()).map_or(0, |i| i + 1);
+    let mut i = 0;
+    queue.retain(|older| {
+        let keep = i < barrier || !cmd.supersedes(older);
+        i += 1;
+        keep
     });
+    if queue.len() >= MAX_COMMAND_QUEUE {
+        // Never silently erase an already accepted toggle, reset or release.
+        return false;
+    }
+    queue.push_back(cmd);
+    true
+}
+
+struct CommandQueue {
+    queue: Mutex<VecDeque<OutboundCmd>>,
+    notify: Condvar,
+    available: AtomicBool,
+}
+
+impl CommandQueue {
+    fn new() -> Self {
+        Self { queue: Mutex::new(VecDeque::new()), notify: Condvar::new(),
+            available: AtomicBool::new(true) }
+    }
+
+    fn push(&self, cmd: OutboundCmd) -> bool {
+        if !self.available.load(Ordering::Acquire) { return false; }
+        let mut q = lock_unpoisoned(&self.queue);
+        if !enqueue_command(&mut q, cmd) { return false; }
+        self.notify.notify_one();
+        true
+    }
+
+    fn pop_wait(&self) -> OutboundCmd {
+        let mut q = lock_unpoisoned(&self.queue);
+        loop {
+            if let Some(cmd) = q.pop_front() { return cmd; }
+            q = self.notify.wait(q).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+fn connect_local_udp(port: u16) -> Option<UdpSocket> {
+    let sock = UdpSocket::bind("127.0.0.1:0").ok()?;
+    sock.connect(SocketAddr::from(([127, 0, 0, 1], port))).ok()?;
+    let _ = sock.set_write_timeout(Some(Duration::from_millis(150)));
+    Some(sock)
+}
+
+fn send_connected_udp(slot: &mut Option<UdpSocket>, port: u16, bytes: &[u8]) {
+    if slot.is_none() {
+        *slot = connect_local_udp(port);
+    }
+    if let Some(sock) = slot.as_ref() {
+        if let Err(err) = sock.send(bytes) {
+            if err.kind() == std::io::ErrorKind::ConnectionReset {
+                // Winsock reports the previous ICMP unreachable on the next send;
+                // retry once so the current datagram is actually transmitted.
+                let _ = sock.send(bytes);
+            } else {
+                *slot = None;
+            }
+        }
+    }
+}
+
+fn command_queue() -> &'static Arc<CommandQueue> {
+    static WORKER: OnceLock<Arc<CommandQueue>> = OnceLock::new();
+    WORKER.get_or_init(|| {
+        let shared = Arc::new(CommandQueue::new());
+        let bg = Arc::clone(&shared);
+        let spawned = thread::Builder::new().name("vrfusion-cmd-worker".into()).spawn(move || {
+            let mut phone_udp_sock = UdpSocket::bind("0.0.0.0:0").ok();
+            loop {
+                match bg.pop_wait() {
+                    // Local driver/overlay work is exclusively handled by the
+                    // independent local worker and cannot wait behind TCP.
+                    OutboundCmd::LocalUdp { .. } => {}
+                    OutboundCmd::PhoneUdp { addr, payload } => {
+                        if phone_udp_sock.is_none() {
+                            phone_udp_sock = UdpSocket::bind("0.0.0.0:0").ok();
+                        }
+                        if let Some(sock) = phone_udp_sock.as_ref() {
+                            let _ = sock.send_to(payload.as_bytes(), addr);
+                        }
+                    }
+                    OutboundCmd::PhoneReliable { addr, payload } => {
+                        // Never send an explicit selected phone's controls to an unverified
+                        // localhost ADB forward. Direct TCP is reliable; only connection
+                        // failure permits one UDP fallback (avoid executing toggles twice).
+                        match TcpStream::connect_timeout(&addr, Duration::from_millis(200)) {
+                            Ok(mut stream) => {
+                                let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
+                                let _ = stream.write_all(payload.as_bytes());
+                            }
+                            Err(_) => {
+                                if phone_udp_sock.is_none() {
+                                    phone_udp_sock = UdpSocket::bind("0.0.0.0:0").ok();
+                                }
+                                if let Some(sock) = phone_udp_sock.as_ref() {
+                                    let _ = sock.send_to(payload.as_bytes(), addr);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        if spawned.is_err() { shared.available.store(false, Ordering::Release); }
+        shared
+    })
+}
+
+fn local_command_queue() -> &'static Arc<CommandQueue> {
+    static LOCAL_WORKER: OnceLock<Arc<CommandQueue>> = OnceLock::new();
+    LOCAL_WORKER.get_or_init(|| {
+        let shared = Arc::new(CommandQueue::new());
+        let bg = Arc::clone(&shared);
+        let spawned = thread::Builder::new().name("vrfusion-local-cmd".into()).spawn(move || {
+            let mut driver_sock = connect_local_udp(DRIVER_PORT);
+            let mut overlay_sock = connect_local_udp(OVERLAY_PORT);
+            loop {
+                if let OutboundCmd::LocalUdp { port, msg } = bg.pop_wait() {
+                    if port == DRIVER_PORT {
+                        send_connected_udp(&mut driver_sock, port, msg.as_bytes());
+                    } else if port == OVERLAY_PORT {
+                        send_connected_udp(&mut overlay_sock, port, msg.as_bytes());
+                    } else {
+                        let mut tmp = connect_local_udp(port);
+                        send_connected_udp(&mut tmp, port, msg.as_bytes());
+                    }
+                }
+            }
+        });
+        if spawned.is_err() { shared.available.store(false, Ordering::Release); }
+        shared
+    })
+}
+
+fn enqueue_routed<'a>(cmd: OutboundCmd,
+    local: impl FnOnce() -> &'a CommandQueue, phone: impl FnOnce() -> &'a CommandQueue,
+) -> bool {
+    if matches!(cmd, OutboundCmd::LocalUdp { .. }) { local().push(cmd) }
+    else { phone().push(cmd) }
+}
+
+fn dispatch_cmd(cmd: OutboundCmd) {
+    if !enqueue_routed(cmd, || local_command_queue().as_ref(), || command_queue().as_ref()) {
+        COMMAND_QUEUE_OVERLOADED.store(true, Ordering::Release);
+    }
+}
+
+fn send_udp(port: u16, msg: &str) {
+    dispatch_cmd(OutboundCmd::LocalUdp { port, msg: msg.to_string() });
 }
 
 fn phone_control_address(phone_ip: &str) -> Option<SocketAddr> {
@@ -584,32 +994,13 @@ fn phone_control_address(phone_ip: &str) -> Option<SocketAddr> {
 }
 
 fn send_phone_cmd_udp(phone_ip: &str, cmd: &str) {
-    let Some(address) = phone_control_address(phone_ip) else { return; };
-    let payload = format!("{}\n", cmd);
-    thread::spawn(move || {
-        if let Ok(s) = UdpSocket::bind("0.0.0.0:0") {
-            let _ = s.send_to(payload.as_bytes(), address);
-        }
-    });
+    let Some(addr) = phone_control_address(phone_ip) else { return; };
+    dispatch_cmd(OutboundCmd::PhoneUdp { addr, payload: format!("{cmd}\n") });
 }
 
 fn send_phone_cmd(phone_ip: &str, cmd: &str) {
-    let Some(address) = phone_control_address(phone_ip) else { return; };
-    let payload = format!("{}\n", cmd);
-    thread::spawn(move || {
-        // Never send an explicit selected phone's controls to an unverified
-        // localhost ADB forward. Direct TCP is reliable; only connection
-        // failure permits one UDP fallback (avoid executing toggles twice).
-        match TcpStream::connect_timeout(&address, Duration::from_millis(200)) {
-            Ok(mut stream) => {
-                let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
-                let _ = stream.write_all(payload.as_bytes());
-            }
-            Err(_) => if let Ok(s) = UdpSocket::bind("0.0.0.0:0") {
-                let _ = s.send_to(payload.as_bytes(), address);
-            },
-        }
-    });
+    let Some(addr) = phone_control_address(phone_ip) else { return; };
+    dispatch_cmd(OutboundCmd::PhoneReliable { addr, payload: format!("{cmd}\n") });
 }
 
 fn parse_driver_binding(text: &str) -> Option<Option<Ipv4Addr>> {
@@ -726,66 +1117,84 @@ fn exact_adb_target(value: &str) -> Option<(String, Option<IpAddr>)> {
             .then(|| (endpoint.to_string(), Some(endpoint.ip())));
     }
     // A USB serial is an exact identifier, never a discovery pattern or a command flag.
-    (value.len() <= 128 && !value.is_empty() && !value.starts_with('-')
-        && value.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
-        .then(|| (value.to_string(), None))
+    valid_usb_serial(value).then(|| (value.to_string(), None))
+}
+
+fn drain_stale_udp(sock: &UdpSocket) {
+    let mut discard = [0u8; 256];
+    if sock.set_nonblocking(true).is_ok() {
+        while sock.recv(&mut discard).is_ok() {}
+        let _ = sock.set_nonblocking(false);
+    }
+}
+
+fn connect_telemetry_udp(port: u16, read_timeout: Duration) -> Option<UdpSocket> {
+    let sock = UdpSocket::bind("127.0.0.1:0").ok()?;
+    sock.connect(SocketAddr::from(([127, 0, 0, 1], port))).ok()?;
+    sock.set_read_timeout(Some(read_timeout)).ok()?;
+    Some(sock)
 }
 
 fn start_telemetry_thread(state: Arc<Mutex<AppState>>) {
     thread::spawn(move || {
+        let mut stat_sock = connect_telemetry_udp(DRIVER_PORT, Duration::from_millis(250));
+        let mut binding_sock = connect_telemetry_udp(DRIVER_PORT, Duration::from_millis(120));
+        let mut overlay_sock = connect_telemetry_udp(OVERLAY_PORT, Duration::from_millis(150));
+        let mut buf = [0u8; 2048];
+        let mut pbuf = [0u8; 512];
+        let mut bbuf = [0u8; 256];
+        let mut obuf = [0u8; 256];
         loop {
             // 1. Poll Driver (9555)
             let mut drv_ok = false;
             let mut driver_sample = None;
-            if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
+            if stat_sock.is_none() {
+                stat_sock = connect_telemetry_udp(DRIVER_PORT, Duration::from_millis(250));
+            }
+            if let Some(sock) = stat_sock.as_ref() {
+                drain_stale_udp(sock);
                 let _ = sock.set_read_timeout(Some(Duration::from_millis(250)));
-                if sock.send_to(b"GET_STAT", format!("127.0.0.1:{}", DRIVER_PORT)).is_ok() {
-                    let mut buf = [0u8; 2048];
-                    if let Ok((n, _)) = sock.recv_from(&mut buf) {
+                if sock.send(b"GET_STAT").is_ok() {
+                    if let Ok(n) = sock.recv(&mut buf) {
                         let resp = String::from_utf8_lossy(&buf[..n]);
                         if let Some(body) = resp.strip_prefix("STAT:") {
                             drv_ok = true;
                             driver_sample = Some(DriverSample::parse(body, Instant::now()));
-                            if let Ok(mut st) = state.lock() {
-                                for pair in body.trim().split(';') {
-                                    if let Some((k, v)) = pair.split_once('=') {
-                                        match k {
-                                            "YAW" => if let Ok(x) = v.parse() { st.yaw = x; },
-                                            "PITCH" => if let Ok(x) = v.parse() { st.pitch = x; },
-                                            "ROLL" => if let Ok(x) = v.parse() { st.roll = x; },
-                                            "KINECT" => st.kinect_tracking = v == "1",
-                                            "TILT" => if let Ok(x) = v.parse() { st.kinect_tilt = x; },
-                                            "KX" => if let Ok(x) = v.parse() { st.kx = x; },
-                                            "KY" => if let Ok(x) = v.parse() { st.ky = x; },
-                                            "KZ" => if let Ok(x) = v.parse() { st.kz = x; },
-                                            "KPITCH" => if let Ok(x) = v.parse() { st.kpitch = x; },
-                                            "KROLL" => if let Ok(x) = v.parse() { st.kroll = x; },
-                                            // PHONE_IP is telemetry, not a selection/control authority.
-                                            "PHONE_IP" => {},
-                                            "BACK" => st.facing_back = v == "1",
-                                            "YAWFIX" => if let Ok(x) = v.parse() { st.yaw_fix_deg = x; },
-                                            _ => {}
-                                        }
+                            let mut st = lock_unpoisoned(&state);
+                            for pair in body.trim().split(';') {
+                                if let Some((k, v)) = pair.split_once('=') {
+                                    match k {
+                                        "YAW" => if let Ok(x) = v.parse::<f32>() { if x.is_finite() { st.yaw = x; } },
+                                        "PITCH" => if let Ok(x) = v.parse::<f32>() { if x.is_finite() { st.pitch = x; } },
+                                        "ROLL" => if let Ok(x) = v.parse::<f32>() { if x.is_finite() { st.roll = x; } },
+                                        "KINECT" => st.kinect_tracking = v == "1",
+                                        "TILT" => if let Ok(x) = v.parse::<i32>() { st.kinect_tilt = x.clamp(KINECT_TILT_MIN, KINECT_TILT_MAX); },
+                                        "KX" => if let Ok(x) = v.parse::<f32>() { if x.is_finite() { st.kx = x; } },
+                                        "KY" => if let Ok(x) = v.parse::<f32>() { if x.is_finite() { st.ky = x; } },
+                                        "KZ" => if let Ok(x) = v.parse::<f32>() { if x.is_finite() { st.kz = x; } },
+                                        "KPITCH" => if let Ok(x) = v.parse::<f32>() { if x.is_finite() { st.kpitch = x; } },
+                                        "KROLL" => if let Ok(x) = v.parse::<f32>() { if x.is_finite() { st.kroll = x; } },
+                                        // PHONE_IP is telemetry, not a selection/control authority.
+                                        "PHONE_IP" => {},
+                                        "BACK" => st.facing_back = v == "1",
+                                        "YAWFIX" => if let Ok(x) = v.parse::<f32>() { if x.is_finite() { st.yaw_fix_deg = x; } },
+                                        _ => {}
                                     }
                                 }
                             }
                         }
                     }
-                    if drv_ok {
-                        if sock.send_to(b"GET_PAD", format!("127.0.0.1:{}", DRIVER_PORT)).is_ok() {
-                            let mut pbuf = [0u8; 512];
-                            if let Ok((pn, _)) = sock.recv_from(&mut pbuf) {
-                                let presp = String::from_utf8_lossy(&pbuf[..pn]);
-                                if let Some(pbody) = presp.strip_prefix("PAD:") {
-                                    if let Ok(mut st) = state.lock() {
-                                        for pair in pbody.trim().split(';') {
-                                            if let Some((k, v)) = pair.split_once('=') {
-                                                match k {
-                                                    "SLOT" => if let Ok(x) = v.parse() { st.active_pad_slot = x; },
-                                                    "MASK" => if let Ok(x) = v.parse() { st.pad_mask = x; },
-                                                    _ => {}
-                                                }
-                                            }
+                    if drv_ok && sock.send(b"GET_PAD").is_ok() {
+                        if let Ok(pn) = sock.recv(&mut pbuf) {
+                            let presp = String::from_utf8_lossy(&pbuf[..pn]);
+                            if let Some(pbody) = presp.strip_prefix("PAD:") {
+                                let mut st = lock_unpoisoned(&state);
+                                for pair in pbody.trim().split(';') {
+                                    if let Some((k, v)) = pair.split_once('=') {
+                                        match k {
+                                            "SLOT" => if let Ok(x) = v.parse::<i32>() { st.active_pad_slot = x.clamp(-1, 3); },
+                                            "MASK" => if let Ok(x) = v.parse() { st.pad_mask = x; },
+                                            _ => {}
                                         }
                                     }
                                 }
@@ -795,21 +1204,23 @@ fn start_telemetry_thread(state: Arc<Mutex<AppState>>) {
                 }
             }
 
-            // A fresh loopback socket keeps the exact driver binding query
+            // A dedicated persistent loopback socket keeps GET_IMU_SESSION
             // independent of delayed GET_STAT/GET_PAD replies.
             let binding = if drv_ok {
-                let address = SocketAddr::from(([127,0,0,1], DRIVER_PORT));
-                UdpSocket::bind("127.0.0.1:0").ok().and_then(|sock| {
-                    sock.connect(address).ok()?;
+                if binding_sock.is_none() {
+                    binding_sock = connect_telemetry_udp(DRIVER_PORT, Duration::from_millis(120));
+                }
+                binding_sock.as_ref().and_then(|sock| {
+                    drain_stale_udp(sock);
                     sock.set_read_timeout(Some(Duration::from_millis(120))).ok()?;
                     sock.send(b"GET_IMU_SESSION").ok()?;
-                    let mut buf = [0u8; 256];
-                    let n = sock.recv(&mut buf).ok()?;
-                    parse_driver_binding(std::str::from_utf8(&buf[..n]).ok()?)
+                    let n = sock.recv(&mut bbuf).ok()?;
+                    parse_driver_binding(std::str::from_utf8(&bbuf[..n]).ok()?)
                 })
             } else { None };
-            // Publish the current sample before potentially slow ADB commands.
-            if let Ok(mut st) = state.lock() {
+            // Publish the current sample before polling the overlay.
+            {
+                let mut st = lock_unpoisoned(&state);
                 if let Some(ip) = binding { st.driver_binding = Some((Instant::now(), ip)); }
                 if !drv_ok { st.driver_binding = None; }
                 st.driver_ok = drv_ok;
@@ -824,12 +1235,15 @@ fn start_telemetry_thread(state: Arc<Mutex<AppState>>) {
 
             // 2. Poll Rust VR Overlay (9557)
             let mut ovl_ok = false;
-            if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
+            if overlay_sock.is_none() {
+                overlay_sock = connect_telemetry_udp(OVERLAY_PORT, Duration::from_millis(150));
+            }
+            if let Some(sock) = overlay_sock.as_ref() {
+                drain_stale_udp(sock);
                 let _ = sock.set_read_timeout(Some(Duration::from_millis(150)));
-                if sock.send_to(b"PING", format!("127.0.0.1:{}", OVERLAY_PORT)).is_ok() {
-                    let mut buf = [0u8; 256];
-                    if let Ok((n, _)) = sock.recv_from(&mut buf) {
-                        let resp = String::from_utf8_lossy(&buf[..n]);
+                if sock.send(b"PING").is_ok() {
+                    if let Ok(n) = sock.recv(&mut obuf) {
+                        let resp = String::from_utf8_lossy(&obuf[..n]);
                         if resp.starts_with("OVERLAY_OK") {
                             ovl_ok = true;
                         }
@@ -837,9 +1251,7 @@ fn start_telemetry_thread(state: Arc<Mutex<AppState>>) {
                 }
             }
 
-            if let Ok(mut st) = state.lock() {
-                st.overlay_ok = ovl_ok;
-            }
+            lock_unpoisoned(&state).overlay_ok = ovl_ok;
 
             thread::sleep(Duration::from_millis(350));
         }
@@ -892,12 +1304,10 @@ fn poll_local_xinput(req_slot: i32) -> (i32, u32, [f32; 6]) {
     let Some(xinput_get_state) = get_xinput_fn() else {
         return (-1, 0, [0.0; 6]);
     };
-    let slots: Vec<u32> = if (0..=3).contains(&req_slot) {
-        vec![req_slot as u32]
-    } else {
-        vec![0, 1, 2, 3]
-    };
-    for s in slots {
+    let one = [req_slot.max(0) as u32];
+    let all = [0u32, 1, 2, 3];
+    let slots: &[u32] = if (0..=3).contains(&req_slot) { &one } else { &all };
+    for &s in slots {
         let mut xs = XInputState::default();
         let res = unsafe { xinput_get_state(s, &mut xs) };
         if res == 0 {
@@ -1013,6 +1423,19 @@ struct VRFusionApp {
     fbt_avatar_code: String,
     fbt_xyz_draft: Option<telemetry::FbtOffsets>,
     fbt_xyz_last: Option<telemetry::FbtOffsets>,
+    exe_path_label: String,
+    hdr10plus_helper_present: bool,
+    audio_helper_present: bool,
+    last_helper_check: Instant,
+    ui_cfg_dirty: bool,
+    ui_cfg_dirty_at: Option<Instant>,
+    stream_cfg_dirty: bool,
+    stream_cfg_dirty_at: Option<Instant>,
+    tilt_synced: bool,
+    tilt_dragging: bool,
+    tilt_hold_until: Option<Instant>,
+    vrchat_retry_at: Option<Instant>,
+    was_focused: bool,
 }
 
 impl VRFusionApp {
@@ -1041,7 +1464,8 @@ impl VRFusionApp {
         }
         if !preview {
             let from_env = std::env::var("VRFUSION_ADB_SERIAL").ok()
-                .or_else(|| std::env::var("VRFUSION_PHONE_IP").ok());
+                .filter(|v| !v.trim().is_empty())
+                .or_else(|| std::env::var("VRFUSION_PHONE_IP").ok().filter(|v| !v.trim().is_empty()));
             if let Some((target, _)) = from_env.as_deref().and_then(exact_adb_target) {
                 if target != init_state.adb_target { init_state.audio_preferences.mic_binding = None; }
                 init_state.lan_selection &= target == init_state.adb_target;
@@ -1058,6 +1482,9 @@ impl VRFusionApp {
             if !lan_selection { worker.set_target(&adb_target); }
             worker
         });
+        let exe_path_label = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default();
+        let hdr10plus_helper_present = phone_hdr::hdr10plus_helper_present(Path::new(&root_dir));
+        let audio_helper_present = audio_ui::helper_path(Path::new(&root_dir)).is_file();
 
         Self {
             state,
@@ -1102,6 +1529,67 @@ impl VRFusionApp {
             fbt_xyz_draft: None,
             fbt_xyz_last: None,
             fbt_avatar_code: String::new(),
+            exe_path_label,
+            hdr10plus_helper_present,
+            audio_helper_present,
+            last_helper_check: Instant::now(),
+            ui_cfg_dirty: false,
+            ui_cfg_dirty_at: None,
+            stream_cfg_dirty: false,
+            stream_cfg_dirty_at: None,
+            tilt_synced: false,
+            tilt_dragging: false,
+            tilt_hold_until: None,
+            vrchat_retry_at: None,
+            was_focused: false,
+        }
+    }
+
+    fn mark_ui_cfg_dirty(&mut self) {
+        if self.preview { return; }
+        self.ui_cfg_dirty = true;
+        self.ui_cfg_dirty_at.get_or_insert_with(Instant::now);
+    }
+
+    fn save_ui_cfg_now(&mut self, st: &AppState) {
+        if self.preview { return; }
+        let failed = save_ui_cfg(&self.root_dir, st).is_err();
+        self.ui_cfg_dirty = failed;
+        self.ui_cfg_dirty_at = failed.then(Instant::now);
+        lock_unpoisoned(&self.state).ui_cfg_save_failed = failed;
+    }
+
+    fn mark_stream_cfg_dirty(&mut self) {
+        if self.preview { return; }
+        self.stream_cfg_dirty = true;
+        self.stream_cfg_dirty_at.get_or_insert_with(Instant::now);
+    }
+
+    fn save_stream_cfg_now(&mut self, codec: &str, bitrate: i32, fps: f64) -> bool {
+        if self.preview { return false; }
+        let failed = save_stream_cfg(&self.root_dir, codec, bitrate, fps).is_err();
+        self.stream_cfg_dirty = failed;
+        self.stream_cfg_dirty_at = failed.then(Instant::now);
+        lock_unpoisoned(&self.state).stream_cfg_save_failed = failed;
+        !failed
+    }
+
+    fn flush_dirty_cfg(&mut self, force: bool, now: Instant) {
+        if self.preview { return; }
+        if !self.ui_cfg_dirty && lock_unpoisoned(&self.state).ui_cfg_save_failed {
+            self.ui_cfg_dirty = true;
+            self.ui_cfg_dirty_at = Some(now);
+        }
+        let flush_ui = self.ui_cfg_dirty
+            && (force || self.ui_cfg_dirty_at.is_some_and(|t| now.saturating_duration_since(t) >= CFG_SAVE_DEBOUNCE));
+        let flush_stream = self.stream_cfg_dirty
+            && (force || self.stream_cfg_dirty_at.is_some_and(|t| now.saturating_duration_since(t) >= CFG_SAVE_DEBOUNCE));
+        if flush_ui || flush_stream {
+            let snapshot = lock_unpoisoned(&self.state).clone();
+            if flush_ui { self.save_ui_cfg_now(&snapshot); }
+            if flush_stream {
+                self.save_stream_cfg_now(&snapshot.video_codec, snapshot.bitrate_mbps, snapshot.stream_fps);
+            }
         }
     }
 
@@ -1113,7 +1601,7 @@ impl VRFusionApp {
     }
 
     fn set_adb_target(&mut self) {
-        if self.selection_locked(&self.state.lock().unwrap(), Instant::now()) { return; }
+        if self.selection_locked(&lock_unpoisoned(&self.state), Instant::now()) { return; }
         let Some(worker) = &self.adb_auto else { return };
         let draft = self.adb_target.trim();
         let target = if draft.is_empty() {
@@ -1121,11 +1609,11 @@ impl VRFusionApp {
         } else if let Some((target, _)) = exact_adb_target(draft) {
             target
         } else {
-            self.state.lock().unwrap().last_log = Some(Notice::Message(Text::InvalidAddressOrUSBSerial));
+            lock_unpoisoned(&self.state).last_log = Some(Notice::Message(Text::InvalidAddressOrUSBSerial));
             return;
         };
         {
-            let mut s = self.state.lock().unwrap();
+            let mut s = lock_unpoisoned(&self.state);
             if s.adb_target != target || s.lan_selection {
                 self.audio_preferences.mic_binding = None;
                 self.mic_runtime_key = None;
@@ -1136,7 +1624,7 @@ impl VRFusionApp {
             s.serial.clear();
             s.phone_ip.clear();
             s.batt = None;
-            save_ui_cfg(&self.root_dir, &s);
+            persist_ui_cfg(&self.root_dir, &mut s);
             s.last_log = Some(Notice::Message(if target.is_empty() {
                 Text::ADBAutoConnectDisabled
             } else {
@@ -1157,11 +1645,11 @@ impl VRFusionApp {
     }
 
     fn select_discovered_phone(&mut self, phone: &lan_discovery::Phone) {
-        if self.selection_locked(&self.state.lock().unwrap(), Instant::now()) || !phone.ip.is_private()
+        if self.selection_locked(&lock_unpoisoned(&self.state), Instant::now()) || !phone.ip.is_private()
             || !self.lan_phones.iter().any(|known| known.ip == phone.ip) { return; }
         let target = phone.ip.to_string();
         {
-            let mut s = self.state.lock().unwrap();
+            let mut s = lock_unpoisoned(&self.state);
             if s.adb_target != target || !s.lan_selection {
                 self.audio_preferences.mic_binding = None;
                 self.mic_runtime_key = None;
@@ -1175,7 +1663,7 @@ impl VRFusionApp {
             s.batt_charging = false;
             s.phone_connected = false;
             s.last_log = Some(Notice::Message(Text::LanPhoneSelected));
-            save_ui_cfg(&self.root_dir, &s);
+            persist_ui_cfg(&self.root_dir, &mut s);
         }
         self.adb_target = target;
         self.lan_verify_until = None;
@@ -1266,7 +1754,7 @@ impl VRFusionApp {
                     });
                     let hz = if phone.max_hz_milli == 0 { "—".into() }
                         else { format_dolby_check_rate(Some(u64::from(phone.max_hz_milli)),en) };
-                    ui.label(format!("{}×{} · {} Hz · {}", phone.width, phone.height, hz,
+                    ui.label(format!("{}×{} · {} {} · {}", phone.width, phone.height, hz, Text::DisplayHz.get(en),
                         if phone.tracking { Text::LanTracking.get(en) } else { Text::LanStandby.get(en) }));
                     let caps = [(1,"H.264"),(2,"HEVC"),(4,"HEVC 10-bit"),(8,"HDR10"),
                         (16,"HLG"),(32,"HDR10+"),(64,"Dolby Vision")].iter()
@@ -1323,25 +1811,25 @@ impl VRFusionApp {
         }
     }
 
-    fn open_phone(&self, serial: &str, restart: bool) {
+    fn open_phone(&self, serial: &str) {
         if self.preview || serial.is_empty() { return; }
-        let adb = format!(r"{}\platform-tools\adb.exe", self.root_dir);
+        let adb = PathBuf::from(&self.root_dir).join("platform-tools").join("adb.exe");
         let serial = serial.to_string();
         let state = Arc::clone(&self.state);
         thread::spawn(move || {
-            let action = if restart {
-                "am force-stop com.vrfusion.tracker; am start -n com.vrfusion.tracker/.MainActivity"
-            } else { "am start -n com.vrfusion.tracker/.MainActivity" };
-            let ok = Command::new(&adb).args(["-s", &serial, "shell", action])
-                .creation_flags(CREATE_NO_WINDOW).output().ok().is_some_and(|out| {
+            let action = "am start -n com.vrfusion.tracker/.MainActivity";
+            let ok = run_process_with_timeout(&adb, &["-s", &serial, "shell", action], Duration::from_secs(6), true)
+                .ok()
+                .is_some_and(|out| {
                     out.status.success()
                         && !String::from_utf8_lossy(&out.stdout).contains("Error")
                         && !String::from_utf8_lossy(&out.stderr).contains("Error")
                 });
-            if let Ok(mut s) = state.lock() {
-                s.last_log = Some(Notice::Message(if ok { Text::AndroidAcceptedTheLaunchCommand }
-                    else { Text::CouldNotOpenThePhoneApp }));
-            }
+            lock_unpoisoned(&state).last_log = Some(Notice::Message(if ok {
+                Text::AndroidAcceptedTheLaunchCommand
+            } else {
+                Text::CouldNotOpenThePhoneApp
+            }));
         });
     }
 
@@ -1444,11 +1932,15 @@ impl VRFusionApp {
             for (act_id, short_lbl, nx, ny) in &actions {
                 let pos = egui::pos2(rect.left() + w * nx, top + h * ny);
                 let is_waiting = *binding_vr_action == Some(*act_id);
-                let mapped_phys: Vec<usize> = pad_map.iter().enumerate()
-                    .filter(|(_, &a)| a == *act_id)
-                    .map(|(i, _)| i)
-                    .collect();
-                let is_pressed = mapped_phys.iter().any(|&i| (pad_mask & (1u32 << i)) != 0);
+                let mut mapped_mask = 0u16;
+                let mut first_phys: Option<usize> = None;
+                for (i, &a) in pad_map.iter().enumerate() {
+                    if a == *act_id {
+                        mapped_mask |= 1u16 << i;
+                        if first_phys.is_none() { first_phys = Some(i); }
+                    }
+                }
+                let is_pressed = (pad_mask & u32::from(mapped_mask)) != 0;
 
                 let btn_rect = egui::Rect::from_center_size(pos, egui::vec2(32.0, 22.0));
                 let resp = ui.interact(btn_rect, ui.id().with(("vr_dot", *act_id)), egui::Sense::click());
@@ -1462,7 +1954,7 @@ impl VRFusionApp {
                     egui::Color32::from_rgb(245, 158, 11)
                 } else if is_pressed {
                     egui::Color32::from_rgb(16, 185, 129)
-                } else if !mapped_phys.is_empty() {
+                } else if mapped_mask != 0 {
                     egui::Color32::from_rgb(14, 116, 144)
                 } else {
                     egui::Color32::from_rgb(38, 48, 68)
@@ -1477,11 +1969,11 @@ impl VRFusionApp {
                 painter.rect_stroke(btn_rect, 7.0, egui::Stroke::new(1.5, stroke_col));
 
                 let badge_txt = if is_waiting {
-                    "...".to_string()
-                } else if let Some(&p) = mapped_phys.first() {
-                    phys_short[p].to_string()
+                    "..."
+                } else if let Some(p) = first_phys {
+                    phys_short[p]
                 } else {
-                    "-".to_string()
+                    "-"
                 };
                 painter.text(
                     pos,
@@ -1540,17 +2032,24 @@ impl VRFusionApp {
             ui.add_space(4.0);
             for (act_id, label, _, _) in &actions {
                 let is_waiting = *binding_vr_action == Some(*act_id);
-                let mapped_phys: Vec<usize> = pad_map.iter().enumerate()
-                    .filter(|(_, &a)| a == *act_id)
-                    .map(|(i, _)| i)
-                    .collect();
-                let is_pressed = mapped_phys.iter().any(|&i| (pad_mask & (1u32 << i)) != 0);
+                let mut mapped_mask = 0u16;
+                for (i, &a) in pad_map.iter().enumerate() {
+                    if a == *act_id { mapped_mask |= 1u16 << i; }
+                }
+                let is_pressed = (pad_mask & u32::from(mapped_mask)) != 0;
 
                 ui.horizontal_wrapped(|ui| {
-                    let mapped_str = if mapped_phys.is_empty() {
-                        Text::NotAssigned.get(en).to_string()
+                    let mapped_str = if mapped_mask == 0 {
+                        Cow::Borrowed(Text::NotAssigned.get(en))
                     } else {
-                        mapped_phys.iter().map(|&i| phys_short[i]).collect::<Vec<_>>().join(" + ")
+                        let mut s = String::new();
+                        for (i, short) in phys_short.iter().enumerate() {
+                            if (mapped_mask & (1u16 << i)) != 0 {
+                                if !s.is_empty() { s.push_str(" + "); }
+                                s.push_str(short);
+                            }
+                        }
+                        Cow::Owned(s)
                     };
                     let btn_txt = if is_waiting {
                         format!("{}: {}", label, Text::PressAButton.get(en))
@@ -1571,11 +2070,8 @@ impl VRFusionApp {
                         *binding_vr_action = Some(*act_id);
                         *binding_prev_mask = pad_mask;
                     }
-                    if let Some(&first_phys) = mapped_phys.first() {
-                        let _ = first_phys;
-                        if ui.small_button("×").on_hover_text(Text::Clear.get(en)).clicked() {
-                            *on_clear = Some(*act_id as usize);
-                        }
+                    if mapped_mask != 0 && ui.small_button("×").on_hover_text(Text::Clear.get(en)).clicked() {
+                        *on_clear = Some(*act_id as usize);
                     }
                 });
             }
@@ -1855,9 +2351,9 @@ impl VRFusionApp {
 
     fn persist_audio_preferences(&self) {
         if self.preview { return; }
-        let mut state = self.state.lock().unwrap();
+        let mut state = lock_unpoisoned(&self.state);
         state.audio_preferences = self.audio_preferences.clone();
-        save_ui_cfg(&self.root_dir, &state);
+        persist_ui_cfg(&self.root_dir, &mut state);
     }
 
     fn confirm_audio_mic(&mut self, key: Option<&phone_hdr::PhoneKey>, support: audio_ui::PhoneAudioSupport) {
@@ -2004,6 +2500,12 @@ impl VRFusionApp {
     }
 }
 
+impl Drop for VRFusionApp {
+    fn drop(&mut self) {
+        self.flush_dirty_cfg(true, Instant::now());
+    }
+}
+
 impl eframe::App for VRFusionApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.paint(ctx);
@@ -2091,6 +2593,11 @@ impl VRFusionApp {
     fn paint(&mut self, ctx: &egui::Context) {
         ctx.request_repaint_after(Duration::from_millis(120));
         let now = Instant::now();
+        if !self.preview && COMMAND_QUEUE_OVERLOADED.swap(false, Ordering::AcqRel) {
+            let mut st = lock_unpoisoned(&self.state);
+            st.command_overload_until = Some(now + Duration::from_secs(8));
+            st.last_log = Some(Notice::Message(Text::CommandQueueFull));
+        }
         if self.close_after.is_some_and(|deadline| now >= deadline) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             return;
@@ -2129,7 +2636,7 @@ impl VRFusionApp {
             self.stopping = Some(session_control::run(PathBuf::from(&self.root_dir), Operation::Stop, None, None));
         }
         let adb_status = self.adb_auto.as_ref().map(AdbAuto::status).unwrap_or(AdbStatus::Disabled);
-        let mut st = self.state.lock().unwrap().clone();
+        let mut st = lock_unpoisoned(&self.state).clone();
         st.driver_ok = st.driver_sample.is_some_and(|sample| sample.is_current(now));
         st.imu_alive = st.driver_sample.is_some_and(|sample| sample.imu_is_current(now));
         st.kinect_tracking &= st.driver_ok;
@@ -2149,7 +2656,7 @@ impl VRFusionApp {
             }
         }
         let phone_key=capability_phone_key(&st,&adb_status,self.preview);
-        if self.mic_runtime_key.as_ref().is_some_and(|old| phone_key.as_ref().is_some_and(|current| old != current)) {
+        if self.mic_runtime_key.is_some() && self.mic_runtime_key != phone_key {
             self.mic_runtime_key = None;
         }
         let idle_caps_possible=phone_key.as_ref().and_then(phone_hdr::PhoneKey::idle_caps_ip).is_some();
@@ -2179,13 +2686,20 @@ impl VRFusionApp {
             self.lan_verify_until=Some(now+Duration::from_millis(900));
             self.lan_next_probe_at=Some(now+Duration::from_secs(10));
         }
+        let focused_now = ctx.input(|i| i.focused);
+        let focus_gained = focused_now && !self.was_focused;
+        self.was_focused = focused_now;
         let idle_usb_status=matches!(phone_key,Some(phone_hdr::PhoneKey::Usb {..})) && !target_locked;
+        if focus_gained && idle_usb_status && !self.phone_hdr_probe.idle_verified(now) {
+            self.phone_hdr_probe.reset_idle_refresh();
+        }
+        let idle_probe = idle_lan_probe || idle_usb_status;
         let active_selected_probe=target_locked && ((current_driver_binding(&st, now).is_some() && !st.phone_ip.is_empty()) || self.starting.is_some());
         let allow_phone_probe = self.lan_scan.is_none() && (idle_usb_status || active_selected_probe
             || (idle_lan_probe && self.lan_verify_until.is_some_and(|until| now < until)));
         let phone_caps = self.phone_hdr_probe.tick_controlled(
             phone_key.clone(), now,
-            PathBuf::from(&self.root_dir).join("platform-tools").join("adb.exe"), allow_phone_probe, idle_lan_probe,
+            PathBuf::from(&self.root_dir).join("platform-tools").join("adb.exe"), allow_phone_probe, idle_probe,
         );
         if idle_lan_probe && phone_caps.is_some() { if self.lan_verify_until.take().is_some() { self.lan_next_probe_at=Some(now+Duration::from_secs(10)); } }
         // Fresh runtime facts are kept separate from retained hardware hints.
@@ -2194,14 +2708,19 @@ impl VRFusionApp {
         let stale_caps=if phone_caps.as_ref().is_none_or(|c| !c.hdr_types_known() || !c.main10_known()) { self.phone_hdr_probe.last_verified() } else { None };
         let using_last_caps=stale_caps.is_some();
         let choice_caps=stale_caps.as_ref().or(phone_caps.as_ref());
-        let hdr10plus_helper = phone_hdr::hdr10plus_helper_present(std::path::Path::new(&self.root_dir));
+        if now.saturating_duration_since(self.last_helper_check) >= HELPER_CHECK_INTERVAL {
+            self.last_helper_check = now;
+            self.hdr10plus_helper_present = phone_hdr::hdr10plus_helper_present(Path::new(&self.root_dir));
+            self.audio_helper_present = audio_ui::helper_path(Path::new(&self.root_dir)).is_file();
+        }
+        let hdr10plus_helper = self.hdr10plus_helper_present;
         let phone_dovi = phone_hdr::DolbyP81Checks::evaluate(choice_caps, st.stream_fps, None);
-        let dovi_helper = self.dovi_helper_probe.tick(std::path::Path::new(&self.root_dir), phone_dovi.phone_eligible(), self.preview, now);
+        let dovi_helper = self.dovi_helper_probe.tick(Path::new(&self.root_dir), phone_dovi.phone_eligible(), self.preview, now);
         let dovi = phone_hdr::DolbyP81Checks::evaluate(choice_caps, st.stream_fps, dovi_helper);
         let mode_available = |mode: &str| phone_hdr::mode_available_with_dovi(choice_caps, mode, hdr10plus_helper, dovi);
         let selected_mode_available = mode_available(&st.video_codec);
         let selected_bitrate_valid = valid_profile_bitrate(&st.video_codec, st.bitrate_mbps);
-        let audio_helper_present = audio_ui::helper_path(std::path::Path::new(&self.root_dir)).is_file();
+        let audio_helper_present = self.audio_helper_present;
         let audio_support = if phone_key.is_none() { audio_ui::PhoneAudioSupport::Unknown }
             else if let Some(caps) = phone_caps.as_ref() {
                 if caps.audio_duplex == Some(true) { audio_ui::PhoneAudioSupport::Supported }
@@ -2225,16 +2744,26 @@ impl VRFusionApp {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(egui::RichText::new("VR").size(20.0).strong().color(Self::ACCENT));
                     ui.label(egui::RichText::new("Fusion").size(20.0).strong().color(Self::INK))
-                        .on_hover_text(std::env::current_exe().map(|path| path.display().to_string()).unwrap_or_default());
+                        .on_hover_text(&self.exe_path_label);
                     ui.separator();
                     ui.label(egui::RichText::new(Text::ControlCenter.get(en)).color(Self::MUTED).size(14.0));
                     ui.label(egui::RichText::new(ui_build_version(option_env!("VRFUSION_UI_BUILD_ID"))).color(Self::MUTED).size(14.0));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let label = Text::LanguageToggle.get(en);
                         if ui.button(label).on_hover_text(Text::SwitchLanguage.get(en)).clicked() {
-                            let mut state = self.state.lock().unwrap();
-                            state.lang_en = !en;
-                            if !self.preview { save_ui_cfg(&self.root_dir, &state); }
+                            let new_en = !en;
+                            {
+                                let mut state = lock_unpoisoned(&self.state);
+                                state.lang_en = new_en;
+                                if !self.preview {
+                                    self.ui_cfg_dirty = false;
+                                    self.ui_cfg_dirty_at = None;
+                                    persist_ui_cfg(&self.root_dir, &mut state);
+                                }
+                            }
+                            if !self.preview && !st.phone_ip.is_empty() {
+                                send_phone_cmd(&st.phone_ip, if new_en { "LANG EN" } else { "LANG RU" });
+                            }
                         }
                     });
                 });
@@ -2264,11 +2793,15 @@ impl VRFusionApp {
                     else { Text::SpecifyAWiFiIPOrVerify.get(en) })
                     .clicked() {
                     if let Some((serial, ip)) = destination {
-                        let audio = audio_effective.selection.clone();
-                        self.manual_wifi_start = serial.is_none() && ip.is_some() && st.serial.is_empty();
-                        self.session_outcome = None;
-                        self.pending_audio = Some(audio.clone());
-                        self.starting = Some(session_control::run_with_audio(PathBuf::from(&self.root_dir), Operation::Start, serial, ip, audio));
+                        // The normal launcher reads this file, not the staged
+                        // widget values. Never start it with a stale profile.
+                        if self.save_stream_cfg_now(&st.video_codec, st.bitrate_mbps, st.stream_fps) {
+                            let audio = audio_effective.selection.clone();
+                            self.manual_wifi_start = serial.is_none() && ip.is_some() && st.serial.is_empty();
+                            self.session_outcome = None;
+                            self.pending_audio = Some(audio.clone());
+                            self.starting = Some(session_control::run_with_audio(PathBuf::from(&self.root_dir), Operation::Start, serial, ip, audio));
+                        }
                     }
                 }
                 if using_last_caps && selected_mode_available { Self::help(ui,Text::VideoLastCapsStartRechecks.get(en)); }
@@ -2293,6 +2826,12 @@ impl VRFusionApp {
                 }
                 let (session, color) = self.session_status(en);
                 let response = ui.label(egui::RichText::new(session).color(color).size(14.0));
+                if st.ui_cfg_save_failed || st.stream_cfg_save_failed || st.win_cfg_save_failed {
+                    ui.label(egui::RichText::new(Text::ConfigWriteRetry.get(en)).color(Self::AMBER));
+                }
+                if st.command_overload_until.is_some_and(|until| now < until) {
+                    ui.label(egui::RichText::new(Text::CommandQueueFull.get(en)).color(Self::AMBER));
+                }
                 if let Some(outcome) = &self.session_outcome {
                     if !outcome.detail.is_empty() { response.on_hover_text(&outcome.detail); }
                 }
@@ -2392,7 +2931,15 @@ impl VRFusionApp {
                             });
                             } else {
                                 Self::metric_card(ui, Text::NavOptics.get(en), |ui| {
-                                let codec = match st.video_codec.as_str() { "hevc_dovi_p81" => "Dolby Vision P8.1 (exp.)", "hevc_hdr10plus" => "HDR10+ (exp.)", "hevc_hdr10" => "HDR10", "hevc_hlg" => "HLG", "hevc10" => "HEVC 10-bit SDR", "hevc" => "HEVC", _ => "H.264" };
+                                let codec = match st.video_codec.as_str() {
+                                    "hevc_dovi_p81" => Text::CodecDolbyP81Short.get(en),
+                                    "hevc_hdr10plus" => Text::CodecHdr10PlusShort.get(en),
+                                    "hevc_hdr10" => "HDR10",
+                                    "hevc_hlg" => "HLG",
+                                    "hevc10" => Text::CodecHevc10Short.get(en),
+                                    "hevc" => "HEVC",
+                                    _ => "H.264",
+                                };
                                 Self::metric(ui, Text::StreamSettings.get(en), format!("{codec} · ≤ {} FPS", st.stream_fps), Self::INK);
                                 Self::metric(ui, Text::PhoneDisplayCurrentMax.get(en), format_phone_refresh_status(phone_caps.as_ref(),stale_caps.as_ref(),en),
                                     if phone_caps.as_ref().is_some_and(|c| c.display_millihz.is_some()) { Self::INK } else { Self::MUTED });
@@ -2435,9 +2982,9 @@ impl VRFusionApp {
                                 }
                                 let pose = if st.imu_alive { format!("{:+.0}°   {:+.0}°   {:+.0}°", st.yaw, st.pitch, st.roll) } else { "—  /  —  /  —".into() };
                                 Self::metric(ui, Text::YawPitchRoll.get(en), pose, if st.imu_alive { Self::ACCENT } else { Self::MUTED });
-                                if ui.add_enabled(!self.preview && st.imu_alive, egui::Button::new(Text::Recenter.get(en))).clicked() {
+                                if ui.add_enabled(!self.preview && st.imu_alive && !st.phone_ip.is_empty(), egui::Button::new(Text::Recenter.get(en))).clicked() {
                                     send_phone_cmd(&st.phone_ip, "RECENTER");
-                                    self.state.lock().unwrap().last_log = Some(Notice::Message(Text::RecenterRequested));
+                                    lock_unpoisoned(&self.state).last_log = Some(Notice::Message(Text::RecenterRequested));
                                 }
                             });
                                 ui.add_space(6.0);
@@ -2465,23 +3012,24 @@ impl VRFusionApp {
                                 Self::card(ui, Text::SESSION.get(en), |ui| {
                                     ui.horizontal_wrapped(|ui| {
                             if ui.add_enabled(!self.preview && !st.serial.is_empty(), egui::Button::new(Text::OpenOnPhone.get(en))).clicked() {
-                                self.open_phone(&st.serial, false);
+                                self.open_phone(&st.serial);
                             }
                             let binding_mismatch = current_driver_binding(&st, now).is_some() && st.phone_ip.is_empty();
-                            if ui.add_enabled(!self.preview && !binding_mismatch && (st.driver_ok || st.overlay_ok || st.phone_connected), egui::Button::new(Text::ApplySettings.get(en))).clicked() {
+                            let phone_ready = st.phone_connected && !st.phone_ip.is_empty();
+                            if ui.add_enabled(!self.preview && !binding_mismatch && (st.driver_ok || st.overlay_ok || phone_ready), egui::Button::new(Text::ApplySettings.get(en))).clicked() {
                                 if st.driver_ok { apply_saved_driver_cfg(&st); }
                                 if st.overlay_ok { apply_saved_overlay_cfg(&st); }
-                                if st.phone_connected { apply_saved_phone_cfg(&st); }
-                                self.state.lock().unwrap().last_log = Some(Notice::Message(Text::SettingsSentToRespondingModules));
+                                if phone_ready { apply_saved_phone_cfg(&st); }
+                                lock_unpoisoned(&self.state).last_log = Some(Notice::Message(Text::SettingsSentToRespondingModules));
                             }
                             if ui.add_enabled(!self.preview && st.driver_ok, egui::Button::new(Text::ResetFloorOffset.get(en))).clicked() {
-                                let mut g = self.state.lock().unwrap();
+                                let mut g = lock_unpoisoned(&self.state);
                                 g.kinect_height = 0.0;
-                                save_ui_cfg(&self.root_dir, &g);
+                                persist_ui_cfg(&self.root_dir, &mut g);
                                 send_udp(DRIVER_PORT, "KINECT_HEIGHT_ZERO");
                             }
                             if ui.add_enabled(!self.preview && st.driver_ok, egui::Button::new(Text::LevelKinect.get(en))).clicked() {
-                                self.state.lock().unwrap().tilt_target = 0;
+                                lock_unpoisoned(&self.state).tilt_target = 0;
                                 send_udp(DRIVER_PORT, "KINECT_TILT_ZERO");
                             }
                         });
@@ -2495,42 +3043,50 @@ impl VRFusionApp {
                             if column == 0 {
                         Self::card(ui, Text::PhoneOpticsDisplay.get(en), |ui| {
                             let mut changed_ipd = false;
+                            let mut stopped_ipd = false;
                             ui.horizontal_wrapped(|ui| {
                                 Self::field_label(ui, Text::InterpupillaryDistanceIPDMm.get(en));
-                                if ui.add(egui::Slider::new(&mut st.ipd_mm, 50.0..=80.0).step_by(0.5)).changed() {
-                                    changed_ipd = true;
-                                }
+                                let r = ui.add(egui::Slider::new(&mut st.ipd_mm, 50.0..=80.0).step_by(0.5));
+                                if r.changed() { changed_ipd = true; }
+                                if r.drag_stopped() { stopped_ipd = true; }
                             });
                             if changed_ipd {
-                                { let mut g = self.state.lock().unwrap(); g.ipd_mm = st.ipd_mm; save_ui_cfg(&self.root_dir, &g); }
+                                lock_unpoisoned(&self.state).ipd_mm = st.ipd_mm;
+                                self.mark_ui_cfg_dirty();
                                 send_udp(DRIVER_PORT, &format!("SET_IPD {:.4}", st.ipd_mm / 1000.0));
                             }
+                            if stopped_ipd { self.flush_dirty_cfg(true, now); }
 
                             let mut changed_neck = false;
+                            let mut stopped_neck = false;
                             ui.horizontal_wrapped(|ui| {
                                 Self::field_label(ui, Text::HeadNeckPivotOffsetCm.get(en));
-                                if ui.add(egui::Slider::new(&mut st.neck_offset_cm, 0.0..=15.0).step_by(0.5)).changed() {
-                                    changed_neck = true;
-                                }
+                                let r = ui.add(egui::Slider::new(&mut st.neck_offset_cm, 0.0..=15.0).step_by(0.5));
+                                if r.changed() { changed_neck = true; }
+                                if r.drag_stopped() { stopped_neck = true; }
                             });
                             if changed_neck {
-                                { let mut g = self.state.lock().unwrap(); g.neck_offset_cm = st.neck_offset_cm; save_ui_cfg(&self.root_dir, &g); }
+                                lock_unpoisoned(&self.state).neck_offset_cm = st.neck_offset_cm;
+                                self.mark_ui_cfg_dirty();
                                 send_udp(DRIVER_PORT, &format!("SET_NECK_OFFSET {:.3}", st.neck_offset_cm / 100.0));
                             }
+                            if stopped_neck { self.flush_dirty_cfg(true, now); }
 
                             let mut changed_scale = false;
                             let mut stopped_scale = false;
                             ui.horizontal_wrapped(|ui| {
                                 Self::field_label(ui, Text::LensImageScale.get(en));
-                                let r = ui.add(egui::Slider::new(&mut st.lens_scale, 0.50..=1.30).step_by(0.01));
+                                let r = ui.add(egui::Slider::new(&mut st.lens_scale, 0.50..=1.50).step_by(0.01));
                                 if r.changed() { changed_scale = true; }
                                 if r.drag_stopped() { stopped_scale = true; }
                             });
                             if changed_scale {
-                                { let mut g = self.state.lock().unwrap(); g.lens_scale = st.lens_scale; save_ui_cfg(&self.root_dir, &g); }
+                                lock_unpoisoned(&self.state).lens_scale = st.lens_scale;
+                                self.mark_ui_cfg_dirty();
                                 send_phone_cmd_udp(&st.phone_ip, &format!("SCALE {:.2}", st.lens_scale));
                             }
                             if stopped_scale {
+                                self.flush_dirty_cfg(true, now);
                                 send_phone_cmd(&st.phone_ip, &format!("SCALE {:.2}", st.lens_scale));
                             }
 
@@ -2538,15 +3094,17 @@ impl VRFusionApp {
                             let mut stopped_off = false;
                             ui.horizontal_wrapped(|ui| {
                                 Self::field_label(ui, Text::VerticalOffsetPx.get(en));
-                                let r = ui.add(egui::Slider::new(&mut st.offset_y, -300..=300));
+                                let r = ui.add(egui::Slider::new(&mut st.offset_y, -400..=400));
                                 if r.changed() { changed_off = true; }
                                 if r.drag_stopped() { stopped_off = true; }
                             });
                             if changed_off {
-                                { let mut g = self.state.lock().unwrap(); g.offset_y = st.offset_y; save_ui_cfg(&self.root_dir, &g); }
+                                lock_unpoisoned(&self.state).offset_y = st.offset_y;
+                                self.mark_ui_cfg_dirty();
                                 send_phone_cmd_udp(&st.phone_ip, &format!("OFFSET_Y {}", st.offset_y));
                             }
                             if stopped_off {
+                                self.flush_dirty_cfg(true, now);
                                 send_phone_cmd(&st.phone_ip, &format!("OFFSET_Y {}", st.offset_y));
                             }
 
@@ -2559,10 +3117,12 @@ impl VRFusionApp {
                                 if r.drag_stopped() { stopped_div = true; }
                             });
                             if changed_div {
-                                { let mut g = self.state.lock().unwrap(); g.divider_px = st.divider_px; save_ui_cfg(&self.root_dir, &g); }
+                                lock_unpoisoned(&self.state).divider_px = st.divider_px;
+                                self.mark_ui_cfg_dirty();
                                 send_phone_cmd_udp(&st.phone_ip, &format!("DIVIDER {}", st.divider_px));
                             }
                             if stopped_div {
+                                self.flush_dirty_cfg(true, now);
                                 send_phone_cmd(&st.phone_ip, &format!("DIVIDER {}", st.divider_px));
                             }
 
@@ -2575,10 +3135,12 @@ impl VRFusionApp {
                                 if r.drag_stopped() { stopped_shift = true; }
                             });
                             if changed_shift {
-                                { let mut g = self.state.lock().unwrap(); g.ipd_shift = st.ipd_shift; save_ui_cfg(&self.root_dir, &g); }
+                                lock_unpoisoned(&self.state).ipd_shift = st.ipd_shift;
+                                self.mark_ui_cfg_dirty();
                                 send_phone_cmd_udp(&st.phone_ip, &format!("IPD_SHIFT {}", st.ipd_shift));
                             }
                             if stopped_shift {
+                                self.flush_dirty_cfg(true, now);
                                 send_phone_cmd(&st.phone_ip, &format!("IPD_SHIFT {}", st.ipd_shift));
                             }
 
@@ -2586,15 +3148,17 @@ impl VRFusionApp {
                             let mut stopped_hud = false;
                             ui.horizontal_wrapped(|ui| {
                                 Self::field_label(ui, Text::PhoneHUDScale.get(en));
-                                let r = ui.add(egui::Slider::new(&mut st.hud_scale, 0.50..=1.50).step_by(0.05));
+                                let r = ui.add(egui::Slider::new(&mut st.hud_scale, 0.50..=1.60).step_by(0.05));
                                 if r.changed() { changed_hud = true; }
                                 if r.drag_stopped() { stopped_hud = true; }
                             });
                             if changed_hud {
-                                { let mut g = self.state.lock().unwrap(); g.hud_scale = st.hud_scale; save_ui_cfg(&self.root_dir, &g); }
+                                lock_unpoisoned(&self.state).hud_scale = st.hud_scale;
+                                self.mark_ui_cfg_dirty();
                                 send_phone_cmd_udp(&st.phone_ip, &format!("UI_SCALE {:.2}", st.hud_scale));
                             }
                             if stopped_hud {
+                                self.flush_dirty_cfg(true, now);
                                 send_phone_cmd(&st.phone_ip, &format!("UI_SCALE {:.2}", st.hud_scale));
                             }
 
@@ -2603,20 +3167,33 @@ impl VRFusionApp {
                                 let flip_lbl = if st.flip_180 { Text::Text180FlipON.get(en) } else { Text::Text180FlipOFF.get(en) };
                                 if Self::choice(ui, st.flip_180, flip_lbl).clicked() {
                                     st.flip_180 = !st.flip_180;
-                                    { let mut g = self.state.lock().unwrap(); g.flip_180 = st.flip_180; save_ui_cfg(&self.root_dir, &g); }
+                                    { let mut g = lock_unpoisoned(&self.state); g.flip_180 = st.flip_180; persist_ui_cfg(&self.root_dir, &mut g); }
                                     send_phone_cmd(&st.phone_ip, if st.flip_180 { "SET_FLIP 1" } else { "SET_FLIP 0" });
                                 }
                                 let roll_lbl = if st.roll_inv { Text::InvertRollON.get(en) } else { Text::InvertRollOFF.get(en) };
                                 if Self::choice(ui, st.roll_inv, roll_lbl).clicked() {
                                     st.roll_inv = !st.roll_inv;
-                                    { let mut g = self.state.lock().unwrap(); g.roll_inv = st.roll_inv; save_ui_cfg(&self.root_dir, &g); }
+                                    { let mut g = lock_unpoisoned(&self.state); g.roll_inv = st.roll_inv; persist_ui_cfg(&self.root_dir, &mut g); }
                                     send_phone_cmd(&st.phone_ip, if st.roll_inv { "ROLL_INV 1" } else { "ROLL_INV 0" });
                                 }
                                 if ui.button(Text::ResetLensSettings.get(en)).clicked() {
-                                    {
-                                        let mut g = self.state.lock().unwrap();
-                                        g.ipd_mm = 63.0; g.ipd_shift = 0; g.lens_scale = 1.0; g.offset_y = 0; g.divider_px = 0; g.hud_scale = 1.0; save_ui_cfg(&self.root_dir, &g);
-                                    }
+                                    st.ipd_mm = 63.0;
+                                    st.ipd_shift = 0;
+                                    st.lens_scale = 1.0;
+                                    st.offset_y = 0;
+                                    st.divider_px = 0;
+                                    st.hud_scale = 1.0;
+                                    let snapshot = {
+                                        let mut g = lock_unpoisoned(&self.state);
+                                        g.ipd_mm = 63.0;
+                                        g.ipd_shift = 0;
+                                        g.lens_scale = 1.0;
+                                        g.offset_y = 0;
+                                        g.divider_px = 0;
+                                        g.hud_scale = 1.0;
+                                        g.clone()
+                                    };
+                                    self.save_ui_cfg_now(&snapshot);
                                     send_udp(DRIVER_PORT, "SET_IPD 0.0630");
                                     send_phone_cmd(&st.phone_ip, "IPD_SHIFT 0");
                                     send_phone_cmd(&st.phone_ip, "SCALE 1.0");
@@ -2638,7 +3215,7 @@ impl VRFusionApp {
                                     self.set_adb_target();
                                 }
                                 if ui.add_enabled(!target_locked && !st.serial.is_empty(), egui::Button::new(Text::OpenVRFusion.get(en))).clicked() {
-                                    self.open_phone(&st.serial, false);
+                                    self.open_phone(&st.serial);
                                 }
                             });
                         });
@@ -2654,21 +3231,24 @@ impl VRFusionApp {
                                 Self::field_label(ui, Text::QuickPresets.get(en));
                                 if mode_available("h264") && ui.button(Text::LowLatencyH26425Mbps.get(en)).clicked() {
                                     st.video_codec = "h264".into(); st.bitrate_mbps = 25;
-                                    { let mut g = self.state.lock().unwrap(); g.video_codec = "h264".into(); g.bitrate_mbps = 25; }
-                                    save_stream_cfg(&self.root_dir, "h264", 25, st.stream_fps);
-                                    self.state.lock().unwrap().last_log = Some(Notice::Message(Text::StreamProfileSavedNextSession));
+                                    { let mut g = lock_unpoisoned(&self.state); g.video_codec = "h264".into(); g.bitrate_mbps = 25; }
+                                    if self.save_stream_cfg_now("h264", 25, st.stream_fps) {
+                                        lock_unpoisoned(&self.state).last_log = Some(Notice::Message(Text::StreamProfileSavedNextSession));
+                                    }
                                 }
                                 if mode_available("hevc") && ui.button(Text::BalancedHEVC50Mbps.get(en)).clicked() {
                                     st.video_codec = "hevc".into(); st.bitrate_mbps = 50;
-                                    { let mut g = self.state.lock().unwrap(); g.video_codec = "hevc".into(); g.bitrate_mbps = 50; }
-                                    save_stream_cfg(&self.root_dir, "hevc", 50, st.stream_fps);
-                                    self.state.lock().unwrap().last_log = Some(Notice::Message(Text::StreamProfileSavedNextSession));
+                                    { let mut g = lock_unpoisoned(&self.state); g.video_codec = "hevc".into(); g.bitrate_mbps = 50; }
+                                    if self.save_stream_cfg_now("hevc", 50, st.stream_fps) {
+                                        lock_unpoisoned(&self.state).last_log = Some(Notice::Message(Text::StreamProfileSavedNextSession));
+                                    }
                                 }
                                 if mode_available("hevc") && ui.button(Text::MaxDetailHEVCCQP.get(en)).clicked() {
                                     st.video_codec = "hevc".into(); st.bitrate_mbps = 0;
-                                    { let mut g = self.state.lock().unwrap(); g.video_codec = "hevc".into(); g.bitrate_mbps = 0; }
-                                    save_stream_cfg(&self.root_dir, "hevc", 0, st.stream_fps);
-                                    self.state.lock().unwrap().last_log = Some(Notice::Message(Text::StreamProfileSavedNextSession));
+                                    { let mut g = lock_unpoisoned(&self.state); g.video_codec = "hevc".into(); g.bitrate_mbps = 0; }
+                                    if self.save_stream_cfg_now("hevc", 0, st.stream_fps) {
+                                        lock_unpoisoned(&self.state).last_log = Some(Notice::Message(Text::StreamProfileSavedNextSession));
+                                    }
                                 }
                             });
                             ui.add_space(4.0);
@@ -2676,27 +3256,36 @@ impl VRFusionApp {
                                 Self::field_label(ui, Text::VideoCodecNVENCMediaCodec.get(en));
                                 if mode_available("h264") && Self::choice(ui, st.video_codec == "h264", Text::H264AVCLowLatency.get(en)).clicked() {
                                     st.video_codec = "h264".into();
-                                    self.state.lock().unwrap().video_codec = "h264".into();
-                                    save_stream_cfg(&self.root_dir, &st.video_codec, st.bitrate_mbps, st.stream_fps);
-                                    self.state.lock().unwrap().last_log = Some(Notice::Message(Text::StreamProfileSavedNextSession));
+                                    lock_unpoisoned(&self.state).video_codec = "h264".into();
+                                    if self.save_stream_cfg_now(&st.video_codec, st.bitrate_mbps, st.stream_fps) {
+                                        lock_unpoisoned(&self.state).last_log = Some(Notice::Message(Text::StreamProfileSavedNextSession));
+                                    }
                                 }
                                 if mode_available("hevc") && Self::choice(ui, st.video_codec == "hevc", Text::HEVCH265HigherDetail.get(en)).clicked() {
                                     st.video_codec = "hevc".into();
-                                    self.state.lock().unwrap().video_codec = "hevc".into();
-                                    save_stream_cfg(&self.root_dir, &st.video_codec, st.bitrate_mbps, st.stream_fps);
-                                    self.state.lock().unwrap().last_log = Some(Notice::Message(Text::StreamProfileSavedNextSession));
+                                    lock_unpoisoned(&self.state).video_codec = "hevc".into();
+                                    if self.save_stream_cfg_now(&st.video_codec, st.bitrate_mbps, st.stream_fps) {
+                                        lock_unpoisoned(&self.state).last_log = Some(Notice::Message(Text::StreamProfileSavedNextSession));
+                                    }
                                 }
                             });
 
                             ui.add_space(6.0);
                             ui.horizontal_wrapped(|ui| {
-                                for (mode, ru, eng) in [("hevc10", "HEVC 10 бит SDR", "HEVC 10-bit SDR"), ("hevc_hdr10", "HDR10 (SDR → PQ)", "HDR10 (SDR → PQ)"), ("hevc_hlg", "HLG (SDR → HLG)", "HLG (SDR → HLG)"), ("hevc_hdr10plus", "HDR10+ (эксперимент, SDR → PQ)", "HDR10+ (experimental, SDR → PQ)"), ("hevc_dovi_p81", Text::DolbyP81Mode.get(false), Text::DolbyP81Mode.get(true))] {
+                                for (mode, label) in [
+                                    ("hevc10", Text::CodecHevc10Short),
+                                    ("hevc_hdr10", Text::CodecChoiceHdr10),
+                                    ("hevc_hlg", Text::CodecChoiceHlg),
+                                    ("hevc_hdr10plus", Text::CodecChoiceHdr10Plus),
+                                    ("hevc_dovi_p81", Text::DolbyP81Mode),
+                                ] {
                                     if !mode_available(mode) { continue; }
-                                    if Self::choice(ui, st.video_codec == mode, if en { eng } else { ru }).clicked() {
+                                    if Self::choice(ui, st.video_codec == mode, label.get(en)).clicked() {
                                         st.video_codec = mode.into();
-                                        self.state.lock().unwrap().video_codec = mode.into();
-                                        save_stream_cfg(&self.root_dir, mode, st.bitrate_mbps, st.stream_fps);
-                                        self.state.lock().unwrap().last_log = Some(Notice::Message(Text::StreamProfileSavedNextSession));
+                                        lock_unpoisoned(&self.state).video_codec = mode.into();
+                                        if self.save_stream_cfg_now(mode, st.bitrate_mbps, st.stream_fps) {
+                                            lock_unpoisoned(&self.state).last_log = Some(Notice::Message(Text::StreamProfileSavedNextSession));
+                                        }
                                     }
                                 }
                             });
@@ -2725,9 +3314,10 @@ impl VRFusionApp {
                                     choices += 1;
                                     if ui.add_enabled(profile_editable, egui::Button::new(label.get(en))).clicked() {
                                         st.video_codec = codec.into();
-                                        self.state.lock().unwrap().video_codec = st.video_codec.clone();
-                                        save_stream_cfg(&self.root_dir, &st.video_codec, st.bitrate_mbps, st.stream_fps);
-                                        self.state.lock().unwrap().last_log = Some(Notice::Message(Text::StreamProfileSavedNextSession));
+                                        lock_unpoisoned(&self.state).video_codec = st.video_codec.clone();
+                                        if self.save_stream_cfg_now(&st.video_codec, st.bitrate_mbps, st.stream_fps) {
+                                            lock_unpoisoned(&self.state).last_log = Some(Notice::Message(Text::StreamProfileSavedNextSession));
+                                        }
                                     }
                                 }
                                 if choices == 0 { Self::help(ui, Text::NoSupportedSdrDecoder.get(en)); }
@@ -2737,17 +3327,21 @@ impl VRFusionApp {
                                 Self::help(ui,Text::VideoHdrConversionCompact.get(en));
                             }
                             let mut changed_br = false;
+                            let mut flush_br = false;
                             let mut slider_val = if st.bitrate_mbps == 0 { 150 } else { st.bitrate_mbps };
                             ui.horizontal_wrapped(|ui| {
                                 Self::field_label(ui,Text::VideoBitrate.get(en));
-                                if ui.add_enabled(profile_editable && st.bitrate_mbps != 0, egui::Slider::new(&mut slider_val, (if st.video_codec == "hevc_dovi_p81" { 5 } else { 10 })..=150).suffix(Text::Mbps.get(en))).changed() {
+                                let r = ui.add_enabled(profile_editable && st.bitrate_mbps != 0, egui::Slider::new(&mut slider_val, 5..=150).suffix(Text::Mbps.get(en)));
+                                if r.changed() {
                                     st.bitrate_mbps = slider_val;
                                     changed_br = true;
                                 }
+                                if r.drag_stopped() { flush_br = true; }
                                 let unlim = st.bitrate_mbps == 0;
                                 if ui.add_enabled(profile_editable && (st.video_codec != "hevc_dovi_p81" || unlim), ChoiceButton::new(unlim, Text::NoBitrateCapCQP.get(en))).clicked() {
                                     st.bitrate_mbps = if unlim { 50 } else { 0 };
                                     changed_br = true;
+                                    flush_br = true;
                                 }
                             });
                             if st.video_codec == "hevc_dovi_p81" {
@@ -2756,20 +3350,28 @@ impl VRFusionApp {
                                 ui.label(egui::RichText::new(Text::CQP18WorksBestOverUSBVideo.get(en)).size(14.0).color(egui::Color32::from_rgb(251, 191, 36)));
                             }
                             if changed_br {
-                                self.state.lock().unwrap().bitrate_mbps = st.bitrate_mbps;
-                                save_stream_cfg(&self.root_dir, &st.video_codec, st.bitrate_mbps, st.stream_fps);
+                                lock_unpoisoned(&self.state).bitrate_mbps = st.bitrate_mbps;
+                                if flush_br {
+                                    self.save_stream_cfg_now(&st.video_codec, st.bitrate_mbps, st.stream_fps);
+                                } else {
+                                    self.mark_stream_cfg_dirty();
+                                }
+                            } else if flush_br {
+                                self.flush_dirty_cfg(true, now);
                             }
 
                             ui.horizontal_wrapped(|ui| {
                                 Self::field_label(ui,Text::ConfiguredStreamRateFPS.get(en));
                                 let mut cap = st.stream_fps;
-                                if ui.add_enabled(profile_editable, fps_cap_control(&mut cap)).changed() {
+                                let r = ui.add_enabled(profile_editable, fps_cap_control(&mut cap));
+                                if r.changed() {
                                     if let Some(cap) = valid_fps_cap(cap) {
                                         st.stream_fps = cap;
-                                        self.state.lock().unwrap().stream_fps = cap;
-                                        save_stream_cfg(&self.root_dir, &st.video_codec, st.bitrate_mbps, cap);
+                                        lock_unpoisoned(&self.state).stream_fps = cap;
+                                        self.mark_stream_cfg_dirty();
                                     }
                                 }
+                                if r.drag_stopped() { self.flush_dirty_cfg(true, now); }
                             });
                             Self::metric(ui, Text::PhoneDisplayCurrentMax.get(en), format_phone_refresh_status(phone_caps.as_ref(),stale_caps.as_ref(),en),
                                 if phone_caps.as_ref().is_some_and(|c| c.display_millihz.is_some()) { Self::INK } else { Self::MUTED });
@@ -2857,10 +3459,14 @@ impl VRFusionApp {
                     }
 
                     Tab::Controller => {
-                        ctx.request_repaint_after(Duration::from_millis(16));
+                        let binding_active = self.binding_vr_action.is_some() || self.binding_vr_axis.is_some();
+                        let poll_fast = !self.preview && (focused_now || binding_active);
+                        if poll_fast {
+                            ctx.request_repaint_after(Duration::from_millis(16));
+                        }
 
-                        // Direct XInput polling so controller works even when SteamVR is OFF
-                        let (local_slot, local_mask, local_axes) = if self.preview { (-1, 0, [0.0; 6]) } else { poll_local_xinput(st.xinput_slot) };
+                        // Direct XInput polling when focused or actively binding so controller works even when SteamVR is OFF
+                        let (local_slot, local_mask, local_axes) = if poll_fast { poll_local_xinput(st.xinput_slot) } else { (-1, 0, [0.0; 6]) };
                         let eff_slot = if st.driver_ok && st.active_pad_slot >= 0 { st.active_pad_slot } else { local_slot };
                         let eff_mask = if local_slot >= 0 { local_mask } else if st.driver_ok { st.pad_mask } else { 0 };
 
@@ -2882,10 +3488,10 @@ impl VRFusionApp {
                             }
                             if let Some((p_idx, _)) = best_p {
                                 {
-                                    let mut g = self.state.lock().unwrap();
+                                    let mut g = lock_unpoisoned(&self.state);
                                     g.stick_axis_map[vr_ax] = p_idx as i32;
                                     g.last_log = Some(Notice::Mapping { label: Text::Axis, from: p_idx as usize, to: vr_ax as usize });
-                                    save_ui_cfg(&self.root_dir, &g);
+                                    persist_ui_cfg(&self.root_dir, &mut g);
                                 }
                                 st.stick_axis_map[vr_ax] = p_idx as i32;
                                 send_udp(DRIVER_PORT, &format!("MAP_AXIS {} {} {}", vr_ax, p_idx, st.stick_axis_inv[vr_ax]));
@@ -2901,7 +3507,7 @@ impl VRFusionApp {
                                 if let Some(phys_idx) = (0..16).find(|&b| (newly_pressed & (1u32 << b)) != 0) {
                                     let mut cleared_old = Vec::new();
                                     {
-                                        let mut g = self.state.lock().unwrap();
+                                        let mut g = lock_unpoisoned(&self.state);
                                         for i in 0..16 {
                                             if g.pad_map[i] == target_act && i != phys_idx {
                                                 g.pad_map[i] = 0;
@@ -2911,7 +3517,7 @@ impl VRFusionApp {
                                         }
                                         g.pad_map[phys_idx] = target_act;
                                         g.last_log = Some(Notice::Mapping { label: Text::Button, from: phys_idx as usize, to: target_act as usize });
-                                        save_ui_cfg(&self.root_dir, &g);
+                                        persist_ui_cfg(&self.root_dir, &mut g);
                                     }
                                     st.pad_map[phys_idx] = target_act;
                                     for i in cleared_old {
@@ -2938,7 +3544,7 @@ impl VRFusionApp {
                                 Self::field_label(ui, Text::ControllerXInputSlot.get(en));
                                 for (val, name) in [(-1, Text::Auto.get(en)), (0, Text::Slot0.get(en)), (1, Text::Slot1.get(en)), (2, Text::Slot2.get(en)), (3, Text::Slot3.get(en))] {
                                     if Self::choice(ui, st.xinput_slot == val, name).clicked() {
-                                        { let mut g = self.state.lock().unwrap(); g.xinput_slot = val; save_ui_cfg(&self.root_dir, &g); }
+                                        { let mut g = lock_unpoisoned(&self.state); g.xinput_slot = val; persist_ui_cfg(&self.root_dir, &mut g); }
                                         send_udp(DRIVER_PORT, &format!("SET_XINPUT_IDX {}", val));
                                     }
                                 }
@@ -2948,12 +3554,12 @@ impl VRFusionApp {
                                 Self::field_label(ui, Text::ControllerOrientationKinect.get(en));
                                 if Self::choice(ui, st.ctrl_orient_mode == 0, Text::ShoulderForearmHand.get(en)).clicked() {
                                     st.ctrl_orient_mode = 0;
-                                    { let mut g = self.state.lock().unwrap(); g.ctrl_orient_mode = 0; save_ui_cfg(&self.root_dir, &g); }
+                                    { let mut g = lock_unpoisoned(&self.state); g.ctrl_orient_mode = 0; persist_ui_cfg(&self.root_dir, &mut g); }
                                     send_udp(DRIVER_PORT, "SET_CTRL_MODE 0");
                                 }
                                 if Self::choice(ui, st.ctrl_orient_mode == 1, Text::HandOnly.get(en)).clicked() {
                                     st.ctrl_orient_mode = 1;
-                                    { let mut g = self.state.lock().unwrap(); g.ctrl_orient_mode = 1; save_ui_cfg(&self.root_dir, &g); }
+                                    { let mut g = lock_unpoisoned(&self.state); g.ctrl_orient_mode = 1; persist_ui_cfg(&self.root_dir, &mut g); }
                                     send_udp(DRIVER_PORT, "SET_CTRL_MODE 1");
                                 }
                             });
@@ -2964,27 +3570,36 @@ impl VRFusionApp {
                             ui.horizontal_wrapped(|ui| {
                                 Self::field_label(ui, Text::StickDeadzone.get(en));
                                 let mut dz = st.stick_deadzone;
-                                if ui.add(egui::Slider::new(&mut dz, 0.0..=0.30).step_by(0.01).custom_formatter(|v, _| format!("{:.0}%", v * 100.0))).changed() {
-                                    { let mut g = self.state.lock().unwrap(); g.stick_deadzone = dz; save_ui_cfg(&self.root_dir, &g); }
+                                let r = ui.add(egui::Slider::new(&mut dz, 0.0..=0.30).step_by(0.01).custom_formatter(|v, _| format!("{:.0}%", v * 100.0)));
+                                if r.changed() {
+                                    lock_unpoisoned(&self.state).stick_deadzone = dz;
+                                    self.mark_ui_cfg_dirty();
                                     send_udp(DRIVER_PORT, &format!("SET_DEADZONE {:.2}", dz));
                                 }
+                                if r.drag_stopped() { self.flush_dirty_cfg(true, now); }
                             });
                             ui.horizontal_wrapped(|ui| {
                                 Self::field_label(ui, Text::Sensitivity.get(en));
                                 let mut sens = st.stick_sens;
-                                if ui.add(egui::Slider::new(&mut sens, 0.50..=1.50).step_by(0.05).custom_formatter(|v, _| format!("{:.0}%", v * 100.0))).changed() {
-                                    { let mut g = self.state.lock().unwrap(); g.stick_sens = sens; save_ui_cfg(&self.root_dir, &g); }
+                                let r = ui.add(egui::Slider::new(&mut sens, 0.50..=1.50).step_by(0.05).custom_formatter(|v, _| format!("{:.0}%", v * 100.0)));
+                                if r.changed() {
+                                    lock_unpoisoned(&self.state).stick_sens = sens;
+                                    self.mark_ui_cfg_dirty();
                                     send_udp(DRIVER_PORT, &format!("SET_STICK_SENS {:.2}", sens));
                                 }
+                                if r.drag_stopped() { self.flush_dirty_cfg(true, now); }
                             });
                             ui.add_space(4.0);
                             ui.horizontal_wrapped(|ui| {
                                 Self::field_label(ui, Text::HapticVibration.get(en));
                                 let mut hap = st.haptic_strength;
-                                if ui.add(egui::Slider::new(&mut hap, 0.0..=1.0).step_by(0.05).custom_formatter(|v, _| format!("{:.0}%", v * 100.0))).changed() {
-                                    { let mut g = self.state.lock().unwrap(); g.haptic_strength = hap; save_ui_cfg(&self.root_dir, &g); }
+                                let r = ui.add(egui::Slider::new(&mut hap, 0.0..=1.0).step_by(0.05).custom_formatter(|v, _| format!("{:.0}%", v * 100.0)));
+                                if r.changed() {
+                                    lock_unpoisoned(&self.state).haptic_strength = hap;
+                                    self.mark_ui_cfg_dirty();
                                     send_udp(DRIVER_PORT, &format!("SET_HAPTIC {:.2}", hap));
                                 }
+                                if r.drag_stopped() { self.flush_dirty_cfg(true, now); }
                             });
                             ui.horizontal_wrapped(|ui| {
                                 if ui.button(Text::HapticTestLeft.get(en)).clicked() { send_udp(DRIVER_PORT, "TEST_HAPTIC_L"); }
@@ -2999,10 +3614,10 @@ impl VRFusionApp {
                                     st.stick_axis_inv.swap(0, 2);
                                     st.stick_axis_inv.swap(1, 3);
                                     {
-                                        let mut g = self.state.lock().unwrap();
+                                        let mut g = lock_unpoisoned(&self.state);
                                         g.stick_axis_map = st.stick_axis_map;
                                         g.stick_axis_inv = st.stick_axis_inv;
-                                        save_ui_cfg(&self.root_dir, &g);
+                                        persist_ui_cfg(&self.root_dir, &mut g);
                                     }
                                     for i in 0..4 {
                                         send_udp(DRIVER_PORT, &format!("MAP_AXIS {} {} {}", i, st.stick_axis_map[i], st.stick_axis_inv[i]));
@@ -3012,14 +3627,18 @@ impl VRFusionApp {
                             ui.horizontal_wrapped(|ui| {
                                 Self::field_label(ui, Text::Presets.get(en));
                                 if ui.button(Text::Default.get(en)).clicked() {
-                                    let m = [8, 9, 3, 4, 2, 7, 5, 10, 11, 12, 0, 0, 0, 0, 1, 6];
-                                    { let mut g = self.state.lock().unwrap(); g.pad_map = m; save_ui_cfg(&self.root_dir, &g); }
+                                    let m = DEFAULT_PAD_MAP;
+                                    { let mut g = lock_unpoisoned(&self.state); g.pad_map = m; persist_ui_cfg(&self.root_dir, &mut g); }
+                                    self.ui_cfg_dirty = false;
+                                    self.ui_cfg_dirty_at = None;
                                     st.pad_map = m;
                                     for (i, &act) in m.iter().enumerate() { send_udp(DRIVER_PORT, &format!("MAP_BTN {} {}", i, act)); }
                                 }
                                 if ui.button(Text::VrchatDpadPreset.get(en)).clicked() {
-                                    let m = [8, 9, 0, 0, 2, 7, 5, 10, 11, 12, 0, 3, 4, 0, 1, 6];
-                                    { let mut g = self.state.lock().unwrap(); g.pad_map = m; save_ui_cfg(&self.root_dir, &g); }
+                                    let m = VRCHAT_DPAD_PAD_MAP;
+                                    { let mut g = lock_unpoisoned(&self.state); g.pad_map = m; persist_ui_cfg(&self.root_dir, &mut g); }
+                                    self.ui_cfg_dirty = false;
+                                    self.ui_cfg_dirty_at = None;
                                     st.pad_map = m;
                                     for (i, &act) in m.iter().enumerate() { send_udp(DRIVER_PORT, &format!("MAP_BTN {} {}", i, act)); }
                                 }
@@ -3041,10 +3660,10 @@ impl VRFusionApp {
 
                             if let Some((vr_ax, p_ax, inv)) = axis_action {
                                 {
-                                    let mut g = self.state.lock().unwrap();
+                                    let mut g = lock_unpoisoned(&self.state);
                                     g.stick_axis_map[vr_ax] = p_ax;
                                     g.stick_axis_inv[vr_ax] = inv;
-                                    save_ui_cfg(&self.root_dir, &g);
+                                    persist_ui_cfg(&self.root_dir, &mut g);
                                 }
                                 send_udp(DRIVER_PORT, &format!("MAP_AXIS {} {} {}", vr_ax, p_ax, inv));
                             }
@@ -3053,7 +3672,7 @@ impl VRFusionApp {
                                 let act_id = act_id_u as i32;
                                 let mut cleared = Vec::new();
                                 {
-                                    let mut g = self.state.lock().unwrap();
+                                    let mut g = lock_unpoisoned(&self.state);
                                     for i in 0..16 {
                                         if g.pad_map[i] == act_id {
                                             g.pad_map[i] = 0;
@@ -3061,7 +3680,7 @@ impl VRFusionApp {
                                             cleared.push(i);
                                         }
                                     }
-                                    save_ui_cfg(&self.root_dir, &g);
+                                    persist_ui_cfg(&self.root_dir, &mut g);
                                 }
                                 for i in cleared {
                                     send_udp(DRIVER_PORT, &format!("MAP_BTN {} 0", i));
@@ -3071,19 +3690,18 @@ impl VRFusionApp {
                             ui.add_space(10.0);
                             ui.horizontal_wrapped(|ui| {
                                 if ui.add(egui::Button::new(Text::ResetBothControllers.get(en)).min_size(egui::vec2(320.0, 32.0))).clicked() {
-                                    let def_map = [8, 9, 3, 4, 2, 7, 10, 5, 11, 12, 0, 0, 0, 0, 1, 6];
-                                    {
-                                        let mut g = self.state.lock().unwrap();
-                                        g.pad_map = def_map;
-                                        g.left_stick_src = 1;
-                                        g.right_stick_src = 2;
+                                    let snapshot = {
+                                        let mut g = lock_unpoisoned(&self.state);
+                                        apply_default_controller_layout(&mut g);
                                         g.last_log = Some(Notice::Message(Text::BothControllerLayoutsWereReset));
-                                        save_ui_cfg(&self.root_dir, &g);
-                                    }
-                                    st.pad_map = def_map;
-                                    st.stick_axis_map = [0, 1, 2, 3];
-                                    st.stick_axis_inv = [1, 1, 1, 1];
-                                    if let Ok(mut g) = self.state.lock() { g.stick_axis_map = [0, 1, 2, 3]; g.stick_axis_inv = [1, 1, 1, 1]; save_ui_cfg(&self.root_dir, &g); }
+                                        g.clone()
+                                    };
+                                    st.pad_map = snapshot.pad_map;
+                                    st.left_stick_src = snapshot.left_stick_src;
+                                    st.right_stick_src = snapshot.right_stick_src;
+                                    st.stick_axis_map = snapshot.stick_axis_map;
+                                    st.stick_axis_inv = snapshot.stick_axis_inv;
+                                    self.save_ui_cfg_now(&snapshot);
                                     self.binding_vr_action = None;
                                     self.binding_vr_axis = None;
                                     send_udp(DRIVER_PORT, "RESET_MAP");
@@ -3096,8 +3714,16 @@ impl VRFusionApp {
                     }
 
                     Tab::Kinect => {
-                        if !self.preview && self.vrchat_probe.is_none() {
-                            self.vrchat_probe = vrchat::Probe::start(now);
+                        if !self.preview && self.vrchat_probe.is_none() && self.vrchat_retry_at.is_none_or(|t| now >= t) {
+                            match vrchat::Probe::start(now) {
+                                Some(probe) => {
+                                    self.vrchat_probe = Some(probe);
+                                    self.vrchat_retry_at = None;
+                                }
+                                None => {
+                                    self.vrchat_retry_at = Some(now + VRCHAT_SPAWN_RETRY_BACKOFF);
+                                }
+                            }
                         }
                         let result = self.vrchat_probe.as_mut().and_then(|probe| probe.poll(now));
                         Self::vrchat_card(ui, en, result, &st, now);
@@ -3144,7 +3770,7 @@ impl VRFusionApp {
                                     }
                                     ui.horizontal_wrapped(|ui| {
                                         if ui.add_enabled(!self.preview&&!sampling&&!freeze_busy,egui::Button::new(Text::FbtFreezeStart.get(en))).clicked(){send_udp(DRIVER_PORT,"FBT_FREEZE_CAPTURE");}
-                                        if ui.add_enabled(!self.preview&&!sampling&&!freeze_busy,egui::Button::new(if en {"Capture all 11 poses"} else {"Захватить все 11 поз"})).clicked(){send_udp(DRIVER_PORT,"FBT_FREEZE_CAPTURE_ALL");}
+                                        if ui.add_enabled(!self.preview&&!sampling&&!freeze_busy,egui::Button::new(Text::FbtFreezeCaptureAll.get(en))).clicked(){send_udp(DRIVER_PORT,"FBT_FREEZE_CAPTURE_ALL");}
                                         if ui.add_enabled(!self.preview&&freeze_busy,egui::Button::new(Text::FbtFreezeRelease.get(en))).clicked(){send_udp(DRIVER_PORT,"FBT_FREEZE_RELEASE");}
                                         if ui.add_enabled(!self.preview&&frozen,egui::Button::new(Text::FbtFreezeRenew.get(en))).clicked(){send_udp(DRIVER_PORT,"FBT_FREEZE_RENEW");}
                                     });
@@ -3274,48 +3900,68 @@ impl VRFusionApp {
                                 let mode_lbl = if st.kinect_seated { Text::ModeSeated.get(en) } else { Text::ModeStandingFullBody.get(en) };
                                 if ui.button(mode_lbl).clicked() {
                                     st.kinect_seated = !st.kinect_seated;
-                                    { let mut g = self.state.lock().unwrap(); g.kinect_seated = st.kinect_seated; save_ui_cfg(&self.root_dir, &g); }
+                                    { let mut g = lock_unpoisoned(&self.state); g.kinect_seated = st.kinect_seated; persist_ui_cfg(&self.root_dir, &mut g); }
                                     send_udp(DRIVER_PORT, &format!("SET_KINECT_SEATED {}", if st.kinect_seated { 1 } else { 0 }));
                                 }
                                 let mir_lbl = if st.kinect_mirror { Text::MirrorON.get(en) } else { Text::MirrorOFF.get(en) };
                                 if ui.button(mir_lbl).clicked() {
                                     st.kinect_mirror = !st.kinect_mirror;
-                                    { let mut g = self.state.lock().unwrap(); g.kinect_mirror = st.kinect_mirror; save_ui_cfg(&self.root_dir, &g); }
+                                    { let mut g = lock_unpoisoned(&self.state); g.kinect_mirror = st.kinect_mirror; persist_ui_cfg(&self.root_dir, &mut g); }
                                     send_udp(DRIVER_PORT, &format!("SET_KINECT_MIRROR {}", if st.kinect_mirror { 1 } else { 0 }));
                                 }
                                 let at_lbl = if st.kinect_auto_tilt { Text::AutoFocusON.get(en) } else { Text::AutoFocusOFF.get(en) };
                                 if ui.button(at_lbl).clicked() {
                                     st.kinect_auto_tilt = !st.kinect_auto_tilt;
-                                    { let mut g = self.state.lock().unwrap(); g.kinect_auto_tilt = st.kinect_auto_tilt; save_ui_cfg(&self.root_dir, &g); }
+                                    { let mut g = lock_unpoisoned(&self.state); g.kinect_auto_tilt = st.kinect_auto_tilt; persist_ui_cfg(&self.root_dir, &mut g); }
                                     send_udp(DRIVER_PORT, &format!("SET_KINECT_AUTO_TILT {}", if st.kinect_auto_tilt { 1 } else { 0 }));
                                 }
                                 let lk_lbl = if st.kinect_motor_locked { Text::MotorLocked.get(en) } else { Text::MotorUnlocked.get(en) };
                                 if ui.button(lk_lbl).clicked() {
                                     st.kinect_motor_locked = !st.kinect_motor_locked;
-                                    { let mut g = self.state.lock().unwrap(); g.kinect_motor_locked = st.kinect_motor_locked; save_ui_cfg(&self.root_dir, &g); }
+                                    { let mut g = lock_unpoisoned(&self.state); g.kinect_motor_locked = st.kinect_motor_locked; persist_ui_cfg(&self.root_dir, &mut g); }
                                     send_udp(DRIVER_PORT, &format!("SET_KINECT_MOTOR_LOCK {}", if st.kinect_motor_locked { 1 } else { 0 }));
                                 }
                             });
 
                             ui.add_space(10.0);
+                            if st.driver_ok {
+                                let reported = st.kinect_tilt.clamp(KINECT_TILT_MIN, KINECT_TILT_MAX);
+                                let holding = self.tilt_hold_until.is_some_and(|until| now < until);
+                                if !self.tilt_synced || (!self.tilt_dragging && !holding) {
+                                    st.tilt_target = reported;
+                                    lock_unpoisoned(&self.state).tilt_target = reported;
+                                    self.tilt_synced = true;
+                                }
+                            } else {
+                                self.tilt_synced = false;
+                            }
+                            st.tilt_target = st.tilt_target.clamp(KINECT_TILT_MIN, KINECT_TILT_MAX);
                             ui.horizontal_wrapped(|ui| {
                                 ui.label(if st.driver_ok { format!("{}: {:+}°", Text::MotorTilt.get(en), st.kinect_tilt) } else { Text::MotorTiltNoData.get(en).into() });
-                                if ui.add(egui::Slider::new(&mut st.tilt_target, -27..=27)).changed() {
-                                    self.state.lock().unwrap().tilt_target = st.tilt_target;
-                                    send_udp(DRIVER_PORT, &format!("KINECT_TILT_SET {}", st.tilt_target));
+                                let tilt_resp = ui.add(egui::Slider::new(&mut st.tilt_target, KINECT_TILT_MIN..=KINECT_TILT_MAX));
+                                self.tilt_dragging = tilt_resp.dragged() || tilt_resp.is_pointer_button_down_on();
+                                if tilt_resp.changed() {
+                                    st.tilt_target = st.tilt_target.clamp(KINECT_TILT_MIN, KINECT_TILT_MAX);
+                                    lock_unpoisoned(&self.state).tilt_target = st.tilt_target;
+                                    self.tilt_hold_until = Some(now + Duration::from_secs(3));
+                                    send_udp(DRIVER_PORT, &kinect_tilt_command(st.tilt_target));
                                 }
                                 if ui.button("▲ +5°").clicked() {
-                                    st.tilt_target = (st.tilt_target + 5).clamp(-27, 27);
-                                    self.state.lock().unwrap().tilt_target = st.tilt_target;
-                                    send_udp(DRIVER_PORT, &format!("KINECT_TILT_SET {}", st.tilt_target));
+                                    st.tilt_target = (st.tilt_target + 5).clamp(KINECT_TILT_MIN, KINECT_TILT_MAX);
+                                    lock_unpoisoned(&self.state).tilt_target = st.tilt_target;
+                                    self.tilt_hold_until = Some(now + Duration::from_secs(3));
+                                    send_udp(DRIVER_PORT, &kinect_tilt_command(st.tilt_target));
                                 }
                                 if ui.button("▼ -5°").clicked() {
-                                    st.tilt_target = (st.tilt_target - 5).clamp(-27, 27);
-                                    self.state.lock().unwrap().tilt_target = st.tilt_target;
-                                    send_udp(DRIVER_PORT, &format!("KINECT_TILT_SET {}", st.tilt_target));
+                                    st.tilt_target = (st.tilt_target - 5).clamp(KINECT_TILT_MIN, KINECT_TILT_MAX);
+                                    lock_unpoisoned(&self.state).tilt_target = st.tilt_target;
+                                    self.tilt_hold_until = Some(now + Duration::from_secs(3));
+                                    send_udp(DRIVER_PORT, &kinect_tilt_command(st.tilt_target));
                                 }
                                 if ui.button(Text::Level0.get(en)).clicked() {
-                                    self.state.lock().unwrap().tilt_target = 0;
+                                    st.tilt_target = 0;
+                                    lock_unpoisoned(&self.state).tilt_target = 0;
+                                    self.tilt_hold_until = Some(now + Duration::from_secs(3));
                                     send_udp(DRIVER_PORT, "KINECT_TILT_ZERO");
                                 }
                             });
@@ -3324,10 +3970,13 @@ impl VRFusionApp {
                             ui.horizontal_wrapped(|ui| {
                                 Self::field_label(ui, Text::PlayspaceCenterDistanceZM.get(en));
                                 let mut cz = st.kinect_center_z;
-                                if ui.add(egui::Slider::new(&mut cz, 1.0..=3.5).step_by(0.05)).changed() {
-                                    { let mut g = self.state.lock().unwrap(); g.kinect_center_z = cz; save_ui_cfg(&self.root_dir, &g); }
+                                let r = ui.add(egui::Slider::new(&mut cz, 1.0..=3.5).step_by(0.05));
+                                if r.changed() {
+                                    lock_unpoisoned(&self.state).kinect_center_z = cz;
+                                    self.mark_ui_cfg_dirty();
                                     send_udp(DRIVER_PORT, &format!("SET_CENTER_Z {:.2}", cz));
                                 }
+                                if r.drag_stopped() { self.flush_dirty_cfg(true, now); }
 if ui.button(Text::SetCurrentAsCenter.get(en)).clicked() {
                                     send_udp(DRIVER_PORT, "RECENTER_KINECT");
                                 }
@@ -3341,7 +3990,7 @@ if ui.button(Text::SetCurrentAsCenter.get(en)).clicked() {
                                 };
                                 if Self::choice(ui, st.auto_yaw_fix, yaw_lbl).clicked() {
                                     st.auto_yaw_fix = !st.auto_yaw_fix;
-                                    { let mut g = self.state.lock().unwrap(); g.auto_yaw_fix = st.auto_yaw_fix; save_ui_cfg(&self.root_dir, &g); }
+                                    { let mut g = lock_unpoisoned(&self.state); g.auto_yaw_fix = st.auto_yaw_fix; persist_ui_cfg(&self.root_dir, &mut g); }
                                     send_udp(DRIVER_PORT, &format!("SET_AUTO_YAW_FIX {}", if st.auto_yaw_fix { 1 } else { 0 }));
                                 }
                                 if ui.button(Text::ResetYawFix.get(en)).clicked() {
@@ -3359,18 +4008,24 @@ if ui.button(Text::SetCurrentAsCenter.get(en)).clicked() {
                             ui.horizontal_wrapped(|ui| {
                                 ui.label(format!("{}: {:+.2} {}", Text::FloorOffset.get(en), st.kinect_height, Text::M.get(en)));
                                 if ui.button(Text::Text5Cm.get(en)).clicked() {
-                                    st.kinect_height += 0.05;
-                                    { let mut g = self.state.lock().unwrap(); g.kinect_height = st.kinect_height; save_ui_cfg(&self.root_dir, &g); }
+                                    st.kinect_height = (st.kinect_height + 0.05).clamp(KINECT_HEIGHT_MIN, KINECT_HEIGHT_MAX);
+                                    { let mut g = lock_unpoisoned(&self.state); g.kinect_height = st.kinect_height; persist_ui_cfg(&self.root_dir, &mut g); }
+                                    self.ui_cfg_dirty = false;
+                                    self.ui_cfg_dirty_at = None;
                                     send_udp(DRIVER_PORT, &format!("SET_KINECT_HEIGHT {:.2}", st.kinect_height));
                                 }
                                 if ui.button(Text::Reset0.get(en)).clicked() {
                                     st.kinect_height = 0.0;
-                                    { let mut g = self.state.lock().unwrap(); g.kinect_height = 0.0; save_ui_cfg(&self.root_dir, &g); }
+                                    { let mut g = lock_unpoisoned(&self.state); g.kinect_height = 0.0; persist_ui_cfg(&self.root_dir, &mut g); }
+                                    self.ui_cfg_dirty = false;
+                                    self.ui_cfg_dirty_at = None;
                                     send_udp(DRIVER_PORT, "SET_KINECT_HEIGHT 0.00");
                                 }
                                 if ui.button(Text::Text5Cm2.get(en)).clicked() {
-                                    st.kinect_height -= 0.05;
-                                    { let mut g = self.state.lock().unwrap(); g.kinect_height = st.kinect_height; save_ui_cfg(&self.root_dir, &g); }
+                                    st.kinect_height = (st.kinect_height - 0.05).clamp(KINECT_HEIGHT_MIN, KINECT_HEIGHT_MAX);
+                                    { let mut g = lock_unpoisoned(&self.state); g.kinect_height = st.kinect_height; persist_ui_cfg(&self.root_dir, &mut g); }
+                                    self.ui_cfg_dirty = false;
+                                    self.ui_cfg_dirty_at = None;
                                     send_udp(DRIVER_PORT, &format!("SET_KINECT_HEIGHT {:.2}", st.kinect_height));
                                 }
                             });
@@ -3379,10 +4034,13 @@ if ui.button(Text::SetCurrentAsCenter.get(en)).clicked() {
                             ui.horizontal_wrapped(|ui| {
                                 Self::field_label(ui, Text::SkeletonSmoothingKinect.get(en));
                                 let mut sm = st.kinect_smooth;
-                                if ui.add(egui::Slider::new(&mut sm, 0.0..=0.90).step_by(0.05).custom_formatter(|v, _| format!("{:.0}%", v * 100.0))).changed() {
-                                    { let mut g = self.state.lock().unwrap(); g.kinect_smooth = sm; save_ui_cfg(&self.root_dir, &g); }
+                                let r = ui.add(egui::Slider::new(&mut sm, 0.0..=0.90).step_by(0.05).custom_formatter(|v, _| format!("{:.0}%", v * 100.0)));
+                                if r.changed() {
+                                    lock_unpoisoned(&self.state).kinect_smooth = sm;
+                                    self.mark_ui_cfg_dirty();
                                     send_udp(DRIVER_PORT, &format!("SET_SMOOTH {:.2}", sm));
                                 }
+                                if r.drag_stopped() { self.flush_dirty_cfg(true, now); }
                                 ui.label(egui::RichText::new(Text::Text0FastestResponse70LeastJitter.get(en)).size(14.0).color(egui::Color32::from_rgb(148, 163, 184)));
                             });
 
@@ -3393,7 +4051,7 @@ if ui.button(Text::SetCurrentAsCenter.get(en)).clicked() {
                                 for (m, name) in cam_names.iter().enumerate() {
                                     if Self::choice(ui, st.cam_mode == m as i32, *name).clicked() {
                                         st.cam_mode = m as i32;
-                                        { let mut g = self.state.lock().unwrap(); g.cam_mode = m as i32; save_ui_cfg(&self.root_dir, &g); }
+                                        { let mut g = lock_unpoisoned(&self.state); g.cam_mode = m as i32; persist_ui_cfg(&self.root_dir, &mut g); }
                                         send_udp(DRIVER_PORT, &format!("SET_CAM_MODE {}", m));
                                         send_phone_cmd(&st.phone_ip, &format!("SET_CAM_MODE {}", m));
                                     }
@@ -3410,7 +4068,7 @@ if ui.button(Text::SetCurrentAsCenter.get(en)).clicked() {
                                 for (m, name) in mode_txt.iter().enumerate() {
                                     if Self::choice(ui, st.radar_mode == m as i32, *name).clicked() {
                                         st.radar_mode = m as i32;
-                                        { let mut g = self.state.lock().unwrap(); g.radar_mode = m as i32; save_ui_cfg(&self.root_dir, &g); }
+                                        { let mut g = lock_unpoisoned(&self.state); g.radar_mode = m as i32; persist_ui_cfg(&self.root_dir, &mut g); }
                                         send_udp(OVERLAY_PORT, &format!("RADAR_MODE={}", m));
                                     }
                                 }
@@ -3421,7 +4079,7 @@ if ui.button(Text::SetCurrentAsCenter.get(en)).clicked() {
                                 for (m, name) in mode_txt.iter().enumerate() {
                                     if Self::choice(ui, st.floor_mode == m as i32, *name).clicked() {
                                         st.floor_mode = m as i32;
-                                        { let mut g = self.state.lock().unwrap(); g.floor_mode = m as i32; save_ui_cfg(&self.root_dir, &g); }
+                                        { let mut g = lock_unpoisoned(&self.state); g.floor_mode = m as i32; persist_ui_cfg(&self.root_dir, &mut g); }
                                         send_udp(OVERLAY_PORT, &format!("FLOOR_MODE={}", m));
                                     }
                                 }
@@ -3431,22 +4089,25 @@ if ui.button(Text::SetCurrentAsCenter.get(en)).clicked() {
                                 Self::field_label(ui, Text::KinectCameraPassthroughInVR.get(en));
                                 if Self::choice(ui, !st.cam_vr, Text::OFF.get(en)).clicked() {
                                     st.cam_vr = false;
-                                    { let mut g = self.state.lock().unwrap(); g.cam_vr = false; save_ui_cfg(&self.root_dir, &g); }
+                                    { let mut g = lock_unpoisoned(&self.state); g.cam_vr = false; persist_ui_cfg(&self.root_dir, &mut g); }
                                     send_udp(OVERLAY_PORT, "CAM_VR=0");
                                 }
                                 if Self::choice(ui, st.cam_vr, Text::ON.get(en)).clicked() {
                                     st.cam_vr = true;
-                                    { let mut g = self.state.lock().unwrap(); g.cam_vr = true; save_ui_cfg(&self.root_dir, &g); }
+                                    { let mut g = lock_unpoisoned(&self.state); g.cam_vr = true; persist_ui_cfg(&self.root_dir, &mut g); }
                                     send_udp(OVERLAY_PORT, "CAM_VR=1");
                                 }
                             });
                             ui.add_space(10.0);
                             ui.horizontal_wrapped(|ui| {
                                 Self::field_label(ui, Text::ProximityAlertDistanceM.get(en));
-                                if ui.add(radar_alert_slider(&mut st.alert_dist)).changed() {
-                                    { let mut g = self.state.lock().unwrap(); g.alert_dist = st.alert_dist; save_ui_cfg(&self.root_dir, &g); }
+                                let r = ui.add(radar_alert_slider(&mut st.alert_dist));
+                                if r.changed() {
+                                    lock_unpoisoned(&self.state).alert_dist = st.alert_dist;
+                                    self.mark_ui_cfg_dirty();
                                     send_udp(OVERLAY_PORT, &radar_alert_command(st.alert_dist));
                                 }
+                                if r.drag_stopped() { self.flush_dirty_cfg(true, now); }
                             });
                             Self::help(ui, Text::ShorterDistanceMeansALaterAlertFloor.get(en));
                         });
@@ -3461,17 +4122,19 @@ if ui.button(Text::SetCurrentAsCenter.get(en)).clicked() {
         let win_rect = ctx.input(|i| i.viewport().inner_rect);
         let win_max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
         let close_req = ctx.input(|i| i.viewport().close_requested());
+        self.flush_dirty_cfg(close_req, now);
         if let Some(r) = win_rect {
             let sig = format!("{:.0},{:.0},{:.0},{:.0},{}", r.min.x, r.min.y, r.width(), r.height(), if win_max { 1 } else { 0 });
             if (sig != self.last_win_sig && self.last_win_save.elapsed() >= Duration::from_millis(400)) || close_req {
-                self.last_win_sig = sig;
                 self.last_win_save = Instant::now();
                 let wpath = format!(r"{}\vrfusion_ui_win.json", self.root_dir);
                 let json = format!(
                     "{{\"x\":{:.0},\"y\":{:.0},\"w\":{:.0},\"h\":{:.0},\"max\":{}}}\n",
                     r.min.x, r.min.y, r.width(), r.height(), if win_max { "true" } else { "false" }
                 );
-                let _ = std::fs::write(wpath, json);
+                let failed = write_file_atomic(&wpath, &json).is_err();
+                lock_unpoisoned(&self.state).win_cfg_save_failed = failed;
+                if !failed { self.last_win_sig = sig; }
             }
         }
     }
@@ -3491,12 +4154,12 @@ fn main() -> eframe::Result<()> {
         .with_inner_size([1024.0, 800.0])
         .with_min_inner_size([860.0, 580.0]);
     if let Some(txt) = (!preview).then(|| std::fs::read_to_string(&wpath).ok()).flatten() {
-        let w = json_num(&txt, "w").and_then(|s| s.parse::<f32>().ok()).unwrap_or(1024.0).max(860.0);
-        let h = json_num(&txt, "h").and_then(|s| s.parse::<f32>().ok()).unwrap_or(800.0).max(580.0);
+        let w = json_num(&txt, "w").and_then(|s| s.parse::<f32>().ok()).filter(|v| v.is_finite()).unwrap_or(1024.0).clamp(860.0, 8192.0);
+        let h = json_num(&txt, "h").and_then(|s| s.parse::<f32>().ok()).filter(|v| v.is_finite()).unwrap_or(800.0).clamp(580.0, 8192.0);
         vp = vp.with_inner_size([w, h]);
         if let (Some(x), Some(y)) = (
-            json_num(&txt, "x").and_then(|s| s.parse::<f32>().ok()),
-            json_num(&txt, "y").and_then(|s| s.parse::<f32>().ok()),
+            json_num(&txt, "x").and_then(|s| s.parse::<f32>().ok()).filter(|v| v.is_finite()),
+            json_num(&txt, "y").and_then(|s| s.parse::<f32>().ok()).filter(|v| v.is_finite()),
         ) {
             if x > -2000.0 && y > -2000.0 && x < 6000.0 && y < 4000.0 {
                 vp = vp.with_position([x, y]);
@@ -3639,7 +4302,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!("vrfusion-fps-cap-test-{}", std::process::id()));
         std::fs::create_dir(&path).unwrap();
         let root = path.to_str().unwrap();
-        save_stream_cfg(root, "hevc", 50, 75.5);
+        save_stream_cfg(root, "hevc", 50, 75.5).unwrap();
         let mut st = AppState::default();
         load_stream_cfg(root, &mut st);
         let cfg_path = path.join("vrfusion_stream_cfg.json");
@@ -3658,7 +4321,7 @@ mod tests {
         std::fs::create_dir(&path).unwrap();
         let root = path.to_str().unwrap();
         for mode in ["h264", "hevc", "hevc10", "hevc_hdr10", "hevc_hlg", "hevc_hdr10plus", "hevc_dovi_p81"] {
-            save_stream_cfg(root, mode, 50, 120.0);
+            save_stream_cfg(root, mode, 50, 120.0).unwrap();
             let mut st = AppState::default();
             load_stream_cfg(root, &mut st);
             assert_eq!(st.video_codec, mode);
@@ -3893,6 +4556,288 @@ mod tests {
     }
 
     #[test]
+    fn kinect_tilt_command_clamps_and_uses_driver_protocol() {
+        assert_eq!(kinect_tilt_command(0), "SET_KINECT_TILT 0");
+        assert_eq!(kinect_tilt_command(15), "SET_KINECT_TILT 15");
+        assert_eq!(kinect_tilt_command(-15), "SET_KINECT_TILT -15");
+        assert_eq!(kinect_tilt_command(99), "SET_KINECT_TILT 27");
+        assert_eq!(kinect_tilt_command(-99), "SET_KINECT_TILT -27");
+    }
+
+    #[test]
+    fn controller_presets_share_unswapped_back_and_start_mapping() {
+        let mut reset_state = AppState {
+            pad_map: [0; 16],
+            left_stick_src: 0,
+            right_stick_src: 0,
+            stick_axis_map: [5; 4],
+            stick_axis_inv: [-1; 4],
+            ..AppState::default()
+        };
+        apply_default_controller_layout(&mut reset_state);
+        assert_eq!(DEFAULT_PAD_MAP, AppState::default().pad_map);
+        assert_eq!(DEFAULT_PAD_MAP, reset_state.pad_map);
+        assert_eq!(DEFAULT_PAD_MAP[6], 10);
+        assert_eq!(DEFAULT_PAD_MAP[7], 5);
+        assert_eq!(VRCHAT_DPAD_PAD_MAP[6], 10);
+        assert_eq!(VRCHAT_DPAD_PAD_MAP[7], 5);
+        assert_eq!(reset_state.left_stick_src, 1);
+        assert_eq!(reset_state.right_stick_src, 2);
+        assert_eq!(reset_state.stick_axis_map, [0, 1, 2, 3]);
+        assert_eq!(reset_state.stick_axis_inv, [1, 1, 1, 1]);
+    }
+
+    #[test]
+    fn run_process_with_timeout_drains_large_stdout_without_deadlock() {
+        let line = "X".repeat(800);
+        let cmd = format!("for /L %i in (1,1,200) do @echo {line}");
+        let out = run_process_with_timeout(
+            Path::new("cmd.exe"),
+            &["/C", &cmd],
+            Duration::from_secs(15),
+            true,
+        ).expect("large stdout should not deadlock");
+        assert!(out.status.success());
+        assert!(out.stdout.len() > 128 * 1024, "got {} bytes", out.stdout.len());
+    }
+
+    // The test executable itself provides bounded subprocess fixtures; no ADB,
+    // shell script, device, or persistent external process is used.
+    #[test]
+    #[ignore = "subprocess fixture: invoked explicitly by timeout regression"]
+    fn inherited_pipe_holder_fixture() {
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while Instant::now() < deadline {
+            let mut out = std::io::stdout().lock();
+            if out.write_all(b"fixture pipe heartbeat\n").is_err() || out.flush().is_err() { break; }
+            drop(out);
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    #[test]
+    #[ignore = "subprocess fixture: invoked explicitly by timeout regression"]
+    fn spawn_inherited_pipe_fixture() {
+        let _owned_fixture = Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", "tests::inherited_pipe_holder_fixture", "--nocapture"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null()).stdout(Stdio::inherit()).stderr(Stdio::inherit())
+            .spawn().unwrap();
+        println!("fixture-parent-exit");
+        // Parent intentionally exits while the finite fixture still owns the
+        // inherited stdout handle. Closing the reader stops its heartbeat.
+    }
+
+    #[test]
+    fn run_process_with_timeout_does_not_wait_for_inherited_pipe_eof() {
+        let started = Instant::now();
+        let exe = std::env::current_exe().unwrap();
+        let out = run_process_with_timeout(&exe,
+            &["--ignored", "--exact", "tests::spawn_inherited_pipe_fixture", "--nocapture"],
+            Duration::from_secs(3), true).unwrap();
+        assert!(out.status.success());
+        assert!(String::from_utf8_lossy(&out.stdout).contains("fixture-parent-exit"));
+        assert!(started.elapsed() < Duration::from_secs(4), "waited for descendant's EOF");
+    }
+
+    #[test]
+    fn run_process_with_timeout_kills_slow_process() {
+        let started = Instant::now();
+        let err = run_process_with_timeout(
+            &std::env::current_exe().unwrap(),
+            &["--ignored", "--exact", "tests::inherited_pipe_holder_fixture", "--nocapture"],
+            Duration::from_millis(200), true,
+        ).expect_err("slow process should time out");
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn config_loading_rejects_nonfinite_negative_bitrate_and_clamps_ranges() {
+        let dir = std::env::temp_dir().join(format!("vrfusion-cfg-edge-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let root = dir.to_str().unwrap();
+
+        let bad_stream = r#"{"codec":"hevc","bitrate_mbps":-5,"fps":1e309}"#;
+        write_file_atomic(&format!(r"{root}\vrfusion_stream_cfg.json"), bad_stream).unwrap();
+        let mut st = AppState::default();
+        load_stream_cfg(root, &mut st);
+        assert_eq!(st.video_codec, "hevc");
+        assert_eq!(st.bitrate_mbps, 20, "negative bitrate must not be parsed as positive");
+        assert_eq!(st.stream_fps, STREAM_FPS_DEFAULT);
+
+        let bad_ui = r#"{
+            "ipd_mm": 1e309,
+            "neck_offset_cm": -5,
+            "ctrl_orient_mode": 9,
+            "stick_deadzone": NaN,
+            "stick_sens": 9.0,
+            "haptic_strength": -2.0,
+            "kinect_smooth": 1e309,
+            "kinect_center_z": 99.0,
+            "kinect_height": -5.0,
+            "cam_mode": 99,
+            "ipd_shift": 500,
+            "lens_scale": inf,
+            "offset_y": -999,
+            "divider_px": 999,
+            "hud_scale": -1.0,
+            "radar_mode": 7,
+            "floor_mode": -3,
+            "alert_dist": 1e309,
+            "xinput_slot": 12,
+            "left_stick_src": 9,
+            "right_stick_src": -2,
+            "stick_axis_map": [-9, 2, 12, 0],
+            "stick_axis_inv": [-5, 0, 3, -1],
+            "pad_map": [-1, 99, 3, 4, 5, 6, 10, 5, 11, 12, 0, 0, 0, 0, 1, 6]
+        }"#;
+        write_file_atomic(&format!(r"{root}\vrfusion_ui_cfg.json"), bad_ui).unwrap();
+        let mut ui_st = AppState::default();
+        load_ui_cfg(root, &mut ui_st);
+        assert_eq!(ui_st.ipd_mm, 63.0);
+        assert_eq!(ui_st.neck_offset_cm, 0.0);
+        assert_eq!(ui_st.ctrl_orient_mode, 1);
+        assert_eq!(ui_st.stick_deadzone, 0.08);
+        assert_eq!(ui_st.stick_sens, 1.50);
+        assert_eq!(ui_st.haptic_strength, 0.0);
+        assert_eq!(ui_st.kinect_smooth, 0.35);
+        assert_eq!(ui_st.kinect_center_z, 3.5);
+        assert_eq!(ui_st.kinect_height, KINECT_HEIGHT_MIN);
+        assert_eq!(ui_st.cam_mode, 4);
+        assert_eq!(ui_st.ipd_shift, 100);
+        assert_eq!(ui_st.lens_scale, 1.0);
+        assert_eq!(ui_st.offset_y, -400);
+        assert_eq!(ui_st.divider_px, 200);
+        assert_eq!(ui_st.hud_scale, 0.50);
+        assert_eq!(ui_st.radar_mode, 2);
+        assert_eq!(ui_st.floor_mode, 0);
+        assert_eq!(ui_st.alert_dist, 0.85);
+        assert_eq!(ui_st.xinput_slot, 3);
+        assert_eq!(ui_st.left_stick_src, 2);
+        assert_eq!(ui_st.right_stick_src, 0);
+        assert_eq!(ui_st.stick_axis_map, [-1, 2, 5, 0]);
+        assert_eq!(ui_st.stick_axis_inv, [-1, 1, 1, -1]);
+        assert_eq!(ui_st.pad_map[0], 0);
+        assert_eq!(ui_st.pad_map[1], 12);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn atomic_write_replaces_existing_file_without_leaving_tmp() {
+        let dir = std::env::temp_dir().join(format!("vrfusion-atomic-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("cfg.json");
+        let file_s = file.to_str().unwrap();
+        write_file_atomic(file_s, "first").unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "first");
+        write_file_atomic(file_s, "second").unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "second");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn atomic_write_leaves_other_staging_file_and_retries_failed_destination() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = std::env::temp_dir().join(format!("vrfusion-atomic-locked-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let file = dir.join("cfg.json");
+        let other_writer = dir.join("cfg.json.tmp");
+        std::fs::write(&other_writer, "not our staging file").unwrap();
+        let path = file.to_str().unwrap();
+        write_file_atomic(path, "old").unwrap();
+        let blocked = std::fs::OpenOptions::new().read(true).share_mode(0).open(&file).unwrap();
+        assert!(write_file_atomic(path, "new").is_err());
+        drop(blocked);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "old");
+        assert_eq!(std::fs::read_to_string(&other_writer).unwrap(), "not our staging file");
+        write_file_atomic(path, "new").unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "new");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+
+        // A failed immediate settings persistence is remembered, and it can
+        // be retried through the same production writer without losing data.
+        let ui_dest = dir.join("vrfusion_ui_cfg.json");
+        std::fs::create_dir(&ui_dest).unwrap();
+        let root = dir.to_str().unwrap();
+        let mut st = AppState { ipd_mm: 67.0, ..AppState::default() };
+        persist_ui_cfg(root, &mut st);
+        assert!(st.ui_cfg_save_failed);
+        std::fs::remove_dir(&ui_dest).unwrap();
+        persist_ui_cfg(root, &mut st);
+        assert!(!st.ui_cfg_save_failed);
+        let mut reloaded = AppState::default();
+        load_ui_cfg(root, &mut reloaded);
+        assert_eq!(reloaded.ipd_mm, 67.0);
+        let stream_dest = dir.join("vrfusion_stream_cfg.json");
+        std::fs::create_dir(&stream_dest).unwrap();
+        assert!(save_stream_cfg(root, "hevc", 50, 75.5).is_err());
+        std::fs::remove_dir(&stream_dest).unwrap();
+        save_stream_cfg(root, "hevc", 50, 75.5).unwrap();
+        load_stream_cfg(root, &mut reloaded);
+        assert_eq!(reloaded.stream_fps, 75.5);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn command_queue_preserves_fifo_and_coalesces_slider_updates() {
+        let mut q = VecDeque::new();
+        let addr: SocketAddr = "192.168.4.5:9552".parse().unwrap();
+        let local = |msg: &str| OutboundCmd::LocalUdp { port: DRIVER_PORT, msg: msg.into() };
+        for msg in ["SET_HAPTIC 0.10", "TEST_HAPTIC", "SET_HAPTIC 0.75", "SET_HAPTIC 1.00"] {
+            assert!(enqueue_command(&mut q, local(msg)));
+        }
+        assert!(enqueue_command(&mut q, OutboundCmd::PhoneUdp { addr, payload: "SCALE 1.05\n".into() }));
+        assert!(enqueue_command(&mut q, OutboundCmd::PhoneReliable { addr, payload: "SCALE 1.10\n".into() }));
+        assert_eq!(q.len(), 4);
+        assert_eq!(q[0], local("SET_HAPTIC 0.10"));
+        assert_eq!(q[1], local("TEST_HAPTIC"));
+        assert_eq!(q[2], local("SET_HAPTIC 1.00"));
+        assert_eq!(q[3], OutboundCmd::PhoneReliable { addr, payload: "SCALE 1.10\n".into() });
+
+        // Overflow never removes a previously accepted side effect/release.
+        q.clear();
+        let release = local("FBT_FREEZE_RELEASE");
+        assert!(enqueue_command(&mut q, release.clone()));
+        for _ in 1..MAX_COMMAND_QUEUE { assert!(enqueue_command(&mut q, local("RESET_MAP"))); }
+        assert!(!enqueue_command(&mut q, local("TEST_HAPTIC")));
+        assert_eq!(q.len(), MAX_COMMAND_QUEUE);
+        assert_eq!(q.front(), Some(&release));
+    }
+
+    #[test]
+    fn local_queue_delivers_while_phone_worker_is_blocked() {
+        let local = Arc::new(CommandQueue::new());
+        let phone = Arc::new(CommandQueue::new());
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let phone_worker = Arc::clone(&phone);
+        let phone_thread = thread::spawn(move || {
+            let cmd = phone_worker.pop_wait();
+            entered_tx.send(cmd).unwrap();
+            let _ = release_rx.recv_timeout(Duration::from_secs(3));
+        });
+        let requested_phone = OutboundCmd::PhoneReliable {
+            addr: "192.0.2.1:9552".parse().unwrap(), payload: "RECENTER\n".into(),
+        };
+        assert!(enqueue_routed(requested_phone.clone(), || local.as_ref(), || phone.as_ref()));
+        assert_eq!(entered_rx.recv_timeout(Duration::from_secs(2)).unwrap(), requested_phone);
+
+        let (local_tx, local_rx) = std::sync::mpsc::channel();
+        let local_worker = Arc::clone(&local);
+        let local_thread = thread::spawn(move || local_tx.send(local_worker.pop_wait()).unwrap());
+        let requested_local = OutboundCmd::LocalUdp { port: DRIVER_PORT, msg: "SET_IPD 0.06".into() };
+        assert!(enqueue_routed(requested_local.clone(), || local.as_ref(), || phone.as_ref()));
+        let received = local_rx.recv_timeout(Duration::from_secs(2));
+        let _ = release_tx.send(());
+        phone_thread.join().unwrap();
+        assert_eq!(received.unwrap(), requested_local);
+        local_thread.join().unwrap();
+    }
+
+    #[test]
     fn vrchat_card_distinguishes_kinect_held_from_measured_without_openvr() {
         let now = Instant::now();
         let st = AppState {
@@ -3971,9 +4916,22 @@ mod tests {
             fbt_xyz_draft: None,
             fbt_xyz_last: None,
             fbt_avatar_code: "VRFAV1:0,550,0,800,-100,30,100,30,-100,350,100,350,-300,820,300,820".into(),
+            exe_path_label: String::new(),
+            hdr10plus_helper_present: false,
+            audio_helper_present: false,
+            last_helper_check: Instant::now(),
+            ui_cfg_dirty: false,
+            ui_cfg_dirty_at: None,
+            stream_cfg_dirty: false,
+            stream_cfg_dirty_at: None,
+            tilt_synced: false,
+            tilt_dragging: false,
+            tilt_hold_until: None,
+            vrchat_retry_at: None,
+            was_focused: false,
         };
         for en in [false, true] {
-            app.state.lock().unwrap().lang_en = en;
+            lock_unpoisoned(&app.state).lang_en = en;
             let labels = [
                 Text::Phone.get(en), "SteamVR", Text::Overlay.get(en), Text::Battery.get(en),
             ];
@@ -3985,7 +4943,7 @@ mod tests {
                         app.video_details_open=tab==Tab::Optics && scroll;
                         if !scroll { ctx.memory_mut(|m| m.data.clear()); }
                         // Render the live avatar-fit result branch in safe, side-effect-free preview.
-                        app.state.lock().unwrap().driver_sample=Some(DriverSample::parse(
+                        lock_unpoisoned(&app.state).driver_sample=Some(DriverSample::parse(
                             "FBT_PROFILE=25,50,50,50,25,25,50,50;FBT_CAL=fit_limited;FBT_MODE=avatar;FBT_ERROR_PM=71;FBT_LIMITS=32;FBT_ERRORS_PM=1,2,3,4,5,71,7,8;FBT_OFFSETS_CM=0,0,0,1,-2,3,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0;FBT_XYZ_STATUS=saved;FBT_JOINTS=255;FBT_SEGMENTS=127;FBT_FRAMES=63;FBT_XYZ_APPLIED=2;FBT_POSE_AGE_MS=20;FBT_FREEZE=frozen;FBT_FREEZE_SAMPLES=24;FBT_FREEZE_LEFT_MS=298000",Instant::now()));
                         let output = ctx.run(egui::RawInput {
                             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(size[0], size[1]))),
@@ -4048,6 +5006,6 @@ mod tests {
             }
         }
         assert!(!dummy_root.exists());
-        assert!(app.state.lock().unwrap().last_log.is_none());
+        assert!(lock_unpoisoned(&app.state).last_log.is_none());
     }
 }

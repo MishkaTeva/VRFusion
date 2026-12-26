@@ -5,6 +5,21 @@ use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_L
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
 
+const DXGI_ERROR_DEVICE_REMOVED: i32 = 0x887A_0005u32 as i32;
+const DXGI_ERROR_DEVICE_HUNG: i32 = 0x887A_0006u32 as i32;
+const DXGI_ERROR_DEVICE_RESET: i32 = 0x887A_0007u32 as i32;
+const DXGI_ERROR_DRIVER_INTERNAL_ERROR: i32 = 0x887A_0020u32 as i32;
+
+pub(super) fn is_device_removed_hr(code: i32) -> bool {
+    matches!(
+        code,
+        DXGI_ERROR_DEVICE_REMOVED
+            | DXGI_ERROR_DEVICE_HUNG
+            | DXGI_ERROR_DEVICE_RESET
+            | DXGI_ERROR_DRIVER_INTERNAL_ERROR
+    )
+}
+
 struct Surface {
     texture: ID3D11Texture2D,
     width: u32,
@@ -94,5 +109,15 @@ mod tests {
         }
         assert_eq!(gpu.surfaces.len(), 1);
         assert!(gpu.update(1, &frame[..3], 320, 260).is_err());
+    }
+
+    #[test]
+    fn detects_dxgi_device_removed_codes() {
+        assert!(is_device_removed_hr(DXGI_ERROR_DEVICE_REMOVED));
+        assert!(is_device_removed_hr(DXGI_ERROR_DEVICE_HUNG));
+        assert!(is_device_removed_hr(DXGI_ERROR_DEVICE_RESET));
+        assert!(is_device_removed_hr(DXGI_ERROR_DRIVER_INTERNAL_ERROR));
+        assert!(!is_device_removed_hr(0));
+        assert!(!is_device_removed_hr(0x8007_0057u32 as i32));
     }
 }

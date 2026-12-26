@@ -3,13 +3,10 @@
     <string name="app_description">Используй телефон как VR-шлем SteamVR: стереовидео, отслеживание головы и двусторонний звук по USB или Wi-Fi по желанию.</string>
     <string name="roll_inverted">НАКЛОН (ROLL): ИНВЕРСИЯ</string>
     <string name="roll_standard">НАКЛОН (ROLL): СТАНДАРТ</string>
-    <string name="eye_left">ЛЕВЫЙ ГЛАЗ (L)</string>
-    <string name="eye_right">ПРАВЫЙ ГЛАЗ (R)</string>
     <string name="eye_title">VRFUSION  •  %1$s</string>
     <string name="crosshair">◎</string>
+    <string name="video_decoder_quarantined">Ошибка декодера — перезапусти приложение</string>
     <string name="video_waiting">Ожидание видео</string>
-    <string name="telemetry_hud">YAW: %1$d° | PITCH: %2$d° | ROLL: %3$d°
-АКБ: %4$d%% | ПАКЕТОВ: %5$d</string>
     <string name="button_center">Центр</string>
     <string name="button_mic">Микрофон</string>
     <string name="button_hud">Скрыть HUD</string>
@@ -17,15 +14,6 @@
     <string name="button_lenses">Настройки</string>
     <string name="button_camera">Камера</string>
     <string name="settings_title">Экран и линзы</string>
-    <string name="scale_minus" formatted="false">– 5%</string>
-    <string name="scale_plus" formatted="false">+ 5%</string>
-    <string name="hud_minus" formatted="false">– 10%</string>
-    <string name="hud_plus" formatted="false">+ 10%</string>
-    <string name="offset_up">▲ ВВЕРХ (–10)</string>
-    <string name="offset_down">▼ ВНИЗ (+10)</string>
-    <string name="ipd_minus">– 0.5 мм (–6 px)</string>
-    <string name="divider_minus">– 2 px</string>
-    <string name="divider_plus">+ 2 px</string>
     <string name="view_recentered">ВЗГЛЯД ОТЦЕНТРОВАН</string>
     <string name="camera_rgb">RGB</string>
     <string name="camera_pip">PiP</string>
@@ -37,7 +25,6 @@
     <string name="status_start">Старт</string>
     <string name="view_auto_recentered">АВТО-ЦЕНТРОВКА ВЗГЛЯДА</string>
     <string name="video_receiving">Приём видео</string>
-    <string name="ipd_plus">+ 0.5 мм (+6px)</string>
     <string name="settings_center">Центр</string>
     <string name="settings_reset">Сброс</string>
     <string name="settings_close">Готово</string>
@@ -53,13 +40,7 @@
     <string name="settings_reset_notice">СБРОШЕНО ПО УМОЛЧАНИЮ</string>
     <string name="camera_notice">Запрошена камера: %1$s</string>
     <string name="camera_button">Камера: %1$s</string>
-    <string name="camera_settings">КАМЕРА KINECT: %1$s</string>
     <string name="codec_notice">КОДЕК: %1$s</string>
-    <string name="notice_success">✓ %1$s</string>
-    <string name="display_scale">МАСШТАБ ЭКРАНА: %1$d%%</string>
-    <string name="hud_scale">МАСШТАБ ИНТЕРФЕЙСА: %1$d%%</string>
-    <string name="offset_y">СМЕЩЕНИЕ Y (ВЫСОТА): %1$d px</string>
-    <string name="ipd_value">МЕЖГЛАЗНОЕ IPD: %1$.1f мм (%2$+d px)</string>
     <string name="divider_off">РАЗДЕЛИТЕЛЬ ЭКРАНА: 0 px (ВЫКЛ)</string>
     <string name="divider_value">РАЗДЕЛИТЕЛЬ ЭКРАНА: %1$d px</string>
     <string name="auto_recenter_on">АВТО-ЦЕНТР ПОТОКА: ВКЛ (1.5 сек)</string>

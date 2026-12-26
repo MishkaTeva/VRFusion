@@ -345,6 +345,8 @@ catalog! {
     Main10SdrNotice => ("HEVC 10 бит SDR не является HDR и не восстанавливает детали, отсутствующие в SDR-источнике.", "HEVC 10-bit SDR is not HDR and does not restore detail missing from the SDR source."),
     HdrConversionNotice => ("HDR преобразует SDR, это не нативный HDR. Возможна дополнительная задержка.", "HDR modes convert SDR input; not native HDR. Conversion can increase latency."),
     H264AVCLowLatency => ("H.264 (AVC) — мин. задержка", "H.264 (AVC) — low latency"),
+    ConfigWriteRetry => ("Настройки не сохранены. Повторяем запись.", "Settings not saved. Retrying."),
+    CommandQueueFull => ("Очередь управления недоступна или полна. Команда не принята.", "Control queue unavailable or full. Command not accepted."),
     StreamProfileSavedNextSession => ("Видеопрофиль сохранён для следующего запуска VR.", "Video profile saved for the next VR session."),
     StreamCodecNextSession => ("Кодек согласуется с телефоном при запуске VR. Выбор сохраняется на следующую сессию; текущий поток не меняется.", "Codec is negotiated with the phone at VR startup. Selection is saved for the next session; the current stream is unchanged."),
     HEVCH265HigherDetail => ("HEVC (H.265) — выше чёткость", "HEVC (H.265) — higher detail"),
@@ -354,10 +356,6 @@ catalog! {
     CQP18WorksBestOverUSBVideo => ("⚠ Режим без лимита (CQP 18) рекомендуется только по USB-кабелю — по Wi-Fi возможны фризы.", "CQP 18 works best over USB. Video may stutter over Wi-Fi."),
     ConfiguredStreamRateFPS => ("Лимит FPS потока:", "Stream FPS limit:"),
     AdaptiveStreamRateHint => ("Поток автоматически следует частоте экрана в пределах лимита и частоты источника. Новый лимит применяется при следующем запуске.", "The stream automatically follows the display refresh rate within the configured and source limits. A new cap applies at the next launch."),
-    PhoneAudioOFFClickToEnable => ("Звук: ВЫКЛ (включить)", "Audio: OFF (enable)"),
-    PhoneAudioONClickToDisable => ("Звук: ВКЛ (выключить)", "Audio: ON (disable)"),
-    PhoneMicrophoneON => ("Микрофон: ВКЛ", "Microphone: ON"),
-    PhoneMicrophoneOFF => ("Микрофон: ВЫКЛ", "Microphone: OFF"),
     PhoneConnectionWiFiADB => ("Подключение телефона (Wi-Fi / ADB)", "Phone Connection (Wi-Fi / ADB)"),
     PhoneIP => ("IP телефона:", "Phone IP:"),
     OpenVRFusion => ("Открыть VRFusion", "Open VRFusion"),
@@ -476,6 +474,13 @@ catalog! {
     TrackerRightKnee => ("Правое колено", "Right knee"),
     TrackerLeftElbow => ("Левый локоть", "Left elbow"),
     TrackerRightElbow => ("Правый локоть", "Right elbow"),
+    FbtFreezeCaptureAll => ("Захватить все 11 поз", "Capture all 11 poses"),
+    CodecDolbyP81Short => ("Dolby Vision P8.1 (эксп.)", "Dolby Vision P8.1 (exp.)"),
+    CodecHdr10PlusShort => ("HDR10+ (эксп.)", "HDR10+ (exp.)"),
+    CodecHevc10Short => ("HEVC 10 бит SDR", "HEVC 10-bit SDR"),
+    CodecChoiceHdr10 => ("HDR10 (SDR → PQ)", "HDR10 (SDR → PQ)"),
+    CodecChoiceHlg => ("HLG (SDR → HLG)", "HLG (SDR → HLG)"),
+    CodecChoiceHdr10Plus => ("HDR10+ (эксперимент, SDR → PQ)", "HDR10+ (experimental, SDR → PQ)"),
 }
 
 pub(crate) fn floor_comparison(english: bool, height_cm: f32, tilt: f32) -> String {

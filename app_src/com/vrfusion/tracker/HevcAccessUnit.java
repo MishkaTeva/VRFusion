@@ -37,11 +37,16 @@ final class HevcAccessUnit {
     void accept(byte[] nal, int offset, int length, int header, int metadata) {
         int end = offset + length;
         if (offset < 0 || length <= 0 || end < offset || end > nal.length || header < offset
-                || header > end - 3 || (nal[header] & 0x80) != 0 || (nal[header + 1] & 7) == 0) {
+                || header > end - 2 || (nal[header] & 0x80) != 0 || (nal[header + 1] & 7) == 0) {
             lostNal();
             return;
         }
         int type = (nal[header] >>> 1) & 63;
+        boolean eosOrEob = type == 36 || type == 37;
+        if (!eosOrEob && header > end - 3) {
+            lostNal();
+            return;
+        }
         boolean vcl = type <= 31;
         boolean firstSlice = vcl && (nal[header + 2] & 0x80) != 0;
         boolean prefix = type >= 32 && type <= 35 || type == 39;

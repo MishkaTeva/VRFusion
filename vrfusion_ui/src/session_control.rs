@@ -8,16 +8,27 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-const WAIT_LIMIT: Duration = Duration::from_secs(30);
+use crate::CREATE_NO_WINDOW;
+const START_WAIT_LIMIT: Duration = Duration::from_secs(30);
+// The launcher spends up to 5s on its gate, 45s waiting for cleanup and
+// 2s on owner acknowledgement. Allow PowerShell startup and exit drain too.
+const STOP_WAIT_LIMIT: Duration = Duration::from_secs(60);
 const POLL: Duration = Duration::from_millis(40);
 const EXIT_DRAIN: Duration = Duration::from_millis(250);
+const STOP_REAP: Duration = Duration::from_secs(2);
 const LOG_LIMIT: usize = 1800;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Operation {
     Start,
     Stop,
+}
+
+fn wait_limit(operation: Operation) -> Duration {
+    match operation {
+        Operation::Start => START_WAIT_LIMIT,
+        Operation::Stop => STOP_WAIT_LIMIT,
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -53,7 +64,7 @@ pub fn run_with_audio(
     phone_address: Option<String>,
     audio: AudioSelection,
 ) -> Receiver<Outcome> {
-    run_with_audio_timeout(root, operation, adb_serial, phone_address, audio, WAIT_LIMIT)
+    run_with_audio_timeout(root, operation, adb_serial, phone_address, audio, wait_limit(operation))
 }
 
 #[cfg(test)]
@@ -277,6 +288,20 @@ impl Log {
     }
 }
 
+// Only this short-lived Stop request is ours to terminate, never the active
+// Start/session owner. Termination and reaping must not block the worker
+// indefinitely if a failed Stop request is already being reported.
+fn terminate_stop_request(child: &mut Child) {
+    let _ = child.kill();
+    let deadline = Instant::now() + STOP_REAP;
+    while Instant::now() < deadline {
+        match child.try_wait() {
+            Ok(None) => thread::sleep(POLL),
+            Ok(Some(_)) | Err(_) => break,
+        }
+    }
+}
+
 fn supervise(mut child: Child, operation: Operation, timeout: Duration, result: Sender<Outcome>) {
     let (lines_tx, lines) = mpsc::channel();
     let stdout_tx = lines_tx.clone();
@@ -296,9 +321,10 @@ fn supervise(mut child: Child, operation: Operation, timeout: Duration, result: 
         // The script may already own a VR session. Never force-terminate a Start launcher.
         let _ = result.send(outcome(operation, Status::Failed, error.to_string()));
         if operation == Operation::Stop {
-            let _ = child.kill();
+            terminate_stop_request(&mut child);
+        } else {
+            let _ = child.wait();
         }
-        let _ = child.wait();
         return;
     }
 
@@ -328,9 +354,10 @@ fn supervise(mut child: Child, operation: Operation, timeout: Duration, result: 
                         log.detail(error.to_string()),
                     ));
                     if operation == Operation::Stop {
-                        let _ = child.kill();
+                        terminate_stop_request(&mut child);
+                    } else {
+                        let _ = child.wait();
                     }
-                    let _ = child.wait();
                     return;
                 }
             }
@@ -385,11 +412,12 @@ fn supervise(mut child: Child, operation: Operation, timeout: Duration, result: 
                         .into(),
                 ),
             ));
-            if operation == Operation::Stop {
-                let _ = child.kill();
-            }
             drop(lines);
-            let _ = child.wait();
+            if operation == Operation::Stop {
+                terminate_stop_request(&mut child);
+            } else {
+                let _ = child.wait();
+            }
             return;
         }
     }
@@ -446,6 +474,21 @@ mod tests {
             assert_eq!(result.status, want, "{}", result.detail);
             assert_eq!(result.operation, Operation::Stop);
         }
+    }
+
+    #[test]
+    fn stop_wait_covers_launcher_budget_and_exit_drain() {
+        let script = include_str!("../../Start_VR_Session.ps1");
+        let value = |name: &str| -> u64 {
+            let prefix = format!("${name} = ");
+            script.lines().find_map(|line| {
+                line.trim().strip_prefix(prefix.as_str()).and_then(|v| v.parse().ok())
+            }).expect("launcher Stop deadline constant")
+        };
+        let budget = Duration::from_millis(value("stopGateTimeoutMs")
+            + value("stopAckTimeoutMs") + value("stopOwnerTimeoutMs"));
+        assert!(wait_limit(Operation::Stop) >= budget + EXIT_DRAIN + Duration::from_secs(5));
+        assert_eq!(wait_limit(Operation::Start), Duration::from_secs(30));
     }
 
     #[test]

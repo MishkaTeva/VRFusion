@@ -84,6 +84,15 @@ public final class DecodedOutputDrainTest {
         releaseFailure.failRelease = 1;
         fails(drain, releaseFailure);
         expect(releaseFailure, "1:false", "2:false", "3:false");
-        System.out.println("Decoded output: single, latest by PTS, 8-poll bound, Stop and failures passed");
+        // Per-frame HDR metadata events must not consume the 8 data-buffer poll budget.
+        Fake interleaved = new Fake(-2, 1, -2, 2, -2, 3, -2, 4, -2, 5, -2, 6, -2, 7, -2, 8, 9)
+                .pts(0, 1, 0, 2, 0, 3, 0, 4, 0, 5, 0, 6, 0, 7, 0, 8, 9);
+        check(drain.drain(interleaved) && interleaved.formats == 8 && interleaved.next == 16);
+        expect(interleaved, "1:false", "2:false", "3:false", "4:false", "5:false", "6:false", "7:false", "8:true");
+        check(drain.readyFrames() == 8 && drain.coalescedFrames() == 7);
+        // Continuous metadata storm must still terminate at the bounded metadata cap (16).
+        Fake storm = new Fake(-2, -3, -2, -3, -2, -3, -2, -3, -2, -3, -2, -3, -2, -3, -2, -3, -2, 1);
+        check(!drain.drain(storm) && storm.next == 16 && storm.formats == 8);
+        System.out.println("Decoded output: single, latest by PTS, 8-data-poll + 16-metadata cap, Stop and failures passed");
     }
 }

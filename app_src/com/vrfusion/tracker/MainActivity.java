@@ -28,6 +28,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.util.Log;
 import android.view.Display;
 import android.view.Gravity;
@@ -58,16 +59,6 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     private String text(int id, Object... args) {
         return uiStrings.get(id, args);
     }
-    private String rollLabel() {
-        return VRFusionService.invertRoll ? text(R.string.roll_inverted)
-                : text(R.string.roll_standard);
-    }
-
-    private static int rollColor() {
-        return Color.parseColor(VRFusionService.invertRoll ? "#E65100" : "#2E7D32");
-    }
-
-
     private SurfaceView surfaceView;
     private StereoGeometry.Size videoSize = new StereoGeometry.Size(
             StereoGeometry.STREAM_WIDTH, StereoGeometry.STREAM_HEIGHT);
@@ -124,11 +115,11 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     private static final int UI_OK = 0xff176b55, UI_WARN = 0xff9d442f;
 
     // Eye and Display Tuning
-    private float eyeScale = 1.0f;
-    private float uiScale = 1.0f;
-    private int eyeOffsetY = 0;
-    private int dividerWidth = 0;
-    private int eyeSepX = 0;
+    private volatile float eyeScale = 1.0f;
+    private volatile float uiScale = 1.0f;
+    private volatile int eyeOffsetY = 0;
+    private volatile int dividerWidth = 0;
+    private volatile int eyeSepX = 0;
     public static volatile int camMode = 0; // 0: OFF, 1: RGB, 2: DEPTH, 3: IR, 4: PIP
     private static volatile String preferredVideoMime = MediaFormat.MIMETYPE_VIDEO_AVC;
     private static volatile boolean preferredHdr10Plus;
@@ -137,6 +128,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     private Button camBtn = null;
     private boolean autoRecenterOnVideo = true;
     private boolean hasAutoRecenteredOnVideo = false;
+    private VideoWorker lastAutoRecenterSession;
+    private long lastAutoRecenterPeer;
     private long lastTapTime = 0;
 
     // Anti-OLED Burn-in Protection
@@ -149,9 +142,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     private long hudHideTime = 0;
     private float lastStillYaw = 0, lastStillPitch = 0;
     private long lastMoveTime = 0;
-    private boolean isScreenDimmed = false;
-    private boolean isBrightness100Set = false;
-    private long appStartTime = 0;
+    private final VideoSession.Brightness brightness = new VideoSession.Brightness();
 
     private Handler uiHandler;
     private ForegroundDiscoveryResponder discoveryResponder;
@@ -166,7 +157,6 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
                 "video_codec", MediaFormat.MIMETYPE_VIDEO_AVC);
         preferredVideoMime = MediaFormat.MIMETYPE_VIDEO_HEVC.equals(savedMime)
                 ? MediaFormat.MIMETYPE_VIDEO_HEVC : MediaFormat.MIMETYPE_VIDEO_AVC;
-        appStartTime = System.currentTimeMillis();
         hudHideTime = 0; // Always keep HUD and controls visible on startup until video begins!
 
         // 1. Force strict fixed Landscape (never flips upside down)
@@ -669,7 +659,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
 
     @Override
     public void onClick(View v) {
-        hudHideTime = System.currentTimeMillis() + 10000;
+        hudHideTime = SystemClock.elapsedRealtime() + 10000;
         if (v == startBtn) {
             toggleTrackingService();
         } else if (v == centerBtn) {
@@ -718,6 +708,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     }
 
     private void showCameraPicker() {
+        if (isFinishing() || isDestroyed()) return;
         if (cameraDialog != null && cameraDialog.isShowing()) return;
         if (!hasCameraDestination()) {
             showCenteredNotice(text(R.string.ui_camera_requires_tracking));
@@ -776,7 +767,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
 
     private void toggleHud() {
         isHudVisible = !isHudVisible;
-        hudHideTime = isHudVisible ? (System.currentTimeMillis() + 10000) : 0;
+        hudHideTime = isHudVisible ? (SystemClock.elapsedRealtime() + 10000) : 0;
         setHudVisibility(isHudVisible);
         enableImmersiveMode();
     }
@@ -850,17 +841,29 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     }
 
     private void updateVRHud() {
-        enableImmersiveMode();
+        boolean hudOrDialogVisible = isHudVisible || settingsDialog != null || cameraDialog != null;
+        if (hudOrDialogVisible) enableImmersiveMode();
 
-        long now = System.currentTimeMillis();
+        long now = SystemClock.elapsedRealtime();
+        VideoWorker activeSession = videoWorker;
+        long activePeer = currentVideo(activeSession) ? activeSession.connectedPeer : 0;
+        if (activePeer == 0) {
+            hasAutoRecenteredOnVideo = false;
+            lastAutoRecenterPeer = 0;
+            lastAutoRecenterSession = null;
+        } else if (activeSession != lastAutoRecenterSession || activePeer != lastAutoRecenterPeer) {
+            hasAutoRecenteredOnVideo = false;
+            lastAutoRecenterSession = activeSession;
+            lastAutoRecenterPeer = activePeer;
+        }
         boolean hasVideo = receivingVideo(now);
         if (hasVideo && autoRecenterOnVideo && !hasAutoRecenteredOnVideo && pendingVideoRecenter == null) {
-            final VideoWorker session = videoWorker;
-            final long peer = session.connectedPeer;
+            final VideoWorker session = activeSession;
+            final long peer = activePeer;
             pendingVideoRecenter = () -> {
                 pendingVideoRecenter = null;
                 if (!currentVideo(session) || peer == 0 || peer != session.connectedPeer ||
-                        !receivingVideo(System.currentTimeMillis()) || !autoRecenterOnVideo) return;
+                        !receivingVideo(SystemClock.elapsedRealtime()) || !autoRecenterOnVideo) return;
                 hasAutoRecenteredOnVideo = true;
                 VRFusionService.requestRecenter();
                 showCenteredNotice(text(R.string.view_auto_recentered));
@@ -869,25 +872,21 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         }
 
         // 1. Anti-OLED Pixel Orbiting: Shift static HUD by +/- 2 pixels every 25 seconds
-        if (now - lastOrbitShiftTime > 25000) {
+        if (isHudVisible && now - lastOrbitShiftTime > 25000) {
             orbitIndex = (orbitIndex + 1) % ORBIT_OFFSETS.length;
             if (leftEyeInfoBox != null) leftEyeInfoBox.setTranslationY(ORBIT_OFFSETS[orbitIndex][1]);
             if (rightEyeInfoBox != null) rightEyeInfoBox.setTranslationY(ORBIT_OFFSETS[orbitIndex][1]);
             lastOrbitShiftTime = now;
         }
 
-        // 2. Anti-OLED Auto-Hide HUD & 100% Brightness on active video
+        // 2. Anti-OLED Auto-Hide HUD on active video. Brightness is reconciled
+        // once after the stillness policy so receiving video cannot override intentional dimming.
         if (hasVideo) {
-            if (!isBrightness100Set) {
-                isBrightness100Set = true;
-                setScreenBrightness(1.0f); // 100% brightness on video connection!
-            }
             if (videoActiveStartTime == 0) {
                 videoActiveStartTime = now;
                 hudHideTime = now + 2500; // Auto-hide HUD 2.5 seconds after video begins
             }
         } else {
-            isBrightness100Set = false;
             videoActiveStartTime = 0;
         }
 
@@ -904,34 +903,30 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             lastStillYaw = VRFusionService.yawDeg;
             lastStillPitch = VRFusionService.pitchDeg;
             lastMoveTime = now;
-            if (isScreenDimmed) {
-                isScreenDimmed = false;
-                setScreenDim(false);
-            }
+            brightness.setDimmed(false);
         } else {
             if (settingsDialog != null || cameraDialog != null) {
                 lastMoveTime = now;
-                if (isScreenDimmed) {
-                    isScreenDimmed = false;
-                    setScreenDim(false);
-                }
-            } else if (!isScreenDimmed && lastMoveTime > 0 && (now - lastMoveTime > 45000)) {
-                isScreenDimmed = true;
-                setScreenDim(true);
+                brightness.setDimmed(false);
+            } else if (!brightness.dimmed() && lastMoveTime > 0 && (now - lastMoveTime > 45000)) {
+                brightness.setDimmed(true);
             }
         }
+        syncBrightness(hasVideo);
 
         if (!hasCameraDestination() && camMode != 0) {
             camMode = 0;
             updateCamButtonState();
             applyDisplaySettings();
         }
-        updateHudMetrics();
-
-        updateVideoStatus(hasVideo);
-
-        updateStartButton();
-        refreshControlStates();
+        if (isHudVisible) {
+            updateHudMetrics();
+            updateStartButton();
+            refreshControlStates();
+        }
+        if (isHudVisible || settingsDialog != null) {
+            updateVideoStatus(hasVideo);
+        }
         int appliedShift = VRFusionService.getAppliedEyeShift();
         int appliedCamera = VRFusionService.getCameraAppliedMode();
         if (lastReportedEyeShift != appliedShift || lastReportedCamera != appliedCamera) {
@@ -942,34 +937,37 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         if (settingsPanel != null) settingsPanel.refreshSwitchStates();
     }
 
-    private void setScreenBrightness(float brightness) {
+    private void syncBrightness(boolean receiving) {
+        VideoSession.Brightness.Mode mode = brightness.desired(activeMainActivity == this && videoResumed, receiving);
+        if (!brightness.needsApply(mode)) return;
         try {
             WindowManager.LayoutParams lp = getWindow().getAttributes();
-            lp.screenBrightness = brightness;
+            lp.screenBrightness = mode == VideoSession.Brightness.Mode.DIM ? 0.02f
+                    : mode == VideoSession.Brightness.Mode.VIDEO ? 1.0f : WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE;
             getWindow().setAttributes(lp);
-        } catch (Throwable ignored) {}
-    }
-
-    private void setScreenDim(boolean dim) {
-        setScreenBrightness(dim ? 0.02f : (isBrightness100Set ? 1.0f : WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE));
+            brightness.applied(mode);
+        } catch (Throwable ignored) {} // retry when the window is available again
     }
 
     private void setHudVisibility(boolean visible) {
         isHudVisible = visible;
         if (stereoContainer != null) stereoContainer.setVisibility(visible ? View.VISIBLE : View.GONE);
         if (controlViewport != null) controlViewport.setVisibility(visible ? View.VISIBLE : View.GONE);
+        if (visible) {
+            updateHudMetrics();
+            updateVideoStatus(receivingVideo(SystemClock.elapsedRealtime()));
+            updateStartButton();
+            refreshControlStates();
+        }
     }
 
     @Override
     public boolean onTouchEvent(android.view.MotionEvent event) {
         if (event.getAction() == android.view.MotionEvent.ACTION_DOWN) {
-            if (isScreenDimmed) {
-                isScreenDimmed = false;
-                setScreenDim(false);
-            }
-            setScreenBrightness(1.0f);
-
-            long now = System.currentTimeMillis();
+            long now = SystemClock.elapsedRealtime();
+            brightness.setDimmed(false);
+            lastMoveTime = now;
+            syncBrightness(receivingVideo(now));
             if (now - lastTapTime < 350) {
                 VRFusionService.requestRecenter();
                 showCenteredNotice(text(R.string.view_recentered));
@@ -1043,8 +1041,12 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     private void stopVideoReceiver() {
         VideoWorker old = videoWorker;
         videoWorker = null;
+        hasAutoRecenteredOnVideo = false;
+        lastAutoRecenterPeer = 0;
+        lastAutoRecenterSession = null;
         if (old != null) VIDEO.stop(old);
         cancelVideoRecenter();
+        syncBrightness(false);
     }
 
     private void cancelVideoRecenter() {
@@ -1057,9 +1059,15 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     }
 
     // Both Activity input and Service.onStartCommand run on the Android main looper.
+    private static boolean isAlive(MainActivity activity) {
+        return activity != null && activeMainActivity == activity
+                && !activity.isFinishing() && !activity.isDestroyed();
+    }
+
     static void videoStopHandled(long token) {
         VIDEO_REQUESTS.stopHandled(token);
-        if (activeMainActivity != null) activeMainActivity.updateStartButton();
+        MainActivity activity = activeMainActivity;
+        if (activity != null) activity.updateStartButton();
     }
 
     /** Invoked on the main looper only after the matching PC tracking
@@ -1074,9 +1082,10 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
 
     static void explicitVideoStart() {
         boolean accepted = VIDEO_REQUESTS.acceptedStart();
-        if (activeMainActivity != null) {
-            if (accepted) activeMainActivity.startVideoReceiver();
-            activeMainActivity.updateStartButton();
+        MainActivity activity = activeMainActivity;
+        if (activity != null) {
+            if (accepted) activity.startVideoReceiver();
+            activity.updateStartButton();
         }
     }
 
@@ -1126,7 +1135,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         }
         @Override
         public void run() {
-            activity.noticeUntil = System.currentTimeMillis() + 2500;
+            if (!isAlive(activity)) return;
+            activity.noticeUntil = SystemClock.elapsedRealtime() + 2500;
             if (activity.settingsPanel != null)
                 activity.settingsPanel.notice.setText(text);
             if (activity.leftEyeStatus != null) {
@@ -1143,29 +1153,21 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         }
     }
 
-    private String dividerLabel() {
-        return dividerWidth == 0 ? text(R.string.divider_off)
-                : text(R.string.divider_value, dividerWidth);
-    }
-
-    private String autoRecenterLabel() {
-        return autoRecenterOnVideo ? text(R.string.auto_recenter_on)
-                : text(R.string.auto_recenter_off);
-    }
-
     private void updateVideoStatus(boolean receiving) {
-        String mime = videoWorker != null ? videoWorker.mime() : null;
-        String status = receiving
-                ? text(R.string.video_receiving)
-                : text(R.string.video_waiting);
-        if (receiving && mime != null) {
+        VideoWorker worker = videoWorker;
+        String mime = worker != null ? worker.mime() : null;
+        boolean quarantined = VIDEO.isQuarantined();
+        String status = quarantined
+                ? text(R.string.video_decoder_quarantined)
+                : receiving ? text(R.string.video_receiving) : text(R.string.video_waiting);
+        if (!quarantined && receiving && mime != null) {
             status = text(R.string.video_status_codec, status, MediaFormat.MIMETYPE_VIDEO_HEVC.equals(mime)
                     ? text(R.string.codec_hevc) : text(R.string.codec_avc));
         }
-        int color = receiving ? 0xff77e4b5 : 0xffffcc78;
+        int color = quarantined ? 0xffff8a7a : receiving ? 0xff77e4b5 : 0xffffcc78;
         setTextIfChanged(connectionStatus, status);
         if (connectionStatus != null) connectionStatus.setTextColor(color);
-        if (System.currentTimeMillis() < noticeUntil) return;
+        if (SystemClock.elapsedRealtime() < noticeUntil) return;
         setTextIfChanged(leftEyeStatus, status);
         setTextIfChanged(rightEyeStatus, status);
         if (leftEyeStatus != null) leftEyeStatus.setTextColor(color);
@@ -1179,8 +1181,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         ResetStatusTask(MainActivity activity) { this.activity = activity; session = activity.videoWorker; }
         @Override
         public void run() {
-            if (activeMainActivity == activity && activity.videoResumed && activity.videoWorker == session)
-                activity.updateVideoStatus(activity.receivingVideo(System.currentTimeMillis()));
+            if (isAlive(activity) && activity.videoResumed && activity.videoWorker == session)
+                activity.updateVideoStatus(activity.receivingVideo(SystemClock.elapsedRealtime()));
         }
     }
 
@@ -1443,6 +1445,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     }
 
     private void showSettingsDialog() {
+        if (isFinishing() || isDestroyed()) return;
         if (settingsDialog != null && settingsDialog.isShowing()) return;
         Dialog dialog = new Dialog(this, android.R.style.Theme_Material_NoActionBar_Fullscreen);
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
@@ -1476,7 +1479,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
                 settingsDialog = null;
                 settingsPanel = null;
             }
-            hudHideTime = System.currentTimeMillis() + 10000;
+            hudHideTime = SystemClock.elapsedRealtime() + 10000;
             enableImmersiveMode();
         });
         Window window = dialog.getWindow();
@@ -1636,7 +1639,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             previewInfo = label("", 12, UI_MUTED, false);
             livePreview = createStyledButton(text(R.string.ui_live_preview), UI_CARD);
             livePreview.setOnClickListener(v -> {
-                if (!receivingVideo(System.currentTimeMillis())) return;
+                if (!receivingVideo(SystemClock.elapsedRealtime())) return;
                 dialog.dismiss();
                 setHudVisibility(false);
                 hudHideTime = 0;
@@ -1772,7 +1775,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         }
         void refreshSwitchStates() {
             refreshing = true;
-            livePreview.setEnabled(receivingVideo(System.currentTimeMillis()));
+            livePreview.setEnabled(receivingVideo(SystemClock.elapsedRealtime()));
             if (linkScale.isChecked() != linkRenderScale) linkScale.setChecked(linkRenderScale);
             if (roll.isChecked() != VRFusionService.invertRoll) roll.setChecked(VRFusionService.invertRoll);
             if (flip.isChecked() != VRFusionService.flipYaw180) flip.setChecked(VRFusionService.flipYaw180);
@@ -1833,22 +1836,29 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
                 adjust.addView(slider, new LinearLayout.LayoutParams(0, dp(48), 1f));
                 adjust.addView(plus, new LinearLayout.LayoutParams(dp(48), dp(48)));
                 layout.addView(adjust);
-                minus.setOnClickListener(v -> change(get.getAsInt() - step));
-                plus.setOnClickListener(v -> change(get.getAsInt() + step));
+                minus.setOnClickListener(v -> change(get.getAsInt() - step, true));
+                plus.setOnClickListener(v -> change(get.getAsInt() + step, true));
                 slider.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+                    private boolean dirty;
                     public void onProgressChanged(SeekBar bar, int progress, boolean fromUser) {
-                        if (fromUser && !refreshing) change(min + progress);
+                        if (fromUser && !refreshing && change(min + progress, false)) dirty = true;
                     }
-                    public void onStartTrackingTouch(SeekBar bar) {}
-                    public void onStopTrackingTouch(SeekBar bar) {}
+                    public void onStartTrackingTouch(SeekBar bar) { dirty = false; }
+                    public void onStopTrackingTouch(SeekBar bar) {
+                        if (dirty) {
+                            dirty = false;
+                            saveDisplaySettings();
+                        }
+                    }
                 });
             }
-            void change(int requested) {
+            boolean change(int requested, boolean persist) {
                 int next = Math.max(min, Math.min(max, requested));
-                if (next == get.getAsInt()) return;
+                if (next == get.getAsInt()) return false;
                 set.accept(next);
                 applyDisplaySettings();
-                saveDisplaySettings();
+                if (persist) saveDisplaySettings();
+                return true;
             }
             void refresh() {
                 int current = Math.max(min, Math.min(max, get.getAsInt()));
@@ -1924,6 +1934,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         ensureDiscovery(); // handles an overlapping visible Activity returning to the foreground
         videoResumed = true;
         startVideoReceiver();
+        syncBrightness(receivingVideo(SystemClock.elapsedRealtime()));
         updateStartButton();
         enableImmersiveMode();
         if (uiHandler != null) uiHandler.post(this);
@@ -1933,6 +1944,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     protected void onPause() {
         super.onPause();
         videoResumed = false;
+        syncBrightness(false);
         cancelVideoRecenter();
         if (uiHandler != null) uiHandler.removeCallbacks(this);
     }
@@ -1948,27 +1960,39 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         discoveryVisible = false;
         stopDiscovery();
         if (activeMainActivity == this) activeMainActivity = null;
-        if (cameraDialog != null) cameraDialog.dismiss();
-        if (settingsDialog != null) settingsDialog.dismiss();
+        if (cameraDialog != null) {
+            try { cameraDialog.dismiss(); } catch (IllegalArgumentException ignored) {}
+            cameraDialog = null;
+        }
+        if (settingsDialog != null) {
+            try { settingsDialog.dismiss(); } catch (IllegalArgumentException ignored) {}
+            settingsDialog = null;
+            settingsPanel = null;
+        }
         stopVideoReceiver();
         if (uiHandler != null) uiHandler.removeCallbacksAndMessages(null);
         super.onDestroy();
     }
 
     public static float getRemoteEyeScale() {
-        return activeMainActivity != null ? activeMainActivity.eyeScale : 1.0f;
+        MainActivity activity = activeMainActivity;
+        return activity != null ? activity.eyeScale : 1.0f;
     }
     public static int getRemoteOffsetY() {
-        return activeMainActivity != null ? activeMainActivity.eyeOffsetY : 0;
+        MainActivity activity = activeMainActivity;
+        return activity != null ? activity.eyeOffsetY : 0;
     }
     public static float getRemoteUiScale() {
-        return activeMainActivity != null ? activeMainActivity.uiScale : 1.0f;
+        MainActivity activity = activeMainActivity;
+        return activity != null ? activity.uiScale : 1.0f;
     }
     public static int getRemoteDivider() {
-        return activeMainActivity != null ? activeMainActivity.dividerWidth : 0;
+        MainActivity activity = activeMainActivity;
+        return activity != null ? activity.dividerWidth : 0;
     }
     public static int getRemoteIpdShift() {
-        return activeMainActivity != null ? activeMainActivity.eyeSepX : 0;
+        MainActivity activity = activeMainActivity;
+        return activity != null ? activity.eyeSepX : 0;
     }
     public static int getRemoteCamMode() {
         return camMode;
@@ -2056,55 +2080,65 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     }
 
     public static void setRemoteEyeScale(float scale) {
-        if (activeMainActivity != null) {
-            activeMainActivity.runOnUiThread(new SetEyeScaleTask(activeMainActivity, scale));
-        } else if (VRFusionService.activeService != null) {
+        MainActivity activity = activeMainActivity;
+        VRFusionService service = VRFusionService.activeService;
+        if (activity != null) {
+            activity.runOnUiThread(new SetEyeScaleTask(activity, scale));
+        } else if (service != null) {
             try {
-                VRFusionService.activeService.getSharedPreferences("vr_settings", MODE_PRIVATE)
+                service.getSharedPreferences("vr_settings", MODE_PRIVATE)
                     .edit().putFloat("eye_scale", StereoGeometry.clampPictureScale(scale)).apply();
             } catch (Throwable ignored) {}
         }
     }
 
     public static void setRemoteOffsetY(int offY) {
-        if (activeMainActivity != null) {
-            activeMainActivity.runOnUiThread(new SetOffsetYTask(activeMainActivity, offY));
-        } else if (VRFusionService.activeService != null) {
+        MainActivity activity = activeMainActivity;
+        VRFusionService service = VRFusionService.activeService;
+        if (activity != null) {
+            activity.runOnUiThread(new SetOffsetYTask(activity, offY));
+        } else if (service != null) {
             try {
-                VRFusionService.activeService.getSharedPreferences("vr_settings", MODE_PRIVATE)
+                service.getSharedPreferences("vr_settings", MODE_PRIVATE)
                     .edit().putInt("eye_offset_y", StereoGeometry.clampVerticalOffset(offY)).apply();
             } catch (Throwable ignored) {}
         }
     }
 
     public static void setRemoteUiScale(float ui) {
-        if (activeMainActivity != null) {
-            activeMainActivity.runOnUiThread(new SetUiScaleTask(activeMainActivity, ui));
-        } else if (VRFusionService.activeService != null) {
+        MainActivity activity = activeMainActivity;
+        VRFusionService service = VRFusionService.activeService;
+        if (activity != null) {
+            activity.runOnUiThread(new SetUiScaleTask(activity, ui));
+        } else if (service != null) {
             try {
-                VRFusionService.activeService.getSharedPreferences("vr_settings", MODE_PRIVATE)
+                service.getSharedPreferences("vr_settings", MODE_PRIVATE)
                     .edit().putFloat("ui_scale", StereoGeometry.clampHudScale(ui)).apply();
             } catch (Throwable ignored) {}
         }
     }
 
     public static void setRemoteDivider(int div) {
-        if (activeMainActivity != null) {
-            activeMainActivity.runOnUiThread(new SetDividerTask(activeMainActivity, div));
-        } else if (VRFusionService.activeService != null) {
+        MainActivity activity = activeMainActivity;
+        VRFusionService service = VRFusionService.activeService;
+        if (activity != null) {
+            activity.runOnUiThread(new SetDividerTask(activity, div));
+        } else if (service != null) {
             try {
-                VRFusionService.activeService.getSharedPreferences("vr_settings", MODE_PRIVATE)
+                service.getSharedPreferences("vr_settings", MODE_PRIVATE)
                     .edit().putInt("divider_width", StereoGeometry.clampDivider(div)).apply();
             } catch (Throwable ignored) {}
         }
     }
 
     public static void setRemoteIpdShift(int shift) {
-        if (activeMainActivity != null) {
-            activeMainActivity.runOnUiThread(new SetIpdShiftTask(activeMainActivity, shift));
-        } else if (VRFusionService.activeService != null) {
+        MainActivity activity = activeMainActivity;
+        VRFusionService service = VRFusionService.activeService;
+        if (activity != null) {
+            activity.runOnUiThread(new SetIpdShiftTask(activity, shift));
+        } else if (service != null) {
             try {
-                VRFusionService.activeService.getSharedPreferences("vr_settings", MODE_PRIVATE)
+                service.getSharedPreferences("vr_settings", MODE_PRIVATE)
                     .edit().putInt("eye_sep_x", StereoGeometry.clampEyeShift(shift)).apply();
             } catch (Throwable ignored) {}
         }
@@ -2112,10 +2146,17 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
 
     public static void setRemoteCamMode(final int mode) {
         int requested = Math.max(0, Math.min(4, mode));
+        int previous = camMode;
         camMode = requested;
         MainActivity activity = activeMainActivity;
         if (activity != null) activity.runOnUiThread(() -> {
-            if (activeMainActivity == activity && camMode == requested) activity.selectCamMode(requested, false);
+            if (activeMainActivity == activity && camMode == requested) {
+                if (requested == 0 && previous == 0) {
+                    activity.updateCamButtonState();
+                    return;
+                }
+                activity.selectCamMode(requested, false);
+            }
         });
     }
 
@@ -2130,17 +2171,20 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     }
 
     public static void toggleRemoteHud() {
-        if (activeMainActivity != null) {
-            activeMainActivity.runOnUiThread(new ToggleHudTask(activeMainActivity));
+        MainActivity activity = activeMainActivity;
+        if (activity != null) {
+            activity.runOnUiThread(new ToggleHudTask(activity));
         }
     }
 
     public static void resetToDefaults() {
-        if (activeMainActivity != null) {
-            activeMainActivity.runOnUiThread(new ResetDefaultsTask(activeMainActivity));
+        MainActivity activity = activeMainActivity;
+        if (activity != null) {
+            activity.runOnUiThread(new ResetDefaultsTask(activity));
         }
     }
 
+    static String getPreferredVideoMime() { return preferredVideoMime; }
     static boolean remoteHdr10PlusRequested() { return preferredHdr10Plus; }
     static DolbyP81Config remoteDoviP81() { return preferredDoviP81; }
     static boolean doviP81Active() {
@@ -2151,7 +2195,17 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     static void setRemoteDoviP81(DolbyP81Config config) {
         preferredHdr10Plus = false;
         preferredDoviP81 = config;
-        if (config != null) preferredVideoMime = MediaFormat.MIMETYPE_VIDEO_HEVC;
+        if (config != null) {
+            preferredVideoMime = MediaFormat.MIMETYPE_VIDEO_HEVC;
+            MainActivity activity = activeMainActivity;
+            android.content.Context ctx = activity != null ? activity : VRFusionService.activeService;
+            if (ctx != null) {
+                try {
+                    ctx.getSharedPreferences("vr_settings", MODE_PRIVATE).edit()
+                            .putString("video_codec", MediaFormat.MIMETYPE_VIDEO_HEVC).apply();
+                } catch (Throwable ignored) {}
+            }
+        }
     }
 
     public static void setRemoteVideoCodec(final String mime) {
@@ -2163,9 +2217,10 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         // Applies only to a new TCP peer. Never change a live decoder due to a PC preference.
         preferredDoviP81 = null;
         preferredHdr10Plus = hdr10Plus && MediaFormat.MIMETYPE_VIDEO_HEVC.equals(mime);
-        if (mime == null || mime.equals(preferredVideoMime)) return;
+        if (mime.equals(preferredVideoMime)) return;
         preferredVideoMime = mime;
-        android.content.Context ctx = activeMainActivity != null ? activeMainActivity : VRFusionService.activeService;
+        MainActivity activity = activeMainActivity;
+        android.content.Context ctx = activity != null ? activity : VRFusionService.activeService;
         if (ctx != null) {
             try {
                 ctx.getSharedPreferences("vr_settings", MODE_PRIVATE).edit().putString("video_codec", mime).apply();
@@ -2178,11 +2233,11 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     public static void setPhoneAudioMute(final boolean mute) {
         phoneAudioMuted = mute;
         // VRFusion's AudioTrack owns its gain; never mute Android's entire music stream.
-        if (activeMainActivity != null) {
-            activeMainActivity.runOnUiThread(new Runnable() {
-                @Override
-                public void run() {
-                    activeMainActivity.showCenteredNotice(mute ? activeMainActivity.text(R.string.audio_muted) : activeMainActivity.text(R.string.audio_on));
+        final MainActivity activity = activeMainActivity;
+        if (activity != null) {
+            activity.runOnUiThread(() -> {
+                if (isAlive(activity)) {
+                    activity.showCenteredNotice(mute ? activity.text(R.string.audio_muted) : activity.text(R.string.audio_on));
                 }
             });
         }

@@ -108,9 +108,9 @@ function Request-FileStop {
     return $path
 }
 
-function Wait-FileStop([string]$Path) {
+function Wait-FileStop([string]$Path, [int]$TimeoutMs) {
     $timer = [Diagnostics.Stopwatch]::StartNew()
-    while ([IO.File]::Exists($Path) -and $timer.Elapsed.TotalSeconds -lt 15) {
+    while ([IO.File]::Exists($Path) -and $timer.ElapsedMilliseconds -lt $TimeoutMs) {
         Start-Sleep -Milliseconds 100
     }
     return ![IO.File]::Exists($Path)
@@ -123,8 +123,20 @@ function Write-StopResult([string]$Status, [string]$Detail) {
 
 if ($Stop) {
     $gateHeld = $false
+    $legacyRequest = $null
+    # Cleanup includes independently bounded child, lease, restore and ADB
+    # operations (roughly 40 seconds in the worst supported path). The UI
+    # must allow this entire Stop request, not just the initial handshake.
+    $stopGateTimeoutMs = 5000
+    $stopAckTimeoutMs = 45000
+    $stopOwnerTimeoutMs = 2000
+    $stopBudgetMs = $stopGateTimeoutMs + $stopAckTimeoutMs + $stopOwnerTimeoutMs
+    $stopClock = [Diagnostics.Stopwatch]::StartNew()
+    function Get-StopRemaining([int]$LimitMs) {
+        return [int][Math]::Max(0, [Math]::Min([long]$LimitMs, $stopBudgetMs - $stopClock.ElapsedMilliseconds))
+    }
     try {
-        $gateHeld = Enter-Lock $gate 5000
+        $gateHeld = Enter-Lock $gate (Get-StopRemaining $stopGateTimeoutMs)
         if (!$gateHeld) {
             Write-StopResult 'timeout' 'Timed out waiting for the VRFusion session startup or another Stop request.'
             exit 2
@@ -142,14 +154,14 @@ if ($Stop) {
             $failedEvent = Open-SessionEvent 'Failed'
             if ($stopEvent -and $stoppedEvent -and $failedEvent) {
                 [void]$stopEvent.Set()
-                $wait = [Threading.WaitHandle]::WaitAny([Threading.WaitHandle[]]@($stoppedEvent, $failedEvent), 15000)
-                if ($wait -eq 0 -and (Enter-Lock $owner 2000)) {
+                $wait = [Threading.WaitHandle]::WaitAny([Threading.WaitHandle[]]@($stoppedEvent, $failedEvent), (Get-StopRemaining $stopAckTimeoutMs))
+                if ($wait -eq 0 -and (Enter-Lock $owner (Get-StopRemaining $stopOwnerTimeoutMs))) {
                     $owner.ReleaseMutex()
                     Write-StopResult 'stopped'
                     exit 0
                 }
                 if ($wait -eq 1) { throw 'The VRFusion launcher could not finish cleanup. See the launcher output.' }
-            } elseif (Enter-Lock $owner 250) {
+            } elseif (Enter-Lock $owner (Get-StopRemaining 250)) {
                 $owner.ReleaseMutex()
                 Write-StopResult 'idle'
                 exit 0
@@ -164,7 +176,7 @@ if ($Stop) {
         if ($legacyRequest) {
             $gate.ReleaseMutex()
             $gateHeld = $false
-            if (Wait-FileStop $legacyRequest) {
+            if (Wait-FileStop $legacyRequest (Get-StopRemaining $stopAckTimeoutMs)) {
                 Write-StopResult 'stopped'
                 exit 0
             }
@@ -294,6 +306,12 @@ function Test-PhoneAudioReady($Capabilities) {
     return ($Capabilities -and $Capabilities.AUDIO_DUPLEX -eq $true -and $Capabilities.AUDIO_READY -eq $true)
 }
 
+function Format-NativeArguments([string[]]$Arguments) {
+    return ($Arguments | ForEach-Object {
+        '"' + ($_ -replace '(\\*)"', '$1$1\"' -replace '(\\+)$', '$1$1') + '"'
+    }) -join ' '
+}
+
 function Start-PcAudioBridge([string]$Helper,[string]$Address,[string]$Playback,[bool]$Mic,[string]$MicRender,$TrackingLease) {
     if (!$TrackingLease -or $TrackingLease.Mode -notin @('Owned','Manual') -or $TrackingLease.Token -cnotmatch '^[0-9a-f]{32}$') {
         throw 'Audio requires an authenticated selected Android PC tracking lease. No microphone or PC audio started.'
@@ -311,7 +329,7 @@ function Start-PcAudioBridge([string]$Helper,[string]$Address,[string]$Playback,
     if ($MicRender) { $args+=@('--mic-render-endpoint',$MicRender) }
     $psi=[Diagnostics.ProcessStartInfo]::new()
     $psi.FileName=$Helper
-    $psi.Arguments=($args | ForEach-Object { '"' + ($_ -replace '(\\*)"', '$1$1\"' -replace '(\\+)$', '$1$1') + '"' }) -join ' '
+    $psi.Arguments=Format-NativeArguments $args
     $psi.WorkingDirectory=$root; $psi.UseShellExecute=$false; $psi.CreateNoWindow=$true
     $psi.RedirectStandardInput=$true; $psi.RedirectStandardOutput=$true; $psi.RedirectStandardError=$true
     $proc=$null
@@ -347,16 +365,27 @@ function Update-PcAudioBridge($Audio) {
 
 function Stop-PcAudioBridge($Audio) {
     if (!$Audio) { return }
+    $failure=$null
     try {
         if (!$Audio.Process.HasExited) {
             [IO.File]::WriteAllText($Audio.StopFile,'')
             [void]$Audio.Process.WaitForExit(1000)
         }
-        Stop-OwnedProcess $Audio.Process
-    } finally {
-        if ($Audio.Heartbeat) { $Audio.Heartbeat.Dispose() }
-        if ([IO.File]::Exists($Audio.StopFile)) { [IO.File]::Delete($Audio.StopFile) }
+    } catch { $failure=$_ }
+    finally {
+        # A failed graceful request must not abandon the owned audio helper.
+        # Keep the first failure, attempting every independent cleanup step.
+        try { Stop-OwnedProcess $Audio.Process } catch {
+            if (!$failure) { $failure=$_ } else { Write-Warning "Audio child cleanup failed: $_" }
+        }
+        try { if ($Audio.Heartbeat) { $Audio.Heartbeat.Dispose() } } catch {
+            if (!$failure) { $failure=$_ } else { Write-Warning "Audio heartbeat cleanup failed: $_" }
+        }
+        try { if ([IO.File]::Exists($Audio.StopFile)) { [IO.File]::Delete($Audio.StopFile) } } catch {
+            if (!$failure) { $failure=$_ } else { Write-Warning "Audio stop-file cleanup failed: $_" }
+        }
     }
+    if ($failure) { throw $failure }
 }
 
 function Wait-Session([int]$Milliseconds) {
@@ -467,17 +496,15 @@ function Stop-ImuSession($Lease) {
 }
 
 function Invoke-SessionAdb([string]$Executable, [string[]]$Arguments, [int]$TimeoutMs = 5000,
-                          [switch]$FinishOnStop, [switch]$ExitCodeOnly) {
+                          [switch]$FinishOnStop, [switch]$ExitCodeOnly, [switch]$Quiet) {
     if (!$FinishOnStop -and (Test-Cancelled)) {
-        return [pscustomobject]@{ Code = 124; Lines = @(); Cancelled = $true }
+        return [pscustomobject]@{ Code = 124; Lines = @(); Error = ''; Cancelled = $true }
     }
     $psi = [Diagnostics.ProcessStartInfo]::new()
     $psi.FileName = $Executable
     # Windows PowerShell 5.1 lacks ArgumentList. Quote each native argument,
     # including the single remote shell command, without invoking a PC shell.
-    $psi.Arguments = ($Arguments | ForEach-Object {
-        '"' + ($_ -replace '(\\*)"', '$1$1\"' -replace '(\\+)$', '$1$1') + '"'
-    }) -join ' '
+    $psi.Arguments = Format-NativeArguments $Arguments
     $psi.UseShellExecute = $false
     $psi.CreateNoWindow = $true
     $psi.RedirectStandardOutput = $true
@@ -498,7 +525,13 @@ function Invoke-SessionAdb([string]$Executable, [string[]]$Arguments, [int]$Time
                 # Once the ADB client exits, forward ownership comes from its
                 # exit code; a daemon holding a pipe cannot hide that ACK.
                 $lines = if (!$ExitCodeOnly) { @($stdout.GetAwaiter().GetResult() -split '\r?\n') }
-                return [pscustomobject]@{ Code = $client.ExitCode; Lines = $lines; Cancelled = $false }
+                $errText = if ($stderr.IsCompleted) { $stderr.GetAwaiter().GetResult().Trim() } else { '' }
+                if ($client.ExitCode -ne 0 -and $errText -and !$Quiet) {
+                    $summary = $errText -replace '\s+', ' '
+                    if ($summary.Length -gt 240) { $summary = $summary.Substring(0, 240) + '...' }
+                    Write-Warning "Command '$([IO.Path]::GetFileName($Executable))' exited $($client.ExitCode): $summary"
+                }
+                return [pscustomobject]@{ Code = $client.ExitCode; Lines = $lines; Error = $errText; Cancelled = $false }
             }
             $cancelled = !$FinishOnStop -and (Test-Cancelled)
             if ($cancelled -or $timer.ElapsedMilliseconds -ge $TimeoutMs) {
@@ -508,9 +541,10 @@ function Invoke-SessionAdb([string]$Executable, [string[]]$Arguments, [int]$Time
                     if (!$client.WaitForExit(500)) { throw 'The VRFusion ADB client did not exit after cancellation.' }
                 }
                 if (!$cancelled) { Write-Warning "ADB command timed out after $($TimeoutMs) ms." }
-                return [pscustomobject]@{ Code = 124; Lines = @(); Cancelled = $cancelled }
+                return [pscustomobject]@{ Code = 124; Lines = @(); Error = ''; Cancelled = $cancelled }
             }
-            Start-Sleep -Milliseconds 40
+            if (!$client.HasExited) { [void]$client.WaitForExit(10) }
+            else { Start-Sleep -Milliseconds 10 }
         }
     } finally {
         $client.StandardOutput.Dispose()
@@ -779,7 +813,7 @@ function Test-NativeH264Helper([string]$Path) {
     # free query. Old binaries reject it; HEVC never needs this probe or an
     # additional codec argument. Bound even an unexpected hung old helper.
     try {
-        $cap = Invoke-SessionAdb $Path @('--capabilities') -TimeoutMs 5000
+        $cap = Invoke-SessionAdb $Path @('--capabilities') -TimeoutMs 5000 -Quiet
         if ($cap.Cancelled -or $cap.Code -ne 0) { return $false }
         $lines = @($cap.Lines | Where-Object { $_ -ne '' })
         return ($lines.Count -eq 1) -and ($lines[0] -ceq 'GPU_NATIVE_CAPS:H264=1;HEVC=1')
@@ -791,7 +825,7 @@ function Test-Native10BitHelper([string]$Path) {
     # already deployed H264 capability grammar. Only tested GPU conversion
     # implementations may opt into these three color modes.
     try {
-        $cap = Invoke-SessionAdb $Path @('--native10-capabilities') -TimeoutMs 5000
+        $cap = Invoke-SessionAdb $Path @('--native10-capabilities') -TimeoutMs 5000 -Quiet
         if ($cap.Cancelled -or $cap.Code -ne 0) { return $false }
         $lines = @($cap.Lines | Where-Object { $_ -ne '' })
         return ($lines.Count -eq 1) -and ($lines[0] -ceq 'GPU_NATIVE_10BIT_CAPS:SDR10=1;HDR10=1;HLG=1')
@@ -800,7 +834,7 @@ function Test-Native10BitHelper([string]$Path) {
 
 function Test-NativeHdr10PlusHelper([string]$Path) {
     try {
-        $cap = Invoke-SessionAdb $Path @('--native-hdr10plus-capabilities') -TimeoutMs 5000
+        $cap = Invoke-SessionAdb $Path @('--native-hdr10plus-capabilities') -TimeoutMs 5000 -Quiet
         if ($cap.Cancelled -or $cap.Code -ne 0) { return $false }
         $lines = @($cap.Lines | Where-Object { $_ -ne '' })
         return ($lines.Count -eq 1) -and ($lines[0] -ceq 'GPU_NATIVE_HDR10PLUS_CAPS:HDR10PLUS=1')
@@ -809,7 +843,7 @@ function Test-NativeHdr10PlusHelper([string]$Path) {
 
 function Test-NativeDoviHelper([string]$Path) {
     try {
-        $cap = Invoke-SessionAdb $Path @('--native-dovi-capabilities') -TimeoutMs 5000
+        $cap = Invoke-SessionAdb $Path @('--native-dovi-capabilities') -TimeoutMs 5000 -Quiet
         if ($cap.Cancelled -or $cap.Code -ne 0) { return $false }
         $lines = @($cap.Lines | Where-Object { $_ -ne '' })
         return ($lines.Count -eq 1) -and ($lines[0] -ceq 'GPU_NATIVE_DOVI_CAPS:P81=1')
@@ -858,6 +892,33 @@ function Assert-PhoneDecoderMode([string]$Mode, $Capabilities) {
     if (Test-VerifiedUnsupportedDecoder $Mode $Capabilities) {
         throw "Selected phone reports no compatible hardware decoder for $Mode at 2160x1080. Choose a supported codec in Control Center; saved profile unchanged."
     }
+}
+
+# Initial capability selection may deliberately fall back when evidence is
+# missing. After selecting a color mode, explicit negative telemetry must
+# not keep an incompatible stream alive or silently renegotiate it as SDR.
+function Assert-LivePhoneColorMode([string]$Mode, $Capabilities, [switch]$IntentEstablished) {
+    if (!$Capabilities) { return }
+    $unsupported = $false
+    if ($Mode -in @('hevc10','hevc_hdr10','hevc_hlg','hevc_hdr10plus')) {
+        $unsupported = ($Capabilities.Main10 -eq $false)
+    }
+    $types = $Capabilities.Types
+    switch ($Mode) {
+        'hevc_hdr10' { $unsupported = $unsupported -or ($null -ne $types -and $types -notcontains 2) }
+        'hevc_hlg' { $unsupported = $unsupported -or ($null -ne $types -and $types -notcontains 3) }
+        'hevc_hdr10plus' {
+            $unsupported = $unsupported -or ($null -ne $types -and $types -notcontains 4) -or
+                ($Capabilities.Hdr10PlusDecode -eq $false) -or
+                ($IntentEstablished -and ($Capabilities.Hdr10PlusAu -eq $false -or $Capabilities.Hdr10PlusRequested -eq $false))
+        }
+        'hevc_dovi_p81' {
+            $unsupported = ($null -ne $types -and $types -notcontains 1) -or ($Capabilities.DoviP81Decode -eq $false)
+            # The exact Dolby intent, level and active decoder are checked by
+            # the existing Dolby lifecycle guard below.
+        }
+    }
+    if ($unsupported) { throw "Phone revoked support for active $Mode; stopping the owned encoder without fallback." }
 }
 
 function Test-PhoneColorMode([string]$Mode, $Capabilities) {
@@ -925,6 +986,24 @@ function Stop-StreamProcess($Process, [string]$StopFile) {
     } finally {
         if ($StopFile) { [IO.File]::Delete($StopFile) }
     }
+}
+
+# Keep the exposed process stdout alive until the marker task has completed.
+# Process.Dispose does not necessarily close redirected streams accessed by
+# the caller. A timed-out join must not permit a replacement marker/encoder.
+function Request-FrameMarkerStop($Socket, $Cancellation) {
+    try { if ($Cancellation) { $Cancellation.Cancel() } }
+    finally { if ($Socket) { $Socket.Dispose() } }
+}
+
+function Complete-FrameMarkerStop($Task, $Source, $Cancellation) {
+    if ($Task) {
+        try { [void]$Task.Wait(1000) } catch { if (!$Task.IsCompleted) { throw } }
+        if (!$Task.IsCompleted) { throw 'Frame marker relay did not stop; refusing to replace the encoder.' }
+        if ($Task.IsFaulted) { $null = $Task.Exception }
+    }
+    try { if ($Source) { $Source.Dispose() } }
+    finally { if ($Cancellation) { $Cancellation.Dispose() } }
 }
 
 function Format-FrameRate([double]$Rate) {
@@ -1126,6 +1205,9 @@ $request = $null
 $ffmpegProcess = $null
 $streamStopFile = $null
 $markerSocket = $null
+$markerTask = $null
+$markerCts = $null
+$markerInput = $null
 $refreshProbe = $null
 $overlayProcess = $null
 $renderCapLease = $null
@@ -1159,14 +1241,19 @@ try {
         Write-Output 'VRFUSION_START status=accepted'
     } finally { $gate.ReleaseMutex() }
 
+    # Parse saved stream configuration once so preflight and launch agree.
+    $streamCfg = $null
+    $streamCfgReadFailed = $false
+    $cfgPath = Join-Path $root 'vrfusion_stream_cfg.json'
+    if (Test-Path -LiteralPath $cfgPath -PathType Leaf) {
+        try { $streamCfg = Get-Content -LiteralPath $cfgPath -Raw | ConvertFrom-Json }
+        catch { $streamCfgReadFailed = $true }
+    }
     # Recognize the reserved Dolby mode in both CLI and saved profiles.
     # Reject unsupported native sender configurations before ADB/SteamVR.
     $earlyMode = $Codec
-    if (!$PSBoundParameters.ContainsKey('Codec')) {
-        $earlyCfg = Join-Path $root 'vrfusion_stream_cfg.json'
-        if (Test-Path -LiteralPath $earlyCfg -PathType Leaf) {
-            try { $earlyMode = (Get-Content -LiteralPath $earlyCfg -Raw | ConvertFrom-Json).codec } catch {}
-        }
+    if (!$PSBoundParameters.ContainsKey('Codec') -and $streamCfg) {
+        $earlyMode = $streamCfg.codec
     }
     $isDoviRequested = ($earlyMode -eq 'hevc_dovi_p81')
     $doviHelper = Join-Path $root 'tools/native_nvenc/vrfusion_gpu_consumer.exe'
@@ -1175,6 +1262,14 @@ try {
     if ($isDoviRequested) {
         if ($ExperimentalFrameMarker -or ($PSBoundParameters.ContainsKey('SourceFps') -and $SourceFps -ne 120)) {
             throw 'Dolby Vision P8.1 requires the native 120-FPS GPU source with no frame marker.'
+        }
+        $earlyBitrate = 20
+        if ($streamCfg -and $null -ne $streamCfg.bitrate_mbps -and ($streamCfg.bitrate_mbps -eq 0 -or ($streamCfg.bitrate_mbps -ge 5 -and $streamCfg.bitrate_mbps -le 150))) {
+            $earlyBitrate = [int]$streamCfg.bitrate_mbps
+        }
+        if ($PSBoundParameters.ContainsKey('BitrateMbps')) { $earlyBitrate = $BitrateMbps }
+        if ($earlyBitrate -lt 5 -or $earlyBitrate -gt 150) {
+            throw 'Dolby Vision P8.1 requires bounded 5-150 Mbps bitrate, not CQP. No stream started; saved profile unchanged.'
         }
         if ($isWindowsHost -and (Test-Path -LiteralPath $doviHelper -PathType Leaf) -and (Test-Path -LiteralPath $doviDll -PathType Leaf)) {
             $nativeDoviSupported = Test-NativeDoviHelper $doviHelper
@@ -1194,11 +1289,14 @@ try {
     if ($audioRequested -and (!$isWindowsHost -or !(Test-Path -LiteralPath $audioHelper -PathType Leaf))) {
         throw 'Requested PC audio requires the native Windows audio helper; no audio capture started.'
     }
-    $ffmpeg = Join-Path $root 'ffmpeg.exe'
-    if (!(Test-Path -LiteralPath $ffmpeg -PathType Leaf)) {
-        $ffmpegCommand = Get-Command 'ffmpeg.exe' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-        if (!$ffmpegCommand) { throw 'FFmpeg with NVENC not found. Put ffmpeg.exe next to the launcher or on PATH.' }
-        $ffmpeg = $ffmpegCommand.Source
+    $ffmpeg = $null
+    if (!$isDoviRequested) {
+        $ffmpeg = Join-Path $root 'ffmpeg.exe'
+        if (!(Test-Path -LiteralPath $ffmpeg -PathType Leaf)) {
+            $ffmpegCommand = Get-Command 'ffmpeg.exe' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+            if (!$ffmpegCommand) { throw 'FFmpeg with NVENC not found. Put ffmpeg.exe next to the launcher or on PATH.' }
+            $ffmpeg = $ffmpegCommand.Source
+        }
     }
     if ($ExperimentalFrameMarker -and !('VrfusionFrameMarker' -as [type])) {
         Add-Type -Path (Join-Path $root 'Video_Frame_Marker.cs')
@@ -1224,13 +1322,13 @@ try {
         $PhoneAddress = Confirm-IPv4 $PhoneAddress
         if ($hasAdb) {
             $serial = Find-ConnectedPhone $devices $PhoneAddress
+            $service = $null
             $endpoint = $null
             if (!$serial -and !(Test-Cancelled)) {
                 $mdns = Invoke-SessionAdb $adb @('mdns', 'services')
                 if ($mdns.Code -eq 0) {
                     $service, $endpoint = Find-WirelessDebugService $mdns.Lines $PhoneAddress
                     if ($endpoint) {
-                        $devices = @(Get-AdbDevices $adb)
                         if ($service -notin $devices -and $endpoint -notin $devices -and !(Test-Cancelled)) {
                             $null = Invoke-SessionAdb $adb @('connect', $endpoint) -ExitCodeOnly
                             if (!(Test-Cancelled)) { $devices = @(Get-AdbDevices $adb) }
@@ -1252,6 +1350,8 @@ try {
         # Reject any supplied IP that conflicts with the exact ADB device.
         $selectedWifi = $null
         if ($serial -match '^(\d+\.\d+\.\d+\.\d+):\d+$') {
+            $selectedWifi=Confirm-IPv4 $matches[1]
+        } elseif ($endpoint -and $service -ceq $serial -and $endpoint -match '^(\d+\.\d+\.\d+\.\d+):\d+$') {
             $selectedWifi=Confirm-IPv4 $matches[1]
         } else {
             $reply = Invoke-SessionAdb $adb @('-s', $serial, 'shell', 'ip -4 addr show wlan0') -TimeoutMs 2500
@@ -1338,7 +1438,14 @@ try {
         }
         # Room bounds must come from SteamVR Room Setup, not a bundled template.
         Start-Process -FilePath $steamPath -ArgumentList '-applaunch 250820'
-        Wait-Session 6000
+        $readyClock = [Diagnostics.Stopwatch]::StartNew()
+        while (!(Test-Cancelled) -and $readyClock.ElapsedMilliseconds -lt 6000) {
+            if ((Get-Process -Name 'vrserver' -ErrorAction SilentlyContinue) -and
+                    (Get-Process -Name 'vrcompositor' -ErrorAction SilentlyContinue)) {
+                break
+            }
+            Wait-Session 200
+        }
     }
     if (Test-Cancelled) { exit 0 }
     Update-PhoneTrackingLease $phoneTrackingLease
@@ -1371,15 +1478,13 @@ try {
     $streamCodec = 'h264'
     $streamBitrate = 20
     $maxStreamFps = 120.0
-    $cfgPath = Join-Path $root 'vrfusion_stream_cfg.json'
-    if (Test-Path -LiteralPath $cfgPath) {
-        try {
-            $cfg = Get-Content -LiteralPath $cfgPath -Raw | ConvertFrom-Json
-            if ($cfg.codec -in @('h264','hevc','hevc10','hevc_hdr10','hevc_hlg','hevc_hdr10plus','hevc_dovi_p81')) { $streamCodec = [string]$cfg.codec }
-            if ($null -ne $cfg.bitrate_mbps -and ($cfg.bitrate_mbps -eq 0 -or ($cfg.bitrate_mbps -ge 5 -and $cfg.bitrate_mbps -le 150))) { $streamBitrate = [int]$cfg.bitrate_mbps }
-            if (($cfg.fps -is [int] -or $cfg.fps -is [long] -or $cfg.fps -is [double] -or $cfg.fps -is [decimal]) -and
-                    $cfg.fps -ge 1 -and $cfg.fps -le 240) { $maxStreamFps = [double]$cfg.fps }
-        } catch { Write-Warning 'Cannot read stream configuration; using defaults for invalid values.' }
+    if ($streamCfgReadFailed) {
+        Write-Warning 'Cannot read stream configuration; using defaults for invalid values.'
+    } elseif ($streamCfg) {
+        if ($streamCfg.codec -in @('h264','hevc','hevc10','hevc_hdr10','hevc_hlg','hevc_hdr10plus','hevc_dovi_p81')) { $streamCodec = [string]$streamCfg.codec }
+        if ($null -ne $streamCfg.bitrate_mbps -and ($streamCfg.bitrate_mbps -eq 0 -or ($streamCfg.bitrate_mbps -ge 5 -and $streamCfg.bitrate_mbps -le 150))) { $streamBitrate = [int]$streamCfg.bitrate_mbps }
+        if (($streamCfg.fps -is [int] -or $streamCfg.fps -is [long] -or $streamCfg.fps -is [double] -or $streamCfg.fps -is [decimal]) -and
+                $streamCfg.fps -ge 1 -and $streamCfg.fps -le 240) { $maxStreamFps = [double]$streamCfg.fps }
     }
     # The current SteamVR driver produces the raw pipe on its nominal
     # 120-Hz clock. Raw video has no timestamps: declaring a lower input
@@ -1579,6 +1684,7 @@ try {
             $newEyeCap=Get-SquareEyeCap $reply.Dimensions
             if ($renderCapLease -and $newEyeCap -and $newEyeCap -lt $renderCapLease.Cap) { throw 'Phone display resolution decreased; restart the session to establish the smaller SteamVR ceiling.' }
             Assert-PhoneDecoderMode $colorMode $reply.Hdr
+            Assert-LivePhoneColorMode $colorMode $reply.Hdr
             if ($reply.Hdr.H264Decode -eq $true) { $h264PhoneConfirmed = $true }
             if ($reply.Hdr.HdrIntentFieldsPresent) { $phoneIntentKnown = $true }
             if ($reply.Hdr.DoviIntentFieldsPresent) { $phoneDoviIntentKnown = $true }
@@ -1598,6 +1704,7 @@ try {
         if (Test-Cancelled) { exit 0 }
         if ($null -ne $intentReply) {
             Assert-PhoneDecoderMode $colorMode $intentReply.Hdr
+            Assert-LivePhoneColorMode $colorMode $intentReply.Hdr -IntentEstablished
             if ($intentReply.Hdr.H264Decode -eq $true) { $h264PhoneConfirmed = $true }
             if ($intentReply.Hdr.HdrIntentFieldsPresent) { $phoneIntentKnown = $true }
             if ($intentReply.Hdr.DoviIntentFieldsPresent) { $phoneDoviIntentKnown = $true }
@@ -1688,8 +1795,6 @@ try {
             Write-Host "Starting NVENC stream ($colorMode) to $target ($sourceText FPS source -> $rateText FPS output)."
         }
         $psi = [Diagnostics.ProcessStartInfo]::new()
-        $psi.FileName = $ffmpeg
-        $psi.Arguments = $ffArgs -join ' '
         if ($useNative) {
             # Native owns only this process and its shared ring claim. Never
             # run the raw pipe encoder concurrently with this consumer.
@@ -1703,9 +1808,7 @@ try {
             if ($colorMode -eq 'hevc_hdr10plus') { $nativeArgs += @('--hdr', 'hdr10plus') }
             if ($colorMode -eq 'hevc_dovi_p81') { $nativeArgs += @('--hdr', 'dovi_p81') }
             $psi.FileName = $nativeHelper
-            $psi.Arguments = ($nativeArgs | ForEach-Object {
-                '"' + ($_ -replace '(\\*)"', '$1$1\"' -replace '(\\+)$', '$1$1') + '"'
-            }) -join ' '
+            $psi.Arguments = Format-NativeArguments $nativeArgs
         } elseif ($colorMode -eq 'hevc_hdr10plus') {
             # A fresh stop-file per helper ensures planned FPS changes cannot
             # accidentally stop the next process or accept a stale stop token.
@@ -1717,9 +1820,10 @@ try {
             $psi.FileName = $hdrRuntime.Python
             # Quote each native argument; paths may contain spaces, and this
             # works with Windows PowerShell 5.1 without invoking any shell.
-            $psi.Arguments = ($helperArgs | ForEach-Object {
-                '"' + ($_ -replace '(\\*)"', '$1$1\"' -replace '(\\+)$', '$1$1') + '"'
-            }) -join ' '
+            $psi.Arguments = Format-NativeArguments $helperArgs
+        } else {
+            $psi.FileName = $ffmpeg
+            $psi.Arguments = Format-NativeArguments $ffArgs
         }
         $psi.WorkingDirectory = $root
         $psi.UseShellExecute = $false
@@ -1738,10 +1842,14 @@ try {
         }
         $outLine = $null
         $markerTask = $null
+        $markerCts = $null
+        $markerInput = $null
         if ($ExperimentalFrameMarker) {
             $markerSocket = [Net.Sockets.TcpClient]::new()
-            $markerTask = [VrfusionFrameMarker]::Start($ffmpegProcess.StandardOutput.BaseStream,
-                $markerSocket, $markerTarget.Host, $markerTarget.Port, ($streamCodec -eq 'hevc'))
+            $markerCts = [Threading.CancellationTokenSource]::new()
+            $markerInput = $ffmpegProcess.StandardOutput.BaseStream
+            $markerTask = [VrfusionFrameMarker]::StartProcessOutput($markerInput,
+                $markerSocket, $markerTarget.Host, $markerTarget.Port, ($streamCodec -eq 'hevc'), $markerCts.Token)
         } else {
             $outLine = $ffmpegProcess.StandardOutput.ReadLineAsync()
         }
@@ -1751,9 +1859,10 @@ try {
         $nativeActive = $false
         $nativeStartupTimeout = $false
         $nativeStartupClock = [Diagnostics.Stopwatch]::StartNew()
+        $exitDrainClock = $null
         $doviReceiverActive = $false
         $doviReceiverLastAck = $null
-        while (!(Test-Cancelled) -and (!$ffmpegProcess.HasExited -or $outLine -or $errLine -or ($markerTask -and !$markerTask.IsCompleted))) {
+        while (!(Test-Cancelled)) {
             if ($markerTask -and $markerTask.IsFaulted) { break }
             # Drain both pipes without blocking on an encoder awaiting its input.
             if ($outLine -and $outLine.IsCompleted) {
@@ -1780,6 +1889,18 @@ try {
                 } elseif ($line -and (!$ExperimentalFrameMarker -or $line -notmatch '^(frame|fps|stream_\d+_\d+_q|bitrate|total_size|out_time(_us|_ms)?|dup_frames|drop_frames|speed|progress)=')) {
                     $lastError = $line
                 }
+            }
+            if ($ffmpegProcess.HasExited) {
+                if (!$exitDrainClock) { $exitDrainClock = [Diagnostics.Stopwatch]::StartNew() }
+                # Bound post-exit pipe draining so a grandchild inheriting stdout/stderr cannot hang shutdown.
+                if ((!$outLine -and !$errLine -and (!$markerTask -or $markerTask.IsCompleted)) -or
+                        $exitDrainClock.ElapsedMilliseconds -ge 500) {
+                    break
+                }
+                if ((!$outLine -or !$outLine.IsCompleted) -and (!$errLine -or !$errLine.IsCompleted)) {
+                    Start-Sleep -Milliseconds 15
+                }
+                continue
             }
             if ($useNative -and !$nativeActive -and !$ffmpegProcess.HasExited -and $nativeStartupClock.ElapsedMilliseconds -ge 12000) {
                 if ($colorMode -eq 'hevc_dovi_p81') { throw 'Native Dolby Vision P8.1 did not activate. No fallback allowed.' }
@@ -1808,6 +1929,7 @@ try {
             # legacy data and transient timeouts are not explicit negatives.
             if ($null -ne $reply) {
                 Assert-PhoneDecoderMode $colorMode $reply.Hdr
+                Assert-LivePhoneColorMode $colorMode $reply.Hdr -IntentEstablished
                 if ($reply.Hdr.H264Decode -eq $true) { $h264PhoneConfirmed = $true }
                 if ($reply.Hdr.HdrIntentFieldsPresent) { $phoneIntentKnown = $true }
                 if ($reply.Hdr.DoviIntentFieldsPresent) { $phoneDoviIntentKnown = $true }
@@ -1859,15 +1981,17 @@ try {
             }
         }
         [Console]::WriteLine()
-        if ($markerSocket) { $markerSocket.Dispose(); $markerSocket = $null }
+        $markerError = if ($markerTask -and $markerTask.IsFaulted) { $markerTask.Exception.GetBaseException().Message } else { $null }
+        Request-FrameMarkerStop $markerSocket $markerCts
+        $markerSocket = $null
         if ($nativeStartupTimeout) {
             Stop-StreamProcess $ffmpegProcess $streamStopFile
         } elseif ($plannedRateChange) {
             # Disconnect the old raw pipe reader and TCP stream before a fresh
             # encoder connects; keep SteamVR, ADB, the phone app and overlays.
             Stop-StreamProcess $ffmpegProcess $streamStopFile
-        } elseif ($markerTask -and $markerTask.IsFaulted) {
-            Write-Warning "Experimental frame marker: $($markerTask.Exception.GetBaseException().Message)"
+        } elseif ($markerError) {
+            Write-Warning "Experimental frame marker: $markerError"
             Stop-OwnedProcess $ffmpegProcess
         } else {
             if ($useNative) {
@@ -1885,6 +2009,10 @@ try {
         }
         $streamStopFile = $null
         $ffmpegProcess = $null
+        Complete-FrameMarkerStop $markerTask $markerInput $markerCts
+        $markerTask = $null
+        $markerInput = $null
+        $markerCts = $null
         if (!$plannedRateChange -and !$useNative) { Wait-Session 1000 }
     }
 } catch {
@@ -1892,11 +2020,15 @@ try {
     $result = 1
 } finally {
     if ($owned) {
-        Close-RefreshProbe $refreshProbe
-        if ($markerSocket) { $markerSocket.Dispose() }
+        try { Close-RefreshProbe $refreshProbe } catch { Write-Warning $_; $result = 1 }
+        try { Request-FrameMarkerStop $markerSocket $markerCts; $markerSocket = $null } catch { Write-Warning $_; $result = 1 }
         try { Stop-PcAudioBridge $pcAudio } catch { Write-Warning $_; $result = 1 }
         $pcAudio=$null
         try { Stop-StreamProcess $ffmpegProcess $streamStopFile } catch { Write-Warning $_; $result = 1 }
+        try {
+            Complete-FrameMarkerStop $markerTask $markerInput $markerCts
+            $markerTask = $null; $markerInput = $null; $markerCts = $null
+        } catch { Write-Warning $_; $result = 1 }
         # The selected status endpoint/ADB forward still exists at this point.
         try { Stop-PhoneTrackingLease $phoneTrackingLease -ReleaseAudio:$audioRequested } catch { Write-Warning $_; $result = 1 }
         $phoneTrackingLease=$null

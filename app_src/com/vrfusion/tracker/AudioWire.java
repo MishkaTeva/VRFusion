@@ -63,20 +63,28 @@ final class AudioWire {
         throw new IOException("invalid audio frame shape");
     }
     static Packet read(InputStream in)throws IOException {
-        byte[] h=new byte[HEADER];readFully(in,h,0,h.length);
-        for(int i=0;i<4;i++)if(h[i]!=MAGIC[i])throw new IOException("bad audio magic");
-        int type=h[4]&255,ch=h[5]&255,frames=(h[6]&255)|((h[7]&255)<<8);
-        int seq=(h[8]&255)|((h[9]&255)<<8)|((h[10]&255)<<16)|((h[11]&255)<<24);
+        return read(in,new byte[HEADER]);
+    }
+    static Packet read(InputStream in,byte[] headerBuf)throws IOException {
+        if(headerBuf==null||headerBuf.length<HEADER)throw new IllegalArgumentException("header buffer");
+        readFully(in,headerBuf,0,HEADER);
+        for(int i=0;i<4;i++)if(headerBuf[i]!=MAGIC[i])throw new IOException("bad audio magic");
+        int type=headerBuf[4]&255,ch=headerBuf[5]&255,frames=(headerBuf[6]&255)|((headerBuf[7]&255)<<8);
+        int seq=(headerBuf[8]&255)|((headerBuf[9]&255)<<8)|((headerBuf[10]&255)<<16)|((headerBuf[11]&255)<<24);
         int size=bytesFor(type,ch,frames,seq);byte[] data=new byte[size];readFully(in,data,0,size);
         return new Packet(type,ch,frames,seq,data);
     }
     static void write(OutputStream out,Packet p)throws IOException {
+        write(out,p,new byte[HEADER]);
+    }
+    static void write(OutputStream out,Packet p,byte[] headerBuf)throws IOException {
+        if(headerBuf==null||headerBuf.length<HEADER)throw new IllegalArgumentException("header buffer");
         int size=bytesFor(p.type,p.channels,p.frames,p.sequence);
         if(p.data==null||p.data.length!=size)throw new IOException("bad audio payload length");
-        byte[] h=new byte[HEADER];System.arraycopy(MAGIC,0,h,0,4);h[4]=(byte)p.type;h[5]=(byte)p.channels;
-        h[6]=(byte)p.frames;h[7]=(byte)(p.frames>>>8);
-        for(int i=0;i<4;i++)h[8+i]=(byte)(p.sequence>>>(i*8));
-        out.write(h);if(size>0)out.write(p.data);out.flush();
+        System.arraycopy(MAGIC,0,headerBuf,0,4);headerBuf[4]=(byte)p.type;headerBuf[5]=(byte)p.channels;
+        headerBuf[6]=(byte)p.frames;headerBuf[7]=(byte)(p.frames>>>8);
+        for(int i=0;i<4;i++)headerBuf[8+i]=(byte)(p.sequence>>>(i*8));
+        out.write(headerBuf,0,HEADER);if(size>0)out.write(p.data);out.flush();
     }
     /** At most two independent DIRECT channels mapped from different physical microphones. */
     static boolean distinctDirectStereo(int[] microphoneIds,int[] channels) {

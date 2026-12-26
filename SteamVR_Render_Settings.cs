@@ -63,8 +63,19 @@ public sealed class VrfusionRenderSettings : IDisposable {
     public int GetCap() { int e=0,v=getInt(Section,Key,ref e); if(e!=0) throw new InvalidOperationException("OpenVR read cap failed: "+e); return v; }
     public void SetCap(int value) { int e=0; setInt(Section,Key,value,ref e); if(e!=0) throw new InvalidOperationException("OpenVR set cap failed: "+e); }
     public void RemoveCap() { int e=0; remove(Section,Key,ref e); if(e!=0) throw new InvalidOperationException("OpenVR remove cap failed: "+e); }
-    public void Dispose() {
+    ~VrfusionRenderSettings() {
+        Dispose(false);
+    }
+    void Dispose(bool disposing) {
         if(initialized) { initialized=false; try { shutdown(); } catch {} }
-        if(module!=IntPtr.Zero) { FreeLibrary(module); module=IntPtr.Zero; }
+        if(module!=IntPtr.Zero) {
+            IntPtr loaded=module;
+            module=IntPtr.Zero;
+            try { FreeLibrary(loaded); } catch {}
+        }
+    }
+    public void Dispose() {
+        Dispose(true);
+        GC.SuppressFinalize(this);
     }
 }

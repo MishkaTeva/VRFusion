@@ -1,8 +1,5 @@
 package com.vrfusion.tracker;
 
-import java.nio.ByteBuffer;
-import java.nio.ByteOrder;
-
 /** Wire representation of the 64-byte little-endian BinaryIMUPacket used by the PC driver. */
 final class KvriPacket {
     static final int SIZE = 64;
@@ -11,18 +8,50 @@ final class KvriPacket {
 
     static void write(byte[] packet, short flags, long micros,
             float qw, float qx, float qy, float qz, float gx, float gy, float gz) {
-        ByteBuffer out = ByteBuffer.wrap(packet).order(ByteOrder.LITTLE_ENDIAN);
-        out.put((byte) 'K').put((byte) 'V').put((byte) 'R').put((byte) 'I');
-        out.putShort((short) 1).putShort(flags).putLong(micros);
-        out.putFloat(qw).putFloat(qx).putFloat(qy).putFloat(qz);
-        out.putFloat(gx).putFloat(gy).putFloat(gz);
-        out.putFloat(0f).putFloat(0f).putFloat(0f); // Accel
-        out.putFloat(30f); // Temp
+        packet[0] = 'K';
+        packet[1] = 'V';
+        packet[2] = 'R';
+        packet[3] = 'I';
+        putShortLE(packet, 4, (short) 1);
+        putShortLE(packet, 6, flags);
+        putLongLE(packet, 8, micros);
+        putFloatLE(packet, 16, qw);
+        putFloatLE(packet, 20, qx);
+        putFloatLE(packet, 24, qy);
+        putFloatLE(packet, 28, qz);
+        putFloatLE(packet, 32, gx);
+        putFloatLE(packet, 36, gy);
+        putFloatLE(packet, 40, gz);
+        putFloatLE(packet, 44, 0f); // Accel
+        putFloatLE(packet, 48, 0f);
+        putFloatLE(packet, 52, 0f);
+        putFloatLE(packet, 56, 30f); // Temp
 
         int checksum = 0;
         for (int i = 0; i < SIZE - Integer.BYTES; i++) {
             checksum = Integer.rotateLeft(checksum ^ (packet[i] & 0xFF), 1);
         }
-        out.putInt(checksum);
+        putIntLE(packet, 60, checksum);
+    }
+
+    private static void putShortLE(byte[] dst, int off, short v) {
+        dst[off] = (byte) v;
+        dst[off + 1] = (byte) (v >>> 8);
+    }
+
+    private static void putIntLE(byte[] dst, int off, int v) {
+        dst[off] = (byte) v;
+        dst[off + 1] = (byte) (v >>> 8);
+        dst[off + 2] = (byte) (v >>> 16);
+        dst[off + 3] = (byte) (v >>> 24);
+    }
+
+    private static void putLongLE(byte[] dst, int off, long v) {
+        putIntLE(dst, off, (int) v);
+        putIntLE(dst, off + 4, (int) (v >>> 32));
+    }
+
+    private static void putFloatLE(byte[] dst, int off, float v) {
+        putIntLE(dst, off, Float.floatToRawIntBits(v));
     }
 }

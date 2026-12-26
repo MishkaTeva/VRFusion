@@ -43,44 +43,96 @@ inline void CopyStereoRgba(std::uint8_t* dst, const std::uint8_t* src,
         return;
     }
 
-    std::memset(dst, 0, kStereoFrameBytes);
     const int srcEyeWidth = srcWidth / 2;
     const int copyH = srcHeight < kEyeHeight ? srcHeight : kEyeHeight;
     const int srcY = (srcHeight - copyH) / 2;
     const int dstY = (kEyeHeight - copyH) / 2;
+    if (dstY > 0) std::memset(dst, 0, std::size_t(dstY) * kStereoPitch);
+    const int bottomY = dstY + copyH;
+    if (bottomY < kEyeHeight) {
+        std::memset(dst + std::size_t(bottomY) * kStereoPitch, 0,
+                    std::size_t(kEyeHeight - bottomY) * kStereoPitch);
+    }
     for (int eye = 0; eye < 2; ++eye) {
         int dstX = (kEyeWidth - srcEyeWidth) / 2 + (eye == 0 ? -shift : shift);
         int srcX = 0;
         int copyW = srcEyeWidth;
         if (dstX < 0) { srcX = -dstX; copyW += dstX; dstX = 0; }
         if (dstX + copyW > kEyeWidth) copyW = kEyeWidth - dstX;
-        if (copyW <= 0) continue;
+        if (copyW <= 0) {
+            for (int y = 0; y < copyH; ++y) {
+                auto* dstEye = dst + std::size_t(dstY + y) * kStereoPitch + std::size_t(eye * kEyeWidth) * 4;
+                std::memset(dstEye, 0, std::size_t(kEyeWidth) * 4);
+            }
+            continue;
+        }
+        const int leftPadBytes = dstX * 4;
+        const int rightStart = dstX + copyW;
+        const int rightPadBytes = (kEyeWidth - rightStart) * 4;
+        const std::size_t copyBytes = std::size_t(copyW) * 4;
         for (int y = 0; y < copyH; ++y) {
-            const auto* srcRow = src + std::size_t(srcY + y)*srcPitch + std::size_t(eye*srcEyeWidth + srcX)*4;
-            auto* dstRow = dst + std::size_t(dstY + y)*kStereoPitch + std::size_t(eye*kEyeWidth + dstX)*4;
-            std::memcpy(dstRow, srcRow, std::size_t(copyW)*4);
+            const auto* srcRow = src + std::size_t(srcY + y) * srcPitch + std::size_t(eye * srcEyeWidth + srcX) * 4;
+            auto* dstEye = dst + std::size_t(dstY + y) * kStereoPitch + std::size_t(eye * kEyeWidth) * 4;
+            if (leftPadBytes > 0) std::memset(dstEye, 0, std::size_t(leftPadBytes));
+            std::memcpy(dstEye + leftPadBytes, srcRow, copyBytes);
+            if (rightPadBytes > 0) std::memset(dstEye + std::size_t(rightStart) * 4, 0, std::size_t(rightPadBytes));
         }
     }
 }
 
 inline void DrawStereoCamera(std::uint8_t* dst, const std::uint8_t* camera, bool pip) {
-    if (!pip) std::memset(dst, 0, kStereoFrameBytes);
-    if (!camera) return;
-    const int width = pip ? kCameraPipWidth : kCameraFullWidth;
-    const int height = pip ? kCameraPipHeight : kCameraFullHeight;
-    const int offsetX = pip ? kCameraPipX : 0;
-    const int offsetY = pip ? kCameraPipY : kCameraFullY;
-    for (int y = 0; y < height; ++y) {
-        const auto* srcRow = camera + std::size_t(y*kCameraHeight/height)*kCameraWidth*4;
-        auto* left = dst + std::size_t(offsetY+y)*kStereoPitch + offsetX*4;
-        auto* right = left + kEyeWidth*4;
-        for (int x = 0; x < width; ++x) {
-            const std::uint8_t border[4] = {0, 242, 254, 255};
-            const bool edge = pip && (x < 2 || x >= width-2 || y < 2 || y >= height-2);
-            const auto* pixel = edge ? border : srcRow + (x*kCameraWidth/width)*4;
-            std::memcpy(left + x*4, pixel, 4);
-            std::memcpy(right + x*4, pixel, 4);
-            if (!pip) { left[x*4+3] = 255; right[x*4+3] = 255; }
+    if (!camera) {
+        if (!pip) std::memset(dst, 0, kStereoFrameBytes);
+        return;
+    }
+    if (!pip) {
+        if constexpr (kCameraFullY > 0) std::memset(dst, 0, std::size_t(kCameraFullY) * kStereoPitch);
+        constexpr int bottomY = kCameraFullY + kCameraFullHeight;
+        if constexpr (bottomY < kEyeHeight) {
+            std::memset(dst + std::size_t(bottomY) * kStereoPitch, 0,
+                        std::size_t(kEyeHeight - bottomY) * kStereoPitch);
+        }
+        int srcX[kCameraFullWidth];
+        for (int x = 0; x < kCameraFullWidth; ++x) srcX[x] = (x * kCameraWidth / kCameraFullWidth) * 4;
+        for (int y = 0; y < kCameraFullHeight; ++y) {
+            const auto* srcRow = camera + std::size_t(y * kCameraHeight / kCameraFullHeight) * kCameraWidth * 4;
+            auto* left = dst + std::size_t(kCameraFullY + y) * kStereoPitch;
+            auto* right = left + kEyeWidth * 4;
+            for (int x = 0; x < kCameraFullWidth; ++x) {
+                const auto* p = srcRow + srcX[x];
+                std::uint8_t px[4] = { p[0], p[1], p[2], 255 };
+                std::memcpy(left + x * 4, px, 4);
+                std::memcpy(right + x * 4, px, 4);
+            }
+        }
+        return;
+    }
+    static constexpr std::uint8_t kBorder[4] = { 0, 242, 254, 255 };
+    int srcX[kCameraPipWidth];
+    for (int x = 0; x < kCameraPipWidth; ++x) srcX[x] = (x * kCameraWidth / kCameraPipWidth) * 4;
+    for (int y = 0; y < kCameraPipHeight; ++y) {
+        auto* left = dst + std::size_t(kCameraPipY + y) * kStereoPitch + kCameraPipX * 4;
+        auto* right = left + kEyeWidth * 4;
+        if (y < 2 || y >= kCameraPipHeight - 2) {
+            for (int x = 0; x < kCameraPipWidth; ++x) {
+                std::memcpy(left + x * 4, kBorder, 4);
+                std::memcpy(right + x * 4, kBorder, 4);
+            }
+            continue;
+        }
+        const auto* srcRow = camera + std::size_t(y * kCameraHeight / kCameraPipHeight) * kCameraWidth * 4;
+        for (int x = 0; x < 2; ++x) {
+            std::memcpy(left + x * 4, kBorder, 4);
+            std::memcpy(right + x * 4, kBorder, 4);
+        }
+        for (int x = 2; x < kCameraPipWidth - 2; ++x) {
+            const auto* p = srcRow + srcX[x];
+            std::memcpy(left + x * 4, p, 4);
+            std::memcpy(right + x * 4, p, 4);
+        }
+        for (int x = kCameraPipWidth - 2; x < kCameraPipWidth; ++x) {
+            std::memcpy(left + x * 4, kBorder, 4);
+            std::memcpy(right + x * 4, kBorder, 4);
         }
     }
 }

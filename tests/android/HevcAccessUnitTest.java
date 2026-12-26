@@ -76,6 +76,21 @@ public final class HevcAccessUnitTest {
         check(gate.lost(false) && gate.awaiting() && !gate.accept(false,true),"loss flushes and blocks P frames");
         check(!gate.lost(false) && gate.lost(true),"hold release requires flush even while awaiting IDR");
         check(gate.accept(true,true),"recovery IDR accepted");
-        System.out.println("Legacy HEVC full AU: exact bytes/SEI, multi-slice, AUD-less, bounded loss, IDR recovery passed");
+        // 2-byte EOS_NUT (36) and EOB_NUT (37) must emit/reset cleanly without calling lost().
+        Record eosRec = new Record();
+        HevcAccessUnit eosAu = new HevcAccessUnit(256, eosRec);
+        byte[] eos2 = {0, 0, 0, 1, (byte)(36 << 1), 1};
+        byte[] eob2 = {0, 0, 0, 1, (byte)(37 << 1), 1};
+        add(eosAu, vps); add(eosAu, sps); add(eosAu, pps); add(eosAu, idr); add(eosAu, eos2);
+        check(eosRec.losses == 0 && eosRec.units.size() == 1
+                && Arrays.equals(eosRec.units.get(0), join(vps, sps, pps, idr, eos2)),
+                "2-byte EOS_NUT emits picture without loss");
+        add(eosAu, vps); add(eosAu, eob2);
+        check(eosRec.losses == 0 && eosRec.units.size() == 1,
+                "2-byte EOB_NUT without picture resets without loss");
+        byte[] shortSlice = {0, 0, 0, 1, (byte)(1 << 1), 1};
+        add(eosAu, shortSlice);
+        check(eosRec.losses == 1, "2-byte non-EOS/EOB NAL still reports loss");
+        System.out.println("Legacy HEVC full AU: exact bytes/SEI, multi-slice, AUD-less, bounded loss, 2-byte EOS/EOB, IDR recovery passed");
     }
 }

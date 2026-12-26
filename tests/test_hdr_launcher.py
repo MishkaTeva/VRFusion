@@ -113,6 +113,48 @@ foreach($line in (ConvertFrom-Json $env:VRF_INTENT_CASES)) {
         self.assertEqual(len(actual), len(rows), result.stdout)
         for (line, expected), observed in zip(rows, actual): self.assertEqual(observed['modes'], expected, line)
 
+    def test_live_color_mode_stops_only_on_explicit_negative(self):
+        import os
+        rows = [
+            ('hevc10', 'STAT:HEVC_MAIN10=0', True, True),
+            ('hevc_hdr10', 'STAT:HDR_TYPES=3;HEVC_MAIN10=1', True, True),
+            ('hevc_hlg', 'STAT:HDR_TYPES=;HEVC_MAIN10=1', True, True),
+            ('hevc_hdr10plus', 'STAT:HDR10PLUS_DECODE=0', True, True),
+            ('hevc_hdr10plus', 'STAT:HDR10PLUS_AU=0', False, True),
+            ('hevc_hdr10plus', 'STAT:HDR10PLUS_REQUESTED=0', False, True),
+            ('hevc_hdr10plus', 'STAT:HDR_TYPES=4;HEVC_MAIN10=1;HDR10PLUS_DECODE=1;HDR10PLUS_AU=1;HDR10PLUS_REQUESTED=1', False, False),
+            ('hevc_hdr10plus', 'STAT:DISPLAY_HZ=60', False, False),
+            ('hevc_hdr10plus', 'STAT:HDR_TYPES=bad;HEVC_MAIN10=0;HEVC_MAIN10=1;HDR10PLUS_REQUESTED=yes', False, False),
+            ('hevc_dovi_p81', 'STAT:DOVI_P81_DECODE=0', True, True),
+            ('hevc_dovi_p81', 'STAT:HDR_TYPES=2', True, True),
+            ('hevc', 'STAT:HEVC_MAIN10=0;HDR_TYPES=', False, False),
+        ]
+        script = r"""
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($env:VRF_LAUNCHER, [ref]$null, [ref]$null)
+foreach($node in $ast.FindAll({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in @('Get-ReportedHdrCapabilities','Assert-LivePhoneColorMode')},$true)) {
+    . ([ScriptBlock]::Create($node.Extent.Text))
+}
+foreach($row in (ConvertFrom-Json $env:VRF_LIVE_CASES)) {
+    $caps=Get-ReportedHdrCapabilities $row.line
+    $out=@()
+    foreach($checkIntent in @($false,$true)) {
+        $blocked=$false
+        try { Assert-LivePhoneColorMode $row.mode $caps -IntentEstablished:$checkIntent }
+        catch { if (!$_.Exception.Message.StartsWith('Phone revoked support for active ')) { throw }; $blocked=$true }
+        $out+=$blocked
+    }
+    ConvertTo-Json -Compress -InputObject $out
+}
+"""
+        env = {**os.environ, 'VRF_LAUNCHER': str(LAUNCHER), 'VRF_LIVE_CASES': json.dumps([{'mode': mode, 'line': line} for mode, line, *_ in rows])}
+        shells = dict.fromkeys(filter(None, (shutil.which('powershell'), shutil.which('pwsh'), PWSH)))
+        for shell in shells:
+            with self.subTest(shell=shell):
+                result = subprocess.run([shell, '-NoProfile', '-NonInteractive', '-Command', script], env=env, text=True, capture_output=True, check=True, timeout=15)
+                self.assertEqual([json.loads(line) for line in result.stdout.splitlines()], [[before, after] for _, _, before, after in rows])
+
     def test_dolby_p81_requires_display_exact_decoder_rate_and_intent(self):
         import os
         good='STAT:HDR_TYPES=1,2;DOVI_P81_DECODE=1;DOVI_P81_MAX_FPS=120;DOVI_P81_AU=1'

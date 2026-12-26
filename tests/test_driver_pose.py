@@ -24,8 +24,16 @@ hmd = section("class CVRFusionHMD", "bool ReceiveImu(")
 hmd = hmd[hmd.index("DriverPose_t GetPose() override"):].replace(" override", "")
 presence = section("    void RefreshPhonePresence(uint64_t nowMs)", "    void UpdatePosition(float px")
 flip = section("if (hmdHorizValid &&", "g_isFacingBack.store(s_isFacingBack);")
+raw_fwd = section("// Raw Kinect upper-body forward before swap,", "g_isFacingBack.store(s_isFacingBack);")
 yaw = section("if (g_autoYawDriftFix.load() &&", "// Helper: build full 3D orientation")
 frozen_pose = section("static bool TryFrozenFbtPose(size_t index,vr::DriverPose_t& pose) {", "static bool SaveFbtProfileLocked")
+pad_globals = section("static std::atomic<float> g_stickDeadzone", "static std::atomic<float> g_hapticStrength")
+pad_globals += section("static std::atomic<int>  g_stickAxisMap", "static void ResetPadMapDefaults")
+pad_input = section("    void UpdateFromXInput(", "    bool IsActivated() const")
+pad_members = section("    std::mutex m_inputMutex;", "\n};")
+pad_publish = section("static void PublishGamepadInputs(", "static void GamepadThread()")
+tilt_mailbox = section("static void CompleteKinectTiltRequest(", "static void KinectElevationThread(")
+display_protocol = section("static void ExpirePhoneImuSessionLocked(", "static void UdpReceiverThread()")
 
 fixture = r'''
 #include <atomic>
@@ -35,8 +43,12 @@ fixture = r'''
 #include <limits>
 #include <cstdint>
 #include <mutex>
+#include <thread>
 #include "hmd_imu.h"
+#include "imu_session.h"
+#include "display_settings_command.h"
 #include "fbt_calibration.h"
+#include "floor_geometry.h"
 
 enum { TrackingResult_Uninitialized = 1, TrackingResult_Running_OK = 200, TrackingResult_Running_OutOfRange = 201 };
 enum { VREvent_TrackedDeviceUserInteractionStarted = 103, VREvent_TrackedDeviceUserInteractionEnded = 104,
@@ -64,17 +76,23 @@ static bool near(double actual, double expected, double tolerance = 0.0001) {
     return std::abs(actual - expected) < tolerance;
 }
 
-static std::uint64_t GetTickCount64() { return 1000; }
+static std::uint64_t fixtureTickMs=1000;
+static std::uint64_t GetTickCount64() { return fixtureTickMs; }
 constexpr int FreezeMarker=42;
 static std::atomic<bool> g_running{true};
 static std::mutex g_fbtMutex;
 static vrfusion::FbtFreeze g_fbtFreeze;
+static std::atomic<bool> g_fbtFreezeActive{false};
+static void SyncFbtFreezeActiveLocked() {
+    g_fbtFreezeActive.store(g_fbtFreeze.status == vrfusion::FbtFreezeStatus::Frozen, std::memory_order_release);
+}
 static vrfusion::FbtProfile g_fbtProfile;
 static vrfusion::FbtOffsets g_fbtOffsets;
 ''' + frozen_pose + r'''
 static void testFrozenDriverEntryPoint() {
     using namespace vrfusion;
     g_fbtFreeze.status=FbtFreezeStatus::Frozen;g_fbtFreeze.renewedAt=1000;
+    SyncFbtFreezeActiveLocked();
     FbtFrame body{};assert(BuildFbtFrame({1,0,0},{0,1,0},body));
     for(size_t i=0;i<8;i++){g_fbtFreeze.snapshot.joints[i]={0,.5f,float(i)};g_fbtFreeze.snapshot.proximal[i]={0,.7f,float(i)};g_fbtFreeze.snapshot.axes[i]=body;}
     for(size_t i=0;i<8;i++) {
@@ -91,7 +109,7 @@ static void testFrozenDriverEntryPoint() {
     assert(!TryFrozenDesktopPose(0,p));assert(g_fbtFreeze.LockDesktop(1000));
     for(size_t i=0;i<3;i++){p.vecVelocity[0]=42;p.vecAngularVelocity[1]=42;assert(TryFrozenDesktopPose(i,p));assert(p.poseIsValid&&p.deviceIsConnected&&near(p.vecPosition[0],double(i))&&near(p.qRotation.y,.6)&&p.vecVelocity[0]==0&&p.vecAngularVelocity[1]==0);}
     assert(!TryFrozenDesktopPose(3,p));
-    g_running=false;assert(!TryFrozenFbtPose(0,p));g_running=true;g_fbtFreeze.Release();
+    g_running=false;assert(!TryFrozenFbtPose(0,p));g_running=true;g_fbtFreeze.Release();SyncFbtFreezeActiveLocked();
     assert(!TryFrozenFbtPose(0,p));assert(!TryFrozenDesktopPose(0,p));
 }
 static std::atomic<float> g_hmdYawCorrectionRad{0.0f}, g_neckOffsetMeters{0.0f};
@@ -201,6 +219,39 @@ static void testPose() {
     p.OnKinectSample(3, 1, 2, identity, false, true, 6);
     p.FillPose(output);
     assert(near(output.vecPosition[0], 3) && near(output.vecVelocity[0], 0));
+    PoseInterpolator sp;
+    sp.OnKinectSample(0, 1, 2, identity, false, true, 6);
+    FixtureClock::step(33);
+    sp.OnKinectSample(5.0f, 1, 2, identity, false, true, 6);
+    sp.FillPose(output);
+    assert(near(output.vecPosition[0], 0) && near(output.vecVelocity[0], 0));
+    FixtureClock::step(33);
+    sp.OnKinectSample(0.05f, 1, 2, identity, false, true, 6);
+    sp.FillPose(output);
+    assert(near(output.vecPosition[0], 0.05));
+    FixtureClock::step(33);
+    sp.OnKinectSample(5.0f, 1, 2, identity, false, true, 6);
+    sp.FillPose(output);
+    assert(near(output.vecPosition[0], 0.05));
+    FixtureClock::step(33);
+    sp.OnKinectSample(5.0f, 1, 2, identity, false, true, 6);
+    sp.FillPose(output);
+    assert(near(output.vecPosition[0], 0.05));
+    FixtureClock::step(33);
+    sp.OnKinectSample(5.0f, 1, 2, identity, false, true, 6);
+    sp.FillPose(output);
+    assert(near(output.vecPosition[0], 5.0) && near(output.vecVelocity[0], 0));
+    PoseInterpolator rot;
+    const vr::HmdQuaternion_t smallTurn{std::cos(0.1), 0, std::sin(0.1), 0};
+    rot.OnKinectSample(0, 1, 2, identity, false, true, 6);
+    FixtureClock::step(33);
+    rot.OnKinectSample(0.03f, 1, 2, smallTurn, false, true, 6);
+    rot.FillPose(output);
+    const double expectedY0 = rot.currQuat.y;
+    assert(near(output.qRotation.y, expectedY0));
+    FixtureClock::step(10);
+    rot.FillPose(output);
+    assert(output.qRotation.y > expectedY0 && output.qRotation.y < 1.0);
 }
 
 struct FacingFixture {
@@ -210,8 +261,10 @@ struct FacingFixture {
         const bool hmdHorizValid = valid;
         constexpr int NUI_SKELETON_POSITION_TRACKED = 1;
         const int st_lsh = 1, st_rsh = 1;
-        struct Point { float x; };
+        struct Point { float x, y = 0, z = 0; };
         const Point lshoulder{-0.2f}, rshoulder{0.2f};
+        const float rawShHorizLen = std::hypot(rshoulder.x - lshoulder.x, rshoulder.z - lshoulder.z);
+
         const float rawBodyFwdX = 0, rawBodyFwdZ = -1;
         const float hmdUnitX = std::sqrt(1.0f - dot * dot), hmdUnitZ = -dot;
 ''' + flip + r'''
@@ -219,6 +272,32 @@ struct FacingFixture {
     }
 };
 
+struct MirrorFacingFixture {
+    bool s_isFacingBack = false;
+    int s_flipConfirmFrames = 0;
+    bool step(float lx, float lz, float rx, float rz, bool mirror, float hmdUnitX = 0.0f, float hmdUnitZ = -1.0f) {
+        const auto floorBasis = vrfusion::KinectFloorBasis::FromPlane(nullptr);
+        constexpr int NUI_SKELETON_POSITION_TRACKED = 1;
+        const int st_lsh = 1, st_rsh = 1;
+        struct Point { float x, y, z; };
+        const Point lshoulder{lx, 1.4f, lz}, rshoulder{rx, 1.4f, rz};
+        const Point lhip{lx * 0.6f, 0.9f, lz}, rhip{rx * 0.6f, 0.9f, rz};
+        const bool hmdHorizValid = true, hmdLive = true;
+        (void)mirror;
+''' + raw_fwd + r'''
+        return s_isFacingBack;
+    }
+};
+static void testMirrorFacingAndHypot() {
+    MirrorFacingFixture normal, mirrored, side;
+    for (int i = 0; i < 10; ++i) {
+        assert(!normal.step(-0.2f, 2.0f, 0.2f, 2.0f, false));
+        assert(!mirrored.step(-0.2f, 2.0f, 0.2f, 2.0f, true));
+    }
+    // User turned 90 deg facing +X: camera dx==0, dz==0.40, must use hypot and trigger back-facing when HMD opposes.
+    for (int i = 0; i < 5; ++i) assert(!side.step(0.0f, 1.8f, 0.0f, 2.2f, true, -1.0f, 0.0f));
+    assert(side.step(0.0f, 1.8f, 0.0f, 2.2f, true, -1.0f, 0.0f));
+}
 static void testFlip() {
     FacingFixture f;
     for (int i = 0; i < 10; ++i) assert(!f.step(0));
@@ -261,8 +340,9 @@ float yawStep(float correction, float bYaw, float hYaw, float hmdGyroMag = 0,
     std::atomic<bool> g_autoYawDriftFix{enabled};
     constexpr int NUI_SKELETON_POSITION_TRACKED = 1;
     const int st_lsh = 1, st_rsh = 1, st_head = int(tracked);
-    struct Point { float x; };
+    struct Point { float x, y = 0, z = 0; };
     const Point lshoulder{-0.2f}, rshoulder{0.2f};
+    const float rawShHorizLen = std::hypot(rshoulder.x - lshoulder.x, rshoulder.z - lshoulder.z);
     const bool hmdHorizValid = true;
     const float hmdFwdY = 0;
     const float rawBodyFwdX = -std::sin(bYaw), rawBodyFwdZ = -std::cos(bYaw);
@@ -284,6 +364,8 @@ static void testYaw() {
     float correction = 0;
     for (int i = 0; i < 1000; ++i) correction = yawStep(correction, 0.12f, 0.0f);
     assert(correction > 0.117f && correction <= 0.120f);
+    assert(near(yawStep(0.35f, 0.45f, 0.0f), 0.35f));
+    assert(near(yawStep(-0.35f, -0.45f, 0.0f), -0.35f));
 }
 static void testPhoneSceneRate() {
     PhoneSceneRate rate;
@@ -309,7 +391,13 @@ using VRInputComponentHandle_t = uint64_t;
 constexpr auto k_ulInvalidInputComponentHandle = uint64_t(0);
 struct FakeVRInput {
     unsigned writes=0; bool latest=true;
-    void UpdateBooleanComponent(VRInputComponentHandle_t, bool present, double){++writes;latest=present;}
+    float values[64]{};
+    void UpdateBooleanComponent(VRInputComponentHandle_t handle, bool present, double){
+        ++writes; latest=present; assert(handle<64); values[handle]=present?1.0f:0.0f;
+    }
+    void UpdateScalarComponent(VRInputComponentHandle_t handle,float value,double){
+        ++writes; assert(handle<64); values[handle]=value;
+    }
 };
 static FakeVRInput testInput;
 static FakeVRInput* VRDriverInput(){return &testInput;}
@@ -344,6 +432,152 @@ static void testPresenceEntry() {
     h.m_phoneActivity.Reset(40130);h.RefreshPhonePresence(40130);assert(!(gate.Epoch()&1));
     h.m_activated=false;h.RefreshPhonePresence(60130);assert(!(gate.Epoch()&1));
 }
+using DWORD = uint32_t;
+using WORD = uint16_t;
+enum : WORD {
+    XINPUT_GAMEPAD_DPAD_UP=0x0001, XINPUT_GAMEPAD_DPAD_DOWN=0x0002,
+    XINPUT_GAMEPAD_DPAD_LEFT=0x0004, XINPUT_GAMEPAD_DPAD_RIGHT=0x0008,
+    XINPUT_GAMEPAD_START=0x0010, XINPUT_GAMEPAD_BACK=0x0020,
+    XINPUT_GAMEPAD_LEFT_THUMB=0x0040, XINPUT_GAMEPAD_RIGHT_THUMB=0x0080,
+    XINPUT_GAMEPAD_LEFT_SHOULDER=0x0100, XINPUT_GAMEPAD_RIGHT_SHOULDER=0x0200,
+    XINPUT_GAMEPAD_A=0x1000, XINPUT_GAMEPAD_B=0x2000, XINPUT_GAMEPAD_X=0x4000, XINPUT_GAMEPAD_Y=0x8000
+};
+struct XINPUT_STATE {
+    DWORD dwPacketNumber=0;
+    struct {
+        WORD wButtons=0;
+        uint8_t bLeftTrigger=0,bRightTrigger=0;
+        int16_t sThumbLX=0,sThumbLY=0,sThumbRX=0,sThumbRY=0;
+    } Gamepad;
+};
+''' + pad_globals + r'''
+struct FakePadController {
+    std::atomic<bool> m_activated{true};
+    std::atomic<uint32_t> m_deviceId{1};
+''' + pad_members + pad_input + r'''
+    bool IsActivated() const { return m_activated; }
+    explicit FakePadController(VRInputComponentHandle_t base) {
+        for(auto* handle : {&m_trigger,&m_triggerTouch,&m_grip,&m_gripTouch,
+            &m_btnA,&m_btnATouch,&m_btnB,&m_btnBTouch,&m_system,&m_systemTouch,
+            &m_btnX,&m_btnXTouch,&m_btnY,&m_btnYTouch,
+            &m_joyClick,&m_joyTouch,&m_joyLegacyClick,&m_joyLegacyTouch,
+            &m_triggerAxis,&m_gripValue,&m_gripForce,&m_joyX,&m_joyY,&m_joyLegacyX,&m_joyLegacyY})
+            *handle=base++;
+    }
+};
+static FakePadController* g_ctrlLeft=nullptr;
+static FakePadController* g_ctrlRight=nullptr;
+''' + pad_publish + r'''
+static void testPadInputSourceChanges() {
+    FakePadController left(1), right(32);
+    g_ctrlLeft=&left; g_ctrlRight=&right;
+    XINPUT_STATE pressed{};
+    pressed.dwPacketNumber=7;
+    pressed.Gamepad.wButtons=0xffff;
+    pressed.Gamepad.bLeftTrigger=pressed.Gamepad.bRightTrigger=255;
+    pressed.Gamepad.sThumbLX=pressed.Gamepad.sThumbLY=pressed.Gamepad.sThumbRX=pressed.Gamepad.sThumbRY=32767;
+    const auto assertInputs=[&](float value) {
+        for(unsigned base:{1u,32u}) {
+            for(unsigned handle=base;handle<base+25;++handle) assert(testInput.values[handle]==value);
+        }
+    };
+    PublishGamepadInputs(pressed,0); assertInputs(1.0f);
+    const auto firstWrites=testInput.writes;
+    PublishGamepadInputs(pressed,0); assert(testInput.writes==firstWrites);
+    // Two physical controllers can legitimately have the same packet number.
+    XINPUT_STATE released{};
+    released.dwPacketNumber=pressed.dwPacketNumber;
+    PublishGamepadInputs(released,1); assertInputs(0.0f);
+    // Replacement in the same slot can go unnoticed between polls. Even an
+    // equal packet number must not hide a changed physical snapshot.
+    PublishGamepadInputs(pressed,1); assertInputs(1.0f);
+    // The failed XInput poll may still carry an earlier physical snapshot.
+    PublishGamepadInputs(pressed,-1); assertInputs(0.0f);
+    const auto disconnectedWrites=testInput.writes;
+    PublishGamepadInputs(pressed,-1); assert(testInput.writes==disconnectedWrites);
+    PublishGamepadInputs(pressed,1); assertInputs(1.0f);
+    // Remapping must still take effect without any new input packet.
+    g_stickAxisInv[0].store(-1); ++g_padMapVersion;
+    PublishGamepadInputs(pressed,1);
+    assert(testInput.values[left.m_joyX]==-1.0f);
+    assert(testInput.values[right.m_joyX]==1.0f);
+    g_stickAxisInv[0].store(1); ++g_padMapVersion;
+    g_ctrlLeft=nullptr;g_ctrlRight=nullptr;
+}
+
+''' + tilt_mailbox + r'''
+static void testKinectTiltMailbox() {
+    std::atomic<long> pending{12}, angle{0};
+    const long moving=pending.load();
+    pending.store(-8); // new manual request during motor settle
+    CompleteKinectTiltRequest(pending,moving);
+    assert(pending.load()==-8);
+    assert(!QueueKinectAutoTilt(pending,0));
+    assert(pending.load()==-8);
+    CompleteKinectTiltRequest(pending,-8);
+    assert(pending.load()==-999);
+    assert(QueueKinectAutoTilt(pending,0));
+    assert(pending.load()==0);
+    RecordKinectTiltCommandResult(angle,12,false);
+    assert(angle.load()==0);
+    RecordKinectTiltCommandResult(angle,12,true);
+    assert(angle.load()==12);
+}
+
+static std::mutex g_imuSessionMutex;
+static vrfusion::ImuSession g_imuSession;
+static std::atomic<int> g_viewportIpdShift{0};
+static int fixtureCameraMode=0;
+static unsigned fixtureResetCount=0;
+// A second thread must not acquire the lease mutex during display mutation.
+static void assertLeaseLocked() {
+    std::thread probe([] {
+        const bool available=g_imuSessionMutex.try_lock();
+        if(available) g_imuSessionMutex.unlock();
+        assert(!available);
+    });
+    probe.join();
+}
+static void ResetPhoneImuSessionLocked(uint64_t) {
+    assertLeaseLocked();
+    g_viewportIpdShift=0; fixtureCameraMode=0; ++fixtureResetCount;
+}
+struct KinectCameraSnapshot { int mode; int64_t frameAgeMs; };
+static KinectCameraSnapshot GetKinectCameraSnapshot() {
+    assertLeaseLocked();
+    return {fixtureCameraMode,0};
+}
+static bool RequestKinectCameraMode(int mode,int& applied) {
+    assertLeaseLocked();
+    applied=fixtureCameraMode=mode<0?(fixtureCameraMode+1)%5:mode;
+    return true;
+}
+''' + display_protocol + r'''
+static void testDisplayLeaseDispatch() {
+    uint32_t phoneIp=0, otherIp=0;
+    assert(vrfusion::ParseImuSessionIp("192.0.2.1",phoneIp));
+    assert(vrfusion::ParseImuSessionIp("192.0.2.2",otherIp));
+    bool changed=false;
+    assert(g_imuSession.Bind("192.0.2.1","0123456789abcdef0123456789abcdef",fixtureTickMs,changed) && changed);
+    const auto command=[](const char* text,uint32_t source,bool local=false) {
+        return HandleDisplayCommand(vrfusion::ParseDisplayCommand(text),source,local);
+    };
+    assert(command("SET_IPD_SHIFT 42",phoneIp)=="OK:IPD_SHIFT=42");
+    assert(command("SET_CAM_MODE 2",phoneIp)=="OK:CAM_MODE=2");
+    assert(command("GET_DISPLAY_CONTROLS",phoneIp)=="DISPLAY_CONTROLS:SHIFT=42;CAM_MODE=2;CAM_READY=1");
+    assert(command("SET_IPD_SHIFT 7",otherIp)=="ERROR:imu-session-not-selected");
+    fixtureTickMs+=vrfusion::ImuSession::kTtlMs;
+    // The old request must not restore display state after this expiry.
+    assert(command("SET_IPD_SHIFT 69",phoneIp)=="ERROR:imu-session-not-selected");
+    assert(fixtureResetCount==1 && g_viewportIpdShift.load()==0 && fixtureCameraMode==0);
+    assert(command("SET_CAM_MODE 4",phoneIp)=="ERROR:imu-session-not-selected");
+    assert(fixtureCameraMode==0 && g_imuSession.cmdRejected==3);
+    assert(command("SET_CAM_MODE 4",0,true)=="OK:CAM_MODE=4");
+    assert(command("SET_IPD_SHIFT 11",0,true)=="OK:IPD_SHIFT=11");
+    assert(command("SET_IPD_SHIFT broken",0,true)=="ERROR:invalid-display-setting");
+    fixtureTickMs=1000;
+}
+
 static void testPhoneStandby() {
     using Reason = PhoneFrameGate::Reason;
     using Output = PhoneFrameCursor::Output;
@@ -559,8 +793,9 @@ static void testMeasuredKinectLeg() {
 int main() {
     testHmdWorldAlignment(); testFrozenDriverEntryPoint();
     testKinectSilenceExpiresWithoutEmptyFrames();
-    testPose(); testFlip(); testFacingNeedsFreshImu(); testYaw();
+    testPose(); testFlip(); testMirrorFacingAndHypot(); testFacingNeedsFreshImu(); testYaw();
     testPhoneSceneRate(); testPhoneCaptureAge(); testPresenceEntry(); testPhoneStandby(); testPhoneActivityAndHeadTranslation(); testMeasuredKinectLeg();
+    testPadInputSourceChanges(); testKinectTiltMailbox(); testDisplayLeaseDispatch();
 }
 '''
 
@@ -580,7 +815,7 @@ class DriverPoseTests(unittest.TestCase):
             if msvc:
                 flags = ["/nologo", "/std:c++17", "/EHsc", "/utf-8", f"/I{root / 'driver_vrfusion/src'}", str(source), f"/Fe:{binary}"]
             else:
-                flags = ["-std=c++17", "-Wall", "-Wextra", "-Werror", "-pedantic",
+                flags = ["-std=c++17", "-Wall", "-Wextra", "-Werror", "-pedantic", "-pthread",
                          "-I", str(root / "driver_vrfusion/src"), str(source), "-o", str(binary)]
             subprocess.run([compiler, *flags], cwd=path, check=True)
             subprocess.run([binary], cwd=path, check=True)

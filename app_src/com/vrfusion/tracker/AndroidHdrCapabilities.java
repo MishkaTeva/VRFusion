@@ -49,10 +49,10 @@ final class AndroidHdrCapabilities {
                     if (caps == null || caps.getVideoCapabilities() == null
                             || !caps.getVideoCapabilities().isSizeSupported(width, height)
                             || caps.profileLevels == null) continue;
+                    MediaFormat base = MediaFormat.createVideoFormat(type, width, height);
+                    if (!caps.isFormatSupported(base)) continue;
                     for (MediaCodecInfo.CodecProfileLevel profile : caps.profileLevels) {
                         if (profile == null || profile.profile != MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10Plus) continue;
-                        MediaFormat base = MediaFormat.createVideoFormat(type, width, height);
-                        if (!caps.isFormatSupported(base)) continue;
                         base.setInteger(MediaFormat.KEY_PROFILE, profile.profile);
                         if (caps.isFormatSupported(base)) return info.getName();
                     }
@@ -177,6 +177,16 @@ final class AndroidHdrCapabilities {
                         if (!Boolean.FALSE.equals(size)) result.observeStream(DolbyDecoderTelemetry.Support.UNKNOWN, 0);
                         continue;
                     }
+                    MediaFormat format = null;
+                    boolean baseFormat = false;
+                    if (Boolean.TRUE.equals(size)) {
+                        try {
+                            format = MediaFormat.createVideoFormat(type, width, height);
+                            baseFormat = caps.isFormatSupported(format);
+                        } catch (RuntimeException ignored) {
+                            baseFormat = false;
+                        }
+                    }
                     for (MediaCodecInfo.CodecProfileLevel profile : caps.profileLevels) {
                         if (profile == null || profile.profile <= 0 || profile.level <= 0) {
                             if (!Boolean.FALSE.equals(size)) result.observeStream(DolbyDecoderTelemetry.Support.UNKNOWN, 0);
@@ -184,12 +194,12 @@ final class AndroidHdrCapabilities {
                         }
                         boolean compatible = false;
                         if (Boolean.TRUE.equals(size)) {
-                            try {
-                                MediaFormat format = MediaFormat.createVideoFormat(type, width, height);
-                                boolean baseFormat = caps.isFormatSupported(format);
-                                format.setInteger(MediaFormat.KEY_PROFILE, profile.profile);
-                                compatible = baseFormat && caps.isFormatSupported(format);
-                            } catch (RuntimeException ignored) {}
+                            if (baseFormat && format != null) {
+                                try {
+                                    format.setInteger(MediaFormat.KEY_PROFILE, profile.profile);
+                                    compatible = caps.isFormatSupported(format);
+                                } catch (RuntimeException ignored) {}
+                            }
                             result.observeStream(compatible ? DolbyDecoderTelemetry.Support.YES
                                     : DolbyDecoderTelemetry.Support.UNKNOWN, maximum);
                         }
@@ -252,8 +262,8 @@ final class AndroidHdrCapabilities {
                 if (!capabilities.getVideoCapabilities().isSizeSupported(width, height)) continue;
                 // COLOR_FormatSurface is not consistently advertised by vendor OMX decoders.
                 // Require a valid size and successful format/profile queries, not a color ID.
-                boolean baseFormat = capabilities.isFormatSupported(
-                        MediaFormat.createVideoFormat(hevcType, width, height));
+                MediaFormat format = MediaFormat.createVideoFormat(hevcType, width, height);
+                boolean baseFormat = capabilities.isFormatSupported(format);
                 if (capabilities.profileLevels == null || capabilities.profileLevels.length == 0) {
                     survey.observe(UNKNOWN, UNKNOWN);
                     continue;
@@ -270,7 +280,6 @@ final class AndroidHdrCapabilities {
                         continue;
                     boolean plus = id == MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10Plus;
                     try {
-                        MediaFormat format = MediaFormat.createVideoFormat(hevcType, width, height);
                         format.setInteger(MediaFormat.KEY_PROFILE, id);
                         if (baseFormat && capabilities.isFormatSupported(format)) {
                             survey.observe(YES, plus ? YES : NO);

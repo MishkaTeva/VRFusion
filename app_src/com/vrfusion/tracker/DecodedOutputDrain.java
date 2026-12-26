@@ -9,6 +9,7 @@ final class DecodedOutputDrain {
     static final int FORMAT_CHANGED = -2;
     static final int BUFFERS_CHANGED = -3;
     private static final int MAX_POLLS = 8;
+    private static final int MAX_METADATA_EVENTS = 16;
 
     /** Codec-thread static output-format signature. Dynamic HDR metadata is deliberately excluded. */
     static final class FormatSignature {
@@ -67,9 +68,11 @@ final class DecodedOutputDrain {
         boolean rendered = false, collected = false;
         RuntimeException failure = null;
         try {
-            for (int i = 0; i < MAX_POLLS && !codec.stopped(); i++) {
+            int dataPolls = 0, metadataEvents = 0;
+            while (dataPolls < MAX_POLLS && !codec.stopped()) {
                 int id = codec.pollOutput();
                 if (id >= 0) {
+                    dataPolls++;
                     acquired[count++] = id;
                     long time = codec.presentationTimeUs();
                     if (codec.displayable()) {
@@ -81,7 +84,10 @@ final class DecodedOutputDrain {
                     }
                 } else if (id == FORMAT_CHANGED) {
                     if (!codec.stopped()) codec.formatChanged();
-                } else if (id != BUFFERS_CHANGED) {
+                    if (++metadataEvents >= MAX_METADATA_EVENTS) break;
+                } else if (id == BUFFERS_CHANGED) {
+                    if (++metadataEvents >= MAX_METADATA_EVENTS) break;
+                } else {
                     break;
                 }
             }

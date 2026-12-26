@@ -96,11 +96,19 @@ class LegacyControlCenterTests(unittest.TestCase):
             self.ui.action_stop_vr()
             self.ui.action_stop_vr()  # No duplicate request while the result is pending.
         stop.assert_called_once()
+        self.assertEqual(stop.call_args.kwargs["timeout"], control.STOP_WAIT_SECONDS)
         command = stop.call_args.args[0]
         self.assertEqual(Path(command[-1]).name, "Stop_VR_Session.bat")
         self.assertEqual(self.ui.log.call_args.args[0], "Останавливаю поток VRFusion…")
         self.ui.root.after.call_args.args[1]()
         self.assertEqual(self.ui.log.call_args.args[0], "Поток остановлен. SteamVR не закрывался.")
+
+    def test_stop_wait_covers_launcher_budget_and_wrapper_exit(self):
+        launcher = (ROOT / "Start_VR_Session.ps1").read_text(encoding="utf-8")
+        budget = sum(int(re.search(rf"(?m)^\s*\${name}\s*=\s*(\d+)\s*$", launcher)[1])
+                     for name in ("stopGateTimeoutMs", "stopAckTimeoutMs", "stopOwnerTimeoutMs"))
+        self.assertGreaterEqual(control.STOP_WAIT_SECONDS, budget / 1000 + 5)
+        self.assertEqual(control.STOP_WAIT_SECONDS, 60)
 
     def test_stop_outcomes_do_not_mistake_idle_or_error_for_cleanup(self):
         outcome = control._stop_outcome

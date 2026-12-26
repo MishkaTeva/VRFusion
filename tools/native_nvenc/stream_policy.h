@@ -10,21 +10,45 @@ struct EpochPolicy {
     void DiscardEncoded(){forceNext=true;}
     void Commit(uint64_t epoch){committedEpoch=epoch;forceNext=false;}
 };
+// Annex B NAL boundaries must be checked before interpreting headers or RBSP.
+inline size_t AnnexBStartCodeSize(const uint8_t* p,size_t n,size_t at) {
+    if(at>n||n-at<3||p[at]||p[at+1])return 0;
+    if(p[at+2]==1)return 3;
+    if(n-at>=4&&p[at+2]==0&&p[at+3]==1)return 4;
+    return 0;
+}
+inline size_t AnnexBNextStart(const uint8_t* p,size_t n,size_t from) {
+    for(size_t at=from;at<n;++at)if(AnnexBStartCodeSize(p,n,at))return at;
+    return n;
+}
+inline size_t AnnexBPayloadEnd(const uint8_t* p,size_t header,size_t end) {
+    // Annex B permits trailing zero bytes; these cannot make an empty RBSP valid.
+    while(end>header&&p[end-1]==0)--end;
+    return end;
+}
 // Annex B HEVC access unit. Force-IDR boundary must include VPS/SPS/PPS + IDR.
 inline bool ValidAu(const uint8_t* p,size_t n,bool requireIdr) {
     if(!p||n<5)return false;
     bool vps=false,sps=false,pps=false,idr=false,first=false,anyVcl=false;
+    unsigned terminal=0;
     size_t i=0;
-    auto start=[&](size_t k)->size_t {
-        if(k+3<=n&&p[k]==0&&p[k+1]==0&&p[k+2]==1)return 3;
-        if(k+4<=n&&p[k]==0&&p[k+1]==0&&p[k+2]==0&&p[k+3]==1)return 4;
-        return 0;
-    };
-    if(!start(0))return false;
-    while(i<n){const size_t sc=start(i);if(!sc){++i;continue;}const size_t h=i+sc;if(h+2>=n)return false;
+    if(!AnnexBStartCodeSize(p,n,0))return false;
+    while(i<n){
+        const size_t sc=AnnexBStartCodeSize(p,n,i);if(!sc)return false;
+        const size_t h=i+sc,next=AnnexBNextStart(p,n,h);
+        const size_t nalBytes=AnnexBPayloadEnd(p,h,next)-h;
+        if(nalBytes<2)return false;
         if((p[h]&0x80)||(((p[h]&1)<<5)|(p[h+1]>>3))||!(p[h+1]&7))return false;
         const unsigned type=(p[h]>>1)&63;
+        // HEVC EOS/EOB have empty RBSP (H.265 7.3.2.6/.7), after a picture only.
+        if(terminal==37||(terminal==36&&type!=37))return false;
+        if(type==36||type==37){
+            if(!anyVcl||nalBytes!=2||(p[h+1]&7)!=1)return false;
+            terminal=type;i=next;continue;
+        }
+        if(nalBytes<3)return false;
         if(type==32)vps=true;else if(type==33)sps=true;else if(type==34)pps=true;
+        if(type>=22&&type<=31)return false;
         if(type<=31){const bool isFirst=(p[h+2]&0x80)!=0;
             if(!anyVcl&&(!isFirst||(requireIdr&&!(vps&&sps&&pps))))return false;
             if(isFirst&&first)return false;
@@ -32,7 +56,7 @@ inline bool ValidAu(const uint8_t* p,size_t n,bool requireIdr) {
             anyVcl=true;
             if(type==19||type==20)idr=true;else if(requireIdr)return false;
         }
-        i=h+2;
+        i=next;
     }
     return first&&(!requireIdr||(vps&&sps&&pps&&idr));
 }
@@ -42,16 +66,24 @@ inline bool ValidAu(const uint8_t* p,size_t n,bool requireIdr) {
 inline bool ValidH264Au(const uint8_t* p,size_t n,bool requireIdr) {
     if(!p||n<5)return false;
     bool sps=false,pps=false,idr=false,first=false,anyVcl=false;
+    unsigned terminal=0;
     size_t i=0;
-    auto start=[&](size_t k)->size_t {
-        if(k+3<=n&&p[k]==0&&p[k+1]==0&&p[k+2]==1)return 3;
-        if(k+4<=n&&p[k]==0&&p[k+1]==0&&p[k+2]==0&&p[k+3]==1)return 4;
-        return 0;
-    };
-    if(!start(0))return false;
-    while(i<n){const size_t sc=start(i);if(!sc){++i;continue;}const size_t h=i+sc;if(h+1>=n)return false;
+    if(!AnnexBStartCodeSize(p,n,0))return false;
+    while(i<n){
+        const size_t sc=AnnexBStartCodeSize(p,n,i);if(!sc)return false;
+        const size_t h=i+sc,next=AnnexBNextStart(p,n,h);
+        const size_t nalBytes=AnnexBPayloadEnd(p,h,next)-h;
+        if(nalBytes<1)return false;
         if(p[h]&0x80)return false;
         const unsigned type=p[h]&31;
+        // H.264 end-of-sequence/end-of-stream also have empty RBSP, with
+        // nal_ref_idc=0. Filler may follow end-of-sequence, never end-of-stream.
+        if(terminal==11||(terminal==10&&type!=11&&type!=12))return false;
+        if(type==10||type==11){
+            if(!anyVcl||nalBytes!=1||(p[h]&0x60))return false;
+            terminal=type;i=next;continue;
+        }
+        if(nalBytes<2)return false;
         if(type==0||type>12||type==2||type==3||type==4)return false; // no reserved/partitioned/multilayer NALs
         if(type==7)sps=true;else if(type==8)pps=true;
         if(type==1||type==5){const bool isFirst=(p[h+1]&0x80)!=0;
@@ -61,7 +93,7 @@ inline bool ValidH264Au(const uint8_t* p,size_t n,bool requireIdr) {
             anyVcl=true;
             if(type==5)idr=true;else if(requireIdr)return false;
         }
-        i=h+1;
+        i=next;
     }
     return first&&(!requireIdr||(sps&&pps&&idr));
 }

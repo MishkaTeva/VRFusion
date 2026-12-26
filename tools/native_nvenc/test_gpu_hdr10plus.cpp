@@ -14,7 +14,7 @@ int main(){try{
  for(unsigned i=0;i<144;i++){
   c->ClearRenderTargetView(rtv.Get(),black);D3D11_RECT left{0,0,1080,1080},right{1080,0,2160,1080};c1->ClearView(rtv.Get(),green,&left,1);if(i&1)c1->ClearView(rtv.Get(),blue,&right,1);
   auto start=std::chrono::steady_clock::now();auto s=analysis.Analyze(c.Get(),srv.Get(),i);elapsed+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
-  assert(s.count==16200);assert(s.maxScl[0]==668&&s.maxScl[1]==1867&&s.maxScl[2]==((i&1)?1818:179));
+  assert(s.count==16200);assert(s.maxScl[0]==668u&&s.maxScl[1]==1867u&&s.maxScl[2]==((i&1)?1818u:179u));
   assert(s.histogram[1867]==8100);assert((i&1)?s.histogram[1818]==8100:s.histogram[0]==8100);
  }
  std::cout<<"GPU actual statistics pass 144 phases, analysis avg ms="<<elapsed/144<<"\n";

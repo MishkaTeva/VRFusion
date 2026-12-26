@@ -22,6 +22,22 @@ int main(int argc,char**argv){
  auto layer=v;layer[5]|=8;assert(!valid(layer,true));
  assert(!ValidAu(nullptr,0,false));
  std::vector<uint8_t> incomplete={0,0,1,0x26,1};assert(!valid(incomplete,true));
+ // A subsequent start code is not RBSP data for the previous NAL.
+ std::vector<uint8_t> emptyVps;nal(emptyVps,32);emptyVps.resize(emptyVps.size()-2);
+ nal(emptyVps,33);nal(emptyVps,34);nal(emptyVps,19,true);assert(!valid(emptyVps,true));
+ auto emptySlice=v;nal(emptySlice,19,false);emptySlice.resize(emptySlice.size()-2);
+ nal(emptySlice,35);assert(!valid(emptySlice,true));
+ auto paddedEmpty=emptyVps;paddedEmpty.insert(paddedEmpty.begin()+6,3,0);
+ assert(!valid(paddedEmpty,true));
+ auto eos=v;nal(eos,36);eos.resize(eos.size()-2);assert(valid(eos,true));
+ auto eob=v;nal(eob,37);eob.resize(eob.size()-2);assert(valid(eob,true));
+ auto both=eos;nal(both,37);both.resize(both.size()-2);assert(valid(both,true));
+ auto wrongTemporal=eos;wrongTemporal.back()=2;assert(!valid(wrongTemporal,true));
+ auto postEos=eos;nal(postEos,19,false);assert(!valid(postEos,true));
+ auto postEob=both;nal(postEob,35);assert(!valid(postEob,true));
+ auto nonemptyEos=v;nal(nonemptyEos,36);assert(!valid(nonemptyEos,true));
+ std::vector<uint8_t> onlyEos;nal(onlyEos,36);onlyEos.resize(onlyEos.size()-2);assert(!valid(onlyEos,false));
+ for(unsigned t=22;t<=31;++t){std::vector<uint8_t> rsv;nal(rsv,t,true);assert(!valid(rsv,false));assert(!valid(rsv,true));}
  std::vector<uint8_t> avc;avcNal(avc,9);avcNal(avc,7);avcNal(avc,8);avcNal(avc,5,true);assert(avcValid(avc,true));assert(avcValid(avc,false));
  auto avcExtra=avc;avcNal(avcExtra,5,false);assert(avcValid(avcExtra,true));avcNal(avcExtra,5,true);assert(!avcValid(avcExtra,true));
  std::vector<uint8_t> avcP;avcNal(avcP,1,true);assert(avcValid(avcP,false));assert(!avcValid(avcP,true));
@@ -30,6 +46,19 @@ int main(int argc,char**argv){
  std::vector<uint8_t> avcBroken;avcNal(avcBroken,1,false);assert(!avcValid(avcBroken,false));
  auto avcForbidden=avc;avcForbidden[4]|=0x80;assert(!avcValid(avcForbidden,true));
  std::vector<uint8_t> avcPartition;avcNal(avcPartition,2,true);assert(!avcValid(avcPartition,false));
+ std::vector<uint8_t> emptySps;avcNal(emptySps,7);emptySps.resize(emptySps.size()-2);
+ avcNal(emptySps,8);avcNal(emptySps,5,true);assert(!avcValid(emptySps,true));
+ auto emptyAvcSlice=avc;avcNal(emptyAvcSlice,5,false);emptyAvcSlice.resize(emptyAvcSlice.size()-2);
+ avcNal(emptyAvcSlice,9);assert(!avcValid(emptyAvcSlice,true));
+ auto avcEos=avc;avcEos.insert(avcEos.end(),{0,0,0,1,10});assert(avcValid(avcEos,true));
+ auto avcEob=avc;avcEob.insert(avcEob.end(),{0,0,0,1,11});assert(avcValid(avcEob,true));
+ auto avcEnds=avcEos;avcEnds.insert(avcEnds.end(),{0,0,0,1,11});assert(avcValid(avcEnds,true));
+ auto avcFiller=avcEos;avcFiller.insert(avcFiller.end(),{0,0,0,1,12,0x80});assert(avcValid(avcFiller,true));
+ auto badEosRef=avcEos;badEosRef.back()|=0x20;assert(!avcValid(badEosRef,true));
+ auto avcAfterEos=avcEos;avcNal(avcAfterEos,5,false);assert(!avcValid(avcAfterEos,true));
+ auto avcAfterEob=avcEnds;avcNal(avcAfterEob,9);assert(!avcValid(avcAfterEob,true));
+ auto avcNonemptyEnd=avcEos;avcNonemptyEnd.push_back(0x80);assert(!avcValid(avcNonemptyEnd,true));
+ std::vector<uint8_t> avcOnlyEnd{0,0,0,1,10};assert(!avcValid(avcOnlyEnd,false));
  if(argc==3||argc==4){const bool h264=argc==4&&std::string(argv[3])=="h264";std::ifstream f(argv[1],std::ios::binary);assert(f);std::vector<uint8_t> file((std::istreambuf_iterator<char>(f)),{});assert(!file.empty());
   std::vector<size_t> aud;std::vector<unsigned> types;std::vector<size_t> offsets;
   for(size_t i=0;i+5<file.size();++i){size_t sc=0;if(!file[i]&&!file[i+1]){if(file[i+2]==1)sc=3;else if(!file[i+2]&&file[i+3]==1)sc=4;}if(!sc)continue;const unsigned t=h264?(file[i+sc]&31):((file[i+sc]>>1)&63);offsets.push_back(i);types.push_back(t);if(t==(h264?9u:35u))aud.push_back(i);i+=sc-1;}

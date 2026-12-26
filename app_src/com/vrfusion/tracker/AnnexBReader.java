@@ -16,13 +16,15 @@ final class AnnexBReader {
     }
 
     static CodecMarker codecMarker(byte[] data, int header, int end) {
+        if (header < 0 || header >= end || end > data.length) return CodecMarker.NONE;
         int first = data[header] & 0xFF;
-        // HEVC VPS: nal_unit_type=32 and temporal_id_plus1=1.
-        if (first == 0x40 && header + 1 < end && (data[header + 1] & 0x07) == 1) {
+        // HEVC VPS: nal_unit_type=32, nuh_layer_id=0 and temporal_id_plus1=1.
+        if (first == 0x40 && header + 1 < end
+                && (data[header + 1] & 0xF8) == 0 && (data[header + 1] & 0x07) == 1) {
             return CodecMarker.HEVC;
         }
-        // AVC SPS: nal_unit_type=7 and nonzero nal_ref_idc.
-        if (first == 0x27 || first == 0x47 || first == 0x67) return CodecMarker.AVC;
+        // AVC SPS: nal_unit_type=7, nonzero nal_ref_idc and profile_idc byte present.
+        if ((first == 0x27 || first == 0x47 || first == 0x67) && header + 1 < end) return CodecMarker.AVC;
         return CodecMarker.NONE;
     }
 
@@ -47,27 +49,81 @@ final class AnnexBReader {
     }
 
     void append(byte[] chunk, int length) {
-        for (int i = 0; i < length; i++) {
-            byte value = chunk[i];
-            if (value == 1 && zeroRun >= 2) {
-                int nextPrefixSize = zeroRun + 1;
-                emit(size - zeroRun);
-                prefixSize = nextPrefixSize;
-                size = nextPrefixSize;
-                for (int j = 0; j < nextPrefixSize - 1; j++) pending[j] = 0;
-                pending[nextPrefixSize - 1] = 1;
-            } else if (prefixSize != 0) {
-                if (size < pending.length) {
-                    pending[size++] = value;
+        int i = 0;
+        while (i < length) {
+            if (prefixSize == 0) {
+                while (i < length) {
+                    byte value = chunk[i++];
+                    if (value == 0) {
+                        if (zeroRun < 3) zeroRun++;
+                    } else if (value == 1 && zeroRun >= 2) {
+                        startNal(zeroRun + 1);
+                        zeroRun = 0;
+                        break;
+                    } else {
+                        zeroRun = 0;
+                        while (i < length && chunk[i] != 0) i++;
+                    }
+                }
+                continue;
+            }
+            int runStart = i;
+            int maxEnd = Math.min(length, runStart + (pending.length - size));
+            int z = zeroRun;
+            int found = -1;
+            while (i < maxEnd) {
+                byte value = chunk[i];
+                if (value == 0) {
+                    if (z < 3) z++;
+                    i++;
+                } else if (value == 1 && z >= 2) {
+                    found = i;
+                    break;
                 } else {
-                    // Ignore a too-large unit until a new start code. Retain the zero run.
-                    dropped.run();
-                    prefixSize = 0;
-                    size = 0;
+                    z = 0;
+                    i++;
+                    while (i < maxEnd && chunk[i] != 0) i++;
                 }
             }
-            zeroRun = value == 0 ? Math.min(zeroRun + 1, 3) : 0;
+            int copyLen = i - runStart;
+            if (copyLen > 0) {
+                System.arraycopy(chunk, runStart, pending, size, copyLen);
+                size += copyLen;
+            }
+            if (found >= 0) {
+                int nextPrefixSize = z + 1;
+                emit(size - z);
+                startNal(nextPrefixSize);
+                zeroRun = 0;
+                i = found + 1;
+            } else {
+                zeroRun = z;
+                if (i < length) {
+                    byte value = chunk[i++];
+                    if (value == 1 && zeroRun >= 2) {
+                        int nextPrefixSize = zeroRun + 1;
+                        emit(size - zeroRun);
+                        startNal(nextPrefixSize);
+                        zeroRun = 0;
+                    } else {
+                        // Ignore a too-large unit until a new start code. Retain the zero run.
+                        dropped.run();
+                        prefixSize = 0;
+                        size = 0;
+                        zeroRun = value == 0 ? Math.min(zeroRun + 1, 3) : 0;
+                    }
+                }
+            }
         }
+    }
+
+    private void startNal(int nextPrefixSize) {
+        prefixSize = nextPrefixSize;
+        size = nextPrefixSize;
+        pending[0] = 0;
+        pending[1] = 0;
+        if (nextPrefixSize == 4) pending[2] = 0;
+        pending[nextPrefixSize - 1] = 1;
     }
 
     void finish() {

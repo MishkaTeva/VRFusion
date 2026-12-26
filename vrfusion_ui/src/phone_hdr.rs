@@ -3,21 +3,21 @@ use std::{
     collections::BTreeSet,
     io::{Read, Write},
     net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, UdpSocket},
-    os::windows::process::CommandExt,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
     sync::mpsc::{self, Receiver, TryRecvError},
     thread,
     time::{Duration, Instant, SystemTime},
 };
 
-const PHONE_PORT: u16 = 9552;
+use crate::PHONE_PORT;
 const QUERY_TIMEOUT: Duration = Duration::from_millis(350);
 const POLL_INTERVAL: Duration = Duration::from_millis(1200);
+const IDLE_USB_POLL_INTERVAL: Duration = Duration::from_secs(12);
+const IDLE_USB_MAX_BACKOFF: Duration = Duration::from_secs(48);
 const SAMPLE_TTL: Duration = Duration::from_secs(3);
 const IDLE_CAPS_TTL: Duration = Duration::from_secs(45);
 const ADB_TIMEOUT: Duration = Duration::from_millis(1800);
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const DOVI_INSPECT_INTERVAL: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct DecoderCapability {
@@ -52,52 +52,112 @@ pub(crate) struct Capabilities {
 impl Capabilities {
     pub(crate) fn parse(text: &str) -> Option<Self> {
         let body = text.trim().strip_prefix("STAT:")?;
-        // Duplicate keys are ambiguous rather than accidentally upgrading capabilities.
-        let mut hdr_values = body.split(';').filter_map(|pair| pair.strip_prefix("HDR_TYPES="));
-        let hdr_types = hdr_values.next().and_then(|value| {
-            if hdr_values.next().is_some() { return None; }
-            if value.is_empty() { return Some(BTreeSet::new()); }
-            value.split(',').map(|s| s.parse::<u32>().ok().filter(|n| *n > 0)).collect()
-        });
-        let single_value = |key: &str| {
-            let mut values = body.split(';').filter_map(|pair| {
-                let (name, value) = pair.split_once('=')?;
-                (name == key).then_some(value)
-            });
-            let value = values.next()?;
-            if values.next().is_some() { return None; }
-            Some(value)
-        };
-        let parse_flag = |key: &str| match single_value(key)? { "0" => Some(false), "1" => Some(true), _ => None };
-        let parse_rate = |key: &str| {
-            let hz: f64 = single_value(key)?.parse().ok()?;
+        // Single pass over KEY=VALUE pairs; duplicate keys become ambiguous (None).
+        #[inline]
+        fn set_once<'a>(slot: &mut Option<Option<&'a str>>, value: &'a str) {
+            *slot = Some(if slot.is_some() { None } else { Some(value) });
+        }
+        let mut hdr_raw = None;
+        let mut main10_raw = None;
+        let mut hdr10plus_decode_raw = None;
+        let mut hdr10plus_au_raw = None;
+        let mut audio_duplex_raw = None;
+        let mut dv_hw_raw = None;
+        let mut dv_stream_raw = None;
+        let mut dovi_decode_raw = None;
+        let mut dovi_max_fps_raw = None;
+        let mut dovi_au_raw = None;
+        let mut dovi_req_raw = None;
+        let mut dovi_active_raw = None;
+        let mut disp_hz_raw = None;
+        let mut disp_max_hz_raw = None;
+        let mut disp_w_raw = None;
+        let mut disp_h_raw = None;
+        let mut power_save_raw = None;
+        let mut h264_raw = None;
+        let mut h264_fps_raw = None;
+        let mut hevc_raw = None;
+        let mut hevc_fps_raw = None;
+        let mut h264_4k_raw = None;
+        let mut h264_4k_fps_raw = None;
+        let mut hevc_4k_raw = None;
+        let mut hevc_4k_fps_raw = None;
+        for pair in body.split(';') {
+            let Some((name, value)) = pair.split_once('=') else { continue };
+            match name {
+                "HDR_TYPES" => set_once(&mut hdr_raw, value),
+                "HEVC_MAIN10" => set_once(&mut main10_raw, value),
+                "HDR10PLUS_DECODE" => set_once(&mut hdr10plus_decode_raw, value),
+                "HDR10PLUS_AU" => set_once(&mut hdr10plus_au_raw, value),
+                "AUDIO_DUPLEX" => set_once(&mut audio_duplex_raw, value),
+                "DV_HW_DECODE" => set_once(&mut dv_hw_raw, value),
+                "DV_2160X1080_DECODE" => set_once(&mut dv_stream_raw, value),
+                "DOVI_P81_DECODE" => set_once(&mut dovi_decode_raw, value),
+                "DOVI_P81_MAX_FPS" => set_once(&mut dovi_max_fps_raw, value),
+                "DOVI_P81_AU" => set_once(&mut dovi_au_raw, value),
+                "DOVI_P81_REQUESTED" => set_once(&mut dovi_req_raw, value),
+                "DOVI_P81_ACTIVE" => set_once(&mut dovi_active_raw, value),
+                "DISPLAY_HZ" => set_once(&mut disp_hz_raw, value),
+                "DISPLAY_MAX_HZ" => set_once(&mut disp_max_hz_raw, value),
+                "DISPLAY_WIDTH" => set_once(&mut disp_w_raw, value),
+                "DISPLAY_HEIGHT" => set_once(&mut disp_h_raw, value),
+                "POWER_SAVE" => set_once(&mut power_save_raw, value),
+                "H264_DECODE" => set_once(&mut h264_raw, value),
+                "H264_2160X1080_MAX_FPS" => set_once(&mut h264_fps_raw, value),
+                "HEVC_DECODE" => set_once(&mut hevc_raw, value),
+                "HEVC_2160X1080_MAX_FPS" => set_once(&mut hevc_fps_raw, value),
+                "H264_4K_DECODE" => set_once(&mut h264_4k_raw, value),
+                "H264_4K_MAX_FPS" => set_once(&mut h264_4k_fps_raw, value),
+                "HEVC_4K_DECODE" => set_once(&mut hevc_4k_raw, value),
+                "HEVC_4K_MAX_FPS" => set_once(&mut hevc_4k_fps_raw, value),
+                _ => {}
+            }
+        }
+        let parse_flag = |slot: Option<Option<&str>>| match slot.flatten()? { "0" => Some(false), "1" => Some(true), _ => None };
+        let parse_rate = |slot: Option<Option<&str>>| {
+            let hz: f64 = slot.flatten()?.parse().ok()?;
             // No display-mode list. Reject absent, nonfinite or zero values and
             // impossible overflow; preserve fractional rates to millihertz.
             let milli = (hz * 1000.0).round();
             (milli.is_finite() && milli >= 1.0 && milli < u64::MAX as f64).then_some(milli as u64)
         };
-        let parse_dimension = |key: &str| {
-            let raw = single_value(key)?;
+        let parse_dimension = |slot: Option<Option<&str>>| {
+            let raw = slot.flatten()?;
             // Same physical-dimension sanity bounds and decimal syntax as launcher.
             if raw.is_empty() || raw.len() > 5 || raw.starts_with('0') || !raw.bytes().all(|b| b.is_ascii_digit()) { return None; }
             raw.parse::<u32>().ok().filter(|v| (4..=16384).contains(v))
         };
-        let decoder = |flag: &str, rate: &str| {
+        let decoder = |flag: Option<Option<&str>>, rate: Option<Option<&str>>| {
             let supported = parse_flag(flag);
             let advertised_max_millifps = if supported == Some(true) { parse_rate(rate) } else { None };
             DecoderCapability { supported, advertised_max_millifps }
         };
-        Some(Self { hdr_types, main10: parse_flag("HEVC_MAIN10"), hdr10plus_decode: parse_flag("HDR10PLUS_DECODE"),
-            hdr10plus_au: parse_flag("HDR10PLUS_AU"), audio_duplex: parse_flag("AUDIO_DUPLEX"), dv_hw_decode: parse_flag("DV_HW_DECODE"), dv_stream_decode: parse_flag("DV_2160X1080_DECODE"),
-            dovi_p81_decode: parse_flag("DOVI_P81_DECODE"), dovi_p81_max_millifps: parse_rate("DOVI_P81_MAX_FPS"),
-            dovi_p81_au: parse_flag("DOVI_P81_AU"), dovi_p81_requested: parse_flag("DOVI_P81_REQUESTED"), dovi_p81_active: parse_flag("DOVI_P81_ACTIVE"),
-            display_millihz: parse_rate("DISPLAY_HZ"), display_max_millihz: parse_rate("DISPLAY_MAX_HZ"),
-            display_dimensions: parse_dimension("DISPLAY_WIDTH").zip(parse_dimension("DISPLAY_HEIGHT")),
-            power_save: parse_flag("POWER_SAVE"),
-            h264: decoder("H264_DECODE", "H264_2160X1080_MAX_FPS"),
-            hevc: decoder("HEVC_DECODE", "HEVC_2160X1080_MAX_FPS"),
-            h264_4k: decoder("H264_4K_DECODE", "H264_4K_MAX_FPS"),
-            hevc_4k: decoder("HEVC_4K_DECODE", "HEVC_4K_MAX_FPS") })
+        let hdr_types = hdr_raw.flatten().and_then(|value| {
+            if value.is_empty() { return Some(BTreeSet::new()); }
+            value.split(',').map(|s| s.parse::<u32>().ok().filter(|n| *n > 0)).collect()
+        });
+        Some(Self {
+            hdr_types,
+            main10: parse_flag(main10_raw),
+            hdr10plus_decode: parse_flag(hdr10plus_decode_raw),
+            hdr10plus_au: parse_flag(hdr10plus_au_raw),
+            audio_duplex: parse_flag(audio_duplex_raw),
+            dv_hw_decode: parse_flag(dv_hw_raw),
+            dv_stream_decode: parse_flag(dv_stream_raw),
+            dovi_p81_decode: parse_flag(dovi_decode_raw),
+            dovi_p81_max_millifps: parse_rate(dovi_max_fps_raw),
+            dovi_p81_au: parse_flag(dovi_au_raw),
+            dovi_p81_requested: parse_flag(dovi_req_raw),
+            dovi_p81_active: parse_flag(dovi_active_raw),
+            display_millihz: parse_rate(disp_hz_raw),
+            display_max_millihz: parse_rate(disp_max_hz_raw),
+            display_dimensions: parse_dimension(disp_w_raw).zip(parse_dimension(disp_h_raw)),
+            power_save: parse_flag(power_save_raw),
+            h264: decoder(h264_raw, h264_fps_raw),
+            hevc: decoder(hevc_raw, hevc_fps_raw),
+            h264_4k: decoder(h264_4k_raw, h264_4k_fps_raw),
+            hevc_4k: decoder(hevc_4k_raw, hevc_4k_fps_raw),
+        })
     }
 
     /// One square eye within the physical side-by-side display and fixed
@@ -247,18 +307,12 @@ fn parse_dovi_helper_cap(response: &str) -> bool {
 fn query_dovi_helper_cap(files: &DoviHelperFiles) -> Option<bool> {
     // Exact read-only, tested helper capability command; never start an encoder,
     // SteamVR, ADB, or the user's live session here. Timeout and no window.
-    let mut child = Command::new(&files.exe).arg("--native-dovi-capabilities")
-        .creation_flags(CREATE_NO_WINDOW).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null())
-        .spawn().ok()?;
-    let deadline = Instant::now() + DOVI_CAP_TIMEOUT;
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
-            _ => { let _ = child.kill(); let _ = child.wait(); return None; }
-        }
-    }
-    let out = child.wait_with_output().ok()?;
+    let out = crate::run_process_with_timeout(
+        &files.exe,
+        &["--native-dovi-capabilities"],
+        DOVI_CAP_TIMEOUT,
+        false,
+    ).ok()?;
     if !out.status.success() { return Some(false); }
     if out.stdout.len() > 256 { return Some(false); }
     Some(std::str::from_utf8(&out.stdout).is_ok_and(parse_dovi_helper_cap))
@@ -272,6 +326,8 @@ pub(crate) struct DoviHelperProbe {
     generation: u64,
     sample: Option<(Instant, Option<bool>)>,
     last_query: Option<Instant>,
+    last_inspect: Option<Instant>,
+    last_root: Option<PathBuf>,
     pending: Option<Receiver<DoviCapReply>>,
 }
 
@@ -296,9 +352,18 @@ impl DoviHelperProbe {
         if now.saturating_duration_since(at) <= DOVI_CAP_TTL { result } else { None }
     }
 
+    fn needs_inspect(&self, root: &Path, now: Instant) -> bool {
+        self.last_root.as_deref() != Some(root)
+            || self.last_inspect.is_none_or(|t| now.saturating_duration_since(t) >= DOVI_INSPECT_INTERVAL)
+    }
+
     pub(crate) fn tick(&mut self, root: &Path, phone_ready: bool, preview: bool, now: Instant) -> Option<bool> {
         if preview { return None; }
-        self.select(DoviHelperFiles::inspect(root));
+        if self.needs_inspect(root, now) {
+            self.last_root = Some(root.to_path_buf());
+            self.last_inspect = Some(now);
+            self.select(DoviHelperFiles::inspect(root));
+        }
         if let Some(rx) = &self.pending {
             match rx.try_recv() {
                 Ok(reply) => { self.pending = None; self.accept(reply); },
@@ -388,7 +453,17 @@ pub(crate) struct Probe {
     cache: Cache,
     pending: Option<Receiver<ProbeReply>>,
     last_query: Option<Instant>,
+    idle_failures: u32,
     generation: u64,
+}
+
+fn poll_interval_for(key: &PhoneKey, idle: bool, idle_failures: u32) -> Duration {
+    if idle && matches!(key, PhoneKey::Usb { .. }) {
+        let secs = IDLE_USB_POLL_INTERVAL.as_secs().saturating_mul(1u64 << idle_failures.min(2));
+        Duration::from_secs(secs.min(IDLE_USB_MAX_BACKOFF.as_secs()))
+    } else {
+        POLL_INTERVAL
+    }
 }
 
 impl Probe {
@@ -405,6 +480,18 @@ impl Probe {
         self.cache.sample = None;
         self.generation = self.generation.wrapping_add(1);
         self.last_query = None;
+        self.idle_failures = 0;
+    }
+
+    fn poll_due(&self, key: &PhoneKey, idle: bool, now: Instant) -> bool {
+        if idle && self.cache.current(now).is_some() {
+            return false;
+        }
+        if self.pending.is_some() {
+            return false;
+        }
+        let interval = poll_interval_for(key, idle, self.idle_failures);
+        self.last_query.is_none_or(|last| now.saturating_duration_since(last) >= interval)
     }
 
     pub(crate) fn tick_controlled(&mut self, key: Option<PhoneKey>, now: Instant, adb: PathBuf, allow_poll: bool, idle: bool) -> Option<Capabilities> {
@@ -413,37 +500,60 @@ impl Probe {
             self.cache.idle = idle;
             self.cache.sample = None;
             self.last_query = None;
+            self.idle_failures = 0;
             self.generation = self.generation.wrapping_add(1);
         }
         if let Some(rx) = &self.pending {
             match rx.try_recv() {
                 Ok((generation, key, at, caps)) => {
                     self.pending = None;
-                    if generation == self.generation { self.cache.update(key, at, caps); }
+                    if generation == self.generation {
+                        if caps.is_some() {
+                            self.idle_failures = 0;
+                        } else if idle && matches!(key, PhoneKey::Usb { .. }) {
+                            self.idle_failures = self.idle_failures.saturating_add(1);
+                        }
+                        self.cache.update(key, at, caps);
+                    }
                 }
                 Err(TryRecvError::Disconnected) => {
                     self.pending = None;
                     self.cache.sample = None;
+                    if idle && matches!(key.as_ref(), Some(PhoneKey::Usb { .. })) {
+                        self.idle_failures = self.idle_failures.saturating_add(1);
+                    }
                 }
                 Err(TryRecvError::Empty) => {}
             }
         }
         // At most one background query. Switch selection invalidates old results immediately;
         // the bounded old worker can finish without ever updating the new phone's capabilities.
-        if allow_poll && (!idle || self.cache.current(now).is_none()) && self.pending.is_none()
-            && self.last_query.is_none_or(|last| now.saturating_duration_since(last) >= POLL_INTERVAL)
-        {
+        if allow_poll {
             if let Some(key) = key {
-                let (tx, rx) = mpsc::sync_channel(1);
-                self.last_query = Some(now);
-                let generation = self.generation;
-                if thread::Builder::new().name("vrfusion-phone-hdr".into()).spawn(move || {
-                    let caps = if idle {
-                        key.idle_caps_ip().and_then(crate::lan_discovery::query_selected_caps).and_then(|status| Capabilities::parse(&status))
-                            .or_else(|| if let PhoneKey::UsbLan {serial,..}=&key {query_usb(&adb,serial)} else {None})
-                    } else { query_phone(&adb, &key) };
-                    let _ = tx.send((generation, key, Instant::now(), caps));
-                }).is_ok() { self.pending = Some(rx); }
+                if self.poll_due(&key, idle, now) {
+                    let (tx, rx) = mpsc::sync_channel(1);
+                    self.last_query = Some(now);
+                    let generation = self.generation;
+                    if thread::Builder::new().name("vrfusion-phone-hdr".into()).spawn(move || {
+                        let caps = if idle {
+                            match &key {
+                                PhoneKey::Usb { serial } => query_usb(&adb, serial),
+                                PhoneKey::UsbLan { serial, .. } => key
+                                    .idle_caps_ip()
+                                    .and_then(crate::lan_discovery::query_selected_caps)
+                                    .and_then(|status| Capabilities::parse(&status))
+                                    .or_else(|| query_usb(&adb, serial)),
+                                PhoneKey::Wifi { .. } => key
+                                    .idle_caps_ip()
+                                    .and_then(crate::lan_discovery::query_selected_caps)
+                                    .and_then(|status| Capabilities::parse(&status)),
+                            }
+                        } else {
+                            query_phone(&adb, &key)
+                        };
+                        let _ = tx.send((generation, key, Instant::now(), caps));
+                    }).is_ok() { self.pending = Some(rx); }
+                }
             }
         }
         self.cache.current(now).cloned()
@@ -496,19 +606,7 @@ fn query_phone(adb: &Path, key: &PhoneKey) -> Option<Capabilities> {
 }
 
 fn run_adb(adb: &Path, args: &[&str]) -> Option<String> {
-    let mut child = Command::new(adb)
-        .args(args).creation_flags(CREATE_NO_WINDOW)
-        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null())
-        .spawn().ok()?;
-    let deadline = Instant::now() + ADB_TIMEOUT;
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
-            _ => { let _ = child.kill(); let _ = child.wait(); return None; }
-        }
-    }
-    let out = child.wait_with_output().ok()?;
+    let out = crate::run_process_with_timeout(adb, args, ADB_TIMEOUT, false).ok()?;
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
 }
 
@@ -897,6 +995,44 @@ mod tests {
             Capabilities::parse("STAT:HDR_TYPES=2;HEVC_MAIN10=1")
         }).unwrap();
         assert!(caps.supports_mode("hevc_hdr10"));
+    }
+
+    #[test]
+    fn idle_usb_backs_off_while_active_stays_responsive() {
+        let usb = PhoneKey::Usb { serial: "USB_TEST".into() };
+        assert_eq!(poll_interval_for(&usb, true, 0), Duration::from_secs(12));
+        assert_eq!(poll_interval_for(&usb, true, 1), Duration::from_secs(24));
+        assert_eq!(poll_interval_for(&usb, true, 2), Duration::from_secs(48));
+        assert_eq!(poll_interval_for(&usb, true, 9), Duration::from_secs(48));
+        assert_eq!(poll_interval_for(&usb, false, 9), POLL_INTERVAL);
+        let now = Instant::now();
+        let mut probe = Probe::default();
+        probe.cache.select(Some(usb.clone()));
+        probe.cache.idle = true;
+        assert!(probe.poll_due(&usb, true, now));
+        probe.last_query = Some(now);
+        assert!(!probe.poll_due(&usb, true, now + Duration::from_secs(5)));
+        assert!(probe.poll_due(&usb, true, now + Duration::from_secs(12)));
+        probe.idle_failures = 1;
+        assert!(!probe.poll_due(&usb, true, now + Duration::from_secs(12)));
+        assert!(probe.poll_due(&usb, true, now + Duration::from_secs(24)));
+        let caps = Capabilities::parse("STAT:HDR_TYPES=2;HEVC_MAIN10=1").unwrap();
+        probe.cache.update(usb.clone(), now, Some(caps));
+        assert!(!probe.poll_due(&usb, true, now + Duration::from_secs(30)));
+        probe.reset_idle_refresh();
+        assert!(probe.poll_due(&usb, true, now));
+        assert!(probe.poll_due(&usb, false, now));
+    }
+
+    #[test]
+    fn dovi_helper_inspect_is_throttled() {
+        let mut probe = DoviHelperProbe::default();
+        let root = Path::new(r"C:\nonexistent-vrfusion-test-root");
+        let now = Instant::now();
+        assert!(probe.needs_inspect(root, now));
+        assert_eq!(probe.tick(root, false, false, now), Some(false));
+        assert!(!probe.needs_inspect(root, now + Duration::from_millis(500)));
+        assert!(probe.needs_inspect(root, now + DOVI_INSPECT_INTERVAL));
     }
 
     #[test]

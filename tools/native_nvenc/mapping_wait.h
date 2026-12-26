@@ -53,7 +53,10 @@ void WaitReadyMapping(MappingView& view,const wchar_t* name,std::chrono::millise
         view.Close(); // let producer recreate after a stopped/raw-reader grace interval
         const auto now=Clock::now();if(now>=deadline)throw std::runtime_error("GPU mapping not READY after startup wait: "+reason);
         if(!announced){note(reason);announced=true;}
-        std::this_thread::sleep_for(std::min(std::chrono::milliseconds(50),std::chrono::duration_cast<std::chrono::milliseconds>(deadline-now)));
+        const auto remainingMs = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now);
+        std::this_thread::sleep_for(remainingMs < std::chrono::milliseconds(1)
+            ? std::chrono::milliseconds(1)
+            : std::min(std::chrono::milliseconds(50), remainingMs));
     }
 }
 }

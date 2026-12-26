@@ -6,9 +6,14 @@ import java.util.LinkedHashMap;
 import java.util.HashSet;
 import java.util.Set;
 import java.util.Arrays;
+import java.util.regex.Pattern;
 
 /** Bounded, unauthenticated LAN discovery. This protocol never carries commands. */
 final class DiscoveryProtocol {
+    private static final Pattern HDR_TYPES_PATTERN = Pattern.compile("[1-9][0-9]*(,[1-9][0-9]*)*");
+    private static final Pattern PROFILES_PATTERN = Pattern.compile("[1-9][0-9]*:[1-9][0-9]*(,[1-9][0-9]*:[1-9][0-9]*)*");
+    private static final Pattern DECIMAL_PATTERN = Pattern.compile("[0-9]+(\\.[0-9]+)?");
+    private static final Pattern DIMENSION_PATTERN = Pattern.compile("[1-9][0-9]{0,4}");
     static final int PORT = 9553;
     static final String REQUEST_PREFIX = "VRFUSION_DISCOVER_V1 ";
     static final String RESPONSE_PREFIX = "VRFUSION_PHONE_V1 ";
@@ -195,13 +200,13 @@ final class DiscoveryProtocol {
 
     private static boolean validField(String key, String value) {
         if ("HDR_TYPES".equals(key))
-            return value.isEmpty() || value.matches("[1-9][0-9]*(,[1-9][0-9]*)*");
+            return value.isEmpty() || HDR_TYPES_PATTERN.matcher(value).matches();
         if (key.endsWith("_PROFILES"))
-            return value.matches("[1-9][0-9]*:[1-9][0-9]*(,[1-9][0-9]*:[1-9][0-9]*)*");
+            return PROFILES_PATTERN.matcher(value).matches();
         if (key.endsWith("_FPS") || key.endsWith("_HZ"))
-            return value.matches("[0-9]+(\\.[0-9]+)?");
+            return DECIMAL_PATTERN.matcher(value).matches();
         if ("DISPLAY_WIDTH".equals(key) || "DISPLAY_HEIGHT".equals(key))
-            return value.matches("[1-9][0-9]{0,4}") && Integer.parseInt(value) <= MAX_DIMENSION;
+            return DIMENSION_PATTERN.matcher(value).matches() && Integer.parseInt(value) <= MAX_DIMENSION;
         return "0".equals(value) || "1".equals(value);
     }
 

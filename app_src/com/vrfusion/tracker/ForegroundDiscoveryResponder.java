@@ -16,8 +16,10 @@ import java.net.InterfaceAddress;
 import java.net.NetworkInterface;
 import java.net.SocketException;
 import java.net.SocketTimeoutException;
-import java.util.Enumeration;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Enumeration;
+import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -25,8 +27,26 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * wake-lock, account or remote-control dependency. */
 final class ForegroundDiscoveryResponder implements AutoCloseable, Runnable {
     private static final String TAG = "VRFusionDiscovery";
+    private static final long SUBNET_CACHE_TTL_MS = 2000L;
     private static final AtomicBoolean SURVEY_STARTED = new AtomicBoolean();
     private static volatile CapabilitySurvey survey;
+    private static volatile SubnetCache subnetCache;
+    private static final class SubnetEntry {
+        final byte[] address;
+        final int prefixLength;
+        SubnetEntry(byte[] address, int prefixLength) {
+            this.address = address;
+            this.prefixLength = prefixLength;
+        }
+    }
+    private static final class SubnetCache {
+        final long loadedAtMs;
+        final List<SubnetEntry> entries;
+        SubnetCache(long loadedAtMs, List<SubnetEntry> entries) {
+            this.loadedAtMs = loadedAtMs;
+            this.entries = entries;
+        }
+    }
     private static final class CapabilitySurvey {
         final int flags;
         final HdrStatusTelemetry.DecoderCapabilities hevc;
@@ -126,13 +146,13 @@ final class ForegroundDiscoveryResponder implements AutoCloseable, Runnable {
                 byte[] reply;
                 long now = SystemClock.elapsedRealtime();
                 if (nonce != null) {
-                    if (!rateLimit.allow(source, now) || !sourceOnLocalSubnet(source, null)) continue;
+                    if (!rateLimit.allow(source, now) || !sourceOnLocalSubnet(source, null, now)) continue;
                     reply = buildResponse(nonce);
                 } else {
                     DiscoveryProtocol.CapsRequest caps = DiscoveryProtocol.parseCapsRequest(
                             request.getData(), request.getOffset(), request.getLength());
                     if (caps == null || !capsRateLimit.allow(source, now)
-                            || !sourceOnLocalSubnet(source, caps.targetAddress)) continue;
+                            || !sourceOnLocalSubnet(source, caps.targetAddress, now)) continue;
                     reply = buildCapsResponse(caps.nonce);
                 }
                 if (reply == null) continue;
@@ -166,26 +186,41 @@ final class ForegroundDiscoveryResponder implements AutoCloseable, Runnable {
      * an RFC1918 sender that could have arrived through a routed/VPN network.
      * Loopback is harmless and remains useful for local diagnostics.
      */
-    private static boolean sourceOnLocalSubnet(InetAddress source, byte[] selectedTarget) {
-        if (source.isLoopbackAddress())
-            return selectedTarget == null || Arrays.equals(selectedTarget, source.getAddress());
+    private static List<SubnetEntry> localSubnets(long nowMs) {
+        SubnetCache cached = subnetCache;
+        if (cached != null && nowMs >= cached.loadedAtMs && nowMs - cached.loadedAtMs < SUBNET_CACHE_TTL_MS) {
+            return cached.entries;
+        }
+        List<SubnetEntry> entries = new ArrayList<>();
         try {
             Enumeration<NetworkInterface> interfaces = NetworkInterface.getNetworkInterfaces();
-            if (interfaces == null) return false;
-            while (interfaces.hasMoreElements()) {
-                NetworkInterface network = interfaces.nextElement();
-                try {
-                    if (!network.isUp() || network.isLoopback() || network.isPointToPoint()) continue;
-                    for (InterfaceAddress entry : network.getInterfaceAddresses()) {
-                        InetAddress local = entry == null ? null : entry.getAddress();
-                        if (local == null || (selectedTarget != null && !Arrays.equals(selectedTarget, local.getAddress()))
-                                || !DiscoveryProtocol.prefixMatches(source.getAddress(),
-                                local.getAddress(), entry.getNetworkPrefixLength())) continue;
-                        return true;
-                    }
-                } catch (SocketException | SecurityException inaccessibleInterface) { /* continue */ }
+            if (interfaces != null) {
+                while (interfaces.hasMoreElements()) {
+                    NetworkInterface network = interfaces.nextElement();
+                    try {
+                        if (!network.isUp() || network.isLoopback() || network.isPointToPoint()) continue;
+                        for (InterfaceAddress entry : network.getInterfaceAddresses()) {
+                            InetAddress local = entry == null ? null : entry.getAddress();
+                            if (local == null) continue;
+                            entries.add(new SubnetEntry(local.getAddress(), entry.getNetworkPrefixLength()));
+                        }
+                    } catch (SocketException | SecurityException inaccessibleInterface) { /* continue */ }
+                }
             }
         } catch (SocketException | SecurityException unavailable) { /* fail closed */ }
+        subnetCache = new SubnetCache(nowMs, entries);
+        return entries;
+    }
+
+    private static boolean sourceOnLocalSubnet(InetAddress source, byte[] selectedTarget, long nowMs) {
+        if (source.isLoopbackAddress())
+            return selectedTarget == null || Arrays.equals(selectedTarget, source.getAddress());
+        byte[] sourceBytes = source.getAddress();
+        for (SubnetEntry entry : localSubnets(nowMs)) {
+            if ((selectedTarget != null && !Arrays.equals(selectedTarget, entry.address))
+                    || !DiscoveryProtocol.prefixMatches(sourceBytes, entry.address, entry.prefixLength)) continue;
+            return true;
+        }
         return false;
     }
 

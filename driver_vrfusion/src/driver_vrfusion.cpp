@@ -14,6 +14,9 @@
 #include <mutex>
 #include <cmath>
 #include <cstring>
+#include <algorithm>
+#include <array>
+#include <memory>
 #include <string>
 #include <vector>
 #include <condition_variable>
@@ -177,11 +180,24 @@ static vr::HmdQuaternion_t SlerpQuat(vr::HmdQuaternion_t a, vr::HmdQuaternion_t 
 static std::string g_phoneSenderIp;
 static std::atomic<uint64_t> g_lastImuPacketTime{ 0 };
 static std::mutex g_phoneIpMutex;
+static std::atomic<uint64_t> g_phoneIpResetGen{ 0 };
+
+static uint64_t ImuPacketAgeMs(bool& alive) {
+    const uint64_t lastImuMs = g_lastImuPacketTime.load();
+    const uint64_t nowMs = GetTickCount64();
+    if (lastImuMs == 0) {
+        alive = false;
+        return 99999;
+    }
+    const uint64_t age = nowMs >= lastImuMs ? (nowMs - lastImuMs) : 0;
+    alive = age < 2000;
+    return age;
+}
 
 static float g_userIpdMeters = 0.063f;
 static std::atomic<int> g_viewportIpdShift{0};
-static float g_kinectCenterZ = 0.0f;
-static float g_lastHeadZ = 2.0f;
+static std::atomic<float> g_kinectCenterZ{ 0.0f };
+static std::atomic<float> g_lastHeadZ{ 2.0f };
 
 // ── Kinect Camera Stream & Passthrough ──
 static std::atomic<uint64_t> g_kinectCamSelection{ 0 }; // 0: OFF, 1: RGB, 2: DEPTH, 3: IR, 4: PIP
@@ -191,7 +207,7 @@ static std::atomic<float> g_kinectAccY{ -1.0f };
 static std::atomic<float> g_kinectAccZ{ 0.0f };
 static std::atomic<float> g_kinectPitch{ 0.0f };
 static std::atomic<float> g_kinectRoll{ 0.0f };
-static std::vector<uint8_t> g_kinectCamFrame(640 * 480 * 4, 0);
+static std::shared_ptr<const std::vector<uint8_t>> g_kinectCamFrame;
 static std::mutex g_kinectCamMutex;
 static vrfusion::CameraFrameStamp g_kinectCamStamp;
 static std::condition_variable g_kinectCamCv;
@@ -422,6 +438,7 @@ public:
             m_framePresentedUs = 0;
             m_frameBuffer.reset();
             m_frameCounter = 0;
+            g_nativeEpoch.store(m_phoneGate.Epoch());
         }
         m_framePool.Prepare();
         m_thread = std::thread(&CVRFusionMirrorPresenter::ThreadProc, this);
@@ -431,58 +448,40 @@ public:
     }
 
     void Stop() {
-        if (!m_running.exchange(false)) return;
-        g_kinectCamPipeActive = false;
+        m_running.store(false);
+        g_kinectCamPipeActive.store(false);
         m_presentCv.notify_all();
         m_frameCv.notify_all();
         g_kinectCamCv.notify_all();
-        if (m_hPipe != INVALID_HANDLE_VALUE) {
-            CancelIoEx(m_hPipe, nullptr);
-            DisconnectNamedPipe(m_hPipe);
-            CloseHandle(m_hPipe);
-            m_hPipe = INVALID_HANDLE_VALUE;
-        }
-        if (m_hMirrorPipe != INVALID_HANDLE_VALUE) {
-            CancelIoEx(m_hMirrorPipe, nullptr);
-            DisconnectNamedPipe(m_hMirrorPipe);
-            CloseHandle(m_hMirrorPipe);
-            m_hMirrorPipe = INVALID_HANDLE_VALUE;
-        }
-        if (m_thread.joinable()) {
-            m_thread.join();
-        }
-        if (m_pipeThread.joinable()) {
-            m_pipeThread.join();
-        }
-        if (m_mirrorPipeThread.joinable()) {
-            m_mirrorPipeThread.join();
-        }
-        if (m_camPipeThread.joinable()) {
-            m_camPipeThread.join();
-        }
+        if (m_thread.joinable()) m_thread.join();
+        if (m_pipeThread.joinable()) m_pipeThread.join();
+        if (m_mirrorPipeThread.joinable()) m_mirrorPipeThread.join();
+        if (m_camPipeThread.joinable()) m_camPipeThread.join();
         {
             std::lock_guard<std::mutex> lk(m_frameMutex);
             m_frameBuffer.reset();
         }
+        m_camCopySnap.reset();
         m_framePool.Clear();
     }
 
     void SetPhoneStandby(PhoneFrameGate::Reason reason, bool standby) {
-        bool changed;
+        bool changed = false;
+        uint64_t epoch = 0;
         {
             std::lock_guard<std::mutex> lk(m_frameMutex);
             changed = m_phoneGate.Set(reason, standby);
+            if (changed) {
+                epoch = m_phoneGate.Epoch();
+                g_nativeEpoch.store(epoch);
+                g_nativeSceneFpsMilli.store(-1);
+                g_nativeSceneUs.store(0);
+                g_phonePipeCaptureAgeUs.store(-1);
+                g_phonePipeSceneFpsMilli.store(-1);
+            }
         }
         if (changed) {
-            const auto epoch=m_phoneGate.Epoch();
-            // The gate itself is monotonic. Store only a newer epoch if two
-            // standby callbacks race after leaving the frame mutex.
-            auto previous=g_nativeEpoch.load();
-            while(epoch>previous&&!g_nativeEpoch.compare_exchange_weak(previous,epoch)){}
             m_native.UpdateEpoch(epoch);
-            g_nativeSceneFpsMilli.store(-1);g_nativeSceneUs.store(0);
-            g_phonePipeCaptureAgeUs.store(-1);
-            g_phonePipeSceneFpsMilli.store(-1);
             m_frameCv.notify_all();
         }
     }
@@ -546,8 +545,8 @@ private:
             if(auto log=VRDriverLog())log->Log((epoch&1)?"VRFusion native GPU READY (standby black reconnect)":"VRFusion native GPU READY (scene)");
         }
     }
-    bool PublishNative(ID3D11Texture2D* source,uint64_t epoch) {
-        if(!m_native.Copy(m_pContext,source,epoch,g_viewportIpdShift.load())){
+    bool PublishNative(ID3D11Texture2D* source,uint64_t epoch,bool sourceKeyChecked=false,IDXGIKeyedMutex* sourceKey=nullptr) {
+        if(!m_native.Copy(m_pContext,source,epoch,g_viewportIpdShift.load(),sourceKeyChecked,sourceKey)){
             g_nativeDrops.fetch_add(1,std::memory_order_relaxed);return false;
         }
         g_nativePublished.fetch_add(1,std::memory_order_relaxed);
@@ -578,7 +577,9 @@ private:
         );
 
         if (FAILED(hr) || !m_pDevice || !m_pContext) {
-            m_running = false;
+            m_running.store(false);
+            m_frameCv.notify_all();
+            g_kinectCamCv.notify_all();
             return;
         }
 
@@ -586,6 +587,14 @@ private:
 
         SharedTextureHandle_t activeHandle = 0;
         ID3D11Texture2D* pSharedTex = nullptr;
+        IDXGIKeyedMutex* pSharedKeyed = nullptr;
+        bool sharedKeyChecked = false;
+        const auto releaseSharedSource = [&]() {
+            if (pSharedKeyed) { pSharedKeyed->Release(); pSharedKeyed = nullptr; }
+            if (pSharedTex) { pSharedTex->Release(); pSharedTex = nullptr; }
+            activeHandle = 0;
+            sharedKeyChecked = false;
+        };
 
         while (m_running) {
             SharedTextureHandle_t curHandle = 0;
@@ -637,10 +646,7 @@ private:
             if (curHandle != 0 && m_pDevice && m_pContext) {
                 CountCapture(g_capture.dequeued);
                 if (!pSharedTex || curHandle != activeHandle) {
-                    if (pSharedTex) {
-                        pSharedTex->Release();
-                        pSharedTex = nullptr;
-                    }
+                    releaseSharedSource();
                     HRESULT openHr = m_pDevice->OpenSharedResource(
                         (HANDLE)curHandle,
                         __uuidof(ID3D11Texture2D),
@@ -648,12 +654,23 @@ private:
                     );
                     if (SUCCEEDED(openHr) && pSharedTex) {
                         activeHandle = curHandle;
+                        const HRESULT qhr = pSharedTex->QueryInterface(__uuidof(IDXGIKeyedMutex), (void**)&pSharedKeyed);
+                        if (qhr == E_NOINTERFACE) {
+                            pSharedKeyed = nullptr;
+                            sharedKeyChecked = true;
+                        } else if (SUCCEEDED(qhr) && pSharedKeyed) {
+                            sharedKeyChecked = true;
+                        } else {
+                            pSharedKeyed = nullptr;
+                            sharedKeyChecked = false;
+                        }
                         D3D11_TEXTURE2D_DESC desc;
                         pSharedTex->GetDesc(&desc);
                         if (desc.Width != m_width || desc.Height != m_height || desc.Format != m_format) {
                             m_width = desc.Width;
                             m_height = desc.Height;
                             m_format = desc.Format;
+                            m_cpuUnsupportedFormatLogged = false;
                             CreateStagingTextures();
                         }
                     } else {
@@ -695,7 +712,7 @@ private:
                         } else {
                             if(m_nativeGate.Scene(curEpoch) && curEpoch==m_phoneGate.Epoch()){
                                 m_nativeGate.RecordSceneInput(curEpoch,GetTickCount64());
-                                PublishNative(pSharedTex,curEpoch);
+                                PublishNative(pSharedTex,curEpoch,sharedKeyChecked,pSharedKeyed);
                             }
                             continue; // Stale epoch, busy ring or source = drop; no CPU staging.
                         }
@@ -712,21 +729,27 @@ private:
                         m_stagingEpoch[writeStg] = curEpoch;
                         m_stagingPresentedUs[writeStg] = curPresentedUs;
                     };
-                    IDXGIKeyedMutex* pKeyed = nullptr;
-                    if (SUCCEEDED(pSharedTex->QueryInterface(__uuidof(IDXGIKeyedMutex), (void**)&pKeyed)) && pKeyed) {
+                    bool abandonedShared = false;
+                    if (pSharedKeyed) {
                         const int64_t keyStartUs = PhonePipeNowUs();
-                        const HRESULT keyHr = pKeyed->AcquireSync(0, 10);
+                        const HRESULT keyHr = pSharedKeyed->AcquireSync(0, 10);
                         CountCapture(g_capture.keyAttempts);
                         CountCapture(g_capture.keyUs, PhonePipeNowUs() - keyStartUs);
                         if (keyHr == S_OK) {
                             copyToStaging();
-                            pKeyed->ReleaseSync(0);
+                            if (pSharedKeyed->ReleaseSync(0) != S_OK) abandonedShared = true;
                         } else {
                             CountCapture(g_capture.keyFailed);
+                            if (keyHr == WAIT_ABANDONED) abandonedShared = true;
                         }
-                        pKeyed->Release();
-                    } else {
+                    } else if (sharedKeyChecked) {
                         copyToStaging();
+                    }
+                    if (abandonedShared) {
+                        if (auto log = VRDriverLog()) log->Log("VRFusion capture: keyed mutex abandoned/release failed; reopening shared source");
+                        releaseSharedSource();
+                        m_stagingIdx = readStg;
+                        continue;
                     }
 
                     // An allocated staging texture is not valid until a copy was queued.
@@ -753,20 +776,39 @@ private:
                                     hasCamera = camSelection == g_kinectCamSelection.load() &&
                                         g_kinectCamStamp.Current(camSelection, std::chrono::steady_clock::now());
                                     if (hasCamera && m_camCopySequence != g_kinectCamStamp.sequence) {
-                                        m_camCopyBuf = g_kinectCamFrame;
+                                        m_camCopySnap = g_kinectCamFrame;
                                         m_camCopySequence = g_kinectCamStamp.sequence;
                                     }
                                 }
+                                const uint8_t* camPtr = (hasCamera && m_camCopySnap && m_camCopySnap->size() == vrfusion::kCameraRgbaBytes)
+                                    ? m_camCopySnap->data() : nullptr;
 
                                 if (camMode >= 1 && camMode <= 3) {
                                     // Fit the unmodified 4:3 camera feed into each square eye.
-                                    vrfusion::DrawStereoCamera(composed->data(),
-                                        hasCamera ? m_camCopyBuf.data() : nullptr, false);
+                                    vrfusion::DrawStereoCamera(composed->data(), camPtr, false);
                                 } else {
-                                    vrfusion::CopyStereoRgba(composed->data(), pSrc,
-                                        m_width, m_height, mapped.RowPitch, g_viewportIpdShift);
-                                    if (camMode == 4 && hasCamera) {
-                                        vrfusion::DrawStereoCamera(composed->data(), m_camCopyBuf.data(), true);
+                                    const bool isRgba8 = (m_format == DXGI_FORMAT_R8G8B8A8_UNORM || m_format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB);
+                                    const bool isBgra8 = (m_format == DXGI_FORMAT_B8G8R8A8_UNORM || m_format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB);
+                                    if (isRgba8 || isBgra8) {
+                                        vrfusion::CopyStereoRgba(composed->data(), pSrc,
+                                            m_width, m_height, mapped.RowPitch, g_viewportIpdShift);
+                                        if (isBgra8) {
+                                            uint8_t* outBytes = composed->data();
+                                            for (std::size_t px = 0; px < STREAM_FRAME_BYTES; px += 4) {
+                                                std::swap(outBytes[px], outBytes[px + 2]);
+                                            }
+                                        }
+                                    } else {
+                                        std::memset(composed->data(), 0, STREAM_FRAME_BYTES);
+                                        if (!m_cpuUnsupportedFormatLogged) {
+                                            m_cpuUnsupportedFormatLogged = true;
+                                            char msg[128];
+                                            snprintf(msg, sizeof(msg), "VRFusion CPU fallback unsupported DXGI format=%u", static_cast<unsigned>(m_format));
+                                            if (auto log = VRDriverLog()) log->Log(msg);
+                                        }
+                                    }
+                                    if (camMode == 4 && camPtr) {
+                                        vrfusion::DrawStereoCamera(composed->data(), camPtr, true);
                                     }
                                 }
 
@@ -799,7 +841,7 @@ private:
         }
 
         RetireNative("capture worker exit");
-        if (pSharedTex) { pSharedTex->Release(); pSharedTex = nullptr; }
+        releaseSharedSource();
         for (int i = 0; i < 2; i++) {
             if (m_pStagingTex[i]) { m_pStagingTex[i]->Release(); m_pStagingTex[i] = nullptr; }
         }
@@ -829,12 +871,39 @@ private:
         }
     }
 
+    static bool WriteOverlappedAll(HANDLE pipe, HANDLE event, const uint8_t* data, DWORD totalBytes,
+                                   const std::atomic<bool>& running) {
+        DWORD offset = 0;
+        while (offset < totalBytes) {
+            if (!running.load()) return false;
+            OVERLAPPED op{};
+            op.hEvent = event;
+            ResetEvent(event);
+            DWORD written = 0;
+            const DWORD remaining = totalBytes - offset;
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+            if (WriteFile(pipe, data + offset, remaining, nullptr, &op)) {
+                if (!GetOverlappedResult(pipe, &op, &written, FALSE)) return false;
+            } else if (GetLastError() != ERROR_IO_PENDING ||
+                       !vrfusion::FinishCameraPipeIo(pipe, op, written, running, deadline)) {
+                return false;
+            }
+            if (written == 0 || written > remaining) return false;
+            offset += written;
+        }
+        return true;
+    }
+
     void PipeThreadProc() {
+        const HANDLE event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!event) return;
+        HANDLE pipe = INVALID_HANDLE_VALUE;
+        static const std::array<uint8_t, 64 * 1024> kZeroChunk{};
         while (m_running) {
-            if (m_hPipe == INVALID_HANDLE_VALUE) {
-                m_hPipe = CreateNamedPipeA(
+            if (pipe == INVALID_HANDLE_VALUE) {
+                pipe = CreateNamedPipeA(
                     "\\\\.\\pipe\\vrfusion_stream_sbs2160",
-                    PIPE_ACCESS_OUTBOUND,
+                    PIPE_ACCESS_OUTBOUND | FILE_FLAG_OVERLAPPED,
                     PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
                     1,
                     // Keep the byte-mode quota below one frame so a stalled reader
@@ -846,36 +915,35 @@ private:
                 );
             }
 
-            if (m_hPipe == INVALID_HANDLE_VALUE) {
+            if (pipe == INVALID_HANDLE_VALUE) {
                 Sleep(200);
                 continue;
             }
 
-            BOOL connected = ConnectNamedPipe(m_hPipe, nullptr) ? TRUE : (GetLastError() == ERROR_PIPE_CONNECTED);
-            if (!connected) {
-                Sleep(100);
+            if (!vrfusion::ConnectCameraPipe(pipe, event, m_running)) {
+                DisconnectNamedPipe(pipe);
+                if (m_running) Sleep(40);
                 continue;
             }
 
             g_phonePipeWriteEndedUs.store(0);
             g_phonePipeCaptureAgeUs.store(-1);
             g_phonePipeSceneFpsMilli.store(-1);
-            m_pipeConnected = true;
-            const std::vector<uint8_t> blackFrame(STREAM_FRAME_BYTES, 0);
+            m_pipeConnected.store(true);
             PhoneFrameCursor cursor;
             PhoneSceneRate sceneRate;
 
-            while (m_running && m_pipeConnected) {
-                PhoneFrameCursor::Output output;
-                uint64_t epoch;
+            while (m_running && m_pipeConnected.load()) {
+                PhoneFrameCursor::Output output = PhoneFrameCursor::Output::Wait;
+                uint64_t epoch = 0;
                 int64_t presentedUs = 0;
                 vrfusion::StereoFramePool::Snapshot sendBuf;
                 {
                     std::unique_lock<std::mutex> lk(m_frameMutex);
                     for (;;) {
-                        if(m_nativeActive.load()){
-                            m_frameCv.wait_for(lk,std::chrono::milliseconds(25));
-                            if(!m_running)break;
+                        if (m_nativeActive.load()) {
+                            m_frameCv.wait_for(lk, std::chrono::milliseconds(25));
+                            if (!m_running) break;
                             continue;
                         }
                         epoch = m_phoneGate.Epoch();
@@ -891,23 +959,31 @@ private:
                         presentedUs = m_framePresentedUs;
                     }
                 }
-                const auto* sendData = sendBuf ? sendBuf->data() : blackFrame.data();
 
                 // Recheck before handing off; once a raw frame starts, finish it
                 // intact before the next selection, without any state lock held.
                 if (epoch != m_phoneGate.Epoch() || m_nativeActive.load()) continue;
                 const int64_t writeStartedUs = PhonePipeNowUs();
                 g_phonePipeWriteStartedUs.store(writeStartedUs);
-                DWORD offset = 0;
-                while (offset < STREAM_FRAME_BYTES) {
-                    DWORD written = 0;
-                    const DWORD remaining = STREAM_FRAME_BYTES - offset;
-                    if (!WriteFile(m_hPipe, sendData + offset, remaining, &written, nullptr) ||
-                        written == 0 || written > remaining) break;
-                    offset += written;
+                bool writeOk = false;
+                if (sendBuf) {
+                    writeOk = WriteOverlappedAll(pipe, event, sendBuf->data(), STREAM_FRAME_BYTES, m_running);
+                } else {
+                    DWORD offset = 0;
+                    writeOk = true;
+                    while (offset < STREAM_FRAME_BYTES) {
+                        const DWORD remaining = STREAM_FRAME_BYTES - offset;
+                        const DWORD chunk = (remaining < static_cast<DWORD>(kZeroChunk.size()))
+                            ? remaining : static_cast<DWORD>(kZeroChunk.size());
+                        if (!WriteOverlappedAll(pipe, event, kZeroChunk.data(), chunk, m_running)) {
+                            writeOk = false;
+                            break;
+                        }
+                        offset += chunk;
+                    }
                 }
                 const int64_t writeEndedUs = PhonePipeNowUs();
-                if (offset == STREAM_FRAME_BYTES) {
+                if (writeOk) {
                     CountCapture(g_capture.pipeWrites);
                     CountCapture(g_capture.pipeWriteUs, writeEndedUs - writeStartedUs);
                     const int64_t captureAge = PhoneFrameCursor::CaptureAgeAtWrite(presentedUs, writeStartedUs, epoch, m_phoneGate.Epoch());
@@ -921,49 +997,50 @@ private:
                     g_phonePipeWriteEndedUs.store(0);
                 }
                 g_phonePipeWriteStartedUs.store(0);
-                if (offset != STREAM_FRAME_BYTES) {
-                    m_pipeConnected = false;
-                    DisconnectNamedPipe(m_hPipe);
+                if (!writeOk) {
+                    m_pipeConnected.store(false);
                     break;
                 }
             }
+            m_pipeConnected.store(false);
+            DisconnectNamedPipe(pipe);
         }
 
-        m_pipeConnected=false;
-        if (m_hPipe != INVALID_HANDLE_VALUE) {
-            DisconnectNamedPipe(m_hPipe);
-            CloseHandle(m_hPipe);
-            m_hPipe = INVALID_HANDLE_VALUE;
-        }
+        m_pipeConnected.store(false);
+        if (pipe != INVALID_HANDLE_VALUE) CloseHandle(pipe);
+        CloseHandle(event);
     }
 
     void MirrorPipeThreadProc() {
+        const HANDLE event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!event) return;
+        HANDLE pipe = INVALID_HANDLE_VALUE;
         while (m_running) {
-            if (m_hMirrorPipe == INVALID_HANDLE_VALUE) {
-                m_hMirrorPipe = CreateNamedPipeA(
+            if (pipe == INVALID_HANDLE_VALUE) {
+                pipe = CreateNamedPipeA(
                     "\\\\.\\pipe\\vrfusion_mirror_sbs2160",
-                    PIPE_ACCESS_OUTBOUND,
+                    PIPE_ACCESS_OUTBOUND | FILE_FLAG_OVERLAPPED,
                     PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
                     1,
-                    16 * 1024 * 1024,
+                    256 * 1024,
                     4096,
                     0,
                     nullptr
                 );
             }
 
-            if (m_hMirrorPipe == INVALID_HANDLE_VALUE) {
-                Sleep(500);
-                continue;
-            }
-
-            BOOL connected = ConnectNamedPipe(m_hMirrorPipe, nullptr) ? TRUE : (GetLastError() == ERROR_PIPE_CONNECTED);
-            if (!connected) {
+            if (pipe == INVALID_HANDLE_VALUE) {
                 Sleep(200);
                 continue;
             }
 
-            m_mirrorConnected=true;
+            if (!vrfusion::ConnectCameraPipe(pipe, event, m_running)) {
+                DisconnectNamedPipe(pipe);
+                if (m_running) Sleep(40);
+                continue;
+            }
+
+            m_mirrorConnected.store(true);
             uint64_t lastMirrorCounter = 0;
 
             while (m_running) {
@@ -975,10 +1052,10 @@ private:
                     });
                     if (!m_running) break;
                     if (m_nativeActive.load() || m_frameCounter == lastMirrorCounter) {
-                        ULONG readerPid=0;
-                        if(!GetNamedPipeClientProcessId(m_hMirrorPipe,&readerPid)){
-                            const DWORD error=GetLastError();
-                            if(error==ERROR_PIPE_NOT_CONNECTED || error==ERROR_BROKEN_PIPE || error==ERROR_NO_DATA)break;
+                        ULONG readerPid = 0;
+                        if (!GetNamedPipeClientProcessId(pipe, &readerPid)) {
+                            const DWORD error = GetLastError();
+                            if (error == ERROR_PIPE_NOT_CONNECTED || error == ERROR_BROKEN_PIPE || error == ERROR_NO_DATA) break;
                         }
                         continue;
                     }
@@ -988,31 +1065,25 @@ private:
                 }
 
                 if (sendBuf && !sendBuf->empty() && !m_nativeActive.load()) {
-                    DWORD written = 0;
-                    BOOL ok = WriteFile(m_hMirrorPipe, sendBuf->data(), (DWORD)sendBuf->size(), &written, nullptr);
-                    if (!ok || written != sendBuf->size()) {
-                        DisconnectNamedPipe(m_hMirrorPipe);
+                    if (!WriteOverlappedAll(pipe, event, sendBuf->data(), static_cast<DWORD>(sendBuf->size()), m_running)) {
                         break;
                     }
                 }
             }
-            m_mirrorConnected=false;
-            DisconnectNamedPipe(m_hMirrorPipe);
+            m_mirrorConnected.store(false);
+            DisconnectNamedPipe(pipe);
         }
 
-        if (m_hMirrorPipe != INVALID_HANDLE_VALUE) {
-            m_mirrorConnected=false;
-            DisconnectNamedPipe(m_hMirrorPipe);
-            CloseHandle(m_hMirrorPipe);
-            m_hMirrorPipe = INVALID_HANDLE_VALUE;
-        }
+        m_mirrorConnected.store(false);
+        if (pipe != INVALID_HANDLE_VALUE) CloseHandle(pipe);
+        CloseHandle(event);
     }
 
     void KinectCamPipeThreadProc() {
         const HANDLE event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         if (!event) return;
         HANDLE pipe = INVALID_HANDLE_VALUE;
-        std::vector<uint8_t> sendBuf;
+        std::shared_ptr<const std::vector<uint8_t>> sendBuf;
         while (m_running) {
             if (pipe == INVALID_HANDLE_VALUE) {
                 pipe = CreateNamedPipeA(
@@ -1050,8 +1121,9 @@ private:
                     if (!g_kinectCamStamp.Current(g_kinectCamSelection.load(), std::chrono::steady_clock::now())) continue;
                     sendBuf = g_kinectCamFrame;
                 }
-                if (!vrfusion::WriteCameraPipeFrame(pipe, event, sendBuf.data(),
-                    static_cast<DWORD>(sendBuf.size()), m_running)) break;
+                if (!sendBuf || sendBuf->empty()) continue;
+                if (!vrfusion::WriteCameraPipeFrame(pipe, event, sendBuf->data(),
+                    static_cast<DWORD>(sendBuf->size()), m_running)) break;
             }
             g_kinectCamPipeActive.store(false);
             // A short/cancelled byte-stream frame cannot be followed by
@@ -1084,13 +1156,12 @@ private:
     uint64_t m_stagingEpoch[2] = {};
     int64_t m_stagingPresentedUs[2] = {};
 
-    HANDLE m_hPipe = INVALID_HANDLE_VALUE;
-    HANDLE m_hMirrorPipe = INVALID_HANDLE_VALUE;
     std::atomic<bool> m_pipeConnected{false},m_mirrorConnected{false},m_nativeActive{false};
     vrfusion_gpu_stream::Producer m_native;
     vrfusion_gpu_stream::FrameGate m_nativeGate;
     PhoneSceneRate m_nativeRate;
     bool m_nativeUnsupportedLogged=false;
+    bool m_cpuUnsupportedFormatLogged=false;
     std::mutex m_frameMutex;
     std::condition_variable m_frameCv;
     uint64_t m_frameCounter = 0;
@@ -1099,7 +1170,7 @@ private:
     int64_t m_framePresentedUs = 0;
     vrfusion::StereoFramePool m_framePool{STREAM_FRAME_BYTES};
     vrfusion::StereoFramePool::Snapshot m_frameBuffer;
-    std::vector<uint8_t> m_camCopyBuf;
+    std::shared_ptr<const std::vector<uint8_t>> m_camCopySnap;
     uint64_t m_camCopySequence = 0;
 };
 
@@ -1120,6 +1191,8 @@ struct PoseInterpolator {
     std::chrono::steady_clock::time_point tPrev = std::chrono::steady_clock::now();
     std::chrono::steady_clock::time_point tCurr = std::chrono::steady_clock::now();
     float avgDt = 0.0333f;
+    int outlierFrames = 0;
+    bool holdRotVel = true;
     bool initialized = false;
 
     void Reset(float x, float y, float z, const vr::HmdQuaternion_t& q) {
@@ -1131,13 +1204,16 @@ struct PoseInterpolator {
         prevQuat = currQuat = q;
         tPrev = tCurr = now;
         avgDt = 0.0333f;
+        outlierFrames = 0;
+        holdRotVel = true;
         initialized = true;
     }
 
     void OnKinectSample(float x, float y, float z, const vr::HmdQuaternion_t& q, bool isInferred, bool tracked, float maxVel) {
         if (!tracked) {
             initialized = false;
-            vel[0] = vel[1] = vel[2] = 0.0f;
+            outlierFrames = 0;
+            ZeroVelocity();
             return;
         }
         auto now = std::chrono::steady_clock::now();
@@ -1151,11 +1227,25 @@ struct PoseInterpolator {
             float ry = (y - currPos[1]) / dt;
             float rz = (z - currPos[2]) / dt;
             float vMag = std::sqrt(rx * rx + ry * ry + rz * rz);
+            const bool hadOutliers = outlierFrames > 0;
             if (isInferred) {
                 // Inferred joints must not extrapolate using a past tracked sample.
+                outlierFrames = 0;
                 ZeroVelocity();
             } else {
-                if (vMag > maxVel) rx = ry = rz = 0.0f;
+                if (vMag > maxVel) {
+                    if (outlierFrames < 2) {
+                        // Hold previous position across transient single/double-frame spikes.
+                        ++outlierFrames;
+                        ZeroVelocity();
+                        return;
+                    }
+                    // Persistent jump (real teleport / re-acquisition): accept cleanly.
+                    Reset(x, y, z, q);
+                    return;
+                }
+                outlierFrames = 0;
+                holdRotVel = false;
                 vel[0] = vel[0] * 0.45f + rx * 0.55f;
                 vel[1] = vel[1] * 0.45f + ry * 0.55f;
                 vel[2] = vel[2] * 0.45f + rz * 0.55f;
@@ -1167,12 +1257,13 @@ struct PoseInterpolator {
             currQuat = SlerpQuat(currQuat, q, isInferred ? 0.25f : 0.60f);
             tPrev = tCurr;
             tCurr = now;
-            avgDt = avgDt * 0.8f + dt * 0.2f;
+            if (!hadOutliers && dt <= 0.10f) avgDt = avgDt * 0.8f + dt * 0.2f;
         }
     }
 
     void ZeroVelocity() {
         vel[0] = vel[1] = vel[2] = 0.0f;
+        holdRotVel = true;
     }
 
     void FillPose(vr::DriverPose_t& pose) const {
@@ -1196,11 +1287,52 @@ struct PoseInterpolator {
         } else {
             pose.vecVelocity[0] = pose.vecVelocity[1] = pose.vecVelocity[2] = 0.0;
         }
-        float denom = 2.0f * (avgDt > 0.005f ? avgDt : 0.0333f);
-        float qt = 0.5f + elapsed / denom;
-        if (qt < 0.0f) qt = 0.0f;
-        if (qt > 1.0f) qt = 1.0f;
-        pose.qRotation = SlerpQuat(prevQuat, currQuat, qt);
+        // Align orientation phase with position (currQuat at elapsed == 0, bounded
+        // shortest-arc geodesic extrapolation matching predDt when velocity is live).
+        if (holdRotVel || predDt <= 0.0f) {
+            pose.qRotation = currQuat;
+            return;
+        }
+        vr::HmdQuaternion_t a = prevQuat;
+        vr::HmdQuaternion_t b = currQuat;
+        double dot = a.w*b.w + a.x*b.x + a.y*b.y + a.z*b.z;
+        if (dot < 0.0) {
+            a.w = -a.w; a.x = -a.x; a.y = -a.y; a.z = -a.z;
+            dot = -dot;
+        }
+        if (dot > 1.0) dot = 1.0;
+        const float effDt = avgDt > 0.005f ? avgDt : 0.0333f;
+        const float alpha = (predDt / effDt < 0.5f) ? (predDt / effDt) : 0.5f;
+        const double t = 1.0 + alpha;
+        const double halfAngle = std::acos(dot);
+        if (halfAngle > 0.3) { // > ~34 deg per sample: avoid angular overshoot.
+            pose.qRotation = b;
+            return;
+        }
+        if (dot > 0.9995) {
+            vr::HmdQuaternion_t res = {
+                a.w + t * (b.w - a.w),
+                a.x + t * (b.x - a.x),
+                a.y + t * (b.y - a.y),
+                a.z + t * (b.z - a.z)
+            };
+            double n = std::sqrt(res.w*res.w + res.x*res.x + res.y*res.y + res.z*res.z);
+            if (n > 1e-6) { res.w /= n; res.x /= n; res.y /= n; res.z /= n; pose.qRotation = res; }
+            else pose.qRotation = b;
+            return;
+        }
+        const double sin0 = std::sin(halfAngle);
+        const double s0 = std::sin((1.0 - t) * halfAngle) / sin0;
+        const double s1 = std::sin(t * halfAngle) / sin0;
+        vr::HmdQuaternion_t res = {
+            s0 * a.w + s1 * b.w,
+            s0 * a.x + s1 * b.x,
+            s0 * a.y + s1 * b.y,
+            s0 * a.z + s1 * b.z
+        };
+        double n = std::sqrt(res.w*res.w + res.x*res.x + res.y*res.y + res.z*res.z);
+        if (n > 1e-6) { res.w /= n; res.x /= n; res.y /= n; res.z /= n; pose.qRotation = res; }
+        else pose.qRotation = b;
     }
 };
 
@@ -1350,16 +1482,27 @@ public:
             SetDeviceStandbyLocked(false);
         }
 
+        if (!m_vsyncTimer) {
+            m_vsyncTimer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                                   TIMER_MODIFY_STATE | SYNCHRONIZE);
+        }
         m_activated = true;
-        m_lastVsyncTime = std::chrono::steady_clock::now();
+        m_lastVsyncTimeNs.store(std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count(), std::memory_order_relaxed);
         m_mirrorPresenter.Start(vrfusion::kStereoWidth, vrfusion::kStereoHeight);
         return VRInitError_None;
+    }
+
+    ~CVRFusionHMD() {
+        if (m_vsyncTimer) { CloseHandle(m_vsyncTimer); m_vsyncTimer = nullptr; }
     }
 
     void Deactivate() override {
         m_mirrorPresenter.Stop();
         m_activated = false;
         m_deviceId = k_unTrackedDeviceIndexInvalid;
+        m_container = k_ulInvalidPropertyContainer;
+        if (m_vsyncTimer) { CloseHandle(m_vsyncTimer); m_vsyncTimer = nullptr; }
     }
 
     void EnterStandby() override {
@@ -1495,17 +1638,19 @@ public:
     uint32_t GetDeviceId() const { return m_deviceId; }
 
     void SetIPD(float ipd) {
-        if (m_container != k_ulInvalidPropertyContainer) {
-            VRProperties()->SetFloatProperty(m_container, Prop_UserIpdMeters_Float, ipd);
+        const auto container = m_container.load();
+        if (container != k_ulInvalidPropertyContainer) {
+            VRProperties()->SetFloatProperty(container, Prop_UserIpdMeters_Float, ipd);
         }
     }
 
     void SetBattery(float pct01, bool charging) {
-        if (m_container != k_ulInvalidPropertyContainer) {
+        const auto container = m_container.load();
+        if (container != k_ulInvalidPropertyContainer) {
             if (pct01 < 0.0f) pct01 = 0.0f;
             if (pct01 > 1.0f) pct01 = 1.0f;
-            VRProperties()->SetFloatProperty(m_container, Prop_DeviceBatteryPercentage_Float, pct01);
-            VRProperties()->SetBoolProperty(m_container, Prop_DeviceIsCharging_Bool, charging);
+            VRProperties()->SetFloatProperty(container, Prop_DeviceBatteryPercentage_Float, pct01);
+            VRProperties()->SetBoolProperty(container, Prop_DeviceIsCharging_Bool, charging);
         }
     }
 
@@ -1549,7 +1694,7 @@ public:
     }
 
     // ── IVRVirtualDisplay ─────────────────────────────────────────────
-    void Present(const PresentInfo_t *pPresentInfo, uint32_t unPresentInfoSize) override {
+    void Present(const PresentInfo_t *pPresentInfo, uint32_t) override {
         const uint64_t epoch = m_mirrorPresenter.PhoneEpoch();
         if (pPresentInfo && pPresentInfo->backbufferTextureHandle) {
             m_mirrorPresenter.PresentTexture(pPresentInfo->backbufferTextureHandle, epoch);
@@ -1557,36 +1702,61 @@ public:
     }
 
     void WaitForPresent() override {
-        // Locked 120 Hz (8333us) vsync grid with coarse Sleep + sub-ms YieldProcessor
+        // Locked 120 Hz (8333us) vsync grid using high-resolution waitable timer with fallback.
         using namespace std::chrono;
-        auto now = steady_clock::now();
-        auto target = m_lastVsyncTime + microseconds(8333);
+        const auto now = steady_clock::now();
+        const auto lastNs = m_lastVsyncTimeNs.load(std::memory_order_relaxed);
+        const auto lastTp = steady_clock::time_point(nanoseconds(lastNs));
+        auto target = lastTp + microseconds(8333);
         CountCapture(g_capture.vsyncCalls);
         if (now > target + microseconds(16666)) {
             target = now + microseconds(8333);
         }
         if (target <= now) CountCapture(g_capture.vsyncLate);
         if (target > now) {
-            auto diffUs = duration_cast<microseconds>(target - now).count();
-            if (diffUs > 2000) {
-                Sleep((DWORD)((diffUs - 1500) / 1000));
+            const auto diffNs = duration_cast<nanoseconds>(target - now).count();
+            bool waitedWithTimer = false;
+            if (m_vsyncTimer && diffNs > 100000) {
+                LARGE_INTEGER due{};
+                due.QuadPart = -(diffNs / 100);
+                if (SetWaitableTimer(m_vsyncTimer, &due, 0, nullptr, nullptr, FALSE) &&
+                    WaitForSingleObject(m_vsyncTimer, 50) == WAIT_OBJECT_0) {
+                    waitedWithTimer = true;
+                }
             }
-            const auto spinStart = steady_clock::now();
-            while (steady_clock::now() < target) {
-                YieldProcessor();
+            if (!waitedWithTimer) {
+                const auto diffUs = diffNs / 1000;
+                if (diffUs > 2000) {
+                    Sleep(static_cast<DWORD>((diffUs - 1500) / 1000));
+                }
+                const auto spinStart = steady_clock::now();
+                while (steady_clock::now() < target) {
+                    YieldProcessor();
+                }
+                CountCapture(g_capture.vsyncSpinUs, duration_cast<microseconds>(steady_clock::now() - spinStart).count());
+            } else {
+                const auto afterTimer = steady_clock::now();
+                if (afterTimer < target && (target - afterTimer) <= microseconds(250)) {
+                    const auto spinStart = afterTimer;
+                    while (steady_clock::now() < target) {
+                        YieldProcessor();
+                    }
+                    CountCapture(g_capture.vsyncSpinUs, duration_cast<microseconds>(steady_clock::now() - spinStart).count());
+                }
             }
-            CountCapture(g_capture.vsyncSpinUs, duration_cast<microseconds>(steady_clock::now() - spinStart).count());
             CountCapture(g_capture.vsyncWaitUs, duration_cast<microseconds>(steady_clock::now() - now).count());
         }
-        m_lastVsyncTime = target;
+        m_lastVsyncTimeNs.store(duration_cast<nanoseconds>(target.time_since_epoch()).count(), std::memory_order_relaxed);
         ++m_vsyncCounter;
     }
 
     bool GetTimeSinceLastVsync(float *pfSecondsSinceLastVsync, uint64_t *pulFrameCounter) override {
-        auto now = std::chrono::steady_clock::now();
-        float elapsed = std::chrono::duration<float>(now - m_lastVsyncTime).count();
-        float framePeriod = 1.0f / 120.0f;
-        if (pfSecondsSinceLastVsync) *pfSecondsSinceLastVsync = fmodf(elapsed, framePeriod);
+        const auto now = std::chrono::steady_clock::now();
+        const auto lastTp = std::chrono::steady_clock::time_point(
+            std::chrono::nanoseconds(m_lastVsyncTimeNs.load(std::memory_order_relaxed)));
+        const float elapsed = std::chrono::duration<float>(now - lastTp).count();
+        const float framePeriod = 1.0f / 120.0f;
+        if (pfSecondsSinceLastVsync) *pfSecondsSinceLastVsync = elapsed >= 0.0f ? fmodf(elapsed, framePeriod) : 0.0f;
         if (pulFrameCounter) *pulFrameCounter = m_vsyncCounter.load();
         return true;
     }
@@ -1599,7 +1769,7 @@ private:
     }
 
     std::atomic<uint32_t> m_deviceId{k_unTrackedDeviceIndexInvalid};
-    PropertyContainerHandle_t m_container = k_ulInvalidPropertyContainer;
+    std::atomic<PropertyContainerHandle_t> m_container{k_ulInvalidPropertyContainer};
     std::atomic<bool> m_activated{false};
     std::mutex m_mutex;
     bool m_deviceStandby = false; // Under m_mutex, like the motion detector.
@@ -1607,7 +1777,8 @@ private:
     vrfusion::HmdImuStream m_imu; // guarded together with position by m_mutex
     float m_px = 0.0f, m_py = 1.65f, m_pz = 0.0f;
     std::atomic<uint64_t> m_vsyncCounter{0};
-    std::chrono::steady_clock::time_point m_lastVsyncTime;
+    std::atomic<int64_t> m_lastVsyncTimeNs{0};
+    HANDLE m_vsyncTimer = nullptr;
     CVRFusionMirrorPresenter m_mirrorPresenter;
     bool m_userPresent = false;
     PhoneStandbyActivity m_phoneActivity;
@@ -1637,6 +1808,7 @@ static std::atomic<int>  g_leftStickSrc{ 1 };  // legacy
 static std::atomic<int>  g_rightStickSrc{ 2 }; // legacy
 static std::atomic<int>  g_stickAxisMap[4] = { 0, 1, 2, 3 }; // [L_X, L_Y, R_X, R_Y] -> phys 0..5 (LX,LY,RX,RY,LT,RT), -1=Off
 static std::atomic<int>  g_stickAxisInv[4] = { 1, 1, 1, 1 }; // +1 or -1
+static std::atomic<uint64_t> g_padMapVersion{ 1 };
 static std::mutex g_padMapMutex;
 static int g_padMap[16] = {
     8,  // 0: A -> R_A
@@ -1663,6 +1835,7 @@ static void ResetPadMapDefaults() {
     g_stickAxisMap[2].store(2); g_stickAxisMap[3].store(3);
     for (int i = 0; i < 4; i++) g_stickAxisInv[i].store(1);
     g_swapSticks.store(false);
+    g_padMapVersion.fetch_add(1);
 }
 
 //  Controller Device (Left or Right)
@@ -1672,6 +1845,7 @@ public:
     CVRFusionController(ETrackedControllerRole role) : m_role(role) {}
 
     EVRInitError Activate(uint32_t id) override {
+        std::lock_guard<std::mutex> inputLock(m_inputMutex);
         m_deviceId = id;
         auto props = VRProperties();
         m_container = props->TrackedDeviceToPropertyContainer(m_deviceId);
@@ -1716,16 +1890,26 @@ public:
             vrinput->CreateScalarComponent (m_container, "/input/thumbstick/y",     &m_joyY, VRScalarType_Absolute, VRScalarUnits_NormalizedTwoSided);
             vrinput->CreateScalarComponent (m_container, "/input/joystick/x",       &m_joyLegacyX, VRScalarType_Absolute, VRScalarUnits_NormalizedTwoSided);
             vrinput->CreateScalarComponent (m_container, "/input/joystick/y",       &m_joyLegacyY, VRScalarType_Absolute, VRScalarUnits_NormalizedTwoSided);
-            vrinput->CreateHapticComponent (m_container, "/output/haptic",       &m_haptic);
+            VRInputComponentHandle_t haptic = k_ulInvalidInputComponentHandle;
+            if (vrinput->CreateHapticComponent(m_container, "/output/haptic", &haptic) == VRInputError_None) {
+                m_haptic.store(haptic);
+            } else {
+                m_haptic.store(k_ulInvalidInputComponentHandle);
+            }
         }
 
+        m_hasPrevInput = false;
         m_activated = true;
         return VRInitError_None;
     }
 
     void Deactivate() override {
+        std::lock_guard<std::mutex> inputLock(m_inputMutex);
         m_activated = false;
         m_deviceId = k_unTrackedDeviceIndexInvalid;
+        m_container = k_ulInvalidPropertyContainer;
+        m_haptic = k_ulInvalidInputComponentHandle;
+        m_hasPrevInput = false;
     }
 
     void EnterStandby() override {}
@@ -1752,13 +1936,13 @@ public:
     void UpdatePosition(float x, float y, float z) {
         std::lock_guard<std::mutex> lk(m_mutex);
         vr::HmdQuaternion_t q = m_interp.currQuat;
-        m_interp.OnKinectSample(x, y, z, q, false, true, 6.0f);
+        m_interp.OnKinectSample(x, y, z, q, false, true, 11.0f);
     }
 
     void UpdatePose(float x, float y, float z, float qw, float qx, float qy, float qz, bool isInferred = false) {
         std::lock_guard<std::mutex> lk(m_mutex);
         vr::HmdQuaternion_t q = { (double)qw, (double)qx, (double)qy, (double)qz };
-        m_interp.OnKinectSample(x, y, z, q, isInferred, true, 6.0f);
+        m_interp.OnKinectSample(x, y, z, q, isInferred, true, 11.0f);
     }
 
     void HoldPoseZeroVel() {
@@ -1766,10 +1950,27 @@ public:
         m_interp.ZeroVelocity();
     }
 
-    void UpdateFromXInput(const XINPUT_STATE& state, bool isLeft) {
-        if (!m_activated || m_deviceId == k_unTrackedDeviceIndexInvalid) return;
+    void UpdateFromXInput(const XINPUT_STATE& physicalState, bool isLeft, int slot) {
+        std::lock_guard<std::mutex> inputLock(m_inputMutex);
+        if (!m_activated || m_deviceId.load() == k_unTrackedDeviceIndexInvalid) return;
         auto vrinput = VRDriverInput();
         if (!vrinput) return;
+
+        // XInput's packet number is per device, not a global revision. A
+        // disconnected source must also release held OpenVR inputs.
+        const XINPUT_STATE neutral{};
+        const XINPUT_STATE& state = slot < 0 ? neutral : physicalState;
+        const uint64_t mapVer = g_padMapVersion.load(std::memory_order_acquire);
+        const bool force = !m_hasPrevInput || slot != m_prevInputSlot;
+        const auto& pad = state.Gamepad;
+        const auto& previous = m_prevInput.Gamepad;
+        if (!force && state.dwPacketNumber == m_prevInput.dwPacketNumber && mapVer == m_prevMapVersion &&
+            pad.wButtons == previous.wButtons && pad.bLeftTrigger == previous.bLeftTrigger &&
+            pad.bRightTrigger == previous.bRightTrigger && pad.sThumbLX == previous.sThumbLX &&
+            pad.sThumbLY == previous.sThumbLY && pad.sThumbRX == previous.sThumbRX &&
+            pad.sThumbRY == previous.sThumbRY) {
+            return;
+        }
 
         float lt = state.Gamepad.bLeftTrigger  / 255.0f;
         float rt = state.Gamepad.bRightTrigger / 255.0f;
@@ -1839,51 +2040,98 @@ public:
         bool joyTouch = joyClick || fabsf(sx) > 0.12f || fabsf(sy) > 0.12f;
         double now = 0.0;
 
-        if (m_triggerAxis)    vrinput->UpdateScalarComponent(m_triggerAxis, trig, now);
-        if (m_trigger)        vrinput->UpdateBooleanComponent(m_trigger, trig > 0.5f, now);
-        if (m_triggerTouch)   vrinput->UpdateBooleanComponent(m_triggerTouch, trig > 0.1f, now);
-        if (m_grip)           vrinput->UpdateBooleanComponent(m_grip, grip, now);
-        if (m_gripTouch)      vrinput->UpdateBooleanComponent(m_gripTouch, grip, now);
-        if (m_gripValue)      vrinput->UpdateScalarComponent(m_gripValue, grip ? 1.0f : 0.0f, now);
-        if (m_gripForce)      vrinput->UpdateScalarComponent(m_gripForce, grip ? 1.0f : 0.0f, now);
-        if (m_joyX)           vrinput->UpdateScalarComponent(m_joyX, sx, now);
-        if (m_joyY)           vrinput->UpdateScalarComponent(m_joyY, sy, now);
-        if (m_joyClick)       vrinput->UpdateBooleanComponent(m_joyClick, joyClick, now);
-        if (m_joyTouch)       vrinput->UpdateBooleanComponent(m_joyTouch, joyTouch, now);
-        if (m_joyLegacyX)     vrinput->UpdateScalarComponent(m_joyLegacyX, sx, now);
-        if (m_joyLegacyY)     vrinput->UpdateScalarComponent(m_joyLegacyY, sy, now);
-        if (m_joyLegacyClick) vrinput->UpdateBooleanComponent(m_joyLegacyClick, joyClick, now);
-        if (m_joyLegacyTouch) vrinput->UpdateBooleanComponent(m_joyLegacyTouch, joyTouch, now);
-        if (m_btnA)           vrinput->UpdateBooleanComponent(m_btnA, bA, now);
-        if (m_btnATouch)      vrinput->UpdateBooleanComponent(m_btnATouch, bA, now);
-        if (m_btnB)           vrinput->UpdateBooleanComponent(m_btnB, bB, now);
-        if (m_btnBTouch)      vrinput->UpdateBooleanComponent(m_btnBTouch, bB, now);
-        if (m_btnX)           vrinput->UpdateBooleanComponent(m_btnX, bA, now);
-        if (m_btnXTouch)      vrinput->UpdateBooleanComponent(m_btnXTouch, bA, now);
-        if (m_btnY)           vrinput->UpdateBooleanComponent(m_btnY, bB, now);
-        if (m_btnYTouch)      vrinput->UpdateBooleanComponent(m_btnYTouch, bB, now);
-        if (m_system)         vrinput->UpdateBooleanComponent(m_system, sys, now);
-        if (m_systemTouch)    vrinput->UpdateBooleanComponent(m_systemTouch, sys, now);
+        const bool trigClick = trig > 0.5f;
+        const bool trigTouch = trig > 0.1f;
+        if (force || trig != m_prevTrig) {
+            if (m_triggerAxis) vrinput->UpdateScalarComponent(m_triggerAxis, trig, now);
+            m_prevTrig = trig;
+        }
+        if (force || trigClick != m_prevTrigClick) {
+            if (m_trigger) vrinput->UpdateBooleanComponent(m_trigger, trigClick, now);
+            m_prevTrigClick = trigClick;
+        }
+        if (force || trigTouch != m_prevTrigTouch) {
+            if (m_triggerTouch) vrinput->UpdateBooleanComponent(m_triggerTouch, trigTouch, now);
+            m_prevTrigTouch = trigTouch;
+        }
+        if (force || grip != m_prevGrip) {
+            if (m_grip)      vrinput->UpdateBooleanComponent(m_grip, grip, now);
+            if (m_gripTouch) vrinput->UpdateBooleanComponent(m_gripTouch, grip, now);
+            if (m_gripValue) vrinput->UpdateScalarComponent(m_gripValue, grip ? 1.0f : 0.0f, now);
+            if (m_gripForce) vrinput->UpdateScalarComponent(m_gripForce, grip ? 1.0f : 0.0f, now);
+            m_prevGrip = grip;
+        }
+        if (force || sx != m_prevSx) {
+            if (m_joyX)       vrinput->UpdateScalarComponent(m_joyX, sx, now);
+            if (m_joyLegacyX) vrinput->UpdateScalarComponent(m_joyLegacyX, sx, now);
+            m_prevSx = sx;
+        }
+        if (force || sy != m_prevSy) {
+            if (m_joyY)       vrinput->UpdateScalarComponent(m_joyY, sy, now);
+            if (m_joyLegacyY) vrinput->UpdateScalarComponent(m_joyLegacyY, sy, now);
+            m_prevSy = sy;
+        }
+        if (force || joyClick != m_prevJoyClick) {
+            if (m_joyClick)       vrinput->UpdateBooleanComponent(m_joyClick, joyClick, now);
+            if (m_joyLegacyClick) vrinput->UpdateBooleanComponent(m_joyLegacyClick, joyClick, now);
+            m_prevJoyClick = joyClick;
+        }
+        if (force || joyTouch != m_prevJoyTouch) {
+            if (m_joyTouch)       vrinput->UpdateBooleanComponent(m_joyTouch, joyTouch, now);
+            if (m_joyLegacyTouch) vrinput->UpdateBooleanComponent(m_joyLegacyTouch, joyTouch, now);
+            m_prevJoyTouch = joyTouch;
+        }
+        if (force || bA != m_prevBtnA) {
+            if (m_btnA)      vrinput->UpdateBooleanComponent(m_btnA, bA, now);
+            if (m_btnATouch) vrinput->UpdateBooleanComponent(m_btnATouch, bA, now);
+            if (m_btnX)      vrinput->UpdateBooleanComponent(m_btnX, bA, now);
+            if (m_btnXTouch) vrinput->UpdateBooleanComponent(m_btnXTouch, bA, now);
+            m_prevBtnA = bA;
+        }
+        if (force || bB != m_prevBtnB) {
+            if (m_btnB)      vrinput->UpdateBooleanComponent(m_btnB, bB, now);
+            if (m_btnBTouch) vrinput->UpdateBooleanComponent(m_btnBTouch, bB, now);
+            if (m_btnY)      vrinput->UpdateBooleanComponent(m_btnY, bB, now);
+            if (m_btnYTouch) vrinput->UpdateBooleanComponent(m_btnYTouch, bB, now);
+            m_prevBtnB = bB;
+        }
+        if (force || sys != m_prevSys) {
+            if (m_system)      vrinput->UpdateBooleanComponent(m_system, sys, now);
+            if (m_systemTouch) vrinput->UpdateBooleanComponent(m_systemTouch, sys, now);
+            m_prevSys = sys;
+        }
+        m_prevInputSlot = slot;
+        m_prevInput = state;
+        m_prevMapVersion = mapVer;
+        m_hasPrevInput = true;
     }
 
     bool IsActivated() const { return m_activated; }
-    uint32_t GetDeviceId() const { return m_deviceId; }
-    PropertyContainerHandle_t GetContainer() const { return m_container; }
-    VRInputComponentHandle_t GetHapticHandle() const { return m_haptic; }
+    uint32_t GetDeviceId() const { return m_deviceId.load(); }
+    PropertyContainerHandle_t GetContainer() const { return m_container.load(); }
+    VRInputComponentHandle_t GetHapticHandle() const { return m_haptic.load(); }
 
 private:
     ETrackedControllerRole m_role;
-    uint32_t m_deviceId = k_unTrackedDeviceIndexInvalid;
-    PropertyContainerHandle_t m_container = k_ulInvalidPropertyContainer;
+    std::atomic<uint32_t> m_deviceId{k_unTrackedDeviceIndexInvalid};
+    std::atomic<PropertyContainerHandle_t> m_container{k_ulInvalidPropertyContainer};
     std::atomic<bool> m_activated{false};
     std::mutex m_mutex;
     PoseInterpolator m_interp;
+    std::mutex m_inputMutex; // Input component handles and cache; also held during activation.
     VRInputComponentHandle_t m_trigger = 0, m_triggerTouch = 0, m_grip = 0, m_gripTouch = 0;
     VRInputComponentHandle_t m_btnA = 0, m_btnATouch = 0, m_btnB = 0, m_btnBTouch = 0, m_system = 0, m_systemTouch = 0;
     VRInputComponentHandle_t m_btnX = 0, m_btnXTouch = 0, m_btnY = 0, m_btnYTouch = 0;
     VRInputComponentHandle_t m_joyClick = 0, m_joyTouch = 0, m_joyLegacyClick = 0, m_joyLegacyTouch = 0;
     VRInputComponentHandle_t m_triggerAxis = 0, m_gripValue = 0, m_gripForce = 0, m_joyX = 0, m_joyY = 0, m_joyLegacyX = 0, m_joyLegacyY = 0;
-    VRInputComponentHandle_t m_haptic = 0;
+    std::atomic<VRInputComponentHandle_t> m_haptic{k_ulInvalidInputComponentHandle};
+    bool m_hasPrevInput = false;
+    int m_prevInputSlot = -1;
+    XINPUT_STATE m_prevInput{};
+    uint64_t m_prevMapVersion = 0;
+    float m_prevTrig = 0.0f, m_prevSx = 0.0f, m_prevSy = 0.0f;
+    bool m_prevTrigClick = false, m_prevTrigTouch = false, m_prevGrip = false;
+    bool m_prevJoyClick = false, m_prevJoyTouch = false, m_prevBtnA = false, m_prevBtnB = false, m_prevSys = false;
 };
 
 // ════════════════════════════════════════════════════════════════════
@@ -1919,6 +2167,7 @@ public:
     void Deactivate() override {
         m_activated = false;
         m_deviceId = k_unTrackedDeviceIndexInvalid;
+        m_container = k_ulInvalidPropertyContainer;
     }
 
     void EnterStandby() override {}
@@ -2004,7 +2253,7 @@ public:
     }
 
     bool IsActivated() const { return m_activated; }
-    uint32_t GetDeviceId() const { return m_deviceId; }
+    uint32_t GetDeviceId() const { return m_deviceId.load(); }
 
 private:
     std::string m_serial;
@@ -2014,7 +2263,7 @@ private:
     MeasuredKinectLeg m_leg;
     bool m_xyzStrict=false;
     uint64_t m_xyzLastMeasured=0;
-    uint32_t m_deviceId = k_unTrackedDeviceIndexInvalid;
+    std::atomic<uint32_t> m_deviceId{k_unTrackedDeviceIndexInvalid};
     PropertyContainerHandle_t m_container = k_ulInvalidPropertyContainer;
     std::atomic<bool> m_activated{false};
     std::atomic<bool> m_tracked{false};
@@ -2054,6 +2303,7 @@ public:
     void Deactivate() override {
         m_activated = false;
         m_deviceId = k_unTrackedDeviceIndexInvalid;
+        m_container = k_ulInvalidPropertyContainer;
     }
 
     void EnterStandby() override {}
@@ -2087,10 +2337,10 @@ public:
     }
 
     bool IsActivated() const { return m_activated; }
-    uint32_t GetDeviceId() const { return m_deviceId; }
+    uint32_t GetDeviceId() const { return m_deviceId.load(); }
 
 private:
-    uint32_t m_deviceId = k_unTrackedDeviceIndexInvalid;
+    std::atomic<uint32_t> m_deviceId{k_unTrackedDeviceIndexInvalid};
     PropertyContainerHandle_t m_container = k_ulInvalidPropertyContainer;
     std::atomic<bool> m_activated{false};
     std::atomic<bool> m_connected{true};
@@ -2119,7 +2369,6 @@ static std::atomic<float> g_telemPitch{0.0f};
 static std::atomic<float> g_telemRoll{0.0f};
 static std::atomic<bool>  g_kinectTracking{false};
 static std::atomic<bool>  g_kinectMirror{false};
-static INuiSensor*        g_kinectSensor = nullptr;
 static std::atomic<long>  g_kinectTiltAngle{0};
 static std::atomic<long>  g_targetTiltAngle{-999};
 static std::atomic<bool>  g_kinectSeated{false};
@@ -2148,10 +2397,15 @@ static bool SaveFbtOffsetsLocked(const vrfusion::FbtOffsets& offsets) {
 static bool FbtDiagnosticFresh(uint64_t now) { return KinectObservationFresh(g_fbtDiagnostic.time,now,150); }
 static vrfusion::FbtAuto g_fbtAuto;
 static vrfusion::FbtFreeze g_fbtFreeze;
+static std::atomic<bool> g_fbtFreezeActive{false};
+static void SyncFbtFreezeActiveLocked() {
+    g_fbtFreezeActive.store(g_fbtFreeze.status == vrfusion::FbtFreezeStatus::Frozen, std::memory_order_release);
+}
 static bool TryFrozenFbtPose(size_t index,vr::DriverPose_t& pose) {
-    if(!g_running.load()) return false;
+    if(!g_running.load(std::memory_order_relaxed)||!g_fbtFreezeActive.load(std::memory_order_acquire)) return false;
     std::lock_guard<std::mutex> lock(g_fbtMutex);
     g_fbtFreeze.Tick(GetTickCount64());
+    SyncFbtFreezeActiveLocked();
     vrfusion::FbtFrozenPose resolved{};
     if(!g_fbtFreeze.Resolve(index,g_fbtProfile,g_fbtOffsets,resolved)) return false;
     pose.poseIsValid=true;pose.result=TrackingResult_Running_OK;
@@ -2161,9 +2415,10 @@ static bool TryFrozenFbtPose(size_t index,vr::DriverPose_t& pose) {
     return true;
 }
 static bool TryFrozenDesktopPose(size_t index,vr::DriverPose_t& pose) {
-    if(!g_running.load())return false;
+    if(!g_running.load(std::memory_order_relaxed)||!g_fbtFreezeActive.load(std::memory_order_acquire)) return false;
     std::lock_guard<std::mutex> lock(g_fbtMutex);
     g_fbtFreeze.Tick(GetTickCount64());
+    SyncFbtFreezeActiveLocked();
     vrfusion::FbtFrozenPose resolved{};
     if(!g_fbtFreeze.ResolveDesktop(index,resolved))return false;
     pose={};pose.deviceIsConnected=true;pose.poseIsValid=true;pose.result=TrackingResult_Running_OK;
@@ -2186,7 +2441,7 @@ static void LoadFbtProfile() {
     std::lock_guard<std::mutex> lock(g_fbtMutex);
     g_fbtProfile = {};
     if (error == VRSettingsError_None) vrfusion::ParseFbtProfile(value, g_fbtProfile);
-    g_fbtAuto = {}; g_fbtFreeze.Release();
+    g_fbtAuto = {}; g_fbtFreeze.Release(); SyncFbtFreezeActiveLocked();
     char offsets[192]{};
     error=VRSettingsError_None;
     VRSettings()->GetString("driver_vrfusion","fbt_offsets_cm_v1",offsets,sizeof(offsets),&error);
@@ -2195,7 +2450,6 @@ static void LoadFbtProfile() {
 }
 static std::atomic<bool>  g_kinectAutoTilt{true};
 static std::atomic<bool>  g_kinectMotorLocked{false};
-static std::mutex         g_kinectSensorMutex;
 static HANDLE             g_hKinectSkelEvent = nullptr;
 
 // ════════════════════════════════════════════════════════════════════
@@ -2211,7 +2465,7 @@ static void ResetPhoneImuSessionLocked(uint64_t now) {
     // The launcher restores the new phone's validated preferences after binding.
     g_viewportIpdShift.store(0);
     SetKinectCameraMode(0);
-    { std::lock_guard<std::mutex> lock(g_phoneIpMutex); g_phoneSenderIp.clear(); }
+    { std::lock_guard<std::mutex> lock(g_phoneIpMutex); g_phoneSenderIp.clear(); g_phoneIpResetGen.fetch_add(1); }
     g_telemYaw=0; g_telemPitch=0; g_telemRoll=0;
     if(g_hmd) {
         g_hmd->ResetPhoneImu();
@@ -2223,12 +2477,38 @@ static void ResetPhoneImuSessionLocked(uint64_t now) {
 static void ExpirePhoneImuSessionLocked(uint64_t now) {
     if(g_imuSession.Expire(now)) ResetPhoneImuSessionLocked(now);
 }
-static void UdpReceiverThread() {
-    WSADATA wsa;
-    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return;
+static bool AuthorizePhoneCommandLocked(uint32_t source, bool local, uint64_t now) {
+    ExpirePhoneImuSessionLocked(now);
+    if (!local && !g_imuSession.Allows(source, now)) {
+        ++g_imuSession.cmdRejected;
+        return false;
+    }
+    return true;
+}
 
+// Expiry resets these settings on the UDP worker. Keep the authorization
+// and display mutation in the same lease critical section; send the ACK later.
+static std::string HandleDisplayCommand(const vrfusion::DisplayCommand& display, uint32_t source, bool local) {
+    std::lock_guard<std::mutex> sessionLock(g_imuSessionMutex);
+    if (!AuthorizePhoneCommandLocked(source, local, GetTickCount64())) return "ERROR:imu-session-not-selected";
+    if (!display.valid) return "ERROR:invalid-display-setting";
+    if (display.kind == vrfusion::DisplayCommandKind::Shift) {
+        g_viewportIpdShift.store(display.value);
+        return "OK:IPD_SHIFT="+std::to_string(display.value);
+    }
+    if (display.kind == vrfusion::DisplayCommandKind::Query) {
+        const auto camera=GetKinectCameraSnapshot();
+        return vrfusion::FormatDisplayControls(g_viewportIpdShift.load(), camera.mode, camera.frameAgeMs>=0);
+    }
+    int applied=0;
+    if (RequestKinectCameraMode(display.kind == vrfusion::DisplayCommandKind::ToggleCamera ? -1 : display.value, applied))
+        return "OK:CAM_MODE="+std::to_string(applied);
+    return "ERROR:camera-unavailable";
+}
+
+static void UdpReceiverThread() {
     SOCKET sock = socket(AF_INET, SOCK_DGRAM, 0);
-    if (sock == INVALID_SOCKET) { WSACleanup(); return; }
+    if (sock == INVALID_SOCKET) return;
     int optval = 1;
     setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, (char*)&optval, sizeof(optval));
 
@@ -2240,12 +2520,13 @@ static void UdpReceiverThread() {
     if (bind(sock, (sockaddr*)&addr, sizeof(addr)) == SOCKET_ERROR ||
         setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, (char*)&timeout, sizeof(timeout)) == SOCKET_ERROR) {
         closesocket(sock);
-        WSACleanup();
         return;
     }
 
     char buf[256];
     sockaddr_in fromAddr{};
+    ULONG lastIpNet = 0;
+    uint64_t lastIpResetGen = g_phoneIpResetGen.load();
     while (g_running) {
         int fromLen = sizeof(fromAddr);
         const int bytes = recvfrom(sock, buf, sizeof(buf), 0, (sockaddr*)&fromAddr, &fromLen);
@@ -2262,11 +2543,16 @@ static void UdpReceiverThread() {
         if (!accepted) { if(bytes>0) ++g_imuSession.rejected; continue; }
         ++g_imuSession.accepted;
 
-        char ipStr[64] = {0};
-        inet_ntop(AF_INET, &fromAddr.sin_addr, ipStr, sizeof(ipStr));
-        if (ipStr[0] != '\0') {
-            std::lock_guard<std::mutex> lock(g_phoneIpMutex);
-            g_phoneSenderIp = ipStr;
+        const uint64_t curResetGen = g_phoneIpResetGen.load();
+        if (curResetGen != lastIpResetGen || fromAddr.sin_addr.s_addr != lastIpNet) {
+            char ipStr[64] = {0};
+            inet_ntop(AF_INET, &fromAddr.sin_addr, ipStr, sizeof(ipStr));
+            if (ipStr[0] != '\0') {
+                std::lock_guard<std::mutex> lock(g_phoneIpMutex);
+                g_phoneSenderIp = ipStr;
+            }
+            lastIpNet = fromAddr.sin_addr.s_addr;
+            lastIpResetGen = curResetGen;
         }
         g_lastImuPacketTime.store(receivedMs); // legacy radar/STAT liveness, never the pose's clock
         if (g_hmd->IsActivated()) {
@@ -2280,7 +2566,6 @@ static void UdpReceiverThread() {
     }
 
     closesocket(sock);
-    WSACleanup();
 }
 
 // ════════════════════════════════════════════════════════════════════
@@ -2370,6 +2655,20 @@ static void SafeReleaseImageFrame(INuiSensor* s, HANDLE hStream, NUI_IMAGE_FRAME
 //  Matches Microsoft Developer Toolkit NuiTiltAngleViewer architecture
 //  Prevents PC reboots, USB controller stalls and power supply trips
 // ════════════════════════════════════════════════════════════════════
+// A completed move owns only the request it observed, not a newer target.
+static void CompleteKinectTiltRequest(std::atomic<long>& pending, long requested) {
+    pending.compare_exchange_strong(requested, -999L);
+}
+
+static bool QueueKinectAutoTilt(std::atomic<long>& pending, long target) {
+    long idle = -999L;
+    return pending.compare_exchange_strong(idle, target);
+}
+
+static void RecordKinectTiltCommandResult(std::atomic<long>& angle, long target, bool accepted) {
+    if (accepted) angle.store(target);
+}
+
 static void KinectElevationThread(INuiSensor* sensor) {
     if (!sensor) return;
 
@@ -2389,7 +2688,8 @@ static void KinectElevationThread(INuiSensor* sensor) {
     auto lastAccCheck = std::chrono::steady_clock::now();
 
     while (g_running) {
-        long target = g_targetTiltAngle.load();
+        const long requested = g_targetTiltAngle.load();
+        long target = requested;
         long current = g_kinectTiltAngle.load();
 
         if (target != -999 && !g_kinectMotorLocked.load()) {
@@ -2398,8 +2698,7 @@ static void KinectElevationThread(INuiSensor* sensor) {
 
             if (target != current) {
                 // Direct smooth motion to target angle in one single sweep
-                SafeSetElevation(sensor, target);
-                g_kinectTiltAngle.store(target);
+                RecordKinectTiltCommandResult(g_kinectTiltAngle, target, SafeSetElevation(sensor, target));
 
                 // Wait for hardware motor rotation to finish and electrical current to settle
                 long diff = std::abs(target - current);
@@ -2414,7 +2713,7 @@ static void KinectElevationThread(INuiSensor* sensor) {
                     g_kinectTiltAngle.store(phys);
                 }
             }
-            g_targetTiltAngle.store(-999);
+            CompleteKinectTiltRequest(g_targetTiltAngle, requested);
             lastAccCheck = std::chrono::steady_clock::now();
         } else {
             // Idle state: read accelerometer and angle at most once every 5 seconds
@@ -2456,11 +2755,6 @@ static void KinectThread() {
             sensor->Release();
             return;
         }
-    }
-
-    {
-        std::lock_guard<std::mutex> lk(g_kinectSensorMutex);
-        g_kinectSensor = sensor;
     }
 
     sensor->NuiSetForceInfraredEmitterOff(FALSE);
@@ -2522,17 +2816,34 @@ static void KinectThread() {
     uint32_t radarSeq = 0;
     bool lastLegSeated = g_kinectSeated.load();
     auto lastRadarSend = std::chrono::steady_clock::now();
-    std::vector<uint8_t> cameraScratch(vrfusion::kCameraRgbaBytes);
-    const auto publishCamera = [&](uint64_t selection, std::chrono::steady_clock::time_point acquired) {
+    std::array<std::shared_ptr<std::vector<uint8_t>>, 4> camPool;
+    for (auto& slot : camPool) slot = std::make_shared<std::vector<uint8_t>>(vrfusion::kCameraRgbaBytes);
+    const auto acquireCamSlot = [&]() -> std::shared_ptr<std::vector<uint8_t>> {
+        for (auto& slot : camPool) {
+            if (slot.use_count() == 1) return slot;
+        }
+        return std::make_shared<std::vector<uint8_t>>(vrfusion::kCameraRgbaBytes);
+    };
+    const auto publishCamera = [&](uint64_t selection, std::chrono::steady_clock::time_point acquired,
+                                   std::shared_ptr<const std::vector<uint8_t>> frame) {
         {
             std::lock_guard<std::mutex> lk(g_kinectCamMutex);
             if (g_kinectCamSelection.load() != selection ||
                 (vrfusion::CameraMode(selection) == 0 && !g_kinectCamPipeActive.load())) return;
-            g_kinectCamFrame.swap(cameraScratch);
+            g_kinectCamFrame = std::move(frame);
             g_kinectCamStamp = {selection, g_kinectCamStamp.sequence + 1, acquired};
         }
         g_kinectCamCv.notify_all();
     };
+
+    float s_lastFloorPlane[4] = { 0.0f, 1.0f, 0.0f, 1.0f };
+    bool s_hasLastFloor = false;
+    auto s_lastTiltTime = std::chrono::steady_clock::now();
+    bool s_isFacingBack = false;
+    int s_flipConfirmFrames = 0;
+    float s_validPelvF[3] = { 0.0f, 0.0f, -1.0f };
+    vr::HmdQuaternion_t s_validWaistQ{ 1.0, 0.0, 0.0, 0.0 };
+    vr::HmdQuaternion_t s_validChestQ{ 1.0, 0.0, 0.0, 0.0 };
 
     while (g_running) {
         const auto cameraStatusNow=std::chrono::steady_clock::now();
@@ -2556,9 +2867,6 @@ static void KinectThread() {
             SafeEnableSkeleton(sensor, g_hKinectSkelEvent, flags);
         }
 
-        static float s_lastFloorPlane[4] = { 0.0f, 1.0f, 0.0f, 1.0f };
-        static bool  s_hasLastFloor = false;
-
         if (WaitForSingleObject(g_hKinectSkelEvent, 200) == WAIT_OBJECT_0) {
             NUI_SKELETON_FRAME frame{};
             if (SafeGetSkeletonFrame(sensor, 100, &frame)) {
@@ -2579,7 +2887,8 @@ static void KinectThread() {
 
                 if (g_baseStation) {
                     float camY = floorBasis.distance + heightOffset;
-                    float cz = (g_kinectCenterZ > 0.1f) ? g_kinectCenterZ : 2.0f;
+                    const float curCenterZ = g_kinectCenterZ.load();
+                    float cz = (curCenterZ > 0.1f) ? curCenterZ : 2.0f;
                     float pitchRad = g_kinectPitch.load() * 0.01745329f;
                     vr::HmdQuaternion_t camQ = MakeQuatFromAxes(-1.0f,0.0f,0.0f,0.0f,std::cos(pitchRad),-std::sin(pitchRad));
                     if(floorBasis.measured) {
@@ -2595,7 +2904,7 @@ static void KinectThread() {
                     return floorBasis.Vector({a.x-b.x,a.y-b.y,a.z-b.z},mirror);
                 };
                 auto pointOf = [&](const Vector4& p) {
-                    return floorBasis.Point({p.x,p.y,p.z},mirror,g_kinectCenterZ,heightOffset);
+                    return floorBasis.Point({p.x,p.y,p.z},mirror,g_kinectCenterZ.load(),heightOffset);
                 };
                 auto floorYOf = [&](const Vector4& pt) {return pointOf(pt).y;};
 
@@ -2625,9 +2934,9 @@ static void KinectThread() {
                         auto st_lelbow = skel.eSkeletonPositionTrackingState[NUI_SKELETON_POSITION_ELBOW_LEFT];
                         auto st_relbow = skel.eSkeletonPositionTrackingState[NUI_SKELETON_POSITION_ELBOW_RIGHT];
 
-                        g_lastHeadZ = head.z;
-                        if (g_kinectCenterZ <= 0.1f && head.z > 0.5f) {
-                            g_kinectCenterZ = head.z;
+                        g_lastHeadZ.store(head.z);
+                        if (g_kinectCenterZ.load() <= 0.1f && head.z > 0.5f) {
+                            g_kinectCenterZ.store(head.z);
                         }
 
                         // ─── Auto-Tilt: Single-Target Body Midpoint Centering with Deadband & Cooldown ───
@@ -2654,7 +2963,6 @@ static void KinectThread() {
                             float midAngleDeg = atan2(midY, zDist) * 57.29578f;
 
                             // Cooldown: at least 4.0 seconds between motor moves to prevent any oscillation
-                            static auto s_lastTiltTime = std::chrono::steady_clock::now();
                             auto nowTilt = std::chrono::steady_clock::now();
                             auto timeSinceLastTilt = std::chrono::duration_cast<std::chrono::milliseconds>(nowTilt - s_lastTiltTime).count();
 
@@ -2675,8 +2983,7 @@ static void KinectThread() {
                                     if (desiredAngle < -27L) desiredAngle = -27L;
                                     if (desiredAngle > 27L) desiredAngle = 27L;
 
-                                    if (desiredAngle != cur) {
-                                        g_targetTiltAngle.store(desiredAngle);
+                                    if (desiredAngle != cur && QueueKinectAutoTilt(g_targetTiltAngle, desiredAngle)) {
                                         s_lastTiltTime = nowTilt;
                                     }
                                     tiltUpFrames = 0;
@@ -2709,9 +3016,6 @@ static void KinectThread() {
 
 
                         // ── 2.1 Back-Facing Auto-Flip (180 deg) & 2.4 Auto Yaw-Drift Fix ──
-                        static bool s_isFacingBack = false;
-                        static int  s_flipConfirmFrames = 0;
-
                         float hmdFwdX = 0.0f, hmdFwdY = 0.0f, hmdFwdZ = -1.0f;
                         double hmdGyroMag = 0.0;
                         bool hmdLive = false;
@@ -2726,14 +3030,18 @@ static void KinectThread() {
                         float hmdUnitX = hmdHorizValid ? (hmdFwdX / hmdXZLen) : 0.0f;
                         float hmdUnitZ = hmdHorizValid ? (hmdFwdZ / hmdXZLen) : -1.0f;
 
-                        // Raw Kinect upper-body forward before swap (Up=+Y x Right => (+Rz, -Rx) in OpenVR -Z forward)
-                        const auto rawShoulderRight=vecOf(rshoulder,lshoulder);
+                        // Raw Kinect upper-body forward before swap, ALWAYS unmirrored so mirror mode
+                        // never flips rawShRx alone and falsely triggers back-facing joint swapping.
+                        const auto rawShoulderRight = floorBasis.Vector(
+                            {rshoulder.x - lshoulder.x, rshoulder.y - lshoulder.y, rshoulder.z - lshoulder.z}, false);
+                        const float rawShHorizLen = std::hypot(rawShoulderRight.x, rawShoulderRight.z);
                         float rawShRx = rawShoulderRight.x;
                         float rawShRz = rawShoulderRight.z;
                         float rawBodyFwdX = rawShRz;
                         float rawBodyFwdZ = -rawShRx;
-                        if (std::abs(rshoulder.x - lshoulder.x) < 0.20f) {
-                            const auto rawHipRight=vecOf(rhip,lhip);
+                        if (rawShHorizLen < 0.20f) {
+                            const auto rawHipRight = floorBasis.Vector(
+                                {rhip.x - lhip.x, rhip.y - lhip.y, rhip.z - lhip.z}, false);
                             rawBodyFwdX += rawHipRight.z;
                             rawBodyFwdZ -= rawHipRight.x;
                         }
@@ -2749,7 +3057,7 @@ static void KinectThread() {
                         if (hmdHorizValid && hmdLive &&
                             st_lsh == NUI_SKELETON_POSITION_TRACKED &&
                             st_rsh == NUI_SKELETON_POSITION_TRACKED &&
-                            std::abs(rshoulder.x - lshoulder.x) > 0.18f)
+                            rawShHorizLen > 0.18f)
                         {
                             float dot = rawBodyFwdX * hmdUnitX + rawBodyFwdZ * hmdUnitZ;
                             if (!s_isFacingBack) {
@@ -2792,16 +3100,17 @@ static void KinectThread() {
                             st_lsh == NUI_SKELETON_POSITION_TRACKED &&
                             st_rsh == NUI_SKELETON_POSITION_TRACKED &&
                             st_head == NUI_SKELETON_POSITION_TRACKED &&
-                            std::abs(rshoulder.x - lshoulder.x) > 0.24f &&
+                            rawShHorizLen > 0.24f &&
                             hmdGyroMag < 0.08f && std::abs(hmdFwdY) < 0.50f && hmdHorizValid)
                         {
                             float bYaw = std::atan2(-rawBodyFwdX, -rawBodyFwdZ);
                             float hYaw = std::atan2(-hmdUnitX, -hmdUnitZ);
-                            float yawErr = bYaw - hYaw;
-                            while (yawErr >  3.14159265f) yawErr -= 6.28318530f;
-                            while (yawErr < -3.14159265f) yawErr += 6.28318530f;
+                            float yawErr = std::remainder(bYaw - hYaw, 6.283185307179586f);
                             if (std::abs(yawErr) < 0.22f) {
-                                g_hmdYawCorrectionRad.store(g_hmdYawCorrectionRad.load() + yawErr * 0.004f);
+                                float nextYaw = g_hmdYawCorrectionRad.load() + yawErr * 0.004f;
+                                if (nextYaw > 0.35f) nextYaw = 0.35f;
+                                if (nextYaw < -0.35f) nextYaw = -0.35f;
+                                g_hmdYawCorrectionRad.store(nextYaw);
                             }
                         }
 
@@ -2835,9 +3144,6 @@ static void KinectThread() {
                         };
 
                         // ── 2.2 INFERRED Joint Protection (side-turn +-90 deg) ──
-                        static float s_validPelvF[3] = { 0.0f, 0.0f, -1.0f };
-                        static vr::HmdQuaternion_t s_validWaistQ{ 1.0, 0.0, 0.0, 0.0 };
-                        static vr::HmdQuaternion_t s_validChestQ{ 1.0, 0.0, 0.0, 0.0 };
 
                         // 1. Waist (Pelvis) 3D orientation with hipConf check
                         const auto hipRight=vecOf(rhip,lhip), hipUp=vecOf(chest,hip);
@@ -2967,7 +3273,7 @@ static void KinectThread() {
 
                         const bool headMeasured = HasMeasuredHeadPosition(st_head == NUI_SKELETON_POSITION_TRACKED, hx, hy, hz);
                         if (headMeasured) {
-                            lastMeasuredRadarHeadMs = GetTickCount64(); lastRadarMirror=mirror; lastRadarCenterZ=g_kinectCenterZ;
+                            lastMeasuredRadarHeadMs = GetTickCount64(); lastRadarMirror=mirror; lastRadarCenterZ=g_kinectCenterZ.load();
                             radarSkeleton.Observe({hx, hy, hz}, {lhx, lhy, lhz},
                                 st_lhand == NUI_SKELETON_POSITION_TRACKED, {rhx, rhy, rhz},
                                 st_rhand == NUI_SKELETON_POSITION_TRACKED);
@@ -3012,11 +3318,11 @@ static void KinectThread() {
                                     && std::abs(lelbow.x-lshoulder.x) > .10f
                                     && std::abs(relbow.x-rshoulder.x) > .10f;
                                 std::array<vrfusion::FbtPoint3,8> avatarJoints{}, avatarProximal{};
-                                for (size_t i=0;i<8;i++) if (g_fbtAuto.avatarMode || i==1 || i>=4) {
-                                    valid = valid && measured[i];
-                                    lengths[i] = vrfusion::FbtLength(joints[i], proximal[i]);
+                                for (size_t jointIndex=0;jointIndex<8;jointIndex++) if (g_fbtAuto.avatarMode || jointIndex==1 || jointIndex>=4) {
+                                    valid = valid && measured[jointIndex];
+                                    lengths[jointIndex] = vrfusion::FbtLength(joints[jointIndex], proximal[jointIndex]);
                                     if (g_fbtAuto.avatarMode) {
-                                        avatarJoints[i]=upright(joints[i]); avatarProximal[i]=upright(proximal[i]);
+                                        avatarJoints[jointIndex]=upright(joints[jointIndex]); avatarProximal[jointIndex]=upright(proximal[jointIndex]);
                                     }
                                 }
                                 vrfusion::FbtAvatarPose avatarPose{};
@@ -3027,12 +3333,12 @@ static void KinectThread() {
                                     SaveFbtProfileLocked(candidate);
                             }
                             profile = g_fbtProfile; offsets=g_fbtOffsets; offsetRevision=g_fbtOffsetRevision;
-                            g_fbtFreeze.Tick(GetTickCount64()); freezeCapturing=g_fbtFreeze.status==vrfusion::FbtFreezeStatus::Capturing;
+                            g_fbtFreeze.Tick(GetTickCount64()); SyncFbtFreezeActiveLocked(); freezeCapturing=g_fbtFreeze.status==vrfusion::FbtFreezeStatus::Capturing;
                         }
                         const bool jointMeasured[]={hipMeasured,chestMeasured,tracked(st_lfoot),tracked(st_rfoot),
                             tracked(st_lknee),tracked(st_rknee),tracked(st_lelbow),tracked(st_relbow)};
                         auto unmirrored=[&](const Vector4& p) {
-                            const auto v=floorBasis.Point({p.x,p.y,p.z},false,g_kinectCenterZ,heightOffset);
+                            const auto v=floorBasis.Point({p.x,p.y,p.z},false,g_kinectCenterZ.load(),heightOffset);
                             return vrfusion::FbtPoint3{v.x,v.y,v.z};
                         };
                         vrfusion::FbtFrame pelvisFrame{},chestFrame{};
@@ -3053,20 +3359,20 @@ static void KinectThread() {
                         FbtDiagnosticSample diagnostic{}; diagnostic.time=GetTickCount64(); diagnostic.swapped=s_isFacingBack; diagnostic.mirror=mirror;
                         std::array<vrfusion::FbtPoint3,8> points{};
                         bool placementChanged[8]{};
-                        for(size_t i=0;i<8;i++) {
-                            const auto base=unmirrored(measured[i]?vrfusion::FbtPoint(joints[i],proximal[i],profile[i]):joints[i]);
+                        for(size_t jointIndex=0;jointIndex<8;jointIndex++) {
+                            const auto base=unmirrored(measured[jointIndex]?vrfusion::FbtPoint(joints[jointIndex],proximal[jointIndex],profile[jointIndex]):joints[jointIndex]);
                             bool applied=false;
-                            points[i]=vrfusion::ApplyFbtOffset(base,offsets[i],axes[i],axisValid[i]&&jointMeasured[i],applied,mirror);
-                            const unsigned bit=1u<<i;
-                            if(jointMeasured[i]&&vrfusion::FbtFinite(points[i])&&(i<2||i>5||!g_kinectSeated)) {
-                                diagnostic.joints|=bit; diagnostic.positions[i]=points[i];
-                                if(measured[i]) diagnostic.segments|=bit;
-                                if(axisValid[i]) diagnostic.frames|=bit;
+                            points[jointIndex]=vrfusion::ApplyFbtOffset(base,offsets[jointIndex],axes[jointIndex],axisValid[jointIndex]&&jointMeasured[jointIndex],applied,mirror);
+                            const unsigned bit=1u<<jointIndex;
+                            if(jointMeasured[jointIndex]&&vrfusion::FbtFinite(points[jointIndex])&&(jointIndex<2||jointIndex>5||!g_kinectSeated)) {
+                                diagnostic.joints|=bit; diagnostic.positions[jointIndex]=points[jointIndex];
+                                if(measured[jointIndex]) diagnostic.segments|=bit;
+                                if(axisValid[jointIndex]) diagnostic.frames|=bit;
                                 if(applied) diagnostic.applied|=bit;
-                                if(!profile[i]||measured[i]||vrfusion::HasFbtOffset(offsets[i])||lastOffsets[i]!=offsets[i]) diagnostic.targets|=bit;
+                                if(!profile[jointIndex]||measured[jointIndex]||vrfusion::HasFbtOffset(offsets[jointIndex])||lastOffsets[jointIndex]!=offsets[jointIndex]) diagnostic.targets|=bit;
                             }
-                            placementChanged[i]=lastOffsets[i]!=offsets[i] || ((lastAppliedOffsets&bit)!=(diagnostic.applied&bit))
-                                || (vrfusion::HasFbtOffset(offsets[i])&&(lastRoleMirror!=mirror||lastRoleSwapped!=s_isFacingBack));
+                            placementChanged[jointIndex]=lastOffsets[jointIndex]!=offsets[jointIndex] || ((lastAppliedOffsets&bit)!=(diagnostic.applied&bit))
+                                || (vrfusion::HasFbtOffset(offsets[jointIndex])&&(lastRoleMirror!=mirror||lastRoleSwapped!=s_isFacingBack));
                         }
                         lastOffsets=offsets; lastAppliedOffsets=diagnostic.applied; lastRoleMirror=mirror; lastRoleSwapped=s_isFacingBack;
                         const auto waistP=points[0], chestP=points[1], lfP=points[2], rfP=points[3],
@@ -3093,11 +3399,11 @@ static void KinectThread() {
                             valid=valid && std::abs(armL.y)<.19f && std::abs(armR.y)<.19f
                                 && vrfusion::FbtDot(armL,chestFrame.right)<-.10f && vrfusion::FbtDot(armR,chestFrame.right)>.10f;
                             auto copyQ=[](vr::HmdQuaternion_t q) {return vrfusion::FbtQuaternion{q.w,q.x,q.y,q.z};};
-                            for(size_t i=0;i<8;i++) {
-                                sample.joints[i]=unmirrored(joints[i]); sample.proximal[i]=unmirrored(proximal[i]);
-                                sample.legacyOrientation[i]=copyQ(legacy[i]);
-                                sample.proximalOrientation[i]=copyQ(i>=4?makeProximalQuat(i,legacy[i]):legacy[i]);
-                                valid=valid&&jointMeasured[i]&&measured[i]&&axisValid[i];
+                            for(size_t jointIndex=0;jointIndex<8;jointIndex++) {
+                                sample.joints[jointIndex]=unmirrored(joints[jointIndex]); sample.proximal[jointIndex]=unmirrored(proximal[jointIndex]);
+                                sample.legacyOrientation[jointIndex]=copyQ(legacy[jointIndex]);
+                                sample.proximalOrientation[jointIndex]=copyQ(jointIndex>=4?makeProximalQuat(jointIndex,legacy[jointIndex]):legacy[jointIndex]);
+                                valid=valid&&jointMeasured[jointIndex]&&measured[jointIndex]&&axisValid[jointIndex];
                             }
                             bool liveHead=false;
                             if(g_hmd&&g_ctrlLeft&&g_ctrlRight) {
@@ -3116,6 +3422,7 @@ static void KinectThread() {
                             std::lock_guard<std::mutex> lock(g_fbtMutex);
                             // Command thread may have canceled capture since the previous read.
                             g_fbtFreeze.Observe(diagnostic.time,valid,sample);
+                            SyncFbtFreezeActiveLocked();
                         }
                         if (g_trackerWaist) {
                             if ((configured(0)||placementChanged[0])&&!fresh(0)) g_trackerWaist->InvalidateOffsetPose();
@@ -3170,9 +3477,7 @@ static void KinectThread() {
                         if (lostFrames >= 120) {
                             long cur = g_kinectTiltAngle.load();
                             // If tilted away from 0 deg, automatically level back to 0 deg horizon
-                            if (cur != 0L && g_targetTiltAngle.load() == -999) {
-                                g_targetTiltAngle.store(0L);
-                            }
+                            if (cur != 0L) QueueKinectAutoTilt(g_targetTiltAngle, 0L);
                             lostFrames = 0;
                         }
                     }
@@ -3214,8 +3519,9 @@ static void KinectThread() {
                             rp.tiltDeg = (float)g_kinectTiltAngle.load();
                             rp.kinectTracking = (g_kinectTracking &&
                                 KinectObservationFresh(lastMeasuredRadarHeadMs, GetTickCount64(), 250)) ? 1 : 0;
-                            ULONGLONG age = GetTickCount64() - g_lastImuPacketTime.load();
-                            rp.imuAlive = (g_lastImuPacketTime.load() > 0 && age < 2000) ? 1 : 0;
+                            bool radarImuAlive = false;
+                            (void)ImuPacketAgeMs(radarImuAlive);
+                            rp.imuAlive = radarImuAlive ? 1 : 0;
 
                             float fp[4];
                             bool floorFresh;
@@ -3239,7 +3545,8 @@ static void KinectThread() {
                             const auto radarBasis=vrfusion::KinectFloorBasis::FromPlane(floorFresh?fp:nullptr);
                             if(!radarBasis.measured) {floorFresh=false;rp.kinectTracking=0;}
                             const bool radarMirror=g_kinectMirror.load();
-                            float centerZ = (g_kinectCenterZ > 0.1f) ? g_kinectCenterZ : 2.0f;
+                            const float curCenterZ = g_kinectCenterZ.load();
+                            float centerZ = (curCenterZ > 0.1f) ? curCenterZ : 2.0f;
                             if(radarMirror!=lastRadarMirror || std::abs(centerZ-lastRadarCenterZ)>.001f) rp.kinectTracking=0;
 
                             float minDistSq = 99.0f * 99.0f;
@@ -3307,9 +3614,12 @@ static void KinectThread() {
                             }
                             lastRadarSend = nowRadar;
                         }
-                        if (depthPreview && vrfusion::ConvertKinectDepth(lockedRect.pBits,
-                            lockedRect.Pitch, lockedRect.size, activeMode == 3,
-                            cameraScratch.data(), cameraScratch.size())) publishCamera(camSelection, nowRadar);
+                        if (depthPreview) {
+                            auto slot = acquireCamSlot();
+                            if (vrfusion::ConvertKinectDepth(lockedRect.pBits,
+                                lockedRect.Pitch, lockedRect.size, activeMode == 3,
+                                slot->data(), slot->size())) publishCamera(camSelection, nowRadar, std::move(slot));
+                        }
                     }
                     if (depthLocked) pTex->UnlockRect(0);
                 }
@@ -3325,10 +3635,11 @@ static void KinectThread() {
                 if (auto* tex = imgFrame.pFrameTexture) {
                     NUI_LOCKED_RECT rect{};
                     if (SUCCEEDED(tex->LockRect(0, &rect, nullptr, 0))) {
+                        auto slot = acquireCamSlot();
                         const bool converted = vrfusion::ConvertKinectColor(rect.pBits,
-                            rect.Pitch, rect.size, cameraScratch.data(), cameraScratch.size());
+                            rect.Pitch, rect.size, slot->data(), slot->size());
                         tex->UnlockRect(0);
-                        if (converted) publishCamera(camSelection, acquired);
+                        if (converted) publishCamera(camSelection, acquired, std::move(slot));
                     }
                 }
                 SafeReleaseImageFrame(sensor, hColorStream, &imgFrame);
@@ -3338,10 +3649,6 @@ static void KinectThread() {
 
     invalidateBody();
     SetKinectCameraAvailability(false,false);
-    {
-        std::lock_guard<std::mutex> lk(g_kinectSensorMutex);
-        g_kinectSensor = nullptr;
-    }
     if (elevThread.joinable()) elevThread.join();
     if (radarSock != INVALID_SOCKET) closesocket(radarSock);
     sensor->NuiSetForceInfraredEmitterOff(TRUE);
@@ -3387,84 +3694,77 @@ static void DriverCommandThread() {
         if (r > 0) {
             buf[r] = '\0';
             std::string cmd(buf, static_cast<size_t>(r));
-            std::lock_guard<std::mutex> sessionLock(g_imuSessionMutex);
-            const uint64_t sessionNow=GetTickCount64();
-            ExpirePhoneImuSessionLocked(sessionNow);
-            const uint32_t source=ntohl(clientAddr.sin_addr.s_addr);
-            const bool local=source==INADDR_LOOPBACK;
-            if(cmd=="GET_IMU_SESSION" || cmd.rfind("BIND_IMU_SESSION",0)==0 ||
-               cmd.rfind("RENEW_IMU_SESSION",0)==0 || cmd.rfind("UNBIND_IMU_SESSION",0)==0) {
-                std::string reply="ERROR:local-only";
-                if(local) {
-                    reply="ERROR:invalid-imu-session";
-                    if(cmd=="GET_IMU_SESSION") {
-                        reply=std::string("IMU_SESSION:BOUND=")+(g_imuSession.Bound()?"1":"0")
-                            +";IP="+g_imuSession.IpText()+";LEFT_MS="+std::to_string(g_imuSession.LeftMs(sessionNow))
-                            +";ACCEPTED="+std::to_string(g_imuSession.accepted)+";REJECTED="+std::to_string(g_imuSession.rejected)
-                            +";CMD_REJECTED="+std::to_string(g_imuSession.cmdRejected);
-                    } else if(cmd.rfind("BIND_IMU_SESSION ",0)==0) {
-                        const auto args=cmd.substr(17); const auto pos=args.find(' ');
-                        uint32_t ip=0;
-                        if(pos!=std::string::npos && vrfusion::ParseImuSessionIp(args.substr(0,pos),ip)
-                           && vrfusion::ValidImuSessionNonce(args.substr(pos+1))) {
-                            bool changed=false;
-                            if(g_imuSession.Bind(args.substr(0,pos),args.substr(pos+1),sessionNow,changed)) {
-                                if(changed) ResetPhoneImuSessionLocked(sessionNow);
-                                reply="OK:IMU_SESSION_BOUND";
-                            } else reply="ERROR:imu-session-mismatch";
+            const uint32_t source = ntohl(clientAddr.sin_addr.s_addr);
+            const bool local = source == INADDR_LOOPBACK;
+            bool isSessionCmd = (cmd=="GET_IMU_SESSION" || cmd.rfind("BIND_IMU_SESSION",0)==0 ||
+                cmd.rfind("RENEW_IMU_SESSION",0)==0 || cmd.rfind("UNBIND_IMU_SESSION",0)==0);
+            if (isSessionCmd) {
+                std::string reply = "ERROR:local-only";
+                {
+                    std::lock_guard<std::mutex> sessionLock(g_imuSessionMutex);
+                    const uint64_t sessionNow = GetTickCount64();
+                    ExpirePhoneImuSessionLocked(sessionNow);
+                    if (local) {
+                        reply = "ERROR:invalid-imu-session";
+                        if (cmd == "GET_IMU_SESSION") {
+                            reply = std::string("IMU_SESSION:BOUND=") + (g_imuSession.Bound()?"1":"0")
+                                + ";IP=" + g_imuSession.IpText() + ";LEFT_MS=" + std::to_string(g_imuSession.LeftMs(sessionNow))
+                                + ";ACCEPTED=" + std::to_string(g_imuSession.accepted) + ";REJECTED=" + std::to_string(g_imuSession.rejected)
+                                + ";CMD_REJECTED=" + std::to_string(g_imuSession.cmdRejected);
+                        } else if (cmd.rfind("BIND_IMU_SESSION ",0)==0) {
+                            const auto args = cmd.substr(17); const auto pos = args.find(' ');
+                            uint32_t ip = 0;
+                            if (pos!=std::string::npos && vrfusion::ParseImuSessionIp(args.substr(0,pos),ip)
+                                && vrfusion::ValidImuSessionNonce(args.substr(pos+1))) {
+                                bool changed = false;
+                                if (g_imuSession.Bind(args.substr(0,pos),args.substr(pos+1),sessionNow,changed)) {
+                                    if (changed) ResetPhoneImuSessionLocked(sessionNow);
+                                    reply = "OK:IMU_SESSION_BOUND";
+                                } else reply = "ERROR:imu-session-mismatch";
+                            }
+                        } else if (cmd.rfind("RENEW_IMU_SESSION ",0)==0 || cmd.rfind("UNBIND_IMU_SESSION ",0)==0) {
+                            const bool renew = cmd[0] == 'R';
+                            const auto nonce = cmd.substr(renew ? 18 : 19);
+                            if (vrfusion::ValidImuSessionNonce(nonce)) {
+                                if (renew) reply = g_imuSession.Renew(nonce,sessionNow)?"OK:IMU_SESSION_RENEWED":"ERROR:imu-session-mismatch";
+                                else if (g_imuSession.Unbind(nonce,sessionNow)) {
+                                    ResetPhoneImuSessionLocked(sessionNow);
+                                    reply = "OK:IMU_SESSION_UNBOUND";
+                                } else reply = "ERROR:imu-session-mismatch";
+                            }
                         }
-                    } else if(cmd.rfind("RENEW_IMU_SESSION ",0)==0 || cmd.rfind("UNBIND_IMU_SESSION ",0)==0) {
-                        const bool renew=cmd[0]=='R';
-                        const auto nonce=cmd.substr(renew?18:19);
-                        if(vrfusion::ValidImuSessionNonce(nonce)) {
-                            if(renew) reply=g_imuSession.Renew(nonce,sessionNow)?"OK:IMU_SESSION_RENEWED":"ERROR:imu-session-mismatch";
-                            else if(g_imuSession.Unbind(nonce,sessionNow)) {
-                                ResetPhoneImuSessionLocked(sessionNow);
-                                reply="OK:IMU_SESSION_UNBOUND";
-                            } else reply="ERROR:imu-session-mismatch";
-                        }
-                    }
-                } else ++g_imuSession.cmdRejected;
+                    } else ++g_imuSession.cmdRejected;
+                }
                 sendto(sock,reply.c_str(),static_cast<int>(reply.size()),0,(sockaddr*)&clientAddr,clientLen);
-                continue;
-            }
-            if(!local && !g_imuSession.Allows(source,sessionNow)) {
-                ++g_imuSession.cmdRejected;
-                const char reply[]="ERROR:imu-session-not-selected";
-                sendto(sock,reply,sizeof(reply)-1,0,(sockaddr*)&clientAddr,clientLen);
                 continue;
             }
             const auto display=vrfusion::ParseDisplayCommand(cmd);
             if(display.kind!=vrfusion::DisplayCommandKind::None) {
-                std::string reply="ERROR:invalid-display-setting";
-                if(display.valid) {
-                    if(display.kind==vrfusion::DisplayCommandKind::Shift) {
-                        g_viewportIpdShift.store(display.value);
-                        reply="OK:IPD_SHIFT="+std::to_string(display.value);
-                    } else if(display.kind==vrfusion::DisplayCommandKind::Query) {
-                        const auto camera=GetKinectCameraSnapshot();
-                        reply=vrfusion::FormatDisplayControls(g_viewportIpdShift.load(),camera.mode,camera.frameAgeMs>=0);
-                    } else {
-                        int applied=0;
-                        if(RequestKinectCameraMode(display.kind==vrfusion::DisplayCommandKind::ToggleCamera?-1:display.value,applied))
-                            reply="OK:CAM_MODE="+std::to_string(applied);
-                        else reply="ERROR:camera-unavailable";
-                    }
-                }
+                const auto reply=HandleDisplayCommand(display, source, local);
                 sendto(sock,reply.c_str(),static_cast<int>(reply.size()),0,(sockaddr*)&clientAddr,clientLen);
+                continue;
+            }
+            bool authorized;
+            {
+                std::lock_guard<std::mutex> sessionLock(g_imuSessionMutex);
+                authorized=AuthorizePhoneCommandLocked(source, local, GetTickCount64());
+            }
+            if (!authorized) {
+                const char reply[] = "ERROR:imu-session-not-selected";
+                sendto(sock, reply, sizeof(reply) - 1, 0, (sockaddr*)&clientAddr, clientLen);
                 continue;
             }
             if(cmd=="FBT_FREEZE_CAPTURE"||cmd=="FBT_FREEZE_CAPTURE_ALL"||cmd=="FBT_FREEZE_RELEASE"||cmd=="FBT_FREEZE_RENEW"||cmd=="FBT_FREEZE_DESKTOP CONFIRM_HEADSET_REMOVED"||cmd=="GET_FBT_FREEZE") {
                 std::string reply="ERROR:local-only";
                 if(ntohl(clientAddr.sin_addr.s_addr)==INADDR_LOOPBACK) {
                     std::lock_guard<std::mutex> lock(g_fbtMutex); const uint64_t now=GetTickCount64();
-                    g_fbtFreeze.Tick(now);g_fbtAuto.Tick(now);
+                    g_fbtFreeze.Tick(now);SyncFbtFreezeActiveLocked();g_fbtAuto.Tick(now);
                     if(cmd=="FBT_FREEZE_CAPTURE"||cmd=="FBT_FREEZE_CAPTURE_ALL") {
                         if(g_fbtAuto.status==vrfusion::FbtStatus::Sampling||g_fbtFreeze.Busy()) reply="ERROR:calibration-busy";
-                        else {g_fbtFreeze.Begin(now,cmd=="FBT_FREEZE_CAPTURE_ALL");reply="OK";}
-                    } else if(cmd=="FBT_FREEZE_RELEASE") {g_fbtFreeze.Release();reply="OK";}
-                    else if(cmd=="FBT_FREEZE_RENEW") reply=g_fbtFreeze.Renew(now)?"OK":"ERROR:not-frozen";
-                    else if(cmd=="FBT_FREEZE_DESKTOP CONFIRM_HEADSET_REMOVED") reply=g_fbtFreeze.LockDesktop(now)?"OK":"ERROR:no-stable-desktop-snapshot";
+                        else {g_fbtFreeze.Begin(now,cmd=="FBT_FREEZE_CAPTURE_ALL");SyncFbtFreezeActiveLocked();reply="OK";}
+                    } else if(cmd=="FBT_FREEZE_RELEASE") {g_fbtFreeze.Release();SyncFbtFreezeActiveLocked();reply="OK";}
+                    else if(cmd=="FBT_FREEZE_RENEW") {reply=g_fbtFreeze.Renew(now)?"OK":"ERROR:not-frozen";SyncFbtFreezeActiveLocked();}
+                    else if(cmd=="FBT_FREEZE_DESKTOP CONFIRM_HEADSET_REMOVED") {reply=g_fbtFreeze.LockDesktop(now)?"OK":"ERROR:no-stable-desktop-snapshot";SyncFbtFreezeActiveLocked();}
                     else {
                         reply=std::string("FBT_FREEZE_V1:STATE=")+vrfusion::FbtFreezeStatusName(g_fbtFreeze.status)
                             +";SAMPLES="+std::to_string(g_fbtFreeze.count)+";DESKTOP_SAMPLES="+std::to_string(g_fbtFreeze.desktopCount)+";DESKTOP_MASK="+std::to_string(g_fbtFreeze.desktopMask)+";LEFT_MS="+std::to_string(g_fbtFreeze.LeftMs(now))+";REASON="+g_fbtFreeze.reason+";DESKTOP_READY="+(g_fbtFreeze.DesktopAvailable()?"1":"0")+";DESKTOP_LOCKED="+(g_fbtFreeze.desktopLocked?"1":"0");
@@ -3516,7 +3816,7 @@ static void DriverCommandThread() {
                     reply = "ERROR:local-only";
                 } else {
                     std::lock_guard<std::mutex> lock(g_fbtMutex);
-                    g_fbtFreeze.Tick(GetTickCount64());
+                    g_fbtFreeze.Tick(GetTickCount64()); SyncFbtFreezeActiveLocked();
                     if((cmd=="FBT_AUTO"||cmd.rfind("FBT_AUTO_AVATAR ",0)==0)&&g_fbtFreeze.Busy()) reply="ERROR:freeze-busy";
                     else if (cmd == "FBT_AUTO") g_fbtAuto.Begin(GetTickCount64());
                     else if (cmd.rfind("FBT_AUTO_AVATAR ",0)==0) {
@@ -3539,20 +3839,22 @@ static void DriverCommandThread() {
                 continue;
             }
             if (cmd.find("RECENTER_KINECT") != std::string::npos) {
-                g_kinectCenterZ = g_lastHeadZ;
+                g_kinectCenterZ.store(g_lastHeadZ.load());
                 g_hmdYawCorrectionRad.store(0.0f);
             } else if (cmd.find("RESET_YAW_FIX") != std::string::npos) {
                 g_hmdYawCorrectionRad.store(0.0f);
             } else if (cmd.find("KINECT_TILT_UP") != std::string::npos) {
                 if (!g_kinectMotorLocked.load()) {
-                    long cur = (g_targetTiltAngle.load() != -999) ? g_targetTiltAngle.load() : g_kinectTiltAngle.load();
+                    const long pending = g_targetTiltAngle.load();
+                    const long cur = pending != -999L ? pending : g_kinectTiltAngle.load();
                     long newAngle = cur + 3L;
                     if (newAngle > 27L) newAngle = 27L;
                     g_targetTiltAngle.store(newAngle);
                 }
             } else if (cmd.find("KINECT_TILT_DOWN") != std::string::npos) {
                 if (!g_kinectMotorLocked.load()) {
-                    long cur = (g_targetTiltAngle.load() != -999) ? g_targetTiltAngle.load() : g_kinectTiltAngle.load();
+                    const long pending = g_targetTiltAngle.load();
+                    const long cur = pending != -999L ? pending : g_kinectTiltAngle.load();
                     long newAngle = cur - 3L;
                     if (newAngle < -27L) newAngle = -27L;
                     g_targetTiltAngle.store(newAngle);
@@ -3588,12 +3890,20 @@ static void DriverCommandThread() {
             } else if (cmd.rfind("SET_KINECT_HEIGHT ", 0) == 0) {
                 try {
                     float h = std::stof(cmd.substr(18));
-                    g_kinectHeightOffset = h;
+                    if (std::isfinite(h)) {
+                        if (h < -2.0f) h = -2.0f;
+                        if (h > 2.0f) h = 2.0f;
+                        g_kinectHeightOffset.store(h);
+                    }
                 } catch (...) {}
             } else if (cmd.find("KINECT_HEIGHT_UP") != std::string::npos) {
-                g_kinectHeightOffset = g_kinectHeightOffset.load() + 0.05f;
+                float h = g_kinectHeightOffset.load() + 0.05f;
+                if (h > 2.0f) h = 2.0f;
+                g_kinectHeightOffset.store(h);
             } else if (cmd.find("KINECT_HEIGHT_DOWN") != std::string::npos) {
-                g_kinectHeightOffset = g_kinectHeightOffset.load() - 0.05f;
+                float h = g_kinectHeightOffset.load() - 0.05f;
+                if (h < -2.0f) h = -2.0f;
+                g_kinectHeightOffset.store(h);
             } else if (cmd.find("KINECT_HEIGHT_ZERO") != std::string::npos) {
                 g_kinectHeightOffset = 0.0f;
             } else if (cmd.rfind("SET_IPD ", 0) == 0) {
@@ -3629,12 +3939,12 @@ static void DriverCommandThread() {
             } else if (cmd.rfind("SET_DEADZONE ", 0) == 0) {
                 try {
                     float v = std::stof(cmd.substr(13));
-                    if (v >= 0.0f && v <= 0.4f) g_stickDeadzone.store(v);
+                    if (std::isfinite(v) && v >= 0.0f && v <= 0.4f) { g_stickDeadzone.store(v); g_padMapVersion.fetch_add(1); }
                 } catch (...) {}
             } else if (cmd.rfind("SET_STICK_SENS ", 0) == 0) {
                 try {
                     float v = std::stof(cmd.substr(15));
-                    if (v >= 0.3f && v <= 2.0f) g_stickSens.store(v);
+                    if (std::isfinite(v) && v >= 0.3f && v <= 2.0f) { g_stickSens.store(v); g_padMapVersion.fetch_add(1); }
                 } catch (...) {}
             } else if (cmd.rfind("SET_AUTO_YAW_FIX ", 0) == 0) {
                 try {
@@ -3643,7 +3953,7 @@ static void DriverCommandThread() {
             } else if (cmd.rfind("SET_CENTER_Z ", 0) == 0) {
                 try {
                     float v = std::stof(cmd.substr(13));
-                    if (v >= 0.8f && v <= 4.0f) g_kinectCenterZ = v;
+                    if (std::isfinite(v) && v >= 0.8f && v <= 4.0f) g_kinectCenterZ.store(v);
                 } catch (...) {}
             } else if (cmd.rfind("SET_HAPTIC ", 0) == 0) {
                 try {
@@ -3674,16 +3984,28 @@ static void DriverCommandThread() {
                 try { g_xinputSlot.store(std::stoi(cmd.substr(15))); } catch (...) {}
             } else if (cmd.rfind("SWAP_STICKS ", 0) == 0) {
                 try {
-                    bool sw = (std::stoi(cmd.substr(12)) != 0);
-                    g_swapSticks.store(sw);
-                    g_leftStickSrc.store(sw ? 2 : 1);
-                    g_rightStickSrc.store(sw ? 1 : 2);
+                    const bool sw = (std::stoi(cmd.substr(12)) != 0);
+                    if (g_swapSticks.exchange(sw) != sw) {
+                        g_leftStickSrc.store(sw ? 2 : 1);
+                        g_rightStickSrc.store(sw ? 1 : 2);
+                        const int lx = g_stickAxisMap[0].load(), ly = g_stickAxisMap[1].load();
+                        const int rx = g_stickAxisMap[2].load(), ry = g_stickAxisMap[3].load();
+                        g_stickAxisMap[0].store(rx); g_stickAxisMap[1].store(ry);
+                        g_stickAxisMap[2].store(lx); g_stickAxisMap[3].store(ly);
+                        const int lix = g_stickAxisInv[0].load(), liy = g_stickAxisInv[1].load();
+                        const int rix = g_stickAxisInv[2].load(), riy = g_stickAxisInv[3].load();
+                        g_stickAxisInv[0].store(rix); g_stickAxisInv[1].store(riy);
+                        g_stickAxisInv[2].store(lix); g_stickAxisInv[3].store(liy);
+                        g_padMapVersion.fetch_add(1);
+                    }
                 } catch (...) {}
             } else if (cmd.rfind("SET_STICK_SRC ", 0) == 0) {
                 int side = -1, src = 0;
                 if (sscanf_s(cmd.c_str() + 14, "%d %d", &side, &src) == 2 && src >= 0 && src <= 3) {
-                    if (side == 0) { g_leftStickSrc.store(src); g_stickAxisMap[0].store(src==1?0:2); g_stickAxisMap[1].store(src==1?1:3); }
-                    else if (side == 1) { g_rightStickSrc.store(src); g_stickAxisMap[2].store(src==1?0:2); g_stickAxisMap[3].store(src==1?1:3); }
+                    const int ax = (src == 1) ? 0 : ((src == 2) ? 2 : ((src == 3) ? 4 : -1));
+                    const int ay = (src == 1) ? 1 : ((src == 2) ? 3 : ((src == 3) ? 5 : -1));
+                    if (side == 0) { g_leftStickSrc.store(src); g_stickAxisMap[0].store(ax); g_stickAxisMap[1].store(ay); g_padMapVersion.fetch_add(1); }
+                    else if (side == 1) { g_rightStickSrc.store(src); g_stickAxisMap[2].store(ax); g_stickAxisMap[3].store(ay); g_padMapVersion.fetch_add(1); }
                 }
             } else if (cmd.rfind("MAP_AXIS ", 0) == 0) {
                 int vrAx = -1, physAx = -1, inv = 1;
@@ -3691,6 +4013,7 @@ static void DriverCommandThread() {
                 if (n >= 2 && vrAx >= 0 && vrAx < 4 && physAx >= -1 && physAx < 6) {
                     g_stickAxisMap[vrAx].store(physAx);
                     if (n == 3) g_stickAxisInv[vrAx].store(inv < 0 ? -1 : 1);
+                    g_padMapVersion.fetch_add(1);
                 }
             } else if (cmd.rfind("MAP_BTN ", 0) == 0) {
                 int phys = -1, act = 0;
@@ -3698,6 +4021,7 @@ static void DriverCommandThread() {
                     if (phys >= 0 && phys < 16 && act >= 0 && act <= 12) {
                         std::lock_guard<std::mutex> lk(g_padMapMutex);
                         g_padMap[phys] = act;
+                        g_padMapVersion.fetch_add(1);
                     }
                 }
             } else if (cmd.find("RESET_MAP") != std::string::npos) {
@@ -3763,10 +4087,11 @@ static void DriverCommandThread() {
                     std::lock_guard<std::mutex> lock(g_phoneIpMutex);
                     currentPhoneIp = g_phoneSenderIp;
                 }
-                uint64_t nowMs = GetTickCount64();
-                uint64_t lastImuMs = g_lastImuPacketTime.load();
-                int imuAlive = (lastImuMs > 0 && (nowMs - lastImuMs) < 2000) ? 1 : 0;
-                int imuAgeMs = (lastImuMs > 0) ? (int)(nowMs - lastImuMs) : 99999;
+                bool imuAliveBool = false;
+                const uint64_t imuAgeRaw = ImuPacketAgeMs(imuAliveBool);
+                const uint64_t nowMs = GetTickCount64();
+                const int imuAlive = imuAliveBool ? 1 : 0;
+                const int imuAgeMs = imuAgeRaw < 2147483647ULL ? static_cast<int>(imuAgeRaw) : 2147483647;
 
                 // A selected passthrough mode is not proof of an available
                 // camera image. Report only a fresh frame from this revision.
@@ -3852,7 +4177,7 @@ static void DriverCommandThread() {
                         + ";FBT_ERRORS_PM=" + vrfusion::FormatFbtProfile(g_fbtAuto.fit.errors);
                     if(ntohl(clientAddr.sin_addr.s_addr)==INADDR_LOOPBACK) {
                         const bool fresh=FbtDiagnosticFresh(nowMs);
-                        const uint64_t freezeNow=GetTickCount64();g_fbtFreeze.Tick(freezeNow);
+                        const uint64_t freezeNow=GetTickCount64();g_fbtFreeze.Tick(freezeNow);SyncFbtFreezeActiveLocked();
                         reply+=std::string(";FBT_FREEZE=")+vrfusion::FbtFreezeStatusName(g_fbtFreeze.status)+";FBT_FREEZE_SAMPLES="+std::to_string(g_fbtFreeze.count)
                              +";FBT_FREEZE_LEFT_MS="+std::to_string(g_fbtFreeze.LeftMs(freezeNow))+";FBT_FREEZE_REASON="+g_fbtFreeze.reason+";FBT_DESKTOP_READY="+(g_fbtFreeze.DesktopAvailable()?"1":"0")+";FBT_DESKTOP_LOCKED="+(g_fbtFreeze.desktopLocked?"1":"0");
                         reply += ";FBT_OFFSETS_CM="+vrfusion::FormatFbtOffsets(g_fbtOffsets)+";FBT_XYZ_STATUS="+g_fbtOffsetStatus
@@ -3873,9 +4198,16 @@ static void DriverCommandThread() {
 // ════════════════════════════════════════════════════════════════════
 //  Gamepad Polling + Keep-Alive Thread
 // ════════════════════════════════════════════════════════════════════
+static void PublishGamepadInputs(const XINPUT_STATE& state, int slot) {
+    if (g_ctrlLeft  && g_ctrlLeft->IsActivated())  g_ctrlLeft->UpdateFromXInput(state, true, slot);
+    if (g_ctrlRight && g_ctrlRight->IsActivated()) g_ctrlRight->UpdateFromXInput(state, false, slot);
+}
+
 static void GamepadThread() {
     vrfusion::MotorOutput motorOutput;
     int lastSlot = -1;
+    int lastReqSlot = g_xinputSlot.load();
+    auto nextRescan = std::chrono::steady_clock::time_point{};
     auto sendMotors = [](int slot, std::uint16_t left, std::uint16_t right) {
         XINPUT_VIBRATION vib{};
         vib.wLeftMotorSpeed = left;
@@ -3883,18 +4215,31 @@ static void GamepadThread() {
         return XInputSetState(static_cast<DWORD>(slot), &vib) == ERROR_SUCCESS;
     };
     while (g_running) {
-        int reqSlot = g_xinputSlot.load();
+        const int reqSlot = g_xinputSlot.load();
+        const auto pollNow = std::chrono::steady_clock::now();
+        if (reqSlot != lastReqSlot) {
+            lastReqSlot = reqSlot;
+            nextRescan = pollNow;
+        }
         int foundSlot = -1;
         XINPUT_STATE state{};
-        if (reqSlot >= 0 && reqSlot <= 3) {
-            if (XInputGetState((DWORD)reqSlot, &state) == ERROR_SUCCESS) {
-                foundSlot = reqSlot;
+        if (lastSlot >= 0 && (reqSlot < 0 || reqSlot == lastSlot)) {
+            if (XInputGetState(static_cast<DWORD>(lastSlot), &state) == ERROR_SUCCESS) {
+                foundSlot = lastSlot;
             }
-        } else {
-            for (DWORD sIdx = 0; sIdx < 4; sIdx++) {
-                if (XInputGetState(sIdx, &state) == ERROR_SUCCESS) {
-                    foundSlot = (int)sIdx;
-                    break;
+        }
+        if (foundSlot < 0 && pollNow >= nextRescan) {
+            nextRescan = pollNow + std::chrono::milliseconds(500);
+            if (reqSlot >= 0 && reqSlot <= 3) {
+                if (XInputGetState(static_cast<DWORD>(reqSlot), &state) == ERROR_SUCCESS) {
+                    foundSlot = reqSlot;
+                }
+            } else {
+                for (DWORD sIdx = 0; sIdx < 4; sIdx++) {
+                    if (XInputGetState(sIdx, &state) == ERROR_SUCCESS) {
+                        foundSlot = static_cast<int>(sIdx);
+                        break;
+                    }
                 }
             }
         }
@@ -3927,10 +4272,14 @@ static void GamepadThread() {
             if (state.Gamepad.bLeftTrigger > 120) mask |= (1u << 14);
             if (state.Gamepad.bRightTrigger > 120) mask |= (1u << 15);
             g_lastPadMask.store(mask);
+        } else {
+            g_lastPadMask.store(0);
+        }
 
-            if (g_ctrlLeft  && g_ctrlLeft->IsActivated())  g_ctrlLeft->UpdateFromXInput(state, true);
-            if (g_ctrlRight && g_ctrlRight->IsActivated()) g_ctrlRight->UpdateFromXInput(state, false);
+        // Even a failed poll has a meaningful neutral input state.
+        PublishGamepadInputs(state, foundSlot);
 
+        if (foundSlot >= 0) {
             std::lock_guard<std::mutex> lk(g_hapticMutex);
             uint64_t nowH = GetTickCount64();
             float str = g_hapticStrength.load();
@@ -3940,11 +4289,9 @@ static void GamepadThread() {
             if (rAmp > 1.0f) rAmp = 1.0f;
             curL = static_cast<std::uint16_t>(lAmp * 65535.0f);
             curR = static_cast<std::uint16_t>(rAmp * 65535.0f);
-        } else {
-            g_lastPadMask.store(0);
         }
         motorOutput.Update(foundSlot, curL, curR, sendMotors);
-        Sleep(10);
+        Sleep(foundSlot >= 0 ? 10 : 50);
     }
     motorOutput.Update(-1, 0, 0, sendMotors);
     g_activePadSlot.store(-1);
@@ -3957,6 +4304,8 @@ class CVRFusionServerDriver : public IServerTrackedDeviceProvider {
 public:
     EVRInitError Init(IVRDriverContext* ctx) override {
         VR_INIT_SERVER_DRIVER_CONTEXT(ctx);
+        WSADATA wsa{};
+        m_wsaStarted = (WSAStartup(MAKEWORD(2, 2), &wsa) == 0);
         timeBeginPeriod(1);
         LoadFbtProfile();
 
@@ -4008,12 +4357,25 @@ public:
 
     void Cleanup() override {
         g_running = false;
-        {std::lock_guard<std::mutex> lock(g_fbtMutex);g_fbtFreeze.Release();}
+        {std::lock_guard<std::mutex> lock(g_fbtMutex);g_fbtFreeze.Release();SyncFbtFreezeActiveLocked();}
         if (m_udpThread.joinable())     m_udpThread.join();
         if (m_kinectThread.joinable())  m_kinectThread.join();
         if (m_gamepadThread.joinable()) m_gamepadThread.join();
         if (m_cmdThread.joinable())     m_cmdThread.join();
-        {std::lock_guard<std::mutex> lock(g_fbtMutex);g_fbtFreeze.Release();}
+        {std::lock_guard<std::mutex> lock(g_fbtMutex);g_fbtFreeze.Release();SyncFbtFreezeActiveLocked();}
+        delete g_hmd;               g_hmd = nullptr;
+        delete g_ctrlLeft;          g_ctrlLeft = nullptr;
+        delete g_ctrlRight;         g_ctrlRight = nullptr;
+        delete g_trackerWaist;      g_trackerWaist = nullptr;
+        delete g_trackerChest;      g_trackerChest = nullptr;
+        delete g_trackerLeftFoot;   g_trackerLeftFoot = nullptr;
+        delete g_trackerRightFoot;  g_trackerRightFoot = nullptr;
+        delete g_trackerLeftKnee;   g_trackerLeftKnee = nullptr;
+        delete g_trackerRightKnee;  g_trackerRightKnee = nullptr;
+        delete g_trackerLeftElbow;  g_trackerLeftElbow = nullptr;
+        delete g_trackerRightElbow; g_trackerRightElbow = nullptr;
+        delete g_baseStation;       g_baseStation = nullptr;
+        if (m_wsaStarted) { WSACleanup(); m_wsaStarted = false; }
         timeEndPeriod(1);
     }
 
@@ -4034,10 +4396,17 @@ public:
                 if (!(amp >= 0.0f)) amp = 0.0f;
                 if (amp > 1.0f) amp = 1.0f;
                 std::lock_guard<std::mutex> lk(g_hapticMutex);
-                if (g_ctrlLeft && (hv.componentHandle == g_ctrlLeft->GetHapticHandle() || hv.containerHandle == g_ctrlLeft->GetContainer())) {
+                const auto matchCtrl = [&](const CVRFusionController* ctrl) {
+                    if (!ctrl) return false;
+                    const auto h = ctrl->GetHapticHandle();
+                    const auto c = ctrl->GetContainer();
+                    return (h != k_ulInvalidInputComponentHandle && hv.componentHandle == h) ||
+                           (c != k_ulInvalidPropertyContainer && hv.containerHandle == c);
+                };
+                if (matchCtrl(g_ctrlLeft)) {
                     g_hapticLeftAmp.store(amp);
                     g_hapticLeftEndMs.store(endMs);
-                } else if (g_ctrlRight && (hv.componentHandle == g_ctrlRight->GetHapticHandle() || hv.containerHandle == g_ctrlRight->GetContainer())) {
+                } else if (matchCtrl(g_ctrlRight)) {
                     g_hapticRightAmp.store(amp);
                     g_hapticRightEndMs.store(endMs);
                 }
@@ -4090,6 +4459,7 @@ public:
     }
 
 private:
+    bool m_wsaStarted = false;
     std::thread m_udpThread;
     std::thread m_kinectThread;
     std::thread m_gamepadThread;

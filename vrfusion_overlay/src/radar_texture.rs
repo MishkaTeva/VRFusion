@@ -1,6 +1,7 @@
 use super::Canvas;
 
 pub(super) trait TextureBackend {
+    fn generation(&self) -> u64 { 0 }
     fn upload(&self, handle: u64, rgba: &[u8], w: u32, h: u32) -> i32;
     fn alpha(&self, handle: u64, value: f32) -> i32;
     fn show(&self, handle: u64) -> i32;
@@ -12,6 +13,7 @@ pub(super) trait TextureBackend {
 // A failed upload must never leave the old safety information on display.
 #[derive(Default)]
 pub(super) struct RadarTexture {
+    generation: u64,
     uploaded: bool,
     dirty: bool,
     sent_alpha: f32,
@@ -24,6 +26,21 @@ pub(super) struct RadarTexture {
 
 impl RadarTexture {
     pub(super) fn invalidate(&mut self) { self.dirty = true; }
+
+    pub(super) fn sync_generation(&mut self, vr: &impl TextureBackend, handle: u64) {
+        let generation = vr.generation();
+        if self.generation == generation { return; }
+        self.generation = generation;
+        let had_texture = self.uploaded || self.visible || self.hide_pending;
+        self.uploaded = false;
+        self.dirty = true;
+        self.sent_alpha = 0.0;
+        if had_texture {
+            self.hide(vr, handle, true);
+            let error = vr.clear(handle);
+            if error != 0 { self.last_error = error; }
+        }
+    }
 
     fn hide(&mut self, vr: &impl TextureBackend, handle: u64, force: bool) {
         if self.visible || self.hide_pending || force {
@@ -61,6 +78,7 @@ impl RadarTexture {
         canvas: &mut Canvas,
         render: impl FnOnce(&mut Canvas),
     ) {
+        self.sync_generation(vr, handle);
         if alpha <= 0.03 {
             self.hide(vr, handle, false);
             return;
@@ -76,6 +94,7 @@ impl RadarTexture {
             let error = vr.upload(handle, &canvas.buf, canvas.w as u32, canvas.h as u32);
             if error != 0 {
                 self.upload_failures += 1;
+                self.generation = vr.generation();
                 self.fail_closed(vr, handle, error);
                 return;
             }
@@ -111,12 +130,14 @@ mod tests {
     #[derive(Default)]
     struct Fake {
         events: RefCell<Vec<&'static str>>,
+        generation: Cell<u64>,
         upload_error: Cell<i32>,
         hide_error: Cell<i32>,
         show_error: Cell<i32>,
         alpha_error: Cell<i32>,
     }
     impl TextureBackend for Fake {
+        fn generation(&self) -> u64 { self.generation.get() }
         fn upload(&self, _: u64, _: &[u8], _: u32, _: u32) -> i32 {
             self.events.borrow_mut().push("upload"); self.upload_error.get()
         }
@@ -182,6 +203,35 @@ mod tests {
         assert_eq!(tick(&mut s, &fake, 0.9), ["upload", "alpha", "show"]);
         s.invalidate(); // fresh/no-data transition in always mode
         assert_eq!(tick(&mut s, &fake, 0.9), ["upload"]);
+    }
+
+    #[test]
+    fn generation_reset_invalidates_static_surface_and_retries_after_backoff() {
+        let fake = Fake::default();
+        let mut first = RadarTexture::default();
+        let mut static_hud = RadarTexture::default();
+        assert_eq!(tick(&mut first, &fake, 0.9), ["upload", "alpha", "show"]);
+        assert_eq!(tick(&mut static_hud, &fake, 0.9), ["upload", "alpha", "show"]);
+        assert!(tick(&mut static_hud, &fake, 0.9).is_empty());
+
+        // The first overlay discovers the removed device. The other surface
+        // receives no new packet or invalidation, and upload is in backoff.
+        fake.generation.set(1);
+        fake.upload_error.set(0x887A_0005u32 as i32);
+        first.invalidate();
+        assert!(!tick(&mut first, &fake, 0.9).is_empty());
+        fake.events.borrow_mut().clear();
+        static_hud.sync_generation(&fake, 1);
+        assert_eq!(*fake.events.borrow(), ["hide", "clear"]);
+        assert!(!static_hud.visible);
+        assert_eq!(tick(&mut static_hud, &fake, 0.9), ["upload", "hide", "clear"]);
+        assert!(!static_hud.visible);
+
+        // A recovered device must get the unchanged image.
+        fake.upload_error.set(0);
+        assert_eq!(tick(&mut static_hud, &fake, 0.9), ["upload", "alpha", "show"]);
+        assert!(static_hud.visible);
+        assert_eq!(static_hud.uploads, 2);
     }
 
     #[test]

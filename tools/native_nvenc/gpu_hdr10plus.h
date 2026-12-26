@@ -15,14 +15,15 @@ struct GpuHdr10PlusStats {
  static constexpr unsigned bins=2031;
  std::array<uint32_t,bins> histogram{};
  std::array<uint32_t,3> maxScl{};
- uint32_t sumMaxQ6=0,count=0;
+ uint64_t sumMaxQ6=0;
+ uint32_t count=0;
 };
 class GpuHdr10PlusAnalysis {
  Microsoft::WRL::ComPtr<ID3D11ComputeShader> shader;
  Microsoft::WRL::ComPtr<ID3D11Buffer> params,gpu,staging;
  Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> stats;
  unsigned width,height;
- static constexpr unsigned stride=12, bins=GpuHdr10PlusStats::bins, words=bins+5;
+ static constexpr unsigned stride=12, bins=GpuHdr10PlusStats::bins, words=bins+6;
  static constexpr char source[]=R"(
 Texture2D<float4> src:register(t0);
 RWStructuredBuffer<uint> stats:register(u0);
@@ -48,13 +49,16 @@ float Lin(float v){return v<=0.04045?v/12.92:pow((v+0.055)/1.055,2.4);}
  for(uint j=tid;j<2031;j+=256){if(hist[j])InterlockedAdd(stats[j],hist[j]);}
  if(tid==0){
    InterlockedMax(stats[2031],maxr);InterlockedMax(stats[2032],maxg);InterlockedMax(stats[2033],maxb);
-   InterlockedAdd(stats[2034],sumv);InterlockedAdd(stats[2035],countv);
+   uint prev=0;
+   InterlockedAdd(stats[2034],sumv,prev);
+   if(0xffffffffu-prev<sumv)InterlockedAdd(stats[2035],1u);
+   InterlockedAdd(stats[2036],countv);
  }
 })";
  static void Check(HRESULT hr,const char* op){if(FAILED(hr))throw std::runtime_error(std::string(op)+" HRESULT="+std::to_string((unsigned)hr));}
 public:
  GpuHdr10PlusAnalysis(ID3D11Device*dev,unsigned w,unsigned h):width(w),height(h){
-   if(!w||!h||w%stride||h%stride||uint64_t(w/stride)*(h/stride)*2030*64>UINT32_MAX)throw std::invalid_argument("HDR10+ sample geometry");
+   if(!w||!h||w%stride||h%stride||uint64_t(w/stride)*(h/stride)>UINT32_MAX)throw std::invalid_argument("HDR10+ sample geometry");
    Microsoft::WRL::ComPtr<ID3DBlob> code,err;HRESULT r=D3DCompile(source,sizeof(source)-1,nullptr,nullptr,nullptr,"Main","cs_5_0",D3DCOMPILE_OPTIMIZATION_LEVEL3,0,&code,&err);
    if(FAILED(r)&&err)throw std::runtime_error(std::string((const char*)err->GetBufferPointer(),err->GetBufferSize()));
    Check(r,"compile HDR10+ analysis");Check(dev->CreateComputeShader(code->GetBufferPointer(),code->GetBufferSize(),nullptr,&shader),"create HDR10+ analysis shader");
@@ -67,7 +71,7 @@ public:
    b.Usage=D3D11_USAGE_STAGING;b.BindFlags=0;b.CPUAccessFlags=D3D11_CPU_ACCESS_READ;b.MiscFlags=0;b.StructureByteStride=0;
    Check(dev->CreateBuffer(&b,nullptr,&staging),"HDR10+ compact stats readback");
  }
- GpuHdr10PlusStats Analyze(ID3D11DeviceContext*ctx,ID3D11ShaderResourceView*src,uint64_t seq){
+ void Dispatch(ID3D11DeviceContext*ctx,ID3D11ShaderResourceView*src,uint64_t seq){
    // Deterministic phase variation over all 144 positions, no intended bias.
    const unsigned phase=static_cast<unsigned>(seq%144);
    struct {unsigned w,h,x,y;} p{width,height,phase%12,phase/12};
@@ -80,16 +84,23 @@ public:
    ctx->CSSetUnorderedAccessViews(0,1,&empty,nullptr);ID3D11ShaderResourceView* noSrc=nullptr;
    ctx->CSSetShaderResources(0,1,&noSrc);ctx->CSSetShader(nullptr,nullptr,0);
    ctx->CopyResource(staging.Get(),gpu.Get());
+ }
+ GpuHdr10PlusStats Readback(ID3D11DeviceContext*ctx){
    D3D11_MAPPED_SUBRESOURCE m{};Check(ctx->Map(staging.Get(),0,D3D11_MAP_READ,0,&m),"HDR10+ compact stats Map");
    GpuHdr10PlusStats out;const auto* v=static_cast<const uint32_t*>(m.pData);
-   std::memcpy(out.histogram.data(),v,bins*4);std::memcpy(out.maxScl.data(),v+bins,3*4);out.sumMaxQ6=v[bins+3];out.count=v[bins+4];
+   std::memcpy(out.histogram.data(),v,bins*4);std::memcpy(out.maxScl.data(),v+bins,3*4);
+   out.sumMaxQ6=uint64_t(v[bins+3])|(uint64_t(v[bins+4])<<32);out.count=v[bins+5];
    ctx->Unmap(staging.Get(),0);
    uint64_t count=0,sum=0;for(unsigned i=0;i<bins;++i){count+=out.histogram[i];sum+=uint64_t(out.histogram[i])*i;}
    if(out.count!=uint64_t(width/stride)*(height/stride)||count!=out.count||
-      uint64_t(out.sumMaxQ6)>count*2030*64 || uint64_t(out.sumMaxQ6)+count*32<sum*64 || uint64_t(out.sumMaxQ6)>sum*64+count*32 ||
+      out.sumMaxQ6>count*2030*64 || out.sumMaxQ6+count*32<sum*64 || out.sumMaxQ6>sum*64+count*32 ||
       out.maxScl[0]>2030||out.maxScl[1]>2030||out.maxScl[2]>2030)
        throw std::runtime_error("HDR10+ invalid GPU stats (no metadata emitted)");
    return out;
+ }
+ GpuHdr10PlusStats Analyze(ID3D11DeviceContext*ctx,ID3D11ShaderResourceView*src,uint64_t seq){
+   Dispatch(ctx,src,seq);
+   return Readback(ctx);
  }
 };
 }

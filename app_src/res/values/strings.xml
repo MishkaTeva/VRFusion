@@ -3,13 +3,10 @@
     <string name="app_description">Use your phone as a SteamVR headset with stereo video, head tracking and optional two-way audio over USB or Wi-Fi.</string>
     <string name="roll_inverted">ROLL: INVERTED</string>
     <string name="roll_standard">ROLL: STANDARD</string>
-    <string name="eye_left">LEFT EYE (L)</string>
-    <string name="eye_right">RIGHT EYE (R)</string>
     <string name="eye_title">VRFUSION  •  %1$s</string>
     <string name="crosshair">◎</string>
+    <string name="video_decoder_quarantined">Decoder error — restart app</string>
     <string name="video_waiting">Waiting for video</string>
-    <string name="telemetry_hud">YAW: %1$d° | PITCH: %2$d° | ROLL: %3$d°
-BATTERY: %4$d%% | PACKETS: %5$d</string>
     <string name="button_center">Center</string>
     <string name="button_mic">Mic</string>
     <string name="button_hud">Hide HUD</string>
@@ -17,15 +14,6 @@ BATTERY: %4$d%% | PACKETS: %5$d</string>
     <string name="button_lenses">Settings</string>
     <string name="button_camera">Camera</string>
     <string name="settings_title">Display and lens settings</string>
-    <string name="scale_minus" formatted="false">– 5%</string>
-    <string name="scale_plus" formatted="false">+ 5%</string>
-    <string name="hud_minus" formatted="false">– 10%</string>
-    <string name="hud_plus" formatted="false">+ 10%</string>
-    <string name="offset_up">▲ UP (–10)</string>
-    <string name="offset_down">▼ DOWN (+10)</string>
-    <string name="ipd_minus">– 0.5 mm (–6 px)</string>
-    <string name="divider_minus">– 2 px</string>
-    <string name="divider_plus">+ 2 px</string>
     <string name="view_recentered">VIEW RECENTERED</string>
     <string name="camera_rgb">RGB</string>
     <string name="camera_pip">PiP</string>
@@ -37,7 +25,6 @@ BATTERY: %4$d%% | PACKETS: %5$d</string>
     <string name="status_start">Start</string>
     <string name="view_auto_recentered">VIEW AUTO-RECENTERED</string>
     <string name="video_receiving">Video receiving</string>
-    <string name="ipd_plus">+ 0.5 mm (+6px)</string>
     <string name="settings_center">Center</string>
     <string name="settings_reset">Reset</string>
     <string name="settings_close">Done</string>
@@ -53,13 +40,7 @@ BATTERY: %4$d%% | PACKETS: %5$d</string>
     <string name="settings_reset_notice">DEFAULT SETTINGS RESTORED</string>
     <string name="camera_notice">Requested camera: %1$s</string>
     <string name="camera_button">Camera: %1$s</string>
-    <string name="camera_settings">KINECT CAM: %1$s</string>
     <string name="codec_notice">CODEC: %1$s</string>
-    <string name="notice_success">✓ %1$s</string>
-    <string name="display_scale">DISPLAY SCALE: %1$d%%</string>
-    <string name="hud_scale">HUD SCALE: %1$d%%</string>
-    <string name="offset_y">Y OFFSET (HEIGHT): %1$d px</string>
-    <string name="ipd_value">IPD: %1$.1f mm (%2$+d px)</string>
     <string name="divider_off">SCREEN DIVIDER: 0 px (OFF)</string>
     <string name="divider_value">SCREEN DIVIDER: %1$d px</string>
     <string name="auto_recenter_on">VIDEO AUTO-RECENTER: ON (1.5 s)</string>

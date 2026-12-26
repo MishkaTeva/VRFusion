@@ -92,7 +92,7 @@ struct Consumer{
   const bool h264=a.codec==L"h264",main10=a.hdr!=L"off";const GUID codec=h264?NV_ENC_CODEC_H264_GUID:NV_ENC_CODEC_HEVC_GUID;
   NV_ENC_PRESET_CONFIG p{};p.version=NV_ENC_PRESET_CONFIG_VER;p.presetCfg.version=NV_ENC_CONFIG_VER;check(api.nvEncGetEncodePresetConfigEx(enc,codec,NV_ENC_PRESET_P1_GUID,NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY,&p),"preset");NV_ENC_CONFIG cfg=p.presetCfg;cfg.version=NV_ENC_CONFIG_VER;cfg.profileGUID=h264?NV_ENC_H264_PROFILE_HIGH_GUID:(main10?NV_ENC_HEVC_PROFILE_MAIN10_GUID:NV_ENC_HEVC_PROFILE_MAIN_GUID);cfg.gopLength=std::max(1u,static_cast<unsigned>(std::lround(a.fps/4)));cfg.frameIntervalP=1;
   cfg.rcParams.enableLookahead=0;cfg.rcParams.lookaheadDepth=0;cfg.rcParams.zeroReorderDelay=1;cfg.rcParams.enableAQ=0;cfg.rcParams.enableTemporalAQ=0;cfg.rcParams.multiPass=NV_ENC_MULTI_PASS_DISABLED;
-  if(a.bitrate==0){cfg.rcParams.rateControlMode=NV_ENC_PARAMS_RC_CONSTQP;cfg.rcParams.constQP={18,18,18};}else{cfg.rcParams.rateControlMode=NV_ENC_PARAMS_RC_CBR;cfg.rcParams.averageBitRate=static_cast<uint32_t>(a.bitrate)*1000000;cfg.rcParams.maxBitRate=cfg.rcParams.averageBitRate;cfg.rcParams.vbvBufferSize=2000000;cfg.rcParams.vbvInitialDelay=2000000;}
+  if(a.bitrate==0){cfg.rcParams.rateControlMode=NV_ENC_PARAMS_RC_CONSTQP;cfg.rcParams.constQP={18,18,18};}else{cfg.rcParams.rateControlMode=NV_ENC_PARAMS_RC_CBR;cfg.rcParams.averageBitRate=static_cast<uint32_t>(a.bitrate)*1000000;cfg.rcParams.maxBitRate=cfg.rcParams.averageBitRate;const double bitsPerFrame=static_cast<double>(cfg.rcParams.averageBitRate)/std::max(1.0,a.fps);const uint32_t vbvBits=static_cast<uint32_t>(std::clamp(std::llround(bitsPerFrame*2.0),500000LL,static_cast<long long>(cfg.rcParams.averageBitRate/2)));cfg.rcParams.vbvBufferSize=vbvBits;cfg.rcParams.vbvInitialDelay=vbvBits;}
   // Same SDR range/primaries/transfer for both codec-specific VUI structures.
   auto configureVui=[](auto& vui){vui.videoSignalTypePresentFlag=1;vui.videoFormat=NV_ENC_VUI_VIDEO_FORMAT_UNSPECIFIED;vui.videoFullRangeFlag=0;vui.colourDescriptionPresentFlag=1;vui.colourPrimaries=NV_ENC_VUI_COLOR_PRIMARIES_BT709;vui.transferCharacteristics=NV_ENC_VUI_TRANSFER_CHARACTERISTIC_SRGB;vui.colourMatrix=NV_ENC_VUI_MATRIX_COEFFS_BT709;};
   if(h264){auto& h=cfg.encodeCodecConfig.h264Config;h.idrPeriod=cfg.gopLength;h.chromaFormatIDC=1;h.repeatSPSPPS=1;h.outputAUD=1;h.inputBitDepth=NV_ENC_BIT_DEPTH_8;h.outputBitDepth=NV_ENC_BIT_DEPTH_8;configureVui(h.h264VUIParameters);}
@@ -101,6 +101,7 @@ struct Consumer{
    if(a.hdr==L"hdr10"||a.hdr==L"hdr10plus"||a.hdr==L"dovi_p81"){h.outputMasteringDisplay=1;h.outputMaxCll=1;}
    if(a.hdr==L"dovi_p81")h.tier=NV_ENC_TIER_HEVC_HIGH;
   }
+
   if(main10){converter=std::make_unique<vrfusion_native::GpuHdrP010>(device.Get(),kWidth,kHeight);inputFormat=NV_ENC_BUFFER_FORMAT_YUV420_10BIT;}
   if(a.hdr==L"hdr10plus")dynamicAnalysis=std::make_unique<vrfusion_native::GpuHdr10PlusAnalysis>(device.Get(),kWidth,kHeight);
   if(a.hdr==L"dovi_p81"){doviRpu=std::make_unique<vrfusion_native::DoviRpu>();doviAnalysis=std::make_unique<vrfusion_native::GpuDoviLuma>(device.Get(),kWidth,kHeight);}
@@ -131,20 +132,11 @@ struct Consumer{
   if(sourceAge>100){release(sl);++skipped;lastSeq=sl.seq;return false;}
   const bool forceIdr=epochs.NeedsIdr(static_cast<uint64_t>(auEpoch));
   vrfusion_native::hdr10plus::Payload dynamicPayload{};
-  if(dynamicAnalysis){
-   const auto measured=dynamicAnalysis->Analyze(ctx.Get(),sl.sourceView.Get(),static_cast<uint64_t>(sl.seq));
-   const auto stats=vrfusion_native::hdr10plus::ReduceSampled(measured.histogram,measured.maxScl,measured.sumMaxQ6,measured.count,(kWidth/12)*(kHeight/12));
-   dynamicPayload=vrfusion_native::hdr10plus::SerializeT35(stats);
-  }
-  vrfusion_native::DoviRpu::Result rpu{};
-  if(doviAnalysis){
-   const auto luma=doviAnalysis->Analyze(ctx.Get(),sl.sourceView.Get(),static_cast<uint64_t>(sl.seq));
-   rpu=doviRpu->Generate(luma.minNits,luma.maxNits,luma.meanNits);
-   if(rpu.stats.normalized)++doviNormalized;
-   if(doviLoggedEpoch!=static_cast<uint64_t>(auEpoch)){doviLoggedEpoch=static_cast<uint64_t>(auEpoch);const auto& stt=rpu.stats;
-    std::cout<<"GPU_NATIVE_DOVI_L1 epoch="<<auEpoch<<" measured="<<stt.measured_min<<","<<stt.measured_max<<","<<stt.measured_avg<<" encoded="<<stt.encoded_min<<","<<stt.encoded_max<<","<<stt.encoded_avg<<" normalized="<<stt.normalized<<" samples="<<luma.samples<<"\n"<<std::flush;}
-  }
+  if(dynamicAnalysis)dynamicAnalysis->Dispatch(ctx.Get(),sl.sourceView.Get(),static_cast<uint64_t>(sl.seq));
+  if(doviAnalysis)doviAnalysis->Dispatch(ctx.Get(),sl.sourceView.Get(),static_cast<uint64_t>(sl.seq));
   if(converter){const auto mode=(a.hdr==L"hdr10"||a.hdr==L"hdr10plus"||a.hdr==L"dovi_p81")?vrfusion_native::HdrTransfer::PQ:(a.hdr==L"hlg"?vrfusion_native::HdrTransfer::HLG:vrfusion_native::HdrTransfer::SDR10);converter->Convert(ctx.Get(),sl.sourceView.Get(),sl.converted,mode);ctx->Flush();}
+  if(dynamicAnalysis){const auto measured=dynamicAnalysis->Readback(ctx.Get());const auto stats=vrfusion_native::hdr10plus::ReduceSampled(measured.histogram,measured.maxScl,measured.sumMaxQ6,measured.count,(kWidth/12)*(kHeight/12));dynamicPayload=vrfusion_native::hdr10plus::SerializeT35(stats);}
+  vrfusion_native::DoviRpu::Result rpu{};
   NV_ENC_MAP_INPUT_RESOURCE map{};map.version=NV_ENC_MAP_INPUT_RESOURCE_VER;map.registeredResource=sl.reg;check(api.nvEncMapInputResource(enc,&map),"map frame");sl.mapped=map.mappedResource;req(map.mappedBufferFmt==inputFormat,"mapped format mismatch");
   NV_ENC_PIC_PARAMS p{};p.version=NV_ENC_PIC_PARAMS_VER;p.inputBuffer=sl.mapped;p.bufferFmt=inputFormat;p.inputWidth=kWidth;p.inputHeight=kHeight;p.outputBitstream=bitstream;p.completionEvent=event;p.pictureStruct=NV_ENC_PIC_STRUCT_FRAME;p.inputTimeStamp=static_cast<uint64_t>(sl.seq);p.inputDuration=1;p.frameIdx=static_cast<uint32_t>(sl.seq);
   // SDR-derived PQ, nominal 203-nit mastering envelope. Static values
@@ -156,7 +148,8 @@ struct Consumer{
   NV_ENC_SEI_PAYLOAD dynamicSei{};
   if(dynamicAnalysis){dynamicSei.payloadType=4;dynamicSei.payloadSize=static_cast<uint32_t>(dynamicPayload.size());dynamicSei.payload=dynamicPayload.data();p.codecPicParams.hevcPicParams.seiPayloadArrayCnt=1;p.codecPicParams.hevcPicParams.seiPayloadArray=&dynamicSei;}
   if(forceIdr)p.encodePicFlags=NV_ENC_PIC_FLAG_FORCEIDR|NV_ENC_PIC_FLAG_OUTPUT_SPSPPS;
-  sl.inFlight=true;const auto code=api.nvEncEncodePicture(enc,&p);if(code!=NV_ENC_SUCCESS){abandoned=true;check(code,"encode picture");}
+  const auto code=api.nvEncEncodePicture(enc,&p);if(code!=NV_ENC_SUCCESS){check(code,"encode picture");}sl.inFlight=true;
+  if(doviAnalysis){try{const auto luma=doviAnalysis->Readback(ctx.Get());rpu=doviRpu->Generate(luma.minNits,luma.maxNits,luma.meanNits);if(rpu.stats.normalized)++doviNormalized;if(doviLoggedEpoch!=static_cast<uint64_t>(auEpoch)){doviLoggedEpoch=static_cast<uint64_t>(auEpoch);const auto& stt=rpu.stats;std::cout<<"GPU_NATIVE_DOVI_L1 epoch="<<auEpoch<<" measured="<<stt.measured_min<<","<<stt.measured_max<<","<<stt.measured_avg<<" encoded="<<stt.encoded_min<<","<<stt.encoded_max<<","<<stt.encoded_avg<<" normalized="<<stt.normalized<<" samples="<<luma.samples<<"\n"<<std::flush;}}catch(...){if(WaitForSingleObject(event,1000)==WAIT_OBJECT_0)sl.inFlight=false;else abandoned=true;throw;}}
   const auto until=Clock::now()+std::chrono::seconds(1);bool stale=false;
   for(;;){DWORD r=WaitForSingleObject(event,5);if(r==WAIT_OBJECT_0)break;if(r!=WAIT_TIMEOUT||Clock::now()>=until){abandoned=true;throw std::runtime_error("NVENC completion timeout; abandon generation");}
    if(!alive(true)||Load64(&st->epoch)!=auEpoch||cancelled()||(a.seconds&&Clock::now()>=deadline))stale=true;
@@ -183,19 +176,20 @@ struct Consumer{
       if(next-now>std::chrono::milliseconds(20)){const int drop=latest();if(drop>=0){release(slots[drop]);++skipped;}}
       pollWait.OneMs();continue;}
     int i=latest();if(i<0){if(now-lastFresh>std::chrono::milliseconds(1000))throw std::runtime_error("no fresh GPU frame for 1000 ms");pollWait.OneMs();}
-    else{const bool scene=(slots[i].epoch&1)==0;if(encode(slots[i])){lastFresh=now;if(scene&&Load64(&st->epoch)==epoch)++sceneWindow;}else if(now-lastFresh>std::chrono::milliseconds(1000))throw std::runtime_error("only stale GPU frames for 1000 ms");
-      if((epoch&1)==0&&a.fps<120.0){next+=interval;if(next<=now)next=now+interval;}}
+    else{const bool scene=(slots[i].epoch&1)==0;const bool encoded=encode(slots[i]);if(encoded){lastFresh=now;if(scene&&Load64(&st->epoch)==epoch)++sceneWindow;}else if(now-lastFresh>std::chrono::milliseconds(1000))throw std::runtime_error("only stale GPU frames for 1000 ms");
+      if(encoded&&(epoch&1)==0&&a.fps<120.0){next+=interval;if(next<=now)next=now+interval;}}
     const auto reportNow=Clock::now();if(reportNow-reportAt>=std::chrono::seconds(1)){double sceneFps=(epoch&1)?0.0:sceneWindow/std::chrono::duration<double>(reportNow-reportAt).count();std::cout<<"GPU_NATIVE_PROGRESS frames="<<sent<<" fps="<<sceneFps<<" skipped="<<skipped<<" ringDrops="<<Load64(&st->ringDrops)<<" black="<<(epoch&1)<<"\n"<<std::flush;reportAt=reportNow;sceneWindow=0;}
    }}catch(const Stop&){ }
   const double elapsed=std::chrono::duration<double>(Clock::now()-started).count();
-  std::cout<<std::fixed<<std::setprecision(3)<<"GPU_NATIVE_RESULT frames="<<sent<<" fps="<<sent/elapsed<<" skipped="<<skipped<<" bytes="<<bytes<<" encode_send_avg_ms="<<lag.mean()<<" p95="<<lag.p95()<<" publication_to_send_avg_ms="<<age.mean()<<" p95="<<age.p95()<<" dovi_normalized="<<doviNormalized<<"\n"<<std::flush;
+  const double fps=elapsed>0.0?sent/elapsed:0.0;
+  std::cout<<std::fixed<<std::setprecision(3)<<"GPU_NATIVE_RESULT frames="<<sent<<" fps="<<fps<<" skipped="<<skipped<<" bytes="<<bytes<<" encode_send_avg_ms="<<lag.mean()<<" p95="<<lag.p95()<<" publication_to_send_avg_ms="<<age.mean()<<" p95="<<age.p95()<<" dovi_normalized="<<doviNormalized<<"\n"<<std::flush;
  }
  ~Consumer(){
   // No slot may be returned before its encode completion. If hardware is stuck,
   // invalidate claim and leave the generation abandoned; producer stops on heartbeat/reader loss.
   if(claimed&&st&&st->generation==gen&&Load32(&st->consumerPid)==static_cast<LONG>(pid)){Store64(&st->consumerHeartbeatMs,0);InterlockedCompareExchange(&st->consumerPid,0,static_cast<LONG>(pid));claimed=false;}
   if(enc){if(locked)api.nvEncUnlockBitstream(enc,bitstream);
-   if(!abandoned){for(auto& sl:slots){if(sl.mapped)api.nvEncUnmapInputResource(enc,sl.mapped);sl.mapped=nullptr;if(sl.held&&!sl.inFlight)sl.key->ReleaseSync(0);sl.held=false;}
+   if(!abandoned){for(auto& sl:slots){if(sl.mapped)api.nvEncUnmapInputResource(enc,sl.mapped);sl.mapped=nullptr;if(sl.held&&!sl.inFlight){const HRESULT relHr=sl.key->ReleaseSync(0);if(relHr!=S_OK)std::cerr<<"GPU_NATIVE_CLEANUP_RELEASE_FAILED HRESULT="<<static_cast<unsigned>(relHr)<<"\n";}sl.held=false;}
     if(eventRegistered){NV_ENC_EVENT_PARAMS ev{};ev.version=NV_ENC_EVENT_PARAMS_VER;ev.completionEvent=event;api.nvEncUnregisterAsyncEvent(enc,&ev);}if(eosRegistered){NV_ENC_EVENT_PARAMS ev{};ev.version=NV_ENC_EVENT_PARAMS_VER;ev.completionEvent=eos;api.nvEncUnregisterAsyncEvent(enc,&ev);}if(bitstream)api.nvEncDestroyBitstreamBuffer(enc,bitstream);for(auto& sl:slots)if(sl.reg)api.nvEncUnregisterResource(enc,sl.reg);}
    api.nvEncDestroyEncoder(enc);}
   if(event)CloseHandle(event);if(eos)CloseHandle(eos);if(dll)FreeLibrary(dll);if(st)UnmapViewOfFile(st);if(mapping)CloseHandle(mapping);

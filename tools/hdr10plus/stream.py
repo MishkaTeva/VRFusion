@@ -50,7 +50,7 @@ def sample_coordinates(width:int,height:int,stride:int):
     return yy,xx
 
 def measure(frame: bytes|bytearray|memoryview,width:int,height:int,stride:int=SAMPLE_STRIDE)->Stats:
-    if len(frame)!=width*height*4 or stride<1:raise StreamError('invalid raw frame size')
+    if width<=0 or height<=0 or len(frame)!=width*height*4 or stride<1:raise StreamError('invalid raw frame size')
     arr=np.frombuffer(frame,dtype=np.uint8).reshape(height,width,4)
     if stride==1:rgb=arr[:,:,:3]
     else:
@@ -102,12 +102,17 @@ def escape_rbsp(rbsp:bytes)->bytes:
 def registered_t35_present(nal:bytes)->bool:
     # Strictly parse any existing SEI; never append a second HDR10+ payload.
     rbsp=bytearray(); zero=0
-    for v in nal:
-        if zero>=2 and v==3:zero=0;continue
+    for idx,v in enumerate(nal):
+        if zero>=2 and v==3:
+            if idx+1>=len(nal) or nal[idx+1]>3:raise StreamError('invalid SEI emulation prevention byte')
+            zero=0;continue
         rbsp.append(v);zero=zero+1 if v==0 else 0
+    # Compute the trailing-byte position once, not a copied suffix per SEI field.
+    trailing=len(rbsp)
+    while trailing and rbsp[trailing-1]==0:trailing-=1
     i=0
     while i<len(rbsp):
-        if rbsp[i]==0x80 and not any(rbsp[i+1:]):return False
+        if i+1==trailing and rbsp[i]==0x80:return False
         def number():
             nonlocal i
             n=0
@@ -116,29 +121,42 @@ def registered_t35_present(nal:bytes)->bool:
             n+=rbsp[i];i+=1;return n
         typ=number();size=number()
         if i+size>len(rbsp):raise StreamError('truncated existing SEI')
-        if typ==4 and rbsp[i:i+6]==bytes.fromhex('b5 00 3c 00 01 04'):return True
+        if typ==4 and size>=6 and rbsp[i:i+6]==bytes.fromhex('b5 00 3c 00 01 04'):return True
         i+=size
     raise StreamError('missing SEI trailing bits')
 
 def insert_sei(packet:bytes,s:Stats)->bytes:
     # Prefix SEI NAL type 39; registered user data payload type 4.
     # One single-layer picture with exactly one first slice must be present.
-    first=None; first_slices=0
-    starts=list(START_CODE.finditer(packet))
-    if not starts or starts[0].start()!=0:raise StreamError('invalid Annex B packet')
-    for index,a in enumerate(starts):
+    first=None; first_slices=0; terminal=0
+    # At most two matches live at once, even for an AU with many NALs.
+    starts=START_CODE.finditer(packet)
+    a=next(starts,None)
+    if a is None or a.start()!=0:raise StreamError('invalid Annex B packet')
+    while a is not None:
+        following=next(starts,None)
         i=a.end()
-        if i+2>=len(packet):raise StreamError('truncated NAL')
+        end=following.start() if following is not None else len(packet)
+        while end>i and packet[end-1]==0:end-=1
+        if end-i<2:raise StreamError('truncated NAL header')
         typ=(packet[i]>>1)&63
         if packet[i]&0x80 or ((packet[i]&1)<<5)|(packet[i+1]>>3):raise StreamError('invalid/multilayer HEVC')
         if not packet[i+1]&7:raise StreamError('invalid temporal id')
-        end=starts[index+1].start() if index+1<len(starts) else len(packet)
+        if terminal==37 or (terminal==36 and typ!=37):raise StreamError('NAL after picture terminator')
+        # HEVC EOS/EOB have no RBSP. They may follow a picture, not replace it.
+        if typ in (36,37):
+            if first is None or end-i!=2 or packet[i+1]&7!=1:raise StreamError('invalid picture terminator')
+            terminal=typ;a=following
+            continue
+        if end-i<3:raise StreamError('truncated NAL')
+        if 22<=typ<=31:raise StreamError('reserved HEVC VCL NAL type')
         if typ in (39,40) and registered_t35_present(packet[i+2:end]):raise StreamError('unexpected preexisting HDR10+ metadata')
         if typ<=31:
             if first is None:
                 if not packet[i+2]&0x80:raise StreamError('packet starts with a non-first slice')
                 first=a.start()
             if packet[i+2]&0x80:first_slices+=1
+        a=following
     if first is None or first_slices!=1:raise StreamError('packet not exactly one HEVC picture')
     p=t35_payload(s);sei=b'\x00\x00\x00\x01\x4e\x01'+escape_rbsp(bytes((4,len(p)))+p+b'\x80')
     return packet[:first]+sei+packet[first:]
@@ -178,7 +196,8 @@ def read_packet(stream:BinaryIO,expected:int,fps:Fraction)->bytes|None:
 
 def ffmpeg_args(ffmpeg:str,width:int,height:int,fps:Fraction,bitrate:int)->list[str]:
     rate=f'{fps.numerator}/{fps.denominator}'; gop=max(1,round(float(fps)/4))
-    rate_args=['-rc','constqp','-qp','18'] if not bitrate else ['-b:v',f'{bitrate}M','-maxrate',f'{round(bitrate*1.5)}M','-bufsize','2M']
+    bufsize=max(2,round(bitrate*2/max(1.0,float(fps))))
+    rate_args=['-rc','constqp','-qp','18'] if not bitrate else ['-b:v',f'{bitrate}M','-maxrate',f'{round(bitrate*1.5)}M','-bufsize',f'{bufsize}M']
     return [ffmpeg,'-hide_banner','-loglevel','error','-nostdin','-nostats','-f','rawvideo','-pixel_format','rgba','-video_size',f'{width}x{height}','-framerate',rate,
       '-mastering_display',MASTERING,'-content_light','203,203','-i','pipe:0','-vf',COLOR_FILTER,'-pix_fmt','p010le','-sws_flags','fast_bilinear',
       '-c:v','hevc_nvenc','-profile:v','main10','-preset','p1','-tune','ull','-zerolatency','1','-bf','0','-rc-lookahead','0','-aud','1',
@@ -244,7 +263,7 @@ def run_pipeline(ffmpeg,width,height,source_fps,fps,bitrate,frames,send,*,stop_f
     """
     pending=queue.Queue(MAX_PENDING); errors=queue.Queue(); done=threading.Event(); stop=threading.Event(); metrics=Metrics(started=time.perf_counter())
     proc=subprocess.Popen(ffmpeg_args(ffmpeg,width,height,fps,bitrate),stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,bufsize=0)
-    job=None; err_tail=deque(maxlen=10)
+    job=None; err_tail=deque(maxlen=10); out=None; started_threads=[]
     try:
         job=KillJob(proc)
         # Buffered reader is necessary for readline interleaved with binary payload; a single consumer reads both.
@@ -273,15 +292,21 @@ def run_pipeline(ffmpeg,width,height,source_fps,fps,bitrate,frames,send,*,stop_f
                 except OSError:pass
                 done.set()
         def stderr():
-            for line in iter(proc.stderr.readline,b''):
-                err_tail.append(line.decode('utf-8','replace').strip())
+            try:
+                for line in iter(proc.stderr.readline,b''):
+                    err_tail.append(line.decode('utf-8','replace').strip())
+            except (OSError,ValueError):
+                if not stop.is_set():raise
         def watcher():
             while not stop.wait(.1):
                 if stop_file and os.path.exists(stop_file):
                     stop.set()
                     if proc.poll() is None:proc.terminate()
                     return
-        threading.Thread(target=produce,daemon=True).start();threading.Thread(target=stderr,daemon=True).start();threading.Thread(target=watcher,daemon=True).start()
+        for fn in (produce,stderr,watcher):
+            t=threading.Thread(target=fn,daemon=True)
+            t.start()
+            started_threads.append(t)
         while not stop.is_set():
             packet=read_packet(out,metrics.frames,fps)
             if packet is None:break
@@ -309,11 +334,28 @@ def run_pipeline(ffmpeg,width,height,source_fps,fps,bitrate,frames,send,*,stop_f
         raise
     finally:
         stop.set()
-        if proc.poll() is None:
-            proc.terminate()
-            try:proc.wait(timeout=2)
-            except subprocess.TimeoutExpired:proc.kill();proc.wait()
-        if job:job.close()
+        try:
+            try:
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:proc.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=2)
+            finally:
+                # The owned kill-on-close Job must be released even if ending
+                # the child fails; do it before waiting on its pipe workers.
+                if job:job.close()
+        finally:
+            try:
+                for pipe in (proc.stdin,out,proc.stdout,proc.stderr):
+                    if pipe is not None:
+                        try:pipe.close()
+                        except (OSError,ValueError):pass
+            finally:
+                # Thread.start can fail partway through setup. Never join a
+                # thread that did not start or let such a failure skip Job.close.
+                for t in started_threads:t.join(timeout=2)
 
 def rate(s):
     try:r=Fraction(s)

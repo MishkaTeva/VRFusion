@@ -20,7 +20,13 @@ int main(){try{
   auto start=std::chrono::steady_clock::now();auto s=analysis.Analyze(c.Get(),srv.Get(),i);elapsed+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
   assert(s.samples==16200);
   const double min=i%3==2?b:0,max=i%3==0?0:g,mean=i%3==0?0:(g+min)/2;
+  assert(s.minNits<=s.meanNits&&s.meanNits<=s.maxNits);
   assert(std::abs(s.minNits-min)<.002&&std::abs(s.maxNits-max)<.002&&std::abs(s.meanNits-mean)<.002);
  }
  std::cout<<"GPU actual DOVI luma pass 144 phases, analysis avg ms="<<elapsed/144<<"\n";
+ // Uniform non-zero gray frame: min == max, verify rounding never pushes mean outside [min, max].
+ const float gray[]={0.5f,0.5f,0.5f,1.0f};
+ c->ClearRenderTargetView(rtv.Get(),gray);
+ auto gs=analysis.Analyze(c.Get(),srv.Get(),0);
+ assert(gs.minNits<=gs.meanNits&&gs.meanNits<=gs.maxNits&&gs.minNits==gs.maxNits);
 }catch(const std::exception&e){std::cerr<<e.what()<<"\n";return 1;}}

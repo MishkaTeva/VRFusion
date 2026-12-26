@@ -34,27 +34,42 @@ function Require-File([string]$Path) {
     }
 }
 
-function Invoke-Native([string]$Tool, [string[]]$Arguments) {
+function Invoke-Native([string]$Tool, [string[]]$Arguments, [int]$TimeoutMs = 0) {
     # Resolve an actual native application. On Unix, invoking an arbitrary
     # non-executable path with the call operator can open it in a desktop
     # application (xdg-open), leaving LASTEXITCODE unset.
     $application = Get-Command -Name $Tool -CommandType Application -ErrorAction SilentlyContinue
     if (!$application) { throw "Required native tool is not executable: $Tool" }
-    if (!$onWindows) {
-        # PowerShell on POSIX uses .NET with ArgumentList; start directly
-        # through the OS, without opening documents or invoking a shell.
+    if (!$onWindows -or $TimeoutMs -gt 0) {
+        # Start directly through the OS without opening documents or invoking a shell.
         $startInfo=[Diagnostics.ProcessStartInfo]::new()
         $startInfo.FileName=$application.Source
         $startInfo.UseShellExecute=$false
-        foreach ($argument in $Arguments) { [void]$startInfo.ArgumentList.Add($argument) }
+        if (!$onWindows) {
+            foreach ($argument in $Arguments) { [void]$startInfo.ArgumentList.Add($argument) }
+        } else {
+            $startInfo.Arguments=($Arguments | ForEach-Object {
+                '"' + ($_ -replace '(\\*)"', '$1$1\"' -replace '(\\+)$', '$1$1') + '"'
+            }) -join ' '
+        }
         $process=$null
+        $timedOut=$false
         try {
             $process=[Diagnostics.Process]::Start($startInfo)
             if (!$process) { throw 'No process returned.' }
-            $process.WaitForExit()
-            $exitStatus=$process.ExitCode
+            if ($TimeoutMs -gt 0) {
+                if (!$process.WaitForExit($TimeoutMs)) {
+                    $timedOut=$true
+                    try { $process.Kill() } catch {}
+                    [void]$process.WaitForExit(3000)
+                }
+            } else {
+                $process.WaitForExit()
+            }
+            if (!$timedOut) { $exitStatus=$process.ExitCode }
         } catch { throw "Required native tool is not executable or could not start: $Tool ($($_.Exception.Message))" }
         finally { if ($process) { $process.Dispose() } }
+        if ($timedOut) { throw "$(Split-Path -Leaf $Tool) timed out after $($TimeoutMs) ms." }
     } else {
         & $application @Arguments
         $exitStatus=Get-Variable -Name LASTEXITCODE -ValueOnly -ErrorAction SilentlyContinue
@@ -109,8 +124,14 @@ $androidJar = Join-Path $sdk 'platforms/android-34/android.jar'
 $aapt2 = Join-Path $buildTools "aapt2$exe"
 $zipalign = Join-Path $buildTools "zipalign$exe"
 # The D8 bundled with Build-Tools 34.0.0 crashes on nested enum classes.
-# Use the repository's existing R8 8.2.33 from SDK Command-line Tools 12.0.
-$d8 = Join-Path $PSScriptRoot 'sdk/cmdline-tools/lib/r8.jar'
+# Prefer R8 from the configured SDK cmdline-tools, then fall back to the repo copy.
+$d8Candidates = @(
+    (Join-Path $sdk 'cmdline-tools/latest/lib/r8.jar'),
+    (Join-Path $sdk 'cmdline-tools/lib/r8.jar'),
+    (Join-Path $PSScriptRoot 'sdk/cmdline-tools/lib/r8.jar')
+)
+$d8 = $d8Candidates | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+if (-not $d8) { $d8 = $d8Candidates[-1] }
 $apksigner = Join-Path $buildTools 'lib/apksigner.jar'
 foreach ($tool in @($androidJar, $aapt2, $zipalign, $d8, $apksigner)) { Require-File $tool }
 
@@ -125,12 +146,16 @@ $usesSdk = $manifestXml.DocumentElement.SelectSingleNode('uses-sdk')
 if (-not $usesSdk) { throw 'AndroidManifest.xml must declare minSdkVersion.' }
 $minApi = $usesSdk.GetAttribute('minSdkVersion', 'http://schemas.android.com/apk/res/android')
 if ($minApi -notmatch '^[1-9][0-9]*$') { throw 'AndroidManifest.xml minSdkVersion must be numeric.' }
-$javaFiles = @(Get-ChildItem -LiteralPath (Join-Path $src 'com/vrfusion/tracker') -File -Filter '*.java' |
-    Sort-Object Name | ForEach-Object FullName)
+$javaFiles = @(Get-ChildItem -LiteralPath (Join-Path $src 'com/vrfusion/tracker') -File -Recurse -Filter '*.java' |
+    Sort-Object FullName | ForEach-Object FullName)
 if ($javaFiles.Count -eq 0) { throw "No Java sources found in $src." }
 
 if ($Deploy) {
-    $adb = Join-Path $sdk "platform-tools/adb$exe"
+    $sdkAdb = Join-Path $sdk "platform-tools/adb$exe"
+    $repoAdb = Join-Path $PSScriptRoot "platform-tools/adb$exe"
+    $adb = if (Test-Path -LiteralPath $sdkAdb -PathType Leaf) { $sdkAdb }
+           elseif (Test-Path -LiteralPath $repoAdb -PathType Leaf) { $repoAdb }
+           else { $sdkAdb }
     Require-File $adb
 }
 
@@ -182,13 +207,22 @@ try {
 
     $destination = Split-Path -Parent $output
     $null = [IO.Directory]::CreateDirectory($destination)
-    [IO.File]::Copy($signed, $output, $false)
+    $tmpOutput = Join-Path $destination ('.vrfusion-apk-' + [guid]::NewGuid().ToString('N') + '.tmp')
+    try {
+        [IO.File]::Copy($signed, $tmpOutput, $false)
+        if ($output -ieq $shippedApk -or (Test-Path -LiteralPath $output)) {
+            throw "Refusing to overwrite an existing or release APK: $output. Choose another -OutputPath."
+        }
+        [IO.File]::Move($tmpOutput, $output)
+    } finally {
+        if ([IO.File]::Exists($tmpOutput)) { [IO.File]::Delete($tmpOutput) }
+    }
 } finally {
-    Remove-Item -LiteralPath $work -Recurse -Force
+    Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
 }
 
 Write-Host "APK built and signature verified: $output"
 if ($Deploy) {
-    Invoke-Native $adb @('-s', $DeviceSerial, 'install', '-r', '--user', '0', $output)
+    Invoke-Native $adb @('-s', $DeviceSerial, 'install', '-r', '--user', '0', $output) -TimeoutMs 120000
     Write-Host "APK installed: $DeviceSerial"
 }

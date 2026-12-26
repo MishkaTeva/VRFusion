@@ -12,6 +12,7 @@ permissions:
 jobs:
   validate:
     runs-on: windows-2025
+    timeout-minutes: 15
 
     steps:
     - name: Checkout code
@@ -24,8 +25,8 @@ jobs:
       with:
         python-version: '3.11'
 
-    - name: Validate Python Control Center Syntax
-      run: python -m py_compile VRFusion_Control_Center.py
+    - name: Validate Python Syntax
+      run: python -m compileall -q VRFusion_Control_Center.py tests tools
 
     - name: Validate PowerShell Scripts
       shell: pwsh
@@ -34,6 +35,10 @@ jobs:
             Write-Host "Validating $($_.Name)..."
             [scriptblock]::Create((Get-Content $_.FullName -Raw)) | Out-Null
         }
+
+    - name: Compile-check SteamVR_Render_Settings.cs
+      shell: powershell
+      run: Add-Type -Path SteamVR_Render_Settings.cs
 
     # Never discover the Kinect hardware diagnostics in tests/ by default.
     - name: Test APK build options without hardware
@@ -68,7 +73,7 @@ jobs:
       shell: cmd
       run: |
         for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do call "%%i\VC\Auxiliary\Build\vcvars64.bat"
-        cl /nologo /W4 /EHsc /std:c++17 /Fo"%RUNNER_TEMP%\camera_pipe.obj" /Fe"%RUNNER_TEMP%\camera_pipe.exe" tests\test_driver_camera_pipe.cpp || exit /b 1
+        cl /nologo /W4 /WX /EHsc /std:c++17 /Fo"%RUNNER_TEMP%\camera_pipe.obj" /Fe"%RUNNER_TEMP%\camera_pipe.exe" tests\test_driver_camera_pipe.cpp || exit /b 1
         "%RUNNER_TEMP%\camera_pipe.exe"
         if errorlevel 1 exit /b 1
         cl /nologo /W4 /WX /EHsc /std:c++17 /Fo"%RUNNER_TEMP%\hmd-imu.obj" /Fe"%RUNNER_TEMP%\hmd-imu.exe" tests\test_driver_hmd_imu.cpp || exit /b 1
@@ -102,8 +107,8 @@ jobs:
     - name: Test experimental Dolby metadata ABI without GPU
       run: cargo test --locked --manifest-path tools/dolby_vision/Cargo.toml --lib
 
-    - name: Check Rust overlay and test code
-      run: cargo check --locked --tests --manifest-path vrfusion_overlay/Cargo.toml
+    - name: Test Rust overlay
+      run: cargo test --locked --manifest-path vrfusion_overlay/Cargo.toml
 
   headless:
     runs-on: ubuntu-24.04
@@ -195,6 +200,9 @@ jobs:
           app_src/com/vrfusion/tracker/PcTrackingLease.java \
           app_src/com/vrfusion/tracker/DiscoveryProtocol.java \
           app_src/com/vrfusion/tracker/AudioWire.java \
+          app_src/com/vrfusion/tracker/AudioCapture.java \
+          app_src/com/vrfusion/tracker/TcpCommandLine.java \
+          app_src/com/vrfusion/tracker/NumericIp.java \
           app_src/com/vrfusion/tracker/VideoSession.java tests/android/*.java
         java -cp "$classes" com.vrfusion.tracker.AnnexBReaderTest
         java -cp "$classes" com.vrfusion.tracker.KvriPacketTest
@@ -202,6 +210,9 @@ jobs:
         java -cp "$classes" com.vrfusion.tracker.PcTrackingLeaseTest
         java -cp "$classes" com.vrfusion.tracker.DiscoveryProtocolTest
         java -cp "$classes" com.vrfusion.tracker.AudioWireTest
+        java -cp "$classes" com.vrfusion.tracker.AudioCaptureTest
+        java -cp "$classes" com.vrfusion.tracker.TcpCommandLineTest
+        java -cp "$classes" com.vrfusion.tracker.NumericIpTest
         java -cp "$classes" com.vrfusion.tracker.RollInversionTest
         java -cp "$classes" com.vrfusion.tracker.DecodedOutputDrainTest
         java -cp "$classes" com.vrfusion.tracker.StereoGeometryTest

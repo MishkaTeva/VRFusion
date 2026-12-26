@@ -4,12 +4,15 @@ import android.media.MediaCodec;
 import android.media.MediaCodecInfo;
 import android.media.MediaFormat;
 import android.os.Build;
+import android.os.SystemClock;
 import android.util.Log;
 import android.view.Surface;
 import java.io.IOException;
 import java.lang.ref.WeakReference;
 import java.net.InetSocketAddress;
 import java.nio.ByteBuffer;
+import java.nio.channels.SelectionKey;
+import java.nio.channels.Selector;
 import java.nio.channels.ServerSocketChannel;
 import java.nio.channels.SocketChannel;
 
@@ -17,6 +20,7 @@ import java.nio.channels.SocketChannel;
 final class VideoWorker extends VideoSession {
     private static final String TAG = "VideoWorker";
     private static final int SOCKET_RECEIVE_BUFFER = 2 * 1024 * 1024;
+    private static final long READ_TIMEOUT_MS = 10_000L;
     private final WeakReference<MainActivity> activity;
     private final Surface surface;
     private final int port;
@@ -46,14 +50,19 @@ final class VideoWorker extends VideoSession {
                 Log.i(TAG, "TCP Video Server listening on port " + port + " (USB/Wi-Fi)");
                 while (!stopped()) {
                     boolean announced = false;
-                    try (SocketChannel client = listener.accept()) {
+                    try (SocketChannel client = listener.accept();
+                         Selector selector = Selector.open()) {
                         if (stopped()) return;
+                        client.socket().setKeepAlive(true);
                         client.socket().setTcpNoDelay(true);
                         client.socket().setReceiveBufferSize(SOCKET_RECEIVE_BUFFER);
+                        client.configureBlocking(false);
+                        client.register(selector, SelectionKey.OP_READ);
                         connectedPeer = ++sequence;
                         Log.i(TAG, "Video stream connected, receiveBuffer=" + client.socket().getReceiveBufferSize());
                         if (!deliver(CONNECT)) return;
                         announced = true;
+                        long lastDataMs = SystemClock.elapsedRealtime();
                         long sampleFrom = System.nanoTime(), readNs = 0, handoffNs = 0;
                         long maxReadNs = 0, maxHandoffNs = 0, receivedBytes = 0;
                         int chunks = 0;
@@ -62,11 +71,34 @@ final class VideoWorker extends VideoSession {
                             bytes.clear();
                             long readStarted = System.nanoTime();
                             int count = client.read(bytes);
+                            if (count == 0) {
+                                long nowMs = SystemClock.elapsedRealtime();
+                                long remainingMs = READ_TIMEOUT_MS - (nowMs - lastDataMs);
+                                if (remainingMs <= 0L) {
+                                    Log.w(TAG, "Video TCP read timeout; closing stalled peer");
+                                    break;
+                                }
+                                int selected = selector.select(remainingMs);
+                                if (stopped() || Thread.currentThread().isInterrupted()) return;
+                                if (selected == 0) {
+                                    Log.w(TAG, "Video TCP read timeout; closing stalled peer");
+                                    break;
+                                }
+                                selector.selectedKeys().clear();
+                                count = client.read(bytes);
+                            }
                             long readFinished = System.nanoTime();
                             if (stopped()) return;
                             if (count < 0) break;
-                            if (count == 0) continue;
-                            lastPacketTime = System.currentTimeMillis();
+                            if (count == 0) {
+                                if (SystemClock.elapsedRealtime() - lastDataMs >= READ_TIMEOUT_MS) {
+                                    Log.w(TAG, "Video TCP read timeout; closing stalled peer");
+                                    break;
+                                }
+                                continue;
+                            }
+                            lastDataMs = SystemClock.elapsedRealtime();
+                            lastPacketTime = lastDataMs;
                             if (!deliver(count)) return;
                             long handoffFinished = System.nanoTime();
                             long read = readFinished - readStarted, handoff = handoffFinished - readFinished;
@@ -105,6 +137,18 @@ final class VideoWorker extends VideoSession {
                 Thread.sleep(500);
             }
         }
+    }
+
+    @Override String preferredMime() {
+        return MainActivity.getPreferredVideoMime();
+    }
+
+    @Override boolean isTransientDecoderError(Exception failure) {
+        if (failure instanceof MediaCodec.CodecException) {
+            MediaCodec.CodecException ce = (MediaCodec.CodecException) failure;
+            return ce.isTransient() || ce.isRecoverable();
+        }
+        return false;
     }
 
     @Override boolean newPeerPreferenceChanged() {
@@ -292,7 +336,9 @@ final class VideoWorker extends VideoSession {
                 new DecodedOutputDrain.FormatSignature(staticFormatKeys.length);
         private int formatEvents, formatStaticChanges, formatHdr10PlusEvents, formatHdr10PlusMaxBytes;
         private static final long REPORT_INTERVAL_NS = 2_000_000_000L;
-        private long sampleFrom, outputPollMillis;
+        private static final long MIN_AU_IDLE_DRAIN_NS = 1_000_000L;
+        private long sampleFrom, outputPollMillis, lastDrainNanos;
+        private boolean inputSubmittedSinceDrain;
         private int queuedPictures, inputTimeouts, inputTooLarge, ready, coalesced, submitted;
         private final Hdr10PlusSeiProbe hdr10PlusProbe = new Hdr10PlusSeiProbe();
         private int hdr10PlusSeiReceived, hdr10PlusSeiQueued;
@@ -337,7 +383,7 @@ final class VideoWorker extends VideoSession {
             }
             int index = codec.dequeueInputBuffer(10000);
             if (index < 0 && !stopped()) {
-                drain();
+                drainNow();
                 if (!stopped()) index = codec.dequeueInputBuffer(10000);
             }
             if (stopped()) return;
@@ -359,7 +405,9 @@ final class VideoWorker extends VideoSession {
             boolean key = hevc ? type >= 19 && type <= 21 : type == 5;
             int flags = config ? MediaCodec.BUFFER_FLAG_CODEC_CONFIG : key ? MediaCodec.BUFFER_FLAG_KEY_FRAME : 0;
             if (!stopped()) {
-                codec.queueInputBuffer(index, 0, length, System.nanoTime() / 1000L, flags);
+                long pts = nextPts();
+                codec.queueInputBuffer(index, 0, length, pts, flags);
+                inputSubmittedSinceDrain = true;
                 if (picture) queuedPictures++;
                 hdr10PlusSeiQueued += hdrMessages;
             }
@@ -380,13 +428,19 @@ final class VideoWorker extends VideoSession {
             }
         }
 
+        private long nextPts() {
+            long pts = Math.max(lastAuPts + 1, System.nanoTime() / 1000L);
+            lastAuPts = pts;
+            return pts;
+        }
+
         private boolean submitLegacyAu(byte[] data, int length, boolean idr, boolean parameterSets, int hdr) {
             if (stopped()) return false;
             if (!auRecovery.accept(idr, parameterSets)) { auSkipped++; return false; }
             if (sampleFrom == 0) sampleFrom = System.nanoTime();
             int index = codec.dequeueInputBuffer(10000);
             if (index < 0 && !stopped()) {
-                drain();
+                drainNow();
                 if (!stopped()) index = codec.dequeueInputBuffer(10000);
             }
             if (stopped()) return false;
@@ -404,9 +458,9 @@ final class VideoWorker extends VideoSession {
             }
             input.put(data, 0, length);
             if (!stopped()) {
-                long pts = Math.max(lastAuPts + 1, System.nanoTime() / 1000L);
-                lastAuPts = pts;
+                long pts = nextPts();
                 codec.queueInputBuffer(index, 0, length, pts, idr ? MediaCodec.BUFFER_FLAG_KEY_FRAME : 0);
+                inputSubmittedSinceDrain = true;
                 if (hdrFrameTracker != null) hdrFrameTracker.record(pts, hdr);
                 auRecovery.submitted();
                 queuedPictures++;
@@ -417,6 +471,21 @@ final class VideoWorker extends VideoSession {
         }
 
         @Override public void drain() {
+            long now = System.nanoTime();
+            if ((legacyAu != null || dolby) && !inputSubmittedSinceDrain
+                    && lastDrainNanos != 0 && now - lastDrainNanos < MIN_AU_IDLE_DRAIN_NS) {
+                return;
+            }
+            drainNow(now);
+        }
+
+        private void drainNow() {
+            drainNow(System.nanoTime());
+        }
+
+        private void drainNow(long now) {
+            lastDrainNanos = now;
+            inputSubmittedSinceDrain = false;
             boolean display = outputDrain.drain(this);
             ready += outputDrain.readyFrames();
             coalesced += outputDrain.coalescedFrames();

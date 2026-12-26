@@ -1,9 +1,14 @@
 package com.vrfusion.tracker;
 
 import java.math.BigDecimal;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /** Pure helpers for the display mode sample and locale-neutral GET_STAT protocol. */
 final class DisplayRefreshTelemetry {
+    private static final Pattern DRIVER_DISPLAY_STATE_PATTERN = Pattern.compile(
+            "DISPLAY_CONTROLS:SHIFT=(0|-?(?:[1-9][0-9]?|100));CAM_MODE=([0-4]);CAM_READY=([01])");
+
     private DisplayRefreshTelemetry() {}
 
     static float validHz(float sample) {
@@ -59,8 +64,7 @@ final class DisplayRefreshTelemetry {
      * field; a camera command acceptance is not evidence of fresh imagery. */
     static DriverDisplayState parseDriverDisplayState(String reply) {
         if (reply == null) return null;
-        java.util.regex.Matcher m = java.util.regex.Pattern.compile(
-                "DISPLAY_CONTROLS:SHIFT=(0|-?(?:[1-9][0-9]?|100));CAM_MODE=([0-4]);CAM_READY=([01])").matcher(reply);
+        Matcher m = DRIVER_DISPLAY_STATE_PATTERN.matcher(reply);
         if (!m.matches()) return null;
         int shift = Integer.parseInt(m.group(1)), mode = Integer.parseInt(m.group(2));
         boolean ready = "1".equals(m.group(3));

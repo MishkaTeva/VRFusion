@@ -16,7 +16,7 @@ class GpuDoviLuma {
  Microsoft::WRL::ComPtr<ID3D11Buffer> params,gpu,staging;
  Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> stats;
  unsigned width,height;
- static constexpr unsigned stride=12, scale=64, peak=2030*scale, words=4;
+ static constexpr unsigned stride=12, scale=64, peak=2030*scale, words=5;
  static constexpr char source[]=R"(
 Texture2D<float4> src:register(t0);
 RWStructuredBuffer<uint> stats:register(u0);
@@ -35,13 +35,20 @@ float Lin(float v){return v<=0.04045?v/12.92:pow((v+0.055)/1.055,2.4);}
    InterlockedMax(minInv,129920-q);InterlockedMax(maxLum,q);InterlockedAdd(sumLum,q);InterlockedAdd(countv,1);
  }
  GroupMemoryBarrierWithGroupSync();
- if(tid==0&&countv){InterlockedMax(stats[0],minInv);InterlockedMax(stats[1],maxLum);InterlockedAdd(stats[2],sumLum);InterlockedAdd(stats[3],countv);}
+ if(tid==0&&countv){
+   InterlockedMax(stats[0],minInv);
+   InterlockedMax(stats[1],maxLum);
+   uint prev=0;
+   InterlockedAdd(stats[2],sumLum,prev);
+   if(0xffffffffu-prev<sumLum)InterlockedAdd(stats[3],1u);
+   InterlockedAdd(stats[4],countv);
+ }
 })";
  static void Check(HRESULT hr,const char* op){if(FAILED(hr))throw std::runtime_error(std::string(op)+" HRESULT="+std::to_string((unsigned)hr));}
 public:
  struct Luma {float minNits,maxNits,meanNits;unsigned samples;};
  GpuDoviLuma(ID3D11Device*dev,unsigned w,unsigned h):width(w),height(h){
-   if(!w||!h||w%stride||h%stride||uint64_t(w/stride)*(h/stride)*peak>UINT32_MAX)throw std::invalid_argument("DOVI sample geometry");
+   if(!w||!h||w%stride||h%stride||uint64_t(w/stride)*(h/stride)>UINT32_MAX)throw std::invalid_argument("DOVI sample geometry");
    Microsoft::WRL::ComPtr<ID3DBlob> code,err;HRESULT r=D3DCompile(source,sizeof(source)-1,nullptr,nullptr,nullptr,"Main","cs_5_0",D3DCOMPILE_OPTIMIZATION_LEVEL3,0,&code,&err);
    if(FAILED(r)&&err)throw std::runtime_error(std::string((const char*)err->GetBufferPointer(),err->GetBufferSize()));
    Check(r,"compile DOVI luma analysis");Check(dev->CreateComputeShader(code->GetBufferPointer(),code->GetBufferSize(),nullptr,&shader),"create DOVI luma shader");
@@ -54,7 +61,7 @@ public:
    b.Usage=D3D11_USAGE_STAGING;b.BindFlags=0;b.CPUAccessFlags=D3D11_CPU_ACCESS_READ;b.MiscFlags=0;b.StructureByteStride=0;
    Check(dev->CreateBuffer(&b,nullptr,&staging),"DOVI compact stats readback");
  }
- Luma Analyze(ID3D11DeviceContext*ctx,ID3D11ShaderResourceView*src,uint64_t seq){
+ void Dispatch(ID3D11DeviceContext*ctx,ID3D11ShaderResourceView*src,uint64_t seq){
    const unsigned phase=static_cast<unsigned>(seq%144);
    struct {unsigned w,h,x,y;} p{width,height,phase%12,phase/12};const UINT zeros[4]={0,0,0,0};
    ctx->ClearUnorderedAccessViewUint(stats.Get(),zeros);ctx->UpdateSubresource(params.Get(),0,nullptr,&p,0,0);
@@ -63,13 +70,24 @@ public:
    ctx->Dispatch((width/stride+15)/16,(height/stride+15)/16,1);
    ctx->CSSetUnorderedAccessViews(0,1,&empty,nullptr);ID3D11ShaderResourceView* noSrc=nullptr;
    ctx->CSSetShaderResources(0,1,&noSrc);ctx->CSSetShader(nullptr,nullptr,0);
-   ctx->CopyResource(staging.Get(),gpu.Get());D3D11_MAPPED_SUBRESOURCE m{};Check(ctx->Map(staging.Get(),0,D3D11_MAP_READ,0,&m),"DOVI 16-byte stats Map");
+   ctx->CopyResource(staging.Get(),gpu.Get());
+ }
+ Luma Readback(ID3D11DeviceContext*ctx){
+   D3D11_MAPPED_SUBRESOURCE m{};Check(ctx->Map(staging.Get(),0,D3D11_MAP_READ,0,&m),"DOVI 20-byte stats Map");
    std::array<uint32_t,words> v{};std::memcpy(v.data(),m.pData,words*4);ctx->Unmap(staging.Get(),0);
    const unsigned expected=(width/stride)*(height/stride);
-   if(v[3]!=expected||v[0]>peak||v[1]>peak)throw std::runtime_error("DOVI invalid GPU stats");
-   const unsigned min=peak-v[0],max=v[1];const uint64_t sum=v[2];
+   if(v[4]!=expected||v[0]>peak||v[1]>peak)throw std::runtime_error("DOVI invalid GPU stats");
+   const unsigned min=peak-v[0],max=v[1];const uint64_t sum=uint64_t(v[2])|(uint64_t(v[3])<<32);
    if(min>max||sum<uint64_t(min)*expected||sum>uint64_t(max)*expected)throw std::runtime_error("DOVI inconsistent luma bounds");
-   return {float(min)/640.0f,float(max)/640.0f,static_cast<float>(double(sum)/(640.0*expected)),expected};
+   const float minNits=float(min)/640.0f,maxNits=float(max)/640.0f;
+   float meanNits=static_cast<float>(double(sum)/(640.0*expected));
+   if(meanNits<minNits)meanNits=minNits;
+   if(meanNits>maxNits)meanNits=maxNits;
+   return {minNits,maxNits,meanNits,expected};
+ }
+ Luma Analyze(ID3D11DeviceContext*ctx,ID3D11ShaderResourceView*src,uint64_t seq){
+   Dispatch(ctx,src,seq);
+   return Readback(ctx);
  }
 };
 }

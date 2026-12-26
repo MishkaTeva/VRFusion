@@ -54,6 +54,24 @@ abstract class VideoSession {
         }
     }
 
+    /** Main-looper ownership of the window override, separate from transport lifetime. */
+    static final class Brightness {
+        enum Mode { SYSTEM, VIDEO, DIM }
+        private boolean dimmed;
+        private Mode applied;
+
+        boolean dimmed() { return dimmed; }
+        void setDimmed(boolean dim) { dimmed = dim; }
+
+        Mode desired(boolean visible, boolean receiving) {
+            if (!visible) return Mode.SYSTEM;
+            return dimmed ? Mode.DIM : receiving ? Mode.VIDEO : Mode.SYSTEM;
+        }
+
+        boolean needsApply(Mode desired) { return applied != desired; }
+        void applied(Mode mode) { applied = mode; }
+    }
+
     /** Process-wide in the Activity. Only the newest request survives a retiring session. */
     static final class Gate {
         private VideoSession active, wanted;
@@ -70,6 +88,8 @@ abstract class VideoSession {
             if (active == null) launch();
             else active.cancel();
         }
+
+        synchronized boolean isQuarantined() { return quarantined; }
 
         synchronized void stop(VideoSession session) {
             if (wanted == session) wanted = null;
@@ -124,6 +144,8 @@ abstract class VideoSession {
     abstract void error(String where, Exception failure);
     void switched(String mime) {}
     boolean newPeerPreferenceChanged() { return false; }
+    String preferredMime() { return initialMime; }
+    boolean isTransientDecoderError(Exception failure) { return false; }
     long nowNanos() { return System.nanoTime(); }
 
     private void launchWorkers(Gate gate) {
@@ -150,14 +172,17 @@ abstract class VideoSession {
         }
     }
 
-    private synchronized void cancel() {
-        if (cancelled) return;
-        cancelled = true;
-        notifyAll();
-        // Interrupting NIO can itself close a channel. Neither that close nor vendor cleanup
-        // belongs on the UI thread. A blocked codec is deliberately NOT interrupted/released.
-        if (receiver != null && receiver != Thread.currentThread()) {
-            new Thread(receiver::interrupt, "VRFusion-VideoWake").start();
+    private void cancel() {
+        Thread toInterrupt;
+        synchronized (this) {
+            if (cancelled) return;
+            cancelled = true;
+            notifyAll();
+            toInterrupt = receiver;
+        }
+        // Interrupt directly outside the monitor to avoid spawning an OS thread per stop/reconnect.
+        if (toInterrupt != null && toInterrupt != Thread.currentThread()) {
+            toInterrupt.interrupt();
         }
     }
 
@@ -203,6 +228,8 @@ abstract class VideoSession {
             selectCodec(initialMime, false);
             boolean hasPeer = false, peerActive = false;
             String preferredMime = initialMime;
+            String lastRequestedMime = initialMime;
+            long lastRecoverAt = NO_CONFIGURE_FAILURE;
             while (!stopped()) {
                 int next, chunkIndex = -1;
                 synchronized (this) {
@@ -222,9 +249,17 @@ abstract class VideoSession {
                 if (next == CONNECT) {
                     reader.reset();
                     avcConfigureFailedAt = hevcConfigureFailedAt = NO_CONFIGURE_FAILURE;
+                    lastRecoverAt = NO_CONFIGURE_FAILURE;
                     boolean profileChanged = newPeerPreferenceChanged();
-                    if (hasPeer || profileChanged) {
-                        if (currentMime != null) preferredMime = currentMime;
+                    String requestedMime = preferredMime();
+                    boolean mimeChanged = requestedMime != null && !requestedMime.equals(lastRequestedMime);
+                    if (requestedMime != null) lastRequestedMime = requestedMime;
+                    if (hasPeer || profileChanged || mimeChanged) {
+                        if (profileChanged || mimeChanged) {
+                            preferredMime = requestedMime != null ? requestedMime : initialMime;
+                        } else if (currentMime != null) {
+                            preferredMime = currentMime;
+                        }
                         closeDecoder(); // no delayed output from a superseded peer
                         if (!stopped()) selectCodec(preferredMime, false);
                     }
@@ -237,13 +272,24 @@ abstract class VideoSession {
                     reader.reset();
                     if (currentMime != null) preferredMime = currentMime;
                     closeDecoder();
+                } else if (next > 0) {
+                    try {
+                        reader.append(chunks[chunkIndex].array(), next);
+                    } catch (RuntimeException e) {
+                        lastRecoverAt = recoverOrRethrow(e, reader, preferredMime, lastRecoverAt);
+                    }
                 }
-                else if (next > 0) reader.append(chunks[chunkIndex].array(), next);
                 if (next != EMPTY) {
                     synchronized (this) { processingIndex = -1; processing = false; notifyAll(); }
                 }
                 // Drain also between chunks; don't add a 10 ms stall per NAL.
-                if (!stopped() && peerActive && decoder != null) decoder.drain();
+                if (!stopped() && peerActive && decoder != null) {
+                    try {
+                        decoder.drain();
+                    } catch (RuntimeException e) {
+                        lastRecoverAt = recoverOrRethrow(e, reader, preferredMime, lastRecoverAt);
+                    }
+                }
             }
         } finally {
             closeDecoder();
@@ -298,6 +344,21 @@ abstract class VideoSession {
         else hevcConfigureFailedAt = NO_CONFIGURE_FAILURE;
         currentMime = mime;
         if (notify) switched(mime);
+    }
+
+    private long recoverOrRethrow(RuntimeException failure, AnnexBReader reader,
+            String preferredMime, long lastRecoverAt) {
+        long now = nowNanos();
+        if (stopped() || !isTransientDecoderError(failure)
+                || (lastRecoverAt != NO_CONFIGURE_FAILURE && now - lastRecoverAt < CONFIGURE_RETRY_NANOS)) {
+            throw failure;
+        }
+        error("decoder (recovering)", failure);
+        reader.reset();
+        String restartMime = currentMime != null ? currentMime : preferredMime;
+        closeDecoder();
+        if (!stopped() && restartMime != null) selectCodec(restartMime, false);
+        return now;
     }
 
     private void closeDecoder() {

@@ -29,7 +29,13 @@ def run_case(exe,mode):
     with tempfile.TemporaryDirectory(prefix="vrfusion synthetic audio ") as td:
         stop=pathlib.Path(td)/"audio.stop"
         listener=socket.socket()
-        listener.bind(("127.0.0.1",0));listener.listen(1);listener.settimeout(10)
+        listener.bind(("127.0.0.1",0))
+        port=listener.getsockname()[1]
+        if mode=="refused":
+            listener.close()
+            listener=None
+        else:
+            listener.listen(1);listener.settimeout(10)
         counts={"playback":0,"mic":0,"controls":0}
         errors=[]
         authenticated=[]
@@ -90,17 +96,20 @@ def run_case(exe,mode):
             except (EOFError,ConnectionResetError,BrokenPipeError):
                 pass
             except BaseException as e: errors.append(e)
-        worker=threading.Thread(target=peer,daemon=True);worker.start()
+        worker=None
+        if listener is not None:
+            worker=threading.Thread(target=peer,daemon=True);worker.start()
         begin=time.monotonic()
         try:
-            p=subprocess.run([exe,"--host","127.0.0.1","--port",str(listener.getsockname()[1]),
+            p=subprocess.run([exe,"--host","127.0.0.1","--port",str(port),
                 "--stop-file",str(stop),"--synthetic-test","--mic","--seconds","8" if mode=="heartbeat" else "4",
                 *( [] if mode=="mic_only" else ["--synthetic-playback"]),*event_args],
                 input=TOKEN+"\n",capture_output=True,text=True,timeout=18)
         finally:
             if event:kernel.CloseHandle(event)
         elapsed=time.monotonic()-(authenticated[0] if authenticated else begin)
-        worker.join(timeout=4);listener.close()
+        if worker is not None: worker.join(timeout=4)
+        if listener is not None: listener.close()
         if errors:raise AssertionError((mode,errors[0],p.returncode,p.stdout,p.stderr)) from errors[0]
         if mode=="ok":
             assert p.returncode==0,(p.stdout,p.stderr)
@@ -113,11 +122,45 @@ def run_case(exe,mode):
             assert p.returncode==0,(p.stdout,p.stderr)
             assert 5.2<=elapsed<7.6,(elapsed,p.stdout,p.stderr)
             assert counts["playback"]>=100 and "VRAUDIO_STOPPED" in p.stdout,counts
+        elif mode=="refused":
+            assert p.returncode!=0,(p.stdout,p.stderr)
+            assert "VRAUDIO_FAILED" in p.stderr and "rejected" in p.stderr,(p.stdout,p.stderr)
+            assert elapsed<0.75,(elapsed,p.stdout,p.stderr)
         else:
             assert p.returncode!=0,(p.stdout,p.stderr)
             assert "VRAUDIO_FAILED" in p.stderr,p.stderr
-        print(mode,"PASS",counts)
+        print(mode,"PASS",f"elapsed={elapsed:.3f}s" if mode=="refused" else counts)
+
+def run_pre_auth_cases(exe,scratch=None):
+    """Actual bridge entrypoint, no complete token, no TCP or audio activation."""
+    with tempfile.TemporaryDirectory(prefix="audio-preauth-",dir=scratch) as td:
+        for mode in ("preexisting_stop","late_stop","token_timeout"):
+            stop=pathlib.Path(td)/(mode+".stop")
+            if mode=="preexisting_stop":stop.touch()
+            p=subprocess.Popen([exe,"--host","127.0.0.1","--port","1",
+                "--stop-file",str(stop),"--synthetic-test","--mic","--seconds","5"],
+                stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,bufsize=0)
+            try:
+                if mode=="late_stop":
+                    p.stdin.write(b"1234") # partial synthetic data, deliberately no newline
+                    time.sleep(.1)
+                    assert p.poll() is None,"bridge did not wait for a complete line"
+                    stop.touch()
+                # Keep the writer open while waiting. EOF cannot unblock the bridge.
+                p.wait(timeout=4)
+                stdout=p.stdout.read();stderr=p.stderr.read()
+                assert b"VRAUDIO_CONNECTED" not in stdout,(mode,stdout,stderr)
+                if mode=="token_timeout":
+                    assert p.returncode!=0 and b"lease token timeout" in stderr,(mode,p.returncode,stderr)
+                else:
+                    assert p.returncode==0,(mode,p.returncode,stdout,stderr)
+            finally:
+                if p.poll() is None:p.kill();p.wait(timeout=5)
+                for pipe in (p.stdin,p.stdout,p.stderr):
+                    if pipe is not None:pipe.close()
+            print(mode,"PASS")
 
 if __name__=="__main__":
     ap=argparse.ArgumentParser();ap.add_argument("--exe",required=True);a=ap.parse_args()
-    for mode in ("ok","mic_only","reject","malformed","silent","heartbeat"):run_case(a.exe,mode)
+    run_pre_auth_cases(a.exe)
+    for mode in ("ok","mic_only","reject","malformed","silent","refused","heartbeat"):run_case(a.exe,mode)

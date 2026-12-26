@@ -40,6 +40,8 @@ public final class VideoSessionTest {
         final String name;
         volatile int opens, closes, fed;
         volatile boolean emitIdle, failFirstOpen, failRelease, rejectAvc, surfaceLost, pipeline, profileChanged;
+        volatile boolean transientNextFeed, transientErrors;
+        volatile String requestedMime;
         volatile long testTime;
 
         Fake(String name, String mime, String pauseAt, List<String> events) {
@@ -102,6 +104,10 @@ public final class VideoSessionTest {
                 @Override public void feed(byte[] b, int offset, int len, int header) {
                     ownerOnly();
                     check(!outputPending, "many NALs arrived before any output drain");
+                    if (transientNextFeed) {
+                        transientNextFeed = false;
+                        throw new IllegalStateException("transient codec error");
+                    }
                     hold("input");
                     fed++;
                     outputPending = true;
@@ -128,6 +134,8 @@ public final class VideoSessionTest {
         }
         @Override void error(String where, Exception failure) { events.add(name + ":" + where + ":error"); }
         @Override long nowNanos() { return testTime; }
+        @Override String preferredMime() { return requestedMime != null ? requestedMime : super.preferredMime(); }
+        @Override boolean isTransientDecoderError(Exception failure) { return transientErrors; }
         @Override boolean newPeerPreferenceChanged() { boolean changed = profileChanged; profileChanged = false; return changed; }
     }
 
@@ -216,7 +224,46 @@ public final class VideoSessionTest {
         a.resume.countDown();
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
         while (!b.stopped() && System.nanoTime() < deadline) Thread.sleep(1);
-        check(b.stopped() && b.opens == 0 && a.closes == 1, "failed release must quarantine the gate");
+        check(b.stopped() && b.opens == 0 && a.closes == 1 && gate.isQuarantined(),
+                "failed release must quarantine the gate");
+    }
+
+    private static void connectRefreshesPreferredMime() throws Exception {
+        VideoSession.Gate gate = new VideoSession.Gate();
+        Fake f = new Fake("mimeRefresh", VideoSession.AVC, "", log());
+        gate.start(f);
+        try {
+            await(f.created, "initial speculative AVC");
+            f.requestedMime = VideoSession.HEVC;
+            f.profileChanged = true;
+            await(f.send(VideoSession.CONNECT).done, "connect after DOVI/HDR10+ preference");
+            check(f.opens == 2 && f.closes == 1 && VideoSession.HEVC.equals(f.mime()),
+                    "CONNECT must refresh preferredMime instead of reopening stale AVC");
+        } finally {
+            gate.stop(f);
+            await(f.rxExit, "mimeRefresh receiver exits");
+        }
+    }
+
+    private static void transientRecovery() throws Exception {
+        VideoSession.Gate gate = new VideoSession.Gate();
+        Fake f = new Fake("recover", VideoSession.AVC, "", log());
+        f.transientErrors = true;
+        gate.start(f);
+        try {
+            await(f.send(VideoSession.CONNECT).done, "recover peer");
+            f.transientNextFeed = true;
+            f.data((byte)0, (byte)0, (byte)1, (byte)0x65, (byte)1,
+                   (byte)0, (byte)0, (byte)1, (byte)0x09, (byte)0xf0);
+            check(!f.stopped() && f.opens == 2 && f.closes == 1,
+                    "transient decoder error must reopen decoder without killing session");
+            f.data((byte)0, (byte)0, (byte)1, (byte)0x65, (byte)2,
+                   (byte)0, (byte)0, (byte)1, (byte)0x09, (byte)0xf0);
+            check(f.fed == 1 && !gate.isQuarantined(), "recovered decoder accepts subsequent frames");
+        } finally {
+            gate.stop(f);
+            await(f.rxExit, "recover receiver exits");
+        }
     }
 
     private static void doubleBuffer(boolean cancelWhileFull) throws Exception {
@@ -408,6 +455,43 @@ public final class VideoSessionTest {
         check(!restored.wanted() && restored.acceptedStart(), "restored manual stop and later explicit start");
     }
 
+    private static void brightness() {
+        VideoSession.Brightness state = new VideoSession.Brightness();
+        VideoSession.Brightness.Mode system = VideoSession.Brightness.Mode.SYSTEM;
+        VideoSession.Brightness.Mode video = VideoSession.Brightness.Mode.VIDEO;
+        VideoSession.Brightness.Mode dim = VideoSession.Brightness.Mode.DIM;
+        check(state.desired(true, false) == system && state.needsApply(system), "idle window override");
+        state.applied(system);
+
+        // A touch sees incoming video before the first HUD tick. The peer can
+        // disappear immediately after that write, and the next tick must restore.
+        state.setDimmed(false);
+        check(state.desired(true, true) == video && state.needsApply(video), "touch before video tick");
+        state.applied(video);
+        check(state.desired(true, false) == system && state.needsApply(system), "stop after early touch");
+        // Failed Window operation is not recorded as applied.
+        check(state.needsApply(system), "failed restore must retry");
+        state.applied(system);
+        check(!state.needsApply(system), "no repeated window writes");
+
+        state.setDimmed(true);
+        check(state.desired(true, false) == dim && state.needsApply(dim), "idle stillness dim");
+        state.applied(dim);
+        check(state.desired(true, true) == dim && !state.needsApply(dim), "new peer cannot cancel stillness dim");
+        state.setDimmed(false);
+        check(state.desired(true, true) == video && state.needsApply(video), "touch or motion undims video");
+        state.applied(video);
+        check(state.desired(false, true) == system && state.needsApply(system), "paused activity releases override");
+        state.applied(system);
+        check(state.desired(true, true) == video && state.needsApply(video), "resumed active peer reapplies override");
+        state.applied(video);
+        state.setDimmed(true);
+        state.applied(dim);
+        check(state.desired(true, false) == dim, "stop while intentionally dimmed");
+        state.setDimmed(false);
+        check(state.desired(true, false) == system && state.needsApply(system), "undim idle restores system");
+    }
+
     public static void main(String[] args) throws Exception {
         AtomicReference<Throwable> failure = new AtomicReference<>();
         Thread.UncaughtExceptionHandler previous = Thread.getDefaultUncaughtExceptionHandler();
@@ -416,10 +500,13 @@ public final class VideoSessionTest {
             try {
                 polling();
                 requests();
+                brightness();
                 playback();
                 doubleBuffer(false);
                 doubleBuffer(true);
                 firstPeerProfileChange();
+                connectRefreshesPreferredMime();
+                transientRecovery();
                 reconnect();
                 configureBackoff();
                 surfaceLostAtConfigure();
@@ -433,6 +520,6 @@ public final class VideoSessionTest {
         Thread.setDefaultUncaughtExceptionHandler(previous);
         check(!suite.isAlive(), "lifecycle test blocked");
         if (failure.get() != null) throw new AssertionError(failure.get());
-        System.out.println("Video session: tracking button, playback, configure backoff, six blocked lifecycle phases and quarantine passed");
+        System.out.println("Video session: tracking button, brightness, playback, configure backoff, six blocked lifecycle phases and quarantine passed");
     }
 }

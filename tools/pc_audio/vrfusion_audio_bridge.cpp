@@ -2,7 +2,9 @@
 #define NOMINMAX
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <mstcpip.h>
 #include <windows.h>
+#include <timeapi.h>
 #include <mmdeviceapi.h>
 #include <audioclient.h>
 #include <functiondiscoverykeys_devpkey.h>
@@ -238,35 +240,104 @@ public:
             (a_.seconds&&Clock::now()-start_>=std::chrono::seconds(a_.seconds));
     }
 };
-void nonblocking(Socket& s){u_long one=1;if(ioctlsocket(s.value,FIONBIO,&one))throw std::runtime_error("audio nonblocking failed");int yes=1;setsockopt(s.value,IPPROTO_TCP,TCP_NODELAY,reinterpret_cast<char*>(&yes),sizeof(yes));}
+struct TimerResolution{
+    bool active=false;
+    TimerResolution(){active=(timeBeginPeriod(1)==TIMERR_NOERROR);}
+    ~TimerResolution(){if(active)timeEndPeriod(1);}
+};
+struct TokenScrubber{
+    std::string& value;
+    explicit TokenScrubber(std::string& s):value(s){}
+    ~TokenScrubber(){if(!value.empty())SecureZeroMemory(value.data(),value.size());}
+};
+// The launcher and synthetic test harness pass the lease through redirected
+// stdin. Neither an unclosed pipe nor a partial line may outlive cancellation.
+bool read_lease_token(std::string& token,const Lifetime& life){
+    HANDLE input=GetStdHandle(STD_INPUT_HANDLE);
+    if(!input||input==INVALID_HANDLE_VALUE||GetFileType(input)!=FILE_TYPE_PIPE)
+        throw std::runtime_error("audio lease token requires redirected stdin");
+    const auto deadline=Clock::now()+Ms(2000);
+    for(size_t i=0;i<34;){
+        if(life.stopped())return false;
+        if(Clock::now()>=deadline)throw std::runtime_error("audio lease token timeout");
+        DWORD available=0;
+        if(!PeekNamedPipe(input,nullptr,0,nullptr,&available,nullptr)){
+            if(life.stopped())return false;
+            throw std::runtime_error("audio lease token missing");
+        }
+        if(!available){Sleep(10);continue;}
+        // This process is the only reader; read no more than is already available.
+        char c=0;DWORD got=0;
+        if(!ReadFile(input,&c,1,&got,nullptr)||got!=1){
+            if(life.stopped())return false;
+            throw std::runtime_error("audio lease token missing");
+        }
+        ++i;
+        if(c=='\n'){
+            if(!token.empty()&&token.back()=='\r')token.pop_back();
+            if(!valid_token(token))throw std::runtime_error("invalid audio lease token");
+            return true;
+        }
+        token.push_back(c);
+    }
+    throw std::runtime_error("invalid audio lease token");
+}
+void nonblocking(Socket& s){
+    u_long one=1;
+    if(ioctlsocket(s.value,FIONBIO,&one))throw std::runtime_error("audio nonblocking failed");
+    int yes=1;
+    if(setsockopt(s.value,IPPROTO_TCP,TCP_NODELAY,reinterpret_cast<char*>(&yes),sizeof(yes))==SOCKET_ERROR){
+        std::cerr<<"VRAUDIO_WARN: TCP_NODELAY failed WSA="<<WSAGetLastError()<<std::endl;
+    }
+}
 bool ready(Socket& s,bool write,int wait_ms=20){
     fd_set fd;FD_ZERO(&fd);FD_SET(s.value,&fd);timeval tv{wait_ms/1000,(wait_ms%1000)*1000};
     int r=select(0,write?nullptr:&fd,write?&fd:nullptr,nullptr,&tv);
     if(r==SOCKET_ERROR)throw std::runtime_error("audio select failed");return r>0;
 }
+int wait_connect(Socket& s,int wait_ms=20){
+    fd_set wfds,efds;FD_ZERO(&wfds);FD_SET(s.value,&wfds);FD_ZERO(&efds);FD_SET(s.value,&efds);
+    timeval tv{wait_ms/1000,(wait_ms%1000)*1000};
+    int r=select(0,nullptr,&wfds,&efds,&tv);
+    if(r==SOCKET_ERROR)throw std::runtime_error("audio select failed");
+    if(r==0)return 0;
+    // On Windows Winsock, a failed nonblocking connect() signals exceptfds, not writefds.
+    if(FD_ISSET(s.value,&efds))return -1;
+    return FD_ISSET(s.value,&wfds)?1:0;
+}
 void connect_phone(Socket& s,const Args& a,const Lifetime& life){
     sockaddr_in peer{};peer.sin_family=AF_INET;peer.sin_port=htons(static_cast<uint16_t>(a.port));
     if(InetPtonW(AF_INET,a.host.c_str(),&peer.sin_addr)!=1)throw std::runtime_error("numeric selected phone IPv4 required");
     nonblocking(s);
+    if(peer.sin_addr.s_addr==htonl(INADDR_LOOPBACK)){
+        // Windows retries refused loopback SYNs for ~2.05 s by default; shorten only for loopback.
+        TCP_INITIAL_RTO_PARAMETERS rto{250,1};
+        DWORD bytes=0;
+        (void)WSAIoctl(s.value,SIO_TCP_INITIAL_RTO,&rto,sizeof(rto),nullptr,0,&bytes,nullptr,nullptr);
+    }
     if(connect(s.value,reinterpret_cast<sockaddr*>(&peer),sizeof(peer))==SOCKET_ERROR){
         int e=WSAGetLastError();if(e!=WSAEWOULDBLOCK&&e!=WSAEINPROGRESS)throw std::runtime_error("audio TCP connect failed");
-        auto deadline=Clock::now()+Ms(2000);
+        auto deadline=Clock::now()+Ms(2500);
         while(Clock::now()<deadline&&!life.stopped()){
-            if(!ready(s,true))continue;
-            int error=0,len=sizeof(error);if(getsockopt(s.value,SOL_SOCKET,SO_ERROR,reinterpret_cast<char*>(&error),&len)||error)throw std::runtime_error("audio TCP connection rejected");
+            int state=wait_connect(s);
+            if(state==0)continue;
+            int error=0,len=sizeof(error);
+            if(getsockopt(s.value,SOL_SOCKET,SO_ERROR,reinterpret_cast<char*>(&error),&len)||error||state<0)throw std::runtime_error("audio TCP connection rejected");
             return;
         }
         if(!life.stopped())throw std::runtime_error("audio TCP connect timeout");
     }
 }
 void handshake(Socket& s,const std::string& token,const Lifetime& life){
-    std::string request="VRA1 "+token+"\n";size_t at=0;auto end=Clock::now()+Ms(2000);
+    std::string request;TokenScrubber request_guard(request);request.reserve(38);
+    request.append("VRA1 ");request.append(token);request.push_back('\n');
+    size_t at=0;auto end=Clock::now()+Ms(2000);
     while(at<request.size()&&Clock::now()<end&&!life.stopped()){
         if(!ready(s,true))continue;
         int n=send(s.value,request.data()+at,static_cast<int>(request.size()-at),0);
         if(n>0)at+=static_cast<size_t>(n);else if(n==0||WSAGetLastError()!=WSAEWOULDBLOCK)throw std::runtime_error("audio handshake send failed");
     }
-    std::fill(request.begin(),request.end(),'\0');
+    if(!request.empty())SecureZeroMemory(request.data(),request.size());
     if(life.stopped())return;
     if(at!=request.size())throw std::runtime_error("audio handshake send timeout");
     std::string reply;
@@ -283,9 +354,11 @@ Bytes stereo(const Header& h,const uint8_t* p){
     else for(size_t i=0;i<h.frames;++i){b[4*i]=p[2*i];b[4*i+1]=p[2*i+1];b[4*i+2]=p[2*i];b[4*i+3]=p[2*i+1];}
     return b;
 }
-int bridge(const Args& a,std::string token){
-    Lifetime life(a);Net net;Socket s;connect_phone(s,a,life);if(life.stopped())return 0;
-    handshake(s,token,life);std::fill(token.begin(),token.end(),'\0');if(life.stopped())return 0;
+int bridge(const Args& a,std::string token,const Lifetime& life){
+    TokenScrubber token_guard(token);
+    if(life.stopped())return 0;
+    TimerResolution timer_res;Net net;Socket s;connect_phone(s,a,life);if(life.stopped())return 0;
+    handshake(s,token,life);if(!token.empty())SecureZeroMemory(token.data(),token.size());if(life.stopped())return 0;
     // No endpoint is activated until the selected phone accepted this lease.
     std::unique_ptr<Com> com;std::unique_ptr<Capture> capture;std::unique_ptr<Render> render;
     if(!a.synthetic&&(!a.playback.empty()||!a.mic_render.empty()))com=std::make_unique<Com>();
@@ -350,15 +423,11 @@ int bridge(const Args& a,std::string token){
 int wmain(int argc,wchar_t** argv){
     try{
         if(argc==2&&std::wstring(argv[1])==L"--list-endpoints")return list_endpoints();
-        auto a=parse(argc,argv);std::string token;
+        auto a=parse(argc,argv);Lifetime life(a);
+        if(life.stopped())return 0;
         // Never put tracking token in process arguments, logs or files.
-        for(size_t i=0;i<34;++i){
-            int c=std::cin.get();if(c==EOF)throw std::runtime_error("audio lease token missing");
-            if(c=='\n')break;
-            token.push_back(static_cast<char>(c));
-        }
-        if(!token.empty()&&token.back()=='\r')token.pop_back();
-        if(!valid_token(token))throw std::runtime_error("invalid audio lease token");
-        return bridge(a,std::move(token));
+        std::string token;TokenScrubber token_guard(token);token.reserve(34);
+        if(!read_lease_token(token,life)||life.stopped())return 0;
+        return bridge(a,std::move(token),life);
     }catch(const std::exception& e){std::cerr<<"VRAUDIO_FAILED: "<<e.what()<<std::endl;return 1;}
 }

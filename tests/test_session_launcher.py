@@ -324,6 +324,91 @@ finally { $outputStream.Dispose(); $inputStream.Dispose() }
             self.assertNotEqual(r.returncode, 0)
             self.assertEqual(out, a + marker)
 
+    @unittest.skipUnless(sys.platform == "win32", "requires Windows redirected process stdout")
+    def test_cancel_completes_reader_while_stdout_writer_is_still_alive(self):
+        # Actual process stdout: the socket must receive the first complete
+        # AU before cancellation is requested. The writer then holds a partial
+        # second packet open, or exits normally in the separate EOF case.
+        import base64
+        script = r"""
+param([string]$Source, [string]$FixtureData, [string]$Expected, [string]$Mode)
+$ErrorActionPreference = 'Stop'
+Add-Type -Path $Source
+$holder = $null; $reader = $null; $task = $null; $peer = $null
+$markerSocket = [Net.Sockets.TcpClient]::new()
+$cts = [Threading.CancellationTokenSource]::new()
+$listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
+try {
+    $self = Get-Process -Id $PID
+    try { $shell = $self.Path } finally { $self.Dispose() }
+    $psi = [Diagnostics.ProcessStartInfo]::new()
+    $psi.FileName = $shell
+    $writer = '$raw=[Convert]::FromBase64String("' + $FixtureData + '"); $stdout=[Console]::OpenStandardOutput(); $stdout.Write($raw,0,$raw.Length); $stdout.Flush();'
+    if ($Mode -eq 'cancel') { $writer += ' Start-Sleep -Seconds 30' }
+    $psi.Arguments = '-NoProfile -NonInteractive -EncodedCommand ' + [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($writer))
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardOutput = $true
+    $holder = [Diagnostics.Process]::Start($psi)
+    $reader = $holder.StandardOutput.BaseStream
+    $listener.Start()
+    $task = [VrfusionFrameMarker]::StartProcessOutput($reader, $markerSocket, '127.0.0.1', $listener.LocalEndpoint.Port, $false, $cts.Token)
+    $accept = $listener.AcceptTcpClientAsync()
+    if (!$accept.Wait(5000)) { throw 'Fixture did not connect.' }
+    $peer = $accept.GetAwaiter().GetResult()
+    $data = [byte[]]::new([Convert]::FromBase64String($Expected).Length)
+    $stream = $peer.GetStream()
+    $stream.ReadTimeout = 5000
+    for ($offset=0; $offset -lt $data.Length;) {
+        $count = $stream.Read($data, $offset, $data.Length-$offset)
+        if ($count -le 0) { throw 'Marker stopped before forwarding the complete packet.' }
+        $offset += $count
+    }
+    if ([Convert]::ToBase64String($data) -cne $Expected) { throw 'Marker payload/AUD changed.' }
+    if ($Mode -eq 'cancel') {
+        Start-Sleep -Milliseconds 100
+        if ($task.IsCompleted -or $holder.HasExited) { throw 'Fixture did not remain open for the partial next packet.' }
+        $cts.Cancel()
+        try { [void]$task.Wait(2000) } catch { if (!$task.IsCompleted) { throw } }
+        if (!$task.IsCanceled -or $holder.HasExited) { throw "Marker did not cancel before the writer closed: $($task.Status) $($task.Exception)" }
+    } else {
+        if (!$task.Wait(5000) -or $task.Status -ne 'RanToCompletion' -or !$holder.WaitForExit(2000)) {
+            throw 'Complete packet followed by writer EOF did not finish normally.'
+        }
+    }
+} finally {
+    try { $cts.Cancel() } catch {}
+    $markerSocket.Dispose()
+    if ($holder) {
+        if (!$holder.HasExited) { $holder.Kill() }
+        [void]$holder.WaitForExit(2000)
+    }
+    if ($task -and !$task.IsCompleted) { try { [void]$task.Wait(2000) } catch {} }
+    if (!$task -or $task.IsCompleted) {
+        if ($reader) { $reader.Dispose() }
+        $cts.Dispose()
+    }
+    if ($peer) { $peer.Dispose() }
+    $listener.Stop()
+    if ($holder) { $holder.Dispose() }
+}
+"""
+        payload = b"\x00\x00\x01\x65abc"
+        completed = self.record(payload)
+        pending = completed + self.record(b"\x00\x00\x01\x65other")[:-3]
+        expected = base64.b64encode(payload + bytes.fromhex("0000000109f0")).decode("ascii")
+        shells = dict.fromkeys(filter(None, (shutil.which("powershell.exe"), shutil.which("pwsh"), PWSH)))
+        with tempfile.TemporaryDirectory(prefix="vrfusion marker cancellation ") as directory:
+            fixture = Path(directory) / "pending-reader.ps1"
+            fixture.write_text(script, encoding="ascii")
+            for shell in shells:
+                for mode, data in (("cancel", pending), ("eof", completed)):
+                    with self.subTest(shell=shell, mode=mode):
+                        r = subprocess.run([shell, "-NoProfile", "-NonInteractive", "-File",
+                                            str(fixture), str(MARKER), base64.b64encode(data).decode("ascii"),
+                                            expected, mode], capture_output=True, timeout=30)
+                        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+
 
 @unittest.skipUnless(PWSH, "requires PowerShell")
 class UiSelection(unittest.TestCase):
@@ -389,6 +474,54 @@ foreach($line in @('STAT:DISPLAY_HZ=60','STAT:AUDIO_DUPLEX=1','STAT:AUDIO_DUPLEX
 """,encoding="ascii")
         result=subprocess.run([PWSH,"-NoProfile","-ExecutionPolicy","Bypass","-File",str(script),str(self.launcher)],capture_output=True,text=True,timeout=15)
         self.assertEqual(result.returncode,0,(result.stdout,result.stderr))
+
+    def test_audio_stop_attempts_owned_cleanup_after_graceful_failure(self):
+        script = self.root / "audio-stop.ps1"
+        script.write_text(r"""
+param([string]$Launcher)
+$ErrorActionPreference='Stop'
+Set-StrictMode -Version Latest
+$ast=[System.Management.Automation.Language.Parser]::ParseFile($Launcher,[ref]$null,[ref]$null)
+foreach($n in $ast.FindAll({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in @('Stop-PcAudioBridge','Stop-OwnedProcess')},$true)) {
+    . ([scriptblock]::Create($n.Extent.Text))
+}
+foreach ($scenario in @('write','wait','wait_and_hard','hard')) {
+    $proc=[pscustomobject]@{ Scenario=$scenario; HasExited=$false; Killed=$false; Disposed=$false; WaitCalls=[Collections.Generic.List[int]]::new() }
+    $proc | Add-Member ScriptMethod WaitForExit {
+        param([int]$Milliseconds)
+        $this.WaitCalls.Add($Milliseconds)
+        if ($Milliseconds -eq 1000) {
+            if ($this.Scenario -in @('wait','wait_and_hard')) { throw 'fixture graceful wait failure' }
+            return $false
+        }
+        if ($Milliseconds -ne 3000) { throw 'unexpected cleanup deadline' }
+        if ($this.Scenario -in @('hard','wait_and_hard')) { throw 'fixture hard wait failure' }
+        return $true
+    }
+    $proc | Add-Member ScriptMethod Kill { $this.Killed=$true; $this.HasExited=$true }
+    $proc | Add-Member ScriptMethod Dispose { $this.Disposed=$true }
+    $heartbeat=[pscustomobject]@{ Disposed=$false }
+    $heartbeat | Add-Member ScriptMethod Dispose { $this.Disposed=$true }
+    $stopFile=Join-Path $PSScriptRoot ('audio-' + $scenario + '.stop')
+    if ($scenario -eq 'write') { $null=[IO.Directory]::CreateDirectory($stopFile) }
+    $failure=$null
+    try { Stop-PcAudioBridge @{ Process=$proc; Heartbeat=$heartbeat; StopFile=$stopFile } }
+    catch { $failure=$_.Exception.Message }
+    if (!$failure -or !$proc.Killed -or !$proc.Disposed -or !$heartbeat.Disposed -or [IO.File]::Exists($stopFile)) {
+        throw "Cleanup was not attempted independently or failure was hidden in $scenario"
+    }
+    $expectedCalls=if ($scenario -eq 'write') { '3000' } else { '1000,3000' }
+    if (($proc.WaitCalls -join ',') -cne $expectedCalls) { throw "Unexpected waits in $scenario" }
+    if ($scenario -in @('wait','wait_and_hard') -and !$failure.Contains('fixture graceful wait failure')) { throw 'First graceful fault was lost.' }
+    if ($scenario -eq 'hard' -and !$failure.Contains('fixture hard wait failure')) { throw 'Hard cleanup fault was hidden.' }
+}
+""", encoding="ascii")
+        shells = dict.fromkeys(filter(None, (shutil.which("powershell.exe"), shutil.which("pwsh"), PWSH)))
+        for shell in shells:
+            with self.subTest(shell=shell):
+                result = subprocess.run([shell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File",
+                                         str(script), str(self.launcher)], capture_output=True, timeout=15)
+                self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
 
     def test_selected_adb_wifi_address_is_unambiguous_unicast(self):
         script=self.root / "wifi-address.ps1"
@@ -582,7 +715,7 @@ class Launcher(unittest.TestCase):
 
 
 WINDOWS_CONTROL_PEER = r"""
-param([ValidateSet('legacy','failed','timeout')][string]$Mode)
+param([ValidateSet('legacy','failed','timeout','delayed')][string]$Mode)
 $ErrorActionPreference = 'Stop'
 $root = $PSScriptRoot
 $hash = [Security.Cryptography.SHA256]::Create()
@@ -612,6 +745,7 @@ try {
             [IO.File]::WriteAllText((Join-Path $root 'peer.ready'), '')
             if (!$stop.WaitOne(10000)) { throw 'Fixture never received the Stop event.' }
             if ($Mode -eq 'failed') { [void]$failed.Set() }
+            elseif ($Mode -eq 'delayed') { Start-Sleep -Seconds 16; [void]$stopped.Set() }
             else { Start-Sleep -Seconds 18 }
         } finally { $stop.Dispose(); $stopped.Dispose(); $failed.Dispose() }
     }
@@ -619,43 +753,7 @@ try {
 """
 
 
-@unittest.skipUnless(sys.platform == "win32" and shutil.which("powershell.exe"), "requires Windows PowerShell")
-class WindowsStop(unittest.TestCase):
-    def setUp(self):
-        temp = tempfile.TemporaryDirectory(prefix="vrfusion stop fixture ")
-        self.addCleanup(temp.cleanup)
-        self.root = Path(temp.name).resolve()
-        self.launcher = self.root / LAUNCHER.name
-        self.bat = self.root / "Stop_VR_Session.bat"
-        self.display = FakeDisplayPeer()
-        self.addCleanup(self.display.close)
-        self.imu = FakeImuDriver()
-        self.addCleanup(self.imu.close)
-        self.launcher.write_text(LAUNCHER.read_text(encoding='utf-8').replace('$statusAddress = $PhoneAddress', "$statusAddress = '127.0.0.1'").replace('$statusPort = 9552', f'$statusPort = {self.display.port}').replace('$imuDriverPort = 9555', f'$imuDriverPort = {self.imu.port}'), encoding='utf-8')
-        shutil.copyfile(LAUNCHER.with_name(self.bat.name), self.bat)
-        # Production runtime API is tested independently. The launcher's
-        # exact lifecycle uses this isolated fixture instead of live SteamVR.
-        (self.root / "SteamVR_Render_Cap.ps1").write_text(r"""
-function Prepare-VrfusionRenderCapLease { }
-function Start-VrfusionRenderCapLease([int]$Eye) {
-    Add-Content -LiteralPath (Join-Path $PSScriptRoot 'render-cap.history') -Value "START:$Eye"
-    return @{Cap=$Eye}
-}
-function Test-VrfusionRenderCapLease($Lease) { }
-function Stop-VrfusionRenderCapLease($Lease) {
-    Add-Content -LiteralPath (Join-Path $PSScriptRoot 'render-cap.history') -Value "STOP:$($Lease.Cap)"
-}
-""",encoding="ascii")
-        self.mock_launcher = self.root / "mock.ps1"
-        self.mock_launcher.write_text(WRAPPER)
-        self.encoder = self.root / "ffmpeg.exe"
-        compiler = self.root / "compile.ps1"
-        compiler.write_text("""param([string]$Source, [string]$Path)
-$ErrorActionPreference = 'Stop'
-Add-Type -OutputType ConsoleApplication -OutputAssembly $Path -Path $Source
-""")
-        source = self.root / "mock.cs"
-        source.write_text(r"""
+MOCK_ENCODER_CS = r"""
 using System;
 using System.IO;
 using System.Diagnostics;
@@ -671,15 +769,9 @@ public class MockEncoder {
         Thread.Sleep(Timeout.Infinite);
     }
 }
-""")
-        subprocess.run(self.shell(compiler, "-Source", str(source), "-Path", str(self.encoder)), check=True, timeout=15)
+"""
 
-    def install_adb_fixture(self, mode):
-        adb_dir = self.root / "platform-tools"
-        adb_dir.mkdir()
-        (self.root / "adb-mode").write_text(mode)
-        source = self.root / "adb_mock.cs"
-        source.write_text(r'''
+MOCK_ADB_CS = r'''
 using System;
 using System.Diagnostics;
 using System.IO;
@@ -739,9 +831,152 @@ public class MockAdb {
         } else if (listing) Console.WriteLine("List of devices attached\nMockUSB\tdevice");
     }
 }
-''', encoding="ascii")
-        subprocess.run(self.shell(self.root / "compile.ps1", "-Source", str(source), "-Path", str(adb_dir / "adb.exe")),
-                       check=True, timeout=15)
+'''
+
+MOCK_NATIVE_CS = r'''
+using System;
+using System.IO;
+using System.Diagnostics;
+using System.Threading;
+public class MockNative {
+    public static int Main(string[] args) {
+        var root = Path.GetFullPath(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", ".."));
+        int pid = Process.GetCurrentProcess().Id;
+        if (args.Length==1 && args[0]=="--capabilities") {
+            File.AppendAllText(Path.Combine(root,"native.probe"),"probe\n");
+            if(File.ReadAllText(Path.Combine(root,"native-mode"))=="legacy") return 2;
+            Console.WriteLine("GPU_NATIVE_CAPS:H264=1;HEVC=1"); return 0;
+        }
+        if (args.Length==1 && args[0]=="--native10-capabilities") {
+            File.AppendAllText(Path.Combine(root,"native.probe10"),"probe10\n");
+            if(File.ReadAllText(Path.Combine(root,"native-mode"))=="legacy10") return 2;
+            Console.WriteLine("GPU_NATIVE_10BIT_CAPS:SDR10=1;HDR10=1;HLG=1"); return 0;
+        }
+        if (args.Length==1 && args[0]=="--native-hdr10plus-capabilities") {
+            File.AppendAllText(Path.Combine(root,"native.probeplus"),"probeplus\n");
+            if(File.ReadAllText(Path.Combine(root,"native-mode"))=="legacyplus") return 2;
+            if(File.ReadAllText(Path.Combine(root,"native-mode"))=="badplus") {
+                Console.WriteLine("GPU_NATIVE_HDR10PLUS_CAPS:HDR10PLUS=1;EXTRA=1"); return 0;
+            }
+            Console.WriteLine("GPU_NATIVE_HDR10PLUS_CAPS:HDR10PLUS=1"); return 0;
+        }
+        if (args.Length==1 && args[0]=="--native-dovi-capabilities") {
+            if(File.ReadAllText(Path.Combine(root,"native-mode"))=="legacydovi") return 2;
+            Console.WriteLine("GPU_NATIVE_DOVI_CAPS:P81=1"); return 0;
+        }
+        if (args.Length==3 && args[0]=="--dovi-config") {
+            double fps=Double.Parse(args[1],System.Globalization.CultureInfo.InvariantCulture);
+            Console.WriteLine(fps>85 ? "GPU_NATIVE_DOVI_CONFIG:010010451000000000000000000000000000000000000000" : "GPU_NATIVE_DOVI_CONFIG:010010351000000000000000000000000000000000000000"); return 0;
+        }
+        File.AppendAllText(Path.Combine(root, "native.history"), pid + "\t" + String.Join("\t", args) + "\n");
+        if (File.ReadAllText(Path.Combine(root,"native-mode")) == "fail") {
+            Console.Error.WriteLine("GPU_NATIVE_FAILED: fixture unsupported source"); return 1;
+        }
+        Console.WriteLine("GPU_NATIVE_ACTIVE generation=1 producer=1 epoch=2");
+        Console.WriteLine("GPU_NATIVE_PROGRESS frames=120 fps=120.0 black=0");
+        int index=Array.IndexOf(args,"--stop-file");
+        if(index<0||index+1>=args.Length) return 2;
+        while(!File.Exists(args[index+1])) Thread.Sleep(20);
+        File.AppendAllText(Path.Combine(root,"native.stopped"),pid+"\n");
+        return 0;
+    }
+}
+'''
+
+MOCK_AUDIO_CS = r"""
+using System;
+using System.IO;
+using System.Diagnostics;
+using System.Threading;
+using System.Security.Cryptography;
+using System.Text;
+public class MockAudio {
+    public static int Main(string[] args) {
+        var root=Path.GetFullPath(Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"..",".."));
+        string token=Console.ReadLine();
+        if(token==null || token.Length!=32)return 2;
+        using(var sha=SHA256.Create()) File.WriteAllText(Path.Combine(root,"audio.tokenhash"),BitConverter.ToString(sha.ComputeHash(Encoding.ASCII.GetBytes(token))).Replace("-","").ToLowerInvariant());
+        File.AppendAllText(Path.Combine(root,"audio.history"),Process.GetCurrentProcess().Id+"\t"+String.Join("\t",args)+"\n");
+        int parentIndex=Array.IndexOf(args,"--parent-pid"), timeIndex=Array.IndexOf(args,"--parent-filetime");
+        if(parentIndex<0||timeIndex<0)return 3;
+        using(var parent=Process.GetProcessById(Int32.Parse(args[parentIndex+1]))) {
+            if(parent.StartTime.ToUniversalTime().ToFileTimeUtc()!=Int64.Parse(args[timeIndex+1]))return 4;
+        }
+        if(File.ReadAllText(Path.Combine(root,"audio-mode"))=="fail"){Console.Error.WriteLine("VRAUDIO_FAILED: fixture handshake rejected");return 1;}
+        int playback=Array.IndexOf(args,"--playback-endpoint")>=0?1:0, mic=Array.IndexOf(args,"--mic")>=0?1:0;
+        string route=Array.IndexOf(args,"--mic-render-endpoint")>=0?"explicit-render":"none";
+        Console.WriteLine("VRAUDIO_CONNECTED desired_playback="+playback+" desired_mic="+mic+" mic_route="+route);
+        Console.WriteLine("VRAUDIO_STATUS playback_actual="+playback+" mic_actual="+mic+" mic_channels="+mic+" tx_frames=480 rx_frames=480 dropped=0 mic_route="+route);
+        int index=Array.IndexOf(args,"--stop-file");if(index<0)return 5;
+        while(!File.Exists(args[index+1]))Thread.Sleep(20);
+        File.WriteAllText(Path.Combine(root,"audio.stopped"),"yes");return 0;
+    }
+}
+"""
+
+@unittest.skipUnless(sys.platform == "win32" and shutil.which("powershell.exe"), "requires Windows PowerShell")
+class WindowsStop(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls._fixture_dir = Path(tempfile.mkdtemp(prefix="vrfusion-mock-bin-")).resolve()
+        cls._mock_encoder_exe = cls._fixture_dir / "ffmpeg.exe"
+        cls._mock_adb_exe = cls._fixture_dir / "adb.exe"
+        cls._mock_native_exe = cls._fixture_dir / "vrfusion_gpu_consumer.exe"
+        cls._mock_audio_exe = cls._fixture_dir / "vrfusion_audio_bridge.exe"
+        items = [
+            ("mock.cs", MOCK_ENCODER_CS, cls._mock_encoder_exe),
+            ("adb_mock.cs", MOCK_ADB_CS, cls._mock_adb_exe),
+            ("native_mock.cs", MOCK_NATIVE_CS, cls._mock_native_exe),
+            ("audio_mock.cs", MOCK_AUDIO_CS, cls._mock_audio_exe),
+        ]
+        lines = ["$ErrorActionPreference = 'Stop'"]
+        for name, code, out_exe in items:
+            src = cls._fixture_dir / name
+            src.write_text(code, encoding="ascii")
+            lines.append(f"Add-Type -OutputType ConsoleApplication -OutputAssembly '{out_exe}' -Path '{src}'")
+        compiler = cls._fixture_dir / "compile_all.ps1"
+        compiler.write_text("\n".join(lines) + "\n", encoding="ascii")
+        subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-File", str(compiler)], check=True, timeout=60)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls._fixture_dir, ignore_errors=True)
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix="vrfusion stop fixture ")
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.launcher = self.root / LAUNCHER.name
+        self.bat = self.root / "Stop_VR_Session.bat"
+        self.display = FakeDisplayPeer()
+        self.addCleanup(self.display.close)
+        self.imu = FakeImuDriver()
+        self.addCleanup(self.imu.close)
+        self.launcher.write_text(LAUNCHER.read_text(encoding='utf-8').replace('$statusAddress = $PhoneAddress', "$statusAddress = '127.0.0.1'").replace('$statusPort = 9552', f'$statusPort = {self.display.port}').replace('$imuDriverPort = 9555', f'$imuDriverPort = {self.imu.port}'), encoding='utf-8')
+        shutil.copyfile(LAUNCHER.with_name(self.bat.name), self.bat)
+        # Production runtime API is tested independently. The launcher's
+        # exact lifecycle uses this isolated fixture instead of live SteamVR.
+        (self.root / "SteamVR_Render_Cap.ps1").write_text(r"""
+function Prepare-VrfusionRenderCapLease { }
+function Start-VrfusionRenderCapLease([int]$Eye) {
+    Add-Content -LiteralPath (Join-Path $PSScriptRoot 'render-cap.history') -Value "START:$Eye"
+    return @{Cap=$Eye}
+}
+function Test-VrfusionRenderCapLease($Lease) { }
+function Stop-VrfusionRenderCapLease($Lease) {
+    Add-Content -LiteralPath (Join-Path $PSScriptRoot 'render-cap.history') -Value "STOP:$($Lease.Cap)"
+}
+""",encoding="ascii")
+        self.mock_launcher = self.root / "mock.ps1"
+        self.mock_launcher.write_text(WRAPPER)
+        self.encoder = self.root / "ffmpeg.exe"
+        shutil.copy2(self._mock_encoder_exe, self.encoder)
+
+    def install_adb_fixture(self, mode):
+        adb_dir = self.root / "platform-tools"
+        adb_dir.mkdir()
+        (self.root / "adb-mode").write_text(mode)
+        shutil.copy2(self._mock_adb_exe, adb_dir / "adb.exe")
         self.mock_launcher.write_text(WRAPPER.replace("-PhoneAddress $Phone", "-PhoneAddress $Phone -AdbSerial MockUSB"))
 
     def wait_adb_pid(self, launcher):
@@ -769,7 +1004,7 @@ public class MockAdb {
     def stop(self, temp="stop"):
         return subprocess.run(
             ["cmd.exe", "/d", "/c", "call", str(self.bat)], cwd=self.root,
-            env=self.env(temp), capture_output=True, text=True, timeout=24,
+            env=self.env(temp), capture_output=True, text=True, timeout=65,
         )
 
     def start(self, slow=False, marker_port=None):
@@ -1004,57 +1239,7 @@ public class MockAdb {
         helper = self.root / "tools" / "native_nvenc" / "vrfusion_gpu_consumer.exe"
         helper.parent.mkdir(parents=True)
         (self.root / "native-mode").write_text(mode, encoding="ascii")
-        source = self.root / "native_mock.cs"
-        source.write_text(r'''
-using System;
-using System.IO;
-using System.Diagnostics;
-using System.Threading;
-public class MockNative {
-    public static int Main(string[] args) {
-        var root = Path.GetFullPath(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", ".."));
-        int pid = Process.GetCurrentProcess().Id;
-        if (args.Length==1 && args[0]=="--capabilities") {
-            File.AppendAllText(Path.Combine(root,"native.probe"),"probe\n");
-            if(File.ReadAllText(Path.Combine(root,"native-mode"))=="legacy") return 2;
-            Console.WriteLine("GPU_NATIVE_CAPS:H264=1;HEVC=1"); return 0;
-        }
-        if (args.Length==1 && args[0]=="--native10-capabilities") {
-            File.AppendAllText(Path.Combine(root,"native.probe10"),"probe10\n");
-            if(File.ReadAllText(Path.Combine(root,"native-mode"))=="legacy10") return 2;
-            Console.WriteLine("GPU_NATIVE_10BIT_CAPS:SDR10=1;HDR10=1;HLG=1"); return 0;
-        }
-        if (args.Length==1 && args[0]=="--native-hdr10plus-capabilities") {
-            File.AppendAllText(Path.Combine(root,"native.probeplus"),"probeplus\n");
-            if(File.ReadAllText(Path.Combine(root,"native-mode"))=="legacyplus") return 2;
-            if(File.ReadAllText(Path.Combine(root,"native-mode"))=="badplus") {
-                Console.WriteLine("GPU_NATIVE_HDR10PLUS_CAPS:HDR10PLUS=1;EXTRA=1"); return 0;
-            }
-            Console.WriteLine("GPU_NATIVE_HDR10PLUS_CAPS:HDR10PLUS=1"); return 0;
-        }
-        if (args.Length==1 && args[0]=="--native-dovi-capabilities") {
-            if(File.ReadAllText(Path.Combine(root,"native-mode"))=="legacydovi") return 2;
-            Console.WriteLine("GPU_NATIVE_DOVI_CAPS:P81=1"); return 0;
-        }
-        if (args.Length==3 && args[0]=="--dovi-config") {
-            double fps=Double.Parse(args[1],System.Globalization.CultureInfo.InvariantCulture);
-            Console.WriteLine(fps>85 ? "GPU_NATIVE_DOVI_CONFIG:010010451000000000000000000000000000000000000000" : "GPU_NATIVE_DOVI_CONFIG:010010351000000000000000000000000000000000000000"); return 0;
-        }
-        File.AppendAllText(Path.Combine(root, "native.history"), pid + "\t" + String.Join("\t", args) + "\n");
-        if (File.ReadAllText(Path.Combine(root,"native-mode")) == "fail") {
-            Console.Error.WriteLine("GPU_NATIVE_FAILED: fixture unsupported source"); return 1;
-        }
-        Console.WriteLine("GPU_NATIVE_ACTIVE generation=1 producer=1 epoch=2");
-        Console.WriteLine("GPU_NATIVE_PROGRESS frames=120 fps=120.0 black=0");
-        int index=Array.IndexOf(args,"--stop-file");
-        if(index<0||index+1>=args.Length) return 2;
-        while(!File.Exists(args[index+1])) Thread.Sleep(20);
-        File.AppendAllText(Path.Combine(root,"native.stopped"),pid+"\n");
-        return 0;
-    }
-}
-''', encoding="ascii")
-        subprocess.run(self.shell(self.root / "compile.ps1", "-Source", str(source), "-Path", str(helper)), check=True, timeout=15)
+        shutil.copy2(self._mock_native_exe, helper)
         (self.root / "vrfusion_stream_cfg.json").write_text('{"codec":"hevc","fps":120,"bitrate_mbps":50}', encoding="ascii")
 
     def wait_native_history(self, launcher, count):
@@ -1442,38 +1627,7 @@ public class MockNative {
         helper=self.root / "tools/pc_audio/vrfusion_audio_bridge.exe"
         helper.parent.mkdir(parents=True)
         (self.root / "audio-mode").write_text(mode,encoding="ascii")
-        source=self.root / "audio_mock.cs"
-        source.write_text(r"""
-using System;
-using System.IO;
-using System.Diagnostics;
-using System.Threading;
-using System.Security.Cryptography;
-using System.Text;
-public class MockAudio {
-    public static int Main(string[] args) {
-        var root=Path.GetFullPath(Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"..",".."));
-        string token=Console.ReadLine();
-        if(token==null || token.Length!=32)return 2;
-        using(var sha=SHA256.Create()) File.WriteAllText(Path.Combine(root,"audio.tokenhash"),BitConverter.ToString(sha.ComputeHash(Encoding.ASCII.GetBytes(token))).Replace("-","").ToLowerInvariant());
-        File.AppendAllText(Path.Combine(root,"audio.history"),Process.GetCurrentProcess().Id+"\t"+String.Join("\t",args)+"\n");
-        int parentIndex=Array.IndexOf(args,"--parent-pid"), timeIndex=Array.IndexOf(args,"--parent-filetime");
-        if(parentIndex<0||timeIndex<0)return 3;
-        using(var parent=Process.GetProcessById(Int32.Parse(args[parentIndex+1]))) {
-            if(parent.StartTime.ToUniversalTime().ToFileTimeUtc()!=Int64.Parse(args[timeIndex+1]))return 4;
-        }
-        if(File.ReadAllText(Path.Combine(root,"audio-mode"))=="fail"){Console.Error.WriteLine("VRAUDIO_FAILED: fixture handshake rejected");return 1;}
-        int playback=Array.IndexOf(args,"--playback-endpoint")>=0?1:0, mic=Array.IndexOf(args,"--mic")>=0?1:0;
-        string route=Array.IndexOf(args,"--mic-render-endpoint")>=0?"explicit-render":"none";
-        Console.WriteLine("VRAUDIO_CONNECTED desired_playback="+playback+" desired_mic="+mic+" mic_route="+route);
-        Console.WriteLine("VRAUDIO_STATUS playback_actual="+playback+" mic_actual="+mic+" mic_channels="+mic+" tx_frames=480 rx_frames=480 dropped=0 mic_route="+route);
-        int index=Array.IndexOf(args,"--stop-file");if(index<0)return 5;
-        while(!File.Exists(args[index+1]))Thread.Sleep(20);
-        File.WriteAllText(Path.Combine(root,"audio.stopped"),"yes");return 0;
-    }
-}
-""",encoding="ascii")
-        subprocess.run(self.shell(self.root/"compile.ps1","-Source",str(source),"-Path",str(helper)),check=True,timeout=15)
+        shutil.copy2(self._mock_audio_exe, helper)
         wrapper=self.mock_launcher.read_text()
         self.mock_launcher.write_text(wrapper.replace("-PcAddress '192.0.2.99'",directions+" -PcAddress '192.0.2.99'"))
         self.display.reply=b"STAT:DISPLAY_HZ=60;AUDIO_DUPLEX=1;AUDIO_READY=1\n"
@@ -1642,11 +1796,52 @@ public class MockAudio {
         original=config.read_bytes()
         launcher=self.start()
         self.assertEqual(launcher.wait(timeout=10),1)
-        self.assertIn("Dolby Vision P8.1 requires the verified native sender", " ".join(launcher.stdout.read().split()))
+        self.assertIn("".join("Dolby Vision P8.1 requires the verified native sender".split()), "".join(launcher.stdout.read().split()))
         self.assertFalse((self.root / "adb-args").exists())
         self.assertFalse((self.root / "encoder.history").exists())
         self.assertFalse((self.root / "native.history").exists())
         self.assertEqual(config.read_bytes(),original)
+
+    def test_dolby_cqp_rejected_early_without_adb_or_ffmpeg(self):
+        self.install_adb_fixture("usb")
+        self.install_native_fixture("ok")
+        (self.root / "tools/native_nvenc/vrfusion_dovi_live.dll").touch()
+        self.encoder.unlink()
+        config=self.root / "vrfusion_stream_cfg.json"
+        config.write_text('{"codec":"hevc_dovi_p81","fps":120,"bitrate_mbps":0}',encoding="ascii")
+        original=config.read_bytes()
+        launcher=self.start()
+        self.assertEqual(launcher.wait(timeout=10),1)
+        self.assertIn("bounded 5-150 Mbps bitrate, not CQP", " ".join(launcher.stdout.read().split()))
+        self.assertFalse((self.root / "adb-args").exists())
+        self.assertFalse((self.root / "native.history").exists())
+        self.assertEqual(config.read_bytes(),original)
+
+    def test_dolby_p81_does_not_require_ffmpeg(self):
+        self.install_dovi_fixture()
+        self.encoder.unlink()
+        env=self.env("start")
+        system_root=os.environ.get("SystemRoot", r"C:\Windows")
+        env["PATH"]=os.path.join(system_root,"System32") + os.pathsep + os.path.join(system_root,"System32","WindowsPowerShell","v1.0")
+        launcher=subprocess.Popen(
+            self.shell(self.mock_launcher,"-Path",str(self.launcher),"-Phone","192.0.2.33"),
+            env=env,cwd=self.root,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        self.addCleanup(self.cleanup_launcher,launcher)
+        first=self.wait_native_history(launcher,1)[0]
+        self.assertEqual(first[first.index("--hdr")+1],"dovi_p81")
+        stopped=self.stop()
+        self.assertEqual(stopped.returncode,0,(stopped.stdout,stopped.stderr))
+        self.assertEqual(launcher.wait(timeout=5),0)
+
+    def test_render_settings_cs_compiles(self):
+        cs_path=LAUNCHER.with_name("SteamVR_Render_Settings.cs")
+        result=subprocess.run(
+            ["powershell.exe","-NoProfile","-NonInteractive","-Command",f"Add-Type -Path '{cs_path}'"],
+            capture_output=True,text=True,timeout=15,
+        )
+        self.assertEqual(result.returncode,0,(result.stdout,result.stderr))
 
     def install_dovi_fixture(self, native_mode="ok", reply=None):
         self.install_adb_fixture("usb")
@@ -1706,7 +1901,7 @@ public class MockAudio {
         self.assertEqual(launcher.wait(timeout=15),1)
         self.assertFalse((self.root / "native.history").exists())
         self.assertFalse((self.root / "encoder.history").exists())
-        self.assertIn("did not acknowledge exact Dolby Vision P8.1", " ".join(launcher.stdout.read().split()))
+        self.assertIn("".join("did not acknowledge exact Dolby Vision P8.1".split()), "".join(launcher.stdout.read().split()))
 
     def test_dolby_legacy_native_probe_denied(self):
         self.install_dovi_fixture("legacydovi")
@@ -1757,6 +1952,27 @@ public class MockAudio {
         self.assertEqual(stopped.returncode,0,(stopped.stdout,stopped.stderr))
         self.assertEqual(launcher.wait(timeout=5),0)
         self.assertTrue(previous(1000))
+
+    def test_active_hdr10plus_revoked_intent_stops_without_fallback(self):
+        self.install_adb_fixture("usb")
+        self.install_native_fixture("ok")
+        config = self.root / "vrfusion_stream_cfg.json"
+        config.write_text('{"codec":"hevc_hdr10plus","fps":120,"bitrate_mbps":50}', encoding="ascii")
+        original = config.read_bytes()
+        self.display.reply = b"STAT:DISPLAY_HZ=120;HDR_TYPES=4;HEVC_MAIN10=1;HDR10PLUS_DECODE=1\n"
+        launcher = self.start()
+        first = self.wait_native_history(launcher, 1)[0]
+        wait = self.encoder_handle(int(first[0]))
+        self.assertTrue(self.display.codec_intent_requested)
+        self.display.codec_intent_accept = False
+        self.display.codec_intent_requested = False
+        self.assertEqual(launcher.wait(timeout=12), 1)
+        self.assertTrue(wait(1000))
+        self.assertEqual((self.root / "native.stopped").read_text().strip(), first[0])
+        self.assertEqual(self.display.codec_commands, [b"CODEC HEVC_HDR10PLUS\n"])
+        self.assertFalse((self.root / "encoder.history").exists())
+        self.assertEqual(config.read_bytes(), original)
+        self.assertIn("revoked support for active hevc_hdr10plus", " ".join(launcher.stdout.read().split()))
 
     def test_native_hdr10plus_failure_caps_raw_without_sdr_or_native_retry(self):
         import importlib.util
@@ -1865,7 +2081,7 @@ with open('helper.stopped','a',encoding='utf-8') as f:
         self.assertFalse((self.root / "unexpected.helper").exists())
         self.assertFalse((self.root / "encoder.history").exists())
         self.assertEqual(config.read_bytes(),original)
-        self.assertIn("did not acknowledge HDR10+ AU intent", " ".join(launcher.stdout.read().split()))
+        self.assertIn("".join("did not acknowledge HDR10+ AU intent".split()), "".join(launcher.stdout.read().split()))
 
     def test_ordinary_codec_intent_legacy_ack_preserves_stream(self):
         self.install_adb_fixture("usb")
@@ -1890,7 +2106,7 @@ with open('helper.stopped','a',encoding='utf-8') as f:
         self.assertEqual(launcher.wait(timeout=15),1)
         self.assertIn(b"CODEC H264\n",self.display.codec_commands)
         self.assertFalse((self.root / "encoder.history").exists())
-        self.assertIn("did not acknowledge ordinary codec intent reset", " ".join(launcher.stdout.read().split()))
+        self.assertIn("".join("did not acknowledge ordinary codec intent reset".split()), "".join(launcher.stdout.read().split()))
 
     def test_late_initial_h264_status_avoids_raw_startup_burst(self):
         self.install_adb_fixture("usb")
@@ -2157,7 +2373,19 @@ with open('helper.stopped','a',encoding='utf-8') as f:
         self.assertEqual(stop_result.stdout.strip(), "VRFUSION_STOP status=failed")
         self.assertIn("could not finish cleanup", stop_result.stderr)
 
+    def test_stop_accepts_cleanup_ack_after_old_15_second_limit(self):
+        self.start_peer("delayed")
+        stop_result = self.stop()
+        self.assertEqual(stop_result.returncode, 0, (stop_result.stdout, stop_result.stderr))
+        self.assertEqual(stop_result.stdout.strip(), "VRFUSION_STOP status=stopped")
+
     def test_stop_without_acknowledgement_times_out(self):
+        # Exercise the actual Stop protocol with a short deadline in this
+        # isolated script copy instead of adding a 45s delay to every suite.
+        script = self.launcher.read_text(encoding="utf-8")
+        anchor = "$stopAckTimeoutMs = 45000"
+        self.assertEqual(script.count(anchor), 1)
+        self.launcher.write_text(script.replace(anchor, "$stopAckTimeoutMs = 1000"), encoding="utf-8")
         self.start_peer("timeout")
         stop_result = self.stop()
         self.assertEqual(stop_result.returncode, 2, (stop_result.stdout, stop_result.stderr))

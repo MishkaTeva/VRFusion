@@ -41,6 +41,10 @@ public final class AudioWireTest {
         proof.control(true);check(!proof.active(551),"new enable needs fresh write");
         proof.wrote(600);proof.failed();check(!proof.active(601),"write failure immediate");
         proof.wrote(700);check(!proof.active(699),"monotonic regression cannot falsely activate");
-        System.out.println("Audio VRA1: synthetic PCM, fragmentation, bounds, exact token, stereo proof and explicit controls passed");
+        byte[] hdr=new byte[AudioWire.HEADER];
+        out.reset();AudioWire.write(out,new AudioWire.Packet(AudioWire.PLAYBACK,2,480,0x11223344,tone),hdr);
+        AudioWire.Packet reused=AudioWire.read(new ByteArrayInputStream(out.toByteArray()),hdr);
+        check(reused.sequence==0x11223344&&Arrays.equals(reused.data,tone),"buffer-reusing read/write exact");
+        System.out.println("Audio VRA1: synthetic PCM, fragmentation, bounds, exact token, stereo proof, buffer reuse and explicit controls passed");
     }
 }

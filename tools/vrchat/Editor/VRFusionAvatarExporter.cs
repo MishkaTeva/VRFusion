@@ -1,4 +1,5 @@
 // Copy to Assets/Editor in your own avatar Unity project. No VRChat client access.
+using System.Globalization;
 using UnityEngine;
 using UnityEditor;
 
@@ -66,7 +67,7 @@ public static class VRFusionAvatarExporter
             float x=Vector3.Dot(anchors[i]-hip,lateral)/height, y=(anchors[i].y-ground)/height;
             if (!(x>=-1f && x<=1f && y>=-0.1f && y<=1.2f)) return "";
             if (i>0) code += ",";
-            code += Mathf.RoundToInt(x*1000f).ToString()+","+Mathf.RoundToInt(y*1000f).ToString();
+            code += Mathf.RoundToInt(x*1000f).ToString(CultureInfo.InvariantCulture)+","+Mathf.RoundToInt(y*1000f).ToString(CultureInfo.InvariantCulture);
         }
         return code;
     }

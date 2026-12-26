@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 const MAX_LIST_BYTES: usize = 64 * 1024;
 const MAX_ENDPOINTS: usize = 128;
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+use crate::CREATE_NO_WINDOW;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Endpoint {

@@ -57,6 +57,77 @@ public final class PcTrackingLeaseTest {
         PcTrackingLease.AudioLease replacement=new PcTrackingLease.AudioLease(B,140000);
         equal(false,replacement.renew(A,140001));
         replacement.close();equal(false,replacement.live(140002));
-        System.out.println("PC tracking ownership: stale stop/renew, replacement, expiry, manual preservation passed");
+
+        // Recenter, mic and rejected requests still advance Android's startId,
+        // but must not supersede the accepted start awaiting DNS.
+        PcTrackingLease.StartOrder order = new PcTrackingLease.StartOrder();
+        order.observe(10);
+        long first = order.begin("PC.Example");
+        order.observe(11);
+        order.observe(12);
+        order.observe(13);
+        equal(13, order.latestStartId());
+        equal(true, order.pending());
+        equal(true, order.finish(first));
+        equal(false, order.pending());
+        equal(false, order.finish(first));
+        order.observe(14);
+        long superseded = order.begin("old.example");
+        order.observe(15);
+        long latest = order.begin("new.example");
+        equal(false, order.finish(superseded));
+        equal(true, order.pending());
+        equal(true, order.finish(latest));
+        order.observe(16);
+        long stopped = order.begin("stopped.example");
+        order.cancel();
+        equal(false, order.finish(stopped));
+        equal(false, order.pending());
+
+        PcTrackingLease pendingLease = new PcTrackingLease();
+        equal(PcTrackingLease.Claim.OWNED, pendingLease.claim(A, true, 200000));
+        long resolving = order.begin("expired.example");
+        equal(true, pendingLease.liveOwner(A, 214999));
+        equal(false, pendingLease.liveOwner(B, 214999));
+        equal(false, pendingLease.liveOwner(A, 215000)); // exact deadline, not a renewal
+        equal(true, pendingLease.expire(215000));
+        order.cancel();
+        equal(false, order.finish(resolving));
+        equal(false, pendingLease.liveOwner(A, 215001));
+        equal(PcTrackingLease.Claim.OWNED, pendingLease.claim(B, true, 216000));
+        equal(false, pendingLease.liveOwner(A, 216001));
+        equal(true, pendingLease.liveOwner(B, 216001));
+
+        PcTrackingLease.StartOrder pendingOrder = new PcTrackingLease.StartOrder();
+        PcTrackingLease pc = new PcTrackingLease();
+        equal(PcTrackingLease.Claim.OWNED, pc.claim(A, true, 300000));
+        long accepted = pendingOrder.begin(" PC.Example ");
+        equal(true, pendingOrder.matchesPendingTarget("pc.example"));
+        equal(false, pendingOrder.matchesPendingTarget("different.example"));
+        equal(PcTrackingLease.Claim.CONFLICT, pc.claim(A, pendingOrder.matchesPendingTarget("different.example"), 300010));
+        equal(PcTrackingLease.Claim.CONFLICT, pc.claim(B, pendingOrder.matchesPendingTarget("pc.example"), 300020));
+        equal(PcTrackingLease.Claim.OWNED, pc.claim(A, pendingOrder.matchesPendingTarget("pc.example"), 314999));
+        equal(true, pc.liveOwner(A, 315000)); // same pending target can genuinely renew
+        equal(true, pendingOrder.finish(accepted)); // retry leaves the original DNS ticket intact
+        equal(false, pendingOrder.matchesPendingTarget("different.example"));
+
+        PcTrackingLease manual = new PcTrackingLease();
+        manual.manualStart();
+        long manualLookup = pendingOrder.begin("manual.example");
+        equal(PcTrackingLease.Claim.MANUAL, manual.claim(A, pendingOrder.matchesPendingTarget("manual.example"), 400000));
+        equal(false, pendingOrder.canBorrowManual(false)); // unresolved tracker
+        equal(false, pendingOrder.canBorrowManual(true)); // active tracker retargeting
+        equal(PcTrackingLease.Claim.CONFLICT, manual.claim(A, pendingOrder.matchesPendingTarget("other.example"), 400001));
+        equal(true, pendingOrder.finish(manualLookup));
+        equal(false, pendingOrder.canBorrowManual(false));
+        equal(true, pendingOrder.canBorrowManual(true));
+        equal(PcTrackingLease.Status.MANUAL, manual.renew(A, 400002));
+
+        pendingOrder.begin("[FE80::1%wlan0]");
+        equal(true, pendingOrder.matchesPendingTarget("fe80::1%wlan0"));
+        equal(false, pendingOrder.matchesPendingTarget("fe80::1%WLAN0"));
+        pendingOrder.cancel();
+        equal(false, pendingOrder.matchesPendingTarget("fe80::1%wlan0"));
+        System.out.println("PC tracking ownership: stale stop/renew, replacement, expiry, manual preservation and pending starts passed");
     }
 }

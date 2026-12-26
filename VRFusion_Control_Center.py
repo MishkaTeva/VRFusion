@@ -24,6 +24,7 @@ ADB_PATH = os.path.join(VR_DIR, "platform-tools", "adb.exe")
 PHONE_CMD_PORT = 9552
 DRIVER_CMD_PORT = 9555
 CREATE_NO_WINDOW = 0x08000000
+STOP_WAIT_SECONDS = 60  # Launcher budget (52 s) plus wrapper/exit margin.
 DEFAULT_ADB_TARGET = "192.168.31.6:5555"
 
 
@@ -646,7 +647,7 @@ class VRFusionControlCenter:
                 for attempt in range(3):
                     completed = subprocess.run(
                         command, cwd=VR_DIR, capture_output=True, text=True, errors="replace",
-                        timeout=25, creationflags=CREATE_NO_WINDOW,
+                        timeout=STOP_WAIT_SECONDS, creationflags=CREATE_NO_WINDOW,
                     )
                     outcome = _stop_outcome(completed.returncode, completed.stdout)
                     if outcome != "idle" or own_start is None or own_start.poll() is not None:

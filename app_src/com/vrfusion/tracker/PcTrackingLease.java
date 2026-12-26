@@ -1,5 +1,7 @@
 package com.vrfusion.tracker;
 
+import java.util.Locale;
+
 /** In-memory ownership of the Android tracking service. Tokens are opaque,
  * never persisted or advertised. Manual tracking is not a PC stream lease. */
 final class PcTrackingLease {
@@ -26,6 +28,41 @@ final class PcTrackingLease {
             close();return true;
         }
         synchronized void close() { token=null;deadline=0; }
+    }
+
+    /** Main-looper order for accepted tracking requests, independent of other service actions. */
+    static final class StartOrder {
+        private int latestStartId;
+        private long generation;
+        private String pendingTarget;
+
+        void observe(int startId) { latestStartId = startId; }
+        int latestStartId() { return latestStartId; }
+        boolean pending() { return pendingTarget != null; }
+        long begin(String target) { pendingTarget = normalizeTarget(target); return ++generation; }
+        boolean matchesPendingTarget(String target) {
+            return pendingTarget != null && pendingTarget.equals(normalizeTarget(target));
+        }
+        boolean canBorrowManual(boolean knownRunningDestination) {
+            return knownRunningDestination && !pending();
+        }
+        boolean finish(long ticket) {
+            if (!pending() || ticket != generation) return false;
+            pendingTarget = null;
+            return true;
+        }
+        void cancel() { pendingTarget = null; generation++; }
+
+        private static String normalizeTarget(String raw) {
+            String s = raw == null ? "" : raw.trim();
+            if (s.length() >= 2 && s.charAt(0) == '[' && s.charAt(s.length() - 1) == ']' && s.indexOf(':') >= 0)
+                s = s.substring(1, s.length() - 1);
+            // DNS names and IPv6 hex are case-insensitive, but scope/interface IDs are not.
+            int scope = s.indexOf('%');
+            if (scope >= 0 && s.indexOf(':') >= 0)
+                return s.substring(0, scope).toLowerCase(Locale.ROOT) + s.substring(scope);
+            return s.toLowerCase(Locale.ROOT);
+        }
     }
 
     private String owner;
@@ -58,6 +95,11 @@ final class PcTrackingLease {
     }
 
     synchronized boolean isPcOwned() { return owner != null; }
+
+    /** Non-renewing check before completing an asynchronous start. */
+    synchronized boolean liveOwner(String token, long now) {
+        return owner != null && owner.equals(token) && now < deadline;
+    }
 
     synchronized Status renew(String token, long now) {
         if (manual) return Status.MANUAL;
