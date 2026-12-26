@@ -1253,6 +1253,23 @@ function Test-PhoneCodecIntentAck([string]$Mode, $Capabilities, [bool]$RequireMo
     return $true
 }
 
+function Test-TransientNativeNetworkError([string]$Message) {
+    return ([string]$Message) -match '^(?:GPU_(?:NATIVE|QA)_FAILED:\s*)?(?:TCP send failed/timeout|connect timed out/failed)\b'
+}
+
+function Get-StreamRetryDelayMs([int]$FailureStreak) {
+    if ($FailureStreak -le 1) { return 1000 }
+    if ($FailureStreak -eq 2) { return 2000 }
+    if ($FailureStreak -eq 3) { return 4000 }
+    return 8000
+}
+
+function Get-NativeRetryDelayMs([int]$RetryCount) {
+    if ($RetryCount -le 0) { return 15000 }
+    if ($RetryCount -eq 1) { return 30000 }
+    return 60000
+}
+
 function Invoke-PhoneCodecIntent([string]$Address, [int]$Port, [string]$Mode, [bool]$RequireModern, [bool]$RequireDoviModern = $false, $DoviConfig = $null, [double]$DoviRate = 0) {
     if ($Mode -eq 'hevc_dovi_p81' -and (!$DoviConfig -or $DoviRate -lt 1 -or $DoviRate -gt 120)) { throw 'Missing verified Dolby Vision configuration.' }
     $command = if ($Mode -eq 'hevc_dovi_p81') { "CODEC DOVI_P81 $(Format-FrameRate $DoviRate) $($DoviConfig.Hex)" }
@@ -1266,7 +1283,7 @@ function Invoke-PhoneCodecIntent([string]$Address, [int]$Port, [string]$Mode, [b
         # The command and acknowledgement use the same selected TCP endpoint
         # as GET_STAT, including the owned USB forward. No unbounded read or
         # parallel command socket; cancellation is checked between polls.
-        while (!(Test-Cancelled) -and $clock.ElapsedMilliseconds -lt 2000) {
+        while (!(Test-Cancelled) -and $clock.ElapsedMilliseconds -lt 4000) {
             Update-ImuSession $imuSession
             Update-PhoneTrackingLease $phoneTrackingLease
             Update-PcAudioBridge $pcAudio
@@ -1796,6 +1813,10 @@ try {
         }
     }
     $nativeFailed = $false
+    $nativeNetworkRetryCount = 0
+    $nativeRetryClock = $null
+    $nativeRetryDelayMs = 0
+    $streamFailureStreak = 0
     $driverCameraMode=0
     $driverDisplayPolling=$false
     $driverDisplayClock=[Diagnostics.Stopwatch]::StartNew()
@@ -2088,6 +2109,16 @@ try {
                 if ($doviReceiverActive -and $nativeStartupClock.ElapsedMilliseconds - $doviReceiverLastAck -ge 8000) { throw 'Phone Dolby Vision P8.1 active decoder status became stale; stopping without fallback.' }
             }
             $rateChanged = Update-RefreshRate $refreshState $reply $fpsCeiling
+            $nativeRecovered = $false
+            if ($useNative -and $nativeActive -and $nativeStartupClock.ElapsedMilliseconds -ge 20000) {
+                $nativeNetworkRetryCount = 0
+            }
+            if (!$useNative -and $nativeFailed -and $nativeRetryClock -and $colorMode -ne 'hevc_hdr10plus' -and $colorMode -ne 'hevc_dovi_p81' -and $reply -and $reply.StatusReceived -and $nativeStartupClock.ElapsedMilliseconds -ge 5000 -and $nativeRetryClock.ElapsedMilliseconds -ge $nativeRetryDelayMs) {
+                $nativeFailed = $false
+                $nativeRetryClock = $null
+                $nativeRetryDelayMs = 0
+                $nativeRecovered = $true
+            }
             $wantNative = $nativeAvailable -and !$nativeFailed -and $driverCameraMode -eq 0 -and (Test-NativeStreamMode $requestedColorMode $inputFps $refreshState.Rate $refreshState.ConfirmedHz ([bool]$ExperimentalFrameMarker) ($nativeH264Supported -and $h264PhoneConfirmed) $native10Supported $nativeHdr10PlusSupported $nativeDoviSupported)
             # Even with an unchanged capped output rate, confirmed actual Hz
             # may enter/leave the compatible range. Switch only the
@@ -2097,6 +2128,8 @@ try {
                 [Console]::WriteLine()
                 if ($cameraPathChanged) {
                     Write-Host ("Selected phone camera path changed (mode {0}). Switching only the owned encoder." -f $driverCameraMode)
+                } elseif ($nativeRecovered -and $wantNative -and !$rateChanged) {
+                    Write-Host "Phone connection recovered; retrying native GPU $colorMode."
                 } else {
                     Write-Host ("Display refresh/stream path changed: {0} -> {1} FPS. Switching only NVENC." -f $rateText, (Format-FrameRate $refreshState.Rate))
                 }
@@ -2138,7 +2171,16 @@ try {
                 # Unexpected exit (including 0) is not retried blindly. The
                 # driver releases direct mode and raw FFmpeg remains supported.
                 $fallbackName = if ($colorMode -eq 'hevc_hdr10plus') { 'raw HDR10+ helper (up to 60 FPS)' } else { 'FFmpeg' }
-                Write-Warning "Native GPU $colorMode exited ($($ffmpegProcess.ExitCode)): $lastError. Falling back to $fallbackName for this session."
+                if ($colorMode -ne 'hevc_hdr10plus' -and $nativeNetworkRetryCount -lt 3 -and (Test-TransientNativeNetworkError $lastError)) {
+                    $nativeRetryDelayMs = Get-NativeRetryDelayMs $nativeNetworkRetryCount
+                    $nativeNetworkRetryCount++
+                    $nativeRetryClock = [Diagnostics.Stopwatch]::StartNew()
+                    Write-Warning "Native GPU $colorMode hit a transient network error ($lastError). Falling back to $fallbackName temporarily; will retry native after $([int]($nativeRetryDelayMs / 1000))s once the phone responds."
+                } else {
+                    $nativeRetryClock = $null
+                    $nativeRetryDelayMs = 0
+                    Write-Warning "Native GPU $colorMode exited ($($ffmpegProcess.ExitCode)): $lastError. Falling back to $fallbackName for this session."
+                }
                 $nativeFailed = $true
             } elseif ($ffmpegProcess.ExitCode -ne 0) {
                 $encoderName = if ($hdrRuntime) { 'HDR10+ helper' } else { 'FFmpeg' }
@@ -2152,7 +2194,12 @@ try {
         $markerTask = $null
         $markerInput = $null
         $markerCts = $null
-        if (!$plannedRateChange -and !$useNative) { Wait-Session 1000 }
+        if ($plannedRateChange) {
+            $streamFailureStreak = 0
+        } elseif (!$useNative) {
+            if ($nativeStartupClock.ElapsedMilliseconds -ge 10000) { $streamFailureStreak = 1 } else { $streamFailureStreak++ }
+            Wait-Session (Get-StreamRetryDelayMs $streamFailureStreak)
+        }
     }
     } while ($false)
 } catch {

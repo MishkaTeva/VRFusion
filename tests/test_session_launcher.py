@@ -2502,5 +2502,32 @@ with open('helper.stopped','a',encoding='utf-8') as f:
         self.assertIn("not confirmed cleanup", stop_result.stderr)
 
 
+class WifiRecoveryHelpers(unittest.TestCase):
+    def test_wifi_retry_backoff_and_transient_native_error(self):
+        shell = shutil.which("powershell.exe") or shutil.which("pwsh")
+        if not shell:
+            self.skipTest("PowerShell not found")
+        script = r"""
+$errors=$null
+$ast=[System.Management.Automation.Language.Parser]::ParseFile($env:VRF_LAUNCHER,[ref]$null,[ref]$errors)
+if($errors.Count){throw ($errors -join "`n")}
+foreach($n in $ast.FindAll({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in @('Test-TransientNativeNetworkError','Get-StreamRetryDelayMs','Get-NativeRetryDelayMs')},$true)) {
+    Invoke-Expression $n.Extent.Text
+}
+foreach($msg in @('GPU_NATIVE_FAILED: TCP send failed/timeout','TCP send failed/timeout','GPU_NATIVE_FAILED: connect timed out/failed','GPU_QA_FAILED: TCP send failed/timeout')) {
+    if(!(Test-TransientNativeNetworkError $msg)){throw "Expected transient match: $msg"}
+}
+foreach($msg in @('GPU_NATIVE_FAILED: NVENC=1 bad state','GPU_NATIVE_FAILED: invalid codec AU','','producer generation/epoch/status/heartbeat changed')) {
+    if(Test-TransientNativeNetworkError $msg){throw "Unexpected transient match: $msg"}
+}
+if(Test-TransientNativeNetworkError $null){throw 'Null matched transient'}
+if((Get-StreamRetryDelayMs 1) -ne 1000 -or (Get-StreamRetryDelayMs 2) -ne 2000 -or (Get-StreamRetryDelayMs 3) -ne 4000 -or (Get-StreamRetryDelayMs 4) -ne 8000 -or (Get-StreamRetryDelayMs 10) -ne 8000){throw 'Bad stream backoff'}
+if((Get-NativeRetryDelayMs 0) -ne 15000 -or (Get-NativeRetryDelayMs 1) -ne 30000 -or (Get-NativeRetryDelayMs 2) -ne 60000 -or (Get-NativeRetryDelayMs 5) -ne 60000){throw 'Bad native backoff'}
+"""
+        env = {**os.environ, "VRF_LAUNCHER": str(LAUNCHER)}
+        res = subprocess.run([shell, "-NoProfile", "-Command", script], env=env, capture_output=True, text=True, timeout=15)
+        self.assertEqual(res.returncode, 0, (res.stdout, res.stderr))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
