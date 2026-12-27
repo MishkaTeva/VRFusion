@@ -50,6 +50,12 @@ jobs:
     - name: Test VRChat FBT binding audit with synthetic logs
       run: python -B tests/test_vrchat_fbt_audit.py
 
+    - name: Test deterministic portable release package and locale contracts
+      run: python -B tests/test_release_package.py
+
+    - name: Test PC updater transaction with isolated fixtures
+      run: python -B tests/test_pc_updater.py
+
     - name: Test Windows launcher session ownership
       run: python -B tests/test_session_launcher.py
 
@@ -85,7 +91,15 @@ jobs:
         "%RUNNER_TEMP%\hmd-imu.exe"
         if errorlevel 1 exit /b 1
         cl /nologo /W4 /WX /EHsc /std:c++17 /Fo"%RUNNER_TEMP%\stereo.obj" /Fe"%RUNNER_TEMP%\stereo.exe" tests\test_driver_stereo.cpp || exit /b 1
-        "%RUNNER_TEMP%\stereo.exe"
+        "%RUNNER_TEMP%\stereo.exe" || exit /b 1
+        cl /nologo /W4 /WX /utf-8 /EHsc /std:c++17 /Fo"%RUNNER_TEMP%\floor.obj" /Fe"%RUNNER_TEMP%\floor.exe" tests\test_driver_floor.cpp || exit /b 1
+        "%RUNNER_TEMP%\floor.exe" || exit /b 1
+        cl /nologo /W4 /WX /utf-8 /EHsc /std:c++17 /Fo"%RUNNER_TEMP%\haptic.obj" /Fe"%RUNNER_TEMP%\haptic.exe" tests\test_driver_haptic.cpp || exit /b 1
+        "%RUNNER_TEMP%\haptic.exe" || exit /b 1
+        cl /nologo /W4 /WX /utf-8 /EHsc /std:c++17 /Fo"%RUNNER_TEMP%\fbt-calibration.obj" /Fe"%RUNNER_TEMP%\fbt-calibration.exe" tests\test_fbt_calibration.cpp || exit /b 1
+        "%RUNNER_TEMP%\fbt-calibration.exe" || exit /b 1
+        set "CXX=cl"
+        python -B tests/test_driver_pose.py || exit /b 1
 
     - name: Test native HEVC/H264 stream policy and HDR10+ metadata without GPU
       shell: cmd
@@ -95,7 +109,11 @@ jobs:
         "%RUNNER_TEMP%\native-stream-policy.exe"
         if errorlevel 1 exit /b 1
         cl /nologo /W4 /WX /EHsc /std:c++17 /Fo"%RUNNER_TEMP%\hdr10plus-metadata.obj" /Fe"%RUNNER_TEMP%\hdr10plus-metadata.exe" tools\native_nvenc\test_hdr10plus_metadata.cpp || exit /b 1
-        "%RUNNER_TEMP%\hdr10plus-metadata.exe"
+        "%RUNNER_TEMP%\hdr10plus-metadata.exe" || exit /b 1
+        cl /nologo /W4 /WX /O2 /utf-8 /EHsc /std:c++17 /I"driver_vrfusion\src" /Fo"%RUNNER_TEMP%\mapping-wait.obj" /Fe:"%RUNNER_TEMP%\mapping-wait.exe" tools\native_nvenc\test_mapping_wait.cpp || exit /b 1
+        "%RUNNER_TEMP%\mapping-wait.exe" || exit /b 1
+        cl /nologo /W4 /WX /DNDEBUG /O2 /utf-8 /EHsc /std:c++17 /I"driver_vrfusion\src" /I"tools\native_nvenc\third_party" /Fo"%RUNNER_TEMP%\consumer-network.obj" /Fe:"%RUNNER_TEMP%\consumer-network.exe" tools\native_nvenc\test_consumer_network.cpp /link d3d11.lib dxgi.lib ws2_32.lib || exit /b 1
+        "%RUNNER_TEMP%\consumer-network.exe" || exit /b 1
 
     - name: Test Windows audio transport and dedicated headset endpoint policy without live audio
       timeout-minutes: 5
@@ -131,6 +149,9 @@ jobs:
       uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
       with:
         python-version: '3.11'
+
+    - name: Test release payload and locale contracts
+      run: python -B tests/test_release_package.py
 
     - name: Test launcher and APK build options with offline fixtures
       run: |
@@ -211,6 +232,7 @@ jobs:
           app_src/com/vrfusion/tracker/AudioCapture.java \
           app_src/com/vrfusion/tracker/TcpCommandLine.java \
           app_src/com/vrfusion/tracker/NumericIp.java \
+          app_src/com/vrfusion/tracker/UpdateChecker.java \
           app_src/com/vrfusion/tracker/VideoSession.java tests/android/*.java
         java -cp "$classes" com.vrfusion.tracker.AnnexBReaderTest
         java -cp "$classes" com.vrfusion.tracker.KvriPacketTest
@@ -232,6 +254,7 @@ jobs:
         java -cp "$classes" com.vrfusion.tracker.Hdr10PlusSeiProbeTest
         java -cp "$classes" com.vrfusion.tracker.Hdr10PlusFrameTrackerTest
         java -cp "$classes" com.vrfusion.tracker.HevcAccessUnitTest
+        java -cp "$classes" com.vrfusion.tracker.UpdateCheckerTest
 
     - name: Set up Android SDK packages
       shell: bash

@@ -28,6 +28,21 @@ fn smooth_alpha(current: f32, target: f32) -> f32 {
     if (target - next).abs() < 0.005 { target } else { next }
 }
 
+// Bound each drain independently so a busy local sender cannot keep the
+// render/camera/freshness loop stuck in recv_from indefinitely.
+const MAX_COMMAND_DATAGRAMS_PER_FRAME: usize=32;
+const MAX_RADAR_DATAGRAMS_PER_FRAME: usize=64;
+const COMMAND_DATAGRAM_CAPACITY: usize=256;
+
+fn control_datagram(bytes:&[u8])->Option<&str>{
+    // A full receive buffer may be truncated on some platforms; never accept
+    // it as an ordinary short command. Keep existing surrounding whitespace.
+    if bytes.is_empty()||bytes.len()>=COMMAND_DATAGRAM_CAPACITY{return None;}
+    let cmd=std::str::from_utf8(bytes).ok()?.trim();
+    (!cmd.is_empty()).then_some(cmd)
+}
+fn frame_drain_budget(limit:usize)->std::ops::Range<usize>{0..limit}
+
 fn parse_alert_distance(value: &str) -> Option<f32> {
     let distance = value.parse::<f32>().ok()?;
     distance.is_finite().then(|| distance.clamp(0.10, 2.00))
@@ -783,7 +798,10 @@ fn main() {
             return;
         }
     };
-    radar_sock.set_nonblocking(true).ok();
+    if let Err(err)=radar_sock.set_nonblocking(true){
+        eprintln!("[VRFusion Overlay] Radar socket cannot use nonblocking I/O: {err}");
+        destroy_all(&vr);return;
+    }
 
     let cmd_sock = match UdpSocket::bind("127.0.0.1:9557") {
         Ok(sock) => sock,
@@ -793,7 +811,10 @@ fn main() {
             return;
         }
     };
-    cmd_sock.set_nonblocking(true).ok();
+    if let Err(err)=cmd_sock.set_nonblocking(true){
+        eprintln!("[VRFusion Overlay] Command socket cannot use nonblocking I/O: {err}");
+        destroy_all(&vr);return;
+    }
 
     // Shared Kinect Camera frame buffer (640x480 RGBA), allocated lazily when enabled.
     let cam_vr_enabled = Arc::new(AtomicU64::new(0));
@@ -890,13 +911,14 @@ fn main() {
     let mut rejected_packets = 0u64;
     let mut previous_live = false;
     let mut raw_buf = [0u8; 4608];
-    let mut cmd_buf = [0u8; 256];
+    let mut cmd_buf = [0u8; COMMAND_DATAGRAM_CAPACITY];
 
     loop {
         // 1. Process UDP control commands from Control Center
         let mut alert_distance_changed = false;
-        while let Ok((n, src)) = cmd_sock.recv_from(&mut cmd_buf) {
-            let cmd = String::from_utf8_lossy(&cmd_buf[..n]).trim().to_string();
+        for _ in frame_drain_budget(MAX_COMMAND_DATAGRAMS_PER_FRAME) {
+            let Ok((n,src))=cmd_sock.recv_from(&mut cmd_buf) else{break;};
+            let Some(cmd)=control_datagram(&cmd_buf[..n]) else{continue;};
             if cmd == "PING" {
                 let cv = (cam_vr_enabled.load(Ordering::Acquire) & 1) as u8;
                 let seq = pkt.seq;
@@ -991,7 +1013,8 @@ fn main() {
 
         // 2. Drain latest VFRadarPacket on port 9556
         let mut got_pkt = false;
-        while let Ok((n, _)) = radar_sock.recv_from(&mut raw_buf) {
+        for _ in frame_drain_budget(MAX_RADAR_DATAGRAMS_PER_FRAME) {
+            let Ok((n,_))=radar_sock.recv_from(&mut raw_buf) else{break;};
             if n == std::mem::size_of::<VFRadarPacket>() && &raw_buf[..4] == b"VFRD" {
                 let next = unsafe { std::ptr::read_unaligned(raw_buf.as_ptr().cast::<VFRadarPacket>()) };
                 let age = last_packet_time.elapsed();
@@ -1120,6 +1143,23 @@ mod tests {
         });
         vr.destroy_overlay(h);
         assert_eq!(result, Ok(()));
+    }
+
+    #[test]
+    fn control_datagrams_are_short_utf8_and_render_drain_is_bounded(){
+        for cmd in ["PING","RADAR_MODE=2","FLOOR_MODE=1","CAM_VR=0","ALERT_DIST=0.17","QUIT"]{
+            let wire=format!(" {cmd}\r\n");
+            assert_eq!(control_datagram(wire.as_bytes()),Some(cmd));
+        }
+        assert_eq!(control_datagram(b""),None);
+        assert_eq!(control_datagram(b"  \r\n"),None);
+        assert_eq!(control_datagram(b"PING\xff"),None);
+        let mut full=[b' '; COMMAND_DATAGRAM_CAPACITY];full[..4].copy_from_slice(b"PING");
+        assert_eq!(control_datagram(&full),None);
+        assert_eq!(control_datagram(&full[..COMMAND_DATAGRAM_CAPACITY-1]),Some("PING"));
+        // Model an always-ready synthetic sender in each independent phase.
+        assert_eq!(frame_drain_budget(MAX_COMMAND_DATAGRAMS_PER_FRAME).count(),32);
+        assert_eq!(frame_drain_budget(MAX_RADAR_DATAGRAMS_PER_FRAME).count(),64);
     }
 
     #[test]

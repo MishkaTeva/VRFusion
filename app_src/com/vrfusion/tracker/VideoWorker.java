@@ -20,7 +20,6 @@ import java.nio.channels.SocketChannel;
 final class VideoWorker extends VideoSession {
     private static final String TAG = "VideoWorker";
     private static final int SOCKET_RECEIVE_BUFFER = 2 * 1024 * 1024;
-    private static final long READ_TIMEOUT_MS = 10_000L;
     private final WeakReference<MainActivity> activity;
     private final Surface surface;
     private final int port;
@@ -76,7 +75,7 @@ final class VideoWorker extends VideoSession {
                             int count = client.read(bytes);
                             if (count == 0) {
                                 long nowMs = SystemClock.elapsedRealtime();
-                                long remainingMs = READ_TIMEOUT_MS - (nowMs - lastDataMs);
+                                long remainingMs = readIdleRemaining(nowMs, lastDataMs);
                                 if (remainingMs <= 0L) {
                                     Log.w(TAG, "Video TCP read timeout; closing stalled peer");
                                     break;
@@ -84,8 +83,9 @@ final class VideoWorker extends VideoSession {
                                 int selected = selector.select(remainingMs);
                                 if (stopped() || Thread.currentThread().isInterrupted()) return;
                                 if (selected == 0) {
-                                    Log.w(TAG, "Video TCP read timeout; closing stalled peer");
-                                    break;
+                                    // A legal spurious selector wake is not a ten-second timeout.
+                                    // Re-read and recompute the monotonic deadline on the next turn.
+                                    continue;
                                 }
                                 selector.selectedKeys().clear();
                                 count = client.read(bytes);
@@ -94,7 +94,7 @@ final class VideoWorker extends VideoSession {
                             if (stopped()) return;
                             if (count < 0) break;
                             if (count == 0) {
-                                if (SystemClock.elapsedRealtime() - lastDataMs >= READ_TIMEOUT_MS) {
+                                if (readIdleRemaining(SystemClock.elapsedRealtime(), lastDataMs) == 0L) {
                                     Log.w(TAG, "Video TCP read timeout; closing stalled peer");
                                     break;
                                 }
@@ -171,6 +171,14 @@ final class VideoWorker extends VideoSession {
         return output != null && output.recent(peer, now) && connectedPeer == peer;
     }
 
+    private long currentPeerId() {
+        PeerOutput output = peerOutput;
+        long peer = connectedPeer;
+        return output != null && output.current(peer) && connectedPeer == peer ? peer : 0L;
+    }
+
+    boolean isCurrentPeer(long peer) { return peer != 0L && currentPeerId() == peer; }
+
     @Override Decoder openDecoder(String mime) throws Exception {
         if (stopped() || !surface.isValid()) return null;
         if (peerDoviP81 != null) {
@@ -242,7 +250,8 @@ final class VideoWorker extends VideoSession {
 
     @Override void switched(String mime) {
         MainActivity target = activity.get();
-        if (target != null) target.videoCodecChanged(this, mime);
+        long peer = currentPeerId();
+        if (target != null && peer != 0L) target.videoCodecChanged(this, peer, mime);
     }
     @Override void error(String where, Exception failure) { Log.w(TAG, where, failure); }
 
@@ -349,7 +358,7 @@ final class VideoWorker extends VideoSession {
         private static final long REPORT_INTERVAL_NS = 2_000_000_000L;
         private static final long MIN_AU_IDLE_DRAIN_NS = 1_000_000L;
         private long sampleFrom, outputPollMillis, lastDrainNanos;
-        private boolean inputSubmittedSinceDrain;
+        private boolean inputSubmittedSinceDrain, renderedOutputThisDrain;
         private int queuedPictures, inputTimeouts, inputTooLarge, ready, coalesced, submitted;
         private final Hdr10PlusSeiProbe hdr10PlusProbe = new Hdr10PlusSeiProbe();
         private int hdr10PlusSeiReceived, hdr10PlusSeiQueued;
@@ -497,10 +506,11 @@ final class VideoWorker extends VideoSession {
         private void drainNow(long now) {
             lastDrainNanos = now;
             inputSubmittedSinceDrain = false;
-            boolean display = outputDrain.drain(this);
+            renderedOutputThisDrain = false;
+            outputDrain.drain(this);
             ready += outputDrain.readyFrames();
-            coalesced += outputDrain.coalescedFrames();
-            if (display) {
+            if (renderedOutputThisDrain) {
+                coalesced += outputDrain.coalescedFrames();
                 submitted++;
                 PeerOutput output = peerOutput;
                 if (output != null) output.submitted(SystemClock.elapsedRealtime());
@@ -584,6 +594,8 @@ final class VideoWorker extends VideoSession {
         }
 
         @Override public void formatChanged() {
+            long peer = currentPeerId();
+            if (peer == 0L || stopped()) return;
             MediaFormat format = codec.getOutputFormat();
             formatEvents++;
             // Dynamic HDR metadata may generate one format event per output. Process every
@@ -614,20 +626,27 @@ final class VideoWorker extends VideoSession {
             try { codec.setVideoScalingMode(MediaCodec.VIDEO_SCALING_MODE_SCALE_TO_FIT); }
             catch (RuntimeException e) { Log.w(TAG, "Cannot set video scaling; using codec default", e); }
             MainActivity target = activity.get();
-            if (target != null) target.videoFormatChanged(VideoWorker.this, visible);
+            if (target != null && isCurrentPeer(peer)) target.videoFormatChanged(VideoWorker.this, peer, visible);
         }
         @Override public boolean stopped() { return VideoWorker.this.stopped(); }
-        @Override public boolean canRender() { return surface.isValid() && (auRecovery == null || !auRecovery.awaiting()); }
+        @Override public boolean canRender() {
+            return currentPeerId() != 0L && surface.isValid() && (auRecovery == null || !auRecovery.awaiting());
+        }
         @Override public void releaseOutput(int id, boolean render) {
             // Only inspect the selected output before its buffer is released. One
             // inexpensive metadata query per 120 rendered outputs; never touch pixels.
+            render = render && !stopped() && canRender();
             if (render && !dolby && hdrFrameTracker == null && hevc && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
                     && (pqOutput || hdr10PlusSeen) && !hdrOutputProbeUnavailable
                     && hdrOutputFramesUntilProbe-- <= 0) {
                 hdrOutputFramesUntilProbe = 119;
                 probeHdrOutput(id);
             }
+            // Native metadata may have blocked whilst Stop or peer retirement won.
+            // Release every acquired buffer, but never start another stale render.
+            render = render && !stopped() && canRender() && !stopped();
             codec.releaseOutputBuffer(id, render);
+            if (render) renderedOutputThisDrain = true;
         }
 
         private void probeHdrOutput(int id) {

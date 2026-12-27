@@ -106,4 +106,14 @@
     <string name="status_stop_timeout">Stop not confirmed; try again</string>
     <string name="video_submitted">Frame submitted to display</string>
     <string name="video_waiting_frame">TCP connected — waiting for decoded frame</string>
+    <string name="update_available_button">Install update %1$s</string>
+    <string name="update_downloading">Downloading %1$s…</string>
+    <string name="update_allow_install">Allow installing updates from VRFusion, then tap again</string>
+    <string name="update_download_failed">Update download failed or checksum mismatch</string>
+    <string name="update_open_failed">Could not open the release page</string>
+    <string name="update_checking">Checking for updates…</string>
+    <string name="update_check_failed">Could not check for updates. Try again later.</string>
+    <string name="update_check_current">You are up to date.</string>
+    <string name="update_check_available">Update available. Tap again to continue.</string>
+    <string name="update_stop_tracking">Stop tracking before installing the update.</string>
 </resources>

@@ -850,23 +850,25 @@ private:
                 {
                     std::unique_lock<std::mutex> lk(m_frameMutex);
                     m_frameCv.wait_for(lk, std::chrono::milliseconds(25), [this, lastMirrorCounter]() {
-                        return m_frameCounter != lastMirrorCounter || !m_running;
+                        return MirrorFrameReady(m_nativeActive.load(),m_frameCounter,lastMirrorCounter) || !m_running;
                     });
                     if (!m_running) break;
-                    if (m_nativeActive.load() || m_frameCounter == lastMirrorCounter) {
-                        ULONG readerPid = 0;
-                        if (!GetNamedPipeClientProcessId(pipe, &readerPid)) {
-                            const DWORD error = GetLastError();
-                            if (error == ERROR_PIPE_NOT_CONNECTED || error == ERROR_BROKEN_PIPE || error == ERROR_NO_DATA) break;
-                        }
-                        continue;
+                    if (MirrorFrameReady(m_nativeActive.load(),m_frameCounter,lastMirrorCounter)) {
+                        lastMirrorCounter = m_frameCounter;
+                        sendBuf = m_frameBuffer;
                     }
-
-                    lastMirrorCounter = m_frameCounter;
-                    sendBuf = m_frameBuffer;
                 }
 
-                if (sendBuf && !sendBuf->empty() && !m_nativeActive.load()) {
+                if (!sendBuf) {
+                    // The client-state syscall must not hold the capture publication lock.
+                    ULONG readerPid = 0;
+                    if (!GetNamedPipeClientProcessId(pipe, &readerPid)) {
+                        const DWORD error = GetLastError();
+                        if (error == ERROR_PIPE_NOT_CONNECTED || error == ERROR_BROKEN_PIPE || error == ERROR_NO_DATA) break;
+                    }
+                    continue;
+                }
+                if (!sendBuf->empty() && !m_nativeActive.load()) {
                     if (!WriteOverlappedAll(pipe, event, sendBuf->data(), static_cast<DWORD>(sendBuf->size()), m_running)) {
                         break;
                     }
@@ -1299,7 +1301,7 @@ public:
                 });
             }
             if (!waitedWithTimer) {
-                const auto diffUs = diffNs / 1000;
+                const auto diffUs = RemainingVsyncUs(target, steady_clock::now());
                 if (diffUs > 2000) {
                     Sleep(static_cast<DWORD>((diffUs - 1500) / 1000));
                 }
@@ -2470,7 +2472,11 @@ static void KinectThread() {
             SafeEnableSkeleton(sensor, g_hKinectSkelEvent, flags);
         }
 
-        if (WaitForSingleObject(g_hKinectSkelEvent, 200) == WAIT_OBJECT_0) {
+        const DWORD skeletonWait = g_hKinectSkelEvent ? WaitForSingleObject(g_hKinectSkelEvent, 200) : WAIT_FAILED;
+        // Missing/invalid skeleton event must not busy-spin. Preserve depth
+        // and camera processing below even when skeleton tracking is unavailable.
+        if (skeletonWait == WAIT_FAILED) Sleep(40);
+        if (skeletonWait == WAIT_OBJECT_0) {
             NUI_SKELETON_FRAME frame{};
             if (SafeGetSkeletonFrame(sensor, 100, &frame)) {
                 radarSkeleton.ClearHands(); // A newer inferred/empty frame must not retain old hands.
@@ -3293,7 +3299,10 @@ static void DriverCommandThread() {
     }
 
     DWORD timeout = 200;
-    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, (char*)&timeout, sizeof(timeout));
+    if (setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, (char*)&timeout, sizeof(timeout)) == SOCKET_ERROR) {
+        closesocket(sock); // Never enter an unbounded recvfrom that Cleanup cannot stop.
+        return;
+    }
 
     char buf[512];
     while (g_running) {

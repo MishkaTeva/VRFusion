@@ -484,6 +484,19 @@ catalog! {
     CodecChoiceHdr10 => ("HDR10 (SDR → PQ)", "HDR10 (SDR → PQ)"),
     CodecChoiceHlg => ("HLG (SDR → HLG)", "HLG (SDR → HLG)"),
     CodecChoiceHdr10Plus => ("HDR10+ (эксперимент, SDR → PQ)", "HDR10+ (experimental, SDR → PQ)"),
+    UpdateAvailableShort => ("Обновить до", "Update to"),
+    UpdateReleaseShort => ("Релиз", "Release"),
+    UpdateReleaseTooltip => ("Открыть страницу релиза. Автоустановка доступна только в переносимой сборке.", "Open the release page. Automatic installation is available only in the portable distribution."),
+    UpdateStopVr => ("Останови VR-сессию и закрой SteamVR перед обновлением.", "Stop the VR session and close SteamVR before updating."),
+    UpdateCheck => ("Проверить", "Check"),
+    UpdateChecking => ("Проверка…", "Checking…"),
+    UpdateCheckFailed => ("Проверка не удалась. Повтори через минуту.", "Update check failed. Retry after a minute."),
+    UpdateCurrent => ("Новых релизов нет.", "No newer release."),
+    UpdateDownloading => ("Скачивание обновления…", "Downloading update…"),
+    UpdateFailed => ("Не удалось скачать или проверить обновление", "Update download or SHA-256 check failed"),
+    UpdateAvailableTooltip => ("Скачать с GitHub, проверить SHA-256, установить и перезапустить.", "Download from GitHub, verify SHA-256, install and restart."),
+    UpdateCurrentPrefix => ("Текущая версия", "Current version"),
+    UpdateOpenFailed => ("Не удалось открыть страницу релиза", "Could not open the release page"),
 }
 
 pub(crate) fn floor_comparison(english: bool, height_cm: f32, tilt: f32) -> String {

@@ -18,6 +18,7 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
     <uses-permission android:name="android.permission.HIGH_SAMPLING_RATE_SENSORS" />
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
     <application
         android:label="@string/app_name"
@@ -45,5 +46,11 @@
                 <action android:name="com.vrfusion.tracker.PC_START" />
             </intent-filter>
         </service>
+
+        <provider
+            android:name=".UpdateApkProvider"
+            android:authorities="com.vrfusion.tracker.updates"
+            android:exported="false"
+            android:grantUriPermissions="true" />
     </application>
 </manifest>

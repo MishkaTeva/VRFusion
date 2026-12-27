@@ -422,25 +422,44 @@ if(!$rejected -or $script:starts -ne 0){throw 'non-file native watchdog entered 
 """,directory=fixture,env={**os.environ,"VRF_TEST_TEMP":str(fixture)})
 
     def test_unready_owned_watchdog_cancelled_or_timeout_is_retired(self):
-        self.run_ps(r"""
+        for implementation in ("legacy","native"):
+            with self.subTest(implementation=implementation), tempfile.TemporaryDirectory(prefix="vrfusion watchdog unready ") as directory:
+                fixture=Path(directory).resolve(strict=True)
+                shutil.copyfile(MODULE,fixture/MODULE.name)
+                watchdog=ROOT/"SteamVR_Render_Cap_Watchdog.ps1"
+                shutil.copyfile(watchdog,fixture/watchdog.name)
+                native=fixture/"tools/render_cap/vrfusion_render_cap_watchdog.exe"
+                if implementation=="native":
+                    # No binary is executed in this test: Start-Process below
+                    # intercepts the chosen exact helper path.
+                    native.parent.mkdir(parents=True);native.touch()
+                local=fixture/"local";local.mkdir()
+                self.run_ps(r"""
 . (Join-Path $env:VRF_TEST_ROOT 'SteamVR_Render_Cap.ps1')
 $script:cancelled=$false
 function Test-Cancelled { return $script:cancelled }
 function Start-Process {
     param($FilePath,$ArgumentList,$WindowStyle,[switch]$PassThru)
+    $script:starts++
+    $script:startedPath=$FilePath
     $script:watch=[pscustomobject]@{HasExited=$false;Killed=$false;Disposed=$false}
     $script:watch | Add-Member ScriptMethod Kill {$this.HasExited=$true;$this.Killed=$true}
     $script:watch | Add-Member ScriptMethod WaitForExit {param($ms); return $this.HasExited}
     $script:watch | Add-Member ScriptMethod Dispose {$this.Disposed=$true}
     return $script:watch
 }
-$paths=@{Journal=(Join-Path $env:VRF_TEST_ROOT 'nonexistent-fixture-directory/lease.json')}
+$paths=@{Journal=(Join-Path $env:LOCALAPPDATA 'VRFusion/render-cap-lease-v1.json');Config=(Join-Path $env:VRF_TEST_ROOT 'fixture.vrsettings')}
+$native=Join-Path $env:VRF_TEST_ROOT 'tools/render_cap/vrfusion_render_cap_watchdog.exe'
+$self=Microsoft.PowerShell.Management\Get-Process -Id $PID
+try { $ticks=$self.StartTime.ToUniversalTime().Ticks.ToString();$shell=$self.Path } finally { $self.Dispose() }
+$expected=if($env:VRF_TEST_IMPLEMENTATION -eq 'native'){$native}else{$shell}
+Write-RenderCapJournal $paths @{Version=1;Config=$paths.Config;OriginalPresent=$false;Original=8192;Applied=720;OwnerPid=$PID;OwnerTicks=$ticks}
 foreach($scenario in @('cancel','timeout')){
-    $script:cancelled=$false;$failed=$false
+    $script:cancelled=$false;$failed=$false;$script:watch=$null;$script:starts=0;$script:startedPath=$null
     try { Start-RenderCapWatchdog $paths { if($scenario -eq 'cancel'){$script:cancelled=$true} } } catch {$failed=$true}
-    if(!$failed -or !$script:watch.Killed -or !$script:watch.Disposed){throw 'unready watchdog escaped'}
+    if(!$failed -or $script:starts -ne 1 -or $script:startedPath -ne $expected -or !$script:watch.Killed -or !$script:watch.Disposed){throw 'unready watchdog escaped or wrong implementation selected'}
 }
-""")
+""",directory=fixture,env={**os.environ,"VRF_TEST_ROOT":str(fixture),"LOCALAPPDATA":str(local),"VRF_TEST_IMPLEMENTATION":implementation})
 
 
     @unittest.skipUnless(os.name=="nt" and os.environ.get("VRF_RENDER_WATCHDOG_TEST_EXE"),

@@ -10,6 +10,20 @@ abstract class VideoSession {
     private static final long NO_CONFIGURE_FAILURE = Long.MIN_VALUE;
     private static final long CONFIGURE_RETRY_NANOS = 1_000_000_000L;
 
+    /** Selector.select may wake without a key; an actual idle deadline is authoritative. */
+    static long readIdleRemaining(long now, long lastData) {
+        return Math.max(0L, 10_000L - Math.max(0L, now - lastData));
+    }
+
+    /** Consume before calibration so a concurrent new request is not cleared afterward. */
+    static final class RecenterRequest {
+        private final java.util.concurrent.atomic.AtomicBoolean pending =
+                new java.util.concurrent.atomic.AtomicBoolean(true);
+        void request() { pending.set(true); }
+        boolean consume() { return pending.getAndSet(false); }
+        static boolean firstKeyPress(int repeatCount) { return repeatCount == 0; }
+    }
+
     interface Decoder {
         void feed(byte[] data, int offset, int length, int header);
         void drain();
@@ -62,9 +76,10 @@ abstract class VideoSession {
         private volatile long lastSubmitted = -1;
         PeerOutput(long peer) { this.peer = peer; }
         void submitted(long now) { lastSubmitted = now; }
+        boolean current(long connected) { return peer != 0 && connected == peer; }
         boolean recent(long connected, long now) {
             long at = lastSubmitted;
-            return peer != 0 && connected == peer && at >= 0 && now >= at && now - at < 1500;
+            return current(connected) && at >= 0 && now >= at && now - at < 1500;
         }
     }
 

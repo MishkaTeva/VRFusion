@@ -647,6 +647,21 @@ static void testKinectTiltMailbox() {
     assert(angle.load()==12);
 }
 
+static void testMirrorReadinessAndVsyncFallback() {
+    // Native activation increments the raw frame counter but cannot make a
+    // raw mirror waiter immediately ready; CPU handoff can wake it again.
+    assert(!MirrorFrameReady(true,8,7));
+    assert(!MirrorFrameReady(true,7,7));
+    assert(!MirrorFrameReady(false,7,7));
+    assert(MirrorFrameReady(false,8,7));
+    const auto now=std::chrono::steady_clock::time_point{};
+    const auto target=now+std::chrono::microseconds(8333);
+    assert(RemainingVsyncUs(target,now)==8333);
+    assert(RemainingVsyncUs(target,now+std::chrono::milliseconds(5))==3333);
+    assert(RemainingVsyncUs(target,target)==0);
+    assert(RemainingVsyncUs(target,now+std::chrono::milliseconds(50))==0);
+}
+
 static void testSynchronizedTimerAndWorkerRestart() {
     SynchronizedHandle<int> timer;
     timer.CreateIfEmpty([]{return 17;});
@@ -1043,11 +1058,24 @@ int main() {
     testKinectSilenceExpiresWithoutEmptyFrames();
     testPose(); testFlip(); testMirrorFacingAndHypot(); testFacingNeedsFreshImu(); testYaw();
     testPhoneSceneRate(); testPhoneCaptureAge(); testPresenceEntry(); testPhoneStandby(); testPhoneActivityAndHeadTranslation(); testMeasuredKinectLeg(); testPoseValidation(); testTrackerAcceptance();
-    testPadInputSourceChanges(); testKinectTiltMailbox(); testSynchronizedTimerAndWorkerRestart(); testDisplayLeaseDispatch();
+    testPadInputSourceChanges(); testKinectTiltMailbox(); testSynchronizedTimerAndWorkerRestart(); testMirrorReadinessAndVsyncFallback(); testDisplayLeaseDispatch();
 }
 '''
 
 class DriverPoseTests(unittest.TestCase):
+    def test_worker_failure_and_wait_wiring(self):
+        mirror = section("    void MirrorPipeThreadProc()", "    void KinectCamPipeThreadProc()")
+        self.assertIn("return MirrorFrameReady(m_nativeActive.load(),m_frameCounter,lastMirrorCounter)", mirror)
+        self.assertLess(mirror.index("if (!sendBuf)"), mirror.index("GetNamedPipeClientProcessId"))
+        self.assertIn("RemainingVsyncUs(target, steady_clock::now())", src)
+        command = section("static void DriverCommandThread()", "static void PublishGamepadInputs(")
+        guard = command.index("if (setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO")
+        self.assertLess(guard, command.index("while (g_running)"))
+        self.assertIn("closesocket(sock);", command[guard:command.index("while (g_running)")])
+        kinect = section("static void KinectThread()", "static void DriverCommandThread()")
+        self.assertIn("if (skeletonWait == WAIT_FAILED) Sleep(40);", kinect)
+        self.assertLess(kinect.index("if (skeletonWait == WAIT_FAILED)"), kinect.index("auto nowRadar"))
+
     def test_isolated_driver_pose(self):
         compiler = os.environ.get("CXX") or next(
             (path for name in ("g++", "clang++", "cl") if (path := shutil.which(name))), None

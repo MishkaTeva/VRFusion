@@ -1031,6 +1031,19 @@ function Get-Hdr10PlusRuntime([string]$Root) {
     return @{ Python = $python.Source; Helper = $helper }
 }
 
+function Close-StreamReaders($OutputReader,$ErrorReader,$OutputTask,$ErrorTask) {
+    # Process.Dispose does not close caller-accessed StandardOutput/Error.
+    # These readers belong only to the owned retired encoder, not the marker.
+    $failure=$null
+    foreach($reader in @($OutputReader,$ErrorReader)) {
+        try { if ($reader) { $reader.Dispose() } } catch { if (!$failure) { $failure=$_ } }
+    }
+    foreach($task in @($OutputTask,$ErrorTask)) {
+        try { Observe-AbandonedTask $task } catch { if (!$failure) { $failure=$_ } }
+    }
+    if ($failure) { throw $failure }
+}
+
 function Stop-StreamProcess($Process, [string]$StopFile, [switch]$KeepLeases) {
     $failure=$null
     try {
@@ -1254,7 +1267,17 @@ function Test-PhoneCodecIntentAck([string]$Mode, $Capabilities, [bool]$RequireMo
 }
 
 function Test-TransientNativeNetworkError([string]$Message) {
-    return ([string]$Message) -match '^(?:GPU_(?:NATIVE|QA)_FAILED:\s*)?(?:TCP send failed/timeout|connect timed out/failed)\b'
+    # Old native binaries emitted separate immediate and SO_ERROR failures.
+    return ([string]$Message) -cmatch '^(?:GPU_(?:NATIVE|QA)_FAILED: )?(?:TCP send failed/timeout(?: stage=(?:send|closed) WSA=\d{1,5})?|connect timed out/failed(?: stage=(?:connect|select|deadline|getsockopt|SO_ERROR) WSA=\d{1,5})?|connect failed|connect SO_ERROR)$'
+}
+
+function Test-StableNativeInterval($ActiveAtMs, [long]$EndMs) {
+    return ($null -ne $ActiveAtMs -and $EndMs -ge [long]$ActiveAtMs -and $EndMs-[long]$ActiveAtMs -ge 20000)
+}
+
+function Get-NextStreamFailureStreak([int]$FailureStreak,[long]$RuntimeMs) {
+    if ($RuntimeMs -ge 10000) { return 1 }
+    return [int][Math]::Min(4,[Math]::Max(0,$FailureStreak)+1)
 }
 
 function Get-StreamRetryDelayMs([int]$FailureStreak) {
@@ -1347,6 +1370,7 @@ function Update-RefreshRate($State, $Reply, [double]$Ceiling) {
 $owned = $false
 $request = $null
 $ffmpegProcess = $null
+$outputReader = $null; $errorReader = $null; $outLine = $null; $errLine = $null
 $streamStopFile = $null
 $markerSocket = $null
 $markerTask = $null
@@ -2000,7 +2024,8 @@ try {
             if ($streamStopFile) { [IO.File]::Delete($streamStopFile); $streamStopFile = $null }
             continue
         }
-        $outLine = $null
+        $outLine = $null; $errLine = $null
+        $outputReader = $null; $errorReader = $null
         $markerTask = $null
         $markerCts = $null
         $markerInput = $null
@@ -2011,12 +2036,16 @@ try {
             $markerTask = [VrfusionFrameMarker]::StartProcessOutput($markerInput,
                 $markerSocket, $markerTarget.Host, $markerTarget.Port, ($streamCodec -eq 'hevc'), $markerCts.Token)
         } else {
-            $outLine = $ffmpegProcess.StandardOutput.ReadLineAsync()
+            $outputReader = $ffmpegProcess.StandardOutput
+            $outLine = $outputReader.ReadLineAsync()
         }
-        $errLine = $ffmpegProcess.StandardError.ReadLineAsync()
-        $lastError = $null
+        $errorReader = $ffmpegProcess.StandardError
+        $errLine = $errorReader.ReadLineAsync()
+        $lastError = $null; $nativeFailureText = $null
         $plannedRateChange = $false
         $nativeActive = $false
+        $nativeActiveAtMs = $null
+        $streamExitAtMs = $null
         $nativeStartupTimeout = $false
         $nativeStartupClock = [Diagnostics.Stopwatch]::StartNew()
         $exitDrainClock = $null
@@ -2027,21 +2056,25 @@ try {
             # Drain both pipes without blocking on an encoder awaiting its input.
             if ($outLine -and $outLine.IsCompleted) {
                 $line = $outLine.GetAwaiter().GetResult()
-                $outLine = if ($null -ne $line) { $ffmpegProcess.StandardOutput.ReadLineAsync() }
+                $outLine = if ($null -ne $line) { $outputReader.ReadLineAsync() }
                 if ($useNative -and $line -match '^GPU_(?:NATIVE|QA)_ACTIVE(?:\s|$)') {
+                    if (!$nativeActive) { $nativeActiveAtMs = $nativeStartupClock.ElapsedMilliseconds }
                     $nativeActive = $true; Write-Host "Native GPU $colorMode active."
                 } elseif ($useNative -and $line -match '^GPU_(?:NATIVE|QA)_PROGRESS\b.*\bfps=([0-9.]+)(?:\s|$)') {
                     [Console]::Write(([char]13 + "[VR native] FPS: $($matches[1])    "))
-                } elseif ($useNative -and $line -match '^GPU_(?:NATIVE|QA)_FAILED') { $lastError = $line }
+                } elseif ($useNative -and $line -match '^GPU_(?:NATIVE|QA)_FAILED') { $lastError = $line; $nativeFailureText = $line }
                 elseif (!$useNative -and $line -match '^fps=([\d.]+)\s*$') { [Console]::Write(([char]13 + "[VR] FPS: $($matches[1])    ")) }
             }
             if ($errLine -and $errLine.IsCompleted) {
                 $line = $errLine.GetAwaiter().GetResult()
-                $errLine = if ($null -ne $line) { $ffmpegProcess.StandardError.ReadLineAsync() }
+                $errLine = if ($null -ne $line) { $errorReader.ReadLineAsync() }
                 if ($useNative -and $line -match '^GPU_(?:NATIVE|QA)_ACTIVE(?:\s|$)') {
+                    if (!$nativeActive) { $nativeActiveAtMs = $nativeStartupClock.ElapsedMilliseconds }
                     $nativeActive = $true; Write-Host "Native GPU $colorMode active."
                 } elseif ($useNative -and $line -match '^GPU_(?:NATIVE|QA)_PROGRESS\b.*\bfps=([0-9.]+)(?:\s|$)') {
                     [Console]::Write(([char]13 + "[VR native] FPS: $($matches[1])    "))
+                } elseif ($useNative -and $line -match '^GPU_(?:NATIVE|QA)_FAILED') {
+                    $lastError = $line; $nativeFailureText = $line
                 } elseif ($hdrRuntime -and $line -match '^HDR10PLUS frames=[0-9]+ fps=([0-9.]+)\s') {
                     [Console]::Write(([char]13 + "[VR] FPS: $($matches[1])    "))
                 } elseif ($ExperimentalFrameMarker -and $line -match '^fps=([\d.]+)\s*$') {
@@ -2051,7 +2084,10 @@ try {
                 }
             }
             if ($ffmpegProcess.HasExited) {
-                if (!$exitDrainClock) { $exitDrainClock = [Diagnostics.Stopwatch]::StartNew() }
+                if (!$exitDrainClock) {
+                    $streamExitAtMs = $nativeStartupClock.ElapsedMilliseconds
+                    $exitDrainClock = [Diagnostics.Stopwatch]::StartNew()
+                }
                 # Bound post-exit pipe draining so a grandchild inheriting stdout/stderr cannot hang shutdown.
                 if ((!$outLine -and !$errLine -and (!$markerTask -or $markerTask.IsCompleted)) -or
                         $exitDrainClock.ElapsedMilliseconds -ge 500) {
@@ -2110,7 +2146,7 @@ try {
             }
             $rateChanged = Update-RefreshRate $refreshState $reply $fpsCeiling
             $nativeRecovered = $false
-            if ($useNative -and $nativeActive -and $nativeStartupClock.ElapsedMilliseconds -ge 20000) {
+            if ($useNative -and (Test-StableNativeInterval $nativeActiveAtMs $nativeStartupClock.ElapsedMilliseconds)) {
                 $nativeNetworkRetryCount = 0
             }
             if (!$useNative -and $nativeFailed -and $nativeRetryClock -and $colorMode -ne 'hevc_hdr10plus' -and $colorMode -ne 'hevc_dovi_p81' -and $reply -and $reply.StatusReceived -and $nativeStartupClock.ElapsedMilliseconds -ge 5000 -and $nativeRetryClock.ElapsedMilliseconds -ge $nativeRetryDelayMs) {
@@ -2141,6 +2177,9 @@ try {
             }
         }
         if (Test-Cancelled) { break }
+        # Snapshot runtime before stopping/draining readers or joining children.
+        if ($null -eq $streamExitAtMs) { $streamExitAtMs = $nativeStartupClock.ElapsedMilliseconds }
+        if ($useNative -and (Test-StableNativeInterval $nativeActiveAtMs $streamExitAtMs)) { $nativeNetworkRetryCount = 0 }
         # The driver may retire the native mapping immediately when a
         # camera is enabled, before the next 250 ms poll. An applied mode is
         # sufficient to classify this exit as a planned camera path change.
@@ -2167,19 +2206,20 @@ try {
             Stop-OwnedProcess $ffmpegProcess
         } else {
             if ($useNative) {
-                if ($colorMode -eq 'hevc_dovi_p81') { throw "Native Dolby Vision P8.1 exited ($($ffmpegProcess.ExitCode)): $lastError. No fallback allowed." }
+                $nativeExitError=if ($nativeFailureText) { $nativeFailureText } else { $lastError }
+                if ($colorMode -eq 'hevc_dovi_p81') { throw "Native Dolby Vision P8.1 exited ($($ffmpegProcess.ExitCode)): $nativeExitError. No fallback allowed." }
                 # Unexpected exit (including 0) is not retried blindly. The
                 # driver releases direct mode and raw FFmpeg remains supported.
                 $fallbackName = if ($colorMode -eq 'hevc_hdr10plus') { 'raw HDR10+ helper (up to 60 FPS)' } else { 'FFmpeg' }
-                if ($colorMode -ne 'hevc_hdr10plus' -and $nativeNetworkRetryCount -lt 3 -and (Test-TransientNativeNetworkError $lastError)) {
+                if ($colorMode -ne 'hevc_hdr10plus' -and $nativeNetworkRetryCount -lt 3 -and (Test-TransientNativeNetworkError $nativeExitError)) {
                     $nativeRetryDelayMs = Get-NativeRetryDelayMs $nativeNetworkRetryCount
                     $nativeNetworkRetryCount++
                     $nativeRetryClock = [Diagnostics.Stopwatch]::StartNew()
-                    Write-Warning "Native GPU $colorMode hit a transient network error ($lastError). Falling back to $fallbackName temporarily; will retry native after $([int]($nativeRetryDelayMs / 1000))s once the phone responds."
+                    Write-Warning "Native GPU $colorMode hit a transient network error ($nativeExitError). Falling back to $fallbackName temporarily; will retry native after $([int]($nativeRetryDelayMs / 1000))s once the phone responds."
                 } else {
                     $nativeRetryClock = $null
                     $nativeRetryDelayMs = 0
-                    Write-Warning "Native GPU $colorMode exited ($($ffmpegProcess.ExitCode)): $lastError. Falling back to $fallbackName for this session."
+                    Write-Warning "Native GPU $colorMode exited ($($ffmpegProcess.ExitCode)): $nativeExitError. Falling back to $fallbackName for this session."
                 }
                 $nativeFailed = $true
             } elseif ($ffmpegProcess.ExitCode -ne 0) {
@@ -2190,6 +2230,8 @@ try {
         }
         $streamStopFile = $null
         $ffmpegProcess = $null
+        Close-StreamReaders $outputReader $errorReader $outLine $errLine
+        $outputReader = $null; $errorReader = $null; $outLine = $null; $errLine = $null
         Complete-FrameMarkerStop $markerTask $markerInput $markerCts
         $markerTask = $null
         $markerInput = $null
@@ -2197,7 +2239,7 @@ try {
         if ($plannedRateChange) {
             $streamFailureStreak = 0
         } elseif (!$useNative) {
-            if ($nativeStartupClock.ElapsedMilliseconds -ge 10000) { $streamFailureStreak = 1 } else { $streamFailureStreak++ }
+            $streamFailureStreak = Get-NextStreamFailureStreak $streamFailureStreak $streamExitAtMs
             Wait-Session (Get-StreamRetryDelayMs $streamFailureStreak)
         }
     }
@@ -2212,6 +2254,8 @@ try {
         try { Stop-PcAudioBridge $pcAudio } catch { Write-Warning $_; $result = 1 }
         $pcAudio=$null
         try { Stop-StreamProcess $ffmpegProcess $streamStopFile } catch { Write-Warning $_; $result = 1 }
+        try { Close-StreamReaders $outputReader $errorReader $outLine $errLine } catch { Write-Warning $_; $result = 1 }
+        $outputReader = $null; $errorReader = $null; $outLine = $null; $errLine = $null
         try {
             Complete-FrameMarkerStop $markerTask $markerInput $markerCts
             $markerTask = $null; $markerInput = $null; $markerCts = $null

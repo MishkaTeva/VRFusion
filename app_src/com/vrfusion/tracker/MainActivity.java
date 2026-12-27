@@ -95,7 +95,9 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     private Button hudBtn;
     private Button flipBtn;
     private Button settingsBtn;
+    private Button updateBtn;
     private View centerDivider;
+    private static final UpdateChecker.State UPDATES = new UpdateChecker.State();
     private boolean isHudVisible = true;
     private LinearLayout bottomBar;
     private ScrollView controlViewport;
@@ -486,6 +488,14 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         bar.setPadding(dp(8), dp(5), dp(8), dp(5));
         bar.setBackground(rounded(0xf2101722, UI_BORDER, 16));
 
+        updateBtn = createStyledButton("", 0xff1f5f78);
+        updateBtn.setVisibility(View.GONE);
+        updateBtn.setOnClickListener(v -> openAvailableUpdate());
+        LinearLayout.LayoutParams updateLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        updateLp.bottomMargin = dp(4);
+        bar.addView(updateBtn, updateLp);
+
         LinearLayout connectionRow = row();
         TextView name = label(text(R.string.app_name), 14, UI_TEXT, true);
         name.setPadding(dp(5), 0, dp(8), 0);
@@ -601,7 +611,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         }
         float font = Math.max(11f, Math.min(14f, 13f * uiScale));
         if (width < dp(560)) font = Math.min(font, 12f);
-        for (Button button : new Button[] {startBtn, centerBtn, micBtn, hudBtn, flipBtn, settingsBtn, camBtn})
+        for (Button button : new Button[] {startBtn, centerBtn, micBtn, hudBtn, flipBtn, settingsBtn, camBtn, updateBtn})
             if (button != null && Math.abs(button.getTextSize() / getResources().getDisplayMetrics().scaledDensity - font) > .05f)
                 button.setTextSize(font);
     }
@@ -1110,18 +1120,20 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
                 session.lastPacketTime != 0 && now - session.lastPacketTime < 1500;
     }
 
-    void videoFormatChanged(VideoWorker session, StereoGeometry.Size size) {
+    void videoFormatChanged(VideoWorker session, long peer, StereoGeometry.Size size) {
         runOnUiThread(() -> {
-            if (!currentVideo(session)) return;
+            if (!isAlive(this) || videoWorker != session || session.stopped() || !session.isCurrentPeer(peer)) return;
             if (videoSize.width == size.width && videoSize.height == size.height) return;
             videoSize = size;
-            applyDisplaySettings();
+            // A valid Surface may keep decoding during a transient Activity pause.
+            // Retain its geometry now, lay out the UI only when resumed.
+            if (videoResumed) applyDisplaySettings();
         });
     }
 
-    void videoCodecChanged(VideoWorker session, String mime) {
+    void videoCodecChanged(VideoWorker session, long peer, String mime) {
         runOnUiThread(() -> {
-            if (!currentVideo(session) || !mime.equals(session.mime())) return;
+            if (!currentVideo(session) || !session.isCurrentPeer(peer) || !mime.equals(session.mime())) return;
             String label = MediaFormat.MIMETYPE_VIDEO_HEVC.equals(mime) ? text(R.string.codec_hevc_long) : text(R.string.codec_avc);
             showCenteredNotice(text(R.string.codec_notice, label));
         });
@@ -1130,8 +1142,10 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     @Override
     public boolean onKeyDown(int keyCode, KeyEvent event) {
         if (keyCode == KeyEvent.KEYCODE_VOLUME_UP || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) {
-            VRFusionService.requestRecenter();
-            showCenteredNotice(text(R.string.view_recentered));
+            if (VideoSession.RecenterRequest.firstKeyPress(event.getRepeatCount())) {
+                VRFusionService.requestRecenter();
+                showCenteredNotice(text(R.string.view_recentered));
+            }
             return true;
         }
         return super.onKeyDown(keyCode, event);
@@ -1607,6 +1621,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         final ToggleRow flip;
         final Button camera;
         final Button livePreview;
+        final Button updateBtn;
         final TextView shiftStatus, cameraStatus;
         boolean refreshing;
 
@@ -1636,7 +1651,13 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             TextView title = label(text(R.string.settings_title), 18, UI_TEXT, true);
             title.setPadding(dp(3), 0, 0, dp(3));
             root.addView(title);
-
+            updateBtn = createStyledButton("", 0xff1f5f78);
+            updateBtn.setVisibility(View.GONE);
+            updateBtn.setOnClickListener(v -> openAvailableUpdate());
+            LinearLayout.LayoutParams panelUpdateLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            panelUpdateLp.topMargin = dp(2);
+            panelUpdateLp.bottomMargin = dp(4);
             LinearLayout body = row();
             root.addView(body, wide ? new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
                     : new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
@@ -1646,6 +1667,9 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             controlsScroll.setVerticalScrollBarEnabled(true);
             LinearLayout controls = column();
             controls.setPadding(dp(4), 0, dp(6), 0);
+            // The optional, potentially multi-line update button scrolls with the controls.
+            // It must not consume the fixed height of the wide dialog's body.
+            controls.addView(updateBtn, panelUpdateLp);
             if (wide) controlsScroll.addView(controls, new ScrollView.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
@@ -1814,6 +1838,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
                     : text(VRFusionService.isCameraReady() ? R.string.ui_camera_driver_ready : R.string.ui_camera_driver_waiting,
                             getCamModeShortName(appliedCam));
             setTextIfChanged(cameraStatus, status);
+            applyUpdateButton(updateBtn);
             refreshing = false;
         }
 
@@ -1957,9 +1982,12 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         lastStillPitch = VRFusionService.pitchDeg;
         brightness.setDimmed(false);
         startVideoReceiver();
+        applyDisplaySettings();
         syncBrightness(receivingVideo(SystemClock.elapsedRealtime()));
         updateStartButton();
         enableImmersiveMode();
+        presentUpdateState();
+        checkForUpdatesAsync(false);
         if (uiHandler != null) uiHandler.post(this);
     }
 
@@ -2260,6 +2288,166 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
                     activity.showCenteredNotice(mute ? activity.text(R.string.audio_muted) : activity.text(R.string.audio_on));
                 }
             });
+        }
+    }
+
+    private String currentAppVersionName() {
+        try {
+            String version = getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
+            return UpdateChecker.parseSemver(version) != null
+                    ? version : UpdateChecker.CURRENT_VERSION_FALLBACK;
+        } catch (Throwable ignored) {
+            return UpdateChecker.CURRENT_VERSION_FALLBACK;
+        }
+    }
+
+    private void applyUpdateButton(Button button) {
+        if (button == null) return;
+        UpdateChecker.UpdateInfo info = UPDATES.info();
+        if (info == null) {
+            button.setVisibility(View.GONE);
+            return;
+        }
+        String label = UPDATES.busy()
+                ? text(R.string.update_downloading, info.tag)
+                : text(R.string.update_available_button, info.tag);
+        button.setEnabled(!UPDATES.busy());
+        setTextIfChanged(button, label);
+        button.setContentDescription(label);
+        button.setVisibility(View.VISIBLE);
+    }
+
+    private void applyAvailableUpdate() {
+        applyUpdateButton(updateBtn);
+        if (settingsPanel != null) applyUpdateButton(settingsPanel.updateBtn);
+    }
+
+    private void presentUpdateState() {
+        if (!isAlive(this) || !videoResumed) return;
+        UpdateChecker.State.Completion completion = UPDATES.takeCompletion();
+        applyAvailableUpdate();
+        switch (completion) {
+            case NONE: return;
+            case CHECK_AVAILABLE: showCenteredNotice(text(R.string.update_check_available)); return;
+            case CHECK_CURRENT: showCenteredNotice(text(R.string.update_check_current)); return;
+            case CHECK_FAILED: showCenteredNotice(text(R.string.update_check_failed)); return;
+            case FAILED: showCenteredNotice(text(R.string.update_download_failed)); return;
+            case READY: break;
+        }
+        if (!UpdateApkProvider.available(this)) {
+            showCenteredNotice(text(R.string.update_download_failed));
+            return;
+        }
+        if (!UPDATES.fresh(SystemClock.elapsedRealtime())) {
+            checkForUpdatesAsync(true);
+            return;
+        }
+        // Completion is consumed: stopping tracking or granting permission later
+        // never opens a package installer without another explicit update tap.
+        if (updateInstallBlocked(false)) return;
+        try {
+            Intent install = new Intent(Intent.ACTION_VIEW);
+            install.setDataAndType(UpdateApkProvider.APK_URI, UpdateApkProvider.APK_MIME);
+            install.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(install); // regular Android package installer; never install in background
+        } catch (RuntimeException ignored) {
+            showCenteredNotice(text(R.string.ui_action_failed));
+        }
+    }
+
+    private void openAvailableUpdate() {
+        if (!isAlive(this) || !videoResumed || UPDATES.busy()) return;
+        long now = SystemClock.elapsedRealtime();
+        if (!UPDATES.fresh(now)) {
+            checkForUpdatesAsync(true); // an expired result may never initiate an install
+            return;
+        }
+        UpdateChecker.UpdateInfo info = UPDATES.info();
+        if (!info.hasApk()) {
+            try { startActivity(new Intent(Intent.ACTION_VIEW, android.net.Uri.parse(info.url))); }
+            catch (RuntimeException ignored) { showCenteredNotice(text(R.string.update_open_failed)); }
+            return;
+        }
+        if (updateInstallBlocked(true)) return;
+        if (!UPDATES.beginDownload(now)) return;
+        applyAvailableUpdate();
+        try { startUpdateDownload(getApplicationContext(), info); }
+        catch (RuntimeException ignored) {
+            UPDATES.finishDownload(false);
+            presentUpdateState();
+        }
+    }
+
+    private boolean updateInstallBlocked(boolean userGesture) {
+        boolean allowed;
+        try {
+            allowed = Build.VERSION.SDK_INT < Build.VERSION_CODES.O || getPackageManager().canRequestPackageInstalls();
+        } catch (RuntimeException unavailable) {
+            allowed = false;
+        }
+        switch (UpdateChecker.State.installBlock(VRFusionService.trackingBusy(), allowed)) {
+            case NONE: return false;
+            case TRACKING:
+                showCenteredNotice(text(R.string.update_stop_tracking));
+                return true;
+            case PERMISSION:
+                showCenteredNotice(text(R.string.update_allow_install));
+                if (userGesture && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    try {
+                        startActivity(new Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                                android.net.Uri.parse("package:" + getPackageName())));
+                    } catch (RuntimeException ignored) { showCenteredNotice(text(R.string.ui_action_failed)); }
+                }
+                return true;
+            default: return true;
+        }
+    }
+
+    private static void postUpdateResult(Runnable result) {
+        new Handler(Looper.getMainLooper()).post(() -> {
+            result.run();
+            MainActivity target = activeMainActivity;
+            if (isAlive(target) && target.videoResumed) target.presentUpdateState();
+        });
+    }
+
+    private static void startUpdateDownload(android.content.Context application, UpdateChecker.UpdateInfo info) {
+        Thread thread = new Thread(() -> {
+            boolean ok = false;
+            try { ok = UpdateApkProvider.download(application, info); }
+            finally {
+                final boolean verified = ok;
+                postUpdateResult(() -> UPDATES.finishDownload(verified));
+            }
+        }, "vrfusion-apk-dl");
+        thread.setDaemon(true);
+        thread.start();
+    }
+
+    private static void startUpdateCheck(String version) {
+        Thread thread = new Thread(() -> {
+            UpdateChecker.CheckResult result = UpdateChecker.CheckResult.FAILED;
+            try { result = UpdateChecker.fetchLatest(version); }
+            finally {
+                final UpdateChecker.CheckResult latest = result;
+                postUpdateResult(() -> UPDATES.finishCheck(SystemClock.elapsedRealtime(), latest));
+            }
+        }, "vrfusion-update-check");
+        thread.setDaemon(true);
+        thread.start();
+    }
+
+    private void checkForUpdatesAsync(boolean explicit) {
+        if (!UPDATES.beginCheck(SystemClock.elapsedRealtime(), explicit)) {
+            applyAvailableUpdate();
+            return;
+        }
+        applyAvailableUpdate();
+        if (explicit) showCenteredNotice(text(R.string.update_checking));
+        try { startUpdateCheck(currentAppVersionName()); }
+        catch (RuntimeException ignored) {
+            UPDATES.finishCheck(SystemClock.elapsedRealtime(), UpdateChecker.CheckResult.FAILED);
+            presentUpdateState();
         }
     }
 

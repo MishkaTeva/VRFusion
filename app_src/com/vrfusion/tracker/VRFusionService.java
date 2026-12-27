@@ -197,7 +197,7 @@ public class VRFusionService extends Service implements SensorEventListener {
 
     private float yawOffset = 0.0f;
     private volatile boolean hasInitialYaw = false;
-    private volatile boolean needRecenter = true;
+    private final VideoSession.RecenterRequest needRecenter = new VideoSession.RecenterRequest();
     // The sensor HandlerThread owns these buffers; DatagramSocket.send is synchronous.
     private final float[] sensorRotationMatrix = new float[9];
     private final byte[] packetBuffer = new byte[KvriPacket.SIZE];
@@ -228,11 +228,11 @@ public class VRFusionService extends Service implements SensorEventListener {
                 .getBoolean("lang_en", languageDefault());
     }
     public static volatile VRFusionService activeService = null;
-    private static volatile boolean staticNeedRecenter = true;
+    private static final VideoSession.RecenterRequest staticNeedRecenter = new VideoSession.RecenterRequest();
     private static final AtomicInteger recenterFlagPackets = new AtomicInteger();
 
     public static void requestRecenter() {
-        staticNeedRecenter = true;
+        staticNeedRecenter.request();
         recenterFlagPackets.set(10);
     }
 
@@ -241,6 +241,13 @@ public class VRFusionService extends Service implements SensorEventListener {
         VRFusionService service = activeService;
         AudioDuplex audio = service == null ? null : service.audioDuplex;
         return service != null && service.isRunning && audio != null && audio.micChannels() > 0;
+    }
+
+    /** Main-looper only: a pending/owned session must not be disrupted by the updater. */
+    static boolean trackingBusy() {
+        VRFusionService service = activeService;
+        return isServiceActive || (service != null && (service.isRunning
+                || service.startOrder.pending() || service.pcTrackingLease.isPcOwned()));
     }
 
     /** Empty when there is no active tracking destination. */
@@ -840,7 +847,7 @@ public class VRFusionService extends Service implements SensorEventListener {
         isRunning = false;
         isServiceActive = false;
         hasInitialYaw = false;
-        needRecenter = true;
+        needRecenter.request();
         lastSendNanos = 0;
         rollCorrection = 0f;
         poseInverted = false;
@@ -889,7 +896,7 @@ public class VRFusionService extends Service implements SensorEventListener {
     }
 
     private void recenterOrientation() {
-        needRecenter = true;
+        needRecenter.request();
         recenterFlagPackets.set(10);
         Log.i(TAG, "Recenter requested");
     }
@@ -1167,15 +1174,15 @@ public class VRFusionService extends Service implements SensorEventListener {
             // Raw yaw angle in horizontal plane
             float rawYaw = (float) Math.atan2(r02, r22);
 
-            if (needRecenter || staticNeedRecenter || !hasInitialYaw) {
+            // Consume both flags before computing yaw. A request arriving during this
+            // calculation remains pending for the next sensor sample.
+            if ((needRecenter.consume() | staticNeedRecenter.consume()) || !hasInitialYaw) {
                 float targetYaw = rawYaw;
                 if (flipYaw180) {
                     targetYaw += (float) Math.PI;
                 }
                 yawOffset = targetYaw;
                 hasInitialYaw = true;
-                needRecenter = false;
-                staticNeedRecenter = false;
                 Log.i(TAG, "Recenter calibrated: yawOffset=" + Math.toDegrees(yawOffset) + ", flip180=" + flipYaw180);
             }
 

@@ -1,5 +1,6 @@
 //! Bounded child-process capture and exact USB identifier validation.
 use crate::CREATE_NO_WINDOW;
+use std::ffi::OsStr;
 use std::io::Read;
 use std::os::windows::process::CommandExt;
 use std::path::Path;
@@ -62,10 +63,23 @@ pub(crate) fn run_process_with_timeout(
     timeout: Duration,
     capture_stderr: bool,
 ) -> std::io::Result<Output> {
+    run_process_with_timeout_env(program,args,&[],timeout,capture_stderr)
+}
+
+/// Child-only environment values are data, not interpolated shell source.
+/// Existing callers retain the same bounded execution/capture behavior.
+pub(crate) fn run_process_with_timeout_env(
+    program: &Path,
+    args: &[&str],
+    envs: &[(&OsStr,&OsStr)],
+    timeout: Duration,
+    capture_stderr: bool,
+) -> std::io::Result<Output> {
     const MAX_CAPTURE_BYTES: usize = 1024 * 1024;
     let mut command = Command::new(program);
     command
         .args(args)
+        .envs(envs.iter().copied())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(if capture_stderr { Stdio::piped() } else { Stdio::null() });
@@ -111,4 +125,23 @@ pub(crate) fn run_process_with_timeout(
         }
     }
     result
+}
+
+#[cfg(all(test,windows))]
+mod tests {
+    use super::*;
+    #[test]
+    fn child_only_env_preserves_unicode_quote_path_data(){
+        let ps=std::path::PathBuf::from(std::env::var_os("SystemRoot").expect("Windows system root"))
+            .join("System32/WindowsPowerShell/v1.0/powershell.exe");
+        // A benign synthetic value, never a real path and never shell source.
+        let path="C:\\fixture папка O'Brien ‘ ’ ‚ ‛";
+        let expected=path.encode_utf16().flat_map(u16::to_le_bytes)
+            .map(|b|format!("{b:02X}")).collect::<Vec<_>>().join("-");
+        let out=run_process_with_timeout_env(&ps,&["-NoProfile","-NonInteractive","-Command",
+            "[BitConverter]::ToString([Text.Encoding]::Unicode.GetBytes($env:VRFUSION_UPDATE_PATH))"],
+            &[(OsStr::new("VRFUSION_UPDATE_PATH"),OsStr::new(path))],Duration::from_secs(10),false).unwrap();
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(),expected);
+    }
 }

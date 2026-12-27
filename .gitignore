@@ -37,6 +37,11 @@ logs/
 x64/
 Debug/
 Release/
+!/tools/release/
+/tools/release/*
+!/tools/release/version.txt
+!/tools/release/pc_payload.txt
+!/tools/release/package_pc.py
 *.VC.db
 *.opendb
 

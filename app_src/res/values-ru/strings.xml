@@ -106,4 +106,14 @@
     <string name="status_stop_timeout">Остановка не подтверждена. Повтори попытку</string>
     <string name="video_submitted">Кадр передан на экран</string>
     <string name="video_waiting_frame">TCP подключён — ожидание декодированного кадра</string>
+    <string name="update_available_button">Установить обновление %1$s</string>
+    <string name="update_downloading">Скачивание %1$s…</string>
+    <string name="update_allow_install">Разреши установку из VRFusion и нажми снова</string>
+    <string name="update_download_failed">Ошибка скачивания или проверки SHA-256</string>
+    <string name="update_open_failed">Не удалось открыть страницу релиза</string>
+    <string name="update_checking">Проверка обновлений…</string>
+    <string name="update_check_failed">Не удалось проверить обновления. Попробуй позже.</string>
+    <string name="update_check_current">Установлена актуальная версия.</string>
+    <string name="update_check_available">Доступно обновление. Нажми ещё раз.</string>
+    <string name="update_stop_tracking">Останови трекинг перед установкой обновления.</string>
 </resources>

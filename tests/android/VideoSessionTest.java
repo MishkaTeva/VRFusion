@@ -405,6 +405,14 @@ public final class VideoSessionTest {
     }
 
     private static void polling() {
+        // A zero/spurious wake at t+1 is not an idle timeout; only the full
+        // monotonic deadline closes the peer. Any fresh bytes reset the budget.
+        check(VideoSession.readIdleRemaining(1000L,1000L)==10000L
+                && VideoSession.readIdleRemaining(1001L,1000L)==9999L
+                && VideoSession.readIdleRemaining(10999L,1000L)==1L
+                && VideoSession.readIdleRemaining(11000L,1000L)==0L
+                && VideoSession.readIdleRemaining(11001L,1000L)==0L
+                && VideoSession.readIdleRemaining(11001L,11000L)==9999L, "monotonic idle budget");
         check(VideoSession.outputPollMillis(120f) == 2, "120 Hz poll budget");
         check(VideoSession.outputPollMillis(60f) == 4, "60 Hz poll budget");
         check(VideoSession.outputPollMillis(90f) == 2, "90 Hz poll budget");
@@ -439,11 +447,28 @@ public final class VideoSessionTest {
         writer.join();
         check(held.dovi == dovi && !held.hdr10Plus, "old peer unchanged");
         VideoSession.PeerOutput output = new VideoSession.PeerOutput(1);
+        check(output.current(1) && !output.current(0) && !output.current(2)
+                && !new VideoSession.PeerOutput(0).current(0), "output ownership independent of submission");
         check(!output.recent(1,100), "no submission");
         output.submitted(100);
         check(output.recent(1,1599) && !output.recent(1,1600) && !output.recent(2,101) && !output.recent(0,101), "peer-bound freshness");
         VideoSession.PeerOutput next = new VideoSession.PeerOutput(2);
-        check(!next.recent(2,101), "new peer cannot reuse prior frames");
+        check(!next.recent(2,101) && next.current(2) && !next.current(1),
+                "new peer cannot reuse prior frames or callbacks");
+    }
+
+    private static void recenterRequests() throws Exception {
+        VideoSession.RecenterRequest flag = new VideoSession.RecenterRequest();
+        check(flag.consume() && !flag.consume(), "initial calibration consumed once");
+        flag.request();
+        check(flag.consume(), "sensor takes request before calibrating");
+        // Request on a different worker while the first calibration is in progress.
+        Thread request = new Thread(flag::request);
+        request.start(); request.join();
+        check(flag.consume() && !flag.consume(), "concurrent request survives calibration");
+        check(VideoSession.RecenterRequest.firstKeyPress(0)
+                && !VideoSession.RecenterRequest.firstKeyPress(1)
+                && !VideoSession.RecenterRequest.firstKeyPress(100), "held volume key does not keep recentering");
     }
 
     private static void requests() {
@@ -538,6 +563,7 @@ public final class VideoSessionTest {
                 polling();
                 requests();
                 preferenceAndOutput();
+                recenterRequests();
                 brightness();
                 playback();
                 doubleBuffer(false);

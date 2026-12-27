@@ -36,6 +36,7 @@ mod process;
 mod phone_target;
 mod xinput;
 mod config;
+mod update_check;
 use config::{ConfigKind, ConfigWriter, SaveRetry, resolve_start, ui_json, stream_json, load_ui_cfg, load_stream_cfg,
     json_num, json_bool, valid_profile_bitrate, valid_fps_cap, parse_fps_cap_input,
     apply_saved_driver_cfg, apply_saved_overlay_cfg, apply_saved_phone_cfg};
@@ -376,7 +377,7 @@ impl Default for AppState {
 }
 
 fn ui_build_version(build_id: Option<&str>) -> String {
-    let release = format!("v{}", env!("CARGO_PKG_VERSION"));
+    let release = format!("v{}", update_check::APP_VERSION);
     if let Some(id) = build_id.filter(|s| !s.is_empty() && s.len() <= 16 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')) {
         format!("{release} · {id}")
     } else { release }
@@ -630,6 +631,7 @@ struct VRFusionApp {
     vrchat_probe: Option<vrchat::Probe>,
     phone_hdr_probe: phone_hdr::Probe,
     dovi_helper_probe: phone_hdr::DoviHelperProbe,
+    update_probe: update_check::UpdateProbe,
     fbt_draft: Option<[u8; 8]>,
     desktop_freeze_confirm: bool,
     fbt_last_profile: Option<[u8; 8]>,
@@ -655,6 +657,29 @@ struct VRFusionApp {
     tilt_hold_until: Option<Instant>,
     vrchat_retry_at: Option<Instant>,
     was_focused: bool,
+}
+
+// egui's normal hover API deliberately hides tooltips on disabled widgets.
+// Update controls are disabled precisely when the user needs the reason.
+fn update_tooltip(response: egui::Response, tip: impl Into<egui::WidgetText>) -> egui::Response {
+    if response.enabled() { response.on_hover_text(tip) }
+    else { response.on_disabled_hover_text(tip) }
+}
+
+// During download the user can still Stop an externally started session even
+// without fresh telemetry. Only the confirmed installer handoff suppresses an
+// idle Stop; a real or possibly pending session remains stoppable.
+fn stop_stream_enabled(preview: bool, stopping: bool, retry_stop: bool,
+                       update_handoff: bool, session_active: bool) -> bool {
+    !preview && !stopping && !retry_stop && (!update_handoff || session_active)
+}
+
+fn update_check_tip(checking: bool, failed: bool, available: bool, checked: bool) -> Text {
+    if checking { Text::UpdateChecking }
+    else if failed { Text::UpdateCheckFailed }
+    else if available { Text::UpdateAvailableShort }
+    else if checked { Text::UpdateCurrent }
+    else { Text::UpdateCheck }
 }
 
 impl VRFusionApp {
@@ -746,6 +771,7 @@ impl VRFusionApp {
             vrchat_probe: None,
             phone_hdr_probe: phone_hdr::Probe::default(),
             dovi_helper_probe: phone_hdr::DoviHelperProbe::default(),
+            update_probe: if preview { update_check::UpdateProbe::disabled() } else { update_check::UpdateProbe::start() },
             fbt_draft: None,
             desktop_freeze_confirm: false,
             fbt_last_profile: None,
@@ -2058,6 +2084,16 @@ impl VRFusionApp {
         let audio_effective = self.audio_preferences.draft.effective(&self.audio_endpoints, audio_helper_present,
             audio_support, self.audio_preferences.mic_authorized(phone_key.as_ref(), self.mic_runtime_key.as_ref()));
         let en = st.lang_en;
+        let update_launched=self.update_probe.poll_install_launched();
+        let update_busy=self.update_probe.installing()||update_launched;
+        if update_launched {ctx.send_viewport_cmd(egui::ViewportCommand::Close);}
+        else if update_busy && ctx.input(|i|i.viewport().close_requested()) {
+            // Finish or fail the bounded download before exit so its private
+            // staging directory can be cleaned. No session can start meanwhile.
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        }
+        let update_session_active=target_locked||st.driver_ok||st.overlay_ok;
+        let release=self.update_probe.available().cloned();
 
         egui::TopBottomPanel::top("top_bar")
             .frame(egui::Frame::none().fill(egui::Color32::from_rgb(15, 19, 28)).inner_margin(egui::Margin::symmetric(18.0, 12.0)))
@@ -2086,6 +2122,40 @@ impl VRFusionApp {
                                 send_phone_cmd(&st.phone_ip, if new_en { "LANG EN" } else { "LANG RU" });
                             }
                         }
+                        if self.update_probe.failed {
+                            self.update_probe.failed=false;
+                            lock_unpoisoned(&self.state).last_log=Some(Notice::Message(Text::UpdateFailed));
+                        }
+                        if let Some(release)=release.as_ref() {
+                            let portable=self.preview||self.update_probe.portable_hint(Path::new(&self.root_dir),now);
+                            let auto=portable&&release.pc_asset.is_some();
+                            let text=if update_busy {Text::UpdateDownloading.get(en).to_owned()}
+                                else {format!("{} {}",if auto{Text::UpdateAvailableShort}else{Text::UpdateReleaseShort}.get(en),release.tag)};
+                            let tip=if update_busy {Text::UpdateDownloading.get(en).to_owned()}
+                                else if auto&&update_session_active {Text::UpdateStopVr.get(en).to_owned()}
+                                else if !auto {Text::UpdateReleaseTooltip.get(en).to_owned()}
+                                else {format!("{}\n{}: v{}\n{}",Text::UpdateAvailableTooltip.get(en),
+                                    Text::UpdateCurrentPrefix.get(en),update_check::APP_VERSION,release.url)};
+                            let btn=egui::Button::new(egui::RichText::new(text).strong().color(egui::Color32::from_rgb(10,30,30)))
+                                .fill(Self::ACCENT).rounding(6.0);
+                            if update_tooltip(ui.add_enabled(!self.preview&&!update_busy&&(!auto||!update_session_active),btn),tip).clicked(){
+                                if auto {
+                                    if let Some(asset)=release.pc_asset.clone(){
+                                        if !self.update_probe.start_install(asset,PathBuf::from(&self.root_dir),update_session_active){
+                                            lock_unpoisoned(&self.state).last_log=Some(Notice::Message(Text::UpdateFailed));
+                                        }
+                                    }
+                                }else if !update_check::open_release_url(&release.url){
+                                    lock_unpoisoned(&self.state).last_log=Some(Notice::Message(Text::UpdateOpenFailed));
+                                }
+                            }
+                        }
+                        let check_tip=if update_busy||self.update_probe.installing(){Text::UpdateDownloading}
+                            else{update_check_tip(self.update_probe.checking(), self.update_probe.check_failed,
+                                release.is_some(), self.update_probe.checked)};
+                        let check_label=if self.update_probe.checking(){Text::UpdateChecking}else{Text::UpdateCheck};
+                        if update_tooltip(ui.add_enabled(!self.preview&&self.update_probe.can_check(now),egui::Button::new(check_label.get(en))),
+                            check_tip.get(en)).clicked(){self.update_probe.check_again(now);}
                     });
                 });
             });
@@ -2102,13 +2172,16 @@ impl VRFusionApp {
                 ui.add_space(5.0);
                 let any_pending = self.pending_start_save.is_some() || self.starting.is_some() || self.stopping.is_some() || self.retry_stop_after_start;
                 let destination = start_destination(&st);
-                let can_start = !self.preview && !any_pending && !target_locked && destination.is_some() && selected_mode_available && selected_bitrate_valid;
+                // The top-bar click can start an update earlier in this same frame.
+                let update_in_progress=update_busy||self.update_probe.installing();
+                let can_start = !self.preview && !update_in_progress && !any_pending && !target_locked && destination.is_some() && selected_mode_available && selected_bitrate_valid;
                 let start_btn = egui::Button::new(egui::RichText::new(Text::StartVR.get(en)).strong().color(egui::Color32::from_rgb(10, 30, 30)))
                     .fill(Self::ACCENT)
                     .rounding(8.0)
                     .min_size(egui::vec2(ui.available_width().min(170.0), 40.0));
                 if ui.add_enabled(can_start, start_btn)
-                    .on_disabled_hover_text(if !selected_mode_available {
+                    .on_disabled_hover_text(if update_in_progress { Text::UpdateDownloading.get(en) }
+                    else if !selected_mode_available {
                         Text::HdrSavedModeUnavailable.get(en)
                     } else if !selected_bitrate_valid { Text::DolbyP81CbrOnly.get(en) }
                     else { Text::SpecifyAWiFiIPOrVerify.get(en) })
@@ -2136,7 +2209,10 @@ impl VRFusionApp {
                     .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(104, 49, 56)))
                     .rounding(8.0)
                     .min_size(egui::vec2(ui.available_width().min(170.0), 36.0));
-                if ui.add_enabled(!self.preview && self.stopping.is_none() && !self.retry_stop_after_start, stop_btn).on_hover_text(Text::SteamVRStaysOpen.get(en)).clicked() {
+                let can_stop=stop_stream_enabled(self.preview,self.stopping.is_some(),self.retry_stop_after_start,
+                    update_launched,update_session_active);
+                let stop_tip=if update_launched&&!update_session_active {Text::UpdateDownloading} else {Text::SteamVRStaysOpen};
+                if update_tooltip(ui.add_enabled(can_stop,stop_btn),stop_tip.get(en)).clicked() {
                     self.clear_start_save(); // explicit Stop cancels unsent Start and its old result
                     self.session_outcome = None;
                     self.stopping = Some(session_control::run(PathBuf::from(&self.root_dir), Operation::Stop, None, None));
@@ -3567,7 +3643,7 @@ mod tests {
 
     #[test]
     fn version_label_accepts_only_short_safe_optional_release_id() {
-        let base = format!("v{}", env!("CARGO_PKG_VERSION"));
+        let base = format!("v{}", update_check::APP_VERSION);
         assert_eq!(ui_build_version(None), base);
         assert_eq!(ui_build_version(Some("test-abc123")), format!("{base} · test-abc123"));
         for invalid in ["", "too-long-build-identifier", "bad path", "a/b", "1\n2", "тест"] {
@@ -4258,6 +4334,7 @@ mod tests {
             vrchat_probe: None,
             phone_hdr_probe: phone_hdr::Probe::default(),
             dovi_helper_probe: phone_hdr::DoviHelperProbe::default(),
+            update_probe: update_check::UpdateProbe::disabled(),
             fbt_draft: None,
             desktop_freeze_confirm: false,
             fbt_last_profile: None,
@@ -4341,11 +4418,135 @@ mod tests {
     }
 
     #[test]
+    fn update_handoff_blocks_only_idle_stop_and_preserves_emergency_stop() {
+        // Idle and downloading intentionally share handoff=false: even with
+        // unknown/stale telemetry a new external session must be stoppable.
+        for active in [false,true] {
+            for (downloading,handoff) in [(false,false),(true,false),(true,true)] {
+                let expected=!handoff||active;
+                assert_eq!(stop_stream_enabled(false,false,false,handoff,active),expected,
+                    "downloading={downloading}, handoff={handoff}, active={active}");
+                assert!(!stop_stream_enabled(true,false,false,handoff,active));
+                assert!(!stop_stream_enabled(false,true,false,handoff,active));
+                assert!(!stop_stream_enabled(false,false,true,handoff,active));
+            }
+        }
+    }
+
+    #[test]
+    fn update_tooltips_draw_when_disabled_without_clicks_in_both_languages() {
+        fn contains_text(shape: &egui::Shape, text: &str) -> bool {
+            match shape {
+                egui::Shape::Text(t) => t.galley.text() == text,
+                egui::Shape::Vec(shapes) => shapes.iter().any(|s| contains_text(s,text)),
+                _ => false,
+            }
+        }
+        fn tool_tip_frame(output: &egui::FullOutput, text: &str) -> bool {
+            output.shapes.iter().any(|entry| contains_text(&entry.shape,text))
+        }
+        // Real egui painter/input path, no OS window or background update probe.
+        for en in [false,true] {
+            let cases=[
+                Text::UpdateStopVr,
+                update_check_tip(true,true,true,true),
+                update_check_tip(false,true,true,true),
+                update_check_tip(false,false,false,true),
+                Text::UpdateDownloading,
+                Text::SteamVRStaysOpen,
+            ];
+            let expected=[Text::UpdateStopVr,Text::UpdateChecking,Text::UpdateCheckFailed,Text::UpdateCurrent,Text::UpdateDownloading,Text::SteamVRStaysOpen];
+            for (actual,expected) in cases.into_iter().zip(expected) {
+                let tip=actual.get(en);
+                assert_eq!(tip,expected.get(en));
+                for enabled in [false,true] {
+                    let ctx=egui::Context::default();
+                    ctx.style_mut(|style| {
+                        style.interaction.tooltip_delay=0.0;
+                        style.interaction.show_tooltips_only_when_still=false;
+                    });
+                    let rect=std::cell::Cell::new(egui::Rect::NOTHING);
+                    let clicked=std::cell::Cell::new(false);
+                    let render=|time: f64, events: Vec<egui::Event>| ctx.run(egui::RawInput {
+                        screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(860.0,580.0))),
+                        time:Some(time),events,..Default::default()
+                    },|ctx| {
+                        egui::CentralPanel::default().show(ctx,|ui| {
+                            let response=ui.add_enabled(enabled,egui::Button::new("VRFusion fixture"));
+                            rect.set(response.rect);
+                            clicked.set(clicked.get() || update_tooltip(response,tip).clicked());
+                        });
+                    });
+                    let initial=render(1.0,vec![egui::Event::PointerMoved(egui::pos2(800.0,500.0))]);
+                    assert!(!tool_tip_frame(&initial,tip));
+                    // Read the button's actual layout rectangle before moving the pointer.
+                    let center=rect.get().center();
+                    let _=render(2.0,vec![egui::Event::PointerMoved(center)]);
+                    let hover=render(3.0,vec![]);
+                    assert!(tool_tip_frame(&hover,tip),"tooltip missing: {tip}, enabled={enabled}");
+                    let button_event=|pressed|egui::Event::PointerButton{pos:center,button:egui::PointerButton::Primary,pressed,modifiers:egui::Modifiers::NONE};
+                    let _=render(4.0,vec![button_event(true)]);
+                    let _=render(4.05,vec![button_event(false)]);
+                    assert_eq!(clicked.get(),enabled,"disabled update button must never activate");
+                }
+            }
+            assert_eq!(update_check_tip(false,false,true,true).get(en),Text::UpdateAvailableShort.get(en));
+            assert_eq!(update_check_tip(false,false,false,false).get(en),Text::UpdateCheck.get(en));
+
+            // Exercise the actual top-bar callsites as well, using the existing
+            // side-effect-free app preview with synthetic active VR/failed check.
+            for active in [false,true] {
+                let root=std::env::temp_dir().join(format!("vrfusion-update-tip-{}-{}-{}",std::process::id(),en,active));
+                assert!(!root.exists());
+                let mut app=offline_test_app(&root);
+                {
+                    let mut state=lock_unpoisoned(&app.state);
+                    state.lang_en=en;
+                    state.overlay_ok=active;
+                }
+                let (label,tip)=if active {
+                    app.update_probe=update_check::UpdateProbe::fixture_available(update_check::ReleaseInfo{
+                        tag:"v2.2.1".into(),version:(2,2,1),url:"https://github.com/MishkaTeva/VRFusion/releases/tag/v2.2.1".into(),
+                        pc_asset:Some(update_check::AssetInfo{name:"VRFusion_PC_Binaries_v2.2.1.zip".into(),
+                            url:"https://github.com/MishkaTeva/VRFusion/releases/download/v2.2.1/VRFusion_PC_Binaries_v2.2.1.zip".into(),
+                            sha256:"a".repeat(64),size:1234}),
+                    });
+                    (format!("{} v2.2.1",Text::UpdateAvailableShort.get(en)),Text::UpdateStopVr.get(en))
+                } else {
+                    app.update_probe.checked=true;
+                    app.update_probe.check_failed=true;
+                    (Text::UpdateCheck.get(en).to_owned(),Text::UpdateCheckFailed.get(en))
+                };
+                let ctx=egui::Context::default(); ctx.set_style(VRFusionApp::control_style());
+                ctx.style_mut(|style| {style.interaction.tooltip_delay=0.0;style.interaction.show_tooltips_only_when_still=false;});
+                let mut render=|time: f64,events: Vec<egui::Event>| ctx.run(egui::RawInput {
+                    screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(860.0,580.0))),
+                    time:Some(time),events,..Default::default()
+                },|ctx| app.paint(ctx));
+                let initial=render(1.0,vec![]);
+                let center=initial.shapes.iter().find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text()==label => Some(t.visual_bounding_rect().center()), _=>None,
+                }).expect("actual update button visible at minimum window size");
+                let _=render(2.0,vec![egui::Event::PointerMoved(center)]);
+                let hover=render(3.0,vec![]);
+                assert!(tool_tip_frame(&hover,tip),"actual top bar tooltip missing: {tip}");
+                assert!(!root.exists());
+            }
+        }
+    }
+
+    #[test]
     fn preview_renders_all_tabs_in_both_languages_without_writing_config() {
         let ctx=egui::Context::default(); ctx.set_style(VRFusionApp::control_style());
         let dummy_root=std::env::temp_dir().join(format!("vrfusion-preview-test-{}",std::process::id()));
         assert!(!dummy_root.exists());
         let mut app=offline_test_app(&dummy_root);
+        app.update_probe=update_check::UpdateProbe::fixture_available(update_check::ReleaseInfo{
+            tag:"v2.2.1".into(),version:(2,2,1),url:"https://github.com/MishkaTeva/VRFusion/releases/tag/v2.2.1".into(),
+            pc_asset:Some(update_check::AssetInfo{name:"VRFusion_PC_Binaries_v2.2.1.zip".into(),
+                url:"https://github.com/MishkaTeva/VRFusion/releases/download/v2.2.1/VRFusion_PC_Binaries_v2.2.1.zip".into(),
+                sha256:"a".repeat(64),size:1234}),
+        });
         for en in [false, true] {
             lock_unpoisoned(&app.state).lang_en = en;
             let labels = [
@@ -4403,6 +4604,13 @@ mod tests {
                             } else {
                                 assert!(shown(Text::HardwareDecoderDiagnostics.get(en)), "expanded decoder details missing");
                             }
+                        }
+                        if size==[860.0,580.0] {
+                            let update_label=format!("{} v2.2.1",Text::UpdateAvailableShort.get(en));
+                            let update=output.shapes.iter().find_map(|clipped|match &clipped.shape{
+                                egui::Shape::Text(t) if t.galley.text()==update_label=>Some((t.visual_bounding_rect(),clipped.clip_rect)),_=>None,
+                            }).expect("visible update button at minimum layout");
+                            assert!(update.0.right()<=860.0&&update.0.left()>=0.0&&update.1.contains_rect(update.0),"update label clipped");
                         }
                         let row = labels.map(|label| {
                             output.shapes.iter().find_map(|clipped| match &clipped.shape {

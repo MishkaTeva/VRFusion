@@ -920,6 +920,11 @@ public class MockNative {
             Console.WriteLine(fps>85 ? "GPU_NATIVE_DOVI_CONFIG:010010451000000000000000000000000000000000000000" : "GPU_NATIVE_DOVI_CONFIG:010010351000000000000000000000000000000000000000"); return 0;
         }
         File.AppendAllText(Path.Combine(root, "native.history"), pid + "\t" + String.Join("\t", args) + "\n");
+        if (File.ReadAllText(Path.Combine(root,"native-mode")) == "networkfail") {
+            File.WriteAllText(Path.Combine(root,"native-mode"),"ok");
+            Console.Error.WriteLine("GPU_NATIVE_FAILED: connect SO_ERROR");
+            Console.Error.WriteLine("fixture trailing cleanup diagnostic"); return 1;
+        }
         if (File.ReadAllText(Path.Combine(root,"native-mode")) == "fail") {
             Console.Error.WriteLine("GPU_NATIVE_FAILED: fixture unsupported source"); return 1;
         }
@@ -1317,10 +1322,10 @@ function Stop-VrfusionRenderCapLease($Lease) {
         shutil.copy2(self._mock_native_exe, helper)
         (self.root / "vrfusion_stream_cfg.json").write_text('{"codec":"hevc","fps":120,"bitrate_mbps":50}', encoding="ascii")
 
-    def wait_native_history(self, launcher, count):
+    def wait_native_history(self, launcher, count, timeout=None):
         path = self.root / "native.history"
         initial=count==1 and not path.exists() and not (self.root/"encoder.history").exists()
-        until=time.monotonic()+(30 if initial else 12)
+        until=time.monotonic()+(timeout if timeout is not None else (30 if initial else 12))
         while time.monotonic() < until:
             if launcher.poll() is not None:
                 self.fail(self._launcher_failure_output(launcher))
@@ -1668,6 +1673,27 @@ function Stop-VrfusionRenderCapLease($Lease) {
         self.assertEqual(stopped.returncode,0,(stopped.stdout,stopped.stderr))
         self.assertEqual(launcher.wait(timeout=5),0)
         self.assertTrue(wait(1000))
+
+    def test_native_transient_old_error_recovers_after_real_backoff(self):
+        self.install_adb_fixture("usb")
+        self.install_native_fixture("networkfail")
+        self.display.set_rate("120")
+        launcher=self.start()
+        first=self.wait_native_history(launcher,1)[0]
+        observed=time.monotonic()
+        raw=self.wait_encoder_history(launcher,1)[0]
+        raw_exit=self.encoder_handle(int(raw[0]))
+        recovered=self.wait_native_history(launcher,2,timeout=27)[-1]
+        self.assertGreaterEqual(time.monotonic()-observed,14)
+        self.assertNotEqual(first[0],recovered[0])
+        self.assertTrue(raw_exit(1000))
+        native_exit=self.encoder_handle(int(recovered[0]))
+        self.assertEqual(self.stop().returncode,0)
+        self.assertTrue(native_exit(1000))
+        self.assertEqual(launcher.wait(timeout=10),0)
+        warning="".join(launcher.stdout.read().split())
+        self.assertIn("".join("transient network error (GPU_NATIVE_FAILED: connect SO_ERROR)".split()),warning)
+        self.assertNotIn("fixturetrailingcleanupdiagnostic",warning)
 
     def test_native_unsupported_falls_back_once_and_stays_raw(self):
         self.install_adb_fixture("usb")
@@ -2511,18 +2537,28 @@ class WifiRecoveryHelpers(unittest.TestCase):
 $errors=$null
 $ast=[System.Management.Automation.Language.Parser]::ParseFile($env:VRF_LAUNCHER,[ref]$null,[ref]$errors)
 if($errors.Count){throw ($errors -join "`n")}
-foreach($n in $ast.FindAll({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in @('Test-TransientNativeNetworkError','Get-StreamRetryDelayMs','Get-NativeRetryDelayMs')},$true)) {
+foreach($n in $ast.FindAll({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in @('Test-TransientNativeNetworkError','Get-StreamRetryDelayMs','Get-NativeRetryDelayMs','Test-StableNativeInterval','Get-NextStreamFailureStreak','Initialize-RefreshProbeObserver','Observe-AbandonedTask','Close-StreamReaders')},$true)) {
     Invoke-Expression $n.Extent.Text
 }
-foreach($msg in @('GPU_NATIVE_FAILED: TCP send failed/timeout','TCP send failed/timeout','GPU_NATIVE_FAILED: connect timed out/failed','GPU_QA_FAILED: TCP send failed/timeout')) {
+foreach($msg in @('GPU_NATIVE_FAILED: TCP send failed/timeout','TCP send failed/timeout','GPU_NATIVE_FAILED: connect timed out/failed','GPU_QA_FAILED: TCP send failed/timeout','GPU_NATIVE_FAILED: connect failed','GPU_NATIVE_FAILED: connect SO_ERROR','GPU_NATIVE_FAILED: connect timed out/failed stage=SO_ERROR WSA=10061','GPU_NATIVE_FAILED: TCP send failed/timeout stage=closed WSA=0')) {
     if(!(Test-TransientNativeNetworkError $msg)){throw "Expected transient match: $msg"}
 }
-foreach($msg in @('GPU_NATIVE_FAILED: NVENC=1 bad state','GPU_NATIVE_FAILED: invalid codec AU','','producer generation/epoch/status/heartbeat changed')) {
+foreach($msg in @('GPU_NATIVE_FAILED: NVENC=1 bad state','GPU_NATIVE_FAILED: invalid codec AU','','producer generation/epoch/status/heartbeat changed','GPU_NATIVE_FAILED: connect failed unexpected','GPU_NATIVE_FAILED: TCP send failed/timeout stage=bogus WSA=1','GPU_NATIVE_FAILED: connect timed out/failed stage=send WSA=1')) {
     if(Test-TransientNativeNetworkError $msg){throw "Unexpected transient match: $msg"}
 }
 if(Test-TransientNativeNetworkError $null){throw 'Null matched transient'}
 if((Get-StreamRetryDelayMs 1) -ne 1000 -or (Get-StreamRetryDelayMs 2) -ne 2000 -or (Get-StreamRetryDelayMs 3) -ne 4000 -or (Get-StreamRetryDelayMs 4) -ne 8000 -or (Get-StreamRetryDelayMs 10) -ne 8000){throw 'Bad stream backoff'}
 if((Get-NativeRetryDelayMs 0) -ne 15000 -or (Get-NativeRetryDelayMs 1) -ne 30000 -or (Get-NativeRetryDelayMs 2) -ne 60000 -or (Get-NativeRetryDelayMs 5) -ne 60000){throw 'Bad native backoff'}
+if((Test-StableNativeInterval $null 40000) -or (Test-StableNativeInterval 11000 20000) -or (Test-StableNativeInterval 11000 30999) -or !(Test-StableNativeInterval 11000 31000) -or !(Test-StableNativeInterval 0 20000)){throw 'Native retry reset before actual stable ACTIVE interval'}
+if((Get-NextStreamFailureStreak 0 0) -ne 1 -or (Get-NextStreamFailureStreak 1 9000) -ne 2 -or (Get-NextStreamFailureStreak 3 9999) -ne 4 -or (Get-NextStreamFailureStreak 4 2000) -ne 4 -or (Get-NextStreamFailureStreak 4 10000) -ne 1){throw 'Raw retry reset or saturation incorrect'}
+Initialize-RefreshProbeObserver
+$script:closedReaders=0
+$bad=New-Object PSObject;$bad|Add-Member -MemberType ScriptMethod -Name Dispose -Value {$script:closedReaders++;throw 'synthetic reader close failure'}
+$good=New-Object PSObject;$good|Add-Member -MemberType ScriptMethod -Name Dispose -Value {$script:closedReaders++}
+$pending=[Threading.Tasks.TaskCompletionSource[int]]::new();$fault=[Threading.Tasks.TaskCompletionSource[int]]::new();$fault.SetException([InvalidOperationException]::new('already faulted'))
+$failed=$false;try {Close-StreamReaders $bad $good $pending.Task $fault.Task}catch{$failed=$true}
+$pending.SetException([InvalidOperationException]::new('late encoder reader fault'))
+if(!$failed -or $script:closedReaders -ne 2 -or !$pending.Task.IsFaulted){throw 'Independent reader cleanup did not run'}
 """
         env = {**os.environ, "VRF_LAUNCHER": str(LAUNCHER)}
         res = subprocess.run([shell, "-NoProfile", "-Command", script], env=env, capture_output=True, text=True, timeout=15)

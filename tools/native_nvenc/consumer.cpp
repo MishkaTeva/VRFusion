@@ -57,9 +57,21 @@ struct Args{std::wstring host,stopFile,codec=L"hevc",hdr=L"off";int port=6004,bi
 static Args parse(int argc,wchar_t**argv){Args a;for(int i=1;i<argc;i+=2){if(i+1==argc)throw std::invalid_argument("missing value");std::wstring k=argv[i],v=argv[i+1];size_t pos=0;
     if(k==L"--host")a.host=v;else if(k==L"--codec")a.codec=v;else if(k==L"--hdr")a.hdr=v;else if(k==L"--stop-file")a.stopFile=v;else if(k==L"--port"){a.port=std::stoi(v,&pos);if(pos!=v.size())throw std::invalid_argument("port");}else if(k==L"--bitrate"){a.bitrate=std::stoi(v,&pos);if(pos!=v.size())throw std::invalid_argument("bitrate");}else if(k==L"--seconds"){a.seconds=std::stoi(v,&pos);if(pos!=v.size())throw std::invalid_argument("seconds");}else if(k==L"--fps"){a.fps=std::stod(v,&pos);if(pos!=v.size())throw std::invalid_argument("fps");}else throw std::invalid_argument("unknown argument");}
     if((a.codec!=L"hevc"&&a.codec!=L"h264")||(a.hdr!=L"off"&&a.hdr!=L"sdr10"&&a.hdr!=L"hdr10"&&a.hdr!=L"hlg"&&a.hdr!=L"hdr10plus"&&a.hdr!=L"dovi_p81")||(a.hdr!=L"off"&&a.codec!=L"hevc")||a.host.empty()||a.stopFile.empty()||a.port!=6004||a.seconds<0||a.seconds>120||(a.seconds>0&&a.seconds<5)||!std::isfinite(a.fps)||a.fps<1||a.fps>120||(a.bitrate!=0&&(a.bitrate<5||a.bitrate>150)))throw std::invalid_argument("invalid codec/host/stop-file/port/rate/duration");if(a.hdr==L"dovi_p81")vrfusion_native::DoviP81Config(a.fps,a.bitrate);return a;}
+// Keep the launcher recovery category stable while reporting the actual Winsock
+// stage and error. Configuration and socket setup errors remain hard failures.
+static std::runtime_error TransportFailure(const char* category,const char* stage,int error){
+ return std::runtime_error(std::string(category)+" stage="+stage+" WSA="+std::to_string(error));
+}
 struct Sock {SOCKET s=INVALID_SOCKET;bool started=false;~Sock(){if(s!=INVALID_SOCKET){shutdown(s,SD_BOTH);closesocket(s);}if(started)WSACleanup();}
  void connectTo(const Args& a){WSADATA w{};req(WSAStartup(MAKEWORD(2,2),&w)==0,"Winsock startup");started=true;SOCKADDR_IN addr{};addr.sin_family=AF_INET;addr.sin_port=htons(static_cast<u_short>(a.port));req(InetPtonW(AF_INET,a.host.c_str(),&addr.sin_addr)==1,"host must be numeric IPv4");
-  s=socket(AF_INET,SOCK_STREAM,IPPROTO_TCP);req(s!=INVALID_SOCKET,"create socket");u_long nonblock=1;req(ioctlsocket(s,FIONBIO,&nonblock)==0,"nonblocking socket");if(connect(s,reinterpret_cast<SOCKADDR*>(&addr),sizeof(addr))!=0){req(WSAGetLastError()==WSAEWOULDBLOCK,"connect failed");fd_set wr{},er{};FD_SET(s,&wr);FD_SET(s,&er);timeval tv{2,0};req(select(0,nullptr,&wr,&er,&tv)>0&&FD_ISSET(s,&wr)&&!FD_ISSET(s,&er),"connect timed out/failed");int err=0,len=sizeof(err);req(getsockopt(s,SOL_SOCKET,SO_ERROR,reinterpret_cast<char*>(&err),&len)==0&&err==0,"connect SO_ERROR");}
+  s=socket(AF_INET,SOCK_STREAM,IPPROTO_TCP);req(s!=INVALID_SOCKET,"create socket");u_long nonblock=1;req(ioctlsocket(s,FIONBIO,&nonblock)==0,"nonblocking socket");if(connect(s,reinterpret_cast<SOCKADDR*>(&addr),sizeof(addr))!=0){
+   const int initial=WSAGetLastError();if(initial!=WSAEWOULDBLOCK)throw TransportFailure("connect timed out/failed","connect",initial);
+   fd_set wr{},er{};FD_SET(s,&wr);FD_SET(s,&er);timeval tv{2,0};const int selected=select(0,nullptr,&wr,&er,&tv);
+   if(selected==SOCKET_ERROR)throw TransportFailure("connect timed out/failed","select",WSAGetLastError());
+   if(selected==0)throw TransportFailure("connect timed out/failed","deadline",WSAETIMEDOUT);
+   int err=0,len=sizeof(err);if(getsockopt(s,SOL_SOCKET,SO_ERROR,reinterpret_cast<char*>(&err),&len)!=0)throw TransportFailure("connect timed out/failed","getsockopt",WSAGetLastError());
+   if(err||!FD_ISSET(s,&wr)||FD_ISSET(s,&er))throw TransportFailure("connect timed out/failed","SO_ERROR",err);
+  }
   nonblock=0;req(ioctlsocket(s,FIONBIO,&nonblock)==0,"blocking socket");DWORD timeout=500;BOOL noDelay=TRUE;req(setsockopt(s,SOL_SOCKET,SO_SNDTIMEO,reinterpret_cast<const char*>(&timeout),sizeof(timeout))==0,"TCP send timeout");req(setsockopt(s,IPPROTO_TCP,TCP_NODELAY,reinterpret_cast<const char*>(&noDelay),sizeof(noDelay))==0,"TCP_NODELAY"); }
 };
 struct SlotIn{ComPtr<ID3D11Texture2D> texture;ComPtr<IDXGIKeyedMutex> key;ComPtr<ID3D11ShaderResourceView> sourceView;vrfusion_native::GpuHdrP010::Surface converted;NV_ENC_REGISTERED_PTR reg=nullptr;NV_ENC_INPUT_PTR mapped=nullptr;bool held=false,inFlight=false;LONG64 seq=0,epoch=0,qpc=0;};
@@ -121,7 +133,7 @@ struct Consumer{
   return best;}
  bool send(const char* p,size_t n,LONG64 auEpoch){
   bool began=false;while(n){guard(true);if(Load64(&st->epoch)!=auEpoch){if(began)throw std::runtime_error("epoch changed mid-TCP access unit; restart transport");return false;}
-   int got=::send(tcp.s,p,static_cast<int>(std::min(n,size_t(65536))),0);req(got>0,"TCP send failed/timeout");began=true;p+=got;n-=static_cast<size_t>(got);}
+   int got=::send(tcp.s,p,static_cast<int>(std::min(n,size_t(65536))),0);if(got<=0)throw TransportFailure("TCP send failed/timeout",got==0?"closed":"send",got==0?0:WSAGetLastError());began=true;p+=got;n-=static_cast<size_t>(got);}
   // Already handed to TCP before this check; cannot retract in-flight bytes.
   return true;
  }

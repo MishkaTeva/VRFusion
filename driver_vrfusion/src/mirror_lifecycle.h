@@ -6,6 +6,19 @@
 #include <cstdint>
 #include <mutex>
 
+// A counter change while native output is active isn't a raw mirror frame.
+// Predicate stays false until CPU output is eligible or the worker stops.
+inline bool MirrorFrameReady(bool nativeActive,uint64_t current,uint64_t consumed) {
+    return !nativeActive && current!=consumed;
+}
+
+// A timed-wait failure may itself consume the entire requested wait. Never
+// reuse the original duration when choosing a fallback sleep.
+inline int64_t RemainingVsyncUs(std::chrono::steady_clock::time_point target,
+                                std::chrono::steady_clock::time_point now) {
+    return target>now ? std::chrono::duration_cast<std::chrono::microseconds>(target-now).count() : 0;
+}
+
 class PhoneFrameGate {
 public:
     enum class Reason : unsigned { Device = 1, Runtime = 2, Presence = 4 };

@@ -1,0 +1,315 @@
+package com.vrfusion.tracker;
+
+import java.io.ByteArrayInputStream;
+import java.io.File;
+import java.io.IOException;
+import java.io.InputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.security.MessageDigest;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+
+public class UpdateCheckerTest {
+    private static void require(boolean cond, String message) {
+        if (!cond) throw new AssertionError(message);
+    }
+
+    public static void main(String[] args) throws Exception {
+        String validJson = "{\n"
+                + "  \"draft\": false,\n"
+                + "  \"prerelease\": false,\n"
+                + "  \"body\": \"fake \\\"tag_name\\\": \\\"v99.0.0\\\" and \\\"html_url\\\": \\\"https://evil.example/\\\"\",\n"
+                + "  \"author\": {\"tag_name\": \"v88.0.0\", \"html_url\": \"https://evil.example/a\"},\n"
+                + "  \"assets\": [{\"name\": \"VRFusion.apk\", \"size\": 423131, \"digest\": \"sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\", \"browser_download_url\": \"https://github.com/MishkaTeva/VRFusion/releases/download/v2.2.1/VRFusion.apk\"}],\n"
+                + "  \"tag_name\": \"v2.2.1\",\n"
+                + "  \"html_url\": \"https:\\/\\/github.com\\/MishkaTeva\\/VRFusion\\/releases\\/tag\\/v2.2.1\"\n"
+                + "}";
+        UpdateChecker.UpdateInfo info = UpdateChecker.parseLatestRelease(validJson, "2.2.0");
+        require(info != null, "expected v2.2.1 update");
+        require("v2.2.1".equals(info.tag), "unexpected tag: " + info.tag);
+        require(info.major == 2 && info.minor == 2 && info.patch == 1, "unexpected semver");
+        require("https://github.com/MishkaTeva/VRFusion/releases/tag/v2.2.1".equals(info.url),
+                "unexpected url: " + info.url);
+        require(info.hasApk() && info.apkSize == 423131 && info.apkSha256.length() == 64, "expected apk asset");
+        require(UpdateChecker.allowedDownloadHost("https://objects.githubusercontent.com/a/b"), "allow github CDN");
+        require(!UpdateChecker.allowedDownloadHost("https://evil.example/a.apk"), "reject foreign CDN");
+        require(!UpdateChecker.allowedDownloadHost("http://github.com/a.apk"), "reject http");
+
+        String minorJump = "{\"tag_name\":\"v2.10.0\",\"html_url\":\"https://github.com/MishkaTeva/VRFusion/releases/tag/v2.10.0\"}";
+        require(UpdateChecker.parseLatestRelease(minorJump, "2.2.0") != null, "2.10.0 > 2.2.0");
+
+        String[] olderOrSame = { "v2.2.0", "2.2.0", "v2.1.9", "v1.99.99" };
+        for (String tag : olderOrSame) {
+            String json = "{\"tag_name\":\"" + tag
+                    + "\",\"html_url\":\"https://github.com/MishkaTeva/VRFusion/releases/tag/" + tag + "\"}";
+            require(UpdateChecker.parseLatestRelease(json, "2.2.0") == null, "should ignore " + tag);
+        }
+
+        require(UpdateChecker.parseSemver("v2.2.0-rc1") == null, "reject prerelease suffix");
+        require(UpdateChecker.parseSemver("v2.2") == null, "reject short semver");
+        require(UpdateChecker.parseSemver("v999999999999.0.0") == null, "reject overflow");
+        require(Arrays.equals(UpdateChecker.parseSemver("0.0.0"), new int[] {0,0,0})
+                && Arrays.equals(UpdateChecker.parseSemver("V0.2.1"), new int[] {0,2,1}),
+                "canonical ASCII zero and optional version prefix");
+        String limit = "2147483647.2147483647.214748364";
+        require(limit.length() == 31 && Arrays.equals(UpdateChecker.parseSemver(limit),
+                new int[] {2147483647,2147483647,214748364})
+                && Arrays.equals(UpdateChecker.parseSemver("v" + limit), UpdateChecker.parseSemver(limit)),
+                "31-character version body and signed Int32 boundary");
+        for (String tag : new String[] {"v02.2.1","00.0.0","0.00.0","0.0.00",
+                "2147483647.2147483647.2147483647","v2147483647.2147483647.2147483647",
+                "2147483648.0.0","+1.0.0","-1.0.0","1.\u0660.0","1.0.0 "}) {
+            require(UpdateChecker.parseSemver(tag) == null, "reject noncanonical or oversized version");
+        }
+        for (String tag : new String[] {"v02.2.1","2147483647.2147483647.2147483647"}) {
+            String json = "{\"tag_name\":\"" + tag + "\",\"html_url\":\"" + UpdateChecker.ALLOWED_URL_PREFIX + "tag/" + tag + "\"}";
+            require(UpdateChecker.parseLatestRelease(json, "2.2.0") == null, "reject noncanonical release selection");
+        }
+
+        String[] rejected = {
+            "{\"draft\":true,\"prerelease\":false,\"tag_name\":\"v3.0.0\",\"html_url\":\"https://github.com/MishkaTeva/VRFusion/releases/tag/v3.0.0\"}",
+            "{\"draft\":false,\"prerelease\":true,\"tag_name\":\"v3.0.0\",\"html_url\":\"https://github.com/MishkaTeva/VRFusion/releases/tag/v3.0.0\"}",
+            "{\"draft\":\"false\",\"tag_name\":\"v3.0.0\",\"html_url\":\"https://github.com/MishkaTeva/VRFusion/releases/tag/v3.0.0\"}",
+            "{\"tag_name\":\"v3.0.0\",\"tag_name\":\"v3.0.1\",\"html_url\":\"https://github.com/MishkaTeva/VRFusion/releases/tag/v3.0.0\"}",
+            "{\"tag_name\":\"v3.0.0\",\"html_url\":\"https://evil.example/VRFusion/releases/tag/v3.0.0\"}",
+            "{\"tag_name\":\"v3.0.0\",\"html_url\":\"http://github.com/MishkaTeva/VRFusion/releases/tag/v3.0.0\"}",
+            "{\"tag_name\":\"v3.0.0\",\"html_url\":\"https://github.com/MishkaTeva/VRFusion/releases/tag/v3.0.0&calc\"}",
+            "{\"tag_name\":\"v3.0.0\",\"html_url\":\"https://github.com/MishkaTeva/VRFusion/releases/tag/../v3.0.0\"}",
+            "{\"tag_name\":\"v3.0.0\",\"html_url\":\"https://github.com/MishkaTeva/VRFusion/releases/tag/v3.0.0\"} trailing",
+        };
+        for (String json : rejected) {
+            require(UpdateChecker.parseLatestRelease(json, "2.2.0") == null, "should reject " + json);
+        }
+
+        require(!UpdateChecker.validReleaseUrl("https://github.com/MishkaTeva/VRFusion/releases/"),
+                "reject bare prefix");
+        require(!UpdateChecker.validReleaseUrl("https://github.com/MishkaTeva/VRFusion/releases/tag/v3.0.0?x=1"),
+                "reject query string");
+        strictMetadataAndUris(info);
+        downloadAndState();
+        System.out.println("UpdateCheckerTest PASS (strict JSON/URL, fake HTTPS, digest and lifecycle)");
+    }
+
+    private static String asset(String tag, String sha, String size) {
+        return "{\"name\":\"VRFusion.apk\",\"size\":" + size
+                + ",\"digest\":\"sha256:" + sha + "\",\"browser_download_url\":\""
+                + UpdateChecker.ALLOWED_DOWNLOAD_PREFIX + tag + "/VRFusion.apk\"}";
+    }
+    private static String release(String assets) {
+        return "{\"tag_name\":\"v2.2.1\",\"html_url\":\"" + UpdateChecker.ALLOWED_URL_PREFIX
+                + "tag/v2.2.1\",\"assets\":" + assets + "}";
+    }
+
+    private static void strictMetadataAndUris(UpdateChecker.UpdateInfo info) {
+        String a = asset(info.tag, info.apkSha256, "1");
+        String b = asset(info.tag, info.apkSha256, "2");
+        UpdateChecker.UpdateInfo first = UpdateChecker.parseLatestRelease(release("[" + a + "," + b + "]"), "2.2.0");
+        require(first != null && first.hasApk() && first.apkSize == 1, "first valid matching asset wins");
+        String wrong = asset("v9.9.9", info.apkSha256, "3");
+        first = UpdateChecker.parseLatestRelease(release("[" + wrong + "," + b + "]"), "2.2.0");
+        require(first != null && first.hasApk() && first.apkSize == 2, "wrong tag cannot override exact match");
+        for (String invalid : new String[] {wrong, asset(info.tag, info.apkSha256, "0"),
+                asset(info.tag, info.apkSha256, "104857601"), asset(info.tag, info.apkSha256, "\"1\""),
+                asset(info.tag, "0", "1"), asset(info.tag, info.apkSha256, "1e2"),
+                a.replace("/VRFusion.apk", "/other.apk")}) {
+            UpdateChecker.UpdateInfo noApk = UpdateChecker.parseLatestRelease(release("[" + invalid + "]"), "2.2.0");
+            require(noApk != null && !noApk.hasApk(), "invalid asset can only offer release page");
+        }
+        for (String ambiguous : new String[] {
+                release("[" + a.replace("\"size\":1", "\"size\":1,\"size\":2") + "]"),
+                release("[" + a.replace("\"size\":1", "\"size\":1,\"si\\u007ae\":2") + "]"),
+                release("[" + a + "]").replace("\"assets\":", "\"assets\":[],\"assets\":"),
+                release("[" + a + "]").replace("tag/v2.2.1", "tag/v2.2.2"),
+                release("[" + a + "]").replace("tag/v2.2.1", "download/v2.2.1/VRFusion.apk"),
+                release("[" + a + "]").replace("\"size\":1", "\"size\":01"),
+                release("[" + a + ",]"), release("[" + a + "]").replace("}]", "},null]")}) {
+            require(UpdateChecker.parseLatestRelease(ambiguous, "2.2.0") == null, "reject ambiguous/malformed release");
+        }
+        for (String url : new String[] {
+                "https://github.com/x", "https://github.com:443/x",
+                "https://release-assets.githubusercontent.com/file?sig=example",
+                "https://objects.githubusercontent.com/file?key=value"}) {
+            require(UpdateChecker.allowedDownloadHost(url), "allow exact HTTPS host");
+        }
+        for (String url : new String[] {
+                "https://u@github.com/x", "https://@github.com/x", "https://github.com:8443/x",
+                "https://github.com:/x", "https://github.com:0443/x", "https://github.com./x",
+                "https://github.com.evil.example/x", "https://github.com/x#fragment",
+                "http://github.com/x", "/file", "//github.com/file", "file:///tmp/file"}) {
+            require(!UpdateChecker.allowedDownloadHost(url), "reject noncanonical redirect authority");
+        }
+        require(UpdateChecker.exactApkUri(UpdateChecker.APK_CONTENT_URI), "provider exact URI");
+        for (String uri : new String[] {UpdateChecker.APK_CONTENT_URI + "?q=1",
+                UpdateChecker.APK_CONTENT_URI + "#x", UpdateChecker.APK_CONTENT_URI.replace("/VR", "/%56R"),
+                UpdateChecker.APK_CONTENT_URI.replace("/VR", "//VR"), UpdateChecker.APK_CONTENT_URI.replace("content:", "file:")})
+            require(!UpdateChecker.exactApkUri(uri), "provider rejects URI alias");
+    }
+
+    private static final class Reply extends HttpURLConnection {
+        final int status;
+        final String location;
+        final byte[] data;
+        boolean closed;
+        Reply(int status, String location, byte[] data) throws Exception {
+            super(new URL("https://github.com/fixture"));
+            this.status = status; this.location = location; this.data = data;
+        }
+        public void connect() {}
+        public boolean usingProxy() { return false; }
+        public void disconnect() { closed = true; }
+        public int getResponseCode() { return status; }
+        public String getHeaderField(String key) { return "Location".equals(key) ? location : null; }
+        public InputStream getInputStream() throws IOException {
+            if (data == null) throw new IOException("fixture read failure");
+            return new ByteArrayInputStream(data);
+        }
+    }
+    private static final class Network implements UpdateChecker.ConnectionFactory {
+        final ArrayDeque<Reply> remaining;
+        final List<URL> opened = new ArrayList<>();
+        final Reply[] replies;
+        Network(Reply... replies) {
+            this.replies = replies;
+            remaining = new ArrayDeque<>(Arrays.asList(replies));
+        }
+        public HttpURLConnection open(URL url) throws IOException {
+            opened.add(url);
+            if (remaining.isEmpty()) throw new IOException("unexpected fixture request");
+            return remaining.removeFirst();
+        }
+        void closed(int count) {
+            require(opened.size() == count, "exact request count");
+            for (int i = 0; i < count; i++) require(replies[i].closed, "all opened connections cleaned up");
+        }
+    }
+
+    private static void downloadAndState() throws Exception {
+        byte[] bytes = "non-APK local update fixture".getBytes(StandardCharsets.UTF_8);
+        byte[] sha = MessageDigest.getInstance("SHA-256").digest(bytes);
+        StringBuilder digest = new StringBuilder();
+        for (byte value : sha) digest.append(String.format("%02x", value & 255));
+        String hex = digest.toString();
+        byte[] metadata = release("[" + asset("v2.2.1", hex, Integer.toString(bytes.length)) + "]")
+                .getBytes(StandardCharsets.UTF_8);
+        Network probe = new Network(new Reply(200, null, metadata));
+        UpdateChecker.CheckResult available = UpdateChecker.fetchLatest("2.2.0", probe);
+        probe.closed(1);
+        UpdateChecker.UpdateInfo info = available.info;
+        require(available.status == UpdateChecker.CheckStatus.AVAILABLE && info != null && info.hasApk(),
+                "valid newer response");
+        Network currentProbe = new Network(new Reply(200, null, metadata));
+        UpdateChecker.CheckResult current = UpdateChecker.fetchLatest("2.2.1", currentProbe);
+        currentProbe.closed(1);
+        require(current.status == UpdateChecker.CheckStatus.CURRENT && current.info == null, "valid same version");
+        for (Reply failure : new Reply[] {new Reply(403, null, null), new Reply(503, null, null),
+                new Reply(200, null, null), new Reply(200, null, new byte[] {1,2})}) {
+            Network failedProbe = new Network(failure);
+            UpdateChecker.CheckResult result = UpdateChecker.fetchLatest("2.2.0", failedProbe);
+            failedProbe.closed(1);
+            require(result.status == UpdateChecker.CheckStatus.FAILED && result.info == null,
+                    "HTTP or parse failure must not look current");
+        }
+        File dir = Files.createTempDirectory("vrf-update-fixture").toFile();
+        File part = new File(dir, "VRFusion.apk.part"), apk = new File(dir, "VRFusion.apk");
+        try {
+            // Previous-process cached file is NOT a valid provider response.
+            Files.write(apk.toPath(), new byte[] {1, 2, 3});
+            UpdateChecker.VerifiedApk proof = new UpdateChecker.VerifiedApk();
+            require(proof.resolve(apk) == null, "stale file must never be served");
+            for (Reply response : new Reply[] {
+                    new Reply(200, null, Arrays.copyOf(bytes, bytes.length - 1)),
+                    new Reply(200, null, Arrays.copyOf(bytes, bytes.length + 1)),
+                    new Reply(200, null, new byte[bytes.length]),
+                    new Reply(200, null, null), new Reply(404, null, bytes)}) {
+                Network net = new Network(response);
+                require(!proof.download(info, part, apk, net), "wrong size/digest/status/read rejected");
+                net.closed(1);
+                require(proof.resolve(apk) == null && !part.exists(), "failed download not published; temp cleaned");
+                require(Arrays.equals(Files.readAllBytes(apk.toPath()), new byte[] {1,2,3}), "old file intact");
+            }
+            for (String location : new String[] {"/relative", "//github.com/relative",
+                    "https://outside.example/asset", "https://u@github.com/asset",
+                    "https://github.com:8443/asset", "http://github.com/asset"}) {
+                Network net = new Network(new Reply(302, location, null));
+                require(!UpdateChecker.downloadApk(info, part, apk, net), "reject redirect before opening it");
+                net.closed(1);
+            }
+            Reply[] loops = new Reply[5];
+            for (int i = 0; i < loops.length; i++) loops[i] = new Reply(302, "https://github.com/again", null);
+            Network loop = new Network(loops);
+            require(!UpdateChecker.downloadApk(info, part, apk, loop), "bounded redirect attempts");
+            loop.closed(5);
+            Network never = new Network();
+            require(!UpdateChecker.downloadApk(info, apk, apk, never), "part may not alias final");
+            require(!UpdateChecker.downloadApk(new UpdateChecker.UpdateInfo("v9.9.9",9,9,9,
+                    info.url, info.apkUrl, info.apkSha256, info.apkSize), part, apk, never),
+                    "manually manufactured wrong-tag asset rejected too");
+            require(!UpdateChecker.downloadApk(new UpdateChecker.UpdateInfo("v02.2.1",2,2,1,
+                    UpdateChecker.ALLOWED_URL_PREFIX + "tag/v02.2.1",
+                    UpdateChecker.ALLOWED_DOWNLOAD_PREFIX + "v02.2.1/VRFusion.apk", info.apkSha256, info.apkSize),
+                    part, apk, never), "padded manually supplied release cannot start a download");
+            never.closed(0);
+            Files.delete(apk.toPath()); // simulate cold-process exact cache cleanup
+            Network ok = new Network(new Reply(302, "https://release-assets.githubusercontent.com/asset?sig=local", null),
+                    new Reply(200, null, bytes));
+            require(proof.download(info, part, apk, ok), "approved absolute redirect and matching bytes");
+            ok.closed(2);
+            require(!part.exists() && apk.equals(proof.resolve(apk)), "only verified current file served");
+            require(Arrays.equals(Files.readAllBytes(apk.toPath()), bytes), "exact bytes published");
+            require(new UpdateChecker.VerifiedApk().resolve(apk) == null, "process restart revokes proof");
+            Files.write(apk.toPath(), new byte[] {0});
+            require(proof.resolve(apk) == null, "changed cache file not served");
+        } finally {
+            Files.deleteIfExists(part.toPath());
+            Files.deleteIfExists(apk.toPath());
+            Files.delete(dir.toPath());
+        }
+
+        UpdateChecker.State flow = new UpdateChecker.State();
+        long now = 100L;
+        require(flow.beginCheck(now, false) && !flow.beginCheck(now, false), "one check across Activities");
+        flow.finishCheck(now, available);
+        require(flow.takeCompletion() == UpdateChecker.State.Completion.NONE, "automatic check stays silent");
+        require(flow.fresh(now) && flow.info() == info && flow.beginDownload(now), "one explicit install request");
+        require(!flow.beginDownload(now) && !flow.beginCheck(now, false), "no duplicate work whilst downloading");
+        flow.finishDownload(true);
+        require(flow.busy() && !flow.beginDownload(now), "completed while paused stays pending");
+        require(flow.takeCompletion() == UpdateChecker.State.Completion.READY
+                && UpdateChecker.State.installBlock(true, true) == UpdateChecker.State.InstallBlock.TRACKING
+                && UpdateChecker.State.installBlock(true, false) == UpdateChecker.State.InstallBlock.TRACKING,
+                "tracking started during download: do not open installer");
+        require(flow.takeCompletion() == UpdateChecker.State.Completion.NONE
+                && UpdateChecker.State.installBlock(false, true) == UpdateChecker.State.InstallBlock.NONE,
+                "stopping tracking cannot launch an old completion");
+        require(flow.beginDownload(now), "explicit retry allowed");
+        flow.finishDownload(true);
+        require(flow.takeCompletion() == UpdateChecker.State.Completion.READY
+                && UpdateChecker.State.installBlock(false, false) == UpdateChecker.State.InstallBlock.PERMISSION
+                && flow.takeCompletion() == UpdateChecker.State.Completion.NONE, "revoked install permission is not a deferred launch");
+        require(flow.beginDownload(now), "later explicit retry");
+        flow.finishDownload(false);
+        require(flow.takeCompletion() == UpdateChecker.State.Completion.FAILED, "failure clears busy state");
+        long later = now + 30L * 60L * 1000L;
+        require(!flow.fresh(later) && !flow.beginDownload(later), "expired release cannot be installed");
+        require(flow.beginCheck(later, true) && flow.info() == null, "manual recheck removes stale notice");
+        flow.finishCheck(later, UpdateChecker.CheckResult.FAILED);
+        require(flow.info() == null && flow.takeCompletion() == UpdateChecker.State.Completion.CHECK_FAILED
+                && flow.takeCompletion() == UpdateChecker.State.Completion.NONE
+                && !flow.beginCheck(later + 299999L, false), "failed explicit check reports once and backs off");
+        long retry = later + 300000L;
+        require(flow.beginCheck(retry, true), "five minute failure cooldown");
+        flow.finishCheck(retry, current);
+        require(flow.takeCompletion() == UpdateChecker.State.Completion.CHECK_CURRENT && flow.info() == null
+                && !flow.beginCheck(retry + 1799999L, false), "successful current check reports once and cools down");
+        long success = retry + 1800000L;
+        require(flow.beginCheck(success, true), "thirty minute successful cooldown");
+        flow.finishCheck(success, available);
+        require(flow.info() == info && flow.takeCompletion() == UpdateChecker.State.Completion.CHECK_AVAILABLE
+                && flow.takeCompletion() == UpdateChecker.State.Completion.NONE, "newer explicit result needs a second tap");
+    }
+}
