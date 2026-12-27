@@ -22,7 +22,7 @@ inline bool NormalizeKinectFloor(float a, float b, float c, float d, float (&pla
     const double scale = sign / norm;
     const float up = static_cast<float>(b * scale);
     const float offset = static_cast<float>(d * scale);
-    if (up <= 0.5f || !std::isfinite(offset) || std::abs(offset) <= 0.1f) return false;
+    if (up <= 0.5f || !std::isfinite(offset) || offset <= 0.1f) return false;
     plane[0] = static_cast<float>(a * scale);
     plane[1] = up;
     plane[2] = static_cast<float>(c * scale);
@@ -59,6 +59,56 @@ struct KinectFloorBasis {
     }
 };
 
+// Recenter is a level-frame depth, before subtracting centerZ. Raw camera Z
+// disagrees as soon as the measured floor basis levels a tilted camera.
+inline bool KinectCenterDepth(const KinectFloorBasis& basis,FloorVec3 rawHead,float& depth) {
+    if(!std::isfinite(rawHead.x)||!std::isfinite(rawHead.y)||!std::isfinite(rawHead.z)) return false;
+    const float z=basis.Vector(rawHead,false).z;
+    if(!std::isfinite(z)||z<=.5f)return false;
+    depth=z;return true;
+}
+
+// Differentiate consecutive measured raw head samples, then rotate the
+// velocity vector into the current level frame. Do not differentiate centerZ,
+// avatar height or per-frame floor estimate changes as physical movement.
+// A motor move, mirror/role change, long gap, new person or large spike
+// establishes a new baseline, never a velocity from unrelated samples.
+class KinectHeadMotion {
+    FloorVec3 last_{},filtered_{};
+    std::uint64_t time_=0;
+    std::uint32_t person_=0;
+    long tilt_=0;
+    bool mirror_=false,seen_=false,filterValid_=false;
+public:
+    static constexpr std::uint64_t kFreshMs=100;
+    void Reset() {*this={};}
+    FloorVec3 Observe(FloorVec3 raw,const KinectFloorBasis& basis,bool mirror,
+            std::uint32_t person,long tilt,bool stable,std::uint64_t nowMs) {
+        if(!stable||!std::isfinite(raw.x)||!std::isfinite(raw.y)||!std::isfinite(raw.z)) {
+            Reset();return {};
+        }
+        const bool same=seen_&&person_==person&&tilt_==tilt&&mirror_==mirror&&
+            nowMs>=time_&&nowMs-time_<kFreshMs;
+        FloorVec3 velocity{};
+        if(same) {
+            if(nowMs-time_<12){filterValid_=false;return {};}
+            // Rejected points must not become the next derivative's origin.
+            // Keep the accepted anchor until the gap expires; reacquire on a clean seed.
+            const float invDt=1000.f/float(nowMs-time_);
+            const FloorVec3 v{(raw.x-last_.x)*invDt,(raw.y-last_.y)*invDt,(raw.z-last_.z)*invDt};
+            const float speed=std::hypot(v.x,v.y,v.z);
+            if(std::isfinite(speed)&&speed<=4.5f) {
+                filtered_=filterValid_?FloorVec3{filtered_.x*.45f+v.x*.55f,filtered_.y*.45f+v.y*.55f,
+                    filtered_.z*.45f+v.z*.55f}:v;
+                filterValid_=true;
+                velocity=basis.Vector(filtered_,mirror);
+            } else {filterValid_=false;return {};}
+        } else filterValid_=false;
+        last_=raw;time_=nowMs;person_=person;tilt_=tilt;mirror_=mirror;seen_=true;
+        return velocity;
+    }
+};
+
 constexpr bool HasImageCapacity(int pitchBytes, int sizeBytes, int rowBytes, int rows) {
     return rowBytes > 0 && rows > 0 && pitchBytes >= rowBytes && sizeBytes >= rowBytes
         && (sizeBytes - rowBytes) / pitchBytes >= rows - 1;
@@ -88,6 +138,14 @@ inline float FloorSideTiltDegrees(const float (&plane)[4]) {
 }
 
 constexpr bool DepthInRadarRange(int mm) { return mm >= 450 && mm <= 3800; }
+
+// The even-pixel sample represents a 2x2 cell. With continuous image coordinates,
+// its cell center is (dx+1,dy+1) relative to a 320x240 center of (160,120).
+// This keeps the representative ray grid symmetric: 0..318 about 159, 0..238 about 119.
+constexpr FloorVec3 KinectRadarBlockPoint(int dx,int dy,int depthMm) {
+    const float z=depthMm*.001f;
+    return {(dx-159.f)*z/285.63f,(119.f-dy)*z/285.63f,z};
+}
 
 struct DepthCoverage {
     int total[3]{}, measured[3]{};

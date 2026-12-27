@@ -10,7 +10,8 @@ class KinectTiltMailbox {
     std::mutex mutex_;
     std::atomic<long> pending_{-999L};
     std::atomic<bool> locked_{false};
-    uint64_t generation_=0;
+    uint64_t generation_=0, activeGeneration_=0;
+    bool active_=false; // Already dispatched; lock/queue cannot undo physical motion.
     void SetLockedInternal(bool value) {
         locked_.store(value);
         if(value){pending_.store(-999L);++generation_;}
@@ -33,7 +34,7 @@ public:
     }
     bool QueueAuto(long angle) {
         std::lock_guard<std::mutex> lock(mutex_);
-        return pending_.load()==-999L && QueueLocked(angle);
+        return !active_ && !locked_.load() && pending_.load()==-999L && QueueLocked(angle);
     }
     Request Claim() {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -46,6 +47,18 @@ public:
         return !locked_.load() && request.target!=-999L &&
             request.generation==generation_ && pending_.load()==request.target;
     }
+    // Mark physical work atomically with the final dispatch validation; a
+    // later lock may retire pending_ but cannot retire this active generation.
+    bool BeginDispatch(Request request) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if(active_||locked_.load()||request.target==-999L||
+            request.generation!=generation_||pending_.load()!=request.target)return false;
+        active_=true;activeGeneration_=request.generation;return true;
+    }
+    bool MotionStable() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return !active_&&pending_.load()==-999L;
+    }
     bool PublishIdleAngle(Request idle,std::atomic<long>& angle,long physical) {
         std::lock_guard<std::mutex> lock(mutex_);
         if(idle.target!=-999L || idle.generation!=generation_ || pending_.load()!=-999L)return false;
@@ -53,6 +66,7 @@ public:
     }
     void Complete(Request request) {
         std::lock_guard<std::mutex> lock(mutex_);
+        if(active_&&request.generation==activeGeneration_)active_=false;
         if(request.generation==generation_ && pending_.load()==request.target)pending_.store(-999L);
     }
 };

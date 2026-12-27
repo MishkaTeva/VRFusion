@@ -140,6 +140,19 @@ void DisplayAxes() {
     test(52, -27, 38, 52, -27, 38);
     test(52, 90, 38, 14, 90, 0);
     test(52, -90, 38, 90, -90, 0);
+    // Continuous vertical rise near zero + exact rigid-body tangential velocity (omega x r).
+    const vrfusion::HmdOrientation id{1.0, 0.0, 0.0, 0.0};
+    const auto near0 = vrfusion::HmdEyePosition({0, 0, 0}, id, 0.001f);
+    assert(std::fabs(near0.y - 0.0015) < 1e-6 && std::fabs(near0.z + 0.001) < 1e-6);
+    const auto v = vrfusion::HmdLeverArmVelocity(id, {0.0, 2.0, 0.0}, 0.09f);
+    assert(std::fabs(v.x + 0.18) < 1e-6 && std::fabs(v.y) < 1e-6 && std::fabs(v.z) < 1e-6);
+    // Inverse rotation handles nonunit quaternion representation without
+    // changing the physical omega magnitude or sign.
+    const double c=std::sqrt(.5);
+    const auto body=vrfusion::HmdAngularVelocityBody({2*c,2*c,0,0},{2,3,4});
+    assert(std::fabs(body.x-2)<1e-9&&std::fabs(body.y-4)<1e-9&&std::fabs(body.z+3)<1e-9);
+    const auto invalid=vrfusion::HmdAngularVelocityBody({0,0,0,0},{2,3,4});
+    assert(invalid.x==0&&invalid.y==0&&invalid.z==0);
 }
 
 void SelectedSessionLease() {

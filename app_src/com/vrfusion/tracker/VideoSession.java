@@ -15,13 +15,67 @@ abstract class VideoSession {
         return Math.max(0L, 10_000L - Math.max(0L, now - lastData));
     }
 
-    /** Consume before calibration so a concurrent new request is not cleared afterward. */
+    /** A recenter request is acknowledged only after its valid pose is committed. */
     static final class RecenterRequest {
-        private final java.util.concurrent.atomic.AtomicBoolean pending =
-                new java.util.concurrent.atomic.AtomicBoolean(true);
-        void request() { pending.set(true); }
-        boolean consume() { return pending.getAndSet(false); }
+        private final java.util.concurrent.atomic.AtomicReference<Object> pending =
+                new java.util.concurrent.atomic.AtomicReference<>(new Object());
+        // Identity, not a boolean: a newer request can never be cleared by an older attempt.
+        void request() { pending.set(new Object()); }
+        static final class Attempt {
+            final RecenterRequest local, remote;
+            final Object localToken, remoteToken;
+            Attempt(RecenterRequest local, RecenterRequest remote, Object localToken, Object remoteToken) {
+                this.local = local; this.remote = remote;
+                this.localToken = localToken; this.remoteToken = remoteToken;
+            }
+            private void acknowledge() {
+                if (localToken != null) local.pending.compareAndSet(localToken, null);
+                if (remoteToken != null) remote.pending.compareAndSet(remoteToken, null);
+            }
+        }
+        static Attempt prepare(RecenterRequest local, RecenterRequest remote,
+                               float horizontalCos2, boolean hasInitialYaw) {
+            // A vertical forward direction has no reliable horizontal heading. Keep both
+            // requests pending without changing either until the new pose can be committed.
+            if (!Float.isFinite(horizontalCos2) || horizontalCos2 < 1e-4f) return null;
+            Object a = local.pending.get(), b = remote.pending.get();
+            return a != null || b != null || !hasInitialYaw ? new Attempt(local, remote, a, b) : null;
+        }
+        /** Called under the pose/session lock. Invalid quaternion leaves the pose, both
+         * request tokens and the packet burst untouched. The pose is written before acknowledgement. */
+        static boolean commitQuaternion(float[] current, float qw, float qx, float qy, float qz,
+                                        Attempt attempt, PacketFlags burst) {
+            float length = (float) Math.sqrt(qw * qw + qx * qx + qy * qy + qz * qz);
+            if (!Float.isFinite(length) || length <= 0.0001f) return false;
+            current[0] = qw / length; current[1] = qx / length;
+            current[2] = qy / length; current[3] = qz / length;
+            if (attempt != null) {
+                attempt.acknowledge();
+                burst.calibrated();
+            }
+            return true;
+        }
         static boolean firstKeyPress(int repeatCount) { return repeatCount == 0; }
+
+        /** Under the pose lock: retire in-flight work and reject old queued callbacks on restart. */
+        static final class SensorEpoch {
+            static final long INVALID = -1;
+            private long generation, startedNanos;
+            private boolean running;
+            void start(long nanos) { ++generation; startedNanos = nanos; running = true; }
+            void stop() { ++generation; running = false; }
+            long capture(long timestamp) { return running && timestamp >= startedNanos ? generation : INVALID; }
+            boolean current(long captured) { return running && generation == captured; }
+        }
+
+        /** Keep the existing ten packet KVRI flag burst tied to the new pose, not the request. */
+        static final class PacketFlags {
+            private final java.util.concurrent.atomic.AtomicInteger packets =
+                    new java.util.concurrent.atomic.AtomicInteger();
+            void calibrated() { packets.set(10); }
+            void clear() { packets.set(0); }
+            short next() { return packets.getAndUpdate(v -> v > 0 ? v - 1 : 0) > 0 ? (short) 1 : (short) 0; }
+        }
     }
 
     interface Decoder {

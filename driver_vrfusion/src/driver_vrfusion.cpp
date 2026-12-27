@@ -983,8 +983,25 @@ private:
 //  HMD Device & Shared Pose Interpolator (30Hz -> 120Hz)
 // ════════════════════════════════════════════════════════════════════
 static std::atomic<float> g_neckOffsetMeters{ 0.09f }; // Eye-to-neck pivot offset (meters)
+static std::mutex g_hmdYawCorrectionMutex;
 static std::atomic<float> g_hmdYawCorrectionRad{ 0.0f };
 static std::atomic<bool>  g_autoYawDriftFix{ true };
+static uint64_t g_hmdYawCorrectionEpoch=0; // guarded by correction mutex
+struct HmdYawSnapshot { float radians;uint64_t epoch; };
+static HmdYawSnapshot SnapshotHmdYawCorrection() {
+    std::lock_guard<std::mutex> lk(g_hmdYawCorrectionMutex);
+    return {g_hmdYawCorrectionRad.load(),g_hmdYawCorrectionEpoch};
+}
+static void ResetHmdYawCorrection() {
+    std::lock_guard<std::mutex> lk(g_hmdYawCorrectionMutex);
+    g_hmdYawCorrectionRad.store(0.0f);++g_hmdYawCorrectionEpoch;
+}
+static bool TryIntegrateHmdYawCorrection(uint64_t epoch,float error) {
+    std::lock_guard<std::mutex> lk(g_hmdYawCorrectionMutex);
+    if(epoch!=g_hmdYawCorrectionEpoch||!std::isfinite(error)||std::abs(error)>=.22f)return false;
+    g_hmdYawCorrectionRad.store(std::clamp(g_hmdYawCorrectionRad.load()+error*.004f,-.35f,.35f));
+    return true;
+}
 static std::atomic<bool>  g_isFacingBack{ false };
 
 static bool TryFrozenDesktopPose(size_t index,vr::DriverPose_t& pose);
@@ -1115,7 +1132,8 @@ public:
     DriverPose_t GetLivePose(bool* measured=nullptr) {
         DriverPose_t pose{};
         std::lock_guard<std::mutex> lk(m_mutex);
-        const auto phase = m_imu.Phase(GetTickCount64());
+        const auto nowMs=GetTickCount64();
+        const auto phase = m_imu.Phase(nowMs);
         const auto &sample = m_imu.Last();
         if(measured) *measured=phase==vrfusion::ImuPhase::Live;
         pose.poseIsValid = phase == vrfusion::ImuPhase::Live || phase == vrfusion::ImuPhase::Held;
@@ -1134,25 +1152,39 @@ public:
 
         const auto rotation = vrfusion::CorrectHmdOrientation(sample, yaw);
         pose.qRotation = { rotation.w, rotation.x, rotation.y, rotation.z };
-        const auto eye = vrfusion::HmdEyePosition({ m_px, m_py, m_pz }, rotation, g_neckOffsetMeters.load());
+        const float neckOffset=g_neckOffsetMeters.load();
+        const auto eye = vrfusion::HmdEyePosition({ m_px, m_py, m_pz }, rotation, neckOffset);
         pose.vecPosition[0] = eye.x;
         pose.vecPosition[1] = eye.y;
         pose.vecPosition[2] = eye.z;
+        if(pose.poseIsValid && KinectObservationFresh(m_headVelocityMs,nowMs,vrfusion::KinectHeadMotion::kFreshMs)) {
+            pose.vecVelocity[0]=m_headVelocity.x;
+            pose.vecVelocity[1]=m_headVelocity.y;
+            pose.vecVelocity[2]=m_headVelocity.z;
+        }
         if (phase == vrfusion::ImuPhase::Live) {
-            const auto gyro = vrfusion::CorrectHmdAngularVelocity(sample, yaw);
-            pose.vecAngularVelocity[0] = gyro.x;
-            pose.vecAngularVelocity[1] = gyro.y;
-            pose.vecAngularVelocity[2] = gyro.z;
+            const auto gyroWorld = vrfusion::CorrectHmdAngularVelocity(sample, yaw);
+            const auto gyroBody = vrfusion::HmdAngularVelocityBody(rotation,gyroWorld);
+            pose.vecAngularVelocity[0] = gyroBody.x;
+            pose.vecAngularVelocity[1] = gyroBody.y;
+            pose.vecAngularVelocity[2] = gyroBody.z;
+            const auto leverVel = vrfusion::HmdLeverArmVelocity(rotation, gyroWorld, neckOffset);
+            pose.vecVelocity[0] += leverVel.x;
+            pose.vecVelocity[1] += leverVel.y;
+            pose.vecVelocity[2] += leverVel.z;
         }
         return pose;
     }
 
-    vr::HmdQuaternion_t GetRawRotation(double &gyroMag, bool &live) {
+    vr::HmdQuaternion_t GetRawRotation(double &gyroMag, bool &live,uint64_t* yawEpoch=nullptr) {
         std::lock_guard<std::mutex> lk(m_mutex);
         const auto &sample = m_imu.Last();
         live = m_imu.Phase(GetTickCount64()) == vrfusion::ImuPhase::Live;
         gyroMag = std::sqrt(double(sample.gx)*sample.gx + double(sample.gy)*sample.gy + double(sample.gz)*sample.gz);
-        const auto q = vrfusion::CorrectHmdOrientation(sample, g_hmdYawCorrectionRad.load());
+        // Same m_mutex -> yaw mutex order as ReceiveImu/ResetPhoneImu.
+        const auto yaw=SnapshotHmdYawCorrection();
+        if(yawEpoch)*yawEpoch=yaw.epoch;
+        const auto q = vrfusion::CorrectHmdOrientation(sample,yaw.radians);
         return { q.w, q.x, q.y, q.z };
     }
 
@@ -1163,7 +1195,7 @@ public:
         if (!m_sessionHasSample) { m_phoneActivity.Reset(nowMs); m_sessionHasSample = true; }
         sample = m_imu.Last();
         const bool recenter = (sample.flags & 1) != 0;
-        if (recenter) g_hmdYawCorrectionRad.store(0.0f);
+        if (recenter) ResetHmdYawCorrection();
         const double gyroSq = double(sample.gx)*sample.gx + double(sample.gy)*sample.gy + double(sample.gz)*sample.gz;
         if (m_phoneActivity.Observe({sample.qw, sample.qx, sample.qy, sample.qz}, gyroSq, nowMs,
                                     continuous && !recenter) && m_activated) {
@@ -1177,7 +1209,7 @@ public:
     void ResetPhoneImu() {
         std::lock_guard<std::mutex> lk(m_mutex);
         m_imu = {}; m_sessionHasSample = false; m_phoneActivity.ClearPresence();
-        g_hmdYawCorrectionRad.store(0.0f);
+        ResetHmdYawCorrection();
         m_mirrorPresenter.SetPhoneStandby(PhoneFrameGate::Reason::Presence, true);
     }
     // Both session-control and UDP threads serialize proximity through the session mutex.
@@ -1203,11 +1235,16 @@ public:
         }
     }
 
-    void UpdatePosition(float px, float py, float pz) {
+    void UpdatePosition(float px, float py, float pz,vrfusion::FloorVec3 velocity,uint64_t sampleMs) {
         std::lock_guard<std::mutex> lk(m_mutex);
         m_px = px;
         m_py = py;
         m_pz = pz;
+        m_headVelocity=velocity;m_headVelocityMs=sampleMs;
+    }
+    void HoldHeadVelocity() {
+        std::lock_guard<std::mutex> lk(m_mutex);
+        m_headVelocity={};m_headVelocityMs=0;
     }
 
     bool IsActivated() const { return m_activated; }
@@ -1352,6 +1389,8 @@ private:
     bool m_sessionHasSample = false;
     vrfusion::HmdImuStream m_imu; // guarded together with position by m_mutex
     float m_px = 0.0f, m_py = 1.65f, m_pz = 0.0f;
+    vrfusion::FloorVec3 m_headVelocity{};
+    uint64_t m_headVelocityMs=0;
     std::atomic<uint64_t> m_vsyncCounter{0};
     std::atomic<int64_t> m_lastVsyncTimeNs{0};
     SynchronizedHandle<HANDLE> m_vsyncTimer;
@@ -1524,6 +1563,17 @@ public:
     void HoldPoseZeroVel() {
         std::lock_guard<std::mutex> lk(m_mutex);
         m_interp.ZeroVelocity();
+    }
+
+    void InvalidatePoseBaseline() {
+        std::lock_guard<std::mutex> lk(m_mutex);
+        m_interp.initialized=false;m_interp.outlierFrames=0;m_interp.ZeroVelocity();
+    }
+    void ResetPose(float x, float y, float z, float qw, float qx, float qy, float qz) {
+        std::lock_guard<std::mutex> lk(m_mutex);
+        if(!m_interp.Reset(x,y,z,{double(qw),double(qx),double(qy),double(qz)})) {
+            m_interp.initialized=false;m_interp.outlierFrames=0;m_interp.ZeroVelocity();
+        }
     }
 
     void UpdateFromXInput(const XINPUT_STATE& physicalState, bool isLeft, int slot) {
@@ -2296,7 +2346,7 @@ static void KinectElevationThread(INuiSensor* sensor) {
         long target = requested.target;
         long current = g_kinectTiltAngle.load();
 
-        if (target != -999 && g_kinectTiltMailbox.ConfirmDispatch(requested)) {
+        if (target != -999 && g_kinectTiltMailbox.BeginDispatch(requested)) {
             if (target < -27L) target = -27L;
             if (target > 27L) target = 27L;
 
@@ -2398,6 +2448,8 @@ static void KinectThread() {
     uint64_t lastMeasuredRadarHeadMs = 0;
     bool lastRadarMirror=false; float lastRadarCenterZ=0.f;
     vrfusion::RadarSkeleton radarSkeleton;
+    vrfusion::KinectHeadMotion headMotion;
+    vrfusion::FbtProfile lastProfile{};
     vrfusion::FbtOffsets lastOffsets{};
     unsigned lastAppliedOffsets=0;
     bool lastRoleMirror=false,lastRoleSwapped=false;
@@ -2445,10 +2497,16 @@ static void KinectThread() {
     bool s_hasLastFloor = false;
     auto s_lastTiltTime = std::chrono::steady_clock::now();
     bool s_isFacingBack = false;
+    bool s_prevFacingBack = false;
+    bool s_prevMirror = false;
+    bool s_hasValidPelvF = false;
     int s_flipConfirmFrames = 0;
     float s_validPelvF[3] = { 0.0f, 0.0f, -1.0f };
     vr::HmdQuaternion_t s_validWaistQ{ 1.0, 0.0, 0.0, 0.0 };
     vr::HmdQuaternion_t s_validChestQ{ 1.0, 0.0, 0.0, 0.0 };
+    std::array<FwdUpRollMemory,16> jointRollMemory{}; // controllers, elbows, feet, knees, proximal
+    vrfusion::FbtPoint3 sFallbackRight{1,0,0};
+    DWORD rollTrackingId=0;
 
     while (g_running) {
         const auto cameraStatusNow=std::chrono::steady_clock::now();
@@ -2479,6 +2537,8 @@ static void KinectThread() {
         if (skeletonWait == WAIT_OBJECT_0) {
             NUI_SKELETON_FRAME frame{};
             if (SafeGetSkeletonFrame(sensor, 100, &frame)) {
+                const uint64_t skeletonSampleMs=GetTickCount64();
+                const bool motionStableAtSample=g_kinectTiltMailbox.MotionStable();
                 radarSkeleton.ClearHands(); // A newer inferred/empty frame must not retain old hands.
                 SafeSmoothSkeleton(sensor, &frame);
 
@@ -2494,12 +2554,14 @@ static void KinectThread() {
                 const bool mirror=g_kinectMirror.load();
                 float heightOffset = g_kinectHeightOffset.load();
 
+                const float frameRawCenterZ = g_kinectCenterZ.load();
+                const float frameCenterZ = (frameRawCenterZ > 0.1f) ? frameRawCenterZ : 2.0f;
                 if (g_baseStation) {
                     float camY = floorBasis.distance + heightOffset;
-                    const float curCenterZ = g_kinectCenterZ.load();
-                    float cz = (curCenterZ > 0.1f) ? curCenterZ : 2.0f;
+                    float cz = frameCenterZ;
                     float pitchRad = g_kinectPitch.load() * 0.01745329f;
-                    vr::HmdQuaternion_t camQ = MakeQuatFromAxes(-1.0f,0.0f,0.0f,0.0f,std::cos(pitchRad),-std::sin(pitchRad));
+                    // g_kinectPitch = atan2(acc.z, -acc.y) is positive when tilted down; match measured floorBasis sign.
+                    vr::HmdQuaternion_t camQ = MakeQuatFromAxes(-1.0f,0.0f,0.0f,0.0f,std::cos(pitchRad),std::sin(pitchRad));
                     if(floorBasis.measured) {
                         // Camera model faces +camera Z; mirror reflects forward/up, then
                         // compensates its right axis to preserve a proper rotation.
@@ -2513,7 +2575,7 @@ static void KinectThread() {
                     return floorBasis.Vector({a.x-b.x,a.y-b.y,a.z-b.z},mirror);
                 };
                 auto pointOf = [&](const Vector4& p) {
-                    return floorBasis.Point({p.x,p.y,p.z},mirror,g_kinectCenterZ.load(),heightOffset);
+                    return floorBasis.Point({p.x,p.y,p.z},mirror,frameCenterZ,heightOffset);
                 };
                 auto floorYOf = [&](const Vector4& pt) {return pointOf(pt).y;};
 
@@ -2543,9 +2605,13 @@ static void KinectThread() {
                         auto st_lelbow = skel.eSkeletonPositionTrackingState[NUI_SKELETON_POSITION_ELBOW_LEFT];
                         auto st_relbow = skel.eSkeletonPositionTrackingState[NUI_SKELETON_POSITION_ELBOW_RIGHT];
 
-                        g_lastHeadZ.store(head.z);
-                        if (g_kinectCenterZ.load() <= 0.1f && head.z > 0.5f) {
-                            g_kinectCenterZ.store(head.z);
+                        const vrfusion::FloorVec3 rawHead{head.x,head.y,head.z};
+                        float levelHeadDepth=0.f;
+                        if(st_head==NUI_SKELETON_POSITION_TRACKED &&
+                            vrfusion::KinectCenterDepth(floorBasis,rawHead,levelHeadDepth)) {
+                            g_lastHeadZ.store(levelHeadDepth);
+                            float center=g_kinectCenterZ.load();
+                            if(center<=.1f) g_kinectCenterZ.compare_exchange_strong(center,levelHeadDepth);
                         }
 
                         // ─── Auto-Tilt: Single-Target Body Midpoint Centering with Deadband & Cooldown ───
@@ -2628,8 +2694,9 @@ static void KinectThread() {
                         float hmdFwdX = 0.0f, hmdFwdY = 0.0f, hmdFwdZ = -1.0f;
                         double hmdGyroMag = 0.0;
                         bool hmdLive = false;
+                        uint64_t hmdYawEpoch=0;
                         if (g_hmd) {
-                            vr::HmdQuaternion_t hq = g_hmd->GetRawRotation(hmdGyroMag, hmdLive);
+                            vr::HmdQuaternion_t hq = g_hmd->GetRawRotation(hmdGyroMag,hmdLive,&hmdYawEpoch);
                             hmdFwdX = (float)(-2.0 * (hq.x * hq.z + hq.w * hq.y));
                             hmdFwdY = (float)(-2.0 * (hq.y * hq.z - hq.w * hq.x));
                             hmdFwdZ = (float)(-(1.0 - 2.0 * (hq.x * hq.x + hq.y * hq.y)));
@@ -2670,7 +2737,7 @@ static void KinectThread() {
                         {
                             float dot = rawBodyFwdX * hmdUnitX + rawBodyFwdZ * hmdUnitZ;
                             if (!s_isFacingBack) {
-                                if (dot < -0.50f) {
+                                if (dot < -0.64f) {
                                     if (++s_flipConfirmFrames >= 6) {
                                         s_isFacingBack = true;
                                         s_flipConfirmFrames = 0;
@@ -2715,41 +2782,31 @@ static void KinectThread() {
                             float bYaw = std::atan2(-rawBodyFwdX, -rawBodyFwdZ);
                             float hYaw = std::atan2(-hmdUnitX, -hmdUnitZ);
                             float yawErr = std::remainder(bYaw - hYaw, 6.283185307179586f);
-                            if (std::abs(yawErr) < 0.22f) {
-                                float nextYaw = g_hmdYawCorrectionRad.load() + yawErr * 0.004f;
-                                if (nextYaw > 0.35f) nextYaw = 0.35f;
-                                if (nextYaw < -0.35f) nextYaw = -0.35f;
-                                g_hmdYawCorrectionRad.store(nextYaw);
-                            }
+                            // A phone/session/manual recenter can occur after the snapshot.
+                            // Discard the stale error instead of perturbing freshly reset yaw.
+                            TryIntegrateHmdYawCorrection(hmdYawEpoch,yawErr);
                         }
 
+                        const bool frameFlipped = (s_isFacingBack != s_prevFacingBack) || (mirror != s_prevMirror);
+                        s_prevFacingBack = s_isFacingBack;
+                        s_prevMirror = mirror;
+                        if (frameFlipped || rollTrackingId!=skel.dwTrackingID ||
+                            !KinectObservationFresh(lastTrackedBodyMs,GetTickCount64(),150)) {
+                            jointRollMemory={};sFallbackRight={1,0,0};
+                        }
+                        rollTrackingId=skel.dwTrackingID;
+                        if (frameFlipped) {
+                            s_hasValidPelvF = false;
+                            s_validPelvF[0] = 0.0f; s_validPelvF[1] = 0.0f; s_validPelvF[2] = -1.0f;
+                            s_validWaistQ = { 1.0, 0.0, 0.0, 0.0 };
+                            s_validChestQ = { 1.0, 0.0, 0.0, 0.0 };
+                        }
+                        // Horizontal mirror reflects X (det=-1); flip lateral basis axes to keep det=+1.
+                        const float mSign = mirror ? -1.0f : 1.0f;
                         // Helper: build full 3D orientation with Forward (-Z) as primary axis and Up (+Y) as hint
-                        auto quatFromFwdUp = [](float fx, float fy, float fz, float ux, float uy, float uz) -> vr::HmdQuaternion_t {
-                            float flen = std::sqrt(fx*fx + fy*fy + fz*fz);
-                            if (flen < 1e-4f) return { 1.0, 0.0, 0.0, 0.0 };
-                            fx /= flen; fy /= flen; fz /= flen;
-                            // Z = -Forward (OpenVR +Z is backward, -Z is forward)
-                            float zx = -fx, zy = -fy, zz = -fz;
-                            // Right (+X) = Forward x UpHint
-                            float rx = fy * uz - fz * uy;
-                            float ry = fz * ux - fx * uz;
-                            float rz = fx * uy - fy * ux;
-                            float rlen = std::sqrt(rx*rx + ry*ry + rz*rz);
-                            if (rlen < 1e-4f) {
-                                // Fallback UpHint if pointing straight up/down along UpHint
-                                float ax = 0.0f, ay = 0.0f, az = 1.0f;
-                                rx = fy * az - fz * ay;
-                                ry = fz * ax - fx * az;
-                                rz = fx * ay - fy * ax;
-                                rlen = std::sqrt(rx*rx + ry*ry + rz*rz);
-                                if (rlen < 1e-4f) { rx = 1.0f; ry = 0.0f; rz = 0.0f; rlen = 1.0f; }
-                            }
-                            rx /= rlen; ry /= rlen; rz /= rlen;
-                            // Re-orthonormalize Up (+Y = Z x X) so Forward (-Z) stays exact!
-                            float oux = zy * rz - zz * ry;
-                            float ouy = zz * rx - zx * rz;
-                            float ouz = zx * ry - zy * rx;
-                            return MakeQuatFromAxes(rx, ry, rz, oux, ouy, ouz);
+                        auto quatFromFwdUp = [&](size_t joint,float fx, float fy, float fz, float ux, float uy, float uz) -> vr::HmdQuaternion_t {
+                            return MakeQuatFromForwardUp({fx,fy,fz},{ux,uy,uz},
+                                sFallbackRight,jointRollMemory[joint]);
                         };
 
                         // ── 2.2 INFERRED Joint Protection (side-turn +-90 deg) ──
@@ -2761,11 +2818,13 @@ static void KinectThread() {
                                          st_rhip == NUI_SKELETON_POSITION_TRACKED &&
                                          hipWidthXZ > 0.14f) ? 1.0f : 0.0f;
 
-                        float hipRx=hipRight.x,hipRy=hipRight.y,hipRz=hipRight.z;
+                        float hipRx=hipRight.x*mSign,hipRy=hipRight.y*mSign,hipRz=hipRight.z*mSign;
                         float hipUx=hipUp.x,hipUy=hipUp.y,hipUz=hipUp.z;
                         float pelvFx, pelvFy, pelvFz;
                         vr::HmdQuaternion_t waistQuat;
                         if (hipConf > 0.5f) {
+                            // Side-on/inferred hips must not redefine anatomical roll.
+                            UpdateTrustedPelvisRight({hipRx,hipRy,hipRz},sFallbackRight);
                             waistQuat = MakeQuatFromAxes(hipRx, hipRy, hipRz, hipUx, hipUy, hipUz);
                             s_validWaistQ = waistQuat;
                             float pfx = hipUy * hipRz - hipUz * hipRy;
@@ -2774,11 +2833,18 @@ static void KinectThread() {
                             float pLen = std::sqrt(pfx * pfx + pfy * pfy + pfz * pfz);
                             if (pLen > 1e-4f) {
                                 pfx /= pLen; pfy /= pLen; pfz /= pLen;
-                                s_validPelvF[0] = s_validPelvF[0] * 0.65f + pfx * 0.35f;
-                                s_validPelvF[1] = s_validPelvF[1] * 0.65f + pfy * 0.35f;
-                                s_validPelvF[2] = s_validPelvF[2] * 0.65f + pfz * 0.35f;
-                                float sl = std::sqrt(s_validPelvF[0]*s_validPelvF[0] + s_validPelvF[1]*s_validPelvF[1] + s_validPelvF[2]*s_validPelvF[2]);
-                                if (sl > 1e-4f) { s_validPelvF[0] /= sl; s_validPelvF[1] /= sl; s_validPelvF[2] /= sl; }
+                                const float pDot = s_validPelvF[0]*pfx + s_validPelvF[1]*pfy + s_validPelvF[2]*pfz;
+                                // Snap on opposite hemisphere to avoid the 0.65/0.35 antipodal trap on 180-degree flips.
+                                if (!s_hasValidPelvF || pDot < 0.0f) {
+                                    s_validPelvF[0] = pfx; s_validPelvF[1] = pfy; s_validPelvF[2] = pfz;
+                                    s_hasValidPelvF = true;
+                                } else {
+                                    s_validPelvF[0] = s_validPelvF[0] * 0.65f + pfx * 0.35f;
+                                    s_validPelvF[1] = s_validPelvF[1] * 0.65f + pfy * 0.35f;
+                                    s_validPelvF[2] = s_validPelvF[2] * 0.65f + pfz * 0.35f;
+                                    float sl = std::sqrt(s_validPelvF[0]*s_validPelvF[0] + s_validPelvF[1]*s_validPelvF[1] + s_validPelvF[2]*s_validPelvF[2]);
+                                    if (sl > 1e-4f) { s_validPelvF[0] /= sl; s_validPelvF[1] /= sl; s_validPelvF[2] /= sl; }
+                                }
                             }
                             pelvFx = s_validPelvF[0];
                             pelvFy = s_validPelvF[1];
@@ -2800,7 +2866,7 @@ static void KinectThread() {
                         float chestConf = (st_lsh == NUI_SKELETON_POSITION_TRACKED &&
                                            st_rsh == NUI_SKELETON_POSITION_TRACKED &&
                                            shWidthXZ > 0.20f) ? 1.0f : 0.0f;
-                        float shRx=shoulderRight.x,shRy=shoulderRight.y,shRz=shoulderRight.z;
+                        float shRx=shoulderRight.x*mSign,shRy=shoulderRight.y*mSign,shRz=shoulderRight.z*mSign;
                         float shUx=shoulderUp.x,shUy=shoulderUp.y,shUz=shoulderUp.z;
                         vr::HmdQuaternion_t chestQuat;
                         if (chestConf > 0.5f) {
@@ -2812,7 +2878,7 @@ static void KinectThread() {
 
                         // 3. Left & Right Controllers (0 = Shoulder-Forearm-Hand, 1 = Hand-Wrist only)
                         int cmode = g_ctrlOrientMode.load();
-                        auto calcCtrlRot = [&](const Vector4& sh, const Vector4& el, const Vector4& wr, const Vector4& ha, float& outFx, float& outFy, float& outFz, float& outUx, float& outUy, float& outUz) -> vr::HmdQuaternion_t {
+                        auto calcCtrlRot = [&](size_t joint,const Vector4& sh, const Vector4& el, const Vector4& wr, const Vector4& ha, float& outFx, float& outFy, float& outFz, float& outUx, float& outUy, float& outUz) -> vr::HmdQuaternion_t {
                             auto forearm=vecOf(ha,el); float fx=forearm.x,fy=forearm.y,fz=forearm.z;
                             float fl = std::sqrt(fx*fx + fy*fy + fz*fz);
                             if (fl > 1e-4f) { fx /= fl; fy /= fl; fz /= fl; }
@@ -2829,53 +2895,62 @@ static void KinectThread() {
                                 }
                             }
                             outFx = fx; outFy = fy; outFz = fz;
-                            const auto upperArm=vecOf(sh,el);outUx=upperArm.x; outUy=upperArm.y; outUz=upperArm.z;
-                            return quatFromFwdUp(fx, fy, fz, outUx * 0.35f + pelvFx * 0.1f, outUy * 0.35f + 0.65f, outUz * 0.35f + pelvFz * 0.1f);
+                            const auto upperArm=vecOf(sh,el);
+                            const float uLen = std::sqrt(upperArm.x*upperArm.x + upperArm.y*upperArm.y + upperArm.z*upperArm.z);
+                            if (uLen > 1e-4f) { outUx=upperArm.x/uLen; outUy=upperArm.y/uLen; outUz=upperArm.z/uLen; }
+                            else { outUx = 0.0f; outUy = 1.0f; outUz = 0.0f; }
+                            return quatFromFwdUp(joint,fx, fy, fz, outUx * 0.35f + pelvFx * 0.1f, outUy * 0.35f + 0.65f, outUz * 0.35f + pelvFz * 0.1f);
                         };
                         float lFwdX=0, lFwdY=0, lFwdZ=0, lArmUx=0, lArmUy=0, lArmUz=0;
                         float rFwdX=0, rFwdY=0, rFwdZ=0, rArmUx=0, rArmUy=0, rArmUz=0;
-                        vr::HmdQuaternion_t lrot = calcCtrlRot(lshoulder, lelbow, lwrist, lhand, lFwdX, lFwdY, lFwdZ, lArmUx, lArmUy, lArmUz);
-                        vr::HmdQuaternion_t rrot = calcCtrlRot(rshoulder, relbow, rwrist, rhand, rFwdX, rFwdY, rFwdZ, rArmUx, rArmUy, rArmUz);
+                        vr::HmdQuaternion_t lrot = calcCtrlRot(0,lshoulder, lelbow, lwrist, lhand, lFwdX, lFwdY, lFwdZ, lArmUx, lArmUy, lArmUz);
+                        vr::HmdQuaternion_t rrot = calcCtrlRot(1,rshoulder, relbow, rwrist, rhand, rFwdX, rFwdY, rFwdZ, rArmUx, rArmUy, rArmUz);
 
                         // 4. Left & Right Elbows
                         const auto lElbowUp=ElbowUpHint(lArmUx,lArmUy,lArmUz,pelvFx,pelvFz);
                         const auto rElbowUp=ElbowUpHint(rArmUx,rArmUy,rArmUz,pelvFx,pelvFz);
-                        vr::HmdQuaternion_t lelbQuat = quatFromFwdUp(lFwdX + pelvFx * 0.15f, lFwdY, lFwdZ + pelvFz * 0.15f, lElbowUp.x,lElbowUp.y,lElbowUp.z);
-                        vr::HmdQuaternion_t relbQuat = quatFromFwdUp(rFwdX + pelvFx * 0.15f, rFwdY, rFwdZ + pelvFz * 0.15f, rElbowUp.x,rElbowUp.y,rElbowUp.z);
+                        vr::HmdQuaternion_t lelbQuat = quatFromFwdUp(2,lFwdX + pelvFx * 0.15f, lFwdY, lFwdZ + pelvFz * 0.15f, lElbowUp.x,lElbowUp.y,lElbowUp.z);
+                        vr::HmdQuaternion_t relbQuat = quatFromFwdUp(3,rFwdX + pelvFx * 0.15f, rFwdY, rFwdZ + pelvFz * 0.15f, rElbowUp.x,rElbowUp.y,rElbowUp.z);
 
                         // 5. Left & Right Feet (ankle -> foot direction + sanity check against backwards noise)
                         const auto lFootDelta=vecOf(lfoot,lankle), lShinDelta=vecOf(lknee,lankle);
                         float lfFx=lFootDelta.x,lfFy=lFootDelta.y,lfFz=lFootDelta.z;
-                        float lShinUx=lShinDelta.x,lShinUy=lShinDelta.y,lShinUz=lShinDelta.z;
+                        float lShinLen=std::sqrt(lShinDelta.x*lShinDelta.x+lShinDelta.y*lShinDelta.y+lShinDelta.z*lShinDelta.z);
+                        float lShinUx=(lShinLen>1e-4f)?(lShinDelta.x/lShinLen):0.0f;
+                        float lShinUy=(lShinLen>1e-4f)?(lShinDelta.y/lShinLen):1.0f;
+                        float lShinUz=(lShinLen>1e-4f)?(lShinDelta.z/lShinLen):0.0f;
                         float lfLen = std::sqrt(lfFx*lfFx + lfFy*lfFy + lfFz*lfFz);
                         bool lfValid = (lfLen > 0.04f) && ((lfFx * pelvFx + lfFy * pelvFy + lfFz * pelvFz) / lfLen > -0.2f);
                         vr::HmdQuaternion_t lfootQuat = lfValid
-                            ? quatFromFwdUp(lfFx, lfFy, lfFz, lShinUx * 0.4f, lShinUy * 0.4f + 0.6f, lShinUz * 0.4f)
-                            : quatFromFwdUp(pelvFx, pelvFy * 0.3f - 0.15f, pelvFz, lShinUx * 0.4f, lShinUy * 0.4f + 0.6f, lShinUz * 0.4f);
+                            ? quatFromFwdUp(4,lfFx, lfFy, lfFz, lShinUx * 0.4f, lShinUy * 0.4f + 0.6f, lShinUz * 0.4f)
+                            : quatFromFwdUp(4,pelvFx, pelvFy * 0.3f - 0.15f, pelvFz, lShinUx * 0.4f, lShinUy * 0.4f + 0.6f, lShinUz * 0.4f);
 
                         const auto rFootDelta=vecOf(rfoot,rankle), rShinDelta=vecOf(rknee,rankle);
                         float rfFx=rFootDelta.x,rfFy=rFootDelta.y,rfFz=rFootDelta.z;
-                        float rShinUx=rShinDelta.x,rShinUy=rShinDelta.y,rShinUz=rShinDelta.z;
+                        float rShinLen=std::sqrt(rShinDelta.x*rShinDelta.x+rShinDelta.y*rShinDelta.y+rShinDelta.z*rShinDelta.z);
+                        float rShinUx=(rShinLen>1e-4f)?(rShinDelta.x/rShinLen):0.0f;
+                        float rShinUy=(rShinLen>1e-4f)?(rShinDelta.y/rShinLen):1.0f;
+                        float rShinUz=(rShinLen>1e-4f)?(rShinDelta.z/rShinLen):0.0f;
                         float rfLen = std::sqrt(rfFx*rfFx + rfFy*rfFy + rfFz*rfFz);
                         bool rfValid = (rfLen > 0.04f) && ((rfFx * pelvFx + rfFy * pelvFy + rfFz * pelvFz) / rfLen > -0.2f);
                         vr::HmdQuaternion_t rfootQuat = rfValid
-                            ? quatFromFwdUp(rfFx, rfFy, rfFz, rShinUx * 0.4f, rShinUy * 0.4f + 0.6f, rShinUz * 0.4f)
-                            : quatFromFwdUp(pelvFx, pelvFy * 0.3f - 0.15f, pelvFz, rShinUx * 0.4f, rShinUy * 0.4f + 0.6f, rShinUz * 0.4f);
+                            ? quatFromFwdUp(5,rfFx, rfFy, rfFz, rShinUx * 0.4f, rShinUy * 0.4f + 0.6f, rShinUz * 0.4f)
+                            : quatFromFwdUp(5,pelvFx, pelvFy * 0.3f - 0.15f, pelvFz, rShinUx * 0.4f, rShinUy * 0.4f + 0.6f, rShinUz * 0.4f);
 
                         // 6. Left & Right Knees (thigh up + normalized pelvis/shin forward)
                         const auto lThighDelta=vecOf(lhip,lknee);
                         float lkUx=lThighDelta.x,lkUy=lThighDelta.y,lkUz=lThighDelta.z;
-                        float lkFx=lShinDelta.x*0.4f+pelvFx*0.7f;
+                        float lkFx=lShinUx*0.4f+pelvFx*0.7f;
                         float lkFy=pelvFy*0.7f;
-                        float lkFz=lShinDelta.z*0.4f+pelvFz*0.7f;
-                        vr::HmdQuaternion_t lkneeQuat = quatFromFwdUp(lkFx, lkFy, lkFz, lkUx, lkUy, lkUz);
+                        float lkFz=lShinUz*0.4f+pelvFz*0.7f;
+                        vr::HmdQuaternion_t lkneeQuat = quatFromFwdUp(6,lkFx, lkFy, lkFz, lkUx, lkUy, lkUz);
 
                         const auto rThighDelta=vecOf(rhip,rknee);
                         float rkUx=rThighDelta.x,rkUy=rThighDelta.y,rkUz=rThighDelta.z;
-                        float rkFx=rShinDelta.x*0.4f+pelvFx*0.7f;
+                        float rkFx=rShinUx*0.4f+pelvFx*0.7f;
                         float rkFy=pelvFy*0.7f;
-                        float rkFz=rShinDelta.z*0.4f+pelvFz*0.7f;
-                        vr::HmdQuaternion_t rkneeQuat = quatFromFwdUp(rkFx, rkFy, rkFz, rkUx, rkUy, rkUz);
+                        float rkFz=rShinUz*0.4f+pelvFz*0.7f;
+                        vr::HmdQuaternion_t rkneeQuat = quatFromFwdUp(7,rkFx, rkFy, rkFz, rkUx, rkUy, rkUz);
 
                         const auto headP=pointOf(head), lhandP=pointOf(lhand), rhandP=pointOf(rhand);
                         float hx=headP.x,hy=headP.y,hz=headP.z;
@@ -2884,20 +2959,36 @@ static void KinectThread() {
 
                         const bool headMeasured = HasMeasuredHeadPosition(st_head == NUI_SKELETON_POSITION_TRACKED, hx, hy, hz);
                         if (headMeasured) {
-                            lastMeasuredRadarHeadMs = GetTickCount64(); lastRadarMirror=mirror; lastRadarCenterZ=g_kinectCenterZ.load();
-                            radarSkeleton.Observe({hx, hy, hz}, {lhx, lhy, lhz},
-                                st_lhand == NUI_SKELETON_POSITION_TRACKED, {rhx, rhy, rhz},
+                            lastMeasuredRadarHeadMs = GetTickCount64(); lastRadarMirror=mirror; lastRadarCenterZ=frameCenterZ;
+                            // Store physical floor-relative heights so FLOOR CLOSE matches the unshifted depth grid.
+                            radarSkeleton.Observe({hx, hy - heightOffset, hz}, {lhx, lhy - heightOffset, lhz},
+                                st_lhand == NUI_SKELETON_POSITION_TRACKED, {rhx, rhy - heightOffset, rhz},
                                 st_rhand == NUI_SKELETON_POSITION_TRACKED);
                         }
 
-                        if (g_hmd && headMeasured) g_hmd->UpdatePosition(hx, hy, hz);
+                        if(headMeasured) {
+                            // Role/mirror changes and pending physical camera motion must not be extrapolated.
+                            const auto velocity=headMotion.Observe(rawHead,floorBasis,mirror,skel.dwTrackingID,
+                                g_kinectTiltAngle.load(),!frameFlipped&&motionStableAtSample&&g_kinectTiltMailbox.MotionStable(),skeletonSampleMs);
+                            if(g_hmd) g_hmd->UpdatePosition(hx,hy,hz,velocity,skeletonSampleMs);
+                        } else {
+                            headMotion.Reset();if(g_hmd)g_hmd->HoldHeadVelocity();
+                        }
 
                         if (g_ctrlLeft) {
-                            if (st_lhand == NUI_SKELETON_POSITION_NOT_TRACKED) g_ctrlLeft->HoldPoseZeroVel();
+                            if (st_lhand == NUI_SKELETON_POSITION_NOT_TRACKED) {
+                                if(frameFlipped) g_ctrlLeft->InvalidatePoseBaseline();
+                                else g_ctrlLeft->HoldPoseZeroVel();
+                            }
+                            else if (frameFlipped) g_ctrlLeft->ResetPose(lhx, lhy, lhz, (float)lrot.w, (float)lrot.x, (float)lrot.y, (float)lrot.z);
                             else g_ctrlLeft->UpdatePose(lhx, lhy, lhz, (float)lrot.w, (float)lrot.x, (float)lrot.y, (float)lrot.z, st_lhand == NUI_SKELETON_POSITION_INFERRED);
                         }
                         if (g_ctrlRight) {
-                            if (st_rhand == NUI_SKELETON_POSITION_NOT_TRACKED) g_ctrlRight->HoldPoseZeroVel();
+                            if (st_rhand == NUI_SKELETON_POSITION_NOT_TRACKED) {
+                                if(frameFlipped) g_ctrlRight->InvalidatePoseBaseline();
+                                else g_ctrlRight->HoldPoseZeroVel();
+                            }
+                            else if (frameFlipped) g_ctrlRight->ResetPose(rhx, rhy, rhz, (float)rrot.w, (float)rrot.x, (float)rrot.y, (float)rrot.z);
                             else g_ctrlRight->UpdatePose(rhx, rhy, rhz, (float)rrot.w, (float)rrot.x, (float)rrot.y, (float)rrot.z, st_rhand == NUI_SKELETON_POSITION_INFERRED);
                         }
 
@@ -2953,7 +3044,7 @@ static void KinectThread() {
                         const bool jointMeasured[]={hipMeasured,chestMeasured,tracked(st_lfoot),tracked(st_rfoot),
                             tracked(st_lknee),tracked(st_rknee),tracked(st_lelbow),tracked(st_relbow)};
                         auto unmirrored=[&](const Vector4& p) {
-                            const auto v=floorBasis.Point({p.x,p.y,p.z},false,g_kinectCenterZ.load(),heightOffset);
+                            const auto v=floorBasis.Point({p.x,p.y,p.z},false,frameCenterZ,heightOffset);
                             return vrfusion::FbtPoint3{v.x,v.y,v.z};
                         };
                         vrfusion::FbtFrame pelvisFrame{},chestFrame{};
@@ -2986,22 +3077,24 @@ static void KinectThread() {
                                 if(applied) diagnostic.applied|=bit;
                                 if(!profile[jointIndex]||measured[jointIndex]||vrfusion::HasFbtOffset(offsets[jointIndex])||lastOffsets[jointIndex]!=offsets[jointIndex]) diagnostic.targets|=bit;
                             }
-                            placementChanged[jointIndex]=lastOffsets[jointIndex]!=offsets[jointIndex] || ((lastAppliedOffsets&bit)!=(diagnostic.applied&bit))
-                                || (vrfusion::HasFbtOffset(offsets[jointIndex])&&(lastRoleMirror!=mirror||lastRoleSwapped!=s_isFacingBack));
+                            placementChanged[jointIndex]=lastProfile[jointIndex]!=profile[jointIndex] ||
+                                lastOffsets[jointIndex]!=offsets[jointIndex] || ((lastAppliedOffsets&bit)!=(diagnostic.applied&bit))
+                                || lastRoleMirror!=mirror || lastRoleSwapped!=s_isFacingBack;
                         }
-                        lastOffsets=offsets; lastAppliedOffsets=diagnostic.applied; lastRoleMirror=mirror; lastRoleSwapped=s_isFacingBack;
+                        lastProfile=profile; lastOffsets=offsets; lastAppliedOffsets=diagnostic.applied; lastRoleMirror=mirror; lastRoleSwapped=s_isFacingBack;
                         const auto waistP=points[0], chestP=points[1], lfP=points[2], rfP=points[3],
                             lkP=points[4], rkP=points[5], leP=points[6], reP=points[7];
                         const auto configured=[&](size_t i){return vrfusion::HasFbtOffset(offsets[i]);};
                         const auto fresh=[&](size_t i){return (diagnostic.joints&(1u<<i))!=0;};
                         // A tracker placed on a proximal segment follows that segment's rotation.
                         auto makeProximalQuat = [&](size_t i, vr::HmdQuaternion_t legacy) {
-                            if (!measured[i]) return legacy;
+                            if (!measured[i]) {jointRollMemory[8+i]={};return legacy;}
                             const auto v=vecOf(proximal[i],joints[i]);
-                            return quatFromFwdUp(pelvFx, pelvFy, pelvFz,v.x,v.y,v.z);
+                            return quatFromFwdUp(8+i,pelvFx, pelvFy, pelvFz,v.x,v.y,v.z);
                         };
                         auto proximalQuat = [&](size_t i, vr::HmdQuaternion_t legacy) {
-                            return profile[i]?makeProximalQuat(i,legacy):legacy;
+                            if(!profile[i]) {jointRollMemory[8+i]={};return legacy;}
+                            return makeProximalQuat(i,legacy);
                         };
                         if(freezeCapturing) {
                             vrfusion::FbtFreezeFrame sample{};
@@ -3084,6 +3177,8 @@ static void KinectThread() {
                     g_kinectTracking = true;
                     lostFrames = 0;
                 } else {
+                    headMotion.Reset();if(g_hmd)g_hmd->HoldHeadVelocity();
+                    jointRollMemory={};sFallbackRight={1,0,0};
                     tiltUpFrames = 0;
                     tiltDownFrames = 0;
                     if (g_kinectAutoTilt.load() && !g_kinectTiltMailbox.Locked()) {
@@ -3178,12 +3273,9 @@ static void KinectThread() {
                                     coverage.Add(dx, depthMm);
                                     if (!floorFresh || player > 0 || !vrfusion::DepthInRadarRange(depthMm)) continue;
 
-                                    float z = depthMm * 0.001f;
-                                    float x = (dx - 160.0f) * z / 285.63f;
-                                    float y = (120.0f - dy) * z / 285.63f;
-
-                                    // Classify depth above the physical floor, not the avatar height offset.
-                                    const auto world=radarBasis.Point({x,y,z},radarMirror,centerZ,0.f);
+                                    // Classify the representative 2x2 depth cell above the physical floor,
+                                    // not the avatar height offset.
+                                    const auto world=radarBasis.Point(vrfusion::KinectRadarBlockPoint(dx,dy,depthMm),radarMirror,centerZ,0.f);
                                     float h=world.y,vrX=world.x,vrZ=world.z;
 
                                     // Map to 64x64 square grid: vrX in [-2.0, 2.0], vrZ in [-2.0, 2.0] (4m x 4m)
@@ -3487,9 +3579,9 @@ static void DriverCommandThread() {
             bool applied = dispatch.valid;
             if (dispatch.Is(Command::RECENTER_KINECT)) {
                 g_kinectCenterZ.store(g_lastHeadZ.load());
-                g_hmdYawCorrectionRad.store(0.0f);
+                ResetHmdYawCorrection();
             } else if (dispatch.Is(Command::RESET_YAW_FIX)) {
-                g_hmdYawCorrectionRad.store(0.0f);
+                ResetHmdYawCorrection();
             } else if (dispatch.Is(Command::KINECT_TILT_UP)) {
                 applied=g_kinectTiltMailbox.QueueRelative(3L,g_kinectTiltAngle.load());
             } else if (dispatch.Is(Command::KINECT_TILT_DOWN)) {

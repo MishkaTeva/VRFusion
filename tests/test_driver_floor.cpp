@@ -23,6 +23,8 @@ void measured_plane_is_upward_and_scale_independent() {
 
     assert(!vrfusion::NormalizeKinectFloor(0.0f, 0.0f, 0.0f, 2.0f, plane));
     assert(!vrfusion::NormalizeKinectFloor(0.0f, 0.0f, 1.0f, 1.0f, plane));
+    assert(!vrfusion::NormalizeKinectFloor(0.0f, 1.0f, 0.0f, -1.5f, plane)); // Reject overhead/ceiling planes.
+    assert(!vrfusion::NormalizeKinectFloor(0.0f, -1.0f, 0.0f, 1.5f, plane));
     assert(!vrfusion::NormalizeKinectFloor(0.0f, 1.0f, 0.0f, std::numeric_limits<float>::quiet_NaN(), plane));
     assert(near(vrfusion::CameraToFloorMeters(plane), 0.8f)); // Rejecting bad data leaves the last sample intact.
 }
@@ -96,6 +98,79 @@ void floor_basis_preserves_lengths_and_height_under_pitch_roll_and_mirror() {
         skeleton.Observe({aw.x,aw.y,aw.z},{bw.x,bw.y,bw.z},true,{0,0,0},false);
         assert(near(skeleton.DistanceSquared(radar.x,radar.z),0));
     }
+}
+
+void center_depth_and_head_velocity_use_level_coordinates() {
+    using namespace vrfusion;
+    // +27° pitch and -27° pitch: centerZ must be leveled depth, not raw camera Z.
+    for(float tilt:{-27.f,27.f}) {
+        const float angle=tilt*.01745329252f;
+        const float plane[4]={0,std::cos(angle),-std::sin(angle),1};
+        const auto basis=KinectFloorBasis::FromPlane(plane);
+        const FloorVec3 raw{0,.4f,2.f};float center=0;
+        assert(KinectCenterDepth(basis,raw,center));
+        assert(std::abs(center-2.f)>.03f);
+        assert(near(basis.Point(raw,false,center,0).z,0));
+        assert(!KinectCenterDepth(basis,{0,0,std::numeric_limits<float>::quiet_NaN()},center));
+        // 1 m/s right, 2 m/s raw depth; transform the vector (no origin translation).
+        KinectHeadMotion motion;
+        auto first=motion.Observe(raw,basis,false,1,27,true,1000);
+        assert(near(FloorDot(first,first),0));
+        FloorVec3 next{.033f,.4f,2.066f};
+        auto v=motion.Observe(next,basis,false,1,27,true,1033);
+        auto expected=basis.Vector({1,0,2},false);
+        assert(near(v.x,expected.x)&&near(v.y,expected.y)&&near(v.z,expected.z));
+        auto checkZero=[&](FloorVec3 point,bool mirror,std::uint32_t person,long poseTilt,bool stable,std::uint64_t time) {
+            auto value=motion.Observe(point,basis,mirror,person,poseTilt,stable,time);
+            assert(near(FloorDot(value,value),0));
+        };
+        checkZero(next,true,1,27,true,1066); // mirror change
+        checkZero(next,true,2,27,true,1099); // new skeleton ID
+        checkZero(next,true,2,26,true,1132); // motor changed
+        checkZero(next,true,2,26,false,1165); // motor pending
+        checkZero(next,true,2,26,true,1198); // new baseline after motor
+        checkZero(next,true,2,26,true,1298); // stale gap
+        checkZero({3,3,3},true,2,26,true,1331); // implausible spike
+        motion.Reset();checkZero(next,false,1,27,true,1364);
+        // Camera floor/center estimate can change even when measured raw head is still.
+        const auto other=KinectFloorBasis::FromPlane(nullptr);
+        v=motion.Observe(next,other,false,1,27,true,1397);
+        assert(near(FloorDot(v,v),0));
+    }
+}
+
+void head_velocity_rejected_points_do_not_seed_next_derivative() {
+    using namespace vrfusion;
+    const auto basis=KinectFloorBasis::FromPlane(nullptr);
+    KinectHeadMotion motion;
+    const auto obs=[&](float x,uint64_t t){return motion.Observe({x,0,2},basis,false,1,0,true,t).x;};
+    assert(near(obs(0,1000),0));
+    assert(near(obs(.18f,1033),0)); // 5.45 m/s rejected; old anchor .18 was wrong
+    assert(near(obs(.04f,1066),.04f/.066f)); // +.606, not -4.242 m/s
+    motion.Reset();assert(near(obs(0,2000),0));
+    assert(near(obs(.18f,2033),0)&&near(obs(.36f,2066),0));
+    assert(near(obs(.05f,2099),.05f/.099f));
+    motion.Reset();assert(near(obs(0,3000),0));
+    assert(near(obs(.18f,3033),0)&&near(obs(.36f,3066),0)&&near(obs(.54f,3099),0));
+    assert(near(obs(.04f,3132),0)); // expired accepted anchor; first clean sample seeds only
+    assert(near(obs(.073f,3165),1.f));
+    motion.Reset();assert(near(obs(0,4000),0));
+    assert(near(obs(.1f,4005),0)); // subminimum interval must not redefine anchor
+    assert(near(obs(.033f,4033),1.f));
+}
+
+void radar_block_centers_are_symmetric() {
+    using namespace vrfusion;
+    const auto a=KinectRadarBlockPoint(0,0,2000), b=KinectRadarBlockPoint(318,238,2000);
+    assert(near(a.x,-b.x)&&near(a.y,-b.y)&&near(a.z,2.f)&&near(b.z,2.f));
+    const auto l=KinectRadarBlockPoint(158,118,2000),r=KinectRadarBlockPoint(160,120,2000);
+    assert(near(l.x,-r.x)&&near(l.y,-r.y));
+    assert(near(r.x,2.f/285.63f)&&near(r.y,-2.f/285.63f));
+    double sumX=0,sumY=0;
+    for(int y=0;y<240;y+=2) for(int x=0;x<320;x+=2) {
+        const auto p=KinectRadarBlockPoint(x,y,2000);sumX+=p.x;sumY+=p.y;
+    }
+    assert(std::abs(sumX)<.001&&std::abs(sumY)<.001);
 }
 
 void radar_grid_edges_and_depth_gaps() {
@@ -213,6 +288,9 @@ int main() {
     storage_must_cover_the_last_padded_depth_row();
     measured_side_tilt_is_not_camera_pitch();
     floor_basis_preserves_lengths_and_height_under_pitch_roll_and_mirror();
+    center_depth_and_head_velocity_use_level_coordinates();
+    head_velocity_rejected_points_do_not_seed_next_derivative();
+    radar_block_centers_are_symmetric();
     radar_grid_edges_and_depth_gaps();
     radar_distances_ignore_only_unmeasured_hands();
     color_conversion_respects_padded_and_truncated_frames();

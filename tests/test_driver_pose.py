@@ -20,7 +20,10 @@ hmd = hmd[hmd.index("DriverPose_t GetPose() override"):].replace(" override", ""
 presence = section("    void RefreshPhonePresence(uint64_t nowMs)", "    void UpdatePosition(float px")
 flip = section("if (hmdHorizValid &&", "g_isFacingBack.store(s_isFacingBack);")
 raw_fwd = section("// Raw Kinect upper-body forward before swap,", "g_isFacingBack.store(s_isFacingBack);")
-yaw = section("if (g_autoYawDriftFix.load() &&", "// Helper: build full 3D orientation")
+yaw = section("if (g_autoYawDriftFix.load() &&", "const bool frameFlipped =")
+yaw_state = section("static std::mutex g_hmdYawCorrectionMutex;", "static std::atomic<bool>  g_isFacingBack")
+controller = section("class CVRFusionController", "class CVRFusionTracker")
+controller_updates = controller[controller.index("    void UpdatePosition(float x"):controller.index("    void UpdateFromXInput(")]
 frozen_pose = section("static bool TryFrozenFbtPose(size_t index,vr::DriverPose_t& pose) {", "// Caller holds the pose mutex.")
 fbt_persistence = section("static bool SaveFbtOffsets(", "static bool FbtDiagnosticFresh") + section("static void InvalidateFbtProfileWriteLocked(", "static std::atomic<bool>  g_kinectAutoTilt")
 pad_globals = section("static std::atomic<float> g_stickDeadzone", "static std::atomic<float> g_hapticStrength")
@@ -38,6 +41,7 @@ fixture = r'''
 #include <stdexcept>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <limits>
 #include <cstdint>
 #include <mutex>
@@ -210,7 +214,8 @@ static void testFrozenDriverEntryPoint() {
     g_running=false;assert(!TryFrozenFbtPose(0,p));g_running=true;g_fbtFreeze.Release();SyncFbtFreezeActiveLocked();
     assert(!TryFrozenFbtPose(0,p));assert(!TryFrozenDesktopPose(0,p));
 }
-static std::atomic<float> g_hmdYawCorrectionRad{0.0f}, g_neckOffsetMeters{0.0f};
+''' + yaw_state + r'''
+static std::atomic<float> g_neckOffsetMeters{0.0f};
 struct FakeHmd {
     using DriverPose_t = vr::DriverPose_t;
     std::mutex m_mutex;
@@ -221,6 +226,8 @@ struct FakeHmd {
         const auto &Last() const { return sample; }
     } m_imu;
     float m_px = 0.8f, m_py = 1.65f, m_pz = 1.2f;
+    vrfusion::FloorVec3 m_headVelocity{};
+    uint64_t m_headVelocityMs=0;
 ''' + hmd + r'''
 };
 
@@ -237,8 +244,10 @@ static void testHmdWorldAlignment() {
         assert(p.qWorldFromDriverRotation.w == 1 && p.qWorldFromDriverRotation.y == 0);
         assert(p.vecPosition[0] == h.m_px && p.vecPosition[1] == h.m_py && p.vecPosition[2] == h.m_pz);
         assert(near(p.qRotation.w, std::cos(yaw / 2.0)) && near(p.qRotation.y, std::sin(yaw / 2.0)));
-        assert(near(p.vecAngularVelocity[0], 2.0*std::cos(yaw) + 4.0*std::sin(yaw)));
-        assert(near(p.vecAngularVelocity[2], 4.0*std::cos(yaw) - 2.0*std::sin(yaw)));
+        // Runtime consumes body-local gyro. Rotating both world gyro and
+        // orientation by yaw correction must leave body velocity invariant.
+        assert(near(p.vecAngularVelocity[0],2.0));
+        assert(near(p.vecAngularVelocity[2],4.0));
         assert(p.vecAngularVelocity[1] == 3.0);
         double mag = 0.0;
         bool live = false;
@@ -250,13 +259,47 @@ static void testHmdWorldAlignment() {
         assert(near(p.vecPosition[1], h.m_py + 0.03));
         assert(near(p.vecPosition[2], h.m_pz - 0.09*std::cos(yaw)));
     }
+    // Fresh center velocity plus omega-cross-r (not confused with gyro coordinates).
+    g_hmdYawCorrectionRad=0.f;g_neckOffsetMeters=.09f;
+    h.m_headVelocity={.5f,.2f,-.1f};h.m_headVelocityMs=fixtureTickMs;
+    auto translated=h.GetPose();
+    const auto lever=vrfusion::HmdLeverArmVelocity({1,0,0,0},{2,3,4},.09f);
+    assert(near(translated.vecVelocity[0],.5+lever.x));
+    assert(near(translated.vecVelocity[1],.2+lever.y));
+    assert(near(translated.vecVelocity[2],-.1+lever.z));
+    h.m_imu.status=vrfusion::ImuPhase::Held;
+    translated=h.GetPose();
+    assert(near(translated.vecVelocity[0],.5)&&near(translated.vecVelocity[1],.2)&&near(translated.vecVelocity[2],-.1));
+    h.m_imu.status=vrfusion::ImuPhase::Live;
+    fixtureTickMs+=vrfusion::KinectHeadMotion::kFreshMs;
+    translated=h.GetPose();
+    assert(near(translated.vecVelocity[0],lever.x)&&near(translated.vecVelocity[1],lever.y)&&near(translated.vecVelocity[2],lever.z));
+    fixtureTickMs-=vrfusion::KinectHeadMotion::kFreshMs;
+    h.m_headVelocity={};h.m_headVelocityMs=0;
     // Non-commuting rotations: pitch first in phone space, then yaw into VR space.
     h.m_imu.sample.qw = h.m_imu.sample.qx = float(std::sqrt(0.5));
     g_hmdYawCorrectionRad = halfPi;
     auto mixed = h.GetPose();
+    assert(near(mixed.vecAngularVelocity[0],2.)&&near(mixed.vecAngularVelocity[1],4.)&&near(mixed.vecAngularVelocity[2],-3.));
     assert(near(mixed.vecPosition[0], h.m_px + 0.03));
     assert(near(mixed.vecPosition[1], h.m_py + 0.09));
     assert(near(mixed.vecPosition[2], h.m_pz));
+    // Replicate #1768 synthetic wire: body pitch +X at yaw 0/90/180
+    // is encoded in WORLD as +X/-Z/-X respectively, but every submit is +X.
+    for(double yaw:{0.,1.5707963267948966,3.141592653589793}) {
+        h.m_imu.sample.qw=float(std::cos(yaw/2));h.m_imu.sample.qx=0;
+        h.m_imu.sample.qy=float(std::sin(yaw/2));h.m_imu.sample.qz=0;
+        h.m_imu.sample.gx=float(2*std::cos(yaw));h.m_imu.sample.gy=0;h.m_imu.sample.gz=float(-2*std::sin(yaw));
+        g_hmdYawCorrectionRad=0.f;
+        const auto predicted=h.GetPose();
+        assert(near(predicted.vecAngularVelocity[0],2.)&&near(predicted.vecAngularVelocity[1],0.)&&near(predicted.vecAngularVelocity[2],0.));
+        // Lever velocity remains in world; independent omega x r evaluation.
+        const double rx=-.09*std::sin(yaw),rz=-.09*std::cos(yaw),ry=.03;
+        const double gx=2*std::cos(yaw),gz=-2*std::sin(yaw);
+        assert(near(predicted.vecVelocity[0],-gz*ry));
+        assert(near(predicted.vecVelocity[1],gz*rx-gx*rz));
+        assert(near(predicted.vecVelocity[2],gx*ry));
+    }
     h.m_imu.status = vrfusion::ImuPhase::Held;
     auto p = h.GetPose();
     assert(p.poseIsValid && p.vecAngularVelocity[0] == 0 && p.vecAngularVelocity[2] == 0);
@@ -350,6 +393,13 @@ static void testPose() {
     FixtureClock::step(10);
     rot.FillPose(output);
     assert(output.qRotation.y > expectedY0 && output.qRotation.y < 1.0);
+    // Inferred spike (>maxVel) damps position instead of jumping 100%.
+    FixturePoseInterpolator inf;
+    inf.OnKinectSample(0, 1, 2, identity, false, true, 6);
+    FixtureClock::step(33);
+    inf.OnKinectSample(0.8f, 1, 2, identity, true, true, 6);
+    inf.FillPose(output);
+    assert(near(output.vecPosition[0], 0.2f) && near(output.vecVelocity[0], 0));
 }
 
 struct FacingFixture {
@@ -435,7 +485,8 @@ float yawStep(float correction, float inputBodyYaw, float inputHmdYaw, float hmd
               bool tracked = true, bool s_isFacingBack = false, bool enabled = true,
               bool hmdLive = true) {
     const auto previousCorrection=g_hmdYawCorrectionRad.exchange(correction);
-    std::atomic<bool> g_autoYawDriftFix{enabled};
+    g_autoYawDriftFix.store(enabled);
+    const auto hmdYawEpoch=SnapshotHmdYawCorrection().epoch;
     constexpr int NUI_SKELETON_POSITION_TRACKED = 1;
     const int st_lsh = 1, st_rsh = 1, st_head = int(tracked);
     struct Point { float x, y = 0, z = 0; };
@@ -448,6 +499,23 @@ float yawStep(float correction, float inputBodyYaw, float inputHmdYaw, float hmd
     const float hmdUnitX = -std::sin(inputHmdYaw), hmdUnitZ = -std::cos(inputHmdYaw);
 ''' + yaw + r'''
     return g_hmdYawCorrectionRad.exchange(previousCorrection);
+}
+static void testYawEpoch() {
+    FakeHmd h;
+    ResetHmdYawCorrection();
+    const auto initial=SnapshotHmdYawCorrection();
+    assert(TryIntegrateHmdYawCorrection(initial.epoch,.15f));
+    double mag=0;bool live=false;uint64_t observed=0;
+    const auto corrected=h.GetRawRotation(mag,live,&observed);
+    assert(observed==initial.epoch&&corrected.y!=0);
+    std::thread resetter([]{ResetHmdYawCorrection();});resetter.join();
+    const auto reset=SnapshotHmdYawCorrection();
+    assert(reset.radians==0&&reset.epoch!=observed);
+    assert(!TryIntegrateHmdYawCorrection(observed,.15f));
+    assert(SnapshotHmdYawCorrection().radians==0);
+    const auto fresh=h.GetRawRotation(mag,live,&observed);
+    assert(fresh.y==0&&observed==reset.epoch&&TryIntegrateHmdYawCorrection(observed,.15f));
+    ResetHmdYawCorrection();
 }
 static void testYaw() {
     assert(yawStep(0, 0.15f, 0.0f) > 0);
@@ -645,6 +713,33 @@ static void testKinectTiltMailbox() {
     assert(angle.load()==0);
     RecordKinectTiltCommandResult(angle,12,true);
     assert(angle.load()==12);
+    // Queue/lock state and the physical in-flight generation are distinct.
+    assert(mailbox.MotionStable());
+    assert(mailbox.QueueManual(20)&&!mailbox.MotionStable());
+    const auto dispatch=mailbox.Claim();assert(mailbox.BeginDispatch(dispatch));
+    mailbox.SetLocked(true); // Pending is dropped, motor is NOT stopped.
+    assert(mailbox.Pending()==-999&&!mailbox.MotionStable());
+    assert(!mailbox.BeginDispatch(dispatch));
+    mailbox.SetLocked(false);
+    assert(!mailbox.QueueAuto(0)); // unlocked but prior physical operation active
+    assert(mailbox.QueueManual(-12)&&!mailbox.MotionStable());
+    const auto newer=mailbox.Claim();
+    assert(!mailbox.BeginDispatch(newer)); // old hardware operation still settling
+    mailbox.Complete(dispatch);
+    assert(mailbox.Pending()==-12&&!mailbox.MotionStable());
+    assert(mailbox.BeginDispatch(newer));
+    mailbox.Complete(dispatch); // stale completion cannot retire new active generation
+    mailbox.SetLocked(true);
+    assert(mailbox.Pending()==-999&&!mailbox.MotionStable());
+    // Actual worker calls Complete after its settle/readback, including failed SDK sends.
+    RecordKinectTiltCommandResult(angle,-12,false);
+    assert(angle.load()==12&&!mailbox.MotionStable());
+    mailbox.Complete(newer);assert(mailbox.MotionStable());
+    mailbox.SetLocked(false);assert(mailbox.QueueAuto(0));mailbox.Complete(mailbox.Claim());
+    mailbox.SetLocked(false);assert(mailbox.QueueManual(7));
+    const auto dropped=mailbox.Claim();mailbox.SetLocked(true);
+    assert(!mailbox.BeginDispatch(dropped)&&mailbox.MotionStable()); // canceled BEFORE dispatch
+    mailbox.SetLocked(false);
 }
 
 static void testMirrorReadinessAndVsyncFallback() {
@@ -706,8 +801,10 @@ static void testSynchronizedTimerAndWorkerRestart() {
 
     const auto up=ElbowUpHint(.2f,.3f,.4f,.8f,-.6f);
     const auto yawed=ElbowUpHint(.4f,.3f,-.2f,-.6f,-.8f);
-    assert(near(up.x,.32)&&near(up.y,.65)&&near(up.z,.31));
+    const float norm=std::sqrt(.2f*.2f+.3f*.3f+.4f*.4f);
+    assert(near(up.x,(.2f/norm)*.35f+.8f*.15f)&&near(up.y,(.3f/norm)*.35f+.65f)&&near(up.z,(.4f/norm)*.35f-.6f*.15f));
     assert(near(yawed.x,up.z)&&near(yawed.y,up.y)&&near(yawed.z,-up.x));
+    assert(ElbowUpHint(0,-1,0,0,0).y>0.29f); // Overhead reach never cancels or inverts world-up.
 }
 
 static std::mutex g_imuSessionMutex;
@@ -913,6 +1010,19 @@ static void testTrackerAcceptance() {
     assert(tracker.m_tracked&&tracker.m_xyzLastMeasured==298);
     at(331);tracker.UpdatePose(0,0,0,zero,true,false,true,true);
     assert(!tracker.m_tracked&&tracker.m_xyzLastMeasured==0);
+    // The common nonleg path serves waist, chest and BOTH elbows. A small
+    // user placement change otherwise yields fake linear/rotational velocity.
+    for(int joint:{0,1,6,7}) {
+        FixtureTrackerUpdates role;
+        const uint64_t t=1000+uint64_t(joint)*100;
+        at(t);role.UpdatePose(0,0,0,identity,true);
+        at(t+33);role.UpdatePose(.03f,0,0,identity,true);
+        assert(role.m_interp.vel[0]>0);
+        at(t+66);role.UpdatePose(.12f,0,0,{0,0,1,0},true,false,true,false);
+        assert(role.m_interp.currPos[0]==.12f&&role.m_interp.vel[0]==0&&role.m_interp.holdRotVel);
+        assert(role.m_interp.currQuat.y==1&&role.m_interp.prevQuat.y==1&&role.m_interp.outlierFrames==0);
+        role.InvalidateOffsetPose();assert(!role.m_tracked&&!role.m_interp.initialized);
+    }
 
     FixtureTrackerUpdates leg;
     at(400);leg.UpdateMeasuredLeg(400,true,0,0,0,identity,false,true);
@@ -936,7 +1046,182 @@ static void testTrackerAcceptance() {
     assert(leg.m_xyzLastMeasured==565);
     leg.seated=true;at(598);leg.UpdateMeasuredLeg(598,true,2,0,0,identity,false,true);
     assert(leg.m_xyzLastMeasured==565 && leg.m_leg.Phase(598)==KinectLegPhase::Missing);
+    // All four leg roles share the clear -> Missing -> Reset entry point.
+    for(int joint:{2,3,4,5}) {
+        FixtureTrackerUpdates role;
+        const uint64_t t=2000+uint64_t(joint)*100;
+        at(t);role.UpdateMeasuredLeg(t,true,0,0,0,identity);
+        at(t+33);role.UpdateMeasuredLeg(t+33,true,.03f,0,0,identity);
+        assert(role.m_interp.vel[0]>0);
+        at(t+66);role.UpdateMeasuredLeg(t+66,true,.12f,0,0,{0,0,1,0},true);
+        assert(role.m_leg.Phase(t+66)==KinectLegPhase::Measured);
+        assert(role.m_interp.currPos[0]==.12f&&role.m_interp.vel[0]==0&&role.m_interp.holdRotVel);
+        assert(role.m_interp.currQuat.y==1&&role.m_interp.prevQuat.y==1&&role.m_interp.outlierFrames==0);
+        role.InvalidateOffsetPose();assert(role.m_leg.Phase(t+66)==KinectLegPhase::Missing);
+    }
 }
+static vrfusion::FbtPoint3 RotateFixture(vr::HmdQuaternion_t q,vrfusion::FbtPoint3 v) {
+    using namespace vrfusion;
+    const FbtPoint3 axis{float(q.x),float(q.y),float(q.z)};
+    const auto t=FbtMul(FbtCross(axis,v),2.f);
+    return FbtAdd(v,FbtAdd(FbtMul(t,float(q.w)),FbtCross(axis,t)));
+}
+static double QuatDeltaDeg(vr::HmdQuaternion_t a,vr::HmdQuaternion_t b) {
+    const double dot=std::abs(a.w*b.w+a.x*b.x+a.y*b.y+a.z*b.z);
+    return 2.0*std::acos(std::clamp(dot,0.0,1.0))*57.29577951308232;
+}
+struct FixtureController {
+    std::mutex m_mutex;
+    FixturePoseInterpolator m_interp;
+''' + controller_updates + r'''
+};
+static void testControllerFlipMissing() {
+    FixtureController c;
+    c.UpdatePose(0,0,0,1,0,0,0);FixtureClock::step(33);
+    c.UpdatePose(.03f,0,0,1,0,0,0);
+    assert(c.m_interp.vel[0]>0);
+    c.InvalidatePoseBaseline(); // mirror/role flip while no hand measurement
+    assert(!c.m_interp.initialized&&c.m_interp.vel[0]==0&&c.m_interp.outlierFrames==0);
+    FixtureClock::step(66);c.UpdatePose(.33f,0,0,0,0,1,0);
+    assert(c.m_interp.currPos[0]==.33f&&c.m_interp.vel[0]==0&&c.m_interp.currQuat.y==1&&c.m_interp.prevQuat.y==1);
+    c.ResetPose(.9f,0,0,0,0,0,0); // invalid reset cannot keep OLD coordinate frame baseline
+    assert(!c.m_interp.initialized&&c.m_interp.vel[0]==0);
+}
+static void testForwardUpPoleContinuity() {
+    using namespace vrfusion;
+    FbtPoint3 trusted{1,0,0};
+    assert(UpdateTrustedPelvisRight({.2f,0,.2f},trusted));
+    const auto prior=trusted;
+    assert(!UpdateTrustedPelvisRight({0,.03f,0},trusted));
+    assert(near(FbtDot(prior,trusted),1.));
+    assert(!UpdateTrustedPelvisRight({.3f,std::numeric_limits<float>::quiet_NaN(),0},trusted));
+    assert(near(FbtDot(prior,trusted),1.));
+    constexpr double rad=.01745329251994329577;
+    double maxCore=0,maxTransition=0,maxSeam=0;
+    for(bool mirror:{false,true}) for(int sign:{-1,1}) for(bool reverse:{false,true}) {
+        FwdUpRollMemory memory{}; vr::HmdQuaternion_t previous{}; bool seen=false;
+        for(int i=0;i<=700;i++) {
+            // Sweep both poles and through the complete transition (55..125 degrees),
+            // exercising opposite Right vectors and reversing direction as well.
+            const double degrees=reverse?125.-i*.1:55.+i*.1;
+            const double pitch=sign*degrees*rad;
+            const FbtPoint3 f{0,float(std::sin(pitch)),float(-std::cos(pitch))};
+            // Mirror X, and invert the anatomical right sign to keep det=+1.
+            const FbtPoint3 anatomicalRight{1,0,0};
+            const auto q=MakeQuatFromForwardUp(f,{0,mirror?2.f:1.f,0},anatomicalRight,memory);
+            auto unit=q;assert(NormalizePoseQuat(unit));
+            const auto actualFwd=RotateFixture(q,{0,0,-1});
+            assert(FbtDot(f,actualFwd)>.99999f);
+            const auto actualRight=RotateFixture(q,{1,0,0});
+            if(degrees>=80&&degrees<=100) assert(FbtDot(actualRight,anatomicalRight)>.99999f);
+            if(seen) {
+                const auto change=QuatDeltaDeg(previous,q);
+                maxTransition=std::max(maxTransition,change);
+                if(degrees>80.11&&degrees<99.89) maxCore=std::max(maxCore,change);
+            }
+            previous=q;seen=true;
+        }
+        // Far from pole, preserve the original right/up basis exactly, including
+        // for oblique UpHint and nonunit vectors.
+        for(int angle=0;angle<360;angle++) {
+            const float dx=float(std::sin(angle*rad)),dz=float(-std::cos(angle*rad));
+            const FbtPoint3 f{mirror?-dx:dx,0,dz},u{0,3.f,.1f};
+            const auto r=FbtCross(f,u),up=FbtCross(FbtMul(f,-1),r);
+            const auto q=MakeQuatFromForwardUp(FbtMul(f,2.f),u,{1,0,0},memory);
+            const auto expected=MakeQuatFromAxes(r.x,r.y,r.z,up.x,up.y,up.z);
+            assert(QuatDeltaDeg(q,expected)<.03);
+        }
+        // Circle a pole at a fixed 25-degree separation. Crossing atan2's ±pi
+        // branch IN the transition must not introduce a roll jump.
+        memory={};seen=false;
+        for(int i=0;i<=3600;i++) {
+            const double az=i*.1*rad;
+            const float s=float(std::sin(25*rad)),c=float(std::cos(25*rad));
+            const FbtPoint3 f{s*float(std::sin(az)),sign*c,s*float(-std::cos(az))};
+            const auto q=MakeQuatFromForwardUp(f,{0,1,0},{1,0,0},memory);
+            if(seen)maxSeam=std::max(maxSeam,QuatDeltaDeg(previous,q));
+            previous=q;seen=true;
+        }
+    }
+    assert(maxCore<.12&&maxTransition<1.6&&maxSeam<.3);
+    std::printf("zenith core max=%.6f deg, complete transition max=%.6f deg, azimuth seam max=%.6f deg\n",maxCore,maxTransition,maxSeam);
+    // Multi-turn rings at inner, mid and outer blend strengths, followed by
+    // radial approach to exact fallback and exit to exact ordinary basis.
+    double maxMulti=0,maxRing=0,maxRadial=0;
+    for(double cone:{12.1,15.,20.,25.,30.,34.9}) for(int turn:{-1,1}) {
+        FwdUpRollMemory winding{};vr::HmdQuaternion_t prev{};bool has=false;
+        auto step=[&](double angle,double az,bool ring) {
+            const FbtPoint3 f{float(std::sin(angle*rad)*std::sin(az*rad)),float(std::cos(angle*rad)),float(-std::sin(angle*rad)*std::cos(az*rad))};
+            const auto q=MakeQuatFromForwardUp(f,{0,1,0},{1,0,0},winding);
+            assert(FbtDot(RotateFixture(q,{0,0,-1}),f)>.99999f);
+            if(winding.blending) {
+                assert(std::abs(winding.theta)<=3.141592653589794&&std::abs(winding.alpha)<=3.141592653589794);
+                if(winding.blend<=.5)assert(std::abs(winding.theta)<=6.283185307179587*winding.blend+1e-10);
+                else assert(std::abs(std::remainder(winding.theta-winding.alpha,6.283185307179586))<=6.283185307179587*(1.-winding.blend)+1e-10);
+            }
+            if(has) {const auto delta=QuatDeltaDeg(prev,q);maxMulti=std::max(maxMulti,delta);
+                if(ring)maxRing=std::max(maxRing,delta);else maxRadial=std::max(maxRadial,delta);}
+            prev=q;has=true;
+        };
+        for(int i=0;i<=10800;i++)step(cone,turn*i*.1,true);
+        for(double a=cone-.1;a>12.;a-=.1)step(a,0,false);
+        step(12,0,false);step(11.9,0,false);
+        assert(FbtDot(RotateFixture(prev,{1,0,0}),{1,0,0})>.99999f);
+        for(int i=120;i<=351;i++)step(i*.1,0,false);
+        assert(!winding.blending);
+    }
+    std::printf("multi-turn max=%.6f deg, ring=%.6f deg, radial=%.6f deg\n",maxMulti,maxRing,maxRadial);
+    assert(maxMulti<3.0&&maxRing<.5&&maxRadial<3.0);
+    // Degenerate/missing UpHint and anatomical axis still return a finite proper frame.
+    FwdUpRollMemory memory{};
+    auto q=MakeQuatFromForwardUp({0,1,0},{0,0,0},{0,1,0},memory);
+    assert(NormalizePoseQuat(q)&&vrfusion::FbtDot(RotateFixture(q,{0,0,-1}),{0,1,0})>.99999f);
+}
+
+static void testTrustedParallelPole() {
+    using namespace vrfusion;
+    // Real controller UpHint formula with a normalized upper arm and -Z pelvis.
+    // Its direction can coincide with a confidently tracked hip delta: .31 m
+    // measured span has >.14m horizontal width, so confidence alone is insufficient.
+    const FbtPoint3 hint{.35f,.65f,-.1f};
+    const float hlen=std::hypot(hint.x,hint.y,hint.z);
+    FbtPoint3 anatomical{};assert(UpdateTrustedPelvisRight(FbtMul(hint,.31f/hlen),anatomical));
+    FbtPoint3 tangent{};assert(FbtUnit(FbtCross(anatomical,{0,0,1}),tangent,.1f,1.1f));
+    const auto tangent2=FbtCross(anatomical,tangent);
+    constexpr double rad=.01745329251994329577;
+    double maxCross=0,maxCore=0,maxRing=0;
+    for(int poleSign:{-1,1}) for(int direction:{-1,1}) for(int bearing:{0,45,90,135,180,225,270,315}) {
+        FwdUpRollMemory m{};vr::HmdQuaternion_t prev{};bool has=false;
+        const auto axis=FbtAdd(FbtMul(tangent,float(std::cos(bearing*rad))),FbtMul(tangent2,float(std::sin(bearing*rad))));
+        for(int i=0;i<=700;i++) {
+            const double degrees=direction*(-35.+i*.1);
+            const auto f=FbtAdd(FbtMul(anatomical,float(poleSign*std::cos(degrees*rad))),FbtMul(axis,float(std::sin(degrees*rad))));
+            const auto q=MakeQuatFromForwardUp(f,hint,anatomical,m);
+            assert(FbtDot(RotateFixture(q,{0,0,-1}),f)>.99999f);
+            if(has){const double step=QuatDeltaDeg(prev,q);maxCross=std::max(maxCross,step);
+                if(std::abs(degrees)<1.9)maxCore=std::max(maxCore,step);}
+            prev=q;has=true;
+        }
+        // Double/triple winding around anatomical axis at varying separations;
+        // independent secondary phase must remain bounded and continuous.
+        for(double cone:{2.1,5.,12.,19.,25.}) {
+            m={};has=false;
+            for(int i=0;i<=10800;i++) {
+                const double az=(bearing+direction*i*.1)*rad;
+                const auto lateral=FbtAdd(FbtMul(tangent,float(std::cos(az))),FbtMul(tangent2,float(std::sin(az))));
+                const auto f=FbtAdd(FbtMul(anatomical,float(poleSign*std::cos(cone*rad))),FbtMul(lateral,float(std::sin(cone*rad))));
+                const auto q=MakeQuatFromForwardUp(f,hint,anatomical,m);
+                assert(FbtDot(RotateFixture(q,{0,0,-1}),f)>.99999f);
+                if(m.fallbackPhase.blending)assert(std::abs(m.fallbackPhase.theta)<=3.141592653589794);
+                if(has)maxRing=std::max(maxRing,QuatDeltaDeg(prev,q));
+                prev=q;has=true;
+            }
+        }
+    }
+    std::printf("trusted anatomical parallel pole crossing max=%.6f deg, core=%.6f deg, multi-turn ring=%.6f deg\n",maxCross,maxCore,maxRing);
+    assert(maxCore<.15&&maxCross<4.0&&maxRing<.6);
+}
+
 static void testPoseValidation() {
     const vr::HmdQuaternion_t identity{1,0,0,0}, zero{0,0,0,0};
     const float nan=std::numeric_limits<float>::quiet_NaN();
@@ -988,13 +1273,13 @@ static void testMeasuredKinectLeg() {
         assert(output.qRotation.w == expected.qRotation.w && output.qRotation.y == expected.qRotation.y);
     }
 
-    // Negative control: old inferred input replaces the knee coordinates outright.
+    // Legacy interpolator damps inferred spikes (> maxVel) to 25% of the jump.
     at(165);
     current.FillPose(expected);
     legacy.OnKinectSample(0.08f, 0.74f, 0.30f, identity, true, true, 4.5f);
     vr::DriverPose_t old{};
     legacy.FillPose(old);
-    assert(old.vecPosition[1] - expected.vecPosition[1] > 0.27); // Plausible 28 cm inferred leap.
+    assert(old.vecPosition[1] - expected.vecPosition[1] > 0.06 && old.vecPosition[1] - expected.vecPosition[1] < 0.08); // Damped 25% of 28 cm inferred spike.
     otherLeg.Update(other, 165, true, true, -0.07f, 0.46f, 0.30f, identity);
     leg.Update(current, 165, true, false, 0.08f, 0.74f, 0.30f, identity);
     leg.FillPose(current, output, 165, true);
@@ -1056,8 +1341,8 @@ static void testMeasuredKinectLeg() {
 int main() {
     testHmdWorldAlignment(); testFbtPersistenceWithoutPoseLock(); testFrozenDriverEntryPoint();
     testKinectSilenceExpiresWithoutEmptyFrames();
-    testPose(); testFlip(); testMirrorFacingAndHypot(); testFacingNeedsFreshImu(); testYaw();
-    testPhoneSceneRate(); testPhoneCaptureAge(); testPresenceEntry(); testPhoneStandby(); testPhoneActivityAndHeadTranslation(); testMeasuredKinectLeg(); testPoseValidation(); testTrackerAcceptance();
+    testPose(); testFlip(); testMirrorFacingAndHypot(); testFacingNeedsFreshImu(); testYaw(); testYawEpoch();
+    testPhoneSceneRate(); testPhoneCaptureAge(); testPresenceEntry(); testPhoneStandby(); testPhoneActivityAndHeadTranslation(); testMeasuredKinectLeg(); testForwardUpPoleContinuity(); testTrustedParallelPole(); testControllerFlipMissing(); testPoseValidation(); testTrackerAcceptance();
     testPadInputSourceChanges(); testKinectTiltMailbox(); testSynchronizedTimerAndWorkerRestart(); testMirrorReadinessAndVsyncFallback(); testDisplayLeaseDispatch();
 }
 '''
@@ -1075,6 +1360,30 @@ class DriverPoseTests(unittest.TestCase):
         kinect = section("static void KinectThread()", "static void DriverCommandThread()")
         self.assertIn("if (skeletonWait == WAIT_FAILED) Sleep(40);", kinect)
         self.assertLess(kinect.index("if (skeletonWait == WAIT_FAILED)"), kinect.index("auto nowRadar"))
+
+    def test_math_lifecycle_wiring(self):
+        start = src.index("placementChanged[jointIndex]=")
+        end = src.index("lastProfile=profile;", start)
+        changed = src[start:end]
+        self.assertIn("lastProfile[jointIndex]!=profile[jointIndex]", changed)
+        self.assertIn("lastRoleMirror!=mirror || lastRoleSwapped!=s_isFacingBack", changed)
+        updates = section("                        if (g_trackerWaist) {", "                            if(g_fbtOffsetRevision==offsetRevision)")
+        for joint in (0, 1, 6, 7):
+            self.assertIn(f"placementChanged[{joint}],configured({joint})", updates)
+            self.assertIn(f"(configured({joint})||placementChanged[{joint}])&&!fresh({joint})", updates)
+        self.assertIn("placementChanged[i],configured(i)", updates)
+        self.assertIn("(configured(i)||placementChanged[i])&&!fresh(i)", updates)
+        elevation = section("static void KinectElevationThread", "static void KinectThread")
+        self.assertLess(elevation.index("BeginDispatch(requested)"), elevation.index("SafeSetElevation(sensor, target)"))
+        self.assertLess(elevation.index("SafeGetElevation(sensor, &phys)"), elevation.index("Complete(requested)"))
+        self.assertIn("motionStableAtSample&&g_kinectTiltMailbox.MotionStable()", src)
+        self.assertIn("jointRollMemory={};sFallbackRight={1,0,0};", src)
+        hips = section("const auto hipRight=vecOf(rhip,lhip)", "// 2. Chest")
+        self.assertLess(hips.index("if (hipConf > 0.5f)"), hips.index("UpdateTrustedPelvisRight"))
+        self.assertEqual(src.count("if(frameFlipped) g_ctrlLeft->InvalidatePoseBaseline();"),1)
+        self.assertEqual(src.count("if(frameFlipped) g_ctrlRight->InvalidatePoseBaseline();"),1)
+        self.assertIn("GetRawRotation(hmdGyroMag,hmdLive,&hmdYawEpoch)", src)
+        self.assertIn("TryIntegrateHmdYawCorrection(hmdYawEpoch,yawErr)", src)
 
     def test_isolated_driver_pose(self):
         compiler = os.environ.get("CXX") or next(

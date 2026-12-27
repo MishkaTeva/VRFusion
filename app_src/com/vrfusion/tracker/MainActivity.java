@@ -140,7 +140,12 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     private long lastOrbitShiftTime = 0;
     private long videoActiveStartTime = 0;
     private long hudHideTime = 0;
-    private float lastStillYaw = 0, lastStillPitch = 0;
+    private float lastStillYaw = 0, lastStillPitch = 0, lastStillRoll = 0;
+    private static float wrap180(float deg) {
+        float d = (deg + 180f) % 360f;
+        if (d < 0f) d += 360f;
+        return d - 180f;
+    }
     private long lastMoveTime = 0;
     private final VideoSession.Brightness brightness = new VideoSession.Brightness();
 
@@ -920,11 +925,15 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         }
 
         // 3. Anti-OLED Stillness Dimmer (headset put on table)
-        float dyaw = Math.abs(VRFusionService.yawDeg - lastStillYaw);
-        float dpitch = Math.abs(VRFusionService.pitchDeg - lastStillPitch);
-        if (dyaw > 1.0f || dpitch > 1.0f) {
-            lastStillYaw = VRFusionService.yawDeg;
-            lastStillPitch = VRFusionService.pitchDeg;
+        float curYaw = VRFusionService.yawDeg, curPitch = VRFusionService.pitchDeg, curRoll = VRFusionService.rollDeg;
+        boolean poseFinite = Float.isFinite(curYaw) && Float.isFinite(curPitch) && Float.isFinite(curRoll);
+        float dyaw = poseFinite ? Math.abs(wrap180(curYaw - lastStillYaw)) : 0f;
+        float dpitch = poseFinite ? Math.abs(curPitch - lastStillPitch) : 0f;
+        float droll = poseFinite ? Math.abs(wrap180(curRoll - lastStillRoll)) : 0f;
+        if (poseFinite && (dyaw > 1.0f || dpitch > 1.0f || droll > 1.0f)) {
+            lastStillYaw = curYaw;
+            lastStillPitch = curPitch;
+            lastStillRoll = curRoll;
             lastMoveTime = now;
             brightness.setDimmed(false);
         } else {
@@ -1978,8 +1987,9 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         ensureDiscovery(); // handles an overlapping visible Activity returning to the foreground
         videoResumed = true;
         lastMoveTime = SystemClock.elapsedRealtime();
-        lastStillYaw = VRFusionService.yawDeg;
-        lastStillPitch = VRFusionService.pitchDeg;
+        if (Float.isFinite(VRFusionService.yawDeg)) lastStillYaw = VRFusionService.yawDeg;
+        if (Float.isFinite(VRFusionService.pitchDeg)) lastStillPitch = VRFusionService.pitchDeg;
+        if (Float.isFinite(VRFusionService.rollDeg)) lastStillRoll = VRFusionService.rollDeg;
         brightness.setDimmed(false);
         startVideoReceiver();
         applyDisplaySettings();

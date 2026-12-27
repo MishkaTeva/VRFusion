@@ -63,6 +63,142 @@ inline vr::HmdQuaternion_t MakeQuatFromAxes(
     return q;
 }
 
+// Caller only supplies confidently tracked, laterally separated hip joints.
+// Invalid/degenerate data never replaces the last trusted anatomical right.
+inline bool UpdateTrustedPelvisRight(vrfusion::FbtPoint3 measured,vrfusion::FbtPoint3& trusted) {
+    const float len=std::hypot(measured.x,measured.y,measured.z);
+    if(!std::isfinite(len)||len<1e-4f||std::hypot(measured.x,measured.z)<=.14f)return false;
+    trusted=vrfusion::FbtMul(measured,1.f/len);return true;
+}
+
+// Only the roll around the primary forward axis is underdetermined at a
+// pole. Retain the emitted roll and the previous hint phase per joint, both
+// bounded on the circle. An unwrapped turn count times blend would amplify
+// radial changes after repeated revolutions; wrapping it before multiplication
+// instead would snap at ±pi. Incremental transport avoids both failures.
+struct BoundedRollPhase {
+    bool blending=false;
+    double alpha=0,theta=0,blend=0;
+};
+struct FwdUpRollMemory : BoundedRollPhase {
+    vrfusion::FbtPoint3 right{},fallbackAnchor{};
+    bool hasRight=false,hasFallbackAnchor=false;
+    BoundedRollPhase fallbackPhase{};
+};
+
+inline double BlendBoundedRoll(BoundedRollPhase& memory,double alpha,double blend) {
+    constexpr double twoPi=6.2831853071795864769;
+    const auto wrap=[](double angle){return std::remainder(angle,6.2831853071795864769);};
+    double theta=alpha*blend;
+    if(memory.blending) {
+        // Move the previously emitted roll by the shortest hint-phase
+        // increment. No cumulative winding counter is ever retained.
+        theta=wrap(memory.theta+(memory.blend+blend)*.5*wrap(alpha-memory.alpha));
+        // As the radial blend goes inward/outward, reduce the residual
+        // to that boundary proportionally to remaining radial distance.
+        if(blend<memory.blend && memory.blend>0.)
+            theta+=wrap(-theta)*(memory.blend-blend)/memory.blend;
+        else if(blend>memory.blend && memory.blend<1.)
+            theta+=wrap(alpha-theta)*(blend-memory.blend)/(1.-memory.blend);
+        // A shrinking angular cone at each endpoint bounds the residual
+        // even after arbitrarily many loops near the pole/regular edge.
+        // Use the previous residual branch when staying in one half;
+        // otherwise principal wrapping could jump across the clamp seam.
+        if(blend<=.5) {
+            const double limit=twoPi*blend;
+            double residual=wrap(theta);
+            if(memory.blend<=.5) residual=memory.theta+wrap(residual-memory.theta);
+            theta=std::clamp(residual,-limit,limit);
+        } else {
+            const double limit=twoPi*(1.-blend);
+            double residual=wrap(theta-alpha);
+            if(memory.blend>.5) {
+                const double before=wrap(memory.theta-memory.alpha);
+                residual=before+wrap(residual-before);
+            }
+            theta=alpha+std::clamp(residual,-limit,limit);
+        }
+    }
+    theta=wrap(theta);
+    memory.alpha=alpha;memory.theta=theta;memory.blend=blend;memory.blending=true;
+    return theta;
+}
+
+inline vr::HmdQuaternion_t MakeQuatFromForwardUp(vrfusion::FbtPoint3 forward,
+        vrfusion::FbtPoint3 upHint, vrfusion::FbtPoint3 fallbackRight,
+        FwdUpRollMemory& memory) {
+    using namespace vrfusion;
+    const auto unit=[](FbtPoint3 v,FbtPoint3& out) {
+        const float len=std::hypot(v.x,v.y,v.z);
+        if(!std::isfinite(len)||len<1e-4f) return false;
+        out=FbtMul(v,1.f/len); return true;
+    };
+    FbtPoint3 f{},u{};
+    if(!unit(forward,f)) {memory={};return {1,0,0,0};}
+    const auto perpendicular=[&](FbtPoint3 v){return FbtSub(v,FbtMul(f,FbtDot(v,f)));};
+    const auto hintRight=unit(upHint,u)?FbtCross(f,u):FbtPoint3{};
+    const float strength=std::hypot(hintRight.x,hintRight.y,hintRight.z);
+    // Normalizing UpHint makes these angles independent of segment length.
+    // Use anatomical right within 12 degrees of either pole, and restore the
+    // exact ordinary basis beyond 35 degrees. Smoothstep is C1 at both ends.
+    constexpr float pole=0.20791169f, regular=0.57357644f;
+    FbtPoint3 r{};
+    if(strength>=regular) {
+        if(!unit(hintRight,r)) {memory={};return {1,0,0,0};}
+        memory.blending=false;memory.hasFallbackAnchor=false;memory.fallbackPhase={};
+    } else {
+        // The anatomical right itself has a second pole when it is parallel
+        // to Forward. A projected vector flips by 180 degrees at this pole,
+        // including some valid, strongly tilted hips. Carry a SEPARATE anchor
+        // rather than the primary-rolled Right (which would feed roll back).
+        FbtPoint3 anatomicalUnit{},projected{},target{};
+        if(unit(fallbackRight,anatomicalUnit))projected=perpendicular(anatomicalUnit);
+        const float lateral=std::hypot(projected.x,projected.y,projected.z);
+        constexpr float anatomicalPole=.034899497f, anatomicalRegular=.342020143f; // sin(2°), sin(20°)
+        const bool hasTarget=unit(projected,target);
+        if(lateral>=anatomicalRegular&&hasTarget) {
+            r=target;memory.fallbackAnchor=r;memory.hasFallbackAnchor=true;memory.fallbackPhase={};
+        } else {
+            FbtPoint3 anchor{};
+            // Transport the last unrolled anchor into today's tangent plane.
+            // Rebase only when no valid history exists (first frame or discontinuity).
+            if(!memory.hasFallbackAnchor||!unit(perpendicular(memory.fallbackAnchor),anchor)) {
+                memory.fallbackPhase={};
+                if(!memory.hasRight||!unit(perpendicular(memory.right),anchor)) {
+                    if(hasTarget) anchor=target;
+                    else {
+                        const float ax=std::abs(f.x),ay=std::abs(f.y),az=std::abs(f.z);
+                        const FbtPoint3 seed=ax<=ay&&ax<=az?FbtPoint3{1,0,0}:
+                            (ay<=az?FbtPoint3{0,1,0}:FbtPoint3{0,0,1});
+                        if(!unit(perpendicular(seed),anchor)){memory={};return {1,0,0,0};}
+                    }
+                }
+            }
+            memory.fallbackAnchor=anchor;memory.hasFallbackAnchor=true;r=anchor;
+            if(lateral>anatomicalPole&&hasTarget) {
+                const double alpha=std::atan2(double(FbtDot(FbtCross(anchor,target),f)),double(FbtDot(anchor,target)));
+                const double t=double(lateral-anatomicalPole)/double(anatomicalRegular-anatomicalPole);
+                const double blend=t*t*(3.-2.*t);
+                const double theta=BlendBoundedRoll(memory.fallbackPhase,alpha,blend);
+                r=FbtAdd(FbtMul(anchor,float(std::cos(theta))),FbtMul(FbtCross(f,anchor),float(std::sin(theta))));
+            } else memory.fallbackPhase={};
+        }
+        if(strength>pole) {
+            const FbtPoint3 ordinary=FbtMul(hintRight,1.f/strength);
+            const double alpha=std::atan2(double(FbtDot(FbtCross(r,ordinary),f)),double(FbtDot(r,ordinary)));
+            const double t=double(strength-pole)/double(regular-pole);
+            const double blend=t*t*(3.0-2.0*t);
+            const double theta=BlendBoundedRoll(memory,alpha,blend);
+            r=FbtAdd(FbtMul(r,float(std::cos(theta))),FbtMul(FbtCross(f,r),float(std::sin(theta))));
+        } else {
+            memory.blending=false;
+        }
+    }
+    memory.right=r; memory.hasRight=true;
+    const auto up=FbtCross(FbtMul(f,-1.f),r);
+    return MakeQuatFromAxes(r.x,r.y,r.z,up.x,up.y,up.z);
+}
+
 inline bool NormalizePoseQuat(vr::HmdQuaternion_t& q) {
     const double n2=q.w*q.w+q.x*q.x+q.y*q.y+q.z*q.z;
     if(!std::isfinite(n2)||n2<1e-12)return false;
@@ -109,7 +245,11 @@ inline vr::HmdQuaternion_t SlerpQuat(vr::HmdQuaternion_t a, vr::HmdQuaternion_t 
 }
 
 inline vrfusion::FbtPoint3 ElbowUpHint(float armX,float armY,float armZ,float pelvisX,float pelvisZ) {
-    return {armX+pelvisX*0.15f,armY+0.35f,armZ+pelvisZ*0.15f};
+    const float len = std::sqrt(armX*armX + armY*armY + armZ*armZ);
+    float ux = 0.0f, uy = 0.0f, uz = 0.0f;
+    if (len > 1e-4f) { ux = armX / len; uy = armY / len; uz = armZ / len; }
+    // Weight 0.65 world-up > 0.35 arm keeps the hint upward even when reaching straight overhead.
+    return {ux * 0.35f + pelvisX * 0.15f, uy * 0.35f + 0.65f, uz * 0.35f + pelvisZ * 0.15f};
 }
 
 template<typename Clock = std::chrono::steady_clock>
@@ -122,6 +262,7 @@ struct BasicPoseInterpolator {
     typename Clock::time_point tPrev = Clock::now();
     typename Clock::time_point tCurr = Clock::now();
     float avgDt = 0.0333f;
+    float lastDt = 0.0333f;
     int outlierFrames = 0;
     bool holdRotVel = true;
     bool initialized = false;
@@ -137,6 +278,7 @@ struct BasicPoseInterpolator {
         prevQuat = currQuat = unit;
         tPrev = tCurr = now;
         avgDt = 0.0333f;
+        lastDt = 0.0333f;
         outlierFrames = 0;
         holdRotVel = true;
         initialized = true;
@@ -164,10 +306,12 @@ struct BasicPoseInterpolator {
             float rz = (z - currPos[2]) / dt;
             float vMag = std::sqrt(rx * rx + ry * ry + rz * rz);
             const bool hadOutliers = outlierFrames > 0;
+            bool inferredSpike = false;
             if (isInferred) {
                 // Inferred joints must not extrapolate using a past tracked sample.
                 outlierFrames = 0;
                 ZeroVelocity();
+                inferredSpike = (vMag > maxVel);
             } else {
                 if (vMag > maxVel) {
                     if (outlierFrames < 2) {
@@ -187,9 +331,16 @@ struct BasicPoseInterpolator {
             }
 
             prevPos[0] = currPos[0]; prevPos[1] = currPos[1]; prevPos[2] = currPos[2];
-            currPos[0] = x; currPos[1] = y; currPos[2] = z;
+            if (inferredSpike) {
+                currPos[0] = currPos[0] * 0.75f + x * 0.25f;
+                currPos[1] = currPos[1] * 0.75f + y * 0.25f;
+                currPos[2] = currPos[2] * 0.75f + z * 0.25f;
+            } else {
+                currPos[0] = x; currPos[1] = y; currPos[2] = z;
+            }
             prevQuat = currQuat;
             currQuat = SlerpQuat(currQuat, q, isInferred ? 0.25f : 0.60f);
+            lastDt = std::clamp(dt, 0.005f, 0.25f);
             tPrev = tCurr;
             tCurr = now;
             if (!hadOutliers && dt <= 0.10f) avgDt = avgDt * 0.8f + dt * 0.2f;
@@ -223,7 +374,7 @@ struct BasicPoseInterpolator {
         pose.vecPosition[0] = currPos[0] + vel[0] * predDt;
         pose.vecPosition[1] = currPos[1] + vel[1] * predDt;
         pose.vecPosition[2] = currPos[2] + vel[2] * predDt;
-        if (elapsed < 0.050f) {
+        if (elapsed < 0.045f) {
             pose.vecVelocity[0] = vel[0];
             pose.vecVelocity[1] = vel[1];
             pose.vecVelocity[2] = vel[2];
@@ -245,8 +396,9 @@ struct BasicPoseInterpolator {
             dot = -dot;
         }
         if (dot > 1.0) dot = 1.0;
-        const float effDt = avgDt > 0.005f ? avgDt : 0.0333f;
-        const float alpha = (predDt / effDt < 0.5f) ? (predDt / effDt) : 0.5f;
+        // Use the actual span between prevQuat and currQuat so post-hold gaps do not inflate angular rate.
+        const float effDt = lastDt > 0.005f ? lastDt : (avgDt > 0.005f ? avgDt : 0.0333f);
+        const float alpha = (predDt / effDt < 1.0f) ? (predDt / effDt) : 1.0f;
         const double t = 1.0 + alpha;
         const double halfAngle = std::acos(dot);
         if (halfAngle > 0.3) { // > ~34 deg per sample: avoid angular overshoot.

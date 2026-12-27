@@ -459,13 +459,62 @@ public final class VideoSessionTest {
 
     private static void recenterRequests() throws Exception {
         VideoSession.RecenterRequest flag = new VideoSession.RecenterRequest();
-        check(flag.consume() && !flag.consume(), "initial calibration consumed once");
-        flag.request();
-        check(flag.consume(), "sensor takes request before calibrating");
-        // Request on a different worker while the first calibration is in progress.
-        Thread request = new Thread(flag::request);
+        VideoSession.RecenterRequest remote = new VideoSession.RecenterRequest();
+        VideoSession.RecenterRequest.PacketFlags burst = new VideoSession.RecenterRequest.PacketFlags();
+        float[] current = {1, 0, 0, 0};
+        check(VideoSession.RecenterRequest.prepare(flag, remote, 0f, true) == null, "vertical local/remote request deferred");
+        for (int i=0; i<20; i++) check(burst.next() == 0, "deferred old poses do not carry recenter flags");
+        check(VideoSession.RecenterRequest.prepare(flag, remote, 0.0000999f, true) == null, "near pole request deferred");
+        check(VideoSession.RecenterRequest.prepare(flag, remote, Float.NaN, false) == null, "invalid projection cannot calibrate");
+        VideoSession.RecenterRequest.Attempt attempt = VideoSession.RecenterRequest.prepare(flag, remote, 0.0001f, true);
+        check(attempt != null, "both requests captured at threshold");
+        for (float[] bad : new float[][]{{0,0,0,0}, {0.00001f,0,0,0}, {Float.NaN,0,0,0},
+                {0,Float.POSITIVE_INFINITY,0,0}, {Float.MAX_VALUE,0,0,0}}) {
+            check(!VideoSession.RecenterRequest.commitQuaternion(current, bad[0], bad[1], bad[2], bad[3], attempt, burst),
+                    "invalid quaternion must not commit or acknowledge recenter");
+            check(Arrays.equals(current, new float[]{1,0,0,0}), "invalid candidate leaves current pose unchanged");
+            check(burst.next() == 0, "invalid candidate does not arm pulse");
+            VideoSession.RecenterRequest.Attempt pending = VideoSession.RecenterRequest.prepare(flag, remote, 1f, true);
+            check(pending != null && pending.localToken == attempt.localToken && pending.remoteToken == attempt.remoteToken,
+                    "both exact request tokens survive invalid candidate");
+        }
+        check(VideoSession.RecenterRequest.commitQuaternion(current, 0, 2, 0, 0, attempt, burst), "valid retry commits");
+        check(Arrays.equals(current, new float[]{0,1,0,0}), "normalized pose committed");
+        for (int i=0; i<10; i++) check(burst.next() == 1, "calibrated pose has ten packet flags");
+        check(burst.next() == 0 && burst.next() == 0, "recenter pulse ends exactly after ten packets");
+        check(VideoSession.RecenterRequest.prepare(flag, remote, 1f, true) == null, "both acknowledged only on valid pose");
+        check(VideoSession.RecenterRequest.prepare(flag, remote, 1f, false) != null, "initial yaw still calibrated without request");
+
+        flag.request(); remote.request();
+        VideoSession.RecenterRequest.Attempt old = VideoSession.RecenterRequest.prepare(flag, remote, 1f, true);
+        Thread request = new Thread(() -> {flag.request(); remote.request();});
         request.start(); request.join();
-        check(flag.consume() && !flag.consume(), "concurrent request survives calibration");
+        check(VideoSession.RecenterRequest.commitQuaternion(current, 1, 0, 0, 0, old, burst), "captured old request can commit");
+        VideoSession.RecenterRequest.Attempt next = VideoSession.RecenterRequest.prepare(flag, remote, 1f, true);
+        check(next != null && next.localToken != null && next.remoteToken != null
+                && next.localToken != old.localToken && next.remoteToken != old.remoteToken, "concurrent newer requests survive");
+        check(VideoSession.RecenterRequest.commitQuaternion(current, 1, 0, 0, 0, next, burst), "new requests commit later");
+        check(VideoSession.RecenterRequest.prepare(flag, remote, 1f, true) == null, "new requests acknowledged exactly once");
+        check(burst.next() == 1 && burst.next() == 1, "some bits sent before stop");
+        burst.clear();
+        for (int i=0; i<12; i++) check(burst.next() == 0, "stopped session has no residual pulse");
+        check(new VideoSession.RecenterRequest.PacketFlags().next() == 0, "new service has no residual pulse");
+        VideoSession.RecenterRequest.Attempt restarted = VideoSession.RecenterRequest.prepare(flag, remote, 1f, false);
+        check(VideoSession.RecenterRequest.commitQuaternion(current, 1, 0, 0, 0, restarted, burst), "fresh session calibration accepted");
+        for (int i=0; i<10; i++) check(burst.next() == 1, "fresh session gets its own ten flags");
+        check(burst.next() == 0, "fresh session pulse ends");
+        VideoSession.RecenterRequest.SensorEpoch epoch = new VideoSession.RecenterRequest.SensorEpoch();
+        check(epoch.capture(100) == VideoSession.RecenterRequest.SensorEpoch.INVALID, "stopped session rejects callbacks");
+        epoch.start(100);
+        long retired = epoch.capture(100);
+        check(epoch.current(retired) && epoch.capture(99) == VideoSession.RecenterRequest.SensorEpoch.INVALID,
+                "session timestamp watermark rejects old queued callbacks");
+        epoch.stop(); burst.clear();
+        check(!epoch.current(retired), "in-flight candidate cannot commit after stop");
+        epoch.start(200);
+        check(!epoch.current(retired) && epoch.capture(199) == VideoSession.RecenterRequest.SensorEpoch.INVALID,
+                "old computation and queued samples cannot affect restarted session");
+        check(epoch.current(epoch.capture(200)) && burst.next() == 0, "fresh epoch has no stale pulse");
         check(VideoSession.RecenterRequest.firstKeyPress(0)
                 && !VideoSession.RecenterRequest.firstKeyPress(1)
                 && !VideoSession.RecenterRequest.firstKeyPress(100), "held volume key does not keep recentering");

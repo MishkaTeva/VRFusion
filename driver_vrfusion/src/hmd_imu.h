@@ -34,15 +34,41 @@ inline HmdVector CorrectHmdAngularVelocity(const ImuSample &sample, double yawRa
     return {c*sample.gx + s*sample.gz, sample.gy, c*sample.gz - s*sample.gx};
 }
 
-inline HmdVector HmdEyePosition(HmdVector kinectAnchor, HmdOrientation q, float neckOffset) {
-    if (neckOffset <= 0.001f) return kinectAnchor;
-    // Rotate only the local eye offset; the Kinect anchor is already in VR space.
-    constexpr double y = 0.03;
-    const double z = -neckOffset;
+// Actual SteamVR runtime probe (OpenVR #1768) shows vecAngularVelocity
+// is body-local: it post-multiplies the driver-provided orientation. Android
+// supplies world/reference-frame gyro, so inverse-rotate only that pose field.
+// The lever-arm velocity still requires world angular velocity.
+inline HmdVector HmdAngularVelocityBody(HmdOrientation q,HmdVector world) {
+    const double n2=q.w*q.w+q.x*q.x+q.y*q.y+q.z*q.z;
+    if(!std::isfinite(n2)||n2<1e-12||!std::isfinite(world.x)||!std::isfinite(world.y)||!std::isfinite(world.z))return {};
+    const HmdVector c{q.y*world.z-q.z*world.y,q.z*world.x-q.x*world.z,q.x*world.y-q.y*world.x};
+    const HmdVector cc{q.y*c.z-q.z*c.y,q.z*c.x-q.x*c.z,q.x*c.y-q.y*c.x};
+    const double scale=2.0/n2;
+    return {world.x+scale*(cc.x-q.w*c.x),world.y+scale*(cc.y-q.w*c.y),world.z+scale*(cc.z-q.w*c.z)};
+}
+
+inline HmdVector HmdEyeOffsetWorld(HmdOrientation q, float neckOffset) {
+    if (!std::isfinite(neckOffset) || neckOffset <= 0.0f) return {0.0, 0.0, 0.0};
+    // Smoothly ramp the 3 cm vertical eye rise near zero to avoid a step discontinuity.
+    const double d = static_cast<double>(neckOffset);
+    const double y = 0.03 * (d < 0.02 ? (d / 0.02) : 1.0);
+    const double z = -d;
     const double tx = 2.0 * (q.y*z - q.z*y), ty = -2.0*q.x*z, tz = 2.0*q.x*y;
-    return {kinectAnchor.x + q.w*tx + q.y*tz - q.z*ty,
-            kinectAnchor.y + y + q.w*ty + q.z*tx - q.x*tz,
-            kinectAnchor.z + z + q.w*tz + q.x*ty - q.y*tx};
+    return {q.w*tx + q.y*tz - q.z*ty,
+            y + q.w*ty + q.z*tx - q.x*tz,
+            z + q.w*tz + q.x*ty - q.y*tx};
+}
+
+inline HmdVector HmdEyePosition(HmdVector kinectAnchor, HmdOrientation q, float neckOffset) {
+    const auto r = HmdEyeOffsetWorld(q, neckOffset);
+    return {kinectAnchor.x + r.x, kinectAnchor.y + r.y, kinectAnchor.z + r.z};
+}
+
+inline HmdVector HmdLeverArmVelocity(HmdOrientation q, HmdVector omegaWorld, float neckOffset) {
+    const auto r = HmdEyeOffsetWorld(q, neckOffset);
+    return {omegaWorld.y*r.z - omegaWorld.z*r.y,
+            omegaWorld.z*r.x - omegaWorld.x*r.z,
+            omegaWorld.x*r.y - omegaWorld.y*r.x};
 }
 
 inline std::uint32_t KvriU32(const std::uint8_t *p) {

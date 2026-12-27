@@ -46,7 +46,6 @@ import java.util.concurrent.Semaphore;
 import java.util.function.BooleanSupplier;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 public class VRFusionService extends Service implements SensorEventListener {
@@ -168,8 +167,24 @@ public class VRFusionService extends Service implements SensorEventListener {
             new DisplayRefreshTelemetry.TimedCache<>(1000L);
     private volatile boolean displayCacheEnabled;
     private DisplayManager displayManager;
+    private void updateLandscapeOrientation() {
+        if (displayManager == null) return;
+        try {
+            Display display = displayManager.getDisplay(Display.DEFAULT_DISPLAY);
+            if (display == null) return;
+            int rot = display.getRotation();
+            if (rot == android.view.Surface.ROTATION_270 || rot == android.view.Surface.ROTATION_90) {
+                boolean flipped = (rot == android.view.Surface.ROTATION_270);
+                if (flipped != isLandscapeFlipped) {
+                    isLandscapeFlipped = flipped;
+                    needRecenter.request();
+                }
+            }
+        } catch (RuntimeException ignored) {}
+    }
+
     private final DisplayManager.DisplayListener displayListener=new DisplayManager.DisplayListener(){
-        private void invalidate(int id){if(id==Display.DEFAULT_DISPLAY)displayCapabilityCache.invalidate();}
+        private void invalidate(int id){if(id==Display.DEFAULT_DISPLAY){displayCapabilityCache.invalidate();updateLandscapeOrientation();}}
         @Override public void onDisplayAdded(int id){invalidate(id);}
         @Override public void onDisplayRemoved(int id){invalidate(id);}
         @Override public void onDisplayChanged(int id){invalidate(id);}
@@ -190,7 +205,11 @@ public class VRFusionService extends Service implements SensorEventListener {
     private final float[] curQuat = new float[]{1.0f, 0.0f, 0.0f, 0.0f};
     private final float[] curGyro = new float[]{0.0f, 0.0f, 0.0f};
     private final float[] curRotMat = new float[]{1,0,0, 0,1,0, 0,0,1};
+    // Candidate arrays belong to the sensor HandlerThread; invalid samples never publish them.
+    private final float[] candidateRotMat = new float[9];
     private final float[] correctedRotMat = new float[9];
+    // Guarded by curQuat: stop/start invalidates in-flight work and old queued sensor events.
+    private final VideoSession.RecenterRequest.SensorEpoch sensorEpoch = new VideoSession.RecenterRequest.SensorEpoch();
     private float rollCorrection;
     private boolean poseInverted;
     private float lastLocalWx, lastLocalWy, lastLocalWz;
@@ -229,11 +248,11 @@ public class VRFusionService extends Service implements SensorEventListener {
     }
     public static volatile VRFusionService activeService = null;
     private static final VideoSession.RecenterRequest staticNeedRecenter = new VideoSession.RecenterRequest();
-    private static final AtomicInteger recenterFlagPackets = new AtomicInteger();
+    private final VideoSession.RecenterRequest.PacketFlags recenterFlagPackets =
+            new VideoSession.RecenterRequest.PacketFlags();
 
     public static void requestRecenter() {
         staticNeedRecenter.request();
-        recenterFlagPackets.set(10);
     }
 
     /** Display actual local streaming state, not the last requested toggle. */
@@ -504,7 +523,7 @@ public class VRFusionService extends Service implements SensorEventListener {
         registerReceiver(screenStateReceiver, filter);
         try {
             displayManager=getSystemService(DisplayManager.class);
-            if(displayManager!=null){displayManager.registerDisplayListener(displayListener,pcLeaseHandler);displayCacheEnabled=true;}
+            if(displayManager!=null){displayManager.registerDisplayListener(displayListener,pcLeaseHandler);displayCacheEnabled=true;updateLandscapeOrientation();}
         }catch(RuntimeException ignored){displayCacheEnabled=false;}
 
         IntentFilter cmdFilter = new IntentFilter("com.vrfusion.COMMAND");
@@ -824,8 +843,11 @@ public class VRFusionService extends Service implements SensorEventListener {
                 throw new IllegalStateException("No rotation-vector sensor could be registered");
             }
 
-            // Both workers read isRunning. Publish the initialized state before starting them.
-            isRunning = true;
+            // Both workers read isRunning. Publish a fresh sensor epoch before starting them.
+            synchronized (curQuat) {
+                sensorEpoch.start(SystemClock.elapsedRealtimeNanos());
+                isRunning = true;
+            }
             if (cmdThread != null) cmdThread.start();
             if (tcpCmdThread != null) tcpCmdThread.start();
             isServiceActive = true;
@@ -844,13 +866,23 @@ public class VRFusionService extends Service implements SensorEventListener {
         startOrder.cancel();
         pcTrackingLease.clear();
         pcLeaseHandler.removeCallbacks(pcLeaseWatchdog);
-        isRunning = false;
         isServiceActive = false;
-        hasInitialYaw = false;
-        needRecenter.request();
-        lastSendNanos = 0;
-        rollCorrection = 0f;
-        poseInverted = false;
+        synchronized (curQuat) {
+            isRunning = false;
+            sensorEpoch.stop();
+            hasInitialYaw = false;
+            needRecenter.request();
+            lastSendNanos = 0;
+            recenterFlagPackets.clear();
+            lastLocalWx = lastLocalWy = lastLocalWz = 0f;
+            curGyro[0] = curGyro[1] = curGyro[2] = 0f;
+            curRotMat[0] = 1f; curRotMat[1] = 0f; curRotMat[2] = 0f;
+            curRotMat[3] = 0f; curRotMat[4] = 1f; curRotMat[5] = 0f;
+            curRotMat[6] = 0f; curRotMat[7] = 0f; curRotMat[8] = 1f;
+            curQuat[0] = 1f; curQuat[1] = 0f; curQuat[2] = 0f; curQuat[3] = 0f;
+            rollCorrection = 0f;
+            poseInverted = false;
+        }
         resetDriverDisplayState();
         MainActivity.setRemoteCamMode(0);
         if (sensorManager != null) sensorManager.unregisterListener(this);
@@ -897,7 +929,6 @@ public class VRFusionService extends Service implements SensorEventListener {
 
     private void recenterOrientation() {
         needRecenter.request();
-        recenterFlagPackets.set(10);
         Log.i(TAG, "Recenter requested");
     }
 
@@ -965,7 +996,8 @@ public class VRFusionService extends Service implements SensorEventListener {
             try {
                 float valMm = Float.parseFloat(parts[1]);
                 if (!Float.isNaN(valMm) && !Float.isInfinite(valMm)) {
-                    int shift = Math.round((valMm - 63.0f) * 12.0f);
+                    // Approximate 1080p 6.5" panel total separation (~16 px/mm across both eyes -> 8 px/mm per eye).
+                    int shift = Math.round((valMm - 63.0f) * 8.0f);
                     applyRemoteIpdShift(shift);
                 }
             } catch (Exception ignored) {}
@@ -1115,12 +1147,18 @@ public class VRFusionService extends Service implements SensorEventListener {
 
     @Override
     public void onSensorChanged(SensorEvent event) {
-        if (!isRunning) return;
+        final long generation;
+        synchronized (curQuat) {
+            if (!isRunning || activeService != this) return;
+            generation = sensorEpoch.capture(event.timestamp);
+            if (generation == VideoSession.RecenterRequest.SensorEpoch.INVALID) return;
+        }
 
         if (event.sensor.getType() == Sensor.TYPE_GYROSCOPE) {
             float wx = event.values[0];
             float wy = event.values[1];
             float wz = event.values[2];
+            if (!Float.isFinite(wx) || !Float.isFinite(wy) || !Float.isFinite(wz)) return;
             float hx, hy, hz;
             if (isLandscapeFlipped) {
                 hx =  wy;
@@ -1132,6 +1170,7 @@ public class VRFusionService extends Service implements SensorEventListener {
                 hz =  wz;
             }
             synchronized (curQuat) {
+                if (!isCurrentTracking(generation)) return;
                 lastLocalWx = hx; lastLocalWy = hy; lastLocalWz = hz;
                 RollInversion.worldGyro(curRotMat, hx, hy, hz, poseInverted, curGyro);
             }
@@ -1148,10 +1187,25 @@ public class VRFusionService extends Service implements SensorEventListener {
             if (isScreenOff && (now - lastSendNanos) < 16_000_000L) { // ~16ms = ~60Hz
                 return;
             }
-            lastSendNanos = now;
 
             float[] inR = sensorRotationMatrix;
             SensorManager.getRotationMatrixFromVector(inR, event.values);
+            if (!RollInversion.validRotationMatrix(inR)) return;
+
+            // Both landscape mappings share the same horizontal forward projection.
+            // Snapshot pending tokens before reading orientation preferences; any newer
+            // request survives this candidate's eventual acknowledgement.
+            float headingCos2 = inR[2] * inR[2] + inR[5] * inR[5];
+            final VideoSession.RecenterRequest.Attempt recenter;
+            float candidateYaw, candidateRoll;
+            synchronized (curQuat) {
+                if (!isCurrentTracking(generation)) return;
+                recenter = VideoSession.RecenterRequest.prepare(needRecenter, staticNeedRecenter,
+                        headingCos2, hasInitialYaw);
+                candidateYaw = hasInitialYaw ? yawOffset : (flipYaw180 ? (float) Math.PI : 0f);
+                candidateRoll = rollCorrection;
+            }
+            final boolean flip = flipYaw180;
 
             // Transform Android sensor frame into OpenVR world and headset frame:
             // OpenVR: +X is Right, +Y is Up (opposite gravity), -Z is Forward (line of sight).
@@ -1171,24 +1225,15 @@ public class VRFusionService extends Service implements SensorEventListener {
                 r20 =  inR[4]; r21 = -inR[3]; r22 = -inR[5];
             }
 
-            // Raw yaw angle in horizontal plane
-            float rawYaw = (float) Math.atan2(r02, r22);
-
-            // Consume both flags before computing yaw. A request arriving during this
-            // calculation remains pending for the next sensor sample.
-            if ((needRecenter.consume() | staticNeedRecenter.consume()) || !hasInitialYaw) {
-                float targetYaw = rawYaw;
-                if (flipYaw180) {
-                    targetYaw += (float) Math.PI;
-                }
-                yawOffset = targetYaw;
-                hasInitialYaw = true;
-                Log.i(TAG, "Recenter calibrated: yawOffset=" + Math.toDegrees(yawOffset) + ", flip180=" + flipYaw180);
+            // A new yaw remains a candidate until the entire quaternion is validated.
+            if (recenter != null) {
+                float rawYaw = (float) Math.atan2(r02, r22);
+                candidateYaw = flip ? (rawYaw + (float) Math.PI) : rawYaw;
             }
 
             // Yaw-only recenter around vertical Y axis (gravity horizon is never altered!):
-            float cy = (float) Math.cos(yawOffset);
-            float sy = (float) Math.sin(yawOffset);
+            float cy = (float) Math.cos(candidateYaw);
+            float sy = (float) Math.sin(candidateYaw);
 
             float c00 = cy * r00 - sy * r20;
             float c01 = cy * r01 - sy * r21;
@@ -1205,20 +1250,16 @@ public class VRFusionService extends Service implements SensorEventListener {
             // Keep the unreflected basis for gyro math. One snapshot selects
             // both quaternion and prediction convention for this sample.
             boolean invert = invertRoll;
-            synchronized (curQuat) {
-                curRotMat[0] = c00; curRotMat[1] = c01; curRotMat[2] = c02;
-                curRotMat[3] = c10; curRotMat[4] = c11; curRotMat[5] = c12;
-                curRotMat[6] = c20; curRotMat[7] = c21; curRotMat[8] = c22;
-                if (invert) {
-                    rollCorrection = RollInversion.correct(curRotMat, correctedRotMat, rollCorrection);
-                    c00 = correctedRotMat[0]; c01 = correctedRotMat[1]; c02 = correctedRotMat[2];
-                    c10 = correctedRotMat[3]; c11 = correctedRotMat[4]; c12 = correctedRotMat[5];
-                    c20 = correctedRotMat[6]; c21 = correctedRotMat[7]; c22 = correctedRotMat[8];
-                } else {
-                    rollCorrection = 0f;
-                }
-                RollInversion.worldGyro(curRotMat, lastLocalWx, lastLocalWy, lastLocalWz, invert, curGyro);
-                poseInverted = invert;
+            candidateRotMat[0] = c00; candidateRotMat[1] = c01; candidateRotMat[2] = c02;
+            candidateRotMat[3] = c10; candidateRotMat[4] = c11; candidateRotMat[5] = c12;
+            candidateRotMat[6] = c20; candidateRotMat[7] = c21; candidateRotMat[8] = c22;
+            if (invert) {
+                candidateRoll = RollInversion.correct(candidateRotMat, correctedRotMat, candidateRoll);
+                c00 = correctedRotMat[0]; c01 = correctedRotMat[1]; c02 = correctedRotMat[2];
+                c10 = correctedRotMat[3]; c11 = correctedRotMat[4]; c12 = correctedRotMat[5];
+                c20 = correctedRotMat[6]; c21 = correctedRotMat[7]; c22 = correctedRotMat[8];
+            } else {
+                candidateRoll = 0f;
             }
 
             // Numerically stable matrix-to-quaternion (Shepperd algorithm)
@@ -1250,39 +1291,56 @@ public class VRFusionService extends Service implements SensorEventListener {
                 qz = 0.25f * s;
             }
 
-            float qlen = (float) Math.sqrt(qw * qw + qx * qx + qy * qy + qz * qz);
-            if (qlen > 0.0001f) {
-                qw /= qlen; qx /= qlen; qy /= qlen; qz /= qlen;
-            }
-
             synchronized (curQuat) {
-                curQuat[0] = qw;
-                curQuat[1] = qx;
-                curQuat[2] = qy;
-                curQuat[3] = qz;
+                if (!isCurrentTracking(generation)) return;
+                if (!VideoSession.RecenterRequest.commitQuaternion(curQuat, qw, qx, qy, qz,
+                        recenter, recenterFlagPackets)) return;
+                // Publish the normalized quaternion, yaw, unreflected gyro basis and pulse
+                // under one lock. Neither invalid nor retired candidates alter tracking state.
+                yawOffset = candidateYaw;
+                if (recenter != null) hasInitialYaw = true;
+                System.arraycopy(candidateRotMat, 0, curRotMat, 0, curRotMat.length);
+                rollCorrection = candidateRoll;
+                RollInversion.worldGyro(curRotMat, lastLocalWx, lastLocalWy, lastLocalWz, invert, curGyro);
+                poseInverted = invert;
+                lastSendNanos = now;
+
+                // Physical Euler angles for UI (matches PC driver gimbal-lock branch).
+                double cosPitch = Math.hypot(c02, c22);
+                pitchDeg = (float) Math.toDegrees(Math.atan2(-c12, cosPitch));
+                if (cosPitch <= 1e-6) {
+                    yawDeg  = (float) Math.toDegrees(Math.atan2(-c20, c00));
+                    rollDeg = 0f;
+                } else {
+                    yawDeg  = (float) Math.toDegrees(Math.atan2(c02, c22));
+                    rollDeg = (float) Math.toDegrees(Math.atan2(c10, c11));
+                }
             }
-
-            // Physical Euler angles for UI
-            pitchDeg = (float) Math.toDegrees(Math.asin(Math.max(-1.0, Math.min(1.0, -c12))));
-            yawDeg   = (float) Math.toDegrees(Math.atan2(c02, c22));
-            rollDeg  = (float) Math.toDegrees(Math.atan2(c10, c11));
-
-            sendImuPacket(stampUs);
+            if (recenter != null) Log.i(TAG, "Recenter calibrated: yawOffset=" + Math.toDegrees(candidateYaw) + ", flip180=" + flip);
+            sendImuPacket(stampUs, generation);
         }
     }
 
-    private void sendImuPacket(long stampUs) {
-        DatagramSocket sender = imuSocket;
-        InetAddress destination = pcAddress;
-        if (sender == null || destination == null) return;
+    /** Requires curQuat lock. */
+    private boolean isCurrentTracking(long generation) {
+        return isRunning && activeService == this && sensorEpoch.current(generation);
+    }
 
+    private void sendImuPacket(long stampUs, long generation) {
+        DatagramSocket sender;
+        InetAddress destination;
         float qw, qx, qy, qz, gx, gy, gz;
+        short flags;
         synchronized (curQuat) {
+            if (!isCurrentTracking(generation)) return;
+            sender = imuSocket;
+            destination = pcAddress;
+            if (sender == null || destination == null) return;
             qw = curQuat[0]; qx = curQuat[1]; qy = curQuat[2]; qz = curQuat[3];
             gx = curGyro[0]; gy = curGyro[1]; gz = curGyro[2];
+            flags = recenterFlagPackets.next();
         }
 
-        short flags = recenterFlagPackets.getAndUpdate(v -> v > 0 ? v - 1 : 0) > 0 ? (short) 1 : (short) 0;
         KvriPacket.write(packetBuffer, flags, stampUs, qw, qx, qy, qz, gx, gy, gz);
 
         try {

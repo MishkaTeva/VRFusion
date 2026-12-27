@@ -407,6 +407,19 @@ struct Canvas {
     buf: Vec<u8>,
 }
 
+#[inline]
+fn srgb_to_linear(v: u8) -> f32 {
+    let x = v as f32 / 255.0;
+    if x <= 0.04045 { x / 12.92 } else { ((x + 0.055) / 1.055).powf(2.4) }
+}
+
+#[inline]
+fn linear_to_srgb(y: f32) -> u8 {
+    let y = y.clamp(0.0, 1.0);
+    let x = if y <= 0.0031308 { y * 12.92 } else { 1.055 * y.powf(1.0 / 2.4) - 0.055 };
+    (x * 255.0).round().clamp(0.0, 255.0) as u8
+}
+
 impl Canvas {
     fn new(w: usize, h: usize) -> Self {
         Self { w, h, buf: vec![0; w * h * 4] }
@@ -437,15 +450,25 @@ impl Canvas {
             let out_a = sa + da * (1.0 - sa);
             if out_a > 0.0 {
                 let dst_weight = da * (1.0 - sa);
-                self.buf[idx] = ((r as f32 * sa + self.buf[idx] as f32 * dst_weight) / out_a)
-                    .round()
-                    .clamp(0.0, 255.0) as u8;
-                self.buf[idx + 1] = ((g as f32 * sa + self.buf[idx + 1] as f32 * dst_weight) / out_a)
-                    .round()
-                    .clamp(0.0, 255.0) as u8;
-                self.buf[idx + 2] = ((b as f32 * sa + self.buf[idx + 2] as f32 * dst_weight) / out_a)
-                    .round()
-                    .clamp(0.0, 255.0) as u8;
+                let dr = self.buf[idx];
+                let dg = self.buf[idx + 1];
+                let db = self.buf[idx + 2];
+                if da == 0.0 || (r == dr && g == dg && b == db) {
+                    self.buf[idx] = r;
+                    self.buf[idx + 1] = g;
+                    self.buf[idx + 2] = b;
+                } else {
+                    let blend_ch = |src: u8, dst: u8| -> u8 {
+                        if src == dst {
+                            return src;
+                        }
+                        let lin = (srgb_to_linear(src) * sa + srgb_to_linear(dst) * dst_weight) / out_a;
+                        linear_to_srgb(lin)
+                    };
+                    self.buf[idx] = blend_ch(r, dr);
+                    self.buf[idx + 1] = blend_ch(g, dg);
+                    self.buf[idx + 2] = blend_ch(b, db);
+                }
                 self.buf[idx + 3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
             }
         }
@@ -609,10 +632,11 @@ fn render_floor_grid(c: &mut Canvas, pkt: Option<&VFRadarPacket>, alert_dist: f3
 
     // User safety ring around Head XZ (exact 4m x 4m -> [-2.0, +2.0])
     if let Some((ux, uz, warn)) = floor_ring(pkt.head_x, pkt.head_z, pkt.min_obs_dist, alert_dist, w, h) {
+        let alert_r = (alert_dist * 64.0).round().clamp(10.0, 120.0) as isize;
         if warn {
-            c.stroke_circle(ux, uz, 34, 3, 255, 65, 65, 220);
+            c.stroke_circle(ux, uz, alert_r, 3, 255, 65, 65, 220);
         } else {
-            c.stroke_circle(ux, uz, 26, 2, 0, 240, 180, 160);
+            c.stroke_circle(ux, uz, (alert_r - 8).max(8), 2, 0, 240, 180, 160);
         }
     }
 }
@@ -1077,7 +1101,7 @@ fn main() {
             floor_ring(pkt.head_x, pkt.head_z, pkt.min_obs_dist, alert_dist,
                        floor_canvas.w as isize, floor_canvas.h as isize)
         } else { None };
-        let floor_changed = live_changed || grid_changed || ring != previous_ring;
+        let floor_changed = live_changed || grid_changed || alert_distance_changed || ring != previous_ring;
         previous_grid = render_pkt.grid;
         previous_ring = ring;
         if let Some(h) = floor_handle {
@@ -1253,6 +1277,19 @@ mod tests {
         assert_eq!(&canvas.buf[edge_idx..edge_idx + 4], &[0, 210, 255, 70]);
         let corner_idx = (255 * 256 + 255) * 4;
         assert_eq!(&canvas.buf[corner_idx..corner_idx + 4], &[0, 210, 255, 121]);
+    }
+
+    #[test]
+    fn blend_px_uses_linear_light_srgb_and_preserves_equal_channels() {
+        let mut canvas = Canvas::new(2, 1);
+        canvas.blend_px(0, 0, 0, 255, 0, 255);
+        canvas.blend_px(0, 0, 255, 0, 0, 128);
+        // Linear-light midpoint of red/green is bright yellow (~188,187,0), not muddy (128,127,0).
+        assert_eq!(&canvas.buf[0..4], &[188, 187, 0, 255]);
+        // Equal-RGB src-over avoids transfer-function rounding drift.
+        canvas.blend_px(1, 0, 0, 210, 255, 70);
+        canvas.blend_px(1, 0, 0, 210, 255, 70);
+        assert_eq!(&canvas.buf[4..8], &[0, 210, 255, 121]);
     }
 
     #[test]
