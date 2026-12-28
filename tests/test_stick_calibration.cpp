@@ -66,6 +66,62 @@ void noise(){
     t=trace();for(std::size_t i=0;i<idleCount;++i){t[i].raw.x+=((i%2)?300:-300);t[i].raw.y+=((i%4)<2?100:-100);}
     r=fit(t);assert(r.candidate);assert(r.candidate->noise.majorStdDev>r.candidate->noise.minorStdDev&&r.candidate->noise.minorStdDev>0);
 }
+// Construct actual continuous synthetic timestamps, without treating omitted
+// intervals as observation. The inserted points can be anywhere on the stick.
+void transition(Samples& t,std::size_t next,s::Phase phase,std::size_t count,std::uint64_t duration){
+    const auto end=t[next-1].timeMs,oldStart=t[next].timeMs;
+    Samples points;points.reserve(count);
+    for(std::size_t i=0;i<count;++i){
+        const auto timestamp=end+duration*(i+1)/(count+1);
+        points.push_back({{i%2?32767:-32768,i%3?0:32767},t[next].epoch,timestamp,t[next].stick,phase});
+    }
+    for(std::size_t i=next;i<t.size();++i)t[i].timeMs+=end+duration-oldStart;
+    t.insert(t.begin()+static_cast<Samples::difference_type>(next),points.begin(),points.end());
+}
+void transition_phases(){
+    const auto original=trace({},300);const auto baseline=fit(original);assert(baseline.candidate);
+    const auto same=[&](const Samples& samples){
+        const auto result=fit(samples);assert(result.candidate);
+        const auto a=*baseline.candidate,b=*result.candidate;
+        assert(a.center.x==b.center.x&&a.center.y==b.center.y);
+        assert(a.noise.covarianceXX==b.noise.covarianceXX&&a.noise.covarianceXY==b.noise.covarianceXY&&a.noise.covarianceYY==b.noise.covarianceYY);
+        assert(a.noise.envelopeMajor==b.noise.envelopeMajor&&a.noise.envelopeMinor==b.noise.envelopeMinor);
+        assert(a.repeatableObserved.negative.x==b.repeatableObserved.negative.x&&a.repeatableObserved.negative.y==b.repeatableObserved.negative.y&&
+               a.repeatableObserved.positive.x==b.repeatableObserved.positive.x&&a.repeatableObserved.positive.y==b.repeatableObserved.positive.y);
+    };
+    auto t=original;transition(t,idleCount,s::Phase::TransitionFirst,19,2000);same(t);
+    transition(t,idleCount+19+sweepCount,s::Phase::TransitionSecond,11,1200);same(t);
+    t=original;transition(t,idleCount+sweepCount,s::Phase::TransitionSecond,19,2000);same(t);
+    t=original;transition(t,idleCount,s::Phase::TransitionFirst,256,3000);same(t); // both bounds inclusive
+    t=original;transition(t,idleCount,s::Phase::TransitionFirst,257,3000);reject(t,s::Status::InvalidInput);
+    t=original;transition(t,idleCount,s::Phase::TransitionFirst,29,3001);reject(t,s::Status::InvalidInput);
+    t=original;transition(t,idleCount+sweepCount,s::Phase::TransitionSecond,29,3001);reject(t,s::Status::InvalidInput);
+    t=original;transition(t,idleCount,s::Phase::TransitionFirst,9,2010);reject(t,s::Status::InvalidInput); // actual 201ms gaps
+    t=original;transition(t,idleCount,s::Phase::TransitionFirst,9,2000);same(t); // exact 200ms gaps
+    t[idleCount+1].epoch++;reject(t,s::Status::InvalidInput);
+    t=original;transition(t,idleCount,s::Phase::TransitionFirst,19,2000);t[idleCount+1].stick=s::Stick::Right;reject(t,s::Status::InvalidInput);
+    t=original;transition(t,idleCount,s::Phase::TransitionFirst,19,2000);t[idleCount+1].timeMs=t[idleCount].timeMs;reject(t,s::Status::InvalidInput);
+    t=original;transition(t,idleCount,s::Phase::TransitionSecond,19,2000);reject(t,s::Status::InvalidInput);
+    t=original;transition(t,idleCount+sweepCount,s::Phase::TransitionFirst,19,2000);reject(t,s::Status::InvalidInput);
+    // Interesting positions in transition cannot replace a missing sweep.
+    t=original;for(std::size_t i=idleCount;i<idleCount+sweepCount;++i)t[i].phase=s::Phase::TransitionFirst;
+    reject(t,s::Status::InvalidInput); // cannot skip required SweepFirst
+    t=original;transition(t,idleCount,s::Phase::TransitionFirst,19,2000);
+    for(std::size_t i=idleCount+19;i<idleCount+19+sweepCount;++i)t[i].raw=t[idleCount+19].raw;
+    reject(t,s::Status::InsufficientSweep);
+    // Explicit max total: 5s idle + 3s reposition + 15s sweep + 3s
+    // reposition + 15s sweep. Every individual gap remains <=200ms.
+    t=original;
+    for(std::size_t i=0;i<idleCount;++i)t[i].timeMs=100+5000*i/(idleCount-1);
+    for(std::size_t i=0;i<sweepCount;++i){
+        t[idleCount+i].timeMs=5120+15000*i/(sweepCount-1);
+        t[idleCount+sweepCount+i].timeMs=20140+15000*i/(sweepCount-1);
+    }
+    transition(t,idleCount,s::Phase::TransitionFirst,29,3000);
+    transition(t,idleCount+29+sweepCount,s::Phase::TransitionSecond,29,3000);
+    assert(t.back().timeMs-t.front().timeMs==s::kMaxCaptureMs);same(t);
+    t.back().timeMs++;reject(t,s::Status::InvalidInput);
+}
 void refusal(){
     const auto original=trace();auto t=original;
     t[3].epoch++;reject(t,s::Status::InvalidInput);
@@ -97,4 +153,4 @@ void refusal(){
     assert(!s::Fit(nullptr,original.size()).candidate&&!s::Fit(original.data(),s::kMaxSamples+1).candidate);
 }
 }
-int main(){good();noise();refusal();}
+int main(){good();noise();refusal();transition_phases();}

@@ -13,7 +13,9 @@
 namespace vrfusion_diag::stick_calibration {
 
 enum class Stick { Left, Right };
-enum class Phase { Idle, SweepFirst, SweepSecond };
+// Optional repositioning phases are continuously sampled but excluded from
+// the diagnostic math. Keep the existing enum values for direct captures.
+enum class Phase { Idle, SweepFirst, SweepSecond, TransitionFirst, TransitionSecond };
 struct RawPoint { std::int32_t x,y; };
 struct Point { double x=0,y=0; };
 struct Sample {
@@ -45,9 +47,10 @@ struct Result { Status status; std::optional<Candidate> candidate; };
 // Prototype hypotheses; not validated controller specifications or safety limits.
 constexpr std::size_t kMinIdleSamples=32,kMaxIdleSamples=512;
 constexpr std::size_t kMinSweepSamples=64,kMaxSweepSamples=1024;
-constexpr std::size_t kMaxSamples=kMaxIdleSamples+2*kMaxSweepSamples,kBins=16;
+constexpr std::size_t kMaxTransitionSamples=256;
+constexpr std::size_t kMaxSamples=kMaxIdleSamples+2*kMaxSweepSamples+2*kMaxTransitionSamples,kBins=16;
 constexpr std::uint64_t kMaxGapMs=200,kMinIdleMs=2000,kMaxIdleMs=5000;
-constexpr std::uint64_t kMinSweepMs=1500,kMaxSweepMs=15000,kMaxCaptureMs=36000;
+constexpr std::uint64_t kMinSweepMs=1500,kMaxSweepMs=15000,kMaxTransitionMs=3000,kMaxCaptureMs=41000;
 constexpr double kMaxCenter=.20,kMaxIdleRadius=.08,kMaxIdleDrift=.02;
 constexpr double kMinSweepRadius=.60,kMinAxisSpan=.55,kMaxSpanDifference=.08;
 constexpr double kPi=3.14159265358979323846,kMaxAngularStep=kPi/3.,kMaxReverse=kPi/3.;
@@ -68,6 +71,16 @@ inline double Norm(Point a){return std::hypot(a.x,a.y);}
 inline double Dot(Point a,Point b){return a.x*b.x+a.y*b.y;}
 inline double Cross(Point a,Point b){return a.x*b.y-a.y*b.x;}
 inline bool ValidStick(Stick stick){return stick==Stick::Left||stick==Stick::Right;}
+inline int PhaseOrder(Phase phase){
+    switch(phase){
+        case Phase::Idle:return 0;
+        case Phase::TransitionFirst:return 1;
+        case Phase::SweepFirst:return 2;
+        case Phase::TransitionSecond:return 3;
+        case Phase::SweepSecond:return 4;
+    }
+    return -1;
+}
 inline bool Finite(Point p){return std::isfinite(p.x)&&std::isfinite(p.y);}
 struct Sweep { bool adequate=false;Range range{}; };
 inline Sweep ObserveSweep(const Sample* samples,std::size_t count,Point center){
@@ -113,20 +126,31 @@ inline Result Fit(const Sample* samples,std::size_t count){
         return {Status::InvalidInput,std::nullopt};
     const auto epoch=samples[0].epoch;const auto stick=samples[0].stick;
     if(!epoch||!ValidStick(stick)||samples[0].phase!=Phase::Idle)return {Status::InvalidInput,std::nullopt};
-    std::array<std::size_t,3> counts{};int phase=0;
+    std::array<std::size_t,5> counts{};int phase=0;
     for(std::size_t i=0;i<count;++i){
         const auto& s=samples[i];
         if(!Normalize(s.raw)||s.epoch!=epoch||s.stick!=stick||!s.timeMs||
             (i&&(s.timeMs<=samples[i-1].timeMs||s.timeMs-samples[i-1].timeMs>kMaxGapMs)))
             return {Status::InvalidInput,std::nullopt};
-        const int next=s.phase==Phase::Idle?0:s.phase==Phase::SweepFirst?1:s.phase==Phase::SweepSecond?2:-1;
-        if(next<phase||next>phase+1)return {Status::InvalidInput,std::nullopt};
+        const int next=PhaseOrder(s.phase);
+        const bool direct=(phase==0&&next==2)||(phase==2&&next==4);
+        if(next<phase||(next>phase+1&&!direct))return {Status::InvalidInput,std::nullopt};
         phase=next;++counts[static_cast<std::size_t>(phase)];
     }
     if(samples[count-1].timeMs-samples[0].timeMs>kMaxCaptureMs)return {Status::InvalidInput,std::nullopt};
     const auto idle=counts[0];
     if(idle<kMinIdleSamples||idle>kMaxIdleSamples||samples[idle-1].timeMs-samples[0].timeMs<kMinIdleMs||
         samples[idle-1].timeMs-samples[0].timeMs>kMaxIdleMs)return {Status::InsufficientIdle,std::nullopt};
+    const auto firstSweep=idle+counts[1],secondSweep=firstSweep+counts[2]+counts[3];
+    if(counts[1]>kMaxTransitionSamples||counts[3]>kMaxTransitionSamples)
+        return {Status::InvalidInput,std::nullopt};
+    if(!counts[2]||!counts[4])return {Status::InsufficientSweep,std::nullopt};
+    // Bound the *whole* repositioning interval, including both adjacent
+    // intersample gaps. Every transition sample already passed the same
+    // epoch/stick/monotonic/gap checks as the measurement phases.
+    if(samples[firstSweep].timeMs-samples[idle-1].timeMs>kMaxTransitionMs||
+        samples[secondSweep].timeMs-samples[firstSweep+counts[2]-1].timeMs>kMaxTransitionMs)
+        return {Status::InvalidInput,std::nullopt};
     // Center relative to the first normalized point so a constant raw idle
     // really is zero covariance, without roundoff from summing that offset.
     const auto origin=*Normalize(samples[0].raw);
@@ -158,8 +182,8 @@ inline Result Fit(const Sample* samples,std::size_t count){
         radius=std::max(radius,std::hypot(Dot(d,u)/regMajor,Dot(d,v)/regMinor));
     }
     const Noise noise{xx,xy,yy,std::sqrt(major),std::sqrt(minor),angle,defined,regMajor*radius,regMinor*radius,maxRadius};
-    const auto a=ObserveSweep(samples+idle,counts[1],center);
-    const auto b=ObserveSweep(samples+idle+counts[1],counts[2],center);
+    const auto a=ObserveSweep(samples+firstSweep,counts[2],center);
+    const auto b=ObserveSweep(samples+secondSweep,counts[4],center);
     if(!a.adequate||!b.adequate)return {Status::InsufficientSweep,std::nullopt};
     if(!SameRange(a.range.negative,b.range.negative)||!SameRange(a.range.positive,b.range.positive))
         return {Status::InconsistentSweep,std::nullopt};
