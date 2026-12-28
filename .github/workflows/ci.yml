@@ -290,6 +290,8 @@ jobs:
           app_src/com/vrfusion/tracker/AnnexBReader.java \
           app_src/com/vrfusion/tracker/KvriPacket.java \
           app_src/com/vrfusion/tracker/GyroFreshness.java \
+          app_src/com/vrfusion/tracker/GyroRestDiagnostic.java \
+          app_src/com/vrfusion/tracker/AndroidGyroRestProbe.java \
           app_src/com/vrfusion/tracker/RotationSourceStatus.java \
           app_src/com/vrfusion/tracker/RollInversion.java \
           app_src/com/vrfusion/tracker/DecodedOutputDrain.java \
@@ -324,6 +326,8 @@ jobs:
         java -cp "$classes" com.vrfusion.tracker.AnnexBReaderTest
         java -cp "$classes" com.vrfusion.tracker.KvriPacketTest
         java -cp "$classes" com.vrfusion.tracker.GyroFreshnessTest
+        java -cp "$classes" com.vrfusion.tracker.GyroRestDiagnosticTest
+        java -cp "$classes" com.vrfusion.tracker.AndroidGyroRestProbeTest
         java -cp "$classes" com.vrfusion.tracker.RotationSourceStatusTest
         java -cp "$classes" com.vrfusion.tracker.VideoSessionTest
         java -cp "$classes" com.vrfusion.tracker.PcTrackingLeaseTest
