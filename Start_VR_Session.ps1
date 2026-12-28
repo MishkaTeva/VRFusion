@@ -391,7 +391,8 @@ function Start-PcAudioBridge([string]$Helper,[string]$Address,[string]$Playback,
         Wait-AudioLeaseTask $ackRead $proc $clock
         if ($ackRead.GetAwaiter().GetResult() -ne 1 -or $ack[0] -ne 1) { throw 'Audio lease pipe acknowledgement missing.' }
         return @{Process=$proc;StopFile=$stop;Heartbeat=$heartbeat;Out=$proc.StandardOutput.ReadLineAsync();
-            Err=$proc.StandardError.ReadLineAsync();Active=$false;LastError=$null;CaptureClockEvidence=$CaptureClockEvidence}
+            Err=$proc.StandardError.ReadLineAsync();Active=$false;LastError=$null;CaptureClockEvidence=$CaptureClockEvidence;
+            CaptureClockUiEnabled=($CaptureClockEvidence -and [bool]$script:uiDiagnosticNonce);CaptureClockUiRetired=$false}
     } catch {
         try { if ($proc) { Stop-OwnedProcess $proc } } finally { if ($heartbeat) { $heartbeat.Dispose() } }
         if ([IO.File]::Exists($stop)) { [IO.File]::Delete($stop) }
@@ -416,28 +417,95 @@ function Test-CaptureClockLine([string]$Line) {
         ($Matches[5] -eq '1' -or $values[0] -eq [uint64]::MaxValue))
 }
 
+# Native emission time is a same-boot PC clock, not a capture timestamp.
+# Keep the already opt-in legacy V1 line unchanged; never forward a raw
+# timed line or infer a phone/audio lease from it.
+function Get-TimedCaptureClockFields([string]$Line) {
+    $prefix='VRAUDIO_CAPTURE_CLOCK_TIMED_V1 '
+    if (!$Line -or $Line.Length -gt 160 -or !($Line -cmatch '\AVRAUDIO_CAPTURE_CLOCK_TIMED_V1 ([1-9][0-9]{0,19}) (0|[1-9][0-9]{0,19}) (0|[1-9][0-9]{0,19}) (0|[1-9][0-9]{0,19}) (0|[1-9][0-9]{0,19}) ([01])\z')) { return }
+    $values=@()
+    foreach($index in 1..5) {
+        [uint64]$value=0
+        if (![uint64]::TryParse($Matches[$index],[Globalization.NumberStyles]::None,[Globalization.CultureInfo]::InvariantCulture,[ref]$value)) { return }
+        $values+=$value
+    }
+    if ([decimal]$values[1] -ne ([decimal]$values[2]+[decimal]$values[3]+[decimal]$values[4]) -or
+        ($Matches[6] -eq '0' -and $values[1] -ne [uint64]::MaxValue) -or
+        ($values[2] -ne 0 -and $values[4] -eq 0)) { return }
+    return $Line.Substring($prefix.Length)
+}
+
+function Clear-CaptureClockUiReport($Audio) {
+    if (!$Audio -or !$Audio['CaptureClockUiEnabled'] -or $Audio['CaptureClockUiRetired']) { return }
+    # Revoke before any I/O or native cleanup; even a failed output write
+    # cannot re-arm this helper. The caller also expires/clears on pipe loss.
+    $Audio['CaptureClockUiRetired']=$true
+    try {
+        [Console]::WriteLine()
+        [Console]::WriteLine("VRFUSION_AUDIO_CLOCK_CLEAR_V1 $script:uiDiagnosticNonce")
+    } catch { } # diagnostics must not interfere with owned cleanup
+}
+
+function Write-CaptureClockUiReport($Audio,[string]$Stream,[string]$Line) {
+    if (!$Audio['CaptureClockUiEnabled'] -or $Audio['CaptureClockUiRetired']) { return }
+    try {
+        $fields=Get-TimedCaptureClockFields $Line
+        if ($Stream -cne 'Out' -or !$fields -or !$Audio.Active -or
+            $Audio.Process.HasExited -or (Test-Cancelled)) {
+            Clear-CaptureClockUiReport $Audio
+            return
+        }
+        # ReadLineAsync can return a final unterminated line at EOF. If
+        # the already-scheduled next read proves EOF/failure, retire before
+        # forwarding even a complete-looking queued record. No new read.
+        $next=$Audio['Out']
+        if ($next -and $next.IsCompleted -and $null -eq $next.GetAwaiter().GetResult()) {
+            Clear-CaptureClockUiReport $Audio
+            return
+        }
+        [Console]::WriteLine()
+        [Console]::WriteLine("VRFUSION_AUDIO_CLOCK_V1 $script:uiDiagnosticNonce $fields")
+    } catch { Clear-CaptureClockUiReport $Audio }
+}
+
 function Update-PcAudioBridge($Audio) {
-    if (!$Audio -or (Test-Cancelled)) { return }
+    if (!$Audio) { return }
+    if (Test-Cancelled) { Clear-CaptureClockUiReport $Audio; return }
+    try {
     foreach($stream in @('Out','Err')) {
         if (!$Audio[$stream] -or !$Audio[$stream].IsCompleted) { continue }
         $line=$Audio[$stream].GetAwaiter().GetResult()
-        if ($null -eq $line) { $Audio[$stream]=$null; continue }
+        if ($null -eq $line) {
+            if ($stream -eq 'Out') { Clear-CaptureClockUiReport $Audio }
+            $Audio[$stream]=$null; continue
+        }
         $Audio[$stream]=if($stream -eq 'Out'){$Audio.Process.StandardOutput.ReadLineAsync()}else{$Audio.Process.StandardError.ReadLineAsync()}
-        if ($line -cmatch '^VRAUDIO_CONNECTED desired_playback=[01] desired_mic=[01] mic_route=(none|explicit-render)$') {
+        if ($line.IndexOf('VRAUDIO_CAPTURE_CLOCK_TIMED_',[StringComparison]::Ordinal) -ge 0 -or
+            $line.IndexOf('VRFUSION_AUDIO_CLOCK_',[StringComparison]::Ordinal) -ge 0) {
+            # Reserve both namespaces against arbitrary child output. A
+            # timed native stdout line alone may become our outer report.
+            Write-CaptureClockUiReport $Audio $stream $line
+            if ($line.StartsWith('VRAUDIO_FAILED:',[StringComparison]::Ordinal)) { $Audio.LastError='VRAUDIO_FAILED: unclassified audio diagnostic output' }
+        } elseif ($line -cmatch '^VRAUDIO_CONNECTED desired_playback=[01] desired_mic=[01] mic_route=(none|explicit-render)$') {
             $Audio.Active=$true
             Write-Host "Audio transport authenticated. $line"
         } elseif ($line -cmatch '^VRAUDIO_STATUS playback_actual=[01] mic_actual=[01] mic_channels=[012] tx_frames=[0-9]+ rx_frames=[0-9]+ dropped=[0-9]+ mic_route=(none|explicit-render)$') {
             Write-Host $line
         } elseif ($stream -eq 'Out' -and $Audio.CaptureClockEvidence -and (Test-CaptureClockLine $line)) {
             Write-Host $line
-        } elseif ($line.StartsWith('VRAUDIO_FAILED:',[StringComparison]::Ordinal)) { $Audio.LastError=$line }
+        } elseif ($line.StartsWith('VRAUDIO_FAILED:',[StringComparison]::Ordinal)) {
+            Clear-CaptureClockUiReport $Audio
+            $Audio.LastError=$line
+        }
     }
     if ($Audio.Process.HasExited) { throw "Requested audio bridge stopped ($($Audio.Process.ExitCode)). $($Audio.LastError) No automatic audio restart." }
     [void]$Audio.Heartbeat.Set()
+    } catch { Clear-CaptureClockUiReport $Audio; throw }
 }
 
 function Stop-PcAudioBridge($Audio) {
     if (!$Audio) { return }
+    Clear-CaptureClockUiReport $Audio
     $failure=$null
     try {
         if (!$Audio.Process.HasExited) {
@@ -2361,6 +2429,7 @@ try {
                 # re-arm either direction in this session; keep original cleanup
                 # intent so the final exact-token stop can release a manual offer.
                 if ($audioRequested -and $transientNativeNetwork) {
+                    Clear-CaptureClockUiReport $pcAudio
                     $audioRequested=$false
                     if ($phoneTrackingLease) { $phoneTrackingLease.AudioRequested=$false }
                     Stop-PcAudioBridge $pcAudio
@@ -2407,6 +2476,7 @@ try {
     Write-Error $_ -ErrorAction Continue
     $result = 1
 } finally {
+    Clear-CaptureClockUiReport $pcAudio
     # Cancelled cleanup must not produce a typed failure marker. A concurrent
     # cancellation can become visible during the existing cleanup as well.
     if ($script:uiDiagnosticCode -ne 0) {

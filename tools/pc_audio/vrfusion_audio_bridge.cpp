@@ -403,6 +403,7 @@ int bridge(const Args& a,std::string token,const Lifetime& life){
                 const auto& c=capture->clock_counts();
                 std::cout<<"VRAUDIO_CAPTURE_CLOCK_V1 packets="<<c.packets<<" pairs="<<c.pairs
                     <<" unusable="<<c.unusable<<" no_delta="<<c.no_delta<<" exact="<<(c.exact?1:0)<<std::endl;
+                clock_evidence::write_timed_capture_report(std::cout,GetTickCount64(),c);
                 last_clock_report=now;
             }
         }

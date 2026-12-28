@@ -21,6 +21,7 @@ const STOP_REAP: Duration = Duration::from_secs(2);
 const LOG_LIMIT: usize = 1800;
 const DIAG_ENV: &str = "VRFUSION_UI_DIAG_NONCE";
 const DIAG_NAMESPACE: &str = "VRFUSION_DIAG_";
+const AUDIO_CLOCK_NAMESPACE: &str = "VRFUSION_AUDIO_CLOCK_";
 
 fn diagnostic_nonce() -> Option<String> {
     use windows_sys::Win32::Security::Cryptography::{BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG};
@@ -79,7 +80,7 @@ pub fn run_with_audio(
     phone_address: Option<String>,
     audio: AudioSelection,
 ) -> Receiver<Outcome> {
-    run_with_audio_timeout(root, operation, adb_serial, phone_address, audio, wait_limit(operation),None)
+    run_with_audio_timeout(root, operation, adb_serial, phone_address, audio, wait_limit(operation),None,false)
 }
 
 #[cfg(test)]
@@ -90,12 +91,20 @@ fn run_with_timeout(
     phone_address: Option<String>,
     timeout: Duration,
 ) -> Receiver<Outcome> {
-    run_with_audio_timeout(root, operation, adb_serial, phone_address, AudioSelection::default(), timeout,None)
+    run_with_audio_timeout(root, operation, adb_serial, phone_address, AudioSelection::default(), timeout,None,false)
 }
 
 pub fn run_owned_start(root:PathBuf,adb_serial:Option<String>,phone_address:Option<String>,audio:AudioSelection,
     stages:stage_telemetry::Session)->Receiver<Outcome>{
-    run_with_audio_timeout(root,Operation::Start,adb_serial,phone_address,audio,START_WAIT_LIMIT,Some(stages))
+    run_owned_start_with_audio_clock(root,adb_serial,phone_address,audio,stages,false)
+}
+
+// Separate runtime request, not persisted audio preferences. The UI must
+// retire this same owner synchronously on Stop/replacement/route loss.
+// The launcher flag is connected only with the explicit UI consent stage.
+pub fn run_owned_start_with_audio_clock(root:PathBuf,adb_serial:Option<String>,phone_address:Option<String>,
+    audio:AudioSelection,stages:stage_telemetry::Session,request_audio_clock:bool)->Receiver<Outcome>{
+    run_with_audio_timeout(root,Operation::Start,adb_serial,phone_address,audio,START_WAIT_LIMIT,Some(stages),request_audio_clock)
 }
 
 fn run_with_audio_timeout(
@@ -106,15 +115,19 @@ fn run_with_audio_timeout(
     audio: AudioSelection,
     timeout: Duration,
     stages:Option<stage_telemetry::Session>,
+    request_audio_clock:bool,
 ) -> Receiver<Outcome> {
     let (tx, rx) = mpsc::channel();
     let error_tx = tx.clone();
+    let stage_on_spawn_failure=stages.clone();
     if let Err(error) = thread::Builder::new()
         .name("vrfusion-session".into())
         .spawn(move || {
             // Only our explicit argument validator, not arbitrary OS InvalidInput,
             // authorizes the canonical INVALID_INPUT code.
             let invalid=invalid_start(operation,adb_serial.as_deref(),phone_address.as_deref(),&audio);
+            let request_audio_clock=request_audio_clock && operation==Operation::Start && stages.is_some()
+                && audio.valid() && audio.playback_endpoint.is_some() && !audio.mic && audio.mic_render_endpoint.is_none();
             let nonce=(operation==Operation::Start).then(diagnostic_nonce).flatten();
             let result = launch(
                 &root,
@@ -125,8 +138,9 @@ fn run_with_audio_timeout(
                 nonce.as_deref(),
             );
             match result {
-                Ok(child) => supervise(child, operation, timeout, tx,stages,nonce),
+                Ok(child) => supervise(child, operation, timeout, tx,stages,nonce,request_audio_clock),
                 Err(error) => {
+                    if let Some(stages)=stages{stages.retire_audio_clock();}
                     let mut failure=outcome(operation,Status::Failed,error.to_string());
                     if invalid{failure.diagnostic=Some(Code::InvalidInput);}
                     let _ = tx.send(failure);
@@ -134,6 +148,7 @@ fn run_with_audio_timeout(
             }
         })
     {
+        if let Some(stages)=stage_on_spawn_failure{stages.retire_audio_clock();}
         let _ = error_tx.send(outcome(operation, Status::Failed, error.to_string()));
     }
     rx
@@ -242,10 +257,14 @@ enum Stream {
 enum PipeEvent {
     Record { stdout:bool, line:String, terminated:bool, oversized:bool },
     StdoutEof,
+    StdoutReadFailed,
 }
 
 fn has_diagnostic_namespace(bytes:&[u8])->bool{
     bytes.windows(DIAG_NAMESPACE.len()).any(|part|part==DIAG_NAMESPACE.as_bytes())
+}
+fn has_audio_clock_namespace(bytes:&[u8])->bool{
+    bytes.windows(AUDIO_CLOCK_NAMESPACE.len()).any(|part|part==AUDIO_CLOCK_NAMESPACE.as_bytes())
 }
 
 // Cap input bytes before allocating, split both CR progress records and LF lines.
@@ -266,7 +285,7 @@ fn bounded_records(mut reader: impl BufRead, mut record: impl FnMut(&[u8],bool,b
                 if b==b'\n'{continue;}
             }
             if b == b'\r' || b == b'\n' {
-                if b==b'\r' && has_diagnostic_namespace(&line){pending_cr=true;continue;}
+                if b==b'\r' && (has_diagnostic_namespace(&line)||has_audio_clock_namespace(&line)){pending_cr=true;continue;}
                 if !line.is_empty() || oversized { record(&line,b==b'\n',oversized); }
                 line.clear(); oversized = false;
             } else if line.len() < LOG_LIMIT && !oversized {
@@ -296,7 +315,9 @@ fn drain<R: Read + Send + 'static>(
                 let line = String::from_utf8_lossy(bytes).into_owned();
                 let _ = tx.send(PipeEvent::Record{stdout,line,terminated,oversized});
             });
-            if stdout && read.is_ok(){let _=tx.send(PipeEvent::StdoutEof);}
+            if stdout{
+                let _=tx.send(if read.is_ok(){PipeEvent::StdoutEof}else{PipeEvent::StdoutReadFailed});
+            }
         })?;
     Ok(())
 }
@@ -321,13 +342,18 @@ struct TerminalDiagnostic {
 impl TerminalDiagnostic {
     // Returns whether the record is reserved/private and must not enter any log.
     fn record(&mut self,stdout:bool,line:&str,terminated:bool,oversized:bool)->bool{
-        let reserved=has_diagnostic_namespace(line.as_bytes()) ||
+        let audio=stage_telemetry::audio_clock_namespace(line);
+        let reserved=audio || has_diagnostic_namespace(line.as_bytes()) ||
             self.nonce.as_ref().is_some_and(|nonce|line.contains(nonce.as_str()));
         if !stdout{return reserved;}
         if self.candidate.is_some() && (!line.trim().is_empty() || oversized) {
             // No later stdout record may follow the sole terminal marker.
             self.invalid=true;
         }
+        // Audio records use the same nonce but have a separate grammar and
+        // owner. Never interpret them as a malformed I1 terminal candidate.
+        // The preceding terminal-last check still applies to every stdout line.
+        if audio{return true;}
         let Some(nonce)=self.nonce.as_deref()else{return reserved;};
         if !reserved || !line.contains(nonce){return reserved;}
         let mut fields=line.split(' ');
@@ -365,12 +391,44 @@ impl Log {
     fn event(&mut self,event:PipeEvent){
         match event {
             PipeEvent::StdoutEof=>self.diagnostic.stdout_eof=true,
+            PipeEvent::StdoutReadFailed=>{},
             PipeEvent::Record{stdout,line,terminated,oversized}=>{
                 if !self.diagnostic.record(stdout,&line,terminated,oversized) && !oversized {
                     self.record(stdout,&line);
                 }
             }
         }
+    }
+    // Audio cannot be accepted before the launcher handshake. A current-nonce
+    // reserved audio line arriving early, terminal evidence, or stdout loss
+    // permanently fences this invocation before any later arm.
+    fn preaccept_event(&mut self,event:PipeEvent,stages:Option<&stage_telemetry::Session>){
+        let retire=match &event{
+            PipeEvent::StdoutEof|PipeEvent::StdoutReadFailed=>true,
+            PipeEvent::Record{line,..}=>stage_telemetry::audio_clock_namespace(line)&&
+                self.diagnostic.nonce.as_ref().is_some_and(|nonce|line.contains(nonce.as_str())),
+        };
+        self.event(event);
+        if retire||self.diagnostic.candidate.is_some(){
+            if let Some(stages)=stages{stages.retire_audio_clock();}
+        }
+    }
+    fn owned_event(&mut self,event:PipeEvent,stages:&stage_telemetry::Session){
+        self.owned_event_with_clock(event,stages,stage_telemetry::ticks);
+    }
+    fn owned_event_with_clock(&mut self,event:PipeEvent,stages:&stage_telemetry::Session,now:impl FnOnce()->u64){
+        match &event{
+            PipeEvent::StdoutEof|PipeEvent::StdoutReadFailed=>stages.retire_audio_clock(),
+            PipeEvent::Record{stdout,line,terminated,oversized}=>{
+                if stage_telemetry::audio_clock_namespace(line){
+                    stages.record_audio_clock_with_clock(*stdout,line,*terminated,*oversized,now);
+                }else if *stdout&&!*oversized&&!has_diagnostic_namespace(line.as_bytes()){
+                    stages.record(line,now());
+                }
+            }
+        }
+        self.event(event);
+        if self.diagnostic.candidate.is_some(){stages.retire_audio_clock();}
     }
     fn record(&mut self, stdout: bool, line: &str) {
         let line = line.trim();
@@ -446,20 +504,14 @@ fn follow_owned_stages(mut child:Child,lines:Receiver<PipeEvent>,stages:stage_te
             Ok(None)=>{},
         }
         match lines.recv_timeout(POLL){
-            Ok(event)=>{
-                if let PipeEvent::Record{stdout:true,line,oversized:false,..}=&event{
-                    if !has_diagnostic_namespace(line.as_bytes()){
-                        stages.record(line,stage_telemetry::ticks());
-                    }
-                }
-                log.event(event);
-            },
+            Ok(event)=>log.owned_event(event,&stages),
             Err(RecvTimeoutError::Timeout)=>{},
             Err(RecvTimeoutError::Disconnected)=>break None,
         }
     };
     // EOF alone is not proof of process exit. Clear live stages immediately;
     // after exit, drain only terminal evidence within the existing short bound.
+    stages.retire_audio_clock();
     stages.clear();
     if observed.is_some(){
         let deadline=Instant::now()+EXIT_DRAIN;
@@ -482,7 +534,7 @@ fn follow_owned_stages(mut child:Child,lines:Receiver<PipeEvent>,stages:stage_te
     stages.finish_with_diagnostic(end,diagnostic);
 }
 
-fn supervise(mut child: Child, operation: Operation, timeout: Duration, result: Sender<Outcome>,stages:Option<stage_telemetry::Session>,nonce:Option<String>) {
+fn supervise(mut child: Child, operation: Operation, timeout: Duration, result: Sender<Outcome>,stages:Option<stage_telemetry::Session>,nonce:Option<String>,request_audio_clock:bool) {
     let (lines_tx, lines) = mpsc::sync_channel(128);
     let stdout_tx = lines_tx.clone();
     let started_readers = child
@@ -498,6 +550,7 @@ fn supervise(mut child: Child, operation: Operation, timeout: Duration, result: 
                 .and_then(|pipe| drain(pipe, Stream::Stderr, lines_tx))
         });
     if let Err(error) = started_readers {
+        if let Some(stages)=&stages{stages.retire_audio_clock();}
         // The script may already own a VR session. Never force-terminate a Start launcher.
         let _ = result.send(outcome(operation, Status::Failed, error.to_string()));
         drop(lines); // unblock any already-started bounded reader before waiting
@@ -516,8 +569,11 @@ fn supervise(mut child: Child, operation: Operation, timeout: Duration, result: 
     loop {
         if !streams_closed {
             match lines.recv_timeout(POLL) {
-                Ok(event) => log.event(event),
-                Err(RecvTimeoutError::Disconnected) => streams_closed = true,
+                Ok(event) => log.preaccept_event(event,stages.as_ref()),
+                Err(RecvTimeoutError::Disconnected) => {
+                    streams_closed=true;
+                    if let Some(stages)=&stages{stages.retire_audio_clock();}
+                },
                 Err(RecvTimeoutError::Timeout) => {}
             }
         } else {
@@ -529,6 +585,7 @@ fn supervise(mut child: Child, operation: Operation, timeout: Duration, result: 
                 Ok(Some(status)) => exit = Some((status, Instant::now())),
                 Ok(None) => {}
                 Err(error) => {
+                    if let Some(stages)=&stages{stages.retire_audio_clock();}
                     let _ = result.send(outcome(
                         operation,
                         Status::Failed,
@@ -556,14 +613,21 @@ fn supervise(mut child: Child, operation: Operation, timeout: Duration, result: 
                     _ => false,
                 };
                 if can_report {
-                    let _ = result.send(outcome(
+                    let sent = result.send(outcome(
                         operation,
                         status,
                         log.detail(String::new()).trim().into(),
-                    ));
+                    )).is_ok();
                     if status==Status::Started{
-                        if let Some(stages)=stages{follow_owned_stages(child,lines,stages,log);return;}
+                        if let Some(stages)=stages.as_ref(){
+                            if sent && request_audio_clock && exit.is_none(){
+                                if let Some(nonce)=log.diagnostic.nonce.as_deref(){stages.arm_audio_clock(nonce);}
+                                else{stages.retire_audio_clock();}
+                            }else{stages.retire_audio_clock();}
+                            follow_owned_stages(child,lines,stages.clone(),log);return;
+                        }
                     }
+                    if let Some(stages)=&stages{stages.retire_audio_clock();}
                     drop(lines);
                     let _ = child.wait(); // The worker, not egui, reaps the actual session later.
                     return;
@@ -574,6 +638,7 @@ fn supervise(mut child: Child, operation: Operation, timeout: Duration, result: 
         if let Some((status, observed_at)) = exit {
             // A descendant might inherit a pipe. Never block on EOF after the launcher itself exits.
             if streams_closed || observed_at.elapsed() >= EXIT_DRAIN {
+                if let Some(stages)=&stages{stages.retire_audio_clock();}
                 let status_kind = if operation == Operation::Stop {
                     log.stop_status(status.code())
                 } else {
@@ -593,6 +658,7 @@ fn supervise(mut child: Child, operation: Operation, timeout: Duration, result: 
         }
 
         if deadline_exceeded(exit.is_some(), Instant::now(), deadline) {
+            if let Some(stages)=&stages{stages.retire_audio_clock();}
             let _ = result.send(outcome(
                 operation,
                 Status::TimedOut,
@@ -868,6 +934,105 @@ exit 0
         }
         let invalid_then_valid=format!("VRFUSION_DIAG_V1 {nonce} START 0107\n{valid}\n");
         assert_eq!(check(invalid_then_valid.as_bytes(),true,Some(7),true),None);
+    }
+
+    #[test]
+    fn audio_namespace_isolated_from_terminal_diagnostic_and_fenced_by_owned_lifecycle(){
+        const NONCE:&str="0123456789abcdef0123456789abcdef";
+        const OTHER:&str="fedcba9876543210fedcba9876543210";
+        let make_log=||Log{diagnostic:TerminalDiagnostic{nonce:Some(NONCE.into()),..TerminalDiagnostic::default()},..Log::default()};
+        let report=format!("VRFUSION_AUDIO_CLOCK_V1 {NONCE} 100 3 1 1 1 1");
+        let terminal=format!("VRFUSION_DIAG_V1 {NONCE} START 107");
+        let event=|line:&str|PipeEvent::Record{stdout:true,line:line.into(),terminated:true,oversized:false};
+        let owner=stage_telemetry::Session::default();owner.arm_audio_clock(NONCE);
+        let mut log=make_log();
+        // Actual splitter must recognize CRLF for both reserved namespaces,
+        // and the audio record must not poison a later real I1 marker.
+        bounded_records(BufReader::with_capacity(3,format!("{report}\r\n").as_bytes()),|r,terminated,oversized|{
+            log.owned_event_with_clock(PipeEvent::Record{stdout:true,line:String::from_utf8_lossy(r).into_owned(),terminated,oversized},&owner,||100);
+        }).unwrap();
+        assert_eq!(owner.audio_clock_snapshot_with_clock(||100).unwrap().packets,3);
+        assert!(!log.diagnostic.invalid);
+        log.owned_event_with_clock(event(&terminal),&owner,||101);
+        assert!(owner.audio_clock_snapshot_with_clock(||101).is_none());
+        log.owned_event(PipeEvent::StdoutEof,&owner);
+        assert_eq!(log.diagnostic.failed_code(Some(1)),Some(Code::ResourceBusy));
+        assert!(!log.detail(String::new()).contains(NONCE));
+        assert!(!log.detail(String::new()).contains(AUDIO_CLOCK_NAMESPACE));
+        assert!(!log.detail(String::new()).contains(DIAG_NAMESPACE));
+        // A later audio stdout line invalidates the terminal-last rule even
+        // though it has its own grammar and cannot revive the retired owner.
+        log.owned_event_with_clock(event(&report),&owner,||102);
+        assert!(log.diagnostic.failed_code(Some(1)).is_none());
+        assert!(owner.audio_clock_snapshot_with_clock(||102).is_none());
+        for close in [PipeEvent::StdoutEof,PipeEvent::StdoutReadFailed]{
+            let owner=stage_telemetry::Session::default();owner.arm_audio_clock(NONCE);
+            let mut log=make_log();
+            log.owned_event_with_clock(event(&report),&owner,||100);
+            assert!(owner.audio_clock_snapshot_with_clock(||100).is_some());
+            log.owned_event(close,&owner);
+            log.owned_event_with_clock(event(&report),&owner,||101);
+            assert!(owner.audio_clock_snapshot_with_clock(||101).is_none());
+        }
+        let early=stage_telemetry::Session::default();
+        let mut log=make_log();
+        log.preaccept_event(event(&report),Some(&early));
+        early.arm_audio_clock(NONCE);
+        log.owned_event_with_clock(event(&report),&early,||100);
+        assert!(early.audio_clock_snapshot_with_clock(||100).is_none());
+        let fresh=stage_telemetry::Session::default();
+        let mut log=make_log();
+        log.preaccept_event(event(&report.replace(NONCE,OTHER)),Some(&fresh));
+        fresh.arm_audio_clock(NONCE);
+        log.owned_event_with_clock(event(&report),&fresh,||100);
+        assert!(fresh.audio_clock_snapshot_with_clock(||100).is_some());
+        log.owned_event_with_clock(event(&format!("VRFUSION_AUDIO_CLOCK_CLEAR_V1 {NONCE}")),&fresh,||101);
+        log.owned_event_with_clock(event(&report),&fresh,||102);
+        assert!(fresh.audio_clock_snapshot_with_clock(||102).is_none());
+        let false_request=stage_telemetry::Session::default();
+        let mut log=make_log();
+        log.owned_event_with_clock(event(&report),&false_request,||100);
+        assert!(false_request.audio_clock_snapshot_with_clock(||100).is_none());
+    }
+
+    #[test]
+    fn actual_owned_start_arms_clock_only_for_explicit_playback_without_mic(){
+        // A synthetic launcher script only; no audio helper, phone or endpoint
+        // is opened. A following ordinary video stage acts as a pipe-order
+        // acknowledgement that the preceding audio record was consumed.
+        for (request,mic,want) in [(true,false,true),(false,false,false),(true,true,false)]{
+            let stub=Stub::new(r#"
+param([string]$AudioPlaybackEndpoint,[switch]$AudioMic)
+Write-Output 'VRFUSION_START status=accepted'
+Add-Type -Name Tick -Namespace AudioClockTest -MemberDefinition '[System.Runtime.InteropServices.DllImport("kernel32.dll")] public static extern ulong GetTickCount64();'
+$n=$env:VRFUSION_UI_DIAG_NONCE
+$t=[AudioClockTest.Tick]::GetTickCount64()
+Write-Output "VRFUSION_AUDIO_CLOCK_V1 $n $t 3 1 1 1 1"
+Write-Output 'VRFUSION_STAGE_OWNER_V1 ff 2'
+Write-Output "VRFUSION_STAGE_V1 ff 2 3 2 $t 1 2 3 5"
+$gate=Join-Path $PSScriptRoot 'exit-gate'
+$clock=[Diagnostics.Stopwatch]::StartNew()
+while(!(Test-Path -LiteralPath $gate) -and $clock.ElapsedMilliseconds -lt 10000){Start-Sleep -Milliseconds 40}
+exit 0
+"#);
+            let owner=stage_telemetry::Session::default();
+            let audio=AudioSelection{playback_endpoint:Some("fixture playback".into()),mic,mic_render_endpoint:None};
+            let rx=run_owned_start_with_audio_clock(stub.0.clone(),None,None,audio,owner.clone(),request);
+            let accepted=rx.recv_timeout(Duration::from_secs(15)).unwrap();
+            assert_eq!(accepted.status,Status::Started);
+            let deadline=Instant::now()+Duration::from_secs(8);
+            while owner.snapshot(stage_telemetry::ticks()).is_none(){
+                assert!(Instant::now()<deadline,"ordinary stage after audio report not received");
+                thread::sleep(POLL);
+            }
+            assert_eq!(owner.audio_clock_snapshot().map(|counts|counts.packets),want.then_some(3));
+            owner.retire_audio_clock();
+            assert!(owner.audio_clock_snapshot().is_none());
+            fs::write(stub.0.join("exit-gate"),b"go").unwrap();
+            let deadline=Instant::now()+Duration::from_secs(5);
+            while owner.ended().is_none(){assert!(Instant::now()<deadline);thread::sleep(POLL);}
+            assert!(owner.audio_clock_snapshot().is_none());
+        }
     }
 
     #[test]

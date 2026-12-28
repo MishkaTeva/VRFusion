@@ -2,6 +2,13 @@
 use std::sync::{Arc,Mutex};
 use crate::diagnostic::Code;
 
+// Kept with the owned launcher state; the pure module also has an independent
+// headless test entry point in CI.
+#[path="audio_clock_report.rs"]
+mod audio_clock_report;
+pub(super) use audio_clock_report::Counts as AudioClockCounts;
+pub(super) fn audio_clock_namespace(line:&str)->bool{audio_clock_report::has_namespace(line)}
+
 const TTL_MS:u64=2500;
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub(super) struct Snapshot {
@@ -12,6 +19,13 @@ pub(super) struct Snapshot {
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub(super) enum OwnedExit { Clean, Failed, Unobserved }
 #[derive(Default)]
+enum AudioClockSlot{
+    #[default]
+    Unarmed,
+    Active(audio_clock_report::ReportState),
+    Retired,
+}
+#[derive(Default)]
 struct Owner{
     end:Option<OwnedExit>,
     diagnostic:Option<Code>,
@@ -20,6 +34,12 @@ struct Owner{
     seq:u64,
     emitted:u64,
     stage:Option<Snapshot>,
+    audio_clock:AudioClockSlot,
+}
+impl Owner{
+    fn clear_video(&mut self){
+        self.generation=0;self.epoch=0;self.seq=0;self.emitted=0;self.stage=None;
+    }
 }
 #[derive(Clone,Default)]
 pub(super) struct Session(Arc<Mutex<Owner>>);
@@ -34,7 +54,38 @@ pub(super) fn ticks()->u64{unsafe{windows_sys::Win32::System::SystemInformation:
 impl Session{
     pub fn clear(&self){
         let mut o=self.0.lock().unwrap_or_else(|e|e.into_inner());
-        *o=Owner{end:o.end,diagnostic:o.diagnostic,..Owner::default()};
+        o.clear_video();
+    }
+    // Called only for an explicitly requested playback-only owned Start, after
+    // acceptance. A caller retirement before this point prevents arming.
+    pub fn arm_audio_clock(&self,nonce:&str){
+        let mut o=self.0.lock().unwrap_or_else(|e|e.into_inner());
+        if o.end.is_none()&&matches!(&o.audio_clock,AudioClockSlot::Unarmed){
+            o.audio_clock=audio_clock_report::ReportState::new(nonce)
+                .map(AudioClockSlot::Active).unwrap_or(AudioClockSlot::Retired);
+        }
+    }
+    pub fn retire_audio_clock(&self){
+        let mut o=self.0.lock().unwrap_or_else(|e|e.into_inner());
+        o.audio_clock=AudioClockSlot::Retired;
+    }
+    pub(super) fn record_audio_clock_with_clock(&self,stdout:bool,line:&str,terminated:bool,oversized:bool,now:impl FnOnce()->u64){
+        let mut o=self.0.lock().unwrap_or_else(|e|e.into_inner());
+        if o.end.is_none(){
+            if let AudioClockSlot::Active(state)=&mut o.audio_clock{
+                // Sample the receipt clock only after locking. A concurrent UI
+                // snapshot can't advance the clock watermark ahead of this record.
+                state.record(stdout,line,terminated,oversized,now());
+            }
+        }
+    }
+    pub fn audio_clock_snapshot(&self)->Option<AudioClockCounts>{
+        self.audio_clock_snapshot_with_clock(ticks)
+    }
+    pub(super) fn audio_clock_snapshot_with_clock(&self,now:impl FnOnce()->u64)->Option<AudioClockCounts>{
+        let mut o=self.0.lock().unwrap_or_else(|e|e.into_inner());
+        if o.end.is_some(){return None;}
+        if let AudioClockSlot::Active(state)=&mut o.audio_clock{state.snapshot(now())}else{None}
     }
     pub fn finish(&self,end:OwnedExit){
         self.finish_with_diagnostic(end,None);
@@ -43,7 +94,7 @@ impl Session{
         let mut o=self.0.lock().unwrap_or_else(|e|e.into_inner());
         if o.end.is_none(){
             let diagnostic=if end==OwnedExit::Failed{diagnostic}else{None};
-            *o=Owner{end:Some(end),diagnostic,..Owner::default()};
+            *o=Owner{end:Some(end),diagnostic,audio_clock:AudioClockSlot::Retired,..Owner::default()};
         }
     }
     pub fn ended(&self)->Option<OwnedExit>{self.0.lock().unwrap_or_else(|e|e.into_inner()).end}
@@ -57,7 +108,7 @@ impl Session{
         let Some(verb)=f.next()else{return;};
         let mut o=self.0.lock().unwrap_or_else(|e|e.into_inner());
         if o.end.is_some(){return;}
-        if verb=="VRFUSION_STAGE_CLEAR_V1"&&f.next().is_none(){*o=Owner::default();return;}
+        if verb=="VRFUSION_STAGE_CLEAR_V1"&&f.next().is_none(){o.clear_video();return;}
         let Some(g)=f.next().and_then(generation)else{return;};
         let Some(epoch)=f.next().and_then(decimal).filter(|v|*v!=0)else{return;};
         if verb=="VRFUSION_STAGE_OWNER_V1"&&f.next().is_none(){
@@ -85,6 +136,38 @@ impl Session{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn audio_clock_owner_is_independent_of_video_clear_and_irreversibly_retired(){
+        const NONCE:&str="0123456789abcdef0123456789abcdef";
+        const OTHER:&str="fedcba9876543210fedcba9876543210";
+        let report=|nonce,at|format!("VRFUSION_AUDIO_CLOCK_V1 {nonce} {at} 3 1 1 1 1");
+        let counts=AudioClockCounts{packets:3,pairs:1,unusable:1,no_delta:1,exact:true};
+        let owner=Session::default();let replacement=Session::default();
+        owner.record_audio_clock_with_clock(true,&report(NONCE,100),true,false,||100);
+        assert!(owner.audio_clock_snapshot_with_clock(||100).is_none());
+        owner.arm_audio_clock(NONCE);
+        owner.record_audio_clock_with_clock(true,&report(NONCE,100),true,false,||100);
+        assert_eq!(owner.audio_clock_snapshot_with_clock(||100),Some(counts));
+        owner.record("VRFUSION_STAGE_CLEAR_V1",101);owner.clear();
+        assert_eq!(owner.audio_clock_snapshot_with_clock(||8_099),Some(counts));
+        assert!(owner.audio_clock_snapshot_with_clock(||8_100).is_none());
+        owner.record_audio_clock_with_clock(true,&report(NONCE,8_101),true,false,||8_101);
+        assert_eq!(owner.audio_clock_snapshot_with_clock(||8_101),Some(counts));
+        owner.retire_audio_clock();
+        owner.arm_audio_clock(NONCE);owner.clear();
+        owner.record_audio_clock_with_clock(true,&report(NONCE,8_102),true,false,||8_102);
+        assert!(owner.audio_clock_snapshot_with_clock(||8_102).is_none());
+        replacement.arm_audio_clock(OTHER);
+        replacement.record_audio_clock_with_clock(true,&report(NONCE,8_102),true,false,||8_102);
+        assert!(replacement.audio_clock_snapshot_with_clock(||8_102).is_none());
+        replacement.record_audio_clock_with_clock(true,&report(OTHER,8_103),true,false,||8_103);
+        assert_eq!(replacement.audio_clock_snapshot_with_clock(||8_103),Some(counts));
+        replacement.finish(OwnedExit::Clean);replacement.clear();
+        replacement.arm_audio_clock(OTHER);
+        assert!(replacement.audio_clock_snapshot_with_clock(||8_104).is_none());
+        let cancelled=Session::default();cancelled.retire_audio_clock();cancelled.arm_audio_clock(NONCE);
+        cancelled.record_audio_clock_with_clock(true,&report(NONCE,100),true,false,||100);
+        assert!(cancelled.audio_clock_snapshot_with_clock(||100).is_none());
+    }
     #[test]fn terminal_diagnostic_is_atomic_with_exact_owner_exit(){
         let failed=Session::default();let replacement=Session::default();
         failed.finish_with_diagnostic(OwnedExit::Failed,Some(Code::ResourceBusy));

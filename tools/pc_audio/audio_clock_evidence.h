@@ -1,8 +1,11 @@
 #pragma once
 #include <windows.h>
 #include <audioclient.h>
+#include <charconv>
 #include <cstdint>
+#include <cstring>
 #include <optional>
+#include <ostream>
 
 namespace vraudio::clock_evidence {
 // Caller supplies current, nonzero generation tokens. Keep one Observer per
@@ -107,6 +110,28 @@ struct CaptureCounts {
         }
     }
 };
+
+// One bounded, locale-independent line for the optional native capture-clock
+// report. The caller supplies the same-boot PC emission tick, not a capture
+// timestamp. No stream formatting/locale state is modified.
+inline void write_timed_capture_report(std::ostream& out, uint64_t emitted, const CaptureCounts& counts) {
+    constexpr char prefix[] = "VRAUDIO_CAPTURE_CLOCK_TIMED_V1 ";
+    // Five uint64 decimal fields (at most 20 digits + space), then flag + LF.
+    char line[sizeof(prefix)-1 + 5*21 + 2];
+    std::memcpy(line, prefix, sizeof(prefix)-1);
+    char* at = line + sizeof(prefix)-1;
+    const uint64_t values[] = {emitted,counts.packets,counts.pairs,counts.unusable,counts.no_delta};
+    for (uint64_t value : values) {
+        const auto written = std::to_chars(at, line + sizeof(line), value);
+        if (written.ec != std::errc{}) return;
+        at = written.ptr;
+        *at++ = ' ';
+    }
+    *at++ = counts.exact ? '1' : '0';
+    *at++ = '\n';
+    out.write(line, static_cast<std::streamsize>(at-line));
+    out.flush();
+}
 
 // One instance per existing fixed capture stream. Counts positive deltas,
 // not rate, loss, clock precision, independent-device drift or PCM quality.

@@ -737,7 +737,7 @@ if(!$failed -or !$p.Killed -or !$p.Disposed -or (Test-Path $stop)){throw 'lease 
 param([string]$Launcher)
 $ErrorActionPreference='Stop'
 $ast=[System.Management.Automation.Language.Parser]::ParseFile($Launcher,[ref]$null,[ref]$null)
-foreach($n in $ast.FindAll({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in @('Test-CaptureClockRequest','Test-CaptureClockLine','Update-PcAudioBridge')},$true)) {
+foreach($n in $ast.FindAll({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in @('Test-CaptureClockRequest','Test-CaptureClockLine','Get-TimedCaptureClockFields','Clear-CaptureClockUiReport','Write-CaptureClockUiReport','Update-PcAudioBridge')},$true)) {
     . ([scriptblock]::Create($n.Extent.Text))
 }
 if (!(Test-CaptureClockRequest $false '' $true 'render' $true)){throw 'default behavior changed'}
@@ -787,6 +787,135 @@ if($script:printed.Count -ne 1 -or $script:printed[0] -cne $status){throw 'ordin
             self.assertNotEqual(result.returncode,0)
             self.assertIn("Capture clock evidence requires explicit playback only","".join(result.stderr.splitlines()))
 
+    def test_timed_capture_clock_owned_report_fences(self):
+        script=self.root / "capture-clock-timed.ps1"
+        script.write_text(r"""
+param([string]$Launcher,[string]$Nonce)
+$ErrorActionPreference='Stop'
+$ast=[System.Management.Automation.Language.Parser]::ParseFile($Launcher,[ref]$null,[ref]$null)
+foreach($n in $ast.FindAll({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in @('Test-CaptureClockLine','Get-TimedCaptureClockFields','Clear-CaptureClockUiReport','Write-CaptureClockUiReport','Update-PcAudioBridge','Stop-PcAudioBridge')},$true)) {
+    . ([scriptblock]::Create($n.Extent.Text))
+}
+$script:uiDiagnosticNonce=$Nonce
+$script:cancelled=$false
+$script:legacy=@()
+function Test-Cancelled {return $script:cancelled}
+function Write-Host($line){$script:legacy+=@($line)}
+$good='VRAUDIO_CAPTURE_CLOCK_TIMED_V1 1234567 10 6 1 3 1'
+$maximum='VRAUDIO_CAPTURE_CLOCK_TIMED_V1 18446744073709551615 18446744073709551615 18446744073709551613 1 1 0'
+$zero='VRAUDIO_CAPTURE_CLOCK_TIMED_V1 1 0 0 0 0 1'
+foreach($line in @($good,$maximum,$zero)){
+    if((Get-TimedCaptureClockFields $line) -cne $line.Substring('VRAUDIO_CAPTURE_CLOCK_TIMED_V1 '.Length)){throw 'valid timed fields rejected'}
+}
+foreach($bad in @($good+' ', $good+"`n", ' '+$good, $good+' extra',
+    $good.Replace('1234567','0'),$good.Replace('1234567','01234567'),$good.Replace('1234567','18446744073709551616'),
+    $good.Replace(' 10 6 1 3 1',' 11 6 1 3 1'),$good.Replace(' 10 6 1 3 1',' 10 9 1 0 1'),
+    $good.Replace(' 10 6 1 3 1',' 10 6 1 3 0'),$good.Replace(' 10 6 1 3 1',' 0 18446744073709551615 1 0 1'),
+    $maximum.Replace('18446744073709551613','18446744073709551614'),$good.ToLowerInvariant())){
+    if(Get-TimedCaptureClockFields $bad){throw 'invalid timed fields accepted'}
+}
+function New-AudioFixture([string]$Out,[string]$Err,[bool]$Enabled=$true,[bool]$Active=$true){
+    $stdout=[IO.StringReader]::new($Out);$stderr=[IO.StringReader]::new($Err)
+    $heartbeat=[pscustomobject]@{Beats=0}
+    $heartbeat|Add-Member ScriptMethod Set {$this.Beats++;return $true}
+    $heartbeat|Add-Member ScriptMethod Dispose {}
+    $proc=[pscustomobject]@{HasExited=$false;ExitCode=7;StandardOutput=$stdout;StandardError=$stderr}
+    return @{Process=$proc;Heartbeat=$heartbeat;Active=$Active;LastError=$null;CaptureClockEvidence=$true;
+        CaptureClockUiEnabled=$Enabled;CaptureClockUiRetired=$false;Out=$stdout.ReadLineAsync();Err=$stderr.ReadLineAsync()}
+}
+function Markers {
+    return @($script:writer.ToString() -split '\r?\n' | Where-Object { $_ -ne '' })
+}
+function Assert-Markers([string[]]$Expected){
+    $actual=@(Markers)
+    if(($actual -join '|') -cne ($Expected -join '|')){throw 'outer diagnostic marker mismatch'}
+}
+function Reset-Fixture {
+    $script:writer.GetStringBuilder().Clear()|Out-Null
+    $script:legacy=@()
+    $script:cancelled=$false
+}
+$report="VRFUSION_AUDIO_CLOCK_V1 $Nonce 1234567 10 6 1 3 1"
+$clear="VRFUSION_AUDIO_CLOCK_CLEAR_V1 $Nonce"
+$original=[Console]::Out;$script:writer=[IO.StringWriter]::new()
+try{
+    [Console]::SetOut($script:writer)
+    $legacy='VRAUDIO_CAPTURE_CLOCK_V1 packets=10 pairs=6 unusable=1 no_delta=3 exact=1'
+    $audio=New-AudioFixture ($legacy+"`n"+$good+"`nother") ''
+    Update-PcAudioBridge $audio
+    Assert-Markers @()
+    if($script:legacy.Count -ne 1 -or $script:legacy[0] -cne $legacy){throw 'legacy V1 output changed'}
+    Update-PcAudioBridge $audio;Assert-Markers @($report)
+    if($audio.Heartbeat.Beats -ne 2){throw 'normal heartbeat changed'}
+    Update-PcAudioBridge $audio;Assert-Markers @($report)
+    Update-PcAudioBridge $audio;Assert-Markers @($report,$clear) # stdout EOF
+    $audio.Out=[IO.StringReader]::new($good).ReadLineAsync()
+    Update-PcAudioBridge $audio;Clear-CaptureClockUiReport $audio
+    Assert-Markers @($report,$clear) # late queued report and duplicate clear cannot revive
+
+    Reset-Fixture
+    $audio=New-AudioFixture $good '' $false
+    Update-PcAudioBridge $audio;Clear-CaptureClockUiReport $audio;Assert-Markers @()
+
+    foreach($bad in @($good+' extra',"VRFUSION_AUDIO_CLOCK_V1 $Nonce 1234567 10 6 1 3 1")){
+        Reset-Fixture
+        $audio=New-AudioFixture ($bad+"`n"+$good) ''
+        Update-PcAudioBridge $audio;Update-PcAudioBridge $audio
+        Assert-Markers @($clear)
+        if(!$audio.CaptureClockUiRetired -or $audio.Heartbeat.Beats -ne 2){throw 'malformed diagnostic affected transport'}
+    }
+    Reset-Fixture
+    $audio=New-AudioFixture ($good+"`n"+$good) '' $true $false
+    Update-PcAudioBridge $audio;$audio.Active=$true;Update-PcAudioBridge $audio
+    Assert-Markers @($clear) # not yet authenticated => no report even later
+
+    Reset-Fixture
+    $audio=New-AudioFixture 'other' $good
+    Update-PcAudioBridge $audio;Assert-Markers @($clear) # wrong stream
+
+    Reset-Fixture
+    $audio=New-AudioFixture $good ''
+    $audio.Process.HasExited=$true
+    $failed=$false;try{Update-PcAudioBridge $audio}catch{$failed=$true}
+    if(!$failed){throw 'existing helper exit failure hidden'}
+    Assert-Markers @($clear) # queued stdout from exited helper not accepted
+
+    Reset-Fixture
+    $audio=New-AudioFixture $good ''
+    Update-PcAudioBridge $audio;Assert-Markers @($clear) # complete-looking last line with already observed EOF
+
+    Reset-Fixture
+    $audio=New-AudioFixture ($good+"`nVRAUDIO_FAILED: fixture") ''
+    Update-PcAudioBridge $audio;Update-PcAudioBridge $audio
+    Assert-Markers @($report,$clear)
+    if($audio.LastError -cne 'VRAUDIO_FAILED: fixture'){throw 'existing failure hidden'}
+
+    Reset-Fixture
+    $audio=New-AudioFixture $good ''
+    $script:cancelled=$true;Update-PcAudioBridge $audio
+    Assert-Markers @($clear)
+    if($audio.Heartbeat.Beats -ne 0){throw 'cancelled heartbeat changed'}
+
+    Reset-Fixture
+    $audio=New-AudioFixture $good ''
+    $audio.StopFile=Join-Path $PSScriptRoot 'synthetic-stop'
+    $audio.Process|Add-Member ScriptMethod WaitForExit {
+        param([int]$Milliseconds)
+        Assert-Markers @($clear)
+        if($Milliseconds -ne 1000){throw 'existing wait changed'}
+        throw 'fixture cleanup failure'
+    }
+    function Stop-OwnedProcess($proc){Assert-Markers @($clear)}
+    $failed=$false;try{Stop-PcAudioBridge $audio}catch{$failed=$true}
+    if(!$failed){throw 'cleanup failure hidden'}
+    Assert-Markers @($clear)
+}finally{[Console]::SetOut($original);$script:writer.Dispose()}
+""",encoding="ascii")
+        result=subprocess.run([PWSH,"-NoProfile","-ExecutionPolicy","Bypass","-File",str(script),str(self.launcher),DIAG_NONCE],
+                              capture_output=True,text=True,timeout=15)
+        self.assertEqual(result.returncode,0,(result.stdout,result.stderr))
+        self.assertNotIn(DIAG_NONCE,result.stdout+result.stderr)
+
     def test_audio_capabilities_requires_exact_duplex_ready(self):
         script=self.root / "audio-capabilities.ps1"
         script.write_text(r"""
@@ -811,7 +940,7 @@ param([string]$Launcher)
 $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
 $ast=[System.Management.Automation.Language.Parser]::ParseFile($Launcher,[ref]$null,[ref]$null)
-foreach($n in $ast.FindAll({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in @('Stop-PcAudioBridge','Stop-OwnedProcess')},$true)) {
+foreach($n in $ast.FindAll({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in @('Clear-CaptureClockUiReport','Stop-PcAudioBridge','Stop-OwnedProcess')},$true)) {
     . ([scriptblock]::Create($n.Extent.Text))
 }
 foreach ($scenario in @('write','wait','wait_and_hard','hard')) {
@@ -1254,6 +1383,16 @@ public class MockNative {
             Console.WriteLine(fps>85 ? "GPU_NATIVE_DOVI_CONFIG:010010451000000000000000000000000000000000000000" : "GPU_NATIVE_DOVI_CONFIG:010010351000000000000000000000000000000000000000"); return 0;
         }
         File.AppendAllText(Path.Combine(root, "native.history"), pid + "\t" + String.Join("\t", args) + "\n");
+        if (File.ReadAllText(Path.Combine(root,"native-mode")) == "networkfail-gated") {
+            Console.WriteLine("GPU_NATIVE_ACTIVE generation=1 producer=1 epoch=2");
+            Console.WriteLine("GPU_NATIVE_PROGRESS frames=120 fps=120.0 black=0");
+            var gate=Path.Combine(root,"fixture-report-observed");
+            var timer=Stopwatch.StartNew();
+            while(!File.Exists(gate)&&timer.ElapsedMilliseconds<12000)Thread.Sleep(20);
+            if(!File.Exists(gate)){Console.Error.WriteLine("GPU_NATIVE_FAILED: fixture report not observed");return 1;}
+            File.WriteAllText(Path.Combine(root,"native-mode"),"ok");
+            Console.Error.WriteLine("GPU_NATIVE_FAILED: connect SO_ERROR");return 1;
+        }
         if (File.ReadAllText(Path.Combine(root,"native-mode")) == "networkfail") {
             File.WriteAllText(Path.Combine(root,"native-mode"),"ok");
             Console.Error.WriteLine("GPU_NATIVE_FAILED: connect SO_ERROR");
@@ -1299,8 +1438,12 @@ using System.Text;
 public class MockAudio {
     [System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet=System.Runtime.InteropServices.CharSet.Unicode, SetLastError=true)]
     static extern Microsoft.Win32.SafeHandles.SafePipeHandle CreateFile(string path,uint access,uint share,IntPtr security,uint disposition,uint flags,IntPtr template);
+    [System.Runtime.InteropServices.DllImport("kernel32.dll")]
+    static extern ulong GetTickCount64();
     public static int Main(string[] args) {
         var root=Path.GetFullPath(Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"..",".."));
+        if(Environment.GetEnvironmentVariable("VRFUSION_UI_DIAG_NONCE")!=null)
+            File.WriteAllText(Path.Combine(root,"audio-diagnostic-env-leaked"),"");
         int pipeIndex=Array.IndexOf(args,"--lease-pipe");if(pipeIndex<0)return 2;
         string token;
         string path=@"\\.\pipe\"+args[pipeIndex+1];
@@ -1340,6 +1483,7 @@ public class MockAudio {
         if(Array.IndexOf(args,"--capture-clock-evidence")>=0){
             if(playback!=1||mic!=0||route!="none")return 10;
             Console.WriteLine("VRAUDIO_CAPTURE_CLOCK_V1 packets=10 pairs=6 unusable=1 no_delta=3 exact=1");
+            Console.WriteLine("VRAUDIO_CAPTURE_CLOCK_TIMED_V1 "+GetTickCount64().ToString(System.Globalization.CultureInfo.InvariantCulture)+" 10 6 1 3 1");
         }
         int index=Array.IndexOf(args,"--stop-file");if(index<0)return 5;
         while(!File.Exists(args[index+1]))Thread.Sleep(20);
@@ -2218,7 +2362,64 @@ function Stop-VrfusionRenderCapLease($Lease) {
         output=launcher.stdout.read()
         self.assertIn("VRAUDIO_CAPTURE_CLOCK_V1 packets=10 pairs=6 unusable=1 no_delta=3 exact=1",output)
         self.assertIn("VRAUDIO_STATUS playback_actual=1 mic_actual=0",output)
+        self.assertNotIn("VRAUDIO_CAPTURE_CLOCK_TIMED_V1",output)
+        self.assertNotIn("VRFUSION_AUDIO_CLOCK_",output)
         self.assertTrue((self.root/"audio.stopped").exists())
+
+    def test_owned_capture_clock_report_clears_before_native_network_fallback(self):
+        # Real launcher, named-pipe handshake and child lifetimes; all helpers
+        # are fixture binaries, no phone/audio capture/VR/GPU. Gate the mock
+        # transport failure until the actual correlated report is observed.
+        import re
+        self.install_audio_fixture(directions="-AudioPlaybackEndpoint 'fixture-render-A' -AudioCaptureClockEvidence")
+        self.install_native_fixture("networkfail-gated")
+        self.display.reply=b"STAT:DISPLAY_HZ=120;AUDIO_DUPLEX=1;AUDIO_READY=1\n"
+        env=self.env("start")
+        env[DIAG_ENV]=DIAG_NONCE
+        log=self.root/"launcher-output.txt"
+        with log.open("w",encoding="utf-8") as output:
+            launcher=subprocess.Popen(
+                self.shell(self.mock_launcher,"-Path",str(self.launcher),"-Phone","192.0.2.33"),
+                env=env,cwd=self.root,stdout=output,stderr=subprocess.STDOUT,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+        self.addCleanup(self.cleanup_launcher,launcher)
+        marker=re.compile(r"(?m)^VRFUSION_AUDIO_CLOCK_V1 "+DIAG_NONCE+r" [1-9][0-9]{0,19} 10 6 1 3 1$")
+        deadline=time.monotonic()+35
+        while time.monotonic()<deadline and launcher.poll() is None:
+            output=log.read_text(errors="replace")
+            if marker.search(output) and (self.root/"native.history").exists():
+                break
+            time.sleep(.025)
+        else:
+            self.fail(log.read_text(errors="replace"))
+        self.assertNotIn("VRFUSION_AUDIO_CLOCK_CLEAR_V1",output)
+        self.assertNotIn("VRAUDIO_CAPTURE_CLOCK_TIMED_V1",output)
+        (self.root/"fixture-report-observed").touch()
+        deadline=time.monotonic()+25
+        while time.monotonic()<deadline and launcher.poll() is None:
+            if (self.root/"encoder.audio-at-start").exists():
+                break
+            time.sleep(.025)
+        else:
+            self.fail(log.read_text(errors="replace"))
+        self.assertEqual((self.root/"encoder.audio-at-start").read_text().splitlines(),["stopped"])
+        self.assertEqual(len((self.root/"audio.history").read_text().splitlines()),1)
+        self.assertEqual(self.stop().returncode,0)
+        self.assertEqual(launcher.wait(timeout=10),0)
+        output=log.read_text(errors="replace")
+        clear="VRFUSION_AUDIO_CLOCK_CLEAR_V1 "+DIAG_NONCE
+        reports=list(marker.finditer(output))
+        self.assertEqual(len(reports),1)
+        self.assertEqual(output.count(clear),1)
+        self.assertLess(reports[0].start(),output.index(clear))
+        self.assertIn("VRFUSION_STAGE_CLEAR_V1",output[reports[0].end():output.index(clear)])
+        self.assertLess(output.index(clear),output.index("Audio disabled for this session after video transport failure"))
+        self.assertEqual(output.count(DIAG_NONCE),2)
+        self.assertNotIn("VRAUDIO_CAPTURE_CLOCK_TIMED_V1",output)
+        self.assertFalse((self.root/"audio-diagnostic-env-leaked").exists())
+        self.assertFalse((self.root/"diagnostic-env-leaked").exists())
+        self.assertEqual(len((self.root/"audio.history").read_text().splitlines()),1)
 
     def test_native_transport_reconnect_disarms_audio_before_fallback_no_rearm(self):
         self._assert_native_transport_disarms_audio("networkfail")

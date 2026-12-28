@@ -1,6 +1,8 @@
 #include "audio_clock_evidence.h"
 #include <cstdio>
 #include <cstdlib>
+#include <locale>
+#include <sstream>
 
 using namespace vraudio::clock_evidence;
 #define CHECK(x) do { if (!(x)) { std::fprintf(stderr,"line %d: %s\n",__LINE__,#x); std::abort(); } } while(false)
@@ -110,8 +112,29 @@ static void aggregate_checks() {
     saturated.add(CaptureCounts::Kind::Unusable);
     CHECK(!saturated.exact&&saturated.unusable==0&&saturated.packets==UINT64_MAX);
 }
+static void report_checks() {
+    std::ostringstream out;
+    // Even an oddly configured stream must carry canonical ASCII decimals.
+    struct Grouped final : std::numpunct<char> {
+        char do_thousands_sep() const override { return '.'; }
+        std::string do_grouping() const override { return "\3"; }
+    };
+    out.imbue(std::locale(std::locale::classic(),new Grouped));
+    out << std::hex << std::showbase << std::boolalpha;
+    out.fill('*'); out.width(9);
+    const auto flags=out.flags();
+    const auto locale=out.getloc();
+    write_timed_capture_report(out,0,CaptureCounts{});
+    write_timed_capture_report(out,1234567,CaptureCounts{10,6,1,3,true});
+    write_timed_capture_report(out,UINT64_MAX,CaptureCounts{UINT64_MAX,UINT64_MAX-2,1,1,false});
+    CHECK(out.str()=="VRAUDIO_CAPTURE_CLOCK_TIMED_V1 0 0 0 0 0 1\n"
+        "VRAUDIO_CAPTURE_CLOCK_TIMED_V1 1234567 10 6 1 3 1\n"
+        "VRAUDIO_CAPTURE_CLOCK_TIMED_V1 18446744073709551615 18446744073709551615 18446744073709551613 1 1 0\n");
+    CHECK(out.flags()==flags&&out.getloc()==locale&&out.fill()=='*'&&out.width()==9);
+}
 int main() {
     aggregate_checks();
+    report_checks();
     capture_checks();
     render_checks();
     domain_checks();
