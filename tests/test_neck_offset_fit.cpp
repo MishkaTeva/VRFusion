@@ -1,0 +1,98 @@
+#include "../tools/diagnostics/neck_offset_fit.h"
+#include "../driver_vrfusion/src/hmd_imu.h"
+#include <cassert>
+#include <cmath>
+#include <limits>
+#include <vector>
+
+namespace {
+namespace n=vrfusion_diag::neck_fit;
+namespace c=vrfusion::coordinates;
+constexpr n::Point pivot{1.2,1.4,-2.1},torso{1.2,.9,-2.1};
+using Q=n::Quat;
+Q q(double yaw,double pitch){
+    const double cy=std::cos(yaw/2),sy=std::sin(yaw/2),cp=std::cos(pitch/2),sp=std::sin(pitch/2);
+    // R_y(yaw) R_x(pitch); independent analytic quaternion.
+    return *Q::FromComponents(cy*cp,cy*sp,sy*cp,-sy*sp);
+}
+n::Point analyticMarker(double y,double z,double yaw,double pitch){
+    // Apply pitch, then yaw directly as a trigonometric matrix, not the fit's quaternion path.
+    const double py=std::cos(pitch)*y-std::sin(pitch)*z,pz=std::sin(pitch)*y+std::cos(pitch)*z;
+    return {pivot.x+std::sin(yaw)*pz,pivot.y+py,pivot.z+std::cos(yaw)*pz};
+}
+n::Point analyticEye(double d,double yaw,double pitch){return analyticMarker(d<.02?1.5*d:.03,-d,yaw,pitch);}
+std::vector<n::Sample> trace(double d,bool noise=false){
+    std::vector<n::Sample> samples;
+    unsigned i=0;
+    for(double yaw:{0.,-.5,.5})for(double pitch:{0.,-.5,.5}){
+        auto eye=analyticEye(d,yaw,pitch);
+        if(noise){eye.x+=(int(i%3)-1)*.0003;eye.y+=(int(i%2)*2-1)*.0002;}
+        samples.push_back({eye,torso,q(yaw,pitch),{7,1000+10000*++i}});
+    }
+    return samples;
+}
+n::Result fit(const std::vector<n::Sample>& samples){return n::Fit(samples.data(),samples.size());}
+void close(double a,double b,double tol=1e-9){assert(std::abs(a-b)<=tol);}
+void known_offsets(){
+    for(double d:{0.,.005,.019,.02,.021,.09,.18,.25}){
+        auto samples=trace(d);auto result=fit(samples);
+        assert(result.status==n::Status::Accepted&&result.candidate);
+        const auto f=*result.candidate;
+        close(f.neckOffsetMetres,d);close(f.stationaryPivot.x,pivot.x);close(f.stationaryPivot.y,pivot.y);close(f.stationaryPivot.z,pivot.z);
+        assert(f.rmsResidualMetres<1e-10&&f.maxResidualMetres<1e-10&&f.predictorRms>=n::kMinPredictorRms);
+        for(const auto& s:samples){
+            const auto o=s.orientation;
+            const auto live=vrfusion::HmdEyePosition({pivot.x,pivot.y,pivot.z},{o.w(),o.x(),o.y(),o.z()},static_cast<float>(d));
+            close(live.x,s.eye.x,1e-7);close(live.y,s.eye.y,1e-7);close(live.z,s.eye.z,1e-7);
+        }
+    }
+    const auto noisy=fit(trace(.09,true));assert(noisy.candidate);
+    close(noisy.candidate->neckOffsetMetres,.09,.001);
+    assert(noisy.candidate->rmsResidualMetres>0&&noisy.candidate->maxResidualMetres<n::kMaxResidualMetres);
+}
+void world_transform_and_quaternion_sign(){
+    auto samples=trace(.125);
+    const auto rotation=*c::TaggedQuat<c::OpenVrWorld,c::OpenVrWorld>::FromAxisAngle({.3,.8,-.4},c::Radians{1.2});
+    const auto transform=*c::RigidTransform<c::OpenVrWorld,c::OpenVrWorld>::FromParts(rotation,{45.,-30.,70.});
+    for(std::size_t i=0;i<samples.size();++i){
+        auto& s=samples[i];s.eye=transform.Point(s.eye);s.torso=transform.Point(s.torso);
+        const auto rotated=*rotation.Compose(s.orientation);
+        const double sign=i%2?-1.:1.;
+        s.orientation=*Q::FromComponents(sign*rotated.w(),sign*rotated.x(),sign*rotated.y(),sign*rotated.z());
+    }
+    const auto result=fit(samples);assert(result.candidate);
+    close(result.candidate->neckOffsetMetres,.125);
+    const auto expected=transform.Point(pivot);
+    close(result.candidate->stationaryPivot.x,expected.x);close(result.candidate->stationaryPivot.y,expected.y);close(result.candidate->stationaryPivot.z,expected.z);
+}
+void refusal(){
+    auto original=trace(.09),s=original;
+    const auto reject=[](const std::vector<n::Sample>& samples,n::Status reason){const auto r=fit(samples);assert(r.status==reason&&!r.candidate);};
+    s[2].time=s[1].time;reject(s,n::Status::InvalidInput);
+    s=original;s[2].time.epoch++;reject(s,n::Status::InvalidInput);
+    s=original;s[0].time.epoch=0;reject(s,n::Status::InvalidInput);
+    s=original;s[0].time.micros=0;reject(s,n::Status::InvalidInput);
+    s=original;s[4].eye.x=std::numeric_limits<double>::quiet_NaN();reject(s,n::Status::InvalidInput);
+    s=original;s[4].torso.z=std::numeric_limits<double>::infinity();reject(s,n::Status::InvalidInput);
+    s=original;s[4].eye.y=1001.;reject(s,n::Status::InvalidInput);
+    assert(!Q::FromComponents(0,0,0,0)&&!Q::FromComponents(1,0,0,std::numeric_limits<double>::infinity()));
+    s=original;s[1].torso.x+=.016;s[2].torso.x-=.016;reject(s,n::Status::MovingTorso);
+    s=original;s[1].torso.x+=.029;assert(fit(s).candidate);
+    s=original;s[4].eye.y+=.05;reject(s,n::Status::ResidualTooHigh);
+    s=original;for(auto& x:s)x.orientation=q(0,0);reject(s,n::Status::InsufficientExcitation);
+    s=original;for(std::size_t i=0;i<s.size();++i)s[i].orientation=q(i%3==0?-.5:i%3==1?0.:.5,0);
+    reject(s,n::Status::InsufficientExcitation);
+    s=original;for(std::size_t i=0;i<s.size();++i)s[i].orientation=q(.001*double(i%3),.001*double(i/3));
+    reject(s,n::Status::InsufficientExcitation);
+    // A non-model marker can admit two residual-pass scalar branches with
+    // materially different offsets and nearly equal residuals. Refuse both.
+    s=original;std::size_t k=0;
+    for(double yaw:{0.,-.5,.5})for(double pitch:{0.,-.5,.5})
+        s[k++].eye=analyticMarker(.020,-.023,yaw,pitch);
+    reject(s,n::Status::Ambiguous);
+    reject(trace(.251),n::Status::OutOfRange);
+    reject(trace(-.001),n::Status::OutOfRange);
+    assert(!n::Fit(nullptr,9).candidate&&!n::Fit(s.data(),7).candidate&&!n::Fit(s.data(),257).candidate);
+}
+}
+int main(){known_offsets();world_transform_and_quaternion_sign();refusal();}
