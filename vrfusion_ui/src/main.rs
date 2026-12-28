@@ -7210,7 +7210,7 @@ mod tests {
     }
     #[test]
     fn actual_dashboard_troubleshooting_is_typed_local_and_owner_scoped(){
-        use diagnostic::Code;
+        use crate::diagnostic::Code;
         let root=std::env::temp_dir().join(format!("vrfusion-troubleshooting-test-{}",std::process::id()));
         assert!(!root.exists());
         for en in [false,true]{
