@@ -44,6 +44,8 @@ mod decoder_activity;
 mod diagnostic;
 mod diagnostic_snapshot;
 mod port_preflight;
+mod firewall_preflight;
+mod firewall_ui;
 mod vrchat;
 mod vrchat_audit;
 mod vrchat_audit_io;
@@ -1183,6 +1185,7 @@ struct VRFusionApp {
     historical_audit:HistoricalAudit,
     phone_hdr_probe: phone_hdr::Probe,
     local_port_probe: port_preflight::Probe,
+    firewall_probe: firewall_ui::Probe,
     dovi_helper_probe: phone_hdr::DoviHelperProbe,
     update_probe: update_check::UpdateProbe,
     fbt_draft: Option<[u8; 8]>,
@@ -1349,6 +1352,7 @@ impl VRFusionApp {
             historical_audit:HistoricalAudit::default(),
             phone_hdr_probe: phone_hdr::Probe::default(),
             local_port_probe: port_preflight::Probe::default(),
+            firewall_probe: firewall_ui::Probe::default(),
             dovi_helper_probe: phone_hdr::DoviHelperProbe::default(),
             update_probe: if preview { update_check::UpdateProbe::disabled() } else { update_check::UpdateProbe::start() },
             fbt_draft: None,
@@ -3382,11 +3386,12 @@ impl VRFusionApp {
         if closing||self.preview{self.retire_audio_clock();}
         self.reconcile_historical_audit(ctx,closing,false);
         let stick_locked_at_frame_start=self.stick_active();
-        if closing||self.preview { self.diagnostic_history.set_enabled(false,now); }
+        if closing||self.preview { self.diagnostic_history.set_enabled(false,now); self.firewall_probe.suppress(); }
         if closing||self.preview||self.tab!=Tab::Controller||!ctx.input(|i|i.focused){self.cancel_stick();}
         if closing||self.preview||self.tab!=Tab::Kinect||!ctx.input(|i|i.focused){self.fbt_desktop.cancel();}
         if closing { self.revoke_optics(); }
         if self.close_after.is_some_and(|deadline| now >= deadline) {
+            self.firewall_probe.suppress();
             self.retire_audio_clock();
             self.historical_audit.clear(false);self.historical_audit.purge_text_state(ctx);
             self.cancel_stick();
@@ -3801,6 +3806,7 @@ impl VRFusionApp {
                     diagnostic_snapshot::HistoryAction::None=>{}
                 }
                 self.local_port_probe.ui(ui,!self.preview,en);
+                self.firewall_probe.ui(ui,!self.preview&&!closing,en);
                 ui.add_space(9.0);
                 ui.separator();
                 ui.add_space(6.0);
@@ -7217,6 +7223,7 @@ mod tests {
             historical_audit:HistoricalAudit::default(),
             phone_hdr_probe: phone_hdr::Probe::default(),
             local_port_probe: port_preflight::Probe::default(),
+            firewall_probe: firewall_ui::Probe::default(),
             dovi_helper_probe: phone_hdr::DoviHelperProbe::default(),
             update_probe: update_check::UpdateProbe::disabled(),
             fbt_draft: None,
