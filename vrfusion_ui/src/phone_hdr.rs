@@ -1868,15 +1868,43 @@ mod tests {
     fn tcp_hello_timeout_uses_one_fresh_stat_with_transient_cooldown() {
         let listener=std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address=listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let (ready_tx,ready_rx)=mpsc::channel();
         let worker=thread::spawn(move || {
-            let (mut delayed,_)=listener.accept().unwrap();
+            // Bound fixture accept as well as command reads, so a failed client
+            // cannot leave an indefinitely blocked fixture thread.
+            let accept=|| {
+                let deadline=Instant::now()+Duration::from_secs(2);
+                loop {
+                    match listener.accept() {
+                        Ok((socket,_))=>{socket.set_nonblocking(false).unwrap();break socket;}
+                        Err(e) if e.kind()==std::io::ErrorKind::WouldBlock=>{
+                            assert!(Instant::now()<deadline,"fixture accept timed out");
+                            thread::sleep(Duration::from_millis(1));
+                        }
+                        Err(e)=>panic!("fixture accept failed: {e}"),
+                    }
+                }
+            };
+            ready_tx.send(()).unwrap();
+            let mut delayed=accept();
             expect_command(&mut delayed,b"HELLO_V2\n");
-            let mut end=[0u8;1];assert_eq!(delayed.read(&mut end).unwrap(),0);
-            let (mut fresh,_)=listener.accept().unwrap();
-            expect_command(&mut fresh,b"GET_STAT\n");fresh.write_all(MOCK_STAT).unwrap();
+            // Never acknowledge HELLO. Verify that socket's EOF independently;
+            // waiting for its FIN first must not consume the fresh STAT budget.
+            let closed=thread::spawn(move || {
+                let mut end=[0u8;1];assert_eq!(delayed.read(&mut end).unwrap(),0);
+            });
+            let mut fresh=accept();
+            expect_command(&mut fresh,b"GET_STAT\n");
+            fresh.set_write_timeout(Some(Duration::from_secs(2))).unwrap();
+            fresh.write_all(MOCK_STAT).unwrap();
+            let mut end=[0u8;1];assert_eq!(fresh.read(&mut end).unwrap(),0);
+            closed.join().unwrap();
         });
+        ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
         let mut tcp=PhoneTcp::default();let now=Instant::now();
         assert!(tcp.query_at(address,&ProbeCancel::default(),now).is_some());
+        assert!(tcp.live.is_none());
         assert_eq!(tcp.hello_after,Some(now+Duration::from_secs(4)));
         worker.join().unwrap();
     }
