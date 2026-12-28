@@ -490,6 +490,149 @@ public final class VideoSessionTest {
                 "new peer cannot reuse prior frames or callbacks");
     }
 
+    private static void outputNoticeLease() {
+        Object accepted = new Object(), binding = new Object();
+        VideoSession.PeerOutput output = new VideoSession.PeerOutput(7);
+        AtomicReference<VideoSession.OutputLease.Snapshot> source = new AtomicReference<>(
+                new VideoSession.OutputLease.Snapshot(accepted,binding,output,7,false));
+        boolean[] valid = {true};
+        VideoSession.OutputLease lease = new VideoSession.OutputLease(source::get,accepted,binding,output,7,()->valid[0]);
+        VideoSession.OutputLease.Observation sample = lease.observe();
+        check(sample!=null&&sample.connected&&sample.submittedAtMs==-1,"connected selected peer without submission");
+        output.submitted(100);
+        check(lease.observe().submittedAtMs==100&&output.submittedAt(7)==100&&output.submittedAt(8)==-1,
+                "raw actual receipt, exact peer only");
+        check(output.recent(7,1599)&&!output.recent(7,1600),"legacy freshness unchanged");
+        source.set(new VideoSession.OutputLease.Snapshot(accepted,binding,output,0,false));
+        sample=lease.observe();
+        check(sample!=null&&!sample.connected&&sample.submittedAtMs==-1,"observed EOF before binding clear");
+        source.set(new VideoSession.OutputLease.Snapshot(accepted,null,output,0,false));
+        check(lease.observe()!=null&&!lease.observe().connected,"same selected route EOF remains observable");
+        valid[0]=false;
+        check(lease.observe()==null,"route revoked on disconnect is unknown, not loss");
+        valid[0]=true;
+        // New accept may already have reached EOF before UI observes a nonzero
+        // peer; even with the old output reference, its token cannot be reused.
+        source.set(new VideoSession.OutputLease.Snapshot(new Object(),null,output,0,false));
+        check(lease.observe()==null,"unobserved accept/EOF ABA rejected");
+        source.set(new VideoSession.OutputLease.Snapshot(accepted,new Object(),output,7,false));
+        check(lease.observe()==null,"foreign binding rejected");
+        source.set(new VideoSession.OutputLease.Snapshot(accepted,binding,new VideoSession.PeerOutput(7),7,false));
+        check(lease.observe()==null,"same numeric peer with different output rejected");
+        source.set(new VideoSession.OutputLease.Snapshot(accepted,binding,output,8,false));
+        check(lease.observe()==null,"new numeric peer rejected");
+        source.set(new VideoSession.OutputLease.Snapshot(accepted,binding,output,7,true));
+        check(lease.observe()==null,"worker stopped");
+        source.set(new VideoSession.OutputLease.Snapshot(accepted,binding,output,7,false));
+        VideoSession.OutputLease broken = new VideoSession.OutputLease(source::get,accepted,binding,output,7,
+                ()->{throw new IllegalStateException("synthetic");});
+        check(broken.observe()==null,"unavailable route proof is unknown");
+        int[] checks={0};
+        VideoSession.OutputLease changed = new VideoSession.OutputLease(source::get,accepted,binding,output,7,()->{
+            if(++checks[0]==2)source.set(new VideoSession.OutputLease.Snapshot(new Object(),null,output,0,false));
+            return true;
+        });
+        check(changed.observe()==null,"new accepted token during final route check rejected");
+        source.set(new VideoSession.OutputLease.Snapshot(accepted,binding,output,7,false));
+        VideoSession.OutputLease disconnect = new VideoSession.OutputLease(source::get,accepted,binding,output,7,()->{
+            source.set(new VideoSession.OutputLease.Snapshot(accepted,null,output,0,false));return true;
+        });
+        check(disconnect.observe()==null,"mixed connected/EOF observation is unknown");
+        check(disconnect.observe()!=null&&!disconnect.observe().connected,"later stable same-route EOF observable");
+    }
+
+    private static void armNotice(VideoSession.OutputNotice notice,Object lease,long first,long step) {
+        for(int i=0;i<3;i++) {
+            long at=first+i*step;
+            check(!notice.update(lease,at,at,true,false),"fresh output must not alert");
+        }
+    }
+
+    private static void outputNoticePolicy() {
+        Object lease=new Object();
+        VideoSession.OutputNotice n=new VideoSession.OutputNotice();
+        check(!n.update(lease,0,-1,true,false),"initial wait is not loss");
+        for(int i=1;i<=5;i++)check(!n.update(lease,100L*i,100,true,false),"duplicate receipt must not arm");
+        check(!n.update(lease,501,-1,true,false),"duplicate UI polls cannot manufacture live evidence");
+
+        n=new VideoSession.OutputNotice();
+        check(!n.update(lease,1000,999,true,false),"pre-scope output is only a watermark");
+        check(!n.update(lease,1001,1000,true,false)&&!n.update(lease,1100,1100,true,false),"two post-scope receipts");
+        check(!n.update(lease,1150,-1,true,false),"historical receipt cannot supply third");
+        for(long at:new long[]{1200,1300,1400})
+            check(!n.update(lease,at,at,true,false),"three actual post-scope receipts");
+        check(n.update(lease,1450,-1,true,false),"only post-scope evidence arms");
+        n.clear();
+        check(!n.update(lease,1500,1400,true,false),"new opt-in floor excludes earlier receipt");
+        check(!n.update(lease,1600,1600,true,false)&&!n.update(lease,1700,1700,true,false),"two post-reset receipts");
+        check(!n.update(lease,1750,-1,true,false),"reset cannot inherit historical evidence");
+
+        n=new VideoSession.OutputNotice();
+        armNotice(n,lease,1000,100);
+        for(long now:new long[]{1700,2200,2699})check(!n.update(lease,now,1200,true,false),"strict fresh boundary");
+        check(n.update(lease,2700,1200,true,false),"1500ms exact age is interrupted after observed live output");
+        for(long now:new long[]{3200,3700,4200,4700,5200,5699})
+            check(n.update(lease,now,-1,true,false),"3s single notice window");
+        check(!n.update(lease,5700,-1,true,false)&&!n.update(lease,5800,-1,true,false),"strict 3s expiry/no extension");
+
+        n=new VideoSession.OutputNotice();armNotice(n,lease,0,100);
+        check(n.update(lease,300,-1,true,false),"same selected peer observed loss");
+        check(!n.update(lease,350,350,true,false),"actual recovery hides immediately");
+        check(!n.update(lease,400,-1,true,false),"one new receipt cannot rearm");
+        check(!n.update(lease,450,450,true,false)&&!n.update(lease,500,500,true,false),"two fresh after new loss");
+        check(!n.update(lease,550,-1,true,false),"partial rearm cannot cross loss");
+        n.clear(); // same Activity cooldown survives a new scope/opt-out
+        Object replacement=new Object();armNotice(n,replacement,60000,100);
+        check(!n.update(replacement,60299,-1,true,false),"global cooldown one ms short");
+        check(!n.update(replacement,60300,-1,true,false),"no replay when cooldown expires during loss");
+        armNotice(n,replacement,60300,10);
+        check(n.update(replacement,60330,-1,true,false),"new measured recovery and loss after cooldown");
+
+        n=new VideoSession.OutputNotice();armNotice(n,lease,0,100);
+        check(n.update(lease,300,-1,true,false),"alert before scope reset");
+        n.clear();armNotice(n,replacement,60000,100);
+        check(n.update(replacement,60300,-1,true,false),"inclusive 60s cooldown boundary");
+        check(!n.update(replacement,60310,-1,true,true),"higher-priority notice suppresses immediately");
+        check(!n.update(replacement,60320,-1,true,false),"suppressed alert cannot replay");
+
+        n=new VideoSession.OutputNotice();armNotice(n,lease,0,100);
+        check(!n.update(lease,300,-1,true,true),"loss under higher priority consumed");
+        check(!n.update(lease,400,-1,true,false),"no delayed warning");
+        armNotice(n,lease,450,100);
+        check(n.update(lease,700,-1,true,false),"fresh recovery can arm again");
+
+        n=new VideoSession.OutputNotice();armNotice(n,lease,0,500);
+        check(n.update(lease,1500,-1,true,false),"inclusive 500ms observed cadence/continuity");
+        n=new VideoSession.OutputNotice();armNotice(n,lease,0,100);
+        check(!n.update(lease,701,-1,true,false),"501ms observation discontinuity clears arm");
+        n=new VideoSession.OutputNotice();
+        for(long at:new long[]{0,500,1000,1500})check(!n.update(lease,at,at==1500?1500:0,true,false),"old receipt polls");
+        check(!n.update(lease,1600,-1,true,false),"new receipt after long stamp gap cannot inherit arming");
+        n=new VideoSession.OutputNotice();
+        check(!n.update(lease,0,0,true,false)&&!n.update(lease,100,100,true,false),"partial arm");
+        check(!n.update(lease,150,-1,true,false)&&!n.update(lease,200,200,true,false),"unavailable breaks partial arm");
+        check(!n.update(lease,300,-1,true,false),"no arming across unavailable interval");
+
+        n=new VideoSession.OutputNotice();armNotice(n,lease,0,100);
+        check(!n.update(replacement,300,-1,true,false),"new scope cannot inherit measured output");
+        n=new VideoSession.OutputNotice();armNotice(n,lease,0,100);
+        check(!n.update(lease,300,-1,false,false),"explicit STOP/owner loss/opt-out is not video interruption");
+        check(!n.update(lease,400,-1,true,false),"eligibility return still initial wait");
+        n=new VideoSession.OutputNotice();armNotice(n,lease,0,100);
+        check(!n.update(null,300,-1,true,false),"unknown owner is not loss");
+        n=new VideoSession.OutputNotice();armNotice(n,lease,0,100);
+        check(!n.update(lease,250,251,true,false),"future receipt clears, not loss");
+        n=new VideoSession.OutputNotice();armNotice(n,lease,0,100);
+        check(!n.update(lease,250,199,true,false),"regressing receipt clears, not loss");
+        n=new VideoSession.OutputNotice();armNotice(n,lease,0,100);
+        check(!n.update(lease,250,-2,true,false),"malformed missing receipt clears");
+        n=new VideoSession.OutputNotice();armNotice(n,lease,1000,100);
+        check(n.update(lease,1300,-1,true,false),"before clock regression");
+        check(!n.update(lease,100,-1,true,false),"clock backwards clears visibility");
+        armNotice(n,lease,200,100);
+        check(!n.update(lease,500,-1,true,false),"unknown prior cooldown conservatively reanchored");
+    }
+
     private static void recenterRequests() throws Exception {
         VideoSession.RecenterRequest flag = new VideoSession.RecenterRequest();
         VideoSession.RecenterRequest remote = new VideoSession.RecenterRequest();
@@ -719,6 +862,8 @@ public final class VideoSessionTest {
                 polling();
                 requests();
                 preferenceAndOutput();
+                outputNoticeLease();
+                outputNoticePolicy();
                 recenterRequests();
                 autoRecenterTrackingEpoch();
                 brightness();

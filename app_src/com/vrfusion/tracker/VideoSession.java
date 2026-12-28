@@ -187,13 +187,145 @@ abstract class VideoSession {
         PeerOutput(long peer) { this.peer = peer; }
         void submitted(long now) { lastSubmitted = now; }
         boolean current(long connected) { return peer != 0 && connected == peer; }
+        /** Raw actual submission receipt, never inferred from packet arrival or UI polls. */
+        long submittedAt(long connected) { return current(connected) ? lastSubmitted : -1L; }
         boolean recent(long connected, long now) {
             return recentAfter(connected, now, -1L);
         }
         /** Strictly newer than the tracking epoch: do not use prior-session output. */
         boolean recentAfter(long connected, long now, long after) {
-            long at = lastSubmitted;
-            return current(connected) && at >= 0 && at > after && now >= at && now - at < 1500;
+            long at = submittedAt(connected);
+            return at >= 0 && at > after && now >= at && now - at < 1500;
+        }
+    }
+
+    /** A local diagnostic lease for one exact selected video peer. The source
+     * is bound to one immutable worker; identities are process-local objects,
+     * never route addresses or persisted/exported values. Snapshot reads are
+     * observations, not an atomic lock with the transport/decoder threads. */
+    static final class OutputLease {
+        interface Source { Snapshot snapshot(); }
+        static final class Snapshot {
+            final Object accepted, binding;
+            final PeerOutput output;
+            final long connected;
+            final boolean stopped;
+            Snapshot(Object accepted, Object binding, PeerOutput output, long connected, boolean stopped) {
+                this.accepted=accepted; this.binding=binding; this.output=output;
+                this.connected=connected; this.stopped=stopped;
+            }
+        }
+        static final class Observation {
+            final boolean connected;
+            final long submittedAtMs; // -1 when no current submission (including EOF)
+            private Observation(boolean connected, long submittedAtMs) {
+                this.connected=connected; this.submittedAtMs=submittedAtMs;
+            }
+        }
+        private final Source source;
+        private final Object accepted, binding;
+        private final PeerOutput output;
+        private final long peer;
+        private final java.util.function.BooleanSupplier routeValid;
+
+        OutputLease(Source source, Object accepted, Object binding, PeerOutput output, long peer,
+                    java.util.function.BooleanSupplier routeValid) {
+            this.source=source; this.accepted=accepted; this.binding=binding;
+            this.output=output; this.peer=peer; this.routeValid=routeValid;
+        }
+
+        private boolean matches(Snapshot s) {
+            if (s==null || s.stopped || s.accepted!=accepted || s.output!=output) return false;
+            if (s.connected==peer) return s.binding==binding;
+            // Reader publishes connected=0 before clearing StatsPeer on EOF.
+            // Only the original accepted lifetime/output may observe this
+            // disconnect; any subsequent accept changes the opaque token.
+            return s.connected==0 && (s.binding==null || s.binding==binding);
+        }
+
+        /** Null means unknown/retired, not a confirmed output interruption.
+         * Recheck the same worker's identity and selected-route proof around
+         * the actual timestamp read. A new accepted peer cannot inherit it. */
+        Observation observe() {
+            if (source==null || accepted==null || binding==null || output==null || peer<=0
+                    || !output.current(peer) || routeValid==null) return null;
+            try {
+                Snapshot before=source.snapshot();
+                if (!matches(before) || !routeValid.getAsBoolean()) return null;
+                Snapshot current=source.snapshot();
+                if (!matches(current) || current.connected!=before.connected) return null;
+                long stamp=current.connected==peer ? output.submittedAt(peer) : -1L;
+                if (!routeValid.getAsBoolean()) return null;
+                Snapshot after=source.snapshot();
+                if (!matches(after) || after.connected!=current.connected) return null;
+                return new Observation(current.connected==peer, stamp);
+            } catch (RuntimeException unavailable) { return null; }
+        }
+    }
+
+    /** G4/P1 local opt-in diagnostic: a short notice only after observed
+     * actual peer submissions become unavailable. No claim about physical
+     * display, cause, tracking/safety or an authenticated frame's contents. */
+    static final class OutputNotice {
+        static final long FRESH_MS=1500L, MAX_POLL_GAP_MS=500L, NOTICE_MS=3000L, COOLDOWN_MS=60000L;
+        private Object lease;
+        private long clock=-1L, scopeAt=-1L, lastPoll=-1L, lastStamp=-1L, shownAt=-1L, lastAlert=-1L;
+        private int distinct;
+        private boolean armed, invalidClock;
+
+        /** Retire observed evidence/visibility, but keep the Activity's cooldown.
+         * No scope change, opt-out or higher-priority notice can replay loss. */
+        void clear() {
+            lease=null; scopeAt=lastPoll=lastStamp=shownAt=-1L;
+            distinct=0; armed=false;
+        }
+
+        /** Caller supplies the same positively current opaque lease on each
+         * observation; -1 is unavailable, while null/!eligible is unknown.
+         * Suppression consumes a loss rather than delaying/replaying it. */
+        boolean update(Object nextLease, long now, long submittedAt, boolean eligible, boolean suppressed) {
+            if (now<0L) { clear(); invalidClock=true; return false; }
+            if (invalidClock || (clock>=0L && now<clock)) {
+                clear();
+                // A prior alert's elapsed time is unknown after a clock break.
+                if (lastAlert>=0L) lastAlert=now;
+                invalidClock=false; clock=now; return false;
+            }
+            clock=now;
+            if (!eligible || nextLease==null) { clear(); return false; }
+            if (lease!=nextLease || lastPoll<0L || now-lastPoll>MAX_POLL_GAP_MS) {
+                clear(); lease=nextLease; scopeAt=now;
+            }
+            lastPoll=now;
+            if (submittedAt< -1L || submittedAt>now || (submittedAt>=0L && submittedAt<lastStamp)) {
+                clear(); return false; // malformed or regressing receipt is not a loss
+            }
+            boolean fresh=submittedAt>=0L && now-submittedAt<FRESH_MS;
+            if (fresh) {
+                shownAt=-1L; // real observed recovery supersedes the notice immediately
+                if (submittedAt>lastStamp) {
+                    if (!armed && submittedAt>=scopeAt) {
+                        // Three distinct actual receipts at/after this observed
+                        // scope floor, with bounded cadence. Historical output
+                        // is only a watermark; repeated reads create no evidence.
+                        distinct=lastStamp>=scopeAt && submittedAt-lastStamp<=MAX_POLL_GAP_MS ? distinct+1 : 1;
+                        if (distinct>=3) armed=true;
+                    }
+                    lastStamp=submittedAt;
+                }
+                return false;
+            }
+            if (submittedAt>=0L) lastStamp=submittedAt; // even a stale real receipt cannot regress later
+            if (suppressed) shownAt=-1L;
+            distinct=0; // partial arming cannot span unavailable evidence
+            if (armed) {
+                armed=false; // consume the transition even during cooldown/suppression
+                if (!suppressed && (lastAlert<0L || now-lastAlert>=COOLDOWN_MS)) {
+                    lastAlert=shownAt=now;
+                }
+            }
+            if (shownAt>=0L && now-shownAt>=NOTICE_MS) shownAt=-1L;
+            return shownAt>=0L;
         }
     }
 

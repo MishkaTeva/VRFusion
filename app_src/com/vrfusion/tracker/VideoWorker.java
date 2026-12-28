@@ -25,6 +25,9 @@ final class VideoWorker extends VideoSession {
     private final int port;
     volatile long lastPacketTime;
     volatile long connectedPeer;
+    // Rotates on every successful socket accept, even before setup/route
+    // validation. An unobserved accept -> EOF cannot resurrect a notice lease.
+    private volatile Object acceptedPeerLifetime;
     private long rendered;
     private DolbyP81Config peerDoviP81;
     volatile boolean doviDecoderStarted;
@@ -36,7 +39,10 @@ final class VideoWorker extends VideoSession {
         final long id;
         final java.util.function.BooleanSupplier valid;
         final boolean localOnly;
-        StatsPeer(long id,java.util.function.BooleanSupplier valid,boolean localOnly){this.id=id;this.valid=valid;this.localOnly=localOnly;}
+        final Object acceptedLifetime;
+        StatsPeer(long id,java.util.function.BooleanSupplier valid,boolean localOnly,Object acceptedLifetime){
+            this.id=id;this.valid=valid;this.localOnly=localOnly;this.acceptedLifetime=acceptedLifetime;
+        }
     }
     private volatile StatsPeer statsPeer;
     private volatile DecoderActivity.Window currentStats;
@@ -74,6 +80,12 @@ final class VideoWorker extends VideoSession {
         peerPreference = new VideoPreference(initialMime, false, null);
     }
 
+    private SocketChannel acceptNoticePeer(ServerSocketChannel listener) throws IOException {
+        SocketChannel client=listener.accept();
+        if (client!=null) acceptedPeerLifetime=new Object();
+        return client;
+    }
+
     @Override void receive() throws InterruptedException {
         long sequence = 0;
         while (!stopped()) {
@@ -86,7 +98,7 @@ final class VideoWorker extends VideoSession {
                 Log.i(TAG, "TCP Video Server listening on port " + port + " (USB/Wi-Fi)");
                 while (!stopped()) {
                     boolean announced = false;
-                    try (SocketChannel client = listener.accept();
+                    try (SocketChannel client = acceptNoticePeer(listener);
                          Selector selector = Selector.open()) {
                         if (stopped()) return;
                         client.socket().setKeepAlive(true);
@@ -97,7 +109,7 @@ final class VideoWorker extends VideoSession {
                         connectedPeer = ++sequence;
                         java.net.InetAddress source=client.socket().getInetAddress();
                         java.util.function.BooleanSupplier binding=VRFusionService.bindVideoTelemetryPeer(source);
-                        statsPeer=binding==null?null:new StatsPeer(connectedPeer,binding,source.isLoopbackAddress());
+                        statsPeer=binding==null?null:new StatsPeer(connectedPeer,binding,source.isLoopbackAddress(),acceptedPeerLifetime);
                         Log.i(TAG, "Video stream connected, receiveBuffer=" + client.socket().getReceiveBufferSize());
                         if (!deliver(CONNECT)) return;
                         announced = true;
@@ -202,6 +214,26 @@ final class VideoWorker extends VideoSession {
         peerDoviP81 = dovi;
         peerHdr10Plus = next && dovi == null;
         return changed;
+    }
+
+    private OutputLease.Snapshot outputNoticeSnapshot() {
+        return new OutputLease.Snapshot(acceptedPeerLifetime, statsPeer, peerOutput, connectedPeer, stopped());
+    }
+
+    /** Read-only local notice ownership. Capture only a currently connected
+     * selected peer, never synthesize authority from a packet or decoder's
+     * old output. The lease may later observe that exact peer's EOF if its
+     * selected-route binding and accepted token remain positively current. */
+    OutputLease captureOutputNoticeLease() {
+        Object accepted=acceptedPeerLifetime;
+        StatsPeer bound=statsPeer;
+        PeerOutput output=peerOutput;
+        long peer=connectedPeer;
+        if (accepted==null || bound==null || bound.acceptedLifetime!=accepted || bound.id!=peer
+                || output==null || !output.current(peer) || stopped()) return null;
+        OutputLease lease=new OutputLease(this::outputNoticeSnapshot, accepted, bound, output, peer, bound.valid);
+        OutputLease.Observation observed=lease.observe();
+        return observed!=null && observed.connected ? lease : null;
     }
 
     boolean hasRecentOutput(long now) {
