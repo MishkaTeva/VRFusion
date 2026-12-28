@@ -56,6 +56,9 @@ jobs:
     - name: Test release CLI mode isolation
       run: python -B tests/test_bundle_cli.py
 
+    - name: Test native NVENC proof verifier without hardware
+      run: python -B tests/test_native_nvenc_verify.py
+
     - name: Test PC updater transaction with isolated fixtures
       run: python -B tests/test_pc_updater.py
 
@@ -193,6 +196,9 @@ jobs:
 
     - name: Test release CLI mode isolation
       run: python -B tests/test_bundle_cli.py
+
+    - name: Test native NVENC proof verifier without hardware
+      run: python -B tests/test_native_nvenc_verify.py
 
     - name: Test launcher and APK build options with offline fixtures
       run: |
