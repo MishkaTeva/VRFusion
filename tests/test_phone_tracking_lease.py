@@ -274,10 +274,14 @@ class LeaseWiringTests(unittest.TestCase):
         # after a native transport failure disarms live audio for this session.
         # Scope the check to the final owned cleanup, not e.g. a function
         # definition, comment or another loop elsewhere in the script.
-        cleanup_starts=list(re.finditer(
-            r"(?m)^[ \t]*}\s*finally\s*\{\s*if\s*\(\s*\$owned\s*\)\s*\{",launcher))
+        # The unique top-level finally owns the teardown. It may now
+        # first revoke a pending diagnostic marker on observed cancellation.
+        cleanup_starts=list(re.finditer(r"(?m)^}[ \t]*finally[ \t]*\{[ \t]*$",launcher))
         self.assertEqual(len(cleanup_starts),1)
         cleanup=launcher[cleanup_starts[0].end():]
+        owned_starts=list(re.finditer(r"(?m)^    if\s*\(\s*\$owned\s*\)\s*\{",cleanup))
+        self.assertEqual(len(owned_starts),1)
+        cleanup=cleanup[owned_starts[0].end():]
         end=re.search(r"(?m)^[ \t]*if\s*\(\s*\$isWindowsHost\s*\)\s*\{",cleanup)
         self.assertIsNotNone(end)
         cleanup=cleanup[:end.start()]
