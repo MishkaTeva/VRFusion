@@ -10,6 +10,7 @@ No automatic profile changes; unrelated log contents are never printed.
 from __future__ import annotations
 
 import argparse
+from datetime import datetime
 import json
 from pathlib import Path
 import re
@@ -22,40 +23,108 @@ EXPECTED = {
 }
 EXPECTED_SECONDARY = {"left_elbow": 22, "right_elbow": 23}
 STAMP = r"(?P<stamp>\d{4}\.\d{2}\.\d{2} \d{2}:\d{2}:\d{2})"
-PREFIX = STAMP + r".*?\[IK Debug Log\]"
+# Exact observed logger shape, or the bare IK marker (with/without its
+# VRCTrackingManager tag). Do not match an arbitrary embedded chat quote.
+PREFIX = STAMP + r"[ \t]+(?:(?:Debug[ \t]+-[ \t]+)?\[VRCTrackingManager\][ \t]+)?\[IK Debug Log\]"
+STAMPED_ROW = re.compile(PREFIX)
 BEGIN = re.compile(PREFIX + r"\s*Calibrating trackers\.\.\.")
 PREP = re.compile(PREFIX + r"\s*Preparing for calibration\.\.\.")
 APPLY = re.compile(PREFIX + r"\s*Applying calibration to avatar")
+# Fallback only for a recognizable IK lifecycle row without a shaped stamp.
+# Anchor to the marker itself or the observed Debug/VRCTrackingManager prefix
+# (with up to two bounded malformed timestamp tokens), never a chat substring.
+# Bare/tagged rows have no Debug prefix to establish their shape. Allow only
+# one or two bounded date/time-like tokens (digits plus a separator), never
+# arbitrary words in front of those markers. The explicit Debug/logger form
+# retains the existing fallback for up to two malformed timestamp tokens.
+DATE_TIME_LIKE = r"[0-9]{1,4}[.:/-][0-9A-Za-z.:/-]{1,27}"
+UNSTAMPED_PREFIX = (
+    r"^(?:(?:[0-9A-Za-z.+:-]{1,32}(?:[ \t]+[0-9A-Za-z.+:-]{1,32})?[ \t]+)?"
+    r"Debug[ \t]+-[ \t]+\[VRCTrackingManager\][ \t]+|"
+    rf"(?:{DATE_TIME_LIKE}(?:[ \t]+{DATE_TIME_LIKE})?[ \t]+)?"
+    r"(?:(?:Debug[ \t]+-[ \t]+|[ \t]*-[ \t]+)?\[VRCTrackingManager\][ \t]+)?)\[IK Debug Log\]"
+)
+UNSTAMPED_ROW = re.compile(UNSTAMPED_PREFIX)
+UNSTAMPED_LIFECYCLE = re.compile(
+    UNSTAMPED_PREFIX + r"[ \t]*(?:Preparing for calibration\.\.\.|Calibrating trackers\.\.\."
+    r"|Applying calibration to avatar)(?:[ \t]|\.\.\.|$)"
+)
 BIND = re.compile(PREFIX + r"\s*\[Steam\]\s*Avatar calibration for tracker: vrfusion_tracker_(?P<name>[a-z_]+) as (?P<role>\d+) \((?P<kind>primary|secondary)\)")
 
 
 def audit(lines):
     attempt = None
     preparing = None
+    uncertain = False
+    high_water = None
+
+    def parse_stamp(match):
+        raw = match["stamp"]
+        if not raw.isascii():
+            return None
+        try:
+            return datetime.strptime(raw, "%Y.%m.%d %H:%M:%S")
+        except ValueError:
+            return None
+
+    def observe_stamp(stamp):
+        # Only recognized relevant records advance this log-local timestamp.
+        # Equal-second events retain observed order; a backward wall clock or
+        # reordered records cannot provide reliable historical evidence.
+        nonlocal high_water
+        if stamp is None or (high_water is not None and stamp < high_water):
+            return False
+        high_water = stamp
+        return True
+
     for line in lines:
         if "[IK Debug Log]" not in line:
             continue
         if match := PREP.match(line):
-            preparing = match["stamp"]
-        elif match := BEGIN.match(line):
-            attempt = {"time": match["stamp"], "applied": False, "bindings": {}}
-            uncertain = False
-            preparing = None
-        elif attempt is not None and (match := APPLY.match(line)):
-            # Keep legacy lifecycle fields. Older records cannot prove this attempt.
-            uncertain |= match["stamp"] < attempt["time"]
-            attempt["applied"] = True
-        elif attempt is not None and "vrfusion" in line.lower():
-            match = BIND.match(line)
-            if not match or match["name"] not in EXPECTED or len(match["role"]) > 10:
+            stamp = parse_stamp(match)
+            if stamp is None:
                 uncertain = True
                 continue
-            role = int(match["role"])
-            if (match["stamp"] < attempt["time"] or line[match.end():].strip()
-                    or match["role"] != str(role)):
+            uncertain |= not observe_stamp(stamp)
+            preparing = match["stamp"]
+        elif match := BEGIN.match(line):
+            stamp = parse_stamp(match)
+            if stamp is None:
                 uncertain = True
-            rows = attempt["bindings"].setdefault(match["name"], set())
-            rows.add((role, match["kind"]))
+                continue
+            attempt = {"time": match["stamp"], "applied": False, "bindings": {}}
+            # A stale BEGIN cannot erase the prior high-water mark. Only a
+            # non-regressing fresh attempt resets uncertainty.
+            uncertain = not observe_stamp(stamp)
+            preparing = None
+        elif match := APPLY.match(line):
+            stamp = parse_stamp(match)
+            if stamp is None:
+                uncertain = True
+                continue
+            ordered = observe_stamp(stamp)
+            if attempt is not None:
+                uncertain |= not ordered
+                attempt["applied"] = True
+        elif UNSTAMPED_LIFECYCLE.match(line):
+            # A malformed lifecycle record cannot grant/reset an attempt or
+            # advance the timestamp watermark, but its chronology is unknown.
+            uncertain = True
+        elif "vrfusion" in line.lower() and (STAMPED_ROW.match(line) or UNSTAMPED_ROW.match(line)):
+            match = BIND.match(line)
+            if not match or match["name"] not in EXPECTED or len(match["role"]) > 10:
+                if attempt is not None:
+                    uncertain = True
+                continue
+            role = int(match["role"])
+            # Preserve legacy rows in the result, but never let a malformed
+            # record advance the chronology used by a later clean BEGIN.
+            canonical = not line[match.end():].strip() and match["role"] == str(role)
+            ordered = canonical and observe_stamp(parse_stamp(match))
+            if attempt is not None:
+                uncertain |= not ordered
+                rows = attempt["bindings"].setdefault(match["name"], set())
+                rows.add((role, match["kind"]))
     if attempt is None:
         return {"status": "no_attempt", "pending_since": preparing, "evidence": "unknown"}
     bindings = attempt["bindings"]
