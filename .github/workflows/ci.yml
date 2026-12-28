@@ -265,6 +265,16 @@ jobs:
           echo "::notice::Optional HDR10+ CPU fixture skipped: NumPy, FFmpeg/libx265/zscale or ffprobe unavailable"
         fi
 
+    - name: Test F6 generated SDR CPU codec fixture
+      shell: bash
+      run: |
+        python -B tests/test_codec_fixture.py
+        if command -v ffmpeg && command -v ffprobe; then
+          python -B tools/diagnostics/codec_fixture.py --codec both
+        else
+          echo "::notice::F6 actual CPU codec fixture not run: FFmpeg or ffprobe unavailable"
+        fi
+
     - name: Test Rust telemetry and radar without SteamVR
       run: |
         for module in vrfusion_ui/src/telemetry.rs vrfusion_overlay/src/radar.rs vrfusion_ui/src/lan_discovery.rs vrfusion_ui/src/stick_calibration.rs vrfusion_ui/src/vrchat_audit.rs; do
