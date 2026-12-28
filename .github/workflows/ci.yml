@@ -163,6 +163,7 @@ jobs:
         "%RUNNER_TEMP%\test_one_euro_filter.exe" || exit /b 1
         cl /nologo /W4 /WX /O2 /utf-8 /EHsc /std:c++17 /I"driver_vrfusion\src" /Fo"%RUNNER_TEMP%\test_joint_confidence.obj" /Fe"%RUNNER_TEMP%\test_joint_confidence.exe" "tests\test_joint_confidence.cpp" || exit /b 1
         "%RUNNER_TEMP%\test_joint_confidence.exe" || exit /b 1
+        python -B tests/test_neck_offset_cli.py || exit /b 1
 
     - name: Test Rust Control Center
       run: cargo test --locked --manifest-path vrfusion_ui/Cargo.toml
@@ -252,6 +253,7 @@ jobs:
         "$RUNNER_TEMP/test_one_euro_filter"
         g++ -std=c++17 -Wall -Wextra -Werror -pedantic -O2 -Idriver_vrfusion/src tests/test_joint_confidence.cpp -o "$RUNNER_TEMP/test_joint_confidence"
         "$RUNNER_TEMP/test_joint_confidence"
+        python -B tests/test_neck_offset_cli.py
 
     - name: Test HDR10+ CPU metadata fixture when dependencies are available
       shell: bash
