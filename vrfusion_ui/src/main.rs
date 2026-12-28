@@ -1863,6 +1863,44 @@ impl VRFusionApp {
         }
     }
 
+    fn start_troubleshooting(&self, ui:&mut egui::Ui, en:bool, closing:bool){
+        if self.preview||closing{return;}
+        if self.pending_start_save.is_some()||self.starting.is_some()||self.stopping.is_some()||self.retry_stop_after_start {
+            Self::card(ui,Text::TroubleshootingTitle.get(en),|ui|{
+                Self::help(ui,Text::TroubleshootingPending.get(en));
+            });
+            ui.add_space(6.0);
+            return;
+        }
+        let Some(outcome)=self.session_outcome.as_ref()else{return;};
+        if outcome.operation!=Operation::Start||
+            !matches!(outcome.status,SessionStatus::Failed|SessionStatus::EndedWithError){return;}
+        // A generic UI/Stop timeout can also carry ACK_TIMEOUT. Only a
+        // terminal Start failure carries evidence of the launcher's binding attempt.
+        use diagnostic::Code;
+        let Some(code)=outcome.diagnostic else{return;};
+        let (observed,unknown,check)=match code{
+            Code::AckTimeout=>(Text::TroubleshootingAckObserved,Text::TroubleshootingAckUnknown,Text::TroubleshootingAckCheck),
+            Code::ResourceBusy=>(Text::TroubleshootingBusyObserved,Text::TroubleshootingBusyUnknown,Text::TroubleshootingBusyCheck),
+            Code::AdbSelectedUnavailable=>(Text::TroubleshootingAdbMissingObserved,Text::TroubleshootingAdbMissingUnknown,Text::TroubleshootingAdbMissingCheck),
+            Code::AdbSelectionAmbiguous=>(Text::TroubleshootingAdbAmbiguousObserved,Text::TroubleshootingAdbAmbiguousUnknown,Text::TroubleshootingAdbAmbiguousCheck),
+            _=>return,
+        };
+        Self::card(ui,Text::TroubleshootingTitle.get(en),|ui|{
+            ui.label(egui::RichText::new(Text::TroubleshootingLastFailure.get(en)).color(Self::AMBER));
+            ui.label(egui::RichText::new(format!("{} [{}:{}]",code.label(en),code.symbol(),code.id())).strong());
+            for (label,body) in [
+                (Text::TroubleshootingObserved,observed),
+                (Text::TroubleshootingUnknown,unknown),
+                (Text::TroubleshootingManualCheck,check),
+            ]{
+                ui.label(egui::RichText::new(label.get(en)).strong());
+                Self::help(ui,body.get(en));
+            }
+        });
+        ui.add_space(6.0);
+    }
+
     fn open_phone(&self, serial: &str) {
         if self.preview || serial.is_empty() { return; }
         let adb = PathBuf::from(&self.root_dir).join("platform-tools").join("adb.exe");
@@ -3066,8 +3104,8 @@ impl VRFusionApp {
     fn poll_owned_exit(&mut self){
         if self.stopping.is_some()||self.retry_stop_after_start||
             !self.session_outcome.as_ref().is_some_and(|o|o.operation==Operation::Start&&o.status==SessionStatus::Started){return;}
-        let Some(end)=self.owned_stages.as_ref().and_then(stage_telemetry::Session::ended)else{return;};
-        let outcome=session_control::owned_exit_outcome(end);
+        let Some((end,code))=self.owned_stages.as_ref().and_then(stage_telemetry::Session::finished)else{return;};
+        let outcome=session_control::owned_exit_outcome_with_code(end,code);
         if outcome.status!=SessionStatus::OwnerUnobserved{self.session_audio=None;}
         self.owned_stages=None;self.owned_decoder=None;
         self.session_outcome=Some(outcome);
@@ -3547,6 +3585,7 @@ impl VRFusionApp {
                 ui.add_enabled_ui(!self.preview || self.tab == Tab::Dashboard, |ui| {
                 match self.tab {
                     Tab::Dashboard => {
+                        self.start_troubleshooting(ui,en,closing);
                         Self::responsive_columns(ui, page_width, 850.0, |ui, column| {
                             if column == 0 {
                                 Self::metric_card(ui, Text::Devices.get(en), |ui| {
@@ -7168,6 +7207,92 @@ mod tests {
         assert!(app.selection_locked(&lock_unpoisoned(&app.state),Instant::now()));
         app.session_outcome=Some(Outcome{operation:Operation::Stop,status:SessionStatus::Stopped,detail:String::new(),diagnostic:None});
         assert!(!app.selection_locked(&lock_unpoisoned(&app.state),Instant::now()));
+    }
+    #[test]
+    fn actual_dashboard_troubleshooting_is_typed_local_and_owner_scoped(){
+        use diagnostic::Code;
+        let root=std::env::temp_dir().join(format!("vrfusion-troubleshooting-test-{}",std::process::id()));
+        assert!(!root.exists());
+        for en in [false,true]{
+            let ctx=egui::Context::default();ctx.set_style(VRFusionApp::control_style());
+            let mut app=offline_test_app(&root);
+            app.adb_target.clear();
+            {
+                let mut st=lock_unpoisoned(&app.state);
+                st.lang_en=en;st.adb_target.clear();st.serial.clear();st.phone_ip.clear();
+                st.driver_binding=None;st.driver_sample=None;st.imu_alive=false;st.lan_selection=false;
+            }
+            app.last_win_save=Instant::now();app.last_helper_check=Instant::now();
+            let draw=|app:&mut VRFusionApp,events|ctx.run(egui::RawInput{
+                screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(1600.,1200.))),events,..Default::default()
+            },|ctx|app.paint(ctx));
+            let shown=|out:&egui::FullOutput,text:&str|out.shapes.iter().any(|s|match &s.shape{
+                egui::Shape::Text(t)=>t.galley.text()==text,_=>false,
+            });
+            let failure=|code|Outcome{operation:Operation::Start,status:SessionStatus::Failed,
+                detail:"private sentinel path and address".into(),diagnostic:Some(code)};
+            app.session_outcome=Some(failure(Code::ResourceBusy));
+            assert!(!shown(&draw(&mut app,vec![]),Text::TroubleshootingTitle.get(en))); // preview
+            app.preview=false;
+            let (start_tx,start_rx)=mpsc::channel();app.starting=Some(start_rx);
+            let pending=draw(&mut app,vec![]);
+            assert!(shown(&pending,Text::TroubleshootingPending.get(en)));
+            assert!(!shown(&pending,Text::TroubleshootingBusyObserved.get(en)));
+            start_tx.send(failure(Code::AckTimeout)).unwrap();
+            let first=draw(&mut app,vec![]);
+            assert!(shown(&first,Text::TroubleshootingAckObserved.get(en)));
+            assert!(!shown(&first,Text::TroubleshootingPending.get(en)));
+            for (code,observed,unknown,check) in [
+                (Code::AckTimeout,Text::TroubleshootingAckObserved,Text::TroubleshootingAckUnknown,Text::TroubleshootingAckCheck),
+                (Code::ResourceBusy,Text::TroubleshootingBusyObserved,Text::TroubleshootingBusyUnknown,Text::TroubleshootingBusyCheck),
+                (Code::AdbSelectedUnavailable,Text::TroubleshootingAdbMissingObserved,Text::TroubleshootingAdbMissingUnknown,Text::TroubleshootingAdbMissingCheck),
+                (Code::AdbSelectionAmbiguous,Text::TroubleshootingAdbAmbiguousObserved,Text::TroubleshootingAdbAmbiguousUnknown,Text::TroubleshootingAdbAmbiguousCheck),
+            ]{
+                app.session_outcome=Some(failure(code));
+                let out=draw(&mut app,vec![]);
+                for label in [Text::TroubleshootingLastFailure,observed,unknown,check]{
+                    assert!(shown(&out,label.get(en)),"actual Dashboard missing {}",label.get(en));
+                }
+                assert!(!shown(&out,"private sentinel path and address"));
+                assert!(out.platform_output.copied_text.is_empty());
+            }
+            app.session_outcome=Some(Outcome{status:SessionStatus::TimedOut,..failure(Code::AckTimeout)});
+            assert!(!shown(&draw(&mut app,vec![]),Text::TroubleshootingTitle.get(en))); // generic UI timeout
+            app.session_outcome=Some(failure(Code::Unknown));
+            assert!(!shown(&draw(&mut app,vec![]),Text::TroubleshootingTitle.get(en)));
+            let old=stage_telemetry::Session::default();let owner=stage_telemetry::Session::default();
+            app.owned_stages=Some(owner.clone());
+            app.session_outcome=Some(Outcome{operation:Operation::Start,status:SessionStatus::Started,detail:String::new(),diagnostic:None});
+            old.finish_with_diagnostic(stage_telemetry::OwnedExit::Failed,Some(Code::ResourceBusy));
+            assert!(!shown(&draw(&mut app,vec![]),Text::TroubleshootingTitle.get(en))); // replaced owner
+            owner.finish_with_diagnostic(stage_telemetry::OwnedExit::Failed,Some(Code::AdbSelectedUnavailable));
+            let failed=draw(&mut app,vec![]);
+            assert!(shown(&failed,Text::TroubleshootingAdbMissingObserved.get(en)));
+            assert!(!shown(&failed,Text::TroubleshootingBusyObserved.get(en)));
+            assert_eq!(app.session_outcome.as_ref().unwrap().status,SessionStatus::EndedWithError);
+            assert!(app.owned_stages.is_none());
+            // Actual existing H4 copy action; only the same schema-1 fixed code
+            // fields change. There is no raw launcher detail in this export.
+            let pos=failed.shapes.iter().find_map(|s|match &s.shape{
+                egui::Shape::Text(t) if t.galley.text()==Text::DiagnosticSnapshotCopy.get(en)=>Some(t.visual_bounding_rect().center()),
+                _=>None,
+            }).expect("diagnostic copy button must remain visible");
+            let click=|pressed|egui::Event::PointerButton{pos,button:egui::PointerButton::Primary,pressed,modifiers:egui::Modifiers::NONE};
+            assert!(draw(&mut app,vec![egui::Event::PointerMoved(pos),click(true)]).platform_output.copied_text.is_empty());
+            let json=draw(&mut app,vec![click(false)]).platform_output.copied_text;
+            assert_eq!(json,"{\"schema_version\":1,\"scope\":\"current_snapshot\",\"last_ui_outcome\":{\"operation\":\"start\",\"status\":\"owned_launcher_error\",\"diagnostic\":{\"id\":110,\"symbol\":\"ADB_SELECTED_UNAVAILABLE\"}},\"pc\":{\"delivery_path\":null,\"publication_rate_millifps\":null,\"owned_native_stages\":null},\"phone_decoder_activity\":null,\"depth_coverage\":null,\"phone_rotation_source_last_reported\":null}");
+            let (stop_tx,stop_rx)=mpsc::channel();app.stopping=Some(stop_rx);
+            let pending=draw(&mut app,vec![]);
+            assert!(shown(&pending,Text::TroubleshootingPending.get(en)));
+            assert!(!shown(&pending,Text::TroubleshootingAdbMissingObserved.get(en)));
+            stop_tx.send(Outcome{operation:Operation::Stop,status:SessionStatus::Stopped,detail:String::new(),diagnostic:None}).unwrap();
+            app.owned_stages=Some(old); // late old failure must not supersede explicit Stop
+            let stopped=draw(&mut app,vec![]);
+            assert!(!shown(&stopped,Text::TroubleshootingTitle.get(en)));
+            assert_eq!(app.session_outcome.as_ref().unwrap().operation,Operation::Stop);
+            app.preview=true;
+        }
+        assert!(!root.exists());
     }
     #[test]
     fn actual_app_diagnostic_copy_preview_vs_enabled_output(){
