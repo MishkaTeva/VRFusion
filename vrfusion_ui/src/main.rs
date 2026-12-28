@@ -38,7 +38,6 @@ mod fbt_desktop;
 mod kinect_select;
 mod kinect_diag;
 mod pad_route;
-#[cfg(test)]
 mod stick_calibration;
 mod stage_telemetry;
 mod decoder_activity;
@@ -64,7 +63,7 @@ pub(crate) use process::{valid_usb_serial, run_process_with_timeout};
 use phone_target::{parse_driver_binding, parse_profile_binding, ProfileBinding, current_driver_binding, measured_imu_deadline, apply_adb_snapshot, start_destination, capability_phone_key, exact_adb_target};
 #[cfg(test)]
 use phone_target::selected_phone_key;
-use xinput::poll_local_xinput;
+use xinput::poll_local_xinput_raw;
 use adb_auto::{AdbAuto, Status as AdbStatus};
 use session_control::{Operation, Outcome, Status as SessionStatus};
 use telemetry::{DriverSample, FrameDeliveryPath};
@@ -890,6 +889,20 @@ impl FbtActions {
     }
 }
 
+// An observed local route, not a physical controller identity.
+#[derive(Clone, PartialEq, Eq)]
+struct StickScope {
+    route: pad_route::RouteKey,
+    binding_revision: u64,
+    requested: i32,
+}
+struct StickPoll {
+    raw: Option<xinput::LocalPad>,
+    scope: Option<StickScope>,
+    at: Instant, // immediate native-poll return, not later validation
+    checked_at: Instant,
+}
+
 struct VRFusionApp {
     state: Arc<Mutex<AppState>>,
     tab: Tab,
@@ -902,6 +915,8 @@ struct VRFusionApp {
     pad_route_probe: pad_route::Probe,
     pad_map_work: Option<pad_route::Work>,
     pad_map_feedback: Option<pad_route::Feedback>,
+    stick_wizard: stick_calibration::CaptureWizard<StickScope>,
+    stick_clock_origin: Instant,
     last_win_sig: String,
     last_win_save: Instant,
     preview: bool,
@@ -1065,6 +1080,7 @@ impl VRFusionApp {
             binding_route:None, binding_axis_neutral:false,
             pad_route_probe:pad_route::Probe::default(),
             pad_map_work:None, pad_map_feedback:None,
+            stick_wizard:stick_calibration::CaptureWizard::default(),stick_clock_origin:Instant::now(),
             last_win_sig: String::new(),
             last_win_save: Instant::now(),
             preview,
@@ -1739,6 +1755,184 @@ impl VRFusionApp {
         });
     }
 
+    fn stick_active(&self)->bool {
+        matches!(self.stick_wizard.stage(),stick_calibration::WizardStage::Capturing(_)|stick_calibration::WizardStage::Ready)
+    }
+
+    fn cancel_stick(&mut self){
+        if self.stick_active(){self.stick_wizard.cancel();}
+    }
+
+    // Take the clock under the shared-state lock; do not hold it across the
+    // XInput call. Neither a retained frame nor a missing driver sample is
+    // evidence of an idle session. No additional poll is performed here.
+    fn stick_scope_context(&self,st:&AppState,sample:Option<&pad_route::Sample>,enabled:bool,
+        clock:impl FnOnce()->Instant)->(Instant,Option<StickScope>){
+        let shared=lock_unpoisoned(&self.state);
+        let at=clock();
+        let scope=(||{
+            // A current explicit unbound observation is stronger than absence
+            // of a known active peer. Missing/reused stale binding is unknown.
+            let unbound=|state:&AppState|state.driver_binding.is_some_and(|(received,ip)|
+                ip.is_none()&&at.checked_duration_since(received).is_some_and(|age|age<Duration::from_secs(2)));
+            if !enabled||self.preview||self.tab!=Tab::Controller||self.update_probe.installing()
+                ||!st.driver_ok||!shared.driver_ok||!st.driver_sample.is_some_and(|s|s.is_current(at))
+                ||!shared.driver_sample.is_some_and(|s|s.is_current(at))
+                ||!unbound(st)||!unbound(&shared)
+                ||st.xinput_slot!=shared.xinput_slot||st.driver_binding_revision!=shared.driver_binding_revision
+                ||self.phone_session_uncertain(st,at)||self.phone_session_uncertain(&shared,at)
+                ||self.binding_vr_action.is_some()||self.binding_vr_axis.is_some()||self.binding_route.is_some()
+                ||self.pad_map_work.is_some(){return None;}
+            let route=sample.filter(|s|s.current(at,st.xinput_slot))?;
+            Some(StickScope{route:route.key.clone(),binding_revision:shared.driver_binding_revision,requested:st.xinput_slot})
+        })();
+        (at,scope)
+    }
+
+    // Ordinary preview keeps its old behavior. The diagnostic only consumes a
+    // single successful native result fenced by matching observed pre/post
+    // route and session state. The clock closure is injectable for offline tests.
+    fn poll_controller_pad(&self,st:&AppState,sample:Option<&pad_route::Sample>,driver_current:bool,
+        poll_fast:bool,wizard_enabled:bool,poll:impl FnMut(i32)->Option<xinput::LocalPad>,
+        mut clock:impl FnMut()->Instant)->StickPoll{
+        let (before,before_scope)=self.stick_scope_context(st,sample,wizard_enabled,&mut clock);
+        let raw=pad_route::poll_selected_raw(driver_current,poll_fast,st.xinput_slot,sample,before,poll);
+        // Record the actual local receipt before waiting for the shared-state
+        // mutex. A later validation delay must not shorten a sample gap.
+        let at=clock();
+        let (checked_at,after_scope)=self.stick_scope_context(st,sample,wizard_enabled,&mut clock);
+        let scope=if before<=at&&at<=checked_at&&before_scope==after_scope&&raw.as_ref().is_some_and(|value|
+            pad_route::proven_raw(driver_current,st.xinput_slot,sample,checked_at,value)){after_scope}else{None};
+        StickPoll{raw,scope,at,checked_at}
+    }
+
+    fn stick_time_ms(&self,at:Instant)->Option<u64>{
+        u64::try_from(at.checked_duration_since(self.stick_clock_origin)?.as_millis()).ok()?.checked_add(1)
+    }
+
+    fn stick_raw(raw:&xinput::LocalPad,stick:stick_calibration::Stick)->stick_calibration::RawPoint{
+        let [x,y]=match stick {stick_calibration::Stick::Left=>raw.left,stick_calibration::Stick::Right=>raw.right};
+        stick_calibration::RawPoint{x:i32::from(x),y:i32::from(y)}
+    }
+
+    fn tick_stick_capture(&mut self,st:&AppState,sample:Option<&pad_route::Sample>,poll:&mut StickPoll,
+        enabled:bool,clock:impl FnOnce()->Instant){
+        if !self.stick_active(){return;}
+        // Mapping cancellation/ACK processing and ordinary route checks may
+        // have seen new evidence since native receipt. Recheck before adoption
+        // but never stamp the old raw point with a later time.
+        let (_,scope)=self.stick_click_scope(st,sample,poll,enabled,clock);
+        poll.scope=scope;
+        let Some(ms)=self.stick_time_ms(poll.at) else{self.cancel_stick();return;};
+        let scope=poll.scope.as_ref().filter(|_|poll.raw.is_some());
+        // Reconcile on every observed frame, including frames faster than the
+        // sampling interval. A missed read/unsafe scope retires the trace.
+        if self.stick_wizard.due(scope,ms){
+            if let (Some(raw),Some(stick))=(poll.raw.as_ref(),self.stick_wizard.selected_stick()){
+                self.stick_wizard.observe(scope,ms,Self::stick_raw(raw,stick));
+            }
+        }
+    }
+
+    fn stick_click_scope(&self,st:&AppState,sample:Option<&pad_route::Sample>,poll:&StickPoll,
+        enabled:bool,clock:impl FnOnce()->Instant)->(Instant,Option<StickScope>){
+        let (at,scope)=self.stick_scope_context(st,sample,enabled,clock);
+        let scope=if at>=poll.checked_at&&scope==poll.scope&&poll.raw.as_ref().is_some_and(|raw|
+            pad_route::proven_raw(true,st.xinput_slot,sample,at,raw)){scope}else{None};
+        (at,scope)
+    }
+
+    fn start_stick_capture(&mut self,st:&AppState,sample:Option<&pad_route::Sample>,poll:&StickPoll,
+        enabled:bool,stick:stick_calibration::Stick,clock:impl FnOnce()->Instant)->bool{
+        if self.stick_active(){return false;}
+        let (at,scope)=self.stick_click_scope(st,sample,poll,enabled,clock);
+        let Some(ms)=self.stick_time_ms(at) else{return false;};
+        if scope.is_none(){return false;}
+        // This frame's raw observation predates consent; it is not appended.
+        self.stick_wizard.start(scope,stick,ms)
+    }
+
+    fn stick_preview_at(&mut self,st:&AppState,sample:Option<&pad_route::Sample>,poll:&StickPoll,
+        enabled:bool,clock:impl FnOnce()->Instant)->Option<(stick_calibration::Candidate,stick_calibration::RawPoint,stick_calibration::Point)>{
+        let (at,scope)=self.stick_click_scope(st,sample,poll,enabled,clock);
+        let Some(ms)=self.stick_time_ms(at) else{self.cancel_stick();return None;};
+        let candidate=self.stick_wizard.candidate(scope.as_ref(),ms)?;
+        let raw=Self::stick_raw(poll.raw.as_ref()?,candidate.stick);
+        let corrected=stick_calibration::preview(&candidate,raw)?;
+        Some((candidate,raw,corrected))
+    }
+
+    fn stick_wizard_card(&mut self,ui:&mut egui::Ui,en:bool,st:&AppState,sample:Option<&pad_route::Sample>,
+        poll:&StickPoll,enabled:bool,allow_start:bool,mut clock:impl FnMut()->Instant){
+        use stick_calibration::{Phase,Status,Stick,WizardFailure,WizardStage};
+        Self::card(ui,Text::StickWizardTitle.get(en),|ui|{
+            Self::help(ui,Text::StickWizardWarning.get(en));
+            Self::help(ui,Text::StickWizardScope.get(en));
+            let preview=if self.stick_wizard.stage()==WizardStage::Ready{
+                self.stick_preview_at(st,sample,poll,enabled,&mut clock)
+            }else{None};
+            if !self.stick_active(){
+                if let WizardStage::Failed(reason)=self.stick_wizard.stage(){
+                    let text=match reason {
+                        WizardFailure::ScopeLost=>Text::StickWizardScopeLost,
+                        WizardFailure::InvalidClock|WizardFailure::SampleGap=>Text::StickWizardGap,
+                        WizardFailure::Limit|WizardFailure::Exhausted=>Text::StickWizardLimit,
+                        WizardFailure::InvalidSample=>Text::StickWizardBadSample,
+                        WizardFailure::Fit(status)=>match status{
+                            Status::InvalidInput=>Text::StickWizardBadSample,
+                            Status::InsufficientIdle=>Text::StickWizardIdleFailed,
+                            Status::ExcessiveCenter|Status::UnstableIdle=>Text::StickWizardUnstable,
+                            Status::InsufficientSweep=>Text::StickWizardSweepFailed,
+                            Status::InconsistentSweep=>Text::StickWizardInconsistent,
+                        }
+                    };
+                    Self::help(ui,text.get(en));
+                }else if self.stick_wizard.stage()==WizardStage::Cancelled{
+                    Self::help(ui,Text::StickWizardDiscarded.get(en));
+                }
+                let (_,scope)=self.stick_click_scope(st,sample,poll,enabled&&allow_start,&mut clock);
+                if scope.is_none(){Self::help(ui,Text::StickWizardUnavailable.get(en));}
+                ui.horizontal_wrapped(|ui|{
+                    for (stick,label) in [(Stick::Left,Text::StickWizardStartLeft),(Stick::Right,Text::StickWizardStartRight)]{
+                        if ui.add_enabled(scope.is_some(),egui::Button::new(label.get(en))).clicked(){
+                            self.start_stick_capture(st,sample,poll,enabled&&allow_start,stick,&mut clock);
+                            break;
+                        }
+                    }
+                });
+            } else {
+                if let Some(stick)=self.stick_wizard.selected_stick(){
+                    ui.label(match stick{Stick::Left=>Text::StickWizardLeft,Stick::Right=>Text::StickWizardRight}.get(en));
+                }
+                if let WizardStage::Capturing(phase)=self.stick_wizard.stage(){
+                    let instruction=match phase{
+                        Phase::Idle=>Text::StickWizardIdle,
+                        Phase::TransitionFirst|Phase::TransitionSecond=>Text::StickWizardEdge,
+                        Phase::SweepFirst=>Text::StickWizardFirst,
+                        Phase::SweepSecond=>Text::StickWizardSecond,
+                    };
+                    ui.label(egui::RichText::new(instruction.get(en)).strong());
+                }
+                if let Some((c,raw,corrected))=preview {
+                    ui.label(Text::StickWizardReady.get(en));
+                    ui.monospace(format!("{} x {:+.4}  y {:+.4}",Text::StickWizardCenter.get(en),c.center.x,c.center.y));
+                    let n=c.noise;
+                    ui.monospace(format!("{} xx {:.6}  xy {:+.6}  yy {:.6}",Text::StickWizardCovariance.get(en),n.covariance_xx,n.covariance_xy,n.covariance_yy));
+                    ui.monospace(format!("{} {:.4} / {:.4}",Text::StickWizardNoiseAxes.get(en),n.major_std_dev,n.minor_std_dev));
+                    ui.monospace(format!("{} {:.4} / {:.4}",Text::StickWizardEnvelope.get(en),n.envelope_major,n.envelope_minor));
+                    if n.angle_defined {ui.monospace(format!("{} {:+.1}°",Text::StickWizardAngle.get(en),n.angle_radians.to_degrees()));}
+                    ui.monospace(format!("{} x -{:.3}/+{:.3}  y -{:.3}/+{:.3}",Text::StickWizardObserved.get(en),
+                        c.repeatable_observed.negative.x,c.repeatable_observed.positive.x,c.repeatable_observed.negative.y,c.repeatable_observed.positive.y));
+                    if let Some(p)=stick_calibration::normalize(raw){
+                        ui.monospace(format!("{} x {:+.4}  y {:+.4} ({}, {})",Text::StickWizardRaw.get(en),p.x,p.y,raw.x,raw.y));
+                    }
+                    ui.monospace(format!("{} x {:+.4}  y {:+.4}",Text::StickWizardPreview.get(en),corrected.x,corrected.y));
+                }
+                if ui.button(Text::StickWizardDiscard.get(en)).clicked(){self.cancel_stick();}
+            }
+        });
+    }
+
     fn cancel_pad_binding(&mut self) {
         if self.binding_vr_action.is_some()||self.binding_vr_axis.is_some(){self.pad_map_feedback=Some(pad_route::Feedback::Cancelled);}
         self.binding_vr_action=None;self.binding_vr_axis=None;self.binding_route=None;self.binding_axis_neutral=false;
@@ -1746,7 +1940,7 @@ impl VRFusionApp {
     }
 
     fn cancel_pad_route(&mut self,current:&mut Option<pad_route::Sample>) {
-        self.cancel_pad_binding();self.pad_route_probe.reset();*current=None;
+        self.cancel_stick();self.cancel_pad_binding();self.pad_route_probe.reset();*current=None;
         if let Some(work)=self.pad_map_work.as_mut(){work.cancel();}
     }
 
@@ -1759,6 +1953,7 @@ impl VRFusionApp {
     // Explicit cancellation is processed before a ready ACK may publish.
     fn finish_pad_frame(&mut self,st:&mut AppState,current:Option<&pad_route::Sample>,escaped:bool,now:Instant) {
         if escaped {
+            self.cancel_stick();
             self.cancel_pad_binding();
             if let Some(work)=self.pad_map_work.as_mut(){work.cancel();}
         }
@@ -2534,6 +2729,7 @@ impl VRFusionApp {
 
 impl Drop for VRFusionApp {
     fn drop(&mut self) {
+        self.cancel_stick();
         self.diagnostic_history.set_enabled(false,Instant::now());
         self.fbt_desktop.cancel();
         self.revoke_optics();
@@ -2662,10 +2858,13 @@ impl VRFusionApp {
             st.last_log = Some(Notice::Message(Text::CommandQueueFull));
         }
         let closing=ctx.input(|i|i.viewport().close_requested());
+        let stick_locked_at_frame_start=self.stick_active();
         if closing||self.preview { self.diagnostic_history.set_enabled(false,now); }
+        if closing||self.preview||self.tab!=Tab::Controller||!ctx.input(|i|i.focused){self.cancel_stick();}
         if closing||self.preview||self.tab!=Tab::Kinect||!ctx.input(|i|i.focused){self.fbt_desktop.cancel();}
         if closing { self.revoke_optics(); }
         if self.close_after.is_some_and(|deadline| now >= deadline) {
+            self.cancel_stick();
             self.diagnostic_history.set_enabled(false,now);
             self.fbt_desktop.cancel();
             self.revoke_optics();
@@ -2871,6 +3070,7 @@ impl VRFusionApp {
         let en = st.lang_en;
         let update_launched=self.update_probe.poll_install_launched();
         let update_busy=self.update_probe.installing()||update_launched;
+        if update_busy {self.cancel_stick();}
         if update_launched {ctx.send_viewport_cmd(egui::ViewportCommand::Close);}
         else if update_busy && ctx.input(|i|i.viewport().close_requested()) {
             // Finish or fail the bounded download before exit so its private
@@ -2893,6 +3093,7 @@ impl VRFusionApp {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let label = Text::LanguageToggle.get(en);
                         if ui.button(label).on_hover_text(Text::SwitchLanguage.get(en)).clicked() {
+                            self.cancel_stick();
                             let new_en = !en;
                             {
                                 let mut state = lock_unpoisoned(&self.state);
@@ -2927,6 +3128,7 @@ impl VRFusionApp {
                             if update_tooltip(ui.add_enabled(!self.preview&&!update_busy&&(!auto||!update_session_active),btn),tip).clicked(){
                                 if auto {
                                     if let Some(asset)=release.pc_asset.clone(){
+                                        self.cancel_stick();
                                         if !self.update_probe.start_install(asset,PathBuf::from(&self.root_dir),update_session_active){
                                             lock_unpoisoned(&self.state).last_log=Some(Notice::Message(Text::UpdateFailed));
                                         }
@@ -2969,6 +3171,7 @@ impl VRFusionApp {
                     else { Text::SpecifyAWiFiIPOrVerify.get(en) })
                     .clicked() {
                     if let Some((serial, ip)) = destination {
+                        self.cancel_stick();
                         // The normal launcher reads this file, not the staged
                         // widget values. Never start it with a stale profile.
                         let manual_wifi_start=serial.is_none() && ip.is_some() && st.serial.is_empty();
@@ -2995,6 +3198,7 @@ impl VRFusionApp {
                     update_launched,update_session_active);
                 let stop_tip=if update_launched&&!update_session_active {Text::UpdateDownloading} else {Text::SteamVRStaysOpen};
                 if update_tooltip(ui.add_enabled(can_stop,stop_btn),stop_tip.get(en)).clicked() {
+                    self.cancel_stick();
                     self.revoke_optics();
                     self.clear_start_save(); // explicit Stop cancels unsent Start and its old result
                     self.session_outcome = None;
@@ -3741,8 +3945,12 @@ impl VRFusionApp {
                         // Live driver: only poll the exact sticky controller slot
                         // confirmed by the driver's coherent modern route proof.
                         // Offline preview remains local, but cannot secure capture.
-                        let (local_slot,local_mask,local_axes)=pad_route::poll_selected(driver_current,poll_fast,
-                            st.xinput_slot,pad_current.as_ref(),Instant::now(),poll_local_xinput);
+                        let stick_locked_before=stick_locked_at_frame_start||self.stick_active();
+                        let escaped=ctx.input(|i|i.key_pressed(egui::Key::Escape));
+                        let wizard_enabled=ui.is_enabled()&&pad_route_enabled&&!escaped&&!update_busy&&!self.update_probe.installing();
+                        let mut stick_poll=self.poll_controller_pad(&st,pad_current.as_ref(),driver_current,poll_fast,
+                            wizard_enabled,poll_local_xinput_raw,Instant::now);
+                        let (local_slot,local_mask,local_axes)=stick_poll.raw.map_or((-1,0,[0.0;6]),xinput::LocalPad::legacy);
                         let matching=pad_current.as_ref().is_some_and(|sample|local_slot==sample.key.slot()&&sample.current(Instant::now(),st.xinput_slot));
                         if driver_current&&!matching {
                             self.cancel_pad_binding();pad_current=None;
@@ -3750,12 +3958,12 @@ impl VRFusionApp {
                         }
                         let eff_slot=if driver_current&&!matching{-1}else{local_slot};
                         let eff_mask=if eff_slot>=0{local_mask}else{0};
-                        let escaped=ctx.input(|i|i.key_pressed(egui::Key::Escape));
                         self.finish_pad_frame(&mut st,pad_current.as_ref(),escaped,Instant::now());
+                        self.tick_stick_capture(&st,pad_current.as_ref(),&mut stick_poll,wizard_enabled,Instant::now);
                         // A pending capture remains tied to the exact observed
                         // route; a held axis must first return to neutral.
                         if let Some(sample)=pad_current.as_ref().filter(|sample|
-                            self.binding_route.as_ref()==Some(&sample.key)&&self.pad_map_work.is_none()){
+                            !stick_locked_before&&!self.stick_active()&&self.binding_route.as_ref()==Some(&sample.key)&&self.pad_map_work.is_none()){
                             let plan=if let Some(vr)=self.binding_vr_axis {
                                 pad_route::axis_edge(&mut self.binding_axis_neutral,&local_axes)
                                     .map(|physical|pad_route::Plan::Axis{vr,physical,invert:st.stick_axis_inv[vr]})
@@ -3766,6 +3974,12 @@ impl VRFusionApp {
                             if let Some(plan)=plan{self.begin_pad_capture(sample,plan,Instant::now());}
                         }
 
+                        self.stick_wizard_card(ui,en,&st,pad_current.as_ref(),&stick_poll,wizard_enabled,!stick_locked_before,Instant::now);
+                        // Hold the lock for this whole frame, even when the
+                        // diagnostic was discarded or failed during it.
+                        let stick_locked=stick_locked_before||self.stick_active();
+                        ui.add_space(10.0);
+                        ui.add_enabled_ui(!stick_locked,|ui|{
                         Self::card(ui, Text::ControllerXInputVirtualVRControllers.get(en), |ui| {
                             ui.horizontal_wrapped(|ui| {
                                 let slot_txt = if eff_slot >= 0 {
@@ -3782,8 +3996,8 @@ impl VRFusionApp {
                             ui.horizontal_wrapped(|ui| {
                                 Self::field_label(ui, Text::ControllerXInputSlot.get(en));
                                 for (val, name) in [(-1, Text::Auto.get(en)), (0, Text::Slot0.get(en)), (1, Text::Slot1.get(en)), (2, Text::Slot2.get(en)), (3, Text::Slot3.get(en))] {
-                                    if ui.add_enabled_ui(self.pad_map_work.is_none(),|ui|Self::choice(ui, st.xinput_slot == val, name)).inner.clicked() {
-                                        if val!=st.xinput_slot {
+                                    if ui.add_enabled_ui(!stick_locked&&self.pad_map_work.is_none(),|ui|Self::choice(ui, st.xinput_slot == val, name)).inner.clicked() {
+                                        if val!=st.xinput_slot&&!stick_locked {
                                             self.cancel_pad_binding();self.pad_route_probe.reset();pad_current=None;
                                             st.xinput_slot=val;
                                             { let mut g = lock_unpoisoned(&self.state); g.xinput_slot = val; self.persist_ui_cfg(g); }
@@ -3795,12 +4009,12 @@ impl VRFusionApp {
                             ui.add_space(4.0);
                             ui.horizontal_wrapped(|ui| {
                                 Self::field_label(ui, Text::ControllerOrientationKinect.get(en));
-                                if Self::choice(ui, st.ctrl_orient_mode == 0, Text::ShoulderForearmHand.get(en)).clicked() {
+                                if Self::choice(ui, st.ctrl_orient_mode == 0, Text::ShoulderForearmHand.get(en)).clicked()&&!stick_locked {
                                     st.ctrl_orient_mode = 0;
                                     { let mut g = lock_unpoisoned(&self.state); g.ctrl_orient_mode = 0; self.persist_ui_cfg(g); }
                                     send_udp(DRIVER_PORT, "SET_CTRL_MODE 0");
                                 }
-                                if Self::choice(ui, st.ctrl_orient_mode == 1, Text::HandOnly.get(en)).clicked() {
+                                if Self::choice(ui, st.ctrl_orient_mode == 1, Text::HandOnly.get(en)).clicked()&&!stick_locked {
                                     st.ctrl_orient_mode = 1;
                                     { let mut g = lock_unpoisoned(&self.state); g.ctrl_orient_mode = 1; self.persist_ui_cfg(g); }
                                     send_udp(DRIVER_PORT, "SET_CTRL_MODE 1");
@@ -3814,44 +4028,44 @@ impl VRFusionApp {
                                 Self::field_label(ui, Text::StickDeadzone.get(en));
                                 let mut dz = st.stick_deadzone;
                                 let r = ui.add(egui::Slider::new(&mut dz, 0.0..=0.30).step_by(0.01).custom_formatter(|v, _| format!("{:.0}%", v * 100.0)));
-                                if r.changed() {
+                                if r.changed()&&!stick_locked {
                                     lock_unpoisoned(&self.state).stick_deadzone = dz;
                                     self.mark_ui_cfg_dirty();
                                     send_udp(DRIVER_PORT, &format!("SET_DEADZONE {:.2}", dz));
                                 }
-                                if r.drag_stopped() { self.flush_dirty_cfg(true, now); }
+                                if r.drag_stopped()&&!stick_locked { self.flush_dirty_cfg(true, now); }
                             });
                             ui.horizontal_wrapped(|ui| {
                                 Self::field_label(ui, Text::Sensitivity.get(en));
                                 let mut sens = st.stick_sens;
                                 let r = ui.add(egui::Slider::new(&mut sens, 0.50..=1.50).step_by(0.05).custom_formatter(|v, _| format!("{:.0}%", v * 100.0)));
-                                if r.changed() {
+                                if r.changed()&&!stick_locked {
                                     lock_unpoisoned(&self.state).stick_sens = sens;
                                     self.mark_ui_cfg_dirty();
                                     send_udp(DRIVER_PORT, &format!("SET_STICK_SENS {:.2}", sens));
                                 }
-                                if r.drag_stopped() { self.flush_dirty_cfg(true, now); }
+                                if r.drag_stopped()&&!stick_locked { self.flush_dirty_cfg(true, now); }
                             });
                             ui.add_space(4.0);
                             ui.horizontal_wrapped(|ui| {
                                 Self::field_label(ui, Text::HapticVibration.get(en));
                                 let mut hap = st.haptic_strength;
                                 let r = ui.add(egui::Slider::new(&mut hap, 0.0..=1.0).step_by(0.05).custom_formatter(|v, _| format!("{:.0}%", v * 100.0)));
-                                if r.changed() {
+                                if r.changed()&&!stick_locked {
                                     lock_unpoisoned(&self.state).haptic_strength = hap;
                                     self.mark_ui_cfg_dirty();
                                     send_udp(DRIVER_PORT, &format!("SET_HAPTIC {:.2}", hap));
                                 }
-                                if r.drag_stopped() { self.flush_dirty_cfg(true, now); }
+                                if r.drag_stopped()&&!stick_locked { self.flush_dirty_cfg(true, now); }
                             });
                             ui.horizontal_wrapped(|ui| {
-                                if ui.button(Text::HapticTestLeft.get(en)).clicked() { send_udp(DRIVER_PORT, "TEST_HAPTIC_L"); }
-                                if ui.button(Text::HapticTestRight.get(en)).clicked() { send_udp(DRIVER_PORT, "TEST_HAPTIC_R"); }
-                                if ui.button(Text::TestBoth.get(en)).clicked() { send_udp(DRIVER_PORT, "TEST_HAPTIC"); }
+                                if ui.button(Text::HapticTestLeft.get(en)).clicked()&&!stick_locked { send_udp(DRIVER_PORT, "TEST_HAPTIC_L"); }
+                                if ui.button(Text::HapticTestRight.get(en)).clicked()&&!stick_locked { send_udp(DRIVER_PORT, "TEST_HAPTIC_R"); }
+                                if ui.button(Text::TestBoth.get(en)).clicked()&&!stick_locked { send_udp(DRIVER_PORT, "TEST_HAPTIC"); }
                             });
                             ui.add_space(4.0);
                             ui.horizontal_wrapped(|ui| {
-                                if ui.add_enabled(self.pad_map_work.is_none(),egui::Button::new(Text::SwapStickAxesLR.get(en))).clicked() {
+                                if ui.add_enabled(!stick_locked&&self.pad_map_work.is_none(),egui::Button::new(Text::SwapStickAxesLR.get(en))).clicked() {
                                     self.cancel_pad_binding();
                                     st.stick_axis_map.swap(0, 2);
                                     st.stick_axis_map.swap(1, 3);
@@ -3870,7 +4084,7 @@ impl VRFusionApp {
                             });
                             ui.horizontal_wrapped(|ui| {
                                 Self::field_label(ui, Text::Presets.get(en));
-                                if ui.add_enabled(self.pad_map_work.is_none(),egui::Button::new(Text::Default.get(en))).clicked() {
+                                if ui.add_enabled(!stick_locked&&self.pad_map_work.is_none(),egui::Button::new(Text::Default.get(en))).clicked() {
                                     self.cancel_pad_binding();
                                     let m = DEFAULT_PAD_MAP;
                                     { let mut g = lock_unpoisoned(&self.state); g.pad_map = m; self.persist_ui_cfg(g); }
@@ -3879,7 +4093,7 @@ impl VRFusionApp {
                                     st.pad_map = m;
                                     for (i, &act) in m.iter().enumerate() { send_udp(DRIVER_PORT, &format!("MAP_BTN {} {}", i, act)); }
                                 }
-                                if ui.add_enabled(self.pad_map_work.is_none(),egui::Button::new(Text::VrchatDpadPreset.get(en))).clicked() {
+                                if ui.add_enabled(!stick_locked&&self.pad_map_work.is_none(),egui::Button::new(Text::VrchatDpadPreset.get(en))).clicked() {
                                     self.cancel_pad_binding();
                                     let m = VRCHAT_DPAD_PAD_MAP;
                                     { let mut g = lock_unpoisoned(&self.state); g.pad_map = m; self.persist_ui_cfg(g); }
@@ -3911,18 +4125,18 @@ impl VRFusionApp {
                             let mut clear_phys: Option<usize> = None;
                             let mut axis_action: Option<(usize, i32, i32)> = None;
                             let mut capture_clicked=false;
-                            let map_edit_allowed=self.pad_map_work.is_none();
+                            let map_edit_allowed=!stick_locked&&self.pad_map_work.is_none();
                             let capture_allowed=!escaped&&map_edit_allowed&&pad_current.as_ref().is_some_and(|sample|sample.current(Instant::now(),st.xinput_slot));
                             Self::responsive_columns(ui, Self::bounded_width(ui), 720.0, |ui, column| {
                                 Self::draw_vr_controller(ui, en, column == 0, &st.pad_map, eff_mask, &st.stick_axis_map, &st.stick_axis_inv, &local_axes, &mut self.binding_vr_axis, &mut axis_action, &mut self.binding_vr_action, &mut self.binding_prev_mask, &mut clear_phys,
                                     capture_allowed,map_edit_allowed,&mut capture_clicked);
                             });
 
-                            if capture_clicked {
+                            if capture_clicked&&!stick_locked {
                                 self.binding_route=pad_current.as_ref().map(|sample|sample.key.clone());
                                 self.binding_axis_neutral=false;self.pad_map_feedback=None;
                             }
-                            if let Some((vr_ax, p_ax, inv)) = axis_action {
+                            if let Some((vr_ax, p_ax, inv)) = axis_action.filter(|_|!stick_locked) {
                                 self.cancel_pad_binding();
                                 {
                                     let mut g = lock_unpoisoned(&self.state);
@@ -3933,7 +4147,7 @@ impl VRFusionApp {
                                 send_udp(DRIVER_PORT, &format!("MAP_AXIS {} {} {}", vr_ax, p_ax, inv));
                             }
 
-                            if let Some(act_id_u) = clear_phys {
+                            if let Some(act_id_u) = clear_phys.filter(|_|!stick_locked) {
                                 self.cancel_pad_binding();
                                 let act_id = act_id_u as i32;
                                 let mut cleared = Vec::new();
@@ -3975,6 +4189,7 @@ impl VRFusionApp {
                                     }
                                 }
                             });
+                        });
                         });
                     }
 
@@ -4680,6 +4895,233 @@ mod tests {
         assert_eq!(st.pad_map,original);
         assert_eq!(lock_unpoisoned(&app.state).pad_map,original);
         assert_eq!(app.pad_map_feedback,Some(pad_route::Feedback::AckNotSaved));
+    }
+
+    // Real app methods; synthetic route and injected XInput result/clock only.
+    // The test app is never painted in live mode, nor starts any worker.
+    fn stick_test_frame(app:&mut VRFusionApp,at:Instant,right:[i16;2])->(AppState,pad_route::Sample,StickPoll){
+        let st={
+            let mut shared=lock_unpoisoned(&app.state);
+            shared.driver_ok=true;
+            shared.driver_sample=Some(DriverSample::parse("IMU_ALIVE=0",at));
+            shared.driver_binding=Some((at,None));
+            shared.clone()
+        };
+        let (sample,work)=pad_route::Work::fixture_ready_ack(at,pad_route::Plan::Button{physical:0,action:12});
+        drop(work);
+        let mut calls=0;
+        let poll=app.poll_controller_pad(&st,Some(&sample),true,true,true,|slot|{
+            assert_eq!(slot,1);calls+=1;
+            Some(xinput::LocalPad{slot,mask:0x100,axes:[-1.0;6],left:[i16::MIN,123],right})
+        },||at);
+        assert_eq!(calls,1);
+        assert!(poll.scope.is_some());
+        (st,sample,poll)
+    }
+
+    #[test]
+    fn stick_actual_app_scope_fences_raw_receipt_and_same_frame_expiry(){
+        use stick_calibration::{Stick,WizardStage,WizardFailure,Phase};
+        let at=Instant::now();let mut app=offline_test_app(Path::new("synthetic-no-writes"));
+        app.preview=false;app.tab=Tab::Controller;app.stick_clock_origin=at;
+        let (st,sample,mut poll)=stick_test_frame(&mut app,at,[i16::MIN,32767]);
+        assert_eq!(VRFusionApp::stick_raw(poll.raw.as_ref().unwrap(),Stick::Right),
+            stick_calibration::RawPoint{x:-32768,y:32767});
+        // Before explicit start this raw observation is never consumed.
+        app.tick_stick_capture(&st,Some(&sample),&mut poll,true,||at);
+        assert_eq!(app.stick_wizard.stage(),WizardStage::Inactive);
+        assert!(app.start_stick_capture(&st,Some(&sample),&poll,true,Stick::Right,||at+Duration::from_millis(1)));
+        assert_eq!(app.stick_wizard.stage(),WizardStage::Capturing(Phase::Idle));
+        let next=at+Duration::from_millis(51);
+        let (st,sample,mut poll)=stick_test_frame(&mut app,next,[0,0]);
+        // The raw receipt was valid, but a new check observed the route expire
+        // before adoption. It must not be used, even with no other raw read.
+        app.tick_stick_capture(&st,Some(&sample),&mut poll,true,||next+Duration::from_millis(250));
+        assert!(poll.scope.is_none());
+        assert_eq!(app.stick_wizard.stage(),WizardStage::Failed(WizardFailure::ScopeLost));
+        let next=at+Duration::from_millis(350);
+        let (st,sample,poll)=stick_test_frame(&mut app,next,[0,0]);
+        assert!(app.start_stick_capture(&st,Some(&sample),&poll,true,Stick::Right,||next));
+        let shared=Arc::clone(&app.state);
+        let mut clocks=[next+Duration::from_millis(20),next+Duration::from_millis(21),next+Duration::from_millis(21)].into_iter();
+        let mut calls=0;
+        let mut bad=app.poll_controller_pad(&st,Some(&sample),true,true,true,|slot|{
+            calls+=1;assert_eq!(slot,1);
+            // Observed owner ABA can return to idle but revision must differ.
+            lock_unpoisoned(&shared).driver_binding_revision+=2;
+            poll.raw
+        },||clocks.next().unwrap());
+        assert_eq!(calls,1);assert!(bad.raw.is_some()&&bad.scope.is_none());
+        app.tick_stick_capture(&st,Some(&sample),&mut bad,true,||next+Duration::from_millis(22));
+        assert_eq!(app.stick_wizard.stage(),WizardStage::Failed(WizardFailure::ScopeLost));
+        assert!(!app.start_stick_capture(&st,Some(&sample),&poll,true,Stick::Left,||next+Duration::from_millis(22)));
+        app.preview=true;
+    }
+
+    #[test]
+    fn stick_actual_app_receipt_precedes_shared_validation_delay(){
+        use stick_calibration::{Stick,WizardStage,WizardFailure,Phase};
+        for gap in [200,201,250]{
+            let at=Instant::now();let mut app=offline_test_app(Path::new("synthetic-no-writes"));
+            app.preview=false;app.tab=Tab::Controller;app.stick_clock_origin=at;
+            let (st,sample,start_poll)=stick_test_frame(&mut app,at,[0,0]);
+            assert!(app.start_stick_capture(&st,Some(&sample),&start_poll,true,Stick::Right,||at));
+            let receipt=at+Duration::from_millis(20);
+            let checked=receipt+Duration::from_millis(100);
+            let mut clocks=[receipt,receipt,checked].into_iter();
+            let mut calls=0;
+            let mut first=app.poll_controller_pad(&st,Some(&sample),true,true,true,|slot|{
+                assert_eq!(slot,1);calls+=1;start_poll.raw
+            },||clocks.next().unwrap());
+            assert_eq!(calls,1);
+            assert_eq!(first.at,receipt);assert_eq!(first.checked_at,checked);
+            assert!(first.scope.is_some());
+            app.tick_stick_capture(&st,Some(&sample),&mut first,true,||checked);
+            assert_eq!(app.stick_wizard.stage(),WizardStage::Capturing(Phase::Idle));
+            // The refreshed route is valid. A validation-time stamp would
+            // hide the real gap by 100ms, incorrectly accepting 201 and 250ms.
+            let next=receipt+Duration::from_millis(gap);
+            let (st,sample,mut second)=stick_test_frame(&mut app,next,[0,0]);
+            app.tick_stick_capture(&st,Some(&sample),&mut second,true,||next);
+            assert_eq!(app.stick_wizard.stage(),if gap==200{WizardStage::Capturing(Phase::Idle)}else{
+                WizardStage::Failed(WizardFailure::SampleGap)
+            });
+            app.preview=true;
+        }
+        let at=Instant::now();let mut app=offline_test_app(Path::new("synthetic-no-writes"));
+        app.preview=false;app.tab=Tab::Controller;app.stick_clock_origin=at;
+        let (st,sample,start_poll)=stick_test_frame(&mut app,at,[0,0]);
+        let receipt=at+Duration::from_millis(10);
+        let checked=at+Duration::from_millis(250);
+        let mut clocks=[at,receipt,checked].into_iter();
+        let expired=app.poll_controller_pad(&st,Some(&sample),true,true,true,|_|start_poll.raw,||clocks.next().unwrap());
+        assert_eq!(expired.at,receipt);
+        assert!(expired.raw.is_some()&&expired.scope.is_none()); // deadline passed during validation
+        for times in [[receipt,at,checked],[at,checked,receipt]]{
+            let mut clocks=times.into_iter();
+            let regressed=app.poll_controller_pad(&st,Some(&sample),true,true,true,|_|start_poll.raw,||clocks.next().unwrap());
+            assert!(regressed.raw.is_some()&&regressed.scope.is_none());
+        }
+        app.preview=true;
+    }
+
+    #[test]
+    fn stick_actual_app_rejects_missing_route_raw_owner_and_mapping(){
+        use stick_calibration::{Stick,WizardStage,WizardFailure};
+        let at=Instant::now();let mut app=offline_test_app(Path::new("synthetic-no-writes"));
+        app.preview=false;app.tab=Tab::Controller;app.stick_clock_origin=at;
+        let (st,sample,poll)=stick_test_frame(&mut app,at,[0,0]);
+        let no_route=app.poll_controller_pad(&st,None,true,true,true,|_|panic!("missing online proof"),||at);
+        assert!(no_route.scope.is_none()&&no_route.raw.is_none());
+        let no_raw=app.poll_controller_pad(&st,Some(&sample),true,true,true,|_|None,||at);
+        assert!(no_raw.scope.is_none()&&no_raw.raw.is_none());
+        let offline=app.poll_controller_pad(&st,None,false,true,true,|slot|{
+            assert_eq!(slot,-1);poll.raw
+        },||at);
+        assert!(offline.raw.is_some()&&offline.scope.is_none());
+        assert!(!app.start_stick_capture(&st,Some(&sample),&poll,false,Stick::Left,||at));
+        app.binding_vr_action=Some(4);
+        assert!(!app.start_stick_capture(&st,Some(&sample),&poll,true,Stick::Left,||at));
+        app.cancel_pad_binding();
+        let (_,work)=pad_route::Work::fixture_ready_ack(at,pad_route::Plan::Button{physical:0,action:12});
+        app.pad_map_work=Some(work);
+        assert!(!app.start_stick_capture(&st,Some(&sample),&poll,true,Stick::Left,||at));
+        app.pad_map_work=None;
+        lock_unpoisoned(&app.state).driver_binding=Some((at,Some(Ipv4Addr::LOCALHOST)));
+        assert!(!app.start_stick_capture(&st,Some(&sample),&poll,true,Stick::Left,||at));
+        lock_unpoisoned(&app.state).driver_binding=None;
+        assert!(!app.start_stick_capture(&st,Some(&sample),&poll,true,Stick::Left,||at));
+        lock_unpoisoned(&app.state).driver_binding=Some((at-Duration::from_secs(2),None));
+        assert!(!app.start_stick_capture(&st,Some(&sample),&poll,true,Stick::Left,||at));
+        lock_unpoisoned(&app.state).driver_binding=Some((at+Duration::from_millis(1),None));
+        assert!(!app.start_stick_capture(&st,Some(&sample),&poll,true,Stick::Left,||at));
+        lock_unpoisoned(&app.state).driver_binding=Some((at,None));
+        let mut unknown_frame=st.clone();unknown_frame.driver_binding=None;
+        assert!(!app.start_stick_capture(&unknown_frame,Some(&sample),&poll,true,Stick::Left,||at));
+        unknown_frame.driver_binding=Some((at-Duration::from_secs(2),None));
+        assert!(!app.start_stick_capture(&unknown_frame,Some(&sample),&poll,true,Stick::Left,||at));
+        lock_unpoisoned(&app.state).driver_sample=None;
+        assert!(!app.start_stick_capture(&st,Some(&sample),&poll,true,Stick::Left,||at));
+        lock_unpoisoned(&app.state).driver_sample=st.driver_sample;
+        assert!(app.start_stick_capture(&st,Some(&sample),&poll,true,Stick::Left,||at));
+        let mut no_raw=no_raw;
+        app.tick_stick_capture(&st,Some(&sample),&mut no_raw,true,||at);
+        assert_eq!(app.stick_wizard.stage(),WizardStage::Failed(WizardFailure::ScopeLost));
+        assert!(app.start_stick_capture(&st,Some(&sample),&poll,true,Stick::Left,||at));
+        let mut current=Some(sample.clone());
+        app.select_tab(Tab::Dashboard,&mut current);
+        assert!(current.is_none()&&!app.stick_active());
+        app.tab=Tab::Controller;
+        assert!(app.start_stick_capture(&st,Some(&sample),&poll,true,Stick::Left,||at));
+        app.finish_pad_frame(&mut st.clone(),Some(&sample),true,at);
+        assert_eq!(app.stick_wizard.stage(),WizardStage::Cancelled);
+        app.preview=true;
+    }
+
+    #[test]
+    fn stick_actual_app_full_guided_preview_is_scoped_and_never_changes_settings(){
+        use stick_calibration::{Stick,WizardStage,Phase};
+        // Actual UI methods use positive host-relative timestamps. Synthetic
+        // samples exercise the complete guidance without waiting or hardware.
+        let at=Instant::now()-Duration::from_secs(10);
+        let mut app=offline_test_app(Path::new("synthetic-no-writes"));
+        app.preview=false;app.tab=Tab::Controller;app.stick_clock_origin=at;
+        let (st,sample,poll)=stick_test_frame(&mut app,at,[i16::MIN,32767]);
+        let original=st.clone();
+        assert!(app.start_stick_capture(&st,Some(&sample),&poll,true,Stick::Right,||at));
+        let mut now=at+Duration::from_millis(50);
+        let feed=|app:&mut VRFusionApp,when:Instant,right:[i16;2]|{
+            let (st,sample,mut poll)=stick_test_frame(app,when,right);
+            app.tick_stick_capture(&st,Some(&sample),&mut poll,true,||when);
+        };
+        // The extreme pre-click sample and held left stick must not affect
+        // the centered right stick fit.
+        for _ in 0..41 {feed(&mut app,now,[2000,-1200]);now+=Duration::from_millis(50);}
+        assert_eq!(app.stick_wizard.stage(),WizardStage::Capturing(Phase::TransitionFirst));
+        for pass in 0..2 {
+            feed(&mut app,now,[2000,-1200]);now+=Duration::from_millis(20);
+            for _ in 0..4 {feed(&mut app,now,[28000,-1200]);now+=Duration::from_millis(20);}
+            assert_eq!(app.stick_wizard.stage(),WizardStage::Capturing(if pass==0{Phase::SweepFirst}else{Phase::SweepSecond}));
+            for i in 1..97 {
+                let angle=(if pass==0{1.0}else{-1.0})*2.0*std::f64::consts::PI*f64::from(i)/96.0;
+                let x=angle.cos();let y=angle.sin();
+                let raw=[(2000.0+(x*if x<0.0{24000.0}else{26000.0}).round()) as i16,
+                    (-1200.0+(y*if y<0.0{26000.0}else{28000.0}).round()) as i16];
+                feed(&mut app,now,raw);now+=Duration::from_millis(20);
+                if matches!(app.stick_wizard.stage(),WizardStage::Capturing(Phase::TransitionSecond)|WizardStage::Ready){break;}
+            }
+        }
+        assert_eq!(app.stick_wizard.stage(),WizardStage::Ready);
+        let at=Instant::now();
+        let (st,sample,mut poll)=stick_test_frame(&mut app,at,[i16::MIN,i16::MAX]);
+        app.tick_stick_capture(&st,Some(&sample),&mut poll,true,||at);
+        let (candidate,raw,corrected)=app.stick_preview_at(&st,Some(&sample),&poll,true,||at).unwrap();
+        assert_eq!(candidate.stick,Stick::Right);
+        assert!((candidate.center.x-2000.0/32767.0).abs()<1e-9);
+        assert_eq!(raw,stick_calibration::RawPoint{x:-32768,y:32767});
+        assert_eq!(corrected,stick_calibration::Point{x:-1.0,y:1.0});
+        // Render the actual wizard card, not the live parent frame.
+        let ctx=egui::Context::default();
+        for en in [false,true]{
+            let out=ctx.run(egui::RawInput::default(),|ctx|{
+                egui::CentralPanel::default().show(ctx,|ui|{
+                    app.stick_wizard_card(ui,en,&st,Some(&sample),&poll,true,false,||at);
+                });
+            });
+            assert!(out.platform_output.copied_text.is_empty());
+            assert!(out.shapes.iter().any(|entry|matches!(&entry.shape,egui::Shape::Text(text)
+                if text.galley.text()==Text::StickWizardReady.get(en))));
+        }
+        assert!(app.stick_preview_at(&st,Some(&sample),&poll,true,||at+Duration::from_secs(1)).is_none());
+        assert!(!app.stick_active());
+        assert!(app.stick_preview_at(&st,Some(&sample),&poll,true,||at+Duration::from_secs(2)).is_none());
+        let shared=lock_unpoisoned(&app.state);
+        assert_eq!((shared.pad_map,shared.stick_axis_map,shared.stick_axis_inv,shared.xinput_slot),
+            (original.pad_map,original.stick_axis_map,original.stick_axis_inv,original.xinput_slot));
+        assert_eq!((shared.stick_deadzone,shared.stick_sens,shared.haptic_strength,shared.ctrl_orient_mode),
+            (original.stick_deadzone,original.stick_sens,original.haptic_strength,original.ctrl_orient_mode));
+        assert!(!app.ui_cfg_dirty&&!app.stream_cfg_dirty&&app.pad_map_work.is_none()&&app.config_writer.is_none());
+        drop(shared);app.preview=true;
     }
 
     const KINECT_DIAG_FIXTURE:&str=concat!(
@@ -5976,6 +6418,7 @@ mod tests {
             binding_route:None, binding_axis_neutral:false,
             pad_route_probe:pad_route::Probe::default(),
             pad_map_work:None, pad_map_feedback:None,
+            stick_wizard:stick_calibration::CaptureWizard::default(),stick_clock_origin:Instant::now(),
             last_win_sig: String::new(),
             last_win_save: Instant::now() - Duration::from_secs(2),
             preview: true,
