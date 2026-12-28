@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import struct
 import subprocess
 import tempfile
 import unittest
@@ -54,13 +55,15 @@ class InstallerTests(unittest.TestCase):
     def snapshot(self):
         return {p.relative_to(self.root).as_posix():p.read_bytes() for p in self.root.rglob("*") if p.is_file()}
 
-    def archive(self, extra=(), missing=None, version=b"2.2.1", dest=None, prefix="new:"):
+    def archive(self, extra=(), missing=None, version=b"2.2.1", dest=None, prefix="new:", overrides=None):
         expected = {}
         with zipfile.ZipFile(dest or self.zip, "w", zipfile.ZIP_DEFLATED) as z:
             for rel in PAYLOAD:
                 if rel == missing:
                     continue
                 data = version if rel == VERSION else (prefix+rel).encode()
+                if overrides is not None and rel in overrides:
+                    data = overrides[rel]
                 expected[rel] = data
                 z.writestr(rel, data)
             with warnings.catch_warnings():
@@ -455,6 +458,102 @@ Write-Output 'WAIT_STATES_OK'
     def test_empty_archive_refuses_opened_size(self):
         self.zip.write_bytes(b"")
         self.assert_rejected(self.execute(),"ZIP size exceeds limit")
+
+    def observe_driver_temp_length(self, script):
+        # Test-only observation before disposal/rollback removes the .new file.
+        # No production read/write loop, error handling or transaction replaced.
+        needle="}finally{$out.Dispose()}"
+        self.assertEqual(script.count(needle),1)
+        return script.replace(needle, "}finally{\n"
+            "                if($j.Rel -ceq '"+DRIVER+"'){Write-Output ('SYNTHETIC_TEMP_LENGTH='+$out.Length)}\n"
+            "                $out.Dispose()\n            }")
+
+    def test_expanded_bytes_never_exceed_declared_length_even_if_stream_disagrees(self):
+        # Deterministic overrun/early EOF independent of how this .NET version
+        # treats inconsistent ZIP metadata. Replace only the selected entry's
+        # Open result with a bounded in-memory Stream; all production writes,
+        # mismatch checks, disposal, rollback and stage cleanup still execute.
+        for declared, actual in ((65537,65538),(65537,65536),(0,1),(1,0)):
+            with self.subTest(declared=declared,actual=actual):
+                self.stage.mkdir(exist_ok=True)
+                self.archive(overrides={DRIVER:b"a"*declared})
+                needle="$inputStream=$entries[$j.Rel].Open()"
+                self.assertEqual(SCRIPT.count(needle),1)
+                script=SCRIPT.replace(needle, "if($j.Rel -ceq '"+DRIVER+"'){\n"
+                    f"                    $inputStream=[IO.MemoryStream]::new([byte[]]::new({actual}))\n"
+                    "                }else{"+needle+"}")
+                result=self.execute(self.observe_driver_temp_length(script))
+                self.assert_rejected(result,"ZIP extraction length mismatch.")
+                self.assertIn(f"SYNTHETIC_TEMP_LENGTH={min(declared,actual)}",result.stdout.splitlines())
+                self.assertNotIn("UPDATE_OK",result.stdout)
+
+    def test_valid_multichunk_and_empty_entries_keep_existing_transaction(self):
+        expected=self.archive(overrides={DRIVER:b"a"*65537,"README.md":b""})
+        result=self.execute(self.observe_driver_temp_length(SCRIPT))
+        self.assertEqual(result.returncode,0,result.stdout)
+        self.assertIn("SYNTHETIC_TEMP_LENGTH=65537",result.stdout.splitlines())
+        self.assertIn("UPDATE_OK",result.stdout)
+        self.assertEqual(self.snapshot(),self.original|expected)
+        self.assertFalse(self.stage.exists())
+
+    def patch_driver_declared_zip_length(self, declared):
+        # Only the local and central uncompressed-length fields change; the
+        # actual compressed data, CRC and compressed length are left intact.
+        with zipfile.ZipFile(self.zip) as z:
+            info=z.getinfo(DRIVER)
+            central=z.start_dir
+            names=z.infolist()
+        raw=bytearray(self.zip.read_bytes())
+        local=info.header_offset
+        self.assertEqual(raw[local:local+4],b"PK\x03\x04")
+        self.assertEqual(struct.unpack_from("<I",raw,local+22)[0],info.file_size)
+        struct.pack_into("<I",raw,local+22,declared)
+        changed=0
+        for entry in names:
+            self.assertEqual(raw[central:central+4],b"PK\x01\x02")
+            name_len,extra_len,comment_len=struct.unpack_from("<HHH",raw,central+28)
+            if entry.filename==DRIVER:
+                self.assertEqual(raw[central+46:central+46+name_len],DRIVER.encode("ascii"))
+                self.assertEqual(struct.unpack_from("<I",raw,central+24)[0],info.file_size)
+                struct.pack_into("<I",raw,central+24,declared)
+                changed+=1
+            central+=46+name_len+extra_len+comment_len
+        self.assertEqual(changed,1)
+        self.zip.write_bytes(raw)
+        with zipfile.ZipFile(self.zip) as z:
+            self.assertEqual(z.getinfo(DRIVER).file_size,declared)
+
+    def test_real_zip_length_disagreement_never_overruns_disk_budget(self):
+        data=b"a"*64
+        for declared in (0,63,65):
+            with self.subTest(declared=declared):
+                self.stage.mkdir(exist_ok=True)
+                expected=self.archive(overrides={DRIVER:data})
+                self.patch_driver_declared_zip_length(declared)
+                # The actual modified archive digest is verified by the script.
+                result=self.execute(self.observe_driver_temp_length(SCRIPT))
+                lengths=re.findall(r"(?m)^SYNTHETIC_TEMP_LENGTH=(\d+)\r?$",result.stdout)
+                # A decoder can also reject before extraction starts. Only
+                # accept that outcome on a clean failed transaction.
+                self.assertLessEqual(len(lengths),1,result.stdout)
+                if lengths:
+                    self.assertLessEqual(int(lengths[0]),declared,result.stdout)
+                if result.returncode==0:
+                    # Some decoder implementations may hide trailing output
+                    # beyond the advertised length. This is not a claim that
+                    # their underlying compressed extent has been verified.
+                    self.assertLess(declared,len(data),result.stdout)
+                    self.assertIn("UPDATE_OK",result.stdout)
+                    self.assertEqual(len(lengths),1,result.stdout)
+                    self.assertEqual(int(lengths[0]),declared,result.stdout)
+                    expected[DRIVER]=data[:declared]
+                    self.assertEqual(self.snapshot(),self.original|expected)
+                    # Restore only this isolated test tree between subcases.
+                    for rel,old in self.original.items():
+                        (self.root/rel).write_bytes(old)
+                    self.assertFalse(self.stage.exists())
+                else:
+                    self.assert_rejected(result)
 
     def test_mid_commit_failure_rolls_back_first_real_replacement(self):
         self.archive()

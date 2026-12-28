@@ -1004,13 +1004,29 @@ try{
             if((Test-Path -LiteralPath $tmp) -or (Test-Path -LiteralPath $bak) -or (Test-Path -LiteralPath $rollback)){throw 'Update staging name already exists.'}
             $journal.Add([pscustomobject]@{Rel=$rel;Dest=$dest;Temp=$tmp;Backup=$bak;Rollback=$rollback;Had=$had;Prepared=$false;Applied=$false;Attempted=$false})
         }
+        $extractBuffer=New-Object byte[] 65536
         foreach($j in $journal){
             Ensure-Parent $root ([IO.Path]::GetDirectoryName($j.Dest))
             $out=[IO.File]::Open($j.Temp,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
             $j.Prepared=$true
             try{
                 $inputStream=$entries[$j.Rel].Open()
-                try{$inputStream.CopyTo($out)}finally{$inputStream.Dispose()}
+                try{
+                    # Declared lengths were checked above, but a decoder may
+                    # expose more bytes than its ZIP metadata declares. Never
+                    # write past that budget, even before the final check.
+                    $remaining=[long]$entries[$j.Rel].Length
+                    while($remaining -gt 0){
+                        $wanted=[int][Math]::Min([long]$extractBuffer.Length,$remaining)
+                        $read=$inputStream.Read($extractBuffer,0,$wanted)
+                        if($read -le 0 -or $read -gt $wanted){throw 'ZIP extraction length mismatch.'}
+                        $out.Write($extractBuffer,0,$read)
+                        $remaining-=$read
+                    }
+                    # Includes zero-length entries. One extra decoded byte
+                    # is evidence of mismatch, never a byte written to disk.
+                    if($inputStream.ReadByte() -ne -1){throw 'ZIP extraction length mismatch.'}
+                }finally{$inputStream.Dispose()}
                 if($out.Length -ne $entries[$j.Rel].Length){throw 'ZIP extraction length mismatch.'}
                 $out.Flush($true)
             }finally{$out.Dispose()}
