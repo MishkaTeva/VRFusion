@@ -191,4 +191,6 @@
     <string name="video_output_notice_allow">Video output interruption notice</string>
     <string name="video_output_notice_hint">Off by default for this screen. After recent video output, briefly show a local notice in both eyes if software output stops. No cause or physical display confirmation; not a safety alert.</string>
     <string name="video_output_notice">No recent video output</string>
+    <string name="stillness_dimmer_allow">Dim display after quiet rotation</string>
+    <string name="stillness_dimmer_hint">Off by default for this screen. After 45 seconds of observed quiet rotation during selected video, gently dim this app window. Touch or movement restores brightness. Quiet rotation is not proof the headset is off-head; no audio or tracking changes.</string>
 </resources>

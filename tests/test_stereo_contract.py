@@ -163,7 +163,7 @@ class HudContractTest(unittest.TestCase):
                      "onPause", "onStop", "onDestroy"):
             self.assertIn("clearVideoOutputNotice()", self.method(name), name)
         compact = re.sub(r"\s+", "", self.java)
-        self.assertIn("if(!hasWindowFocus)clearVideoOutputNotice();", compact)
+        self.assertIn("if(!hasWindowFocus){clearVideoOutputNotice();wakeStillnessDimmer();}", compact)
         self.assertIn("activity.noticeUntil=SystemClock.elapsedRealtime()+2500;activity.clearVideoOutputNotice();", compact)
         self.assertIn("activity.stopVideoReceiver()", self.method("pcSessionVideoStopped"))
         worker = source(ANDROID.with_name("VideoWorker.java"))
@@ -311,18 +311,96 @@ class HudContractTest(unittest.TestCase):
         self.assertIn("unobserved external transition", catalogs[0]["gyro_rest_scope_hint"])
 
     def test_brightness_order(self):
-        self.assertIn("brightness.setDimmed(true);", self.hud)
-        self.assertLess(self.hud.rindex("brightness.setDimmed("), self.hud.index("syncBrightness(hasVideo);"))
+        self.assertLess(self.hud.index("updateStillnessDimmer(hasVideo);"), self.hud.index("syncBrightness(hasVideo);"))
+        self.assertNotIn("lastMoveTime", self.hud)
         resume = self.method("onResume")
         touch = java_block(self.method("onTouchEvent"), r"if\(event.getAction\(\)==android.view.MotionEvent.ACTION_DOWN\)")
-        for body in (resume, touch):
-            self.assertLess(body.index("brightness.setDimmed(false);"), body.index("syncBrightness(receivingVideo("))
+        self.assertIn("wakeStillnessDimmer();", touch)
+        self.assertLess(resume.index("clearStillnessDimmer();"), resume.index("syncBrightness(receivingVideo("))
         self.assertLess(resume.index("videoResumed=true;"), resume.index("syncBrightness("))
         pause = self.method("onPause")
         self.assertLess(pause.index("videoResumed=false;"), pause.index("syncBrightness(false);"))
+        wake = self.method("wakeStillnessDimmer")
+        self.assertLess(wake.index("clearStillnessDimmer();"), wake.index("syncBrightness(receivingVideo("))
         sync = self.method("syncBrightness")
         self.assertIn("getWindow().setAttributes(lp);brightness.applied(mode);", java_block(sync, r"try"))
         self.assertEqual(sync.count("brightness.applied("), 1)
+
+    def test_stillness_dimmer_explicit_current_local_gate(self):
+        compact = re.sub(r"\s+", "", self.java)
+        self.assertIn("privatebooleanstillnessDimmerEnabled;", compact)
+        self.assertEqual(compact.count("stillnessDimmerEnabled="), 1)
+        self.assertIn("addSwitch(controls,R.string.stillness_dimmer_allow,stillnessDimmerEnabled,value->{"
+                      "stillnessDimmerEnabled=value;wakeStillnessDimmer();});", compact)
+        gate = self.method("stillnessDimmerAllowed")
+        for required in ("stillnessDimmerEnabled", "isAlive(this)", "videoResumed", "hasWindowFocus()",
+                         "!isHudVisible", "settingsDialog==null", "cameraDialog==null", "VIDEO_REQUESTS.wanted()",
+                         "VIDEO_REQUESTS.buttonAction(VRFusionService.isServiceActive)==ButtonAction.STOP",
+                         "currentVideo(worker)", "!VIDEO.isQuarantined()", "!UPDATES.busy()", "receivingVideo("):
+            self.assertIn(required, gate)
+        tick = self.method("updateStillnessDimmer")
+        self.assertIn("worker.captureOutputNoticeLease()", tick)
+        self.assertIn("if(dim)dim=observeStillness(worker,lease);", tick)
+        self.assertLess(tick.index("if(dim)dim=observeStillness(worker,lease);"), tick.index("brightness.setDimmed(dim)"))
+        self.assertIn("applyNow-stillnessPoseStampNs>=VideoSession.StillnessDimmer.FRESH_NS", tick)
+        self.assertIn("applyMs-stillnessOutputStampMs>=1500L", tick)
+        observe = self.method("observeStillness")
+        self.assertEqual(observe.count("lease.observe()"), 2)
+        self.assertLess(observe.index("before=lease.observe()"), observe.index("currentStillnessMotion()"))
+        self.assertLess(observe.index("currentStillnessMotion()"), observe.index("after=lease.observe()"))
+        self.assertIn("stillnessDimmer.update(lease,motion.basis,sample.source,now,sample.timestamp,", observe)
+        self.assertIn("stillnessPoseEpoch!=sample.epoch", observe)
+        self.assertIn("stillnessOutputStampMs=Math.min(before.submittedAtMs,after.submittedAtMs)", observe)
+        self.assertIn("!freshStillnessOutput(before,now)||!freshStillnessOutput(after,now)", observe)
+        fresh = self.method("freshStillnessOutput")
+        self.assertIn("output.connected&&output.submittedAtMs>0L", fresh)
+        self.assertIn("nowMs>=output.submittedAtMs&&nowMs-output.submittedAtMs<1500L", fresh)
+        for body in (gate,tick,observe,fresh,self.method("clearStillnessDimmer"),self.method("wakeStillnessDimmer")):
+            self.assertNotRegex(body, r"autoRecenterEpoch|sendUdp|saveDisplay|SharedPreferences|startService|"
+                                      r"requestPermissions|setFrameRate|postDelayed|Audio|SensorManager")
+
+    def test_stillness_dimmer_clears_and_restores_observed_lifecycle(self):
+        for name in ("buildStereoVRUI", "setHudVisibility", "surfaceCreated", "surfaceChanged", "surfaceDestroyed",
+                     "startVideoReceiver", "stopVideoReceiver", "explicitVideoStart", "videoFormatChanged",
+                     "toggleTrackingService", "showSettingsDialog", "showCameraPicker", "makeCurrentActivity",
+                     "manualRecenter", "onPause", "onStop", "onResume", "onDestroy"):
+            self.assertRegex(self.method(name), r"(?:clear|wake)StillnessDimmer\(\)", name)
+        dispatch = self.method("dispatchTouchEvent")
+        self.assertIn("if(event.getAction()==android.view.MotionEvent.ACTION_DOWN)wakeStillnessDimmer();", dispatch)
+        self.assertTrue(dispatch.endswith("returnsuper.dispatchTouchEvent(event);"))
+        self.assertIn("brightness.setDimmed(false)", self.method("clearStillnessDimmer"))
+        compact = re.sub(r"\s+", "", self.java)
+        self.assertIn("if(!hasWindowFocus){clearVideoOutputNotice();wakeStillnessDimmer();}", compact)
+        self.assertIn("activity.clearVideoOutputNotice();activity.wakeStillnessDimmer();", compact)
+        service = source(ANDROID.with_name("VRFusionService.java"))
+        self.assertEqual(service.count("rotationSource.acceptPose("), 1)
+        self.assertLess(service.index("commitQuaternion(curQuat"), service.index("rotationSource.acceptPose("))
+        self.assertIn("event.timestamp,SystemClock.elapsedRealtimeNanos(),curQuat", service)
+        self.assertIn("stillnessAccepted=acceptedMotion;", service)
+        self.assertIn("stillnessGeneration!=generation||recenter!=null", service)
+        self.assertEqual(service.count("rotationSource.stop();"), 2)
+        self.assertEqual(service.count("rotationSource.start(sensorEpoch.capture(started));"), 2)
+        self.assertEqual(len(re.findall(r"rotationSource\.(?:stop\(\)|start\(sensorEpoch.capture\(started\)\));\s+clearStillnessMotionLocked\(\);",service)),4)
+        getter = java_block(service, r"static\s+StillnessMotion\s+currentStillnessMotion\s*\(\)")
+        self.assertIn("synchronized(service.curQuat)", getter)
+        self.assertEqual(getter.count("service.isCurrentTracking(service.stillnessGeneration)"),2)
+        self.assertIn("service.rotationSource.motionAt(SystemClock.elapsedRealtimeNanos())", getter)
+        self.assertIn("returnnewStillnessMotion(service.stillnessBasis,sample)", getter)
+        action = java_block(service, r"else if \(ACTION_RECENTER\.equals\(action\)\)")
+        self.assertTrue(action.startswith("recenterOrientation();"))
+        recenter = java_block(service,r"private void recenterOrientation\(\)")
+        self.assertIn("autoRecenter.manualRequest(needRecenter);synchronized(curQuat){"
+                      "if(activeService==this&&isRunning)clearStillnessMotionLocked();}", recenter)
+        import xml.etree.ElementTree as ET
+        catalogs = []
+        for locale in ("values", "values-ru"):
+            strings = ET.parse(ROOT / "app_src/res" / locale / "strings.xml").getroot()
+            catalogs.append({x.attrib["name"]: x.text for x in strings.findall("string")})
+        self.assertIn("Off by default",catalogs[0]["stillness_dimmer_hint"])
+        self.assertIn("not proof",catalogs[0]["stillness_dimmer_hint"])
+        self.assertIn("45",catalogs[0]["stillness_dimmer_hint"])
+        for catalog in catalogs:
+            self.assertTrue(catalog["stillness_dimmer_allow"] and catalog["stillness_dimmer_hint"])
 
 
 

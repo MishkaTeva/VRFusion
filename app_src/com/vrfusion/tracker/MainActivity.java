@@ -148,13 +148,13 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     private long lastOrbitShiftTime = 0;
     private long videoActiveStartTime = 0;
     private long hudHideTime = 0;
-    private float lastStillYaw = 0, lastStillPitch = 0, lastStillRoll = 0;
-    private static float wrap180(float deg) {
-        float d = (deg + 180f) % 360f;
-        if (d < 0f) d += 360f;
-        return d - 180f;
-    }
-    private long lastMoveTime = 0;
+    // Explicit, Activity-local opt-in. Quiet rotation never means off-head.
+    private boolean stillnessDimmerEnabled;
+    private final VideoSession.StillnessDimmer stillnessDimmer = new VideoSession.StillnessDimmer();
+    private VideoWorker stillnessWorker;
+    private VideoSession.OutputLease stillnessLease;
+    private Object stillnessPoseEpoch;
+    private long stillnessPoseStampNs,stillnessOutputStampMs;
     private final VideoSession.Brightness brightness = new VideoSession.Brightness();
 
     private Handler uiHandler;
@@ -169,7 +169,6 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         String savedMime = getSharedPreferences("vr_settings", MODE_PRIVATE).getString(
                 "video_codec", MediaFormat.MIMETYPE_VIDEO_AVC);
         VIDEO_PREFERENCES.restore(savedMime);
-        lastMoveTime = SystemClock.elapsedRealtime();
         hudHideTime = 0; // Always keep HUD and controls visible on startup until video begins!
 
         // 1. Force strict fixed Landscape (never flips upside down)
@@ -259,6 +258,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     }
 
     private void buildStereoVRUI() {
+        wakeStillnessDimmer();
         clearVideoOutputNotice();
         cancelGyroRestDiagnostic();
         if (getWindow() != null) {
@@ -283,6 +283,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         root.addView(surfaceView, surfParams);
         root.addOnLayoutChangeListener((view, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom) -> {
             if (right - left != oldRight - oldLeft || bottom - top != oldBottom - oldTop) {
+                wakeStillnessDimmer();
                 clearVideoOutputNotice();
                 cancelGyroRestDiagnostic();
                 clearAlignmentSchematic();
@@ -798,6 +799,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
                 })
                 .setNegativeButton(text(R.string.settings_close), (dialog, which) -> dialog.dismiss())
                 .create();
+        wakeStillnessDimmer();
         clearVideoOutputNotice();
         cameraDialog = picker;
         picker.setOnDismissListener(dialog -> {
@@ -851,6 +853,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             return;
         }
 
+        wakeStillnessDimmer();
         clearVideoOutputNotice();
         cancelGyroRestDiagnostic();
         Intent intent = new Intent(this, VRFusionService.class);
@@ -983,26 +986,9 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             setHudVisibility(false);
         }
 
-        // 3. Anti-OLED Stillness Dimmer (headset put on table)
-        float curYaw = VRFusionService.yawDeg, curPitch = VRFusionService.pitchDeg, curRoll = VRFusionService.rollDeg;
-        boolean poseFinite = Float.isFinite(curYaw) && Float.isFinite(curPitch) && Float.isFinite(curRoll);
-        float dyaw = poseFinite ? Math.abs(wrap180(curYaw - lastStillYaw)) : 0f;
-        float dpitch = poseFinite ? Math.abs(curPitch - lastStillPitch) : 0f;
-        float droll = poseFinite ? Math.abs(wrap180(curRoll - lastStillRoll)) : 0f;
-        if (poseFinite && (dyaw > 1.0f || dpitch > 1.0f || droll > 1.0f)) {
-            lastStillYaw = curYaw;
-            lastStillPitch = curPitch;
-            lastStillRoll = curRoll;
-            lastMoveTime = now;
-            brightness.setDimmed(false);
-        } else {
-            if (settingsDialog != null || cameraDialog != null) {
-                lastMoveTime = now;
-                brightness.setDimmed(false);
-            } else if (!brightness.dimmed() && lastMoveTime > 0 && (now - lastMoveTime > 45000)) {
-                brightness.setDimmed(true);
-            }
-        }
+        // Optional local brightness-only dimming, based on actually observed
+        // quiet rotation during the current selected output lifetime.
+        updateStillnessDimmer(hasVideo);
         syncBrightness(hasVideo);
 
         if (!hasCameraDestination() && camMode != 0) {
@@ -1083,6 +1069,80 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         setVideoOutputNoticeVisible(visible);
     }
 
+    private boolean stillnessDimmerAllowed(VideoWorker worker) {
+        return stillnessDimmerEnabled && isAlive(this) && videoResumed && hasWindowFocus()
+                && !isHudVisible && settingsDialog == null && cameraDialog == null
+                && VIDEO_REQUESTS.wanted()
+                && VIDEO_REQUESTS.buttonAction(VRFusionService.isServiceActive) == ButtonAction.STOP
+                && currentVideo(worker) && !VIDEO.isQuarantined() && !UPDATES.busy()
+                && receivingVideo(SystemClock.elapsedRealtime());
+    }
+
+    private void clearStillnessDimmer() {
+        stillnessDimmer.clear();
+        stillnessWorker=null;stillnessLease=null;stillnessPoseEpoch=null;
+        stillnessPoseStampNs=stillnessOutputStampMs=0L;
+        brightness.setDimmed(false);
+    }
+
+    private void wakeStillnessDimmer() {
+        clearStillnessDimmer();
+        syncBrightness(receivingVideo(SystemClock.elapsedRealtime()));
+    }
+
+    private static boolean freshStillnessOutput(VideoSession.OutputLease.Observation output,long nowNs) {
+        long nowMs=nowNs/1_000_000L;
+        return output!=null && output.connected && output.submittedAtMs>0L
+                && nowMs>=output.submittedAtMs && nowMs-output.submittedAtMs<1500L;
+    }
+
+    private boolean observeStillness(VideoWorker worker,VideoSession.OutputLease lease) {
+        if(!stillnessDimmerAllowed(worker)||stillnessLease!=lease){clearStillnessDimmer();return false;}
+        // Fence the coherent local pose read with the same selected video
+        // lease. An observed new owner/peer/EOF is unknown, not quiet.
+        VideoSession.OutputLease.Observation before=lease.observe();
+        VRFusionService.StillnessMotion motion=VRFusionService.currentStillnessMotion();
+        VideoSession.OutputLease.Observation after=lease.observe();
+        long now=SystemClock.elapsedRealtimeNanos();
+        if(motion==null||!freshStillnessOutput(before,now)||!freshStillnessOutput(after,now)
+                ||!stillnessDimmerAllowed(worker)||stillnessLease!=lease){
+            clearStillnessDimmer();return false;
+        }
+        RotationSourceStatus.MotionSample sample=motion.sample;
+        if(stillnessPoseEpoch!=sample.epoch){
+            stillnessDimmer.clear();stillnessPoseEpoch=sample.epoch;
+        }
+        stillnessPoseStampNs=sample.timestamp;
+        stillnessOutputStampMs=Math.min(before.submittedAtMs,after.submittedAtMs);
+        return stillnessDimmer.update(lease,motion.basis,sample.source,now,sample.timestamp,
+                sample.w,sample.x,sample.y,sample.z,true);
+    }
+
+    private void updateStillnessDimmer(boolean hasVideo) {
+        VideoWorker worker=videoWorker;
+        if(!hasVideo||!stillnessDimmerAllowed(worker)){clearStillnessDimmer();return;}
+        if(stillnessWorker!=worker||stillnessLease==null){
+            clearStillnessDimmer();
+            stillnessLease=worker.captureOutputNoticeLease();
+            if(stillnessLease==null)return;
+            stillnessWorker=worker;
+        }
+        VideoSession.OutputLease lease=stillnessLease;
+        boolean dim=observeStillness(worker,lease);
+        // Reobserve the exact lease and pose before applying DIM. A later
+        // change is caught by the existing HUD tick, not an atomic guarantee.
+        if(dim)dim=observeStillness(worker,lease);
+        if(!stillnessDimmerAllowed(worker)||stillnessLease!=lease){clearStillnessDimmer();return;}
+        long applyNow=SystemClock.elapsedRealtimeNanos(),applyMs=applyNow/1_000_000L;
+        if(dim&&(stillnessPoseStampNs<=0L||applyNow<stillnessPoseStampNs
+                ||applyNow-stillnessPoseStampNs>=VideoSession.StillnessDimmer.FRESH_NS
+                ||stillnessOutputStampMs<=0L||applyMs<stillnessOutputStampMs
+                ||applyMs-stillnessOutputStampMs>=1500L)){
+            clearStillnessDimmer();return;
+        }
+        brightness.setDimmed(dim);
+    }
+
     private void syncBrightness(boolean receiving) {
         VideoSession.Brightness.Mode mode = brightness.desired(activeMainActivity == this && videoResumed, receiving);
         if (!brightness.needsApply(mode)) return;
@@ -1096,6 +1156,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     }
 
     private void setHudVisibility(boolean visible) {
+        wakeStillnessDimmer();
         clearVideoOutputNotice();
         isHudVisible = visible;
         if (stereoContainer != null) stereoContainer.setVisibility(visible ? View.VISIBLE : View.GONE);
@@ -1109,12 +1170,18 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     }
 
     @Override
+    public boolean dispatchTouchEvent(android.view.MotionEvent event) {
+        // Wake even when an existing child consumes the touch; preserve
+        // the Activity's original dispatch and double-tap handling.
+        if(event.getAction()==android.view.MotionEvent.ACTION_DOWN)wakeStillnessDimmer();
+        return super.dispatchTouchEvent(event);
+    }
+
+    @Override
     public boolean onTouchEvent(android.view.MotionEvent event) {
         if (event.getAction() == android.view.MotionEvent.ACTION_DOWN) {
             long now = SystemClock.elapsedRealtime();
-            brightness.setDimmed(false);
-            lastMoveTime = now;
-            syncBrightness(receivingVideo(now));
+            wakeStillnessDimmer();
             if (now - lastTapTime < 350) {
                 manualRecenter();
                 showCenteredNotice(text(R.string.view_recentered));
@@ -1147,6 +1214,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     @Override
     public void surfaceCreated(SurfaceHolder holder) {
         if (holder != surfaceView.getHolder()) return;
+        wakeStillnessDimmer();
         clearVideoOutputNotice();
         cancelGyroRestDiagnostic();
         clearAlignmentSchematic();
@@ -1171,6 +1239,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     @Override
     public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {
         if (holder == videoHolder) {
+            wakeStillnessDimmer();
             clearVideoOutputNotice();
             cancelGyroRestDiagnostic();
             clearAlignmentSchematic();
@@ -1180,6 +1249,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     @Override
     public void surfaceDestroyed(SurfaceHolder holder) {
         if (holder != videoHolder) return;
+        wakeStillnessDimmer();
         clearVideoOutputNotice();
         cancelGyroRestDiagnostic();
         clearAlignmentSchematic();
@@ -1191,6 +1261,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     private void startVideoReceiver() {
         if (activeMainActivity != this || !videoResumed || !VIDEO_REQUESTS.wanted() || renderSurface == null ||
                 !renderSurface.isValid() || (videoWorker != null && !videoWorker.stopped())) return;
+        clearStillnessDimmer();
         clearVideoOutputNotice();
         cancelGyroRestDiagnostic();
         clearAlignmentSchematic();
@@ -1201,6 +1272,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     }
 
     private void stopVideoReceiver() {
+        clearStillnessDimmer();
         clearVideoOutputNotice();
         cancelGyroRestDiagnostic();
         clearAlignmentSchematic();
@@ -1212,6 +1284,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     }
 
     private void manualRecenter() {
+        wakeStillnessDimmer();
         cancelGyroRestDiagnostic();
         cancelVideoRecenter();
         VRFusionService.requestRecenter();
@@ -1253,6 +1326,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         boolean accepted = VIDEO_REQUESTS.acceptedStart();
         MainActivity activity = activeMainActivity;
         if (activity != null) {
+            activity.wakeStillnessDimmer();
             activity.clearVideoOutputNotice();
             activity.cancelGyroRestDiagnostic();
             if (accepted) {
@@ -1272,6 +1346,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     void videoFormatChanged(VideoWorker session, long peer, StereoGeometry.Size size) {
         runOnUiThread(() -> {
             if (!isAlive(this) || videoWorker != session || session.stopped() || !session.isCurrentPeer(peer)) return;
+            wakeStillnessDimmer();
             clearVideoOutputNotice();
             cancelGyroRestDiagnostic();
             clearAlignmentSchematic();
@@ -1321,6 +1396,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             if (!isAlive(activity)) return;
             activity.noticeUntil = SystemClock.elapsedRealtime() + 2500;
             activity.clearVideoOutputNotice();
+            activity.wakeStillnessDimmer();
             if (activity.settingsPanel != null)
                 activity.settingsPanel.notice.setText(text);
             if (activity.leftEyeStatus != null) {
@@ -1691,6 +1767,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     private void showSettingsDialog() {
         if (isFinishing() || isDestroyed()) return;
         if (settingsDialog != null && settingsDialog.isShowing()) return;
+        wakeStillnessDimmer();
         clearVideoOutputNotice();
         cancelGyroRestDiagnostic();
         Dialog dialog = new Dialog(this, android.R.style.Theme_Material_NoActionBar_Fullscreen);
@@ -1977,9 +2054,15 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
                 videoOutputNoticeEnabled = value;
             });
             addHint(controls, R.string.video_output_notice_hint);
+            addSwitch(controls, R.string.stillness_dimmer_allow, stillnessDimmerEnabled, value -> {
+                stillnessDimmerEnabled=value;
+                wakeStillnessDimmer();
+            });
+            addHint(controls, R.string.stillness_dimmer_hint);
 
             addSection(controls, R.string.ui_tracking_section);
             roll = addSwitch(controls, R.string.ui_roll_inversion, VRFusionService.invertRoll, value -> {
+                wakeStillnessDimmer();
                 VRFusionService.invertRoll = value;
                 saveDisplaySettings();
             });
@@ -2502,6 +2585,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     private void makeCurrentActivity() {
         MainActivity previous = activeMainActivity;
         if (previous != null && previous != this) {
+            previous.clearStillnessDimmer();
             previous.clearVideoOutputNotice();
             previous.cancelGyroRestDiagnostic();
             previous.clearAlignmentSchematic();
@@ -2536,6 +2620,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
 
     @Override
     protected void onStop() {
+        clearStillnessDimmer();
+        syncBrightness(false);
         clearVideoOutputNotice();
         cancelGyroRestDiagnostic();
         // Identity consent is local and visible-session-only, never restored.
@@ -2551,11 +2637,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         makeCurrentActivity(); // a previous Activity can return from the back stack
         ensureDiscovery(); // handles an overlapping visible Activity returning to the foreground
         videoResumed = true;
-        lastMoveTime = SystemClock.elapsedRealtime();
-        if (Float.isFinite(VRFusionService.yawDeg)) lastStillYaw = VRFusionService.yawDeg;
-        if (Float.isFinite(VRFusionService.pitchDeg)) lastStillPitch = VRFusionService.pitchDeg;
-        if (Float.isFinite(VRFusionService.rollDeg)) lastStillRoll = VRFusionService.rollDeg;
-        brightness.setDimmed(false);
+        clearStillnessDimmer();
         startVideoReceiver();
         applyDisplaySettings();
         syncBrightness(receivingVideo(SystemClock.elapsedRealtime()));
@@ -2569,11 +2651,12 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     @Override
     public void onWindowFocusChanged(boolean hasWindowFocus) {
         super.onWindowFocusChanged(hasWindowFocus);
-        if (!hasWindowFocus) clearVideoOutputNotice();
+        if (!hasWindowFocus) { clearVideoOutputNotice(); wakeStillnessDimmer(); }
     }
 
     @Override
     protected void onPause() {
+        clearStillnessDimmer();
         clearVideoOutputNotice();
         cancelGyroRestDiagnostic();
         super.onPause();
@@ -2592,6 +2675,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
 
     @Override
     protected void onDestroy() {
+        clearStillnessDimmer();
         clearVideoOutputNotice();
         cancelGyroRestDiagnostic();
         clearAlignmentSchematic();

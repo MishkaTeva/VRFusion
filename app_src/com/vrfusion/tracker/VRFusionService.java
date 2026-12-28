@@ -235,6 +235,9 @@ public class VRFusionService extends Service implements SensorEventListener {
                     // inactive/stale service cannot consume another lifetime.
                     if (activeService == this && isRunning) autoRecenter.manualRequest(needRecenter);
                     else needRecenter.request();
+                    synchronized(curQuat){
+                        if(activeService==this&&isRunning)clearStillnessMotionLocked();
+                    }
                 }
             }
         } catch (RuntimeException ignored) {}
@@ -278,6 +281,11 @@ public class VRFusionService extends Service implements SensorEventListener {
     // Confined to curQuat; cleared with the sensor epoch. Never age gyro by packet time.
     private final GyroFreshness gyroFreshness = new GyroFreshness();
     private final RotationSourceStatus rotationSource = new RotationSourceStatus(); // curQuat lock
+    // Actual accepted rotation basis for the local brightness-only diagnostic.
+    // These fields never participate in pose, audio, packet or rate policy.
+    private Object stillnessBasis;
+    private long stillnessGeneration=VideoSession.RecenterRequest.SensorEpoch.INVALID;
+    private boolean stillnessAccepted,stillnessFlip,stillnessRoll,stillnessLandscape;
 
     private float yawOffset = 0.0f;
     private volatile boolean hasInitialYaw = false;
@@ -319,12 +327,15 @@ public class VRFusionService extends Service implements SensorEventListener {
 
     public static void requestRecenter() {
         autoRecenter.manualRequest(staticNeedRecenter);
+        retireStillnessMotion();
     }
     static VideoSession.AutoRecenter.Epoch autoRecenterEpoch() {
         return isServiceActive ? autoRecenter.eligible() : null;
     }
     static boolean requestAutoRecenter(VideoSession.AutoRecenter.Epoch epoch) {
-        return isServiceActive && autoRecenter.tryRequest(epoch, staticNeedRecenter);
+        boolean accepted=isServiceActive && autoRecenter.tryRequest(epoch, staticNeedRecenter);
+        if(accepted)retireStillnessMotion();
+        return accepted;
     }
 
     /** Display actual local streaming state, not the last requested toggle. */
@@ -649,6 +660,7 @@ public class VRFusionService extends Service implements SensorEventListener {
                 synchronized (curQuat) {
                     sensorEpoch.stop();
                     rotationSource.stop();
+                    clearStillnessMotionLocked();
                     // Preserve last calibrated pose/yaw and pending recenter requests.
                     // Invalidate only old delivery timing and angular-velocity evidence.
                     lastSendNanos = 0;
@@ -664,6 +676,7 @@ public class VRFusionService extends Service implements SensorEventListener {
                     long started=SystemClock.elapsedRealtimeNanos();
                     sensorEpoch.start(started);
                     rotationSource.start(sensorEpoch.capture(started));
+                    clearStillnessMotionLocked();
                 }
             }
         });
@@ -1001,6 +1014,7 @@ public class VRFusionService extends Service implements SensorEventListener {
                 long started=SystemClock.elapsedRealtimeNanos();
                 sensorEpoch.start(started);
                 rotationSource.start(sensorEpoch.capture(started));
+                clearStillnessMotionLocked();
                 isRunning = true;
             }
             // Bind the new epoch before remote command workers can request recenter.
@@ -1030,6 +1044,7 @@ public class VRFusionService extends Service implements SensorEventListener {
             isRunning = false;
             sensorEpoch.stop();
             rotationSource.stop();
+            clearStillnessMotionLocked();
             hasInitialYaw = false;
             needRecenter.request();
             lastSendNanos = 0;
@@ -1093,6 +1108,9 @@ public class VRFusionService extends Service implements SensorEventListener {
 
     private void recenterOrientation() {
         autoRecenter.manualRequest(needRecenter);
+        synchronized(curQuat){
+            if(activeService==this&&isRunning)clearStillnessMotionLocked();
+        }
         Log.i(TAG, "Recenter requested");
     }
 
@@ -1133,11 +1151,14 @@ public class VRFusionService extends Service implements SensorEventListener {
             }
         } else if ("TOGGLE_ROLL".equals(verb) && parts.length == 1) {
             invertRoll = !invertRoll;
+            retireStillnessMotion();
             saveSettings();
         } else if ("SET_ROLL".equals(verb) || "ROLL_INV".equals(verb)) {
             Boolean want = TcpCommandLine.booleanArgument(parts);
             if (want == null) return;
+            boolean changed=invertRoll!=want;
             invertRoll = want;
+            if(changed)retireStillnessMotion();
             saveSettings();
         } else if ("SCALE".equals(verb)) {
             try {
@@ -1438,7 +1459,8 @@ public class VRFusionService extends Service implements SensorEventListener {
             float r10, r11, r12;
             float r20, r21, r22;
 
-            if (isLandscapeFlipped) {
+            final boolean landscapeFlipped=isLandscapeFlipped;
+            if (landscapeFlipped) {
                 // Flipped Landscape (USB on left, front camera on right)
                 r00 =  inR[1]; r01 = -inR[0]; r02 =  inR[2];
                 r10 =  inR[7]; r11 = -inR[6]; r12 =  inR[8];
@@ -1521,10 +1543,18 @@ public class VRFusionService extends Service implements SensorEventListener {
                 if (!VideoSession.RecenterRequest.commitQuaternion(curQuat, qw, qx, qy, qz,
                         recenter, recenterFlagPackets)) return;
                 // Diagnostic only: a selected/registered sensor alone is not measured evidence.
-                rotationSource.accept(generation,
+                boolean acceptedMotion=rotationSource.acceptPose(generation,
                         event.sensor.getType()==Sensor.TYPE_GAME_ROTATION_VECTOR
                                 ?RotationSourceStatus.Source.GAME:RotationSourceStatus.Source.FUSED,
-                        event.timestamp,SystemClock.elapsedRealtimeNanos());
+                        event.timestamp,SystemClock.elapsedRealtimeNanos(),curQuat);
+                // Recenter/basis changes cannot carry quiet evidence, even
+                // if the resulting quaternion happens to be unchanged.
+                if(stillnessBasis==null||stillnessGeneration!=generation||recenter!=null
+                        ||stillnessFlip!=flip||stillnessRoll!=invert||stillnessLandscape!=landscapeFlipped){
+                    stillnessBasis=new Object();stillnessGeneration=generation;
+                    stillnessFlip=flip;stillnessRoll=invert;stillnessLandscape=landscapeFlipped;
+                }
+                stillnessAccepted=acceptedMotion;
                 // Publish the normalized quaternion, yaw, unreflected gyro basis and pulse
                 // under one lock. Neither invalid nor retired candidates alter tracking state.
                 yawOffset = candidateYaw;
@@ -1552,6 +1582,35 @@ public class VRFusionService extends Service implements SensorEventListener {
             }
             if (recenter != null) Log.i(TAG, "Recenter calibrated: yawOffset=" + Math.toDegrees(candidateYaw) + ", flip180=" + flip);
             sendImuPacket(stampUs, generation, event.timestamp);
+        }
+    }
+
+    /** Local observation only; curQuat lock owns its time, basis and generation. */
+    static final class StillnessMotion {
+        final Object basis;
+        final RotationSourceStatus.MotionSample sample;
+        private StillnessMotion(Object basis,RotationSourceStatus.MotionSample sample){this.basis=basis;this.sample=sample;}
+    }
+    private void clearStillnessMotionLocked(){
+        stillnessBasis=null;stillnessGeneration=VideoSession.RecenterRequest.SensorEpoch.INVALID;stillnessAccepted=false;
+    }
+    private static void retireStillnessMotion(){
+        VRFusionService service=activeService;
+        if(service==null)return;
+        synchronized(service.curQuat){
+            if(activeService==service&&service.isRunning)service.clearStillnessMotionLocked();
+        }
+    }
+    static StillnessMotion currentStillnessMotion(){
+        VRFusionService service=activeService;
+        if(service==null)return null;
+        synchronized(service.curQuat){
+            if(!service.isCurrentTracking(service.stillnessGeneration)||!service.stillnessAccepted
+                    ||service.stillnessBasis==null||service.stillnessFlip!=flipYaw180
+                    ||service.stillnessRoll!=invertRoll||service.stillnessLandscape!=isLandscapeFlipped)return null;
+            RotationSourceStatus.MotionSample sample=service.rotationSource.motionAt(SystemClock.elapsedRealtimeNanos());
+            if(sample==null||!service.isCurrentTracking(service.stillnessGeneration))return null;
+            return new StillnessMotion(service.stillnessBasis,sample);
         }
     }
 
