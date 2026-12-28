@@ -89,6 +89,9 @@
     <string name="ui_decrease">Decrease: %1$s</string>
     <string name="ui_increase">Increase: %1$s</string>
     <string name="ui_live_preview">Live image</string>
+    <string name="ui_alignment_show">Show scaled grid\nNot calibration</string>
+    <string name="ui_alignment_hide">Hide scaled grid\nNot calibration</string>
+    <string name="ui_alignment_description">Paired alignment schematic: scaled grid, index marks and reticles. Not a physical optical calibration.</string>
     <string name="ui_driver_pending">Driver: awaiting confirmation</string>
     <string name="ui_driver_shift">Driver shift: %1$+d px</string>
     <string name="ui_camera_driver_off">Driver: camera off</string>

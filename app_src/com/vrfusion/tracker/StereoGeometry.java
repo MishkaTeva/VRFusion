@@ -123,6 +123,58 @@ final class StereoGeometry {
         }
     }
 
+    /** Local schematic only: viewport-coordinate, independently clipped line segments. */
+    enum Mark { GRID, RETICLE, VERNIER }
+    static final class Line {
+        final Mark mark;
+        final float x1, y1, x2, y2;
+        Line(Mark mark, float x1, float y1, float x2, float y2) {
+            this.mark = mark; this.x1 = x1; this.y1 = y1; this.x2 = x2; this.y2 = y2;
+        }
+    }
+
+    private static void clippedLine(java.util.ArrayList<Line> lines, Rect eye, Mark mark,
+                                    float x1, float y1, float x2, float y2) {
+        // Every caller supplies an increasing horizontal or vertical segment.
+        if (x1 == x2 && x1 >= eye.left && x1 < eye.right) {
+            y1 = Math.max(y1, eye.top); y2 = Math.min(y2, eye.bottom);
+            if (y2 > y1) lines.add(new Line(mark, x1, y1, x2, y2));
+        } else if (y1 == y2 && y1 >= eye.top && y1 < eye.bottom) {
+            x1 = Math.max(x1, eye.left); x2 = Math.min(x2, eye.right);
+            if (x2 > x1) lines.add(new Line(mark, x1, y1, x2, y2));
+        }
+    }
+
+    /** Fixed paired grid and complementary horizontal/vertical index ticks. The
+     * scale comes from the same uncut frame for both eyes; centers are never moved
+     * to compensate for clipping. No physical or biometric calibration units. */
+    static java.util.List<Line> alignmentLines(Placement p, boolean left) {
+        java.util.ArrayList<Line> lines = new java.util.ArrayList<>();
+        Rect eye = left ? p.leftEye : p.rightEye;
+        float x = left ? p.leftCenterX : p.rightCenterX, y = p.centerY;
+        float unit = Math.min(p.frame.width() * .5f, p.frame.height()) / 10f;
+        if (eye.width() <= 0 || eye.height() <= 0 || !Float.isFinite(unit) || unit <= 0
+                || !Float.isFinite(x) || !Float.isFinite(y)) return lines;
+        for (int i = -3; i <= 3; i++) {
+            if (i == 0) continue;
+            clippedLine(lines, eye, Mark.GRID, x + i * unit, y - 3 * unit, x + i * unit, y + 3 * unit);
+            clippedLine(lines, eye, Mark.GRID, x - 3 * unit, y + i * unit, x + 3 * unit, y + i * unit);
+        }
+        if (x >= eye.left && x < eye.right && y >= eye.top && y < eye.bottom) {
+            clippedLine(lines, eye, Mark.RETICLE, x - unit, y, x + unit, y);
+            clippedLine(lines, eye, Mark.RETICLE, x, y - unit, x, y + unit);
+        }
+        // Complementary ticks are a visual index, not a subpixel Vernier scale.
+        for (int i = -3; i <= 3; i++) {
+            if (((i + 3) & 1) != (left ? 0 : 1)) continue;
+            clippedLine(lines, eye, Mark.VERNIER, x + i * unit, y + 3.25f * unit,
+                    x + i * unit, y + 4f * unit);
+            clippedLine(lines, eye, Mark.VERNIER, x + 3.25f * unit, y + i * unit,
+                    x + 4f * unit, y + i * unit);
+        }
+        return lines;
+    }
+
     /**
      * Single authority for the live surface, reticles and settings schematic.
      * The uniform zoom is relative to aspect-fit; positive vertical offset moves down

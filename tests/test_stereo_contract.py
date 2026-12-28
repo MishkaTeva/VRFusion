@@ -113,6 +113,59 @@ class HudContractTest(unittest.TestCase):
         for body in (hide, visibility):
             self.assertNotRegex(body, r"surfaceView|centerDivider|applyDisplaySettings|LayoutParams")
 
+    def test_alignment_is_explicit_local_and_clipped(self):
+        preview = java_block(self.java, r"\bprivate\s+StereoGeometry\.Placement\s+requestedPreviewPlacement\s*\(\)")
+        placement = java_block(self.java, r"\bprivate\s+StereoGeometry\.Placement\s+displayPlacement\s*\([^)]*\)")
+        self.assertIn("camMode>=1&&camMode<=3?0:eyeSepX", preview)
+        self.assertIn("StereoGeometry.layout(", preview)
+        self.assertNotRegex(preview, r"VRFusionService|send|save|Surface|Camera")
+        self.assertLess(placement.index("if(preview)returnrequestedPreviewPlacement();"),
+                        placement.index("VRFusionService.getCameraAppliedMode()"))
+        self.assertEqual(self.java.count("alignmentVisible = true"), 1)
+        self.assertEqual(self.java.count("alignmentButton.setOnClickListener(v -> toggleAlignment())"), 1)
+        self.assertEqual(self.java.count("diagram.addView(alignmentButton)"), 2)
+        click = self.method("toggleAlignment")
+        self.assertLess(click.index("if(!alignmentAllowed())return;"), click.index("alignmentVisible=true;"))
+        self.assertIn("if(alignmentVisible){hideAlignment();return;}", click)
+        draw = self.method("onDraw")
+        self.assertIn("panel.preview==this&&panel.reconcileAlignment()", draw)
+        self.assertIn("displayPlacement(true)", draw)
+        self.assertIn("if(alignment){drawAlignmentEye(canvas,p,true,unit);drawAlignmentEye(canvas,p,false,unit);}", draw)
+        eye = self.method("drawAlignmentEye")
+        self.assertIn("eye=left?p.leftEye:p.rightEye;", eye)
+        self.assertLess(eye.index("canvas.clipRect(eye.left,eye.top,eye.right,eye.bottom)"),
+                        eye.index("canvas.drawLine("))
+        self.assertIn("StereoGeometry.alignmentLines(p,left)", eye)
+        self.assertIn("canvas.restoreToCount(save)", eye)
+        for body in (click, eye, self.method("reconcileAlignment"), self.method("hideAlignment")):
+            self.assertNotRegex(body, r"sendUdp|saveDisplay|SharedPreferences|startService|requestPermissions|setFrameRate|setVisibility")
+
+    def test_alignment_lifecycle_requires_live_idle_dialog_and_matching_layout(self):
+        gate = self.method("alignmentAllowed")
+        for required in ("isAlive(MainActivity.this)", "videoResumed", "settingsPanel==this",
+                         "settingsDialog==dialog", "dialog.isShowing()", "window.getDecorView().hasWindowFocus()",
+                         "preview.isShown()", "!VRFusionService.trackingBusy()", "!=ButtonAction.STOPPING",
+                         "worker==null||worker.connectedPeer==0", "rootLayout.getWidth()>0",
+                         "preview.getWidth()>dp(16)", "renderSurface.isValid()"):
+            self.assertIn(required, gate)
+        reconcile = self.method("reconcileAlignment")
+        for required in ("!allowed", "renderSurface!=alignmentSurface", "videoHolder!=alignmentHolder",
+                         "rootLayout.getWidth()!=alignmentRootWidth", "rootLayout.getHeight()!=alignmentRootHeight",
+                         "preview.getWidth()!=alignmentPreviewWidth", "preview.getHeight()!=alignmentPreviewHeight",
+                         "hideAlignment();"):
+            self.assertIn(required, reconcile)
+        self.assertIn("settingsPanel.reconcileAlignment()", self.hud)
+        for name in ("onPause", "onDestroy", "surfaceCreated", "surfaceChanged", "surfaceDestroyed",
+                     "startVideoReceiver", "stopVideoReceiver", "explicitVideoStart", "videoFormatChanged",
+                     "videoCodecChanged", "makeCurrentActivity", "toggleTrackingService", "buildStereoVRUI"):
+            self.assertIn("clearAlignmentSchematic()", self.method(name), name)
+        self.assertIn("clearOwnAlignment()", self.method("onSizeChanged"))
+        self.assertIn("clearOwnAlignment()", self.method("onWindowFocusChanged"))
+        dialog = self.method("showSettingsDialog")
+        self.assertIn("dialog.setOnDismissListener(d->{panel.hideAlignment();", dialog)
+        self.assertIn("panel.hideAlignment();view.setPadding(l,t,r,b);", dialog)
+        self.assertIn("alignmentVisible=false;", self.method("hideAlignment"))
+
     def test_brightness_order(self):
         self.assertIn("brightness.setDimmed(true);", self.hud)
         self.assertLess(self.hud.rindex("brightness.setDimmed("), self.hud.index("syncBrightness(hasVideo);"))

@@ -271,8 +271,10 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         surfParams.gravity = Gravity.CENTER;
         root.addView(surfaceView, surfParams);
         root.addOnLayoutChangeListener((view, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom) -> {
-            if (right - left != oldRight - oldLeft || bottom - top != oldBottom - oldTop)
+            if (right - left != oldRight - oldLeft || bottom - top != oldBottom - oldTop) {
+                clearAlignmentSchematic();
                 applyDisplaySettings();
+            }
         });
 
         // The barrier belongs to the video, not the HUD. Hiding HUD or OLED pixel
@@ -811,6 +813,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             stopVideoReceiver();
             if (!dispatchTrackingIntent(intent)) videoStopHandled(token);
         } else {
+            clearAlignmentSchematic();
             intent.setAction(VRFusionService.ACTION_START);
             String destination = ipInput.getText().toString().trim();
             getSharedPreferences("vr_settings", MODE_PRIVATE).edit().putString("ui_pc_draft", destination).apply();
@@ -863,6 +866,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     }
 
     private void updateVRHud() {
+        if (settingsPanel != null) settingsPanel.reconcileAlignment();
         boolean hudOrDialogVisible = isHudVisible || settingsDialog != null || cameraDialog != null;
         if (hudOrDialogVisible) enableImmersiveMode();
 
@@ -1029,6 +1033,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     @Override
     public void surfaceCreated(SurfaceHolder holder) {
         if (holder != surfaceView.getHolder()) return;
+        clearAlignmentSchematic();
         Surface next = holder.getSurface();
         stopVideoReceiver(); // CREATED is a generation boundary even if the Java Surface is reused.
         videoHolder = holder;
@@ -1048,11 +1053,14 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     }
 
     @Override
-    public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {}
+    public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {
+        if (holder == videoHolder) clearAlignmentSchematic();
+    }
 
     @Override
     public void surfaceDestroyed(SurfaceHolder holder) {
         if (holder != videoHolder) return;
+        clearAlignmentSchematic();
         videoHolder = null;
         renderSurface = null;
         stopVideoReceiver(); // Surface loss is not a request to stop IMU tracking.
@@ -1061,6 +1069,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     private void startVideoReceiver() {
         if (activeMainActivity != this || !videoResumed || !VIDEO_REQUESTS.wanted() || renderSurface == null ||
                 !renderSurface.isValid() || (videoWorker != null && !videoWorker.stopped())) return;
+        clearAlignmentSchematic();
         // Retain the last negotiated geometry across Surface loss/resume. A later
         // output-format event updates it if the incoming peer changes resolution.
         videoWorker = new VideoWorker(this, renderSurface, VIDEO_PORT, videoPreference().mime);
@@ -1068,6 +1077,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     }
 
     private void stopVideoReceiver() {
+        clearAlignmentSchematic();
         VideoWorker old = videoWorker;
         videoWorker = null;
         if (old != null) VIDEO.stop(old);
@@ -1116,7 +1126,10 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         boolean accepted = VIDEO_REQUESTS.acceptedStart();
         MainActivity activity = activeMainActivity;
         if (activity != null) {
-            if (accepted) activity.startVideoReceiver();
+            if (accepted) {
+                activity.clearAlignmentSchematic();
+                activity.startVideoReceiver();
+            }
             activity.updateStartButton();
         }
     }
@@ -1130,6 +1143,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     void videoFormatChanged(VideoWorker session, long peer, StereoGeometry.Size size) {
         runOnUiThread(() -> {
             if (!isAlive(this) || videoWorker != session || session.stopped() || !session.isCurrentPeer(peer)) return;
+            clearAlignmentSchematic();
             if (videoSize.width == size.width && videoSize.height == size.height) return;
             videoSize = size;
             // A valid Surface may keep decoding during a transient Activity pause.
@@ -1141,6 +1155,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     void videoCodecChanged(VideoWorker session, long peer, String mime) {
         runOnUiThread(() -> {
             if (!currentVideo(session) || !session.isCurrentPeer(peer) || !mime.equals(session.mime())) return;
+            clearAlignmentSchematic();
             String label = MediaFormat.MIMETYPE_VIDEO_HEVC.equals(mime) ? text(R.string.codec_hevc_long) : text(R.string.codec_avc);
             showCenteredNotice(text(R.string.codec_notice, label));
         });
@@ -1259,11 +1274,19 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         } catch (Throwable ignored) {}
     }
 
+    private StereoGeometry.Placement requestedPreviewPlacement() {
+        int effectiveShift = camMode >= 1 && camMode <= 3 ? 0 : eyeSepX;
+        return StereoGeometry.layout(rootLayout == null ? 0 : rootLayout.getWidth(),
+                rootLayout == null ? 0 : rootLayout.getHeight(), videoSize.width, videoSize.height,
+                eyeScale, eyeOffsetY, dividerWidth, effectiveShift);
+    }
+
     private StereoGeometry.Placement displayPlacement(boolean preview) {
+        if (preview) return requestedPreviewPlacement();
         int appliedCam = VRFusionService.getCameraAppliedMode();
         int appliedShift = VRFusionService.getAppliedEyeShift();
-        int cameraMode = !preview && appliedCam >= 0 ? appliedCam : camMode;
-        int sourceShift = !preview && appliedShift != Integer.MIN_VALUE ? appliedShift : eyeSepX;
+        int cameraMode = appliedCam >= 0 ? appliedCam : camMode;
+        int sourceShift = appliedShift != Integer.MIN_VALUE ? appliedShift : eyeSepX;
         int effectiveShift = cameraMode >= 1 && cameraMode <= 3 ? 0 : sourceShift;
         return StereoGeometry.layout(rootLayout == null ? 0 : rootLayout.getWidth(),
                 rootLayout == null ? 0 : rootLayout.getHeight(), videoSize.width, videoSize.height,
@@ -1398,6 +1421,10 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         return x >= r.left && x < r.right && y >= r.top && y < r.bottom;
     }
 
+    private void clearAlignmentSchematic() {
+        if (settingsPanel != null) settingsPanel.hideAlignment();
+    }
+
     // Draw the same geometry used by the video into a bounded physical-panel
     // outline; the preview size never changes the pixel unit of a control.
     private final class CalibrationPreview extends View {
@@ -1430,8 +1457,39 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             canvas.drawText(title, x, y - radius * 2.2f, paint);
         }
 
+        private void clearOwnAlignment() {
+            SettingsPanel panel = settingsPanel;
+            if (panel != null && panel.preview == this) panel.hideAlignment();
+        }
+
+        @Override protected void onSizeChanged(int w, int h, int oldw, int oldh) {
+            super.onSizeChanged(w, h, oldw, oldh);
+            if (w != oldw || h != oldh) clearOwnAlignment();
+        }
+
+        @Override public void onWindowFocusChanged(boolean hasWindowFocus) {
+            super.onWindowFocusChanged(hasWindowFocus);
+            if (!hasWindowFocus) clearOwnAlignment();
+        }
+
+        private void drawAlignmentEye(Canvas canvas, StereoGeometry.Placement p, boolean left, float unit) {
+            StereoGeometry.Rect eye = left ? p.leftEye : p.rightEye;
+            if (eye.width() <= 0 || eye.height() <= 0) return;
+            int save = canvas.save();
+            canvas.clipRect(eye.left, eye.top, eye.right, eye.bottom); // clip stroke too
+            paint.setStyle(Paint.Style.STROKE);
+            for (StereoGeometry.Line line : StereoGeometry.alignmentLines(p, left)) {
+                paint.setColor(line.mark == StereoGeometry.Mark.GRID ? 0xff7492aa : 0xfff0f3f5);
+                paint.setStrokeWidth(dp(line.mark == StereoGeometry.Mark.GRID ? 1f : 2f) / unit);
+                canvas.drawLine(line.x1, line.y1, line.x2, line.y2, paint);
+            }
+            canvas.restoreToCount(save);
+        }
+
         @Override protected void onDraw(Canvas canvas) {
             super.onDraw(canvas);
+            SettingsPanel panel = settingsPanel;
+            boolean alignment = panel != null && panel.preview == this && panel.reconcileAlignment();
             int panelW = rootLayout == null ? 0 : rootLayout.getWidth();
             int panelH = rootLayout == null ? 0 : rootLayout.getHeight();
             if (panelW <= 0 || panelH <= 0 || getWidth() <= dp(16) || getHeight() <= dp(16)) return;
@@ -1452,10 +1510,15 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             box(canvas, p.rightEye, 0xff204d52, 0);
             box(canvas, p.visibleFrame, 0xff8ca4bc, 1.3f / unit);
             box(canvas, p.divider, Color.BLACK, 0);
-            if (inside(p.leftEye, p.leftCenterX, p.centerY))
-                marker(canvas, p.leftCenterX, p.centerY, "L", 0xff6fd7ff, unit);
-            if (inside(p.rightEye, p.rightCenterX, p.centerY))
-                marker(canvas, p.rightCenterX, p.centerY, "R", 0xff91f6c6, unit);
+            if (alignment) {
+                drawAlignmentEye(canvas, p, true, unit);
+                drawAlignmentEye(canvas, p, false, unit);
+            } else {
+                if (inside(p.leftEye, p.leftCenterX, p.centerY))
+                    marker(canvas, p.leftCenterX, p.centerY, "L", 0xff6fd7ff, unit);
+                if (inside(p.rightEye, p.rightCenterX, p.centerY))
+                    marker(canvas, p.rightCenterX, p.centerY, "R", 0xff91f6c6, unit);
+            }
             box(canvas, p.divider, Color.BLACK, 0);
             canvas.restoreToCount(save);
             paint.setColor(0xff6c8198);
@@ -1509,12 +1572,15 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
                 l += side; r += side; t += vertical; b += vertical;
             }
             if (view.getPaddingLeft() != l || view.getPaddingTop() != t
-                    || view.getPaddingRight() != r || view.getPaddingBottom() != b)
+                    || view.getPaddingRight() != r || view.getPaddingBottom() != b) {
+                panel.hideAlignment();
                 view.setPadding(l, t, r, b);
+            }
             return insets;
         });
         dialog.setContentView(host);
         dialog.setOnDismissListener(d -> {
+            panel.hideAlignment();
             if (settingsDialog == dialog) {
                 settingsDialog = null;
                 settingsPanel = null;
@@ -1629,7 +1695,12 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         final ToggleRow installIdentitySharing;
         final Button camera;
         final Button livePreview;
+        final Button alignmentButton;
         final Button updateBtn;
+        private boolean alignmentVisible;
+        private Surface alignmentSurface;
+        private SurfaceHolder alignmentHolder;
+        private int alignmentRootWidth, alignmentRootHeight, alignmentPreviewWidth, alignmentPreviewHeight;
         final TextView shiftStatus, cameraStatus;
         boolean refreshing;
 
@@ -1688,6 +1759,11 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             diagram.addView(diagramTitle);
             preview = new CalibrationPreview();
             previewInfo = label("", 12, UI_MUTED, false);
+            alignmentButton = createStyledButton(text(R.string.ui_alignment_show), UI_CARD);
+            // Fixed line count keeps toggling the label from resizing the weighted preview.
+            alignmentButton.setLines(2);
+            alignmentButton.setEnabled(false);
+            alignmentButton.setOnClickListener(v -> toggleAlignment());
             livePreview = createStyledButton(text(R.string.ui_live_preview), UI_CARD);
             livePreview.setOnClickListener(v -> {
                 if (!receivingVideo(SystemClock.elapsedRealtime())) return;
@@ -1698,6 +1774,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             if (wide) {
                 diagram.addView(preview, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
                 diagram.addView(previewInfo);
+                diagram.addView(alignmentButton);
                 diagram.addView(livePreview);
                 LinearLayout.LayoutParams left = new LinearLayout.LayoutParams(0,
                         ViewGroup.LayoutParams.MATCH_PARENT, 1f);
@@ -1710,6 +1787,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
                         ViewGroup.LayoutParams.WRAP_CONTENT));
                 diagram.addView(preview, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(112)));
                 diagram.addView(previewInfo);
+                diagram.addView(alignmentButton);
                 diagram.addView(livePreview);
                 controls.addView(diagram);
             }
@@ -1956,6 +2034,58 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             parent.addView(adjustment.layout, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT));
         }
+        private boolean alignmentAllowed() {
+            Window window = dialog.getWindow();
+            VideoWorker worker = videoWorker;
+            return isAlive(MainActivity.this) && videoResumed && settingsPanel == this
+                    && settingsDialog == dialog && dialog.isShowing() && window != null
+                    && window.getDecorView().hasWindowFocus() && preview.isShown()
+                    && !VRFusionService.trackingBusy()
+                    && VIDEO_REQUESTS.buttonAction(VRFusionService.isServiceActive) != ButtonAction.STOPPING
+                    && (worker == null || worker.connectedPeer == 0)
+                    && rootLayout != null && rootLayout.getWidth() > 0 && rootLayout.getHeight() > 0
+                    && preview.getWidth() > dp(16) && preview.getHeight() > dp(16)
+                    && videoHolder != null && renderSurface != null && renderSurface.isValid();
+        }
+
+        private void toggleAlignment() {
+            if (alignmentVisible) { hideAlignment(); return; }
+            if (!alignmentAllowed()) return;
+            alignmentSurface = renderSurface;
+            alignmentHolder = videoHolder;
+            alignmentRootWidth = rootLayout.getWidth();
+            alignmentRootHeight = rootLayout.getHeight();
+            alignmentPreviewWidth = preview.getWidth();
+            alignmentPreviewHeight = preview.getHeight();
+            alignmentVisible = true;
+            setTextIfChanged(alignmentButton, text(R.string.ui_alignment_hide));
+            alignmentButton.setContentDescription(text(R.string.ui_alignment_hide));
+            preview.setContentDescription(text(R.string.ui_alignment_description));
+            preview.invalidate();
+        }
+
+        boolean reconcileAlignment() {
+            boolean allowed = alignmentAllowed();
+            if (alignmentVisible && (!allowed || renderSurface != alignmentSurface || videoHolder != alignmentHolder
+                    || rootLayout.getWidth() != alignmentRootWidth || rootLayout.getHeight() != alignmentRootHeight
+                    || preview.getWidth() != alignmentPreviewWidth || preview.getHeight() != alignmentPreviewHeight)) {
+                hideAlignment();
+            }
+            if (alignmentButton.isEnabled() != allowed) alignmentButton.setEnabled(allowed);
+            return alignmentVisible;
+        }
+
+        void hideAlignment() {
+            if (!alignmentVisible) return;
+            alignmentVisible = false;
+            alignmentSurface = null;
+            alignmentHolder = null;
+            setTextIfChanged(alignmentButton, text(R.string.ui_alignment_show));
+            alignmentButton.setContentDescription(text(R.string.ui_alignment_show));
+            preview.setContentDescription(text(R.string.ui_preview_description));
+            preview.invalidate();
+        }
+
         void refresh() {
             refreshing = true;
             for (AdjustmentRow adjustment : adjustments) adjustment.refresh();
@@ -1966,6 +2096,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             preview.invalidate();
         }
         void refreshSwitchStates() {
+            reconcileAlignment();
             refreshing = true;
             livePreview.setEnabled(receivingVideo(SystemClock.elapsedRealtime()));
             if (linkScale.isChecked() != linkRenderScale) linkScale.setChecked(linkRenderScale);
@@ -2087,6 +2218,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     private void makeCurrentActivity() {
         MainActivity previous = activeMainActivity;
         if (previous != null && previous != this) {
+            previous.clearAlignmentSchematic();
             previous.stopVideoReceiver();
             previous.stopDiscovery();
         }
@@ -2150,6 +2282,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     protected void onPause() {
         super.onPause();
         videoResumed = false;
+        clearAlignmentSchematic();
         syncBrightness(false);
         cancelVideoRecenter();
         if (uiHandler != null) uiHandler.removeCallbacks(this);
@@ -2163,6 +2296,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
 
     @Override
     protected void onDestroy() {
+        clearAlignmentSchematic();
         discoveryVisible = false;
         stopDiscovery();
         if (activeMainActivity == this) activeMainActivity = null;

@@ -89,6 +89,9 @@
     <string name="ui_decrease">Уменьшить: %1$s</string>
     <string name="ui_increase">Увеличить: %1$s</string>
     <string name="ui_live_preview">Живое изображение</string>
+    <string name="ui_alignment_show">Показать схему\nНе калибровка</string>
+    <string name="ui_alignment_hide">Скрыть схему\nНе калибровка</string>
+    <string name="ui_alignment_description">Масштабированная парная схема: сетка, деления и перекрестия. Не физическая калибровка оптики.</string>
     <string name="ui_driver_pending">Драйвер: нет подтверждения</string>
     <string name="ui_driver_shift">Смещение драйвера: %1$+d px</string>
     <string name="ui_camera_driver_off">Драйвер: камера выключена</string>

@@ -28,6 +28,64 @@ public final class StereoGeometryTest {
         }
     }
 
+    private static java.util.List<StereoGeometry.Line> marks(StereoGeometry.Placement p, boolean left,
+                                                            StereoGeometry.Mark mark) {
+        java.util.List<StereoGeometry.Line> result = new java.util.ArrayList<>();
+        for (StereoGeometry.Line line : StereoGeometry.alignmentLines(p, left)) {
+            StereoGeometry.Rect eye = left ? p.leftEye : p.rightEye;
+            if (!(line.x1 >= eye.left && line.x2 <= eye.right && line.y1 >= eye.top && line.y2 <= eye.bottom &&
+                    ((line.x1 == line.x2 && line.y1 < line.y2) || (line.y1 == line.y2 && line.x1 < line.x2))))
+                throw new AssertionError("Schematic line escaped its own visible eye or was degenerate");
+            if (line.mark == mark) result.add(line);
+        }
+        return result;
+    }
+
+    private static void checkAlignment() {
+        StereoGeometry.Placement p = StereoGeometry.layout(2400, 1080, 2160, 1080, 1, 0, 0, 0);
+        java.util.List<StereoGeometry.Line> left = marks(p, true, StereoGeometry.Mark.GRID);
+        java.util.List<StereoGeometry.Line> right = marks(p, false, StereoGeometry.Mark.GRID);
+        if (left.size() != 12 || right.size() != 12) throw new AssertionError("Incomplete paired grid");
+        for (int i = 0; i < left.size(); ++i) {
+            StereoGeometry.Line a = left.get(i), b = right.get(i);
+            near(a.x1 - p.leftCenterX, b.x1 - p.rightCenterX);
+            near(a.x2 - p.leftCenterX, b.x2 - p.rightCenterX);
+            near(a.y1, b.y1); near(a.y2, b.y2);
+        }
+        java.util.List<StereoGeometry.Line> lt = marks(p, true, StereoGeometry.Mark.VERNIER);
+        java.util.List<StereoGeometry.Line> rt = marks(p, false, StereoGeometry.Mark.VERNIER);
+        if (lt.size() != 8 || rt.size() != 6) throw new AssertionError("Missing complementary ticks");
+        near(lt.get(0).x1 - p.leftCenterX, -324);
+        near(rt.get(0).x1 - p.rightCenterX, -216);
+        near(lt.get(1).y1 - p.centerY, -324);
+        near(rt.get(1).y1 - p.centerY, -216);
+        // Actual requested shift and zoom are already included in the layout.
+        for (int shift : new int[]{-60, 60}) {
+            StereoGeometry.Placement moved = StereoGeometry.layout(2400, 1080, 2160, 1080, .8f, 60, 100, shift);
+            for (boolean l : new boolean[]{true, false}) {
+                java.util.List<StereoGeometry.Line> reticle = marks(moved, l, StereoGeometry.Mark.RETICLE);
+                if (reticle.size() != 2) throw new AssertionError("Missing interior reticle");
+                float x = l ? moved.leftCenterX : moved.rightCenterX;
+                near((reticle.get(0).x1 + reticle.get(0).x2) / 2f, x);
+                near(reticle.get(0).y1, moved.centerY);
+                near(reticle.get(1).x1, x);
+                near((reticle.get(1).y1 + reticle.get(1).y2) / 2f, moved.centerY);
+            }
+        }
+        StereoGeometry.Placement clipped = StereoGeometry.layout(100, 50, 2160, 1080, 1.5f, 0, 90, 100);
+        for (boolean l : new boolean[]{true, false}) {
+            if (marks(clipped, l, StereoGeometry.Mark.GRID).isEmpty() ||
+                    !marks(clipped, l, StereoGeometry.Mark.RETICLE).isEmpty())
+                throw new AssertionError("Clipped center was moved or grid discarded");
+        }
+        StereoGeometry.Placement empty = StereoGeometry.layout(0, 1080, 2160, 1080, 1, 0, 0, 0);
+        StereoGeometry.Placement masked = StereoGeometry.layout(37, 21, 2160, 1080, 1, 0, 200, 0);
+        for (boolean l : new boolean[]{true, false}) {
+            if (!StereoGeometry.alignmentLines(empty, l).isEmpty() || !StereoGeometry.alignmentLines(masked, l).isEmpty())
+                throw new AssertionError("Empty or fully masked eye drew marks");
+        }
+    }
+
     private static void checkLayouts() {
         StereoGeometry.Placement ordinary = StereoGeometry.layout(2400, 1080, 2160, 1080, 1, 0, 0, 0);
         size(ordinary.fitted, 2160, 1080);
@@ -101,6 +159,9 @@ public final class StereoGeometryTest {
             contained(p.leftEye, w, h);
             contained(p.rightEye, w, h);
             contained(p.divider, w, h);
+            // Validate clipping of all line kinds, including odd/narrow viewports.
+            marks(p, true, StereoGeometry.Mark.GRID);
+            marks(p, false, StereoGeometry.Mark.GRID);
             near(p.divider.width(), Math.min(w, StereoGeometry.clampDivider(divider)));
             if (p.leftEye.width() > 0 && p.rightEye.width() > 0 &&
                     p.leftEye.right > p.rightEye.left) {
@@ -141,6 +202,7 @@ public final class StereoGeometryTest {
         near(StereoGeometry.sourceOffsetToPanel(18, 1920, 1920, 1.5f), 27);
         near(StereoGeometry.sourceOffsetToPanel(6, 0, 1920, 1), 0);
         checkLayouts();
-        System.out.println("Stereo geometry: square SBS, crop, actual-pixel divider, source shift, zoom and 10000 preview bounds passed");
+        checkAlignment();
+        System.out.println("Stereo geometry: square SBS, crop, actual-pixel divider, source shift, zoom, alignment schematic and 10000 preview bounds passed");
     }
 }
