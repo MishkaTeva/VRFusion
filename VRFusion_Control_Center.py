@@ -26,6 +26,7 @@ DRIVER_CMD_PORT = 9555
 CREATE_NO_WINDOW = 0x08000000
 STOP_WAIT_SECONDS = 60  # Launcher budget (52 s) plus wrapper/exit margin.
 DEFAULT_ADB_TARGET = "192.168.31.6:5555"
+LEGACY_MIC_UNAVAILABLE = "Микрофон недоступен в резервной панели. Используйте управление звуком в основном VRFusion Control Center (vrfusion_ui.exe)."
 
 
 def _configured_adb_target():
@@ -131,7 +132,6 @@ class VRFusionControlCenter:
         self.kinect_az = 0.0
         self.kinect_pitch = 0.0
         self.kinect_roll = 0.0
-        self.mic_on = False
         self.cam_mode = 0
         self.cam_preview_proc = None
 
@@ -327,9 +327,10 @@ class VRFusionControlCenter:
                                  command=self.action_toggle_hud)
         self.btn_hud.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 3))
 
-        self.btn_mic = tk.Button(toggles_frame2, text="🎙 МИКРОФОН: ВЫКЛ", font=("Segoe UI", 9, "bold"),
-                                 bg="#1e293b", fg="#94a3b8", relief="flat", padx=8, pady=5, cursor="hand2",
-                                 command=self.action_toggle_mic)
+        # Legacy remote commands cannot prove or control authenticated mic capture.
+        self.btn_mic = tk.Button(toggles_frame2, text="🎙 МИКРОФОН: Н/Д (основной UI)", font=("Segoe UI", 9, "bold"),
+                                 bg="#1e293b", fg="#94a3b8", disabledforeground="#94a3b8", relief="flat",
+                                 padx=8, pady=5, cursor="arrow", state=tk.DISABLED, command=self.action_toggle_mic)
         self.btn_mic.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(3, 3))
 
         btn_reset = tk.Button(toggles_frame2, text="↺ СБРОС", font=("Segoe UI", 9, "bold"),
@@ -725,14 +726,7 @@ class VRFusionControlCenter:
         self.log("Центр Kinect 360 зафиксирован в точке стояния!")
 
     def action_toggle_mic(self):
-        self.mic_on = not self.mic_on
-        self.send_phone_command("TOGGLE_MIC")
-        if self.mic_on:
-            self.btn_mic.config(text="🎙 МИКРОФОН: ВКЛ", bg="#059669", fg="#ffffff")
-            self.log("Микрофон шлема ВКЛЮЧЕН.")
-        else:
-            self.btn_mic.config(text="🎙 МИКРОФОН: ВЫКЛ", bg="#1e293b", fg="#94a3b8")
-            self.log("Микрофон шлема ВЫКЛЮЧЕН.")
+        self.log(LEGACY_MIC_UNAVAILABLE)
 
     def action_toggle_hud(self):
         self.send_phone_command("TOGGLE_HUD")
@@ -914,6 +908,19 @@ class VRFusionControlCenter:
     # Communication Layer (ADB + Direct Sockets)
     # ════════════════════════════════════════════════════════════════
     def send_phone_command(self, cmd):
+        # Android handles the first trimmed, uppercased verb; TCP/UDP command
+        # bodies may strip CMD: first. Check each line and conservatively peel
+        # repeated/case-variant prefixes for this mic-only refusal. The actual
+        # non-mic command is forwarded unchanged, not normalized here.
+        trim_chars = "".join(chr(c) for c in range(0x21))
+        for line in cmd.splitlines():
+            body = line.strip(trim_chars)
+            while body[:4].upper() == "CMD:":
+                body = body[4:].lstrip(trim_chars)
+            parts = body.split(maxsplit=1)
+            if parts and parts[0].upper() in {"TOGGLE_MIC", "MIC_ON", "MIC_OFF"}:
+                self.log(LEGACY_MIC_UNAVAILABLE)
+                return
         def worker():
             data = (cmd + "\n").encode("utf-8")
             # 1. Primary: Direct UDP to port 9552 (localhost for USB / ADB forward)

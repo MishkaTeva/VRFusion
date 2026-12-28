@@ -1,5 +1,6 @@
 """Offline entry point and configuration checks. No sockets or subprocesses."""
 
+import ast
 import json
 import os
 from pathlib import Path
@@ -84,6 +85,70 @@ class LegacyControlCenterTests(unittest.TestCase):
         env = start.call_args.kwargs["env"]
         self.assertEqual(env["VRFUSION_ADB_SERIAL"], "192.0.2.15:5555")
         self.assertEqual(env["VRFUSION_PHONE_IP"], "192.0.2.15")
+
+    def test_legacy_microphone_button_is_disabled_and_state_is_unknown(self):
+        # Check the real widget construction without creating a Tk window.
+        tree = ast.parse((ROOT / "VRFusion_Control_Center.py").read_text(encoding="utf-8"))
+        buttons = [node.value for node in ast.walk(tree) if isinstance(node, ast.Assign)
+                   and any(isinstance(target, ast.Attribute) and target.attr == "btn_mic"
+                           for target in node.targets)]
+        self.assertEqual(len(buttons), 1)
+        keywords = {kw.arg: kw.value for kw in buttons[0].keywords}
+        self.assertEqual(ast.unparse(keywords["state"]), "tk.DISABLED")
+        self.assertEqual(ast.unparse(keywords["command"]), "self.action_toggle_mic")
+        self.assertIn("Н/Д", ast.literal_eval(keywords["text"]))
+        self.assertIn("основной UI", ast.literal_eval(keywords["text"]))
+        self.assertFalse(any(isinstance(node, ast.Attribute) and node.attr == "mic_on"
+                             for node in ast.walk(tree)))
+
+    def test_legacy_microphone_action_and_direct_verbs_never_send(self):
+        self.ui.log = Mock()
+        self.ui.btn_mic = Mock()
+        with patch.object(control.threading, "Thread") as thread, \
+                patch.object(control.socket, "socket") as sock, \
+                patch.object(control.subprocess, "run") as run:
+            with patch.object(self.ui, "send_phone_command") as send:
+                self.ui.action_toggle_mic()
+                send.assert_not_called()
+            self.ui.btn_mic.config.assert_not_called()
+            self.assertFalse(hasattr(self.ui, "mic_on"))
+            for verb in ("TOGGLE_MIC", "MIC_ON", "MIC_OFF"):
+                for command in (verb, " \t"+verb.lower()+"\r\n", verb+" ignored",
+                                "\x00"+verb+"\x1f", "SCALE 1\n"+verb, "CMD:"+verb,
+                                " \tCMD: "+verb, "cmd:"+verb.lower()+" ignored",
+                                "SCALE 1\r\nCMD:"+verb, "CMD: CMD: "+verb):
+                    with self.subTest(command=command):
+                        self.ui.log.reset_mock()
+                        self.ui.send_phone_command(command)
+                        self.ui.log.assert_called_once_with(control.LEGACY_MIC_UNAVAILABLE)
+            thread.assert_not_called()
+            sock.assert_not_called()
+            run.assert_not_called()
+        self.assertIn("vrfusion_ui.exe", control.LEGACY_MIC_UNAVAILABLE)
+
+    def test_legacy_playback_mute_and_other_phone_controls_keep_existing_routes(self):
+        self.ui.log = Mock()
+        self.ui.serial = "fixture-usb"
+        self.ui.phone_ip = "192.0.2.15"
+        for command in ("AUDIO_MUTE", "AUDIO_UNMUTE", "AUDIO_TOGGLE", "SET_ROLL 1", "TOGGLE_HUD",
+                        "CMD:SET_ROLL 1", " CMD: AUDIO_MUTE", "CMD: CMD: SET_ROLL 1"):
+            with self.subTest(command=command), \
+                    patch.object(control.threading, "Thread", side_effect=lambda *, target, daemon: Mock(start=target)) as thread, \
+                    patch.object(control.socket, "socket") as sock, \
+                    patch.object(control.subprocess, "run") as run, \
+                    patch.object(control.os.path, "exists", return_value=True):
+                self.ui.send_phone_command(command)
+                self.assertEqual(thread.call_count, 1)
+                self.assertEqual(sock.call_count, 4)
+                data=(command+"\n").encode("utf-8")
+                self.assertEqual(sock.return_value.sendto.call_args_list, [
+                    ((data,("127.0.0.1",control.PHONE_CMD_PORT)),{}),
+                    ((data,(self.ui.phone_ip,control.PHONE_CMD_PORT)),{})])
+                self.assertEqual(sock.return_value.sendall.call_count, 2)
+                sock.return_value.sendall.assert_called_with(data)
+                run.assert_called_once()
+                self.assertEqual(run.call_args.args[0][-1], f"'{command}'")
+        self.ui.log.assert_not_called()
 
     def test_stop_button_waits_for_confirmed_cleanup(self):
         self.ui.log = Mock()
