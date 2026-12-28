@@ -95,6 +95,99 @@ StepStop step_stop(){
     }
     return {micrometres(peakOver),settleMs};
 }
+// Synthetic orientation diagnostics use the shortest geodesic distance on
+// SO(3), not Euler differences: q and -q represent the same orientation.
+constexpr double kPi=3.14159265358979323846;
+vr::HmdQuaternion_t yaw_degrees(double degrees){
+    const double half=degrees*kPi/360.0;
+    return {std::cos(half),0,std::sin(half),0};
+}
+vr::HmdQuaternion_t negate(vr::HmdQuaternion_t q){return {-q.w,-q.x,-q.y,-q.z};}
+double angular_degrees(vr::HmdQuaternion_t a,vr::HmdQuaternion_t b){
+    if(!NormalizePoseQuat(a)||!NormalizePoseQuat(b))throw std::runtime_error("invalid synthetic orientation");
+    const double dot=std::abs(a.w*b.w+a.x*b.x+a.y*b.y+a.z*b.z);
+    return 2.0*std::acos(std::clamp(dot,0.0,1.0))*180.0/kPi;
+}
+long long millidegrees(double degrees){
+    if(!std::isfinite(degrees)||degrees<0||degrees>180.000001)
+        throw std::runtime_error("nonfinite/out-of-range synthetic angle");
+    return std::llround(degrees*1000.0);
+}
+struct AngularRms {
+    double sum=0;uint64_t count=0;
+    void add(double degrees){(void)millidegrees(degrees);sum+=degrees*degrees;++count;}
+    long long value()const{
+        if(!count)throw std::runtime_error("empty synthetic angular metric");
+        return millidegrees(std::sqrt(sum/static_cast<double>(count)));
+    }
+};
+struct AngularStationary {
+    long long rawRms,presentedRms,rawJitter,presentedJitter,signMaxError;
+    int signFlips;
+};
+AngularStationary angular_stationary(){
+    Interpolator pose,alternate;uint32_t seed=kSeed;
+    AngularRms raw,published,rawJitter,publishedJitter;
+    constexpr double trueYaw=17.0, signToleranceDegrees=0.00005;
+    const auto reference=yaw_degrees(trueYaw);
+    auto priorRaw=reference,priorPublished=reference;
+    double signMaxError=0;int signFlips=0;
+    for(int frame=0;frame<kStationarySamples;++frame){
+        const auto time=60000+static_cast<uint64_t>(frame)*kSampleMs;
+        // Independent, repeatable stationary yaw noise in [-0.5,+0.5] degrees.
+        const double noise=static_cast<int>(next(seed)%11)-5;
+        const auto sample=yaw_degrees(trueYaw+noise/10.0);
+        const auto alternateSample=(frame%2)?negate(sample):sample;
+        if(frame%2)++signFlips;
+        if(angular_degrees(sample,alternateSample)>signToleranceDegrees)
+            throw std::runtime_error("equivalent synthetic quaternion representation differs");
+        ReplayClock::at(time);
+        if(!pose.OnKinectSample(0,0,0,sample,false,true,4.5f)||
+           !alternate.OnKinectSample(0,0,0,alternateSample,false,true,4.5f))
+            throw std::runtime_error("angular stationary trace rejected");
+        const auto q=presented(pose,time+kPresentationMs).qRotation;
+        const auto equivalent=presented(alternate,time+kPresentationMs).qRotation;
+        const double signError=angular_degrees(q,equivalent);
+        if(signError>signToleranceDegrees)throw std::runtime_error("orientation presentation depends on quaternion sign");
+        signMaxError=std::max(signMaxError,signError);
+        raw.add(angular_degrees(sample,reference));published.add(angular_degrees(q,reference));
+        if(frame){rawJitter.add(angular_degrees(sample,priorRaw));publishedJitter.add(angular_degrees(q,priorPublished));}
+        priorRaw=sample;priorPublished=q;
+    }
+    if(raw.count!=kStationarySamples||published.count!=kStationarySamples||
+       rawJitter.count!=kStationarySamples-1||publishedJitter.count!=kStationarySamples-1)
+        throw std::runtime_error("incomplete synthetic angular trace");
+    return {raw.value(),published.value(),rawJitter.value(),publishedJitter.value(),millidegrees(signMaxError),signFlips};
+}
+constexpr int kYawRampSamples=10,kYawStopSamples=30;
+constexpr double kYawTargetDegrees=30.0,kYawSettleDegrees=0.1;
+struct AngularRampStop {long long peakError;int settleMs;};
+AngularRampStop angular_ramp_stop(){
+    Interpolator pose;
+    const auto target=yaw_degrees(kYawTargetDegrees);
+    auto prior=identity;
+    double peakError=0;int settleMs=-1;
+    // Settling is the first sample after the ramp from which both total
+    // orientation error and consecutive presentation delta stay <=0.1 deg
+    // throughout the remaining finite stop trace. Not a real-time guarantee.
+    for(int frame=0;frame<kYawRampSamples+kYawStopSamples;++frame){
+        const auto time=70000+static_cast<uint64_t>(frame)*kSampleMs;
+        const double yaw=frame<kYawRampSamples?kYawTargetDegrees*frame/kYawRampSamples:kYawTargetDegrees;
+        ReplayClock::at(time);
+        if(!pose.OnKinectSample(0,0,0,yaw_degrees(yaw),false,true,4.5f))
+            throw std::runtime_error("angular ramp trace rejected");
+        const auto q=presented(pose,time+kPresentationMs).qRotation;
+        const double error=angular_degrees(q,target),delta=angular_degrees(q,prior);
+        if(frame>=kYawRampSamples){
+            peakError=std::max(peakError,error);
+            if(error<=kYawSettleDegrees&&delta<=kYawSettleDegrees){
+                if(settleMs<0)settleMs=(frame-kYawRampSamples)*static_cast<int>(kSampleMs)+static_cast<int>(kPresentationMs);
+            }else settleMs=-1;
+        }
+        prior=q;
+    }
+    return {millidegrees(peakError),settleMs};
+}
 struct Dropout {int held,expired,firstExpiryAge;long long reacquireVelocityUmPerSec;};
 Dropout dropout(){
     Interpolator pose;MeasuredLeg leg;
@@ -137,6 +230,8 @@ int main(){
         const auto a=stationary();
         const auto b=step_stop();
         const auto c=dropout();
+        const auto angular=angular_stationary();
+        const auto ramp=angular_ramp_stop();
         std::cout<<"{\"schema\":1,\"scope\":\"synthetic_pose_replay\",\"seed\":"<<kSeed
             <<",\"sample_ms\":"<<kSampleMs<<",\"presentation_offset_ms\":"<<kPresentationMs
             <<",\"stationary\":{\"samples\":"<<kStationarySamples<<",\"raw_rms_um\":"<<a.rawRms
@@ -146,7 +241,16 @@ int main(){
         if(b.settleMs<0)std::cout<<"null";else std::cout<<b.settleMs;
         std::cout<<"},\"leg_dropout\":{\"held_valid_samples\":"<<c.held<<",\"expired_samples\":"<<c.expired
             <<",\"first_expiry_age_ms\":"<<c.firstExpiryAge
-            <<",\"reacquire_velocity_um_per_s\":"<<c.reacquireVelocityUmPerSec<<"}}\n";
+            <<",\"reacquire_velocity_um_per_s\":"<<c.reacquireVelocityUmPerSec<<"},\"orientation\":{\"stationary\":{\"samples\":"<<kStationarySamples
+            <<",\"jitter_samples\":"<<kStationarySamples-1<<",\"raw_rms_mdeg\":"<<angular.rawRms
+            <<",\"presented_rms_mdeg\":"<<angular.presentedRms<<",\"raw_jitter_rms_mdeg\":"<<angular.rawJitter
+            <<",\"presented_jitter_rms_mdeg\":"<<angular.presentedJitter<<",\"sign_flip_samples\":"<<angular.signFlips
+            <<",\"sign_max_difference_mdeg\":"<<angular.signMaxError<<"},\"ramp_stop\":{\"ramp_samples\":"<<kYawRampSamples
+            <<",\"stop_samples\":"<<kYawStopSamples<<",\"target_yaw_mdeg\":"<<millidegrees(kYawTargetDegrees)
+            <<",\"settle_error_mdeg\":"<<millidegrees(kYawSettleDegrees)<<",\"settle_delta_mdeg\":"<<millidegrees(kYawSettleDegrees)
+            <<",\"peak_error_mdeg\":"<<ramp.peakError<<",\"settled_after_ms\":";
+        if(ramp.settleMs<0)std::cout<<"null";else std::cout<<ramp.settleMs;
+        std::cout<<"}}}\n";
         return 0;
     }catch(const std::exception& e){std::cerr<<"synthetic replay failed: "<<e.what()<<"\n";return 1;}
 }

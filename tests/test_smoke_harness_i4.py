@@ -330,6 +330,32 @@ class SmokeHarnessI4Tests(unittest.TestCase):
         self.assertEqual(dropout["held_valid_samples"]+dropout["expired_samples"],12)
         self.assertGreaterEqual(dropout["first_expiry_age_ms"],250)
         self.assertEqual(dropout["reacquire_velocity_um_per_s"],0)
+        orientation=result["orientation"]
+        stationary=orientation["stationary"]
+        self.assertEqual(stationary["samples"],120)
+        self.assertEqual(stationary["jitter_samples"],119)
+        self.assertEqual(stationary["sign_flip_samples"],60)
+        self.assertEqual(stationary["sign_max_difference_mdeg"],0)
+        for key in ("raw_rms_mdeg","presented_rms_mdeg","raw_jitter_rms_mdeg","presented_jitter_rms_mdeg"):
+            self.assertIs(type(stationary[key]),int)
+            self.assertGreaterEqual(stationary[key],0)
+            self.assertLessEqual(stationary[key],180000)
+        # Raw synthetic noise is intentionally nonzero and bounded, not a sensor measurement.
+        self.assertGreater(stationary["raw_rms_mdeg"],0)
+        self.assertLessEqual(stationary["raw_rms_mdeg"],500)
+        self.assertGreater(stationary["raw_jitter_rms_mdeg"],0)
+        self.assertLessEqual(stationary["raw_jitter_rms_mdeg"],1000)
+        ramp=orientation["ramp_stop"]
+        self.assertEqual((ramp["ramp_samples"],ramp["stop_samples"]),(10,30))
+        self.assertEqual(ramp["target_yaw_mdeg"],30000)
+        self.assertEqual((ramp["settle_error_mdeg"],ramp["settle_delta_mdeg"]),(100,100))
+        self.assertIs(type(ramp["peak_error_mdeg"]),int)
+        self.assertGreaterEqual(ramp["peak_error_mdeg"],0)
+        self.assertLessEqual(ramp["peak_error_mdeg"],180000)
+        self.assertIs(type(ramp["settled_after_ms"]),int)
+        self.assertGreaterEqual(ramp["settled_after_ms"],16)
+        self.assertLessEqual(ramp["settled_after_ms"],29*33+16)
+        self.assertEqual((ramp["settled_after_ms"]-16)%33,0)
 
     def test_cpp_helpers_deterministic(self):
         cxx = shutil.which("cl") or shutil.which("g++")
