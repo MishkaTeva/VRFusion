@@ -87,7 +87,7 @@ class HudContractTest(unittest.TestCase):
         layout = self.method("buildStereoVRUI")
         self.assertIn("surfaceView=newSurfaceView(", layout)
         self.assertIn("centerDivider=newView(", layout)
-        for child in ("surfaceView", "centerDivider", "stereoContainer", "controlViewport"):
+        for child in ("surfaceView", "centerDivider", "stereoContainer", "controlViewport", "videoOutputNoticeLayer"):
             self.assertEqual(re.findall(rf"(\w+)\.addView\({child}[,)]", layout), ["root"])
 
     def test_orbit_moves_only_info_boxes(self):
@@ -112,6 +112,64 @@ class HudContractTest(unittest.TestCase):
         self.assertEqual(visibility.count(".setVisibility(visible?View.VISIBLE:View.GONE)"), 2)
         for body in (hide, visibility):
             self.assertNotRegex(body, r"surfaceView|centerDivider|applyDisplaySettings|LayoutParams")
+
+    def test_video_output_notice_local_opt_in_and_eye_layer(self):
+        compact = re.sub(r"\s+", "", self.java)
+        self.assertIn("privatebooleanvideoOutputNoticeEnabled;", compact)
+        self.assertEqual(compact.count("videoOutputNoticeEnabled="), 1)
+        self.assertIn("addSwitch(controls,R.string.video_output_notice_allow,videoOutputNoticeEnabled,value->{"
+                      "clearVideoOutputNotice();videoOutputNoticeEnabled=value;});", compact)
+        layout = self.method("buildStereoVRUI")
+        self.assertLess(layout.index("root.addView(videoOutputNoticeLayer"), layout.index("root.addView(centerDivider"))
+        layer = java_block(self.java, r"LinearLayout\s+buildVideoOutputNoticeLayer\s*\(\)")
+        for required in ("for(inti=0;i<2;i++)", "eye.setClipChildren(true)", "eye.setClipToPadding(true)",
+                         "layer.setClickable(false)", "layer.setFocusable(false)", "chip.setClickable(false)",
+                         "chip.setFocusable(false)", "chip.setMaxLines(2)", "layer.setVisibility(View.GONE)",
+                         "layer.addView(eye,newLinearLayout.LayoutParams(0,ViewGroup.LayoutParams.WRAP_CONTENT,1f))"):
+            self.assertIn(required, layer)
+        self.assertIn("R.string.video_output_notice", layer)
+        for locale in ("values", "values-ru"):
+            import xml.etree.ElementTree as ET
+            strings = ET.parse(ROOT / "app_src/res" / locale / "strings.xml").getroot()
+            for name in ("video_output_notice", "video_output_notice_allow", "video_output_notice_hint"):
+                self.assertEqual(len(strings.findall(f"string[@name='{name}']")), 1)
+
+    def test_video_output_notice_uses_current_owner_and_final_receipt(self):
+        gate = self.method("videoOutputNoticeAllowed")
+        for required in ("videoOutputNoticeEnabled", "isAlive(this)", "videoResumed", "hasWindowFocus()",
+                         "!isHudVisible", "settingsDialog==null", "cameraDialog==null", "VIDEO_REQUESTS.wanted()",
+                         "VIDEO_REQUESTS.buttonAction(VRFusionService.isServiceActive)==ButtonAction.STOP",
+                         "currentVideo(worker)", "!VIDEO.isQuarantined()", "!UPDATES.busy()"):
+            self.assertIn(required, gate)
+        tick = self.method("updateVideoOutputNotice")
+        self.assertEqual(self.hud.count("updateVideoOutputNotice();"), 1)
+        self.assertEqual(tick.count("lease.observe()"), 2)
+        self.assertEqual(tick.count("videoOutputNoticeAllowed(worker)"), 3)
+        self.assertIn("worker.captureOutputNoticeLease()", tick)
+        self.assertIn("observed.submittedAtMs,true,now<noticeUntil", tick)
+        self.assertIn("verified.submittedAtMs,true,renderNow<noticeUntil", tick)
+        self.assertLess(tick.index("verified=lease.observe()"), tick.index("setVideoOutputNoticeVisible(visible)"))
+        self.assertIn("videoOutputNoticeLease!=lease", tick)
+        for body in (gate, tick, self.method("clearVideoOutputNotice"), self.method("setVideoOutputNoticeVisible")):
+            self.assertNotRegex(body, r"autoRecenterEpoch|sendUdp|saveDisplay|SharedPreferences|startService|"
+                                      r"requestPermissions|setFrameRate|syncBrightness|postDelayed|noticeUntil=")
+        self.assertIn("videoOutputNotice.clear()", self.method("clearVideoOutputNotice"))
+        self.assertIn("videoOutputNoticeLease=null", self.method("clearVideoOutputNotice"))
+
+    def test_video_output_notice_retires_on_observed_lifecycle(self):
+        for name in ("buildStereoVRUI", "setHudVisibility", "surfaceCreated", "surfaceChanged", "surfaceDestroyed",
+                     "startVideoReceiver", "stopVideoReceiver", "explicitVideoStart", "videoFormatChanged",
+                     "toggleTrackingService", "showSettingsDialog", "showCameraPicker", "makeCurrentActivity",
+                     "onPause", "onStop", "onDestroy"):
+            self.assertIn("clearVideoOutputNotice()", self.method(name), name)
+        compact = re.sub(r"\s+", "", self.java)
+        self.assertIn("if(!hasWindowFocus)clearVideoOutputNotice();", compact)
+        self.assertIn("activity.noticeUntil=SystemClock.elapsedRealtime()+2500;activity.clearVideoOutputNotice();", compact)
+        self.assertIn("activity.stopVideoReceiver()", self.method("pcSessionVideoStopped"))
+        worker = source(ANDROID.with_name("VideoWorker.java"))
+        self.assertIn("acceptedPeerLifetime=new Object()", worker)
+        self.assertIn("OutputLease captureOutputNoticeLease()", worker)
+        self.assertIn("bound.acceptedLifetime!=accepted", worker)
 
     def test_alignment_is_explicit_local_and_clipped(self):
         preview = java_block(self.java, r"\bprivate\s+StereoGeometry\.Placement\s+requestedPreviewPlacement\s*\(\)")
@@ -160,7 +218,8 @@ class HudContractTest(unittest.TestCase):
                      "videoCodecChanged", "makeCurrentActivity", "toggleTrackingService", "buildStereoVRUI"):
             self.assertIn("clearAlignmentSchematic()", self.method(name), name)
         self.assertIn("clearOwnAlignment()", self.method("onSizeChanged"))
-        self.assertIn("clearOwnAlignment()", self.method("onWindowFocusChanged"))
+        preview = java_block(self.java, r"class\s+CalibrationPreview\s+extends\s+View")
+        self.assertIn("if(!hasWindowFocus)clearOwnAlignment();", preview)
         dialog = self.method("showSettingsDialog")
         self.assertIn("dialog.setOnDismissListener(d->{panel.hideAlignment();", dialog)
         self.assertIn("panel.hideAlignment();view.setPadding(l,t,r,b);", dialog)

@@ -114,6 +114,12 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     private AndroidGyroRestProbe gyroRestProbe;
     private AlertDialog cameraDialog;
     private long noticeUntil;
+    // Explicit, Activity-local opt-in. Never restored or saved.
+    private boolean videoOutputNoticeEnabled;
+    private final VideoSession.OutputNotice videoOutputNotice = new VideoSession.OutputNotice();
+    private VideoWorker videoOutputNoticeWorker;
+    private VideoSession.OutputLease videoOutputNoticeLease;
+    private LinearLayout videoOutputNoticeLayer;
     private boolean linkRenderScale = true;
     private int lastReportedEyeShift = Integer.MIN_VALUE, lastReportedCamera = -1;
     private static final int MIC_PERMISSION_REQUEST = 41;
@@ -253,6 +259,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     }
 
     private void buildStereoVRUI() {
+        clearVideoOutputNotice();
         cancelGyroRestDiagnostic();
         if (getWindow() != null) {
             getWindow().getDecorView().setBackgroundColor(Color.BLACK);
@@ -276,6 +283,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         root.addView(surfaceView, surfParams);
         root.addOnLayoutChangeListener((view, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom) -> {
             if (right - left != oldRight - oldLeft || bottom - top != oldBottom - oldTop) {
+                clearVideoOutputNotice();
                 cancelGyroRestDiagnostic();
                 clearAlignmentSchematic();
                 applyDisplaySettings();
@@ -306,6 +314,11 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         rightEyeOverlay = createEyeView(false);
         LinearLayout.LayoutParams rightParams = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1.0f);
         stereoContainer.addView(rightEyeOverlay, rightParams);
+        // This brief paired notice is independent of the hidden HUD. It does
+        // not move the video, divider or controls, and never handles input.
+        videoOutputNoticeLayer = buildVideoOutputNoticeLayer();
+        root.addView(videoOutputNoticeLayer, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP));
         root.addView(centerDivider, new FrameLayout.LayoutParams(0,
                 ViewGroup.LayoutParams.MATCH_PARENT, Gravity.CENTER));
 
@@ -330,6 +343,34 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
 
         setContentView(root);
         root.requestFocus();
+    }
+
+    private LinearLayout buildVideoOutputNoticeLayer() {
+        LinearLayout layer = new LinearLayout(this);
+        layer.setOrientation(LinearLayout.HORIZONTAL);
+        layer.setClipChildren(true);
+        layer.setClickable(false);
+        layer.setFocusable(false);
+        layer.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
+        for (int i = 0; i < 2; i++) {
+            FrameLayout eye = new FrameLayout(this);
+            eye.setClipChildren(true);
+            eye.setClipToPadding(true);
+            eye.setPadding(dp(12), dp(12), dp(12), 0);
+            TextView chip = label(text(R.string.video_output_notice), 13, UI_TEXT, true);
+            chip.setGravity(Gravity.CENTER);
+            chip.setMaxLines(2);
+            chip.setEllipsize(TextUtils.TruncateAt.END);
+            chip.setPadding(dp(8), dp(4), dp(8), dp(4));
+            chip.setBackground(rounded(0xeb0b101b, UI_WARN, 8));
+            chip.setClickable(false);
+            chip.setFocusable(false);
+            eye.addView(chip, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.CENTER_HORIZONTAL));
+            layer.addView(eye, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        }
+        layer.setVisibility(View.GONE);
+        return layer;
     }
 
     private FrameLayout createEyeView(boolean left) {
@@ -757,6 +798,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
                 })
                 .setNegativeButton(text(R.string.settings_close), (dialog, which) -> dialog.dismiss())
                 .create();
+        clearVideoOutputNotice();
         cameraDialog = picker;
         picker.setOnDismissListener(dialog -> {
             if (cameraDialog == picker) cameraDialog = null;
@@ -809,6 +851,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             return;
         }
 
+        clearVideoOutputNotice();
         cancelGyroRestDiagnostic();
         Intent intent = new Intent(this, VRFusionService.class);
         if (action == ButtonAction.STOP) {
@@ -983,6 +1026,61 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             applyDisplaySettings();
         }
         if (settingsPanel != null) settingsPanel.refreshSwitchStates();
+        updateVideoOutputNotice();
+    }
+
+    private boolean videoOutputNoticeAllowed(VideoWorker worker) {
+        return videoOutputNoticeEnabled && isAlive(this) && videoResumed && hasWindowFocus()
+                && !isHudVisible && settingsDialog == null && cameraDialog == null
+                && VIDEO_REQUESTS.wanted()
+                && VIDEO_REQUESTS.buttonAction(VRFusionService.isServiceActive) == ButtonAction.STOP
+                && currentVideo(worker) && !VIDEO.isQuarantined() && !UPDATES.busy()
+                && videoOutputNoticeLayer != null;
+    }
+
+    private void setVideoOutputNoticeVisible(boolean visible) {
+        if (videoOutputNoticeLayer == null) return;
+        int target = visible ? View.VISIBLE : View.GONE;
+        if (videoOutputNoticeLayer.getVisibility() != target) videoOutputNoticeLayer.setVisibility(target);
+    }
+
+    private void clearVideoOutputNotice() {
+        videoOutputNotice.clear();
+        videoOutputNoticeWorker = null;
+        videoOutputNoticeLease = null;
+        setVideoOutputNoticeVisible(false);
+    }
+
+    private void updateVideoOutputNotice() {
+        VideoWorker worker = videoWorker;
+        if (!videoOutputNoticeAllowed(worker)) { clearVideoOutputNotice(); return; }
+        if (videoOutputNoticeWorker != worker || videoOutputNoticeLease == null) {
+            clearVideoOutputNotice();
+            videoOutputNoticeLease = worker.captureOutputNoticeLease();
+            if (videoOutputNoticeLease == null) return;
+            videoOutputNoticeWorker = worker;
+        }
+        VideoSession.OutputLease lease = videoOutputNoticeLease;
+        VideoSession.OutputLease.Observation observed = lease.observe();
+        if (observed == null) { clearVideoOutputNotice(); return; }
+        long now = SystemClock.elapsedRealtime();
+        boolean visible = videoOutputNotice.update(lease, now, observed.submittedAtMs, true, now < noticeUntil);
+        if (visible) {
+            // A new peer, route loss or recovery observed before render must
+            // not display an old notice. The next existing HUD tick catches
+            // subsequent changes; this is not an atomic display guarantee.
+            if (!videoOutputNoticeAllowed(worker) || videoOutputNoticeLease != lease) {
+                clearVideoOutputNotice(); return;
+            }
+            VideoSession.OutputLease.Observation verified = lease.observe();
+            if (verified == null) { clearVideoOutputNotice(); return; }
+            long renderNow = SystemClock.elapsedRealtime();
+            visible = videoOutputNotice.update(lease, renderNow, verified.submittedAtMs, true, renderNow < noticeUntil);
+        }
+        if (!videoOutputNoticeAllowed(worker) || videoOutputNoticeLease != lease) {
+            clearVideoOutputNotice(); return;
+        }
+        setVideoOutputNoticeVisible(visible);
     }
 
     private void syncBrightness(boolean receiving) {
@@ -998,6 +1096,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     }
 
     private void setHudVisibility(boolean visible) {
+        clearVideoOutputNotice();
         isHudVisible = visible;
         if (stereoContainer != null) stereoContainer.setVisibility(visible ? View.VISIBLE : View.GONE);
         if (controlViewport != null) controlViewport.setVisibility(visible ? View.VISIBLE : View.GONE);
@@ -1048,6 +1147,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     @Override
     public void surfaceCreated(SurfaceHolder holder) {
         if (holder != surfaceView.getHolder()) return;
+        clearVideoOutputNotice();
         cancelGyroRestDiagnostic();
         clearAlignmentSchematic();
         Surface next = holder.getSurface();
@@ -1071,6 +1171,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     @Override
     public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {
         if (holder == videoHolder) {
+            clearVideoOutputNotice();
             cancelGyroRestDiagnostic();
             clearAlignmentSchematic();
         }
@@ -1079,6 +1180,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     @Override
     public void surfaceDestroyed(SurfaceHolder holder) {
         if (holder != videoHolder) return;
+        clearVideoOutputNotice();
         cancelGyroRestDiagnostic();
         clearAlignmentSchematic();
         videoHolder = null;
@@ -1089,6 +1191,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     private void startVideoReceiver() {
         if (activeMainActivity != this || !videoResumed || !VIDEO_REQUESTS.wanted() || renderSurface == null ||
                 !renderSurface.isValid() || (videoWorker != null && !videoWorker.stopped())) return;
+        clearVideoOutputNotice();
         cancelGyroRestDiagnostic();
         clearAlignmentSchematic();
         // Retain the last negotiated geometry across Surface loss/resume. A later
@@ -1098,6 +1201,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     }
 
     private void stopVideoReceiver() {
+        clearVideoOutputNotice();
         cancelGyroRestDiagnostic();
         clearAlignmentSchematic();
         VideoWorker old = videoWorker;
@@ -1149,6 +1253,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         boolean accepted = VIDEO_REQUESTS.acceptedStart();
         MainActivity activity = activeMainActivity;
         if (activity != null) {
+            activity.clearVideoOutputNotice();
             activity.cancelGyroRestDiagnostic();
             if (accepted) {
                 activity.clearAlignmentSchematic();
@@ -1167,6 +1272,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     void videoFormatChanged(VideoWorker session, long peer, StereoGeometry.Size size) {
         runOnUiThread(() -> {
             if (!isAlive(this) || videoWorker != session || session.stopped() || !session.isCurrentPeer(peer)) return;
+            clearVideoOutputNotice();
             cancelGyroRestDiagnostic();
             clearAlignmentSchematic();
             if (videoSize.width == size.width && videoSize.height == size.height) return;
@@ -1214,6 +1320,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         public void run() {
             if (!isAlive(activity)) return;
             activity.noticeUntil = SystemClock.elapsedRealtime() + 2500;
+            activity.clearVideoOutputNotice();
             if (activity.settingsPanel != null)
                 activity.settingsPanel.notice.setText(text);
             if (activity.leftEyeStatus != null) {
@@ -1584,6 +1691,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     private void showSettingsDialog() {
         if (isFinishing() || isDestroyed()) return;
         if (settingsDialog != null && settingsDialog.isShowing()) return;
+        clearVideoOutputNotice();
         cancelGyroRestDiagnostic();
         Dialog dialog = new Dialog(this, android.R.style.Theme_Material_NoActionBar_Fullscreen);
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
@@ -1864,6 +1972,11 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             addSection(controls, R.string.ui_interface_section);
             addAdjustment(controls, R.string.ui_hud_scale, 50, 160, 5,
                     () -> Math.round(uiScale * 100), v -> uiScale = v / 100f, "%", false);
+            addSwitch(controls, R.string.video_output_notice_allow, videoOutputNoticeEnabled, value -> {
+                clearVideoOutputNotice();
+                videoOutputNoticeEnabled = value;
+            });
+            addHint(controls, R.string.video_output_notice_hint);
 
             addSection(controls, R.string.ui_tracking_section);
             roll = addSwitch(controls, R.string.ui_roll_inversion, VRFusionService.invertRoll, value -> {
@@ -2389,6 +2502,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     private void makeCurrentActivity() {
         MainActivity previous = activeMainActivity;
         if (previous != null && previous != this) {
+            previous.clearVideoOutputNotice();
             previous.cancelGyroRestDiagnostic();
             previous.clearAlignmentSchematic();
             previous.stopVideoReceiver();
@@ -2422,6 +2536,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
 
     @Override
     protected void onStop() {
+        clearVideoOutputNotice();
         cancelGyroRestDiagnostic();
         // Identity consent is local and visible-session-only, never restored.
         VRFusionService.setInstallIdentitySharing(false);
@@ -2452,7 +2567,14 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     }
 
     @Override
+    public void onWindowFocusChanged(boolean hasWindowFocus) {
+        super.onWindowFocusChanged(hasWindowFocus);
+        if (!hasWindowFocus) clearVideoOutputNotice();
+    }
+
+    @Override
     protected void onPause() {
+        clearVideoOutputNotice();
         cancelGyroRestDiagnostic();
         super.onPause();
         videoResumed = false;
@@ -2470,6 +2592,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
 
     @Override
     protected void onDestroy() {
+        clearVideoOutputNotice();
         cancelGyroRestDiagnostic();
         clearAlignmentSchematic();
         discoveryVisible = false;

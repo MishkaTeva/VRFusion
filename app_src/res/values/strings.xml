@@ -188,4 +188,7 @@
     <string name="profile_identity_title">Profile identity (local session)</string>
     <string name="profile_identity_allow">Allow sharing app-install ID</string>
     <string name="profile_identity_hint">Off by default. While tracking, allow the app to share its random installation ID at the selected PC address for future profile recognition. Only requests from the exact selected PC address can receive the ID. With USB forwarding, profile identity is unavailable if the selected address is not USB loopback. An address is not proof of PC identity. Permission resets when leaving the app, stopping tracking, or changing the selected address; does not apply or save optical settings.</string>
+    <string name="video_output_notice_allow">Video output interruption notice</string>
+    <string name="video_output_notice_hint">Off by default for this screen. After recent video output, briefly show a local notice in both eyes if software output stops. No cause or physical display confirmation; not a safety alert.</string>
+    <string name="video_output_notice">No recent video output</string>
 </resources>
