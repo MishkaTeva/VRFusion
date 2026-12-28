@@ -134,7 +134,13 @@ def valid_x64_pe_headers(data: bytes, name: str) -> bool:
 
 def artifact_bytes(manifest_path: Path) -> dict[str, bytes]:
     manifest_path = manifest_path.resolve(strict=True)
-    raw = json.loads(manifest_path.read_text(encoding="utf-8-sig"),
+    # Bound actual bytes, including BOM and whitespace, before parsing or
+    # opening any staged binary. No stat-only size check or second manifest read.
+    with manifest_path.open("rb") as stream:
+        manifest_bytes = stream.read(64 * 1024 + 1)
+    if len(manifest_bytes) > 64 * 1024:
+        raise ValueError("stage manifest too large")
+    raw = json.loads(manifest_bytes.decode("utf-8-sig"),
                      object_pairs_hook=unique_pairs)
     if not isinstance(raw, dict) or set(raw) != {"artifacts"} or not isinstance(raw["artifacts"], list):
         raise ValueError("invalid stage manifest")

@@ -327,6 +327,65 @@ class ReleasePackage(unittest.TestCase):
                 entry = next(x for x in self.records if x["path"] == p)
                 self.assertEqual(hashlib.sha256(z.read(p)).hexdigest(), entry["sha256"])
 
+    def test_stage_manifest_exact_byte_limit_and_bom(self):
+        expected = {r["path"]: (self.stage / r["file"]).read_bytes()
+                    for r in self.records}
+        original = b"\xef\xbb\xbf" + self.manifest.read_bytes()
+        limit = 64 * 1024
+        bounded = original + b" " * (limit - len(original))
+        self.manifest.write_bytes(bounded)
+        self.assertEqual(pc.artifact_bytes(self.manifest), expected)
+        self.assertEqual(self.manifest.read_bytes(), bounded)
+        # An oversized but otherwise identical document must be rejected before
+        # path resolution, binary reads or package output creation.
+        self.manifest.write_bytes(bounded + b" ")
+        with mock.patch.object(pc, "inside", side_effect=AssertionError("binary access")):
+            with self.assertRaisesRegex(ValueError, "stage manifest too large"):
+                pc.artifact_bytes(self.manifest)
+        with self.assertRaisesRegex(ValueError, "stage manifest too large"):
+            self.build()
+        self.assertEqual(self.manifest.read_bytes(), bounded + b" ")
+        self.assertEqual(list(self.out.iterdir()), [])
+
+    def test_stage_manifest_actual_read_bound_and_read_error(self):
+        # The real file is small; the opened stream simulates concurrent growth
+        # or a read failure. The check must use the bytes actually returned.
+        original = self.manifest.read_bytes()
+        limit = 64 * 1024
+        expanded = original + b" " * (limit + 1 - len(original))
+        for returned in (expanded, OSError("synthetic manifest read error")):
+            with self.subTest(read_error=isinstance(returned, OSError)):
+                stream = mock.MagicMock()
+                stream.__enter__.return_value = stream
+                if isinstance(returned, OSError):
+                    stream.read.side_effect = returned
+                else:
+                    stream.read.return_value = returned
+                with mock.patch.object(Path, "open", return_value=stream) as opened, \
+                     mock.patch.object(pc, "inside", side_effect=AssertionError("binary access")):
+                    if isinstance(returned, OSError):
+                        with self.assertRaisesRegex(OSError, "synthetic manifest read error"):
+                            pc.artifact_bytes(self.manifest)
+                    else:
+                        with self.assertRaisesRegex(ValueError, "stage manifest too large"):
+                            pc.artifact_bytes(self.manifest)
+                    opened.assert_called_once_with("rb")
+                    stream.read.assert_called_once_with(limit + 1)
+                    stream.__exit__.assert_called_once()
+        self.assertEqual(self.manifest.read_bytes(), original)
+        self.assertEqual(list(self.out.iterdir()), [])
+
+    def test_stage_manifest_bounded_read_preserves_strict_json(self):
+        original = self.manifest.read_bytes()
+        for malformed in (b'{"artifacts":[],"artifacts":[]}', b'{"artifacts":\xff}',
+                          b'{"artifacts":[]} trailing', b'{"artifacts":[],"extra":0}'):
+            with self.subTest(malformed=malformed):
+                self.manifest.write_bytes(malformed)
+                with mock.patch.object(pc, "inside", side_effect=AssertionError("binary access")):
+                    with self.assertRaises(ValueError):
+                        pc.artifact_bytes(self.manifest)
+        self.manifest.write_bytes(original)
+
     def test_hash_missing_duplicate_or_unknown_binary_rejected(self):
         original = [dict(x) for x in self.records]
         for kind in ("hash", "missing", "duplicate", "unknown", "escape", "nonpe"):
