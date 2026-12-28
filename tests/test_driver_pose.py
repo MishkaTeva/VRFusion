@@ -26,7 +26,7 @@ controller = section("class CVRFusionController", "class CVRFusionTracker")
 controller_updates = controller[controller.index("    void UpdatePosition(float x"):controller.index("    void UpdateFromXInput(")]
 desktop_v2 = section("static vrfusion::FbtCaptureSequence g_fbtCaptureSequence;", "static bool TryFrozenFbtPose(size_t index,vr::DriverPose_t& pose) {")
 frozen_pose = section("static bool TryFrozenFbtPose(size_t index,vr::DriverPose_t& pose) {", "// Caller holds the pose mutex.")
-fbt_persistence = section("static bool SaveFbtOffsets(", "static bool FbtDiagnosticFresh") + section("static void InvalidateFbtProfileWriteLocked(", "static std::atomic<bool>  g_kinectAutoTilt")
+fbt_persistence = section("static bool SaveFbtOffsets(", "static bool FbtDiagnosticFresh") + section("static void InvalidateFbtProfileWriteLocked() {", "static std::atomic<bool>  g_kinectAutoTilt")
 radar_globals = section("static std::mutex g_obstacleSampleMutex;", "static std::string g_phoneSenderIp;")
 radar_lifecycle = section("static void RetireRadarObstacleSample()", "static std::mutex g_kinectSensorMutex;")
 pad_globals = section("static std::atomic<int>  g_activePadSlot", "static std::atomic<int>   g_ctrlOrientMode")
@@ -99,7 +99,8 @@ static std::uint64_t fixtureTickMs=1000;
 static std::uint64_t GetTickCount64() { return fixtureTickMs; }
 constexpr int FreezeMarker=42;
 static std::atomic<bool> g_running{true};
-static std::mutex g_fbtMutex;
+static std::atomic<bool> g_kinectSelectedActive{false},g_kinectTracking{false};
+static std::mutex g_fbtMutex,g_kinectSensorMutex;
 static vrfusion::FbtFreeze g_fbtFreeze;
 static std::atomic<bool> g_fbtFreezeActive{false};
 static void SyncFbtFreezeActiveLocked() {
@@ -126,6 +127,8 @@ struct FakeFbtSettings {
             assert(gotPose); // production writer never holds the pose mutex
             assert(g_fbtProfile==expectedProfile && g_fbtOffsets==expectedOffsets);
             g_fbtMutex.unlock();
+            bool gotSelector=g_kinectSensorMutex.try_lock();
+            assert(gotSelector);g_kinectSensorMutex.unlock(); // no selector across SDK writer
             bool gotSettings=g_fbtSettingsMutex.try_lock();
             if(gotSettings)g_fbtSettingsMutex.unlock();
             assert(!gotSettings); // serialize competing settings/lifecycle writes
@@ -152,7 +155,8 @@ static FakeFbtSettings* VRSettings(){return &fixtureFbtSettings;}
 static void testFbtPersistenceWithoutPoseLock() {
     using namespace vrfusion;
     const FbtProfile initial{{1,2,3,4,5,6,7,8}},candidate{{2,3,4,5,6,7,8,9}},newer{{5,5,5,5,5,5,5,5}};
-    g_fbtProfile=initial;g_fbtOffsets={};g_fbtAuto.status=FbtStatus::Ready;
+    g_kinectSelectedActive=true;g_running=true;
+    g_fbtProfile=initial;g_fbtOffsets={};g_fbtAuto.status=FbtStatus::Ready;g_fbtAuto.generation=1;
     fixtureFbtSettings.expectedProfile=initial;fixtureFbtSettings.expectedOffsets={};
     uint64_t revision=0;
     {
@@ -160,7 +164,7 @@ static void testFbtPersistenceWithoutPoseLock() {
         revision=BeginFbtProfileWriteLocked();
         assert(g_fbtProfileSaving && g_fbtProfile==initial);
     }
-    assert(SaveFbtAutoCandidate(candidate,revision));
+    assert(SaveFbtAutoCandidate(candidate,revision,1));
     assert(!g_fbtProfileSaving && g_fbtProfile==candidate && g_fbtAuto.status==FbtStatus::Ready);
     assert(fixtureFbtSettings.storedProfile==FormatFbtProfile(candidate));
     fixtureFbtSettings.expectedProfile=candidate;
@@ -178,14 +182,19 @@ static void testFbtPersistenceWithoutPoseLock() {
         assert(WriteFbtProfileWithSettingsLock(newer));
     }
     const auto writes=fixtureFbtSettings.writes;
-    assert(!SaveFbtAutoCandidate(initial,revision) && fixtureFbtSettings.writes==writes);
+    assert(!SaveFbtAutoCandidate(initial,revision,1) && fixtureFbtSettings.writes==writes);
     assert(g_fbtProfile==newer && fixtureFbtSettings.storedProfile==FormatFbtProfile(newer));
     fixtureFbtSettings.expectedProfile=newer;fixtureFbtSettings.fail=true;
     {
         std::lock_guard<std::mutex> poseLock(g_fbtMutex);
-        g_fbtAuto.status=FbtStatus::Ready;revision=BeginFbtProfileWriteLocked();
+        g_fbtAuto.status=FbtStatus::Ready;g_fbtAuto.generation=2;revision=BeginFbtProfileWriteLocked();
     }
-    assert(!SaveFbtAutoCandidate(candidate,revision));
+    assert(!SaveFbtAutoCandidate(candidate,revision,1)&&fixtureFbtSettings.writes==writes);
+    g_running=false;assert(!SaveFbtAutoCandidate(candidate,revision,2)&&fixtureFbtSettings.writes==writes);
+    g_running=true;g_kinectSelectedActive=false;
+    assert(!SaveFbtAutoCandidate(candidate,revision,2)&&fixtureFbtSettings.writes==writes);
+    g_kinectSelectedActive=true;
+    assert(!SaveFbtAutoCandidate(candidate,revision,2));
     assert(g_fbtProfile==newer && !g_fbtProfileSaving && g_fbtAuto.status==FbtStatus::SaveError);
     assert(fixtureFbtSettings.storedProfile==FormatFbtProfile(newer));
 
@@ -201,7 +210,7 @@ static void testFbtPersistenceWithoutPoseLock() {
     LoadFbtProfile();
     assert(fixtureFbtSettings.reads==2 && g_fbtProfile==newer && g_fbtOffsets==offsets);
     assert(!g_fbtProfileSaving && g_fbtAuto.status==FbtStatus::Idle);
-    g_fbtProfile={};g_fbtOffsets={}; // isolate subsequent existing fixture
+    g_fbtProfile={};g_fbtOffsets={};g_kinectSelectedActive=false; // isolate subsequent existing fixture
 }
 
 static void testFrozenDriverEntryPoint() {
@@ -321,8 +330,6 @@ static void testHmdWorldAlignment() {
     assert(!p.poseIsValid && p.deviceIsConnected && p.result == TrackingResult_Running_OutOfRange);
 }
 
-static std::atomic<bool> g_kinectSelectedActive{false},g_kinectTracking{false};
-static std::mutex g_kinectSensorMutex;
 static vrfusion::KinectSensorSelector g_kinectSensorSelector;
 ''' + desktop_v2 + r'''
 static void testDesktopV2() {
@@ -350,6 +357,47 @@ static void testDesktopV2() {
     select(epoch);
     const auto owner=g_kinectSensorSelector.ActiveRoute();
     assert(owner.slot==1&&reply(query)==unavailable);
+    // Actual production auto ownership helpers; identical tick replacement and
+    // cancel/rebegin cannot accept a frame captured before the new request.
+    const FbtLengths lengths{.20f,.30f,.15f,.15f,.40f,.35f,.28f,.30f};
+    FbtProfile profile{};const auto initialProfile=profile;
+    const auto beginAuto=[&](const FbtAvatarTargets* target=nullptr) {
+        std::lock_guard<std::mutex> sensorLock(g_kinectSensorMutex);
+        std::lock_guard<std::mutex> settings(g_fbtSettingsMutex);
+        std::lock_guard<std::mutex> fbtLock(g_fbtMutex);
+        return std::string(BeginFbtAutoLocked(target));
+    };
+    const auto observeAuto=[&](uint64_t token,uint64_t sample) {
+        std::lock_guard<std::mutex> sensorLock(g_kinectSensorMutex);
+        std::lock_guard<std::mutex> fbtLock(g_fbtMutex);
+        return AcceptFbtAutoFrameLocked(token,sample,true,lengths,profile,nullptr);
+    };
+    assert(!PendingFbtAutoGeneration());
+    assert(beginAuto()=="OK");const auto firstAuto=PendingFbtAutoGeneration();assert(firstAuto);
+    assert(!observeAuto(firstAuto,fixtureTickMs-1)&&g_fbtAuto.count==0);
+    FbtAvatarTargets avatarTarget{};
+    assert(beginAuto(&avatarTarget)=="OK");const auto secondAuto=PendingFbtAutoGeneration();
+    assert(secondAuto!=firstAuto&&g_fbtAuto.avatarMode);
+    assert(!observeAuto(firstAuto,fixtureTickMs)&&g_fbtAuto.count==0);
+    {std::lock_guard<std::mutex> fbtLock(g_fbtMutex);InvalidateFbtProfileWriteLocked();g_fbtAuto={};}
+    assert(beginAuto()=="OK");const auto thirdAuto=PendingFbtAutoGeneration();assert(thirdAuto!=secondAuto);
+    const auto revisionBeforeMalformed=g_fbtProfileRevision;
+    assert(!ParseFbtAvatarTargets("VRFAV1:broken",avatarTarget));
+    assert(PendingFbtAutoGeneration()==thirdAuto&&g_fbtProfileRevision==revisionBeforeMalformed);
+    assert(!observeAuto(secondAuto,fixtureTickMs)&&g_fbtAuto.count==0);
+    g_kinectSelectedActive=false;assert(!PendingFbtAutoGeneration()&&!observeAuto(thirdAuto,fixtureTickMs)&&g_fbtAuto.count==0);
+    g_kinectSelectedActive=true;g_running=false;
+    assert(!PendingFbtAutoGeneration()&&!observeAuto(thirdAuto,fixtureTickMs)&&g_fbtAuto.count==0);
+    g_running=true;
+    assert(!observeAuto(thirdAuto,fixtureTickMs)&&g_fbtAuto.count==1&&profile==initialProfile);
+    const auto revisionBeforeExhaustion=g_fbtProfileRevision;
+    g_fbtAutoCaptureSequence.last=UINT64_MAX;
+    assert(beginAuto()=="ERROR:capture-generation-exhausted"&&g_fbtProfileRevision==revisionBeforeExhaustion&&PendingFbtAutoGeneration()==thirdAuto);
+    const auto beforeRetire=g_fbtProfileRevision;
+    {std::lock_guard<std::mutex> fbtLock(g_fbtMutex);BeginFbtProfileWriteLocked();}
+    StopFbtProvider();assert(!g_fbtProfileSaving&&g_fbtProfileRevision!=beforeRetire&&!PendingFbtAutoGeneration());
+    assert(!SaveFbtAutoCandidate(profile,beforeRetire,thirdAuto));
+    g_running=true; // isolate subsequent original DesktopV2 fixture
     assert(!PendingFbtGeneration());
     const auto begin=[&]() {
         g_fbtFreeze.Begin(fixtureTickMs,true,owner,g_fbtCaptureSequence.Next());
@@ -2107,7 +2155,7 @@ class DriverPoseTests(unittest.TestCase):
         self.assertIn("g_fbtFreeze.Release();SyncFbtFreezeActiveLocked();", kinect)
         self.assertIn("selectedActionLock.lock();", command)
         self.assertLess(command.index("selectedActionLock.lock();"), command.index("g_fbtFreeze.Begin("))
-        self.assertLess(command.index("selectedActionLock.lock();"), command.index("g_fbtAuto.Begin("))
+        self.assertLess(command.index("selectedActionLock.lock();"), command.index("BeginFbtAutoLocked("))
         self.assertEqual(command.count('if(vrfusion::RequiresActiveKinectSensor(dispatch)&&!g_kinectSelectedActive.load())reply="ERROR:kinect-not-selected";'), 2)
 
     def test_desktop_v2_capture_and_retirement_wiring(self):
@@ -2129,6 +2177,23 @@ class DriverPoseTests(unittest.TestCase):
         for retirement in ("g_kinectSensorSelector.Disconnect();", "g_kinectSensorSelector.Stop();"):
             tail = kinect[kinect.rindex(retirement):]
             self.assertLess(tail.index("g_fbtFreeze.Release();"), tail.index("RetireRadarSensorSamples();"))
+
+    def test_auto_capture_ownership_wiring(self):
+        kinect=section("static void KinectThread()", "static void DriverCommandThread()")
+        self.assertLess(kinect.index("autoFrameGeneration=PendingFbtAutoGeneration()"),kinect.index("SafeGetSkeletonFrame(sensor,"))
+        auto=section("std::unique_lock<std::mutex> sensorLock(g_kinectSensorMutex);\n                            std::unique_lock<std::mutex> lock(g_fbtMutex);", "profile = g_fbtProfile; offsets=g_fbtOffsets;")
+        self.assertLess(auto.index("sensorLock(g_kinectSensorMutex)"),auto.index("lock(g_fbtMutex)"))
+        self.assertLess(auto.index("AcceptsFrame(CurrentFbtRouteLocked(),autoFrameGeneration)"),auto.index("AcceptFbtAutoFrameLocked(autoFrameGeneration,skeletonSampleMs"))
+        self.assertLess(auto.index("lock.unlock();sensorLock.unlock();"),auto.index("SaveFbtAutoCandidate(candidate,revision,autoFrameGeneration)"))
+        self.assertNotIn("g_fbtAuto.Observe(",kinect)
+        self.assertIn("ObserveOwned(CurrentFbtRouteLocked(),generation,sampleTime,GetTickCount64()",desktop_v2)
+        self.assertIn("g_fbtAutoCaptureSequence.Next()",desktop_v2)
+        self.assertIn('if(!serial)return "ERROR:capture-generation-exhausted";',desktop_v2)
+        command=section("static void DriverCommandThread()", "static void PublishGamepadInputs(")
+        self.assertLess(command.index("ParseFbtAvatarTargets(cmd.substr(16),target)"),command.index("BeginFbtAutoLocked(&target)"))
+        self.assertIn("RetireFbtAutoLocked();",section("static void StopFbtProvider()", "static std::string DesktopV2Reply("))
+        for transition in ("g_kinectSensorSelector.Disconnect();", "g_kinectSensorSelector.Stop();"):
+            self.assertIn("RetireFbtAutoLocked();",kinect[kinect.rindex(transition):])
 
     def test_math_lifecycle_wiring(self):
         start = src.index("placementChanged[jointIndex]=")

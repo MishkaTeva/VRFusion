@@ -79,6 +79,48 @@ int main() {
     for(int i=0;i<24;i++) assert(!avatar.Observe(37000+i*33,true,all,p,&pose));
     assert(avatar.status==FbtStatus::BadFit && avatar.fit.errorPermille>180 && p==saved);
 
+    // Actual owned auto capture: identity is independent of host tick, and
+    // delayed processing cannot lend an older frame or extend the deadline.
+    KinectActiveRoute owner{};owner.slot=1;owner.epoch.fill('a');
+    auto foreign=owner;foreign.epoch.fill('b');
+    FbtCaptureSequence autoSeq;
+    FbtAuto owned;FbtProfile prior{1,2,3,4,5,6,7,8},ownedProfile=prior;
+    const auto firstAuto=autoSeq.Next();owned.Begin(40000,owner,firstAuto);
+    assert(owned.CaptureGeneration(owner)==firstAuto&&!owned.CaptureGeneration(foreign));
+    auto observe=[&](uint64_t gen,uint64_t sample,uint64_t now,const KinectActiveRoute& route){return owned.ObserveOwned(route,gen,sample,now,true,all,ownedProfile);};
+    assert(!observe(firstAuto,0,40000,owner)&&!observe(firstAuto,39999,40000,owner)&&!observe(firstAuto,40001,40000,owner));
+    assert(owned.count==0&&ownedProfile==prior);
+    assert(!observe(firstAuto,40000,40000,owner)&&owned.count==1);
+    const auto secondAuto=autoSeq.Next();owned.BeginAvatar(40000,targets,owner,secondAuto);
+    assert(!observe(firstAuto,40000,40001,owner)&&!observe(secondAuto,40000,40001,foreign)&&owned.count==0);
+    owned={};const auto thirdAuto=autoSeq.Next();owned.Begin(40000,owner,thirdAuto);
+    assert(!observe(secondAuto,40000,40001,owner)&&owned.count==0);
+    assert(!observe(thirdAuto,40000,40010,owner)&&owned.count==1);
+    assert(!observe(thirdAuto,40000,40020,owner)&&owned.count==1); // duplicate cannot become a new anchor
+    assert(!observe(thirdAuto,40401,40410,owner)&&owned.count==1&&owned.first==40401); // acquisition gap, not processing gap
+    for(unsigned i=1;i<23;++i)assert(!observe(thirdAuto,40401+i*33,40900+i*33,owner));
+    assert(observe(thirdAuto,40401+23*33,40900+23*33,owner)&&owned.status==FbtStatus::Ready);
+    ownedProfile=prior;owned.Begin(60000,owner,autoSeq.Next());
+    auto deadlineGen=owned.generation;
+    assert(!observe(deadlineGen,74999,74999,owner)&&owned.count==1);
+    assert(!observe(deadlineGen,74999,75000,owner)&&owned.status==FbtStatus::Timeout&&ownedProfile==prior);
+    owned.Begin(80000,owner,autoSeq.Next());deadlineGen=owned.generation;
+    assert(!observe(deadlineGen,95000,95000,owner)&&owned.status==FbtStatus::Timeout&&owned.count==0);
+    // Last otherwise-eligible sample arrived before 15s, but processing hit
+    // the deadline: no profile publication. The 14999 case still commits.
+    for(uint64_t processing:{114999ULL,115000ULL}) {
+        ownedProfile=prior;owned.Begin(100000,owner,autoSeq.Next());deadlineGen=owned.generation;
+        for(unsigned i=0;i<23;++i)assert(!observe(deadlineGen,114200+i*33,114200+i*33,owner));
+        const bool completed=observe(deadlineGen,114200+23*33,processing,owner);
+        assert(completed==(processing==114999));
+        if(processing==115000)assert(owned.status==FbtStatus::Timeout&&ownedProfile==prior);
+    }
+    ownedProfile=prior;owned.BeginAvatar(120000,targets,owner,autoSeq.Next());deadlineGen=owned.generation;
+    for(unsigned i=0;i<23;++i)assert(!owned.ObserveOwned(owner,deadlineGen,120000+i*33,120005+i*33,true,all,ownedProfile,&pose));
+    assert(owned.ObserveOwned(owner,deadlineGen,120000+23*33,120005+23*33,true,all,ownedProfile,&pose));
+    assert(owned.status==FbtStatus::Ready&&ownedProfile[2]==50&&ownedProfile[6]==50);
+    FbtCaptureSequence exhaustedAuto{UINT64_MAX-1};assert(exhaustedAuto.Next()==UINT64_MAX&&!exhaustedAuto.Next()&&!exhaustedAuto.Next());
+
     // Independent XYZ profile has exact 24-value format, signed cm, and bounded vector length.
     FbtOffsets offsets{};
     offsets[0]={-12,5,8}; offsets[7]={20,0,-15};

@@ -397,6 +397,9 @@ inline FbtFitResult FitFbtAvatar(const FbtAvatarTargets& targets,const FbtAvatar
 // Body-only and explicitly imported avatar modes share the stable-frame gate.
 
 struct FbtAuto {
+    KinectActiveRoute route{};
+    uint64_t generation=0;
+    static constexpr uint64_t kCaptureMs=15000;
     FbtStatus status = FbtStatus::Idle;
     uint64_t started = 0, first = 0, last = 0;
     unsigned count = 0;
@@ -407,11 +410,33 @@ struct FbtAuto {
     FbtAvatarPose poseSums{}, poseReference{};
     FbtFitResult fit{};
     void ResetSamples() { first = last = 0; count = 0; sums = {}; poseSums = {}; }
-    void Begin(uint64_t now) { started = now; ResetSamples(); reason = "waiting"; status = FbtStatus::Sampling; avatarMode=false; fit={}; }
-    void BeginAvatar(uint64_t now,const FbtAvatarTargets& target) { Begin(now); avatarMode=true; avatarTargets=target; }
+    void Begin(uint64_t now,KinectActiveRoute owner={},uint64_t serial=0) {
+        route=owner;generation=serial;
+        started = now; ResetSamples(); reason = "waiting"; status = FbtStatus::Sampling; avatarMode=false; fit={};
+    }
+    void BeginAvatar(uint64_t now,const FbtAvatarTargets& target,KinectActiveRoute owner={},uint64_t serial=0) {
+        Begin(now,owner,serial); avatarMode=true; avatarTargets=target;
+    }
+    uint64_t CaptureGeneration(const KinectActiveRoute& active) const {
+        return status==FbtStatus::Sampling&&generation!=0&&active.slot!=0&&route==active?generation:0;
+    }
+    bool AcceptsFrame(const KinectActiveRoute& active,uint64_t serial) const {
+        return serial!=0&&serial==CaptureGeneration(active);
+    }
     void Tick(uint64_t now) {
-        if (status == FbtStatus::Sampling && now >= started && now-started >= 15000)
+        if (status == FbtStatus::Sampling && now >= started && now-started >= kCaptureMs)
             status = FbtStatus::Timeout;
+    }
+    // The ticket was captured before SDK acquisition. An older frame cannot
+    // count or reset a new attempt; processing time authorizes the deadline,
+    // while host acquisition-receipt time measures the stable sample span.
+    bool ObserveOwned(const KinectActiveRoute& active,uint64_t serial,uint64_t sampleTime,uint64_t processingTime,
+            bool poseValid,const FbtLengths& lengths,FbtProfile& candidate,const FbtAvatarPose* pose=nullptr) {
+        if(!AcceptsFrame(active,serial))return false;
+        Tick(processingTime);
+        if(status!=FbtStatus::Sampling||!sampleTime||sampleTime<started||sampleTime>processingTime||
+            sampleTime-started>=kCaptureMs||(count&&sampleTime<=last))return false;
+        return Observe(sampleTime,poseValid,lengths,candidate,pose);
     }
     bool Observe(uint64_t now, bool poseValid, const FbtLengths& lengths, FbtProfile& candidate, const FbtAvatarPose* pose=nullptr) {
         Tick(now);

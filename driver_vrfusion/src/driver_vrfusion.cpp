@@ -2296,6 +2296,7 @@ static void SyncFbtFreezeActiveLocked() {
 }
 // Never reset this sequence on Release or a provider restart in this process.
 static vrfusion::FbtCaptureSequence g_fbtCaptureSequence;
+static vrfusion::FbtCaptureSequence g_fbtAutoCaptureSequence;
 
 // Caller owns g_kinectSensorMutex. Whenever both are needed take selector
 // before FBT. Do not retain either over frame acquisition or packet I/O.
@@ -2307,6 +2308,34 @@ static uint64_t PendingFbtGeneration() {
     std::lock_guard<std::mutex> sensorLock(g_kinectSensorMutex);
     std::lock_guard<std::mutex> freezeLock(g_fbtMutex);
     return g_fbtFreeze.CaptureGeneration(CurrentFbtRouteLocked());
+}
+static uint64_t PendingFbtAutoGeneration() {
+    std::lock_guard<std::mutex> sensorLock(g_kinectSensorMutex);
+    std::lock_guard<std::mutex> freezeLock(g_fbtMutex);
+    return g_fbtAuto.CaptureGeneration(CurrentFbtRouteLocked());
+}
+// Caller owns selector then FBT; profile settings are not touched here.
+static bool AcceptFbtAutoFrameLocked(uint64_t generation,uint64_t sampleTime,bool valid,
+        const vrfusion::FbtLengths& lengths,vrfusion::FbtProfile& candidate,const vrfusion::FbtAvatarPose* pose) {
+    return g_fbtAuto.ObserveOwned(CurrentFbtRouteLocked(),generation,sampleTime,GetTickCount64(),valid,lengths,candidate,pose);
+}
+static void InvalidateFbtProfileWriteLocked();
+// Caller owns selector and FBT (and settings for a user start command).
+static const char* BeginFbtAutoLocked(const vrfusion::FbtAvatarTargets* target=nullptr) {
+    const auto owner=CurrentFbtRouteLocked();
+    if(!owner.slot)return "ERROR:kinect-not-selected";
+    const auto serial=g_fbtAutoCaptureSequence.Next();
+    if(!serial)return "ERROR:capture-generation-exhausted";
+    InvalidateFbtProfileWriteLocked();
+    const auto now=GetTickCount64();
+    if(target)g_fbtAuto.BeginAvatar(now,*target,owner,serial);
+    else g_fbtAuto.Begin(now,owner,serial);
+    return "OK";
+}
+static void RetireFbtAutoLocked() {
+    if(g_fbtAuto.status==vrfusion::FbtStatus::Sampling||g_fbtProfileSaving) {
+        InvalidateFbtProfileWriteLocked();g_fbtAuto={};
+    }
 }
 static bool AcceptFbtFrame(uint64_t generation,const vrfusion::FbtFreezeFrame* frame=nullptr,
                            uint64_t sampleTime=0,bool valid=false) {
@@ -2322,7 +2351,7 @@ static void StopFbtProvider() {
     std::lock_guard<std::mutex> sensorLock(g_kinectSensorMutex);
     std::lock_guard<std::mutex> freezeLock(g_fbtMutex);
     g_running=false;
-    g_fbtFreeze.Release();SyncFbtFreezeActiveLocked();
+    g_fbtFreeze.Release();SyncFbtFreezeActiveLocked();RetireFbtAutoLocked();
 }
 
 static std::string DesktopV2Reply(const vrfusion::DriverCommandDispatch& dispatch,bool local) {
@@ -2413,14 +2442,16 @@ static bool WriteFbtProfileWithSettingsLock(const vrfusion::FbtProfile& profile)
     g_fbtProfile=profile;
     return true;
 }
-static bool SaveFbtAutoCandidate(const vrfusion::FbtProfile& profile,uint64_t revision) {
+static bool SaveFbtAutoCandidate(const vrfusion::FbtProfile& profile,uint64_t revision,uint64_t generation) {
     std::lock_guard<std::mutex> settings(g_fbtSettingsMutex);
     {
         std::lock_guard<std::mutex> lock(g_fbtMutex);
-        if(!g_fbtProfileSaving || revision!=g_fbtProfileRevision)return false;
+        if(!g_running.load()||!g_kinectSelectedActive.load()||!g_fbtProfileSaving ||
+            revision!=g_fbtProfileRevision||!generation||generation!=g_fbtAuto.generation)return false;
     }
     // A later profile command must either invalidate before the gate above
-    // or wait to become the next writer. No stale candidate can overwrite it.
+    // or wait to become the next writer. A stop/retirement before this gate
+    // rejects the candidate; an already-entered SDK write cannot be recalled.
     return WriteFbtProfileWithSettingsLock(profile);
 }
 static void LoadFbtProfile() {
@@ -3009,7 +3040,7 @@ static void KinectThread() {
                     g_pendingSeatedChange.store(false);
                     std::lock_guard<std::mutex> freezeLock(g_fbtMutex);
                     g_fbtFreeze.Release();SyncFbtFreezeActiveLocked();
-                    if(g_fbtAuto.status==vrfusion::FbtStatus::Sampling)g_fbtAuto={};
+                    RetireFbtAutoLocked();
                     g_fbtDiagnostic={};}
                 RetireRadarSensorSamples();
                 SetKinectCameraAvailability(false,false);
@@ -3038,6 +3069,7 @@ static void KinectThread() {
         if (skeletonWait == WAIT_OBJECT_0) {
             NUI_SKELETON_FRAME frame{};
             const auto frameGeneration=PendingFbtGeneration();
+            const auto autoFrameGeneration=PendingFbtAutoGeneration();
             if (SafeGetSkeletonFrame(sensor, 100, &frame)) {
                 const uint64_t skeletonSampleMs=GetTickCount64();
                 skeletonDiag.Acquisition(vrfusion::KinectAcquisition::Frame,skeletonSampleMs);
@@ -3542,8 +3574,9 @@ static void KinectThread() {
                         uint64_t offsetRevision=0;
                         auto upright = [&](const Vector4& p) { const auto v=pointOf(p); return vrfusion::FbtPoint3{v.x,v.y,v.z}; };
                         {
+                            std::unique_lock<std::mutex> sensorLock(g_kinectSensorMutex);
                             std::unique_lock<std::mutex> lock(g_fbtMutex);
-                            if (g_fbtAuto.status == vrfusion::FbtStatus::Sampling) {
+                            if (g_fbtAuto.AcceptsFrame(CurrentFbtRouteLocked(),autoFrameGeneration)) {
                                 vrfusion::FbtLengths lengths{};
                                 // The upper-arm fit does not depend on hand visibility (a controller or
                                 // phone can occlude hands). Only the segments actually calibrated matter.
@@ -3564,10 +3597,10 @@ static void KinectThread() {
                                 if (g_fbtAuto.avatarMode) valid=valid && vrfusion::FbtNormalisePose(upright(head),upright(hip),
                                     upright(lshoulder),upright(rshoulder),avatarJoints,avatarProximal,avatarPose);
                                 vrfusion::FbtProfile candidate = g_fbtProfile;
-                                if(g_fbtAuto.Observe(GetTickCount64(),valid,lengths,candidate,g_fbtAuto.avatarMode?&avatarPose:nullptr)) {
+                                if(AcceptFbtAutoFrameLocked(autoFrameGeneration,skeletonSampleMs,valid,lengths,candidate,g_fbtAuto.avatarMode?&avatarPose:nullptr)) {
                                     const uint64_t revision=BeginFbtProfileWriteLocked();
-                                    lock.unlock();
-                                    SaveFbtAutoCandidate(candidate,revision);
+                                    lock.unlock();sensorLock.unlock();
+                                    SaveFbtAutoCandidate(candidate,revision,autoFrameGeneration);
                                     lock.lock();
                                 }
                             }
@@ -3906,7 +3939,7 @@ static void KinectThread() {
         const bool wasLocked=g_kinectTiltMailbox.Locked();g_kinectTiltMailbox.SetLocked(true);g_kinectTiltMailbox.SetLocked(wasLocked);
         g_pendingSeatedChange.store(false);
         std::lock_guard<std::mutex> freezeLock(g_fbtMutex);
-        g_fbtFreeze.Release();SyncFbtFreezeActiveLocked(); }
+        g_fbtFreeze.Release();SyncFbtFreezeActiveLocked();RetireFbtAutoLocked(); }
     RetireRadarSensorSamples();
     invalidateBody();
     if(g_baseStation)g_baseStation->SetConnected(false);
@@ -4190,16 +4223,12 @@ static void DriverCommandThread() {
                     if(vrfusion::RequiresActiveKinectSensor(dispatch)&&!g_kinectSelectedActive.load())reply="ERROR:kinect-not-selected";
                     else if((dispatch.Is(Command::FBT_AUTO)||dispatch.Is(Command::FBT_AUTO_AVATAR))&&g_fbtFreeze.Busy()) reply="ERROR:freeze-busy";
                     else if (dispatch.Is(Command::FBT_AUTO)) {
-                        InvalidateFbtProfileWriteLocked();
-                        g_fbtAuto.Begin(GetTickCount64());
+                        reply=BeginFbtAutoLocked();
                     }
                     else if (dispatch.Is(Command::FBT_AUTO_AVATAR)) {
                         vrfusion::FbtAvatarTargets target{};
                         if (!vrfusion::ParseFbtAvatarTargets(cmd.substr(16),target)) reply="ERROR:invalid-avatar-profile";
-                        else {
-                            InvalidateFbtProfileWriteLocked();
-                            g_fbtAuto.BeginAvatar(GetTickCount64(),target);
-                        }
+                        else reply=BeginFbtAutoLocked(&target);
                     }
                     else if (dispatch.Is(Command::FBT_CANCEL)) {
                         InvalidateFbtProfileWriteLocked();
