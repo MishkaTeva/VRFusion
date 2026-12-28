@@ -49,16 +49,38 @@ fn get_xinput_fn() -> Option<XInputGetStateFn> {
 
 fn normalize_thumb(v: i16) -> f32 { (v as f32 / 32767.0).clamp(-1.0,1.0) }
 
+/// Raw signed stick coordinates and the existing normalized view from one
+/// successful XInputGetState result. The slot is not a physical device ID.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct LocalPad {
+    pub(super) slot: i32,
+    pub(super) mask: u32,
+    pub(super) axes: [f32; 6],
+    pub(super) left: [i16; 2],
+    pub(super) right: [i16; 2],
+}
+impl LocalPad {
+    pub(super) fn legacy(self) -> (i32, u32, [f32; 6]) {
+        (self.slot, self.mask, self.axes)
+    }
+}
+
 pub(super) fn poll_local_xinput(req_slot: i32) -> (i32, u32, [f32; 6]) {
-    let Some(xinput_get_state) = get_xinput_fn() else {
-        return (-1, 0, [0.0; 6]);
-    };
+    poll_local_xinput_raw(req_slot).map_or((-1, 0, [0.0; 6]), LocalPad::legacy)
+}
+
+pub(super) fn poll_local_xinput_raw(req_slot: i32) -> Option<LocalPad> {
+    let xinput_get_state = get_xinput_fn()?;
+    poll_with(req_slot, |slot, state| unsafe { xinput_get_state(slot, state) })
+}
+
+fn poll_with(req_slot: i32, mut get_state: impl FnMut(u32, &mut XInputState)->u32) -> Option<LocalPad> {
     let one = [req_slot.max(0) as u32];
     let all = [0u32, 1, 2, 3];
     let slots: &[u32] = if (0..=3).contains(&req_slot) { &one } else { &all };
     for &s in slots {
         let mut xs = XInputState::default();
-        let res = unsafe { xinput_get_state(s, &mut xs) };
+        let res = get_state(s, &mut xs);
         if res == 0 {
             let b = xs.gamepad.w_buttons;
             let mut mask = 0u32;
@@ -86,16 +108,58 @@ pub(super) fn poll_local_xinput(req_slot: i32) -> (i32, u32, [f32; 6]) {
                 xs.gamepad.b_left_trigger as f32 / 255.0,
                 xs.gamepad.b_right_trigger as f32 / 255.0,
             ];
-            return (s as i32, mask, axes);
+            return Some(LocalPad {
+                slot: s as i32, mask, axes,
+                left: [xs.gamepad.s_thumb_lx, xs.gamepad.s_thumb_ly],
+                right: [xs.gamepad.s_thumb_rx, xs.gamepad.s_thumb_ry],
+            });
         }
     }
-    (-1, 0, [0.0; 6])
+    None
 }
 
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn exact_slot_has_one_native_read_and_preserves_signed_raw_counts() {
+        let mut calls = Vec::new();
+        let value = poll_with(2, |slot, xs| {
+            calls.push(slot);
+            xs.dw_packet_number = 42;
+            xs.gamepad = XInputGamepad {
+                w_buttons: 0xffff, b_left_trigger: 120, b_right_trigger: 121,
+                s_thumb_lx: i16::MIN, s_thumb_ly: i16::MAX,
+                s_thumb_rx: -32767, s_thumb_ry: 12345,
+            };
+            0
+        }).unwrap();
+        assert_eq!(calls, vec![2]);
+        assert_eq!(value.left, [i16::MIN, i16::MAX]);
+        assert_eq!(value.right, [-32767, 12345]); // equal normalized minimum, distinct raw count
+        assert_eq!(value.legacy(), (2, 0xbfff, [-1.0, 1.0, -1.0, normalize_thumb(12345), 120.0/255.0, 121.0/255.0]));
+        calls.clear();
+        assert!(poll_with(2, |slot, _| { calls.push(slot); 1167 }).is_none());
+        assert_eq!(calls, vec![2]); // never scan other slots after explicit failure
+    }
+
+    #[test]
+    fn ordinary_auto_scan_preserves_first_success_and_missing_all() {
+        let mut calls = Vec::new();
+        let value = poll_with(-1, |slot, xs| {
+            calls.push(slot);
+            xs.gamepad.s_thumb_lx = i16::MIN;
+            if slot == 1 { 0 } else { 1167 }
+        }).unwrap();
+        assert_eq!(calls, vec![0, 1]);
+        assert_eq!(value.slot, 1);
+        assert_eq!(value.left[0], i16::MIN);
+        calls.clear();
+        assert!(poll_with(-1, |slot, _| { calls.push(slot); 1167 }).is_none());
+        assert_eq!(calls, vec![0, 1, 2, 3]);
+    }
+
     #[test]
     fn thumb_axis_always_unit_interval() {
         assert_eq!(normalize_thumb(i16::MIN),-1.0);

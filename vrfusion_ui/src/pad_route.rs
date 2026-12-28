@@ -181,15 +181,35 @@ impl Work {
 }
 impl Drop for Work {fn drop(&mut self){self.gate.cancel();}}
 
-/// Actual UI polling boundary. A live driver with missing/stale proof never
-/// uses Auto or a different XInput slot; local-only offline preview is separate.
+/// Shared pre-poll route boundary. A live driver with missing/stale proof
+/// never uses Auto or a different XInput slot; offline preview is separate.
+fn selected_slot(driver_current:bool,enabled:bool,requested:i32,sample:Option<&Sample>,now:Instant)->Option<i32>{
+    if !enabled{return None;}
+    if !driver_current{return Some(requested);}
+    Some(sample.filter(|s|s.current(now,requested))?.key.slot())
+}
 pub(super) fn poll_selected(driver_current:bool,enabled:bool,requested:i32,sample:Option<&Sample>,now:Instant,
     mut poll:impl FnMut(i32)->(i32,u32,[f32;6]))->(i32,u32,[f32;6]){
     let empty=(-1,0,[0.0;6]);
-    if !enabled{return empty;}
-    if !driver_current{return poll(requested);}
-    let Some(s)=sample.filter(|s|s.current(now,requested)) else{return empty;};
-    let actual=poll(s.key.slot());if actual.0==s.key.slot(){actual}else{empty}
+    let Some(slot)=selected_slot(driver_current,enabled,requested,sample,now) else{return empty;};
+    let actual=poll(slot);if !driver_current||actual.0==slot{actual}else{empty}
+}
+
+/// One local read with its original raw values. Offline ordinary preview is
+/// unchanged; it does not by itself qualify for a route-bound diagnostic.
+pub(super) fn poll_selected_raw(driver_current:bool,enabled:bool,requested:i32,sample:Option<&Sample>,now:Instant,
+    mut poll:impl FnMut(i32)->Option<super::xinput::LocalPad>)->Option<super::xinput::LocalPad>{
+    let slot=selected_slot(driver_current,enabled,requested,sample,now)?;
+    let actual=poll(slot)?;
+    (!driver_current||actual.slot==slot).then_some(actual)
+}
+
+/// Recheck observed route freshness after the existing poll, without another
+/// local read or route query. Caller also fences route key/revision and owner
+/// transitions across the poll. This is not a proof of physical identity.
+pub(super) fn proven_raw(driver_current:bool,requested:i32,sample:Option<&Sample>,now:Instant,
+    actual:&super::xinput::LocalPad)->bool{
+    driver_current&&sample.is_some_and(|s|s.current(now,requested)&&s.key.slot()==actual.slot)
 }
 
 pub(super) fn axis_edge(neutral:&mut bool,axes:&[f32;6])->Option<usize>{
@@ -236,6 +256,35 @@ mod tests{
             assert_eq!(poll_selected(true,true,req,proof,time,|_|panic!("unknown online route cannot poll local")) ,(-1,0,[0.0;6]));
         }
         assert_eq!(poll_selected(false,true,-1,None,now,|slot|{assert_eq!(slot,-1);(0,4,[0.0;6])}).0,0);
+    }
+    #[test]fn raw_poll_reuses_one_exact_route_and_rechecks_at_completion(){
+        let at=Instant::now();let sample=route(at);let now=at+Duration::from_millis(20);
+        let raw=super::super::xinput::LocalPad{slot:1,mask:4,axes:[-1.0,0.0,0.0,0.0,0.0,0.0],left:[i16::MIN,0],right:[0,0]};
+        let mut calls=Vec::new();
+        let value=poll_selected_raw(true,true,-1,Some(&sample),now,|slot|{calls.push(slot);Some(raw)}).unwrap();
+        assert_eq!(calls,vec![1]);assert_eq!(value,raw);assert_eq!(value.left[0],i16::MIN);
+        assert!(proven_raw(true,-1,Some(&sample),now,&value));
+        assert!(!proven_raw(true,-1,Some(&sample),sample.deadline,&value));
+        assert!(!proven_raw(true,-1,Some(&sample),at,&value));
+        assert!(!proven_raw(true,0,Some(&sample),now,&value));
+        assert!(!proven_raw(false,-1,Some(&sample),now,&value));
+        assert!(!proven_raw(true,-1,None,now,&value));
+        for (proof,time,req) in [(None,now,-1),(Some(&sample),sample.deadline,-1),(Some(&sample),now,0),(Some(&sample),at,-1)]{
+            assert!(poll_selected_raw(true,true,req,proof,time,|_|panic!("unknown online route cannot poll")).is_none());
+        }
+        assert!(poll_selected_raw(true,false,-1,Some(&sample),now,|_|panic!("disabled poll")).is_none());
+        calls.clear();
+        let mut wrong=raw;wrong.slot=0;
+        assert!(poll_selected_raw(true,true,-1,Some(&sample),now,|slot|{calls.push(slot);Some(wrong)}).is_none());
+        assert!(!proven_raw(true,-1,Some(&sample),now,&wrong));
+        assert_eq!(calls,vec![1]);
+        calls.clear();
+        assert!(poll_selected_raw(true,true,-1,Some(&sample),now,|slot|{calls.push(slot);None}).is_none());
+        assert_eq!(calls,vec![1]);
+        assert_eq!(poll_selected_raw(false,true,-1,None,now,|slot|{assert_eq!(slot,-1);Some(wrong)}),Some(wrong));
+        let explicit=parse_route(&format!("PAD_ROUTE:REQ={N};EPOCH={E};IDX=1;SLOT=1;MASK=0;AGE_MS=0"),N,1,at,now).unwrap();
+        assert_eq!(poll_selected_raw(true,true,1,Some(&explicit),now,|slot|{assert_eq!(slot,1);Some(raw)}),Some(raw));
+        assert!(proven_raw(true,1,Some(&explicit),now,&raw));
     }
     #[test]fn cancelled_worker_paused_before_send_is_fenced(){
         use std::sync::Barrier;
