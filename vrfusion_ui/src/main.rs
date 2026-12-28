@@ -45,6 +45,8 @@ mod diagnostic;
 mod diagnostic_snapshot;
 mod port_preflight;
 mod vrchat;
+#[cfg(test)]
+mod vrchat_audit;
 mod outbound;
 mod process;
 mod phone_target;
