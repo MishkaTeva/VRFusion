@@ -120,6 +120,11 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     private VideoWorker videoOutputNoticeWorker;
     private VideoSession.OutputLease videoOutputNoticeLease;
     private LinearLayout videoOutputNoticeLayer;
+    // P4 explicit runtime-only phone yaw reference, never a cable sensor.
+    private boolean cableTurnOpted;
+    private VRFusionService.CableTurnHandle cableTurnHandle;
+    private VideoWorker cableTurnWorker;
+    private VideoSession.OutputLease cableTurnLease;
     private boolean linkRenderScale = true;
     private int lastReportedEyeShift = Integer.MIN_VALUE, lastReportedCamera = -1;
     private static final int MIC_PERMISSION_REQUEST = 41;
@@ -258,6 +263,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     }
 
     private void buildStereoVRUI() {
+        retireCableTurn();
         wakeStillnessDimmer();
         clearVideoOutputNotice();
         cancelGyroRestDiagnostic();
@@ -853,6 +859,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             return;
         }
 
+        retireCableTurn();
         wakeStillnessDimmer();
         clearVideoOutputNotice();
         cancelGyroRestDiagnostic();
@@ -1012,6 +1019,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             applyDisplaySettings();
         }
         if (settingsPanel != null) settingsPanel.refreshSwitchStates();
+        updateCableTurn();
         updateVideoOutputNotice();
     }
 
@@ -1067,6 +1075,91 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             clearVideoOutputNotice(); return;
         }
         setVideoOutputNoticeVisible(visible);
+    }
+
+    private boolean cableTurnScopeCurrent(VideoWorker worker) {
+        return isAlive(this)&&videoResumed&&VIDEO_REQUESTS.wanted()
+                &&VIDEO_REQUESTS.buttonAction(VRFusionService.isServiceActive)==ButtonAction.STOP
+                &&currentVideo(worker)&&!VIDEO.isQuarantined()&&!UPDATES.busy()
+                &&receivingVideo(SystemClock.elapsedRealtime());
+    }
+
+    private boolean cableZeroGestureAllowed(SettingsPanel panel) {
+        if(panel==null||settingsPanel!=panel||settingsDialog!=panel.dialog||!panel.dialog.isShowing()
+                ||cameraDialog!=null||!panel.cableZero.isShown()
+                ||android.os.Looper.myLooper()!=android.os.Looper.getMainLooper())return false;
+        Window window=panel.dialog.getWindow();
+        return window!=null&&window.getDecorView().hasWindowFocus()&&cableTurnScopeCurrent(videoWorker);
+    }
+
+    boolean isCableZeroGestureCurrent(){return cableZeroGestureAllowed(settingsPanel);}
+
+    private boolean cableRouteFresh(VideoWorker worker,VideoSession.OutputLease lease) {
+        if(lease==null||!cableTurnScopeCurrent(worker))return false;
+        VideoSession.OutputLease.Observation output=lease.observe();
+        long now=SystemClock.elapsedRealtime();
+        return output!=null&&output.connected&&output.submittedAtMs>0L
+                &&now>=output.submittedAtMs&&now-output.submittedAtMs<1500L
+                &&cableTurnScopeCurrent(worker);
+    }
+
+    private void beginCableTurn(SettingsPanel panel) {
+        if(!cableZeroGestureAllowed(panel))return;
+        retireCableTurn();
+        cableTurnOpted=true;
+        VideoWorker worker=videoWorker;
+        VideoSession.OutputLease lease=currentVideo(worker)?worker.captureOutputNoticeLease():null;
+        if(!cableRouteFresh(worker,lease)){renderCableTurn(null);return;}
+        Object owner=new Object(); // every explicit click owns its own zero
+        VRFusionService.CableTurnHandle handle=VRFusionService.requestCableTurnZero(this,owner);
+        if(handle==null||!cableZeroGestureAllowed(panel)||!cableRouteFresh(worker,lease)){
+            VRFusionService.cancelCableTurn(handle);renderCableTurn(null);return;
+        }
+        cableTurnHandle=handle;cableTurnWorker=worker;cableTurnLease=lease;
+        updateCableTurn();
+    }
+
+    private void disableCableTurn(){
+        cableTurnOpted=false;
+        retireCableTurn();
+    }
+
+    private void retireCableTurn(){
+        VRFusionService.CableTurnHandle old=cableTurnHandle;
+        cableTurnHandle=null;cableTurnWorker=null;cableTurnLease=null;
+        VRFusionService.cancelCableTurn(old);
+        renderCableTurn(null);
+    }
+
+    private void renderCableTurn(VRFusionService.CableTurnReading reading) {
+        SettingsPanel panel=settingsPanel;
+        if(panel==null||settingsDialog!=panel.dialog||!panel.dialog.isShowing())return;
+        String status=text(cableTurnOpted?R.string.cable_turn_unknown:R.string.cable_turn_off);
+        if(reading!=null&&reading.snapshot.state==CableTurnEstimate.State.AWAITING_ZERO)
+            status=text(R.string.cable_turn_waiting);
+        else if(reading!=null&&reading.snapshot.state==CableTurnEstimate.State.ESTIMATE)
+            status=text(R.string.cable_turn_value,reading.snapshot.tenths/10.0);
+        setTextIfChanged(panel.cableReport,status);
+        panel.cableDisable.setEnabled(cableTurnOpted);
+        panel.cableZero.setEnabled(cableZeroGestureAllowed(panel));
+    }
+
+    private void updateCableTurn(){
+        VRFusionService.CableTurnHandle handle=cableTurnHandle;
+        if(!cableTurnOpted||handle==null){renderCableTurn(null);return;}
+        VideoWorker worker=cableTurnWorker;
+        VideoSession.OutputLease lease=cableTurnLease;
+        if(!cableRouteFresh(worker,lease)){retireCableTurn();return;}
+        VRFusionService.CableTurnReading reading=VRFusionService.readCableTurn(handle);
+        if(reading==null||!cableRouteFresh(worker,lease)){retireCableTurn();return;}
+        // Reobserve both the raw receipt and selected peer before showing
+        // a result. Hidden HUD/settings transitions alone are not loss.
+        VRFusionService.CableTurnReading verified=VRFusionService.readCableTurn(handle);
+        if(verified==null||cableTurnHandle!=handle||cableTurnWorker!=worker||cableTurnLease!=lease
+                ||!cableRouteFresh(worker,lease)||SystemClock.elapsedRealtimeNanos()>=verified.validUntilNs){
+            retireCableTurn();return;
+        }
+        renderCableTurn(verified);
     }
 
     private boolean stillnessDimmerAllowed(VideoWorker worker) {
@@ -1214,6 +1307,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     @Override
     public void surfaceCreated(SurfaceHolder holder) {
         if (holder != surfaceView.getHolder()) return;
+        retireCableTurn();
         wakeStillnessDimmer();
         clearVideoOutputNotice();
         cancelGyroRestDiagnostic();
@@ -1239,6 +1333,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     @Override
     public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {
         if (holder == videoHolder) {
+            retireCableTurn();
             wakeStillnessDimmer();
             clearVideoOutputNotice();
             cancelGyroRestDiagnostic();
@@ -1249,6 +1344,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     @Override
     public void surfaceDestroyed(SurfaceHolder holder) {
         if (holder != videoHolder) return;
+        retireCableTurn();
         wakeStillnessDimmer();
         clearVideoOutputNotice();
         cancelGyroRestDiagnostic();
@@ -1261,6 +1357,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     private void startVideoReceiver() {
         if (activeMainActivity != this || !videoResumed || !VIDEO_REQUESTS.wanted() || renderSurface == null ||
                 !renderSurface.isValid() || (videoWorker != null && !videoWorker.stopped())) return;
+        retireCableTurn();
         clearStillnessDimmer();
         clearVideoOutputNotice();
         cancelGyroRestDiagnostic();
@@ -1272,6 +1369,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     }
 
     private void stopVideoReceiver() {
+        retireCableTurn();
         clearStillnessDimmer();
         clearVideoOutputNotice();
         cancelGyroRestDiagnostic();
@@ -1326,6 +1424,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         boolean accepted = VIDEO_REQUESTS.acceptedStart();
         MainActivity activity = activeMainActivity;
         if (activity != null) {
+            activity.retireCableTurn();
             activity.wakeStillnessDimmer();
             activity.clearVideoOutputNotice();
             activity.cancelGyroRestDiagnostic();
@@ -1928,6 +2027,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         final Button livePreview;
         final Button alignmentButton;
         final Button updateBtn;
+        final Button cableZero,cableDisable;
+        final TextView cableReport;
         final Button gyroRestButton, gyroRestCancel;
         final TextView gyroRestReport;
         private GyroRestScope gyroRestScope;
@@ -2093,6 +2194,21 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
                         refreshSwitchStates();
                     });
             addHint(controls, R.string.profile_identity_hint);
+
+            addSection(controls, R.string.cable_turn_title);
+            cableZero=createStyledButton(text(R.string.cable_turn_zero),UI_CARD);
+            cableDisable=createStyledButton(text(R.string.cable_turn_disable),UI_CARD);
+            cableReport=label(text(cableTurnOpted?R.string.cable_turn_unknown:R.string.cable_turn_off),12,UI_MUTED,false);
+            cableZero.setEnabled(false);
+            cableDisable.setEnabled(cableTurnOpted);
+            cableZero.setOnClickListener(v -> beginCableTurn(this));
+            cableDisable.setOnClickListener(v -> {
+                if(settingsPanel==this&&settingsDialog==dialog&&dialog.isShowing())disableCableTurn();
+            });
+            controls.addView(cableZero,new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,ViewGroup.LayoutParams.WRAP_CONTENT));
+            controls.addView(cableDisable,new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,ViewGroup.LayoutParams.WRAP_CONTENT));
+            controls.addView(cableReport);
+            addHint(controls,R.string.cable_turn_hint);
 
             addSection(controls, R.string.power_diagnostics_title);
             Button readPower = createStyledButton(text(R.string.power_diagnostics_read), UI_CARD);
@@ -2585,6 +2701,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     private void makeCurrentActivity() {
         MainActivity previous = activeMainActivity;
         if (previous != null && previous != this) {
+            previous.retireCableTurn();
             previous.clearStillnessDimmer();
             previous.clearVideoOutputNotice();
             previous.cancelGyroRestDiagnostic();
@@ -2620,6 +2737,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
 
     @Override
     protected void onStop() {
+        retireCableTurn();
         clearStillnessDimmer();
         syncBrightness(false);
         clearVideoOutputNotice();
@@ -2656,6 +2774,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
 
     @Override
     protected void onPause() {
+        retireCableTurn();
         clearStillnessDimmer();
         clearVideoOutputNotice();
         cancelGyroRestDiagnostic();
@@ -2675,6 +2794,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
 
     @Override
     protected void onDestroy() {
+        retireCableTurn();
         clearStillnessDimmer();
         clearVideoOutputNotice();
         cancelGyroRestDiagnostic();

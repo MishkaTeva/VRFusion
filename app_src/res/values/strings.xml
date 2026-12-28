@@ -193,4 +193,12 @@
     <string name="video_output_notice">No recent video output</string>
     <string name="stillness_dimmer_allow">Dim display after quiet rotation</string>
     <string name="stillness_dimmer_hint">Off by default for this screen. After 45 seconds of observed quiet rotation during selected video, gently dim this app window. Touch or movement restores brightness. Quiet rotation is not proof the headset is off-head; no audio or tracking changes.</string>
+    <string name="cable_turn_title">Phone yaw-turn estimate</string>
+    <string name="cable_turn_zero">Cable checked: zero yaw estimate</string>
+    <string name="cable_turn_disable">Stop estimate</string>
+    <string name="cable_turn_hint">Local estimate only; phone yaw is not cable twist or Kinect direction. It can drift or become unknown and is not a safety indicator. Check the cable yourself before choosing zero. Requires current selected video; after loss, check and zero again.</string>
+    <string name="cable_turn_off">Off</string>
+    <string name="cable_turn_unknown">Unknown — check cable and zero again</string>
+    <string name="cable_turn_waiting">Waiting for fresh raw rotation</string>
+    <string name="cable_turn_value">Phone yaw estimate: %1$+.1f turns</string>
 </resources>

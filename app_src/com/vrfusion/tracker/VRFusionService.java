@@ -286,6 +286,11 @@ public class VRFusionService extends Service implements SensorEventListener {
     private Object stillnessBasis;
     private long stillnessGeneration=VideoSession.RecenterRequest.SensorEpoch.INVALID;
     private boolean stillnessAccepted,stillnessFlip,stillnessRoll,stillnessLandscape;
+    // P4 local advisory only, under curQuat. Distinct from corrected pose
+    // and stillness basis; software recenter/flip/roll do not change raw yaw.
+    private final CableTurnEstimate cableTurn = new CableTurnEstimate();
+    private Object cableSensorEpoch,cableTurnOwner;
+    private long cableTurnRequestedNs,cableTurnAcceptedNs;
 
     private float yawOffset = 0.0f;
     private volatile boolean hasInitialYaw = false;
@@ -523,6 +528,9 @@ public class VRFusionService extends Service implements SensorEventListener {
                 // Publish privacy revocation before taking a connection or sensor lock.
                 service.updateScreenMic(false);
                 service.isScreenOff = true;
+                // Even a no-op sensor rate transition after screen-off
+                // retires the local reference. Wake never re-arms it.
+                synchronized(service.curQuat){service.retireCableTurnLocked();}
                 service.displayCapabilityCache.invalidate();
                 service.applyPowerSavingPolicy(true);
             } else if (Intent.ACTION_SCREEN_ON.equals(action)) {
@@ -661,6 +669,7 @@ public class VRFusionService extends Service implements SensorEventListener {
                     sensorEpoch.stop();
                     rotationSource.stop();
                     clearStillnessMotionLocked();
+                    retireCableTurnLocked();cableSensorEpoch=null;
                     // Preserve last calibrated pose/yaw and pending recenter requests.
                     // Invalidate only old delivery timing and angular-velocity evidence.
                     lastSendNanos = 0;
@@ -677,6 +686,7 @@ public class VRFusionService extends Service implements SensorEventListener {
                     sensorEpoch.start(started);
                     rotationSource.start(sensorEpoch.capture(started));
                     clearStillnessMotionLocked();
+                    retireCableTurnLocked();cableSensorEpoch=new Object();
                 }
             }
         });
@@ -943,7 +953,11 @@ public class VRFusionService extends Service implements SensorEventListener {
     /** Called with the service lock. Update the epoch before publishing a changed peer. */
     private void updatePcAddress(InetAddress destination) {
         installSharing.select(destination);
+        boolean changed=!java.util.Objects.equals(pcAddress,destination);
         tcpPeerEpoch.select(destination==null?null:destination.getHostAddress());
+        // The previous selected binding is already retired; don't hold its
+        // monitor across curQuat. An A->B->A retarget cannot carry a zero.
+        if(changed)synchronized(curQuat){retireCableTurnLocked();}
         pcAddress=destination;
     }
 
@@ -1015,6 +1029,7 @@ public class VRFusionService extends Service implements SensorEventListener {
                 sensorEpoch.start(started);
                 rotationSource.start(sensorEpoch.capture(started));
                 clearStillnessMotionLocked();
+                retireCableTurnLocked();cableSensorEpoch=new Object();
                 isRunning = true;
             }
             // Bind the new epoch before remote command workers can request recenter.
@@ -1045,6 +1060,7 @@ public class VRFusionService extends Service implements SensorEventListener {
             sensorEpoch.stop();
             rotationSource.stop();
             clearStillnessMotionLocked();
+            retireCableTurnLocked();cableSensorEpoch=null;
             hasInitialYaw = false;
             needRecenter.request();
             lastSendNanos = 0;
@@ -1543,10 +1559,21 @@ public class VRFusionService extends Service implements SensorEventListener {
                 if (!VideoSession.RecenterRequest.commitQuaternion(curQuat, qw, qx, qy, qz,
                         recenter, recenterFlagPackets)) return;
                 // Diagnostic only: a selected/registered sensor alone is not measured evidence.
+                long rotationReceipt=SystemClock.elapsedRealtimeNanos();
                 boolean acceptedMotion=rotationSource.acceptPose(generation,
                         event.sensor.getType()==Sensor.TYPE_GAME_ROTATION_VECTOR
                                 ?RotationSourceStatus.Source.GAME:RotationSourceStatus.Source.FUSED,
-                        event.timestamp,SystemClock.elapsedRealtimeNanos(),curQuat);
+                        event.timestamp,rotationReceipt,curQuat);
+                if(cableTurnOwner!=null){
+                    if(!acceptedMotion||isScreenOff)retireCableTurnLocked();
+                    else{
+                        cableTurnAcceptedNs=event.timestamp;
+                        cableTurn.observe(cableTurnOwner,cableSensorEpoch,
+                                event.sensor.getType()==Sensor.TYPE_GAME_ROTATION_VECTOR
+                                        ?CableTurnEstimate.Source.GAME:CableTurnEstimate.Source.FUSED,
+                                event.timestamp,rotationReceipt,r02,r22);
+                    }
+                }
                 // Recenter/basis changes cannot carry quiet evidence, even
                 // if the resulting quaternion happens to be unchanged.
                 if(stillnessBasis==null||stillnessGeneration!=generation||recenter!=null
@@ -1582,6 +1609,77 @@ public class VRFusionService extends Service implements SensorEventListener {
             }
             if (recenter != null) Log.i(TAG, "Recenter calibrated: yawOffset=" + Math.toDegrees(candidateYaw) + ", flip180=" + flip);
             sendImuPacket(stampUs, generation, event.timestamp);
+        }
+    }
+
+    /** Local opaque zero ownership; never sent or persisted. Holding a
+     * previous handle cannot cancel or read a newer zero or service. */
+    static final class CableTurnHandle {
+        private final VRFusionService service;
+        private final Object owner,epoch;
+        private CableTurnHandle(VRFusionService service,Object owner,Object epoch){
+            this.service=service;this.owner=owner;this.epoch=epoch;
+        }
+    }
+    static final class CableTurnReading {
+        final CableTurnEstimate.Snapshot snapshot;
+        final long validUntilNs; // local monotonic display fence; not exported
+        private CableTurnReading(CableTurnEstimate.Snapshot snapshot,long validUntilNs){
+            this.snapshot=snapshot;this.validUntilNs=validUntilNs;
+        }
+    }
+    private void retireCableTurnLocked(){
+        cableTurn.invalidate();cableTurnOwner=null;cableTurnRequestedNs=cableTurnAcceptedNs=0L;
+    }
+    /** Called only by the exact visible local Settings zero gesture. The
+     * caller independently fences the selected video lease before/after. */
+    static CableTurnHandle requestCableTurnZero(MainActivity source,Object owner){
+        if(source==null||owner==null||!source.isCableZeroGestureCurrent())return null;
+        VRFusionService service=activeService;
+        if(service==null)return null;
+        synchronized(service.curQuat){
+            if(activeService!=service||!service.isRunning||service.isScreenOff
+                    ||!service.screenMicReceiverReady||service.cableSensorEpoch==null)return null;
+            long now=SystemClock.elapsedRealtimeNanos();
+            if(!service.cableTurn.requestZero(owner,service.cableSensorEpoch,now)){
+                service.retireCableTurnLocked();return null;
+            }
+            service.cableTurnOwner=owner;service.cableTurnRequestedNs=now;service.cableTurnAcceptedNs=0L;
+            if(activeService!=service||!service.isRunning||service.isScreenOff||!service.screenMicReceiverReady){
+                service.retireCableTurnLocked();return null;
+            }
+            return new CableTurnHandle(service,owner,service.cableSensorEpoch);
+        }
+    }
+    static void cancelCableTurn(CableTurnHandle handle){
+        if(handle==null)return;
+        VRFusionService service=handle.service;
+        synchronized(service.curQuat){
+            if(service.cableTurnOwner==handle.owner&&service.cableSensorEpoch==handle.epoch){
+                service.cableTurn.disable();service.cableTurnOwner=null;
+                service.cableTurnRequestedNs=service.cableTurnAcceptedNs=0L;
+            }
+        }
+    }
+    static CableTurnReading readCableTurn(CableTurnHandle handle){
+        if(handle==null)return null;
+        VRFusionService service=handle.service;
+        synchronized(service.curQuat){
+            if(activeService!=service||!service.isRunning||service.isScreenOff||!service.screenMicReceiverReady
+                    ||service.cableTurnOwner!=handle.owner||service.cableSensorEpoch!=handle.epoch)return null;
+            long now=SystemClock.elapsedRealtimeNanos();
+            CableTurnEstimate.Snapshot snapshot=service.cableTurn.snapshot(handle.owner,handle.epoch,now);
+            boolean measured=snapshot.state==CableTurnEstimate.State.ESTIMATE;
+            if(!measured&&snapshot.state!=CableTurnEstimate.State.AWAITING_ZERO){
+                service.retireCableTurnLocked();return null;
+            }
+            long start=measured?service.cableTurnAcceptedNs:service.cableTurnRequestedNs;
+            long ttl=measured?CableTurnEstimate.FRESH_NS:CableTurnEstimate.ZERO_TIMEOUT_NS;
+            if(start<=0L||now<start||now-start>=ttl||start>Long.MAX_VALUE-ttl
+                    ||activeService!=service||!service.isRunning||service.isScreenOff||!service.screenMicReceiverReady){
+                service.retireCableTurnLocked();return null;
+            }
+            return new CableTurnReading(snapshot,start+ttl);
         }
     }
 

@@ -193,4 +193,12 @@
     <string name="video_output_notice">Нет свежего вывода видео</string>
     <string name="stillness_dimmer_allow">Затемнять экран при неподвижности</string>
     <string name="stillness_dimmer_hint">По умолчанию выключено для этого экрана. После 45 секунд наблюдаемой неподвижности при выбранном видеопотоке затемняет окно приложения. Касание или движение восстанавливает яркость. Неподвижность не доказывает, что шлем снят; звук и трекинг не изменяются.</string>
+    <string name="cable_turn_title">Оценка поворотов телефона</string>
+    <string name="cable_turn_zero">Кабель проверен: обнулить оценку</string>
+    <string name="cable_turn_disable">Остановить оценку</string>
+    <string name="cable_turn_hint">Только локальная оценка: поворот телефона не равен скручиванию кабеля или направлению на Kinect. Возможен дрейф или потеря показаний; это не сигнал безопасности. Перед обнулением сам проверь кабель. Нужен текущий выбранный видеопоток; после потери снова проверь кабель и обнули.</string>
+    <string name="cable_turn_off">Выключено</string>
+    <string name="cable_turn_unknown">Неизвестно — проверь кабель и обнули снова</string>
+    <string name="cable_turn_waiting">Ожидание свежего исходного поворота</string>
+    <string name="cable_turn_value">Оценка поворотов телефона: %1$+.1f оборота</string>
 </resources>

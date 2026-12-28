@@ -310,6 +310,92 @@ class HudContractTest(unittest.TestCase):
         self.assertIn("Slow constant yaw", catalogs[0]["gyro_rest_warning"])
         self.assertIn("unobserved external transition", catalogs[0]["gyro_rest_scope_hint"])
 
+    def test_cable_turn_explicit_local_selected_route_only(self):
+        compact = re.sub(r"\s+", "", self.java)
+        self.assertEqual(compact.count("cableTurnOpted=true"),1)
+        self.assertEqual(compact.count("cableZero.setOnClickListener(v->beginCableTurn(this));"),1)
+        self.assertIn("settingsPanel==this&&settingsDialog==dialog&&dialog.isShowing())disableCableTurn();",compact)
+        gesture=self.method("cableZeroGestureAllowed")
+        for required in ("settingsPanel!=panel","settingsDialog!=panel.dialog","panel.dialog.isShowing()",
+                         "panel.cableZero.isShown()","Looper.myLooper()!=android.os.Looper.getMainLooper()",
+                         "window.getDecorView().hasWindowFocus()","cableTurnScopeCurrent(videoWorker)"):
+            self.assertIn(required,gesture)
+        scope=self.method("cableTurnScopeCurrent")
+        for required in ("isAlive(this)","videoResumed","VIDEO_REQUESTS.wanted()",
+                         "VIDEO_REQUESTS.buttonAction(VRFusionService.isServiceActive)==ButtonAction.STOP",
+                         "currentVideo(worker)","!VIDEO.isQuarantined()","!UPDATES.busy()","receivingVideo("):
+            self.assertIn(required,scope)
+        self.assertNotRegex(scope,r"isHudVisible|settingsDialog|hasWindowFocus")
+        begin=self.method("beginCableTurn")
+        self.assertIn("Objectowner=newObject();",begin)
+        self.assertLess(begin.index("cableRouteFresh(worker,lease)"),begin.index("requestCableTurnZero(this,owner)"))
+        self.assertIn("if(handle==null||!cableZeroGestureAllowed(panel)||!cableRouteFresh(worker,lease))",begin)
+        self.assertIn("VRFusionService.cancelCableTurn(handle);renderCableTurn(null);return;",begin)
+        route=self.method("cableRouteFresh")
+        self.assertIn("output.connected&&output.submittedAtMs>0L",route)
+        self.assertIn("now>=output.submittedAtMs&&now-output.submittedAtMs<1500L",route)
+        tick=self.method("updateCableTurn")
+        self.assertEqual(self.hud.count("updateCableTurn();"),1)
+        self.assertEqual(tick.count("VRFusionService.readCableTurn(handle)"),2)
+        self.assertEqual(tick.count("cableRouteFresh(worker,lease)"),3)
+        self.assertIn("cableTurnHandle!=handle||cableTurnWorker!=worker||cableTurnLease!=lease",tick)
+        self.assertIn("SystemClock.elapsedRealtimeNanos()>=verified.validUntilNs",tick)
+        self.assertIn("renderCableTurn(verified);",tick)
+        for body in (scope,gesture,begin,route,tick,self.method("renderCableTurn"),self.method("retireCableTurn"),
+                     self.method("disableCableTurn")):
+            self.assertNotRegex(body,r"sendUdp|saveDisplay|SharedPreferences|startService|requestPermissions|"
+                                     r"setFrameRate|postDelayed|syncBrightness|autoRecenterEpoch|SensorManager|Audio")
+        self.assertIn("reading.snapshot.tenths/10.0",self.method("renderCableTurn"))
+
+    def test_cable_turn_retirement_and_raw_service_wiring(self):
+        for name in ("buildStereoVRUI","surfaceCreated","surfaceChanged","surfaceDestroyed","startVideoReceiver",
+                     "stopVideoReceiver","explicitVideoStart","toggleTrackingService","makeCurrentActivity",
+                     "onPause","onStop","onDestroy"):
+            self.assertIn("retireCableTurn()",self.method(name),name)
+        for name in ("setHudVisibility","showSettingsDialog","manualRecenter"):
+            self.assertNotIn("retireCableTurn()",self.method(name),name)
+        retire=self.method("retireCableTurn")
+        self.assertLess(retire.index("cableTurnHandle=null"),retire.index("VRFusionService.cancelCableTurn(old)"))
+        service=source(ANDROID.with_name("VRFusionService.java"))
+        self.assertEqual(service.count("cableTurn.observe("),1)
+        self.assertIn("event.timestamp,rotationReceipt,r02,r22",service)
+        self.assertEqual(service.count("r02 =  inR[2];"),2)
+        self.assertEqual(service.count("r22 = -inR[5];"),2)
+        self.assertLess(service.index("commitQuaternion(curQuat"),service.index("cableTurn.observe("))
+        self.assertIn("if(!acceptedMotion||isScreenOff)retireCableTurnLocked();",service)
+        self.assertEqual(service.count("retireCableTurnLocked();cableSensorEpoch=new Object();"),2)
+        self.assertEqual(service.count("retireCableTurnLocked();cableSensorEpoch=null;"),2)
+        address=java_block(service,r"private void updatePcAddress\([^)]*\)")
+        self.assertIn("booleanchanged=!java.util.Objects.equals(pcAddress,destination)",address)
+        self.assertLess(address.index("tcpPeerEpoch.select("),address.index("if(changed)synchronized(curQuat){retireCableTurnLocked();}"))
+        self.assertLess(address.index("retireCableTurnLocked()"),address.index("pcAddress=destination"))
+        off=java_block(service,r"if \(Intent.ACTION_SCREEN_OFF.equals\(action\)\)")
+        self.assertLess(off.index("service.isScreenOff=true"),off.index("service.retireCableTurnLocked()"))
+        self.assertLess(off.index("service.retireCableTurnLocked()"),off.index("service.applyPowerSavingPolicy(true)"))
+        zero=java_block(service,r"static CableTurnHandle requestCableTurnZero\([^)]*\)")
+        self.assertIn("source.isCableZeroGestureCurrent()",zero)
+        self.assertIn("synchronized(service.curQuat)",zero)
+        self.assertIn("service.cableTurn.requestZero(owner,service.cableSensorEpoch,now)",zero)
+        self.assertEqual(zero.count("activeService!=service||!service.isRunning||service.isScreenOff"),2)
+        read=java_block(service,r"static CableTurnReading readCableTurn\([^)]*\)")
+        self.assertIn("service.cableTurnOwner!=handle.owner||service.cableSensorEpoch!=handle.epoch",read)
+        self.assertIn("service.cableTurn.snapshot(handle.owner,handle.epoch,now)",read)
+        self.assertEqual(read.count("activeService!=service||!service.isRunning||service.isScreenOff"),2)
+        cancel=java_block(service,r"static void cancelCableTurn\([^)]*\)")
+        self.assertIn("service.cableTurnOwner==handle.owner&&service.cableSensorEpoch==handle.epoch",cancel)
+        import xml.etree.ElementTree as ET
+        catalogs=[]
+        for locale in ("values","values-ru"):
+            strings=ET.parse(ROOT/"app_src/res"/locale/"strings.xml").getroot()
+            catalogs.append({x.attrib["name"]:x.text for x in strings.findall("string")})
+        for catalog in catalogs:
+            for name in ("cable_turn_title","cable_turn_zero","cable_turn_disable","cable_turn_hint",
+                         "cable_turn_off","cable_turn_unknown","cable_turn_waiting","cable_turn_value"):
+                self.assertTrue(catalog[name])
+            self.assertIn("%1$+.1f",catalog["cable_turn_value"])
+        self.assertIn("not cable twist",catalogs[0]["cable_turn_hint"])
+        self.assertIn("drift",catalogs[0]["cable_turn_hint"])
+
     def test_brightness_order(self):
         self.assertLess(self.hud.index("updateStillnessDimmer(hasVideo);"), self.hud.index("syncBrightness(hasVideo);"))
         self.assertNotIn("lastMoveTime", self.hud)
@@ -375,7 +461,8 @@ class HudContractTest(unittest.TestCase):
         service = source(ANDROID.with_name("VRFusionService.java"))
         self.assertEqual(service.count("rotationSource.acceptPose("), 1)
         self.assertLess(service.index("commitQuaternion(curQuat"), service.index("rotationSource.acceptPose("))
-        self.assertIn("event.timestamp,SystemClock.elapsedRealtimeNanos(),curQuat", service)
+        self.assertIn("event.timestamp,rotationReceipt,curQuat", service)
+        self.assertIn("long rotationReceipt=SystemClock.elapsedRealtimeNanos();",service)
         self.assertIn("stillnessAccepted=acceptedMotion;", service)
         self.assertIn("stillnessGeneration!=generation||recenter!=null", service)
         self.assertEqual(service.count("rotationSource.stop();"), 2)
