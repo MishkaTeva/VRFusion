@@ -1,0 +1,93 @@
+# Local diagnostics / Локальная диагностика
+
+[English](#english) · [Русский](#русский) · [Offline commands / Офлайн-команды](#offline-commands--офлайн-команды)
+
+## English
+
+These controls describe the **matching source checkout**, not necessarily the latest released or installed binaries. Build the matching components as described in the [README](../README.md). A successful build, synthetic fixture or reported capability is not proof of actual hardware behavior. Unknown means the relevant evidence is missing, stale or inconclusive; it is not automatically a failure.
+
+### Windows Control Center
+
+| Where / action | What it can tell you (and cannot) |
+| --- | --- |
+| Overview → **Start troubleshooting** | A supported, correlated failure code from the owned Start operation, with an observed condition and a suggested check. Not every failure has a code; the card does not diagnose every possible cause or retry automatically. |
+| Sidebar → **Local ports** → **Read local sockets** | One local IPv4/IPv6 snapshot of fixed VRFusion UDP endpoints and TCP listeners. Presence does not establish a conflict or owner, and absence does not guarantee availability. No socket binding or network test. |
+| Sidebar → **Firewall profiles** → **Read firewall profiles** | Active Domain/Private/Public profiles, local firewall setting, default inbound action and block-all-inbound setting. Effective group policy may differ; no rules, selected interface or phone reachability are checked. Snapshot expires 30 s from request; a previous unfinished read must finish before another starts. No firewall changes. |
+| Sidebar → **Copy diagnostic JSON** / **PC history (60 s)** → **Copy PC history** | Deliberate copy of sanitized observations. History is optional, in-memory and scoped to the current owned session; it is not game or headset FPS. Owner/route changes clear history. No automatic upload; copy only when you choose. |
+| Controller → **Physical stick diagnostics** → **Games closed: measure left stick** / **Games closed: measure right stick** | Stop the stream and close games first; SteamVR may still forward gamepad input. A fresh confirmed driver slot and idle stream are required. Follow the center (at least 2 s), edge and two slow circular-sweep instructions. The result is a hypothetical local correction, not an applied/saved calibration or a physical device identity. |
+| Kinect & floor → **Kinect SDK diagnostics** → **Refresh diagnostics** | Read-only current SDK phase/frame/body counters (up to 2 s freshness), without starting Kinect or reading images. Empty or missing frames alone do not prove a sensor fault. |
+| Kinect & floor → **VRChat: historical FBT binding audit** → **Analyze selected file** | Manually paste an exact absolute local drive-letter path, without quotes, to one closed UTF-8 log (≤32 MiB). The path is hidden; a busy log needs a closed local copy. Fixed historical role results use an empirical mapping, not a stable VRChat API, current trackers or placement accuracy. No file discovery, calibration application or export. |
+| Audio controls → **Capture-clock evidence at next Start** | First verify the exact selected ADB phone and PC playback endpoint, with phone microphone disabled. The separate one-shot consent lasts up to 30 s while that selection remains confirmed and is not saved. It does not start audio separately. During a matching session the local packet counters describe positive-delta pairs, unusable and no-delta/baseline observations, not audible playback, clock precision, drift, rate or latency. No audio recording. See the [audio prerequisites](../tools/pc_audio/README.md). |
+
+### Android Settings
+
+- **Resting gyroscope observation** → **Measure at rest**. With the visible settings window focused and tracking/video idle, rest the phone on a stable surface for up to 3 s. The mean calibrated gyro output and paired motion statistics are advisory. Slow constant yaw can resemble residual gyro output; this is not true bias, optical or tracking calibration. Nothing is applied or saved.
+- **Phone yaw-turn estimate** → **Cable checked: zero yaw estimate**. Requires the current selected video session. Check the actual cable yourself, then explicitly establish a reference. A lost or ambiguous observation becomes unknown; check the cable and zero again. This is phone yaw, not physical cable twist or Kinect direction, and is not a safety indicator.
+- **Video output interruption notice** and **Dim display after quiet rotation** are optional local display aids, off by default for the screen. A software output interruption does not identify its cause or prove physical display output; 45 s of observed quiet rotation does not prove the headset is off-head. Touch or movement restores brightness. Neither is a safety alert or changes tracking/audio.
+
+## Русский
+
+Эти функции относятся к **совместимым исходникам одной ревизии**, а не обязательно к последнему релизу или уже установленным приложениям. Сборка описана в [README](../README.md). Успешная сборка, синтетический тест и заявленная возможность не доказывают работу реального оборудования. «Неизвестно» означает отсутствие свежего однозначного свидетельства, а не обязательно неисправность.
+
+### Windows Control Center
+
+| Где / действие | Что показывает (и чего не доказывает) |
+| --- | --- |
+| Обзор → **Диагностика запуска** | Поддерживаемый подтверждённый код сбоя управляемого запуска, наблюдаемое условие и предлагаемая проверка. Не все сбои имеют код; диагноз всех возможных причин и автоматический повтор не предусмотрены. |
+| Боковая панель → **Локальные порты** → **Проверить локальные сокеты** | Разовый IPv4/IPv6-снимок фиксированных UDP-сокетов и TCP-слушателей VRFusion. Наличие не доказывает конфликт или владельца, отсутствие не гарантирует доступность. Без привязки сокетов и сетевого теста. |
+| Боковая панель → **Профили Firewall** → **Проверить профили** | Активные доменный/частный/общедоступный профили, локальная настройка Firewall, политика входящих по умолчанию и блокировка всех входящих. Эффективная групповая политика может отличаться. Правила, интерфейс телефона и доступность сети не проверяются; снимок истекает через 30 с от запроса. Следующий запрос возможен только после завершения предыдущего. Настройки не меняются. |
+| Боковая панель → **Копировать JSON** / **История ПК (60 с)** → **Копировать историю ПК** | Явное копирование очищенных наблюдений. История опциональна, хранится в памяти текущей управляемой сессии, не измеряет FPS игры или шлема; смена владельца/маршрута очищает её. Автоматической отправки нет. |
+| Контроллер → **Диагностика физических стиков** → **Игры закрыты: левый стик** / **Игры закрыты: правый стик** | Остановите стрим и закройте игры: драйвер SteamVR всё ещё может передавать ввод. Нужен свежий подтверждённый слот и неактивный стрим. Следуйте этапам центра (не менее 2 с), выхода к краю и двух медленных кругов. Это гипотетический локальный результат, не сохранённая калибровка и не идентификатор устройства. |
+| Kinect и пол → **Диагностика Kinect SDK** → **Обновить диагностику** | Разовые актуальные (до 2 с) счётчики фаз SDK, кадров и выбора тела. Не запускает Kinect и не читает изображения. Пустые или пропущенные кадры сами по себе не доказывают поломку сенсора. |
+| Kinect и пол → **VRChat: история привязки FBT** → **Анализировать выбранный файл** | Вручную вставьте точный абсолютный путь с буквой диска без кавычек к одному закрытому локальному UTF-8-логу (≤32 МиБ). Путь скрыт; для занятого лога выберите закрытую локальную копию. Схема исторических ролей эмпирическая, не стабильный API VRChat, не текущие трекеры и не доказательство точности размещения. Без поиска файлов, применения калибровки и экспорта. |
+| Настройки звука → **Диагностика часов захвата звука при следующем запуске** | Нужен точно подтверждённый ADB-телефон, выбранный источник звука ПК и выключенный микрофон телефона. Разовое согласие действует до 30 с при подтверждённом выборе, не сохраняется и отдельно звук не запускает. Счётчики пакетов текущего моста (положительные приращения, непригодные и начальные/без приращения) не измеряют слышимый звук, точность часов, дрейф, частоту или задержку. Записи звука нет. См. [условия запуска звука](../tools/pc_audio/README.md). |
+
+### Настройки Android
+
+- **Наблюдение гироскопа в покое** → **Измерить в покое**. В видимом сфокусированном окне настроек и при неактивных трекинге и видео положите телефон на устойчивую поверхность и запустите измерение до 3 с. Средние значения калиброванного датчика и статистика парных измерений справочные. Медленное постоянное вращение по yaw может выглядеть как остаточный сигнал, это не истинное смещение гироскопа и не калибровка. Ничего не применяется и не сохраняется.
+- **Оценка поворотов телефона** → **Кабель проверен: обнулить оценку**. Нужен текущий выбранный видеопоток. Сначала сами проверьте кабель, затем явно задайте ноль. После потери или неоднозначности снова проверьте кабель и обнулите. Поворот телефона не равен физическому скручиванию кабеля или направлению на Kinect; это не сигнал безопасности.
+- **Уведомление о прерывании видео** и **Затемнять экран при неподвижности** — опциональные локальные средства отображения, по умолчанию выключены для экрана. Отсутствие свежего программного вывода не объясняет причину и не подтверждает физический вывод; 45 с наблюдаемой неподвижности не доказывают, что шлем снят. Касание или движение восстанавливает яркость. Это не сигналы безопасности, трекинг и звук не меняются.
+
+## Offline commands / Офлайн-команды
+
+Run from the repository root / Запускайте из корня репозитория:
+
+```text
+python -B tools/diagnostics/run_pose_replay.py
+python -B tools/diagnostics/codec_fixture.py --codec both
+python -B tests/test_neck_offset_cli.py
+```
+
+- **Pose replay:** C++17 compiler required (Windows: Visual Studio Developer Shell). Compiles a fixed synthetic pose fixture in a temporary directory, runs it twice and requires identical JSON output. Not a recording, real sensor measurement, latency or accuracy benchmark. / Нужен C++17; фиксированный синтетический прогон во временном каталоге, два побайтно одинаковых результата JSON. Это не запись реальных датчиков и не замер задержки или точности.
+- **CPU codec fixture:** trusted local FFmpeg and ffprobe with software H.264/HEVC encoders. Generates five small 128×64 SDR YUV420 frames, encodes, probes and CPU-decodes them; validates metadata and sample values. Exit 0: all selected cases pass; 1: codec non-pass; 2: preflight failure. No GPU, Android decoder, HDR or physical display test. / Нужны доверенные локальные FFmpeg и ffprobe с программными кодерами. Пять синтетических SDR-кадров 128×64: проверка метаданных и значений после CPU-декодирования. Код 0 — все выбранные проверки прошли, 1 — не пройдены, 2 — ошибка предварительной проверки. GPU, Android, HDR и экран не тестируются.
+- **Neck offset CLI test:** builds a temporary C++17 executable and tests independent synthetic markers. A skip because the compiler is missing is not a pass; no reusable binary or applied calibration is produced. / Тест временно собирает C++17-программу и проверяет независимые синтетические метки. Пропуск без компилятора не считается успехом; постоянный бинарник и применённая калибровка не создаются.
+
+### Explicit neck-offset model / Явная модель смещения шеи
+
+For independently measured eye/torso markers only. To build a local executable from source, use these commands (not the test above). / Только для независимо измеренных меток глаз и торса. Для отдельного локального бинарника соберите исходник (не используйте тест выше как сборщик):
+
+Windows, x64 Visual Studio Developer **Command Prompt (cmd.exe)**:
+
+```bat
+cl /nologo /W4 /WX /EHsc /std:c++17 /utf-8 /O2 tools\diagnostics\neck_offset_cli.cpp /Fe:neck_offset_cli.exe
+neck_offset_cli.exe --independent-marker-model < explicit-input.txt
+```
+
+Linux, with g++:
+
+```bash
+g++ -std=c++17 -Wall -Wextra -Werror -pedantic -O2 tools/diagnostics/neck_offset_cli.cpp -o neck_offset_cli
+./neck_offset_cli --independent-marker-model < explicit-input.txt
+```
+
+`explicit-input.txt` begins with the exact line `VRFUSION_NECK_FIT_V1`, followed by 8–256 terminated ASCII rows, one space between fields, LF or CRLF and EOF after the last line:
+
+```text
+epoch time_us eye_x eye_y eye_z torso_x torso_y torso_z qw qx qy qz
+```
+
+The line above describes the fields, not literal input. Use one positive epoch, strictly increasing positive microseconds, both marker positions in metres in the same OpenVR world frame, and a normalized HMD-local-to-world quaternion in the stated wxyz order (squared norm within 0.001 of 1). The flag acknowledges independent measurements and a near-stationary pivot model; VRFusion-generated eye position is circular evidence and must not be used. Varied nod/turn and stable torso are needed. Output is a model candidate/aggregate residuals only (exit 0 accepted, 1 refused, 2 invalid); provenance and physical accuracy are not verified. Do not apply automatically.
+
+Строка выше — описание полей, а не строка исходных данных. Нужны одна положительная эпоха, строго возрастающее положительное время в микросекундах, обе метки в метрах в одной системе OpenVR world и нормированный кватернион из HMD local в world в порядке wxyz (квадрат нормы отличается от 1 не более чем на 0,001). Флаг подтверждает независимые измерения и модель почти неподвижного центра вращения. Координаты глаз, вычисленные самим VRFusion, использовать нельзя: это круговое доказательство. Нужны разные наклоны и повороты при устойчивом торсе. Результат — только модельная оценка и агрегированные невязки (0 — кандидат принят, 1 — отказ, 2 — неверный ввод); происхождение и физическая точность данных не подтверждаются. Автоматически не применять.
+
+Do not include private logs, real marker coordinates or device identifiers in reports shared publicly. / Не публикуйте личные логи, исходные координаты реальных меток или идентификаторы устройств.

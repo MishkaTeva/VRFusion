@@ -47,6 +47,8 @@ The Android client reports the active physical display refresh rate in Hz as `DI
 
 Use the driver, PC launcher, Control Center and Android client from the same revision/release. The raw RGBA pipe uses a fixed frame size (9,331,200 bytes per 2160×1080 frame instead of 8,294,400 bytes). The new stream pipe (`\\.\pipe\vrfusion_stream_sbs2160`) and mirror pipe (`\\.\pipe\vrfusion_mirror_sbs2160`) have distinct names so the previous 1920×1080 driver cannot accidentally connect to the new consumers. There is no fallback to the old pipe names. If the launcher or preview cannot connect after upgrading, rebuild and update the driver installed in SteamVR. An older published release or the repository-root APK may still use a previous format and will not expose newer codec-intent or capability fields. A source commit is not a new binary release; build the matching components together instead of assuming existing release assets were updated.
 
+See the [local diagnostics and offline verification guide](docs/diagnostics.md) for what the tools actually measure, and what they do not.
+
 ---
 
 ## 📥 Загрузка (Quick Download)
@@ -208,6 +210,8 @@ build_driver.bat
 Скрипт собирает исходники из `app_src`, упаковывает ресурсы и проверяет подпись APK. По умолчанию пишет новый файл `build/VRFusion.apk`, не перезаписывает существующий APK и не обращается к телефону. `-Plan` проверяет пути без запуска сборки. `-JavaHome` и `-SdkRoot` позволяют указать расположение инструментов. Установка выполняется только по явной команде `-Deploy -DeviceSerial <serial>`.
 
 ### Проверки без оборудования
+
+Краткое [руководство по локальной диагностике и офлайн-проверкам](docs/diagnostics.md): кнопки Control Center и Android, ограничения показаний и безопасные синтетические команды.
 
 Обычная CI проверяет синтаксис PowerShell, сборку APK, математику трекинга и сценарии запуска с заглушками. Это не заменяет запуск SteamVR с телефоном, NVENC, Kinect и XInput. Скрипты диагностики Kinect в `tests/` отправляют команды реальному драйверу при явном запуске. Не включайте их в фоновый прогон.
 
