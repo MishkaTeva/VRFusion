@@ -286,9 +286,29 @@ def verify_bundle(repo: Path, bundle_manifest: Path, inspect) -> dict:
         if component.is_symlink() or getattr(component.lstat(), "st_file_attributes", 0) & REPARSE:
             raise ValueError("linked bundle manifest")
     bundle_manifest = bundle_manifest.resolve(strict=True)
-    if not bundle_manifest.is_file() or bundle_manifest.stat().st_size > 64 * 1024:
-        raise ValueError("bundle manifest too large")
-    raw = json.loads(bundle_manifest.read_text(encoding="utf-8-sig"), object_pairs_hook=unique_pairs)
+    def read_manifest_bytes() -> bytes:
+        # Bound actual bytes read, not only the size observed before opening.
+        for component in (bundle_manifest, *bundle_manifest.parents):
+            if component.is_symlink() or getattr(component.lstat(), "st_file_attributes", 0) & REPARSE:
+                raise ValueError("linked bundle manifest")
+        if not bundle_manifest.is_file() or bundle_manifest.stat().st_size > 64 * 1024:
+            raise ValueError("bundle manifest too large")
+        with bundle_manifest.open("rb") as stream:
+            contents = stream.read(64 * 1024 + 1)
+        if len(contents) > 64 * 1024:
+            raise ValueError("bundle manifest too large")
+        return contents
+
+    manifest_bytes = read_manifest_bytes()
+    raw = json.loads(manifest_bytes.decode("utf-8-sig"), object_pairs_hook=unique_pairs)
+
+    def require_unchanged_manifest() -> None:
+        try:
+            if read_manifest_bytes() == manifest_bytes:
+                return
+        except (OSError, ValueError):
+            pass
+        raise ValueError("bundle changed during verification")
     if (not isinstance(raw, dict) or set(raw) != {"schema", "tag", "pc_manifest", "apk"}
             or type(raw["schema"]) is not int or raw["schema"] != 1 or raw["tag"] != "v" + version):
         raise ValueError("invalid bundle schema/tag")
@@ -314,11 +334,13 @@ def verify_bundle(repo: Path, bundle_manifest: Path, inspect) -> dict:
     # not just the unchanged manifest that names it. This detects ordinary
     # local edits during verification, not adversarial ABA or later edits.
     # Do not follow a manifest already known to differ from the original.
+    require_unchanged_manifest()
     if sha256_file(pc_path) != pc["sha256"].lower():
         raise ValueError("bundle changed during verification")
     artifact_bytes(pc_path)
     if sha256_file(pc_path) != pc["sha256"].lower() or sha256_file(apk_path) != apk["sha256"].lower():
         raise ValueError("bundle changed during verification")
+    require_unchanged_manifest()
     return {"tag": raw["tag"], "pc_x64_count": pc_count, "apk": actual,
             "apk_sha256": apk["sha256"].lower(), "pc_manifest_sha256": pc["sha256"].lower(),
             "scope": "declared hashes, PE architecture and APK identity/signature only"}

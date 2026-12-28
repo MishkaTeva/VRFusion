@@ -148,6 +148,70 @@ class ReleasePackage(unittest.TestCase):
         finally:
             self.manifest.write_bytes(original)
 
+    def test_verify_bundle_rejects_top_level_manifest_change_before_second_read(self):
+        apk,actual,bundle,bundle_path=self.bundle_fixture()
+        original=json.dumps(bundle).encode("utf-8")
+        for kind in ("valid_edit", "valid_replacement", "removed", "oversized"):
+            with self.subTest(kind=kind):
+                bundle_path.write_bytes(original)
+                before={p.name:pc.sha256_file(p) for p in self.stage.iterdir()
+                        if p.is_file() and p!=bundle_path}
+                def inspect(path):
+                    self.assertEqual(path,apk.resolve())
+                    if kind=="valid_edit":
+                        bundle_path.write_bytes(original+b" ")
+                    elif kind=="valid_replacement":
+                        replacement=self.stage/"replacement.json"
+                        replacement.write_bytes(original+b"\n")
+                        replacement.replace(bundle_path)
+                    elif kind=="removed":
+                        bundle_path.unlink()
+                    else:
+                        bundle_path.write_bytes(original+b" "*(64*1024+1-len(original)))
+                    return actual
+                with mock.patch.object(pc,"artifact_bytes",wraps=pc.artifact_bytes) as artifacts:
+                    with self.assertRaisesRegex(ValueError,"bundle changed during verification"):
+                        pc.verify_bundle(self.repo,bundle_path,inspect)
+                    artifacts.assert_called_once_with(self.manifest.resolve())
+                self.assertEqual(before,{p.name:pc.sha256_file(p) for p in self.stage.iterdir()
+                                         if p.is_file() and p!=bundle_path})
+                self.assertEqual(list(self.out.iterdir()),[])
+
+    def test_verify_bundle_rejects_top_level_manifest_change_at_final_fence(self):
+        apk,actual,bundle,bundle_path=self.bundle_fixture()
+        original=json.dumps(bundle).encode("utf-8")
+        bundle_path.write_bytes(original)
+        before={p.name:pc.sha256_file(p) for p in self.stage.iterdir()
+                if p.is_file() and p!=bundle_path}
+        calls=[]
+        artifact_bytes=pc.artifact_bytes
+        def read_artifacts(path):
+            calls.append(path)
+            result=artifact_bytes(path)
+            if len(calls)==2:
+                bundle_path.write_bytes(original+b"\n")  # still valid and same references
+            return result
+        with mock.patch.object(pc,"artifact_bytes",side_effect=read_artifacts):
+            with self.assertRaisesRegex(ValueError,"bundle changed during verification"):
+                pc.verify_bundle(self.repo,bundle_path,lambda path:actual)
+        self.assertEqual(calls,[self.manifest.resolve()]*2)
+        self.assertEqual(before,{p.name:pc.sha256_file(p) for p in self.stage.iterdir()
+                                 if p.is_file() and p!=bundle_path})
+        self.assertEqual(list(self.out.iterdir()),[])
+
+    def test_verify_bundle_top_level_manifest_exact_byte_limit_and_bom(self):
+        _,actual,bundle,bundle_path=self.bundle_fixture()
+        original=b"\xef\xbb\xbf"+json.dumps(bundle).encode("utf-8")
+        bounded=original+b" "*(64*1024-len(original))
+        bundle_path.write_bytes(bounded)
+        self.assertEqual(pc.verify_bundle(self.repo,bundle_path,lambda path:actual)["apk"],actual)
+        bundle_path.write_bytes(bounded+b" ")
+        inspect=mock.Mock(return_value=actual)
+        with self.assertRaisesRegex(ValueError,"bundle manifest too large"):
+            pc.verify_bundle(self.repo,bundle_path,inspect)
+        inspect.assert_not_called()
+        self.assertEqual(list(self.out.iterdir()),[])
+
     def test_verify_bundle_declared_and_actual_mismatches(self):
         apk,actual,original,bundle_path=self.bundle_fixture()
         for kind in ("apk_hash","pc_hash","pc_binary_hash","tag","schema","apk_path","package",
