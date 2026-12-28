@@ -2287,7 +2287,116 @@ int main() {
 }
 '''
 
+gamepad_route_fixture = r'''
+#include <atomic>
+#include <cassert>
+#include <chrono>
+#include <cstdint>
+#include <mutex>
+#include <string>
+#include <vector>
+#include "pad_route.h"
+#include "haptic_output.h"
+using DWORD=std::uint32_t;
+using WORD=std::uint16_t;
+constexpr DWORD ERROR_SUCCESS=0;
+constexpr WORD XINPUT_GAMEPAD_DPAD_UP=1,XINPUT_GAMEPAD_DPAD_DOWN=2,
+ XINPUT_GAMEPAD_DPAD_LEFT=4,XINPUT_GAMEPAD_DPAD_RIGHT=8,XINPUT_GAMEPAD_START=16,
+ XINPUT_GAMEPAD_BACK=32,XINPUT_GAMEPAD_LEFT_THUMB=64,XINPUT_GAMEPAD_RIGHT_THUMB=128,
+ XINPUT_GAMEPAD_LEFT_SHOULDER=256,XINPUT_GAMEPAD_RIGHT_SHOULDER=512,
+ XINPUT_GAMEPAD_A=4096,XINPUT_GAMEPAD_B=8192,XINPUT_GAMEPAD_X=16384,XINPUT_GAMEPAD_Y=32768;
+struct XINPUT_STATE {struct {WORD wButtons=0;std::uint8_t bLeftTrigger=0,bRightTrigger=0;} Gamepad;};
+struct XINPUT_VIBRATION {WORD wLeftMotorSpeed=0,wRightMotorSpeed=0;};
+static std::atomic<bool> g_running{true};
+static std::atomic<int> g_xinputSlot{0},g_activePadSlot{-1};
+static std::atomic<std::uint32_t> g_lastPadMask{0};
+static std::atomic<float> g_hapticStrength{1},g_hapticLeftAmp{0},g_hapticRightAmp{0};
+static std::atomic<std::uint64_t> g_hapticLeftEndMs{0},g_hapticRightEndMs{0};
+static std::mutex g_padRouteMutex,g_hapticMutex;
+static vrfusion::PadRoute g_padRoute;
+struct Input {int slot,status;std::uint32_t mask;WORD buttons;};
+struct Motor {int round,slot;WORD left,right;};
+static std::vector<Input> inputs;
+static std::vector<Motor> motors;
+static int scenario=0,roundNo=0,epochCounter=0,retired=0;
+static std::uint64_t GetTickCount64(){return 1000+static_cast<std::uint64_t>(roundNo)*10;}
+static void Request(int slot){std::lock_guard<std::mutex> l(g_padRouteMutex);g_padRoute.Request(slot);g_xinputSlot=slot;}
+static void Pulse(){g_hapticLeftAmp=1;g_hapticRightAmp=1;g_hapticLeftEndMs=4000;g_hapticRightEndMs=4000;}
+static DWORD XInputGetState(DWORD slot,XINPUT_STATE* out){
+    out->Gamepad.wButtons=XINPUT_GAMEPAD_A;
+    if(scenario==0&&roundNo==2&&slot==0)Request(1); // real read in flight
+    return ERROR_SUCCESS;
+}
+static DWORD XInputSetState(DWORD slot,XINPUT_VIBRATION* out){
+    motors.push_back({roundNo,static_cast<int>(slot),out->wLeftMotorSpeed,out->wRightMotorSpeed});
+    return ERROR_SUCCESS;
+}
+static std::string NewOpaqueDriverEpoch(){
+    if(scenario==1&&roundNo==0){Request(1);Request(0);} // RNG in flight: same slot ABA
+    std::string result(32,'1');result.back()=static_cast<char>('1'+epochCounter++);return result;
+}
+static void PublishGamepadInputs(const XINPUT_STATE& state,int slot){
+    inputs.push_back({slot,g_activePadSlot.load(),g_lastPadMask.load(),state.Gamepad.wButtons});
+}
+static void RetireGamepadInputs(){++retired;}
+static void Sleep(unsigned){
+    if(scenario==2&&roundNo==1){Request(1);Request(0);} // entirely between polls
+    if(++roundNo==5)g_running=false;
+    else Pulse();
+}
+''' + section("static void GamepadThread()", "// ════════════════════════════════════════════════════════════════════\n//  Server Driver Provider") + r'''
+static void Reset(int which){
+    scenario=which;roundNo=epochCounter=retired=0;inputs.clear();motors.clear();
+    g_padRoute=vrfusion::PadRoute{};Request(0);g_running=true;g_activePadSlot=-1;g_lastPadMask=0;Pulse();
+}
+static bool Nonzero(int round,int slot){for(auto m:motors)if(m.round==round&&m.slot==slot&&(m.left||m.right))return true;return false;}
+static bool Neutral(int round,int slot){for(auto m:motors)if(m.round==round&&m.slot==slot&&!m.left&&!m.right)return true;return false;}
+static void Expect(int round,int input,int status,std::uint32_t mask){
+    const auto v=inputs.at(static_cast<std::size_t>(round));
+    assert(v.slot==input&&v.status==status&&v.mask==mask);
+    assert(v.buttons==(input<0?0:XINPUT_GAMEPAD_A));
+}
+int main(){
+    Reset(0);GamepadThread();
+    assert(inputs.size()==5&&retired==1);
+    Expect(0,0,0,1);Expect(1,0,0,1);assert(Nonzero(1,0));
+    Expect(2,-1,-1,0);assert(Neutral(2,0)&&!Nonzero(2,0)&&!Nonzero(2,1));
+    Expect(3,1,1,1);assert(Neutral(3,1)&&!Nonzero(3,1));
+    Expect(4,1,1,1);assert(Nonzero(4,1));
+    Reset(1);GamepadThread();
+    assert(inputs.size()==5&&retired==1);
+    Expect(0,-1,-1,0);assert(!Nonzero(0,0)&&!Nonzero(0,1));
+    Expect(1,0,0,1);assert(Neutral(1,0)&&!Nonzero(1,0));
+    Expect(2,0,0,1);assert(Nonzero(2,0));
+    Reset(2);GamepadThread();
+    assert(inputs.size()==5&&retired==1);
+    Expect(0,0,0,1);Expect(1,0,0,1);assert(Nonzero(1,0));
+    Expect(2,-1,0,1);assert(Neutral(2,0)&&!Nonzero(2,0));
+    Expect(3,0,0,1);assert(Nonzero(3,0));
+}
+'''
+
+
 class DriverPoseTests(unittest.TestCase):
+    def test_gamepad_request_generation_ownership(self):
+        compiler = os.environ.get("CXX") or next(
+            (path for name in ("g++", "clang++", "cl") if (path := shutil.which(name))), None)
+        if compiler is None:
+            self.skipTest("C++17 compiler required")
+        msvc = Path(compiler).stem.lower() in ("cl", "clang-cl")
+        with tempfile.TemporaryDirectory(prefix="vrfusion-pad-route-") as temp:
+            path = Path(temp)
+            source = path / "pad-route-fixture.cpp"
+            source.write_text(gamepad_route_fixture, encoding="utf-8")
+            binary = path / ("pad-route-fixture.exe" if os.name == "nt" else "pad-route-fixture")
+            if msvc:
+                flags = ["/nologo", "/W4", "/WX", "/std:c++17", "/EHsc", "/utf-8", f"/I{root / 'driver_vrfusion/src'}", str(source), f"/Fe:{binary}"]
+            else:
+                flags = ["-std=c++17", "-Wall", "-Wextra", "-Werror", "-pedantic", "-pthread",
+                         "-I", str(root / "driver_vrfusion/src"), str(source), "-o", str(binary)]
+            subprocess.run([compiler, *flags], cwd=path, check=True, timeout=60)
+            subprocess.run([binary], cwd=path, check=True, timeout=10)
+
     def test_native_copy_device_loss_evidence_wiring(self):
         producer=(root/"driver_vrfusion/src/gpu_stream_producer.h").read_text(encoding="utf-8")
         copy=producer[producer.index("    bool Copy(ID3D11DeviceContext* ctx"):]
@@ -2415,12 +2524,18 @@ class DriverPoseTests(unittest.TestCase):
         self.assertIn("g_padRoute.Authorizes(request,GetTickCount64())",command)
         self.assertIn("vrfusion::CapturePadButton(g_padMap",command)
         haptic_clear = gamepad[gamepad.index("if (foundSlot != lastSlot || observedLoss)"):
-                              gamepad.index("g_activePadSlot.store(foundSlot)")]
+                              gamepad.index("const XINPUT_STATE neutral{};")]
         self.assertIn("std::lock_guard<std::mutex> lk(g_hapticMutex)",haptic_clear)
         for cleared in ("g_hapticLeftAmp.store(0.0f)", "g_hapticRightAmp.store(0.0f)",
                         "g_hapticLeftEndMs.store(0)", "g_hapticRightEndMs.store(0)"):
             self.assertIn(cleared,haptic_clear)
         self.assertLess(gamepad.index("observedLoss=true"),gamepad.index(haptic_clear))
+        gate = gamepad.index("if(g_running&&g_padRoute.Current(routePoll))")
+        self.assertLess(gamepad.index("NewOpaqueDriverEpoch()"),gate)
+        self.assertLess(gate,gamepad.index("g_activePadSlot.store(foundSlot)"))
+        self.assertLess(gamepad.index("g_activePadSlot.store(foundSlot)"),gamepad.index("PublishGamepadInputs(neutral,-1)"))
+        self.assertIn("foundSlot=-1;mask=0;state={};observedLoss=true;",gamepad)
+        self.assertIn("routePoll.generation!=lastRequestGeneration",gamepad)
         self.assertIn("if (foundSlot >= 0 && !observedLoss)",gamepad)
         self.assertLess(gamepad.index("if (foundSlot >= 0 && !observedLoss)"),
                         gamepad.index("motorOutput.Update(foundSlot, curL, curR, sendMotors, observedLoss)"))

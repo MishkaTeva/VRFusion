@@ -4726,7 +4726,8 @@ static void RetireGamepadInputs() {
 static void GamepadThread() {
     vrfusion::MotorOutput motorOutput;
     int lastSlot = -1;
-    int lastReqSlot = g_xinputSlot.load();
+    uint64_t lastRequestGeneration;
+    {std::lock_guard<std::mutex> lock(g_padRouteMutex);lastRequestGeneration=g_padRoute.BeginPoll().generation;}
     auto nextRescan = std::chrono::steady_clock::time_point{};
     auto sendMotors = [](int slot, std::uint16_t left, std::uint16_t right) {
         XINPUT_VIBRATION vib{};
@@ -4739,12 +4740,13 @@ static void GamepadThread() {
         {std::lock_guard<std::mutex> routeLock(g_padRouteMutex);routePoll=g_padRoute.BeginPoll();}
         const int reqSlot = routePoll.req;
         const auto pollNow = std::chrono::steady_clock::now();
-        if (reqSlot != lastReqSlot) {
-            lastReqSlot = reqSlot;
+        const bool requestChanged=routePoll.generation!=lastRequestGeneration;
+        if (requestChanged) {
+            lastRequestGeneration=routePoll.generation;
             nextRescan = pollNow;
         }
         int foundSlot = -1;
-        bool observedLoss=false;
+        bool observedLoss=requestChanged;
         XINPUT_STATE state{};
         if (lastSlot >= 0 && (reqSlot < 0 || reqSlot == lastSlot)) {
             if (XInputGetState(static_cast<DWORD>(lastSlot), &state) == ERROR_SUCCESS) {
@@ -4773,18 +4775,6 @@ static void GamepadThread() {
         // Revoke an observed loss/transition before any RNG, motor or input work.
         bool needsEpoch=false;
         {std::lock_guard<std::mutex> lock(g_padRouteMutex);needsEpoch=g_padRoute.PrepareObservation(routePoll,foundSlot,observedLoss,routeStamp);}
-        // A failed sticky poll is a motor ownership boundary even when
-        // immediate rescan finds the same numeric slot.
-        if (foundSlot != lastSlot || observedLoss) {
-            std::lock_guard<std::mutex> lk(g_hapticMutex);
-            g_hapticLeftAmp.store(0.0f);
-            g_hapticRightAmp.store(0.0f);
-            g_hapticLeftEndMs.store(0);
-            g_hapticRightEndMs.store(0);
-            lastSlot = foundSlot;
-        }
-        g_activePadSlot.store(foundSlot);
-
         std::uint16_t curL = 0, curR = 0;
         uint32_t mask = 0;
         if (foundSlot >= 0) {
@@ -4805,19 +4795,44 @@ static void GamepadThread() {
             if (b & XINPUT_GAMEPAD_DPAD_RIGHT) mask |= (1u << 13);
             if (state.Gamepad.bLeftTrigger > 120) mask |= (1u << 14);
             if (state.Gamepad.bRightTrigger > 120) mask |= (1u << 15);
-            g_lastPadMask.store(mask);
-        } else {
-            g_lastPadMask.store(0);
         }
 
         // A failed sticky-slot poll invalidates the old route even if this
         // iteration immediately rescans and sees the same numeric slot.
         std::string epoch;
         if(needsEpoch) {try {epoch=NewOpaqueDriverEpoch();} catch (...) {}}
-        {std::lock_guard<std::mutex> lock(g_padRouteMutex);if(g_running)g_padRoute.Observe(routePoll,foundSlot,mask,observedLoss,routeStamp,epoch);}
+        {
+            std::lock_guard<std::mutex> lock(g_padRouteMutex);
+            if(g_running&&g_padRoute.Current(routePoll)) {
+                g_padRoute.Observe(routePoll,foundSlot,mask,observedLoss,routeStamp,epoch);
+            } else {
+                // The native read/RNG may have crossed a new request, even
+                // A->B->A. Discard its input, status and motor intent together.
+                foundSlot=-1;mask=0;state={};observedLoss=true;
+                lastRequestGeneration=g_padRoute.BeginPoll().generation;
+                nextRescan={};
+            }
+            g_activePadSlot.store(foundSlot);g_lastPadMask.store(mask);
+        }
 
-        // Even a failed poll has a meaningful neutral input state.
-        PublishGamepadInputs(state, foundSlot);
+        // A failed sticky poll or changed request generation is a motor
+        // ownership boundary even when the numeric slot has not changed.
+        if (foundSlot != lastSlot || observedLoss) {
+            std::lock_guard<std::mutex> lk(g_hapticMutex);
+            g_hapticLeftAmp.store(0.0f);
+            g_hapticRightAmp.store(0.0f);
+            g_hapticLeftEndMs.store(0);
+            g_hapticRightEndMs.store(0);
+            lastSlot = foundSlot;
+        }
+
+        // A newly observed request generation starts with neutral input, even
+        // for the same slot. A discarded poll is already neutral. Native
+        // writes are outside the route lock; a later request cannot recall
+        // a publication which this poll has already committed.
+        const XINPUT_STATE neutral{};
+        if(requestChanged||foundSlot<0)PublishGamepadInputs(neutral,-1);
+        else PublishGamepadInputs(state, foundSlot);
 
         // Never send a nonzero pulse in the observed-loss iteration, even
         // if a new event arrived after clearing the previous pending state.
