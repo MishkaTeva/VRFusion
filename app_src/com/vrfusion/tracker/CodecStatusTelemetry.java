@@ -30,6 +30,8 @@ final class CodecStatusTelemetry {
                 support = Support.UNKNOWN;
             }
         }
+        Support support() { return support; }
+        double maximum() { return max; }
         String fields(String codec, boolean uhd) {
             if (support == Support.UNKNOWN) return "";
             String result = ";" + codec + (uhd ? "_4K" : "") + "_DECODE=" + (support == Support.YES ? 1 : 0);

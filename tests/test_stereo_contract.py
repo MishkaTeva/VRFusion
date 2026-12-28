@@ -221,7 +221,7 @@ class HudContractTest(unittest.TestCase):
         preview = java_block(self.java, r"class\s+CalibrationPreview\s+extends\s+View")
         self.assertIn("if(!hasWindowFocus)clearOwnAlignment();", preview)
         dialog = self.method("showSettingsDialog")
-        self.assertIn("dialog.setOnDismissListener(d->{panel.hideAlignment();", dialog)
+        self.assertIn("dialog.setOnDismissListener(d->{panel.clearCodecAdvertisementView();panel.hideAlignment();", dialog)
         self.assertIn("panel.hideAlignment();view.setPadding(l,t,r,b);", dialog)
         self.assertIn("alignmentVisible=false;", self.method("hideAlignment"))
 
@@ -290,7 +290,7 @@ class HudContractTest(unittest.TestCase):
         previous = self.method("makeCurrentActivity")
         self.assertLess(previous.index("previous.cancelGyroRestDiagnostic()"), previous.index("activeMainActivity=this"))
         dialog = self.method("showSettingsDialog")
-        self.assertIn("if(!hasFocus&&settingsDialog==dialog&&settingsPanel==panel)cancelGyroRestDiagnostic()", dialog)
+        self.assertIn("if(!hasFocus&&settingsDialog==dialog&&settingsPanel==panel){cancelLocalCodecAdvertisement();cancelGyroRestDiagnostic();}", dialog)
         self.assertIn("if(settingsDialog==dialog){if(settingsPanel==panel)cancelGyroRestDiagnostic();elsepanel.clearGyroRestView();settingsDialog=null;settingsPanel=null;}", dialog)
         self.assertIn("removeOnWindowFocusChangeListener(gyroFocus)", dialog)
 
@@ -395,6 +395,152 @@ class HudContractTest(unittest.TestCase):
             self.assertIn("%1$+.1f",catalog["cable_turn_value"])
         self.assertIn("not cable twist",catalogs[0]["cable_turn_hint"])
         self.assertIn("drift",catalogs[0]["cable_turn_hint"])
+
+    def test_local_codec_advertisement_adapter_preserves_legacy_and_no_names(self):
+        codec = source(ROOT / "app_src/com/vrfusion/tracker/AndroidCodecCapabilities.java")
+        hdr = source(ROOT / "app_src/com/vrfusion/tracker/AndroidHdrCapabilities.java")
+        service = source(ROOT / "app_src/com/vrfusion/tracker/VRFusionService.java")
+        legacy, local_and_survey = codec.split("static LocalCodecAdvertisement.Report inspectLocal(Context context)", 1)
+        local, survey = local_and_survey.split("private static CodecStatusTelemetry.Survey survey(", 1)
+        for hevc, uhd, mime in (("false", "false", "H264"), ("false", "true", "H264"),
+                                ("true", "false", "HEVC"), ("true", "true", "HEVC")):
+            self.assertIn(f'survey(infos, {hevc}, {uhd}, true).fields("{mime}", {uhd})', legacy)
+            self.assertIn(f'Rate.fromSurvey(survey(infos, {hevc}, {uhd}, false))', local)
+        self.assertIn("Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q", local)
+        self.assertIn("if (infos != null)", local)
+        self.assertIn("AndroidHdrCapabilities.inspectLocalHardwareHevc(", local)
+        self.assertIn("AndroidHdrCapabilities.inspectLocalP81()", local)
+        self.assertIn("DisplayTypes.fromReported(AndroidHdrCapabilities.displayTypes(context))", local)
+        self.assertNotIn("inspectDolbyDecoders", local)
+        self.assertNotIn("getName()", local)
+        self.assertNotIn("Log.", local)
+        self.assertIn('if (logExistingServiceDetails) Log.i("VRFusionCodecCaps", info.getName()', survey)
+        self.assertIn("surveyP81(null, true)", hdr)
+        self.assertIn("surveyP81(config, true).best", hdr)
+        self.assertIn("retainDecoderName ? info.getName() : null", hdr)
+        self.assertIn("if (!retainDecoderName && (!Double.isFinite(maximum) || !Float.isFinite(rate)))", hdr)
+        p81 = hdr.split("static LocalCodecAdvertisement.Rate inspectLocalP81()", 1)[1].split(
+            "static P81Candidate findP81Decoder", 1)[0]
+        self.assertIn("surveyP81(null, false)", p81)
+        self.assertNotIn("getName()", p81)
+        self.assertNotIn("Log.", p81)
+        h = hdr.split("static HdrStatusTelemetry.DecoderCapabilities inspectHardwareHevc", 1)[1]
+        self.assertNotIn("getName()", h)
+        self.assertNotIn("Log.", h)
+        self.assertIn("!logExistingServiceDetails && (types == null || types.length == 0)", survey)
+        self.assertIn("!logExistingServiceDetails && (candidate == null || candidate.trim().isEmpty())", survey)
+        self.assertIn("if (logExistingServiceDetails) break;", survey)
+        self.assertIn("!retainDecoderName && (types == null || types.length == 0)", hdr)
+        self.assertIn("!retainDecoderName && (type == null || type.trim().isEmpty())", hdr)
+        self.assertIn("!retainDecoderName && profile.profile <= 0", hdr)
+        self.assertIn("return inspectHardwareHevc(width, height, false)", h)
+        self.assertIn("return inspectHardwareHevc(width, height, true)", h)
+        self.assertIn("localStrictMetadata && (types == null || types.length == 0)", h)
+        self.assertIn("localStrictMetadata && (type == null || type.trim().isEmpty())", h)
+        self.assertIn("if (!localStrictMetadata) break;", h)
+        self.assertIn("localStrictMetadata && profile.profile <= 0", h)
+        self.assertIn("getDisplay(Display.DEFAULT_DISPLAY)", hdr)
+        for text in (codec, hdr):
+            self.assertNotRegex(text, r"MediaCodec\s*\.\s*create")
+            self.assertNotIn(".configure(", text)
+        self.assertIn("AndroidCodecCapabilities.inspect()", service)
+        self.assertIn("AndroidHdrCapabilities.inspectP81()", service)
+        self.assertNotIn("AndroidCodecCapabilities.inspectLocal(", service)
+
+    def test_local_codec_advertisement_explicit_single_worker_and_scope(self):
+        compact = re.sub(r"\s+", "", self.java)
+        self.assertEqual(compact.count("codecRead.setOnClickListener(v->beginCodecAdvertisement());"), 1)
+        self.assertEqual(compact.count("AndroidCodecCapabilities.inspectLocal(app)"), 1)
+        self.assertEqual(compact.count("task.worker.start();"), 1)
+        self.assertIn("privatestaticfinalLocalCodecAdvertisement.FlightCODEC_ADVERTISEMENT_FLIGHT=", compact)
+        worker = java_block(self.java, r"class\s+CodecAdvertisementTask")
+        self.assertIn("finalThreadworker;", worker)
+        self.assertIn("volatileTerminalterminal;", worker)
+        self.assertIn("finally{terminal=newTerminal(reading,SystemClock.elapsedRealtime());}", worker)
+        self.assertNotRegex(worker, r"MainActivity|runOnUiThread|postDelayed|Log\.|newVideoWorker|MediaCodec\.create")
+        allowed = self.method("codecAdvertisementAllowed")
+        for required in ("Looper.myLooper()==android.os.Looper.getMainLooper()", "isAlive(MainActivity.this)",
+                         "videoResumed", "settingsPanel==this", "settingsDialog==dialog", "dialog.isShowing()",
+                         "window.getDecorView().hasWindowFocus()", "cameraDialog==null", "codecRead.isShown()",
+                         "!VRFusionService.trackingBusy()", "!VIDEO_REQUESTS.wanted()",
+                         "VIDEO_REQUESTS.buttonAction(VRFusionService.isServiceActive)==ButtonAction.START",
+                         "currentVideo(worker)&&worker.connectedPeer==0", "!VIDEO.isQuarantined()", "!UPDATES.busy()"):
+            self.assertIn(required, allowed)
+        scope = java_block(self.java, r"class\s+CodecAdvertisementScope")
+        for required in ("owner=newObject()", "worker=videoWorker", "holder=videoHolder", "surface=renderSurface",
+                         "codecScope==this&&codecAdvertisementAllowed()", "worker==videoWorker",
+                         "holder==videoHolder", "surface==renderSurface"):
+            self.assertIn(required, scope)
+        begin = self.method("beginCodecAdvertisement")
+        self.assertIn("if(!codecAdvertisementAllowed()||CODEC_ADVERTISEMENT_FLIGHT.busy())return;", begin)
+        self.assertIn("CODEC_ADVERTISEMENT_FLIGHT.begin(scope.owner,now)", begin)
+        self.assertLess(begin.index("activeCodecAdvertisementTask=task"), begin.index("task.worker.start()"))
+        self.assertLess(begin.index("if(!scope.current())"), begin.index("task.worker.start()"))
+        self.assertIn("if(task==null||!task.worker.isAlive())", begin)
+        self.assertIn("complete(ticket,scope.owner,ended,ended,false,null)", begin)
+        reaper = self.method("reconcileLocalCodecAdvertisement")
+        self.assertIn("if(task==null||task.worker.isAlive())return;", reaper)
+        self.assertLess(reaper.index("task.worker.isAlive()"), reaper.index("CODEC_ADVERTISEMENT_FLIGHT.complete"))
+        self.assertLess(reaper.index("panel.ownsCodecAdvertisement(task)"), reaper.index("CODEC_ADVERTISEMENT_FLIGHT.complete"))
+        self.assertIn("terminal==null?-1L:terminal.finishedAt", reaper)
+        self.assertIn("if(eligible)panel.finishCodecAdvertisement(task,report,now);", reaper)
+        self.assertEqual(self.hud.count("reconcileLocalCodecAdvertisement();"), 1)
+        cancel = self.method("clearCodecAdvertisementView")
+        self.assertIn("CODEC_ADVERTISEMENT_FLIGHT.cancel(task.ticket)", cancel)
+        self.assertIn("codecTask=null;codecScope=null;codecCollecting=false;", cancel)
+        self.assertNotRegex(cancel, r"complete\(|activeCodecAdvertisementTask=|join\(|interrupt\(")
+        reconcile = self.method("reconcileCodecAdvertisement")
+        self.assertIn("CODEC_ADVERTISEMENT_FLIGHT.current(codecTask.ticket,codecScope.owner,SystemClock.elapsedRealtime(),true)", reconcile)
+        self.assertIn("codecRead.setEnabled(codecAdvertisementAllowed()&&!CODEC_ADVERTISEMENT_FLIGHT.busy())", reconcile)
+        finish = self.method("finishCodecAdvertisement")
+        self.assertEqual(finish.count("ownsCodecAdvertisement(task)"), 2)
+        self.assertIn("now<handoffAt||now<task.startedAt||now-task.startedAt>LocalCodecAdvertisement.MAX_AGE_MS", finish)
+        self.assertLess(finish.index("now-task.startedAt"), finish.index("codecReport.setText(formatted)"))
+        for body in (worker,allowed,scope,begin,reaper,cancel,reconcile,finish):
+            self.assertNotRegex(body, r"sendUdp|SharedPreferences|startService|requestPermissions|setFrameRate|"
+                                     r"SensorManager|Audio|postDelayed|\.join\(|\.interrupt\(|newVideoWorker")
+        self.assertNotIn("beginCodecAdvertisement()", self.hud)
+
+    def test_local_codec_advertisement_lifecycle_and_fixed_localized_rows(self):
+        for name in ("buildStereoVRUI","surfaceCreated","surfaceChanged","surfaceDestroyed","startVideoReceiver",
+                     "stopVideoReceiver","explicitVideoStart","toggleTrackingService","makeCurrentActivity",
+                     "onPause","onStop","onDestroy","videoFormatChanged","videoCodecChanged",
+                     "openAvailableUpdate","presentUpdateState","checkForUpdatesAsync"):
+            self.assertIn("cancelLocalCodecAdvertisement()", self.method(name), name)
+        self.assertLess(self.method("makeCurrentActivity").index("previous.cancelLocalCodecAdvertisement()"),
+                        self.method("makeCurrentActivity").index("activeMainActivity=this"))
+        self.assertLess(self.method("startVideoReceiver").index("cancelLocalCodecAdvertisement()"),
+                        self.method("startVideoReceiver").index("newVideoWorker("))
+        self.assertIn("if(activePeer!=0||trackingEpoch!=null)cancelLocalCodecAdvertisement();", self.hud)
+        self.assertIn("if(connected||quarantined)cancelLocalCodecAdvertisement();", self.method("updateVideoStatus"))
+        self.assertIn("if(startButtonAction!=ButtonAction.START)cancelLocalCodecAdvertisement();",self.method("updateStartButton"))
+        self.assertIn("reconcileCodecAdvertisement()",self.method("refreshSwitchStates"))
+        dialog=self.method("showSettingsDialog")
+        self.assertIn("if(!hasFocus&&settingsDialog==dialog&&settingsPanel==panel){cancelLocalCodecAdvertisement();",dialog)
+        self.assertIn("dialog.setOnDismissListener(d->{panel.clearCodecAdvertisementView();",dialog)
+        formatter=java_block(self.java,r"String\s+formatCodecAdvertisement\([^)]*\)")
+        for field in ("h264Stream","h264Uhd","hevcStream","hevcUhd","main10","hdr10Plus","p81",
+                      "display.dolbyVision","display.hdr10","display.hlg","display.hdr10Plus","display.other"):
+            self.assertIn("report."+field,formatter)
+        self.assertEqual(formatter.count("codecAdvertisementRow("),12)
+        self.assertNotRegex(formatter,r"getName|Build\.|getDevice|SharedPreferences|sendUdp")
+        import xml.etree.ElementTree as ET
+        catalogs=[]
+        for locale in ("values","values-ru"):
+            root=ET.parse(ROOT/"app_src/res"/locale/"strings.xml").getroot()
+            matches=[(x.attrib["name"],x.text) for x in root.findall("string")
+                     if x.attrib["name"].startswith("codec_advertisement_")]
+            self.assertEqual(len(matches),len(dict(matches)))
+            catalogs.append(dict(matches))
+        self.assertEqual(catalogs[0].keys(),catalogs[1].keys())
+        self.assertEqual(len(catalogs[0]),27)
+        for catalog in catalogs:
+            self.assertIn("%1$s",catalog["codec_advertisement_rate"])
+            self.assertIn("%2$.4g",catalog["codec_advertisement_rate"])
+            self.assertEqual(catalog["codec_advertisement_row"],"%1$s: %2$s")
+            self.assertTrue(all(catalog.values()))
+        self.assertIn("not tested",catalogs[0]["codec_advertisement_hint"])
+        self.assertIn("does not prove",catalogs[0]["codec_advertisement_hint"])
 
     def test_brightness_order(self):
         self.assertLess(self.hud.index("updateStillnessDimmer(hasVideo);"), self.hud.index("syncBrightness(hasVideo);"))

@@ -73,7 +73,7 @@ final class AndroidHdrCapabilities {
         boolean unknown;
     }
 
-    private static P81Survey surveyP81(DolbyP81Config config) {
+    private static P81Survey surveyP81(DolbyP81Config config, boolean retainDecoderName) {
         P81Survey result = new P81Survey();
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) { result.unknown = true; return result; }
         final int width = StereoGeometry.STREAM_WIDTH, height = StereoGeometry.STREAM_HEIGHT;
@@ -85,7 +85,14 @@ final class AndroidHdrCapabilities {
             try {
                 if (info == null) { result.unknown = true; continue; }
                 if (info.isEncoder()) continue;
-                for (String type : info.getSupportedTypes()) {
+                String[] types = info.getSupportedTypes();
+                if (!retainDecoderName && (types == null || types.length == 0)) {
+                    result.unknown = true; continue;
+                }
+                for (String type : types) {
+                    if (!retainDecoderName && (type == null || type.trim().isEmpty())) {
+                        result.unknown = true; continue;
+                    }
                     if (!MediaFormat.MIMETYPE_VIDEO_DOLBY_VISION.equalsIgnoreCase(type)) continue;
                     if (info.isSoftwareOnly()) continue;
                     if (!info.isHardwareAccelerated()) { result.unknown = true; continue; }
@@ -96,7 +103,9 @@ final class AndroidHdrCapabilities {
                     }
                     if (!video.isSizeSupported(width, height)) continue;
                     for (MediaCodecInfo.CodecProfileLevel profile : caps.profileLevels) {
-                        if (profile == null) { result.unknown = true; continue; }
+                        if (profile == null || (!retainDecoderName && profile.profile <= 0)) {
+                            result.unknown = true; continue;
+                        }
                         if (profile.profile != MediaCodecInfo.CodecProfileLevel.DolbyVisionProfileDvheSt) continue;
                         int advertisedLevel = DolbyP81Config.levelId(profile.level);
                         if (advertisedLevel == 0) { result.unknown = true; continue; }
@@ -106,13 +115,22 @@ final class AndroidHdrCapabilities {
                         // Round down to a float accepted by MediaFormat without overstating capability.
                         float rate = config == null ? (float)maximum : config.fps;
                         if (rate > maximum && config == null) rate = Math.nextDown(rate);
-                        if (!(rate > 0) || rate > maximum || !video.areSizeAndRateSupported(width,height,rate)) continue;
+                        if (!retainDecoderName && (!Double.isFinite(maximum) || !Float.isFinite(rate))) {
+                            result.unknown = true; continue;
+                        }
+                        if (!(rate > 0) || rate > maximum || !video.areSizeAndRateSupported(width,height,rate)) {
+                            // A matching advertised profile/size with an inconclusive rate
+                            // cannot prove absence in the local card. Preserve the old wire gate.
+                            if (!retainDecoderName) result.unknown = true;
+                            continue;
+                        }
                         MediaFormat format = MediaFormat.createVideoFormat(type,width,height);
                         format.setInteger(MediaFormat.KEY_PROFILE,MediaCodecInfo.CodecProfileLevel.DolbyVisionProfileDvheSt);
                         format.setInteger(MediaFormat.KEY_LEVEL, config == null ? profile.level : DolbyP81Config.androidLevel(config.levelId));
                         format.setFloat(MediaFormat.KEY_FRAME_RATE,rate);
                         if (!caps.isFormatSupported(format)) { result.unknown = true; continue; }
-                        if (result.best == null || rate > result.best.maximum) result.best = new P81Candidate(info.getName(),rate);
+                        if (result.best == null || rate > result.best.maximum)
+                            result.best = new P81Candidate(retainDecoderName ? info.getName() : null,rate);
                     }
                 }
             } catch (RuntimeException unavailableCodec) { result.unknown = true; }
@@ -121,10 +139,19 @@ final class AndroidHdrCapabilities {
     }
 
     static String inspectP81() {
-        P81Survey result = surveyP81(null);
+        P81Survey result = surveyP81(null, true);
         if (result.best == null) return result.unknown ? "" : ";DOVI_P81_DECODE=0";
         return ";DOVI_P81_DECODE=1;DOVI_P81_MAX_FPS="
                 + java.math.BigDecimal.valueOf(result.best.maximum).toPlainString();
+    }
+
+    /** Local advertisement only; never obtain/release a decoder or return its name. */
+    static LocalCodecAdvertisement.Rate inspectLocalP81() {
+        P81Survey result = surveyP81(null, false);
+        if (result.best == null) return new LocalCodecAdvertisement.Rate(
+                result.unknown ? LocalCodecAdvertisement.Support.UNKNOWN : LocalCodecAdvertisement.Support.NO,
+                Double.NaN);
+        return new LocalCodecAdvertisement.Rate(LocalCodecAdvertisement.Support.YES, result.best.maximum);
     }
 
     static P81Candidate findP81Decoder(Context context, DolbyP81Config config) {
@@ -133,7 +160,7 @@ final class AndroidHdrCapabilities {
         boolean display = false;
         if (types != null) for (int type : types) if (type == Display.HdrCapabilities.HDR_TYPE_DOLBY_VISION) display = true;
         if (!display) return null;
-        return surveyP81(config).best;
+        return surveyP81(config, true).best;
     }
 
     /** Diagnostic only: ordinary hardware video/dolby-vision profiles, never opens a decoder. */
@@ -217,6 +244,15 @@ final class AndroidHdrCapabilities {
     }
 
     static HdrStatusTelemetry.DecoderCapabilities inspectHardwareHevc(int width, int height) {
+        return inspectHardwareHevc(width, height, false);
+    }
+
+    static HdrStatusTelemetry.DecoderCapabilities inspectLocalHardwareHevc(int width, int height) {
+        return inspectHardwareHevc(width, height, true);
+    }
+
+    private static HdrStatusTelemetry.DecoderCapabilities inspectHardwareHevc(int width, int height,
+            boolean localStrictMetadata) {
         HdrStatusTelemetry.DecoderSurvey survey = new HdrStatusTelemetry.DecoderSurvey();
         MediaCodecInfo[] infos;
         try {
@@ -235,10 +271,17 @@ final class AndroidHdrCapabilities {
                 }
                 if (info.isEncoder()) continue;
                 String hevcType = null;
-                for (String type : info.getSupportedTypes()) {
-                    if (MediaFormat.MIMETYPE_VIDEO_HEVC.equalsIgnoreCase(type)) {
+                String[] types = info.getSupportedTypes();
+                if (localStrictMetadata && (types == null || types.length == 0)) {
+                    survey.observe(UNKNOWN, UNKNOWN); continue;
+                }
+                for (String type : types) {
+                    if (localStrictMetadata && (type == null || type.trim().isEmpty())) {
+                        survey.observe(UNKNOWN, UNKNOWN); continue;
+                    }
+                    if (hevcType == null && MediaFormat.MIMETYPE_VIDEO_HEVC.equalsIgnoreCase(type)) {
                         hevcType = type;
-                        break;
+                        if (!localStrictMetadata) break;
                     }
                 }
                 if (hevcType == null) continue;
@@ -269,7 +312,7 @@ final class AndroidHdrCapabilities {
                     continue;
                 }
                 for (MediaCodecInfo.CodecProfileLevel profile : capabilities.profileLevels) {
-                    if (profile == null) {
+                    if (profile == null || (localStrictMetadata && profile.profile <= 0)) {
                         survey.observe(UNKNOWN, UNKNOWN);
                         continue;
                     }

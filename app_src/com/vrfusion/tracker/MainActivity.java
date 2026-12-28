@@ -19,6 +19,7 @@ import java.util.ArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.IntConsumer;
 import java.util.function.IntSupplier;
+import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ActivityInfo;
 import android.graphics.Color;
@@ -57,6 +58,33 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     private static final String TAG = "VRFusionActivity";
     private static final int VIDEO_PORT = 6004;
     private static final AtomicBoolean POWER_DIAGNOSTICS_ACTIVE = new AtomicBoolean();
+    private static final LocalCodecAdvertisement.Flight CODEC_ADVERTISEMENT_FLIGHT = new LocalCodecAdvertisement.Flight();
+    // Main-looper ownership; the worker retains only app context and an opaque ticket.
+    private static CodecAdvertisementTask activeCodecAdvertisementTask;
+    private static final class CodecAdvertisementTask {
+        final Object owner;
+        final LocalCodecAdvertisement.Flight.Ticket ticket;
+        final long startedAt;
+        final Thread worker;
+        volatile Terminal terminal;
+        private static final class Terminal {
+            final LocalCodecAdvertisement.Report report;
+            final long finishedAt;
+            Terminal(LocalCodecAdvertisement.Report report, long finishedAt) {
+                this.report=report; this.finishedAt=finishedAt;
+            }
+        }
+        CodecAdvertisementTask(Context app, Object owner, LocalCodecAdvertisement.Flight.Ticket ticket, long startedAt) {
+            this.owner=owner; this.ticket=ticket; this.startedAt=startedAt;
+            worker=new Thread(() -> {
+                LocalCodecAdvertisement.Report reading=null;
+                try { reading=AndroidCodecCapabilities.inspectLocal(app); }
+                catch (RuntimeException unavailable) { reading=LocalCodecAdvertisement.Report.unknown(); }
+                finally { terminal=new Terminal(reading,SystemClock.elapsedRealtime()); }
+            }, "local-codec-advertisement");
+            worker.setDaemon(true);
+        }
+    }
     private UiStrings uiStrings;
 
     private String text(int id, Object... args) {
@@ -266,6 +294,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         retireCableTurn();
         wakeStillnessDimmer();
         clearVideoOutputNotice();
+        cancelLocalCodecAdvertisement();
         cancelGyroRestDiagnostic();
         if (getWindow() != null) {
             getWindow().getDecorView().setBackgroundColor(Color.BLACK);
@@ -291,6 +320,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             if (right - left != oldRight - oldLeft || bottom - top != oldBottom - oldTop) {
                 wakeStillnessDimmer();
                 clearVideoOutputNotice();
+                cancelLocalCodecAdvertisement();
                 cancelGyroRestDiagnostic();
                 clearAlignmentSchematic();
                 applyDisplaySettings();
@@ -862,6 +892,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         retireCableTurn();
         wakeStillnessDimmer();
         clearVideoOutputNotice();
+        cancelLocalCodecAdvertisement();
         cancelGyroRestDiagnostic();
         Intent intent = new Intent(this, VRFusionService.class);
         if (action == ButtonAction.STOP) {
@@ -896,6 +927,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     private void updateStartButton() {
         if (startBtn == null) return;
         startButtonAction = VIDEO_REQUESTS.buttonAction(VRFusionService.isServiceActive);
+        if (startButtonAction != ButtonAction.START) cancelLocalCodecAdvertisement();
         if (startButtonAction != ButtonAction.START && settingsPanel != null
                 && settingsPanel.gyroRestScope != null) cancelGyroRestDiagnostic();
         startBtn.setEnabled(startButtonAction != ButtonAction.STOPPING);
@@ -946,6 +978,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         // again before the next diagnostic callback or HUD poll.
         if ((activePeer != 0 || trackingEpoch != null) && settingsPanel != null
                 && settingsPanel.gyroRestScope != null) cancelGyroRestDiagnostic();
+        if (activePeer != 0 || trackingEpoch != null) cancelLocalCodecAdvertisement();
+        reconcileLocalCodecAdvertisement();
         boolean hasVideo = receivingVideo(now);
         boolean hasDecodedVideo = trackingEpoch != null && activePeer != 0 &&
                 activeSession.hasRecentOutputAfter(activePeer, now, trackingEpoch.startedAt);
@@ -1310,6 +1344,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         retireCableTurn();
         wakeStillnessDimmer();
         clearVideoOutputNotice();
+        cancelLocalCodecAdvertisement();
         cancelGyroRestDiagnostic();
         clearAlignmentSchematic();
         Surface next = holder.getSurface();
@@ -1336,6 +1371,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             retireCableTurn();
             wakeStillnessDimmer();
             clearVideoOutputNotice();
+            cancelLocalCodecAdvertisement();
             cancelGyroRestDiagnostic();
             clearAlignmentSchematic();
         }
@@ -1347,6 +1383,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         retireCableTurn();
         wakeStillnessDimmer();
         clearVideoOutputNotice();
+        cancelLocalCodecAdvertisement();
         cancelGyroRestDiagnostic();
         clearAlignmentSchematic();
         videoHolder = null;
@@ -1360,6 +1397,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         retireCableTurn();
         clearStillnessDimmer();
         clearVideoOutputNotice();
+        cancelLocalCodecAdvertisement();
         cancelGyroRestDiagnostic();
         clearAlignmentSchematic();
         // Retain the last negotiated geometry across Surface loss/resume. A later
@@ -1372,6 +1410,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         retireCableTurn();
         clearStillnessDimmer();
         clearVideoOutputNotice();
+        cancelLocalCodecAdvertisement();
         cancelGyroRestDiagnostic();
         clearAlignmentSchematic();
         VideoWorker old = videoWorker;
@@ -1427,6 +1466,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             activity.retireCableTurn();
             activity.wakeStillnessDimmer();
             activity.clearVideoOutputNotice();
+            activity.cancelLocalCodecAdvertisement();
             activity.cancelGyroRestDiagnostic();
             if (accepted) {
                 activity.clearAlignmentSchematic();
@@ -1447,6 +1487,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             if (!isAlive(this) || videoWorker != session || session.stopped() || !session.isCurrentPeer(peer)) return;
             wakeStillnessDimmer();
             clearVideoOutputNotice();
+            cancelLocalCodecAdvertisement();
             cancelGyroRestDiagnostic();
             clearAlignmentSchematic();
             if (videoSize.width == size.width && videoSize.height == size.height) return;
@@ -1460,6 +1501,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     void videoCodecChanged(VideoWorker session, long peer, String mime) {
         runOnUiThread(() -> {
             if (!currentVideo(session) || !session.isCurrentPeer(peer) || !mime.equals(session.mime())) return;
+            cancelLocalCodecAdvertisement();
             cancelGyroRestDiagnostic();
             clearAlignmentSchematic();
             String label = MediaFormat.MIMETYPE_VIDEO_HEVC.equals(mime) ? text(R.string.codec_hevc_long) : text(R.string.codec_avc);
@@ -1517,6 +1559,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         String mime = worker != null ? worker.mime() : null;
         boolean quarantined = VIDEO.isQuarantined();
         boolean connected = currentVideo(worker) && worker.connectedPeer != 0;
+        if (connected || quarantined) cancelLocalCodecAdvertisement();
         if ((connected || quarantined) && settingsPanel != null
                 && settingsPanel.gyroRestScope != null) cancelGyroRestDiagnostic();
         boolean submitted = connected && worker.hasRecentOutput(SystemClock.elapsedRealtime());
@@ -1735,6 +1778,28 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         if (settingsPanel != null) settingsPanel.hideAlignment();
     }
 
+    private void cancelLocalCodecAdvertisement() {
+        if (settingsPanel != null) settingsPanel.clearCodecAdvertisementView();
+    }
+
+    private void reconcileLocalCodecAdvertisement() {
+        if (!isAlive(this) || !videoResumed) return;
+        SettingsPanel panel=settingsPanel;
+        if(panel!=null)panel.reconcileCodecAdvertisement();
+        CodecAdvertisementTask task=activeCodecAdvertisementTask;
+        if(task==null||task.worker.isAlive())return;
+        // Only actual thread termination releases the process slot. A cancelled
+        // or expired worker may still be inside a vendor metadata call.
+        CodecAdvertisementTask.Terminal terminal=task.terminal;
+        boolean eligible=panel!=null&&panel.ownsCodecAdvertisement(task);
+        long now=SystemClock.elapsedRealtime();
+        LocalCodecAdvertisement.Report report=CODEC_ADVERTISEMENT_FLIGHT.complete(task.ticket,task.owner,
+                terminal==null?-1L:terminal.finishedAt,now,eligible,terminal==null?null:terminal.report);
+        activeCodecAdvertisementTask=null;
+        if(eligible)panel.finishCodecAdvertisement(task,report,now);
+        if(settingsPanel!=null)settingsPanel.reconcileCodecAdvertisement();
+    }
+
     private void cancelGyroRestDiagnostic() {
         // Revoke the exact visible result scope before native listener retirement.
         if (settingsPanel != null) settingsPanel.clearGyroRestView();
@@ -1901,10 +1966,14 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         // The Settings window, not the underlying Activity, must own focus.
         // Opening its own dialog naturally removes the Activity's focus.
         android.view.ViewTreeObserver.OnWindowFocusChangeListener gyroFocus = hasFocus -> {
-            if (!hasFocus && settingsDialog == dialog && settingsPanel == panel) cancelGyroRestDiagnostic();
+            if (!hasFocus && settingsDialog == dialog && settingsPanel == panel) {
+                cancelLocalCodecAdvertisement();
+                cancelGyroRestDiagnostic();
+            }
         };
         host.getViewTreeObserver().addOnWindowFocusChangeListener(gyroFocus);
         dialog.setOnDismissListener(d -> {
+            panel.clearCodecAdvertisementView();
             panel.hideAlignment();
             if (settingsDialog == dialog) {
                 if (settingsPanel == panel) cancelGyroRestDiagnostic();
@@ -2031,6 +2100,11 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         final TextView cableReport;
         final Button gyroRestButton, gyroRestCancel;
         final TextView gyroRestReport;
+        final Button codecRead, codecCancel;
+        final TextView codecReport;
+        private CodecAdvertisementScope codecScope;
+        private CodecAdvertisementTask codecTask;
+        private boolean codecCollecting;
         private GyroRestScope gyroRestScope;
         private boolean gyroRestCollecting;
         private boolean alignmentVisible;
@@ -2253,6 +2327,25 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
                 }
             });
 
+            addSection(controls, R.string.codec_advertisement_title);
+            addHint(controls, R.string.codec_advertisement_hint);
+            codecRead=createStyledButton(text(R.string.codec_advertisement_read),UI_CARD);
+            codecCancel=createStyledButton(text(R.string.codec_advertisement_cancel),UI_CARD);
+            codecReport=label(text(R.string.codec_advertisement_idle),12,UI_MUTED,false);
+            codecRead.setEnabled(false);
+            codecCancel.setEnabled(false);
+            LinearLayout codecActions=row();
+            addWeighted(codecActions,codecRead,1f);
+            addWeighted(codecActions,codecCancel,1f);
+            controls.addView(codecActions);
+            controls.addView(codecReport);
+            codecRead.setOnClickListener(v -> beginCodecAdvertisement());
+            codecCancel.setOnClickListener(v -> {
+                if(settingsPanel!=this||settingsDialog!=dialog||!dialog.isShowing())return;
+                clearCodecAdvertisementView();
+                codecReport.setText(text(R.string.codec_advertisement_cancelled));
+            });
+
             addSection(controls, R.string.gyro_rest_title);
             addHint(controls, R.string.gyro_rest_warning);
             addHint(controls, R.string.gyro_rest_scope_hint);
@@ -2416,6 +2509,141 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             parent.addView(adjustment.layout, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT));
         }
+        private boolean codecAdvertisementAllowed() {
+            Window window=dialog.getWindow();
+            VideoWorker worker=videoWorker;
+            return android.os.Looper.myLooper()==android.os.Looper.getMainLooper()
+                    &&isAlive(MainActivity.this)&&videoResumed&&settingsPanel==this
+                    &&settingsDialog==dialog&&dialog.isShowing()&&window!=null
+                    &&window.getDecorView().hasWindowFocus()&&cameraDialog==null&&codecRead.isShown()
+                    &&!VRFusionService.trackingBusy()&&!VIDEO_REQUESTS.wanted()
+                    &&VIDEO_REQUESTS.buttonAction(VRFusionService.isServiceActive)==ButtonAction.START
+                    &&(worker==null||(currentVideo(worker)&&worker.connectedPeer==0))
+                    &&!VIDEO.isQuarantined()&&!UPDATES.busy();
+        }
+
+        private final class CodecAdvertisementScope {
+            final Object owner=new Object();
+            final VideoWorker worker=videoWorker;
+            final SurfaceHolder holder=videoHolder;
+            final Surface surface=renderSurface;
+            boolean current() {
+                return codecScope==this&&codecAdvertisementAllowed()&&worker==videoWorker
+                        &&holder==videoHolder&&surface==renderSurface;
+            }
+        }
+
+        private void beginCodecAdvertisement() {
+            if(!codecAdvertisementAllowed()||CODEC_ADVERTISEMENT_FLIGHT.busy())return;
+            clearCodecAdvertisementView();
+            CodecAdvertisementScope scope=new CodecAdvertisementScope();
+            codecScope=scope;
+            long now=SystemClock.elapsedRealtime();
+            LocalCodecAdvertisement.Flight.Ticket ticket=CODEC_ADVERTISEMENT_FLIGHT.begin(scope.owner,now);
+            if(ticket==null){clearCodecAdvertisementView();return;}
+            CodecAdvertisementTask task=null;
+            try {
+                task=new CodecAdvertisementTask(getApplicationContext(),scope.owner,ticket,now);
+                codecTask=task;
+                activeCodecAdvertisementTask=task;
+                codecCollecting=true;
+                codecReport.setText(text(R.string.codec_advertisement_reading));
+                // No vendor query until the exact visible gesture and scope pass.
+                if(!scope.current())throw new IllegalStateException();
+                task.worker.start();
+            } catch (RuntimeException | OutOfMemoryError unavailable) {
+                CODEC_ADVERTISEMENT_FLIGHT.cancel(ticket);
+                if(task==null||!task.worker.isAlive()){
+                    long ended=SystemClock.elapsedRealtime();
+                    CODEC_ADVERTISEMENT_FLIGHT.complete(ticket,scope.owner,ended,ended,false,null);
+                    if(activeCodecAdvertisementTask==task)activeCodecAdvertisementTask=null;
+                }
+                clearCodecAdvertisementView();
+                codecReport.setText(text(R.string.codec_advertisement_unavailable));
+            }
+            reconcileCodecAdvertisement();
+        }
+
+        boolean ownsCodecAdvertisement(CodecAdvertisementTask task) {
+            return codecCollecting&&codecTask==task&&codecScope!=null&&codecScope.owner==task.owner
+                    &&codecScope.current();
+        }
+
+        void clearCodecAdvertisementView() {
+            CodecAdvertisementTask task=codecTask;
+            if(task!=null)CODEC_ADVERTISEMENT_FLIGHT.cancel(task.ticket);
+            boolean hadScope=codecScope!=null;
+            codecTask=null;codecScope=null;codecCollecting=false;
+            if(hadScope)codecReport.setText(text(R.string.codec_advertisement_idle));
+            codecCancel.setEnabled(false);
+        }
+
+        void reconcileCodecAdvertisement() {
+            if(codecScope!=null){
+                if(!codecScope.current()){
+                    clearCodecAdvertisementView();
+                } else if(codecCollecting&&!CODEC_ADVERTISEMENT_FLIGHT.current(codecTask.ticket,
+                        codecScope.owner,SystemClock.elapsedRealtime(),true)){
+                    clearCodecAdvertisementView();
+                    codecReport.setText(text(R.string.codec_advertisement_unavailable));
+                }
+            }
+            codecRead.setEnabled(codecAdvertisementAllowed()&&!CODEC_ADVERTISEMENT_FLIGHT.busy());
+            codecCancel.setEnabled(codecScope!=null);
+        }
+
+        void finishCodecAdvertisement(CodecAdvertisementTask task, LocalCodecAdvertisement.Report report, long handoffAt) {
+            if(!ownsCodecAdvertisement(task))return;
+            if(report==null){
+                clearCodecAdvertisementView();
+                codecReport.setText(text(R.string.codec_advertisement_unavailable));
+                return;
+            }
+            String formatted=formatCodecAdvertisement(report);
+            long now=SystemClock.elapsedRealtime();
+            if(!ownsCodecAdvertisement(task)||now<handoffAt||now<task.startedAt
+                    ||now-task.startedAt>LocalCodecAdvertisement.MAX_AGE_MS){
+                clearCodecAdvertisementView();
+                return;
+            }
+            codecCollecting=false;
+            codecTask=null; // completed snapshot stays only in this exact valid dialog
+            codecReport.setText(formatted);
+        }
+
+        private String codecAdvertisementSupport(LocalCodecAdvertisement.Support support) {
+            return text(support==LocalCodecAdvertisement.Support.YES?R.string.codec_advertisement_yes:
+                    support==LocalCodecAdvertisement.Support.NO?R.string.codec_advertisement_no:
+                            R.string.codec_advertisement_unknown);
+        }
+
+        private String codecAdvertisementRate(LocalCodecAdvertisement.Rate rate) {
+            String support=codecAdvertisementSupport(rate.support);
+            return rate.maximumFps==null?support:text(R.string.codec_advertisement_rate,support,rate.maximumFps);
+        }
+
+        private void codecAdvertisementRow(StringBuilder out, int label, String status) {
+            out.append('\n').append(text(R.string.codec_advertisement_row,text(label),status));
+        }
+
+        private String formatCodecAdvertisement(LocalCodecAdvertisement.Report report) {
+            StringBuilder out=new StringBuilder(text(R.string.codec_advertisement_snapshot));
+            codecAdvertisementRow(out,R.string.codec_advertisement_h264_stream,codecAdvertisementRate(report.h264Stream));
+            codecAdvertisementRow(out,R.string.codec_advertisement_h264_uhd,codecAdvertisementRate(report.h264Uhd));
+            codecAdvertisementRow(out,R.string.codec_advertisement_hevc_stream,codecAdvertisementRate(report.hevcStream));
+            codecAdvertisementRow(out,R.string.codec_advertisement_hevc_uhd,codecAdvertisementRate(report.hevcUhd));
+            codecAdvertisementRow(out,R.string.codec_advertisement_main10,codecAdvertisementSupport(report.main10));
+            codecAdvertisementRow(out,R.string.codec_advertisement_hdr10plus,codecAdvertisementSupport(report.hdr10Plus));
+            codecAdvertisementRow(out,R.string.codec_advertisement_p81,codecAdvertisementRate(report.p81));
+            out.append('\n').append(text(R.string.codec_advertisement_display));
+            codecAdvertisementRow(out,R.string.codec_advertisement_display_dv,codecAdvertisementSupport(report.display.dolbyVision));
+            codecAdvertisementRow(out,R.string.codec_advertisement_display_hdr10,codecAdvertisementSupport(report.display.hdr10));
+            codecAdvertisementRow(out,R.string.codec_advertisement_display_hlg,codecAdvertisementSupport(report.display.hlg));
+            codecAdvertisementRow(out,R.string.codec_advertisement_display_hdr10plus,codecAdvertisementSupport(report.display.hdr10Plus));
+            codecAdvertisementRow(out,R.string.codec_advertisement_display_other,codecAdvertisementSupport(report.display.other));
+            return out.toString();
+        }
+
         // This is an observed local eligibility check, not an exclusive
         // physical sensor/peer lock. Brief unobserved external transitions
         // cannot be established from the existing Activity status alone.
@@ -2579,6 +2807,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         void refreshSwitchStates() {
             reconcileAlignment();
             reconcileGyroRest();
+            reconcileCodecAdvertisement();
             refreshing = true;
             livePreview.setEnabled(receivingVideo(SystemClock.elapsedRealtime()));
             if (linkScale.isChecked() != linkRenderScale) linkScale.setChecked(linkRenderScale);
@@ -2704,6 +2933,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             previous.retireCableTurn();
             previous.clearStillnessDimmer();
             previous.clearVideoOutputNotice();
+            previous.cancelLocalCodecAdvertisement();
             previous.cancelGyroRestDiagnostic();
             previous.clearAlignmentSchematic();
             previous.stopVideoReceiver();
@@ -2741,6 +2971,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         clearStillnessDimmer();
         syncBrightness(false);
         clearVideoOutputNotice();
+        cancelLocalCodecAdvertisement();
         cancelGyroRestDiagnostic();
         // Identity consent is local and visible-session-only, never restored.
         VRFusionService.setInstallIdentitySharing(false);
@@ -2777,6 +3008,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         retireCableTurn();
         clearStillnessDimmer();
         clearVideoOutputNotice();
+        cancelLocalCodecAdvertisement();
         cancelGyroRestDiagnostic();
         super.onPause();
         videoResumed = false;
@@ -2797,6 +3029,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         retireCableTurn();
         clearStillnessDimmer();
         clearVideoOutputNotice();
+        cancelLocalCodecAdvertisement();
         cancelGyroRestDiagnostic();
         clearAlignmentSchematic();
         discoveryVisible = false;
@@ -3143,6 +3376,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         // Completion is consumed: stopping tracking or granting permission later
         // never opens a package installer without another explicit update tap.
         if (updateInstallBlocked(false)) return;
+        cancelLocalCodecAdvertisement();
         cancelGyroRestDiagnostic();
         try {
             Intent install = new Intent(Intent.ACTION_VIEW);
@@ -3156,6 +3390,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
 
     private void openAvailableUpdate() {
         if (!isAlive(this) || !videoResumed || UPDATES.busy()) return;
+        cancelLocalCodecAdvertisement();
         cancelGyroRestDiagnostic();
         long now = SystemClock.elapsedRealtime();
         if (!UPDATES.fresh(now)) {
@@ -3242,6 +3477,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             applyAvailableUpdate();
             return;
         }
+        cancelLocalCodecAdvertisement();
         applyAvailableUpdate();
         if (explicit) showCenteredNotice(text(R.string.update_checking));
         try { startUpdateCheck(currentAppVersionName()); }

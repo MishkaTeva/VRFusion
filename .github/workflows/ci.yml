@@ -312,6 +312,7 @@ jobs:
           app_src/com/vrfusion/tracker/DisplayRefreshTelemetry.java \
           app_src/com/vrfusion/tracker/HdrStatusTelemetry.java \
           app_src/com/vrfusion/tracker/CodecStatusTelemetry.java \
+          app_src/com/vrfusion/tracker/LocalCodecAdvertisement.java \
           app_src/com/vrfusion/tracker/DolbyDecoderTelemetry.java \
           app_src/com/vrfusion/tracker/DolbyP81Config.java \
           app_src/com/vrfusion/tracker/Hdr10PlusSeiProbe.java \
@@ -356,6 +357,7 @@ jobs:
         java -cp "$classes" com.vrfusion.tracker.DisplayRefreshTelemetryTest
         java -cp "$classes" com.vrfusion.tracker.HdrStatusTelemetryTest
         java -cp "$classes" com.vrfusion.tracker.CodecStatusTelemetryTest
+        java -cp "$classes" com.vrfusion.tracker.LocalCodecAdvertisementTest
         java -cp "$classes" com.vrfusion.tracker.DolbyDecoderTelemetryTest
         java -cp "$classes" com.vrfusion.tracker.DolbyP81ConfigTest
         java -cp "$classes" com.vrfusion.tracker.Hdr10PlusSeiProbeTest

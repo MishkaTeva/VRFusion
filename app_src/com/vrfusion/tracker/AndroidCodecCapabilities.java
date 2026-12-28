@@ -1,5 +1,6 @@
 package com.vrfusion.tracker;
 
+import android.content.Context;
 import android.media.MediaCodecInfo;
 import android.media.MediaCodecList;
 import android.media.MediaFormat;
@@ -21,11 +22,44 @@ final class AndroidCodecCapabilities {
         try { infos = new MediaCodecList(MediaCodecList.REGULAR_CODECS).getCodecInfos(); }
         catch (RuntimeException unavailable) { return ""; }
         if (infos == null) return "";
-        return survey(infos, false, false) + survey(infos, false, true)
-                + survey(infos, true, false) + survey(infos, true, true);
+        return survey(infos, false, false, true).fields("H264", false)
+                + survey(infos, false, true, true).fields("H264", true)
+                + survey(infos, true, false, true).fields("HEVC", false)
+                + survey(infos, true, true, true).fields("HEVC", true);
     }
 
-    private static String survey(MediaCodecInfo[] infos, boolean hevc, boolean uhd) {
+    /** Explicit local worker only. Read vendor metadata without opening a codec,
+     * looking up a decoder name or logging its identity. The default display
+     * is reported separately from codec support; neither is measured playback. */
+    static LocalCodecAdvertisement.Report inspectLocal(Context context) {
+        LocalCodecAdvertisement.Rate h264Stream = LocalCodecAdvertisement.Rate.UNKNOWN;
+        LocalCodecAdvertisement.Rate h264Uhd = LocalCodecAdvertisement.Rate.UNKNOWN;
+        LocalCodecAdvertisement.Rate hevcStream = LocalCodecAdvertisement.Rate.UNKNOWN;
+        LocalCodecAdvertisement.Rate hevcUhd = LocalCodecAdvertisement.Rate.UNKNOWN;
+        LocalCodecAdvertisement.Rate p81 = LocalCodecAdvertisement.Rate.UNKNOWN;
+        HdrStatusTelemetry.DecoderCapabilities hdr = HdrStatusTelemetry.DecoderCapabilities.UNKNOWN;
+        // API 29 is required for reliable advertised HW/SW classification.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            MediaCodecInfo[] infos = null;
+            try { infos = new MediaCodecList(MediaCodecList.REGULAR_CODECS).getCodecInfos(); }
+            catch (RuntimeException unavailable) { /* SDR rows remain unknown */ }
+            if (infos != null) {
+                h264Stream = LocalCodecAdvertisement.Rate.fromSurvey(survey(infos, false, false, false));
+                h264Uhd = LocalCodecAdvertisement.Rate.fromSurvey(survey(infos, false, true, false));
+                hevcStream = LocalCodecAdvertisement.Rate.fromSurvey(survey(infos, true, false, false));
+                hevcUhd = LocalCodecAdvertisement.Rate.fromSurvey(survey(infos, true, true, false));
+            }
+            hdr = AndroidHdrCapabilities.inspectLocalHardwareHevc(StereoGeometry.STREAM_WIDTH, StereoGeometry.STREAM_HEIGHT);
+            p81 = AndroidHdrCapabilities.inspectLocalP81();
+        }
+        return new LocalCodecAdvertisement.Report(h264Stream, h264Uhd, hevcStream, hevcUhd,
+                LocalCodecAdvertisement.hdrSupport(hdr.main10),
+                LocalCodecAdvertisement.hdrSupport(hdr.hdr10Plus), p81,
+                LocalCodecAdvertisement.DisplayTypes.fromReported(AndroidHdrCapabilities.displayTypes(context)));
+    }
+
+    private static CodecStatusTelemetry.Survey survey(MediaCodecInfo[] infos, boolean hevc, boolean uhd,
+            boolean logExistingServiceDetails) {
         CodecStatusTelemetry.Survey result = new CodecStatusTelemetry.Survey();
         String mime = hevc ? MediaFormat.MIMETYPE_VIDEO_HEVC : MediaFormat.MIMETYPE_VIDEO_AVC;
         int width = uhd ? 3840 : StereoGeometry.STREAM_WIDTH;
@@ -35,8 +69,18 @@ final class AndroidCodecCapabilities {
                 if (info == null) { result.observe(UNKNOWN, 0); continue; }
                 if (info.isEncoder()) continue;
                 String type = null;
-                for (String candidate : info.getSupportedTypes()) {
-                    if (mime.equalsIgnoreCase(candidate)) { type = candidate; break; }
+                String[] types = info.getSupportedTypes();
+                if (!logExistingServiceDetails && (types == null || types.length == 0)) {
+                    result.observe(UNKNOWN, 0); continue;
+                }
+                for (String candidate : types) {
+                    if (!logExistingServiceDetails && (candidate == null || candidate.trim().isEmpty())) {
+                        result.observe(UNKNOWN, 0); continue;
+                    }
+                    if (type == null && mime.equalsIgnoreCase(candidate)) {
+                        type = candidate;
+                        if (logExistingServiceDetails) break;
+                    }
                 }
                 if (type == null) continue;
                 boolean hardware = info.isHardwareAccelerated(), softwareOnly = info.isSoftwareOnly();
@@ -82,7 +126,7 @@ final class AndroidCodecCapabilities {
                 CodecStatusTelemetry.Support status = CodecStatusTelemetry.classify(hardware, softwareOnly,
                         size, surface, baseFormatSupported, common, profileSupported);
                 result.observe(status, maximum);
-                Log.i("VRFusionCodecCaps", info.getName() + " " + mime + " " + width + "x" + height
+                if (logExistingServiceDetails) Log.i("VRFusionCodecCaps", info.getName() + " " + mime + " " + width + "x" + height
                         + " hardware=" + hardware + " softwareOnly=" + softwareOnly + " size=" + size
                         + " maxFps=" + maximum + " colors=" + colors + " surfaceColor=" + surface
                         + " profiles=" + profiles + " commonProfiles=" + common
@@ -92,7 +136,7 @@ final class AndroidCodecCapabilities {
                 result.observe(UNKNOWN, 0);
             }
         }
-        return result.fields(hevc ? "HEVC" : "H264", uhd);
+        return result;
     }
 
     private static boolean commonSdrProfile(boolean hevc, int profile) {
