@@ -59,6 +59,7 @@
 #include "stereo_frame_pool.h"
 #include "gpu_stream_producer.h"
 #include "gpu_stream_gate.h"
+#include "gpu_device_loss.h"
 #include "audio_endpoints_win.h"
 #include "mirror_lifecycle.h"
 #include "kinect_tilt_mailbox.h"
@@ -66,6 +67,11 @@
 #include "kinect_smoothing.h"
 
 using namespace vr;
+
+static_assert(vrfusion::IsCaptureDeviceLoss(static_cast<uint32_t>(DXGI_ERROR_DEVICE_REMOVED)));
+static_assert(vrfusion::IsCaptureDeviceLoss(static_cast<uint32_t>(DXGI_ERROR_DEVICE_HUNG)));
+static_assert(vrfusion::IsCaptureDeviceLoss(static_cast<uint32_t>(DXGI_ERROR_DEVICE_RESET)));
+static_assert(!vrfusion::IsCaptureDeviceLoss(static_cast<uint32_t>(DXGI_ERROR_INVALID_CALL)));
 
 // Network constants
 static const int IMU_PORT = 9550; // Phone UDP port
@@ -245,6 +251,7 @@ public:
                 m_frameBuffer.reset();
                 m_frameCounter = 0;
                 g_nativeEpoch.store(m_phoneGate.Epoch());
+                ClearPhonePipeTimingLocked();
             }
             m_framePool.Prepare();
             m_thread = std::thread(&CVRFusionMirrorPresenter::ThreadProc, this);
@@ -272,6 +279,7 @@ private:
         {
             std::lock_guard<std::mutex> lk(m_frameMutex);
             m_frameBuffer.reset();
+            ClearPhonePipeTimingLocked();
         }
         m_camCopySnap.reset();
         m_camCopySequence = 0;
@@ -307,6 +315,7 @@ public:
         const int64_t presentedUs = PhonePipeNowUs();
         {
             std::lock_guard<std::mutex> lk(m_presentMutex);
+            if (!m_running) return; // device-loss retirement may have preceded this lock
             CountCapture(g_capture.present);
             if (m_pendingHandle) CountCapture(g_capture.overwritten);
             m_pendingHandle = handle;
@@ -333,7 +342,8 @@ private:
             g_phonePipeCaptureAgeUs.store(-1);g_phonePipeSceneFpsMilli.store(-1);g_phonePipeWriteEndedUs.store(0);
         }
         m_frameCv.notify_all();
-        if(auto log=VRDriverLog())log->Log(active?"VRFusion native GPU stream ACTIVE":"VRFusion native GPU stream stopped; CPU fallback");
+        if(auto log=VRDriverLog())log->Log(active?"VRFusion native GPU stream ACTIVE":
+            (m_running.load()?"VRFusion native GPU stream stopped; CPU fallback":"VRFusion native GPU stream stopped"));
     }
     void RetireNative(const char* reason) {
         if(m_native.HasMapping()||m_nativeActive.load()){
@@ -373,6 +383,78 @@ private:
         }
         return true;
     }
+
+    // Caller holds m_frameMutex. A write already handed to the OS cannot be
+    // recalled; its eventual completion cannot republish live timing after
+    // confirmed device-loss retirement.
+    void ClearPhonePipeTimingLocked() {
+        g_phonePipeWriteStartedUs.store(0);
+        g_phonePipeWriteEndedUs.store(0);
+        g_phonePipeWriteDurationUs.store(-1);
+        g_phonePipeCaptureAgeUs.store(-1);
+        g_phonePipeSceneFpsMilli.store(-1);
+    }
+    bool BeginPhonePipeWrite(int64_t writeStartedUs) {
+        std::lock_guard<std::mutex> lk(m_frameMutex);
+        if (!m_running) return false;
+        g_phonePipeWriteStartedUs.store(writeStartedUs);
+        return true;
+    }
+    bool BeginKinectCameraPipe() {
+        std::lock_guard<std::mutex> lk(m_frameMutex);
+        if (!m_running || !g_kinectSelectedActive.load()) return false;
+        g_kinectCamPipeActive.store(true);
+        return true;
+    }
+    void FinishPhonePipeWrite(bool writeOk, int64_t writeStartedUs, int64_t writeEndedUs,
+                              int64_t presentedUs, uint64_t epoch, PhoneSceneRate& sceneRate) {
+        std::lock_guard<std::mutex> lk(m_frameMutex);
+        if (!m_running) return; // retirement clears the published fields under this lock
+        if (writeOk) {
+            const int64_t captureAge = PhoneFrameCursor::CaptureAgeAtWrite(presentedUs, writeStartedUs, epoch, m_phoneGate.Epoch());
+            g_phonePipeCaptureAgeUs.store(captureAge);
+            g_phonePipeSceneFpsMilli.store(sceneRate.Observe(writeEndedUs, epoch, captureAge >= 0));
+            g_phonePipeWriteDurationUs.store(writeEndedUs - writeStartedUs);
+            g_phonePipeWriteEndedUs.store(writeEndedUs);
+        } else {
+            g_phonePipeCaptureAgeUs.store(-1);
+            g_phonePipeSceneFpsMilli.store(-1);
+            g_phonePipeWriteEndedUs.store(0);
+        }
+        g_phonePipeWriteStartedUs.store(0);
+    }
+
+    // Capture thread only: existing API explicitly reported loss of its
+    // device. Do not retry on the invalid device, guess from generic errors,
+    // or self-join; ThreadProc exits through its ordinary owned release tail.
+    bool RetireCaptureDeviceLoss(HRESULT error) {
+        if (!vrfusion::IsCaptureDeviceLoss(static_cast<uint32_t>(error))) return false;
+        m_running.store(false);
+        {
+            std::lock_guard<std::mutex> lk(m_presentMutex);
+            m_pendingHandle = 0;
+            m_pendingEpoch = 0;
+            m_pendingPresentedUs = 0;
+        }
+        {
+            std::lock_guard<std::mutex> lk(m_frameMutex);
+            m_frameBuffer.reset();
+            m_frameEpoch = m_readyEpoch = 0;
+            m_framePresentedUs = 0;
+            ClearPhonePipeTimingLocked();
+            g_kinectCamPipeActive.store(false);
+        }
+        m_stagingEpoch[0] = m_stagingEpoch[1] = 0;
+        m_stagingPresentedUs[0] = m_stagingPresentedUs[1] = 0;
+        g_nativeSceneFpsMilli.store(-1);
+        g_nativeSceneUs.store(0);
+        m_presentCv.notify_all();
+        m_frameCv.notify_all();
+        g_kinectCamCv.notify_all();
+        RetireNative("capture device loss");
+        if (auto log=VRDriverLog()) log->Log("VRFusion capture stopped: device loss reported; requires later HMD activation");
+        return true;
+    }
     void ThreadProc() {
         D3D_FEATURE_LEVEL featureLevels[] = { D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0 };
         D3D_FEATURE_LEVEL obtainedLevel;
@@ -399,8 +481,6 @@ private:
             return;
         }
 
-        CreateStagingTextures();
-
         SharedTextureHandle_t activeHandle = 0;
         ID3D11Texture2D* pSharedTex = nullptr;
         IDXGIKeyedMutex* pSharedKeyed = nullptr;
@@ -411,6 +491,10 @@ private:
             activeHandle = 0;
             sharedKeyChecked = false;
         };
+
+        // A terminal creation failure skips the loop but takes the same
+        // owned release tail, including partly created staging textures.
+        CreateStagingTextures();
 
         while (m_running) {
             SharedTextureHandle_t curHandle = 0;
@@ -487,10 +571,11 @@ private:
                             m_height = desc.Height;
                             m_format = desc.Format;
                             m_cpuUnsupportedFormatLogged = false;
-                            CreateStagingTextures();
+                            if (!CreateStagingTextures()) break;
                         }
                     } else {
                         CountCapture(g_capture.openFailed);
+                        if (RetireCaptureDeviceLoss(openHr)) break;
                         m_nativeGate.RememberSource(false);
                         if(m_native.HasMapping())RetireNative("shared source open failed");
                     }
@@ -648,6 +733,7 @@ private:
                             }
                         } else {
                             CountCapture(g_capture.mapFailed);
+                            if (RetireCaptureDeviceLoss(mapHr)) break;
                         }
                     }
 
@@ -665,10 +751,10 @@ private:
         if (m_pDevice) { m_pDevice->Release(); m_pDevice = nullptr; }
     }
 
-    void CreateStagingTextures() {
+    bool CreateStagingTextures() {
         m_stagingEpoch[0] = m_stagingEpoch[1] = 0;
         m_stagingPresentedUs[0] = m_stagingPresentedUs[1] = 0;
-        if (!m_pDevice) return;
+        if (!m_pDevice) return true;
         for (int i = 0; i < 2; i++) {
             if (m_pStagingTex[i]) {
                 m_pStagingTex[i]->Release();
@@ -683,8 +769,10 @@ private:
             stgDesc.SampleDesc.Count = 1;
             stgDesc.Usage = D3D11_USAGE_STAGING;
             stgDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-            m_pDevice->CreateTexture2D(&stgDesc, nullptr, &m_pStagingTex[i]);
+            const HRESULT result = m_pDevice->CreateTexture2D(&stgDesc, nullptr, &m_pStagingTex[i]);
+            if (RetireCaptureDeviceLoss(result)) return false;
         }
+        return true;
     }
 
     static bool WriteOverlappedAll(HANDLE pipe, HANDLE event, const uint8_t* data, DWORD totalBytes,
@@ -780,7 +868,7 @@ private:
                 // intact before the next selection, without any state lock held.
                 if (epoch != m_phoneGate.Epoch() || m_nativeActive.load()) continue;
                 const int64_t writeStartedUs = PhonePipeNowUs();
-                g_phonePipeWriteStartedUs.store(writeStartedUs);
+                if (!BeginPhonePipeWrite(writeStartedUs)) break;
                 bool writeOk = false;
                 if (sendBuf) {
                     writeOk = WriteOverlappedAll(pipe, event, sendBuf->data(), STREAM_FRAME_BYTES, m_running);
@@ -802,17 +890,8 @@ private:
                 if (writeOk) {
                     CountCapture(g_capture.pipeWrites);
                     CountCapture(g_capture.pipeWriteUs, writeEndedUs - writeStartedUs);
-                    const int64_t captureAge = PhoneFrameCursor::CaptureAgeAtWrite(presentedUs, writeStartedUs, epoch, m_phoneGate.Epoch());
-                    g_phonePipeCaptureAgeUs.store(captureAge);
-                    g_phonePipeSceneFpsMilli.store(sceneRate.Observe(writeEndedUs, epoch, captureAge >= 0));
-                    g_phonePipeWriteDurationUs.store(writeEndedUs - writeStartedUs);
-                    g_phonePipeWriteEndedUs.store(writeEndedUs);
-                } else {
-                    g_phonePipeCaptureAgeUs.store(-1);
-                    g_phonePipeSceneFpsMilli.store(-1);
-                    g_phonePipeWriteEndedUs.store(0);
                 }
-                g_phonePipeWriteStartedUs.store(0);
+                FinishPhonePipeWrite(writeOk, writeStartedUs, writeEndedUs, presentedUs, epoch, sceneRate);
                 if (!writeOk) {
                     m_pipeConnected.store(false);
                     break;
@@ -927,8 +1006,11 @@ private:
 
             // Reject a reader attached before a sensor is explicitly/uniquely
             // selected; it cannot queue a camera request for a future device.
-            if(!g_kinectSelectedActive.load()) {DisconnectNamedPipe(pipe);Sleep(40);continue;}
-            g_kinectCamPipeActive.store(true);
+            if(!BeginKinectCameraPipe()) {
+                DisconnectNamedPipe(pipe);
+                if (m_running) Sleep(40);
+                continue;
+            }
             uint64_t lastCounter = 0;
             while (m_running && g_kinectSelectedActive.load()) {
                 {

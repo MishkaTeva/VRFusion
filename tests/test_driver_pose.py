@@ -42,6 +42,9 @@ base_pose = base_station[base_station.index("    DriverPose_t GetPose() override
 base_fields = base_station[base_station.index("    std::atomic<bool> m_connected"):base_station.rindex("};")]
 tracker_updates = section("    void UpdateMeasuredLeg(uint64_t frameMs,", "    bool IsActivated() const")
 display_protocol = section("static void ExpirePhoneImuSessionLocked(", "static void UdpReceiverThread()")
+capture_device_loss = section("    void ClearPhonePipeTimingLocked()", "    void ThreadProc()")
+capture_present = section("    void PresentTexture(SharedTextureHandle_t handle,", "\nprivate:\n    // Only the capture worker")
+capture_staging = section("    bool CreateStagingTextures()", "    static bool WriteOverlappedAll(")
 
 fixture = r'''
 #include <algorithm>
@@ -54,6 +57,7 @@ fixture = r'''
 #include <limits>
 #include <cstdint>
 #include <mutex>
+#include <memory>
 #include <thread>
 #include "hmd_imu.h"
 #include "neutral_yaw_confirmation.h"
@@ -68,6 +72,7 @@ fixture = r'''
 #include "floor_geometry.h"
 
 #include "mirror_lifecycle.h"
+#include "gpu_device_loss.h"
 #include "kinect_tilt_mailbox.h"
 #include "kinect_smoothing.h"
 #include "pose_math.h"
@@ -1235,6 +1240,123 @@ static void testVirtualVsyncTiming() {
     assert(display.GetTimeSinceLastVsync(nullptr,nullptr));
 }
 
+// Extract the actual capture retirement and handoff gates, using fake D3D
+// allocation results and no Windows/SteamVR calls. Device-loss constants are
+// also checked against the real DXGI headers in the production translation unit.
+using HRESULT = uint32_t;
+using SharedTextureHandle_t = uint64_t;
+static constexpr HRESULT removed=0x887A0005u, hung=0x887A0006u, reset=0x887A0007u;
+static constexpr HRESULT invalidCall=0x887A0001u;
+static std::atomic<int64_t> g_phonePipeWriteStartedUs{0},g_phonePipeWriteEndedUs{0},g_phonePipeWriteDurationUs{-1};
+static std::atomic<int64_t> g_phonePipeCaptureAgeUs{-1},g_phonePipeSceneFpsMilli{-1};
+static std::atomic<int64_t> g_nativeSceneFpsMilli{-1},g_nativeSceneUs{0};
+static std::atomic<bool> g_kinectCamPipeActive{false};
+struct FakeCaptureSignal {int notifications=0;void notify_all(){++notifications;}void notify_one(){++notifications;}};
+static FakeCaptureSignal g_kinectCamCv;
+struct FakeCaptureLog {int notices=0;void Log(const char*){++notices;}};
+static FakeCaptureLog captureLog;
+static FakeCaptureLog* VRDriverLog(){return &captureLog;}
+static int64_t PhonePipeNowUs(){return 123;}
+struct FakeCaptureCounts {std::atomic<uint64_t> present{0},overwritten{0};};
+static FakeCaptureCounts g_capture;
+static void CountCapture(std::atomic<uint64_t>& value){++value;}
+struct D3D11_TEXTURE2D_DESC {
+    uint32_t Width=0,Height=0,MipLevels=0,ArraySize=0,Format=0;
+    struct {uint32_t Count=0;} SampleDesc;
+    uint32_t Usage=0,CPUAccessFlags=0;
+};
+static constexpr uint32_t D3D11_USAGE_STAGING=3,D3D11_CPU_ACCESS_READ=0x20000u;
+struct FakeCaptureTexture {int releases=0;void Release(){++releases;}};
+struct FakeCaptureDevice {
+    std::array<HRESULT,2> results{};
+    std::array<FakeCaptureTexture,2> textures{};
+    size_t calls=0;
+    HRESULT CreateTexture2D(const D3D11_TEXTURE2D_DESC* desc,void*,FakeCaptureTexture** out){
+        assert(calls<results.size()&&desc->Width==2160&&desc->Height==1080&&desc->SampleDesc.Count==1);
+        const size_t i=calls++;
+        *out=results[i]==0?&textures[i]:nullptr;
+        return results[i];
+    }
+};
+struct CaptureLossFixture {
+    std::atomic<bool> m_running{true};
+    std::mutex m_presentMutex,m_frameMutex;
+    SharedTextureHandle_t m_pendingHandle=9;uint64_t m_pendingEpoch=2;int64_t m_pendingPresentedUs=21;
+    std::shared_ptr<int> m_frameBuffer=std::make_shared<int>(17);
+    uint64_t m_frameEpoch=2,m_readyEpoch=2;int64_t m_framePresentedUs=20;
+    uint64_t m_stagingEpoch[2]={2,2};int64_t m_stagingPresentedUs[2]={20,21};
+    PhoneFrameGate m_phoneGate;
+    FakeCaptureSignal m_presentCv,m_frameCv;
+    uint32_t m_width=2160,m_height=1080,m_format=28;
+    FakeCaptureDevice* m_pDevice=nullptr;FakeCaptureTexture* m_pStagingTex[2]={};
+    int nativeRetires=0;
+    void RetireNative(const char* reason){
+        assert(std::string(reason)=="capture device loss"&&!m_running);
+        assert(!m_pendingHandle&&!m_frameBuffer&&!m_readyEpoch);
+        assert(m_presentCv.notifications==1&&m_frameCv.notifications==1&&g_kinectCamCv.notifications==1);
+        std::thread probe([&]{
+            assert(m_presentMutex.try_lock());m_presentMutex.unlock();
+            assert(m_frameMutex.try_lock());m_frameMutex.unlock();
+        });probe.join();
+        ++nativeRetires;
+    }
+''' + capture_device_loss + capture_present + capture_staging + r'''
+};
+
+static void testCaptureDeviceLossRetirement(){
+    static_assert(vrfusion::IsCaptureDeviceLoss(removed)&&vrfusion::IsCaptureDeviceLoss(hung)&&vrfusion::IsCaptureDeviceLoss(reset));
+    static_assert(!vrfusion::IsCaptureDeviceLoss(0)&&!vrfusion::IsCaptureDeviceLoss(258)&&!vrfusion::IsCaptureDeviceLoss(128));
+    static_assert(!vrfusion::IsCaptureDeviceLoss(invalidCall)&&!vrfusion::IsCaptureDeviceLoss(0x80004002u)&&!vrfusion::IsCaptureDeviceLoss(0x80004005u));
+    for(HRESULT failure:{removed,hung,reset}){
+        CaptureLossFixture c;PhoneSceneRate rate;
+        g_kinectCamCv.notifications=0;
+        g_kinectSelectedActive=false;g_kinectCamPipeActive=false;
+        assert(!c.BeginKinectCameraPipe()&&!g_kinectCamPipeActive);
+        g_kinectSelectedActive=true;assert(c.BeginKinectCameraPipe()&&g_kinectCamPipeActive);
+        g_nativeSceneFpsMilli=120000;g_nativeSceneUs=900;
+        assert(c.BeginPhonePipeWrite(30));c.FinishPhonePipeWrite(true,30,40,20,2,rate);
+        assert(g_phonePipeWriteEndedUs==40&&g_phonePipeCaptureAgeUs==10&&g_phonePipeWriteDurationUs==10);
+        assert(c.BeginPhonePipeWrite(50)); // already-entered write may finish late
+        assert(!c.RetireCaptureDeviceLoss(invalidCall)&&c.m_running&&c.m_readyEpoch==2&&c.nativeRetires==0);
+        assert(c.RetireCaptureDeviceLoss(failure)&&!c.m_running&&c.nativeRetires==1);
+        assert(!c.m_pendingHandle&&!c.m_pendingEpoch&&!c.m_pendingPresentedUs);
+        assert(!c.m_frameBuffer&&!c.m_readyEpoch&&!c.m_frameEpoch&&!c.m_framePresentedUs);
+        for(int i=0;i<2;++i)assert(!c.m_stagingEpoch[i]&&!c.m_stagingPresentedUs[i]);
+        assert(!g_nativeSceneUs&&g_nativeSceneFpsMilli==-1&&!g_kinectCamPipeActive);
+        c.FinishPhonePipeWrite(true,50,60,20,2,rate); // no resurrection after observed loss
+        assert(!c.BeginPhonePipeWrite(70));c.PresentTexture(10,2);
+        assert(!c.BeginKinectCameraPipe()&&!g_kinectCamPipeActive);
+        assert(!c.m_pendingHandle&&!g_phonePipeWriteStartedUs&&!g_phonePipeWriteEndedUs);
+        assert(g_phonePipeWriteDurationUs==-1&&g_phonePipeCaptureAgeUs==-1&&g_phonePipeSceneFpsMilli==-1);
+    }
+    // A just-completed camera connection may arrive while retirement is
+    // waiting for an existing Present owner. It cannot publish active again.
+    {
+        CaptureLossFixture c;g_kinectCamCv.notifications=0;
+        g_kinectCamPipeActive=false;g_kinectSelectedActive=true;
+        std::unique_lock<std::mutex> pending(c.m_presentMutex);
+        std::thread retire([&]{assert(c.RetireCaptureDeviceLoss(removed));});
+        while(c.m_running.load())std::this_thread::yield();
+        assert(!c.BeginKinectCameraPipe()&&!g_kinectCamPipeActive);
+        pending.unlock();retire.join();
+        assert(c.nativeRetires==1&&!g_kinectCamPipeActive);
+    }
+    g_kinectSelectedActive=false;
+    // Ordinary allocation failure still tries the other staging texture;
+    // confirmed device loss stops immediately (partial texture owned by tail).
+    CaptureLossFixture ordinary;FakeCaptureDevice device;
+    device.results={invalidCall,0};ordinary.m_pDevice=&device;
+    assert(ordinary.CreateStagingTextures()&&ordinary.m_running&&device.calls==2);
+    assert(!ordinary.m_pStagingTex[0]&&ordinary.m_pStagingTex[1]==&device.textures[1]);
+    for(size_t failAt:{0u,1u}){
+        CaptureLossFixture c;FakeCaptureDevice d;
+        g_kinectCamCv.notifications=0;d.results[failAt]=removed;c.m_pDevice=&d;
+        assert(!c.CreateStagingTextures()&&!c.m_running&&d.calls==failAt+1&&c.nativeRetires==1);
+        if(failAt==1)assert(c.m_pStagingTex[0]==&d.textures[0]&&d.textures[0].releases==0);
+        assert(!c.m_pStagingTex[failAt]);
+    }
+}
+
 static void testSynchronizedTimerAndWorkerRestart() {
     SynchronizedHandle<int> timer;
     timer.CreateIfEmpty([]{return 17;});
@@ -2049,6 +2171,7 @@ static void testSdkSmoothingMode() {
     assert(d.enabled && !d.modeChanged && near(d.amount, 0.35f));
 }
 int main() {
+    testCaptureDeviceLossRetirement();
     testSdkSmoothingMode();
     testSdkSmoothingRebase();
     testSdkSmoothingRebaseInferredAndPendingSpike();
@@ -2062,6 +2185,30 @@ int main() {
 '''
 
 class DriverPoseTests(unittest.TestCase):
+    def test_confirmed_capture_device_loss_wiring(self):
+        capture=section("    void ThreadProc()", "    bool CreateStagingTextures()")
+        self.assertIn("if (RetireCaptureDeviceLoss(openHr)) break;",capture)
+        self.assertIn("if (RetireCaptureDeviceLoss(mapHr)) break;",capture)
+        self.assertLess(capture.index("CreateStagingTextures();"),capture.index("while (m_running)"))
+        self.assertIn("if (!CreateStagingTextures()) break;",capture)
+        self.assertIn("const HRESULT result = m_pDevice->CreateTexture2D",capture_staging)
+        self.assertIn("if (RetireCaptureDeviceLoss(result)) return false;",capture_staging)
+        self.assertLess(capture.rindex("RetireNative(\"capture worker exit\")"),capture.rindex("releaseSharedSource();"))
+        self.assertLess(capture.rindex("releaseSharedSource();"),capture.rindex("m_pDevice->Release()"))
+        retire=capture_device_loss[capture_device_loss.index("    bool RetireCaptureDeviceLoss("):]
+        self.assertLess(retire.index("m_running.store(false)"),retire.index("m_presentMutex"))
+        self.assertLess(retire.index("m_frameCv.notify_all()"),retire.index("RetireNative("))
+        self.assertNotIn("StopLocked(",retire)
+        self.assertNotIn(".join(",retire)
+        self.assertNotIn("GetDeviceRemovedReason",capture)
+        self.assertLess(capture_present.index("m_presentMutex"),capture_present.index("if (!m_running) return;"))
+        pipe=section("    void PipeThreadProc()", "    void MirrorPipeThreadProc()")
+        self.assertLess(pipe.index("if (!BeginPhonePipeWrite(writeStartedUs)) break;"),pipe.index("WriteOverlappedAll(pipe"))
+        self.assertLess(pipe.index("WriteOverlappedAll(pipe"),pipe.index("FinishPhonePipeWrite(writeOk,"))
+        camera=section("    void KinectCamPipeThreadProc()", "    std::atomic<bool> m_running")
+        self.assertLess(camera.index("if(!BeginKinectCameraPipe())"),camera.index("while (m_running && g_kinectSelectedActive.load())"))
+        self.assertNotIn("g_kinectCamPipeActive.store(true)",camera)
+
     def test_worker_failure_and_wait_wiring(self):
         mirror = section("    void MirrorPipeThreadProc()", "    void KinectCamPipeThreadProc()")
         self.assertIn("return MirrorFrameReady(m_nativeActive.load(),m_frameCounter,lastMirrorCounter)", mirror)
