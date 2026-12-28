@@ -853,6 +853,106 @@ enum PhoneSettingRoute {
 
 struct PendingStartSave {
     serial: Option<String>, ip: Option<String>, audio: audio_ui::Selection, manual_wifi_start: bool,
+    audio_clock: Option<AudioClockConsent>,
+}
+
+// Diagnostic-only local scope. No endpoint/phone identifier is serialized,
+// displayed by the diagnostic, or sent to its reporting protocol.
+#[derive(Clone,PartialEq,Eq)]
+struct AudioClockScope {
+    key:phone_hdr::PhoneKey,
+    endpoint:String,
+    target:String,
+    ip:Ipv4Addr,
+    destination:(Option<String>,Option<String>),
+}
+
+fn exact_audio_clock_scope(st:&AppState,status:&AdbStatus,draft:&audio_ui::Draft,
+    endpoints:&[audio_ui::Endpoint],helper_ready:bool,scan_ready:bool)->Option<AudioClockScope>{
+    if !helper_ready||!scan_ready||st.lan_selection||!st.phone_connected||!draft.playback||draft.mic{return None;}
+    let AdbStatus::Connected{endpoint:serial,..}=status else{return None;};
+    let key=capability_phone_key(st,status,false)?;
+    let ip=st.phone_ip.parse::<Ipv4Addr>().ok().filter(Ipv4Addr::is_private)?;
+    let destination=start_destination(st)?;
+    // The launcher must use a currently verified, explicitly selected ADB
+    // transport. Bare IP discovery, implicit single USB, and a USB serial
+    // with an unknown WLAN address don't establish this diagnostic scope.
+    let exact=match &key{
+        phone_hdr::PhoneKey::UsbLan{serial:usb,ip:address}=>usb==serial&&usb==&st.adb_target
+            && *address==ip&&destination==(Some(serial.clone()),None),
+        phone_hdr::PhoneKey::Wifi{target,ip:address,connected_serial:Some(connected)}=>
+            target==&st.adb_target&&target==serial&&connected==serial
+            && target.parse::<SocketAddr>().is_ok()&&*address==std::net::IpAddr::V4(ip)
+            && destination==(Some(serial.clone()),Some(ip.to_string())),
+        _=>false,
+    };
+    if !exact{return None;}
+    let selection=draft.effective(endpoints,helper_ready,audio_ui::PhoneAudioSupport::Supported,false).selection;
+    if !selection.valid()||selection.mic||selection.mic_render_endpoint.is_some(){return None;}
+    Some(AudioClockScope{key,endpoint:selection.playback_endpoint?,target:st.adb_target.clone(),ip,destination})
+}
+
+struct AudioClockConsent {
+    scope:AudioClockScope,
+    idle_revision:u64,
+    issued:Instant,
+    deadline:Instant,
+}
+fn audio_clock_idle(st:&AppState,now:Instant)->bool{
+    !st.driver_binding.is_some_and(|(_,ip)|ip.is_some())&&st.driver_profile_binding.is_none()
+        && !st.driver_sample.is_some_and(|s|!s.is_current(now)||s.imu_is_current(now))
+}
+impl AudioClockConsent {
+    fn current(&self,scope:&AudioClockScope,raw:&AppState,now:Instant)->bool{
+        &self.scope==scope && raw.adb_target==scope.target && !raw.lan_selection
+            && raw.driver_binding_revision==self.idle_revision&&self.idle_revision!=u64::MAX
+            && self.issued<=now&&now<self.deadline&&audio_clock_idle(raw,now)
+    }
+    fn matches_start(&self,scope:&AudioClockScope,raw:&AppState,now:Instant,
+        serial:&Option<String>,ip:&Option<String>,audio:&audio_ui::Selection)->bool{
+        self.current(scope,raw,now)&&scope.destination==(serial.clone(),ip.clone())
+            &&audio.valid()&&audio.playback_endpoint.as_deref()==Some(scope.endpoint.as_str())
+            &&!audio.mic&&audio.mic_render_endpoint.is_none()
+    }
+}
+struct AudioClockRun {
+    scope:AudioClockScope,
+    idle_revision:u64,
+    binding:Option<ProfileBinding>,
+    last_now:Instant,
+    retired:bool,
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum AudioClockRoute { Waiting, Current, Retire }
+impl AudioClockRun {
+    fn observe(&mut self,scope:&AudioClockScope,raw:&AppState,now:Instant)->AudioClockRoute{
+        if self.retired{return AudioClockRoute::Retire;}
+        let route=self.observe_route(scope,raw,now);
+        if route==AudioClockRoute::Retire{self.retired=true;self.binding=None;}
+        route
+    }
+    fn observe_route(&mut self,scope:&AudioClockScope,raw:&AppState,now:Instant)->AudioClockRoute{
+        if &self.scope!=scope||raw.adb_target!=scope.target||raw.lan_selection||now<self.last_now{return AudioClockRoute::Retire;}
+        self.last_now=now;
+        // publish_optical_binding increments once for a direct observed
+        // unbound -> positive modern binding (old IP/proof both absent).
+        // A legacy-only intermediate, replacement, or ABA is ambiguous.
+        if self.binding.is_none()&&raw.driver_binding_revision==self.idle_revision&&audio_clock_idle(raw,now){
+            return AudioClockRoute::Waiting;
+        }
+        if self.idle_revision.checked_add(1)!=Some(raw.driver_binding_revision){return AudioClockRoute::Retire;}
+        let Some((at,Some(ip)))=raw.driver_binding else{return AudioClockRoute::Retire;};
+        let Some(proof)=raw.driver_profile_binding.as_ref()else{return AudioClockRoute::Retire;};
+        if ip!=scope.ip||proof.ip!=ip||!proof.current_at(now)
+            ||now.checked_duration_since(at).is_none_or(|age|age>=Duration::from_secs(2)){
+            return AudioClockRoute::Retire;
+        }
+        // Independent PC audio is not contingent on a measured IMU packet.
+        if let Some(old)=self.binding.as_ref(){
+            if !old.same_epoch(proof){return AudioClockRoute::Retire;}
+        }else{self.binding=Some(proof.clone());}
+        AudioClockRoute::Current
+    }
 }
 
 // The same permissions feed both calibration cards. Release is the only
@@ -1069,6 +1169,8 @@ struct VRFusionApp {
     audio_scan_error: Option<audio_ui::ScanError>,
     pending_audio: Option<audio_ui::Selection>,
     session_audio: Option<audio_ui::Selection>,
+    audio_clock_next:Option<AudioClockConsent>,
+    audio_clock_run:Option<AudioClockRun>,
     starting: Option<Receiver<Outcome>>,
     owned_stages:Option<stage_telemetry::Session>,
     owned_decoder:Option<decoder_activity::Owner<phone_hdr::PhoneKey>>,
@@ -1233,6 +1335,8 @@ impl VRFusionApp {
             audio_scan_error: None,
             pending_audio: None,
             session_audio: None,
+            audio_clock_next:None,
+            audio_clock_run:None,
             starting: None,
             owned_stages:None,
             owned_decoder:None,
@@ -1553,6 +1657,98 @@ impl VRFusionApp {
         self.stream_notice_ticket=self.save_stream_cfg_now(codec,bitrate,fps);
     }
 
+    fn retire_audio_clock(&mut self){
+        self.audio_clock_next=None;
+        if let Some((_,intent))=&mut self.pending_start_save{intent.audio_clock=None;}
+        self.audio_clock_run=None;
+        if let Some(owner)=self.owned_stages.as_ref(){owner.retire_audio_clock();}
+    }
+
+    fn audio_clock_scope_now(&self,helper_ready:bool)->Option<(AudioClockScope,AppState,Instant)>{
+        if self.preview||self.lan_scan.is_some()||self.audio_scan.is_some()||self.audio_scan_error.is_some()
+            ||self.phone_hdr_probe.temporary_forward_uncertain(){return None;}
+        let status=self.adb_auto.as_ref()?.status();
+        let (raw,now)={let shared=lock_unpoisoned(&self.state);(shared.clone(),Instant::now())};
+        if self.adb_target.trim()!=raw.adb_target{return None;}
+        let mut frame=raw.clone();
+        let status=apply_adb_snapshot(&mut frame,status,false);
+        let scope=exact_audio_clock_scope(&frame,&status,&self.audio_preferences.draft,&self.audio_endpoints,helper_ready,self.audio_scanned)?;
+        Some((scope,raw,now))
+    }
+
+    fn audio_clock_candidate(&self)->Option<AudioClockConsent>{
+        if self.update_probe.installing(){return None;}
+        let (scope,raw,now)=self.audio_clock_scope_now(self.audio_helper_present)?;
+        if self.phone_session_uncertain(&raw,now)||!audio_clock_idle(&raw,now)||raw.driver_binding_revision==u64::MAX
+            ||self.profile_binding_revision!=raw.driver_binding_revision{return None;}
+        let deadline=self.phone_hdr_probe.audio_clock_evidence_deadline(&scope.key,now)?
+            .min(now.checked_add(Duration::from_secs(30))?);
+        Some(AudioClockConsent{scope,idle_revision:raw.driver_binding_revision,issued:now,deadline})
+    }
+
+    fn take_audio_clock_for_start(&mut self,serial:&Option<String>,ip:&Option<String>,audio:&audio_ui::Selection)->Option<AudioClockConsent>{
+        let consent=self.audio_clock_next.take()?;
+        let helper_ready=self.audio_helper_present&&audio_ui::helper_path(Path::new(&self.root_dir)).is_file();
+        let (scope,raw,now)=self.audio_clock_scope_now(helper_ready)?;
+        (consent.matches_start(&scope,&raw,now,serial,ip,audio)&&!self.phone_session_uncertain(&raw,now)
+            &&self.phone_hdr_probe.audio_clock_evidence_deadline(&scope.key,now).is_some()).then_some(consent)
+    }
+
+    fn audio_clock_dispatch(&self,consent:AudioClockConsent,intent:&PendingStartSave)->Option<AudioClockRun>{
+        // A save completion is asynchronous. Re-read the current exact ADB
+        // selection, endpoint and raw binding revision at dispatch; do not
+        // extend the captured idle capability deadline after probe reset.
+        if self.update_probe.installing(){return None;}
+        let helper_ready=self.audio_helper_present&&audio_ui::helper_path(Path::new(&self.root_dir)).is_file();
+        let (scope,raw,now)=self.audio_clock_scope_now(helper_ready)?;
+        let shared=lock_unpoisoned(&self.state);
+        let checked_at=Instant::now();
+        if raw.driver_binding_revision!=shared.driver_binding_revision||raw.adb_target!=shared.adb_target
+            ||raw.lan_selection!=shared.lan_selection||checked_at<now
+            ||!consent.matches_start(&scope,&shared,checked_at,&intent.serial,&intent.ip,&intent.audio)
+            ||self.phone_session_uncertain(&shared,checked_at){return None;}
+        Some(AudioClockRun{scope,idle_revision:consent.idle_revision,binding:None,last_now:checked_at,retired:false})
+    }
+
+    fn reconcile_audio_clock(&mut self,closing:bool,update_busy:bool){
+        if closing||self.preview||update_busy||self.stopping.is_some()||self.retry_stop_after_start{
+            self.retire_audio_clock();return;
+        }
+        if self.audio_clock_next.is_none()&&self.audio_clock_run.is_none()
+            &&!self.pending_start_save.as_ref().is_some_and(|(_,intent)|intent.audio_clock.is_some()){return;}
+        let Some((scope,raw,now))=self.audio_clock_scope_now(self.audio_helper_present)else{
+            self.retire_audio_clock();return;
+        };
+        if self.audio_clock_next.as_ref().is_some_and(|c|!c.current(&scope,&raw,now)
+            ||self.phone_hdr_probe.audio_clock_evidence_deadline(&scope.key,now).is_none()){self.audio_clock_next=None;}
+        if let Some((_,intent))=&mut self.pending_start_save{
+            if intent.audio_clock.as_ref().is_some_and(|c|!c.current(&scope,&raw,now)){intent.audio_clock=None;}
+        }
+        if self.audio_clock_run.as_mut().is_some_and(|run|run.observe(&scope,&raw,now)==AudioClockRoute::Retire){
+            self.retire_audio_clock();
+        }
+    }
+
+    fn current_audio_clock_counts(&mut self)->Option<stage_telemetry::AudioClockCounts>{
+        if self.preview||self.update_probe.installing()||self.starting.is_some()||self.stopping.is_some()
+            ||self.pending_start_save.is_some()||self.retry_stop_after_start
+            ||!decoder_owner_active(self.session_outcome.as_ref(),self.owned_stages.as_ref()){return None;}
+        let Some((scope,raw,_))=self.audio_clock_scope_now(self.audio_helper_present)else{
+            self.retire_audio_clock();return None;
+        };
+        let (route,counts)={
+            let shared=lock_unpoisoned(&self.state);
+            let now=Instant::now();
+            let route=if raw.driver_binding_revision!=shared.driver_binding_revision||raw.adb_target!=shared.adb_target
+                ||raw.lan_selection!=shared.lan_selection{AudioClockRoute::Retire}
+                else{self.audio_clock_run.as_mut()?.observe(&scope,&shared,now)};
+            let counts=if route==AudioClockRoute::Current{self.owned_stages.as_ref()?.audio_clock_snapshot()}else{None};
+            (route,counts)
+        };
+        if route==AudioClockRoute::Retire{self.retire_audio_clock();}
+        counts
+    }
+
     fn report_start_profile_unconfirmed(&mut self) {
         self.pending_start_save=None;
         self.start_profile_unconfirmed=true;
@@ -1560,6 +1756,7 @@ impl VRFusionApp {
     }
 
     fn queue_start_save(&mut self, codec: &str, bitrate: i32, fps: f64, intent: PendingStartSave) {
+        self.retire_audio_clock();
         self.start_profile_unconfirmed=false;
         self.session_outcome=None;
         if let Some(ticket)=self.save_stream_cfg_now(codec,bitrate,fps) {
@@ -1604,15 +1801,19 @@ impl VRFusionApp {
                 self.pending_start_save.as_ref().is_some_and(|(ticket,_)|*ticket==done.ticket);
             let resolved=resolve_start(&mut self.pending_start_save,done);
             if matching_failure { self.report_start_profile_unconfirmed(); }
-            if let Some(intent)=resolved {
+            if let Some(mut intent)=resolved {
                 self.manual_wifi_start=intent.manual_wifi_start;
                 self.session_outcome=None;
                 self.pending_audio=Some(intent.audio.clone());
+                let clock_run=intent.audio_clock.take().and_then(|consent|self.audio_clock_dispatch(consent,&intent));
+                self.retire_audio_clock(); // exact prior owner, before replacement
+                let request_clock=clock_run.is_some();
+                self.audio_clock_run=clock_run;
                 let stages=stage_telemetry::Session::default();
                 self.diagnostic_history.reset_scope(Instant::now());
                 self.owned_stages=Some(stages.clone());
                 self.owned_decoder=Some(decoder_activity::Owner::new(Instant::now()));
-                self.starting=Some(session_control::run_owned_start(PathBuf::from(&self.root_dir),intent.serial,intent.ip,intent.audio,stages));
+                self.starting=Some(session_control::run_owned_start_with_audio_clock(PathBuf::from(&self.root_dir),intent.serial,intent.ip,intent.audio,stages,request_clock));
             }
         }
     }
@@ -1655,6 +1856,7 @@ impl VRFusionApp {
             lock_unpoisoned(&self.state).last_log = Some(Notice::Message(Text::InvalidAddressOrUSBSerial));
             return;
         };
+        self.retire_audio_clock();
         {
             let mut s = lock_unpoisoned(&self.state);
             if s.adb_target != target || s.lan_selection {
@@ -1691,6 +1893,7 @@ impl VRFusionApp {
     fn select_discovered_phone(&mut self, phone: &lan_discovery::Phone) {
         if self.selection_locked(&lock_unpoisoned(&self.state), Instant::now()) || !phone.ip.is_private()
             || !self.lan_phones.iter().any(|known| known.ip == phone.ip) { return; }
+        self.retire_audio_clock();
         let target = phone.ip.to_string();
         {
             let mut s = lock_unpoisoned(&self.state);
@@ -2736,6 +2939,7 @@ impl VRFusionApp {
     }
 
     fn start_audio_endpoint_scan(&mut self) {
+        self.retire_audio_clock();
         self.audio_scan_error = None;
         self.audio_endpoints.clear();
         match audio_ui::EndpointScan::start(PathBuf::from(&self.root_dir)) {
@@ -2768,6 +2972,27 @@ impl VRFusionApp {
             ui.label(egui::RichText::new(format!("{}: {}", Text::AudioMicWithheld.get(en),
                 Self::audio_error_text(error,en))).size(14.0).color(Self::AMBER));
         }
+    }
+
+    fn audio_clock_opt_in_ui(&mut self,ui:&mut egui::Ui,en:bool,candidate:Option<AudioClockConsent>){
+        let mut requested=self.audio_clock_next.is_some();
+        let eligible=candidate.is_some();
+        if ui.add_enabled(eligible||requested,egui::Checkbox::new(&mut requested,Text::AudioClockOptIn.get(en))).changed(){
+            self.audio_clock_next=if requested{candidate}else{None};
+        }
+        Self::help(ui,Text::AudioClockOptInHelp.get(en));
+        if !eligible&&self.audio_clock_next.is_none(){Self::help(ui,Text::AudioClockConsentUnavailable.get(en));}
+    }
+
+    fn audio_clock_counts_ui(ui:&mut egui::Ui,en:bool,counts:Option<stage_telemetry::AudioClockCounts>){
+        ui.label(egui::RichText::new(Text::AudioClockReport.get(en)).strong());
+        Self::help(ui,Text::AudioClockReportHelp.get(en));
+        let Some(counts)=counts else{Self::help(ui,Text::AudioClockUnavailable.get(en));return;};
+        for (label,value) in [
+            (Text::AudioClockPackets,counts.packets),(Text::AudioClockPairs,counts.pairs),
+            (Text::AudioClockUnusable,counts.unusable),(Text::AudioClockNoDelta,counts.no_delta),
+        ]{Self::metric(ui,label.get(en),value.to_string(),Self::INK);}
+        Self::help(ui,if counts.exact{Text::AudioClockExactCounts}else{Text::AudioClockSaturated}.get(en));
     }
 
     fn draw_audio_card(&mut self, ui: &mut egui::Ui, st: &AppState, en: bool,
@@ -2851,6 +3076,22 @@ impl VRFusionApp {
                     support, self.audio_preferences.mic_authorized(phone_key,self.mic_runtime_key.as_ref()));
                 Self::audio_warnings(ui,&effective,en);
             }
+            // A same-frame draft edit or a Start click in the sidebar can
+            // precede this card. Never retain/mint diagnostic consent using
+            // the older locked/draft frame.
+            if before!=self.audio_preferences{self.retire_audio_clock();}
+            let clock_locked=locked||self.pending_start_save.is_some()||self.starting.is_some()
+                ||self.stopping.is_some()||self.retry_stop_after_start||self.update_probe.installing();
+            if !clock_locked&&!self.preview{
+                ui.separator();
+                let candidate=self.audio_clock_candidate();
+                self.audio_clock_opt_in_ui(ui,en,candidate);
+            }
+            if self.audio_clock_run.is_some(){
+                ui.separator();
+                let counts=self.current_audio_clock_counts();
+                Self::audio_clock_counts_ui(ui,en,counts);
+            }
         });
         if before != self.audio_preferences { self.persist_audio_preferences(); }
     }
@@ -2897,6 +3138,7 @@ impl VRFusionApp {
 
 impl Drop for VRFusionApp {
     fn drop(&mut self) {
+        self.retire_audio_clock();
         self.historical_audit.clear(false);
         self.cancel_stick();
         self.diagnostic_history.set_enabled(false,Instant::now());
@@ -3107,6 +3349,7 @@ impl VRFusionApp {
         let Some((end,code))=self.owned_stages.as_ref().and_then(stage_telemetry::Session::finished)else{return;};
         let outcome=session_control::owned_exit_outcome_with_code(end,code);
         if outcome.status!=SessionStatus::OwnerUnobserved{self.session_audio=None;}
+        self.retire_audio_clock();
         self.owned_stages=None;self.owned_decoder=None;
         self.session_outcome=Some(outcome);
     }
@@ -3136,6 +3379,7 @@ impl VRFusionApp {
             st.last_log = Some(Notice::Message(Text::CommandQueueFull));
         }
         let closing=ctx.input(|i|i.viewport().close_requested());
+        if closing||self.preview{self.retire_audio_clock();}
         self.reconcile_historical_audit(ctx,closing,false);
         let stick_locked_at_frame_start=self.stick_active();
         if closing||self.preview { self.diagnostic_history.set_enabled(false,now); }
@@ -3143,6 +3387,7 @@ impl VRFusionApp {
         if closing||self.preview||self.tab!=Tab::Kinect||!ctx.input(|i|i.focused){self.fbt_desktop.cancel();}
         if closing { self.revoke_optics(); }
         if self.close_after.is_some_and(|deadline| now >= deadline) {
+            self.retire_audio_clock();
             self.historical_audit.clear(false);self.historical_audit.purge_text_state(ctx);
             self.cancel_stick();
             self.diagnostic_history.set_enabled(false,now);
@@ -3155,6 +3400,7 @@ impl VRFusionApp {
         let start_was_pending = self.starting.is_some();
         if let Some(outcome) = Self::poll_operation(&mut self.starting, Operation::Start) {
             let requested = self.pending_audio.take();
+            if outcome.status!=SessionStatus::Started{self.retire_audio_clock();}
             self.session_audio = if outcome.status == SessionStatus::Started { requested } else { self.owned_stages=None;self.owned_decoder=None; None };
             // Desired audio preferences survive Start/Stop; the launcher owns
             // this session only, with actual transport stopped on termination.
@@ -3184,6 +3430,7 @@ impl VRFusionApp {
         }
         if self.retry_stop_after_start && self.starting.is_none() {
             self.retry_stop_after_start = false;
+            self.retire_audio_clock();
             self.owned_stages=None;self.owned_decoder=None;
             self.stopping = Some(session_control::run(PathBuf::from(&self.root_dir), Operation::Stop, None, None));
         }
@@ -3350,6 +3597,7 @@ impl VRFusionApp {
         let en = st.lang_en;
         let update_launched=self.update_probe.poll_install_launched();
         let update_busy=self.update_probe.installing()||update_launched;
+        self.reconcile_audio_clock(closing,update_busy);
         if update_busy {self.cancel_stick();self.historical_audit.clear(false);self.historical_audit.purge_text_state(ctx);}
         if update_launched {ctx.send_viewport_cmd(egui::ViewportCommand::Close);}
         else if update_busy && ctx.input(|i|i.viewport().close_requested()) {
@@ -3408,6 +3656,7 @@ impl VRFusionApp {
                             if update_tooltip(ui.add_enabled(!self.preview&&!update_busy&&(!auto||!update_session_active),btn),tip).clicked(){
                                 if auto {
                                     if let Some(asset)=release.pc_asset.clone(){
+                                        self.retire_audio_clock();
                                         self.cancel_stick();self.historical_audit.clear(false);self.historical_audit.purge_text_state(ctx);
                                         if !self.update_probe.start_install(asset,PathBuf::from(&self.root_dir),update_session_active){
                                             lock_unpoisoned(&self.state).last_log=Some(Notice::Message(Text::UpdateFailed));
@@ -3455,7 +3704,8 @@ impl VRFusionApp {
                         // The normal launcher reads this file, not the staged
                         // widget values. Never start it with a stale profile.
                         let manual_wifi_start=serial.is_none() && ip.is_some() && st.serial.is_empty();
-                        self.queue_start_save(&st.video_codec,st.bitrate_mbps,st.stream_fps,PendingStartSave{serial,ip,audio:audio_effective.selection.clone(),manual_wifi_start});
+                        let audio_clock=self.take_audio_clock_for_start(&serial,&ip,&audio_effective.selection);
+                        self.queue_start_save(&st.video_codec,st.bitrate_mbps,st.stream_fps,PendingStartSave{serial,ip,audio:audio_effective.selection.clone(),manual_wifi_start,audio_clock});
                     }
                 }
                 if using_last_caps && selected_mode_available { Self::help(ui,Text::VideoLastCapsStartRechecks.get(en)); }
@@ -3478,6 +3728,7 @@ impl VRFusionApp {
                     update_launched,update_session_active);
                 let stop_tip=if update_launched&&!update_session_active {Text::UpdateDownloading} else {Text::SteamVRStaysOpen};
                 if update_tooltip(ui.add_enabled(can_stop,stop_btn),stop_tip.get(en)).clicked() {
+                    self.retire_audio_clock();
                     self.cancel_stick();
                     self.revoke_optics();
                     self.clear_start_save(); // explicit Stop cancels unsent Start and its old result
@@ -6952,6 +7203,8 @@ mod tests {
             audio_scan_error: None,
             pending_audio: None,
             session_audio: None,
+            audio_clock_next:None,
+            audio_clock_run:None,
             starting: None,
             owned_stages:None,
             owned_decoder:None,
@@ -6999,6 +7252,139 @@ mod tests {
         }
     }
 
+    fn audio_clock_scope_fixture()->(AppState,AudioClockScope,audio_ui::Draft,Vec<audio_ui::Endpoint>){
+        let ip=Ipv4Addr::new(192,168,4,5);
+        let mut raw=AppState::default();raw.adb_target="fixtureUsb123".into();
+        let status=AdbStatus::Connected{endpoint:raw.adb_target.clone(),ip:None,control_ip:Some(IpAddr::V4(ip)),battery:None,charging:false};
+        let draft=audio_ui::Draft{playback:true,playback_endpoint:Some("fixture endpoint".into()),mic:false,mic_render_endpoint:None};
+        let endpoints=vec![audio_ui::Endpoint{id:"fixture endpoint".into(),name:"Fixture output".into()}];
+        let mut frame=raw.clone();let status=apply_adb_snapshot(&mut frame,status,false);
+        let scope=exact_audio_clock_scope(&frame,&status,&draft,&endpoints,true,true).expect("exact USB and WLAN route");
+        (raw,scope,draft,endpoints)
+    }
+
+    #[test]
+    fn audio_clock_consent_exact_transport_and_async_start_revalidation(){
+        let (raw,scope,draft,endpoints)=audio_clock_scope_fixture();
+        let now=Instant::now();
+        let consent=AudioClockConsent{scope:scope.clone(),idle_revision:raw.driver_binding_revision,issued:now,deadline:now+Duration::from_secs(30)};
+        let audio=audio_ui::Selection{playback_endpoint:Some(scope.endpoint.clone()),mic:false,mic_render_endpoint:None};
+        assert!(consent.matches_start(&scope,&raw,now,&scope.destination.0,&scope.destination.1,&audio));
+        assert!(!consent.matches_start(&scope,&raw,consent.deadline,&scope.destination.0,&scope.destination.1,&audio));
+        let mut changed=raw.clone();changed.driver_binding_revision+=2; // observed bound/unbound ABA
+        assert!(!consent.matches_start(&scope,&changed,now,&scope.destination.0,&scope.destination.1,&audio));
+        changed=raw.clone();changed.adb_target="other".into();
+        assert!(!consent.matches_start(&scope,&changed,now,&scope.destination.0,&scope.destination.1,&audio));
+        let mut other=scope.clone();other.endpoint="other output".into();
+        assert!(!consent.matches_start(&other,&raw,now,&scope.destination.0,&scope.destination.1,&audio));
+        let mut mic=audio.clone();mic.mic=true;
+        assert!(!consent.matches_start(&scope,&raw,now,&scope.destination.0,&scope.destination.1,&mic));
+        assert!(!consent.matches_start(&scope,&raw,now,&None,&scope.destination.1,&audio));
+        let status=AdbStatus::Connected{endpoint:raw.adb_target.clone(),ip:None,control_ip:Some(IpAddr::V4(scope.ip)),battery:None,charging:false};
+        let mut frame=raw.clone();let status=apply_adb_snapshot(&mut frame,status,false);
+        for (helper,scan) in [(false,true),(true,false)]{
+            assert!(exact_audio_clock_scope(&frame,&status,&draft,&endpoints,helper,scan).is_none());
+        }
+        let mut mic_draft=draft.clone();mic_draft.mic=true; // also reject a requested but withheld microphone
+        assert!(exact_audio_clock_scope(&frame,&status,&mic_draft,&endpoints,true,true).is_none());
+        assert!(exact_audio_clock_scope(&frame,&AdbStatus::Waiting,&draft,&endpoints,true,true).is_none());
+        for target in ["","192.168.4.5","192.168.4.5:5555"]{
+            let mut raw=AppState::default();raw.adb_target=target.into();
+            let status=AdbStatus::Connected{endpoint:"192.168.4.5:5555".into(),ip:Some(IpAddr::V4(scope.ip)),control_ip:None,battery:None,charging:false};
+            let mut frame=raw.clone();let status=apply_adb_snapshot(&mut frame,status,false);
+            assert_eq!(exact_audio_clock_scope(&frame,&status,&draft,&endpoints,true,true).is_some(),target.ends_with(":5555"));
+            frame.lan_selection=true;
+            assert!(exact_audio_clock_scope(&frame,&status,&draft,&endpoints,true,true).is_none());
+        }
+    }
+
+    #[test]
+    fn audio_clock_route_first_binding_uses_actual_revision_and_never_rearms(){
+        let (mut raw,scope,_,_)=audio_clock_scope_fixture();
+        let now=Instant::now();
+        let make_run=||AudioClockRun{scope:scope.clone(),idle_revision:0,binding:None,last_now:now,retired:false};
+        let make_proof=|epoch:&str,at|parse_profile_binding(
+            &format!("IMU_SESSION:BOUND=1;IP={};LEFT_MS=2000;EPOCH={epoch};REQ={BINDING_REQ}",scope.ip),
+            BINDING_REQ,at,at).unwrap().1.unwrap();
+        let session:profile_session::ProfileSession<OpticalRoute>=Default::default();
+        let revoker=session.binding_revoker();
+        let mut run=make_run();
+        assert_eq!(run.observe(&scope,&raw,now),AudioClockRoute::Waiting);
+        let at=now+Duration::from_millis(10);
+        publish_optical_binding(&mut raw,Some(Some(scope.ip)),Some(Some(make_proof(BINDING_EPOCH_A,at))),true,at,&revoker);
+        assert_eq!(raw.driver_binding_revision,1);
+        assert!(raw.driver_profile_binding.as_ref().unwrap().imu_deadline_at(at).is_none());
+        assert_eq!(run.observe(&scope,&raw,at),AudioClockRoute::Current); // not dependent on IMU samples
+        let current=raw.clone();
+        let expiry=at+Duration::from_secs(2);
+        assert_eq!(run.observe(&scope,&raw,expiry),AudioClockRoute::Retire);
+        assert_eq!(run.observe(&scope,&current,at),AudioClockRoute::Retire); // clock/route recovery cannot revive
+        let mut replacement=make_run();assert_eq!(replacement.observe(&scope,&raw,at),AudioClockRoute::Current);
+        publish_optical_binding(&mut raw,Some(Some(scope.ip)),Some(Some(make_proof(BINDING_EPOCH_B,at))),true,at,&revoker);
+        assert_eq!(replacement.observe(&scope,&raw,at),AudioClockRoute::Retire);
+        let mut unseen=make_run();assert_eq!(unseen.observe(&scope,&raw,at),AudioClockRoute::Retire);
+        // Actual legacy-only positive publication is a separate revision,
+        // not an eligible modern route. A later upgrade cannot rearm it.
+        let (mut legacy,_,_,_)=audio_clock_scope_fixture();
+        let session:profile_session::ProfileSession<OpticalRoute>=Default::default();
+        let revoker=session.binding_revoker();let mut run=make_run();
+        publish_optical_binding(&mut legacy,Some(Some(scope.ip)),Some(None),true,at,&revoker);
+        assert_eq!(legacy.driver_binding_revision,1);
+        assert_eq!(run.observe(&scope,&legacy,at),AudioClockRoute::Retire);
+        publish_optical_binding(&mut legacy,Some(Some(scope.ip)),Some(Some(make_proof(BINDING_EPOCH_A,at))),true,at,&revoker);
+        assert_eq!(legacy.driver_binding_revision,2);
+        assert_eq!(run.observe(&scope,&legacy,at),AudioClockRoute::Retire);
+    }
+
+    #[test]
+    fn actual_audio_clock_widget_is_one_shot_local_and_never_persists_draft(){
+        let root=std::env::temp_dir().join(format!("vrfusion-audio-clock-ui-{}",std::process::id()));
+        assert!(!root.exists());
+        let (raw,scope,_,_)=audio_clock_scope_fixture();let now=Instant::now();
+        let candidate=||AudioClockConsent{scope:scope.clone(),idle_revision:raw.driver_binding_revision,issued:now,deadline:now+Duration::from_secs(30)};
+        for en in [false,true]{
+            let ctx=egui::Context::default();ctx.set_style(VRFusionApp::control_style());
+            let mut app=offline_test_app(&root);app.preview=false;
+            let prefs=app.audio_preferences.clone();
+            assert!(app.audio_clock_next.is_none());
+            let draw=|app:&mut VRFusionApp,events,mut consent:Option<AudioClockConsent>|ctx.run(egui::RawInput{
+                screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(1000.,700.))),events,..Default::default()
+            },|ctx|{egui::CentralPanel::default().show(ctx,|ui|app.audio_clock_opt_in_ui(ui,en,consent.take()));});
+            let pos=|out:&egui::FullOutput|out.shapes.iter().find_map(|s|match &s.shape{
+                egui::Shape::Text(t) if t.galley.text()==Text::AudioClockOptIn.get(en)=>Some(t.visual_bounding_rect().center()),
+                _=>None,
+            }).expect("actual opt-in checkbox visible");
+            let press=|pos,pressed|egui::Event::PointerButton{pos,button:egui::PointerButton::Primary,pressed,modifiers:egui::Modifiers::NONE};
+            let p=pos(&draw(&mut app,vec![],None));
+            let _=draw(&mut app,vec![egui::Event::PointerMoved(p),press(p,true)],None);
+            let _=draw(&mut app,vec![press(p,false)],None);
+            assert!(app.audio_clock_next.is_none());
+            let p=pos(&draw(&mut app,vec![],Some(candidate())));
+            let _=draw(&mut app,vec![egui::Event::PointerMoved(p),press(p,true)],Some(candidate()));
+            let out=draw(&mut app,vec![press(p,false)],Some(candidate()));
+            assert!(app.audio_clock_next.is_some());
+            assert_eq!(app.audio_preferences,prefs);
+            assert!(out.platform_output.copied_text.is_empty());
+            // Actual Start handoff consumes consent even when revalidation
+            // fails. No live ADB worker/helper exists in this fixture.
+            assert!(app.take_audio_clock_for_start(&scope.destination.0,&scope.destination.1,&audio_ui::Selection::default()).is_none());
+            assert!(app.audio_clock_next.is_none());
+            app.audio_clock_next=Some(candidate());app.retire_audio_clock();
+            assert!(app.audio_clock_next.is_none());
+            let counts=stage_telemetry::AudioClockCounts{packets:9,pairs:2,unusable:3,no_delta:4,exact:true};
+            let out=ctx.run(egui::RawInput{screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(1000.,700.))),..Default::default()},|ctx|{
+                egui::CentralPanel::default().show(ctx,|ui|VRFusionApp::audio_clock_counts_ui(ui,en,Some(counts)));
+            });
+            let visible=|s:&str|out.shapes.iter().any(|shape|matches!(&shape.shape,egui::Shape::Text(t) if t.galley.text()==s));
+            assert!(visible(Text::AudioClockReport.get(en))&&visible(Text::AudioClockExactCounts.get(en)));
+            assert!(visible("9")&&visible("2")&&visible("3")&&visible("4"));
+            assert!(!visible(&scope.endpoint)&&!visible(&scope.target)&&out.platform_output.copied_text.is_empty());
+            assert_eq!(app.audio_preferences,prefs);
+            app.preview=true;
+        }
+        assert!(!root.exists());
+    }
+
     #[test]
     fn failed_start_save_remains_visible_after_successful_background_retry() {
         let root=std::env::temp_dir().join(format!("vrfusion-start-save-test-{}",std::process::id()));
@@ -7012,7 +7398,7 @@ mod tests {
             st.video_codec="h264".into(); st.bitrate_mbps=25; st.stream_fps=60.0;
         }
         app.config_writer=Some(ConfigWriter::new(app.root_dir.clone()).unwrap());
-        let intent=||PendingStartSave{serial:None,ip:None,audio:audio_ui::Selection::default(),manual_wifi_start:false};
+        let intent=||PendingStartSave{serial:None,ip:None,audio:audio_ui::Selection::default(),manual_wifi_start:false,audio_clock:None};
         app.queue_start_save("h264",25,60.0,intent());
         assert!(app.pending_start_save.is_some());
         app.config_writer.as_mut().unwrap().finish(); // wait only in test; no launcher

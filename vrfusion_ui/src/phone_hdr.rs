@@ -733,6 +733,16 @@ fn poll_interval_for(key: &PhoneKey, idle: bool, idle_failures: u32) -> Duration
 impl Probe {
     pub(crate) fn idle_verified(&self, now: Instant) -> bool { self.cache.idle && self.cache.current(now).is_some() }
 
+    // Read-only, exact current idle observation; retained HDR hints are not
+    // consent evidence. The caller captures this existing deadline before
+    // the ordinary Start path changes the probe from idle to active.
+    pub(crate) fn audio_clock_evidence_deadline(&self,key:&PhoneKey,now:Instant)->Option<Instant>{
+        if !self.cache.idle||self.cache.key.as_ref()!=Some(key)||self.temporary_forward_uncertain(){return None;}
+        let (received,caps)=self.cache.sample.as_ref()?;
+        if caps.audio_duplex!=Some(true)||now.checked_duration_since(*received)? >= IDLE_CAPS_TTL{return None;}
+        received.checked_add(IDLE_CAPS_TTL)
+    }
+
     pub(crate) fn last_verified(&self) -> Option<Capabilities> { self.cache.retained().cloned() }
 
     pub(crate) fn clear_selection(&mut self) {
@@ -1368,6 +1378,24 @@ mod tests {
         assert!(cache.current(now+Duration::from_secs(10)).unwrap().supports_mode("hevc_hdr10"));
         assert!(cache.current(now+IDLE_CAPS_TTL+Duration::from_millis(1)).is_none());
         cache.select(Some(other)); cache.update(key,now,Some(caps)); assert!(cache.current(now).is_none());
+    }
+    #[test]
+    fn audio_clock_consent_deadline_is_current_exact_idle_sample_only(){
+        let now=Instant::now();
+        let key=PhoneKey::Wifi{target:"192.168.4.5:5555".into(),ip:"192.168.4.5".parse().unwrap(),connected_serial:Some("192.168.4.5:5555".into())};
+        let other=PhoneKey::Wifi{target:"192.168.4.5:5555".into(),ip:"192.168.4.5".parse().unwrap(),connected_serial:None};
+        let mut probe=Probe::default();probe.cache.idle=true;probe.cache.select(Some(key.clone()));
+        probe.cache.update(key.clone(),now,Capabilities::parse("STAT:AUDIO_DUPLEX=1;HDR_TYPES=2;HEVC_MAIN10=1"));
+        assert_eq!(probe.audio_clock_evidence_deadline(&key,now),Some(now+IDLE_CAPS_TTL));
+        assert_eq!(probe.audio_clock_evidence_deadline(&key,now+IDLE_CAPS_TTL-Duration::from_millis(1)),Some(now+IDLE_CAPS_TTL));
+        assert!(probe.audio_clock_evidence_deadline(&key,now+IDLE_CAPS_TTL).is_none());
+        assert!(probe.audio_clock_evidence_deadline(&key,now-Duration::from_millis(1)).is_none());
+        assert!(probe.audio_clock_evidence_deadline(&other,now).is_none());
+        probe.cache.idle=false;assert!(probe.audio_clock_evidence_deadline(&key,now).is_none());
+        probe.cache.idle=true;probe.cache.sample=None;
+        assert!(probe.last_verified().is_some());assert!(probe.audio_clock_evidence_deadline(&key,now).is_none());
+        probe.cache.update(key.clone(),now,Capabilities::parse("STAT:AUDIO_DUPLEX=0"));
+        assert!(probe.audio_clock_evidence_deadline(&key,now).is_none());
     }
     #[test]
     fn live_to_stop_retains_only_selected_hardware_not_runtime_proof() {

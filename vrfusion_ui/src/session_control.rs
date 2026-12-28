@@ -101,7 +101,6 @@ pub fn run_owned_start(root:PathBuf,adb_serial:Option<String>,phone_address:Opti
 
 // Separate runtime request, not persisted audio preferences. The UI must
 // retire this same owner synchronously on Stop/replacement/route loss.
-// The launcher flag is connected only with the explicit UI consent stage.
 pub fn run_owned_start_with_audio_clock(root:PathBuf,adb_serial:Option<String>,phone_address:Option<String>,
     audio:AudioSelection,stages:stage_telemetry::Session,request_audio_clock:bool)->Receiver<Outcome>{
     run_with_audio_timeout(root,Operation::Start,adb_serial,phone_address,audio,START_WAIT_LIMIT,Some(stages),request_audio_clock)
@@ -117,6 +116,20 @@ fn run_with_audio_timeout(
     stages:Option<stage_telemetry::Session>,
     request_audio_clock:bool,
 ) -> Receiver<Outcome> {
+    run_with_audio_timeout_with_nonce(root,operation,adb_serial,phone_address,audio,timeout,stages,request_audio_clock,diagnostic_nonce)
+}
+
+fn run_with_audio_timeout_with_nonce(
+    root: PathBuf,
+    operation: Operation,
+    adb_serial: Option<String>,
+    phone_address: Option<String>,
+    audio: AudioSelection,
+    timeout: Duration,
+    stages:Option<stage_telemetry::Session>,
+    request_audio_clock:bool,
+    make_nonce:impl FnOnce()->Option<String>+Send+'static,
+) -> Receiver<Outcome> {
     let (tx, rx) = mpsc::channel();
     let error_tx = tx.clone();
     let stage_on_spawn_failure=stages.clone();
@@ -126,9 +139,9 @@ fn run_with_audio_timeout(
             // Only our explicit argument validator, not arbitrary OS InvalidInput,
             // authorizes the canonical INVALID_INPUT code.
             let invalid=invalid_start(operation,adb_serial.as_deref(),phone_address.as_deref(),&audio);
+            let nonce=(operation==Operation::Start).then(make_nonce).flatten();
             let request_audio_clock=request_audio_clock && operation==Operation::Start && stages.is_some()
-                && audio.valid() && audio.playback_endpoint.is_some() && !audio.mic && audio.mic_render_endpoint.is_none();
-            let nonce=(operation==Operation::Start).then(diagnostic_nonce).flatten();
+                && nonce.is_some()&&capture_clock_playback_only(&audio);
             let result = launch(
                 &root,
                 operation,
@@ -136,9 +149,10 @@ fn run_with_audio_timeout(
                 phone_address.as_deref(),
                 &audio,
                 nonce.as_deref(),
+                if request_audio_clock{stages.as_ref()}else{None},
             );
             match result {
-                Ok(child) => supervise(child, operation, timeout, tx,stages,nonce,request_audio_clock),
+                Ok((child,clock_requested)) => supervise(child, operation, timeout, tx,stages,nonce,clock_requested),
                 Err(error) => {
                     if let Some(stages)=stages{stages.retire_audio_clock();}
                     let mut failure=outcome(operation,Status::Failed,error.to_string());
@@ -157,6 +171,13 @@ fn run_with_audio_timeout(
 fn invalid_start(operation:Operation,adb_serial:Option<&str>,phone_address:Option<&str>,audio:&AudioSelection)->bool{
     operation==Operation::Start&&([adb_serial,phone_address].into_iter().flatten().any(|s|s.starts_with('-'))||!audio.valid())
 }
+fn capture_clock_playback_only(audio:&AudioSelection)->bool{
+    audio.valid()&&audio.playback_endpoint.as_deref().is_some_and(|id|!id.trim().is_empty())
+        &&!audio.mic&&audio.mic_render_endpoint.is_none()
+}
+fn valid_diagnostic_nonce(nonce:&str)->bool{
+    nonce.len()==32&&nonce.bytes().all(|b|matches!(b,b'0'..=b'9'|b'a'..=b'f'))&&nonce.bytes().any(|b|b!=b'0')
+}
 fn launch(
     root: &Path,
     operation: Operation,
@@ -164,7 +185,8 @@ fn launch(
     phone_address: Option<&str>,
     audio: &AudioSelection,
     nonce: Option<&str>,
-) -> std::io::Result<Child> {
+    audio_clock_owner:Option<&stage_telemetry::Session>,
+) -> std::io::Result<(Child,bool)> {
     if operation == Operation::Start && [adb_serial, phone_address].into_iter().flatten().any(|s| s.starts_with('-')) {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "Invalid launcher argument"));
     }
@@ -225,7 +247,12 @@ fn launch(
             }
         }
     }
-    command.spawn()
+    // Check this exact owner's revocation at the last local launch boundary,
+    // without holding a mutex across external process creation.
+    let clock_requested=operation==Operation::Start&&nonce.is_some_and(valid_diagnostic_nonce)&&capture_clock_playback_only(audio)
+        &&audio_clock_owner.is_some_and(stage_telemetry::Session::audio_clock_request_open);
+    if clock_requested{command.arg("-AudioCaptureClockEvidence");}
+    command.spawn().map(|child|(child,clock_requested))
 }
 
 fn outcome(operation: Operation, status: Status, detail: String) -> Outcome {
@@ -1000,14 +1027,20 @@ exit 0
         // A synthetic launcher script only; no audio helper, phone or endpoint
         // is opened. A following ordinary video stage acts as a pipe-order
         // acknowledgement that the preceding audio record was consumed.
-        for (request,mic,want) in [(true,false,true),(false,false,false),(true,true,false)]{
+        for (request,mic,legacy,want_flag,want_report) in [
+            (true,false,false,true,true),(false,false,false,false,false),
+            (true,true,false,false,false),(true,false,true,true,false),
+        ]{
             let stub=Stub::new(r#"
-param([string]$AudioPlaybackEndpoint,[switch]$AudioMic)
+param([string]$AudioPlaybackEndpoint,[switch]$AudioMic,[switch]$AudioCaptureClockEvidence)
+[IO.File]::WriteAllText((Join-Path $PSScriptRoot 'flag'),$(if($AudioCaptureClockEvidence){'1'}else{'0'}))
 Write-Output 'VRFUSION_START status=accepted'
 Add-Type -Name Tick -Namespace AudioClockTest -MemberDefinition '[System.Runtime.InteropServices.DllImport("kernel32.dll")] public static extern ulong GetTickCount64();'
 $n=$env:VRFUSION_UI_DIAG_NONCE
 $t=[AudioClockTest.Tick]::GetTickCount64()
-Write-Output "VRFUSION_AUDIO_CLOCK_V1 $n $t 3 1 1 1 1"
+if(Test-Path -LiteralPath (Join-Path $PSScriptRoot 'legacy-output')){
+    Write-Output 'VRAUDIO_CAPTURE_CLOCK_V1 packets=3 pairs=1 unusable=1 no_delta=1 exact=1'
+}else{Write-Output "VRFUSION_AUDIO_CLOCK_V1 $n $t 3 1 1 1 1"}
 Write-Output 'VRFUSION_STAGE_OWNER_V1 ff 2'
 Write-Output "VRFUSION_STAGE_V1 ff 2 3 2 $t 1 2 3 5"
 $gate=Join-Path $PSScriptRoot 'exit-gate'
@@ -1015,6 +1048,7 @@ $clock=[Diagnostics.Stopwatch]::StartNew()
 while(!(Test-Path -LiteralPath $gate) -and $clock.ElapsedMilliseconds -lt 10000){Start-Sleep -Milliseconds 40}
 exit 0
 "#);
+            if legacy{fs::write(stub.0.join("legacy-output"),b"1").unwrap();}
             let owner=stage_telemetry::Session::default();
             let audio=AudioSelection{playback_endpoint:Some("fixture playback".into()),mic,mic_render_endpoint:None};
             let rx=run_owned_start_with_audio_clock(stub.0.clone(),None,None,audio,owner.clone(),request);
@@ -1025,7 +1059,8 @@ exit 0
                 assert!(Instant::now()<deadline,"ordinary stage after audio report not received");
                 thread::sleep(POLL);
             }
-            assert_eq!(owner.audio_clock_snapshot().map(|counts|counts.packets),want.then_some(3));
+            assert_eq!(fs::read_to_string(stub.0.join("flag")).unwrap(),if want_flag{"1"}else{"0"});
+            assert_eq!(owner.audio_clock_snapshot().map(|counts|counts.packets),want_report.then_some(3));
             owner.retire_audio_clock();
             assert!(owner.audio_clock_snapshot().is_none());
             fs::write(stub.0.join("exit-gate"),b"go").unwrap();
@@ -1033,6 +1068,51 @@ exit 0
             while owner.ended().is_none(){assert!(Instant::now()<deadline);thread::sleep(POLL);}
             assert!(owner.audio_clock_snapshot().is_none());
         }
+    }
+
+    #[test]
+    fn actual_clock_flag_absent_for_nonowned_rng_failure_retired_stop_and_legacy_start(){
+        const NONCE:&str="0123456789abcdef0123456789abcdef";
+        let body=r#"
+param([switch]$Stop,[string]$AudioPlaybackEndpoint,[switch]$AudioMic,[string]$AudioMicRenderEndpoint,[switch]$AudioCaptureClockEvidence)
+[IO.File]::WriteAllText((Join-Path $PSScriptRoot 'flag'),$(if($AudioCaptureClockEvidence){'1'}else{'0'}))
+[IO.File]::WriteAllText((Join-Path $PSScriptRoot 'nonce-present'),$(if($env:VRFUSION_UI_DIAG_NONCE){'1'}else{'0'}))
+if($Stop){Write-Output 'VRFUSION_STOP status=stopped'}
+else{Write-Output 'VRFUSION_START status=accepted'}
+exit 0
+"#;
+        let playback=||AudioSelection{playback_endpoint:Some("fixture playback".into()),mic:false,mic_render_endpoint:None};
+        for (op,owned,retired,rng_ok,audio) in [
+            (Operation::Start,false,false,true,playback()), // no owned report state
+            (Operation::Start,true,false,false,playback()), // RNG failure, still ordinary Start
+            (Operation::Start,true,true,true,playback()), // prelaunch retirement
+            (Operation::Start,true,false,true,AudioSelection::default()), // no playback
+            (Operation::Start,true,false,true,AudioSelection{playback_endpoint:Some("   ".into()),..playback()}), // launcher rejects blank diagnostic source
+            (Operation::Start,true,false,true,AudioSelection{mic:true,mic_render_endpoint:Some("fixture monitor".into()),..playback()}),
+            (Operation::Stop,true,false,true,playback()),
+        ]{
+            let stub=Stub::new(body);
+            let stages=owned.then(stage_telemetry::Session::default);
+            if retired{stages.as_ref().unwrap().retire_audio_clock();}
+            let rx=run_with_audio_timeout_with_nonce(stub.0.clone(),op,None,None,audio,wait_limit(op),stages.clone(),true,move||rng_ok.then(||NONCE.into()));
+            let outcome=rx.recv_timeout(Duration::from_secs(15)).unwrap();
+            assert_eq!(outcome.status,if op==Operation::Stop{Status::Stopped}else{Status::Started});
+            assert_eq!(fs::read_to_string(stub.0.join("flag")).unwrap(),"0");
+            assert_eq!(fs::read_to_string(stub.0.join("nonce-present")).unwrap(),if op==Operation::Start&&rng_ok{"1"}else{"0"});
+            if let Some(stages)=stages.filter(|_|op==Operation::Start){
+                let deadline=Instant::now()+Duration::from_secs(5);
+                while stages.ended().is_none(){assert!(Instant::now()<deadline);thread::sleep(POLL);}
+                assert!(stages.audio_clock_snapshot().is_none());
+            }
+        }
+        // The preexisting owned Start entry point remains default-off.
+        let stub=Stub::new(body);
+        let stages=stage_telemetry::Session::default();
+        let rx=run_owned_start(stub.0.clone(),None,None,playback(),stages.clone());
+        assert_eq!(rx.recv_timeout(Duration::from_secs(15)).unwrap().status,Status::Started);
+        assert_eq!(fs::read_to_string(stub.0.join("flag")).unwrap(),"0");
+        let deadline=Instant::now()+Duration::from_secs(5);
+        while stages.ended().is_none(){assert!(Instant::now()<deadline);thread::sleep(POLL);}
     }
 
     #[test]
@@ -1115,7 +1195,7 @@ exit 0
         assert!(!deadline_exceeded(false, now, now + POLL));
         let stub = Stub::new("throw 'must not run'");
         for (serial, address) in [(Some("-Stop"), None), (None, Some("-Stop"))] {
-            let error = launch(&stub.0, Operation::Start, serial, address, &AudioSelection::default(),None).unwrap_err();
+            let error = launch(&stub.0, Operation::Start, serial, address, &AudioSelection::default(),None,None).unwrap_err();
             assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
         }
     }

@@ -65,6 +65,13 @@ impl Session{
                 .map(AudioClockSlot::Active).unwrap_or(AudioClockSlot::Retired);
         }
     }
+    // The launcher samples this immediately before spawn. A synchronous
+    // observed retirement suppresses the optional flag; this does not hold
+    // a lock over process creation or recall an already-entered spawn.
+    pub fn audio_clock_request_open(&self)->bool{
+        let o=self.0.lock().unwrap_or_else(|e|e.into_inner());
+        o.end.is_none()&&matches!(&o.audio_clock,AudioClockSlot::Unarmed)
+    }
     pub fn retire_audio_clock(&self){
         let mut o=self.0.lock().unwrap_or_else(|e|e.into_inner());
         o.audio_clock=AudioClockSlot::Retired;
@@ -142,9 +149,11 @@ mod tests{
         let report=|nonce,at|format!("VRFUSION_AUDIO_CLOCK_V1 {nonce} {at} 3 1 1 1 1");
         let counts=AudioClockCounts{packets:3,pairs:1,unusable:1,no_delta:1,exact:true};
         let owner=Session::default();let replacement=Session::default();
+        assert!(owner.audio_clock_request_open());
         owner.record_audio_clock_with_clock(true,&report(NONCE,100),true,false,||100);
         assert!(owner.audio_clock_snapshot_with_clock(||100).is_none());
         owner.arm_audio_clock(NONCE);
+        assert!(!owner.audio_clock_request_open());
         owner.record_audio_clock_with_clock(true,&report(NONCE,100),true,false,||100);
         assert_eq!(owner.audio_clock_snapshot_with_clock(||100),Some(counts));
         owner.record("VRFUSION_STAGE_CLEAR_V1",101);owner.clear();
@@ -153,6 +162,7 @@ mod tests{
         owner.record_audio_clock_with_clock(true,&report(NONCE,8_101),true,false,||8_101);
         assert_eq!(owner.audio_clock_snapshot_with_clock(||8_101),Some(counts));
         owner.retire_audio_clock();
+        assert!(!owner.audio_clock_request_open());
         owner.arm_audio_clock(NONCE);owner.clear();
         owner.record_audio_clock_with_clock(true,&report(NONCE,8_102),true,false,||8_102);
         assert!(owner.audio_clock_snapshot_with_clock(||8_102).is_none());
@@ -162,6 +172,7 @@ mod tests{
         replacement.record_audio_clock_with_clock(true,&report(OTHER,8_103),true,false,||8_103);
         assert_eq!(replacement.audio_clock_snapshot_with_clock(||8_103),Some(counts));
         replacement.finish(OwnedExit::Clean);replacement.clear();
+        assert!(!replacement.audio_clock_request_open());
         replacement.arm_audio_clock(OTHER);
         assert!(replacement.audio_clock_snapshot_with_clock(||8_104).is_none());
         let cancelled=Session::default();cancelled.retire_audio_clock();cancelled.arm_audio_clock(NONCE);
