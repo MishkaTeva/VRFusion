@@ -21,6 +21,18 @@ struct MappingView {
 };
 inline bool ValidAbi(const State* s){return s&&s->magic==kMagic&&s->version==kVersion&&s->bytes==sizeof(State)&&s->slotCount==kSlots&&s->width==kWidth&&s->height==kHeight&&s->format==kFormat&&s->generation&&s->producerPid;}
 inline bool FreshHeartbeat(State* s){const LONG64 hb=Load64(&s->producerHeartbeatMs);const auto now=GetTickCount64();return hb>0&&now>=static_cast<ULONGLONG>(hb)&&now-static_cast<ULONGLONG>(hb)<=kHeartbeatTimeoutMs;}
+
+// A successful reader claim is single-use for that mapping generation.
+// Clearing the PID before GPU cleanup would allow a delayed competing CAS
+// to reclaim an ACTIVE ring. Signal retirement by heartbeat=0 instead;
+// only the producer creates a fresh mapping with owner=0. Cleanup may touch
+// only its exact original producer/generation/consumer identity.
+inline bool RetireOwnedClaim(State* s,uint64_t generation,uint32_t producerPid,LONG consumerPid){
+    if(!s||!generation||!producerPid||!consumerPid||s->generation!=generation||
+       s->producerPid!=producerPid||Load32(&s->consumerPid)!=consumerPid)return false;
+    Store64(&s->consumerHeartbeatMs,0);
+    return true;
+}
 // Returns with one validated, unclaimed READY generation mapped. No claim, GPU
 // setup or network action occurs here. Check cancellation on every retry.
 template<class CancelCheck,class WaitNote>
@@ -36,19 +48,26 @@ void WaitReadyMapping(MappingView& view,const wchar_t* name,std::chrono::millise
             view.state=static_cast<State*>(MapViewOfFile(view.handle,FILE_MAP_READ|FILE_MAP_WRITE,0,0,sizeof(State)));
             if(!view.state)throw std::runtime_error("incompatible GPU mapping size/access");
             State* s=view.state;const LONG status=Load32(&s->status);const LONG owner=Load32(&s->consumerPid);
-            // Never wait behind or race an existing reader. A caller failing here
-            // has not claimed a ring and must not clear somebody else's PID.
-            if(owner!=0)throw std::runtime_error("GPU mapping already claimed by reader");
-            if(status==kReady){
+            // An owner is never reusable within its generation. STOPPED and
+            // owner-with-zero-heartbeat are nonclaimable transitions (including
+            // the tiny initial claim/heartbeat gap). Drop the mapping view and
+            // wait for retirement/recreation, or reject once a live owner appears.
+            if(status==kStopped)reason="stopped generation";
+            else if(status!=kReady&&status!=kInitializing&&status!=kActive)
+                throw std::runtime_error("invalid GPU producer status");
+            else if(owner!=0){
+                if(Load64(&s->consumerHeartbeatMs)!=0)
+                    throw std::runtime_error("GPU mapping already claimed by reader");
+                reason="reader claim transitioning or retiring";
+            }else if(status==kReady){
                 if(!ValidAbi(s))throw std::runtime_error("invalid GPU state ABI/generation");
                 if(!FreshHeartbeat(s))reason="READY heartbeat stale";
                 else if(Load32(&s->status)==kReady&&Load32(&s->consumerPid)==0)return;
-                else if(Load32(&s->consumerPid)!=0)throw std::runtime_error("GPU mapping reader claimed during startup");
+                else if(Load32(&s->consumerPid)!=0&&Load64(&s->consumerHeartbeatMs)!=0)
+                    throw std::runtime_error("GPU mapping reader claimed during startup");
                 else reason="READY changed during startup";
             }else if(status==kInitializing)reason="initializing";
-            else if(status==kStopped)reason="stopped generation";
-            else if(status==kActive)reason="ACTIVE without reader (transitioning)";
-            else throw std::runtime_error("invalid GPU producer status");
+            else reason="ACTIVE without reader (transitioning)";
         }
         view.Close(); // let producer recreate after a stopped/raw-reader grace interval
         const auto now=Clock::now();if(now>=deadline)throw std::runtime_error("GPU mapping not READY after startup wait: "+reason);

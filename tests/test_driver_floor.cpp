@@ -296,6 +296,37 @@ int main() {
     color_conversion_respects_padded_and_truncated_frames();
     camera_cache_rejects_old_modes_and_expired_frames();
     depth_preview_matches_old_palette_for_every_raw_value();
+    // E4 / O2: 3x3 IR depth quality grid counters, bounds, unknown=-1, conservative edge bits.
+    {
+        vrfusion::DepthCoverageGrid3x3 grid;
+        assert(grid.Percent(0) == -1 && grid.Percent(-1) == -1 && grid.Percent(9) == -1);
+        assert(grid.RowCoveragePercent(0) == -1 && grid.ColCoveragePercent(0) == -1);
+        assert(grid.LowCoverageEdgeBits() == 0); // unmeasured must not trigger false warnings.
+        // Out-of-bounds pixels ignored safely.
+        grid.Add(-1, 0, 1500);
+        grid.Add(320, 100, 1500);
+        grid.Add(100, -1, 1500);
+        grid.Add(100, 240, 1500);
+        assert(grid.Percent(0) == -1);
+        // Zone 0 (top-left): 1 valid, 1 zero hole, 1 too near, 1 too far -> 25%.
+        grid.Add(10, 10, 1500);
+        grid.Add(10, 10, 0);
+        grid.Add(10, 10, 300);
+        grid.Add(10, 10, 4200);
+        assert(grid.total[0] == 4 && grid.measured[0] == 1);
+        assert(grid.zeroHole[0] == 1 && grid.tooNear[0] == 1 && grid.tooFar[0] == 1);
+        assert(grid.Percent(0) == 25);
+        // Zone 8 (bottom-right): 2 zero holes -> 0%, triggers bottom + right low-coverage bits.
+        grid.Add(300, 220, 0);
+        grid.Add(300, 220, -5);
+        assert(grid.Percent(8) == 0 && grid.zeroHole[8] == 2);
+        const auto bits = grid.LowCoverageEdgeBits(20);
+        assert((bits & vrfusion::DepthCoverageGrid3x3::kTopLow) == 0);
+        assert((bits & vrfusion::DepthCoverageGrid3x3::kLeftLow) == 0);
+        assert((bits & vrfusion::DepthCoverageGrid3x3::kBottomLow) != 0);
+        assert((bits & vrfusion::DepthCoverageGrid3x3::kRightLow) != 0);
+        assert(grid.RowCoveragePercent(2) == 0 && grid.ColCoveragePercent(2) == 0);
+    }
     static_assert(vrfusion::FloorSampleAgeMs(50, 1050) == vrfusion::kMaxFloorAgeMs);
     static_assert(vrfusion::FloorSampleAgeMs(0, 100) == vrfusion::kUnknownFloorAgeMs);
     static_assert(vrfusion::FloorSampleAgeMs(150, 100) == vrfusion::kUnknownFloorAgeMs);

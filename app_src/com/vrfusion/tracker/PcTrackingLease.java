@@ -12,12 +12,19 @@ final class PcTrackingLease {
     static final class AudioLease {
         private String token;
         private long deadline;
+        private boolean connectionClaimed;
         AudioLease(String token,long now) {
             if (!validToken(token)) throw new IllegalArgumentException("audio token");
             this.token=token;deadline=now+TTL_MS;
         }
         synchronized boolean live(long now) { return token!=null && now<deadline; }
         synchronized boolean matches(String requested,long now) { return live(now) && token.equals(requested); }
+        /** One authenticated peer per explicit offer; renewal preserves its
+         * lifetime but can never authorize a second connection. */
+        synchronized boolean claimConnection(String requested,long now) {
+            if(connectionClaimed||!matches(requested,now))return false;
+            connectionClaimed=true;return true;
+        }
         synchronized boolean renew(String requested,long now) {
             if (!matches(requested,now)) return false;
             deadline=now+TTL_MS;
@@ -39,6 +46,13 @@ final class PcTrackingLease {
         void observe(int startId) { latestStartId = startId; }
         int latestStartId() { return latestStartId; }
         boolean pending() { return pendingTarget != null; }
+        enum RejectedAction { RETIRE_IDLE, KEEP_MANUAL, KEEP_PC }
+        // Rejected actions advance the Android startId only. They never
+        // replace an accepted pending resolver generation or its owner.
+        RejectedAction rejectedAction(boolean running,boolean pcOwned) {
+            if(pcOwned)return RejectedAction.KEEP_PC;
+            return running||pending()?RejectedAction.KEEP_MANUAL:RejectedAction.RETIRE_IDLE;
+        }
         long begin(String target) { pendingTarget = normalizeTarget(target); return ++generation; }
         boolean matchesPendingTarget(String target) {
             return pendingTarget != null && pendingTarget.equals(normalizeTarget(target));

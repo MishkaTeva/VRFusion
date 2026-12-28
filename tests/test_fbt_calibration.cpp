@@ -157,6 +157,32 @@ int main() {
     assert(!freeze.Observe(freeze.frozenAt+20,true,displaced)); // Live samples cannot change hold.
     FbtFrozenPose old=held;assert(freeze.Resolve(0,heldProfile,heldOffsets,held)&&close(old.position.x,held.position.x)&&close(old.position.y,held.position.y));
     assert(!freeze.Resolve(8,heldProfile,heldOffsets,held));
+    FbtProfile previewSaved{},draft{};FbtOffsets zero{},xyz{};FbtPreviewDeltas diffs{};
+    FbtPreviewRequest req{};
+    auto payload=std::string("42 18 ")+FormatFbtProfile(previewSaved)+" "+FormatFbtOffsets(zero)+" "+FormatFbtProfile(draft)+" "+FormatFbtOffsets(xyz);
+    assert(ParseFbtPreviewRequest(payload,req)&&req.nonce==42&&req.id==18&&req.saved==previewSaved&&req.draftOffsets==xyz);
+    assert(!ParseFbtPreviewRequest(payload+" extra",req)&&req.nonce==42);
+    assert(!ParseFbtPreviewRequest(" "+payload,req)&&req.id==18);
+    assert(!ParseFbtPreviewRequest("-"+payload,req)&&req.nonce==42);
+
+    assert(CompareFbtFrozen(freeze,freeze.frozenAt,freeze.frozenAt,previewSaved,zero,draft,zero,diffs));
+    for(auto d:diffs)assert(d.mm==0&&d.angleTenths==0);
+    draft.fill(1);
+    assert(CompareFbtFrozen(freeze,freeze.frozenAt+1,freeze.frozenAt,previewSaved,zero,draft,zero,diffs));
+    for(auto d:diffs)assert(d.angleTenths==900&&d.mm<=9);
+    xyz[0]={10,0,0};
+    assert(CompareFbtFrozen(freeze,freeze.frozenAt+1,freeze.frozenAt,previewSaved,zero,previewSaved,xyz,diffs)&&diffs[0].mm==100&&diffs[0].angleTenths==0);
+    auto mirrored=freeze;mirrored.snapshot.mirror=true;
+    assert(CompareFbtFrozen(mirrored,mirrored.frozenAt,mirrored.frozenAt,previewSaved,zero,previewSaved,xyz,diffs)&&diffs[0].mm==100);
+    auto qflip=freeze;qflip.snapshot.proximalOrientation[0]={-1,0,0,0};
+    assert(CompareFbtFrozen(qflip,qflip.frozenAt,qflip.frozenAt,previewSaved,zero,draft,zero,diffs)&&diffs[0].angleTenths==0);
+    assert(!CompareFbtFrozen(freeze,freeze.frozenAt-1,freeze.frozenAt,previewSaved,zero,draft,xyz,diffs));
+    assert(!CompareFbtFrozen(freeze,freeze.frozenAt+1,freeze.frozenAt-1,previewSaved,zero,draft,xyz,diffs));
+    assert(!CompareFbtFrozen(freeze,freeze.frozenAt+kFbtFreezeHoldMs,freeze.frozenAt,previewSaved,zero,draft,xyz,diffs));
+    xyz[7]={20,20,20};
+    assert(!CompareFbtFrozen(freeze,freeze.frozenAt+1,freeze.frozenAt,previewSaved,zero,draft,xyz,diffs));
+    assert(freeze.renewedAt==freeze.frozenAt&&freeze.status==FbtFreezeStatus::Frozen);
+
     const uint64_t expire=freeze.frozenAt+kFbtFreezeHoldMs;
     assert(freeze.Renew(expire-100));freeze.Tick(expire+100);
     assert(freeze.status==FbtFreezeStatus::Frozen&&freeze.LeftMs(expire+100)==kFbtFreezeHoldMs-200);

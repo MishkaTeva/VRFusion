@@ -10,6 +10,7 @@ use std::{
 };
 
 use crate::PHONE_PORT;
+use crate::decoder_activity::DecoderActivity;
 const QUERY_TIMEOUT: Duration = Duration::from_millis(350);
 const TCP_POLL_BUDGET: Duration = Duration::from_millis(1050);
 const TCP_IDLE_LIMIT: Duration = Duration::from_millis(1750);
@@ -28,6 +29,104 @@ pub(crate) struct DecoderCapability {
     pub(crate) advertised_max_millifps: Option<u64>,
 }
 
+// Software support advertised only by an exact negotiated GET_STAT.
+// This is never proof of live decoder, hardware, permission or mic readiness.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ExtensionCaps {
+    mask: u32,
+    requested: Instant,
+    received: Instant,
+}
+impl ExtensionCaps {
+    fn parse(text: &str, requested: Instant, received: Instant) -> Option<Self> {
+        if received.checked_duration_since(requested)? > TCP_POLL_BUDGET { return None; }
+        let mut raw=None;
+        for pair in text.trim_end_matches(['\r','\n']).strip_prefix("STAT:")?.split(';') {
+            if pair=="EXT_CAPS_V1" { return None; }
+            if let Some(("EXT_CAPS_V1",value))=pair.split_once('=') {
+                if raw.replace(value).is_some() { return None; }
+            }
+        }
+        let raw=raw?;
+        if raw.is_empty() || raw.len()>10
+            || (raw.len()>1 && raw.starts_with('0')) || !raw.bytes().all(|b|b.is_ascii_digit()) {
+            return None;
+        }
+        Some(Self { mask: raw.parse().ok()?, requested, received })
+    }
+    fn fresh_at(self, now: Instant) -> bool {
+        now >= self.received && now.checked_duration_since(self.requested).is_some_and(|age|age<=SAMPLE_TTL)
+    }
+    fn flags_at(self, now: Instant) -> Option<(bool,bool)> {
+        self.fresh_at(now).then_some((self.mask&1!=0,self.mask&2!=0))
+    }
+}
+
+/// Actual Android rotation-vector source reported by the selected live service.
+/// No implication about yaw drift, accuracy, gyro freshness or pose quality.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RotationSource { Game, Fused, Unknown }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RotationSourceSample {
+    source: RotationSource,
+    requested: Instant,
+    received: Instant,
+}
+impl RotationSourceSample {
+    fn parse(text: &str, requested: Instant, received: Instant) -> Option<Self> {
+        if received.checked_duration_since(requested)? > TCP_POLL_BUDGET { return None; }
+        let mut raw=None;
+        for pair in text.trim_end_matches(['\r','\n']).strip_prefix("STAT:")?.split(';') {
+            let Some((name,value))=pair.split_once('=') else {
+                if pair.trim()=="ROT_SOURCE" { return None; }
+                continue;
+            };
+            if name.trim()=="ROT_SOURCE" {
+                if name!="ROT_SOURCE" || raw.replace(value).is_some() { return None; }
+            }
+        }
+        let source=match raw? {
+            "GAME"=>RotationSource::Game, "FUSED"=>RotationSource::Fused,
+            "UNKNOWN"=>RotationSource::Unknown, _=>return None,
+        };
+        Some(Self {source,requested,received})
+    }
+    fn current(self,now:Instant)->Option<RotationSource> {
+        (now>=self.received && now.checked_duration_since(self.requested).is_some_and(|age|age<SAMPLE_TTL))
+            .then_some(self.source)
+    }
+}
+
+/// Pseudonymous installation identity is deliberately not printable in debug output.
+/// It is profile evidence, not authentication or permission to apply settings.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct InstallId([u8;36]);
+impl std::fmt::Debug for InstallId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("InstallId(<redacted>)") }
+}
+impl InstallId {
+    // Internal profile-store key only. Never include in logs or diagnostics.
+    pub(crate) fn as_str(&self) -> &str { std::str::from_utf8(&self.0).expect("validated ASCII install ID") }
+    fn parse(text: &str, extension: ExtensionCaps) -> Option<Self> {
+        if extension.mask & 4 == 0 { return None; }
+        let mut raw=None;
+        for pair in text.trim_end_matches(['\r','\n']).strip_prefix("STAT:")?.split(';') {
+            if pair=="INSTALL_UUID_V1" { return None; }
+            if let Some(("INSTALL_UUID_V1",value))=pair.split_once('=') {
+                if raw.replace(value).is_some() { return None; }
+            }
+        }
+        let bytes: [u8;36]=raw?.as_bytes().try_into().ok()?;
+        if bytes[14]!=b'4' || !matches!(bytes[19],b'8'|b'9'|b'a'|b'b') {return None;}
+        for (i,c) in bytes.iter().copied().enumerate() {
+            if matches!(i,8|13|18|23) {
+                if c!=b'-' { return None; }
+            } else if !matches!(c,b'0'..=b'9'|b'a'..=b'f') { return None; }
+        }
+        Some(Self(bytes))
+    }
+}
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Capabilities {
     hdr_types: Option<BTreeSet<u32>>,
@@ -42,6 +141,10 @@ pub(crate) struct Capabilities {
     pub(crate) dovi_p81_au: Option<bool>,
     pub(crate) dovi_p81_requested: Option<bool>,
     pub(crate) dovi_p81_active: Option<bool>,
+    pub(crate) decoder_activity:Option<DecoderActivity>,
+    extension_caps:Option<ExtensionCaps>,
+    rotation_source:Option<RotationSourceSample>,
+    install_id:Option<InstallId>,
     pub(crate) display_millihz: Option<u64>,
     pub(crate) display_max_millihz: Option<u64>,
     pub(crate) display_dimensions: Option<(u32, u32)>,
@@ -152,6 +255,10 @@ impl Capabilities {
             dovi_p81_au: parse_flag(dovi_au_raw),
             dovi_p81_requested: parse_flag(dovi_req_raw),
             dovi_p81_active: parse_flag(dovi_active_raw),
+            decoder_activity:None,
+            extension_caps:None,
+            rotation_source:None,
+            install_id:None,
             display_millihz: parse_rate(disp_hz_raw),
             display_max_millihz: parse_rate(disp_max_hz_raw),
             display_dimensions: parse_dimension(disp_w_raw).zip(parse_dimension(disp_h_raw)),
@@ -161,6 +268,43 @@ impl Capabilities {
             h264_4k: decoder(h264_4k_raw, h264_4k_fps_raw),
             hevc_4k: decoder(hevc_4k_raw, hevc_4k_fps_raw),
         })
+    }
+
+    fn parse_modern(text:&str,request:Instant,received:Instant)->Option<Self>{
+        let mut caps=Self::parse(text)?;
+        caps.decoder_activity=DecoderActivity::parse_modern(text,request,received);
+        caps.extension_caps=ExtensionCaps::parse(text,request,received);
+        caps.rotation_source=RotationSourceSample::parse(text,request,received);
+        caps.install_id=caps.extension_caps.and_then(|extension|InstallId::parse(text,extension));
+        Some(caps)
+    }
+
+    pub(crate) fn rotation_source_after(&self,now:Instant,not_before:Instant)->Option<RotationSource> {
+        let sample=self.rotation_source?;
+        (sample.requested>=not_before).then_some(())?;
+        sample.current(now)
+    }
+    #[cfg(test)]
+    fn rotation_source_at(&self,now:Instant)->Option<RotationSource> {
+        self.rotation_source_after(now,self.rotation_source?.requested)
+    }
+
+    pub(crate) fn extension_flags_at(&self, now: Instant) -> Option<(bool,bool)> {
+        self.extension_caps?.flags_at(now)
+    }
+
+    /// Only for a later explicit same-pair profile decision; never from retained or idle data.
+    /// A fresher selected-peer poll is needed before confirmation/application, not an auth proof.
+    #[allow(dead_code)] // integration in the next bounded profile-store phase
+    pub(crate) fn install_id_at(&self, now: Instant) -> Option<InstallId> {
+        self.extension_caps?.fresh_at(now).then_some(self.install_id?)
+    }
+
+    /// Exact request-derived expiry; never lengthen it when handing work to another thread.
+    pub(crate) fn install_evidence_at(&self, now: Instant) -> Option<(InstallId, Instant)> {
+        let extension = self.extension_caps?;
+        let id = self.install_id_at(now)?;
+        Some((id, extension.requested.checked_add(SAMPLE_TTL)?))
     }
 
     /// One square eye within the physical side-by-side display and fixed
@@ -432,10 +576,10 @@ impl Cache {
             if let Some(caps)=caps.as_ref().filter(|c| c.hdr_types_known() && c.main10_known()) {
                 let mut retained=caps.clone();
                 // A retained hardware survey is never proof of current negotiated intent or decoder activity.
-                retained.dovi_p81_requested=None; retained.dovi_p81_active=None;
+                retained.dovi_p81_requested=None; retained.dovi_p81_active=None;retained.decoder_activity=None;retained.extension_caps=None;retained.install_id=None;retained.rotation_source=None;
                 self.last_verified=Some((at,retained));
             }
-            self.sample = caps.map(|caps| (at, caps));
+            self.sample = caps.map(|mut caps| {if self.idle{caps.decoder_activity=None;caps.extension_caps=None;caps.install_id=None;caps.rotation_source=None;} (at, caps)});
         }
     }
 
@@ -515,8 +659,9 @@ impl PhoneTcp {
         }) { self.close_live(); }
         if let Some(live) = self.live.as_mut() {
             if cancel.attach(&live.stream).is_some() {
+                let request=Instant::now();
                 if let Some(caps) = command_reply(&mut live.stream,b"GET_STAT\n",deadline,cancel)
-                    .and_then(|line| Capabilities::parse(std::str::from_utf8(&line).ok()?))
+                    .and_then(|line| Capabilities::parse_modern(std::str::from_utf8(&line).ok()?,request,Instant::now()))
                 {
                     live.last_used=Instant::now();
                     live.commands+=1;
@@ -541,8 +686,9 @@ impl PhoneTcp {
                         .is_some_and(|caps|caps.hdr_types_known()||caps.main10_known()||caps.display_millihz.is_some());
                     return None;
                 }
+                let request=Instant::now();
                 let line=command_reply(&mut stream,b"GET_STAT\n",deadline,cancel)?;
-                let caps=Capabilities::parse(std::str::from_utf8(&line).ok()?)?;
+                let caps=Capabilities::parse_modern(std::str::from_utf8(&line).ok()?,request,Instant::now())?;
                 Some((caps,stream))
             })();
             if let Some((caps,stream))=negotiated {
@@ -645,7 +791,11 @@ impl Probe {
             self.idle_failures = 0;
             self.generation = self.generation.wrapping_add(1);
         }
-        if !allow_poll { self.pause_transport(); }
+        if !allow_poll {
+            self.pause_transport();
+            // Paused status is not evidence that local identity sharing remains enabled.
+            if let Some((_,caps))=&mut self.cache.sample { caps.install_id=None;caps.rotation_source=None; }
+        }
         if let Some(rx) = &self.pending {
             match rx.try_recv() {
                 Ok((generation, key, at, caps, mut tcp)) => {
@@ -1470,6 +1620,154 @@ mod tests {
         assert_eq!(received,cmd);
     }
     const MOCK_STAT:&[u8]=b"STAT:HDR_TYPES=2;HEVC_MAIN10=1;HDR10PLUS_DECODE=0\n";
+
+    #[test]
+    fn decoder_activity_requires_negotiated_modern_and_is_not_retained(){
+        const ACTIVITY:&[u8]=b"STAT:HDR_TYPES=2;HEVC_MAIN10=1;EXT_CAPS_V1=3;DEC_ACTIVITY_V1=4,1,100,2000,1,0,20,1,0,10,2,8;ROT_SOURCE=GAME\n";
+        let listener=std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr=listener.local_addr().unwrap();
+        let worker=thread::spawn(move||{
+            let(mut socket,_)=listener.accept().unwrap();
+            expect_command(&mut socket,b"HELLO_V2\n");socket.write_all(b"KEEPALIVE\n").unwrap();
+            expect_command(&mut socket,b"GET_STAT\n");socket.write_all(ACTIVITY).unwrap();
+            drop(socket);
+            let(mut legacy,_)=listener.accept().unwrap();
+            expect_command(&mut legacy,b"GET_STAT\n");legacy.write_all(ACTIVITY).unwrap();
+        });
+        let mut tcp=PhoneTcp::default();
+        let current=tcp.query(addr,&ProbeCancel::default()).unwrap();
+        assert!(current.decoder_activity.is_some());
+        assert_eq!(current.extension_flags_at(Instant::now()),Some((true,true)));
+        assert_eq!(current.rotation_source_at(Instant::now()),Some(RotationSource::Game));
+        // Unnegotiated legacy parses existing capabilities but strips this grouped field.
+        let legacy=query_tcp_deadline(addr,Instant::now()+TCP_POLL_BUDGET,&ProbeCancel::default()).unwrap();
+        assert!(legacy.decoder_activity.is_none());
+        assert_eq!(legacy.extension_flags_at(Instant::now()),None);
+        assert_eq!(legacy.rotation_source_at(Instant::now()),None);
+        worker.join().unwrap();
+        let key=PhoneKey::Usb{serial:"TEST".into()};
+        let mut cache=Cache::default();cache.select(Some(key.clone()));
+        cache.update(key.clone(),Instant::now(),Some(current.clone()));
+        assert!(cache.retained().unwrap().decoder_activity.is_none());
+        assert_eq!(cache.retained().unwrap().extension_flags_at(Instant::now()),None);
+        cache.idle=true;cache.update(key,Instant::now(),Some(current));
+        assert!(cache.current(Instant::now()).unwrap().decoder_activity.is_none());
+        assert_eq!(cache.current(Instant::now()).unwrap().extension_flags_at(Instant::now()),None);
+        cache.select(Some(PhoneKey::Usb{serial:"OTHER".into()}));
+        assert!(cache.current(Instant::now()).is_none());
+    }
+    #[test]
+    fn rotation_source_is_modern_exact_and_request_bound() {
+        let start=Instant::now();
+        let reply=start+Duration::from_millis(100);
+        for (raw,expected) in [("GAME",RotationSource::Game),("FUSED",RotationSource::Fused),("UNKNOWN",RotationSource::Unknown)] {
+            let text=format!("STAT:ROT_SOURCE={raw}");
+            let caps=Capabilities::parse_modern(&text,start,reply).unwrap();
+            assert_eq!(caps.rotation_source_at(reply),Some(expected));
+            assert_eq!(caps.rotation_source_at(start),None);
+            assert_eq!(caps.rotation_source_at(start+SAMPLE_TTL-Duration::from_millis(1)),Some(expected));
+            assert_eq!(caps.rotation_source_at(start+SAMPLE_TTL),None);
+            assert_eq!(caps.rotation_source_after(reply,start),Some(expected));
+            assert_eq!(caps.rotation_source_after(reply,start+Duration::from_millis(1)),None);
+            assert_eq!(caps.rotation_source_at(start+SAMPLE_TTL+Duration::from_millis(1)),None);
+            assert_eq!(Capabilities::parse(&text).unwrap().rotation_source_at(reply),None);
+        }
+        for text in ["STAT:DISPLAY_HZ=60","STAT:ROT_SOURCE=","STAT:ROT_SOURCE=game","STAT:ROT_SOURCE=GAME ",
+                     "STAT:ROT_SOURCE= GAME","STAT:ROT_SOURCE=vendor-123","STAT:ROT_SOURCE=GAME;ROT_SOURCE=GAME",
+                     "STAT:ROT_SOURCE=GAME;ROT_SOURCE=FUSED","STAT:ROT_SOURCE;ROT_SOURCE=GAME","STAT:ROT_SOURCE =FUSED;ROT_SOURCE=GAME"] {
+            assert_eq!(Capabilities::parse_modern(text,start,reply).unwrap().rotation_source_at(reply),None);
+        }
+        assert_eq!(Capabilities::parse_modern("STAT:ROT_SOURCE=GAME",reply,start).unwrap().rotation_source_at(reply),None);
+        assert_eq!(Capabilities::parse_modern("STAT:ROT_SOURCE=GAME",start,start+TCP_POLL_BUDGET+Duration::from_millis(1)).unwrap().rotation_source_at(reply),None);
+    }
+
+    #[test]
+    fn rotation_source_not_retained_idle_paused_or_other_phone() {
+        let now=Instant::now();
+        let caps=Capabilities::parse_modern("STAT:HDR_TYPES=2;HEVC_MAIN10=1;ROT_SOURCE=GAME",now,now).unwrap();
+        let key=PhoneKey::Usb{serial:"SYNTHETIC_1".into()};
+        let mut probe=Probe::default();probe.cache.select(Some(key.clone()));
+        probe.cache.update(key.clone(),now,Some(caps.clone()));
+        assert_eq!(probe.cache.current(now).unwrap().rotation_source_at(now),Some(RotationSource::Game));
+        assert_eq!(probe.cache.retained().unwrap().rotation_source_at(now),None);
+        let paused=probe.tick_controlled(Some(key.clone()),now,PathBuf::new(),false,false).unwrap();
+        assert_eq!(paused.rotation_source_at(now),None);
+        probe.cache.idle=true;probe.cache.update(key.clone(),now,Some(caps));
+        assert_eq!(probe.cache.current(now).unwrap().rotation_source_at(now),None);
+        probe.cache.select(Some(PhoneKey::Usb{serial:"SYNTHETIC_2".into()}));
+        assert!(probe.cache.current(now).is_none());
+    }
+
+    #[test]
+    fn extension_bitmap_is_strict_and_age_is_request_bound() {
+        let start=Instant::now();
+        let reply=start+Duration::from_millis(100);
+        for (raw,expected) in [("0",(false,false)),("1",(true,false)),("2",(false,true)),("3",(true,true)),("4294967295",(true,true))] {
+            let text=format!("STAT:EXT_CAPS_V1={raw}");
+            let caps=Capabilities::parse_modern(&text,start,reply).unwrap();
+            assert_eq!(caps.extension_flags_at(reply),Some(expected));
+            assert_eq!(caps.extension_flags_at(start+SAMPLE_TTL),Some(expected));
+            assert_eq!(caps.extension_flags_at(start+SAMPLE_TTL+Duration::from_millis(1)),None);
+            assert_eq!(caps.extension_flags_at(start),None);
+            assert_eq!(Capabilities::parse(&text).unwrap().extension_flags_at(reply),None);
+        }
+        for text in ["STAT:EXT_CAPS_V2=3","STAT:EXT_CAPS_V1=03","STAT:EXT_CAPS_V1=+3","STAT:EXT_CAPS_V1=4294967296",
+                     "STAT:EXT_CAPS_V1=3;EXT_CAPS_V1=3","STAT:EXT_CAPS_V1;EXT_CAPS_V1=3","STAT:EXT_CAPS_V1=",
+                     "STAT:EXT_CAPS_V1=3x","STAT:EXT_CAPS_V1=-1","STAT:EXT_CAPS_V1=3 "] {
+            assert_eq!(Capabilities::parse_modern(text,start,reply).unwrap().extension_flags_at(reply),None);
+        }
+        let text="STAT:EXT_CAPS_V1=3";
+        assert_eq!(Capabilities::parse_modern(text,reply,start).unwrap().extension_flags_at(reply),None);
+        assert_eq!(Capabilities::parse_modern(text,start,start+TCP_POLL_BUDGET+Duration::from_millis(1)).unwrap().extension_flags_at(reply),None);
+
+    }
+    #[test]
+    fn install_identity_requires_modern_capability_exact_uuid_and_request_freshness() {
+        const A:&str="12345678-9abc-4def-8123-456789abcdef";
+        let start=Instant::now();let received=start+Duration::from_millis(100);
+        let good=format!("STAT:HDR_TYPES=2;HEVC_MAIN10=1;EXT_CAPS_V1=7;INSTALL_UUID_V1={A}");
+        let caps=Capabilities::parse_modern(&good,start,received).unwrap();
+        assert!(caps.install_id_at(received).is_some());
+        assert_eq!(caps.install_id_at(received),caps.install_id_at(start+SAMPLE_TTL));
+        assert!(caps.install_id_at(start).is_none());
+        assert!(caps.install_id_at(start+SAMPLE_TTL+Duration::from_millis(1)).is_none());
+        assert!(!format!("{caps:?}").contains(A));
+        assert!(Capabilities::parse(&good).unwrap().install_id_at(received).is_none());
+        for bad in [format!("STAT:INSTALL_UUID_V1={A}"),format!("STAT:EXT_CAPS_V1=3;INSTALL_UUID_V1={A}"),
+                    format!("{good};INSTALL_UUID_V1={A}"),format!("{good};INSTALL_UUID_V1"),
+                    format!("{good};EXT_CAPS_V1=7"),format!("STAT:EXT_CAPS_V1=7;INSTALL_UUID_V1= {A}"),
+                    format!("{good} "),good.replace("-4def-","-1def-"),good.replace("-8123-","-7123-"),
+                    good.replace(A,&A.to_ascii_uppercase()),good.replace("EXT_CAPS_V1","EXT_CAPS_V2")] {
+            assert!(Capabilities::parse_modern(&bad,start,received).unwrap().install_id_at(received).is_none());
+        }
+        assert!(Capabilities::parse_modern(&good,received,start).unwrap().install_id_at(received).is_none());
+        assert!(Capabilities::parse_modern(&good,start,start+TCP_POLL_BUDGET+Duration::from_millis(1)).unwrap().install_id_at(received).is_none());
+    }
+
+    #[test]
+    fn install_identity_never_retained_idle_paused_or_cross_selection() {
+        const A:&str="12345678-9abc-4def-8123-456789abcdef";
+        const B:&str="abcdef01-2345-4678-9abc-def012345678";
+        let now=Instant::now();
+        let key=PhoneKey::Usb{serial:"TEST_INSTALL_1".into()};
+        let other=PhoneKey::Usb{serial:"TEST_INSTALL_2".into()};
+        let text=|id:&str|format!("STAT:HDR_TYPES=2;HEVC_MAIN10=1;EXT_CAPS_V1=7;INSTALL_UUID_V1={id}");
+        let fresh=|id:&str|Capabilities::parse_modern(&text(id),now,now);
+        let mut probe=Probe::default();probe.cache.select(Some(key.clone()));
+        probe.cache.update(key.clone(),now,fresh(A));
+        let a=probe.cache.current(now).unwrap().install_id_at(now).unwrap();
+        assert!(probe.cache.retained().unwrap().install_id_at(now).is_none());
+        probe.cache.update(key.clone(),now,fresh(B)); // same route, different installation
+        assert_ne!(probe.cache.current(now).unwrap().install_id_at(now),Some(a));
+        probe.cache.update(key.clone(),now,Capabilities::parse_modern("STAT:HDR_TYPES=2;HEVC_MAIN10=1;EXT_CAPS_V1=7",now,now));
+        assert!(probe.cache.current(now).unwrap().install_id_at(now).is_none()); // revoked/omitted
+        probe.cache.update(key.clone(),now,fresh(A));
+        assert!(probe.tick_controlled(Some(key.clone()),now,PathBuf::new(),false,false).unwrap().install_id_at(now).is_none());
+        probe.cache.idle=true;probe.cache.update(key.clone(),now,fresh(A));
+        assert!(probe.cache.current(now).unwrap().install_id_at(now).is_none());
+        probe.cache.select(Some(other));probe.cache.update(key,now,fresh(A));
+        assert!(probe.cache.current(now).is_none() && probe.cache.retained().is_none());
+    }
 
     #[test]
     fn tcp_keepalive_reuses_only_negotiated_selected_stream_and_closes_on_reset() {

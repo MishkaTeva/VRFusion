@@ -163,6 +163,8 @@ class FakeDisplayPeer:
         self.pc_lease_supported = True
         self.pc_manual = False
         self.pc_token = None
+        self.pc_renew_ack_limit = None
+        self.pc_renew_acks = 0
         self.codec_intent_supported = True
         self.codec_intent_requested = False
         self.codec_intent_accept = True
@@ -212,6 +214,9 @@ class FakeDisplayPeer:
                             # launcher token, without launching a real APK.
                             if self.pc_token is None:
                                 self.pc_token = token
+                            if self.pc_renew_ack_limit is not None and self.pc_renew_acks >= self.pc_renew_ack_limit:
+                                continue  # Clean EOF, no new acknowledgement.
+                            self.pc_renew_acks += 1
                             state = b"OWNED" if self.pc_token == token else b"STALE"
                         elif self.pc_token == token:
                             self.pc_token = None
@@ -280,6 +285,47 @@ class FakeDisplayPeer:
 
 
 @unittest.skipUnless(PWSH, "requires PowerShell")
+@unittest.skipUnless(PWSH, "PowerShell unavailable")
+class NativeStageChannel(unittest.TestCase):
+    def test_exact_native_stdout_parser(self):
+        # Extract only the two actual function definitions, never source/execute launcher.
+        code = r"""
+$ErrorActionPreference='Stop'
+$tokens=$null;$errors=$null
+$ast=[System.Management.Automation.Language.Parser]::ParseFile($env:VRF_TEST_LAUNCHER,[ref]$tokens,[ref]$errors)
+if($errors.Count){throw 'launcher parse failed'}
+foreach($name in 'New-NativeStageOwner','Read-NativeStageLine'){
+    $node=$ast.Find({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name},$true)
+    if(!$node){throw 'function missing'}
+    . ([scriptblock]::Create($node.Extent.Text))
+}
+$o=New-NativeStageOwner
+function Expect($line,$expected){$actual=Read-NativeStageLine $o $line;if($actual -cne $expected){throw "unexpected record: $actual"}}
+Expect 'GPU_NATIVE_STAGE_V1 ff 2 3 1 100 1 2 3 5' $null
+Expect 'GPU_QA_ACTIVE generation=ff producer=1 epoch=2 codec=h264' $null
+Expect 'GPU_NATIVE_ACTIVE generation=ff producer=1 epoch=2 codec=h264' 'VRFUSION_STAGE_OWNER_V1 ff 2'
+Expect 'GPU_NATIVE_STAGE_V1 ff 2 3 1 100 1 2 3 5' 'VRFUSION_STAGE_V1 ff 2 3 1 100 1 2 3 5'
+Expect 'GPU_NATIVE_STAGE_V1 ff 2 3 1 200 1 2 3 5' $null
+Expect 'GPU_NATIVE_STAGE_V1 aa 2 4 1 100 1 2 3 5' $null
+Expect 'GPU_NATIVE_STAGE_V1 ff 2 4 129 100 1 2 3 5' $null
+Expect 'GPU_NATIVE_STAGE_V1 ff 2 4 1 100 1 2 6 5' $null
+Expect 'GPU_NATIVE_STAGE_V1 ff 2 4 1 100 1 2 3 5 extra' $null
+Expect 'GPU_NATIVE_EPOCH epoch=3 black=0' $null
+Expect 'GPU_NATIVE_EPOCH epoch=3 black=1' 'VRFUSION_STAGE_EPOCH_V1 ff 3'
+Expect 'GPU_NATIVE_STAGE_V1 ff 3 4 1 100 1 2 3 5' $null
+Expect 'GPU_NATIVE_EPOCH epoch=2 black=0' $null
+Expect 'GPU_NATIVE_EPOCH epoch=4 black=0' 'VRFUSION_STAGE_EPOCH_V1 ff 4'
+Expect 'GPU_NATIVE_STAGE_V1 ff 4 4 1 100 1 2 3 5' 'VRFUSION_STAGE_V1 ff 4 4 1 100 1 2 3 5'
+$o=New-NativeStageOwner
+Expect 'GPU_NATIVE_STAGE_V1 ff 4 5 1 100 1 2 3 5' $null
+Write-Output 'PASS'
+"""
+        env = dict(os.environ, VRF_TEST_LAUNCHER=str(LAUNCHER))
+        result = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-Command", code],
+                                env=env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("PASS", result.stdout)
+
 class FrameMarker(unittest.TestCase):
     @staticmethod
     def record(payload, checksum=None):
@@ -470,6 +516,108 @@ class UiSelection(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("not found", result.stderr)
 
+    def test_phone_lease_exact_deadline_precedes_throttle_and_late_ack(self):
+        script=self.root / "phone-lease-deadline.ps1"
+        script.write_text(r"""
+param([string]$Launcher)
+$ErrorActionPreference='Stop'
+$ast=[System.Management.Automation.Language.Parser]::ParseFile($Launcher,[ref]$null,[ref]$null)
+foreach($n in $ast.FindAll({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in @('Update-PhoneTrackingLease','Throw-PhoneTrackingLeaseLost')},$true)) {
+    . ([scriptblock]::Create($n.Extent.Text))
+}
+function Test-Cancelled { return $false }
+$script:calls=0;$script:response='OWNED';$script:completeAt=0L
+function Invoke-PhoneTrackingLeaseCommand($Lease,$Verb) {
+    if($Verb -cne 'PC_RENEW'){throw 'unexpected command'}
+    $script:calls++
+    $Lease.Clock.ElapsedMilliseconds=$script:completeAt
+    return $script:response
+}
+function New-FakeLease([long]$Now,[long]$LastAttempt) {
+    return @{Mode='Owned';AudioRequested=$false;Clock=[pscustomobject]@{ElapsedMilliseconds=$Now};LastAck=0L;LastAttempt=$LastAttempt;Phase='steamvr-render-cap';UnknownRenewals=0}
+}
+function Assert-Expired($Lease) {
+    $failed=$false
+    try { Update-PhoneTrackingLease $Lease } catch [System.OperationCanceledException] {
+        $failed=$_.Exception.Message -like '*ack_age_ms=8000*'
+    }
+    if(!$failed -or $Lease.LastAck -ne 0){throw 'late lease accepted or wrong diagnostic'}
+}
+$lease=New-FakeLease 7999 7998
+Update-PhoneTrackingLease $lease
+if($script:calls -ne 0){throw 'retry throttle ignored before deadline'}
+$lease.Clock.ElapsedMilliseconds=8000
+Assert-Expired $lease
+if($script:calls -ne 0){throw 'expired lease retried despite throttle'}
+$lease=New-FakeLease 7999 0;$script:completeAt=8000
+Assert-Expired $lease
+if($script:calls -ne 1){throw 'late ACK fixture not attempted'}
+$lease=New-FakeLease 2000 0;$script:completeAt=2100;$script:response='UNKNOWN'
+Update-PhoneTrackingLease $lease
+if($lease.UnknownRenewals -ne 1 -or $lease.LastAck -ne 0){throw 'unknown renewal advanced acknowledgement'}
+$lease.Clock.ElapsedMilliseconds=2600;$script:completeAt=2700;$script:response='OWNED'
+Update-PhoneTrackingLease $lease
+if($lease.LastAck -ne 2700 -or $lease.UnknownRenewals -ne 0){throw 'fresh exact ACK not accepted'}
+""",encoding="ascii")
+        result=subprocess.run([PWSH,"-NoProfile","-ExecutionPolicy","Bypass","-File",str(script),str(self.launcher)],capture_output=True,text=True,timeout=15)
+        self.assertEqual(result.returncode,0,(result.stdout,result.stderr))
+
+    def test_imu_lease_exact_deadline_precedes_every_retry_and_late_ack(self):
+        script=self.root / "imu-lease-deadline.ps1"
+        script.write_text(r"""
+param([string]$Launcher)
+$ErrorActionPreference='Stop'
+$ast=[System.Management.Automation.Language.Parser]::ParseFile($Launcher,[ref]$null,[ref]$null)
+foreach($n in $ast.FindAll({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Update-ImuSession'},$true)) {
+    . ([scriptblock]::Create($n.Extent.Text))
+}
+function Test-Cancelled { return $false }
+$script:calls=0;$script:completeAt=0L;$script:response='timeout'
+function Invoke-ImuSessionCommand($Command,$Expected) {
+    if($Command -cne 'RENEW_IMU_SESSION synthetic' -or $Expected -cne 'OK:IMU_SESSION_RENEWED'){throw 'unexpected command'}
+    $script:calls++
+    $script:lease.Clock.ElapsedMilliseconds=$script:completeAt
+    switch($script:response){
+        'ok' {return @{Cancelled=$false;Ok=$true;Reply='OK:IMU_SESSION_RENEWED'}}
+        'mismatch' {return @{Cancelled=$false;Ok=$false;Reply='ERROR:imu-session-mismatch'}}
+        'cancel' {return @{Cancelled=$true;Ok=$false;Reply=$null}}
+        default {return @{Cancelled=$false;Ok=$false;Reply=$null}}
+    }
+}
+function New-FakeLease([long]$Now) {
+    $script:calls=0
+    $script:lease=@{Bound=$true;Nonce='synthetic';Clock=[pscustomobject]@{ElapsedMilliseconds=$Now};LastAck=0L}
+}
+function Assert-Stopped([string]$Expected,[int]$Calls) {
+    $message=''
+    try { Update-ImuSession $script:lease } catch [System.OperationCanceledException] {$message=$_.Exception.Message}
+    if($message -cne $Expected -or $script:lease.LastAck -ne 0 -or $script:calls -ne $Calls){throw 'lease acceptance, error or send count differed'}
+}
+$expiry='Selected IMU source lease expired or renewal became unsafe; stopping video session.'
+$rejected='SteamVR driver lost or rejected the selected IMU session renewal; stopping video session.'
+New-FakeLease 5000
+Assert-Stopped $expiry 0
+New-FakeLease 4999
+$script:completeAt=5000;$script:response='timeout'
+Assert-Stopped $expiry 1
+New-FakeLease 4999
+$script:completeAt=5000;$script:response='ok'
+Assert-Stopped $expiry 1
+New-FakeLease 4998
+$script:completeAt=4999;$script:response='ok'
+Update-ImuSession $script:lease
+if($script:lease.LastAck -ne 4999 -or $script:calls -ne 1){throw 'fresh ACK rejected'}
+New-FakeLease 4999
+$script:completeAt=5000;$script:response='mismatch'
+Assert-Stopped $rejected 1
+New-FakeLease 4999
+$script:completeAt=5000;$script:response='cancel'
+Update-ImuSession $script:lease
+if($script:lease.LastAck -ne 0 -or $script:calls -ne 1){throw 'cancelled renewal changed state'}
+""",encoding="ascii")
+        result=subprocess.run([PWSH,"-NoProfile","-ExecutionPolicy","Bypass","-File",str(script),str(self.launcher)],capture_output=True,text=True,timeout=15)
+        self.assertEqual(result.returncode,0,(result.stdout,result.stderr))
+
     def test_strict_ipv4_bitrate_and_planned_stop_heartbeats(self):
         script=self.root / "round2-pure.ps1"
         script.write_text(r"""
@@ -508,6 +656,62 @@ if(!$failed -or !$p.Killed -or !$p.Disposed -or (Test-Path $stop)){throw 'lease 
 """,encoding="ascii")
         result=subprocess.run([PWSH,"-NoProfile","-ExecutionPolicy","Bypass","-File",str(script),str(self.launcher),str(self.root)],capture_output=True,text=True,timeout=15)
         self.assertEqual(result.returncode,0,(result.stdout,result.stderr))
+
+    def test_capture_clock_evidence_explicit_guard_and_local_output(self):
+        script=self.root / "capture-clock-evidence.ps1"
+        script.write_text(r"""
+param([string]$Launcher)
+$ErrorActionPreference='Stop'
+$ast=[System.Management.Automation.Language.Parser]::ParseFile($Launcher,[ref]$null,[ref]$null)
+foreach($n in $ast.FindAll({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in @('Test-CaptureClockRequest','Test-CaptureClockLine','Update-PcAudioBridge')},$true)) {
+    . ([scriptblock]::Create($n.Extent.Text))
+}
+if (!(Test-CaptureClockRequest $false '' $true 'render' $true)){throw 'default behavior changed'}
+if (!(Test-CaptureClockRequest $true 'playback' $false '' $false)){throw 'valid opt-in rejected'}
+foreach($case in @(@('',$false,'',$false),@(' ',$false,'',$false),@('playback',$true,'',$false),@('playback',$false,'render',$false),@('playback',$false,'',$true))){
+    if(Test-CaptureClockRequest $true $case[0] $case[1] $case[2] $case[3]){throw 'invalid opt-in accepted'}
+}
+$good='VRAUDIO_CAPTURE_CLOCK_V1 packets=10 pairs=6 unusable=1 no_delta=3 exact=1'
+$max='VRAUDIO_CAPTURE_CLOCK_V1 packets=18446744073709551615 pairs=18446744073709551614 unusable=0 no_delta=1 exact=0'
+foreach($line in @($good,$max,'VRAUDIO_CAPTURE_CLOCK_V1 packets=0 pairs=0 unusable=0 no_delta=0 exact=1')){
+    if(!(Test-CaptureClockLine $line)){throw 'valid aggregate rejected'}
+}
+foreach($line in @($good+' ', $good+"`n", $good+' extra',$good.Replace('packets=10','packets=010'),
+    $good.Replace('pairs=6','pairs=7'),$good.Replace('exact=1','exact=0'),
+    $max.Replace('packets=18446744073709551615','packets=18446744073709551616'),
+    $max.Replace('no_delta=1','no_delta=2'),$good.ToLowerInvariant())){
+    if(Test-CaptureClockLine $line){throw 'invalid aggregate accepted'}
+}
+$script:printed=@()
+function Write-Host($line){$script:printed+=@($line)}
+function Test-Cancelled {return $false}
+function New-AudioFixture([string]$Line,[bool]$Enabled,[bool]$Err){
+    $reader=[IO.StringReader]::new($Line)
+    $heartbeat=[pscustomobject]@{Beats=0}
+    $heartbeat|Add-Member ScriptMethod Set {$this.Beats++;return $true}
+    $proc=[pscustomobject]@{HasExited=$false;StandardOutput=$reader;StandardError=$reader}
+    $audio=@{Process=$proc;Heartbeat=$heartbeat;Active=$false;LastError=$null;CaptureClockEvidence=$Enabled}
+    $audio[$(if($Err){'Err'}else{'Out'})]=$reader.ReadLineAsync()
+    return $audio
+}
+foreach($case in @(@($good,$true,$false,1),@($good,$false,$false,0),@($good,$true,$true,0),
+    @($good.Replace('pairs=6','pairs=7'),$true,$false,0))){
+    $script:printed=@();$audio=New-AudioFixture $case[0] $case[1] $case[2]
+    Update-PcAudioBridge $audio
+    if($script:printed.Count -ne $case[3] -or $audio.Active -or $audio.LastError -or $audio.Heartbeat.Beats -ne 1){throw 'diagnostic affected transport state or output'}
+    if($case[3] -eq 1 -and $script:printed[0] -cne $good){throw 'diagnostic output changed'}
+}
+$status='VRAUDIO_STATUS playback_actual=1 mic_actual=0 mic_channels=0 tx_frames=480 rx_frames=0 dropped=0 mic_route=none'
+$script:printed=@();$audio=New-AudioFixture $status $false $false;Update-PcAudioBridge $audio
+if($script:printed.Count -ne 1 -or $script:printed[0] -cne $status){throw 'ordinary status changed'}
+""",encoding="ascii")
+        result=subprocess.run([PWSH,"-NoProfile","-ExecutionPolicy","Bypass","-File",str(script),str(self.launcher)],capture_output=True,text=True,timeout=15)
+        self.assertEqual(result.returncode,0,(result.stdout,result.stderr))
+        for args in (["-AudioCaptureClockEvidence"],["-AudioCaptureClockEvidence","-AudioPlaybackEndpoint","fixture","-AudioMic"],
+                     ["-AudioCaptureClockEvidence","-AudioPlaybackEndpoint","fixture","-ResolveUi"]):
+            result=subprocess.run([PWSH,"-NoProfile","-ExecutionPolicy","Bypass","-File",str(self.launcher),*args],capture_output=True,text=True,timeout=15)
+            self.assertNotEqual(result.returncode,0)
+            self.assertIn("Capture clock evidence requires explicit playback only","".join(result.stderr.splitlines()))
 
     def test_audio_capabilities_requires_exact_duplex_ready(self):
         script=self.root / "audio-capabilities.ps1"
@@ -814,6 +1018,11 @@ public class MockEncoder {
         File.WriteAllLines(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "encoder-args"), args);
         var path = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "encoder.pid");
         File.WriteAllText(path, Process.GetCurrentProcess().Id.ToString());
+        // Observe audio-stop evidence at raw encoder entry, not after the test polls.
+        if (File.Exists(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "audio.history"))) {
+            File.AppendAllText(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "encoder.audio-at-start"),
+                (File.Exists(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "audio.stopped")) ? "stopped" : "not-stopped") + "\n");
+        }
         File.AppendAllText(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "encoder.history"),
             Process.GetCurrentProcess().Id.ToString() + "\t" +
             String.Join("\t", args) + "\n");
@@ -925,10 +1134,26 @@ public class MockNative {
             Console.Error.WriteLine("GPU_NATIVE_FAILED: connect SO_ERROR");
             Console.Error.WriteLine("fixture trailing cleanup diagnostic"); return 1;
         }
+        if (File.ReadAllText(Path.Combine(root,"native-mode")) == "networkfail-legacy") {
+            File.WriteAllText(Path.Combine(root,"native-mode"),"ok");
+            Console.Error.WriteLine("connect SO_ERROR"); return 1;
+        }
+        if (File.ReadAllText(Path.Combine(root,"native-mode")) == "networkfail-lookalike") {
+            Console.Error.WriteLine("connect SO_ERROR unexpected context"); return 1;
+        }
         if (File.ReadAllText(Path.Combine(root,"native-mode")) == "fail") {
             Console.Error.WriteLine("GPU_NATIVE_FAILED: fixture unsupported source"); return 1;
         }
-        Console.WriteLine("GPU_NATIVE_ACTIVE generation=1 producer=1 epoch=2");
+        if (File.ReadAllText(Path.Combine(root,"native-mode")) == "stage") {
+            Console.WriteLine("GPU_NATIVE_ACTIVE generation=ff producer=1 epoch=2 codec=h264");
+            Console.Error.WriteLine("GPU_NATIVE_STAGE_V1 ff 2 99 1 100 1 2 3 6");
+            Console.WriteLine("GPU_NATIVE_STAGE_V1 ff 2 3 2 100 1 2 3 5");
+            Console.WriteLine("GPU_NATIVE_STAGE_V1 ff 2 3 2 200 1 2 3 5");
+            Console.WriteLine("GPU_NATIVE_EPOCH epoch=3 black=1");
+            Console.WriteLine("GPU_NATIVE_STAGE_V1 ff 3 4 2 100 1 2 3 5");
+            Console.WriteLine("GPU_NATIVE_EPOCH epoch=4 black=0");
+            Console.WriteLine("GPU_NATIVE_STAGE_V1 ff 4 5 2 200 1 2 3 5");
+        } else Console.WriteLine("GPU_NATIVE_ACTIVE generation=1 producer=1 epoch=2");
         Console.WriteLine("GPU_NATIVE_PROGRESS frames=120 fps=120.0 black=0");
         int index=Array.IndexOf(args,"--stop-file");
         if(index<0||index+1>=args.Length) return 2;
@@ -987,6 +1212,10 @@ public class MockAudio {
         string route=Array.IndexOf(args,"--mic-render-endpoint")>=0?"explicit-render":"none";
         Console.WriteLine("VRAUDIO_CONNECTED desired_playback="+playback+" desired_mic="+mic+" mic_route="+route);
         Console.WriteLine("VRAUDIO_STATUS playback_actual="+playback+" mic_actual="+mic+" mic_channels="+mic+" tx_frames=480 rx_frames=480 dropped=0 mic_route="+route);
+        if(Array.IndexOf(args,"--capture-clock-evidence")>=0){
+            if(playback!=1||mic!=0||route!="none")return 10;
+            Console.WriteLine("VRAUDIO_CAPTURE_CLOCK_V1 packets=10 pairs=6 unusable=1 no_delta=3 exact=1");
+        }
         int index=Array.IndexOf(args,"--stop-file");if(index<0)return 5;
         while(!File.Exists(args[index+1]))Thread.Sleep(20);
         File.WriteAllText(Path.Combine(root,"audio.stopped"),"yes");return 0;
@@ -1037,8 +1266,25 @@ class WindowsStop(unittest.TestCase):
         # Production runtime API is tested independently. The launcher's
         # exact lifecycle uses this isolated fixture instead of live SteamVR.
         (self.root / "SteamVR_Render_Cap.ps1").write_text(r"""
+function Initialize-VrfusionRenderCapApiType {
+    if (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'cold-warmup')) {
+        $adbArgs=Join-Path $PSScriptRoot 'adb-args'
+        if ((Test-Path -LiteralPath $adbArgs) -and ([IO.File]::ReadAllText($adbArgs).Contains('am start-foreground-service'))) { throw 'Phone started before managed precompile' }
+        Add-Content -LiteralPath (Join-Path $PSScriptRoot 'render-warmup.history') -Value 'BEGIN'
+        Start-Sleep -Seconds 9
+        if ((Test-Path -LiteralPath $adbArgs) -and ([IO.File]::ReadAllText($adbArgs).Contains('am start-foreground-service'))) { throw 'Phone started during managed precompile' }
+        Add-Content -LiteralPath (Join-Path $PSScriptRoot 'render-warmup.history') -Value 'END'
+    }
+}
 function Prepare-VrfusionRenderCapLease { }
-function Start-VrfusionRenderCapLease([int]$Eye) {
+function Start-VrfusionRenderCapLease([int]$Eye,[scriptblock]$Heartbeat) {
+    if (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'cold-render-delay')) {
+        $clock=[Diagnostics.Stopwatch]::StartNew()
+        while (!(Test-Cancelled) -and $clock.ElapsedMilliseconds -lt 10000) {
+            if ($Heartbeat) { & $Heartbeat }
+            Start-Sleep -Milliseconds 100
+        }
+    }
     Add-Content -LiteralPath (Join-Path $PSScriptRoot 'render-cap.history') -Value "START:$Eye"
     return @{Cap=$Eye}
 }
@@ -1346,7 +1592,9 @@ function Stop-VrfusionRenderCapLease($Lease) {
         self.assertFalse((self.root / "native.history").exists())
         self.assertFalse((self.root / "encoder.history").exists())
         self.assertEqual(config.read_bytes(), original)
-        self.assertIn("no compatible hardware decoder for hevc", " ".join(launcher.stdout.read().split()))
+        # Windows PowerShell may wrap even inside a word after a long path.
+        expected = "Selected phone reports no compatible hardware decoder for hevc at 2160x1080."
+        self.assertIn("".join(expected.split()), "".join(launcher.stdout.read().split()))
         rows = (self.root / "adb-args").read_text().splitlines()
         self.assertEqual(sum("|--remove|" in row for row in rows), 2)
 
@@ -1364,7 +1612,9 @@ function Stop-VrfusionRenderCapLease($Lease) {
         self.assertFalse(token.exists())
         self.assertEqual((self.root / "native.stopped").read_text().strip(), first[0])
         self.assertFalse((self.root / "encoder.history").exists())
-        self.assertIn("no compatible hardware decoder for hevc", " ".join(launcher.stdout.read().split()))
+        # Windows PowerShell may wrap even inside a word after a long path.
+        expected = "Selected phone reports no compatible hardware decoder for hevc at 2160x1080."
+        self.assertIn("".join(expected.split()), "".join(launcher.stdout.read().split()))
 
     def test_h264_native_requires_both_capabilities_and_keeps_rate(self):
         self.install_adb_fixture("usb")
@@ -1685,15 +1935,41 @@ function Stop-VrfusionRenderCapLease($Lease) {
         raw_exit=self.encoder_handle(int(raw[0]))
         recovered=self.wait_native_history(launcher,2,timeout=27)[-1]
         self.assertGreaterEqual(time.monotonic()-observed,14)
-        self.assertNotEqual(first[0],recovered[0])
+        # Windows can reuse a numeric PID after the failed helper exits.
+        # Each actual mock launch records its own unique owned stop token.
+        first_stop=Path(first[first.index("--stop-file")+1])
+        recovered_stop=Path(recovered[recovered.index("--stop-file")+1])
+        self.assertNotEqual(first_stop,recovered_stop)
+        self.assertFalse(first_stop.exists())
         self.assertTrue(raw_exit(1000))
         native_exit=self.encoder_handle(int(recovered[0]))
         self.assertEqual(self.stop().returncode,0)
         self.assertTrue(native_exit(1000))
         self.assertEqual(launcher.wait(timeout=10),0)
+        self.assertFalse(recovered_stop.exists())
+        self.assertEqual(len((self.root/"native.history").read_text().splitlines()),2)
+        self.assertEqual((self.root/"native.stopped").read_text().splitlines(),[recovered[0]])
         warning="".join(launcher.stdout.read().split())
         self.assertIn("".join("transient network error (GPU_NATIVE_FAILED: connect SO_ERROR)".split()),warning)
         self.assertNotIn("fixturetrailingcleanupdiagnostic",warning)
+
+    def test_owned_native_stage_forwarding_and_clear(self):
+        self.install_adb_fixture("usb")
+        self.install_native_fixture("stage")
+        self.display.set_rate("120")
+        launcher = self.start()
+        self.wait_native_history(launcher, 1)
+        time.sleep(1.0)
+        stopped = self.stop()
+        self.assertEqual(stopped.returncode, 0, (stopped.stdout, stopped.stderr))
+        self.assertEqual(launcher.wait(timeout=5), 0)
+        output = launcher.stdout.read()
+        events = [line.strip() for line in output.splitlines() if line.strip().startswith("VRFUSION_STAGE_")]
+        self.assertIn("VRFUSION_STAGE_OWNER_V1 ff 2", events)
+        self.assertEqual([x for x in events if x.startswith("VRFUSION_STAGE_V1 ")],
+                         ["VRFUSION_STAGE_V1 ff 2 3 2 100 1 2 3 5", "VRFUSION_STAGE_V1 ff 4 5 2 200 1 2 3 5"])
+        self.assertIn("VRFUSION_STAGE_EPOCH_V1 ff 3", events)
+        self.assertEqual(events[-1], "VRFUSION_STAGE_CLEAR_V1")
 
     def test_native_unsupported_falls_back_once_and_stays_raw(self):
         self.install_adb_fixture("usb")
@@ -1733,6 +2009,45 @@ function Stop-VrfusionRenderCapLease($Lease) {
         self.mock_launcher.write_text(wrapper.replace("-PcAddress '192.0.2.99'",directions+" -PcAddress '192.0.2.99'"))
         self.display.reply=b"STAT:DISPLAY_HZ=60;AUDIO_DUPLEX=1;AUDIO_READY=1\n"
 
+    def test_cold_managed_precompile_precedes_phone_lease(self):
+        self.install_adb_fixture("usb")
+        self.display.set_rate("60")
+        (self.root / "cold-warmup").touch()
+        batch_root=self.root / "batch-entry";batch_root.mkdir()
+        batch=batch_root / "Start_VR_Session.bat"
+        shutil.copyfile(LAUNCHER.with_name(batch.name),batch)
+        shutil.copyfile(self.mock_launcher,batch_root / "Start_VR_Session.ps1")
+        launcher=subprocess.Popen(["cmd.exe","/d","/c","call",str(batch),"-Path",str(self.launcher),"-Phone","192.0.2.33"],env=self.env("start"),cwd=self.root,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,creationflags=subprocess.CREATE_NO_WINDOW)
+        self.addCleanup(self.cleanup_launcher,launcher)
+        self.wait_encoder_history(launcher,1)
+        self.assertEqual((self.root/"render-warmup.history").read_text().splitlines(),["BEGIN","END"])
+        self.assertGreaterEqual(self.display.pc_renew_acks,1)
+        self.assertEqual(self.stop().returncode,0)
+        self.assertEqual(launcher.wait(timeout=10),0)
+
+    def test_cold_render_wait_missing_renewals_stops_before_encoder(self):
+        self.install_adb_fixture("usb")
+        self.display.set_rate("60")
+        self.display.pc_renew_ack_limit=1
+        (self.root/"cold-render-delay").touch()
+        launcher=self.start()
+        self.assertEqual(launcher.wait(timeout=25),1)
+        self.assertFalse((self.root/"encoder.history").exists())
+        self.assertFalse((self.root/"native.history").exists())
+        self.assertFalse((self.root/"render-cap.history").exists())
+        # WinPS 5.1 wraps error text in the middle of fields/words.
+        log="".join(launcher.stdout.read().split())
+        self.assertIn("".join("Selected Android tracking/audio lease lost; stopping the PC stream before the phone lease expires.".split()),log)
+        self.assertIn("phase=steamvr-render-cap",log)
+        import re
+        age=re.search(r"ack_age_ms=([0-9]+)",log)
+        self.assertIsNotNone(age,log)
+        self.assertGreaterEqual(int(age.group(1)),8000)
+        self.assertRegex(log,r"unknown_renewals=[1-9][0-9]*")
+        self.assertEqual(self.display.pc_renew_acks,1)
+        self.assertTrue(any(command==b"PC_STOP" for command,_ in self.display.pc_lease_commands))
+        self.assertIsNone(self.display.pc_token)
+
     def test_audio_explicit_usb_owns_port_token_and_child_stop(self):
         import hashlib
         self.install_audio_fixture()
@@ -1759,6 +2074,73 @@ function Stop-VrfusionRenderCapLease($Lease) {
         commands=(self.root/"adb-args").read_text().splitlines()
         self.assertIn("-s|MockUSB|forward|--no-rebind|tcp:6005|tcp:6005",commands)
         self.assertIn("-s|MockUSB|forward|--remove|tcp:6005",commands)
+
+    def test_capture_clock_opt_in_forwarded_to_playback_only_mock(self):
+        self.install_audio_fixture(directions="-AudioPlaybackEndpoint 'fixture-render-A' -AudioCaptureClockEvidence")
+        launcher=self.start()
+        self.wait_encoder_history(launcher,1)
+        rows=(self.root/"audio.history").read_text().splitlines()
+        self.assertEqual(len(rows),1)
+        args=rows[0].split("\t")
+        self.assertEqual(args.count("--capture-clock-evidence"),1)
+        self.assertEqual(args[args.index("--playback-endpoint")+1],"fixture-render-A")
+        self.assertNotIn("--mic",args);self.assertNotIn("--mic-render-endpoint",args)
+        self.assertEqual(self.stop().returncode,0)
+        self.assertEqual(launcher.wait(timeout=10),0)
+        output=launcher.stdout.read()
+        self.assertIn("VRAUDIO_CAPTURE_CLOCK_V1 packets=10 pairs=6 unusable=1 no_delta=3 exact=1",output)
+        self.assertIn("VRAUDIO_STATUS playback_actual=1 mic_actual=0",output)
+        self.assertTrue((self.root/"audio.stopped").exists())
+
+    def test_native_transport_reconnect_disarms_audio_before_fallback_no_rearm(self):
+        self._assert_native_transport_disarms_audio("networkfail")
+
+    def test_legacy_native_transport_reconnect_disarms_audio_before_fallback_no_rearm(self):
+        self._assert_native_transport_disarms_audio("networkfail-legacy")
+
+    def _assert_native_transport_disarms_audio(self, mode):
+        self.install_audio_fixture()
+        self.install_native_fixture(mode)
+        self.display.reply=b"STAT:DISPLAY_HZ=120;AUDIO_DUPLEX=1;AUDIO_READY=1\n"
+        launcher=self.start()
+        self.wait_native_history(launcher,1)
+        raw=self.wait_encoder_history(launcher,1)[0]
+        self.assertEqual((self.root/"encoder.audio-at-start").read_text().splitlines(),["stopped"])
+        audio=(self.root/"audio.history").read_text().splitlines()
+        self.assertEqual(len(audio),1)
+        self.assertIn("--mic",audio[0].split("\t"))
+        self.assertIn("--playback-endpoint",audio[0].split("\t"))
+        self.assertFalse(Path(audio[0].split("\t")[audio[0].split("\t").index("--stop-file")+1]).exists())
+        raw_exit=self.encoder_handle(int(raw[0]))
+        recovered=self.wait_native_history(launcher,2,timeout=27)[-1]
+        self.assertTrue(raw_exit(1000))
+        self.assertEqual((self.root/"audio.history").read_text().splitlines(),audio)
+        native_exit=self.encoder_handle(int(recovered[0]))
+        self.assertEqual(self.stop().returncode,0)
+        self.assertTrue(native_exit(1000))
+        self.assertEqual(launcher.wait(timeout=10),0)
+        self.assertEqual((self.root/"audio.history").read_text().splitlines(),audio)
+        self.assertIn("Audio disabled for this session after video transport failure", " ".join(launcher.stdout.read().split()))
+
+    def test_native_generic_fallback_keeps_requested_audio(self):
+        self._assert_native_nontransport_keeps_audio("fail")
+
+    def test_native_transport_lookalike_fallback_keeps_requested_audio(self):
+        self._assert_native_nontransport_keeps_audio("networkfail-lookalike")
+
+    def _assert_native_nontransport_keeps_audio(self, mode):
+        self.install_audio_fixture()
+        self.install_native_fixture(mode)
+        self.display.reply=b"STAT:DISPLAY_HZ=120;AUDIO_DUPLEX=1;AUDIO_READY=1\n"
+        launcher=self.start()
+        self.wait_native_history(launcher,1)
+        self.wait_encoder_history(launcher,1)
+        self.assertEqual((self.root/"encoder.audio-at-start").read_text().splitlines(),["not-stopped"])
+        self.assertFalse((self.root/"audio.stopped").exists())
+        self.assertEqual(len((self.root/"audio.history").read_text().splitlines()),1)
+        self.assertEqual(self.stop().returncode,0)
+        self.assertEqual(launcher.wait(timeout=10),0)
+        self.assertTrue((self.root/"audio.stopped").exists())
 
     def test_audio_requested_legacy_status_rejects_without_capture(self):
         self.install_audio_fixture()
@@ -2022,7 +2404,8 @@ function Stop-VrfusionRenderCapLease($Lease) {
         self.assertEqual(launcher.wait(timeout=20),1)
         self.assertEqual(len((self.root / "native.history").read_text().splitlines()),1)
         self.assertFalse((self.root / "encoder.history").exists())
-        self.assertIn("No fallback allowed",launcher.stdout.read())
+        # Windows PowerShell may wrap an error string mid-word after a long path.
+        self.assertIn("Nofallbackallowed", "".join(launcher.stdout.read().split()))
 
     def test_dolby_receiver_activation_timeout_never_falls_back(self):
         self.install_dovi_fixture()

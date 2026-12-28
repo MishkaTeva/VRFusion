@@ -184,7 +184,14 @@ struct FixtureTimer {
         std::this_thread::sleep_until(deadline);
     }
 };
-static void Serve(bool moving=false){
+// Keep the existing short fixture exactly 2+2+2 seconds; the explicit long
+// moving fixture extends only scene epochs, never the standby cadence.
+static constexpr int FixtureEpochSeconds(uint64_t epoch,bool longScene){
+    return longScene&&!(epoch&1)?10:2;
+}
+static_assert(FixtureEpochSeconds(2,false)==2&&FixtureEpochSeconds(3,false)==2&&FixtureEpochSeconds(4,false)==2);
+static_assert(FixtureEpochSeconds(2,true)==10&&FixtureEpochSeconds(3,true)==2&&FixtureEpochSeconds(4,true)==10);
+static void Serve(bool moving=false,bool longScene=false){
     NoExistingProducer();Device dev;Source src(dev);Producer producer;
     assert(producer.Init(dev.d.Get(),2));std::puts("READY");std::fflush(stdout);
     const auto limit=Clock::now()+std::chrono::seconds(10);
@@ -193,7 +200,7 @@ static void Serve(bool moving=false){
     ComPtr<ID3D11DeviceContext1> c1;assert(SUCCEEDED(dev.c.As(&c1)));
     unsigned frame=0;FixtureTimer timer;
     for(uint64_t epoch:{2,3,4}){
-        producer.UpdateEpoch(epoch);auto next=Clock::now(),end=next+std::chrono::seconds(2);
+        producer.UpdateEpoch(epoch);auto next=Clock::now(),end=next+std::chrono::seconds(FixtureEpochSeconds(epoch,longScene));
         if(epoch==2)src.Color(dev,0,1,0);else if(epoch==4)src.Color(dev,0,0,1);
         while(Clock::now()<end){
             if(!producer.Tick(true,epoch,false)){std::fputs("reader lost\n",stderr);return;}
@@ -213,5 +220,5 @@ static void Serve(bool moving=false){
     }
     producer.Stop();producer.Close();
 }
-int main(int argc,char** argv){if(argc==2&&std::strcmp(argv[1],"--serve")==0)Serve();else if(argc==2&&std::strcmp(argv[1],"--serve-moving")==0)Serve(true);else SelfTest();}
+int main(int argc,char** argv){if(argc==2&&std::strcmp(argv[1],"--serve")==0)Serve();else if(argc==2&&std::strcmp(argv[1],"--serve-moving")==0)Serve(true);else if(argc==2&&std::strcmp(argv[1],"--serve-moving-long")==0)Serve(true,true);else SelfTest();}
 #endif

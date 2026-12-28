@@ -1,5 +1,8 @@
 #pragma once
+#include "kinect_sensor_selection.h"
 #include <array>
+#include <charconv>
+#include <string_view>
 #include <cmath>
 #include <cstdint>
 #include <sstream>
@@ -180,7 +183,15 @@ inline bool ValidFreezeFrame(const FbtFreezeFrame& f) {
     }
     return true;
 }
+// Provider-local sequence, deliberately independent of FbtFreeze::Release.
+// Never reissue a generation, even when two snapshots have the same clock tick.
+struct FbtCaptureSequence {
+    uint64_t last=0;
+    uint64_t Next() {return last==UINT64_MAX?0:++last;}
+};
 struct FbtFreeze {
+    KinectActiveRoute route{};
+    uint64_t generation=0;
     FbtFreezeStatus status=FbtFreezeStatus::Idle;
     uint64_t started=0, first=0, last=0, frozenAt=0, renewedAt=0, desktopFirst=0;
     unsigned count=0, desktopCount=0, desktopMask=0;
@@ -190,7 +201,19 @@ struct FbtFreeze {
     void ClearSamples() {first=last=desktopFirst=0;count=desktopCount=0;reference={};}
     void Release() {*this={};}
     bool Busy() const {return status==FbtFreezeStatus::Capturing||status==FbtFreezeStatus::Frozen;}
-    void Begin(uint64_t now,bool full=false) {Release();requireDesktop=full;started=now;status=FbtFreezeStatus::Capturing;reason="waiting";}
+    void Begin(uint64_t now,bool full=false,KinectActiveRoute owner={},uint64_t serial=0) {
+        Release();requireDesktop=full;started=now;status=FbtFreezeStatus::Capturing;reason="waiting";
+        route=owner;generation=serial;
+    }
+    bool OwnedBy(const KinectActiveRoute& active) const {
+        return generation!=0&&active.slot!=0&&route==active;
+    }
+    uint64_t CaptureGeneration(const KinectActiveRoute& active) const {
+        return status==FbtFreezeStatus::Capturing&&OwnedBy(active)?generation:0;
+    }
+    bool AcceptsFrame(const KinectActiveRoute& active,uint64_t serial) const {
+        return serial!=0&&serial==CaptureGeneration(active);
+    }
     void Tick(uint64_t now) {
         if(status==FbtFreezeStatus::Capturing && now>=started && now-started>=kFbtFreezeCaptureMs) {
             status=FbtFreezeStatus::Timeout; reason="timeout"; ClearSamples(); snapshot={};
@@ -252,6 +275,56 @@ struct FbtFreeze {
         return ValidFreezeQuaternion(out.orientation);
     }
 };
+// Pure preview: both placements use one immutable snapshot; never renew or persist it.
+struct FbtPreviewRequest {
+    uint64_t nonce=0,id=0;FbtProfile saved{},draft{};FbtOffsets savedOffsets{},draftOffsets{};
+};
+inline bool ParseFbtPreviewRequest(std::string_view args,FbtPreviewRequest& out) {
+    if(args.empty()||args.size()>480)return false;
+    std::array<std::string_view,6> values{};
+    for(size_t i=0;i<values.size();i++){
+        const auto sep=args.find(' ');
+        if((sep==std::string_view::npos)!=(i==values.size()-1))return false;
+        values[i]=args.substr(0,sep);
+        if(values[i].empty())return false;
+        if(sep!=std::string_view::npos)args.remove_prefix(sep+1);
+    }
+    auto u64=[](std::string_view value,uint64_t& v){
+        const auto result=std::from_chars(value.data(),value.data()+value.size(),v);
+        return result.ec==std::errc{}&&result.ptr==value.data()+value.size()&&v>0;
+    };
+    FbtPreviewRequest next{};
+    if(!u64(values[0],next.nonce)||!u64(values[1],next.id)||
+        !ParseFbtProfile(std::string(values[2]),next.saved)||FormatFbtProfile(next.saved)!=values[2]||
+        !ParseFbtOffsets(std::string(values[3]),next.savedOffsets)||FormatFbtOffsets(next.savedOffsets)!=values[3]||
+        !ParseFbtProfile(std::string(values[4]),next.draft)||FormatFbtProfile(next.draft)!=values[4]||
+        !ParseFbtOffsets(std::string(values[5]),next.draftOffsets)||FormatFbtOffsets(next.draftOffsets)!=values[5])return false;
+    out=next;return true;
+}
+struct FbtPreviewDelta { unsigned mm=0, angleTenths=0; };
+using FbtPreviewDeltas = std::array<FbtPreviewDelta,8>;
+inline bool CompareFbtFrozen(const FbtFreeze& freeze,uint64_t now,uint64_t id,
+    const FbtProfile& saved,const FbtOffsets& savedOffsets,const FbtProfile& draft,
+    const FbtOffsets& draftOffsets,FbtPreviewDeltas& out) {
+    if(!id||freeze.status!=FbtFreezeStatus::Frozen||id!=freeze.frozenAt||now<id||!freeze.LeftMs(now)) return false;
+    FbtPreviewDeltas next{};
+    for(size_t i=0;i<8;i++) {
+        if(saved[i]<0||saved[i]>100||draft[i]<0||draft[i]>100||
+            !ValidFbtOffset(savedOffsets[i])||!ValidFbtOffset(draftOffsets[i])) return false;
+        FbtFrozenPose a{},b{};
+        if(!freeze.Resolve(i,saved,savedOffsets,a)||!freeze.Resolve(i,draft,draftOffsets,b)) return false;
+        const float distance=FbtLength(a.position,b.position);
+        if(!std::isfinite(distance)||distance>1.351f) return false;
+        const auto q=a.orientation,r=b.orientation;
+        const double n=std::sqrt((q.w*q.w+q.x*q.x+q.y*q.y+q.z*q.z)*(r.w*r.w+r.x*r.x+r.y*r.y+r.z*r.z));
+        if(!std::isfinite(n)||n<=0) return false;
+        double dot=std::abs((q.w*r.w+q.x*r.x+q.y*r.y+q.z*r.z)/n);
+        if(!std::isfinite(dot))return false;
+        if(dot>1.0)dot=1.0;
+        next[i]={static_cast<unsigned>(std::lround(1000*distance)),static_cast<unsigned>(std::lround(3600.0/std::acos(-1.0)*std::acos(dot)))};
+    }
+    out=next;return true;
+}
 using FbtAvatarTargets = std::array<FbtPoint2, 8>;
 struct FbtAvatarPose { FbtAvatarTargets joints{}, proximal{}; };
 inline bool ParseFbtAvatarTargets(const std::string& code, FbtAvatarTargets& result) {

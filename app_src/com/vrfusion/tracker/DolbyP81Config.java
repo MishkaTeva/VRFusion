@@ -33,11 +33,26 @@ final class DolbyP81Config {
 
     static DolbyP81Config acceptCommand(String command,int width,int height,
                                         java.util.function.Predicate<DolbyP81Config> gate) {
-        if (command == null || gate == null) return null;
+        if (gate == null) return null;
+        DolbyP81Config config = parseCommand(command,width,height);
+        return config != null && gate.test(config) ? config : null;
+    }
+
+    private static DolbyP81Config parseCommand(String command,int width,int height) {
+        if (command == null) return null;
         String[] parts = command.trim().split(" +");
         if (parts.length != 4 || !"CODEC".equalsIgnoreCase(parts[0]) || !"DOVI_P81".equalsIgnoreCase(parts[1])) return null;
-        DolbyP81Config config = parse(parts[2],parts[3],width,height);
-        return config != null && gate.test(config) ? config : null;
+        return parse(parts[2],parts[3],width,height);
+    }
+
+    /** A malformed request is not an intent change. A well-formed request
+     * denied by the current capability gate still clears prior intent. */
+    static void applyCommand(String command,int width,int height,
+                             java.util.function.Predicate<DolbyP81Config> gate,
+                             java.util.function.Consumer<DolbyP81Config> apply) {
+        if (gate == null || apply == null) return;
+        DolbyP81Config config = parseCommand(command,width,height);
+        if (config != null) apply.accept(gate.test(config) ? config : null);
     }
 
     static DolbyP81Config parse(String fpsText, String hex, int width, int height) {

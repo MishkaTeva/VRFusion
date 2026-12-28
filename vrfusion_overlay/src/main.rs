@@ -4,6 +4,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 mod hud_text;
+mod hud_notice;
 mod radar;
 mod radar_texture;
 mod gpu_texture;
@@ -13,7 +14,7 @@ use std::io::Read;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use radar_texture::{RadarTexture, TextureBackend};
-use radar::{accepts_sequence, camera_frame_current, floor_ring, has_current_radar, measured_hand, read_current_camera_frame, set_camera_enabled, GridMemory, ProximityAlert, RADAR_MAX_AGE};
+use radar::{decode_vfrd, VFRadarPacket, camera_frame_current, floor_ring, has_current_radar, measured_hand, read_current_camera_frame, set_camera_enabled, current_frame_grid, ProximityAlert, RADAR_MAX_AGE};
 
 const HUD_W: usize = 340;
 const HUD_H: usize = 260;
@@ -367,35 +368,6 @@ impl Drop for VrOverlayApi {
         drop(self.gpu.get_mut().take());
         unsafe { (self.shutdown)(); }
     }
-}
-
-// ─────────────────────────────────────────────────────────────────────
-//  VFRadarPacket (matches C++ driver_vrfusion.cpp #pragma pack(1))
-// ─────────────────────────────────────────────────────────────────────
-#[repr(C, packed)]
-#[derive(Clone, Copy)]
-struct VFRadarPacket {
-    magic: [u8; 4],
-    seq: u32,
-    head_x: f32,
-    head_y: f32,
-    head_z: f32,
-    lhand_x: f32,
-    lhand_y: f32,
-    lhand_z: f32,
-    rhand_x: f32,
-    rhand_y: f32,
-    rhand_z: f32,
-    min_obs_dist: f32,
-    nearest_obs_x: f32,
-    nearest_obs_z: f32,
-    floor_y: f32,
-    tilt_deg: f32,
-    kinect_tracking: u8,
-    imu_alive: u8,
-    grid_w: u8,
-    grid_h: u8,
-    grid: [u8; 64 * 64],
 }
 
 // ─────────────────────────────────────────────────────────────────────
@@ -910,7 +882,6 @@ fn main() {
     let mut pkt: VFRadarPacket = unsafe { std::mem::zeroed() };
     pkt.min_obs_dist = 99.0;
     pkt.floor_y = 1.65;
-    let mut grid_memory = GridMemory::default();
     let mut previous_grid = [0u8; 64 * 64];
     let mut previous_ring = None;
 
@@ -921,6 +892,7 @@ fn main() {
     let mut floor_texture = RadarTexture::default();
     let mut hud_texture = RadarTexture::default();
     let mut proximity = ProximityAlert::default();
+    let mut radar_notice = hud_notice::RadarLossNotice::default();
     let start = Instant::now();
     let mut last_cam_seq: u64 = 0;
     let mut last_uploaded_camera = None;
@@ -956,7 +928,11 @@ fn main() {
                     floor_texture.uploads, floor_texture.upload_failures, floor_texture.last_error, u8::from(floor_texture.visible));
                 cmd_sock.send_to(resp.as_bytes(), src).ok();
             } else if let Some(v) = cmd.strip_prefix("RADAR_MODE=") {
-                if let Ok(m) = v.parse::<u8>() { radar_mode = m.min(2); }
+                if let Ok(m) = v.parse::<u8>() {
+                    let mode=m.min(2);
+                    if mode!=radar_mode { radar_notice.reset(); }
+                    radar_mode=mode;
+                }
             } else if let Some(v) = cmd.strip_prefix("FLOOR_MODE=") {
                 if let Ok(m) = v.parse::<u8>() { floor_mode = m.min(2); }
             } else if let Some(v) = cmd.strip_prefix("CAM_VR=") {
@@ -1039,18 +1015,16 @@ fn main() {
         let mut got_pkt = false;
         for _ in frame_drain_budget(MAX_RADAR_DATAGRAMS_PER_FRAME) {
             let Ok((n,_))=radar_sock.recv_from(&mut raw_buf) else{break;};
-            if n == std::mem::size_of::<VFRadarPacket>() && &raw_buf[..4] == b"VFRD" {
-                let next = unsafe { std::ptr::read_unaligned(raw_buf.as_ptr().cast::<VFRadarPacket>()) };
+            if let Some(next) = raw_buf.get(..n).and_then(decode_vfrd) {
                 let age = last_packet_time.elapsed();
-                if !accepts_sequence(pkt.seq, next.seq, age) || next.grid_w != 64 || next.grid_h != 64 { rejected_packets += 1; continue; }
+                if !next.accepts_after(pkt.seq, age) { rejected_packets += 1; continue; }
                 let now = Instant::now();
                 has_current_grid = next.grid.iter().any(|&v| v != 0);
                 let measured = has_current_radar(Duration::ZERO, tracked_radar_head(&next), has_current_grid, next.min_obs_dist);
+                if age >= RADAR_MAX_AGE { radar_notice.reset(); }
                 if age >= RADAR_MAX_AGE || !measured {
-                    grid_memory.clear();
                     proximity = ProximityAlert::default();
                 }
-                if measured { grid_memory.observe(&next.grid, now); }
                 packet_count += 1;
                 pkt = next;
                 got_pkt = true;
@@ -1077,11 +1051,12 @@ fn main() {
             1 if show_auto => 0.85,
             _ => 0.0,
         };
-        let target_hud_alpha = match radar_mode {
-            2 => 0.90,
-            1 if show_auto => 0.92,
-            _ => 0.0,
-        };
+        // Auto mode can explain a previously measured radar becoming unavailable.
+        // This is a local P0 availability notice, not an obstacle/safety inference.
+        // The existing no-data render branch below is the only content when not live.
+        let notice = radar_notice.update(start.elapsed(), radar_mode==1, radar_live,
+            got_pkt && radar_live);
+        let target_hud_alpha = hud_notice::radar_hud_target(radar_mode, show_auto, notice);
 
         floor_alpha = smooth_alpha(floor_alpha, target_floor_alpha);
         hud_alpha = smooth_alpha(hud_alpha, target_hud_alpha);
@@ -1089,13 +1064,14 @@ fn main() {
         let live_changed = previous_live != radar_live;
         previous_live = radar_live;
         if !radar_live {
-            grid_memory.clear();
             // Never fade an expired radar surface for automatic/off modes.
             if target_floor_alpha == 0.0 { floor_alpha = 0.0; }
             if target_hud_alpha == 0.0 { hud_alpha = 0.0; }
         }
         let mut render_pkt = pkt;
-        render_pkt.grid = *grid_memory.rendered(Instant::now());
+        // VFRD has no coordinate-frame identity. Never merge cells from
+        // earlier accepted packets (mirror/recenter/floor projection may change).
+        render_pkt.grid = current_frame_grid(&pkt, radar_live);
         let grid_changed = render_pkt.grid != previous_grid;
         let ring = if radar_live {
             floor_ring(pkt.head_x, pkt.head_z, pkt.min_obs_dist, alert_dist,

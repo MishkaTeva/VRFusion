@@ -189,10 +189,52 @@ void SelectedSessionLease() {
     assert(lease.Bind("192.0.2.6",n3,6600,changed)&&changed);
     assert(lease.Unbind(n3,6601)&&!lease.Allows(a,6601));
 }
+void ImuRouteEpochProof() {
+    using namespace vrfusion;
+    ImuSession lease;bool changed=false;
+    const std::string n1(32,'a'),n2(32,'b'),n3(32,'c'),n4(32,'d'),n5(32,'e'),n6(32,'f');
+    const std::string e1(32,'1'),e2(32,'2'),e3(32,'3'),request="0123456789abcdef";
+    const auto suffix=[&](const std::string& epoch,uint64_t age=99999){return ";EPOCH="+epoch+";REQ="+request+";IMU_AGE="+std::to_string(age);};
+    const std::string empty="IMU_SESSION:BOUND=0;IP=;LEFT_MS=0;ACCEPTED=0;REJECTED=0;CMD_REJECTED=0";
+    assert(lease.FormatStatus(1)==empty&&lease.FormatStatus(1,request)==empty+suffix(""));
+    assert(lease.Bind("192.0.2.6",n1,100,changed,e1)&&changed&&lease.Epoch()==e1);
+    const std::string legacy="IMU_SESSION:BOUND=1;IP=192.0.2.6;LEFT_MS=6000;ACCEPTED=0;REJECTED=0;CMD_REJECTED=0";
+    assert(lease.FormatStatus(100)==legacy&&lease.FormatStatus(100,request)==legacy+suffix(e1));
+    assert(lease.FormatStatus(100,request).find(n1)==std::string::npos);
+    assert(lease.FormatStatus(100,request,100)==legacy+suffix(e1,0));
+    assert(lease.PacketAgeMs(2099,100)==1999&&lease.PacketAgeMs(2100,100)==2000);
+    assert(lease.PacketAgeMs(100,101)==99999&&lease.PacketAgeMs(100,99)==99999);
+    assert(lease.FormatStatus(100,request,99)==legacy+suffix(e1));
+    assert(lease.Bind("192.0.2.6",n1,200,changed,e2)&&!changed&&lease.Epoch()==e1);
+    assert(lease.Renew(n1,300)&&lease.Epoch()==e1&&lease.LeftMs(300)==6000);
+    assert(lease.Bind("192.0.2.6",n2,400,changed,e2)&&changed&&lease.Epoch()==e2); // same IP, new route
+    assert(!lease.Renew(n1,401)&&lease.Epoch()==e2);
+    assert(lease.PacketAgeMs(401,300)==99999&&lease.PacketAgeMs(401,0)==99999);
+    assert(lease.PacketAgeMs(401,400)==1);
+    assert(lease.PacketAgeMs(6400,6399)==99999);
+    assert(lease.FormatStatus(6400,request).find(suffix(""))!=std::string::npos);
+    assert(lease.Expire(6400)&&lease.Epoch().empty()&&!lease.Bound());
+    assert(!lease.Bind("192.0.2.6",n2,6401,changed,e3)&&lease.Epoch().empty());
+    assert(lease.Bind("192.0.2.6",n3,6500,changed,e1)&&changed&&lease.Bound()&&lease.LeftMs(6500)==6000&&lease.Epoch().empty()); // retired epoch collision
+    assert(lease.Renew(n3,6600)&&lease.Epoch().empty());
+    assert(lease.Bind("192.0.2.6",n4,6700,changed,n4)&&changed&&lease.Epoch().empty()); // raw nonce cannot be emitted
+    assert(lease.Bind("192.0.2.6",n5,6800,changed,{})&&changed&&lease.Epoch().empty()); // RNG unavailable
+    assert(lease.Bind("192.0.2.6",n6,6900,changed,e3)&&changed&&lease.Epoch()==e3);
+    assert(lease.Unbind(n6,6901)&&lease.Epoch().empty()&&lease.FormatStatus(6901,request)==empty+suffix(""));
+    assert(lease.FormatStatus(6901,request,6900)==empty+suffix(""));
+    ImuSession longLease;
+    assert(longLease.Bind("192.0.2.6",n1,100,changed,e1));
+    // Keep a valid lease across an old packet; this cannot masquerade as fresh.
+    for(uint64_t now=5100;now<=100100;now+=5000)assert(longLease.Renew(n1,now));
+    assert(longLease.PacketAgeMs(100098,100)==99998&&longLease.PacketAgeMs(100099,100)==99999&&longLease.PacketAgeMs(100100,100)==99999);
+    assert(!lease.Bind("192.0.2.6",n6,6902,changed,e3));
+    for(auto invalid:{std::string("0000000000000000"),std::string("ABCDEF0123456789"),request+"0",request+" ",request+std::string("\0",1)})
+        assert(!ValidImuProofRequest(invalid)&&lease.FormatStatus(7000,invalid)=="ERROR:invalid-imu-session");
+}
 }
 
 int main() {
-    SelectedSessionLease();
+    SelectedSessionLease();ImuRouteEpochProof();
     DisplayAxes();
     JavaGolden();
     FreshnessAndOrdering();

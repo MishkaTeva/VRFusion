@@ -96,3 +96,6 @@ vrfusion_ui/target/
 vrfusion_stream_cfg.json
 vrfusion_ui_cfg.json
 vrfusion_ui_win.json
+
+# --- Local  ---
+.agent_bridge/

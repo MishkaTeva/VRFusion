@@ -27,10 +27,76 @@ public final class AudioWireTest {
         check(!AudioWire.handshake(new ByteArrayInputStream(("VRA1 "+token.replace('0','1')+"\n").getBytes(StandardCharsets.US_ASCII)),token),"wrong token denied");
         check(AudioWire.distinctDirectStereo(new int[]{0,1},new int[]{0,1}),"physical stereo");
         check(!AudioWire.distinctDirectStereo(new int[]{0,0},new int[]{0,1})&&!AudioWire.distinctDirectStereo(new int[]{0},new int[]{0}),"no false duplicated stereo");
+        AudioWire.StereoReason verified=AudioWire.StereoReason.VERIFIED;
+        AudioWire.StereoReason same=AudioWire.StereoReason.MAPPING_SAME_SOURCE;
+        check(AudioWire.directStereoReason(new int[]{0,1},new int[]{0,1},true)==verified,"processed extras do not change DIRECT proof");
+        check(AudioWire.directStereoReason(new int[]{0,0},new int[]{0,1},false)==same,"same physical source");
+        check(AudioWire.directStereoReason(new int[]{0,1,2},new int[]{0,1,0},false)==AudioWire.StereoReason.MAPPING_AMBIGUOUS,"ambiguous mapping");
+        check(AudioWire.directStereoReason(new int[0],new int[0],false)==AudioWire.StereoReason.MAPPING_ABSENT,"empty mapping");
+        check(AudioWire.directStereoReason(new int[0],new int[0],true)==AudioWire.StereoReason.MAPPING_NON_DIRECT,"processed-only mapping");
+        check(AudioWire.directStereoReason(new int[]{0},new int[]{0},true)==AudioWire.StereoReason.MAPPING_NON_DIRECT,"partial DIRECT plus processed");
+        check(AudioWire.directStereoReason(new int[]{0},new int[]{0},false)==AudioWire.StereoReason.MAPPING_INCOMPLETE,"missing channel");
+        check(AudioWire.directStereoReason(null,new int[0],false)==AudioWire.StereoReason.MAPPING_INCOMPLETE,"malformed mapping");
+        check(AudioWire.directStereoReason(new int[]{-1,0,1,2},new int[]{0,0,1,9},false)==verified,"legacy ignored entries");
+        // Independent legacy oracle: exhaustive bounded twelve-valued slot combinations.
+        for(int combination=0;combination<20736;combination++){
+            int n=combination;int[] ids=new int[4],map=new int[4];int left=-1,right=-1;boolean ok=true;
+            for(int i=0;i<4;i++){ids[i]=n%4-1;n/=4;map[i]=n%3;n/=3;
+                if(ids[i]<0)continue;
+                if(map[i]==0){if(left>=0&&left!=ids[i])ok=false;left=ids[i];}
+                if(map[i]==1){if(right>=0&&right!=ids[i])ok=false;right=ids[i];}
+            }
+            ok=ok&&left>=0&&right>=0&&left!=right;
+            check(AudioWire.distinctDirectStereo(ids,map)==ok&&(AudioWire.directStereoReason(ids,map,true)==verified)==ok,"DIRECT acceptance parity");
+        }
+        AudioWire.StereoReport report=new AudioWire.StereoReport();
+        check(report.queued(0,same,false)==null,"no unqueued/off report");
+        check("MIC_CHANNELS=2;STEREO_REASON=VERIFIED;ROUTE_DOWNGRADE=0".equals(report.queued(2,verified,false)),"actual stereo event");
+        check(report.queued(2,verified,false)==null,"no periodic stereo event");
+        check("MIC_CHANNELS=1;STEREO_REASON=MAPPING_SAME_SOURCE;ROUTE_DOWNGRADE=1".equals(report.queued(1,same,true)),"one route fallback event");
+        check(report.queued(1,same,true)==null,"no repeat mono event");report.reset();
+        check("MIC_CHANNELS=1;STEREO_REASON=MIN_BUFFER;ROUTE_DOWNGRADE=0".equals(report.queued(1,AudioWire.StereoReason.MIN_BUFFER,false)),"new intent reports anew");
         AudioWire.ControlState c=new AudioWire.ControlState();check(!c.microphone&&!c.playback,"default off");
         c.toggleLocalMic();check(!c.microphone,"no unsolicited capture");c.remote(3);check(c.microphone&&c.playback,"explicit enable");
         c.toggleLocalMic();c.remote(3);check(!c.microphone&&c.playback,"heartbeat cannot unmute");
         c.remote(1);c.remote(3);check(c.microphone,"explicit off/on re-arms mic");c.remote(0);check(!c.microphone&&!c.playback,"disable both");
+        c.remote(3);check(c.microphone&&c.playback,"ordinary explicit enable unchanged");
+        c.revokeStaleMic();check(!c.microphone&&c.playback,"stale control revokes only mic");
+        c.remote(3);check(!c.microphone&&c.playback,"fresh heartbeat cannot restore stale mic consent");
+        c.remote(1);c.remote(3);check(!c.microphone&&c.playback,"remote off/on cannot restore stale mic consent");
+        c.remote(0);c.toggleLocalMic();check(!c.microphone,"local toggle needs remote mic opt-in");
+        c.remote(3);check(!c.microphone&&c.playback,"stale latch persists across both directions off/on");
+        c.toggleLocalMic();check(c.microphone&&c.playback,"explicit local rearm under fresh control");
+        c.remote(1);c.remote(3);check(c.microphone,"normal remote opt-in restored after explicit local rearm");
+        c.remote(0);
+        AudioWire.ControlState newOffer=new AudioWire.ControlState();
+        newOffer.remote(2);check(newOffer.microphone&&!newOffer.playback,"new explicit audio offer is independent");
+        check(AudioWire.ScreenMicGate.auditDue(-1,0)&&AudioWire.ScreenMicGate.auditDue(100,99)
+                &&AudioWire.ScreenMicGate.auditDue(100,350)&&!AudioWire.ScreenMicGate.auditDue(100,349)
+                &&!AudioWire.ScreenMicGate.auditDue(100,100),"screen live audit first/backward/exact250ms boundary");
+        AudioWire.ScreenMicGate screen=new AudioWire.ScreenMicGate();
+        check(!screen.allows(0)&&screen.localApproval(true,true)==-1,"unknown screen fails closed");
+        screen.initialize(true);check(screen.allows(0),"first interactive PC opt-in preserved");
+        screen.screenChanged(false);check(!screen.allows(0)&&screen.localApproval(true,true)==-1,"screen off revokes and forbids local approval");
+        screen.screenChanged(false);screen.screenChanged(true);
+        check(!screen.allows(0)&&screen.localApproval(false,true)==-1&&screen.localApproval(true,false)==-1,"wake, remote and stale local request cannot rearm");
+        long approved=screen.localApproval(true,true);check(approved==1&&screen.allows(approved),"fresh visible local approval");
+        check(!screen.allows(0),"replacement connection or new PC token still denied");
+        screen.screenChanged(false);screen.screenChanged(true);
+        check(!screen.allows(approved)&&screen.localApproval(true,true)==2,"second screen transition revokes prior approval");
+        screen.screenChanged(false); // observed live audit denial even without broadcast
+        check(!screen.allows(2)&&screen.localApproval(true,true)==-1,"audit revokes local epoch");
+        screen.screenChanged(true); // only an explicit current local gesture may recover false audit
+        check(!screen.allows(2)&&screen.localApproval(true,true)==3,"recovery cannot bless old approval");
+        AudioWire.ScreenMicGate initiallyOff=new AudioWire.ScreenMicGate();initiallyOff.initialize(false);initiallyOff.screenChanged(true);
+        check(!initiallyOff.allows(0)&&initiallyOff.localApproval(true,true)==1,"service started locked requires local approval after wake");
+        initiallyOff.initialize(true);check(!initiallyOff.allows(0),"late initialize cannot erase epoch");
+        AudioWire.ScreenMicGate firstEvent=new AudioWire.ScreenMicGate();firstEvent.screenChanged(true);
+        check(!firstEvent.allows(0),"unknown startup cannot acquire implicit epoch from wake");
+        check(AudioWire.ScreenMicGate.advance(Long.MAX_VALUE)==-1&&AudioWire.ScreenMicGate.advance(-1)==-1,"epoch overflow stays denied");
+        AudioWire.ControlState suspended=new AudioWire.ControlState();suspended.remote(3);suspended.revokeStaleMic();suspended.remote(1);suspended.remote(3);
+        check(!suspended.microphone&&suspended.playback,"screen revocation preserves playback and remote cannot rearm");
+        suspended.toggleLocalMic();check(suspended.microphone&&suspended.playback,"local control rearm remains explicit");
         AudioWire.PlaybackFreshness proof=new AudioWire.PlaybackFreshness();
         proof.wrote(100);check(!proof.active(100),"disabled writes never activate playback");
         proof.control(true);check(!proof.active(100),"requested playback not actual output");

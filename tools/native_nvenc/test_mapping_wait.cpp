@@ -18,16 +18,42 @@ struct Writer {
 static std::wstring name(const wchar_t* suffix){return L"Local\\VRFusionMappingWait_"+std::to_wstring(GetCurrentProcessId())+L"_"+suffix;}
 static void noCancel(){} static void noNote(const std::string&){}
 int main(){
+ // A contender may have observed READY/owner=0 before the first reader
+ // claimed and activated. Its delayed CAS must still fail during/after teardown.
+ State claim{};claim.generation=7;claim.producerPid=41;Store32(&claim.status,kReady);
+ assert(Load32(&claim.consumerPid)==0);
+ assert(InterlockedCompareExchange(&claim.consumerPid,101,0)==0);
+ Store64(&claim.consumerHeartbeatMs,123);Store32(&claim.status,kActive);
+ assert(!RetireOwnedClaim(&claim,8,41,101)&&!RetireOwnedClaim(&claim,7,42,101)&&
+        !RetireOwnedClaim(&claim,7,41,102)&&Load64(&claim.consumerHeartbeatMs)==123);
+ assert(RetireOwnedClaim(&claim,7,41,101));
+ assert(Load64(&claim.consumerHeartbeatMs)==0&&Load32(&claim.consumerPid)==101);
+ assert(InterlockedCompareExchange(&claim.consumerPid,202,0)==101);
+ assert(Load32(&claim.status)==kActive&&Load32(&claim.consumerPid)==101);
+ // Exact retirement remains idempotent and only affects the old heartbeat.
+ assert(RetireOwnedClaim(&claim,7,41,101));
+ State replacement{};replacement.generation=8;replacement.producerPid=41;
+ Store32(&replacement.consumerPid,202);Store64(&replacement.consumerHeartbeatMs,456);
+ assert(!RetireOwnedClaim(&replacement,7,41,101)&&Load64(&replacement.consumerHeartbeatMs)==456);
  // Actual Windows mapping appears 1.2 seconds after consumer startup.
  const auto delayed=name(L"delayed");std::atomic<bool> release{false};
  std::thread producer([&]{std::this_thread::sleep_for(1200ms);Writer w(delayed.c_str());w.Ready(11);while(!release.load())std::this_thread::sleep_for(10ms);});
  MappingView v;auto start=std::chrono::steady_clock::now();WaitReadyMapping(v,delayed.c_str(),5s,noCancel,noNote);assert(v.state->generation==11&&Load32(&v.state->consumerPid)==0);assert(std::chrono::steady_clock::now()-start>=1s);v.Close();release=true;producer.join();
  // Old STOPPED generation is not retained by retry. Writer can recreate name.
  const auto retired=name(L"retired");release=false;std::atomic<bool> oldReady{false};
- std::thread recycle([&]{{Writer w(retired.c_str());w.Ready(21);Store32(&w.s->status,kStopped);oldReady=true;std::this_thread::sleep_for(350ms);}std::this_thread::sleep_for(100ms);Writer w(retired.c_str());w.Ready(22);while(!release.load())std::this_thread::sleep_for(10ms);});
+ std::thread recycle([&]{{Writer w(retired.c_str());w.Ready(21);Store32(&w.s->consumerPid,1234);Store64(&w.s->consumerHeartbeatMs,GetTickCount64());Store32(&w.s->status,kStopped);oldReady=true;std::this_thread::sleep_for(350ms);}std::this_thread::sleep_for(100ms);Writer w(retired.c_str());w.Ready(22);while(!release.load())std::this_thread::sleep_for(10ms);});
  while(!oldReady.load())std::this_thread::sleep_for(1ms);WaitReadyMapping(v,retired.c_str(),5s,noCancel,noNote);assert(v.state->generation==22&&Load32(&v.state->consumerPid)==0);v.Close();release=true;recycle.join();
+ // A clean active owner sets heartbeat=0 before the producer's next tick.
+ // Immediate restart waits without holding the old mapping or claiming it.
+ const auto retiring=name(L"retiring");release=false;oldReady=false;
+ std::thread retireActive([&]{{Writer w(retiring.c_str());w.Ready(23);Store32(&w.s->consumerPid,1234);Store64(&w.s->consumerHeartbeatMs,0);Store32(&w.s->status,kActive);oldReady=true;std::this_thread::sleep_for(350ms);Store32(&w.s->status,kStopped);}std::this_thread::sleep_for(100ms);Writer w(retiring.c_str());w.Ready(24);while(!release.load())std::this_thread::sleep_for(10ms);});
+ while(!oldReady.load())std::this_thread::sleep_for(1ms);
+ WaitReadyMapping(v,retiring.c_str(),5s,noCancel,noNote);assert(v.state->generation==24&&Load32(&v.state->consumerPid)==0);v.Close();release=true;retireActive.join();
+ // READY's initial CAS-to-heartbeat gap is not a second claim opportunity.
+ // When the first reader's heartbeat appears, the waiter fails closed.
+ {const auto pending=name(L"pending");Writer w(pending.c_str());w.Ready(25);Store32(&w.s->consumerPid,1234);std::thread publish([&]{std::this_thread::sleep_for(150ms);Store64(&w.s->consumerHeartbeatMs,GetTickCount64());});bool rejected=false;try{WaitReadyMapping(v,pending.c_str(),5s,noCancel,noNote);}catch(const std::runtime_error&){rejected=true;}publish.join();assert(rejected&&Load32(&w.s->consumerPid)==1234);v.Close();}
  // Do not wait/reclaim existing owner, or trust incompatible ABI.
- {const auto duplicate=name(L"duplicate");Writer w(duplicate.c_str());w.Ready(31);Store32(&w.s->consumerPid,1234);bool rejected=false;try{WaitReadyMapping(v,duplicate.c_str(),5s,noCancel,noNote);}catch(const std::runtime_error&){rejected=true;}assert(rejected&&Load32(&w.s->consumerPid)==1234);v.Close();}
+ {const auto duplicate=name(L"duplicate");Writer w(duplicate.c_str());w.Ready(31);Store32(&w.s->consumerPid,1234);Store64(&w.s->consumerHeartbeatMs,GetTickCount64());bool rejected=false;try{WaitReadyMapping(v,duplicate.c_str(),5s,noCancel,noNote);}catch(const std::runtime_error&){rejected=true;}assert(rejected&&Load32(&w.s->consumerPid)==1234);v.Close();}
  {const auto bad=name(L"bad");Writer w(bad.c_str());w.Ready(41);w.s->magic=0;bool rejected=false;try{WaitReadyMapping(v,bad.c_str(),5s,noCancel,noNote);}catch(const std::runtime_error&){rejected=true;}assert(rejected);v.Close();}
  // Absent map times out in bounded time; cancellation before timeout interrupts.
  const auto absent=name(L"absent");bool rejected=false;start=std::chrono::steady_clock::now();try{WaitReadyMapping(v,absent.c_str(),150ms,noCancel,noNote);}catch(const std::runtime_error&){rejected=true;}assert(rejected&&std::chrono::steady_clock::now()-start<1s);v.Close();

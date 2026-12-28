@@ -1,4 +1,5 @@
 #include "stream_policy.h"
+#include "adapter_affinity.h"
 #include <cassert>
 #include <initializer_list>
 #include <limits>
@@ -11,7 +12,31 @@ static void nal(std::vector<uint8_t>& v,unsigned t,bool first=false){v.insert(v.
 static bool valid(const std::vector<uint8_t>& v,bool idr){return ValidAu(v.data(),v.size(),idr);}
 static void avcNal(std::vector<uint8_t>& v,unsigned t,bool first=false){v.insert(v.end(),{0,0,0,1,static_cast<uint8_t>((t==5?0x60:0x20)|t),static_cast<uint8_t>(first?0x80:0x42),0x55});}
 static bool avcValid(const std::vector<uint8_t>& v,bool idr){return ValidH264Au(v.data(),v.size(),idr);}
+static void testAdapterAffinity(){
+ using Code=vrfusion::DiagnosticCode;
+ const AdapterKey producer{-7,0xdeadbeefu};
+ AdapterAffinity empty(producer);
+ assert(empty.FailureCode(false)==Code::UNKNOWN);
+ assert(empty.FailureCode(true)==Code::NO_NVIDIA_ADAPTER);
+ AdapterAffinity integrated(producer);
+ assert(!integrated.Observe(0x8086,producer)); // exact producer LUID but not NVIDIA
+ assert(!integrated.Observe(0x1002,{-7,1}));
+ assert(integrated.FailureCode(true)==Code::NO_NVIDIA_ADAPTER);
+ AdapterAffinity different(producer);
+ assert(!different.Observe(0x8086,producer));
+ assert(!different.Observe(0x10de,{-8,producer.low})); // high differs
+ assert(!different.Observe(0x10de,{producer.high,producer.low+1})); // low differs
+ assert(different.FailureCode(false)==Code::UNKNOWN);
+ assert(different.FailureCode(true)==Code::ADAPTER_LUID_MISMATCH);
+ assert(different.Observe(0x10de,producer));
+ assert(different.FailureCode(false)==Code::UNKNOWN&&different.FailureCode(true)==Code::UNKNOWN);
+ assert(AdapterFailureText(Code::NO_NVIDIA_ADAPTER)=="matching NVIDIA adapter unavailable [200:NO_NVIDIA_ADAPTER]");
+ assert(AdapterFailureText(Code::ADAPTER_LUID_MISMATCH)=="matching NVIDIA adapter unavailable [201:ADAPTER_LUID_MISMATCH]");
+ assert(AdapterFailureText(Code::UNKNOWN)=="matching NVIDIA adapter unavailable");
+ assert(AdapterFailureText(Code::DEVICE_REMOVED)=="matching NVIDIA adapter unavailable");
+}
 int main(int argc,char**argv){
+ testAdapterAffinity();
  assert(VbvBits(5000000,120)==83333);assert(VbvBits(32000000,60)==1066667);
  assert(VbvBits(150000000,120)==2500000);assert(VbvBits(5000000,1)==2500000);
  for(double fps:{0.,121.,std::numeric_limits<double>::quiet_NaN()}){bool reject=false;try{(void)VbvBits(5000000,fps);}catch(const std::invalid_argument&){reject=true;}assert(reject);}

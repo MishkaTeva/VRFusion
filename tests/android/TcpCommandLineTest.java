@@ -5,6 +5,8 @@ import java.io.ByteArrayOutputStream;
 import java.io.BufferedReader;
 import java.io.InputStreamReader;
 import java.io.EOFException;
+import java.net.DatagramPacket;
+import java.net.DatagramSocket;
 import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.util.concurrent.Semaphore;
@@ -120,6 +122,112 @@ public final class TcpCommandLineTest {
         equal(false,TcpCommandLine.isLeaseCommand("CMD:CMD:CMD:GET_STAT"));
         equal(false,TcpCommandLine.isLeaseCommand("CMD: GET_STAT"));
         equal(false,TcpCommandLine.isLeaseCommand("GET_STAT"));
+    }
+
+    private static String datagram(String text){byte[] b=text.getBytes(StandardCharsets.UTF_8);return TcpCommandLine.decodeDatagram(b,0,b.length);}
+    private static void datagramFraming(){
+        equal("GET_STAT",datagram("  CMD:GET_STAT\r\n"));
+        equal("PING",datagram("PING\r"));equal("PING",datagram("PING\n"));
+        equal("SCALE\t1.25",datagram("\tCMD:SCALE\t1.25 "));
+        equal(true,TcpCommandLine.routesRemote(datagram("CMD:SCALE 1.25")));
+        equal(false,TcpCommandLine.routesRemote(datagram("CMD:GET_STAT")));
+        equal(false,TcpCommandLine.routesRemote(datagram("CMD:PC_STOP fixture")));
+        equal(false,TcpCommandLine.routesRemote(datagram("CMD:CMD:PC_RENEW fixture")));
+        equal("\u0410",datagram("\u0410")); // printable, valid UTF-8 is not normalized into a command
+        for(String invalid:Arrays.asList(""," ","CMD:","\r\n","\0RECENTER","RECENTER\0",
+                "RECENTER\u007f","RECENTER\u0085","RECENTER\u2028RESET","RECENTER\u2029RESET","RECENTER\u202e","SCALE 1.25\nRESET","PING\r\r","PING\n\n","PING\n "))
+            equal(null,datagram(invalid));
+        equal(null,datagram("RECENTER"+new String(Character.toChars(0xe0001))));
+        byte[] prefix="CMD:SCALE 1.25 ".getBytes(StandardCharsets.UTF_8);
+        byte[] limit=new byte[TcpCommandLine.MAX_BYTES];Arrays.fill(limit,(byte)' ');
+        System.arraycopy(prefix,0,limit,0,prefix.length);
+        equal("SCALE 1.25",TcpCommandLine.decodeDatagram(limit,0,limit.length));
+        // Receive sentinel: an oversized datagram whose truncated prefix is a
+        // valid mutation must never be treated as the exact-size command.
+        byte[] sentinel=Arrays.copyOf(limit,limit.length+1);sentinel[limit.length]='x';
+        equal(null,TcpCommandLine.decodeDatagram(sentinel,0,sentinel.length));
+        byte[] offset="xxPINGyy".getBytes(StandardCharsets.UTF_8);
+        equal("PING",TcpCommandLine.decodeDatagram(offset,2,4));
+        equal(null,TcpCommandLine.decodeDatagram(offset,-1,4));
+        equal(null,TcpCommandLine.decodeDatagram(offset,2,Integer.MAX_VALUE));
+        equal(null,TcpCommandLine.decodeDatagram(offset,Integer.MAX_VALUE,4));
+        equal(null,TcpCommandLine.decodeDatagram(offset,offset.length,1));
+        equal(null,TcpCommandLine.decodeDatagram(null,0,1));
+        // Malformed UTF-8 after a valid-looking mutation cannot be replaced or ignored.
+        for(byte[] malformed:new byte[][]{{(byte)0xc0,(byte)0x80},{(byte)0xe2,(byte)0x82},
+                {(byte)0xed,(byte)0xa0,(byte)0x80},{(byte)0xff}}){
+            byte[] injected=Arrays.copyOf(prefix,prefix.length+malformed.length);
+            System.arraycopy(malformed,0,injected,prefix.length,malformed.length);
+            equal(null,TcpCommandLine.decodeDatagram(injected,0,injected.length));
+        }
+    }
+
+    private static void strictBooleanArguments(){
+        // Match the exact trim/split performed by VRFusionService before the
+        // SET_FLIP and SET_ROLL/ROLL_INV production branches.
+        for(String verb:Arrays.asList("SET_FLIP","SET_ROLL","ROLL_INV","set_flip","roll_inv")){
+            for(String yes:Arrays.asList("1","true","TRUE","TrUe"))
+                equal(Boolean.TRUE,TcpCommandLine.booleanArgument(("  "+verb+"\t"+yes+" ").trim().split("\\s+")));
+            for(String no:Arrays.asList("0","false","FALSE","FaLsE"))
+                equal(Boolean.FALSE,TcpCommandLine.booleanArgument((verb+"  "+no).trim().split("\\s+")));
+            for(String bad:Arrays.asList(""," "," 2"," -1"," +1"," 01"," 00"," yes"," no"," typo",
+                    " 1 0"," true false"," 0 extra"," false extra"," NaN"," 1.0"))
+                equal(null,TcpCommandLine.booleanArgument((verb+bad).trim().split("\\s+")));
+        }
+        equal(null,TcpCommandLine.booleanArgument(null));
+        equal(null,TcpCommandLine.booleanArgument(new String[]{"SET_FLIP",null}));
+    }
+
+    private static void strictNumericArguments(){
+        // These helpers are the exact value gates used by the seven numeric
+        // dispatch branches (including all old phone aliases). Valid Java
+        // numeric syntax and later command-specific clamps are unchanged.
+        for(String verb:Arrays.asList("SCALE","UI_SCALE","IPD","scale")){
+            for(String value:Arrays.asList("0","-0.0","+1.25","63.0","1e-2","0x1.0p0","1f","3.4028235e38"))
+                equal(Float.valueOf(value),TcpCommandLine.finiteFloatArgument(("  "+verb+"\t"+value+" ").trim().split("\\s+")));
+            for(String bad:Arrays.asList(""," "," 1 extra"," 1 2"," +"," typo"," NaN"," Infinity"," -Infinity"," 1e99"))
+                equal(null,TcpCommandLine.finiteFloatArgument((verb+bad).trim().split("\\s+")));
+        }
+        for(String verb:Arrays.asList("OFFSET_Y","DIVIDER","IPD_SHIFT","SET_IPD_SHIFT","SET_CAM_MODE","ipd_shift")){
+            for(String value:Arrays.asList("0","-100","+4","01","2147483647","-2147483648"))
+                equal(Integer.valueOf(value),TcpCommandLine.integerArgument(("  "+verb+"\t"+value+" ").trim().split("\\s+")));
+            for(String bad:Arrays.asList(""," "," 4 extra"," 0 extra"," 1 2"," +"," typo"," 1.0"," 2147483648"," -2147483649"))
+                equal(null,TcpCommandLine.integerArgument((verb+bad).trim().split("\\s+")));
+        }
+        equal(null,TcpCommandLine.finiteFloatArgument(null));
+        equal(null,TcpCommandLine.integerArgument(null));
+        equal(null,TcpCommandLine.finiteFloatArgument(new String[]{"SCALE",null}));
+        equal(null,TcpCommandLine.integerArgument(new String[]{"SET_CAM_MODE",null}));
+    }
+
+    private static void strictBroadcastContents(){
+        // Preserve the legacy ADB sender's ordinary one-command String; do
+        // not unwrap a CMD: prefix or convert a lease into a remote mutation.
+        equal("SET_ROLL 1",TcpCommandLine.validateBroadcastCommand("  SET_ROLL 1\r\n"));
+        equal("SCALE\t1.25",TcpCommandLine.validateBroadcastCommand("\tSCALE\t1.25 "));
+        equal("RECENTER",TcpCommandLine.validateBroadcastCommand("RECENTER\r"));
+        equal("RECENTER",TcpCommandLine.validateBroadcastCommand("RECENTER\n"));
+        equal("CMD:RECENTER",TcpCommandLine.validateBroadcastCommand("CMD:RECENTER"));
+        String lease=TcpCommandLine.validateBroadcastCommand("PC_STOP fixture");
+        equal("PC_STOP fixture",lease);equal(true,TcpCommandLine.isLeaseCommand(lease));
+        equal("\u0410\ud83d\ude00",TcpCommandLine.validateBroadcastCommand("\u0410\ud83d\ude00"));
+        for(String bad:Arrays.asList(null,""," ","\r\n","\0RECENTER","RECENTER\0","SET_FLIP\u000b1",
+                "RECENTER\u007f","RECENTER\u0085","RECENTER\u2028RESET","RECENTER\u2029RESET","RECENTER\u202e",
+                "RECENTER"+new String(Character.toChars(0xe0001)),"SCALE 1.25\nRESET","PING\r\r","PING\n\n","PING\n ",
+                "RECENTER"+new String(new char[]{(char)0xd800}),new String(new char[]{(char)0xdc00})))
+            equal(null,TcpCommandLine.validateBroadcastCommand(bad));
+        char[] ascii=new char[TcpCommandLine.MAX_BYTES];Arrays.fill(ascii,' ');
+        "RECENTER".getChars(0,8,ascii,0);
+        String exact=new String(ascii);
+        equal("RECENTER",TcpCommandLine.validateBroadcastCommand(exact));
+        equal(null,TcpCommandLine.validateBroadcastCommand(exact+" "));
+        equal("RECENTER",TcpCommandLine.validateBroadcastCommand(exact.substring(0,exact.length()-2)+"\r\n"));
+        equal(null,TcpCommandLine.validateBroadcastCommand(exact+"\n"));
+        char[] multi=new char[TcpCommandLine.MAX_BYTES/2];Arrays.fill(multi,'\u00e9');
+        String exactBytes=new String(multi);
+        equal(TcpCommandLine.MAX_BYTES,exactBytes.getBytes(StandardCharsets.UTF_8).length);
+        equal(exactBytes,TcpCommandLine.validateBroadcastCommand(exactBytes));
+        equal(null,TcpCommandLine.validateBroadcastCommand(exactBytes+"a"));
     }
 
     private static void routingAndPeerEpoch() {
@@ -246,7 +354,8 @@ public final class TcpCommandLineTest {
     private static final class MemorySocket extends Socket {
         final ByteArrayOutputStream output=new ByteArrayOutputStream();
         final InputStream input;
-        MemorySocket(String commands){input=new ByteArrayInputStream(commands.getBytes(StandardCharsets.UTF_8));}
+        MemorySocket(String commands){this(commands.getBytes(StandardCharsets.UTF_8));}
+        MemorySocket(byte[] commands){input=new ByteArrayInputStream(commands);}
         @Override public InputStream getInputStream(){return input;}
         @Override public OutputStream getOutputStream(){return output;}
         @Override public void setSoTimeout(int timeout){}
@@ -263,6 +372,68 @@ public final class TcpCommandLineTest {
         long end=nowMs()+3000;
         while(!predicate.getAsBoolean()&&nowMs()<end)Thread.sleep(5);
         if(!predicate.getAsBoolean())throw new AssertionError(failure);
+    }
+    private static byte[] concat(byte[]... parts){
+        ByteArrayOutputStream out=new ByteArrayOutputStream();
+        for(byte[] part:parts)out.write(part,0,part.length);
+        return out.toByteArray();
+    }
+    private static byte[] utf8(String text){return text.getBytes(StandardCharsets.UTF_8);}
+    private static void strictTcpContents()throws Exception{
+        List<byte[]> invalid=new ArrayList<>();
+        for(String text:Arrays.asList("\0RECENTER","RECENTER\0","SET_FLIP\u000b1",
+                "RECENTER\u007f","RECENTER\u0085","RECENTER\u2028RESET","RECENTER\u2029RESET",
+                "RECENTER\u202e","RECENTER"+new String(Character.toChars(0xe0001)),"PC_RENEW fixture\0","PC_STOP fixture\0"))
+            invalid.add(utf8(text));
+        for(byte[] malformed:new byte[][]{{(byte)0xc0,(byte)0x80},{(byte)0xe2,(byte)0x82},
+                {(byte)0xed,(byte)0xa0,(byte)0x80},{(byte)0xff}})
+            invalid.add(concat(utf8("SET_FLIP 1 "),malformed));
+        ScheduledThreadPoolExecutor deadlines=TcpCommandLine.writeDeadlines();
+        Semaphore slots=TcpCommandLine.persistentSlots();
+        try{
+            for(byte[] bad:invalid){
+                // Legacy one-line EOF/CR/LF/CRLF and modern complete frames all
+                // reject the bytes before normalizing or dispatching a command.
+                for(String ending:Arrays.asList("","\r","\n","\r\n")){
+                    byte[] framed=concat(bad,utf8(ending));
+                    rejects(IOException.class,()->read(framed));
+                    MemorySocket legacy=new MemorySocket(framed);
+                    AtomicInteger calls=new AtomicInteger();
+                    rejects(IOException.class,()->TcpCommandLine.serve(legacy,deadlines,()->100L,2100L,slots,()->true,()->()->true,
+                            value->{calls.incrementAndGet();return new TcpCommandLine.Reply("UNEXPECTED\n",false);}));
+                    equal(0,calls.get());equal("",legacy.response());
+                    equal(TcpCommandLine.MAX_PERSISTENT,slots.availablePermits());
+                }
+                // A previous valid frame can finish; the malformed frame and
+                // a later valid-looking lease command must never be dispatched.
+                MemorySocket modern=new MemorySocket(concat(utf8("HELLO_V2\r\nGET_STAT\n"),bad,utf8("\nPC_RENEW fixture\n")));
+                List<String> accepted=new ArrayList<>();
+                rejects(IOException.class,()->TcpCommandLine.serve(modern,deadlines,()->100L,2100L,slots,()->true,()->()->true,
+                        value->{accepted.add(value);return new TcpCommandLine.Reply("STAT:test\n",false);}));
+                equal(Arrays.asList("GET_STAT"),accepted);equal("KEEPALIVE\nSTAT:test\n",modern.response());
+                equal(TcpCommandLine.MAX_PERSISTENT,slots.availablePermits());
+            }
+            for(String ending:Arrays.asList("\r","\n","\r\n","")){
+                equal(" \tCMD:SCALE\t1.25 ",read(" \tCMD:SCALE\t1.25 "+ending));
+                equal("\t ",read("\t "+ending));
+            }
+            equal("",read("\n")); // empty first line remains legacy dispatch
+            MemorySocket blank=new MemorySocket("\r\nGET_STAT\n");
+            List<String> accepted=new ArrayList<>();
+            TcpCommandLine.serve(blank,deadlines,()->100L,2100L,slots,()->true,()->()->true,
+                    value->{accepted.add(value);return new TcpCommandLine.Reply("LEGACY\n",false);});
+            equal(Arrays.asList(""),accepted);equal("LEGACY\n",blank.response());
+            byte[] max=new byte[TcpCommandLine.MAX_BYTES];Arrays.fill(max,(byte)' ');
+            byte[] prefix=utf8("CMD:GET_STAT");System.arraycopy(prefix,0,max,0,prefix.length);
+            equal(TcpCommandLine.MAX_BYTES,read(concat(max,utf8("\r\n"))).length());
+            equal(TcpCommandLine.MAX_BYTES,read(max).length());
+            // Valid UTF-8 is decoded once the entire fragmented line arrives.
+            long[] clock={100L};byte[] multi=utf8("\u0410\ud83d\ude00");
+            byte[][] fragments=new byte[multi.length+1][];
+            for(int i=0;i<multi.length;i++)fragments[i]=new byte[]{multi[i]};
+            fragments[multi.length]=new byte[]{'\n'};
+            equal("\u0410\ud83d\ude00",TcpCommandLine.read(new Fragments(clock,10L,fragments),v->{},()->clock[0],2100L));
+        }finally{deadlines.shutdownNow();}
     }
     private static void persistentLimits()throws Exception{
         ScheduledThreadPoolExecutor deadlines=TcpCommandLine.writeDeadlines();
@@ -317,6 +488,34 @@ public final class TcpCommandLineTest {
             late.finished();late.stopped(14);late.finished();late.stopped(15);
             equal(Arrays.asList(12,14),retired);
             new TcpCommandLine.StopCompletion(retired::add).finished();equal(Arrays.asList(12,14),retired);
+            // Deterministic zero-sleep idle close before next line, then fresh HELLO_V2 + command.
+            AtomicLong idleClock=new AtomicLong(100);
+            calls.set(0);
+            ByteArrayOutputStream idleOut=new ByteArrayOutputStream();
+            InputStream idleStream=new InputStream(){
+                private final byte[] hello="HELLO_V2\n".getBytes(StandardCharsets.UTF_8);
+                private boolean sent;
+                @Override public int read(){throw new AssertionError("unexpected one-byte read");}
+                @Override public int read(byte[] bytes,int offset,int length){
+                    if(!sent){sent=true;System.arraycopy(hello,0,bytes,offset,hello.length);return hello.length;}
+                    idleClock.addAndGet(TcpCommandLine.TIMEOUT_MS);
+                    return -1;
+                }
+            };
+            Socket idleFake=new Socket(){
+                @Override public InputStream getInputStream(){return idleStream;}
+                @Override public OutputStream getOutputStream(){return idleOut;}
+                @Override public void setSoTimeout(int timeout){}
+            };
+            rejects(SocketTimeoutException.class,()->TcpCommandLine.serve(idleFake,deadlines,idleClock::get,2100L,slots,()->true,()->()->true,
+                    line->{calls.incrementAndGet();return new TcpCommandLine.Reply("STAT:stale\n",false);}));
+            equal(0,calls.get());equal("KEEPALIVE\n",idleOut.toString("UTF-8"));
+            equal(TcpCommandLine.MAX_PERSISTENT,slots.availablePermits());
+            MemorySocket fresh=new MemorySocket("HELLO_V2\nGET_STAT\n");
+            TcpCommandLine.serve(fresh,deadlines,idleClock::get,idleClock.get()+2000L,slots,()->true,()->()->true,
+                    line->{calls.incrementAndGet();equal("GET_STAT",line);return new TcpCommandLine.Reply("STAT:fresh\n",false);});
+            equal(1,calls.get());equal("KEEPALIVE\nSTAT:fresh\n",fresh.response());
+            equal(TcpCommandLine.MAX_PERSISTENT,slots.availablePermits());
         }finally{deadlines.shutdownNow();}
     }
 
@@ -375,12 +574,58 @@ public final class TcpCommandLineTest {
                     equal("KEEPALIVE",r.readLine());equal(null,r.readLine()); // actual 2s idle close
                 }
                 await(()->slots.availablePermits()==TcpCommandLine.MAX_PERSISTENT,"idle session permit leaked");
+                // Clean reconnect after idle 2s close: new HELLO_V2 + new command must succeed.
+                try(Socket reconnect=new Socket(loopback,server.getLocalPort())){
+                    reconnect.setSoTimeout(5000);BufferedReader r=replies(reconnect);
+                    send(reconnect,"HELLO_V2\nGET_STAT\n");
+                    equal("KEEPALIVE",r.readLine());equal("STAT:fixture",r.readLine());
+                }
+                await(()->slots.availablePermits()==TcpCommandLine.MAX_PERSISTENT,"reconnect session permit leaked");
+                equal(3,stats.get());
                 if(failure.get()!=null)throw new AssertionError(failure.get());
             }finally{running.set(false);server.close();for(Socket client:clients)try{client.close();}catch(IOException ignored){}accept.join(3000);}
         }finally{workers.shutdownNow();deadlines.shutdownNow();workers.awaitTermination(3,TimeUnit.SECONDS);}
     }
 
+    private static void datagramLoopback() throws IOException {
+        InetAddress loopback=InetAddress.getByAddress(new byte[]{127,0,0,1});
+        try(DatagramSocket receiver=new DatagramSocket(0,loopback);
+            DatagramSocket sender=new DatagramSocket(0,loopback)){
+            receiver.setSoTimeout(2000);
+            receiver.connect(loopback,sender.getLocalPort());
+            equal(1024,TcpCommandLine.MAX_BYTES);
+            byte[] buf=new byte[TcpCommandLine.MAX_BYTES+1];
+            // Even the sentinel byte is valid padding. Only the length distinguishes
+            // a truncated datagram from the same command sent at the exact limit.
+            byte[] padded=new byte[buf.length+32];
+            Arrays.fill(padded,(byte)' ');
+            byte[] prefix="CMD:GET_STAT".getBytes(StandardCharsets.UTF_8);
+            System.arraycopy(prefix,0,padded,0,prefix.length);
+            byte[] ping="PING".getBytes(StandardCharsets.UTF_8);
+            for(byte[] payload:new byte[][]{padded,Arrays.copyOf(padded,1024),ping}){
+                sender.send(new DatagramPacket(payload,payload.length,loopback,receiver.getLocalPort()));
+                DatagramPacket packet=new DatagramPacket(buf,buf.length);
+                receiver.receive(packet);
+                equal(Math.min(payload.length,buf.length),packet.getLength());
+                String expected=payload.length>1024?null:payload.length==1024?"GET_STAT":"PING";
+                equal(expected,TcpCommandLine.decodeDatagram(packet.getData(),packet.getOffset(),packet.getLength()));
+            }
+        }
+    }
+
     public static void main(String[] args) throws Exception {
+        datagramFraming();
+        datagramLoopback();
+        if(args.length==1&&args[0].equals("--datagram-only")){
+            System.out.println("UDP_DATAGRAM_FRAMING_PASS");return;
+        }
+        strictTcpContents();
+        strictBooleanArguments();
+        strictNumericArguments();
+        strictBroadcastContents();
+        if(args.length==1&&args[0].equals("--strict-tcp-only")){
+            System.out.println("TCP_STRICT_CONTENTS_PASS");return;
+        }
         writeAndPool();
         persistentLimits();
         routingAndPeerEpoch();

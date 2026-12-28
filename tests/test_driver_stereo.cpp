@@ -300,8 +300,14 @@ static void testLocalDriverControls() {
     // Test the production typed route, not a second hand-written dispatch.
     for (const auto& spec : kDriverCommands) {
         std::string text(spec.verb);
-        if (spec.form == DriverCommandForm::Arguments) {
+        if (spec.form == DriverCommandForm::Arguments || spec.form == DriverCommandForm::OptionalArguments) {
             switch(spec.kind){
+            case Cmd::GET_PAD_ROUTE:case Cmd::GET_IMU_SESSION:case Cmd::GET_KINECT_SENSORS:text+=" 0123456789abcdef";break;
+            case Cmd::MAP_BTN_ROUTE:text+=" 0123456789abcdef 0123456789abcdef0123456789abcdef -1 1 1 1";break;
+            case Cmd::MAP_AXIS_ROUTE:text+=" 0123456789abcdef 0123456789abcdef0123456789abcdef -1 1 1 1 -1";break;
+            case Cmd::GET_FBT_DESKTOP_V2:text+=" 0123456789abcdef";break;
+            case Cmd::FBT_FREEZE_DESKTOP_V2:text+=" 0123456789abcdef 0123456789abcdef0123456789abcdef 1 1 1 CONFIRM_HEADSET_REMOVED";break;
+            case Cmd::SELECT_KINECT:text+=" 0123456789abcdef 0123456789abcdef0123456789abcdef 1";break;
             case Cmd::SET_IPD:text+=" .064";break;
             case Cmd::SET_NECK_OFFSET:case Cmd::SET_DEADZONE:case Cmd::SET_SMOOTH:text+=" .1";break;
             case Cmd::MAP_AXIS:case Cmd::MAP_BTN:case Cmd::SET_STICK_SRC:text+=" 1 1";break;
@@ -318,7 +324,8 @@ static void testLocalDriverControls() {
         auto withNul = text; withNul.push_back('\0'); withNul += "1";
         assert(!ParseDriverCommand(withNul).valid);
         assert(!ParseDriverCommand(text + "\n").valid);
-        if (spec.form != DriverCommandForm::Exact) assert(!ParseDriverCommand(spec.verb).valid);
+        if (spec.form == DriverCommandForm::OptionalArguments) assert(ParseDriverCommand(spec.verb).Is(spec.kind));
+        else if (spec.form != DriverCommandForm::Exact) assert(!ParseDriverCommand(spec.verb).valid);
         else assert(!ParseDriverCommand(text + " junk").valid);
     }
     for (const auto text : {"GET_STAT", "GET_TELEMETRY", "PING", "GET_CAPTURE_STAT", "GET_PAD",
@@ -335,15 +342,29 @@ static void testLocalDriverControls() {
     assert(ParseDriverCommand("SET_SMOOTH .2").Is(Cmd::SET_SMOOTH));
     assert(ParseDriverCommand("SET_CENTER_Z 2.1").Is(Cmd::SET_CENTER_Z));
     assert(ParseDriverCommand("SET_AUTO_YAW_FIX 0").Is(Cmd::SET_AUTO_YAW_FIX));
+    const auto neutral=ParseDriverCommand("CONFIRM_YAW_NEUTRAL 429496729600");
+    assert(neutral.Is(Cmd::CONFIRM_YAW_NEUTRAL)&&neutral.loopbackOnly&&neutral.clickMs==429496729600ULL);
+    for(const auto bad:{"CONFIRM_YAW_NEUTRAL", "CONFIRM_YAW_NEUTRAL 0", "CONFIRM_YAW_NEUTRAL -1",
+            "CONFIRM_YAW_NEUTRAL 18446744073709551616", "CONFIRM_YAW_NEUTRAL 1 2", "CONFIRM_YAW_NEUTRAL 1junk"}) {
+        const auto d=ParseDriverCommand(bad);
+        assert(!d.valid&&d.loopbackOnly);
+    }
     assert(ParseDriverCommand("SET_NECK_OFFSET .1").Is(Cmd::SET_NECK_OFFSET));
     assert(ParseDriverCommand("PHONE_BATT 90 0").Is(Cmd::PHONE_BATT));
     assert(ParseDriverCommand("GET_IMU_SESSION").Is(Cmd::GET_IMU_SESSION));
+    assert(ParseDriverCommand("GET_IMU_SESSION 0123456789abcdef").Is(Cmd::GET_IMU_SESSION));
+    assert(ParseDriverCommand("GET_IMU_SESSION 0123456789abcdef").loopbackOnly);
+    for(auto bad:{"GET_IMU_SESSION 0000000000000000","GET_IMU_SESSION ABCDEF0123456789","GET_IMU_SESSION 0123456789abcdef0","GET_IMU_SESSION 0123456789abcdef ","GET_IMU_SESSION 0123456789abcdef 1"}) {
+        const auto d=ParseDriverCommand(bad);assert(!d.valid&&d.loopbackOnly);
+    }
     int localFbt=0,localSession=0;
     for(const auto& spec:kDriverCommands){
         if(spec.verb.find("FBT")!=std::string_view::npos){assert(spec.loopbackOnly);++localFbt;}
         if(spec.verb.find("IMU_SESSION")!=std::string_view::npos){assert(spec.loopbackOnly);++localSession;}
     }
-    assert(localFbt==15&&localSession==4);
+    assert(localFbt==18&&localSession==4);
+    const auto preview=ParseDriverCommand("GET_FBT_PREVIEW 1 2 0 0 1 0");
+    assert(preview.Is(Cmd::GET_FBT_PREVIEW)&&preview.loopbackOnly);
     for(auto bad:{"SET_KINECT_TILT 5junk","SET_XINPUT_IDX 99","SET_CTRL_MODE 2","SET_IPD nan","SET_NECK_OFFSET inf",
         "SET_HAPTIC 1.1","SET_SMOOTH .91","SET_KINECT_TILT  2","SET_KINECT_TILT \t2","SET_KINECT_TILT \v2",
         "SET_KINECT_TILT \f2","SET_KINECT_TILT 2 ","MAP_AXIS 1 2 junk","MAP_BTN 1 2 extra","PHONE_BATT 101","SWAP_STICKS 1x"})

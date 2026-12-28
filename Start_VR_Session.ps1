@@ -12,11 +12,20 @@ param(
     [switch]$ExperimentalFrameMarker,
     [string]$AudioPlaybackEndpoint,
     [switch]$AudioMic,
-    [string]$AudioMicRenderEndpoint
+    [string]$AudioMicRenderEndpoint,
+    [switch]$AudioCaptureClockEvidence
 )
 
 $ErrorActionPreference = 'Stop'
 $root = $PSScriptRoot
+
+function Test-CaptureClockRequest([bool]$Enabled,[string]$Playback,[bool]$Mic,[string]$MicRender,[bool]$OtherMode) {
+    return (!$Enabled -or (!$OtherMode -and ![string]::IsNullOrWhiteSpace($Playback) -and !$Mic -and !$MicRender))
+}
+if (!(Test-CaptureClockRequest ([bool]$AudioCaptureClockEvidence) $AudioPlaybackEndpoint ([bool]$AudioMic) $AudioMicRenderEndpoint ([bool]($Stop -or $ResolveUi -or $OpenUi)))) {
+    Write-Error 'Capture clock evidence requires explicit playback only in a tracking session.' -ErrorAction Continue
+    exit 1
+}
 
 function Find-ReleaseExe([string]$Name) {
     # Prefer the source checkout build. A standalone release has only the root exe.
@@ -202,7 +211,7 @@ function Test-Cancelled {
 # expires a launcher-owned service after 15 seconds without renewal.
 function New-PhoneTrackingLease([string]$Address,[int]$Port) {
     return @{Address=$Address;Port=$Port;Token=[Guid]::NewGuid().ToString('N');Mode='Attempted';AudioRequested=$false;
-        Clock=[Diagnostics.Stopwatch]::StartNew();LastAck=0L;LastAttempt=-2000L}
+        Clock=[Diagnostics.Stopwatch]::StartNew();LastAck=0L;LastAttempt=-2000L;Phase="android-start";UnknownRenewals=0}
 }
 
 function Invoke-PhoneTrackingLeaseCommand($Lease,[ValidateSet('PC_RENEW','PC_STOP')][string]$Verb,
@@ -269,13 +278,23 @@ function Update-PhoneTrackingLease($Lease) {
     if ($Lease.Mode -ne 'Owned' -and !$manualAudio) { return }
     $expected=if($manualAudio){'MANUAL'}else{'OWNED'}
     $now=$Lease.Clock.ElapsedMilliseconds
+    if ($now-$Lease.LastAck -ge 8000) { Throw-PhoneTrackingLeaseLost $Lease $now }
     if ($now-$Lease.LastAck -lt 2000 -or $now-$Lease.LastAttempt -lt 500) { return }
-    if ($now-$Lease.LastAck -ge 8000) { throw [System.OperationCanceledException]::new('Selected Android tracking/audio lease lost; stopping the PC stream before the phone lease expires.') }
     $Lease.LastAttempt=$now
     $state=Invoke-PhoneTrackingLeaseCommand $Lease 'PC_RENEW'
     if ($state -eq 'CANCELLED') { return }
-    if ($state -ceq $expected) { $Lease.LastAck=$Lease.Clock.ElapsedMilliseconds; return }
-    if ($state -ne 'UNKNOWN') { throw [System.OperationCanceledException]::new('Android tracking/audio ownership changed; stopping the PC stream without touching the newer/manual tracker.') }
+    $now=$Lease.Clock.ElapsedMilliseconds
+    if ($state -ne 'UNKNOWN' -and $state -cne $expected) { throw [System.OperationCanceledException]::new('Android tracking/audio ownership changed; stopping the PC stream without touching the newer/manual tracker.') }
+    if ($state -eq 'UNKNOWN') { $Lease.UnknownRenewals++ }
+    # A late ACK cannot extend the PC deadline. Cleanup still uses the original token.
+    if ($now-$Lease.LastAck -ge 8000) { Throw-PhoneTrackingLeaseLost $Lease $now }
+    if ($state -ceq $expected) { $Lease.LastAck=$now; $Lease.UnknownRenewals=0 }
+}
+
+function Throw-PhoneTrackingLeaseLost($Lease,[long]$Now) {
+    # Controlled phase and monotonic counters only; never print address/token.
+    $detail='phase={0}; ack_age_ms={1}; unknown_renewals={2}' -f $Lease.Phase,($Now-$Lease.LastAck),$Lease.UnknownRenewals
+    throw [System.OperationCanceledException]::new("Selected Android tracking/audio lease lost; stopping the PC stream before the phone lease expires. ($detail)")
 }
 
 function Stop-PhoneTrackingLease($Lease,[switch]$ReleaseAudio) {
@@ -323,7 +342,8 @@ function Wait-AudioLeaseTask($Task,$Process,$Clock) {
     $null=$Task.GetAwaiter().GetResult()
 }
 
-function Start-PcAudioBridge([string]$Helper,[string]$Address,[string]$Playback,[bool]$Mic,[string]$MicRender,$TrackingLease) {
+function Start-PcAudioBridge([string]$Helper,[string]$Address,[string]$Playback,[bool]$Mic,[string]$MicRender,$TrackingLease,[bool]$CaptureClockEvidence=$false) {
+    if (!(Test-CaptureClockRequest $CaptureClockEvidence $Playback $Mic $MicRender $false)) { throw 'Capture clock evidence requires explicit playback only.' }
     if (!$TrackingLease -or $TrackingLease.Mode -notin @('Owned','Manual') -or $TrackingLease.Token -cnotmatch '^[0-9a-f]{32}$') {
         throw 'Audio requires an authenticated selected Android PC tracking lease. No microphone or PC audio started.'
     }
@@ -343,6 +363,7 @@ function Start-PcAudioBridge([string]$Helper,[string]$Address,[string]$Playback,
         if ($Playback) { $args+=@('--playback-endpoint',$Playback) }
         if ($Mic) { $args+='--mic' }
         if ($MicRender) { $args+=@('--mic-render-endpoint',$MicRender) }
+        if ($CaptureClockEvidence) { $args+='--capture-clock-evidence' }
         $psi=[Diagnostics.ProcessStartInfo]::new()
         $psi.FileName=$Helper; $psi.Arguments=Format-NativeArguments $args
         $psi.WorkingDirectory=$root; $psi.UseShellExecute=$false; $psi.CreateNoWindow=$true
@@ -358,7 +379,7 @@ function Start-PcAudioBridge([string]$Helper,[string]$Address,[string]$Playback,
         Wait-AudioLeaseTask $ackRead $proc $clock
         if ($ackRead.GetAwaiter().GetResult() -ne 1 -or $ack[0] -ne 1) { throw 'Audio lease pipe acknowledgement missing.' }
         return @{Process=$proc;StopFile=$stop;Heartbeat=$heartbeat;Out=$proc.StandardOutput.ReadLineAsync();
-            Err=$proc.StandardError.ReadLineAsync();Active=$false;LastError=$null}
+            Err=$proc.StandardError.ReadLineAsync();Active=$false;LastError=$null;CaptureClockEvidence=$CaptureClockEvidence}
     } catch {
         try { if ($proc) { Stop-OwnedProcess $proc } } finally { if ($heartbeat) { $heartbeat.Dispose() } }
         if ([IO.File]::Exists($stop)) { [IO.File]::Delete($stop) }
@@ -367,6 +388,20 @@ function Start-PcAudioBridge([string]$Helper,[string]$Address,[string]$Playback,
         if ($tokenBytes) { [Array]::Clear($tokenBytes,0,$tokenBytes.Length) }
         try { if ($pipe) { $pipe.Dispose() } } finally { foreach($task in @($connect,$write,$ackRead)) { Observe-AbandonedTask $task } }
     }
+}
+
+# Separate local opt-in diagnostic; never interpret as transport/ACK status.
+function Test-CaptureClockLine([string]$Line) {
+    if (!$Line -or $Line.Length -gt 160 -or !($Line -cmatch '^VRAUDIO_CAPTURE_CLOCK_V1 packets=(0|[1-9][0-9]{0,19}) pairs=(0|[1-9][0-9]{0,19}) unusable=(0|[1-9][0-9]{0,19}) no_delta=(0|[1-9][0-9]{0,19}) exact=([01])\z')) { return $false }
+    $values=@()
+    foreach($index in 1..4) {
+        [uint64]$value=0
+        if (![uint64]::TryParse($Matches[$index],[Globalization.NumberStyles]::None,[Globalization.CultureInfo]::InvariantCulture,[ref]$value)) { return $false }
+        $values+=$value
+    }
+    # decimal represents the sum of three UInt64 values exactly.
+    return ([decimal]$values[0] -eq ([decimal]$values[1]+[decimal]$values[2]+[decimal]$values[3]) -and
+        ($Matches[5] -eq '1' -or $values[0] -eq [uint64]::MaxValue))
 }
 
 function Update-PcAudioBridge($Audio) {
@@ -380,6 +415,8 @@ function Update-PcAudioBridge($Audio) {
             $Audio.Active=$true
             Write-Host "Audio transport authenticated. $line"
         } elseif ($line -cmatch '^VRAUDIO_STATUS playback_actual=[01] mic_actual=[01] mic_channels=[012] tx_frames=[0-9]+ rx_frames=[0-9]+ dropped=[0-9]+ mic_route=(none|explicit-render)$') {
+            Write-Host $line
+        } elseif ($stream -eq 'Out' -and $Audio.CaptureClockEvidence -and (Test-CaptureClockLine $line)) {
             Write-Host $line
         } elseif ($line.StartsWith('VRAUDIO_FAILED:',[StringComparison]::Ordinal)) { $Audio.LastError=$line }
     }
@@ -489,6 +526,7 @@ function New-ImuSession([string]$Address) {
 function Bind-ImuSession($Lease) {
     $clock=[Diagnostics.Stopwatch]::StartNew()
     while (!(Test-Cancelled) -and $clock.ElapsedMilliseconds -lt 2500) {
+        Update-PhoneTrackingLease $phoneTrackingLease
         $Lease.Attempted=$true
         $result=Invoke-ImuSessionCommand "BIND_IMU_SESSION $($Lease.Address) $($Lease.Nonce)" 'OK:IMU_SESSION_BOUND'
         if ($result.Cancelled) { return }
@@ -508,12 +546,19 @@ function Update-ImuSession($Lease) {
     $elapsed=$Lease.Clock.ElapsedMilliseconds-$Lease.LastAck
     if ($elapsed -lt 1000) { return }
     # Driver TTL=6000ms. Never silently rebind after a stale/expired lease.
-    if ($elapsed -ge 5000) { throw [System.OperationCanceledException]::new('Selected IMU source lease expired or renewal became unsafe; stopping video session.') }
     for ($i=0;$i -lt 2;$i++) {
+        # A previous timeout or scheduling delay must not permit another send
+        # past the launcher's stricter five-second acknowledgement deadline.
+        $now=$Lease.Clock.ElapsedMilliseconds
+        if ($now-$Lease.LastAck -ge 5000) { throw [System.OperationCanceledException]::new('Selected IMU source lease expired or renewal became unsafe; stopping video session.') }
         $result=Invoke-ImuSessionCommand "RENEW_IMU_SESSION $($Lease.Nonce)" 'OK:IMU_SESSION_RENEWED'
         if ($result.Cancelled) { return }
-        if ($result.Ok) { $Lease.LastAck=$Lease.Clock.ElapsedMilliseconds; return }
-        if ($null -ne $result.Reply) { break }
+        $now=$Lease.Clock.ElapsedMilliseconds
+        # Preserve a definitive rejection's existing error classification.
+        if (!$result.Ok -and $null -ne $result.Reply) { break }
+        # A delayed successful acknowledgement cannot extend our deadline.
+        if ($now-$Lease.LastAck -ge 5000) { throw [System.OperationCanceledException]::new('Selected IMU source lease expired or renewal became unsafe; stopping video session.') }
+        if ($result.Ok) { $Lease.LastAck=$now; return }
     }
     throw [System.OperationCanceledException]::new('SteamVR driver lost or rejected the selected IMU session renewal; stopping video session.')
 }
@@ -757,6 +802,8 @@ function Initialize-SelectedPhoneOpticalControls($Controls, [string]$ColorMode) 
         @{Command="SET_IPD_SHIFT $shift"; Ack="OK:IPD_SHIFT=$shift"},
         @{Command="SET_CAM_MODE $camera"; Ack="OK:CAM_MODE=$camera"}
     )) {
+        Update-PhoneTrackingLease $phoneTrackingLease
+        Update-ImuSession $imuSession
         $result=Invoke-ImuSessionCommand $setting.Command $setting.Ack
         if ($result.Cancelled) { return }
         if (!$result.Ok) {
@@ -856,6 +903,33 @@ function Get-ReportedHdrCapabilities([string]$Line) {
 # Other source rates, markers and legacy unknown display modes continue on
 # established paths. Native H264, Main10 and HDR10+ require independently
 # confirmed helper capabilities and phone mode support.
+# Read-only native-child stage channel. No generic stdout, QA, stderr or fallback data.
+function New-NativeStageOwner {
+    return @{Generation='';Epoch=[UInt64]0;Seq=[UInt64]0}
+}
+function Read-NativeStageLine($Owner, [string]$Line) {
+    if (!$Line -or $Line.Length -gt 256) { return }
+    if ($Line -cmatch '^GPU_NATIVE_ACTIVE generation=([0-9a-f]{1,16}) producer=[0-9]+ epoch=([0-9]{1,20}) codec=(?:h264|hevc)$') {
+        $gen=$Matches[1];$rawEpoch=$Matches[2];$epoch=[UInt64]0
+        if ($Owner.Generation -or $gen -match '^0+$' -or ![UInt64]::TryParse($rawEpoch,[ref]$epoch) -or $epoch -eq 0) {return}
+        $Owner.Generation=$gen;$Owner.Epoch=$epoch
+        return "VRFUSION_STAGE_OWNER_V1 $gen $epoch"
+    }
+    if (!$Owner.Generation) {return}
+    if ($Line -cmatch '^GPU_NATIVE_EPOCH epoch=([0-9]{1,20}) black=([01])$') {
+        $epoch=[UInt64]0;$black=[int]$Matches[2]
+        if (![UInt64]::TryParse($Matches[1],[ref]$epoch) -or $epoch -le $Owner.Epoch -or ($epoch%2) -ne $black) {return}
+        $Owner.Epoch=$epoch
+        return "VRFUSION_STAGE_EPOCH_V1 $($Owner.Generation) $epoch"
+    }
+    if ($Line -cnotmatch '^GPU_NATIVE_STAGE_V1 ([0-9a-f]{1,16}) ([0-9]{1,20}) ([0-9]{1,20}) ([0-9]{1,3}) ([0-9]{1,20}) ([0-9]{1,8}) ([0-9]{1,8}) ([0-9]{1,8}) ([0-9]{1,8})$') {return}
+    $groups=@();for($i=1;$i -le 9;$i++){$groups+=($Matches[$i])}
+    if ($groups[0] -cne $Owner.Generation) {return}
+    $nums=@();for($i=1;$i -lt 9;$i++){$value=[UInt64]0;if(![UInt64]::TryParse($groups[$i],[ref]$value)){return};$nums+=$value}
+    if ($nums[0] -ne $Owner.Epoch -or ($nums[0]%2) -ne 0 -or $nums[1] -le $Owner.Seq -or $nums[2] -lt 1 -or $nums[2] -gt 128 -or $nums[3] -eq 0 -or $nums[7] -gt 10000000 -or $nums[4] -gt $nums[7] -or $nums[5] -gt $nums[7] -or $nums[6] -gt $nums[7]) {return}
+    $Owner.Seq=$nums[1]
+    return "VRFUSION_STAGE_V1 $($Owner.Generation) $($nums -join ' ')"
+}
 function Test-NativeStreamMode([string]$RequestedMode, [double]$SourceRate, [double]$OutputRate, $ConfirmedHz, [bool]$FrameMarker, [bool]$NativeH264Ready = $false, [bool]$Native10Ready = $false, [bool]$NativeHdr10PlusReady = $false, [bool]$NativeDoviReady = $false) {
     $codecReady = ($RequestedMode -eq 'hevc') -or (($RequestedMode -eq 'h264') -and $NativeH264Ready) -or
         (($RequestedMode -in @('hevc10','hevc_hdr10','hevc_hlg')) -and $Native10Ready) -or
@@ -1383,6 +1457,7 @@ $imuSession = $null
 $phoneTrackingLease = $null
 $pcAudio = $null
 $audioRequested = $false
+$audioCleanupRequested = $false
 $imuDriverPort = 9555
 $forwards = @()
 $serial = $null
@@ -1452,6 +1527,7 @@ try {
         if (!$nativeDoviSupported) { throw 'Experimental Dolby Vision P8.1 requires the verified native sender and sibling DLL. No stream started; saved profile unchanged.' }
     }
     $audioRequested=[bool]($AudioPlaybackEndpoint -or $AudioMic)
+    $audioCleanupRequested=$audioRequested
     $audioHelper=Join-Path $root 'tools/pc_audio/vrfusion_audio_bridge.exe'
     if ($AudioMicRenderEndpoint -and !$AudioMic) { throw 'Phone microphone destination requires explicit microphone opt-in.' }
     if ($AudioPlaybackEndpoint -and $AudioMicRenderEndpoint -and $AudioPlaybackEndpoint -eq $AudioMicRenderEndpoint) {
@@ -1552,6 +1628,20 @@ try {
         } finally { $route.Close() }
     }
 
+    # Precompile only the managed render-cap adapter before claiming a short
+    # Android lease. Cold Add-Type may block in an otherwise healthy startup.
+    # This does not load OpenVR, start SteamVR or alter settings before the
+    # existing phone capability and ownership checks (including Dolby Vision).
+    if ($audioRequested -and !$serial) {
+        throw 'Requested phone audio requires the selected ADB PC tracking lease (USB or wireless ADB). No audio capture started.'
+    }
+    if ($isWindowsHost) {
+        $renderCapModule=Join-Path $root 'SteamVR_Render_Cap.ps1'
+        if (!(Test-Path -LiteralPath $renderCapModule -PathType Leaf)) { throw 'SteamVR render ceiling helper missing; no uncapped stream started.' }
+        . $renderCapModule
+        Initialize-VrfusionRenderCapApiType
+    }
+    if (Test-Cancelled) { break SessionBody }
     $isUsb = $serial -and $serial -notmatch '[:.]' -and $serial -notmatch '^emulator-'
     $target = "tcp://$($PhoneAddress):6004"
     $statusAddress = $PhoneAddress
@@ -1591,13 +1681,10 @@ try {
     if ($audioRequested -and !$phoneTrackingLease) {
         throw 'Requested phone audio requires the selected ADB PC tracking lease (USB or wireless ADB). No audio capture started.'
     }
-    if ($isWindowsHost) {
-        $renderCapModule=Join-Path $root 'SteamVR_Render_Cap.ps1'
-        if (!(Test-Path -LiteralPath $renderCapModule -PathType Leaf)) { throw 'SteamVR render ceiling helper missing; no uncapped stream started.' }
-        . $renderCapModule
-    }
     $sessionPrerequisites = {
+    if ($phoneTrackingLease) { $phoneTrackingLease.Phase='steamvr-prepare' }
     if ($isWindowsHost) { Prepare-VrfusionRenderCapLease -Heartbeat { Update-PhoneTrackingLease $phoneTrackingLease; Update-ImuSession $imuSession } }
+    if ($phoneTrackingLease) { $phoneTrackingLease.Phase='steamvr-start' }
     if (!(Get-Process -Name 'vrcompositor' -ErrorAction SilentlyContinue)) {
         $steamPath = $env:VRFUSION_STEAM_EXE
         if (!$steamPath -and $env:OS -eq 'Windows_NT') {
@@ -1625,15 +1712,20 @@ try {
     Update-PhoneTrackingLease $phoneTrackingLease
 
     if ($isWindowsHost) {
+        if ($phoneTrackingLease) { $phoneTrackingLease.Phase='steamvr-render-cap' }
         $renderCapLease=Start-VrfusionRenderCapLease $requestedEyeCap -Heartbeat { Update-PhoneTrackingLease $phoneTrackingLease; Update-ImuSession $imuSession }
         if (Test-Cancelled) { break SessionBody }
         if (!$renderCapLease) { throw 'SteamVR render recommendation ceiling not established.' }
     }
     Update-PhoneTrackingLease $phoneTrackingLease
+    if ($phoneTrackingLease) { $phoneTrackingLease.Phase='overlay-start' }
     $overlayExe = Find-ReleaseExe 'vrfusion_overlay'
     if ($overlayExe -and !(Get-Process -Name 'vrfusion_overlay' -ErrorAction SilentlyContinue)) {
         $overlayProcess = Start-Process -FilePath $overlayExe -WorkingDirectory $root -WindowStyle Hidden -PassThru
     }
+    Update-PhoneTrackingLease $phoneTrackingLease
+    if (Test-Cancelled) { break SessionBody }
+    if ($phoneTrackingLease) { $phoneTrackingLease.Phase='control-center-start' }
     $uiPath = Find-ControlCenter
     if ($uiPath) {
         if ([IO.Path]::GetExtension($uiPath) -eq '.exe') {
@@ -1645,6 +1737,8 @@ try {
             if (!$uiVisible) { Open-ControlCenter $uiPath }
         }
     }
+    Update-PhoneTrackingLease $phoneTrackingLease
+    if (Test-Cancelled) { break SessionBody }
 
     }
     $sessionPrerequisitesStarted = $false
@@ -1706,6 +1800,7 @@ try {
     # decoder is still initializing. Stop remains cooperative throughout.
     $initial = $null
     $displayDimensions = $null
+    if ($phoneTrackingLease) { $phoneTrackingLease.Phase='phone-display' }
     $initialClock = [Diagnostics.Stopwatch]::StartNew()
     while (!(Test-Cancelled) -and $initialClock.ElapsedMilliseconds -lt 2000) {
         Update-PhoneTrackingLease $phoneTrackingLease
@@ -1802,6 +1897,7 @@ try {
         $markerTarget = [uri]$target
         $outputArgs = @('-map', '0:v:0', '-f', 'tee', "[f=framecrc:flush_packets=1]pipe:1|[f=${streamCodec}:flush_packets=1]pipe:1")
     }
+    if ($phoneTrackingLease) { $phoneTrackingLease.Phase='encoder-capabilities' }
     $nativeHelper = Join-Path $root 'tools/native_nvenc/vrfusion_gpu_consumer.exe'
     $nativeAvailable = $isWindowsHost -and (Test-Path -LiteralPath $nativeHelper -PathType Leaf)
     $phoneIntentKnown = ($initial.Hdr.HdrIntentFieldsPresent -eq $true)
@@ -1883,6 +1979,7 @@ try {
             $pendingDoviConfig=$null
             if (Test-Cancelled) { break SessionBody }
         }
+        if ($phoneTrackingLease) { $phoneTrackingLease.Phase='phone-codec' }
         $intentReply = Invoke-PhoneCodecIntent $statusAddress $statusPort $colorMode $phoneIntentKnown $phoneDoviIntentKnown $doviConfig $refreshState.Rate
         if (Test-Cancelled) { break SessionBody }
         if ($null -ne $intentReply) {
@@ -1913,9 +2010,10 @@ try {
         }
         # Start requested audio after selected phone/SteamVR preflight but
         # before the short IMU lease: cold Windows process startup can block.
+        if ($phoneTrackingLease) { $phoneTrackingLease.Phase='audio-start' }
         if ($audioRequested -and !$pcAudio) {
             Update-PhoneTrackingLease $phoneTrackingLease
-            $pcAudio=Start-PcAudioBridge $audioHelper $statusAddress $AudioPlaybackEndpoint ([bool]$AudioMic) $AudioMicRenderEndpoint $phoneTrackingLease
+            $pcAudio=Start-PcAudioBridge $audioHelper $statusAddress $AudioPlaybackEndpoint ([bool]$AudioMic) $AudioMicRenderEndpoint $phoneTrackingLease ([bool]$AudioCaptureClockEvidence)
             $audioClock=[Diagnostics.Stopwatch]::StartNew()
             while (!(Test-Cancelled) -and !$pcAudio.Active -and $audioClock.ElapsedMilliseconds -lt 5000) {
                 Update-ImuSession $imuSession; Update-PhoneTrackingLease $phoneTrackingLease
@@ -1925,11 +2023,14 @@ try {
             if (Test-Cancelled) { break SessionBody }
             if (!$pcAudio.Active) { throw 'Requested audio bridge did not authenticate and initialize within five seconds.' }
         }
+        if ($phoneTrackingLease) { $phoneTrackingLease.Phase='imu-bind' }
         if (!$imuSession) {
             $imuSession=New-ImuSession $PhoneAddress
             Bind-ImuSession $imuSession
             if (Test-Cancelled) { break SessionBody }
             if (!$imuSession.Bound) { throw 'Selected phone IMU binding was not established.' }
+            Update-PhoneTrackingLease $phoneTrackingLease
+            if ($phoneTrackingLease) { $phoneTrackingLease.Phase='optical-init' }
             $opticalControls=if ($intentReply -and $intentReply.Optical) { $intentReply.Optical } elseif ($initial) { $initial.Optical }
             $driverCameraMode=Initialize-SelectedPhoneOpticalControls $opticalControls $colorMode
             if (Test-Cancelled) { break SessionBody }
@@ -1938,6 +2039,9 @@ try {
             $driverCameraMode=Get-AppliedCameraMode $driverCameraMode $driverDisplay
             $driverDisplayClock.Restart()
         } else { Update-ImuSession $imuSession }
+        Update-PhoneTrackingLease $phoneTrackingLease
+        if (Test-Cancelled) { break SessionBody }
+        if ($phoneTrackingLease) { $phoneTrackingLease.Phase='encoder-start' }
         $streamFps = $refreshState.Rate
         $nativeCompatible = Test-NativeStreamMode $requestedColorMode $inputFps $streamFps $refreshState.ConfirmedHz ([bool]$ExperimentalFrameMarker) ($nativeH264Supported -and $h264PhoneConfirmed) $native10Supported $nativeHdr10PlusSupported $nativeDoviSupported
         # Kinect camera composition uses the compatible raw path. Switching
@@ -2015,6 +2119,11 @@ try {
         $psi.RedirectStandardError = $true
         $psi.CreateNoWindow = $true
 
+        $nativeStageOwner=New-NativeStageOwner
+        [Console]::WriteLine()
+        [Console]::WriteLine('VRFUSION_STAGE_CLEAR_V1')
+        Update-PhoneTrackingLease $phoneTrackingLease
+        if (Test-Cancelled) { break SessionBody }
         try { $ffmpegProcess = [Diagnostics.Process]::Start($psi) }
         catch {
             if (!$useNative -or $colorMode -eq 'hevc_dovi_p81') { throw }
@@ -2047,6 +2156,7 @@ try {
         $nativeActiveAtMs = $null
         $streamExitAtMs = $null
         $nativeStartupTimeout = $false
+        if ($phoneTrackingLease) { $phoneTrackingLease.Phase='streaming' }
         $nativeStartupClock = [Diagnostics.Stopwatch]::StartNew()
         $exitDrainClock = $null
         $doviReceiverActive = $false
@@ -2057,6 +2167,10 @@ try {
             if ($outLine -and $outLine.IsCompleted) {
                 $line = $outLine.GetAwaiter().GetResult()
                 $outLine = if ($null -ne $line) { $outputReader.ReadLineAsync() }
+                if ($useNative -and !$ffmpegProcess.HasExited) {
+                    $stageLine=Read-NativeStageLine $nativeStageOwner $line
+                    if($stageLine){[Console]::WriteLine();[Console]::WriteLine($stageLine)}
+                }
                 if ($useNative -and $line -match '^GPU_(?:NATIVE|QA)_ACTIVE(?:\s|$)') {
                     if (!$nativeActive) { $nativeActiveAtMs = $nativeStartupClock.ElapsedMilliseconds }
                     $nativeActive = $true; Write-Host "Native GPU $colorMode active."
@@ -2176,6 +2290,8 @@ try {
                 Start-Sleep -Milliseconds 50
             }
         }
+        [Console]::WriteLine()
+        [Console]::WriteLine('VRFUSION_STAGE_CLEAR_V1')
         if (Test-Cancelled) { break }
         # Snapshot runtime before stopping/draining readers or joining children.
         if ($null -eq $streamExitAtMs) { $streamExitAtMs = $nativeStartupClock.ElapsedMilliseconds }
@@ -2208,10 +2324,25 @@ try {
             if ($useNative) {
                 $nativeExitError=if ($nativeFailureText) { $nativeFailureText } else { $lastError }
                 if ($colorMode -eq 'hevc_dovi_p81') { throw "Native Dolby Vision P8.1 exited ($($ffmpegProcess.ExitCode)): $nativeExitError. No fallback allowed." }
+                # Disarm and retry use the same exact classifier, including the
+                # legacy unprefixed diagnostic accepted by older native helpers.
+                $transientNativeNetwork = Test-TransientNativeNetworkError $nativeExitError
+                # A confirmed typed video transport failure crosses the reconnect
+                # boundary, even if the independent audio socket still responds.
+                # Stop the owned audio bridge before fallback/retry. Do not silently
+                # re-arm either direction in this session; keep original cleanup
+                # intent so the final exact-token stop can release a manual offer.
+                if ($audioRequested -and $transientNativeNetwork) {
+                    $audioRequested=$false
+                    if ($phoneTrackingLease) { $phoneTrackingLease.AudioRequested=$false }
+                    Stop-PcAudioBridge $pcAudio
+                    $pcAudio=$null
+                    Write-Warning 'Audio disabled for this session after video transport failure. To enable audio again, explicitly start a new session.'
+                }
                 # Unexpected exit (including 0) is not retried blindly. The
                 # driver releases direct mode and raw FFmpeg remains supported.
                 $fallbackName = if ($colorMode -eq 'hevc_hdr10plus') { 'raw HDR10+ helper (up to 60 FPS)' } else { 'FFmpeg' }
-                if ($colorMode -ne 'hevc_hdr10plus' -and $nativeNetworkRetryCount -lt 3 -and (Test-TransientNativeNetworkError $nativeExitError)) {
+                if ($colorMode -ne 'hevc_hdr10plus' -and $nativeNetworkRetryCount -lt 3 -and $transientNativeNetwork) {
                     $nativeRetryDelayMs = Get-NativeRetryDelayMs $nativeNetworkRetryCount
                     $nativeNetworkRetryCount++
                     $nativeRetryClock = [Diagnostics.Stopwatch]::StartNew()
@@ -2261,7 +2392,7 @@ try {
             $markerTask = $null; $markerInput = $null; $markerCts = $null
         } catch { Write-Warning $_; $result = 1 }
         # The selected status endpoint/ADB forward still exists at this point.
-        try { Stop-PhoneTrackingLease $phoneTrackingLease -ReleaseAudio:$audioRequested } catch { Write-Warning $_; $result = 1 }
+        try { Stop-PhoneTrackingLease $phoneTrackingLease -ReleaseAudio:$audioCleanupRequested } catch { Write-Warning $_; $result = 1 }
         $phoneTrackingLease=$null
         try { Stop-ImuSession $imuSession } catch { Write-Warning $_; $result = 1 }
         $imuSession=$null

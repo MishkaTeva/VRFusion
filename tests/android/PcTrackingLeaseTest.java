@@ -9,7 +9,39 @@ public final class PcTrackingLeaseTest {
             throw new AssertionError("Expected " + expected + ", got " + actual);
     }
 
+    private static void rejectedActions() {
+        PcTrackingLease.StartOrder order=new PcTrackingLease.StartOrder();
+        PcTrackingLease lease=new PcTrackingLease();
+        order.observe(20);
+        equal(PcTrackingLease.StartOrder.RejectedAction.RETIRE_IDLE,order.rejectedAction(false,lease.isPcOwned()));
+        equal(20,order.latestStartId());
+        lease.manualStart();
+        equal(PcTrackingLease.StartOrder.RejectedAction.KEEP_MANUAL,order.rejectedAction(true,lease.isPcOwned()));
+        long manual=order.begin("manual.example");order.observe(21);
+        equal(PcTrackingLease.StartOrder.RejectedAction.KEEP_MANUAL,order.rejectedAction(false,lease.isPcOwned()));
+        equal(true,order.matchesPendingTarget("manual.example"));
+        equal(true,order.finish(manual));equal(21,order.latestStartId());
+        equal(PcTrackingLease.Status.MANUAL,lease.renew(A,1));
+        lease.clear();
+        equal(PcTrackingLease.Claim.OWNED,lease.claim(A,true,100));
+        long pending=order.begin("pc.example");order.observe(22);
+        equal(PcTrackingLease.StartOrder.RejectedAction.KEEP_PC,order.rejectedAction(false,lease.isPcOwned()));
+        equal(true,order.matchesPendingTarget("pc.example"));equal(true,order.finish(pending));
+        equal(PcTrackingLease.StartOrder.RejectedAction.KEEP_PC,order.rejectedAction(true,lease.isPcOwned()));
+        // Even an inconsistent owned-but-not-running snapshot is not ours to retire.
+        equal(PcTrackingLease.StartOrder.RejectedAction.KEEP_PC,order.rejectedAction(false,lease.isPcOwned()));
+        equal(true,lease.liveOwner(A,100+PcTrackingLease.TTL_MS-1));
+        equal(false,lease.liveOwner(A,100+PcTrackingLease.TTL_MS)); // rejection did not renew
+        equal(22,order.latestStartId());
+        lease.clear();order.observe(23);
+        equal(PcTrackingLease.StartOrder.RejectedAction.RETIRE_IDLE,order.rejectedAction(false,lease.isPcOwned()));
+        long next=order.begin("new.example");order.observe(24);
+        equal(PcTrackingLease.StartOrder.RejectedAction.KEEP_MANUAL,order.rejectedAction(false,lease.isPcOwned()));
+        equal(true,order.finish(next));equal(24,order.latestStartId());
+    }
+
     public static void main(String[] args) {
+        rejectedActions();
         PcTrackingLease lease = new PcTrackingLease();
         equal(PcTrackingLease.Claim.INVALID, lease.claim("bad", true, 0));
         equal(PcTrackingLease.Claim.OWNED, lease.claim(A, true, 0));
@@ -57,6 +89,20 @@ public final class PcTrackingLeaseTest {
         PcTrackingLease.AudioLease replacement=new PcTrackingLease.AudioLease(B,140000);
         equal(false,replacement.renew(A,140001));
         replacement.close();equal(false,replacement.live(140002));
+        // Only a live, exactly authenticated offer may claim once.
+        PcTrackingLease.AudioLease single=new PcTrackingLease.AudioLease(A,150000);
+        equal(false,single.claimConnection(B,150001)); // wrong token does not consume offer
+        equal(true,single.claimConnection(A,150002));
+        equal(false,single.claimConnection(A,150003));
+        equal(true,single.renew(A,150004)); // keep the current connection alive
+        equal(false,single.claimConnection(A,150005)); // PC_RENEW is not reoffer
+        single.close();
+        equal(false,single.renew(A,150006));
+        equal(false,single.claimConnection(A,150006));
+        PcTrackingLease.AudioLease explicitReoffer=new PcTrackingLease.AudioLease(A,150007);
+        equal(true,explicitReoffer.claimConnection(A,150008));
+        PcTrackingLease.AudioLease expired=new PcTrackingLease.AudioLease(A,170000);
+        equal(false,expired.claimConnection(A,185000)); // exact TTL boundary
 
         // Recenter, mic and rejected requests still advance Android's startId,
         // but must not supersede the accepted start awaiting DNS.

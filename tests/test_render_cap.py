@@ -91,10 +91,22 @@ foreach($n in $ast.FindAll({param($n) $n -is [System.Management.Automation.Langu
     . ([ScriptBlock]::Create($n.Extent.Text))
 }
 $script:requests=@()
+$script:events=@()
 $script:fail=$false
 $script:cameraUnavailable=$false
+$phoneTrackingLease='fixture-phone-lease'
+$imuSession='fixture-imu-session'
+function Update-PhoneTrackingLease($Lease){
+    if($Lease -cne $phoneTrackingLease){throw 'wrong phone lease'}
+    $script:events+='phone'
+}
+function Update-ImuSession($Session){
+    if($Session -cne $imuSession){throw 'wrong IMU session'}
+    $script:events+='imu'
+}
 function Invoke-ImuSessionCommand($Command,$Expected){
     $script:requests+=@($Command,$Expected)
+    $script:events+=$Command
     if($script:cameraUnavailable -and $Command.StartsWith('SET_CAM_MODE ')){return @{Ok=$false;Reply='ERROR:camera-unavailable';Cancelled=$false}}
     return @{Ok=!$script:fail;Cancelled=$false}
 }
@@ -102,6 +114,7 @@ $controls=Get-ReportedOpticalControls 'STAT:IPD_SHIFT=-25;CAM_MODE=0'
 if($controls.Shift -ne -25 -or $controls.Camera -ne 0){throw 'valid selected display settings rejected'}
 if((Initialize-SelectedPhoneOpticalControls $controls 'hevc') -ne 0){throw 'wrong returned camera mode'}
 if(($script:requests -join '|') -cne 'SET_IPD_SHIFT -25|OK:IPD_SHIFT=-25|SET_CAM_MODE 0|OK:CAM_MODE=0'){throw 'wrong or duplicate driver setting request'}
+if(($script:events -join '|') -cne 'phone|imu|SET_IPD_SHIFT -25|phone|imu|SET_CAM_MODE 0'){throw 'settings must follow both ownership heartbeats'}
 foreach($line in @(
     'STAT:IPD_SHIFT=-101;CAM_MODE=0',
     'STAT:IPD_SHIFT=0;CAM_MODE=5',
@@ -116,8 +129,9 @@ foreach($line in @(
     if($null -ne (Get-ReportedOpticalControls $line)){throw "Malformed optical report accepted: $line"}
 }
 $script:requests=@()
+$script:events=@()
 if((Initialize-SelectedPhoneOpticalControls $null 'hevc') -ne 0){throw 'legacy camera not off'}
-if($script:requests.Count -ne 0){throw 'legacy phone triggered settings copy'}
+if($script:requests.Count -ne 0 -or $script:events.Count -ne 0){throw 'legacy phone triggered settings copy or heartbeat'}
 $controls=Get-ReportedOpticalControls 'STAT:CAM_MODE=3;IPD_SHIFT=100'
 $driver=Get-ReportedDriverDisplayControls 'DISPLAY_CONTROLS:SHIFT=100;CAM_MODE=3;CAM_READY=0'
 if($driver.Shift -ne 100 -or $driver.Camera -ne 3 -or $driver.Ready){throw 'applied camera state malformed'}
@@ -130,15 +144,18 @@ if($null -ne (Get-ReportedDriverDisplayControls 'ERROR:camera-unavailable')){thr
 if($null -ne (Get-ReportedDriverDisplayControls 'DISPLAY_CONTROLS:SHIFT=101;CAM_MODE=1;CAM_READY=1')){throw 'invalid driver shift accepted'}
 $rejected=$false
 try { Initialize-SelectedPhoneOpticalControls $controls 'hevc_dovi_p81' } catch { $rejected=$true }
-if(!$rejected -or $script:requests.Count -ne 0){throw 'DV camera enabled or invalid acknowledgement'}
+if(!$rejected -or $script:requests.Count -ne 0 -or $script:events.Count -ne 0){throw 'DV camera enabled or invalid acknowledgement'}
 $script:cameraUnavailable=$true
 if((Initialize-SelectedPhoneOpticalControls $controls 'hevc') -ne 0){throw 'unavailable camera unexpectedly selected'}
+if(($script:events -join '|') -cne 'phone|imu|SET_IPD_SHIFT 100|phone|imu|SET_CAM_MODE 3'){throw 'camera failure skipped ownership heartbeat'}
 $script:cameraUnavailable=$false
 $script:requests=@()
+$script:events=@()
 $script:fail=$true
 $rejected=$false
 try { Initialize-SelectedPhoneOpticalControls $controls 'hevc' } catch { $rejected=$true }
 if(!$rejected -or $script:requests.Count -ne 2){throw 'failed shift acknowledgement continued'}
+if(($script:events -join '|') -cne 'phone|imu|SET_IPD_SHIFT 100'){throw 'failed shift incorrectly continued heartbeat or command'}
 """)
 
     def test_startup_render_cap_waits_renew_and_ownership_loss_propagates(self):

@@ -22,7 +22,7 @@ struct alignas(8) State {
     LUID adapterLuid;
     uint64_t generation;
     volatile LONG status;      // written by producer with InterlockedExchange; status Ready published last
-    volatile LONG consumerPid; // claim CAS(0,current PID), release CAS(current PID,0)
+    volatile LONG consumerPid; // claim CAS(0,current PID); sticky for generation, retirement clears heartbeat
     volatile LONG64 epoch;
     volatile LONG64 producerHeartbeatMs;
     volatile LONG64 consumerHeartbeatMs;

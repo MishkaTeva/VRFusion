@@ -19,6 +19,62 @@ inline int64_t RemainingVsyncUs(std::chrono::steady_clock::time_point target,
     return target>now ? std::chrono::duration_cast<std::chrono::microseconds>(target-now).count() : 0;
 }
 
+// Virtual scheduled VSync only, never a measured physical panel clock.
+// Keep the scheduled anchor and frame counter coherent for concurrent OpenVR
+// timing queries. A wait owns an observation, not a lock during native waits.
+class VirtualVsyncTiming {
+public:
+    using Clock = std::chrono::steady_clock;
+    struct Snapshot {
+        int64_t anchorNs = 0;
+        uint64_t counter = 0;
+        uint64_t generation = 0;
+        bool active = false;
+    };
+
+    void Activate(Clock::time_point anchor) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        ++state_.generation;
+        state_.anchorNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            anchor.time_since_epoch()).count();
+        // Preserve the driver's historical counter across activation.
+        state_.active = true;
+    }
+    void Deactivate() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        ++state_.generation;
+        state_.active = false;
+    }
+    Snapshot Read() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return state_;
+    }
+    bool Commit(const Snapshot& observed, Clock::time_point target) {
+        const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            target.time_since_epoch()).count();
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!observed.active || !state_.active ||
+            observed.generation != state_.generation ||
+            observed.counter != state_.counter ||
+            observed.anchorNs != state_.anchorNs || ns <= state_.anchorNs) return false;
+        state_.anchorNs = ns;
+        ++state_.counter;
+        return true;
+    }
+    static Clock::time_point Anchor(const Snapshot& state) {
+        return Clock::time_point(std::chrono::nanoseconds(state.anchorNs));
+    }
+    static float PhaseSeconds(const Snapshot& state, Clock::time_point now) {
+        // Preserve the nominal 120 Hz phase convention and future clamp.
+        const float elapsed = std::chrono::duration<float>(now - Anchor(state)).count();
+        const float framePeriod = 1.0f / 120.0f;
+        return elapsed >= 0.0f ? fmodf(elapsed, framePeriod) : 0.0f;
+    }
+private:
+    mutable std::mutex mutex_;
+    Snapshot state_;
+};
+
 class PhoneFrameGate {
 public:
     enum class Reason : unsigned { Device = 1, Runtime = 2, Presence = 4 };

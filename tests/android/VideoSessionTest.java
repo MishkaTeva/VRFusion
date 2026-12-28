@@ -101,6 +101,7 @@ public final class VideoSessionTest {
                 void ownerOnly() {
                     check(Thread.currentThread() == owner && !released, "invalid codec owner or use after release");
                 }
+                @Override public void onPeerConnected() { ownerOnly(); events.add(name + ":peerConnected:" + mime + ":" + opens); }
                 @Override public void feed(byte[] b, int offset, int len, int header) {
                     ownerOnly();
                     check(!outputPending, "many NALs arrived before any output drain");
@@ -348,6 +349,38 @@ public final class VideoSessionTest {
         check(f.closes == 2 && f.fed == 3, "retired peer emitted a late tail");
         gate.stop(f);
         await(f.rxExit, "close receiver after reconnect");
+    }
+
+    private static void peerConnectedHook() throws Exception {
+        VideoSession.Gate gate = new VideoSession.Gate();
+        Fake f = new Fake("hook", VideoSession.HEVC, "", log());
+        gate.start(f);
+        try {
+            await(f.created, "speculative pre-open");
+            check(f.opens == 1, "expected single pre-open");
+            check(!f.events.contains("hook:peerConnected:video/hevc:1"),
+                    "speculative pre-open must not invoke onPeerConnected");
+            // Same-MIME/profile first peer reuses pre-opened decoder and fires hook once before input.
+            await(f.send(VideoSession.CONNECT).done, "first same-MIME peer connect");
+            f.data((byte)0, (byte)0, (byte)1, (byte)0x40, (byte)1, (byte)7, (byte)0, (byte)0, (byte)1, (byte)0x26, (byte)1);
+            check(f.opens == 1, "same-MIME first peer must not reopen decoder");
+            int hookIdx = f.events.indexOf("hook:peerConnected:video/hevc:1");
+            int nalIdx = f.events.indexOf("hook:nal:video/hevc:64");
+            check(hookIdx >= 0 && nalIdx > hookIdx, "onPeerConnected must precede first input");
+            int count1 = Collections.frequency(f.events, "hook:peerConnected:video/hevc:1");
+            check(count1 == 1, "first peer hook must fire exactly once");
+            // Reconnect after EOF opens a new decoder and fires hook on the new instance only.
+            await(f.send(VideoSession.EOF).done, "disconnect first peer");
+            await(f.send(VideoSession.CONNECT).done, "reconnect second peer");
+            check(f.opens == 2, "reconnect must open fresh decoder");
+            check(Collections.frequency(f.events, "hook:peerConnected:video/hevc:1") == 1,
+                    "old decoder must not receive second peer hook");
+            check(Collections.frequency(f.events, "hook:peerConnected:video/hevc:2") == 1,
+                    "new decoder must receive second peer hook exactly once");
+        } finally {
+            gate.stop(f);
+            await(f.rxExit, "close receiver after peerConnectedHook");
+        }
     }
 
     private static void configureBackoff() throws Exception {
@@ -603,6 +636,80 @@ public final class VideoSessionTest {
         check(state.desired(true, false) == system && state.needsApply(system), "undim idle restores system");
     }
 
+    private static void autoRecenterTrackingEpoch() {
+        VideoSession.AutoRecenter gate = new VideoSession.AutoRecenter();
+        VideoSession.RecenterRequest request = new VideoSession.RecenterRequest();
+        check(gate.eligible() == null && !gate.tryRequest(null, request), "inactive cannot auto-recenter");
+        gate.start(100);
+        VideoSession.AutoRecenter.Epoch first = gate.eligible();
+        check(first != null, "active session is eligible");
+        // Three connected peers with packets but zero decoded output must remain ineligible.
+        for (long peer = 1; peer <= 3; peer++) {
+            VideoSession.PeerOutput output = new VideoSession.PeerOutput(peer);
+            for (long now = 100; now < 2300; now += 100)
+                check(!output.recentAfter(peer, now, first.startedAt), "no decoded output");
+        }
+        VideoSession.PeerOutput decoded = new VideoSession.PeerOutput(4);
+        decoded.submitted(100);
+        check(!decoded.recentAfter(4, 101, first.startedAt), "pre-epoch/equal timestamp is not fresh");
+        decoded.submitted(2310);
+        check(decoded.recentAfter(4, 2311, first.startedAt), "first decoded output after tracking start");
+        check(!decoded.recentAfter(5, 2311, first.startedAt), "stale peer cannot auto-recenter");
+        // TCP peer and Surface recreation never start a tracking epoch.
+        check(gate.eligible() == first, "peer/surface churn preserves epoch");
+        check(gate.tryRequest(first, request), "first valid decoded output callback");
+        check(gate.eligible() == null && !gate.tryRequest(first, request), "only one auto-recenter in lifetime");
+        gate.stop();
+        gate.start(3000);
+        VideoSession.AutoRecenter.Epoch second = gate.eligible();
+        check(second != null && second != first && !gate.tryRequest(first, request), "old queued callback rejected");
+        gate.manualRequest(request);
+        check(gate.eligible() == null && !gate.tryRequest(second, request), "manual wins over queued callback");
+        gate.stop();
+        gate.manualRequest(request);
+        gate.start(6000);
+        VideoSession.AutoRecenter.Epoch third = gate.eligible();
+        check(third != null && gate.tryRequest(third, request), "manual while idle does not consume new session");
+        gate.stop();
+        check(!gate.tryRequest(third, request), "stopped session rejected");
+
+        gate.start(9000);
+        VideoSession.AutoRecenter.Epoch beforeRetarget = gate.eligible();
+        gate.suppress();
+        check(gate.eligible() == null && !gate.tryRequest(beforeRetarget, request),
+                "real retarget forbids old or new socket from auto-recentering this tracking lifetime");
+        gate.stop();
+        gate.start(10000);
+        VideoSession.AutoRecenter.Epoch timed = gate.eligible();
+        VideoSession.AutoRecenter.Delay delay = new VideoSession.AutoRecenter.Delay();
+        Object workerA = new Object(), workerB = new Object();
+        // 120 -> 60 -> 120: each reconnect resets immediately, not after
+        // expiration of a queued callback for the previous peer.
+        check(!delay.ready(timed, workerA, 10, true, 10100), "first peer starts wait");
+        for (long now = 10200; now <= 11000; now += 100)
+            check(!delay.ready(timed, workerA, 10, true, now), "first wait");
+        check(!delay.ready(timed, workerA, 11, true, 11100), "peer changed before old deadline");
+        for (long now = 11200; now <= 11700; now += 100)
+            check(!delay.ready(timed, workerA, 11, true, now), "second wait");
+        check(!delay.ready(timed, workerA, 12, true, 11800), "second reconnect starts its own wait");
+        for (long now = 11900; now < 13300; now += 100)
+            check(!delay.ready(timed, workerA, 12, true, now), "full new wait");
+        check(delay.ready(timed, workerA, 12, true, 13300), "new peer ready at its own deadline");
+
+        delay.clear();
+        check(!delay.ready(timed, workerA, 12, true, 14000), "new observation");
+        check(!delay.ready(timed, workerA, 12, false, 14100), "stale frame resets");
+        check(!delay.ready(timed, workerA, 12, true, 14200), "fresh after gap restarts");
+        check(!delay.ready(timed, workerB, 12, true, 14300), "surface worker changed even with equal peer number");
+        check(!delay.ready(timed, workerB, 12, true, 16000), "main looper gap does not count as stable wait");
+        for (long now = 16100; now < 17500; now += 100)
+            check(!delay.ready(timed, workerB, 12, true, now), "fresh stable window after gap");
+        check(delay.ready(timed, workerB, 12, true, 17500), "surface worker ready after full wait");
+        gate.manualRequest(request); // includes intentional portrait/landscape orientation reset.
+        check(!delay.ready(gate.eligible(), workerB, 12, true, 17600) &&
+                !gate.tryRequest(timed, request), "manual/orientation reset wins while waiting");
+    }
+
     public static void main(String[] args) throws Exception {
         AtomicReference<Throwable> failure = new AtomicReference<>();
         Thread.UncaughtExceptionHandler previous = Thread.getDefaultUncaughtExceptionHandler();
@@ -613,6 +720,7 @@ public final class VideoSessionTest {
                 requests();
                 preferenceAndOutput();
                 recenterRequests();
+                autoRecenterTrackingEpoch();
                 brightness();
                 playback();
                 doubleBuffer(false);
@@ -620,6 +728,7 @@ public final class VideoSessionTest {
                 firstPeerProfileChange();
                 connectRefreshesPreferredMime();
                 transientRecovery();
+                peerConnectedHook();
                 reconnect();
                 configureBackoff();
                 surfaceLostAtConfigure();

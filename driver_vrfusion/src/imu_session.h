@@ -1,6 +1,7 @@
 #pragma once
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <unordered_set>
 
 namespace vrfusion {
@@ -26,6 +27,15 @@ inline bool ValidImuSessionNonce(const std::string& nonce) {
     for(char c:nonce) if(!((c>='0'&&c<='9')||(c>='a'&&c<='f'))) return false;
     return true;
 }
+// Public, non-secret request correlation and route epochs are never the
+// internal BIND/RENEW authentication nonce. Canonical lowercase nonzero hex.
+inline bool ValidImuProofHex(std::string_view value,size_t size) {
+    if(value.size()!=size)return false;
+    bool nonzero=false;
+    for(char c:value){if(!((c>='0'&&c<='9')||(c>='a'&&c<='f')))return false;nonzero|=c!='0';}
+    return nonzero;
+}
+inline bool ValidImuProofRequest(std::string_view value){return ValidImuProofHex(value,16);}
 // Confined to a single driver mutex. Retired nonces cannot resurrect; bound
 // memory with fail-closed exhaustion, never evict a nonce during this process.
 class ImuSession {
@@ -34,19 +44,30 @@ public:
     bool Bound() const { return ip_!=0; }
     uint32_t Ip() const { return ip_; }
     const std::string& IpText() const { return ipText_; }
+    const std::string& Epoch() const { return epoch_; }
     uint64_t LeftMs(uint64_t now) const { return Bound() && now<deadline_?deadline_-now:0; }
     bool Expire(uint64_t now) {
         if(Bound() && !LeftMs(now)) { Clear(); return true; }
         return false;
     }
-    bool Bind(const std::string& ip,const std::string& nonce,uint64_t now,bool& changed) {
+    bool Bind(const std::string& ip,const std::string& nonce,uint64_t now,bool& changed,std::string_view epochCandidate={}) {
         changed=false;
         uint32_t value=0;
         if(!ParseImuSessionIp(ip,value)||!ValidImuSessionNonce(nonce)) return false;
         if(Bound() && LeftMs(now) && nonce_==nonce && ip_==value) return Renew(nonce,now);
         if(used_.count(nonce) || used_.size()>=4096) return false;
         used_.insert(nonce); ip_=value; ipText_=ip; nonce_=nonce;
-        start_=now; deadline_=now+kTtlMs; changed=true; return true;
+        start_=now; deadline_=now+kTtlMs; changed=true;
+        // Epoch availability never grants or denies the existing tracking
+        // lease. Failed generation/collision/allocation leaves authority unknown.
+        epoch_.clear();
+        if(ValidImuProofHex(epochCandidate,32)) {
+            try {
+                const std::string candidate(epochCandidate);
+                if(!used_.count(candidate)&&usedEpochs_.size()<4096&&usedEpochs_.insert(candidate).second)epoch_=candidate;
+            } catch (...) {epoch_.clear();}
+        }
+        return true;
     }
     bool Renew(const std::string& nonce,uint64_t now) {
         if(!Bound()||!LeftMs(now)||nonce_!=nonce) return false;
@@ -57,12 +78,29 @@ public:
         Clear(); return true;
     }
     bool Allows(uint32_t source,uint64_t now) const { return now>=start_ && LeftMs(now)>0 && source==ip_; }
+    // Bare GET remains byte-compatible. Only the exact modern correlated
+    // query emits the public epoch; an expired/unbound/unknown one is empty.
+    // acceptedStamp is the current lease's accepted KVRI packet tick, supplied
+    // under the same mutex that serializes bind, expiry, reset and acceptance.
+    // 99999 is absence/invalid/saturated age, not a measured live pose.
+    uint64_t PacketAgeMs(uint64_t now,uint64_t acceptedStamp) const {
+        if(!LeftMs(now)||!acceptedStamp||acceptedStamp<start_||now<acceptedStamp)return 99999;
+        const auto age=now-acceptedStamp;return age<99999?age:99999;
+    }
+    std::string FormatStatus(uint64_t now,std::string_view request={},uint64_t acceptedStamp=0) const {
+        if(!request.empty()&&!ValidImuProofRequest(request))return "ERROR:invalid-imu-session";
+        const auto left=LeftMs(now);
+        std::string reply=std::string("IMU_SESSION:BOUND=")+(Bound()?"1":"0")+";IP="+IpText()+";LEFT_MS="+
+            std::to_string(left)+";ACCEPTED="+std::to_string(accepted)+";REJECTED="+std::to_string(rejected)+";CMD_REJECTED="+std::to_string(cmdRejected);
+        if(!request.empty())reply+=";EPOCH="+(left?epoch_:std::string{})+";REQ="+std::string(request)+";IMU_AGE="+std::to_string(PacketAgeMs(now,acceptedStamp));
+        return reply;
+    }
     uint64_t accepted=0,rejected=0,cmdRejected=0;
 private:
-    void Clear(){ip_=0;ipText_.clear();nonce_.clear();start_=deadline_=0;}
+    void Clear(){ip_=0;ipText_.clear();nonce_.clear();epoch_.clear();start_=deadline_=0;}
     uint32_t ip_=0;
     uint64_t start_=0,deadline_=0;
-    std::string ipText_,nonce_;
-    std::unordered_set<std::string> used_;
+    std::string ipText_,nonce_,epoch_;
+    std::unordered_set<std::string> used_,usedEpochs_;
 };
 }

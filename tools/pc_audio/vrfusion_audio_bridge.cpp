@@ -20,6 +20,7 @@
 #include <string>
 #include <vector>
 #include "audio_protocol.h"
+#include "audio_clock_evidence.h"
 using Microsoft::WRL::ComPtr;
 using namespace vraudio;
 using Clock=std::chrono::steady_clock;
@@ -120,15 +121,21 @@ public:
 };
 class Capture:public AudioClient{
     ComPtr<IAudioCaptureClient> capture_;
+    bool clock_enabled_;
+    clock_evidence::CaptureAggregate clock_;
 public:
-    explicit Capture(const std::wstring& id){
+    explicit Capture(const std::wstring& id,bool clock_enabled):clock_enabled_(clock_enabled){
         init(id,AUDCLNT_STREAMFLAGS_LOOPBACK);
         require(client_->GetService(IID_PPV_ARGS(&capture_)),"WASAPI loopback service");start();
     }
+    const clock_evidence::CaptureCounts& clock_counts() const noexcept {return clock_.counts();}
     void pump(Queue& q){
         for(unsigned i=0;i<8;++i){
             UINT32 frames=0;require(capture_->GetNextPacketSize(&frames),"WASAPI capture packet");if(!frames)break;
-            BYTE* data=nullptr;DWORD flags=0;require(capture_->GetBuffer(&data,&frames,&flags,nullptr,nullptr),"WASAPI capture buffer");
+            BYTE* data=nullptr;DWORD flags=0;UINT64 firstFrame=0,qpc100ns=0;
+            const HRESULT status=capture_->GetBuffer(&data,&frames,&flags,
+                clock_enabled_?&firstFrame:nullptr,clock_enabled_?&qpc100ns:nullptr);
+            require(status,"WASAPI capture buffer");
             try{
                 if(frames>sample_rate)throw std::runtime_error("unexpectedly large WASAPI packet");
                 for(UINT32 at=0;at<frames;){
@@ -142,6 +149,9 @@ public:
                 }
             }catch(...){capture_->ReleaseBuffer(frames);throw;}
             require(capture_->ReleaseBuffer(frames),"WASAPI capture release");
+            // This instance and its explicit endpoint live for one bridge only.
+            // Observe the original released packet once, not its queue chunks.
+            if(clock_enabled_)clock_.observe({{1,1},status,frames,flags,firstFrame,{qpc100ns},sample_rate});
         }
     }
 };
@@ -169,7 +179,7 @@ public:
 };
 struct Args{
     std::wstring host, playback, mic_render, stop, heartbeat, lease_pipe;unsigned port=6005,seconds=0,parent=0;
-    uint64_t parent_time=0;bool mic=false,synthetic=false,synth_playback=false;
+    uint64_t parent_time=0;bool mic=false,synthetic=false,synth_playback=false,capture_clock=false;
 };
 uint64_t number(const std::wstring& s,uint64_t max){
     if(s.empty())throw std::runtime_error("invalid numeric argument");uint64_t v=0;
@@ -181,6 +191,7 @@ Args parse(int argc,wchar_t** argv){
     for(int i=1;i<argc;++i){
         std::wstring k=argv[i];
         if(k==L"--mic"){a.mic=true;continue;}
+        if(k==L"--capture-clock-evidence"){if(a.capture_clock)throw std::runtime_error("duplicate capture clock diagnostic");a.capture_clock=true;continue;}
         if(k==L"--synthetic-test"){a.synthetic=true;continue;}
         if(k==L"--synthetic-playback"){a.synth_playback=true;continue;}
         if(i+1==argc)throw std::runtime_error("missing audio argument");std::wstring v=argv[++i];
@@ -193,6 +204,8 @@ Args parse(int argc,wchar_t** argv){
     }
     if(a.host.empty()||!a.port||a.stop.empty()||(!a.mic&&!a.synth_playback&&a.playback.empty())||(!a.mic&& !a.mic_render.empty())||
         (!a.mic_render.empty()&&_wcsicmp(a.mic_render.c_str(),a.playback.c_str())==0))throw std::runtime_error("invalid audio directions/endpoints");
+    if(a.capture_clock&&(a.playback.empty()||a.mic||!a.mic_render.empty()||a.synthetic||a.synth_playback))
+        throw std::runtime_error("capture clock diagnostic requires explicit playback only");
     if(a.synthetic){
         if(a.host!=L"127.0.0.1"||!a.seconds||!a.playback.empty()||!a.mic_render.empty())throw std::runtime_error("synthetic mode is bounded loopback-only, never opens audio endpoints");
     }else if(a.synth_playback||a.seconds||a.port!=6005||!a.parent||!a.parent_time||a.heartbeat.empty())throw std::runtime_error("production audio requires parent ownership and port6005");
@@ -371,13 +384,13 @@ int bridge(const Args& a,std::string token,const Lifetime& life){
     // No endpoint is activated until the selected phone accepted this lease.
     std::unique_ptr<Com> com;std::unique_ptr<Capture> capture;std::unique_ptr<Render> render;
     if(!a.synthetic&&(!a.playback.empty()||!a.mic_render.empty()))com=std::make_unique<Com>();
-    if(!a.playback.empty())capture=std::make_unique<Capture>(a.playback);
+    if(!a.playback.empty())capture=std::make_unique<Capture>(a.playback,a.capture_clock);
     if(!a.mic_render.empty())render=std::make_unique<Render>(a.mic_render);
     const uint32_t desired=(!a.playback.empty()||a.synth_playback?1u:0u)|(a.mic?2u:0u);
     std::cout<<"VRAUDIO_CONNECTED desired_playback="<<(desired&1u?1:0)<<" desired_mic="<<(desired&2u?1:0)<<" mic_route="<<(render?"explicit-render":"none")<<std::endl;
     Queue tx,rx;Decoder decoder;Sequence txseq,rxseq;Bytes sending;size_t sent=0;uint16_t sending_frames=0;
     uint64_t tx_frames=0,rx_frames=0;uint32_t actual=0;unsigned mic_channels=0;
-    auto now=Clock::now(),last_status=now,last_control=now-Ms(1000),last_report=now,sending_since=now,next_synth=now;
+    auto now=Clock::now(),last_status=now,last_control=now-Ms(1000),last_report=now,last_clock_report=now,sending_since=now,next_synth=now;
     while(!life.stopped()){
         now=Clock::now();
         if(now-last_status>Ms(2500))throw std::runtime_error("phone audio status timeout");
@@ -386,6 +399,12 @@ int bridge(const Args& a,std::string token,const Lifetime& life){
                 <<" mic_channels="<<mic_channels<<" tx_frames="<<tx_frames<<" rx_frames="<<rx_frames
                 <<" dropped="<<tx.dropped+rx.dropped<<" mic_route="<<(render?"explicit-render":"none")<<std::endl;
             last_report=now;
+            if(a.capture_clock&&capture&&now-last_clock_report>=Ms(5000)){
+                const auto& c=capture->clock_counts();
+                std::cout<<"VRAUDIO_CAPTURE_CLOCK_V1 packets="<<c.packets<<" pairs="<<c.pairs
+                    <<" unusable="<<c.unusable<<" no_delta="<<c.no_delta<<" exact="<<(c.exact?1:0)<<std::endl;
+                last_clock_report=now;
+            }
         }
         if(capture)capture->pump(tx);
         if(a.synth_playback&&now>=next_synth){

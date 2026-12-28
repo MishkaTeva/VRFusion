@@ -53,6 +53,9 @@ jobs:
     - name: Test deterministic portable release package and locale contracts
       run: python -B tests/test_release_package.py
 
+    - name: Test release CLI mode isolation
+      run: python -B tests/test_bundle_cli.py
+
     - name: Test PC updater transaction with isolated fixtures
       run: python -B tests/test_pc_updater.py
 
@@ -98,8 +101,12 @@ jobs:
         "%RUNNER_TEMP%\haptic.exe" || exit /b 1
         cl /nologo /W4 /WX /utf-8 /EHsc /std:c++17 /Fo"%RUNNER_TEMP%\fbt-calibration.obj" /Fe"%RUNNER_TEMP%\fbt-calibration.exe" tests\test_fbt_calibration.cpp || exit /b 1
         "%RUNNER_TEMP%\fbt-calibration.exe" || exit /b 1
+        cl /nologo /W4 /WX /utf-8 /EHsc /std:c++17 /Fo"%RUNNER_TEMP%\frame-telemetry.obj" /Fe"%RUNNER_TEMP%\frame-telemetry.exe" tests\test_frame_telemetry.cpp || exit /b 1
+        "%RUNNER_TEMP%\frame-telemetry.exe" || exit /b 1
         set "CXX=cl"
         python -B tests/test_driver_pose.py || exit /b 1
+        python -B -m unittest discover -s tests -p test_error_catalog.py -v || exit /b 1
+        python -B tests/test_smoke_harness_i4.py SmokeHarnessI4Tests.test_cpp_helpers_deterministic -v || exit /b 1
 
     - name: Test native HEVC/H264 stream policy and HDR10+ metadata without GPU
       shell: cmd
@@ -127,6 +134,34 @@ jobs:
         cl /nologo /W4 /WX /EHsc /std:c++17 /Fo"%RUNNER_TEMP%\virtual-audio-protocol.obj" /Fe"%RUNNER_TEMP%\virtual-audio-protocol.exe" tests\test_virtual_audio_kernel_protocol.cpp || exit /b 1
         "%RUNNER_TEMP%\virtual-audio-protocol.exe"
 
+    - name: Test deterministic protocol properties and pure diagnostic helpers without hardware
+      timeout-minutes: 3
+      shell: cmd
+      run: |
+        for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do call "%%i\VC\Auxiliary\Build\vcvars64.bat"
+        where cl.exe >nul || exit /b 1
+        for %%T in (
+          tests\test_vra1_parser_properties.cpp
+          tests\test_kvri_parser_properties.cpp
+          tests\test_coordinate_frames.cpp
+          tests\test_kinect_body_selection.cpp
+          tests\test_kinect_sensor_selection.cpp
+          tests\test_pad_route.cpp
+          tests\test_input_publish_retry.cpp
+          tools\diagnostics\test_usb_topology_evidence.cpp
+          tools\pc_audio\test_audio_soft_ramp.cpp
+          tools\pc_audio\test_audio_clock_evidence.cpp
+          tools\native_nvenc\test_vram_budget_guard.cpp
+          tools\diagnostics\test_adaptive_arbiter.cpp
+        ) do (
+          cl /nologo /W4 /WX /O2 /utf-8 /EHsc /std:c++17 /Fo"%RUNNER_TEMP%\%%~nT.obj" /Fe"%RUNNER_TEMP%\%%~nT.exe" "%%T" || exit /b 1
+          "%RUNNER_TEMP%\%%~nT.exe" || exit /b 1
+        )
+        cl /nologo /W4 /WX /O2 /utf-8 /EHsc /std:c++17 /I"driver_vrfusion\src" /Fo"%RUNNER_TEMP%\test_one_euro_filter.obj" /Fe"%RUNNER_TEMP%\test_one_euro_filter.exe" "tests\test_one_euro_filter.cpp" || exit /b 1
+        "%RUNNER_TEMP%\test_one_euro_filter.exe" || exit /b 1
+        cl /nologo /W4 /WX /O2 /utf-8 /EHsc /std:c++17 /I"driver_vrfusion\src" /Fo"%RUNNER_TEMP%\test_joint_confidence.obj" /Fe"%RUNNER_TEMP%\test_joint_confidence.exe" "tests\test_joint_confidence.cpp" || exit /b 1
+        "%RUNNER_TEMP%\test_joint_confidence.exe" || exit /b 1
+
     - name: Test Rust Control Center
       run: cargo test --locked --manifest-path vrfusion_ui/Cargo.toml
 
@@ -153,6 +188,9 @@ jobs:
     - name: Test release payload and locale contracts
       run: python -B tests/test_release_package.py
 
+    - name: Test release CLI mode isolation
+      run: python -B tests/test_bundle_cli.py
+
     - name: Test launcher and APK build options with offline fixtures
       run: |
         python -m unittest discover -s tests -p test_build_apk.py -v
@@ -175,12 +213,41 @@ jobs:
         "$RUNNER_TEMP/vrfusion-floor-test"
         g++ -std=c++17 -Wall -Wextra -Werror -pedantic tests/test_fbt_calibration.cpp -o "$RUNNER_TEMP/vrfusion-fbt-calibration-test"
         "$RUNNER_TEMP/vrfusion-fbt-calibration-test"
+        g++ -std=c++17 -Wall -Wextra -Werror -pedantic tests/test_frame_telemetry.cpp -o "$RUNNER_TEMP/vrfusion-frame-telemetry-test"
+        "$RUNNER_TEMP/vrfusion-frame-telemetry-test"
         g++ -std=c++17 -Wall -Wextra -Werror -pedantic tests/test_driver_hmd_imu.cpp -o "$RUNNER_TEMP/vrfusion-hmd-imu-test"
         "$RUNNER_TEMP/vrfusion-hmd-imu-test"
         g++ -std=c++17 -Wall -Wextra -Werror -pedantic tools/native_nvenc/test_stream_policy.cpp -o "$RUNNER_TEMP/vrfusion-native-stream-policy-test"
         "$RUNNER_TEMP/vrfusion-native-stream-policy-test"
         g++ -std=c++17 -Wall -Wextra -Werror -pedantic tools/native_nvenc/test_hdr10plus_metadata.cpp -o "$RUNNER_TEMP/vrfusion-hdr10plus-metadata-test"
         "$RUNNER_TEMP/vrfusion-hdr10plus-metadata-test"
+
+    - name: Test deterministic protocol properties and pure diagnostic helpers without hardware
+      timeout-minutes: 3
+      shell: bash
+      run: |
+        set -euo pipefail
+        for test in \
+          tests/test_vra1_parser_properties.cpp \
+          tests/test_kvri_parser_properties.cpp \
+          tests/test_coordinate_frames.cpp \
+          tests/test_kinect_body_selection.cpp \
+          tests/test_kinect_sensor_selection.cpp \
+          tests/test_pad_route.cpp \
+          tests/test_input_publish_retry.cpp \
+          tools/diagnostics/test_usb_topology_evidence.cpp \
+          tools/pc_audio/test_audio_soft_ramp.cpp \
+          tools/native_nvenc/test_vram_budget_guard.cpp \
+          tools/diagnostics/test_adaptive_arbiter.cpp; do
+          name="${test##*/}"
+          exe="$RUNNER_TEMP/${name%.cpp}"
+          g++ -std=c++17 -Wall -Wextra -Werror -pedantic -O2 "$test" -o "$exe"
+          "$exe"
+        done
+        g++ -std=c++17 -Wall -Wextra -Werror -pedantic -O2 -Idriver_vrfusion/src tests/test_one_euro_filter.cpp -o "$RUNNER_TEMP/test_one_euro_filter"
+        "$RUNNER_TEMP/test_one_euro_filter"
+        g++ -std=c++17 -Wall -Wextra -Werror -pedantic -O2 -Idriver_vrfusion/src tests/test_joint_confidence.cpp -o "$RUNNER_TEMP/test_joint_confidence"
+        "$RUNNER_TEMP/test_joint_confidence"
 
     - name: Test HDR10+ CPU metadata fixture when dependencies are available
       shell: bash
@@ -215,6 +282,8 @@ jobs:
         javac --release 8 -d "$classes" \
           app_src/com/vrfusion/tracker/AnnexBReader.java \
           app_src/com/vrfusion/tracker/KvriPacket.java \
+          app_src/com/vrfusion/tracker/GyroFreshness.java \
+          app_src/com/vrfusion/tracker/RotationSourceStatus.java \
           app_src/com/vrfusion/tracker/RollInversion.java \
           app_src/com/vrfusion/tracker/DecodedOutputDrain.java \
           app_src/com/vrfusion/tracker/StereoGeometry.java \
@@ -233,9 +302,22 @@ jobs:
           app_src/com/vrfusion/tracker/TcpCommandLine.java \
           app_src/com/vrfusion/tracker/NumericIp.java \
           app_src/com/vrfusion/tracker/UpdateChecker.java \
+          app_src/com/vrfusion/tracker/CodecDoctorCache.java \
+          app_src/com/vrfusion/tracker/CodecDoctorStore.java \
+          app_src/com/vrfusion/tracker/CodecDoctorProbePolicy.java \
+          app_src/com/vrfusion/tracker/DecoderActivity.java \
+          app_src/com/vrfusion/tracker/PowerDiagnostics.java \
+          app_src/com/vrfusion/tracker/SensorRateTransition.java \
+          app_src/com/vrfusion/tracker/BestEffortWifiLock.java \
+          app_src/com/vrfusion/tracker/InstallIdentity.java \
+          app_src/com/vrfusion/tracker/ThermalGovernor.java \
+          app_src/com/vrfusion/tracker/ThermalAdvisoryWindow.java \
+          app_src/com/vrfusion/tracker/PlaybackFadeIn.java \
           app_src/com/vrfusion/tracker/VideoSession.java tests/android/*.java
         java -cp "$classes" com.vrfusion.tracker.AnnexBReaderTest
         java -cp "$classes" com.vrfusion.tracker.KvriPacketTest
+        java -cp "$classes" com.vrfusion.tracker.GyroFreshnessTest
+        java -cp "$classes" com.vrfusion.tracker.RotationSourceStatusTest
         java -cp "$classes" com.vrfusion.tracker.VideoSessionTest
         java -cp "$classes" com.vrfusion.tracker.PcTrackingLeaseTest
         java -cp "$classes" com.vrfusion.tracker.DiscoveryProtocolTest
@@ -255,6 +337,23 @@ jobs:
         java -cp "$classes" com.vrfusion.tracker.Hdr10PlusFrameTrackerTest
         java -cp "$classes" com.vrfusion.tracker.HevcAccessUnitTest
         java -cp "$classes" com.vrfusion.tracker.UpdateCheckerTest
+        java -cp "$classes" com.vrfusion.tracker.CodecDoctorCacheTest
+        java -cp "$classes" com.vrfusion.tracker.CodecDoctorStoreTest
+        java -cp "$classes" com.vrfusion.tracker.CodecDoctorProbePolicyTest
+        java -cp "$classes" com.vrfusion.tracker.DecoderActivityTest
+        java -cp "$classes" com.vrfusion.tracker.PowerDiagnosticsTest
+        java -cp "$classes" com.vrfusion.tracker.SensorRateTransitionTest
+        java -cp "$classes" com.vrfusion.tracker.BestEffortWifiLockTest
+        java -cp "$classes" com.vrfusion.tracker.ThermalGovernorTest
+        java -cp "$classes" com.vrfusion.tracker.ThermalAdvisoryWindowTest
+        java -cp "$classes" com.vrfusion.tracker.PlaybackFadeInTest
+        java -cp "$classes" com.vrfusion.tracker.InstallIdentityTest
+
+    - name: Test I1 diagnostic error catalog and I4 smoke harness without hardware
+      timeout-minutes: 2
+      run: |
+        python -B -m unittest discover -s tests -p test_error_catalog.py -v
+        python -B -m unittest discover -s tests -p test_smoke_harness_i4.py -v
 
     - name: Set up Android SDK packages
       shell: bash

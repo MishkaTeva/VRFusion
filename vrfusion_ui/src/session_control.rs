@@ -1,6 +1,8 @@
 //! Launch the normal session controller without blocking the egui frame.
 use std::io::{BufRead, BufReader, Read};
 use crate::audio_ui::Selection as AudioSelection;
+use crate::stage_telemetry;
+use crate::diagnostic::Code;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -39,6 +41,9 @@ pub enum Status {
     Idle,
     TimedOut,
     Failed,
+    Ended,
+    EndedWithError,
+    OwnerUnobserved,
 }
 
 #[derive(Debug)]
@@ -46,6 +51,7 @@ pub struct Outcome {
     pub operation: Operation,
     pub status: Status,
     pub detail: String,
+    pub diagnostic:Option<Code>,
 }
 
 pub fn run(
@@ -64,7 +70,7 @@ pub fn run_with_audio(
     phone_address: Option<String>,
     audio: AudioSelection,
 ) -> Receiver<Outcome> {
-    run_with_audio_timeout(root, operation, adb_serial, phone_address, audio, wait_limit(operation))
+    run_with_audio_timeout(root, operation, adb_serial, phone_address, audio, wait_limit(operation),None)
 }
 
 #[cfg(test)]
@@ -75,7 +81,12 @@ fn run_with_timeout(
     phone_address: Option<String>,
     timeout: Duration,
 ) -> Receiver<Outcome> {
-    run_with_audio_timeout(root, operation, adb_serial, phone_address, AudioSelection::default(), timeout)
+    run_with_audio_timeout(root, operation, adb_serial, phone_address, AudioSelection::default(), timeout,None)
+}
+
+pub fn run_owned_start(root:PathBuf,adb_serial:Option<String>,phone_address:Option<String>,audio:AudioSelection,
+    stages:stage_telemetry::Session)->Receiver<Outcome>{
+    run_with_audio_timeout(root,Operation::Start,adb_serial,phone_address,audio,START_WAIT_LIMIT,Some(stages))
 }
 
 fn run_with_audio_timeout(
@@ -85,12 +96,16 @@ fn run_with_audio_timeout(
     phone_address: Option<String>,
     audio: AudioSelection,
     timeout: Duration,
+    stages:Option<stage_telemetry::Session>,
 ) -> Receiver<Outcome> {
     let (tx, rx) = mpsc::channel();
     let error_tx = tx.clone();
     if let Err(error) = thread::Builder::new()
         .name("vrfusion-session".into())
         .spawn(move || {
+            // Only our explicit argument validator, not arbitrary OS InvalidInput,
+            // authorizes the canonical INVALID_INPUT code.
+            let invalid=invalid_start(operation,adb_serial.as_deref(),phone_address.as_deref(),&audio);
             let result = launch(
                 &root,
                 operation,
@@ -99,9 +114,11 @@ fn run_with_audio_timeout(
                 &audio,
             );
             match result {
-                Ok(child) => supervise(child, operation, timeout, tx),
+                Ok(child) => supervise(child, operation, timeout, tx,stages),
                 Err(error) => {
-                    let _ = tx.send(outcome(operation, Status::Failed, error.to_string()));
+                    let mut failure=outcome(operation,Status::Failed,error.to_string());
+                    if invalid{failure.diagnostic=Some(Code::InvalidInput);}
+                    let _ = tx.send(failure);
                 }
             }
         })
@@ -111,6 +128,9 @@ fn run_with_audio_timeout(
     rx
 }
 
+fn invalid_start(operation:Operation,adb_serial:Option<&str>,phone_address:Option<&str>,audio:&AudioSelection)->bool{
+    operation==Operation::Start&&([adb_serial,phone_address].into_iter().flatten().any(|s|s.starts_with('-'))||!audio.valid())
+}
 fn launch(
     root: &Path,
     operation: Operation,
@@ -179,11 +199,20 @@ fn launch(
 }
 
 fn outcome(operation: Operation, status: Status, detail: String) -> Outcome {
-    Outcome {
-        operation,
-        status,
-        detail,
-    }
+    let diagnostic=match status{
+        Status::TimedOut=>Some(Code::AckTimeout),
+        Status::Failed|Status::EndedWithError|Status::OwnerUnobserved=>Some(Code::Unknown),
+        _=>None,
+    };
+    Outcome {operation,status,detail,diagnostic}
+}
+pub(super) fn owned_exit_outcome(end:stage_telemetry::OwnedExit)->Outcome{
+    let status=match end{
+        stage_telemetry::OwnedExit::Clean=>Status::Ended,
+        stage_telemetry::OwnedExit::Failed=>Status::EndedWithError,
+        stage_telemetry::OwnedExit::Unobserved=>Status::OwnerUnobserved,
+    };
+    outcome(Operation::Start,status,String::new())
 }
 
 enum Stream {
@@ -324,7 +353,33 @@ fn deadline_exceeded(exit_observed: bool, now: Instant, deadline: Instant) -> bo
     !exit_observed && now >= deadline
 }
 
-fn supervise(mut child: Child, operation: Operation, timeout: Duration, result: Sender<Outcome>) {
+fn follow_owned_stages(mut child:Child,lines:Receiver<(bool,String)>,stages:stage_telemetry::Session){
+    let observed=loop{
+        match child.try_wait(){
+            Ok(Some(status))=>break Some(status),
+            Err(_)=>break None,
+            Ok(None)=>{},
+        }
+        match lines.recv_timeout(POLL){
+            Ok((true,line))=>stages.record(&line,stage_telemetry::ticks()),
+            Ok((false,_))|Err(RecvTimeoutError::Timeout)=>{},
+            Err(RecvTimeoutError::Disconnected)=>break None,
+        }
+    };
+    // EOF alone is not proof of process exit. Stop accepting records, reap the
+    // owned launcher on the worker, then publish only verified exit status.
+    stages.clear();
+    drop(lines);
+    let status=observed.or_else(||child.wait().ok());
+    let end=match status{
+        Some(s) if s.success()=>stage_telemetry::OwnedExit::Clean,
+        Some(_)=>stage_telemetry::OwnedExit::Failed,
+        None=>stage_telemetry::OwnedExit::Unobserved,
+    };
+    stages.finish(end);
+}
+
+fn supervise(mut child: Child, operation: Operation, timeout: Duration, result: Sender<Outcome>,stages:Option<stage_telemetry::Session>) {
     let (lines_tx, lines) = mpsc::sync_channel(128);
     let stdout_tx = lines_tx.clone();
     let started_readers = child
@@ -403,6 +458,9 @@ fn supervise(mut child: Child, operation: Operation, timeout: Duration, result: 
                         status,
                         log.detail(String::new()).trim().into(),
                     ));
+                    if status==Status::Started{
+                        if let Some(stages)=stages{follow_owned_stages(child,lines,stages);return;}
+                    }
                     drop(lines);
                     let _ = child.wait(); // The worker, not egui, reaps the actual session later.
                     return;
@@ -489,6 +547,192 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn owned_start_keeps_stage_pipe_and_clears_on_exit() {
+        let stub=Stub::new(r#"
+Write-Output 'VRFUSION_START status=accepted'
+Add-Type -Name Tick -Namespace StageTest -MemberDefinition '[System.Runtime.InteropServices.DllImport("kernel32.dll")] public static extern ulong GetTickCount64();'
+Write-Output 'VRFUSION_STAGE_OWNER_V1 ff 2'
+$t=[StageTest.Tick]::GetTickCount64()
+[Console]::Error.WriteLine("VRFUSION_STAGE_V1 ff 2 99 2 $t 9 9 9 9")
+Write-Output "VRFUSION_STAGE_V1 ff 2 3 2 $t 1 2 3 5"
+Start-Sleep -Milliseconds 1000
+"#);
+        let stage=stage_telemetry::Session::default();
+        let other=stage_telemetry::Session::default();
+        let rx=run_owned_start(stub.0.clone(),None,None,AudioSelection::default(),stage.clone());
+        assert_eq!(rx.recv_timeout(Duration::from_secs(15)).unwrap().status,Status::Started);
+        let deadline=Instant::now()+Duration::from_secs(10);
+        let snapshot=loop{
+            if let Some(s)=stage.snapshot(stage_telemetry::ticks()){break s;}
+            assert!(Instant::now()<deadline,"owned stdout record not received");
+            thread::sleep(POLL);
+        };
+        assert_eq!(snapshot.us,[1,2,3,5]);
+        assert!(other.snapshot(stage_telemetry::ticks()).is_none());
+        let deadline=Instant::now()+Duration::from_secs(2);
+        while stage.snapshot(stage_telemetry::ticks()).is_some(){
+            assert!(Instant::now()<deadline,"snapshot did not clear on child exit before TTL");
+            thread::sleep(POLL);
+        }
+    }
+
+    #[test]
+    fn actual_owned_launcher_end_is_distinct_from_start_acceptance(){
+        for (code,end,want,diag) in [
+            (0,stage_telemetry::OwnedExit::Clean,Status::Ended,None),
+            (7,stage_telemetry::OwnedExit::Failed,Status::EndedWithError,Some(Code::Unknown)),
+        ]{
+            let stub=Stub::new(&format!("Write-Output 'VRFUSION_START status=accepted'\nStart-Sleep -Milliseconds 500\nexit {code}"));
+            let owner=stage_telemetry::Session::default();
+            let rx=run_owned_start(stub.0.clone(),None,None,AudioSelection::default(),owner.clone());
+            let started=rx.recv_timeout(Duration::from_secs(15)).unwrap();
+            assert_eq!(started.status,Status::Started);
+            assert_eq!(started.diagnostic,None);
+            let deadline=Instant::now()+Duration::from_secs(5);
+            while owner.ended().is_none(){
+                assert!(Instant::now()<deadline,"owned process exit not published");
+                thread::sleep(POLL);
+            }
+            assert_eq!(owner.ended(),Some(end));
+            let finished=owned_exit_outcome(end);
+            assert_eq!(finished.status,want);
+            assert_eq!(finished.diagnostic,diag);
+            assert!(finished.detail.is_empty()); // no private log detail in terminal event
+            assert!(owner.snapshot(stage_telemetry::ticks()).is_none());
+        }
+        let immediate=Stub::new("Write-Output 'VRFUSION_START status=accepted'\nexit 0");
+        let owner=stage_telemetry::Session::default();
+        let rx=run_owned_start(immediate.0.clone(),None,None,AudioSelection::default(),owner.clone());
+        assert_eq!(rx.recv_timeout(Duration::from_secs(15)).unwrap().status,Status::Started);
+        let deadline=Instant::now()+Duration::from_secs(5);
+        while owner.ended().is_none(){assert!(Instant::now()<deadline);thread::sleep(POLL);}
+        assert_eq!(owner.ended(),Some(stage_telemetry::OwnedExit::Clean));
+    }
+
+    #[test]
+    fn closed_pipes_child_fixture(){
+        // Only the specifically spawned test process receives this unique gate.
+        let Some(gate)=std::env::var_os("VRFUSION_SYNTHETIC_EOF_GATE")else{return;};
+        let gate=PathBuf::from(gate);
+        assert!(gate.file_name().is_some_and(|s|s=="exit-gate"));
+        #[link(name="kernel32")]
+        extern "system"{
+            fn GetStdHandle(kind:u32)->*mut std::ffi::c_void;
+            fn CloseHandle(handle:*mut std::ffi::c_void)->i32;
+        }
+        println!("\nVRFUSION_START status=accepted");
+        std::io::Write::flush(&mut std::io::stdout()).unwrap();
+        std::io::Write::flush(&mut std::io::stderr()).unwrap();
+        // Native child owns these redirected standard handles; no PowerShell host
+        // or descendants can keep another copy alive.
+        let closed=unsafe{
+            let out=GetStdHandle((-11i32) as u32);
+            let err=GetStdHandle((-12i32) as u32);
+            let a=CloseHandle(out)!=0;
+            let b=CloseHandle(err)!=0;
+            a&&b
+        };
+        if !closed{std::process::exit(8);}
+        let deadline=Instant::now()+Duration::from_secs(12);
+        while !gate.exists()&&Instant::now()<deadline{thread::sleep(POLL);}
+        std::process::exit(7);
+    }
+
+    #[test]
+    fn actual_closed_pipes_do_not_prove_owned_process_exit(){
+        let stub=Stub::new("");
+        let mut child=Command::new(std::env::current_exe().unwrap())
+            .args(["--exact","session_control::tests::closed_pipes_child_fixture","--nocapture"])
+            .env("VRFUSION_SYNTHETIC_EOF_GATE",stub.0.join("exit-gate"))
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        let (tx,rx)=mpsc::sync_channel(128);
+        drain(child.stdout.take().unwrap(),Stream::Stdout,tx.clone()).unwrap();
+        drain(child.stderr.take().unwrap(),Stream::Stderr,tx).unwrap();
+        let mut accepted=false;
+        let deadline=Instant::now()+Duration::from_secs(8);
+        loop {
+            match rx.recv_timeout(POLL){
+                Ok((true,line)) if line=="VRFUSION_START status=accepted"=>accepted=true,
+                Ok(_)|Err(RecvTimeoutError::Timeout)=>{},
+                Err(RecvTimeoutError::Disconnected)=>break,
+            }
+            assert!(Instant::now()<deadline,"both OS pipes did not reach actual EOF");
+        }
+        assert!(accepted);
+        // This is a real process with both captured readers closed, but held alive by a gate file.
+        assert!(child.try_wait().unwrap().is_none(),"launcher already exited before pipe EOF check");
+        let owner=stage_telemetry::Session::default();
+        let tick=stage_telemetry::ticks();
+        owner.record("VRFUSION_STAGE_OWNER_V1 ff 2",tick);
+        owner.record(&format!("VRFUSION_STAGE_V1 ff 2 3 2 {tick} 1 2 3 5"),tick);
+        assert!(owner.snapshot(tick).is_some());
+        let observer=owner.clone();
+        let worker=thread::spawn(move||follow_owned_stages(child,rx,observer));
+        let deadline=Instant::now()+Duration::from_secs(1);
+        while owner.snapshot(stage_telemetry::ticks()).is_some(){
+            assert!(Instant::now()<deadline,"closed pipes did not clear stage snapshot");
+            thread::sleep(POLL);
+        }
+        assert!(owner.ended().is_none(),"pipe EOF falsely declared process exit");
+        fs::write(stub.0.join("exit-gate"),b"go").unwrap();
+        worker.join().unwrap();
+        assert_eq!(owner.ended(),Some(stage_telemetry::OwnedExit::Failed));
+        assert_eq!(owned_exit_outcome(owner.ended().unwrap()).diagnostic,Some(Code::Unknown));
+    }
+
+    #[test]
+    fn invalid_audio_start_is_rejected_without_spawn_but_stop_ignores_audio(){
+        let stub=Stub::new(r#"
+param([switch]$Stop)
+[IO.File]::WriteAllText((Join-Path $PSScriptRoot 'spawned'),'yes')
+if(!$Stop){exit 7}
+Write-Output 'VRFUSION_STOP status=stopped'
+exit 0
+"#);
+        let audio=AudioSelection{playback_endpoint:None,mic:false,mic_render_endpoint:Some("fixture".into())};
+        assert!(!audio.valid());
+        let out=run_with_audio(stub.0.clone(),Operation::Start,None,None,audio.clone()).recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(out.status,Status::Failed);assert_eq!(out.diagnostic,Some(Code::InvalidInput));
+        assert!(!stub.0.join("spawned").exists());
+        let out=run_with_audio(stub.0.clone(),Operation::Stop,None,None,audio).recv_timeout(Duration::from_secs(15)).unwrap();
+        assert_eq!(out.status,Status::Stopped);assert!(out.diagnostic.is_none());
+        assert!(stub.0.join("spawned").exists());
+    }
+
+    #[test]
+    fn runtime_codes_are_typed_and_never_derived_from_raw_detail(){
+        let stub=Stub::new("throw 'NVENC_INIT_FAILED secret-looking diagnostic text'");
+        let bad=stub.run(Operation::Start);
+        assert_eq!(bad.diagnostic,Some(Code::Unknown));
+        let invalid=run(stub.0.clone(),Operation::Start,Some("-Stop".into()),None)
+            .recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(invalid.diagnostic,Some(Code::InvalidInput));
+        let timeout=outcome(Operation::Start,Status::TimedOut,"DEVICE_REMOVED".into());
+        assert_eq!(timeout.diagnostic,Some(Code::AckTimeout));
+        for status in [Status::Started,Status::AlreadyRunning,Status::Stopped,Status::Idle,Status::Ended]{
+            assert!(outcome(Operation::Start,status,"any text".into()).diagnostic.is_none());
+        }
+    }
+
+    #[test]
+    fn already_running_does_not_adopt_stage_owner() {
+        let stub=Stub::new(r#"
+Write-Output 'VRFUSION_START status=already_running'
+Write-Output 'VRFUSION_STAGE_OWNER_V1 ff 2'
+Add-Type -Name Tick -Namespace StageTest -MemberDefinition '[System.Runtime.InteropServices.DllImport("kernel32.dll")] public static extern ulong GetTickCount64();'
+$t=[StageTest.Tick]::GetTickCount64()
+Write-Output "VRFUSION_STAGE_V1 ff 2 3 2 $t 1 2 3 5"
+exit 0
+"#);
+        let stage=stage_telemetry::Session::default();
+        let rx=run_owned_start(stub.0.clone(),None,None,AudioSelection::default(),stage.clone());
+        assert_eq!(rx.recv_timeout(Duration::from_secs(15)).unwrap().status,Status::AlreadyRunning);
+        assert!(stage.snapshot(stage_telemetry::ticks()).is_none());
+        assert!(stage.ended().is_none());
     }
 
     #[test]

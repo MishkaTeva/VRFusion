@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstring>
 #include <cstdint>
+#include "coordinate_frames.h"
 
 namespace vrfusion {
 constexpr int kMaxFloorAgeMs = 1000;
@@ -58,6 +59,25 @@ struct KinectFloorBasis {
         auto v=Vector(p,mirror); v.y+=distance+heightOffset; v.z-=centerZ; return v;
     }
 };
+
+// Anatomical role decisions and limb bases are always in the unmirrored room.
+// Keep the existing float basis math; typed inputs/outputs prevent accidental
+// mirrored frames, translation on vectors, and non-metre coordinates here.
+inline coordinates::TaggedVec3<coordinates::FloorRoom,coordinates::Metres>
+KinectUnmirroredRoomVector(const KinectFloorBasis& basis,
+        coordinates::TaggedVec3<coordinates::KinectCamera,coordinates::Metres> raw) {
+    const auto v=basis.Vector({static_cast<float>(raw.x),static_cast<float>(raw.y),
+        static_cast<float>(raw.z)},false);
+    return {v.x,v.y,v.z};
+}
+inline coordinates::TaggedPoint3<coordinates::FloorRoom,coordinates::Metres>
+KinectUnmirroredRoomPoint(const KinectFloorBasis& basis,
+        coordinates::TaggedPoint3<coordinates::KinectCamera,coordinates::Metres> raw,
+        float centerZ,float heightOffset) {
+    const auto v=basis.Point({static_cast<float>(raw.x),static_cast<float>(raw.y),
+        static_cast<float>(raw.z)},false,centerZ,heightOffset);
+    return {v.x,v.y,v.z};
+}
 
 // Recenter is a level-frame depth, before subtracting centerZ. Raw camera Z
 // disagrees as soon as the measured floor basis levels a tilted camera.
@@ -156,6 +176,76 @@ struct DepthCoverage {
     }
     int Percent(int third) const {
         return total[third] ? (100 * measured[third] + total[third]/2) / total[third] : -1;
+    }
+};
+
+// 3x3 (9-zone) IR depth quality summary for the existing 320x240 step-2 radar loop (E4 / O2).
+// Tracks valid, too-near, too-far, and zero-hole counts per zone without diagnosing causes.
+// Zone index: rowThird * 3 + colThird (0=top-left .. 8=bottom-right).
+struct DepthCoverageGrid3x3 {
+    static constexpr uint8_t kTopLow = 1;
+    static constexpr uint8_t kBottomLow = 2;
+    static constexpr uint8_t kLeftLow = 4;
+    static constexpr uint8_t kRightLow = 8;
+
+    int total[9]{}, measured[9]{}, tooNear[9]{}, tooFar[9]{}, zeroHole[9]{};
+
+    void Add(int column, int row, int mm) noexcept {
+        if (column < 0 || column >= 320 || row < 0 || row >= 240) return;
+        const int colThird = column * 3 / 320;
+        const int rowThird = row * 3 / 240;
+        const int zone = rowThird * 3 + colThird;
+        ++total[zone];
+        if (mm <= 0) {
+            ++zeroHole[zone];
+        } else if (mm < 450) {
+            ++tooNear[zone];
+        } else if (mm > 3800) {
+            ++tooFar[zone];
+        } else {
+            ++measured[zone];
+        }
+    }
+
+    int Percent(int zone) const noexcept {
+        if (zone < 0 || zone >= 9 || total[zone] == 0) return -1;
+        return (100 * measured[zone] + total[zone] / 2) / total[zone];
+    }
+
+    int RowCoveragePercent(int rowThird) const noexcept {
+        if (rowThird < 0 || rowThird >= 3) return -1;
+        int sumTotal = 0, sumMeasured = 0;
+        for (int c = 0; c < 3; ++c) {
+            const int z = rowThird * 3 + c;
+            sumTotal += total[z];
+            sumMeasured += measured[z];
+        }
+        return sumTotal ? (100 * sumMeasured + sumTotal / 2) / sumTotal : -1;
+    }
+
+    int ColCoveragePercent(int colThird) const noexcept {
+        if (colThird < 0 || colThird >= 3) return -1;
+        int sumTotal = 0, sumMeasured = 0;
+        for (int r = 0; r < 3; ++r) {
+            const int z = r * 3 + colThird;
+            sumTotal += total[z];
+            sumMeasured += measured[z];
+        }
+        return sumTotal ? (100 * sumMeasured + sumTotal / 2) / sumTotal : -1;
+    }
+
+    // Conservative low-coverage edge flags (unknown/-1 rows or cols never trigger false warnings).
+    uint8_t LowCoverageEdgeBits(int minPercent = 20) const noexcept {
+        uint8_t bits = 0;
+        const int top = RowCoveragePercent(0);
+        const int bot = RowCoveragePercent(2);
+        const int left = ColCoveragePercent(0);
+        const int right = ColCoveragePercent(2);
+        if (top >= 0 && top < minPercent) bits |= kTopLow;
+        if (bot >= 0 && bot < minPercent) bits |= kBottomLow;
+        if (left >= 0 && left < minPercent) bits |= kLeftLow;
+        if (right >= 0 && right < minPercent) bits |= kRightLow;
+        return bits;
     }
 };
 

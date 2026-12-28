@@ -1,9 +1,12 @@
 import hashlib
 import importlib.util
 import json
+import os
+import subprocess
 from pathlib import Path
 import tempfile
 import unittest
+from unittest import mock
 import xml.etree.ElementTree as ET
 import zipfile
 import re
@@ -13,6 +16,21 @@ spec = importlib.util.spec_from_file_location("package_pc", ROOT / "tools/releas
 pc = importlib.util.module_from_spec(spec)
 assert spec.loader
 spec.loader.exec_module(pc)
+
+
+def synthetic_pe(name, directories=16):
+    # Complete bounded headers only, deliberately not a loadable executable.
+    optional_size = 112 + directories * 8
+    header = bytearray(88 + optional_size + 40)
+    header[:2] = b"MZ"
+    header[60:64] = (64).to_bytes(4, "little")
+    header[64:70] = b"PE\0\0\x64\x86"
+    header[70:72] = (1).to_bytes(2, "little")  # section count
+    header[84:86] = optional_size.to_bytes(2, "little")
+    header[86:88] = (0x2022 if name.endswith(".dll") else 0x22).to_bytes(2, "little")
+    header[88:90] = (0x20b).to_bytes(2, "little")
+    header[196:200] = directories.to_bytes(4, "little")
+    return bytes(header)
 
 
 class ReleasePackage(unittest.TestCase):
@@ -39,11 +57,7 @@ class ReleasePackage(unittest.TestCase):
             # Manifest aliases cannot be used to smuggle arbitrary filenames:
             # use canonical relative staging names independent of directory spaces.
             name = name.replace(" ", "_")
-            header = bytearray(70)
-            header[:2] = b"MZ"
-            header[60:64] = (64).to_bytes(4, "little")
-            header[64:70] = b"PE\0\0\x64\x86"
-            data = bytes(header) + ("synthetic " + p).encode("ascii")
+            data = synthetic_pe(p) + ("synthetic " + p).encode("ascii")
             (self.stage / name).write_bytes(data)
             self.records.append({"path": p, "file": name, "sha256": hashlib.sha256(data).hexdigest()})
         self.manifest = self.stage / "artifacts.json"
@@ -54,6 +68,185 @@ class ReleasePackage(unittest.TestCase):
 
     def build(self, output=None, tag=None):
         return pc.package(self.repo, self.manifest, output or self.out, tag or ("v" + self.version))
+
+    def bundle_fixture(self):
+        manifest = self.repo / "app_src/AndroidManifest.xml"
+        manifest.write_text(f'<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.vrfusion.tracker" android:versionName="{self.version}" android:versionCode="20200"/>',
+                            encoding="utf-8")
+        apk = self.stage / "candidate.apk"
+        with zipfile.ZipFile(apk,"w") as archive:
+            archive.writestr("AndroidManifest.xml",b"synthetic manifest")
+            archive.writestr("classes.dex",b"synthetic dex")
+            archive.writestr("lib/arm64-v8a/libfixture.so",b"synthetic library")
+        actual = {"package":"com.vrfusion.tracker","version_name":self.version,"version_code":20200,
+                  "native_abis":["arm64-v8a"]}
+        bundle = {"schema":1,"tag":"v"+self.version,
+                  "pc_manifest":{"file":self.manifest.name,"sha256":pc.sha256_file(self.manifest)},
+                  "apk":{"file":apk.name,"sha256":pc.sha256_file(apk),**actual}}
+        bundle_path=self.stage/"bundle.json"
+        return apk,actual,bundle,bundle_path
+
+    def test_verify_bundle_no_writes_and_cross_artifact_identity(self):
+        apk,actual,bundle,bundle_path=self.bundle_fixture()
+        bundle_path.write_text(json.dumps(bundle),encoding="utf-8")
+        before={p.name:pc.sha256_file(p) for p in self.stage.iterdir() if p.is_file()}
+        inspected=[]
+        def inspect(path):
+            inspected.append(path)
+            return actual
+        result=pc.verify_bundle(self.repo,bundle_path,inspect)
+        self.assertEqual(inspected,[apk.resolve()])
+        self.assertEqual(result["pc_x64_count"],len(pc.BINARIES))
+        self.assertEqual(result["apk"],actual)
+        self.assertEqual(result["apk_sha256"],bundle["apk"]["sha256"])
+        self.assertEqual(before,{p.name:pc.sha256_file(p) for p in self.stage.iterdir() if p.is_file()})
+        self.assertEqual(list(self.out.iterdir()),[])
+
+    def test_verify_bundle_rejects_staged_binary_edit_during_apk_inspection(self):
+        apk,actual,bundle,bundle_path=self.bundle_fixture()
+        bundle_path.write_text(json.dumps(bundle),encoding="utf-8")
+        manifest_hash=pc.sha256_file(self.manifest)
+        apk_hash=pc.sha256_file(apk)
+        # Each of the seven binaries must be revalidated, even when its
+        # staging path, PE header, size, manifest and APK are unchanged.
+        for record in self.records:
+            with self.subTest(binary=record["path"]):
+                binary=self.stage/record["file"]
+                original=binary.read_bytes()
+                replacement=original[:-1]+bytes([original[-1]^1])
+                calls=[]
+                def inspect(path):
+                    calls.append(path)
+                    binary.write_bytes(replacement)
+                    return actual
+                try:
+                    with self.assertRaisesRegex(ValueError,"staged artifact SHA-256 mismatch"):
+                        pc.verify_bundle(self.repo,bundle_path,inspect)
+                    self.assertEqual(calls,[apk.resolve()])
+                    self.assertEqual(binary.read_bytes(),replacement)
+                    self.assertEqual(pc.sha256_file(self.manifest),manifest_hash)
+                    self.assertEqual(pc.sha256_file(apk),apk_hash)
+                    self.assertEqual(list(self.out.iterdir()),[])
+                finally:
+                    binary.write_bytes(original)
+
+    def test_verify_bundle_rejects_pc_manifest_edit_before_second_read(self):
+        apk,actual,bundle,bundle_path=self.bundle_fixture()
+        bundle_path.write_text(json.dumps(bundle),encoding="utf-8")
+        original=self.manifest.read_bytes()
+        def inspect(path):
+            self.assertEqual(path,apk.resolve())
+            self.manifest.write_bytes(original+b" ")
+            return actual
+        try:
+            with mock.patch.object(pc,"artifact_bytes",wraps=pc.artifact_bytes) as artifacts:
+                with self.assertRaisesRegex(ValueError,"bundle changed during verification"):
+                    pc.verify_bundle(self.repo,bundle_path,inspect)
+                artifacts.assert_called_once_with(self.manifest.resolve())
+            self.assertEqual(self.manifest.read_bytes(),original+b" ")
+            self.assertEqual(list(self.out.iterdir()),[])
+        finally:
+            self.manifest.write_bytes(original)
+
+    def test_verify_bundle_declared_and_actual_mismatches(self):
+        apk,actual,original,bundle_path=self.bundle_fixture()
+        for kind in ("apk_hash","pc_hash","pc_binary_hash","tag","schema","apk_path","package",
+                     "version","version_code","bool_code","abi_duplicate","abi_unsorted","actual_package",
+                     "actual_version","actual_code","actual_abi","change_during_inspection","duplicate_key"):
+            with self.subTest(kind=kind):
+                bundle=json.loads(json.dumps(original)); observed=dict(actual)
+                if kind=="apk_hash": bundle["apk"]["sha256"]="0"*64
+                if kind=="pc_hash": bundle["pc_manifest"]["sha256"]="0"*64
+                if kind=="pc_binary_hash":
+                    self.records[0]["sha256"]="0"*64;self.write_manifest()
+                    bundle["pc_manifest"]["sha256"]=pc.sha256_file(self.manifest)
+                if kind=="tag": bundle["tag"]="v9.9.9"
+                if kind=="schema": bundle["schema"]=True
+                if kind=="apk_path": bundle["apk"]["file"]="../candidate.apk"
+                if kind=="package": bundle["apk"]["package"]="com.other.app"
+                if kind=="version": bundle["apk"]["version_name"]="9.9.9"
+                if kind=="version_code": bundle["apk"]["version_code"]=1
+                if kind=="bool_code": bundle["apk"]["version_code"]=True
+                if kind=="abi_duplicate": bundle["apk"]["native_abis"]=["arm64-v8a","arm64-v8a"]
+                if kind=="abi_unsorted": bundle["apk"]["native_abis"]=["x86_64","arm64-v8a"]
+                if kind=="actual_package": observed["package"]="com.other.app"
+                if kind=="actual_version": observed["version_name"]="9.9.9"
+                if kind=="actual_code": observed["version_code"]=1
+                if kind=="actual_abi": observed["native_abis"]=[]
+                apk_bytes=apk.read_bytes()
+                text=json.dumps(bundle)
+                if kind=="duplicate_key": text=text.replace('"schema": 1','"schema": 1, "schema": 1')
+                bundle_path.write_text(text,encoding="utf-8")
+                def inspect(path):
+                    if kind=="change_during_inspection": path.write_bytes(b"changed")
+                    return observed
+                try:
+                    with self.assertRaises((ValueError,FileNotFoundError)):
+                        pc.verify_bundle(self.repo,bundle_path,inspect)
+                finally:
+                    if kind=="change_during_inspection": apk.write_bytes(apk_bytes)
+                    if kind=="pc_binary_hash":
+                        self.records[0]["sha256"]=pc.sha256_file(self.stage/self.records[0]["file"]);self.write_manifest()
+                self.assertEqual(list(self.out.iterdir()),[])
+
+    def test_apk_metadata_actual_badging_shape_and_zip_abi(self):
+        apk,actual,_,_=self.bundle_fixture()
+        badging=(f"package: name='com.vrfusion.tracker' versionCode='20200' versionName='{self.version}' "
+                 "platformBuildVersionName='14' platformBuildVersionCode='34'\nsdkVersion:'24'\n")
+        self.assertEqual(pc.apk_metadata(badging,apk),actual)
+        for invalid in ("",badging+badging,badging.replace("20200","0"),badging.replace("20200","2147483648")):
+            with self.assertRaises(ValueError): pc.apk_metadata(invalid,apk)
+        with zipfile.ZipFile(apk,"a") as archive:
+            archive.writestr("lib/../libfixture.so",b"invalid ABI")
+        with self.assertRaises(ValueError): pc.apk_metadata(badging,apk)
+
+    def test_apk_requires_nonempty_primary_dex_and_manifest(self):
+        apk,actual,_,_=self.bundle_fixture()
+        badging=(f"package: name='com.vrfusion.tracker' versionCode='20200' versionName='{self.version}' "
+                 "platformBuildVersionName='14'\n")
+        for missing in ("classes.dex","AndroidManifest.xml"):
+            for empty in (False,True):
+                with self.subTest(missing=missing,empty=empty):
+                    with zipfile.ZipFile(apk,"w") as archive:
+                        for name in ("classes.dex","AndroidManifest.xml"):
+                            if name != missing: archive.writestr(name,b"fixture")
+                            elif empty: archive.writestr(name,b"")
+                    with self.assertRaises(ValueError): pc.apk_metadata(badging,apk)
+
+    def test_java_home_fallback_and_unavailable_verifier(self):
+        home=self.stage/"jdk"
+        binary=home/"bin"/("java.exe" if os.name=="nt" else "java")
+        binary.parent.mkdir(parents=True)
+        binary.write_bytes(b"fixture launcher never executed")
+        with mock.patch.object(pc.shutil,"which",return_value=None),mock.patch.dict(os.environ,{"JAVA_HOME":str(home)}):
+            self.assertEqual(pc.java_launcher(),str(binary.resolve()))
+            binary.unlink()
+            with self.assertRaises(pc.VerifierUnavailable): pc.java_launcher()
+        with mock.patch.object(pc.shutil,"which",return_value=None),mock.patch.dict(os.environ,{"JAVA_HOME":"relative-jdk"}):
+            with self.assertRaises(pc.VerifierUnavailable): pc.java_launcher()
+
+    def test_verifier_availability_distinct_from_apk_rejection(self):
+        apk,actual,_,_=self.bundle_fixture()
+        sdk=self.stage/"sdk"
+        for name in ("build-tools/34.0.0/aapt2"+(".exe" if os.name=="nt" else ""),
+                     "build-tools/34.0.0/lib/apksigner.jar"):
+            file=sdk/name
+            file.parent.mkdir(parents=True,exist_ok=True)
+            file.write_bytes(b"fixture never executed")
+        result=lambda code,stdout=b"":subprocess.CompletedProcess([],code,stdout=stdout)
+        badging=(f"package: name='com.vrfusion.tracker' versionCode='20200' versionName='{self.version}'\n").encode()
+        with mock.patch.object(pc,"java_launcher",return_value="fixture-java"):
+            for codes in ([1],[0,1]):
+                with self.subTest(codes=codes),mock.patch.object(pc,"run_verifier",side_effect=[result(c) for c in codes]):
+                    with self.assertRaises(pc.VerifierUnavailable): pc.inspect_apk(apk,sdk)
+            for codes in ([0,0,1],[0,0,0,1]):
+                with self.subTest(codes=codes),mock.patch.object(pc,"run_verifier",side_effect=[result(c) for c in codes]):
+                    with self.assertRaises(pc.InvalidApk): pc.inspect_apk(apk,sdk)
+            with mock.patch.object(pc,"run_verifier",side_effect=[result(0),result(0),result(0),result(0,badging)]):
+                self.assertEqual(pc.inspect_apk(apk,sdk),actual)
+        with self.assertRaises(pc.VerifierUnavailable): pc.inspect_apk(apk,sdk/"missing")
+        with mock.patch.object(pc.subprocess,"run",side_effect=FileNotFoundError):
+            with self.assertRaises(pc.VerifierUnavailable): pc.run_verifier(["fixture"])
 
     def test_exact_reproducible_payload_excludes_private_files(self):
         (self.repo / "vrfusion_ui_cfg.json").write_text("private fixture", encoding="utf-8")
@@ -92,6 +285,67 @@ class ReleasePackage(unittest.TestCase):
                 with self.assertRaises((ValueError, FileNotFoundError)):
                     self.build()
                 self.assertEqual(list(self.out.iterdir()), [])
+
+    def test_pe_header_sanity_accepts_complete_role_headers(self):
+        # Stage aliases end in .bin, so role must follow the logical path.
+        for record in self.records:
+            with self.subTest(binary=record["path"]):
+                binary = self.stage / record["file"]
+                data = synthetic_pe(record["path"], directories=0)
+                binary.write_bytes(data)
+                record["sha256"] = hashlib.sha256(data).hexdigest()
+        self.write_manifest()
+        self.assertEqual(pc.artifact_bytes(self.manifest),
+                         {r["path"]: (self.stage / r["file"]).read_bytes() for r in self.records})
+
+    def test_pe_header_sanity_rejects_rehashed_malformed_headers(self):
+        def changed(data, offset, width, value):
+            return data[:offset] + value.to_bytes(width, "little") + data[offset+width:]
+
+        # Exercise both roles and require the structural error, not SHA mismatch.
+        for suffix in (".dll", ".exe"):
+            record = next(r for r in self.records if r["path"].endswith(suffix))
+            binary = self.stage / record["file"]
+            original = binary.read_bytes()
+            old_hash = record["sha256"]
+            valid = synthetic_pe(record["path"])
+            flags = int.from_bytes(valid[86:88], "little")
+            malformed = {
+                "short_dos": valid[:63],
+                "bad_mz": b"NZ" + valid[2:],
+                "offset_before_dos_end": changed(valid, 60, 4, 63),
+                "offset_beyond_file": changed(valid, 60, 4, 0xffffffff),
+                "short_signature": valid[:67],
+                "old_minimal_pe": valid[:70],
+                "short_coff": valid[:87],
+                "bad_signature": changed(valid, 64, 4, 0),
+                "wrong_machine": changed(valid, 68, 2, 0x14c),
+                "zero_sections": changed(valid, 70, 2, 0),
+                "oversized_sections": changed(valid, 70, 2, 0xffff),
+                "not_executable": changed(valid, 86, 2, flags & ~2),
+                "wrong_dll_role": changed(valid, 86, 2, flags ^ 0x2000),
+                "pe32_magic": changed(valid, 88, 2, 0x10b),
+                "wrong_magic": changed(valid, 88, 2, 0),
+                "short_optional_declared": changed(valid, 84, 2, 111),
+                "oversized_optional_declared": changed(valid, 84, 2, 0xffff),
+                "truncated_optional": valid[:327],
+                "too_many_directories": changed(valid, 196, 4, 17),
+                "huge_directory_count": changed(valid, 196, 4, 0xffffffff),
+                "partial_section_header": valid[:-1],
+            }
+            try:
+                for kind, data in malformed.items():
+                    with self.subTest(role=suffix, kind=kind):
+                        binary.write_bytes(data)
+                        record["sha256"] = hashlib.sha256(data).hexdigest()
+                        self.write_manifest()
+                        with self.assertRaisesRegex(ValueError, "staged binary is not a Windows x64 PE"):
+                            pc.artifact_bytes(self.manifest)
+                        self.assertEqual(list(self.out.iterdir()), [])
+            finally:
+                binary.write_bytes(original)
+                record["sha256"] = old_hash
+                self.write_manifest()
 
     def test_tag_and_android_version_guard(self):
         with self.assertRaises(ValueError):

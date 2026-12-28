@@ -31,6 +31,40 @@ final class VideoWorker extends VideoSession {
     private boolean peerHdr10Plus; // decoder-thread snapshot per TCP peer
     private VideoPreference peerPreference;
     private volatile PeerOutput peerOutput;
+    private static final java.util.concurrent.atomic.AtomicLong STATS_GENERATION=new java.util.concurrent.atomic.AtomicLong();
+    private static final class StatsPeer {
+        final long id;
+        final java.util.function.BooleanSupplier valid;
+        final boolean localOnly;
+        StatsPeer(long id,java.util.function.BooleanSupplier valid,boolean localOnly){this.id=id;this.valid=valid;this.localOnly=localOnly;}
+    }
+    private volatile StatsPeer statsPeer;
+    private volatile DecoderActivity.Window currentStats;
+    private static final DecoderActivity.GateLog ACTIVITY_GATE_LOG = new DecoderActivity.GateLog();
+    private static void logActivityGate(DecoderActivity.GateReason reason) {
+        if (ACTIVITY_GATE_LOG.shouldLog(reason)) {
+            try { Log.i(TAG, "decoder_activity_gate=" + reason.name()); } catch (RuntimeException ignored) {}
+        }
+    }
+    String decoderActivityStatus(long now){
+        StatsPeer peer=statsPeer;
+        DecoderActivity.Window window=currentStats;
+        if(stopped()){logActivityGate(DecoderActivity.GateReason.WORKER_STOPPED);return "";}
+        if(peer==null){logActivityGate(DecoderActivity.GateReason.NO_STATS_PEER);return "";}
+        if(peer.id!=connectedPeer){logActivityGate(DecoderActivity.GateReason.PEER_CHANGED);return "";}
+        if(!peer.valid.getAsBoolean()){logActivityGate(DecoderActivity.GateReason.PEER_INVALID);return "";}
+        if(window==null||window.peer!=peer.id){logActivityGate(DecoderActivity.GateReason.NO_WINDOW);return "";}
+        DecoderActivity.Sample sample=window.currentForPeer(peer.id);
+        if(sample==null){logActivityGate(DecoderActivity.GateReason.NO_SAMPLE_YET);return "";}
+        String field=sample.field(now,peer.localOnly);
+        if(field.isEmpty()){logActivityGate(DecoderActivity.GateReason.SAMPLE_EXPIRED);return "";}
+        if(statsPeer==peer&&currentStats==window&&window.current()==sample&&connectedPeer==peer.id&&
+                !stopped()&&peer.valid.getAsBoolean()){
+            logActivityGate(DecoderActivity.GateReason.PUBLISHED_OK);
+            return field;
+        }
+        return "";
+    }
 
     VideoWorker(MainActivity activity, Surface surface, int port, String initialMime) {
         super(initialMime);
@@ -61,6 +95,9 @@ final class VideoWorker extends VideoSession {
                         client.configureBlocking(false);
                         client.register(selector, SelectionKey.OP_READ);
                         connectedPeer = ++sequence;
+                        java.net.InetAddress source=client.socket().getInetAddress();
+                        java.util.function.BooleanSupplier binding=VRFusionService.bindVideoTelemetryPeer(source);
+                        statsPeer=binding==null?null:new StatsPeer(connectedPeer,binding,source.isLoopbackAddress());
                         Log.i(TAG, "Video stream connected, receiveBuffer=" + client.socket().getReceiveBufferSize());
                         if (!deliver(CONNECT)) return;
                         announced = true;
@@ -130,6 +167,8 @@ final class VideoWorker extends VideoSession {
                         error("TCP client", e);
                     } finally {
                         connectedPeer = 0;
+                        statsPeer=null;
+                        currentStats=null;
                         lastPacketTime = 0;
                         if (announced && !stopped()) deliver(EOF);
                     }
@@ -166,9 +205,12 @@ final class VideoWorker extends VideoSession {
     }
 
     boolean hasRecentOutput(long now) {
+        return hasRecentOutputAfter(connectedPeer, now, -1L);
+    }
+
+    boolean hasRecentOutputAfter(long peer, long now, long after) {
         PeerOutput output = peerOutput;
-        long peer = connectedPeer;
-        return output != null && output.recent(peer, now) && connectedPeer == peer;
+        return output != null && connectedPeer == peer && output.recentAfter(peer, now, after) && connectedPeer == peer;
     }
 
     private long currentPeerId() {
@@ -273,6 +315,7 @@ final class VideoWorker extends VideoSession {
         @Override public void lostNal() { assembler.lostNal(); }
         @Override public long outputPollMillis() { return VideoSession.outputPollMillis(config.fps); }
         @Override public void drain() { if (decoder != null) decoder.drain(); }
+        @Override public void onPeerConnected() { if (decoder != null) decoder.onPeerConnected(); }
         @Override public void complete(byte[] data,int length,boolean idr,boolean headers,int hdr) {
             // The assembler always invokes the extended method below.
         }
@@ -338,6 +381,10 @@ final class VideoWorker extends VideoSession {
 
     private final class AndroidDecoder implements Decoder, DecodedOutputDrain.CodecOutput {
         private final MediaCodec codec;
+        private final boolean completeHevcAu;
+        private StatsPeer diagnosticPeer;
+        private DecoderActivity.Window diagnostic;
+        private boolean diagnosticAttached;
         private final boolean hevc;
         private final HevcAccessUnit legacyAu;
         private final Hdr10PlusFrameTracker hdrFrameTracker;
@@ -371,6 +418,8 @@ final class VideoWorker extends VideoSession {
             this.codec = codec;
             this.hevc = hevc;
             this.dolby = dolby;
+            this.completeHevcAu = completeHevcAu;
+            attachDiagnosticWindow();
             this.outputPollMillis = VideoSession.outputPollMillis(refresh);
             hdrFrameTracker = explicitHdrPlus ? new Hdr10PlusFrameTracker() : null;
             auRecovery = completeHevcAu ? new HevcAccessUnit.Recovery() : null;
@@ -408,7 +457,7 @@ final class VideoWorker extends VideoSession {
             }
             if (stopped()) return;
             if (index < 0) {
-                if (picture) inputTimeouts++;
+                if (picture) {inputTimeouts++; DecoderActivity.Window w=attachedDiagnostic(); if(w!=null)w.timeout(SystemClock.elapsedRealtime());}
                 return;
             }
             ByteBuffer input = codec.getInputBuffer(index);
@@ -416,7 +465,7 @@ final class VideoWorker extends VideoSession {
             if (input == null || input.remaining() < length) {
                 if (!stopped()) {
                     codec.queueInputBuffer(index, 0, 0, 0L, 0);
-                    if (picture) inputTooLarge++;
+                    if (picture) {inputTooLarge++; DecoderActivity.Window w=attachedDiagnostic(); if(w!=null)w.tooLarge(SystemClock.elapsedRealtime());}
                 }
                 return;
             }
@@ -428,9 +477,44 @@ final class VideoWorker extends VideoSession {
                 long pts = nextPts();
                 codec.queueInputBuffer(index, 0, length, pts, flags);
                 inputSubmittedSinceDrain = true;
-                if (picture) queuedPictures++;
+                if (picture) {queuedPictures++; DecoderActivity.Window w=attachedDiagnostic(); if(w!=null)w.input(SystemClock.elapsedRealtime());}
                 hdr10PlusSeiQueued += hdrMessages;
             }
+        }
+
+        @Override public void onPeerConnected() {
+            attachDiagnosticWindow();
+        }
+
+        private void attachDiagnosticWindow() {
+            if (diagnosticAttached || stopped()) return;
+            StatsPeer peer = statsPeer;
+            if (peer == null || peer.id == 0L || peer.id != connectedPeer
+                    || currentPeerId() != peer.id || !peer.valid.getAsBoolean()) return;
+            final long stamp = SystemClock.elapsedRealtimeNanos();
+            DecoderActivity.Window fresh = new DecoderActivity.Window(
+                    STATS_GENERATION.updateAndGet(v -> Math.max(v + 1, stamp)),
+                    peer.id, completeHevcAu);
+            if (!stopped() && statsPeer == peer && peer.id == connectedPeer
+                    && currentPeerId() == peer.id && peer.valid.getAsBoolean()) {
+                diagnosticPeer = peer;
+                diagnostic = fresh;
+                diagnosticAttached = true;
+                currentStats = fresh;
+            }
+        }
+
+        private DecoderActivity.Window attachedDiagnostic() {
+            StatsPeer peer = diagnosticPeer;
+            DecoderActivity.Window window = diagnostic;
+            if (window == null || peer == null) return null;
+            if (stopped() || statsPeer != peer || currentStats != window
+                    || peer.id != connectedPeer || currentPeerId() != peer.id) {
+                window.invalidate();
+                if (currentStats == window) currentStats = null;
+                return null;
+            }
+            return window;
         }
 
         @Override public void lostNal() {
@@ -443,6 +527,8 @@ final class VideoWorker extends VideoSession {
             // On a dropped reference AU, revoke pending output and await a real IDR
             // plus its original repeated parameter sets (no invented configuration).
             if (flush && !stopped()) {
+                DecoderActivity.Window w = attachedDiagnostic();
+                if (w != null) w.invalidate();
                 codec.flush();
                 if (hdrFrameTracker != null) hdrFrameTracker.clear();
             }
@@ -467,6 +553,8 @@ final class VideoWorker extends VideoSession {
             if (index < 0) {
                 inputTimeouts++;
                 recoverLegacyAu(false);
+                DecoderActivity.Window w = attachedDiagnostic();
+                if (w != null) w.timeout(SystemClock.elapsedRealtime());
                 return false;
             }
             ByteBuffer input = codec.getInputBuffer(index);
@@ -474,6 +562,8 @@ final class VideoWorker extends VideoSession {
             if (input == null || input.remaining() < length) {
                 inputTooLarge++;
                 recoverLegacyAu(true); // flush returns the held buffer, do not queue an empty frame
+                DecoderActivity.Window w = attachedDiagnostic();
+                if (w != null) w.tooLarge(SystemClock.elapsedRealtime());
                 return false;
             }
             input.put(data, 0, length);
@@ -484,6 +574,8 @@ final class VideoWorker extends VideoSession {
                 if (hdrFrameTracker != null) hdrFrameTracker.record(pts, hdr);
                 auRecovery.submitted();
                 queuedPictures++;
+                DecoderActivity.Window w = attachedDiagnostic();
+                if (w != null) w.input(SystemClock.elapsedRealtime());
                 hdr10PlusSeiQueued += hdr;
                 return true;
             }
@@ -517,6 +609,15 @@ final class VideoWorker extends VideoSession {
                 if (++rendered == 1 || rendered % 120 == 0) {
                     Log.i(TAG, "Submitted frame #" + rendered + " to SurfaceView");
                 }
+            }
+            DecoderActivity.Window window = attachedDiagnostic();
+            if (window != null && diagnosticPeer.valid.getAsBoolean()) {
+                long observed = SystemClock.elapsedRealtime();
+                window.outputs(observed, outputDrain.readyFrames(), renderedOutputThisDrain ? outputDrain.coalescedFrames() : 0, renderedOutputThisDrain);
+                window.publish(observed);
+            } else if (window != null) {
+                window.invalidate();
+                if (currentStats == window) currentStats = null;
             }
             if (sampleFrom != 0 && !stopped()) reportVideoSample();
         }
@@ -668,6 +769,11 @@ final class VideoWorker extends VideoSession {
         }
 
         @Override public void close() {
+            DecoderActivity.Window window = diagnostic;
+            if (window != null) {
+                window.invalidate();
+                if (currentStats == window) currentStats = null;
+            }
             try { codec.stop(); }
             catch (RuntimeException e) { error("codec stop", e); }
             finally { release(codec); }

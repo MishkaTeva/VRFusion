@@ -42,9 +42,15 @@ function Read-RenderCapFile([string]$Path) {
     return @{ Json=$json; Text=$text; Present=$present; Value=$value }
 }
 
+# Pure managed compilation only. Do this before the short Android lease;
+# opening the actual OpenVR runtime remains behind the existing phone gate.
+function Initialize-VrfusionRenderCapApiType {
+    if (!('VrfusionRenderSettings' -as [type])) { Add-Type -Path (Join-Path $PSScriptRoot 'SteamVR_Render_Settings.cs') }
+}
+
 function Open-RenderCapApi($Paths) {
     if (!(Get-Process -Name 'vrserver' -ErrorAction SilentlyContinue)) { return }
-    if (!('VrfusionRenderSettings' -as [type])) { Add-Type -Path (Join-Path $PSScriptRoot 'SteamVR_Render_Settings.cs') }
+    Initialize-VrfusionRenderCapApiType
     return [VrfusionRenderSettings]::new($Paths.Dll)
 }
 

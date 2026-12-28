@@ -6,6 +6,10 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.Socket;
 import java.net.SocketTimeoutException;
+import java.nio.ByteBuffer;
+import java.nio.CharBuffer;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.util.function.LongSupplier;
 import java.util.function.BooleanSupplier;
@@ -73,6 +77,92 @@ final class TcpCommandLine {
     static String commandBody(String line) {
         String msg=line.trim();
         return msg.startsWith("CMD:")?msg.substring(4).trim():msg;
+    }
+
+    /** One UDP datagram is one complete command, never a partial TCP line.
+     * The receiver supplies MAX_BYTES+1 capacity so a truncated oversized
+     * datagram is distinguishable from a valid command at the byte limit. */
+    static String decodeDatagram(byte[] bytes,int offset,int length){
+        if(bytes==null||offset<0||length<=0||length>MAX_BYTES
+                ||offset>bytes.length||length>bytes.length-offset)return null;
+        final String text;
+        try {
+            text=decodeUtf8(bytes,offset,length);
+        } catch(CharacterCodingException invalid){return null;}
+        int end=singleCommandEnd(text);
+        if(!printableCommand(text,end))return null;
+        String command=commandBody(text.substring(0,end));
+        return command.isEmpty()?null:command;
+    }
+
+    /** Legacy ADB broadcast String ingress. Bound UTF-16 work before strict
+     * encoding; count actual UTF-8 bytes including any terminal framing.
+     * Unlike UDP, this never normalizes CMD: or grants lease semantics. */
+    static String validateBroadcastCommand(String text){
+        if(text==null||text.isEmpty()||text.length()>MAX_BYTES)return null;
+        try {
+            if(StandardCharsets.UTF_8.newEncoder()
+                    .onMalformedInput(CodingErrorAction.REPORT)
+                    .onUnmappableCharacter(CodingErrorAction.REPORT)
+                    .encode(CharBuffer.wrap(text)).remaining()>MAX_BYTES)return null;
+        } catch(CharacterCodingException invalid){return null;}
+        int end=singleCommandEnd(text);
+        if(!printableCommand(text,end))return null;
+        String command=text.substring(0,end).trim();
+        return command.isEmpty()?null:command;
+    }
+
+    private static int singleCommandEnd(String text){
+        int end=text.length();
+        // Preserve the old ordinary single-command CR, LF or CRLF suffix.
+        if(end>0&&text.charAt(end-1)=='\n'){
+            --end;if(end>0&&text.charAt(end-1)=='\r')--end;
+        }else if(end>0&&text.charAt(end-1)=='\r')--end;
+        return end;
+    }
+
+    private static String decodeUtf8(byte[] bytes,int offset,int length)throws CharacterCodingException{
+        return StandardCharsets.UTF_8.newDecoder()
+                .onMalformedInput(CodingErrorAction.REPORT)
+                .onUnmappableCharacter(CodingErrorAction.REPORT)
+                .decode(ByteBuffer.wrap(bytes,offset,length)).toString();
+    }
+
+    // All command ingresses reject malformed contents before trim or dispatch.
+    // Framing is still transport-specific: TCP removes its delimiter in Reader.
+    private static boolean printableCommand(String text,int end){
+        for(int i=0;i<end;){
+            int c=text.codePointAt(i);i+=Character.charCount(c);
+            int type=Character.getType(c);
+            if((Character.isISOControl(c)&&c!='\t')||type==Character.LINE_SEPARATOR
+                    ||type==Character.PARAGRAPH_SEPARATOR||type==Character.FORMAT)return false;
+        }
+        return true;
+    }
+
+    /** Exactly one explicit boolean argument; malformed does not mean false. */
+    static Boolean booleanArgument(String[] parts) {
+        if(parts==null||parts.length!=2||parts[1]==null)return null;
+        String value=parts[1];
+        if("1".equals(value)||"true".equalsIgnoreCase(value))return Boolean.TRUE;
+        if("0".equals(value)||"false".equalsIgnoreCase(value))return Boolean.FALSE;
+        return null;
+    }
+
+    /** Single numeric argument, with the original Java parsing and range
+     * semantics. The command-specific clamping/gates remain at the caller. */
+    static Float finiteFloatArgument(String[] parts) {
+        if(parts==null||parts.length!=2||parts[1]==null)return null;
+        try {
+            float value=Float.parseFloat(parts[1]);
+            return Float.isNaN(value)||Float.isInfinite(value)?null:value;
+        } catch(NumberFormatException invalid){return null;}
+    }
+
+    static Integer integerArgument(String[] parts) {
+        if(parts==null||parts.length!=2||parts[1]==null)return null;
+        try {return Integer.parseInt(parts[1]);}
+        catch(NumberFormatException invalid){return null;}
     }
 
     static boolean routesLease(String command) {
@@ -173,6 +263,11 @@ final class TcpCommandLine {
         private boolean skipLf,terminated;
         Reader(InputStream input){this.input=input;}
         boolean terminated(){return terminated;}
+        private String decodeLine(int length)throws IOException{
+            String text=decodeUtf8(line,0,length);
+            if(!printableCommand(text,text.length()))throw new IOException("Invalid command contents");
+            return text;
+        }
         String read(Timeout timeout,LongSupplier now,long deadline,boolean requireDelimiter)throws IOException {
             int length=0;
             terminated=false;
@@ -186,7 +281,7 @@ final class TcpCommandLine {
                     if(count<0){
                         if(length==0)return null;
                         if(requireDelimiter)throw new EOFException("Incomplete command");
-                        return new String(line,0,length,StandardCharsets.UTF_8);
+                        return decodeLine(length);
                     }
                     start=0;end=count;
                 }
@@ -196,7 +291,7 @@ final class TcpCommandLine {
                     if(c=='\r'||c=='\n'){
                         if(now.getAsLong()>=deadline)throw new SocketTimeoutException("Command deadline expired");
                         skipLf=c=='\r';terminated=true;
-                        return new String(line,0,length,StandardCharsets.UTF_8);
+                        return decodeLine(length);
                     }
                     if(length==line.length)throw new IOException("Command exceeds byte limit");
                     line[length++]=c;

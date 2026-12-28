@@ -1,0 +1,44 @@
+package com.vrfusion.tracker;
+
+public final class ThermalAdvisoryWindowTest {
+    private static void eq(ThermalAdvisoryWindow.Advice actual, ThermalAdvisoryWindow.Advice expected) {
+        if (actual != expected) throw new AssertionError(actual + " != " + expected);
+    }
+    private static PowerDiagnostics.Sample s(long at, boolean fresh, Float h, int temp, PowerDiagnostics.Thermal os) {
+        return new PowerDiagnostics.Sample(temp, 4000, 1, null, null, os, h, at, fresh);
+    }
+    public static void main(String[] args) {
+        final PowerDiagnostics.Thermal none = PowerDiagnostics.Thermal.NONE;
+        final int absent = Integer.MIN_VALUE;
+        final ThermalAdvisoryWindow.Advice pending = ThermalAdvisoryWindow.Advice.PENDING;
+        ThermalAdvisoryWindow g = new ThermalAdvisoryWindow();
+        eq(g.observe(s(0, true, 0.8f, 410, none), 0), pending);
+        eq(g.observe(s(1000, false, 1.1f, 410, none), 1000), ThermalAdvisoryWindow.Advice.WAIT);
+        eq(g.observe(s(0, true, 0.8f, 410, none), 1000), ThermalAdvisoryWindow.Advice.WAIT);
+        eq(g.observe(s(9999, true, 0.8f, 410, none), 9999), ThermalAdvisoryWindow.Advice.WAIT);
+        eq(g.observe(s(10000, true, 0.8f, 410, none), 10000), pending);
+        eq(g.observe(s(20000, true, 0.8f, 410, none), 20000), ThermalAdvisoryWindow.Advice.WARM);
+        // Missing and stale evidence must never fabricate a new healthy/critical sensor observation.
+        eq(g.observe(s(30000, true, Float.NaN, absent, none), 30000), ThermalAdvisoryWindow.Advice.UNKNOWN);
+        eq(g.observe(s(40000, true, null, 440, none), 40000), pending);
+        eq(g.observe(s(50000, true, null, 440, none), 50000), pending);
+        eq(g.observe(s(60000, true, null, 440, none), 60000), ThermalAdvisoryWindow.Advice.HOT);
+        eq(g.observe(s(70000, true, 0.2f, 320, none), 85001), ThermalAdvisoryWindow.Advice.UNKNOWN);
+        eq(g.observe(s(80000, true, 0.2f, 320, none), 80000), pending);
+        eq(g.observe(s(95001, true, 0.2f, 320, none), 95001), pending);
+        eq(g.observe(s(95000, true, 0.2f, 320, none), 95000), pending);
+        eq(g.observe(s(105000, true, 0.2f, 320, none), 105000), pending);
+        eq(g.observe(s(115000, true, 0.2f, 320, none), 115000), ThermalAdvisoryWindow.Advice.NORMAL);
+        // Critical numeric and explicit OS categorical warnings are immediate and separate.
+        eq(g.observe(s(125000, true, 1.1f, 320, none), 125000), ThermalAdvisoryWindow.Advice.CRITICAL);
+        eq(g.observe(s(125001, false, null, absent, PowerDiagnostics.Thermal.EMERGENCY), 125001),
+                ThermalAdvisoryWindow.Advice.OS_CRITICAL);
+        eq(g.observe(s(135000, true, 0.2f, 320, none), 135000), pending);
+        eq(g.observe(s(145000, true, null, 0, none), 145000), ThermalAdvisoryWindow.Advice.UNKNOWN);
+        eq(g.observe(s(155000, true, null, -400, none), 155000), ThermalAdvisoryWindow.Advice.UNKNOWN);
+        eq(g.observe(s(-1, true, 1.2f, 460, none), 0), ThermalAdvisoryWindow.Advice.UNKNOWN);
+        eq(g.observe(s(10, true, 1.2f, 460, none), 9), ThermalAdvisoryWindow.Advice.UNKNOWN);
+        eq(g.observe(s(Long.MAX_VALUE, true, null, 460, none), Long.MAX_VALUE), ThermalAdvisoryWindow.Advice.CRITICAL);
+        System.out.println("THERMAL_ADVISORY_WINDOW_PASS");
+    }
+}

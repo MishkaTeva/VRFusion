@@ -1,0 +1,140 @@
+//! G4 first bounded P0 notice for the existing Auto radar HUD.
+//! This indicates missing current radar data, not a physical safety boundary.
+use std::time::Duration;
+
+// UX candidates pending headset evaluation, not safety guarantees.
+const NOTICE_TTL: Duration = Duration::from_secs(3);
+const REARM_GAP: Duration = Duration::from_millis(250);
+const REARM_TICKS: u8 = 4;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum HudNotice {
+    #[default]
+    None,
+    P0RadarUnavailable,
+}
+
+/// One overlay-instance loss episode. No notice before a measured radar has
+/// established its presence, no renewal from repeated missing samples, and no
+/// rearm from cached/same render ticks. Recovery cancels the notice immediately.
+#[derive(Default)]
+pub(super) struct RadarLossNotice {
+    last_now: Option<Duration>,
+    last_measured_tick: Option<Duration>,
+    measured_ticks: u8,
+    armed: bool,
+    expires: Option<Duration>,
+}
+
+impl RadarLossNotice {
+    pub(super) fn reset(&mut self) { *self = Self::default(); }
+
+    pub(super) fn update(&mut self, now: Duration, auto: bool, radar_live: bool,
+        accepted_measured_tick: bool) -> HudNotice {
+        if !auto || self.last_now.is_some_and(|last| now < last) {
+            self.reset();
+            return HudNotice::None;
+        }
+        self.last_now = Some(now);
+        if radar_live {
+            self.expires = None;
+            if accepted_measured_tick && self.last_measured_tick != Some(now) {
+                if self.last_measured_tick.is_none_or(|last| now.saturating_sub(last) >= REARM_GAP) {
+                    self.measured_ticks = 0;
+                }
+                self.measured_ticks = self.measured_ticks.saturating_add(1).min(REARM_TICKS);
+                self.last_measured_tick = Some(now);
+                if self.measured_ticks == REARM_TICKS { self.armed = true; }
+            }
+            return HudNotice::None;
+        }
+        if self.armed {
+            self.expires = now.checked_add(NOTICE_TTL);
+            self.armed = false;
+        }
+        self.measured_ticks = 0;
+        self.last_measured_tick = None;
+        if self.expires.is_some_and(|until| now < until) {
+            HudNotice::P0RadarUnavailable
+        } else {
+            self.expires = None;
+            HudNotice::None
+        }
+    }
+}
+
+/// Preserve the existing Off/Always/proximity visibility rules. Only Auto can
+/// opt into this local missing-radar notice, on the ordinary no-data canvas.
+pub(super) fn radar_hud_target(mode: u8, show_auto: bool, notice: HudNotice) -> f32 {
+    match mode {
+        2 => 0.90,
+        1 if show_auto || notice == HudNotice::P0RadarUnavailable => 0.92,
+        _ => 0.0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn t(ms:u64)->Duration { Duration::from_millis(ms) }
+    fn arm(n:&mut RadarLossNotice, at:u64) {
+        for offset in [0,40,80,120] {
+            assert_eq!(n.update(t(at+offset),true,true,true),HudNotice::None);
+        }
+    }
+    #[test]
+    fn initial_unknown_and_cached_or_duplicate_ticks_do_not_arm() {
+        let mut n=RadarLossNotice::default();
+        assert_eq!(n.update(t(0),true,false,false),HudNotice::None);
+        for ms in 1..10 { assert_eq!(n.update(t(ms),true,true,false),HudNotice::None); }
+        for _ in 0..10 { assert_eq!(n.update(t(10),true,true,true),HudNotice::None); }
+        assert_eq!(n.update(t(20),true,false,true),HudNotice::None);
+    }
+    #[test]
+    fn measured_loss_notifies_once_and_exact_ttl_expires() {
+        let mut n=RadarLossNotice::default();arm(&mut n,0);
+        assert_eq!(n.update(t(150),true,false,true),HudNotice::P0RadarUnavailable);
+        for ms in [151,200,500,3149] {
+            assert_eq!(n.update(t(ms),true,false,true),HudNotice::P0RadarUnavailable);
+        }
+        assert_eq!(n.update(t(3150),true,false,true),HudNotice::None);
+        assert_eq!(n.update(t(6000),true,false,false),HudNotice::None);
+    }
+    #[test]
+    fn real_recovery_cancels_then_stable_distinct_ticks_rearm() {
+        let mut n=RadarLossNotice::default();arm(&mut n,0);
+        assert_eq!(n.update(t(150),true,false,false),HudNotice::P0RadarUnavailable);
+        assert_eq!(n.update(t(160),true,true,true),HudNotice::None);
+        // One transient measured frame does not rearm another loss.
+        assert_eq!(n.update(t(170),true,false,false),HudNotice::None);
+        for ms in [200,240,490,530] {
+            assert_eq!(n.update(t(ms),true,true,true),HudNotice::None);
+        }
+        assert_eq!(n.update(t(550),true,false,false),HudNotice::None); // exact 250 ms gap reset
+        arm(&mut n,600);
+        assert_eq!(n.update(t(730),true,false,false),HudNotice::P0RadarUnavailable);
+    }
+    #[test]
+    fn off_clock_reset_or_new_stream_never_carries_loss_or_arm() {
+        let mut n=RadarLossNotice::default();arm(&mut n,0);
+        assert_eq!(n.update(t(150),true,false,false),HudNotice::P0RadarUnavailable);
+        assert_eq!(n.update(t(151),false,false,false),HudNotice::None);
+        assert_eq!(n.update(t(152),true,false,false),HudNotice::None);
+        arm(&mut n,200);
+        assert_eq!(n.update(t(100),true,false,false),HudNotice::None);
+        arm(&mut n,400);n.reset();
+        assert_eq!(n.update(t(530),true,false,false),HudNotice::None);
+    }
+    #[test]
+    fn hud_target_preserves_off_always_and_proximity() {
+        for notice in [HudNotice::None,HudNotice::P0RadarUnavailable] {
+            for show in [false,true] {
+                assert_eq!(radar_hud_target(0,show,notice),0.0);
+                assert_eq!(radar_hud_target(2,show,notice),0.90);
+            }
+        }
+        assert_eq!(radar_hud_target(1,false,HudNotice::None),0.0);
+        assert_eq!(radar_hud_target(1,true,HudNotice::None),0.92);
+        assert_eq!(radar_hud_target(1,false,HudNotice::P0RadarUnavailable),0.92);
+    }
+}

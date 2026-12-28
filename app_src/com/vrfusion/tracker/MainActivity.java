@@ -16,6 +16,7 @@ import android.text.InputType;
 import android.text.TextUtils;
 import android.util.TypedValue;
 import java.util.ArrayList;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.IntConsumer;
 import java.util.function.IntSupplier;
 import android.content.Intent;
@@ -54,6 +55,7 @@ import com.vrfusion.tracker.VideoSession.Requests.ButtonAction;
 public class MainActivity extends Activity implements SurfaceHolder.Callback, Runnable, View.OnClickListener {
     private static final String TAG = "VRFusionActivity";
     private static final int VIDEO_PORT = 6004;
+    private static final AtomicBoolean POWER_DIAGNOSTICS_ACTIVE = new AtomicBoolean();
     private UiStrings uiStrings;
 
     private String text(int id, Object... args) {
@@ -71,7 +73,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     private Surface renderSurface;
     private volatile VideoWorker videoWorker;
     private boolean videoResumed;
-    private Runnable pendingVideoRecenter;
+    private final VideoSession.AutoRecenter.Delay videoRecenterDelay = new VideoSession.AutoRecenter.Delay();
 
     // Dual-eye HUDs
     private TextView leftEyeTitle, rightEyeTitle;
@@ -127,9 +129,6 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     public static volatile boolean phoneAudioMuted = false;
     private Button camBtn = null;
     private boolean autoRecenterOnVideo = true;
-    private boolean hasAutoRecenteredOnVideo = false;
-    private VideoWorker lastAutoRecenterSession;
-    private long lastAutoRecenterPeer;
     private long lastTapTime = 0;
 
     // Anti-OLED Burn-in Protection
@@ -645,7 +644,12 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         }
     }
 
+    boolean isMicGestureCurrent(){
+        return activeMainActivity==this&&videoResumed&&hasWindowFocus()&&!isFinishing()
+                &&android.os.Looper.myLooper()==android.os.Looper.getMainLooper();
+    }
     private void toggleMicrophone() {
+        if(!isMicGestureCurrent())return;
         if (AudioDuplex.captureUncertain() && !VRFusionService.isMicActive()) {
             showCenteredNotice(text(R.string.ui_mic_uncertain));
             return;
@@ -658,9 +662,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             requestPermissions(new String[] { Manifest.permission.RECORD_AUDIO }, MIC_PERMISSION_REQUEST);
             return;
         }
-        Intent intent = new Intent(this, VRFusionService.class);
-        intent.setAction(VRFusionService.ACTION_TOGGLE_MIC);
-        if (!dispatchTrackingIntent(intent)) showCenteredNotice(text(R.string.ui_action_failed));
+        if (!VRFusionService.toggleMicFromVisibleActivity(this))
+            showCenteredNotice(text(R.string.ui_mic_requires_pc_request));
     }
 
     @Override
@@ -668,7 +671,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         super.onRequestPermissionsResult(requestCode, permissions, results);
         if (requestCode == MIC_PERMISSION_REQUEST) {
             if (results.length > 0 && results[0] == PackageManager.PERMISSION_GRANTED) {
-                if (!VRFusionService.isMicActive()) toggleMicrophone();
+                // Permission grant is not a new mic gesture; it can arrive after lock/wake.
+                showCenteredNotice(text(R.string.ui_mic_permission_granted_tap));
             } else {
                 showCenteredNotice(text(R.string.ui_mic_permission_denied));
             }
@@ -681,7 +685,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         if (v == startBtn) {
             toggleTrackingService();
         } else if (v == centerBtn) {
-            VRFusionService.requestRecenter();
+            manualRecenter();
             showCenteredNotice(text(R.string.view_recentered));
         } else if (v == micBtn) {
             toggleMicrophone();
@@ -689,7 +693,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             toggleHud();
         } else if (v == flipBtn) {
             VRFusionService.flipYaw180 = !VRFusionService.flipYaw180;
-            VRFusionService.requestRecenter();
+            manualRecenter();
             saveDisplaySettings();
             refreshControlStates();
             showCenteredNotice(!VRFusionService.flipYaw180 ? text(R.string.view_standard) : text(R.string.view_flipped));
@@ -869,28 +873,21 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         }
         VideoWorker activeSession = videoWorker;
         long activePeer = currentVideo(activeSession) ? activeSession.connectedPeer : 0;
-        if (activePeer == 0) {
-            hasAutoRecenteredOnVideo = false;
-            lastAutoRecenterPeer = 0;
-            lastAutoRecenterSession = null;
-        } else if (activeSession != lastAutoRecenterSession || activePeer != lastAutoRecenterPeer) {
-            hasAutoRecenteredOnVideo = false;
-            lastAutoRecenterSession = activeSession;
-            lastAutoRecenterPeer = activePeer;
-        }
+        VideoSession.AutoRecenter.Epoch trackingEpoch = VRFusionService.autoRecenterEpoch();
         boolean hasVideo = receivingVideo(now);
-        if (hasVideo && autoRecenterOnVideo && !hasAutoRecenteredOnVideo && pendingVideoRecenter == null) {
-            final VideoWorker session = activeSession;
-            final long peer = activePeer;
-            pendingVideoRecenter = () -> {
-                pendingVideoRecenter = null;
-                if (!currentVideo(session) || peer == 0 || peer != session.connectedPeer ||
-                        !receivingVideo(SystemClock.elapsedRealtime()) || !autoRecenterOnVideo) return;
-                hasAutoRecenteredOnVideo = true;
-                VRFusionService.requestRecenter();
+        boolean hasDecodedVideo = trackingEpoch != null && activePeer != 0 &&
+                activeSession.hasRecentOutputAfter(activePeer, now, trackingEpoch.startedAt);
+        if (videoRecenterDelay.ready(trackingEpoch, activeSession, activePeer,
+                hasDecodedVideo && autoRecenterOnVideo, now)) {
+            // The decoder thread may have changed peers since this tick began.
+            if (currentVideo(activeSession) && autoRecenterOnVideo &&
+                    activeSession.hasRecentOutputAfter(activePeer, SystemClock.elapsedRealtime(), trackingEpoch.startedAt) &&
+                    VRFusionService.requestAutoRecenter(trackingEpoch)) {
+                videoRecenterDelay.clear();
                 showCenteredNotice(text(R.string.view_auto_recentered));
-            };
-            uiHandler.postDelayed(pendingVideoRecenter, 1500);
+            } else {
+                videoRecenterDelay.clear();
+            }
         }
 
         // 1. Anti-OLED Pixel Orbiting: Shift static HUD by +/- 2 pixels every 25 seconds
@@ -1001,7 +998,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             lastMoveTime = now;
             syncBrightness(receivingVideo(now));
             if (now - lastTapTime < 350) {
-                VRFusionService.requestRecenter();
+                manualRecenter();
                 showCenteredNotice(text(R.string.view_recentered));
                 lastTapTime = 0;
                 enableImmersiveMode();
@@ -1028,7 +1025,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         return super.onTouchEvent(event);
     }
 
-    // ── SurfaceHolder & MediaCodec Low-Latency H.264 Decoder ────────────────
+    // в”Ђв”Ђ SurfaceHolder & MediaCodec Low-Latency H.264 Decoder в”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђ
     @Override
     public void surfaceCreated(SurfaceHolder holder) {
         if (holder != surfaceView.getHolder()) return;
@@ -1073,17 +1070,18 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     private void stopVideoReceiver() {
         VideoWorker old = videoWorker;
         videoWorker = null;
-        hasAutoRecenteredOnVideo = false;
-        lastAutoRecenterPeer = 0;
-        lastAutoRecenterSession = null;
         if (old != null) VIDEO.stop(old);
         cancelVideoRecenter();
         syncBrightness(false);
     }
 
+    private void manualRecenter() {
+        cancelVideoRecenter();
+        VRFusionService.requestRecenter();
+    }
+
     private void cancelVideoRecenter() {
-        if (pendingVideoRecenter != null) uiHandler.removeCallbacks(pendingVideoRecenter);
-        pendingVideoRecenter = null;
+        videoRecenterDelay.clear();
     }
 
     private boolean currentVideo(VideoWorker session) {
@@ -1152,7 +1150,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     public boolean onKeyDown(int keyCode, KeyEvent event) {
         if (keyCode == KeyEvent.KEYCODE_VOLUME_UP || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) {
             if (VideoSession.RecenterRequest.firstKeyPress(event.getRepeatCount())) {
-                VRFusionService.requestRecenter();
+                manualRecenter();
                 showCenteredNotice(text(R.string.view_recentered));
             }
             return true;
@@ -1628,6 +1626,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         final ToggleRow roll;
         final ToggleRow auto;
         final ToggleRow flip;
+        final ToggleRow installIdentitySharing;
         final Button camera;
         final Button livePreview;
         final Button updateBtn;
@@ -1745,7 +1744,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             });
             flip = addSwitch(controls, R.string.ui_flip_orientation, VRFusionService.flipYaw180, value -> {
                 VRFusionService.flipYaw180 = value;
-                VRFusionService.requestRecenter();
+                manualRecenter();
                 saveDisplaySettings();
                 refreshControlStates();
             });
@@ -1763,6 +1762,57 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             controls.addView(cameraStatus);
             addHint(controls, R.string.ui_camera_hint);
 
+            addSection(controls, R.string.profile_identity_title);
+            installIdentitySharing = addSwitch(controls, R.string.profile_identity_allow,
+                    VRFusionService.installIdentitySharingEnabled(), value -> {
+                        VRFusionService.setInstallIdentitySharing(value);
+                        refreshSwitchStates();
+                    });
+            addHint(controls, R.string.profile_identity_hint);
+
+            addSection(controls, R.string.power_diagnostics_title);
+            Button readPower = createStyledButton(text(R.string.power_diagnostics_read), UI_CARD);
+            TextView powerReport = label("", 12, UI_MUTED, false);
+            final ThermalAdvisoryWindow thermalAdvice = new ThermalAdvisoryWindow();
+            controls.addView(readPower, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT));
+            controls.addView(powerReport);
+            addHint(controls, R.string.power_diagnostics_hint);
+            readPower.setOnClickListener(v -> {
+                if (!POWER_DIAGNOSTICS_ACTIVE.compareAndSet(false, true)) {
+                    powerReport.setText(text(R.string.power_diagnostics_other_busy));
+                    return;
+                }
+                readPower.setEnabled(false);
+                powerReport.setText(text(R.string.power_diagnostics_busy));
+                try {
+                    Thread worker = new Thread(() -> {
+                        PowerDiagnostics.Sample reading;
+                        try {
+                            reading = AndroidPowerDiagnostics.read(getApplicationContext());
+                        } catch (RuntimeException e) {
+                            reading = new PowerDiagnostics.Sample(Integer.MIN_VALUE, Integer.MIN_VALUE,
+                                    Integer.MIN_VALUE, null, null, null);
+                        } finally {
+                            POWER_DIAGNOSTICS_ACTIVE.set(false);
+                        }
+                        final PowerDiagnostics.Sample sample = reading;
+                        runOnUiThread(() -> {
+                            if (settingsPanel != this || !dialog.isShowing() || isFinishing() || isDestroyed()) return;
+                            powerReport.setText(formatPowerDiagnostics(sample,
+                                    thermalAdvice.observe(sample, SystemClock.elapsedRealtime())));
+                            readPower.setEnabled(true);
+                        });
+                    }, "local-power-snapshot");
+                    worker.setDaemon(true);
+                    worker.start();
+                } catch (RuntimeException e) {
+                    POWER_DIAGNOSTICS_ACTIVE.set(false);
+                    powerReport.setText(text(R.string.power_unknown));
+                    readPower.setEnabled(true);
+                }
+            });
+
             notice = label(text(R.string.ui_calibration_hint), 11, UI_MUTED, false);
             notice.setMaxLines(2);
             notice.setPadding(dp(3), dp(3), dp(3), 0);
@@ -1770,7 +1820,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             LinearLayout footer = row();
             Button recenter = createStyledButton(text(R.string.settings_center), UI_CARD);
             recenter.setOnClickListener(v -> {
-                VRFusionService.requestRecenter();
+                manualRecenter();
                 showCenteredNotice(text(R.string.view_recentered));
             });
             Button reset = createStyledButton(text(R.string.settings_reset), UI_WARN);
@@ -1781,6 +1831,96 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             addWeighted(footer, reset, 1f);
             addWeighted(footer, close, 1.2f);
             root.addView(footer);
+        }
+
+        private String formatPowerDiagnostics(PowerDiagnostics.Sample s, ThermalAdvisoryWindow.Advice advice) {
+            String unknown = text(R.string.power_unknown);
+            int plug;
+            switch (s.plug) {
+                case UNPLUGGED: plug = R.string.power_unplugged; break;
+                case AC: plug = R.string.power_ac; break;
+                case USB: plug = R.string.power_usb; break;
+                case WIRELESS: plug = R.string.power_wireless; break;
+                case DOCK: plug = R.string.power_dock; break;
+                default: plug = R.string.power_unknown;
+            }
+            int charge;
+            switch (s.charge) {
+                case CHARGING: charge = R.string.power_charging; break;
+                case DISCHARGING: charge = R.string.power_discharging; break;
+                case FULL: charge = R.string.power_full; break;
+                case NOT_CHARGING: charge = R.string.power_not_charging; break;
+                default: charge = R.string.power_unknown;
+            }
+            int thermal;
+            switch (s.thermal) {
+                case NONE: thermal = R.string.power_thermal_none; break;
+                case LIGHT: thermal = R.string.power_thermal_light; break;
+                case MODERATE: thermal = R.string.power_thermal_moderate; break;
+                case SEVERE: thermal = R.string.power_thermal_severe; break;
+                case CRITICAL: thermal = R.string.power_thermal_critical; break;
+                case EMERGENCY: thermal = R.string.power_thermal_emergency; break;
+                case SHUTDOWN: thermal = R.string.power_thermal_shutdown; break;
+                default: thermal = R.string.power_unknown;
+            }
+            String temp = s.temperatureTenthsC == null ? unknown :
+                    text(R.string.power_temperature_value, s.temperatureTenthsC / 10.0);
+            String voltage = s.voltageMv == null ? unknown :
+                    text(R.string.power_voltage_value, s.voltageMv);
+            // Report the signed API integer as-is. Android documents nominal
+            // microamps; actual device scale has not been independently measured.
+            String current = s.currentRaw == null ? unknown :
+                    text(R.string.power_current_value, s.currentRaw);
+            String headroom = s.headroom == null ? unknown :
+                    text(R.string.power_headroom_value, s.headroom);
+            int adviceText;
+            switch (advice) {
+                case WAIT: adviceText = R.string.power_advice_wait; break;
+                case PENDING: adviceText = R.string.power_advice_pending; break;
+                case NORMAL: adviceText = R.string.power_advice_normal; break;
+                case WARM: adviceText = R.string.power_advice_warm; break;
+                case HOT: adviceText = R.string.power_advice_hot; break;
+                case CRITICAL: adviceText = R.string.power_advice_critical; break;
+                case OS_CRITICAL: adviceText = R.string.power_advice_os_critical; break;
+                default: adviceText = R.string.power_unknown;
+            }
+            return text(R.string.power_diagnostics_result, temp, voltage, current,
+                    text(plug), text(charge), text(thermal)) + "\n"
+                    + text(R.string.power_advice_result, headroom, text(adviceText)) + "\n"
+                    + formatLocalEnvironment(s.environment.currentAt(SystemClock.elapsedRealtime()));
+        }
+
+        private String formatLocalEnvironment(PowerDiagnostics.LocalEnvironment sample){
+            BestEffortWifiLock.Snapshot wifi=VRFusionService.currentLocalWifiLockSnapshot(sample.wifi);
+            int lifecycle=R.string.power_unknown;
+            if(wifi.service==BestEffortWifiLock.ServicePresence.ABSENT)lifecycle=R.string.power_wifi_no_service;
+            else if(wifi.service==BestEffortWifiLock.ServicePresence.CURRENT&&wifi.lifecycle!=null){
+                switch(wifi.lifecycle){
+                    case IDLE:lifecycle=R.string.power_wifi_idle;break;
+                    case HELD:lifecycle=R.string.power_wifi_acquired;break;
+                    case UNAVAILABLE:lifecycle=R.string.power_wifi_unavailable;break;
+                    case UNCERTAIN:lifecycle=R.string.power_wifi_uncertain;break;
+                }
+            }
+            int framework=R.string.power_unknown;
+            switch(wifi.framework){
+                case HELD:framework=R.string.power_wifi_held;break;
+                case NOT_HELD:framework=R.string.power_wifi_not_held;break;
+                default:break;
+            }
+            int standby=R.string.power_unknown;
+            switch(sample.standby){
+                case ACTIVE:standby=R.string.power_standby_active;break;
+                case WORKING_SET:standby=R.string.power_standby_working;break;
+                case FREQUENT:standby=R.string.power_standby_frequent;break;
+                case RARE:standby=R.string.power_standby_rare;break;
+                case RESTRICTED:standby=R.string.power_standby_restricted;break;
+                default:break;
+            }
+            int exemption=sample.exemption==PowerDiagnostics.BatteryExemption.EXEMPT?R.string.power_exemption_yes:
+                    sample.exemption==PowerDiagnostics.BatteryExemption.NOT_EXEMPT?R.string.power_exemption_no:R.string.power_unknown;
+            return text(R.string.power_l5_result,text(lifecycle),text(framework),text(standby),text(exemption))
+                    + "\n" + text(R.string.power_l5_hint);
         }
 
         void addSection(LinearLayout parent, int id) {
@@ -1832,6 +1972,9 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             if (roll.isChecked() != VRFusionService.invertRoll) roll.setChecked(VRFusionService.invertRoll);
             if (flip.isChecked() != VRFusionService.flipYaw180) flip.setChecked(VRFusionService.flipYaw180);
             if (auto.isChecked() != autoRecenterOnVideo) auto.setChecked(autoRecenterOnVideo);
+            installIdentitySharing.setEnabled(VRFusionService.canShareInstallIdentity());
+            boolean shareId = VRFusionService.installIdentitySharingEnabled();
+            if (installIdentitySharing.isChecked() != shareId) installIdentitySharing.setChecked(shareId);
             setTextIfChanged(camera, getCamModeFullName(camMode));
             camera.setEnabled(hasCameraDestination() && ((remoteDoviP81() == null && !doviP81Active()) || camMode != 0));
             camera.setContentDescription(text(R.string.ui_camera_requested) + ": " + getCamModeFullName(camMode));
@@ -1934,7 +2077,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         autoRecenterOnVideo = true;
         selectCamMode(0, true);
         VRFusionService.sendUdpToDriver("SET_IPD_SHIFT 0");
-        VRFusionService.requestRecenter();
+        manualRecenter();
         applyDisplaySettings();
         saveDisplaySettings();
         refreshControlStates();
@@ -1975,6 +2118,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
 
     @Override
     protected void onStop() {
+        // Identity consent is local and visible-session-only, never restored.
+        VRFusionService.setInstallIdentitySharing(false);
         discoveryVisible = false;
         stopDiscovery();
         super.onStop();
@@ -2249,6 +2394,13 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     static String getPreferredVideoMime() { return videoPreference().mime; }
     static boolean remoteHdr10PlusRequested() { return videoPreference().hdr10Plus; }
     static DolbyP81Config remoteDoviP81() { return videoPreference().dovi; }
+    static String decoderActivityStatus(long now) {
+        MainActivity activity=activeMainActivity;
+        VideoWorker worker=activity==null?null:activity.videoWorker;
+        if(worker==null)return "";
+        String status=worker.decoderActivityStatus(now);
+        return activeMainActivity==activity&&activity.videoWorker==worker&&!worker.stopped()?status:"";
+    }
     static boolean doviP81Active() {
         MainActivity activity = activeMainActivity;
         VideoWorker worker = activity == null ? null : activity.videoWorker;

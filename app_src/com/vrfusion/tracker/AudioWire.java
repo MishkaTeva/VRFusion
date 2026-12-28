@@ -14,17 +14,53 @@ final class AudioWire {
     static final int PLAYBACK=1, MIC=2, CONTROL=3, STATUS=4;
     static final int PLAY_MASK=1, MIC_MASK=2;
     private static final byte[] MAGIC={'V','R','A','1'};
+    /** Screen consent is per service epoch and per connection approval. A wake or
+     * remote reconnect never certifies a new local gesture. Read one immutable snapshot. */
+    static final class ScreenMicGate {
+        static final long DENIED=-1,AUDIT_MS=250;
+        static boolean auditDue(long last,long now){return last<0||now<0||now<last||now-last>=AUDIT_MS;}
+        private static final class State {
+            final boolean initialized,interactive;final long epoch;
+            State(boolean initialized,boolean interactive,long epoch){this.initialized=initialized;this.interactive=interactive;this.epoch=epoch;}
+        }
+        private volatile State state=new State(false,false,0);
+        static long advance(long epoch){return epoch<0||epoch==Long.MAX_VALUE?DENIED:epoch+1;}
+        synchronized void initialize(boolean interactive){
+            if(!state.initialized)state=new State(true,interactive,interactive?0:1);
+        }
+        synchronized void screenChanged(boolean interactive){
+            State old=state;
+            if(!old.initialized){state=new State(true,interactive,1);return;}
+            if(old.interactive==interactive)return;
+            state=new State(true,interactive,interactive?old.epoch:advance(old.epoch));
+        }
+        boolean allows(long approval){State s=state;return s.initialized&&s.interactive&&s.epoch>=0&&approval==s.epoch;}
+        long localApproval(boolean verifiedGesture,boolean freshRemoteMic){
+            State s=state;
+            return verifiedGesture&&freshRemoteMic&&s.initialized&&s.interactive&&s.epoch>=0?s.epoch:DENIED;
+        }
+    }
     /** Identical heartbeat does not undo a phone-local mic mute. */
     static final class ControlState {
         int remoteFlags;
         boolean playback, microphone;
+        private boolean micRequiresLocalRearm;
         void remote(int flags) {
             int changed=flags^remoteFlags;remoteFlags=flags;
             if((changed&PLAY_MASK)!=0)playback=(flags&PLAY_MASK)!=0;
-            if((changed&MIC_MASK)!=0)microphone=(flags&MIC_MASK)!=0;
+            if((changed&MIC_MASK)!=0)microphone=(flags&MIC_MASK)!=0&&!micRequiresLocalRearm;
         }
-        void toggleLocalMic(){if((remoteFlags&MIC_MASK)!=0)microphone=!microphone;}
+        // Caller permits toggling to on only with fresh CONTROL.
+        void toggleLocalMic(){
+            if((remoteFlags&MIC_MASK)!=0){
+                microphone=!microphone;
+                if(microphone)micRequiresLocalRearm=false;
+            }
+        }
         void muteLocalMic(){microphone=false;}
+        // Expiry revokes local consent, not merely the last remote bit.
+        // Even a later remote off/on needs a new explicit local toggle.
+        void revokeStaleMic(){microphone=false;micRequiresLocalRearm=true;}
     }
     /** Actual AudioTrack write proof, not a queue-occupancy or desired-state indicator. */
     static final class PlaybackFreshness {
@@ -116,15 +152,38 @@ final class AudioWire {
         for(int i=0;i<4;i++)headerBuf[8+i]=(byte)(sequence>>>(i*8));
         out.write(headerBuf,0,HEADER);if(size>0)out.write(p.data);out.flush();
     }
-    /** At most two independent DIRECT channels mapped from different physical microphones. */
-    static boolean distinctDirectStereo(int[] microphoneIds,int[] channels) {
-        if(microphoneIds==null||channels==null||microphoneIds.length!=channels.length)return false;
+    /** Fixed coarse reasons, never physical microphone metadata or native exception text. */
+    enum StereoReason {
+        SDK_UNSUPPORTED, CREATE_UNAVAILABLE, MIN_BUFFER, INIT_STATE, RATE, CHANNEL_COUNT,
+        RECORD_STATE, RECORD_EXCEPTION, MAPPING_ABSENT, MAPPING_NON_DIRECT,
+        MAPPING_INCOMPLETE, MAPPING_SAME_SOURCE, MAPPING_AMBIGUOUS, MAPPING_EXCEPTION, VERIFIED
+    }
+    /** Same acceptance as the original DIRECT-only proof; processed mappings
+     * explain failure but cannot replace or tighten a valid distinct DIRECT pair. */
+    static StereoReason directStereoReason(int[] microphoneIds,int[] channels,boolean hadNonDirect) {
+        if(microphoneIds==null||channels==null||microphoneIds.length!=channels.length)return StereoReason.MAPPING_INCOMPLETE;
         int left=-1,right=-1;
         for(int i=0;i<channels.length;i++){
             if(microphoneIds[i]<0)continue;
-            if(channels[i]==0){if(left>=0&&left!=microphoneIds[i])return false;left=microphoneIds[i];}
-            if(channels[i]==1){if(right>=0&&right!=microphoneIds[i])return false;right=microphoneIds[i];}
+            if(channels[i]==0){if(left>=0&&left!=microphoneIds[i])return StereoReason.MAPPING_AMBIGUOUS;left=microphoneIds[i];}
+            if(channels[i]==1){if(right>=0&&right!=microphoneIds[i])return StereoReason.MAPPING_AMBIGUOUS;right=microphoneIds[i];}
         }
-        return left>=0&&right>=0&&left!=right;
+        if(left>=0&&right>=0)return left!=right?StereoReason.VERIFIED:StereoReason.MAPPING_SAME_SOURCE;
+        if(hadNonDirect)return StereoReason.MAPPING_NON_DIRECT;
+        return microphoneIds.length==0?StereoReason.MAPPING_ABSENT:StereoReason.MAPPING_INCOMPLETE;
+    }
+    static boolean distinctDirectStereo(int[] microphoneIds,int[] channels) {
+        return directStereoReason(microphoneIds,channels,false)==StereoReason.VERIFIED;
+    }
+    /** Caller supplies only an already queued, authorized full PCM frame.
+     * One local log per actual channel transition, reset on new capture intent. */
+    static final class StereoReport {
+        private int reported;
+        void reset(){reported=0;}
+        String queued(int channels,StereoReason reason,boolean routeDowngrade) {
+            if((channels!=1&&channels!=2)||channels==reported)return null;
+            reported=channels;
+            return "MIC_CHANNELS="+channels+";STEREO_REASON="+reason.name()+";ROUTE_DOWNGRADE="+(routeDowngrade?1:0);
+        }
     }
 }

@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include "coordinate_frames.h"
 
 namespace vrfusion {
 
@@ -69,6 +70,31 @@ inline HmdVector HmdLeverArmVelocity(HmdOrientation q, HmdVector omegaWorld, flo
     return {omegaWorld.y*r.z - omegaWorld.z*r.y,
             omegaWorld.z*r.x - omegaWorld.x*r.z,
             omegaWorld.x*r.y - omegaWorld.y*r.x};
+}
+
+// Typed boundary for the live HMD pose. Delegate to the established numeric
+// routines exactly: #1768's submitted angular velocity is body-local, while
+// lever-arm linear velocity requires world angular velocity. The raw HMD
+// quaternion and already-validated sample retain their existing contract.
+inline coordinates::TaggedVec3<coordinates::OpenVrWorld,coordinates::RadiansPerSecond>
+HmdWorldAngularVelocity(const ImuSample &sample, coordinates::Radians yaw) {
+    const auto v=CorrectHmdAngularVelocity(sample,yaw.value);
+    return {v.x,v.y,v.z};
+}
+
+inline coordinates::TaggedVec3<coordinates::HmdLocal,coordinates::RadiansPerSecond>
+HmdBodyAngularVelocity(HmdOrientation q,
+        coordinates::TaggedVec3<coordinates::OpenVrWorld,coordinates::RadiansPerSecond> world) {
+    const auto v=HmdAngularVelocityBody(q,{world.x,world.y,world.z});
+    return {v.x,v.y,v.z};
+}
+
+inline coordinates::TaggedVec3<coordinates::OpenVrWorld,coordinates::MetresPerSecond>
+HmdWorldLeverArmVelocity(HmdOrientation q,
+        coordinates::TaggedVec3<coordinates::OpenVrWorld,coordinates::RadiansPerSecond> world,
+        float neckOffset) {
+    const auto v=HmdLeverArmVelocity(q,{world.x,world.y,world.z},neckOffset);
+    return {v.x,v.y,v.z};
 }
 
 inline std::uint32_t KvriU32(const std::uint8_t *p) {

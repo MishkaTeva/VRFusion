@@ -4,7 +4,47 @@
 #define CHECK(x) do { if(!(x)){std::cerr<<"CHECK failed at line "<<__LINE__<<": " #x "\n";std::abort();} } while(false)
 #include <iostream>
 using namespace vraudio;
+static void check_ledger(const Queue& q,uint64_t accepted,uint64_t consumed,
+                         uint64_t overflow,uint64_t cleared,size_t depth){
+    const auto s=q.frame_ledger();
+    CHECK(s.exact&&s.accepted==accepted&&s.consumed==consumed);
+    CHECK(s.overflow==overflow&&s.cleared==cleared&&s.depth==depth);
+    CHECK(s.depth==q.pending_frames()&&s.accepted==s.consumed+s.overflow+s.cleared+s.depth);
+}
+static void test_frame_ledger(){
+    Queue tx,rx;
+    std::array<uint8_t,max_payload+stereo_frame_bytes> buf{};
+    check_ledger(tx,0,0,0,0,0);
+    for(unsigned i=0;i<6;++i)tx.push(Bytes(max_payload,1));
+    CHECK(tx.read(buf.data(),137*4)==137*4);
+    const auto before=tx.frame_ledger();
+    tx.push(Bytes(138*4,2)); // only the unread 343 frames of entry one are lost
+    CHECK(before.depth==2743&&before.overflow==0&&tx.dropped==1);
+    check_ledger(tx,3018,137,343,0,5*480+138);
+    rx.push(Bytes(3*4,3));rx.push(Bytes(5*4,4));
+    CHECK(tx.read(buf.data(),buf.size())==481*4);
+    CHECK(tx.pop().size()==479*4);
+    check_ledger(tx,3018,1097,343,0,3*480+138);
+    CHECK(tx.read(buf.data(),4)==4);
+    tx.clear();tx.clear();
+    CHECK(tx.pop().empty()&&tx.dropped==1);
+    check_ledger(tx,3018,1098,343,3*480+138-1,0);
+    check_ledger(rx,8,0,0,0,8);
+    bool rejected=false;
+    try{rx.push(Bytes(3));}catch(const std::runtime_error&){rejected=true;}
+    CHECK(rejected);rejected=false;
+    try{rx.read(buf.data(),1);}catch(const std::runtime_error&){rejected=true;}
+    CHECK(rejected);
+    check_ledger(rx,8,0,0,0,8);
+    CHECK(rx.read(buf.data(),buf.size())==8*4);
+    check_ledger(rx,8,8,0,0,0);
+    uint64_t total=UINT64_MAX-2;bool exact=true;
+    detail::add_frames(total,2,exact);CHECK(exact&&total==UINT64_MAX);
+    detail::add_frames(total,1,exact);CHECK(!exact&&total==UINT64_MAX);
+    detail::add_frames(total,0,exact);CHECK(!exact&&total==UINT64_MAX);
+}
 int main(){
+    test_frame_ledger();
     std::array<uint8_t,max_payload> pcm{};pcm[0]=0x5a;pcm.back()=0x9c;
     auto a=packet({Kind::Playback,2,480,0},pcm.data());
     auto b=packet({Kind::Status,1,0,3});

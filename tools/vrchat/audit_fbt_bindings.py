@@ -3,6 +3,8 @@
 
 Numeric role IDs are empirical mappings for the observed VRChat build, not a
 published stable API. Accepted counts do not prove tracker placement accuracy.
+status tracks the calibration lifecycle. evidence compares primary assignments
+and any observed optional secondary roles with the historical mapping only.
 No automatic profile changes; unrelated log contents are never printed.
 """
 from __future__ import annotations
@@ -37,16 +39,25 @@ def audit(lines):
             preparing = match["stamp"]
         elif match := BEGIN.match(line):
             attempt = {"time": match["stamp"], "applied": False, "bindings": {}}
+            uncertain = False
             preparing = None
         elif attempt is not None and (match := APPLY.match(line)):
+            # Keep legacy lifecycle fields. Older records cannot prove this attempt.
+            uncertain |= match["stamp"] < attempt["time"]
             attempt["applied"] = True
-        elif attempt is not None and (match := BIND.match(line)):
-            name = match["name"]
-            if name in EXPECTED:
-                rows = attempt["bindings"].setdefault(name, set())
-                rows.add((int(match["role"]), match["kind"]))
+        elif attempt is not None and "vrfusion" in line.lower():
+            match = BIND.match(line)
+            if not match or match["name"] not in EXPECTED or len(match["role"]) > 10:
+                uncertain = True
+                continue
+            role = int(match["role"])
+            if (match["stamp"] < attempt["time"] or line[match.end():].strip()
+                    or match["role"] != str(role)):
+                uncertain = True
+            rows = attempt["bindings"].setdefault(match["name"], set())
+            rows.add((role, match["kind"]))
     if attempt is None:
-        return {"status": "no_attempt", "pending_since": preparing}
+        return {"status": "no_attempt", "pending_since": preparing, "evidence": "unknown"}
     bindings = attempt["bindings"]
     primary = {name: sorted(role for role, kind in rows if kind == "primary")
                for name, rows in bindings.items()}
@@ -63,7 +74,16 @@ def audit(lines):
         values = sorted(role for role, kind in rows if kind == "secondary")
         if values and values != [EXPECTED_SECONDARY.get(name)]:
             secondary_mismatches[name] = values
+    if preparing or uncertain or not attempt["applied"]:
+        evidence = "unknown"
+    elif mismatches or duplicates or secondary_mismatches:
+        evidence = "observed_mismatch"
+    elif missing:
+        evidence = "incomplete"
+    else:
+        evidence = "historical_match"
     return {
+        "evidence": evidence,
         "status": "pending" if preparing else "complete" if attempt["applied"] and bindings else "incomplete",
         "time": attempt["time"], "pending_since": preparing,
         "primary_count": sum(bool(roles) for roles in primary.values()),
@@ -90,7 +110,7 @@ def main(argv=None):
             except OSError:
                 continue
         if not stamped:
-            print(json.dumps({"status": "no_log"}))
+            print(json.dumps({"status": "no_log", "evidence": "unknown"}))
             return 2
         stamped.sort(key=lambda item: item[0], reverse=True)
         log = stamped[0][1]
@@ -98,7 +118,7 @@ def main(argv=None):
         with log.open("r", encoding="utf-8-sig", errors="replace") as stream:
             result = audit(stream)
     except OSError:
-        print(json.dumps({"status": "unreadable"}))
+        print(json.dumps({"status": "unreadable", "evidence": "unknown"}))
         return 2
     print(json.dumps(result, indent=2, ensure_ascii=False))
     return 0

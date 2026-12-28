@@ -1,5 +1,5 @@
 //! Configuration encoding and durable atomic persistence, independent of egui.
-use crate::{AppState, audio_ui, exact_adb_target, send_udp, send_phone_cmd, radar_alert_command,
+use crate::{AppState, audio_ui, exact_adb_target, send_udp, radar_alert_command,
     DRIVER_PORT, OVERLAY_PORT, RADAR_ALERT_MIN_METERS, RADAR_ALERT_MAX_METERS,
     STREAM_FPS_MIN, STREAM_FPS_MAX, KINECT_HEIGHT_MIN, KINECT_HEIGHT_MAX, lock_unpoisoned};
 use std::io::{self, Write};
@@ -114,6 +114,92 @@ pub(super) fn load_stream_cfg(root: &str, st: &mut AppState) {
         }
         if let Some(v) = saved_fps_cap(&txt) { st.stream_fps = v; }
     }
+}
+
+pub(super) fn state_optics(st: &AppState) -> crate::profile_store::Optics {
+    crate::profile_store::Optics { ipd_mm_x10: (st.ipd_mm * 10.0).round() as i16,
+        neck_cm_x10: (st.neck_offset_cm * 10.0).round() as i16,
+        scale_x100: (st.lens_scale * 100.0).round() as i16, y: st.offset_y as i16,
+        divider: st.divider_px as i16, ipd_shift: st.ipd_shift as i16,
+        hud_x100: (st.hud_scale * 100.0).round() as i16, flip: st.flip_180, roll: st.roll_inv }
+}
+
+pub(super) fn set_state_optics(st: &mut AppState, values: crate::profile_store::Optics) {
+    st.ipd_mm = values.ipd_mm_x10 as f32 / 10.0;
+    st.neck_offset_cm = values.neck_cm_x10 as f32 / 10.0;
+    st.lens_scale = values.scale_x100 as f32 / 100.0;
+    st.offset_y = values.y as i32; st.divider_px = values.divider as i32;
+    st.ipd_shift = values.ipd_shift as i32; st.hud_scale = values.hud_x100 as f32 / 100.0;
+    st.flip_180 = values.flip; st.roll_inv = values.roll;
+}
+
+// Preserve legacy config values from startup on unrelated saves. Current optical
+// drafts and sidecar profiles never silently migrate into the global UI file.
+pub(super) fn ui_json_with_legacy(st: &AppState, legacy: crate::profile_store::Optics) -> String {
+    let mut snapshot = st.clone();
+    set_state_optics(&mut snapshot, legacy);
+    ui_json(&snapshot)
+}
+
+/// Ask Windows for the current user's local known folder, not a mutable env var.
+/// Only a local fixed drive is accepted. Path/ACL assumptions still require a
+/// trusted stable per-user directory; this is not a hostile path-race guarantee.
+#[cfg(windows)]
+pub(super) fn local_profile_base() -> Option<std::path::PathBuf> {
+    use std::{ffi::{c_void,OsString},os::windows::ffi::OsStringExt,path::{Component,Prefix}};
+    #[repr(C)]
+    struct Guid { a:u32,b:u16,c:u16,d:[u8;8] }
+    const LOCAL_APP_DATA:Guid=Guid {a:0xf1b32785,b:0x6fba,c:0x4fcf,d:[0x9d,0x55,0x7b,0x8e,0x7f,0x15,0x70,0x91]};
+    #[link(name="shell32")]
+    extern "system" {fn SHGetKnownFolderPath(folder:*const Guid,flags:u32,token:*mut c_void,path:*mut *mut u16)->i32;}
+    #[link(name="ole32")]
+    extern "system" {fn CoTaskMemFree(ptr:*mut c_void);}
+    #[link(name="kernel32")]
+    extern "system" {fn GetDriveTypeW(root:*const u16)->u32;}
+    struct Allocation(*mut u16);
+    impl Drop for Allocation {fn drop(&mut self){if !self.0.is_null(){unsafe {CoTaskMemFree(self.0.cast())}}}}
+    let mut allocation=Allocation(std::ptr::null_mut());
+    // No KF_FLAG_CREATE; the known folder must already exist.
+    if unsafe {SHGetKnownFolderPath(&LOCAL_APP_DATA,0,std::ptr::null_mut(),&mut allocation.0)}<0 || allocation.0.is_null(){return None;}
+    let mut len=0;
+    // Shell returns allocated, NUL-terminated UTF16. Bound the accepted path.
+    while len<32768 && unsafe {*allocation.0.add(len)}!=0 {len+=1;}
+    if len==0 || len==32768 {return None;}
+    let wide=unsafe {std::slice::from_raw_parts(allocation.0,len)};
+    let path=std::path::PathBuf::from(OsString::from_wide(wide));
+    let drive=match path.components().next()? {Component::Prefix(prefix)=>match prefix.kind(){Prefix::Disk(drive)|Prefix::VerbatimDisk(drive)=>drive,_=>return None},_=>return None};
+    let root=[drive as u16,b':' as u16,b'\\' as u16,0];
+    if !path.is_absolute() || unsafe {GetDriveTypeW(root.as_ptr())}!=3 {return None;}
+    Some(path)
+}
+#[cfg(not(windows))]
+pub(super) fn local_profile_base() -> Option<std::path::PathBuf> { None }
+
+// Use a fixed per-user catalog under LocalAppData; reject relative and redirected
+// ancestors before creating anything. No fallback to a global/install directory.
+pub(super) fn private_profile_root(base: &std::path::Path, create: bool) -> io::Result<std::path::PathBuf> {
+    use std::{fs, path::Component};
+    fn verify(path: &std::path::Path) -> io::Result<()> {
+        let meta = fs::symlink_metadata(path)?;
+        let redirected = meta.file_type().is_symlink();
+        #[cfg(windows)]
+        let redirected = redirected || { use std::os::windows::fs::MetadataExt; meta.file_attributes() & 0x400 != 0 };
+        if !meta.is_dir() || redirected { return Err(io::Error::new(io::ErrorKind::InvalidInput, "private profile directory unavailable")); }
+        Ok(())
+    }
+    if !base.is_absolute() || base.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "private profile directory unavailable"));
+    }
+    for ancestor in base.ancestors().collect::<Vec<_>>().into_iter().rev() { verify(ancestor)?; }
+    let mut target = base.to_owned();
+    for component in ["VRFusion", "ProfilesV1"] {
+        target.push(component);
+        if create {
+            match fs::create_dir(&target) { Ok(()) => {}, Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}, Err(e) => return Err(e) }
+        }
+        verify(&target)?;
+    }
+    Ok(target)
 }
 
 pub(super) fn ui_json(st: &AppState) -> String {
@@ -239,38 +325,56 @@ pub(super) fn load_ui_cfg(root: &str, st: &mut AppState) {
     }
 }
 
-pub(super) fn apply_saved_driver_cfg(st: &AppState) {
-    send_udp(DRIVER_PORT, &format!("SET_IPD {:.4}", st.ipd_mm / 1000.0));
-    send_udp(DRIVER_PORT, &format!("SET_NECK_OFFSET {:.3}", st.neck_offset_cm / 100.0));
-    send_udp(DRIVER_PORT, &format!("SET_CTRL_MODE {}", st.ctrl_orient_mode));
-    send_udp(DRIVER_PORT, &format!("SET_DEADZONE {:.2}", st.stick_deadzone));
-    send_udp(DRIVER_PORT, &format!("SET_STICK_SENS {:.2}", st.stick_sens));
-    send_udp(DRIVER_PORT, &format!("SET_HAPTIC {:.2}", st.haptic_strength));
-    send_udp(DRIVER_PORT, &format!("SET_SMOOTH {:.2}", st.kinect_smooth));
-    send_udp(DRIVER_PORT, &format!("SET_CENTER_Z {:.2}", st.kinect_center_z));
-    send_udp(DRIVER_PORT, &format!("SET_AUTO_YAW_FIX {}", if st.auto_yaw_fix { 1 } else { 0 }));
-    send_udp(DRIVER_PORT, &format!("SET_KINECT_SEATED {}", if st.kinect_seated { 1 } else { 0 }));
-    send_udp(DRIVER_PORT, &format!("SET_KINECT_MIRROR {}", if st.kinect_mirror { 1 } else { 0 }));
-    send_udp(DRIVER_PORT, &format!("SET_KINECT_AUTO_TILT {}", if st.kinect_auto_tilt { 1 } else { 0 }));
-    send_udp(DRIVER_PORT, &format!("SET_KINECT_MOTOR_LOCK {}", if st.kinect_motor_locked { 1 } else { 0 }));
-    send_udp(DRIVER_PORT, &format!("SET_KINECT_HEIGHT {:.2}", st.kinect_height));
-    send_udp(DRIVER_PORT, &format!("SET_CAM_MODE {}", st.cam_mode));
-    send_udp(DRIVER_PORT, &format!("SET_XINPUT_IDX {}", st.xinput_slot));
-    for i in 0..4 {
-        send_udp(DRIVER_PORT, &format!("MAP_AXIS {} {} {}", i, st.stick_axis_map[i], st.stick_axis_inv[i]));
+// The general Apply action keeps unrelated settings usable without a selected
+// sensor. Hardware-related commands require the same fresh ACTIVE evidence as
+// direct UI controls; camera Off remains available as a safe release.
+fn saved_driver_commands(st:&AppState,sensor_active:bool)->Vec<String>{
+    let mut commands=vec![
+        format!("SET_CTRL_MODE {}",st.ctrl_orient_mode),
+        format!("SET_DEADZONE {:.2}",st.stick_deadzone),
+        format!("SET_STICK_SENS {:.2}",st.stick_sens),
+        format!("SET_HAPTIC {:.2}",st.haptic_strength),
+        format!("SET_SMOOTH {:.2}",st.kinect_smooth),
+        format!("SET_CENTER_Z {:.2}",st.kinect_center_z),
+        format!("SET_AUTO_YAW_FIX {}",if st.auto_yaw_fix{1}else{0}),
+    ];
+    if sensor_active{commands.push(format!("SET_KINECT_SEATED {}",if st.kinect_seated{1}else{0}));}
+    commands.push(format!("SET_KINECT_MIRROR {}",if st.kinect_mirror{1}else{0}));
+    if sensor_active{
+        commands.push(format!("SET_KINECT_AUTO_TILT {}",if st.kinect_auto_tilt{1}else{0}));
+        commands.push(format!("SET_KINECT_MOTOR_LOCK {}",if st.kinect_motor_locked{1}else{0}));
     }
-    for (i, &act) in st.pad_map.iter().enumerate() {
-        send_udp(DRIVER_PORT, &format!("MAP_BTN {} {}", i, act));
-    }
+    commands.push(format!("SET_KINECT_HEIGHT {:.2}",st.kinect_height));
+    if sensor_active||st.cam_mode==0{commands.push(format!("SET_CAM_MODE {}",st.cam_mode));}
+    commands.push(format!("SET_XINPUT_IDX {}",st.xinput_slot));
+    for i in 0..4{commands.push(format!("MAP_AXIS {} {} {}",i,st.stick_axis_map[i],st.stick_axis_inv[i]));}
+    for (i,&act) in st.pad_map.iter().enumerate(){commands.push(format!("MAP_BTN {} {}",i,act));}
+    commands
 }
-
-pub(super) fn apply_saved_overlay_cfg(st: &AppState) {
-    send_udp(OVERLAY_PORT, &format!("RADAR_MODE={}", st.radar_mode));
-    send_udp(OVERLAY_PORT, &format!("FLOOR_MODE={}", st.floor_mode));
-    send_udp(OVERLAY_PORT, &format!("CAM_VR={}", if st.cam_vr { 1 } else { 0 }));
-    send_udp(OVERLAY_PORT, &radar_alert_command(st.alert_dist));
+pub(super) fn apply_saved_driver_cfg(st:&AppState,sensor_active:bool){
+    for command in saved_driver_commands(st,sensor_active){send_udp(DRIVER_PORT,&command);}
 }
-
+fn saved_overlay_commands(st:&AppState,sensor_active:bool)->Vec<String>{
+    let mut commands=vec![format!("RADAR_MODE={}",st.radar_mode),format!("FLOOR_MODE={}",st.floor_mode)];
+    if sensor_active||!st.cam_vr{commands.push(format!("CAM_VR={}",if st.cam_vr{1}else{0}));}
+    commands.push(radar_alert_command(st.alert_dist));commands
+}
+pub(super) fn apply_saved_overlay_cfg(st:&AppState,sensor_active:bool){
+    for command in saved_overlay_commands(st,sensor_active){send_udp(OVERLAY_PORT,&command);}
+}
+#[cfg(test)]
+#[test]
+fn saved_apply_sensor_commands_require_active_without_losing_other_settings(){
+    let mut st=AppState::default();st.kinect_seated=true;st.kinect_auto_tilt=true;st.cam_mode=2;st.cam_vr=true;
+    let gated=saved_driver_commands(&st,false);let all=saved_driver_commands(&st,true);
+    let sensor=|c:&String|["SET_KINECT_SEATED ","SET_KINECT_AUTO_TILT ","SET_KINECT_MOTOR_LOCK ","SET_CAM_MODE "].iter().any(|prefix|c.starts_with(prefix));
+    assert_eq!(all.iter().filter(|c|sensor(c)).count(),4);
+    assert_eq!(gated,all.into_iter().filter(|c|!sensor(c)).collect::<Vec<_>>());
+    assert_eq!(saved_overlay_commands(&st,false),saved_overlay_commands(&st,true).into_iter().filter(|c|c!="CAM_VR=1").collect::<Vec<_>>());
+    st.cam_mode=0;st.cam_vr=false;
+    assert!(saved_driver_commands(&st,false).contains(&"SET_CAM_MODE 0".into()));
+    assert!(saved_overlay_commands(&st,false).contains(&"CAM_VR=0".into()));
+}
 // The launcher exclusively negotiates the selected video codec with the phone
 // before starting (or restarting) the encoder. Reapplying unrelated phone
 // settings must not asynchronously change the negotiated decoder intent.
@@ -285,10 +389,6 @@ pub(super) fn saved_phone_commands(st: &AppState) -> Vec<String> {
         if st.roll_inv { "ROLL_INV 1" } else { "ROLL_INV 0" }.into(),
         if st.lang_en { "LANG EN" } else { "LANG RU" }.into(),
     ]
-}
-
-pub(super) fn apply_saved_phone_cfg(st: &AppState) {
-    for cmd in saved_phone_commands(st) { send_phone_cmd(&st.phone_ip, &cmd); }
 }
 
 // Package version is compiled into the binary. An opt-in release identifier is

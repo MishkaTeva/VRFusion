@@ -64,7 +64,7 @@ public class VRFusionService extends Service implements SensorEventListener {
     public static final int CMD_PORT = 9552;
 
     private PowerManager.WakeLock wakeLock;
-    private WifiManager.WifiLock wifiLock;
+    private volatile BestEffortWifiLock wifiLock;
     private SensorManager sensorManager;
     private HandlerThread sensorThread;
     private Handler sensorHandler;
@@ -78,6 +78,56 @@ public class VRFusionService extends Service implements SensorEventListener {
     private Thread tcpCmdThread;
     private volatile InetAddress pcAddress;
     private volatile String pcRequestedHost;
+    private final InstallIdentity.ShareGate installSharing = new InstallIdentity.ShareGate();
+    private final Object installIdentityLock = new Object();
+    // Null means not attempted; empty means unavailable for this service lifetime.
+    // Kept private: never part of generic STAT, discovery, or diagnostic logs.
+    private String installIdentityField;
+
+    static boolean canShareInstallIdentity() {
+        VRFusionService s = activeService;
+        return s != null && s.isRunning && s.pcAddress != null;
+    }
+
+    static boolean installIdentitySharingEnabled() {
+        VRFusionService s = activeService;
+        return s != null && s.isRunning && s.installSharing.enabled();
+    }
+
+    /** Local Settings action only; no preference restore and no remote command route. */
+    static boolean setInstallIdentitySharing(boolean enabled) {
+        VRFusionService s = activeService;
+        if (s == null) return false;
+        synchronized (s) {
+            return s.installSharing.setEnabled(enabled && activeService == s
+                    && s.isRunning && s.pcAddress != null);
+        }
+    }
+
+    private String selectedInstallIdentityStatus(InetAddress source, BooleanSupplier currentPeer) {
+        if (activeService != this || !isRunning || !currentPeer.getAsBoolean()) return "";
+        Object permit = installSharing.permit(source);
+        if (permit == null) return "";
+        String field;
+        synchronized (installIdentityLock) {
+            // Avoid touching persistent storage for a revoked request waiting on another reader.
+            if (activeService != this || !isRunning || !currentPeer.getAsBoolean()
+                    || !installSharing.current(permit, source)) return "";
+            if (installIdentityField == null) {
+                try {
+                    installIdentityField = InstallIdentity.statusField(
+                            InstallIdentity.loadOrCreate(getNoBackupFilesDir()));
+                } catch (RuntimeException unavailable) {
+                    installIdentityField = "";
+                }
+            }
+            field = installIdentityField;
+        }
+        // Recheck local consent, exact source and negotiated peer generation after IO.
+        // A reply already being sent cannot be retracted; later requests have no permit.
+        return activeService == this && isRunning && currentPeer.getAsBoolean()
+                && installSharing.current(permit, source) ? field : "";
+    }
     private int imuPort = 9550;
     private static final String DEFAULT_TARGET_IP = "192.168.31.2";
     private static final long WAKELOCK_TIMEOUT_MS = 12L * 60L * 60L * 1000L;
@@ -146,6 +196,8 @@ public class VRFusionService extends Service implements SensorEventListener {
         } else pcLeaseHandler.postDelayed(audioLeaseWatchdog,500L);
     }
     private volatile boolean isScreenOff = false;
+    private final AudioWire.ScreenMicGate screenMicGate=new AudioWire.ScreenMicGate();
+    private volatile boolean screenMicReceiverReady;
     private static final class CodecCapabilitySnapshot {
         static final CodecCapabilitySnapshot UNKNOWN =
                 new CodecCapabilitySnapshot(HdrStatusTelemetry.DecoderCapabilities.UNKNOWN, "");
@@ -177,7 +229,12 @@ public class VRFusionService extends Service implements SensorEventListener {
                 boolean flipped = (rot == android.view.Surface.ROTATION_270);
                 if (flipped != isLandscapeFlipped) {
                     isLandscapeFlipped = flipped;
-                    needRecenter.request();
+                    // Recenter is intentional when the sensor frame changes by
+                    // 180 degrees. It consumes any pending video recenter just
+                    // like an explicit user request, but initialization of an
+                    // inactive/stale service cannot consume another lifetime.
+                    if (activeService == this && isRunning) autoRecenter.manualRequest(needRecenter);
+                    else needRecenter.request();
                 }
             }
         } catch (RuntimeException ignored) {}
@@ -210,9 +267,14 @@ public class VRFusionService extends Service implements SensorEventListener {
     private final float[] correctedRotMat = new float[9];
     // Guarded by curQuat: stop/start invalidates in-flight work and old queued sensor events.
     private final VideoSession.RecenterRequest.SensorEpoch sensorEpoch = new VideoSession.RecenterRequest.SensorEpoch();
+    // Guarded by the service lock, like sensor registration itself.
+    private final SensorRateTransition sensorRate = new SensorRateTransition();
     private float rollCorrection;
     private boolean poseInverted;
     private float lastLocalWx, lastLocalWy, lastLocalWz;
+    // Confined to curQuat; cleared with the sensor epoch. Never age gyro by packet time.
+    private final GyroFreshness gyroFreshness = new GyroFreshness();
+    private final RotationSourceStatus rotationSource = new RotationSourceStatus(); // curQuat lock
 
     private float yawOffset = 0.0f;
     private volatile boolean hasInitialYaw = false;
@@ -248,11 +310,18 @@ public class VRFusionService extends Service implements SensorEventListener {
     }
     public static volatile VRFusionService activeService = null;
     private static final VideoSession.RecenterRequest staticNeedRecenter = new VideoSession.RecenterRequest();
+    private static final VideoSession.AutoRecenter autoRecenter = new VideoSession.AutoRecenter();
     private final VideoSession.RecenterRequest.PacketFlags recenterFlagPackets =
             new VideoSession.RecenterRequest.PacketFlags();
 
     public static void requestRecenter() {
-        staticNeedRecenter.request();
+        autoRecenter.manualRequest(staticNeedRecenter);
+    }
+    static VideoSession.AutoRecenter.Epoch autoRecenterEpoch() {
+        return isServiceActive ? autoRecenter.eligible() : null;
+    }
+    static boolean requestAutoRecenter(VideoSession.AutoRecenter.Epoch epoch) {
+        return isServiceActive && autoRecenter.tryRequest(epoch, staticNeedRecenter);
     }
 
     /** Display actual local streaming state, not the last requested toggle. */
@@ -437,13 +506,20 @@ public class VRFusionService extends Service implements SensorEventListener {
             if (intent == null || intent.getAction() == null) return;
             String action = intent.getAction();
             if (Intent.ACTION_SCREEN_OFF.equals(action)) {
-                service.displayCapabilityCache.invalidate();
+                // Publish privacy revocation before taking a connection or sensor lock.
+                service.updateScreenMic(false);
                 service.isScreenOff = true;
+                service.displayCapabilityCache.invalidate();
                 service.applyPowerSavingPolicy(true);
             } else if (Intent.ACTION_SCREEN_ON.equals(action)) {
+                service.updateScreenMic(service.screenMicInteractiveUnlocked()); // no automatic rearm
                 service.displayCapabilityCache.invalidate();
                 service.isScreenOff = false;
                 service.applyPowerSavingPolicy(false);
+            } else if (Intent.ACTION_USER_PRESENT.equals(action)) {
+                // A service started behind the keyguard may not receive another SCREEN_ON.
+                // Unlock only makes a local gesture eligible; it never grants an approval.
+                service.updateScreenMic(service.screenMicInteractiveUnlocked());
             } else if (PowerManager.ACTION_POWER_SAVE_MODE_CHANGED.equals(action)) {
                 service.displayCapabilityCache.invalidate();
             } else if (Intent.ACTION_BATTERY_CHANGED.equals(action)) {
@@ -465,10 +541,11 @@ public class VRFusionService extends Service implements SensorEventListener {
         @Override
         public void onReceive(Context context, Intent intent) {
             if (intent == null) return;
-            String cmd = intent.getStringExtra("cmd");
-            if (cmd != null && !cmd.isEmpty()) {
-                service.handleRemoteCommand(cmd);
-            }
+            final String raw;
+            try { raw = intent.getStringExtra("cmd"); }
+            catch(RuntimeException invalidExtra){ return; }
+            String cmd = TcpCommandLine.validateBroadcastCommand(raw);
+            if (cmd != null) service.handleRemoteCommand(cmd);
         }
     }
 
@@ -492,15 +569,20 @@ public class VRFusionService extends Service implements SensorEventListener {
             wakeLock.setReferenceCounted(false);
         }
 
-        WifiManager wm = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
-        if (wm != null) {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                wifiLock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "VRFusion::WifiLock");
-            } else {
-                wifiLock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "VRFusion::WifiLock");
-            }
-            wifiLock.setReferenceCounted(false);
-        }
+        wifiLock = BestEffortWifiLock.create(() -> {
+            WifiManager wm = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+            if (wm == null) return null;
+            int mode = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+                    ? WifiManager.WIFI_MODE_FULL_LOW_LATENCY : WifiManager.WIFI_MODE_FULL_HIGH_PERF;
+            final WifiManager.WifiLock lock = wm.createWifiLock(mode, "VRFusion::WifiLock");
+            if (lock == null) return null;
+            return new BestEffortWifiLock.Lock() {
+                public void configure() { lock.setReferenceCounted(false); }
+                public boolean isHeld() { return lock.isHeld(); }
+                public void acquire() { lock.acquire(); }
+                public void release() { lock.release(); }
+            };
+        });
 
         sensorManager = (SensorManager) getSystemService(Context.SENSOR_SERVICE);
         if (sensorManager != null) {
@@ -518,9 +600,19 @@ public class VRFusionService extends Service implements SensorEventListener {
         IntentFilter filter = new IntentFilter();
         filter.addAction(Intent.ACTION_SCREEN_OFF);
         filter.addAction(Intent.ACTION_SCREEN_ON);
+        filter.addAction(Intent.ACTION_USER_PRESENT);
         filter.addAction(Intent.ACTION_BATTERY_CHANGED);
         filter.addAction(PowerManager.ACTION_POWER_SAVE_MODE_CHANGED);
-        registerReceiver(screenStateReceiver, filter);
+        try {
+            registerReceiver(screenStateReceiver, filter);
+            screenMicReceiverReady=true;
+        } catch(RuntimeException unavailable){Log.w(TAG,"Screen receiver unavailable; microphone disabled");}
+        // Register first, then sample current state on the same main looper.
+        // No service START can create an audio peer before onCreate returns.
+        boolean interactive=false;
+        try { interactive=pm!=null&&pm.isInteractive(); } catch(RuntimeException unavailable) { /* fail closed */ }
+        isScreenOff=!interactive;
+        screenMicGate.initialize(screenMicReceiverReady&&interactive&&screenMicInteractiveUnlocked());
         try {
             displayManager=getSystemService(DisplayManager.class);
             if(displayManager!=null){displayManager.registerDisplayListener(displayListener,pcLeaseHandler);displayCacheEnabled=true;updateLandscapeOrientation();}
@@ -548,10 +640,40 @@ public class VRFusionService extends Service implements SensorEventListener {
 
     private synchronized void applyPowerSavingPolicy(boolean screenOff) {
         if (!isRunning || sensorManager == null) return;
-        sensorManager.unregisterListener(this);
         int delay = screenOff ? SensorManager.SENSOR_DELAY_GAME : SensorManager.SENSOR_DELAY_FASTEST;
-        registerTrackingSensors(delay);
-        Log.i(TAG, "Power policy updated: screenOff=" + screenOff + ", delay=" + delay);
+        SensorRateTransition.Result result = sensorRate.transition(delay, new SensorRateTransition.Port() {
+            public void retire() {
+                synchronized (curQuat) {
+                    sensorEpoch.stop();
+                    rotationSource.stop();
+                    // Preserve last calibrated pose/yaw and pending recenter requests.
+                    // Invalidate only old delivery timing and angular-velocity evidence.
+                    lastSendNanos = 0;
+                    lastLocalWx = lastLocalWy = lastLocalWz = 0f;
+                    gyroFreshness.reset();
+                    curGyro[0] = curGyro[1] = curGyro[2] = 0f;
+                }
+            }
+            public void unregister() { sensorManager.unregisterListener(VRFusionService.this); }
+            public boolean register(int rate) { return registerTrackingSensors(rate); }
+            public void publish() {
+                synchronized (curQuat) {
+                    long started=SystemClock.elapsedRealtimeNanos();
+                    sensorEpoch.start(started);
+                    rotationSource.start(sensorEpoch.capture(started));
+                }
+            }
+        });
+        if (result == SensorRateTransition.Result.CHANGED) {
+            Log.i(TAG, "Power policy updated: screenOff=" + screenOff + ", delay=" + sensorRate.activeDelay());
+        } else if (result == SensorRateTransition.Result.RESTORED) {
+            Log.w(TAG, "Sensor rate change unavailable; previous registration restored");
+        } else if (result == SensorRateTransition.Result.FAILED || result == SensorRateTransition.Result.INACTIVE) {
+            Log.w(TAG, "Sensor rate registration unavailable; stopping tracking");
+            int stoppedStartId = startOrder.latestStartId();
+            stopTracking();
+            stopSelfResult(stoppedStartId);
+        }
     }
 
     private void createNotificationChannel() {
@@ -614,8 +736,26 @@ public class VRFusionService extends Service implements SensorEventListener {
             recenterOrientation();
             return pcTrackingLease.isPcOwned() ? START_NOT_STICKY : START_STICKY;
         } else if (ACTION_TOGGLE_MIC.equals(action)) {
-            toggleMic();
+            // Exported service intents are not proof of a visible local user gesture.
+            AudioDuplex audio=audioDuplex;if(audio!=null)audio.muteLocalMic();
             return pcTrackingLease.isPcOwned() ? START_NOT_STICKY : START_STICKY;
+        }
+
+        // Only explicit tracking starts may read a destination or change
+        // ownership. An unknown/non-null Intent (including null action)
+        // must not become an independent manual start.
+        if (!ACTION_START.equals(action) && !ACTION_PC_START.equals(action)) {
+            PcTrackingLease.StartOrder.RejectedAction rejected =
+                    startOrder.rejectedAction(isRunning, pcTrackingLease.isPcOwned());
+            if (rejected == PcTrackingLease.StartOrder.RejectedAction.RETIRE_IDLE) {
+                // Match invalid PC_START retirement: satisfy a possible
+                // startForegroundService obligation, then retire only this
+                // exact Android startId (a newer queued start wins).
+                safeStartTrackingForeground(buildNotification(uiStrings.get(R.string.notification_starting, DEFAULT_TARGET_IP, imuPort)), false);
+                stopSelfResult(startId);
+                return START_NOT_STICKY;
+            }
+            return rejected == PcTrackingLease.StartOrder.RejectedAction.KEEP_PC ? START_NOT_STICKY : START_STICKY;
         }
 
         String rawIp = intent.getStringExtra(EXTRA_IP);
@@ -786,6 +926,7 @@ public class VRFusionService extends Service implements SensorEventListener {
 
     /** Called with the service lock. Update the epoch before publishing a changed peer. */
     private void updatePcAddress(InetAddress destination) {
+        installSharing.select(destination);
         tcpPeerEpoch.select(destination==null?null:destination.getHostAddress());
         pcAddress=destination;
     }
@@ -793,7 +934,14 @@ public class VRFusionService extends Service implements SensorEventListener {
     private synchronized boolean startTracking(String requestedHost, InetAddress destination) {
         if (destination == null) return isRunning;
         if (isRunning) {
-            if (!destination.equals(pcAddress)) resetDriverDisplayState();
+            if (!destination.equals(pcAddress)) {
+                // A video socket has no authenticated tracking-lease identity
+                // (USB forwarding in particular is loopback). A manual
+                // retarget can leave that old socket alive, so do not re-arm
+                // or let it trigger an automatic view change for the new PC.
+                autoRecenter.suppress();
+                resetDriverDisplayState();
+            }
             updatePcAddress(destination);
             if (requestedHost != null && !requestedHost.isEmpty()) pcRequestedHost = requestedHost;
             return true;
@@ -836,18 +984,24 @@ public class VRFusionService extends Service implements SensorEventListener {
             }
 
             if (wakeLock != null && !wakeLock.isHeld()) wakeLock.acquire(WAKELOCK_TIMEOUT_MS);
-            if (wifiLock != null && !wifiLock.isHeld()) wifiLock.acquire();
+            if (wifiLock != null && wifiLock.start() != BestEffortWifiLock.State.HELD)
+                Log.w(TAG, "Optional Wi-Fi lock unavailable; tracking continues");
 
             int delay = isScreenOff ? SensorManager.SENSOR_DELAY_GAME : SensorManager.SENSOR_DELAY_FASTEST;
             if (!registerTrackingSensors(delay)) {
                 throw new IllegalStateException("No rotation-vector sensor could be registered");
             }
+            sensorRate.started(delay);
 
             // Both workers read isRunning. Publish a fresh sensor epoch before starting them.
             synchronized (curQuat) {
-                sensorEpoch.start(SystemClock.elapsedRealtimeNanos());
+                long started=SystemClock.elapsedRealtimeNanos();
+                sensorEpoch.start(started);
+                rotationSource.start(sensorEpoch.capture(started));
                 isRunning = true;
             }
+            // Bind the new epoch before remote command workers can request recenter.
+            autoRecenter.start(SystemClock.elapsedRealtime());
             if (cmdThread != null) cmdThread.start();
             if (tcpCmdThread != null) tcpCmdThread.start();
             isServiceActive = true;
@@ -861,20 +1015,24 @@ public class VRFusionService extends Service implements SensorEventListener {
     }
 
     private synchronized void stopTracking() {
+        installSharing.select(null);
         // Cleanup is required even if startup failed before publishing isRunning.
         boolean stoppedPcOwner = pcTrackingLease.isPcOwned();
         startOrder.cancel();
         pcTrackingLease.clear();
         pcLeaseHandler.removeCallbacks(pcLeaseWatchdog);
+        autoRecenter.stop();
         isServiceActive = false;
         synchronized (curQuat) {
             isRunning = false;
             sensorEpoch.stop();
+            rotationSource.stop();
             hasInitialYaw = false;
             needRecenter.request();
             lastSendNanos = 0;
             recenterFlagPackets.clear();
             lastLocalWx = lastLocalWy = lastLocalWz = 0f;
+            gyroFreshness.reset();
             curGyro[0] = curGyro[1] = curGyro[2] = 0f;
             curRotMat[0] = 1f; curRotMat[1] = 0f; curRotMat[2] = 0f;
             curRotMat[3] = 0f; curRotMat[4] = 1f; curRotMat[5] = 0f;
@@ -885,7 +1043,11 @@ public class VRFusionService extends Service implements SensorEventListener {
         }
         resetDriverDisplayState();
         MainActivity.setRemoteCamMode(0);
-        if (sensorManager != null) sensorManager.unregisterListener(this);
+        sensorRate.stopped();
+        if (sensorManager != null) {
+            try { sensorManager.unregisterListener(this); }
+            catch (RuntimeException unavailable) { Log.w(TAG, "Sensor unregister unavailable during stop"); }
+        }
 
         if (cmdSocket != null && !cmdSocket.isClosed()) {
             try { cmdSocket.close(); } catch (Exception ignored) {}
@@ -911,9 +1073,8 @@ public class VRFusionService extends Service implements SensorEventListener {
         if (wakeLock != null && wakeLock.isHeld()) {
             try { wakeLock.release(); } catch (RuntimeException ignored) {}
         }
-        if (wifiLock != null && wifiLock.isHeld()) {
-            try { wifiLock.release(); } catch (RuntimeException ignored) {}
-        }
+        if (wifiLock != null && wifiLock.stop() == BestEffortWifiLock.State.UNCERTAIN)
+            Log.w(TAG, "Optional Wi-Fi lock release uncertain");
 
         DatagramSocket sender = imuSocket;
         imuSocket = null;
@@ -928,7 +1089,7 @@ public class VRFusionService extends Service implements SensorEventListener {
     }
 
     private void recenterOrientation() {
-        needRecenter.request();
+        autoRecenter.manualRequest(needRecenter);
         Log.i(TAG, "Recenter requested");
     }
 
@@ -959,8 +1120,9 @@ public class VRFusionService extends Service implements SensorEventListener {
             flipYaw180 = !flipYaw180;
             requestRecenter();
             saveSettings();
-        } else if ("SET_FLIP".equals(verb) && parts.length > 1) {
-            boolean want = "1".equals(parts[1]) || "true".equalsIgnoreCase(parts[1]);
+        } else if ("SET_FLIP".equals(verb)) {
+            Boolean want = TcpCommandLine.booleanArgument(parts);
+            if (want == null) return;
             if (flipYaw180 != want) {
                 flipYaw180 = want;
                 requestRecenter();
@@ -969,46 +1131,50 @@ public class VRFusionService extends Service implements SensorEventListener {
         } else if ("TOGGLE_ROLL".equals(verb) && parts.length == 1) {
             invertRoll = !invertRoll;
             saveSettings();
-        } else if (("SET_ROLL".equals(verb) || "ROLL_INV".equals(verb)) && parts.length > 1) {
-            invertRoll = "1".equals(parts[1]) || "true".equalsIgnoreCase(parts[1]);
+        } else if ("SET_ROLL".equals(verb) || "ROLL_INV".equals(verb)) {
+            Boolean want = TcpCommandLine.booleanArgument(parts);
+            if (want == null) return;
+            invertRoll = want;
             saveSettings();
-        } else if ("SCALE".equals(verb) && parts.length > 1) {
+        } else if ("SCALE".equals(verb)) {
             try {
-                float s = Float.parseFloat(parts[1]);
-                if (!Float.isNaN(s) && !Float.isInfinite(s)) MainActivity.setRemoteEyeScale(s);
+                Float s = TcpCommandLine.finiteFloatArgument(parts);
+                if (s != null) MainActivity.setRemoteEyeScale(s);
             } catch (Exception ignored) {}
-        } else if ("OFFSET_Y".equals(verb) && parts.length > 1) {
+        } else if ("OFFSET_Y".equals(verb)) {
             try {
-                int off = Integer.parseInt(parts[1]);
-                MainActivity.setRemoteOffsetY(off);
+                Integer off = TcpCommandLine.integerArgument(parts);
+                if (off != null) MainActivity.setRemoteOffsetY(off);
             } catch (Exception ignored) {}
-        } else if ("UI_SCALE".equals(verb) && parts.length > 1) {
+        } else if ("UI_SCALE".equals(verb)) {
             try {
-                float u = Float.parseFloat(parts[1]);
-                if (!Float.isNaN(u) && !Float.isInfinite(u)) MainActivity.setRemoteUiScale(u);
+                Float u = TcpCommandLine.finiteFloatArgument(parts);
+                if (u != null) MainActivity.setRemoteUiScale(u);
             } catch (Exception ignored) {}
-        } else if ("DIVIDER".equals(verb) && parts.length > 1) {
+        } else if ("DIVIDER".equals(verb)) {
             try {
-                int d = Integer.parseInt(parts[1]);
-                MainActivity.setRemoteDivider(d);
+                Integer d = TcpCommandLine.integerArgument(parts);
+                if (d != null) MainActivity.setRemoteDivider(d);
             } catch (Exception ignored) {}
-        } else if ("IPD".equals(verb) && parts.length > 1) {
+        } else if ("IPD".equals(verb)) {
             try {
-                float valMm = Float.parseFloat(parts[1]);
-                if (!Float.isNaN(valMm) && !Float.isInfinite(valMm)) {
+                Float valMm = TcpCommandLine.finiteFloatArgument(parts);
+                if (valMm != null) {
                     // Approximate 1080p 6.5" panel total separation (~16 px/mm across both eyes -> 8 px/mm per eye).
                     int shift = Math.round((valMm - 63.0f) * 8.0f);
                     applyRemoteIpdShift(shift);
                 }
             } catch (Exception ignored) {}
-        } else if (("IPD_SHIFT".equals(verb) || "SET_IPD_SHIFT".equals(verb)) && parts.length > 1) {
+        } else if ("IPD_SHIFT".equals(verb) || "SET_IPD_SHIFT".equals(verb)) {
             try {
-                int shift = Integer.parseInt(parts[1]);
-                applyRemoteIpdShift(shift);
+                Integer shift = TcpCommandLine.integerArgument(parts);
+                if (shift != null) applyRemoteIpdShift(shift);
             } catch (Exception ignored) {}
-        } else if ("SET_CAM_MODE".equals(verb) && parts.length > 1) {
+        } else if ("SET_CAM_MODE".equals(verb)) {
             try {
-                int m = Integer.parseInt(parts[1]);
+                Integer parsed = TcpCommandLine.integerArgument(parts);
+                if (parsed == null) return;
+                int m = parsed;
                 if (m >= 0 && m <= 4 && (m == 0 || (MainActivity.remoteDoviP81() == null && !MainActivity.doviP81Active()))) {
                     MainActivity.setRemoteCamMode(m);
                     sendUdpToDriver("SET_CAM_MODE " + m);
@@ -1031,14 +1197,16 @@ public class VRFusionService extends Service implements SensorEventListener {
             if (parts.length == 2 && ("H264".equalsIgnoreCase(parts[1]) || "AVC".equalsIgnoreCase(parts[1]))) {
                 MainActivity.setRemoteVideoCodec(android.media.MediaFormat.MIMETYPE_VIDEO_AVC);
             } else if ("DOVI_P81".equalsIgnoreCase(parts[1])) {
-                DolbyP81Config config = DolbyP81Config.acceptCommand(cmd,
+                DolbyP81Config.applyCommand(cmd,
                         StereoGeometry.STREAM_WIDTH, StereoGeometry.STREAM_HEIGHT,
-                        request -> AndroidHdrCapabilities.findP81Decoder(this, request) != null);
-                MainActivity.setRemoteDoviP81(config);
-                if (config != null && MainActivity.getRemoteCamMode() != 0) {
-                    MainActivity.setRemoteCamMode(0);
-                    sendUdpToDriver("SET_CAM_MODE 0");
-                }
+                        request -> AndroidHdrCapabilities.findP81Decoder(this, request) != null,
+                        config -> {
+                            MainActivity.setRemoteDoviP81(config);
+                            if (config != null && MainActivity.getRemoteCamMode() != 0) {
+                                MainActivity.setRemoteCamMode(0);
+                                sendUdpToDriver("SET_CAM_MODE 0");
+                            }
+                        });
             } else if (parts.length == 2 && "HEVC_HDR10PLUS".equalsIgnoreCase(parts[1])) {
                 MainActivity.setRemoteVideoCodec(android.media.MediaFormat.MIMETYPE_VIDEO_HEVC, true);
             } else if (parts.length == 2 && ("HEVC".equalsIgnoreCase(parts[1]) || "H265".equalsIgnoreCase(parts[1]))) {
@@ -1107,8 +1275,8 @@ public class VRFusionService extends Service implements SensorEventListener {
     }
 
     /** Add microphone foreground type only on authenticated, explicit capture activation. */
-    synchronized boolean prepareAudioMic(AudioDuplex expected) {
-        if (!isRunning || audioDuplex != expected || pcAddress == null
+    synchronized boolean prepareAudioMic(AudioDuplex expected,long screenApproval) {
+        if (!screenMicAllowed(screenApproval) || !screenMicInteractiveUnlocked() || !isRunning || audioDuplex != expected || pcAddress == null
                 || checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) != android.content.pm.PackageManager.PERMISSION_GRANTED) return false;
         try {
             startTrackingForeground(buildNotification(uiStrings.get(R.string.notification_tracking,pcAddress.getHostAddress(),imuPort)), true);
@@ -1140,7 +1308,60 @@ public class VRFusionService extends Service implements SensorEventListener {
         AudioDuplex old=audioDuplex;audioDuplex=null;
         if(old!=null)old.close();
     }
-    private void toggleMic() { AudioDuplex audio=audioDuplex;if(audio!=null)audio.toggleLocalMic(); }
+    /** One-shot local power card only. Do not retain or query a retired service. */
+    static BestEffortWifiLock.Snapshot localWifiLockSnapshot(){
+        VRFusionService service=activeService;
+        if(service==null)return BestEffortWifiLock.Snapshot.noService();
+        BestEffortWifiLock lock=service.wifiLock;
+        if(lock==null)return BestEffortWifiLock.Snapshot.unknown();
+        BestEffortWifiLock.Snapshot result=lock.snapshot();
+        return activeService==service&&service.wifiLock==lock&&result.currentFor(lock)
+                ?result:BestEffortWifiLock.Snapshot.unknown();
+    }
+    /** UI handoff may only recheck immutable identities, never call Android Wi-Fi APIs. */
+    static BestEffortWifiLock.Snapshot currentLocalWifiLockSnapshot(BestEffortWifiLock.Snapshot result){
+        VRFusionService service=activeService;
+        if(result.service==BestEffortWifiLock.ServicePresence.ABSENT)
+            return service==null?result:BestEffortWifiLock.Snapshot.unknown();
+        return service!=null&&result.currentFor(service.wifiLock)&&activeService==service
+                ?result:BestEffortWifiLock.Snapshot.unknown();
+    }
+    private void updateScreenMic(boolean allowed){
+        screenMicGate.screenChanged(allowed);
+        if(!allowed){AudioDuplex audio=audioDuplex;if(audio!=null)audio.revokeScreenMic();}
+    }
+    private boolean screenMicInteractiveUnlocked(){
+        try {
+            PowerManager power=(PowerManager)getSystemService(Context.POWER_SERVICE);
+            android.app.KeyguardManager keyguard=(android.app.KeyguardManager)getSystemService(Context.KEYGUARD_SERVICE);
+            return power!=null&&power.isInteractive()&&keyguard!=null&&!keyguard.isKeyguardLocked();
+        } catch(RuntimeException unavailable){return false;}
+    }
+    boolean screenMicAllowed(long approval){return screenMicReceiverReady&&activeService==this&&isRunning&&screenMicGate.allows(approval);}
+    boolean auditScreenMic(AudioDuplex expected){
+        if(!screenMicReceiverReady||activeService!=this||!isRunning||audioDuplex!=expected)return false;
+        boolean allowed=screenMicInteractiveUnlocked();
+        // A late positive audit never changes the gate. A negative observation is
+        // global to this service lifetime even if its audio peer changed during the query.
+        if(!allowed&&activeService==this)updateScreenMic(false);
+        return allowed&&activeService==this&&isRunning&&audioDuplex==expected;
+    }
+    long screenMicLocalApproval(){
+        if(!screenMicReceiverReady||activeService!=this||!isRunning)return AudioWire.ScreenMicGate.DENIED;
+        boolean allowed=screenMicInteractiveUnlocked();
+        // Only this actual local gesture can recover a conservative false audit
+        // when Android is interactive/unlocked but no new screen event arrives.
+        // The epoch is not reset; remote/new connections remain unapproved.
+        screenMicGate.screenChanged(allowed);
+        return screenMicGate.localApproval(allowed,true);
+    }
+    static boolean toggleMicFromVisibleActivity(MainActivity source){
+        if(source==null||!source.isMicGestureCurrent())return false;
+        VRFusionService service=activeService;
+        if(service==null||!service.isRunning)return false;
+        AudioDuplex audio=service.audioDuplex;
+        return audio!=null&&audio.toggleLocalMic();
+    }
 
     @Override
     public void onAccuracyChanged(Sensor sensor, int accuracy) {}
@@ -1170,7 +1391,8 @@ public class VRFusionService extends Service implements SensorEventListener {
                 hz =  wz;
             }
             synchronized (curQuat) {
-                if (!isCurrentTracking(generation)) return;
+                if (!isCurrentTracking(generation) ||
+                        !gyroFreshness.accept(event.timestamp, SystemClock.elapsedRealtimeNanos())) return;
                 lastLocalWx = hx; lastLocalWy = hy; lastLocalWz = hz;
                 RollInversion.worldGyro(curRotMat, hx, hy, hz, poseInverted, curGyro);
             }
@@ -1295,13 +1517,22 @@ public class VRFusionService extends Service implements SensorEventListener {
                 if (!isCurrentTracking(generation)) return;
                 if (!VideoSession.RecenterRequest.commitQuaternion(curQuat, qw, qx, qy, qz,
                         recenter, recenterFlagPackets)) return;
+                // Diagnostic only: a selected/registered sensor alone is not measured evidence.
+                rotationSource.accept(generation,
+                        event.sensor.getType()==Sensor.TYPE_GAME_ROTATION_VECTOR
+                                ?RotationSourceStatus.Source.GAME:RotationSourceStatus.Source.FUSED,
+                        event.timestamp,SystemClock.elapsedRealtimeNanos());
                 // Publish the normalized quaternion, yaw, unreflected gyro basis and pulse
                 // under one lock. Neither invalid nor retired candidates alter tracking state.
                 yawOffset = candidateYaw;
                 if (recenter != null) hasInitialYaw = true;
                 System.arraycopy(candidateRotMat, 0, curRotMat, 0, curRotMat.length);
                 rollCorrection = candidateRoll;
-                RollInversion.worldGyro(curRotMat, lastLocalWx, lastLocalWy, lastLocalWz, invert, curGyro);
+                if (gyroFreshness.usableAt(event.timestamp, SystemClock.elapsedRealtimeNanos())) {
+                    RollInversion.worldGyro(curRotMat, lastLocalWx, lastLocalWy, lastLocalWz, invert, curGyro);
+                } else {
+                    curGyro[0] = curGyro[1] = curGyro[2] = 0f;
+                }
                 poseInverted = invert;
                 lastSendNanos = now;
 
@@ -1317,7 +1548,16 @@ public class VRFusionService extends Service implements SensorEventListener {
                 }
             }
             if (recenter != null) Log.i(TAG, "Recenter calibrated: yawOffset=" + Math.toDegrees(candidateYaw) + ", flip180=" + flip);
-            sendImuPacket(stampUs, generation);
+            sendImuPacket(stampUs, generation, event.timestamp);
+        }
+    }
+
+    private String rotationSourceField(){
+        synchronized(curQuat){
+            RotationSourceStatus.Source source=isRunning&&activeService==this
+                    ?rotationSource.currentAt(SystemClock.elapsedRealtimeNanos())
+                    :RotationSourceStatus.Source.UNKNOWN;
+            return ";ROT_SOURCE="+source.name();
         }
     }
 
@@ -1326,18 +1566,24 @@ public class VRFusionService extends Service implements SensorEventListener {
         return isRunning && activeService == this && sensorEpoch.current(generation);
     }
 
-    private void sendImuPacket(long stampUs, long generation) {
+    private void sendImuPacket(long stampUs, long generation, long rotationTimestamp) {
         DatagramSocket sender;
         InetAddress destination;
         float qw, qx, qy, qz, gx, gy, gz;
         short flags;
+        long capturedGyro;
         synchronized (curQuat) {
             if (!isCurrentTracking(generation)) return;
             sender = imuSocket;
             destination = pcAddress;
             if (sender == null || destination == null) return;
             qw = curQuat[0]; qx = curQuat[1]; qy = curQuat[2]; qz = curQuat[3];
-            gx = curGyro[0]; gy = curGyro[1]; gz = curGyro[2];
+            capturedGyro = gyroFreshness.captureAt(rotationTimestamp, SystemClock.elapsedRealtimeNanos());
+            if (capturedGyro != 0L) {
+                gx = curGyro[0]; gy = curGyro[1]; gz = curGyro[2];
+            } else {
+                gx = gy = gz = 0f;
+            }
             flags = recenterFlagPackets.next();
         }
 
@@ -1346,6 +1592,13 @@ public class VRFusionService extends Service implements SensorEventListener {
         try {
             imuDatagram.setAddress(destination);
             imuDatagram.setPort(imuPort);
+            // A rate change can retire the captured epoch while formatting this packet.
+            // Never hold the pose lock across the native send; an entered syscall cannot be recalled.
+            synchronized (curQuat) {
+                if (!isCurrentTracking(generation)) return;
+                gyroFreshness.clearExpiredPacket(packetBuffer, capturedGyro, rotationTimestamp,
+                        SystemClock.elapsedRealtimeNanos(), flags, stampUs, qw, qx, qy, qz, gx, gy, gz);
+            }
             sender.send(imuDatagram);
             lastImuStampUs=stampUs;
             packetCounter++;
@@ -1356,6 +1609,7 @@ public class VRFusionService extends Service implements SensorEventListener {
     @Override
     public void onDestroy() {
         if (activeService == this) activeService = null;
+        screenMicReceiverReady=false;
         try { unregisterReceiver(screenStateReceiver); } catch (Exception ignored) {}
         try { unregisterReceiver(commandReceiver); } catch (Exception ignored) {}
         displayCacheEnabled=false;displayCapabilityCache.invalidate();
@@ -1525,17 +1779,17 @@ public class VRFusionService extends Service implements SensorEventListener {
 
         @Override
         public void run() {
-            byte[] buf = new byte[1024];
+            // DatagramSocket truncates to receive capacity. One extra sentinel
+            // byte makes every oversized datagram fail the existing 1024B limit.
+            byte[] buf = new byte[TcpCommandLine.MAX_BYTES+1];
             while (service.isRunning && !socket.isClosed()) {
                 try {
                     DatagramPacket packet = new DatagramPacket(buf, buf.length);
                     socket.receive(packet);
                     if (socket.isClosed() || !service.isRunning) break;
-                    String msg = new String(packet.getData(), packet.getOffset(), packet.getLength(), "UTF-8").trim();
-                    String cmd = msg.startsWith("CMD:") ? msg.substring(4).trim() : msg;
-                    if (!cmd.isEmpty() && !cmd.equalsIgnoreCase("PING") && !cmd.equalsIgnoreCase("GET_STAT")) {
-                        service.handleRemoteCommand(cmd);
-                    }
+                    String cmd=TcpCommandLine.decodeDatagram(packet.getData(),packet.getOffset(),packet.getLength());
+                    if(cmd==null)continue; // malformed datagram: no dispatch or reply
+                    if(TcpCommandLine.routesRemote(cmd))service.handleRemoteCommand(cmd);
                     String resp = getStatusString();
                     byte[] respBytes = resp.getBytes("UTF-8");
                     DatagramPacket reply = new DatagramPacket(respBytes, respBytes.length, packet.getAddress(), packet.getPort());
@@ -1551,6 +1805,50 @@ public class VRFusionService extends Service implements SensorEventListener {
         InetAddress selected = pcAddress;
         return isRunning && selected != null && source != null
                 && (selected.equals(source) || source.isLoopbackAddress());
+    }
+
+    private final DecoderActivity.GateLog videoBindGateLog = new DecoderActivity.GateLog();
+    private final DecoderActivity.GateLog controlActivityGateLog = new DecoderActivity.GateLog();
+    private void logVideoBindGate(DecoderActivity.GateReason reason) {
+        if (videoBindGateLog.shouldLog(reason)) {
+            try { Log.i(TAG, "decoder_activity_gate=" + reason.name()); } catch (RuntimeException ignored) {}
+        }
+    }
+    private void logControlActivityGate(DecoderActivity.GateReason reason) {
+        if (controlActivityGateLog.shouldLog(reason)) {
+            try { Log.i(TAG, "decoder_activity_gate=" + reason.name()); } catch (RuntimeException ignored) {}
+        }
+    }
+
+    /** Diagnostic-only ownership; unlike command lease compatibility, do not
+     * associate a loopback video route with a selected LAN PC. */
+    static BooleanSupplier bindVideoTelemetryPeer(InetAddress source) {
+        VRFusionService service=activeService;
+        if(service==null)return null;
+        if(!service.isRunning){
+            service.logVideoBindGate(DecoderActivity.GateReason.SERVICE_STOPPED);
+            return null;
+        }
+        InetAddress selected=service.pcAddress;
+        if(selected==null){
+            service.logVideoBindGate(DecoderActivity.GateReason.NO_SELECTED_PC);
+            return null;
+        }
+        if(source==null){
+            service.logVideoBindGate(DecoderActivity.GateReason.SOURCE_MISSING);
+            return null;
+        }
+        if(!(selected.equals(source)||(selected.isLoopbackAddress()&&source.isLoopbackAddress()))){
+            service.logVideoBindGate(DecoderActivity.GateReason.ROUTE_CLASS_MISMATCH);
+            return null;
+        }
+        BooleanSupplier bound=service.selectedPeerBinding(source);
+        if(bound==null){
+            service.logVideoBindGate(DecoderActivity.GateReason.EPOCH_UNBOUND);
+            return null;
+        }
+        service.logVideoBindGate(DecoderActivity.GateReason.BOUND_OK);
+        return ()->activeService==service&&bound.getAsBoolean()&&service.isRunning&&selected.equals(service.pcAddress);
     }
 
     private BooleanSupplier selectedPeerBinding(InetAddress source) {
@@ -1683,7 +1981,24 @@ public class VRFusionService extends Service implements SensorEventListener {
             }
             if(TcpCommandLine.routesRemote(cmd))
                 service.handleRemoteCommand(cmd);
-            return new TcpCommandLine.Reply(getStatusString()+"\n",false);
+            String status=getStatusString();
+            if("GET_STAT".equals(cmd)&&persistentPeer!=null&&persistentPeer.getAsBoolean()) {
+                String video=MainActivity.decoderActivityStatus(SystemClock.elapsedRealtime());
+                // Versioned software extension support, not runtime/hardware readiness.
+                // Bits 0/1: decoder activity/local power; bit 2: install identity support.
+                // The exact original GET_STAT (not CMD-prefixed/legacy) may include
+                // a pseudonymous UUID only with local, current, exact-source permission.
+                String install = "GET_STAT".equals(line)
+                        ? service.selectedInstallIdentityStatus(client.getInetAddress(), persistentPeer) : "";
+                String rotation=service.rotationSourceField();
+                if(persistentPeer.getAsBoolean()){
+                    service.logControlActivityGate(video.isEmpty()
+                            ? DecoderActivity.GateReason.NO_ACTIVITY_FROM_UI
+                            : DecoderActivity.GateReason.PUBLISHED_OK);
+                    status+=";EXT_CAPS_V1=7"+video+install+rotation;
+                }
+            }
+            return new TcpCommandLine.Reply(status+"\n",false);
         }
         @Override
         public void run() {

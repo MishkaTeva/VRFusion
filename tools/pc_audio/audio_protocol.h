@@ -30,29 +30,55 @@ inline bool nonblank_endpoint_name(const std::wstring& name) {
     return false;
 }
 using Bytes=std::vector<uint8_t>;
+// Caller uses the same synchronization as Queue. Consumption ends at pop/read.
+// While exact, accepted == consumed + overflow + cleared + depth (stereo frames).
+struct FrameLedger {
+    uint64_t accepted=0,consumed=0,overflow=0,cleared=0;
+    size_t depth=0;
+    bool exact=true;
+};
+namespace detail {
+inline void add_frames(uint64_t& total,uint64_t frames,bool& exact) noexcept {
+    if(frames>UINT64_MAX-total){total=UINT64_MAX;exact=false;}
+    else total+=frames;
+}
+}
 class Queue {
     static constexpr size_t limit=queue_frames*stereo_frame_bytes;
     std::deque<Bytes> q_;
     size_t offset_=0,bytes_=0;
+    FrameLedger totals_;
 public:
     uint64_t dropped=0;
+    FrameLedger frame_ledger()const noexcept {
+        auto result=totals_;result.depth=pending_frames();return result;
+    }
     void push(Bytes b) {
         if(b.empty()||b.size()>max_payload||b.size()%stereo_frame_bytes)
             throw std::runtime_error("invalid bounded stereo queue sample");
         while(bytes_+b.size()>limit) {
-            bytes_-=q_.front().size()-offset_;
-            q_.pop_front();offset_=0;++dropped;
+            const auto remaining=q_.front().size()-offset_;
+            detail::add_frames(totals_.overflow,remaining/stereo_frame_bytes,totals_.exact);
+            bytes_-=remaining;
+            q_.pop_front();offset_=0;
+            detail::add_frames(dropped,1,totals_.exact); // entries, not frames
         }
-        bytes_+=b.size();q_.push_back(std::move(b));
+        const auto size=b.size();
+        q_.push_back(std::move(b));bytes_+=size;
+        detail::add_frames(totals_.accepted,size/stereo_frame_bytes,totals_.exact);
     }
     bool empty()const{return q_.empty();}
     size_t pending_frames()const{return bytes_/stereo_frame_bytes;}
-    void clear(){q_.clear();offset_=0;bytes_=0;}
+    void clear(){
+        detail::add_frames(totals_.cleared,pending_frames(),totals_.exact);
+        q_.clear();offset_=0;bytes_=0;
+    }
     Bytes pop(){
         if(q_.empty())return {};
         auto b=std::move(q_.front());q_.pop_front();
         bytes_-=b.size()-offset_;
         if(offset_){b.erase(b.begin(),b.begin()+static_cast<std::ptrdiff_t>(offset_));offset_=0;}
+        detail::add_frames(totals_.consumed,b.size()/stereo_frame_bytes,totals_.exact);
         return b;
     }
     size_t read(uint8_t* out,size_t n){
@@ -63,6 +89,7 @@ public:
             std::memcpy(out+used,b.data()+offset_,k);used+=k;offset_+=k;bytes_-=k;
             if(offset_==b.size()){q_.pop_front();offset_=0;}
         }
+        detail::add_frames(totals_.consumed,used/stereo_frame_bytes,totals_.exact);
         return used;
     }
 };

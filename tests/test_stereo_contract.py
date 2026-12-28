@@ -55,6 +55,80 @@ def driver_geometry():
     return constants
 
 
+def java_block(text, header):
+    """Extract one balanced block from Java with comments and literals masked."""
+    matches = list(re.finditer(header + r"\s*\{", text))
+    if len(matches) != 1:
+        raise AssertionError(f"Expected one block for {header}, found {len(matches)}")
+    start = matches[0].end()
+    depth = 1
+    for pos in range(start, len(text)):
+        depth += (text[pos] == "{") - (text[pos] == "}")
+        if not depth:
+            return re.sub(r"\s+", "", text[start:pos])
+    raise AssertionError(f"Unclosed block for {header}")
+
+
+class HudContractTest(unittest.TestCase):
+    """Static wiring only. Android rendering and panel wear require device checks."""
+
+    @classmethod
+    def setUpClass(cls):
+        text = source(ANDROID.with_name("MainActivity.java"))
+        cls.java = re.sub(r'''//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*' ''',
+                          " ", text, flags=re.S | re.X)
+        cls.hud = cls.method("updateVRHud")
+
+    @classmethod
+    def method(cls, name):
+        return java_block(cls.java, rf"\b(?:void|boolean)\s+{name}\s*\([^)]*\)")
+
+    def test_video_divider_and_hud_are_siblings(self):
+        layout = self.method("buildStereoVRUI")
+        self.assertIn("surfaceView=newSurfaceView(", layout)
+        self.assertIn("centerDivider=newView(", layout)
+        for child in ("surfaceView", "centerDivider", "stereoContainer", "controlViewport"):
+            self.assertEqual(re.findall(rf"(\w+)\.addView\({child}[,)]", layout), ["root"])
+
+    def test_orbit_moves_only_info_boxes(self):
+        orbit = java_block(self.hud, r"if\(isHudVisible&&now-lastOrbitShiftTime>[^)]+\)")
+        self.assertCountEqual(
+            re.findall(r"(\w+)\.setTranslation([XY])\(ORBIT_OFFSETS\[orbitIndex\]\[(\d)\]\);", orbit),
+            [(eye + "EyeInfoBox", axis, index)
+             for eye in ("left", "right") for axis, index in (("X", "0"), ("Y", "1"))],
+        )
+        self.assertEqual(orbit.count("setTranslation"), 4)
+        self.assertNotRegex(orbit, r"surfaceView|centerDivider|stereoContainer|controlViewport|"
+                                  r"applyDisplaySettings|LayoutParams|StereoGeometry|[Ee]yeShift")
+
+    def test_auto_hide_is_video_only_and_dialog_safe(self):
+        hide = java_block(self.hud, r"if\(hasVideo&&settingsDialog==null&&cameraDialog==null"
+                                    r"&&hudHideTime>0&&now>=hudHideTime\)")
+        self.assertIn("setHudVisibility(false);", hide)
+        self.assertEqual(self.hud.count("setHudVisibility(false)"), 1)
+        visibility = self.method("setHudVisibility")
+        self.assertCountEqual(re.findall(r"(\w+)\.setVisibility\(", visibility),
+                              ["stereoContainer", "controlViewport"])
+        self.assertEqual(visibility.count(".setVisibility(visible?View.VISIBLE:View.GONE)"), 2)
+        for body in (hide, visibility):
+            self.assertNotRegex(body, r"surfaceView|centerDivider|applyDisplaySettings|LayoutParams")
+
+    def test_brightness_order(self):
+        self.assertIn("brightness.setDimmed(true);", self.hud)
+        self.assertLess(self.hud.rindex("brightness.setDimmed("), self.hud.index("syncBrightness(hasVideo);"))
+        resume = self.method("onResume")
+        touch = java_block(self.method("onTouchEvent"), r"if\(event.getAction\(\)==android.view.MotionEvent.ACTION_DOWN\)")
+        for body in (resume, touch):
+            self.assertLess(body.index("brightness.setDimmed(false);"), body.index("syncBrightness(receivingVideo("))
+        self.assertLess(resume.index("videoResumed=true;"), resume.index("syncBrightness("))
+        pause = self.method("onPause")
+        self.assertLess(pause.index("videoResumed=false;"), pause.index("syncBrightness(false);"))
+        sync = self.method("syncBrightness")
+        self.assertIn("getWindow().setAttributes(lp);brightness.applied(mode);", java_block(sync, r"try"))
+        self.assertEqual(sync.count("brightness.applied("), 1)
+
+
+
 class StereoContractTest(unittest.TestCase):
     def test_driver_eye_and_pipe_geometry(self):
         geometry = driver_geometry()

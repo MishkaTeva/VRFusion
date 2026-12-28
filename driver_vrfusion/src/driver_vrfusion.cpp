@@ -6,10 +6,12 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <ole2.h>
+#include <oleauto.h>
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <openvr_driver.h>
 #include <thread>
+#include <functional>
 #include <atomic>
 #include <mutex>
 #include <cmath>
@@ -33,16 +35,23 @@
 #pragma comment(lib, "dxgi.lib")
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "gdi32.lib")
+#pragma comment(lib, "ole32.lib")
+#pragma comment(lib, "oleaut32.lib")
 
 #include <NuiApi.h>
 #include <Xinput.h>
 
 #include "haptic_output.h"
+#include "input_publish_retry.h"
 #include "floor_geometry.h"
 #include "fbt_calibration.h"
+#include "kinect_body_selection.h"
+#include "kinect_diagnostic.h"
+#include "kinect_sensor_selection.h"
 #include "kinect_camera.h"
 #include "kinect_camera_pipe.h"
 #include "hmd_imu.h"
+#include "neutral_yaw_confirmation.h"
 #include "imu_session.h"
 #include "stereo_layout.h"
 #include "display_settings_command.h"
@@ -54,6 +63,7 @@
 #include "mirror_lifecycle.h"
 #include "kinect_tilt_mailbox.h"
 #include "pose_math.h"
+#include "kinect_smoothing.h"
 
 using namespace vr;
 
@@ -89,6 +99,8 @@ static float g_nearestObstacleDist = 99.0f;
 static uint64_t g_lastObstacleSampleMs = 0;
 static uint64_t g_lastDepthCoverageMs = 0;
 static int g_depthCoverage[3] = { -1, -1, -1 };
+static int g_depthCoverage3x3[9] = { -1, -1, -1, -1, -1, -1, -1, -1, -1 };
+static uint8_t g_depthLowEdgeBits = 0;
 static std::mutex g_radarStateMutex;
 static float g_radarFloorPlane[4] = { 0.0f, 1.0f, 0.0f, 1.0f };
 static uint64_t g_lastRadarFloorSampleMs = 0;
@@ -118,6 +130,7 @@ static std::atomic<float> g_lastHeadZ{ 2.0f };
 // ── Kinect Camera Stream & Passthrough ──
 static std::atomic<uint64_t> g_kinectCamSelection{ 0 }; // 0: OFF, 1: RGB, 2: DEPTH, 3: IR, 4: PIP
 static std::atomic<bool> g_kinectCamPipeActive{ false };
+static std::atomic<bool> g_kinectSelectedActive{false};
 static std::atomic<float> g_kinectAccX{ 0.0f };
 static std::atomic<float> g_kinectAccY{ -1.0f };
 static std::atomic<float> g_kinectAccZ{ 0.0f };
@@ -143,6 +156,7 @@ static bool RequestKinectCameraMode(int mode,int& applied) {
     const auto previous=g_kinectCamSelection.load();
     applied=vrfusion::CameraMode(previous);
     const int requested=mode<0?(applied+1)%5:mode;
+    if(requested!=0&&!g_kinectSelectedActive.load())return false;
     if(!vrfusion::CameraModeAvailable(requested,g_kinectColorAvailable,g_kinectDepthAvailable))return false;
     g_kinectCamSelection.store(vrfusion::SelectCameraMode(previous,requested));
     applied=requested;
@@ -911,20 +925,24 @@ private:
                 continue;
             }
 
+            // Reject a reader attached before a sensor is explicitly/uniquely
+            // selected; it cannot queue a camera request for a future device.
+            if(!g_kinectSelectedActive.load()) {DisconnectNamedPipe(pipe);Sleep(40);continue;}
             g_kinectCamPipeActive.store(true);
             uint64_t lastCounter = 0;
-            while (m_running) {
+            while (m_running && g_kinectSelectedActive.load()) {
                 {
                     std::unique_lock<std::mutex> lk(g_kinectCamMutex);
                     g_kinectCamCv.wait_for(lk, std::chrono::milliseconds(40), [this, lastCounter]() {
                         return g_kinectCamStamp.sequence != lastCounter || !m_running;
                     });
-                    if (!m_running) break;
+                    if (!m_running || !g_kinectSelectedActive.load()) break;
                     if (g_kinectCamStamp.sequence == lastCounter) continue;
                     lastCounter = g_kinectCamStamp.sequence;
                     if (!g_kinectCamStamp.Current(g_kinectCamSelection.load(), std::chrono::steady_clock::now())) continue;
                     sendBuf = g_kinectCamFrame;
                 }
+                if(!g_kinectSelectedActive.load())break;
                 if (!sendBuf || sendBuf->empty()) continue;
                 if (!vrfusion::WriteCameraPipeFrame(pipe, event, sendBuf->data(),
                     static_cast<DWORD>(sendBuf->size()), m_running)) break;
@@ -987,6 +1005,7 @@ static std::mutex g_hmdYawCorrectionMutex;
 static std::atomic<float> g_hmdYawCorrectionRad{ 0.0f };
 static std::atomic<bool>  g_autoYawDriftFix{ true };
 static uint64_t g_hmdYawCorrectionEpoch=0; // guarded by correction mutex
+static vrfusion::NeutralYawConfirmation g_neutralYaw; // guarded by correction mutex
 struct HmdYawSnapshot { float radians;uint64_t epoch; };
 static HmdYawSnapshot SnapshotHmdYawCorrection() {
     std::lock_guard<std::mutex> lk(g_hmdYawCorrectionMutex);
@@ -995,11 +1014,33 @@ static HmdYawSnapshot SnapshotHmdYawCorrection() {
 static void ResetHmdYawCorrection() {
     std::lock_guard<std::mutex> lk(g_hmdYawCorrectionMutex);
     g_hmdYawCorrectionRad.store(0.0f);++g_hmdYawCorrectionEpoch;
+    g_neutralYaw.Invalidate(GetTickCount64());
 }
-static bool TryIntegrateHmdYawCorrection(uint64_t epoch,float error) {
+static void SetHmdYawConfirmationEnabled(bool enabled) {
     std::lock_guard<std::mutex> lk(g_hmdYawCorrectionMutex);
-    if(epoch!=g_hmdYawCorrectionEpoch||!std::isfinite(error)||std::abs(error)>=.22f)return false;
-    g_hmdYawCorrectionRad.store(std::clamp(g_hmdYawCorrectionRad.load()+error*.004f,-.35f,.35f));
+    if(g_autoYawDriftFix.exchange(enabled)==enabled) return;
+    ++g_hmdYawCorrectionEpoch;
+    g_neutralYaw.Invalidate(GetTickCount64());
+}
+static void InvalidateHmdYawObservation() {
+    std::lock_guard<std::mutex> lk(g_hmdYawCorrectionMutex);
+    g_neutralYaw.Invalidate(GetTickCount64());
+}
+static void ObserveHmdYawNeutral(uint64_t epoch,float body,float hmd,bool valid) {
+    std::lock_guard<std::mutex> lk(g_hmdYawCorrectionMutex);
+    if(epoch!=g_hmdYawCorrectionEpoch) return; // stale pose snapshot, never re-arm after reset
+    g_neutralYaw.Observe(epoch,GetTickCount64(),body,hmd,valid&&g_autoYawDriftFix.load());
+}
+static bool HmdYawNeutralReady(uint64_t now) {
+    std::lock_guard<std::mutex> lk(g_hmdYawCorrectionMutex);
+    return g_autoYawDriftFix.load()&&g_neutralYaw.Ready(g_hmdYawCorrectionEpoch,now);
+}
+static bool ConfirmHmdYawNeutral(uint64_t epoch,uint64_t clickMs,float hmd,bool live) {
+    std::lock_guard<std::mutex> lk(g_hmdYawCorrectionMutex);
+    if(epoch!=g_hmdYawCorrectionEpoch) return false;
+    float correction=g_hmdYawCorrectionRad.load();
+    if(!g_neutralYaw.Confirm(epoch,clickMs,GetTickCount64(),hmd,live&&g_autoYawDriftFix.load(),correction)) return false;
+    g_hmdYawCorrectionRad.store(correction);++g_hmdYawCorrectionEpoch;
     return true;
 }
 static std::atomic<bool>  g_isFacingBack{ false };
@@ -1079,9 +1120,8 @@ public:
             return CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
                                           TIMER_MODIFY_STATE | SYNCHRONIZE);
         });
+        m_vsyncTiming.Activate(std::chrono::steady_clock::now());
         m_activated = true;
-        m_lastVsyncTimeNs.store(std::chrono::duration_cast<std::chrono::nanoseconds>(
-            std::chrono::steady_clock::now().time_since_epoch()).count(), std::memory_order_relaxed);
         m_mirrorPresenter.Start(vrfusion::kStereoWidth, vrfusion::kStereoHeight);
         return VRInitError_None;
     }
@@ -1091,6 +1131,9 @@ public:
     }
 
     void Deactivate() override {
+        // Retire outstanding waits before teardown; stale publication cannot
+        // overwrite a later activation's anchor.
+        m_vsyncTiming.Deactivate();
         m_mirrorPresenter.Stop();
         m_activated = false;
         m_deviceId = k_unTrackedDeviceIndexInvalid;
@@ -1163,12 +1206,12 @@ public:
             pose.vecVelocity[2]=m_headVelocity.z;
         }
         if (phase == vrfusion::ImuPhase::Live) {
-            const auto gyroWorld = vrfusion::CorrectHmdAngularVelocity(sample, yaw);
-            const auto gyroBody = vrfusion::HmdAngularVelocityBody(rotation,gyroWorld);
+            const auto gyroWorld = vrfusion::HmdWorldAngularVelocity(sample, vrfusion::coordinates::Radians{yaw});
+            const auto gyroBody = vrfusion::HmdBodyAngularVelocity(rotation,gyroWorld);
             pose.vecAngularVelocity[0] = gyroBody.x;
             pose.vecAngularVelocity[1] = gyroBody.y;
             pose.vecAngularVelocity[2] = gyroBody.z;
-            const auto leverVel = vrfusion::HmdLeverArmVelocity(rotation, gyroWorld, neckOffset);
+            const auto leverVel = vrfusion::HmdWorldLeverArmVelocity(rotation, gyroWorld, neckOffset);
             pose.vecVelocity[0] += leverVel.x;
             pose.vecVelocity[1] += leverVel.y;
             pose.vecVelocity[2] += leverVel.z;
@@ -1186,6 +1229,22 @@ public:
         if(yawEpoch)*yawEpoch=yaw.epoch;
         const auto q = vrfusion::CorrectHmdOrientation(sample,yaw.radians);
         return { q.w, q.x, q.y, q.z };
+    }
+
+    bool ConfirmNeutralYawClick(uint64_t clickMs,bool roomValid) {
+        // Keep the accepted IMU sample and yaw update in the same lock order
+        // as ReceiveImu/ResetPhoneImu, not an unlocked second snapshot.
+        std::lock_guard<std::mutex> lk(m_mutex);
+        const auto& sample=m_imu.Last();
+        const auto yaw=SnapshotHmdYawCorrection();
+        const auto hq=vrfusion::CorrectHmdOrientation(sample,yaw.radians);
+        const double gyro=std::sqrt(double(sample.gx)*sample.gx+double(sample.gy)*sample.gy+double(sample.gz)*sample.gz);
+        const float x=static_cast<float>(-2.0*(hq.x*hq.z+hq.w*hq.y));
+        const float y=static_cast<float>(-2.0*(hq.y*hq.z-hq.w*hq.x));
+        const float z=static_cast<float>(-(1.0-2.0*(hq.x*hq.x+hq.y*hq.y)));
+        const bool quality=roomValid&&m_imu.Phase(GetTickCount64())==vrfusion::ImuPhase::Live&&
+            gyro<0.08&&std::abs(y)<0.50f&&std::hypot(x,z)>=0.25f;
+        return ConfirmHmdYawNeutral(yaw.epoch,clickMs,std::atan2(-x,-z),quality);
     }
 
     bool ReceiveImu(const void *data, int bytes, uint64_t peer, uint64_t nowMs, vrfusion::ImuSample &sample) {
@@ -1317,10 +1376,10 @@ public:
     void WaitForPresent() override {
         // Locked 120 Hz (8333us) vsync grid using high-resolution waitable timer with fallback.
         using namespace std::chrono;
+        const auto observed = m_vsyncTiming.Read();
+        if (!observed.active) return;
         const auto now = steady_clock::now();
-        const auto lastNs = m_lastVsyncTimeNs.load(std::memory_order_relaxed);
-        const auto lastTp = steady_clock::time_point(nanoseconds(lastNs));
-        auto target = lastTp + microseconds(8333);
+        auto target = VirtualVsyncTiming::Anchor(observed) + microseconds(8333);
         CountCapture(g_capture.vsyncCalls);
         if (now > target + microseconds(16666)) {
             target = now + microseconds(8333);
@@ -1359,18 +1418,16 @@ public:
             }
             CountCapture(g_capture.vsyncWaitUs, duration_cast<microseconds>(steady_clock::now() - now).count());
         }
-        m_lastVsyncTimeNs.store(duration_cast<nanoseconds>(target.time_since_epoch()).count(), std::memory_order_relaxed);
-        ++m_vsyncCounter;
+        // A concurrent wait or lifecycle transition may already have retired
+        // this observation. Publish only one current anchor/counter pair.
+        m_vsyncTiming.Commit(observed,target);
     }
 
     bool GetTimeSinceLastVsync(float *pfSecondsSinceLastVsync, uint64_t *pulFrameCounter) override {
+        const auto timing = m_vsyncTiming.Read();
         const auto now = std::chrono::steady_clock::now();
-        const auto lastTp = std::chrono::steady_clock::time_point(
-            std::chrono::nanoseconds(m_lastVsyncTimeNs.load(std::memory_order_relaxed)));
-        const float elapsed = std::chrono::duration<float>(now - lastTp).count();
-        const float framePeriod = 1.0f / 120.0f;
-        if (pfSecondsSinceLastVsync) *pfSecondsSinceLastVsync = elapsed >= 0.0f ? fmodf(elapsed, framePeriod) : 0.0f;
-        if (pulFrameCounter) *pulFrameCounter = m_vsyncCounter.load();
+        if (pfSecondsSinceLastVsync) *pfSecondsSinceLastVsync = VirtualVsyncTiming::PhaseSeconds(timing,now);
+        if (pulFrameCounter) *pulFrameCounter = timing.counter;
         return true;
     }
 
@@ -1391,8 +1448,7 @@ private:
     float m_px = 0.0f, m_py = 1.65f, m_pz = 0.0f;
     vrfusion::FloorVec3 m_headVelocity{};
     uint64_t m_headVelocityMs=0;
-    std::atomic<uint64_t> m_vsyncCounter{0};
-    std::atomic<int64_t> m_lastVsyncTimeNs{0};
+    VirtualVsyncTiming m_vsyncTiming;
     SynchronizedHandle<HANDLE> m_vsyncTimer;
     CVRFusionMirrorPresenter m_mirrorPresenter;
     bool m_userPresent = false;
@@ -1407,9 +1463,9 @@ private:
 static std::atomic<int>  g_xinputSlot{ -1 }; // -1 = Auto (0..3)
 static std::atomic<int>  g_activePadSlot{ -1 };
 static std::atomic<uint32_t> g_lastPadMask{ 0 };
+static std::mutex g_padRouteMutex;
+static vrfusion::PadRoute g_padRoute;
 static std::atomic<int>   g_ctrlOrientMode{ 0 };     // 0=Shoulder-Forearm-Hand, 1=Hand-Wrist only
-static std::atomic<float> g_stickDeadzone{ 0.08f };
-static std::atomic<float> g_stickSens{ 1.0f };
 static std::atomic<float> g_hapticStrength{ 0.85f };
 static std::atomic<float> g_kinectSmooth{ 0.35f };
 // Protect each amplitude/deadline pair and cancel pending pulses on slot change.
@@ -1418,42 +1474,94 @@ static std::atomic<uint64_t> g_hapticLeftEndMs{ 0 };
 static std::atomic<uint64_t> g_hapticRightEndMs{ 0 };
 static std::atomic<float> g_hapticLeftAmp{ 0.0f };
 static std::atomic<float> g_hapticRightAmp{ 0.0f };
-static std::atomic<bool> g_swapSticks{ false };
-static std::atomic<int>  g_leftStickSrc{ 1 };  // legacy
-static std::atomic<int>  g_rightStickSrc{ 2 }; // legacy
-static std::atomic<int>  g_stickAxisMap[4] = { 0, 1, 2, 3 }; // [L_X, L_Y, R_X, R_Y] -> phys 0..5 (LX,LY,RX,RY,LT,RT), -1=Off
-static std::atomic<int>  g_stickAxisInv[4] = { 1, 1, 1, 1 }; // +1 or -1
-static std::atomic<uint64_t> g_padMapVersion{ 1 };
-static std::mutex g_padMapMutex;
-static int g_padMap[16] = {
-    8,  // 0: A -> R_A
-    9,  // 1: B -> R_B
-    3,  // 2: X -> L_A
-    4,  // 3: Y -> L_B
-    2,  // 4: LB -> L_Grip
-    7,  // 5: RB -> R_Grip
-    10, // 6: Back -> R_Sys
-    5,  // 7: Start -> L_Sys
-    11, // 8: L3 -> L_StickClick
-    12, // 9: R3 -> R_StickClick
-    0, 0, 0, 0, // 10..13: D-Pad
-    1,  // 14: LT -> L_Trig
-    6   // 15: RT -> R_Trig
+// A publication uses one immutable mapping/version for both controllers. The
+// command thread and reset mutate all mapping fields only under this mutex.
+// Never hold it across OpenVR calls or acquire the route lock from this lock.
+struct PadMapping {
+    uint64_t version = 1;
+    float deadzone = 0.08f;
+    float sensitivity = 1.0f;
+    bool swap = false;
+    int leftSrc = 1, rightSrc = 2; // legacy readback
+    int axes[4] = { 0, 1, 2, 3 }; // LX,LY,RX,RY -> phys 0..5; -1=Off
+    int invert[4] = { 1, 1, 1, 1 };
+    int buttons[16] = { 8, 9, 3, 4, 2, 7, 10, 5, 11, 12, 0, 0, 0, 0, 1, 6 };
 };
-static void ResetPadMapDefaults() {
-    std::lock_guard<std::mutex> lk(g_padMapMutex);
-    int def[16] = { 8, 9, 3, 4, 2, 7, 10, 5, 11, 12, 0, 0, 0, 0, 1, 6 };
-    memcpy(g_padMap, def, sizeof(def));
-    g_leftStickSrc.store(1);
-    g_rightStickSrc.store(2);
-    g_stickAxisMap[0].store(0); g_stickAxisMap[1].store(1);
-    g_stickAxisMap[2].store(2); g_stickAxisMap[3].store(3);
-    for (int i = 0; i < 4; i++) g_stickAxisInv[i].store(1);
-    g_swapSticks.store(false);
-    g_padMapVersion.fetch_add(1);
+static std::mutex g_padMapMutex;
+static PadMapping g_padMap;
+
+static PadMapping ReadPadMapping() {
+    std::lock_guard<std::mutex> lock(g_padMapMutex);
+    return g_padMap;
 }
 
-//  Controller Device (Left or Right)
+// Requires g_padMapMutex. Route-authorized commands also hold g_padRouteMutex
+// first, so authorization and mutation remain one transaction.
+static void SetPadAxisLocked(int axis, int physical, int inv, bool changeInv) {
+    g_padMap.axes[axis] = physical;
+    if (changeInv) g_padMap.invert[axis] = inv < 0 ? -1 : 1;
+    ++g_padMap.version;
+}
+static void SetLegacyPadAxis(int axis, int physical, int inv, bool changeInv) {
+    std::lock_guard<std::mutex> lock(g_padMapMutex);
+    SetPadAxisLocked(axis, physical, inv, changeInv);
+}
+static void SetPadSwap(bool swap) {
+    std::lock_guard<std::mutex> lock(g_padMapMutex);
+    if (g_padMap.swap == swap) return;
+    g_padMap.swap = swap;
+    g_padMap.leftSrc = swap ? 2 : 1;
+    g_padMap.rightSrc = swap ? 1 : 2;
+    std::swap(g_padMap.axes[0], g_padMap.axes[2]);
+    std::swap(g_padMap.axes[1], g_padMap.axes[3]);
+    std::swap(g_padMap.invert[0], g_padMap.invert[2]);
+    std::swap(g_padMap.invert[1], g_padMap.invert[3]);
+    ++g_padMap.version;
+}
+static void SetPadStickSource(int side, int source) {
+    if (side != 0 && side != 1) return;
+    const int ax = (source == 1) ? 0 : ((source == 2) ? 2 : ((source == 3) ? 4 : -1));
+    const int ay = (source == 1) ? 1 : ((source == 2) ? 3 : ((source == 3) ? 5 : -1));
+    std::lock_guard<std::mutex> lock(g_padMapMutex);
+    (side == 0 ? g_padMap.leftSrc : g_padMap.rightSrc) = source;
+    g_padMap.axes[side * 2] = ax; g_padMap.axes[side * 2 + 1] = ay;
+    ++g_padMap.version;
+}
+static void SetPadShaping(float value, bool deadzone) {
+    if (!std::isfinite(value) || (deadzone ? value < 0.0f || value > 0.4f
+                                        : value < 0.3f || value > 2.0f)) return;
+    std::lock_guard<std::mutex> lock(g_padMapMutex);
+    (deadzone ? g_padMap.deadzone : g_padMap.sensitivity) = value;
+    ++g_padMap.version;
+}
+static void SetLegacyPadButton(int physical, int action) {
+    std::lock_guard<std::mutex> lock(g_padMapMutex);
+    g_padMap.buttons[physical] = action;
+    ++g_padMap.version;
+}
+static void ResetPadMapDefaults() {
+    std::lock_guard<std::mutex> lock(g_padMapMutex);
+    PadMapping defaults;
+    // RESET_MAP historically preserves user deadzone and sensitivity.
+    defaults.deadzone = g_padMap.deadzone;
+    defaults.sensitivity = g_padMap.sensitivity;
+    defaults.version = g_padMap.version + 1;
+    g_padMap = defaults;
+}
+static std::string FormatPadMappingStatus(const PadMapping& mapping, int slot, int requested, unsigned mask) {
+    char padBuf[256];
+    snprintf(padBuf, sizeof(padBuf),
+             "PAD:SLOT=%d;REQ=%d;MASK=%u;SWAP=%d;LSTK=%d;RSTK=%d;AXES=%d,%d,%d,%d;AINV=%d,%d,%d,%d;MAP=%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d",
+             slot, requested, mask, mapping.swap ? 1 : 0, mapping.leftSrc, mapping.rightSrc,
+             mapping.axes[0], mapping.axes[1], mapping.axes[2], mapping.axes[3],
+             mapping.invert[0], mapping.invert[1], mapping.invert[2], mapping.invert[3],
+             mapping.buttons[0], mapping.buttons[1], mapping.buttons[2], mapping.buttons[3],
+             mapping.buttons[4], mapping.buttons[5], mapping.buttons[6], mapping.buttons[7],
+             mapping.buttons[8], mapping.buttons[9], mapping.buttons[10], mapping.buttons[11],
+             mapping.buttons[12], mapping.buttons[13], mapping.buttons[14], mapping.buttons[15]);
+    return padBuf;
+}
+
 // ════════════════════════════════════════════════════════════════════
 class CVRFusionController : public ITrackedDeviceServerDriver {
 public:
@@ -1514,6 +1622,7 @@ public:
         }
 
         m_hasPrevInput = false;
+        m_inputRetry.Reset();
         m_activated = true;
         return VRInitError_None;
     }
@@ -1525,6 +1634,7 @@ public:
         m_container = k_ulInvalidPropertyContainer;
         m_haptic = k_ulInvalidInputComponentHandle;
         m_hasPrevInput = false;
+        m_inputRetry.Reset();
     }
 
     void EnterStandby() override {}
@@ -1565,6 +1675,11 @@ public:
         m_interp.ZeroVelocity();
     }
 
+    void RebaseSmoothingMode() {
+        std::lock_guard<std::mutex> lk(m_mutex);
+        m_interp.HoldPublishedAndInvalidateBaseline();
+    }
+
     void InvalidatePoseBaseline() {
         std::lock_guard<std::mutex> lk(m_mutex);
         m_interp.initialized=false;m_interp.outlierFrames=0;m_interp.ZeroVelocity();
@@ -1576,27 +1691,32 @@ public:
         }
     }
 
-    void UpdateFromXInput(const XINPUT_STATE& physicalState, bool isLeft, int slot) {
+    void UpdateFromXInput(const XINPUT_STATE& physicalState, const PadMapping& mapping, bool isLeft, int slot,bool forceLifecycle=false) {
         std::lock_guard<std::mutex> inputLock(m_inputMutex);
         if (!m_activated || m_deviceId.load() == k_unTrackedDeviceIndexInvalid) return;
         auto vrinput = VRDriverInput();
-        if (!vrinput) return;
+        if (!vrinput) {
+            m_hasPrevInput = false;
+            m_inputRetry.Reset();
+            return;
+        }
 
         // XInput's packet number is per device, not a global revision. A
         // disconnected source must also release held OpenVR inputs.
         const XINPUT_STATE neutral{};
         const XINPUT_STATE& state = slot < 0 ? neutral : physicalState;
-        const uint64_t mapVer = g_padMapVersion.load(std::memory_order_acquire);
-        const bool force = !m_hasPrevInput || slot != m_prevInputSlot;
+        const uint64_t mapVer = mapping.version;
+        const bool lifecycleForce = forceLifecycle || !m_hasPrevInput || slot != m_prevInputSlot;
         const auto& pad = state.Gamepad;
         const auto& previous = m_prevInput.Gamepad;
-        if (!force && state.dwPacketNumber == m_prevInput.dwPacketNumber && mapVer == m_prevMapVersion &&
+        const bool rawChanged = !(state.dwPacketNumber == m_prevInput.dwPacketNumber && mapVer == m_prevMapVersion &&
             pad.wButtons == previous.wButtons && pad.bLeftTrigger == previous.bLeftTrigger &&
             pad.bRightTrigger == previous.bRightTrigger && pad.sThumbLX == previous.sThumbLX &&
             pad.sThumbLY == previous.sThumbLY && pad.sThumbRX == previous.sThumbRX &&
-            pad.sThumbRY == previous.sThumbRY) {
-            return;
-        }
+            pad.sThumbRY == previous.sThumbRY);
+        const auto decision = m_inputRetry.Decide(lifecycleForce, rawChanged, GetTickCount64());
+        if (decision == vrfusion::InputPublishDecision::Skip) return;
+        const bool force = decision == vrfusion::InputPublishDecision::Full;
 
         float lt = state.Gamepad.bLeftTrigger  / 255.0f;
         float rt = state.Gamepad.bRightTrigger / 255.0f;
@@ -1625,18 +1745,12 @@ public:
             rt
         };
 
-        int mapCopy[16];
-        {
-            std::lock_guard<std::mutex> lk(g_padMapMutex);
-            memcpy(mapCopy, g_padMap, sizeof(mapCopy));
-        }
-
         float trig = 0.0f;
         bool grip = false, bA = false, bB = false, sys = false, joyClick = false;
         int baseAct = isLeft ? 1 : 6;
         int stickClickAct = isLeft ? 11 : 12;
         for (int i = 0; i < 16; i++) {
-            int act = mapCopy[i];
+            int act = mapping.buttons[i];
             float v = physVal[i];
             if (act == baseAct + 0 && v > trig) trig = v;
             else if (act == baseAct + 1 && v > 0.5f) grip = true;
@@ -1648,12 +1762,12 @@ public:
 
         float physAxes[6] = { lx, ly, rx, ry, lt, rt };
         int axBase = isLeft ? 0 : 2;
-        int axX = g_stickAxisMap[axBase].load();
-        int axY = g_stickAxisMap[axBase + 1].load();
-        float sx = (axX >= 0 && axX < 6) ? physAxes[axX] * (float)g_stickAxisInv[axBase].load() : 0.0f;
-        float sy = (axY >= 0 && axY < 6) ? physAxes[axY] * (float)g_stickAxisInv[axBase + 1].load() : 0.0f;
-        float dz = g_stickDeadzone.load();
-        float sens = g_stickSens.load();
+        int axX = mapping.axes[axBase];
+        int axY = mapping.axes[axBase + 1];
+        float sx = (axX >= 0 && axX < 6) ? physAxes[axX] * (float)mapping.invert[axBase] : 0.0f;
+        float sy = (axY >= 0 && axY < 6) ? physAxes[axY] * (float)mapping.invert[axBase + 1] : 0.0f;
+        float dz = mapping.deadzone;
+        float sens = mapping.sensitivity;
         auto shapeAxis = [&](float v) -> float {
             float av = fabsf(v);
             if (av <= dz) return 0.0f;
@@ -1665,71 +1779,83 @@ public:
         sy = shapeAxis(sy);
         bool joyTouch = joyClick || fabsf(sx) > 0.12f || fabsf(sy) > 0.12f;
         double now = 0.0;
+        vrfusion::InputPublishBatch batch;
+        const auto setBool = [&](VRInputComponentHandle_t handle, bool value) {
+            batch.Attempt(handle, [&](VRInputComponentHandle_t h) {
+                return vrinput->UpdateBooleanComponent(h, value, now) == VRInputError_None;
+            });
+        };
+        const auto setScalar = [&](VRInputComponentHandle_t handle, float value) {
+            batch.Attempt(handle, [&](VRInputComponentHandle_t h) {
+                return vrinput->UpdateScalarComponent(h, value, now) == VRInputError_None;
+            });
+        };
 
         const bool trigClick = trig > 0.5f;
         const bool trigTouch = trig > 0.1f;
         if (force || trig != m_prevTrig) {
-            if (m_triggerAxis) vrinput->UpdateScalarComponent(m_triggerAxis, trig, now);
+            setScalar(m_triggerAxis, trig);
             m_prevTrig = trig;
         }
         if (force || trigClick != m_prevTrigClick) {
-            if (m_trigger) vrinput->UpdateBooleanComponent(m_trigger, trigClick, now);
+            setBool(m_trigger, trigClick);
             m_prevTrigClick = trigClick;
         }
         if (force || trigTouch != m_prevTrigTouch) {
-            if (m_triggerTouch) vrinput->UpdateBooleanComponent(m_triggerTouch, trigTouch, now);
+            setBool(m_triggerTouch, trigTouch);
             m_prevTrigTouch = trigTouch;
         }
         if (force || grip != m_prevGrip) {
-            if (m_grip)      vrinput->UpdateBooleanComponent(m_grip, grip, now);
-            if (m_gripTouch) vrinput->UpdateBooleanComponent(m_gripTouch, grip, now);
-            if (m_gripValue) vrinput->UpdateScalarComponent(m_gripValue, grip ? 1.0f : 0.0f, now);
-            if (m_gripForce) vrinput->UpdateScalarComponent(m_gripForce, grip ? 1.0f : 0.0f, now);
+            setBool(m_grip, grip);
+            setBool(m_gripTouch, grip);
+            setScalar(m_gripValue, grip ? 1.0f : 0.0f);
+            setScalar(m_gripForce, grip ? 1.0f : 0.0f);
             m_prevGrip = grip;
         }
         if (force || sx != m_prevSx) {
-            if (m_joyX)       vrinput->UpdateScalarComponent(m_joyX, sx, now);
-            if (m_joyLegacyX) vrinput->UpdateScalarComponent(m_joyLegacyX, sx, now);
+            setScalar(m_joyX, sx);
+            setScalar(m_joyLegacyX, sx);
             m_prevSx = sx;
         }
         if (force || sy != m_prevSy) {
-            if (m_joyY)       vrinput->UpdateScalarComponent(m_joyY, sy, now);
-            if (m_joyLegacyY) vrinput->UpdateScalarComponent(m_joyLegacyY, sy, now);
+            setScalar(m_joyY, sy);
+            setScalar(m_joyLegacyY, sy);
             m_prevSy = sy;
         }
         if (force || joyClick != m_prevJoyClick) {
-            if (m_joyClick)       vrinput->UpdateBooleanComponent(m_joyClick, joyClick, now);
-            if (m_joyLegacyClick) vrinput->UpdateBooleanComponent(m_joyLegacyClick, joyClick, now);
+            setBool(m_joyClick, joyClick);
+            setBool(m_joyLegacyClick, joyClick);
             m_prevJoyClick = joyClick;
         }
         if (force || joyTouch != m_prevJoyTouch) {
-            if (m_joyTouch)       vrinput->UpdateBooleanComponent(m_joyTouch, joyTouch, now);
-            if (m_joyLegacyTouch) vrinput->UpdateBooleanComponent(m_joyLegacyTouch, joyTouch, now);
+            setBool(m_joyTouch, joyTouch);
+            setBool(m_joyLegacyTouch, joyTouch);
             m_prevJoyTouch = joyTouch;
         }
         if (force || bA != m_prevBtnA) {
-            if (m_btnA)      vrinput->UpdateBooleanComponent(m_btnA, bA, now);
-            if (m_btnATouch) vrinput->UpdateBooleanComponent(m_btnATouch, bA, now);
-            if (m_btnX)      vrinput->UpdateBooleanComponent(m_btnX, bA, now);
-            if (m_btnXTouch) vrinput->UpdateBooleanComponent(m_btnXTouch, bA, now);
+            setBool(m_btnA, bA);
+            setBool(m_btnATouch, bA);
+            setBool(m_btnX, bA);
+            setBool(m_btnXTouch, bA);
             m_prevBtnA = bA;
         }
         if (force || bB != m_prevBtnB) {
-            if (m_btnB)      vrinput->UpdateBooleanComponent(m_btnB, bB, now);
-            if (m_btnBTouch) vrinput->UpdateBooleanComponent(m_btnBTouch, bB, now);
-            if (m_btnY)      vrinput->UpdateBooleanComponent(m_btnY, bB, now);
-            if (m_btnYTouch) vrinput->UpdateBooleanComponent(m_btnYTouch, bB, now);
+            setBool(m_btnB, bB);
+            setBool(m_btnBTouch, bB);
+            setBool(m_btnY, bB);
+            setBool(m_btnYTouch, bB);
             m_prevBtnB = bB;
         }
         if (force || sys != m_prevSys) {
-            if (m_system)      vrinput->UpdateBooleanComponent(m_system, sys, now);
-            if (m_systemTouch) vrinput->UpdateBooleanComponent(m_systemTouch, sys, now);
+            setBool(m_system, sys);
+            setBool(m_systemTouch, sys);
             m_prevSys = sys;
         }
         m_prevInputSlot = slot;
         m_prevInput = state;
         m_prevMapVersion = mapVer;
         m_hasPrevInput = true;
+        m_inputRetry.Complete(batch.Succeeded(), GetTickCount64());
     }
 
     bool IsActivated() const { return m_activated; }
@@ -1752,6 +1878,7 @@ private:
     VRInputComponentHandle_t m_triggerAxis = 0, m_gripValue = 0, m_gripForce = 0, m_joyX = 0, m_joyY = 0, m_joyLegacyX = 0, m_joyLegacyY = 0;
     std::atomic<VRInputComponentHandle_t> m_haptic{k_ulInvalidInputComponentHandle};
     bool m_hasPrevInput = false;
+    vrfusion::InputPublishRetry m_inputRetry;
     int m_prevInputSlot = -1;
     XINPUT_STATE m_prevInput{};
     uint64_t m_prevMapVersion = 0;
@@ -1818,6 +1945,15 @@ public:
             pose.poseIsValid = m_tracked;
             pose.result = m_tracked ? TrackingResult_Running_OK : TrackingResult_Uninitialized;
             m_interp.FillPose(pose);
+            // A still-selected body can keep arriving while just this segment
+            // is missing/rejected. Only that explicit hold arms this bound;
+            // whole-body loss alone retains the existing body-selection grace.
+            if(m_nonLegHolding) {
+                if(m_tracked && !KinectObservationFresh(m_nonLegLastAccepted,GetTickCount64(),250)) {
+                    pose.poseIsValid=false;pose.result=TrackingResult_Running_OutOfRange;
+                }
+                for(size_t i=0;i<3;i++){pose.vecVelocity[i]=0;pose.vecAngularVelocity[i]=0;}
+            }
         }
         if(m_xyzStrict && !KinectObservationFresh(m_xyzLastMeasured,GetTickCount64(),150)) {
             pose.poseIsValid=false; pose.result=TrackingResult_Running_OutOfRange;
@@ -1837,9 +1973,17 @@ public:
         }
     }
 
+    void RebaseSmoothingMode() {
+        std::lock_guard<std::mutex> lk(m_mutex);
+        // Keep measured-leg phase, last measured time and offset freshness.
+        // OnKinectSample will reset on its first accepted new-domain input.
+        m_interp.HoldPublishedAndInvalidateBaseline();
+    }
+
     void InvalidateOffsetPose() {
         std::lock_guard<std::mutex> lk(m_mutex);
-        m_tracked = false; m_xyzLastMeasured=0; m_leg.Clear(); m_interp.initialized=false; m_interp.ZeroVelocity();
+        m_tracked = false; m_xyzLastMeasured=0; m_nonLegLastAccepted=0; m_nonLegHolding=false;
+        m_leg.Clear(); m_interp.initialized=false; m_interp.ZeroVelocity();
     }
 
     char LegStatusAt(uint64_t nowMs) {
@@ -1858,6 +2002,7 @@ public:
         const bool accepted=m_interp.OnKinectSample(x, y, z, q, false, tracked, 4.5f);
         if (!tracked) m_tracked=false;
         else if(accepted) m_tracked=true;
+        RecordNonLegAcceptance(accepted);
         if(m_xyzStrict) {
             if(!tracked)m_xyzLastMeasured=0;
             else if(accepted)m_xyzLastMeasured=GetTickCount64();
@@ -1869,13 +2014,14 @@ public:
         m_tracked = tracked;
         if (!tracked) {
             m_interp.ZeroVelocity();
-            m_leg.Clear(); m_xyzLastMeasured=0;
+            m_leg.Clear(); m_xyzLastMeasured=0; m_nonLegLastAccepted=0; m_nonLegHolding=false;
         }
     }
 
     void HoldPoseZeroVel() {
         std::lock_guard<std::mutex> lk(m_mutex);
         m_interp.ZeroVelocity();
+        if(!m_legSeated && m_tracked)m_nonLegHolding=true;
     }
 
     void UpdatePose(float x, float y, float z, const vr::HmdQuaternion_t& qTarget, bool tracked, bool isInferred = false, bool placementChanged=false, bool xyzStrict=false) {
@@ -1886,7 +2032,18 @@ public:
             m_interp.OnKinectSample(x, y, z, qTarget, isInferred, tracked, 4.5f);
         if (!tracked || (placementChanged && !accepted)) m_tracked=false;
         else if(accepted) m_tracked=true;
+        RecordNonLegAcceptance(accepted);
         if(xyzStrict && tracked && !isInferred && accepted) m_xyzLastMeasured=GetTickCount64();
+    }
+
+    // Caller holds m_mutex. A real accepted update (including the existing
+    // inferred path) keeps its old validity semantics; a rejection never
+    // extends the previous accepted pose or grants a new timestamp.
+    void RecordNonLegAcceptance(bool accepted) {
+        if(m_legSeated)return;
+        if(!m_tracked){m_nonLegLastAccepted=0;m_nonLegHolding=false;}
+        else if(accepted){m_nonLegLastAccepted=GetTickCount64();m_nonLegHolding=false;}
+        else {m_nonLegHolding=true;m_interp.ZeroVelocity();}
     }
 
     bool IsActivated() const { return m_activated; }
@@ -1900,6 +2057,8 @@ private:
     MeasuredKinectLeg m_leg;
     bool m_xyzStrict=false;
     uint64_t m_xyzLastMeasured=0;
+    uint64_t m_nonLegLastAccepted=0;
+    bool m_nonLegHolding=false;
     std::atomic<uint32_t> m_deviceId{k_unTrackedDeviceIndexInvalid};
     PropertyContainerHandle_t m_container = k_ulInvalidPropertyContainer;
     std::atomic<bool> m_activated{false};
@@ -1949,16 +2108,17 @@ public:
 
     DriverPose_t GetPose() override {
         DriverPose_t pose{};
-        pose.poseIsValid = m_connected;
-        pose.result = m_connected ? TrackingResult_Running_OK : TrackingResult_Uninitialized;
-        pose.deviceIsConnected = m_connected;
+        std::lock_guard<std::mutex> lk(m_mutex);
+        const bool connected=m_connected.load();
+        pose.poseIsValid = connected;
+        pose.result = connected ? TrackingResult_Running_OK : TrackingResult_Uninitialized;
+        pose.deviceIsConnected = connected;
         pose.qWorldFromDriverRotation = { 1, 0, 0, 0 };
         pose.qDriverFromHeadRotation  = { 1, 0, 0, 0 };
         pose.poseTimeOffset = 0.0;
         pose.shouldApplyHeadModel = false;
         pose.willDriftInYaw = false;
 
-        std::lock_guard<std::mutex> lk(m_mutex);
         pose.qRotation = { m_qw, m_qx, m_qy, m_qz };
         pose.vecPosition[0] = m_x;
         pose.vecPosition[1] = m_y;
@@ -1972,6 +2132,7 @@ public:
         m_qw = q.w; m_qx = q.x; m_qy = q.y; m_qz = q.z;
         m_connected = connected;
     }
+    void SetConnected(bool connected) {std::lock_guard<std::mutex> lk(m_mutex);m_connected=connected;}
 
     bool IsActivated() const { return m_activated; }
     uint32_t GetDeviceId() const { return m_deviceId.load(); }
@@ -1980,7 +2141,7 @@ private:
     std::atomic<uint32_t> m_deviceId{k_unTrackedDeviceIndexInvalid};
     PropertyContainerHandle_t m_container = k_ulInvalidPropertyContainer;
     std::atomic<bool> m_activated{false};
-    std::atomic<bool> m_connected{true};
+    std::atomic<bool> m_connected{false};
     std::mutex m_mutex;
     float m_x = 0.0f, m_y = 1.0f, m_z = -2.0f;
     double m_qw = 0.0, m_qx = 0.0, m_qy = 1.0, m_qz = 0.0; // Facing +Z toward user
@@ -2005,6 +2166,95 @@ static std::atomic<float> g_telemYaw{0.0f};
 static std::atomic<float> g_telemPitch{0.0f};
 static std::atomic<float> g_telemRoll{0.0f};
 static std::atomic<bool>  g_kinectTracking{false};
+// Known lifecycle retirement, not a physical unplug prediction. Keep the
+// floor and obstacle/depth locks separate; no selector/FBT lock is required.
+static void RetireRadarObstacleSample() {
+    std::lock_guard<std::mutex> lock(g_obstacleSampleMutex);
+    g_nearestObstacleDist=99.0f;g_lastObstacleSampleMs=0;
+}
+static void RetireRadarSensorSamples() {
+    {
+        std::lock_guard<std::mutex> lock(g_radarStateMutex);
+        g_lastRadarFloorSampleMs=0;
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_obstacleSampleMutex);
+        g_nearestObstacleDist=99.0f;g_lastObstacleSampleMs=0;g_lastDepthCoverageMs=0;
+        std::fill_n(g_depthCoverage,3,-1);std::fill_n(g_depthCoverage3x3,9,-1);
+        g_depthLowEdgeBits=0;
+    }
+}
+struct RadarTelemetrySnapshot {
+    int floorAgeMs=vrfusion::kUnknownFloorAgeMs;
+    float floorDistM=0.0f,floorSideDeg=0.0f;
+    float obstacleDist=99.0f;
+    int obstacleAgeMs=vrfusion::kUnknownFloorAgeMs;
+    int depthCoverageAgeMs=vrfusion::kUnknownFloorAgeMs;
+    int depthCoverage[3]={-1,-1,-1};
+    int depthCoverage3x3[9]={-1,-1,-1,-1,-1,-1,-1,-1,-1};
+    uint8_t depthLowEdgeBits=0;
+};
+static RadarTelemetrySnapshot ReadRadarTelemetry(uint64_t now) {
+    RadarTelemetrySnapshot sample;
+    {
+        std::lock_guard<std::mutex> lock(g_radarStateMutex);
+        if(g_kinectSelectedActive.load()&&g_lastRadarFloorSampleMs) {
+            sample.floorAgeMs=vrfusion::FloorSampleAgeMs(g_lastRadarFloorSampleMs,now);
+            sample.floorDistM=vrfusion::CameraToFloorMeters(g_radarFloorPlane);
+            sample.floorSideDeg=vrfusion::FloorSideTiltDegrees(g_radarFloorPlane);
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_obstacleSampleMutex);
+        if(g_kinectSelectedActive.load()) {
+            if(g_kinectTracking.load()&&sample.floorAgeMs<=vrfusion::kMaxFloorAgeMs) {
+                sample.obstacleDist=g_nearestObstacleDist;
+                sample.obstacleAgeMs=vrfusion::FloorSampleAgeMs(g_lastObstacleSampleMs,now);
+            }
+            sample.depthCoverageAgeMs=vrfusion::FloorSampleAgeMs(g_lastDepthCoverageMs,now);
+            memcpy(sample.depthCoverage,g_depthCoverage,sizeof(sample.depthCoverage));
+            memcpy(sample.depthCoverage3x3,g_depthCoverage3x3,sizeof(sample.depthCoverage3x3));
+            sample.depthLowEdgeBits=g_depthLowEdgeBits;
+        }
+    }
+    // A selected retirement may race the separate sample-lock observations.
+    // Never return the old sensor/body data after observing that retirement.
+    if(!g_kinectSelectedActive.load())return {};
+    if(!g_kinectTracking.load()) {
+        sample.obstacleDist=99.0f;sample.obstacleAgeMs=vrfusion::kUnknownFloorAgeMs;
+    }
+    return sample;
+}
+static std::mutex g_kinectSensorMutex;
+static vrfusion::KinectSensorSelector g_kinectSensorSelector;
+static std::mutex g_kinectDiagnosticMutex;
+static vrfusion::KinectDiagnostic g_kinectDiagnostic;
+static vrfusion::KinectSdkPhaseSnapshot g_kinectSdkPhase;
+using SdkPhase=vrfusion::KinectSdkPhase;
+static void EnterKinectSdkPhase(SdkPhase phase) {
+    std::lock_guard<std::mutex> lock(g_kinectDiagnosticMutex);g_kinectSdkPhase.Enter(phase,GetTickCount64());
+}
+static void CompleteKinectSdkPhase(bool ok) {
+    std::lock_guard<std::mutex> lock(g_kinectDiagnosticMutex);g_kinectSdkPhase.Complete(ok,GetTickCount64());
+}
+static void StopKinectSdkPhase() {
+    std::lock_guard<std::mutex> lock(g_kinectDiagnosticMutex);g_kinectSdkPhase.Stopped(GetTickCount64());
+}
+// Deliberately separate entering/completion mutex acquisitions; the SDK call
+// runs without any diagnostic lock. A stuck call remains observable as entering.
+template<class Call,class Success>
+static auto ObserveKinectSdkCall(SdkPhase phase,Call call,Success success) {
+    EnterKinectSdkPhase(phase);const auto result=call();CompleteKinectSdkPhase(success(result));return result;
+}
+template<class Call>
+static void ObserveKinectSdkVoid(SdkPhase phase,Call call) {
+    EnterKinectSdkPhase(phase);call();CompleteKinectSdkPhase(true);
+}
+static void PublishKinectDiagnostic(vrfusion::KinectDiagnostic& value) {
+    value.lastPoll=GetTickCount64();
+    std::lock_guard<std::mutex> lock(g_kinectDiagnosticMutex);
+    g_kinectDiagnostic=value;
+}
 static std::atomic<bool>  g_kinectMirror{false};
 static std::atomic<long>  g_kinectTiltAngle{0};
 static std::atomic<bool>  g_kinectSeated{false};
@@ -2044,6 +2294,78 @@ static std::atomic<bool> g_fbtFreezeActive{false};
 static void SyncFbtFreezeActiveLocked() {
     g_fbtFreezeActive.store(g_fbtFreeze.status == vrfusion::FbtFreezeStatus::Frozen, std::memory_order_release);
 }
+// Never reset this sequence on Release or a provider restart in this process.
+static vrfusion::FbtCaptureSequence g_fbtCaptureSequence;
+
+// Caller owns g_kinectSensorMutex. Whenever both are needed take selector
+// before FBT. Do not retain either over frame acquisition or packet I/O.
+static vrfusion::KinectActiveRoute CurrentFbtRouteLocked() {
+    if(!g_running.load()||!g_kinectSelectedActive.load())return {};
+    return g_kinectSensorSelector.ActiveRoute();
+}
+static uint64_t PendingFbtGeneration() {
+    std::lock_guard<std::mutex> sensorLock(g_kinectSensorMutex);
+    std::lock_guard<std::mutex> freezeLock(g_fbtMutex);
+    return g_fbtFreeze.CaptureGeneration(CurrentFbtRouteLocked());
+}
+static bool AcceptFbtFrame(uint64_t generation,const vrfusion::FbtFreezeFrame* frame=nullptr,
+                           uint64_t sampleTime=0,bool valid=false) {
+    std::lock_guard<std::mutex> sensorLock(g_kinectSensorMutex);
+    std::lock_guard<std::mutex> freezeLock(g_fbtMutex);
+    g_fbtFreeze.Tick(GetTickCount64());
+    const bool accept=g_fbtFreeze.AcceptsFrame(CurrentFbtRouteLocked(),generation);
+    if(accept&&frame)g_fbtFreeze.Observe(sampleTime,valid,*frame);
+    SyncFbtFreezeActiveLocked();
+    return accept;
+}
+static void StopFbtProvider() {
+    std::lock_guard<std::mutex> sensorLock(g_kinectSensorMutex);
+    std::lock_guard<std::mutex> freezeLock(g_fbtMutex);
+    g_running=false;
+    g_fbtFreeze.Release();SyncFbtFreezeActiveLocked();
+}
+
+static std::string DesktopV2Reply(const vrfusion::DriverCommandDispatch& dispatch,bool local) {
+    using Kind=vrfusion::DriverCommandKind;
+    const bool lock=dispatch.Is(Kind::FBT_FREEZE_DESKTOP_V2);
+    if(!local||(!lock&&!dispatch.Is(Kind::GET_FBT_DESKTOP_V2)))return {};
+    const auto& request=dispatch.desktop;
+    auto route=request.route;
+    uint64_t generation=request.generation,frozenAt=request.frozenAt,left=0;
+    const char* result="UNAVAILABLE";
+    {
+        std::lock_guard<std::mutex> sensorLock(g_kinectSensorMutex);
+        std::lock_guard<std::mutex> freezeLock(g_fbtMutex);
+        const auto active=CurrentFbtRouteLocked();
+        const uint64_t now=GetTickCount64();
+        auto& freeze=g_fbtFreeze;
+        freeze.Tick(now);
+        SyncFbtFreezeActiveLocked();
+        if(freeze.OwnedBy(active)&&freeze.DesktopAvailable()&&freeze.frozenAt&&
+           now>=freeze.frozenAt&&freeze.LeftMs(now)>0) {
+            if(!lock) {
+                route=active;generation=freeze.generation;frozenAt=freeze.frozenAt;
+                left=freeze.LeftMs(now);
+                result=freeze.desktopLocked?"LOCKED":"READY";
+            } else if(!(route==active)||generation!=freeze.generation||
+                      frozenAt!=freeze.frozenAt||freeze.desktopLocked) {
+                result="STALE";
+            } else if(freeze.LockDesktop(now)) {
+                result="OK";
+            }
+        }
+    }
+    std::string reply=lock?"FBT_DESKTOP_ACK_V2:":"FBT_DESKTOP_V2:";
+    reply.append(request.nonce.data(),request.nonce.size());
+    if(lock||left) {
+        reply+=',';reply.append(route.epoch.data(),route.epoch.size());
+        reply+=","+std::to_string(route.slot)+","+std::to_string(generation)+","+std::to_string(frozenAt);
+        if(!lock)reply+=","+std::to_string(left);
+    }
+    reply+=',';reply+=result;
+    return reply;
+}
+
 static bool TryFrozenFbtPose(size_t index,vr::DriverPose_t& pose) {
     if(!g_running.load(std::memory_order_relaxed)||!g_fbtFreezeActive.load(std::memory_order_acquire)) return false;
     std::lock_guard<std::mutex> lock(g_fbtMutex);
@@ -2282,11 +2604,8 @@ static bool SafeGetSkeletonFrame(INuiSensor* s, DWORD ms, NUI_SKELETON_FRAME* pF
     }
 }
 
-static bool SafeSmoothSkeleton(INuiSensor* s, NUI_SKELETON_FRAME* pFrame) {
-    if (!s || !pFrame) return false;
-    float sm = g_kinectSmooth.load();
-    if (sm < 0.0f) sm = 0.0f;
-    if (sm > 0.9f) sm = 0.9f;
+static bool SafeSmoothSkeleton(INuiSensor* s, NUI_SKELETON_FRAME* pFrame, float sm) {
+    if (!s || !pFrame || sm <= 0.0f) return false;
     NUI_TRANSFORM_SMOOTH_PARAMETERS sp{};
     sp.fSmoothing = sm;
     sp.fCorrection = 0.35f + (1.0f - sm) * 0.45f;
@@ -2323,8 +2642,12 @@ static void SafeReleaseImageFrame(INuiSensor* s, HANDLE hStream, NUI_IMAGE_FRAME
 // ════════════════════════════════════════════════════════════════════
 static KinectTiltMailbox g_kinectTiltMailbox;
 
-static void KinectElevationThread(INuiSensor* sensor) {
+static void KinectElevationThread(INuiSensor* sensor,const std::atomic<bool>& sensorRunning) {
     if (!sensor) return;
+    // Thread creation may precede the final readiness observation, but no
+    // hardware read/move is allowed until the selected owner is published.
+    while(g_running && sensorRunning.load() && !g_kinectSelectedActive.load())Sleep(10);
+    if(!g_running||!sensorRunning.load()||!g_kinectSelectedActive.load())return;
 
     LONG initialAngle = 0;
     if (SafeGetElevation(sensor, &initialAngle)) {
@@ -2341,12 +2664,12 @@ static void KinectElevationThread(INuiSensor* sensor) {
 
     auto lastAccCheck = std::chrono::steady_clock::now();
 
-    while (g_running) {
+    while (g_running && sensorRunning.load()) {
         const auto requested = g_kinectTiltMailbox.Claim();
         long target = requested.target;
         long current = g_kinectTiltAngle.load();
 
-        if (target != -999 && g_kinectTiltMailbox.BeginDispatch(requested)) {
+        if (g_running && sensorRunning.load() && target != -999 && g_kinectTiltMailbox.BeginDispatch(requested)) {
             if (target < -27L) target = -27L;
             if (target > 27L) target = 27L;
 
@@ -2358,12 +2681,12 @@ static void KinectElevationThread(INuiSensor* sensor) {
                 long diff = std::abs(target - current);
                 int waitMs = 700 + (int)(diff * 80);
                 int chunks = waitMs / 100;
-                for (int i = 0; i < chunks && g_running; i++) {
+                for (int i = 0; i < chunks && g_running && sensorRunning.load(); i++) {
                     std::this_thread::sleep_for(std::chrono::milliseconds(100));
                 }
 
                 LONG phys = 0;
-                if (SafeGetElevation(sensor, &phys)) {
+                if (g_running && sensorRunning.load() && SafeGetElevation(sensor, &phys)) {
                     g_kinectTiltAngle.store(phys);
                 }
             }
@@ -2397,29 +2720,130 @@ static void KinectElevationThread(INuiSensor* sensor) {
 // ════════════════════════════════════════════════════════════════════
 //  Kinect 360 Full Body Tracking & Camera Stream Thread
 // ════════════════════════════════════════════════════════════════════
-static void KinectThread() {
-    INuiSensor* sensor = nullptr;
-    int count = 0;
-    if (FAILED(NuiGetSensorCount(&count)) || count == 0) return;
-    if (FAILED(NuiCreateSensorByIndex(0, &sensor))) return;
-
-    DWORD nuiFlags = NUI_INITIALIZE_FLAG_USES_SKELETON | NUI_INITIALIZE_FLAG_USES_COLOR | NUI_INITIALIZE_FLAG_USES_DEPTH_AND_PLAYER_INDEX;
-    if (FAILED(sensor->NuiInitialize(nuiFlags))) {
-        nuiFlags = NUI_INITIALIZE_FLAG_USES_SKELETON;
-        if (FAILED(sensor->NuiInitialize(nuiFlags))) {
-            sensor->Release();
-            return;
-        }
+// Kinect SDK owns the borrowed connection ID. Copy its bounded BSTR contents
+// immediately; never expose or store it outside this acquisition lifetime.
+static bool CopyKinectConnectionId(INuiSensor* sensor,wchar_t* out) {
+    if(!sensor||!out)return false;
+    __try {
+        const BSTR id=sensor->NuiDeviceConnectionId();
+        const UINT size=id?SysStringLen(id):0;
+        if(!size||size>vrfusion::kMaxKinectConnectionId)return false;
+        for(UINT i=0;i<size;++i){if(!id[i])return false;out[i]=id[i];}
+        out[size]=0;return true;
+    } __except(EXCEPTION_EXECUTE_HANDLER) {return false;}
+}
+static vrfusion::KinectInventory EnumerateKinectSensors() {
+    using namespace vrfusion;
+    KinectInventory next;
+    int count=0;
+    if(FAILED(ObserveKinectSdkCall(SdkPhase::InventoryCount,[&]{return NuiGetSensorCount(&count);},
+        [&](HRESULT hr){return SUCCEEDED(hr)&&count>=0&&count<=static_cast<int>(kMaxKinectSensors);}))||
+        count<0||count>static_cast<int>(kMaxKinectSensors))return {};
+    next.count=static_cast<size_t>(count);
+    for(int i=0;i<count;++i) {
+        INuiSensor* metadata=nullptr;
+        const HRESULT created=ObserveKinectSdkCall(SdkPhase::InventoryCreate,[&]{return NuiCreateSensorByIndex(i,&metadata);},
+            [&](HRESULT hr){return SUCCEEDED(hr)&&metadata;});
+        if(FAILED(created)||!metadata){if(metadata)ObserveKinectSdkVoid(SdkPhase::InventoryRelease,[&]{metadata->Release();});return {};}
+        wchar_t id[kMaxKinectConnectionId+1]{};
+        const bool valid=ObserveKinectSdkCall(SdkPhase::InventoryId,[&]{return CopyKinectConnectionId(metadata,id);},[](bool ok){return ok;});
+        const bool ready=valid&&ObserveKinectSdkCall(SdkPhase::InventoryStatus,[&]{return metadata->NuiStatus();},[](HRESULT hr){return hr==S_OK;})==S_OK;
+        ObserveKinectSdkVoid(SdkPhase::InventoryRelease,[&]{metadata->Release();}); // metadata only, never Initialize
+        if(!valid)return {};
+        next.entries[static_cast<size_t>(i)]={id,ready};
     }
-
-    sensor->NuiSetForceInfraredEmitterOff(FALSE);
-
-    // Spawn dedicated elevation thread (matching Microsoft SDK)
-    std::thread elevThread(KinectElevationThread, sensor);
+    // Reject a changed count during enumeration instead of treating a partial
+    // observation as a trustworthy singleton.
+    int finalCount=0;
+    if(FAILED(ObserveKinectSdkCall(SdkPhase::InventoryFinalCount,[&]{return NuiGetSensorCount(&finalCount);},
+        [&](HRESULT hr){return SUCCEEDED(hr)&&finalCount==count;}))||finalCount!=count)return {};
+    next.complete=true;return NormalizeKinectInventory(std::move(next));
+}
+static std::string NewOpaqueDriverEpoch() {
+    GUID guid{};if(FAILED(CoCreateGuid(&guid)))return {};
+    const auto* bytes=reinterpret_cast<const unsigned char*>(&guid);
+    static constexpr char hex[]="0123456789abcdef";
+    std::string epoch;epoch.reserve(32);
+    for(size_t i=0;i<sizeof(guid);++i){epoch+=hex[bytes[i]>>4];epoch+=hex[bytes[i]&15];}
+    return epoch;
+}
+struct KinectSdkOpenApi {
+    using Handle=INuiSensor*;
+    DWORD flags=NUI_INITIALIZE_FLAG_USES_SKELETON|NUI_INITIALIZE_FLAG_USES_COLOR|NUI_INITIALIZE_FLAG_USES_DEPTH_AND_PLAYER_INDEX;
+    HRESULT lastStatus=E_FAIL;
+    SdkPhase idPhase=SdkPhase::SelectedId,statusPhase=SdkPhase::SelectedStatus;
+    Handle OpenById(const std::wstring& chosen) {
+        Handle sensor=nullptr;
+        if(FAILED(ObserveKinectSdkCall(SdkPhase::OpenById,[&]{return NuiCreateSensorById(chosen.c_str(),&sensor);},
+            [&](HRESULT hr){return SUCCEEDED(hr)&&sensor;}))){if(sensor)Release(sensor);return nullptr;}
+        return sensor;
+    }
+    bool MatchesReady(Handle sensor,const std::wstring& chosen) {
+        wchar_t id[vrfusion::kMaxKinectConnectionId+1]{};
+        lastStatus=E_FAIL;
+        if(!ObserveKinectSdkCall(idPhase,[&]{return CopyKinectConnectionId(sensor,id)&&chosen==id;},[](bool ok){return ok;}))return false;
+        lastStatus=ObserveKinectSdkCall(statusPhase,[&]{return sensor->NuiStatus();},[](HRESULT hr){return hr==S_OK;});return lastStatus==S_OK;
+    }
+    bool Initialize(Handle sensor) {
+        if(SUCCEEDED(ObserveKinectSdkCall(SdkPhase::InitializeFull,[&]{return sensor->NuiInitialize(flags);},[](HRESULT hr){return SUCCEEDED(hr);})))return true;
+        flags=NUI_INITIALIZE_FLAG_USES_SKELETON; // existing fallback, same verified sensor only
+        return SUCCEEDED(ObserveKinectSdkCall(SdkPhase::InitializeSkeleton,[&]{return sensor->NuiInitialize(flags);},[](HRESULT hr){return SUCCEEDED(hr);}));
+    }
+    void Shutdown(Handle sensor){ObserveKinectSdkVoid(SdkPhase::Shutdown,[&]{sensor->NuiShutdown();});}
+    void Release(Handle sensor){ObserveKinectSdkVoid(SdkPhase::Release,[&]{sensor->Release();});}
+};
+static void KinectThread() {
+    vrfusion::KinectDiagnostic skeletonDiag;
+    skeletonDiag.init=vrfusion::KinectInit::Starting;PublishKinectDiagnostic(skeletonDiag);
+    // Only the Kinect worker touches the SDK inventory/acquisition APIs.
+    // UDP commands queue an opaque snapshot slot; the worker reobserves
+    // the complete inventory before committing its exact private ID.
+    std::wstring chosen;
+    while(g_running) {
+        auto next=EnumerateKinectSensors();
+        {
+            std::lock_guard<std::mutex> lock(g_kinectSensorMutex);
+            const auto epoch=g_kinectSensorSelector.NeedsEpoch(next)?NewOpaqueDriverEpoch():std::string{};
+            if(g_kinectSensorSelector.Pending())chosen=g_kinectSensorSelector.CommitPending(std::move(next),epoch);
+            else g_kinectSensorSelector.Observe(std::move(next),epoch);
+        }
+        if(!chosen.empty())break;
+        Sleep(250);
+    }
+    if(!g_running) {
+        std::lock_guard<std::mutex> lock(g_kinectSensorMutex);g_kinectSensorSelector.Stop();
+        skeletonDiag.init=vrfusion::KinectInit::Stopped;PublishKinectDiagnostic(skeletonDiag);StopKinectSdkPhase();return;
+    }
+    KinectSdkOpenApi api;vrfusion::KinectOpenResult opened;
+    INuiSensor* sensor=vrfusion::OpenChosenKinect(api,chosen,opened);
+    // Keep only this private SDK ID in memory to revalidate the owned reference
+    // before ACTIVE, during health polling, and before explicit IR cleanup.
+    if(!sensor) {
+        {std::lock_guard<std::mutex> lock(g_kinectSensorMutex);g_kinectSensorSelector.Finish(false);}
+        skeletonDiag.init=opened==vrfusion::KinectOpenResult::OpenFailed||opened==vrfusion::KinectOpenResult::IdentityMismatch?
+            vrfusion::KinectInit::CreateFailed:vrfusion::KinectInit::InitializeFailed;
+        PublishKinectDiagnostic(skeletonDiag);StopKinectSdkPhase();return;
+    }
+    if(!g_running) {
+        api.Shutdown(sensor);api.Release(sensor);
+        {std::lock_guard<std::mutex> lock(g_kinectSensorMutex);g_kinectSensorSelector.Stop();}
+        skeletonDiag.init=vrfusion::KinectInit::Stopped;PublishKinectDiagnostic(skeletonDiag);StopKinectSdkPhase();return;
+    }
+    const DWORD nuiFlags=api.flags;
+    // Do not enable the emitter explicitly or start worker actions until the
+    // setup below has completed and the owned identity/readiness is rechecked.
+    std::atomic<bool> sensorRunning{true};
+    std::thread elevThread;
 
     g_hKinectSkelEvent = CreateEvent(nullptr, TRUE, FALSE, nullptr);
     DWORD skelFlags = g_kinectSeated ? NUI_SKELETON_TRACKING_FLAG_ENABLE_SEATED_SUPPORT : 0;
-    SafeEnableSkeleton(sensor, g_hKinectSkelEvent, skelFlags);
+    const auto enableSkeleton = [&](DWORD flags) {
+        const bool enabled=ObserveKinectSdkCall(SdkPhase::EnableSkeleton,[&]{return SafeEnableSkeleton(sensor,g_hKinectSkelEvent,flags);},[](bool ok){return ok;});
+        skeletonDiag.Enable(!g_hKinectSkelEvent?vrfusion::KinectEnable::EventMissing:
+            (enabled?vrfusion::KinectEnable::Enabled:vrfusion::KinectEnable::Failed));
+        PublishKinectDiagnostic(skeletonDiag);
+    };
+    enableSkeleton(skelFlags);
 
     HANDLE hColorStream = INVALID_HANDLE_VALUE;
     HANDLE hColorEvent = CreateEvent(nullptr, TRUE, FALSE, nullptr);
@@ -2428,18 +2852,71 @@ static void KinectThread() {
     bool colorOpened=false,depthOpened=false;
 
     if ((nuiFlags & NUI_INITIALIZE_FLAG_USES_COLOR) && hColorEvent) {
-        colorOpened=SUCCEEDED(sensor->NuiImageStreamOpen(NUI_IMAGE_TYPE_COLOR, NUI_IMAGE_RESOLUTION_640x480, 0, 2, hColorEvent, &hColorStream)) &&
+        colorOpened=SUCCEEDED(ObserveKinectSdkCall(SdkPhase::OpenColor,[&]{return sensor->NuiImageStreamOpen(NUI_IMAGE_TYPE_COLOR, NUI_IMAGE_RESOLUTION_640x480, 0, 2, hColorEvent, &hColorStream);},
+            [&](HRESULT hr){return SUCCEEDED(hr)&&hColorStream!=INVALID_HANDLE_VALUE&&hColorStream!=nullptr;})) &&
             hColorStream!=INVALID_HANDLE_VALUE && hColorStream!=nullptr;
     }
     if ((nuiFlags & NUI_INITIALIZE_FLAG_USES_DEPTH_AND_PLAYER_INDEX) && hDepthEvent) {
-        depthOpened=SUCCEEDED(sensor->NuiImageStreamOpen(NUI_IMAGE_TYPE_DEPTH_AND_PLAYER_INDEX, NUI_IMAGE_RESOLUTION_320x240, 0, 2, hDepthEvent, &hDepthStream)) &&
+        depthOpened=SUCCEEDED(ObserveKinectSdkCall(SdkPhase::OpenDepth,[&]{return sensor->NuiImageStreamOpen(NUI_IMAGE_TYPE_DEPTH_AND_PLAYER_INDEX, NUI_IMAGE_RESOLUTION_320x240, 0, 2, hDepthEvent, &hDepthStream);},
+            [&](HRESULT hr){return SUCCEEDED(hr)&&hDepthStream!=INVALID_HANDLE_VALUE&&hDepthStream!=nullptr;})) &&
             hDepthStream!=INVALID_HANDLE_VALUE && hDepthStream!=nullptr;
     }
     if(!colorOpened)hColorStream=INVALID_HANDLE_VALUE;
     if(!depthOpened)hDepthStream=INVALID_HANDLE_VALUE;
     auto lastCameraStatus=std::chrono::steady_clock::now();
-    bool cameraConnected=sensor->NuiStatus()==S_OK;
-    SetKinectCameraAvailability(cameraConnected&&colorOpened,cameraConnected&&depthOpened);
+    const auto recordStatus=[&](HRESULT status) {
+        skeletonDiag.connection=status==S_OK?vrfusion::KinectConnection::Connected:
+            (status==E_NUI_DEVICE_NOT_CONNECTED?vrfusion::KinectConnection::Disconnected:vrfusion::KinectConnection::Other);
+    };
+    bool irRequested=false,readinessLost=false;
+    const auto closeOwned=[&]() {
+        // If readiness or identity has changed, do not issue an explicit IR
+        // write; still shutdown/release only the initialized owned reference.
+        api.idPhase=SdkPhase::CleanupReadyId;api.statusPhase=SdkPhase::CleanupReadyStatus;
+        if(irRequested&&!readinessLost&&vrfusion::KinectReadyForOwnedActions(api,sensor,chosen))
+            ObserveKinectSdkCall(SdkPhase::IrOff,[&]{return sensor->NuiSetForceInfraredEmitterOff(TRUE);},[](HRESULT hr){return SUCCEEDED(hr);});
+        api.Shutdown(sensor);api.Release(sensor);
+        if(g_hKinectSkelEvent){CloseHandle(g_hKinectSkelEvent);g_hKinectSkelEvent=nullptr;}
+        if(hColorEvent)CloseHandle(hColorEvent);
+        if(hDepthEvent)CloseHandle(hDepthEvent);
+        StopKinectSdkPhase();
+    };
+    api.idPhase=SdkPhase::PreIrId;api.statusPhase=SdkPhase::PreIrStatus;
+    bool setupReady=g_running&&vrfusion::KinectReadyForOwnedActions(api,sensor,chosen);
+    readinessLost=g_running&&!setupReady;
+    recordStatus(api.lastStatus);
+    if(setupReady) {
+        ObserveKinectSdkCall(SdkPhase::IrOn,[&]{return sensor->NuiSetForceInfraredEmitterOff(FALSE);},[](HRESULT hr){return SUCCEEDED(hr);});irRequested=true;
+        try {elevThread=std::thread(KinectElevationThread,sensor,std::cref(sensorRunning));}
+        catch (...) {setupReady=false;}
+    }
+    // Final exact identity/readiness after stream/worker setup. This SDK
+    // observation must be OUTSIDE the selector mutex: a blocked native call
+    // must not prevent the local command thread from reporting its phase.
+    api.idPhase=SdkPhase::FinalReadyId;api.statusPhase=SdkPhase::FinalReadyStatus;
+    const bool finalReady=setupReady&&g_running&&vrfusion::KinectReadyForOwnedActions(api,sensor,chosen);
+    if(setupReady&&g_running&&!finalReady)readinessLost=true;
+    recordStatus(api.lastStatus);
+    bool activated=false;
+    {
+        std::lock_guard<std::mutex> lock(g_kinectSensorMutex);
+        // The committed choice is immutable to commands; only running/lifecycle
+        // is rechecked under lock. A later unplug is still possible.
+        activated=finalReady&&g_running&&g_kinectSensorSelector.CanFinish();
+        if(!g_running)g_kinectSensorSelector.Stop();
+        else g_kinectSensorSelector.Finish(activated);
+        g_kinectSelectedActive.store(activated);
+    }
+    if(!activated) {
+        sensorRunning.store(false);
+        if(elevThread.joinable())ObserveKinectSdkVoid(SdkPhase::WorkerJoin,[&]{elevThread.join();});
+        SetKinectCameraAvailability(false,false);
+        skeletonDiag.init=g_running?vrfusion::KinectInit::InitializeFailed:vrfusion::KinectInit::Stopped;
+        PublishKinectDiagnostic(skeletonDiag);closeOwned();return;
+    }
+    SetKinectCameraAvailability(colorOpened,depthOpened);
+    skeletonDiag.init=vrfusion::KinectInit::Running;PublishKinectDiagnostic(skeletonDiag);
+    lastCameraStatus=std::chrono::steady_clock::now();
 
     int tiltUpFrames = 0;
     int tiltDownFrames = 0;
@@ -2449,14 +2926,18 @@ static void KinectThread() {
     bool lastRadarMirror=false; float lastRadarCenterZ=0.f;
     vrfusion::RadarSkeleton radarSkeleton;
     vrfusion::KinectHeadMotion headMotion;
+    vrfusion::KinectSdkSmoothing sdkSmoothing;
     vrfusion::FbtProfile lastProfile{};
     vrfusion::FbtOffsets lastOffsets{};
     unsigned lastAppliedOffsets=0;
     bool lastRoleMirror=false,lastRoleSwapped=false;
     const auto invalidateBody = [&]() {
+        InvalidateHmdYawObservation();
         // Keep controller input and phone orientation available, but don't
         // continue moving or reporting body trackers on stale Kinect poses.
-        if (!g_kinectTracking.exchange(false)) return;
+        const bool wasTracked=g_kinectTracking.exchange(false);
+        RetireRadarObstacleSample();
+        if (!wasTracked) return;
         { std::lock_guard<std::mutex> lock(g_fbtMutex); g_fbtDiagnostic={}; }
         if (g_ctrlLeft)  g_ctrlLeft->HoldPoseZeroVel();
         if (g_ctrlRight) g_ctrlRight->HoldPoseZeroVel();
@@ -2507,15 +2988,34 @@ static void KinectThread() {
     std::array<FwdUpRollMemory,16> jointRollMemory{}; // controllers, elbows, feet, knees, proximal
     vrfusion::FbtPoint3 sFallbackRight{1,0,0};
     DWORD rollTrackingId=0;
+    // One selection for this SDK/driver thread. No implicit reselect after expiry/disconnect.
+    vrfusion::KinectBodySelection bodySelection;
 
     while (g_running) {
         const auto cameraStatusNow=std::chrono::steady_clock::now();
         if(cameraStatusNow-lastCameraStatus>=std::chrono::milliseconds(250)) {
             lastCameraStatus=cameraStatusNow;
-            const bool connected=sensor->NuiStatus()==S_OK;
-            if(connected!=cameraConnected) {
-                cameraConnected=connected;
-                SetKinectCameraAvailability(connected&&colorOpened,connected&&depthOpened);
+            api.idPhase=SdkPhase::RuntimeReadyId;api.statusPhase=SdkPhase::RuntimeReadyStatus;
+            const bool ready=vrfusion::KinectReadyForOwnedActions(api,sensor,chosen);
+            recordStatus(api.lastStatus);
+            if(!ready) {
+                // Owned sensor no longer ready or identity changed: retire
+                // the acquisition lifetime without guessing physical cause.
+                // No automatic resume or takeover by another attached sensor.
+                readinessLost=true;sensorRunning.store(false);
+                {std::lock_guard<std::mutex> lock(g_kinectSensorMutex);
+                    g_kinectSelectedActive.store(false);g_kinectSensorSelector.Disconnect();
+                    const bool wasLocked=g_kinectTiltMailbox.Locked();g_kinectTiltMailbox.SetLocked(true);g_kinectTiltMailbox.SetLocked(wasLocked);
+                    g_pendingSeatedChange.store(false);
+                    std::lock_guard<std::mutex> freezeLock(g_fbtMutex);
+                    g_fbtFreeze.Release();SyncFbtFreezeActiveLocked();
+                    if(g_fbtAuto.status==vrfusion::FbtStatus::Sampling)g_fbtAuto={};
+                    g_fbtDiagnostic={};}
+                RetireRadarSensorSamples();
+                SetKinectCameraAvailability(false,false);
+                bodySelection.Disconnect();invalidateBody();
+                if(g_baseStation)g_baseStation->SetConnected(false);
+                skeletonDiag.Selection(bodySelection);PublishKinectDiagnostic(skeletonDiag);break;
             }
         }
         // Safe single-threaded hardware settings update between frames
@@ -2527,7 +3027,8 @@ static void KinectThread() {
                 lastLegSeated = seated;
             }
             DWORD flags = seated ? NUI_SKELETON_TRACKING_FLAG_ENABLE_SEATED_SUPPORT : 0;
-            SafeEnableSkeleton(sensor, g_hKinectSkelEvent, flags);
+            skeletonDiag.Selection(bodySelection);
+            enableSkeleton(flags);
         }
 
         const DWORD skeletonWait = g_hKinectSkelEvent ? WaitForSingleObject(g_hKinectSkelEvent, 200) : WAIT_FAILED;
@@ -2536,14 +3037,30 @@ static void KinectThread() {
         if (skeletonWait == WAIT_FAILED) Sleep(40);
         if (skeletonWait == WAIT_OBJECT_0) {
             NUI_SKELETON_FRAME frame{};
+            const auto frameGeneration=PendingFbtGeneration();
             if (SafeGetSkeletonFrame(sensor, 100, &frame)) {
                 const uint64_t skeletonSampleMs=GetTickCount64();
+                skeletonDiag.Acquisition(vrfusion::KinectAcquisition::Frame,skeletonSampleMs);
                 const bool motionStableAtSample=g_kinectTiltMailbox.MotionStable();
                 radarSkeleton.ClearHands(); // A newer inferred/empty frame must not retain old hands.
-                SafeSmoothSkeleton(sensor, &frame);
+                // Read once per acquired frame. 0% bypasses the SDK transform, not
+                // the independent downstream pose interpolation.
+                const auto smoothing = sdkSmoothing.Observe(g_kinectSmooth.load());
+                if (smoothing.modeChanged) {
+                    headMotion.Reset();
+                    if(g_hmd)g_hmd->HoldHeadVelocity();
+                    InvalidateHmdYawObservation();
+                    if(g_ctrlLeft)g_ctrlLeft->RebaseSmoothingMode();
+                    if(g_ctrlRight)g_ctrlRight->RebaseSmoothingMode();
+                    for(auto *tracker : {g_trackerWaist,g_trackerChest,g_trackerLeftFoot,g_trackerRightFoot,
+                                         g_trackerLeftKnee,g_trackerRightKnee,g_trackerLeftElbow,g_trackerRightElbow})
+                        if(tracker)tracker->RebaseSmoothingMode();
+                }
+                if (smoothing.enabled) SafeSmoothSkeleton(sensor, &frame, smoothing.amount);
 
                 const auto& floor = frame.vFloorClipPlane;
-                if (vrfusion::NormalizeKinectFloor(floor.x, floor.y, floor.z, floor.w, s_lastFloorPlane)) {
+                const bool floorMeasuredThisFrame=vrfusion::NormalizeKinectFloor(floor.x, floor.y, floor.z, floor.w, s_lastFloorPlane);
+                if (floorMeasuredThisFrame) {
                     s_hasLastFloor = true;
                     // Kinect estimates its floor even when no person is tracked.
                     std::lock_guard<std::mutex> rlk(g_radarStateMutex);
@@ -2556,7 +3073,7 @@ static void KinectThread() {
 
                 const float frameRawCenterZ = g_kinectCenterZ.load();
                 const float frameCenterZ = (frameRawCenterZ > 0.1f) ? frameRawCenterZ : 2.0f;
-                if (g_baseStation) {
+                if (g_baseStation && floorMeasuredThisFrame) {
                     float camY = floorBasis.distance + heightOffset;
                     float cz = frameCenterZ;
                     float pitchRad = g_kinectPitch.load() * 0.01745329f;
@@ -2579,10 +3096,23 @@ static void KinectThread() {
                 };
                 auto floorYOf = [&](const Vector4& pt) {return pointOf(pt).y;};
 
+                std::array<vrfusion::KinectBodyCandidate,NUI_SKELETON_COUNT> candidates{};
+                int trackedCount=0,positionOnlyCount=0,invalidIdCount=0;
+                for (int i=0;i<NUI_SKELETON_COUNT;++i) {
+                    const auto& skel=frame.SkeletonData[i];
+                    const bool tracked=skel.eTrackingState==NUI_SKELETON_TRACKED;
+                    candidates[static_cast<std::size_t>(i)]={tracked,static_cast<std::uint32_t>(skel.dwTrackingID)};
+                    if(tracked) {++trackedCount;if(skel.dwTrackingID==0)++invalidIdCount;}
+                    else if(skel.eTrackingState==NUI_SKELETON_POSITION_ONLY)++positionOnlyCount;
+                }
+                const auto selection=bodySelection.Observe(candidates,skeletonSampleMs);
+                skeletonDiag.Observe(bodySelection,trackedCount,positionOnlyCount,invalidIdCount,selection.index.has_value(),skeletonSampleMs);
+                if(selection.invalidate) invalidateBody();
                 bool found = false;
                 for (int i = 0; i < NUI_SKELETON_COUNT; i++) {
                     auto& skel = frame.SkeletonData[i];
-                    if (skel.eTrackingState == NUI_SKELETON_TRACKED) {
+                    if (skel.eTrackingState == NUI_SKELETON_TRACKED && selection.index &&
+                        *selection.index==static_cast<std::size_t>(i)) {
                         Vector4 head   = skel.SkeletonPositions[NUI_SKELETON_POSITION_HEAD];
                         Vector4 lhand  = skel.SkeletonPositions[NUI_SKELETON_POSITION_HAND_LEFT];
                         Vector4 rhand  = skel.SkeletonPositions[NUI_SKELETON_POSITION_HAND_RIGHT];
@@ -2708,18 +3238,18 @@ static void KinectThread() {
 
                         // Raw Kinect upper-body forward before swap, ALWAYS unmirrored so mirror mode
                         // never flips rawShRx alone and falsely triggers back-facing joint swapping.
-                        const auto rawShoulderRight = floorBasis.Vector(
-                            {rshoulder.x - lshoulder.x, rshoulder.y - lshoulder.y, rshoulder.z - lshoulder.z}, false);
-                        const float rawShHorizLen = std::hypot(rawShoulderRight.x, rawShoulderRight.z);
-                        float rawShRx = rawShoulderRight.x;
-                        float rawShRz = rawShoulderRight.z;
+                        const auto rawShoulderRight = vrfusion::KinectUnmirroredRoomVector(floorBasis,
+                            {rshoulder.x - lshoulder.x, rshoulder.y - lshoulder.y, rshoulder.z - lshoulder.z});
+                        float rawShRx = static_cast<float>(rawShoulderRight.x);
+                        float rawShRz = static_cast<float>(rawShoulderRight.z);
+                        const float rawShHorizLen = std::hypot(rawShRx, rawShRz);
                         float rawBodyFwdX = rawShRz;
                         float rawBodyFwdZ = -rawShRx;
                         if (rawShHorizLen < 0.20f) {
-                            const auto rawHipRight = floorBasis.Vector(
-                                {rhip.x - lhip.x, rhip.y - lhip.y, rhip.z - lhip.z}, false);
-                            rawBodyFwdX += rawHipRight.z;
-                            rawBodyFwdZ -= rawHipRight.x;
+                            const auto rawHipRight = vrfusion::KinectUnmirroredRoomVector(floorBasis,
+                                {rhip.x - lhip.x, rhip.y - lhip.y, rhip.z - lhip.z});
+                            rawBodyFwdX += static_cast<float>(rawHipRight.z);
+                            rawBodyFwdZ -= static_cast<float>(rawHipRight.x);
                         }
                         float rawBodyLen = std::sqrt(rawBodyFwdX * rawBodyFwdX + rawBodyFwdZ * rawBodyFwdZ);
                         if (rawBodyLen > 1e-4f) {
@@ -2771,20 +3301,24 @@ static void KinectThread() {
                             std::swap(lfoot, rfoot);         std::swap(st_lfoot, st_rfoot);
                         }
 
-                        // 2.4 Auto Yaw-Drift Fix (ultra-slow integrator only when looking calmly straight ahead)
+                        // 2.4 Neutral yaw candidate: no correction without an explicit
+                        // user confirmation. A stable head turn is not proof of drift.
+                        const bool yawBasisStable = (s_isFacingBack == s_prevFacingBack) && (mirror == s_prevMirror) &&
+                            rollTrackingId==skel.dwTrackingID && KinectObservationFresh(lastTrackedBodyMs,GetTickCount64(),150) &&
+                            KinectObservationFresh(skeletonSampleMs,GetTickCount64(),100) && motionStableAtSample &&
+                            g_kinectTiltMailbox.MotionStable() && !g_fbtFreezeActive.load();
                         if (g_autoYawDriftFix.load() && hmdLive && !s_isFacingBack &&
                             st_lsh == NUI_SKELETON_POSITION_TRACKED &&
                             st_rsh == NUI_SKELETON_POSITION_TRACKED &&
                             st_head == NUI_SKELETON_POSITION_TRACKED &&
                             rawShHorizLen > 0.24f &&
-                            hmdGyroMag < 0.08f && std::abs(hmdFwdY) < 0.50f && hmdHorizValid)
+                            hmdGyroMag < 0.08f && std::abs(hmdFwdY) < 0.50f && hmdHorizValid && yawBasisStable)
                         {
                             float bYaw = std::atan2(-rawBodyFwdX, -rawBodyFwdZ);
                             float hYaw = std::atan2(-hmdUnitX, -hmdUnitZ);
-                            float yawErr = std::remainder(bYaw - hYaw, 6.283185307179586f);
-                            // A phone/session/manual recenter can occur after the snapshot.
-                            // Discard the stale error instead of perturbing freshly reset yaw.
-                            TryIntegrateHmdYawCorrection(hmdYawEpoch,yawErr);
+                            ObserveHmdYawNeutral(hmdYawEpoch,bYaw,hYaw,true);
+                        } else {
+                            InvalidateHmdYawObservation();
                         }
 
                         const bool frameFlipped = (s_isFacingBack != s_prevFacingBack) || (mirror != s_prevMirror);
@@ -3006,7 +3540,6 @@ static void KinectThread() {
                         vrfusion::FbtProfile profile{};
                         vrfusion::FbtOffsets offsets{};
                         uint64_t offsetRevision=0;
-                        bool freezeCapturing=false;
                         auto upright = [&](const Vector4& p) { const auto v=pointOf(p); return vrfusion::FbtPoint3{v.x,v.y,v.z}; };
                         {
                             std::unique_lock<std::mutex> lock(g_fbtMutex);
@@ -3039,13 +3572,13 @@ static void KinectThread() {
                                 }
                             }
                             profile = g_fbtProfile; offsets=g_fbtOffsets; offsetRevision=g_fbtOffsetRevision;
-                            g_fbtFreeze.Tick(GetTickCount64()); SyncFbtFreezeActiveLocked(); freezeCapturing=g_fbtFreeze.status==vrfusion::FbtFreezeStatus::Capturing;
                         }
                         const bool jointMeasured[]={hipMeasured,chestMeasured,tracked(st_lfoot),tracked(st_rfoot),
                             tracked(st_lknee),tracked(st_rknee),tracked(st_lelbow),tracked(st_relbow)};
                         auto unmirrored=[&](const Vector4& p) {
-                            const auto v=floorBasis.Point({p.x,p.y,p.z},false,frameCenterZ,heightOffset);
-                            return vrfusion::FbtPoint3{v.x,v.y,v.z};
+                            const auto v=vrfusion::KinectUnmirroredRoomPoint(floorBasis,
+                                {p.x,p.y,p.z},frameCenterZ,heightOffset);
+                            return vrfusion::FbtPoint3{static_cast<float>(v.x),static_cast<float>(v.y),static_cast<float>(v.z)};
                         };
                         vrfusion::FbtFrame pelvisFrame{},chestFrame{};
                         using vrfusion::FbtSub; using vrfusion::FbtMul;
@@ -3096,7 +3629,8 @@ static void KinectThread() {
                             if(!profile[i]) {jointRollMemory[8+i]={};return legacy;}
                             return makeProximalQuat(i,legacy);
                         };
-                        if(freezeCapturing) {
+                        // Begin/Release may race the SDK call or the following pose calculations.
+                        if(AcceptFbtFrame(frameGeneration)) {
                             vrfusion::FbtFreezeFrame sample{};
                             sample.axes=axes;sample.mirror=mirror;sample.swapped=s_isFacingBack;
                             const vr::HmdQuaternion_t legacy[]={waistQuat,chestQuat,lfootQuat,rfootQuat,lkneeQuat,rkneeQuat,lelbQuat,relbQuat};
@@ -3127,10 +3661,7 @@ static void KinectThread() {
                             }
                             vrfusion::FbtAvatarPose unused{};
                             valid=valid&&vrfusion::FbtNormalisePose(unmirrored(head),unmirrored(hip),unmirrored(lshoulder),unmirrored(rshoulder),sample.joints,sample.proximal,unused);
-                            std::lock_guard<std::mutex> lock(g_fbtMutex);
-                            // Command thread may have canceled capture since the previous read.
-                            g_fbtFreeze.Observe(diagnostic.time,valid,sample);
-                            SyncFbtFreezeActiveLocked();
+                            AcceptFbtFrame(frameGeneration,&sample,diagnostic.time,valid);
                         }
                         if (g_trackerWaist) {
                             if ((configured(0)||placementChanged[0])&&!fresh(0)) g_trackerWaist->InvalidateOffsetPose();
@@ -3177,6 +3708,7 @@ static void KinectThread() {
                     g_kinectTracking = true;
                     lostFrames = 0;
                 } else {
+                    InvalidateHmdYawObservation();
                     headMotion.Reset();if(g_hmd)g_hmd->HoldHeadVelocity();
                     jointRollMemory={};sFallbackRight={1,0,0};
                     tiltUpFrames = 0;
@@ -3192,11 +3724,21 @@ static void KinectThread() {
                         }
                     }
                 }
+            } else {
+                skeletonDiag.Acquisition(vrfusion::KinectAcquisition::ReadFailed,0);
+                InvalidateHmdYawObservation();
             }
+        } else {
+            skeletonDiag.Acquisition(skeletonWait==WAIT_TIMEOUT?vrfusion::KinectAcquisition::Timeout:
+                vrfusion::KinectAcquisition::WaitFailed,0);
+            InvalidateHmdYawObservation();
         }
         // The SDK may stop delivering frames altogether. A frame counter would
         // never advance in that case; use elapsed time in the polling loop.
-        if (!KinectObservationFresh(lastTrackedBodyMs, GetTickCount64(), 1150)) invalidateBody();
+        const uint64_t bodyNow=GetTickCount64();
+        if (bodySelection.Expire(bodyNow) ||
+            !KinectObservationFresh(lastTrackedBodyMs, bodyNow, vrfusion::KinectBodySelection::kMaxGapMs)) invalidateBody();
+        skeletonDiag.Selection(bodySelection);PublishKinectDiagnostic(skeletonDiag);
 
         // ── Continuous 3D Depth Room Radar & Obstacle Detection (for Rust VR Overlay) ──
         auto nowRadar = std::chrono::steady_clock::now();
@@ -3262,6 +3804,7 @@ static void KinectThread() {
                             float minDistSq = 99.0f * 99.0f;
                             bool hasGridData = false;
                             vrfusion::DepthCoverage coverage;
+                            vrfusion::DepthCoverageGrid3x3 coverage3x3;
 
                             // Depth coverage is diagnostic even without a floor or skeleton;
                             // classify floor and obstacles only with a recent measured plane.
@@ -3271,6 +3814,7 @@ static void KinectThread() {
                                     int player = raw & 7;
                                     int depthMm = raw >> 3;
                                     coverage.Add(dx, depthMm);
+                                    coverage3x3.Add(dx, dy, depthMm);
                                     if (!floorFresh || player > 0 || !vrfusion::DepthInRadarRange(depthMm)) continue;
 
                                     // Classify the representative 2x2 depth cell above the physical floor,
@@ -3313,6 +3857,8 @@ static void KinectThread() {
                                 g_nearestObstacleDist = rp.minObstacleDist;
                                 g_lastDepthCoverageMs = GetTickCount64();
                                 for (int i = 0; i < 3; ++i) g_depthCoverage[i] = coverage.Percent(i);
+                                for (int i = 0; i < 9; ++i) g_depthCoverage3x3[i] = coverage3x3.Percent(i);
+                                g_depthLowEdgeBits = coverage3x3.LowCoverageEdgeBits();
                                 g_lastObstacleSampleMs = (rp.kinectTracking && hasGridData
                                     && std::isfinite(rp.headY) && rp.headY > 0.1f) ? GetTickCount64() : 0;
                             }
@@ -3354,23 +3900,21 @@ static void KinectThread() {
         }
     }
 
+    sensorRunning.store(false);
+    {std::lock_guard<std::mutex> lock(g_kinectSensorMutex);
+        g_kinectSelectedActive.store(false);g_kinectSensorSelector.Stop();
+        const bool wasLocked=g_kinectTiltMailbox.Locked();g_kinectTiltMailbox.SetLocked(true);g_kinectTiltMailbox.SetLocked(wasLocked);
+        g_pendingSeatedChange.store(false);
+        std::lock_guard<std::mutex> freezeLock(g_fbtMutex);
+        g_fbtFreeze.Release();SyncFbtFreezeActiveLocked(); }
+    RetireRadarSensorSamples();
     invalidateBody();
+    if(g_baseStation)g_baseStation->SetConnected(false);
     SetKinectCameraAvailability(false,false);
-    if (elevThread.joinable()) elevThread.join();
+    skeletonDiag.init=vrfusion::KinectInit::Stopped;PublishKinectDiagnostic(skeletonDiag);
+    if (elevThread.joinable()) ObserveKinectSdkVoid(SdkPhase::WorkerJoin,[&]{elevThread.join();});
     if (radarSock != INVALID_SOCKET) closesocket(radarSock);
-    sensor->NuiSetForceInfraredEmitterOff(TRUE);
-    sensor->NuiShutdown();
-    sensor->Release();
-    if (g_hKinectSkelEvent) {
-        CloseHandle(g_hKinectSkelEvent);
-        g_hKinectSkelEvent = nullptr;
-    }
-    if (hColorEvent) {
-        CloseHandle(hColorEvent);
-    }
-    if (hDepthEvent) {
-        CloseHandle(hDepthEvent);
-    }
+    closeOwned();
 }
 
 // ════════════════════════════════════════════════════════════════════
@@ -3408,6 +3952,14 @@ static void DriverCommandThread() {
             const bool local = source == INADDR_LOOPBACK;
             const auto dispatch = vrfusion::ParseDriverCommand(cmd);
             using Command = vrfusion::DriverCommandKind;
+            // V2 has its own typed unavailable reply even without an active sensor.
+            // Malformed or off-host requests receive no response.
+            if(vrfusion::IsDesktopV2Envelope(dispatch,cmd)) {
+                if(!local||!dispatch.valid||cmd.size()>=256)continue;
+                const auto reply=DesktopV2Reply(dispatch,local);
+                if(!reply.empty())sendto(sock,reply.c_str(),static_cast<int>(reply.size()),0,(sockaddr*)&clientAddr,clientLen);
+                continue;
+            }
             const bool isSessionCmd = dispatch.kind == Command::GET_IMU_SESSION ||
                 dispatch.kind == Command::BIND_IMU_SESSION || dispatch.kind == Command::RENEW_IMU_SESSION ||
                 dispatch.kind == Command::UNBIND_IMU_SESSION;
@@ -3420,8 +3972,60 @@ static void DriverCommandThread() {
                 sendto(sock, reply, sizeof(reply) - 1, 0, (sockaddr*)&clientAddr, clientLen);
                 continue;
             }
+            if(dispatch.kind==Command::GET_PAD_ROUTE||dispatch.kind==Command::MAP_BTN_ROUTE||dispatch.kind==Command::MAP_AXIS_ROUTE) {
+                std::string reply="ERROR:invalid-command";
+                if(dispatch.valid&&local) {
+                    const std::string_view args=std::string_view(cmd).substr(cmd.find(' ')+1);
+                    std::lock_guard<std::mutex> routeLock(g_padRouteMutex);
+                    if(dispatch.Is(Command::GET_PAD_ROUTE)) {
+                        reply=g_padRoute.Format(args,GetTickCount64());
+                    } else {
+                        const bool axis=dispatch.Is(Command::MAP_AXIS_ROUTE);
+                        vrfusion::PadRouteCommand request;
+                        if(vrfusion::ParsePadRouteMap(args,axis,request)) {
+                            bool applied=false;
+                            {
+                                std::lock_guard<std::mutex> mapLock(g_padMapMutex);
+                                if(g_running&&g_padRoute.Authorizes(request,GetTickCount64())) {
+                                    if(axis) {
+                                        SetPadAxisLocked(request.first,request.second,request.inv,true);
+                                    } else {
+                                        vrfusion::CapturePadButton(g_padMap.buttons,request.first,request.second);
+                                        ++g_padMap.version;
+                                    }
+                                    applied=true;
+                                }
+                            }
+                            reply=vrfusion::FormatPadRouteMap(request,applied);
+                        }
+                    }
+                }
+                sendto(sock,reply.c_str(),static_cast<int>(reply.size()),0,(sockaddr*)&clientAddr,clientLen);
+                continue;
+            }
+            if(dispatch.kind==Command::GET_KINECT_SENSORS||dispatch.kind==Command::SELECT_KINECT) {
+                std::string reply="ERROR:invalid-command";
+                if(dispatch.valid&&local) {
+                    vrfusion::KinectSelectionCommand request;
+                    const std::string_view args=std::string_view(cmd).substr(cmd.find(' ')+1);
+                    std::lock_guard<std::mutex> lock(g_kinectSensorMutex);
+                    if(dispatch.Is(Command::GET_KINECT_SENSORS)&&vrfusion::ParseKinectSensorQuery(args,request))
+                        reply=g_kinectSensorSelector.Format(request.nonce);
+                    else if(dispatch.Is(Command::SELECT_KINECT)&&vrfusion::ParseKinectSensorSelect(args,request))
+                        reply=vrfusion::FormatKinectSelection(request,g_kinectSensorSelector.Select(request.epoch,request.slot));
+                }
+                sendto(sock,reply.c_str(),static_cast<int>(reply.size()),0,(sockaddr*)&clientAddr,clientLen);
+                continue;
+            }
             if (isSessionCmd) {
                 std::string reply = "ERROR:local-only";
+                // Independent random candidate, outside the lease mutex. A
+                // duplicate/rejected bind discards it; RNG failure does not
+                // change the underlying tracking lease or renewal semantics.
+                std::string routeEpoch;
+                if(local&&dispatch.Is(Command::BIND_IMU_SESSION)) {
+                    try {routeEpoch=NewOpaqueDriverEpoch();}catch(...){routeEpoch.clear();}
+                }
                 {
                     std::lock_guard<std::mutex> sessionLock(g_imuSessionMutex);
                     const uint64_t sessionNow = GetTickCount64();
@@ -3429,17 +4033,16 @@ static void DriverCommandThread() {
                     if (local) {
                         reply = "ERROR:invalid-imu-session";
                         if (dispatch.Is(Command::GET_IMU_SESSION)) {
-                            reply = std::string("IMU_SESSION:BOUND=") + (g_imuSession.Bound()?"1":"0")
-                                + ";IP=" + g_imuSession.IpText() + ";LEFT_MS=" + std::to_string(g_imuSession.LeftMs(sessionNow))
-                                + ";ACCEPTED=" + std::to_string(g_imuSession.accepted) + ";REJECTED=" + std::to_string(g_imuSession.rejected)
-                                + ";CMD_REJECTED=" + std::to_string(g_imuSession.cmdRejected);
+                            const auto separator=cmd.find(' ');
+                            const auto request=separator==std::string::npos?std::string_view{}:std::string_view(cmd).substr(separator+1);
+                            reply=g_imuSession.FormatStatus(sessionNow,request,g_lastImuPacketTime.load());
                         } else if (dispatch.Is(Command::BIND_IMU_SESSION)) {
                             const auto args = cmd.substr(17); const auto pos = args.find(' ');
                             uint32_t ip = 0;
                             if (pos!=std::string::npos && vrfusion::ParseImuSessionIp(args.substr(0,pos),ip)
                                 && vrfusion::ValidImuSessionNonce(args.substr(pos+1))) {
                                 bool changed = false;
-                                if (g_imuSession.Bind(args.substr(0,pos),args.substr(pos+1),sessionNow,changed)) {
+                                if (g_imuSession.Bind(args.substr(0,pos),args.substr(pos+1),sessionNow,changed,routeEpoch)) {
                                     if (changed) ResetPhoneImuSessionLocked(sessionNow);
                                     reply = "OK:IMU_SESSION_BOUND";
                                 } else reply = "ERROR:imu-session-mismatch";
@@ -3477,14 +4080,34 @@ static void DriverCommandThread() {
                 sendto(sock, reply, sizeof(reply) - 1, 0, (sockaddr*)&clientAddr, clientLen);
                 continue;
             }
+            // Serialize hardware-action authorization and its small state
+            // mutation with selected-sensor retirement. No stale pending tilt
+            // or capture command can pass after the selected lifetime ends.
+            std::unique_lock<std::mutex> selectedActionLock(g_kinectSensorMutex,std::defer_lock);
+            if(vrfusion::RequiresActiveKinectSensor(dispatch)) {
+                selectedActionLock.lock();
+                if(!g_kinectSensorSelector.Active()) {
+                    selectedActionLock.unlock();
+                    const char reply[]="ERROR:kinect-not-selected";
+                    sendto(sock,reply,sizeof(reply)-1,0,(sockaddr*)&clientAddr,clientLen);continue;
+                }
+            }
             if(dispatch.Is(Command::FBT_FREEZE_CAPTURE)||dispatch.Is(Command::FBT_FREEZE_CAPTURE_ALL)||dispatch.Is(Command::FBT_FREEZE_RELEASE)||dispatch.Is(Command::FBT_FREEZE_RENEW)||dispatch.Is(Command::FBT_FREEZE_DESKTOP)||dispatch.Is(Command::GET_FBT_FREEZE)) {
                 std::string reply="ERROR:local-only";
                 if(ntohl(clientAddr.sin_addr.s_addr)==INADDR_LOOPBACK) {
                     std::lock_guard<std::mutex> lock(g_fbtMutex); const uint64_t now=GetTickCount64();
                     g_fbtFreeze.Tick(now);SyncFbtFreezeActiveLocked();g_fbtAuto.Tick(now);
-                    if(dispatch.Is(Command::FBT_FREEZE_CAPTURE)||dispatch.Is(Command::FBT_FREEZE_CAPTURE_ALL)) {
+                    if(vrfusion::RequiresActiveKinectSensor(dispatch)&&!g_kinectSelectedActive.load())reply="ERROR:kinect-not-selected";
+                    else if(dispatch.Is(Command::FBT_FREEZE_CAPTURE)||dispatch.Is(Command::FBT_FREEZE_CAPTURE_ALL)) {
                         if(g_fbtProfileSaving||g_fbtAuto.status==vrfusion::FbtStatus::Sampling||g_fbtFreeze.Busy()) reply="ERROR:calibration-busy";
-                        else {g_fbtFreeze.Begin(now,dispatch.Is(Command::FBT_FREEZE_CAPTURE_ALL));SyncFbtFreezeActiveLocked();reply="OK";}
+                        else {
+                            const auto owner=CurrentFbtRouteLocked();
+                            if(!owner.slot)reply="ERROR:kinect-not-selected";
+                            else if(const auto serial=g_fbtCaptureSequence.Next()) {
+                                g_fbtFreeze.Begin(now,dispatch.Is(Command::FBT_FREEZE_CAPTURE_ALL),owner,serial);
+                                SyncFbtFreezeActiveLocked();reply="OK";
+                            } else reply="ERROR:capture-generation-exhausted";
+                        }
                     } else if(dispatch.Is(Command::FBT_FREEZE_RELEASE)) {g_fbtFreeze.Release();SyncFbtFreezeActiveLocked();reply="OK";}
                     else if(dispatch.Is(Command::FBT_FREEZE_RENEW)) {reply=g_fbtFreeze.Renew(now)?"OK":"ERROR:not-frozen";SyncFbtFreezeActiveLocked();}
                     else if(dispatch.Is(Command::FBT_FREEZE_DESKTOP)) {reply=g_fbtFreeze.LockDesktop(now)?"OK":"ERROR:no-stable-desktop-snapshot";SyncFbtFreezeActiveLocked();}
@@ -3499,6 +4122,26 @@ static void DriverCommandThread() {
                                 if(!g_fbtFreeze.Resolve(i,g_fbtProfile,g_fbtOffsets,v)||std::abs(v.position.x)>100.f||std::abs(v.position.y)>100.f||std::abs(v.position.z)>100.f) reply+="-,-,-";
                                 else reply+=std::to_string(std::lround(1000*v.position.x))+','+std::to_string(std::lround(1000*v.position.y))+','+std::to_string(std::lround(1000*v.position.z));
                             }
+                        }
+                    }
+                }
+                if(selectedActionLock.owns_lock())selectedActionLock.unlock();
+                sendto(sock,reply.c_str(),static_cast<int>(reply.size()),0,(sockaddr*)&clientAddr,clientLen);
+                continue;
+            }
+            if(dispatch.Is(Command::GET_FBT_PREVIEW)) {
+                std::string reply="ERROR:local-only";
+                if(ntohl(clientAddr.sin_addr.s_addr)==INADDR_LOOPBACK) {
+                    vrfusion::FbtPreviewRequest request{};
+                    if(!vrfusion::ParseFbtPreviewRequest(cmd.substr(16),request)) reply="ERROR:invalid-preview";
+                    else {
+                        std::lock_guard<std::mutex> lock(g_fbtMutex);
+                        vrfusion::FbtPreviewDeltas deltas{};
+                        if(g_fbtProfileSaving||g_fbtProfile!=request.saved||g_fbtOffsets!=request.savedOffsets||
+                            !vrfusion::CompareFbtFrozen(g_fbtFreeze,GetTickCount64(),request.id,request.saved,request.savedOffsets,request.draft,request.draftOffsets,deltas)) reply="ERROR:stale-preview";
+                        else {
+                            reply="FBT_PREVIEW_V1:"+std::to_string(request.nonce)+","+std::to_string(request.id);
+                            for(const auto& row:deltas) reply+=","+std::to_string(row.mm)+","+std::to_string(row.angleTenths);
                         }
                     }
                 }
@@ -3544,7 +4187,8 @@ static void DriverCommandThread() {
                     std::lock_guard<std::mutex> settings(g_fbtSettingsMutex);
                     std::unique_lock<std::mutex> lock(g_fbtMutex);
                     g_fbtFreeze.Tick(GetTickCount64()); SyncFbtFreezeActiveLocked();
-                    if((dispatch.Is(Command::FBT_AUTO)||dispatch.Is(Command::FBT_AUTO_AVATAR))&&g_fbtFreeze.Busy()) reply="ERROR:freeze-busy";
+                    if(vrfusion::RequiresActiveKinectSensor(dispatch)&&!g_kinectSelectedActive.load())reply="ERROR:kinect-not-selected";
+                    else if((dispatch.Is(Command::FBT_AUTO)||dispatch.Is(Command::FBT_AUTO_AVATAR))&&g_fbtFreeze.Busy()) reply="ERROR:freeze-busy";
                     else if (dispatch.Is(Command::FBT_AUTO)) {
                         InvalidateFbtProfileWriteLocked();
                         g_fbtAuto.Begin(GetTickCount64());
@@ -3573,6 +4217,7 @@ static void DriverCommandThread() {
                         }
                     }
                 }
+                if(selectedActionLock.owns_lock())selectedActionLock.unlock();
                 sendto(sock, reply.c_str(), static_cast<int>(reply.size()), 0, (sockaddr*)&clientAddr, clientLen);
                 continue;
             }
@@ -3582,6 +4227,11 @@ static void DriverCommandThread() {
                 ResetHmdYawCorrection();
             } else if (dispatch.Is(Command::RESET_YAW_FIX)) {
                 ResetHmdYawCorrection();
+            } else if (dispatch.Is(Command::CONFIRM_YAW_NEUTRAL)) {
+                const bool roomValid=g_kinectTracking.load() && !g_isFacingBack.load() &&
+                    g_kinectTiltMailbox.MotionStable() && !g_fbtFreezeActive.load();
+                applied=g_hmd ? g_hmd->ConfirmNeutralYawClick(dispatch.clickMs,roomValid) :
+                    ConfirmHmdYawNeutral(SnapshotHmdYawCorrection().epoch,dispatch.clickMs,0.0f,false);
             } else if (dispatch.Is(Command::KINECT_TILT_UP)) {
                 applied=g_kinectTiltMailbox.QueueRelative(3L,g_kinectTiltAngle.load());
             } else if (dispatch.Is(Command::KINECT_TILT_DOWN)) {
@@ -3655,16 +4305,16 @@ static void DriverCommandThread() {
             } else if (dispatch.Is(Command::SET_DEADZONE)) {
                 try {
                     float v = dispatch.number;
-                    if (std::isfinite(v) && v >= 0.0f && v <= 0.4f) { g_stickDeadzone.store(v); g_padMapVersion.fetch_add(1); }
+                    SetPadShaping(v,true);
                 } catch (...) {applied=false;}
             } else if (dispatch.Is(Command::SET_STICK_SENS)) {
                 try {
                     float v = dispatch.number;
-                    if (std::isfinite(v) && v >= 0.3f && v <= 2.0f) { g_stickSens.store(v); g_padMapVersion.fetch_add(1); }
+                    SetPadShaping(v,false);
                 } catch (...) {applied=false;}
             } else if (dispatch.Is(Command::SET_AUTO_YAW_FIX)) {
                 try {
-                    g_autoYawDriftFix.store(dispatch.ints[0] != 0);
+                    SetHmdYawConfirmationEnabled(dispatch.ints[0] != 0);
                 } catch (...) {applied=false;}
             } else if (dispatch.Is(Command::SET_CENTER_Z)) {
                 try {
@@ -3697,53 +4347,30 @@ static void DriverCommandThread() {
                     if (v >= 0.0f && v <= 0.9f) g_kinectSmooth.store(v);
                 } catch (...) {applied=false;}
             } else if (dispatch.Is(Command::SET_XINPUT_IDX)) {
-                try { g_xinputSlot.store(dispatch.ints[0]); } catch (...) {applied=false;}
+                try { std::lock_guard<std::mutex> routeLock(g_padRouteMutex);g_padRoute.Request(dispatch.ints[0]);g_xinputSlot.store(dispatch.ints[0]); } catch (...) {applied=false;}
             } else if (dispatch.Is(Command::SWAP_STICKS)) {
                 try {
-                    const bool sw = (dispatch.ints[0] != 0);
-                    if (g_swapSticks.exchange(sw) != sw) {
-                        g_leftStickSrc.store(sw ? 2 : 1);
-                        g_rightStickSrc.store(sw ? 1 : 2);
-                        const int lx = g_stickAxisMap[0].load(), ly = g_stickAxisMap[1].load();
-                        const int rx = g_stickAxisMap[2].load(), ry = g_stickAxisMap[3].load();
-                        g_stickAxisMap[0].store(rx); g_stickAxisMap[1].store(ry);
-                        g_stickAxisMap[2].store(lx); g_stickAxisMap[3].store(ly);
-                        const int lix = g_stickAxisInv[0].load(), liy = g_stickAxisInv[1].load();
-                        const int rix = g_stickAxisInv[2].load(), riy = g_stickAxisInv[3].load();
-                        g_stickAxisInv[0].store(rix); g_stickAxisInv[1].store(riy);
-                        g_stickAxisInv[2].store(lix); g_stickAxisInv[3].store(liy);
-                        g_padMapVersion.fetch_add(1);
-                    }
+                    SetPadSwap(dispatch.ints[0] != 0);
                 } catch (...) {applied=false;}
             } else if (dispatch.Is(Command::SET_STICK_SRC)) {
-                const int side=dispatch.ints[0], src=dispatch.ints[1];
-                {
-                    const int ax = (src == 1) ? 0 : ((src == 2) ? 2 : ((src == 3) ? 4 : -1));
-                    const int ay = (src == 1) ? 1 : ((src == 2) ? 3 : ((src == 3) ? 5 : -1));
-                    if (side == 0) { g_leftStickSrc.store(src); g_stickAxisMap[0].store(ax); g_stickAxisMap[1].store(ay); g_padMapVersion.fetch_add(1); }
-                    else if (side == 1) { g_rightStickSrc.store(src); g_stickAxisMap[2].store(ax); g_stickAxisMap[3].store(ay); g_padMapVersion.fetch_add(1); }
-                }
+                SetPadStickSource(dispatch.ints[0],dispatch.ints[1]);
             } else if (dispatch.Is(Command::MAP_AXIS)) {
                 const int vrAx=dispatch.ints[0], physAx=dispatch.ints[1], inv=dispatch.ints[2];
                 const int n=dispatch.count;
                 if (n >= 2 && vrAx >= 0 && vrAx < 4 && physAx >= -1 && physAx < 6) {
-                    g_stickAxisMap[vrAx].store(physAx);
-                    if (n == 3) g_stickAxisInv[vrAx].store(inv < 0 ? -1 : 1);
-                    g_padMapVersion.fetch_add(1);
+                    SetLegacyPadAxis(vrAx,physAx,inv,n==3);
                 }
             } else if (dispatch.Is(Command::MAP_BTN)) {
                 const int phys=dispatch.ints[0], act=dispatch.ints[1];
                 {
                     if (phys >= 0 && phys < 16 && act >= 0 && act <= 12) {
-                        std::lock_guard<std::mutex> lk(g_padMapMutex);
-                        g_padMap[phys] = act;
-                        g_padMapVersion.fetch_add(1);
+                        SetLegacyPadButton(phys,act);
                     }
                 }
             } else if (dispatch.Is(Command::RESET_MAP)) {
                 ResetPadMapDefaults();
             } else if (dispatch.Is(Command::SHUTDOWN_KINECT)) {
-                g_running = false;
+                StopFbtProvider();
             } else if (dispatch.Is(Command::PHONE_BATT)) {
                 try {
                     const int pct=dispatch.ints[0], chg=dispatch.ints[1];
@@ -3754,21 +4381,17 @@ static void DriverCommandThread() {
             }
             std::string reply = dispatch.valid && !applied ? "ERROR:command-not-applied" : vrfusion::DefaultDriverCommandReply(dispatch.valid);
             if (dispatch.Is(Command::GET_PAD)) {
-                int mapCopy[16];
-                {
-                    std::lock_guard<std::mutex> lk(g_padMapMutex);
-                    memcpy(mapCopy, g_padMap, sizeof(mapCopy));
-                }
-                char padBuf[256];
-                snprintf(padBuf, sizeof(padBuf),
-                         "PAD:SLOT=%d;REQ=%d;MASK=%u;SWAP=%d;LSTK=%d;RSTK=%d;AXES=%d,%d,%d,%d;AINV=%d,%d,%d,%d;MAP=%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d",
-                         g_activePadSlot.load(), g_xinputSlot.load(), g_lastPadMask.load(), g_swapSticks.load() ? 1 : 0,
-                         g_leftStickSrc.load(), g_rightStickSrc.load(),
-                         g_stickAxisMap[0].load(), g_stickAxisMap[1].load(), g_stickAxisMap[2].load(), g_stickAxisMap[3].load(),
-                         g_stickAxisInv[0].load(), g_stickAxisInv[1].load(), g_stickAxisInv[2].load(), g_stickAxisInv[3].load(),
-                         mapCopy[0], mapCopy[1], mapCopy[2], mapCopy[3], mapCopy[4], mapCopy[5], mapCopy[6], mapCopy[7],
-                         mapCopy[8], mapCopy[9], mapCopy[10], mapCopy[11], mapCopy[12], mapCopy[13], mapCopy[14], mapCopy[15]);
-                reply = padBuf;
+                const PadMapping mapping=ReadPadMapping();
+                reply=FormatPadMappingStatus(mapping,g_activePadSlot.load(),g_xinputSlot.load(),g_lastPadMask.load());
+            } else if (dispatch.Is(Command::GET_KINECT_DIAG)) {
+                // Bounded category-only snapshot. The exact route is loopback-only.
+                vrfusion::KinectDiagnostic snapshot;vrfusion::KinectSdkPhaseSnapshot sdkPhase;
+                {std::lock_guard<std::mutex> lock(g_kinectDiagnosticMutex);snapshot=g_kinectDiagnostic;sdkPhase=g_kinectSdkPhase;}
+                // Independent current FBT mask freshness (same criterion as GET_STAT).
+                // Never nest the diagnostic and FBT locks or expose any pose fields.
+                bool maskFresh=false;uint64_t diagNow=0;
+                {std::lock_guard<std::mutex> lock(g_fbtMutex);diagNow=GetTickCount64();maskFresh=FbtDiagnosticFresh(diagNow);}
+                reply=snapshot.Format(diagNow,maskFresh)+sdkPhase.Format(diagNow);
             } else if (dispatch.Is(Command::GET_CAPTURE_STAT)) {
                 // Separate query: no expansion/truncation of legacy GET_STAT replies.
                 reply = "CAPTURE:US=" + std::to_string(PhonePipeNowUs());
@@ -3813,26 +4436,9 @@ static void DriverCommandThread() {
                 // camera image. Report only a fresh frame from this revision.
                 const auto camera=GetKinectCameraSnapshot();
 
-                int floorAgeMs;
-                float floorDistM, floorSideDeg;
-                {
-                    std::lock_guard<std::mutex> rlk(g_radarStateMutex);
-                    floorAgeMs = vrfusion::FloorSampleAgeMs(g_lastRadarFloorSampleMs, GetTickCount64());
-                    floorDistM = g_lastRadarFloorSampleMs ? vrfusion::CameraToFloorMeters(g_radarFloorPlane) : 0.0f;
-                    floorSideDeg = vrfusion::FloorSideTiltDegrees(g_radarFloorPlane);
-                }
-                float obstacleDist;
-                int obstacleAgeMs;
-                int depthCoverageAgeMs, depthCoverage[3];
-                {
-                    std::lock_guard<std::mutex> lk(g_obstacleSampleMutex);
-                    obstacleDist = g_nearestObstacleDist;
-                    obstacleAgeMs = (floorAgeMs <= vrfusion::kMaxFloorAgeMs)
-                        ? vrfusion::FloorSampleAgeMs(g_lastObstacleSampleMs, GetTickCount64())
-                        : vrfusion::kUnknownFloorAgeMs;
-                    depthCoverageAgeMs = vrfusion::FloorSampleAgeMs(g_lastDepthCoverageMs, GetTickCount64());
-                    memcpy(depthCoverage, g_depthCoverage, sizeof(depthCoverage));
-                }
+                const auto radar=ReadRadarTelemetry(GetTickCount64());
+                const auto& [floorAgeMs,floorDistM,floorSideDeg,obstacleDist,obstacleAgeMs,
+                    depthCoverageAgeMs,depthCoverage,depthCoverage3x3,depthLowEdgeBits]=radar;
 
                 // Feet then knees, left then right. Each value is the current driver
                 // quality at this poll, not proof the game has consumed the pose.
@@ -3891,11 +4497,21 @@ static void DriverCommandThread() {
                         + ";FBT_ERROR_PM=" + std::to_string(g_fbtAuto.fit.errorPermille)
                         + ";FBT_LIMITS=" + std::to_string(g_fbtAuto.fit.limited)
                         + ";FBT_ERRORS_PM=" + vrfusion::FormatFbtProfile(g_fbtAuto.fit.errors);
+                    {
+                        const bool depthGridFresh = depthCoverageAgeMs >= 0 && depthCoverageAgeMs <= vrfusion::kMaxFloorAgeMs;
+                        reply += ";DEPTH_GRID9=";
+                        for (int i = 0; i < 9; ++i) {
+                            if (i > 0) reply += ',';
+                            reply += std::to_string(depthGridFresh ? depthCoverage3x3[i] : -1);
+                        }
+                        reply += ";DEPTH_EDGE_BITS=" + std::to_string(depthGridFresh ? static_cast<unsigned>(depthLowEdgeBits) : 0U);
+                    }
                     if(ntohl(clientAddr.sin_addr.s_addr)==INADDR_LOOPBACK) {
                         const bool fresh=FbtDiagnosticFresh(nowMs);
                         const uint64_t freezeNow=GetTickCount64();g_fbtFreeze.Tick(freezeNow);SyncFbtFreezeActiveLocked();
                         reply+=std::string(";FBT_FREEZE=")+vrfusion::FbtFreezeStatusName(g_fbtFreeze.status)+";FBT_FREEZE_SAMPLES="+std::to_string(g_fbtFreeze.count)
                              +";FBT_FREEZE_LEFT_MS="+std::to_string(g_fbtFreeze.LeftMs(freezeNow))+";FBT_FREEZE_REASON="+g_fbtFreeze.reason+";FBT_DESKTOP_READY="+(g_fbtFreeze.DesktopAvailable()?"1":"0")+";FBT_DESKTOP_LOCKED="+(g_fbtFreeze.desktopLocked?"1":"0");
+                        if(g_fbtFreeze.status==vrfusion::FbtFreezeStatus::Frozen) reply+=";FBT_FREEZE_ID="+std::to_string(g_fbtFreeze.frozenAt);
                         reply += ";FBT_OFFSETS_CM="+vrfusion::FormatFbtOffsets(g_fbtOffsets)+";FBT_XYZ_STATUS="+g_fbtOffsetStatus
                                 +";FBT_JOINTS="+std::to_string(fresh?g_fbtDiagnostic.joints:0)
                                 +";FBT_SEGMENTS="+std::to_string(fresh?g_fbtDiagnostic.segments:0)
@@ -3904,7 +4520,19 @@ static void DriverCommandThread() {
                                 +";FBT_POSE_AGE_MS="+std::to_string(fresh?nowMs-g_fbtDiagnostic.time:99999);
                     }
                 }
+                // Append only after the final STAT assignment and outside the
+                // FBT lock. This is a local readiness hint, not authorization.
+                if (local) {
+                    bool yawImuAlive=false;
+                    const auto yawImuAge=ImuPacketAgeMs(yawImuAlive);
+                    reply += std::string(";YAW_NEUTRAL_READY=")+
+                        (yawImuAlive && yawImuAge < vrfusion::HmdImuStream::kGyroHoldMs &&
+                         g_kinectTracking.load() && !g_isFacingBack.load() &&
+                         g_kinectTiltMailbox.MotionStable() && !g_fbtFreezeActive.load() &&
+                         HmdYawNeutralReady(GetTickCount64()) ? "1" : "0");
+                }
             }
+            if(selectedActionLock.owns_lock())selectedActionLock.unlock();
             sendto(sock, reply.c_str(), (int)reply.size(), 0, (sockaddr*)&clientAddr, clientLen);
         }
     }
@@ -3914,9 +4542,18 @@ static void DriverCommandThread() {
 // ════════════════════════════════════════════════════════════════════
 //  Gamepad Polling + Keep-Alive Thread
 // ════════════════════════════════════════════════════════════════════
-static void PublishGamepadInputs(const XINPUT_STATE& state, int slot) {
-    if (g_ctrlLeft  && g_ctrlLeft->IsActivated())  g_ctrlLeft->UpdateFromXInput(state, true, slot);
-    if (g_ctrlRight && g_ctrlRight->IsActivated()) g_ctrlRight->UpdateFromXInput(state, false, slot);
+static void PublishGamepadInputs(const XINPUT_STATE& state, int slot,bool forceLifecycle=false) {
+    const PadMapping mapping=ReadPadMapping();
+    if (g_ctrlLeft  && g_ctrlLeft->IsActivated())  g_ctrlLeft->UpdateFromXInput(state, mapping, true, slot,forceLifecycle);
+    if (g_ctrlRight && g_ctrlRight->IsActivated()) g_ctrlRight->UpdateFromXInput(state, mapping, false, slot,forceLifecycle);
+}
+static void RetireGamepadInputs() {
+    // Best-effort terminal neutral publication while the existing components
+    // still belong to this driver. Force even if a recent neutral failed and
+    // the runtime retry timer would otherwise skip it. No retry loop on exit.
+    const XINPUT_STATE neutral{};
+    PublishGamepadInputs(neutral,-1,true);
+    g_lastPadMask.store(0);g_activePadSlot.store(-1);
 }
 
 static void GamepadThread() {
@@ -3931,17 +4568,23 @@ static void GamepadThread() {
         return XInputSetState(static_cast<DWORD>(slot), &vib) == ERROR_SUCCESS;
     };
     while (g_running) {
-        const int reqSlot = g_xinputSlot.load();
+        vrfusion::PadRoute::Poll routePoll;
+        {std::lock_guard<std::mutex> routeLock(g_padRouteMutex);routePoll=g_padRoute.BeginPoll();}
+        const int reqSlot = routePoll.req;
         const auto pollNow = std::chrono::steady_clock::now();
         if (reqSlot != lastReqSlot) {
             lastReqSlot = reqSlot;
             nextRescan = pollNow;
         }
         int foundSlot = -1;
+        bool observedLoss=false;
         XINPUT_STATE state{};
         if (lastSlot >= 0 && (reqSlot < 0 || reqSlot == lastSlot)) {
             if (XInputGetState(static_cast<DWORD>(lastSlot), &state) == ERROR_SUCCESS) {
                 foundSlot = lastSlot;
+            } else {
+                observedLoss=true;
+                std::lock_guard<std::mutex> lock(g_padRouteMutex);g_padRoute.Lose(routePoll);
             }
         }
         if (foundSlot < 0 && pollNow >= nextRescan) {
@@ -3959,8 +4602,16 @@ static void GamepadThread() {
                 }
             }
         }
-        if (foundSlot != lastSlot) {
+        const uint64_t routeStamp=GetTickCount64();
+        // Revoke an observed loss/transition before any RNG, motor or input work.
+        bool needsEpoch=false;
+        {std::lock_guard<std::mutex> lock(g_padRouteMutex);needsEpoch=g_padRoute.PrepareObservation(routePoll,foundSlot,observedLoss,routeStamp);}
+        // A failed sticky poll is a motor ownership boundary even when
+        // immediate rescan finds the same numeric slot.
+        if (foundSlot != lastSlot || observedLoss) {
             std::lock_guard<std::mutex> lk(g_hapticMutex);
+            g_hapticLeftAmp.store(0.0f);
+            g_hapticRightAmp.store(0.0f);
             g_hapticLeftEndMs.store(0);
             g_hapticRightEndMs.store(0);
             lastSlot = foundSlot;
@@ -3968,8 +4619,8 @@ static void GamepadThread() {
         g_activePadSlot.store(foundSlot);
 
         std::uint16_t curL = 0, curR = 0;
+        uint32_t mask = 0;
         if (foundSlot >= 0) {
-            uint32_t mask = 0;
             WORD b = state.Gamepad.wButtons;
             if (b & XINPUT_GAMEPAD_A) mask |= (1u << 0);
             if (b & XINPUT_GAMEPAD_B) mask |= (1u << 1);
@@ -3992,10 +4643,18 @@ static void GamepadThread() {
             g_lastPadMask.store(0);
         }
 
+        // A failed sticky-slot poll invalidates the old route even if this
+        // iteration immediately rescans and sees the same numeric slot.
+        std::string epoch;
+        if(needsEpoch) {try {epoch=NewOpaqueDriverEpoch();} catch (...) {}}
+        {std::lock_guard<std::mutex> lock(g_padRouteMutex);if(g_running)g_padRoute.Observe(routePoll,foundSlot,mask,observedLoss,routeStamp,epoch);}
+
         // Even a failed poll has a meaningful neutral input state.
         PublishGamepadInputs(state, foundSlot);
 
-        if (foundSlot >= 0) {
+        // Never send a nonzero pulse in the observed-loss iteration, even
+        // if a new event arrived after clearing the previous pending state.
+        if (foundSlot >= 0 && !observedLoss) {
             std::lock_guard<std::mutex> lk(g_hapticMutex);
             uint64_t nowH = GetTickCount64();
             float str = g_hapticStrength.load();
@@ -4006,11 +4665,12 @@ static void GamepadThread() {
             curL = static_cast<std::uint16_t>(lAmp * 65535.0f);
             curR = static_cast<std::uint16_t>(rAmp * 65535.0f);
         }
-        motorOutput.Update(foundSlot, curL, curR, sendMotors);
+        motorOutput.Update(foundSlot, curL, curR, sendMotors, observedLoss);
         Sleep(foundSlot >= 0 ? 10 : 50);
     }
+    {std::lock_guard<std::mutex> lock(g_padRouteMutex);g_padRoute.Reset(g_xinputSlot.load());}
+    RetireGamepadInputs();
     motorOutput.Update(-1, 0, 0, sendMotors);
-    g_activePadSlot.store(-1);
 }
 
 // ════════════════════════════════════════════════════════════════════
@@ -4061,7 +4721,16 @@ public:
         g_baseStation = new CVRFusionBaseStation();
         VRServerDriverHost()->TrackedDeviceAdded("vrfusion_kinect_basestation", TrackedDeviceClass_TrackingReference, g_baseStation);
 
+        // Start a fresh selection lifetime before the command receiver can
+        // accept a stale request. Retire queued motor/seated/camera work.
+        {std::lock_guard<std::mutex> lock(g_kinectSensorMutex);g_kinectSensorSelector={};}
+        g_kinectSelectedActive.store(false);g_pendingSeatedChange.store(false);
+        RetireRadarSensorSamples();
+        {std::lock_guard<std::mutex> lock(g_kinectDiagnosticMutex);g_kinectSdkPhase={};}
+        const bool motorWasLocked=g_kinectTiltMailbox.Locked();g_kinectTiltMailbox.SetLocked(true);g_kinectTiltMailbox.SetLocked(motorWasLocked);
+        SetKinectCameraAvailability(false,false);SetKinectCameraMode(0);
         // Start threads
+        {std::lock_guard<std::mutex> lock(g_padRouteMutex);g_padRoute.Reset(g_xinputSlot.load());}
         g_running = true;
         m_udpThread     = std::thread(UdpReceiverThread);
         m_kinectThread  = std::thread(KinectThread);
@@ -4072,8 +4741,8 @@ public:
     }
 
     void Cleanup() override {
-        g_running = false;
-        {std::lock_guard<std::mutex> lock(g_fbtMutex);g_fbtFreeze.Release();SyncFbtFreezeActiveLocked();}
+        StopFbtProvider();
+        {std::lock_guard<std::mutex> lock(g_padRouteMutex);g_padRoute.Reset(g_xinputSlot.load());}
         if (m_udpThread.joinable())     m_udpThread.join();
         if (m_kinectThread.joinable())  m_kinectThread.join();
         if (m_gamepadThread.joinable()) m_gamepadThread.join();
@@ -4189,12 +4858,8 @@ static CVRFusionServerDriver g_driverProvider;
 
 extern "C" __declspec(dllexport)
 void CALLBACK ShutdownKinectIR(HWND, HINSTANCE, LPSTR, int) {
-    INuiSensor* s = nullptr;
-    if (SUCCEEDED(NuiCreateSensorByIndex(0, &s)) && s) {
-        s->NuiSetForceInfraredEmitterOff(TRUE);
-        s->NuiShutdown();
-        s->Release();
-    }
+    // Legacy rundll32 export cannot prove which sensor the owning driver
+    // selected. Deliberately do nothing; the owned worker turns off its own IR.
 }
 
 extern "C" __declspec(dllexport)

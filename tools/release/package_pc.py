@@ -13,7 +13,10 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import re
+import shutil
 import stat
+import subprocess
+import sys
 import tempfile
 import xml.etree.ElementTree as ET
 import zipfile
@@ -102,6 +105,33 @@ def unique_pairs(items):
     return result
 
 
+def valid_x64_pe_headers(data: bytes, name: str) -> bool:
+    """Bounded header sanity for the logical payload role, not a loader/signature check."""
+    if len(data) < 64 or data[:2] != b"MZ":
+        return False
+    offset = int.from_bytes(data[60:64], "little")
+    if (offset < 64 or offset + 24 > len(data)
+            or data[offset:offset+4] != b"PE\0\0"):
+        return False
+    coff = offset + 4
+    machine = int.from_bytes(data[coff:coff+2], "little")
+    sections = int.from_bytes(data[coff+2:coff+4], "little")
+    optional_size = int.from_bytes(data[coff+16:coff+18], "little")
+    characteristics = int.from_bytes(data[coff+18:coff+20], "little")
+    if (machine != 0x8664 or sections == 0 or not characteristics & 0x0002
+            or bool(characteristics & 0x2000) != name.endswith(".dll")):
+        return False
+    optional = coff + 20
+    # PE32+ fixed optional header is 112 bytes; each data-directory entry
+    # is 8 bytes and each section header is 40 bytes. Bounds do not validate
+    # section contents, imports, signatures or whether Windows can load it.
+    if (optional_size < 112 or optional + optional_size + sections * 40 > len(data)
+            or int.from_bytes(data[optional:optional+2], "little") != 0x20b):
+        return False
+    directories = int.from_bytes(data[optional+108:optional+112], "little")
+    return directories <= (optional_size - 112) // 8
+
+
 def artifact_bytes(manifest_path: Path) -> dict[str, bytes]:
     manifest_path = manifest_path.resolve(strict=True)
     raw = json.loads(manifest_path.read_text(encoding="utf-8-sig"),
@@ -118,14 +148,180 @@ def artifact_bytes(manifest_path: Path) -> dict[str, bytes]:
         data = inside(manifest_path.parent, file).read_bytes()
         if not data or hashlib.sha256(data).hexdigest() != digest.lower():
             raise ValueError("staged artifact SHA-256 mismatch")
-        offset = int.from_bytes(data[60:64], "little")
-        if (len(data) < 64 or data[:2] != b"MZ" or offset < 64 or offset + 6 > len(data)
-                or data[offset:offset+4] != b"PE\0\0" or data[offset+4:offset+6] != b"\x64\x86"):
+        if not valid_x64_pe_headers(data, name):
             raise ValueError("staged binary is not a Windows x64 PE")
         files[name] = data
     if set(files) != BINARIES:
         raise ValueError("missing staged PC binary")
     return files
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def checked_reference(root: Path, entry: dict, expected_suffix: str) -> Path:
+    if (not isinstance(entry.get("file"), str)
+            or not entry["file"].lower().endswith(expected_suffix)
+            or not isinstance(entry.get("sha256"), str)
+            or not re.fullmatch(r"[0-9a-fA-F]{64}", entry["sha256"])):
+        raise ValueError("invalid bundle file/hash reference")
+    file = inside(root, entry["file"])
+    if sha256_file(file) != entry["sha256"].lower():
+        raise ValueError("bundle artifact SHA-256 mismatch")
+    return file
+
+
+def apk_metadata(badging: str, apk: Path) -> dict:
+    """Parse actual SDK badging and ZIP ABI entries; no installation or extraction."""
+    package_lines = [line for line in badging.splitlines() if line.startswith("package:")]
+    if len(package_lines) != 1:
+        raise ValueError("missing/ambiguous APK package metadata")
+    match = re.fullmatch(r"package: name='([A-Za-z0-9_.]+)' versionCode='([1-9][0-9]*)' versionName='([0-9.]+)'(?: .*)?",
+                         package_lines[0])
+    if not match:
+        raise ValueError("invalid APK package metadata")
+    name, code, version = match.groups()
+    if len(code) > 10 or int(code) > 2147483647:
+        raise ValueError("invalid APK versionCode")
+    with zipfile.ZipFile(apk) as archive:
+        names = archive.namelist()
+        if len(set(names)) != len(names) or "AndroidManifest.xml" not in names or "classes.dex" not in names:
+            raise ValueError("ambiguous/incomplete APK ZIP")
+        for required in ("AndroidManifest.xml", "classes.dex"):
+            if archive.getinfo(required).file_size == 0:
+                raise ValueError("empty APK application payload")
+            with archive.open(required) as payload:
+                if not payload.read(1):
+                    raise ValueError("empty APK application payload")
+        abis = set()
+        for name_in_zip in names:
+            if not name_in_zip.startswith("lib/") or name_in_zip.endswith("/"):
+                continue
+            parts = name_in_zip.split("/")
+            if len(parts) != 3 or not re.fullmatch(r"[A-Za-z0-9_-]+", parts[1]) or not parts[2].endswith(".so"):
+                raise ValueError("unexpected APK native library path")
+            abis.add(parts[1])
+    return {"package": name, "version_name": version, "version_code": int(code), "native_abis": sorted(abis)}
+
+
+class VerifierUnavailable(ValueError):
+    """Required configured local verifier cannot run."""
+
+
+class InvalidApk(ValueError):
+    """An available verifier rejected the APK or its required payload."""
+
+
+def java_launcher() -> str:
+    # Prefer the normal trusted local PATH; support an explicitly configured
+    # installed JDK when PATH is absent. Never take an executable from a bundle.
+    java = shutil.which("java")
+    if java:
+        return java
+    home = os.environ.get("JAVA_HOME")
+    try:
+        if home and Path(home).is_absolute():
+            return str(inside(Path(home), "bin/java.exe" if os.name == "nt" else "bin/java"))
+    except (OSError, ValueError):
+        pass
+    raise VerifierUnavailable("APK verifier unavailable")
+
+
+def run_verifier(args):
+    try:
+        return subprocess.run(args,capture_output=True,timeout=30,check=False)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise VerifierUnavailable("APK verifier unavailable") from exc
+
+
+def inspect_apk(apk: Path, sdk_root: Path) -> dict:
+    """Use installed Android SDK34 tools to verify a public signature and read metadata.
+    No signing key is accessed. No tool output (which may contain paths) is printed.
+    """
+    try:
+        sdk_root = sdk_root.resolve(strict=True)
+        suffix = ".exe" if os.name == "nt" else ""
+        aapt = inside(sdk_root, "build-tools/34.0.0/aapt2" + suffix)
+        signer = inside(sdk_root, "build-tools/34.0.0/lib/apksigner.jar")
+        java = java_launcher()
+    except (OSError, ValueError) as exc:
+        raise VerifierUnavailable("APK verifier unavailable") from exc
+    # Distinguish an unavailable/incompatible SDK or JRE from an APK rejection.
+    if run_verifier([java,"-jar",str(signer),"version"]).returncode != 0:
+        raise VerifierUnavailable("APK signature verifier unavailable")
+    if run_verifier([str(aapt),"version"]).returncode != 0:
+        raise VerifierUnavailable("APK metadata verifier unavailable")
+    verify = run_verifier([java,"-jar",str(signer),"verify",str(apk)])
+    if verify.returncode != 0:
+        raise InvalidApk("APK signature verification failed")
+    badging = run_verifier([str(aapt),"dump","badging",str(apk)])
+    if badging.returncode != 0:
+        raise InvalidApk("APK SDK metadata read failed")
+    try:
+        return apk_metadata(badging.stdout.decode("utf-8", errors="strict"), apk)
+    except (OSError, ValueError, UnicodeDecodeError, zipfile.BadZipFile) as exc:
+        raise InvalidApk("APK metadata or payload invalid") from exc
+
+
+def verify_bundle(repo: Path, bundle_manifest: Path, inspect) -> dict:
+    """Verify-only cross-artifact manifest over the existing exact PC staging list.
+    Expected metadata binds the actual APK to the source version contract. This
+    proves declared file hashes/x64 PE and APK signature/identity, not that those
+    binaries came from a particular commit, or that hardware features work.
+    """
+    version, _ = version_and_payload(repo)
+    source = ET.parse(inside(repo, "app_src/AndroidManifest.xml")).getroot()
+    source_code = source.get(ANDROID + "versionCode", "")
+    if (not re.fullmatch(r"[1-9][0-9]{0,9}", source_code) or int(source_code) > 2147483647
+            or source.get("package") != "com.vrfusion.tracker"):
+        raise ValueError("invalid source APK identity")
+    # Keep schema separate from the existing package PC manifest; package behavior unchanged.
+    bundle_manifest = bundle_manifest.absolute()
+    for component in (bundle_manifest, *bundle_manifest.parents):
+        if component.is_symlink() or getattr(component.lstat(), "st_file_attributes", 0) & REPARSE:
+            raise ValueError("linked bundle manifest")
+    bundle_manifest = bundle_manifest.resolve(strict=True)
+    if not bundle_manifest.is_file() or bundle_manifest.stat().st_size > 64 * 1024:
+        raise ValueError("bundle manifest too large")
+    raw = json.loads(bundle_manifest.read_text(encoding="utf-8-sig"), object_pairs_hook=unique_pairs)
+    if (not isinstance(raw, dict) or set(raw) != {"schema", "tag", "pc_manifest", "apk"}
+            or type(raw["schema"]) is not int or raw["schema"] != 1 or raw["tag"] != "v" + version):
+        raise ValueError("invalid bundle schema/tag")
+    pc, apk = raw["pc_manifest"], raw["apk"]
+    if not isinstance(pc, dict) or set(pc) != {"file", "sha256"}:
+        raise ValueError("invalid bundle PC manifest")
+    if not isinstance(apk, dict) or set(apk) != {"file","sha256","package","version_name","version_code","native_abis"}:
+        raise ValueError("invalid bundle APK manifest")
+    expected = {key: apk[key] for key in ("package","version_name","version_code","native_abis")}
+    abis = expected["native_abis"]
+    if (expected["package"] != source.get("package") or expected["version_name"] != version
+            or type(expected["version_code"]) is not int or expected["version_code"] != int(source_code)
+            or not isinstance(abis, list) or any(not isinstance(abi, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", abi) for abi in abis)
+            or abis != sorted(set(abis))):
+        raise ValueError("bundle APK metadata differs from expected source contract")
+    pc_path = checked_reference(bundle_manifest.parent, pc, ".json")
+    pc_count = len(artifact_bytes(pc_path))
+    apk_path = checked_reference(bundle_manifest.parent, apk, ".apk")
+    actual = inspect(apk_path)
+    if actual != expected:
+        raise ValueError("actual APK package/version/ABI does not match bundle")
+    # SDK inspection may take time. Revalidate every staged PC binary,
+    # not just the unchanged manifest that names it. This detects ordinary
+    # local edits during verification, not adversarial ABA or later edits.
+    # Do not follow a manifest already known to differ from the original.
+    if sha256_file(pc_path) != pc["sha256"].lower():
+        raise ValueError("bundle changed during verification")
+    artifact_bytes(pc_path)
+    if sha256_file(pc_path) != pc["sha256"].lower() or sha256_file(apk_path) != apk["sha256"].lower():
+        raise ValueError("bundle changed during verification")
+    return {"tag": raw["tag"], "pc_x64_count": pc_count, "apk": actual,
+            "apk_sha256": apk["sha256"].lower(), "pc_manifest_sha256": pc["sha256"].lower(),
+            "scope": "declared hashes, PE architecture and APK identity/signature only"}
 
 
 def package(repo: Path, stage_manifest: Path, output_dir: Path, tag: str) -> Path:
@@ -168,10 +364,36 @@ def package(repo: Path, stage_manifest: Path, output_dir: Path, tag: str) -> Pat
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--stage-manifest", type=Path, required=True)
-    parser.add_argument("--output-dir", type=Path, required=True)
-    parser.add_argument("--tag", required=True)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--stage-manifest", type=Path)
+    mode.add_argument("--verify-bundle", type=Path,
+                      help="read-only manifest: schema 1, tag, pc_manifest {file,sha256}, apk {file,sha256,package,version_name,version_code,native_abis}")
+    parser.add_argument("--output-dir", type=Path)
+    parser.add_argument("--tag")
+    parser.add_argument("--sdk-root", type=Path, help="installed Android SDK34 root for verify-only mode")
     args = parser.parse_args()
+    if args.verify_bundle is not None:
+        if args.output_dir is not None or args.tag is not None or args.sdk_root is None:
+            parser.error("--verify-bundle requires --sdk-root and never takes --output-dir or --tag")
+        try:
+            result = verify_bundle(REPO,args.verify_bundle,lambda apk: inspect_apk(apk,args.sdk_root))
+        except VerifierUnavailable:
+            print("APK verifier unavailable",file=sys.stderr)
+            raise SystemExit(1) from None
+        except InvalidApk:
+            print("APK verification rejected",file=sys.stderr)
+            raise SystemExit(1) from None
+        except (OSError, ValueError, ET.ParseError, zipfile.BadZipFile) as exc:
+            # Expected external bundle errors must not echo absolute private
+            # paths or arbitrary exception text. Keep existing schema category.
+            category = "invalid bundle schema/tag" if str(exc) == "invalid bundle schema/tag" else (
+                "bundle input unavailable" if isinstance(exc,OSError) else "bundle verification rejected")
+            print(category,file=sys.stderr)
+            raise SystemExit(1) from None
+        print(json.dumps(result,ensure_ascii=True,sort_keys=True))
+        return
+    if args.output_dir is None or args.tag is None or args.sdk_root is not None:
+        parser.error("--stage-manifest requires --output-dir and --tag")
     output = package(REPO, args.stage_manifest, args.output_dir, args.tag)
     print(f"{output.name} SHA256={hashlib.sha256(output.read_bytes()).hexdigest().upper()}")
 

@@ -1,0 +1,41 @@
+package com.vrfusion.tracker;
+
+/** Sensor-event freshness only, confined to the pose lock and reset per sensor epoch.
+ * Matches the PC HMD's strict <50ms gyro hold horizon. Both sensors and now use
+ * elapsedRealtimeNanos, including sleep; packet send time cannot refresh a gyro sample. */
+final class GyroFreshness {
+    static final long HOLD_NS = 50_000_000L;
+    private long timestamp;
+
+    void reset() { timestamp = 0L; }
+
+    /** Caller validates the three finite angular components before accepting. */
+    boolean accept(long sample, long now) {
+        if (sample <= 0L || sample <= timestamp || now < sample || now - sample >= HOLD_NS) return false;
+        timestamp = sample;
+        return true;
+    }
+
+    /** Reject look-ahead and old pose pairings, including out-of-order callbacks.
+     * A fresh quaternion without a fresh gyro remains valid with zero angular velocity. */
+    boolean usableAt(long rotation, long now) {
+        return timestamp > 0L && rotation >= timestamp && now >= rotation
+                && rotation - timestamp < HOLD_NS && now - timestamp < HOLD_NS;
+    }
+
+    /** Immutable proof for the angular vector captured with a specific rotation. */
+    long captureAt(long rotation, long now) { return usableAt(rotation, now) ? timestamp : 0L; }
+
+    /** Recheck immediately before the native send. A newer gyro cannot validate
+     * an older vector. Rewrite only angular velocity (and derived checksum);
+     * preserve the exact already-captured flags, wire timestamp and quaternion.
+     * Caller still fences the same sensor epoch and must not hold its lock across send. */
+    boolean clearExpiredPacket(byte[] packet, long captured, long rotation, long now,
+            short flags, long stampUs, float qw, float qx, float qy, float qz,
+            float gx, float gy, float gz) {
+        if (gx == 0f && gy == 0f && gz == 0f) return false;
+        if (captured != 0L && captured == timestamp && usableAt(rotation, now)) return false;
+        KvriPacket.write(packet, flags, stampUs, qw, qx, qy, qz, 0f, 0f, 0f);
+        return true;
+    }
+}

@@ -23,10 +23,103 @@ pub(super) fn parse_driver_binding(text: &str) -> Option<Option<Ipv4Addr>> {
     }
 }
 
+// Local driver lease proof, independent of legacy status/phone selection.
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct ProfileBinding {
+    pub(super) ip: Ipv4Addr,
+    epoch: String,
+    received: Instant,
+    pub(super) deadline: Instant,
+    // Independent coherent accepted-packet liveness; never profile lease authority.
+    imu_deadline: Option<Instant>,
+}
+impl ProfileBinding {
+    pub(super) fn current_at(&self, now: Instant) -> bool {
+        self.received <= now && now < self.deadline
+    }
+    pub(super) fn imu_deadline_at(&self,now:Instant)->Option<Instant>{
+        self.current_at(now).then_some(())?;
+        self.imu_deadline.filter(|deadline|now<*deadline)
+    }
+    pub(super) fn same_epoch(&self, other: &Self) -> bool {
+        self.ip == other.ip && self.epoch == other.epoch
+    }
+}
+
+fn exact_hex(s: &str, len: usize) -> bool {
+    s.len()==len && s.bytes().all(|b|matches!(b,b'0'..=b'9'|b'a'..=b'f')) && s.bytes().any(|b|b!=b'0')
+}
+#[cfg(windows)]
+pub(super) fn binding_nonce() -> Option<String> {
+    use windows_sys::Win32::Security::Cryptography::{BCryptGenRandom,BCRYPT_USE_SYSTEM_PREFERRED_RNG};
+    let mut bytes=[0u8;8];
+    let status=unsafe{BCryptGenRandom(std::ptr::null_mut(),bytes.as_mut_ptr(),bytes.len() as u32,BCRYPT_USE_SYSTEM_PREFERRED_RNG)};
+    (status==0 && bytes.iter().any(|v|*v!=0)).then(||bytes.iter().map(|b|format!("{b:02x}")).collect())
+}
+#[cfg(not(windows))]
+pub(super) fn binding_nonce() -> Option<String>{None}
+
+/// A correlated response can report a bound route even when lease proof is
+/// unavailable (old/malformed/expired evidence never grants profile authority).
+/// Capture the deadline at request start, not receipt; waiting cannot extend it.
+pub(super) fn parse_profile_binding(text:&str, nonce:&str, requested:Instant, received:Instant)
+    -> Option<(Option<Ipv4Addr>,Option<ProfileBinding>)> {
+    if text.len()>=256 || !text.is_ascii() || !exact_hex(nonce,16) || received<requested {return None;}
+    let body=text.strip_prefix("IMU_SESSION:")?;
+    let (mut req,mut epoch,mut left,mut bound_raw,mut ip_raw)=(None,None,None,None,None);
+    let mut imu_age=None;let mut imu_age_seen=false;
+    for field in body.split(';') {
+        if field=="IMU_AGE" {imu_age_seen=true;imu_age=None;continue;}
+        let (key,value)=field.split_once('=')?;
+        // Older modern drivers omit this additive field. Missing, malformed
+        // or duplicate age has no measurement authority, but does not revoke
+        // an otherwise valid lease-only optical/profile proof.
+        if key=="IMU_AGE" {
+            if imu_age_seen {imu_age=None;} else {
+                imu_age=value.parse::<u64>().ok().filter(|n|*n<=99999&&value==n.to_string());
+                imu_age_seen=true;
+            }
+            continue;
+        }
+        let slot=match key {"REQ"=>&mut req,"EPOCH"=>&mut epoch,"LEFT_MS"=>&mut left,"BOUND"=>&mut bound_raw,"IP"=>&mut ip_raw,_=>continue};
+        if slot.replace(value).is_some(){return None;}
+    }
+    if req?!=nonce{return None;}
+    let ip=parse_driver_binding(text)?;
+    let left=left?;
+    let epoch=epoch?;
+    if ip.is_none() {
+        // Unbound modern replies carry empty epoch and zero remaining lease.
+        return (bound_raw?=="0" && ip_raw?.is_empty() && left=="0" && epoch.is_empty()).then_some((None,None));
+    }
+    let ip=ip?;
+    if left.is_empty() || !left.bytes().all(|b|b.is_ascii_digit()) || left.starts_with('0') {return None;}
+    let ms=left.parse::<u64>().ok()?;
+    if !(1..=6000).contains(&ms){return None;}
+    let deadline=requested.checked_add(Duration::from_millis(ms.min(2000)))?;
+    if epoch.is_empty() || received>=deadline{return Some((Some(ip),None));}
+    if !exact_hex(epoch,32){return None;}
+    let imu_deadline=imu_age.filter(|age|*age<2000)
+        .and_then(|age|requested.checked_add(Duration::from_millis((2000-age).min(ms))))
+        .map(|at|at.min(deadline)).filter(|at|received<*at);
+    Some((Some(ip),Some(ProfileBinding{ip,epoch:epoch.into(),received,deadline,imu_deadline})))
+}
+
 pub(super) fn current_driver_binding(st: &AppState, now: Instant) -> Option<Ipv4Addr> {
     st.driver_binding.and_then(|(at, ip)| {
         (now.saturating_duration_since(at) <= Duration::from_secs(2)).then_some(ip).flatten()
     })
+}
+
+/// Only the exact modern nonce/epoch lease response can bind an accepted
+/// IMU packet age to this selected phone; legacy STAT is a display hint.
+pub(super) fn measured_imu_deadline(st:&AppState,now:Instant)->Option<Instant>{
+    let ip=st.phone_ip.parse::<Ipv4Addr>().ok()?;
+    let (at,bound)=st.driver_binding?;
+    if bound!=Some(ip)||now.checked_duration_since(at)? >= Duration::from_secs(2){return None;}
+    let proof=st.driver_profile_binding.as_ref()?;
+    if proof.ip!=ip{return None;}
+    proof.imu_deadline_at(now)
 }
 
 pub(super) fn apply_adb_snapshot(st: &mut AppState, status: AdbStatus, preview: bool) -> AdbStatus {
@@ -35,7 +128,8 @@ pub(super) fn apply_adb_snapshot(st: &mut AppState, status: AdbStatus, preview: 
     st.batt_charging = false;
     st.phone_ip.clear();
     let selected_ip = exact_adb_target(&st.adb_target).and_then(|(_, ip)| ip);
-    let bound_ip = current_driver_binding(st, Instant::now());
+    let now=Instant::now();
+    let bound_ip = current_driver_binding(st, now);
     // An explicitly selected endpoint is authoritative. A blank single-USB
     // mode may use the driver's verified bound IP, but an explicit serial
     // only gets the address confirmed by that serial's own ADB query.
@@ -59,7 +153,7 @@ pub(super) fn apply_adb_snapshot(st: &mut AppState, status: AdbStatus, preview: 
     if !preview && matches_binding {
         if let Some(ip) = control_ip { st.phone_ip = ip.to_string(); }
     }
-    st.phone_connected = !preview && matches_binding && (!st.serial.is_empty() || st.imu_alive);
+    st.phone_connected = !preview && matches_binding && (!st.serial.is_empty() || measured_imu_deadline(st,now).is_some());
     status
 }
 

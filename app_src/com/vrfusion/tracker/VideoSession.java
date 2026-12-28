@@ -78,9 +78,65 @@ abstract class VideoSession {
         }
     }
 
+    /** One automatic recenter per successful tracking lifetime, not per Surface or TCP peer.
+     * A manual request wins over any pending automatic callback, including on another thread. */
+    static final class AutoRecenter {
+        static final class Epoch {
+            final long startedAt;
+            Epoch(long startedAt) { this.startedAt = startedAt; }
+        }
+        private Epoch epoch;
+        private boolean consumed;
+        synchronized void start(long now) { epoch = new Epoch(now); consumed = false; }
+        synchronized void stop() { epoch = null; consumed = false; }
+        synchronized Epoch eligible() { return consumed ? null : epoch; }
+        // A real retarget may retain an old video TCP peer. Revoke this lifetime's
+        // automation without moving the view; only an explicit recenter or new
+        // tracking lifetime can resolve the ambiguous source.
+        synchronized void suppress() { if (epoch != null) consumed = true; }
+        synchronized void manualRequest(RecenterRequest request) {
+            suppress();
+            request.request();
+        }
+        synchronized boolean tryRequest(Epoch candidate, RecenterRequest request) {
+            if (candidate == null || candidate != epoch || consumed) return false;
+            consumed = true;
+            request.request();
+            return true;
+        }
+
+        /** Main-looper, monotonic observation window. Never transfer elapsed
+         * wait time to another worker, peer or tracking lifetime. */
+        static final class Delay {
+            static final long WAIT_MS = 1500L;
+            private static final long MAX_POLL_GAP_MS = 500L;
+            private Epoch epoch;
+            private Object worker;
+            private long peer, since, last;
+            void clear() { epoch = null; worker = null; peer = since = last = 0L; }
+            boolean ready(Epoch nextEpoch, Object nextWorker, long nextPeer, boolean fresh, long now) {
+                if (nextEpoch == null || nextWorker == null || nextPeer == 0 || !fresh || now < 0L) {
+                    clear();
+                    return false;
+                }
+                if (epoch != nextEpoch || worker != nextWorker || peer != nextPeer ||
+                        now < last || now - last > MAX_POLL_GAP_MS) {
+                    epoch = nextEpoch;
+                    worker = nextWorker;
+                    peer = nextPeer;
+                    since = last = now;
+                    return false;
+                }
+                last = now;
+                return now - since >= WAIT_MS;
+            }
+        }
+    }
+
     interface Decoder {
         void feed(byte[] data, int offset, int length, int header);
         void drain();
+        default void onPeerConnected() {}
         default void lostNal() {}
         default long outputPollMillis() { return 2L; }
         void close();
@@ -132,8 +188,12 @@ abstract class VideoSession {
         void submitted(long now) { lastSubmitted = now; }
         boolean current(long connected) { return peer != 0 && connected == peer; }
         boolean recent(long connected, long now) {
+            return recentAfter(connected, now, -1L);
+        }
+        /** Strictly newer than the tracking epoch: do not use prior-session output. */
+        boolean recentAfter(long connected, long now, long after) {
             long at = lastSubmitted;
-            return current(connected) && at >= 0 && now >= at && now - at < 1500;
+            return current(connected) && at >= 0 && at > after && now >= at && now - at < 1500;
         }
     }
 
@@ -385,6 +445,7 @@ abstract class VideoSession {
                         closeDecoder(); // no delayed output from a superseded peer
                         if (!stopped()) selectCodec(preferredMime, false);
                     }
+                    if (!stopped() && decoder != null) decoder.onPeerConnected();
                     hasPeer = true;
                     peerActive = true;
                 } else if (next == EOF) {

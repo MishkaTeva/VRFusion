@@ -4,7 +4,59 @@ use std::time::{Duration, Instant};
 
 pub(super) const RADAR_MAX_AGE: Duration = Duration::from_secs(1);
 pub(super) const CAMERA_MAX_AGE: Duration = Duration::from_millis(500);
+#[cfg(test)]
 const GRID_MEMORY_AGE: Duration = Duration::from_secs(2);
+
+// VFRD wire packet (matches C++ driver_vrfusion.cpp #pragma pack(1)).
+#[repr(C, packed)]
+#[derive(Clone, Copy)]
+pub(super) struct VFRadarPacket {
+    pub(super) magic: [u8; 4],
+    pub(super) seq: u32,
+    pub(super) head_x: f32,
+    pub(super) head_y: f32,
+    pub(super) head_z: f32,
+    pub(super) lhand_x: f32,
+    pub(super) lhand_y: f32,
+    pub(super) lhand_z: f32,
+    pub(super) rhand_x: f32,
+    pub(super) rhand_y: f32,
+    pub(super) rhand_z: f32,
+    pub(super) min_obs_dist: f32,
+    pub(super) nearest_obs_x: f32,
+    pub(super) nearest_obs_z: f32,
+    pub(super) floor_y: f32,
+    pub(super) tilt_deg: f32,
+    pub(super) kinect_tracking: u8,
+    pub(super) imu_alive: u8,
+    pub(super) grid_w: u8,
+    pub(super) grid_h: u8,
+    pub(super) grid: [u8; 64 * 64],
+}
+
+// This packed wire layout matches the driver's VFRD packet exactly.
+const _: [(); 4164] = [(); std::mem::size_of::<VFRadarPacket>()];
+
+/// Wire decoding only. Preserve every payload bit, including nonfinite floats:
+/// measurement/render policy is checked separately, as before.
+#[inline]
+pub(super) fn decode_vfrd(bytes: &[u8]) -> Option<VFRadarPacket> {
+    if bytes.len() != std::mem::size_of::<VFRadarPacket>() || &bytes[..4] != b"VFRD" {
+        return None;
+    }
+    // SAFETY: the length check covers the entire packet; every bit pattern of
+    // its integer, byte-array and f32 fields is valid. The packed layout has
+    // no padding and the input need not be aligned. Native endian is unchanged
+    // (supported driver and overlay targets are little-endian).
+    Some(unsafe { std::ptr::read_unaligned(bytes.as_ptr().cast::<VFRadarPacket>()) })
+}
+
+impl VFRadarPacket {
+    #[inline]
+    pub(super) fn accepts_after(&self, previous: u32, age: Duration) -> bool {
+        accepts_sequence(previous, self.seq, age) && self.grid_w == 64 && self.grid_h == 64
+    }
+}
 
 // Each actual on/off transition changes the generation; odd means enabled.
 // Only the control thread changes it; readers can detect a complete off/on
@@ -28,17 +80,23 @@ pub(super) fn read_current_camera_frame(
     Ok((state.load(Ordering::Acquire) == epoch).then_some(completed))
 }
 
+/// Historical per-cell retention experiment, tested offline only. Legacy
+/// VFRD cannot prove a common coordinate frame; the live overlay uses
+/// current_frame_grid instead, regardless of packet age/sequence continuity.
+#[cfg(test)]
 pub(super) struct GridMemory {
     values: [u8; 4096],
     seen: [Option<Instant>; 4096],
 }
 
+#[cfg(test)]
 impl Default for GridMemory {
     fn default() -> Self {
         Self { values: [0; 4096], seen: [None; 4096] }
     }
 }
 
+#[cfg(test)]
 impl GridMemory {
     pub(super) fn clear(&mut self) {
         self.values.fill(0);
@@ -65,6 +123,13 @@ impl GridMemory {
         }
         &self.values
     }
+}
+
+/// Current accepted legacy VFRD grid only. Zero cells are unknown in this
+/// packet; never inherit a prior projection. The caller has already checked
+/// measured skeleton/grid/distance and packet freshness.
+pub(super) fn current_frame_grid(packet: &VFRadarPacket, live: bool) -> [u8; 4096] {
+    if live { packet.grid } else { [0; 4096] }
 }
 
 pub(super) fn floor_ring(x: f32, z: f32, distance: f32, alert: f32,
@@ -136,6 +201,95 @@ pub(super) fn has_current_radar(
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn sample_vfrd() -> [u8; 4164] {
+        let mut bytes = [0u8; 4164];
+        bytes[..4].copy_from_slice(b"VFRD");
+        bytes[4..8].copy_from_slice(&0x0102_0304u32.to_le_bytes());
+        // Position/telemetry values include nonfinite bit patterns. The old
+        // wire parser accepted these and downstream observations reject them.
+        let bits = [0x8000_0000u32, 0x7fc0_0001, 0x7f80_0000, 0xff80_0000,
+            1, 0x3f80_0000, 0xbf80_0000, 0x4000_0000, 0xc000_0000,
+            0x7fc0_0023, 0x7f7f_ffff, 0x0080_0000, 0x3f00_0000, 0x0000_0000];
+        for (i, v) in bits.into_iter().enumerate() {
+            bytes[8+4*i..12+4*i].copy_from_slice(&v.to_le_bytes());
+        }
+        bytes[64..68].copy_from_slice(&[1, 0, 64, 64]);
+        for (i, byte) in bytes[68..].iter_mut().enumerate() { *byte = (i % 256) as u8; }
+        bytes
+    }
+
+    #[test]
+    fn vfrd_wire_layout_and_payload_bits_unchanged() {
+        use std::mem::{align_of, offset_of, size_of};
+        assert_eq!(size_of::<VFRadarPacket>(), 4164);
+        assert_eq!(align_of::<VFRadarPacket>(), 1);
+        assert_eq!([
+            offset_of!(VFRadarPacket, magic), offset_of!(VFRadarPacket, seq),
+            offset_of!(VFRadarPacket, head_x), offset_of!(VFRadarPacket, head_y),
+            offset_of!(VFRadarPacket, head_z), offset_of!(VFRadarPacket, lhand_x),
+            offset_of!(VFRadarPacket, lhand_y), offset_of!(VFRadarPacket, lhand_z),
+            offset_of!(VFRadarPacket, rhand_x), offset_of!(VFRadarPacket, rhand_y),
+            offset_of!(VFRadarPacket, rhand_z), offset_of!(VFRadarPacket, min_obs_dist),
+            offset_of!(VFRadarPacket, nearest_obs_x), offset_of!(VFRadarPacket, nearest_obs_z),
+            offset_of!(VFRadarPacket, floor_y), offset_of!(VFRadarPacket, tilt_deg),
+            offset_of!(VFRadarPacket, kinect_tracking), offset_of!(VFRadarPacket, imu_alive),
+            offset_of!(VFRadarPacket, grid_w), offset_of!(VFRadarPacket, grid_h),
+            offset_of!(VFRadarPacket, grid)
+        ], [0,4,8,12,16,20,24,28,32,36,40,44,48,52,56,60,64,65,66,67,68]);
+        let wire = sample_vfrd();
+        let mut storage = [0u8; 4165];
+        storage[1..].copy_from_slice(&wire);
+        let pkt = decode_vfrd(&storage[1..]).unwrap();
+        assert_eq!(pkt.magic, *b"VFRD");
+        assert_eq!({ pkt.seq }, 0x0102_0304);
+        let values = [pkt.head_x, pkt.head_y, pkt.head_z, pkt.lhand_x, pkt.lhand_y,
+            pkt.lhand_z, pkt.rhand_x, pkt.rhand_y, pkt.rhand_z, pkt.min_obs_dist,
+            pkt.nearest_obs_x, pkt.nearest_obs_z, pkt.floor_y, pkt.tilt_deg];
+        for (i, v) in values.into_iter().enumerate() {
+            assert_eq!(v.to_bits(), u32::from_le_bytes(wire[8+4*i..12+4*i].try_into().unwrap()));
+        }
+        assert_eq!([pkt.kinect_tracking,pkt.imu_alive,pkt.grid_w,pkt.grid_h], [1,0,64,64]);
+        assert_eq!(pkt.grid.as_slice(), &wire[68..]);
+        assert!(!has_current_radar(Duration::ZERO, true, true, pkt.min_obs_dist));
+        assert!(measured_hand(true, [pkt.head_x,pkt.head_y,pkt.head_z],
+            [pkt.lhand_x,pkt.lhand_y,pkt.lhand_z]).is_none());
+    }
+
+    #[test]
+    fn vfrd_wire_size_magic_dimensions_and_sequence_fence() {
+        let wire = sample_vfrd();
+        for n in 0..wire.len() { assert!(decode_vfrd(&wire[..n]).is_none()); }
+        let mut oversized = [0u8; 4608];
+        oversized[..wire.len()].copy_from_slice(&wire);
+        for n in wire.len()+1..=oversized.len() { assert!(decode_vfrd(&oversized[..n]).is_none()); }
+        for i in 0..4 {
+            for value in 0..=u8::MAX {
+                if value == wire[i] { continue; }
+                let mut bad = wire;
+                bad[i] = value;
+                assert!(decode_vfrd(&bad).is_none());
+            }
+        }
+        for i in [66,67] {
+            for value in 0..=u8::MAX {
+                let mut changed = wire;
+                changed[i] = value;
+                let parsed = decode_vfrd(&changed).unwrap();
+                assert_eq!(parsed.accepts_after(0x0102_0303, Duration::ZERO), value == 64);
+                assert_eq!(parsed.accepts_after(0x0102_0304, RADAR_MAX_AGE), value == 64);
+            }
+        }
+        let before_expiry = RADAR_MAX_AGE - Duration::from_nanos(1);
+        for previous in [0u32,1,u32::MAX,0x8000_0000] {
+            for delta in [0u32,1,0x7fff_ffff,0x8000_0000,u32::MAX] {
+                let mut changed = wire;
+                changed[4..8].copy_from_slice(&previous.wrapping_add(delta).to_le_bytes());
+                let parsed = decode_vfrd(&changed).unwrap();
+                assert_eq!(parsed.accepts_after(previous, before_expiry), delta > 0 && delta < 0x8000_0000);
+                assert!(parsed.accepts_after(previous, RADAR_MAX_AGE));
+            }
+        }
+    }
 
     #[test]
     fn hands_at_the_head_and_nonfinite_positions_are_not_observations() {
@@ -239,6 +393,34 @@ mod tests {
         reader.toggle = false;
         reader.fail = true;
         assert!(read_current_camera_frame(&mut reader, &mut buf, &state, current, || completed).is_err());
+    }
+
+    #[test]
+    fn legacy_live_grid_is_current_packet_only_across_projection_changes() {
+        let mut a = decode_vfrd(&sample_vfrd()).unwrap();
+        a.seq = u32::MAX;
+        a.grid = [0; 4096];
+        a.grid[3] = 1;
+        a.grid[4] = 200;
+        let mut b = a;
+        b.seq = 0;
+        b.grid = [0; 4096];
+        b.grid[4] = 1; // Same location, different current classification.
+        b.grid[9] = 180; // Disjoint new location; no invalid transition.
+        assert!(b.accepts_after(a.seq, Duration::ZERO));
+        assert_eq!(current_frame_grid(&a, true)[3], 1);
+        let grid = current_frame_grid(&b, true);
+        assert_eq!(grid[3], 0);
+        assert_eq!(grid[4], 1);
+        assert_eq!(grid[9], 180);
+        assert_eq!(current_frame_grid(&b, true), grid); // Cached render of same current packet.
+        assert!(!a.accepts_after(b.seq, Duration::ZERO));
+        assert!(!b.accepts_after(b.seq, Duration::ZERO));
+        assert_eq!(current_frame_grid(&b, false), [0; 4096]); // expired/unmeasured
+        assert!(a.accepts_after(b.seq, RADAR_MAX_AGE)); // restart accepted after expiry
+        let returned = current_frame_grid(&a, true);
+        assert_eq!(returned[9], 0);
+        assert_eq!(returned[4], 200);
     }
 
     #[test]

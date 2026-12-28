@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 #[cfg(test)]
 use std::process::{Command, Stdio};
 use std::sync::atomic::Ordering;
-use std::sync::mpsc::{Receiver, TryRecvError};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -29,7 +29,20 @@ use text::Text;
 mod session_control;
 mod telemetry;
 mod phone_hdr;
+mod profile_identity;
+mod profile_store;
+mod profile_session;
 mod avatar_profile;
+mod fbt_preview;
+mod fbt_desktop;
+mod kinect_select;
+mod kinect_diag;
+mod pad_route;
+mod stage_telemetry;
+mod decoder_activity;
+mod diagnostic;
+mod diagnostic_snapshot;
+mod port_preflight;
 mod vrchat;
 mod outbound;
 mod process;
@@ -37,16 +50,16 @@ mod phone_target;
 mod xinput;
 mod config;
 mod update_check;
-use config::{ConfigKind, ConfigWriter, SaveRetry, resolve_start, ui_json, stream_json, load_ui_cfg, load_stream_cfg,
+use config::{ConfigKind, ConfigWriter, SaveRetry, resolve_start, stream_json, load_ui_cfg, load_stream_cfg,
     json_num, json_bool, valid_profile_bitrate, valid_fps_cap, parse_fps_cap_input,
-    apply_saved_driver_cfg, apply_saved_overlay_cfg, apply_saved_phone_cfg};
+    apply_saved_driver_cfg, apply_saved_overlay_cfg, state_optics, set_state_optics, ui_json_with_legacy, private_profile_root, saved_phone_commands};
 #[cfg(test)]
-use config::{write_file_atomic, save_stream_cfg, saved_fps_cap, saved_radar_alert_distance, saved_phone_commands};
-use outbound::{send_udp, send_phone_cmd, send_phone_cmd_udp, COMMAND_QUEUE_OVERLOADED, COMMAND_WORKER_UNAVAILABLE};
+use config::{ui_json, write_file_atomic, save_stream_cfg, saved_fps_cap, saved_radar_alert_distance};
+use outbound::{send_udp, send_phone_cmd, send_udp_guarded, send_phone_cmd_guarded, send_phone_cmd_udp_guarded, COMMAND_QUEUE_OVERLOADED, COMMAND_WORKER_UNAVAILABLE};
 #[cfg(test)]
 use outbound::{enqueue_command, enqueue_routed, phone_control_address, CommandQueue, OutboundCmd, MAX_COMMAND_QUEUE};
 pub(crate) use process::{valid_usb_serial, run_process_with_timeout};
-use phone_target::{parse_driver_binding, current_driver_binding, apply_adb_snapshot, start_destination, capability_phone_key, exact_adb_target};
+use phone_target::{parse_driver_binding, parse_profile_binding, ProfileBinding, current_driver_binding, measured_imu_deadline, apply_adb_snapshot, start_destination, capability_phone_key, exact_adb_target};
 #[cfg(test)]
 use phone_target::selected_phone_key;
 use xinput::poll_local_xinput;
@@ -124,6 +137,14 @@ fn format_phone_refresh_status(fresh: Option<&phone_hdr::Capabilities>, last: Op
     format_phone_refresh(None,en)
 }
 
+fn format_phone_extensions(fresh: Option<&phone_hdr::Capabilities>, now: Instant, en: bool) -> String {
+    let Some((decoder,power))=fresh.and_then(|c|c.extension_flags_at(now)) else {
+        return Text::PhoneExtensionsUnknown.get(en).into();
+    };
+    let flag=|supported|if supported {Text::PhoneExtensionAdvertised.get(en)} else {Text::PhoneExtensionNotAdvertised.get(en)};
+    format!("{}: {} · {}: {}",Text::PhoneExtensionDecoder.get(en),flag(decoder),Text::PhoneExtensionPower.get(en),flag(power))
+}
+
 fn format_decoder_capability(cap: phone_hdr::DecoderCapability, en: bool) -> String {
     match cap.supported {
         Some(true) => match cap.advertised_max_millifps {
@@ -197,6 +218,15 @@ impl Tab {
     }
 }
 
+// Only the existing Full flag/timer feeds this notice. Worker-unavailable
+// and transport ACK outcomes remain separate, with no automatic retry.
+fn queue_full_notice(until:Option<Instant>,now:Instant,en:bool)->Option<(String,String)>{
+    if !until.is_some_and(|deadline|now<deadline){return None;}
+    let code=diagnostic::Code::CommandQueueFull;
+    Some((format!("{} [{}:{}]",Text::CommandQueueFull.get(en),code.symbol(),code.id()),
+        format!("{}\n{}",code.label(en),code.hint(en))))
+}
+
 #[derive(Clone, Copy)]
 enum Notice {
     Message(Text),
@@ -226,6 +256,8 @@ struct AppState {
     serial: String,
     phone_ip: String,
     driver_binding: Option<(Instant, Option<Ipv4Addr>)>,
+    driver_profile_binding: Option<ProfileBinding>,
+    driver_binding_revision: u64,
     imu_alive: bool,
     batt: Option<i32>,
     batt_charging: bool,
@@ -311,6 +343,8 @@ impl Default for AppState {
             serial: String::new(),
             phone_ip: String::new(),
             driver_binding: None,
+            driver_profile_binding: None,
+            driver_binding_revision: 0,
             imu_alive: false,
             batt: None,
             batt_charging: false,
@@ -410,14 +444,71 @@ fn connect_telemetry_udp(port: u16, read_timeout: Duration) -> Option<UdpSocket>
     Some(sock)
 }
 
-fn start_telemetry_thread(state: Arc<Mutex<AppState>>) {
+// A legacy status reply may describe the selected IP but cannot establish
+// optical authority. Each modern request has a new socket and echoed nonce.
+fn poll_imu_binding() -> (Option<Option<Ipv4Addr>>,Option<Option<ProfileBinding>>) {
+    let mut replied=false;
+    if let Some(nonce)=phone_target::binding_nonce() {
+        if let Some(sock)=connect_telemetry_udp(DRIVER_PORT,Duration::from_millis(120)) {
+            let cmd=format!("GET_IMU_SESSION {nonce}");
+            let requested=Instant::now();
+            let mut buf=[0u8;256];
+            if sock.send(cmd.as_bytes()).is_ok() {
+                if let Ok(n)=sock.recv(&mut buf) {
+                    replied=true;
+                    let received=Instant::now();
+                    if n<buf.len() {
+                        if let Some((ip,proof))=std::str::from_utf8(&buf[..n]).ok()
+                            .and_then(|text|parse_profile_binding(text,&nonce,requested,received)) {
+                            return (Some(ip),Some(proof));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Older drivers only know bare GET. Keep their general status available;
+    // neither this reply nor a malformed modern response grants profile rights.
+    let mut legacy_replied=false;
+    let legacy=connect_telemetry_udp(DRIVER_PORT,Duration::from_millis(120)).and_then(|sock|{
+        sock.send(b"GET_IMU_SESSION").ok()?;
+        let mut buf=[0u8;256];
+        let n=sock.recv(&mut buf).ok()?;
+        legacy_replied=true;
+        if n>=buf.len(){return None;}
+        parse_driver_binding(std::str::from_utf8(&buf[..n]).ok()?)
+    });
+    (legacy,(replied||legacy_replied).then_some(None))
+}
+
+fn publish_optical_binding(st:&mut AppState,binding:Option<Option<Ipv4Addr>>,proof:Option<Option<ProfileBinding>>,
+    driver_ok:bool,now:Instant,revoker:&profile_session::BindingRevoker) {
+    let next_binding=if !driver_ok {Some(None)} else {binding};
+    let old_ip=st.driver_binding.and_then(|(_,ip)|ip);
+    let next_ip=next_binding.unwrap_or(old_ip);
+    let old=st.driver_profile_binding.as_ref();
+    let next=if !driver_ok {None} else {proof.unwrap_or_else(||old.cloned())}
+        .filter(|value|value.current_at(now) && Some(value.ip)==next_ip);
+    // Revoke before publication on a same-address replaced session, explicit
+    // invalid/unbound proof, elapsed old lease, or stricter captured deadline.
+    let changed=match (old,next.as_ref()) {
+        (Some(old),Some(new))=>!old.same_epoch(new)||!old.current_at(now)||new.deadline<old.deadline,
+        (None,None)=>false,
+        _=>true,
+    };
+    if old_ip!=next_ip || changed {st.driver_binding_revision=revoker.invalidate();}
+    st.driver_profile_binding=next;
+    if let Some(ip)=next_binding {
+        st.driver_binding=if driver_ok {Some((now,ip))} else {None};
+    }
+}
+
+fn start_telemetry_thread(state: Arc<Mutex<AppState>>, optics_binding: profile_session::BindingRevoker) {
     thread::spawn(move || {
         let mut stat_sock = connect_telemetry_udp(DRIVER_PORT, Duration::from_millis(250));
-        let mut binding_sock = connect_telemetry_udp(DRIVER_PORT, Duration::from_millis(120));
         let mut overlay_sock = connect_telemetry_udp(OVERLAY_PORT, Duration::from_millis(150));
         let mut buf = [0u8; 2048];
         let mut pbuf = [0u8; 512];
-        let mut bbuf = [0u8; 256];
         let mut obuf = [0u8; 256];
         loop {
             // 1. Poll Driver (9555)
@@ -479,25 +570,12 @@ fn start_telemetry_thread(state: Arc<Mutex<AppState>>) {
                 }
             }
 
-            // A dedicated persistent loopback socket keeps GET_IMU_SESSION
-            // independent of delayed GET_STAT/GET_PAD replies.
-            let binding = if drv_ok {
-                if binding_sock.is_none() {
-                    binding_sock = connect_telemetry_udp(DRIVER_PORT, Duration::from_millis(120));
-                }
-                binding_sock.as_ref().and_then(|sock| {
-                    drain_stale_udp(sock);
-                    sock.set_read_timeout(Some(Duration::from_millis(120))).ok()?;
-                    sock.send(b"GET_IMU_SESSION").ok()?;
-                    let n = sock.recv(&mut bbuf).ok()?;
-                    parse_driver_binding(std::str::from_utf8(&bbuf[..n]).ok()?)
-                })
-            } else { None };
+            // Correlated, request-start-bound local proof; legacy fallback status only.
+            let (binding,proof)=if drv_ok {poll_imu_binding()} else {(None,None)};
             // Publish the current sample before polling the overlay.
             {
                 let mut st = lock_unpoisoned(&state);
-                if let Some(ip) = binding { st.driver_binding = Some((Instant::now(), ip)); }
-                if !drv_ok { st.driver_binding = None; }
+                publish_optical_binding(&mut st,binding,proof,drv_ok,Instant::now(),&optics_binding);
                 st.driver_ok = drv_ok;
                 st.imu_alive = driver_sample.is_some_and(|sample| sample.imu_is_current(Instant::now()));
                 st.driver_sample = driver_sample;
@@ -573,25 +651,241 @@ impl egui::Widget for ChoiceButton {
 const OPTICS_DEBOUNCE: Duration = Duration::from_millis(180);
 #[derive(Default)]
 struct OpticsPending {
-    slots: [Option<(String, String, Instant)>; 5],
+    slots: [Option<(String, String, Instant, profile_session::Permit)>; 5],
 }
 impl OpticsPending {
-    fn set(&mut self, slot: usize, phone: &str, command: String, now: Instant) {
-        self.slots[slot] = (!phone.is_empty()).then(|| (phone.to_owned(), command, now));
+    fn set(&mut self, slot: usize, phone: &str, command: String, now: Instant, permit: profile_session::Permit) {
+        self.slots[slot] = (!phone.is_empty() && permit.valid_at(now)).then(|| (phone.to_owned(), command, now, permit));
     }
-    fn take(&mut self, slot: usize, phone: &str, now: Instant, force: bool) -> Option<String> {
-        if self.slots[slot].as_ref().is_some_and(|(target, _, _)| target != phone) {
-            self.slots[slot] = None;
-        }
-        if self.slots[slot].as_ref().is_some_and(|(_, _, updated)| force || now.saturating_duration_since(*updated) >= OPTICS_DEBOUNCE) {
-            return self.slots[slot].take().map(|(_, cmd, _)| cmd);
+    fn take(&mut self, slot: usize, phone: &str, now: Instant, force: bool) -> Option<(String, profile_session::Permit)> {
+        if self.slots[slot].as_ref().is_some_and(|(target, _, _, permit)| target != phone || !permit.valid_at(now)) { self.slots[slot] = None; }
+        if self.slots[slot].as_ref().is_some_and(|(_, _, updated, _)| force || now.saturating_duration_since(*updated) >= OPTICS_DEBOUNCE) {
+            return self.slots[slot].take().map(|(_, cmd, _, permit)| (cmd, permit));
         }
         None
     }
 }
 
+type OpticalRoute = (Option<phone_hdr::PhoneKey>, String, String, String);
+#[derive(Clone, Copy)]
+enum ProfileAction { Load, Create, Overwrite, Rollback, BrowseImports }
+enum ProfileResult { Draft(profile_store::Optics), Saved, Imports(profile_store::Snapshot), Imported }
+struct ProfileCompletion { permit: profile_session::ProfilePermit, result: Result<ProfileResult, profile_store::Error> }
+const IMPORT_PREVIEW_TTL:Duration=Duration::from_secs(30);
+struct ImportPreview { pending:profile_store::Pending, values:profile_store::Optics, prior:Option<profile_store::Optics>, intent:profile_store::Intent }
+struct ImportPanel {
+    permit:profile_session::ProfilePermit, catalog:profile_store::Snapshot,
+    sources:Vec<profile_store::Pair>, chosen:usize, preview:Option<ImportPreview>, expires:Instant,
+}
+impl ImportPanel {
+    fn current(&self,active:&profile_session::ProfilePermit,now:Instant)->bool {
+        now<self.expires && active.valid_now() && self.permit.selection()==active.selection()
+            && self.permit.send_permit().same_epoch(&active.send_permit())
+    }
+    fn build_preview(&mut self,active:&profile_session::ProfilePermit,intent:profile_store::Intent,now:Instant)->Result<(),profile_store::Error> {
+        self.preview=None;
+        if !self.current(active,now) {return Err(profile_store::Error::Stale);}
+        let source=self.sources.get(self.chosen).ok_or(profile_store::Error::Missing)?;
+        let pending=self.catalog.prepare_import(active.selection(),source,intent)?;
+        let values=pending.preview()?;
+        let prior=self.catalog.selected(active.selection()).ok();
+        if !self.current(active,Instant::now()) {return Err(profile_store::Error::Stale);}
+        self.preview=Some(ImportPreview {pending,values,prior,intent});
+        Ok(())
+    }
+}
+
+fn optical_route(st: &AppState, key: Option<phone_hdr::PhoneKey>, now: Instant, active: bool) -> Option<(OpticalRoute, Instant)> {
+    if !active || !st.phone_connected { return None; }
+    let (at, Some(bound)) = st.driver_binding? else { return None; };
+    if at > now || st.phone_ip.parse::<Ipv4Addr>().ok() != Some(bound) { return None; }
+    let proof=st.driver_profile_binding.as_ref()?;
+    if proof.ip!=bound || !proof.current_at(now) {return None;}
+    let deadline = at.checked_add(Duration::from_secs(2))?.min(proof.deadline);
+    (now < deadline).then(|| ((key, st.phone_ip.clone(), st.adb_target.clone(), st.serial.clone()), deadline))
+}
+
+// Rotation-source display is a read-only fact from a modern selected peer,
+// not an authority or a quality estimate. Existing route and measured-packet
+// deadlines must both be current, independent of the phone status TTL.
+fn selected_rotation_route(st:&AppState,key:Option<&phone_hdr::PhoneKey>,now:Instant,active:bool)->bool {
+    let Some(key)=key else{return false;};
+    let Some((selected,selected_ip))=exact_adb_target(&st.adb_target) else{return false;};
+    let bound_ip=st.phone_ip.parse::<std::net::IpAddr>().ok();
+    let exact_key=match key {
+        phone_hdr::PhoneKey::Wifi{target,ip,connected_serial} =>
+            *target==selected && selected_ip==Some(*ip) && bound_ip==Some(*ip)
+                && connected_serial.as_ref().is_none_or(|serial|*serial==st.serial),
+        phone_hdr::PhoneKey::Usb{serial} =>
+            selected_ip.is_none() && *serial==selected && *serial==st.serial,
+        phone_hdr::PhoneKey::UsbLan{serial,ip} =>
+            selected_ip.is_none() && *serial==selected && *serial==st.serial
+                && bound_ip==Some(std::net::IpAddr::V4(*ip)),
+    };
+    exact_key && optical_route(st,Some(key.clone()),now,active).is_some()
+        && measured_imu_deadline(st,now).is_some()
+}
+// Shared AppState only owns the driver binding and configured selection.
+// phone_connected/phone_ip/serial are derived into the UI frame by the ADB
+// snapshot, not written back to shared state. Recheck the shared proof itself
+// without asking that raw shared state to satisfy frame-derived fields.
+fn shared_rotation_binding_current(frame:&AppState,shared:&AppState,now:Instant)->bool {
+    if shared.driver_binding_revision!=frame.driver_binding_revision
+        || shared.adb_target!=frame.adb_target || shared.lan_selection!=frame.lan_selection {return false;}
+    let Some((at,Some(ip)))=shared.driver_binding else{return false;};
+    if frame.phone_ip.parse::<Ipv4Addr>().ok()!=Some(ip)
+        || now.checked_duration_since(at).is_none_or(|age|age>=Duration::from_secs(2)) {return false;}
+    let (Some(frame_proof),Some(shared_proof))=(&frame.driver_profile_binding,&shared.driver_profile_binding) else{return false;};
+    shared_proof.ip==ip && shared_proof.same_epoch(frame_proof) && shared_proof.imu_deadline_at(now).is_some()
+}
+
+// Read-only H3/A6 observation fence: a same-IP bind replacement, a different
+// phone key, or any observed inactive interval retires pre-transition replies.
+// No new query is scheduled. Wait for the next ordinary modern status poll.
+#[derive(Default)]
+struct RotationRouteFence(Option<(u64,phone_hdr::PhoneKey,Instant)>);
+impl RotationRouteFence {
+    fn observe(&mut self,revision:u64,key:Option<&phone_hdr::PhoneKey>,now:Instant,active:bool)->Option<Instant> {
+        let Some(key)=key.filter(|_|active) else {self.0=None;return None;};
+        if self.0.as_ref().is_none_or(|(old_rev,old_key,at)|*old_rev!=revision||old_key!=key||now<*at) {
+            self.0=Some((revision,key.clone(),now));
+        }
+        self.0.as_ref().map(|(_,_,at)|*at)
+    }
+    // A copy click never establishes a new route or lowers the observation
+    // floor. Only the already-observed live selection may be exported.
+    fn current_floor(&self,revision:u64,key:Option<&phone_hdr::PhoneKey>,now:Instant)->Option<Instant>{
+        let (old_revision,old_key,at)=self.0.as_ref()?;
+        (*old_revision==revision&&Some(old_key)==key&&now>=*at).then_some(*at)
+    }
+}
+fn rotation_source_for_copy(frame:&AppState,shared:&AppState,key:Option<&phone_hdr::PhoneKey>,
+    fence:&RotationRouteFence,now:Instant,active:bool,
+    sample:impl FnOnce(Instant,Instant)->Option<phone_hdr::RotationSource>)->Option<phone_hdr::RotationSource>{
+    if !selected_rotation_route(frame,key,now,active)||!shared_rotation_binding_current(frame,shared,now){return None;}
+    let floor=fence.current_floor(shared.driver_binding_revision,key,now)?;
+    sample(now,floor).filter(|source|*source!=phone_hdr::RotationSource::Unknown)
+}
+fn decoder_owner_active(outcome:Option<&Outcome>,stages:Option<&stage_telemetry::Session>)->bool {
+    outcome.is_some_and(|o|o.operation==Operation::Start&&o.status==SessionStatus::Started)
+        && stages.is_some_and(|s|s.ended().is_none())
+}
+fn decoder_for_copy(frame:&AppState,shared:&AppState,key:Option<&phone_hdr::PhoneKey>,
+    fence:&RotationRouteFence,now:Instant,active:bool,owned:bool,
+    owner:Option<&decoder_activity::Owner<phone_hdr::PhoneKey>>)->Option<decoder_activity::DecoderActivity>{
+    if !owned||!selected_rotation_route(frame,key,now,active)||!shared_rotation_binding_current(frame,shared,now){return None;}
+    let floor=fence.current_floor(shared.driver_binding_revision,key,now)?;
+    owner?.current(key,Some((shared.driver_binding_revision,floor)),now)
+}
+fn format_rotation_source(source:Option<phone_hdr::RotationSource>,en:bool)->&'static str {
+    match source {
+        Some(phone_hdr::RotationSource::Game)=>Text::PhoneRotationGame.get(en),
+        Some(phone_hdr::RotationSource::Fused)=>Text::PhoneRotationFused.get(en),
+        _=>Text::PhoneRotationUnknown.get(en),
+    }
+}
+
+/// Explicit one-shot diagnostic, not control authority, sensor selection or
+/// automatic polling. A discarded receiver cannot publish late results.
+#[derive(Default)]
+struct KinectDiagProbe {
+    pending:Option<Receiver<Option<kinect_diag::KinectDiagSample>>>,
+    latest:Option<kinect_diag::KinectDiagSample>,
+    selector:Option<kinect_select::Snapshot>,
+}
+impl KinectDiagProbe {
+    fn reconcile(&mut self,enabled:bool,selector:Option<&kinect_select::Snapshot>,now:Instant) {
+        let changed=match (self.selector.as_ref(),selector) {
+            (Some(old),Some(new))=>!old.same_lifetime(new),
+            (None,None)=>false,
+            _=>true,
+        };
+        if !enabled || changed { self.pending=None; self.latest=None; }
+        self.selector=enabled.then(||selector.cloned()).flatten();
+        if !enabled {return;}
+        if let Some(rx)=&self.pending {
+            match rx.try_recv() {
+                Ok(result)=>{self.pending=None;self.latest=result.filter(|sample|sample.current_at(now).is_some());}
+                Err(TryRecvError::Disconnected)=>{self.pending=None;self.latest=None;}
+                Err(TryRecvError::Empty)=>{}
+            }
+        }
+        if self.latest.as_ref().is_some_and(|sample|sample.current_at(now).is_none()){self.latest=None;}
+    }
+    fn request_with(&mut self,enabled:bool,read:impl FnOnce()->Option<kinect_diag::KinectDiagSample>+Send+'static) {
+        if !enabled || self.pending.is_some(){return;}
+        self.latest=None;
+        let (tx,rx)=mpsc::channel();
+        if thread::Builder::new().name("vrfusion-kinect-diagnostic".into()).spawn(move||{
+            let _=tx.send(read());
+        }).is_ok(){self.pending=Some(rx);}
+    }
+    fn request(&mut self,enabled:bool) {
+        self.request_with(enabled,||{
+            let sock=connect_telemetry_udp(DRIVER_PORT,Duration::from_millis(250))?;
+            let requested=Instant::now();
+            sock.send(b"GET_KINECT_DIAG").ok()?;
+            let mut buf=[0u8;kinect_diag::MAX_REPLY_BYTES+1];
+            let n=sock.recv(&mut buf).ok()?;
+            let received=Instant::now();
+            if n>kinect_diag::MAX_REPLY_BYTES{return None;}
+            kinect_diag::KinectDiagSample::parse(std::str::from_utf8(&buf[..n]).ok()?,requested,received)
+        });
+    }
+    fn current(&self,now:Instant)->Option<&kinect_diag::KinectDiag>{
+        self.latest.as_ref()?.current_at(now)
+    }
+}
+
+struct ExplicitIdleToken {
+    target:String,
+    binding_revision:u64,
+}
+
+enum PhoneSettingRoute {
+    VerifiedAdb,
+    ExplicitIdle,
+    Measured(profile_session::Permit),
+}
+
 struct PendingStartSave {
     serial: Option<String>, ip: Option<String>, audio: audio_ui::Selection, manual_wifi_start: bool,
+}
+
+// The same permissions feed both calibration cards. Release is the only
+// freeze recovery action independent of profile availability and sensor route.
+#[derive(Default, Debug, PartialEq, Eq)]
+struct FbtActions {
+    start: bool,
+    cancel: bool,
+    profile: bool,
+    xyz: bool,
+    renew: bool,
+    release: bool,
+    desktop_id: Option<u64>,
+}
+
+impl FbtActions {
+    fn at(sample: Option<DriverSample>, now: Instant, preview: bool, sensor_active: bool) -> Self {
+        use telemetry::FreezeControl::*;
+        let Some(sample) = sample.filter(|_| !preview) else { return Self::default() };
+        let Some(state) = sample.freeze_control(now) else { return Self::default() };
+        let profile = sample.fbt_profile_at_poll(now);
+        let sampling = profile.is_some_and(|(_, cal)| cal == telemetry::FbtCalibration::Sampling);
+        let manual = sensor_active && matches!(state, Inactive | Frozen);
+        let renew = sensor_active && profile.is_some() && state == Frozen;
+        Self {
+            start: sensor_active && profile.is_some() && !sampling && state == Inactive,
+            cancel: sampling,
+            profile: manual && profile.is_some() && !sampling,
+            xyz: manual && sample.fbt_offsets_at_poll(now).is_some(),
+            renew,
+            release: state != Inactive,
+            desktop_id: sample.fbt_freeze_at_poll(now)
+                .filter(|f| renew && f.desktop_ready && !f.desktop_locked)
+                .and_then(|f| f.id),
+        }
+    }
 }
 
 struct VRFusionApp {
@@ -601,11 +895,18 @@ struct VRFusionApp {
     binding_vr_action: Option<i32>,
     binding_prev_mask: u32,
     binding_vr_axis: Option<usize>,
+    binding_route: Option<pad_route::RouteKey>,
+    binding_axis_neutral: bool,
+    pad_route_probe: pad_route::Probe,
+    pad_map_work: Option<pad_route::Work>,
+    pad_map_feedback: Option<pad_route::Feedback>,
     last_win_sig: String,
     last_win_save: Instant,
     preview: bool,
     close_after: Option<Instant>,
     adb_target: String,
+    // Runtime-only explicit idle target; never inferred from config/default/discovery scan.
+    explicit_phone_settings_target: Option<ExplicitIdleToken>,
     adb_auto: Option<AdbAuto>,
     lan_scan: Option<lan_discovery::Scan>,
     lan_phones: Vec<lan_discovery::Phone>,
@@ -624,16 +925,22 @@ struct VRFusionApp {
     pending_audio: Option<audio_ui::Selection>,
     session_audio: Option<audio_ui::Selection>,
     starting: Option<Receiver<Outcome>>,
+    owned_stages:Option<stage_telemetry::Session>,
+    owned_decoder:Option<decoder_activity::Owner<phone_hdr::PhoneKey>>,
     stopping: Option<Receiver<Outcome>>,
     session_outcome: Option<Outcome>,
     retry_stop_after_start: bool,
     manual_wifi_start: bool,
     vrchat_probe: Option<vrchat::Probe>,
     phone_hdr_probe: phone_hdr::Probe,
+    local_port_probe: port_preflight::Probe,
     dovi_helper_probe: phone_hdr::DoviHelperProbe,
     update_probe: update_check::UpdateProbe,
     fbt_draft: Option<[u8; 8]>,
-    desktop_freeze_confirm: bool,
+    frozen_preview: fbt_preview::Preview,
+    kinect_select: kinect_select::Probe,
+    kinect_diag: KinectDiagProbe,
+    fbt_desktop: fbt_desktop::Probe,
     fbt_last_profile: Option<[u8; 8]>,
     fbt_avatar_code: String,
     fbt_xyz_draft: Option<telemetry::FbtOffsets>,
@@ -643,6 +950,14 @@ struct VRFusionApp {
     audio_helper_present: bool,
     last_helper_check: Instant,
     optics_pending: OpticsPending,
+    profile_session: profile_session::ProfileSession<OpticalRoute>,
+    profile_binding_revision: u64,
+    rotation_route: RotationRouteFence,
+    profile_slug: String,
+    legacy_optics: profile_store::Optics,
+    profile_work: Option<Receiver<ProfileCompletion>>,
+    profile_feedback: Option<Text>,
+    import_panel: Option<ImportPanel>,
     config_writer: Option<ConfigWriter>,
     config_retry: [std::cell::Cell<SaveRetry>; 3],
     pending_start_save: Option<(u64, PendingStartSave)>,
@@ -716,6 +1031,8 @@ impl VRFusionApp {
                 init_state.adb_target = target;
             }
         }
+        let legacy_optics = state_optics(&init_state);
+        set_state_optics(&mut init_state, state_optics(&AppState::default()));
         let adb_target = init_state.adb_target.clone();
         let lan_selection = init_state.lan_selection;
         let audio_preferences = init_state.audio_preferences.clone();
@@ -724,8 +1041,9 @@ impl VRFusionApp {
             init_state.ui_cfg_save_failed = true; init_state.stream_cfg_save_failed = true; init_state.win_cfg_save_failed = true;
         }
         let state = Arc::new(Mutex::new(init_state));
+        let profile_session: profile_session::ProfileSession<OpticalRoute>=Default::default();
         let adb_auto = (!preview).then(|| {
-            start_telemetry_thread(Arc::clone(&state));
+            start_telemetry_thread(Arc::clone(&state),profile_session.binding_revoker());
             let worker = AdbAuto::new(PathBuf::from(&root_dir).join("platform-tools").join("adb.exe"));
             if !lan_selection { worker.set_target(&adb_target); }
             worker
@@ -741,11 +1059,15 @@ impl VRFusionApp {
             binding_vr_action: None,
             binding_prev_mask: 0,
             binding_vr_axis: None,
+            binding_route:None, binding_axis_neutral:false,
+            pad_route_probe:pad_route::Probe::default(),
+            pad_map_work:None, pad_map_feedback:None,
             last_win_sig: String::new(),
             last_win_save: Instant::now(),
             preview,
             close_after,
             adb_target,
+            explicit_phone_settings_target:None,
             adb_auto,
             lan_scan: None,
             lan_phones: Vec::new(),
@@ -764,16 +1086,22 @@ impl VRFusionApp {
             pending_audio: None,
             session_audio: None,
             starting: None,
+            owned_stages:None,
+            owned_decoder:None,
             stopping: None,
             session_outcome: None,
             retry_stop_after_start: false,
             manual_wifi_start: false,
             vrchat_probe: None,
             phone_hdr_probe: phone_hdr::Probe::default(),
+            local_port_probe: port_preflight::Probe::default(),
             dovi_helper_probe: phone_hdr::DoviHelperProbe::default(),
             update_probe: if preview { update_check::UpdateProbe::disabled() } else { update_check::UpdateProbe::start() },
             fbt_draft: None,
-            desktop_freeze_confirm: false,
+            frozen_preview: fbt_preview::Preview::default(),
+            kinect_select: kinect_select::Probe::default(),
+            kinect_diag: KinectDiagProbe::default(),
+            fbt_desktop: fbt_desktop::Probe::default(),
             fbt_last_profile: None,
             fbt_xyz_draft: None,
             fbt_xyz_last: None,
@@ -783,6 +1111,8 @@ impl VRFusionApp {
             audio_helper_present,
             last_helper_check: Instant::now(),
             optics_pending: OpticsPending::default(),
+            profile_session, profile_binding_revision: 0, rotation_route: Default::default(), profile_slug: "default".into(), legacy_optics,
+            profile_work: None, profile_feedback: None, import_panel: None,
             config_writer,
             config_retry: Default::default(),
             pending_start_save: None,
@@ -798,6 +1128,224 @@ impl VRFusionApp {
             vrchat_retry_at: None,
             was_focused: false,
         }
+    }
+
+    fn revoke_optics(&mut self) {
+        self.profile_session.revoke();
+        self.optics_pending = OpticsPending::default();
+        self.profile_feedback = None;
+        self.import_panel=None;
+        set_state_optics(&mut lock_unpoisoned(&self.state), state_optics(&AppState::default()));
+    }
+
+    // A stale previous binding/sample is uncertainty, not proof of idle.
+    fn phone_session_uncertain(&self,st:&AppState,now:Instant)->bool{
+        self.selection_locked(st,now)
+            || st.driver_binding.is_some_and(|(_,ip)|ip.is_some())
+            || st.driver_profile_binding.is_some()
+            || st.driver_sample.is_some_and(|sample|!sample.is_current(now))
+    }
+
+    fn mint_explicit_idle_token(&self,target:&str)->Option<ExplicitIdleToken>{
+        let shared=lock_unpoisoned(&self.state);
+        let now=Instant::now();
+        if shared.adb_target!=target||self.phone_session_uncertain(&shared,now)
+            || exact_adb_target(target).and_then(|(_,ip)|ip).is_none(){return None;}
+        Some(ExplicitIdleToken{target:target.into(),binding_revision:shared.driver_binding_revision})
+    }
+
+    // Caller holds the actual shared AppState lock. Stale cloned UI frames
+    // can't revive an idle token after an observed A→bound→unbound ABA.
+    fn explicit_idle_allowed_locked(&self,st:&AppState,shared:&AppState,now:Instant)->bool{
+        let Some(token)=self.explicit_phone_settings_target.as_ref() else{return false;};
+        let Some(address)=outbound::phone_control_address(&st.phone_ip) else{return false;};
+        token.target==st.adb_target && token.target==shared.adb_target
+            && token.binding_revision==st.driver_binding_revision
+            && token.binding_revision==shared.driver_binding_revision
+            && !st.phone_connected && !self.phone_session_uncertain(st,now)
+            && !self.phone_session_uncertain(shared,now)
+            && exact_adb_target(&token.target).and_then(|(_,ip)|ip)==Some(address.ip())
+    }
+
+    fn phone_setting_route(&self,st:&AppState,now:Instant,allow_explicit_idle:bool)->Option<PhoneSettingRoute>{
+        if self.preview {return None;}
+        outbound::phone_control_address(&st.phone_ip)?;
+        // Explicit current ADB selection is an independent existing workflow.
+        if st.phone_connected&&!st.serial.is_empty(){return Some(PhoneSettingRoute::VerifiedAdb);}
+        if st.phone_connected||self.phone_session_uncertain(st,now){
+            return self.measured_action_permit(st,now).map(PhoneSettingRoute::Measured);
+        }
+        // Only a new explicit target selection in this UI lifetime, never a
+        // default, automatic target or stale persisted discovery selection.
+        if allow_explicit_idle {
+            let shared=lock_unpoisoned(&self.state);
+            if self.explicit_idle_allowed_locked(st,&shared,now){return Some(PhoneSettingRoute::ExplicitIdle);}
+        }
+        None
+    }
+
+    fn send_phone_setting(&self,st:&AppState,command:&str,allow_explicit_idle:bool)->bool{
+        match self.phone_setting_route(st,Instant::now(),allow_explicit_idle) {
+            Some(PhoneSettingRoute::VerifiedAdb)=>send_phone_cmd(&st.phone_ip,command),
+            Some(PhoneSettingRoute::ExplicitIdle)=>{
+                // Recheck the real current revision before enqueue, while the
+                // telemetry publisher cannot change the shared binding. An
+                // already submitted explicit action is not recalled.
+                let shared=lock_unpoisoned(&self.state);
+                if !self.explicit_idle_allowed_locked(st,&shared,Instant::now()){return false;}
+                send_phone_cmd(&st.phone_ip,command);
+            }
+            Some(PhoneSettingRoute::Measured(permit))=>send_phone_cmd_guarded(&st.phone_ip,command,&permit),
+            None=>return false,
+        }
+        true // dispatch requested; not a delivery/application acknowledgement
+    }
+
+    fn measured_action_permit(&self,st:&AppState,now:Instant)->Option<profile_session::Permit>{
+        if self.preview||!st.phone_connected{return None;}
+        let deadline=measured_imu_deadline(st,now)?;
+        self.profile_session.manual_permit(now)?.limited(deadline,now)
+    }
+
+    fn send_optical_draft(&self, st: &AppState, permit: &profile_session::Permit) {
+        if st.driver_ok {
+            send_udp_guarded(DRIVER_PORT, &format!("SET_IPD {:.4}", st.ipd_mm / 1000.0), permit);
+            send_udp_guarded(DRIVER_PORT, &format!("SET_NECK_OFFSET {:.3}", st.neck_offset_cm / 100.0), permit);
+        }
+        if st.phone_connected {
+            for command in saved_phone_commands(st).into_iter().take(7) { send_phone_cmd_guarded(&st.phone_ip, &command, permit); }
+        }
+    }
+
+    fn begin_profile_action(&mut self, action: ProfileAction, draft: profile_store::Optics) {
+        if self.preview || self.profile_work.is_some() { return; }
+        let Some(permit) = self.profile_session.profile_permit(Instant::now()) else { return; };
+        self.import_panel=None;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let launched = thread::Builder::new().name("vrfusion-profile".into()).spawn(move || {
+            let perform = || -> Result<ProfileResult, profile_store::Error> {
+                if !permit.valid_now() { return Err(profile_store::Error::Stale); }
+                let base=config::local_profile_base().ok_or(profile_store::Error::Io)?;
+                if !permit.valid_now() { return Err(profile_store::Error::Stale); }
+                let root = private_profile_root(&base, matches!(action, ProfileAction::Create))?;
+                let snapshot = profile_store::Snapshot::load(&root)?;
+                if !permit.valid_now() { return Err(profile_store::Error::Stale); }
+                let selection = permit.selection();
+                match action {
+                    ProfileAction::Load => Ok(ProfileResult::Draft(snapshot.selected(selection)?)),
+                    ProfileAction::BrowseImports => Ok(ProfileResult::Imports(snapshot)),
+                    ProfileAction::Create | ProfileAction::Overwrite => {
+                        let intent = if matches!(action, ProfileAction::Create) { profile_store::Intent::Create } else { profile_store::Intent::Overwrite };
+                        snapshot.prepare_save(selection, draft, intent)?.commit_with_deadline(permit.shared_selection(), permit.deadline())?;
+                        Ok(ProfileResult::Saved)
+                    }
+                    ProfileAction::Rollback => {
+                        let updated = snapshot.prepare_rollback(selection)?.commit_with_deadline(permit.shared_selection(), permit.deadline())?;
+                        Ok(ProfileResult::Draft(updated.selected(selection)?))
+                    }
+                }
+            };
+            let result = perform();
+            let _ = tx.send(ProfileCompletion { permit, result });
+        });
+        if launched.is_ok() { self.profile_work=Some(rx); self.profile_feedback=Some(Text::ProfileWorking); }
+        else { self.profile_feedback=Some(Text::ProfileUnavailable); }
+    }
+
+    fn poll_profile_action(&mut self, st: &mut AppState) {
+        if self.import_panel.as_ref().is_some_and(|panel| !self.profile_session.profile_permit(Instant::now()).is_some_and(|active|panel.current(&active,Instant::now()))) {
+            self.import_panel=None; self.profile_feedback=Some(Text::ProfileStale);
+        }
+        let Some(rx) = &self.profile_work else { return; };
+        match rx.try_recv() {
+            Ok(done) => {
+                self.profile_work=None;
+                let active=self.profile_session.profile_permit(Instant::now());
+                if !done.permit.valid_now() || !active.is_some_and(|permit|permit.send_permit().same_epoch(&done.permit.send_permit())) { self.profile_feedback=Some(Text::ProfileStale); return; }
+                self.profile_feedback=Some(match done.result {
+                    Ok(ProfileResult::Draft(values)) => {
+                        self.optics_pending=OpticsPending::default();
+                        set_state_optics(st,values);
+                        set_state_optics(&mut lock_unpoisoned(&self.state),values);
+                        Text::ProfileDraftLoaded
+                    }
+                    Ok(ProfileResult::Saved) => Text::ProfileSaved,
+                    Ok(ProfileResult::Imported) => Text::ProfileImported,
+                    Ok(ProfileResult::Imports(catalog)) => {
+                        let sources=catalog.import_sources(done.permit.selection());
+                        if sources.is_empty() {Text::ProfileNoImportSources} else {
+                            self.import_panel=Some(ImportPanel {permit:done.permit,catalog,sources,chosen:0,preview:None,expires:Instant::now()+IMPORT_PREVIEW_TTL});
+                            Text::ProfileChooseImport
+                        }
+                    }
+                    Err(profile_store::Error::Stale)=>Text::ProfileStale,
+                    Err(profile_store::Error::Missing)=>Text::ProfileMissing,
+                    Err(_)=>Text::ProfileUnavailable,
+                });
+            }
+            Err(TryRecvError::Disconnected) => { self.profile_work=None; self.profile_feedback=Some(Text::ProfileUnavailable); }
+            Err(TryRecvError::Empty) => {}
+        }
+    }
+
+    fn confirm_profile_import(&mut self, mut panel:ImportPanel) {
+        if self.preview || self.profile_work.is_some() {return;}
+        let now=Instant::now();
+        let Some(active)=self.profile_session.profile_permit(now) else {self.profile_feedback=Some(Text::ProfileStale);return;};
+        if !panel.current(&active,now) { self.profile_feedback=Some(Text::ProfileStale);return; }
+        let Some(preview)=panel.preview.take() else { return; };
+        if preview.pending.selection()!=active.selection() {self.profile_feedback=Some(Text::ProfileStale);return;}
+        let deadline=active.deadline().min(panel.expires);
+        let (tx,rx)=std::sync::mpsc::channel();
+        let launched=thread::Builder::new().name("vrfusion-profile-import".into()).spawn(move|| {
+            let result=if active.valid_now() && Instant::now()<deadline {
+                preview.pending.commit_with_deadline(active.shared_selection(),deadline).map(|_|ProfileResult::Imported)
+            } else {Err(profile_store::Error::Stale)};
+            let _=tx.send(ProfileCompletion {permit:active,result});
+        });
+        if launched.is_ok(){self.profile_work=Some(rx);self.profile_feedback=Some(Text::ProfileWorking);} else {self.profile_feedback=Some(Text::ProfileUnavailable);}
+    }
+
+    fn show_import_values(ui:&mut egui::Ui, values:profile_store::Optics,en:bool) {
+        for (label,value) in [
+            (Text::InterpupillaryDistanceIPDMm,format!("{:.1}",values.ipd_mm_x10 as f32/10.0)),
+            (Text::HeadNeckPivotOffsetCm,format!("{:.1}",values.neck_cm_x10 as f32/10.0)),
+            (Text::LensImageScale,format!("{:.2}",values.scale_x100 as f32/100.0)),
+            (Text::VerticalOffsetPx,values.y.to_string()), (Text::CenterDividerWidthPx,values.divider.to_string()),
+            (Text::PhoneIPDShiftPx,values.ipd_shift.to_string()), (Text::PhoneHUDScale,format!("{:.2}",values.hud_x100 as f32/100.0)),
+            (Text::ProfileFlip,if values.flip {Text::ON.get(en)} else {Text::OFF.get(en)}.into()),
+            (Text::ProfileRoll,if values.roll {Text::ON.get(en)} else {Text::OFF.get(en)}.into()),
+        ] {Self::help(ui,&format!("{}: {}",label.get(en),value));}
+    }
+
+    fn draw_import_panel(&mut self,ui:&mut egui::Ui,en:bool) {
+        let Some(mut panel)=self.import_panel.take() else {return;};
+        let now=Instant::now();
+        let Some(active)=self.profile_session.profile_permit(now) else {self.profile_feedback=Some(Text::ProfileStale);return;};
+        if !panel.current(&active,now) {self.profile_feedback=Some(Text::ProfileStale);return;}
+        ui.separator(); Self::help(ui,Text::ProfileImportHelp.get(en));
+        let selected_source=panel.sources.get(panel.chosen).map(|pair|format!("#{}: {}",panel.chosen+1,pair.profile_slug())).unwrap_or_default();
+        let old_index=panel.chosen;
+        egui::ComboBox::from_id_salt("optical-import-source").selected_text(selected_source).show_ui(ui,|ui| {
+            for (index,pair) in panel.sources.iter().enumerate(){ui.selectable_value(&mut panel.chosen,index,format!("#{}: {}",index+1,pair.profile_slug()));}
+        });
+        if old_index!=panel.chosen {panel.preview=None;}
+        Self::help(ui,&format!("{}: {}",Text::ProfileImportDestination.get(en),self.profile_slug));
+        let exists=panel.catalog.selected(active.selection()).is_ok();
+        let mut cancel=false; let mut confirm=false;
+        ui.horizontal_wrapped(|ui|{
+            if ui.add_enabled(!exists,egui::Button::new(Text::ProfilePreviewCreate.get(en))).clicked(){if panel.build_preview(&active,profile_store::Intent::Create,Instant::now()).is_err(){self.profile_feedback=Some(Text::ProfileUnavailable);}}
+            if ui.add_enabled(exists,egui::Button::new(Text::ProfilePreviewOverwrite.get(en))).clicked(){if panel.build_preview(&active,profile_store::Intent::Overwrite,Instant::now()).is_err(){self.profile_feedback=Some(Text::ProfileUnavailable);}}
+            if ui.button(Text::ProfileCancelImport.get(en)).clicked(){cancel=true;}
+        });
+        if let Some(preview)=&panel.preview {
+            Self::help(ui,if matches!(preview.intent,profile_store::Intent::Create){Text::ProfilePreviewCreate.get(en)} else {Text::ProfilePreviewOverwrite.get(en)});
+            if let Some(prior)=preview.prior {Self::help(ui,Text::ProfileExistingValues.get(en));Self::show_import_values(ui,prior,en);}
+            Self::help(ui,Text::ProfileSourceValues.get(en)); Self::show_import_values(ui,preview.values,en);
+            if ui.button(Text::ProfileConfirmImport.get(en)).clicked(){confirm=true;}
+        }
+        if cancel {self.profile_feedback=None;return;}
+        if confirm {self.confirm_profile_import(panel);} else {self.import_panel=Some(panel);}
     }
 
     fn mark_ui_cfg_dirty(&mut self) {
@@ -819,7 +1367,7 @@ impl VRFusionApp {
     fn persist_ui_cfg(&self, guard: MutexGuard<'_, AppState>) {
         let snapshot=guard.clone(); drop(guard);
         if self.preview { return; }
-        if self.config_writer.as_ref().and_then(|w|w.submit(ConfigKind::Ui,ui_json(&snapshot))).is_none() {
+        if self.config_writer.as_ref().and_then(|w|w.submit(ConfigKind::Ui,ui_json_with_legacy(&snapshot,self.legacy_optics))).is_none() {
             lock_unpoisoned(&self.state).ui_cfg_save_failed=true;
             self.record_config_retry(ConfigKind::Ui,false,Instant::now());
         }
@@ -828,7 +1376,7 @@ impl VRFusionApp {
     fn save_ui_cfg_now(&mut self, st: &AppState) {
         if self.preview { return; }
         self.ui_cfg_dirty=false; self.ui_cfg_dirty_at=None;
-        if self.config_writer.as_ref().and_then(|w|w.submit(ConfigKind::Ui,ui_json(st))).is_none() {
+        if self.config_writer.as_ref().and_then(|w|w.submit(ConfigKind::Ui,ui_json_with_legacy(st,self.legacy_optics))).is_none() {
             lock_unpoisoned(&self.state).ui_cfg_save_failed=true;
             self.record_config_retry(ConfigKind::Ui,false,Instant::now());
         }
@@ -910,7 +1458,10 @@ impl VRFusionApp {
                 self.manual_wifi_start=intent.manual_wifi_start;
                 self.session_outcome=None;
                 self.pending_audio=Some(intent.audio.clone());
-                self.starting=Some(session_control::run_with_audio(PathBuf::from(&self.root_dir),Operation::Start,intent.serial,intent.ip,intent.audio));
+                let stages=stage_telemetry::Session::default();
+                self.owned_stages=Some(stages.clone());
+                self.owned_decoder=Some(decoder_activity::Owner::new(Instant::now()));
+                self.starting=Some(session_control::run_owned_start(PathBuf::from(&self.root_dir),intent.serial,intent.ip,intent.audio,stages));
             }
         }
     }
@@ -936,14 +1487,14 @@ impl VRFusionApp {
 
     fn selection_locked(&self, st: &AppState, now: Instant) -> bool {
         self.preview || self.pending_start_save.is_some() || self.starting.is_some() || self.stopping.is_some() || self.retry_stop_after_start
-            || st.imu_alive || current_driver_binding(st, now).is_some()
+            || st.driver_sample.is_some_and(|sample|sample.imu_is_current(now)) || current_driver_binding(st, now).is_some()
             || self.session_outcome.as_ref().is_some_and(|o| o.operation == Operation::Start
-                && matches!(o.status, SessionStatus::Started | SessionStatus::AlreadyRunning | SessionStatus::TimedOut))
+                && matches!(o.status, SessionStatus::Started | SessionStatus::AlreadyRunning | SessionStatus::TimedOut | SessionStatus::OwnerUnobserved))
     }
 
     fn set_adb_target(&mut self) {
         if self.selection_locked(&lock_unpoisoned(&self.state), Instant::now()) { return; }
-        let Some(worker) = &self.adb_auto else { return };
+        if self.adb_auto.is_none() { return; }
         let draft = self.adb_target.trim();
         let target = if draft.is_empty() {
             String::new()
@@ -972,17 +1523,18 @@ impl VRFusionApp {
             }));
             self.persist_ui_cfg(s);
         }
+        self.explicit_phone_settings_target=self.mint_explicit_idle_token(&target);
         self.adb_target = target.clone();
         self.lan_verify_until = None;
         self.lan_idle_key=None;
         self.lan_next_probe_at=None;
         self.phone_hdr_probe.clear_selection();
+        self.revoke_optics();
         if self.lan_scan.take().is_some() {
             self.lan_scanned=true;
             self.lan_error=Some(lan_discovery::ScanError::Cancelled);
         }
-        worker.set_target(&target);
-        worker.retry_now();
+        if let Some(worker)=&self.adb_auto { worker.set_target(&target); worker.retry_now(); }
     }
 
     fn select_discovered_phone(&mut self, phone: &lan_discovery::Phone) {
@@ -1006,11 +1558,13 @@ impl VRFusionApp {
             s.last_log = Some(Notice::Message(Text::LanPhoneSelected));
             self.persist_ui_cfg(s);
         }
+        self.explicit_phone_settings_target=self.mint_explicit_idle_token(&target);
         self.adb_target = target;
         self.lan_verify_until = None;
         self.lan_idle_key=None;
         self.lan_next_probe_at=None;
         self.phone_hdr_probe.clear_selection();
+        self.revoke_optics();
         // A discovered IP is only a saved/selected target. Do not connect
         // or pair ADB until an explicit Start/Enable ADB action.
         if let Some(worker) = &self.adb_auto { worker.set_target(""); }
@@ -1116,7 +1670,7 @@ impl VRFusionApp {
             Err(TryRecvError::Empty) => None,
             Err(TryRecvError::Disconnected) => {
                 *slot = None;
-                Some(Outcome { operation, status: SessionStatus::Failed, detail: String::new() })
+                Some(Outcome { operation, status: SessionStatus::Failed, detail: String::new(),diagnostic:Some(diagnostic::Code::Unknown) })
             }
         }
     }
@@ -1148,6 +1702,9 @@ impl VRFusionApp {
             (_, SessionStatus::AlreadyRunning) => (Text::SessionAlreadyRunning.get(en), Self::ACCENT),
             (_, SessionStatus::Stopped) => (Text::StreamStoppedSteamVRWasNotClosed.get(en), Self::ACCENT),
             (_, SessionStatus::Idle) => (Text::NoManagedVRFusionSession.get(en), Self::MUTED),
+            (_, SessionStatus::Ended) => (Text::OwnedLauncherEnded.get(en),Self::MUTED),
+            (_, SessionStatus::EndedWithError) => (Text::OwnedLauncherEndedWithError.get(en),Self::ALERT),
+            (_, SessionStatus::OwnerUnobserved) => (Text::OwnedLauncherExitUnknown.get(en),Self::AMBER),
             (Operation::Stop, SessionStatus::TimedOut) => (Text::StopNotConfirmed.get(en), Self::AMBER),
             (Operation::Start, SessionStatus::TimedOut) => (Text::StartNotConfirmed.get(en), Self::AMBER),
             (Operation::Stop, SessionStatus::Failed) => (Text::StopFailed.get(en), Self::ALERT),
@@ -1177,6 +1734,63 @@ impl VRFusionApp {
         });
     }
 
+    fn cancel_pad_binding(&mut self) {
+        if self.binding_vr_action.is_some()||self.binding_vr_axis.is_some(){self.pad_map_feedback=Some(pad_route::Feedback::Cancelled);}
+        self.binding_vr_action=None;self.binding_vr_axis=None;self.binding_route=None;self.binding_axis_neutral=false;
+        self.binding_prev_mask=0;
+    }
+
+    fn cancel_pad_route(&mut self,current:&mut Option<pad_route::Sample>) {
+        self.cancel_pad_binding();self.pad_route_probe.reset();*current=None;
+        if let Some(work)=self.pad_map_work.as_mut(){work.cancel();}
+    }
+
+    fn select_tab(&mut self,tab:Tab,pad_current:&mut Option<pad_route::Sample>) {
+        if self.tab==Tab::Controller&&tab!=Tab::Controller {self.cancel_pad_route(pad_current);}
+        if tab!=Tab::Kinect {self.kinect_select.cancel();self.fbt_desktop.cancel();}
+        self.tab=tab;
+    }
+
+    // Explicit cancellation is processed before a ready ACK may publish.
+    fn finish_pad_frame(&mut self,st:&mut AppState,current:Option<&pad_route::Sample>,escaped:bool,now:Instant) {
+        if escaped {
+            self.cancel_pad_binding();
+            if let Some(work)=self.pad_map_work.as_mut(){work.cancel();}
+        }
+        self.poll_pad_capture(st,current,now);
+    }
+
+    fn poll_pad_capture(&mut self,st:&mut AppState,current:Option<&pad_route::Sample>,now:Instant) {
+        let Some(mut work)=self.pad_map_work.take() else{return;};
+        let Some((feedback,plan))=work.poll(current,now) else{self.pad_map_work=Some(work);return;};
+        self.pad_map_feedback=Some(feedback);
+        // No optimistic config write or legacy multi-command replay: the driver
+        // performed the atomic mapping under its route fence before exact ACK.
+        if let Some(plan)=plan {
+            let mut g=lock_unpoisoned(&self.state);
+            match plan {
+                pad_route::Plan::Button{physical,action}=>{
+                    for i in 0..16 {if i!=physical&&g.pad_map[i]==action{g.pad_map[i]=0;}}
+                    g.pad_map[physical]=action;st.pad_map=g.pad_map;
+                    g.last_log=Some(Notice::Mapping{label:Text::Button,from:physical,to:action as usize});
+                }
+                pad_route::Plan::Axis{vr,physical,invert}=>{
+                    g.stick_axis_map[vr]=physical as i32;g.stick_axis_inv[vr]=invert;
+                    st.stick_axis_map=g.stick_axis_map;st.stick_axis_inv=g.stick_axis_inv;
+                    g.last_log=Some(Notice::Mapping{label:Text::Axis,from:physical,to:vr});
+                }
+            }
+            self.persist_ui_cfg(g);
+        }
+    }
+
+    fn begin_pad_capture(&mut self,sample:&pad_route::Sample,plan:pad_route::Plan,now:Instant) {
+        self.cancel_pad_binding();
+        self.pad_map_feedback=None;
+        self.pad_map_work=pad_route::Work::start(sample,plan,now,DRIVER_PORT);
+        if self.pad_map_work.is_none(){self.pad_map_feedback=Some(pad_route::Feedback::Unknown);}
+    }
+
     fn draw_vr_controller(
         ui: &mut egui::Ui,
         en: bool,
@@ -1191,6 +1805,7 @@ impl VRFusionApp {
         binding_vr_action: &mut Option<i32>,
         binding_prev_mask: &mut u32,
         on_clear: &mut Option<usize>,
+        capture_allowed:bool, map_edit_allowed:bool, capture_clicked:&mut bool,
     ) {
         let phys_short = [
             "A", "B", "X", "Y", "LB", "RB", "Back", "Start",
@@ -1288,7 +1903,8 @@ impl VRFusionApp {
 
                 let btn_rect = egui::Rect::from_center_size(pos, egui::vec2(32.0, 22.0));
                 let resp = ui.interact(btn_rect, ui.id().with(("vr_dot", *act_id)), egui::Sense::click());
-                if resp.clicked() {
+                if capture_allowed && resp.clicked() {
+                    *capture_clicked=true;
                     *binding_vr_axis = None;
                     *binding_vr_action = Some(*act_id);
                     *binding_prev_mask = pad_mask;
@@ -1358,15 +1974,16 @@ impl VRFusionApp {
                             egui::Color32::from_rgb(24, 34, 52)
                         })
                         .min_size(egui::vec2(204.0, 26.0));
-                    if ui.add(btn).clicked() {
+                    if ui.add_enabled(capture_allowed,btn).clicked() {
+                        *capture_clicked=true;
                         *binding_vr_action = None;
                         *binding_vr_axis = Some(vr_ax);
                     }
                     if cur_p >= 0 {
-                        if ui.small_button(if cur_inv < 0 { "-1" } else { "+1" }).on_hover_text(Text::InvertAxis.get(en)).clicked() {
+                        if ui.add_enabled(map_edit_allowed,egui::Button::new(if cur_inv < 0 { "-1" } else { "+1" }).small()).on_hover_text(Text::InvertAxis.get(en)).clicked() {
                             *on_axis_action = Some((vr_ax, cur_p, -cur_inv));
                         }
-                        if ui.small_button("×").on_hover_text(Text::DisableAxis.get(en)).clicked() {
+                        if ui.add_enabled(map_edit_allowed,egui::Button::new("×").small()).on_hover_text(Text::DisableAxis.get(en)).clicked() {
                             *on_axis_action = Some((vr_ax, -1, 1));
                         }
                     }
@@ -1409,12 +2026,13 @@ impl VRFusionApp {
                             egui::Color32::from_rgb(28, 35, 50)
                         })
                         .min_size(egui::vec2(226.0, 27.0));
-                    if ui.add(btn).clicked() {
+                    if ui.add_enabled(capture_allowed,btn).clicked() {
+                        *capture_clicked=true;
                         *binding_vr_axis = None;
                         *binding_vr_action = Some(*act_id);
                         *binding_prev_mask = pad_mask;
                     }
-                    if mapped_mask != 0 && ui.small_button("×").on_hover_text(Text::Clear.get(en)).clicked() {
+                    if mapped_mask != 0 && ui.add_enabled(map_edit_allowed,egui::Button::new("×").small()).on_hover_text(Text::Clear.get(en)).clicked() {
                         *on_clear = Some(*act_id as usize);
                     }
                 });
@@ -1482,6 +2100,71 @@ impl VRFusionApp {
         }
         style.visuals=v;
         style
+    }
+
+    fn kinect_diag_card(ui:&mut egui::Ui,probe:&mut KinectDiagProbe,enabled:bool,en:bool,now:Instant) {
+        use kinect_diag::{Age,PhaseStatus,SdkPhase};
+        Self::card(ui,Text::KinectDiagTitle.get(en),|ui|{
+            Self::help(ui,Text::KinectDiagHelp.get(en));
+            if ui.add_enabled(enabled&&probe.pending.is_none(),egui::Button::new(Text::KinectDiagRefresh.get(en))).clicked(){
+                probe.request(enabled);
+            }
+            if probe.pending.is_some(){ui.label(Text::KinectDiagReading.get(en));}
+            else if let Some(d)=probe.current(now) {
+                let age=|value|match value {Age::Known(n)=>format!("{n} ms"),Age::UnavailableOrClamped=>Text::KinectDiagAgeUnknown.get(en).into()};
+                let count=|value:Option<u8>|value.map(|n|n.to_string()).unwrap_or_else(||Text::KinectDiagUnknownValue.get(en).into());
+                let phase_name=|phase|match phase {
+                    SdkPhase::InitializeFull=>"NuiInitialize (full)".into(),
+                    SdkPhase::InitializeSkeleton=>"NuiInitialize (skeleton)".into(),
+                    SdkPhase::EnableSkeleton=>"NuiSkeletonTrackingEnable".into(),
+                    SdkPhase::None=>Text::KinectDiagUnknownValue.get(en).into(),
+                    other=>format!("{other:?}"),
+                };
+                let status=match d.sdk.status {PhaseStatus::None=>Text::KinectDiagUnknownValue,PhaseStatus::Entering=>Text::KinectDiagEntering,
+                    PhaseStatus::Complete=>Text::KinectDiagComplete,PhaseStatus::Error=>Text::KinectDiagError};
+                ui.label(egui::RichText::new(format!("SDK: {} · {}",phase_name(d.sdk.phase),status.get(en))).strong());
+                ui.label(format!("{}: {} · {}: {} · {}: {}",Text::KinectDiagPhaseAge.get(en),age(d.sdk.age),
+                    Text::KinectDiagUpdateAge.get(en),age(d.sdk.update_age),Text::KinectDiagCalls.get(en),d.sdk.calls));
+                if d.sdk.last_error!=SdkPhase::None {
+                    ui.label(format!("{}: {} · {}",Text::KinectDiagLastError.get(en),phase_name(d.sdk.last_error),age(d.sdk.last_error_age)));
+                } else {ui.label(Text::KinectDiagNoRecordedError.get(en));}
+                ui.label(format!("{}: {:?} · {:?} · {:?}",Text::KinectDiagState.get(en),d.init,d.enable,d.connection));
+                ui.label(format!("{}: {:?} · {:?} · {:?} · {:?}",Text::KinectDiagAcquisition.get(en),d.acquisition,d.selection,d.last_outcome,d.terminal));
+                ui.label(format!("{}: {} · {}: {} · {}: {}",Text::KinectDiagPollAge.get(en),age(d.poll_age),
+                    Text::KinectDiagFrameAge.get(en),age(d.frame_age),Text::KinectDiagAcceptAge.get(en),age(d.accept_age)));
+                ui.label(format!("{}: {} · {}: {} · {}: {} · {}: {}",Text::KinectDiagTracked.get(en),count(d.last_tracked),
+                    Text::KinectDiagPositionOnly.get(en),count(d.last_position_only),Text::KinectDiagInvalidId.get(en),count(d.last_invalid_id),
+                    Text::KinectDiagMatches.get(en),count(d.last_matches)));
+                ui.label(format!("{}: {}",Text::KinectDiagFbtFresh.get(en),if d.fbt_mask_fresh {Text::ON.get(en)}else{Text::OFF.get(en)}));
+                let a=d.acquisition_counts;let c=d.outcome_counts;
+                ui.label(format!("{}: {} · {}: {} · {}: {} · {}: {} · {}: {}",Text::KinectDiagFrames.get(en),a.frames,
+                    Text::KinectDiagEmpty.get(en),c.empty,Text::KinectDiagSelected.get(en),c.selected,
+                    Text::KinectDiagWaitTimeout.get(en),a.wait_timeout,Text::KinectDiagReadFailed.get(en),a.read_failed));
+                ui.label(format!("{}: {} · {}: {} · {}: {} · {}: {} · {}: {} · {}: {} · {}: {}",Text::KinectDiagWaitFailed.get(en),a.wait_failed,
+                    Text::KinectDiagEnableFailed.get(en),a.enable_failed,Text::KinectDiagAmbiguous.get(en),c.ambiguous,
+                    Text::KinectDiagInvalidId.get(en),c.invalid_id,Text::KinectDiagForeign.get(en),c.foreign,
+                    Text::KinectDiagDuplicate.get(en),c.duplicate,Text::KinectDiagBlocked.get(en),c.blocked));
+                ui.label(format!("{}: {}",Text::KinectDiagInvalidClock.get(en),c.invalid_clock));
+            } else {Self::help(ui,Text::KinectDiagUnknown.get(en));}
+        });
+    }
+
+    // egui 0.29 reserves the measured child width even when SidePanel clips
+    // its paint at exact_width. Let the scroll viewport own both dimensions;
+    // wrap ordinary text to that viewport, and scroll only intrinsic overflow.
+    fn sidebar_panel<R>(ctx: &egui::Context, contents: impl FnOnce(&mut egui::Ui) -> R)
+        -> egui::InnerResponse<egui::scroll_area::ScrollAreaOutput<R>> {
+        egui::SidePanel::left("sidebar")
+            .exact_width(195.0)
+            .frame(egui::Frame::none().fill(egui::Color32::from_rgb(14, 18, 26)).inner_margin(egui::Margin::same(12.0)))
+            .show(ctx, |ui| {
+                egui::ScrollArea::both().id_salt("sidebar-scroll").auto_shrink([false,false])
+                    .show_viewport(ui, |ui, viewport| {
+                        ui.set_width(viewport.width().max(1.0));
+                        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+                        contents(ui)
+                    })
+            })
     }
 
     // Egui's set_max_width is not a clamp: giving it 1600 on a 1024-wide
@@ -1846,6 +2529,8 @@ impl VRFusionApp {
 
 impl Drop for VRFusionApp {
     fn drop(&mut self) {
+        self.fbt_desktop.cancel();
+        self.revoke_optics();
         self.pending_start_save=None;
         self.flush_dirty_cfg(true,Instant::now());
         if let Some(writer)=self.config_writer.as_mut() { writer.finish(); }
@@ -1936,7 +2621,18 @@ impl VRFusionApp {
         });
     }
 
+    fn poll_owned_exit(&mut self){
+        if self.stopping.is_some()||self.retry_stop_after_start||
+            !self.session_outcome.as_ref().is_some_and(|o|o.operation==Operation::Start&&o.status==SessionStatus::Started){return;}
+        let Some(end)=self.owned_stages.as_ref().and_then(stage_telemetry::Session::ended)else{return;};
+        let outcome=session_control::owned_exit_outcome(end);
+        if outcome.status!=SessionStatus::OwnerUnobserved{self.session_audio=None;}
+        self.owned_stages=None;self.owned_decoder=None;
+        self.session_outcome=Some(outcome);
+    }
     fn paint(&mut self, ctx: &egui::Context) {
+        // A visible, still eligible desktop card must reconcile the proof in every frame.
+        let mut desktop_seen=false;
         ctx.request_repaint_after(Duration::from_millis(120));
         let now = Instant::now();
         if !self.preview && COMMAND_QUEUE_OVERLOADED.swap(false, Ordering::AcqRel) {
@@ -1944,7 +2640,12 @@ impl VRFusionApp {
             st.command_overload_until = Some(now + Duration::from_secs(8));
             st.last_log = Some(Notice::Message(Text::CommandQueueFull));
         }
+        let closing=ctx.input(|i|i.viewport().close_requested());
+        if closing||self.preview||self.tab!=Tab::Kinect||!ctx.input(|i|i.focused){self.fbt_desktop.cancel();}
+        if closing { self.revoke_optics(); }
         if self.close_after.is_some_and(|deadline| now >= deadline) {
+            self.fbt_desktop.cancel();
+            self.revoke_optics();
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             return;
         }
@@ -1952,11 +2653,12 @@ impl VRFusionApp {
         let start_was_pending = self.starting.is_some();
         if let Some(outcome) = Self::poll_operation(&mut self.starting, Operation::Start) {
             let requested = self.pending_audio.take();
-            self.session_audio = if outcome.status == SessionStatus::Started { requested } else { None };
+            self.session_audio = if outcome.status == SessionStatus::Started { requested } else { self.owned_stages=None;self.owned_decoder=None; None };
             // Desired audio preferences survive Start/Stop; the launcher owns
             // this session only, with actual transport stopped on termination.
             self.session_outcome = Some(outcome);
         }
+        self.poll_owned_exit();
         if let Some(result) = self.audio_scan.as_ref().and_then(audio_ui::EndpointScan::poll) {
             self.audio_scan = None;
             self.audio_scanned = true;
@@ -1980,6 +2682,7 @@ impl VRFusionApp {
         }
         if self.retry_stop_after_start && self.starting.is_none() {
             self.retry_stop_after_start = false;
+            self.owned_stages=None;self.owned_decoder=None;
             self.stopping = Some(session_control::run(PathBuf::from(&self.root_dir), Operation::Stop, None, None));
         }
         let adb_status = self.adb_auto.as_ref().map(AdbAuto::status).unwrap_or(AdbStatus::Disabled);
@@ -1987,8 +2690,20 @@ impl VRFusionApp {
         st.driver_ok = st.driver_sample.is_some_and(|sample| sample.is_current(now));
         st.imu_alive = st.driver_sample.is_some_and(|sample| sample.imu_is_current(now));
         st.kinect_tracking &= st.driver_ok;
+        let driver_current = !self.preview && st.driver_ok;
+        self.kinect_select.tick(driver_current, DRIVER_PORT, now);
+        self.kinect_diag.reconcile(driver_current && !closing && self.tab==Tab::Kinect,
+            self.kinect_select.snapshot(now),now);
+        let sensor_controls_allowed=self.kinect_select.hardware_allowed(now);
+        let desktop_route_at=Instant::now();
+        let desktop_route=fbt_desktop::Scope::from_sample(st.driver_sample,self.kinect_select.snapshot(desktop_route_at),desktop_route_at);
+        self.fbt_desktop.check_route(desktop_route.as_ref(),desktop_route_at);
         let adb_status = apply_adb_snapshot(&mut st, adb_status, self.preview);
         let target_locked = self.selection_locked(&st, now);
+        if self.phone_session_uncertain(&st,now)||self.explicit_phone_settings_target.as_ref()
+            .is_some_and(|token|token.binding_revision!=st.driver_binding_revision||token.target!=st.adb_target){
+            self.explicit_phone_settings_target=None;
+        }
         if target_locked && self.lan_scan.is_some() {
             self.lan_scan = None;
             self.lan_scanned = true;
@@ -2036,6 +2751,13 @@ impl VRFusionApp {
         let focused_now = ctx.input(|i| i.focused);
         let focus_gained = focused_now && !self.was_focused;
         self.was_focused = focused_now;
+        let pad_route_enabled=driver_current && !closing && focused_now && self.tab==Tab::Controller;
+        self.pad_route_probe.tick(pad_route_enabled,st.xinput_slot,now,DRIVER_PORT);
+        let mut pad_current=self.pad_route_probe.current(now,st.xinput_slot).cloned();
+        if !pad_route_enabled||self.binding_route.as_ref().is_some_and(|key|!pad_current.as_ref().is_some_and(|sample|&sample.key==key)){
+            self.cancel_pad_binding();
+        }
+        if !pad_route_enabled {self.poll_pad_capture(&mut st,None,Instant::now());}
         let idle_usb_status=matches!(phone_key,Some(phone_hdr::PhoneKey::Usb {..})) && !target_locked;
         if focus_gained && idle_usb_status && !self.phone_hdr_probe.idle_verified(now) {
             self.phone_hdr_probe.reset_idle_refresh();
@@ -2044,10 +2766,48 @@ impl VRFusionApp {
         let active_selected_probe=target_locked && ((current_driver_binding(&st, now).is_some() && !st.phone_ip.is_empty()) || self.starting.is_some());
         let allow_phone_probe = self.lan_scan.is_none() && (idle_usb_status || active_selected_probe
             || (idle_lan_probe && self.lan_verify_until.is_some_and(|until| now < until)));
+        if self.profile_binding_revision != st.driver_binding_revision {
+            // Invalidate pre-transition identity samples/pending polls, even if the
+            // selected address went A→unbound→A between UI frames. Retained HDR
+            // hints remain separate and are never identity evidence.
+            self.profile_binding_revision=st.driver_binding_revision;
+            self.phone_hdr_probe.reset_idle_refresh();
+        }
         let phone_caps = self.phone_hdr_probe.tick_controlled(
             phone_key.clone(), now,
             PathBuf::from(&self.root_dir).join("platform-tools").join("adb.exe"), allow_phone_probe, idle_probe,
         );
+        let route = optical_route(&st,phone_key.clone(),now,!closing && !self.preview && target_locked && self.starting.is_none() && self.stopping.is_none());
+        let rotation_enabled=allow_phone_probe&&!idle_probe&&!closing&&!self.preview&&target_locked
+            &&self.starting.is_none()&&self.stopping.is_none();
+        let (rotation_revision,rotation_observed_at,rotation_active)={
+            // This diagnostic's observation floor must be later than the
+            // actual shared revision read, not the earlier UI frame start.
+            // A concurrent replacement invalidates the frame's stale copy.
+            let shared=lock_unpoisoned(&self.state);
+            let observed_at=Instant::now();
+            let revision=shared.driver_binding_revision;
+            let active=selected_rotation_route(&st,phone_key.as_ref(),observed_at,rotation_enabled)
+                &&shared_rotation_binding_current(&st,&shared,observed_at);
+            (revision,observed_at,active)
+        };
+        let rotation_floor=self.rotation_route.observe(rotation_revision,phone_key.as_ref(),rotation_observed_at,rotation_active);
+        let rotation_source=rotation_floor
+            .and_then(|not_before|phone_caps.as_ref()?.rotation_source_after(rotation_observed_at,not_before));
+        let evidence = if route.is_some() && phone_key.is_some() && !idle_probe {
+            phone_caps.as_ref().and_then(|caps| caps.install_evidence_at(now)).and_then(|(id, expiry)|
+                profile_store::Pair::new(id.as_str(), &self.profile_slug).ok().map(|pair|(pair,expiry)))
+        } else { None };
+        if self.profile_session.observe_fenced(route,evidence,now,st.driver_binding_revision) {
+            self.optics_pending=OpticsPending::default(); self.profile_feedback=None; self.import_panel=None;
+            let neutral=state_optics(&AppState::default());
+            set_state_optics(&mut st,neutral); set_state_optics(&mut lock_unpoisoned(&self.state),neutral);
+        }
+        self.poll_profile_action(&mut st);
+        let decoder_route=rotation_floor.filter(|_|decoder_owner_active(self.session_outcome.as_ref(),self.owned_stages.as_ref()))
+            .map(|floor|(rotation_revision,floor));
+        let decoder_status=self.owned_decoder.as_mut().and_then(|owner|owner.observe(phone_key.as_ref(),decoder_route,
+            phone_caps.as_ref().and_then(|c|c.decoder_activity),rotation_observed_at));
         if idle_lan_probe && phone_caps.is_some() { if self.lan_verify_until.take().is_some() { self.lan_next_probe_at=Some(now+Duration::from_secs(10)); } }
         // Fresh runtime facts are kept separate from retained hardware hints.
         // Keep compatible selections available while idle/offline on the same
@@ -2118,8 +2878,9 @@ impl VRFusionApp {
                                     self.persist_ui_cfg(state);
                                 }
                             }
-                            if !self.preview && !st.phone_ip.is_empty() {
-                                send_phone_cmd(&st.phone_ip, if new_en { "LANG EN" } else { "LANG RU" });
+                            if !self.preview && !st.phone_ip.is_empty() &&
+                                !self.send_phone_setting(&st,if new_en {"LANG EN"}else{"LANG RU"},true){
+                                lock_unpoisoned(&self.state).last_log=Some(Notice::Message(Text::PhoneSettingSkipped));
                             }
                         }
                         if self.update_probe.failed {
@@ -2163,11 +2924,7 @@ impl VRFusionApp {
         self.top_status_bar(ctx, &st, &adb_status, en);
 
         // Left Sidebar Navigation (VR controls on top, tabs at bottom-left)
-        egui::SidePanel::left("sidebar")
-            .exact_width(195.0)
-            .frame(egui::Frame::none().fill(egui::Color32::from_rgb(14, 18, 26)).inner_margin(egui::Margin::same(12.0)))
-            .show(ctx, |ui| {
-                egui::ScrollArea::vertical().id_salt("sidebar-scroll").auto_shrink([false,false]).show(ui, |ui| {
+        Self::sidebar_panel(ctx, |ui| {
                 ui.label(egui::RichText::new(Text::SESSION.get(en)).small().strong().color(Self::MUTED));
                 ui.add_space(5.0);
                 let any_pending = self.pending_start_save.is_some() || self.starting.is_some() || self.stopping.is_some() || self.retry_stop_after_start;
@@ -2213,8 +2970,10 @@ impl VRFusionApp {
                     update_launched,update_session_active);
                 let stop_tip=if update_launched&&!update_session_active {Text::UpdateDownloading} else {Text::SteamVRStaysOpen};
                 if update_tooltip(ui.add_enabled(can_stop,stop_btn),stop_tip.get(en)).clicked() {
+                    self.revoke_optics();
                     self.clear_start_save(); // explicit Stop cancels unsent Start and its old result
                     self.session_outcome = None;
+                    self.owned_stages=None;self.owned_decoder=None;
                     self.stopping = Some(session_control::run(PathBuf::from(&self.root_dir), Operation::Stop, None, None));
                 }
                 let (session, color) = self.session_status(en);
@@ -2225,13 +2984,36 @@ impl VRFusionApp {
                 if COMMAND_WORKER_UNAVAILABLE.load(Ordering::Acquire) {
                     ui.label(egui::RichText::new(Text::CommandWorkerUnavailable.get(en)).color(Self::AMBER));
                 }
-                if st.command_overload_until.is_some_and(|until| now < until) {
-                    ui.label(egui::RichText::new(Text::CommandQueueFull.get(en)).color(Self::AMBER));
+                if let Some((notice,hint))=queue_full_notice(st.command_overload_until,now,en){
+                    ui.label(egui::RichText::new(notice).color(Self::AMBER)).on_hover_text(hint);
                 }
                 if let Some(outcome) = &self.session_outcome {
                     if !outcome.detail.is_empty() { response.on_hover_text(&outcome.detail); }
+                    if let Some(code)=outcome.diagnostic{
+                        ui.label(egui::RichText::new(format!("{} [{}:{}]",code.label(en),code.symbol(),code.id())).color(Self::AMBER))
+                            .on_hover_text(code.hint(en));
+                    }
                 }
 
+                diagnostic_snapshot::copy_button(ui,!self.preview,en,||{
+                    // Read current raw binding and clock on the deliberate
+                    // click, not the previously rendered diagnostic value.
+                    let decoder_owned=decoder_owner_active(self.session_outcome.as_ref(),self.owned_stages.as_ref());
+                    let (copied_rotation,copied_decoder,clicked_at)={
+                        let shared=lock_unpoisoned(&self.state);
+                        let clicked_at=Instant::now();
+                        let active=allow_phone_probe&&!idle_probe&&!closing&&!self.preview&&self.selection_locked(&st,clicked_at)
+                            &&self.starting.is_none()&&self.stopping.is_none()&&self.lan_scan.is_none();
+                        let source=rotation_source_for_copy(&st,&shared,phone_key.as_ref(),&self.rotation_route,clicked_at,active,
+                            |at,floor|phone_caps.as_ref()?.rotation_source_after(at,floor));
+                        let decoder=decoder_for_copy(&st,&shared,phone_key.as_ref(),&self.rotation_route,clicked_at,active,
+                            decoder_owned,self.owned_decoder.as_ref());
+                        (source,decoder,clicked_at)
+                    };
+                    diagnostic_snapshot::Snapshot::capture(self.session_outcome.as_ref(),st.driver_sample,
+                        self.owned_stages.as_ref(),copied_decoder,copied_rotation,clicked_at,stage_telemetry::ticks()).json()
+                });
+                self.local_port_probe.ui(ui,!self.preview,en);
                 ui.add_space(9.0);
                 ui.separator();
                 ui.add_space(6.0);
@@ -2248,10 +3030,9 @@ impl VRFusionApp {
                     let button = egui::Button::new(egui::RichText::new(label.get(en)).strong()
                         .color(if selected { Self::ACCENT } else { Self::INK }))
                         .fill(fill).rounding(7.0).min_size(egui::vec2(ui.available_width().min(170.0), 34.0));
-                    if ui.add(button).clicked() { self.tab = tab; }
+                    if ui.add(button).clicked() {self.select_tab(tab,&mut pad_current);}
                     ui.add_space(1.0);
                 }
-                });
             });
 
         // Main Content Area
@@ -2301,6 +3082,8 @@ impl VRFusionApp {
                                 }
                                 let battery = st.batt.map(|b| format!("{b}%{}", if st.batt_charging { " ↗" } else { "" })).unwrap_or_else(|| "—".into());
                                 Self::metric(ui, Text::Battery.get(en), battery, Self::INK);
+                                Self::metric(ui,Text::PhoneRotationSource.get(en),format_rotation_source(rotation_source,en),
+                                    if matches!(rotation_source,Some(phone_hdr::RotationSource::Game|phone_hdr::RotationSource::Fused)) {Self::INK} else {Self::MUTED});
                                 ui.add_space(3.0);
                                 ui.horizontal_wrapped(|ui| {
                                     let input_width = (ui.available_width() - 150.0).clamp(120.0,340.0);
@@ -2339,6 +3122,7 @@ impl VRFusionApp {
                                 Self::metric(ui, Text::StreamSettings.get(en), format!("{codec} · ≤ {} FPS", st.stream_fps), Self::INK);
                                 Self::metric(ui, Text::PhoneDisplayCurrentMax.get(en), format_phone_refresh_status(phone_caps.as_ref(),stale_caps.as_ref(),en),
                                     if phone_caps.as_ref().is_some_and(|c| c.display_millihz.is_some()) { Self::INK } else { Self::MUTED });
+                                ui.label(egui::RichText::new(format_phone_extensions(phone_caps.as_ref(),now,en)).size(14.0).color(Self::MUTED));
                                 let (physical_display, eye_ceiling) = format_phone_render_ceiling(choice_caps);
                                 let label=if using_last_caps {Text::PhoneDisplayPhysicalLast}else{Text::PhoneDisplayPhysicalResolution};
                                 Self::metric(ui,label.get(en),physical_display,Self::INK);
@@ -2361,6 +3145,23 @@ impl VRFusionApp {
                                 if let Some((published, drops)) = st.driver_sample.and_then(|sample| sample.native_counters_at_poll(now)) {
                                     Self::metric(ui, Text::NativeGpuPublishedDropped.get(en), format!("{published} / {drops}"), Self::INK);
                                 }
+                                if let Some(d)=decoder_status{
+                                    let scope=if d.local_only{if en{"Phone decoder (loopback; sender unverified)"}else{"Декодер телефона (loopback; отправитель не подтверждён)"}}else{if en{"Phone decoder (selected LAN route)"}else{"Декодер телефона (выбранный LAN-маршрут)"}};
+                                    Self::metric(ui,scope,format!("{:.2} s",d.interval.as_secs_f64()),Self::INK);
+                                    let queued=if d.complete_au{if en{"Queued access units"}else{"Поставлено AU"}}else{if en{"Queued VCL NAL units"}else{"Поставлено VCL NAL"}};
+                                    Self::metric(ui,queued,d.queued.to_string(),Self::INK);
+                                    Self::metric(ui,if en{"Input timeouts / too large"}else{"Таймауты / слишком большие входы"},format!("{} / {}",d.timeouts,d.too_large),Self::INK);
+                                    Self::metric(ui,if en{"Decoded ready / coalesced"}else{"Готовые / объединённые выходы"},format!("{} / {}",d.ready,d.coalesced),Self::INK);
+                                    Self::metric(ui,if en{"Surface submissions (not display FPS)"}else{"Отправлено в Surface (не FPS дисплея)"},d.submitted.to_string(),Self::INK);
+                                }
+                                if path==Some(FrameDeliveryPath::NativeGpu) {
+                                    let stage=self.owned_stages.as_ref().and_then(|owner|owner.snapshot(stage_telemetry::ticks()));
+                                    if let Some(stage)=stage{
+                                        let labels=if en{["Publication → encode entry","Encode entry → lock","Lock → local TCP send","PC total"]}else{["Публикация → начало кодирования","Начало кодирования → lock","Lock → отправка TCP на ПК","Итого на ПК"]};
+                                        for (label,us) in labels.into_iter().zip(stage.us){Self::metric(ui,label,format!("{:.2} ms p95",us as f64/1000.0),Self::INK);}
+                                        Self::help(ui,&format!("{}: {}",if en{"Scene samples (last report interval; not end-to-end)" }else{"Кадры сцены (последний интервал; не сквозная задержка)"},stage.count));
+                                    }
+                                }
                                 if path == Some(FrameDeliveryPath::FFmpeg) {
                                     let (last_write, busy) = st.driver_sample.map(|sample| sample.pipe_timings_at_poll(now)).unwrap_or_default();
                                     if let Some(age) = st.driver_sample.and_then(|sample| sample.pipe_capture_at_poll(now)) {
@@ -2376,12 +3177,18 @@ impl VRFusionApp {
                                             format!("{wait:.0} {}", Text::Ms.get(en)), Self::AMBER);
                                     }
                                 }
-                                let pose = if st.imu_alive { format!("{:+.0}°   {:+.0}°   {:+.0}°", st.yaw, st.pitch, st.roll) } else { "—  /  —  /  —".into() };
-                                Self::metric(ui, Text::YawPitchRoll.get(en), pose, if st.imu_alive { Self::ACCENT } else { Self::MUTED });
-                                if ui.add_enabled(!self.preview && st.imu_alive && !st.phone_ip.is_empty(), egui::Button::new(Text::Recenter.get(en))).clicked() {
-                                    send_phone_cmd(&st.phone_ip, "RECENTER");
-                                    lock_unpoisoned(&self.state).last_log = Some(Notice::Message(Text::RecenterRequested));
+                                let pose_known=st.driver_sample.is_some_and(|sample|sample.imu_reported_age_current(now));
+                                let pose = if pose_known { format!("{:+.0}°   {:+.0}°   {:+.0}°", st.yaw, st.pitch, st.roll) } else { "—  /  —  /  —".into() };
+                                Self::metric(ui, Text::YawPitchRoll.get(en), pose, if pose_known { Self::ACCENT } else { Self::MUTED });
+                                if st.imu_alive&&!pose_known{Self::help(ui,Text::ImuAgeUnknown.get(en));}
+                                let can_recenter=self.measured_action_permit(&st,now).is_some();
+                                if ui.add_enabled(can_recenter, egui::Button::new(Text::Recenter.get(en))).clicked() {
+                                    if let Some(permit)=self.measured_action_permit(&st,Instant::now()){
+                                        send_phone_cmd_guarded(&st.phone_ip,"RECENTER",&permit);
+                                        lock_unpoisoned(&self.state).last_log = Some(Notice::Message(Text::RecenterRequested));
+                                    }
                                 }
+                                if !can_recenter{Self::help(ui,Text::ImuMeasuredActionUnavailable.get(en));}
                             });
                                 ui.add_space(6.0);
                                 Self::metric_card(ui, Text::RoomFloor.get(en), |ui| {
@@ -2396,6 +3203,33 @@ impl VRFusionApp {
                                 if let Some([l, c, r]) = st.driver_sample.and_then(|sample| sample.depth_coverage(now)) {
                                     Self::metric(ui, Text::ValidDepthLCR.get(en),
                                         format!("{l}% / {c}% / {r}%"), Self::INK);
+                                    if let Some((g, bits)) = st.driver_sample.and_then(|sample| sample.depth_grid9(now)) {
+                                        let mut edges = Vec::new();
+                                        if bits & 1 != 0 { edges.push(if en { "top" } else { "верх" }); }
+                                        if bits & 2 != 0 { edges.push(if en { "bottom" } else { "низ" }); }
+                                        if bits & 4 != 0 { edges.push(if en { "left" } else { "лево" }); }
+                                        if bits & 8 != 0 { edges.push(if en { "right" } else { "право" }); }
+                                        let grid_text = format!(
+                                            "{}% {}% {}% | {}% {}% {}% | {}% {}% {}%",
+                                            g[0], g[1], g[2], g[3], g[4], g[5], g[6], g[7], g[8]
+                                        );
+                                        Self::metric(
+                                            ui,
+                                            if en { "Depth grid 3x3" } else { "Сетка глубины 3x3" },
+                                            grid_text,
+                                            if bits != 0 { Self::ALERT } else { Self::INK },
+                                        );
+                                        if !edges.is_empty() {
+                                            Self::help(
+                                                ui,
+                                                &format!(
+                                                    "{} {}",
+                                                    if en { "Low coverage edge:" } else { "Низкое покрытие края:" },
+                                                    edges.join(", ")
+                                                ),
+                                            );
+                                        }
+                                    }
                                     Self::help(ui, Text::MissingDepthDoesNotMeanClearSpace.get(en));
                                 }
                                 let floor = st.driver_sample.and_then(|sample| sample.floor_distance(now))
@@ -2412,11 +3246,14 @@ impl VRFusionApp {
                             }
                             let binding_mismatch = current_driver_binding(&st, now).is_some() && st.phone_ip.is_empty();
                             let phone_ready = st.phone_connected && !st.phone_ip.is_empty();
-                            if ui.add_enabled(!self.preview && !binding_mismatch && (st.driver_ok || st.overlay_ok || phone_ready), egui::Button::new(Text::ApplySettings.get(en))).clicked() {
-                                if st.driver_ok { apply_saved_driver_cfg(&st); }
-                                if st.overlay_ok { apply_saved_overlay_cfg(&st); }
-                                if phone_ready { apply_saved_phone_cfg(&st); }
-                                lock_unpoisoned(&self.state).last_log = Some(Notice::Message(Text::SettingsSentToRespondingModules));
+                            if ui.add_enabled(self.pad_map_work.is_none() && !self.preview && !binding_mismatch && (st.driver_ok || st.overlay_ok || phone_ready), egui::Button::new(Text::ApplySettings.get(en))).clicked() {
+                                if st.driver_ok { apply_saved_driver_cfg(&st,sensor_controls_allowed); }
+                                if st.overlay_ok { apply_saved_overlay_cfg(&st,sensor_controls_allowed); }
+                                let phone_skipped=if phone_ready {
+                                    !self.send_phone_setting(&st,if st.lang_en {"LANG EN"}else{"LANG RU"},false)
+                                } else {!st.phone_ip.is_empty()&&self.phone_session_uncertain(&st,Instant::now())};
+                                lock_unpoisoned(&self.state).last_log = Some(Notice::Message(if phone_skipped {Text::PhoneSettingSkipped}
+                                    else if !sensor_controls_allowed && (st.driver_ok||st.overlay_ok){Text::KinectSensorSettingsPartial}else{Text::SettingsSentToRespondingModules}));
                             }
                             if ui.add_enabled(!self.preview && st.driver_ok, egui::Button::new(Text::ResetFloorOffset.get(en))).clicked() {
                                 let mut g = lock_unpoisoned(&self.state);
@@ -2424,7 +3261,7 @@ impl VRFusionApp {
                                 self.persist_ui_cfg(g);
                                 send_udp(DRIVER_PORT, "KINECT_HEIGHT_ZERO");
                             }
-                            if ui.add_enabled(!self.preview && st.driver_ok && !st.kinect_motor_locked, egui::Button::new(Text::LevelKinect.get(en))).clicked() {
+                            if ui.add_enabled(sensor_controls_allowed && !self.preview && st.driver_ok && !st.kinect_motor_locked, egui::Button::new(Text::LevelKinect.get(en))).clicked() {
                                 lock_unpoisoned(&self.state).tilt_target = 0;
                                 send_udp(DRIVER_PORT, "KINECT_TILT_ZERO");
                             }
@@ -2438,6 +3275,10 @@ impl VRFusionApp {
                         Self::responsive_columns(ui, page_width, 970.0, |ui, column| {
                             if column == 0 {
                         Self::card(ui, Text::PhoneOpticsDisplay.get(en), |ui| {
+                            let manual = self.profile_session.manual_permit(Instant::now());
+                            Self::help(ui, Text::ProfileManualOnly.get(en));
+                            if manual.is_none() { Self::help(ui,Text::ProfileRouteUnavailable.get(en)); }
+                            ui.add_enabled_ui((manual.is_some() && self.profile_work.is_none()) || self.preview, |ui| {
                             let mut changed_ipd = false;
                             let mut stopped_ipd = false;
                             ui.horizontal_wrapped(|ui| {
@@ -2448,10 +3289,9 @@ impl VRFusionApp {
                             });
                             if changed_ipd {
                                 lock_unpoisoned(&self.state).ipd_mm = st.ipd_mm;
-                                self.mark_ui_cfg_dirty();
-                                send_udp(DRIVER_PORT, &format!("SET_IPD {:.4}", st.ipd_mm / 1000.0));
+                                if let Some(permit)=&manual { send_udp_guarded(DRIVER_PORT,&format!("SET_IPD {:.4}", st.ipd_mm / 1000.0),permit); }
                             }
-                            if stopped_ipd { self.flush_dirty_cfg(true, now); }
+                            let _ = stopped_ipd;
 
                             let mut changed_neck = false;
                             let mut stopped_neck = false;
@@ -2463,10 +3303,9 @@ impl VRFusionApp {
                             });
                             if changed_neck {
                                 lock_unpoisoned(&self.state).neck_offset_cm = st.neck_offset_cm;
-                                self.mark_ui_cfg_dirty();
-                                send_udp(DRIVER_PORT, &format!("SET_NECK_OFFSET {:.3}", st.neck_offset_cm / 100.0));
+                                if let Some(permit)=&manual { send_udp_guarded(DRIVER_PORT,&format!("SET_NECK_OFFSET {:.3}", st.neck_offset_cm / 100.0),permit); }
                             }
-                            if stopped_neck { self.flush_dirty_cfg(true, now); }
+                            let _ = stopped_neck;
 
                             let mut changed_scale = false;
                             let mut stopped_scale = false;
@@ -2478,14 +3317,11 @@ impl VRFusionApp {
                             });
                             if changed_scale {
                                 lock_unpoisoned(&self.state).lens_scale = st.lens_scale;
-                                self.mark_ui_cfg_dirty();
                                 let cmd = format!("SCALE {:.2}", st.lens_scale);
-                                send_phone_cmd_udp(&st.phone_ip, &cmd);
-                                self.optics_pending.set(0, &st.phone_ip, cmd, now);
+                                if let Some(permit)=&manual { send_phone_cmd_udp_guarded(&st.phone_ip,&cmd,permit); self.optics_pending.set(0,&st.phone_ip,cmd,now,permit.clone()); }
                             }
                             if stopped_scale {
-                                self.flush_dirty_cfg(true, now);
-                                if let Some(cmd) = self.optics_pending.take(0, &st.phone_ip, now, true) { send_phone_cmd(&st.phone_ip, &cmd); }
+                                if let Some((cmd,permit))=self.optics_pending.take(0,&st.phone_ip,now,true) { send_phone_cmd_guarded(&st.phone_ip,&cmd,&permit); }
                             }
 
                             let mut changed_off = false;
@@ -2498,14 +3334,11 @@ impl VRFusionApp {
                             });
                             if changed_off {
                                 lock_unpoisoned(&self.state).offset_y = st.offset_y;
-                                self.mark_ui_cfg_dirty();
                                 let cmd = format!("OFFSET_Y {}", st.offset_y);
-                                send_phone_cmd_udp(&st.phone_ip, &cmd);
-                                self.optics_pending.set(1, &st.phone_ip, cmd, now);
+                                if let Some(permit)=&manual { send_phone_cmd_udp_guarded(&st.phone_ip,&cmd,permit); self.optics_pending.set(1,&st.phone_ip,cmd,now,permit.clone()); }
                             }
                             if stopped_off {
-                                self.flush_dirty_cfg(true, now);
-                                if let Some(cmd) = self.optics_pending.take(1, &st.phone_ip, now, true) { send_phone_cmd(&st.phone_ip, &cmd); }
+                                if let Some((cmd,permit))=self.optics_pending.take(1,&st.phone_ip,now,true) { send_phone_cmd_guarded(&st.phone_ip,&cmd,&permit); }
                             }
 
                             let mut changed_div = false;
@@ -2518,14 +3351,11 @@ impl VRFusionApp {
                             });
                             if changed_div {
                                 lock_unpoisoned(&self.state).divider_px = st.divider_px;
-                                self.mark_ui_cfg_dirty();
                                 let cmd = format!("DIVIDER {}", st.divider_px);
-                                send_phone_cmd_udp(&st.phone_ip, &cmd);
-                                self.optics_pending.set(2, &st.phone_ip, cmd, now);
+                                if let Some(permit)=&manual { send_phone_cmd_udp_guarded(&st.phone_ip,&cmd,permit); self.optics_pending.set(2,&st.phone_ip,cmd,now,permit.clone()); }
                             }
                             if stopped_div {
-                                self.flush_dirty_cfg(true, now);
-                                if let Some(cmd) = self.optics_pending.take(2, &st.phone_ip, now, true) { send_phone_cmd(&st.phone_ip, &cmd); }
+                                if let Some((cmd,permit))=self.optics_pending.take(2,&st.phone_ip,now,true) { send_phone_cmd_guarded(&st.phone_ip,&cmd,&permit); }
                             }
 
                             let mut changed_shift = false;
@@ -2538,14 +3368,11 @@ impl VRFusionApp {
                             });
                             if changed_shift {
                                 lock_unpoisoned(&self.state).ipd_shift = st.ipd_shift;
-                                self.mark_ui_cfg_dirty();
                                 let cmd = format!("IPD_SHIFT {}", st.ipd_shift);
-                                send_phone_cmd_udp(&st.phone_ip, &cmd);
-                                self.optics_pending.set(3, &st.phone_ip, cmd, now);
+                                if let Some(permit)=&manual { send_phone_cmd_udp_guarded(&st.phone_ip,&cmd,permit); self.optics_pending.set(3,&st.phone_ip,cmd,now,permit.clone()); }
                             }
                             if stopped_shift {
-                                self.flush_dirty_cfg(true, now);
-                                if let Some(cmd) = self.optics_pending.take(3, &st.phone_ip, now, true) { send_phone_cmd(&st.phone_ip, &cmd); }
+                                if let Some((cmd,permit))=self.optics_pending.take(3,&st.phone_ip,now,true) { send_phone_cmd_guarded(&st.phone_ip,&cmd,&permit); }
                             }
 
                             let mut changed_hud = false;
@@ -2558,14 +3385,11 @@ impl VRFusionApp {
                             });
                             if changed_hud {
                                 lock_unpoisoned(&self.state).hud_scale = st.hud_scale;
-                                self.mark_ui_cfg_dirty();
                                 let cmd = format!("UI_SCALE {:.2}", st.hud_scale);
-                                send_phone_cmd_udp(&st.phone_ip, &cmd);
-                                self.optics_pending.set(4, &st.phone_ip, cmd, now);
+                                if let Some(permit)=&manual { send_phone_cmd_udp_guarded(&st.phone_ip,&cmd,permit); self.optics_pending.set(4,&st.phone_ip,cmd,now,permit.clone()); }
                             }
                             if stopped_hud {
-                                self.flush_dirty_cfg(true, now);
-                                if let Some(cmd) = self.optics_pending.take(4, &st.phone_ip, now, true) { send_phone_cmd(&st.phone_ip, &cmd); }
+                                if let Some((cmd,permit))=self.optics_pending.take(4,&st.phone_ip,now,true) { send_phone_cmd_guarded(&st.phone_ip,&cmd,&permit); }
                             }
 
                             ui.add_space(10.0);
@@ -2573,45 +3397,46 @@ impl VRFusionApp {
                                 let flip_lbl = if st.flip_180 { Text::Text180FlipON.get(en) } else { Text::Text180FlipOFF.get(en) };
                                 if Self::choice(ui, st.flip_180, flip_lbl).clicked() {
                                     st.flip_180 = !st.flip_180;
-                                    { let mut g = lock_unpoisoned(&self.state); g.flip_180 = st.flip_180; self.persist_ui_cfg(g); }
-                                    send_phone_cmd(&st.phone_ip, if st.flip_180 { "SET_FLIP 1" } else { "SET_FLIP 0" });
+                                    lock_unpoisoned(&self.state).flip_180=st.flip_180;
+                                    if let Some(permit)=&manual {send_phone_cmd_guarded(&st.phone_ip,if st.flip_180 {"SET_FLIP 1"} else {"SET_FLIP 0"},permit);}
                                 }
                                 let roll_lbl = if st.roll_inv { Text::InvertRollON.get(en) } else { Text::InvertRollOFF.get(en) };
                                 if Self::choice(ui, st.roll_inv, roll_lbl).clicked() {
                                     st.roll_inv = !st.roll_inv;
-                                    { let mut g = lock_unpoisoned(&self.state); g.roll_inv = st.roll_inv; self.persist_ui_cfg(g); }
-                                    send_phone_cmd(&st.phone_ip, if st.roll_inv { "ROLL_INV 1" } else { "ROLL_INV 0" });
+                                    lock_unpoisoned(&self.state).roll_inv=st.roll_inv;
+                                    if let Some(permit)=&manual {send_phone_cmd_guarded(&st.phone_ip,if st.roll_inv {"ROLL_INV 1"} else {"ROLL_INV 0"},permit);}
                                 }
                                 if ui.button(Text::ResetLensSettings.get(en)).clicked() {
-                                    self.optics_pending = OpticsPending::default();
-                                    st.ipd_mm = 63.0;
-                                    st.neck_offset_cm = 9.0;
-                                    st.ipd_shift = 0;
-                                    st.lens_scale = 1.0;
-                                    st.offset_y = 0;
-                                    st.divider_px = 0;
-                                    st.hud_scale = 1.0;
-                                    let snapshot = {
-                                        let mut g = lock_unpoisoned(&self.state);
-                                        g.ipd_mm = 63.0;
-                                        g.neck_offset_cm = 9.0;
-                                        g.ipd_shift = 0;
-                                        g.lens_scale = 1.0;
-                                        g.offset_y = 0;
-                                        g.divider_px = 0;
-                                        g.hud_scale = 1.0;
-                                        g.clone()
-                                    };
-                                    self.save_ui_cfg_now(&snapshot);
-                                    send_udp(DRIVER_PORT, "SET_IPD 0.0630");
-                                    send_udp(DRIVER_PORT, "SET_NECK_OFFSET 0.090");
-                                    send_phone_cmd(&st.phone_ip, "IPD_SHIFT 0");
-                                    send_phone_cmd(&st.phone_ip, "SCALE 1.0");
-                                    send_phone_cmd(&st.phone_ip, "OFFSET_Y 0");
-                                    send_phone_cmd(&st.phone_ip, "DIVIDER 0");
-                                    send_phone_cmd(&st.phone_ip, "UI_SCALE 1.0");
+                                    self.optics_pending=OpticsPending::default();
+                                    let mut neutral=state_optics(&AppState::default()); neutral.flip=st.flip_180; neutral.roll=st.roll_inv;
+                                    set_state_optics(&mut st,neutral); set_state_optics(&mut lock_unpoisoned(&self.state),neutral);
+                                    if let Some(permit)=&manual {self.send_optical_draft(&st,permit);}
+                                }
+                                if ui.button(Text::ProfileApplyDraft.get(en)).clicked() {
+                                    self.optics_pending=OpticsPending::default();
+                                    if let Some(permit)=&manual {self.send_optical_draft(&st,permit);}
+                                }
+
+                            });
+                            });
+                            ui.separator();
+                            Self::help(ui,Text::ProfileIdentityHelp.get(en));
+                            ui.horizontal_wrapped(|ui| {
+                                Self::field_label(ui,Text::ProfileName.get(en));
+                                if ui.add(egui::TextEdit::singleline(&mut self.profile_slug).char_limit(32).desired_width(140.0)).changed() {
+                                    self.revoke_optics(); set_state_optics(&mut st,state_optics(&AppState::default()));
                                 }
                             });
+                            let available=!self.preview && self.profile_work.is_none() && self.profile_session.profile_permit(Instant::now()).is_some();
+                            ui.horizontal_wrapped(|ui| {
+                                if ui.add_enabled(available,egui::Button::new(Text::ProfileLoad.get(en))).clicked() {self.begin_profile_action(ProfileAction::Load,state_optics(&st));}
+                                if ui.add_enabled(available,egui::Button::new(Text::ProfileCreate.get(en))).clicked() {self.begin_profile_action(ProfileAction::Create,state_optics(&st));}
+                                if ui.add_enabled(available,egui::Button::new(Text::ProfileOverwrite.get(en))).clicked() {self.begin_profile_action(ProfileAction::Overwrite,state_optics(&st));}
+                                if ui.add_enabled(available,egui::Button::new(Text::ProfileRollback.get(en))).clicked() {self.begin_profile_action(ProfileAction::Rollback,state_optics(&st));}
+                                if ui.add_enabled(available,egui::Button::new(Text::ProfileBrowseImport.get(en))).clicked() {self.begin_profile_action(ProfileAction::BrowseImports,state_optics(&st));}
+                            });
+                            self.draw_import_panel(ui,en);
+                            if let Some(text)=self.profile_feedback {Self::help(ui,text.get(en));}
                         });
 
                         ui.add_space(12.0);
@@ -2774,6 +3599,7 @@ impl VRFusionApp {
                             });
                             Self::metric(ui, Text::PhoneDisplayCurrentMax.get(en), format_phone_refresh_status(phone_caps.as_ref(),stale_caps.as_ref(),en),
                                 if phone_caps.as_ref().is_some_and(|c| c.display_millihz.is_some()) { Self::INK } else { Self::MUTED });
+                            ui.label(egui::RichText::new(format_phone_extensions(phone_caps.as_ref(),now,en)).size(14.0).color(Self::MUTED));
                             if phone_caps.as_ref().is_some_and(|c| c.display_reduced_in_power_save()) {
                                 ui.label(egui::RichText::new(Text::PhonePowerSaveReduced.get(en)).size(14.0).color(Self::AMBER));
                             }
@@ -2858,74 +3684,34 @@ impl VRFusionApp {
                     }
 
                     Tab::Controller => {
-                        let binding_active = self.binding_vr_action.is_some() || self.binding_vr_axis.is_some();
-                        let poll_fast = !self.preview && (focused_now || binding_active);
-                        if poll_fast {
-                            ctx.request_repaint_after(Duration::from_millis(16));
+                        let poll_fast=!self.preview&&focused_now;
+                        if poll_fast {ctx.request_repaint_after(Duration::from_millis(16));}
+                        // Live driver: only poll the exact sticky controller slot
+                        // confirmed by the driver's coherent modern route proof.
+                        // Offline preview remains local, but cannot secure capture.
+                        let (local_slot,local_mask,local_axes)=pad_route::poll_selected(driver_current,poll_fast,
+                            st.xinput_slot,pad_current.as_ref(),Instant::now(),poll_local_xinput);
+                        let matching=pad_current.as_ref().is_some_and(|sample|local_slot==sample.key.slot()&&sample.current(Instant::now(),st.xinput_slot));
+                        if driver_current&&!matching {
+                            self.cancel_pad_binding();pad_current=None;
+                            if let Some(work)=self.pad_map_work.as_mut(){work.cancel();}
                         }
-
-                        // Direct XInput polling when focused or actively binding so controller works even when SteamVR is OFF
-                        let (local_slot, local_mask, local_axes) = if poll_fast { poll_local_xinput(st.xinput_slot) } else { (-1, 0, [0.0; 6]) };
-                        let eff_slot = if st.driver_ok && st.active_pad_slot >= 0 { st.active_pad_slot } else { local_slot };
-                        let eff_mask = if local_slot >= 0 { local_mask } else if st.driver_ok { st.pad_mask } else { 0 };
-
-                        // Handle ESC to cancel Wait-for-Key / Wait-for-Axis
-                        if (self.binding_vr_action.is_some() || self.binding_vr_axis.is_some()) && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-                            self.binding_vr_action = None;
-                            self.binding_vr_axis = None;
-                        }
-
-                        // Handle Wait-for-Axis capture
-                        if let Some(vr_ax) = self.binding_vr_axis {
-                            let mut best_p: Option<(usize, f32)> = None;
-                            for (p_idx, &val) in local_axes.iter().enumerate() {
-                                if val.abs() > 0.55 {
-                                    if best_p.map_or(true, |(_, bv)| val.abs() > bv) {
-                                        best_p = Some((p_idx, val.abs()));
-                                    }
-                                }
-                            }
-                            if let Some((p_idx, _)) = best_p {
-                                {
-                                    let mut g = lock_unpoisoned(&self.state);
-                                    g.stick_axis_map[vr_ax] = p_idx as i32;
-                                    g.last_log = Some(Notice::Mapping { label: Text::Axis, from: p_idx as usize, to: vr_ax as usize });
-                                    self.persist_ui_cfg(g);
-                                }
-                                st.stick_axis_map[vr_ax] = p_idx as i32;
-                                send_udp(DRIVER_PORT, &format!("MAP_AXIS {} {} {}", vr_ax, p_idx, st.stick_axis_inv[vr_ax]));
-                                self.binding_vr_axis = None;
-                            }
-                        }
-
-                        // Handle Wait-for-Key button capture
-                        if let Some(target_act) = self.binding_vr_action {
-                            let newly_pressed = eff_mask & !self.binding_prev_mask;
-                            self.binding_prev_mask = eff_mask;
-                            if newly_pressed != 0 {
-                                if let Some(phys_idx) = (0..16).find(|&b| (newly_pressed & (1u32 << b)) != 0) {
-                                    let mut cleared_old = Vec::new();
-                                    {
-                                        let mut g = lock_unpoisoned(&self.state);
-                                        for i in 0..16 {
-                                            if g.pad_map[i] == target_act && i != phys_idx {
-                                                g.pad_map[i] = 0;
-                                                st.pad_map[i] = 0;
-                                                cleared_old.push(i);
-                                            }
-                                        }
-                                        g.pad_map[phys_idx] = target_act;
-                                        g.last_log = Some(Notice::Mapping { label: Text::Button, from: phys_idx as usize, to: target_act as usize });
-                                        self.persist_ui_cfg(g);
-                                    }
-                                    st.pad_map[phys_idx] = target_act;
-                                    for i in cleared_old {
-                                        send_udp(DRIVER_PORT, &format!("MAP_BTN {} 0", i));
-                                    }
-                                    send_udp(DRIVER_PORT, &format!("MAP_BTN {} {}", phys_idx, target_act));
-                                    self.binding_vr_action = None;
-                                }
-                            }
+                        let eff_slot=if driver_current&&!matching{-1}else{local_slot};
+                        let eff_mask=if eff_slot>=0{local_mask}else{0};
+                        let escaped=ctx.input(|i|i.key_pressed(egui::Key::Escape));
+                        self.finish_pad_frame(&mut st,pad_current.as_ref(),escaped,Instant::now());
+                        // A pending capture remains tied to the exact observed
+                        // route; a held axis must first return to neutral.
+                        if let Some(sample)=pad_current.as_ref().filter(|sample|
+                            self.binding_route.as_ref()==Some(&sample.key)&&self.pad_map_work.is_none()){
+                            let plan=if let Some(vr)=self.binding_vr_axis {
+                                pad_route::axis_edge(&mut self.binding_axis_neutral,&local_axes)
+                                    .map(|physical|pad_route::Plan::Axis{vr,physical,invert:st.stick_axis_inv[vr]})
+                            } else if let Some(action)=self.binding_vr_action {
+                                pad_route::button_edge(&mut self.binding_prev_mask,eff_mask)
+                                    .map(|physical|pad_route::Plan::Button{physical,action})
+                            }else{None};
+                            if let Some(plan)=plan{self.begin_pad_capture(sample,plan,Instant::now());}
                         }
 
                         Self::card(ui, Text::ControllerXInputVirtualVRControllers.get(en), |ui| {
@@ -2938,13 +3724,19 @@ impl VRFusionApp {
                                 let slot_col = if eff_slot >= 0 { egui::Color32::from_rgb(52, 211, 153) } else { egui::Color32::from_rgb(251, 191, 36) };
                                 ui.label(egui::RichText::new(slot_txt).strong().color(slot_col));
                             });
+                            if !driver_current {Self::help(ui,Text::PadRouteOfflinePreview.get(en));}
+                            else if !matching {Self::help(ui,Text::PadRouteUnknown.get(en));}
                             ui.add_space(6.0);
                             ui.horizontal_wrapped(|ui| {
                                 Self::field_label(ui, Text::ControllerXInputSlot.get(en));
                                 for (val, name) in [(-1, Text::Auto.get(en)), (0, Text::Slot0.get(en)), (1, Text::Slot1.get(en)), (2, Text::Slot2.get(en)), (3, Text::Slot3.get(en))] {
-                                    if Self::choice(ui, st.xinput_slot == val, name).clicked() {
-                                        { let mut g = lock_unpoisoned(&self.state); g.xinput_slot = val; self.persist_ui_cfg(g); }
-                                        send_udp(DRIVER_PORT, &format!("SET_XINPUT_IDX {}", val));
+                                    if ui.add_enabled_ui(self.pad_map_work.is_none(),|ui|Self::choice(ui, st.xinput_slot == val, name)).inner.clicked() {
+                                        if val!=st.xinput_slot {
+                                            self.cancel_pad_binding();self.pad_route_probe.reset();pad_current=None;
+                                            st.xinput_slot=val;
+                                            { let mut g = lock_unpoisoned(&self.state); g.xinput_slot = val; self.persist_ui_cfg(g); }
+                                            send_udp(DRIVER_PORT, &format!("SET_XINPUT_IDX {}", val));
+                                        }
                                     }
                                 }
                             });
@@ -3007,7 +3799,8 @@ impl VRFusionApp {
                             });
                             ui.add_space(4.0);
                             ui.horizontal_wrapped(|ui| {
-                                if ui.button(Text::SwapStickAxesLR.get(en)).clicked() {
+                                if ui.add_enabled(self.pad_map_work.is_none(),egui::Button::new(Text::SwapStickAxesLR.get(en))).clicked() {
+                                    self.cancel_pad_binding();
                                     st.stick_axis_map.swap(0, 2);
                                     st.stick_axis_map.swap(1, 3);
                                     st.stick_axis_inv.swap(0, 2);
@@ -3025,7 +3818,8 @@ impl VRFusionApp {
                             });
                             ui.horizontal_wrapped(|ui| {
                                 Self::field_label(ui, Text::Presets.get(en));
-                                if ui.button(Text::Default.get(en)).clicked() {
+                                if ui.add_enabled(self.pad_map_work.is_none(),egui::Button::new(Text::Default.get(en))).clicked() {
+                                    self.cancel_pad_binding();
                                     let m = DEFAULT_PAD_MAP;
                                     { let mut g = lock_unpoisoned(&self.state); g.pad_map = m; self.persist_ui_cfg(g); }
                                     self.ui_cfg_dirty = false;
@@ -3033,7 +3827,8 @@ impl VRFusionApp {
                                     st.pad_map = m;
                                     for (i, &act) in m.iter().enumerate() { send_udp(DRIVER_PORT, &format!("MAP_BTN {} {}", i, act)); }
                                 }
-                                if ui.button(Text::VrchatDpadPreset.get(en)).clicked() {
+                                if ui.add_enabled(self.pad_map_work.is_none(),egui::Button::new(Text::VrchatDpadPreset.get(en))).clicked() {
+                                    self.cancel_pad_binding();
                                     let m = VRCHAT_DPAD_PAD_MAP;
                                     { let mut g = lock_unpoisoned(&self.state); g.pad_map = m; self.persist_ui_cfg(g); }
                                     self.ui_cfg_dirty = false;
@@ -3051,13 +3846,32 @@ impl VRFusionApp {
                                 ui.add_space(6.0);
                             }
 
+                            if self.pad_map_work.is_some(){Self::help(ui,Text::PadRouteApplying.get(en));}
+                            if let Some(feedback)=self.pad_map_feedback {
+                                let text=match feedback {
+                                    pad_route::Feedback::Applied=>Text::PadRouteApplied,pad_route::Feedback::AckNotSaved=>Text::PadRouteAckNotSaved,pad_route::Feedback::Stale=>Text::PadRouteStale,
+                                    pad_route::Feedback::Invalid=>Text::PadRouteInvalid,pad_route::Feedback::Unknown=>Text::PadRouteAckUnknown,
+                                    pad_route::Feedback::ObservedMatch=>Text::PadRouteObservedMatch,pad_route::Feedback::ObservedDifferent=>Text::PadRouteObservedDifferent,
+                                    pad_route::Feedback::Cancelled=>Text::PadRouteCancelled,
+                                };Self::help(ui,text.get(en));
+                            }
+                            if pad_current.is_none(){Self::help(ui,Text::PadRouteCaptureBlocked.get(en));}
                             let mut clear_phys: Option<usize> = None;
                             let mut axis_action: Option<(usize, i32, i32)> = None;
+                            let mut capture_clicked=false;
+                            let map_edit_allowed=self.pad_map_work.is_none();
+                            let capture_allowed=!escaped&&map_edit_allowed&&pad_current.as_ref().is_some_and(|sample|sample.current(Instant::now(),st.xinput_slot));
                             Self::responsive_columns(ui, Self::bounded_width(ui), 720.0, |ui, column| {
-                                Self::draw_vr_controller(ui, en, column == 0, &st.pad_map, eff_mask, &st.stick_axis_map, &st.stick_axis_inv, &local_axes, &mut self.binding_vr_axis, &mut axis_action, &mut self.binding_vr_action, &mut self.binding_prev_mask, &mut clear_phys);
+                                Self::draw_vr_controller(ui, en, column == 0, &st.pad_map, eff_mask, &st.stick_axis_map, &st.stick_axis_inv, &local_axes, &mut self.binding_vr_axis, &mut axis_action, &mut self.binding_vr_action, &mut self.binding_prev_mask, &mut clear_phys,
+                                    capture_allowed,map_edit_allowed,&mut capture_clicked);
                             });
 
+                            if capture_clicked {
+                                self.binding_route=pad_current.as_ref().map(|sample|sample.key.clone());
+                                self.binding_axis_neutral=false;self.pad_map_feedback=None;
+                            }
                             if let Some((vr_ax, p_ax, inv)) = axis_action {
+                                self.cancel_pad_binding();
                                 {
                                     let mut g = lock_unpoisoned(&self.state);
                                     g.stick_axis_map[vr_ax] = p_ax;
@@ -3068,6 +3882,7 @@ impl VRFusionApp {
                             }
 
                             if let Some(act_id_u) = clear_phys {
+                                self.cancel_pad_binding();
                                 let act_id = act_id_u as i32;
                                 let mut cleared = Vec::new();
                                 {
@@ -3088,7 +3903,7 @@ impl VRFusionApp {
 
                             ui.add_space(10.0);
                             ui.horizontal_wrapped(|ui| {
-                                if ui.add(egui::Button::new(Text::ResetBothControllers.get(en)).min_size(egui::vec2(320.0, 32.0))).clicked() {
+                                if ui.add_enabled(map_edit_allowed,egui::Button::new(Text::ResetBothControllers.get(en)).min_size(egui::vec2(320.0, 32.0))).clicked() {
                                     let snapshot = {
                                         let mut g = lock_unpoisoned(&self.state);
                                         apply_default_controller_layout(&mut g);
@@ -3101,8 +3916,7 @@ impl VRFusionApp {
                                     st.stick_axis_map = snapshot.stick_axis_map;
                                     st.stick_axis_inv = snapshot.stick_axis_inv;
                                     self.save_ui_cfg_now(&snapshot);
-                                    self.binding_vr_action = None;
-                                    self.binding_vr_axis = None;
+                                    self.cancel_pad_binding();
                                     send_udp(DRIVER_PORT, "RESET_MAP");
                                     for i in 0..4 {
                                         send_udp(DRIVER_PORT, &format!("MAP_AXIS {} {} 1", i, i));
@@ -3113,6 +3927,44 @@ impl VRFusionApp {
                     }
 
                     Tab::Kinect => {
+
+                        Self::card(ui, Text::KinectSensorSelectTitle.get(en), |ui| {
+                            use kinect_select::{State,Feedback};
+                            Self::help(ui,Text::KinectSensorSdkVisible.get(en));
+                            if let Some(snapshot)=self.kinect_select.snapshot(now).cloned() {
+                                let label=match snapshot.state {
+                                    State::Waiting=>Text::KinectSensorWaiting, State::Initializing=>Text::KinectSensorInitializing,
+                                    State::Active=>Text::KinectSensorActive, State::Unavailable=>Text::KinectSensorUnavailable,
+                                    State::Failed=>Text::KinectSensorFailed, State::Disconnected=>Text::KinectSensorDisconnected,
+                                    State::Stopped=>Text::KinectSensorStopped,
+                                };
+                                ui.label(label.get(en));
+                                if snapshot.state==State::Waiting {Self::help(ui, Text::KinectSensorChoiceHelp.get(en));}
+                                for (index,available) in snapshot.slots.iter().enumerate(){
+                                    let slot=(index+1) as u8;
+                                    let status=if *available {Text::KinectSensorReady} else {Text::KinectSensorNotReady};
+                                    ui.horizontal_wrapped(|ui|{
+                                        ui.label(format!("Kinect {slot} · {}",status.get(en)));
+                                        if snapshot.state==State::Active&&snapshot.selected==slot {ui.colored_label(Self::ACCENT,Text::KinectSensorActive.get(en));}
+                                        if snapshot.state==State::Waiting && ui.add_enabled(*available&&!self.kinect_select.busy()&&!self.preview,egui::Button::new(Text::KinectSensorChoose.get(en))).clicked(){self.kinect_select.choose(slot,now);}
+                                    });
+                                }
+                                if matches!(snapshot.state,State::Initializing|State::Active|State::Failed|State::Disconnected|State::Stopped){Self::help(ui,Text::KinectSensorRestart.get(en));}
+                                if let Some(slot)=self.kinect_select.confirm_slot(now) {
+                                    ui.label(format!("{} Kinect {slot}?",Text::KinectSensorConfirmPrompt.get(en)));
+                                    ui.horizontal_wrapped(|ui|{
+                                        if ui.add_enabled(self.kinect_select.can_submit(now)&&!self.preview,egui::Button::new(Text::KinectSensorConfirm.get(en))).clicked(){self.kinect_select.submit(DRIVER_PORT,now);}
+                                        if ui.button(Text::KinectSensorCancel.get(en)).clicked(){self.kinect_select.cancel();}
+                                    });
+                                }
+                            } else if driver_current {Self::help(ui,Text::KinectSensorUnknown.get(en));}
+                            else {Self::help(ui,Text::KinectSensorDriverOff.get(en));}
+                            if let Some(feedback)=self.kinect_select.feedback(){
+                                let text=match feedback{Feedback::Queued=>Text::KinectSensorQueued,Feedback::Stale=>Text::KinectSensorStale,Feedback::Locked=>Text::KinectSensorRestart,Feedback::Invalid=>Text::KinectSensorInvalid,Feedback::Unavailable=>Text::KinectSensorUnavailable,Feedback::Unknown=>Text::KinectSensorUnknownOutcome};ui.label(text.get(en));
+                            }else if self.kinect_select.busy(){ui.label(Text::KinectSensorSending.get(en));}
+                            if !sensor_controls_allowed {Self::help(ui,Text::KinectSensorControlsBlocked.get(en));}
+                        });
+                        Self::kinect_diag_card(ui,&mut self.kinect_diag,driver_current&&!self.preview,en,now);
                         if !self.preview && self.vrchat_probe.is_none() && self.vrchat_retry_at.is_none_or(|t| now >= t) {
                             match vrchat::Probe::start(now) {
                                 Some(probe) => {
@@ -3126,10 +3978,16 @@ impl VRFusionApp {
                         }
                         let result = self.vrchat_probe.as_mut().and_then(|probe| probe.poll(now));
                         Self::vrchat_card(ui, en, result, &st, now);
+                        let actions = FbtActions::at(st.driver_sample, now, self.preview, sensor_controls_allowed);
                         Self::card(ui, Text::FbtCalibrationTitle.get(en), |ui| {
                             use telemetry::FbtCalibration::*;
                             ui.label(Text::FbtDescription.get(en));
                             Self::help(ui, Text::FbtAvatarLimit.get(en));
+                            if ui.add_enabled(actions.release, egui::Button::new(Text::FbtFreezeRelease.get(en))).clicked() {
+                                let at=Instant::now();let scope=fbt_desktop::Scope::from_sample(st.driver_sample,self.kinect_select.snapshot(at),at);
+                                self.fbt_desktop.release(scope);
+                                send_udp(DRIVER_PORT, "FBT_FREEZE_RELEASE");
+                            }
                             if let Some((profile, status)) = st.driver_sample.and_then(|sample| sample.fbt_profile_at_poll(now)) {
                                 if self.fbt_last_profile != Some(profile) {
                                     self.fbt_last_profile = Some(profile);
@@ -3156,11 +4014,43 @@ impl VRFusionApp {
                                 ui.separator();ui.heading(Text::FbtFreezeTitle.get(en));ui.label(Text::FbtFreezeHelp.get(en));
                                 if let Some(f)=freeze {
                                     let label=match f.status {Freeze::Idle=>Text::FbtFreezeIdle,Freeze::Capturing=>Text::FbtFreezeCapturing,Freeze::Frozen=>Text::FbtFreezeActive,Freeze::Timeout=>Text::FbtFreezeTimeout,Freeze::Expired=>Text::FbtFreezeExpired};
-                                    if !frozen||f.desktop_locked||!f.desktop_ready {self.desktop_freeze_confirm=false;}
                                     if f.desktop_locked {ui.colored_label(egui::Color32::RED,Text::FbtDesktopActive.get(en));}
-                                    if frozen&&!f.desktop_locked {ui.label(Text::FbtDesktopWarning.get(en));ui.add_enabled(f.desktop_ready&&!self.preview,egui::Checkbox::new(&mut self.desktop_freeze_confirm,Text::FbtDesktopConfirm.get(en)));
-                                        if ui.add_enabled(f.desktop_ready&&self.desktop_freeze_confirm&&!self.preview,egui::Button::new(Text::FbtDesktopLock.get(en))).clicked(){send_udp(DRIVER_PORT,"FBT_FREEZE_DESKTOP CONFIRM_HEADSET_REMOVED");self.desktop_freeze_confirm=false;}
-                                        if !f.desktop_ready {Self::help(ui, Text::FbtDesktopMissing.get(en));}}
+                                    if frozen && !f.desktop_locked {
+                                        ui.label(Text::FbtDesktopWarning.get(en));
+                                        let (scope,at)={
+                                            let shared=lock_unpoisoned(&self.state);let at=Instant::now();
+                                            let scope=if actions.desktop_id.is_some()&&focused_now&&!closing&&!self.preview&&ui.is_enabled(){
+                                                fbt_desktop::Scope::from_sample(shared.driver_sample,self.kinect_select.snapshot(at),at)
+                                                    .filter(|_|FbtActions::at(shared.driver_sample,at,false,true).desktop_id==actions.desktop_id)
+                                            }else{None};(scope,at)
+                                        };
+                                        let mut checked=self.fbt_desktop.checked(scope.as_ref(),at);
+                                        let checkbox=ui.add_enabled(self.fbt_desktop.ready(scope.as_ref(),at),
+                                            egui::Checkbox::new(&mut checked,Text::FbtDesktopConfirm.get(en)));
+                                        let visible=ui.is_rect_visible(checkbox.rect)&&scope.is_some();
+                                        if visible&&checkbox.changed(){self.fbt_desktop.change_confirmation(scope.as_ref().unwrap(),at,checked);}
+                                        let scope=scope.filter(|_|visible);desktop_seen=scope.is_some();
+                                        self.fbt_desktop.reconcile(scope.clone(),DRIVER_PORT,&self.state,Instant::now());
+                                        let lock_at=Instant::now();
+                                        if ui.add_enabled(self.fbt_desktop.can_submit(scope.as_ref(),lock_at),egui::Button::new(Text::FbtDesktopLock.get(en))).clicked(){
+                                            if let Some(scope)=scope.as_ref(){self.fbt_desktop.submit(scope,DRIVER_PORT,&self.state,Instant::now());}
+                                        }
+                                        if let Some(feedback)=self.fbt_desktop.feedback(){
+                                            use fbt_desktop::Feedback::*;
+                                            ui.label(match (feedback,en){
+                                                (Accepted,true)=>"Desktop lock acknowledged; check the current status.",
+                                                (Accepted,false)=>"Команда фиксации подтверждена; проверь текущий статус.",
+                                                (Stale,true)=>"Snapshot changed; confirm again.", (Stale,false)=>"Снимок изменился; подтверди снова.",
+                                                (Unavailable,true)=>"Desktop lock unavailable.", (Unavailable,false)=>"Фиксация недоступна.",
+                                                (Unknown,true)=>"Lock outcome unknown; check status before trying again.",
+                                                (Unknown,false)=>"Результат фиксации неизвестен; проверь статус перед новой попыткой.",
+                                            });
+                                        }else if self.fbt_desktop.busy(){ui.label(if en{"Waiting for desktop lock reply…"}else{"Ожидание ответа фиксации…"});}
+                                        else if f.desktop_ready&&!self.fbt_desktop.ready(scope.as_ref(),Instant::now()){
+                                            Self::help(ui,if en{"Current V2 desktop snapshot proof required; older drivers are not used automatically."}else{"Требуется актуальное подтверждение снимка V2; старый протокол автоматически не используется."});
+                                        }
+                                        if !f.desktop_ready {Self::help(ui, Text::FbtDesktopMissing.get(en));}
+                                    }
                                     if frozen {ui.colored_label(egui::Color32::YELLOW,egui::RichText::new(label.get(en)).strong());} else {ui.label(label.get(en));}
                                     if freeze_busy {
                                         let seconds=f.left.as_secs();
@@ -3168,23 +4058,22 @@ impl VRFusionApp {
                                         if frozen&&f.left<Duration::from_secs(30) {ui.colored_label(egui::Color32::YELLOW,Text::FbtFreezeEnding.get(en));}
                                     }
                                     ui.horizontal_wrapped(|ui| {
-                                        if ui.add_enabled(!self.preview&&!sampling&&!freeze_busy,egui::Button::new(Text::FbtFreezeStart.get(en))).clicked(){send_udp(DRIVER_PORT,"FBT_FREEZE_CAPTURE");}
-                                        if ui.add_enabled(!self.preview&&!sampling&&!freeze_busy,egui::Button::new(Text::FbtFreezeCaptureAll.get(en))).clicked(){send_udp(DRIVER_PORT,"FBT_FREEZE_CAPTURE_ALL");}
-                                        if ui.add_enabled(!self.preview&&freeze_busy,egui::Button::new(Text::FbtFreezeRelease.get(en))).clicked(){send_udp(DRIVER_PORT,"FBT_FREEZE_RELEASE");}
-                                        if ui.add_enabled(!self.preview&&frozen,egui::Button::new(Text::FbtFreezeRenew.get(en))).clicked(){send_udp(DRIVER_PORT,"FBT_FREEZE_RENEW");}
+                                        if ui.add_enabled(actions.start,egui::Button::new(Text::FbtFreezeStart.get(en))).clicked(){send_udp(DRIVER_PORT,"FBT_FREEZE_CAPTURE");}
+                                        if ui.add_enabled(actions.start,egui::Button::new(Text::FbtFreezeCaptureAll.get(en))).clicked(){send_udp(DRIVER_PORT,"FBT_FREEZE_CAPTURE_ALL");}
+                                        if ui.add_enabled(actions.renew,egui::Button::new(Text::FbtFreezeRenew.get(en))).clicked(){send_udp(DRIVER_PORT,"FBT_FREEZE_RENEW");}
                                     });
-                                } else {self.desktop_freeze_confirm=false;Self::help(ui, Text::FbtFreezeUnavailable.get(en));if ui.add_enabled(!self.preview,egui::Button::new(Text::FbtFreezeRelease.get(en))).clicked(){send_udp(DRIVER_PORT,"FBT_FREEZE_RELEASE");}}
+                                } else {Self::help(ui, Text::FbtFreezeUnavailable.get(en));}
                                 ui.separator();
                                 ui.horizontal_wrapped(|ui| {
-                                    if ui.add_enabled(!sampling && !freeze_busy && !self.preview, egui::Button::new(Text::FbtAuto.get(en))).clicked() {
+                                    if ui.add_enabled(actions.start, egui::Button::new(Text::FbtAuto.get(en))).clicked() {
                                         self.fbt_draft = None;
                                         send_udp(DRIVER_PORT, "FBT_AUTO");
                                     }
-                                    if ui.add_enabled(sampling && !self.preview, egui::Button::new(Text::FbtCancel.get(en))).clicked() {
+                                    if ui.add_enabled(actions.cancel, egui::Button::new(Text::FbtCancel.get(en))).clicked() {
                                         self.fbt_draft = None;
                                         send_udp(DRIVER_PORT, "FBT_CANCEL");
                                     }
-                                    if ui.add_enabled(!manual_busy && !self.preview, egui::Button::new(Text::FbtReset.get(en))).clicked() {
+                                    if ui.add_enabled(actions.profile, egui::Button::new(Text::FbtReset.get(en))).clicked() {
                                         self.fbt_draft = Some([0; 8]);
                                         send_udp(DRIVER_PORT, "FBT_RESET");
                                     }
@@ -3200,7 +4089,7 @@ impl VRFusionApp {
                                     Self::help(ui, Text::FbtAvatarInvalid.get(en));
                                 }
                                 if avatar_fit.is_none() { Self::help(ui, Text::FbtAvatarDriverUnavailable.get(en)); }
-                                if ui.add_enabled(!sampling && !freeze_busy && !self.preview && avatar_fit.is_some() && code.is_some(), egui::Button::new(Text::FbtAvatarAuto.get(en))).clicked() {
+                                if ui.add_enabled(actions.start && avatar_fit.is_some() && code.is_some(), egui::Button::new(Text::FbtAvatarAuto.get(en))).clicked() {
                                     if let Some(code) = code { send_udp(DRIVER_PORT, &format!("FBT_AUTO_AVATAR {}",code)); self.fbt_draft=None; }
                                 }
                                 if let Some((true,error,_))=avatar_fit.filter(|_| matches!(status,Ready|FitLimited|BadFit)) {
@@ -3229,7 +4118,7 @@ impl VRFusionApp {
                                 });
                                 self.fbt_draft = Some(draft);
                                 ui.horizontal_wrapped(|ui| {
-                                    if ui.add_enabled(!manual_busy && !self.preview && draft != profile, egui::Button::new(Text::FbtApply.get(en))).clicked() {
+                                    if ui.add_enabled(actions.profile && draft != profile, egui::Button::new(Text::FbtApply.get(en))).clicked() {
                                         let values = draft.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(",");
                                         send_udp(DRIVER_PORT, &format!("SET_FBT_PROFILE {}", values));
                                     }
@@ -3284,20 +4173,53 @@ impl VRFusionApp {
                                 if !valid {ui.colored_label(egui::Color32::YELLOW,Text::FbtXyzInvalid.get(en));}
                                 self.fbt_xyz_draft=Some(draft);
                                 ui.horizontal_wrapped(|ui| {
-                                    if ui.add_enabled(!self.preview && !xyz_busy && valid && draft!=confirmed,egui::Button::new(Text::FbtXyzApply.get(en))).clicked() {
+                                    if ui.add_enabled(actions.xyz && valid && draft!=confirmed,egui::Button::new(Text::FbtXyzApply.get(en))).clicked() {
                                         send_udp(DRIVER_PORT,&format!("SET_FBT_OFFSETS {}",telemetry::format_fbt_offsets(&draft)));
                                     }
-                                    if ui.add_enabled(!self.preview&&!xyz_busy,egui::Button::new(Text::FbtXyzReset.get(en))).clicked() {
+                                    if ui.add_enabled(actions.xyz,egui::Button::new(Text::FbtXyzReset.get(en))).clicked() {
                                         self.fbt_xyz_draft=Some([[0;3];8]);send_udp(DRIVER_PORT,"RESET_FBT_OFFSETS");
                                     }
                                     if ui.button(Text::FbtReload.get(en)).clicked(){self.fbt_xyz_draft=Some(confirmed);}
                                 });
                             } else { self.fbt_xyz_last=None;self.fbt_xyz_draft=None;Self::help(ui, Text::FbtXyzUnavailable.get(en)); }
                         });
+                        Self::card(ui, if en{"Frozen FBT preview"}else{"Предпросмотр замороженных FBT"},|ui|{
+                            ui.label(if en{"Compare combined drafts against saved settings on one frozen snapshot. Read-only; does not apply or renew tracking."}else{"Сравнение обоих черновиков с сохранёнными параметрами по одному замороженному снимку. Без применения и продления заморозки."});
+                            let key=st.driver_sample.and_then(|sample|{
+                                let f=sample.fbt_freeze_at_poll(now)?;
+                                if !st.driver_ok||f.status!=telemetry::FbtFreezeStatus::Frozen||f.left.is_zero(){return None;}
+                                let (saved,cal)=sample.fbt_profile_at_poll(now)?;
+                                if cal==telemetry::FbtCalibration::Sampling{return None;}
+                                let (saved_xyz,xyz)=sample.fbt_offsets_at_poll(now)?;
+                                if xyz==telemetry::FbtXyzStatus::InvalidSaved||xyz==telemetry::FbtXyzStatus::SaveError{return None;}
+                                let draft=self.fbt_draft.unwrap_or(saved);
+                                let draft_xyz=self.fbt_xyz_draft.unwrap_or(saved_xyz);
+                                telemetry::valid_fbt_offsets(&draft_xyz).then_some(fbt_preview::Key{id:f.id?,saved,saved_xyz,draft,draft_xyz})
+                            });
+                            let result=self.frozen_preview.poll(key,now);
+                            if ui.add_enabled(!self.preview&&key.is_some()&&!self.frozen_preview.busy(),egui::Button::new(if en{"Compare drafts"}else{"Сравнить черновики"})).clicked(){
+                                if let Some(k)=key{self.frozen_preview.start(k,DRIVER_PORT);}
+                            }
+                            if let Some(Some(rows))=result{
+                                let labels=[Text::FbtWaist,Text::FbtChest,Text::FbtLeftFoot,Text::FbtRightFoot,Text::FbtLeftKnee,Text::FbtRightKnee,Text::FbtLeftArm,Text::FbtRightArm];
+                                egui::Grid::new("frozen_fbt_preview").striped(true).show(ui,|ui|{
+                                    for (i,(mm,angle)) in rows.into_iter().enumerate(){
+                                        ui.label(labels[i].get(en));
+                                        ui.monospace(format!("{mm} mm / {:.1}°",angle as f32/10.0));
+                                        if key.is_some_and(|k|(k.saved[i]==0)!=(k.draft[i]==0)){
+                                            ui.colored_label(egui::Color32::YELLOW,if en{"Orientation mode changes"}else{"Смена режима ориентации"});
+                                        }
+                                        ui.end_row();
+                                    }
+                                });
+                            }else if result==Some(None){
+                                ui.label(if en{"Preview unavailable; compare again on active freeze."}else{"Предпросмотр недоступен; повтори сравнение при активной заморозке."});
+                            }
+                        });
                         Self::card(ui, Text::Kinect360FullBodyTracking.get(en), |ui| {
                             ui.horizontal_wrapped(|ui| {
                                 let mode_lbl = if st.kinect_seated { Text::ModeSeated.get(en) } else { Text::ModeStandingFullBody.get(en) };
-                                if ui.button(mode_lbl).clicked() {
+                                if ui.add_enabled(sensor_controls_allowed,egui::Button::new(mode_lbl)).clicked() {
                                     st.kinect_seated = !st.kinect_seated;
                                     { let mut g = lock_unpoisoned(&self.state); g.kinect_seated = st.kinect_seated; self.persist_ui_cfg(g); }
                                     send_udp(DRIVER_PORT, &format!("SET_KINECT_SEATED {}", if st.kinect_seated { 1 } else { 0 }));
@@ -3309,13 +4231,13 @@ impl VRFusionApp {
                                     send_udp(DRIVER_PORT, &format!("SET_KINECT_MIRROR {}", if st.kinect_mirror { 1 } else { 0 }));
                                 }
                                 let at_lbl = if st.kinect_auto_tilt { Text::AutoFocusON.get(en) } else { Text::AutoFocusOFF.get(en) };
-                                if ui.button(at_lbl).clicked() {
+                                if ui.add_enabled(sensor_controls_allowed,egui::Button::new(at_lbl)).clicked() {
                                     st.kinect_auto_tilt = !st.kinect_auto_tilt;
                                     { let mut g = lock_unpoisoned(&self.state); g.kinect_auto_tilt = st.kinect_auto_tilt; self.persist_ui_cfg(g); }
                                     send_udp(DRIVER_PORT, &format!("SET_KINECT_AUTO_TILT {}", if st.kinect_auto_tilt { 1 } else { 0 }));
                                 }
                                 let lk_lbl = if st.kinect_motor_locked { Text::MotorLocked.get(en) } else { Text::MotorUnlocked.get(en) };
-                                if ui.button(lk_lbl).clicked() {
+                                if ui.add_enabled(sensor_controls_allowed,egui::Button::new(lk_lbl)).clicked() {
                                     st.kinect_motor_locked = !st.kinect_motor_locked;
                                     { let mut g = lock_unpoisoned(&self.state); g.kinect_motor_locked = st.kinect_motor_locked; self.persist_ui_cfg(g); }
                                     send_udp(DRIVER_PORT, &format!("SET_KINECT_MOTOR_LOCK {}", if st.kinect_motor_locked { 1 } else { 0 }));
@@ -3337,7 +4259,7 @@ impl VRFusionApp {
                             st.tilt_target = st.tilt_target.clamp(KINECT_TILT_MIN, KINECT_TILT_MAX);
                             ui.horizontal_wrapped(|ui| {
                                 ui.label(if st.driver_ok { format!("{}: {:+}°", Text::MotorTilt.get(en), st.kinect_tilt) } else { Text::MotorTiltNoData.get(en).into() });
-                                let tilt_resp = ui.add_enabled(!st.kinect_motor_locked, egui::Slider::new(&mut st.tilt_target, KINECT_TILT_MIN..=KINECT_TILT_MAX));
+                                let tilt_resp = ui.add_enabled(sensor_controls_allowed&&!st.kinect_motor_locked, egui::Slider::new(&mut st.tilt_target, KINECT_TILT_MIN..=KINECT_TILT_MAX));
                                 self.tilt_dragging = tilt_resp.dragged() || tilt_resp.is_pointer_button_down_on();
                                 if tilt_resp.changed() {
                                     st.tilt_target = st.tilt_target.clamp(KINECT_TILT_MIN, KINECT_TILT_MAX);
@@ -3345,19 +4267,19 @@ impl VRFusionApp {
                                     self.tilt_hold_until = Some(now + Duration::from_secs(3));
                                     send_udp(DRIVER_PORT, &kinect_tilt_command(st.tilt_target));
                                 }
-                                if ui.add_enabled(!st.kinect_motor_locked, egui::Button::new("▲ +5°")).clicked() {
+                                if ui.add_enabled(sensor_controls_allowed&&!st.kinect_motor_locked, egui::Button::new("▲ +5°")).clicked() {
                                     st.tilt_target = (st.tilt_target + 5).clamp(KINECT_TILT_MIN, KINECT_TILT_MAX);
                                     lock_unpoisoned(&self.state).tilt_target = st.tilt_target;
                                     self.tilt_hold_until = Some(now + Duration::from_secs(3));
                                     send_udp(DRIVER_PORT, &kinect_tilt_command(st.tilt_target));
                                 }
-                                if ui.add_enabled(!st.kinect_motor_locked, egui::Button::new("▼ -5°")).clicked() {
+                                if ui.add_enabled(sensor_controls_allowed&&!st.kinect_motor_locked, egui::Button::new("▼ -5°")).clicked() {
                                     st.tilt_target = (st.tilt_target - 5).clamp(KINECT_TILT_MIN, KINECT_TILT_MAX);
                                     lock_unpoisoned(&self.state).tilt_target = st.tilt_target;
                                     self.tilt_hold_until = Some(now + Duration::from_secs(3));
                                     send_udp(DRIVER_PORT, &kinect_tilt_command(st.tilt_target));
                                 }
-                                if ui.add_enabled(!st.kinect_motor_locked, egui::Button::new(Text::Level0.get(en))).clicked() {
+                                if ui.add_enabled(sensor_controls_allowed&&!st.kinect_motor_locked, egui::Button::new(Text::Level0.get(en))).clicked() {
                                     st.tilt_target = 0;
                                     lock_unpoisoned(&self.state).tilt_target = 0;
                                     self.tilt_hold_until = Some(now + Duration::from_secs(3));
@@ -3376,7 +4298,7 @@ impl VRFusionApp {
                                     send_udp(DRIVER_PORT, &format!("SET_CENTER_Z {:.2}", cz));
                                 }
                                 if r.drag_stopped() { self.flush_dirty_cfg(true, now); }
-if ui.button(Text::SetCurrentAsCenter.get(en)).clicked() {
+if ui.add_enabled(sensor_controls_allowed,egui::Button::new(Text::SetCurrentAsCenter.get(en))).clicked() {
                                     send_udp(DRIVER_PORT, "RECENTER_KINECT");
                                 }
                             });
@@ -3392,10 +4314,24 @@ if ui.button(Text::SetCurrentAsCenter.get(en)).clicked() {
                                     { let mut g = lock_unpoisoned(&self.state); g.auto_yaw_fix = st.auto_yaw_fix; self.persist_ui_cfg(g); }
                                     send_udp(DRIVER_PORT, &format!("SET_AUTO_YAW_FIX {}", if st.auto_yaw_fix { 1 } else { 0 }));
                                 }
+                                let neutral_ready = sensor_controls_allowed && !self.preview && st.auto_yaw_fix && st.driver_ok &&
+                                    st.kinect_tracking && !st.facing_back && self.measured_action_permit(&st,now).is_some() &&
+                                    st.driver_sample.is_some_and(|sample| sample.yaw_neutral_ready(now));
+                                if ui.add_enabled(neutral_ready, egui::Button::new(Text::ConfirmYawNeutral.get(en))).clicked() {
+                                    // Timestamp the actual explicit click. The driver uses the same
+                                    // Windows monotonic clock and rejects a delayed/duplicate click.
+                                    let click_now=Instant::now();
+                                    if let Some(permit)=self.measured_action_permit(&st,click_now){
+                                        if st.driver_sample.is_some_and(|sample|sample.yaw_neutral_ready(click_now)){
+                                            let click_ms = unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() };
+                                            send_udp_guarded(DRIVER_PORT,&format!("CONFIRM_YAW_NEUTRAL {click_ms}"),&permit);
+                                        }
+                                    }
+                                }
                                 if ui.button(Text::ResetYawFix.get(en)).clicked() {
                                     send_udp(DRIVER_PORT, "RESET_YAW_FIX");
                                 }
-                                let yaw_status = if st.kinect_tracking && st.imu_alive {
+                                let yaw_status = if st.kinect_tracking && st.driver_sample.is_some_and(|sample|sample.imu_reported_age_current(now)) {
                                     format!("{:+.1}° · {}", st.yaw_fix_deg, if st.facing_back { Text::FacingAwayFromKinect.get(en) } else { Text::FacingKinect.get(en) })
                                 } else {
                                     Text::NoYawCorrectionData.get(en).into()
@@ -3403,6 +4339,7 @@ if ui.button(Text::SetCurrentAsCenter.get(en)).clicked() {
                                 ui.label(egui::RichText::new(yaw_status).size(14.0).color(egui::Color32::from_rgb(148, 163, 184)));
                             });
 
+                            ui.label(egui::RichText::new(Text::YawNeutralHelp.get(en)).color(Self::MUTED));
                             ui.add_space(8.0);
                             ui.horizontal_wrapped(|ui| {
                                 ui.label(format!("{}: {:+.2} {}", Text::FloorOffset.get(en), st.kinect_height, Text::M.get(en)));
@@ -3448,11 +4385,13 @@ if ui.button(Text::SetCurrentAsCenter.get(en)).clicked() {
                             ui.horizontal_wrapped(|ui| {
                                 Self::field_label(ui, Text::UseKinectOnThePhoneDisplay.get(en));
                                 for (m, name) in cam_names.iter().enumerate() {
-                                    if Self::choice(ui, st.cam_mode == m as i32, *name).clicked() {
+                                    if ui.add_enabled_ui(sensor_controls_allowed || m==0,|ui|Self::choice(ui, st.cam_mode == m as i32, *name)).inner.clicked() {
                                         st.cam_mode = m as i32;
                                         { let mut g = lock_unpoisoned(&self.state); g.cam_mode = m as i32; self.persist_ui_cfg(g); }
                                         send_udp(DRIVER_PORT, &format!("SET_CAM_MODE {}", m));
-                                        send_phone_cmd(&st.phone_ip, &format!("SET_CAM_MODE {}", m));
+                                        if !st.phone_ip.is_empty()&&!self.send_phone_setting(&st,&format!("SET_CAM_MODE {}",m),true){
+                                            lock_unpoisoned(&self.state).last_log=Some(Notice::Message(Text::PhoneSettingSkipped));
+                                        }
                                     }
                                 }
                             });
@@ -3491,7 +4430,7 @@ if ui.button(Text::SetCurrentAsCenter.get(en)).clicked() {
                                     { let mut g = lock_unpoisoned(&self.state); g.cam_vr = false; self.persist_ui_cfg(g); }
                                     send_udp(OVERLAY_PORT, "CAM_VR=0");
                                 }
-                                if Self::choice(ui, st.cam_vr, Text::ON.get(en)).clicked() {
+                                if ui.add_enabled_ui(sensor_controls_allowed,|ui|Self::choice(ui, st.cam_vr, Text::ON.get(en))).inner.clicked() {
                                     st.cam_vr = true;
                                     { let mut g = lock_unpoisoned(&self.state); g.cam_vr = true; self.persist_ui_cfg(g); }
                                     send_udp(OVERLAY_PORT, "CAM_VR=1");
@@ -3516,14 +4455,16 @@ if ui.button(Text::SetCurrentAsCenter.get(en)).clicked() {
             });
         });
 
+        if !desktop_seen{self.fbt_desktop.cancel();}
         if self.preview { return; }
         // Persist window size, position, and maximized state
         let win_rect = ctx.input(|i| i.viewport().inner_rect);
         let win_max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
         let close_req = ctx.input(|i| i.viewport().close_requested());
+        if close_req { self.revoke_optics(); }
         let phone = lock_unpoisoned(&self.state).phone_ip.clone();
         for slot in 0..5 {
-            if let Some(cmd) = self.optics_pending.take(slot, &phone, now, close_req) { send_phone_cmd(&phone, &cmd); }
+            if let Some((cmd, permit)) = self.optics_pending.take(slot, &phone, now, false) { send_phone_cmd_guarded(&phone, &cmd, &permit); }
         }
         self.flush_dirty_cfg(close_req, now);
         if let Some(r) = win_rect {
@@ -3591,6 +4532,212 @@ fn main() -> eframe::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const FBT_PROFILE: &str = "FBT_PROFILE=10,20,30,40,50,60,70,80;FBT_CAL=ready";
+    const FBT_XYZ: &str = "FBT_OFFSETS_CM=0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0;FBT_XYZ_STATUS=saved";
+    const FBT_FROZEN: &str = "FBT_FREEZE=frozen;FBT_FREEZE_SAMPLES=24;FBT_FREEZE_LEFT_MS=1200";
+    const FBT_DESKTOP: &str = "FBT_FREEZE_ID=7;FBT_DESKTOP_READY=1;FBT_DESKTOP_LOCKED=0";
+
+    #[test]
+    fn fbt_actions_recover_without_enabling_mutations_on_uncertain_status() {
+        let now = Instant::now();
+        let recovery = FbtActions { release: true, ..Default::default() };
+        let sample = |fields: &str| DriverSample::parse(&format!("{FBT_PROFILE};{FBT_XYZ};{fields}"), now);
+        let actions = |fields: &str| FbtActions::at(Some(sample(fields)), now, false, true);
+        let idle = "FBT_FREEZE=idle;FBT_FREEZE_SAMPLES=0;FBT_FREEZE_LEFT_MS=0";
+        let capture = "FBT_FREEZE=capturing;FBT_FREEZE_SAMPLES=0;FBT_FREEZE_LEFT_MS=15000";
+        for fields in [idle, capture, FBT_FROZEN] {
+            for field in fields.split(';') {
+                let key = field.split_once('=').unwrap().0;
+                for extra in [field, key, "FBT_FREEZE=idle", "FBT_FREEZE=capturing", " FBT_FREEZE=frozen"] {
+                    for body in [format!("{extra};{fields}"), format!("{fields};{extra}")] {
+                        assert_eq!(sample(&body).freeze_control(now), Some(telemetry::FreezeControl::Unknown), "{body}");
+                        assert_eq!(actions(&body), recovery, "{body}");
+                    }
+                }
+            }
+        }
+        for fields in ["", "FBT_FREEZE=idle", "FBT_FREEZE=bogus;FBT_FREEZE_SAMPLES=0;FBT_FREEZE_LEFT_MS=0",
+                       "FBT_FREEZE=frozen;FBT_FREEZE_SAMPLES=0;FBT_FREEZE_LEFT_MS=15",
+                       "FBT_FREEZE=frozen;FBT_FREEZE_SAMPLES=24;FBT_FREEZE_LEFT_MS=0",
+                       "FBT_FREEZE=capturing;FBT_FREEZE_SAMPLES=1;FBT_FREEZE_LEFT_MS=0",
+                       "FBT_FREEZE=capturing;FBT_FREEZE_SAMPLES=1;FBT_FREEZE_LEFT_MS=15001",
+                       "FBT_FREEZE=idle;FBT_FREEZE_SAMPLES=+0;FBT_FREEZE_LEFT_MS=0",
+                       "FBT_FREEZE=idle;FBT_FREEZE_SAMPLES=0;FBT_FREEZE_LEFT_MS=0;FBT_FREEZE_ID=7",
+                       "FBT_FREEZE=idle;FBT_FREEZE_SAMPLES=1;FBT_FREEZE_LEFT_MS=0",
+                       "FBT_FREEZE=idle;FBT_FREEZE_SAMPLES=0;FBT_FREEZE_LEFT_MS=5"] {
+            assert_eq!(sample(fields).freeze_control(now), Some(telemetry::FreezeControl::Unknown), "{fields}");
+            assert_eq!(actions(fields), recovery, "{fields}");
+        }
+        assert_eq!(sample(capture).freeze_control(now), Some(telemetry::FreezeControl::Capturing));
+        assert_eq!(actions(capture), recovery);
+        assert_eq!(actions(idle), FbtActions { start:true, profile:true, xyz:true, ..Default::default() });
+        for state in ["timeout", "expired"] {
+            assert_eq!(actions(&idle.replace("idle", state)), actions(idle));
+        }
+        let manual = FbtActions { profile:true, xyz:true, renew:true, release:true, ..Default::default() };
+        assert_eq!(actions(FBT_FROZEN), manual); // legacy, no ID
+        let live = sample(&format!("{FBT_FROZEN};{FBT_DESKTOP}"));
+        assert_eq!(live.freeze_control(now + Duration::from_millis(1199)), Some(telemetry::FreezeControl::Frozen));
+        assert_eq!(live.freeze_control(now + Duration::from_millis(1200)), Some(telemetry::FreezeControl::Unknown));
+        assert_eq!(live.fbt_freeze_at_poll(now + Duration::from_millis(1200)).unwrap().id, Some(7));
+        assert_eq!(FbtActions::at(Some(live), now, false, true), FbtActions { desktop_id:Some(7), ..manual });
+        assert_eq!(FbtActions::at(Some(live), now, false, false), recovery);
+        assert_eq!(FbtActions::at(Some(live), now + Duration::from_millis(1200), false, true), recovery);
+        assert_eq!(FbtActions::at(Some(live), now + Duration::from_secs(2), false, true), FbtActions::default());
+        assert_eq!(FbtActions::at(Some(live), now, true, true), FbtActions::default());
+        assert_eq!(FbtActions::at(None, now, false, true), FbtActions::default());
+        let no_profile = DriverSample::parse(&format!("{FBT_FROZEN};{FBT_DESKTOP}"), now);
+        assert_eq!(FbtActions::at(Some(no_profile), now, false, true), recovery);
+        let sampling = DriverSample::parse(&FBT_PROFILE.replace("ready", "sampling"), now);
+        assert_eq!(FbtActions::at(Some(sampling), now, false, false),
+                   FbtActions { cancel:true, release:true, ..Default::default() });
+    }
+
+    #[test]
+    fn fbt_desktop_actions_require_valid_id_and_desktop_fields() {
+        let now = Instant::now();
+        for fields in ["FBT_DESKTOP_READY=1", "FBT_DESKTOP_READY=0;FBT_DESKTOP_LOCKED=1",
+                       "FBT_DESKTOP_READY=1;FBT_DESKTOP_LOCKED=0", "FBT_DESKTOP_READY=1;FBT_DESKTOP_LOCKED=1",
+                       "FBT_FREEZE_ID=+7;FBT_DESKTOP_READY=1;FBT_DESKTOP_LOCKED=0",
+                       "FBT_DESKTOP_READY=0;FBT_FREEZE_ID=7;FBT_DESKTOP_READY=1;FBT_DESKTOP_LOCKED=0"] {
+            let sample = DriverSample::parse(&format!("{FBT_PROFILE};{FBT_FROZEN};{fields}"), now);
+            assert_eq!(FbtActions::at(Some(sample), now, false, true).desktop_id, None);
+        }
+
+    }
+
+    #[test]
+    fn pad_explicit_escape_and_tab_exit_win_before_ready_ack_publication() {
+        let now=Instant::now();
+        let mut app=offline_test_app(Path::new("synthetic-no-writes"));
+        app.tab=Tab::Controller;
+        let mut st=AppState::default();let original=st.pad_map;
+        let (sample,work)=pad_route::Work::fixture_ready_ack(now,pad_route::Plan::Button{physical:0,action:12});
+        app.pad_map_work=Some(work);
+        app.finish_pad_frame(&mut st,Some(&sample),true,now);
+        assert_eq!(st.pad_map,original);
+        assert_eq!(lock_unpoisoned(&app.state).pad_map,original);
+        assert_eq!(app.pad_map_feedback,Some(pad_route::Feedback::AckNotSaved));
+        let (sample,work)=pad_route::Work::fixture_ready_ack(now,pad_route::Plan::Button{physical:0,action:12});
+        let mut current=Some(sample.clone());app.pad_map_work=Some(work);
+        app.select_tab(Tab::Dashboard,&mut current);
+        assert!(current.is_none()&&app.tab==Tab::Dashboard);
+        // Even a previously held sample cannot revive the canceled worker.
+        app.poll_pad_capture(&mut st,Some(&sample),now);
+        assert_eq!(st.pad_map,original);
+        assert_eq!(lock_unpoisoned(&app.state).pad_map,original);
+        assert_eq!(app.pad_map_feedback,Some(pad_route::Feedback::AckNotSaved));
+    }
+
+    const KINECT_DIAG_FIXTURE:&str=concat!(
+        "KINECT_DIAG_V1:INIT=starting;ENABLE=not_attempted;CONNECTION=unknown;ACQUIRE=none;SELECT=waiting;LAST_OUTCOME=none;TERMINAL=none",
+        ";LAST_TRACKED=-1;LAST_POSITION_ONLY=-1;LAST_INVALID_ID=-1;LAST_MATCHES=-1;FBT_MASK_FRESH=0;POLL_AGE_MS=19000;FRAME_AGE_MS=99999;ACCEPT_AGE_MS=99999",
+        ";FRAMES=0;WAIT_TIMEOUT=0;WAIT_FAILED=0;READ_FAILED=0;ENABLE_FAILED=0;SELECTED=0;EMPTY=0;AMBIGUOUS=0;INVALID_ID=0;FOREIGN=0;DUPLICATE=0;INVALID_CLOCK=0;BLOCKED=0",
+        ";PHASE=initialize_full;PHASE_STATUS=entering;PHASE_AGE_MS=18000;PHASE_UPDATE_AGE_MS=18000;PHASE_CALLS=19;PHASE_LAST_ERROR=none;PHASE_LAST_ERROR_AGE_MS=99999");
+    #[test]
+    fn kinect_diagnostic_ui_one_shot_stale_and_late_reply() {
+        let now=Instant::now();
+        let sample=kinect_diag::KinectDiagSample::parse(KINECT_DIAG_FIXTURE,now,now).unwrap();
+        let mut probe=KinectDiagProbe::default();
+        probe.request_with(false,||panic!("disabled request must not run"));
+        assert!(probe.pending.is_none());
+        let (tx,rx)=mpsc::channel();
+        probe.pending=Some(rx);tx.send(Some(sample)).unwrap();
+        probe.reconcile(true,None,now);
+        assert!(probe.current(now).is_some() && probe.pending.is_none());
+        for en in [false,true] {
+            let ctx=egui::Context::default();
+            let output=ctx.run(egui::RawInput::default(),|ctx| {
+                egui::CentralPanel::default().show(ctx,|ui|VRFusionApp::kinect_diag_card(ui,&mut probe,true,en,now));
+            });
+            assert!(output.shapes.iter().any(|entry|matches!(&entry.shape,egui::Shape::Text(t)
+                if t.galley.text().contains("NuiInitialize (full)")&&t.galley.text().contains(Text::KinectDiagEntering.get(en)))));
+            assert!(output.shapes.iter().any(|entry|matches!(&entry.shape,egui::Shape::Text(t) if t.galley.text().contains("18000 ms"))));
+            assert!(probe.pending.is_none(),"painting must not auto request");
+        }
+        probe.reconcile(true,None,now+Duration::from_secs(2));
+        assert!(probe.current(now+Duration::from_secs(2)).is_none());
+        let (tx,rx)=mpsc::channel();probe.pending=Some(rx);
+        probe.reconcile(false,None,now);
+        assert!(tx.send(Some(sample)).is_err(),"late result after driver loss/tab exit must be discarded");
+        assert!(probe.pending.is_none()&&probe.current(now).is_none());
+        let (tx,rx)=mpsc::channel();probe.pending=Some(rx);tx.send(None).unwrap();
+        probe.reconcile(true,None,now);
+        assert!(probe.current(now).is_none(),"old/malformed/timeout must stay unknown");
+        let ctx=egui::Context::default();
+        let output=ctx.run(egui::RawInput::default(),|ctx| {
+            egui::CentralPanel::default().show(ctx,|ui|VRFusionApp::kinect_diag_card(ui,&mut probe,false,true,now));
+        });
+        assert!(output.shapes.iter().any(|entry|matches!(&entry.shape,egui::Shape::Text(t) if t.galley.text()==Text::KinectDiagUnknown.get(true))));
+        assert!(!output.shapes.iter().any(|entry|matches!(&entry.shape,egui::Shape::Text(t) if t.galley.text().contains("NuiInitialize (full)"))));
+    }
+
+    #[test]
+    fn sidebar_expanded_ports_do_not_reserve_an_unpainted_strip() {
+        for en in [false, true] {
+            for size in [egui::vec2(1920.0,1080.0),egui::vec2(860.0,580.0)] {
+                let ctx=egui::Context::default();
+                ctx.set_style(VRFusionApp::control_style());
+                ctx.style_mut(|style|style.animation_time=0.0);
+                let mut probe=port_preflight::Probe::default();
+                // Repeated frames cover scrollbar appearance and retained panel state.
+                for frame in 0..16 {
+                    let output=ctx.run(egui::RawInput{
+                        screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,size)),
+                        time:Some(frame as f64/4.0),
+                        events:if frame==1 || frame==2 {vec![
+                            egui::Event::PointerMoved(egui::pos2(60.0,28.0)),
+                            egui::Event::PointerButton{pos:egui::pos2(60.0,28.0),
+                                button:egui::PointerButton::Primary,pressed:frame==1,
+                                modifiers:egui::Modifiers::NONE}
+                        ]} else if frame>=7 { vec![
+                            egui::Event::PointerMoved(egui::pos2(80.0,100.0)),
+                            egui::Event::MouseWheel{unit:egui::MouseWheelUnit::Point,
+                                delta:if frame<=10 {egui::vec2(-1000.0,-2000.0)} else {egui::vec2(1000.0,0.0)},modifiers:egui::Modifiers::NONE}
+                        ] } else {vec![]},
+                        ..Default::default()
+                    }, |ctx| {
+                        let sidebar=VRFusionApp::sidebar_panel(ctx, |ui| {
+                            probe.ui(ui,false,en); // No OS port scan in this fixture.
+                            ui.label("Extended diagnostic status and additional text that should wrap inside the sidebar.");
+                            // Simulate an intrinsically wide fixed widget; it must
+                            // scroll inside the panel, not move the central boundary.
+                            if frame>=4 { ui.allocate_space(egui::vec2(280.0,1300.0)); }
+                            ui.button(Text::NavKinect.get(en)).rect
+                        });
+                        let central=egui::CentralPanel::default().frame(egui::Frame::none()).show(ctx,|ui|ui.min_rect().left());
+                        assert!((sidebar.response.rect.right()-195.0).abs()<0.5,"sidebar {:?}",sidebar.response.rect);
+                        assert!((central.inner-sidebar.response.rect.right()).abs()<0.5,"central starts at {}",central.inner);
+                        if frame<4 {
+                            assert!(sidebar.inner.content_size.x<=sidebar.inner.inner_rect.width()+1.0,
+                                "ordinary sidebar text overflow: {:?} vs {:?}",sidebar.inner.content_size,sidebar.inner.inner_rect);
+                        } else {
+                            assert!(sidebar.inner.content_size.x>=280.0 && sidebar.inner.content_size.y>580.0);
+                            if frame<7 { assert!(sidebar.inner.inner.top()>=sidebar.inner.inner_rect.bottom()); }
+                            if frame==10 {
+                                assert!(sidebar.inner.state.offset.x>0.0 && sidebar.inner.state.offset.y>0.0);
+                            }
+                            if frame==15 {
+                                assert!(sidebar.inner.state.offset.x<1.0 && sidebar.inner.state.offset.y>0.0);
+                                assert!(sidebar.inner.inner.intersects(sidebar.inner.inner_rect),
+                                    "bottom navigation remained unreachable: {:?}",sidebar.inner.inner);
+                            }
+                        }
+                        assert!(sidebar.inner.inner_rect.right()<=195.0);
+                    });
+                    if frame==3 {
+                        for label in [Text::LocalPortTitle.get(en),Text::LocalPortHint.get(en),Text::LocalPortRead.get(en)] {
+                            let text=output.shapes.iter().find_map(|s| match &s.shape {
+                                egui::Shape::Text(t) if t.galley.text()==label=>Some(t),_=>None
+                            }).unwrap_or_else(||panic!("expanded local-port text {label:?} missing: {:?}",output.shapes.iter().filter_map(|s|match &s.shape {egui::Shape::Text(t)=>Some(t.galley.text()),_=>None}).collect::<Vec<_>>()));
+                            assert!(text.visual_bounding_rect().right()<=195.0,"local-port label clipped: {label}");
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn dolby_p81_cbr_is_required_without_mutating_other_codec_profiles() {
@@ -3757,6 +4904,19 @@ mod tests {
         assert_eq!(selected_phone_key(&st, false), None);
     }
 
+    #[test]
+    fn queue_full_notice_keeps_rejection_and_canonical_hint(){
+        let now=Instant::now();let until=now+Duration::from_secs(8);
+        assert!(queue_full_notice(None,now,true).is_none());
+        assert!(queue_full_notice(Some(until),until,true).is_none());
+        for en in [false,true]{
+            let code=diagnostic::Code::CommandQueueFull;
+            let (notice,hint)=queue_full_notice(Some(until),until-Duration::from_millis(1),en).unwrap();
+            assert_eq!(notice,format!("{} [COMMAND_QUEUE_FULL:104]",Text::CommandQueueFull.get(en)));
+            assert_eq!(hint,format!("{}\n{}",code.label(en),code.hint(en)));
+            assert!(notice.contains(if en{"Command not accepted."}else{"Команда не принята."}));
+        }
+    }
     #[test]
     fn stored_notice_uses_current_language() {
         let notice = Notice::Message(Text::Ready);
@@ -4190,18 +5350,475 @@ mod tests {
     }
 
     #[test]
+    fn explicit_import_preview_survives_fresh_same_epoch_not_aba_or_ttl() {
+        use profile_store::{Pair,Selection,Snapshot,Intent};
+        let t=Instant::now(); let past=t.checked_sub(Duration::from_secs(10)).unwrap();
+        let root=std::env::temp_dir().join(format!("vrfusion-import-ui-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir(&root).unwrap();
+        let src_pair=Pair::new("00000000-0000-4000-8000-000000000001","same").unwrap();
+        let dest_pair=Pair::new("00000000-0000-4000-8000-000000000002","same").unwrap();
+        let source=Selection::new(src_pair.clone(),1).unwrap();
+        let mut values=state_optics(&AppState::default());values.ipd_mm_x10=711;values.roll=true;values.flip=true;
+        let snapshot=Snapshot::load(&root).unwrap().prepare_save(&source,values,Intent::Create).unwrap().commit(&Mutex::new(Some(source.clone()))).unwrap();
+        let mut session=profile_session::ProfileSession::default();
+        session.observe(Some(("lan",past+Duration::from_secs(2))),Some((dest_pair.clone(),past+Duration::from_secs(2))),past);
+        let original=session.profile_permit(past).unwrap();
+        session.observe(Some(("lan",t+Duration::from_secs(60))),Some((dest_pair.clone(),t+Duration::from_secs(60))),past+Duration::from_secs(1));
+        let active=session.profile_permit(t).unwrap();
+        assert!(!original.valid_now() && active.valid_now());
+        assert!(original.send_permit().same_epoch(&active.send_permit()));
+        let choices=snapshot.import_sources(active.selection());assert_eq!(choices.len(),1);
+        assert!(choices[0]==src_pair && choices[0].profile_slug()=="same");
+        let mut panel=ImportPanel{permit:original,catalog:snapshot,sources:choices,chosen:0,preview:None,expires:t+IMPORT_PREVIEW_TTL};
+        assert!(panel.current(&active,t)); panel.build_preview(&active,Intent::Create,t).unwrap();
+        assert!(panel.preview.as_ref().unwrap().values==values); assert!(panel.preview.as_ref().unwrap().prior.is_none());
+        // Preview alone neither creates a destination nor changes the source.
+        assert!(Snapshot::load(&root).unwrap().selected(active.selection()).is_err());
+        assert!(Snapshot::load(&root).unwrap().selected(&source).unwrap()==values);
+        assert!(!panel.current(&active,panel.expires));
+        // Existing preview is immutable: explicit confirmation uses exact Pending,
+        // current same epoch and the shorter captured deadline.
+        let pending=panel.preview.take().unwrap().pending;
+        let next=pending.commit_with_deadline(active.shared_selection(),active.deadline().min(panel.expires)).unwrap();
+        assert!(next.selected(active.selection()).unwrap()==values && next.selected(&source).unwrap()==values);
+        session.revoke();
+        session.observe(Some(("lan",t+Duration::from_secs(60))),Some((dest_pair,t+Duration::from_secs(60))),t);
+        let reselected=session.profile_permit(t).unwrap();assert!(!panel.current(&reselected,t));
+        std::fs::remove_file(root.join(profile_store::NAME)).unwrap();std::fs::remove_dir(&root).unwrap();
+    }
+
+    #[test]
+    fn profile_legacy_optics_unchanged_on_unrelated_ui_save() {
+        let mut st=AppState::default(); st.ipd_mm=71.5; st.neck_offset_cm=12.5; st.lens_scale=1.23;
+        st.offset_y=-71; st.divider_px=43; st.ipd_shift=20; st.hud_scale=1.55; st.flip_180=true; st.roll_inv=true;
+        let legacy=state_optics(&st); let saved=ui_json(&st);
+        set_state_optics(&mut st,state_optics(&AppState::default())); st.lang_en=!st.lang_en;
+        let actual=ui_json_with_legacy(&st,legacy);
+        for field in ["ipd_mm","neck_offset_cm","lens_scale","offset_y","divider_px","ipd_shift","hud_scale"] {
+            assert_eq!(json_num(&actual,field),json_num(&saved,field),"{field}");
+        }
+        for field in ["flip_180","roll_inv"] {assert_eq!(json_bool(&actual,field),json_bool(&saved,field),"{field}");}
+        assert_eq!(json_bool(&actual,"lang_en"),Some(st.lang_en));
+    }
+
+    #[test]
+    fn rotation_source_requires_current_selected_measured_route_and_is_localized() {
+        let now=Instant::now();
+        let ip="192.0.2.1".parse::<Ipv4Addr>().unwrap();
+        let key=phone_hdr::PhoneKey::Wifi{target:ip.to_string(),ip:IpAddr::V4(ip),connected_serial:None};
+        let mut st=AppState::default();
+        st.phone_connected=true;st.phone_ip=ip.to_string();st.adb_target=ip.to_string();st.driver_binding=Some((now,Some(ip)));
+        let reply=format!("IMU_SESSION:BOUND=1;IP={ip};LEFT_MS=1000;EPOCH={BINDING_EPOCH_A};REQ={BINDING_REQ};IMU_AGE=100");
+        st.driver_profile_binding=parse_profile_binding(&reply,BINDING_REQ,now,now).unwrap().1;
+        assert!(selected_rotation_route(&st,Some(&key),now,true));
+        // The real shared AppState has no ADB-derived phone_connected/IP.
+        // Its current driver proof is still valid for the frame's exact peer.
+        let mut shared=AppState::default();
+        shared.adb_target=st.adb_target.clone();shared.driver_binding=st.driver_binding;
+        shared.driver_profile_binding=st.driver_profile_binding.clone();
+        assert!(!shared.phone_connected&&shared.phone_ip.is_empty());
+        assert!(shared_rotation_binding_current(&st,&shared,now));
+        shared.driver_binding_revision=1;
+        assert!(!shared_rotation_binding_current(&st,&shared,now));
+        shared.driver_binding_revision=st.driver_binding_revision;
+        let replaced=reply.replace(BINDING_EPOCH_A,BINDING_EPOCH_B);
+        shared.driver_profile_binding=parse_profile_binding(&replaced,BINDING_REQ,now,now).unwrap().1;
+        assert!(!shared_rotation_binding_current(&st,&shared,now));
+        shared.driver_profile_binding=st.driver_profile_binding.clone();
+        assert!(!shared_rotation_binding_current(&st,&shared,now+Duration::from_millis(1000)));
+        shared.adb_target="192.0.2.2".into();
+        assert!(!shared_rotation_binding_current(&st,&shared,now));
+        assert!(!selected_rotation_route(&st,Some(&key),now,false));
+        assert!(!selected_rotation_route(&st,None,now,true));
+        let other_ip="192.0.2.2".parse::<Ipv4Addr>().unwrap();
+        let other=phone_hdr::PhoneKey::Wifi{target:other_ip.to_string(),ip:IpAddr::V4(other_ip),connected_serial:None};
+        assert!(!selected_rotation_route(&st,Some(&other),now,true));
+        let wrong_serial=phone_hdr::PhoneKey::Usb{serial:"SYNTHETIC_2".into()};
+        assert!(!selected_rotation_route(&st,Some(&wrong_serial),now,true));
+        assert!(!selected_rotation_route(&st,Some(&key),now+Duration::from_millis(1000),true));
+        st.phone_ip="192.0.2.2".into();
+        assert!(!selected_rotation_route(&st,Some(&key),now,true));
+        st.phone_ip=ip.to_string();st.driver_profile_binding=None;
+        assert!(!selected_rotation_route(&st,Some(&key),now,true));
+        let old=reply.replace(";IMU_AGE=100","");
+        st.driver_profile_binding=parse_profile_binding(&old,BINDING_REQ,now,now).unwrap().1;
+        assert!(!selected_rotation_route(&st,Some(&key),now,true));
+        assert_eq!(format_rotation_source(Some(phone_hdr::RotationSource::Game),true),Text::PhoneRotationGame.get(true));
+        assert_eq!(format_rotation_source(Some(phone_hdr::RotationSource::Fused),false),Text::PhoneRotationFused.get(false));
+        assert_eq!(format_rotation_source(None,true),Text::PhoneRotationUnknown.get(true));
+        assert_eq!(format_rotation_source(Some(phone_hdr::RotationSource::Unknown),false),Text::PhoneRotationUnknown.get(false));
+        let mut fence=RotationRouteFence::default();
+        assert_eq!(fence.observe(1,Some(&key),now,true),Some(now));
+        let next=now+Duration::from_millis(10);
+        assert_eq!(fence.observe(1,Some(&key),next,true),Some(now));
+        // A pending request started after the old UI frame began but before
+        // the actual observed replacement must still be below the new floor.
+        let between=now+Duration::from_millis(5);
+        let replacement_floor=fence.observe(2,Some(&key),next,true).unwrap();
+        assert_eq!(replacement_floor,next); // same-address new lease
+        assert!(between<replacement_floor);
+        assert_eq!(fence.observe(2,Some(&key),next,false),None);
+        let resumed=next+Duration::from_millis(10);
+        assert_eq!(fence.observe(2,Some(&key),resumed,true),Some(resumed));
+    }
+
+    #[test]
+    fn diagnostic_rotation_copy_rechecks_live_route_and_existing_fence_at_click(){
+        let start=Instant::now();
+        let ip="192.0.2.1".parse::<Ipv4Addr>().unwrap();
+        let key=phone_hdr::PhoneKey::Wifi{target:ip.to_string(),ip:IpAddr::V4(ip),connected_serial:None};
+        let mut frame=AppState::default();frame.phone_connected=true;frame.phone_ip=ip.to_string();frame.adb_target=ip.to_string();
+        let mut shared=AppState::default();shared.adb_target=frame.adb_target.clone();
+        let bind=|at:Instant,epoch:&str|parse_profile_binding(
+            &format!("IMU_SESSION:BOUND=1;IP={ip};LEFT_MS=2000;EPOCH={epoch};REQ={BINDING_REQ};IMU_AGE=100"),
+            BINDING_REQ,at,at).unwrap().1;
+        frame.driver_binding=Some((start,Some(ip)));shared.driver_binding=frame.driver_binding;
+        frame.driver_profile_binding=bind(start,BINDING_EPOCH_A);shared.driver_profile_binding=frame.driver_profile_binding.clone();
+        let mut fence=RotationRouteFence::default();
+        let sample=|at:Instant,floor:Instant| (start>=floor&&at.checked_duration_since(start).is_some_and(|age|age<Duration::from_secs(3)))
+            .then_some(phone_hdr::RotationSource::Game);
+        assert_eq!(rotation_source_for_copy(&frame,&shared,Some(&key),&fence,start,true,sample),None);
+        fence.observe(0,Some(&key),start,true);
+        assert_eq!(rotation_source_for_copy(&frame,&shared,Some(&key),&fence,start,true,sample),Some(phone_hdr::RotationSource::Game));
+        assert_eq!(rotation_source_for_copy(&frame,&shared,Some(&key),&fence,start,true,|_,_|Some(phone_hdr::RotationSource::Unknown)),None);
+        assert_eq!(rotation_source_for_copy(&frame,&shared,Some(&key),&fence,start,false,sample),None);
+        let legacy=phone_hdr::Capabilities::parse("STAT:ROT_SOURCE=GAME").unwrap();
+        assert_eq!(rotation_source_for_copy(&frame,&shared,Some(&key),&fence,start,true,|at,floor|legacy.rotation_source_after(at,floor)),None);
+        shared.driver_binding_revision=1;shared.driver_profile_binding=bind(start,BINDING_EPOCH_B);
+        assert_eq!(rotation_source_for_copy(&frame,&shared,Some(&key),&fence,start,true,sample),None);
+        frame.driver_binding_revision=1;frame.driver_profile_binding=shared.driver_profile_binding.clone();
+        assert_eq!(rotation_source_for_copy(&frame,&shared,Some(&key),&fence,start,true,sample),None); // click cannot observe new epoch
+        let changed=start+Duration::from_millis(1);
+        fence.observe(1,Some(&key),changed,true);
+        assert_eq!(rotation_source_for_copy(&frame,&shared,Some(&key),&fence,changed,true,sample),None); // old request precedes new floor
+        fence.observe(1,Some(&key),changed,false);
+        assert_eq!(rotation_source_for_copy(&frame,&shared,Some(&key),&fence,changed,true,sample),None);
+        // Renew the same route at the click; packet liveness alone cannot
+        // extend the earlier status request's exact three-second deadline.
+        frame.driver_binding_revision=2;shared.driver_binding_revision=2;
+        fence.observe(2,Some(&key),start,true);
+        let expiry=start+Duration::from_secs(3);
+        frame.driver_binding=Some((expiry,Some(ip)));shared.driver_binding=frame.driver_binding;
+        frame.driver_profile_binding=bind(expiry,BINDING_EPOCH_A);shared.driver_profile_binding=frame.driver_profile_binding.clone();
+        assert_eq!(rotation_source_for_copy(&frame,&shared,Some(&key),&fence,expiry,true,sample),None);
+        let before_expiry=expiry-Duration::from_millis(1);
+        frame.driver_binding=Some((before_expiry,Some(ip)));shared.driver_binding=frame.driver_binding;
+        frame.driver_profile_binding=bind(before_expiry,BINDING_EPOCH_A);shared.driver_profile_binding=frame.driver_profile_binding.clone();
+        assert_eq!(rotation_source_for_copy(&frame,&shared,Some(&key),&fence,before_expiry,true,sample),Some(phone_hdr::RotationSource::Game));
+    }
+
+    #[test]
+    fn diagnostic_decoder_copy_rechecks_live_route_and_whole_interval(){
+        let start=Instant::now();let at=start+Duration::from_millis(2101);
+        let ip="192.0.2.1".parse::<Ipv4Addr>().unwrap();
+        let key=phone_hdr::PhoneKey::Wifi{target:ip.to_string(),ip:IpAddr::V4(ip),connected_serial:None};
+        let mut frame=AppState::default();frame.phone_connected=true;frame.phone_ip=ip.to_string();frame.adb_target=ip.to_string();
+        let mut shared=AppState::default();shared.adb_target=frame.adb_target.clone();
+        let bind=|at:Instant,epoch:&str|parse_profile_binding(
+            &format!("IMU_SESSION:BOUND=1;IP={ip};LEFT_MS=2000;EPOCH={epoch};REQ={BINDING_REQ};IMU_AGE=100"),
+            BINDING_REQ,at,at).unwrap().1;
+        frame.driver_binding=Some((at,Some(ip)));shared.driver_binding=frame.driver_binding;
+        frame.driver_profile_binding=bind(at,BINDING_EPOCH_A);shared.driver_profile_binding=frame.driver_profile_binding.clone();
+        let sample=decoder_activity::DecoderActivity::parse_modern("STAT:DEC_ACTIVITY_V1=4,1,100,2000,0,1,20,1,0,10,2,8",at,at).unwrap();
+        let mut owner=decoder_activity::Owner::new(start);
+        let mut fence=RotationRouteFence::default();fence.observe(0,Some(&key),start,true);
+        assert!(owner.observe(Some(&key),Some((0,start)),None,start).is_none());
+        assert_eq!(owner.observe(Some(&key),Some((0,start)),Some(sample),at),Some(sample));
+        assert_eq!(decoder_for_copy(&frame,&shared,Some(&key),&fence,at,true,true,Some(&owner)),Some(sample));
+        assert!(decoder_for_copy(&frame,&shared,Some(&key),&fence,at,true,false,Some(&owner)).is_none());
+        assert!(decoder_for_copy(&frame,&shared,Some(&key),&fence,at,false,true,Some(&owner)).is_none());
+        let outcome=Outcome{operation:Operation::Start,status:SessionStatus::Started,detail:String::new(),diagnostic:None};
+        let stages=stage_telemetry::Session::default();
+        assert!(decoder_owner_active(Some(&outcome),Some(&stages)));
+        let copied=decoder_for_copy(&frame,&shared,Some(&key),&fence,at,true,true,Some(&owner));
+        assert!(diagnostic_snapshot::Snapshot::capture(Some(&outcome),None,Some(&stages),copied,None,at,100).json().contains("\"phone_decoder_activity\":{\"route\":\"selected_lan_route\""));
+        shared.driver_profile_binding=None; // legacy/unbound current raw proof
+        assert!(decoder_for_copy(&frame,&shared,Some(&key),&fence,at,true,true,Some(&owner)).is_none());
+        shared.driver_binding_revision=1;shared.driver_profile_binding=bind(at,BINDING_EPOCH_B);
+        assert!(decoder_for_copy(&frame,&shared,Some(&key),&fence,at,true,true,Some(&owner)).is_none());
+        frame.driver_binding_revision=1;frame.driver_profile_binding=shared.driver_profile_binding.clone();
+        assert!(decoder_for_copy(&frame,&shared,Some(&key),&fence,at,true,true,Some(&owner)).is_none());
+        fence.observe(1,Some(&key),at,true);
+        assert!(decoder_for_copy(&frame,&shared,Some(&key),&fence,at,true,true,Some(&owner)).is_none());
+        // Renew the original route for a time-only expiry case. The decoder
+        // sample's exact four-second deadline still cannot be extended.
+        frame.driver_binding_revision=0;shared.driver_binding_revision=0;
+        fence.observe(0,Some(&key),start,true);
+        let expiry=at+Duration::from_millis(3900);
+        frame.driver_binding=Some((expiry,Some(ip)));shared.driver_binding=frame.driver_binding;
+        frame.driver_profile_binding=bind(expiry,BINDING_EPOCH_A);shared.driver_profile_binding=frame.driver_profile_binding.clone();
+        assert!(decoder_for_copy(&frame,&shared,Some(&key),&fence,expiry,true,true,Some(&owner)).is_none());
+    }
+
+    const BINDING_REQ:&str="0123456789abcdef";
+    const BINDING_EPOCH_A:&str="0123456789abcdef0123456789abcdef";
+    const BINDING_EPOCH_B:&str="1123456789abcdef0123456789abcdef";
+    fn profile_proof(epoch:&str,left:u64,requested:Instant,received:Instant)->ProfileBinding {
+        parse_profile_binding(&format!("IMU_SESSION:BOUND=1;IP=192.0.2.1;LEFT_MS={left};EPOCH={epoch};REQ={BINDING_REQ}"),
+            BINDING_REQ,requested,received).unwrap().1.unwrap()
+    }
+
+    #[test]
+    fn profile_route_requires_exact_fresh_binding_and_active_connection() {
+        let now=Instant::now(); let ip=Ipv4Addr::new(192,0,2,1); let mut st=AppState::default();
+        st.phone_connected=true; st.phone_ip=ip.to_string(); st.driver_binding=Some((now,Some(ip)));
+        assert!(optical_route(&st,None,now,true).is_none()); // legacy status is not proof
+        st.driver_profile_binding=Some(profile_proof(BINDING_EPOCH_A,500,now,now));
+        let (route,deadline)=optical_route(&st,None,now,true).unwrap();
+        assert_eq!(route.1,ip.to_string()); assert_eq!(deadline,now+Duration::from_millis(500));
+        assert!(optical_route(&st,None,deadline,true).is_none());
+        assert!(optical_route(&st,None,now,false).is_none());
+        st.phone_ip="192.0.2.2".into(); assert!(optical_route(&st,None,now,true).is_none());
+        st.phone_ip=ip.to_string(); st.driver_binding=Some((now+Duration::from_millis(1),Some(ip)));
+        assert!(optical_route(&st,None,now,true).is_none());
+    }
+
+    #[test]
+    fn modern_binding_proof_is_correlated_bounded_and_fail_closed() {
+        let at=Instant::now(); let received=at+Duration::from_millis(100);
+        let full=format!("IMU_SESSION:BOUND=1;IP=192.0.2.1;LEFT_MS=500;ACCEPTED=0;REJECTED=0;CMD_REJECTED=0;EPOCH={BINDING_EPOCH_A};REQ={BINDING_REQ}");
+        let proof=parse_profile_binding(&full,BINDING_REQ,at,received).unwrap().1.unwrap();
+        assert!(!proof.current_at(at)); assert!(proof.current_at(received));
+        assert_eq!(proof.deadline,at+Duration::from_millis(500));
+        assert!(!proof.current_at(proof.deadline));
+        assert!(parse_profile_binding(&full,BINDING_REQ,at,proof.deadline).unwrap().1.is_none());
+        assert!(parse_profile_binding(&full,BINDING_REQ,received,at).is_none());
+        assert_eq!(profile_proof(BINDING_EPOCH_A,6000,at,received).deadline,at+Duration::from_secs(2));
+        for malformed in [full.replace("LEFT_MS=500","LEFT_MS=0"),full.replace("LEFT_MS=500","LEFT_MS=6001"),
+            full.replace("LEFT_MS=500","LEFT_MS=18446744073709551616"),full.replace("LEFT_MS=500","LEFT_MS=500;LEFT_MS=500"),
+            full.replace("LEFT_MS=500;",""),full.replace("LEFT_MS=500","LEFT_MS=0500"),
+            full.replace(BINDING_EPOCH_A,&BINDING_EPOCH_A.to_uppercase()),full.replace(BINDING_EPOCH_A,"00000000000000000000000000000000"),
+            full.replace(&format!("EPOCH={BINDING_EPOCH_A};"),""),full.replace(BINDING_REQ,"1123456789abcdef"),
+            format!("{full};REQ={BINDING_REQ}"),format!("{full};EPOCH={BINDING_EPOCH_A}")] {
+            assert!(parse_profile_binding(&malformed,BINDING_REQ,at,received).is_none());
+        }
+        let no_epoch=full.replace(BINDING_EPOCH_A,"");
+        assert!(parse_profile_binding(&no_epoch,BINDING_REQ,at,received).unwrap().1.is_none());
+        let unbound=format!("IMU_SESSION:BOUND=0;IP=;LEFT_MS=0;EPOCH=;REQ={BINDING_REQ}");
+        assert!(matches!(parse_profile_binding(&unbound,BINDING_REQ,at,received),Some((None,None))));
+        assert!(parse_profile_binding(&unbound.replace("IP=;","IP=192.0.2.1;"),BINDING_REQ,at,received).is_none());
+    }
+
+    #[test]
+    fn coherent_imu_age_is_independent_of_primary_lease_and_bounds_direct_control(){
+        let at=Instant::now();let received=at+Duration::from_millis(50);
+        let base=format!("IMU_SESSION:BOUND=1;IP=192.0.2.1;LEFT_MS=1800;EPOCH={BINDING_EPOCH_A};REQ={BINDING_REQ}");
+        let measured=parse_profile_binding(&format!("{base};IMU_AGE=1500"),BINDING_REQ,at,received).unwrap().1.unwrap();
+        assert_eq!(measured.deadline,at+Duration::from_millis(1800));
+        assert_eq!(measured.imu_deadline_at(received),Some(at+Duration::from_millis(500)));
+        assert!(measured.imu_deadline_at(at+Duration::from_millis(500)).is_none());
+        assert!(measured.current_at(at+Duration::from_millis(501)));
+        assert!(measured.imu_deadline_at(at).is_none());
+        for suffix in ["",";IMU_AGE=99999",";IMU_AGE=2000",";IMU_AGE=1999",";IMU_AGE=100000",
+            ";IMU_AGE=-1",";IMU_AGE=00",";IMU_AGE=0 ",";IMU_AGE",";IMU_AGE=0;IMU_AGE=0"]{
+            let primary=parse_profile_binding(&format!("{base}{suffix}"),BINDING_REQ,at,received).unwrap().1.unwrap();
+            assert!(primary.current_at(received),"{suffix}");
+            assert!(primary.imu_deadline_at(received).is_none(),"{suffix}");
+        }
+        let short=base.replace("LEFT_MS=1800","LEFT_MS=100");
+        let p=parse_profile_binding(&format!("{short};IMU_AGE=0"),BINDING_REQ,at,received).unwrap().1.unwrap();
+        assert_eq!(p.imu_deadline_at(received),Some(at+Duration::from_millis(100)));
+        let wrong=base.replace(BINDING_REQ,"1123456789abcdef");
+        assert!(parse_profile_binding(&format!("{wrong};IMU_AGE=0"),BINDING_REQ,at,received).is_none());
+        let unbound=format!("IMU_SESSION:BOUND=0;IP=;LEFT_MS=0;EPOCH=;REQ={BINDING_REQ};IMU_AGE=99999");
+        assert!(matches!(parse_profile_binding(&unbound,BINDING_REQ,at,received),Some((None,None))));
+    }
+
+    #[test]
+    fn direct_lan_requires_measured_exact_binding_but_adb_remains_independent(){
+        let now=Instant::now();let ip:Ipv4Addr="192.168.4.5".parse().unwrap();
+        let base=format!("IMU_SESSION:BOUND=1;IP={ip};LEFT_MS=6000;EPOCH={BINDING_EPOCH_A};REQ={BINDING_REQ}");
+        let mut st=AppState::default();st.adb_target=ip.to_string();st.lan_selection=true;
+        st.imu_alive=true;st.driver_binding=Some((now,Some(ip)));
+        st.driver_profile_binding=parse_profile_binding(&base,BINDING_REQ,now,now).unwrap().1;
+        apply_adb_snapshot(&mut st,AdbStatus::Disabled,false);
+        assert!(!st.phone_connected,"legacy flag/lease alone must not infer LAN control");
+        st.driver_profile_binding=parse_profile_binding(&format!("{base};IMU_AGE=100"),BINDING_REQ,now,now).unwrap().1;
+        apply_adb_snapshot(&mut st,AdbStatus::Disabled,false);
+        assert!(st.phone_connected&&measured_imu_deadline(&st,now).is_some());
+        st.adb_target="192.168.4.6".into();apply_adb_snapshot(&mut st,AdbStatus::Disabled,false);
+        assert!(!st.phone_connected&&st.phone_ip.is_empty());
+        st.adb_target="ExactUSB".into();st.lan_selection=false;st.driver_profile_binding=None;st.imu_alive=false;
+        let adb=AdbStatus::Connected{endpoint:"ExactUSB".into(),ip:None,control_ip:Some(IpAddr::V4(ip)),battery:None,charging:false};
+        apply_adb_snapshot(&mut st,adb,false);
+        assert!(st.phone_connected&&st.serial=="ExactUSB","explicit verified ADB remains independent");
+    }
+
+    #[test]
+    fn phone_settings_use_measured_route_and_queue_rejects_revoked_lan_command(){
+        let now=Instant::now();let ip:Ipv4Addr="192.0.2.1".parse().unwrap();
+        let mut app=offline_test_app(Path::new("synthetic-no-writes"));app.preview=false;
+        let mut st=AppState::default();st.phone_connected=true;st.phone_ip=ip.to_string();st.adb_target=ip.to_string();
+        let revoker=app.profile_session.binding_revoker();
+        let base=format!("IMU_SESSION:BOUND=1;IP={ip};LEFT_MS=6000;EPOCH={BINDING_EPOCH_A};REQ={BINDING_REQ};IMU_AGE=500");
+        let proof=parse_profile_binding(&base,BINDING_REQ,now,now).unwrap().1;
+        publish_optical_binding(&mut st,Some(Some(ip)),Some(proof),true,now,&revoker);
+        app.profile_session.observe_fenced(optical_route(&st,None,now,true),None,now,st.driver_binding_revision);
+        let permit=match app.phone_setting_route(&st,now,false){Some(PhoneSettingRoute::Measured(p))=>p,_=>panic!("direct LAN needs measured permit")};
+        let addr=phone_control_address(&st.phone_ip).unwrap();
+        let cmd=OutboundCmd::GuardedPhoneReliable{addr,payload:"LANG RU\n".into(),permit:permit.clone()};
+        let q=CommandQueue::new();q.push(cmd.clone()).unwrap();
+        let sentinel=OutboundCmd::PhoneReliable{addr,payload:"sentinel".into()};q.push(sentinel).unwrap();
+        assert!(!permit.valid_at(now+Duration::from_millis(1500)));
+        app.profile_session.revoke();
+        let dequeued=q.pop_wait();
+        assert!(matches!(dequeued,OutboundCmd::GuardedPhoneReliable{permit,..} if !permit.valid_now()),"worker's existing send guard must reject revoked work");
+        let q=CommandQueue::new();q.push(cmd).unwrap(); // stale enqueue must not enter queue
+        let explicit=OutboundCmd::PhoneReliable{addr,payload:"LANG EN\n".into()};q.push(explicit.clone()).unwrap();
+        assert_eq!(q.pop_wait(),explicit);
+        assert!(app.phone_setting_route(&st,now,true).is_none(),"active stale route cannot fall back");
+        st.serial="ExactUSB".into();st.phone_connected=true;
+        assert!(matches!(app.phone_setting_route(&st,now,false),Some(PhoneSettingRoute::VerifiedAdb)));
+        st.serial.clear();st.phone_connected=false;st.driver_binding=None;st.driver_profile_binding=None;
+        assert!(app.phone_setting_route(&st,now,true).is_none(),"default/persisted idle target is not explicit");
+        // Shared state is the actual authority, rather than only the cloned
+        // UI frame. The user explicitly selects this exact endpoint now.
+        {
+            let mut shared=lock_unpoisoned(&app.state);
+            shared.adb_target=st.adb_target.clone();shared.driver_binding_revision=st.driver_binding_revision;
+            shared.driver_binding=None;shared.driver_profile_binding=None;shared.driver_sample=None;
+        }
+        app.explicit_phone_settings_target=app.mint_explicit_idle_token(&st.adb_target);
+        assert!(matches!(app.phone_setting_route(&st,now,true),Some(PhoneSettingRoute::ExplicitIdle)));
+        assert!(app.phone_setting_route(&st,now,false).is_none(),"General Apply requires connected phone");
+        st.driver_binding=Some((now-Duration::from_secs(3),Some(ip)));
+        assert!(app.phone_setting_route(&st,now,true).is_none(),"stale previous active binding is uncertainty");
+        st.driver_binding=None;
+        // A whole active→unbound transition between frames leaves no visible
+        // active binding but MUST invalidate the older explicit token.
+        {
+            let mut shared=lock_unpoisoned(&app.state);
+            publish_optical_binding(&mut shared,Some(Some(ip)),Some(None),true,now,&revoker);
+            publish_optical_binding(&mut shared,Some(None),Some(None),true,now,&revoker);
+            assert!(shared.driver_binding_revision!=st.driver_binding_revision);
+            assert!(!app.phone_session_uncertain(&shared,now));
+            assert!(!app.explicit_idle_allowed_locked(&st,&shared,now));
+        }
+        assert!(app.phone_setting_route(&st,now,true).is_none(),"stale prior frame cannot authorize");
+        st.driver_binding_revision=lock_unpoisoned(&app.state).driver_binding_revision;
+        assert!(app.phone_setting_route(&st,now,true).is_none(),"new idle frame cannot revive the old token");
+        app.explicit_phone_settings_target=app.mint_explicit_idle_token(&st.adb_target);
+        assert!(matches!(app.phone_setting_route(&st,now,true),Some(PhoneSettingRoute::ExplicitIdle)));
+        // A newly observed binding invalidates classification and the dispatch
+        // recheck even before the UI frame has updated.
+        {
+            let mut shared=lock_unpoisoned(&app.state);
+            publish_optical_binding(&mut shared,Some(Some(ip)),Some(None),true,now,&revoker);
+            assert!(!app.explicit_idle_allowed_locked(&st,&shared,now));
+        }
+        assert!(app.phone_setting_route(&st,now,true).is_none());
+        st.serial="ExactUSB".into();st.phone_connected=true;
+        assert!(matches!(app.phone_setting_route(&st,now,false),Some(PhoneSettingRoute::VerifiedAdb)));
+        st.serial.clear();st.phone_connected=false;st.adb_target="192.0.2.2".into();
+        assert!(app.phone_setting_route(&st,now,true).is_none(),"explicit selection cannot authorize a different target");
+    }
+
+    #[test]
+    fn recenter_uses_capped_measured_permit_and_legacy_hint_only_locks_selection(){
+        let now=Instant::now();let ip:Ipv4Addr="192.0.2.1".parse().unwrap();
+        let mut app=offline_test_app(Path::new("synthetic-no-writes"));app.preview=false;
+        let mut st=AppState::default();st.phone_connected=true;st.phone_ip=ip.to_string();
+        st.driver_sample=Some(DriverSample::parse("IMU_ALIVE=1",now));
+        assert!(app.selection_locked(&st,now));
+        assert!(!app.selection_locked(&st,now+Duration::from_secs(2)));
+        assert!(app.measured_action_permit(&st,now).is_none());
+        let revoker=app.profile_session.binding_revoker();
+        let base=format!("IMU_SESSION:BOUND=1;IP={ip};LEFT_MS=6000;EPOCH={BINDING_EPOCH_A};REQ={BINDING_REQ}");
+        let modern=parse_profile_binding(&format!("{base};IMU_AGE=1500"),BINDING_REQ,now,now).unwrap().1;
+        publish_optical_binding(&mut st,Some(Some(ip)),Some(modern),true,now,&revoker);
+        app.profile_session.observe_fenced(optical_route(&st,None,now,true),None,now,st.driver_binding_revision);
+        let primary=app.profile_session.manual_permit(now).unwrap();
+        let recenter=app.measured_action_permit(&st,now).unwrap();
+        assert!(recenter.same_epoch(&primary));
+        assert!(recenter.valid_at(now+Duration::from_millis(499)));
+        assert!(!recenter.valid_at(now+Duration::from_millis(500)));
+        assert!(primary.valid_at(now+Duration::from_millis(501)));
+        let revision=st.driver_binding_revision;
+        let missing=parse_profile_binding(&base,BINDING_REQ,now,now).unwrap().1;
+        publish_optical_binding(&mut st,Some(Some(ip)),Some(missing),true,now,&revoker);
+        assert_eq!(st.driver_binding_revision,revision,"missing measurement must not rotate primary lease");
+        assert!(primary.valid_at(now+Duration::from_millis(600)));
+        assert!(app.measured_action_permit(&st,now).is_none(),"no old measurement borrowing");
+        let replaced=base.replace(BINDING_EPOCH_A,BINDING_EPOCH_B);
+        let new=parse_profile_binding(&format!("{replaced};IMU_AGE=0"),BINDING_REQ,now,now).unwrap().1;
+        publish_optical_binding(&mut st,Some(Some(ip)),Some(new),true,now,&revoker);
+        assert!(!recenter.valid_at(now)&&!primary.valid_at(now),"same-IP new epoch revokes queued action");
+    }
+
+    #[test]
+    fn profile_binding_publication_revokes_without_ui_and_rejects_stale_frame() {
+        let now=Instant::now(); let ip=Ipv4Addr::new(192,0,2,1); let mut st=AppState::default();
+        let mut session:profile_session::ProfileSession<OpticalRoute>=Default::default(); let revoker=session.binding_revoker();
+        st.phone_connected=true; st.phone_ip=ip.to_string();
+        publish_optical_binding(&mut st,Some(Some(ip)),Some(Some(profile_proof(BINDING_EPOCH_A,2000,now,now))),true,now,&revoker);
+        let old_rev=st.driver_binding_revision; let old_route=optical_route(&st,None,now,true).unwrap();
+        let pair=profile_store::Pair::new("00000000-0000-4000-8000-000000000001","A").unwrap();
+        session.observe_fenced(Some(old_route.clone()),Some((pair.clone(),now+Duration::from_secs(3))),now,old_rev);
+        let old=session.profile_permit(now).unwrap();
+        publish_optical_binding(&mut st,None,None,true,now,&revoker); // No reply retains only captured proof.
+        assert_eq!(st.driver_binding_revision,old_rev); assert!(old.valid_now());
+        // Changed driver binding epoch at same IP must revoke before UI observes it.
+        publish_optical_binding(&mut st,Some(Some(ip)),Some(Some(profile_proof(BINDING_EPOCH_B,2000,now,now))),true,now,&revoker);
+        assert!(!old.valid_now() && !old.send_permit().valid_now());
+        assert!(old.shared_selection().lock().unwrap().is_none());
+        session.observe_fenced(Some(old_route),Some((pair.clone(),now+Duration::from_secs(3))),now,old_rev);
+        assert!(session.profile_permit(now).is_none());
+        session.observe_fenced(optical_route(&st,None,now,true),Some((pair.clone(),now+Duration::from_secs(3))),now,st.driver_binding_revision);
+        let fresh=session.profile_permit(now).unwrap(); assert!(!old.send_permit().same_epoch(&fresh.send_permit()));
+        // A shorter observed lease invalidates older queued permits before UI refresh.
+        let prior_revision=st.driver_binding_revision;
+        publish_optical_binding(&mut st,Some(Some(ip)),Some(Some(profile_proof(BINDING_EPOCH_B,1000,now,now))),true,now,&revoker);
+        assert_ne!(st.driver_binding_revision,prior_revision); assert!(!fresh.valid_now());
+        session.observe_fenced(optical_route(&st,None,now,true),Some((pair.clone(),now+Duration::from_secs(3))),now,st.driver_binding_revision);
+        let fresh=session.profile_permit(now).unwrap();
+        // Actual response without proof clears authority, preserving general status.
+        publish_optical_binding(&mut st,Some(Some(ip)),Some(None),true,now,&revoker);
+        assert!(!fresh.valid_now() && optical_route(&st,None,now,true).is_none());
+        assert_eq!(current_driver_binding(&st,now),Some(ip));
+        publish_optical_binding(&mut st,Some(Some(ip)),Some(Some(profile_proof(BINDING_EPOCH_B,500,now,now))),true,now,&revoker);
+        session.observe_fenced(optical_route(&st,None,now,true),Some((pair.clone(),now+Duration::from_secs(3))),now,st.driver_binding_revision);
+        let short=session.profile_permit(now).unwrap(); let expiry=now+Duration::from_millis(500);
+        assert!(!short.send_permit().valid_at(expiry));
+        let previous=st.driver_binding_revision;
+        // A same-epoch response after prior authority expiry still requires a new permit.
+        publish_optical_binding(&mut st,Some(Some(ip)),Some(Some(profile_proof(BINDING_EPOCH_B,2000,expiry,expiry))),true,expiry,&revoker);
+        assert_ne!(st.driver_binding_revision,previous);
+        session.observe_fenced(optical_route(&st,None,expiry,true),Some((pair,expiry+Duration::from_secs(3))),expiry,st.driver_binding_revision);
+        let renewed=session.profile_permit(expiry).unwrap(); assert!(!short.send_permit().same_epoch(&renewed.send_permit()));
+        publish_optical_binding(&mut st,Some(None),Some(None),true,expiry,&revoker);
+        assert!(!renewed.valid_at(expiry) && optical_route(&st,None,expiry,true).is_none());
+        publish_optical_binding(&mut st,None,None,false,expiry,&revoker);
+        assert!(st.driver_profile_binding.is_none());
+    }
+
+    #[test]
+    fn profile_private_root_only_created_explicitly() {
+        let base=std::env::temp_dir().join(format!("vrfusion-profile-root-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir(&base).unwrap();
+        assert!(private_profile_root(&base,false).is_err()); assert!(!base.join("VRFusion").exists());
+        assert!(private_profile_root(Path::new("relative"),true).is_err());
+        let root=private_profile_root(&base,true).unwrap(); assert_eq!(private_profile_root(&base,false).unwrap(),root);
+        assert!(private_profile_root(&base.join(".."),true).is_err());
+        std::fs::remove_dir(&root).unwrap(); std::fs::remove_dir(base.join("VRFusion")).unwrap(); std::fs::remove_dir(base).unwrap();
+    }
+
+    #[test]
     fn optics_debounce_keeps_latest_and_never_switches_target() {
         let now = Instant::now();
         let mut p = OpticsPending::default();
-        p.set(0, "192.0.2.1", "SCALE 1.0".into(), now);
-        p.set(0, "192.0.2.1", "SCALE 1.2".into(), now + Duration::from_millis(20));
-        assert!(p.take(0, "192.0.2.1", now + OPTICS_DEBOUNCE, false).is_none());
-        assert_eq!(p.take(0, "192.0.2.1", now + OPTICS_DEBOUNCE + Duration::from_millis(20), false).as_deref(), Some("SCALE 1.2"));
-        p.set(1, "192.0.2.1", "OFFSET_Y 12".into(), now);
-        assert!(p.take(1, "192.0.2.2", now, true).is_none());
-        assert!(p.take(1, "192.0.2.1", now, true).is_none());
-        p.set(2, "192.0.2.1", "DIVIDER 4".into(), now);
-        assert_eq!(p.take(2, "192.0.2.1", now, true).as_deref(), Some("DIVIDER 4"));
+        let mut guard=profile_session::ProfileSession::default();
+        guard.observe(Some(("synthetic",now+Duration::from_secs(2))),None,now);
+        let permit=guard.manual_permit(now).unwrap();
+        p.set(0,"192.0.2.1","SCALE 1.0".into(),now,permit.clone());
+        p.set(0,"192.0.2.1","SCALE 1.2".into(),now+Duration::from_millis(20),permit.clone());
+        assert!(p.take(0,"192.0.2.1",now+OPTICS_DEBOUNCE,false).is_none());
+        assert_eq!(p.take(0,"192.0.2.1",now+OPTICS_DEBOUNCE+Duration::from_millis(20),false).map(|p|p.0).as_deref(),Some("SCALE 1.2"));
+        p.set(1,"192.0.2.1","OFFSET_Y 12".into(),now,permit.clone());
+        assert!(p.take(1,"192.0.2.2",now,true).is_none());
+        assert!(p.take(1,"192.0.2.1",now,true).is_none());
+        p.set(2,"192.0.2.1","DIVIDER 4".into(),now,permit);
+        guard.revoke();
+        assert!(p.take(2,"192.0.2.1",now,true).is_none());
     }
 
     #[test]
@@ -4304,11 +5921,15 @@ mod tests {
             binding_vr_action: None,
             binding_prev_mask: 0,
             binding_vr_axis: None,
+            binding_route:None, binding_axis_neutral:false,
+            pad_route_probe:pad_route::Probe::default(),
+            pad_map_work:None, pad_map_feedback:None,
             last_win_sig: String::new(),
             last_win_save: Instant::now() - Duration::from_secs(2),
             preview: true,
             close_after: None,
             adb_target: "192.0.2.10:5555".into(),
+            explicit_phone_settings_target:None,
             adb_auto: None,
             lan_scan: None,
             lan_phones: Vec::new(),
@@ -4327,16 +5948,22 @@ mod tests {
             pending_audio: None,
             session_audio: None,
             starting: None,
+            owned_stages:None,
+            owned_decoder:None,
             stopping: None,
             session_outcome: None,
             retry_stop_after_start: false,
             manual_wifi_start: false,
             vrchat_probe: None,
             phone_hdr_probe: phone_hdr::Probe::default(),
+            local_port_probe: port_preflight::Probe::default(),
             dovi_helper_probe: phone_hdr::DoviHelperProbe::default(),
             update_probe: update_check::UpdateProbe::disabled(),
             fbt_draft: None,
-            desktop_freeze_confirm: false,
+            frozen_preview: fbt_preview::Preview::default(),
+            kinect_select: kinect_select::Probe::default(),
+            kinect_diag: KinectDiagProbe::default(),
+            fbt_desktop: fbt_desktop::Probe::default(),
             fbt_last_profile: None,
             fbt_xyz_draft: None,
             fbt_xyz_last: None,
@@ -4346,6 +5973,8 @@ mod tests {
             audio_helper_present: false,
             last_helper_check: Instant::now(),
             optics_pending: OpticsPending::default(),
+            profile_session: Default::default(), profile_binding_revision: 0, rotation_route: Default::default(), profile_slug: "default".into(), legacy_optics: state_optics(&AppState::default()),
+            profile_work: None, profile_feedback: None, import_panel: None,
             config_writer: None,
             config_retry: Default::default(),
             pending_start_save: None,
@@ -4536,6 +6165,80 @@ mod tests {
     }
 
     #[test]
+    fn ui_owned_exit_respects_replacement_and_explicit_stop(){
+        let mut app=offline_test_app(Path::new("."));
+        let accepted=||Outcome{operation:Operation::Start,status:SessionStatus::Started,detail:String::new(),diagnostic:None};
+        let old=stage_telemetry::Session::default();
+        let new=stage_telemetry::Session::default();
+        app.owned_stages=Some(new.clone());app.session_outcome=Some(accepted());
+        old.finish(stage_telemetry::OwnedExit::Failed);
+        app.poll_owned_exit();
+        assert_eq!(app.session_outcome.as_ref().unwrap().status,SessionStatus::Started);
+        new.finish(stage_telemetry::OwnedExit::Clean);
+        app.poll_owned_exit();
+        assert_eq!(app.session_outcome.as_ref().unwrap().status,SessionStatus::Ended);
+        assert!(app.owned_stages.is_none()&&app.owned_decoder.is_none());
+        assert!(app.session_outcome.as_ref().unwrap().diagnostic.is_none());
+        // Explicit Stop discards the old UI owner; late exit cannot replace Stop.
+        app.session_outcome=Some(Outcome{operation:Operation::Stop,status:SessionStatus::Stopped,detail:String::new(),diagnostic:None});
+        app.owned_stages=None;
+        old.finish(stage_telemetry::OwnedExit::Failed);app.poll_owned_exit();
+        assert_eq!(app.session_outcome.as_ref().unwrap().status,SessionStatus::Stopped);
+        let uncertain=stage_telemetry::Session::default();
+        app.preview=false; // only the pure selection_locked predicate is evaluated
+        {
+            let mut st=lock_unpoisoned(&app.state);
+            st.imu_alive=false;st.driver_binding=None;
+        }
+        let audio=audio_ui::Selection{playback_endpoint:Some("fixture".into()),mic:false,mic_render_endpoint:None};
+        app.session_audio=Some(audio.clone());
+        app.owned_stages=Some(uncertain.clone());app.session_outcome=Some(accepted());
+        uncertain.finish(stage_telemetry::OwnedExit::Unobserved);app.poll_owned_exit();
+        assert_eq!(app.session_outcome.as_ref().unwrap().status,SessionStatus::OwnerUnobserved);
+        assert_eq!(app.session_outcome.as_ref().unwrap().diagnostic,Some(diagnostic::Code::Unknown));
+        assert_eq!(app.session_audio,Some(audio));
+        assert!(app.selection_locked(&lock_unpoisoned(&app.state),Instant::now()));
+        app.session_outcome=Some(Outcome{operation:Operation::Stop,status:SessionStatus::Stopped,detail:String::new(),diagnostic:None});
+        assert!(!app.selection_locked(&lock_unpoisoned(&app.state),Instant::now()));
+    }
+    #[test]
+    fn actual_app_diagnostic_copy_preview_vs_enabled_output(){
+        let root=std::env::temp_dir().join(format!("vrfusion-copy-ui-test-{}",std::process::id()));
+        assert!(!root.exists());
+        let ctx=egui::Context::default();ctx.set_style(VRFusionApp::control_style());
+        let mut app=offline_test_app(&root);
+        // No selected endpoint, live binding, config writer, updater or audio worker:
+        // the non-preview branch is an isolated app rendering fixture, not a live session.
+        app.adb_target.clear();
+        {
+            let mut st=lock_unpoisoned(&app.state);
+            st.lang_en=true;st.adb_target.clear();st.serial.clear();st.phone_ip.clear();
+            st.driver_binding=None;st.driver_sample=None;st.imu_alive=false;st.lan_selection=false;
+        }
+        app.last_win_save=Instant::now();app.last_helper_check=Instant::now();
+        let draw=|app:&mut VRFusionApp,events|ctx.run(egui::RawInput{
+            screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(1024.,900.))),events,..Default::default()
+        },|ctx|app.paint(ctx));
+        let position=|out:&egui::FullOutput|out.shapes.iter().find_map(|s|match &s.shape{
+            egui::Shape::Text(text) if text.galley.text()==Text::DiagnosticSnapshotCopy.get(true)=>Some(text.visual_bounding_rect().center()),
+            _=>None,
+        }).expect("actual app copy button must be visible");
+        let preview=draw(&mut app,vec![]);assert!(preview.platform_output.copied_text.is_empty());
+        let pos=position(&preview);
+        let click=|pos,pressed|egui::Event::PointerButton{pos,button:egui::PointerButton::Primary,pressed,modifiers:egui::Modifiers::NONE};
+        assert!(draw(&mut app,vec![egui::Event::PointerMoved(pos),click(pos,true)]).platform_output.copied_text.is_empty());
+        assert!(draw(&mut app,vec![click(pos,false)]).platform_output.copied_text.is_empty());
+        app.preview=false;
+        let enabled=draw(&mut app,vec![]);assert!(enabled.platform_output.copied_text.is_empty());
+        let pos=position(&enabled);
+        // Real VRFusionApp -> egui platform output only. No eframe integration or OS clipboard.
+        assert!(draw(&mut app,vec![egui::Event::PointerMoved(pos),click(pos,true)]).platform_output.copied_text.is_empty());
+        let copied=draw(&mut app,vec![click(pos,false)]).platform_output.copied_text;
+        assert_eq!(copied,"{\"schema_version\":1,\"scope\":\"current_snapshot\",\"last_ui_outcome\":null,\"pc\":{\"delivery_path\":null,\"publication_rate_millifps\":null,\"owned_native_stages\":null},\"phone_decoder_activity\":null,\"depth_coverage\":null,\"phone_rotation_source_last_reported\":null}");
+        assert!(!root.exists());
+        app.preview=true;
+    }
+    #[test]
     fn preview_renders_all_tabs_in_both_languages_without_writing_config() {
         let ctx=egui::Context::default(); ctx.set_style(VRFusionApp::control_style());
         let dummy_root=std::env::temp_dir().join(format!("vrfusion-preview-test-{}",std::process::id()));
@@ -4571,6 +6274,7 @@ mod tests {
                             ] } else { Vec::new() },
                             ..Default::default()
                         }, |ctx| app.paint(ctx));
+                        assert!(output.platform_output.copied_text.is_empty());
                         // Card frame paint bounds must fit the horizontal viewport,
                         // even when an offscreen column would otherwise be clipped by egui.
                         for shape in &output.shapes {

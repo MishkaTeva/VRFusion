@@ -47,7 +47,7 @@ final class AudioDuplex implements AutoCloseable {
     boolean matchesToken(String t){return !closed&&token.equals(t);}
     boolean connected(){Connection c=current;return fresh()&&c!=null&&!c.closed;}
     boolean playing(){Connection c=current;return fresh()&&c!=null&&c.isPlaybackActive();}
-    int micChannels(){Connection c=current;return fresh()&&c!=null&&!c.closed?c.micChannels:0;}
+    int micChannels(){Connection c=current;return fresh()&&c!=null&&!c.closed&&c.screenMicAllowed()?c.micChannels:0;}
     boolean ready(){return ready&&fresh();}
     void start(){new Thread(this::listen,"VRFusion-AudioListener").start();}
     private void listen(){
@@ -61,17 +61,23 @@ final class AudioDuplex implements AutoCloseable {
                     if(!fresh()||(!selectedPc.equals(peer.getInetAddress())&&!peer.getInetAddress().isLoopbackAddress()))continue;
                     peer.setTcpNoDelay(true);peer.setSoTimeout(2500);peer.setReceiveBufferSize(16*1024);peer.setSendBufferSize(16*1024);
                     InputStream in=peer.getInputStream();OutputStream out=peer.getOutputStream();
-                    if(!AudioWire.handshake(in,token)||!fresh())continue;
+                    if(!AudioWire.handshake(in,token)||!fresh()||
+                            !lease.claimConnection(token,SystemClock.elapsedRealtime()))continue;
                     Connection c=new Connection(peer,in,out);
                     current=c;
-                    try{AudioWire.ack(out);c.run();}finally{c.close();c.awaitWorkers();if(current==c)current=null;}
+                    try{AudioWire.ack(out);c.run();}finally{
+                        // This explicit offer has now served its sole authenticated
+                        // peer. PC_RENEW cannot reopen it; a new PC_START may.
+                        c.close();close();c.awaitWorkers();if(current==c)current=null;
+                    }
                 }catch(IOException|RuntimeException e){if(!closed)Log.w(TAG,"Audio peer ended",e);}
                 finally{accepting=null;}
             }
         }catch(IOException|RuntimeException e){if(!closed)Log.w(TAG,"Audio listener unavailable",e);}
         finally{ready=false;closed=true;listener=null;}
     }
-    void toggleLocalMic(){Connection c=current;if(c!=null)c.toggleLocalMic();}
+    boolean toggleLocalMic(){Connection c=current;return c!=null&&c.toggleLocalMic();}
+    void revokeScreenMic(){Connection c=current;if(c!=null)c.revokeScreenMic();}
     void muteLocalMic(){Connection c=current;if(c!=null)c.muteLocalMic();}
     @Override public void close(){
         closed=true;ready=false;lease.close();
@@ -89,12 +95,17 @@ final class AudioDuplex implements AutoCloseable {
         int activeMicBytes;
         final byte[] readHeader=new byte[AudioWire.HEADER], writeHeader=new byte[AudioWire.HEADER];
         volatile boolean closed,playWanted;
+        // A playback track belongs to one authorization generation. Never
+        // reuse a pre-revocation track or its ramp after an off/on ABA.
+        private volatile long playbackEpoch;
         final AudioCapture.Intent micIntent = new AudioCapture.Intent();
         volatile int micChannels;
+        private volatile long screenMicApproval; // epoch 0 is only the first interactive service lifetime
         final AudioWire.ControlState control=new AudioWire.ControlState();
         final AudioWire.PlaybackFreshness playbackProof=new AudioWire.PlaybackFreshness();
         int lastStatus=-1,lastChannels=-1, nextPlaybackSequence;
-        long lastControlAt, lastStatusAt;
+        private volatile long lastControlAt;
+        long lastStatusAt;
         Thread playThread,micThread,writerThread;
         Connection(Socket peer,InputStream in,OutputStream out){this.peer=peer;this.in=in;this.out=out;}
         void run()throws IOException {
@@ -106,7 +117,7 @@ final class AudioDuplex implements AutoCloseable {
             writerThread.start();playThread.start();micThread.start();
             while(!closed&&fresh()){
                 AudioWire.Packet packet=AudioWire.read(in,readHeader);
-                if(packet.type==AudioWire.CONTROL){lastControlAt=SystemClock.elapsedRealtime();setRemote(packet.sequence);}
+                if(packet.type==AudioWire.CONTROL){setRemote(packet.sequence,SystemClock.elapsedRealtime());}
                 else if(packet.type==AudioWire.PLAYBACK){
                     if(packet.sequence!=nextPlaybackSequence++)throw new IOException("invalid playback sequence");
                     if(SystemClock.elapsedRealtime()-lastControlAt>2500)throw new IOException("audio control lease expired");
@@ -131,31 +142,84 @@ final class AudioDuplex implements AutoCloseable {
         private void recycleMicBuffer(byte[] data){
             if(data!=null&&data.length==activeMicBytes&&freeMicBuffers.size()<4)freeMicBuffers.addLast(data);
         }
-        private synchronized void setRemote(int flags){control.remote(flags);applyControl();}
-        synchronized void toggleLocalMic(){control.toggleLocalMic();applyControl();}
+        private synchronized void setRemote(int flags,long now){
+            // Renewal publishes the timestamp only after flags are applied.
+            // An expired playback generation cannot retain queued PCM or write proof
+            // even if the new CONTROL packet repeats the same desired playback bit.
+            boolean expired=!PlaybackFadeIn.controlFresh(lastControlAt,now);
+            if(expired&&((control.remoteFlags|flags)&AudioWire.MIC_MASK)!=0)
+                control.revokeStaleMic();
+            if(expired&&playWanted&&(flags&AudioWire.PLAY_MASK)!=0){
+                if(playbackEpoch==Long.MAX_VALUE){close();return;}
+                ++playbackEpoch;playback.clear();playbackProof.failed();
+            }
+            control.remote(flags);applyControl();lastControlAt=now;
+            if(expired)notifyAll();
+        }
+        private boolean screenMicAllowed(){return service.screenMicAllowed(screenMicApproval);}
+        synchronized boolean toggleLocalMic(){
+            long now=SystemClock.elapsedRealtime();
+            if(closed||!fresh()||!PlaybackFadeIn.controlFresh(lastControlAt,now)){
+                revokeStaleMic();return false; // do not rearm on a stale connection
+            }
+            if((control.remoteFlags&AudioWire.MIC_MASK)==0)return false;
+            // A new local approval never makes the prior screen epoch's intent current.
+            if(!screenMicAllowed())control.revokeStaleMic();
+            long approval=service.screenMicLocalApproval();
+            if(approval==AudioWire.ScreenMicGate.DENIED){applyControl();return false;}
+            screenMicApproval=approval;
+            control.toggleLocalMic();applyControl();return screenMicAllowed();
+        }
+        synchronized void revokeScreenMic(){control.revokeStaleMic();applyControl();}
+        // Serialized with setRemote and local toggles. The existing intent
+        // epoch releases the record; no stale samples survive in the queue.
+        private synchronized void revokeStaleMic(){
+            if((control.remoteFlags&AudioWire.MIC_MASK)!=0&&
+                    !PlaybackFadeIn.controlFresh(lastControlAt,SystemClock.elapsedRealtime())){
+                control.revokeStaleMic();applyControl();
+            }
+        }
         synchronized void muteLocalMic(){control.muteLocalMic();applyControl();}
         private void applyControl(){
-            boolean changed=playWanted!=control.playback||micIntent.wanted()!=control.microphone;
+            if(!screenMicAllowed())control.revokeStaleMic();
+            boolean playbackChanged=playWanted!=control.playback;
+            boolean changed=playbackChanged||micIntent.wanted()!=control.microphone;
+            if(playbackChanged){
+                if(playbackEpoch==Long.MAX_VALUE){close();return;}
+                ++playbackEpoch;
+            }
             playWanted=control.playback;micIntent.setWanted(control.microphone);
             playbackProof.control(playWanted&&!closed);
             if(!playWanted)playback.clear();
             if(!micIntent.wanted()){mic.clear();micChannels=0;}
             if(changed)notifyAll();
         }
-        synchronized boolean isPlaybackActive(){return !closed&&fresh()&&playbackProof.active(SystemClock.elapsedRealtime());}
-        private synchronized void playbackWritten(){
+        synchronized boolean isPlaybackActive(){
+            long now=SystemClock.elapsedRealtime();
+            return playbackCurrent(playbackEpoch,now)&&!MainActivity.phoneAudioMuted&&playbackProof.active(now);
+        }
+        private boolean playbackCurrent(long epoch,long now){
+            // Acquire the published CONTROL timestamp before the flags/epoch
+            // so a renewed timestamp cannot validate an older epoch snapshot.
+            long controlAt=lastControlAt;
+            return PlaybackFadeIn.controlFresh(controlAt,now)&&!closed&&fresh()&&playWanted&&playbackEpoch==epoch;
+        }
+        private boolean playbackCurrent(long epoch){return playbackCurrent(epoch,SystemClock.elapsedRealtime());}
+        private synchronized void playbackWritten(long epoch){
             long now=SystemClock.elapsedRealtime();boolean was=playbackProof.active(now);
-            if(!closed&&fresh()&&playWanted)playbackProof.wrote(now);
+            if(playbackCurrent(epoch,now)&&!MainActivity.phoneAudioMuted)playbackProof.wrote(now);
             if(was!=playbackProof.active(now))notifyAll();
         }
         private synchronized void playbackFailed(){
             boolean was=playbackProof.active(SystemClock.elapsedRealtime());playbackProof.failed();if(was)notifyAll();
         }
         private boolean captureAllowed(long intent) {
-            return !closed && fresh() && micIntent.current(intent);
+            long controlAt=lastControlAt;
+            return PlaybackFadeIn.controlFresh(controlAt,SystemClock.elapsedRealtime()) &&
+                    !closed && fresh() && screenMicAllowed() && micIntent.current(intent);
         }
         private synchronized void statusMic(int channels){
-            int actual=micIntent.wanted()&&!closed?channels:0;if(actual!=micChannels){micChannels=actual;notifyAll();}
+            int actual=micIntent.wanted()&&!closed&&screenMicAllowed()?channels:0;if(actual!=micChannels){micChannels=actual;notifyAll();}
         }
         private void writeLoop(){
             try{
@@ -163,15 +227,17 @@ final class AudioDuplex implements AutoCloseable {
                     AudioWire.Packet packet;
                     long intent;
                     synchronized(this){
-                        int flags=(isPlaybackActive()?1:0)|(micChannels>0?2:0);
-                        while(!closed&&fresh()&&mic.isEmpty()&&flags==lastStatus&&micChannels==lastChannels&&SystemClock.elapsedRealtime()-lastStatusAt<800){
+                        int visibleMic=screenMicAllowed()?micChannels:0;
+                        int flags=(isPlaybackActive()?1:0)|(visibleMic>0?2:0);
+                        while(!closed&&fresh()&&mic.isEmpty()&&flags==lastStatus&&visibleMic==lastChannels&&SystemClock.elapsedRealtime()-lastStatusAt<800){
                             long now=SystemClock.elapsedRealtime();
                             long delay=Math.min(800-(now-lastStatusAt),playbackProof.remaining(now));
-                            wait(Math.max(1,delay));flags=(isPlaybackActive()?1:0)|(micChannels>0?2:0);
+                            if((flags&AudioWire.PLAY_MASK)!=0)delay=Math.min(delay,PlaybackFadeIn.controlRemaining(lastControlAt,now));
+                            wait(Math.max(1,delay));visibleMic=screenMicAllowed()?micChannels:0;flags=(isPlaybackActive()?1:0)|(visibleMic>0?2:0);
                         }
                         if(closed||!fresh())return;
-                        if(flags!=lastStatus||micChannels!=lastChannels||SystemClock.elapsedRealtime()-lastStatusAt>=800){
-                            lastStatus=flags;lastChannels=micChannels;lastStatusAt=SystemClock.elapsedRealtime();packet=new AudioWire.Packet(AudioWire.STATUS,lastChannels,0,flags,new byte[0]);
+                        if(flags!=lastStatus||visibleMic!=lastChannels||SystemClock.elapsedRealtime()-lastStatusAt>=800){
+                            lastStatus=flags;lastChannels=visibleMic;lastStatusAt=SystemClock.elapsedRealtime();packet=new AudioWire.Packet(AudioWire.STATUS,lastChannels,0,flags,new byte[0]);
                         }else packet=mic.removeFirst();
                         intent=micIntent.stamp();
                     }
@@ -197,65 +263,155 @@ final class AudioDuplex implements AutoCloseable {
         private void playLoop(){
             try{android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_AUDIO);}catch(RuntimeException ignored){}
             AudioTrack track=null;boolean failed=false;float lastVolume=-1f;
+            long trackEpoch=-1L;
+            final PlaybackFadeIn fade=new PlaybackFadeIn();
             try{
                 while(!closed&&fresh()){
-                    if(!playWanted){if(track!=null){track.release();track=null;lastVolume=-1f;}failed=false;playbackFailed();synchronized(this){if(!closed&&!playWanted)wait(100);}continue;}
-                    if(track==null&&!failed){try{track=createTrack();if(track==null)failed=true;else{lastVolume=MainActivity.phoneAudioMuted?0f:1f;track.setVolume(lastVolume);track.play();}}catch(RuntimeException e){failed=true;lastVolume=-1f;Log.w(TAG,"Playback unavailable",e);if(track!=null){track.release();track=null;}}}
-                    AudioWire.Packet packet;
-                    synchronized(this){if(playback.isEmpty()&&!closed&&playWanted)wait(100);packet=playback.pollFirst();}
-                    if(packet==null)continue; // transient queue wake does not erase real write proof
-                    if(track==null||!playWanted)continue;
-                    float vol=MainActivity.phoneAudioMuted?0f:1f;
-                    if(vol!=lastVolume){track.setVolume(vol);lastVolume=vol;}
-                    int offset=0;long deadline=SystemClock.elapsedRealtime()+20;
-                    while(!closed&&fresh()&&playWanted&&offset<packet.data.length&&SystemClock.elapsedRealtime()<deadline){
-                        int written=track.write(packet.data,offset,packet.data.length-offset,AudioTrack.WRITE_NON_BLOCKING);
-                        if(written<0)throw new IOException("AudioTrack write failed");if(written==0){Thread.sleep(2);continue;}offset+=written;playbackWritten();
+                    long epoch=playbackEpoch;
+                    if(trackEpoch!=epoch){
+                        if(track!=null){track.release();track=null;}
+                        trackEpoch=epoch;failed=false;lastVolume=-1f;fade.reset();playbackFailed();
                     }
+                    if(!playWanted){if(track!=null){track.release();track=null;lastVolume=-1f;}failed=false;fade.reset();playbackFailed();synchronized(this){if(!closed&&!playWanted)wait(100);}continue;}
+                    if(!playbackCurrent(trackEpoch)){
+                        if(track!=null){track.release();track=null;lastVolume=-1f;}
+                        fade.reset();playbackFailed();
+                        synchronized(this){
+                            if(!closed&&playWanted&&!PlaybackFadeIn.controlFresh(lastControlAt,SystemClock.elapsedRealtime())){
+                                playback.clear();wait(100);
+                            }
+                        }
+                        continue;
+                    }
+                    if(track==null&&!failed){
+                        try{
+                            track=createTrack();
+                            if(track==null)failed=true;
+                            else if(!playbackCurrent(trackEpoch)){track.release();track=null;continue;}
+                            else{lastVolume=MainActivity.phoneAudioMuted?0f:1f;track.setVolume(lastVolume);track.play();}
+                        }catch(RuntimeException e){failed=true;lastVolume=-1f;fade.reset();Log.w(TAG,"Playback unavailable",e);if(track!=null){track.release();track=null;}}
+                    }
+                    // Observe the local playback mute even on an empty queue.
+                    // No ramp or native write is added on mute, stop, revoke or expiry.
+                    if(track!=null&&MainActivity.phoneAudioMuted){
+                        if(lastVolume!=0f){track.setVolume(0f);lastVolume=0f;}
+                        fade.reset();playbackFailed();
+                    }
+                    AudioWire.Packet packet;
+                    synchronized(this){
+                        if(playback.isEmpty()&&!closed&&playWanted)wait(100);
+                        if(!playbackCurrent(trackEpoch))continue;
+                        packet=playback.pollFirst();
+                    }
+                    if(packet==null)continue; // queue empty is not proof of native underrun
+                    if(track==null||!playbackCurrent(trackEpoch))continue;
+                    boolean muted=MainActivity.phoneAudioMuted;
+                    float vol=muted?0f:1f;
+                    if(vol!=lastVolume){track.setVolume(vol);lastVolume=vol;}
+                    if(muted){fade.reset();playbackFailed();continue;}
+                    // Only transform a queued PLAYBACK packet, once. Retried partial
+                    // writes use the same bytes; progress counts actual accepted frames.
+                    fade.preparePacket(packet.sequence,packet.data);
+                    int offset=0;long deadline=SystemClock.elapsedRealtime()+20;
+                    while(playbackCurrent(trackEpoch)&&!MainActivity.phoneAudioMuted&&offset<packet.data.length&&SystemClock.elapsedRealtime()<deadline){
+                        // No monitor held across JNI; once the native syscall begins,
+                        // its already-entered write cannot be atomically recalled.
+                        int written=track.write(packet.data,offset,packet.data.length-offset,AudioTrack.WRITE_NON_BLOCKING);
+                        if(written<0)throw new IOException("AudioTrack write failed");
+                        if(written==0){Thread.sleep(2);continue;}
+                        if(!fade.accept(written)){
+                            // Framing is no longer trustworthy. Fail this endpoint
+                            // closed until playback authorization changes.
+                            track.release();track=null;failed=true;lastVolume=-1f;playbackFailed();break;
+                        }
+                        offset+=written;playbackWritten(trackEpoch);
+                    }
+                    // An observed revoke/mute cannot leave even a completed write's
+                    // sequence proof behind. Already-entered native writes are not recalled.
+                    if(playbackCurrent(trackEpoch)&&!MainActivity.phoneAudioMuted)fade.finish();
+                    else fade.reset(); // also reset on an abandoned partial packet
                 }
             }catch(Exception e){if(!closed){Log.w(TAG,"Playback interrupted",e);close();}}
-            finally{playbackFailed();if(track!=null)try{track.release();}catch(RuntimeException ignored){}}
+            finally{fade.reset();playbackFailed();if(track!=null)try{track.release();}catch(RuntimeException ignored){}}
         }
+        // Written only by the mic worker. Diagnostics do not authorize any native call.
+        private AudioWire.StereoReason stereoReason=AudioWire.StereoReason.CREATE_UNAVAILABLE;
         private AudioRecord createRecord(int channels,long intent){
             if(!captureAllowed(intent)||CAPTURE.uncertain())return null;
-            int mask=channels==2?AudioFormat.CHANNEL_IN_STEREO:AudioFormat.CHANNEL_IN_MONO;
-            int min=AudioRecord.getMinBufferSize(AudioWire.RATE,mask,AudioFormat.ENCODING_PCM_16BIT);
-            if(min<=0||!captureAllowed(intent))return null;
+            final boolean stereo=channels==2;
+            if(stereo)stereoReason=AudioWire.StereoReason.CREATE_UNAVAILABLE;
+            int mask=stereo?AudioFormat.CHANNEL_IN_STEREO:AudioFormat.CHANNEL_IN_MONO;
+            final int min;
+            try{min=AudioRecord.getMinBufferSize(AudioWire.RATE,mask,AudioFormat.ENCODING_PCM_16BIT);}
+            catch(RuntimeException e){if(stereo)stereoReason=AudioWire.StereoReason.RECORD_EXCEPTION;throw e;}
+            if(min<=0){if(stereo)stereoReason=AudioWire.StereoReason.MIN_BUFFER;return null;}
+            if(!captureAllowed(intent))return null;
             return CAPTURE.start(
                     () -> captureAllowed(intent),
-                    () -> new AudioRecord(MediaRecorder.AudioSource.MIC,AudioWire.RATE,mask,
-                            AudioFormat.ENCODING_PCM_16BIT,Math.max(min,AudioWire.MAX_FRAMES*channels*4)),
-                    r -> r.getState()==AudioRecord.STATE_INITIALIZED&&r.getSampleRate()==AudioWire.RATE&&r.getChannelCount()==channels,
+                    () -> {
+                        try{return new AudioRecord(MediaRecorder.AudioSource.MIC,AudioWire.RATE,mask,
+                                AudioFormat.ENCODING_PCM_16BIT,Math.max(min,AudioWire.MAX_FRAMES*channels*4));}
+                        catch(RuntimeException e){if(stereo)stereoReason=AudioWire.StereoReason.RECORD_EXCEPTION;throw e;}
+                    },
                     r -> {
-                        r.startRecording();
-                        return captureAllowed(intent)&&r.getRecordingState()==AudioRecord.RECORDSTATE_RECORDING;
+                        try{
+                            if(r.getState()!=AudioRecord.STATE_INITIALIZED){if(stereo)stereoReason=AudioWire.StereoReason.INIT_STATE;return false;}
+                            if(r.getSampleRate()!=AudioWire.RATE){if(stereo)stereoReason=AudioWire.StereoReason.RATE;return false;}
+                            if(r.getChannelCount()!=channels){if(stereo)stereoReason=AudioWire.StereoReason.CHANNEL_COUNT;return false;}
+                            return true;
+                        }catch(RuntimeException e){if(stereo)stereoReason=AudioWire.StereoReason.RECORD_EXCEPTION;throw e;}
+                    },
+                    r -> {
+                        try{
+                            r.startRecording();
+                            if(!captureAllowed(intent))return false;
+                            if(r.getRecordingState()!=AudioRecord.RECORDSTATE_RECORDING){if(stereo)stereoReason=AudioWire.StereoReason.RECORD_STATE;return false;}
+                            return true;
+                        }catch(RuntimeException e){if(stereo)stereoReason=AudioWire.StereoReason.RECORD_EXCEPTION;throw e;}
                     });
         }
         private boolean trueStereo(AudioRecord r){
-            if(Build.VERSION.SDK_INT<28||r==null||r.getChannelCount()!=2)return false;
+            if(Build.VERSION.SDK_INT<28||r==null||r.getChannelCount()!=2){stereoReason=AudioWire.StereoReason.CHANNEL_COUNT;return false;}
             try{
                 List<MicrophoneInfo> active=r.getActiveMicrophones();ArrayList<Integer> ids=new ArrayList<>(),ch=new ArrayList<>();
+                boolean hadNonDirect=false;
                 for(int i=0;i<active.size();i++)for(Pair<Integer,Integer> map:active.get(i).getChannelMapping())
                     if(map.second==MicrophoneInfo.CHANNEL_MAPPING_DIRECT){ids.add(active.get(i).getId());ch.add(map.first);}
-                int[] a=new int[ids.size()],b=new int[ch.size()];for(int i=0;i<a.length;i++){a[i]=ids.get(i);b[i]=ch.get(i);}return AudioWire.distinctDirectStereo(a,b);
-            }catch(Exception unavailable){return false;}
+                    else hadNonDirect=true;
+                int[] a=new int[ids.size()],b=new int[ch.size()];for(int i=0;i<a.length;i++){a[i]=ids.get(i);b[i]=ch.get(i);}
+                stereoReason=AudioWire.directStereoReason(a,b,hadNonDirect);
+                return stereoReason==AudioWire.StereoReason.VERIFIED;
+            }catch(Exception unavailable){stereoReason=AudioWire.StereoReason.MAPPING_EXCEPTION;return false;}
         }
         private void releaseRecord(AudioRecord r){CAPTURE.close(r);}
         private void micLoop(){
             try{android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_AUDIO);}catch(RuntimeException ignored){}
-            AudioRecord record=null;int channels=0,fill=0;byte[] buffer=null;boolean failed=false,foreground=false,captureOwned=false;long nextRouteCheck=0,activeIntent=-1;
+            AudioRecord record=null;int channels=0,fill=0;byte[] buffer=null;boolean failed=false,foreground=false,captureOwned=false;long nextRouteCheck=0,activeIntent=-1,lastScreenAudit=-1;
             AudioCapture.OwnershipAttempt ownershipAttempt=new AudioCapture.OwnershipAttempt();
+            AudioWire.StereoReport stereoReport=new AudioWire.StereoReport();boolean routeDowngrade=false;
             try{
                 while(!closed&&fresh()){
+                    // Per-read socket timeouts alone do not bound an incomplete
+                    // packet trickle. Revoke stale capture even with a live lease.
+                    revokeStaleMic();
                     long requestedIntent=micIntent.stamp();
                     if(!micIntent.current(requestedIntent)||activeIntent!=requestedIntent){
                         releaseRecord(record);record=null;channels=0;fill=0;failed=false;ownershipAttempt.reset();statusMic(0);
+                        stereoReport.reset();routeDowngrade=false;stereoReason=AudioWire.StereoReason.CREATE_UNAVAILABLE;
                         if(foreground){service.finishAudioMic(AudioDuplex.this);foreground=false;}
                         if(captureOwned){CAPTURE_OWNED.set(false);captureOwned=false;}
-                        activeIntent=requestedIntent;
+                        activeIntent=requestedIntent;lastScreenAudit=-1;
                         if(!micIntent.current(requestedIntent)){synchronized(this){if(!closed&&!micIntent.wanted())wait(100);}continue;}
                     }
                     final long intent=activeIntent;
+                    if(!captureAllowed(intent))continue;
+                    // Audit independently of the broadcast, only on the owning mic worker.
+                    // A false/unknown result revokes the epoch before any subsequent read/send.
+                    long auditNow=SystemClock.elapsedRealtime();
+                    if(AudioWire.ScreenMicGate.auditDue(lastScreenAudit,auditNow)){
+                        lastScreenAudit=auditNow;
+                        if(!service.auditScreenMic(AudioDuplex.this)){revokeScreenMic();continue;}
+                    }
                     if(!captureAllowed(intent))continue;
                     if(record==null&&!failed){
                         AudioCapture.Ownership ownership=ownershipAttempt.attempt(CAPTURE_OWNED,
@@ -270,19 +426,22 @@ final class AudioDuplex implements AutoCloseable {
                         }
                         if(ownership!=AudioCapture.Ownership.ACQUIRED){failed=true;statusMic(0);continue;}
                         captureOwned=true;
-                        if(!captureAllowed(intent)||!service.prepareAudioMic(AudioDuplex.this)){CAPTURE_OWNED.set(false);captureOwned=false;failed=true;statusMic(0);continue;}
+                        if(!captureAllowed(intent)||!service.prepareAudioMic(AudioDuplex.this,screenMicApproval)){CAPTURE_OWNED.set(false);captureOwned=false;failed=true;statusMic(0);continue;}
                         foreground=true;
                         if(!captureAllowed(intent))continue;
+                        boolean tryingStereo=false;
                         try{
+                            if(Build.VERSION.SDK_INT<28)stereoReason=AudioWire.StereoReason.SDK_UNSUPPORTED;
                             if(Build.VERSION.SDK_INT>=28&&captureAllowed(intent)){
-                                record=createRecord(2,intent);
+                                tryingStereo=true;record=createRecord(2,intent);
                                 if(record!=null&&(!captureAllowed(intent)||!trueStereo(record)||!captureAllowed(intent))){
                                     releaseRecord(record);record=null;
                                 }
                             }
                             if(record!=null)channels=2;
-                            else if(captureAllowed(intent)&&!CAPTURE.uncertain()){record=createRecord(1,intent);channels=1;}
+                            else if(captureAllowed(intent)&&!CAPTURE.uncertain()){tryingStereo=false;record=createRecord(1,intent);channels=1;}
                         }catch(RuntimeException e){
+                            if(tryingStereo)stereoReason=AudioWire.StereoReason.RECORD_EXCEPTION;
                             releaseRecord(record);record=null;
                             if(captureAllowed(intent)&&!CAPTURE.uncertain()){try{record=createRecord(1,intent);channels=1;}catch(RuntimeException ignored){record=null;}}
                         }
@@ -295,6 +454,7 @@ final class AudioDuplex implements AutoCloseable {
                     if(channels==2&&SystemClock.elapsedRealtime()>=nextRouteCheck){
                         nextRouteCheck=SystemClock.elapsedRealtime()+1000;
                         if(!trueStereo(record)||!captureAllowed(intent)){
+                            routeDowngrade=true;
                             releaseRecord(record);record=null;statusMic(0);
                             if(captureAllowed(intent)&&!CAPTURE.uncertain()){try{record=createRecord(1,intent);}catch(RuntimeException ignored){}}
                             if(record!=null&&!captureAllowed(intent)){releaseRecord(record);record=null;}
@@ -319,7 +479,12 @@ final class AudioDuplex implements AutoCloseable {
                                 queued=true;
                             }
                         }
-                        if(queued)buffer=acquireMicBuffer(AudioWire.MAX_FRAMES*channels*2);
+                        if(queued){
+                            buffer=acquireMicBuffer(AudioWire.MAX_FRAMES*channels*2);
+                            String diagnostic=stereoReport.queued(channels,stereoReason,routeDowngrade);
+                            // Local, fixed-format event only on actual authorized PCM publication.
+                            if(diagnostic!=null)try{Log.i(TAG,diagnostic);}catch(RuntimeException ignored){}
+                        }
                         fill=0;
                     }
                 }

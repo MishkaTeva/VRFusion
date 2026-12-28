@@ -281,11 +281,19 @@ impl<'a> JsonCursor<'a> {
                     }
                 }
                 _ => {
-                    // Preserve valid multi-byte UTF-8 sequence starting at self.pos - 1.
+                    // Validate only this scalar: revalidating the remaining suffix
+                    // at every non-ASCII byte would make long release bodies quadratic.
+                    let width = match b {
+                        0xc2..=0xdf => 2,
+                        0xe0..=0xef => 3,
+                        0xf0..=0xf4 => 4,
+                        _ => return None,
+                    };
                     let start = self.pos - 1;
-                    let rest = std::str::from_utf8(&self.bytes[start..]).ok()?;
-                    let ch = rest.chars().next()?;
-                    self.pos = start + ch.len_utf8();
+                    let end = start.checked_add(width)?;
+                    let scalar = std::str::from_utf8(self.bytes.get(start..end)?).ok()?;
+                    let ch = scalar.chars().next()?;
+                    self.pos = end;
                     if let Some(buf) = out.as_mut() {
                         buf.push(ch);
                     }
@@ -1323,6 +1331,49 @@ mod tests {
         let asset = info.pc_asset.expect("expected PC zip asset");
         assert_eq!(asset.size, 12345);
         assert_eq!(asset.sha256.len(), 64);
+    }
+
+    #[test]
+    fn near_limit_unicode_release_body_preserves_actual_release_parse() {
+        let prefix = r#"{"body":""#;
+        let suffix = format!(r#"","tag_name":"v2.2.1","html_url":"{ALLOWED_RELEASE_PREFIX}tag/v2.2.1","draft":false,"prerelease":false}}"#);
+        let mixed = "\u{e9}\u{4e2d}\u{1f600}";
+        let room = MAX_RESPONSE_BYTES - prefix.len() - suffix.len();
+        let json = format!("{prefix}{}{padding}{suffix}", mixed.repeat(room / mixed.len()),
+            padding = "x".repeat(room % mixed.len()));
+        assert_eq!(json.len(), MAX_RESPONSE_BYTES);
+        let baseline = parse_release_response(&format!("{prefix}{suffix}")).unwrap();
+        assert_eq!(parse_release_response(&json), Some(baseline));
+        assert!(parse_release_response(&(json + " ")).is_none());
+    }
+
+    #[test]
+    fn unicode_scalar_capture_skip_and_malformed_strings() {
+        let mixed = "\u{e9}\u{4e2d}\u{1f600}";
+        let raw = format!(r#""{mixed}\uD83D\uDE00\n""#);
+        let mut cursor = JsonCursor::new(&raw);
+        assert_eq!(cursor.read_string(true), Some(Some(format!("{mixed}\u{1f600}\n"))));
+        assert_eq!(cursor.pos, raw.len());
+        let mut cursor = JsonCursor::new(&raw);
+        assert_eq!(cursor.read_string(false), Some(None));
+        assert_eq!(cursor.pos, raw.len());
+        // The production entry point captures keys, skips unknown values,
+        // and must still decode subsequent known escaped keys correctly.
+        let json = format!(r#"{{"{mixed}":{raw},"tag_\u006eame":"v2.2.1","html_url":"{ALLOWED_RELEASE_PREFIX}tag/v2.2.1"}}"#);
+        assert_eq!(parse_release_response(&json).unwrap().tag, "v2.2.1");
+        for malformed in [r#"\uD83D"#, r#"\uDE00"#, r#"\uD83D\u0041"#, r#"\q"#, "\u{001f}"] {
+            let json = format!(r#"{{"body":"{mixed}{malformed}","tag_name":"v2.2.1","html_url":"{ALLOWED_RELEASE_PREFIX}tag/v2.2.1"}}"#);
+            assert!(parse_release_response(&json).is_none());
+        }
+        assert!(parse_release_response(&format!(r#"{{"body":"{mixed}"#)).is_none());
+        // Input normally comes from &str; exercise the checked scalar bounds
+        // directly with invalid bytes as well (truncation, continuation, overlong,
+        // UTF-8 surrogate and out-of-range scalar).
+        for bytes in [&b"\"\xc2"[..], &b"\"\x80\""[..], &b"\"\xc0\x80\""[..],
+            &b"\"\xed\xa0\x80\""[..], &b"\"\xf4\x90\x80\x80\""[..]] {
+            let mut cursor = JsonCursor { bytes, pos: 0 };
+            assert_eq!(cursor.read_string(true), None);
+        }
     }
 
     #[test]

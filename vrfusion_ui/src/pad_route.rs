@@ -1,0 +1,264 @@
+//! Coherent local driver's controller route, not a physical XInput identity.
+//! No fallback to a different local controller; no implicit remapping/retry.
+use std::sync::{Arc,Mutex,mpsc::{self,Receiver,TryRecvError}};
+use std::time::{Duration,Instant};
+const TTL:Duration=Duration::from_millis(250);
+const POLL:Duration=Duration::from_millis(100);
+const IO:Duration=Duration::from_millis(120);
+
+#[derive(Clone,PartialEq,Eq)]
+pub(super) struct RouteKey { epoch:String, requested:i32, slot:i32 }
+impl RouteKey { pub(super) fn slot(&self)->i32{self.slot} }
+#[derive(Clone)]
+pub(super) struct Sample { pub(super) key:RouteKey, received:Instant, deadline:Instant, _mask:u16 }
+impl Sample {
+    pub(super) fn current(&self,now:Instant,requested:i32)->bool{
+        self.key.requested==requested && self.received<=now && now<self.deadline
+    }
+}
+fn hex(s:&str,len:usize)->bool{s.len()==len&&s.bytes().all(|b|matches!(b,b'0'..=b'9'|b'a'..=b'f'))&&s.bytes().any(|b|b!=b'0')}
+fn number(s:&str,min:i32,max:i32)->Option<i32>{
+    let n=s.parse::<i32>().ok()?;(n>=min&&n<=max&&s==n.to_string()).then_some(n)
+}
+fn parse_route(text:&str,nonce:&str,requested:i32,started:Instant,received:Instant)->Option<Sample>{
+    if text.len()>=256||!text.is_ascii()||!hex(nonce,16)||received<started{return None;}
+    let mut fields=text.strip_prefix("PAD_ROUTE:")?.split(';');
+    let mut field=|key|{let(k,v)=fields.next()?.split_once('=')?;(k==key).then_some(v)};
+    if field("REQ")?!=nonce{return None;}
+    let epoch=field("EPOCH")?;if !hex(epoch,32){return None;}
+    let req=number(field("IDX")?,-1,3)?;
+    let slot=number(field("SLOT")?,0,3)?;
+    let mask=number(field("MASK")?,0,65535)? as u16;
+    let age=number(field("AGE_MS")?,0,99999)? as u64;
+    if fields.next().is_some()||requested!=req||req>=0&&req!=slot{return None;}
+    let remaining=TTL.checked_sub(Duration::from_millis(age))?;
+    let deadline=started.checked_add(remaining)?;
+    if received>=deadline{return None;}
+    Some(Sample{key:RouteKey{epoch:epoch.into(),requested:req,slot},received,deadline,_mask:mask})
+}
+#[derive(Default)]
+pub(super) struct Probe { pending:Option<Receiver<Option<Sample>>>, latest:Option<Sample>, requested:Option<i32>, next:Option<Instant> }
+impl Probe {
+    pub(super) fn reset(&mut self){*self=Self::default();}
+    pub(super) fn current(&self,now:Instant,requested:i32)->Option<&Sample>{self.latest.as_ref().filter(|s|s.current(now,requested))}
+    pub(super) fn tick(&mut self,enabled:bool,requested:i32,now:Instant,port:u16){
+        if !enabled{self.reset();return;}
+        if self.requested!=Some(requested){self.reset();self.requested=Some(requested);}
+        if let Some(rx)=&self.pending {
+            match rx.try_recv(){
+                Ok(value)=>{self.pending=None;self.latest=value.filter(|s|s.current(now,requested));}
+                Err(TryRecvError::Disconnected)=>{self.pending=None;self.latest=None;}
+                Err(TryRecvError::Empty)=>{}
+            }
+        }
+        if self.latest.as_ref().is_some_and(|s|!s.current(now,requested)){self.latest=None;}
+        if self.pending.is_some()||self.next.is_some_and(|at|now<at){return;}
+        self.next=now.checked_add(POLL);
+        let Some(nonce)=super::phone_target::binding_nonce() else {self.latest=None;return;};
+        let (tx,rx)=mpsc::channel();
+        if std::thread::Builder::new().name("vrfusion-pad-route".into()).spawn(move||{
+            let read=||{
+                let sock=super::connect_telemetry_udp(port,IO)?;
+                let cmd=format!("GET_PAD_ROUTE {nonce}");let started=Instant::now();
+                sock.send(cmd.as_bytes()).ok()?;let mut buf=[0u8;256];let n=sock.recv(&mut buf).ok()?;
+                let received=Instant::now();if n>=buf.len(){return None;}
+                parse_route(std::str::from_utf8(&buf[..n]).ok()?,&nonce,requested,started,received)
+            };let _=tx.send(read());
+        }).is_ok(){self.pending=Some(rx);}else{self.latest=None;}
+    }
+}
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(super) enum Plan { Button{physical:usize,action:i32},Axis{vr:usize,physical:usize,invert:i32} }
+impl Plan {
+    fn command(self,nonce:&str,key:&RouteKey)->Option<String>{
+        if !hex(nonce,16)||!hex(&key.epoch,32){return None;}
+        let args=format!("{nonce} {} {} {}",key.epoch,key.requested,key.slot);
+        match self {
+            Self::Button{physical,action} if physical<16&&(1..=12).contains(&action)=>Some(format!("MAP_BTN_ROUTE {args} {physical} {action}")),
+            Self::Axis{vr,physical,invert} if vr<4&&physical<6&&matches!(invert,-1|1)=>Some(format!("MAP_AXIS_ROUTE {args} {vr} {physical} {invert}")),
+            _=>None,
+        }
+    }
+    // Readback after ambiguous/error ACK is informational only, never save authority.
+    fn observed_match(self,text:&str)->Option<bool>{
+        if text.len()>=512||!text.is_ascii(){return None;}
+        let mut map=None;let mut axes=None;let mut inv=None;
+        for f in text.strip_prefix("PAD:")?.split(';'){
+            let(k,v)=f.split_once('=')?;let dest=match k{"MAP"=>&mut map,"AXES"=>&mut axes,"AINV"=>&mut inv,_=>continue};
+            if dest.replace(v).is_some(){return None;}
+        }
+        fn array(s:&str,size:usize,min:i32,max:i32)->Option<Vec<i32>>{
+            let vals=s.split(',').map(|x|number(x,min,max)).collect::<Option<Vec<_>>>()?;
+            (vals.len()==size).then_some(vals)
+        }
+        match self {
+            Self::Button{physical,action} if physical<16=>{
+                let map=array(map?,16,0,12)?;
+                Some(map[physical]==action&&map.iter().enumerate().all(|(i,a)|i==physical||*a!=action))
+            }
+            Self::Axis{vr,physical,invert} if vr<4=>{
+                let axes=array(axes?,4,-1,5)?;let inv=array(inv?,4,-1,1)?;
+                if inv.contains(&0){return None;}Some(axes[vr]==physical as i32&&inv[vr]==invert)
+            }
+            _=>None,
+        }
+    }
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(super) enum Feedback { Applied,AckNotSaved,Stale,Invalid,Unknown,ObservedMatch,ObservedDifferent,Cancelled }
+fn parse_ack(text:&str,nonce:&str,key:&RouteKey)->Option<Feedback>{
+    if text.len()>=256||!hex(nonce,16)||!hex(&key.epoch,32){return None;}
+    let mut f=text.strip_prefix("PAD_MAP_ROUTE:")?.split(',');
+    if f.next()?!=nonce||f.next()?!=key.epoch{return None;}
+    let result=match f.next()?{"OK"=>Feedback::Applied,"STALE"=>Feedback::Stale,"INVALID"=>Feedback::Invalid,_=>return None};
+    f.next().is_none().then_some(result)
+}
+#[derive(Clone)]
+struct SendGate(Arc<Mutex<bool>>);
+impl SendGate {
+    fn new()->Self{Self(Arc::new(Mutex::new(true)))}
+    fn cancel(&self){if let Ok(mut open)=self.0.lock(){*open=false;}}
+    fn send<T>(&self,deadline:Instant,call:impl FnOnce()->Option<T>)->Option<T>{
+        let open=self.0.lock().ok()?;
+        (*open&&Instant::now()<deadline).then(call).flatten()
+    }
+}
+struct Completion { feedback:Feedback, received:Instant }
+pub(super) struct Work { pub(super) key:RouteKey,plan:Plan,deadline:Instant,rx:Receiver<Completion>,gate:SendGate,cancelled:bool }
+impl Work {
+    #[cfg(test)]
+    pub(super) fn fixture_ready_ack(now:Instant,plan:Plan)->(Sample,Self){
+        let key=RouteKey{epoch:"0123456789abcdef0123456789abcdef".into(),requested:-1,slot:1};
+        let deadline=now+TTL;
+        let sample=Sample{key:key.clone(),received:now,deadline,_mask:0};
+        let(tx,rx)=mpsc::channel();tx.send(Completion{feedback:Feedback::Applied,received:now}).unwrap();
+        (sample,Self{key,plan,deadline,rx,gate:SendGate::new(),cancelled:false})
+    }
+    pub(super) fn start(sample:&Sample,plan:Plan,now:Instant,port:u16)->Option<Self>{
+        if !sample.current(now,sample.key.requested){return None;}
+        let nonce=super::phone_target::binding_nonce()?;
+        let key=sample.key.clone();let command=plan.command(&nonce,&key)?;let deadline=sample.deadline;
+        let gate=SendGate::new();let worker_gate=gate.clone();let worker_key=key.clone();
+        let(tx,rx)=mpsc::channel();
+        std::thread::Builder::new().name("vrfusion-pad-map".into()).spawn(move||{
+            let send=||->Option<(Feedback,Instant)>{
+                let sock=super::connect_telemetry_udp(port,IO)?;
+                sock.set_nonblocking(true).ok()?;
+                worker_gate.send(deadline,||sock.send(command.as_bytes()).ok().filter(|n|*n==command.len()))?;
+                sock.set_nonblocking(false).ok()?;
+                let mut buf=[0u8;256];let n=sock.recv(&mut buf).ok()?;let received=Instant::now();
+                if n>=buf.len()||received>=deadline{return None;}
+                Some((parse_ack(std::str::from_utf8(&buf[..n]).ok()?,&nonce,&worker_key)?,received))
+            };
+            let (mut feedback,received)=send().unwrap_or((Feedback::Unknown,Instant::now()));
+            if feedback!=Feedback::Applied {
+                // A fresh socket; result is only current map observation, not an ACK.
+                let observed=||{
+                    let sock=super::connect_telemetry_udp(port,IO)?;sock.send(b"GET_PAD").ok()?;
+                    let mut buf=[0u8;512];let n=sock.recv(&mut buf).ok()?;if n>=buf.len(){return None;}
+                    plan.observed_match(std::str::from_utf8(&buf[..n]).ok()?)
+                };
+                if feedback==Feedback::Unknown { feedback=match observed(){Some(true)=>Feedback::ObservedMatch,Some(false)=>Feedback::ObservedDifferent,None=>Feedback::Unknown}; }
+            }
+            let _=tx.send(Completion{feedback,received});
+        }).ok()?;
+        Some(Self{key,plan,deadline,rx,gate,cancelled:false})
+    }
+    pub(super) fn cancel(&mut self){self.cancelled=true;self.gate.cancel();}
+    pub(super) fn poll(&mut self,current:Option<&Sample>,now:Instant)->Option<(Feedback,Option<Plan>)>{
+        if !current.is_some_and(|s|s.key==self.key&&s.current(now,self.key.requested)){self.cancel();}
+        match self.rx.try_recv(){
+            Ok(done)=>{
+                let saved=(!self.cancelled&&done.feedback==Feedback::Applied&&done.received<self.deadline&&now<self.deadline).then_some(self.plan);
+                let feedback=if saved.is_some(){Feedback::Applied}else if done.feedback==Feedback::Applied{Feedback::AckNotSaved}else{done.feedback};
+                Some((feedback,saved))
+            }
+            Err(TryRecvError::Disconnected)=>Some((Feedback::Unknown,None)),
+            Err(TryRecvError::Empty)=>None,
+        }
+    }
+}
+impl Drop for Work {fn drop(&mut self){self.gate.cancel();}}
+
+/// Actual UI polling boundary. A live driver with missing/stale proof never
+/// uses Auto or a different XInput slot; local-only offline preview is separate.
+pub(super) fn poll_selected(driver_current:bool,enabled:bool,requested:i32,sample:Option<&Sample>,now:Instant,
+    mut poll:impl FnMut(i32)->(i32,u32,[f32;6]))->(i32,u32,[f32;6]){
+    let empty=(-1,0,[0.0;6]);
+    if !enabled{return empty;}
+    if !driver_current{return poll(requested);}
+    let Some(s)=sample.filter(|s|s.current(now,requested)) else{return empty;};
+    let actual=poll(s.key.slot());if actual.0==s.key.slot(){actual}else{empty}
+}
+
+pub(super) fn axis_edge(neutral:&mut bool,axes:&[f32;6])->Option<usize>{
+    if !axes.iter().all(|v|v.is_finite()){*neutral=false;return None;}
+    if !*neutral{if axes.iter().all(|v|v.abs()<=0.2){*neutral=true;}return None;}
+    axes.iter().enumerate().filter(|(_,v)|v.abs()>0.55).max_by(|(_,a),(_,b)|a.abs().total_cmp(&b.abs())).map(|(i,_)|i)
+}
+pub(super) fn button_edge(previous:&mut u32,mask:u32)->Option<usize>{
+    let pressed=(mask&!(*previous))&0xffff;*previous=mask&0xffff;
+    (pressed.count_ones()==1).then(||pressed.trailing_zeros() as usize)
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    const N:&str="0123456789abcdef";const E:&str="0123456789abcdef0123456789abcdef";
+    fn route(at:Instant)->Sample{parse_route(&format!("PAD_ROUTE:REQ={N};EPOCH={E};IDX=-1;SLOT=1;MASK=16;AGE_MS=40"),N,-1,at,at+Duration::from_millis(10)).unwrap()}
+    #[test]fn route_proof_matches_sticky_slot_and_captures_age(){
+        let at=Instant::now();let s=route(at);assert_eq!(s.key.slot(),1);assert_eq!(s._mask,16);assert_eq!(s.deadline,at+Duration::from_millis(210));
+        assert!(s.current(at+Duration::from_millis(10),-1));assert!(!s.current(s.deadline,-1));assert!(!s.current(at+Duration::from_millis(10),0));
+        let base=format!("PAD_ROUTE:REQ={N};EPOCH={E};IDX=-1;SLOT=1;MASK=16;AGE_MS=40");
+        for bad in [base.replace("SLOT=1","SLOT=-1"),base.replace("IDX=-1","IDX=0"),base.replace("AGE_MS=40","AGE_MS=250"),
+            base.replace("MASK=16","MASK=65536"),base.replace("SLOT=1","SLOT=01"),format!("{base};SLOT=1"),base.replace(N,"1123456789abcdef"),base.replace(E,"")]{
+            assert!(parse_route(&bad,N,-1,at,at).is_none());
+        }
+    }
+    #[test]fn guard_ack_and_readback_exact(){
+        let at=Instant::now();let s=route(at);let p=Plan::Button{physical:2,action:5};
+        assert_eq!(p.command(N,&s.key).unwrap(),format!("MAP_BTN_ROUTE {N} {E} -1 1 2 5"));
+        assert_eq!(parse_ack(&format!("PAD_MAP_ROUTE:{N},{E},OK"),N,&s.key),Some(Feedback::Applied));
+        assert!(parse_ack(&format!("PAD_MAP_ROUTE:{N},{E},OK,extra"),N,&s.key).is_none());
+        assert_eq!(p.observed_match("PAD:MAP=0,0,5,0,0,0,0,0,0,0,0,0,0,0,0,0"),Some(true));
+        assert_eq!(p.observed_match("PAD:MAP=5,0,5,0,0,0,0,0,0,0,0,0,0,0,0,0"),Some(false));
+        let a=Plan::Axis{vr:1,physical:3,invert:-1};assert_eq!(a.observed_match("PAD:AXES=0,3,2,1;AINV=1,-1,1,1"),Some(true));
+        let gate=SendGate::new();gate.cancel();assert!(gate.send(at+TTL,||Some(1)).is_none());
+    }
+    #[test]fn actual_ui_poll_never_falls_back_to_first_local_pad(){
+        let at=Instant::now();let sample=route(at);let now=at+Duration::from_millis(20);
+        let mut calls=Vec::new();
+        let value=poll_selected(true,true,-1,Some(&sample),now,|slot|{calls.push(slot);(slot,4,[0.0;6])});
+        assert_eq!(calls,vec![1]);assert_eq!(value.0,1);
+        assert_eq!(poll_selected(true,true,-1,Some(&sample),now,|_|(0,8,[0.8;6])),(-1,0,[0.0;6]));
+        for (proof,time,req) in [(None,now,-1),(Some(&sample),sample.deadline,-1),(Some(&sample),now,0)]{
+            assert_eq!(poll_selected(true,true,req,proof,time,|_|panic!("unknown online route cannot poll local")) ,(-1,0,[0.0;6]));
+        }
+        assert_eq!(poll_selected(false,true,-1,None,now,|slot|{assert_eq!(slot,-1);(0,4,[0.0;6])}).0,0);
+    }
+    #[test]fn cancelled_worker_paused_before_send_is_fenced(){
+        use std::sync::Barrier;
+        let gate=SendGate::new();let worker=gate.clone();
+        let ready=Arc::new(Barrier::new(2));let resume=Arc::new(Barrier::new(2));let r=ready.clone();let g=resume.clone();
+        let task=std::thread::spawn(move||{r.wait();g.wait();worker.send(Instant::now()+TTL,||Some(1))});
+        ready.wait();gate.cancel();resume.wait();assert_eq!(task.join().unwrap(),None);
+    }
+    #[test]fn neutral_and_held_edges_are_not_captured(){
+        let mut neutral=false;let mut axes=[0.0;6];axes[2]=0.8;
+        assert!(axis_edge(&mut neutral,&axes).is_none());axes[2]=0.0;assert!(axis_edge(&mut neutral,&axes).is_none());
+        axes[4]=0.7;assert_eq!(axis_edge(&mut neutral,&axes),Some(4));
+        let mut prev=1;assert!(button_edge(&mut prev,1).is_none());assert!(button_edge(&mut prev,0).is_none());
+        assert_eq!(button_edge(&mut prev,1),Some(0));assert!(button_edge(&mut prev,7).is_none());
+    }
+    #[test]fn ack_never_persists_on_route_change_or_expiry(){
+        let at=Instant::now();let s=route(at);let now=at+Duration::from_millis(20);let plan=Plan::Button{physical:1,action:2};
+        let make=|feedback,received|{let(tx,rx)=mpsc::channel();tx.send(Completion{feedback,received}).unwrap();Work{key:s.key.clone(),plan,deadline:s.deadline,rx,gate:SendGate::new(),cancelled:false}};
+        assert_eq!(make(Feedback::Applied,now).poll(Some(&s),now),Some((Feedback::Applied,Some(plan))));
+        assert_eq!(make(Feedback::Applied,now).poll(None,now),Some((Feedback::AckNotSaved,None)));
+        assert_eq!(make(Feedback::Applied,now).poll(Some(&s),s.deadline),Some((Feedback::AckNotSaved,None)));
+        assert_eq!(make(Feedback::ObservedMatch,now).poll(Some(&s),now),Some((Feedback::ObservedMatch,None)));
+        let mut changed=s.clone();changed.key.epoch="1123456789abcdef0123456789abcdef".into();
+        assert_eq!(make(Feedback::Applied,now).poll(Some(&changed),now),Some((Feedback::AckNotSaved,None)));
+    }
+}

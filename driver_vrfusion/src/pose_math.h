@@ -349,6 +349,20 @@ struct BasicPoseInterpolator {
         return false;
     }
 
+    // Hold what is being presented without deriving motion across an input
+    // filter transition. Preserve validity/freshness outside this interpolator.
+    void HoldPublishedAndInvalidateBaseline() {
+        if (initialized) {
+            vr::DriverPose_t displayed{};
+            FillPose(displayed);
+            Reset(float(displayed.vecPosition[0]), float(displayed.vecPosition[1]),
+                  float(displayed.vecPosition[2]), displayed.qRotation);
+        }
+        initialized = false;
+        outlierFrames = 0;
+        ZeroVelocity();
+    }
+
     void ZeroVelocity() {
         vel[0] = vel[1] = vel[2] = 0.0f;
         holdRotVel = true;

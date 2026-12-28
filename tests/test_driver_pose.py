@@ -24,13 +24,22 @@ yaw = section("if (g_autoYawDriftFix.load() &&", "const bool frameFlipped =")
 yaw_state = section("static std::mutex g_hmdYawCorrectionMutex;", "static std::atomic<bool>  g_isFacingBack")
 controller = section("class CVRFusionController", "class CVRFusionTracker")
 controller_updates = controller[controller.index("    void UpdatePosition(float x"):controller.index("    void UpdateFromXInput(")]
+desktop_v2 = section("static vrfusion::FbtCaptureSequence g_fbtCaptureSequence;", "static bool TryFrozenFbtPose(size_t index,vr::DriverPose_t& pose) {")
 frozen_pose = section("static bool TryFrozenFbtPose(size_t index,vr::DriverPose_t& pose) {", "// Caller holds the pose mutex.")
 fbt_persistence = section("static bool SaveFbtOffsets(", "static bool FbtDiagnosticFresh") + section("static void InvalidateFbtProfileWriteLocked(", "static std::atomic<bool>  g_kinectAutoTilt")
-pad_globals = section("static std::atomic<float> g_stickDeadzone", "static std::atomic<float> g_hapticStrength")
-pad_globals += section("static std::atomic<int>  g_stickAxisMap", "static void ResetPadMapDefaults")
+radar_globals = section("static std::mutex g_obstacleSampleMutex;", "static std::string g_phoneSenderIp;")
+radar_lifecycle = section("static void RetireRadarObstacleSample()", "static std::mutex g_kinectSensorMutex;")
+pad_globals = section("static std::atomic<int>  g_activePadSlot", "static std::atomic<int>   g_ctrlOrientMode")
+pad_globals += section("struct PadMapping {", "class CVRFusionController")
 pad_input = section("    void UpdateFromXInput(", "    bool IsActivated() const")
 pad_members = section("    std::mutex m_inputMutex;", "\n};")
 pad_publish = section("static void PublishGamepadInputs(", "static void GamepadThread()")
+vsync_query = section("    bool GetTimeSinceLastVsync(", "\nprivate:").replace(" override", "")
+tracker_class = section("class CVRFusionTracker : public ITrackedDeviceServerDriver", "class CVRFusionBaseStation")
+tracker_pose = tracker_class[tracker_class.index("    DriverPose_t GetPose() override"):tracker_class.index("    void UpdateMeasuredLeg(")].replace(" override", "")
+base_station = section("class CVRFusionBaseStation", "// Global device instances")
+base_pose = base_station[base_station.index("    DriverPose_t GetPose() override"):base_station.index("    bool IsActivated() const")].replace(" override", "")
+base_fields = base_station[base_station.index("    std::atomic<bool> m_connected"):base_station.rindex("};")]
 tracker_updates = section("    void UpdateMeasuredLeg(uint64_t frameMs,", "    bool IsActivated() const")
 display_protocol = section("static void ExpirePhoneImuSessionLocked(", "static void UdpReceiverThread()")
 
@@ -47,6 +56,7 @@ fixture = r'''
 #include <mutex>
 #include <thread>
 #include "hmd_imu.h"
+#include "neutral_yaw_confirmation.h"
 #include "imu_session.h"
 #include "display_settings_command.h"
 #include "driver_command_dispatch.h"
@@ -59,7 +69,10 @@ fixture = r'''
 
 #include "mirror_lifecycle.h"
 #include "kinect_tilt_mailbox.h"
+#include "kinect_smoothing.h"
 #include "pose_math.h"
+#include "input_publish_retry.h"
+using vr::VRInputError_None;
 using vr::TrackingResult_Uninitialized;
 using vr::TrackingResult_Running_OK;
 using vr::TrackingResult_Running_OutOfRange;
@@ -308,6 +321,162 @@ static void testHmdWorldAlignment() {
     assert(!p.poseIsValid && p.deviceIsConnected && p.result == TrackingResult_Running_OutOfRange);
 }
 
+static std::atomic<bool> g_kinectSelectedActive{false},g_kinectTracking{false};
+static std::mutex g_kinectSensorMutex;
+static vrfusion::KinectSensorSelector g_kinectSensorSelector;
+''' + desktop_v2 + r'''
+static void testDesktopV2() {
+    using namespace vrfusion;
+    const std::string nonce="0123456789abcdef",epoch=nonce+nonce;
+    const std::string query="GET_FBT_DESKTOP_V2 "+nonce;
+    const std::string prefix="FBT_FREEZE_DESKTOP_V2 "+nonce+" "+epoch+" ";
+    const std::string confirm=" CONFIRM_HEADSET_REMOVED";
+    const std::string unavailable="FBT_DESKTOP_V2:"+nonce+",UNAVAILABLE";
+    auto reply=[](const std::string& command,bool local=true) {
+        return DesktopV2Reply(ParseDriverCommand(command),local);
+    };
+    const auto select=[](const std::string& token) {
+        KinectInventory inventory{};
+        inventory.complete=true;inventory.count=1;inventory.entries[0]={L"fixture",true};
+        g_kinectSensorSelector={};
+        g_kinectSensorSelector.Observe(inventory,token);
+        assert(!g_kinectSensorSelector.ActiveRoute().slot);
+        assert(!g_kinectSensorSelector.CommitPending(inventory,{}).empty());
+        g_kinectSensorSelector.Finish(true);
+        g_kinectSelectedActive=true;
+    };
+    fixtureTickMs=1000;
+    assert(reply(query)==unavailable);
+    select(epoch);
+    const auto owner=g_kinectSensorSelector.ActiveRoute();
+    assert(owner.slot==1&&reply(query)==unavailable);
+    assert(!PendingFbtGeneration());
+    const auto begin=[&]() {
+        g_fbtFreeze.Begin(fixtureTickMs,true,owner,g_fbtCaptureSequence.Next());
+        return PendingFbtGeneration();
+    };
+    FbtFreezeFrame frame{};
+    frame.desktopValid=true;
+    for(size_t i=0;i<8;i++){
+        frame.proximal[i]={0,.2f,0};
+        assert(BuildFbtFrame({1,0,0},{0,1,0},frame.axes[i]));
+    }
+    const auto first=begin();
+    assert(first==1&&!AcceptFbtFrame(0,&frame,1000,true));
+    assert(AcceptFbtFrame(first));
+    g_fbtFreeze.Release();
+    assert(!g_fbtFreeze.generation&&!g_fbtFreeze.route.slot);
+    const auto second=begin();
+    assert(second==2&&!AcceptFbtFrame(first)&&!AcceptFbtFrame(first,&frame,1000,true));
+    assert(!g_fbtFreeze.count);
+    g_kinectSelectedActive=false;
+    assert(!AcceptFbtFrame(second)&&!AcceptFbtFrame(second,&frame,1000,true));
+    g_kinectSelectedActive=true;
+    for(unsigned i=0;i<6;++i) {
+        fixtureTickMs=1000+i*30;
+        assert(AcceptFbtFrame(second)&&AcceptFbtFrame(second,&frame,fixtureTickMs,true));
+    }
+    assert(g_fbtFreeze.DesktopAvailable()&&!PendingFbtGeneration());
+    const std::string tuple=nonce+","+epoch+",1,2,1150";
+    const std::string lock=prefix+"1 2 1150"+confirm;
+    const std::string ack="FBT_DESKTOP_ACK_V2:"+tuple+",";
+    assert(reply(query)=="FBT_DESKTOP_V2:"+tuple+",300000,READY");
+    assert(reply(query,false).empty()&&reply(lock,false).empty());
+    for(const auto& malformed:{" "+query,"GET_FBT_DESKTOP_V2\t"+nonce," "+lock,lock+" "}) {
+        const auto parsed=ParseDriverCommand(malformed);
+        assert(IsDesktopV2Envelope(parsed,malformed)&&!parsed.valid&&reply(malformed).empty());
+    }
+    assert(!IsDesktopV2Envelope(ParseDriverCommand("GET_STAT"),"GET_STAT"));
+    assert(ParseDriverCommand(query).loopbackOnly&&ParseDriverCommand(lock).loopbackOnly);
+    assert(RequiresActiveKinectSensor(ParseDriverCommand(lock)));
+    assert(!RequiresActiveKinectSensor(ParseDriverCommand("FBT_FREEZE_RELEASE")));
+    for(const auto& bad:{query+" x",query+" ",std::string("GET_FBT_DESKTOP_V2 0000000000000000"),
+            prefix+"0 2 1150"+confirm,prefix+"9 2 1150"+confirm,prefix+"1 0 1150"+confirm,
+            prefix+"1 02 1150"+confirm,prefix+"1 2 01150"+confirm,prefix+"1 2 +1150"+confirm,
+            prefix+"1 2 0"+confirm,prefix+"1 2 18446744073709551616"+confirm,
+            prefix+"1 18446744073709551616 1"+confirm,lock+" x",lock+std::string(256,'x'),
+            lock+std::string(1,'\0'),prefix+"1 2 1150",prefix+"1  2 1150"+confirm,
+            "FBT_FREEZE_DESKTOP_V2 "+nonce+" "+std::string(32,'0')+" 1 2 1150"+confirm,
+            "FBT_FREEZE_DESKTOP_V2 "+nonce+" "+std::string(32,'A')+" 1 2 1150"+confirm}) {
+        assert(!ParseDriverCommand(bad).valid&&reply(bad).empty());
+    }
+    assert(ParseDriverCommand(prefix+"8 18446744073709551615 18446744073709551615"+confirm).valid);
+    for(const auto& stale:{prefix+"2 2 1150"+confirm,prefix+"1 1 1150"+confirm,
+            prefix+"1 2 1151"+confirm,"FBT_FREEZE_DESKTOP_V2 "+nonce+" "+std::string(32,'a')+" 1 2 1150"+confirm}) {
+        const auto text=reply(stale);
+        assert(text.size()>=6&&text.substr(text.size()-6)==",STALE");
+    }
+    assert(!g_fbtFreeze.desktopLocked&&g_fbtFreeze.renewedAt==1150);
+    fixtureTickMs=1160;
+    assert(reply(lock)==ack+"OK"&&g_fbtFreeze.renewedAt==1160);
+    fixtureTickMs=1170;
+    assert(reply(lock)==ack+"STALE"&&g_fbtFreeze.renewedAt==1160);
+    assert(reply(query)=="FBT_DESKTOP_V2:"+tuple+",299990,LOCKED");
+    g_fbtFreeze.Release();
+    assert(reply(lock)==ack+"UNAVAILABLE"&&!g_fbtFreeze.desktopLocked);
+    // Deliberately reuse the same tick; the new generation must fence the old request.
+    const auto frozen=[&]() {
+        begin();
+        g_fbtFreeze.status=FbtFreezeStatus::Frozen;
+        g_fbtFreeze.frozenAt=g_fbtFreeze.renewedAt=1150;
+        g_fbtFreeze.snapshot.desktopValid=true;
+    };
+    frozen();
+    assert(reply(lock)==ack+"STALE");
+    const auto third=prefix+"1 3 1150"+confirm;
+    g_kinectSensorSelector.Disconnect();
+    assert(reply(query)==unavailable&&reply(third).find(",UNAVAILABLE")!=std::string::npos);
+    select(std::string(32,'a'));
+    assert(reply(query)==unavailable&&!g_fbtFreeze.desktopLocked);
+    select(epoch);
+    fixtureTickMs=1150+kFbtFreezeHoldMs;
+    assert(reply(third).find(",UNAVAILABLE")!=std::string::npos&&g_fbtFreeze.status==FbtFreezeStatus::Expired);
+    fixtureTickMs=1200;
+    frozen();
+    StopFbtProvider();
+    assert(reply(query)==unavailable&&!g_fbtFreeze.generation&&!g_fbtFreeze.desktopLocked);
+    FbtCaptureSequence exhausted{UINT64_MAX-1};
+    assert(exhausted.Next()==UINT64_MAX&&!exhausted.Next()&&!exhausted.Next());
+    g_running=true;g_kinectSelectedActive=false;g_kinectSensorSelector={};fixtureTickMs=1000;
+}
+''' + radar_globals + radar_lifecycle + r'''
+static void testRadarLifecycleRetirement() {
+    constexpr uint64_t now=1000;
+    const auto fill=[&] {
+        g_lastRadarFloorSampleMs=now;
+        g_radarFloorPlane[0]=0.f;g_radarFloorPlane[1]=1.f;g_radarFloorPlane[2]=0.f;g_radarFloorPlane[3]=1.25f;
+        g_lastObstacleSampleMs=now;g_nearestObstacleDist=.42f;
+        g_lastDepthCoverageMs=now;std::fill_n(g_depthCoverage,3,80);
+        std::fill_n(g_depthCoverage3x3,9,90);g_depthLowEdgeBits=3;
+    };
+    fill();g_kinectSelectedActive=true;g_kinectTracking=true;
+    auto sample=ReadRadarTelemetry(now);
+    assert(sample.floorAgeMs==0&&near(sample.floorDistM,1.25));
+    assert(sample.obstacleAgeMs==0&&near(sample.obstacleDist,.42));
+    assert(sample.depthCoverageAgeMs==0&&sample.depthCoverage[0]==80&&sample.depthCoverage3x3[8]==90&&sample.depthLowEdgeBits==3);
+    // Body validity alone never renews the old obstacle sample.
+    g_kinectTracking=false;sample=ReadRadarTelemetry(now);
+    assert(sample.obstacleAgeMs==vrfusion::kUnknownFloorAgeMs&&sample.obstacleDist==99);
+    assert(sample.floorAgeMs==0&&sample.depthCoverageAgeMs==0);
+    RetireRadarObstacleSample();g_kinectTracking=true;sample=ReadRadarTelemetry(now);
+    assert(sample.obstacleAgeMs==vrfusion::kUnknownFloorAgeMs);
+    assert(sample.floorAgeMs==0&&sample.depthCoverageAgeMs==0);
+    // Known selected retirement hides data immediately even before timestamp cleanup.
+    fill();g_kinectSelectedActive=false;sample=ReadRadarTelemetry(now);
+    assert(sample.floorAgeMs==vrfusion::kUnknownFloorAgeMs&&sample.floorDistM==0&&sample.floorSideDeg==0);
+    assert(sample.obstacleAgeMs==vrfusion::kUnknownFloorAgeMs&&sample.obstacleDist==99);
+    assert(sample.depthCoverageAgeMs==vrfusion::kUnknownFloorAgeMs&&sample.depthCoverage[0]==-1&&sample.depthCoverage3x3[8]==-1&&sample.depthLowEdgeBits==0);
+    RetireRadarSensorSamples();g_kinectSelectedActive=true;sample=ReadRadarTelemetry(now);
+    assert(sample.floorAgeMs==vrfusion::kUnknownFloorAgeMs&&sample.obstacleAgeMs==vrfusion::kUnknownFloorAgeMs&&sample.depthCoverageAgeMs==vrfusion::kUnknownFloorAgeMs);
+    assert(g_lastRadarFloorSampleMs==0&&g_lastObstacleSampleMs==0&&g_lastDepthCoverageMs==0);
+    for(int c:g_depthCoverage)assert(c==-1);
+    for(int c:g_depthCoverage3x3)assert(c==-1);
+    assert(g_depthLowEdgeBits==0);
+    fill();sample=ReadRadarTelemetry(now+1);
+    assert(sample.floorAgeMs==1&&sample.obstacleAgeMs==1&&sample.depthCoverageAgeMs==1);
+    RetireRadarSensorSamples();g_kinectSelectedActive=false;g_kinectTracking=false;
+}
+
 static void testKinectSilenceExpiresWithoutEmptyFrames() {
     constexpr uint64_t latest = 10000;
     assert(!KinectObservationFresh(0, latest, 1150));
@@ -483,9 +652,10 @@ static void testFacingNeedsFreshImu() {
 
 float yawStep(float correction, float inputBodyYaw, float inputHmdYaw, float hmdGyroMag = 0,
               bool tracked = true, bool s_isFacingBack = false, bool enabled = true,
-              bool hmdLive = true) {
+              bool hmdLive = true, bool explicitConfirm = false, bool yawBasisStable = true) {
     const auto previousCorrection=g_hmdYawCorrectionRad.exchange(correction);
-    g_autoYawDriftFix.store(enabled);
+    SetHmdYawConfirmationEnabled(enabled);
+    fixtureTickMs += 20;
     const auto hmdYawEpoch=SnapshotHmdYawCorrection().epoch;
     constexpr int NUI_SKELETON_POSITION_TRACKED = 1;
     const int st_lsh = 1, st_rsh = 1, st_head = int(tracked);
@@ -498,40 +668,125 @@ float yawStep(float correction, float inputBodyYaw, float inputHmdYaw, float hmd
     inputHmdYaw += correction; // GetRawRotation() returns the world-corrected quaternion.
     const float hmdUnitX = -std::sin(inputHmdYaw), hmdUnitZ = -std::cos(inputHmdYaw);
 ''' + yaw + r'''
+    if (explicitConfirm) {
+        fixtureTickMs += 10;
+        ConfirmHmdYawNeutral(hmdYawEpoch,fixtureTickMs,inputHmdYaw,hmdLive);
+    }
     return g_hmdYawCorrectionRad.exchange(previousCorrection);
 }
 static void testYawEpoch() {
     FakeHmd h;
     ResetHmdYawCorrection();
+    fixtureTickMs += 20;
     const auto initial=SnapshotHmdYawCorrection();
-    assert(TryIntegrateHmdYawCorrection(initial.epoch,.15f));
+    ObserveHmdYawNeutral(initial.epoch,.15f,0,true);
+    assert(HmdYawNeutralReady(fixtureTickMs));
+    fixtureTickMs += 10;
+    assert(h.ConfirmNeutralYawClick(fixtureTickMs,true));
+    const auto applied=SnapshotHmdYawCorrection();
+    assert(applied.epoch!=initial.epoch&&near(applied.radians,.15f));
     double mag=0;bool live=false;uint64_t observed=0;
     const auto corrected=h.GetRawRotation(mag,live,&observed);
-    assert(observed==initial.epoch&&corrected.y!=0);
+    assert(observed==applied.epoch&&corrected.y!=0);
     std::thread resetter([]{ResetHmdYawCorrection();});resetter.join();
     const auto reset=SnapshotHmdYawCorrection();
     assert(reset.radians==0&&reset.epoch!=observed);
-    assert(!TryIntegrateHmdYawCorrection(observed,.15f));
+    fixtureTickMs += 20;
+    ObserveHmdYawNeutral(observed,.15f,0,true); // stale producer must not repopulate candidate
+    assert(!HmdYawNeutralReady(fixtureTickMs));
+    assert(!ConfirmHmdYawNeutral(observed,fixtureTickMs,0,true));
     assert(SnapshotHmdYawCorrection().radians==0);
     const auto fresh=h.GetRawRotation(mag,live,&observed);
-    assert(fresh.y==0&&observed==reset.epoch&&TryIntegrateHmdYawCorrection(observed,.15f));
+    assert(fresh.y==0&&observed==reset.epoch);
+    ObserveHmdYawNeutral(observed,.15f,0,true);
+    fixtureTickMs += 10;
+    assert(ConfirmHmdYawNeutral(observed,fixtureTickMs,0,true));
+    ResetHmdYawCorrection();
+}
+static void testNeutralYawClickQuality() {
+    // Exercise the real production CVRFusionHMD::ConfirmNeutralYawClick method.
+    // Motion and tilt are changed after a ready observation, not just at observation time.
+    for(int caseId=0;caseId<3;++caseId){
+        FakeHmd h;ResetHmdYawCorrection();fixtureTickMs+=20;
+        const auto initial=SnapshotHmdYawCorrection();
+        ObserveHmdYawNeutral(initial.epoch,.15f,0,true);
+        assert(HmdYawNeutralReady(fixtureTickMs));
+        if(caseId==0) h.m_imu.sample.gx=.2f;
+        else {
+            const float angle=caseId==1?.8f:-.8f;
+            h.m_imu.sample.qw=std::cos(angle/2);
+            h.m_imu.sample.qx=std::sin(angle/2);
+        }
+        fixtureTickMs+=10;const auto click=fixtureTickMs;
+        assert(!h.ConfirmNeutralYawClick(click,true));
+        assert(!HmdYawNeutralReady(fixtureTickMs));
+        assert(near(SnapshotHmdYawCorrection().radians,0));
+        // Recover quality, but the burned click must not become a queued action.
+        h.m_imu.sample.gx=0;h.m_imu.sample.qw=1;h.m_imu.sample.qx=0;
+        fixtureTickMs+=10;ObserveHmdYawNeutral(initial.epoch,.15f,0,true);
+        assert(!h.ConfirmNeutralYawClick(click,true));
+        fixtureTickMs+=10;
+        assert(h.ConfirmNeutralYawClick(fixtureTickMs,true));
+        assert(near(SnapshotHmdYawCorrection().radians,.15f));
+    }
     ResetHmdYawCorrection();
 }
 static void testYaw() {
-    assert(yawStep(0, 0.15f, 0.0f) > 0);
-    assert(near(yawStep(0.0, 0.3f, 0.0f), 0.0)); // Large intended turn shouldn't be corrected.
-    assert(near(yawStep(0.0, 0.1f, 0.0f, 0.10f), 0.0));
-    assert(near(yawStep(0.0, 0.1f, 0.0f, 0.0f, false), 0.0));
-    assert(near(yawStep(0.0, 0.1f, 0.0f, 0.0f, true, true), 0.0));
-    assert(near(yawStep(0.0, 0.1f, 0.0f, 0.0f, true, false, false), 0.0));
-    // A held/stale phone sample cannot steer the HMD yaw correction.
-    assert(near(yawStep(0.0, 0.1f, 0.0f, 0.0f, true, false, true, false), 0.0));
-    assert(near(yawStep(0, 3.13f, -3.13f), (6.26f - 6.28318530f) * 0.004f));
-    float correction = 0;
-    for (int i = 0; i < 1000; ++i) correction = yawStep(correction, 0.12f, 0.0f);
-    assert(correction > 0.117f && correction <= 0.120f);
-    assert(near(yawStep(0.35f, 0.45f, 0.0f), 0.35f));
-    assert(near(yawStep(-0.35f, -0.45f, 0.0f), -0.35f));
+    // A held intentional +8 degree look must remain untouched, no matter how
+    // many stationary observations arrive.
+    float correction=0;
+    for (int i=0;i<1000;++i) correction=yawStep(correction,0,.13962634f);
+    assert(near(correction,0));
+    // Explicit neutral confirmation (operator actually faces forward) can
+    // correct the same indistinguishable residual, without automatic drift inference.
+    assert(near(yawStep(0,.15f,0,0,true,false,true,true,true),.15f));
+    assert(near(yawStep(0, .3f, 0,0,true,false,true,true,true), 0)); // large residual rejected
+    assert(near(yawStep(0, .1f, 0, .10f,true,false,true,true,true),0)); // motion
+    assert(near(yawStep(0, .1f, 0,0,false,false,true,true,true),0)); // missing skeleton
+    assert(near(yawStep(0, .1f, 0,0,true,true,true,true,true),0)); // back-facing
+    assert(near(yawStep(0, .1f, 0,0,true,false,false,true,true),0)); // disabled
+    assert(near(yawStep(0, .1f, 0,0,true,false,true,false,true),0)); // stale phone
+    assert(near(yawStep(0, .1f, 0,0,true,false,true,true,true,false),0)); // changed body/basis
+    assert(near(yawStep(0, 3.13f,-3.13f,0,true,false,true,true,true),6.26f-6.28318530f));
+    assert(near(yawStep(.35f,.45f,0,0,true,false,true,true,true),.35f)); // bounded
+    assert(near(yawStep(-.35f,-.45f,0,0,true,false,true,true,true),-.35f));
+}
+static void testNeutralYawOneShot() {
+    using vrfusion::NeutralYawConfirmation;
+    NeutralYawConfirmation g;
+    float correction=0;
+    constexpr uint64_t epoch=42;
+    g.Invalidate(1000);
+    g.Observe(epoch,1010,0,.13962634f,true);
+    assert(!g.Confirm(epoch,1000,1011,.13962634f,true,correction)); // equal to reset
+    assert(!g.Confirm(epoch,999,1011,.13962634f,true,correction)); // pre-reset
+    assert(!g.Confirm(epoch,1012,1011,.13962634f,true,correction)); // future
+    assert(!g.Confirm(epoch,1010,1011,.13962634f,true,correction)); // equal sample; no pre-click proof
+    assert(near(correction,0));
+    g.Observe(epoch,1020,0,.13962634f,true);
+    g.Observe(epoch,1030,0,.13962634f,true); // post-click observation may only validate movement
+    assert(g.Confirm(epoch,1025,1031,.13962634f,true,correction));
+    assert(near(correction,-.13962634f));
+    g.Observe(epoch+1,1040,0,0,true);
+    assert(!g.Confirm(epoch+1,1025,1041,0,true,correction)); // duplicate click in newer observation
+    g.Invalidate(1100);
+    g.Observe(epoch+1,1110,0,0,true);
+    assert(!g.Confirm(epoch+1,1210,1211,0,true,correction)); // stale candidate
+    g.Observe(epoch+1,1220,0,0,true);
+    assert(!g.Confirm(epoch+1,1221,1421,0,true,correction)); // delayed click
+    g.Observe(epoch+1,1430,0,0,true);
+    g.Observe(epoch+1,1440,.08f,.08f,true);
+    assert(!g.Confirm(epoch+1,1435,1441,.08f,true,correction)); // body turned after click
+    g.Observe(epoch+1,1450,0,0,true);
+    g.Observe(epoch+1,1460,0,.08f,true);
+    g.Observe(epoch+1,1470,0,0,true);
+    assert(!g.Confirm(epoch+1,1455,1471,0,true,correction)); // intermediate excursion even if returned
+    g.Observe(epoch+1,1480,0,0,true);
+    g.Observe(epoch+1,1490,0,0,false); // skeleton lost
+    g.Observe(epoch+1,1500,0,0,true);
+    assert(!g.Confirm(epoch+1,1485,1501,0,true,correction)); // cannot use later reacquisition
+    assert(!g.Confirm(epoch+1,1501,1502,0,false,correction)); // current IMU stale
+    assert(near(correction,-.13962634f));
 }
 static void testPhoneSceneRate() {
     PhoneSceneRate rate;
@@ -557,12 +812,20 @@ using VRInputComponentHandle_t = uint64_t;
 constexpr auto k_ulInvalidInputComponentHandle = uint64_t(0);
 struct FakeVRInput {
     unsigned writes=0; bool latest=true;
+    VRInputComponentHandle_t failHandle=0;
+    void (*onUpdate)(VRInputComponentHandle_t)=nullptr;
     float values[64]{};
-    void UpdateBooleanComponent(VRInputComponentHandle_t handle, bool present, double){
-        ++writes; latest=present; assert(handle<64); values[handle]=present?1.0f:0.0f;
+    vr::EVRInputError UpdateBooleanComponent(VRInputComponentHandle_t handle, bool present, double){
+        ++writes; assert(handle<64); if(handle==failHandle)return vr::VRInputError_InvalidHandle;
+        latest=present;values[handle]=present?1.0f:0.0f;
+        if(onUpdate)onUpdate(handle);
+        return VRInputError_None;
     }
-    void UpdateScalarComponent(VRInputComponentHandle_t handle,float value,double){
-        ++writes; assert(handle<64); values[handle]=value;
+    vr::EVRInputError UpdateScalarComponent(VRInputComponentHandle_t handle,float value,double){
+        ++writes; assert(handle<64); if(handle==failHandle)return vr::VRInputError_InvalidHandle;
+        values[handle]=value;
+        if(onUpdate)onUpdate(handle);
+        return VRInputError_None;
     }
 };
 static FakeVRInput testInput;
@@ -663,14 +926,101 @@ static void testPadInputSourceChanges() {
     PublishGamepadInputs(pressed,-1); assert(testInput.writes==disconnectedWrites);
     PublishGamepadInputs(pressed,1); assertInputs(1.0f);
     // Remapping must still take effect without any new input packet.
-    g_stickAxisInv[0].store(-1); ++g_padMapVersion;
+    SetLegacyPadAxis(0,0,-1,true);
     PublishGamepadInputs(pressed,1);
     assert(testInput.values[left.m_joyX]==-1.0f);
     assert(testInput.values[right.m_joyX]==1.0f);
-    g_stickAxisInv[0].store(1); ++g_padMapVersion;
+    SetLegacyPadAxis(0,0,1,true);
+    PublishGamepadInputs(pressed,1);assertInputs(1.0f);
+    // Normal worker retirement must release held buttons, scalar axes and
+    // touches, and retire status even if no subsequent XInput poll occurs.
+    g_lastPadMask.store(0xffff);g_activePadSlot.store(1);
+    RetireGamepadInputs();assertInputs(0.0f);assert(g_lastPadMask.load()==0&&g_activePadSlot.load()==-1);
+    // A previous failed neutral is dirty but still within the 100ms retry
+    // delay. Terminal force must repair using neutral, never failed old input.
+    fixtureTickMs=1000;PublishGamepadInputs(pressed,1);assertInputs(1.0f);
+    testInput.failHandle=left.m_trigger;
+    fixtureTickMs=1010;PublishGamepadInputs(pressed,-1);
+    assert(testInput.values[left.m_trigger]==1.0f&&testInput.values[left.m_triggerAxis]==0.0f);
+    const auto pendingWrites=testInput.writes;
+    testInput.failHandle=0;fixtureTickMs=1011;PublishGamepadInputs(pressed,-1);
+    assert(testInput.writes==pendingWrites&&testInput.values[left.m_trigger]==1.0f);
+    RetireGamepadInputs();assertInputs(0.0f);assert(testInput.writes>pendingWrites);
     g_ctrlLeft=nullptr;g_ctrlRight=nullptr;
 }
 
+
+static void testPadMappingSnapshot() {
+    ResetPadMapDefaults();
+    const auto initial=ReadPadMapping();
+    assert(initial.axes[0]==0&&initial.axes[2]==2&&initial.invert[0]==1);
+    // Exact legacy fields, including no inversion change when omitted and
+    // SWAP's idempotence; reset preserves shaping as before.
+    SetLegacyPadAxis(0,4,-1,true);
+    SetLegacyPadAxis(0,5,1,false);
+    SetPadStickSource(1,3);
+    const auto beforeSwap=ReadPadMapping();
+    assert(beforeSwap.axes[0]==5&&beforeSwap.invert[0]==-1&&beforeSwap.axes[2]==4&&beforeSwap.axes[3]==5);
+    SetPadSwap(true);
+    const auto swapped=ReadPadMapping();
+    assert(swapped.version==beforeSwap.version+1&&swapped.swap&&swapped.leftSrc==2&&swapped.rightSrc==1);
+    assert(swapped.axes[0]==4&&swapped.axes[1]==5&&swapped.axes[2]==5&&swapped.axes[3]==1);
+    assert(swapped.invert[0]==1&&swapped.invert[2]==-1);
+    SetPadSwap(true);assert(ReadPadMapping().version==swapped.version);
+    SetPadSwap(false);
+    const auto unswapped=ReadPadMapping();
+    assert(unswapped.axes[0]==5&&unswapped.axes[2]==4&&unswapped.invert[0]==-1);
+    SetPadShaping(0.2f,true);SetPadShaping(1.5f,false);
+    const auto shaped=ReadPadMapping();
+    SetPadShaping(-1.0f,true);SetPadShaping(std::numeric_limits<float>::quiet_NaN(),false);
+    assert(ReadPadMapping().version==shaped.version);
+    ResetPadMapDefaults();
+    const auto reset=ReadPadMapping();
+    assert(reset.version==shaped.version+1&&!reset.swap&&reset.leftSrc==1&&reset.rightSrc==2);
+    assert(reset.axes[0]==0&&reset.invert[0]==1&&reset.deadzone==0.2f&&reset.sensitivity==1.5f);
+    SetPadShaping(0.08f,true);SetPadShaping(1.0f,false);
+
+    FakePadController left(1),right(32);
+    g_ctrlLeft=&left;g_ctrlRight=&right;
+    XINPUT_STATE pressed{};
+    pressed.dwPacketNumber=8;pressed.Gamepad.wButtons=0xffff;
+    pressed.Gamepad.sThumbLX=32767;pressed.Gamepad.sThumbRX=16384;
+    const float rightExpected=(16384.0f/32767.0f-0.08f)/(1.0f-0.08f);
+    const auto before=ReadPadMapping();
+    // Remap inside the first controller's actual mock OpenVR call. Any
+    // lock held across OpenVR would deadlock. Both controllers must
+    // publish only values derived from the same pre-remap snapshot.
+    testInput.onUpdate=+[](VRInputComponentHandle_t handle){
+        assert(handle>=1&&handle<32);
+        testInput.onUpdate=nullptr;
+        {
+            std::lock_guard<std::mutex> lock(g_padMapMutex);
+            SetPadAxisLocked(0,2,-1,true);
+            SetPadAxisLocked(2,0,-1,true);
+        }
+        SetLegacyPadButton(0,0);
+    };
+    PublishGamepadInputs(pressed,0);
+    assert(testInput.onUpdate==nullptr);
+    assert(testInput.values[left.m_joyX]==1.0f&&fabsf(testInput.values[right.m_joyX]-rightExpected)<1e-6f);
+    assert(testInput.values[right.m_btnA]==1.0f);
+    const auto after=ReadPadMapping();
+    assert(after.version==before.version+3);
+    assert(FormatPadMappingStatus(before,0,-1,65535)==
+           "PAD:SLOT=0;REQ=-1;MASK=65535;SWAP=0;LSTK=1;RSTK=2;AXES=0,1,2,3;AINV=1,1,1,1;MAP=8,9,3,4,2,7,10,5,11,12,0,0,0,0,1,6");
+    assert(FormatPadMappingStatus(after,0,-1,65535)==
+           "PAD:SLOT=0;REQ=-1;MASK=65535;SWAP=0;LSTK=1;RSTK=2;AXES=2,1,0,3;AINV=-1,1,-1,1;MAP=0,9,3,4,2,7,10,5,11,12,0,0,0,0,1,6");
+    // Identical XInput packet, but a new mapping revision must republish
+    // both controllers; same revision thereafter does not resend.
+    PublishGamepadInputs(pressed,0);
+    assert(fabsf(testInput.values[left.m_joyX]+rightExpected)<1e-6f&&testInput.values[right.m_joyX]==-1.0f);
+    assert(testInput.values[right.m_btnA]==0.0f);
+    const auto writes=testInput.writes;
+    PublishGamepadInputs(pressed,0);assert(testInput.writes==writes);
+    RetireGamepadInputs();assert(testInput.values[left.m_joyX]==0.0f&&testInput.values[right.m_joyX]==0.0f);
+    g_ctrlLeft=nullptr;g_ctrlRight=nullptr;
+    ResetPadMapDefaults();
+}
 
 static void testKinectTiltMailbox() {
     KinectTiltMailbox mailbox;
@@ -755,6 +1105,73 @@ static void testMirrorReadinessAndVsyncFallback() {
     assert(RemainingVsyncUs(target,now+std::chrono::milliseconds(5))==3333);
     assert(RemainingVsyncUs(target,target)==0);
     assert(RemainingVsyncUs(target,now+std::chrono::milliseconds(50))==0);
+}
+
+// The query method is extracted from the real HMD; the timing helper used
+// here is exactly the production member, with no display or native timer.
+struct FakeVirtualDisplay {
+    VirtualVsyncTiming m_vsyncTiming;
+''' + vsync_query + r'''
+};
+static void testVirtualVsyncTiming() {
+    using namespace std::chrono;
+    VirtualVsyncTiming timing;
+    const auto at=[](int64_t us){return VirtualVsyncTiming::Clock::time_point{}+microseconds(us);};
+    const auto initial=timing.Read();
+    assert(!initial.active&&initial.counter==0&&initial.anchorNs==0);
+    assert(!timing.Commit(initial,at(8333)));
+    timing.Activate(at(100000));
+    const auto old=timing.Read();
+    assert(old.active&&old.counter==0&&VirtualVsyncTiming::Anchor(old)==at(100000));
+    assert(timing.Commit(old,at(108333)));
+    const auto next=timing.Read();
+    assert(next.counter==1&&VirtualVsyncTiming::Anchor(next)==at(108333));
+    assert(old.counter==0&&VirtualVsyncTiming::Anchor(old)==at(100000)); // immutable old pair
+    assert(!timing.Commit(old,at(116666))); // concurrent waiter with old observation
+    assert(!timing.Commit(next,at(108333))); // no forward scheduled target
+    assert(VirtualVsyncTiming::PhaseSeconds(next,at(108332))==0.0f);
+    assert(fabsf(VirtualVsyncTiming::PhaseSeconds(next,at(109333))-0.001f)<1e-7f);
+    assert(fabsf(VirtualVsyncTiming::PhaseSeconds(next,at(128333))-
+                 fmodf(0.020f,1.0f/120.0f))<1e-7f); // preserve late modulo phase
+    timing.Deactivate();
+    assert(!timing.Commit(next,at(116666))&&!timing.Read().active);
+    timing.Activate(at(108333)); // even same anchor/counter cannot revive old wait
+    const auto restarted=timing.Read();
+    assert(restarted.active&&restarted.counter==1&&restarted.anchorNs==next.anchorNs);
+    assert(restarted.generation!=next.generation&&!timing.Commit(next,at(116666)));
+    assert(timing.Commit(restarted,at(116666))&&timing.Read().counter==2);
+
+    // Independent writer and reader: every observed pair follows exactly
+    // anchor=base+counter*period. The start barrier gives a known baseline.
+    VirtualVsyncTiming samples;
+    samples.Activate(at(500000));
+    std::atomic<bool> go{false},done{false};
+    std::thread writer([&]{
+        while(!go.load())std::this_thread::yield();
+        for(int i=1;i<=2000;++i){
+            const auto prior=samples.Read();
+            assert(samples.Commit(prior,at(500000+int64_t(i)*8333)));
+        }
+        done=true;
+    });
+    const auto coherent=[&]{
+        const auto pair=samples.Read();
+        assert(pair.active&&pair.counter<=2000);
+        assert(pair.anchorNs==500000000+int64_t(pair.counter)*8333000);
+    };
+    coherent();go=true;
+    while(!done.load()){coherent();std::this_thread::yield();}
+    writer.join();coherent();assert(samples.Read().counter==2000);
+
+    FakeVirtualDisplay display;
+    const auto now=VirtualVsyncTiming::Clock::now();
+    display.m_vsyncTiming.Activate(now);
+    assert(display.m_vsyncTiming.Commit(display.m_vsyncTiming.Read(),now+microseconds(8333)));
+    uint64_t counter=0;
+    float phase=-1.0f;
+    assert(display.GetTimeSinceLastVsync(&phase,&counter)&&counter==1);
+    assert(phase>=0.0f&&phase<1.0f/120.0f);
+    assert(display.GetTimeSinceLastVsync(nullptr,nullptr));
 }
 
 static void testSynchronizedTimerAndWorkerRestart() {
@@ -977,6 +1394,8 @@ static void testPhoneActivityAndHeadTranslation() {
     assert(heldX == 2.0f);
 }
 struct FixtureTrackerUpdates {
+    using DriverPose_t = vr::DriverPose_t;
+    size_t m_fbtIndex=6;
     std::mutex m_mutex;
     std::atomic<bool> m_tracked{false};
     std::atomic<bool> seated{false};
@@ -985,8 +1404,82 @@ struct FixtureTrackerUpdates {
     FixtureMeasuredKinectLeg m_leg;
     bool m_xyzStrict=false;
     uint64_t m_xyzLastMeasured=0;
-''' + tracker_updates + r'''
+    uint64_t m_nonLegLastAccepted=0;
+    bool m_nonLegHolding=false;
+''' + tracker_pose + tracker_updates + r'''
 };
+struct FixtureBaseStation {
+    using DriverPose_t = vr::DriverPose_t;
+''' + base_fields + base_pose + r'''
+};
+static void testBaseStationSelectionValidity() {
+    FixtureBaseStation station;
+    auto pose=station.GetPose();
+    assert(!pose.poseIsValid&&!pose.deviceIsConnected&&pose.result==TrackingResult_Uninitialized);
+    station.UpdatePose(0,1,-2,{1,0,0,0},true);
+    pose=station.GetPose();assert(pose.poseIsValid&&pose.deviceIsConnected&&pose.result==TrackingResult_Running_OK);
+    station.SetConnected(false);pose=station.GetPose();
+    assert(!pose.poseIsValid&&!pose.deviceIsConnected&&pose.result==TrackingResult_Uninitialized);
+}
+static void testNonLegExplicitHoldExpiry() {
+    using namespace vrfusion;
+    const vr::HmdQuaternion_t identity{1,0,0,0},zero{0,0,0,0};
+    const auto at=[](uint64_t ms){fixtureTickMs=ms;FixtureClock::value=FixtureClock::time_point{}+std::chrono::milliseconds(ms);};
+    const auto held=[](const vr::DriverPose_t& pose){
+        for(size_t i=0;i<3;i++)assert(pose.vecVelocity[i]==0&&pose.vecAngularVelocity[i]==0);
+    };
+    // Exercise actual production GetPose plus common Update/Hold paths for all
+    // non-leg roles. Whole-body loss without explicit segment hold keeps grace.
+    for(size_t joint:{0,1,6,7}) {
+        FixtureTrackerUpdates role;
+        role.m_legSeated=nullptr;role.m_fbtIndex=joint;
+        const uint64_t t=5000+1000*joint;
+        at(t);role.UpdatePose(0,0,0,identity,true);
+        assert(role.m_tracked&&!role.m_nonLegHolding&&role.m_nonLegLastAccepted==t);
+        at(t+33);role.UpdatePose(.03f,0,0,identity,true);
+        assert(role.m_nonLegLastAccepted==t+33&&role.GetPose().poseIsValid);
+        at(t+65);role.HoldPoseZeroVel();
+        assert(role.m_nonLegHolding&&role.m_nonLegLastAccepted==t+33);
+        at(t+100);role.HoldPoseZeroVel();
+        at(t+282);auto pose=role.GetPose(); // 249ms since last accepted pose
+        assert(pose.poseIsValid&&pose.result==TrackingResult_Running_OK);held(pose);
+        at(t+283);pose=role.GetPose(); // exact 250ms deadline, not first hold
+        assert(!pose.poseIsValid&&pose.result==TrackingResult_Running_OutOfRange);held(pose);
+        at(t+400);role.HoldPoseZeroVel();pose=role.GetPose();
+        assert(!pose.poseIsValid&&role.m_nonLegLastAccepted==t+33);held(pose);
+        at(t+433);role.UpdatePose(.4f,0,0,identity,true);
+        assert(role.GetPose().poseIsValid&&!role.m_nonLegHolding&&role.m_nonLegLastAccepted==t+433);
+        // No explicit loss observation: preserve pre-existing whole-body grace.
+        at(t+700);assert(role.GetPose().poseIsValid&&!role.m_nonLegHolding);
+        role.SetTracked(false);assert(!role.GetPose().poseIsValid&&!role.m_nonLegHolding&&role.m_nonLegLastAccepted==0);
+    }
+    FixtureTrackerUpdates rejected;rejected.m_legSeated=nullptr;
+    at(20000);rejected.UpdatePose(0,0,0,identity,true);
+    at(20033);rejected.UpdatePose(.02f,0,0,identity,true);
+    at(20066);rejected.UpdatePose(0,0,0,zero,true); // invalid pose, old tracked bit remains
+    at(20100);rejected.UpdatePosition(std::numeric_limits<float>::quiet_NaN(),0,0,true);
+    assert(rejected.m_nonLegHolding&&rejected.m_nonLegLastAccepted==20033);
+    at(20282);assert(rejected.GetPose().poseIsValid);held(rejected.GetPose());
+    at(20283);assert(!rejected.GetPose().poseIsValid);held(rejected.GetPose());
+    at(20333);rejected.UpdatePose(.3f,0,0,identity,true,true); // preserve accepted inferred legacy semantics
+    assert(rejected.GetPose().poseIsValid&&!rejected.m_nonLegHolding&&rejected.m_nonLegLastAccepted==20333);
+    at(20366);rejected.HoldPoseZeroVel();rejected.InvalidateOffsetPose();
+    assert(!rejected.GetPose().poseIsValid&&!rejected.m_nonLegHolding&&rejected.m_nonLegLastAccepted==0);
+    at(21000);rejected.UpdatePose(0,0,0,identity,true,false,false,true);
+    at(21033);rejected.HoldPoseZeroVel();
+    at(21149);assert(rejected.GetPose().poseIsValid);
+    at(21150);assert(!rejected.GetPose().poseIsValid&&rejected.GetPose().result==TrackingResult_Running_OutOfRange);
+    // Exact real frozen-pose branch must still win, then releasing it exposes
+    // the same expired non-leg pose rather than refreshing the live baseline.
+    at(21250);
+    g_fbtFreeze.status=FbtFreezeStatus::Frozen;g_fbtFreeze.renewedAt=fixtureTickMs;
+    FbtFrame body{};assert(BuildFbtFrame({1,0,0},{0,1,0},body));
+    g_fbtFreeze.snapshot.joints[6]={0,.5f,6};g_fbtFreeze.snapshot.proximal[6]={0,.7f,6};g_fbtFreeze.snapshot.axes[6]=body;
+    SyncFbtFreezeActiveLocked();
+    auto frozen=rejected.GetPose();assert(frozen.poseIsValid&&frozen.result==TrackingResult_Running_OK&&near(frozen.vecPosition[2],6));held(frozen);
+    g_fbtFreeze.Release();SyncFbtFreezeActiveLocked();
+    assert(!rejected.GetPose().poseIsValid&&rejected.m_nonLegHolding&&rejected.m_nonLegLastAccepted==21000);
+}
 static void testTrackerAcceptance() {
     const vr::HmdQuaternion_t identity{1,0,0,0},zero{0,0,0,0};
     const float nan=std::numeric_limits<float>::quiet_NaN();
@@ -1075,6 +1568,136 @@ struct FixtureController {
     FixturePoseInterpolator m_interp;
 ''' + controller_updates + r'''
 };
+static void testSdkSmoothingRebase() {
+    const vr::HmdQuaternion_t identity{1,0,0,0}, turn{0.98,0,0.1989974874,0};
+    const auto at=[](uint64_t t){fixtureTickMs=t;FixtureClock::value=FixtureClock::time_point{}+std::chrono::milliseconds(t);};
+    for(float first:{0.f,.35f}) { // both raw->SDK and SDK->raw
+        vrfusion::KinectSdkSmoothing mode;
+        assert(!mode.Observe(first).modeChanged);
+        FixtureController hands[2];
+        FixtureTrackerUpdates roles[8];
+        at(1000);
+        for(auto& c:hands)c.UpdatePose(0,0,0,1,0,0,0);
+        for(int i=0;i<8;i++) {
+            if(i>=2&&i<=5)roles[i].UpdateMeasuredLeg(1000,true,0,0,0,identity,false,true);
+            else roles[i].UpdatePose(0,0,0,identity,true,false,false,true);
+        }
+        at(1033);
+        for(auto& c:hands)c.UpdatePose(.03f,0,0,1,0,0,0);
+        for(int i=0;i<8;i++) {
+            if(i>=2&&i<=5)roles[i].UpdateMeasuredLeg(1033,true,.03f,0,0,identity,false,true);
+            else roles[i].UpdatePose(.03f,0,0,identity,true,false,false,true);
+        }
+        at(1066);
+        // Counterfactual: .09 m filter phase shift below the velocity guard.
+        FixturePoseInterpolator old=hands[0].m_interp;
+        assert(old.OnKinectSample(.12f,0,0,turn,false,true,4.5f));
+        assert(old.vel[0]>1.f);
+        assert(mode.Observe(first==0.f?.35f:0.f).modeChanged);
+        for(auto& c:hands) {
+            vr::DriverPose_t before{}, held{};
+            c.m_interp.FillPose(before);
+            c.RebaseSmoothingMode();
+            c.m_interp.FillPose(held);
+            assert(near(before.vecPosition[0],held.vecPosition[0])&&held.vecVelocity[0]==0);
+            assert(!c.m_interp.initialized&&c.m_interp.holdRotVel);
+        }
+        for(int i=0;i<8;i++) {
+            auto& role=roles[i];
+            role.RebaseSmoothingMode();
+            assert(!role.m_interp.initialized&&role.m_interp.vel[0]==0&&role.m_interp.outlierFrames==0);
+            assert(role.m_xyzStrict&&role.m_xyzLastMeasured==1033);
+            if(i>=2&&i<=5) {
+                vr::DriverPose_t held{};
+                role.m_leg.FillPose(role.m_interp,held,1066,true);
+                assert(held.poseIsValid&&held.vecVelocity[0]==0);
+            } else assert(role.m_tracked);
+        }
+        // Missing/invalid samples cannot cause an old-domain velocity; one
+        // controller, one nonleg and one leg remain missing beyond this frame.
+        hands[0].UpdatePose(.12f,0,0,float(turn.w),0,float(turn.y),0);
+        hands[1].HoldPoseZeroVel();
+        hands[1].UpdatePose(.12f,0,0,0,0,0,0); // invalid orientation must not consume baseline
+        assert(!hands[1].m_interp.initialized);
+        for(int i=0;i<8;i++) {
+            if(i>=2&&i<=5)roles[i].UpdateMeasuredLeg(1066,i!=3,.12f,0,0,turn,false,true);
+            else if(i!=6)roles[i].UpdatePose(.12f,0,0,turn,true,false,false,true);
+            else {
+                roles[i].HoldPoseZeroVel();
+                roles[i].UpdatePose(.12f,0,0,{0,0,0,0},true,false,false,true);
+                assert(!roles[i].m_interp.initialized&&roles[i].m_xyzLastMeasured==1033);
+            }
+        }
+        const auto rebased=[](const auto& device) {
+            assert(device.m_interp.currPos[0]==.12f&&device.m_interp.vel[0]==0&&device.m_interp.holdRotVel);
+        };
+        rebased(hands[0]);
+        for(int i=0;i<8;i++)if(i!=3&&i!=6)rebased(roles[i]);
+        at(1099);
+        // Keep ordinary measured cadence for the roles that never went missing.
+        for(auto& c:hands)c.UpdatePose(.12f,0,0,float(turn.w),0,float(turn.y),0);
+        for(int i=0;i<8;i++) {
+            if(i>=2&&i<=5)roles[i].UpdateMeasuredLeg(1099,true,.12f,0,0,turn,false,true);
+            else roles[i].UpdatePose(.12f,0,0,turn,true,false,false,true);
+        }
+        rebased(hands[1]);rebased(roles[3]);rebased(roles[6]);
+        at(1132);
+        for(auto& c:hands)c.UpdatePose(.15f,0,0,float(turn.w),0,float(turn.y),0);
+        for(int i=0;i<8;i++) {
+            if(i>=2&&i<=5)roles[i].UpdateMeasuredLeg(1132,true,.15f,0,0,turn,false,true);
+            else roles[i].UpdatePose(.15f,0,0,turn,true,false,false,true);
+        }
+        for(auto& c:hands)assert(c.m_interp.vel[0]>0);
+        // First fresh-domain sample followed by ordinary prediction (no lasting disable).
+        for(auto& role:roles)assert(role.m_interp.vel[0]>0);
+    }
+}
+static void testSdkSmoothingRebaseInferredAndPendingSpike() {
+    const vr::HmdQuaternion_t identity{1,0,0,0}, turn{0,0,1,0};
+    const auto at=[](uint64_t t){fixtureTickMs=t;FixtureClock::value=FixtureClock::time_point{}+std::chrono::milliseconds(t);};
+    for(float first:{0.f,.35f}) {
+        vrfusion::KinectSdkSmoothing mode;
+        assert(!mode.Observe(first).modeChanged);
+        FixtureController controller;
+        FixtureTrackerUpdates elbow, leg;
+        at(2000);
+        controller.UpdatePose(0,0,0,1,0,0,0);
+        elbow.UpdatePose(0,0,0,identity,true);
+        leg.UpdateMeasuredLeg(2000,true,0,0,0,identity,false,true);
+        at(2033);
+        controller.UpdatePose(.03f,0,0,1,0,0,0);
+        elbow.UpdatePose(.03f,0,0,identity,true);
+        // A measured outlier is rejected and cannot refresh leg freshness.
+        leg.UpdateMeasuredLeg(2033,true,2.f,0,0,identity,false,true);
+        assert(leg.m_interp.outlierFrames==1&&leg.m_xyzLastMeasured==2000);
+        at(2066);
+        assert(leg.m_leg.Phase(2066)==KinectLegPhase::Held);
+        assert(mode.Observe(first==0.f?.35f:0.f).modeChanged);
+        controller.RebaseSmoothingMode();
+        elbow.RebaseSmoothingMode();
+        leg.RebaseSmoothingMode();
+        assert(!leg.m_interp.initialized&&leg.m_interp.outlierFrames==0&&leg.m_xyzLastMeasured==2000);
+        assert(leg.m_leg.Phase(2066)==KinectLegPhase::Held);
+        vr::DriverPose_t held{};
+        leg.m_leg.FillPose(leg.m_interp,held,2066,true);
+        assert(held.poseIsValid&&held.vecVelocity[0]==0&&leg.m_xyzLastMeasured==2000);
+        // A first inferred sample is accepted on the new baseline exactly,
+        // with neither old-domain position damping nor orientation slerp.
+        controller.UpdatePose(.9f,0,0,0,0,1,0,true);
+        elbow.UpdatePose(.9f,0,0,turn,true,true,false,false);
+        for(const auto* interp:{&controller.m_interp,&elbow.m_interp}) {
+            assert(interp->currPos[0]==.9f&&interp->prevPos[0]==.9f&&interp->vel[0]==0);
+            assert(interp->currQuat.y==1&&interp->prevQuat.y==1&&interp->holdRotVel);
+        }
+        assert(elbow.m_tracked&&!elbow.m_xyzStrict&&elbow.m_xyzLastMeasured==0);
+        // First real leg sample is accepted despite the prior-domain spike,
+        // only now refreshing measured age. No stale velocity or orientation.
+        leg.UpdateMeasuredLeg(2066,true,.9f,0,0,turn,false,true);
+        assert(leg.m_leg.Phase(2066)==KinectLegPhase::Measured&&leg.m_xyzLastMeasured==2066);
+        assert(leg.m_interp.currPos[0]==.9f&&leg.m_interp.vel[0]==0&&leg.m_interp.outlierFrames==0);
+        assert(leg.m_interp.currQuat.y==1&&leg.m_interp.prevQuat.y==1&&leg.m_interp.holdRotVel);
+    }
+}
 static void testControllerFlipMissing() {
     FixtureController c;
     c.UpdatePose(0,0,0,1,0,0,0);FixtureClock::step(33);
@@ -1131,7 +1754,7 @@ static void testForwardUpPoleContinuity() {
             const auto expected=MakeQuatFromAxes(r.x,r.y,r.z,up.x,up.y,up.z);
             assert(QuatDeltaDeg(q,expected)<.03);
         }
-        // Circle a pole at a fixed 25-degree separation. Crossing atan2's ±pi
+        // Circle a pole at a fixed 25-degree separation. Crossing atan2's Р вЂ™Р’В±pi
         // branch IN the transition must not introduce a roll jump.
         memory={};seen=false;
         for(int i=0;i<=3600;i++) {
@@ -1338,12 +1961,42 @@ static void testMeasuredKinectLeg() {
     assert(output.poseIsValid && output.vecPosition[0] == double(0.33f) && output.vecVelocity[0] == 0.0);
 }
 
+static void testSdkSmoothingMode() {
+    vrfusion::KinectSdkSmoothing mode;
+    auto d = mode.Observe(0.35f);
+    assert(d.enabled && !d.modeChanged && near(d.amount, 0.35f));
+    d = mode.Observe(0.9f);
+    assert(d.enabled && !d.modeChanged && near(d.amount, 0.9f));
+    d = mode.Observe(0.f);
+    assert(!d.enabled && d.modeChanged && d.amount == 0.f);
+    d = mode.Observe(0.f);
+    assert(!d.enabled && !d.modeChanged);
+    d = mode.Observe(0.05f);
+    assert(d.enabled && d.modeChanged && near(d.amount, 0.05f));
+    d = mode.Observe(0.05f);
+    assert(d.enabled && !d.modeChanged);
+    vrfusion::KinectSdkSmoothing rawStartup;
+    d = rawStartup.Observe(0.f);
+    assert(!d.enabled && !d.modeChanged);
+    d = rawStartup.Observe(-0.f);
+    assert(!d.enabled && !d.modeChanged);
+    d = rawStartup.Observe(-.1f);
+    assert(!d.enabled && !d.modeChanged);
+    d = rawStartup.Observe(std::numeric_limits<float>::quiet_NaN());
+    assert(d.enabled && d.modeChanged && near(d.amount, 0.35f));
+    d = rawStartup.Observe(std::numeric_limits<float>::infinity());
+    assert(d.enabled && !d.modeChanged && near(d.amount, 0.35f));
+}
 int main() {
+    testSdkSmoothingMode();
+    testSdkSmoothingRebase();
+    testSdkSmoothingRebaseInferredAndPendingSpike();
+    testDesktopV2();
     testHmdWorldAlignment(); testFbtPersistenceWithoutPoseLock(); testFrozenDriverEntryPoint();
-    testKinectSilenceExpiresWithoutEmptyFrames();
-    testPose(); testFlip(); testMirrorFacingAndHypot(); testFacingNeedsFreshImu(); testYaw(); testYawEpoch();
-    testPhoneSceneRate(); testPhoneCaptureAge(); testPresenceEntry(); testPhoneStandby(); testPhoneActivityAndHeadTranslation(); testMeasuredKinectLeg(); testForwardUpPoleContinuity(); testTrustedParallelPole(); testControllerFlipMissing(); testPoseValidation(); testTrackerAcceptance();
-    testPadInputSourceChanges(); testKinectTiltMailbox(); testSynchronizedTimerAndWorkerRestart(); testMirrorReadinessAndVsyncFallback(); testDisplayLeaseDispatch();
+    testKinectSilenceExpiresWithoutEmptyFrames(); testRadarLifecycleRetirement();
+    testPose(); testFlip(); testMirrorFacingAndHypot(); testFacingNeedsFreshImu(); testYaw(); testYawEpoch(); testNeutralYawClickQuality(); testNeutralYawOneShot();
+    testPhoneSceneRate(); testPhoneCaptureAge(); testPresenceEntry(); testPhoneStandby(); testPhoneActivityAndHeadTranslation(); testMeasuredKinectLeg(); testForwardUpPoleContinuity(); testTrustedParallelPole(); testControllerFlipMissing(); testPoseValidation(); testTrackerAcceptance(); testNonLegExplicitHoldExpiry(); testBaseStationSelectionValidity();
+    testPadInputSourceChanges(); testPadMappingSnapshot(); testKinectTiltMailbox(); testSynchronizedTimerAndWorkerRestart(); testMirrorReadinessAndVsyncFallback(); testVirtualVsyncTiming(); testDisplayLeaseDispatch();
 }
 '''
 
@@ -1353,13 +2006,129 @@ class DriverPoseTests(unittest.TestCase):
         self.assertIn("return MirrorFrameReady(m_nativeActive.load(),m_frameCounter,lastMirrorCounter)", mirror)
         self.assertLess(mirror.index("if (!sendBuf)"), mirror.index("GetNamedPipeClientProcessId"))
         self.assertIn("RemainingVsyncUs(target, steady_clock::now())", src)
+        wait = section("    void WaitForPresent() override", "    bool GetTimeSinceLastVsync(")
+        self.assertLess(wait.index("m_vsyncTiming.Read()"), wait.index("SetWaitableTimer("))
+        self.assertLess(wait.index("CountCapture(g_capture.vsyncWaitUs"), wait.index("m_vsyncTiming.Commit(observed,target)"))
+        self.assertIn("VirtualVsyncTiming::Anchor(observed) + microseconds(8333)", wait)
+        self.assertIn("now > target + microseconds(16666)", wait)
+        self.assertIn("if (target <= now) CountCapture(g_capture.vsyncLate)", wait)
+        self.assertEqual(vsync_query.count("m_vsyncTiming.Read()"),1)
+        self.assertLess(vsync_query.index("m_vsyncTiming.Read()"),vsync_query.index("steady_clock::now()"))
+        self.assertIn("VirtualVsyncTiming::PhaseSeconds(timing,now)",vsync_query)
+        self.assertIn("*pulFrameCounter = timing.counter",vsync_query)
+        activation = section("        m_vsyncTimer.CreateIfEmpty(", "    ~CVRFusionHMD()")
+        self.assertLess(activation.index("m_vsyncTiming.Activate("),activation.index("m_activated = true"))
+        deactivate = section("    void Deactivate() override {\n        // Retire outstanding waits", "    void EnterStandby() override")
+        self.assertLess(deactivate.index("m_vsyncTiming.Deactivate()"),deactivate.index("m_mirrorPresenter.Stop()"))
         command = section("static void DriverCommandThread()", "static void PublishGamepadInputs(")
+        gamepad = section("static void GamepadThread()", "class CVRFusionServerDriver")
+        self.assertIn("const PadMapping mapping=ReadPadMapping();", pad_publish)
+        self.assertIn("UpdateFromXInput(state, mapping, true", pad_publish)
+        self.assertIn("UpdateFromXInput(state, mapping, false", pad_publish)
+        self.assertIn("const PadMapping mapping=ReadPadMapping();", command)
+        self.assertIn("reply=FormatPadMappingStatus(mapping", command)
+        self.assertIn("SetPadAxisLocked(request.first,request.second,request.inv,true)", command)
+        self.assertIn("CapturePadButton(g_padMap.buttons,request.first,request.second)", command)
+        self.assertIn("SetLegacyPadAxis(vrAx,physAx,inv,n==3)", command)
+        self.assertIn("SetLegacyPadButton(phys,act)", command)
+        self.assertIn("SetPadSwap(dispatch.ints[0] != 0)", command)
+        self.assertIn("SetPadStickSource(dispatch.ints[0],dispatch.ints[1])", command)
+        self.assertIn("SetPadShaping(v,true)", command)
+        self.assertIn("SetPadShaping(v,false)", command)
+        self.assertIn("const uint64_t mapVer = mapping.version;", pad_input)
+        self.assertNotIn("g_padMap", pad_input)
+        stat = command[command.index("dispatch.Is(Command::GET_STAT) ||"):command.rindex("sendto(sock, reply.c_str()")]
+        self.assertEqual(stat.count(";YAW_NEUTRAL_READY="),1)
+        self.assertLess(stat.index("reply = std::string(statBuf)"),stat.index(";YAW_NEUTRAL_READY="))
+        self.assertIn("if (local) {\n                    bool yawImuAlive=false;",stat)
+        self.assertIn("yawImuAge < vrfusion::HmdImuStream::kGyroHoldMs",stat)
+        self.assertIn("FormatStatus(sessionNow,request,g_lastImuPacketTime.load())",command)
+        self.assertIn("g_lastImuPacketTime.store(0);",section("static void ResetPhoneImuSessionLocked", "static void ExpirePhoneImuSessionLocked"))
+        receiver=section("static void UdpReceiverThread()", "//  Isolated SEH Helpers")
+        self.assertLess(receiver.index("sessionLock(g_imuSessionMutex)"),receiver.index("if (!accepted)"))
+        self.assertLess(receiver.index("if (!accepted)"),receiver.index("g_lastImuPacketTime.store(receivedMs)"))
+        self.assertIn("g_padRoute.Lose(routePoll)",gamepad)
+        self.assertIn("g_padRoute.PrepareObservation(routePoll",gamepad)
+        self.assertIn("g_padRoute.Observe(routePoll",gamepad)
+        self.assertIn("g_padRoute.Request(dispatch.ints[0])",command)
+        self.assertIn("g_padRoute.Authorizes(request,GetTickCount64())",command)
+        self.assertIn("vrfusion::CapturePadButton(g_padMap",command)
+        haptic_clear = gamepad[gamepad.index("if (foundSlot != lastSlot || observedLoss)"):
+                              gamepad.index("g_activePadSlot.store(foundSlot)")]
+        self.assertIn("std::lock_guard<std::mutex> lk(g_hapticMutex)",haptic_clear)
+        for cleared in ("g_hapticLeftAmp.store(0.0f)", "g_hapticRightAmp.store(0.0f)",
+                        "g_hapticLeftEndMs.store(0)", "g_hapticRightEndMs.store(0)"):
+            self.assertIn(cleared,haptic_clear)
+        self.assertLess(gamepad.index("observedLoss=true"),gamepad.index(haptic_clear))
+        self.assertIn("if (foundSlot >= 0 && !observedLoss)",gamepad)
+        self.assertLess(gamepad.index("if (foundSlot >= 0 && !observedLoss)"),
+                        gamepad.index("motorOutput.Update(foundSlot, curL, curR, sendMotors, observedLoss)"))
+        self.assertIn("RetireGamepadInputs();",gamepad)
+        self.assertLess(gamepad.index("RetireGamepadInputs();"),gamepad.index("motorOutput.Update(-1, 0, 0, sendMotors)"))
         guard = command.index("if (setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO")
         self.assertLess(guard, command.index("while (g_running)"))
         self.assertIn("closesocket(sock);", command[guard:command.index("while (g_running)")])
         kinect = section("static void KinectThread()", "static void DriverCommandThread()")
+        self.assertIn("RetireRadarObstacleSample();", kinect)
+        self.assertEqual(kinect.count("RetireRadarSensorSamples();"),2)
+        self.assertIn("ReadRadarTelemetry(GetTickCount64())", command)
+        provider=section("class CVRFusionServerDriver", "void Cleanup() override")
+        self.assertIn("RetireRadarSensorSamples();",provider)
         self.assertIn("if (skeletonWait == WAIT_FAILED) Sleep(40);", kinect)
         self.assertLess(kinect.index("if (skeletonWait == WAIT_FAILED)"), kinect.index("auto nowRadar"))
+        # Production activation cannot advertise a synthetic floor station or
+        # arm FBT from a command that arrives after selected-device retirement.
+        self.assertIn("if (g_baseStation && floorMeasuredThisFrame)", kinect)
+        self.assertEqual(kinect.count("g_baseStation->SetConnected(false)"), 2)
+        self.assertIn("g_kinectSensorSelector.Disconnect();", kinect)
+        # Last owned identity/readiness observation happens after initial
+        # streams and before selected hardware actions/ACTIVE publication.
+        last_gate=kinect.index("const bool finalReady=setupReady&&g_running&&vrfusion::KinectReadyForOwnedActions(api,sensor,chosen)")
+        commit_lock=kinect.index("std::lock_guard<std::mutex> lock(g_kinectSensorMutex);",last_gate)
+        self.assertLess(kinect.index("sensor->NuiImageStreamOpen("),last_gate)
+        self.assertLess(last_gate,commit_lock)
+        self.assertLess(commit_lock,kinect.index("activated=finalReady&&g_running&&g_kinectSensorSelector.CanFinish()"))
+        self.assertLess(last_gate,kinect.index("g_kinectSensorSelector.Finish(activated)"))
+        self.assertLess(last_gate,kinect.index("g_kinectSelectedActive.store(activated)"))
+        # Diagnostic publication is short and split around the native call;
+        # the pending/blocked phase remains observable without the SDK lock.
+        phase_call=section("static auto ObserveKinectSdkCall(", "static void PublishKinectDiagnostic(")
+        self.assertIn("EnterKinectSdkPhase(phase);const auto result=call();CompleteKinectSdkPhase(success(result));",phase_call)
+        self.assertNotIn("lock_guard",phase_call)
+        self.assertIn("sdkPhase.Format(diagNow)",command)
+        self.assertIn("SdkPhase::FinalReadyId",kinect)
+        self.assertIn("SdkPhase::RuntimeReadyId",kinect)
+        for phase in ("InventoryCount","InventoryCreate","InventoryId","InventoryStatus","InventoryRelease","InventoryFinalCount","OpenById","SelectedId","SelectedStatus","InitializeFull","InitializeSkeleton","EnableSkeleton","OpenColor","OpenDepth","PreIrId","PreIrStatus","IrOn","FinalReadyId","FinalReadyStatus","RuntimeReadyId","RuntimeReadyStatus","CleanupReadyId","CleanupReadyStatus","IrOff","WorkerJoin","Shutdown","Release"):
+            self.assertIn("SdkPhase::"+phase,src)
+        self.assertIn("if(!activated)", kinect)
+        self.assertIn("const bool ready=vrfusion::KinectReadyForOwnedActions(api,sensor,chosen)",kinect)
+        self.assertIn("readinessLost=true;sensorRunning.store(false);",kinect)
+        self.assertIn("if(irRequested&&!readinessLost&&vrfusion::KinectReadyForOwnedActions",kinect)
+        self.assertIn("g_fbtFreeze.Release();SyncFbtFreezeActiveLocked();", kinect)
+        self.assertIn("selectedActionLock.lock();", command)
+        self.assertLess(command.index("selectedActionLock.lock();"), command.index("g_fbtFreeze.Begin("))
+        self.assertLess(command.index("selectedActionLock.lock();"), command.index("g_fbtAuto.Begin("))
+        self.assertEqual(command.count('if(vrfusion::RequiresActiveKinectSensor(dispatch)&&!g_kinectSelectedActive.load())reply="ERROR:kinect-not-selected";'), 2)
+
+    def test_desktop_v2_capture_and_retirement_wiring(self):
+        kinect = section("static void KinectThread()", "static void DriverCommandThread()")
+        stages = ["frameGeneration=PendingFbtGeneration()", "SafeGetSkeletonFrame(sensor,",
+                  "if(AcceptFbtFrame(frameGeneration))", "AcceptFbtFrame(frameGeneration,&sample"]
+        order = [kinect.index(stage) for stage in stages]
+        self.assertEqual(order, sorted(order))
+        self.assertNotIn("g_fbtFreeze.Observe(", kinect)
+        for block in desktop_v2.split("static ")[1:]:
+            if "freezeLock(g_fbtMutex)" in block:
+                self.assertLess(block.index("sensorLock(g_kinectSensorMutex)"), block.index("freezeLock(g_fbtMutex)"))
+        self.assertNotIn("sendto(", desktop_v2)
+        command = section("static void DriverCommandThread()", "static void PublishGamepadInputs(")
+        self.assertIn("DesktopV2Reply(dispatch,local)", command)
+        self.assertIn("g_fbtCaptureSequence.Next()", command)
+        self.assertIn("StopFbtProvider();", command)
+        self.assertIn("StopFbtProvider();", src[src.index("void Cleanup() override"):])
+        for retirement in ("g_kinectSensorSelector.Disconnect();", "g_kinectSensorSelector.Stop();"):
+            tail = kinect[kinect.rindex(retirement):]
+            self.assertLess(tail.index("g_fbtFreeze.Release();"), tail.index("RetireRadarSensorSamples();"))
 
     def test_math_lifecycle_wiring(self):
         start = src.index("placementChanged[jointIndex]=")
@@ -1371,19 +2140,37 @@ class DriverPoseTests(unittest.TestCase):
         for joint in (0, 1, 6, 7):
             self.assertIn(f"placementChanged[{joint}],configured({joint})", updates)
             self.assertIn(f"(configured({joint})||placementChanged[{joint}])&&!fresh({joint})", updates)
+        for name in ("g_trackerWaist", "g_trackerChest", "g_trackerLeftElbow", "g_trackerRightElbow"):
+            self.assertIn(f"{name}->HoldPoseZeroVel();", updates)
         self.assertIn("placementChanged[i],configured(i)", updates)
         self.assertIn("(configured(i)||placementChanged[i])&&!fresh(i)", updates)
         elevation = section("static void KinectElevationThread", "static void KinectThread")
+        self.assertLess(elevation.index("!g_kinectSelectedActive.load())Sleep(10)"),elevation.index("SafeGetElevation(sensor, &initialAngle)"))
         self.assertLess(elevation.index("BeginDispatch(requested)"), elevation.index("SafeSetElevation(sensor, target)"))
         self.assertLess(elevation.index("SafeGetElevation(sensor, &phys)"), elevation.index("Complete(requested)"))
         self.assertIn("motionStableAtSample&&g_kinectTiltMailbox.MotionStable()", src)
         self.assertIn("jointRollMemory={};sFallbackRight={1,0,0};", src)
+        smoothing = section("const auto smoothing = sdkSmoothing.Observe(", "const auto& floor = frame.vFloorClipPlane;")
+        self.assertEqual(smoothing.count("g_kinectSmooth.load()"), 1)
+        self.assertIn("if (smoothing.enabled) SafeSmoothSkeleton(sensor, &frame, smoothing.amount);", smoothing)
+        for reset in ("headMotion.Reset();", "g_hmd->HoldHeadVelocity();", "InvalidateHmdYawObservation();"):
+            self.assertLess(smoothing.index(reset), smoothing.index("if (smoothing.enabled)"))
+        for name in ("g_ctrlLeft","g_ctrlRight","g_trackerWaist","g_trackerChest","g_trackerLeftFoot",
+                     "g_trackerRightFoot","g_trackerLeftKnee","g_trackerRightKnee","g_trackerLeftElbow","g_trackerRightElbow"):
+            self.assertIn(name, smoothing)
+        self.assertIn("if(tracker)tracker->RebaseSmoothingMode();", smoothing)
+        self.assertLess(smoothing.index("g_ctrlRight->RebaseSmoothingMode()"), smoothing.index("if (smoothing.enabled)"))
+        self.assertEqual(src.count("m_interp.HoldPublishedAndInvalidateBaseline();"),2)
+        sdk = section("static bool SafeSmoothSkeleton(", "static bool SafeGetImageFrame(")
+        self.assertLess(sdk.index("sm <= 0.0f"), sdk.index("NuiTransformSmooth("))
+        self.assertIn("sp.fPrediction = 0.25f * (1.0f - sm * 0.5f);", sdk)
         hips = section("const auto hipRight=vecOf(rhip,lhip)", "// 2. Chest")
         self.assertLess(hips.index("if (hipConf > 0.5f)"), hips.index("UpdateTrustedPelvisRight"))
         self.assertEqual(src.count("if(frameFlipped) g_ctrlLeft->InvalidatePoseBaseline();"),1)
         self.assertEqual(src.count("if(frameFlipped) g_ctrlRight->InvalidatePoseBaseline();"),1)
         self.assertIn("GetRawRotation(hmdGyroMag,hmdLive,&hmdYawEpoch)", src)
-        self.assertIn("TryIntegrateHmdYawCorrection(hmdYawEpoch,yawErr)", src)
+        self.assertIn("ObserveHmdYawNeutral(hmdYawEpoch,bYaw,hYaw,true)", src)
+        self.assertIn("g_hmd->ConfirmNeutralYawClick(dispatch.clickMs,roomValid)", src)
 
     def test_isolated_driver_pose(self):
         compiler = os.environ.get("CXX") or next(
