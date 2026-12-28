@@ -47,6 +47,8 @@ mod port_preflight;
 mod vrchat;
 #[cfg(test)]
 mod vrchat_audit;
+#[cfg(test)]
+mod vrchat_audit_io;
 mod outbound;
 mod process;
 mod phone_target;
