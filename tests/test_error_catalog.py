@@ -29,7 +29,7 @@ class ErrorCatalogTests(unittest.TestCase):
         self.assertIs(type(data["schema_version"]), int)
         self.assertEqual(data["schema_version"], 1)
         entries = data["entries"]
-        self.assertEqual(len(entries), 24)
+        self.assertEqual(len(entries), 26)
 
         seen_ids, seen_syms, seen_keys = set(), set(), set()
         for e in entries:
@@ -75,6 +75,7 @@ class ErrorCatalogTests(unittest.TestCase):
             "UDP_SILENT_CAUSE_UNKNOWN": 105, "INVALID_INPUT": 106,
             "RESOURCE_BUSY": 107, "OWNERSHIP_UNKNOWN": 108,
             "SKIPPED_ACTIVE_SESSION": 109,
+            "ADB_SELECTED_UNAVAILABLE": 110, "ADB_SELECTION_AMBIGUOUS": 111,
             "NO_NVIDIA_ADAPTER": 200, "ADAPTER_LUID_MISMATCH": 201,
             "DEVICE_REMOVED": 202, "NVENC_INIT_FAILED": 203,
             "DECODER_CONFIG_FAILED": 204, "COLOR_MODE_REVOKED": 205,
@@ -146,7 +147,7 @@ int main() {
     static_assert(LookupDiagnosticErrorChecked(100, 0).code == DiagnosticCode::UNKNOWN);
     static_assert(LookupDiagnosticErrorChecked(100, 2).code == DiagnosticCode::UNKNOWN);
     static_assert(LookupDiagnosticErrorChecked(100, 1).code == DiagnosticCode::ACK_TIMEOUT);
-    // Verify all 24 catalog entries round-trip through checked lookup.
+    // Verify all 26 catalog entries round-trip through checked lookup.
     for (const auto& entry : kDiagnosticCatalog) {
         const auto id = static_cast<int64_t>(static_cast<uint16_t>(entry.code));
         const auto& found = LookupDiagnosticErrorChecked(id, kDiagnosticSchemaVersion);

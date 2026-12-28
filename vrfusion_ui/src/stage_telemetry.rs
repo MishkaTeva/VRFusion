@@ -1,5 +1,6 @@
 //! Read-only native PC stage summary, scoped to the one launcher owned by this UI.
 use std::sync::{Arc,Mutex};
+use crate::diagnostic::Code;
 
 const TTL_MS:u64=2500;
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
@@ -13,6 +14,7 @@ pub(super) enum OwnedExit { Clean, Failed, Unobserved }
 #[derive(Default)]
 struct Owner{
     end:Option<OwnedExit>,
+    diagnostic:Option<Code>,
     generation:u64,
     epoch:u64,
     seq:u64,
@@ -32,13 +34,23 @@ pub(super) fn ticks()->u64{unsafe{windows_sys::Win32::System::SystemInformation:
 impl Session{
     pub fn clear(&self){
         let mut o=self.0.lock().unwrap_or_else(|e|e.into_inner());
-        *o=Owner{end:o.end,..Owner::default()};
+        *o=Owner{end:o.end,diagnostic:o.diagnostic,..Owner::default()};
     }
     pub fn finish(&self,end:OwnedExit){
+        self.finish_with_diagnostic(end,None);
+    }
+    pub fn finish_with_diagnostic(&self,end:OwnedExit,diagnostic:Option<Code>){
         let mut o=self.0.lock().unwrap_or_else(|e|e.into_inner());
-        if o.end.is_none(){*o=Owner{end:Some(end),..Owner::default()};}
+        if o.end.is_none(){
+            let diagnostic=if end==OwnedExit::Failed{diagnostic}else{None};
+            *o=Owner{end:Some(end),diagnostic,..Owner::default()};
+        }
     }
     pub fn ended(&self)->Option<OwnedExit>{self.0.lock().unwrap_or_else(|e|e.into_inner()).end}
+    pub fn finished(&self)->Option<(OwnedExit,Option<Code>)>{
+        let o=self.0.lock().unwrap_or_else(|e|e.into_inner());
+        o.end.map(|end|(end,o.diagnostic))
+    }
     pub fn record(&self,line:&str,now:u64){
         if line.len()>256||!line.is_ascii(){return;}
         let mut f=line.split(' ');
@@ -73,6 +85,19 @@ impl Session{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn terminal_diagnostic_is_atomic_with_exact_owner_exit(){
+        let failed=Session::default();let replacement=Session::default();
+        failed.finish_with_diagnostic(OwnedExit::Failed,Some(Code::ResourceBusy));
+        failed.clear();
+        failed.finish_with_diagnostic(OwnedExit::Failed,Some(Code::AdbSelectedUnavailable));
+        assert_eq!(failed.finished(),Some((OwnedExit::Failed,Some(Code::ResourceBusy))));
+        assert!(replacement.finished().is_none());
+        for end in [OwnedExit::Clean,OwnedExit::Unobserved]{
+            let session=Session::default();
+            session.finish_with_diagnostic(end,Some(Code::ResourceBusy));
+            assert_eq!(session.finished(),Some((end,None)));
+        }
+    }
     #[test]fn finished_owner_cannot_be_revived_by_clear_or_late_data(){
         let old=Session::default();let replacement=Session::default();
         old.record("VRFUSION_STAGE_OWNER_V1 ff 2",100);

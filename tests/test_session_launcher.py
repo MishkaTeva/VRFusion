@@ -20,6 +20,15 @@ import zlib
 PWSH = os.environ.get("PWSH") or shutil.which("pwsh") or shutil.which("powershell")
 LAUNCHER = Path(__file__).resolve().parents[1] / "Start_VR_Session.ps1"
 MARKER = LAUNCHER.with_name("Video_Frame_Marker.cs")
+DIAG_NONCE = "0123456789abcdef0123456789abcdef"
+DIAG_ENV = "VRFUSION_UI_DIAG_NONCE"
+
+
+def assert_diagnostic(test, output, code=None):
+    records = [line for line in output.splitlines() if line.startswith("VRFUSION_DIAG_V1")]
+    expected = [] if code is None else [f"VRFUSION_DIAG_V1 {DIAG_NONCE} START {code}"]
+    test.assertEqual(records, expected)
+    test.assertEqual(output.count(DIAG_NONCE), 0 if code is None else 1)
 FAKE_ENCODER = r"""
 import os, pathlib, sys, time
 directory = pathlib.Path(__file__).parent
@@ -38,6 +47,8 @@ FAKE_ADB = r"""
 import os, pathlib, sys, time
 directory = pathlib.Path(__file__).parent.parent
 mode = (directory / "mode").read_text()
+if "VRFUSION_UI_DIAG_NONCE" in os.environ:
+    (directory / "diagnostic-env-leaked").touch()
 args = sys.argv[1:]
 with (directory / "adb.log").open("a") as log:
     log.write(" ".join(args) + "\n")
@@ -47,6 +58,11 @@ if args == ["devices"]:
     print("List of devices attached")
     if mode.startswith("usb"):
         print("PHONE_USB\tdevice")
+        if mode == "usb-multiple":
+            print("PHONE_OTHER\tdevice")
+        if mode in ("usb-multiple", "usb-filtered"):
+            print("emulator-5554\tdevice")
+            print("192.0.2.33:38587\tdevice")
     else:
         print("192.168.31.124:5555\tdevice")
         if (directory / "connected").exists():
@@ -479,13 +495,16 @@ class UiSelection(unittest.TestCase):
         shutil.copyfile(LAUNCHER, self.launcher)
         shutil.copyfile(LAUNCHER.with_name(self.bat.name), self.bat)
 
-    def invoke(self, batch=False):
+    def invoke(self, batch=False, diagnostic_nonce=None):
         if batch:
             args = ["cmd.exe", "/d", "/c", "call", str(self.bat), "-ResolveUi"]
         else:
             args = [PWSH, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(self.launcher), "-ResolveUi"]
         env = os.environ.copy()
         env.update({key: str(self.root) for key in ("TEMP", "TMP", "TMPDIR")})
+        env.pop(DIAG_ENV, None)
+        if diagnostic_nonce is not None:
+            env[DIAG_ENV] = diagnostic_nonce
         return subprocess.run(args, cwd=self.root, env=env, capture_output=True, text=True, timeout=15)
 
     def assert_selects(self, path):
@@ -515,6 +534,61 @@ class UiSelection(unittest.TestCase):
             result = self.invoke(batch)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("not found", result.stderr)
+
+    def test_diagnostic_ui_only_has_no_marker(self):
+        result = self.invoke(diagnostic_nonce=DIAG_NONCE)
+        self.assertNotEqual(result.returncode, 0)
+        assert_diagnostic(self, result.stdout)
+        self.assertNotIn(DIAG_NONCE, result.stderr)
+
+    def test_diagnostic_actual_start_gate_contention(self):
+        # Hold only the exact isolated launcher gate, not a real session gate.
+        holder = self.root / "gate-holder.ps1"
+        holder.write_text(r"""
+param([string]$Root)
+$ErrorActionPreference='Stop'
+$keyPath=[IO.Path]::GetFullPath($Root)
+if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) { $keyPath=$keyPath.ToUpperInvariant() }
+$hash=[Security.Cryptography.SHA256]::Create()
+try { $key=[BitConverter]::ToString($hash.ComputeHash([Text.Encoding]::UTF8.GetBytes($keyPath))).Replace('-','') }
+finally { $hash.Dispose() }
+$gate=[Threading.Mutex]::new($false,"VRFusion-Gate-$key")
+try {
+    if (!$gate.WaitOne(3000)) { throw 'fixture gate not acquired' }
+    try {
+        [IO.File]::WriteAllText((Join-Path $Root 'gate-ready'),'')
+        $clock=[Diagnostics.Stopwatch]::StartNew()
+        while (![IO.File]::Exists((Join-Path $Root 'gate-release')) -and $clock.ElapsedMilliseconds -lt 20000) {
+            Start-Sleep -Milliseconds 25
+        }
+    } finally { $gate.ReleaseMutex() }
+} finally { $gate.Dispose() }
+""", encoding="ascii")
+        env = os.environ.copy()
+        env.update({key: str(self.root) for key in ("TEMP", "TMP", "TMPDIR")})
+        env[DIAG_ENV] = DIAG_NONCE
+        cmd = [PWSH, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File"]
+        proc = subprocess.Popen([*cmd, str(holder), str(self.root)], env=env, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, text=True)
+        try:
+            until = time.monotonic() + 8
+            while not (self.root / "gate-ready").exists() and proc.poll() is None and time.monotonic() < until:
+                time.sleep(0.025)
+            self.assertTrue((self.root / "gate-ready").exists())
+            result = subprocess.run([*cmd, str(self.launcher)], env=env, capture_output=True,
+                                    text=True, timeout=12)
+            self.assertEqual(result.returncode, 1, (result.stdout, result.stderr))
+            assert_diagnostic(self, result.stdout, 107)
+            self.assertNotIn("VRFUSION_START status=accepted", result.stdout)
+            self.assertNotIn(DIAG_NONCE, result.stderr)
+        finally:
+            (self.root / "gate-release").touch()
+            try:
+                proc.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.communicate(timeout=5)
+        self.assertEqual(proc.returncode, 0)
 
     def test_phone_lease_exact_deadline_precedes_throttle_and_late_ack(self):
         script=self.root / "phone-lease-deadline.ps1"
@@ -836,6 +910,7 @@ class Launcher(unittest.TestCase):
         self.env = os.environ.copy()
         for key in ("VRFUSION_PHONE_IP", "VRFUSION_PC_IP", "VRFUSION_ADB_SERIAL", "VRFUSION_STEAM_EXE"):
             self.env.pop(key, None)
+        self.env.pop(DIAG_ENV, None)
         self.env["TMPDIR"] = str(self.root)
         (self.root / "platform-tools").mkdir()
         self.make_exe(self.root / "platform-tools" / "adb.exe", FAKE_ADB)
@@ -895,6 +970,49 @@ class Launcher(unittest.TestCase):
         self.assertEqual(list(self.root.glob("*.session*")), [])
         return output
 
+    def test_terminal_adb_diagnostics_and_nonce_fences(self):
+        mode = self.root / "mode"
+        mode.write_text("usb")
+        self.env["VRFUSION_ADB_SERIAL"] = "NOT_CONNECTED"
+        for nonce, code in ((DIAG_NONCE, 110), (None, None), ("0"*32, None),
+                            (DIAG_NONCE.upper(), None), (DIAG_NONCE+"x", None),
+                            (" "+DIAG_NONCE, None), (DIAG_NONCE+"\n", None)):
+            if nonce is None:
+                self.env.pop(DIAG_ENV, None)
+            else:
+                self.env[DIAG_ENV] = nonce
+            result = self.start()
+            output = result.communicate(timeout=10)[0]
+            self.assertEqual(result.returncode, 1, output)
+            self.assertIn("VRFUSION_START status=accepted", output)
+            assert_diagnostic(self, output, code)
+            self.assertEqual(list(self.root.glob("*.session*")), [])
+        self.env.pop("VRFUSION_ADB_SERIAL")
+        self.env[DIAG_ENV] = DIAG_NONCE
+        mode.write_text("usb-multiple")
+        result = self.start()
+        output = result.communicate(timeout=10)[0]
+        self.assertEqual(result.returncode, 1, output)
+        assert_diagnostic(self, output, 111)
+        self.assertFalse((self.root / "diagnostic-env-leaked").exists())
+        self.assertEqual(self.encoders(), [])
+
+    def test_diagnostic_filtered_adb_and_clean_duplicate_stop(self):
+        self.env[DIAG_ENV] = DIAG_NONCE
+        (self.root / "mode").write_text("usb-filtered")
+        launcher = self.start()
+        self.wait_encoder(launcher)
+        duplicate = self.start()
+        output = duplicate.communicate(timeout=5)[0]
+        self.assertEqual(duplicate.returncode, 0)
+        self.assertIn("VRFUSION_START status=already_running", output)
+        assert_diagnostic(self, output)
+        assert_diagnostic(self, self.assert_clean_stop(launcher))
+        stop_result = self.stop()
+        self.assertEqual(stop_result.returncode, 0)
+        assert_diagnostic(self, stop_result.stdout)
+        self.assertFalse((self.root / "diagnostic-env-leaked").exists())
+
     def test_duplicate_stop_and_foreign_encoder(self):
         # Same process name, different owner: the launcher must not kill it.
         foreign_path = self.root / "foreign"
@@ -940,13 +1058,14 @@ class Launcher(unittest.TestCase):
 
     def test_stop_during_startup(self):
         (self.root / "mode").write_text("usb-slow")
+        self.env[DIAG_ENV] = DIAG_NONCE
         launcher = self.start()
         log = self.root / "adb.log"
         until = time.monotonic() + 8
         while not log.exists() and time.monotonic() < until:
             time.sleep(0.05)
         self.assertTrue(log.exists())
-        self.assert_clean_stop(launcher)
+        assert_diagnostic(self, self.assert_clean_stop(launcher))
         self.assertEqual(self.encoders(), [])
         self.assertEqual(log.read_text().splitlines(), ["devices"])
 
@@ -1044,6 +1163,8 @@ public class MockAdb {
             return;
         }
         var mode = File.ReadAllText(Path.Combine(root, "adb-mode"));
+        if (Environment.GetEnvironmentVariable("VRFUSION_UI_DIAG_NONCE") != null)
+            File.WriteAllText(Path.Combine(root, "diagnostic-env-leaked"), "");
         File.AppendAllText(Path.Combine(root, "adb-args"), String.Join("|", args) + "\n");
         bool listing = args.Length == 1 && args[0] == "devices";
         if (listing && mode == "slow-first-list") {
@@ -1088,7 +1209,11 @@ public class MockAdb {
                 Console.WriteLine("adb-new _adb-tls-connect._tcp. 192.0.2.33:39501");
             if (args.Length == 2 && args[0] == "connect" && args[1] == "192.0.2.33:39501")
                 File.WriteAllText(Path.Combine(root, "new-port"), "1");
-        } else if (listing) Console.WriteLine("List of devices attached\nMockUSB\tdevice");
+        } else if (listing) {
+            if (mode == "missing-selected") Console.WriteLine("List of devices attached\nOtherUSB\tdevice");
+            else if (mode == "multiple-selected") Console.WriteLine("List of devices attached\nMockUSB\tdevice\nOtherUSB\tdevice\nemulator-5554\tdevice\n192.0.2.33:38587\tdevice");
+            else Console.WriteLine("List of devices attached\nMockUSB\tdevice");
+        }
     }
 }
 '''
@@ -1325,6 +1450,7 @@ function Stop-VrfusionRenderCapLease($Lease) {
         env = {**os.environ, "TEMP": str(temp_path), "TMP": str(temp_path)}
         for key in ("VRFUSION_PHONE_IP", "VRFUSION_PC_IP", "VRFUSION_ADB_SERIAL", "VRFUSION_STEAM_EXE"):
             env.pop(key, None)
+        env.pop(DIAG_ENV, None)
         return env
 
     def stop(self, temp="stop"):
@@ -1333,8 +1459,10 @@ function Stop-VrfusionRenderCapLease($Lease) {
             env=self.env(temp), capture_output=True, text=True, timeout=65,
         )
 
-    def start(self, slow=False, marker_port=None):
+    def start(self, slow=False, marker_port=None, diagnostic_nonce=None):
         env = self.env("start")
+        if diagnostic_nonce is not None:
+            env[DIAG_ENV] = diagnostic_nonce
         if slow:
             self.mock_launcher.write_text(WRAPPER.replace(
                 "{ 'FakeSteamVR' }",
@@ -2200,15 +2328,46 @@ function Stop-VrfusionRenderCapLease($Lease) {
         self.assertFalse((self.root / "encoder.history").exists())
         self.assertFalse(any("|forward|" in row for row in (self.root / "adb-args").read_text().splitlines()))
 
+    def test_terminal_adb_diagnostics_on_windows(self):
+        self.install_adb_fixture("missing-selected")
+        launcher = self.start(diagnostic_nonce=DIAG_NONCE)
+        output = launcher.communicate(timeout=15)[0]
+        self.assertEqual(launcher.returncode, 1, output)
+        assert_diagnostic(self, output, 110)
+        self.assertFalse((self.root / "diagnostic-env-leaked").exists())
+        (self.root / "adb-mode").write_text("multiple-selected")
+        self.mock_launcher.write_text(WRAPPER)
+        env = self.env("ambiguous")
+        env[DIAG_ENV] = DIAG_NONCE
+        result = subprocess.run(self.shell(self.mock_launcher, "-Path", str(self.launcher)),
+                                env=env, cwd=self.root, capture_output=True, text=True, timeout=15)
+        self.assertEqual(result.returncode, 1, (result.stdout, result.stderr))
+        assert_diagnostic(self, result.stdout, 111)
+        self.assertNotIn(DIAG_NONCE, result.stderr)
+        self.assertFalse((self.root / "diagnostic-env-leaked").exists())
+        self.assertFalse((self.root / "encoder.history").exists())
+
     def test_imu_bind_ack_missing_no_encoder_and_owned_nonce_released(self):
         self.install_adb_fixture("usb")
         self.imu.bind_mode="silent"
-        launcher=self.start()
-        self.assertEqual(launcher.wait(timeout=20),1)
+        launcher=self.start(diagnostic_nonce=DIAG_NONCE)
+        output=launcher.communicate(timeout=20)[0]
+        self.assertEqual(launcher.returncode,1,output)
+        assert_diagnostic(self, output, 100)
         binds=[r.split() for r in self.imu.requests if r.startswith("BIND_IMU_SESSION ")]
         self.assertGreater(len(binds),0)
         self.assertEqual(len({r[2] for r in binds}),1)
         self.assertIn("UNBIND_IMU_SESSION "+binds[0][2],self.imu.requests)
+        self.assertIsNone(self.imu.bound)
+        self.assertFalse((self.root / "encoder.history").exists())
+
+    def test_imu_bind_explicit_rejection_has_no_timeout_marker(self):
+        self.install_adb_fixture("usb")
+        self.imu.bind_mode="bad"
+        launcher=self.start(diagnostic_nonce=DIAG_NONCE)
+        output=launcher.communicate(timeout=20)[0]
+        self.assertEqual(launcher.returncode,1,output)
+        assert_diagnostic(self, output)
         self.assertIsNone(self.imu.bound)
         self.assertFalse((self.root / "encoder.history").exists())
 

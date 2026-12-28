@@ -19,6 +19,15 @@ const POLL: Duration = Duration::from_millis(40);
 const EXIT_DRAIN: Duration = Duration::from_millis(250);
 const STOP_REAP: Duration = Duration::from_secs(2);
 const LOG_LIMIT: usize = 1800;
+const DIAG_ENV: &str = "VRFUSION_UI_DIAG_NONCE";
+const DIAG_NAMESPACE: &str = "VRFUSION_DIAG_";
+
+fn diagnostic_nonce() -> Option<String> {
+    use windows_sys::Win32::Security::Cryptography::{BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG};
+    let mut bytes=[0u8;16];
+    let status=unsafe{BCryptGenRandom(std::ptr::null_mut(),bytes.as_mut_ptr(),bytes.len() as u32,BCRYPT_USE_SYSTEM_PREFERRED_RNG)};
+    (status==0 && bytes.iter().any(|v|*v!=0)).then(||bytes.iter().map(|b|format!("{b:02x}")).collect())
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Operation {
@@ -106,15 +115,17 @@ fn run_with_audio_timeout(
             // Only our explicit argument validator, not arbitrary OS InvalidInput,
             // authorizes the canonical INVALID_INPUT code.
             let invalid=invalid_start(operation,adb_serial.as_deref(),phone_address.as_deref(),&audio);
+            let nonce=(operation==Operation::Start).then(diagnostic_nonce).flatten();
             let result = launch(
                 &root,
                 operation,
                 adb_serial.as_deref(),
                 phone_address.as_deref(),
                 &audio,
+                nonce.as_deref(),
             );
             match result {
-                Ok(child) => supervise(child, operation, timeout, tx,stages),
+                Ok(child) => supervise(child, operation, timeout, tx,stages,nonce),
                 Err(error) => {
                     let mut failure=outcome(operation,Status::Failed,error.to_string());
                     if invalid{failure.diagnostic=Some(Code::InvalidInput);}
@@ -137,6 +148,7 @@ fn launch(
     adb_serial: Option<&str>,
     phone_address: Option<&str>,
     audio: &AudioSelection,
+    nonce: Option<&str>,
 ) -> std::io::Result<Child> {
     if operation == Operation::Start && [adb_serial, phone_address].into_iter().flatten().any(|s| s.starts_with('-')) {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "Invalid launcher argument"));
@@ -167,11 +179,14 @@ fn launch(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    // Never inherit a stale process value, nor expose a Start nonce to Stop.
+    command.env_remove(DIAG_ENV);
     match operation {
         Operation::Stop => {
             command.arg("-Stop");
         }
         Operation::Start => {
+            if let Some(nonce)=nonce{command.env(DIAG_ENV,nonce);}
             command
                 .env_remove("VRFUSION_ADB_SERIAL")
                 .env_remove("VRFUSION_PHONE_IP");
@@ -207,30 +222,52 @@ fn outcome(operation: Operation, status: Status, detail: String) -> Outcome {
     Outcome {operation,status,detail,diagnostic}
 }
 pub(super) fn owned_exit_outcome(end:stage_telemetry::OwnedExit)->Outcome{
+    owned_exit_outcome_with_code(end,None)
+}
+pub(super) fn owned_exit_outcome_with_code(end:stage_telemetry::OwnedExit,code:Option<Code>)->Outcome{
     let status=match end{
         stage_telemetry::OwnedExit::Clean=>Status::Ended,
         stage_telemetry::OwnedExit::Failed=>Status::EndedWithError,
         stage_telemetry::OwnedExit::Unobserved=>Status::OwnerUnobserved,
     };
-    outcome(Operation::Start,status,String::new())
+    let mut result=outcome(Operation::Start,status,String::new());
+    if status==Status::EndedWithError && code.is_some(){result.diagnostic=code;}
+    result
 }
 
 enum Stream {
     Stdout,
     Stderr,
 }
+enum PipeEvent {
+    Record { stdout:bool, line:String, terminated:bool, oversized:bool },
+    StdoutEof,
+}
+
+fn has_diagnostic_namespace(bytes:&[u8])->bool{
+    bytes.windows(DIAG_NAMESPACE.len()).any(|part|part==DIAG_NAMESPACE.as_bytes())
+}
 
 // Cap input bytes before allocating, split both CR progress records and LF lines.
 // A truncated/unterminated oversized record must not become a valid protocol marker.
-fn bounded_records(mut reader: impl BufRead, mut record: impl FnMut(&[u8])) -> std::io::Result<()> {
+fn bounded_records(mut reader: impl BufRead, mut record: impl FnMut(&[u8],bool,bool)) -> std::io::Result<()> {
     let mut line = Vec::with_capacity(LOG_LIMIT);
     let mut oversized = false;
+    let mut pending_cr=false;
     loop {
         let bytes = reader.fill_buf()?;
         if bytes.is_empty() { break; }
         for &b in bytes {
+            // Only a reserved diagnostic record waits one byte to distinguish
+            // CRLF from a CR progress delimiter. Ordinary CR records remain immediate.
+            if pending_cr {
+                record(&line,b==b'\n',oversized);
+                line.clear(); oversized=false; pending_cr=false;
+                if b==b'\n'{continue;}
+            }
             if b == b'\r' || b == b'\n' {
-                if !oversized && !line.is_empty() { record(&line); }
+                if b==b'\r' && has_diagnostic_namespace(&line){pending_cr=true;continue;}
+                if !line.is_empty() || oversized { record(&line,b==b'\n',oversized); }
                 line.clear(); oversized = false;
             } else if line.len() < LOG_LIMIT && !oversized {
                 line.push(b);
@@ -241,24 +278,25 @@ fn bounded_records(mut reader: impl BufRead, mut record: impl FnMut(&[u8])) -> s
         let n = bytes.len();
         reader.consume(n);
     }
-    if !oversized && !line.is_empty() { record(&line); }
+    if !line.is_empty() || oversized { record(&line,false,oversized); }
     Ok(())
 }
 
 fn drain<R: Read + Send + 'static>(
     pipe: R,
     stream: Stream,
-    tx: SyncSender<(bool, String)>,
+    tx: SyncSender<PipeEvent>,
 ) -> std::io::Result<()> {
     let stdout = matches!(stream, Stream::Stdout);
     thread::Builder::new()
         .name("vrfusion-session-io".into())
         .spawn(move || {
             // Start may be long-lived. Keep draining even when the handshake receiver is dropped.
-            let _ = bounded_records(BufReader::new(pipe), |bytes| {
+            let read = bounded_records(BufReader::new(pipe), |bytes,terminated,oversized| {
                 let line = String::from_utf8_lossy(bytes).into_owned();
-                let _ = tx.send((stdout, line));
+                let _ = tx.send(PipeEvent::Record{stdout,line,terminated,oversized});
             });
+            if stdout && read.is_ok(){let _=tx.send(PipeEvent::StdoutEof);}
         })?;
     Ok(())
 }
@@ -270,6 +308,43 @@ struct Log {
     stop_marker: Option<String>,
     conflicting_stop_marker: bool,
     start_marker: Option<Status>,
+    diagnostic:TerminalDiagnostic,
+}
+
+#[derive(Default)]
+struct TerminalDiagnostic {
+    nonce:Option<String>,
+    candidate:Option<Code>,
+    invalid:bool,
+    stdout_eof:bool,
+}
+impl TerminalDiagnostic {
+    // Returns whether the record is reserved/private and must not enter any log.
+    fn record(&mut self,stdout:bool,line:&str,terminated:bool,oversized:bool)->bool{
+        let reserved=has_diagnostic_namespace(line.as_bytes()) ||
+            self.nonce.as_ref().is_some_and(|nonce|line.contains(nonce.as_str()));
+        if !stdout{return reserved;}
+        if self.candidate.is_some() && (!line.trim().is_empty() || oversized) {
+            // No later stdout record may follow the sole terminal marker.
+            self.invalid=true;
+        }
+        let Some(nonce)=self.nonce.as_deref()else{return reserved;};
+        if !reserved || !line.contains(nonce){return reserved;}
+        let mut fields=line.split(' ');
+        let code=if terminated && !oversized && line.len()<=64 &&
+            fields.next()==Some("VRFUSION_DIAG_V1") && fields.next()==Some(nonce) &&
+            fields.next()==Some("START") {
+            fields.next().and_then(Code::launcher_start).filter(|_|fields.next().is_none())
+        }else{None};
+        match code {
+            Some(code) if self.candidate.is_none()&&!self.invalid=>self.candidate=Some(code),
+            _=>self.invalid=true,
+        }
+        reserved
+    }
+    fn failed_code(&self,exit:Option<i32>)->Option<Code>{
+        if self.stdout_eof && !self.invalid && exit.is_some_and(|code|code!=0){self.candidate}else{None}
+    }
 }
 
 fn append_tail(tail: &mut String, line: &str) {
@@ -287,6 +362,16 @@ fn append_tail(tail: &mut String, line: &str) {
 }
 
 impl Log {
+    fn event(&mut self,event:PipeEvent){
+        match event {
+            PipeEvent::StdoutEof=>self.diagnostic.stdout_eof=true,
+            PipeEvent::Record{stdout,line,terminated,oversized}=>{
+                if !self.diagnostic.record(stdout,&line,terminated,oversized) && !oversized {
+                    self.record(stdout,&line);
+                }
+            }
+        }
+    }
     fn record(&mut self, stdout: bool, line: &str) {
         let line = line.trim();
         if stdout {
@@ -353,7 +438,7 @@ fn deadline_exceeded(exit_observed: bool, now: Instant, deadline: Instant) -> bo
     !exit_observed && now >= deadline
 }
 
-fn follow_owned_stages(mut child:Child,lines:Receiver<(bool,String)>,stages:stage_telemetry::Session){
+fn follow_owned_stages(mut child:Child,lines:Receiver<PipeEvent>,stages:stage_telemetry::Session,mut log:Log){
     let observed=loop{
         match child.try_wait(){
             Ok(Some(status))=>break Some(status),
@@ -361,14 +446,31 @@ fn follow_owned_stages(mut child:Child,lines:Receiver<(bool,String)>,stages:stag
             Ok(None)=>{},
         }
         match lines.recv_timeout(POLL){
-            Ok((true,line))=>stages.record(&line,stage_telemetry::ticks()),
-            Ok((false,_))|Err(RecvTimeoutError::Timeout)=>{},
+            Ok(event)=>{
+                if let PipeEvent::Record{stdout:true,line,oversized:false,..}=&event{
+                    if !has_diagnostic_namespace(line.as_bytes()){
+                        stages.record(line,stage_telemetry::ticks());
+                    }
+                }
+                log.event(event);
+            },
+            Err(RecvTimeoutError::Timeout)=>{},
             Err(RecvTimeoutError::Disconnected)=>break None,
         }
     };
-    // EOF alone is not proof of process exit. Stop accepting records, reap the
-    // owned launcher on the worker, then publish only verified exit status.
+    // EOF alone is not proof of process exit. Clear live stages immediately;
+    // after exit, drain only terminal evidence within the existing short bound.
     stages.clear();
+    if observed.is_some(){
+        let deadline=Instant::now()+EXIT_DRAIN;
+        while let Some(left)=deadline.checked_duration_since(Instant::now()){
+            if left.is_zero(){break;}
+            match lines.recv_timeout(left){
+                Ok(event)=>log.event(event),
+                Err(_)=>break,
+            }
+        }
+    }
     drop(lines);
     let status=observed.or_else(||child.wait().ok());
     let end=match status{
@@ -376,10 +478,11 @@ fn follow_owned_stages(mut child:Child,lines:Receiver<(bool,String)>,stages:stag
         Some(_)=>stage_telemetry::OwnedExit::Failed,
         None=>stage_telemetry::OwnedExit::Unobserved,
     };
-    stages.finish(end);
+    let diagnostic=log.diagnostic.failed_code(status.and_then(|s|s.code()));
+    stages.finish_with_diagnostic(end,diagnostic);
 }
 
-fn supervise(mut child: Child, operation: Operation, timeout: Duration, result: Sender<Outcome>,stages:Option<stage_telemetry::Session>) {
+fn supervise(mut child: Child, operation: Operation, timeout: Duration, result: Sender<Outcome>,stages:Option<stage_telemetry::Session>,nonce:Option<String>) {
     let (lines_tx, lines) = mpsc::sync_channel(128);
     let stdout_tx = lines_tx.clone();
     let started_readers = child
@@ -406,14 +509,14 @@ fn supervise(mut child: Child, operation: Operation, timeout: Duration, result: 
         return;
     }
 
-    let mut log = Log::default();
+    let mut log = Log{diagnostic:TerminalDiagnostic{nonce,..TerminalDiagnostic::default()},..Log::default()};
     let deadline = Instant::now() + timeout;
     let mut exit: Option<(ExitStatus, Instant)> = None;
     let mut streams_closed = false;
     loop {
         if !streams_closed {
             match lines.recv_timeout(POLL) {
-                Ok((stdout, line)) => log.record(stdout, &line),
+                Ok(event) => log.event(event),
                 Err(RecvTimeoutError::Disconnected) => streams_closed = true,
                 Err(RecvTimeoutError::Timeout) => {}
             }
@@ -459,7 +562,7 @@ fn supervise(mut child: Child, operation: Operation, timeout: Duration, result: 
                         log.detail(String::new()).trim().into(),
                     ));
                     if status==Status::Started{
-                        if let Some(stages)=stages{follow_owned_stages(child,lines,stages);return;}
+                        if let Some(stages)=stages{follow_owned_stages(child,lines,stages,log);return;}
                     }
                     drop(lines);
                     let _ = child.wait(); // The worker, not egui, reaps the actual session later.
@@ -476,11 +579,15 @@ fn supervise(mut child: Child, operation: Operation, timeout: Duration, result: 
                 } else {
                     Status::Failed
                 };
-                let _ = result.send(outcome(
+                let mut failure=outcome(
                     operation,
                     status_kind,
                     log.detail(status.to_string()),
-                ));
+                );
+                if operation==Operation::Start && status_kind==Status::Failed {
+                    if let Some(code)=log.diagnostic.failed_code(status.code()){failure.diagnostic=Some(code);}
+                }
+                let _ = result.send(failure);
                 return;
             }
         }
@@ -517,7 +624,9 @@ mod tests {
         bytes.extend(std::iter::repeat_n(b'x', LOG_LIMIT + 10));
         bytes.extend_from_slice(b"VRFUSION_STOP status=idle\nlast");
         let mut lines = Vec::new();
-        bounded_records(BufReader::with_capacity(7, bytes.as_slice()), |r| lines.push(r.to_vec())).unwrap();
+        bounded_records(BufReader::with_capacity(7, bytes.as_slice()), |r,_,oversized| {
+            if !oversized{lines.push(r.to_vec());}
+        }).unwrap();
         assert_eq!(lines, vec![b"progress".to_vec(), b"VRFUSION_STOP status=stopped".to_vec(), b"last".to_vec()]);
     }
 
@@ -656,7 +765,7 @@ Start-Sleep -Milliseconds 1000
         let deadline=Instant::now()+Duration::from_secs(8);
         loop {
             match rx.recv_timeout(POLL){
-                Ok((true,line)) if line=="VRFUSION_START status=accepted"=>accepted=true,
+                Ok(PipeEvent::Record{stdout:true,line,..}) if line=="VRFUSION_START status=accepted"=>accepted=true,
                 Ok(_)|Err(RecvTimeoutError::Timeout)=>{},
                 Err(RecvTimeoutError::Disconnected)=>break,
             }
@@ -671,7 +780,7 @@ Start-Sleep -Milliseconds 1000
         owner.record(&format!("VRFUSION_STAGE_V1 ff 2 3 2 {tick} 1 2 3 5"),tick);
         assert!(owner.snapshot(tick).is_some());
         let observer=owner.clone();
-        let worker=thread::spawn(move||follow_owned_stages(child,rx,observer));
+        let worker=thread::spawn(move||follow_owned_stages(child,rx,observer,Log::default()));
         let deadline=Instant::now()+Duration::from_secs(1);
         while owner.snapshot(stage_telemetry::ticks()).is_some(){
             assert!(Instant::now()<deadline,"closed pipes did not clear stage snapshot");
@@ -719,6 +828,85 @@ exit 0
     }
 
     #[test]
+    fn terminal_diagnostic_is_exact_correlated_and_never_retained_in_tail(){
+        let nonce="0123456789abcdef0123456789abcdef";
+        let valid=format!("VRFUSION_DIAG_V1 {nonce} START 107");
+        let check=|bytes:&[u8],stdout:bool,exit:Option<i32>,eof:bool|{
+            let mut log=Log{diagnostic:TerminalDiagnostic{nonce:Some(nonce.into()),..TerminalDiagnostic::default()},..Log::default()};
+            bounded_records(BufReader::with_capacity(3,bytes),|r,terminated,oversized|{
+                log.event(PipeEvent::Record{stdout,line:String::from_utf8_lossy(r).into_owned(),terminated,oversized});
+            }).unwrap();
+            if eof{log.event(PipeEvent::StdoutEof);}
+            assert!(!log.detail(String::new()).contains(nonce));
+            assert!(!log.detail(String::new()).contains(DIAG_NAMESPACE));
+            log.diagnostic.failed_code(exit)
+        };
+        for delimiter in ["\n","\r\n"]{
+            let bytes=format!("{valid}{delimiter}");
+            assert_eq!(check(bytes.as_bytes(),true,Some(7),true),Some(Code::ResourceBusy));
+            assert_eq!(check(bytes.as_bytes(),false,Some(7),true),None);
+            assert_eq!(check(bytes.as_bytes(),true,Some(0),true),None);
+            assert_eq!(check(bytes.as_bytes(),true,None,true),None);
+            assert_eq!(check(bytes.as_bytes(),true,Some(7),false),None);
+        }
+        for bad in [
+            valid.clone(),format!("{valid}\r"),format!("{valid}\rmore\n"),
+            format!(" {valid}\n"),format!("{valid} \n"),
+            format!("{valid}\n{valid}\n"),
+            format!("{valid}\nVRFUSION_DIAG_V1 {nonce} START 100\n"),
+            format!("{valid}\nother\n"),
+            format!("VRFUSION_DIAG_V1 {nonce} START 0107\n"),
+            format!("VRFUSION_DIAG_V1 {nonce} STOP 107\n"),
+            format!("VRFUSION_DIAG_V1 {nonce} START 205\n"),
+            format!("VRFUSION_DIAG_V1 {} START 107\n","a".repeat(32)),
+            format!("{valid}{}\n","x".repeat(LOG_LIMIT)),
+            format!("VRFUSION_DIAG_V1 {nonce} START 107\u{fffd}\n"),
+        ]{assert_eq!(check(bad.as_bytes(),true,Some(7),true),None);}
+        for (id,code) in [("100",Code::AckTimeout),("110",Code::AdbSelectedUnavailable),("111",Code::AdbSelectionAmbiguous)]{
+            let line=format!("VRFUSION_DIAG_V1 {nonce} START {id}\n");
+            assert_eq!(check(line.as_bytes(),true,Some(2),true),Some(code));
+        }
+        let invalid_then_valid=format!("VRFUSION_DIAG_V1 {nonce} START 0107\n{valid}\n");
+        assert_eq!(check(invalid_then_valid.as_bytes(),true,Some(7),true),None);
+    }
+
+    #[test]
+    fn actual_terminal_marker_requires_failed_exit_and_follows_owned_acceptance(){
+        let body=r#"
+$n=$env:VRFUSION_UI_DIAG_NONCE
+if($n -cnotmatch '^[0-9a-f]{32}$' -or $n -eq ('0'*32)){exit 9}
+Write-Output "VRFUSION_DIAG_V1 $n START 110"
+exit 7
+"#;
+        let pre=Stub::new(body);
+        let failed=pre.run(Operation::Start);
+        assert_eq!(failed.status,Status::Failed);
+        assert_eq!(failed.diagnostic,Some(Code::AdbSelectedUnavailable));
+        assert!(!failed.detail.contains(DIAG_NAMESPACE));
+        let clean=Stub::new(&body.replace("exit 7","exit 0"));
+        assert_eq!(clean.run(Operation::Start).diagnostic,Some(Code::Unknown));
+        let post=Stub::new(&format!("Write-Output 'VRFUSION_START status=accepted'\nStart-Sleep -Milliseconds 1000\n{body}"));
+        let owner=stage_telemetry::Session::default();
+        let unrelated=stage_telemetry::Session::default();
+        let rx=run_owned_start(post.0.clone(),None,None,AudioSelection::default(),owner.clone());
+        let accepted=rx.recv_timeout(Duration::from_secs(15)).unwrap();
+        assert_eq!(accepted.status,Status::Started);
+        assert_eq!(accepted.diagnostic,None);
+        let deadline=Instant::now()+Duration::from_secs(8);
+        let (end,code)=loop{
+            if let Some(finished)=owner.finished(){break finished;}
+            assert!(Instant::now()<deadline,"owned process exit not published");
+            thread::sleep(POLL);
+        };
+        assert_eq!(end,stage_telemetry::OwnedExit::Failed);
+        let finished=owned_exit_outcome_with_code(end,code);
+        assert_eq!(finished.status,Status::EndedWithError);
+        assert_eq!(finished.diagnostic,Some(Code::AdbSelectedUnavailable));
+        assert!(finished.detail.is_empty());
+        assert!(unrelated.finished().is_none());
+    }
+
+    #[test]
     fn already_running_does_not_adopt_stage_owner() {
         let stub=Stub::new(r#"
 Write-Output 'VRFUSION_START status=already_running'
@@ -762,7 +950,7 @@ exit 0
         assert!(!deadline_exceeded(false, now, now + POLL));
         let stub = Stub::new("throw 'must not run'");
         for (serial, address) in [(Some("-Stop"), None), (None, Some("-Stop"))] {
-            let error = launch(&stub.0, Operation::Start, serial, address, &AudioSelection::default()).unwrap_err();
+            let error = launch(&stub.0, Operation::Start, serial, address, &AudioSelection::default(),None).unwrap_err();
             assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
         }
     }

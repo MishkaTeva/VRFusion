@@ -17,6 +17,18 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+# One UI invocation's correlation value, never a tracker/audio lease or
+# authorization. Consume it before any subprocess can inherit it.
+$uiDiagnosticNonce = [Environment]::GetEnvironmentVariable('VRFUSION_UI_DIAG_NONCE','Process')
+if ($null -ne $uiDiagnosticNonce) {
+    Remove-Item -LiteralPath Env:VRFUSION_UI_DIAG_NONCE -ErrorAction Stop
+}
+if ($Stop -or $ResolveUi -or $OpenUi -or
+        $uiDiagnosticNonce -cnotmatch '\A[0-9a-f]{32}\z' -or
+        $uiDiagnosticNonce -ceq '00000000000000000000000000000000') {
+    $uiDiagnosticNonce = $null
+}
+$script:uiDiagnosticCode = 0
 $root = $PSScriptRoot
 
 function Test-CaptureClockRequest([bool]$Enabled,[string]$Playback,[bool]$Mic,[string]$MicRender,[bool]$OtherMode) {
@@ -525,6 +537,7 @@ function New-ImuSession([string]$Address) {
 
 function Bind-ImuSession($Lease) {
     $clock=[Diagnostics.Stopwatch]::StartNew()
+    $unknownReplyObserved=$false
     while (!(Test-Cancelled) -and $clock.ElapsedMilliseconds -lt 2500) {
         Update-PhoneTrackingLease $phoneTrackingLease
         $Lease.Attempted=$true
@@ -536,9 +549,15 @@ function Bind-ImuSession($Lease) {
             return
         }
         if ($null -ne $result.Reply) { throw 'SteamVR driver rejected the selected IMU session binding; no video encoder started.' }
+        $unknownReplyObserved=$true
         Start-Sleep -Milliseconds 100
     }
-    if (!(Test-Cancelled)) { throw 'SteamVR driver did not acknowledge selected IMU source binding. Update/restart the matching driver; no unbound video stream started.' }
+    if (!(Test-Cancelled)) {
+        # No matching response, NOT proof of remote lease expiry, denial or
+        # transport cause. A definitive unexpected reply takes the other path.
+        if ($unknownReplyObserved -and $clock.ElapsedMilliseconds -ge 2500) { $script:uiDiagnosticCode = 100 }
+        throw 'SteamVR driver did not acknowledge selected IMU source binding. Update/restart the matching driver; no unbound video stream started.'
+    }
 }
 
 function Update-ImuSession($Lease) {
@@ -1465,7 +1484,10 @@ $result = 0
 
 try {
     :SessionBody do {
-    if (!(Enter-Lock $gate 5000)) { throw 'Timed out waiting for session startup.' }
+    if (!(Enter-Lock $gate 5000)) {
+        $script:uiDiagnosticCode = 107
+        throw 'Timed out waiting for session startup.'
+    }
     try {
         if (!(Enter-Lock $owner 0)) {
             Write-Output 'VRFUSION_START status=already_running'
@@ -1560,13 +1582,19 @@ try {
     $devices = if ($hasAdb) { @(Get-AdbDevices $adb) } else { @() }
     if (Test-Cancelled) { break SessionBody }
     if ($AdbSerial) {
-        if ($AdbSerial -notin $devices) { throw 'Selected ADB device is not connected/authorized.' }
+        if ($AdbSerial -notin $devices) {
+            $script:uiDiagnosticCode = 110
+            throw 'Selected ADB device is not connected/authorized.'
+        }
         $serial = $AdbSerial
     } elseif (!$PhoneAddress) {
         # The old launcher explicitly excluded a known TV. Do not select any
         # network endpoint implicitly; use the phone IP or exact ADB serial.
         $usbDevices = @($devices | Where-Object { $_ -notmatch '[:.]' -and $_ -notmatch '^emulator-' })
-        if ($usbDevices.Count -gt 1) { throw 'Multiple ADB devices found. Set VRFUSION_ADB_SERIAL or VRFUSION_PHONE_IP.' }
+        if ($usbDevices.Count -gt 1) {
+            $script:uiDiagnosticCode = 111
+            throw 'Multiple ADB devices found. Set VRFUSION_ADB_SERIAL or VRFUSION_PHONE_IP.'
+        }
         if ($usbDevices.Count -eq 1) { $serial = $usbDevices[0] }
     } else {
         $PhoneAddress = Confirm-IPv4 $PhoneAddress
@@ -2379,6 +2407,12 @@ try {
     Write-Error $_ -ErrorAction Continue
     $result = 1
 } finally {
+    # Cancelled cleanup must not produce a typed failure marker. A concurrent
+    # cancellation can become visible during the existing cleanup as well.
+    if ($script:uiDiagnosticCode -ne 0) {
+        try { if (Test-Cancelled) { $script:uiDiagnosticCode = 0 } }
+        catch { $script:uiDiagnosticCode = 0 }
+    }
     if ($owned) {
         try { Close-RefreshProbe $refreshProbe } catch { Write-Warning $_; $result = 1 }
         try { Request-FrameMarkerStop $markerSocket $markerCts; $markerSocket = $null } catch { Write-Warning $_; $result = 1 }
@@ -2423,8 +2457,18 @@ try {
             $result = 1
         }
     }
+    if ($script:uiDiagnosticCode -ne 0) {
+        try { if (Test-Cancelled) { $script:uiDiagnosticCode = 0 } }
+        catch { $script:uiDiagnosticCode = 0 }
+    }
     Close-SessionEvents
     $owner.Dispose()
     $gate.Dispose()
+}
+# Only the outer launcher emits this terminal record. Existing ACKs, exit
+# codes and cleanup remain authoritative; older callers get no new output.
+if ($result -ne 0 -and $uiDiagnosticNonce -and $script:uiDiagnosticCode -in @(100,107,110,111)) {
+    [Console]::WriteLine()
+    [Console]::WriteLine("VRFUSION_DIAG_V1 $uiDiagnosticNonce START $script:uiDiagnosticCode")
 }
 exit $result

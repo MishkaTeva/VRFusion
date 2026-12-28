@@ -145,6 +145,32 @@
       "hint_en": "Check was skipped (not PASS) to avoid disrupting an active user session."
     },
     {
+      "code_id": 110,
+      "symbol": "ADB_SELECTED_UNAVAILABLE",
+      "severity": "warn",
+      "origin": "transport_control",
+      "retry_class": "user_action",
+      "remediation_key": "diag.remediation.adb_selected_unavailable",
+      "capability_impact": "unknown",
+      "label_ru": "Выбранное ADB-устройство недоступно",
+      "label_en": "Selected ADB device unavailable",
+      "hint_ru": "Выбранного устройства нет в полученном списке подключённых и авторизованных устройств. Проверьте подключение и разрешите ADB, затем выберите устройство снова.",
+      "hint_en": "The selected device is not in the reported connected and authorized device list. Check the connection and authorize the device, then select it again."
+    },
+    {
+      "code_id": 111,
+      "symbol": "ADB_SELECTION_AMBIGUOUS",
+      "severity": "warn",
+      "origin": "transport_control",
+      "retry_class": "user_action",
+      "remediation_key": "diag.remediation.adb_selection_ambiguous",
+      "capability_impact": "unknown",
+      "label_ru": "Неоднозначный выбор ADB-устройства",
+      "label_en": "ADB device selection ambiguous",
+      "hint_ru": "Получено несколько подходящих записей USB ADB. Явно выберите нужное устройство перед запуском.",
+      "hint_en": "More than one eligible USB ADB entry was reported. Explicitly select the intended device before starting."
+    },
+    {
       "code_id": 200,
       "symbol": "NO_NVIDIA_ADAPTER",
       "severity": "error",
