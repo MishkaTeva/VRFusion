@@ -98,6 +98,10 @@ inline bool ValidH264Au(const uint8_t* p,size_t n,bool requireIdr) {
         if(type==0||type>12||type==2||type==3||type==4)return false; // no reserved/partitioned/multilayer NALs
         if(type==7)sps=true;else if(type==8)pps=true;
         if(type==1||type==5){const bool isFirst=(p[h+1]&0x80)!=0;
+            const bool isIdr=type==5;
+            // In one AVC picture, IDR and non-IDR VCL cannot be mixed;
+            // an IDR slice must also have a nonzero nal_ref_idc (H.264 7.4.1).
+            if((isIdr&&!(p[h]&0x60))||(anyVcl&&idr!=isIdr))return false;
             if(!anyVcl&&(!isFirst||(requireIdr&&!(sps&&pps))))return false;
             if(isFirst&&first)return false;
             if(isFirst)first=true;

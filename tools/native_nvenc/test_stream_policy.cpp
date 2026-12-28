@@ -70,6 +70,15 @@ int main(int argc,char**argv){
  std::vector<uint8_t> avc;avcNal(avc,9);avcNal(avc,7);avcNal(avc,8);avcNal(avc,5,true);assert(avcValid(avc,true));assert(avcValid(avc,false));
  auto avcExtra=avc;avcNal(avcExtra,5,false);assert(avcValid(avcExtra,true));avcNal(avcExtra,5,true);assert(!avcValid(avcExtra,true));
  std::vector<uint8_t> avcP;avcNal(avcP,1,true);assert(avcValid(avcP,false));assert(!avcValid(avcP,true));
+ // The ordinary (non-forced) AU path must still describe one picture.
+ auto avcIdrThenP=avc;avcNal(avcIdrThenP,1,false);assert(!avcValid(avcIdrThenP,false));assert(!avcValid(avcIdrThenP,true));
+ auto avcPThenIdr=avcP;avcNal(avcPThenIdr,5,false);assert(!avcValid(avcPThenIdr,false));assert(!avcValid(avcPThenIdr,true));
+ auto avcAllIdr=avc;avcNal(avcAllIdr,5,false);assert(avcValid(avcAllIdr,false));assert(avcValid(avcAllIdr,true));
+ auto avcAllP=avcP;avcNal(avcAllP,1,false);assert(avcValid(avcAllP,false));assert(!avcValid(avcAllP,true));
+ auto avcZeroRefFirst=avc;avcZeroRefFirst[avcZeroRefFirst.size()-3]=5;assert(!avcValid(avcZeroRefFirst,false));assert(!avcValid(avcZeroRefFirst,true));
+ auto avcZeroRefLater=avcAllIdr;avcZeroRefLater[avcZeroRefLater.size()-3]=5;assert(!avcValid(avcZeroRefLater,false));assert(!avcValid(avcZeroRefLater,true));
+ for(uint8_t refIdc=1;refIdc<=3;++refIdc){auto avcRef=avcAllIdr;avcRef[avcRef.size()-3]=static_cast<uint8_t>((refIdc<<5)|5);assert(avcValid(avcRef,false));assert(avcValid(avcRef,true));}
+ auto avcNonRef=avcAllP;avcNonRef[4]=1;avcNonRef[avcNonRef.size()-3]=1;assert(avcValid(avcNonRef,false));
  std::vector<uint8_t> avcMissing;avcNal(avcMissing,7);avcNal(avcMissing,5,true);assert(!avcValid(avcMissing,true));
  std::vector<uint8_t> avcLate;avcNal(avcLate,5,true);avcNal(avcLate,7);avcNal(avcLate,8);assert(!avcValid(avcLate,true));
  std::vector<uint8_t> avcBroken;avcNal(avcBroken,1,false);assert(!avcValid(avcBroken,false));
