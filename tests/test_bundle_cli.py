@@ -70,6 +70,17 @@ class BundleCli(unittest.TestCase):
         self.reject(["--stage-manifest", "pc.json", "--output-dir", "release",
                      "--tag", "v2.2.0", "--sdk-root", "sdk"])
 
+    def test_signer_pin_verify_only_strict_hex_and_single_occurrence(self):
+        pin="ab"*32
+        flag="--expected-apk-signer-sha256"
+        verify=["--verify-bundle",str(self.bundle),"--sdk-root","sdk"]
+        self.reject(["--stage-manifest","pc.json","--output-dir","release","--tag","v2.2.0",flag,pin])
+        for value in ("",pin[:-1],pin+"0","g"*64," "+pin,pin+"\n"):
+            with self.subTest(value=value): self.reject(verify+[flag,value])
+        self.reject(verify+[flag,pin,flag,pin])
+        # A valid pin does not bypass the ordinary bundle schema gate.
+        self.reject(verify+[flag,pin.upper()],expected_error=b"invalid bundle schema/tag")
+
     def test_invalid_bundle_emits_no_success_output_or_files(self):
         self.reject(["--verify-bundle", str(self.bundle), "--sdk-root", "sdk"],
                     expected_error=b"invalid bundle schema/tag")

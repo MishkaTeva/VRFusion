@@ -245,10 +245,57 @@ def run_verifier(args):
         raise VerifierUnavailable("APK verifier unavailable") from exc
 
 
-def inspect_apk(apk: Path, sdk_root: Path) -> dict:
+def valid_signer_pin(value: str) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-fA-F]{64}", value) is not None
+
+
+def require_signer_pin(stdout: bytes, expected: str) -> None:
+    """Accept only the ordinary single application signer certificate report.
+
+    apksigner --print-certs prints certificate (not public key) digests. Source
+    stamp and SDK-targeted rotation reports are not application signer #1 evidence.
+    No signing lineage or Android update compatibility is inferred here.
+    """
+    try:
+        report = stdout.decode("utf-8", errors="strict")
+    except UnicodeDecodeError:
+        raise InvalidApk("APK signer certificate report invalid") from None
+    digest = None
+    signer_count_seen = False
+    for raw in report.split("\n"):
+        line = raw.removesuffix("\r")
+        # Do not let alternate line separators hide an ambiguous second report.
+        if any(ch in line for ch in "\r\x00\x0b\x0c\x85\u2028\u2029"):
+            raise InvalidApk("APK signer certificate report invalid")
+        candidate = line.lstrip().lower()
+        if candidate.startswith("number of signers"):
+            if signer_count_seen or line != "Number of signers: 1":
+                raise InvalidApk("APK signer certificate report invalid")
+            signer_count_seen = True
+        elif candidate.startswith("signer"):
+            match = re.fullmatch(r"Signer #1 certificate SHA-256 digest: ([0-9a-fA-F]{64})", line)
+            if match:
+                if digest is not None:
+                    raise InvalidApk("APK signer certificate report invalid")
+                digest = match[1].lower()
+            elif not any(line.startswith("Signer #1 " + label) for label in (
+                    "certificate DN: ", "certificate SHA-1 digest: ", "certificate MD5 digest: ",
+                    "key algorithm: ", "key size (bits): ", "public key SHA-256 digest: ",
+                    "public key SHA-1 digest: ", "public key MD5 digest: ")):
+                # Reject other signer indexes, malformed fields, and rotation
+                # descriptions rather than picking a plausible matching line.
+                raise InvalidApk("APK signer certificate report invalid")
+    if digest is None or digest != expected.lower():
+        raise InvalidApk("APK signer certificate pin did not match")
+
+
+def inspect_apk(apk: Path, sdk_root: Path, *, expected_signer_sha256: str | None = None) -> dict:
     """Use installed Android SDK34 tools to verify a public signature and read metadata.
     No signing key is accessed. No tool output (which may contain paths) is printed.
+    A caller-supplied trusted pin additionally requires one matching certificate.
     """
+    if expected_signer_sha256 is not None and not valid_signer_pin(expected_signer_sha256):
+        raise ValueError("invalid APK signer SHA-256 pin")
     try:
         sdk_root = sdk_root.resolve(strict=True)
         suffix = ".exe" if os.name == "nt" else ""
@@ -262,9 +309,14 @@ def inspect_apk(apk: Path, sdk_root: Path) -> dict:
         raise VerifierUnavailable("APK signature verifier unavailable")
     if run_verifier([str(aapt),"version"]).returncode != 0:
         raise VerifierUnavailable("APK metadata verifier unavailable")
-    verify = run_verifier([java,"-jar",str(signer),"verify",str(apk)])
+    verify_args = [java,"-jar",str(signer),"verify"]
+    if expected_signer_sha256 is not None:
+        verify_args.append("--print-certs")
+    verify = run_verifier([*verify_args,str(apk)])
     if verify.returncode != 0:
         raise InvalidApk("APK signature verification failed")
+    if expected_signer_sha256 is not None:
+        require_signer_pin(verify.stdout, expected_signer_sha256)
     badging = run_verifier([str(aapt),"dump","badging",str(apk)])
     if badging.returncode != 0:
         raise InvalidApk("APK SDK metadata read failed")
@@ -399,12 +451,22 @@ def main():
     parser.add_argument("--output-dir", type=Path)
     parser.add_argument("--tag")
     parser.add_argument("--sdk-root", type=Path, help="installed Android SDK34 root for verify-only mode")
+    parser.add_argument("--expected-apk-signer-sha256", action="append", metavar="HEX",
+                        help="verify-only: require one APK signer matching a caller-trusted certificate SHA-256")
     args = parser.parse_args()
+    pin = None
+    if args.expected_apk_signer_sha256 is not None:
+        if args.verify_bundle is None or len(args.expected_apk_signer_sha256) != 1:
+            parser.error("--expected-apk-signer-sha256 requires --verify-bundle and may be given once")
+        pin = args.expected_apk_signer_sha256[0]
+        if not valid_signer_pin(pin):
+            parser.error("APK signer SHA-256 pin must be 64 hexadecimal characters")
     if args.verify_bundle is not None:
         if args.output_dir is not None or args.tag is not None or args.sdk_root is None:
             parser.error("--verify-bundle requires --sdk-root and never takes --output-dir or --tag")
         try:
-            result = verify_bundle(REPO,args.verify_bundle,lambda apk: inspect_apk(apk,args.sdk_root))
+            result = verify_bundle(REPO,args.verify_bundle,lambda apk: inspect_apk(
+                apk,args.sdk_root,expected_signer_sha256=pin))
         except VerifierUnavailable:
             print("APK verifier unavailable",file=sys.stderr)
             raise SystemExit(1) from None
@@ -418,6 +480,8 @@ def main():
                 "bundle input unavailable" if isinstance(exc,OSError) else "bundle verification rejected")
             print(category,file=sys.stderr)
             raise SystemExit(1) from None
+        if pin is not None:
+            result["apk_signer_pin_verified"] = True
         print(json.dumps(result,ensure_ascii=True,sort_keys=True))
         return
     if args.output_dir is None or args.tag is None or args.sdk_root is not None:

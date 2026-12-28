@@ -1,4 +1,7 @@
 import hashlib
+import contextlib
+import io
+import sys
 import importlib.util
 import json
 import os
@@ -311,6 +314,99 @@ class ReleasePackage(unittest.TestCase):
         with self.assertRaises(pc.VerifierUnavailable): pc.inspect_apk(apk,sdk/"missing")
         with mock.patch.object(pc.subprocess,"run",side_effect=FileNotFoundError):
             with self.assertRaises(pc.VerifierUnavailable): pc.run_verifier(["fixture"])
+
+    def signer_pin_fixture(self):
+        apk,actual,bundle,path=self.bundle_fixture()
+        path.write_text(json.dumps(bundle),encoding="utf-8")
+        sdk=self.stage/"sdk"
+        signer=sdk/"build-tools/34.0.0/lib/apksigner.jar"
+        aapt=sdk/("build-tools/34.0.0/aapt2"+(".exe" if os.name=="nt" else ""))
+        for file in (aapt,signer):
+            file.parent.mkdir(parents=True,exist_ok=True)
+            file.write_bytes(b"fixture never executed")
+        pin="ab"*32
+        digest=("Signer #1 certificate SHA-256 digest: "+pin+"\n").encode()
+        report=(b"Signer #1 certificate DN: CN=private-fixture\r\n"+digest
+                +b"Signer #1 certificate SHA-1 digest: "+b"1"*40+b"\n"
+                +b"Signer #1 certificate MD5 digest: "+b"2"*32+b"\n"
+                +b"Source Stamp Signer certificate SHA-256 digest: "+b"3"*64+b"\n")
+        result=lambda code,stdout=b"":subprocess.CompletedProcess([],code,stdout=stdout)
+        badging=(f"package: name='com.vrfusion.tracker' versionCode='20200' versionName='{self.version}'\n").encode()
+        return apk,actual,path,sdk,signer,pin,digest,report,result,badging
+
+    def test_opt_in_apk_signer_pin_and_default_compatibility(self):
+        apk,actual,_,sdk,signer,pin,digest,report,result,badging=self.signer_pin_fixture()
+        with mock.patch.object(pc,"java_launcher",return_value="fixture-java"):
+            upper_report=b"Number of signers: 1\r\n"+digest.replace(pin.encode(),pin.upper().encode()).replace(b"\n",b"\r\n")
+            for expected,verify_stdout in ((None,b""),(pin.upper(),report),(pin,upper_report)):
+                with self.subTest(pinned=expected is not None),mock.patch.object(pc.subprocess,"run",side_effect=[result(0),result(0),result(0,verify_stdout),result(0,badging)]) as run:
+                    self.assertEqual(pc.inspect_apk(apk,sdk,expected_signer_sha256=expected),actual)
+                    argv=["fixture-java","-jar",str(signer.resolve()),"verify"]
+                    if expected is not None: argv.append("--print-certs")
+                    argv.append(str(apk))
+                    self.assertEqual(run.call_args_list[2],mock.call(argv,capture_output=True,timeout=30,check=False))
+                    self.assertEqual(run.call_count,4)
+            cases={
+                "mismatch": (0,digest.replace(pin.encode(),b"4"*64)),
+                "unsigned": (1,report), "non_utf8": (0,report+b"\xff"), "absent": (0,b""),
+                "source_stamp_only": (0,b"Source Stamp "+digest),
+                "public_key_only": (0,digest.replace(b"certificate",b"public key")),
+                "duplicate": (0,digest+digest),
+                "conflict": (0,digest+digest.replace(pin.encode(),b"4"*64)),
+                "multi_signer": (0,digest+digest.replace(b"#1",b"#2")),
+                "multi_signer_other_field": (0,digest+b"Signer #2 certificate DN: CN=second\n"),
+                "multi_count": (0,b"Number of signers: 2\n"+digest),
+                "duplicate_count": (0,b"Number of signers: 1\n"*2+digest),
+                "short": (0,digest[:-2]+b"\n"),
+                "invalid_hex": (0,digest.replace(pin.encode(),b"g"*64)),
+                "suffix": (0,digest.rstrip()+b" extra\n"),
+                "indent": (0,b" "+digest), "ambiguous_indent": (0,digest+b" "+digest),
+                "embedded_cr": (0,digest+b"Signer #1 certificate DN: fixture\r"+digest),
+                "alternate_separator": (0,digest+b"Signer #1 certificate DN: fixture"+"\u2028".encode()+digest),
+                "rotation": (0,digest.replace(b"#1",b"(minSdkVersion=33, maxSdkVersion=34)")),
+                "mixed_rotation": (0,digest+digest.replace(b"#1",b"(minSdkVersion=33, maxSdkVersion=34)")),
+            }
+            for kind,(code,output) in cases.items():
+                with self.subTest(kind=kind),mock.patch.object(pc.subprocess,"run",side_effect=[result(0),result(0),result(code,output)]) as run:
+                    with self.assertRaises(pc.InvalidApk) as error:
+                        pc.inspect_apk(apk,sdk,expected_signer_sha256=pin)
+                    self.assertNotIn(pin,str(error.exception))
+                    self.assertNotIn("private-fixture",str(error.exception))
+                    self.assertEqual(run.call_count,3)
+            with mock.patch.object(pc.subprocess,"run",side_effect=[result(0),result(0),subprocess.TimeoutExpired("fixture",30)]) as run:
+                with self.assertRaises(pc.VerifierUnavailable):
+                    pc.inspect_apk(apk,sdk,expected_signer_sha256=pin)
+                self.assertEqual(run.call_count,3)
+            with mock.patch.object(pc.subprocess,"run",side_effect=AssertionError("invalid pin accessed SDK")):
+                for invalid in ("",pin+"0",pin[:-1],"g"*64," "+pin,pin+"\n",123):
+                    with self.subTest(invalid=invalid),self.assertRaises(ValueError):
+                        pc.inspect_apk(apk,sdk,expected_signer_sha256=invalid)
+
+    def test_opt_in_pin_cli_result_is_only_boolean_and_failure_is_private(self):
+        _,_,path,sdk,_,pin,_,report,result,badging=self.signer_pin_fixture()
+        args=["package_pc.py","--verify-bundle",str(path),"--sdk-root",str(sdk)]
+        before={p: p.read_bytes() for p in self.stage.rglob("*") if p.is_file()}
+        outputs=[]
+        with mock.patch.object(pc,"REPO",self.repo),mock.patch.object(pc,"java_launcher",return_value="fixture-java"):
+            for extra in ([],["--expected-apk-signer-sha256",pin.upper()]):
+                out,err=io.StringIO(),io.StringIO()
+                with mock.patch.object(sys,"argv",args+extra),mock.patch.object(pc.subprocess,"run",side_effect=[result(0),result(0),result(0,report),result(0,badging)]),contextlib.redirect_stdout(out),contextlib.redirect_stderr(err):
+                    pc.main()
+                self.assertEqual(err.getvalue(),"")
+                self.assertNotIn(pin,out.getvalue())
+                self.assertNotIn("private-fixture",out.getvalue())
+                outputs.append(json.loads(out.getvalue()))
+            self.assertNotIn("apk_signer_pin_verified",outputs[0])
+            self.assertIs(outputs[1].pop("apk_signer_pin_verified"),True)
+            self.assertEqual(outputs[1],outputs[0])
+            out,err=io.StringIO(),io.StringIO()
+            with mock.patch.object(sys,"argv",args+["--expected-apk-signer-sha256","4"*64]),mock.patch.object(pc.subprocess,"run",side_effect=[result(0),result(0),result(0,report)]),contextlib.redirect_stdout(out),contextlib.redirect_stderr(err):
+                with self.assertRaises(SystemExit) as failure: pc.main()
+            self.assertEqual(failure.exception.code,1)
+            self.assertEqual(out.getvalue(),"")
+            self.assertEqual(err.getvalue(),"APK verification rejected\n")
+        self.assertEqual(before,{p: p.read_bytes() for p in self.stage.rglob("*") if p.is_file()})
+        self.assertEqual(list(self.out.iterdir()),[])
 
     def test_exact_reproducible_payload_excludes_private_files(self):
         (self.repo / "vrfusion_ui_cfg.json").write_text("private fixture", encoding="utf-8")
