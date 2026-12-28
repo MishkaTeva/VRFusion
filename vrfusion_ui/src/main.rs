@@ -927,6 +927,7 @@ struct VRFusionApp {
     starting: Option<Receiver<Outcome>>,
     owned_stages:Option<stage_telemetry::Session>,
     owned_decoder:Option<decoder_activity::Owner<phone_hdr::PhoneKey>>,
+    diagnostic_history:diagnostic_snapshot::PcHistory,
     stopping: Option<Receiver<Outcome>>,
     session_outcome: Option<Outcome>,
     retry_stop_after_start: bool,
@@ -1088,6 +1089,7 @@ impl VRFusionApp {
             starting: None,
             owned_stages:None,
             owned_decoder:None,
+            diagnostic_history:diagnostic_snapshot::PcHistory::default(),
             stopping: None,
             session_outcome: None,
             retry_stop_after_start: false,
@@ -1459,6 +1461,7 @@ impl VRFusionApp {
                 self.session_outcome=None;
                 self.pending_audio=Some(intent.audio.clone());
                 let stages=stage_telemetry::Session::default();
+                self.diagnostic_history.reset_scope(Instant::now());
                 self.owned_stages=Some(stages.clone());
                 self.owned_decoder=Some(decoder_activity::Owner::new(Instant::now()));
                 self.starting=Some(session_control::run_owned_start(PathBuf::from(&self.root_dir),intent.serial,intent.ip,intent.audio,stages));
@@ -2529,6 +2532,7 @@ impl VRFusionApp {
 
 impl Drop for VRFusionApp {
     fn drop(&mut self) {
+        self.diagnostic_history.set_enabled(false,Instant::now());
         self.fbt_desktop.cancel();
         self.revoke_optics();
         self.pending_start_save=None;
@@ -2630,6 +2634,21 @@ impl VRFusionApp {
         self.owned_stages=None;self.owned_decoder=None;
         self.session_outcome=Some(outcome);
     }
+    fn pc_history_scope(&self, revision:u64) -> Option<u64> {
+        (!self.preview && self.pending_start_save.is_none() && self.starting.is_none()
+            && self.stopping.is_none() && !self.retry_stop_after_start
+            && decoder_owner_active(self.session_outcome.as_ref(),self.owned_stages.as_ref()))
+            .then_some(revision)
+    }
+
+    fn pc_history_context(&self) -> (Instant,Option<u64>,Option<DriverSample>) {
+        let (revision,driver,at)={
+            let shared=lock_unpoisoned(&self.state);
+            (shared.driver_binding_revision,shared.driver_sample,Instant::now())
+        };
+        (at,self.pc_history_scope(revision),driver)
+    }
+
     fn paint(&mut self, ctx: &egui::Context) {
         // A visible, still eligible desktop card must reconcile the proof in every frame.
         let mut desktop_seen=false;
@@ -2641,9 +2660,11 @@ impl VRFusionApp {
             st.last_log = Some(Notice::Message(Text::CommandQueueFull));
         }
         let closing=ctx.input(|i|i.viewport().close_requested());
+        if closing||self.preview { self.diagnostic_history.set_enabled(false,now); }
         if closing||self.preview||self.tab!=Tab::Kinect||!ctx.input(|i|i.focused){self.fbt_desktop.cancel();}
         if closing { self.revoke_optics(); }
         if self.close_after.is_some_and(|deadline| now >= deadline) {
+            self.diagnostic_history.set_enabled(false,now);
             self.fbt_desktop.cancel();
             self.revoke_optics();
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -2690,6 +2711,8 @@ impl VRFusionApp {
         st.driver_ok = st.driver_sample.is_some_and(|sample| sample.is_current(now));
         st.imu_alive = st.driver_sample.is_some_and(|sample| sample.imu_is_current(now));
         st.kinect_tracking &= st.driver_ok;
+        let history_scope=self.pc_history_scope(st.driver_binding_revision);
+        self.diagnostic_history.observe(Instant::now(),history_scope,st.driver_sample);
         let driver_current = !self.preview && st.driver_ok;
         self.kinect_select.tick(driver_current, DRIVER_PORT, now);
         self.kinect_diag.reconcile(driver_current && !closing && self.tab==Tab::Kinect,
@@ -2973,6 +2996,7 @@ impl VRFusionApp {
                     self.revoke_optics();
                     self.clear_start_save(); // explicit Stop cancels unsent Start and its old result
                     self.session_outcome = None;
+                    self.diagnostic_history.reset_scope(Instant::now());
                     self.owned_stages=None;self.owned_decoder=None;
                     self.stopping = Some(session_control::run(PathBuf::from(&self.root_dir), Operation::Stop, None, None));
                 }
@@ -3013,6 +3037,32 @@ impl VRFusionApp {
                     diagnostic_snapshot::Snapshot::capture(self.session_outcome.as_ref(),st.driver_sample,
                         self.owned_stages.as_ref(),copied_decoder,copied_rotation,clicked_at,stage_telemetry::ticks()).json()
                 });
+                // Start/Stop can change the owner earlier in this same frame.
+                // Recheck the shared revision and current path without adding a sample.
+                let (history_at,history_scope,history_driver)=self.pc_history_context();
+                self.diagnostic_history.reconcile_for_copy(history_at,history_scope,history_driver);
+                match diagnostic_snapshot::history_controls(ui,!self.preview&&!closing,en,&self.diagnostic_history) {
+                    diagnostic_snapshot::HistoryAction::SetEnabled(enabled)=>{
+                        let (at,scope,_)=self.pc_history_context();
+                        self.diagnostic_history.set_enabled(enabled,at);
+                        self.diagnostic_history.reconcile(at,scope);
+                    }
+                    diagnostic_snapshot::HistoryAction::Copy=>{
+                        let (at,scope,driver)=self.pc_history_context();
+                        if let Some(text)=self.diagnostic_history.json(at,scope,driver) {
+                            let fence=self.diagnostic_history.copy_fence();
+                            // Reobserve current owner/route and expiry after formatting.
+                            // If even one row expired, refuse this candidate; a later
+                            // deliberate click can export the remaining observations.
+                            let (checked_at,checked_scope,checked_driver)=self.pc_history_context();
+                            self.diagnostic_history.reconcile_for_copy(checked_at,checked_scope,checked_driver);
+                            if checked_scope==scope && fence.is_some() && self.diagnostic_history.copy_fence()==fence {
+                                ui.output_mut(|o|o.copied_text=text);
+                            }
+                        }
+                    }
+                    diagnostic_snapshot::HistoryAction::None=>{}
+                }
                 self.local_port_probe.ui(ui,!self.preview,en);
                 ui.add_space(9.0);
                 ui.separator();
@@ -5950,6 +6000,7 @@ mod tests {
             starting: None,
             owned_stages:None,
             owned_decoder:None,
+            diagnostic_history:diagnostic_snapshot::PcHistory::default(),
             stopping: None,
             session_outcome: None,
             retry_stop_after_start: false,
@@ -6237,6 +6288,58 @@ mod tests {
         assert_eq!(copied,"{\"schema_version\":1,\"scope\":\"current_snapshot\",\"last_ui_outcome\":null,\"pc\":{\"delivery_path\":null,\"publication_rate_millifps\":null,\"owned_native_stages\":null},\"phone_decoder_activity\":null,\"depth_coverage\":null,\"phone_rotation_source_last_reported\":null}");
         assert!(!root.exists());
         app.preview=true;
+    }
+    #[test]
+    fn actual_app_pc_history_copy_and_owner_loss_without_live_driver() {
+        let root=std::env::temp_dir().join(format!("vrfusion-history-ui-test-{}",std::process::id()));
+        assert!(!root.exists());
+        let ctx=egui::Context::default();ctx.set_style(VRFusionApp::control_style());
+        let mut app=offline_test_app(&root);
+        assert!(!app.diagnostic_history.enabled());
+        app.adb_target.clear();
+        {
+            let mut st=lock_unpoisoned(&app.state);
+            st.lang_en=true;st.adb_target.clear();st.serial.clear();st.phone_ip.clear();
+            st.driver_binding=None;st.driver_sample=None;st.imu_alive=false;st.lan_selection=false;
+        }
+        app.last_win_save=Instant::now();app.last_helper_check=Instant::now();
+        let owner=stage_telemetry::Session::default();
+        app.owned_stages=Some(owner.clone());
+        app.session_outcome=Some(Outcome{operation:Operation::Start,status:SessionStatus::Started,detail:String::new(),diagnostic:None});
+        assert_eq!(app.pc_history_scope(0),None); // preview cannot collect
+        app.preview=false;
+        assert_eq!(app.pc_history_scope(0),Some(0));
+        app.retry_stop_after_start=true;assert_eq!(app.pc_history_scope(0),None);app.retry_stop_after_start=false;
+        // Prepopulate only the history fixture; shared live driver remains None,
+        // so the actual paint path cannot start Kinect probes or gain samples.
+        let base=Instant::now()-Duration::from_secs(2);
+        app.diagnostic_history.set_enabled(true,base);
+        app.diagnostic_history.reconcile(base,Some(0));
+        let receipt=base+Duration::from_secs(1);
+        let sample=DriverSample::parse("GPU_NATIVE_ACTIVE=1;GPU_NATIVE_SCENE_FPS_MILLI=119150;GPU_NATIVE_AGE_MS=0;SECRET=private sentinel",receipt);
+        app.diagnostic_history.observe(receipt,Some(0),Some(sample));
+        let draw=|app:&mut VRFusionApp,events|ctx.run(egui::RawInput{
+            screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(1600.,1200.))),events,..Default::default()
+        },|ctx|app.paint(ctx));
+        let position=|out:&egui::FullOutput|out.shapes.iter().find_map(|s|match &s.shape{
+            egui::Shape::Text(text) if text.galley.text()==Text::DiagnosticHistoryCopy.get(true)=>Some(text.visual_bounding_rect().center()),
+            _=>None,
+        }).expect("actual app history copy button visible");
+        let initial=draw(&mut app,vec![]);assert!(initial.platform_output.copied_text.is_empty());
+        let pos=position(&initial);
+        let click=|pos,pressed|egui::Event::PointerButton{pos,button:egui::PointerButton::Primary,pressed,modifiers:egui::Modifiers::NONE};
+        assert!(draw(&mut app,vec![egui::Event::PointerMoved(pos),click(pos,true)]).platform_output.copied_text.is_empty());
+        let copied=draw(&mut app,vec![click(pos,false)]).platform_output.copied_text;
+        assert!(copied.starts_with("{\"schema_version\":1,\"scope\":\"pc_history\",\"max_window_ms\":60000,"));
+        assert!(copied.contains("\"publication_rate_millifps\":119150"));
+        assert_eq!(copied.matches("age_ms").count(),1);assert!(!copied.contains("private sentinel"));
+        owner.finish(stage_telemetry::OwnedExit::Clean);
+        let lost=draw(&mut app,vec![]);assert!(lost.platform_output.copied_text.is_empty());
+        assert!(!app.diagnostic_history.has_samples());assert!(app.diagnostic_history.enabled());
+        assert_eq!(app.pc_history_scope(0),None);
+        app.preview=true;
+        assert!(draw(&mut app,vec![]).platform_output.copied_text.is_empty());
+        assert!(!app.diagnostic_history.enabled());assert!(!root.exists());
     }
     #[test]
     fn preview_renders_all_tabs_in_both_languages_without_writing_config() {

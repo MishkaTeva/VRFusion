@@ -1,9 +1,9 @@
 //! H4 first bounded slice: a current, local-only diagnostic snapshot.
 // No arbitrary string fields, IDs, timestamps, logs, pixels or raw transport data.
 use crate::{decoder_activity::DecoderActivity,phone_hdr::RotationSource,session_control::{Operation,Outcome,Status},
-    stage_telemetry,telemetry::{DriverSample,FrameDeliveryPath},text::Text};
+    stage_telemetry,telemetry::{DriverSample,FrameDeliveryPath,PcObservation},text::Text};
 use eframe::egui;
-use std::time::Instant;
+use std::{collections::VecDeque,time::{Duration,Instant}};
 
 #[derive(Clone,Copy)]
 struct SessionSummary{operation:Operation,status:Status,code:Option<crate::diagnostic::Code>}
@@ -69,10 +69,277 @@ pub(super) fn copy_button(ui:&mut egui::Ui,enabled:bool,en:bool,capture:impl FnO
     if enabled&&response.clicked(){ui.output_mut(|o|o.copied_text=capture());}
     response.on_hover_text(Text::DiagnosticSnapshotHint.get(en))
 }
+// H4 additive PC-only history. Nothing is retained until explicit opt-in.
+const HISTORY_WINDOW: Duration = Duration::from_secs(60);
+const HISTORY_INTERVAL: Duration = Duration::from_secs(1);
+const HISTORY_CAP: usize = 60;
+
+#[derive(Default)]
+pub(super) struct PcHistory {
+    enabled: bool,
+    // Internal revision only, never serialized or interpreted as identity.
+    scope: Option<u64>,
+    floor: Option<Instant>,
+    last_now: Option<Instant>,
+    last_seen: Option<Instant>,
+    last_path: Option<FrameDeliveryPath>,
+    samples: VecDeque<PcObservation>,
+}
+impl PcHistory {
+    pub(super) fn enabled(&self) -> bool { self.enabled }
+    pub(super) fn has_samples(&self) -> bool { self.enabled && !self.samples.is_empty() }
+    // Only the UI thread mutates this history; final reconciliation can prune
+    // or clear, never append. Compare the oldest receipt and count so an
+    // expired row cannot be published from an earlier formatted candidate.
+    pub(super) fn copy_fence(&self) -> Option<(Instant, usize)> {
+        if !self.enabled { return None; }
+        Some((self.samples.front()?.received, self.samples.len()))
+    }
+    pub(super) fn reset_scope(&mut self, now: Instant) {
+        self.scope = None;
+        // A regressed observation clock cannot resurrect an already seen
+        // receipt when it later catches up; retain the highest prior floor.
+        self.floor = Some(self.floor.into_iter().chain(self.last_now).fold(now, |latest,at| latest.max(at)));
+        self.last_now = Some(now);
+        self.last_seen = None;
+        self.last_path = None;
+        self.samples.clear();
+    }
+    pub(super) fn set_enabled(&mut self, enabled: bool, now: Instant) {
+        if enabled != self.enabled {
+            self.enabled = enabled;
+            self.reset_scope(now);
+        }
+    }
+    pub(super) fn reconcile(&mut self, now: Instant, scope: Option<u64>) {
+        if !self.enabled { return; }
+        if self.scope != scope || self.last_now.is_some_and(|at| now < at) {
+            self.reset_scope(now);
+            self.scope = scope;
+        }
+        self.last_now = Some(now);
+        self.samples.retain(|sample| now.checked_duration_since(sample.received)
+            .is_some_and(|age| age < HISTORY_WINDOW));
+    }
+    pub(super) fn observe(&mut self, now: Instant, scope: Option<u64>, driver: Option<DriverSample>) {
+        self.reconcile(now, scope);
+        if !self.enabled || scope.is_none() { return; }
+        let Some(mut sample) = driver.and_then(|sample| sample.fresh_pc_observation_at(now,self.floor)) else { return; };
+        // Never import a cached poll from before consent/owner/route change.
+        if self.floor.is_some_and(|at| sample.received <= at)
+            || self.last_seen.is_some_and(|at| sample.received <= at) { return; }
+        self.last_seen = Some(sample.received);
+        if let Some(path) = sample.path {
+            if self.last_path.is_some_and(|old| old != path) {
+                // Known native/fallback switch starts a new evidence segment.
+                // Unknown path alone is not proof of a switch.
+                self.samples.clear();
+                // The new route itself is observed at receipt; its earlier
+                // publication window is not proven to belong to the new segment.
+                self.floor = Some(sample.received);
+                sample.publication_rate_millifps = None;
+            }
+            self.last_path = Some(path);
+        }
+        if self.samples.back().is_some_and(|last| sample.received.duration_since(last.received) < HISTORY_INTERVAL) {
+            return;
+        }
+        if self.samples.len() == HISTORY_CAP { self.samples.pop_front(); }
+        self.samples.push_back(sample);
+    }
+    // A newer shared poll may have changed route between painting and copying.
+    // Reconcile it without retaining another sample or renewing the cadence.
+    pub(super) fn reconcile_for_copy(&mut self, now: Instant, scope: Option<u64>, driver: Option<DriverSample>) {
+        self.reconcile(now, scope);
+        if !self.enabled || scope.is_none() { return; }
+        if let Some(sample) = driver.and_then(|sample| sample.fresh_pc_observation_at(now,self.floor)) {
+            if self.last_seen.is_some_and(|at| sample.received > at)
+                && self.last_path.zip(sample.path).is_some_and(|(old, new)| old != new) {
+                self.reset_scope(now);
+                self.scope = scope;
+            }
+        }
+    }
+    // Reconcile and expire on the deliberate click, without another capture.
+    pub(super) fn json(&mut self, now: Instant, scope: Option<u64>, driver: Option<DriverSample>) -> Option<String> {
+        self.reconcile_for_copy(now, scope, driver);
+        if scope.is_none() || !self.has_samples() { return None; }
+        let observations = self.samples.iter().map(|sample| {
+            let age = now.saturating_duration_since(sample.received).as_millis();
+            let path = match sample.path {
+                Some(FrameDeliveryPath::NativeGpu) => "\"native_gpu\"",
+                Some(FrameDeliveryPath::FFmpeg) => "\"ffmpeg\"",
+                None => "null",
+            };
+            let rate = sample.publication_rate_millifps.map(|v| v.to_string()).unwrap_or_else(|| "null".into());
+            format!("{{\"age_ms\":{age},\"delivery_path\":{path},\"publication_rate_millifps\":{rate}}}")
+        }).collect::<Vec<_>>().join(",");
+        Some(format!("{{\"schema_version\":1,\"scope\":\"pc_history\",\"max_window_ms\":60000,\"observations\":[{observations}]}}"))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum HistoryAction { None, SetEnabled(bool), Copy }
+// Rendering does not collect or copy. The caller reconciles current scope and
+// handles these explicit actions, rechecking it before clipboard output.
+pub(super) fn history_controls(ui: &mut egui::Ui, allowed: bool, en: bool, history: &PcHistory) -> HistoryAction {
+    let mut selected = history.enabled();
+    let changed = ui.add_enabled(allowed, egui::Checkbox::new(&mut selected, Text::DiagnosticHistoryEnable.get(en)))
+        .on_hover_text(Text::DiagnosticHistoryHint.get(en)).changed();
+    let copied = ui.add_enabled(allowed && !changed && history.has_samples(),
+        egui::Button::new(Text::DiagnosticHistoryCopy.get(en)))
+        .on_hover_text(Text::DiagnosticHistoryHint.get(en)).clicked();
+    if changed { HistoryAction::SetEnabled(selected) }
+    else if copied { HistoryAction::Copy }
+    else { HistoryAction::None }
+}
+
 #[cfg(test)]
 mod tests{
     use super::*;
     use std::{cell::Cell,time::Duration};
+    const NATIVE:&str = "GPU_NATIVE_ACTIVE=1;GPU_NATIVE_SCENE_FPS_MILLI=119150;GPU_NATIVE_AGE_MS=0;PHONE_IP=192.0.2.3;SECRET=private sentinel";
+    const FALLBACK:&str = "GPU_NATIVE_ACTIVE=0;PIPE_SCENE_FPS_MILLI=60000;PIPE_AGE_MS=0";
+    fn poll(at:Instant, fields:&str)->Option<DriverSample> { Some(DriverSample::parse(fields,at)) }
+
+    #[test]fn history_opt_in_fresh_unique_poll_cadence_and_whitelist() {
+        let base=Instant::now();let at=|ms|base+Duration::from_millis(ms);
+        let mut h=PcHistory::default();
+        h.observe(at(0),Some(17),poll(at(0),NATIVE));
+        assert!(!h.enabled());assert!(h.json(at(0),Some(17),None).is_none());
+        h.set_enabled(true,at(0));h.reconcile(at(0),Some(17));
+        h.observe(at(1),Some(17),poll(at(0),NATIVE)); // pre-consent cached receipt
+        h.observe(at(2),Some(17),poll(at(2),NATIVE));
+        h.observe(at(500),Some(17),poll(at(2),NATIVE)); // cached render
+        h.observe(at(800),Some(17),poll(at(799),NATIVE)); // too soon
+        h.observe(at(1100),Some(17),poll(at(799),NATIVE)); // cached throttled poll
+        h.observe(at(1200),Some(17),poll(at(1200),NATIVE));
+        h.observe(at(3000),Some(17),poll(at(2000),NATIVE)); // exact stale boundary
+        h.observe(at(3001),Some(17),poll(at(3002),NATIVE)); // future
+        h.observe(at(3500),Some(17),None); // no reply, no invented reading
+        h.observe(at(4000),Some(17),poll(at(4000),"GPU_NATIVE_ACTIVE=1;GPU_NATIVE_SCENE_FPS_MILLI=241000;GPU_NATIVE_AGE_MS=0"));
+        h.observe(at(5000),Some(17),poll(at(5000),"SECRET=private sentinel"));
+        let report=h.json(at(5100),Some(17),None).unwrap();
+        assert_eq!(report,concat!(
+            "{\"schema_version\":1,\"scope\":\"pc_history\",\"max_window_ms\":60000,\"observations\":[",
+            "{\"age_ms\":5098,\"delivery_path\":\"native_gpu\",\"publication_rate_millifps\":119150},",
+            "{\"age_ms\":3900,\"delivery_path\":\"native_gpu\",\"publication_rate_millifps\":119150},",
+            "{\"age_ms\":1100,\"delivery_path\":\"native_gpu\",\"publication_rate_millifps\":null},",
+            "{\"age_ms\":100,\"delivery_path\":null,\"publication_rate_millifps\":null}]}"));
+        for forbidden in ["private sentinel","192.0.2.3","PHONE_IP","revision","timestamp","identity"] {
+            assert!(!report.contains(forbidden));
+        }
+        assert_eq!(h.samples.len(),4);
+        assert_eq!(h.json(at(5100),Some(17),poll(at(5100),NATIVE)),Some(report)); // click doesn't collect
+    }
+
+    #[test]fn history_source_rate_must_follow_current_consent_and_route_floor() {
+        let base=Instant::now();let at=|ms|base+Duration::from_millis(ms);
+        let mut h=PcHistory::default();h.set_enabled(true,at(100));h.reconcile(at(100),Some(1));
+        // Fresh STAT, but reported publication source predates the opt-in floor.
+        h.observe(at(200),Some(1),poll(at(200),"GPU_NATIVE_ACTIVE=1;GPU_NATIVE_SCENE_FPS_MILLI=119150;GPU_NATIVE_AGE_MS=100"));
+        assert_eq!(h.samples[0].path,Some(FrameDeliveryPath::NativeGpu));
+        assert_eq!(h.samples[0].publication_rate_millifps,None);
+        h.observe(at(1200),Some(1),poll(at(1200),NATIVE));assert_eq!(h.samples[1].publication_rate_millifps,Some(119150));
+        h.observe(at(1300),Some(1),poll(at(1300),FALLBACK));assert_eq!(h.samples.len(),1);
+        h.observe(at(2300),Some(1),poll(at(2300),"GPU_NATIVE_ACTIVE=0;PIPE_SCENE_FPS_MILLI=60000;PIPE_AGE_MS=999"));
+        assert_eq!(h.samples[1].publication_rate_millifps,None); // quantization fence exactly equals floor
+        h.observe(at(3300),Some(1),poll(at(3300),FALLBACK));assert_eq!(h.samples[2].publication_rate_millifps,Some(60000));
+    }
+
+    #[test]fn history_cap_and_exact_expiry_without_backfill() {
+        let base=Instant::now();let at=|s|base+Duration::from_secs(s);
+        let mut h=PcHistory::default();h.set_enabled(true,base);h.reconcile(base,Some(1));
+        for second in 1..=61 {
+            h.observe(at(second),Some(1),poll(at(second),NATIVE));
+            assert!(h.samples.len()<=HISTORY_CAP);
+        }
+        assert_eq!(h.samples.len(),60);assert_eq!(h.samples.front().unwrap().received,at(2));
+        h.reconcile(at(62),Some(1));assert_eq!(h.samples.len(),59);assert_eq!(h.samples.front().unwrap().received,at(3));
+        assert!(h.json(at(121),Some(1),None).is_none());
+        h.observe(at(150),Some(1),poll(at(150),NATIVE));assert_eq!(h.samples.len(),1);
+    }
+
+    #[test]fn history_final_copy_fence_rejects_partially_expired_candidate() {
+        let base=Instant::now();let at=|ms|base+Duration::from_millis(ms);
+        let mut h=PcHistory::default();h.set_enabled(true,base);h.reconcile(base,Some(1));
+        h.observe(at(1000),Some(1),poll(at(1000),NATIVE));
+        h.observe(at(2000),Some(1),poll(at(2000),NATIVE));
+        let candidate=h.json(at(60999),Some(1),None).unwrap();
+        assert_eq!(candidate.matches("age_ms").count(),2);
+        let fence=h.copy_fence();assert_eq!(fence,Some((at(1000),2)));
+        h.reconcile_for_copy(at(61000),Some(1),None); // first row exactly expires
+        assert!(h.has_samples());assert_ne!(h.copy_fence(),fence);
+        let retry=h.json(at(61000),Some(1),None).unwrap();
+        assert_eq!(retry.matches("age_ms").count(),1);
+        assert_eq!(h.copy_fence(),Some((at(2000),1)));
+        h.reconcile_for_copy(at(61001),Some(1),None);assert_eq!(h.copy_fence(),Some((at(2000),1)));
+    }
+
+    #[test]fn history_owner_revision_route_copy_fence_regression_and_opt_out() {
+        let base=Instant::now();let at=|ms|base+Duration::from_millis(ms);
+        let mut h=PcHistory::default();h.set_enabled(true,base);h.reconcile(base,Some(1));
+        h.observe(at(1),Some(1),poll(at(1),NATIVE));
+        h.observe(at(500),Some(1),poll(at(500),FALLBACK));
+        assert_eq!(h.samples.len(),1);assert_eq!(h.samples[0].path,Some(FrameDeliveryPath::FFmpeg));
+        assert_eq!(h.samples[0].publication_rate_millifps,None); // new route's earlier window unknown
+        h.observe(at(1500),Some(1),poll(at(1500),"")); // unknown not a route switch
+        assert_eq!(h.samples.len(),2);
+        // A newer observed route at click clears old evidence without collecting it.
+        assert!(h.json(at(1600),Some(1),poll(at(1600),NATIVE)).is_none());
+        h.observe(at(1700),Some(1),poll(at(1700),NATIVE));assert_eq!(h.samples.len(),1);
+        h.observe(at(1800),Some(2),poll(at(1700),NATIVE));assert!(!h.has_samples());
+        h.observe(at(1900),Some(2),poll(at(1900),NATIVE));assert!(h.has_samples());
+        // Simulate owner ending between candidate serialization and the final
+        // publication check: the final scope is None and no samples remain.
+        assert!(h.json(at(1950),Some(2),None).is_some());
+        h.reconcile_for_copy(at(2000),None,None);assert!(!h.has_samples());
+        assert!(h.json(at(2000),None,None).is_none());assert!(h.enabled());
+        h.observe(at(2100),Some(2),poll(at(1900),NATIVE));assert!(!h.has_samples());
+        h.observe(at(2200),Some(2),poll(at(2200),NATIVE));assert!(h.has_samples());
+        h.reset_scope(at(2300)); // explicit new owner even same revision
+        h.observe(at(2400),Some(2),poll(at(2200),NATIVE));assert!(!h.has_samples());
+        h.observe(at(2500),Some(2),poll(at(2500),NATIVE));assert!(h.has_samples());
+        h.reconcile(at(2000),Some(2));assert!(!h.has_samples()); // clock regression
+        h.observe(at(2500),Some(2),poll(at(2500),NATIVE));assert!(!h.has_samples()); // old receipt cannot revive
+        h.observe(at(2600),Some(2),poll(at(2600),NATIVE));assert!(h.has_samples());
+        h.set_enabled(false,at(2700));assert!(!h.enabled());assert!(h.samples.is_empty());
+        h.observe(at(2800),Some(2),poll(at(2800),NATIVE));assert!(h.json(at(2800),Some(2),None).is_none());
+    }
+
+    #[test]fn history_controls_require_enabled_explicit_clicks() {
+        let ctx=egui::Context::default();let action=Cell::new(HistoryAction::None);
+        let mut h=PcHistory::default();let base=Instant::now();
+        let draw=|allowed,history:&PcHistory,events|{
+            let out=ctx.run(egui::RawInput{screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(400.,200.))),events,..Default::default()},|ctx|{
+                egui::CentralPanel::default().show(ctx,|ui|action.set(history_controls(ui,allowed,true,history)));
+            });
+            assert!(out.platform_output.copied_text.is_empty()); // no clipboard inside rendering
+            (out,action.get())
+        };
+        let position=|out:&egui::FullOutput,label:Text|out.shapes.iter().find_map(|s|match &s.shape{
+            egui::Shape::Text(text) if text.galley.text()==label.get(true)=>Some(text.visual_bounding_rect().center()),
+            _=>None,
+        }).expect("history control visible");
+        let click=|pos,pressed|egui::Event::PointerButton{pos,button:egui::PointerButton::Primary,pressed,modifiers:egui::Modifiers::NONE};
+        let (out,act)=draw(false,&h,vec![]);assert_eq!(act,HistoryAction::None);
+        let pos=position(&out,Text::DiagnosticHistoryEnable);
+        assert_eq!(draw(false,&h,vec![egui::Event::PointerMoved(pos),click(pos,true)]).1,HistoryAction::None);
+        assert_eq!(draw(false,&h,vec![click(pos,false)]).1,HistoryAction::None);
+        let (out,_)=draw(true,&h,vec![]);let pos=position(&out,Text::DiagnosticHistoryEnable);
+        assert_eq!(draw(true,&h,vec![egui::Event::PointerMoved(pos),click(pos,true)]).1,HistoryAction::None);
+        assert_eq!(draw(true,&h,vec![click(pos,false)]).1,HistoryAction::SetEnabled(true));
+        h.set_enabled(true,base);h.reconcile(base,Some(1));
+        let (out,_)=draw(true,&h,vec![]);let pos=position(&out,Text::DiagnosticHistoryCopy);
+        assert_eq!(draw(true,&h,vec![egui::Event::PointerMoved(pos),click(pos,true)]).1,HistoryAction::None);
+        assert_eq!(draw(true,&h,vec![click(pos,false)]).1,HistoryAction::None); // empty disabled
+        let now=base+Duration::from_millis(1);h.observe(now,Some(1),poll(now,NATIVE));
+        let (out,_)=draw(true,&h,vec![]);let pos=position(&out,Text::DiagnosticHistoryCopy);
+        assert_eq!(draw(true,&h,vec![egui::Event::PointerMoved(pos),click(pos,true)]).1,HistoryAction::None);
+        assert_eq!(draw(true,&h,vec![click(pos,false)]).1,HistoryAction::Copy);
+        assert!(h.json(now,Some(1),None).is_some());
+    }
+
     #[test]fn whitelist_snapshot_current_owned_and_stale(){
         let now=Instant::now();
         let outcome=Outcome{operation:Operation::Start,status:Status::Started,

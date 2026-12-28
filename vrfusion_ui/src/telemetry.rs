@@ -141,6 +141,15 @@ pub(super) struct FbtXyzDiagnostic {pub joints:u8,pub segments:u8,pub frames:u8,
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum FrameDeliveryPath { NativeGpu, FFmpeg }
 
+/// One accepted local STAT observation, not an encoder/display measurement.
+/// The monotonic receipt stays internal for history cadence and relative age.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct PcObservation {
+    pub received: Instant,
+    pub path: Option<FrameDeliveryPath>,
+    pub publication_rate_millifps: Option<u32>,
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct DriverSample {
     received: Instant,
@@ -472,6 +481,24 @@ impl DriverSample {
         let (last_write, busy) = self.pipe_timings_at_poll(now);
         let path = (fps.is_some() || last_write.is_some() || busy.is_some()).then_some(FrameDeliveryPath::FFmpeg);
         (path, fps)
+    }
+
+    // History needs the actual receipt to distinguish new polls from repainting
+    // a cached sample. Do not refresh stale or future observations at paint time.
+    pub(super) fn fresh_pc_observation_at(self, now: Instant, floor: Option<Instant>) -> Option<PcObservation> {
+        if now.checked_duration_since(self.received)? >= RADAR_TTL { return None; }
+        let (path, rate) = self.frame_delivery_at_poll(now);
+        // A newly received STAT may still carry an earlier publication window.
+        // Keep the observed route but omit rate if its reported source time,
+        // with one millisecond of age quantization allowance, predates consent.
+        let rate_age = if path == Some(FrameDeliveryPath::NativeGpu) {
+            self.native_scene_fps.map(|(_,age)|age)
+        } else { self.pipe_scene_fps.map(|(_,age)|age) };
+        let source_at = rate_age.and_then(|age| self.received.checked_sub(age.saturating_add(Duration::from_millis(1))));
+        let publication_rate_millifps = rate.filter(|v| v.is_finite() && (0.0..=240.0).contains(v)
+            && source_at.is_some_and(|at| floor.is_none_or(|floor| at > floor)))
+            .map(|v| (v * 1000.0).round() as u32);
+        Some(PcObservation { received: self.received, path, publication_rate_millifps })
     }
 
     pub(super) fn native_counters_at_poll(self, now: Instant) -> Option<(u64, u64)> {
