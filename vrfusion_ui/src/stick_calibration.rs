@@ -1,6 +1,6 @@
 // G2 offline diagnostic parity with tools/diagnostics/stick_calibration.h.
 // Observed samples, not physical identity, stops, confidence regions or an
-// applied driver calibration. No I/O, capture orchestration or persistence.
+// applied driver calibration. Pure capture orchestration only; no I/O or persistence.
 use std::f64::consts::PI;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -218,52 +218,56 @@ fn observe_idle(samples: &[Sample]) -> Result<(Point, Noise), Status> {
     }))
 }
 
-// Same prevalidated-slice invariant as observe_idle.
-fn observe_sweep(samples: &[Sample], center: Point) -> Option<Range> {
-    if !(MIN_SWEEP_SAMPLES..=MAX_SWEEP_SAMPLES).contains(&samples.len())
-        || !(MIN_SWEEP_MS..=MAX_SWEEP_MS).contains(&(samples[samples.len()-1].time_ms - samples[0].time_ms))
-    {
-        return None;
-    }
-    let mut bins = [false; BINS];
-    let mut previous = Point::default();
-    let mut positive = 0.0;
-    let mut negative = 0.0;
-    let mut range = Range::default();
-    for (i, sample) in samples.iter().enumerate() {
-        let current = normalize(sample.raw).unwrap().sub(center);
-        if current.norm() < MIN_SWEEP_RADIUS {
-            return None;
+// Shared sweep accumulator: the batch estimator and guided capture use the
+// exact same geometry/coverage, so progress cannot invent a second fit policy.
+#[derive(Default)]
+struct SweepProgress {
+    bins: [bool; BINS],
+    previous: Option<Point>,
+    positive: f64,
+    negative: f64,
+    range: Range,
+}
+impl SweepProgress {
+    fn push(&mut self, current: Point) -> bool {
+        if current.norm() < MIN_SWEEP_RADIUS { return false; }
+        if let Some(previous) = self.previous {
+            let step = previous.cross(current).atan2(previous.dot(current));
+            if step.abs() > MAX_ANGULAR_STEP { return false; }
+            if step >= 0.0 { self.positive += step; } else { self.negative -= step; }
         }
         let mut angle = current.y.atan2(current.x);
-        if angle < 0.0 {
-            angle += 2.0 * PI;
-        }
+        if angle < 0.0 { angle += 2.0 * PI; }
         let bin = ((angle * BINS as f64 / (2.0 * PI)) as usize).min(BINS - 1);
-        bins[bin] = true;
-        if i != 0 {
-            let step = previous.cross(current).atan2(previous.dot(current));
-            if step.abs() > MAX_ANGULAR_STEP {
-                return None;
-            }
-            if step >= 0.0 {
-                positive += step;
-            } else {
-                negative -= step;
-            }
-        }
-        previous = current;
-        range.positive.x = range.positive.x.max(current.x);
-        range.positive.y = range.positive.y.max(current.y);
-        range.negative.x = range.negative.x.max(-current.x);
-        range.negative.y = range.negative.y.max(-current.y);
+        self.bins[bin] = true;
+        self.previous = Some(current);
+        self.range.positive.x = self.range.positive.x.max(current.x);
+        self.range.positive.y = self.range.positive.y.max(current.y);
+        self.range.negative.x = self.range.negative.x.max(-current.x);
+        self.range.negative.y = self.range.negative.y.max(-current.y);
+        true
     }
-    let winding = (positive - negative).abs();
-    (bins.iter().all(|covered| *covered)
-        && (MIN_WINDING..=MAX_WINDING).contains(&winding)
-        && positive.min(negative) <= MAX_REVERSE
-        && range.positive.x >= MIN_AXIS_SPAN && range.positive.y >= MIN_AXIS_SPAN
-        && range.negative.x >= MIN_AXIS_SPAN && range.negative.y >= MIN_AXIS_SPAN).then_some(range)
+    fn winding(&self) -> f64 { (self.positive - self.negative).abs() }
+    fn qualified(&self, count: usize, duration: u64) -> bool {
+        (MIN_SWEEP_SAMPLES..=MAX_SWEEP_SAMPLES).contains(&count)
+            && (MIN_SWEEP_MS..=MAX_SWEEP_MS).contains(&duration)
+            && self.bins.iter().all(|covered| *covered)
+            && (MIN_WINDING..=MAX_WINDING).contains(&self.winding())
+            && self.positive.min(self.negative) <= MAX_REVERSE
+            && self.range.positive.x >= MIN_AXIS_SPAN && self.range.positive.y >= MIN_AXIS_SPAN
+            && self.range.negative.x >= MIN_AXIS_SPAN && self.range.negative.y >= MIN_AXIS_SPAN
+    }
+}
+// Same prevalidated-slice invariant as observe_idle.
+fn observe_sweep(samples: &[Sample], center: Point) -> Option<Range> {
+    if !(MIN_SWEEP_SAMPLES..=MAX_SWEEP_SAMPLES).contains(&samples.len()) { return None; }
+    let duration = samples[samples.len()-1].time_ms - samples[0].time_ms;
+    if !(MIN_SWEEP_MS..=MAX_SWEEP_MS).contains(&duration) { return None; }
+    let mut progress = SweepProgress::default();
+    for sample in samples {
+        if !progress.push(normalize(sample.raw).unwrap().sub(center)) { return None; }
+    }
+    progress.qualified(samples.len(), duration).then_some(progress.range)
 }
 
 fn same_range(a: Point, b: Point) -> bool {
@@ -354,6 +358,185 @@ pub(crate) fn preview(candidate: &Candidate, raw: RawPoint) -> Option<Point> {
         (value / if value < 0.0 { negative } else { positive }).clamp(-1.0, 1.0)
     };
     Some(Point { x: axis(d.x, r.negative.x, r.positive.x), y: axis(d.y, r.negative.y, r.positive.y) })
+}
+
+
+// Guided capture uses caller-observed scope (route/eligibility) and actual
+// host timestamps. The scope is not a physical XInput controller identity.
+// This helper cannot detect events the caller did not observe. The UI must
+// pass None immediately on any known focus/route/session/selection loss.
+pub(crate) const CAPTURE_INTERVAL_MS: u64 = 20;
+const EDGE_READY_SAMPLES: u8 = 3;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WizardFailure {
+    ScopeLost,
+    InvalidClock,
+    SampleGap,
+    Limit,
+    InvalidSample,
+    Fit(Status),
+    Exhausted,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WizardStage {
+    Inactive,
+    Capturing(Phase),
+    Ready,
+    Cancelled,
+    Failed(WizardFailure),
+}
+pub(crate) struct CaptureWizard<K> {
+    epoch: u64, // never reuse a capture generation, including after cancellation
+    scope: Option<K>,
+    stick: Option<Stick>,
+    stage: WizardStage,
+    started_ms: u64,
+    last_seen_ms: u64,
+    samples: Vec<Sample>, // private, discarded on completion or retirement
+    phase_start: usize,
+    transition_origin_ms: u64,
+    center: Option<Point>,
+    edge_ready: u8,
+    sweep: SweepProgress,
+    result: Option<Candidate>,
+}
+impl<K> Default for CaptureWizard<K> {
+    fn default() -> Self {
+        Self { epoch: 0, scope: None, stick: None, stage: WizardStage::Inactive,
+            started_ms: 0, last_seen_ms: 0, samples: Vec::new(), phase_start: 0,
+            transition_origin_ms: 0, center: None, edge_ready: 0,
+            sweep: SweepProgress::default(), result: None }
+    }
+}
+impl<K: Eq> CaptureWizard<K> {
+    fn discard_trace(&mut self) {
+        self.samples = Vec::new(); self.phase_start = 0;
+        self.transition_origin_ms = 0; self.center = None;
+        self.edge_ready = 0; self.sweep = SweepProgress::default();
+    }
+    fn retire(&mut self, stage: WizardStage) {
+        self.discard_trace(); self.scope = None; self.stick = None;
+        self.result = None; self.stage = stage;
+    }
+    fn fail(&mut self, failure: WizardFailure) -> bool {
+        self.retire(WizardStage::Failed(failure)); false
+    }
+    pub(crate) fn cancel(&mut self) { self.retire(WizardStage::Cancelled); }
+    pub(crate) fn start(&mut self, scope: Option<K>, stick: Stick, now_ms: u64) -> bool {
+        self.retire(WizardStage::Inactive);
+        let Some(scope) = scope else { return self.fail(WizardFailure::ScopeLost); };
+        if now_ms == 0 { return self.fail(WizardFailure::InvalidClock); }
+        let Some(epoch) = self.epoch.checked_add(1) else { return self.fail(WizardFailure::Exhausted); };
+        self.epoch = epoch; self.scope = Some(scope); self.stick = Some(stick);
+        self.started_ms = now_ms; self.last_seen_ms = now_ms;
+        self.stage = WizardStage::Capturing(Phase::Idle); true
+    }
+    pub(crate) fn stage(&self) -> WizardStage { self.stage }
+    pub(crate) fn selected_stick(&self) -> Option<Stick> { self.stick }
+    fn reconcile(&mut self, scope: Option<&K>, now_ms: u64) -> bool {
+        if !matches!(self.stage, WizardStage::Capturing(_) | WizardStage::Ready) { return false; }
+        if scope.is_none() || self.scope.as_ref() != scope { return self.fail(WizardFailure::ScopeLost); }
+        if now_ms == 0 || now_ms < self.last_seen_ms { return self.fail(WizardFailure::InvalidClock); }
+        self.last_seen_ms = now_ms;
+        if let WizardStage::Capturing(phase) = self.stage {
+            let last = self.samples.last().map_or(self.started_ms, |s| s.time_ms);
+            if now_ms - last > MAX_GAP_MS { return self.fail(WizardFailure::SampleGap); }
+            let first = self.samples.first().map_or(self.started_ms, |s| s.time_ms);
+            if now_ms - first > MAX_CAPTURE_MS { return self.fail(WizardFailure::Limit); }
+            let phase_first = self.samples.get(self.phase_start).map_or(last, |s| s.time_ms);
+            let too_long = match phase {
+                Phase::Idle => now_ms - phase_first > MAX_IDLE_MS,
+                Phase::TransitionFirst | Phase::TransitionSecond => now_ms - self.transition_origin_ms > MAX_TRANSITION_MS,
+                Phase::SweepFirst | Phase::SweepSecond => now_ms - phase_first > MAX_SWEEP_MS,
+            };
+            if too_long { return self.fail(WizardFailure::Limit); }
+        }
+        true
+    }
+    fn interval_due(&self, now_ms: u64) -> bool {
+        self.samples.last().is_none_or(|s| now_ms - s.time_ms >= CAPTURE_INTERVAL_MS)
+    }
+    // Call on every observed UI frame, even when no sample is due. No catch-up.
+    pub(crate) fn due(&mut self, scope: Option<&K>, now_ms: u64) -> bool {
+        self.reconcile(scope,now_ms) && matches!(self.stage,WizardStage::Capturing(_)) && self.interval_due(now_ms)
+    }
+    pub(crate) fn candidate(&mut self, scope: Option<&K>, now_ms: u64) -> Option<Candidate> {
+        if self.reconcile(scope,now_ms) && self.stage == WizardStage::Ready { self.result } else { None }
+    }
+    fn enter_transition(&mut self, phase: Phase, now_ms: u64) {
+        self.stage = WizardStage::Capturing(phase); self.phase_start = self.samples.len();
+        self.transition_origin_ms = now_ms; self.edge_ready = 0;
+        self.sweep = SweepProgress::default();
+    }
+    // One actual post-poll host receipt. Same values at later actual times are
+    // legitimate idle observations; duplicate/early timestamps never append.
+    pub(crate) fn observe(&mut self, scope: Option<&K>, now_ms: u64, raw: RawPoint) -> bool {
+        if !self.reconcile(scope,now_ms) { return false; }
+        let WizardStage::Capturing(mut phase) = self.stage else { return false; };
+        let Some(point) = normalize(raw) else { return self.fail(WizardFailure::InvalidSample); };
+        if !self.interval_due(now_ms) { return false; }
+        if self.samples.len() >= MAX_SAMPLES { return self.fail(WizardFailure::Limit); }
+        if matches!(phase,Phase::TransitionFirst|Phase::TransitionSecond) {
+            let outer = point.sub(self.center.expect("validated idle")).norm() >= MIN_SWEEP_RADIUS;
+            // Three actual consecutive outer samples remain transition-only;
+            // the next actual outer sample starts the sweep (never reused).
+            if self.edge_ready == EDGE_READY_SAMPLES && outer {
+                phase = if phase == Phase::TransitionFirst { Phase::SweepFirst } else { Phase::SweepSecond };
+                self.stage = WizardStage::Capturing(phase); self.phase_start = self.samples.len();
+                self.sweep = SweepProgress::default();
+            } else {
+                self.edge_ready = if outer { (self.edge_ready + 1).min(EDGE_READY_SAMPLES) } else { 0 };
+            }
+        }
+        let cap = match phase {
+            Phase::Idle => MAX_IDLE_SAMPLES,
+            Phase::TransitionFirst|Phase::TransitionSecond => MAX_TRANSITION_SAMPLES,
+            Phase::SweepFirst|Phase::SweepSecond => MAX_SWEEP_SAMPLES,
+        };
+        let count = self.samples.len() - self.phase_start + 1;
+        if count > cap { return self.fail(WizardFailure::Limit); }
+        self.samples.push(Sample { raw, epoch:self.epoch, time_ms:now_ms,
+            stick:self.stick.expect("active stick"), phase });
+        let duration = now_ms - self.samples[self.phase_start].time_ms;
+        match phase {
+            Phase::Idle => {
+                let idle = &self.samples[self.phase_start..];
+                if idle_duration_ok(idle) {
+                    match observe_idle(idle) {
+                        Ok((center,_)) => { self.center = Some(center); self.enter_transition(Phase::TransitionFirst,now_ms); }
+                        Err(status) => return self.fail(WizardFailure::Fit(status)),
+                    }
+                } else if count == cap || duration == MAX_IDLE_MS { return self.fail(WizardFailure::Fit(Status::InsufficientIdle)); }
+            }
+            Phase::TransitionFirst|Phase::TransitionSecond => {
+                // At the exact cap the next eligible sweep sample may still
+                // arrive, but no additional transition point can be accepted.
+                if now_ms-self.transition_origin_ms == MAX_TRANSITION_MS { return self.fail(WizardFailure::Limit); }
+                if count == cap && self.edge_ready < EDGE_READY_SAMPLES { return self.fail(WizardFailure::Limit); }
+            }
+            Phase::SweepFirst|Phase::SweepSecond => {
+                if !self.sweep.push(point.sub(self.center.expect("validated idle")))
+                    || self.sweep.positive.min(self.sweep.negative) > MAX_REVERSE
+                    || self.sweep.winding() > MAX_WINDING {
+                    // Guided capture stops on overshoot rather than silently
+                    // asking for a reverse correction; batch fit unchanged.
+                    return self.fail(WizardFailure::Fit(Status::InsufficientSweep));
+                }
+                if self.sweep.qualified(count,duration) {
+                    if phase == Phase::SweepFirst { self.enter_transition(Phase::TransitionSecond,now_ms); }
+                    else {
+                        match fit(&self.samples) {
+                            Ok(candidate) => { self.discard_trace(); self.result = Some(candidate); self.stage = WizardStage::Ready; }
+                            Err(status) => return self.fail(WizardFailure::Fit(status)),
+                        }
+                    }
+                } else if count == cap || duration == MAX_SWEEP_MS {
+                    return self.fail(WizardFailure::Fit(Status::InsufficientSweep));
+                }
+            }
+        }
+        true
+    }
 }
 
 #[cfg(test)]
@@ -547,4 +730,139 @@ mod tests {
         reject(&[],Status::InvalidInput);
         reject(&vec![original[0];MAX_SAMPLES+1],Status::InvalidInput);
     }
+
+    #[test]
+    fn wizard_actual_cadence_scope_and_no_backfill() {
+        let key=7_u64;let mut w=CaptureWizard::default();
+        assert_eq!(w.stage(),WizardStage::Inactive);
+        assert!(!w.observe(Some(&key),100,raw(0,0))&&w.samples.is_empty());
+        assert!(!w.start(None,Stick::Left,100));
+        assert!(w.start(Some(key),Stick::Right,100));
+        assert_eq!(w.selected_stick(),Some(Stick::Right));
+        assert!(w.due(Some(&key),100)&&w.observe(Some(&key),100,raw(0,0)));
+        assert!(!w.due(Some(&key),119)&&!w.observe(Some(&key),119,raw(0,0)));
+        assert!(w.observe(Some(&key),120,raw(0,0)));
+        assert!(!w.observe(Some(&key),120,raw(0,0))&&w.samples.len()==2);
+        assert!(w.observe(Some(&key),320,raw(0,0))&&w.samples.len()==3); // no catch-up
+        assert!(!w.due(Some(&key),521));
+        assert_eq!(w.stage(),WizardStage::Failed(WizardFailure::SampleGap));assert!(w.samples.is_empty());
+        let previous=w.epoch;
+        assert!(w.start(Some(key),Stick::Left,600)&&w.epoch>previous);
+        assert!(w.observe(Some(&key),600,raw(0,0)));
+        assert!(!w.due(None,601));assert_eq!(w.stage(),WizardStage::Failed(WizardFailure::ScopeLost));
+        assert!(!w.observe(Some(&key),620,raw(0,0))&&w.samples.is_empty());
+        assert!(w.start(Some(key),Stick::Left,800));assert!(w.due(Some(&key),810));
+        assert!(!w.observe(Some(&key),809,raw(0,0)));assert_eq!(w.stage(),WizardStage::Failed(WizardFailure::InvalidClock));
+        assert!(w.start(Some(key),Stick::Left,900));assert!(!w.observe(Some(&key),900,raw(32768,0)));
+        assert_eq!(w.stage(),WizardStage::Failed(WizardFailure::InvalidSample));
+        w.epoch=u64::MAX;assert!(!w.start(Some(key),Stick::Left,1000));assert_eq!(w.stage(),WizardStage::Failed(WizardFailure::Exhausted));
+    }
+
+    fn wizard_idle(w:&mut CaptureWizard<u64>, key:&u64, time:&mut u64) {
+        for i in 0..IDLE {
+            assert!(w.observe(Some(key),*time,raw(2000,-1200)));
+            if i+1<IDLE { assert_eq!(w.stage(),WizardStage::Capturing(Phase::Idle)); }
+            *time+=50;
+        }
+        assert_eq!(w.stage(),WizardStage::Capturing(Phase::TransitionFirst));
+    }
+    fn wizard_edge(w:&mut CaptureWizard<u64>,key:&u64,time:&mut u64,transition:Phase,sweep:Phase) {
+        assert!(w.observe(Some(key),*time,raw(2000,-1200)));*time+=20;
+        assert_eq!(w.stage(),WizardStage::Capturing(transition));
+        for _ in 0..3 {
+            assert!(w.observe(Some(key),*time,raw(28000,-1200)));*time+=20;
+            assert_eq!(w.stage(),WizardStage::Capturing(transition));
+        }
+        let before=w.samples.len();
+        assert!(w.observe(Some(key),*time,raw(28000,-1200)));*time+=20;
+        assert_eq!(w.stage(),WizardStage::Capturing(sweep));
+        assert_eq!(w.samples.len(),before+1);assert_eq!(w.samples.last().unwrap().phase,sweep);
+    }
+    #[test]
+    fn wizard_two_exact_sweeps_and_scoped_preview() {
+        let key=11_u64;let mut time=100;let mut w=CaptureWizard::default();
+        assert!(w.start(Some(key),Stick::Left,time));wizard_idle(&mut w,&key,&mut time);
+        wizard_edge(&mut w,&key,&mut time,Phase::TransitionFirst,Phase::SweepFirst);
+        let t=original();
+        for sample in &t[IDLE+1..IDLE+SWEEP] {
+            assert!(w.observe(Some(&key),time,sample.raw));time+=20;
+            if w.stage()==WizardStage::Capturing(Phase::TransitionSecond) {break;}
+        }
+        assert_eq!(w.stage(),WizardStage::Capturing(Phase::TransitionSecond));
+        assert!(w.candidate(Some(&key),time).is_none());
+        wizard_edge(&mut w,&key,&mut time,Phase::TransitionSecond,Phase::SweepSecond);
+        for sample in &t[IDLE+SWEEP+1..] {
+            assert!(w.observe(Some(&key),time,sample.raw));time+=20;
+            if w.stage()==WizardStage::Ready {break;}
+        }
+        assert_eq!(w.stage(),WizardStage::Ready);assert!(w.samples.is_empty());
+        assert_eq!(w.candidate(Some(&key),time),Some(fit(&t).unwrap()));
+        assert!(!w.due(Some(&key),time)&&!w.observe(Some(&key),time,raw(0,0)));
+        assert!(w.candidate(Some(&12),time).is_none());assert_eq!(w.stage(),WizardStage::Failed(WizardFailure::ScopeLost));
+        assert!(w.candidate(Some(&key),time).is_none()); // no resurrection
+        w.cancel();assert_eq!(w.stage(),WizardStage::Cancelled);
+    }
+
+    #[test]
+    fn wizard_idle_count_edge_and_terminal_caps() {
+        let key=9_u64;let mut w=CaptureWizard::default();let mut time=100;
+        assert!(w.start(Some(key),Stick::Left,time));
+        for _ in 0..21 {assert!(w.observe(Some(&key),time,raw(0,0)));time+=100;}
+        assert_eq!(w.stage(),WizardStage::Capturing(Phase::Idle)); // 2s but count <32
+        for _ in 0..11 {assert!(w.observe(Some(&key),time,raw(0,0)));time+=100;}
+        assert_eq!(w.stage(),WizardStage::Capturing(Phase::TransitionFirst));
+        for _ in 0..3 {assert!(w.observe(Some(&key),time,raw(32767,0)));time+=20;}
+        assert!(w.observe(Some(&key),time,raw(0,0)));time+=20; // ready revoked before first sweep
+        assert_eq!(w.stage(),WizardStage::Capturing(Phase::TransitionFirst));assert_eq!(w.edge_ready,0);
+        while time-w.transition_origin_ms<MAX_TRANSITION_MS {
+            assert!(w.observe(Some(&key),time,raw(0,0)));time+=20;
+        }
+        assert!(!w.observe(Some(&key),time,raw(0,0)));assert_eq!(w.stage(),WizardStage::Failed(WizardFailure::Limit));
+        assert!(w.samples.is_empty());
+        time+=100;assert!(w.start(Some(key),Stick::Left,time));wizard_idle(&mut w,&key,&mut time);
+        wizard_edge(&mut w,&key,&mut time,Phase::TransitionFirst,Phase::SweepFirst);
+        assert!(!w.observe(Some(&key),time,raw(2000,-1200)));assert_eq!(w.stage(),WizardStage::Failed(WizardFailure::Fit(Status::InsufficientSweep)));
+    }
+
+
+    #[test]
+    fn wizard_transition_exact_whole_deadline_and_fast_circle_hold() {
+        let key=9_u64;let mut w=CaptureWizard::default();let mut time=100;
+        assert!(w.start(Some(key),Stick::Left,time));wizard_idle(&mut w,&key,&mut time);
+        let origin=w.transition_origin_ms;
+        for i in 1..=14 {
+            let raw=if i>=12 {raw(28000,-1200)} else {raw(2000,-1200)};
+            assert!(w.observe(Some(&key),origin+200*i,raw));
+        }
+        assert!(w.observe(Some(&key),origin+3000,raw(28000,-1200)));
+        assert_eq!(w.stage(),WizardStage::Capturing(Phase::SweepFirst));
+        assert_eq!(w.samples[w.phase_start].time_ms-origin,MAX_TRANSITION_MS);
+        let start=origin+3000;let t=original();
+        for i in 1..=48 {
+            assert!(w.observe(Some(&key),start+20*i as u64,t[IDLE+2*i].raw));
+            assert_eq!(w.stage(),WizardStage::Capturing(Phase::SweepFirst));
+        }
+        // A fast but covered circle ends before minimum sample count/time.
+        // Holding the actual outer point completes that evidence, no new turn.
+        for i in 49..75 {
+            assert!(w.observe(Some(&key),start+20*i,raw(28000,-1200)));
+            assert_eq!(w.stage(),WizardStage::Capturing(Phase::SweepFirst));
+        }
+        assert!(w.observe(Some(&key),start+1500,raw(28000,-1200)));
+        assert_eq!(w.stage(),WizardStage::Capturing(Phase::TransitionSecond));
+        assert!(w.candidate(Some(&key),start+1500).is_none());
+
+        time=start+1700;assert!(w.start(Some(key),Stick::Left,time));wizard_idle(&mut w,&key,&mut time);
+        let origin=w.transition_origin_ms;
+        assert!(!w.observe(Some(&key),origin+1,raw(2000,-1200))); // early, not appended
+        for i in 0..14 {
+            let raw=if i>=12 {raw(28000,-1200)} else {raw(2000,-1200)};
+            assert!(w.observe(Some(&key),origin+21+200*i,raw));
+        }
+        assert!(w.observe(Some(&key),origin+2801,raw(28000,-1200)));
+        // Adjacent gap is exactly 200 ms, but whole transition exceeds 3s.
+        assert!(!w.observe(Some(&key),origin+3001,raw(28000,-1200)));
+        assert_eq!(w.stage(),WizardStage::Failed(WizardFailure::Limit));
+    }
+
 }
