@@ -166,6 +166,91 @@ class HudContractTest(unittest.TestCase):
         self.assertIn("panel.hideAlignment();view.setPadding(l,t,r,b);", dialog)
         self.assertIn("alignmentVisible=false;", self.method("hideAlignment"))
 
+    def test_gyro_rest_explicit_local_scope_and_advisory_only(self):
+        compact = re.sub(r"\s+", "", self.java)
+        self.assertEqual(compact.count("gyroRestButton.setOnClickListener(v->beginGyroRest());"), 1)
+        self.assertEqual(compact.count("gyroRestProbe.start(scope,"), 1)
+        self.assertEqual(compact.count("gyroRestProbe=AndroidGyroRestSensors.create(manager);"), 1)
+        self.assertNotIn("gyroRestProbe=null", compact)
+        begin = self.method("beginGyroRest")
+        self.assertLess(begin.index("if(!gyroRestAllowed()"), begin.index("gyroRestProbe.start(scope,"))
+        self.assertLess(begin.index("gyroRestScope=scope;"), begin.index("gyroRestProbe.start(scope,"))
+        self.assertIn("if(gyroRestProbe==null)", begin)
+        self.assertIn("if(!scope.current())return;", begin)
+        self.assertIn("gyroRestReport.setText(formatGyroRest(completion));", begin)
+        self.assertIn("if(gyroRestScope!=scope)return;", begin)
+        self.assertIn("if(!scope.current()){cancelGyroRestDiagnostic();return;}", begin)
+        gate = self.method("gyroRestAllowed")
+        for required in ("isAlive(MainActivity.this)", "videoResumed", "settingsPanel==this",
+                         "settingsDialog==dialog", "dialog.isShowing()", "window.getDecorView().hasWindowFocus()",
+                         "gyroRestButton.isShown()", "!VRFusionService.trackingBusy()",
+                         "==ButtonAction.START", "worker==null||worker.connectedPeer==0", "!VIDEO.isQuarantined()", "!UPDATES.busy()"):
+            self.assertIn(required, gate)
+        for unnecessary in ("getTrackingDestination", "renderSurface.isValid", "preview.isShown", "getWidth()"):
+            self.assertNotIn(unnecessary, gate)
+        scope = java_block(self.java, r"private\s+final\s+class\s+GyroRestScope\s+implements\s+AndroidGyroRestProbe\.Scope")
+        for required in ("gyroRestScope==this", "gyroRestAllowed()", "worker==videoWorker",
+                         "holder==videoHolder", "surface==renderSurface"):
+            self.assertIn(required, scope)
+        report = java_block(self.java, r"\bString\s+formatGyroRest\s*\([^)]*\)")
+        for field in ("meanX", "meanY", "meanZ", "gyroMeanNorm", "gyroRms", "accelRms", "elapsedNs", "pairCount"):
+            self.assertIn("result." + field, report)
+        self.assertIn("caseMOTION:", report)
+        self.assertIn("R.string.gyro_rest_unknown", report)
+        for body in (begin, gate, scope, report, self.method("reconcileGyroRest"),
+                     self.method("clearGyroRestView"), self.method("cancelGyroRestDiagnostic")):
+            self.assertNotRegex(body, r"startService|startForegroundService|sendUdp|saveDisplay|SharedPreferences|"
+                                      r"requestPermissions|requestRecenter|registerListener|setSensorRate|startActivity|setFrameRate")
+
+    def test_gyro_rest_lifecycle_retires_before_existing_actions(self):
+        cancel = self.method("cancelGyroRestDiagnostic")
+        self.assertLess(cancel.index("settingsPanel.clearGyroRestView()"), cancel.index("gyroRestProbe.cancel()"))
+        clear = self.method("clearGyroRestView")
+        self.assertIn("gyroRestScope=null;", clear)
+        self.assertIn("gyroRestCollecting=false;", clear)
+        self.assertIn("gyroRestReport.setText(text(R.string.gyro_rest_idle))", clear)
+        reconcile = self.method("reconcileGyroRest")
+        self.assertIn("!gyroRestScope.current()", reconcile)
+        self.assertIn("!gyroRestProbe.running()", reconcile)
+        self.assertIn("cancelGyroRestDiagnostic()", reconcile)
+        self.assertIn("settingsPanel.reconcileGyroRest()", self.hud)
+        self.assertIn("(activePeer!=0||trackingEpoch!=null)&&settingsPanel!=null&&settingsPanel.gyroRestScope!=null)cancelGyroRestDiagnostic()", self.hud)
+        self.assertIn("(connected||quarantined)&&settingsPanel!=null&&settingsPanel.gyroRestScope!=null)cancelGyroRestDiagnostic()", self.method("updateVideoStatus"))
+        self.assertIn("startButtonAction!=ButtonAction.START&&settingsPanel!=null&&settingsPanel.gyroRestScope!=null)cancelGyroRestDiagnostic()", self.method("updateStartButton"))
+        self.assertIn("reconcileGyroRest()", self.method("refreshSwitchStates"))
+        for name in ("onPause", "onStop", "onDestroy", "makeCurrentActivity", "buildStereoVRUI",
+                     "surfaceCreated", "surfaceChanged", "surfaceDestroyed", "startVideoReceiver",
+                     "stopVideoReceiver", "explicitVideoStart", "videoFormatChanged", "videoCodecChanged",
+                     "toggleTrackingService", "manualRecenter", "resetDisplayDefaults",
+                     "showSettingsDialog", "openAvailableUpdate", "presentUpdateState"):
+            self.assertIn("cancelGyroRestDiagnostic()", self.method(name), name)
+        tracking = self.method("toggleTrackingService")
+        self.assertLess(tracking.index("cancelGyroRestDiagnostic()"), tracking.index("dispatchTrackingIntent(intent)"))
+        start_video = self.method("startVideoReceiver")
+        self.assertLess(start_video.index("cancelGyroRestDiagnostic()"), start_video.index("newVideoWorker("))
+        previous = self.method("makeCurrentActivity")
+        self.assertLess(previous.index("previous.cancelGyroRestDiagnostic()"), previous.index("activeMainActivity=this"))
+        dialog = self.method("showSettingsDialog")
+        self.assertIn("if(!hasFocus&&settingsDialog==dialog&&settingsPanel==panel)cancelGyroRestDiagnostic()", dialog)
+        self.assertIn("if(settingsDialog==dialog){if(settingsPanel==panel)cancelGyroRestDiagnostic();elsepanel.clearGyroRestView();settingsDialog=null;settingsPanel=null;}", dialog)
+        self.assertIn("removeOnWindowFocusChangeListener(gyroFocus)", dialog)
+
+    def test_gyro_rest_ru_en_resources_have_same_fixed_format(self):
+        import xml.etree.ElementTree as ET
+        catalogs = []
+        for folder in ("values", "values-ru"):
+            tree = ET.parse(ROOT / "app_src/res" / folder / "strings.xml")
+            catalogs.append({el.attrib["name"]: el.text for el in tree.getroot()
+                             if el.tag == "string" and el.attrib.get("name", "").startswith("gyro_rest_")})
+        self.assertEqual(set(catalogs[0]), set(catalogs[1]))
+        self.assertEqual(len(catalogs[0]), 13)
+        expected = ["%1$.5f", "%2$.5f", "%3$.5f", "%4$.5f", "%5$.5f", "%6$.4f", "%7$.2f", "%8$d"]
+        for catalog in catalogs:
+            self.assertTrue(all(catalog.values()))
+            self.assertEqual(re.findall(r"%\d+\$(?:\.\d+f|d)", catalog["gyro_rest_result"]), expected)
+        self.assertIn("Slow constant yaw", catalogs[0]["gyro_rest_warning"])
+        self.assertIn("unobserved external transition", catalogs[0]["gyro_rest_scope_hint"])
+
     def test_brightness_order(self):
         self.assertIn("brightness.setDimmed(true);", self.hud)
         self.assertLess(self.hud.rindex("brightness.setDimmed("), self.hud.index("syncBrightness(hasVideo);"))

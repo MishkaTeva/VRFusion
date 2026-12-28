@@ -25,6 +25,7 @@ import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.media.MediaFormat;
+import android.hardware.SensorManager;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
@@ -109,6 +110,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     private TextView connectionStatus;
     private SettingsPanel settingsPanel;
     private Dialog settingsDialog;
+    // One explicit diagnostic source per Activity, never per dialog/click.
+    private AndroidGyroRestProbe gyroRestProbe;
     private AlertDialog cameraDialog;
     private long noticeUntil;
     private boolean linkRenderScale = true;
@@ -250,6 +253,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     }
 
     private void buildStereoVRUI() {
+        cancelGyroRestDiagnostic();
         if (getWindow() != null) {
             getWindow().getDecorView().setBackgroundColor(Color.BLACK);
             getWindow().setBackgroundDrawable(new ColorDrawable(Color.BLACK));
@@ -272,6 +276,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         root.addView(surfaceView, surfParams);
         root.addOnLayoutChangeListener((view, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom) -> {
             if (right - left != oldRight - oldLeft || bottom - top != oldBottom - oldTop) {
+                cancelGyroRestDiagnostic();
                 clearAlignmentSchematic();
                 applyDisplaySettings();
             }
@@ -804,6 +809,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             return;
         }
 
+        cancelGyroRestDiagnostic();
         Intent intent = new Intent(this, VRFusionService.class);
         if (action == ButtonAction.STOP) {
             intent.setAction(VRFusionService.ACTION_STOP);
@@ -837,6 +843,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     private void updateStartButton() {
         if (startBtn == null) return;
         startButtonAction = VIDEO_REQUESTS.buttonAction(VRFusionService.isServiceActive);
+        if (startButtonAction != ButtonAction.START && settingsPanel != null
+                && settingsPanel.gyroRestScope != null) cancelGyroRestDiagnostic();
         startBtn.setEnabled(startButtonAction != ButtonAction.STOPPING);
         String title;
         switch (startButtonAction) {
@@ -866,7 +874,10 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     }
 
     private void updateVRHud() {
-        if (settingsPanel != null) settingsPanel.reconcileAlignment();
+        if (settingsPanel != null) {
+            settingsPanel.reconcileAlignment();
+            settingsPanel.reconcileGyroRest();
+        }
         boolean hudOrDialogVisible = isHudVisible || settingsDialog != null || cameraDialog != null;
         if (hudOrDialogVisible) enableImmersiveMode();
 
@@ -878,6 +889,10 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         VideoWorker activeSession = videoWorker;
         long activePeer = currentVideo(activeSession) ? activeSession.connectedPeer : 0;
         VideoSession.AutoRecenter.Epoch trackingEpoch = VRFusionService.autoRecenterEpoch();
+        // Honor an already observed active peer/session even if it changes
+        // again before the next diagnostic callback or HUD poll.
+        if ((activePeer != 0 || trackingEpoch != null) && settingsPanel != null
+                && settingsPanel.gyroRestScope != null) cancelGyroRestDiagnostic();
         boolean hasVideo = receivingVideo(now);
         boolean hasDecodedVideo = trackingEpoch != null && activePeer != 0 &&
                 activeSession.hasRecentOutputAfter(activePeer, now, trackingEpoch.startedAt);
@@ -1033,6 +1048,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     @Override
     public void surfaceCreated(SurfaceHolder holder) {
         if (holder != surfaceView.getHolder()) return;
+        cancelGyroRestDiagnostic();
         clearAlignmentSchematic();
         Surface next = holder.getSurface();
         stopVideoReceiver(); // CREATED is a generation boundary even if the Java Surface is reused.
@@ -1054,12 +1070,16 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
 
     @Override
     public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {
-        if (holder == videoHolder) clearAlignmentSchematic();
+        if (holder == videoHolder) {
+            cancelGyroRestDiagnostic();
+            clearAlignmentSchematic();
+        }
     }
 
     @Override
     public void surfaceDestroyed(SurfaceHolder holder) {
         if (holder != videoHolder) return;
+        cancelGyroRestDiagnostic();
         clearAlignmentSchematic();
         videoHolder = null;
         renderSurface = null;
@@ -1069,6 +1089,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     private void startVideoReceiver() {
         if (activeMainActivity != this || !videoResumed || !VIDEO_REQUESTS.wanted() || renderSurface == null ||
                 !renderSurface.isValid() || (videoWorker != null && !videoWorker.stopped())) return;
+        cancelGyroRestDiagnostic();
         clearAlignmentSchematic();
         // Retain the last negotiated geometry across Surface loss/resume. A later
         // output-format event updates it if the incoming peer changes resolution.
@@ -1077,6 +1098,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     }
 
     private void stopVideoReceiver() {
+        cancelGyroRestDiagnostic();
         clearAlignmentSchematic();
         VideoWorker old = videoWorker;
         videoWorker = null;
@@ -1086,6 +1108,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     }
 
     private void manualRecenter() {
+        cancelGyroRestDiagnostic();
         cancelVideoRecenter();
         VRFusionService.requestRecenter();
     }
@@ -1126,6 +1149,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         boolean accepted = VIDEO_REQUESTS.acceptedStart();
         MainActivity activity = activeMainActivity;
         if (activity != null) {
+            activity.cancelGyroRestDiagnostic();
             if (accepted) {
                 activity.clearAlignmentSchematic();
                 activity.startVideoReceiver();
@@ -1143,6 +1167,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     void videoFormatChanged(VideoWorker session, long peer, StereoGeometry.Size size) {
         runOnUiThread(() -> {
             if (!isAlive(this) || videoWorker != session || session.stopped() || !session.isCurrentPeer(peer)) return;
+            cancelGyroRestDiagnostic();
             clearAlignmentSchematic();
             if (videoSize.width == size.width && videoSize.height == size.height) return;
             videoSize = size;
@@ -1155,6 +1180,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     void videoCodecChanged(VideoWorker session, long peer, String mime) {
         runOnUiThread(() -> {
             if (!currentVideo(session) || !session.isCurrentPeer(peer) || !mime.equals(session.mime())) return;
+            cancelGyroRestDiagnostic();
             clearAlignmentSchematic();
             String label = MediaFormat.MIMETYPE_VIDEO_HEVC.equals(mime) ? text(R.string.codec_hevc_long) : text(R.string.codec_avc);
             showCenteredNotice(text(R.string.codec_notice, label));
@@ -1209,6 +1235,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         String mime = worker != null ? worker.mime() : null;
         boolean quarantined = VIDEO.isQuarantined();
         boolean connected = currentVideo(worker) && worker.connectedPeer != 0;
+        if ((connected || quarantined) && settingsPanel != null
+                && settingsPanel.gyroRestScope != null) cancelGyroRestDiagnostic();
         boolean submitted = connected && worker.hasRecentOutput(SystemClock.elapsedRealtime());
         String status = quarantined
                 ? text(R.string.video_decoder_quarantined)
@@ -1425,6 +1453,12 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         if (settingsPanel != null) settingsPanel.hideAlignment();
     }
 
+    private void cancelGyroRestDiagnostic() {
+        // Revoke the exact visible result scope before native listener retirement.
+        if (settingsPanel != null) settingsPanel.clearGyroRestView();
+        if (gyroRestProbe != null) gyroRestProbe.cancel();
+    }
+
     // Draw the same geometry used by the video into a bounded physical-panel
     // outline; the preview size never changes the pixel unit of a control.
     private final class CalibrationPreview extends View {
@@ -1550,6 +1584,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     private void showSettingsDialog() {
         if (isFinishing() || isDestroyed()) return;
         if (settingsDialog != null && settingsDialog.isShowing()) return;
+        cancelGyroRestDiagnostic();
         Dialog dialog = new Dialog(this, android.R.style.Theme_Material_NoActionBar_Fullscreen);
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
         SettingsPanel panel = new SettingsPanel(dialog);
@@ -1579,11 +1614,22 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             return insets;
         });
         dialog.setContentView(host);
+        // The Settings window, not the underlying Activity, must own focus.
+        // Opening its own dialog naturally removes the Activity's focus.
+        android.view.ViewTreeObserver.OnWindowFocusChangeListener gyroFocus = hasFocus -> {
+            if (!hasFocus && settingsDialog == dialog && settingsPanel == panel) cancelGyroRestDiagnostic();
+        };
+        host.getViewTreeObserver().addOnWindowFocusChangeListener(gyroFocus);
         dialog.setOnDismissListener(d -> {
             panel.hideAlignment();
             if (settingsDialog == dialog) {
+                if (settingsPanel == panel) cancelGyroRestDiagnostic();
+                else panel.clearGyroRestView();
                 settingsDialog = null;
                 settingsPanel = null;
+            } else panel.clearGyroRestView();
+            if (host.getViewTreeObserver().isAlive()) {
+                host.getViewTreeObserver().removeOnWindowFocusChangeListener(gyroFocus);
             }
             hudHideTime = SystemClock.elapsedRealtime() + 10000;
             enableImmersiveMode();
@@ -1697,6 +1743,10 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         final Button livePreview;
         final Button alignmentButton;
         final Button updateBtn;
+        final Button gyroRestButton, gyroRestCancel;
+        final TextView gyroRestReport;
+        private GyroRestScope gyroRestScope;
+        private boolean gyroRestCollecting;
         private boolean alignmentVisible;
         private Surface alignmentSurface;
         private SurfaceHolder alignmentHolder;
@@ -1891,6 +1941,26 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
                 }
             });
 
+            addSection(controls, R.string.gyro_rest_title);
+            addHint(controls, R.string.gyro_rest_warning);
+            addHint(controls, R.string.gyro_rest_scope_hint);
+            gyroRestButton = createStyledButton(text(R.string.gyro_rest_start), UI_CARD);
+            gyroRestCancel = createStyledButton(text(R.string.gyro_rest_cancel), UI_CARD);
+            gyroRestReport = label(text(R.string.gyro_rest_idle), 12, UI_MUTED, false);
+            gyroRestButton.setEnabled(false);
+            gyroRestCancel.setEnabled(false);
+            LinearLayout gyroActions = row();
+            addWeighted(gyroActions, gyroRestButton, 1f);
+            addWeighted(gyroActions, gyroRestCancel, 1f);
+            controls.addView(gyroActions);
+            controls.addView(gyroRestReport);
+            gyroRestButton.setOnClickListener(v -> beginGyroRest());
+            gyroRestCancel.setOnClickListener(v -> {
+                if (settingsPanel != this || settingsDialog != dialog) return;
+                cancelGyroRestDiagnostic();
+                gyroRestReport.setText(text(R.string.gyro_rest_cancelled));
+            });
+
             notice = label(text(R.string.ui_calibration_hint), 11, UI_MUTED, false);
             notice.setMaxLines(2);
             notice.setPadding(dp(3), dp(3), dp(3), 0);
@@ -2034,6 +2104,105 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             parent.addView(adjustment.layout, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT));
         }
+        // This is an observed local eligibility check, not an exclusive
+        // physical sensor/peer lock. Brief unobserved external transitions
+        // cannot be established from the existing Activity status alone.
+        private boolean gyroRestAllowed() {
+            Window window = dialog.getWindow();
+            VideoWorker worker = videoWorker;
+            return isAlive(MainActivity.this) && videoResumed && settingsPanel == this
+                    && settingsDialog == dialog && dialog.isShowing() && window != null
+                    && window.getDecorView().hasWindowFocus() && gyroRestButton.isShown()
+                    && !VRFusionService.trackingBusy()
+                    && VIDEO_REQUESTS.buttonAction(VRFusionService.isServiceActive) == ButtonAction.START
+                    && (worker == null || worker.connectedPeer == 0)
+                    && !VIDEO.isQuarantined() && !UPDATES.busy();
+        }
+
+        private final class GyroRestScope implements AndroidGyroRestProbe.Scope {
+            final VideoWorker worker = videoWorker;
+            final SurfaceHolder holder = videoHolder;
+            final Surface surface = renderSurface;
+
+            @Override public boolean current() {
+                return gyroRestScope == this && gyroRestAllowed() && worker == videoWorker
+                        && holder == videoHolder && surface == renderSurface;
+            }
+        }
+
+        private void beginGyroRest() {
+            if (!gyroRestAllowed() || gyroRestCollecting
+                    || (gyroRestProbe != null && gyroRestProbe.running())) return;
+            cancelGyroRestDiagnostic();
+            GyroRestScope scope = new GyroRestScope();
+            gyroRestScope = scope;
+            gyroRestCollecting = true;
+            gyroRestReport.setText(text(R.string.gyro_rest_reading));
+            AndroidGyroRestProbe.Start started;
+            try {
+                if (gyroRestProbe == null) {
+                    SensorManager manager = (SensorManager) getSystemService(SENSOR_SERVICE);
+                    gyroRestProbe = AndroidGyroRestSensors.create(manager);
+                }
+                // Sole start call: explicit visible local button. No service,
+                // pose, recenter, permission, config or network interaction.
+                started = gyroRestProbe.start(scope, completion -> {
+                    if (!scope.current()) return;
+                    gyroRestCollecting = false;
+                    gyroRestReport.setText(formatGyroRest(completion));
+                    reconcileGyroRest();
+                });
+            } catch (RuntimeException unavailable) {
+                if (gyroRestProbe != null) gyroRestProbe.cancel();
+                started = AndroidGyroRestProbe.Start.UNAVAILABLE;
+            }
+            if (gyroRestScope != scope) return;
+            if (!scope.current()) {
+                cancelGyroRestDiagnostic();
+                return;
+            }
+            if (started != AndroidGyroRestProbe.Start.STARTED) {
+                gyroRestCollecting = false;
+                gyroRestReport.setText(text(started == AndroidGyroRestProbe.Start.INELIGIBLE
+                        ? R.string.gyro_rest_requires_idle : R.string.gyro_rest_unavailable));
+            }
+            reconcileGyroRest();
+        }
+
+        private String formatGyroRest(AndroidGyroRestProbe.Completion completion) {
+            switch (completion.end) {
+                case MEASURED:
+                    GyroRestDiagnostic.Result result = completion.result;
+                    if (result == null) return text(R.string.gyro_rest_unknown);
+                    return text(R.string.gyro_rest_result, result.meanX, result.meanY, result.meanZ,
+                            result.gyroMeanNorm, result.gyroRms, result.accelRms,
+                            result.elapsedNs / 1_000_000_000.0, result.pairCount);
+                case MOTION: return text(R.string.gyro_rest_motion);
+                case UNAVAILABLE: return text(R.string.gyro_rest_unavailable);
+                default: return text(R.string.gyro_rest_unknown);
+            }
+        }
+
+        void clearGyroRestView() {
+            gyroRestScope = null;
+            gyroRestCollecting = false;
+            gyroRestReport.setText(text(R.string.gyro_rest_idle));
+            gyroRestButton.setEnabled(false);
+            gyroRestCancel.setEnabled(false);
+        }
+
+        void reconcileGyroRest() {
+            if (gyroRestScope != null && (!gyroRestScope.current()
+                    || (gyroRestCollecting && (gyroRestProbe == null || !gyroRestProbe.running())))) {
+                if (settingsPanel == this && settingsDialog == dialog) cancelGyroRestDiagnostic();
+                else clearGyroRestView();
+            }
+            boolean allowed = gyroRestAllowed();
+            gyroRestButton.setEnabled(allowed && !gyroRestCollecting
+                    && (gyroRestProbe == null || !gyroRestProbe.running()));
+            gyroRestCancel.setEnabled(gyroRestScope != null);
+        }
+
         private boolean alignmentAllowed() {
             Window window = dialog.getWindow();
             VideoWorker worker = videoWorker;
@@ -2097,6 +2266,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         }
         void refreshSwitchStates() {
             reconcileAlignment();
+            reconcileGyroRest();
             refreshing = true;
             livePreview.setEnabled(receivingVideo(SystemClock.elapsedRealtime()));
             if (linkScale.isChecked() != linkRenderScale) linkScale.setChecked(linkRenderScale);
@@ -2199,6 +2369,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     }
 
     private void resetDisplayDefaults() {
+        cancelGyroRestDiagnostic();
         eyeScale = 1f;
         uiScale = 1f;
         eyeOffsetY = dividerWidth = eyeSepX = 0;
@@ -2218,6 +2389,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     private void makeCurrentActivity() {
         MainActivity previous = activeMainActivity;
         if (previous != null && previous != this) {
+            previous.cancelGyroRestDiagnostic();
             previous.clearAlignmentSchematic();
             previous.stopVideoReceiver();
             previous.stopDiscovery();
@@ -2250,6 +2422,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
 
     @Override
     protected void onStop() {
+        cancelGyroRestDiagnostic();
         // Identity consent is local and visible-session-only, never restored.
         VRFusionService.setInstallIdentitySharing(false);
         discoveryVisible = false;
@@ -2280,6 +2453,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
 
     @Override
     protected void onPause() {
+        cancelGyroRestDiagnostic();
         super.onPause();
         videoResumed = false;
         clearAlignmentSchematic();
@@ -2296,6 +2470,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
 
     @Override
     protected void onDestroy() {
+        cancelGyroRestDiagnostic();
         clearAlignmentSchematic();
         discoveryVisible = false;
         stopDiscovery();
@@ -2641,6 +2816,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         // Completion is consumed: stopping tracking or granting permission later
         // never opens a package installer without another explicit update tap.
         if (updateInstallBlocked(false)) return;
+        cancelGyroRestDiagnostic();
         try {
             Intent install = new Intent(Intent.ACTION_VIEW);
             install.setDataAndType(UpdateApkProvider.APK_URI, UpdateApkProvider.APK_MIME);
@@ -2653,6 +2829,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
 
     private void openAvailableUpdate() {
         if (!isAlive(this) || !videoResumed || UPDATES.busy()) return;
+        cancelGyroRestDiagnostic();
         long now = SystemClock.elapsedRealtime();
         if (!UPDATES.fresh(now)) {
             checkForUpdatesAsync(true); // an expired result may never initiate an install
