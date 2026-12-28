@@ -145,6 +145,7 @@ jobs:
           tests\test_kvri_parser_properties.cpp
           tests\test_coordinate_frames.cpp
           tests\test_neck_offset_fit.cpp
+          tests\test_stick_calibration.cpp
           tests\test_kinect_body_selection.cpp
           tests\test_kinect_sensor_selection.cpp
           tests\test_pad_route.cpp
@@ -233,6 +234,7 @@ jobs:
           tests/test_kvri_parser_properties.cpp \
           tests/test_coordinate_frames.cpp \
           tests/test_neck_offset_fit.cpp \
+          tests/test_stick_calibration.cpp \
           tests/test_kinect_body_selection.cpp \
           tests/test_kinect_sensor_selection.cpp \
           tests/test_pad_route.cpp \
