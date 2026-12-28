@@ -2,6 +2,7 @@
 a lightweight loopback socket. No Android, SteamVR, ADB or built EXEs."""
 from pathlib import Path
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -269,8 +270,33 @@ class LeaseWiringTests(unittest.TestCase):
         launcher=(ROOT/"Start_VR_Session.ps1").read_text(encoding="utf-8-sig")
         self.assertIn("-a com.vrfusion.tracker.PC_START -p com.vrfusion.tracker --es extra_pc_session",launcher)
         self.assertNotIn("-a com.vrfusion.tracker.START -n com.vrfusion.tracker/.VRFusionService",launcher)
-        self.assertLess(launcher.index("try { Stop-PhoneTrackingLease $phoneTrackingLease -ReleaseAudio:$audioRequested }"),
-                        launcher.index("foreach ($port in $forwards)"))
+        # Final cleanup must retain the original audio-release authority even
+        # after a native transport failure disarms live audio for this session.
+        # Scope the check to the final owned cleanup, not e.g. a function
+        # definition, comment or another loop elsewhere in the script.
+        cleanup_starts=list(re.finditer(
+            r"(?m)^[ \t]*}\s*finally\s*\{\s*if\s*\(\s*\$owned\s*\)\s*\{",launcher))
+        self.assertEqual(len(cleanup_starts),1)
+        cleanup=launcher[cleanup_starts[0].end():]
+        end=re.search(r"(?m)^[ \t]*if\s*\(\s*\$isWindowsHost\s*\)\s*\{",cleanup)
+        self.assertIsNotNone(end)
+        cleanup=cleanup[:end.start()]
+        stop=re.search(
+            r"(?m)^[ \t]*try\s*\{\s*Stop-PhoneTrackingLease\s+\$phoneTrackingLease\s+"
+            r"-ReleaseAudio\s*:\s*\$audioCleanupRequested\s*\}\s*catch\s*\{",cleanup)
+        forward=re.search(r"(?m)^[ \t]*foreach\s*\(\s*\$port\s+in\s+\$forwards\s*\)\s*\{",cleanup)
+        remove=re.search(
+            r"(?m)^[ \t]*\$reply\s*=\s*Invoke-SessionAdb\s+\$adb\s+@\(\s*'-s'\s*,\s*\$serial\s*,"
+            r"\s*'forward'\s*,\s*'--remove'\s*,\s*\"tcp:\$port\"\s*\)",cleanup)
+        self.assertIsNotNone(stop); self.assertIsNotNone(forward); self.assertIsNotNone(remove)
+        self.assertLess(stop.start(),forward.start())
+        self.assertLess(forward.start(),remove.start())
+        # Cleanup intent is initialized and snapshots the explicit request only
+        # once; live disarming must not overwrite it before the final stop.
+        assignments=list(re.finditer(r"(?m)^[ \t]*\$audioCleanupRequested\s*=\s*([^\r\n;#]+)",launcher))
+        self.assertEqual([m.group(1).strip() for m in assignments],["$false","$audioRequested"])
+        disarms=list(re.finditer(r"(?m)^[ \t]*\$audioRequested\s*=\s*\$false\s*$",launcher))
+        self.assertTrue(any(assignments[1].end()<m.start()<cleanup_starts[0].start() for m in disarms))
         self.assertNotIn("am force-stop com.vrfusion.tracker",launcher)
         self.assertNotIn("am stopservice --user 0 -n com.vrfusion.tracker/.VRFusionService",launcher)
 

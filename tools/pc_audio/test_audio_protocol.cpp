@@ -43,8 +43,106 @@ static void test_frame_ledger(){
     detail::add_frames(total,1,exact);CHECK(!exact&&total==UINT64_MAX);
     detail::add_frames(total,0,exact);CHECK(!exact&&total==UINT64_MAX);
 }
+// Independent frame-level reference: remove actual frame objects instead of
+// mirroring Queue's byte-offset and cached-depth implementation.
+static void test_queue_model(){
+    constexpr uint32_t seed=0x6a09e667u;
+    uint32_t rng=seed;
+    auto next=[&](){rng^=rng<<13;rng^=rng>>17;rng^=rng<<5;return rng;};
+    size_t step=0;
+    unsigned op=0;
+    auto verify=[&](bool ok,const char* what){
+        if(!ok){std::cerr<<"Queue model seed="<<seed<<" step="<<step<<" op="<<op<<": "<<what<<"\n";std::abort();}
+    };
+    using Frame=std::array<uint8_t,stereo_frame_bytes>;
+    using Entry=std::deque<Frame>;
+    std::deque<Entry> model;
+    Queue actual;
+    uint64_t accepted=0,consumed=0,overflow=0,cleared=0,dropped=0;
+    unsigned evictions=0,multipleEvictions=0,partialEvictions=0,shortReads=0,emptyPops=0,zeroReads=0,nonemptyClears=0,rejectedPushes=0,rejectedReads=0;
+    // Record original frame count separately so the model can prove it really
+    // exercised eviction of an entry already consumed in part.
+    std::deque<size_t> originalSizes;
+    auto depth=[&](){size_t n=0;for(const auto& entry:model)n+=entry.size();return n;};
+    auto appendFrame=[](Bytes& b,const Frame& f){b.insert(b.end(),f.begin(),f.end());};
+    auto popModel=[&](){
+        Bytes b;
+        if(!model.empty()){
+            for(const auto& f:model.front())appendFrame(b,f);
+            consumed+=model.front().size();model.pop_front();originalSizes.pop_front();
+        }
+        return b;
+    };
+    auto compare=[&](){
+        const auto n=depth();const auto a=actual.frame_ledger();
+        verify(a.exact&&a.accepted==accepted&&a.consumed==consumed&&a.overflow==overflow&&a.cleared==cleared,"ledger fields");
+        verify(a.depth==n&&actual.pending_frames()==n&&actual.empty()==model.empty(),"depth/empty");
+        verify(actual.dropped==dropped,"dropped entries");
+        verify(accepted==consumed+overflow+cleared+n&&n<=queue_frames,"conservation/capacity");
+        verify(originalSizes.size()==model.size(),"reference entry metadata");
+    };
+    compare();
+    for(;step<5000;++step){
+        op=next()%100;
+        if(op<60){
+            // Deliberately include maximum and small entries, not just fixed packets.
+            const size_t count=(op%3==0)?max_frames:1+next()%max_frames;
+            Entry entry;Bytes bytes;bytes.reserve(count*stereo_frame_bytes);
+            for(size_t i=0;i<count;++i){
+                Frame f{};for(auto& byte:f)byte=static_cast<uint8_t>(next());
+                entry.push_back(f);appendFrame(bytes,f);
+            }
+            unsigned removed=0;
+            while(depth()+count>queue_frames){
+                verify(!model.empty(),"reference capacity");
+                if(model.front().size()<originalSizes.front())++partialEvictions;
+                overflow+=model.front().size();model.pop_front();originalSizes.pop_front();
+                ++dropped;++removed;++evictions;
+            }
+            if(removed>1)++multipleEvictions;
+            model.push_back(std::move(entry));originalSizes.push_back(count);accepted+=count;
+            actual.push(std::move(bytes));
+        }else if(op<80){
+            const size_t count=(op%7==0)?0:next()%(max_frames*2+1);
+            Bytes expected;
+            for(size_t i=0;i<count&&!model.empty();++i){
+                appendFrame(expected,model.front().front());model.front().pop_front();++consumed;
+                if(model.front().empty()){model.pop_front();originalSizes.pop_front();}
+            }
+            if(count==0)++zeroReads;
+            if(expected.size()<count*stereo_frame_bytes)++shortReads;
+            // Guard both the unused read region and bytes beyond the requested length.
+            Bytes result(count*stereo_frame_bytes+stereo_frame_bytes,0xcd);
+            const size_t n=actual.read(result.data(),count*stereo_frame_bytes);
+            verify(n==expected.size(),"read length");
+            verify(std::equal(expected.begin(),expected.end(),result.begin()),"read bytes/order");
+            verify(std::all_of(result.begin()+static_cast<std::ptrdiff_t>(n),result.end(),[](uint8_t b){return b==0xcd;}),"read tail untouched");
+        }else if(op<90){
+            if(model.empty())++emptyPops;
+            verify(actual.pop()==popModel(),"pop bytes/order");
+        }else if(op<92){
+            if(!model.empty())++nonemptyClears;
+            cleared+=depth();model.clear();originalSizes.clear();actual.clear();
+        }else if(op<96){
+            const size_t invalidLengths[]={0,1,max_payload-1,max_payload+stereo_frame_bytes};
+            bool rejected=false;try{actual.push(Bytes(invalidLengths[next()%4],0xa5));}catch(const std::runtime_error&){rejected=true;}
+            verify(rejected,"invalid push rejected");++rejectedPushes;
+        }else{
+            const size_t invalidLength=1+stereo_frame_bytes*(next()%max_frames);
+            Bytes result(invalidLength+stereo_frame_bytes,0xcd);bool rejected=false;
+            try{(void)actual.read(result.data(),invalidLength);}catch(const std::runtime_error&){rejected=true;}
+            verify(rejected,"unaligned read rejected");
+            verify(std::all_of(result.begin(),result.end(),[](uint8_t b){return b==0xcd;}),"invalid read output unchanged");++rejectedReads;
+        }
+        compare();
+    }
+    while(!model.empty()){verify(actual.pop()==popModel(),"final drain bytes/order");compare();}
+    verify(actual.pop().empty(),"empty final pop");compare();
+    verify(evictions&&multipleEvictions&&partialEvictions&&shortReads&&emptyPops&&zeroReads&&nonemptyClears&&rejectedPushes&&rejectedReads,"required operation coverage");
+}
 int main(){
     test_frame_ledger();
+    test_queue_model();
     std::array<uint8_t,max_payload> pcm{};pcm[0]=0x5a;pcm.back()=0x9c;
     auto a=packet({Kind::Playback,2,480,0},pcm.data());
     auto b=packet({Kind::Status,1,0,3});
