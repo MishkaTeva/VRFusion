@@ -45,9 +45,7 @@ mod diagnostic;
 mod diagnostic_snapshot;
 mod port_preflight;
 mod vrchat;
-#[cfg(test)]
 mod vrchat_audit;
-#[cfg(test)]
 mod vrchat_audit_io;
 mod outbound;
 mod process;
@@ -907,6 +905,132 @@ struct StickPoll {
     checked_at: Instant,
 }
 
+type HistoricalAuditResult=Result<vrchat_audit::Report,vrchat_audit_io::Error>;
+const HISTORICAL_PATH_CHARS:usize=4096;
+
+// egui's char_limit truncates insertions. Reserve one character as an
+// overflow sentinel and latch invalid insertions even if another event in
+// the same frame deletes the sentinel/control or an undo replaces the text.
+// Only the delivered editor input is checked, not the OS clipboard.
+struct HistoricalPathBuffer<'a>{
+    text:&'a mut String,
+    invalid:bool,
+}
+impl egui::TextBuffer for HistoricalPathBuffer<'_>{
+    fn is_mutable(&self)->bool{true}
+    fn as_str(&self)->&str{self.text.as_str()}
+    fn insert_text(&mut self,text:&str,char_index:usize)->usize{
+        let available=(HISTORICAL_PATH_CHARS+1).saturating_sub(self.text.chars().count());
+        let bounded=if let Some((end,_))=text.char_indices().nth(available){
+            self.invalid=true;&text[..end]
+        }else{text};
+        self.invalid|=bounded.chars().any(char::is_control);
+        let inserted=<String as egui::TextBuffer>::insert_text(self.text,bounded,char_index);
+        self.invalid|=self.text.chars().count()>HISTORICAL_PATH_CHARS;
+        inserted
+    }
+    fn delete_char_range(&mut self,range:std::ops::Range<usize>){
+        <String as egui::TextBuffer>::delete_char_range(self.text,range);
+    }
+}
+
+struct HistoricalAuditWork {
+    ticket:u64,
+    cancel:Arc<std::sync::atomic::AtomicBool>,
+    rx:Receiver<HistoricalAuditResult>,
+}
+
+// Runtime-only diagnostic. Never part of AppState or config serialization.
+// Cancellation revokes publication immediately, but the worker's slot is
+// retained until its receiver completes; a blocked OS read cannot pile up
+// unbounded threads. No join or synchronous file access on the GUI thread.
+#[derive(Default)]
+struct HistoricalAudit {
+    draft:String,
+    generation:u64,
+    active_ticket:Option<u64>,
+    work:Option<HistoricalAuditWork>,
+    result:Option<HistoricalAuditResult>,
+    cancelled:bool,
+    purge_editor:bool,
+}
+impl HistoricalAudit {
+    fn editor_id()->egui::Id{egui::Id::new("vrfusion-historical-vrchat-path")}
+    fn busy(&self)->bool{self.work.is_some()}
+    fn can_begin(&self,allowed:bool)->bool{
+        allowed&&!self.busy()&&!self.draft.trim().is_empty()&&!self.invalid_draft()
+    }
+    fn invalid_draft(&self)->bool{
+        self.draft.chars().count()>HISTORICAL_PATH_CHARS||self.draft.chars().any(char::is_control)
+    }
+    fn reject_draft(&mut self){
+        self.clear(false);self.result=Some(Err(vrchat_audit_io::Error::InvalidPath));
+    }
+    fn clear(&mut self,cancelled:bool){
+        self.draft=String::new();self.result=None;self.active_ticket=None;
+        self.cancelled=cancelled;self.purge_editor=true;
+        if let Some(work)=self.work.as_ref(){work.cancel.store(true,Ordering::Release);}
+    }
+    fn draft_changed(&mut self){
+        if self.busy(){self.clear(true);return;}
+        if self.invalid_draft(){self.reject_draft();return;}
+        self.result=None;self.active_ticket=None;self.cancelled=false;
+    }
+    fn purge_text_state(&mut self,ctx:&egui::Context){
+        if std::mem::take(&mut self.purge_editor){
+            let id=Self::editor_id();
+            // The input is masked and transient; also discard the targeted
+            // widget's undo/cursor state after consuming or clearing it.
+            ctx.memory_mut(|m|{
+                m.data.remove::<egui::text_edit::TextEditState>(id);
+                m.surrender_focus(id);
+            });
+        }
+    }
+    fn begin_with(&mut self,allowed:bool,
+        spawn:impl FnOnce(String,Arc<std::sync::atomic::AtomicBool>)->Result<Receiver<HistoricalAuditResult>,vrchat_audit_io::Error>)->bool{
+        if !self.can_begin(allowed){return false;}
+        self.result=None;self.cancelled=false;self.purge_editor=true;
+        let path=std::mem::take(&mut self.draft);
+        let Some(ticket)=self.generation.checked_add(1) else{
+            self.result=Some(Err(vrchat_audit_io::Error::Unavailable));return false;
+        };
+        self.generation=ticket;
+        let cancel=Arc::new(std::sync::atomic::AtomicBool::new(false));
+        match spawn(path,Arc::clone(&cancel)){
+            Ok(rx)=>{self.active_ticket=Some(ticket);self.work=Some(HistoricalAuditWork{ticket,cancel,rx});true}
+            Err(error)=>{self.active_ticket=None;self.result=Some(Err(error));false}
+        }
+    }
+    fn spawn_read(path:String,cancel:Arc<std::sync::atomic::AtomicBool>)->Result<Receiver<HistoricalAuditResult>,vrchat_audit_io::Error>{
+        let (tx,rx)=mpsc::channel();
+        thread::Builder::new().name("vrfusion-historical-vrchat-audit".into()).spawn(move||{
+            let result=vrchat_audit_io::read_selected(&path,||cancel.load(Ordering::Acquire));
+            drop(path);
+            let _=tx.send(result);
+        }).map_err(|_|vrchat_audit_io::Error::Unavailable)?;
+        Ok(rx)
+    }
+    fn reconcile(&mut self,allowed:bool){
+        // Even an empty draft may have a prior value in the editor undo
+        // buffer. Purge the exact widget whenever the page loses eligibility.
+        if !allowed{self.clear(false);}
+        let Some(work)=self.work.as_ref() else{return;};
+        let result=match work.rx.try_recv(){
+            Ok(result)=>result,
+            Err(TryRecvError::Empty)=>return,
+            Err(TryRecvError::Disconnected)=>Err(vrchat_audit_io::Error::Unavailable),
+        };
+        let ticket=work.ticket;
+        let publish=allowed&&self.active_ticket==Some(ticket)&&!work.cancel.load(Ordering::Acquire);
+        self.work=None;self.active_ticket=None;
+        if publish{self.result=Some(result);}
+    }
+}
+impl Drop for HistoricalAudit{
+    fn drop(&mut self){self.clear(false);}
+}
+
 struct VRFusionApp {
     state: Arc<Mutex<AppState>>,
     tab: Tab,
@@ -954,6 +1078,7 @@ struct VRFusionApp {
     retry_stop_after_start: bool,
     manual_wifi_start: bool,
     vrchat_probe: Option<vrchat::Probe>,
+    historical_audit:HistoricalAudit,
     phone_hdr_probe: phone_hdr::Probe,
     local_port_probe: port_preflight::Probe,
     dovi_helper_probe: phone_hdr::DoviHelperProbe,
@@ -1117,6 +1242,7 @@ impl VRFusionApp {
             retry_stop_after_start: false,
             manual_wifi_start: false,
             vrchat_probe: None,
+            historical_audit:HistoricalAudit::default(),
             phone_hdr_probe: phone_hdr::Probe::default(),
             local_port_probe: port_preflight::Probe::default(),
             dovi_helper_probe: phone_hdr::DoviHelperProbe::default(),
@@ -1950,7 +2076,7 @@ impl VRFusionApp {
 
     fn select_tab(&mut self,tab:Tab,pad_current:&mut Option<pad_route::Sample>) {
         if self.tab==Tab::Controller&&tab!=Tab::Controller {self.cancel_pad_route(pad_current);}
-        if tab!=Tab::Kinect {self.kinect_select.cancel();self.fbt_desktop.cancel();}
+        if tab!=Tab::Kinect {self.kinect_select.cancel();self.fbt_desktop.cancel();self.historical_audit.clear(false);}
         self.tab=tab;
     }
 
@@ -2733,6 +2859,7 @@ impl VRFusionApp {
 
 impl Drop for VRFusionApp {
     fn drop(&mut self) {
+        self.historical_audit.clear(false);
         self.cancel_stick();
         self.diagnostic_history.set_enabled(false,Instant::now());
         self.fbt_desktop.cancel();
@@ -2750,6 +2877,115 @@ impl eframe::App for VRFusionApp {
 }
 
 impl VRFusionApp {
+    fn historical_audit_allowed(&self,closing:bool,update_busy:bool)->bool{
+        !closing&&!update_busy&&!self.preview&&self.tab==Tab::Kinect&&!self.update_probe.installing()
+    }
+
+    fn reconcile_historical_audit(&mut self,ctx:&egui::Context,closing:bool,update_busy:bool){
+        let allowed=self.historical_audit_allowed(closing,update_busy);
+        self.historical_audit.reconcile(allowed);
+        self.historical_audit.purge_text_state(ctx);
+    }
+
+    fn historical_vrchat_card(ui:&mut egui::Ui,en:bool,audit:&mut HistoricalAudit,enabled:bool,
+        spawn:impl FnOnce(String,Arc<std::sync::atomic::AtomicBool>)->Result<Receiver<HistoricalAuditResult>,vrchat_audit_io::Error>)->(egui::Rect,egui::Rect){
+        use vrchat_audit::{AuditError,Evidence,Lifecycle,Role,Seen};
+        use vrchat_audit_io::Error;
+        let allowed=enabled&&ui.is_enabled();
+        // Recheck after possible same-frame nav/update changes; no new read.
+        audit.reconcile(allowed);
+        audit.purge_text_state(ui.ctx());
+        let mut input_rect=egui::Rect::NOTHING;
+        let mut analyze_rect=egui::Rect::NOTHING;
+        Self::card(ui,Text::HistoricalVrchatTitle.get(en),|ui|{
+            Self::help(ui,Text::HistoricalVrchatHelp.get(en));
+            Self::help(ui,Text::HistoricalVrchatLimits.get(en));
+            let input_enabled=allowed&&!audit.busy();
+            let invalid=audit.invalid_draft();
+            let (input,invalid)={
+                let mut buffer=HistoricalPathBuffer{text:&mut audit.draft,invalid};
+                let input=egui::TextEdit::singleline(&mut buffer)
+                    .id(HistoricalAudit::editor_id()).password(true).char_limit(HISTORICAL_PATH_CHARS+1)
+                    .desired_width(f32::INFINITY).hint_text(Text::HistoricalVrchatPath.get(en));
+                (ui.add_enabled(input_enabled,input),buffer.invalid)
+            };
+            input_rect=input.rect;
+            if invalid{audit.reject_draft();}
+            else if input.changed(){audit.draft_changed();}
+            ui.horizontal_wrapped(|ui|{
+                let analyze=ui.add_enabled(audit.can_begin(allowed),egui::Button::new(Text::HistoricalVrchatAnalyze.get(en)));
+                analyze_rect=analyze.rect;
+                if analyze.clicked(){audit.begin_with(allowed,spawn);}
+                let can_clear=allowed&&(audit.busy()||!audit.draft.is_empty()||audit.result.is_some()||audit.cancelled);
+                let label=if audit.busy(){Text::HistoricalVrchatCancel}else{Text::HistoricalVrchatClear};
+                if ui.add_enabled(can_clear,egui::Button::new(label.get(en))).clicked(){audit.clear(true);}
+            });
+            if audit.busy(){
+                Self::help(ui,(if audit.active_ticket.is_some(){Text::HistoricalVrchatReading}else{Text::HistoricalVrchatCancelling}).get(en));
+            }else if audit.cancelled{
+                Self::help(ui,Text::HistoricalVrchatCleared.get(en));
+            }
+            if !allowed{return;}
+            match audit.result {
+                Some(Ok(report))=>{
+                    let lifecycle=match report.lifecycle{
+                        Lifecycle::NoAttempt=>Text::HistoricalVrchatNoAttempt,
+                        Lifecycle::Pending=>Text::HistoricalVrchatPending,
+                        Lifecycle::Incomplete=>Text::HistoricalVrchatIncomplete,
+                        Lifecycle::Complete=>Text::HistoricalVrchatComplete,
+                    };
+                    let evidence=match report.evidence{
+                        Evidence::Unknown=>Text::HistoricalVrchatUnknown,
+                        Evidence::HistoricalMatch=>Text::HistoricalVrchatMatch,
+                        Evidence::ObservedMismatch=>Text::HistoricalVrchatMismatch,
+                        Evidence::Incomplete=>Text::HistoricalVrchatPartial,
+                    };
+                    ui.label(format!("{}: {}",Text::HistoricalVrchatLifecycle.get(en),lifecycle.get(en)));
+                    ui.label(egui::RichText::new(format!("{}: {}",Text::HistoricalVrchatEvidence.get(en),evidence.get(en))).strong());
+                    if report.preparing&&report.lifecycle==Lifecycle::NoAttempt{Self::help(ui,Text::HistoricalVrchatPending.get(en));}
+                    ui.label(format!("{}: {}/8",Text::HistoricalVrchatPrimaryCount.get(en),report.primary_count));
+                    let seen=|value|(match value{
+                        Seen::Missing=>Text::HistoricalVrchatNotObserved,
+                        Seen::Expected=>Text::HistoricalVrchatExpected,
+                        Seen::Unexpected=>Text::HistoricalVrchatUnexpected,
+                    }).get(en);
+                    for (role,row) in Role::ALL.into_iter().zip(report.roles){
+                        let name=match role{
+                            Role::Waist=>Text::TrackerWaist,Role::Chest=>Text::TrackerChest,
+                            Role::LeftFoot=>Text::TrackerLeftFoot,Role::RightFoot=>Text::TrackerRightFoot,
+                            Role::LeftKnee=>Text::TrackerLeftKnee,Role::RightKnee=>Text::TrackerRightKnee,
+                            Role::LeftElbow=>Text::TrackerLeftElbow,Role::RightElbow=>Text::TrackerRightElbow,
+                        };
+                        ui.horizontal_wrapped(|ui|{
+                            ui.label(egui::RichText::new(name.get(en)).strong());
+                            ui.label(format!("{}: {}",Text::HistoricalVrchatPrimary.get(en),seen(row.primary)));
+                            if matches!(role,Role::LeftElbow|Role::RightElbow)||row.secondary!=Seen::Missing{
+                                ui.label(format!("{}: {}",Text::HistoricalVrchatSecondary.get(en),seen(row.secondary)));
+                            }
+                            if row.duplicate_primary{ui.label(Text::HistoricalVrchatDuplicate.get(en));}
+                        });
+                    }
+                    Self::help(ui,Text::HistoricalVrchatMapping.get(en));
+                }
+                Some(Err(error))=>{
+                    let text=match error{
+                        Error::InvalidPath=>Text::HistoricalVrchatBadPath,
+                        Error::Unavailable=>Text::HistoricalVrchatUnavailable,
+                        Error::Busy=>Text::HistoricalVrchatFileBusy,
+                        Error::Changed=>Text::HistoricalVrchatChanged,
+                        Error::Cancelled=>Text::HistoricalVrchatCleared,
+                        Error::TooLarge|Error::InvalidLog(AuditError::TooLarge|AuditError::LineTooLong|AuditError::TooManyDistinctIds)=>Text::HistoricalVrchatTooLarge,
+                        Error::InvalidLog(AuditError::InvalidUtf8)=>Text::HistoricalVrchatBadEncoding,
+                    };
+                    Self::help(ui,text.get(en));
+                }
+                None=>{}
+            }
+        });
+        audit.purge_text_state(ui.ctx());
+        (input_rect,analyze_rect)
+    }
+
     fn vrchat_card(ui: &mut egui::Ui, en: bool, result: Option<vrchat::Sample>, st: &AppState, now: Instant) {
         use vrchat::{Sample, Scene, Tracker};
         Self::card(ui, Text::VRChatFloorFBTTrackers.get(en), |ui| {
@@ -2862,12 +3098,14 @@ impl VRFusionApp {
             st.last_log = Some(Notice::Message(Text::CommandQueueFull));
         }
         let closing=ctx.input(|i|i.viewport().close_requested());
+        self.reconcile_historical_audit(ctx,closing,false);
         let stick_locked_at_frame_start=self.stick_active();
         if closing||self.preview { self.diagnostic_history.set_enabled(false,now); }
         if closing||self.preview||self.tab!=Tab::Controller||!ctx.input(|i|i.focused){self.cancel_stick();}
         if closing||self.preview||self.tab!=Tab::Kinect||!ctx.input(|i|i.focused){self.fbt_desktop.cancel();}
         if closing { self.revoke_optics(); }
         if self.close_after.is_some_and(|deadline| now >= deadline) {
+            self.historical_audit.clear(false);self.historical_audit.purge_text_state(ctx);
             self.cancel_stick();
             self.diagnostic_history.set_enabled(false,now);
             self.fbt_desktop.cancel();
@@ -3074,7 +3312,7 @@ impl VRFusionApp {
         let en = st.lang_en;
         let update_launched=self.update_probe.poll_install_launched();
         let update_busy=self.update_probe.installing()||update_launched;
-        if update_busy {self.cancel_stick();}
+        if update_busy {self.cancel_stick();self.historical_audit.clear(false);self.historical_audit.purge_text_state(ctx);}
         if update_launched {ctx.send_viewport_cmd(egui::ViewportCommand::Close);}
         else if update_busy && ctx.input(|i|i.viewport().close_requested()) {
             // Finish or fail the bounded download before exit so its private
@@ -3132,7 +3370,7 @@ impl VRFusionApp {
                             if update_tooltip(ui.add_enabled(!self.preview&&!update_busy&&(!auto||!update_session_active),btn),tip).clicked(){
                                 if auto {
                                     if let Some(asset)=release.pc_asset.clone(){
-                                        self.cancel_stick();
+                                        self.cancel_stick();self.historical_audit.clear(false);self.historical_audit.purge_text_state(ctx);
                                         if !self.update_probe.start_install(asset,PathBuf::from(&self.root_dir),update_session_active){
                                             lock_unpoisoned(&self.state).last_log=Some(Notice::Message(Text::UpdateFailed));
                                         }
@@ -4249,6 +4487,8 @@ impl VRFusionApp {
                         }
                         let result = self.vrchat_probe.as_mut().and_then(|probe| probe.poll(now));
                         Self::vrchat_card(ui, en, result, &st, now);
+                        let historical_allowed=self.historical_audit_allowed(closing,update_busy);
+                        Self::historical_vrchat_card(ui,en,&mut self.historical_audit,historical_allowed,HistoricalAudit::spawn_read);
                         let actions = FbtActions::at(st.driver_sample, now, self.preview, sensor_controls_allowed);
                         Self::card(ui, Text::FbtCalibrationTitle.get(en), |ui| {
                             use telemetry::FbtCalibration::*;
@@ -4727,6 +4967,7 @@ if ui.add_enabled(sensor_controls_allowed,egui::Button::new(Text::SetCurrentAsCe
         });
 
         if !desktop_seen{self.fbt_desktop.cancel();}
+        self.historical_audit.purge_text_state(ctx);
         if self.preview { return; }
         // Persist window size, position, and maximized state
         let win_rect = ctx.input(|i| i.viewport().inner_rect);
@@ -6411,6 +6652,232 @@ mod tests {
         }
     }
 
+    fn historical_fixture_report()->vrchat_audit::Report{
+        let text=concat!(
+            "2026.12.25 15:00:00 [IK Debug Log] Calibrating trackers...\n",
+            "2026.12.25 15:00:00 [IK Debug Log] Applying calibration to avatar...\n",
+            "2026.12.25 15:00:00 [IK Debug Log] [Steam] Avatar calibration for tracker: vrfusion_tracker_waist as 13 (primary)\n",
+            "2026.12.25 15:00:00 [IK Debug Log] [Steam] Avatar calibration for tracker: vrfusion_tracker_chest as 13 (primary)\n",
+            "Unrelated PRIVATE_LOG_FIXTURE content"
+        );
+        vrchat_audit::audit_bytes(text.as_bytes()).unwrap()
+    }
+
+    #[test]
+    fn actual_historical_card_requires_analyze_click_and_never_renders_path(){
+        use std::{cell::{Cell,RefCell},sync::atomic::AtomicBool};
+        let ctx=egui::Context::default();
+        let mut app=offline_test_app(Path::new("synthetic-no-writes"));
+        app.preview=false;app.tab=Tab::Kinect;
+        let path=r"C:\PRIVATE_PATH_FIXTURE\output_log.txt";
+        let (tx,rx)=mpsc::channel();
+        let rx=RefCell::new(Some(rx));
+        let calls=Cell::new(0);
+        let token=RefCell::new(None::<Arc<AtomicBool>>);
+        let mut frame=|events:Vec<egui::Event>|{
+            let mut rect=(egui::Rect::NOTHING,egui::Rect::NOTHING);
+            let allowed=app.historical_audit_allowed(false,false);
+            let output=ctx.run(egui::RawInput{
+                screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(920.0,720.0))),
+                events,..Default::default()
+            },|ctx|{
+                egui::CentralPanel::default().show(ctx,|ui|{
+                    rect=VRFusionApp::historical_vrchat_card(ui,true,&mut app.historical_audit,allowed,|selected,cancel|{
+                        assert_eq!(selected,path);calls.set(calls.get()+1);
+                        *token.borrow_mut()=Some(cancel);
+                        Ok(rx.borrow_mut().take().expect("only explicit single start"))
+                    });
+                });
+            });
+            assert!(output.platform_output.copied_text.is_empty());
+            for shape in &output.shapes{
+                if let egui::Shape::Text(text)=&shape.shape{
+                    assert!(!text.galley.text().contains("PRIVATE_PATH_FIXTURE"));
+                }
+            }
+            rect
+        };
+        let input_pos=frame(Vec::new()).0.center();
+        let click=|pos,pressed|egui::Event::PointerButton{pos,button:egui::PointerButton::Primary,pressed,modifiers:egui::Modifiers::NONE};
+        frame(vec![egui::Event::PointerMoved(input_pos),click(input_pos,true)]);
+        frame(vec![click(input_pos,false)]);
+        let analyze_pos=frame(vec![egui::Event::Paste(path.into())]).1.center();
+        assert_eq!(calls.get(),0); // actual paste into masked editor is inert
+        frame(vec![egui::Event::Copy]); // masked input does not copy the path
+        assert_eq!(calls.get(),0);
+        frame(vec![egui::Event::PointerMoved(analyze_pos),click(analyze_pos,true)]);assert_eq!(calls.get(),0);
+        frame(vec![click(analyze_pos,false)]);assert_eq!(calls.get(),1);
+        assert!(egui::text_edit::TextEditState::load(&ctx,HistoricalAudit::editor_id()).is_none());
+        frame(Vec::new());assert_eq!(calls.get(),1);
+        drop(frame);
+        assert!(app.historical_audit.draft.is_empty()&&app.historical_audit.busy());
+        assert!(!app.historical_audit.purge_editor); // targeted reset processed in actual card
+        assert!(!token.borrow().as_ref().unwrap().load(Ordering::Acquire));
+        tx.send(Ok(historical_fixture_report())).unwrap();
+        app.reconcile_historical_audit(&ctx,false,false);
+        assert!(!app.historical_audit.busy());
+        let report=app.historical_audit.result.unwrap().unwrap();
+        assert_eq!(report.evidence,vrchat_audit::Evidence::ObservedMismatch);
+        assert!(report.roles[0].duplicate_primary&&report.roles[1].duplicate_primary);
+        for en in [false,true]{
+            let out=ctx.run(egui::RawInput{
+                screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(920.0,720.0))),
+                ..Default::default()
+            },|ctx|{
+                egui::CentralPanel::default().show(ctx,|ui|{
+                    VRFusionApp::historical_vrchat_card(ui,en,&mut app.historical_audit,true,|_,_|panic!("render is not consent"));
+                });
+            });
+            assert!(out.platform_output.copied_text.is_empty());
+            let labels:Vec<_>=out.shapes.iter().filter_map(|entry|match &entry.shape{
+                egui::Shape::Text(text)=>Some(text.galley.text()),_=>None,
+            }).collect();
+            for label in &labels{
+                assert!(!label.contains("PRIVATE_PATH_FIXTURE")&&!label.contains("PRIVATE_LOG_FIXTURE")&&!label.contains("2026.12.25"));
+            }
+            assert!(labels.iter().any(|label|label.contains(Text::HistoricalVrchatMismatch.get(en))));
+            assert!(labels.iter().any(|label|label.contains(Text::HistoricalVrchatDuplicate.get(en))));
+            assert!(labels.iter().any(|label|label.contains(Text::HistoricalVrchatMapping.get(en))));
+        }
+        let state=lock_unpoisoned(&app.state);
+        let defaults=AppState::default();
+        assert_eq!(state.pad_map,defaults.pad_map);
+        assert_eq!(state.stick_axis_map,defaults.stick_axis_map);
+        assert_eq!(state.adb_target,defaults.adb_target);
+        assert!(!app.ui_cfg_dirty&&!app.stream_cfg_dirty&&app.config_writer.is_none());
+        drop(state);
+        // A newly edited selection clears the previous result, no automatic read.
+        app.historical_audit.draft=r"C:\different.txt".into();
+        app.historical_audit.draft_changed();assert!(app.historical_audit.result.is_none());
+        app.preview=true;app.reconcile_historical_audit(&ctx,false,false);
+        assert!(app.historical_audit.draft.is_empty()&&!app.historical_audit.busy());
+        app.historical_audit.draft=path.into(); // even a programmatic stale draft cannot start disabled UI
+        let out=ctx.run(egui::RawInput::default(),|ctx|{
+            egui::CentralPanel::default().show(ctx,|ui|{
+                ui.add_enabled_ui(false,|ui|{
+                    VRFusionApp::historical_vrchat_card(ui,true,&mut app.historical_audit,true,|_,_|panic!("disabled card"));
+                });
+            });
+        });
+        assert!(out.platform_output.copied_text.is_empty());
+        assert!(app.historical_audit.draft.is_empty()&&!app.historical_audit.busy());
+    }
+
+    #[test]
+    fn actual_historical_editor_rejects_truncated_or_control_paste_even_after_same_frame_delete(){
+        for (text,delete) in [
+            (format!("C:\\{}", "x".repeat(HISTORICAL_PATH_CHARS+8)),false),
+            (format!("C:\\{}", "x".repeat(HISTORICAL_PATH_CHARS+8)),true),
+            (String::from("C:\\fixture.txt\r\n"),true),
+            (String::from("C:\\fixture.txt\n"),true),
+            (String::from("C:\\fixture.txt\r"),true),
+            (String::from("C:\\fixture.txt\0"),true),
+            (String::from("C:\\fixture.txt\t"),true),
+        ]{
+            let ctx=egui::Context::default();let mut audit=HistoricalAudit::default();
+            let mut frame=|events:Vec<egui::Event>|{
+                let mut rect=(egui::Rect::NOTHING,egui::Rect::NOTHING);
+                let out=ctx.run(egui::RawInput{
+                    screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(920.0,720.0))),
+                    events,..Default::default()
+                },|ctx|{
+                    egui::CentralPanel::default().show(ctx,|ui|{
+                        rect=VRFusionApp::historical_vrchat_card(ui,true,&mut audit,true,|_,_|panic!("invalid draft must not spawn"));
+                    });
+                });
+                assert!(out.platform_output.copied_text.is_empty());
+                rect
+            };
+            let pos=frame(Vec::new()).0.center();
+            let click=|pos,pressed|egui::Event::PointerButton{pos,button:egui::PointerButton::Primary,pressed,modifiers:egui::Modifiers::NONE};
+            frame(vec![egui::Event::PointerMoved(pos),click(pos,true)]);
+            frame(vec![click(pos,false)]);
+            let mut events=vec![egui::Event::Paste(text)];
+            if delete{
+                events.push(egui::Event::Key{key:egui::Key::Backspace,physical_key:None,pressed:true,repeat:false,modifiers:egui::Modifiers::NONE});
+            }
+            let analyze_pos=frame(events).1.center();
+            assert!(egui::text_edit::TextEditState::load(&ctx,HistoricalAudit::editor_id()).is_none());
+            frame(vec![egui::Event::PointerMoved(analyze_pos),click(analyze_pos,true)]);
+            frame(vec![click(analyze_pos,false)]);
+            drop(frame);
+            assert!(audit.draft.is_empty()&&!audit.busy());
+            assert_eq!(audit.result,Some(Err(vrchat_audit_io::Error::InvalidPath)));
+        }
+        // Exactly the inclusive character limit is not a truncated path.
+        // No actual file is inspected; this only exercises the bounded editor.
+        let mut text=String::new();
+        let mut buffer=HistoricalPathBuffer{text:&mut text,invalid:false};
+        assert_eq!(egui::TextBuffer::insert_text(&mut buffer,&"x".repeat(HISTORICAL_PATH_CHARS),0),HISTORICAL_PATH_CHARS);
+        assert!(!buffer.invalid);
+    }
+
+    #[test]
+    fn historical_worker_cancel_keeps_tombstone_and_never_adopts_stale_result(){
+        let mut audit=HistoricalAudit::default();
+        let report=historical_fixture_report();
+        audit.draft="fixture".into();
+        assert!(!audit.begin_with(false,|_,_|panic!("disabled")));
+        audit.draft="x".repeat(HISTORICAL_PATH_CHARS+1);
+        assert!(!audit.begin_with(true,|_,_|panic!("oversized draft")));
+        audit.draft="first".into();
+        let (tx,rx)=mpsc::channel();let mut token=None;
+        assert!(audit.begin_with(true,|path,cancel|{
+            assert_eq!(path,"first");token=Some(cancel);Ok(rx)
+        }));
+        let token=token.unwrap();let first_ticket=audit.active_ticket.unwrap();
+        audit.clear(true);assert!(token.load(Ordering::Acquire));assert!(audit.busy());
+        audit.draft="second".into();
+        assert!(!audit.begin_with(true,|_,_|panic!("cancelled in-flight worker still owns slot")));
+        audit.reconcile(true);assert!(audit.busy()&&audit.result.is_none());
+        tx.send(Ok(report)).unwrap();audit.reconcile(true);
+        assert!(!audit.busy()&&audit.result.is_none());
+        let(tx,rx)=mpsc::channel();
+        assert!(audit.begin_with(true,|path,_|{assert_eq!(path,"second");Ok(rx)}));
+        assert!(audit.active_ticket.unwrap()>first_ticket);
+        tx.send(Ok(report)).unwrap();audit.reconcile(true);assert_eq!(audit.result,Some(Ok(report)));
+        audit.draft="third".into();audit.draft_changed();assert!(audit.result.is_none());
+        let(tx,rx)=mpsc::channel();
+        assert!(audit.begin_with(true,|_,_|Ok(rx)));audit.clear(true);drop(tx);
+        audit.reconcile(true);assert!(!audit.busy()&&audit.result.is_none());
+        audit.draft="fourth".into();
+        let(tx,rx)=mpsc::channel();
+        assert!(audit.begin_with(true,|_,_|Ok(rx)));drop(tx);
+        audit.reconcile(true);assert_eq!(audit.result,Some(Err(vrchat_audit_io::Error::Unavailable)));
+    }
+
+    #[test]
+    fn actual_historical_app_gates_tab_preview_close_update_and_drop(){
+        let ctx=egui::Context::default();let report=historical_fixture_report();
+        for condition in 0..4{
+            let mut app=offline_test_app(Path::new("synthetic-no-writes"));
+            app.preview=false;app.tab=Tab::Kinect;
+            assert!(app.historical_audit_allowed(false,false)); // no current driver or SteamVR required
+            let (tx,rx)=mpsc::channel();let mut token=None;
+            app.historical_audit.draft="synthetic".into();
+            let allowed=app.historical_audit_allowed(false,false);
+            assert!(app.historical_audit.begin_with(allowed,|_,cancel|{token=Some(cancel);Ok(rx)}));
+            let token=token.unwrap();
+            tx.send(Ok(report)).unwrap(); // ready result must lose to same-frame cancellation
+            match condition{
+                0=>{let mut pad=None;app.select_tab(Tab::Dashboard,&mut pad);app.reconcile_historical_audit(&ctx,false,false);}
+                1=>{app.preview=true;app.reconcile_historical_audit(&ctx,false,false);}
+                2=>app.reconcile_historical_audit(&ctx,true,false),
+                _=>app.reconcile_historical_audit(&ctx,false,true),
+            }
+            assert!(token.load(Ordering::Acquire));assert!(!app.historical_audit.busy());
+            assert!(app.historical_audit.result.is_none()&&app.historical_audit.draft.is_empty());
+            app.preview=true;
+        }
+        let mut app=offline_test_app(Path::new("synthetic-no-writes"));
+        app.preview=false;app.tab=Tab::Kinect;
+        app.historical_audit.draft="synthetic".into();
+        let (tx,rx)=mpsc::channel();let mut token=None;
+        assert!(app.historical_audit.begin_with(true,|_,cancel|{token=Some(cancel);Ok(rx)}));
+        let token=token.unwrap();app.preview=true;drop(app);
+        assert!(token.load(Ordering::Acquire));assert!(tx.send(Ok(report)).is_err());
+    }
+
     fn offline_test_app(dummy_root: &Path) -> VRFusionApp {
         VRFusionApp {
             state: Arc::new(Mutex::new(AppState::default())),
@@ -6455,6 +6922,7 @@ mod tests {
             retry_stop_after_start: false,
             manual_wifi_start: false,
             vrchat_probe: None,
+            historical_audit:HistoricalAudit::default(),
             phone_hdr_probe: phone_hdr::Probe::default(),
             local_port_probe: port_preflight::Probe::default(),
             dovi_helper_probe: phone_hdr::DoviHelperProbe::default(),
