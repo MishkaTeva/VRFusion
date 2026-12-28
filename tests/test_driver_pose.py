@@ -45,6 +45,7 @@ display_protocol = section("static void ExpirePhoneImuSessionLocked(", "static v
 capture_device_loss = section("    void ClearPhonePipeTimingLocked()", "    void ThreadProc()")
 capture_present = section("    void PresentTexture(SharedTextureHandle_t handle,", "\nprivate:\n    // Only the capture worker")
 capture_staging = section("    bool CreateStagingTextures()", "    static bool WriteOverlappedAll(")
+capture_native_init = section("    void EnsureNativeMapping(uint64_t epoch)", "    bool PublishNative(")
 
 fixture = r'''
 #include <algorithm>
@@ -1278,6 +1279,19 @@ struct FakeCaptureDevice {
         return results[i];
     }
 };
+struct FakeNativeProducer {
+    HRESULT result=0;
+    bool mapping=false,mappingAfter=false,initialized=false;
+    int calls=0,closes=0,updates=0;
+    uint64_t updatedEpoch=0;
+    bool HasMapping(){return mapping;}
+    bool Init(FakeCaptureDevice*,uint64_t,vrfusion::CaptureDeviceLossObservation<HRESULT>* loss){
+        assert(loss);++calls;loss->Reset();loss->Observe(result);mapping=mappingAfter;
+        return initialized;
+    }
+    void Close(){++closes;mapping=false;}
+    void UpdateEpoch(uint64_t epoch){++updates;updatedEpoch=epoch;}
+};
 struct CaptureLossFixture {
     std::atomic<bool> m_running{true};
     std::mutex m_presentMutex,m_frameMutex;
@@ -1289,7 +1303,10 @@ struct CaptureLossFixture {
     FakeCaptureSignal m_presentCv,m_frameCv;
     uint32_t m_width=2160,m_height=1080,m_format=28;
     FakeCaptureDevice* m_pDevice=nullptr;FakeCaptureTexture* m_pStagingTex[2]={};
+    FakeNativeProducer m_native;
+    bool nativeAllowed=true;
     int nativeRetires=0;
+    bool NativeAllowed()const{return nativeAllowed;}
     void RetireNative(const char* reason){
         assert(std::string(reason)=="capture device loss"&&!m_running);
         assert(!m_pendingHandle&&!m_frameBuffer&&!m_readyEpoch);
@@ -1298,9 +1315,9 @@ struct CaptureLossFixture {
             assert(m_presentMutex.try_lock());m_presentMutex.unlock();
             assert(m_frameMutex.try_lock());m_frameMutex.unlock();
         });probe.join();
-        ++nativeRetires;
+        ++nativeRetires;m_native.Close();
     }
-''' + capture_device_loss + capture_present + capture_staging + r'''
+''' + capture_device_loss + capture_present + capture_staging + capture_native_init + r'''
 };
 
 static void testCaptureDeviceLossRetirement(){
@@ -1354,6 +1371,44 @@ static void testCaptureDeviceLossRetirement(){
         assert(!c.CreateStagingTextures()&&!c.m_running&&d.calls==failAt+1&&c.nativeRetires==1);
         if(failAt==1)assert(c.m_pStagingTex[0]==&d.textures[0]&&d.textures[0].releases==0);
         assert(!c.m_pStagingTex[failAt]);
+    }
+}
+
+static void testNativeInitDeviceLossEvidence(){
+    // Keep exact type/bit evidence, never turn a generic failure or wait into
+    // a loss. Each attempt resets; later reports cannot overwrite the first.
+    vrfusion::CaptureDeviceLossObservation<HRESULT> loss;
+    assert(loss.First()==0);
+    for(HRESULT ordinary:{0u,invalidCall,258u,128u,0x80004002u})loss.Observe(ordinary);
+    assert(loss.First()==0);loss.Observe(removed);loss.Observe(hung);loss.Observe(invalidCall);
+    assert(loss.First()==removed);loss.Reset();assert(loss.First()==0);loss.Observe(reset);assert(loss.First()==reset);
+    // Actual Windows HRESULT is signed; no sign-based guessing of the class.
+    vrfusion::CaptureDeviceLossObservation<int32_t> signedLoss;
+    constexpr int32_t signedReset=-2005270521; // 0x887A0007
+    static_assert(static_cast<uint32_t>(signedReset)==reset);
+    signedLoss.Observe(-1);assert(signedLoss.First()==0);
+    signedLoss.Observe(signedReset);assert(signedLoss.First()==signedReset);
+
+    CaptureLossFixture c;FakeCaptureDevice d;c.m_pDevice=&d;
+    c.nativeAllowed=false;c.EnsureNativeMapping(2);assert(c.m_native.calls==0&&c.m_running);
+    c.nativeAllowed=true;
+    c.m_native.result=invalidCall;c.m_native.mappingAfter=true;
+    int notices=captureLog.notices;
+    c.EnsureNativeMapping(2); // ordinary failed attempt follows the old close/fallback
+    assert(c.m_running&&c.m_native.calls==1&&c.m_native.closes==1&&!c.m_native.mapping);
+    assert(c.nativeRetires==0&&c.m_readyEpoch==2&&c.m_native.updates==0&&captureLog.notices==notices);
+    c.m_native.result=0;c.m_native.initialized=true;
+    c.EnsureNativeMapping(2); // later ordinary retry can succeed
+    assert(c.m_running&&c.m_native.calls==2&&c.m_native.mapping&&c.m_native.updates==1);
+    assert(c.m_native.updatedEpoch==c.m_phoneGate.Epoch()&&captureLog.notices==notices+1);
+    c.EnsureNativeMapping(2);assert(c.m_native.calls==2); // existing mapping not reopened
+
+    for(HRESULT failure:{removed,hung,reset}){
+        CaptureLossFixture f;f.m_pDevice=&d;g_kinectCamCv.notifications=0;
+        f.m_native.result=failure;f.m_native.mappingAfter=false;
+        f.EnsureNativeMapping(2);
+        assert(!f.m_running&&f.nativeRetires==1&&f.m_native.calls==1&&f.m_native.updates==0);
+        assert(!f.m_frameBuffer&&!f.m_readyEpoch&&f.m_native.closes==1);
     }
 }
 
@@ -2172,6 +2227,7 @@ static void testSdkSmoothingMode() {
 }
 int main() {
     testCaptureDeviceLossRetirement();
+    testNativeInitDeviceLossEvidence();
     testSdkSmoothingMode();
     testSdkSmoothingRebase();
     testSdkSmoothingRebaseInferredAndPendingSpike();
@@ -2185,6 +2241,29 @@ int main() {
 '''
 
 class DriverPoseTests(unittest.TestCase):
+    def test_native_init_device_loss_evidence_wiring(self):
+        producer=(root/"driver_vrfusion/src/gpu_stream_producer.h").read_text(encoding="utf-8")
+        init=producer[producer.index("    bool Init(ID3D11Device* device"):producer.index("    void Stop()")]
+        self.assertIn("CaptureDeviceLossObservation<HRESULT>* loss=nullptr",init)
+        self.assertLess(init.index("if(loss)loss->Reset();"),init.index("std::lock_guard<std::mutex> lk(mapLock)"))
+        self.assertIn("if(loss)loss->Observe(result);return FAILED(result);",init)
+        self.assertEqual(init.count("FAILED("),1)
+        self.assertEqual(init.count("failed("),8)
+        calls=("failed(device->QueryInterface(","failed(dxgi->GetAdapter(","failed(adapter->GetDesc(",
+               "failed(device->CreateTexture2D(","failed(textures[i].As(&mutexes[i]))", "failed(textures[i].As(&resource))",
+               "failed(device->CreateRenderTargetView(","failed(resource->CreateSharedHandle(")
+        self.assertEqual(sorted(init.index(call) for call in calls),[init.index(call) for call in calls])
+        self.assertIn("CloseLocked();return false;",init)
+        self.assertLess(init.index(calls[-1]),init.index("Store32(&state->status,kReady)"))
+        self.assertNotIn("GetDeviceRemovedReason",init)
+        self.assertLess(capture_native_init.index("m_native.Init(m_pDevice,epoch,&loss)"),capture_native_init.index("RetireCaptureDeviceLoss(loss.First())"))
+        self.assertLess(capture_native_init.index("RetireCaptureDeviceLoss(loss.First())"),capture_native_init.index("m_native.Close()"))
+        self.assertLess(capture_native_init.index("RetireCaptureDeviceLoss(loss.First())"),capture_native_init.index("m_native.UpdateEpoch("))
+        capture=section("    void ThreadProc()", "    bool CreateStagingTextures()")
+        self.assertEqual(capture.count("EnsureNativeMapping("),2)
+        self.assertIn("EnsureNativeMapping(liveEpoch);\n                if(!m_running)break;",capture)
+        self.assertIn("EnsureNativeMapping(curEpoch);\n                        if(!m_running)break;",capture)
+
     def test_confirmed_capture_device_loss_wiring(self):
         capture=section("    void ThreadProc()", "    bool CreateStagingTextures()")
         self.assertIn("if (RetireCaptureDeviceLoss(openHr)) break;",capture)

@@ -1,6 +1,7 @@
 #pragma once
 #include "gpu_stream_protocol.h"
 #include "eye_shift_regions.h"
+#include "gpu_device_loss.h"
 #include <d3d11.h>
 #include <dxgi1_2.h>
 #include <aclapi.h>
@@ -73,7 +74,12 @@ public:
         return d.Width==kWidth && d.Height==kHeight && d.Format==static_cast<DXGI_FORMAT>(kFormat) && d.ArraySize==1 && d.MipLevels==1 &&
             d.SampleDesc.Count==1 && d.SampleDesc.Quality==0;
     }
-    bool Init(ID3D11Device* device,uint64_t epoch) {
+    bool Init(ID3D11Device* device,uint64_t epoch,
+              vrfusion::CaptureDeviceLossObservation<HRESULT>* loss=nullptr) {
+        if(loss)loss->Reset();
+        // Preserve the existing HRESULT short-circuit and cleanup ordering.
+        // Only a positively reported device-loss result crosses to the caller.
+        const auto failed=[loss](HRESULT result){if(loss)loss->Observe(result);return FAILED(result);};
         std::lock_guard<std::mutex> lk(mapLock);
         if(state)return Load32(&state->status)!=kStopped;
         const auto now=GetTickCount64();
@@ -84,7 +90,7 @@ public:
         if(BCryptGenRandom(nullptr,reinterpret_cast<PUCHAR>(&generation),sizeof(generation),BCRYPT_USE_SYSTEM_PREFERRED_RNG)<0||!generation)return false;
         Microsoft::WRL::ComPtr<IDXGIDevice> dxgi; Microsoft::WRL::ComPtr<IDXGIAdapter> adapter;
         DXGI_ADAPTER_DESC ad{};
-        if(FAILED(device->QueryInterface(IID_PPV_ARGS(&dxgi)))||FAILED(dxgi->GetAdapter(&adapter))||FAILED(adapter->GetDesc(&ad)))return false;
+        if(failed(device->QueryInterface(IID_PPV_ARGS(&dxgi)))||failed(dxgi->GetAdapter(&adapter))||failed(adapter->GetDesc(&ad)))return false;
         mapping=CreateFileMappingW(INVALID_HANDLE_VALUE,&sec.sa,PAGE_READWRITE,0,sizeof(State),kMapName);
         if(!mapping)return false;
         if(GetLastError()==ERROR_ALREADY_EXISTS){CloseHandle(mapping);mapping=nullptr;return false;}
@@ -101,10 +107,10 @@ public:
             d.MiscFlags=D3D11_RESOURCE_MISC_SHARED_NTHANDLE|D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX;
             Microsoft::WRL::ComPtr<IDXGIResource1> resource;
             wchar_t name[128];TextureName(name,state->producerPid,generation,i);
-            if(FAILED(device->CreateTexture2D(&d,nullptr,&textures[i]))||
-                FAILED(textures[i].As(&mutexes[i]))||FAILED(textures[i].As(&resource))||
-                FAILED(device->CreateRenderTargetView(textures[i].Get(),nullptr,&rtvs[i]))||
-                FAILED(resource->CreateSharedHandle(&sec.sa,DXGI_SHARED_RESOURCE_READ|DXGI_SHARED_RESOURCE_WRITE,name,&handles[i]))){
+            if(failed(device->CreateTexture2D(&d,nullptr,&textures[i]))||
+                failed(textures[i].As(&mutexes[i]))||failed(textures[i].As(&resource))||
+                failed(device->CreateRenderTargetView(textures[i].Get(),nullptr,&rtvs[i]))||
+                failed(resource->CreateSharedHandle(&sec.sa,DXGI_SHARED_RESOURCE_READ|DXGI_SHARED_RESOURCE_WRITE,name,&handles[i]))){
                 CloseLocked();return false;
             }
         }

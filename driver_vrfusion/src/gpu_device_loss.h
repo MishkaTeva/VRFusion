@@ -11,4 +11,17 @@ constexpr bool IsCaptureDeviceLoss(uint32_t result) noexcept {
         || result == 0x887A0007u;  // DXGI_ERROR_DEVICE_RESET
 }
 
+// One local API-attempt observation. Keep the original result type (HRESULT
+// in the Windows caller); a generic failure or timeout never becomes loss.
+template<class Result> class CaptureDeviceLossObservation {
+    static_assert(sizeof(Result)==sizeof(uint32_t));
+    Result first{};
+public:
+    void Reset() noexcept { first=Result{}; }
+    void Observe(Result result) noexcept {
+        if(first==Result{}&&IsCaptureDeviceLoss(static_cast<uint32_t>(result)))first=result;
+    }
+    Result First() const noexcept { return first; }
+};
+
 }

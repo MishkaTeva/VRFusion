@@ -360,7 +360,11 @@ private:
     }
     void EnsureNativeMapping(uint64_t epoch) {
         if(m_native.HasMapping()||!NativeAllowed())return;
-        const bool initialized=m_native.Init(m_pDevice,epoch);
+        vrfusion::CaptureDeviceLossObservation<HRESULT> loss;
+        const bool initialized=m_native.Init(m_pDevice,epoch,&loss);
+        // Init has returned and released its map lock; ordinary false (busy,
+        // unsupported or retry delay) remains the existing fallback path.
+        if(loss.First()!=HRESULT{}&&RetireCaptureDeviceLoss(loss.First()))return;
         if(!initialized && m_native.HasMapping())m_native.Close();
         if(initialized){
             // A newer epoch may have been published while GPU resources were
@@ -522,7 +526,10 @@ private:
             // After a native reader stops in standby SteamVR need not call
             // Present again. Recreate a generation from the last exact source
             // capability, generating black only on the already-existing device.
-            if(m_nativeGate.CanRestoreBlack(liveEpoch))EnsureNativeMapping(liveEpoch);
+            if(m_nativeGate.CanRestoreBlack(liveEpoch)){
+                EnsureNativeMapping(liveEpoch);
+                if(!m_running)break;
+            }
             if(m_native.HasMapping()){
                 if(m_native.Status()==vrfusion_gpu_stream::kStopped || !NativeAllowed()){
                     RetireNative(!NativeAllowed()?"raw reader or camera composition":"producer or reader stopped");
@@ -598,6 +605,7 @@ private:
                     if(!exact && m_native.HasMapping())RetireNative("non-exact RGBA source");
                     if(exact && epochFresh && NativeAllowed()){
                         EnsureNativeMapping(curEpoch);
+                        if(!m_running)break;
                         if(m_native.HasMapping()){
                             m_native.UpdateEpoch(m_phoneGate.Epoch());
                             m_native.Tick(true,curEpoch,false);
