@@ -115,6 +115,79 @@ class Hdr10PlusTests(unittest.TestCase):
         x=self.framecrc(p).getvalue()[:-1]
         with self.assertRaises(EOFError):stream.read_packet(io.BytesIO(x),0,Fraction(120))
 
+    def test_framecrc_initial_header_line_and_byte_budgets(self):
+        packet=b'\x00\x00\x01\x26\x01\x80\x11'
+        tb,_,record=self.framecrc(packet).getvalue().partition(b'\n')
+        tb+=b'\n'; fps=Fraction(120)
+        # Exactly 64 comment lines (including timebase) are accepted.
+        prefix=b'#\n'*63+tb
+        self.assertEqual(stream.read_packet(io.BytesIO(prefix+record),0,fps),packet)
+        source=io.BytesIO(prefix+b'#\n'+record)
+        with self.assertRaisesRegex(stream.StreamError,'framecrc header budget exceeded'):
+            stream.read_packet(source,0,fps)
+        self.assertEqual(source.tell(),len(prefix)+2)  # no record or payload consumed
+        # Independently reach 64 KiB with fewer than 64 bounded lines.
+        def comments(size):
+            lines=[]
+            while size:
+                count=min(size,4096)
+                if size-count==1:count-=1
+                self.assertGreaterEqual(count,2)
+                lines.append(b'#'+b'x'*(count-2)+b'\n');size-=count
+            return b''.join(lines)
+        prefix=tb+comments(64*1024-len(tb))
+        self.assertEqual(len(prefix),64*1024)
+        self.assertEqual(stream.read_packet(io.BytesIO(prefix+record),0,fps),packet)
+        prefix=tb+comments(64*1024+1-len(tb))
+        source=io.BytesIO(prefix+record)
+        with self.assertRaisesRegex(stream.StreamError,'framecrc header budget exceeded'):
+            stream.read_packet(source,0,fps)
+        self.assertEqual(source.tell(),len(prefix))
+
+    def test_framecrc_timebase_singleton_and_typed_failures(self):
+        packet=b'\x00\x00\x00\x01\x26\x01\x80\x11'
+        tb,_,record=self.framecrc(packet).getvalue().partition(b'\n')
+        tb+=b'\n'; fps=Fraction(120)
+        self.assertEqual(stream.read_packet(io.BytesIO(b'#software: fixture\n#tbsomething: free comment\n'+tb+b'#codec_id 0: hevc\n'+record),0,fps),packet)
+        for malformed in (b'#tb 1: 1/60\n',b'#tb 0 : 1/120\n',b'#tb  0: 1/120\n',
+                          b'#tb 0\n',b'#tb\t0: 1/120\n',b'#tb\n',b'#tb: 1/120\n'):
+            for before in (True,False):
+                with self.subTest(malformed=malformed,before=before):
+                    prefix=malformed+tb if before else tb+malformed
+                    source=io.BytesIO(prefix+record)
+                    with self.assertRaisesRegex(stream.StreamError,'invalid encoder timebase'):
+                        stream.read_packet(source,0,fps)
+                    self.assertEqual(source.tell(),len(malformed) if before else len(prefix))
+        for extra in (tb,b'#tb 0: 1/60\n'):
+            with self.assertRaisesRegex(stream.StreamError,'duplicate encoder timebase'):
+                stream.read_packet(io.BytesIO(tb+extra+record),0,fps)
+        # Invalid AVRational text is rejected before Fraction can evaluate it,
+        # including a very short representation of an enormous exponent.
+        for invalid in (b'',b'1/0',b'0/120',b'not-a-number',b'\xff',b'1e1000000000',
+                        b'0.5',b'-1/120',b'1/-120',b'+1/120',b'1_0/120',b'1 /120',
+                        b'2147483648/120',b'1/2147483648',b'00000000001/120',b'1/00000000120'):
+            with self.subTest(invalid=invalid):
+                with mock.patch.object(stream,'Fraction',wraps=Fraction) as constructor:
+                    with self.assertRaisesRegex(stream.StreamError,'invalid encoder timebase'):
+                        stream.read_packet(io.BytesIO(b'#tb 0: '+invalid+b'\n'+record),0,fps)
+                    constructor.assert_not_called()
+        for text,rate in ((b'1001/60000',Fraction(60000,1001)),
+                          (b'2147483646/2147483647',Fraction(2147483647,2147483646)),
+                          (b'2147483647/2147483647',Fraction(1)),
+                          (b'0000000001/0000000120',fps)):
+            with self.subTest(text=text):
+                self.assertEqual(stream.read_packet(io.BytesIO(b'#tb 0: \t'+text+b' \r\n'+record),0,rate),packet)
+        with self.assertRaisesRegex(stream.StreamError,'missing encoder timebase'):
+            stream.read_packet(io.BytesIO(b'#software: fixture\n'+record),0,fps)
+        _,_,later=self.framecrc(packet,pts=1,dts=1).getvalue().partition(b'\n')
+        self.assertEqual(stream.read_packet(io.BytesIO(later),1,fps),packet)
+        with self.assertRaisesRegex(stream.StreamError,'unexpected framecrc header'):
+            stream.read_packet(io.BytesIO(tb+later),1,fps)
+        self.assertIsNone(stream.read_packet(io.BytesIO(),0,fps))
+        self.assertIsNone(stream.read_packet(io.BytesIO(tb),0,fps))
+        self.assertIsNone(stream.read_packet(io.BytesIO(b'#software: fixture\n'),0,fps))
+        self.assertIsNone(stream.read_packet(io.BytesIO(),1,fps))
+
     def test_partial_thread_start_releases_owned_pipeline(self):
         for stuck_child in (False,True):
             with self.subTest(stuck_child=stuck_child):

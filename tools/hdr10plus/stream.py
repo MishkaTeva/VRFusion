@@ -20,6 +20,8 @@ NOMINAL_NITS=203
 MAX_PACKET=8*1024*1024
 MAX_PENDING=8
 MAX_LINE=4096
+MAX_HEADER_LINES=64
+MAX_HEADER_BYTES=64*1024
 # BT.709 RGB (D65) -> BT.2020 RGB (D65), in linear light.
 M=np.array([[.6274039,.3292830,.0433131],[.0690973,.9195404,.0113623],[.0163914,.0880133,.8955953]],dtype=np.float32)
 X=np.arange(256,dtype=np.float32)/255
@@ -171,14 +173,32 @@ def read_exact(stream:BinaryIO,size:int)->bytes:
 
 def read_packet(stream:BinaryIO,expected:int,fps:Fraction)->bytes|None:
     saw_tb=False
+    header_lines=0;header_bytes=0
     while True:
         line=stream.readline(MAX_LINE+1)
         if not line:return None
         if len(line)>MAX_LINE or not line.endswith(b'\n'):raise StreamError('invalid framecrc header length')
         if line.startswith(b'#'):
             if expected!=0:raise StreamError('unexpected framecrc header in stream')
-            if line.startswith(b'#tb 0:'):
-                tb=Fraction(line.split(b':',1)[1].strip().decode('ascii'))
+            # Bound the startup preamble as a whole, not only individual lines.
+            # The single-stream encoder emits exactly one stream-zero timebase.
+            header_lines+=1;header_bytes+=len(line)
+            if header_lines>MAX_HEADER_LINES or header_bytes>MAX_HEADER_BYTES:
+                raise StreamError('framecrc header budget exceeded')
+            # A timebase directive is not a free-form comment: reject malformed
+            # spelling and foreign streams even after a valid stream-zero line.
+            if re.match(rb'#tb(?:[\s:]|$)',line):
+                if not line.startswith(b'#tb 0:'):raise StreamError('invalid encoder timebase')
+                if saw_tb:raise StreamError('duplicate encoder timebase')
+                # FFmpeg framecrc prints an AVRational as numerator/denominator.
+                # Parse only bounded positive int32 components. Passing raw text
+                # to Fraction would allow short scientific exponents to expand
+                # into enormous integers before the rate check.
+                rational=re.fullmatch(rb'([0-9]{1,10})/([0-9]{1,10})',line.split(b':',1)[1].strip())
+                if rational is None:raise StreamError('invalid encoder timebase')
+                num,den=map(int,rational.groups())
+                if not (0<num<=2147483647 and 0<den<=2147483647):raise StreamError('invalid encoder timebase')
+                tb=Fraction(num,den)
                 if tb!=1/fps:raise StreamError(f'unexpected encoder timebase {tb}')
                 saw_tb=True
             continue
