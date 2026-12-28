@@ -798,9 +798,9 @@ foreach($n in $ast.FindAll({param($n) $n -is [System.Management.Automation.Langu
 }
 $script:uiDiagnosticNonce=$Nonce
 $script:cancelled=$false
-$script:legacy=@()
+$script:legacyPrinted=@()
 function Test-Cancelled {return $script:cancelled}
-function Write-Host($line){$script:legacy+=@($line)}
+function Write-Host($line){$script:legacyPrinted+=@($line)}
 $good='VRAUDIO_CAPTURE_CLOCK_TIMED_V1 1234567 10 6 1 3 1'
 $maximum='VRAUDIO_CAPTURE_CLOCK_TIMED_V1 18446744073709551615 18446744073709551615 18446744073709551613 1 1 0'
 $zero='VRAUDIO_CAPTURE_CLOCK_TIMED_V1 1 0 0 0 0 1'
@@ -832,7 +832,7 @@ function Assert-Markers([string[]]$Expected){
 }
 function Reset-Fixture {
     $script:writer.GetStringBuilder().Clear()|Out-Null
-    $script:legacy=@()
+    $script:legacyPrinted=@()
     $script:cancelled=$false
 }
 $report="VRFUSION_AUDIO_CLOCK_V1 $Nonce 1234567 10 6 1 3 1"
@@ -844,7 +844,7 @@ try{
     $audio=New-AudioFixture ($legacy+"`n"+$good+"`nother") ''
     Update-PcAudioBridge $audio
     Assert-Markers @()
-    if($script:legacy.Count -ne 1 -or $script:legacy[0] -cne $legacy){throw 'legacy V1 output changed'}
+    if($script:legacyPrinted.Count -ne 1 -or $script:legacyPrinted[0] -cne $legacy){throw 'legacy V1 output changed'}
     Update-PcAudioBridge $audio;Assert-Markers @($report)
     if($audio.Heartbeat.Beats -ne 2){throw 'normal heartbeat changed'}
     Update-PcAudioBridge $audio;Assert-Markers @($report)
