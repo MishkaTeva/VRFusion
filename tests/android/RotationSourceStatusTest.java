@@ -2,7 +2,36 @@ package com.vrfusion.tracker;
 
 public final class RotationSourceStatusTest {
     static void check(boolean value,String what){if(!value)throw new AssertionError(what);}
+    private static void coherentMotionSamples(){
+        RotationSourceStatus status=new RotationSourceStatus();
+        RotationSourceStatus.Source game=RotationSourceStatus.Source.GAME,fused=RotationSourceStatus.Source.FUSED;
+        long at=10_000_000_000L;
+        status.start(1);check(status.motionAt(at)==null,"no pose on registration");
+        float[] q={1,0,0,0};
+        check(status.acceptPose(1,game,at,at,q),"accepted current q");
+        RotationSourceStatus.MotionSample first=status.motionAt(at);
+        check(first!=null&&first.source==game&&first.timestamp==at&&first.w==1.0&&first.x==0.0,"coherent receipt");
+        q[0]=0;q[1]=1;
+        check(!status.acceptPose(1,fused,at,at+1,q),"duplicate may not replace q or source");
+        RotationSourceStatus.MotionSample duplicate=status.motionAt(at+1);
+        check(duplicate!=null&&duplicate.epoch==first.epoch&&duplicate.timestamp==first.timestamp&&duplicate.w==1.0&&duplicate.x==0.0,"copy not mutable current pose");
+        check(status.acceptPose(1,game,at+2,at+2,q)&&status.motionAt(at+2).x==1.0,"new accepted q");
+        check(status.acceptPose(1,game,at+3,at+3,new float[]{Float.NaN,0,0,0}),"source report remains independent");
+        check(status.currentAt(at+3)==game&&status.motionAt(at+3)==null,"invalid q never measured");
+        check(status.accept(1,game,at+4,at+4)&&status.motionAt(at+4)==null,"source-only callback cannot borrow q");
+        check(status.acceptPose(1,game,at+5,at+5,q),"fresh q after invalid");
+        check(status.motionAt(at+5+RotationSourceStatus.FRESH_NS)==null,"motion snapshot strict source freshness");
+        check(status.motionAt(at+6)==null,"backwards query cannot resurrect");
+        long later=at+5+RotationSourceStatus.FRESH_NS+1;
+        check(status.acceptPose(1,game,later,later,q)&&status.motionAt(later)!=null,"new valid callback recovers");
+        status.stop();check(status.motionAt(later)==null,"stop clears motion");
+        status.start(1);check(status.acceptPose(1,game,later+1,later+1,q),"new lifetime despite repeated number");
+        check(status.motionAt(later+1).epoch!=first.epoch,"opaque epoch rotated");
+        status.start(2);check(!status.acceptPose(1,game,later+2,later+2,q)&&status.motionAt(later+2)==null,"old generation denied");
+        check(status.acceptPose(2,game,later+2,later+2,new float[]{2,0,0,0})&&status.motionAt(later+2)==null,"nonunit q rejected");
+    }
     public static void main(String[] args){
+        coherentMotionSamples();
         RotationSourceStatus status=new RotationSourceStatus();
         RotationSourceStatus.Source game=RotationSourceStatus.Source.GAME;
         RotationSourceStatus.Source fused=RotationSourceStatus.Source.FUSED;

@@ -633,6 +633,74 @@ public final class VideoSessionTest {
         check(!n.update(lease,500,-1,true,false),"unknown prior cooldown conservatively reanchored");
     }
 
+    private static final long NS_MS=1_000_000L;
+    private static boolean quiet(VideoSession.StillnessDimmer d,Object route,Object epoch,Object source,long nowMs,long stampMs,double degrees,boolean eligible){
+        double half=Math.toRadians(degrees)*0.5;
+        return d.update(route,epoch,source,nowMs*NS_MS,stampMs*NS_MS,Math.cos(half),0.0,Math.sin(half),0.0,eligible);
+    }
+    private static void quietUntil(VideoSession.StillnessDimmer d,Object route,Object epoch,Object source,long firstMs){
+        for(long at=firstMs;at<firstMs+45000;at+=100)
+            check(!quiet(d,route,epoch,source,at,at,0.0,true),"quiet evidence cannot dim early");
+    }
+    private static void stillnessDimmer(){
+        Object route=new Object(),epoch=new Object(),source=new Object(),replacement=new Object();
+        VideoSession.StillnessDimmer d=new VideoSession.StillnessDimmer();
+        long first=1000;
+        quietUntil(d,route,epoch,source,first);
+        check(!quiet(d,route,epoch,source,first+44999,first+44999,0.0,true),"44999ms not quiet enough");
+        check(!quiet(d,route,epoch,source,first+45000,first+44999,0.0,true),"duplicate at deadline cannot arm");
+        check(quiet(d,route,epoch,source,first+45000,first+45000,0.0,true),"actual 45s inclusive");
+        check(d.update(route,epoch,source,(first+45001)*NS_MS,(first+45000)*NS_MS,-1,0,0,0,true),"equivalent quaternion sign duplicate");
+        check(quiet(d,route,epoch,source,first+45499,first+45000,0.0,true),"fresh duplicate may retain but never extend");
+        check(!quiet(d,route,epoch,source,first+45500,first+45000,0.0,true),"strict 500ms stale immediately undims");
+
+        d=new VideoSession.StillnessDimmer();
+        check(!quiet(d,route,epoch,source,1000,999,0.0,true),"pre-scope sample watermark");
+        for(long at=1100;at<46000;at+=100)check(!quiet(d,route,epoch,source,at,at,0.0,true),"historical sample cannot start duration");
+        check(!quiet(d,route,epoch,source,46000,46000,0.0,true),"scope floor actual first sample");
+        check(quiet(d,route,epoch,source,46100,46100,0.0,true),"45s actual post-scope");
+        d.clear();check(!quiet(d,route,epoch,source,46200,46100,0.0,true),"touch/explicit reset excludes old evidence");
+
+        d=new VideoSession.StillnessDimmer();
+        quietUntil(d,route,epoch,source,first);
+        check(quiet(d,route,epoch,source,first+45000,first+45000,0.0,true),"ready before motion");
+        check(quiet(d,route,epoch,source,first+45100,first+45100,0.4,true),"small change retains");
+        check(quiet(d,route,epoch,source,first+45200,first+45200,0.8,true),"small step retains");
+        check(!quiet(d,route,epoch,source,first+45300,first+45300,1.0,true),"cumulative one degree wakes");
+        check(!quiet(d,route,epoch,source,first+45400,first+45400,1.0,false),"unknown eligibility clears");
+        check(!quiet(d,route,epoch,source,first+45500,first+45500,1.0,true),"eligibility return restarts");
+
+        d=new VideoSession.StillnessDimmer();
+        for(long at=first;at<first+45000;at+=500)
+            check(!quiet(d,route,epoch,source,at,at,0.0,true),"500ms distinct/poll cadence inclusive");
+        check(quiet(d,route,epoch,source,first+45000,first+45000,0.0,true),"exact 500ms cadence can arm");
+        check(!quiet(d,route,epoch,source,first+45501,first+45501,0.0,true),"501ms UI gap undims");
+        d=new VideoSession.StillnessDimmer();quietUntil(d,route,epoch,source,first);
+        check(quiet(d,route,epoch,source,first+45000,first+45000,0.0,true),"ready before receipt gap");
+        check(quiet(d,route,epoch,source,first+45499,first+45000,0.0,true),"fresh duplicate before receipt gap");
+        check(!quiet(d,route,epoch,source,first+45501,first+45501,0.0,true),"501ms distinct receipt gap despite regular poll");
+
+        for(int change=0;change<3;++change){
+            d=new VideoSession.StillnessDimmer();quietUntil(d,route,epoch,source,first);
+            check(quiet(d,route,epoch,source,first+45000,first+45000,0.0,true),"ready before scope replacement");
+            check(!quiet(d,change==0?replacement:route,change==1?replacement:epoch,change==2?replacement:source,
+                    first+45100,first+45100,0.0,true),"route/epoch/source replacement undims");
+        }
+        for(int invalid=0;invalid<6;++invalid){
+            d=new VideoSession.StillnessDimmer();quietUntil(d,route,epoch,source,first);
+            check(quiet(d,route,epoch,source,first+45000,first+45000,0.0,true),"ready before invalid evidence");
+            long now=(first+45100)*NS_MS,stamp=now;
+            double w=1.0,x=0.0;
+            if(invalid==0)stamp=now+1;
+            if(invalid==1)stamp=(first+44999)*NS_MS;
+            if(invalid==2){now=(first+44999)*NS_MS;stamp=now;}
+            if(invalid==3)w=Double.NaN;
+            if(invalid==4)w=2.0;
+            if(invalid==5){stamp=(first+45000)*NS_MS;w=0.0;x=1.0;}
+            check(!d.update(route,epoch,source,now,stamp,w,x,0.0,0.0,true),"invalid or contradictory observation undims");
+        }
+    }
+
     private static void recenterRequests() throws Exception {
         VideoSession.RecenterRequest flag = new VideoSession.RecenterRequest();
         VideoSession.RecenterRequest remote = new VideoSession.RecenterRequest();
@@ -864,6 +932,7 @@ public final class VideoSessionTest {
                 preferenceAndOutput();
                 outputNoticeLease();
                 outputNoticePolicy();
+                stillnessDimmer();
                 recenterRequests();
                 autoRecenterTrackingEpoch();
                 brightness();

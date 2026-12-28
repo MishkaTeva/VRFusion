@@ -368,6 +368,70 @@ abstract class VideoSession {
         }
     }
 
+    /** I3/K4 local brightness-only policy. Observed quiet rotation is not
+     * proof that the headset is off-head, nor a command to any producer.
+     * Times are elapsed realtime nanoseconds from one local boot clock. */
+    static final class StillnessDimmer {
+        static final long FRESH_NS=500_000_000L, MAX_GAP_NS=500_000_000L, QUIET_NS=45_000_000_000L;
+        private static final double MOVE_DOT=Math.cos(Math.PI/360.0); // 1 degree, quaternion half-angle
+        private Object route, poseEpoch, poseSource;
+        private long clock=-1L, floor=-1L, lastPoll=-1L, lastStamp=-1L, quietAt=-1L;
+        private double aw,ax,ay,az,lw,lx,ly,lz;
+        private boolean dimmed;
+
+        /** Retire observed evidence. No prior quiet duration crosses a
+         * touch, lifecycle or explicit opt-in transition. */
+        void clear() {
+            route=poseEpoch=poseSource=null;
+            floor=lastPoll=lastStamp=quietAt=-1L;
+            dimmed=false;
+        }
+
+        private void scope(Object nextRoute,Object nextEpoch,Object nextSource,long now) {
+            clear(); route=nextRoute; poseEpoch=nextEpoch; poseSource=nextSource; floor=now;
+        }
+
+        boolean update(Object nextRoute,Object nextEpoch,Object nextSource,long now,long stamp,
+                       double w,double x,double y,double z,boolean eligible) {
+            if (now<=0L || (clock>=0L && now<clock)) {
+                clear();clock=now>0L?now:-1L;return false;
+            }
+            clock=now;
+            double norm=w*w+x*x+y*y+z*z;
+            if (!eligible || nextRoute==null || nextEpoch==null || nextSource==null
+                    || stamp<=0L || stamp>now || now-stamp>=FRESH_NS
+                    || !Double.isFinite(norm) || Math.abs(norm-1.0)>0.001) {
+                clear();return false;
+            }
+            double inverse=1.0/Math.sqrt(norm);
+            w*=inverse;x*=inverse;y*=inverse;z*=inverse;
+            if (route!=nextRoute || poseEpoch!=nextEpoch || poseSource!=nextSource
+                    || lastPoll<0L || now-lastPoll>MAX_GAP_NS) {
+                scope(nextRoute,nextEpoch,nextSource,now);
+            }
+            if (stamp<lastStamp) {clear();return false;}
+            if (stamp==lastStamp) {
+                // A duplicate must be the same observation, including its
+                // quaternion up to its equivalent sign. It cannot arm or
+                // extend a quiet interval.
+                boolean same=(w==lw&&x==lx&&y==ly&&z==lz)||(w==-lw&&x==-lx&&y==-ly&&z==-lz);
+                if (!same) {clear();return false;}
+                lastPoll=now;return dimmed;
+            }
+            if (lastStamp>=0L && stamp-lastStamp>MAX_GAP_NS)
+                scope(nextRoute,nextEpoch,nextSource,now);
+            lastPoll=now;lastStamp=stamp;lw=w;lx=x;ly=y;lz=z;
+            if (stamp<floor) return false; // historical fresh receipt is only a watermark
+            // Compare to the quiet anchor, not only the previous sample;
+            // slow cumulative movement is not hidden by small steps.
+            if (quietAt<0L || Math.abs(aw*w+ax*x+ay*y+az*z)<=MOVE_DOT+1e-12) {
+                aw=w;ax=x;ay=y;az=z;quietAt=stamp;dimmed=false;
+            }
+            dimmed=stamp-quietAt>=QUIET_NS;
+            return dimmed;
+        }
+    }
+
     /** Main-looper ownership of the window override, separate from transport lifetime. */
     static final class Brightness {
         enum Mode { SYSTEM, VIDEO, DIM }
