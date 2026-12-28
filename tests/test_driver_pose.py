@@ -46,6 +46,7 @@ capture_device_loss = section("    void ClearPhonePipeTimingLocked()", "    void
 capture_present = section("    void PresentTexture(SharedTextureHandle_t handle,", "\nprivate:\n    // Only the capture worker")
 capture_staging = section("    bool CreateStagingTextures()", "    static bool WriteOverlappedAll(")
 capture_native_init = section("    void EnsureNativeMapping(uint64_t epoch)", "    bool PublishNative(")
+capture_native_copy = section("    bool PublishNative(", "\n    // Caller holds m_frameMutex.")
 
 fixture = r'''
 #include <algorithm>
@@ -1251,6 +1252,8 @@ static constexpr HRESULT invalidCall=0x887A0001u;
 static std::atomic<int64_t> g_phonePipeWriteStartedUs{0},g_phonePipeWriteEndedUs{0},g_phonePipeWriteDurationUs{-1};
 static std::atomic<int64_t> g_phonePipeCaptureAgeUs{-1},g_phonePipeSceneFpsMilli{-1};
 static std::atomic<int64_t> g_nativeSceneFpsMilli{-1},g_nativeSceneUs{0};
+static std::atomic<uint64_t> g_nativePublished{0},g_nativeDrops{0},g_nativeSceneEpoch{0};
+static std::atomic<int> g_viewportIpdShift{0};
 static std::atomic<bool> g_kinectCamPipeActive{false};
 struct FakeCaptureSignal {int notifications=0;void notify_all(){++notifications;}void notify_one(){++notifications;}};
 static FakeCaptureSignal g_kinectCamCv;
@@ -1279,10 +1282,16 @@ struct FakeCaptureDevice {
         return results[i];
     }
 };
+struct ID3D11DeviceContext {};
+struct ID3D11Texture2D {};
+struct IDXGIKeyedMutex {};
 struct FakeNativeProducer {
     HRESULT result=0;
     bool mapping=false,mappingAfter=false,initialized=false;
     int calls=0,closes=0,updates=0;
+    int copies=0;
+    HRESULT copyResult=0;
+    bool copied=false;
     uint64_t updatedEpoch=0;
     bool HasMapping(){return mapping;}
     bool Init(FakeCaptureDevice*,uint64_t,vrfusion::CaptureDeviceLossObservation<HRESULT>* loss){
@@ -1291,6 +1300,10 @@ struct FakeNativeProducer {
     }
     void Close(){++closes;mapping=false;}
     void UpdateEpoch(uint64_t epoch){++updates;updatedEpoch=epoch;}
+    bool Copy(ID3D11DeviceContext*,ID3D11Texture2D*,uint64_t,int,bool,
+              IDXGIKeyedMutex*,vrfusion::CaptureDeviceLossObservation<HRESULT>* loss){
+        assert(loss);++copies;loss->Reset();loss->Observe(copyResult);return copied;
+    }
 };
 struct CaptureLossFixture {
     std::atomic<bool> m_running{true};
@@ -1304,6 +1317,8 @@ struct CaptureLossFixture {
     uint32_t m_width=2160,m_height=1080,m_format=28;
     FakeCaptureDevice* m_pDevice=nullptr;FakeCaptureTexture* m_pStagingTex[2]={};
     FakeNativeProducer m_native;
+    ID3D11DeviceContext* m_pContext=nullptr;
+    PhoneSceneRate m_nativeRate;
     bool nativeAllowed=true;
     int nativeRetires=0;
     bool NativeAllowed()const{return nativeAllowed;}
@@ -1317,7 +1332,7 @@ struct CaptureLossFixture {
         });probe.join();
         ++nativeRetires;m_native.Close();
     }
-''' + capture_device_loss + capture_present + capture_staging + capture_native_init + r'''
+''' + capture_device_loss + capture_present + capture_staging + capture_native_init + capture_native_copy + r'''
 };
 
 static void testCaptureDeviceLossRetirement(){
@@ -1412,6 +1427,38 @@ static void testNativeInitDeviceLossEvidence(){
     }
 }
 
+static void testNativeCopyDeviceLossEvidence(){
+    ID3D11DeviceContext ctx;ID3D11Texture2D source;IDXGIKeyedMutex key;
+    CaptureLossFixture c;c.m_pContext=&ctx;c.m_native.mapping=true;
+    g_nativePublished=0;g_nativeDrops=0;g_nativeSceneUs=0;g_nativeSceneFpsMilli=-1;g_nativeSceneEpoch=0;
+    c.m_native.copyResult=258; // ordinary ring WAIT_TIMEOUT
+    assert(!c.PublishNative(&source,2,true,&key)&&c.m_running&&c.m_native.mapping);
+    assert(c.nativeRetires==0&&c.m_native.copies==1&&g_nativeDrops==1&&g_nativePublished==0&&!g_nativeSceneUs);
+    c.m_native.copyResult=invalidCall; // generic failure remains a drop, not diagnosed loss
+    assert(!c.PublishNative(&source,2)&&c.m_running&&g_nativeDrops==2&&c.nativeRetires==0);
+    c.m_native.copyResult=0;c.m_native.copied=true;
+    assert(c.PublishNative(&source,2)&&c.m_running&&g_nativePublished==1&&g_nativeDrops==2);
+    assert(g_nativeSceneEpoch==2&&g_nativeSceneUs==PhonePipeNowUs());
+    assert(c.m_phoneGate.Set(PhoneFrameGate::Reason::Presence,true));
+    assert(c.PublishNative(nullptr,3)&&g_nativePublished==2&&g_nativeDrops==2);
+    assert(!g_nativeSceneUs&&g_nativeSceneFpsMilli==-1); // ordinary black parity
+
+    for(HRESULT failure:{removed,hung,reset}){
+        // Both normal and standby callers share the exact PublishNative path.
+        for(bool black:{false,true}){
+            CaptureLossFixture f;f.m_pContext=&ctx;f.m_native.mapping=true;
+            if(black)assert(f.m_phoneGate.Set(PhoneFrameGate::Reason::Presence,true));
+            g_kinectCamCv.notifications=0;g_nativePublished=7;g_nativeDrops=4;
+            g_nativeSceneUs=900;g_nativeSceneFpsMilli=120000;
+            f.m_native.copyResult=failure;
+            assert(!f.PublishNative(black?nullptr:&source,black?3:2));
+            assert(!f.m_running&&f.nativeRetires==1&&f.m_native.copies==1&&f.m_native.closes==1);
+            assert(g_nativeDrops==5&&g_nativePublished==7&&!g_nativeSceneUs&&g_nativeSceneFpsMilli==-1);
+            assert(!f.m_frameBuffer&&!f.m_readyEpoch&&!f.m_native.mapping);
+        }
+    }
+}
+
 static void testSynchronizedTimerAndWorkerRestart() {
     SynchronizedHandle<int> timer;
     timer.CreateIfEmpty([]{return 17;});
@@ -1464,7 +1511,6 @@ static void testSynchronizedTimerAndWorkerRestart() {
 
 static std::mutex g_imuSessionMutex;
 static vrfusion::ImuSession g_imuSession;
-static std::atomic<int> g_viewportIpdShift{0};
 static int fixtureCameraMode=0;
 static unsigned fixtureResetCount=0;
 // A second thread must not acquire the lease mutex during display mutation.
@@ -2228,6 +2274,7 @@ static void testSdkSmoothingMode() {
 int main() {
     testCaptureDeviceLossRetirement();
     testNativeInitDeviceLossEvidence();
+    testNativeCopyDeviceLossEvidence();
     testSdkSmoothingMode();
     testSdkSmoothingRebase();
     testSdkSmoothingRebaseInferredAndPendingSpike();
@@ -2241,6 +2288,33 @@ int main() {
 '''
 
 class DriverPoseTests(unittest.TestCase):
+    def test_native_copy_device_loss_evidence_wiring(self):
+        producer=(root/"driver_vrfusion/src/gpu_stream_producer.h").read_text(encoding="utf-8")
+        copy=producer[producer.index("    bool Copy(ID3D11DeviceContext* ctx"):]
+        self.assertIn("CaptureDeviceLossObservation<HRESULT>* loss=nullptr",copy)
+        self.assertLess(copy.index("if(loss)loss->Reset();"),copy.index("if(!state||"))
+        self.assertIn("if(loss)loss->Observe(result);return result;",copy)
+        self.assertEqual(copy.count("observed("),9)
+        self.assertEqual(copy.count("observed(mutexes[i]->ReleaseSync(0))"),4)
+        self.assertIn("HRESULT hr=observed(mutexes[i]->AcquireSync(0,0));\n            if(hr==WAIT_TIMEOUT)continue;\n            if(hr!=S_OK){Stop();return false;}",copy)
+        self.assertIn("observed(source->QueryInterface(IID_PPV_ARGS(&queriedSourceKey)))",copy)
+        self.assertIn("else if(qhr!=E_NOINTERFACE){observed(mutexes[i]->ReleaseSync(0));Stop();return false;}",copy)
+        self.assertIn("hr=observed(sourceKey->AcquireSync(0,0));",copy)
+        self.assertIn("if(observed(mutexes[i]->ReleaseSync(0))!=S_OK || hr!=WAIT_TIMEOUT)Stop();",copy)
+        self.assertIn("if(sourceKey&&observed(sourceKey->ReleaseSync(0))!=S_OK){observed(mutexes[i]->ReleaseSync(0));Stop();return false;}",copy)
+        self.assertIn("observed(mutexes[i]->ReleaseSync(0));return false;",copy)
+        self.assertLess(copy.index("ctx->Flush();"),copy.index("observed(sourceKey->ReleaseSync(0))"))
+        self.assertLess(copy.index("Store64(&slot.seq,++sequence)"),copy.index("if(observed(mutexes[i]->ReleaseSync(1))!=S_OK){Stop();return false;}"))
+        self.assertLess(copy.index("if(observed(mutexes[i]->ReleaseSync(1))!=S_OK){Stop();return false;}"),copy.index("InterlockedIncrement64(&state->published)"))
+        self.assertNotIn("GetDeviceRemovedReason",copy)
+        self.assertNotIn("observed(ctx->",copy)
+        self.assertLess(capture_native_copy.index("m_native.Copy("),capture_native_copy.index("g_nativeDrops.fetch_add("))
+        self.assertLess(capture_native_copy.index("g_nativeDrops.fetch_add("),capture_native_copy.index("RetireCaptureDeviceLoss(loss.First())"))
+        self.assertLess(capture_native_copy.index("RetireCaptureDeviceLoss(loss.First())"),capture_native_copy.index("g_nativePublished.fetch_add("))
+        capture=section("    void ThreadProc()", "    bool CreateStagingTextures()")
+        self.assertIn("if(PublishNative(nullptr,liveEpoch))m_nativeGate.BlackPublished(nowMs);\n                    }\n                    if(!m_running)break;\n                    continue;",capture)
+        self.assertIn("PublishNative(pSharedTex,curEpoch,sharedKeyChecked,pSharedKeyed);\n                            }\n                            if(!m_running)break;\n                            continue;",capture)
+
     def test_native_init_device_loss_evidence_wiring(self):
         producer=(root/"driver_vrfusion/src/gpu_stream_producer.h").read_text(encoding="utf-8")
         init=producer[producer.index("    bool Init(ID3D11Device* device"):producer.index("    void Stop()")]

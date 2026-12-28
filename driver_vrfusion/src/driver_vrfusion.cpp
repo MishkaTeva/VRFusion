@@ -374,8 +374,13 @@ private:
         }
     }
     bool PublishNative(ID3D11Texture2D* source,uint64_t epoch,bool sourceKeyChecked=false,IDXGIKeyedMutex* sourceKey=nullptr) {
-        if(!m_native.Copy(m_pContext,source,epoch,g_viewportIpdShift.load(),sourceKeyChecked,sourceKey)){
-            g_nativeDrops.fetch_add(1,std::memory_order_relaxed);return false;
+        vrfusion::CaptureDeviceLossObservation<HRESULT> loss;
+        if(!m_native.Copy(m_pContext,source,epoch,g_viewportIpdShift.load(),sourceKeyChecked,sourceKey,&loss)){
+            g_nativeDrops.fetch_add(1,std::memory_order_relaxed);
+            // Copy has finished the original key/cleanup path. A generic
+            // drop is not device loss; only its exact observed HRESULT is.
+            if(loss.First()!=HRESULT{})RetireCaptureDeviceLoss(loss.First());
+            return false;
         }
         g_nativePublished.fetch_add(1,std::memory_order_relaxed);
         if(m_phoneGate.Epoch()!=epoch || (epoch&1)) {
@@ -546,6 +551,7 @@ private:
                     if(m_nativeGate.BlackDue(nowMs)&&m_phoneGate.Epoch()==liveEpoch) {
                         if(PublishNative(nullptr,liveEpoch))m_nativeGate.BlackPublished(nowMs);
                     }
+                    if(!m_running)break;
                     continue;
                 }
                 if(m_nativeGate.InputStale(nowMs))RetireNative("awake frame input timeout >1000ms");
@@ -623,6 +629,7 @@ private:
                                 m_nativeGate.RecordSceneInput(curEpoch,GetTickCount64());
                                 PublishNative(pSharedTex,curEpoch,sharedKeyChecked,pSharedKeyed);
                             }
+                            if(!m_running)break;
                             continue; // Stale epoch, busy ring or source = drop; no CPU staging.
                         }
                     }
