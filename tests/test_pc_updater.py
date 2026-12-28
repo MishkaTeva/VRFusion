@@ -54,13 +54,13 @@ class InstallerTests(unittest.TestCase):
     def snapshot(self):
         return {p.relative_to(self.root).as_posix():p.read_bytes() for p in self.root.rglob("*") if p.is_file()}
 
-    def archive(self, extra=(), missing=None, version=b"2.2.1"):
+    def archive(self, extra=(), missing=None, version=b"2.2.1", dest=None, prefix="new:"):
         expected = {}
-        with zipfile.ZipFile(self.zip, "w", zipfile.ZIP_DEFLATED) as z:
+        with zipfile.ZipFile(dest or self.zip, "w", zipfile.ZIP_DEFLATED) as z:
             for rel in PAYLOAD:
                 if rel == missing:
                     continue
-                data = version if rel == VERSION else ("new:"+rel).encode()
+                data = version if rel == VERSION else (prefix+rel).encode()
                 expected[rel] = data
                 z.writestr(rel, data)
             with warnings.catch_warnings():
@@ -399,6 +399,62 @@ Write-Output 'WAIT_STATES_OK'
     def test_wrong_digest_is_rejected(self):
         self.archive()
         self.assert_rejected(self.execute(sha="0"*64),"SHA-256 mismatch")
+
+    def test_hash_and_extraction_use_same_read_handle(self):
+        expected=self.archive()
+        sha=hashlib.sha256(self.zip.read_bytes()).hexdigest()
+        # A different valid archive has the same exact allowlist and release
+        # version, so schema/version validation alone cannot detect this swap.
+        alternative=self.stage/"replacement.zip"
+        changed=self.archive(dest=alternative,prefix="replacement:")
+        self.assertNotEqual(changed,expected)
+        self.assertNotEqual(hashlib.sha256(alternative.read_bytes()).hexdigest(),sha)
+        # Attempt actual Windows Replace immediately after the verified digest,
+        # before seeking/opening ZipArchive. The same read handle must deny
+        # replacement, and the original verified bytes must be installed.
+        needle="$zipStream.Position=0"
+        self.assertEqual(SCRIPT.count(needle),1)
+        script=SCRIPT.replace(needle,r"""
+    $replaceDenied=$false
+    try{[IO.File]::Replace((Join-Path $stage 'replacement.zip'),$zip,(Join-Path $stage 'replacement.bak'))}
+    catch{$replaceDenied=$true}
+    if(-not $replaceDenied){throw 'synthetic replacement was not denied'}
+    Write-Output 'SYNTHETIC_REPLACEMENT_DENIED'
+    """+needle)
+        result=self.execute(script,sha=sha)
+        self.assertEqual(result.returncode,0,result.stdout)
+        self.assertIn("SYNTHETIC_REPLACEMENT_DENIED",result.stdout)
+        self.assertIn("UPDATE_OK",result.stdout)
+        self.assertEqual(self.snapshot(),self.original|expected)
+        self.assertFalse(self.stage.exists())
+
+    def test_existing_write_handle_refuses_before_mutation_even_if_it_shares_reads(self):
+        self.archive()
+        sha=hashlib.sha256(self.zip.read_bytes()).hexdigest()
+        k32=ctypes.WinDLL("kernel32",use_last_error=True)
+        k32.CreateFileW.argtypes=[wintypes.LPCWSTR,wintypes.DWORD,wintypes.DWORD,ctypes.c_void_p,
+            wintypes.DWORD,wintypes.DWORD,wintypes.HANDLE]
+        k32.CreateFileW.restype=wintypes.HANDLE
+        k32.CloseHandle.argtypes=[wintypes.HANDLE]
+        # The existing writer allows read/write/delete sharing. It is the
+        # installer's reciprocal FileShare.Read that must refuse the writer.
+        lock=k32.CreateFileW(str(self.zip),0x40000000,7,None,3,0,None)
+        self.assertNotEqual(lock,ctypes.c_void_p(-1).value)
+        try:
+            result=self.execute(sha=sha)
+        finally:
+            k32.CloseHandle(lock)
+        self.assertNotEqual(result.returncode,0,result.stdout)
+        self.assertIn("UPDATE_FAILED",result.stdout)
+        self.assertNotIn("UPDATE_OK",result.stdout)
+        self.assertNotIn("RECOVERY_REQUIRED",result.stdout)
+        self.assertEqual(self.snapshot(),self.original)
+        # A held external handle can defer best-effort stage removal; never
+        # require deletion while it is held. TemporaryDirectory owns cleanup.
+
+    def test_empty_archive_refuses_opened_size(self):
+        self.zip.write_bytes(b"")
+        self.assert_rejected(self.execute(),"ZIP size exceeds limit")
 
     def test_mid_commit_failure_rolls_back_first_real_replacement(self):
         self.archive()

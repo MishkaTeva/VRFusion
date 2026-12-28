@@ -856,11 +856,10 @@ function Assert-PlainPath([string]$path){
     $item=Get-Item -LiteralPath $path -Force -ErrorAction Stop
     if(($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0){throw 'Reparse point is not supported by the updater.'}
 }
-function Get-ZipSha([string]$path){
+function Get-ZipSha([IO.Stream]$stream){
     $h=[Security.Cryptography.SHA256]::Create()
-    $f=[IO.File]::OpenRead($path)
-    try{[BitConverter]::ToString($h.ComputeHash($f)).Replace('-','').ToLowerInvariant()}
-    finally{$f.Dispose();$h.Dispose()}
+    try{[BitConverter]::ToString($h.ComputeHash($stream)).Replace('-','').ToLowerInvariant()}
+    finally{$h.Dispose()}
 }
 __VRFUSION_SESSION_GUARD__
 function Assert-Portable([string]$root,[string]$exe){
@@ -932,8 +931,16 @@ try{
     $sessionLocks=Enter-UpdateLocks $root
     $allowRestart=$true
     Assert-NoVr
+    # Hash and extract the same opened archive. A later path lookup would
+    # permit replacement between verification and extraction. Deny ordinary
+    # writers and delete/rename sharing until extraction has finished.
+    $zipStream=[IO.File]::Open($zip,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read)
+    try{
+    # Match the Rust download limit on the actual opened file.
+    if($zipStream.Length -lt 1 -or $zipStream.Length -gt 200MB){throw 'ZIP size exceeds limit.'}
     if($ExpectedSha -notmatch '\A[0-9a-f]{64}\z' -or
-       (Get-ZipSha $zip) -ine $ExpectedSha){throw 'ZIP SHA-256 mismatch.'}
+       (Get-ZipSha $zipStream) -ine $ExpectedSha){throw 'ZIP SHA-256 mismatch.'}
+    $zipStream.Position=0
     if($ExpectedVersion.Length -gt 31 -or $ExpectedVersion -notmatch '\A(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\z'){throw 'Invalid expected release version.'}
     foreach($part in $ExpectedVersion.Split('.')){
         [int]$value=0
@@ -941,8 +948,8 @@ try{
             throw 'Invalid expected release version.'
         }
     }
-    Add-Type -AssemblyName System.IO.Compression.FileSystem
-    $z=[IO.Compression.ZipFile]::OpenRead($zip)
+    Add-Type -AssemblyName System.IO.Compression
+    $z=[IO.Compression.ZipArchive]::new($zipStream,[IO.Compression.ZipArchiveMode]::Read,$true)
     try{
         $entries=New-Object 'System.Collections.Generic.Dictionary[string,object]' ([StringComparer]::Ordinal)
         $total=0L
@@ -1009,6 +1016,7 @@ try{
             }finally{$out.Dispose()}
         }
     }finally{$z.Dispose()}
+    }finally{$zipStream.Dispose()}
     Assert-NoVr
     foreach($j in $journal){
         Assert-NoVr
