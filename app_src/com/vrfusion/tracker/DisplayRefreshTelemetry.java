@@ -17,27 +17,58 @@ final class DisplayRefreshTelemetry {
      * a display/power event invalidating an in-flight read prevents its publication. */
     static final class TimedCache<T> {
         private final long ttlMs;
-        private long generation,sampledAt,nextRead,publishedRead;
+        private long generation,sampledAt,nextRead,publishedRead,lastNow=-1;
         private T value;
         TimedCache(long ttlMs){if(ttlMs<=0)throw new IllegalArgumentException("TTL");this.ttlMs=ttlMs;}
         synchronized void invalidate(){generation++;value=null;}
+        // Called only under this monitor. A clock discontinuity retires both
+        // cached evidence and in-flight reads; a new observation can recover.
+        private boolean observeNow(long now){
+            if(now<0||(lastNow>=0&&now<lastNow)){
+                invalidate();lastNow=now<0?-1:now;return false;
+            }
+            lastNow=now;return true;
+        }
+        private boolean fresh(long start,long now){return start>=0&&now>=start&&now-start<ttlMs;}
         T get(LongSupplier clock,Supplier<T> read){
             for(int attempt=0;attempt<2;attempt++){
-                final long epoch,ticket,now;
+                final long epoch,ticket,start;
                 synchronized(this){
-                    now=clock.getAsLong(); // sample again on an invalidation retry
-                    if(value!=null&&now<sampledAt)return null;
-                    if(value!=null&&now-sampledAt<ttlMs)return value;
+                    start=clock.getAsLong(); // sample again on an invalidation retry
+                    if(!observeNow(start))return null;
+                    if(value!=null&&fresh(sampledAt,start))return value;
                     epoch=generation;ticket=++nextRead;
                 }
                 T observed=read.get();
                 synchronized(this){
+                    final long finished=clock.getAsLong();
+                    if(!observeNow(finished))return null;
                     if(epoch!=generation)continue; // one fresh read after an invalidation, never livelock
-                    if(ticket<publishedRead)return value; // even equal-ms calls retain the newer read
-                    publishedRead=ticket;value=observed;sampledAt=now;return value;
+                    if(ticket<publishedRead)return fresh(sampledAt,finished)?value:null;
+                    // Time spent in the vendor read consumes its own TTL. Even
+                    // an expired newer completion fences any older read.
+                    publishedRead=ticket;sampledAt=start;
+                    value=fresh(start,finished)?observed:null;return value;
                 }
             }
             return null;
+        }
+        // No registered display listener: do not reuse any cached capability.
+        // Preserve the single vendor call, but fence invalidation and elapsed time.
+        T getUncached(LongSupplier clock,Supplier<T> read){
+            final long epoch,ticket,start;
+            synchronized(this){
+                start=clock.getAsLong();
+                if(!observeNow(start))return null;
+                epoch=generation;ticket=++nextRead;
+            }
+            T observed=read.get();
+            synchronized(this){
+                final long finished=clock.getAsLong();
+                if(!observeNow(finished)||epoch!=generation||ticket<publishedRead)return null;
+                publishedRead=ticket;sampledAt=start;value=null;
+                return fresh(start,finished)?observed:null;
+            }
         }
     }
 

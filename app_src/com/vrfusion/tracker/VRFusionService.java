@@ -247,10 +247,13 @@ public class VRFusionService extends Service implements SensorEventListener {
         @Override public void onDisplayChanged(int id){invalidate(id);}
     };
     private DisplayCapabilitySnapshot displayCapabilities(){
+        if(activeService!=this)return DisplayCapabilitySnapshot.UNKNOWN;
+        final boolean cached=displayCacheEnabled;
         java.util.function.Supplier<DisplayCapabilitySnapshot> read=()->new DisplayCapabilitySnapshot(
                 displayCapabilityStatus(this),AndroidHdrCapabilities.displayTypes(this));
-        DisplayCapabilitySnapshot value=displayCacheEnabled?displayCapabilityCache.get(SystemClock::elapsedRealtime,read):read.get();
-        return value==null?DisplayCapabilitySnapshot.UNKNOWN:value;
+        DisplayCapabilitySnapshot value=cached?displayCapabilityCache.get(SystemClock::elapsedRealtime,read)
+                :displayCapabilityCache.getUncached(SystemClock::elapsedRealtime,read);
+        return value==null||activeService!=this||cached!=displayCacheEnabled?DisplayCapabilitySnapshot.UNKNOWN:value;
     }
     private volatile DisplayRefreshTelemetry.DriverDisplayState driverDisplayState;
     private volatile long driverDisplayAtMs;

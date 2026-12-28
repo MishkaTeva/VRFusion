@@ -43,6 +43,57 @@ public final class DisplayRefreshTelemetryTest {
         if(reads[0]!=2)throw new AssertionError("expected one retry");
         equal("retry",cache.get(()->5199L,()->"premature-expiry"));
         equal("updated",cache.get(()->5200L,()->"updated"));
+        // The entire vendor observation is bounded from request-start, not
+        // from the time a delayed callback finally hands its result back.
+        DisplayRefreshTelemetry.TimedCache<String> bounded=new DisplayRefreshTelemetry.TimedCache<>(1000);
+        long[] ticks={0L};
+        equal("zero",bounded.get(()->ticks[0],()->"zero"));
+        ticks[0]=1000L;
+        equal("999",bounded.get(()->ticks[0],()->{ticks[0]=1999L;return "999";}));
+        ticks[0]=2000L;reads[0]=0;
+        if(bounded.get(()->ticks[0],()->{reads[0]++;ticks[0]=3000L;return "expired";})!=null||reads[0]!=1)
+            throw new AssertionError("expired vendor result returned or retried");
+        equal("new",bounded.get(()->ticks[0],()->"new"));
+        bounded.invalidate();ticks[0]=4000L;
+        if(bounded.get(()->ticks[0],()->{ticks[0]=3999L;return "backward";})!=null)
+            throw new AssertionError("backward completion published");
+        equal("recovered",bounded.get(()->ticks[0],()->"recovered"));
+        ticks[0]=-1L;reads[0]=0;
+        if(bounded.get(()->ticks[0],()->{reads[0]++;return "invalid";})!=null||reads[0]!=0)
+            throw new AssertionError("negative clock read vendor/cache");
+        ticks[0]=0L;equal("reset",bounded.get(()->ticks[0],()->"reset"));
+
+        bounded.invalidate();ticks[0]=5000L;
+        if(bounded.get(()->ticks[0],()->{
+            ticks[0]=5001L;equal("newer",bounded.get(()->ticks[0],()->"newer"));
+            ticks[0]=6001L;return "older";
+        })!=null)throw new AssertionError("older read returned expired newer value");
+        equal("fresh",bounded.get(()->ticks[0],()->"fresh"));
+        bounded.invalidate();ticks[0]=7000L;
+        if(bounded.get(()->ticks[0],()->{
+            ticks[0]=7001L;
+            if(bounded.get(()->ticks[0],()->{ticks[0]=8001L;return "expired newer";})!=null)
+                throw new AssertionError("expired newer result accepted");
+            return "older";
+        })!=null)throw new AssertionError("older result resurrected after expired newer completion");
+        equal("fresh again",bounded.get(()->ticks[0],()->"fresh again"));
+
+        bounded.invalidate();ticks[0]=9000L;
+        reads[0]=0;
+        equal("uncached",bounded.getUncached(()->ticks[0],()->{reads[0]++;ticks[0]=9999L;return "uncached";}));
+        equal("uncached again",bounded.getUncached(()->ticks[0],()->{reads[0]++;return "uncached again";}));
+        if(reads[0]!=2)throw new AssertionError("uncached read reused a capability");
+        ticks[0]=10000L;reads[0]=0;
+        if(bounded.getUncached(()->ticks[0],()->{reads[0]++;ticks[0]=11000L;return "expired";})!=null||reads[0]!=1)
+            throw new AssertionError("uncached expired read returned or retried");
+        if(bounded.getUncached(()->ticks[0],()->{bounded.invalidate();return "retired";})!=null)
+            throw new AssertionError("uncached invalidated read returned");
+        if(bounded.getUncached(()->ticks[0],()->{
+            equal("newest",bounded.getUncached(()->ticks[0],()->"newest"));return "old";
+        })!=null)throw new AssertionError("uncached stale ticket returned");
+        if(bounded.getUncached(()->ticks[0],()->{ticks[0]--;return "backward";})!=null)
+            throw new AssertionError("uncached backward clock accepted");
+        equal("recovered uncached",bounded.getUncached(()->ticks[0],()->"recovered uncached"));
         Locale prior = Locale.getDefault();
         try {
             Locale.setDefault(Locale.GERMANY);
