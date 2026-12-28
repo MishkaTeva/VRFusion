@@ -1889,10 +1889,16 @@ mod tests {
             ready_tx.send(()).unwrap();
             let mut delayed=accept();
             expect_command(&mut delayed,b"HELLO_V2\n");
-            // Never acknowledge HELLO. Verify that socket's EOF independently;
-            // waiting for its FIN first must not consume the fresh STAT budget.
+            // Never acknowledge HELLO. Verify the abandoned socket closes
+            // independently; waiting for its close must not consume the fresh
+            // STAT budget. Windows may report a reset instead of a FIN here.
             let closed=thread::spawn(move || {
-                let mut end=[0u8;1];assert_eq!(delayed.read(&mut end).unwrap(),0);
+                let mut end=[0u8;1];
+                match delayed.read(&mut end) {
+                    Ok(0)=>{},
+                    Err(e) if e.kind()==std::io::ErrorKind::ConnectionReset=>{},
+                    result=>panic!("expected abandoned HELLO close without further bytes: {result:?}"),
+                }
             });
             let mut fresh=accept();
             expect_command(&mut fresh,b"GET_STAT\n");
@@ -1903,7 +1909,12 @@ mod tests {
         });
         ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
         let mut tcp=PhoneTcp::default();let now=Instant::now();
-        assert!(tcp.query_at(address,&ProbeCancel::default(),now).is_some());
+        let mut attempts=0;
+        assert!(tcp.query_at_with_connect(address,&ProbeCancel::default(),now,|addr,deadline,cancel|{
+            attempts+=1;
+            connect_checked(addr,deadline,cancel)
+        }).is_some());
+        assert_eq!(attempts,2); // one HELLO connection, one fresh STAT connection
         assert!(tcp.live.is_none());
         assert_eq!(tcp.hello_after,Some(now+Duration::from_secs(4)));
         worker.join().unwrap();
