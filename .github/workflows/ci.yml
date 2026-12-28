@@ -267,7 +267,7 @@ jobs:
 
     - name: Test Rust telemetry and radar without SteamVR
       run: |
-        for module in vrfusion_ui/src/telemetry.rs vrfusion_overlay/src/radar.rs vrfusion_ui/src/lan_discovery.rs; do
+        for module in vrfusion_ui/src/telemetry.rs vrfusion_overlay/src/radar.rs vrfusion_ui/src/lan_discovery.rs vrfusion_ui/src/stick_calibration.rs; do
           printf '#[path = "%s/%s"]\nmod tested;\n' "$PWD" "$module" > "$RUNNER_TEMP/fixture.rs"
           rustc --edition=2021 --test "$RUNNER_TEMP/fixture.rs" -o "$RUNNER_TEMP/vrfusion-rust-fixture"
           "$RUNNER_TEMP/vrfusion-rust-fixture"

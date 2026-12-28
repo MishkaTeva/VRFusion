@@ -38,6 +38,8 @@ mod fbt_desktop;
 mod kinect_select;
 mod kinect_diag;
 mod pad_route;
+#[cfg(test)]
+mod stick_calibration;
 mod stage_telemetry;
 mod decoder_activity;
 mod diagnostic;
