@@ -126,7 +126,7 @@ void ProtocolAndGates() {
     const std::string get=std::string("GET_KINECT_SENSORS ")+nonce,select=std::string("SELECT_KINECT ")+nonce+" "+e1+" 2";
     assert(ParseDriverCommand(get).Is(K::GET_KINECT_SENSORS)&&ParseDriverCommand(get).loopbackOnly);
     assert(ParseDriverCommand(select).Is(K::SELECT_KINECT)&&ParseDriverCommand(select).loopbackOnly);
-    KinectSelectionCommand req;assert(ParseKinectSensorSelect(select.substr(14),req));
+    KinectSelectionCommand req;assert(ParseKinectSensorSelect(std::string_view(select).substr(14),req));
     assert(FormatKinectSelection(req,KinectSelectResult::Queued)==std::string("KINECT_SELECT_V1:")+nonce+","+e1+",QUEUED");
     for(auto bad:{get+" ",get+"\n",get+std::string("\0x",2),get+"0",std::string("GET_KINECT_SENSORS 0000000000000000"),
         select+" 1",select+"0",select+std::string("\0",1),select.substr(0,select.size()-1)+"0",select.substr(0,select.size()-1)+"9",
