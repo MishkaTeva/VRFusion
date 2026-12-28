@@ -2198,7 +2198,8 @@ static RadarTelemetrySnapshot ReadRadarTelemetry(uint64_t now) {
     RadarTelemetrySnapshot sample;
     {
         std::lock_guard<std::mutex> lock(g_radarStateMutex);
-        if(g_kinectSelectedActive.load()&&g_lastRadarFloorSampleMs) {
+        if(g_running.load()&&g_kinectSelectedActive.load()&&
+            vrfusion::RadarSampleFresh(g_lastRadarFloorSampleMs,now,vrfusion::kMaxFloorAgeMs)) {
             sample.floorAgeMs=vrfusion::FloorSampleAgeMs(g_lastRadarFloorSampleMs,now);
             sample.floorDistM=vrfusion::CameraToFloorMeters(g_radarFloorPlane);
             sample.floorSideDeg=vrfusion::FloorSideTiltDegrees(g_radarFloorPlane);
@@ -2206,20 +2207,23 @@ static RadarTelemetrySnapshot ReadRadarTelemetry(uint64_t now) {
     }
     {
         std::lock_guard<std::mutex> lock(g_obstacleSampleMutex);
-        if(g_kinectSelectedActive.load()) {
-            if(g_kinectTracking.load()&&sample.floorAgeMs<=vrfusion::kMaxFloorAgeMs) {
+        if(g_running.load()&&g_kinectSelectedActive.load()) {
+            if(g_kinectTracking.load()&&sample.floorAgeMs<vrfusion::kMaxFloorAgeMs&&
+                vrfusion::RadarSampleFresh(g_lastObstacleSampleMs,now,vrfusion::kMaxFloorAgeMs)) {
                 sample.obstacleDist=g_nearestObstacleDist;
                 sample.obstacleAgeMs=vrfusion::FloorSampleAgeMs(g_lastObstacleSampleMs,now);
             }
-            sample.depthCoverageAgeMs=vrfusion::FloorSampleAgeMs(g_lastDepthCoverageMs,now);
-            memcpy(sample.depthCoverage,g_depthCoverage,sizeof(sample.depthCoverage));
-            memcpy(sample.depthCoverage3x3,g_depthCoverage3x3,sizeof(sample.depthCoverage3x3));
-            sample.depthLowEdgeBits=g_depthLowEdgeBits;
+            if(vrfusion::RadarSampleFresh(g_lastDepthCoverageMs,now,vrfusion::kMaxFloorAgeMs)) {
+                sample.depthCoverageAgeMs=vrfusion::FloorSampleAgeMs(g_lastDepthCoverageMs,now);
+                memcpy(sample.depthCoverage,g_depthCoverage,sizeof(sample.depthCoverage));
+                memcpy(sample.depthCoverage3x3,g_depthCoverage3x3,sizeof(sample.depthCoverage3x3));
+                sample.depthLowEdgeBits=g_depthLowEdgeBits;
+            }
         }
     }
     // A selected retirement may race the separate sample-lock observations.
     // Never return the old sensor/body data after observing that retirement.
-    if(!g_kinectSelectedActive.load())return {};
+    if(!g_running.load()||!g_kinectSelectedActive.load())return {};
     if(!g_kinectTracking.load()) {
         sample.obstacleDist=99.0f;sample.obstacleAgeMs=vrfusion::kUnknownFloorAgeMs;
     }
@@ -2953,7 +2957,8 @@ static void KinectThread() {
     int tiltDownFrames = 0;
     int lostFrames = 0;
     uint64_t lastTrackedBodyMs = 0;
-    uint64_t lastMeasuredRadarHeadMs = 0;
+    uint64_t lastMeasuredRadarHeadMs = 0, lastRadarHeadFloorMs = 0;
+    float lastRadarHeadPlane[4]{};
     bool lastRadarMirror=false; float lastRadarCenterZ=0.f;
     vrfusion::RadarSkeleton radarSkeleton;
     vrfusion::KinectHeadMotion headMotion;
@@ -3007,6 +3012,7 @@ static void KinectThread() {
 
     float s_lastFloorPlane[4] = { 0.0f, 1.0f, 0.0f, 1.0f };
     bool s_hasLastFloor = false;
+    uint64_t lastMeasuredFloorMs = 0;
     auto s_lastTiltTime = std::chrono::steady_clock::now();
     bool s_isFacingBack = false;
     bool s_prevFacingBack = false;
@@ -3097,7 +3103,8 @@ static void KinectThread() {
                     // Kinect estimates its floor even when no person is tracked.
                     std::lock_guard<std::mutex> rlk(g_radarStateMutex);
                     memcpy(g_radarFloorPlane, s_lastFloorPlane, sizeof(g_radarFloorPlane));
-                    g_lastRadarFloorSampleMs = GetTickCount64();
+                    lastMeasuredFloorMs = skeletonSampleMs;
+                    g_lastRadarFloorSampleMs = skeletonSampleMs;
                 }
                 const auto floorBasis=vrfusion::KinectFloorBasis::FromPlane(s_hasLastFloor?s_lastFloorPlane:nullptr);
                 const bool mirror=g_kinectMirror.load();
@@ -3525,7 +3532,10 @@ static void KinectThread() {
 
                         const bool headMeasured = HasMeasuredHeadPosition(st_head == NUI_SKELETON_POSITION_TRACKED, hx, hy, hz);
                         if (headMeasured) {
-                            lastMeasuredRadarHeadMs = GetTickCount64(); lastRadarMirror=mirror; lastRadarCenterZ=frameCenterZ;
+                            lastMeasuredRadarHeadMs = skeletonSampleMs; lastRadarMirror=mirror; lastRadarCenterZ=frameCenterZ;
+                            // Remember exactly the measured plane used to project this head.
+                            lastRadarHeadFloorMs = floorBasis.measured ? lastMeasuredFloorMs : 0;
+                            memcpy(lastRadarHeadPlane, s_lastFloorPlane, sizeof(lastRadarHeadPlane));
                             // Store physical floor-relative heights so FLOOR CLOSE matches the unshifted depth grid.
                             radarSkeleton.Observe({hx, hy - heightOffset, hz}, {lhx, lhy - heightOffset, lhz},
                                 st_lhand == NUI_SKELETON_POSITION_TRACKED, {rhx, rhy - heightOffset, rhz},
@@ -3786,6 +3796,7 @@ static void KinectThread() {
             WaitForSingleObject(hDepthEvent, 0) == WAIT_OBJECT_0) {
             NUI_IMAGE_FRAME imgFrame{};
             if (SafeGetImageFrame(sensor, hDepthStream, &imgFrame)) {
+                const uint64_t depthSampleMs = GetTickCount64();
                 INuiFrameTexture* pTex = imgFrame.pFrameTexture;
                 if (pTex) {
                     NUI_LOCKED_RECT lockedRect{};
@@ -3797,27 +3808,40 @@ static void KinectThread() {
                             // Build VFRadarPacket
                             VFRadarPacket rp{};
                             memcpy(rp.magic, "VFRD", 4);
-                            rp.seq = ++radarSeq;
                             rp.gridW = 64;
                             rp.gridH = 64;
                             rp.minObstacleDist = 99.0f;
                             rp.tiltDeg = (float)g_kinectTiltAngle.load();
-                            rp.kinectTracking = (g_kinectTracking &&
-                                KinectObservationFresh(lastMeasuredRadarHeadMs, GetTickCount64(), 250)) ? 1 : 0;
                             bool radarImuAlive = false;
                             (void)ImuPacketAgeMs(radarImuAlive);
                             rp.imuAlive = radarImuAlive ? 1 : 0;
 
                             float fp[4];
-                            bool floorFresh;
+                            uint64_t gridFloorMs;
                             {
                                 std::lock_guard<std::mutex> rlk(g_radarStateMutex);
-                                floorFresh = vrfusion::FloorSampleAgeMs(g_lastRadarFloorSampleMs, GetTickCount64())
-                                    <= vrfusion::kMaxFloorAgeMs;
+                                gridFloorMs = g_lastRadarFloorSampleMs;
                                 memcpy(fp, g_radarFloorPlane, sizeof(fp));
                             }
-                            // Keep depth/camera I/O alive without publishing a usable pose without a current plane.
-                            if (!floorFresh) rp.kinectTracking = 0;
+                            const auto radarBasis=vrfusion::KinectFloorBasis::FromPlane(fp);
+                            const bool radarMirror=g_kinectMirror.load();
+                            const float curCenterZ = g_kinectCenterZ.load();
+                            float centerZ = (curCenterZ > 0.1f) ? curCenterZ : 2.0f;
+                            const bool matchingHeadBasis=lastRadarHeadFloorMs==gridFloorMs &&
+                                std::equal(lastRadarHeadPlane,lastRadarHeadPlane+4,fp) &&
+                                radarMirror==lastRadarMirror && centerZ==lastRadarCenterZ;
+                            const auto evidenceAt=[&](uint64_t now,bool hasGridData,bool validHeadHeight) {
+                                const float currentRawCenterZ=g_kinectCenterZ.load();
+                                const float currentCenterZ=currentRawCenterZ>0.1f?currentRawCenterZ:2.0f;
+                                return vrfusion::EvaluateRadarEvidence(now,depthSampleMs,gridFloorMs,
+                                    lastMeasuredRadarHeadMs,lastRadarHeadFloorMs,
+                                    g_running.load()&&g_kinectSelectedActive.load(),
+                                    g_kinectMirror.load()==radarMirror&&currentCenterZ==centerZ,
+                                    radarBasis.measured,matchingHeadBasis,g_kinectTracking.load(),hasGridData,validHeadHeight);
+                            };
+                            const auto initialEvidence=evidenceAt(GetTickCount64(),false,false);
+                            const bool floorFresh=initialEvidence.grid;
+                            rp.kinectTracking=initialEvidence.tracking?1:0;
                             if (!rp.kinectTracking) radarSkeleton.ClearHands();
                             const auto& hp = radarSkeleton.head;
                             const auto& lp = radarSkeleton.left;
@@ -3826,13 +3850,6 @@ static void KinectThread() {
                             rp.lhandX = lp[0]; rp.lhandY = lp[1]; rp.lhandZ = lp[2];
                             rp.rhandX = rhp[0]; rp.rhandY = rhp[1]; rp.rhandZ = rhp[2];
                             rp.floorY = hp[1];
-
-                            const auto radarBasis=vrfusion::KinectFloorBasis::FromPlane(floorFresh?fp:nullptr);
-                            if(!radarBasis.measured) {floorFresh=false;rp.kinectTracking=0;}
-                            const bool radarMirror=g_kinectMirror.load();
-                            const float curCenterZ = g_kinectCenterZ.load();
-                            float centerZ = (curCenterZ > 0.1f) ? curCenterZ : 2.0f;
-                            if(radarMirror!=lastRadarMirror || std::abs(centerZ-lastRadarCenterZ)>.001f) rp.kinectTracking=0;
 
                             float minDistSq = 99.0f * 99.0f;
                             bool hasGridData = false;
@@ -3885,20 +3902,44 @@ static void KinectThread() {
 
                             rp.minObstacleDist = (minDistSq < 9000.0f) ? std::sqrt(minDistSq) : 99.0f;
 
+                            vrfusion::RadarEvidence published;
+                            const bool validHeadHeight=std::isfinite(rp.headY)&&rp.headY>0.1f;
                             {
                                 std::lock_guard<std::mutex> lk(g_obstacleSampleMutex);
-                                g_nearestObstacleDist = rp.minObstacleDist;
-                                g_lastDepthCoverageMs = GetTickCount64();
-                                for (int i = 0; i < 3; ++i) g_depthCoverage[i] = coverage.Percent(i);
-                                for (int i = 0; i < 9; ++i) g_depthCoverage3x3[i] = coverage3x3.Percent(i);
-                                g_depthLowEdgeBits = coverage3x3.LowCoverageEdgeBits();
-                                g_lastObstacleSampleMs = (rp.kinectTracking && hasGridData
-                                    && std::isfinite(rp.headY) && rp.headY > 0.1f) ? GetTickCount64() : 0;
+                                published=evidenceAt(GetTickCount64(),hasGridData,validHeadHeight);
+                                // Final authorization cannot create evidence that was not computed.
+                                published.grid=published.grid&&floorFresh;
+                                published.tracking=published.tracking&&published.grid&&rp.kinectTracking;
+                                if(!published.tracking)published.obstacleStamp=0;
+                                if(!published.grid)std::fill_n(rp.grid,64*64,uint8_t{0});
+                                if(!published.tracking) {
+                                    rp.kinectTracking=0;
+                                    rp.headX=rp.headY=rp.headZ=rp.floorY=0.f;
+                                    rp.lhandX=rp.lhandY=rp.lhandZ=0.f;
+                                    rp.rhandX=rp.rhandY=rp.rhandZ=0.f;
+                                }
+                                if(!published.obstacleStamp) {
+                                    rp.minObstacleDist=99.f;rp.nearestObsX=rp.nearestObsZ=0.f;
+                                }
+                                g_nearestObstacleDist=rp.minObstacleDist;
+                                g_lastObstacleSampleMs=published.obstacleStamp;
+                                g_lastDepthCoverageMs=published.coverage?depthSampleMs:0;
+                                for (int i = 0; i < 3; ++i) g_depthCoverage[i] = published.coverage?coverage.Percent(i):-1;
+                                for (int i = 0; i < 9; ++i) g_depthCoverage3x3[i] = published.coverage?coverage3x3.Percent(i):-1;
+                                g_depthLowEdgeBits=published.coverage?coverage3x3.LowCoverageEdgeBits():0;
                             }
-                            if (radarSock != INVALID_SOCKET) {
-                                sendto(radarSock, (const char*)&rp, sizeof(rp), 0, (sockaddr*)&radarDest, sizeof(radarDest));
+                            // No lock over UDP/SDK. If evidence expires between publication
+                            // and send, withhold this packet; an entered send cannot be recalled.
+                            const auto sendEvidence=evidenceAt(GetTickCount64(),hasGridData,validHeadHeight);
+                            if(published.coverage&&sendEvidence.coverage&&
+                                (!published.grid||sendEvidence.grid)&&(!published.tracking||sendEvidence.tracking)&&
+                                (!published.obstacleStamp||sendEvidence.obstacleStamp==published.obstacleStamp)) {
+                                rp.seq=++radarSeq;
+                                if (radarSock != INVALID_SOCKET) {
+                                    sendto(radarSock, (const char*)&rp, sizeof(rp), 0, (sockaddr*)&radarDest, sizeof(radarDest));
+                                }
+                                lastRadarSend = nowRadar;
                             }
-                            lastRadarSend = nowRadar;
                         }
                         if (depthPreview) {
                             auto slot = acquireCamSlot();
@@ -4527,7 +4568,7 @@ static void DriverCommandThread() {
                         + ";FBT_LIMITS=" + std::to_string(g_fbtAuto.fit.limited)
                         + ";FBT_ERRORS_PM=" + vrfusion::FormatFbtProfile(g_fbtAuto.fit.errors);
                     {
-                        const bool depthGridFresh = depthCoverageAgeMs >= 0 && depthCoverageAgeMs <= vrfusion::kMaxFloorAgeMs;
+                        const bool depthGridFresh = depthCoverageAgeMs >= 0 && depthCoverageAgeMs < vrfusion::kMaxFloorAgeMs;
                         reply += ";DEPTH_GRID9=";
                         for (int i = 0; i < 9; ++i) {
                             if (i > 0) reply += ',';

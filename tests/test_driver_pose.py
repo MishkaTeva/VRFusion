@@ -522,7 +522,20 @@ static void testRadarLifecycleRetirement() {
     assert(g_depthLowEdgeBits==0);
     fill();sample=ReadRadarTelemetry(now+1);
     assert(sample.floorAgeMs==1&&sample.obstacleAgeMs==1&&sample.depthCoverageAgeMs==1);
-    RetireRadarSensorSamples();g_kinectSelectedActive=false;g_kinectTracking=false;
+    sample=ReadRadarTelemetry(now+999);
+    assert(sample.floorAgeMs==999&&sample.obstacleAgeMs==999&&sample.depthCoverageAgeMs==999);
+    sample=ReadRadarTelemetry(now+1000);
+    assert(sample.floorAgeMs==vrfusion::kUnknownFloorAgeMs&&sample.obstacleAgeMs==vrfusion::kUnknownFloorAgeMs&&sample.depthCoverageAgeMs==vrfusion::kUnknownFloorAgeMs);
+    assert(sample.floorDistM==0&&sample.obstacleDist==99&&sample.depthCoverage[0]==-1&&sample.depthCoverage3x3[8]==-1&&sample.depthLowEdgeBits==0);
+    // Depth is independent of valid floor or body; a measured zero is not unknown.
+    g_lastRadarFloorSampleMs=0;g_kinectTracking=false;g_depthCoverage[0]=0;g_depthCoverage3x3[8]=0;
+    sample=ReadRadarTelemetry(now+1);
+    assert(sample.floorAgeMs==vrfusion::kUnknownFloorAgeMs&&sample.obstacleAgeMs==vrfusion::kUnknownFloorAgeMs&&sample.depthCoverageAgeMs==1&&sample.depthCoverage[0]==0&&sample.depthCoverage3x3[8]==0);
+    fill();sample=ReadRadarTelemetry(now-1);
+    assert(sample.floorAgeMs==vrfusion::kUnknownFloorAgeMs&&sample.obstacleAgeMs==vrfusion::kUnknownFloorAgeMs&&sample.depthCoverageAgeMs==vrfusion::kUnknownFloorAgeMs);
+    g_running=false;sample=ReadRadarTelemetry(now);
+    assert(sample.floorAgeMs==vrfusion::kUnknownFloorAgeMs&&sample.obstacleAgeMs==vrfusion::kUnknownFloorAgeMs&&sample.depthCoverageAgeMs==vrfusion::kUnknownFloorAgeMs);
+    g_running=true;RetireRadarSensorSamples();g_kinectSelectedActive=false;g_kinectTracking=false;
 }
 
 static void testKinectSilenceExpiresWithoutEmptyFrames() {
@@ -2120,6 +2133,27 @@ class DriverPoseTests(unittest.TestCase):
         self.assertIn("RetireRadarObstacleSample();", kinect)
         self.assertEqual(kinect.count("RetireRadarSensorSamples();"),2)
         self.assertIn("ReadRadarTelemetry(GetTickCount64())", command)
+        self.assertIn("g_lastRadarFloorSampleMs = skeletonSampleMs;",kinect)
+        self.assertIn("lastMeasuredRadarHeadMs = skeletonSampleMs;",kinect)
+        self.assertIn("lastRadarHeadFloorMs = floorBasis.measured ? lastMeasuredFloorMs : 0;",kinect)
+        self.assertLess(kinect.index("const uint64_t skeletonSampleMs=GetTickCount64();"),kinect.index("SafeSmoothSkeleton(sensor"))
+        radar=kinect[kinect.index("if (SafeGetImageFrame(sensor, hDepthStream, &imgFrame))"):kinect.index("if ((activeMode == 1 || activeMode == 4)")]
+        self.assertLess(radar.index("const uint64_t depthSampleMs = GetTickCount64();"),radar.index("pTex->LockRect"))
+        self.assertIn("gridFloorMs = g_lastRadarFloorSampleMs;",radar)
+        self.assertIn("std::equal(lastRadarHeadPlane,lastRadarHeadPlane+4,fp)",radar)
+        self.assertIn("lastMeasuredRadarHeadMs,lastRadarHeadFloorMs",radar)
+        self.assertIn("g_running.load()&&g_kinectSelectedActive.load()",radar)
+        self.assertIn("g_kinectMirror.load()==radarMirror&&currentCenterZ==centerZ",radar)
+        self.assertLess(radar.index("for (int dy = 0;"),radar.index("published=evidenceAt(GetTickCount64()"))
+        self.assertIn("g_lastDepthCoverageMs=published.coverage?depthSampleMs:0;",radar)
+        self.assertIn("g_lastObstacleSampleMs=published.obstacleStamp;",radar)
+        self.assertIn("if(!published.grid)std::fill_n(rp.grid",radar)
+        self.assertIn("rp.headX=rp.headY=rp.headZ=rp.floorY=0.f;",radar)
+        self.assertIn("rp.minObstacleDist=99.f;rp.nearestObsX=rp.nearestObsZ=0.f;",radar)
+        self.assertLess(radar.index("const auto sendEvidence=evidenceAt(GetTickCount64()"),radar.index("published.coverage&&sendEvidence.coverage"))
+        self.assertLess(radar.index("published.coverage&&sendEvidence.coverage"),radar.index("sendto(radarSock"))
+        self.assertIn("(!published.obstacleStamp||sendEvidence.obstacleStamp==published.obstacleStamp)",radar)
+
         provider=section("class CVRFusionServerDriver", "void Cleanup() override")
         self.assertIn("RetireRadarSensorSamples();",provider)
         self.assertIn("if (skeletonWait == WAIT_FAILED) Sleep(40);", kinect)

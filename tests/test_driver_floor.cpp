@@ -327,6 +327,42 @@ int main() {
         assert((bits & vrfusion::DepthCoverageGrid3x3::kRightLow) != 0);
         assert(grid.RowCoveragePercent(2) == 0 && grid.ColCoveragePercent(2) == 0);
     }
+    // Actual host receipt time, not scan completion, controls publication.
+    {
+        using vrfusion::EvaluateRadarEvidence;
+        constexpr uint64_t now=2000;
+        const auto check=[&](uint64_t depth,uint64_t floor,uint64_t head,uint64_t headFloor,
+                             bool active=true,bool projection=true,bool measured=true,bool basis=true,
+                             bool tracked=true,bool grid=true,bool height=true) {
+            return EvaluateRadarEvidence(now,depth,floor,head,headFloor,active,projection,measured,basis,tracked,grid,height);
+        };
+        auto e=check(1900,1001,1751,1001);
+        assert(e.coverage&&e.grid&&e.tracking&&e.obstacleStamp==1001);
+        e=check(1001,1900,1950,1900);assert(e.obstacleStamp==1001);
+        e=check(1900,1000,1950,1000);assert(e.coverage&&!e.grid&&!e.tracking&&!e.obstacleStamp);
+        e=check(1000,1900,1950,1900);assert(!e.coverage&&!e.grid&&!e.tracking&&!e.obstacleStamp);
+        e=check(1900,1750,1750,1750);assert(e.coverage&&e.grid&&!e.tracking&&!e.obstacleStamp);
+        e=check(1900,1751,1751,1751);assert(e.tracking&&e.obstacleStamp==1751);
+        for (auto bad : {uint64_t{0},now+1}) {
+            e=check(bad,1900,1950,1900);assert(!e.coverage&&!e.grid&&!e.tracking&&!e.obstacleStamp);
+            e=check(1900,bad,1950,bad);assert(e.coverage&&!e.grid&&!e.tracking&&!e.obstacleStamp);
+            e=check(1900,1900,bad,1900);assert(e.coverage&&e.grid&&!e.tracking&&!e.obstacleStamp);
+        }
+        e=check(1900,1950,1900,1950);assert(e.grid&&!e.tracking&&!e.obstacleStamp); // plane newer than head
+        e=check(1900,1900,1950,1899);assert(e.grid&&!e.tracking&&!e.obstacleStamp); // different basis receipt
+        e=check(1900,1900,1950,1900,true,true,true,false);assert(e.grid&&!e.tracking&&!e.obstacleStamp); // same tick, different plane
+        e=check(1900,1900,1950,1900,false);assert(!e.coverage&&!e.grid&&!e.tracking&&!e.obstacleStamp);
+        e=check(1900,1900,1950,1900,true,false);assert(e.coverage&&!e.grid&&!e.tracking&&!e.obstacleStamp);
+        e=check(1900,1900,1950,1900,true,true,false);assert(e.coverage&&!e.grid&&!e.tracking&&!e.obstacleStamp);
+        e=check(1900,1900,1950,1900,true,true,true,true,false);assert(e.coverage&&e.grid&&!e.tracking&&!e.obstacleStamp);
+        e=check(1900,1900,1950,1900,true,true,true,true,true,false);assert(e.coverage&&e.grid&&e.tracking&&!e.obstacleStamp);
+        e=check(1900,1900,1950,1900,true,true,true,true,true,true,false);assert(e.tracking&&!e.obstacleStamp);
+        // Same immutable observations can be eligible before a delayed scan,
+        // then expire before publication. No processing-time renewal.
+        const auto early=EvaluateRadarEvidence(1999,1900,1750,1750,1750,true,true,true,true,true,true,true);
+        const auto late=EvaluateRadarEvidence(2000,1900,1750,1750,1750,true,true,true,true,true,true,true);
+        assert(early.obstacleStamp==1750&&late.coverage&&late.grid&&!late.tracking&&!late.obstacleStamp);
+    }
     static_assert(vrfusion::FloorSampleAgeMs(50, 1050) == vrfusion::kMaxFloorAgeMs);
     static_assert(vrfusion::FloorSampleAgeMs(0, 100) == vrfusion::kUnknownFloorAgeMs);
     static_assert(vrfusion::FloorSampleAgeMs(150, 100) == vrfusion::kUnknownFloorAgeMs);

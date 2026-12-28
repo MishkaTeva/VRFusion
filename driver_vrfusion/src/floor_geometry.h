@@ -15,6 +15,33 @@ constexpr int FloorSampleAgeMs(std::uint64_t sample, std::uint64_t now) {
         ? static_cast<int>(now - sample) : kUnknownFloorAgeMs;
 }
 
+// Host SDK-receipt evidence, not sensor exposure or display time. Use the same
+// strict one-second boundary as the UI; a head is eligible only below 250 ms.
+constexpr bool RadarSampleFresh(std::uint64_t sample, std::uint64_t now, std::uint64_t limit) {
+    return sample != 0 && now >= sample && now - sample < limit;
+}
+struct RadarEvidence {
+    bool coverage = false, grid = false, tracking = false;
+    std::uint64_t obstacleStamp = 0;
+};
+constexpr RadarEvidence EvaluateRadarEvidence(std::uint64_t now, std::uint64_t depth,
+    std::uint64_t floor, std::uint64_t head, std::uint64_t headFloor,
+    bool active, bool projectionCurrent, bool measuredPlane, bool matchingHeadBasis,
+    bool bodyTracked, bool hasGridData, bool validHeadHeight) {
+    RadarEvidence result;
+    result.coverage = active && RadarSampleFresh(depth, now, kMaxFloorAgeMs);
+    result.grid = result.coverage && projectionCurrent && measuredPlane &&
+        RadarSampleFresh(floor, now, kMaxFloorAgeMs);
+    result.tracking = result.grid && bodyTracked && matchingHeadBasis &&
+        headFloor == floor && headFloor <= head &&
+        RadarSampleFresh(headFloor, now, kMaxFloorAgeMs) && RadarSampleFresh(head, now, 250);
+    if (result.tracking && hasGridData && validHeadHeight) {
+        result.obstacleStamp = depth < floor ? depth : floor;
+        if (head < result.obstacleStamp) result.obstacleStamp = head;
+    }
+    return result;
+}
+
 // The equivalent equation with all coefficients negated describes the same plane.
 inline bool NormalizeKinectFloor(float a, float b, float c, float d, float (&plane)[4]) {
     const double norm = std::sqrt(double(a)*a + double(b)*b + double(c)*c);
