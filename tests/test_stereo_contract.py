@@ -159,12 +159,12 @@ class HudContractTest(unittest.TestCase):
         self.assertIn("previous.setKeepScreenAwake(false)", self.method("makeCurrentActivity"))
         self.assertLess(self.method("makeCurrentActivity").index("previous.setKeepScreenAwake(false)"),
                         self.method("makeCurrentActivity").index("activeMainActivity=this"))
-        for name in ("updateVRHud", "onResume", "stopVideoReceiver", "videoStopHandled", "explicitVideoStart"):
+        for name in ("updateVRHud", "onResume", "stopVideoReceiver", "videoStopHandled", "videoLocalStopAcknowledged", "explicitVideoStart"):
             self.assertIn("reconcileKeepScreenAwake()", self.method(name), name)
         focus = java_block(self.java, r"(?m)^    public void onWindowFocusChanged\s*\([^)]*\)")
         self.assertIn("reconcileKeepScreenAwake()", focus)
         manual_stop = self.method("toggleTrackingService")
-        self.assertLess(manual_stop.index("VIDEO_REQUESTS.manualStop("), manual_stop.index("stopVideoReceiver()"))
+        self.assertLess(manual_stop.index("VIDEO_REQUESTS.localManualStop("), manual_stop.index("stopVideoReceiver()"))
         pc_stop = self.method("pcSessionVideoStopped")
         self.assertLess(pc_stop.index("VIDEO_REQUESTS.manualStop("), pc_stop.index("stopVideoReceiver()"))
 
@@ -276,7 +276,7 @@ class HudContractTest(unittest.TestCase):
         preview = java_block(self.java, r"class\s+CalibrationPreview\s+extends\s+View")
         self.assertIn("if(!hasWindowFocus)clearOwnAlignment();", preview)
         dialog = self.method("showSettingsDialog")
-        self.assertIn("dialog.setOnDismissListener(d->{panel.clearCodecAdvertisementView();panel.hideAlignment();", dialog)
+        self.assertIn("dialog.setOnDismissListener(d->{panel.clearCodecAdvertisementView();panel.clearCodecDoctorView();panel.hideAlignment();", dialog)
         self.assertIn("panel.hideAlignment();view.setPadding(l,t,r,b);", dialog)
         self.assertIn("alignmentVisible=false;", self.method("hideAlignment"))
 

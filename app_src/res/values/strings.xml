@@ -241,4 +241,15 @@
     <string name="codec_advertisement_display_hlg">HLG</string>
     <string name="codec_advertisement_display_hdr10plus">HDR10+</string>
     <string name="codec_advertisement_display_other">Other reported HDR types</string>
+    <string name="codec_doctor_readback_title">Codec test: local AVC readback</string>
+    <string name="codec_doctor_readback_hint">After a confirmed local Stop, read five synthetic H.264 frames using a private image reader on a supported hardware decoder. No camera, microphone, network or display test. This is not a frame-rate or streaming benchmark.</string>
+    <string name="codec_doctor_readback_start">Read 5 test frames</string>
+    <string name="codec_doctor_readback_cancel">Cancel</string>
+    <string name="codec_doctor_readback_idle">Requires an acknowledged local Stop and a free decoder.</string>
+    <string name="codec_doctor_readback_running">Reading synthetic frames…</string>
+    <string name="codec_doctor_readback_cancelled">Cancelled; the decoder remains reserved until released.</string>
+    <string name="codec_doctor_readback_unknown">Readback unavailable or not established.</string>
+    <string name="codec_doctor_readback_pass">Readback matched all %1$d synthetic frames.</string>
+    <string name="codec_doctor_readback_mismatch">Readback mismatch or decoder error; matched %1$d frames.</string>
+    <string name="codec_doctor_readback_timeout">Readback timed out; matched %1$d frames.</string>
 </resources>

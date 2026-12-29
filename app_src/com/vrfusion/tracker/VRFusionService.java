@@ -755,7 +755,7 @@ public class VRFusionService extends Service implements SensorEventListener {
                 return pcTrackingLease.isPcOwned()?START_NOT_STICKY:START_STICKY;
             }
             stopTracking();
-            MainActivity.videoStopHandled(stopToken);
+            MainActivity.videoLocalStopAcknowledged(stopToken);
             stopSelfResult(startId);
             return START_NOT_STICKY;
         } else if (ACTION_RECENTER.equals(action)) {
@@ -851,6 +851,9 @@ public class VRFusionService extends Service implements SensorEventListener {
                 stopAudioSession();
             }
         }
+        // A newly accepted tracking start takes priority over a readback
+        // diagnostic before foreground setup or asynchronous name resolution.
+        MainActivity.trackingStartAccepted();
         // Keep the existing destination when a repeated start omits it.
         if (!safeStartTrackingForeground(buildNotification(uiStrings.get(R.string.notification_starting, displayAddress, imuPort)), false)) {
             if (!isRunning) {

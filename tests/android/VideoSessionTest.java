@@ -870,6 +870,14 @@ public final class VideoSessionTest {
         check(r.acceptedStart() && r.localStopReceipt()==null,"accepted Start retires receipt");
         VideoSession.Requests.LocalStopReceipt second=confirmedLocalStop(r,7000);
         check(second!=first,"new local receipt identity");
+        r.revokeDiagnosticAuthority();
+        check(r.localStopReceipt()==null && !r.wanted(),"accepted service start revokes diagnostic authority without reviving video");
+        long pending=r.localManualStop(7000);
+        r.revokeDiagnosticAuthority();
+        check(r.pending(pending) && !r.confirmLocalStop(pending,7001) && !r.wanted(),
+                "accepted service start retires pending local authority without changing Stop order");
+        r.stopHandled(pending);
+        confirmedLocalStop(r,7001);
         long pc=r.manualStop(7001);
         r.stopHandled(pc);
         check(r.localStopReceipt()==null && !r.confirmLocalStop(pc,7001),"PC Stop retires local receipt");

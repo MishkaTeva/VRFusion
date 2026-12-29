@@ -241,4 +241,15 @@
     <string name="codec_advertisement_display_hlg">HLG</string>
     <string name="codec_advertisement_display_hdr10plus">HDR10+</string>
     <string name="codec_advertisement_display_other">Другие заявленные HDR-типы</string>
+    <string name="codec_doctor_readback_title">Проверка кодека: локальное чтение AVC</string>
+    <string name="codec_doctor_readback_hint">После подтверждённой локальной остановки проверяются пять искусственных кадров H.264 через отдельный ImageReader на поддерживаемом аппаратном декодере. Без камеры, микрофона, сети и проверки дисплея. Это не тест частоты кадров или передачи видео.</string>
+    <string name="codec_doctor_readback_start">Проверить 5 кадров</string>
+    <string name="codec_doctor_readback_cancel">Отмена</string>
+    <string name="codec_doctor_readback_idle">Нужны подтверждённая локальная остановка и свободный декодер.</string>
+    <string name="codec_doctor_readback_running">Чтение тестовых кадров…</string>
+    <string name="codec_doctor_readback_cancelled">Отменено; декодер остаётся занятым до его освобождения.</string>
+    <string name="codec_doctor_readback_unknown">Чтение недоступно или не подтверждено.</string>
+    <string name="codec_doctor_readback_pass">Все тестовые кадры совпали: %1$d.</string>
+    <string name="codec_doctor_readback_mismatch">Несовпадение или ошибка декодера; совпало кадров: %1$d.</string>
+    <string name="codec_doctor_readback_timeout">Время проверки истекло; совпало кадров: %1$d.</string>
 </resources>

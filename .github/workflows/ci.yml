@@ -83,7 +83,9 @@ jobs:
       run: python -B tests/test_phone_tracking_lease.py
 
     - name: Test cross-component square stereo contract
-      run: python -B tests/test_stereo_contract.py
+      run: |
+        python -B tests/test_stereo_contract.py
+        python -B tests/test_codec_doctor_runtime_wiring.py
 
     - name: Test adaptive refresh parser and rate debounce
       run: python -B tests/test_adaptive_refresh_contract.py
@@ -276,6 +278,7 @@ jobs:
     - name: Test driver math and haptic adapter without hardware
       run: |
         python -B tests/test_stereo_contract.py
+        python -B tests/test_codec_doctor_runtime_wiring.py
         python -B tests/test_adaptive_refresh_contract.py
         python -B tests/test_driver_pose.py
         python -B tests/test_vrchat_fbt_audit.py
@@ -460,6 +463,8 @@ jobs:
           app_src/com/vrfusion/tracker/CodecDoctorProbePolicy.java \
           app_src/com/vrfusion/tracker/CodecDoctorRun.java \
           app_src/com/vrfusion/tracker/CodecDoctorAvcFixture.java \
+          app_src/com/vrfusion/tracker/CodecDoctorReadback.java \
+          app_src/com/vrfusion/tracker/CodecDoctorDiagnosticFlight.java \
           app_src/com/vrfusion/tracker/DecoderActivity.java \
           app_src/com/vrfusion/tracker/PowerDiagnostics.java \
           app_src/com/vrfusion/tracker/SensorRateTransition.java \
@@ -502,6 +507,8 @@ jobs:
         java -cp "$classes" com.vrfusion.tracker.CodecDoctorProbePolicyTest
         java -cp "$classes" com.vrfusion.tracker.CodecDoctorRunTest
         java -cp "$classes" com.vrfusion.tracker.CodecDoctorAvcFixtureTest
+        java -cp "$classes" com.vrfusion.tracker.CodecDoctorReadbackTest
+        java -cp "$classes" com.vrfusion.tracker.CodecDoctorDiagnosticFlightTest
         java -cp "$classes" com.vrfusion.tracker.DecoderActivityTest
         java -cp "$classes" com.vrfusion.tracker.LocalThermalDecoderTest
         java -cp "$classes" com.vrfusion.tracker.PowerDiagnosticsTest

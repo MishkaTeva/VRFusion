@@ -357,6 +357,10 @@ abstract class VideoSession {
             localStopReceipt=null;
         }
 
+        // An accepted tracking start invalidates diagnostic authority before
+        // asynchronous resolution without changing existing video intent order.
+        void revokeDiagnosticAuthority() { retireLocalStop(); }
+
         boolean wanted() { return wanted; }
         void restore(boolean saved) { if (!initialized) { wanted = saved; initialized = true; } }
         long manualStop(long now) {
@@ -552,10 +556,13 @@ abstract class VideoSession {
         }
         enum DiagnosticRelease { STALE, PENDING, RETIRED, QUARANTINED }
 
+        synchronized boolean diagnosticAvailable() {
+            return !quarantined && active==null && wanted==null && diagnostic==null;
+        }
+
         /** Main-looper caller validates visible/local scope separately. */
         synchronized DiagnosticLease tryReserveDiagnostic(Requests requests,Requests.LocalStopReceipt receipt) {
-            if (quarantined || active!=null || wanted!=null || diagnostic!=null
-                    || requests==null || receipt==null || requests.localStopReceipt()!=receipt) return null;
+            if (!diagnosticAvailable() || requests==null || receipt==null || requests.localStopReceipt()!=receipt) return null;
             diagnostic=new DiagnosticLease(receipt);
             return diagnostic;
         }

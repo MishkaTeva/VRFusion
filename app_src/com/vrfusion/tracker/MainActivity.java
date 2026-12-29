@@ -97,6 +97,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     // also a generation token; the process gate survives overlapping Activity instances.
     private static final VideoSession.Gate VIDEO = new VideoSession.Gate();
     private static final VideoSession.Requests VIDEO_REQUESTS = new VideoSession.Requests();
+    private static final CodecDoctorDiagnosticFlight CODEC_DOCTOR_FLIGHT =
+            new CodecDoctorDiagnosticFlight(VIDEO,SystemClock::elapsedRealtime);
     static final String EXTRA_VIDEO_STOP = "com.vrfusion.tracker.VIDEO_STOP_TOKEN";
     private SurfaceHolder videoHolder;
     private Surface renderSurface;
@@ -842,6 +844,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         wakeStillnessDimmer();
         clearVideoOutputNotice();
         cancelLocalProximityDiagnostic();
+        cancelCodecDoctorReadback();
         cameraDialog = picker;
         picker.setOnDismissListener(dialog -> {
             if (cameraDialog == picker) cameraDialog = null;
@@ -903,7 +906,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         Intent intent = new Intent(this, VRFusionService.class);
         if (action == ButtonAction.STOP) {
             intent.setAction(VRFusionService.ACTION_STOP);
-            long token = VIDEO_REQUESTS.manualStop(SystemClock.elapsedRealtime());
+            long token = VIDEO_REQUESTS.localManualStop(SystemClock.elapsedRealtime());
             intent.putExtra(EXTRA_VIDEO_STOP, token);
             updateStartButton();
             stopVideoReceiver();
@@ -992,6 +995,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
                 && settingsPanel.proximityScope != null) cancelLocalProximityDiagnostic();
         if (activePeer != 0 || trackingEpoch != null) cancelLocalCodecAdvertisement();
         reconcileLocalCodecAdvertisement();
+        if(settingsPanel!=null)settingsPanel.reconcileCodecDoctor();
         boolean hasVideo = receivingVideo(now);
         boolean hasDecodedVideo = trackingEpoch != null && activePeer != 0 &&
                 activeSession.hasRecentOutputAfter(activePeer, now, trackingEpoch.startedAt);
@@ -1466,6 +1470,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     }
 
     private void manualRecenter() {
+        cancelCodecDoctorReadback();
         wakeStillnessDimmer();
         cancelGyroRestDiagnostic();
         cancelLocalProximityDiagnostic();
@@ -1489,6 +1494,20 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
 
     static boolean isManualStopPending(long token) { return VIDEO_REQUESTS.pending(token); }
 
+    static void trackingStartAccepted() {
+        VIDEO_REQUESTS.revokeDiagnosticAuthority();
+        CODEC_DOCTOR_FLIGHT.cancelCurrent();
+        MainActivity activity=activeMainActivity;
+        if(activity!=null)activity.cancelCodecDoctorReadback();
+    }
+
+    static void videoLocalStopAcknowledged(long token) {
+        if(!VIDEO_REQUESTS.confirmLocalStop(token,SystemClock.elapsedRealtime()))
+            VIDEO_REQUESTS.stopHandled(token);
+        MainActivity activity=activeMainActivity;
+        if(activity!=null){activity.updateStartButton();activity.reconcileKeepScreenAwake();}
+    }
+
     static void videoStopHandled(long token) {
         VIDEO_REQUESTS.stopHandled(token);
         MainActivity activity = activeMainActivity;
@@ -1501,6 +1520,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     /** Invoked on the main looper only after the matching PC tracking
      * lease has been released. No Surface recreate may revive its listener. */
     static void pcSessionVideoStopped() {
+        CODEC_DOCTOR_FLIGHT.cancelCurrent();
         long token = VIDEO_REQUESTS.manualStop(SystemClock.elapsedRealtime());
         MainActivity activity = activeMainActivity;
         if (activity != null) activity.stopVideoReceiver();
@@ -1510,6 +1530,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
 
     static void explicitVideoStart() {
         boolean accepted = VIDEO_REQUESTS.acceptedStart();
+        if(accepted)CODEC_DOCTOR_FLIGHT.cancelCurrent();
         MainActivity activity = activeMainActivity;
         if (activity != null) {
             activity.retireCableTurn();
@@ -1833,7 +1854,13 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         if (settingsPanel != null) settingsPanel.hideAlignment();
     }
 
+    private void cancelCodecDoctorReadback() {
+        if(settingsPanel!=null)settingsPanel.clearCodecDoctorView();
+    }
+
     private void cancelLocalCodecAdvertisement() {
+        // Both local codec probes share these visible-session invalidation edges.
+        cancelCodecDoctorReadback();
         if (settingsPanel != null) settingsPanel.clearCodecAdvertisementView();
     }
 
@@ -2047,6 +2074,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         host.getViewTreeObserver().addOnWindowFocusChangeListener(gyroFocus);
         dialog.setOnDismissListener(d -> {
             panel.clearCodecAdvertisementView();
+            panel.clearCodecDoctorView();
             panel.hideAlignment();
             panel.clearPowerDecoderObservation();
             if (settingsDialog == dialog && settingsPanel == panel) cancelLocalProximityDiagnostic();
@@ -2181,6 +2209,9 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         private ProximityScope proximityScope;
         final Button codecRead, codecCancel;
         final TextView codecReport;
+        final Button codecDoctorRead,codecDoctorCancel;
+        final TextView codecDoctorReport;
+        private CodecDoctorScope codecDoctorScope;
         private CodecAdvertisementScope codecScope;
         private CodecAdvertisementTask codecTask;
         private boolean codecCollecting;
@@ -2378,6 +2409,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             addHint(controls,R.string.power_decoder_hint);
             addHint(controls, R.string.power_diagnostics_hint);
             readPower.setOnClickListener(v -> {
+                if(CODEC_DOCTOR_FLIGHT.busy())return;
+                cancelCodecDoctorReadback();
                 if (!POWER_DIAGNOSTICS_ACTIVE.compareAndSet(false, true)) {
                     powerReport.setText(text(R.string.power_diagnostics_other_busy));
                     return;
@@ -2435,6 +2468,22 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
                 if(settingsPanel!=this||settingsDialog!=dialog||!dialog.isShowing())return;
                 clearCodecAdvertisementView();
                 codecReport.setText(text(R.string.codec_advertisement_cancelled));
+            });
+
+            addSection(controls,R.string.codec_doctor_readback_title);
+            addHint(controls,R.string.codec_doctor_readback_hint);
+            codecDoctorRead=createStyledButton(text(R.string.codec_doctor_readback_start),UI_CARD);
+            codecDoctorCancel=createStyledButton(text(R.string.codec_doctor_readback_cancel),UI_CARD);
+            codecDoctorReport=label(text(R.string.codec_doctor_readback_idle),12,UI_MUTED,false);
+            codecDoctorRead.setEnabled(false);codecDoctorCancel.setEnabled(false);
+            LinearLayout doctorActions=row();
+            addWeighted(doctorActions,codecDoctorRead,1f);addWeighted(doctorActions,codecDoctorCancel,1f);
+            controls.addView(doctorActions);controls.addView(codecDoctorReport);
+            codecDoctorRead.setOnClickListener(v -> beginCodecDoctorReadback());
+            codecDoctorCancel.setOnClickListener(v -> {
+                if(settingsPanel!=this||settingsDialog!=dialog||!dialog.isShowing())return;
+                clearCodecDoctorView();
+                codecDoctorReport.setText(text(R.string.codec_doctor_readback_cancelled));
             });
 
             addSection(controls, R.string.gyro_rest_title);
@@ -2657,6 +2706,97 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             parent.addView(adjustment.layout, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT));
         }
+        private boolean codecDoctorVisibleIdle() {
+            Window window=dialog.getWindow();
+            return android.os.Looper.myLooper()==android.os.Looper.getMainLooper()
+                    &&isAlive(MainActivity.this)&&videoResumed&&settingsPanel==this
+                    &&settingsDialog==dialog&&dialog.isShowing()&&window!=null
+                    &&window.getDecorView().getWindowVisibility()==View.VISIBLE
+                    &&window.getDecorView().hasWindowFocus()&&codecDoctorRead.isShown()
+                    &&codecDoctorRead.getGlobalVisibleRect(new android.graphics.Rect())
+                    &&proximityInteractiveUnlocked()&&cameraDialog==null
+                    &&!VRFusionService.trackingBusy()&&!VIDEO_REQUESTS.wanted()
+                    &&VIDEO_REQUESTS.buttonAction(VRFusionService.isServiceActive)==ButtonAction.START
+                    &&videoWorker==null&&!UPDATES.busy()&&!CODEC_ADVERTISEMENT_FLIGHT.busy()
+                    &&!POWER_DIAGNOSTICS_ACTIVE.get()&&!gyroRestCollecting
+                    &&(gyroRestProbe==null||!gyroRestProbe.running())
+                    &&(localProximityProbe==null||!localProximityProbe.running());
+        }
+
+        private boolean codecDoctorCanBegin() {
+            return codecDoctorVisibleIdle()&&VIDEO_REQUESTS.localStopReceipt()!=null
+                    &&!CODEC_DOCTOR_FLIGHT.busy()&&VIDEO.diagnosticAvailable();
+        }
+
+        private final class CodecDoctorScope {
+            final VideoSession.Requests.LocalStopReceipt receipt=VIDEO_REQUESTS.localStopReceipt();
+            final SurfaceHolder holder=videoHolder;
+            final Surface surface=renderSurface;
+            final CodecDoctorAvcReadback worker=new CodecDoctorAvcReadback();
+            CodecDoctorDiagnosticFlight.Ticket ticket;
+            boolean current() {
+                return codecDoctorScope==this&&codecDoctorVisibleIdle()&&receipt!=null
+                        &&receipt==VIDEO_REQUESTS.localStopReceipt()
+                        &&holder==videoHolder&&surface==renderSurface;
+            }
+        }
+
+        private void beginCodecDoctorReadback() {
+            if(!codecDoctorCanBegin())return;
+            clearCodecDoctorView();
+            CodecDoctorScope scope=new CodecDoctorScope();
+            codecDoctorScope=scope;
+            if(!scope.current()){clearCodecDoctorView();return;}
+            // Sole native entry: explicit readback button, never service or playback callbacks.
+            scope.ticket=CODEC_DOCTOR_FLIGHT.begin(VIDEO_REQUESTS,scope.receipt,scope.worker);
+            if(scope.ticket==null){clearCodecDoctorView();
+                codecDoctorReport.setText(text(R.string.codec_doctor_readback_unknown));return;}
+            codecDoctorReport.setText(text(R.string.codec_doctor_readback_running));
+            reconcileCodecDoctor();
+        }
+
+        void clearCodecDoctorView() {
+            CodecDoctorScope scope=codecDoctorScope;
+            codecDoctorScope=null;
+            if(scope!=null){
+                CODEC_DOCTOR_FLIGHT.cancel(scope.ticket);
+                codecDoctorReport.setText(text(R.string.codec_doctor_readback_idle));
+            }
+            codecDoctorCancel.setEnabled(false);
+        }
+
+        void reconcileCodecDoctor() {
+            CodecDoctorScope scope=codecDoctorScope;
+            long now=SystemClock.elapsedRealtime();
+            if(scope!=null){
+                CodecDoctorDiagnosticFlight.Ticket ticket=scope.ticket;
+                if(!scope.current()||ticket==null||ticket.cancelled()||!ticket.fresh(now)){
+                    clearCodecDoctorView();
+                } else if(ticket.release()!=null){
+                    CodecDoctorAvcReadback.Result result=ticket.deliverable(now)?scope.worker.resultFor(ticket.lease):null;
+                    if(!scope.current()){clearCodecDoctorView();}
+                    else if(result==null||result.startedAt<ticket.startedAt||result.finishedAt<result.startedAt
+                            ||result.finishedAt>now){
+                        clearCodecDoctorView();codecDoctorReport.setText(text(R.string.codec_doctor_readback_unknown));
+                    } else {
+                        int status=R.string.codec_doctor_readback_unknown;
+                        switch(result.status){
+                            case PASS:
+                                if(result.matchedFrames==CodecDoctorAvcFixture.FRAME_COUNT)
+                                    status=R.string.codec_doctor_readback_pass;
+                                break;
+                            case MISMATCH_OR_ERROR:status=R.string.codec_doctor_readback_mismatch;break;
+                            case TIMED_OUT:status=R.string.codec_doctor_readback_timeout;break;
+                            default:break;
+                        }
+                        setTextIfChanged(codecDoctorReport,text(status,result.matchedFrames));
+                    }
+                }
+            }
+            codecDoctorRead.setEnabled(codecDoctorCanBegin());
+            codecDoctorCancel.setEnabled(codecDoctorScope!=null);
+        }
+
         private boolean codecAdvertisementAllowed() {
             Window window=dialog.getWindow();
             VideoWorker worker=videoWorker;
@@ -2667,7 +2807,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
                     &&!VRFusionService.trackingBusy()&&!VIDEO_REQUESTS.wanted()
                     &&VIDEO_REQUESTS.buttonAction(VRFusionService.isServiceActive)==ButtonAction.START
                     &&(worker==null||(currentVideo(worker)&&worker.connectedPeer==0))
-                    &&!VIDEO.isQuarantined()&&!UPDATES.busy();
+                    &&!VIDEO.isQuarantined()&&!UPDATES.busy()&&!CODEC_DOCTOR_FLIGHT.busy();
         }
 
         private final class CodecAdvertisementScope {
@@ -2683,6 +2823,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
 
         private void beginCodecAdvertisement() {
             if(!codecAdvertisementAllowed()||CODEC_ADVERTISEMENT_FLIGHT.busy())return;
+            clearCodecDoctorView();
             clearCodecAdvertisementView();
             CodecAdvertisementScope scope=new CodecAdvertisementScope();
             codecScope=scope;
@@ -2804,7 +2945,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
                     && !VRFusionService.trackingBusy()
                     && VIDEO_REQUESTS.buttonAction(VRFusionService.isServiceActive) == ButtonAction.START
                     && (worker == null || worker.connectedPeer == 0)
-                    && !VIDEO.isQuarantined() && !UPDATES.busy();
+                    && !VIDEO.isQuarantined() && !UPDATES.busy() && !CODEC_DOCTOR_FLIGHT.busy();
         }
 
         private final class GyroRestScope implements AndroidGyroRestProbe.Scope {
@@ -2821,6 +2962,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         private void beginGyroRest() {
             if (!gyroRestAllowed() || gyroRestCollecting
                     || (gyroRestProbe != null && gyroRestProbe.running())) return;
+            clearCodecDoctorView();
             cancelGyroRestDiagnostic();
             cancelLocalProximityDiagnostic();
             GyroRestScope scope = new GyroRestScope();
@@ -2903,7 +3045,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
                     && !VRFusionService.trackingBusy()
                     && VIDEO_REQUESTS.buttonAction(VRFusionService.isServiceActive)==ButtonAction.START
                     && (worker==null || worker.connectedPeer==0)
-                    && !VIDEO.isQuarantined() && !UPDATES.busy()
+                    && !VIDEO.isQuarantined() && !UPDATES.busy() && !CODEC_DOCTOR_FLIGHT.busy()
                     && !gyroRestCollecting && (gyroRestProbe==null || !gyroRestProbe.running());
         }
 
@@ -2920,6 +3062,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
 
         private void beginProximity() {
             if (!proximityAllowed() || (localProximityProbe!=null && localProximityProbe.running())) return;
+            clearCodecDoctorView();
             cancelGyroRestDiagnostic();
             cancelLocalProximityDiagnostic();
             ProximityScope scope=new ProximityScope();
@@ -3044,6 +3187,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             reconcileGyroRest();
             reconcileProximity();
             reconcileCodecAdvertisement();
+            reconcileCodecDoctor();
             refreshing = true;
             livePreview.setEnabled(receivingVideo(SystemClock.elapsedRealtime()));
             if (linkScale.isChecked() != linkRenderScale) linkScale.setChecked(linkRenderScale);
