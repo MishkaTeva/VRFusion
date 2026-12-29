@@ -1009,6 +1009,11 @@ function Read-NativeStageLine($Owner, [string]$Line) {
         $Owner.Epoch=$epoch
         return "VRFUSION_STAGE_EPOCH_V1 $($Owner.Generation) $epoch"
     }
+    if ($Line -cmatch '^GPU_NATIVE_VRAM_V1 pressure=(unknown|normal|elevated|high|over_budget) usage_pm=([0-9]{1,10}) shrink_pm=([0-9]{1,10}) suggest_lower_scale=([01]) suppress_net_blame=([01])$') {
+        $usagePm=[UInt64]0;$shrinkPm=[UInt64]0
+        if (![UInt64]::TryParse($Matches[2],[ref]$usagePm) -or $usagePm -gt [UInt32]::MaxValue -or ![UInt64]::TryParse($Matches[3],[ref]$shrinkPm) -or $shrinkPm -gt [UInt32]::MaxValue) {return}
+        return "VRFUSION_VRAM_V1 $($Owner.Generation) $($Owner.Epoch) $($Matches[1]) $usagePm $shrinkPm $($Matches[4]) $($Matches[5])"
+    }
     if ($Line -cnotmatch '^GPU_NATIVE_STAGE_V1 ([0-9a-f]{1,16}) ([0-9]{1,20}) ([0-9]{1,20}) ([0-9]{1,3}) ([0-9]{1,20}) ([0-9]{1,8}) ([0-9]{1,8}) ([0-9]{1,8}) ([0-9]{1,8})$') {return}
     $groups=@();for($i=1;$i -le 9;$i++){$groups+=($Matches[$i])}
     if ($groups[0] -cne $Owner.Generation) {return}

@@ -1,0 +1,128 @@
+#pragma once
+#include <cstdint>
+
+namespace vrfusion {
+
+// G1: Kinect skeleton priority over optional depth/RGB preview (VRFUSION_IDEAS.md).
+//
+// Standalone pure C++17 header: zero heap, zero Win32/OpenVR/Kinect SDK deps.
+// NEVER throttles skeleton acquisition or pose updates. When skeleton frame
+// processing exceeds the over-budget threshold (12 ms hypothesis), throttles
+// optional auxiliary depth/RGB conversion: 30 Hz -> 15 Hz -> 10 Hz with hysteresis
+// and cooldown so brief spikes do not flap and depth never drops to fake NO DEPTH.
+
+enum class AuxiliaryRateTier : uint8_t {
+    Full30Hz = 0, // Every frame (min interval 0 ms).
+    Half15Hz = 1, // Min interval 66 ms (~15 Hz).
+    Low10Hz = 2,  // Min interval 100 ms (~10 Hz).
+};
+
+class KinectFrameBudget {
+public:
+    static constexpr double kOverBudgetMs = 12.0;
+    static constexpr double kRecoverBudgetMs = 8.0;
+    static constexpr uint32_t kEnterConsecutive = 3;
+    static constexpr uint32_t kRecoverConsecutive = 10;
+    static constexpr uint64_t kEscalateCooldownMs = 1000;
+    static constexpr uint64_t kRecoverCooldownMs = 2000;
+
+    void Reset() noexcept {
+        tier_ = AuxiliaryRateTier::Full30Hz;
+        overStreak_ = 0;
+        okStreak_ = 0;
+        hasTimestamp_ = false;
+        lastTimestampMs_ = 0;
+        lastTransitionMs_ = 0;
+        hasTransition_ = false;
+        lastAuxMs_ = 0;
+        hasAux_ = false;
+    }
+
+    // Observes one completed skeleton processing iteration duration.
+    AuxiliaryRateTier ObserveSkeletonWorkMs(uint64_t nowMs, double workMs) noexcept {
+        if (!(workMs >= 0.0) || workMs > 10000.0) {
+            return tier_; // Ignore NaN/negative/bogus outlier without flapping.
+        }
+        if (hasTimestamp_ && nowMs < lastTimestampMs_) {
+            Reset();
+            return tier_;
+        }
+        if (hasTimestamp_ && nowMs == lastTimestampMs_) {
+            return tier_; // Duplicate timestamp never advances streaks.
+        }
+        hasTimestamp_ = true;
+        lastTimestampMs_ = nowMs;
+
+        if (workMs > kOverBudgetMs) {
+            ++overStreak_;
+            okStreak_ = 0;
+            const bool ready = !hasTransition_ || (nowMs - lastTransitionMs_ >= kEscalateCooldownMs);
+            if (overStreak_ >= kEnterConsecutive && ready && tier_ != AuxiliaryRateTier::Low10Hz) {
+                tier_ = (tier_ == AuxiliaryRateTier::Full30Hz)
+                    ? AuxiliaryRateTier::Half15Hz
+                    : AuxiliaryRateTier::Low10Hz;
+                overStreak_ = 0;
+                lastTransitionMs_ = nowMs;
+                hasTransition_ = true;
+            }
+        } else if (workMs <= kRecoverBudgetMs) {
+            ++okStreak_;
+            overStreak_ = 0;
+            const bool ready = !hasTransition_ || (nowMs - lastTransitionMs_ >= kRecoverCooldownMs);
+            if (okStreak_ >= kRecoverConsecutive && ready && tier_ != AuxiliaryRateTier::Full30Hz) {
+                tier_ = (tier_ == AuxiliaryRateTier::Low10Hz)
+                    ? AuxiliaryRateTier::Half15Hz
+                    : AuxiliaryRateTier::Full30Hz;
+                okStreak_ = 0;
+                lastTransitionMs_ = nowMs;
+                hasTransition_ = true;
+            }
+        } else {
+            // Hysteresis band (8..12 ms): holds current tier cleanly.
+            overStreak_ = 0;
+            okStreak_ = 0;
+        }
+        return tier_;
+    }
+
+    uint64_t MinAuxIntervalMs() const noexcept {
+        switch (tier_) {
+            case AuxiliaryRateTier::Full30Hz: return 0;
+            case AuxiliaryRateTier::Half15Hz: return 66;
+            case AuxiliaryRateTier::Low10Hz: return 100;
+        }
+        return 0;
+    }
+
+    // Gate optional depth-preview / RGB conversion (never gates skeleton!).
+    bool AllowAuxiliary(uint64_t nowMs, bool commit = true) noexcept {
+        if (hasAux_ && nowMs < lastAuxMs_) {
+            hasAux_ = false;
+        }
+        const uint64_t minGap = MinAuxIntervalMs();
+        if (minGap == 0) {
+            if (commit) { lastAuxMs_ = nowMs; hasAux_ = true; }
+            return true;
+        }
+        if (hasAux_ && (nowMs - lastAuxMs_) < minGap) {
+            return false;
+        }
+        if (commit) { lastAuxMs_ = nowMs; hasAux_ = true; }
+        return true;
+    }
+
+    AuxiliaryRateTier Tier() const noexcept { return tier_; }
+
+private:
+    AuxiliaryRateTier tier_ = AuxiliaryRateTier::Full30Hz;
+    uint32_t overStreak_ = 0;
+    uint32_t okStreak_ = 0;
+    bool hasTimestamp_ = false;
+    uint64_t lastTimestampMs_ = 0;
+    uint64_t lastTransitionMs_ = 0;
+    bool hasTransition_ = false;
+    uint64_t lastAuxMs_ = 0;
+    bool hasAux_ = false;
+};
+
+} // namespace vrfusion

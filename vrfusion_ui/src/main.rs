@@ -3976,6 +3976,19 @@ impl VRFusionApp {
                                         for (label,us) in labels.into_iter().zip(stage.us){Self::metric(ui,label,format!("{:.2} ms p95",us as f64/1000.0),Self::INK);}
                                         Self::help(ui,&format!("{}: {}",if en{"Scene samples (last report interval; not end-to-end)" }else{"Кадры сцены (последний интервал; не сквозная задержка)"},stage.count));
                                     }
+                                    if let Some(vram)=self.owned_stages.as_ref().and_then(|owner|owner.vram_snapshot(stage_telemetry::ticks())){
+                                        let (label,tone)=match vram.pressure{
+                                            stage_telemetry::VramPressure::Normal=>(if en{"Normal"}else{"Норма"},Self::INK),
+                                            stage_telemetry::VramPressure::Elevated=>(if en{"Elevated (budget shrink)"}else{"Повышено (сжатие бюджета)"},Self::AMBER),
+                                            stage_telemetry::VramPressure::High=>(if en{"High"}else{"Высокое"},Self::AMBER),
+                                            stage_telemetry::VramPressure::OverBudget=>(if en{"Over budget"}else{"Превышен бюджет"},Self::AMBER),
+                                            stage_telemetry::VramPressure::Unknown=>(if en{"Unknown"}else{"Неизвестно"},Self::MUTED),
+                                        };
+                                        Self::metric(ui,if en{"GPU VRAM pressure (advisory)"}else{"Давление VRAM GPU (совет)"},format!("{label} ({:.1}% / -{:.1}%)",vram.usage_pm as f64/10.0,vram.shrink_pm as f64/10.0),tone);
+                                        if vram.suggest_lower_scale{
+                                            Self::help(ui,if en{"High VRAM pressure: consider lowering render scale before blaming Wi-Fi."}else{"Высокое давление VRAM: сначала проверь масштаб рендера, прежде чем винить Wi-Fi."});
+                                        }
+                                    }
                                 }
                                 if path == Some(FrameDeliveryPath::FFmpeg) {
                                     let (last_write, busy) = st.driver_sample.map(|sample| sample.pipe_timings_at_poll(now)).unwrap_or_default();
@@ -7899,5 +7912,188 @@ mod tests {
         }
         assert!(!dummy_root.exists());
         assert!(lock_unpoisoned(&app.state).last_log.is_none());
+    }
+
+    #[test]
+    fn usb_topology_focus_pending_start_and_tab_switch_retire_fake_worker() {
+        let dummy_root = std::env::temp_dir().join(format!("vrf_usb_ui_{}", std::process::id()));
+        assert!(!dummy_root.exists());
+        let observed = usb_topology::Snapshot::Observed {
+            cameras: 2,
+            problem_cameras: Some(1),
+            problem_codes: Some(usb_topology::ProblemCounts {
+                failed_start_10: 1,
+                disabled_22: 0,
+                failed_post_start_43: 0,
+                other: 0,
+            }),
+            relation: usb_topology::Relation::SharedUpstreamHub,
+            adb_interfaces: Some(1),
+        };
+        for en in [false, true] {
+            let mut app = offline_test_app(&dummy_root);
+            app.preview = false;
+            app.tab = Tab::Kinect;
+            app.audio_scanned = true;
+            // Avoid spawning unrelated VRChat probe while testing H6 gating with !preview.
+            app.vrchat_retry_at = Some(Instant::now() + Duration::from_secs(60));
+            lock_unpoisoned(&app.state).lang_en = en;
+            let ctx = egui::Context::default();
+            let paint_frame = |app: &mut VRFusionApp, focused: bool| {
+                ctx.run(egui::RawInput {
+                    // Tall viewport so the H6 card on Kinect tab is genuinely painted.
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 2400.0))),
+                    focused,
+                    ..Default::default()
+                }, |ctx| app.paint(ctx))
+            };
+            let has_ancestor = |out: &egui::FullOutput| {
+                let needle = Text::UsbTopologyAncestor.get(en);
+                out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text().contains(needle)))
+            };
+
+            // 0. Positive control: valid completion while focused/idle on Kinect tab is stored and rendered.
+            let (tx, cancel, done, worker) = usb_topology_ui::Probe::fake_worker();
+            assert!(app.usb_topology_probe.start_fake_for_test(true, Instant::now(), worker));
+            let _ = paint_frame(&mut app, true);
+            assert!(app.usb_topology_probe.is_busy_for_test() && app.usb_topology_probe.is_admissible_for_test());
+            assert!(!cancel.load(Ordering::Acquire));
+            tx.send(observed).unwrap();
+            done.store(true, Ordering::Release);
+            let out = paint_frame(&mut app, true);
+            assert!(!app.usb_topology_probe.is_busy_for_test());
+            assert_eq!(app.usb_topology_probe.latest_for_test(), Some(observed));
+            assert!(has_ancestor(&out), "positive control must render H6 result for en={en}");
+
+            // 1. Focus loss cancels and suppresses an in-flight fake worker; result never revives.
+            let (tx, cancel, done, worker) = usb_topology_ui::Probe::fake_worker();
+            assert!(app.usb_topology_probe.start_fake_for_test(true, Instant::now(), worker));
+            let _ = paint_frame(&mut app, true);
+            assert!(app.usb_topology_probe.is_busy_for_test() && app.usb_topology_probe.is_admissible_for_test());
+            assert!(!cancel.load(Ordering::Acquire));
+
+            let _ = paint_frame(&mut app, false);
+            assert!(cancel.load(Ordering::Acquire));
+            assert!(app.usb_topology_probe.is_busy_for_test() && !app.usb_topology_probe.is_admissible_for_test());
+            tx.send(observed).unwrap();
+            done.store(true, Ordering::Release);
+            let out = paint_frame(&mut app, true);
+            assert!(!app.usb_topology_probe.is_busy_for_test());
+            assert_eq!(app.usb_topology_probe.latest_for_test(), None);
+            assert!(!has_ancestor(&out), "focus-retired USB result must not revive for en={en}");
+
+            // 2. pending_start_save cancels and suppresses an in-flight fake worker; result never revives.
+            let (tx, cancel, done, worker) = usb_topology_ui::Probe::fake_worker();
+            assert!(app.usb_topology_probe.start_fake_for_test(true, Instant::now(), worker));
+            let _ = paint_frame(&mut app, true);
+            assert!(app.usb_topology_probe.is_admissible_for_test() && !cancel.load(Ordering::Acquire));
+
+            app.pending_start_save = Some((1, PendingStartSave {
+                serial: None,
+                ip: None,
+                audio: audio_ui::Selection::default(),
+                manual_wifi_start: false,
+                audio_clock: None,
+            }));
+            let _ = paint_frame(&mut app, true);
+            assert!(cancel.load(Ordering::Acquire));
+            assert!(app.usb_topology_probe.is_busy_for_test() && !app.usb_topology_probe.is_admissible_for_test());
+            tx.send(observed).unwrap();
+            done.store(true, Ordering::Release);
+            app.pending_start_save = None;
+            let out = paint_frame(&mut app, true);
+            assert!(!app.usb_topology_probe.is_busy_for_test());
+            assert_eq!(app.usb_topology_probe.latest_for_test(), None);
+            assert!(!has_ancestor(&out), "pending_start_save-retired USB result must not revive for en={en}");
+
+            // 3. Tab switch Kinect -> Dashboard -> Kinect cancels and suppresses an in-flight fake worker.
+            let (tx, cancel, done, worker) = usb_topology_ui::Probe::fake_worker();
+            assert!(app.usb_topology_probe.start_fake_for_test(true, Instant::now(), worker));
+            let _ = paint_frame(&mut app, true);
+            assert!(app.usb_topology_probe.is_admissible_for_test() && !cancel.load(Ordering::Acquire));
+
+            app.tab = Tab::Dashboard;
+            let _ = paint_frame(&mut app, true);
+            assert!(cancel.load(Ordering::Acquire));
+            assert!(app.usb_topology_probe.is_busy_for_test() && !app.usb_topology_probe.is_admissible_for_test());
+            tx.send(observed).unwrap();
+            done.store(true, Ordering::Release);
+            app.tab = Tab::Kinect;
+            let out = paint_frame(&mut app, true);
+            assert!(!app.usb_topology_probe.is_busy_for_test());
+            assert_eq!(app.usb_topology_probe.latest_for_test(), None);
+            assert!(!has_ancestor(&out), "tab-switch-retired USB result must not revive for en={en}");
+
+            assert!(app.vrchat_probe.is_none());
+            assert!(!dummy_root.exists());
+        }
+    }
+
+    #[test]
+    fn dashboard_renders_vram_advisory_and_clears_on_epoch_and_finish() {
+        let root = std::env::temp_dir().join(format!("vrfusion-vram-ui-test-{}", std::process::id()));
+        assert!(!root.exists());
+        for en in [false, true] {
+            let ctx = egui::Context::default();
+            ctx.set_style(VRFusionApp::control_style());
+            let mut app = offline_test_app(&root);
+            app.preview = false;
+            app.tab = Tab::Dashboard;
+            app.last_win_save = Instant::now();
+            app.last_helper_check = Instant::now();
+            {
+                let mut st = lock_unpoisoned(&app.state);
+                st.lang_en = en;
+                st.driver_sample = Some(DriverSample::parse(
+                    "GPU_NATIVE_ACTIVE=1;GPU_NATIVE_SCENE_FPS_MILLI=119150;GPU_NATIVE_AGE_MS=0",
+                    Instant::now(),
+                ));
+            }
+            let owner = stage_telemetry::Session::default();
+            let now = stage_telemetry::ticks();
+            owner.record("VRFUSION_STAGE_OWNER_V1 deadbeef 2", now);
+            owner.record("VRFUSION_VRAM_V1 deadbeef 2 high 865 120 1 1", now);
+            app.owned_stages = Some(owner.clone());
+
+            let draw = |app: &mut VRFusionApp| {
+                ctx.run(egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1200.0))),
+                    ..Default::default()
+                }, |ctx| app.paint(ctx))
+            };
+            let shown = |out: &egui::FullOutput, needle: &str| out.shapes.iter().any(|s| match &s.shape {
+                egui::Shape::Text(t) => t.galley.text() == needle,
+                _ => false,
+            });
+
+            let label = if en { "GPU VRAM pressure (advisory)" } else { "Давление VRAM GPU (совет)" };
+            let high_val = if en { "High (86.5% / -12.0%)" } else { "Высокое (86.5% / -12.0%)" };
+            let advice = if en {
+                "High VRAM pressure: consider lowering render scale before blaming Wi-Fi."
+            } else {
+                "Высокое давление VRAM: сначала проверь масштаб рендера, прежде чем винить Wi-Fi."
+            };
+
+            let out = draw(&mut app);
+            assert!(shown(&out, label), "missing VRAM label for en={en}");
+            assert!(shown(&out, high_val), "missing VRAM high value for en={en}");
+            assert!(shown(&out, advice), "missing VRAM advice for en={en}");
+
+            owner.record("VRFUSION_VRAM_V1 deadbeef 2 normal 410 0 0 0", stage_telemetry::ticks());
+            let out_norm = draw(&mut app);
+            let norm_val = if en { "Normal (41.0% / -0.0%)" } else { "Норма (41.0% / -0.0%)" };
+            assert!(shown(&out_norm, norm_val), "missing VRAM normal value for en={en}");
+            assert!(!shown(&out_norm, advice), "advice must hide when normal for en={en}");
+
+            owner.record("VRFUSION_STAGE_EPOCH_V1 deadbeef 3", stage_telemetry::ticks());
+            let out_epoch = draw(&mut app);
+            assert!(!shown(&out_epoch, label), "epoch bump must clear VRAM line for en={en}");
+
+            owner.record("VRFUSION_VRAM_V1 deadbeef 3 over_budget 1025 250 1 1", stage_telemetry::ticks());
+            owner.finish(stage_telemetry::OwnedExit::Clean);
+            let out_done = draw(&mut app);
+            assert!(!shown(&out_done, label), "finish must clear VRAM line for en={en}");
+            assert!(!root.exists());
+        }
     }
 }

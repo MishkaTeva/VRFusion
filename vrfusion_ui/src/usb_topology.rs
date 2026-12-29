@@ -3,6 +3,9 @@
 //! No device interfaces are opened. Only fixed categories/counts leave the
 //! worker; DEVINST aliases and property values are never displayed/exported.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
+
 const MAX_DEVICES: usize = 1024;
 const MAX_CAMERAS: usize = 8;
 const MAX_TRACE: usize = 32;
@@ -25,6 +28,22 @@ pub(super) enum Relation {
     DifferentControllers,
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum ProblemKind {
+    #[default]
+    None,
+    FailedStart10,
+    Disabled22,
+    FailedPostStart43,
+    Other,
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct ProblemCounts {
+    pub(super) failed_start_10: u8,
+    pub(super) disabled_22: u8,
+    pub(super) failed_post_start_43: u8,
+    pub(super) other: u8,
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum Snapshot {
     #[default]
     Unknown,
@@ -33,6 +52,9 @@ pub(super) enum Snapshot {
         // Number of camera-function devnodes reporting DN_HAS_PROBLEM;
         // None means at least one status was unavailable or inconsistent.
         problem_cameras: Option<u8>,
+        // Fixed-category PnP problem counts matching problem_cameras;
+        // None when any camera status was unavailable or inconsistent.
+        problem_codes: Option<ProblemCounts>,
         relation: Relation,
         // Compatible-ID advertisement only, not ADB authorization/identity.
         adb_interfaces: Option<u16>,
@@ -47,7 +69,7 @@ struct Node { alias: Alias, role: Role, parent: Option<Alias> }
 #[derive(Clone, PartialEq, Eq)]
 struct Branch(Vec<Node>);
 #[derive(Clone, PartialEq, Eq)]
-struct Camera { endpoint: Alias, problem: Option<bool>, branch: Option<Branch> }
+struct Camera { endpoint: Alias, problem: Option<ProblemKind>, branch: Option<Branch> }
 #[derive(Clone, PartialEq, Eq)]
 struct Census { cameras: Vec<Camera>, adb_interfaces: Option<Vec<Alias>> }
 
@@ -118,11 +140,31 @@ fn summarize(mut first: Census, mut second: Census) -> Snapshot {
         first.adb_interfaces.map(|list| list.len() as u16)
     } else { None };
     let mut problems = Some(0u8);
+    let mut codes = Some(ProblemCounts::default());
     for camera in &first.cameras {
-        problems = problems.zip(camera.problem).map(|(n, problem)| n + u8::from(problem));
+        match camera.problem {
+            None => {
+                problems = None;
+                codes = None;
+            }
+            Some(ProblemKind::None) => {}
+            Some(kind) => {
+                problems = problems.map(|n| n + 1);
+                codes = codes.map(|mut c| {
+                    match kind {
+                        ProblemKind::FailedStart10 => c.failed_start_10 += 1,
+                        ProblemKind::Disabled22 => c.disabled_22 += 1,
+                        ProblemKind::FailedPostStart43 => c.failed_post_start_43 += 1,
+                        ProblemKind::Other => c.other += 1,
+                        ProblemKind::None => {}
+                    }
+                    c
+                });
+            }
+        }
     }
     Snapshot::Observed { cameras: first.cameras.len() as u8, problem_cameras: problems,
-        relation: relation(&first.cameras), adb_interfaces }
+        problem_codes: codes, relation: relation(&first.cameras), adb_interfaces }
 }
 
 fn ascii_eq(value: &[u16], expected: &str) -> bool {
@@ -154,10 +196,17 @@ fn usb_role(class: &[u16], service: &[u16]) -> Option<Role> {
     else { None }
 }
 
+/// Cooperative guard checked between WinAPI calls only; cannot force-abort
+/// a system call that has already entered the OS.
+#[cfg(any(windows, test))]
+fn within(deadline: Instant, cancel: &AtomicBool) -> bool {
+    !cancel.load(Ordering::Acquire) && Instant::now() < deadline
+}
+
 #[cfg(windows)]
 mod system {
     use super::*;
-    use std::{mem::size_of, ptr, time::{Duration, Instant}};
+    use std::{mem::size_of, ptr, time::Duration};
     use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
         CM_Get_DevNode_Registry_PropertyW, CM_Get_DevNode_Status, CM_Get_Parent,
         CM_DRP_CLASSGUID, CM_DRP_COMPATIBLEIDS, CM_DRP_HARDWAREID, CM_DRP_SERVICE,
@@ -172,7 +221,6 @@ mod system {
     const REG_SZ: u32 = 1;
     const REG_MULTI_SZ: u32 = 7;
     const BUDGET: Duration = Duration::from_secs(5);
-    fn within(deadline: Instant) -> bool { Instant::now() < deadline }
     struct DeviceList(HDEVINFO);
     impl Drop for DeviceList {
         fn drop(&mut self) { unsafe { SetupDiDestroyDeviceInfoList(self.0); } }
@@ -181,8 +229,8 @@ mod system {
     /// None = failed/unavailable/malformed. Some(None) = property absent.
     /// A fixed-size caller buffer avoids even trusting an OS-reported size
     /// for allocation; a too-large property is unknown, never truncated.
-    fn read_prop(node: Alias, key: u32, kind: u32, deadline: Instant) -> Option<Option<Vec<u16>>> {
-        if !within(deadline) { return None; }
+    fn read_prop(node: Alias, key: u32, kind: u32, deadline: Instant, cancel: &AtomicBool) -> Option<Option<Vec<u16>>> {
+        if !within(deadline, cancel) { return None; }
         let mut buf = vec![0u16; MAX_PROPERTY_UNITS];
         let mut bytes = (buf.len() * size_of::<u16>()) as u32;
         let mut ty = 0u32;
@@ -192,25 +240,32 @@ mod system {
         buf.truncate(bytes as usize/2);
         Some(Some(buf))
     }
-    fn parent(node: Alias, deadline: Instant) -> Option<Alias> {
-        if !within(deadline) { return None; }
+    fn parent(node: Alias, deadline: Instant, cancel: &AtomicBool) -> Option<Alias> {
+        if !within(deadline, cancel) { return None; }
         let mut out = 0;
         (unsafe { CM_Get_Parent(&mut out, node, 0) } == CR_SUCCESS).then_some(out)
     }
-    fn role(node: Alias, deadline: Instant) -> Option<Role> {
-        let class = read_prop(node,CM_DRP_CLASSGUID,REG_SZ,deadline).flatten()?;
-        let service = read_prop(node,CM_DRP_SERVICE,REG_SZ,deadline).flatten()?;
+    fn role(node: Alias, deadline: Instant, cancel: &AtomicBool) -> Option<Role> {
+        let class = read_prop(node,CM_DRP_CLASSGUID,REG_SZ,deadline,cancel).flatten()?;
+        let service = read_prop(node,CM_DRP_SERVICE,REG_SZ,deadline,cancel).flatten()?;
         usb_role(&class,&service)
     }
-    fn problem(node: Alias, deadline: Instant) -> Option<bool> {
-        if !within(deadline) { return None; }
+    fn problem(node: Alias, deadline: Instant, cancel: &AtomicBool) -> Option<ProblemKind> {
+        if !within(deadline, cancel) { return None; }
         let (mut flags,mut code) = (0,0);
         if unsafe { CM_Get_DevNode_Status(&mut flags,&mut code,node,0) } != CR_SUCCESS { return None; }
         let reported = flags & DN_HAS_PROBLEM != 0;
-        (reported == (code != 0)).then_some(reported)
+        if reported != (code != 0) { return None; }
+        Some(match code {
+            0 => ProblemKind::None,
+            10 => ProblemKind::FailedStart10,
+            22 => ProblemKind::Disabled22,
+            43 => ProblemKind::FailedPostStart43,
+            _ => ProblemKind::Other,
+        })
     }
-    fn census(deadline: Instant) -> Option<Census> {
-        if !within(deadline) { return None; }
+    fn census(deadline: Instant, cancel: &AtomicBool) -> Option<Census> {
+        if !within(deadline, cancel) { return None; }
         // SetupDi accepts a PnP enumerator name; this reads present USB
         // devnode metadata, not interfaces/handles to camera or phone I/O.
         let usb = [b'U' as u16,b'S' as u16,b'B' as u16,0];
@@ -223,32 +278,32 @@ mod system {
         // One sentinel call at MAX_DEVICES distinguishes exact full input
         // from truncation. Never use a partial census as a count.
         for index in 0..=MAX_DEVICES {
-            if !within(deadline) { return None; }
+            if !within(deadline, cancel) { return None; }
             let mut info: SP_DEVINFO_DATA = unsafe { std::mem::zeroed() };
             info.cbSize = size_of::<SP_DEVINFO_DATA>() as u32;
             if unsafe { SetupDiEnumDeviceInfo(list.0,index as u32,&mut info) } == 0 {
-                return (unsafe { GetLastError() } == ERROR_NO_MORE_ITEMS && within(deadline))
+                return (unsafe { GetLastError() } == ERROR_NO_MORE_ITEMS && within(deadline, cancel))
                     .then_some(Census { cameras, adb_interfaces });
             }
             let node = info.DevInst;
             if index == MAX_DEVICES || node == 0 || seen.contains(&node) { return None; }
             seen.push(node);
-            let ids = read_prop(node,CM_DRP_HARDWAREID,REG_MULTI_SZ,deadline).flatten()?;
+            let ids = read_prop(node,CM_DRP_HARDWAREID,REG_MULTI_SZ,deadline,cancel).flatten()?;
             // Require one exact known camera function ID, not VID-only,
             // friendly names, interface suffixes or Kinect SDK slots.
             match matching_ids(&ids,&CAMERA_IDS)? {
                 0 => {},
                 1|2 => {
                     if cameras.len() == MAX_CAMERAS { return None; }
-                    cameras.push(Camera { endpoint:node, problem:problem(node,deadline),
-                        branch:trace(node,|v| parent(v,deadline),|v| role(v,deadline)) });
+                    cameras.push(Camera { endpoint:node, problem:problem(node,deadline,cancel),
+                        branch:trace(node,|v| parent(v,deadline,cancel),|v| role(v,deadline,cancel)) });
                 },
                 _ => return None,
             }
             if adb_interfaces.is_some() {
                 // The exact advertised class/subclass/protocol is not a
                 // binding to the selected phone/transport, nor proof of ADB.
-                let compatible=match read_prop(node,CM_DRP_COMPATIBLEIDS,REG_MULTI_SZ,deadline) {
+                let compatible=match read_prop(node,CM_DRP_COMPATIBLEIDS,REG_MULTI_SZ,deadline,cancel) {
                     Some(Some(ids))=>matching_ids(&ids,&[ADB_COMPATIBLE]),
                     Some(None)=>Some(0),
                     None=>None,
@@ -262,19 +317,19 @@ mod system {
         }
         None
     }
-    pub(super) fn read() -> Snapshot {
+    pub(super) fn read(cancel: &AtomicBool) -> Snapshot {
         let deadline = Instant::now()+BUDGET;
-        let Some(first)=census(deadline) else { return Snapshot::Unknown; };
-        let Some(second)=census(deadline) else { return Snapshot::Unknown; };
-        if !within(deadline) { return Snapshot::Unknown; }
+        let Some(first)=census(deadline,cancel) else { return Snapshot::Unknown; };
+        let Some(second)=census(deadline,cancel) else { return Snapshot::Unknown; };
+        if !within(deadline,cancel) { return Snapshot::Unknown; }
         summarize(first,second)
     }
 }
 
 #[cfg(windows)]
-pub(super) fn system_snapshot() -> Snapshot { system::read() }
+pub(super) fn system_snapshot(cancel: &AtomicBool) -> Snapshot { system::read(cancel) }
 #[cfg(not(windows))]
-pub(super) fn system_snapshot() -> Snapshot { Snapshot::Unknown }
+pub(super) fn system_snapshot(_cancel: &AtomicBool) -> Snapshot { Snapshot::Unknown }
 
 #[cfg(test)]
 mod tests {
@@ -285,7 +340,7 @@ mod tests {
             |v| path.iter().find(|p|p.0==v).map(|p|p.1))
     }
     fn camera(endpoint:Alias,path:&[(Alias,Role)]) -> Camera {
-        Camera { endpoint,problem:Some(false),branch:branch(endpoint,path) }
+        Camera { endpoint,problem:Some(ProblemKind::None),branch:branch(endpoint,path) }
     }
     fn census(cameras:Vec<Camera>) -> Census { Census { cameras,adb_interfaces:Some(vec![100]) } }
     fn classified(a:Camera,b:Camera) -> Relation { relation(&[a,b]) }
@@ -328,11 +383,14 @@ mod tests {
     fn repeated_census_requires_stable_aliases_paths_and_status_and_masks_uncertain_adb() {
         use Role::*;
         let mut a=census(vec![camera(10,&[(20,Hub),(40,Controller)]),camera(11,&[(21,Hub),(40,Controller)])]);
-        a.cameras[1].problem=Some(true);
+        a.cameras[1].problem=Some(ProblemKind::FailedStart10);
         let mut b=a.clone(); b.cameras.reverse();
-        assert_eq!(summarize(a.clone(),b.clone()),Snapshot::Observed{cameras:2,problem_cameras:Some(1),relation:Relation::SharedController,adb_interfaces:Some(1)});
+        let expected_codes=Some(ProblemCounts{failed_start_10:1,disabled_22:0,failed_post_start_43:0,other:0});
+        assert_eq!(summarize(a.clone(),b.clone()),Snapshot::Observed{cameras:2,problem_cameras:Some(1),problem_codes:expected_codes,relation:Relation::SharedController,adb_interfaces:Some(1)});
         b.adb_interfaces=Some(vec![101]);
-        assert_eq!(summarize(a.clone(),b.clone()),Snapshot::Observed{cameras:2,problem_cameras:Some(1),relation:Relation::SharedController,adb_interfaces:None});
+        assert_eq!(summarize(a.clone(),b.clone()),Snapshot::Observed{cameras:2,problem_cameras:Some(1),problem_codes:expected_codes,relation:Relation::SharedController,adb_interfaces:None});
+        let mut flipped=a.clone();flipped.cameras[1].problem=Some(ProblemKind::Other);
+        assert_eq!(summarize(a.clone(),flipped),Snapshot::Unknown);
         b.cameras[0].endpoint=12;
         assert_eq!(summarize(a.clone(),b),Snapshot::Unknown);
         let mut b=a.clone();b.cameras[0].problem=None;
@@ -340,7 +398,7 @@ mod tests {
         let mut b=a.clone(); b.cameras[0].branch=None;
         assert_eq!(summarize(a.clone(),b),Snapshot::Unknown);
         a.cameras[0].problem=None;
-        assert!(matches!(summarize(a.clone(),a),Snapshot::Observed{problem_cameras:None,..}));
+        assert!(matches!(summarize(a.clone(),a),Snapshot::Observed{problem_cameras:None,problem_codes:None,..}));
         let duplicate=census(vec![camera(10,&[(20,Hub),(40,Controller)]),camera(10,&[(21,Hub),(40,Controller)])]);
         assert_eq!(summarize(duplicate.clone(),duplicate),Snapshot::Unknown);
         let oversized=census((1..=9).map(|endpoint|Camera{endpoint,problem:None,branch:None}).collect());
@@ -362,5 +420,14 @@ mod tests {
         assert!(matches!(usb_role(&sz(USB_CLASS),&sz("USBXHCI")),Some(Role::Controller)));
         assert!(usb_role(&sz("{unknown}"),&sz("USBHUB3")).is_none());
         assert!(usb_role(&sz(USB_CLASS),&sz("usbccgp")).is_none());
+    }
+    #[test]
+    fn cooperative_cancel_and_deadline_stop_between_calls() {
+        let now = Instant::now();
+        let cancel = AtomicBool::new(false);
+        assert!(within(now + std::time::Duration::from_secs(5), &cancel));
+        assert!(!within(now, &cancel));
+        cancel.store(true, Ordering::Release);
+        assert!(!within(now + std::time::Duration::from_secs(5), &cancel));
     }
 }

@@ -267,6 +267,156 @@ class AnnexBFixtureTest(unittest.TestCase):
             self.assertEqual(target.read_bytes(), b"data")
             self.assertEqual(list(Path(directory).iterdir()), [target])
 
+    def test_write_and_cleanup_failures_before_and_after_link(self):
+        real_unlink = Path.unlink
+        real_ntf = annexb.tempfile.NamedTemporaryFile
+
+        def fail_temp_unlink(path_obj, *args, **kwargs):
+            if path_obj.suffix == ".tmp":
+                raise OSError("private cleanup detail")
+            return real_unlink(path_obj, *args, **kwargs)
+
+        def make_ntf(write_impl):
+            def factory(*args, **kwargs):
+                stream = real_ntf(*args, **kwargs)
+                orig_write = stream.write
+                stream.write = lambda buf: write_impl(orig_write, buf)
+                return stream
+            return factory
+
+        # Short write before os.link: never links, removes temp, reports output_failed.
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "short.hevc"
+            with mock.patch.object(annexb.tempfile, "NamedTemporaryFile",
+                                   side_effect=make_ntf(lambda _w, buf: len(buf) - 1)), \
+                    mock.patch.object(annexb.os, "link") as link_mock:
+                with self.assertRaisesRegex(annexb.FixtureError, "^output_failed$") as caught:
+                    annexb.write_exclusive(target, b"data")
+            self.assertEqual(caught.exception.report("FAIL"), {"status": "FAIL", "reason": "output_failed"})
+            link_mock.assert_not_called()
+            self.assertEqual(list(Path(directory).iterdir()), [])
+
+        # Write OSError before os.link: never links, sanitizes detail, cleans temp.
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "write_err.hevc"
+
+            def raise_write(_w, _buf):
+                raise OSError("private write detail")
+
+            with mock.patch.object(annexb.tempfile, "NamedTemporaryFile",
+                                   side_effect=make_ntf(raise_write)), \
+                    mock.patch.object(annexb.os, "link") as link_mock:
+                with self.assertRaisesRegex(annexb.FixtureError, "^output_failed$") as caught:
+                    annexb.write_exclusive(target, b"data")
+            self.assertEqual(caught.exception.report("FAIL"), {"status": "FAIL", "reason": "output_failed"})
+            link_mock.assert_not_called()
+            self.assertEqual(list(Path(directory).iterdir()), [])
+
+        # fsync OSError before os.link: never links, cleans temp, reports output_failed.
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "fsync_err.hevc"
+            with mock.patch.object(annexb.os, "fsync", side_effect=OSError("private fsync detail")), \
+                    mock.patch.object(annexb.os, "link") as link_mock:
+                with self.assertRaisesRegex(annexb.FixtureError, "^output_failed$") as caught:
+                    annexb.write_exclusive(target, b"data")
+            self.assertEqual(caught.exception.report("FAIL"), {"status": "FAIL", "reason": "output_failed"})
+            link_mock.assert_not_called()
+            self.assertEqual(list(Path(directory).iterdir()), [])
+
+        # Cleanup failure after write error: preserves primary_reason=output_failed, never links.
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "write_and_unlink.hevc"
+
+            def raise_write(_w, _buf):
+                raise OSError("private write detail")
+
+            with mock.patch.object(annexb.tempfile, "NamedTemporaryFile",
+                                   side_effect=make_ntf(raise_write)), \
+                    mock.patch.object(annexb.os, "link") as link_mock, \
+                    mock.patch.object(Path, "unlink", fail_temp_unlink):
+                with self.assertRaisesRegex(annexb.FixtureError, "^output_cleanup_unconfirmed$") as caught:
+                    annexb.write_exclusive(target, b"data")
+            self.assertEqual(caught.exception.report("FAIL"), {
+                "status": "FAIL", "reason": "output_cleanup_unconfirmed", "primary_reason": "output_failed"})
+            link_mock.assert_not_called()
+            self.assertFalse(target.exists())
+
+        # Cleanup failure after FileExistsError: preserves output_exists and old destination.
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "exists_and_unlink.hevc"
+            target.write_bytes(b"old")
+            with mock.patch.object(Path, "unlink", fail_temp_unlink):
+                with self.assertRaisesRegex(annexb.FixtureError, "^output_cleanup_unconfirmed$") as caught:
+                    annexb.write_exclusive(target, b"new")
+            self.assertEqual(caught.exception.report("FAIL"), {
+                "status": "FAIL", "reason": "output_cleanup_unconfirmed", "primary_reason": "output_exists"})
+            self.assertEqual(target.read_bytes(), b"old")
+
+        # Cleanup failure after successful os.link: no primary_reason, published file intact.
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "linked_and_unlink.hevc"
+            with mock.patch.object(Path, "unlink", fail_temp_unlink):
+                with self.assertRaisesRegex(annexb.FixtureError, "^output_cleanup_unconfirmed$") as caught:
+                    annexb.write_exclusive(target, b"data")
+            self.assertEqual(caught.exception.report("FAIL"), {
+                "status": "FAIL", "reason": "output_cleanup_unconfirmed"})
+            self.assertEqual(target.read_bytes(), b"data")
+
+    def test_temp_file_exists_error_is_output_failed_not_output_exists(self):
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "temp_collision.hevc"
+            with mock.patch.object(annexb.tempfile, "NamedTemporaryFile",
+                                   side_effect=FileExistsError("private temp detail")), \
+                    mock.patch.object(annexb.os, "link") as link_mock:
+                with self.assertRaisesRegex(annexb.FixtureError, "^output_failed$") as caught:
+                    annexb.write_exclusive(target, b"data")
+            self.assertEqual(caught.exception.report("FAIL"), {"status": "FAIL", "reason": "output_failed"})
+            link_mock.assert_not_called()
+            self.assertEqual(list(Path(directory).iterdir()), [])
+
+        # Contrast: destination conflict during os.link remains output_exists.
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "dest_exists.hevc"
+            target.write_bytes(b"old")
+            with self.assertRaisesRegex(annexb.FixtureError, "^output_exists$") as caught:
+                annexb.write_exclusive(target, b"new")
+            self.assertEqual(caught.exception.report("FAIL"), {"status": "FAIL", "reason": "output_exists"})
+            self.assertEqual(target.read_bytes(), b"old")
+            self.assertEqual(list(Path(directory).iterdir()), [target])
+
+    def test_main_output_cleanup_unconfirmed_reports_output_written(self):
+        real_unlink = Path.unlink
+
+        def fail_temp_unlink(path_obj, *args, **kwargs):
+            if path_obj.suffix == ".tmp":
+                raise OSError("private cleanup detail")
+            return real_unlink(path_obj, *args, **kwargs)
+
+        # Both cases use real local hard-link staging with mocked CLI/generation (no codecs).
+        for exists, expected_written, expected_primary in ((False, True, None), (True, False, "output_exists")):
+            with self.subTest(exists=exists), tempfile.TemporaryDirectory() as directory:
+                target = Path(directory) / "cli_cleanup.hevc"
+                if exists:
+                    target.write_bytes(b"old")
+                argv = ["annexb_fixture.py", "--codec", "hevc", "--size", "128x64",
+                        "--rate", "60", "--seconds", "1", "--output", str(target)]
+                stdout = io.StringIO()
+                with mock.patch.object(sys, "argv", argv), \
+                        mock.patch.object(annexb, "tool_version", return_value="mock-1"), \
+                        mock.patch.object(annexb, "available_encoders", return_value={b"libx265"}), \
+                        mock.patch.object(annexb, "generate", return_value=(b"published", {"status": "PASS"})), \
+                        mock.patch.object(Path, "unlink", fail_temp_unlink), \
+                        mock.patch.object(sys, "stdout", stdout):
+                    code = annexb.main()
+                self.assertEqual(code, 1)
+                payload = json.loads(stdout.getvalue())
+                expected_result = {"status": "FAIL", "reason": "output_cleanup_unconfirmed",
+                                   "output_written": expected_written}
+                if expected_primary is not None:
+                    expected_result["primary_reason"] = expected_primary
+                self.assertEqual(payload["result"], expected_result)
+                self.assertEqual(target.read_bytes(), b"old" if exists else b"published")
+
     def test_invalid_or_unavailable_cannot_publish(self):
         with self.assertRaisesRegex(annexb.FixtureError, "encoder_unavailable"):
             annexb.generate("unused", "unused", "hevc", "128x64", 60, 1, {b"libx264"})

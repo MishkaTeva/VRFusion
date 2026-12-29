@@ -62,6 +62,12 @@ jobs:
     - name: Test PC updater transaction with isolated fixtures
       run: python -B tests/test_pc_updater.py
 
+    - name: Test F6 codec fixture contracts without codecs on Windows
+      working-directory: tests
+      shell: cmd
+      run: |
+        python -B -c "import unittest; loader = unittest.TestLoader(); suite = loader.loadTestsFromName('test_codec_fixture'); keep = lambda s: unittest.TestSuite(keep(x) if isinstance(x, unittest.TestSuite) else x for x in s if isinstance(x, unittest.TestSuite) or not x._testMethodName.startswith('test_actual_local_')); res = unittest.TextTestRunner(verbosity=2).run(keep(suite)); raise SystemExit(0 if res.wasSuccessful() and res.testsRun > 0 else 1)"
+
     - name: Test Windows launcher session ownership
       run: python -B tests/test_session_launcher.py
 
@@ -120,6 +126,8 @@ jobs:
         if errorlevel 1 exit /b 1
         cl /nologo /W4 /WX /EHsc /std:c++17 /Fo"%RUNNER_TEMP%\hdr10plus-metadata.obj" /Fe"%RUNNER_TEMP%\hdr10plus-metadata.exe" tools\native_nvenc\test_hdr10plus_metadata.cpp || exit /b 1
         "%RUNNER_TEMP%\hdr10plus-metadata.exe" || exit /b 1
+        cl /nologo /W4 /WX /O2 /utf-8 /EHsc /std:c++17 /I"tools\native_nvenc" /Fo"%RUNNER_TEMP%\dovi-bridge.obj" /Fe"%RUNNER_TEMP%\dovi-bridge.exe" tools\native_nvenc\test_dovi_bridge.cpp || exit /b 1
+        "%RUNNER_TEMP%\dovi-bridge.exe" || exit /b 1
         cl /nologo /W4 /WX /O2 /utf-8 /EHsc /std:c++17 /I"driver_vrfusion\src" /Fo"%RUNNER_TEMP%\mapping-wait.obj" /Fe:"%RUNNER_TEMP%\mapping-wait.exe" tools\native_nvenc\test_mapping_wait.cpp || exit /b 1
         "%RUNNER_TEMP%\mapping-wait.exe" || exit /b 1
         cl /nologo /W4 /WX /DNDEBUG /O2 /utf-8 /EHsc /std:c++17 /I"driver_vrfusion\src" /I"tools\native_nvenc\third_party" /Fo"%RUNNER_TEMP%\consumer-network.obj" /Fe:"%RUNNER_TEMP%\consumer-network.exe" tools\native_nvenc\test_consumer_network.cpp /link d3d11.lib dxgi.lib ws2_32.lib || exit /b 1
@@ -166,6 +174,46 @@ jobs:
         "%RUNNER_TEMP%\test_one_euro_filter.exe" || exit /b 1
         cl /nologo /W4 /WX /O2 /utf-8 /EHsc /std:c++17 /I"driver_vrfusion\src" /Fo"%RUNNER_TEMP%\test_joint_confidence.obj" /Fe"%RUNNER_TEMP%\test_joint_confidence.exe" "tests\test_joint_confidence.cpp" || exit /b 1
         "%RUNNER_TEMP%\test_joint_confidence.exe" || exit /b 1
+        cl /nologo /W4 /WX /O2 /utf-8 /EHsc /std:c++17 /I"driver_vrfusion\src" /Fo"%RUNNER_TEMP%\test_chest_pitch_guard.obj" /Fe"%RUNNER_TEMP%\test_chest_pitch_guard.exe" "tests\test_chest_pitch_guard.cpp" || exit /b 1
+        "%RUNNER_TEMP%\test_chest_pitch_guard.exe" || exit /b 1
+        cl /nologo /W4 /WX /O2 /utf-8 /EHsc /std:c++17 /I"driver_vrfusion\src" /Fo"%RUNNER_TEMP%\test_floor_contact_fit.obj" /Fe"%RUNNER_TEMP%\test_floor_contact_fit.exe" "tests\test_floor_contact_fit.cpp" || exit /b 1
+        "%RUNNER_TEMP%\test_floor_contact_fit.exe" || exit /b 1
+        cl /nologo /W4 /WX /O2 /utf-8 /EHsc /std:c++17 /I"driver_vrfusion\src" /Fo"%RUNNER_TEMP%\test_torso_collision_guard.obj" /Fe"%RUNNER_TEMP%\test_torso_collision_guard.exe" "tests\test_torso_collision_guard.cpp" || exit /b 1
+        "%RUNNER_TEMP%\test_torso_collision_guard.exe" || exit /b 1
+        cl /nologo /W4 /WX /O2 /utf-8 /EHsc /std:c++17 /I"driver_vrfusion\src" /Fo"%RUNNER_TEMP%\test_coupled_hands_guard.obj" /Fe"%RUNNER_TEMP%\test_coupled_hands_guard.exe" "tests\test_coupled_hands_guard.cpp" || exit /b 1
+        "%RUNNER_TEMP%\test_coupled_hands_guard.exe" || exit /b 1
+        cl /nologo /W4 /WX /O2 /utf-8 /EHsc /std:c++17 /I"driver_vrfusion\src" /Fo"%RUNNER_TEMP%\test_chair_sit_guard.obj" /Fe"%RUNNER_TEMP%\test_chair_sit_guard.exe" "tests\test_chair_sit_guard.cpp" || exit /b 1
+        "%RUNNER_TEMP%\test_chair_sit_guard.exe" || exit /b 1
+        cl /nologo /W4 /WX /O2 /utf-8 /EHsc /std:c++17 /I"driver_vrfusion\src" /Fo"%RUNNER_TEMP%\test_throw_velocity_history.obj" /Fe"%RUNNER_TEMP%\test_throw_velocity_history.exe" "tests\test_throw_velocity_history.cpp" || exit /b 1
+        "%RUNNER_TEMP%\test_throw_velocity_history.exe" || exit /b 1
+        cl /nologo /W4 /WX /O2 /utf-8 /EHsc /std:c++17 /I"driver_vrfusion\src" /Fo"%RUNNER_TEMP%\test_haptic_arbiter.obj" /Fe"%RUNNER_TEMP%\test_haptic_arbiter.exe" "tests\test_haptic_arbiter.cpp" || exit /b 1
+        "%RUNNER_TEMP%\test_haptic_arbiter.exe" || exit /b 1
+        cl /nologo /W4 /WX /O2 /utf-8 /EHsc /std:c++17 /I"driver_vrfusion\src" /Fo"%RUNNER_TEMP%\test_reading_aid_policy.obj" /Fe"%RUNNER_TEMP%\test_reading_aid_policy.exe" "tests\test_reading_aid_policy.cpp" || exit /b 1
+        "%RUNNER_TEMP%\test_reading_aid_policy.exe" || exit /b 1
+        cl /nologo /W4 /WX /O2 /utf-8 /EHsc /std:c++17 /I"driver_vrfusion\src" /Fo"%RUNNER_TEMP%\test_kinect_frame_budget.obj" /Fe"%RUNNER_TEMP%\test_kinect_frame_budget.exe" "tests\test_kinect_frame_budget.cpp" || exit /b 1
+        "%RUNNER_TEMP%\test_kinect_frame_budget.exe" || exit /b 1
+        cl /nologo /W4 /WX /O2 /utf-8 /EHsc /std:c++17 /I"tools\native_nvenc" /Fo"%RUNNER_TEMP%\test_consumer_recovery.obj" /Fe"%RUNNER_TEMP%\test_consumer_recovery.exe" "tools\native_nvenc\test_consumer_recovery.cpp" || exit /b 1
+        "%RUNNER_TEMP%\test_consumer_recovery.exe" || exit /b 1
+        cl /nologo /W4 /WX /O2 /utf-8 /EHsc /std:c++17 /I"driver_vrfusion\src" /Fo"%RUNNER_TEMP%\test_system_menu_chord.obj" /Fe"%RUNNER_TEMP%\test_system_menu_chord.exe" "tests\test_system_menu_chord.cpp" || exit /b 1
+        "%RUNNER_TEMP%\test_system_menu_chord.exe" || exit /b 1
+        cl /nologo /W4 /WX /O2 /utf-8 /EHsc /std:c++17 /I"driver_vrfusion\src" /Fo"%RUNNER_TEMP%\test_seated_accessibility.obj" /Fe"%RUNNER_TEMP%\test_seated_accessibility.exe" "tests\test_seated_accessibility.cpp" || exit /b 1
+        "%RUNNER_TEMP%\test_seated_accessibility.exe" || exit /b 1
+        cl /nologo /W4 /WX /O2 /utf-8 /EHsc /std:c++17 /I"driver_vrfusion\src" /Fo"%RUNNER_TEMP%\test_multipose_fbt_calibration.obj" /Fe"%RUNNER_TEMP%\test_multipose_fbt_calibration.exe" "tests\test_multipose_fbt_calibration.cpp" || exit /b 1
+        "%RUNNER_TEMP%\test_multipose_fbt_calibration.exe" || exit /b 1
+        cl /nologo /W4 /WX /O2 /utf-8 /EHsc /std:c++17 /I"driver_vrfusion\src" /Fo"%RUNNER_TEMP%\test_thread_priority_policy.obj" /Fe"%RUNNER_TEMP%\test_thread_priority_policy.exe" "tests\test_thread_priority_policy.cpp" || exit /b 1
+        "%RUNNER_TEMP%\test_thread_priority_policy.exe" || exit /b 1
+        cl /nologo /W4 /WX /O2 /utf-8 /EHsc /std:c++17 /I"driver_vrfusion\src" /Fo"%RUNNER_TEMP%\test_latency_alignment.obj" /Fe"%RUNNER_TEMP%\test_latency_alignment.exe" "tests\test_latency_alignment.cpp" || exit /b 1
+        "%RUNNER_TEMP%\test_latency_alignment.exe" || exit /b 1
+        cl /nologo /W4 /WX /O2 /utf-8 /EHsc /std:c++17 /I"driver_vrfusion\src" /Fo"%RUNNER_TEMP%\test_idle_off_head.obj" /Fe"%RUNNER_TEMP%\test_idle_off_head.exe" "tests\test_idle_off_head.cpp" || exit /b 1
+        "%RUNNER_TEMP%\test_idle_off_head.exe" || exit /b 1
+        cl /nologo /W4 /WX /O2 /utf-8 /EHsc /std:c++17 /I"driver_vrfusion\src" /Fo"%RUNNER_TEMP%\test_comfort_vignette.obj" /Fe"%RUNNER_TEMP%\test_comfort_vignette.exe" "tests\test_comfort_vignette.cpp" || exit /b 1
+        "%RUNNER_TEMP%\test_comfort_vignette.exe" || exit /b 1
+        cl /nologo /W4 /WX /O2 /utf-8 /EHsc /std:c++17 /I"driver_vrfusion\src" /Fo"%RUNNER_TEMP%\test_safety_zone_policy.obj" /Fe"%RUNNER_TEMP%\test_safety_zone_policy.exe" "tests\test_safety_zone_policy.cpp" || exit /b 1
+        "%RUNNER_TEMP%\test_safety_zone_policy.exe" || exit /b 1
+        cl /nologo /W4 /WX /O2 /utf-8 /EHsc /std:c++17 /I"tools\diagnostics" /Fo"%RUNNER_TEMP%\test_floor_gravity_check.obj" /Fe"%RUNNER_TEMP%\test_floor_gravity_check.exe" "tests\test_floor_gravity_check.cpp" || exit /b 1
+        "%RUNNER_TEMP%\test_floor_gravity_check.exe" || exit /b 1
+        cl /nologo /W4 /WX /O2 /utf-8 /EHsc /std:c++17 /I"driver_vrfusion\src" /Fo"%RUNNER_TEMP%\test_fbt_twist_axis.obj" /Fe"%RUNNER_TEMP%\test_fbt_twist_axis.exe" "tests\test_fbt_twist_axis.cpp" || exit /b 1
+        "%RUNNER_TEMP%\test_fbt_twist_axis.exe" || exit /b 1
         python -B tests/test_neck_offset_cli.py || exit /b 1
 
     - name: Test Rust Control Center
@@ -259,6 +307,46 @@ jobs:
         "$RUNNER_TEMP/test_one_euro_filter"
         g++ -std=c++17 -Wall -Wextra -Werror -pedantic -O2 -Idriver_vrfusion/src tests/test_joint_confidence.cpp -o "$RUNNER_TEMP/test_joint_confidence"
         "$RUNNER_TEMP/test_joint_confidence"
+        g++ -std=c++17 -Wall -Wextra -Werror -pedantic -O2 -Idriver_vrfusion/src tests/test_chest_pitch_guard.cpp -o "$RUNNER_TEMP/test_chest_pitch_guard"
+        "$RUNNER_TEMP/test_chest_pitch_guard"
+        g++ -std=c++17 -Wall -Wextra -Werror -pedantic -O2 -Idriver_vrfusion/src tests/test_floor_contact_fit.cpp -o "$RUNNER_TEMP/test_floor_contact_fit"
+        "$RUNNER_TEMP/test_floor_contact_fit"
+        g++ -std=c++17 -Wall -Wextra -Werror -pedantic -O2 -Idriver_vrfusion/src tests/test_torso_collision_guard.cpp -o "$RUNNER_TEMP/test_torso_collision_guard"
+        "$RUNNER_TEMP/test_torso_collision_guard"
+        g++ -std=c++17 -Wall -Wextra -Werror -pedantic -O2 -Idriver_vrfusion/src tests/test_coupled_hands_guard.cpp -o "$RUNNER_TEMP/test_coupled_hands_guard"
+        "$RUNNER_TEMP/test_coupled_hands_guard"
+        g++ -std=c++17 -Wall -Wextra -Werror -pedantic -O2 -Idriver_vrfusion/src tests/test_chair_sit_guard.cpp -o "$RUNNER_TEMP/test_chair_sit_guard"
+        "$RUNNER_TEMP/test_chair_sit_guard"
+        g++ -std=c++17 -Wall -Wextra -Werror -pedantic -O2 -Idriver_vrfusion/src tests/test_throw_velocity_history.cpp -o "$RUNNER_TEMP/test_throw_velocity_history"
+        "$RUNNER_TEMP/test_throw_velocity_history"
+        g++ -std=c++17 -Wall -Wextra -Werror -pedantic -O2 -Idriver_vrfusion/src tests/test_haptic_arbiter.cpp -o "$RUNNER_TEMP/test_haptic_arbiter"
+        "$RUNNER_TEMP/test_haptic_arbiter"
+        g++ -std=c++17 -Wall -Wextra -Werror -pedantic -O2 -Idriver_vrfusion/src tests/test_reading_aid_policy.cpp -o "$RUNNER_TEMP/test_reading_aid_policy"
+        "$RUNNER_TEMP/test_reading_aid_policy"
+        g++ -std=c++17 -Wall -Wextra -Werror -pedantic -O2 -Idriver_vrfusion/src tests/test_kinect_frame_budget.cpp -o "$RUNNER_TEMP/test_kinect_frame_budget"
+        "$RUNNER_TEMP/test_kinect_frame_budget"
+        g++ -std=c++17 -Wall -Wextra -Werror -pedantic -O2 -Itools/native_nvenc tools/native_nvenc/test_consumer_recovery.cpp -o "$RUNNER_TEMP/test_consumer_recovery"
+        "$RUNNER_TEMP/test_consumer_recovery"
+        g++ -std=c++17 -Wall -Wextra -Werror -pedantic -O2 -Idriver_vrfusion/src tests/test_system_menu_chord.cpp -o "$RUNNER_TEMP/test_system_menu_chord"
+        "$RUNNER_TEMP/test_system_menu_chord"
+        g++ -std=c++17 -Wall -Wextra -Werror -pedantic -O2 -Idriver_vrfusion/src tests/test_seated_accessibility.cpp -o "$RUNNER_TEMP/test_seated_accessibility"
+        "$RUNNER_TEMP/test_seated_accessibility"
+        g++ -std=c++17 -Wall -Wextra -Werror -pedantic -O2 -Idriver_vrfusion/src tests/test_multipose_fbt_calibration.cpp -o "$RUNNER_TEMP/test_multipose_fbt_calibration"
+        "$RUNNER_TEMP/test_multipose_fbt_calibration"
+        g++ -std=c++17 -Wall -Wextra -Werror -pedantic -O2 -Idriver_vrfusion/src tests/test_thread_priority_policy.cpp -o "$RUNNER_TEMP/test_thread_priority_policy"
+        "$RUNNER_TEMP/test_thread_priority_policy"
+        g++ -std=c++17 -Wall -Wextra -Werror -pedantic -O2 -Idriver_vrfusion/src tests/test_latency_alignment.cpp -o "$RUNNER_TEMP/test_latency_alignment"
+        "$RUNNER_TEMP/test_latency_alignment"
+        g++ -std=c++17 -Wall -Wextra -Werror -pedantic -O2 -Idriver_vrfusion/src tests/test_idle_off_head.cpp -o "$RUNNER_TEMP/test_idle_off_head"
+        "$RUNNER_TEMP/test_idle_off_head"
+        g++ -std=c++17 -Wall -Wextra -Werror -pedantic -O2 -Idriver_vrfusion/src tests/test_comfort_vignette.cpp -o "$RUNNER_TEMP/test_comfort_vignette"
+        "$RUNNER_TEMP/test_comfort_vignette"
+        g++ -std=c++17 -Wall -Wextra -Werror -pedantic -O2 -Idriver_vrfusion/src tests/test_safety_zone_policy.cpp -o "$RUNNER_TEMP/test_safety_zone_policy"
+        "$RUNNER_TEMP/test_safety_zone_policy"
+        g++ -std=c++17 -Wall -Wextra -Werror -pedantic -O2 -Itools/diagnostics tests/test_floor_gravity_check.cpp -o "$RUNNER_TEMP/test_floor_gravity_check"
+        "$RUNNER_TEMP/test_floor_gravity_check"
+        g++ -std=c++17 -Wall -Wextra -Werror -pedantic -O2 -Idriver_vrfusion/src tests/test_fbt_twist_axis.cpp -o "$RUNNER_TEMP/test_fbt_twist_axis"
+        "$RUNNER_TEMP/test_fbt_twist_axis"
         python -B tests/test_neck_offset_cli.py
 
     - name: Test HDR10+ CPU metadata fixture when dependencies are available

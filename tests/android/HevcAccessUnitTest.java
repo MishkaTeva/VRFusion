@@ -70,12 +70,23 @@ public final class HevcAccessUnitTest {
             check(state.awaiting(), "CRA with full config cannot recover after loss");
             add(au,idr); add(au,aud);
             check(state.awaiting(), "IDR without repeated config cannot recover");
+            // Adjacent incomplete AUs must not pool their parameter sets.
+            byte[][] config = {vps, sps, pps};
+            for (int missing = 0; missing < config.length; missing++) {
+                for (int i = 0; i < config.length; i++) {
+                    if (i != missing) add(au, config[i]);
+                }
+                add(au,idr); add(au,aud);
+                check(state.awaiting(), "IDR recovered without parameter set " + (32 + missing));
+            }
             add(au,vps); add(au,sps); add(au,pps); add(au,idr); add(au,aud);
             check(!state.awaiting(), "real IDR with repeated config recovers after loss");
             add(au,p); add(au,aud);
             check(decisions.equals(Arrays.asList("false:true:false", "true:true:true", "false:true:false",
                     "false:false:false", "true:true:true", "false:true:true",
-                    "false:true:false", "true:false:false", "true:true:true", "false:false:true")),
+                    "false:true:false", "true:false:false",
+                    "true:false:false", "true:false:false", "true:false:false",
+                    "true:true:true", "false:false:true")),
                     "parser-to-recovery decisions for CRA and IDR type " + idrType);
         }
     }

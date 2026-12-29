@@ -318,6 +318,11 @@ mod tests{
         let mut b = route(at);
         b.key.epoch = "1123456789abcdef0123456789abcdef".into();
         b.key.slot = 2;
+        // Detect comparisons that accidentally ignore one part of the route key.
+        let mut epoch_only = a.clone();
+        epoch_only.key.epoch = b.key.epoch.clone();
+        let mut slot_only = a.clone();
+        slot_only.key.slot = b.key.slot;
         let refreshed_a = route(at + Duration::from_millis(20));
         let before_loss = at + Duration::from_millis(20);
         let loss_at = before_loss + Duration::from_millis(1);
@@ -337,7 +342,7 @@ mod tests{
         assert_eq!(work.poll(Some(&a), before_loss), None);
         tx.send(Completion { feedback:Feedback::Applied, received:ack_at }).unwrap();
         assert_eq!(work.poll(Some(&refreshed_a), ack_at), Some((Feedback::Applied, Some(plan))));
-        for missing_or_changed in [None, Some(&b)] {
+        for missing_or_changed in [None, Some(&b), Some(&epoch_only), Some(&slot_only)] {
             let (tx, mut work) = pending();
             assert_eq!(work.poll(Some(&a), before_loss), None);
             assert_eq!(work.poll(missing_or_changed, loss_at), None);

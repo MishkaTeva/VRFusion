@@ -94,6 +94,7 @@ public:
    unsigned type=(p[h]>>1)&63;
    if(type==35){if(vcl||i!=0)throw std::runtime_error("DOVI misplaced AUD");++aud;}
    if(type<=31)vcl=true;
+   if(type==36||type==37)throw std::runtime_error("DOVI unexpected terminal EOS/EOB");
    if(type==62||type==63)throw std::runtime_error("DOVI unexpected existing RPU/EL");
    i=h+2;
   }

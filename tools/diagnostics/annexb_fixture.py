@@ -217,9 +217,11 @@ def write_exclusive(path, data):
                 raise OSError
             stream.flush()
             os.fsync(stream.fileno())
-        os.link(temp, path)
-    except FileExistsError:
-        problem = "output_exists"
+        try:
+            os.link(temp, path)
+        except FileExistsError:
+            # Only the final link can establish a destination collision.
+            problem = "output_exists"
     except (OSError, ValueError, RuntimeError):
         problem = "output_failed"
     finally:
@@ -257,6 +259,9 @@ def main():
     except FixtureError as error:
         result["result"] = error.report("UNAVAILABLE" if str(error) in (
             "tool_unavailable", "encoder_unavailable") else "FAIL")
+        if str(error) == "output_cleanup_unconfirmed":
+            # Only temporary-name removal failed if publication had no prior error.
+            result["result"]["output_written"] = error.primary is None
     print(json.dumps(result, indent=2))
     return 0 if result["result"]["status"] == "PASS" else 1
 

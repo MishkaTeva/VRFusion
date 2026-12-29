@@ -50,6 +50,7 @@
 #include "kinect_sensor_selection.h"
 #include "kinect_camera.h"
 #include "kinect_camera_pipe.h"
+#include "kinect_frame_budget.h"
 #include "hmd_imu.h"
 #include "neutral_yaw_confirmation.h"
 #include "imu_session.h"
@@ -3060,6 +3061,7 @@ static void KinectThread() {
     vrfusion::RadarSkeleton radarSkeleton;
     vrfusion::KinectHeadMotion headMotion;
     vrfusion::KinectSdkSmoothing sdkSmoothing;
+    vrfusion::KinectFrameBudget frameBudget;
     vrfusion::FbtProfile lastProfile{};
     vrfusion::FbtOffsets lastOffsets{};
     unsigned lastAppliedOffsets=0;
@@ -3170,6 +3172,7 @@ static void KinectThread() {
         // and camera processing below even when skeleton tracking is unavailable.
         if (skeletonWait == WAIT_FAILED) Sleep(40);
         if (skeletonWait == WAIT_OBJECT_0) {
+            const auto skeletonWorkStart = std::chrono::steady_clock::now();
             NUI_SKELETON_FRAME frame{};
             const auto frameGeneration=PendingFbtGeneration();
             const auto autoFrameGeneration=PendingFbtAutoGeneration();
@@ -3868,6 +3871,9 @@ static void KinectThread() {
                 skeletonDiag.Acquisition(vrfusion::KinectAcquisition::ReadFailed,0);
                 InvalidateHmdYawObservation();
             }
+            const double skeletonWorkMs = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - skeletonWorkStart).count();
+            frameBudget.ObserveSkeletonWorkMs(GetTickCount64(), skeletonWorkMs);
         } else {
             skeletonDiag.Acquisition(skeletonWait==WAIT_TIMEOUT?vrfusion::KinectAcquisition::Timeout:
                 vrfusion::KinectAcquisition::WaitFailed,0);
@@ -3886,6 +3892,8 @@ static void KinectThread() {
         const auto camSelection = g_kinectCamSelection.load();
         const int camMode = vrfusion::CameraMode(camSelection);
         const int activeMode = camMode ? camMode : (g_kinectCamPipeActive.load() ? 1 : 0);
+        const bool allowAux = frameBudget.AllowAuxiliary(bodyNow, false);
+        bool auxConsumed = false;
         const bool depthPreview = activeMode == 2 || activeMode == 3;
         // The radar and the preview share a single depth read, so neither consumes
         // a frame from under the other when depth preview is active.
@@ -4038,11 +4046,11 @@ static void KinectThread() {
                                 lastRadarSend = nowRadar;
                             }
                         }
-                        if (depthPreview) {
+                        if (depthPreview && allowAux) {
                             auto slot = acquireCamSlot();
                             if (vrfusion::ConvertKinectDepth(lockedRect.pBits,
                                 lockedRect.Pitch, lockedRect.size, activeMode == 3,
-                                slot->data(), slot->size())) publishCamera(camSelection, nowRadar, std::move(slot));
+                                slot->data(), slot->size())) { publishCamera(camSelection, nowRadar, std::move(slot)); auxConsumed = true; }
                         }
                     }
                     if (depthLocked) pTex->UnlockRect(0);
@@ -4051,7 +4059,7 @@ static void KinectThread() {
             }
         }
 
-        if ((activeMode == 1 || activeMode == 4) && hColorStream != INVALID_HANDLE_VALUE &&
+        if ((activeMode == 1 || activeMode == 4) && allowAux && hColorStream != INVALID_HANDLE_VALUE &&
             WaitForSingleObject(hColorEvent, 0) == WAIT_OBJECT_0) {
             const auto acquired = std::chrono::steady_clock::now();
             NUI_IMAGE_FRAME imgFrame{};
@@ -4063,12 +4071,13 @@ static void KinectThread() {
                         const bool converted = vrfusion::ConvertKinectColor(rect.pBits,
                             rect.Pitch, rect.size, slot->data(), slot->size());
                         tex->UnlockRect(0);
-                        if (converted) publishCamera(camSelection, acquired, std::move(slot));
+                        if (converted) { publishCamera(camSelection, acquired, std::move(slot)); auxConsumed = true; }
                     }
                 }
                 SafeReleaseImageFrame(sensor, hColorStream, &imgFrame);
             }
         }
+        if (auxConsumed) (void)frameBudget.AllowAuxiliary(bodyNow, true);
     }
 
     sensorRunning.store(false);
