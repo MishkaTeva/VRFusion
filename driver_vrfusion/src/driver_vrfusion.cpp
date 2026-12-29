@@ -1211,23 +1211,26 @@ public:
         props->SetStringProperty(m_container, Prop_InputProfilePath_String,    "{vrfusion}/input/vrfusion_hmd_profile.json");
 
         auto proximity = k_ulInvalidInputComponentHandle;
-        if (auto vrinput = VRDriverInput()) {
-            // Valve reserves this exact input path for HMD standby/wake.
-            if (vrinput->CreateBooleanComponent(m_container, "/proximity", &proximity) == VRInputError_None &&
-                proximity != k_ulInvalidInputComponentHandle) {
-                vrinput->UpdateBooleanComponent(proximity, false, 0.0);
-            } else {
-                proximity = k_ulInvalidInputComponentHandle;
-            }
-        }
+        uint64_t proximityGeneration=0;
         {
             std::lock_guard<std::mutex> lk(m_mutex);
-            m_hProximity = proximity;
+            proximityGeneration=BeginProximityActivationLocked();
             m_userPresent = false;
             m_mirrorPresenter.SetPhoneStandby(PhoneFrameGate::Reason::Presence, true);
             m_phoneActivity.ClearPresence();
             SetDeviceStandbyLocked(false);
         }
+        if (proximityGeneration) if (auto vrinput = VRDriverInput()) {
+            // Valve reserves this exact input path for HMD standby/wake.
+            if (vrinput->CreateBooleanComponent(m_container, "/proximity", &proximity) != VRInputError_None) {
+                proximity = k_ulInvalidInputComponentHandle;
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lk(m_mutex);
+            CompleteProximityActivationLocked(proximityGeneration,proximity);
+        }
+        if (proximityGeneration) PublishProximityAttempt(GetTickCount64(),proximityGeneration);
 
         m_vsyncTimer.CreateIfEmpty([] {
             return CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
@@ -1247,6 +1250,10 @@ public:
         // Retire outstanding waits before teardown; stale publication cannot
         // overwrite a later activation's anchor.
         m_vsyncTiming.Deactivate();
+        {
+            std::lock_guard<std::mutex> lk(m_mutex);
+            RetireProximityLocked();
+        }
         m_mirrorPresenter.Stop();
         m_activated = false;
         m_deviceId = k_unTrackedDeviceIndexInvalid;
@@ -1422,25 +1429,24 @@ public:
     }
     // Both session-control and UDP threads serialize proximity through the session mutex.
     void RefreshPhonePresence(uint64_t nowMs) {
-        VRInputComponentHandle_t proximity;
-        bool present;
         {
             std::lock_guard<std::mutex> lk(m_mutex);
-            proximity = m_hProximity;
             if (!m_activated) return;
-            present = m_phoneActivity.PresentAt(nowMs);
-            if (present == m_userPresent) return;
-            m_userPresent = present;
-            // Black the phone immediately when local proximity expires, even if
-            // SteamVR delays/omits EnterStandby or proximity creation failed.
-            // Wake only this reason; Device and Runtime remain independent.
-            m_mirrorPresenter.SetPhoneStandby(PhoneFrameGate::Reason::Presence, !present);
-        }
-        if (m_activated && proximity != k_ulInvalidInputComponentHandle) {
-            if (auto vrinput = VRDriverInput()) {
-                vrinput->UpdateBooleanComponent(proximity, present, 0.0);
+            const bool present = m_phoneActivity.PresentAt(nowMs);
+            if (present != m_userPresent) {
+                m_userPresent = present;
+                // Black immediately even if the runtime publication fails.
+                // Device and Runtime standby remain independent.
+                m_mirrorPresenter.SetPhoneStandby(PhoneFrameGate::Reason::Presence, !present);
+                if (m_proximityRevision == UINT64_MAX) {
+                    RetireProximityLocked(); // fail closed on impossible revision exhaustion
+                } else {
+                    ++m_proximityRevision;
+                    m_proximityPending=true;
+                }
             }
         }
+        PublishProximityAttempt(nowMs);
     }
 
     void UpdatePosition(float px, float py, float pz,vrfusion::FloorVec3 velocity,uint64_t sampleMs,
@@ -1586,6 +1592,79 @@ public:
     }
 
 private:
+    void RetireProximityLocked() noexcept {
+        if (m_proximityGeneration != UINT64_MAX) ++m_proximityGeneration;
+        m_proximityRevision=0;
+        m_hProximity = k_ulInvalidInputComponentHandle;
+        m_proximityPending=false;
+        m_proximityRetry.Reset();
+        // Never clear m_proximityInFlight here: an entered external call from
+        // the old activation must return before even a reused handle is sent.
+    }
+    uint64_t BeginProximityActivationLocked() noexcept {
+        RetireProximityLocked();
+        return m_proximityGeneration == UINT64_MAX ? 0 : m_proximityGeneration;
+    }
+    void CompleteProximityActivationLocked(uint64_t generation,VRInputComponentHandle_t handle) noexcept {
+        if (!generation||generation!=m_proximityGeneration)return;
+        m_hProximity=handle;
+        m_proximityRetry.Reset();
+        m_proximityPending=handle!=k_ulInvalidInputComponentHandle;
+    }
+    void CompleteProximityAttemptLocked(std::optional<vr::EVRInputError> result,uint64_t nowMs) noexcept {
+        // Explicit invalid handles/devices are not safe to reuse; a new
+        // activation can create a new component. Other failures (including
+        // temporarily unavailable interface) use the bounded current-value retry.
+        if (result==vr::VRInputError_InvalidHandle||result==vr::VRInputError_InvalidDevice) {
+            m_hProximity=k_ulInvalidInputComponentHandle;
+            m_proximityPending=false;
+            m_proximityRetry.Reset();
+        } else {
+            m_proximityRetry.Complete(result==vr::VRInputError_None,nowMs);
+        }
+    }
+    void PublishProximityAttempt(uint64_t nowMs,uint64_t initialGeneration=0) {
+        VRInputComponentHandle_t proximity;
+        uint64_t generation,revision;
+        bool present;
+        {
+            std::lock_guard<std::mutex> lk(m_mutex);
+            const bool eligible=initialGeneration?initialGeneration==m_proximityGeneration:m_activated.load();
+            if (!eligible||m_proximityInFlight||m_hProximity==k_ulInvalidInputComponentHandle||
+                m_proximityRetry.Decide(m_proximityPending,false,nowMs)==vrfusion::InputPublishDecision::Skip)return;
+            proximity=m_hProximity;generation=m_proximityGeneration;revision=m_proximityRevision;present=m_userPresent;
+            m_proximityInFlight=true;
+            m_proximityPending=false;
+        }
+        // Snapshot checks and completion run under the pose mutex, but no
+        // OpenVR calls do. Normal session callers are additionally serialized.
+        const auto componentLocked=[&] {
+            return generation==m_proximityGeneration&&proximity==m_hProximity;
+        };
+        const auto currentLocked=[&] {
+            return (initialGeneration?initialGeneration==m_proximityGeneration:m_activated.load())&&
+                componentLocked()&&revision==m_proximityRevision&&present==m_userPresent;
+        };
+        std::optional<vr::EVRInputError> result;
+        if (auto vrinput=VRDriverInput()) {
+            {
+                std::lock_guard<std::mutex> lk(m_mutex);
+                if (!currentLocked()) {m_proximityInFlight=false;return;}
+            }
+            // Once entered, the call cannot be recalled. A newer activation
+            // or desired revision waits for this single flight to finish.
+            result=vrinput->UpdateBooleanComponent(proximity,present,0.0);
+        }
+        {
+            std::lock_guard<std::mutex> lk(m_mutex);
+            // Invalidity belongs to the component's activation, not the
+            // rejected desired value. Never retire a newer reused handle.
+            const bool invalid=result==vr::VRInputError_InvalidHandle||result==vr::VRInputError_InvalidDevice;
+            if (currentLocked()||(invalid&&componentLocked()))
+                CompleteProximityAttemptLocked(result,nowMs);
+            m_proximityInFlight=false;
+        }
+    }
     void SetDeviceStandbyLocked(bool standby) {
         if (m_deviceStandby == standby) return; // Avoid the frame lock during ordinary head motion.
         m_deviceStandby = standby;
@@ -1610,6 +1689,9 @@ private:
     bool m_userPresent = false;
     PhoneStandbyActivity m_phoneActivity;
     VRInputComponentHandle_t m_hProximity = k_ulInvalidInputComponentHandle;
+    uint64_t m_proximityGeneration=0,m_proximityRevision=0; // under m_mutex; no wrap
+    bool m_proximityPending=false,m_proximityInFlight=false;
+    vrfusion::InputPublishRetry m_proximityRetry;
 };
 
 // ════════════════════════════════════════════════════════════════════

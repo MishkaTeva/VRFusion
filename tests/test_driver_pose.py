@@ -17,7 +17,7 @@ def section(start, end):
 
 hmd = section("class CVRFusionHMD", "bool ReceiveImu(")
 hmd = hmd[hmd.index("DriverPose_t GetPose() override"):].replace(" override", "")
-presence = section("    void RefreshPhonePresence(uint64_t nowMs)", "    void UpdatePosition(float px")
+presence = section("    void RefreshPhonePresence(uint64_t nowMs)", "    void UpdatePosition(float px") + section("    void RetireProximityLocked()", "    void SetDeviceStandbyLocked(bool standby)")
 hmd_pos = section("    void UpdatePosition(float px", "    bool IsActivated() const")
 flip = section("if (hmdHorizValid &&", "g_isFacingBack.store(s_isFacingBack);")
 raw_fwd = section("// Raw Kinect upper-body forward before swap,", "g_isFacingBack.store(s_isFacingBack);")
@@ -936,13 +936,16 @@ constexpr auto k_ulInvalidInputComponentHandle = uint64_t(0);
 struct FakeVRInput {
     unsigned writes=0; bool latest=true;
     VRInputComponentHandle_t failHandle=0;
+    vr::EVRInputError failCode=vr::VRInputError_InvalidHandle;
+    vr::EVRInputError afterCallbackCode=vr::VRInputError_None;
     void (*onUpdate)(VRInputComponentHandle_t)=nullptr;
     float values[64]{};
     vr::EVRInputError UpdateBooleanComponent(VRInputComponentHandle_t handle, bool present, double){
-        ++writes; assert(handle<64); if(handle==failHandle)return vr::VRInputError_InvalidHandle;
+        ++writes; assert(handle<64); if(handle==failHandle)return failCode;
         latest=present;values[handle]=present?1.0f:0.0f;
+        const auto result=afterCallbackCode;
         if(onUpdate)onUpdate(handle);
-        return VRInputError_None;
+        return result;
     }
     vr::EVRInputError UpdateScalarComponent(VRInputComponentHandle_t handle,float value,double){
         ++writes; assert(handle<64); if(handle==failHandle)return vr::VRInputError_InvalidHandle;
@@ -952,14 +955,35 @@ struct FakeVRInput {
     }
 };
 static FakeVRInput testInput;
-static FakeVRInput* VRDriverInput(){return &testInput;}
+static bool testInputAvailable=true;
+static FakeVRInput* VRDriverInput(){return testInputAvailable?&testInput:nullptr;}
 struct FakePresenceHmd {
-    bool m_activated=true,m_userPresent=true;
+    std::atomic<bool> m_activated{true};bool m_userPresent=true;
     VRInputComponentHandle_t m_hProximity=1;
+    uint64_t m_proximityGeneration=1,m_proximityRevision=0;
+    bool m_proximityPending=false,m_proximityInFlight=false;
+    vrfusion::InputPublishRetry m_proximityRetry;
     std::mutex m_mutex;
     PhoneStandbyActivity m_phoneActivity;
     struct {PhoneFrameGate gate;void SetPhoneStandby(PhoneFrameGate::Reason r,bool asleep){gate.Set(r,asleep);}} m_mirrorPresenter;
 ''' + presence + r'''
+    void ActivateFake(VRInputComponentHandle_t handle,uint64_t now){
+        uint64_t generation;
+        {
+            std::lock_guard<std::mutex> lk(m_mutex);
+            m_activated=false;
+            generation=BeginProximityActivationLocked();
+            m_userPresent=false;m_phoneActivity.ClearPresence();
+            m_mirrorPresenter.SetPhoneStandby(PhoneFrameGate::Reason::Presence,true);
+            CompleteProximityActivationLocked(generation,handle);
+        }
+        if(generation)PublishProximityAttempt(now,generation);
+        m_activated=true;
+    }
+    void DeactivateFake(){
+        std::lock_guard<std::mutex> lk(m_mutex);
+        RetireProximityLocked();m_activated=false;
+    }
 };
 static void testPresenceEntry() {
     using Reason=PhoneFrameGate::Reason;using Output=PhoneFrameCursor::Output;
@@ -983,6 +1007,138 @@ static void testPresenceEntry() {
     h.RefreshPhonePresence(40120);assert(gate.Epoch()&1);assert(testInput.writes==2);
     h.m_phoneActivity.Reset(40130);h.RefreshPhonePresence(40130);assert(!(gate.Epoch()&1));
     h.m_activated=false;h.RefreshPhonePresence(60130);assert(!(gate.Epoch()&1));
+}
+static FakePresenceHmd* callbackPresence=nullptr;
+static void testPresencePublicationRetry(){
+    using Reason=PhoneFrameGate::Reason;
+    testInput={};testInputAvailable=true;
+    // Genuine transient rejection: local frame gate blacks immediately, same
+    // desired value retries only at the existing 100 ms boundary.
+    {
+        FakePresenceHmd h;h.m_phoneActivity.Reset(100);
+        testInput.failHandle=1;testInput.failCode=vr::VRInputError_IPCError;
+        h.RefreshPhonePresence(20100);
+        assert(!h.m_userPresent&&(h.m_mirrorPresenter.gate.Epoch()&1)&&testInput.latest&&testInput.writes==1);
+        const auto asleep=h.m_mirrorPresenter.gate.Epoch();
+        testInput.failHandle=0;
+        h.RefreshPhonePresence(20199);assert(testInput.writes==1);
+        h.RefreshPhonePresence(20200);assert(testInput.writes==2&&!testInput.latest&&h.m_mirrorPresenter.gate.Epoch()==asleep);
+        h.RefreshPhonePresence(20300);assert(testInput.writes==2);
+    }
+    // Initial false write is subject to identical retry rules, and a new desired
+    // value overrides an older failed false publication immediately.
+    {
+        testInput={};FakePresenceHmd h;testInput.failHandle=1;testInput.failCode=vr::VRInputError_IPCError;
+        h.ActivateFake(1,100);assert(testInput.writes==1&&testInput.latest);
+        testInput.failHandle=0;h.RefreshPhonePresence(199);assert(testInput.writes==1);
+        h.RefreshPhonePresence(200);assert(testInput.writes==2&&!testInput.latest);
+        testInput.failHandle=1;h.ActivateFake(1,300);assert(testInput.writes==3);
+        testInput.failHandle=0;h.m_phoneActivity.Reset(301);
+        h.RefreshPhonePresence(301);assert(testInput.writes==4&&testInput.latest&&!h.m_proximityInFlight);
+        h.RefreshPhonePresence(302);assert(testInput.writes==4);
+    }
+    // Temporarily unavailable runtime interface is retried only when valid handle
+    // exists. Explicit invalid handle/device is retired, not blindly reused.
+    {
+        testInput={};FakePresenceHmd h;testInputAvailable=false;h.ActivateFake(1,100);
+        assert(testInput.writes==0);testInputAvailable=true;
+        h.RefreshPhonePresence(199);assert(testInput.writes==0);
+        h.RefreshPhonePresence(200);assert(testInput.writes==1&&!testInput.latest);
+        h.ActivateFake(k_ulInvalidInputComponentHandle,300);h.m_phoneActivity.Reset(301);
+        h.RefreshPhonePresence(301);assert(testInput.writes==1&&!(h.m_mirrorPresenter.gate.Epoch()&1));
+        testInput.failHandle=1;testInput.failCode=vr::VRInputError_InvalidHandle;
+        h.ActivateFake(1,400);assert(testInput.writes==2&&h.m_hProximity==k_ulInvalidInputComponentHandle);
+        testInput.failHandle=0;h.RefreshPhonePresence(600);assert(testInput.writes==2);
+    }
+    // Reentrant desired ABA during an entered Update must not start another
+    // native call, or let its stale completion acknowledge the latest revision.
+    {
+        testInput={};FakePresenceHmd h;h.m_phoneActivity.Reset(100);callbackPresence=&h;
+        testInput.onUpdate=[](VRInputComponentHandle_t){
+            testInput.onUpdate=nullptr;
+            assert(callbackPresence->m_proximityInFlight); // no pose mutex held
+            callbackPresence->m_phoneActivity.Reset(20101);callbackPresence->RefreshPhonePresence(20101);
+            callbackPresence->m_phoneActivity.ClearPresence();callbackPresence->RefreshPhonePresence(20102);
+            assert(testInput.writes==1);
+        };
+        h.RefreshPhonePresence(20100);assert(!h.m_proximityInFlight&&h.m_proximityPending&&testInput.writes==1);
+        h.RefreshPhonePresence(20103);assert(testInput.writes==2&&!testInput.latest&&!h.m_proximityPending);
+        h.RefreshPhonePresence(20104);assert(testInput.writes==2);
+    }
+    // In-flight old activation cannot block local state or acknowledge/re-enter
+    // publication on a newly activated same numerical handle.
+    {
+        testInput={};FakePresenceHmd h;h.m_phoneActivity.Reset(100);callbackPresence=&h;
+        testInput.onUpdate=[](VRInputComponentHandle_t){
+            testInput.onUpdate=nullptr;
+            callbackPresence->DeactivateFake();
+            callbackPresence->ActivateFake(1,20101); // same handle, new generation
+            callbackPresence->m_phoneActivity.Reset(20102);callbackPresence->RefreshPhonePresence(20102);
+            assert(testInput.writes==1&&callbackPresence->m_proximityInFlight&&callbackPresence->m_proximityPending);
+        };
+        h.RefreshPhonePresence(20100);
+        assert(!h.m_proximityInFlight&&h.m_proximityPending&&h.m_userPresent&&testInput.writes==1&&!testInput.latest);
+        h.RefreshPhonePresence(20103);assert(testInput.writes==2&&testInput.latest&&!h.m_proximityPending);
+        h.RefreshPhonePresence(20104);assert(testInput.writes==2);
+    }
+    // Invalidity is activation-owned even when a desired revision changes
+    // inside the call. A stale completion from a retired activation must
+    // never retire its replacement, even when the numeric handle is reused.
+    for(const auto invalidCode:{vr::VRInputError_InvalidHandle,vr::VRInputError_InvalidDevice}){
+        testInput={};FakePresenceHmd h;h.m_phoneActivity.Reset(100);callbackPresence=&h;
+        testInput.afterCallbackCode=invalidCode;
+        testInput.onUpdate=[](VRInputComponentHandle_t){
+            testInput.onUpdate=nullptr;
+            callbackPresence->m_phoneActivity.Reset(20101);callbackPresence->RefreshPhonePresence(20101);
+            assert(callbackPresence->m_proximityPending&&testInput.writes==1);
+        };
+        h.RefreshPhonePresence(20100);
+        assert(h.m_userPresent&&!(h.m_mirrorPresenter.gate.Epoch()&1));
+        assert(!h.m_proximityInFlight&&!h.m_proximityPending&&h.m_hProximity==k_ulInvalidInputComponentHandle);
+        testInput.afterCallbackCode=vr::VRInputError_None;
+        h.RefreshPhonePresence(20200);assert(testInput.writes==1);
+        testInput={};FakePresenceHmd replacement;replacement.m_phoneActivity.Reset(100);callbackPresence=&replacement;
+        testInput.afterCallbackCode=invalidCode;
+        testInput.onUpdate=[](VRInputComponentHandle_t){
+            testInput.onUpdate=nullptr;
+            callbackPresence->DeactivateFake();
+            callbackPresence->ActivateFake(1,20101);
+            callbackPresence->m_phoneActivity.Reset(20102);callbackPresence->RefreshPhonePresence(20102);
+            assert(callbackPresence->m_proximityPending&&testInput.writes==1);
+        };
+        replacement.RefreshPhonePresence(20100);
+        assert(!replacement.m_proximityInFlight&&replacement.m_proximityPending&&replacement.m_hProximity==1);
+        testInput.afterCallbackCode=vr::VRInputError_None;
+        replacement.RefreshPhonePresence(20103);assert(testInput.writes==2&&testInput.latest&&!replacement.m_proximityPending);
+    }
+    // A delayed Create result stages only its matching generation.
+    {
+        testInput={};FakePresenceHmd h;
+        uint64_t staleGeneration;
+        {
+            std::lock_guard<std::mutex> lk(h.m_mutex);
+            staleGeneration=h.BeginProximityActivationLocked();
+        }
+        h.DeactivateFake();h.ActivateFake(2,100);
+        h.m_phoneActivity.Reset(101);h.RefreshPhonePresence(101);
+        {
+            std::lock_guard<std::mutex> lk(h.m_mutex);
+            h.CompleteProximityActivationLocked(staleGeneration,1);
+        }
+        assert(h.m_hProximity==2&&h.m_userPresent&&!(h.m_mirrorPresenter.gate.Epoch()&1));
+        h.RefreshPhonePresence(102);assert(testInput.writes==2&&testInput.latest);
+    }
+    // Independent runtime/device reasons are not cleared by a proximity wake retry.
+    {
+        testInput={};FakePresenceHmd h;h.ActivateFake(1,100);
+        h.m_mirrorPresenter.gate.Set(Reason::Runtime,true);h.m_mirrorPresenter.gate.Set(Reason::Device,true);
+        const auto asleep=h.m_mirrorPresenter.gate.Epoch();
+        h.m_phoneActivity.Reset(101);h.RefreshPhonePresence(101);
+        assert(testInput.latest&&h.m_mirrorPresenter.gate.Epoch()==asleep);
+        h.m_mirrorPresenter.gate.Set(Reason::Runtime,false);assert(h.m_mirrorPresenter.gate.Epoch()==asleep);
+        h.m_mirrorPresenter.gate.Set(Reason::Device,false);assert(h.m_mirrorPresenter.gate.Epoch()!=asleep);
+    }
+    callbackPresence=nullptr;testInput={};testInputAvailable=true;
 }
 using DWORD = uint32_t;
 using WORD = uint16_t;
@@ -2340,7 +2496,7 @@ int main() {
     testHmdWorldAlignment(); testFbtPersistenceWithoutPoseLock(); testFrozenDriverEntryPoint();
     testKinectSilenceExpiresWithoutEmptyFrames(); testRadarLifecycleRetirement();
     testPose(); testFlip(); testMirrorFacingAndHypot(); testFacingNeedsFreshImu(); testYaw(); testYawEpoch(); testNeutralYawClickQuality(); testNeutralYawOneShot();
-    testPhoneSceneRate(); testPhoneCaptureAge(); testPresenceEntry(); testPhoneStandby(); testPhoneActivityAndHeadTranslation(); testMeasuredKinectLeg(); testForwardUpPoleContinuity(); testTrustedParallelPole(); testControllerFlipMissing(); testPoseValidation(); testTrackerAcceptance(); testNonLegExplicitHoldExpiry(); testBaseStationSelectionValidity();
+    testPhoneSceneRate(); testPhoneCaptureAge(); testPresenceEntry(); testPresencePublicationRetry(); testPhoneStandby(); testPhoneActivityAndHeadTranslation(); testMeasuredKinectLeg(); testForwardUpPoleContinuity(); testTrustedParallelPole(); testControllerFlipMissing(); testPoseValidation(); testTrackerAcceptance(); testNonLegExplicitHoldExpiry(); testBaseStationSelectionValidity();
     testPadInputSourceChanges(); testPadMappingSnapshot(); testKinectTiltMailbox(); testSynchronizedTimerAndWorkerRestart(); testMirrorReadinessAndVsyncFallback(); testVirtualVsyncTiming(); testDisplayLeaseDispatch();
 }
 '''
