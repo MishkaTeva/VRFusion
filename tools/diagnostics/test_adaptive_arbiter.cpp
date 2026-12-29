@@ -1,3 +1,6 @@
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
 #include <cassert>
 #include <cstdint>
 #include <iostream>
@@ -34,7 +37,8 @@ int main() {
     burst.phoneThermal = ThermalState::Hot;
     d = arb.Observe(burst);
     assert(d.bottleneck == Bottleneck::PhoneThermal);
-    assert(!d.actionIssued && d.action == ArbiterAction::SuggestLowerRenderScale);
+    assert(!d.actionIssued && d.action == ArbiterAction::SuggestLowerRenderScale &&
+           d.recommendation == ArbiterAction::None);
 
     // 4. Critical thermal is safety-critical and bypasses cooldown immediately.
     burst.timestampMs = 1600;
@@ -56,7 +60,8 @@ int main() {
     for (uint64_t t : {2000ULL, 2500ULL, 3000ULL, 4000ULL}) {
         calm.timestampMs = t;
         d = arb.Observe(calm);
-        assert(!d.actionIssued && d.action == ArbiterAction::PauseOrCoolPhone);
+        assert(!d.actionIssued && d.action == ArbiterAction::PauseOrCoolPhone &&
+               d.recommendation == ArbiterAction::None);
     }
     // Now 3 calm ticks AFTER 4600ms still hold PauseOrCoolPhone; 4th emits RelaxToUserDefaults!
     for (uint64_t t : {4600ULL, 5100ULL, 5600ULL}) {
@@ -66,7 +71,8 @@ int main() {
     }
     calm.timestampMs = 6100;
     d = arb.Observe(calm);
-    assert(d.action == ArbiterAction::RelaxToUserDefaults && d.actionIssued);
+    assert(d.action == ArbiterAction::RelaxToUserDefaults && d.actionIssued &&
+           d.recommendation == ArbiterAction::RelaxToUserDefaults);
 
     // 6. GPT 133: transient all-Unknown sample MUST preserve cooldown window.
     AdaptiveArbiter cdArb;
@@ -80,13 +86,14 @@ int main() {
     allUnknown.timestampMs = 1100;
     d = cdArb.Observe(allUnknown);
     assert(d.bottleneck == Bottleneck::Unknown && !d.actionIssued);
-    assert(d.action == ArbiterAction::SuggestLowerRenderScale);
+    assert(d.action == ArbiterAction::SuggestLowerRenderScale && d.recommendation == ArbiterAction::None);
 
     ArbiterInput encCrit = calm;
     encCrit.timestampMs = 1200;
     encCrit.encoder = TriState::Critical;
     d = cdArb.Observe(encCrit);
-    assert(!d.actionIssued && d.action == ArbiterAction::SuggestLowerRenderScale); // cooldown preserved!
+    assert(!d.actionIssued && d.action == ArbiterAction::SuggestLowerRenderScale &&
+           d.recommendation == ArbiterAction::None); // cooldown preserved!
     encCrit.timestampMs = 4000;
     d = cdArb.Observe(encCrit);
     assert(d.actionIssued && d.action == ArbiterAction::ReduceEncoderBitrate);
@@ -102,7 +109,8 @@ int main() {
         netOnlyOk.timestampMs = t;
         netOnlyOk.network = TriState::Ok;
         d = missArb.Observe(netOnlyOk);
-        assert(!d.actionIssued && d.action == ArbiterAction::LowerFpsTier);
+        assert(!d.actionIssued && d.action == ArbiterAction::LowerFpsTier &&
+               d.recommendation == ArbiterAction::None);
     }
 
     // 8. GPT 133: network Warn alone with local Unknown MUST NOT blindly reduce bitrate.
@@ -165,6 +173,59 @@ int main() {
     // 12. Explicit Reset() clears cooldown and state for a fresh session.
     cdArb.Reset();
     assert(cdArb.LastAction() == ArbiterAction::None && cdArb.LastBottleneck() == Bottleneck::Unknown);
+
+    // 13. One-second windows: current recommendation is independent of historical action.
+    AdaptiveArbiter current;
+    vramHigh.timestampMs = 1000;
+    d = current.Observe(vramHigh);
+    assert(d.actionIssued && d.recommendation == ArbiterAction::SuggestLowerRenderScale);
+    vramHigh.timestampMs = 2000;
+    d = current.Observe(vramHigh);
+    assert(!d.actionIssued && d.recommendation == ArbiterAction::SuggestLowerRenderScale);
+    allUnknown.timestampMs = 3000;
+    d = current.Observe(allUnknown);
+    assert(d.action == ArbiterAction::SuggestLowerRenderScale && d.recommendation == ArbiterAction::None);
+    encCrit.timestampMs = 3999;
+    d = current.Observe(encCrit);
+    assert(d.bottleneck == Bottleneck::Encoder && !d.actionIssued && d.recommendation == ArbiterAction::None);
+    encCrit.timestampMs = 4000;
+    d = current.Observe(encCrit);
+    assert(d.actionIssued && d.recommendation == ArbiterAction::ReduceEncoderBitrate);
+
+    // 14. Rollback is stale evidence, not a fresh scope or cooldown bypass.
+    AdaptiveArbiter rollback;
+    vramHigh.timestampMs = 5000;
+    assert(rollback.Observe(vramHigh).actionIssued);
+    encCrit.timestampMs = 1000;
+    d = rollback.Observe(encCrit);
+    assert(d.bottleneck == Bottleneck::Unknown && d.action == ArbiterAction::SuggestLowerRenderScale &&
+           d.recommendation == ArbiterAction::None && !d.actionIssued);
+    burst.timestampMs = 2000; // even a stale critical sample cannot replace current evidence
+    d = rollback.Observe(burst);
+    assert(d.bottleneck == Bottleneck::Unknown && d.recommendation == ArbiterAction::None && !d.actionIssued);
+    encCrit.timestampMs = 7999;
+    d = rollback.Observe(encCrit);
+    assert(!d.actionIssued && d.recommendation == ArbiterAction::None);
+    encCrit.timestampMs = 8000;
+    d = rollback.Observe(encCrit);
+    assert(d.actionIssued && d.recommendation == ArbiterAction::ReduceEncoderBitrate);
+    rollback.Reset();
+    encCrit.timestampMs = 500;
+    assert(rollback.Observe(encCrit).actionIssued);
+
+    // 15. A current critical duplicate may restore advice, not re-issue old action.
+    AdaptiveArbiter critical;
+    burst.timestampMs = 1000;
+    assert(critical.Observe(burst).actionIssued);
+    allUnknown.timestampMs = 2000;
+    assert(critical.Observe(allUnknown).recommendation == ArbiterAction::None);
+    burst.timestampMs = 2000;
+    d = critical.Observe(burst);
+    assert(!d.actionIssued && d.recommendation == ArbiterAction::PauseOrCoolPhone);
+    encCrit.timestampMs = 3999;
+    assert(critical.Observe(encCrit).recommendation == ArbiterAction::None);
+    encCrit.timestampMs = 4000;
+    assert(critical.Observe(encCrit).actionIssued); // duplicate did not extend cooldown
 
     std::cout << "ADAPTIVE_ARBITER_PASS\n";
     return 0;

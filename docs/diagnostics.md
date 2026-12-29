@@ -142,3 +142,11 @@ Host-only synthetic checks (no headset, phone, Kinect, GPU or microphone):
 python -B tests/test_floor_gravity_cli.py
 python -B tests/test_walkaround_floor_cli.py
 ```
+
+## Host-only policy preparation (J6 and F6) / Подготовка диагностик (J6 и F6)
+
+- J6: `AdaptiveArbiter` keeps prior issued `action` as history; only `recommendation` represents eligible advice from current evidence. Unknown/mismatched evidence and backwards timestamps must not produce new advice or bypass the cooldown. The helper is not connected to a live configuration writer; it does not change resolution, rate, codec, color or microphone settings.
+- F6: `CodecDoctorRun` is an explicit, bounded host-side collection coordinator for a known independent SDR 8-bit synthetic fixture. It keeps ImageReader pixel/readback evidence separate from SurfaceView unique submitted-output throughput. Scope/owner or lifecycle changes cancel the run; only the real worker teardown may release its reservation. The host fixtures do not launch MediaCodec or prove phone throughput, panel presentation, HDR, recovery, or device compatibility. Results are not cache records and nothing is automatically saved or applied. A real Android adapter and physical verification remain separate work.
+
+- J6: `action` хранит историю выданного решения, только `recommendation` представляет актуальный совет по подтверждённым входным данным. Неизвестные/несовпадающие данные и откат времени не должны создавать новый совет или обходить cooldown. Политика не подключена к изменению настроек стрима, цвета или микрофона.
+- F6: `CodecDoctorRun` — ограниченный host-координатор явного запуска для независимо заданного синтетического 8-битного SDR-материала. Проверка пикселей ImageReader и число уникальных отправленных на SurfaceView кадров разделены. Смена владельца/состояния отменяет запуск; освобождение резерва допустимо только после реального завершения worker. Host-тесты не запускают MediaCodec и не подтверждают FPS экрана, HDR, восстановление декодера или совместимость телефона. Результаты не являются записями кеша, ничего автоматически не сохраняется и не применяется. Реальный Android-адаптер и аппаратная проверка — отдельные задачи.

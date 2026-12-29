@@ -26,6 +26,8 @@ namespace vrfusion_diag {
 //     no field mixing) EXCEPT safety-critical ThermalState::Critical.
 //   - RelaxToUserDefaults requires kRecoverConsecutive (4) consecutive ALL-healthy
 //     ticks AFTER the cooldown window has elapsed.
+//   - Recommendation is current evidence only; action retains the issued history.
+//     Out-of-order ticks are rejected without advancing or clearing cooldown.
 //   - Microphone privacy: never touches or recommends enabling mic.
 
 enum class TriState : uint8_t {
@@ -89,11 +91,12 @@ struct ArbiterInput {
 
 struct ArbiterDecision {
     Bottleneck bottleneck = Bottleneck::Unknown;
-    ArbiterAction action = ArbiterAction::None;
+    ArbiterAction action = ArbiterAction::None; // Last issued action, historical only
     bool actionIssued = false;        // True ONLY on the single tick a new action fires
     bool suppressNetworkBlame = false;
     bool preserveColorIntent = true;  // Invariant: always true
     bool preserveUserCaps = true;     // Invariant: always true
+    ArbiterAction recommendation = ArbiterAction::None; // Current eligible advice only
 };
 
 class AdaptiveArbiter {
@@ -120,15 +123,19 @@ public:
         // with an explicit safety exception for Critical phone thermal.
         if (hasTimestamp_ && in.timestampMs == lastTimestampMs_) {
             if (in.phoneThermal == ThermalState::Critical
-                && lastAction_ != ArbiterAction::PauseOrCoolPhone) {
+                && lastDecision_.recommendation != ArbiterAction::PauseOrCoolPhone) {
+                const bool newAction = lastAction_ != ArbiterAction::PauseOrCoolPhone;
                 lastAction_ = ArbiterAction::PauseOrCoolPhone;
                 lastBottleneck_ = Bottleneck::PhoneThermal;
-                lastActionTimeMs_ = in.timestampMs;
-                hasLastActionTime_ = true;
+                if (newAction) {
+                    lastActionTimeMs_ = in.timestampMs;
+                    hasLastActionTime_ = true;
+                }
                 recoverStreak_ = 0;
                 out.bottleneck = Bottleneck::PhoneThermal;
                 out.action = ArbiterAction::PauseOrCoolPhone;
-                out.actionIssued = true;
+                out.actionIssued = newAction;
+                out.recommendation = ArbiterAction::PauseOrCoolPhone;
                 out.suppressNetworkBlame = true;
                 lastDecision_ = out;
                 lastDecision_.actionIssued = false;
@@ -137,12 +144,15 @@ public:
             return lastDecision_;
         }
 
-        if (hasTimestamp_ && (in.timestampMs < lastTimestampMs_
-                || (in.timestampMs - lastTimestampMs_) > kMaxGapMs)) {
+        // A regressed observation cannot establish current evidence. Preserve
+        // the prior timestamp and action cooldown; only Reset() starts a new clock scope.
+        if (hasTimestamp_ && in.timestampMs < lastTimestampMs_) {
             recoverStreak_ = 0;
-            if (in.timestampMs < lastTimestampMs_) {
-                hasLastActionTime_ = false;
-            }
+            out.action = lastAction_;
+            return out;
+        }
+        if (hasTimestamp_ && in.timestampMs - lastTimestampMs_ > kMaxGapMs) {
+            recoverStreak_ = 0;
         }
         hasTimestamp_ = true;
         lastTimestampMs_ = in.timestampMs;
@@ -192,6 +202,7 @@ public:
                 hasLastActionTime_ = true;
                 recoverStreak_ = 0;
                 out.action = desired;
+                out.recommendation = desired;
                 out.actionIssued = true;
                 lastDecision_ = out;
                 lastDecision_.actionIssued = false;
@@ -199,6 +210,9 @@ public:
             }
             lastBottleneck_ = bottleneck;
             out.action = lastAction_;
+            // A historical action is not current advice if the bottleneck now
+            // requests a different action still blocked by cooldown.
+            if (desired == lastAction_) out.recommendation = desired;
             out.actionIssued = false;
             lastDecision_ = out;
             return out;
@@ -211,6 +225,7 @@ public:
             hasLastActionTime_ = true;
             recoverStreak_ = 0;
             out.action = ArbiterAction::RelaxToUserDefaults;
+            out.recommendation = ArbiterAction::RelaxToUserDefaults;
             out.actionIssued = true;
             lastDecision_ = out;
             lastDecision_.actionIssued = false;

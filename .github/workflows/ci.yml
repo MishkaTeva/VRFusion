@@ -440,6 +440,7 @@ jobs:
           app_src/com/vrfusion/tracker/CodecDoctorCache.java \
           app_src/com/vrfusion/tracker/CodecDoctorStore.java \
           app_src/com/vrfusion/tracker/CodecDoctorProbePolicy.java \
+          app_src/com/vrfusion/tracker/CodecDoctorRun.java \
           app_src/com/vrfusion/tracker/DecoderActivity.java \
           app_src/com/vrfusion/tracker/PowerDiagnostics.java \
           app_src/com/vrfusion/tracker/SensorRateTransition.java \
@@ -479,6 +480,7 @@ jobs:
         java -cp "$classes" com.vrfusion.tracker.CodecDoctorCacheTest
         java -cp "$classes" com.vrfusion.tracker.CodecDoctorStoreTest
         java -cp "$classes" com.vrfusion.tracker.CodecDoctorProbePolicyTest
+        java -cp "$classes" com.vrfusion.tracker.CodecDoctorRunTest
         java -cp "$classes" com.vrfusion.tracker.DecoderActivityTest
         java -cp "$classes" com.vrfusion.tracker.PowerDiagnosticsTest
         java -cp "$classes" com.vrfusion.tracker.SensorRateTransitionTest
