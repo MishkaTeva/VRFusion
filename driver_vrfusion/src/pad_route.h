@@ -2,6 +2,7 @@
 #include <array>
 #include <charconv>
 #include <cstdint>
+#include <cmath>
 #include <string>
 #include <string_view>
 #include <unordered_set>
@@ -91,6 +92,68 @@ private:
     bool sampled_=false;
     std::string epoch_;
     std::unordered_set<std::string> used_;
+};
+
+// The exact game-input transform, shared by publication and route re-arm.
+// Digital inputs are 0/1; trigger inputs are normalized scalar; axes use
+// the existing mapping/inversion/deadzone/sensitivity (no new thresholds).
+struct PhysicalPadInput { float buttons[16]{}; float axes[6]{}; };
+struct MappedPadInput {
+    float trig=0.0f,sx=0.0f,sy=0.0f;
+    bool grip=false,bA=false,bB=false,sys=false,joyClick=false,joyTouch=false;
+    bool Neutral()const noexcept {
+        return trig==0.0f&&sx==0.0f&&sy==0.0f&&!grip&&!bA&&!bB&&!sys&&!joyClick&&!joyTouch;
+    }
+};
+template<class Mapping>
+inline MappedPadInput MapPadInput(const PhysicalPadInput& physical,const Mapping& mapping,bool isLeft) noexcept {
+    MappedPadInput out;
+    const int baseAct=isLeft?1:6;
+    const int stickClickAct=isLeft?11:12;
+    for(int i=0;i<16;++i){
+        const int act=mapping.buttons[i];const float v=physical.buttons[i];
+        if(act==baseAct&&v>out.trig)out.trig=v;
+        else if(act==baseAct+1&&v>0.5f)out.grip=true;
+        else if(act==baseAct+2&&v>0.5f)out.bA=true;
+        else if(act==baseAct+3&&v>0.5f)out.bB=true;
+        else if(act==baseAct+4&&v>0.5f)out.sys=true;
+        else if(act==stickClickAct&&v>0.5f)out.joyClick=true;
+    }
+    const int axBase=isLeft?0:2;
+    const auto shapeAxis=[&](int side){
+        const int src=mapping.axes[side];
+        const float v=src>=0&&src<6?physical.axes[src]*static_cast<float>(mapping.invert[side]):0.0f;
+        const float av=std::fabs(v);
+        if(av<=mapping.deadzone)return 0.0f;
+        float shaped=((av-mapping.deadzone)/(1.0f-mapping.deadzone))*mapping.sensitivity;
+        if(shaped>1.0f)shaped=1.0f;
+        return v>=0.0f?shaped:-shaped;
+    };
+    out.sx=shapeAxis(axBase);out.sy=shapeAxis(axBase+1);
+    out.joyTouch=out.joyClick||std::fabs(out.sx)>0.12f||std::fabs(out.sy)>0.12f;
+    return out;
+}
+
+// One GamepadThread owns this gate. A neutral boundary sample cannot itself
+// re-arm. Wait for a subsequent positively connected, mapped-neutral sample
+// AND successful neutral publication to both logical controllers. The very
+// first immediately connected startup remains transparent.
+class PadRouteInputGate {
+public:
+    bool Begin(bool connected,bool observedTransition,bool newEpoch) noexcept {
+        const bool boundary=observedTransition||!connected||((seenConnected_||waiting_)&&newEpoch);
+        if(boundary)waiting_=true;
+        if(connected)seenConnected_=true;
+        canRelease_=waiting_&&!boundary&&connected;
+        return connected&&!waiting_;
+    }
+    void CompleteNeutral(bool mappedNeutral,bool bothPublished) noexcept {
+        if(canRelease_&&mappedNeutral&&bothPublished)waiting_=false;
+        canRelease_=false;
+    }
+    bool Waiting()const noexcept{return waiting_;}
+private:
+    bool seenConnected_=false,waiting_=false,canRelease_=false;
 };
 
 inline void CapturePadButton(int (&mapping)[16],int phys,int action) {

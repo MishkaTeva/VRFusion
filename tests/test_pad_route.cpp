@@ -60,5 +60,34 @@ int main() {
     int mapping[16]={8,8,3,7,0,8};
     CapturePadButton(mapping,2,8);
     assert(mapping[0]==0&&mapping[1]==0&&mapping[2]==8&&mapping[3]==7&&mapping[5]==0);
+    struct Map {int buttons[16]{};int axes[4]{-1,-1,-1,-1};int invert[4]{1,1,1,1};float deadzone=.08f,sensitivity=1.0f;} m;
+    PhysicalPadInput phys{};
+    phys.buttons[0]=1;phys.buttons[14]=1.0f/255.0f;phys.axes[0]=.5f;
+    auto neutral=[&](){return MapPadInput(phys,m,true).Neutral()&&MapPadInput(phys,m,false).Neutral();};
+    assert(neutral()); // unmapped held controls do not block
+    m.buttons[14]=1;assert(!neutral()); // smallest analog trigger is real scalar activity
+    m.buttons[14]=2;assert(neutral()); // same tiny trigger as mapped digital grip is inactive
+    phys.buttons[14]=.5f;assert(neutral());phys.buttons[14]=.501f;assert(!neutral());
+    m.buttons[14]=0;m.buttons[0]=12;assert(!neutral());m.buttons[0]=0;
+    m.axes[3]=0;m.invert[3]=-1;assert(!neutral());
+    phys.axes[0]=m.deadzone;assert(neutral());phys.axes[0]=-m.deadzone;assert(neutral());
+    phys.axes[0]=.081f;assert(!neutral()); // not joyTouch, but scalar still nonzero
+    m.axes[3]=-1;assert(neutral());
+    m.axes[0]=4;phys.axes[4]=.2f;assert(!neutral());phys.axes[4]=.01f;assert(neutral());
+    PadRouteInputGate gate;
+    assert(gate.Begin(true,false,true)); // immediately connected startup unchanged
+    assert(!gate.Begin(true,true,true));gate.CompleteNeutral(true,true);assert(gate.Waiting()); // loss, same poll never clears
+    assert(!gate.Begin(true,false,false));gate.CompleteNeutral(true,false);assert(gate.Waiting()); // dirty ack
+    assert(!gate.Begin(true,false,false));gate.CompleteNeutral(false,true);assert(gate.Waiting()); // no stale release
+    assert(!gate.Begin(true,false,false));gate.CompleteNeutral(true,true);assert(!gate.Waiting());
+    assert(gate.Begin(true,false,false));
+    assert(!gate.Begin(true,false,true));gate.CompleteNeutral(true,true);assert(gate.Waiting()); // stale epoch
+    assert(!gate.Begin(false,false,false));gate.CompleteNeutral(true,true);assert(gate.Waiting()); // no physical sample
+    assert(!gate.Begin(true,false,true));gate.CompleteNeutral(true,true);assert(gate.Waiting()); // reconnect boundary
+    assert(!gate.Begin(true,false,false));gate.CompleteNeutral(true,true);assert(!gate.Waiting());
+    PadRouteInputGate disconnected;
+    assert(!disconnected.Begin(false,false,false));disconnected.CompleteNeutral(true,true);
+    assert(!disconnected.Begin(true,false,true));disconnected.CompleteNeutral(true,true);assert(disconnected.Waiting());
+    assert(!disconnected.Begin(true,false,false));disconnected.CompleteNeutral(true,true);assert(!disconnected.Waiting());
     std::cout<<"pad route PASS\n";
 }

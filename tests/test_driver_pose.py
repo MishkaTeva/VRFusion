@@ -24,7 +24,7 @@ raw_fwd = section("// Raw Kinect upper-body forward before swap,", "g_isFacingBa
 yaw = section("if (g_autoYawDriftFix.load() &&", "const bool frameFlipped =")
 yaw_state = section("static std::mutex g_hmdYawCorrectionMutex;", "static std::atomic<bool>  g_isFacingBack")
 controller = section("class CVRFusionController", "class CVRFusionTracker")
-controller_updates = controller[controller.index("    void UpdatePosition(float x"):controller.index("    void UpdateFromXInput(")]
+controller_updates = controller[controller.index("    void UpdatePosition(float x"):controller.index("    bool UpdateFromXInput(")]
 desktop_v2 = section("static vrfusion::FbtCaptureSequence g_fbtCaptureSequence;", "static bool TryFrozenFbtPose(size_t index,vr::DriverPose_t& pose) {")
 frozen_pose = section("static bool TryFrozenFbtPose(size_t index,vr::DriverPose_t& pose) {", "// Caller holds the pose mutex.")
 fbt_persistence = section("static bool SaveFbtOffsets(", "static bool FbtDiagnosticFresh") + section("static void InvalidateFbtProfileWriteLocked() {", "static std::atomic<bool>  g_kinectAutoTilt")
@@ -32,9 +32,9 @@ radar_globals = section("static std::mutex g_obstacleSampleMutex;", "static std:
 radar_lifecycle = section("static void RetireRadarObstacleSample()", "static std::mutex g_kinectSensorMutex;")
 pad_globals = section("static std::atomic<int>  g_activePadSlot", "static std::atomic<int>   g_ctrlOrientMode")
 pad_globals += section("struct PadMapping {", "class CVRFusionController")
-pad_input = section("    void UpdateFromXInput(", "    bool IsActivated() const")
+pad_input = section("    bool UpdateFromXInput(", "    bool IsActivated() const")
 pad_members = section("    std::mutex m_inputMutex;", "\n};")
-pad_publish = section("static void PublishGamepadInputs(", "static void GamepadThread()")
+pad_publish = section("static bool PublishGamepadInputs(", "static void GamepadThread()")
 vsync_query = section("    bool GetTimeSinceLastVsync(", "\nprivate:").replace(" override", "")
 tracker_class = section("class CVRFusionTracker : public ITrackedDeviceServerDriver", "class CVRFusionBaseStation")
 tracker_pose = tracker_class[tracker_class.index("    DriverPose_t GetPose() override"):tracker_class.index("    void UpdateMeasuredLeg(")].replace(" override", "")
@@ -81,6 +81,7 @@ fixture = r'''
 #include "kinect_smoothing.h"
 #include "pose_math.h"
 #include "input_publish_retry.h"
+#include "pad_route.h"
 using vr::VRInputError_None;
 using vr::TrackingResult_Uninitialized;
 using vr::TrackingResult_Running_OK;
@@ -1043,9 +1044,9 @@ static void testPadInputSourceChanges() {
     // equal packet number must not hide a changed physical snapshot.
     PublishGamepadInputs(pressed,1); assertInputs(1.0f);
     // The failed XInput poll may still carry an earlier physical snapshot.
-    PublishGamepadInputs(pressed,-1); assertInputs(0.0f);
+    assert(PublishGamepadInputs(pressed,-1)); assertInputs(0.0f);
     const auto disconnectedWrites=testInput.writes;
-    PublishGamepadInputs(pressed,-1); assert(testInput.writes==disconnectedWrites);
+    assert(PublishGamepadInputs(pressed,-1)); assert(testInput.writes==disconnectedWrites);
     PublishGamepadInputs(pressed,1); assertInputs(1.0f);
     // Remapping must still take effect without any new input packet.
     SetLegacyPadAxis(0,0,-1,true);
@@ -1062,12 +1063,15 @@ static void testPadInputSourceChanges() {
     // delay. Terminal force must repair using neutral, never failed old input.
     fixtureTickMs=1000;PublishGamepadInputs(pressed,1);assertInputs(1.0f);
     testInput.failHandle=left.m_trigger;
-    fixtureTickMs=1010;PublishGamepadInputs(pressed,-1);
+    fixtureTickMs=1010;assert(!PublishGamepadInputs(pressed,-1));
     assert(testInput.values[left.m_trigger]==1.0f&&testInput.values[left.m_triggerAxis]==0.0f);
     const auto pendingWrites=testInput.writes;
-    testInput.failHandle=0;fixtureTickMs=1011;PublishGamepadInputs(pressed,-1);
+    testInput.failHandle=0;fixtureTickMs=1011;assert(!PublishGamepadInputs(pressed,-1));
     assert(testInput.writes==pendingWrites&&testInput.values[left.m_trigger]==1.0f);
     RetireGamepadInputs();assertInputs(0.0f);assert(testInput.writes>pendingWrites);
+    assert(PublishGamepadInputs(pressed,-1)); // clean neutral skip is positive
+    right.m_activated=false;assert(!PublishGamepadInputs(pressed,-1));right.m_activated=true;
+    g_ctrlRight=nullptr;assert(!PublishGamepadInputs(pressed,-1));
     g_ctrlLeft=nullptr;g_ctrlRight=nullptr;
 }
 
@@ -2355,6 +2359,8 @@ gamepad_route_fixture = r'''
 #include "floor_geometry.h"
 #include <algorithm>
 #include <cmath>
+#include <thread>
+#include <cstdio>
 using DWORD=std::uint32_t;
 using WORD=std::uint16_t;
 constexpr DWORD ERROR_SUCCESS=0;
@@ -2363,7 +2369,7 @@ constexpr WORD XINPUT_GAMEPAD_DPAD_UP=1,XINPUT_GAMEPAD_DPAD_DOWN=2,
  XINPUT_GAMEPAD_BACK=32,XINPUT_GAMEPAD_LEFT_THUMB=64,XINPUT_GAMEPAD_RIGHT_THUMB=128,
  XINPUT_GAMEPAD_LEFT_SHOULDER=256,XINPUT_GAMEPAD_RIGHT_SHOULDER=512,
  XINPUT_GAMEPAD_A=4096,XINPUT_GAMEPAD_B=8192,XINPUT_GAMEPAD_X=16384,XINPUT_GAMEPAD_Y=32768;
-struct XINPUT_STATE {struct {WORD wButtons=0;std::uint8_t bLeftTrigger=0,bRightTrigger=0;} Gamepad;};
+struct XINPUT_STATE {struct {WORD wButtons=0;std::uint8_t bLeftTrigger=0,bRightTrigger=0;std::int16_t sThumbLX=0,sThumbLY=0,sThumbRX=0,sThumbRY=0;} Gamepad;};
 struct XINPUT_VIBRATION {WORD wLeftMotorSpeed=0,wRightMotorSpeed=0;};
 static std::atomic<bool> g_running{true};
 static std::atomic<int> g_xinputSlot{0},g_activePadSlot{-1};
@@ -2381,11 +2387,15 @@ struct Motor {int round,slot;WORD left,right;};
 static std::vector<Input> inputs;
 static std::vector<Motor> motors;
 static int scenario=0,roundNo=0,epochCounter=0,retired=0;
+static bool fixtureLost=false;
 static std::uint64_t GetTickCount64(){return 1000+static_cast<std::uint64_t>(roundNo)*10;}
 static void Request(int slot){std::lock_guard<std::mutex> l(g_padRouteMutex);g_padRoute.Request(slot);g_xinputSlot=slot;}
 static void Pulse(){if(scenario<3){g_hapticLeftAmp=1;g_hapticRightAmp=1;g_hapticLeftEndMs=4000;g_hapticRightEndMs=4000;}}
 static DWORD XInputGetState(DWORD slot,XINPUT_STATE* out){
     out->Gamepad.wButtons=XINPUT_GAMEPAD_A;
+    if(scenario==7&&roundNo==2&&slot==0){if(!fixtureLost){fixtureLost=true;return 1167;} }
+    if(scenario==7&&roundNo==3)out->Gamepad.wButtons=0;
+    if(scenario==7&&roundNo==4)out->Gamepad.wButtons=0;
     if(scenario==0&&roundNo==2&&slot==0)Request(1); // real read in flight
     return ERROR_SUCCESS;
 }
@@ -2397,11 +2407,15 @@ static std::string NewOpaqueDriverEpoch(){
     if(scenario==1&&roundNo==0){Request(1);Request(0);} // RNG in flight: same slot ABA
     std::string result(32,'1');result.back()=static_cast<char>('1'+epochCounter++);return result;
 }
-static void PublishGamepadInputs(const XINPUT_STATE& state,int slot){
+''' + section("struct PadMapping {", "static std::mutex g_padMapMutex;") + section("static vrfusion::PhysicalPadInput ReadPhysicalPadInput(", "class CVRFusionController") + r'''
+static PadMapping ReadPadMapping(){return {};}
+static bool PublishGamepadInputs(const XINPUT_STATE& state,int slot,bool,const PadMapping*){
     inputs.push_back({slot,g_activePadSlot.load(),g_lastPadMask.load(),state.Gamepad.wButtons});
+    return !(scenario==7&&roundNo==3);
 }
 static void RetireGamepadInputs(){++retired;}
 static void Sleep(unsigned){
+    if(scenario==7&&roundNo==1)std::this_thread::sleep_for(std::chrono::milliseconds(510));
     if(scenario==2&&roundNo==1){Request(1);Request(0);} // entirely between polls
     if(scenario==3){
         if(roundNo==0)fixtureRadar={0.30f,0}; // round 1: fresh close obstacle -> pulse slot 0
@@ -2409,18 +2423,19 @@ static void Sleep(unsigned){
     }
     if(scenario==5&&roundNo==1){g_hapticStrength=0.0f;}
     if(scenario==6&&roundNo==1){g_hapticLeftAmp=1;g_hapticRightAmp=1;g_hapticLeftEndMs=4000;g_hapticRightEndMs=4000;}
-    if(++roundNo==5)g_running=false;
+    if(++roundNo==(scenario==7?6:5))g_running=false;
     else Pulse();
 }
 ''' + section("static void GamepadThread()", "// ════════════════════════════════════════════════════════════════════\n//  Server Driver Provider") + r'''
 static void Reset(int which){
-    scenario=which;roundNo=epochCounter=retired=0;inputs.clear();motors.clear();
+    scenario=which;roundNo=epochCounter=retired=0;fixtureLost=false;inputs.clear();motors.clear();
     g_padRoute=vrfusion::PadRoute{};Request(0);g_running=true;g_activePadSlot=-1;g_lastPadMask=0;g_optInRadarHaptic=false;g_hapticStrength=1.0f;g_hapticLeftAmp=0;g_hapticRightAmp=0;g_hapticLeftEndMs=0;g_hapticRightEndMs=0;fixtureRadar={};Pulse();
 }
 static bool Nonzero(int round,int slot){for(auto m:motors)if(m.round==round&&m.slot==slot&&(m.left||m.right))return true;return false;}
 static bool Neutral(int round,int slot){for(auto m:motors)if(m.round==round&&m.slot==slot&&!m.left&&!m.right)return true;return false;}
 static void Expect(int round,int input,int status,std::uint32_t mask){
     const auto v=inputs.at(static_cast<std::size_t>(round));
+    if(v.slot!=input||v.status!=status||v.mask!=mask)std::fprintf(stderr,"scenario %d round %d: actual %d %d %u expected %d %d %u\n",scenario,round,v.slot,v.status,v.mask,input,status,mask);
     assert(v.slot==input&&v.status==status&&v.mask==mask);
     assert(v.buttons==(input<0?0:XINPUT_GAMEPAD_A));
 }
@@ -2429,18 +2444,18 @@ int main(){
     assert(inputs.size()==5&&retired==1);
     Expect(0,0,0,1);Expect(1,0,0,1);assert(Nonzero(1,0));
     Expect(2,-1,-1,0);assert(Neutral(2,0)&&!Nonzero(2,0)&&!Nonzero(2,1));
-    Expect(3,1,1,1);assert(Neutral(3,1)&&!Nonzero(3,1));
-    Expect(4,1,1,1);assert(Nonzero(4,1));
+    Expect(3,-1,1,1);assert(Neutral(3,1)&&!Nonzero(3,1));
+    Expect(4,-1,1,1);assert(Nonzero(4,1));
     Reset(1);GamepadThread();
     assert(inputs.size()==5&&retired==1);
     Expect(0,-1,-1,0);assert(!Nonzero(0,0)&&!Nonzero(0,1));
-    Expect(1,0,0,1);assert(Neutral(1,0)&&!Nonzero(1,0));
-    Expect(2,0,0,1);assert(Nonzero(2,0));
+    Expect(1,-1,0,1);assert(Neutral(1,0)&&!Nonzero(1,0));
+    Expect(2,-1,0,1);assert(Nonzero(2,0));
     Reset(2);GamepadThread();
     assert(inputs.size()==5&&retired==1);
     Expect(0,0,0,1);Expect(1,0,0,1);assert(Nonzero(1,0));
     Expect(2,-1,0,1);assert(Neutral(2,0)&&!Nonzero(2,0));
-    Expect(3,0,0,1);assert(Nonzero(3,0));
+    Expect(3,-1,0,1);assert(Nonzero(3,0));
     // Opt-in R3 on extracted GamepadThread: stale depth stays silent, fresh close obstacle pulses, slot switch clears.
     Reset(3);g_optInRadarHaptic=true;g_hapticLeftAmp=0;g_hapticRightAmp=0;g_hapticLeftEndMs=0;g_hapticRightEndMs=0;
     fixtureRadar={0.30f,vrfusion::kMaxFloorAgeMs};
@@ -2461,6 +2476,11 @@ int main(){
     Reset(6);g_optInRadarHaptic=true;g_hapticStrength=0.5f;fixtureRadar={0.30f,0};GamepadThread();
     assert(HasMotor(0,0,6000,6000)||HasMotor(1,0,6000,6000));
     assert(HasMotor(2,0,32767,32767));
+    // Same-slot sticky loss, immediate rescan, dirty neutral retry, and real release.
+    Reset(7);GamepadThread();
+    assert(inputs.size()==6&&retired==1);
+    Expect(0,0,0,1);Expect(1,0,0,1);
+    Expect(2,-1,0,1);Expect(3,-1,0,0);Expect(4,-1,0,0);Expect(5,0,0,1);
     g_optInRadarHaptic=false;fixtureRadar={};g_hapticStrength=1.0f;
 }
 '''
@@ -2579,9 +2599,9 @@ class DriverPoseTests(unittest.TestCase):
         self.assertLess(activation.index("m_vsyncTiming.Activate("),activation.index("m_activated = true"))
         deactivate = section("    void Deactivate() override {\n        // Retire outstanding waits", "    void EnterStandby() override")
         self.assertLess(deactivate.index("m_vsyncTiming.Deactivate()"),deactivate.index("m_mirrorPresenter.Stop()"))
-        command = section("static void DriverCommandThread()", "static void PublishGamepadInputs(")
+        command = section("static void DriverCommandThread()", "static bool PublishGamepadInputs(")
         gamepad = section("static void GamepadThread()", "class CVRFusionServerDriver")
-        self.assertIn("const PadMapping mapping=ReadPadMapping();", pad_publish)
+        self.assertIn("const PadMapping mapping=snapshot?*snapshot:ReadPadMapping();", pad_publish)
         self.assertIn("UpdateFromXInput(state, mapping, true", pad_publish)
         self.assertIn("UpdateFromXInput(state, mapping, false", pad_publish)
         self.assertIn("const PadMapping mapping=ReadPadMapping();", command)
@@ -2622,7 +2642,7 @@ class DriverPoseTests(unittest.TestCase):
         gate = gamepad.index("if(g_running&&g_padRoute.Current(routePoll))")
         self.assertLess(gamepad.index("NewOpaqueDriverEpoch()"),gate)
         self.assertLess(gate,gamepad.index("g_activePadSlot.store(foundSlot)"))
-        self.assertLess(gamepad.index("g_activePadSlot.store(foundSlot)"),gamepad.index("PublishGamepadInputs(neutral,-1)"))
+        self.assertLess(gamepad.index("g_activePadSlot.store(foundSlot)"),gamepad.index("PublishGamepadInputs(neutral,-1,false,&mapping)"))
         self.assertIn("foundSlot=-1;mask=0;state={};observedLoss=true;",gamepad)
         self.assertIn("routePoll.generation!=lastRequestGeneration",gamepad)
         self.assertIn("if (foundSlot >= 0 && !observedLoss)",gamepad)
@@ -2707,7 +2727,7 @@ class DriverPoseTests(unittest.TestCase):
             if "freezeLock(g_fbtMutex)" in block:
                 self.assertLess(block.index("sensorLock(g_kinectSensorMutex)"), block.index("freezeLock(g_fbtMutex)"))
         self.assertNotIn("sendto(", desktop_v2)
-        command = section("static void DriverCommandThread()", "static void PublishGamepadInputs(")
+        command = section("static void DriverCommandThread()", "static bool PublishGamepadInputs(")
         self.assertIn("DesktopV2Reply(dispatch,local)", command)
         self.assertIn("g_fbtCaptureSequence.Next()", command)
         self.assertIn("StopFbtProvider();", command)
@@ -2727,7 +2747,7 @@ class DriverPoseTests(unittest.TestCase):
         self.assertIn("ObserveOwned(CurrentFbtRouteLocked(),generation,sampleTime,GetTickCount64()",desktop_v2)
         self.assertIn("g_fbtAutoCaptureSequence.Next()",desktop_v2)
         self.assertIn('if(!serial)return "ERROR:capture-generation-exhausted";',desktop_v2)
-        command=section("static void DriverCommandThread()", "static void PublishGamepadInputs(")
+        command=section("static void DriverCommandThread()", "static bool PublishGamepadInputs(")
         self.assertLess(command.index("ParseFbtAvatarTargets(cmd.substr(16),target)"),command.index("BeginFbtAutoLocked(&target)"))
         self.assertIn("RetireFbtAutoLocked();",section("static void StopFbtProvider()", "static std::string DesktopV2Reply("))
         for transition in ("g_kinectSensorSelector.Disconnect();", "g_kinectSensorSelector.Stop();"):

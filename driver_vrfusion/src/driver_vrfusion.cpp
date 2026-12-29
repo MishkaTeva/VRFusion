@@ -1719,6 +1719,41 @@ static std::string FormatPadMappingStatus(const PadMapping& mapping, int slot, i
 }
 
 // ════════════════════════════════════════════════════════════════════
+static vrfusion::PhysicalPadInput ReadPhysicalPadInput(const XINPUT_STATE& state) {
+    float lt = state.Gamepad.bLeftTrigger  / 255.0f;
+    float rt = state.Gamepad.bRightTrigger / 255.0f;
+    float lx = state.Gamepad.sThumbLX / 32767.0f;
+    float ly = state.Gamepad.sThumbLY / 32767.0f;
+    float rx = state.Gamepad.sThumbRX / 32767.0f;
+    float ry = state.Gamepad.sThumbRY / 32767.0f;
+    WORD btn = state.Gamepad.wButtons;
+
+    vrfusion::PhysicalPadInput physical{};
+    const float physVal[16] = {
+        (btn & XINPUT_GAMEPAD_A) ? 1.0f : 0.0f,
+        (btn & XINPUT_GAMEPAD_B) ? 1.0f : 0.0f,
+        (btn & XINPUT_GAMEPAD_X) ? 1.0f : 0.0f,
+        (btn & XINPUT_GAMEPAD_Y) ? 1.0f : 0.0f,
+        (btn & XINPUT_GAMEPAD_LEFT_SHOULDER) ? 1.0f : 0.0f,
+        (btn & XINPUT_GAMEPAD_RIGHT_SHOULDER) ? 1.0f : 0.0f,
+        (btn & XINPUT_GAMEPAD_BACK) ? 1.0f : 0.0f,
+        (btn & XINPUT_GAMEPAD_START) ? 1.0f : 0.0f,
+        (btn & XINPUT_GAMEPAD_LEFT_THUMB) ? 1.0f : 0.0f,
+        (btn & XINPUT_GAMEPAD_RIGHT_THUMB) ? 1.0f : 0.0f,
+        (btn & XINPUT_GAMEPAD_DPAD_UP) ? 1.0f : 0.0f,
+        (btn & XINPUT_GAMEPAD_DPAD_DOWN) ? 1.0f : 0.0f,
+        (btn & XINPUT_GAMEPAD_DPAD_LEFT) ? 1.0f : 0.0f,
+        (btn & XINPUT_GAMEPAD_DPAD_RIGHT) ? 1.0f : 0.0f,
+        lt,
+        rt
+    };
+
+    std::copy_n(physVal,16,physical.buttons);
+    const float axes[6]={lx,ly,rx,ry,lt,rt};
+    std::copy_n(axes,6,physical.axes);
+    return physical;
+}
+
 class CVRFusionController : public ITrackedDeviceServerDriver {
 public:
     CVRFusionController(ETrackedControllerRole role) : m_role(role) {}
@@ -1847,14 +1882,14 @@ public:
         }
     }
 
-    void UpdateFromXInput(const XINPUT_STATE& physicalState, const PadMapping& mapping, bool isLeft, int slot,bool forceLifecycle=false) {
+    bool UpdateFromXInput(const XINPUT_STATE& physicalState, const PadMapping& mapping, bool isLeft, int slot,bool forceLifecycle=false) {
         std::lock_guard<std::mutex> inputLock(m_inputMutex);
-        if (!m_activated || m_deviceId.load() == k_unTrackedDeviceIndexInvalid) return;
+        if (!m_activated || m_deviceId.load() == k_unTrackedDeviceIndexInvalid) return false;
         auto vrinput = VRDriverInput();
         if (!vrinput) {
             m_hasPrevInput = false;
             m_inputRetry.Reset();
-            return;
+            return false;
         }
 
         // XInput's packet number is per device, not a global revision. A
@@ -1871,69 +1906,13 @@ public:
             pad.sThumbLY == previous.sThumbLY && pad.sThumbRX == previous.sThumbRX &&
             pad.sThumbRY == previous.sThumbRY);
         const auto decision = m_inputRetry.Decide(lifecycleForce, rawChanged, GetTickCount64());
-        if (decision == vrfusion::InputPublishDecision::Skip) return;
+        if (decision == vrfusion::InputPublishDecision::Skip) return m_hasPrevInput&&m_lastInputSucceeded;
         const bool force = decision == vrfusion::InputPublishDecision::Full;
 
-        float lt = state.Gamepad.bLeftTrigger  / 255.0f;
-        float rt = state.Gamepad.bRightTrigger / 255.0f;
-        float lx = state.Gamepad.sThumbLX / 32767.0f;
-        float ly = state.Gamepad.sThumbLY / 32767.0f;
-        float rx = state.Gamepad.sThumbRX / 32767.0f;
-        float ry = state.Gamepad.sThumbRY / 32767.0f;
-        WORD btn = state.Gamepad.wButtons;
-
-        float physVal[16] = {
-            (btn & XINPUT_GAMEPAD_A) ? 1.0f : 0.0f,
-            (btn & XINPUT_GAMEPAD_B) ? 1.0f : 0.0f,
-            (btn & XINPUT_GAMEPAD_X) ? 1.0f : 0.0f,
-            (btn & XINPUT_GAMEPAD_Y) ? 1.0f : 0.0f,
-            (btn & XINPUT_GAMEPAD_LEFT_SHOULDER) ? 1.0f : 0.0f,
-            (btn & XINPUT_GAMEPAD_RIGHT_SHOULDER) ? 1.0f : 0.0f,
-            (btn & XINPUT_GAMEPAD_BACK) ? 1.0f : 0.0f,
-            (btn & XINPUT_GAMEPAD_START) ? 1.0f : 0.0f,
-            (btn & XINPUT_GAMEPAD_LEFT_THUMB) ? 1.0f : 0.0f,
-            (btn & XINPUT_GAMEPAD_RIGHT_THUMB) ? 1.0f : 0.0f,
-            (btn & XINPUT_GAMEPAD_DPAD_UP) ? 1.0f : 0.0f,
-            (btn & XINPUT_GAMEPAD_DPAD_DOWN) ? 1.0f : 0.0f,
-            (btn & XINPUT_GAMEPAD_DPAD_LEFT) ? 1.0f : 0.0f,
-            (btn & XINPUT_GAMEPAD_DPAD_RIGHT) ? 1.0f : 0.0f,
-            lt,
-            rt
-        };
-
-        float trig = 0.0f;
-        bool grip = false, bA = false, bB = false, sys = false, joyClick = false;
-        int baseAct = isLeft ? 1 : 6;
-        int stickClickAct = isLeft ? 11 : 12;
-        for (int i = 0; i < 16; i++) {
-            int act = mapping.buttons[i];
-            float v = physVal[i];
-            if (act == baseAct + 0 && v > trig) trig = v;
-            else if (act == baseAct + 1 && v > 0.5f) grip = true;
-            else if (act == baseAct + 2 && v > 0.5f) bA = true;
-            else if (act == baseAct + 3 && v > 0.5f) bB = true;
-            else if (act == baseAct + 4 && v > 0.5f) sys = true;
-            else if (act == stickClickAct && v > 0.5f) joyClick = true;
-        }
-
-        float physAxes[6] = { lx, ly, rx, ry, lt, rt };
-        int axBase = isLeft ? 0 : 2;
-        int axX = mapping.axes[axBase];
-        int axY = mapping.axes[axBase + 1];
-        float sx = (axX >= 0 && axX < 6) ? physAxes[axX] * (float)mapping.invert[axBase] : 0.0f;
-        float sy = (axY >= 0 && axY < 6) ? physAxes[axY] * (float)mapping.invert[axBase + 1] : 0.0f;
-        float dz = mapping.deadzone;
-        float sens = mapping.sensitivity;
-        auto shapeAxis = [&](float v) -> float {
-            float av = fabsf(v);
-            if (av <= dz) return 0.0f;
-            float s = ((av - dz) / (1.0f - dz)) * sens;
-            if (s > 1.0f) s = 1.0f;
-            return (v >= 0.0f) ? s : -s;
-        };
-        sx = shapeAxis(sx);
-        sy = shapeAxis(sy);
-        bool joyTouch = joyClick || fabsf(sx) > 0.12f || fabsf(sy) > 0.12f;
+        const auto mapped=vrfusion::MapPadInput(ReadPhysicalPadInput(state),mapping,isLeft);
+        const float trig=mapped.trig,sx=mapped.sx,sy=mapped.sy;
+        const bool grip=mapped.grip,bA=mapped.bA,bB=mapped.bB,sys=mapped.sys;
+        const bool joyClick=mapped.joyClick,joyTouch=mapped.joyTouch;
         double now = 0.0;
         vrfusion::InputPublishBatch batch;
         const auto setBool = [&](VRInputComponentHandle_t handle, bool value) {
@@ -2011,7 +1990,9 @@ public:
         m_prevInput = state;
         m_prevMapVersion = mapVer;
         m_hasPrevInput = true;
-        m_inputRetry.Complete(batch.Succeeded(), GetTickCount64());
+        m_lastInputSucceeded=batch.Succeeded();
+        m_inputRetry.Complete(m_lastInputSucceeded, GetTickCount64());
+        return m_lastInputSucceeded;
     }
 
     bool IsActivated() const { return m_activated; }
@@ -2034,6 +2015,7 @@ private:
     VRInputComponentHandle_t m_triggerAxis = 0, m_gripValue = 0, m_gripForce = 0, m_joyX = 0, m_joyY = 0, m_joyLegacyX = 0, m_joyLegacyY = 0;
     std::atomic<VRInputComponentHandle_t> m_haptic{k_ulInvalidInputComponentHandle};
     bool m_hasPrevInput = false;
+    bool m_lastInputSucceeded = false;
     vrfusion::InputPublishRetry m_inputRetry;
     int m_prevInputSlot = -1;
     XINPUT_STATE m_prevInput{};
@@ -5044,10 +5026,11 @@ static void DriverCommandThread() {
 // ════════════════════════════════════════════════════════════════════
 //  Gamepad Polling + Keep-Alive Thread
 // ════════════════════════════════════════════════════════════════════
-static void PublishGamepadInputs(const XINPUT_STATE& state, int slot,bool forceLifecycle=false) {
-    const PadMapping mapping=ReadPadMapping();
-    if (g_ctrlLeft  && g_ctrlLeft->IsActivated())  g_ctrlLeft->UpdateFromXInput(state, mapping, true, slot,forceLifecycle);
-    if (g_ctrlRight && g_ctrlRight->IsActivated()) g_ctrlRight->UpdateFromXInput(state, mapping, false, slot,forceLifecycle);
+static bool PublishGamepadInputs(const XINPUT_STATE& state, int slot,bool forceLifecycle=false,const PadMapping* snapshot=nullptr) {
+    const PadMapping mapping=snapshot?*snapshot:ReadPadMapping();
+    const bool left=g_ctrlLeft&&g_ctrlLeft->IsActivated()&&g_ctrlLeft->UpdateFromXInput(state, mapping, true, slot,forceLifecycle);
+    const bool right=g_ctrlRight&&g_ctrlRight->IsActivated()&&g_ctrlRight->UpdateFromXInput(state, mapping, false, slot,forceLifecycle);
+    return left&&right;
 }
 static void RetireGamepadInputs() {
     // Best-effort terminal neutral publication while the existing components
@@ -5061,6 +5044,7 @@ static void RetireGamepadInputs() {
 static void GamepadThread() {
     vrfusion::MotorOutput motorOutput;
     vrfusion::HapticArbiter hapticArbiter;
+    vrfusion::PadRouteInputGate inputGate;
     int lastSlot = -1;
     uint64_t lastRequestGeneration;
     {std::lock_guard<std::mutex> lock(g_padRouteMutex);lastRequestGeneration=g_padRoute.BeginPoll().generation;}
@@ -5163,13 +5147,20 @@ static void GamepadThread() {
             lastSlot = foundSlot;
         }
 
-        // A newly observed request generation starts with neutral input, even
-        // for the same slot. A discarded poll is already neutral. Native
-        // writes are outside the route lock; a later request cannot recall
-        // a publication which this poll has already committed.
-        const XINPUT_STATE neutral{};
-        if(requestChanged||foundSlot<0)PublishGamepadInputs(neutral,-1);
-        else PublishGamepadInputs(state, foundSlot);
+        // A route loss, request transition or stale epoch cannot publish held
+        // game input, even if a rescan found the same numeric slot immediately.
+        // One mapping snapshot governs the neutral proof and both publications.
+        const PadMapping mapping=ReadPadMapping();
+        if(inputGate.Begin(foundSlot>=0,requestChanged||observedLoss,needsEpoch)) {
+            PublishGamepadInputs(state,foundSlot,false,&mapping);
+        } else {
+            const XINPUT_STATE neutral{};
+            const auto physical=ReadPhysicalPadInput(state);
+            const bool mappedNeutral=vrfusion::MapPadInput(physical,mapping,true).Neutral()&&
+                vrfusion::MapPadInput(physical,mapping,false).Neutral();
+            const bool published=PublishGamepadInputs(neutral,-1,false,&mapping);
+            inputGate.CompleteNeutral(mappedNeutral,published);
+        }
 
         // Never send a nonzero pulse in the observed-loss iteration, even
         // if a new event arrived after clearing the previous pending state.
