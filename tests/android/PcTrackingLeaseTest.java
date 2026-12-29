@@ -12,9 +12,15 @@ public final class PcTrackingLeaseTest {
     private static void rejectedActions() {
         PcTrackingLease.StartOrder order=new PcTrackingLease.StartOrder();
         PcTrackingLease lease=new PcTrackingLease();
+        order.observe(19);
+        equal(PcTrackingLease.StartOrder.RejectedAction.RETIRE_IDLE,order.rejectedAction(false,lease.isPcOwned()));
+        equal(19,order.latestStartId());
+        // A second idle control advances only the Android start ID; neither
+        // creates a resolver generation or ownership. Retirement uses its ID.
         order.observe(20);
         equal(PcTrackingLease.StartOrder.RejectedAction.RETIRE_IDLE,order.rejectedAction(false,lease.isPcOwned()));
-        equal(20,order.latestStartId());
+        equal(20,order.latestStartId());equal(false,order.pending());
+        equal(PcTrackingLease.Status.STALE,lease.renew(A,1));
         lease.manualStart();
         equal(PcTrackingLease.StartOrder.RejectedAction.KEEP_MANUAL,order.rejectedAction(true,lease.isPcOwned()));
         long manual=order.begin("manual.example");order.observe(21);

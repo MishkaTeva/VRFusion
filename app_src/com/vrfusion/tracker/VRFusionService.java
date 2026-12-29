@@ -758,13 +758,6 @@ public class VRFusionService extends Service implements SensorEventListener {
             MainActivity.videoLocalStopAcknowledged(stopToken);
             stopSelfResult(startId);
             return START_NOT_STICKY;
-        } else if (ACTION_RECENTER.equals(action)) {
-            recenterOrientation();
-            return pcTrackingLease.isPcOwned() ? START_NOT_STICKY : START_STICKY;
-        } else if (ACTION_TOGGLE_MIC.equals(action)) {
-            // Exported service intents are not proof of a visible local user gesture.
-            AudioDuplex audio=audioDuplex;if(audio!=null)audio.muteLocalMic();
-            return pcTrackingLease.isPcOwned() ? START_NOT_STICKY : START_STICKY;
         }
 
         // Only explicit tracking starts may read a destination or change
@@ -780,6 +773,14 @@ public class VRFusionService extends Service implements SensorEventListener {
                 safeStartTrackingForeground(buildNotification(uiStrings.get(R.string.notification_starting, DEFAULT_TARGET_IP, imuPort)), false);
                 stopSelfResult(startId);
                 return START_NOT_STICKY;
+            }
+            // Controls may affect an existing or pending tracking session, but
+            // cannot themselves create one or leave an empty sticky service.
+            if (ACTION_RECENTER.equals(action)) {
+                recenterOrientation();
+            } else if (ACTION_TOGGLE_MIC.equals(action)) {
+                // Exported service intents are not proof of a visible local user gesture.
+                AudioDuplex audio=audioDuplex;if(audio!=null)audio.muteLocalMic();
             }
             return rejected == PcTrackingLease.StartOrder.RejectedAction.KEEP_PC ? START_NOT_STICKY : START_STICKY;
         }

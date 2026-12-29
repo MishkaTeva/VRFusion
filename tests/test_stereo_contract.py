@@ -859,7 +859,7 @@ class HudContractTest(unittest.TestCase):
         self.assertEqual(getter.count("service.isCurrentTracking(service.stillnessGeneration)"),2)
         self.assertIn("service.rotationSource.motionAt(SystemClock.elapsedRealtimeNanos())", getter)
         self.assertIn("returnnewStillnessMotion(service.stillnessBasis,sample)", getter)
-        action = java_block(service, r"else if \(ACTION_RECENTER\.equals\(action\)\)")
+        action = java_block(service, r"if \(ACTION_RECENTER\.equals\(action\)\)")
         self.assertTrue(action.startswith("recenterOrientation();"))
         recenter = java_block(service,r"private void recenterOrientation\(\)")
         self.assertIn("autoRecenter.manualRequest(needRecenter);synchronized(curQuat){"
@@ -878,6 +878,36 @@ class HudContractTest(unittest.TestCase):
 
 
 class StereoContractTest(unittest.TestCase):
+    def test_idle_service_controls_retire_before_tracking_or_audio_effect(self):
+        # Static Android integration contract, not an actual service launch.
+        import xml.etree.ElementTree as ET
+        manifest = ET.parse(ROOT / "app_src/AndroidManifest.xml").getroot()
+        ns = "{http://schemas.android.com/apk/res/android}"
+        exported = next(s for s in manifest.findall(".//service")
+                        if s.get(ns + "name") == ".VRFusionService")
+        self.assertEqual(exported.get(ns + "exported"), "true")
+        self.assertEqual(exported.get(ns + "foregroundServiceType"), "connectedDevice|microphone")
+        service = source(ANDROID.with_name("VRFusionService.java"))
+        service = re.sub(r"//[^\n]*|/\*.*?\*/", " ", service, flags=re.S)
+        start = java_block(service, r"public int onStartCommand\(Intent intent, int flags, int startId\)")
+        self.assertTrue(start.startswith("startOrder.observe(startId);"))
+        nonstarter = java_block(service, r"if \(!ACTION_START\.equals\(action\) && !ACTION_PC_START\.equals\(action\)\)")
+        self.assertIn("startOrder.rejectedAction(isRunning,pcTrackingLease.isPcOwned())", nonstarter)
+        retirement = java_block(service, r"if \(rejected == PcTrackingLease\.StartOrder\.RejectedAction\.RETIRE_IDLE\)")
+        self.assertEqual(retirement, "safeStartTrackingForeground(buildNotification(uiStrings.get(R.string.notification_starting,DEFAULT_TARGET_IP,imuPort)),false);stopSelfResult(startId);returnSTART_NOT_STICKY;")
+        self.assertLess(nonstarter.index(retirement), nonstarter.index("recenterOrientation();"))
+        self.assertLess(nonstarter.index(retirement), nonstarter.index("audio.muteLocalMic();"))
+        self.assertEqual(nonstarter.count("recenterOrientation();"), 1)
+        self.assertEqual(nonstarter.count("audio.muteLocalMic();"), 1)
+        self.assertEqual(start.count("recenterOrientation();"), 1)
+        self.assertEqual(start.count("ACTION_TOGGLE_MIC.equals(action)"), 1)
+        self.assertTrue(nonstarter.endswith("returnrejected==PcTrackingLease.StartOrder.RejectedAction.KEEP_PC?START_NOT_STICKY:START_STICKY;"))
+        for forbidden in ("startTracking(", "startAudioSession(", "registerTrackingSensors(",
+                          "prepareAudioMic(", "pcTrackingLease.claim(", "startOrder.begin(",
+                          "videoLocalStopAcknowledged(", "stopTracking("):
+            self.assertNotIn(forbidden, nonstarter)
+        self.assertLess(start.index(nonstarter), start.index("intent.getStringExtra(EXTRA_IP)"))
+
     def test_driver_eye_and_pipe_geometry(self):
         geometry = driver_geometry()
         self.assertEqual((geometry["kEyeWidth"], geometry["kEyeHeight"]), (1080, 1080))

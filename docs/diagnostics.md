@@ -72,6 +72,7 @@ python -B tools/diagnostics/codec_fixture.py --codec both
 python -B tools/diagnostics/annexb_fixture.py --codec hevc --size 1280x640 --rate 120 --seconds 2
 python -B tests/test_neck_offset_cli.py
 python -B tests/test_sender_timing.py
+python -B tools/diagnostics/sender_scenario.py --scenario all
 ```
 
 - **Pose replay:** C++17 compiler required (Windows: Visual Studio Developer Shell). Compiles a fixed synthetic pose fixture in a temporary directory, runs it twice and requires identical JSON output. Not a recording, real sensor measurement, latency or accuracy benchmark. / Нужен C++17; фиксированный синтетический прогон во временном каталоге, два побайтно одинаковых результата JSON. Это не запись реальных датчиков и не замер задержки или точности.
@@ -108,6 +109,7 @@ timing = SenderTiming()
 ```
 
 The test helper runs 15 deterministic unit tests with fake clocks/operations (no sockets). For real sender tests, a successful `sendall` is host-buffer acceptance, not proof of receiver output. Keep receiver logs scoped to their own clock and do not subtract host/phone timestamps. / 15 детерминированных тестов, без сокетов. Успешный `sendall` не доказывает вывод кадра на телефоне; нельзя вычитать показания разных часов.
+- **Fixed synthetic sender scenarios:** `python -B tools/diagnostics/sender_scenario.py --scenario all` (or `baseline`, `slow-connect`, `late-renew`, `slow-video`, `wake-jitter`, `renew-timeout`, `video-timeout`) runs six deliberately sparse abstract writes on a fake monotonic clock. The fixed absolute deadlines are an attribution fixture, not a recommended pacing policy. JSON v1 separates completed and aborted schedules, attempted/successful writes, renewals and full/partial 2-second fake-clock coverage; a failed write never creates a successful send-end interval. A duration crossing a boundary is charged to its completion window. Independent literal tests check every preset (`python -B tests/test_sender_scenario.py`). No endpoints, bytes, actual sleeps, receiver, decoded AU tail, delivery latency or FPS are modeled. / Фиксированные сценарии на условных часах: шесть редких абстрактных записей, раздельные ожидания соединения, ответа обновления lease, записи и пробуждения. Вывод различает завершённые и прерванные сценарии, полные и частичные окна, попытки и успешные записи; при ошибке не выдумывается успешный интервал. Это не реальная сеть, видео, задержка доставки, FPS или рекомендация по алгоритму отправки.
 - **Neck offset CLI test:** builds a temporary C++17 executable and tests independent synthetic markers. A skip because the compiler is missing is not a pass; no reusable binary or applied calibration is produced. / Тест временно собирает C++17-программу и проверяет независимые синтетические метки. Пропуск без компилятора не считается успехом; постоянный бинарник и применённая калибровка не создаются.
 
 ### Explicit neck-offset model / Явная модель смещения шеи

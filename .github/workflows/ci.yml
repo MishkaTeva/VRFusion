@@ -71,6 +71,9 @@ jobs:
     - name: Test bounded synthetic sender timing attribution without networking
       run: python -B tests/test_sender_timing.py
 
+    - name: Test synthetic sender scenarios without networking
+      run: python -B tests/test_sender_scenario.py
+
     - name: Test Windows launcher session ownership
       run: python -B tests/test_session_launcher.py
 
@@ -407,6 +410,7 @@ jobs:
         python -B tests/test_codec_fixture.py
         python -B tests/test_codec_doctor_avc_fixture.py
         python -B tests/test_sender_timing.py
+        python -B tests/test_sender_scenario.py
         if command -v ffmpeg && command -v ffprobe; then
           python -B tools/diagnostics/codec_fixture.py --codec both
         else
