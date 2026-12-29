@@ -216,6 +216,15 @@ jobs:
         "%RUNNER_TEMP%\test_fbt_twist_axis.exe" || exit /b 1
         python -B tests/test_neck_offset_cli.py || exit /b 1
 
+    - name: Test explicit-input floor diagnostics without hardware
+      timeout-minutes: 3
+      shell: cmd
+      run: |
+        for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do call "%%i\VC\Auxiliary\Build\vcvars64.bat"
+        where cl.exe >nul || exit /b 1
+        python -B tests/test_floor_gravity_cli.py || exit /b 1
+        python -B tests/test_walkaround_floor_cli.py || exit /b 1
+
     - name: Test Rust Control Center
       run: cargo test --locked --manifest-path vrfusion_ui/Cargo.toml
 
@@ -348,6 +357,15 @@ jobs:
         g++ -std=c++17 -Wall -Wextra -Werror -pedantic -O2 -Idriver_vrfusion/src tests/test_fbt_twist_axis.cpp -o "$RUNNER_TEMP/test_fbt_twist_axis"
         "$RUNNER_TEMP/test_fbt_twist_axis"
         python -B tests/test_neck_offset_cli.py
+
+    - name: Test explicit-input floor diagnostics without hardware
+      timeout-minutes: 3
+      shell: bash
+      run: |
+        set -euo pipefail
+        command -v g++ >/dev/null
+        python -B tests/test_floor_gravity_cli.py
+        python -B tests/test_walkaround_floor_cli.py
 
     - name: Test HDR10+ CPU metadata fixture when dependencies are available
       shell: bash

@@ -95,3 +95,50 @@ The line above describes the fields, not literal input. Use one positive epoch, 
 Строка выше — описание полей, а не строка исходных данных. Нужны одна положительная эпоха, строго возрастающее положительное время в микросекундах, обе метки в метрах в одной системе OpenVR world и нормированный кватернион из HMD local в world в порядке wxyz (квадрат нормы отличается от 1 не более чем на 0,001). Флаг подтверждает независимые измерения и модель почти неподвижного центра вращения. Координаты глаз, вычисленные самим VRFusion, использовать нельзя: это круговое доказательство. Нужны разные наклоны и повороты при устойчивом торсе. Результат — только модельная оценка и агрегированные невязки (0 — кандидат принят, 1 — отказ, 2 — неверный ввод); происхождение и физическая точность данных не подтверждаются. Автоматически не применять.
 
 Do not include private logs, real marker coordinates or device identifiers in reports shared publicly. / Не публикуйте личные логи, исходные координаты реальных меток или идентификаторы устройств.
+
+## Explicit-input floor diagnostics (F2 and R7) / Диагностика пола по явным входным данным
+
+These are separate local advisory tools, not part of live tracking or an automatic calibration. They accept only stdin, never read devices, saved calibration or other files, and do not apply their results. The following commands build the tools locally; the examples use synthetic data, not physical measurements.
+
+Это отдельные локальные диагностические утилиты, не часть живого трекинга и не автоматическая калибровка. Они принимают только stdin, не читают устройства, сохранённую калибровку или другие файлы и не применяют результат. Примеры ниже синтетические.
+
+Windows, x64 Visual Studio Developer Command Prompt (cmd.exe):
+
+```bat
+cl /nologo /W4 /WX /EHsc /std:c++17 /utf-8 /O2 tools\diagnostics\floor_gravity_cli.cpp /Fe:floor_gravity_cli.exe
+cl /nologo /W4 /WX /EHsc /std:c++17 /utf-8 /O2 tools\diagnostics\walkaround_floor_cli.cpp /Fe:walkaround_floor_cli.exe
+floor_gravity_cli.exe --independent-same-frame-vectors < gravity-input.txt
+walkaround_floor_cli.exe --independent-floor-points < contacts-input.txt
+```
+
+Linux, with g++:
+
+```bash
+g++ -std=c++17 -Wall -Wextra -Werror -pedantic -O2 tools/diagnostics/floor_gravity_cli.cpp -o floor_gravity_cli
+g++ -std=c++17 -Wall -Wextra -Werror -pedantic -O2 tools/diagnostics/walkaround_floor_cli.cpp -o walkaround_floor_cli
+./floor_gravity_cli --independent-same-frame-vectors < gravity-input.txt
+./walkaround_floor_cli --independent-floor-points < contacts-input.txt
+```
+
+**F2 — floor/gravity discrepancy:** exactly three terminated ASCII lines (LF or CRLF), one space between fields, then EOF. Synthetic aligned demonstration:
+
+```text
+VRFUSION_FLOOR_GRAVITY_V1
+floor_normal 0 1 0
+imu_up 0 1 0
+```
+
+For real observations, the two nondegenerate directions must be independently measured and already transformed into the same physical coordinate frame. `imu_up` is the direction opposite gravity-down, not an up direction computed from the floor under test. JSON returns an orientation-sensitive discrepancy angle in degrees (0–180), status (`CONSISTENT`, `WARNING_SKEW`, `CRITICAL_DISCREPANCY`) and `provenance_verified:false`, `mutatesSavedFloor:false`; invalid input has `angle_deg:null`. Fixed inclusive warning/critical thresholds 3°/8° are engineering hypotheses, not certified accuracy limits. Exit 0 consistent, 1 warning/critical, 2 invalid input/usage.
+
+Для реальных наблюдений оба ненулевых направления должны быть измерены независимо и приведены к одной физической системе координат. `imu_up` направлен вверх, противоположно гравитации; нельзя вычислять его из проверяемой плоскости. JSON сообщает угол расхождения 0–180°, статус и два признака отсутствия проверки происхождения/изменения калибровки. При неверном вводе угол равен `null`. Пороги 3°/8° — инженерные гипотезы; коды выхода: 0 — согласовано, 1 — предупреждение/критическое расхождение, 2 — неверный ввод.
+
+**R7 — floor contact fit:** exact header `VRFUSION_FLOOR_FIT_V1`, followed by 4–256 terminated ASCII rows `x_m y_m z_m confidence weight`, with one space between fields, LF/CRLF and EOF. All coordinates must be finite within ±1000 m; confidence is exactly 0 or 1, weight is in (0,1]. Use only independently observed floor contacts in one +Y-up frame, not raw Kinect foot joints, estimated avatar poses, or points projected onto an existing fitted floor. At least three confident samples and sufficient two-dimensional spread are required by the helper. The accepted candidate is `y = slope_x*x + slope_z*z + offset_y_m` with aggregate residuals, spread, sample count and tilt; refusal returns no plane. `provenance_verified`, `calibration_applied`, and `safe_boundary_verified` are always false. Exit 0 accepted model candidate, 1 fit refused, 2 invalid input/usage. No output is a physical floor or chaperone safety proof.
+
+Для R7 нужен точный заголовок `VRFUSION_FLOOR_FIT_V1` и 4–256 завершённых строк `x_m y_m z_m confidence weight`. Координаты конечны, в метрах (±1000); доверие 0 или 1, вес (0,1]. Использовать только независимо измеренные точки контакта с полом в одной системе +Y вверх, а не суставы Kinect, позы аватара или точки, уже спроецированные на оценённую плоскость. Принятый результат содержит коэффициенты кандидата и агрегированные невязки, разброс, число точек и наклон; при отказе плоскость не выдаётся. Флаги проверки происхождения, применения калибровки и подтверждения безопасной зоны всегда false. Коды: 0 — кандидат принят, 1 — отказ аппроксимации, 2 — неверный ввод. Это не доказательство физического пола или безопасной зоны.
+
+Host-only synthetic checks (no headset, phone, Kinect, GPU or microphone):
+
+```text
+python -B tests/test_floor_gravity_cli.py
+python -B tests/test_walkaround_floor_cli.py
+```
