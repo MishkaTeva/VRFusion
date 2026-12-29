@@ -16,12 +16,12 @@ const MAX_ATTEMPTS:usize=3;
 const INSUFFICIENT_BUFFER:u32=122;
 const SNAPSHOT_TTL:Duration=Duration::from_secs(30);
 fn snapshot_fresh(requested:Instant,now:Instant)->bool{
-    now.checked_duration_since(requested).is_some_and(|age|age<=SNAPSHOT_TTL)
+    now.checked_duration_since(requested).is_some_and(|age|age<SNAPSHOT_TTL)
 }
 
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
 enum Observed { Present, NoneObserved, Unknown }
-#[derive(Clone,Copy,Debug,Default)]
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
 struct Snapshot {
     udp4:Option<u8>,udp6:Option<u8>,tcp4:Option<u8>,tcp6:Option<u8>,
 }
@@ -118,66 +118,134 @@ fn system_snapshot()->Snapshot {
 #[cfg(not(windows))]
 fn system_snapshot()->Snapshot {Snapshot::default()}
 
+// A queued snapshot (or disconnected channel) alone does not establish that
+// the reader has returned. Keep the actual worker slot until both agree.
+enum Completion {
+    Thread(std::thread::JoinHandle<()>),
+    #[cfg(test)]
+    Fake(std::sync::Arc<std::sync::atomic::AtomicBool>),
+}
+impl Completion {
+    fn finished(&self)->bool {
+        match self {
+            Self::Thread(handle)=>handle.is_finished(),
+            #[cfg(test)] Self::Fake(done)=>done.load(std::sync::atomic::Ordering::Acquire),
+        }
+    }
+}
+struct Worker { result:Receiver<Snapshot>, completion:Completion }
+impl Worker {
+    fn terminal(&self)->Option<Snapshot> {
+        if !self.completion.finished(){return None;}
+        match self.result.try_recv(){
+            Ok(value)=>Some(value),
+            Err(TryRecvError::Disconnected)=>Some(Snapshot::default()),
+            Err(TryRecvError::Empty)=>None,
+        }
+    }
+}
+fn spawn_reader(read:impl FnOnce()->Snapshot+Send+'static)->Option<Worker>{
+    let(tx,rx)=mpsc::sync_channel(1);
+    let handle=std::thread::Builder::new().name("vrfusion-local-ports".into()).spawn(move||{
+        let _=tx.send(read());
+    }).ok()?;
+    Some(Worker{result:rx,completion:Completion::Thread(handle)})
+}
+struct Pending { requested:Instant, worker:Worker, publish:bool, expired:bool }
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum Latest { Ready(Instant,Snapshot), Expired }
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum Display { Idle, Reading, RetiredPending, Expired, Ready(Snapshot) }
 #[derive(Default)]
 pub(super) struct Probe {
-    pending:Option<Receiver<(Instant,Snapshot)>>,
-    latest:Option<(Instant,Snapshot)>,
+    pending:Option<Pending>,
+    latest:Option<Latest>,
 }
 impl Probe {
-    fn request_with(&mut self,enabled:bool,read:impl FnOnce()->Snapshot+Send+'static){
-        if !enabled || self.pending.is_some(){return;}
+    pub(super) fn suppress(&mut self){
+        self.latest=None;
+        if let Some(pending)=self.pending.as_mut(){pending.publish=false;}
+    }
+    fn request_with(&mut self,enabled:bool,requested:Instant,spawn:impl FnOnce()->Option<Worker>)->bool {
+        if !enabled || self.pending.is_some(){return false;}
         self.latest=None;
         // Bound all rows by the earliest possible evidence time, including
         // worker scheduling and the time spent reading the four tables.
-        let requested=Instant::now();
-        let(tx,rx)=mpsc::sync_channel(1);
-        match std::thread::Builder::new().name("vrfusion-local-ports".into()).spawn(move||{
-            let snapshot=read();
-            let _=tx.send((requested,snapshot));
-        }){
-            Ok(_)=>self.pending=Some(rx),
-            Err(_)=>self.latest=Some((Instant::now(),Snapshot::default())),
+        match spawn(){
+            Some(worker)=>self.pending=Some(Pending{requested,worker,publish:true,expired:false}),
+            None=>self.latest=Some(Latest::Ready(requested,Snapshot::default())),
+        }
+        true
+    }
+    fn reconcile(&mut self,enabled:bool,now:Instant){
+        if !enabled{self.suppress();}
+        if let Some(pending)=self.pending.as_mut(){
+            if !snapshot_fresh(pending.requested,now){pending.expired=true;}
+            if let Some(value)=pending.worker.terminal(){
+                let pending=self.pending.take().expect("observed exact worker");
+                if pending.publish && enabled {
+                    self.latest=Some(if pending.expired{Latest::Expired}else{Latest::Ready(pending.requested,value)});
+                }
+            }
+        }
+        if matches!(self.latest,Some(Latest::Ready(requested,_)) if !snapshot_fresh(requested,now)){
+            self.latest=Some(Latest::Expired);
         }
     }
-    fn poll(&mut self){
-        if let Some(rx)=&self.pending {
-            match rx.try_recv(){
-                Ok(result)=>{self.latest=Some(result);self.pending=None;},
-                Err(TryRecvError::Disconnected)=>{self.latest=Some((Instant::now(),Snapshot::default()));self.pending=None;},
-                Err(TryRecvError::Empty)=>{},
-            }
+    fn display(&self,enabled:bool,now:Instant)->Display {
+        if !enabled{return Display::Idle;}
+        if let Some(pending)=self.pending.as_ref(){
+            if !pending.publish{return Display::RetiredPending;}
+            if pending.expired || !snapshot_fresh(pending.requested,now){return Display::Expired;}
+            return Display::Reading;
+        }
+        match self.latest {
+            Some(Latest::Ready(requested,value)) if snapshot_fresh(requested,now)=>Display::Ready(value),
+            Some(_)=>Display::Expired,
+            None=>Display::Idle,
         }
     }
     pub(super) fn ui(&mut self,ui:&mut egui::Ui,enabled:bool,en:bool){
-        self.poll();
+        let enabled=enabled&&ui.is_enabled();
+        self.reconcile(enabled,Instant::now());
         ui.collapsing(Text::LocalPortTitle.get(en),|ui|{
-            ui.label(Text::LocalPortHint.get(en));
-            if ui.add_enabled(enabled&&self.pending.is_none(),egui::Button::new(Text::LocalPortRead.get(en))).clicked(){
-                self.request_with(enabled,system_snapshot);
-            }
-            if self.pending.is_some(){
-                ui.label(Text::LocalPortReading.get(en));
-                ui.ctx().request_repaint_after(Duration::from_millis(100));
-            }else if let Some((captured,snapshot))=self.latest{
-                if !snapshot_fresh(captured,Instant::now()){
-                    ui.label(Text::LocalPortExpired.get(en));
-                }else{
-                    ui.ctx().request_repaint_after(Duration::from_secs(1));
-                    let state=|observed|match observed{
-                        Observed::Present=>Text::LocalPortPresent.get(en),
-                        Observed::NoneObserved=>Text::LocalPortNone.get(en),
-                        Observed::Unknown=>Text::LocalPortUnknown.get(en),
-                    };
-                    for (ports,protocol,v4,v6) in [
-                        (&UDP_PORTS[..],"UDP",snapshot.udp4,snapshot.udp6),
-                        (&TCP_USB_PORTS[..],"TCP (USB)",snapshot.tcp4,snapshot.tcp6)]{
-                        for (index,port) in ports.iter().enumerate(){
-                            ui.label(format!("{protocol} {port} · IPv4: {} · IPv6: {}",state(port_state(v4,index)),state(port_state(v6,index))));
-                        }
+            self.body_with(ui,enabled,en,Instant::now(),||spawn_reader(system_snapshot));
+        });
+        // Reconcile completion/expiry even if the card is collapsed.
+        if self.pending.is_some(){ui.ctx().request_repaint_after(Duration::from_millis(100));}
+        else if matches!(self.display(enabled,Instant::now()),Display::Ready(_)){
+            ui.ctx().request_repaint_after(Duration::from_secs(1));
+        }
+    }
+    fn body_with(&mut self,ui:&mut egui::Ui,enabled:bool,en:bool,now:Instant,
+                 spawn:impl FnOnce()->Option<Worker>)->egui::Rect {
+        let enabled=enabled&&ui.is_enabled();
+        ui.label(Text::LocalPortHint.get(en));
+        let response=ui.add_enabled(enabled&&self.pending.is_none(),egui::Button::new(Text::LocalPortRead.get(en)));
+        if enabled&&response.clicked(){self.request_with(true,now,spawn);}
+        match self.display(enabled,now){
+            Display::Idle=>{},
+            Display::Reading=>{ui.label(Text::LocalPortReading.get(en));},
+            Display::RetiredPending=>{ui.label(Text::LocalPortStillPending.get(en));},
+            Display::Expired=>{
+                ui.label(if self.pending.is_some(){Text::LocalPortExpiredPending.get(en)}else{Text::LocalPortExpired.get(en)});
+            },
+            Display::Ready(snapshot)=>{
+                let state=|observed|match observed{
+                    Observed::Present=>Text::LocalPortPresent.get(en),
+                    Observed::NoneObserved=>Text::LocalPortNone.get(en),
+                    Observed::Unknown=>Text::LocalPortUnknown.get(en),
+                };
+                for (ports,protocol,v4,v6) in [
+                    (&UDP_PORTS[..],"UDP",snapshot.udp4,snapshot.udp6),
+                    (&TCP_USB_PORTS[..],"TCP (USB)",snapshot.tcp4,snapshot.tcp6)]{
+                    for (index,port) in ports.iter().enumerate(){
+                        ui.label(format!("{protocol} {port} · IPv4: {} · IPv6: {}",state(port_state(v4,index)),state(port_state(v6,index))));
                     }
                 }
             }
-        });
+        }
+        response.rect
     }
 }
 #[cfg(test)]
@@ -277,35 +345,150 @@ mod tests{
             assert_eq!(port_state(result,0),Observed::NoneObserved);
         }
     }
+    fn fake_worker()->(mpsc::SyncSender<Snapshot>,std::sync::Arc<std::sync::atomic::AtomicBool>,Worker){
+        let(tx,rx)=mpsc::sync_channel(1);
+        let done=std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        (tx,done.clone(),Worker{result:rx,completion:Completion::Fake(done)})
+    }
+    fn observed()->Snapshot{Snapshot{udp4:Some(1),..Default::default()}}
     #[test]fn delayed_reader_uses_request_time_not_completion(){
         let mut probe=Probe::default();
         let(start_tx,start_rx)=mpsc::sync_channel(1);
         let(release_tx,release_rx)=mpsc::sync_channel(1);
-        probe.request_with(true,move||{
+        let requested=Instant::now();
+        assert!(probe.request_with(true,requested,||spawn_reader(move||{
             start_tx.send(Instant::now()).unwrap();
             release_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-            Snapshot{udp4:Some(1),..Default::default()}
-        });
+            observed()
+        })));
         let start=start_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-        release_tx.send(()).unwrap();
-        let (requested,result)=probe.pending.take().unwrap().recv_timeout(Duration::from_secs(2)).unwrap();
         assert!(requested<=start);
-        assert_eq!(result.udp4,Some(1));
-        assert!(snapshot_fresh(requested,requested+SNAPSHOT_TTL));
+        assert_eq!(probe.pending.as_ref().unwrap().requested,requested);
+        release_tx.send(()).unwrap();
+        // Joining applies only to this synthetic test worker, not UI.
+        let pending=probe.pending.take().unwrap();
+        let Worker{result,completion}=pending.worker;
+        let Completion::Thread(handle)=completion else{panic!("expected real synthetic worker")};
+        handle.join().unwrap();
+        assert_eq!(result.recv_timeout(Duration::from_secs(2)).unwrap(),observed());
+        assert!(snapshot_fresh(requested,requested+SNAPSHOT_TTL-Duration::from_millis(1)));
+        assert!(!snapshot_fresh(requested,requested+SNAPSHOT_TTL));
         assert!(!snapshot_fresh(requested,requested+SNAPSHOT_TTL+Duration::from_millis(1)));
         assert!(!snapshot_fresh(requested+Duration::from_millis(1),requested));
     }
-    #[test]fn preview_or_busy_never_starts_an_extra_reader(){
-        let mut probe=Probe::default();
-        probe.request_with(false,||panic!("disabled read"));
+    #[test]fn pending_expiry_and_queued_result_do_not_release_worker(){
+        use std::sync::atomic::Ordering;
+        let mut probe=Probe::default();let now=Instant::now();
+        assert!(!probe.request_with(false,now,||panic!("disabled read")));
+        let(tx,done,worker)=fake_worker();
+        assert!(probe.request_with(true,now,||Some(worker)));
+        tx.send(observed()).unwrap();
+        let boundary=now+SNAPSHOT_TTL;
+        probe.reconcile(true,boundary-Duration::from_millis(1));
+        assert_eq!(probe.display(true,boundary-Duration::from_millis(1)),Display::Reading);
+        let expired=boundary;
+        probe.reconcile(true,expired);
+        assert_eq!(probe.display(true,expired),Display::Expired);
+        assert!(!probe.request_with(true,expired,||panic!("overlapping reader")));
+        done.store(true,Ordering::Release);
+        probe.reconcile(true,expired);
         assert!(probe.pending.is_none());
-        let(tx,rx)=mpsc::sync_channel(1);
-        probe.pending=Some(rx);
-        probe.request_with(true,||panic!("busy second read"));
+        assert_eq!(probe.latest,Some(Latest::Expired));
+        assert_eq!(probe.display(true,now),Display::Expired,"old result cannot revive");
+        assert!(probe.request_with(true,expired,||None));
+        assert_eq!(probe.display(true,expired),Display::Ready(Snapshot::default()));
+    }
+    #[test]fn terminal_channel_and_worker_completion_both_required(){
+        use std::sync::atomic::Ordering;
+        let now=Instant::now();let mut probe=Probe::default();
+        let(tx,done,worker)=fake_worker();
+        assert!(probe.request_with(true,now,||Some(worker)));
+        drop(tx);probe.reconcile(true,now);
         assert!(probe.pending.is_some());
-        tx.send((Instant::now(),Snapshot{udp4:Some(1),..Default::default()})).unwrap();
-        probe.poll();
-        assert_eq!(probe.latest.unwrap().1.udp4,Some(1));
+        done.store(true,Ordering::Release);probe.reconcile(true,now);
+        assert_eq!(probe.display(true,now),Display::Ready(Snapshot::default()));
+        let(tx,done,worker)=fake_worker();
+        assert!(probe.request_with(true,now,||Some(worker)));
+        done.store(true,Ordering::Release);probe.reconcile(true,now);
+        assert!(probe.pending.is_some());
+        drop(tx);probe.reconcile(true,now);
         assert!(probe.pending.is_none());
+        assert_eq!(probe.display(true,now),Display::Ready(Snapshot::default()));
+    }
+    #[test]fn preview_close_revokes_pending_and_ready_output(){
+        use std::sync::atomic::Ordering;
+        let now=Instant::now();let mut probe=Probe::default();
+        let(tx,done,worker)=fake_worker();
+        assert!(probe.request_with(true,now,||Some(worker)));
+        tx.send(observed()).unwrap();probe.suppress();
+        probe.reconcile(false,now);
+        assert_eq!(probe.display(false,now),Display::Idle);
+        probe.reconcile(true,now);
+        assert_eq!(probe.display(true,now),Display::RetiredPending);
+        assert!(!probe.request_with(true,now,||panic!("retired worker still running")));
+        done.store(true,Ordering::Release);probe.reconcile(true,now);
+        assert!(probe.pending.is_none());assert_eq!(probe.display(true,now),Display::Idle);
+        let(tx,done,worker)=fake_worker();
+        assert!(probe.request_with(true,now,||Some(worker)));
+        tx.send(observed()).unwrap();done.store(true,Ordering::Release);probe.reconcile(true,now);
+        assert_eq!(probe.display(true,now),Display::Ready(observed()));
+        probe.reconcile(false,now);probe.reconcile(true,now);
+        assert_eq!(probe.display(true,now),Display::Idle);
+        assert!(probe.request_with(true,now,||None));
+        probe.reconcile(true,now+SNAPSHOT_TTL+Duration::from_millis(1));
+        assert_eq!(probe.latest,Some(Latest::Expired));
+    }
+    fn paint(probe:&mut Probe,ctx:&egui::Context,enabled:bool,en:bool,now:Instant,
+             events:Vec<egui::Event>,spawn:impl FnOnce()->Option<Worker>)->(egui::Rect,egui::FullOutput){
+        let mut button=egui::Rect::NOTHING;let mut spawn=Some(spawn);
+        let output=ctx.run(egui::RawInput{screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(860.0,580.0))),events,..Default::default()},|ctx|{
+            egui::CentralPanel::default().show(ctx,|ui|{
+                probe.reconcile(enabled,now);
+                button=probe.body_with(ui,enabled,en,now,spawn.take().unwrap());
+            });
+        });
+        (button,output)
+    }
+    fn pointer(pos:egui::Pos2,pressed:bool)->Vec<egui::Event>{vec![
+        egui::Event::PointerMoved(pos),egui::Event::PointerButton{pos,button:egui::PointerButton::Primary,pressed,modifiers:egui::Modifiers::NONE}
+    ]}
+    fn shown(output:&egui::FullOutput,value:&str)->bool{
+        output.shapes.iter().any(|entry|matches!(&entry.shape,egui::Shape::Text(t) if t.galley.text()==value))
+    }
+    #[test]fn actual_pointer_click_expired_busy_and_scope_labels_bilingual(){
+        use std::sync::atomic::Ordering;
+        for en in [false,true]{
+            let now=Instant::now();let mut probe=Probe::default();let ctx=egui::Context::default();
+            let(r,_)=paint(&mut probe,&ctx,false,en,now,vec![],||panic!("preview spawn"));
+            paint(&mut probe,&ctx,false,en,now,pointer(r.center(),true),||panic!("disabled press"));
+            paint(&mut probe,&ctx,false,en,now,pointer(r.center(),false),||panic!("disabled release"));
+            assert!(probe.pending.is_none());
+            let(r,_)=paint(&mut probe,&ctx,true,en,now,vec![],||panic!("render spawn"));
+            let(tx,done,worker)=fake_worker();
+            paint(&mut probe,&ctx,true,en,now,pointer(r.center(),true),||panic!("press spawn"));
+            let(_,out)=paint(&mut probe,&ctx,true,en,now,pointer(r.center(),false),||Some(worker));
+            assert!(shown(&out,Text::LocalPortReading.get(en)));assert!(probe.pending.is_some());
+            tx.send(observed()).unwrap();
+            let expired=now+SNAPSHOT_TTL+Duration::from_millis(1);
+            let(r,out)=paint(&mut probe,&ctx,true,en,expired,vec![],||panic!("expired render spawn"));
+            assert!(shown(&out,Text::LocalPortExpiredPending.get(en))&&!shown(&out,Text::LocalPortExpired.get(en)));
+            paint(&mut probe,&ctx,true,en,expired,pointer(r.center(),true),||panic!("busy press"));
+            paint(&mut probe,&ctx,true,en,expired,pointer(r.center(),false),||panic!("busy release"));
+            done.store(true,Ordering::Release);
+            let(_,out)=paint(&mut probe,&ctx,true,en,expired,vec![],||panic!("completion spawn"));
+            assert!(shown(&out,Text::LocalPortExpired.get(en))&&!shown(&out,Text::LocalPortExpiredPending.get(en)));
+            assert!(probe.pending.is_none());
+            let(tx,done,worker)=fake_worker();assert!(probe.request_with(true,expired,||Some(worker)));
+            tx.send(observed()).unwrap();done.store(true,Ordering::Release);
+            let(_,out)=paint(&mut probe,&ctx,false,en,expired,vec![],||panic!("scope loss spawn"));
+            let row=format!("UDP 9550 · IPv4: {} · IPv6: {}",Text::LocalPortPresent.get(en),Text::LocalPortUnknown.get(en));
+            assert!(!shown(&out,&row));
+            let(_,out)=paint(&mut probe,&ctx,true,en,expired,vec![],||panic!("reenable spawn"));
+            assert!(!shown(&out,&row));
+            let(tx,done,worker)=fake_worker();assert!(probe.request_with(true,expired,||Some(worker)));
+            tx.send(observed()).unwrap();done.store(true,Ordering::Release);
+            let(_,out)=paint(&mut probe,&ctx,true,en,expired,vec![],||panic!("fresh completion spawn"));
+            assert!(shown(&out,&row));
+        }
     }
 }

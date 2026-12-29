@@ -309,6 +309,8 @@ catalog! {
     LocalPortHint => ("Разовый снимок UDP-сокетов и TCP-слушателей ПК (TCP — проброс USB). Наличие сокета не доказывает конфликт или владельца; отсутствие не гарантирует доступность. Firewall и связь с телефоном не проверяются. Без IP/PID, привязки сокетов или изменений системы.", "One-shot local UDP endpoints and TCP listeners on PC (TCP for USB forwarding). An observed socket does not prove a conflict or owner; absence does not guarantee availability. Firewall and phone connectivity are not checked. No IP/PID, socket binding or system changes."),
     LocalPortReading => ("Считываю таблицы сокетов…", "Reading socket tables…"),
     LocalPortExpired => ("Снимок устарел, проверь снова.", "Snapshot expired; read again."),
+    LocalPortExpiredPending => ("Снимок устарел. Дождись завершения предыдущего чтения.", "Snapshot expired. Wait for the previous read to finish."),
+    LocalPortStillPending => ("Дождись завершения предыдущего чтения.", "Wait for the previous read to finish."),
     LocalPortPresent => ("наблюдается", "observed"),
     LocalPortNone => ("не обнаружен", "none observed"),
     LocalPortUnknown => ("неизвестно", "unknown"),

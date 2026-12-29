@@ -3401,11 +3401,12 @@ impl VRFusionApp {
         if closing||self.preview{self.retire_audio_clock();}
         self.reconcile_historical_audit(ctx,closing,false);
         let stick_locked_at_frame_start=self.stick_active();
-        if closing||self.preview { self.diagnostic_history.set_enabled(false,now); self.firewall_probe.suppress(); self.usb_topology_probe.suppress(); }
+        if closing||self.preview { self.diagnostic_history.set_enabled(false,now); self.local_port_probe.suppress(); self.firewall_probe.suppress(); self.usb_topology_probe.suppress(); }
         if closing||self.preview||self.tab!=Tab::Controller||!ctx.input(|i|i.focused){self.cancel_stick();}
         if closing||self.preview||self.tab!=Tab::Kinect||!ctx.input(|i|i.focused){self.fbt_desktop.cancel();}
         if closing { self.revoke_optics(); }
         if self.close_after.is_some_and(|deadline| now >= deadline) {
+            self.local_port_probe.suppress();
             self.firewall_probe.suppress();
             self.usb_topology_probe.suppress();
             self.retire_audio_clock();
@@ -3821,7 +3822,7 @@ impl VRFusionApp {
                     }
                     diagnostic_snapshot::HistoryAction::None=>{}
                 }
-                self.local_port_probe.ui(ui,!self.preview,en);
+                self.local_port_probe.ui(ui,!self.preview&&!closing,en);
                 self.firewall_probe.ui(ui,!self.preview&&!closing,en);
                 ui.add_space(9.0);
                 ui.separator();
