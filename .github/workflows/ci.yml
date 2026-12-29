@@ -66,7 +66,7 @@ jobs:
       working-directory: tests
       shell: cmd
       run: |
-        python -B -c "import unittest; loader = unittest.TestLoader(); suite = loader.loadTestsFromName('test_codec_fixture'); keep = lambda s: unittest.TestSuite(keep(x) if isinstance(x, unittest.TestSuite) else x for x in s if isinstance(x, unittest.TestSuite) or not x._testMethodName.startswith('test_actual_local_')); res = unittest.TextTestRunner(verbosity=2).run(keep(suite)); raise SystemExit(0 if res.wasSuccessful() and res.testsRun > 0 else 1)"
+        python -B -c "import unittest; loader = unittest.TestLoader(); suite = loader.loadTestsFromNames(['test_codec_fixture','test_codec_doctor_avc_fixture']); keep = lambda s: unittest.TestSuite(keep(x) if isinstance(x, unittest.TestSuite) else x for x in s if isinstance(x, unittest.TestSuite) or not x._testMethodName.startswith('test_actual_local_')); res = unittest.TextTestRunner(verbosity=2).run(keep(suite)); raise SystemExit(0 if res.wasSuccessful() and res.testsRun > 0 else 1)"
 
     - name: Test Windows launcher session ownership
       run: python -B tests/test_session_launcher.py
@@ -399,6 +399,7 @@ jobs:
       shell: bash
       run: |
         python -B tests/test_codec_fixture.py
+        python -B tests/test_codec_doctor_avc_fixture.py
         if command -v ffmpeg && command -v ffprobe; then
           python -B tools/diagnostics/codec_fixture.py --codec both
         else
@@ -458,6 +459,7 @@ jobs:
           app_src/com/vrfusion/tracker/CodecDoctorStore.java \
           app_src/com/vrfusion/tracker/CodecDoctorProbePolicy.java \
           app_src/com/vrfusion/tracker/CodecDoctorRun.java \
+          app_src/com/vrfusion/tracker/CodecDoctorAvcFixture.java \
           app_src/com/vrfusion/tracker/DecoderActivity.java \
           app_src/com/vrfusion/tracker/PowerDiagnostics.java \
           app_src/com/vrfusion/tracker/SensorRateTransition.java \
@@ -499,6 +501,7 @@ jobs:
         java -cp "$classes" com.vrfusion.tracker.CodecDoctorStoreTest
         java -cp "$classes" com.vrfusion.tracker.CodecDoctorProbePolicyTest
         java -cp "$classes" com.vrfusion.tracker.CodecDoctorRunTest
+        java -cp "$classes" com.vrfusion.tracker.CodecDoctorAvcFixtureTest
         java -cp "$classes" com.vrfusion.tracker.DecoderActivityTest
         java -cp "$classes" com.vrfusion.tracker.LocalThermalDecoderTest
         java -cp "$classes" com.vrfusion.tracker.PowerDiagnosticsTest
