@@ -416,6 +416,7 @@ jobs:
           app_src/com/vrfusion/tracker/GyroFreshness.java \
           app_src/com/vrfusion/tracker/GyroRestDiagnostic.java \
           app_src/com/vrfusion/tracker/AndroidGyroRestProbe.java \
+          app_src/com/vrfusion/tracker/LocalProximityProbe.java \
           app_src/com/vrfusion/tracker/RotationSourceStatus.java \
           app_src/com/vrfusion/tracker/CableTurnEstimate.java \
           app_src/com/vrfusion/tracker/RollInversion.java \
@@ -455,6 +456,7 @@ jobs:
         java -cp "$classes" com.vrfusion.tracker.GyroFreshnessTest
         java -cp "$classes" com.vrfusion.tracker.GyroRestDiagnosticTest
         java -cp "$classes" com.vrfusion.tracker.AndroidGyroRestProbeTest
+        java -cp "$classes" com.vrfusion.tracker.LocalProximityProbeTest
         java -cp "$classes" com.vrfusion.tracker.RotationSourceStatusTest
         java -cp "$classes" com.vrfusion.tracker.CableTurnEstimateTest
         java -cp "$classes" com.vrfusion.tracker.VideoSessionTest

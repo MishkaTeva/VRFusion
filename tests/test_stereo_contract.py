@@ -251,6 +251,77 @@ class HudContractTest(unittest.TestCase):
         self.assertIn("panel.hideAlignment();view.setPadding(l,t,r,b);", dialog)
         self.assertIn("alignmentVisible=false;", self.method("hideAlignment"))
 
+    def test_proximity_explicit_local_scope_and_advisory_only(self):
+        compact = re.sub(r"\s+", "", self.java)
+        self.assertEqual(compact.count("proximityRead.setOnClickListener(v->beginProximity());"), 1)
+        self.assertEqual(compact.count("localProximityProbe.start(scope)"), 1)
+        self.assertEqual(compact.count("localProximityProbe=AndroidProximitySensors.create(manager);"), 1)
+        begin = self.method("beginProximity")
+        self.assertLess(begin.index("if(!proximityAllowed()"), begin.index("localProximityProbe.start(scope)"))
+        self.assertLess(begin.index("proximityScope=scope;"), begin.index("localProximityProbe.start(scope)"))
+        gate = self.method("proximityAllowed")
+        for required in ("isAlive(MainActivity.this)", "videoResumed", "settingsPanel==this",
+                         "settingsDialog==dialog", "dialog.isShowing()", "window.getDecorView().getWindowVisibility()==View.VISIBLE",
+                         "window.getDecorView().hasWindowFocus()", "proximityRead.isShown()",
+                         "proximityInteractiveUnlocked()", "!VRFusionService.trackingBusy()",
+                         "VIDEO_REQUESTS.buttonAction(VRFusionService.isServiceActive)==ButtonAction.START",
+                         "(worker==null||worker.connectedPeer==0)", "!VIDEO.isQuarantined()", "!UPDATES.busy()",
+                         "!gyroRestCollecting"):
+            self.assertIn(required, gate)
+        scope = java_block(self.java, r"private\s+final\s+class\s+ProximityScope\s+implements\s+LocalProximityProbe\.Scope")
+        for required in ("proximityScope==this", "proximityAllowed()", "worker==videoWorker",
+                         "holder==videoHolder", "surface==renderSurface"):
+            self.assertIn(required, scope)
+        self.assertIn("power.isInteractive()", self.method("proximityInteractiveUnlocked"))
+        self.assertIn("!keyguard.isKeyguardLocked()", self.method("proximityInteractiveUnlocked"))
+        cancel = self.method("cancelLocalProximityDiagnostic")
+        self.assertLess(cancel.index("settingsPanel.clearProximityView()"), cancel.index("localProximityProbe.cancel()"))
+        clear = self.method("clearProximityView")
+        self.assertIn("proximityScope=null;", clear)
+        reconcile = self.method("reconcileProximity")
+        self.assertIn("localProximityProbe.reading()", reconcile)
+        self.assertIn("reading.state==LocalProximityProbe.State.UNKNOWN", reconcile)
+        self.assertIn("reading.ageNs/1_000_000L", reconcile)
+        self.assertIn("!localProximityProbe.running()", reconcile)
+        self.assertIn("settingsPanel.reconcileProximity()", self.hud)
+        self.assertIn("reconcileProximity()", self.method("refreshSwitchStates"))
+        for body in (begin, gate, scope, clear, cancel, reconcile, self.method("proximityInteractiveUnlocked")):
+            self.assertNotRegex(body, r"sendUdp|sendTcp|SharedPreferences|requestPermissions|WakeLock|"
+                                      r"setKeepScreenAwake|setBrightness|setTurnScreenOn|startService|"
+                                      r"setMic|setDim|requestRecenter|postDelayed")
+        for name in ("onPause", "onStop", "onDestroy", "makeCurrentActivity", "buildStereoVRUI",
+                     "surfaceCreated", "surfaceChanged", "surfaceDestroyed", "startVideoReceiver",
+                     "stopVideoReceiver", "explicitVideoStart", "videoFormatChanged", "videoCodecChanged",
+                     "toggleTrackingService", "manualRecenter", "resetDisplayDefaults",
+                     "showSettingsDialog", "showCameraPicker", "openAvailableUpdate", "presentUpdateState"):
+            self.assertIn("cancelLocalProximityDiagnostic()", self.method(name), name)
+        previous=self.method("makeCurrentActivity")
+        self.assertLess(previous.index("previous.cancelLocalProximityDiagnostic()"),previous.index("activeMainActivity=this"))
+        dialog=self.method("showSettingsDialog")
+        self.assertIn("if(!hasFocus&&settingsDialog==dialog&&settingsPanel==panel)cancelLocalProximityDiagnostic();",dialog)
+        self.assertIn("if(settingsDialog==dialog&&settingsPanel==panel)cancelLocalProximityDiagnostic();elsepanel.clearProximityView();",dialog)
+        self.assertIn("settingsPanel.proximityScope!=null)cancelLocalProximityDiagnostic()",self.hud)
+        self.assertIn("settingsPanel.proximityScope!=null)cancelLocalProximityDiagnostic()",self.method("updateVideoStatus"))
+
+        adapter=source(ANDROID.with_name("AndroidProximitySensors.java"))
+        adapter=re.sub(r"\s+","",adapter)
+        self.assertIn("getDefaultSensor(Sensor.TYPE_PROXIMITY,false)",adapter)
+        self.assertIn("getDefaultSensor(Sensor.TYPE_PROXIMITY)",adapter)
+        self.assertIn("sensor.getReportingMode()!=Sensor.REPORTING_MODE_ON_CHANGE",adapter)
+        self.assertIn("event.sensor!=sensor||event.sensor.getType()!=Sensor.TYPE_PROXIMITY",adapter)
+        self.assertIn("target.sample(event.timestamp,distance,maxRange)",adapter)
+        self.assertIn("manager.registerListener(current,sensor,SensorManager.SENSOR_DELAY_NORMAL,handler)",adapter)
+        self.assertIn("manager.unregisterListener(owned)",adapter)
+        self.assertIn("PROCESS_GATE.release(target,retired)",adapter)
+        self.assertNotRegex(adapter,r"SharedPreferences|Socket|sendUdp|WakeLock|setScreen|setBrightness|startService|Log\.")
+        probe=source(ANDROID.with_name("LocalProximityProbe.java"))
+        self.assertNotRegex(probe,r"(?m)^import android\.|SharedPreferences|Socket|sendUdp|WakeLock|startService")
+        for locale in ("values","values-ru"):
+            messages=source(ROOT/"app_src"/"res"/locale/"strings.xml")
+            for key in ("title","hint","read","cancel","idle","unknown","near","far"):
+                self.assertEqual(messages.count('name="proximity_'+key+'"'),1)
+            self.assertIn("%1$d",messages)
+
     def test_gyro_rest_explicit_local_scope_and_advisory_only(self):
         compact = re.sub(r"\s+", "", self.java)
         self.assertEqual(compact.count("gyroRestButton.setOnClickListener(v->beginGyroRest());"), 1)

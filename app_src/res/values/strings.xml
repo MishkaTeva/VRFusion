@@ -121,6 +121,14 @@
     <string name="update_check_current">You are up to date.</string>
     <string name="update_check_available">Update available. Tap again to continue.</string>
     <string name="update_stop_tracking">Stop tracking before installing the update.</string>
+    <string name="proximity_title">Local proximity observation</string>
+    <string name="proximity_hint">Tap Read to observe proximity changes for up to 8 seconds in this focused settings window while tracking and video are idle. Near means below the sensor’s advertised range; Far means at its maximum. An unchanged sensor may emit no new event. Readings older than 2 seconds are unknown. This does not identify a worn or removed headset. Nothing is saved or applied; an under-display sensor may blink while active.</string>
+    <string name="proximity_read">Read proximity</string>
+    <string name="proximity_cancel">Cancel / clear</string>
+    <string name="proximity_idle">Unknown: no current observation.</string>
+    <string name="proximity_unknown">Unknown: no fresh valid proximity event.</string>
+    <string name="proximity_near">Near (below sensor maximum), fresh · %1$d ms old</string>
+    <string name="proximity_far">Far (at sensor maximum), fresh · %1$d ms old</string>
     <string name="gyro_rest_title">Resting gyroscope observation</string>
     <string name="gyro_rest_warning">Place the phone on a stable surface. Tap once and leave it completely still for up to 3 seconds. Slow constant yaw can resemble residual gyro output. This is an observation of the standard calibrated sensor, not true bias, optical or tracking calibration.</string>
     <string name="gyro_rest_scope_hint">Only in this focused settings window while tracking and video are observed idle. A brief unobserved external transition cannot be ruled out. No values are saved or applied.</string>
