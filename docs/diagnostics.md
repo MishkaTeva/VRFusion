@@ -143,6 +143,43 @@ python -B tests/test_floor_gravity_cli.py
 python -B tests/test_walkaround_floor_cli.py
 ```
 
+## Offline multi-pose FBT preview (B1) / Офлайн-предпросмотр FBT по трём позам
+
+This standalone tool accepts only explicitly supplied independent reference-marker positions, not live Kinect/VRFusion output. The `--independent-targets` declaration does not authenticate provenance or establish anatomical correctness (including actual T-pose arm extension). Never use a tracker position computed from the profile being evaluated as its own target. No device, live driver, configuration, save or automatic apply is used.
+
+Утилита принимает только явно переданные независимо измеренные положения меток, а не текущие результаты Kinect/VRFusion. Флаг `--independent-targets` обозначает требование независимости, но не подтверждает происхождение и анатомическую правильность данных (включая положение рук в T-позе). Нельзя использовать вычисленные проверяемым профилем координаты трекера как эталон. Нет обращений к устройствам, драйверу, настройкам, сохранения или автоматического применения.
+
+Windows (x64 Developer Command Prompt), or Linux:
+
+```bat
+cl /nologo /W4 /WX /EHsc /std:c++17 /utf-8 /O2 tools\diagnostics\multipose_fbt_preview_cli.cpp /Fe:multipose_fbt_preview_cli.exe
+multipose_fbt_preview_cli.exe --independent-targets < explicit-input.txt
+```
+
+```bash
+g++ -std=c++17 -Wall -Wextra -Werror -pedantic -O2 tools/diagnostics/multipose_fbt_preview_cli.cpp -o multipose_fbt_preview_cli
+./multipose_fbt_preview_cli --independent-targets < explicit-input.txt
+```
+
+Input begins with four terminated ASCII lines (LF/CRLF, exactly one space between fields). The first two lines are literal; the following two illustrate the required comma-separated canonical integers for a zero baseline (not a recommended profile):
+
+```text
+VRFUSION_MULTIPOSE_FBT_V1
+FRAME unmirrored_unswapped_world_metres
+PROFILE 0,0,0,0,0,0,0,0
+PRIOR_CM 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+```
+
+Then supply 6–32 rows for each of `tpose`, `half_squat`, `step`, in that order. Each row begins `epoch time_ms pose`, followed by 18 numeric fields for each of eight trackers, in order hip, chest, left foot, right foot, left knee, right knee, left elbow, right elbow. The 18 fields are `joint_xyz proximal_xyz axis_right_xyz axis_up_xyz axis_forward_xyz target_xyz` (three scalar fields per vector, not literal field names). Points are metres within ±100 m in one +Y-up world frame; axes are anatomical orthonormal directions with `forward = up × right`. Do not change mirroring, tracker mapping, baseline profile or physical frame within a capture. Use a single positive integer epoch and globally increasing positive millisecond timestamps, at most 600 s total, at least 150 ms per pose, at most 400 ms gaps within each pose and at most 6 cm joint/proximal/target displacement and 10° change of each anatomical axis from its first sample. All rows must be valid; end after the last terminated row, no trailing data. The baseline uses 0–100 percent, and signed integer prior offsets in centimetres (axis ≤20 cm, radius ≤25 cm).
+
+После заголовка нужны 6–32 строки для каждой позы: `tpose`, `half_squat`, `step`, строго в таком порядке. В начале строки `epoch time_ms pose`, далее 18 чисел на каждый трекер: таз, грудь, левая стопа, правая стопа, левое колено, правое колено, левый локоть, правый локоть. На трекер идут тройки координат сустава, проксимальной точки, осей вправо, вверх и вперёд и независимой целевой метки. Точки в метрах (±100 м), одна система world с +Y вверх, ортонормированные анатомические оси (`forward = up × right`). Нельзя менять отражение, порядок трекеров, профиль или систему координат внутри захвата. Одна положительная эпоха, строго возрастающее время в миллисекундах, до 600 с весь захват, минимум 150 мс на позу, интервалы внутри позы до 400 мс, смещение суставов, проксимальных точек и целей от первого кадра не больше 6 см, изменение каждой анатомической оси не больше 10°. Только корректные завершённые строки, без лишних данных. Профиль 0–100 процентов, предыдущие целочисленные смещения в см (до 20 по оси, радиус до 25).
+
+Exit 0 returns one complete model-only JSON proposal (eight signed centimetre triples under `proposed_offsets_cm`, per-tracker RMS and pose spread in metres), with `preview:true`, `provenance_verified:false`, `calibration_applied:false`. Exit 1 refuses the fit with bounded status/masks and **no offsets**; exit 2 invalid input/usage also returns no offsets. Pose discrimination (10 cm squat drop, 12 cm step difference), 6 cm RMS / 5 cm pose-spread and 12 cm maximum per-axis change from the prior offsets are engineering thresholds, not physical accuracy certification. The tool never bypasses the delta guard.
+
+Код 0 — полный модельный JSON-кандидат (8 троек смещений в см, RMS и разброс по позам в метрах); `preview:true`, происхождение не проверено, калибровка не применена. Код 1 — отказ с состоянием и масками **без смещений**; код 2 — неверный ввод/вызов, тоже без смещений. Различимость поз (10 см присед, 12 см шаг), RMS 6 см, разброс 5 см и изменение относительно предыдущих смещений не более 12 см по оси — инженерные пороги, не сертификат точности. Обход ограничения запрещён.
+
+Host-only synthetic test / Синтетический тест без оборудования: `python -B tests/test_multipose_fbt_preview_cli.py`.
+
 ## Host-only policy preparation (J6 and F6) / Подготовка диагностик (J6 и F6)
 
 - J6: `AdaptiveArbiter` keeps prior issued `action` as history; only `recommendation` represents eligible advice from current evidence. Unknown/mismatched evidence and backwards timestamps must not produce new advice or bypass the cooldown. The helper is not connected to a live configuration writer; it does not change resolution, rate, codec, color or microphone settings.
