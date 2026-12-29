@@ -1,0 +1,254 @@
+//! Explicit H6 diagnostic card. A stale/retired read cannot display or free
+//! its worker slot until actual completion. No automatic hardware query.
+use crate::text::Text;
+use crate::usb_topology::{self, Relation, Snapshot};
+use eframe::egui;
+use std::{sync::mpsc::{self,Receiver,TryRecvError},thread::{self,JoinHandle},time::{Duration,Instant}};
+
+const TTL: Duration = Duration::from_secs(30);
+enum Completion {
+    Thread(JoinHandle<()>),
+    #[cfg(test)]
+    Fake(std::sync::Arc<std::sync::atomic::AtomicBool>),
+}
+impl Completion {
+    fn finished(&self)->bool { match self {
+        Self::Thread(handle)=>handle.is_finished(),
+        #[cfg(test)] Self::Fake(flag)=>flag.load(std::sync::atomic::Ordering::Acquire),
+    }}
+}
+struct Worker { rx:Receiver<Snapshot>, completion:Completion }
+impl Worker {
+    fn terminal(&self)->Option<Snapshot> {
+        if !self.completion.finished() { return None; }
+        match self.rx.try_recv() {
+            Ok(value)=>Some(value), Err(TryRecvError::Disconnected)=>Some(Snapshot::Unknown), Err(TryRecvError::Empty)=>None,
+        }
+    }
+}
+fn spawn_system()->Option<Worker> {
+    let (tx,rx)=mpsc::sync_channel(1);
+    let handle=thread::Builder::new().name("vrfusion-usb-topology".into()).spawn(move||{
+        let local=usb_topology::system_snapshot();
+        let _=tx.send(local);
+    }).ok()?;
+    Some(Worker{rx,completion:Completion::Thread(handle)})
+}
+struct Pending { requested:Instant, admissible:bool, worker:Worker }
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum Display { Idle, Reading, Expired, Ready(Snapshot) }
+#[derive(Default)]
+pub(super) struct Probe {
+    pending:Option<Pending>,
+    latest:Option<(Instant,Snapshot)>,
+    highwater:Option<Instant>,
+    expired:bool,
+}
+impl Probe {
+    fn fresh(requested:Instant,now:Instant)->bool {
+        now.checked_duration_since(requested).is_some_and(|age|age<TTL)
+    }
+    pub(super) fn suppress(&mut self) {
+        self.latest=None;
+        self.expired=false;
+        if let Some(pending)=self.pending.as_mut(){pending.admissible=false;}
+    }
+    fn busy(&self)->bool { self.pending.is_some() }
+    fn observe_time(&mut self,now:Instant)->bool {
+        if self.highwater.is_some_and(|last|now<last) {
+            if let Some(pending)=self.pending.as_mut(){pending.admissible=false;}
+            if self.latest.take().is_some()||self.busy(){self.expired=true;}
+            return false;
+        }
+        self.highwater=Some(now);
+        if let Some(pending)=self.pending.as_mut(){
+            if !Self::fresh(pending.requested,now){ pending.admissible=false; self.expired=true; }
+        }
+        if self.latest.is_some_and(|(requested,_)|!Self::fresh(requested,now)) {
+            self.latest=None; self.expired=true;
+        }
+        true
+    }
+    pub(super) fn reconcile(&mut self,enabled:bool,now:Instant) {
+        let clock_current=self.observe_time(now);
+        if !enabled { self.suppress(); }
+        // Observe actual completion AND terminal channel state. A queued
+        // result, expiry or hidden card cannot permit overlap with a read.
+        if let Some(value)=self.pending.as_ref().and_then(|pending|pending.worker.terminal()) {
+            let pending=self.pending.take().expect("observed exact worker");
+            if enabled && clock_current && pending.admissible && Self::fresh(pending.requested,now) {
+                self.latest=Some((pending.requested,value));self.expired=false;
+            }
+        }
+    }
+    fn request_with(&mut self,enabled:bool,now:Instant,spawn:impl FnOnce()->Option<Worker>)->bool {
+        if !self.observe_time(now)||!enabled||self.busy(){return false;}
+        self.latest=None;self.expired=false;
+        if let Some(worker)=spawn(){self.pending=Some(Pending{requested:now,admissible:true,worker});}
+        else{self.latest=Some((now,Snapshot::Unknown));}
+        true
+    }
+    fn display(&mut self,enabled:bool,now:Instant)->Display {
+        self.observe_time(now);
+        if !enabled { return Display::Idle; }
+        if self.expired { return Display::Expired; }
+        if let Some((_,value))=self.latest { return Display::Ready(value); }
+        if self.pending.as_ref().is_some_and(|pending|pending.admissible){Display::Reading}else{Display::Idle}
+    }
+    pub(super) fn ui(&mut self,ui:&mut egui::Ui,enabled:bool,en:bool) {
+        let enabled=enabled&&ui.is_enabled();
+        self.reconcile(enabled,Instant::now());
+        self.body_with(ui,enabled,en,Instant::now(),spawn_system);
+        if self.busy(){ui.ctx().request_repaint_after(Duration::from_millis(100));}
+        else if matches!(self.display(enabled,Instant::now()),Display::Ready(_)){ui.ctx().request_repaint_after(Duration::from_secs(1));}
+    }
+    fn body_with(&mut self,ui:&mut egui::Ui,enabled:bool,en:bool,now:Instant,spawn:impl FnOnce()->Option<Worker>)->egui::Rect {
+        let enabled=enabled&&ui.is_enabled();
+        ui.label(Text::UsbTopologyHint.get(en));
+        let button=ui.add_enabled(enabled&&!self.busy(),egui::Button::new(Text::UsbTopologyRead.get(en)));
+        if enabled&&button.clicked(){self.request_with(true,now,spawn);}
+        if !enabled{ui.label(Text::UsbTopologyIdleOnly.get(en));}
+        match self.display(enabled,now){
+            Display::Idle=>{},
+            Display::Reading=>{ui.label(Text::UsbTopologyReading.get(en));},
+            Display::Expired=>{ui.label(Text::UsbTopologyExpired.get(en));},
+            Display::Ready(Snapshot::Unknown)=>{ui.label(Text::UsbTopologyUnknown.get(en));},
+            Display::Ready(Snapshot::Observed{cameras,problem_cameras,relation,adb_interfaces})=>{
+                ui.label(format!("{}: {}",Text::UsbTopologyCameras.get(en),cameras));
+                ui.label(format!("{}: {}",Text::UsbTopologyProblems.get(en),problem_cameras.map(|n|n.to_string()).unwrap_or_else(||Text::UsbTopologyUnknown.get(en).into())));
+                let relationship=match relation{
+                    Relation::Unknown=>Text::UsbTopologyUnknown,
+                    Relation::SameNearestHub=>Text::UsbTopologySameHub,
+                    Relation::SharedUpstreamHub=>Text::UsbTopologyAncestor,
+                    Relation::SharedController=>Text::UsbTopologyController,
+                    Relation::DifferentControllers=>Text::UsbTopologySeparate,
+                };
+                ui.label(format!("{}: {}",Text::UsbTopologyPair.get(en),relationship.get(en)));
+                ui.label(format!("{}: {}",Text::UsbTopologyAdbInterfaces.get(en),adb_interfaces.map(|n|n.to_string()).unwrap_or_else(||Text::UsbTopologyUnknown.get(en).into())));
+                // No attempt to match a selected ADB transport to a USB
+                // devnode by VID, friendly name, parsed serial or inventory.
+                ui.label(Text::UsbTopologyPhoneUnknown.get(en));
+                if matches!(relation,Relation::SameNearestHub|Relation::SharedUpstreamHub|Relation::SharedController){
+                    ui.label(Text::UsbTopologySharedHint.get(en));
+                }
+            },
+        }
+        if self.busy() && !self.pending.as_ref().is_some_and(|p|p.admissible) {
+            ui.label(Text::UsbTopologyPending.get(en));
+        }
+        button.rect
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc,atomic::{AtomicBool,Ordering}};
+    fn observed()->Snapshot{Snapshot::Observed{cameras:2,problem_cameras:Some(1),relation:Relation::SharedUpstreamHub,adb_interfaces:Some(1)}}
+    fn fake()->(mpsc::SyncSender<Snapshot>,Arc<AtomicBool>,Worker){
+        let (tx,rx)=mpsc::sync_channel(1);let done=Arc::new(AtomicBool::new(false));
+        (tx,done.clone(),Worker{rx,completion:Completion::Fake(done)})
+    }
+    #[test]
+    fn expired_or_retired_worker_keeps_slot_until_actual_completion(){
+        let at=Instant::now();let mut probe=Probe::default();let(tx,done,worker)=fake();
+        assert!(!probe.request_with(false,at,||panic!("disabled read")));
+        assert!(probe.request_with(true,at,||Some(worker)));
+        tx.send(observed()).unwrap();let expiry=at+TTL;
+        probe.reconcile(true,at+TTL-Duration::from_millis(1));
+        assert_eq!(probe.display(true,at+TTL-Duration::from_millis(1)),Display::Reading);
+        probe.reconcile(true,expiry);
+        assert_eq!(probe.display(true,expiry),Display::Expired);
+        assert!(!probe.request_with(true,expiry,||panic!("overlap")));
+        done.store(true,Ordering::Release);
+        probe.reconcile(true,expiry);
+        assert!(!probe.busy());assert_eq!(probe.display(true,expiry),Display::Expired);
+        assert!(probe.request_with(true,expiry,||None));
+        assert_eq!(probe.display(true,expiry),Display::Ready(Snapshot::Unknown));
+    }
+    #[test]
+    fn suppression_rollback_and_terminal_failure_do_not_revive_observation(){
+        let at=Instant::now();let mut probe=Probe::default();let(tx,done,worker)=fake();
+        assert!(probe.request_with(true,at,||Some(worker)));
+        probe.reconcile(false,at);
+        tx.send(observed()).unwrap();done.store(true,Ordering::Release);
+        probe.reconcile(true,at);
+        assert_eq!(probe.display(true,at),Display::Idle);
+        let(tx,done,worker)=fake();assert!(probe.request_with(true,at,||Some(worker)));
+        let later=at+Duration::from_secs(1);
+        probe.reconcile(true,later);
+        probe.reconcile(true,at); // observed clock rollback invalidates pending
+        tx.send(observed()).unwrap();done.store(true,Ordering::Release);
+        probe.reconcile(true,later);
+        assert_eq!(probe.display(true,later),Display::Expired);
+        let(tx,done,worker)=fake();assert!(probe.request_with(true,later,||Some(worker)));
+        drop(tx);probe.reconcile(true,later);assert!(probe.busy());
+        done.store(true,Ordering::Release);probe.reconcile(true,later);
+        assert_eq!(probe.display(true,later),Display::Ready(Snapshot::Unknown));
+    }
+    #[test]
+    fn age_is_from_original_request_and_hidden_result_is_cleared(){
+        let at=Instant::now();let mut probe=Probe::default();let(tx,done,worker)=fake();
+        assert!(probe.request_with(true,at,||Some(worker)));
+        tx.send(observed()).unwrap();done.store(true,Ordering::Release);
+        let end=at+TTL-Duration::from_millis(1);probe.reconcile(true,end);
+        assert_eq!(probe.display(true,end),Display::Ready(observed()));
+        probe.reconcile(true,at+TTL);
+        assert_eq!(probe.display(true,at+TTL),Display::Expired);
+        let next=at+TTL;let(tx,done,worker)=fake();assert!(probe.request_with(true,next,||Some(worker)));
+        tx.send(observed()).unwrap();done.store(true,Ordering::Release);
+        probe.reconcile(true,next);probe.reconcile(false,next);
+        assert_eq!(probe.display(true,next),Display::Idle);
+    }
+    fn paint(probe:&mut Probe,ctx:&egui::Context,enabled:bool,en:bool,now:Instant,
+             events:Vec<egui::Event>,spawn:impl FnOnce()->Option<Worker>)->(egui::Rect,egui::FullOutput){
+        let mut button=egui::Rect::NOTHING;let mut spawn=Some(spawn);
+        let output=ctx.run(egui::RawInput{screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(900.0,720.0))),events,..Default::default()},|ctx|{
+            egui::CentralPanel::default().show(ctx,|ui|{
+                probe.reconcile(enabled,now);
+                button=probe.body_with(ui,enabled,en,now,spawn.take().unwrap());
+            });
+        });
+        (button,output)
+    }
+    fn pointer(pos:egui::Pos2,pressed:bool)->Vec<egui::Event>{vec![egui::Event::PointerMoved(pos),
+        egui::Event::PointerButton{pos,button:egui::PointerButton::Primary,pressed,modifiers:egui::Modifiers::NONE}]}
+    fn shown(output:&egui::FullOutput,value:&str)->bool{
+        output.shapes.iter().any(|entry|matches!(&entry.shape,egui::Shape::Text(t) if t.galley.text()==value))
+    }
+    #[test]
+    fn actual_button_path_is_manual_bilingual_and_never_exports(){
+        for en in [false,true] {
+            let now=Instant::now();let mut probe=Probe::default();let ctx=egui::Context::default();
+            let (r,_)=paint(&mut probe,&ctx,false,en,now,vec![],||panic!("disabled render spawned"));
+            paint(&mut probe,&ctx,false,en,now,pointer(r.center(),true),||panic!("disabled press spawned"));
+            paint(&mut probe,&ctx,false,en,now,pointer(r.center(),false),||panic!("disabled release spawned"));
+            assert!(!probe.busy());
+            let (r,_)=paint(&mut probe,&ctx,true,en,now,vec![],||panic!("manual read only"));
+            let (tx,done,worker)=fake();
+            paint(&mut probe,&ctx,true,en,now,pointer(r.center(),true),||panic!("press spawned before click"));
+            paint(&mut probe,&ctx,true,en,now,pointer(r.center(),false),||Some(worker));
+            assert!(probe.busy());
+            tx.send(observed()).unwrap();
+            paint(&mut probe,&ctx,true,en,now,pointer(r.center(),true),||panic!("pending press spawned"));
+            let (_,out)=paint(&mut probe,&ctx,true,en,now,pointer(r.center(),false),||panic!("pending release spawned"));
+            assert!(shown(&out,Text::UsbTopologyReading.get(en)));
+            let pair=format!("{}: {}",Text::UsbTopologyPair.get(en),Text::UsbTopologyAncestor.get(en));
+            assert!(!shown(&out,&pair));
+            done.store(true,Ordering::Release);
+            let (_,out)=paint(&mut probe,&ctx,true,en,now,vec![],||panic!("completion render spawned"));
+            assert!(!probe.busy());
+            for label in [pair.clone(),format!("{}: 2",Text::UsbTopologyCameras.get(en)),
+                format!("{}: 1",Text::UsbTopologyProblems.get(en)),format!("{}: 1",Text::UsbTopologyAdbInterfaces.get(en)),
+                Text::UsbTopologyPhoneUnknown.get(en).into()] {
+                assert!(shown(&out,&label),"missing localized label: {label}");
+            }
+            assert!(out.platform_output.copied_text.is_empty());
+            let (_,out)=paint(&mut probe,&ctx,false,en,now,vec![],||panic!("disabled spawned"));
+            assert!(!shown(&out,&pair));
+            let (_,out)=paint(&mut probe,&ctx,true,en,now,vec![],||panic!("reenable spawned"));
+            assert!(!shown(&out,&pair));
+        }
+    }
+
+}

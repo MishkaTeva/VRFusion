@@ -46,6 +46,8 @@ mod diagnostic_snapshot;
 mod port_preflight;
 mod firewall_preflight;
 mod firewall_ui;
+mod usb_topology;
+mod usb_topology_ui;
 mod vrchat;
 mod vrchat_audit;
 mod vrchat_audit_io;
@@ -1186,6 +1188,7 @@ struct VRFusionApp {
     phone_hdr_probe: phone_hdr::Probe,
     local_port_probe: port_preflight::Probe,
     firewall_probe: firewall_ui::Probe,
+    usb_topology_probe: usb_topology_ui::Probe,
     dovi_helper_probe: phone_hdr::DoviHelperProbe,
     update_probe: update_check::UpdateProbe,
     fbt_draft: Option<[u8; 8]>,
@@ -1353,6 +1356,7 @@ impl VRFusionApp {
             phone_hdr_probe: phone_hdr::Probe::default(),
             local_port_probe: port_preflight::Probe::default(),
             firewall_probe: firewall_ui::Probe::default(),
+            usb_topology_probe: usb_topology_ui::Probe::default(),
             dovi_helper_probe: phone_hdr::DoviHelperProbe::default(),
             update_probe: if preview { update_check::UpdateProbe::disabled() } else { update_check::UpdateProbe::start() },
             fbt_draft: None,
@@ -3161,6 +3165,17 @@ impl eframe::App for VRFusionApp {
 }
 
 impl VRFusionApp {
+    fn usb_topology_allowed(&self,ctx:&egui::Context,closing:bool,update_busy:bool)->bool {
+        if closing||update_busy||self.preview||self.tab!=Tab::Kinect||self.update_probe.installing()
+            ||!ctx.input(|i|i.focused){return false;}
+        // Reobserve shared driver state and pending operations immediately
+        // before any deliberate read. This is observed CC idle, not proof
+        // that no other process owns a USB device.
+        let st=lock_unpoisoned(&self.state);
+        let now=Instant::now();
+        !self.selection_locked(&st,now)&&!st.driver_sample.is_some_and(|sample|sample.is_current(now))&&!st.overlay_ok
+    }
+
     fn historical_audit_allowed(&self,closing:bool,update_busy:bool)->bool{
         !closing&&!update_busy&&!self.preview&&self.tab==Tab::Kinect&&!self.update_probe.installing()
     }
@@ -3386,12 +3401,13 @@ impl VRFusionApp {
         if closing||self.preview{self.retire_audio_clock();}
         self.reconcile_historical_audit(ctx,closing,false);
         let stick_locked_at_frame_start=self.stick_active();
-        if closing||self.preview { self.diagnostic_history.set_enabled(false,now); self.firewall_probe.suppress(); }
+        if closing||self.preview { self.diagnostic_history.set_enabled(false,now); self.firewall_probe.suppress(); self.usb_topology_probe.suppress(); }
         if closing||self.preview||self.tab!=Tab::Controller||!ctx.input(|i|i.focused){self.cancel_stick();}
         if closing||self.preview||self.tab!=Tab::Kinect||!ctx.input(|i|i.focused){self.fbt_desktop.cancel();}
         if closing { self.revoke_optics(); }
         if self.close_after.is_some_and(|deadline| now >= deadline) {
             self.firewall_probe.suppress();
+            self.usb_topology_probe.suppress();
             self.retire_audio_clock();
             self.historical_audit.clear(false);self.historical_audit.purge_text_state(ctx);
             self.cancel_stick();
@@ -3827,6 +3843,11 @@ impl VRFusionApp {
                     ui.add_space(1.0);
                 }
             });
+
+        // A same-frame Start/Stop, update or tab switch may retire a
+        // pending USB observation. Reconcile even when the card is hidden.
+        let usb_allowed=self.usb_topology_allowed(ctx,closing,update_busy);
+        self.usb_topology_probe.reconcile(usb_allowed,Instant::now());
 
         // Main Content Area
         egui::CentralPanel::default()
@@ -4770,6 +4791,10 @@ impl VRFusionApp {
                             if !sensor_controls_allowed {Self::help(ui,Text::KinectSensorControlsBlocked.get(en));}
                         });
                         Self::kinect_diag_card(ui,&mut self.kinect_diag,driver_current&&!self.preview,en,now);
+                        let usb_allowed=self.usb_topology_allowed(ctx,closing,update_busy);
+                        Self::card(ui, Text::UsbTopologyTitle.get(en), |ui| {
+                            self.usb_topology_probe.ui(ui,usb_allowed,en);
+                        });
                         if !self.preview && self.vrchat_probe.is_none() && self.vrchat_retry_at.is_none_or(|t| now >= t) {
                             match vrchat::Probe::start(now) {
                                 Some(probe) => {
@@ -7224,6 +7249,7 @@ mod tests {
             phone_hdr_probe: phone_hdr::Probe::default(),
             local_port_probe: port_preflight::Probe::default(),
             firewall_probe: firewall_ui::Probe::default(),
+            usb_topology_probe: usb_topology_ui::Probe::default(),
             dovi_helper_probe: phone_hdr::DoviHelperProbe::default(),
             update_probe: update_check::UpdateProbe::disabled(),
             fbt_draft: None,
