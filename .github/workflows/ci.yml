@@ -451,6 +451,7 @@ jobs:
           app_src/com/vrfusion/tracker/Hdr10PlusSeiProbe.java \
           app_src/com/vrfusion/tracker/Hdr10PlusFrameTracker.java \
           app_src/com/vrfusion/tracker/HevcAccessUnit.java \
+          app_src/com/vrfusion/tracker/LegacyHevcStartupObservation.java \
           app_src/com/vrfusion/tracker/PcTrackingLease.java \
           app_src/com/vrfusion/tracker/DiscoveryProtocol.java \
           app_src/com/vrfusion/tracker/AudioWire.java \
@@ -503,6 +504,7 @@ jobs:
         java -cp "$classes" com.vrfusion.tracker.Hdr10PlusSeiProbeTest
         java -cp "$classes" com.vrfusion.tracker.Hdr10PlusFrameTrackerTest
         java -cp "$classes" com.vrfusion.tracker.HevcAccessUnitTest
+        java -cp "$classes" com.vrfusion.tracker.LegacyHevcStartupObservationTest
         java -cp "$classes" com.vrfusion.tracker.UpdateCheckerTest
         java -cp "$classes" com.vrfusion.tracker.CodecDoctorCacheTest
         java -cp "$classes" com.vrfusion.tracker.CodecDoctorStoreTest

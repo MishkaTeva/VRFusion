@@ -310,7 +310,8 @@ final class VideoWorker extends VideoSession {
             try { codecName = candidate.getName(); }
             catch (RuntimeException ignored) { /* Decoder diagnostics must not stop playback. */ }
             boolean legacyHevcAu = HEVC.equals(mime) && "OMX.qcom.video.decoder.hevc".equalsIgnoreCase(codecName);
-            Decoder result = new AndroidDecoder(candidate, HEVC.equals(mime), refresh, legacyHevcAu || explicitHdrPlus, explicitHdrPlus, false);
+            Decoder result = new AndroidDecoder(candidate, HEVC.equals(mime), refresh, legacyHevcAu || explicitHdrPlus, explicitHdrPlus, false,
+                    legacyHevcAu && !explicitHdrPlus ? new LegacyHevcStartupObservation(System.nanoTime()) : null);
             transferred = true;
             Log.i(TAG, "MediaCodec " + codecName + " (" + mime + ") started legacyHevcAu=" + legacyHevcAu + " hdr10PlusExplicitAu=" + explicitHdrPlus);
             return result;
@@ -394,7 +395,7 @@ final class VideoWorker extends VideoSession {
                     candidate.configure(format,surface,null,0);
                     if (stopped() || !surface.isValid()) return;
                     candidate.start();
-                    decoder = new AndroidDecoder(candidate,true,config.fps,true,false,true);
+                    decoder = new AndroidDecoder(candidate,true,config.fps,true,false,true,null);
                     transferred = true;
                     doviDecoderStarted = true;
                     notifiedInvalid = false;
@@ -434,6 +435,7 @@ final class VideoWorker extends VideoSession {
         private final Hdr10PlusFrameTracker hdrFrameTracker;
         private long lastAuPts;
         private final HevcAccessUnit.Recovery auRecovery;
+        private LegacyHevcStartupObservation startup;
         private int auLosses, auSkipped, doviRpuQueued;
         private final boolean dolby;
         private final MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
@@ -458,7 +460,8 @@ final class VideoWorker extends VideoSession {
         private int hdrOutputSamples, hdrOutputNonempty, hdrOutputMaxBytes, hdrOutputUnknown;
         private int hdrOutputMatchedInputs, hdrOutputUnmatchedInputs, hdrOutputWithoutInputMetadata, hdrOutputChanges;
 
-        AndroidDecoder(MediaCodec codec, boolean hevc, float refresh, boolean completeHevcAu, boolean explicitHdrPlus, boolean dolby) {
+        AndroidDecoder(MediaCodec codec, boolean hevc, float refresh, boolean completeHevcAu, boolean explicitHdrPlus, boolean dolby, LegacyHevcStartupObservation startup) {
+            this.startup = startup;
             this.codec = codec;
             this.hevc = hevc;
             this.dolby = dolby;
@@ -584,18 +587,41 @@ final class VideoWorker extends VideoSession {
             return pts;
         }
 
+        // A pre-opened decoder may be idle until its first AU. Bind the observation
+        // only to the actual accepted peer; never log a retired/replaced lifetime.
+        private Object startupOwner() {
+            Object accepted = acceptedPeerLifetime;
+            PeerOutput output = peerOutput;
+            long peer = currentPeerId();
+            return !stopped() && accepted != null && peer != 0 && output != null
+                    && output.current(peer) && acceptedPeerLifetime == accepted
+                    && peerOutput == output && connectedPeer == peer ? accepted : null;
+        }
+
         private boolean submitLegacyAu(byte[] data, int length, boolean idr, boolean parameterSets, int hdr) {
             if (stopped()) return false;
-            if (!auRecovery.accept(idr, parameterSets)) { auSkipped++; return false; }
+            boolean allowed = auRecovery.accept(idr, parameterSets);
+            boolean observe = startup != null && startup.canBegin()
+                    && startup.begin(startupOwner(), allowed, System.nanoTime());
+            if (!allowed) { auSkipped++; return false; }
             if (sampleFrom == 0) sampleFrom = System.nanoTime();
+            long before = observe ? System.nanoTime() : 0;
             int index = codec.dequeueInputBuffer(10000);
+            if (observe) startup.dequeue(startupOwner(), false, index >= 0, before, System.nanoTime());
             if (index < 0 && !stopped()) {
                 drainNow();
-                if (!stopped()) index = codec.dequeueInputBuffer(10000);
+                if (!stopped()) {
+                    // reportVideoSample may retire the startup observation during this drain.
+                    observe = observe && startup != null && startup.collecting();
+                    before = observe ? System.nanoTime() : 0;
+                    index = codec.dequeueInputBuffer(10000);
+                    if (observe) startup.dequeue(startupOwner(), true, index >= 0, before, System.nanoTime());
+                }
             }
             if (stopped()) return false;
             if (index < 0) {
                 inputTimeouts++;
+                if (observe && startup != null) startup.timeout(startupOwner(), System.nanoTime());
                 recoverLegacyAu(false);
                 DecoderActivity.Window w = attachedDiagnostic();
                 if (w != null) w.timeout(SystemClock.elapsedRealtime());
@@ -605,6 +631,7 @@ final class VideoWorker extends VideoSession {
             if (input != null) input.clear();
             if (input == null || input.remaining() < length) {
                 inputTooLarge++;
+                if (observe && startup != null) startup.tooLarge(startupOwner(), System.nanoTime());
                 recoverLegacyAu(true); // flush returns the held buffer, do not queue an empty frame
                 DecoderActivity.Window w = attachedDiagnostic();
                 if (w != null) w.tooLarge(SystemClock.elapsedRealtime());
@@ -618,6 +645,7 @@ final class VideoWorker extends VideoSession {
                 if (hdrFrameTracker != null) hdrFrameTracker.record(pts, hdr);
                 auRecovery.submitted();
                 queuedPictures++;
+                if (observe && startup != null) startup.queued(startupOwner(), System.nanoTime());
                 DecoderActivity.Window w = attachedDiagnostic();
                 if (w != null) w.input(SystemClock.elapsedRealtime());
                 hdr10PlusSeiQueued += hdr;
@@ -663,6 +691,10 @@ final class VideoWorker extends VideoSession {
                 window.invalidate();
                 if (currentStats == window) currentStats = null;
             }
+            if (startup != null && startup.collecting()
+                    && (outputDrain.readyFrames() > 0 || renderedOutputThisDrain)) {
+                startup.output(startupOwner(), outputDrain.readyFrames() > 0, renderedOutputThisDrain, System.nanoTime());
+            }
             if (sampleFrom != 0 && !stopped()) reportVideoSample();
         }
 
@@ -677,6 +709,13 @@ final class VideoWorker extends VideoSession {
             }
             float refresh = VRFusionService.readActiveDisplayRefreshHz(activity.get());
             outputPollMillis = VideoSession.outputPollMillis(refresh);
+            String startupFields = "";
+            if (startup != null) {
+                Object owner = startupOwner();
+                startupFields = startup.finish(owner);
+                startup = null;
+                if (startupOwner() != owner) startupFields = "";
+            }
             Log.i(TAG, "Video sample ms=" + elapsed / 1_000_000L
                     + " pictureNalsQueued=" + queuedPictures + " inputTimeout=" + inputTimeouts
                     + " inputTooLarge=" + inputTooLarge + " decodedReady=" + ready
@@ -697,7 +736,7 @@ final class VideoWorker extends VideoSession {
                         + (hdrFrameTracker != null ? " hdr10PlusOutputMatchedInputs=" + hdrOutputMatchedInputs
                             + " hdr10PlusOutputUnmatchedInputs=" + hdrOutputUnmatchedInputs
                             + " hdr10PlusOutputWithoutInputMetadata=" + hdrOutputWithoutInputMetadata
-                            + " hdr10PlusOutputChanges=" + hdrOutputChanges : "") : ""));
+                            + " hdr10PlusOutputChanges=" + hdrOutputChanges : "") : "") + startupFields);
             sampleFrom = now;
             queuedPictures = inputTimeouts = inputTooLarge = ready = coalesced = submitted = auLosses = auSkipped = 0;
             hdr10PlusSeiReceived = hdr10PlusSeiQueued = doviRpuQueued = 0;
@@ -743,6 +782,7 @@ final class VideoWorker extends VideoSession {
             if (peer == 0L || stopped()) return;
             MediaFormat format = codec.getOutputFormat();
             formatEvents++;
+            if (startup != null && startup.collecting()) startup.format(startupOwner(), System.nanoTime());
             // Dynamic HDR metadata may generate one format event per output. Process every
             // event but only print first/static changes, and sample dynamic sizes separately.
             for (int i = 0; i < staticFormatKeys.length; i++)
@@ -813,6 +853,7 @@ final class VideoWorker extends VideoSession {
         }
 
         @Override public void close() {
+            if (startup != null) { startup.cancel(); startup = null; }
             DecoderActivity.Window window = diagnostic;
             if (window != null) {
                 window.invalidate();

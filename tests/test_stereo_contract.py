@@ -83,6 +83,41 @@ class HudContractTest(unittest.TestCase):
     def method(cls, name):
         return java_block(cls.java, rf"\b(?:void|boolean)\s+{name}\s*\([^)]*\)")
 
+    def test_legacy_hevc_startup_observation_is_bounded_and_diagnostic_only(self):
+        worker=source(ANDROID.with_name("VideoWorker.java"))
+        self.assertIn('boolean legacyHevcAu = HEVC.equals(mime) && "OMX.qcom.video.decoder.hevc".equalsIgnoreCase(codecName);',worker)
+        self.assertIn("legacyHevcAu && !explicitHdrPlus ? new LegacyHevcStartupObservation(System.nanoTime()) : null",worker)
+        self.assertIn("new AndroidDecoder(candidate,true,config.fps,true,false,true,null)",worker)
+        self.assertEqual(worker.count("new LegacyHevcStartupObservation("),1)
+        submit=java_block(worker,r"\bboolean\s+submitLegacyAu\([^)]*\)")
+        self.assertEqual(submit.count("codec.dequeueInputBuffer(10000)"),2)
+        self.assertEqual(submit.count("codec.queueInputBuffer("),1)
+        self.assertEqual(submit.count("drainNow();"),1)
+        self.assertEqual(submit.count("recoverLegacyAu(false);"),1)
+        self.assertEqual(submit.count("recoverLegacyAu(true);"),1)
+        self.assertEqual(submit.count("auRecovery.accept(idr,parameterSets)"),1)
+        self.assertLess(submit.index("auRecovery.accept(idr,parameterSets)"),submit.index("startup.begin("))
+        self.assertIn("startup!=null&&startup.canBegin()",submit)
+        self.assertIn("!allowed){auSkipped++;returnfalse;",submit)
+        self.assertIn("observe=observe&&startup!=null&&startup.collecting();",submit)
+        self.assertLess(submit.index("codec.queueInputBuffer("),submit.index("startup.queued("))
+        self.assertLess(submit.index("startup.tooLarge("),submit.index("recoverLegacyAu(true);"))
+        for forbidden in ("Thread.sleep(", "wait(", "codec.flush(", "codec.start(", "codec.configure("):
+            self.assertNotIn(forbidden,submit)
+        owner=java_block(worker,r"\bObject\s+startupOwner\(\)")
+        for guard in ("!stopped()", "acceptedPeerLifetime==accepted", "peerOutput==output", "connectedPeer==peer"):
+            self.assertIn(guard,owner)
+        drain=java_block(worker,r"\bvoid\s+drainNow\(long\s+now\)")
+        self.assertIn("startup.output(startupOwner(),outputDrain.readyFrames()>0,renderedOutputThisDrain,System.nanoTime())",drain)
+        fmt=java_block(worker,r"\bvoid\s+formatChanged\(\)")
+        self.assertIn("startup.format(startupOwner(),System.nanoTime())",fmt)
+        report=java_block(worker,r"\bvoid\s+reportVideoSample\(\)")
+        self.assertIn('Objectowner=startupOwner();startupFields=startup.finish(owner);startup=null;if(startupOwner()!=owner)startupFields="";',report)
+        self.assertIn("+startupFields);",report)
+        self.assertEqual(worker.count("startup.finish("),1)
+        self.assertIn("startup.cancel(); startup = null;",worker)
+        self.assertNotIn("LegacyHevcStartupObservation",source(ANDROID.with_name("VRFusionService.java")))
+
     def test_local_power_decoder_observation_is_explicit_scoped_read_only(self):
         panel = java_block(self.java, r"\bSettingsPanel\(Dialog\s+dialog\)")
         self.assertIn("readPower.setOnClickListener(v->{", panel)
