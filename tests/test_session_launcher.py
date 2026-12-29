@@ -182,6 +182,7 @@ class FakeDisplayPeer:
         self.pc_token = None
         self.pc_renew_ack_limit = None
         self.pc_renew_acks = 0
+        self.pc_renew_replies = []  # exact synthetic transition replies, before normal policy
         self.codec_intent_supported = True
         self.codec_intent_requested = False
         self.codec_intent_accept = True
@@ -221,6 +222,10 @@ class FakeDisplayPeer:
                     import re
                     command, sep, token = request.rstrip(b"\r\n").partition(b" ")
                     self.pc_lease_commands.append((command, token))
+                    if command == b"PC_RENEW" and self.pc_renew_replies:
+                        try: client.sendall(self.pc_renew_replies.pop(0))
+                        except OSError: pass
+                        continue
                     if self.pc_lease_supported:
                         if not sep or re.fullmatch(b"[0-9a-f]{32}", token) is None:
                             state = b"INVALID"
@@ -1224,6 +1229,49 @@ class Launcher(unittest.TestCase):
                 self.assertEqual(self.encoders(), [])
         rows = (self.root / "adb.log").read_text().splitlines()
         self.assertEqual(rows, ["devices", "-s PHONE_USB shell ip -4 addr show wlan0"] * 2)
+
+    def test_modern_status_after_legacy_renew_refusal_never_starts_encoder(self):
+        # The first unknown command response looks old, then GET_STAT proves
+        # modern support; exact token refusal must stop before encoder start.
+        self.display.pc_renew_replies=[b"STAT:YAW=0;DISPLAY_HZ=60\n",b"PC_SESSION:STALE\n"]
+        launcher=self.start()
+        output=launcher.communicate(timeout=15)[0]
+        self.assertEqual(launcher.returncode,1,output)
+        self.assertFalse(self.encoders())
+        commands=self.display.pc_lease_commands
+        self.assertEqual([x[0] for x in commands],[b"PC_RENEW",b"PC_RENEW",b"PC_STOP"])
+        self.assertEqual(len({x[1] for x in commands}),1)
+        log=(self.root/"adb.log").read_text()
+        self.assertIn("forward --remove tcp:6004",log)
+        self.assertIn("forward --remove tcp:9552",log)
+
+    def test_modern_status_after_legacy_renew_reconfirmed(self):
+        self.display.pc_renew_replies=[b"STAT:YAW=0;DISPLAY_HZ=60\n"]
+        launcher=self.start()
+        self.wait_encoder(launcher)
+        self.assertGreaterEqual(len(self.display.pc_lease_commands),2)
+        self.assertEqual([x[0] for x in self.display.pc_lease_commands[:2]],[b"PC_RENEW",b"PC_RENEW"])
+        self.assertIsNotNone(self.display.pc_token)
+        self.assert_clean_stop(launcher)
+        self.assertIsNone(self.display.pc_token)
+        self.assertEqual(self.display.pc_lease_commands[-1][0],b"PC_STOP")
+        self.assertEqual(len({x[1] for x in self.display.pc_lease_commands}),1)
+
+    def test_active_legacy_late_modern_status_stops_without_auto_rebind(self):
+        self.display.pc_lease_supported=False
+        launcher=self.start()
+        self.wait_encoder(launcher)
+        self.assertEqual([x[0] for x in self.display.pc_lease_commands],[b"PC_RENEW"])
+        self.display.pc_lease_supported=True
+        output=launcher.communicate(timeout=15)[0]
+        self.assertEqual(launcher.returncode,1,output)
+        self.assertEqual(len(self.encoders()),1)
+        commands=self.display.pc_lease_commands
+        self.assertEqual([x[0] for x in commands],[b"PC_RENEW",b"PC_STOP"])
+        self.assertEqual(commands[0][1],commands[1][1])
+        log=(self.root/"adb.log").read_text()
+        self.assertIn("forward --remove tcp:6004",log)
+        self.assertIn("forward --remove tcp:9552",log)
 
     def test_stop_during_startup(self):
         (self.root / "mode").write_text("usb-slow")
@@ -2708,6 +2756,27 @@ function Stop-VrfusionRenderCapLease($Lease) {
         self.assertEqual(stopped.returncode,0,(stopped.stdout,stopped.stderr))
         self.assertEqual(launcher.wait(timeout=5),0)
         self.assertEqual(history.read_text().splitlines(),["START:960","STOP:960"])
+
+    def test_active_legacy_modern_marker_and_smaller_display_cleanup(self):
+        self.install_adb_fixture("usb")
+        self.display.pc_lease_supported=False
+        self.display.append_dimensions=False
+        self.display.reply=b"STAT:DISPLAY_HZ=60;DISPLAY_WIDTH=1080;DISPLAY_HEIGHT=2400\n"
+        launcher=self.start()
+        row=self.wait_encoder_history(launcher,1)[0]
+        exit_wait=self.encoder_handle(int(row[0]))
+        self.assertEqual((self.root/"render-cap.history").read_text().splitlines(),["START:1080"])
+        self.assertEqual([x[0] for x in self.display.pc_lease_commands],[b"PC_RENEW"])
+        # One atomic mock reply changes both facts. Legacy must lose its
+        # cleanup exemption before the reduced render size can fail the session.
+        self.display.reply=b"STAT:DISPLAY_HZ=60;DISPLAY_WIDTH=720;DISPLAY_HEIGHT=1280;PC_SESSION_V1=1\n"
+        self.assertEqual(launcher.wait(timeout=15),1)
+        self.assertTrue(exit_wait(1000))
+        self.assertEqual((self.root/"render-cap.history").read_text().splitlines(),["START:1080","STOP:1080"])
+        commands=self.display.pc_lease_commands
+        self.assertEqual([x[0] for x in commands],[b"PC_RENEW",b"PC_STOP"])
+        self.assertEqual(commands[0][1],commands[1][1])
+        self.assertEqual(len((self.root/"encoder.history").read_text().splitlines()),1)
 
     def test_legacy_phone_render_cap_selected_adb_narrower_override(self):
         self.install_adb_fixture("usb")

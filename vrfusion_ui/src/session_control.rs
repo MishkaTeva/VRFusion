@@ -433,14 +433,16 @@ impl Log {
     // reserved audio line arriving early, terminal evidence, or stdout loss
     // permanently fences this invocation before any later arm.
     fn preaccept_event(&mut self,event:PipeEvent,stages:Option<&stage_telemetry::Session>){
+        let lost_stdout=matches!(&event,PipeEvent::StdoutEof|PipeEvent::StdoutReadFailed);
         let retire=match &event{
-            PipeEvent::StdoutEof|PipeEvent::StdoutReadFailed=>true,
+            PipeEvent::StdoutEof|PipeEvent::StdoutReadFailed=>false,
             PipeEvent::Record{line,..}=>stage_telemetry::audio_clock_namespace(line)&&
                 self.diagnostic.nonce.as_ref().is_some_and(|nonce|line.contains(nonce.as_str())),
         };
         self.event(event);
-        if retire||self.diagnostic.candidate.is_some(){
-            if let Some(stages)=stages{stages.retire_audio_clock();}
+        if let Some(stages)=stages{
+            if lost_stdout{stages.retire_stdout();}
+            else if retire||self.diagnostic.candidate.is_some(){stages.retire_audio_clock();}
         }
     }
     fn owned_event(&mut self,event:PipeEvent,stages:&stage_telemetry::Session){
@@ -448,7 +450,7 @@ impl Log {
     }
     fn owned_event_with_clock(&mut self,event:PipeEvent,stages:&stage_telemetry::Session,now:impl FnOnce()->u64){
         match &event{
-            PipeEvent::StdoutEof|PipeEvent::StdoutReadFailed=>stages.retire_audio_clock(),
+            PipeEvent::StdoutEof|PipeEvent::StdoutReadFailed=>stages.retire_stdout(),
             PipeEvent::Record{stdout,line,terminated,oversized}=>{
                 if stage_telemetry::audio_clock_namespace(line){
                     stages.record_audio_clock_with_clock(*stdout,line,*terminated,*oversized,now);
@@ -541,8 +543,7 @@ fn follow_owned_stages(mut child:Child,lines:Receiver<PipeEvent>,stages:stage_te
     };
     // EOF alone is not proof of process exit. Clear live stages immediately;
     // after exit, drain only terminal evidence within the existing short bound.
-    stages.retire_audio_clock();
-    stages.clear();
+    stages.retire_stdout();
     if observed.is_some(){
         let deadline=Instant::now()+EXIT_DRAIN;
         while let Some(left)=deadline.checked_duration_since(Instant::now()){
@@ -602,7 +603,7 @@ fn supervise(mut child: Child, operation: Operation, timeout: Duration, result: 
                 Ok(event) => log.preaccept_event(event,stages.as_ref()),
                 Err(RecvTimeoutError::Disconnected) => {
                     streams_closed=true;
-                    if let Some(stages)=&stages{stages.retire_audio_clock();}
+                    if let Some(stages)=&stages{stages.retire_stdout();}
                 },
                 Err(RecvTimeoutError::Timeout) => {}
             }
@@ -833,11 +834,18 @@ Start-Sleep -Milliseconds 1000
         std::io::Write::flush(&mut std::io::stderr()).unwrap();
         // Native child owns these redirected standard handles; no PowerShell host
         // or descendants can keep another copy alive.
+        let stdout_only=std::env::var_os("VRFUSION_SYNTHETIC_KEEP_STDERR").is_some();
+        if stdout_only {
+            let close_gate=gate.with_file_name("close-gate");
+            let deadline=Instant::now()+Duration::from_secs(12);
+            while !close_gate.exists()&&Instant::now()<deadline{thread::sleep(POLL);}
+            if !close_gate.exists(){std::process::exit(8);}
+        }
         let closed=unsafe{
             let out=GetStdHandle((-11i32) as u32);
             let err=GetStdHandle((-12i32) as u32);
             let a=CloseHandle(out)!=0;
-            let b=CloseHandle(err)!=0;
+            let b=stdout_only||CloseHandle(err)!=0;
             a&&b
         };
         if !closed{std::process::exit(8);}
@@ -887,6 +895,52 @@ Start-Sleep -Milliseconds 1000
         worker.join().unwrap();
         assert_eq!(owner.ended(),Some(stage_telemetry::OwnedExit::Failed));
         assert_eq!(owned_exit_outcome(owner.ended().unwrap()).diagnostic,Some(Code::Unknown));
+    }
+
+    #[test]
+    fn actual_stdout_only_eof_retires_reports_while_process_and_stderr_remain_open(){
+        let stub=Stub::new("");
+        let mut child=Command::new(std::env::current_exe().unwrap())
+            .args(["--exact","session_control::tests::closed_pipes_child_fixture","--nocapture"])
+            .env("VRFUSION_SYNTHETIC_EOF_GATE",stub.0.join("exit-gate"))
+            .env("VRFUSION_SYNTHETIC_KEEP_STDERR","1")
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        let (tx,rx)=mpsc::sync_channel(128);
+        drain(child.stdout.take().unwrap(),Stream::Stdout,tx.clone()).unwrap();
+        drain(child.stderr.take().unwrap(),Stream::Stderr,tx).unwrap();
+        let deadline=Instant::now()+Duration::from_secs(8);
+        loop {
+            match rx.recv_timeout(POLL){
+                Ok(PipeEvent::Record{stdout:true,line,..}) if line=="VRFUSION_START status=accepted"=>break,
+                Ok(PipeEvent::StdoutEof|PipeEvent::StdoutReadFailed)|Err(RecvTimeoutError::Disconnected)=>panic!("fixture lost stdout before close gate"),
+                Ok(_)|Err(RecvTimeoutError::Timeout)=>{},
+            }
+            assert!(Instant::now()<deadline,"fixture did not accept");
+        }
+        assert!(child.try_wait().unwrap().is_none());
+        let owner=stage_telemetry::Session::default();let tick=stage_telemetry::ticks();
+        owner.record("VRFUSION_STAGE_OWNER_V1 ff 2",tick);
+        owner.record(&format!("VRFUSION_STAGE_V1 ff 2 1 1 {tick} 1 2 3 6"),tick);
+        owner.record(&format!("VRFUSION_VRAM_V2 ff 2 1 {tick} high 950 0 1 1 END_VRAM"),tick);
+        const NONCE:&str="0123456789abcdef0123456789abcdef";
+        owner.arm_audio_clock(NONCE);
+        owner.record_audio_clock_with_clock(true,&format!("VRFUSION_AUDIO_CLOCK_V1 {NONCE} {tick} 3 1 1 1 1"),true,false,||tick);
+        assert!(owner.snapshot(tick).is_some()&&owner.vram_snapshot(tick).is_some());
+        assert!(owner.audio_clock_snapshot_with_clock(||tick).is_some());
+        let observer=owner.clone();
+        let worker=thread::spawn(move||follow_owned_stages(child,rx,observer,Log::default()));
+        fs::write(stub.0.join("close-gate"),b"go").unwrap();
+        let deadline=Instant::now()+Duration::from_secs(1);
+        while owner.snapshot(tick).is_some()||owner.vram_snapshot(tick).is_some()||owner.audio_clock_snapshot_with_clock(||tick).is_some(){
+            // Fixed source time cannot expire via the 2.5/8-second TTLs.
+            assert!(Instant::now()<deadline,"stdout-only EOF did not retire current reports");
+            thread::sleep(POLL);
+        }
+        assert!(owner.ended().is_none(),"stdout EOF falsely declared process exit");
+        fs::write(stub.0.join("exit-gate"),b"go").unwrap();
+        worker.join().unwrap();
+        assert_eq!(owner.ended(),Some(stage_telemetry::OwnedExit::Failed));
     }
 
     #[test]
@@ -985,6 +1039,35 @@ exit 0
         record("VRFUSION_VRAM_V2 ff 2 2 101 normal 100 0 0 0\n",true,101);
         assert_eq!(owner.vram_snapshot(101).unwrap().pressure,stage_telemetry::VramPressure::High);
         record("VRFUSION_STAGE_EPOCH_V1 ff 3\n",true,102);assert!(owner.vram_snapshot(102).is_none());
+    }
+
+    #[test]
+    fn stdout_terminal_events_immediately_retire_all_reports_and_fence_late_generations(){
+        let event=|line:&str|PipeEvent::Record{stdout:true,line:line.into(),terminated:true,oversized:false};
+        for before_accept in [false,true] {
+            for close in [PipeEvent::StdoutEof,PipeEvent::StdoutReadFailed] {
+                let mut log=Log::default();let owner=stage_telemetry::Session::default();
+                let clone=owner.clone();
+                let feed=|log:&mut Log,g:&str,at:u64|{
+                    for line in [format!("VRFUSION_STAGE_OWNER_V1 {g} 2"),
+                        format!("VRFUSION_STAGE_V1 {g} 2 1 1 {at} 1 2 3 6"),
+                        format!("VRFUSION_VRAM_V2 {g} 2 1 {at} high 950 0 1 1 END_VRAM")] {
+                        log.owned_event_with_clock(event(&line),&clone,||at);
+                    }
+                };
+                if before_accept {log.preaccept_event(close,Some(&owner));}
+                else {
+                    feed(&mut log,"ff",100);
+                    assert!(owner.snapshot(100).is_some()&&owner.vram_snapshot(100).is_some());
+                    log.owned_event_with_clock(close,&owner,||100);
+                }
+                assert!(owner.snapshot(100).is_none()&&owner.vram_snapshot(100).is_none());
+                assert!(owner.ended().is_none());
+                log.owned_event_with_clock(event("VRFUSION_STAGE_CLEAR_V1"),&owner,||101);
+                feed(&mut log,"fe",101);
+                assert!(owner.snapshot(101).is_none()&&owner.vram_snapshot(101).is_none());
+            }
+        }
     }
 
     #[test]

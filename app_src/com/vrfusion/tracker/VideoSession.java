@@ -719,12 +719,49 @@ abstract class VideoSession {
     boolean isTransientDecoderError(Exception failure) { return false; }
     long nowNanos() { return System.nanoTime(); }
 
+    // Factory seam for deterministic startup-failure tests; production still
+    // creates the same pair of ordinary Java threads.
+    Thread newWorkerThread(Runnable task, String name) { return new Thread(task, name); }
+
+    private static boolean unstarted(Thread worker) {
+        return worker == null || worker.getState() == Thread.State.NEW;
+    }
+
     private void launchWorkers(Gate gate) {
-        receiver = new Thread(() -> runWorker(gate, true), "VRFusion-VideoReceiver");
-        Thread codec = new Thread(() -> runWorker(gate, false), "VRFusion-Decoder");
-        codec.setPriority(Thread.MAX_PRIORITY);
-        receiver.start();
-        codec.start();
+        Thread codec = null;
+        try {
+            receiver = newWorkerThread(() -> runWorker(gate, true), "VRFusion-VideoReceiver");
+            codec = newWorkerThread(() -> runWorker(gate, false), "VRFusion-Decoder");
+            codec.setPriority(Thread.MAX_PRIORITY);
+            receiver.start();
+            codec.start();
+        } catch (RuntimeException | Error failure) {
+            // A published Gate session must retire even when one worker never
+            // existed or Thread.start failed. Revoke the session first; a worker
+            // that actually started still owns its cleanup and finally receipt.
+            // NEW/null alone proves that no such worker can issue that receipt.
+            Error fatal = failure instanceof Error ? (Error)failure : null;
+            try {
+                cancel();
+            } catch (RuntimeException interruptRejected) {
+                // cancel already revoked the session and notified its waiters.
+                // A receiver that cannot be interrupted still owns its slot.
+            } catch (Error interruptFatal) {
+                if (fatal == null) fatal = interruptFatal;
+            } finally {
+                int neverStarted = (unstarted(receiver) ? 1 : 0) + (unstarted(codec) ? 1 : 0);
+                if (neverStarted != 0) workersRetired(gate, neverStarted);
+            }
+            // Recover from ordinary launch rejection without an abstract callback
+            // under Gate; do not hide fatal VM errors.
+            if (fatal != null) throw fatal;
+        }
+    }
+
+    private void workersRetired(Gate gate, int count) {
+        boolean finished;
+        synchronized (this) { remaining -= count; finished = remaining == 0; }
+        if (finished) gate.finished(this); // do not hold the session monitor
     }
 
     private void runWorker(Gate gate, boolean read) {
@@ -736,10 +773,8 @@ abstract class VideoSession {
         } catch (Exception e) {
             if (!stopped()) error(read ? "receiver" : "decoder", e);
         } finally {
-            cancel();
-            boolean finished;
-            synchronized (this) { finished = --remaining == 0; }
-            if (finished) gate.finished(this);
+            try { cancel(); }
+            finally { workersRetired(gate, 1); }
         }
     }
 

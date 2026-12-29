@@ -41,7 +41,9 @@ public final class VideoSessionTest {
         volatile int opens, closes, fed;
         volatile boolean emitIdle, failFirstOpen, failRelease, rejectAvc, surfaceLost, pipeline, profileChanged;
         volatile boolean transientNextFeed, transientErrors;
-        volatile String requestedMime;
+        volatile String requestedMime, launchFailure;
+        volatile boolean fastReceiverExit;
+        final Error fatalLaunch = new OutOfMemoryError("synthetic worker allocation failure");
         volatile long testTime;
 
         Fake(String name, String mime, String pauseAt, List<String> events) {
@@ -61,9 +63,48 @@ public final class VideoSessionTest {
             }
         }
 
+        @Override Thread newWorkerThread(Runnable task, String threadName) {
+            boolean read=threadName.equals("VRFusion-VideoReceiver");
+            String failure=launchFailure;
+            if (read && "receiverFactory".equals(failure))
+                throw new SecurityException("synthetic receiver creation failure");
+            if (read && "receiverFactoryNull".equals(failure)) return null;
+            if (read && "codecStartInterruptRejected".equals(failure)) return new Thread(task,threadName) {
+                @Override public void interrupt() { throw new SecurityException("synthetic interrupt rejection"); }
+            };
+            if (!read && "codecFactoryFatal".equals(failure)) throw fatalLaunch;
+            if (!read && "codecFactoryNull".equals(failure)) return null;
+            boolean failBefore = read ? "receiverStart".equals(failure)
+                    : "codecStart".equals(failure) || "codecStartInterruptRejected".equals(failure);
+            boolean failAfter = read ? "receiverStartedThenThrows".equals(failure) : "codecStartedThenThrows".equals(failure);
+            if (!failBefore && !failAfter) return super.newWorkerThread(task,threadName);
+            return new Thread(task,threadName) {
+                @Override public synchronized void start() {
+                    try {
+                        if (failAfter) {
+                            super.start();
+                            if (read) {
+                                // This worker can already be TERMINATED by the time start throws.
+                                join(3000);
+                                check(getState()==State.TERMINATED,"fast receiver finished");
+                            } else await(created,"codec actually created before start throws");
+                        } else if (!read) {
+                            // Make the first worker's real ownership deterministic.
+                            await(receiving,"receiver started before codec rejection");
+                        }
+                    } catch (InterruptedException interrupted) {
+                        Thread.currentThread().interrupt();
+                        throw new AssertionError(interrupted);
+                    }
+                    throw new IllegalStateException("synthetic thread start rejection");
+                }
+            };
+        }
+
         @Override void receive() throws InterruptedException {
             receiving.countDown();
             try {
+                if (fastReceiverExit) return;
                 while (!stopped()) {
                     Chunk next = chunks.take();
                     if (next.bytes != null) System.arraycopy(next.bytes, 0, receiveBuffer().array(), 0, next.bytes.length);
@@ -434,6 +475,106 @@ public final class VideoSessionTest {
             check(a.closes == 0, "no codec ownership on invalid Surface");
         } finally {
             gate.stop(b);
+        }
+    }
+
+    private static void awaitIdleGate(VideoSession.Gate gate) throws Exception {
+        long deadline=System.nanoTime()+TimeUnit.SECONDS.toNanos(3);
+        while (!gate.diagnosticAvailable() && !gate.isQuarantined() && System.nanoTime()<deadline)
+            Thread.sleep(1);
+    }
+
+    private static void unstartedWorkerLaunchFailure(String mode) throws Exception {
+        VideoSession.Gate gate=new VideoSession.Gate();
+        List<String> events=log();
+        Fake failed=new Fake("unstarted",VideoSession.AVC,"",events);
+        failed.launchFailure=mode;
+        failed.fastReceiverExit="receiverStartedThenThrows".equals(mode);
+        boolean fatal="codecFactoryFatal".equals(mode);
+        try {
+            gate.start(failed);
+            check(!fatal,"fatal launch error must propagate");
+        } catch (OutOfMemoryError expected) {
+            check(fatal && expected==failed.fatalLaunch,"preserve exact fatal error");
+        }
+        check(failed.stopped() && failed.opens==0,"worker launch failure cancels session");
+        check(gate.diagnosticAvailable()&&!gate.isQuarantined(),"unstarted/terminated workers cannot strand slot");
+        check(!events.contains("unstarted:worker launch:error"),"no abstract callback under Gate");
+        Fake replacement=new Fake("valid",VideoSession.AVC,"",events);
+        gate.start(replacement);
+        try {
+            await(replacement.created,"start after failed launch");
+            check(replacement.opens==1,"one replacement codec");
+        } finally {
+            gate.stop(replacement);
+            await(replacement.closed,"replacement cleanup");
+            awaitIdleGate(gate);
+            check(gate.diagnosticAvailable(),"gate reusable after replacement retirement");
+        }
+    }
+
+    private static void partiallyStartedLaunchFailure(boolean codecStarted, boolean failRelease) throws Exception {
+        VideoSession.Gate gate=new VideoSession.Gate();
+        List<String> events=log();
+        Fake old=new Fake("oldLaunch",VideoSession.AVC,codecStarted?"release":"socketClose",events);
+        old.launchFailure=codecStarted?"codecStartedThenThrows":"codecStart";
+        old.failRelease=failRelease;
+        Fake b=new Fake("launchB",VideoSession.AVC,"",events);
+        Fake c=new Fake("launchC",VideoSession.HEVC,"",events);
+        gate.start(old);
+        try {
+            await(old.held,"started worker holds its cleanup");
+            check(old.stopped()&&!gate.diagnosticAvailable(),"partial failure keeps started owner reserved");
+            check(!events.contains("oldLaunch:worker launch:error"),"no abstract callback under Gate");
+            gate.start(b);gate.start(c);gate.stop(b);
+            check(b.stopped()&&b.opens==0&&c.opens==0&&c.receiving.getCount()==1,"only newest pending, no overlap");
+            VideoSession.Requests requests=new VideoSession.Requests();
+            check(gate.tryReserveDiagnostic(requests,confirmedLocalStop(requests,100))==null,
+                    "cannot reserve diagnostic while started worker cleanup blocked");
+            old.resume.countDown();
+            if (failRelease) {
+                await(old.closed,"uncertain codec cleanup");
+                await(old.rxExit,"old receiver cleanup");
+                awaitIdleGate(gate);
+                check(gate.isQuarantined()&&c.stopped()&&c.opens==0,"uncertain release still quarantines");
+            } else {
+                await(c.created,"newest session after old physical cleanup");
+                check(c.opens==1&&b.opens==0,"exactly one pending launch");
+                check(events.indexOf("oldLaunch:rxExit")>=0&&events.indexOf("launchC:open:video/hevc")>events.indexOf("oldLaunch:rxExit"),
+                        "receiver retirement precedes newest codec");
+                if(codecStarted)check(events.indexOf("oldLaunch:released")>=0&&events.indexOf("launchC:open:video/hevc")>events.indexOf("oldLaunch:released"),
+                        "started codec retirement precedes newest codec");
+            }
+        } finally {
+            old.resume.countDown();
+            gate.stop(old);gate.stop(b);gate.stop(c);
+            if(c.opens!=0){await(c.closed,"newest cleanup");awaitIdleGate(gate);check(gate.diagnosticAvailable(),"no duplicate account");}
+        }
+    }
+
+    private static void launchFailureInterruptRejected() throws Exception {
+        VideoSession.Gate gate=new VideoSession.Gate();
+        List<String> events=log();
+        Fake old=new Fake("interruptRejected",VideoSession.AVC,"socketClose",events);
+        old.launchFailure="codecStartInterruptRejected";
+        Fake next=new Fake("afterInterruptRejected",VideoSession.AVC,"",events);
+        gate.start(old);
+        try {
+            check(old.stopped()&&!gate.diagnosticAvailable(),"cancel flag published despite rejected interrupt");
+            gate.start(next);
+            check(next.opens==0&&next.receiving.getCount()==1,"started receiver still owns physical slot");
+            old.send(VideoSession.EOF); // let the test receiver observe cancellation without an interrupt
+            await(old.held,"receiver still holds cleanup");
+            check(next.opens==0,"no premature replacement");
+            old.resume.countDown();
+            await(next.created,"replacement after actual receiver retirement");
+            check(events.indexOf("afterInterruptRejected:open:video/avc")>events.indexOf("interruptRejected:rxExit"),
+                    "no overlap after rejected interrupt");
+        } finally {
+            old.resume.countDown();
+            old.send(VideoSession.EOF);
+            gate.stop(old);gate.stop(next);
+            if(next.opens!=0){await(next.closed,"replacement cleanup");awaitIdleGate(gate);check(gate.diagnosticAvailable(),"accounting remains reusable");}
         }
     }
 
@@ -1189,6 +1330,12 @@ public final class VideoSessionTest {
                 reconnect();
                 configureBackoff();
                 surfaceLostAtConfigure();
+                for(String mode:Arrays.asList("receiverFactory","receiverFactoryNull","codecFactoryFatal","codecFactoryNull",
+                        "receiverStart","receiverStartedThenThrows")) unstartedWorkerLaunchFailure(mode);
+                partiallyStartedLaunchFailure(false,false);
+                partiallyStartedLaunchFailure(true,false);
+                partiallyStartedLaunchFailure(true,true);
+                launchFailureInterruptRejected();
                 for (String phase : Arrays.asList("configure","input","output","stop","release","socketClose")) stall(phase);
                 uncertainRelease();
             } catch (Throwable t) { failure.compareAndSet(null, t); }
@@ -1199,6 +1346,6 @@ public final class VideoSessionTest {
         Thread.setDefaultUncaughtExceptionHandler(previous);
         check(!suite.isAlive(), "lifecycle test blocked");
         if (failure.get() != null) throw new AssertionError(failure.get());
-        System.out.println("Video session: tracking button, brightness, playback, configure backoff, six blocked lifecycle phases and quarantine passed");
+        System.out.println("Video session: tracking button, brightness, playback, configure backoff, startup failure retirement, six blocked lifecycle phases and quarantine passed");
     }
 }

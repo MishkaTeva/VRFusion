@@ -223,7 +223,7 @@ function Test-Cancelled {
 # expires a launcher-owned service after 15 seconds without renewal.
 function New-PhoneTrackingLease([string]$Address,[int]$Port) {
     return @{Address=$Address;Port=$Port;Token=[Guid]::NewGuid().ToString('N');Mode='Attempted';AudioRequested=$false;
-        Clock=[Diagnostics.Stopwatch]::StartNew();LastAck=0L;LastAttempt=-2000L;Phase="android-start";UnknownRenewals=0}
+        Clock=[Diagnostics.Stopwatch]::StartNew();LastAck=0L;LastAttempt=-2000L;Phase="android-start";UnknownRenewals=0;ModernAdvertised=$false}
 }
 
 function Invoke-PhoneTrackingLeaseCommand($Lease,[ValidateSet('PC_RENEW','PC_STOP')][string]$Verb,
@@ -236,9 +236,10 @@ function Invoke-PhoneTrackingLeaseCommand($Lease,[ValidateSet('PC_RENEW','PC_STO
         while ($clock.ElapsedMilliseconds -lt ($TimeoutMs+150)) {
             if (!$FinishOnStop -and (Test-Cancelled)) { return 'CANCELLED' }
             $reply=Poll-DisplayRefresh $probe
-            if ($reply -and $reply.SessionReply) { return [string]$reply.SessionReply }
+            if ($reply -and $reply.SessionReply) { $Lease.ModernAdvertised=$true; return [string]$reply.SessionReply }
             if ($reply -and $reply.StatusReceived) {
-                if ($reply.PcLeaseAdvertised) { return 'INVALID' }
+                if ($reply.PcLeaseAdvertised) { $Lease.ModernAdvertised=$true; return 'INVALID' }
+                if ($Lease.ModernAdvertised) { return 'INVALID' }
                 return 'LEGACY'
             }
             if ($reply -and !$probe.Client) { return 'UNKNOWN' }
@@ -267,6 +268,7 @@ function Confirm-PhoneTrackingLease($Lease) {
             return
         }
         if ($state -eq 'LEGACY') {
+            if ($Lease.ModernAdvertised) { throw 'Modern Android tracker returned conflicting legacy ownership status; no video encoder started.' }
             $Lease.Mode='Legacy'
             Write-Warning 'Legacy Android client cannot prove conditional tracking ownership. Stop tracking on the phone manually or update the APK.'
             return
@@ -279,6 +281,36 @@ function Confirm-PhoneTrackingLease($Lease) {
     # The initial GET_STAT below may still arrive late or identify an old APK.
     # Never start a modern stream while its ownership remains unconfirmed.
     $Lease.Mode='Unconfirmed'
+}
+
+# A legacy response is not a permanent permission to skip modern ownership.
+# Once any selected-endpoint reply advertises the protocol, never downgrade it
+# back to legacy or skip exact-token cleanup. Only the initial status stage
+# may re-confirm ownership; an already running legacy stream stops instead.
+function Observe-PhoneTrackingLeaseStatus($Lease,$Sample,[switch]$AllowInitialReconfirm) {
+    if (!$Lease -or !$Sample -or !($Sample.PcLeaseAdvertised -or $Sample.SessionReply)) { return }
+    $Lease.ModernAdvertised=$true
+    if ($Lease.Mode -eq 'Legacy') {
+        $Lease.Mode='Unconfirmed'
+        if (!$AllowInitialReconfirm) {
+            throw 'Selected Android tracker now advertises modern ownership; restart to confirm its exact token before streaming.'
+        }
+    }
+}
+
+function Confirm-PhoneTrackingLeaseForVideo($Lease,$Initial) {
+    Observe-PhoneTrackingLeaseStatus $Lease $Initial -AllowInitialReconfirm
+    if (!$Lease -or $Lease.Mode -ne 'Unconfirmed') { return }
+    if ($Initial -and $Initial.PcLeaseSupported) {
+        Confirm-PhoneTrackingLease $Lease
+        if (Test-Cancelled) { return }
+        if ($Lease.Mode -notin @('Owned','Manual')) { throw 'Modern Android tracker did not confirm conditional ownership; no video encoder started.' }
+    } elseif (!$Lease.ModernAdvertised -and $Initial -and $Initial.StatusReceived -and !$Initial.PcLeaseAdvertised) {
+        $Lease.Mode='Legacy'
+        Write-Warning 'Legacy Android client cannot prove conditional tracking ownership. Stop tracking on the phone manually or update the APK.'
+    } else {
+        throw 'Selected Android tracking ownership unavailable. Update VRFusion on the phone or start tracking manually; no video encoder started.'
+    }
 }
 
 function Update-PhoneTrackingLease($Lease) {
@@ -310,7 +342,7 @@ function Throw-PhoneTrackingLeaseLost($Lease,[long]$Now) {
 }
 
 function Stop-PhoneTrackingLease($Lease,[switch]$ReleaseAudio) {
-    if (!$Lease -or $Lease.Mode -eq 'Legacy' -or ($Lease.Mode -eq 'Manual' -and !$ReleaseAudio)) { return }
+    if (!$Lease -or ($Lease.Mode -eq 'Legacy' -and !$Lease.ModernAdvertised) -or ($Lease.Mode -eq 'Manual' -and !$ReleaseAudio)) { return }
     # The exact token is safe even if an interrupted startup command reached
     # the Android service. Never issue broad am stopservice/force-stop.
     $state=Invoke-PhoneTrackingLeaseCommand $Lease 'PC_STOP' -TimeoutMs 1900 -FinishOnStop
@@ -1389,7 +1421,7 @@ function Poll-DisplayRefresh($Probe) {
                                 Close-RefreshProbe $Probe
                                 return @{ Hz=$null; StatusReceived=$false }
                             }
-                            $leaseFields=@($statusLine.Substring(5) -split ';' | Where-Object { $_ -cnotmatch '^$' -and $_.StartsWith('PC_SESSION_V1=',[StringComparison]::Ordinal) })
+                            $leaseFields=@($statusLine.Substring(5) -split ';' | Where-Object { $_ -ceq 'PC_SESSION_V1' -or $_.StartsWith('PC_SESSION_V1=',[StringComparison]::Ordinal) })
                             $pcLeaseSupported=($leaseFields.Count -eq 1 -and $leaseFields[0] -ceq 'PC_SESSION_V1=1')
                             $hz = Get-ReportedDisplayHz $statusLine
                             $dimensions = Get-ReportedDisplayDimensions $statusLine
@@ -1489,6 +1521,7 @@ function Invoke-PhoneCodecIntent([string]$Address, [int]$Port, [string]$Mode, [b
             Update-PhoneTrackingLease $phoneTrackingLease
             Update-PcAudioBridge $pcAudio
             $reply = Poll-DisplayRefresh $probe
+            Observe-PhoneTrackingLeaseStatus $phoneTrackingLease $reply
             if ($reply -and $reply.StatusReceived) {
                 if ($reply.Hdr.HdrIntentFieldsPresent) { $modern = $true }
                 if ($reply.Hdr.DoviIntentFieldsPresent) { $doviModern = $true }
@@ -1919,6 +1952,7 @@ try {
         Update-PhoneTrackingLease $phoneTrackingLease
         $sample = Poll-DisplayRefresh $refreshProbe
         if ($null -ne $sample) {
+            Observe-PhoneTrackingLeaseStatus $phoneTrackingLease $sample -AllowInitialReconfirm
             if ($sample.StatusReceived) { $initial = $sample }
             if ($sample.Dimensions) { $displayDimensions = $sample.Dimensions }
             Assert-PhoneDecoderMode $colorMode $initial.Hdr
@@ -1931,18 +1965,8 @@ try {
         Start-Sleep -Milliseconds 25
     }
     if (Test-Cancelled) { break SessionBody }
-    if ($phoneTrackingLease -and $phoneTrackingLease.Mode -eq 'Unconfirmed') {
-        if ($initial -and $initial.PcLeaseSupported) {
-            Confirm-PhoneTrackingLease $phoneTrackingLease
-            if (Test-Cancelled) { break SessionBody }
-            if ($phoneTrackingLease.Mode -notin @('Owned','Manual')) { throw 'Modern Android tracker did not confirm conditional ownership; no video encoder started.' }
-        } elseif ($initial -and $initial.StatusReceived -and !$initial.PcLeaseAdvertised) {
-            $phoneTrackingLease.Mode='Legacy'
-            Write-Warning 'Legacy Android client cannot prove conditional tracking ownership. Stop tracking on the phone manually or update the APK.'
-        } else {
-            throw 'Selected Android tracking ownership unavailable. Update VRFusion on the phone or start tracking manually; no video encoder started.'
-        }
-    }
+    Confirm-PhoneTrackingLeaseForVideo $phoneTrackingLease $initial
+    if (Test-Cancelled) { break SessionBody }
     if ($audioRequested -and ($phoneTrackingLease.Mode -notin @('Owned','Manual') -or !(Test-PhoneAudioReady $initial.Audio))) {
         throw 'Selected phone did not confirm authenticated duplex audio readiness. Update VRFusion on the phone; no microphone or PC audio started.'
     }
@@ -2069,6 +2093,7 @@ try {
         if ($renderCapLease) { Test-VrfusionRenderCapLease $renderCapLease }
         $reply = Poll-DisplayRefresh $refreshProbe
         if ($null -ne $reply) {
+            Observe-PhoneTrackingLeaseStatus $phoneTrackingLease $reply
             $newEyeCap=Get-SquareEyeCap $reply.Dimensions
             if ($renderCapLease -and $newEyeCap -and $newEyeCap -lt $renderCapLease.Cap) { throw 'Phone display resolution decreased; restart the session to establish the smaller SteamVR ceiling.' }
             Assert-PhoneDecoderMode $colorMode $reply.Hdr
@@ -2337,6 +2362,7 @@ try {
             Update-PcAudioBridge $pcAudio
             if ($renderCapLease) { Test-VrfusionRenderCapLease $renderCapLease }
             $reply = Poll-DisplayRefresh $refreshProbe
+            Observe-PhoneTrackingLeaseStatus $phoneTrackingLease $reply
             $cameraPathChanged=$false
             if ($driverDisplayPolling -and $driverDisplayClock.ElapsedMilliseconds -ge 250) {
                 $driverDisplayClock.Restart()

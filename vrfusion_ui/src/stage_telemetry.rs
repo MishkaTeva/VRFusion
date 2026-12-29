@@ -40,6 +40,8 @@ enum AudioClockSlot{
 struct Owner{
     end:Option<OwnedExit>,
     diagnostic:Option<Code>,
+    // Terminal loss of the one owned launcher stdout, not an encoder switch.
+    video_retired:bool,
     generation:u64,
     epoch:u64,
     seq:u64,
@@ -90,6 +92,14 @@ impl Session{
         let mut o=self.0.lock().unwrap_or_else(|e|e.into_inner());
         o.audio_clock=AudioClockSlot::Retired;
     }
+    // Loss of this launcher's sole authoritative stdout is irreversible.
+    // Clear both report families atomically, without declaring process exit.
+    pub fn retire_stdout(&self){
+        let mut o=self.0.lock().unwrap_or_else(|e|e.into_inner());
+        o.video_retired=true;
+        o.clear_video();
+        o.audio_clock=AudioClockSlot::Retired;
+    }
     pub(super) fn record_audio_clock_with_clock(&self,stdout:bool,line:&str,terminated:bool,oversized:bool,now:impl FnOnce()->u64){
         let mut o=self.0.lock().unwrap_or_else(|e|e.into_inner());
         if o.end.is_none(){
@@ -128,7 +138,7 @@ impl Session{
         let mut f=line.split(' ');
         let Some(verb)=f.next()else{return;};
         let mut o=self.0.lock().unwrap_or_else(|e|e.into_inner());
-        if o.end.is_some(){return;}
+        if o.end.is_some()||o.video_retired{return;}
         if verb=="VRFUSION_STAGE_CLEAR_V1"&&f.next().is_none(){o.clear_video();return;}
         let Some(g)=f.next().and_then(generation)else{return;};
         let Some(epoch)=f.next().and_then(decimal).filter(|v|*v!=0)else{return;};
@@ -235,6 +245,38 @@ mod tests{
             session.finish_with_diagnostic(end,Some(Code::ResourceBusy));
             assert_eq!(session.finished(),Some((end,None)));
         }
+    }
+    #[test]fn stdout_retirement_is_atomic_irreversible_and_owner_local(){
+        const NONCE:&str="0123456789abcdef0123456789abcdef";
+        let owner=Session::default();let replacement=Session::default();
+        let seed=|owner:&Session,g:&str,at:u64|{
+            owner.record(&format!("VRFUSION_STAGE_OWNER_V1 {g} 2"),at);
+            owner.record(&format!("VRFUSION_STAGE_V1 {g} 2 1 1 {at} 1 2 3 6"),at);
+            owner.record(&format!("VRFUSION_VRAM_V2 {g} 2 1 {at} high 950 0 1 1 END_VRAM"),at);
+        };
+        owner.arm_audio_clock(NONCE);
+        let audio=|at|format!("VRFUSION_AUDIO_CLOCK_V1 {NONCE} {at} 3 1 1 1 1");
+        owner.record_audio_clock_with_clock(true,&audio(100),true,false,||100);
+        seed(&owner,"ff",100);
+        // Encoder replacement is reversible; audio remains independent.
+        owner.record("VRFUSION_STAGE_CLEAR_V1",101);seed(&owner,"fe",101);
+        assert!(owner.snapshot(101).is_some()&&owner.vram_snapshot(101).is_some());
+        assert!(owner.audio_clock_snapshot_with_clock(||101).is_some());
+        owner.retire_stdout();
+        assert!(owner.snapshot(101).is_none()&&owner.vram_snapshot(101).is_none());
+        assert!(owner.audio_clock_snapshot_with_clock(||101).is_none());
+        assert!(owner.ended().is_none());
+        owner.clear();owner.record("VRFUSION_STAGE_CLEAR_V1",102);seed(&owner,"fd",102);
+        owner.arm_audio_clock(NONCE);owner.record_audio_clock_with_clock(true,&audio(102),true,false,||102);
+        assert!(owner.snapshot(102).is_none()&&owner.vram_snapshot(102).is_none());
+        assert!(owner.audio_clock_snapshot_with_clock(||102).is_none());
+        owner.retire_stdout();
+        seed(&replacement,"fd",102);replacement.arm_audio_clock(NONCE);
+        replacement.record_audio_clock_with_clock(true,&audio(102),true,false,||102);
+        assert!(replacement.snapshot(102).is_some()&&replacement.vram_snapshot(102).is_some());
+        assert!(replacement.audio_clock_snapshot_with_clock(||102).is_some());
+        owner.finish(OwnedExit::Clean);assert_eq!(owner.ended(),Some(OwnedExit::Clean));
+        assert!(replacement.ended().is_none());
     }
     #[test]fn finished_owner_cannot_be_revived_by_clear_or_late_data(){
         let old=Session::default();let replacement=Session::default();

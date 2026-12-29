@@ -123,6 +123,97 @@ foreach($bad in @('invalid modern marker','stale lease')){
         self.assertEqual(len(peer.requests),4)
         self.assertTrue(all(x.startswith(b"PC_RENEW ") for x in peer.requests))
 
+    def test_legacy_to_modern_initial_status_requires_exact_ack_and_cleanup(self):
+        legacy=b"STAT:YAW=0;DISPLAY_HZ=60\n"
+        modern=b"STAT:YAW=0;DISPLAY_HZ=60;PC_SESSION_V1=1\n"
+        for ack,expected in ((b"PC_SESSION:OWNED\n","Owned"),
+                             (b"PC_SESSION:MANUAL\n","Manual"),
+                             (b"PC_SESSION:STALE\n","Unconfirmed"),
+                             (legacy,"Unconfirmed")):
+            with self.subTest(ack=ack):
+                peer=ReplyPeer([legacy, modern, ack, b"PC_SESSION:STALE\n"])
+                self.addCleanup(peer.close)
+                self.run_ps(r"""
+$lease=New-PhoneTrackingLease '127.0.0.1' $Port
+$lease.Token='0123456789abcdef0123456789abcdef'
+Confirm-PhoneTrackingLease $lease
+Equal $lease.Mode 'Legacy' 'initial legacy status'
+$probe=New-RefreshProbe '127.0.0.1' $Port
+try {
+    $clock=[Diagnostics.Stopwatch]::StartNew();$sample=$null
+    while (!$sample -and $clock.ElapsedMilliseconds -lt 2000) {
+        $sample=Poll-DisplayRefresh $probe
+        if (!$sample) { Start-Sleep -Milliseconds 10 }
+    }
+    Equal $sample.PcLeaseSupported $true 'positive modern GET_STAT'
+    Observe-PhoneTrackingLeaseStatus $lease $sample -AllowInitialReconfirm
+    Equal $lease.ModernAdvertised $true 'sticky modern evidence'
+    Equal $lease.Mode 'Unconfirmed' 'legacy revoked before encoder'
+    $failed=$false
+    try { Confirm-PhoneTrackingLeaseForVideo $lease $sample } catch {$failed=$true}
+    Equal $lease.Mode 'EXPECTED_MODE' 'modern re-confirm outcome'
+    Equal $failed EXPECT_FAILED 'exact lease required'
+} finally { Close-RefreshProbe $probe }
+Stop-PhoneTrackingLease $lease
+""".replace("EXPECTED_MODE", expected).replace("EXPECT_FAILED", "$true" if expected=="Unconfirmed" else "$false"),peer.port)
+                want=[f"PC_RENEW {TOKEN}\n".encode(),b"GET_STAT\n",f"PC_RENEW {TOKEN}\n".encode()]
+                if expected!="Manual": want.append(f"PC_STOP {TOKEN}\n".encode())
+                self.assertEqual(peer.requests,want)
+
+    def test_malformed_modern_marker_sticky_across_later_markerless_status(self):
+        for marker in (b"PC_SESSION_V1", b"PC_SESSION_V1=bad", b"PC_SESSION_V1=1;PC_SESSION_V1=1"):
+            with self.subTest(marker=marker):
+                peer=ReplyPeer([b"STAT:YAW=0\n",b"STAT:YAW=0;"+marker+b"\n",b"STAT:YAW=0\n",b"PC_SESSION:STALE\n"])
+                self.addCleanup(peer.close)
+                self.run_ps(r"""
+$lease=New-PhoneTrackingLease '127.0.0.1' $Port
+$lease.Token='0123456789abcdef0123456789abcdef'
+Confirm-PhoneTrackingLease $lease
+Equal $lease.Mode 'Legacy' 'legacy status'
+foreach($expected in @($true,$false)){
+    $probe=New-RefreshProbe '127.0.0.1' $Port
+    try {
+        $clock=[Diagnostics.Stopwatch]::StartNew();$sample=$null
+        while (!$sample -and $clock.ElapsedMilliseconds -lt 2000) {
+            $sample=Poll-DisplayRefresh $probe
+            if (!$sample) { Start-Sleep -Milliseconds 10 }
+        }
+        Equal $sample.PcLeaseAdvertised $expected 'malformed marker presence'
+        Equal $sample.PcLeaseSupported $false 'not positive modern'
+        Observe-PhoneTrackingLeaseStatus $lease $sample -AllowInitialReconfirm
+    } finally { Close-RefreshProbe $probe }
+}
+Equal $lease.ModernAdvertised $true 'modern evidence survives later markerless STAT'
+$failed=$false; try { Confirm-PhoneTrackingLeaseForVideo $lease $sample } catch {$failed=$true}
+Equal $failed $true 'no legacy downgrade after modern evidence'
+Equal $lease.Mode 'Unconfirmed' 'no ownership claimed'
+Stop-PhoneTrackingLease $lease
+""",peer.port)
+                self.assertEqual(peer.requests,[f"PC_RENEW {TOKEN}\n".encode(),b"GET_STAT\n",b"GET_STAT\n",f"PC_STOP {TOKEN}\n".encode()])
+
+    def test_active_legacy_modern_evidence_aborts_without_auto_rebind(self):
+        peer=ReplyPeer([b"STAT:YAW=0\n",b"STAT:YAW=0;PC_SESSION_V1=1\n",b"PC_SESSION:STALE\n"])
+        self.addCleanup(peer.close)
+        self.run_ps(r"""
+$lease=New-PhoneTrackingLease '127.0.0.1' $Port
+$lease.Token='0123456789abcdef0123456789abcdef'
+Confirm-PhoneTrackingLease $lease
+$probe=New-RefreshProbe '127.0.0.1' $Port
+try {
+    $clock=[Diagnostics.Stopwatch]::StartNew();$sample=$null
+    while (!$sample -and $clock.ElapsedMilliseconds -lt 2000) {
+        $sample=Poll-DisplayRefresh $probe
+        if (!$sample) { Start-Sleep -Milliseconds 10 }
+    }
+    $failed=$false;try { Observe-PhoneTrackingLeaseStatus $lease $sample } catch {$failed=$true}
+    Equal $failed $true 'active legacy stream must stop'
+    Equal $lease.Mode 'Unconfirmed' 'cleanup must use original exact token'
+    Equal $lease.ModernAdvertised $true 'sticky modern evidence'
+} finally { Close-RefreshProbe $probe }
+Stop-PhoneTrackingLease $lease
+""",peer.port)
+        self.assertEqual(peer.requests,[f"PC_RENEW {TOKEN}\n".encode(),b"GET_STAT\n",f"PC_STOP {TOKEN}\n".encode()])
+
     def test_round2_manual_pending_video_only_preserves_independent_tracker(self):
         peer=ReplyPeer([b"PC_SESSION:PENDING\n"])
         self.addCleanup(peer.close)
@@ -260,6 +351,16 @@ foreach($probe in @('Test-NativeH264Helper','Test-Native10BitHelper','Test-Nativ
 
 
 class LeaseWiringTests(unittest.TestCase):
+    def test_modern_evidence_observed_before_camera_or_render_cap_failure(self):
+        launcher=(ROOT/"Start_VR_Session.ps1").read_text(encoding="utf-8-sig")
+        # The steady-state poll may see a modern marker and a reduced display
+        # size together; exact-token cleanup authority must be recorded before
+        # any camera/render-cap check can throw (even when no encoder restarts).
+        self.assertRegex(launcher, r"\$reply = Poll-DisplayRefresh \$refreshProbe\s+"
+                         r"Observe-PhoneTrackingLeaseStatus \$phoneTrackingLease \$reply\s+"
+                         r"\$cameraPathChanged=\$false")
+        self.assertEqual(len(re.findall(r"\$cameraPathChanged=\$false",launcher)),1)
+
     def test_package_scoped_action_and_stop_before_forward_release(self):
         manifest=ET.parse(ROOT/"app_src/AndroidManifest.xml")
         ns="{http://schemas.android.com/apk/res/android}"
