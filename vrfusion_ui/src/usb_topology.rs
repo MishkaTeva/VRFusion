@@ -189,6 +189,16 @@ fn matching_ids(raw: &[u16], expected: &[&str]) -> Option<u8> {
         rest = &rest[end + 1..];
     }
 }
+fn classify_problem(has_problem: bool, code: u32) -> Option<ProblemKind> {
+    if has_problem != (code != 0) { return None; }
+    Some(match code {
+        0 => ProblemKind::None,
+        10 => ProblemKind::FailedStart10,
+        22 => ProblemKind::Disabled22,
+        43 => ProblemKind::FailedPostStart43,
+        _ => ProblemKind::Other,
+    })
+}
 fn usb_role(class: &[u16], service: &[u16]) -> Option<Role> {
     if !exact_sz(class, USB_CLASS) { return None; }
     if ["USBHUB", "USBHUB3"].iter().any(|v| exact_sz(service, v)) { Some(Role::Hub) }
@@ -254,15 +264,7 @@ mod system {
         if !within(deadline, cancel) { return None; }
         let (mut flags,mut code) = (0,0);
         if unsafe { CM_Get_DevNode_Status(&mut flags,&mut code,node,0) } != CR_SUCCESS { return None; }
-        let reported = flags & DN_HAS_PROBLEM != 0;
-        if reported != (code != 0) { return None; }
-        Some(match code {
-            0 => ProblemKind::None,
-            10 => ProblemKind::FailedStart10,
-            22 => ProblemKind::Disabled22,
-            43 => ProblemKind::FailedPostStart43,
-            _ => ProblemKind::Other,
-        })
+        classify_problem(flags & DN_HAS_PROBLEM != 0, code)
     }
     fn census(deadline: Instant, cancel: &AtomicBool) -> Option<Census> {
         if !within(deadline, cancel) { return None; }
@@ -429,5 +431,46 @@ mod tests {
         assert!(!within(now, &cancel));
         cancel.store(true, Ordering::Release);
         assert!(!within(now + std::time::Duration::from_secs(5), &cancel));
+    }
+    #[test]
+    fn classify_problem_requires_consistent_flag_and_code_and_tallies_all_buckets() {
+        use Role::*;
+        assert_eq!(classify_problem(false, 0), Some(ProblemKind::None));
+        assert_eq!(classify_problem(true, 10), Some(ProblemKind::FailedStart10));
+        assert_eq!(classify_problem(true, 22), Some(ProblemKind::Disabled22));
+        assert_eq!(classify_problem(true, 43), Some(ProblemKind::FailedPostStart43));
+        assert_eq!(classify_problem(true, 28), Some(ProblemKind::Other));
+        // Inconsistent DN_HAS_PROBLEM vs code must fail closed to None.
+        assert_eq!(classify_problem(true, 0), None);
+        assert_eq!(classify_problem(false, 10), None);
+        assert_eq!(classify_problem(false, 22), None);
+        assert_eq!(classify_problem(false, 43), None);
+        assert_eq!(classify_problem(false, 28), None);
+        let mut c = census(vec![
+            camera(10, &[(20, Hub), (40, Controller)]),
+            camera(11, &[(21, Hub), (40, Controller)]),
+            camera(12, &[(22, Hub), (40, Controller)]),
+            camera(13, &[(23, Hub), (40, Controller)]),
+        ]);
+        c.cameras[0].problem = Some(ProblemKind::FailedStart10);
+        c.cameras[1].problem = Some(ProblemKind::Disabled22);
+        c.cameras[2].problem = Some(ProblemKind::FailedPostStart43);
+        c.cameras[3].problem = Some(ProblemKind::Other);
+        assert_eq!(summarize(c.clone(), c.clone()), Snapshot::Observed {
+            cameras: 4,
+            problem_cameras: Some(4),
+            problem_codes: Some(ProblemCounts { failed_start_10: 1, disabled_22: 1, failed_post_start_43: 1, other: 1 }),
+            relation: Relation::Unknown,
+            adb_interfaces: Some(1),
+        });
+        let mut flipped = c.clone();
+        flipped.cameras[1].problem = Some(ProblemKind::FailedPostStart43);
+        assert_eq!(summarize(c.clone(), flipped), Snapshot::Unknown);
+        // One unknown camera masks both problem_cameras and problem_codes.
+        c.cameras[3].problem = None;
+        assert_eq!(summarize(c.clone(), c), Snapshot::Observed {
+            cameras: 4, problem_cameras: None, problem_codes: None,
+            relation: Relation::Unknown, adb_interfaces: Some(1),
+        });
     }
 }

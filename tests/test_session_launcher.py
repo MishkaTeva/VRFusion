@@ -334,6 +334,8 @@ Expect 'GPU_NATIVE_EPOCH epoch=2 black=0' $null
 Expect 'GPU_NATIVE_EPOCH epoch=4 black=0' 'VRFUSION_STAGE_EPOCH_V1 ff 4'
 Expect 'GPU_NATIVE_STAGE_V1 ff 4 4 1 100 1 2 3 5' 'VRFUSION_STAGE_V1 ff 4 4 1 100 1 2 3 5'
 Expect 'GPU_NATIVE_VRAM_V1 pressure=high usage_pm=950 shrink_pm=220 suggest_lower_scale=1 suppress_net_blame=1' 'VRFUSION_VRAM_V1 ff 4 high 950 220 1 1'
+Expect 'GPU_NATIVE_VRAM_V1 pressure=over_budget usage_pm=1050 shrink_pm=1001 suggest_lower_scale=1 suppress_net_blame=1' $null
+Expect 'GPU_NATIVE_VRAM_V1 pressure=over_budget usage_pm=1050 shrink_pm=1000 suggest_lower_scale=1 suppress_net_blame=1' 'VRFUSION_VRAM_V1 ff 4 over_budget 1050 1000 1 1'
 Expect 'GPU_NATIVE_VRAM_V1 pressure=bogus usage_pm=950 shrink_pm=220 suggest_lower_scale=1 suppress_net_blame=1' $null
 Expect 'GPU_NATIVE_VRAM_V1 pressure=high usage_pm=4294967296 shrink_pm=0 suggest_lower_scale=1 suppress_net_blame=1' $null
 Expect 'GPU_NATIVE_VRAM_V1 pressure=normal usage_pm=100 shrink_pm=0 suggest_lower_scale=0 suppress_net_blame=0 extra' $null

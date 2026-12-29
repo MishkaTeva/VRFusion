@@ -1,4 +1,8 @@
 #include "idle_off_head.h"
+// Keep test assertions active in optimized builds too.
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
 #include <cassert>
 #include <cstdio>
 
@@ -17,7 +21,7 @@ int main() {
         assert(!d.micMuted && d.safetyAlertsEnabled && d.keepSessionAlive);
     }
 
-    // 2. Without proximity sensor: Active -> PendingIdle (8s) -> OffHead (25s).
+    // 2. Reading or losing tracking cannot establish removal.
     {
         policy.Reset();
         OffHeadInput in{};
@@ -32,10 +36,23 @@ int main() {
 
         in.nowMs = 9000;
         d = policy.Update(in);
-        assert(d.state == HeadsetPresenceState::PendingIdle && d.stateChanged);
-        assert(!d.micMuted && d.pausePreview && d.safetyAlertsEnabled);
+        assert(d.state == HeadsetPresenceState::Active && !d.stateChanged);
+        assert(!d.micMuted && !d.pausePreview && d.safetyAlertsEnabled);
 
         in.nowMs = 26000;
+        d = policy.Update(in);
+        assert(d.state == HeadsetPresenceState::Active && !d.reduceEncodeRate);
+        in.trackingActive = false;
+        in.nowMs = 60000;
+        assert(policy.Update(in).state == HeadsetPresenceState::Active);
+        in.proxAvailable = true;
+        in.nowMs = 90000;
+        assert(policy.Update(in).state == HeadsetPresenceState::Active);
+        in.proxNear = false;
+        assert(policy.Update(in).state == HeadsetPresenceState::PendingIdle);
+        in.nowMs = 92999;
+        assert(policy.Update(in).state == HeadsetPresenceState::PendingIdle);
+        in.nowMs = 93000;
         d = policy.Update(in);
         assert(d.state == HeadsetPresenceState::OffHead && d.stateChanged);
         assert(d.micMuted && d.reduceEncodeRate && d.pausePreview && d.safetyAlertsEnabled && d.keepSessionAlive);
@@ -45,14 +62,16 @@ int main() {
     {
         OffHeadInput in{};
         in.enabled = true;
-        in.nowMs = 27000;
+        in.nowMs = 93001;
+        in.proxAvailable = true;
+        in.proxNear = false;
         in.imuMotionDetected = true;
         const auto d = policy.Update(in);
         assert(d.state == HeadsetPresenceState::Active && d.stateChanged);
         assert(!d.micMuted && !d.reduceEncodeRate);
     }
 
-    // 4. Proximity-away accelerates transition to 3s.
+    // 4. Losing proximity evidence resets the full three-second delay.
     {
         policy.Reset();
         OffHeadInput in{};
@@ -61,7 +80,13 @@ int main() {
         in.proxNear = false;
         in.nowMs = 5000;
         assert(policy.Update(in).state == HeadsetPresenceState::PendingIdle);
+        in.nowMs = 7999;
+        in.proxAvailable = false;
+        assert(policy.Update(in).state == HeadsetPresenceState::Active);
+        in.proxAvailable = true;
         in.nowMs = 8000;
+        assert(policy.Update(in).state == HeadsetPresenceState::PendingIdle);
+        in.nowMs = 11000;
         assert(policy.Update(in).state == HeadsetPresenceState::OffHead);
     }
 
@@ -75,6 +100,26 @@ int main() {
         assert(!d.micMuted);
     }
 
+    // 6. A hiatus longer than the entire dwell is not continuous away evidence.
+    {
+        policy.Reset();
+        OffHeadInput in{};
+        in.enabled = true;
+        in.proxAvailable = true;
+        in.proxNear = false;
+        in.nowMs = 100;
+        assert(policy.Update(in).state == HeadsetPresenceState::PendingIdle);
+        in.nowMs += IdleOffHeadPolicy::kProxOffHeadDelayMs + 1;
+        auto d = policy.Update(in);
+        assert(d.state == HeadsetPresenceState::PendingIdle && !d.micMuted && !d.reduceEncodeRate);
+        in.nowMs += IdleOffHeadPolicy::kProxOffHeadDelayMs;
+        assert(policy.Update(in).state == HeadsetPresenceState::OffHead);
+        // OffHead also must not persist based only on stale evidence.
+        in.nowMs = UINT64_MAX;
+        d = policy.Update(in);
+        assert(d.state == HeadsetPresenceState::PendingIdle && d.stateChanged);
+        assert(!d.micMuted && !d.reduceEncodeRate && d.safetyAlertsEnabled && d.keepSessionAlive);
+    }
     std::printf("IDLE_OFF_HEAD_PASS\n");
     return 0;
 }

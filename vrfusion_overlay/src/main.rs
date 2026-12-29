@@ -603,12 +603,19 @@ fn render_floor_grid(c: &mut Canvas, pkt: Option<&VFRadarPacket>, alert_dist: f3
     }
 
     // User safety ring around Head XZ (exact 4m x 4m -> [-2.0, +2.0])
-    if let Some((ux, uz, warn)) = floor_ring(pkt.head_x, pkt.head_z, pkt.min_obs_dist, alert_dist, w, h) {
+    // C2/F5: sparse/invalid occupancy draws amber (Unknown), never green clear.
+    if let Some((ux, uz, _)) = floor_ring(pkt.head_x, pkt.head_z, pkt.min_obs_dist, alert_dist, w, h) {
         let alert_r = (alert_dist * 64.0).round().clamp(10.0, 120.0) as isize;
-        if warn {
-            c.stroke_circle(ux, uz, alert_r, 3, 255, 65, 65, 220);
-        } else {
-            c.stroke_circle(ux, uz, (alert_r - 8).max(8), 2, 0, 240, 180, 160);
+        match hud_notice::grid_safety(&pkt.grid, pkt.min_obs_dist, alert_dist) {
+            hud_notice::GridSafety::NearObstacle => {
+                c.stroke_circle(ux, uz, alert_r, 3, 255, 65, 65, 220);
+            }
+            hud_notice::GridSafety::MeasuredClear => {
+                c.stroke_circle(ux, uz, (alert_r - 8).max(8), 2, 0, 240, 180, 160);
+            }
+            hud_notice::GridSafety::Unknown => {
+                c.stroke_circle(ux, uz, (alert_r - 8).max(8), 2, 255, 195, 90, 170);
+            }
         }
     }
 }
@@ -648,10 +655,14 @@ fn render_radar_hud(c: &mut Canvas, pkt: &VFRadarPacket, alert_dist: f32) {
     c.fill_rect(w - 3, 0, 3, h, border_col.0, border_col.1, border_col.2, 255);
 
     // Header
+    let zone = hud_notice::grid_safety(&pkt.grid, pkt.min_obs_dist, alert_dist);
     if warn {
         c.fill_rect(3, 3, w - 6, 28, 170, 25, 25, 230);
         let msg = hud_text::object_near(min_obs);
         c.draw_text(12, 10, &msg, 2, 255, 255, 255, 255);
+    } else if zone == hud_notice::GridSafety::Unknown {
+        c.fill_rect(3, 3, w - 6, 28, 70, 50, 15, 230);
+        c.draw_text(12, 10, hud_text::RADAR_LOW_GRID, 2, 255, 195, 90, 255);
     } else {
         c.fill_rect(3, 3, w - 6, 28, 20, 35, 55, 230);
         c.draw_text(12, 10, hud_text::RADAR_TITLE, 2, 0, 230, 255, 255);
@@ -884,6 +895,7 @@ fn main() {
     pkt.floor_y = 1.65;
     let mut previous_grid = [0u8; 64 * 64];
     let mut previous_ring = None;
+    let mut previous_zone = hud_notice::GridSafety::Unknown;
 
     let mut floor_canvas = Canvas::new(256, 256);
     let mut hud_canvas = Canvas::new(HUD_W, HUD_H);
@@ -1077,9 +1089,11 @@ fn main() {
             floor_ring(pkt.head_x, pkt.head_z, pkt.min_obs_dist, alert_dist,
                        floor_canvas.w as isize, floor_canvas.h as isize)
         } else { None };
-        let floor_changed = live_changed || grid_changed || alert_distance_changed || ring != previous_ring;
+        let zone = if radar_live { hud_notice::grid_safety(&render_pkt.grid, render_pkt.min_obs_dist, alert_dist) } else { hud_notice::GridSafety::Unknown };
+        let floor_changed = live_changed || grid_changed || alert_distance_changed || ring != previous_ring || zone != previous_zone;
         previous_grid = render_pkt.grid;
         previous_ring = ring;
+        previous_zone = zone;
         if let Some(h) = floor_handle {
             if floor_changed { floor_texture.invalidate(); }
             floor_texture.update(&vr, h, floor_alpha, &mut floor_canvas, |canvas| {
@@ -1095,6 +1109,7 @@ fn main() {
                     hud_canvas.clear(14, 17, 26, 220);
                     hud_canvas.draw_text(12, 12, hud_text::RADAR_TITLE, 2, 0, 230, 255, 255);
                     hud_canvas.draw_text(12, 44, hud_text::RADAR_NO_DATA, 2, 255, 195, 90, 255);
+                    hud_canvas.draw_text(12, 72, hud_text::RADAR_UNKNOWN_NOT_SAFE, 2, 255, 195, 90, 255);
                 }
             });
         }
@@ -1286,5 +1301,49 @@ mod tests {
         assert!(smooth_alpha(0.0, 0.90) > 0.1 && smooth_alpha(0.0, 0.90) < 0.3);
         let roots = runtime_roots(r#"{"runtime":["\\\\host\\share","D:\\Steam,VR","relative"],"config":["C:\\not-runtime"]}"#);
         assert_eq!(roots, [PathBuf::from(r"D:\Steam,VR")]);
+    }
+
+    #[test]
+    fn floor_grid_uses_amber_for_sparse_data_green_for_clear_and_red_for_near() {
+        let has_rgb = |c: &Canvas, rgb: [u8; 3]| c.buf.chunks_exact(4).any(|p| p[..3] == rgb && p[3] >= 150);
+        let mut pkt = VFRadarPacket {
+            magic: *b"VFRD", seq: 1, head_x: 0.0, head_y: 1.65, head_z: 0.0,
+            lhand_x: 0.0, lhand_y: 0.0, lhand_z: 0.0, rhand_x: 0.0, rhand_y: 0.0, rhand_z: 0.0,
+            min_obs_dist: 99.0, nearest_obs_x: 0.0, nearest_obs_z: 0.0,
+            floor_y: 1.65, tilt_deg: 0.0, kinect_tracking: 1, imu_alive: 1,
+            grid_w: 64, grid_h: 64, grid: [0; 64 * 64],
+        };
+        pkt.grid[0] = 1; // sparse (< MIN_GRID_CELLS): must NOT draw green clear ring.
+        let mut c = Canvas::new(256, 256);
+        render_floor_grid(&mut c, Some(&pkt), 0.85);
+        assert!(has_rgb(&c, [255, 195, 90]));
+        assert!(!has_rgb(&c, [0, 240, 180]));
+        for i in 0..hud_notice::MIN_GRID_CELLS { pkt.grid[i] = 1; }
+        pkt.min_obs_dist = 1.5;
+        render_floor_grid(&mut c, Some(&pkt), 0.85);
+        assert!(has_rgb(&c, [0, 240, 180]));
+        pkt.min_obs_dist = 0.5;
+        render_floor_grid(&mut c, Some(&pkt), 0.85);
+        assert!(has_rgb(&c, [255, 65, 65]));
+        // Codex 401: >= 32 cells with 99.0 sentinel stays Unknown (amber) and flips vs 1.5.
+        pkt.min_obs_dist = 99.0;
+        assert_eq!(hud_notice::grid_safety(&pkt.grid, 1.5, 0.85), hud_notice::GridSafety::MeasuredClear);
+        assert_eq!(hud_notice::grid_safety(&pkt.grid, 99.0, 0.85), hud_notice::GridSafety::Unknown);
+        assert_eq!(floor_ring(0.0, 0.0, 1.5, 0.85, 256, 256), floor_ring(0.0, 0.0, 99.0, 0.85, 256, 256));
+        render_floor_grid(&mut c, Some(&pkt), 0.85);
+        assert!(has_rgb(&c, [255, 195, 90]));
+        assert!(!has_rgb(&c, [0, 240, 180]));
+    }
+
+    #[test]
+    fn warning_strings_use_supported_bitmap_glyphs() {
+        for label in [hud_text::RADAR_NO_DATA, hud_text::RADAR_UNKNOWN_NOT_SAFE, hud_text::RADAR_LOW_GRID] {
+            for ch in label.chars().filter(|c| !c.is_ascii_whitespace()) {
+                let mut c = Canvas::new(12, 12);
+                let s = ch.to_string();
+                c.draw_text(0, 0, &s, 1, 255, 255, 255, 255);
+                assert!(c.buf.chunks_exact(4).any(|p| p[3] > 0), "missing glyph for {:?} in {:?}", ch, label);
+            }
+        }
     }
 }

@@ -36,6 +36,7 @@ public:
     static constexpr float kAttackTimeMs = 120.0f;
     static constexpr float kReleaseTimeMs = 180.0f;
     static constexpr uint64_t kMaxStepMs = 100;
+    static constexpr uint64_t kMaxGapMs = 1000;
 
     void Reset() noexcept {
         alpha_ = 0.0f;
@@ -57,9 +58,17 @@ public:
             return {};
         }
 
+        // Duplicate timestamps must stay immutable: never snap an active vignette to 0.
+        if (hasTimestamp_ && in.timestampMs == lastTimestampMs_) {
+            return Current();
+        }
         uint64_t dtMs = 0;
         if (hasTimestamp_) {
-            dtMs = (std::min)(in.timestampMs - lastTimestampMs_, kMaxStepMs);
+            const uint64_t rawDt = in.timestampMs - lastTimestampMs_;
+            if (rawDt > kMaxGapMs && !in.trackingLost && !in.reconnecting) {
+                alpha_ = 0.0f;
+            }
+            dtMs = (std::min)(rawDt, kMaxStepMs);
         }
         hasTimestamp_ = true;
         lastTimestampMs_ = in.timestampMs;
@@ -71,18 +80,21 @@ public:
             target = (std::max)(target, cap);
         }
 
-        if (dtMs == 0) {
-            // Do not snap instantaneously on the very first timestamp unless zero.
-            if (target == 0.0f) alpha_ = 0.0f;
-        } else if (target > alpha_) {
-            const float step = (static_cast<float>(dtMs) / kAttackTimeMs) * kMaxSafeAlpha;
-            alpha_ = (std::min)(target, alpha_ + step);
-        } else if (target < alpha_) {
-            const float step = (static_cast<float>(dtMs) / kReleaseTimeMs) * kMaxSafeAlpha;
-            alpha_ = (std::max)(target, alpha_ - step);
+        if (dtMs > 0) {
+            if (target > alpha_) {
+                const float step = (static_cast<float>(dtMs) / kAttackTimeMs) * kMaxSafeAlpha;
+                alpha_ = (std::min)(target, alpha_ + step);
+            } else if (target < alpha_) {
+                const float step = (static_cast<float>(dtMs) / kReleaseTimeMs) * kMaxSafeAlpha;
+                alpha_ = (std::max)(target, alpha_ - step);
+            }
         }
 
         alpha_ = std::clamp(alpha_, 0.0f, kMaxSafeAlpha);
+        return Current();
+    }
+
+    ComfortVignetteOutput Current() const noexcept {
         const float inner = 1.0f - (alpha_ / kMaxSafeAlpha) * 0.42f;
         return {alpha_, inner, alpha_ > 0.005f, true};
     }

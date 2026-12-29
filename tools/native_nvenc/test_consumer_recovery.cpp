@@ -1,5 +1,6 @@
 #include "consumer_recovery.h"
 
+#undef NDEBUG
 #include <cassert>
 #include <iostream>
 #include <limits>
@@ -77,6 +78,36 @@ int main() {
         assert(PlanConsumerRecovery(base, badRate, true, true, false).action == RecoveryAction::RejectInvalid);
         auto badFps = base; badFps.fps = std::numeric_limits<double>::quiet_NaN();
         assert(PlanConsumerRecovery(base, badFps, true, true, false).action == RecoveryAction::RejectInvalid);
+    }
+
+    // At either CBR limit a changed epoch must still rule out hot reconfiguration.
+    for (const auto rate : {5u, 150u}) {
+        auto next = base;
+        next.bitrateMbps = rate;
+        assert(PlanConsumerRecovery(base, next, true, true, false).action == RecoveryAction::HotBitrateReconfigure);
+        ++next.epoch;
+        const auto plan = PlanConsumerRecovery(base, next, true, true, false);
+        assert(plan.action == RecoveryAction::ConsumerRestartOnly);
+        assert(plan.requireForcedIdr && !plan.resetFbt && !plan.enableMic);
+    }
+    for (const auto rate : {4u, 151u}) {
+        auto next = base;
+        next.bitrateMbps = rate;
+        assert(PlanConsumerRecovery(base, next, false, true, true).action == RecoveryAction::RejectInvalid);
+    }
+
+    // Unknown wire values must never authorize a restart, even with HDR opt-in.
+    auto invalidCodec = base;
+    invalidCodec.hdr = HdrModeKind::Off;
+    invalidCodec.codec = static_cast<VideoCodecKind>(2);
+    auto invalidHdr = base;
+    invalidHdr.hdr = static_cast<HdrModeKind>(6);
+    for (const auto& bad : {invalidCodec, invalidHdr}) {
+        for (const auto& plan : {PlanConsumerRecovery(base, bad, true, true, true),
+                                 PlanConsumerRecovery(bad, base, false, false, false)}) {
+            assert(plan.action == RecoveryAction::RejectInvalid);
+            assert(!plan.requireForcedIdr && !plan.resetFbt && !plan.enableMic);
+        }
     }
 
     std::cout << "CONSUMER_RECOVERY_PASS\n";

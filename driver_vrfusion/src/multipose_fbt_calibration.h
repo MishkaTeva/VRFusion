@@ -108,6 +108,12 @@ public:
 
     bool Observe(const MultiPoseSample& sample) noexcept {
         if (!active_) return false;
+        // All poses share one capture clock. A rollback starts a new epoch,
+        // even when the first frame in that epoch is invalid.
+        if (sample.timestampMs < lastObservedMs_) {
+            for (auto& acc : poses_) acc.Reset();
+            hasMapping_ = false;
+        }
         const size_t pIdx = static_cast<size_t>(sample.kind);
         if (pIdx >= kPoseCount) {
             lastStatus_ = MultiPoseStatus::InvalidFrame;
@@ -159,6 +165,7 @@ public:
             pose.firstMs = sample.timestampMs;
             pose.reference = sample;
         }
+        lastObservedMs_ = sample.timestampMs;
         pose.lastMs = sample.timestampMs;
         pose.count += 1;
         pose.hipYSum += sample.joints[0].y;
@@ -247,6 +254,14 @@ public:
             }
             const float invN = 1.0f / static_cast<float>(totalSamples);
             const FbtPoint3 meanM = FbtMul(totalSum, invN);
+            // Guard lround before scaling an extreme or overflowed mean.
+            constexpr float limitM = (FbtOffsetAxisMaxCm + 1) * 0.01f;
+            if (!FbtFinite(meanM) || std::fabs(meanM.x) > limitM ||
+                std::fabs(meanM.y) > limitM || std::fabs(meanM.z) > limitM) {
+                anyOutOfRange = true;
+                report.badTrackerMask |= (1u << i);
+                continue;
+            }
             const FbtOffset rounded{
                 static_cast<int>(std::lround(meanM.x * 100.0f)),
                 static_cast<int>(std::lround(meanM.y * 100.0f)),
@@ -358,6 +373,7 @@ private:
     }
 
     bool active_ = false;
+    uint64_t lastObservedMs_ = 0;
     bool hasMapping_ = false;
     bool mirror_ = false;
     bool swapped_ = false;

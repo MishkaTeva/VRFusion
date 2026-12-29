@@ -13,7 +13,10 @@ namespace vrfusion {
 //   - OffHead ALWAYS recommends micMuted=true and reduced preview/encode budget,
 //     while keeping safetyAlertsEnabled=true and keepSessionAlive=true.
 //   - Clock rollback or disabled mode fails safe back to Active (no stuck sleep).
-// Timeout defaults (8s pending, 25s off-head) are engineering hypotheses.
+// Stillness or tracking loss alone cannot establish removal. Require 3s of
+// proximity-away evidence (prototype timeout), restarting on lost evidence.
+// A gap greater than the full dwell cannot establish continuous evidence;
+// restart from the latest observation, while the exact 3s boundary is valid.
 
 enum class HeadsetPresenceState : uint8_t {
     Active = 0,
@@ -29,12 +32,12 @@ struct OffHeadInput {
     bool explicitWake = false;
     bool proxAvailable = false;
     bool proxNear = true; // Only consulted when proxAvailable == true.
-    bool trackingActive = true;
+    bool trackingActive = true; // Tracking loss is not positive removal evidence.
 };
 
 struct OffHeadDecision {
     HeadsetPresenceState state = HeadsetPresenceState::Active;
-    bool micMuted = false;
+    bool micMuted = false; // Mute request only. False never grants capture consent.
     bool reduceEncodeRate = false;
     bool pausePreview = false;
     bool safetyAlertsEnabled = true;
@@ -44,8 +47,6 @@ struct OffHeadDecision {
 
 class IdleOffHeadPolicy {
 public:
-    static constexpr uint64_t kPendingDelayMs = 8000;
-    static constexpr uint64_t kOffHeadDelayMs = 25000;
     static constexpr uint64_t kProxOffHeadDelayMs = 3000;
 
     void Reset() noexcept {
@@ -70,13 +71,16 @@ public:
             hasLastNow_ = true;
             return MakeDecision(prev);
         }
+        if (hasLastNow_ && (in.nowMs - lastNowMs_) > kProxOffHeadDelayMs) {
+            // Missing observations for more than the entire dwell invalidate
+            // prior proximity evidence, including an already OffHead state.
+            hasStillStart_ = false;
+        }
         lastNowMs_ = in.nowMs;
         hasLastNow_ = true;
 
         const bool proxAway = in.proxAvailable && !in.proxNear;
-        const bool activity = in.explicitWake || in.imuMotionDetected || in.userInputDetected ||
-                              (in.proxAvailable && in.proxNear && in.trackingActive);
-        if (activity) {
+        if (!proxAway || in.explicitWake || in.imuMotionDetected || in.userInputDetected) {
             state_ = HeadsetPresenceState::Active;
             hasStillStart_ = false;
             return MakeDecision(prev);
@@ -87,19 +91,8 @@ public:
             hasStillStart_ = true;
         }
         const uint64_t stillMs = in.nowMs - stillSinceMs_;
-        if (proxAway) {
-            if (stillMs >= kProxOffHeadDelayMs) {
-                state_ = HeadsetPresenceState::OffHead;
-            } else {
-                state_ = HeadsetPresenceState::PendingIdle;
-            }
-        } else if (stillMs >= kOffHeadDelayMs) {
-            state_ = HeadsetPresenceState::OffHead;
-        } else if (stillMs >= kPendingDelayMs) {
-            state_ = HeadsetPresenceState::PendingIdle;
-        } else {
-            state_ = HeadsetPresenceState::Active;
-        }
+        state_ = stillMs >= kProxOffHeadDelayMs
+            ? HeadsetPresenceState::OffHead : HeadsetPresenceState::PendingIdle;
         return MakeDecision(prev);
     }
 

@@ -53,6 +53,8 @@ struct RecoveryPlan {
 };
 
 inline bool ValidStreamProfile(const StreamProfile& p) noexcept {
+    if (p.codec != VideoCodecKind::H264 && p.codec != VideoCodecKind::Hevc) return false;
+    if (p.hdr > HdrModeKind::DoviP81) return false;
     if (p.width == 0 || p.height == 0 || (p.width % 2) != 0 || (p.height % 2) != 0) return false;
     if (!std::isfinite(p.fps) || p.fps < 1.0 || p.fps > 120.0) return false;
     if (p.bitrateMbps != 0 && (p.bitrateMbps < 5 || p.bitrateMbps > 150)) return false;

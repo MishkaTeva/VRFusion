@@ -3,6 +3,7 @@
 #include <atomic>
 #include <cstdint>
 #include <mutex>
+#include <optional>
 
 // A request is identified by its generation, not merely its angle: an
 // old move can complete after lock/unlock and a new same-angle request.
@@ -59,10 +60,21 @@ public:
         std::lock_guard<std::mutex> lock(mutex_);
         return !active_&&pending_.load()==-999L;
     }
+    // A read-only receipt for one stable request generation. A pending
+    // request, dispatched motion, or any later queued/cancelled request
+    // invalidates a prior receipt, even if the physical angle is unchanged.
+    std::optional<uint64_t> StableGeneration() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (active_ || pending_.load()!=-999L) return std::nullopt;
+        return generation_;
+    }
     bool PublishIdleAngle(Request idle,std::atomic<long>& angle,long physical) {
         std::lock_guard<std::mutex> lock(mutex_);
         if(idle.target!=-999L || idle.generation!=generation_ || pending_.load()!=-999L)return false;
-        angle.store(physical);return true;
+        // A newly observed physical angle re-anchors camera motion even
+        // without a local queued command. Repeated equal readings do not churn.
+        if (angle.exchange(physical) != physical) ++generation_;
+        return true;
     }
     void Complete(Request request) {
         std::lock_guard<std::mutex> lock(mutex_);

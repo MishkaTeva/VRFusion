@@ -39,6 +39,7 @@ public:
         heightM_ = 0.0;
         leanDeg_ = 0.0;
         hasTimestamp_ = false;
+        previousAxesValid_ = false;
         lastTimestampMs_ = 0;
     }
 
@@ -47,20 +48,20 @@ public:
             Reset();
             return {};
         }
-        if (!std::isfinite(in.heightAxis) || !std::isfinite(in.leanAxis)) {
-            return Current(); // Ignore corrupt axis sample without drifting.
-        }
         if (hasTimestamp_ && in.timestampMs < lastTimestampMs_) {
             Reset();
             return {};
         }
         double dtSec = 0.0;
-        if (hasTimestamp_) {
+        if (previousAxesValid_) {
             const uint64_t dtMs = (std::min)(in.timestampMs - lastTimestampMs_, kMaxStepMs);
             dtSec = static_cast<double>(dtMs) / 1000.0;
         }
         hasTimestamp_ = true;
         lastTimestampMs_ = in.timestampMs;
+        // Keep checking clock order, but integrate only between valid samples.
+        previousAxesValid_ = std::isfinite(in.heightAxis) && std::isfinite(in.leanAxis);
+        if (!previousAxesValid_) return Current();
 
         // Deadzone guarantees exact zero drift when inputs sit idle near center.
         const double hAxis = (std::fabs(in.heightAxis) >= 0.08) ? std::clamp(in.heightAxis, -1.0, 1.0) : 0.0;
@@ -79,6 +80,7 @@ private:
     double heightM_ = 0.0;
     double leanDeg_ = 0.0;
     bool hasTimestamp_ = false;
+    bool previousAxesValid_ = false;
     uint64_t lastTimestampMs_ = 0;
 };
 

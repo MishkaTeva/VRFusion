@@ -1,5 +1,9 @@
 #include "seated_accessibility.h"
 
+// Keep test assertions active in optimized builds too.
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
 #include <cassert>
 #include <cmath>
 #include <iostream>
@@ -60,6 +64,24 @@ int main() {
         assert(s.Current().active);
         const auto back = s.Update({true, false, 1050, 1.0, -1.0});
         assert(!back.active && back.virtualHeightMeters == 0.0 && back.virtualLeanDeg == 0.0);
+    }
+
+    // Missing axis data must not be charged to the next valid stick position.
+    {
+        SeatedAccessibility s;
+        const double nan = std::numeric_limits<double>::quiet_NaN();
+        const double inf = std::numeric_limits<double>::infinity();
+        s.Update({true, false, 0, 0.0, 0.0});
+        const auto start = s.Update({true, false, 50, 1.0, -1.0});
+        s.Update({true, false, 80, nan, 1.0});
+        s.Update({true, false, 150, 1.0, inf});
+        const auto resume = s.Update({true, false, 155, -1.0, 1.0});
+        assert(resume.virtualHeightMeters == start.virtualHeightMeters);
+        assert(resume.virtualLeanDeg == start.virtualLeanDeg);
+        const auto step = s.Update({true, false, 165, -1.0, 1.0});
+        assert(near(step.virtualHeightMeters, 0.024) && near(step.virtualLeanDeg, -1.4));
+        s.Update({true, false, 200, -inf, 1.0});
+        assert(!s.Update({true, false, 190, 1.0, nan}).active);
     }
 
     std::cout << "SEATED_ACCESSIBILITY_PASS\n";

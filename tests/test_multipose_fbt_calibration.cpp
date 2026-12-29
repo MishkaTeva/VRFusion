@@ -1,3 +1,7 @@
+// This standalone test relies on assert for checks and exercise calls.
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
 #include "multipose_fbt_calibration.h"
 #include <cassert>
 #include <cmath>
@@ -191,6 +195,54 @@ int main() {
         assert(cal.CompletedPoseMask() == 0u);
     }
 
+    // A clock restart between poses must discard the previous epoch.
+    {
+        MultiPoseFbtCalibrator cal;
+        cal.Begin(baseProfile, priorOffsets);
+        FeedPose(cal, CalibrationPoseKind::TPose, 5000, 0, 0, targetOffsets);
+        FeedPose(cal, CalibrationPoseKind::HalfSquat, 1000, 0.22f, 0, targetOffsets);
+        FeedPose(cal, CalibrationPoseKind::Step, 2000, 0, 0.25f, targetOffsets);
+        FbtProfile p{};
+        p.fill(42);
+        const auto before = p;
+        auto o = priorOffsets;
+        const auto missing = cal.Finalize(p, o);
+        assert(!missing.committed && missing.completedPoseMask == 6u);
+        assert(p == before && o == priorOffsets);
+        FeedPose(cal, CalibrationPoseKind::TPose, 9000, 0, 0, targetOffsets);
+        assert(cal.Finalize(p, o).committed && o == targetOffsets);
+    }
+
+    // A rejected future frame must not advance the capture clock.
+    {
+        MultiPoseFbtCalibrator cal;
+        cal.Begin(baseProfile, priorOffsets);
+        FeedPose(cal, CalibrationPoseKind::TPose, 1000, 0, 0, targetOffsets);
+        auto bad = MakePose(CalibrationPoseKind::Step, UINT64_MAX, 0, 0, targetOffsets);
+        bad.poseValid = false;
+        assert(!cal.Observe(bad));
+        FeedPose(cal, CalibrationPoseKind::HalfSquat, 2000, 0.22f, 0, targetOffsets);
+        assert(cal.CompletedPoseMask() == 3u);
+    }
+
+    // A finite target can still exceed the integer conversion range.
+    {
+        MultiPoseFbtCalibrator cal;
+        cal.Begin(baseProfile, priorOffsets);
+        for (unsigned i = 0; i < 3; ++i) {
+            for (unsigned k = 0; k < 6; ++k) {
+                auto s = MakePose(static_cast<CalibrationPoseKind>(i), 1000 * i + 33 * k,
+                    i == 1 ? 0.22f : 0.0f, i == 2 ? 0.25f : 0.0f, targetOffsets);
+                s.targets[4].x = 1e12f;
+                cal.Observe(s);
+            }
+        }
+        FbtProfile p{};
+        auto o = priorOffsets;
+        const auto bad = cal.Finalize(p, o, true);
+        assert(!bad.committed && bad.status == MultiPoseStatus::OffsetOutOfRange);
+        assert(bad.badTrackerMask == (1u << 4) && o == priorOffsets);
+    }
     std::printf("MULTIPOSE_FBT_CALIBRATION_PASS\n");
     return 0;
 }

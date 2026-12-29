@@ -1011,7 +1011,8 @@ function Read-NativeStageLine($Owner, [string]$Line) {
     }
     if ($Line -cmatch '^GPU_NATIVE_VRAM_V1 pressure=(unknown|normal|elevated|high|over_budget) usage_pm=([0-9]{1,10}) shrink_pm=([0-9]{1,10}) suggest_lower_scale=([01]) suppress_net_blame=([01])$') {
         $usagePm=[UInt64]0;$shrinkPm=[UInt64]0
-        if (![UInt64]::TryParse($Matches[2],[ref]$usagePm) -or $usagePm -gt [UInt32]::MaxValue -or ![UInt64]::TryParse($Matches[3],[ref]$shrinkPm) -or $shrinkPm -gt [UInt32]::MaxValue) {return}
+        # Usage may exceed budget. Shrink is relative to the original budget.
+        if (![UInt64]::TryParse($Matches[2],[ref]$usagePm) -or $usagePm -gt [UInt32]::MaxValue -or ![UInt64]::TryParse($Matches[3],[ref]$shrinkPm) -or $shrinkPm -gt 1000) {return}
         return "VRFUSION_VRAM_V1 $($Owner.Generation) $($Owner.Epoch) $($Matches[1]) $usagePm $shrinkPm $($Matches[4]) $($Matches[5])"
     }
     if ($Line -cnotmatch '^GPU_NATIVE_STAGE_V1 ([0-9a-f]{1,16}) ([0-9]{1,20}) ([0-9]{1,20}) ([0-9]{1,3}) ([0-9]{1,20}) ([0-9]{1,8}) ([0-9]{1,8}) ([0-9]{1,8}) ([0-9]{1,8})$') {return}

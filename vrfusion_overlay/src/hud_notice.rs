@@ -6,6 +6,32 @@ use std::time::Duration;
 const NOTICE_TTL: Duration = Duration::from_secs(3);
 const REARM_GAP: Duration = Duration::from_millis(250);
 const REARM_TICKS: u8 = 4;
+// Minimum nonzero cells in the 64x64 projected occupancy grid before
+// drawing a clear/green ring. Prototype threshold, NOT physical depth %.
+pub(super) const MIN_GRID_CELLS: usize = 32;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum GridSafety {
+    Unknown,
+    NearObstacle,
+    MeasuredClear,
+}
+
+/// C2/F5 overlay-only classifier: never report MeasuredClear when distance
+/// is invalid or the projected grid is sparse/empty. Real near-obstacle
+/// measurements still raise NearObstacle even on sparse grids.
+pub(super) fn grid_safety(grid: &[u8; 64 * 64], min_obs_dist: f32, alert_dist: f32) -> GridSafety {
+    if !min_obs_dist.is_finite() || !alert_dist.is_finite() || alert_dist <= 0.0 || min_obs_dist < 0.0 || min_obs_dist >= 10.0 {
+        return GridSafety::Unknown;
+    }
+    if min_obs_dist < alert_dist {
+        return GridSafety::NearObstacle;
+    }
+    if grid.iter().filter(|&&v| v != 0).count() < MIN_GRID_CELLS {
+        return GridSafety::Unknown;
+    }
+    GridSafety::MeasuredClear
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum HudNotice {
@@ -136,5 +162,23 @@ mod tests {
         assert_eq!(radar_hud_target(1,false,HudNotice::None),0.0);
         assert_eq!(radar_hud_target(1,true,HudNotice::None),0.92);
         assert_eq!(radar_hud_target(1,false,HudNotice::P0RadarUnavailable),0.92);
+    }
+    #[test]
+    fn grid_safety_never_reports_clear_from_sparse_or_invalid_data() {
+        let mut grid = [0u8; 64 * 64];
+        assert_eq!(grid_safety(&grid, 99.0, 0.85), GridSafety::Unknown);
+        assert_eq!(grid_safety(&grid, 0.45, 0.85), GridSafety::NearObstacle);
+        assert_eq!(grid_safety(&grid, f32::NAN, 0.85), GridSafety::Unknown);
+        assert_eq!(grid_safety(&grid, -0.1, 0.85), GridSafety::Unknown);
+        assert_eq!(grid_safety(&grid, 1.5, 0.0), GridSafety::Unknown);
+        for i in 0..(MIN_GRID_CELLS - 1) { grid[i] = 1; }
+        assert_eq!(grid_safety(&grid, 1.5, 0.85), GridSafety::Unknown);
+        grid[MIN_GRID_CELLS - 1] = 1;
+        assert_eq!(grid_safety(&grid, 1.5, 0.85), GridSafety::MeasuredClear);
+        assert_eq!(grid_safety(&grid, 0.5, 0.85), GridSafety::NearObstacle);
+        // Codex 401: >= 32 cells with sentinel 99.0 / >= 10.0 must stay Unknown.
+        assert_eq!(grid_safety(&grid, 99.0, 0.85), GridSafety::Unknown);
+        assert_eq!(grid_safety(&grid, 10.0, 0.85), GridSafety::Unknown);
+        assert_eq!(grid_safety(&grid, 9.99, 0.85), GridSafety::MeasuredClear);
     }
 }

@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <optional>
 
 namespace vrfusion_fbt {
 
@@ -197,6 +198,147 @@ private:
     bool exiting_ = false;
     double blend_ = 0.0;
     ChairSitDecision lastDecision_{};
+};
+
+// Raw physical floor-relative foot height only. Retain the prototype 18 cm
+// upper tolerance and refuse clearly below-floor points (5 cm noise allowance).
+inline bool ChairFootGrounded(bool tracked, double physicalFloorY) noexcept {
+    return tracked && std::isfinite(physicalFloorY) && physicalFloorY >= -0.05 && physicalFloorY < 0.18;
+}
+
+// Exact bend angle between segments (a->b) and (c->d) in degrees.
+// Returns std::nullopt on degenerate (<5 cm) or non-finite vectors so callers
+// never mistake missing geometry for a straight 0-degree leg.
+inline std::optional<double> ComputeSegmentBendDeg(SitVec3d a, SitVec3d b,
+                                                   SitVec3d c, SitVec3d d) noexcept {
+    const double ux = b.x - a.x, uy = b.y - a.y, uz = b.z - a.z;
+    const double vx = d.x - c.x, vy = d.y - c.y, vz = d.z - c.z;
+    const double uLen = std::hypot(std::hypot(ux, uy), uz);
+    const double vLen = std::hypot(std::hypot(vx, vy), vz);
+    if (!std::isfinite(uLen) || !std::isfinite(vLen) || uLen < 0.05 || vLen < 0.05) {
+        return std::nullopt;
+    }
+    const double cs = std::clamp((ux * vx + uy * vy + uz * vz) / (uLen * vLen), -1.0, 1.0);
+    const double deg = std::acos(cs) * 57.2957795130823208768;
+    return std::isfinite(deg) ? std::optional<double>(deg) : std::nullopt;
+}
+
+// Local room-coordinate epoch for the two stateful pose guards. Anchor the
+// measured floor basis rather than successive noisy samples; cumulative drift
+// must not keep an old relative vector/pelvis alive. Limits are conservative
+// software tolerances, not hardware-calibrated thresholds.
+class GuardRoomEpoch {
+public:
+    void Reset() noexcept { *this = {}; }
+
+    bool Observe(bool stable, bool measured, SitVec3d up, double distance,
+                 double center, double height, long tilt) noexcept {
+        if (!stable || !std::isfinite(up.x) || !std::isfinite(up.y) ||
+            !std::isfinite(up.z) || !std::isfinite(distance) ||
+            !std::isfinite(center) || !std::isfinite(height)) {
+            Reset();
+            return false;
+        }
+        const double normalDelta = std::hypot(std::hypot(up.x - up_.x, up.y - up_.y), up.z - up_.z);
+        if (!seen_ || measured != measured_ || tilt != tilt_ ||
+            normalDelta > 0.02 || std::fabs(distance - distance_) > 0.02 ||
+            std::fabs(center - center_) > 0.0001 || std::fabs(height - height_) > 0.0001) {
+            seen_ = true;
+            measured_ = measured;
+            up_ = up;
+            distance_ = distance;
+            center_ = center;
+            height_ = height;
+            tilt_ = tilt;
+            return false; // retire old evidence; next coherent frame may seed
+        }
+        return true;
+    }
+
+private:
+    bool seen_ = false, measured_ = false;
+    SitVec3d up_{};
+    double distance_ = 0.0, center_ = 0.0, height_ = 0.0;
+    long tilt_ = 0;
+};
+
+// Tracks standing baseline height, cached confident pelvis, and heightOffset
+// epoch for P2. Any heightOffset change, non-finite offset, or SeatedUpperOnly
+// clears ALL cached P2 state (including pelvis fallback and baseline).
+struct ChairSitSessionTracker {
+    ChairSitGuard guard;
+    double standingHeadM = 0.0;
+    double lastHeightOffsetM = 0.0;
+    bool hasHeightOffset = false;
+
+    void Reset() noexcept {
+        guard.Reset();
+        standingHeadM = 0.0;
+        lastConfidentPelvis_ = {};
+        lastConfidentPelvisMs_ = 0;
+        lastHeightOffsetM = 0.0;
+        hasHeightOffset = false;
+    }
+
+    static constexpr uint64_t kPelvisFreshMs = 250;
+
+    void RememberConfidentPelvis(SitVec3d pelvis, uint64_t nowMs) noexcept {
+        if (nowMs == 0 || !std::isfinite(pelvis.x) || !std::isfinite(pelvis.y) ||
+            !std::isfinite(pelvis.z)) {
+            lastConfidentPelvisMs_ = 0;
+            return;
+        }
+        lastConfidentPelvis_ = pelvis;
+        lastConfidentPelvisMs_ = nowMs;
+    }
+
+    std::optional<SitVec3d> FreshConfidentPelvis(uint64_t nowMs) noexcept {
+        if (!lastConfidentPelvisMs_ || nowMs < lastConfidentPelvisMs_ ||
+            nowMs - lastConfidentPelvisMs_ >= kPelvisFreshMs) {
+            lastConfidentPelvisMs_ = 0;
+            return std::nullopt;
+        }
+        return lastConfidentPelvis_;
+    }
+
+    // Returns false (and resets all P2 state) when offsetM is non-finite.
+    // Compares against the immutable anchor of the current period so small
+    // steps (e.g. 0 -> 0.00006 -> 0.00012) still trigger a reset past 1e-4.
+    bool SyncHeightOffset(double offsetM) noexcept {
+        if (!std::isfinite(offsetM)) {
+            Reset();
+            return false;
+        }
+        if (hasHeightOffset && std::fabs(offsetM - lastHeightOffsetM) > 1e-4) {
+            Reset();
+        }
+        if (!hasHeightOffset) {
+            lastHeightOffsetM = offsetM;
+            hasHeightOffset = true;
+        }
+        return true;
+    }
+
+    void MaybeSeedStanding(bool seatedUpperOnly, bool headMeasured, bool torsoOk,
+                           bool hipsAndKneesTracked, bool anklesTracked,
+                           std::optional<double> lKneeFlex, std::optional<double> rKneeFlex,
+                           bool feetGrounded, double headY, double torsoPitchDeg) noexcept {
+        if (seatedUpperOnly || !headMeasured || !torsoOk ||
+            !hipsAndKneesTracked || !anklesTracked ||
+            !lKneeFlex || !rKneeFlex || !feetGrounded) {
+            return;
+        }
+        if (!std::isfinite(headY) || !std::isfinite(torsoPitchDeg)) return;
+        if (headY > 0.9 && torsoPitchDeg < 15.0 && *lKneeFlex < 25.0 && *rKneeFlex < 25.0) {
+            if (standingHeadM <= 0.9 || headY > standingHeadM) {
+                standingHeadM = headY;
+            }
+        }
+    }
+
+private:
+    SitVec3d lastConfidentPelvis_{};
+    uint64_t lastConfidentPelvisMs_ = 0;
 };
 
 } // namespace vrfusion_fbt

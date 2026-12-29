@@ -5,6 +5,9 @@ pub(super) const RADAR_OVERLAY_NAME: &str = "VRFusion Room Radar HUD";
 pub(super) const CAMERA_OVERLAY_NAME: &str = "VRFusion Kinect Camera";
 pub(super) const RADAR_TITLE: &str = "VRFUSION ROOM RADAR";
 pub(super) const RADAR_NO_DATA: &str = "NO CURRENT RADAR DATA";
+pub(super) const RADAR_UNKNOWN_NOT_SAFE: &str = "UNKNOWN IS NOT SAFE";
+// The unknown classification covers sparse grid OR unavailable distance.
+pub(super) const RADAR_LOW_GRID: &str = "RADAR UNKNOWN";
 
 pub(super) fn object_near(meters: f32) -> String {
     format!("OBJECT NEAR: {meters:.2}M")
@@ -47,6 +50,7 @@ mod tests {
 
     #[test]
     fn hud_copy_preserves_values_and_placeholders() {
+        assert_eq!(RADAR_LOW_GRID, "RADAR UNKNOWN");
         assert_eq!(object_near(0.55), "OBJECT NEAR: 0.55M");
         assert_eq!(obstacle(Some(1.0)), "OBS:1.00M");
         assert_eq!(obstacle(None), "OBS:--");

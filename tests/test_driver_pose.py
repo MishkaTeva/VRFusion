@@ -18,6 +18,7 @@ def section(start, end):
 hmd = section("class CVRFusionHMD", "bool ReceiveImu(")
 hmd = hmd[hmd.index("DriverPose_t GetPose() override"):].replace(" override", "")
 presence = section("    void RefreshPhonePresence(uint64_t nowMs)", "    void UpdatePosition(float px")
+hmd_pos = section("    void UpdatePosition(float px", "    bool IsActivated() const")
 flip = section("if (hmdHorizValid &&", "g_isFacingBack.store(s_isFacingBack);")
 raw_fwd = section("// Raw Kinect upper-body forward before swap,", "g_isFacingBack.store(s_isFacingBack);")
 yaw = section("if (g_autoYawDriftFix.load() &&", "const bool frameFlipped =")
@@ -62,6 +63,7 @@ fixture = r'''
 #include <memory>
 #include <thread>
 #include "hmd_imu.h"
+#include "latency_alignment.h"
 #include "neutral_yaw_confirmation.h"
 #include "imu_session.h"
 #include "display_settings_command.h"
@@ -245,6 +247,8 @@ static void testFrozenDriverEntryPoint() {
 }
 ''' + yaw_state + r'''
 static std::atomic<float> g_neckOffsetMeters{0.0f};
+static std::atomic<bool> g_optInLatencyAlign{false};
+static KinectTiltMailbox g_kinectTiltMailbox;
 struct FakeHmd {
     using DriverPose_t = vr::DriverPose_t;
     std::mutex m_mutex;
@@ -257,7 +261,9 @@ struct FakeHmd {
     float m_px = 0.8f, m_py = 1.65f, m_pz = 1.2f;
     vrfusion::FloorVec3 m_headVelocity{};
     uint64_t m_headVelocityMs=0;
-''' + hmd + r'''
+    std::optional<uint64_t> m_headVelocityTiltGeneration;
+    vrfusion::KinectLatencyAligner m_latencyAligner;
+''' + hmd + hmd_pos + r'''
 };
 
 static void testHmdWorldAlignment() {
@@ -304,7 +310,55 @@ static void testHmdWorldAlignment() {
     translated=h.GetPose();
     assert(near(translated.vecVelocity[0],lever.x)&&near(translated.vecVelocity[1],lever.y)&&near(translated.vecVelocity[2],lever.z));
     fixtureTickMs-=vrfusion::KinectHeadMotion::kFreshMs;
-    h.m_headVelocity={};h.m_headVelocityMs=0;
+    // Opt-in E5 latency alignment shifts position and attenuates forwarded velocity.
+    g_optInLatencyAlign=true;g_neckOffsetMeters=0.0f;
+    const auto oldTiltEpoch=g_kinectTiltMailbox.StableGeneration();
+    h.UpdatePosition(h.m_px,h.m_py,h.m_pz,{1.0f,0.0f,0.0f},fixtureTickMs,oldTiltEpoch);
+    fixtureTickMs+=30;
+    auto e5On=h.GetPose();
+    assert(e5On.vecPosition[0]>h.m_px+0.01 && e5On.vecPosition[0]<h.m_px+0.03);
+    assert(e5On.vecVelocity[0]>0.0 && e5On.vecVelocity[0]<1.0);
+    assert(g_kinectTiltMailbox.QueueManual(0));
+    auto e5Tilt=h.GetPose(); // pending (the elevation worker has not dispatched)
+    assert(e5Tilt.vecPosition[0]==h.m_px);
+    assert(near(e5Tilt.vecVelocity[0],0.0));
+    g_optInLatencyAlign=false; // legacy path must preserve its raw head velocity
+    auto legacyDuringTilt=h.GetPose();
+    assert(legacyDuringTilt.vecPosition[0]==h.m_px && near(legacyDuringTilt.vecVelocity[0],1.0));
+    g_optInLatencyAlign=true;
+    const auto move=g_kinectTiltMailbox.Claim();
+    assert(g_kinectTiltMailbox.BeginDispatch(move));
+    e5Tilt=h.GetPose();
+    assert(e5Tilt.vecPosition[0]==h.m_px && near(e5Tilt.vecVelocity[0],0.0));
+    g_kinectTiltMailbox.Complete(move); // same-angle cycle, old sample is still fresh by age
+    assert(g_kinectTiltMailbox.StableGeneration()!=oldTiltEpoch);
+    e5Tilt=h.GetPose();
+    assert(e5Tilt.vecPosition[0]==h.m_px && near(e5Tilt.vecVelocity[0],0.0));
+    // Reversal suppresses position shift and raw head velocity across repeated polls
+    // of the same sample, while keeping HMD lever-arm velocity.
+    g_neckOffsetMeters=.09f;
+    h.UpdatePosition(h.m_px,h.m_py,h.m_pz,{1.0f,0.0f,0.0f},fixtureTickMs-30,
+                     g_kinectTiltMailbox.StableGeneration());
+    auto e5Seed=h.GetPose();
+    assert(e5Seed.vecPosition[0]>h.m_px+0.01);
+    h.m_headVelocityMs=fixtureTickMs;
+    h.m_headVelocity={-1.0f,0.0f,0.0f};
+    fixtureTickMs+=20;
+    auto e5Rev1=h.GetPose();
+    assert(near(e5Rev1.vecPosition[0],h.m_px));
+    assert(near(e5Rev1.vecVelocity[0],lever.x));
+    assert(near(e5Rev1.vecVelocity[1],lever.y));
+    assert(near(e5Rev1.vecVelocity[2],lever.z));
+    fixtureTickMs+=15;
+    auto e5Rev2=h.GetPose();
+    assert(near(e5Rev2.vecPosition[0],h.m_px));
+    assert(near(e5Rev2.vecVelocity[0],lever.x));
+    assert(near(e5Rev2.vecVelocity[1],lever.y));
+    assert(near(e5Rev2.vecVelocity[2],lever.z));
+    g_optInLatencyAlign=false;g_neckOffsetMeters=.09f;
+    fixtureTickMs=h.m_headVelocityMs-30;
+    h.HoldHeadVelocity();
+    assert(!h.m_headVelocityTiltGeneration);
     // Non-commuting rotations: pitch first in phone space, then yaw into VR space.
     h.m_imu.sample.qw = h.m_imu.sample.qx = float(std::sqrt(0.5));
     g_hmdYawCorrectionRad = halfPi;
@@ -2297,6 +2351,10 @@ gamepad_route_fixture = r'''
 #include <vector>
 #include "pad_route.h"
 #include "haptic_output.h"
+#include "haptic_arbiter.h"
+#include "floor_geometry.h"
+#include <algorithm>
+#include <cmath>
 using DWORD=std::uint32_t;
 using WORD=std::uint16_t;
 constexpr DWORD ERROR_SUCCESS=0;
@@ -2312,6 +2370,10 @@ static std::atomic<int> g_xinputSlot{0},g_activePadSlot{-1};
 static std::atomic<std::uint32_t> g_lastPadMask{0};
 static std::atomic<float> g_hapticStrength{1},g_hapticLeftAmp{0},g_hapticRightAmp{0};
 static std::atomic<std::uint64_t> g_hapticLeftEndMs{0},g_hapticRightEndMs{0};
+static std::atomic<bool> g_optInRadarHaptic{false};
+struct RadarTelemetrySnapshot { float obstacleDist=99.0f; int obstacleAgeMs=vrfusion::kUnknownFloorAgeMs; };
+static RadarTelemetrySnapshot fixtureRadar{};
+static RadarTelemetrySnapshot ReadRadarTelemetry(std::uint64_t){ return fixtureRadar; }
 static std::mutex g_padRouteMutex,g_hapticMutex;
 static vrfusion::PadRoute g_padRoute;
 struct Input {int slot,status;std::uint32_t mask;WORD buttons;};
@@ -2321,7 +2383,7 @@ static std::vector<Motor> motors;
 static int scenario=0,roundNo=0,epochCounter=0,retired=0;
 static std::uint64_t GetTickCount64(){return 1000+static_cast<std::uint64_t>(roundNo)*10;}
 static void Request(int slot){std::lock_guard<std::mutex> l(g_padRouteMutex);g_padRoute.Request(slot);g_xinputSlot=slot;}
-static void Pulse(){g_hapticLeftAmp=1;g_hapticRightAmp=1;g_hapticLeftEndMs=4000;g_hapticRightEndMs=4000;}
+static void Pulse(){if(scenario<3){g_hapticLeftAmp=1;g_hapticRightAmp=1;g_hapticLeftEndMs=4000;g_hapticRightEndMs=4000;}}
 static DWORD XInputGetState(DWORD slot,XINPUT_STATE* out){
     out->Gamepad.wButtons=XINPUT_GAMEPAD_A;
     if(scenario==0&&roundNo==2&&slot==0)Request(1); // real read in flight
@@ -2341,13 +2403,19 @@ static void PublishGamepadInputs(const XINPUT_STATE& state,int slot){
 static void RetireGamepadInputs(){++retired;}
 static void Sleep(unsigned){
     if(scenario==2&&roundNo==1){Request(1);Request(0);} // entirely between polls
+    if(scenario==3){
+        if(roundNo==0)fixtureRadar={0.30f,0}; // round 1: fresh close obstacle -> pulse slot 0
+        if(roundNo==1){fixtureRadar={99.0f,vrfusion::kUnknownFloorAgeMs};Request(1);} // round 2: loss/switch -> neutral slot 0, zero slot 1
+    }
+    if(scenario==5&&roundNo==1){g_hapticStrength=0.0f;}
+    if(scenario==6&&roundNo==1){g_hapticLeftAmp=1;g_hapticRightAmp=1;g_hapticLeftEndMs=4000;g_hapticRightEndMs=4000;}
     if(++roundNo==5)g_running=false;
     else Pulse();
 }
 ''' + section("static void GamepadThread()", "// ════════════════════════════════════════════════════════════════════\n//  Server Driver Provider") + r'''
 static void Reset(int which){
     scenario=which;roundNo=epochCounter=retired=0;inputs.clear();motors.clear();
-    g_padRoute=vrfusion::PadRoute{};Request(0);g_running=true;g_activePadSlot=-1;g_lastPadMask=0;Pulse();
+    g_padRoute=vrfusion::PadRoute{};Request(0);g_running=true;g_activePadSlot=-1;g_lastPadMask=0;g_optInRadarHaptic=false;g_hapticStrength=1.0f;g_hapticLeftAmp=0;g_hapticRightAmp=0;g_hapticLeftEndMs=0;g_hapticRightEndMs=0;fixtureRadar={};Pulse();
 }
 static bool Nonzero(int round,int slot){for(auto m:motors)if(m.round==round&&m.slot==slot&&(m.left||m.right))return true;return false;}
 static bool Neutral(int round,int slot){for(auto m:motors)if(m.round==round&&m.slot==slot&&!m.left&&!m.right)return true;return false;}
@@ -2373,6 +2441,27 @@ int main(){
     Expect(0,0,0,1);Expect(1,0,0,1);assert(Nonzero(1,0));
     Expect(2,-1,0,1);assert(Neutral(2,0)&&!Nonzero(2,0));
     Expect(3,0,0,1);assert(Nonzero(3,0));
+    // Opt-in R3 on extracted GamepadThread: stale depth stays silent, fresh close obstacle pulses, slot switch clears.
+    Reset(3);g_optInRadarHaptic=true;g_hapticLeftAmp=0;g_hapticRightAmp=0;g_hapticLeftEndMs=0;g_hapticRightEndMs=0;
+    fixtureRadar={0.30f,vrfusion::kMaxFloorAgeMs};
+    GamepadThread();
+    assert(!Nonzero(0,0));
+    assert(Nonzero(1,0));
+    assert(Neutral(2,0)&&!Nonzero(2,0)&&!Nonzero(2,1));
+    assert(!Nonzero(3,1)&&!Nonzero(4,1));
+    auto HasMotor=[](int round,int slot,WORD l,WORD r){for(auto m:motors)if(m.round==round&&m.slot==slot&&m.left==l&&m.right==r)return true;return false;};
+    // Scenario 4: strength=0 before obstacle -> zero radar output.
+    Reset(4);g_optInRadarHaptic=true;g_hapticStrength=0.0f;fixtureRadar={0.30f,0};GamepadThread();
+    for(int r=0;r<5;++r)assert(!Nonzero(r,0));
+    // Scenario 5: strength 1.0 -> 0.0 mid-pulse immediately clears active radar pulse.
+    Reset(5);g_optInRadarHaptic=true;g_hapticStrength=1.0f;fixtureRadar={0.30f,0};GamepadThread();
+    assert(HasMotor(0,0,12000,12000)||HasMotor(1,0,12000,12000));
+    assert(Neutral(2,0)&&!Nonzero(2,0)&&!Nonzero(3,0));
+    // Scenario 6: strength=0.5 scales radar to 6000 (sent once on round 1); game pulse at 0.5 preempts with 32767.
+    Reset(6);g_optInRadarHaptic=true;g_hapticStrength=0.5f;fixtureRadar={0.30f,0};GamepadThread();
+    assert(HasMotor(0,0,6000,6000)||HasMotor(1,0,6000,6000));
+    assert(HasMotor(2,0,32767,32767));
+    g_optInRadarHaptic=false;fixtureRadar={};g_hapticStrength=1.0f;
 }
 '''
 
@@ -2685,6 +2774,30 @@ class DriverPoseTests(unittest.TestCase):
         self.assertIn("GetRawRotation(hmdGyroMag,hmdLive,&hmdYawEpoch)", src)
         self.assertIn("ObserveHmdYawNeutral(hmdYawEpoch,bYaw,hYaw,true)", src)
         self.assertIn("g_hmd->ConfirmNeutralYawClick(dispatch.clickMs,roomValid)", src)
+
+    def test_opt_in_alignment_and_physical_guard_evidence(self):
+        self.assertNotIn("g_kinectTiltStableForAlign", src)
+        self.assertLess(hmd.index("lin.tiltMoving = !m_headVelocityTiltGeneration"),
+                        hmd.index("m_latencyAligner.Align(lin)"))
+        self.assertLess(hmd.index("m_latencyAligner.Align(lin)"),
+                        hmd.index("if (lin.tiltMoving || !m_headVelocityTiltGeneration"))
+        self.assertEqual(hmd.count("g_kinectTiltMailbox.StableGeneration()"),2)
+        self.assertIn("m_headVelocityTiltGeneration != stableTiltGeneration",hmd_pos)
+        self.assertIn("m_headVelocityTiltGeneration.reset();",hmd_pos)
+        capture = section("const bool alignOptIn = g_optInLatencyAlign.load", "radarSkeleton.ClearHands()")
+        self.assertLess(capture.index("tiltBeforeFrame"),capture.index("SafeGetSkeletonFrame("))
+        self.assertLess(capture.index("SafeGetSkeletonFrame("),capture.index("tiltAtReceipt"))
+        velocity = section("std::optional<uint64_t> velocityTiltGeneration;", "bool ctrlLeftInferred")
+        self.assertIn("tiltBeforeFrame == tiltAtReceipt",velocity)
+        self.assertIn("headMotionTiltGeneration != velocityTiltGeneration",velocity)
+        self.assertIn("!alignOptIn || velocityTiltGeneration.has_value()",velocity)
+        self.assertLess(velocity.index("velocityTiltGeneration != g_kinectTiltMailbox.StableGeneration()"),
+                        velocity.index("g_hmd->UpdatePosition("))
+        self.assertIn("hout.isFresh && hout.coupled",src)
+        self.assertIn("sdec.isFresh && !p2HipConf",src)
+        self.assertIn("ChairFootGrounded(tracked(st_lfoot),pointOf(lfoot).y-heightOffset)",src)
+        self.assertIn("ChairFootGrounded(tracked(st_rfoot),pointOf(rfoot).y-heightOffset)",src)
+        self.assertIn("shCP2.x - rawPelvisP2.x",src)
 
     def test_isolated_driver_pose(self):
         compiler = os.environ.get("CXX") or next(

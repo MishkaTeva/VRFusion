@@ -51,6 +51,13 @@
 #include "kinect_camera.h"
 #include "kinect_camera_pipe.h"
 #include "kinect_frame_budget.h"
+#include "latency_alignment.h"
+#include "chest_pitch_guard.h"
+#include "coupled_hands_guard.h"
+#include "torso_collision_guard.h"
+#include "thread_priority_policy.h"
+#include "chair_sit_guard.h"
+#include "haptic_arbiter.h"
 #include "hmd_imu.h"
 #include "neutral_yaw_confirmation.h"
 #include "imu_session.h"
@@ -1099,6 +1106,14 @@ private:
 //  HMD Device & Shared Pose Interpolator (30Hz -> 120Hz)
 // ════════════════════════════════════════════════════════════════════
 static std::atomic<float> g_neckOffsetMeters{ 0.09f }; // Eye-to-neck pivot offset (meters)
+static std::atomic<bool>  g_optInLatencyAlign{ false };        // E5: opt_in_latency_align_v1
+static std::atomic<bool>  g_optInChestPitchGuard{ false };     // T2: opt_in_chest_pitch_guard_v1
+static std::atomic<bool>  g_optInCoupledHandsGuard{ false };   // P6: opt_in_coupled_hands_guard_v1
+static std::atomic<bool>  g_optInTorsoCollisionGuard{ false }; // P1: opt_in_torso_collision_guard_v1
+static std::atomic<bool>  g_optInThreadPriority{ false };      // L2: opt_in_thread_priority_v1
+static std::atomic<bool>  g_optInChairSitGuard{ false };       // P2: opt_in_chair_sit_guard_v1
+static std::atomic<bool>  g_optInRadarHaptic{ false };         // R3: opt_in_radar_haptic_v1
+static KinectTiltMailbox g_kinectTiltMailbox;
 static std::mutex g_hmdYawCorrectionMutex;
 static std::atomic<float> g_hmdYawCorrectionRad{ 0.0f };
 static std::atomic<bool>  g_autoYawDriftFix{ true };
@@ -1294,14 +1309,48 @@ public:
         const auto rotation = vrfusion::CorrectHmdOrientation(sample, yaw);
         pose.qRotation = { rotation.w, rotation.x, rotation.y, rotation.z };
         const float neckOffset=g_neckOffsetMeters.load();
-        const auto eye = vrfusion::HmdEyePosition({ m_px, m_py, m_pz }, rotation, neckOffset);
+        const bool headVelFresh = pose.poseIsValid && KinectObservationFresh(m_headVelocityMs,nowMs,vrfusion::KinectHeadMotion::kFreshMs);
+        vrfusion::HmdVector alignedHead{ m_px, m_py, m_pz };
+        vrfusion::AlignVec3 outHeadVel{ m_headVelocity.x, m_headVelocity.y, m_headVelocity.z };
+        if (g_optInLatencyAlign.load(std::memory_order_relaxed)) {
+            vrfusion::LatencyAlignInput lin{};
+            lin.enabled = true;
+            lin.freshKinect = headVelFresh;
+            // The camera sample carries its stable request generation; a
+            // queued, active or even completed same-angle move retires it.
+            lin.tiltMoving = !m_headVelocityTiltGeneration ||
+                             m_headVelocityTiltGeneration != g_kinectTiltMailbox.StableGeneration();
+            lin.sampleTimeMs = m_headVelocityMs;
+            lin.nowMs = nowMs;
+            lin.position = { m_px, m_py, m_pz };
+            lin.velocityWorld = { m_headVelocity.x, m_headVelocity.y, m_headVelocity.z };
+            const auto aligned = m_latencyAligner.Align(lin);
+            // Revalidate after computing; do not publish a retired camera
+            // generation or re-arm its reversal state. No hardware call runs
+            // under this lock, and the IMU lever-arm below remains independent.
+            if (lin.tiltMoving || !m_headVelocityTiltGeneration ||
+                m_headVelocityTiltGeneration != g_kinectTiltMailbox.StableGeneration()) {
+                m_latencyAligner.Reset();
+                outHeadVel = {};
+            } else {
+                outHeadVel = aligned.residualVelocityForOpenVr;
+                if (aligned.compensated) {
+                    alignedHead = { static_cast<float>(aligned.alignedPosition.x),
+                                    static_cast<float>(aligned.alignedPosition.y),
+                                    static_cast<float>(aligned.alignedPosition.z) };
+                }
+            }
+        } else {
+            m_latencyAligner.Reset();
+        }
+        const auto eye = vrfusion::HmdEyePosition(alignedHead, rotation, neckOffset);
         pose.vecPosition[0] = eye.x;
         pose.vecPosition[1] = eye.y;
         pose.vecPosition[2] = eye.z;
-        if(pose.poseIsValid && KinectObservationFresh(m_headVelocityMs,nowMs,vrfusion::KinectHeadMotion::kFreshMs)) {
-            pose.vecVelocity[0]=m_headVelocity.x;
-            pose.vecVelocity[1]=m_headVelocity.y;
-            pose.vecVelocity[2]=m_headVelocity.z;
+        if(headVelFresh) {
+            pose.vecVelocity[0]=outHeadVel.x;
+            pose.vecVelocity[1]=outHeadVel.y;
+            pose.vecVelocity[2]=outHeadVel.z;
         }
         if (phase == vrfusion::ImuPhase::Live) {
             const auto gyroWorld = vrfusion::HmdWorldAngularVelocity(sample, vrfusion::coordinates::Radians{yaw});
@@ -1366,6 +1415,8 @@ public:
     void ResetPhoneImu() {
         std::lock_guard<std::mutex> lk(m_mutex);
         m_imu = {}; m_sessionHasSample = false; m_phoneActivity.ClearPresence();
+        m_headVelocityTiltGeneration.reset();
+        m_latencyAligner.Reset();
         ResetHmdYawCorrection();
         m_mirrorPresenter.SetPhoneStandby(PhoneFrameGate::Reason::Presence, true);
     }
@@ -1392,16 +1443,21 @@ public:
         }
     }
 
-    void UpdatePosition(float px, float py, float pz,vrfusion::FloorVec3 velocity,uint64_t sampleMs) {
+    void UpdatePosition(float px, float py, float pz,vrfusion::FloorVec3 velocity,uint64_t sampleMs,
+                        std::optional<uint64_t> stableTiltGeneration) {
         std::lock_guard<std::mutex> lk(m_mutex);
         m_px = px;
         m_py = py;
         m_pz = pz;
+        if (m_headVelocityTiltGeneration != stableTiltGeneration) m_latencyAligner.Reset();
+        m_headVelocityTiltGeneration=stableTiltGeneration;
         m_headVelocity=velocity;m_headVelocityMs=sampleMs;
     }
     void HoldHeadVelocity() {
         std::lock_guard<std::mutex> lk(m_mutex);
         m_headVelocity={};m_headVelocityMs=0;
+        m_headVelocityTiltGeneration.reset();
+        m_latencyAligner.Reset();
     }
 
     bool IsActivated() const { return m_activated; }
@@ -1546,6 +1602,8 @@ private:
     float m_px = 0.0f, m_py = 1.65f, m_pz = 0.0f;
     vrfusion::FloorVec3 m_headVelocity{};
     uint64_t m_headVelocityMs=0;
+    std::optional<uint64_t> m_headVelocityTiltGeneration; // same HMD mutex as velocity
+    vrfusion::KinectLatencyAligner m_latencyAligner;
     VirtualVsyncTiming m_vsyncTiming;
     SynchronizedHandle<HANDLE> m_vsyncTimer;
     CVRFusionMirrorPresenter m_mirrorPresenter;
@@ -2571,6 +2629,20 @@ static void LoadFbtProfile() {
     if(offsetError==VRSettingsError_None && !vrfusion::ParseFbtOffsets(offsets,g_fbtOffsets))g_fbtOffsetStatus="invalid_saved";
 }
 static std::atomic<bool>  g_kinectAutoTilt{true};
+static void LoadOptionalGuardSettings() {
+    auto readBool = [](const char* key) {
+        EVRSettingsError err = VRSettingsError_None;
+        const bool v = VRSettings()->GetBool("driver_vrfusion", key, &err);
+        return (err == VRSettingsError_None) && v;
+    };
+    g_optInLatencyAlign.store(readBool("opt_in_latency_align_v1"), std::memory_order_relaxed);
+    g_optInChestPitchGuard.store(readBool("opt_in_chest_pitch_guard_v1"), std::memory_order_relaxed);
+    g_optInCoupledHandsGuard.store(readBool("opt_in_coupled_hands_guard_v1"), std::memory_order_relaxed);
+    g_optInTorsoCollisionGuard.store(readBool("opt_in_torso_collision_guard_v1"), std::memory_order_relaxed);
+    g_optInThreadPriority.store(readBool("opt_in_thread_priority_v1"), std::memory_order_relaxed);
+    g_optInChairSitGuard.store(readBool("opt_in_chair_sit_guard_v1"), std::memory_order_relaxed);
+    g_optInRadarHaptic.store(readBool("opt_in_radar_haptic_v1"), std::memory_order_relaxed);
+}
 static HANDLE             g_hKinectSkelEvent = nullptr;
 
 // ════════════════════════════════════════════════════════════════════
@@ -2773,8 +2845,6 @@ static void SafeReleaseImageFrame(INuiSensor* s, HANDLE hStream, NUI_IMAGE_FRAME
 //  Matches Microsoft Developer Toolkit NuiTiltAngleViewer architecture
 //  Prevents PC reboots, USB controller stalls and power supply trips
 // ════════════════════════════════════════════════════════════════════
-static KinectTiltMailbox g_kinectTiltMailbox;
-
 static void KinectElevationThread(INuiSensor* sensor,const std::atomic<bool>& sensorRunning) {
     if (!sensor) return;
     // Thread creation may precede the final readiness observation, but no
@@ -2925,6 +2995,79 @@ struct KinectSdkOpenApi {
     void Shutdown(Handle sensor){ObserveKinectSdkVoid(SdkPhase::Shutdown,[&]{sensor->NuiShutdown();});}
     void Release(Handle sensor){ObserveKinectSdkVoid(SdkPhase::Release,[&]{sensor->Release();});}
 };
+// L2: Best-effort RAII scheduling helper for our own Kinect worker thread only.
+// System32-only dynamic load of avrt.dll; never touches vrserver host threads,
+// CPU affinity, or REALTIME_PRIORITY_CLASS. Fail-soft on any OS refusal.
+// Lifetime: MUST remain scoped to the exiting KinectThread itself; EcoQoS
+// throttling opt-out has no portable prior-state readback and ends with the thread.
+struct ScopedWorkerSchedule {
+    using AvSetFn = HANDLE(WINAPI*)(LPCWSTR, LPDWORD);
+    using AvRevFn = BOOL(WINAPI*)(HANDLE);
+    HMODULE avrt = nullptr;
+    AvRevFn revert = nullptr;
+    HANDLE mmcss = nullptr;
+    int prevPriority = THREAD_PRIORITY_NORMAL;
+    bool changedPriority = false;
+    explicit ScopedWorkerSchedule(vrfusion::WorkerThreadRole role, bool optIn) noexcept {
+        vrfusion::ThreadScheduleConfig cfg{};
+        cfg.optIn = optIn;
+        struct WinOps {
+            ScopedWorkerSchedule* self;
+            bool registerMmcss(const char* task) noexcept {
+                if (!task) return false;
+                wchar_t wtask[32]{};
+                size_t i = 0;
+                while (task[i] && i + 1 < 32) { wtask[i] = static_cast<wchar_t>(task[i]); ++i; }
+                self->avrt = LoadLibraryExW(L"avrt.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+                if (!self->avrt) return false;
+                auto setFn = reinterpret_cast<AvSetFn>(GetProcAddress(self->avrt, "AvSetMmThreadCharacteristicsW"));
+                self->revert = reinterpret_cast<AvRevFn>(GetProcAddress(self->avrt, "AvRevertMmThreadCharacteristics"));
+                if (!setFn || !self->revert) {
+                    FreeLibrary(self->avrt); self->avrt = nullptr; self->revert = nullptr; return false;
+                }
+                DWORD taskIdx = 0;
+                HANDLE h = setFn(wtask, &taskIdx);
+                if (!h) { FreeLibrary(self->avrt); self->avrt = nullptr; self->revert = nullptr; return false; }
+                self->mmcss = h;
+                return true;
+            }
+            bool setEcoQos(vrfusion::EcoQosAction action) noexcept {
+                using SetInfoFn = BOOL(WINAPI*)(HANDLE, THREAD_INFORMATION_CLASS, LPVOID, DWORD);
+                HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+                if (!k32) return false;
+                auto fn = reinterpret_cast<SetInfoFn>(GetProcAddress(k32, "SetThreadInformation"));
+                if (!fn) return false;
+                THREAD_POWER_THROTTLING_STATE pts{};
+                pts.Version = THREAD_POWER_THROTTLING_CURRENT_VERSION;
+                pts.ControlMask = THREAD_POWER_THROTTLING_EXECUTION_SPEED;
+                pts.StateMask = (action == vrfusion::EcoQosAction::EnableThrottling)
+                    ? THREAD_POWER_THROTTLING_EXECUTION_SPEED : 0;
+                return fn(GetCurrentThread(), ThreadPowerThrottling, &pts, sizeof(pts)) != FALSE;
+            }
+            bool setFallbackPriority(vrfusion::ThreadPriorityFallback prio) noexcept {
+                int target = THREAD_PRIORITY_NORMAL;
+                if (prio == vrfusion::ThreadPriorityFallback::AboveNormal) target = THREAD_PRIORITY_ABOVE_NORMAL;
+                else if (prio == vrfusion::ThreadPriorityFallback::BelowNormal) target = THREAD_PRIORITY_BELOW_NORMAL;
+                const int prior = GetThreadPriority(GetCurrentThread());
+                if (prior == THREAD_PRIORITY_ERROR_RETURN) return false;
+                self->prevPriority = prior;
+                if (SetThreadPriority(GetCurrentThread(), target) != FALSE) { self->changedPriority = true; return true; }
+                return false;
+            }
+        } ops{this};
+        vrfusion::ThreadScheduleGuard guard;
+        (void)guard.Apply(role, cfg, GetTickCount64(), ops);
+    }
+    ScopedWorkerSchedule(const ScopedWorkerSchedule&) = delete;
+    ScopedWorkerSchedule& operator=(const ScopedWorkerSchedule&) = delete;
+    ~ScopedWorkerSchedule() noexcept {
+        if (mmcss && revert) { revert(mmcss); mmcss = nullptr; }
+        if (avrt) { FreeLibrary(avrt); avrt = nullptr; revert = nullptr; }
+        if (changedPriority && prevPriority != THREAD_PRIORITY_ERROR_RETURN) {
+            SetThreadPriority(GetCurrentThread(), prevPriority);
+        }
+    }
+};
 static void KinectThread() {
     vrfusion::KinectDiagnostic skeletonDiag;
     skeletonDiag.init=vrfusion::KinectInit::Starting;PublishKinectDiagnostic(skeletonDiag);
@@ -3047,6 +3190,8 @@ static void KinectThread() {
         skeletonDiag.init=g_running?vrfusion::KinectInit::InitializeFailed:vrfusion::KinectInit::Stopped;
         PublishKinectDiagnostic(skeletonDiag);closeOwned();return;
     }
+    ScopedWorkerSchedule workerSchedule(vrfusion::WorkerThreadRole::KinectSkeleton,
+        g_optInThreadPriority.load(std::memory_order_relaxed));
     SetKinectCameraAvailability(colorOpened,depthOpened);
     skeletonDiag.init=vrfusion::KinectInit::Running;PublishKinectDiagnostic(skeletonDiag);
     lastCameraStatus=std::chrono::steady_clock::now();
@@ -3060,14 +3205,22 @@ static void KinectThread() {
     bool lastRadarMirror=false; float lastRadarCenterZ=0.f;
     vrfusion::RadarSkeleton radarSkeleton;
     vrfusion::KinectHeadMotion headMotion;
+    std::optional<uint64_t> headMotionTiltGeneration;
     vrfusion::KinectSdkSmoothing sdkSmoothing;
     vrfusion::KinectFrameBudget frameBudget;
+    vrfusion_fbt::CoupledHandsGuard coupledHandsGuard;
+    vrfusion_fbt::ChairSitSessionTracker chairSitSession;
+    vrfusion_fbt::GuardRoomEpoch guardRoomEpoch;
+    const auto resetChairSit = [&]() { chairSitSession.Reset(); };
     vrfusion::FbtProfile lastProfile{};
     vrfusion::FbtOffsets lastOffsets{};
     unsigned lastAppliedOffsets=0;
     bool lastRoleMirror=false,lastRoleSwapped=false;
     const auto invalidateBody = [&]() {
         InvalidateHmdYawObservation();
+        coupledHandsGuard.Reset();
+        resetChairSit();
+        guardRoomEpoch.Reset();
         // Keep controller input and phone orientation available, but don't
         // continue moving or reporting body trackers on stale Kinect poses.
         const bool wasTracked=g_kinectTracking.exchange(false);
@@ -3156,6 +3309,9 @@ static void KinectThread() {
         }
         // Safe single-threaded hardware settings update between frames
         if (g_pendingSeatedChange.exchange(false)) {
+            coupledHandsGuard.Reset();
+            resetChairSit();
+            guardRoomEpoch.Reset();
             const bool seated = g_kinectSeated.load();
             if (lastLegSeated != seated) {
                 for (auto *leg : {g_trackerLeftFoot, g_trackerRightFoot, g_trackerLeftKnee, g_trackerRightKnee})
@@ -3167,6 +3323,8 @@ static void KinectThread() {
             enableSkeleton(flags);
         }
 
+        const bool alignOptIn = g_optInLatencyAlign.load(std::memory_order_relaxed);
+        const auto tiltBeforeFrame = alignOptIn ? g_kinectTiltMailbox.StableGeneration() : std::optional<uint64_t>{};
         const DWORD skeletonWait = g_hKinectSkelEvent ? WaitForSingleObject(g_hKinectSkelEvent, 200) : WAIT_FAILED;
         // Missing/invalid skeleton event must not busy-spin. Preserve depth
         // and camera processing below even when skeleton tracking is unavailable.
@@ -3180,11 +3338,15 @@ static void KinectThread() {
                 const uint64_t skeletonSampleMs=GetTickCount64();
                 skeletonDiag.Acquisition(vrfusion::KinectAcquisition::Frame,skeletonSampleMs);
                 const bool motionStableAtSample=g_kinectTiltMailbox.MotionStable();
+                const auto tiltAtReceipt = alignOptIn ? g_kinectTiltMailbox.StableGeneration() : std::optional<uint64_t>{};
                 radarSkeleton.ClearHands(); // A newer inferred/empty frame must not retain old hands.
                 // Read once per acquired frame. 0% bypasses the SDK transform, not
                 // the independent downstream pose interpolation.
                 const auto smoothing = sdkSmoothing.Observe(g_kinectSmooth.load());
                 if (smoothing.modeChanged) {
+                    coupledHandsGuard.Reset();
+                    resetChairSit();
+                    guardRoomEpoch.Reset();
                     headMotion.Reset();
                     if(g_hmd)g_hmd->HoldHeadVelocity();
                     InvalidateHmdYawObservation();
@@ -3463,9 +3625,19 @@ static void KinectThread() {
                         const bool frameFlipped = (s_isFacingBack != s_prevFacingBack) || (mirror != s_prevMirror);
                         s_prevFacingBack = s_isFacingBack;
                         s_prevMirror = mirror;
-                        if (frameFlipped || rollTrackingId!=skel.dwTrackingID ||
-                            !KinectObservationFresh(lastTrackedBodyMs,GetTickCount64(),150)) {
+                        const bool guardBodyChanged = frameFlipped || rollTrackingId!=skel.dwTrackingID ||
+                            !KinectObservationFresh(lastTrackedBodyMs,GetTickCount64(),150);
+                        if (guardBodyChanged) {
                             jointRollMemory={};sFallbackRight={1,0,0};
+                            guardRoomEpoch.Reset();
+                        }
+                        const bool guardRoomStable = guardRoomEpoch.Observe(
+                            motionStableAtSample && g_kinectTiltMailbox.MotionStable(),
+                            floorBasis.measured, {floorBasis.up.x,floorBasis.up.y,floorBasis.up.z},
+                            floorBasis.distance,frameCenterZ,heightOffset,g_kinectTiltAngle.load());
+                        if (!guardRoomStable) {
+                            coupledHandsGuard.Reset();
+                            resetChairSit();
                         }
                         rollTrackingId=skel.dwTrackingID;
                         if (frameFlipped) {
@@ -3543,6 +3715,31 @@ static void KinectThread() {
                         float shUx=shoulderUp.x,shUy=shoulderUp.y,shUz=shoulderUp.z;
                         vr::HmdQuaternion_t chestQuat;
                         if (chestConf > 0.5f) {
+                            if (g_optInChestPitchGuard.load(std::memory_order_relaxed)) {
+                                auto toUnmirrored = [&](const Vector4& pt) -> vrfusion_fbt::ChestVec3d {
+                                    const auto u = vrfusion::KinectUnmirroredRoomPoint(floorBasis, {pt.x, pt.y, pt.z}, frameCenterZ, heightOffset);
+                                    return {u.x, u.y, u.z};
+                                };
+                                vrfusion_fbt::ChestPitchInput cin{};
+                                cin.enabled = true;
+                                cin.armsTracked = (st_lsh == NUI_SKELETON_POSITION_TRACKED && st_rsh == NUI_SKELETON_POSITION_TRACKED &&
+                                                   st_lelbow == NUI_SKELETON_POSITION_TRACKED && st_relbow == NUI_SKELETON_POSITION_TRACKED);
+                                cin.headTracked = (st_head == NUI_SKELETON_POSITION_TRACKED &&
+                                                   skel.eSkeletonPositionTrackingState[NUI_SKELETON_POSITION_SPINE] == NUI_SKELETON_POSITION_TRACKED);
+                                cin.spine = toUnmirrored(chest);
+                                cin.shoulderCenter = toUnmirrored(shCenter);
+                                cin.leftShoulder = toUnmirrored(lshoulder);
+                                cin.rightShoulder = toUnmirrored(rshoulder);
+                                cin.leftElbow = toUnmirrored(lelbow);
+                                cin.rightElbow = toUnmirrored(relbow);
+                                cin.head = toUnmirrored(head);
+                                const auto cres = vrfusion_fbt::EvaluateChestPitchGuard(cin);
+                                if (cres.applied) {
+                                    shUx = static_cast<float>(mirror ? -cres.shoulderUp.x : cres.shoulderUp.x);
+                                    shUy = static_cast<float>(cres.shoulderUp.y);
+                                    shUz = static_cast<float>(cres.shoulderUp.z);
+                                }
+                            }
                             chestQuat = MakeQuatFromAxes(shRx, shRy, shRz, shUx, shUy, shUz);
                             s_validChestQ = chestQuat;
                         } else {
@@ -3644,20 +3841,68 @@ static void KinectThread() {
 
                         if(headMeasured) {
                             // Role/mirror changes and pending physical camera motion must not be extrapolated.
-                            const auto velocity=headMotion.Observe(rawHead,floorBasis,mirror,skel.dwTrackingID,
-                                g_kinectTiltAngle.load(),!frameFlipped&&motionStableAtSample&&g_kinectTiltMailbox.MotionStable(),skeletonSampleMs);
-                            if(g_hmd) g_hmd->UpdatePosition(hx,hy,hz,velocity,skeletonSampleMs);
+                            std::optional<uint64_t> velocityTiltGeneration;
+                            if (alignOptIn) {
+                                if (tiltBeforeFrame && tiltBeforeFrame == tiltAtReceipt &&
+                                    tiltBeforeFrame == g_kinectTiltMailbox.StableGeneration())
+                                    velocityTiltGeneration=tiltBeforeFrame;
+                                // Same-angle queue/complete also changes the epoch:
+                                // never derive velocity across unrelated camera samples.
+                                if (!velocityTiltGeneration || headMotionTiltGeneration != velocityTiltGeneration)
+                                    headMotion.Reset();
+                                headMotionTiltGeneration=velocityTiltGeneration;
+                            }
+                            auto velocity=headMotion.Observe(rawHead,floorBasis,mirror,skel.dwTrackingID,
+                                g_kinectTiltAngle.load(),!frameFlipped&&motionStableAtSample&&g_kinectTiltMailbox.MotionStable() &&
+                                (!alignOptIn || velocityTiltGeneration.has_value()),skeletonSampleMs);
+                            if (alignOptIn && (!velocityTiltGeneration ||
+                                velocityTiltGeneration != g_kinectTiltMailbox.StableGeneration())) {
+                                velocityTiltGeneration.reset();
+                                headMotionTiltGeneration.reset();
+                                headMotion.Reset();
+                                velocity={};
+                            }
+                            if(g_hmd) g_hmd->UpdatePosition(hx,hy,hz,velocity,skeletonSampleMs,velocityTiltGeneration);
                         } else {
                             headMotion.Reset();if(g_hmd)g_hmd->HoldHeadVelocity();
                         }
 
+                        bool ctrlLeftInferred = (st_lhand == NUI_SKELETON_POSITION_INFERRED);
+                        bool ctrlRightInferred = (st_rhand == NUI_SKELETON_POSITION_INFERRED);
+                        if (!guardRoomStable) {
+                            coupledHandsGuard.Reset();
+                        } else if (g_optInCoupledHandsGuard.load(std::memory_order_relaxed) &&
+                                   KinectObservationFresh(skeletonSampleMs,GetTickCount64(),100) &&
+                                   st_lhand != NUI_SKELETON_POSITION_NOT_TRACKED &&
+                                   st_rhand != NUI_SKELETON_POSITION_NOT_TRACKED) {
+                            vrfusion_fbt::CoupledHandsInput hin{};
+                            hin.enabled = true;
+                            hin.timestampMs = skeletonSampleMs;
+                            hin.left = {lhx, lhy, lhz};
+                            hin.right = {rhx, rhy, rhz};
+                            hin.leftConfident = (st_lhand == NUI_SKELETON_POSITION_TRACKED);
+                            hin.rightConfident = (st_rhand == NUI_SKELETON_POSITION_TRACKED);
+                            const auto hout = coupledHandsGuard.Observe(hin);
+                            if (hout.isFresh && hout.coupled &&
+                                KinectObservationFresh(skeletonSampleMs,GetTickCount64(),100)) {
+                                lhx = static_cast<float>(hout.left.x);
+                                lhy = static_cast<float>(hout.left.y);
+                                lhz = static_cast<float>(hout.left.z);
+                                rhx = static_cast<float>(hout.right.x);
+                                rhy = static_cast<float>(hout.right.y);
+                                rhz = static_cast<float>(hout.right.z);
+                                if (hout.isSynthetic) { ctrlLeftInferred = true; ctrlRightInferred = true; }
+                            }
+                        } else {
+                            coupledHandsGuard.Reset();
+                        }
                         if (g_ctrlLeft) {
                             if (st_lhand == NUI_SKELETON_POSITION_NOT_TRACKED) {
                                 if(frameFlipped) g_ctrlLeft->InvalidatePoseBaseline();
                                 else g_ctrlLeft->HoldPoseZeroVel();
                             }
                             else if (frameFlipped) g_ctrlLeft->ResetPose(lhx, lhy, lhz, (float)lrot.w, (float)lrot.x, (float)lrot.y, (float)lrot.z);
-                            else g_ctrlLeft->UpdatePose(lhx, lhy, lhz, (float)lrot.w, (float)lrot.x, (float)lrot.y, (float)lrot.z, st_lhand == NUI_SKELETON_POSITION_INFERRED);
+                            else g_ctrlLeft->UpdatePose(lhx, lhy, lhz, (float)lrot.w, (float)lrot.x, (float)lrot.y, (float)lrot.z, ctrlLeftInferred);
                         }
                         if (g_ctrlRight) {
                             if (st_rhand == NUI_SKELETON_POSITION_NOT_TRACKED) {
@@ -3665,7 +3910,7 @@ static void KinectThread() {
                                 else g_ctrlRight->HoldPoseZeroVel();
                             }
                             else if (frameFlipped) g_ctrlRight->ResetPose(rhx, rhy, rhz, (float)rrot.w, (float)rrot.x, (float)rrot.y, (float)rrot.z);
-                            else g_ctrlRight->UpdatePose(rhx, rhy, rhz, (float)rrot.w, (float)rrot.x, (float)rrot.y, (float)rrot.z, st_rhand == NUI_SKELETON_POSITION_INFERRED);
+                            else g_ctrlRight->UpdatePose(rhx, rhy, rhz, (float)rrot.w, (float)rrot.x, (float)rrot.y, (float)rrot.z, ctrlRightInferred);
                         }
 
                         // Physical tracked points only; profile never alters room origin, HMD or controllers.
@@ -3806,10 +4051,75 @@ static void KinectThread() {
                             valid=valid&&vrfusion::FbtNormalisePose(unmirrored(head),unmirrored(hip),unmirrored(lshoulder),unmirrored(rshoulder),sample.joints,sample.proximal,unused);
                             AcceptFbtFrame(frameGeneration,&sample,diagnostic.time,valid);
                         }
+                        vrfusion::FbtPoint3 waistOut = waistP;
+                        bool waistInferred = configured(0) ? false : (hipConf < 0.5f);
+                        if (!g_optInChairSitGuard.load(std::memory_order_relaxed) || !guardRoomStable ||
+                            !floorBasis.measured || !KinectObservationFresh(lastMeasuredFloorMs,skeletonSampleMs,vrfusion::kMaxFloorAgeMs) ||
+                            configured(0) || placementChanged[0] || g_kinectSeated ||
+                            !headMeasured || !KinectObservationFresh(skeletonSampleMs,GetTickCount64(),100) ||
+                            !chairSitSession.SyncHeightOffset(heightOffset)) {
+                            resetChairSit();
+                        } else {
+                            const bool p2HipConf = (hipConf > 0.5f) && fresh(0);
+                            if (p2HipConf) {
+                                chairSitSession.RememberConfidentPelvis({waistP.x,waistP.y,waistP.z},skeletonSampleMs);
+                            }
+                            auto toSitV = [](const Vector4& v) -> vrfusion_fbt::SitVec3d { return {v.x, v.y, v.z}; };
+                            const auto lKneeFlex = vrfusion_fbt::ComputeSegmentBendDeg(
+                                toSitV(lhip), toSitV(lknee), toSitV(lknee), toSitV(lankle));
+                            const auto rKneeFlex = vrfusion_fbt::ComputeSegmentBendDeg(
+                                toSitV(rhip), toSitV(rknee), toSitV(rknee), toSitV(rankle));
+                            const auto shCP2 = pointOf(shCenter);
+                            const auto rawPelvisP2 = pointOf(hip);
+                            const double tUx = shCP2.x - rawPelvisP2.x, tUy = shCP2.y - rawPelvisP2.y, tUz = shCP2.z - rawPelvisP2.z;
+                            const double tLen = std::hypot(std::hypot(tUx, tUy), tUz);
+                            const double torsoPitch = (std::isfinite(tLen) && tLen > 0.05)
+                                ? std::acos(std::clamp(tUy / tLen, -1.0, 1.0)) * 57.2957795130823208768 : 90.0;
+                            const bool hipsAndKneesOk = tracked(st_lhip) && tracked(st_rhip) && tracked(st_lknee) && tracked(st_rknee);
+                            const bool anklesOk = tracked(st_lankle) && tracked(st_rankle);
+                            const bool legsOk = hipsAndKneesOk && anklesOk && lKneeFlex.has_value() && rKneeFlex.has_value();
+                            const bool torsoOk = hipMeasured && shoulderCenterMeasured;
+                            // Physical floor evidence must not depend on avatar placement/offsets.
+                            const bool feetGrounded =
+                                vrfusion_fbt::ChairFootGrounded(tracked(st_lfoot),pointOf(lfoot).y-heightOffset) ||
+                                vrfusion_fbt::ChairFootGrounded(tracked(st_rfoot),pointOf(rfoot).y-heightOffset);
+                            const double physicalHeadY = hy-heightOffset;
+                            chairSitSession.MaybeSeedStanding(g_kinectSeated, headMeasured, torsoOk,
+                                hipsAndKneesOk, anklesOk, lKneeFlex, rKneeFlex, feetGrounded, physicalHeadY, torsoPitch);
+                            if (chairSitSession.standingHeadM > 0.9 && headMeasured) {
+                                vrfusion_fbt::ChairSitInput sin{};
+                                sin.enabled = true;
+                                sin.mode = vrfusion_fbt::TrackingPostureMode::SeatedFull;
+                                sin.timestampMs = skeletonSampleMs;
+                                sin.standingHeadHeightM = chairSitSession.standingHeadM;
+                                sin.head = {hx, physicalHeadY, hz};
+                                sin.shoulderCenter = {shCP2.x, shCP2.y, shCP2.z};
+                                sin.spine = {chestP.x, chestP.y, chestP.z};
+                                sin.pelvis = {waistP.x, waistP.y, waistP.z};
+                                sin.pelvisConfident = p2HipConf;
+                                sin.torsoTracked = torsoOk;
+                                sin.legsTracked = legsOk;
+                                sin.feetGrounded = feetGrounded;
+                                sin.leftKneeFlexDeg = lKneeFlex.value_or(0.0);
+                                sin.rightKneeFlexDeg = rKneeFlex.value_or(0.0);
+                                sin.torsoForwardPitchDeg = torsoPitch;
+                                const auto fallback = chairSitSession.FreshConfidentPelvis(skeletonSampleMs);
+                                sin.kinematicPelvisFallback = fallback.value_or(vrfusion_fbt::SitVec3d{});
+                                sin.hasKinematicFallback = fallback.has_value();
+                                const auto sdec = chairSitSession.guard.Observe(sin);
+                                if (sdec.isFresh && !p2HipConf && sdec.pelvisWeight < 0.999 &&
+                                    KinectObservationFresh(skeletonSampleMs,GetTickCount64(),100)) {
+                                    waistOut = {static_cast<float>(sdec.pelvis.x),
+                                                static_cast<float>(sdec.pelvis.y),
+                                                static_cast<float>(sdec.pelvis.z)};
+                                    waistInferred = true;
+                                }
+                            }
+                        }
                         if (g_trackerWaist) {
                             if ((configured(0)||placementChanged[0])&&!fresh(0)) g_trackerWaist->InvalidateOffsetPose();
                             else if (!configured(0) && !placementChanged[0] && profile[0] && !measured[0]) g_trackerWaist->HoldPoseZeroVel();
-                            else g_trackerWaist->UpdatePose(waistP.x,waistP.y,waistP.z,waistQuat,true,configured(0)?false:hipConf < 0.5f,placementChanged[0],configured(0));
+                            else g_trackerWaist->UpdatePose(waistOut.x,waistOut.y,waistOut.z,waistQuat,true,waistInferred,placementChanged[0],configured(0));
                         }
                         if (g_trackerChest) {
                             if ((configured(1)||placementChanged[1])&&!fresh(1)) g_trackerChest->InvalidateOffsetPose();
@@ -3826,15 +4136,31 @@ static void KinectThread() {
                         updateLeg(g_trackerRightFoot,3,rfP,rfootQuat);
                         updateLeg(g_trackerLeftKnee,4,lkP,proximalQuat(4,lkneeQuat));
                         updateLeg(g_trackerRightKnee,5,rkP,proximalQuat(5,rkneeQuat));
+                        auto applyElbowTorsoGuard = [&](vrfusion::FbtPoint3 p, bool confident) {
+                            if (!g_optInTorsoCollisionGuard.load(std::memory_order_relaxed) || confident) return p;
+                            const auto shCP = pointOf(shCenter);
+                            const auto pelP = pointOf(hip);
+                            vrfusion_fbt::TorsoCollisionInput tin{};
+                            tin.enabled = true;
+                            tin.confidentMeasured = false;
+                            tin.joint = {p.x, p.y, p.z};
+                            tin.pelvis = {pelP.x, pelP.y, pelP.z};
+                            tin.shoulderCenter = {shCP.x, shCP.y, shCP.z};
+                            tin.shoulderWidthMeters = shWidthXZ;
+                            const auto tres = vrfusion_fbt::EvaluateTorsoCollisionGuard(tin);
+                            return tres.applied ? vrfusion::FbtPoint3{static_cast<float>(tres.joint.x), static_cast<float>(tres.joint.y), static_cast<float>(tres.joint.z)} : p;
+                        };
                         if (g_trackerLeftElbow) {
+                            const auto elOut = applyElbowTorsoGuard(leP, st_lelbow == NUI_SKELETON_POSITION_TRACKED);
                             if ((configured(6)||placementChanged[6])&&!fresh(6)) g_trackerLeftElbow->InvalidateOffsetPose();
                             else if (st_lelbow == NUI_SKELETON_POSITION_NOT_TRACKED || (!configured(6)&&!placementChanged[6]&&profile[6]&&!measured[6])) g_trackerLeftElbow->HoldPoseZeroVel();
-                            else g_trackerLeftElbow->UpdatePose(leP.x,leP.y,leP.z,proximalQuat(6,lelbQuat),true,st_lelbow == NUI_SKELETON_POSITION_INFERRED,placementChanged[6],configured(6));
+                            else g_trackerLeftElbow->UpdatePose(elOut.x,elOut.y,elOut.z,proximalQuat(6,lelbQuat),true,st_lelbow == NUI_SKELETON_POSITION_INFERRED,placementChanged[6],configured(6));
                         }
                         if (g_trackerRightElbow) {
+                            const auto erOut = applyElbowTorsoGuard(reP, st_relbow == NUI_SKELETON_POSITION_TRACKED);
                             if ((configured(7)||placementChanged[7])&&!fresh(7)) g_trackerRightElbow->InvalidateOffsetPose();
                             else if (st_relbow == NUI_SKELETON_POSITION_NOT_TRACKED || (!configured(7)&&!placementChanged[7]&&profile[7]&&!measured[7])) g_trackerRightElbow->HoldPoseZeroVel();
-                            else g_trackerRightElbow->UpdatePose(reP.x,reP.y,reP.z,proximalQuat(7,relbQuat),true,st_relbow == NUI_SKELETON_POSITION_INFERRED,placementChanged[7],configured(7));
+                            else g_trackerRightElbow->UpdatePose(erOut.x,erOut.y,erOut.z,proximalQuat(7,relbQuat),true,st_relbow == NUI_SKELETON_POSITION_INFERRED,placementChanged[7],configured(7));
                         }
                         {
                             std::lock_guard<std::mutex> lock(g_fbtMutex);
@@ -4734,6 +5060,7 @@ static void RetireGamepadInputs() {
 
 static void GamepadThread() {
     vrfusion::MotorOutput motorOutput;
+    vrfusion::HapticArbiter hapticArbiter;
     int lastSlot = -1;
     uint64_t lastRequestGeneration;
     {std::lock_guard<std::mutex> lock(g_padRouteMutex);lastRequestGeneration=g_padRoute.BeginPoll().generation;}
@@ -4827,6 +5154,7 @@ static void GamepadThread() {
         // A failed sticky poll or changed request generation is a motor
         // ownership boundary even when the numeric slot has not changed.
         if (foundSlot != lastSlot || observedLoss) {
+            hapticArbiter.Reset();
             std::lock_guard<std::mutex> lk(g_hapticMutex);
             g_hapticLeftAmp.store(0.0f);
             g_hapticRightAmp.store(0.0f);
@@ -4846,15 +5174,51 @@ static void GamepadThread() {
         // Never send a nonzero pulse in the observed-loss iteration, even
         // if a new event arrived after clearing the previous pending state.
         if (foundSlot >= 0 && !observedLoss) {
-            std::lock_guard<std::mutex> lk(g_hapticMutex);
             uint64_t nowH = GetTickCount64();
-            float str = g_hapticStrength.load();
-            float lAmp = (nowH < g_hapticLeftEndMs.load()) ? g_hapticLeftAmp.load() * str : 0.0f;
-            float rAmp = (nowH < g_hapticRightEndMs.load()) ? g_hapticRightAmp.load() * str : 0.0f;
-            if (lAmp > 1.0f) lAmp = 1.0f;
-            if (rAmp > 1.0f) rAmp = 1.0f;
-            curL = static_cast<std::uint16_t>(lAmp * 65535.0f);
-            curR = static_cast<std::uint16_t>(rAmp * 65535.0f);
+            const float str = g_hapticStrength.load();
+            const float radarStr = std::isfinite(str) ? std::clamp(str, 0.0f, 1.0f) : 0.0f;
+            {
+                std::lock_guard<std::mutex> lk(g_hapticMutex);
+                float lAmp = (nowH < g_hapticLeftEndMs.load()) ? g_hapticLeftAmp.load() * str : 0.0f;
+                float rAmp = (nowH < g_hapticRightEndMs.load()) ? g_hapticRightAmp.load() * str : 0.0f;
+                if (lAmp > 1.0f) lAmp = 1.0f;
+                if (rAmp > 1.0f) rAmp = 1.0f;
+                curL = static_cast<std::uint16_t>(lAmp * 65535.0f);
+                curR = static_cast<std::uint16_t>(rAmp * 65535.0f);
+            }
+            // Evaluate R3 arbiter outside g_hapticMutex (no nested locks).
+            // Only confirmed sources: game haptics and fresh radar distance.
+            // Zero strength disables radarOptIn immediately (cancels any active pulse).
+            const bool radarOptIn = g_optInRadarHaptic.load(std::memory_order_relaxed) && (radarStr > 0.0f);
+            bool depthKnown = false;
+            bool radarNear = false;
+            if (radarOptIn) {
+                const auto rad = ReadRadarTelemetry(nowH);
+                depthKnown = (rad.obstacleAgeMs >= 0 && rad.obstacleAgeMs < vrfusion::kMaxFloorAgeMs &&
+                              std::isfinite(rad.obstacleDist) && rad.obstacleDist >= 0.0f && rad.obstacleDist < 90.0f);
+                radarNear = depthKnown && (rad.obstacleDist <= 0.45f);
+            }
+            vrfusion::HapticArbiterInput hin{};
+            hin.connected = true;
+            hin.stopped = !g_running.load(std::memory_order_relaxed);
+            hin.cancelled = observedLoss;
+            hin.radarOptIn = radarOptIn;
+            hin.menuOptIn = false;
+            hin.menuPulseRequested = false;
+            hin.depthKnown = depthKnown;
+            hin.timestampMs = nowH;
+            hin.gameLeft = curL;
+            hin.gameRight = curR;
+            hin.radarObstacleNear = radarNear;
+            hin.radarSide = 0;
+            const auto hout = hapticArbiter.Evaluate(hin);
+            if (hout.owner == vrfusion::HapticSource::Radar) {
+                curL = static_cast<std::uint16_t>(static_cast<float>(hout.left) * radarStr);
+                curR = static_cast<std::uint16_t>(static_cast<float>(hout.right) * radarStr);
+            } else {
+                curL = hout.left;
+                curR = hout.right;
+            }
         }
         motorOutput.Update(foundSlot, curL, curR, sendMotors, observedLoss);
         Sleep(foundSlot >= 0 ? 10 : 50);
@@ -4875,6 +5239,7 @@ public:
         m_wsaStarted = (WSAStartup(MAKEWORD(2, 2), &wsa) == 0);
         timeBeginPeriod(1);
         LoadFbtProfile();
+        LoadOptionalGuardSettings();
 
         // 1. Register HMD
         { std::lock_guard<std::mutex> lock(g_imuSessionMutex); g_imuSession = {}; }

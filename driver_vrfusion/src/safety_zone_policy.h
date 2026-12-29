@@ -10,7 +10,7 @@ namespace vrfusion {
 // Standalone pure C++17 header: zero heap, zero OpenVR/Kinect/GLES deps.
 // Hard invariants:
 //   - Overlay-only advisory: NEVER requests or mutates IVRChaperoneSetup.
-//   - "Unknown != Safe": low valid depth coverage (<10%), stale frames (>1000ms),
+//   - "Unknown != Safe": low valid depth coverage (<10%), stale frames (>=1000ms),
 //     or stale floor calibration emit Unknown / NoDepthAlert instead of Clear.
 //   - Edge-only passthrough alert triggers when opt-in and |deltaZ| > 0.08 m
 //     (hypothesis until tuned on physical Kinect depth frames).
@@ -58,10 +58,11 @@ public:
             out.level = SafetyZoneLevel::UnknownNoDepth;
             return out;
         }
-        if (!in.hasDepthFrame || in.nowMs < in.depthFrameMs ||
-            (in.nowMs - in.depthFrameMs) > kMaxDepthAgeMs ||
+        // Match RadarSampleFresh: zero is missing and the age limit is exclusive.
+        if (!in.hasDepthFrame || in.depthFrameMs == 0 || in.nowMs < in.depthFrameMs ||
+            (in.nowMs - in.depthFrameMs) >= kMaxDepthAgeMs ||
             !std::isfinite(in.validDepthFraction) ||
-            in.validDepthFraction < kMinValidCoverage ||
+            in.validDepthFraction < kMinValidCoverage || in.validDepthFraction > 1.0f ||
             !in.floorValid ||
             !std::isfinite(in.nearestObstacleDistM) ||
             in.nearestObstacleDistM < 0.0f) {
@@ -71,17 +72,15 @@ public:
             return out;
         }
 
-        if (in.edgeAlertOptIn && std::isfinite(in.maxDepthEdgeJumpM) &&
-            in.maxDepthEdgeJumpM > kEdgeJumpThresholdM) {
-            out.level = SafetyZoneLevel::EdgeAlert;
-            out.showEdgeAlert = true;
-            out.overlayOpacity = 0.75f;
-            return out;
-        }
-
+        // An optional edge cue must never dim a close obstacle warning.
+        out.showEdgeAlert = in.edgeAlertOptIn && std::isfinite(in.maxDepthEdgeJumpM) &&
+            in.maxDepthEdgeJumpM > kEdgeJumpThresholdM;
         if (in.nearestObstacleDistM <= kWarningDistM) {
             out.level = SafetyZoneLevel::Warning;
             out.overlayOpacity = 0.80f;
+        } else if (out.showEdgeAlert) {
+            out.level = SafetyZoneLevel::EdgeAlert;
+            out.overlayOpacity = 0.75f;
         } else if (in.nearestObstacleDistM <= kCautionDistM) {
             out.level = SafetyZoneLevel::Caution;
             const float t = (kCautionDistM - in.nearestObstacleDistM) / (kCautionDistM - kWarningDistM);

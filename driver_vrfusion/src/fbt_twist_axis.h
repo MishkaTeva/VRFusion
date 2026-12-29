@@ -54,9 +54,41 @@ inline LimbVec3 LimbCross(const LimbVec3& a, const LimbVec3& b) noexcept {
     return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x};
 }
 
+inline bool LimbNormalize(const LimbVec3& v, double minLen, LimbVec3& unitOut) noexcept {
+    if (!LimbFinite(v) || !std::isfinite(minLen) || minLen < 0.0) {
+        return false;
+    }
+    const double maxAbs = std::max(std::fabs(v.x), std::max(std::fabs(v.y), std::fabs(v.z)));
+    if (!(maxAbs > 0.0) || !std::isfinite(maxAbs)) {
+        return false;
+    }
+    const double sx = v.x / maxAbs;
+    const double sy = v.y / maxAbs;
+    const double sz = v.z / maxAbs;
+    const double uLen = std::sqrt(sx * sx + sy * sy + sz * sz);
+    if (!std::isfinite(uLen) || !(uLen >= 1.0)) {
+        return false;
+    }
+    // Preserve minLen without multiplying when maxAbs is large (avoids overflow for 1e308).
+    if (maxAbs < minLen && maxAbs * uLen < minLen) {
+        return false;
+    }
+    unitOut = {sx / uLen, sy / uLen, sz / uLen};
+    return LimbFinite(unitOut);
+}
+
+inline double LimbAngleDeg(const LimbVec3& unitA, const LimbVec3& unitB) noexcept {
+    constexpr double kRadToDeg = 57.2957795130823208768;
+    const LimbVec3 c = LimbCross(unitA, unitB);
+    const double cLen = std::sqrt(LimbDot(c, c));
+    const double dot = LimbDot(unitA, unitB);
+    return std::atan2(cLen, dot) * kRadToDeg;
+}
+
 class FbtTwistAxisCalibrator {
 public:
     static constexpr unsigned kMinSamples = 8;
+    static constexpr unsigned kMaxHistory = 128;
     static constexpr double kMinSweepDeg = 30.0;
     static constexpr double kMaxRmsWobbleDeg = 12.0;
     static constexpr double kMinBendSin = 0.25; // ~14.5 deg minimum bend for stable cross product.
@@ -66,44 +98,44 @@ public:
 
     void Begin(const LimbVec3& axisSignHint) noexcept {
         Reset();
-        if (!LimbFinite(axisSignHint)) return;
-        const double len = std::sqrt(LimbDot(axisSignHint, axisSignHint));
-        if (!std::isfinite(len) || len < 1e-4) return;
-        signHint_ = {axisSignHint.x / len, axisSignHint.y / len, axisSignHint.z / len};
+        LimbVec3 hint{};
+        if (!LimbNormalize(axisSignHint, 1e-4, hint)) return;
+        signHint_ = hint;
         active_ = true;
     }
 
+    // Returns false without mutating any accumulator if the frame is invalid,
+    // outside the observable bend range, or exceeds kMaxHistory so that
+    // sweepDeg, meanUnit, and rmsWobbleDeg always use the exact same frames.
     bool Observe(const LimbVec3& upperDir, const LimbVec3& lowerDir) noexcept {
-        if (!active_) return false;
-        if (!LimbFinite(upperDir) || !LimbFinite(lowerDir)) return false;
-        const double uLen = std::sqrt(LimbDot(upperDir, upperDir));
-        const double lLen = std::sqrt(LimbDot(lowerDir, lowerDir));
-        if (!std::isfinite(uLen) || !std::isfinite(lLen) || uLen < 0.05 || lLen < 0.05) {
+        if (!active_ || count_ >= kMaxHistory) return false;
+        LimbVec3 u{};
+        LimbVec3 l{};
+        if (!LimbNormalize(upperDir, 0.05, u) || !LimbNormalize(lowerDir, 0.05, l)) {
             return false;
         }
-        const LimbVec3 u{upperDir.x / uLen, upperDir.y / uLen, upperDir.z / uLen};
-        const LimbVec3 l{lowerDir.x / lLen, lowerDir.y / lLen, lowerDir.z / lLen};
-
-        const double cosBend = std::clamp(LimbDot(u, l), -1.0, 1.0);
-        const double bendDeg = std::acos(cosBend) * kRadToDeg;
-        if (bendDeg < minBendDeg_) minBendDeg_ = bendDeg;
-        if (bendDeg > maxBendDeg_) maxBendDeg_ = bendDeg;
 
         const LimbVec3 c = LimbCross(u, l);
-        const double cLen = std::sqrt(LimbDot(c, c));
-        if (!std::isfinite(cLen) || cLen < kMinBendSin) {
+        LimbVec3 n{};
+        if (!LimbNormalize(c, kMinBendSin, n)) {
             return false; // Too straight or folded near 180 deg: axis unobservable.
         }
-        LimbVec3 n{c.x / cLen, c.y / cLen, c.z / cLen};
+        const double bendDeg = LimbAngleDeg(u, l);
+        if (!std::isfinite(bendDeg)) {
+            return false;
+        }
         if (LimbDot(n, signHint_) < 0.0) {
             n = {-n.x, -n.y, -n.z};
         }
-        axisSum_.x += n.x;
-        axisSum_.y += n.y;
-        axisSum_.z += n.z;
-        if (count_ < kMaxHistory) {
-            history_[count_] = n;
+        const LimbVec3 nextSum{axisSum_.x + n.x, axisSum_.y + n.y, axisSum_.z + n.z};
+        if (!LimbFinite(nextSum)) {
+            return false;
         }
+
+        if (bendDeg < minBendDeg_) minBendDeg_ = bendDeg;
+        if (bendDeg > maxBendDeg_) maxBendDeg_ = bendDeg;
+        axisSum_ = nextSum;
+        history_[count_] = n;
         ++count_;
         return true;
     }
@@ -125,21 +157,22 @@ public:
             return rep;
         }
 
-        const double sumLen = std::sqrt(LimbDot(axisSum_, axisSum_));
-        if (!std::isfinite(sumLen) || sumLen < 1e-4) {
+        LimbVec3 meanUnit{};
+        if (!LimbNormalize(axisSum_, 1e-4, meanUnit)) {
             rep.status = TwistAxisStatus::HighWobbleResidual;
             return rep;
         }
-        const LimbVec3 meanUnit{axisSum_.x / sumLen, axisSum_.y / sumLen, axisSum_.z / sumLen};
 
-        const unsigned used = (std::min)(count_, kMaxHistory);
         double sqDegSum = 0.0;
-        for (unsigned i = 0; i < used; ++i) {
-            const double d = std::clamp(LimbDot(history_[i], meanUnit), -1.0, 1.0);
-            const double angDeg = std::acos(d) * kRadToDeg;
+        for (unsigned i = 0; i < count_; ++i) {
+            const double angDeg = LimbAngleDeg(history_[i], meanUnit);
+            if (!std::isfinite(angDeg)) {
+                rep.status = TwistAxisStatus::InvalidInput;
+                return rep;
+            }
             sqDegSum += angDeg * angDeg;
         }
-        rep.rmsWobbleDeg = std::sqrt(sqDegSum / static_cast<double>(used));
+        rep.rmsWobbleDeg = std::sqrt(sqDegSum / static_cast<double>(count_));
         if (!std::isfinite(rep.rmsWobbleDeg) || rep.rmsWobbleDeg > kMaxRmsWobbleDeg) {
             rep.status = TwistAxisStatus::HighWobbleResidual;
             return rep;
@@ -153,7 +186,6 @@ public:
     }
 
 private:
-    static constexpr unsigned kMaxHistory = 128;
     bool active_ = false;
     LimbVec3 signHint_{1.0, 0.0, 0.0};
     LimbVec3 axisSum_{};

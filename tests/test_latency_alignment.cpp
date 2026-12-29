@@ -1,4 +1,9 @@
+// Keep test assertions active in optimized builds too.
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
 #include "latency_alignment.h"
+#include "kinect_tilt_mailbox.h"
 #include <cassert>
 #include <cmath>
 #include <cstdio>
@@ -77,6 +82,24 @@ int main() {
         const auto rev = aligner.Align(in);
         assert(!rev.compensated);
         assert(rev.alignedPosition.x == 0.0);
+        in.nowMs += 5;
+        const auto repeated = aligner.Align(in);
+        assert(!repeated.compensated && repeated.residualVelocityForOpenVr.x == 0.0);
+        in.sampleTimeMs += 20;
+        assert(aligner.Align(in).compensated);
+
+        in.sampleTimeMs += 20;
+        in.nowMs += 20;
+        in.velocityWorld.x = 0.04;
+        assert(!aligner.Align(in).compensated);
+        in.nowMs += 1;
+        assert(aligner.Align(in).residualVelocityForOpenVr.x == 0.0);
+        in.velocityWorld.x = 1.0;
+        in.sampleTimeMs -= 10;
+        assert(!aligner.Align(in).compensated);
+        assert(!aligner.Align(in).compensated);
+        ++in.sampleTimeMs;
+        assert(aligner.Align(in).compensated);
     }
 
     // 5. Tilt moving / mapping changed / NaN reset safely.
@@ -95,6 +118,70 @@ int main() {
         in.tiltMoving = false;
         in.velocityWorld.x = NAN;
         assert(!aligner.Align(in).compensated);
+    }
+
+    // 6. Authoritative mailbox receipt: a cached true boolean loses to
+    // pending/active motion, and even a rapid same-angle cycle must retire
+    // the old sample's generation after motion becomes stable again.
+    {
+        KinectTiltMailbox mailbox;
+        const auto initial = mailbox.StableGeneration();
+        assert(initial && *initial == 0);
+        const bool staleStable = mailbox.MotionStable();
+        assert(staleStable && mailbox.QueueManual(0));
+        assert(!mailbox.StableGeneration()); // pending before dispatch
+        const auto request = mailbox.Claim();
+        assert(mailbox.BeginDispatch(request));
+        assert(staleStable && !mailbox.StableGeneration()); // cached true would be wrong
+        mailbox.Complete(request);
+        const auto afterSameAngle = mailbox.StableGeneration();
+        assert(afterSameAngle && afterSameAngle != initial);
+
+        LatencyAlignInput in{};
+        in.enabled = true;
+        in.freshKinect = true;
+        in.sampleTimeMs = 1000;
+        in.nowMs = 1020;
+        in.position = {0.0,1.6,0.0};
+        in.velocityWorld = {1.0,0.0,0.0};
+        aligner.Reset();
+        in.tiltMoving = !initial || initial != mailbox.StableGeneration();
+        auto out = aligner.Align(in);
+        assert(!out.compensated && out.residualVelocityForOpenVr.x == 0.0);
+        in.tiltMoving = !afterSameAngle || afterSameAngle != mailbox.StableGeneration();
+        assert(aligner.Align(in).compensated);
+
+        assert(mailbox.QueueManual(0));
+        const auto active = mailbox.Claim();
+        assert(mailbox.BeginDispatch(active));
+        mailbox.SetLocked(true); // lock cancels pending, not dispatched motion
+        assert(!mailbox.StableGeneration());
+        mailbox.SetLocked(false);
+        assert(!mailbox.StableGeneration());
+        assert(mailbox.QueueManual(0)); // new same-target generation in flight
+        mailbox.Complete(active);
+        assert(!mailbox.StableGeneration()); // old completion must not retire newer request
+        const auto next = mailbox.Claim();
+        assert(mailbox.BeginDispatch(next));
+        mailbox.Complete(next);
+        const auto latest = mailbox.StableGeneration();
+        assert(latest && latest != afterSameAngle);
+        mailbox.SetLocked(true); // cancellation creates a distinct epoch
+        assert(mailbox.StableGeneration() != latest);
+        // The idle hardware angle may change without a queued motor request.
+        // Equal readings retain the epoch; changed real readings retire it.
+        mailbox.SetLocked(false);
+        std::atomic<long> angle{0};
+        const auto idleBefore=mailbox.StableGeneration();
+        const auto idleClaim=mailbox.Claim();
+        assert(mailbox.PublishIdleAngle(idleClaim,angle,0));
+        assert(mailbox.StableGeneration()==idleBefore);
+        assert(mailbox.PublishIdleAngle(idleClaim,angle,5));
+        assert(angle.load()==5 && mailbox.StableGeneration()!=idleBefore);
+        assert(!mailbox.PublishIdleAngle(idleClaim,angle,0));
+        const auto newIdle=mailbox.StableGeneration();
+        assert(mailbox.PublishIdleAngle(mailbox.Claim(),angle,5));
+        assert(mailbox.StableGeneration()==newIdle);
     }
 
     std::printf("LATENCY_ALIGNMENT_PASS\n");

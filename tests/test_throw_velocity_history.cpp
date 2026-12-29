@@ -1,5 +1,6 @@
 #include "throw_velocity_history.h"
 
+#undef NDEBUG
 #include <cassert>
 #include <cmath>
 #include <iostream>
@@ -84,6 +85,24 @@ int main() {
         }
         assert(h.Size() == ThrowVelocityHistory::kCapacity);
         assert(h.EstimateRelease(true, 1, 395).valid);
+    }
+
+    // At a delayed release, neither future samples nor evicted data count.
+    {
+        ThrowVelocityHistory h;
+        const auto end = std::numeric_limits<uint64_t>::max();
+        for (size_t i = 0; i <= ThrowVelocityHistory::kCapacity; ++i) {
+            const auto time = end - (ThrowVelocityHistory::kCapacity - i);
+            assert(h.Observe(true, 7, time, {i == 1 ? 2.0 : -3.0, 0, 0}, true));
+        }
+        const auto evicted = end - ThrowVelocityHistory::kCapacity;
+        assert(!h.EstimateRelease(true, 7, evicted).valid);
+        const auto first = h.EstimateRelease(true, 7, evicted + 1);
+        assert(first.valid && first.usedSamples == 1 && near(first.velocity.x, 2.0));
+        assert(h.EstimateRelease(true, 7, end).usedSamples == ThrowVelocityHistory::kCapacity);
+        // Even a rejected first sample in a new epoch must retire the old hand.
+        assert(!h.Observe(true, 8, end, {}, false));
+        assert(h.Size() == 0 && !h.EstimateRelease(true, 7, end).valid);
     }
 
     std::cout << "THROW_VELOCITY_HISTORY_PASS\n";

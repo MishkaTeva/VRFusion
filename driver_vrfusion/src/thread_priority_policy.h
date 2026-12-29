@@ -93,6 +93,9 @@ inline ThreadSchedulePlan PlanThreadScheduling(WorkerThreadRole role, const Thre
         plan.allowed = false;
         plan.forbiddenRole = true;
         break;
+    default:
+        plan.allowed = false;
+        break;
     }
     return plan;
 }
@@ -143,8 +146,16 @@ public:
         if (!plan.allowed) {
             return ThreadScheduleOutcome::Unchanged;
         }
-        if (hasFailure_ && nowMs >= lastFailureMs_ && (nowMs - lastFailureMs_) < kFailureCooldownMs) {
-            return ThreadScheduleOutcome::CooldownActive;
+        if (hasFailure_) {
+            if (nowMs < lastFailureMs_) {
+                // Clock rollback during cooldown: restart conservatively from nowMs
+                // instead of bypassing the retry guard.
+                lastFailureMs_ = nowMs;
+                return ThreadScheduleOutcome::CooldownActive;
+            }
+            if ((nowMs - lastFailureMs_) < kFailureCooldownMs) {
+                return ThreadScheduleOutcome::CooldownActive;
+            }
         }
 
         bool anyRequested = false;

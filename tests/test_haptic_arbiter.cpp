@@ -1,5 +1,9 @@
 #include "haptic_arbiter.h"
 
+// Keep test assertions active in optimized builds too.
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
 #include <cassert>
 #include <iostream>
 
@@ -131,6 +135,43 @@ int main() {
         assert(arb.Evaluate(in).owner == HapticSource::None);
     }
 
+    // Codex 395: game haptics preserved when depth is unknown and both opt-ins are false.
+    {
+        HapticArbiter arb;
+        HapticArbiterInput in{};
+        in.connected = true;
+        in.radarOptIn = false;
+        in.menuOptIn = false;
+        in.depthKnown = false;
+        in.timestampMs = 500;
+        in.gameLeft = 40000;
+        in.gameRight = 15000;
+        const auto out = arb.Evaluate(in);
+        assert(out.owner == HapticSource::Game && out.left == 40000 && out.right == 15000 && out.depthUnknown);
+    }
+    // Codex 395: Reset on slot change / cancellation never carries an active radar pulse to a new slot.
+    {
+        HapticArbiter arb;
+        HapticArbiterInput in{};
+        in.connected = true;
+        in.radarOptIn = true;
+        in.depthKnown = true;
+        in.radarObstacleNear = true;
+        in.timestampMs = 2000;
+        assert(arb.Evaluate(in).owner == HapticSource::Radar);
+        arb.Reset();
+        in.radarObstacleNear = false;
+        in.timestampMs = 2010;
+        const auto nextSlot = arb.Evaluate(in);
+        assert(nextSlot.owner == HapticSource::None && nextSlot.left == 0 && nextSlot.right == 0);
+        in.radarObstacleNear = true;
+        in.timestampMs = 2020;
+        assert(arb.Evaluate(in).owner == HapticSource::Radar);
+        in.cancelled = true;
+        in.timestampMs = 2030;
+        const auto cancelled = arb.Evaluate(in);
+        assert(cancelled.owner == HapticSource::None && cancelled.left == 0 && cancelled.right == 0);
+    }
     std::cout << "HAPTIC_ARBITER_PASS\n";
     return 0;
 }

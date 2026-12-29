@@ -150,6 +150,8 @@ impl Session{
             })else{return;};
             let Some(usage_pm)=f.next().and_then(decimal).and_then(|v|u32::try_from(v).ok())else{return;};
             let Some(shrink_pm)=f.next().and_then(decimal).and_then(|v|u32::try_from(v).ok())else{return;};
+            // Usage can exceed the budget, but shrink is a fraction of the baseline.
+            if shrink_pm > 1000 { return; }
             let Some(suggest_lower_scale)=f.next().and_then(|v|match v{"0"=>Some(false),"1"=>Some(true),_=>None})else{return;};
             let Some(suppress_net_blame)=f.next().and_then(|v|match v{"0"=>Some(false),"1"=>Some(true),_=>None})else{return;};
             if f.next().is_some(){return;}
@@ -272,6 +274,18 @@ mod tests{
         one.clear();assert!(one.snapshot(3000).is_none());
         one.record("VRFUSION_STAGE_OWNER_V1 1 2",3000);
         one.record("VRFUSION_STAGE_V1 ff 4 8 3 3001 2 2 3 5",3001);assert!(one.snapshot(3001).is_none());
+    }
+    #[test]fn impossible_vram_shrink_does_not_refresh_or_replace_over_budget(){
+        let s=Session::default();
+        s.record("VRFUSION_STAGE_OWNER_V1 ff 2",100);
+        s.record("VRFUSION_VRAM_V1 ff 2 over_budget 1050 1000 1 1",100);
+        let original=s.vram_snapshot(100).unwrap();
+        assert_eq!((original.usage_pm,original.shrink_pm),(1050,1000));
+        for shrink in [1001,u32::MAX] {
+            s.record(&format!("VRFUSION_VRAM_V1 ff 2 normal 10 {shrink} 0 0"),101);
+            assert_eq!(s.vram_snapshot(101),Some(original));
+        }
+        assert!(s.vram_snapshot(100+TTL_MS).is_none());
     }
     #[test]fn vram_advisory_is_owner_epoch_ttl_bound_and_rejects_malformed(){
         let s=Session::default();

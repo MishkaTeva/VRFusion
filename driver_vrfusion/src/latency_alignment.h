@@ -11,12 +11,11 @@ namespace vrfusion {
 // Anti-double-prediction contract:
 //   - Advances ONLY the stale Kinect position by min(ageMs, maxLeadMs) with
 //     exponential decay and bounded total displacement.
-//   - Exposes residualLeadSec = 0.0 when this helper already compensated the
-//     position, OR returns remaining uncompensated velocity so OpenVR does NOT
-//     double-predict with both poseTimeOffset and pre-shifted position.
+//   - Returns residualVelocityForOpenVr even when no shift is applied.
+//     A suppressed frame must not forward raw velocity for prediction.
 //   - Immediately zeroes extrapolation on tilt motor motion, mirror/camera switch,
 //     non-finite inputs, or abrupt step-stop reversal.
-// Thresholds (35 ms maxLead, 12 cm maxOffset, 25 ms decay tau) are hypotheses.
+// Thresholds (35 ms maxLead, 12 cm maxOffset, 45 ms decay tau) are hypotheses.
 
 struct AlignVec3 {
     double x = 0.0;
@@ -57,6 +56,7 @@ public:
 
     void Reset() noexcept {
         hasPrevVel_ = false;
+        suppressSample_ = false;
         prevVel_ = {};
     }
 
@@ -97,6 +97,18 @@ public:
             return out;
         }
 
+        // GetPose may poll the same camera frame many times. A reversal stays
+        // suppressed for that entire sample, even as its age increases.
+        if (hasPrevVel_ && in.sampleTimeMs < lastSampleMs_) {
+            Reset();
+            lastSampleMs_ = in.sampleTimeMs;
+            suppressSample_ = true;
+            return out;
+        }
+        if (suppressSample_ && in.sampleTimeMs == lastSampleMs_) return out;
+        lastSampleMs_ = in.sampleTimeMs;
+        suppressSample_ = false;
+
         // Step-stop / sharp reversal guard: if velocity opposes previous direction
         // or dropped below threshold, do not extrapolate past the stop point.
         if (hasPrevVel_) {
@@ -108,6 +120,7 @@ public:
                                prevVel_.z * in.velocityWorld.z;
             if (prevSpeed > 0.25 && (speed < kStopSpeedMS || dot < 0.0)) {
                 prevVel_ = in.velocityWorld;
+                suppressSample_ = true;
                 return out;
             }
         }
@@ -159,6 +172,8 @@ public:
 
 private:
     bool hasPrevVel_ = false;
+    bool suppressSample_ = false;
+    uint64_t lastSampleMs_ = 0;
     AlignVec3 prevVel_{};
 };
 
