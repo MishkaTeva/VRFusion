@@ -30,6 +30,56 @@ public final class HevcAccessUnitTest {
         @Override public void lost() { losses++; }
     }
     private static void add(HevcAccessUnit a, byte[] nal) { a.accept(nal, 0, nal.length, 4, 0); }
+    private static void verifyCraRecovery(byte[] aud, byte[] vps, byte[] sps, byte[] pps, byte[] p) {
+        byte[] cra = nal(21, 0x80); // CRA is not an IDR, even with repeated parameter sets.
+        for (int idrType : new int[]{19, 20}) {
+            byte[] idr = nal(idrType, 0x80);
+            HevcAccessUnit.Recovery state = new HevcAccessUnit.Recovery();
+            List<String> decisions = new ArrayList<>();
+            int[] flushes = {0};
+            boolean[] timedOutFirstIdr = {false};
+            HevcAccessUnit au = new HevcAccessUnit(256, new HevcAccessUnit.Sink() {
+                @Override public void complete(byte[] data, int length, boolean isIdr, boolean headers, int hdr) {
+                    boolean accepted = state.accept(isIdr, headers);
+                    decisions.add(isIdr + ":" + headers + ":" + accepted);
+                    if (accepted) {
+                        if (!timedOutFirstIdr[0]) {
+                            // Model the initial dequeueInputBuffer timeout: accept did not submit.
+                            check(isIdr && headers && state.awaiting(), "accept alone must not initialize decoder");
+                            check(!state.lost(false) && state.awaiting(), "initial timeout needs no flush");
+                            timedOutFirstIdr[0] = true;
+                        } else state.submitted(); // model successful input submission only
+                    }
+                }
+                @Override public void lost() { if (state.lost(false)) flushes[0]++; }
+            });
+            add(au,vps); add(au,sps); add(au,pps); add(au,cra); add(au,aud);
+            check(state.awaiting(), "CRA cannot initialize a fresh decoder");
+            add(au,vps); add(au,sps); add(au,pps); add(au,idr); add(au,aud);
+            check(timedOutFirstIdr[0] && state.awaiting(), "initial IDR timeout leaves decoder awaiting");
+            add(au,vps); add(au,sps); add(au,pps); add(au,cra); add(au,aud);
+            add(au,p); add(au,aud);
+            check(state.awaiting(), "CRA and P cannot recover initial timeout");
+            add(au,vps); add(au,sps); add(au,pps); add(au,idr); add(au,aud);
+            check(!state.awaiting(), "next complete IDR with successful submission initializes decoder");
+            add(au,vps); add(au,sps); add(au,pps); add(au,cra); add(au,aud);
+            check(!state.awaiting(), "CRA is allowed in a healthy stream");
+            au.lostNal();
+            check(state.awaiting() && flushes[0] == 1, "loss revokes healthy stream");
+            add(au,vps); add(au,sps); add(au,pps); add(au,cra); add(au,aud);
+            check(state.awaiting(), "CRA with full config cannot recover after loss");
+            add(au,idr); add(au,aud);
+            check(state.awaiting(), "IDR without repeated config cannot recover");
+            add(au,vps); add(au,sps); add(au,pps); add(au,idr); add(au,aud);
+            check(!state.awaiting(), "real IDR with repeated config recovers after loss");
+            add(au,p); add(au,aud);
+            check(decisions.equals(Arrays.asList("false:true:false", "true:true:true", "false:true:false",
+                    "false:false:false", "true:true:true", "false:true:true",
+                    "false:true:false", "true:false:false", "true:true:true", "false:false:true")),
+                    "parser-to-recovery decisions for CRA and IDR type " + idrType);
+        }
+    }
+
     public static void main(String[] args) {
         byte[] aud = nal(35,0x10), vps=nal(32,0x40), sps=nal(33,0x40), pps=nal(34,0x40);
         byte[] prefix=nal(39,0x55), suffix=nal(40,0x33), idr=nal(19,0x80), slice=nal(19,0x20);
@@ -76,6 +126,7 @@ public final class HevcAccessUnitTest {
         check(gate.lost(false) && gate.awaiting() && !gate.accept(false,true),"loss flushes and blocks P frames");
         check(!gate.lost(false) && gate.lost(true),"hold release requires flush even while awaiting IDR");
         check(gate.accept(true,true),"recovery IDR accepted");
+        verifyCraRecovery(aud, vps, sps, pps, p);
         // 2-byte EOS_NUT (36) and EOB_NUT (37) must emit/reset cleanly without calling lost().
         Record eosRec = new Record();
         HevcAccessUnit eosAu = new HevcAccessUnit(256, eosRec);
@@ -91,6 +142,6 @@ public final class HevcAccessUnitTest {
         byte[] shortSlice = {0, 0, 0, 1, (byte)(1 << 1), 1};
         add(eosAu, shortSlice);
         check(eosRec.losses == 1, "2-byte non-EOS/EOB NAL still reports loss");
-        System.out.println("Legacy HEVC full AU: exact bytes/SEI, multi-slice, AUD-less, bounded loss, 2-byte EOS/EOB, IDR recovery passed");
+        System.out.println("Legacy HEVC full AU: exact bytes/SEI, multi-slice, AUD-less, bounded loss, 2-byte EOS/EOB, CRA/IDR recovery passed");
     }
 }
