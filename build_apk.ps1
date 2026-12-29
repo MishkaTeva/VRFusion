@@ -80,6 +80,18 @@ function Invoke-Native([string]$Tool, [string[]]$Arguments, [int]$TimeoutMs = 0)
     }
 }
 
+function Convert-ClassesToDex([string]$Java, [string]$Jar, [string]$D8, [string]$Classes,
+        [string]$ClassArchive, [string]$Dex, [string]$AndroidJar, [string]$MinApi) {
+    $classFile = Get-ChildItem -LiteralPath $Classes -File -Recurse -Filter '*.class' | Select-Object -First 1
+    if (!$classFile) { throw 'javac produced no class files.' }
+    # Keep D8's command line bounded on Windows, where expanding each absolute
+    # .class filename eventually exceeds CreateProcess's command-line limit.
+    # The archive contains only this build's fresh javac output.
+    Invoke-Native $Jar @('cMf', $ClassArchive, '-C', $Classes, '.')
+    Invoke-Native $Java @('-cp', $D8, 'com.android.tools.r8.D8', '--min-api', $MinApi,
+        '--lib', $AndroidJar, '--output', $Dex, $ClassArchive)
+}
+
 if ($Deploy -and $SkipInstall) { throw 'Use -Deploy or -SkipInstall, not both.' }
 if ($Deploy -and [string]::IsNullOrWhiteSpace($DeviceSerial)) {
     throw '-Deploy requires -DeviceSerial. No device is selected automatically.'
@@ -188,10 +200,7 @@ try {
         Sort-Object FullName | ForEach-Object FullName)
 
     Invoke-Native $javac (@('--release', '8', '-cp', $androidJar, '-d', $classes) + $javaFiles + $resourceJava)
-    $classFiles = @(Get-ChildItem -LiteralPath $classes -File -Recurse -Filter '*.class' |
-        Sort-Object FullName | ForEach-Object FullName)
-    if ($classFiles.Count -eq 0) { throw 'javac produced no class files.' }
-    Invoke-Native $java (@('-cp', $d8, 'com.android.tools.r8.D8', '--min-api', $minApi, '--lib', $androidJar, '--output', $dex) + $classFiles)
+    Convert-ClassesToDex $java $jar $d8 $classes (Join-Path $work 'classes.jar') $dex $androidJar $minApi
 
     $dexFiles = @(Get-ChildItem -LiteralPath $dex -File -Filter '*.dex' | Sort-Object Name | ForEach-Object Name)
     if ($dexFiles.Count -eq 0) { throw 'D8 produced no DEX files.' }

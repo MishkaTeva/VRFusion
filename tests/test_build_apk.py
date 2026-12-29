@@ -1,6 +1,7 @@
 """Offline behavior checks for the APK entry point; no SDK or device is needed."""
 
 import hashlib
+import json
 import os
 from pathlib import Path
 import shutil
@@ -105,6 +106,88 @@ Invoke-Native $Shell @('-NoProfile','-NonInteractive','-Command','exit 17')
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         )
         self.assert_failed(result, "exit code 17")
+
+    def run_dex_callsite(self, classes, fail_jar=False):
+        # Execute the actual main-script call site (not a manually assembled
+        # helper call) with the production helper and a synthetic native runner.
+        archive = self.root / "classes.jar"
+        dex = self.root / "dex output"
+        script = self.root / "dex-input.ps1"
+        script.write_text(r"""
+param([string]$BuildScript,[string]$Classes,[string]$Archive,[string]$Dex,[string]$FailJar)
+$ErrorActionPreference='Stop'
+$ast=[System.Management.Automation.Language.Parser]::ParseFile($BuildScript,[ref]$null,[ref]$null)
+$node=$ast.Find({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Convert-ClassesToDex'},$false)
+$sites=@($ast.FindAll({param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq 'Convert-ClassesToDex'},$true))
+if (!$node -or $sites.Count -ne 1 -or $sites[0].Extent.StartOffset -lt $node.Extent.EndOffset) {
+    throw 'Expected one production D8-helper call outside the helper.'
+}
+$d8Literals=@($ast.FindAll({param($n) $n -is [System.Management.Automation.Language.StringConstantExpressionAst] -and $n.Value -eq 'com.android.tools.r8.D8'},$true))
+if ($d8Literals.Count -ne 1 -or $d8Literals[0].Extent.StartOffset -lt $node.Extent.StartOffset -or $d8Literals[0].Extent.EndOffset -gt $node.Extent.EndOffset) {
+    throw 'D8 class invocation must remain inside the bounded helper.'
+}
+. ([scriptblock]::Create($node.Extent.Text))
+$script:calls=@()
+function Invoke-Native([string]$Tool, [string[]]$Arguments) {
+    $script:calls+=@{tool=$Tool; args=$Arguments}
+    if ($FailJar -eq 'true' -and $Tool -eq 'jar') { throw 'synthetic jar failure' }
+}
+$java='java'; $jar='jar'; $d8='r8.jar'; $androidJar='android.jar'; $minApi='28'
+$work=Split-Path -Parent $Archive
+$failure=$null
+try { . ([scriptblock]::Create($sites[0].Extent.Text)) }
+catch { $failure=$_.Exception.Message }
+ConvertTo-Json -InputObject @{calls=$script:calls; failure=$failure} -Depth 4 -Compress
+""", encoding="ascii")
+        result = subprocess.run(
+            [PWSH, "-NoProfile", "-NonInteractive", "-File", str(script),
+             str(REPO / "build_apk.ps1"), str(classes), str(archive), str(dex),
+             "true" if fail_jar else "false"],
+            cwd=self.root, text=True, errors="replace", timeout=15,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout)
+        return json.loads(result.stdout)
+
+    def test_d8_input_is_one_archive_even_for_large_class_tree(self):
+        # Enough class paths to exceed the Windows CreateProcess limit if they
+        # were expanded as individual args.
+        classes = self.root / "compiled classes"
+        package = classes / "com" / "vrfusion" / "tracker"
+        package.mkdir(parents=True)
+        paths = []
+        for i in range(400):
+            path = package / f"VeryLongGeneratedNestedClassName{i:04d}.class"
+            path.touch()
+            paths.append(path)
+        self.assertGreater(sum(len(str(path)) + 3 for path in paths), 32767)
+        archive = self.root / "classes.jar"
+        dex = self.root / "dex output"
+        result = self.run_dex_callsite(classes)
+        self.assertIsNone(result["failure"])
+        self.assertEqual(result["calls"], [
+            {"tool": "jar", "args": ["cMf", str(archive), "-C", str(classes), "."]},
+            {"tool": "java", "args": ["-cp", "r8.jar", "com.android.tools.r8.D8",
+             "--min-api", "28", "--lib", "android.jar", "--output", str(dex), str(archive)]},
+        ])
+
+    def test_d8_callsite_rejects_empty_class_tree_before_tools(self):
+        classes = self.root / "empty classes"
+        classes.mkdir()
+        (classes / "not-a-class.txt").touch()
+        result = self.run_dex_callsite(classes)
+        self.assertEqual(result["failure"], "javac produced no class files.")
+        self.assertEqual(result["calls"], [])
+
+    def test_d8_callsite_does_not_run_d8_after_jar_failure(self):
+        classes = self.root / "compiled classes"
+        classes.mkdir()
+        (classes / "Example.class").touch()
+        result = self.run_dex_callsite(classes, fail_jar=True)
+        self.assertEqual(result["failure"], "synthetic jar failure")
+        self.assertEqual(result["calls"], [
+            {"tool": "jar", "args": ["cMf", str(self.root / "classes.jar"), "-C", str(classes), "."]},
+        ])
 
     @unittest.skipIf(os.name == "nt", "POSIX executable permission")
     def test_non_executable_native_tool_is_not_opened_as_document(self):

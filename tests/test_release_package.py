@@ -505,12 +505,61 @@ class ReleasePackage(unittest.TestCase):
                     self.build()
                 self.assertEqual(list(self.out.iterdir()), [])
 
+    def test_stage_rejects_repeated_source_and_content_across_roles(self):
+        # Two distinct EXE roles can each pass PE header sanity using the
+        # same bytes. Reject source aliases and independent byte copies.
+        first, second = [r for r in self.records if r["path"].endswith(".exe")][:2]
+        original = dict(second)
+        source = self.stage / first["file"]
+        for kind in ("same_source", "case_alias", "byte_copy"):
+            with self.subTest(kind=kind):
+                second.update(original)
+                if kind == "same_source":
+                    second.update(file=first["file"], sha256=first["sha256"])
+                elif kind == "case_alias":
+                    alias = self.stage / first["file"].upper()
+                    if not alias.exists():
+                        alias.write_bytes((self.stage / original["file"]).read_bytes())
+                    second.update(file=alias.name, sha256=pc.sha256_file(alias))
+                else:
+                    duplicate = self.stage / "duplicate.bin"
+                    duplicate.write_bytes(source.read_bytes())
+                    second.update(file=duplicate.name, sha256=first["sha256"].upper())
+                self.write_manifest()
+                error = "duplicate staged artifact " + ("SHA-256" if kind == "byte_copy" else "source")
+                with self.assertRaisesRegex(ValueError, error):
+                    pc.artifact_bytes(self.manifest)
+                with self.assertRaisesRegex(ValueError, error):
+                    self.build()
+                _, _, bundle, path = self.bundle_fixture()
+                path.write_text(json.dumps(bundle), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, error):
+                    pc.verify_bundle(self.repo, path, lambda _: self.fail("APK inspection must not run"))
+                self.assertEqual(list(self.out.iterdir()), [])
+
+    def test_stage_rejects_hardlinked_roles(self):
+        first, second = [r for r in self.records if r["path"].endswith(".dll")][:2]
+        source = self.stage / first["file"]
+        linked = self.stage / "linked.bin"
+        try:
+            os.link(source, linked)
+        except (OSError, NotImplementedError):
+            self.skipTest("hardlink unavailable")
+        self.assertTrue(source.samefile(linked))
+        second.update(file=linked.name, sha256=first["sha256"])
+        self.write_manifest()
+        # When stable inode metadata is unavailable the content fence still
+        # rejects a duplicate digest rather than treating it as another role.
+        error = "source" if source.stat().st_ino else "SHA-256"
+        with self.assertRaisesRegex(ValueError, "duplicate staged artifact " + error):
+            pc.artifact_bytes(self.manifest)
+
     def test_pe_header_sanity_accepts_complete_role_headers(self):
         # Stage aliases end in .bin, so role must follow the logical path.
         for record in self.records:
             with self.subTest(binary=record["path"]):
                 binary = self.stage / record["file"]
-                data = synthetic_pe(record["path"], directories=0)
+                data = synthetic_pe(record["path"], directories=0) + record["path"].encode("ascii")
                 binary.write_bytes(data)
                 record["sha256"] = hashlib.sha256(data).hexdigest()
         self.write_manifest()

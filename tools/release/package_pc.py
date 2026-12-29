@@ -145,17 +145,40 @@ def artifact_bytes(manifest_path: Path) -> dict[str, bytes]:
     if not isinstance(raw, dict) or set(raw) != {"artifacts"} or not isinstance(raw["artifacts"], list):
         raise ValueError("invalid stage manifest")
     files: dict[str, bytes] = {}
+    sources: set[str] = set()
+    identities: set[tuple[int, int]] = set()
+    digests: set[str] = set()
     for entry in raw["artifacts"]:
         if not isinstance(entry, dict) or set(entry) != {"path", "file", "sha256"}:
             raise ValueError("invalid artifact entry")
         name, file, digest = entry["path"], entry["file"], entry["sha256"]
         if not isinstance(name, str) or name not in BINARIES or name in files or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", digest):
             raise ValueError("unknown/duplicate/unhashed binary")
-        data = inside(manifest_path.parent, file).read_bytes()
-        if not data or hashlib.sha256(data).hexdigest() != digest.lower():
+        source = inside(manifest_path.parent, file)
+        # Portable roles are separate binaries, not aliases of one staged
+        # file. The case-folded resolved path catches spelling aliases, and
+        # the opened file's identity catches hardlinks where the filesystem
+        # reports one. Neither is an atomic pathname/namespace guarantee.
+        source_key = str(source.resolve(strict=True)).casefold()
+        if source_key in sources:
+            raise ValueError("duplicate staged artifact source")
+        with source.open("rb") as stream:
+            info = os.fstat(stream.fileno())
+            identity = (info.st_dev, info.st_ino) if info.st_ino else None
+            if identity is not None and identity in identities:
+                raise ValueError("duplicate staged artifact source")
+            data = stream.read()
+        actual_digest = hashlib.sha256(data).hexdigest()
+        if not data or actual_digest != digest.lower():
             raise ValueError("staged artifact SHA-256 mismatch")
         if not valid_x64_pe_headers(data, name):
             raise ValueError("staged binary is not a Windows x64 PE")
+        if actual_digest in digests:
+            raise ValueError("duplicate staged artifact SHA-256")
+        sources.add(source_key)
+        if identity is not None:
+            identities.add(identity)
+        digests.add(actual_digest)
         files[name] = data
     if set(files) != BINARIES:
         raise ValueError("missing staged PC binary")
