@@ -213,16 +213,54 @@ enum Transport {
     Missing,
 }
 
-fn transport(reply: &Reply) -> Transport {
-    if reply.success && reply.text.lines().any(|line| line.trim() == "device") {
-        return Transport::Device;
-    }
-    match crate::adb_client::classify_failure(&reply.text) {
+fn rejected_transport(text: &str) -> Transport {
+    match crate::adb_client::classify_failure(text) {
         crate::adb_client::Rejection::Unauthorized=>Transport::Unauthorized,
         crate::adb_client::Rejection::Offline=>Transport::Offline,
         crate::adb_client::Rejection::Busy=>Transport::Busy,
         _=>Transport::Missing,
     }
+}
+
+fn transport(reply: &Reply) -> Transport {
+    if reply.success && reply.text.lines().any(|line| line.trim() == "device") {
+        return Transport::Device;
+    }
+    rejected_transport(&reply.text)
+}
+
+// A final health check after uncertain metadata requires an exact positive
+// response. A success exit code plus mixed/malformed output is not proof.
+fn revalidated_transport(reply: &Reply) -> Transport {
+    if reply.success && reply.text.trim() == "device" { Transport::Device }
+    else { rejected_transport(&reply.text) }
+}
+
+fn transport_failure_status(current: Transport) -> Option<Status> {
+    match current {
+        Transport::Unauthorized => Some(Status::Unauthorized),
+        Transport::Offline => Some(Status::Offline),
+        Transport::Busy => Some(Status::Unavailable("ADB host is busy".into())),
+        Transport::Missing => Some(Status::Waiting),
+        Transport::Device => None,
+    }
+}
+
+// CLI stderr is merged with stdout. Even a zero exit code cannot authorize
+// metadata if the same reply contains an explicit transport rejection.
+fn metadata_reply_ok(reply: &Reply, serial: &str) -> bool {
+    if !reply.success || rejected_transport(&reply.text) != Transport::Missing { return false; }
+    let named_missing = format!("device '{serial}' not found");
+    !reply.text.lines().any(|line| {
+        let line = line.trim().trim_end_matches('.');
+        let lowered = line.to_ascii_lowercase();
+        // Unknown ADB diagnostics mixed into stdout also make continuity
+        // uncertain; a final exact state can recover without old metadata.
+        lowered.starts_with("adb:") || lowered.starts_with("error:")
+            || line.eq_ignore_ascii_case("device not found")
+            || line.eq_ignore_ascii_case("no devices/emulators found")
+            || line.eq_ignore_ascii_case(&named_missing)
+    })
 }
 
 fn wireless_service(text: &str, ip: IpAddr) -> Option<(String, String)> {
@@ -256,6 +294,7 @@ fn probe_target(target: &Target, mut adb: impl FnMut(&[&str]) -> io::Result<Repl
     let get_state = ["-s", &target.serial, "get-state"];
     let result = (|| {
         let mut serial = target.serial.clone();
+        let mut wireless_binding = None;
         let mut current = transport(&adb(&get_state)?);
         if matches!(current, Transport::Missing | Transport::Offline) && target.ip.is_some() {
             // Prefer a paired, advertised TLS endpoint for bare IP input. A
@@ -264,6 +303,7 @@ fn probe_target(target: &Target, mut adb: impl FnMut(&[&str]) -> io::Result<Repl
                 .filter(|reply| reply.success)
                 .and_then(|reply| wireless_service(&reply.text, target.ip.unwrap())) } else { None };
             if let Some((service, endpoint)) = discovered {
+                wireless_binding = Some((service.clone(), endpoint.clone()));
                 serial = service;
                 current = transport(&adb(&["-s", &serial, "get-state"])?);
                 if matches!(current, Transport::Missing | Transport::Offline) {
@@ -294,31 +334,54 @@ fn probe_target(target: &Target, mut adb: impl FnMut(&[&str]) -> io::Result<Repl
                 };
             }
         }
-        Ok(match current {
-            Transport::Unauthorized => Status::Unauthorized,
-            Transport::Offline => Status::Offline,
-            Transport::Busy => Status::Unavailable("ADB host is busy".into()),
-            Transport::Missing => Status::Waiting,
-            Transport::Device => {
-                let (battery, charging) =
-                    adb(&["-s", &serial, "shell", "dumpsys", "battery"])
-                        .ok()
-                        .filter(|reply| reply.success)
-                        .map(|reply| parse_battery(&reply.text))
-                        .unwrap_or_default();
-                let control_ip = target.ip.or_else(|| {
-                    adb(&["-s", &serial, "shell", "ip", "-4", "addr", "show", "wlan0"])
-                        .ok().filter(|reply| reply.success)
-                        .and_then(|reply| parse_usb_wifi_ip(&reply.text))
-                });
-                Status::Connected {
-                    endpoint: serial,
-                    ip: target.ip,
-                    control_ip,
-                    battery,
-                    charging,
+        if let Some(failure) = transport_failure_status(current) { return Ok(failure); }
+        let mut uncertain = false;
+        let (mut battery, mut charging) = match adb(&["-s", &serial, "shell", "dumpsys", "battery"]) {
+            Ok(reply) if metadata_reply_ok(&reply, &serial) => parse_battery(&reply.text),
+            _ => { uncertain = true; (None, false) }
+        };
+        let mut control_ip = target.ip;
+        if target.ip.is_none() && !uncertain {
+            match adb(&["-s", &serial, "shell", "ip", "-4", "addr", "show", "wlan0"]) {
+                Ok(reply) if metadata_reply_ok(&reply, &serial) => control_ip = parse_usb_wifi_ip(&reply.text),
+                _ => uncertain = true,
+            }
+        }
+        // A missing value from a successful read does not prove a disconnect.
+        // A failed read (transport rejection or other uncertainty), however,
+        // breaks metadata continuity. Do not mix values across a possible
+        // reconnect, even if the exact endpoint subsequently responds again.
+        if uncertain {
+            battery = None;
+            charging = false;
+            control_ip = target.ip; // Configured Wi-Fi identity, not USB-derived metadata.
+        }
+        if uncertain || battery.is_none() || control_ip.is_none() {
+            // An mDNS serial is an alias, not a literal IP:port. Before
+            // accepting its recovery, re-prove the same selected mapping.
+            // No discovery fallback, connect, pairing or alternate endpoint.
+            if let Some((service, endpoint)) = wireless_binding.as_ref() {
+                if &serial == service {
+                    let reply = adb(&["mdns", "services"])?;
+                    let observed = if metadata_reply_ok(&reply, &serial) {
+                        target.ip.and_then(|ip| wireless_service(&reply.text, ip))
+                    } else { None };
+                    if !observed.as_ref().is_some_and(|(name, address)| name == service && address == endpoint) {
+                        return Ok(Status::Waiting);
+                    }
                 }
             }
+            let final_state = adb(&["-s", &serial, "get-state"])?;
+            if let Some(failure) = transport_failure_status(revalidated_transport(&final_state)) {
+                return Ok(failure);
+            }
+        }
+        Ok(Status::Connected {
+            endpoint: serial,
+            ip: target.ip,
+            control_ip,
+            battery,
+            charging,
         })
     })();
     result.unwrap_or_else(|e: io::Error| Status::Unavailable(e.to_string()))
@@ -558,6 +621,173 @@ mod tests {
         ]);
         assert_eq!(status,Status::Connected{endpoint:"ExactUSB".into(),ip:None,
             control_ip:Some("192.168.4.5".parse().unwrap()),battery:Some(75),charging:false});
+    }
+
+    #[test]
+    fn metadata_transport_loss_rechecks_only_exact_endpoint_and_preserves_final_denial() {
+        // Metadata can fail after an initially positive transport observation.
+        // No subsequent connect, discovery or different serial is permitted.
+        for (error, expected) in [
+            ("adb: error: device offline", Status::Offline),
+            ("error: device unauthorized", Status::Unauthorized),
+            ("error: device busy", Status::Unavailable("ADB host is busy".into())),
+            ("error: device not found", Status::Waiting),
+            ("error: device 'ExactUSB' not found", Status::Waiting),
+        ] {
+            assert_eq!(scripted("ExactUSB", &[
+                ("-s ExactUSB get-state", true, "device"),
+                ("-s ExactUSB shell dumpsys battery", false, error),
+                ("-s ExactUSB get-state", false, error),
+            ]), expected);
+        }
+        assert_eq!(scripted("192.0.2.6:38587", &[
+            ("-s 192.0.2.6:38587 get-state", true, "device"),
+            ("-s 192.0.2.6:38587 shell dumpsys battery", false, "error: device offline"),
+            ("-s 192.0.2.6:38587 get-state", false, "error: device offline"),
+        ]), Status::Offline);
+        // A contradictory successful reply must not publish parsed metadata.
+        assert_eq!(scripted("ExactUSB", &[
+            ("-s ExactUSB get-state", true, "device"),
+            ("-s ExactUSB shell dumpsys battery", true, "level: 75\nerror: device offline"),
+            ("-s ExactUSB get-state", true, "device\noffline"),
+        ]), Status::Offline);
+        assert_eq!(scripted("ExactUSB", &[
+            ("-s ExactUSB get-state", true, "device"),
+            ("-s ExactUSB shell dumpsys battery", false, "unknown command"),
+            ("-s ExactUSB get-state", true, "device\nunexpected suffix"),
+        ]), Status::Waiting);
+        assert_eq!(scripted("ExactUSB", &[
+            ("-s ExactUSB get-state", true, "device"),
+            ("-s ExactUSB shell dumpsys battery", true, "level: 75\nADB: error: closed"),
+            ("-s ExactUSB get-state", true, "device"),
+        ]), Status::Connected { endpoint: "ExactUSB".into(), ip: None,
+            control_ip: None, battery: None, charging: false });
+    }
+
+    #[test]
+    fn recovering_after_failed_metadata_drops_all_correlated_usb_values() {
+        // Battery was positively read, but WLAN transport then disappeared.
+        // Even positive revalidation cannot prove the old metadata survived.
+        assert_eq!(scripted("ExactUSB", &[
+            ("-s ExactUSB get-state", true, "device"),
+            ("-s ExactUSB shell dumpsys battery", true, "level: 75\nUSB powered: true"),
+            ("-s ExactUSB shell ip -4 addr show wlan0", false, "error: device offline"),
+            ("-s ExactUSB get-state", true, "device\r\n"),
+        ]), Status::Connected { endpoint: "ExactUSB".into(), ip: None,
+            control_ip: None, battery: None, charging: false });
+        // A failed shell utility may simply be unsupported. Revalidate exact
+        // transport, but don't mix a subsequent WLAN query into the old read.
+        assert_eq!(scripted("ExactUSB", &[
+            ("-s ExactUSB get-state", true, "device"),
+            ("-s ExactUSB shell dumpsys battery", false, "Permission denied"),
+            ("-s ExactUSB get-state", true, "device"),
+        ]), Status::Connected { endpoint: "ExactUSB".into(), ip: None,
+            control_ip: None, battery: None, charging: false });
+        // A configured literal Wi-Fi address is not USB-derived metadata.
+        let address = "192.0.2.6".parse().unwrap();
+        assert_eq!(scripted("192.0.2.6:38587", &[
+            ("-s 192.0.2.6:38587 get-state", true, "device"),
+            ("-s 192.0.2.6:38587 shell dumpsys battery", false, "error: device unauthorized"),
+            ("-s 192.0.2.6:38587 get-state", true, "device"),
+        ]), Status::Connected { endpoint: "192.0.2.6:38587".into(), ip: Some(address),
+            control_ip: Some(address), battery: None, charging: false });
+    }
+
+    #[test]
+    fn successful_but_unavailable_metadata_revalidates_without_inventing_values() {
+        // A USB phone with no unique WLAN address can still have a valid battery
+        // observation and a positively revalidated ADB transport.
+        assert_eq!(scripted("ExactUSB", &[
+            ("-s ExactUSB get-state", true, "device"),
+            ("-s ExactUSB shell dumpsys battery", true, "level: 42"),
+            ("-s ExactUSB shell ip -4 addr show wlan0", true, ""),
+            ("-s ExactUSB get-state", true, "device"),
+        ]), Status::Connected { endpoint: "ExactUSB".into(), ip: None,
+            control_ip: None, battery: Some(42), charging: false });
+        assert_eq!(scripted("ExactUSB", &[
+            ("-s ExactUSB get-state", true, "device"),
+            ("-s ExactUSB shell dumpsys battery", true, "unsupported battery field"),
+            ("-s ExactUSB shell ip -4 addr show wlan0", true, "inet 192.168.4.5/24"),
+            ("-s ExactUSB get-state", true, "device"),
+        ]), Status::Connected { endpoint: "ExactUSB".into(), ip: None,
+            control_ip: Some("192.168.4.5".parse().unwrap()), battery: None, charging: false });
+        // Even successful-but-unavailable metadata cannot retain a serial if
+        // the final state shows loss; previously read battery is discarded.
+        assert_eq!(scripted("ExactUSB", &[
+            ("-s ExactUSB get-state", true, "device"),
+            ("-s ExactUSB shell dumpsys battery", true, "level: 42"),
+            ("-s ExactUSB shell ip -4 addr show wlan0", true, ""),
+            ("-s ExactUSB get-state", false, "offline"),
+        ]), Status::Offline);
+    }
+
+    #[test]
+    fn metadata_recovery_does_not_restore_stale_wireless_alias() {
+        let original = "adb-phone _adb-tls-connect._tcp. 192.0.2.6:38587";
+        let changed = "adb-phone _adb-tls-connect._tcp. 192.0.2.6:39501";
+        let moved = "adb-phone _adb-tls-connect._tcp. 192.0.2.60:38587";
+        let renamed = "adb-other _adb-tls-connect._tcp. 192.0.2.6:38587";
+        for rows in [changed, moved, renamed, ""] {
+            assert_eq!(scripted("192.0.2.6", &[
+                ("-s 192.0.2.6:5555 get-state", false, "not found"),
+                ("mdns services", true, original),
+                ("-s adb-phone._adb-tls-connect._tcp get-state", true, "device"),
+                ("-s adb-phone._adb-tls-connect._tcp shell dumpsys battery", false, "error: device offline"),
+                ("mdns services", true, rows),
+            ]), Status::Waiting);
+        }
+        let ambiguous = format!("{original}\n{changed}");
+        let contradictory = format!("{original}\nadb: error: service discovery failed");
+        for rows in [&ambiguous, &contradictory] {
+            assert_eq!(scripted("192.0.2.6", &[
+                ("-s 192.0.2.6:5555 get-state", false, "not found"),
+                ("mdns services", true, original),
+                ("-s adb-phone._adb-tls-connect._tcp get-state", true, "device"),
+                ("-s adb-phone._adb-tls-connect._tcp shell dumpsys battery", false, "error: device offline"),
+                ("mdns services", true, rows),
+            ]), Status::Waiting);
+        }
+        let address = "192.0.2.6".parse().unwrap();
+        assert_eq!(scripted("192.0.2.6", &[
+            ("-s 192.0.2.6:5555 get-state", false, "not found"),
+            ("mdns services", true, original),
+            ("-s adb-phone._adb-tls-connect._tcp get-state", true, "device"),
+            ("-s adb-phone._adb-tls-connect._tcp shell dumpsys battery", false, "error: device offline"),
+            ("mdns services", true, original),
+            ("-s adb-phone._adb-tls-connect._tcp get-state", true, "device"),
+        ]), Status::Connected { endpoint: "adb-phone._adb-tls-connect._tcp".into(),
+            ip: Some(address), control_ip: Some(address), battery: None, charging: false });
+    }
+
+    #[test]
+    fn metadata_io_error_rechecks_exact_endpoint_and_never_uses_old_values() {
+        let mut calls = 0;
+        let status = probe_target(&Target::parse("ExactUSB").unwrap(), |args| {
+            calls += 1;
+            match calls {
+                1 => { assert_eq!(args, ["-s", "ExactUSB", "get-state"]); Ok(Reply{success:true,text:"device".into()}) }
+                2 => { assert_eq!(args, ["-s", "ExactUSB", "shell", "dumpsys", "battery"]); Ok(Reply{success:true,text:"level: 75".into()}) }
+                3 => { assert_eq!(args, ["-s", "ExactUSB", "shell", "ip", "-4", "addr", "show", "wlan0"]); Err(io::Error::new(io::ErrorKind::TimedOut,"synthetic timeout")) }
+                4 => { assert_eq!(args, ["-s", "ExactUSB", "get-state"]); Ok(Reply{success:true,text:"device".into()}) }
+                _ => panic!("unexpected ADB call"),
+            }
+        });
+        assert_eq!(calls, 4);
+        assert_eq!(status, Status::Connected { endpoint: "ExactUSB".into(), ip: None,
+            control_ip: None, battery: None, charging: false });
+        // A final state I/O failure is unavailable, not a Connected snapshot.
+        let mut calls = 0;
+        let status = probe_target(&Target::parse("ExactUSB").unwrap(), |args| {
+            calls += 1;
+            match calls {
+                1 => { assert_eq!(args, ["-s", "ExactUSB", "get-state"]); Ok(Reply{success:true,text:"device".into()}) }
+                2 => { assert_eq!(args, ["-s", "ExactUSB", "shell", "dumpsys", "battery"]); Err(io::Error::new(io::ErrorKind::TimedOut,"synthetic timeout")) }
+                3 => { assert_eq!(args, ["-s", "ExactUSB", "get-state"]); Err(io::Error::new(io::ErrorKind::TimedOut,"synthetic final timeout")) }
+                _ => panic!("unexpected ADB call"),
+            }
+        });
+        assert_eq!(calls, 3);
+        assert_eq!(status, Status::Unavailable("synthetic final timeout".into()));
     }
 
     #[test]
