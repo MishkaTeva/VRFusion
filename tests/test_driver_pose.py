@@ -2486,6 +2486,69 @@ int main(){
 '''
 
 
+coupled_hands_fixture = r'''
+#include <atomic>
+#include <cassert>
+#include <cmath>
+#include <cstdint>
+#include "coupled_hands_guard.h"
+enum TrackingState { NUI_SKELETON_POSITION_NOT_TRACKED, NUI_SKELETON_POSITION_INFERRED, NUI_SKELETON_POSITION_TRACKED };
+struct Rot { double w=1,x=0,y=0,z=0; };
+struct Call {
+    float x=0,y=0,z=0;bool inferred=false;int updates=0,holds=0,resets=0;
+    void UpdatePose(float a,float b,float c,float,float,float,float,bool i){x=a;y=b;z=c;inferred=i;++updates;}
+    void ResetPose(float a,float b,float c,float,float,float,float){x=a;y=b;z=c;inferred=false;++resets;}
+    void InvalidatePoseBaseline(){++resets;}
+    void HoldPoseZeroVel(){++holds;}
+};
+static Call left{},right{};
+static Call* g_ctrlLeft=&left;static Call* g_ctrlRight=&right;
+static std::atomic<bool> g_optInCoupledHandsGuard{false};
+static vrfusion_fbt::CoupledHandsGuard coupledHandsGuard;
+static uint64_t fixtureTick=0;
+static uint64_t GetTickCount64(){return fixtureTick;}
+static bool KinectObservationFresh(uint64_t at,uint64_t now,uint64_t ttl){return now>=at&&now-at<ttl;}
+static void Sample(uint64_t skeletonSampleMs,TrackingState st_lhand,TrackingState st_rhand,float lhx,float rhx,
+                   bool guardRoomStable=true,bool frameFlipped=false,uint64_t delay=0){
+    fixtureTick=skeletonSampleMs+delay;
+    float lhy=1.2f,lhz=-.3f,rhy=1.2f,rhz=-.3f;
+    Rot lrot{},rrot{};
+''' + section("bool ctrlLeftInferred =", "// Physical tracked points only") + r'''
+}
+static bool near(float a,float b){return std::fabs(a-b)<1e-5f;}
+int main(){
+    Sample(100,NUI_SKELETON_POSITION_TRACKED,NUI_SKELETON_POSITION_TRACKED,-.05f,.05f);
+    Sample(133,NUI_SKELETON_POSITION_TRACKED,NUI_SKELETON_POSITION_INFERRED,-.04f,.01f);
+    assert(left.x==-.04f&&!left.inferred&&right.x==.01f&&right.inferred); // opt-in off
+    g_optInCoupledHandsGuard=true;
+    Sample(200,NUI_SKELETON_POSITION_TRACKED,NUI_SKELETON_POSITION_TRACKED,-.05f,.05f);
+    assert(!left.inferred&&!right.inferred&&left.x==-.05f&&right.x==.05f);
+    Sample(233,NUI_SKELETON_POSITION_TRACKED,NUI_SKELETON_POSITION_INFERRED,-.04f,.01f);
+    assert(left.x==-.04f&&!left.inferred&&left.y==1.2f&&left.z==-.3f);
+    assert(near(right.x,.0475f)&&right.inferred);
+    Sample(266,NUI_SKELETON_POSITION_INFERRED,NUI_SKELETON_POSITION_TRACKED,-.01f,.04f);
+    assert(right.x==.04f&&!right.inferred&&right.y==1.2f&&right.z==-.3f);
+    assert(near(left.x,-.0475f)&&left.inferred);
+    Sample(299,NUI_SKELETON_POSITION_INFERRED,NUI_SKELETON_POSITION_INFERRED,-.001f,.001f);
+    assert(left.inferred&&right.inferred&&near(left.x,-.03775f)&&near(right.x,.03775f));
+    Sample(449,NUI_SKELETON_POSITION_TRACKED,NUI_SKELETON_POSITION_INFERRED,-.04f,.01f);
+    assert(left.x==-.04f&&!left.inferred&&near(right.x,.0475f));
+    Sample(450,NUI_SKELETON_POSITION_TRACKED,NUI_SKELETON_POSITION_INFERRED,-.04f,.01f);
+    assert(left.x==-.04f&&!left.inferred&&right.x==.01f&&right.inferred);
+    Sample(500,NUI_SKELETON_POSITION_TRACKED,NUI_SKELETON_POSITION_TRACKED,-.05f,.05f);
+    Sample(533,NUI_SKELETON_POSITION_TRACKED,NUI_SKELETON_POSITION_INFERRED,-.04f,.01f,false);
+    assert(left.x==-.04f&&!left.inferred&&right.x==.01f&&right.inferred);
+    Sample(566,NUI_SKELETON_POSITION_TRACKED,NUI_SKELETON_POSITION_INFERRED,-.04f,.01f);
+    assert(right.x==.01f); // room reset retired prior anchor
+    Sample(600,NUI_SKELETON_POSITION_TRACKED,NUI_SKELETON_POSITION_TRACKED,-.05f,.05f);
+    Sample(633,NUI_SKELETON_POSITION_TRACKED,NUI_SKELETON_POSITION_INFERRED,-.04f,.01f,true,false,100);
+    assert(left.x==-.04f&&!left.inferred&&right.x==.01f&&right.inferred);
+    Sample(666,NUI_SKELETON_POSITION_TRACKED,NUI_SKELETON_POSITION_NOT_TRACKED,-.04f,.01f);
+    assert(right.holds==1&&left.x==-.04f&&!left.inferred);
+}
+'''
+
+
 class DriverPoseTests(unittest.TestCase):
     def test_gamepad_request_generation_ownership(self):
         compiler = os.environ.get("CXX") or next(
@@ -2818,6 +2881,24 @@ class DriverPoseTests(unittest.TestCase):
         self.assertIn("ChairFootGrounded(tracked(st_lfoot),pointOf(lfoot).y-heightOffset)",src)
         self.assertIn("ChairFootGrounded(tracked(st_rfoot),pointOf(rfoot).y-heightOffset)",src)
         self.assertIn("shCP2.x - rawPelvisP2.x",src)
+
+    def test_isolated_coupled_hands_callsite(self):
+        compiler = os.environ.get("CXX") or next(
+            (path for name in ("g++", "clang++", "cl") if (path := shutil.which(name))), None)
+        if compiler is None:
+            self.skipTest("C++17 compiler required")
+        msvc = Path(compiler).stem.lower() in ("cl", "clang-cl")
+        with tempfile.TemporaryDirectory(prefix="vrfusion-coupled-hands-") as temp:
+            path = Path(temp)
+            source = path / "coupled-fixture.cpp"
+            source.write_text(coupled_hands_fixture, encoding="utf-8")
+            binary = path / ("coupled-fixture.exe" if os.name == "nt" else "coupled-fixture")
+            if msvc:
+                flags = ["/nologo", "/W4", "/WX", "/std:c++17", "/EHsc", "/utf-8", "/O2", f"/I{root / 'driver_vrfusion/src'}", str(source), f"/Fe:{binary}"]
+            else:
+                flags = ["-std=c++17", "-Wall", "-Wextra", "-Werror", "-pedantic", "-O2", "-I", str(root / "driver_vrfusion/src"), str(source), "-o", str(binary)]
+            subprocess.run([compiler, *flags], cwd=path, check=True)
+            subprocess.run([binary], cwd=path, check=True)
 
     def test_isolated_driver_pose(self):
         compiler = os.environ.get("CXX") or next(

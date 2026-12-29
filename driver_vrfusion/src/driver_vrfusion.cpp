@@ -3867,13 +3867,20 @@ static void KinectThread() {
                             const auto hout = coupledHandsGuard.Observe(hin);
                             if (hout.isFresh && hout.coupled &&
                                 KinectObservationFresh(skeletonSampleMs,GetTickCount64(),100)) {
-                                lhx = static_cast<float>(hout.left.x);
-                                lhy = static_cast<float>(hout.left.y);
-                                lhz = static_cast<float>(hout.left.z);
-                                rhx = static_cast<float>(hout.right.x);
-                                rhy = static_cast<float>(hout.right.y);
-                                rhz = static_cast<float>(hout.right.z);
-                                if (hout.isSynthetic) { ctrlLeftInferred = true; ctrlRightInferred = true; }
+                                // A coupled output may synthesize only one hand. Preserve
+                                // the SDK-tracked counterpart's coordinates and provenance.
+                                if (hout.leftSynthetic && !hin.leftConfident) {
+                                    lhx = static_cast<float>(hout.left.x);
+                                    lhy = static_cast<float>(hout.left.y);
+                                    lhz = static_cast<float>(hout.left.z);
+                                    ctrlLeftInferred = true;
+                                }
+                                if (hout.rightSynthetic && !hin.rightConfident) {
+                                    rhx = static_cast<float>(hout.right.x);
+                                    rhy = static_cast<float>(hout.right.y);
+                                    rhz = static_cast<float>(hout.right.z);
+                                    ctrlRightInferred = true;
+                                }
                             }
                         } else {
                             coupledHandsGuard.Reset();
