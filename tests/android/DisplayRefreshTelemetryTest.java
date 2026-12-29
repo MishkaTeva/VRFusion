@@ -8,7 +8,56 @@ public final class DisplayRefreshTelemetryTest {
             throw new AssertionError("Expected " + expected + ", got " + actual);
     }
 
+    private static void check(boolean ok,String message){if(!ok)throw new AssertionError(message);}
+    private static void localSnapshot(){
+        DisplayRefreshTelemetry.LocalMode active=new DisplayRefreshTelemetry.LocalMode(1,1080,2400,59.94f);
+        DisplayRefreshTelemetry.LocalMode same=new DisplayRefreshTelemetry.LocalMode(1,1080,2400,59.94f);
+        DisplayRefreshTelemetry.LocalMode fast=new DisplayRefreshTelemetry.LocalMode(2,1080,2400,119.88f);
+        DisplayRefreshTelemetry.LocalMode higherOther=new DisplayRefreshTelemetry.LocalMode(3,1440,3200,165f);
+        DisplayRefreshTelemetry.LocalMode[] modes={same,fast,higherOther};
+        DisplayRefreshTelemetry.LocalSample sample=DisplayRefreshTelemetry.LocalSample.observed(active,same,modes,true,true,100,150);
+        check(sample.mode==active&&sample.mode.width==1080&&sample.mode.height==2400,"exact physical portrait mode");
+        equal("59.94",sample.actualHzText());equal("119.88",sample.maximumHzText());
+        check(sample.saverAndBelowMax(),"co-observed saver and below maximum");
+        check(sample.currentAt(149).mode==null&&sample.currentAt(150)==sample&&sample.currentAt(5099)==sample,"callback age from start and finish");
+        check(sample.currentAt(5100).mode==null&&sample.currentAt(5100).powerSave==null,"snapshot expiry");
+        sample=DisplayRefreshTelemetry.LocalSample.observed(active,same,modes,true,false,100,150);
+        check(sample.mode==active&&sample.maximumHz==119.88f&&sample.powerSave==null&&!sample.saverAndBelowMax(),"unstable saver unknown");
+        sample=DisplayRefreshTelemetry.LocalSample.observed(active,same,modes,false,false,100,150);
+        check(Boolean.FALSE.equals(sample.powerSave)&&!sample.saverAndBelowMax(),"saver off separate known");
+        sample=DisplayRefreshTelemetry.LocalSample.observed(fast,fast,modes,true,true,100,150);
+        check(!sample.saverAndBelowMax(),"saver on alone not below maximum");
+        for(DisplayRefreshTelemetry.LocalMode changed:new DisplayRefreshTelemetry.LocalMode[]{null,fast,
+                new DisplayRefreshTelemetry.LocalMode(1,1080,2400,60f),new DisplayRefreshTelemetry.LocalMode(1,2400,1080,59.94f),
+                new DisplayRefreshTelemetry.LocalMode(9,1080,2400,59.94f)}){
+            sample=DisplayRefreshTelemetry.LocalSample.observed(active,changed,modes,true,true,100,150);
+            check(sample.mode==null&&sample.maximumHz==null&&Boolean.TRUE.equals(sample.powerSave)&&!sample.saverAndBelowMax(),"changed mode unknown, saver independent");
+        }
+        for(DisplayRefreshTelemetry.LocalMode bad:new DisplayRefreshTelemetry.LocalMode[]{null,new DisplayRefreshTelemetry.LocalMode(0,1080,2400,59.94f),
+                new DisplayRefreshTelemetry.LocalMode(1,0,2400,59.94f),new DisplayRefreshTelemetry.LocalMode(1,1080,16385,59.94f),
+                new DisplayRefreshTelemetry.LocalMode(1,1080,2400,Float.NaN),new DisplayRefreshTelemetry.LocalMode(1,1080,2400,Float.POSITIVE_INFINITY)}){
+            sample=DisplayRefreshTelemetry.LocalSample.observed(bad,bad,modes,null,null,100,150);
+            check(sample.mode==null&&sample.maximumHz==null&&sample.powerSave==null,"invalid active mode");
+        }
+        for(DisplayRefreshTelemetry.LocalMode[] badList:new DisplayRefreshTelemetry.LocalMode[][]{null,{}, {fast,higherOther},
+                {same,fast,new DisplayRefreshTelemetry.LocalMode(1,1080,2400,120f)}, {same,fast,null},
+                {same,fast,new DisplayRefreshTelemetry.LocalMode(3,1080,2400,Float.POSITIVE_INFINITY)}}){
+            sample=DisplayRefreshTelemetry.LocalSample.observed(active,same,badList,true,true,100,150);
+            check(sample.mode==active&&sample.maximumHz==null&&!sample.saverAndBelowMax(),"incomplete/conflicting capabilities cannot prove a max");
+        }
+        sample=DisplayRefreshTelemetry.LocalSample.observed(active,same,modes,true,true,100,5100);
+        check(sample.mode==null&&sample.powerSave==null,"slow read invalid");
+        sample=DisplayRefreshTelemetry.LocalSample.observed(active,same,modes,true,true,100,99);
+        check(sample.mode==null&&sample.powerSave==null,"clock rollback invalid");
+        for(float rate:new float[]{60f,90f,48.25f,120f,144f}){
+            DisplayRefreshTelemetry.LocalMode mode=new DisplayRefreshTelemetry.LocalMode(5,1080,2400,rate);
+            sample=DisplayRefreshTelemetry.LocalSample.observed(mode,mode,new DisplayRefreshTelemetry.LocalMode[]{mode},null,null,0,0);
+            check(sample.mode.hz==rate&&sample.maximumHz==rate&&!sample.saverAndBelowMax(),"no fixed whitelist");
+        }
+    }
+
     public static void main(String[] args) {
+        localSnapshot();
         DisplayRefreshTelemetry.TimedCache<String> cache=new DisplayRefreshTelemetry.TimedCache<>(1000);
         equal("60",cache.get(()->100L,()->"60"));
         equal("60",cache.get(()->1099L,()->"120"));

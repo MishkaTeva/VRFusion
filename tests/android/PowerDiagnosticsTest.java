@@ -51,6 +51,13 @@ public final class PowerDiagnosticsTest {
             for(int i=0;i<4;i++)check(l5Lines[i].endsWith(": "+l5Fields[i]));
             String hint=resource(directory,"power_l5_hint");
             check(hint.contains(en?"not proof":"не доказательство")&&hint.contains(en?"No settings changed":"Настройки не изменены"));
+            String display=resource(directory,"power_display_result").replace("\\n","\n");
+            String[] displayLines=String.format(locale,display,"PIXELS","ACTUAL","MAX","SAVER").split("\n",-1);
+            check(displayLines.length==5);
+            for(int i=1;i<5;i++)check(displayLines[i].endsWith(": "+new String[]{"PIXELS","ACTUAL","MAX","SAVER"}[i-1]));
+            check(String.format(locale,resource(directory,"power_display_rate"),"59.94").startsWith("59.94 "));
+            check(String.format(locale,resource(directory,"power_display_size"),1080,2400).contains("1080 × 2400"));
+            check(resource(directory,"power_display_saver_correlation").contains(en?"Cause is not established":"Причина не установлена"));
             for(String key:new String[]{"wifi_no_service","wifi_idle","wifi_acquired","wifi_unavailable","wifi_uncertain","wifi_held","wifi_not_held","standby_active","standby_working","standby_frequent","standby_rare","standby_restricted","exemption_yes","exemption_no"})
                 check(!resource(directory,"power_"+key).isEmpty());
             for (String state : new String[]{"wait", "pending", "normal", "warm", "hot", "critical", "os_critical"})
@@ -130,6 +137,11 @@ public final class PowerDiagnosticsTest {
         check(environment.currentAt(99).standby==PowerDiagnostics.Standby.UNKNOWN&&environment.currentAt(5100).exemption==PowerDiagnostics.BatteryExemption.UNKNOWN);
         check(environment.currentAt(5100).wifi.service==BestEffortWifiLock.ServicePresence.UNKNOWN);
         check(zero.environment.wifi.service==BestEffortWifiLock.ServicePresence.UNKNOWN&&zero.environment.exemption==PowerDiagnostics.BatteryExemption.UNKNOWN);
+        check(zero.display.mode==null&&zero.display.powerSave==null);
+        DisplayRefreshTelemetry.LocalMode mode=new DisplayRefreshTelemetry.LocalMode(1,1080,2400,90f);
+        DisplayRefreshTelemetry.LocalSample display=DisplayRefreshTelemetry.LocalSample.observed(mode,mode,new DisplayRefreshTelemetry.LocalMode[]{mode},false,false,10,20);
+        PowerDiagnostics.Sample withDisplay=new PowerDiagnostics.Sample(420,4000,1,null,null,null,null,1,true,environment,display);
+        check(withDisplay.display==display&&withDisplay.display.currentAt(20)==display&&withDisplay.display.currentAt(5010).mode==null);
         PowerDiagnostics.ReadGate gate = new PowerDiagnostics.ReadGate();
         check(!gate.reserve(-1L));
         check(gate.reserve(1000L));

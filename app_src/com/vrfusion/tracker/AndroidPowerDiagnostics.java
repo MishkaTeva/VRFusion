@@ -3,6 +3,8 @@ package com.vrfusion.tracker;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.hardware.display.DisplayManager;
+import android.view.Display;
 import android.os.BatteryManager;
 import android.os.Build;
 import android.os.PowerManager;
@@ -61,7 +63,7 @@ final class AndroidPowerDiagnostics {
         }
         // Keep the oldest read time: a slow system call or UI handoff cannot label stale data fresh.
         return new PowerDiagnostics.Sample(temp, voltage, current, plug, charge, thermal,
-                headroom, startedAt, advisoryFresh, readLocalEnvironment(context));
+                headroom, startedAt, advisoryFresh, readLocalEnvironment(context),readLocalDisplay(context));
     }
 
     /** Own app only, on the same explicit snapshot worker; no policy writes. */
@@ -82,6 +84,50 @@ final class AndroidPowerDiagnostics {
             }catch(RuntimeException unavailable){}
         }
         return new PowerDiagnostics.LocalEnvironment(wifi,standby,exemption,started);
+    }
+
+    /** Android default display mode only, sampled once on the same explicit worker.
+     * Compare complete observations around support enumeration. No requested mode or UI px. */
+    private static DisplayRefreshTelemetry.LocalSample readLocalDisplay(Context context){
+        long start=SystemClock.elapsedRealtime();
+        PowerManager power=null;DisplayManager manager=null;
+        try{power=context.getSystemService(PowerManager.class);}catch(RuntimeException unavailable){}
+        try{manager=context.getSystemService(DisplayManager.class);}catch(RuntimeException unavailable){}
+        Boolean saverBefore=readSaver(power);
+        DisplayRefreshTelemetry.LocalMode before=null,after=null;
+        DisplayRefreshTelemetry.LocalMode[] modes=null;
+        try{
+            Display first=manager==null?null:manager.getDisplay(Display.DEFAULT_DISPLAY);
+            int state=first==null?Display.STATE_UNKNOWN:first.getState();
+            before=readActiveMode(first,power,state);
+            if(before!=null){
+                try{
+                    Display.Mode[] supported=first.getSupportedModes();
+                    if(supported!=null&&supported.length>0&&supported.length<=256){
+                        modes=new DisplayRefreshTelemetry.LocalMode[supported.length];
+                        for(int i=0;i<supported.length;i++)modes[i]=localMode(supported[i]);
+                    }
+                }catch(RuntimeException unavailable){modes=null;}
+                Display last=manager.getDisplay(Display.DEFAULT_DISPLAY);
+                if(last!=null&&last.getState()==state)after=readActiveMode(last,power,state);
+            }
+        }catch(RuntimeException unavailable){after=null;}
+        Boolean saverAfter=readSaver(power);
+        return DisplayRefreshTelemetry.LocalSample.observed(before,after,modes,saverBefore,saverAfter,
+                start,SystemClock.elapsedRealtime());
+    }
+    private static Boolean readSaver(PowerManager power){
+        try{return power==null?null:power.isPowerSaveMode();}catch(RuntimeException unavailable){return null;}
+    }
+    private static DisplayRefreshTelemetry.LocalMode localMode(Display.Mode mode){
+        return mode==null?null:new DisplayRefreshTelemetry.LocalMode(mode.getModeId(),mode.getPhysicalWidth(),
+                mode.getPhysicalHeight(),mode.getRefreshRate());
+    }
+    private static DisplayRefreshTelemetry.LocalMode readActiveMode(Display display,PowerManager power,int state){
+        if(display==null||display.getDisplayId()!=Display.DEFAULT_DISPLAY||!display.isValid()||power==null
+                ||!power.isInteractive()||(state!=Display.STATE_ON&&state!=Display.STATE_VR)||display.getState()!=state)return null;
+        DisplayRefreshTelemetry.LocalMode mode=localMode(display.getMode());
+        return mode!=null&&mode.valid()&&display.isValid()&&display.getState()==state&&power.isInteractive()?mode:null;
     }
 
     private static Plug plug(int value) {

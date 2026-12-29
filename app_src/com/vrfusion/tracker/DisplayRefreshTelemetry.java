@@ -91,6 +91,51 @@ final class DisplayRefreshTelemetry {
         return result.toString();
     }
 
+    /** One explicit local display observation. No polling, preference, or panel FPS claim. */
+    static final class LocalMode {
+        final int id,width,height;
+        final float hz;
+        LocalMode(int id,int width,int height,float hz){this.id=id;this.width=width;this.height=height;this.hz=hz;}
+        boolean valid(){return id>0&&width>0&&height>0&&width<=16384&&height<=16384&&validHz(hz)>0;}
+        boolean same(LocalMode other){return other!=null&&id==other.id&&width==other.width&&height==other.height
+                &&Float.floatToIntBits(hz)==Float.floatToIntBits(other.hz);}
+    }
+    static final class LocalSample {
+        static final long MAX_AGE_MS=5000;
+        final LocalMode mode;
+        final Float maximumHz;
+        final Boolean powerSave;
+        final long startedAt,finishedAt;
+        private LocalSample(LocalMode mode,Float maximumHz,Boolean powerSave,long startedAt,long finishedAt){
+            this.mode=mode;this.maximumHz=maximumHz;this.powerSave=powerSave;this.startedAt=startedAt;this.finishedAt=finishedAt;
+        }
+        static LocalSample unknown(){return new LocalSample(null,null,null,-1,-1);}
+        static LocalSample observed(LocalMode before,LocalMode after,LocalMode[] modes,
+                                    Boolean saverBefore,Boolean saverAfter,long start,long finish){
+            if(start<0||finish<start||finish-start>=MAX_AGE_MS)return unknown();
+            Boolean saver=saverBefore!=null&&saverBefore.equals(saverAfter)?saverBefore:null;
+            if(before==null||!before.valid()||!before.same(after))return new LocalSample(null,null,saver,start,finish);
+            Float max=null;
+            if(modes!=null&&modes.length>0&&modes.length<=256){
+                boolean found=false,complete=true;float candidate=0f;
+                for(int i=0;i<modes.length;i++){
+                    LocalMode m=modes[i];
+                    if(m==null||!m.valid()){complete=false;break;}
+                    for(int j=0;j<i;j++)if(m.id==modes[j].id){complete=false;break;}
+                    if(!complete)break;
+                    if(m.same(before))found=true;
+                    candidate=includeMode(candidate,before.width,before.height,m.width,m.height,m.hz);
+                }
+                if(found&&complete&&candidate>=before.hz)max=candidate;
+            }
+            return new LocalSample(before,max,saver,start,finish);
+        }
+        LocalSample currentAt(long now){return startedAt>=0&&now>=finishedAt&&now-startedAt<MAX_AGE_MS?this:unknown();}
+        String actualHzText(){return mode==null?null:decimalHz(mode.hz);}
+        String maximumHzText(){return maximumHz==null?null:decimalHz(maximumHz);}
+        boolean saverAndBelowMax(){return mode!=null&&maximumHz!=null&&Boolean.TRUE.equals(powerSave)&&mode.hz<maximumHz;}
+    }
+
     /** Report the active physical mode exactly as Android gives it, not logical UI dimensions.
      * Both fields are atomic: invalid or unavailable dimensions are omitted as a pair. */
     static String physicalSizeFields(int width, int height) {

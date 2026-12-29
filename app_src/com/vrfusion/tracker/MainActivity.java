@@ -2063,7 +2063,9 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         // The Settings window, not the underlying Activity, must own focus.
         // Opening its own dialog naturally removes the Activity's focus.
         android.view.ViewTreeObserver.OnWindowFocusChangeListener gyroFocus = hasFocus -> {
-            if(!hasFocus&&settingsPanel==panel&&settingsDialog==dialog)panel.clearPowerDecoderObservation();
+            if(!hasFocus&&settingsPanel==panel&&settingsDialog==dialog){
+                panel.clearPowerDecoderObservation();panel.clearPowerDisplayObservation();
+            }
             if (!hasFocus && settingsDialog == dialog && settingsPanel == panel)
                 cancelLocalProximityDiagnostic();
             if (!hasFocus && settingsDialog == dialog && settingsPanel == panel) {
@@ -2077,6 +2079,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             panel.clearCodecDoctorView();
             panel.hideAlignment();
             panel.clearPowerDecoderObservation();
+            panel.clearPowerDisplayObservation();
             if (settingsDialog == dialog && settingsPanel == panel) cancelLocalProximityDiagnostic();
             else panel.clearProximityView();
             if (settingsDialog == dialog) {
@@ -2220,7 +2223,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         private boolean alignmentVisible;
         private DecoderActivity.LocalObservation powerDecoderScope;
         private VideoWorker powerDecoderWorker;
-        final TextView powerDecoderReport;
+        final TextView powerDecoderReport,powerDisplayReport;
+        private Object powerDisplayScope;
         private Surface alignmentSurface;
         private SurfaceHolder alignmentHolder;
         private int alignmentRootWidth, alignmentRootHeight, alignmentPreviewWidth, alignmentPreviewHeight;
@@ -2402,9 +2406,11 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             TextView powerReport = label("", 12, UI_MUTED, false);
             final ThermalAdvisoryWindow thermalAdvice = new ThermalAdvisoryWindow();
             powerDecoderReport=label(text(R.string.power_decoder_unknown),12,UI_MUTED,false);
+            powerDisplayReport=label(formatLocalDisplay(DisplayRefreshTelemetry.LocalSample.unknown()),12,UI_MUTED,false);
             controls.addView(readPower, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT));
             controls.addView(powerReport);
+            controls.addView(powerDisplayReport);
             controls.addView(powerDecoderReport);
             addHint(controls,R.string.power_decoder_hint);
             addHint(controls, R.string.power_diagnostics_hint);
@@ -2416,6 +2422,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
                     return;
                 }
                 final DecoderActivity.LocalObservation observation=beginPowerDecoderObservation();
+                final Object displayRead=beginPowerDisplayObservation();
                 readPower.setEnabled(false);
                 powerReport.setText(text(R.string.power_diagnostics_busy));
                 try {
@@ -2434,6 +2441,12 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
                             if (settingsPanel != this || !dialog.isShowing() || isFinishing() || isDestroyed()) return;
                             powerReport.setText(formatPowerDiagnostics(sample,
                                     thermalAdvice.observe(sample, SystemClock.elapsedRealtime())));
+                            if(displayRead!=null&&powerDisplayScope==displayRead){
+                                if(powerDisplayAllowed()){
+                                    powerDisplayScope=null;
+                                    setTextIfChanged(powerDisplayReport,formatLocalDisplay(sample.display.currentAt(SystemClock.elapsedRealtime())));
+                                }else clearPowerDisplayObservation();
+                            }
                             if(observation!=null&&powerDecoderScope==observation){
                                 observation.powerRead(sample.sampledAtMs,SystemClock.elapsedRealtime());
                                 reconcilePowerDecoderObservation();
@@ -2447,6 +2460,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
                     POWER_DIAGNOSTICS_ACTIVE.set(false);
                     powerReport.setText(text(R.string.power_unknown));
                     clearPowerDecoderObservation();
+                    clearPowerDisplayObservation();
                     readPower.setEnabled(true);
                 }
             });
@@ -2640,6 +2654,33 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
                     + formatLocalEnvironment(s.environment.currentAt(SystemClock.elapsedRealtime()));
         }
 
+        private boolean powerDisplayAllowed(){
+            Window window=dialog.getWindow();
+            return isAlive(MainActivity.this)&&videoResumed&&settingsPanel==this&&settingsDialog==dialog
+                    &&dialog.isShowing()&&window!=null&&window.getDecorView().getWindowVisibility()==View.VISIBLE
+                    &&window.getDecorView().hasWindowFocus()&&proximityInteractiveUnlocked()
+                    &&cameraDialog==null&&!CODEC_DOCTOR_FLIGHT.busy();
+        }
+        private Object beginPowerDisplayObservation(){
+            clearPowerDisplayObservation();
+            if(!powerDisplayAllowed())return null;
+            powerDisplayScope=new Object();return powerDisplayScope;
+        }
+        void clearPowerDisplayObservation(){
+            powerDisplayScope=null;
+            if(powerDisplayReport!=null)setTextIfChanged(powerDisplayReport,formatLocalDisplay(DisplayRefreshTelemetry.LocalSample.unknown()));
+        }
+
+        private String formatLocalDisplay(DisplayRefreshTelemetry.LocalSample sample){
+            String unknown=text(R.string.power_unknown);
+            String size=sample.mode==null?unknown:text(R.string.power_display_size,sample.mode.width,sample.mode.height);
+            String actual=sample.actualHzText()==null?unknown:text(R.string.power_display_rate,sample.actualHzText());
+            String maximum=sample.maximumHzText()==null?unknown:text(R.string.power_display_rate,sample.maximumHzText());
+            String saver=sample.powerSave==null?unknown:text(sample.powerSave?R.string.ui_toggle_on:R.string.ui_toggle_off);
+            String report=text(R.string.power_display_result,size,actual,maximum,saver);
+            return sample.saverAndBelowMax()?report+"\n"+text(R.string.power_display_saver_correlation):report;
+        }
+
         private String formatLocalEnvironment(PowerDiagnostics.LocalEnvironment sample){
             BestEffortWifiLock.Snapshot wifi=VRFusionService.currentLocalWifiLockSnapshot(sample.wifi);
             int lifecycle=R.string.power_unknown;
@@ -2743,6 +2784,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
 
         private void beginCodecDoctorReadback() {
             if(!codecDoctorCanBegin())return;
+            clearPowerDisplayObservation();
             clearCodecDoctorView();
             CodecDoctorScope scope=new CodecDoctorScope();
             codecDoctorScope=scope;
@@ -3314,6 +3356,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             previous.retireCableTurn();
             previous.clearStillnessDimmer();
             previous.clearVideoOutputNotice();
+            if(previous.settingsPanel!=null)previous.settingsPanel.clearPowerDisplayObservation();
             previous.cancelLocalCodecAdvertisement();
             previous.cancelGyroRestDiagnostic();
             previous.cancelLocalProximityDiagnostic();
@@ -3350,7 +3393,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
 
     @Override
     protected void onStop() {
-        if(settingsPanel!=null)settingsPanel.clearPowerDecoderObservation();
+        if(settingsPanel!=null){settingsPanel.clearPowerDecoderObservation();settingsPanel.clearPowerDisplayObservation();}
         setKeepScreenAwake(false);
         retireCableTurn();
         clearStillnessDimmer();
@@ -3393,7 +3436,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
 
     @Override
     protected void onPause() {
-        if(settingsPanel!=null)settingsPanel.clearPowerDecoderObservation();
+        if(settingsPanel!=null){settingsPanel.clearPowerDecoderObservation();settingsPanel.clearPowerDisplayObservation();}
         videoResumed = false;
         setKeepScreenAwake(false);
         retireCableTurn();
@@ -3417,6 +3460,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
 
     @Override
     protected void onDestroy() {
+        if(settingsPanel!=null)settingsPanel.clearPowerDisplayObservation();
         setKeepScreenAwake(false);
         retireCableTurn();
         clearStillnessDimmer();

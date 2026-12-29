@@ -197,6 +197,10 @@
     <string name="power_temperature_value">%1$.1f °C</string>
     <string name="power_voltage_value">%1$d mV</string>
     <string name="power_current_value">%1$+d (nominal µA, scale unverified)</string>
+    <string name="power_display_result">Default Android display at last read (not live):\nPhysical mode: %1$s\nReported refresh: %2$s\nAdvertised maximum at same resolution: %3$s\nBattery saver: %4$s</string>
+    <string name="power_display_size">%1$d × %2$d px</string>
+    <string name="power_display_rate">%1$s Hz</string>
+    <string name="power_display_saver_correlation">Battery saver was on and reported refresh was below the advertised maximum. Cause is not established; neither value is delivered FPS.</string>
     <string name="power_diagnostics_result">Battery temperature: %1$s\nBattery voltage: %2$s\nNet battery current: %3$s\nPower source: %4$s\nBattery status: %5$s\nAndroid thermal status: %6$s</string>
     <string name="profile_identity_title">Profile identity (local session)</string>
     <string name="profile_identity_allow">Allow sharing app-install ID</string>

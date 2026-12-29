@@ -46,6 +46,7 @@ final class PowerDiagnostics {
         final long sampledAtMs;
         final boolean advisoryFresh;
         final LocalEnvironment environment;
+        final DisplayRefreshTelemetry.LocalSample display;
 
         Sample(int temperatureTenthsC, int voltageMv, int currentRaw,
                Plug plug, Charge charge, Thermal thermal) {
@@ -59,7 +60,13 @@ final class PowerDiagnostics {
         }
         Sample(int temperatureTenthsC,int voltageMv,int currentRaw,Plug plug,Charge charge,Thermal thermal,
                Float headroom,long sampledAtMs,boolean advisoryFresh,LocalEnvironment environment){
+            this(temperatureTenthsC,voltageMv,currentRaw,plug,charge,thermal,headroom,sampledAtMs,advisoryFresh,environment,null);
+        }
+        Sample(int temperatureTenthsC,int voltageMv,int currentRaw,Plug plug,Charge charge,Thermal thermal,
+               Float headroom,long sampledAtMs,boolean advisoryFresh,LocalEnvironment environment,
+               DisplayRefreshTelemetry.LocalSample display){
             this.environment=environment!=null?environment:LocalEnvironment.unknown();
+            this.display=display!=null?display:DisplayRefreshTelemetry.LocalSample.unknown();
             this.sampledAtMs = sampledAtMs;
             this.advisoryFresh = advisoryFresh && sampledAtMs >= 0L;
             this.headroom = this.advisoryFresh && headroom != null && Float.isFinite(headroom)

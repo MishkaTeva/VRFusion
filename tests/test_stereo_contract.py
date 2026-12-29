@@ -112,6 +112,37 @@ class HudContractTest(unittest.TestCase):
             for write in ("startVideoReceiver(", "stopVideoReceiver(", "setRemote", "setParameters(", "send(", "applyDisplaySettings("):
                 self.assertNotIn(write, body)
 
+    def test_local_default_display_snapshot_is_explicit_scoped_read_only(self):
+        panel = java_block(self.java, r"\bSettingsPanel\(Dialog\s+dialog\)")
+        self.assertIn("readPower.setOnClickListener(v->{",panel)
+        self.assertIn("displayRead=beginPowerDisplayObservation();",panel)
+        self.assertIn("displayRead!=null&&powerDisplayScope==displayRead",panel)
+        self.assertIn("sample.display.currentAt(SystemClock.elapsedRealtime())",panel)
+        allowed=self.method("powerDisplayAllowed")
+        for gate in ("videoResumed","settingsPanel==this","settingsDialog==dialog","window.getDecorView().getWindowVisibility()==View.VISIBLE",
+                     "window.getDecorView().hasWindowFocus()","proximityInteractiveUnlocked()","!CODEC_DOCTOR_FLIGHT.busy()"):
+            self.assertIn(gate,allowed)
+        self.assertIn("powerDisplayScope=null;",self.method("clearPowerDisplayObservation"))
+        self.assertIn("panel.clearPowerDisplayObservation();",self.method("showSettingsDialog"))
+        for fn in ("onPause","onStop","onDestroy","beginCodecDoctorReadback"):
+            self.assertIn("clearPowerDisplayObservation();",self.method(fn))
+        self.assertIn("previous.settingsPanel.clearPowerDisplayObservation();",self.method("makeCurrentActivity"))
+        adapter=source(ANDROID.with_name("AndroidPowerDiagnostics.java"))
+        read=java_block(adapter,r"\bread\(Context\s+context\)")
+        self.assertIn("readLocalDisplay(context)",read)
+        display=java_block(adapter,r"\breadLocalDisplay\(Context\s+context\)")
+        self.assertEqual(display.count("manager.getDisplay(Display.DEFAULT_DISPLAY)"),2)
+        for check in ("readSaver(power)","first.getSupportedModes()","readActiveMode(first,power,state)","last.getState()==state","readActiveMode(last,power,state)","LocalSample.observed(before,after,modes,saverBefore,saverAfter"):
+            self.assertIn(check,display)
+        active=java_block(adapter,r"\breadActiveMode\(Display\s+display,PowerManager\s+power,int\s+state\)")
+        for check in ("display.getDisplayId()!=Display.DEFAULT_DISPLAY","display.isValid()","power.isInteractive()","Display.STATE_ON","Display.STATE_VR","localMode(display.getMode())"):
+            self.assertIn(check,active)
+        for body in (display,active,allowed):
+            for write in ("setFrameRate(","setAttributes(","preferredDisplayModeId","registerDisplayListener(","startVideoReceiver(","send("):
+                self.assertNotIn(write,body)
+        self.assertNotIn("readLocalDisplay(",self.hud)
+        self.assertNotIn("readLocalDisplay(",self.method("refreshSwitchStates"))
+
     def test_video_divider_and_hud_are_siblings(self):
         layout = self.method("buildStereoVRUI")
         self.assertIn("surfaceView=newSurfaceView(", layout)

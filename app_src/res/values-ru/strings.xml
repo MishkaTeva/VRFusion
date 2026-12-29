@@ -197,6 +197,10 @@
     <string name="power_temperature_value">%1$.1f °C</string>
     <string name="power_voltage_value">%1$d мВ</string>
     <string name="power_current_value">%1$+d (номинально мкА, масштаб не проверен)</string>
+    <string name="power_display_result">Экран Android по умолчанию на момент замера (не в реальном времени):\nФизический режим: %1$s\nСообщённая частота: %2$s\nЗаявленный максимум при том же разрешении: %3$s\nЭнергосбережение: %4$s</string>
+    <string name="power_display_size">%1$d × %2$d пикс.</string>
+    <string name="power_display_rate">%1$s Гц</string>
+    <string name="power_display_saver_correlation">Энергосбережение было включено, а сообщённая частота ниже заявленного максимума. Причина не установлена; эти значения не являются фактическим FPS.</string>
     <string name="power_diagnostics_result">Температура батареи: %1$s\nНапряжение батареи: %2$s\nТок батареи: %3$s\nИсточник питания: %4$s\nСостояние батареи: %5$s\nТепловой статус Android: %6$s</string>
     <string name="profile_identity_title">Идентичность профиля (текущая сессия)</string>
     <string name="profile_identity_allow">Разрешить передачу ID установки</string>
