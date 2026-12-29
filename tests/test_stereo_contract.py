@@ -113,6 +113,32 @@ class HudContractTest(unittest.TestCase):
         for body in (hide, visibility):
             self.assertNotRegex(body, r"surfaceView|centerDivider|applyDisplaySettings|LayoutParams")
 
+    def test_keep_screen_awake_is_window_only_and_not_idle_listener(self):
+        reconcile = self.method("reconcileKeepScreenAwake")
+        for part in ("isAlive(this)&&videoResumed", "getWindowVisibility()==View.VISIBLE",
+                     "currentVideo(worker)", "!VIDEO.isQuarantined()", "renderSurface.isValid()",
+                     "worker.hasRecentOutput(SystemClock.elapsedRealtime())", "VIDEO_REQUESTS.wanted()",
+                     "VRFusionService.isServiceActive"):
+            self.assertIn(part, reconcile)
+        self.assertNotRegex(reconcile, r"lastPacketTime|receivingVideo|hasWindowFocus|isHudVisible|brightness|stillness")
+        setter = self.method("setKeepScreenAwake")
+        self.assertEqual(self.java.count("FLAG_KEEP_SCREEN_ON"), 1)
+        self.assertIn("if(keep)window.addFlags(flag);elsewindow.clearFlags(flag);", setter)
+        self.assertNotRegex(reconcile + setter, r"PowerManager|WakeLock|setTurnScreenOn|setShowWhenLocked|startService|postDelayed")
+        for name in ("onCreate", "onPause", "onStop", "onDestroy"):
+            self.assertIn("setKeepScreenAwake(false)", self.method(name), name)
+        self.assertIn("previous.setKeepScreenAwake(false)", self.method("makeCurrentActivity"))
+        self.assertLess(self.method("makeCurrentActivity").index("previous.setKeepScreenAwake(false)"),
+                        self.method("makeCurrentActivity").index("activeMainActivity=this"))
+        for name in ("updateVRHud", "onResume", "stopVideoReceiver", "videoStopHandled", "explicitVideoStart"):
+            self.assertIn("reconcileKeepScreenAwake()", self.method(name), name)
+        focus = java_block(self.java, r"(?m)^    public void onWindowFocusChanged\s*\([^)]*\)")
+        self.assertIn("reconcileKeepScreenAwake()", focus)
+        manual_stop = self.method("toggleTrackingService")
+        self.assertLess(manual_stop.index("VIDEO_REQUESTS.manualStop("), manual_stop.index("stopVideoReceiver()"))
+        pc_stop = self.method("pcSessionVideoStopped")
+        self.assertLess(pc_stop.index("VIDEO_REQUESTS.manualStop("), pc_stop.index("stopVideoReceiver()"))
+
     def test_video_output_notice_local_opt_in_and_eye_layer(self):
         compact = re.sub(r"\s+", "", self.java)
         self.assertIn("privatebooleanvideoOutputNoticeEnabled;", compact)

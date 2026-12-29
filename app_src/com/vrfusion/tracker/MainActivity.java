@@ -207,8 +207,9 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         // 1. Force strict fixed Landscape (never flips upside down)
         setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE);
 
-        // 2. Keep screen ON, Fullscreen, Ignore Display Cutout (camera notch), and Show When Locked
-        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        // 2. Fullscreen, Ignore Display Cutout (camera notch), and Show When Locked.
+        // Idle/listening is not a VR session. Let the normal screen timeout work.
+        setKeepScreenAwake(false);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             WindowManager.LayoutParams lp = getWindow().getAttributes();
             lp.layoutInDisplayCutoutMode = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
@@ -971,6 +972,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             updateStartButton();
             showCenteredNotice(text(R.string.status_stop_timeout));
         }
+        reconcileKeepScreenAwake();
         VideoWorker activeSession = videoWorker;
         long activePeer = currentVideo(activeSession) ? activeSession.connectedPeer : 0;
         VideoSession.AutoRecenter.Epoch trackingEpoch = VRFusionService.autoRecenterEpoch();
@@ -1282,6 +1284,29 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         } catch (Throwable ignored) {} // retry when the window is available again
     }
 
+    /** Window-only policy. Neither an open listener nor stale packets keep the display awake. */
+    private void reconcileKeepScreenAwake() {
+        boolean visible = isAlive(this) && videoResumed
+                && getWindow().getDecorView().getWindowVisibility() == View.VISIBLE;
+        VideoWorker worker = videoWorker;
+        boolean decoded = visible && currentVideo(worker) && !VIDEO.isQuarantined()
+                && renderSurface != null && renderSurface.isValid()
+                && worker.hasRecentOutput(SystemClock.elapsedRealtime());
+        // A successfully started tracking-only session still counts as active VR,
+        // even during transient Surface/dialog changes. An explicit Stop vetoes
+        // both branches, even if the service has not yet handled the request.
+        setKeepScreenAwake(VideoSession.keepScreenAwake(visible, VIDEO_REQUESTS.wanted(),
+                VRFusionService.isServiceActive, decoded));
+    }
+
+    private void setKeepScreenAwake(boolean keep) {
+        Window window = getWindow();
+        int flag = WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON;
+        if (((window.getAttributes().flags & flag) != 0) == keep) return;
+        if (keep) window.addFlags(flag);
+        else window.clearFlags(flag);
+    }
+
     private void setHudVisibility(boolean visible) {
         wakeStillnessDimmer();
         clearVideoOutputNotice();
@@ -1418,6 +1443,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         if (old != null) VIDEO.stop(old);
         cancelVideoRecenter();
         syncBrightness(false);
+        reconcileKeepScreenAwake();
     }
 
     private void manualRecenter() {
@@ -1446,7 +1472,10 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     static void videoStopHandled(long token) {
         VIDEO_REQUESTS.stopHandled(token);
         MainActivity activity = activeMainActivity;
-        if (activity != null) activity.updateStartButton();
+        if (activity != null) {
+            activity.updateStartButton();
+            activity.reconcileKeepScreenAwake();
+        }
     }
 
     /** Invoked on the main looper only after the matching PC tracking
@@ -1473,6 +1502,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
                 activity.startVideoReceiver();
             }
             activity.updateStartButton();
+            activity.reconcileKeepScreenAwake();
         }
     }
 
@@ -2938,6 +2968,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             previous.clearAlignmentSchematic();
             previous.stopVideoReceiver();
             previous.stopDiscovery();
+            previous.setKeepScreenAwake(false);
         }
         activeMainActivity = this;
     }
@@ -2967,6 +2998,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
 
     @Override
     protected void onStop() {
+        setKeepScreenAwake(false);
         retireCableTurn();
         clearStillnessDimmer();
         syncBrightness(false);
@@ -2990,6 +3022,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         startVideoReceiver();
         applyDisplaySettings();
         syncBrightness(receivingVideo(SystemClock.elapsedRealtime()));
+        reconcileKeepScreenAwake();
         updateStartButton();
         enableImmersiveMode();
         presentUpdateState();
@@ -3001,17 +3034,19 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     public void onWindowFocusChanged(boolean hasWindowFocus) {
         super.onWindowFocusChanged(hasWindowFocus);
         if (!hasWindowFocus) { clearVideoOutputNotice(); wakeStillnessDimmer(); }
+        reconcileKeepScreenAwake();
     }
 
     @Override
     protected void onPause() {
+        videoResumed = false;
+        setKeepScreenAwake(false);
         retireCableTurn();
         clearStillnessDimmer();
         clearVideoOutputNotice();
         cancelLocalCodecAdvertisement();
         cancelGyroRestDiagnostic();
         super.onPause();
-        videoResumed = false;
         clearAlignmentSchematic();
         syncBrightness(false);
         cancelVideoRecenter();
@@ -3026,6 +3061,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
 
     @Override
     protected void onDestroy() {
+        setKeepScreenAwake(false);
         retireCableTurn();
         clearStillnessDimmer();
         clearVideoOutputNotice();

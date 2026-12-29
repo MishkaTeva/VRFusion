@@ -432,6 +432,13 @@ abstract class VideoSession {
         }
     }
 
+    /** A visible owner may prevent normal display timeout only while an actual
+     * tracking session or recent decoder submission exists. A request alone
+     * (including the default listening state) confers no such permission. */
+    static boolean keepScreenAwake(boolean visible, boolean wanted, boolean tracking, boolean decoded) {
+        return visible && wanted && (tracking || decoded);
+    }
+
     /** Main-looper ownership of the window override, separate from transport lifetime. */
     static final class Brightness {
         enum Mode { SYSTEM, VIDEO, DIM }

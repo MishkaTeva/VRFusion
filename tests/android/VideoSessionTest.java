@@ -847,6 +847,28 @@ public final class VideoSessionTest {
         check(state.desired(true, false) == system && state.needsApply(system), "undim idle restores system");
     }
 
+    private static void keepScreenAwake() {
+        for (int mask = 0; mask < 16; ++mask) {
+            boolean visible = (mask & 1) != 0, wanted = (mask & 2) != 0;
+            boolean tracking = (mask & 4) != 0, decoded = (mask & 8) != 0;
+            check(VideoSession.keepScreenAwake(visible, wanted, tracking, decoded)
+                    == (mask == 7 || mask == 11 || mask == 15), "keep-awake state " + mask);
+        }
+        VideoSession.Requests requests = new VideoSession.Requests();
+        requests.restore(true);
+        check(!VideoSession.keepScreenAwake(true, requests.wanted(), false, false), "idle listener may sleep");
+        check(VideoSession.keepScreenAwake(true, requests.wanted(), true, false), "tracking without output");
+        long stop = requests.manualStop(1000);
+        check(!VideoSession.keepScreenAwake(true, requests.wanted(), true, true), "pending Stop vetoes stale activity");
+        check(requests.expireStop(1000 + VideoSession.Requests.STOP_TIMEOUT_MS), "expired Stop");
+        check(!VideoSession.keepScreenAwake(true, requests.wanted(), true, true), "failed Stop remains vetoed");
+        requests.stopHandled(stop);
+        check(requests.acceptedStart(), "user can explicitly restart");
+        check(VideoSession.keepScreenAwake(true, requests.wanted(), false, true), "video-only restart");
+        check(!VideoSession.keepScreenAwake(false, requests.wanted(), true, true), "paused/retired owner may sleep");
+        check(!VideoSession.keepScreenAwake(true, requests.wanted(), false, false), "EOF/stale output may sleep");
+    }
+
     private static void autoRecenterTrackingEpoch() {
         VideoSession.AutoRecenter gate = new VideoSession.AutoRecenter();
         VideoSession.RecenterRequest request = new VideoSession.RecenterRequest();
@@ -936,6 +958,7 @@ public final class VideoSessionTest {
                 recenterRequests();
                 autoRecenterTrackingEpoch();
                 brightness();
+                keepScreenAwake();
                 playback();
                 doubleBuffer(false);
                 doubleBuffer(true);
