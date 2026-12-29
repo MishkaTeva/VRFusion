@@ -3388,7 +3388,8 @@ static void KinectThread() {
         }
 
         const bool alignOptIn = g_optInLatencyAlign.load(std::memory_order_relaxed);
-        const auto tiltBeforeFrame = alignOptIn ? g_kinectTiltMailbox.StableGeneration() : std::optional<uint64_t>{};
+        const bool p1OptIn = g_optInTorsoCollisionGuard.load(std::memory_order_relaxed);
+        const auto tiltBeforeFrame = (alignOptIn || p1OptIn) ? g_kinectTiltMailbox.StableGeneration() : std::optional<uint64_t>{};
         const DWORD skeletonWait = g_hKinectSkelEvent ? WaitForSingleObject(g_hKinectSkelEvent, 200) : WAIT_FAILED;
         // Missing/invalid skeleton event must not busy-spin. Preserve depth
         // and camera processing below even when skeleton tracking is unavailable.
@@ -3402,7 +3403,7 @@ static void KinectThread() {
                 const uint64_t skeletonSampleMs=GetTickCount64();
                 skeletonDiag.Acquisition(vrfusion::KinectAcquisition::Frame,skeletonSampleMs);
                 const bool motionStableAtSample=g_kinectTiltMailbox.MotionStable();
-                const auto tiltAtReceipt = alignOptIn ? g_kinectTiltMailbox.StableGeneration() : std::optional<uint64_t>{};
+                const auto tiltAtReceipt = (alignOptIn || p1OptIn) ? g_kinectTiltMailbox.StableGeneration() : std::optional<uint64_t>{};
                 radarSkeleton.ClearHands(); // A newer inferred/empty frame must not retain old hands.
                 // Read once per acquired frame. 0% bypasses the SDK transform, not
                 // the independent downstream pose interpolation.
@@ -4214,10 +4215,35 @@ static void KinectThread() {
                         updateLeg(g_trackerRightFoot,3,rfP,rfootQuat);
                         updateLeg(g_trackerLeftKnee,4,lkP,proximalQuat(4,lkneeQuat));
                         updateLeg(g_trackerRightKnee,5,rkP,proximalQuat(5,rkneeQuat));
-                        auto applyElbowTorsoGuard = [&](vrfusion::FbtPoint3 p, bool confident) {
-                            if (!g_optInTorsoCollisionGuard.load(std::memory_order_relaxed) || confident) return p;
+                        auto applyElbowTorsoGuard = [&](vrfusion::FbtPoint3 p, auto elbowState) {
+                            // Only a current measured torso may displace an inferred
+                            // elbow. Plausible coordinates alone do not prove a capsule.
+                            const auto freshGeometry = [&] {
+                                const uint64_t now = GetTickCount64();
+                                return KinectObservationFresh(skeletonSampleMs,now,100) &&
+                                    KinectObservationFresh(lastMeasuredFloorMs,now,vrfusion::kMaxFloorAgeMs);
+                            };
+                            if (!p1OptIn || !g_optInTorsoCollisionGuard.load(std::memory_order_relaxed) ||
+                                elbowState != NUI_SKELETON_POSITION_INFERRED || !guardRoomStable ||
+                                !floorMeasuredThisFrame || !floorBasis.measured || !hipMeasured || !shoulderCenterMeasured ||
+                                !tracked(st_lsh) || !tracked(st_rsh) ||
+                                !KinectObservationFresh(lastMeasuredFloorMs,skeletonSampleMs,vrfusion::kMaxFloorAgeMs) ||
+                                !tiltBeforeFrame || tiltBeforeFrame != tiltAtReceipt ||
+                                tiltBeforeFrame != g_kinectTiltMailbox.StableGeneration() ||
+                                !freshGeometry()) return p;
+                            const auto finitePoint = [](const Vector4& v) {
+                                return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
+                            };
+                            if (!finitePoint(hip) || !finitePoint(shCenter) ||
+                                !finitePoint(lshoulder) || !finitePoint(rshoulder)) return p;
                             const auto shCP = pointOf(shCenter);
                             const auto pelP = pointOf(hip);
+                            const auto lsP = pointOf(lshoulder), rsP = pointOf(rshoulder);
+                            const auto finiteRoomPoint = [](const vrfusion::FloorVec3& v) {
+                                return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
+                            };
+                            if (!finiteRoomPoint(shCP) || !finiteRoomPoint(pelP) ||
+                                !finiteRoomPoint(lsP) || !finiteRoomPoint(rsP)) return p;
                             vrfusion_fbt::TorsoCollisionInput tin{};
                             tin.enabled = true;
                             tin.confidentMeasured = false;
@@ -4226,16 +4252,19 @@ static void KinectThread() {
                             tin.shoulderCenter = {shCP.x, shCP.y, shCP.z};
                             tin.shoulderWidthMeters = shWidthXZ;
                             const auto tres = vrfusion_fbt::EvaluateTorsoCollisionGuard(tin);
-                            return tres.applied ? vrfusion::FbtPoint3{static_cast<float>(tres.joint.x), static_cast<float>(tres.joint.y), static_cast<float>(tres.joint.z)} : p;
+                            return tres.applied &&
+                                tiltBeforeFrame == g_kinectTiltMailbox.StableGeneration() &&
+                                freshGeometry() ?
+                                vrfusion::FbtPoint3{static_cast<float>(tres.joint.x), static_cast<float>(tres.joint.y), static_cast<float>(tres.joint.z)} : p;
                         };
                         if (g_trackerLeftElbow) {
-                            const auto elOut = applyElbowTorsoGuard(leP, st_lelbow == NUI_SKELETON_POSITION_TRACKED);
+                            const auto elOut = applyElbowTorsoGuard(leP, st_lelbow);
                             if ((configured(6)||placementChanged[6])&&!fresh(6)) g_trackerLeftElbow->InvalidateOffsetPose();
                             else if (st_lelbow == NUI_SKELETON_POSITION_NOT_TRACKED || (!configured(6)&&!placementChanged[6]&&profile[6]&&!measured[6])) g_trackerLeftElbow->HoldPoseZeroVel();
                             else g_trackerLeftElbow->UpdatePose(elOut.x,elOut.y,elOut.z,proximalQuat(6,lelbQuat),true,st_lelbow == NUI_SKELETON_POSITION_INFERRED,placementChanged[6],configured(6));
                         }
                         if (g_trackerRightElbow) {
-                            const auto erOut = applyElbowTorsoGuard(reP, st_relbow == NUI_SKELETON_POSITION_TRACKED);
+                            const auto erOut = applyElbowTorsoGuard(reP, st_relbow);
                             if ((configured(7)||placementChanged[7])&&!fresh(7)) g_trackerRightElbow->InvalidateOffsetPose();
                             else if (st_relbow == NUI_SKELETON_POSITION_NOT_TRACKED || (!configured(7)&&!placementChanged[7]&&profile[7]&&!measured[7])) g_trackerRightElbow->HoldPoseZeroVel();
                             else g_trackerRightElbow->UpdatePose(erOut.x,erOut.y,erOut.z,proximalQuat(7,relbQuat),true,st_relbow == NUI_SKELETON_POSITION_INFERRED,placementChanged[7],configured(7));

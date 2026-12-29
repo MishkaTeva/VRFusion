@@ -2791,6 +2791,151 @@ int main(){
 '''
 
 
+torso_collision_fixture = r'''
+#include <array>
+#include <atomic>
+#include <cassert>
+#include <cmath>
+#include <cstdint>
+#include <limits>
+#include <optional>
+#include "fbt_calibration.h"
+#include "floor_geometry.h"
+#include "torso_collision_guard.h"
+enum TrackingState { NUI_SKELETON_POSITION_NOT_TRACKED, NUI_SKELETON_POSITION_INFERRED, NUI_SKELETON_POSITION_TRACKED };
+constexpr auto measuredState=NUI_SKELETON_POSITION_TRACKED;
+constexpr auto inferredState=NUI_SKELETON_POSITION_INFERRED;
+constexpr auto missingState=NUI_SKELETON_POSITION_NOT_TRACKED;
+struct Vector4 {float x=0,y=0,z=0;};
+struct ElbowCall {
+    float x=0,y=0,z=0;bool inferred=false,strict=false;int updates=0,holds=0,invalid=0;
+    void UpdatePose(float a,float b,float c,int,bool,bool i,bool,bool config){x=a;y=b;z=c;inferred=i;strict=config;++updates;}
+    void InvalidateOffsetPose(){++invalid;}
+    void HoldPoseZeroVel(){++holds;}
+};
+static ElbowCall left{},right{};
+static ElbowCall* g_trackerLeftElbow=&left;static ElbowCall* g_trackerRightElbow=&right;
+static std::atomic<bool> g_optInTorsoCollisionGuard{true};
+static uint64_t fixtureTick=0;
+static uint64_t GetTickCount64(){return fixtureTick;}
+static bool KinectObservationFresh(uint64_t at,uint64_t now,uint64_t ttl){return at>0&&now>=at&&now-at<ttl;}
+struct FakeTiltMailbox {
+    std::optional<uint64_t> generation=7;
+    bool retireAfterFirst=false;
+    uint64_t expireAfterFirst=0;
+    int calls=0;
+    std::optional<uint64_t> StableGeneration(){
+        ++calls;
+        if(calls>1&&expireAfterFirst)fixtureTick=expireAfterFirst;
+        if(calls>1&&retireAfterFirst)return 8;
+        return generation;
+    }
+};
+static FakeTiltMailbox g_kinectTiltMailbox;
+struct Case {
+    TrackingState hip=measuredState,center=measuredState,lsh=measuredState,rsh=measuredState,left=inferredState,right=inferredState;
+    bool mirror=false,room=true,floor=true,sameFrameFloor=true,frameEnabled=true,liveEnabled=true,offset=false,placement=false,profileApplied=false,measured=false;
+    int corruptAnchor=-1,corruptAxis=0;
+    bool mappedOverflow=false;
+    uint64_t receipt=1000,now=1000,floorAt=1000;
+    std::optional<uint64_t> before=7,atReceipt=7,current=7;
+    bool retireAfterFirst=false;
+    uint64_t expireAfterFirst=0;
+};
+static void Sample(Case c={}){
+    left={};right={};fixtureTick=c.now;
+    g_kinectTiltMailbox={c.current,c.retireAfterFirst,c.expireAfterFirst,0};
+    g_optInTorsoCollisionGuard=c.liveEnabled;
+    const bool p1OptIn=c.frameEnabled,guardRoomStable=c.room,mirror=c.mirror,floorMeasuredThisFrame=c.sameFrameFloor;
+    const auto skeletonSampleMs=c.receipt,lastMeasuredFloorMs=c.floorAt;
+    const auto tiltBeforeFrame=c.before,tiltAtReceipt=c.atReceipt;
+    const float plane[]={0,1,0,1};
+    const auto floorBasis=vrfusion::KinectFloorBasis::FromPlane(c.floor?plane:nullptr);
+    const auto pointOf=[&](Vector4 v){
+        auto room=floorBasis.Point({v.x,v.y,v.z},mirror,2.f,0.f);
+        if(c.mappedOverflow && v.x==.2f)room.y=std::numeric_limits<float>::infinity();
+        return room;
+    };
+    const auto tracked=[](TrackingState s){return s==measuredState;};
+    const bool hipMeasured=tracked(c.hip),shoulderCenterMeasured=tracked(c.center);
+    const auto st_lsh=c.lsh,st_rsh=c.rsh,st_lelbow=c.left,st_relbow=c.right;
+    Vector4 hip{0,0,2},shCenter{0,.5f,2},lshoulder{-.2f,.5f,2},rshoulder{.2f,.5f,2};
+    std::array<Vector4*,4> anchors{&hip,&shCenter,&lshoulder,&rshoulder};
+    if(c.corruptAnchor>=0){
+        auto& a=*anchors[static_cast<std::size_t>(c.corruptAnchor)];
+        std::array<float*,3> coordinates{&a.x,&a.y,&a.z};
+        *coordinates[static_cast<std::size_t>(c.corruptAxis)]=std::numeric_limits<float>::quiet_NaN();
+    }
+    const float shWidthXZ=.4f;
+    const vrfusion::FbtPoint3 leP{mirror?.04f:-.04f,1.25f,0},reP{mirror?-.04f:.04f,1.25f,0};
+    const auto configured=[&](size_t){return c.offset;};
+    const auto fresh=[&](size_t i){return i==6?tracked(st_lelbow):tracked(st_relbow);};
+    std::array<bool,8> placementChanged{};placementChanged.fill(c.placement);
+    std::array<bool,8> measured{};measured.fill(c.measured);
+    std::array<int,8> profile{};profile.fill(c.profileApplied?25:0);
+    const int lelbQuat=0,relbQuat=0;
+    const auto proximalQuat=[](size_t,int q){return q;};
+''' + section("auto applyElbowTorsoGuard =", "                        {\n                            std::lock_guard<std::mutex> lock(g_fbtMutex);") + r'''
+}
+static void raw(bool mirror=false){
+    assert(left.updates==1&&right.updates==1&&left.x==(mirror?.04f:-.04f)&&right.x==(mirror?-.04f:.04f));
+    assert(left.y==1.25f&&right.y==1.25f&&left.z==0&&right.z==0);
+}
+int main(){
+    Case c;Sample(c);assert(left.x<-.04f&&left.inferred&&right.x>.04f&&right.inferred);
+    const float l=left.x,r=right.x;
+    c.mirror=true;Sample(c);assert(left.x==-l&&right.x==-r&&left.inferred&&right.inferred);
+    c={};c.left=measuredState;Sample(c);assert(left.x==-.04f&&!left.inferred&&right.x>.04f&&right.inferred);
+    c={};c.right=measuredState;Sample(c);assert(right.x==.04f&&!right.inferred&&left.x<-.04f&&left.inferred);
+    c={};c.left=missingState;Sample(c);assert(left.holds==1&&left.updates==0&&right.x>.04f);
+    c={};c.right=missingState;Sample(c);assert(right.holds==1&&right.updates==0&&left.x<-.04f);
+    for(auto state:{missingState,inferredState}){
+        c={};c.hip=state;Sample(c);raw();
+        c={};c.center=state;Sample(c);raw();
+        c={};c.lsh=state;Sample(c);raw();
+        c={};c.rsh=state;Sample(c);raw();
+    }
+    for(int anchor=0;anchor<4;++anchor){
+        for(int axis=0;axis<3;++axis){
+            c={};c.corruptAnchor=anchor;c.corruptAxis=axis;Sample(c);raw();
+        }
+    }
+    c={};c.mappedOverflow=true;Sample(c);raw();
+    c={};c.frameEnabled=false;Sample(c);raw();
+    c={};c.liveEnabled=false;Sample(c);raw();
+    c={};c.room=false;Sample(c);raw();
+    c={};c.floor=false;Sample(c);raw();
+    c={};c.floorAt=0;Sample(c);raw();
+    c={};c.floorAt=1000;c.receipt=c.now=2000;Sample(c);raw();
+    c={};c.now=1099;Sample(c);assert(left.x<-.04f&&right.x>.04f);
+    c={};c.now=1100;Sample(c);raw();
+    c={};c.now=999;Sample(c);raw();
+    c={};c.before.reset();Sample(c);raw();
+    c={};c.atReceipt=8;Sample(c);raw();
+    c={};c.current.reset();Sample(c);raw();
+    c={};c.current=8;Sample(c);raw();
+    // Cached pre-tilt floor can still be within TTL after two stable frames
+    // of the new generation, but P1 requires the floor measured THIS frame.
+    c={};c.before=c.atReceipt=c.current=8;c.sameFrameFloor=false;c.floorAt=967;
+    Sample(c);raw();
+    c.sameFrameFloor=true;c.floorAt=c.receipt;
+    Sample(c);assert(left.x<-.04f&&right.x>.04f);
+    c={};c.retireAfterFirst=true;Sample(c);raw();
+    c={};c.expireAfterFirst=1100;Sample(c);raw();
+    // Floor validity expires independently from the skeleton publication
+    // window: a floor aged 999ms at capture crosses its limit one ms later.
+    c={};c.floorAt=1;Sample(c);assert(left.x<-.04f&&right.x>.04f);
+    c.now=1001;Sample(c);raw();
+    c.now=1000;c.expireAfterFirst=1001;Sample(c);raw();
+    c={};c.floorAt=1001;Sample(c);raw(); // floor cannot postdate skeleton
+    c={};c.offset=true;Sample(c);assert(left.invalid==1&&right.invalid==1&&left.updates==0&&right.updates==0);
+    c={};c.placement=true;Sample(c);assert(left.invalid==1&&right.invalid==1);
+    c={};c.profileApplied=true;Sample(c);assert(left.holds==1&&right.holds==1);
+    c={};c.offset=true;c.left=measuredState;Sample(c);assert(left.x==-.04f&&!left.inferred&&left.strict&&right.invalid==1);
+}
+'''
+
+
 class DriverPoseTests(unittest.TestCase):
     def test_gamepad_request_generation_ownership(self):
         compiler = os.environ.get("CXX") or next(
@@ -3128,6 +3273,24 @@ class DriverPoseTests(unittest.TestCase):
         self.assertIn("sin.leftKneeMeasured = leftKneeMeasured",src)
         self.assertIn("sin.rightKneeMeasured = rightKneeMeasured",src)
         self.assertIn("shCP2.x - rawPelvisP2.x",src)
+
+    def test_isolated_torso_collision_callsite(self):
+        compiler = os.environ.get("CXX") or next(
+            (path for name in ("g++", "clang++", "cl") if (path := shutil.which(name))), None)
+        if compiler is None:
+            self.skipTest("C++17 compiler required")
+        msvc = Path(compiler).stem.lower() in ("cl", "clang-cl")
+        with tempfile.TemporaryDirectory(prefix="vrfusion-torso-collision-") as temp:
+            path = Path(temp)
+            source = path / "torso-fixture.cpp"
+            source.write_text(torso_collision_fixture, encoding="utf-8")
+            binary = path / ("torso-fixture.exe" if os.name == "nt" else "torso-fixture")
+            if msvc:
+                flags = ["/nologo", "/W4", "/WX", "/std:c++17", "/EHsc", "/utf-8", "/O2", f"/I{root / 'driver_vrfusion/src'}", str(source), f"/Fe:{binary}"]
+            else:
+                flags = ["-std=c++17", "-Wall", "-Wextra", "-Werror", "-pedantic", "-O2", "-I", str(root / "driver_vrfusion/src"), str(source), "-o", str(binary)]
+            subprocess.run([compiler, *flags], cwd=path, check=True)
+            subprocess.run([binary], cwd=path, check=True)
 
     def test_isolated_chair_sit_callsite(self):
         compiler = os.environ.get("CXX") or next(
