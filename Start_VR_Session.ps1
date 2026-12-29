@@ -992,7 +992,7 @@ function Get-ReportedHdrCapabilities([string]$Line) {
 # confirmed helper capabilities and phone mode support.
 # Read-only native-child stage channel. No generic stdout, QA, stderr or fallback data.
 function New-NativeStageOwner {
-    return @{Generation='';Epoch=[UInt64]0;Seq=[UInt64]0}
+    return @{Generation='';Epoch=[UInt64]0;Seq=[UInt64]0;VramSeq=[UInt64]0;VramEmitted=[UInt64]0}
 }
 function Read-NativeStageLine($Owner, [string]$Line) {
     if (!$Line -or $Line.Length -gt 256) { return }
@@ -1009,11 +1009,22 @@ function Read-NativeStageLine($Owner, [string]$Line) {
         $Owner.Epoch=$epoch
         return "VRFUSION_STAGE_EPOCH_V1 $($Owner.Generation) $epoch"
     }
-    if ($Line -cmatch '^GPU_NATIVE_VRAM_V1 pressure=(unknown|normal|elevated|high|over_budget) usage_pm=([0-9]{1,10}) shrink_pm=([0-9]{1,10}) suggest_lower_scale=([01]) suppress_net_blame=([01])$') {
-        $usagePm=[UInt64]0;$shrinkPm=[UInt64]0
-        # Usage may exceed budget. Shrink is relative to the original budget.
-        if (![UInt64]::TryParse($Matches[2],[ref]$usagePm) -or $usagePm -gt [UInt32]::MaxValue -or ![UInt64]::TryParse($Matches[3],[ref]$shrinkPm) -or $shrinkPm -gt 1000) {return}
-        return "VRFUSION_VRAM_V1 $($Owner.Generation) $($Owner.Epoch) $($Matches[1]) $usagePm $shrinkPm $($Matches[4]) $($Matches[5])"
+    # V1 has no producer identity/time; an old helper remains usable for video,
+    # but unverified VRAM advice is unavailable. Never attach receipt-time ownership.
+    # END_VRAM is the protocol completion delimiter: ReadLineAsync can return
+    # an unterminated EOF tail, which must not turn a partial record into advice.
+    if ($Line -cmatch '^GPU_NATIVE_VRAM_V2 ([0-9a-f]{1,16}) ([0-9]{1,20}) ([0-9]{1,20}) ([0-9]{1,20}) (unknown|normal|elevated|high|over_budget) ([0-9]{1,10}) ([0-9]{1,10}) ([01]) ([01]) END_VRAM\z') {
+        $groups=@();for($i=1;$i -le 9;$i++){$groups+=($Matches[$i])}
+        if ($groups[0] -cne $Owner.Generation) {return}
+        $nums=@();foreach($i in 1,2,3,5,6){$v=[UInt64]0;if(![UInt64]::TryParse($groups[$i],[ref]$v)){return};$nums+=$v}
+        # The consumer and Control Center share GetTickCount64; preserve its
+        # source timestamp rather than inventing a PS5.1 receipt clock.
+        if ($nums[0] -ne $Owner.Epoch -or $nums[1] -le $Owner.VramSeq -or $nums[2] -le $Owner.VramEmitted -or $nums[3] -gt [UInt32]::MaxValue -or $nums[4] -gt 1000) {return}
+        $pressure=$groups[4];$suggest=$groups[7];$suppress=$groups[8]
+        if (($suggest -eq '1') -ne ($pressure -in @('high','over_budget')) -or ($suppress -eq '1') -ne ($pressure -in @('elevated','high','over_budget'))) {return}
+        if ($pressure -eq 'unknown' -and ($nums[3] -ne 0 -or $nums[4] -ne 0)) {return}
+        $Owner.VramSeq=$nums[1];$Owner.VramEmitted=$nums[2]
+        return "VRFUSION_VRAM_V2 $($groups[0]) $($nums[0]) $($nums[1]) $($nums[2]) $pressure $($nums[3]) $($nums[4]) $suggest $suppress END_VRAM"
     }
     if ($Line -cnotmatch '^GPU_NATIVE_STAGE_V1 ([0-9a-f]{1,16}) ([0-9]{1,20}) ([0-9]{1,20}) ([0-9]{1,3}) ([0-9]{1,20}) ([0-9]{1,8}) ([0-9]{1,8}) ([0-9]{1,8}) ([0-9]{1,8})$') {return}
     $groups=@();for($i=1;$i -le 9;$i++){$groups+=($Matches[$i])}

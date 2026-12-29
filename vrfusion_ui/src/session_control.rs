@@ -293,6 +293,9 @@ fn has_diagnostic_namespace(bytes:&[u8])->bool{
 fn has_audio_clock_namespace(bytes:&[u8])->bool{
     bytes.windows(AUDIO_CLOCK_NAMESPACE.len()).any(|part|part==AUDIO_CLOCK_NAMESPACE.as_bytes())
 }
+fn has_stage_namespace(bytes:&[u8])->bool{
+    bytes.starts_with(b"VRFUSION_STAGE_")||bytes.starts_with(b"VRFUSION_VRAM_")
+}
 
 // Cap input bytes before allocating, split both CR progress records and LF lines.
 // A truncated/unterminated oversized record must not become a valid protocol marker.
@@ -312,7 +315,7 @@ fn bounded_records(mut reader: impl BufRead, mut record: impl FnMut(&[u8],bool,b
                 if b==b'\n'{continue;}
             }
             if b == b'\r' || b == b'\n' {
-                if b==b'\r' && (has_diagnostic_namespace(&line)||has_audio_clock_namespace(&line)){pending_cr=true;continue;}
+                if b==b'\r' && (has_diagnostic_namespace(&line)||has_audio_clock_namespace(&line)||has_stage_namespace(&line)){pending_cr=true;continue;}
                 if !line.is_empty() || oversized { record(&line,b==b'\n',oversized); }
                 line.clear(); oversized = false;
             } else if line.len() < LOG_LIMIT && !oversized {
@@ -449,7 +452,7 @@ impl Log {
             PipeEvent::Record{stdout,line,terminated,oversized}=>{
                 if stage_telemetry::audio_clock_namespace(line){
                     stages.record_audio_clock_with_clock(*stdout,line,*terminated,*oversized,now);
-                }else if *stdout&&!*oversized&&!has_diagnostic_namespace(line.as_bytes()){
+                }else if *stdout&&*terminated&&!*oversized&&!has_diagnostic_namespace(line.as_bytes()){
                     stages.record(line,now());
                 }
             }
@@ -961,6 +964,27 @@ exit 0
         }
         let invalid_then_valid=format!("VRFUSION_DIAG_V1 {nonce} START 0107\n{valid}\n");
         assert_eq!(check(invalid_then_valid.as_bytes(),true,Some(7),true),None);
+    }
+
+    #[test]
+    fn owned_vram_requires_complete_stdout_record_and_crlf_is_supported(){
+        let owner=stage_telemetry::Session::default();
+        let mut log=Log::default();
+        let mut record=|data:&str,stdout:bool,now:u64|{
+            bounded_records(BufReader::with_capacity(3,data.as_bytes()),|r,terminated,oversized|{
+                log.owned_event_with_clock(PipeEvent::Record{stdout,line:String::from_utf8_lossy(r).into_owned(),terminated,oversized},&owner,||now);
+            }).unwrap();
+        };
+        record("VRFUSION_STAGE_OWNER_V1 ff 2\r\n",true,100);
+        let v="VRFUSION_VRAM_V2 ff 2 1 100 high 950 0 1 1 END_VRAM";
+        for tail in [v.into(),format!("{v}\r"),format!("{v}\rprogress\n"),format!("{v}{}\n","x".repeat(LOG_LIMIT))]{
+            record(&tail,true,100);assert!(owner.vram_snapshot(100).is_none());
+        }
+        record(&format!("{v}\r\n"),false,100);assert!(owner.vram_snapshot(100).is_none());
+        record(&format!("{v}\r\n"),true,100);assert!(owner.vram_snapshot(100).is_some());
+        record("VRFUSION_VRAM_V2 ff 2 2 101 normal 100 0 0 0\n",true,101);
+        assert_eq!(owner.vram_snapshot(101).unwrap().pressure,stage_telemetry::VramPressure::High);
+        record("VRFUSION_STAGE_EPOCH_V1 ff 3\n",true,102);assert!(owner.vram_snapshot(102).is_none());
     }
 
     #[test]

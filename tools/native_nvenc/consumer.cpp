@@ -80,7 +80,7 @@ struct Sock {SOCKET s=INVALID_SOCKET;bool started=false;~Sock(){if(s!=INVALID_SO
 };
 struct SlotIn{ComPtr<ID3D11Texture2D> texture;ComPtr<IDXGIKeyedMutex> key;ComPtr<ID3D11ShaderResourceView> sourceView;vrfusion_native::GpuHdrP010::Surface converted;NV_ENC_REGISTERED_PTR reg=nullptr;NV_ENC_INPUT_PTR mapped=nullptr;bool held=false,inFlight=false;LONG64 seq=0,epoch=0,qpc=0;};
 struct Consumer{
- Args a;HANDLE mapping=nullptr;State* st=nullptr;uint64_t gen=0;uint32_t pid=0,producer=0;LONG64 epoch=0;bool claimed=false,active=false;
+ Args a;HANDLE mapping=nullptr;State* st=nullptr;uint64_t gen=0,vramSeq=0;uint32_t pid=0,producer=0;LONG64 epoch=0;bool claimed=false,active=false;
  ComPtr<ID3D11Device> device;ComPtr<ID3D11DeviceContext> ctx;ComPtr<ID3D11Device1> dev1;ComPtr<IDXGIAdapter3> adapter3;vrfusion_native::VramBudgetGuard vramGuard;std::array<SlotIn,kSlots> slots;std::unique_ptr<vrfusion_native::GpuHdrP010> converter;std::unique_ptr<vrfusion_native::GpuHdr10PlusAnalysis> dynamicAnalysis;std::unique_ptr<vrfusion_native::GpuDoviLuma> doviAnalysis;std::unique_ptr<vrfusion_native::DoviRpu> doviRpu;uint64_t doviNormalized=0,doviLoggedEpoch=0;NV_ENC_BUFFER_FORMAT inputFormat=NV_ENC_BUFFER_FORMAT_ABGR;
  HMODULE dll=nullptr;NV_ENCODE_API_FUNCTION_LIST api{};void* enc=nullptr;NV_ENC_OUTPUT_PTR bitstream=nullptr;HANDLE event=nullptr,eos=nullptr;bool eventRegistered=false,eosRegistered=false,locked=false,abandoned=false;
  Sock tcp;NativePollWait pollWait;std::vector<char> packet;Clock::time_point deadline{},started{};LONG64 lastSeq=0;uint64_t sent=0,skipped=0,bytes=0;struct Stats{double total=0;uint64_t n=0;std::deque<double> recent;void push(double v){total+=v;++n;recent.push_back(v);if(recent.size()>600)recent.pop_front();}double mean()const{return n?total/n:0;}double p95()const{if(recent.empty())return 0;auto v=std::vector<double>(recent.begin(),recent.end());std::sort(v.begin(),v.end());return v[std::min(v.size()-1,v.size()*95/100)];}} lag,age;vrfusion_native::EpochPolicy epochs;vrfusion_telemetry::FrameCorrelator frameTelemetry;vrfusion_telemetry::SceneStageWindow sceneStages;LARGE_INTEGER qpf{};
@@ -194,14 +194,23 @@ struct Consumer{
  }
  void reportVramAdvisory(){
   // Advisory-only DXGI 1.4 local VRAM budget telemetry (T3); never mutates codec, HDR, scale, or network.
+  // Snapshot the actual native ownership and epoch before the observation;
+  // never relabel an old pipe line with the launcher's later epoch.
+  const LONG64 observedEpoch=epoch;
+  if(observedEpoch<=0||vramSeq==UINT64_MAX||cancelled()||!alive(true)||Load64(&st->epoch)!=observedEpoch)return;
   vrfusion_native::VramSample sample{};sample.timestampMs=GetTickCount64();
+  if(!sample.timestampMs)return;
   DXGI_QUERY_VIDEO_MEMORY_INFO info{};
   if(adapter3&&SUCCEEDED(adapter3->QueryVideoMemoryInfo(0,DXGI_MEMORY_SEGMENT_GROUP_LOCAL,&info))){
    sample.budgetBytes=info.Budget;sample.currentUsageBytes=info.CurrentUsage;
    sample.status=info.Budget>0?vrfusion_native::VramQueryStatus::Ok:vrfusion_native::VramQueryStatus::Invalid;
   }else{sample.status=vrfusion_native::VramQueryStatus::Unavailable;}
-  const auto adv=vramGuard.Observe(sample);
-  std::cout<<"GPU_NATIVE_VRAM_V1 pressure="<<VramPressureName(adv.pressure)<<" usage_pm="<<adv.usagePermille<<" shrink_pm="<<adv.budgetShrinkPermille<<" suggest_lower_scale="<<(adv.suggestLowerRenderScale?1:0)<<" suppress_net_blame="<<(adv.suppressAutoNetworkBlame?1:0)<<"\n"<<std::flush;
+  if(cancelled()||!alive(true)||Load64(&st->epoch)!=observedEpoch)return;
+  auto candidate=vramGuard;
+  const auto adv=candidate.Observe(sample);
+  if(cancelled()||!alive(true)||Load64(&st->epoch)!=observedEpoch)return;
+  vramGuard=candidate;
+  std::cout<<"GPU_NATIVE_VRAM_V2 "<<std::hex<<gen<<std::dec<<" "<<observedEpoch<<" "<<++vramSeq<<" "<<sample.timestampMs<<" "<<VramPressureName(adv.pressure)<<" "<<adv.usagePermille<<" "<<adv.budgetShrinkPermille<<" "<<(adv.suggestLowerRenderScale?1:0)<<" "<<(adv.suppressAutoNetworkBlame?1:0)<<" END_VRAM\n"<<std::flush;
  }
  void run(){if(cancelled())throw Stop();attach();guard(false);initEncoder();guard(false);tcp.connectTo(a);claim();auto next=Clock::now();auto lastFresh=next;auto reportAt=next;const auto interval=std::chrono::nanoseconds(static_cast<int64_t>(std::llround(1e9/a.fps)));uint64_t sceneWindow=0;
   try{while(true){guard(true);auto now=Clock::now();const LONG64 e=Load64(&st->epoch);req(e>0,"invalid epoch");if(e!=epoch){epoch=e;sceneStages.SetEpoch(static_cast<uint64_t>(e));lastFresh=next=now;sceneWindow=0;reportAt=now;std::cout<<"GPU_NATIVE_EPOCH epoch="<<epoch<<" black="<<(epoch&1)<<"\n"<<std::flush;}

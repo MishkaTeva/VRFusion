@@ -3988,6 +3988,8 @@ impl VRFusionApp {
                                         if vram.suggest_lower_scale{
                                             Self::help(ui,if en{"High VRAM pressure: consider lowering render scale before blaming Wi-Fi."}else{"Высокое давление VRAM: сначала проверь масштаб рендера, прежде чем винить Wi-Fi."});
                                         }
+                                    }else{
+                                        Self::help(ui,if en{"GPU VRAM pressure unavailable (requires fresh telemetry from updated native helper)."}else{"Давление VRAM недоступно (нужна свежая телеметрия обновлённого GPU-помощника)."});
                                     }
                                 }
                                 if path == Some(FrameDeliveryPath::FFmpeg) {
@@ -8052,7 +8054,7 @@ mod tests {
             let owner = stage_telemetry::Session::default();
             let now = stage_telemetry::ticks();
             owner.record("VRFUSION_STAGE_OWNER_V1 deadbeef 2", now);
-            owner.record("VRFUSION_VRAM_V1 deadbeef 2 high 865 120 1 1", now);
+            owner.record(&format!("VRFUSION_VRAM_V2 deadbeef 2 1 {} high 865 120 1 1 END_VRAM",now-4), now);
             app.owned_stages = Some(owner.clone());
 
             let draw = |app: &mut VRFusionApp| {
@@ -8079,17 +8081,19 @@ mod tests {
             assert!(shown(&out, high_val), "missing VRAM high value for en={en}");
             assert!(shown(&out, advice), "missing VRAM advice for en={en}");
 
-            owner.record("VRFUSION_VRAM_V1 deadbeef 2 normal 410 0 0 0", stage_telemetry::ticks());
+            owner.record(&format!("VRFUSION_VRAM_V2 deadbeef 2 2 {} normal 410 0 0 0 END_VRAM",now-3), stage_telemetry::ticks());
             let out_norm = draw(&mut app);
             let norm_val = if en { "Normal (41.0% / -0.0%)" } else { "Норма (41.0% / -0.0%)" };
             assert!(shown(&out_norm, norm_val), "missing VRAM normal value for en={en}");
             assert!(!shown(&out_norm, advice), "advice must hide when normal for en={en}");
 
             owner.record("VRFUSION_STAGE_EPOCH_V1 deadbeef 3", stage_telemetry::ticks());
+            owner.record("VRFUSION_VRAM_V1 deadbeef 3 high 950 0 1 1",stage_telemetry::ticks());
             let out_epoch = draw(&mut app);
-            assert!(!shown(&out_epoch, label), "epoch bump must clear VRAM line for en={en}");
+            assert!(!shown(&out_epoch, label), "epoch bump and unverified legacy must clear VRAM line for en={en}");
+            assert!(!shown(&out_epoch, advice));
 
-            owner.record("VRFUSION_VRAM_V1 deadbeef 3 over_budget 1025 250 1 1", stage_telemetry::ticks());
+            owner.record(&format!("VRFUSION_VRAM_V2 deadbeef 3 3 {} over_budget 1025 250 1 1 END_VRAM",now-2), stage_telemetry::ticks());
             owner.finish(stage_telemetry::OwnedExit::Clean);
             let out_done = draw(&mut app);
             assert!(!shown(&out_done, label), "finish must clear VRAM line for en={en}");

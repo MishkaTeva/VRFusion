@@ -333,14 +333,28 @@ Expect 'GPU_NATIVE_STAGE_V1 ff 3 4 1 100 1 2 3 5' $null
 Expect 'GPU_NATIVE_EPOCH epoch=2 black=0' $null
 Expect 'GPU_NATIVE_EPOCH epoch=4 black=0' 'VRFUSION_STAGE_EPOCH_V1 ff 4'
 Expect 'GPU_NATIVE_STAGE_V1 ff 4 4 1 100 1 2 3 5' 'VRFUSION_STAGE_V1 ff 4 4 1 100 1 2 3 5'
-Expect 'GPU_NATIVE_VRAM_V1 pressure=high usage_pm=950 shrink_pm=220 suggest_lower_scale=1 suppress_net_blame=1' 'VRFUSION_VRAM_V1 ff 4 high 950 220 1 1'
-Expect 'GPU_NATIVE_VRAM_V1 pressure=over_budget usage_pm=1050 shrink_pm=1001 suggest_lower_scale=1 suppress_net_blame=1' $null
-Expect 'GPU_NATIVE_VRAM_V1 pressure=over_budget usage_pm=1050 shrink_pm=1000 suggest_lower_scale=1 suppress_net_blame=1' 'VRFUSION_VRAM_V1 ff 4 over_budget 1050 1000 1 1'
-Expect 'GPU_NATIVE_VRAM_V1 pressure=bogus usage_pm=950 shrink_pm=220 suggest_lower_scale=1 suppress_net_blame=1' $null
-Expect 'GPU_NATIVE_VRAM_V1 pressure=high usage_pm=4294967296 shrink_pm=0 suggest_lower_scale=1 suppress_net_blame=1' $null
-Expect 'GPU_NATIVE_VRAM_V1 pressure=normal usage_pm=100 shrink_pm=0 suggest_lower_scale=0 suppress_net_blame=0 extra' $null
+Expect 'GPU_NATIVE_VRAM_V1 pressure=high usage_pm=950 shrink_pm=220 suggest_lower_scale=1 suppress_net_blame=1' $null
+Expect 'GPU_NATIVE_VRAM_V2 ff 4 1 100 high 950 220 1 1 END_VRAM' 'VRFUSION_VRAM_V2 ff 4 1 100 high 950 220 1 1 END_VRAM'
+Expect 'GPU_NATIVE_VRAM_V2 ff 4 1 101 normal 100 0 0 0 END_VRAM' $null
+Expect 'GPU_NATIVE_VRAM_V2 ff 4 2 100 normal 100 0 0 0 END_VRAM' $null
+Expect 'GPU_NATIVE_VRAM_V2 ff 4 2 101 over_budget 1050 1001 1 1 END_VRAM' $null
+Expect 'GPU_NATIVE_VRAM_V2 ff 4 2 101 over_budget 1050 1000 1 1 END_VRAM' 'VRFUSION_VRAM_V2 ff 4 2 101 over_budget 1050 1000 1 1 END_VRAM'
+Expect 'GPU_NATIVE_VRAM_V2 aa 4 3 102 high 950 220 1 1 END_VRAM' $null
+Expect 'GPU_NATIVE_VRAM_V2 ff 2 3 102 high 950 220 1 1 END_VRAM' $null
+Expect 'GPU_NATIVE_VRAM_V2 ff 4 3 102 bogus 950 220 1 1 END_VRAM' $null
+Expect 'GPU_NATIVE_VRAM_V2 ff 4 3 102 high 4294967296 0 1 1 END_VRAM' $null
+Expect 'GPU_NATIVE_VRAM_V2 ff 4 18446744073709551616 102 high 950 0 1 1 END_VRAM' $null
+Expect 'GPU_NATIVE_VRAM_V2 ff 4 3 102 normal 100 0 0 0' $null
+Expect 'GPU_NATIVE_VRAM_V2 ff 4 3 102 normal 100 0 0 0 END_VRA' $null
+Expect 'GPU_NATIVE_VRAM_V2 ff 4 3 102 normal 100 0 0 0 END_VRAM extra' $null
+Expect 'GPU_NATIVE_VRAM_V2 ff 4 3 102 high 100 0 0 1 END_VRAM' $null
+Expect 'GPU_NATIVE_VRAM_V2 ff 4 3 102 unknown 100 0 0 0 END_VRAM' $null
+Expect 'GPU_NATIVE_EPOCH epoch=5 black=1' 'VRFUSION_STAGE_EPOCH_V1 ff 5'
+Expect 'GPU_NATIVE_VRAM_V2 ff 4 3 102 normal 100 0 0 0 END_VRAM' $null
+Expect 'GPU_NATIVE_VRAM_V2 ff 5 2 102 normal 100 0 0 0 END_VRAM' $null
+Expect 'GPU_NATIVE_VRAM_V2 ff 5 3 102 normal 100 0 0 0 END_VRAM' 'VRFUSION_VRAM_V2 ff 5 3 102 normal 100 0 0 0 END_VRAM'
 $o=New-NativeStageOwner
-Expect 'GPU_NATIVE_VRAM_V1 pressure=normal usage_pm=100 shrink_pm=0 suggest_lower_scale=0 suppress_net_blame=0' $null
+Expect 'GPU_NATIVE_VRAM_V2 ff 5 4 103 normal 100 0 0 0 END_VRAM' $null
 Expect 'GPU_NATIVE_STAGE_V1 ff 4 5 1 100 1 2 3 5' $null
 Write-Output 'PASS'
 """

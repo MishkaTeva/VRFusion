@@ -25,7 +25,7 @@ pub(super) struct VramSnapshot {
     pub shrink_pm:u32,
     pub suggest_lower_scale:bool,
     pub suppress_net_blame:bool,
-    observed:u64,
+    emitted:u64,
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub(super) enum OwnedExit { Clean, Failed, Unobserved }
@@ -46,11 +46,13 @@ struct Owner{
     emitted:u64,
     stage:Option<Snapshot>,
     vram:Option<VramSnapshot>,
+    vram_seq:u64,
+    vram_emitted:u64,
     audio_clock:AudioClockSlot,
 }
 impl Owner{
     fn clear_video(&mut self){
-        self.generation=0;self.epoch=0;self.seq=0;self.emitted=0;self.stage=None;self.vram=None;
+        self.generation=0;self.epoch=0;self.seq=0;self.emitted=0;self.stage=None;self.vram=None;self.vram_seq=0;self.vram_emitted=0;
     }
 }
 #[derive(Clone,Default)]
@@ -139,7 +141,11 @@ impl Session{
             if epoch>o.epoch{o.epoch=epoch;o.stage=None;o.vram=None;}
             return;
         }
-        if verb=="VRFUSION_VRAM_V1"&&epoch==o.epoch{
+        // V1 lacked producer identity/time and cannot be current advice. V2
+        // supplies a distinct source observation on the same host monotonic clock.
+        if verb=="VRFUSION_VRAM_V2"&&epoch==o.epoch{
+            let Some(seq)=f.next().and_then(decimal).filter(|v|*v>o.vram_seq)else{return;};
+            let Some(emitted)=f.next().and_then(decimal).filter(|v|*v>o.vram_emitted&&*v<=now&&now-*v<TTL_MS)else{return;};
             let Some(pressure)=f.next().and_then(|v|match v{
                 "unknown"=>Some(VramPressure::Unknown),
                 "normal"=>Some(VramPressure::Normal),
@@ -154,8 +160,11 @@ impl Session{
             if shrink_pm > 1000 { return; }
             let Some(suggest_lower_scale)=f.next().and_then(|v|match v{"0"=>Some(false),"1"=>Some(true),_=>None})else{return;};
             let Some(suppress_net_blame)=f.next().and_then(|v|match v{"0"=>Some(false),"1"=>Some(true),_=>None})else{return;};
-            if f.next().is_some(){return;}
-            o.vram=Some(VramSnapshot{pressure,usage_pm,shrink_pm,suggest_lower_scale,suppress_net_blame,observed:now});
+            if f.next()!=Some("END_VRAM")||f.next().is_some()||suggest_lower_scale!=matches!(pressure,VramPressure::High|VramPressure::OverBudget)||
+                suppress_net_blame!=matches!(pressure,VramPressure::Elevated|VramPressure::High|VramPressure::OverBudget)||
+                (pressure==VramPressure::Unknown&&(usage_pm!=0||shrink_pm!=0)){return;}
+            o.vram_seq=seq;o.vram_emitted=emitted;
+            o.vram=Some(VramSnapshot{pressure,usage_pm,shrink_pm,suggest_lower_scale,suppress_net_blame,emitted});
             return;
         }
         if verb!="VRFUSION_STAGE_V1"||epoch!=o.epoch||epoch%2!=0{return;}
@@ -172,7 +181,7 @@ impl Session{
     }
     pub fn vram_snapshot(&self,now:u64)->Option<VramSnapshot>{
         let o=self.0.lock().unwrap_or_else(|e|e.into_inner());
-        o.vram.filter(|s|now>=s.observed&&now-s.observed<TTL_MS)
+        o.vram.filter(|s|now>=s.emitted&&now-s.emitted<TTL_MS)
     }
 }
 #[cfg(test)]
@@ -278,39 +287,69 @@ mod tests{
     #[test]fn impossible_vram_shrink_does_not_refresh_or_replace_over_budget(){
         let s=Session::default();
         s.record("VRFUSION_STAGE_OWNER_V1 ff 2",100);
-        s.record("VRFUSION_VRAM_V1 ff 2 over_budget 1050 1000 1 1",100);
+        s.record("VRFUSION_VRAM_V2 ff 2 1 100 over_budget 1050 1000 1 1 END_VRAM",100);
         let original=s.vram_snapshot(100).unwrap();
         assert_eq!((original.usage_pm,original.shrink_pm),(1050,1000));
         for shrink in [1001,u32::MAX] {
-            s.record(&format!("VRFUSION_VRAM_V1 ff 2 normal 10 {shrink} 0 0"),101);
+            s.record(&format!("VRFUSION_VRAM_V2 ff 2 2 101 normal 10 {shrink} 0 0 END_VRAM"),101);
             assert_eq!(s.vram_snapshot(101),Some(original));
         }
         assert!(s.vram_snapshot(100+TTL_MS).is_none());
     }
     #[test]fn vram_advisory_is_owner_epoch_ttl_bound_and_rejects_malformed(){
         let s=Session::default();
-        s.record("VRFUSION_VRAM_V1 ff 2 high 950 220 1 1",100);
-        assert!(s.vram_snapshot(100).is_none());
+        let good="VRFUSION_VRAM_V2 ff 2 1 100 high 950 220 1 1 END_VRAM";
+        s.record(good,100);assert!(s.vram_snapshot(100).is_none());
         s.record("VRFUSION_STAGE_OWNER_V1 ff 2",100);
         s.record("VRFUSION_VRAM_V1 ff 2 high 950 220 1 1",100);
-        assert_eq!(s.vram_snapshot(100),Some(VramSnapshot{pressure:VramPressure::High,usage_pm:950,shrink_pm:220,suggest_lower_scale:true,suppress_net_blame:true,observed:100}));
-        assert!(s.vram_snapshot(100+TTL_MS).is_none());
-        // Wrong epoch / malformed / extra field ignored without overwriting prior valid snapshot.
-        s.record("VRFUSION_VRAM_V1 ff 3 normal 100 0 0 0",150);
-        s.record("VRFUSION_VRAM_V1 ff 2 bogus 100 0 0 0",150);
-        s.record("VRFUSION_VRAM_V1 ff 2 normal 100 0 0 0 extra",150);
-        s.record("VRFUSION_VRAM_V1 ff 2 normal 4294967296 0 0 0",150);
-        assert_eq!(s.vram_snapshot(150).unwrap().pressure,VramPressure::High);
-        // Epoch change and clear wipe VRAM snapshot cleanly.
-        s.record("VRFUSION_STAGE_EPOCH_V1 ff 4",200);
-        assert!(s.vram_snapshot(200).is_none());
-        s.record("VRFUSION_VRAM_V1 ff 4 over_budget 1050 0 1 1",210);
-        assert_eq!(s.vram_snapshot(210).unwrap().pressure,VramPressure::OverBudget);
-        s.clear();
-        assert!(s.vram_snapshot(210).is_none());
+        assert!(s.vram_snapshot(100).is_none());
+        s.record(good,200); // producer clock, NOT pipe receipt
+        let original=VramSnapshot{pressure:VramPressure::High,usage_pm:950,shrink_pm:220,suggest_lower_scale:true,suppress_net_blame:true,emitted:100};
+        assert_eq!(s.vram_snapshot(200),Some(original));
+        assert!(s.vram_snapshot(99).is_none());
+        for bad in [
+            good,
+            "VRFUSION_VRAM_V2 ff 2 1 250 normal 100 0 0 0 END_VRAM",
+            "VRFUSION_VRAM_V2 ff 2 2 100 normal 100 0 0 0 END_VRAM",
+            "VRFUSION_VRAM_V2 ff 2 2 99 normal 100 0 0 0 END_VRAM",
+            "VRFUSION_VRAM_V2 ff 2 2 251 normal 100 0 0 0 END_VRAM",
+            "VRFUSION_VRAM_V2 ff 2 2 0 normal 100 0 0 0 END_VRAM",
+            "VRFUSION_VRAM_V2 aa 2 2 250 normal 100 0 0 0 END_VRAM",
+            "VRFUSION_VRAM_V2 ff 3 2 250 normal 100 0 0 0 END_VRAM",
+            "VRFUSION_VRAM_V2 ff 2 2 250 bogus 100 0 0 0 END_VRAM",
+            "VRFUSION_VRAM_V2 ff 2 2 250 normal 100 0 0 0 END_VRA",
+            "VRFUSION_VRAM_V2 ff 2 2 250 normal 100 0 0 0 END_VRAM extra",
+            "VRFUSION_VRAM_V2 ff 2 2 250 normal 4294967296 0 0 0 END_VRAM",
+            "VRFUSION_VRAM_V2 ff 2 18446744073709551616 250 normal 100 0 0 0 END_VRAM",
+            "VRFUSION_VRAM_V2 ff 2 2 250 high 100 0 0 1 END_VRAM",
+            "VRFUSION_VRAM_V2 ff 2 2 250 elevated 100 0 0 0 END_VRAM",
+            "VRFUSION_VRAM_V2 ff 2 2 250 unknown 100 0 0 0 END_VRAM",
+            "VRFUSION_VRAM_V1 ff 2 normal 100 0 0 0",
+        ]{s.record(bad,250);assert_eq!(s.vram_snapshot(250),Some(original),"{bad}");}
+        assert_eq!(s.vram_snapshot(100+TTL_MS-1),Some(original));
+        s.record("VRFUSION_VRAM_V2 ff 2 2 101 normal 100 0 0 0 END_VRAM",101+TTL_MS);
+        assert!(s.vram_snapshot(101+TTL_MS).is_none());
+        s.record(good,101+TTL_MS);assert!(s.vram_snapshot(101+TTL_MS).is_none());
+        s.record("VRFUSION_STAGE_EPOCH_V1 ff 3",3000);assert!(s.vram_snapshot(3000).is_none());
+        s.record("VRFUSION_VRAM_V2 ff 2 2 3000 normal 100 0 0 0 END_VRAM",3000);
+        assert!(s.vram_snapshot(3000).is_none());
+        // Local allocation pressure is useful even in an odd (black) epoch.
+        s.record("VRFUSION_VRAM_V2 ff 3 2 3000 over_budget 1050 0 1 1 END_VRAM",3000);
+        assert_eq!(s.vram_snapshot(3000).unwrap().pressure,VramPressure::OverBudget);
+        assert!(s.snapshot(3000).is_none());
+        s.record("VRFUSION_STAGE_EPOCH_V1 ff 4",3100);assert!(s.vram_snapshot(3100).is_none());
+        s.record("VRFUSION_VRAM_V2 ff 4 2 3100 normal 100 0 0 0 END_VRAM",3100);
+        assert!(s.vram_snapshot(3100).is_none());
+        s.record("VRFUSION_VRAM_V2 ff 4 3 3100 unknown 0 0 0 0 END_VRAM",3100);
+        assert_eq!(s.vram_snapshot(3100).unwrap().pressure,VramPressure::Unknown);
+        s.clear();assert!(s.vram_snapshot(3100).is_none());
+        s.record("VRFUSION_STAGE_OWNER_V1 1 2",3200);
+        s.record("VRFUSION_VRAM_V2 ff 4 4 3200 high 950 0 1 1 END_VRAM",3200);
+        assert!(s.vram_snapshot(3200).is_none());
+        s.record("VRFUSION_VRAM_V2 1 2 1 3200 normal 100 0 0 0 END_VRAM",3200);
+        assert!(s.vram_snapshot(3200).is_some());
         s.finish(OwnedExit::Clean);
-        s.record("VRFUSION_STAGE_OWNER_V1 ff 2",220);
-        s.record("VRFUSION_VRAM_V1 ff 2 normal 100 0 0 0",220);
-        assert!(s.vram_snapshot(220).is_none());
+        s.record("VRFUSION_VRAM_V2 1 2 2 3201 normal 100 0 0 0 END_VRAM",3201);
+        assert!(s.vram_snapshot(3201).is_none());
     }
 }
