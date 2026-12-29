@@ -3166,6 +3166,16 @@ class DriverPoseTests(unittest.TestCase):
         self.assertLess(command.index("selectedActionLock.lock();"), command.index("BeginFbtAutoLocked("))
         self.assertEqual(command.count('if(vrfusion::RequiresActiveKinectSensor(dispatch)&&!g_kinectSelectedActive.load())reply="ERROR:kinect-not-selected";'), 2)
 
+    def test_kinect_inventory_scan_must_begin_after_pending_choice(self):
+        kinect=section("static void KinectThread()", "static void DriverCommandThread()")
+        loop=kinect[kinect.index("while(g_running) {"):kinect.index("KinectSdkOpenApi api;")]
+        # Each receipt/commit access owns the selector lock, but the SDK scan
+        # between them is outside it. A late SELECT cannot use a pre-SELECT scan.
+        expected=r"\{\s*std::lock_guard<std::mutex> lock\(g_kinectSensorMutex\);\s*begun=g_kinectSensorSelector.BeginInventoryObservation\(\);\s*\}\s*auto next=EnumerateKinectSensors\(\);\s*\{\s*std::lock_guard<std::mutex> lock\(g_kinectSensorMutex\);"
+        self.assertRegex(loop,expected)
+        self.assertLess(loop.index("EnumerateKinectSensors()"),loop.index("CompleteInventoryObservation(begun,std::move(next),epoch)"))
+        self.assertNotIn("CommitPending(",loop)
+
     def test_desktop_v2_capture_and_retirement_wiring(self):
         kinect = section("static void KinectThread()", "static void DriverCommandThread()")
         stages = ["frameGeneration=PendingFbtGeneration()", "SafeGetSkeletonFrame(sensor,",

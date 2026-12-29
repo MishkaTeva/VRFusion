@@ -72,6 +72,63 @@ void IncompleteNeverAuto() {
     KinectSensorSelector repeatedEpoch;repeatedEpoch.Observe(one,e1);assert(repeatedEpoch.Pending());
     assert(repeatedEpoch.CommitPending(busy,e1).empty());assert(repeatedEpoch.State()==KinectSensorState::Unavailable);
 }
+void ObservationCausality() {
+    const auto one=Inventory({{L"private-A",true}});
+    const auto two=Inventory({{L"private-B",true},{L"private-A",true}});
+    const auto reversed=Inventory({{L"private-A",true},{L"private-B",true}});
+    // Initial singleton remains automatic, but only after its next scan.
+    KinectSensorSelector automatic;
+    const auto first=automatic.BeginInventoryObservation();assert(!first.slot);
+    assert(automatic.CompleteInventoryObservation(first,one,e1).empty()&&automatic.Pending());
+    const auto autoPending=automatic.BeginInventoryObservation();assert(autoPending.slot==1);
+    assert(automatic.CompleteInventoryObservation(autoPending,one,{})==L"private-A");
+    // SELECT arrives while an earlier SDK scan is in flight. Its old result
+    // must not commit even if it matches the previously displayed list.
+    KinectSensorSelector s;s.Observe(two,e1);
+    const auto beforeSelect=s.BeginInventoryObservation();assert(!beforeSelect.slot);
+    assert(s.Select(e1,2)==KinectSelectResult::Queued);
+    assert(s.CompleteInventoryObservation(beforeSelect,two,{}).empty());
+    assert(s.Pending()&&!s.CanFinish());
+    const auto exact=s.BeginInventoryObservation();assert(exact.slot==2);
+    assert(s.CompleteInventoryObservation(exact,reversed,{})==L"private-B");
+    assert(!s.Pending()&&s.CanFinish());s.Finish(true);assert(s.Active());
+    // If topology changes before the first post-SELECT scan, retire the pending
+    // choice and epoch. Never auto-select the remaining singleton.
+    KinectSensorSelector stale;stale.Observe(two,e1);
+    const auto oldScan=stale.BeginInventoryObservation();assert(stale.Select(e1,2)==KinectSelectResult::Queued);
+    assert(stale.CompleteInventoryObservation(oldScan,two,{}).empty()&&stale.Pending());
+    const auto oldPending=stale.BeginInventoryObservation();
+    assert(stale.CompleteInventoryObservation(oldPending,one,e2).empty());
+    assert(stale.State()==KinectSensorState::Waiting&&!stale.Pending()&&!stale.CanFinish());
+    assert(stale.Select(e1,2)==KinectSelectResult::Stale);
+    // Reappearance is an observed ABA: original pending receipt remains stale.
+    assert(stale.CompleteInventoryObservation(stale.BeginInventoryObservation(),two,e3).empty());
+    assert(stale.Select(e3,2)==KinectSelectResult::Queued);
+    assert(stale.CompleteInventoryObservation(oldPending,two,{}).empty()&&stale.Pending());
+    assert(stale.CompleteInventoryObservation(stale.BeginInventoryObservation(),two,{})==L"private-B");
+    // Same-count readiness change cannot use stale evidence; Stop wins too.
+    KinectSensorSelector readiness;readiness.Observe(two,e1);assert(readiness.Select(e1,2)==KinectSelectResult::Queued);
+    const auto readyPending=readiness.BeginInventoryObservation();
+    const auto blocked=Inventory({{L"private-B",false},{L"private-A",true}});
+    assert(readiness.CompleteInventoryObservation(readyPending,blocked,e2).empty());
+    assert(readiness.Select(e2,2)==KinectSelectResult::Unavailable);
+    assert(readiness.Select(e2,1)==KinectSelectResult::Queued);
+    const auto stopped=readiness.BeginInventoryObservation();readiness.Stop();
+    assert(readiness.CompleteInventoryObservation(stopped,blocked,{}).empty());
+    assert(readiness.State()==KinectSensorState::Stopped&&!readiness.CanFinish());
+    // Alias ordering is exact private-ID sorting, independent of SDK index.
+    std::array<KinectSensorEntry,3> rows{{{L"private-A",true},{L"private-B",false},{L"private-C",true}}};
+    const auto order=[](const KinectSensorEntry& a,const KinectSensorEntry& b){return a.id<b.id;};
+    do {
+        const auto sorted=Inventory({rows[0],rows[1],rows[2]});
+        KinectSensorSelector aliases;aliases.Observe(sorted,e1);
+        assert(aliases.Select(e1,2)==KinectSelectResult::Unavailable);
+        assert(aliases.Select(e1,3)==KinectSelectResult::Queued);
+        const auto scan=aliases.BeginInventoryObservation();
+        const auto remapped=Inventory({rows[2],rows[1],rows[0]});
+        assert(aliases.CompleteInventoryObservation(scan,remapped,{})==L"private-C");
+    } while(std::next_permutation(rows.begin(),rows.end(),order));
+}
 struct FakeSensor {std::wstring id;bool ready=true;int init=0,shutdown=0,release=0;};
 struct FakeApi {
     using Handle=FakeSensor*;
@@ -141,4 +198,4 @@ void ProtocolAndGates() {
     assert(maxList.Format(nonce).size()<256);
 }
 }
-int main(){SelectionLifecycle();IncompleteNeverAuto();ExactInstanceCalls();FinalAndRuntimeReadiness();ProtocolAndGates();std::puts("KINECT_SENSOR_SELECTION_PASS (5 groups)");}
+int main(){SelectionLifecycle();IncompleteNeverAuto();ObservationCausality();ExactInstanceCalls();FinalAndRuntimeReadiness();ProtocolAndGates();std::puts("KINECT_SENSOR_SELECTION_PASS (6 groups)");}

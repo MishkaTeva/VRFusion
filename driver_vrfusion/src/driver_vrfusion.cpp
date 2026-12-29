@@ -3140,12 +3140,16 @@ static void KinectThread() {
     // the complete inventory before committing its exact private ID.
     std::wstring chosen;
     while(g_running) {
+        vrfusion::KinectSensorSelector::InventoryObservation begun;
+        {
+            std::lock_guard<std::mutex> lock(g_kinectSensorMutex);
+            begun=g_kinectSensorSelector.BeginInventoryObservation();
+        }
         auto next=EnumerateKinectSensors();
         {
             std::lock_guard<std::mutex> lock(g_kinectSensorMutex);
             const auto epoch=g_kinectSensorSelector.NeedsEpoch(next)?NewOpaqueDriverEpoch():std::string{};
-            if(g_kinectSensorSelector.Pending())chosen=g_kinectSensorSelector.CommitPending(std::move(next),epoch);
-            else g_kinectSensorSelector.Observe(std::move(next),epoch);
+            chosen=g_kinectSensorSelector.CompleteInventoryObservation(begun,std::move(next),epoch);
         }
         if(!chosen.empty())break;
         Sleep(250);

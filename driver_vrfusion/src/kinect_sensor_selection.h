@@ -93,6 +93,32 @@ class KinectSensorSelector {
         }
     }
 public:
+    // Capture before the SDK enumeration, under the same selector mutex as
+    // Select. This contains no connection ID, only the pending opaque route.
+    struct InventoryObservation {
+        std::array<char,32> epoch{};
+        std::size_t slot=0;
+        bool operator==(const InventoryObservation& other) const {return slot==other.slot&&epoch==other.epoch;}
+    };
+    InventoryObservation BeginInventoryObservation() const {
+        InventoryObservation observation;
+        if(Pending()&&KinectOpaqueHex(epoch_,32)&&selected_&&selected_<=inventory_.count) {
+            std::copy(epoch_.begin(),epoch_.end(),observation.epoch.begin());
+            observation.slot=selected_;
+        }
+        return observation;
+    }
+    // Only the acquisition worker observes/commits; commands can queue a
+    // choice while the SDK enumeration is outside the lock. A scan that began
+    // before that choice must neither commit nor retire it. Retry a fresh scan.
+    // Stop removes Pending, and Observe ignores the stopped lifecycle.
+    std::wstring CompleteInventoryObservation(const InventoryObservation& begun,KinectInventory next,std::string epoch) {
+        if(Pending()) {
+            if(!begun.slot||!(begun==BeginInventoryObservation()))return {};
+            return CommitPending(std::move(next),std::move(epoch));
+        }
+        Observe(std::move(next),std::move(epoch));return {};
+    }
     KinectSensorState State() const {return state_;}
     bool Active() const {return state_==KinectSensorState::Active;}
     KinectActiveRoute ActiveRoute() const {

@@ -290,4 +290,30 @@ mod tests {
         }
     }
 
+    #[test]
+    fn incomplete_topology_uses_unknown_not_zero_or_shared_advice(){
+        for en in [false,true] {
+            let now=Instant::now();let mut probe=Probe::default();let ctx=egui::Context::default();
+            let (tx,_cancel,done,worker)=fake();
+            assert!(probe.request_with(true,now,||Some(worker)));
+            tx.send(Snapshot::Observed{cameras:2,problem_cameras:None,problem_codes:None,
+                relation:Relation::Unknown,adb_interfaces:None}).unwrap();
+            done.store(true,Ordering::Release);
+            let (_,out)=paint(&mut probe,&ctx,true,en,now,vec![],||panic!("completion render spawned"));
+            let unknown=Text::UsbTopologyUnknown.get(en);
+            assert!(shown(&out,&format!("{}: 2",Text::UsbTopologyCameras.get(en))));
+            for field in [Text::UsbTopologyProblems,Text::UsbTopologyPair,Text::UsbTopologyAdbInterfaces] {
+                assert!(shown(&out,&format!("{}: {unknown}",field.get(en))));
+                assert!(!shown(&out,&format!("{}: 0",field.get(en))));
+            }
+            for bucket in [Text::UsbTopologyCode10,Text::UsbTopologyCode22,Text::UsbTopologyCode43,Text::UsbTopologyCodeOther] {
+                let prefix=format!("{}:",bucket.get(en));
+                assert!(!out.shapes.iter().any(|entry|matches!(&entry.shape,egui::Shape::Text(t) if t.galley.text().starts_with(&prefix))));
+            }
+            assert!(shown(&out,Text::UsbTopologyPhoneUnknown.get(en)));
+            assert!(!shown(&out,Text::UsbTopologySharedHint.get(en)));
+            assert!(out.platform_output.copied_text.is_empty());
+        }
+    }
+
 }

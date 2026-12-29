@@ -3985,7 +3985,10 @@ impl VRFusionApp {
                                             stage_telemetry::VramPressure::OverBudget=>(if en{"Over budget"}else{"Превышен бюджет"},Self::AMBER),
                                             stage_telemetry::VramPressure::Unknown=>(if en{"Unknown"}else{"Неизвестно"},Self::MUTED),
                                         };
-                                        Self::metric(ui,if en{"GPU VRAM pressure (advisory)"}else{"Давление VRAM GPU (совет)"},format!("{label} ({:.1}% / -{:.1}%)",vram.usage_pm as f64/10.0,vram.shrink_pm as f64/10.0),tone);
+                                        // Unknown means the native query failed/unavailable; its zero fields are placeholders, not measurements.
+                                        let value=if vram.pressure==stage_telemetry::VramPressure::Unknown{label.into()}
+                                            else{format!("{label} ({:.1}% / -{:.1}%)",vram.usage_pm as f64/10.0,vram.shrink_pm as f64/10.0)};
+                                        Self::metric(ui,if en{"GPU VRAM pressure (advisory)"}else{"Давление VRAM GPU (совет)"},value,tone);
                                         if vram.suggest_lower_scale{
                                             Self::help(ui,if en{"High VRAM pressure: consider lowering render scale before blaming Wi-Fi."}else{"Высокое давление VRAM: сначала проверь масштаб рендера, прежде чем винить Wi-Fi."});
                                         }
@@ -8082,7 +8085,16 @@ mod tests {
             assert!(shown(&out, high_val), "missing VRAM high value for en={en}");
             assert!(shown(&out, advice), "missing VRAM advice for en={en}");
 
-            owner.record(&format!("VRFUSION_VRAM_V2 deadbeef 2 2 {} normal 410 0 0 0 END_VRAM",now-3), stage_telemetry::ticks());
+            owner.record(&format!("VRFUSION_VRAM_V2 deadbeef 2 2 {} unknown 0 0 0 0 END_VRAM",now-3), stage_telemetry::ticks());
+            let out_unknown = draw(&mut app);
+            let unknown = if en { "Unknown" } else { "Неизвестно" };
+            assert!(shown(&out_unknown, label));
+            assert!(shown(&out_unknown, unknown), "missing VRAM unknown value for en={en}");
+            assert!(!shown(&out_unknown, &format!("{unknown} (0.0% / -0.0%)")), "unavailable VRAM fields must not appear as measurements");
+            assert!(!shown(&out_unknown, high_val));
+            assert!(!shown(&out_unknown, advice));
+
+            owner.record(&format!("VRFUSION_VRAM_V2 deadbeef 2 3 {} normal 410 0 0 0 END_VRAM",now-2), stage_telemetry::ticks());
             let out_norm = draw(&mut app);
             let norm_val = if en { "Normal (41.0% / -0.0%)" } else { "Норма (41.0% / -0.0%)" };
             assert!(shown(&out_norm, norm_val), "missing VRAM normal value for en={en}");
@@ -8094,7 +8106,7 @@ mod tests {
             assert!(!shown(&out_epoch, label), "epoch bump and unverified legacy must clear VRAM line for en={en}");
             assert!(!shown(&out_epoch, advice));
 
-            owner.record(&format!("VRFUSION_VRAM_V2 deadbeef 3 3 {} over_budget 1025 250 1 1 END_VRAM",now-2), stage_telemetry::ticks());
+            owner.record(&format!("VRFUSION_VRAM_V2 deadbeef 3 4 {} over_budget 1025 250 1 1 END_VRAM",now-1), stage_telemetry::ticks());
             owner.finish(stage_telemetry::OwnedExit::Clean);
             let out_done = draw(&mut app);
             assert!(!shown(&out_done, label), "finish must clear VRAM line for en={en}");
