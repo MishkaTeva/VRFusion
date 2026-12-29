@@ -14,6 +14,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
+import java.util.function.Function;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -361,6 +362,124 @@ public final class TcpCommandLineTest {
         @Override public void setSoTimeout(int timeout){}
         String response(){return new String(output.toByteArray(),StandardCharsets.UTF_8);}
     }
+
+    /** A forwarded connection can close while startup is pending, or after a
+     * command was handled but before its complete ACK reached the client.
+     * Exercise the production framing/writer with the pure lease model; this
+     * does not simulate Android's service/sensor readiness or client retries. */
+    private static void startupLeaseRetry() throws IOException {
+        String a="0123456789abcdef0123456789abcdef",b="abcdef0123456789abcdef0123456789";
+        PcTrackingLease lease=new PcTrackingLease();
+        AtomicReference<PcTrackingLease.AudioLease> audio=new AtomicReference<>();
+        AtomicLong clock=new AtomicLong(100);
+        AtomicInteger calls=new AtomicInteger();
+        ScheduledThreadPoolExecutor deadlines=TcpCommandLine.writeDeadlines();
+        Semaphore slots=TcpCommandLine.persistentSlots();
+        Function<String,TcpCommandLine.Reply> dispatch=line->{
+            calls.incrementAndGet();
+            String cmd=TcpCommandLine.commandBody(line);
+            String[] parts=cmd.split(" ",-1);
+            equal(2,parts.length);equal(true,PcTrackingLease.validToken(parts[1]));
+            if(TcpCommandLine.terminalStop(cmd))
+                return new TcpCommandLine.Reply("PC_SESSION:"+lease.release(parts[1]).name()+"\n",true);
+            equal("PC_RENEW",parts[0]);
+            long now=clock.get();
+            PcTrackingLease.Status status=lease.renew(parts[1],now);
+            PcTrackingLease.AudioLease offer=audio.get();
+            boolean renewed=status==PcTrackingLease.Status.OWNED&&offer!=null&&offer.renew(parts[1],now);
+            return new TcpCommandLine.Reply("PC_SESSION:"+PcTrackingLease.renewReply(status,offer!=null,renewed,false)+"\n",false);
+        };
+        class Fixture {
+            void serve(Socket s)throws IOException{
+                TcpCommandLine.serve(s,deadlines,clock::get,clock.get()+TcpCommandLine.TIMEOUT_MS,
+                        slots,()->true,()->()->true,dispatch);
+            }
+            String command(String line)throws IOException{
+                MemorySocket s=new MemorySocket(line+"\n");serve(s);return s.response();
+            }
+        }
+        Fixture fixture=new Fixture();
+        try {
+            MemorySocket empty=new MemorySocket("");
+            fixture.serve(empty);
+            equal("",empty.response());equal(0,calls.get());equal(false,lease.isPcOwned());
+            equal("PC_SESSION:STALE\n",fixture.command("PC_RENEW "+a));
+            equal(false,lease.isPcOwned()); // a renewal never grants ownership
+            equal(PcTrackingLease.Claim.OWNED,lease.claim(a,true,clock.get()));
+            PcTrackingLease.AudioLease firstAudio=new PcTrackingLease.AudioLease(a,clock.get());
+            audio.set(firstAudio);equal(true,firstAudio.claimConnection(a,clock.get()));
+
+            clock.set(200L);
+            ByteArrayOutputStream partial=new ByteArrayOutputStream();
+            Socket lostAck=new Socket(){
+                final InputStream input=new ByteArrayInputStream(utf8("PC_RENEW "+a+"\n"));
+                @Override public InputStream getInputStream(){return input;}
+                @Override public void setSoTimeout(int timeout){}
+                @Override public OutputStream getOutputStream(){return new OutputStream(){
+                    @Override public void write(int value)throws IOException{
+                        if(partial.size()==12)throw new IOException("fixture ACK interrupted");
+                        partial.write(value);
+                    }
+                };}
+            };
+            rejects(IOException.class,()->fixture.serve(lostAck));
+            equal("PC_SESSION:O",new String(partial.toByteArray(),StandardCharsets.UTF_8));
+            equal(2,calls.get()); // dispatch happened despite the incomplete reply
+            equal(true,lease.liveOwner(a,200+PcTrackingLease.TTL_MS-1));
+            equal(false,firstAudio.claimConnection(a,201)); // retry cannot reopen an offer
+            equal("PC_SESSION:STALE\n",fixture.command("PC_RENEW "+b));
+            clock.set(300L);
+            equal("PC_SESSION:OWNED\n",fixture.command("PC_RENEW "+a));
+            equal(false,firstAudio.claimConnection(a,301));
+
+            // A persistent PC_RENEW with no delimiter must not extend the
+            // deadline, even when the exact currently-owned token was received.
+            clock.set(400L);
+            MemorySocket truncated=new MemorySocket("HELLO_V2\nPC_RENEW "+a);
+            int before=calls.get();
+            rejects(EOFException.class,()->fixture.serve(truncated));
+            equal("KEEPALIVE\n",truncated.response());equal(before,calls.get());
+            equal(TcpCommandLine.MAX_PERSISTENT,slots.availablePermits());
+
+            // A persistent channel cannot renew on its old binding after
+            // A -> B -> A, even with a complete and valid owner command queued.
+            TcpCommandLine.PeerEpoch epoch=new TcpCommandLine.PeerEpoch();
+            epoch.select("A");BooleanSupplier bound=epoch.bind("A");
+            ByteArrayOutputStream retired=new ByteArrayOutputStream();
+            Socket oldPeer=new Socket(){
+                final InputStream input=new ByteArrayInputStream(utf8("HELLO_V2\nPC_RENEW "+a+"\n"));
+                @Override public InputStream getInputStream(){return input;}
+                @Override public void setSoTimeout(int timeout){}
+                @Override public OutputStream getOutputStream(){return new OutputStream(){
+                    @Override public void write(int value){
+                        retired.write(value);
+                        if(value=='\n'){epoch.select("B");epoch.select("A");}
+                    }
+                };}
+            };
+            TcpCommandLine.serve(oldPeer,deadlines,clock::get,clock.get()+TcpCommandLine.TIMEOUT_MS,
+                    slots,()->true,()->bound,dispatch);
+            equal("KEEPALIVE\n",new String(retired.toByteArray(),StandardCharsets.UTF_8));
+            equal(false,bound.getAsBoolean());equal(before,calls.get());
+            equal(TcpCommandLine.MAX_PERSISTENT,slots.availablePermits());
+            equal(true,firstAudio.live(300+PcTrackingLease.TTL_MS-1));
+            equal(false,firstAudio.live(300+PcTrackingLease.TTL_MS));
+            clock.set(300+PcTrackingLease.TTL_MS);
+            equal("PC_SESSION:EXPIRED\n",fixture.command("PC_RENEW "+a));
+            equal(true,lease.expire(clock.get()));
+            firstAudio.close();
+
+            equal(PcTrackingLease.Claim.OWNED,lease.claim(b,true,clock.get()));
+            audio.set(new PcTrackingLease.AudioLease(b,clock.get()));
+            equal("PC_SESSION:STALE\n",fixture.command("PC_RENEW "+a));
+            equal("PC_SESSION:STALE\n",fixture.command("PC_STOP "+a));
+            equal("PC_SESSION:OWNED\n",fixture.command("PC_RENEW "+b));
+            equal("PC_SESSION:STOPPED\n",fixture.command("PC_STOP "+b));
+            equal(false,lease.isPcOwned());
+            equal("PC_SESSION:STALE\n",fixture.command("PC_RENEW "+b));
+        } finally {deadlines.shutdownNow();}
+    }
+
     private static long nowMs(){return TimeUnit.NANOSECONDS.toMillis(System.nanoTime());}
     private static void send(Socket socket,String line)throws IOException{
         socket.getOutputStream().write(line.getBytes(StandardCharsets.UTF_8));socket.getOutputStream().flush();
@@ -629,6 +748,7 @@ public final class TcpCommandLineTest {
         writeAndPool();
         persistentLimits();
         routingAndPeerEpoch();
+        startupLeaseRetry();
         finalAckGrace();
         retirementAndRejectedWrite();
         persistentLoopback();

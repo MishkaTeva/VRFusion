@@ -73,7 +73,8 @@ elif args == ["mdns", "services"]:
 elif args == ["connect", "192.0.2.33:38587"]:
     (directory / "connected").touch()
 elif "ip -4 addr show wlan0" in args:
-    print(" inet 192.0.2.33/24")
+    wifi = directory / "adb-wifi"
+    print(wifi.read_text() if wifi.exists() else " inet 192.0.2.33/24")
 elif mode == "usb-forward-conflict" and args[-4:] == ["forward", "--no-rebind", "tcp:9552", "tcp:9552"]:
     sys.exit(1)
 """
@@ -1184,6 +1185,24 @@ class Launcher(unittest.TestCase):
         self.assertNotIn("192.0.2.88", log)
         self.assertNotIn("192.168.31.124", log)
         self.assertNotIn("forward", log)
+
+    def test_usb_wlan_source_unknown_stops_before_transport(self):
+        # ADB's USB transport does not carry the phone-to-PC UDP IMU stream.
+        # Never guess its physical source from the loopback video endpoint,
+        # or choose one of several reported addresses arbitrarily.
+        for reply in ("", "inet 192.0.2.33/24\ninet 192.0.2.44/24\n"):
+            with self.subTest(reply=reply):
+                (self.root / "adb-wifi").write_text(reply, encoding="ascii")
+                launcher = self.start()
+                output = launcher.communicate(timeout=12)[0]
+                self.assertEqual(launcher.returncode, 1, output)
+                self.assertIn("unavailableorambiguous", "".join(output.split()))
+                self.assertFalse(self.imu.requests)
+                self.assertFalse(self.display.requests)
+                self.assertFalse(self.display.pc_lease_commands)
+                self.assertEqual(self.encoders(), [])
+        rows = (self.root / "adb.log").read_text().splitlines()
+        self.assertEqual(rows, ["devices", "-s PHONE_USB shell ip -4 addr show wlan0"] * 2)
 
     def test_stop_during_startup(self):
         (self.root / "mode").write_text("usb-slow")
@@ -2493,8 +2512,36 @@ function Stop-VrfusionRenderCapLease($Lease) {
     def test_imu_usb_binds_physical_phone_renews_and_reconnects_with_new_nonce(self):
         self.install_adb_fixture("usb")
         self.display.set_rate("60")
+
+        def verify_usb_transport(rows, lease_commands):
+            # Confirm the exact selected device's WLAN first, then forward
+            # only the TCP video and control channels through that serial.
+            query = "-s|MockUSB|shell|ip -4 addr show wlan0"
+            forwards = [row for row in rows if "|forward|" in row]
+            self.assertEqual(rows.count(query), 1)
+            self.assertEqual(forwards, [
+                "-s|MockUSB|forward|--no-rebind|tcp:6004|tcp:6004",
+                "-s|MockUSB|forward|--no-rebind|tcp:9552|tcp:9552",
+                "-s|MockUSB|forward|--remove|tcp:6004",
+                "-s|MockUSB|forward|--remove|tcp:9552",
+            ])
+            self.assertLess(rows.index(query), rows.index(forwards[0]))
+            startup = [row for row in rows if "|shell|" in row and "am start" in row]
+            self.assertEqual(len(startup), 1)
+            self.assertTrue(startup[0].startswith("-s|MockUSB|shell|"))
+            self.assertTrue(startup[0].endswith("--es extra_ip 192.0.2.99"))
+            self.assertLess(rows.index(forwards[1]), rows.index(startup[0]))
+            token = startup[0].split("--es extra_pc_session ", 1)[1].split()[0]
+            self.assertRegex(token, r"^[0-9a-f]{32}$")
+            self.assertIn((b"PC_RENEW", token.encode("ascii")), lease_commands)
+            self.assertIn((b"PC_STOP", token.encode("ascii")), lease_commands)
+            self.assertTrue(all(actual == token.encode("ascii") for _, actual in lease_commands))
+            self.assertIsNone(self.display.pc_token)
+            return token
+
         launcher=self.start()
-        self.wait_encoder_history(launcher,1)
+        rows = self.wait_encoder_history(launcher,1)
+        self.assertEqual(rows[0][-1], "tcp://127.0.0.1:6004")
         first=self.imu.requests[0].split()
         self.assertEqual(first[:2],["BIND_IMU_SESSION","192.0.2.33"])
         self.assertRegex(first[2],r"^[0-9a-f]{32}$")
@@ -2507,11 +2554,15 @@ function Stop-VrfusionRenderCapLease($Lease) {
         self.assertEqual(launcher.wait(timeout=5),0)
         self.assertIn("UNBIND_IMU_SESSION "+first[2],self.imu.requests)
         self.assertIsNone(self.imu.bound)
+        adb_rows = (self.root / "adb-args").read_text().splitlines()
+        first_token = verify_usb_transport(adb_rows, self.display.pc_lease_commands)
+        first_lease_count = len(self.display.pc_lease_commands)
         # Reconnect selected ADB phone with new physical Wi-Fi address.
         (self.root / "adb-wifi").write_text("inet 192.0.2.44/24 scope global wlan0")
         self.mock_launcher.write_text(WRAPPER.replace("-PhoneAddress $Phone","-PhoneAddress '192.0.2.44' -AdbSerial MockUSB"))
         second=self.start()
-        self.wait_encoder_history(second,2)
+        rows = self.wait_encoder_history(second,2)
+        self.assertEqual(rows[1][-1], "tcp://127.0.0.1:6004")
         binds=[r.split() for r in self.imu.requests if r.startswith("BIND_IMU_SESSION ")]
         self.assertEqual(binds[-1][:2],["BIND_IMU_SESSION","192.0.2.44"])
         self.assertNotEqual(binds[-1][2],first[2])
@@ -2519,6 +2570,28 @@ function Stop-VrfusionRenderCapLease($Lease) {
         self.assertEqual(stopped.returncode,0,(stopped.stdout,stopped.stderr))
         self.assertEqual(second.wait(timeout=5),0)
         self.assertIn("UNBIND_IMU_SESSION "+binds[-1][2],self.imu.requests)
+        second_token = verify_usb_transport(
+            (self.root / "adb-args").read_text().splitlines()[len(adb_rows):],
+            self.display.pc_lease_commands[first_lease_count:],
+        )
+        self.assertNotEqual(second_token, first_token)
+        self.assertIsNone(self.imu.bound)
+
+    def test_imu_usb_ambiguous_or_absent_wlan_source_rejected_before_forward(self):
+        self.install_adb_fixture("usb")
+        for reply in ("", "inet 192.0.2.33/24\ninet 192.0.2.44/24\n"):
+            with self.subTest(reply=reply):
+                (self.root / "adb-wifi").write_text(reply, encoding="ascii")
+                launcher = self.start()
+                output = launcher.communicate(timeout=15)[0]
+                self.assertEqual(launcher.returncode, 1, output)
+                self.assertIn("unavailableorambiguous", "".join(output.split()))
+                self.assertFalse(self.imu.requests)
+                self.assertFalse(self.display.requests)
+                self.assertFalse(self.display.pc_lease_commands)
+                self.assertFalse((self.root / "encoder.history").exists())
+        rows = (self.root / "adb-args").read_text().splitlines()
+        self.assertEqual(rows, ["devices", "-s|MockUSB|shell|ip -4 addr show wlan0"] * 2)
 
     def test_imu_mismatched_usb_phone_rejected_before_forward_or_encoder(self):
         self.install_adb_fixture("usb")
@@ -3071,6 +3144,8 @@ with open('helper.stopped','a',encoding='utf-8') as f:
         self.assertEqual(stopped.returncode, 0, (stopped.stdout, stopped.stderr))
         automatic.communicate(timeout=7)
         self.assertEqual(automatic.returncode, 0)
+        self.assertEqual((self.root / "encoder-args").read_text().splitlines()[-1],
+                         "tcp://192.0.2.33:6004")
         rows = adb_args.read_text().splitlines()
         self.assertEqual([row for row in rows if row.startswith("connect|")], ["connect|192.0.2.33:39501"])
         self.assertEqual([row.split("|")[:3] for row in rows if "|shell|" in row],
