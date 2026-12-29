@@ -335,18 +335,67 @@ abstract class VideoSession {
 
         private boolean initialized, wanted = true;
         static final long STOP_TIMEOUT_MS = 5000;
-        private long sequence, pendingStop, stopAt;
+        private long sequence, pendingStop, stopAt, candidateLocalStop;
+        private LocalStopReceipt localStopReceipt;
+
+        // Main-looper request ownership, never persisted. Only a distinct
+        // confirmed local Stop can issue this opaque receipt. Its volatile
+        // revocation is observable by a diagnostic worker without reading UI state.
+        static final class LocalStopReceipt {
+            private volatile boolean revoked;
+            private LocalStopReceipt() {}
+        }
+
+        LocalStopReceipt localStopReceipt() {
+            return !wanted && pendingStop==0 && localStopReceipt!=null && !localStopReceipt.revoked
+                    ? localStopReceipt:null;
+        }
+
+        private void retireLocalStop() {
+            candidateLocalStop=0;
+            if (localStopReceipt!=null) localStopReceipt.revoked=true;
+            localStopReceipt=null;
+        }
+
         boolean wanted() { return wanted; }
         void restore(boolean saved) { if (!initialized) { wanted = saved; initialized = true; } }
         long manualStop(long now) {
+            retireLocalStop(); // generic / PC stop does not grant local diagnostic authority
             initialized = true; wanted = false; stopAt = now;
             return pendingStop = ++sequence;
         }
+        long localManualStop(long now) {
+            long token=manualStop(now);
+            candidateLocalStop=token;
+            return token;
+        }
         boolean pending(long token) { return token != 0 && pendingStop == token; }
-        void stopHandled(long token) { if (pending(token)) pendingStop = 0; }
+
+        // Existing generic retirement (including dispatch failure) deliberately
+        // cannot issue a receipt, even if a future caller uses localManualStop.
+        void stopHandled(long token) {
+            if (pending(token)) { pendingStop=0; retireLocalStop(); }
+        }
+        void stopDispatchFailed(long token) { stopHandled(token); }
+
+        // Future service ACK adapter must call this only after the actual local
+        // Stop is complete, using the same monotonic clock as localManualStop.
+        // Do not depend on periodic expiry (the UI may be paused or delayed).
+        boolean confirmLocalStop(long token,long now) {
+            if (!pending(token) || candidateLocalStop!=token) return false;
+            if (stopAt<0 || now<stopAt || now-stopAt>=STOP_TIMEOUT_MS) {
+                stopHandled(token); // matching invalid ACK retires, never grants
+                return false;
+            }
+            pendingStop=0;
+            candidateLocalStop=0;
+            localStopReceipt=new LocalStopReceipt();
+            return true;
+        }
         boolean expireStop(long now) {
             if (pendingStop == 0 || now < stopAt || now - stopAt < STOP_TIMEOUT_MS) return false;
             pendingStop = 0;
+            retireLocalStop();
             return true; // wanted stays false; only a genuine later Start may revive video
         }
 
@@ -363,6 +412,7 @@ abstract class VideoSession {
 
         boolean acceptedStart() {
             if (pendingStop != 0) return false; // an older queued start cannot undo a local Stop
+            retireLocalStop();
             initialized = wanted = true;
             return true;
         }
@@ -461,6 +511,126 @@ abstract class VideoSession {
     static final class Gate {
         private VideoSession active, wanted;
         private boolean quarantined;
+        private DiagnosticLease diagnostic;
+
+        /**
+         * A separately owned diagnostic may use the decoder slot only after a
+         * matching acknowledged explicit local Stop and actual video retirement.
+         * Neither a disconnected peer nor a cancelled-but-still-retiring worker
+         * constitutes idle. Production Start always takes priority by revocation,
+         * never by starting a second native decoder concurrently.
+         */
+        static final class DiagnosticLease {
+            private final Requests.LocalStopReceipt stopReceipt;
+            private volatile boolean cancelled;
+            private volatile Thread worker;
+            // Terminal evidence is published by the exact worker under Gate.
+            private boolean terminal, cleanupConfirmed;
+            private DiagnosticLease(Requests.LocalStopReceipt stopReceipt) {
+                this.stopReceipt=stopReceipt;
+            }
+            boolean cancelled() { return cancelled || stopReceipt.revoked; }
+            Thread.State workerState() {
+                Thread current=worker;
+                return current==null?null:current.getState();
+            }
+            /** For an owner-independent off-main reaper, never the main looper.
+             * The actual Thread reference cannot escape this lease. */
+            boolean awaitWorkerTermination(long timeoutMs) throws InterruptedException {
+                Thread current=worker;
+                if (current==null || current==Thread.currentThread() || timeoutMs<=0) return false;
+                current.join(timeoutMs);
+                return current.getState()==Thread.State.TERMINATED;
+            }
+        }
+
+        interface DiagnosticWork {
+            // Own every native resource on this worker. Return true only if
+            // all attempted resources have confirmed retirement. Cancellation
+            // is cooperative, not permission to release from another thread.
+            boolean run(DiagnosticLease lease);
+        }
+        enum DiagnosticRelease { STALE, PENDING, RETIRED, QUARANTINED }
+
+        /** Main-looper caller validates visible/local scope separately. */
+        synchronized DiagnosticLease tryReserveDiagnostic(Requests requests,Requests.LocalStopReceipt receipt) {
+            if (quarantined || active!=null || wanted!=null || diagnostic!=null
+                    || requests==null || receipt==null || requests.localStopReceipt()!=receipt) return null;
+            diagnostic=new DiagnosticLease(receipt);
+            return diagnostic;
+        }
+
+        /** Only Gate can start the exact reserved worker, once. Work runs on
+         * its own thread, never as a callback under the Gate monitor. */
+        synchronized boolean startDiagnostic(DiagnosticLease lease,DiagnosticWork work) {
+            if (lease==null || diagnostic!=lease || lease.worker!=null) return false;
+            if (lease.cancelled() || work==null) { cancelDiagnosticLocked(); return false; }
+            try {
+                Thread worker=new Thread(() -> runDiagnostic(lease,work),"VRFusion-CodecDiagnostic");
+                worker.setDaemon(true);
+                lease.worker=worker;
+                worker.start();
+                return true;
+            } catch (RuntimeException | Error unavailable) {
+                lease.cancelled=true;
+                // Only Gate owns Thread.start. NEW means it never ran and no
+                // diagnostic resource could have been acquired. Otherwise keep
+                // ownership until that exact worker's termination is observed.
+                if (lease.worker==null || lease.worker.getState()==Thread.State.NEW) {
+                    diagnostic=null;
+                    launch();
+                }
+                return false;
+            }
+        }
+
+        private void runDiagnostic(DiagnosticLease lease,DiagnosticWork work) {
+            boolean confirmed=false;
+            try {
+                // A revoked-before-entry worker has acquired nothing.
+                confirmed=lease.cancelled() || work.run(lease);
+            } catch (RuntimeException | Error unavailable) {
+                // No affirmative cleanup receipt on exception.
+            } finally {
+                synchronized (this) {
+                    if (diagnostic==lease && lease.worker==Thread.currentThread()) {
+                        lease.terminal=true;
+                        lease.cleanupConfirmed=confirmed;
+                    }
+                }
+            }
+        }
+
+        synchronized boolean cancelDiagnostic(DiagnosticLease lease) {
+            if (lease==null || diagnostic!=lease) return false;
+            cancelDiagnosticLocked();
+            return true;
+        }
+
+        private void cancelDiagnosticLocked() {
+            diagnostic.cancelled=true;
+            if (diagnostic.worker==null) {
+                // Gate never launched a worker: no native resource exists.
+                diagnostic=null;
+                launch();
+            }
+        }
+
+        /** Only actual worker termination releases the physical reservation.
+         * A terminal boolean while still RUNNABLE is insufficient. */
+        synchronized DiagnosticRelease reapDiagnostic(DiagnosticLease lease) {
+            if (lease==null || diagnostic!=lease) return DiagnosticRelease.STALE;
+            if (lease.worker==null || lease.worker.getState()!=Thread.State.TERMINATED)
+                return DiagnosticRelease.PENDING;
+            boolean confirmed=lease.terminal && lease.cleanupConfirmed;
+            diagnostic=null;
+            if (!confirmed) {
+                quarantine();
+                return DiagnosticRelease.QUARANTINED;
+            }
+            launch();
+            return DiagnosticRelease.RETIRED;
+        }
 
         synchronized void start(VideoSession next) {
             if (next == wanted || next.stopped()) return;
@@ -470,6 +640,10 @@ abstract class VideoSession {
             }
             if (wanted != null && wanted != active) wanted.cancel();
             wanted = next;
+            if (diagnostic!=null) {
+                cancelDiagnosticLocked();
+                return; // newest wanted survives until confirmed diagnostic retirement
+            }
             if (active == null) launch();
             else active.cancel();
         }
@@ -482,8 +656,15 @@ abstract class VideoSession {
         }
 
         private void launch() {
+            if (active!=null || diagnostic!=null || quarantined) return;
             active = wanted;
             if (active != null) active.launchWorkers(this);
+        }
+
+        private void quarantine() {
+            quarantined = true;
+            if (wanted != null) wanted.cancel();
+            wanted = null;
         }
 
         private synchronized void finished(VideoSession session) {
@@ -492,9 +673,7 @@ abstract class VideoSession {
             active = null;
             if (session.releaseFailed) {
                 // A failed native release is not proof that its resources are available again.
-                quarantined = true;
-                if (wanted != null) wanted.cancel();
-                wanted = null;
+                quarantine();
             } else {
                 launch();
             }

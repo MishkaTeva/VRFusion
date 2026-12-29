@@ -810,6 +810,213 @@ public final class VideoSessionTest {
         check(!restored.wanted() && restored.acceptedStart(), "restored manual stop and later explicit start");
     }
 
+    private static VideoSession.Requests.LocalStopReceipt confirmedLocalStop(VideoSession.Requests requests,long now) {
+        long token=requests.localManualStop(now);
+        check(requests.pending(token) && requests.localStopReceipt()==null,"pending local Stop not a receipt");
+        check(requests.confirmLocalStop(token,now),"distinct actual local Stop ACK");
+        VideoSession.Requests.LocalStopReceipt receipt=requests.localStopReceipt();
+        check(receipt!=null && !requests.wanted(),"acknowledged explicit local Stop receipt");
+        return receipt;
+    }
+
+    private static void diagnosticStopReceipts() {
+        VideoSession.Requests r=new VideoSession.Requests();
+        r.restore(false);
+        check(!r.wanted() && r.localStopReceipt()==null,"restored stop is not local approval");
+        long generic=r.manualStop(100);
+        check(!r.confirmLocalStop(generic,100),"generic/PC Stop cannot grant");
+        r.stopHandled(generic);
+        check(r.localStopReceipt()==null,"generic ACK no receipt");
+        long fallback=r.localManualStop(200);
+        check(!r.acceptedStart() && r.localStopReceipt()==null,"pending local Stop");
+        r.stopHandled(fallback);
+        check(!r.confirmLocalStop(fallback,201) && r.localStopReceipt()==null,"existing dispatch fallback cannot mint receipt");
+        long failed=r.localManualStop(300);
+        r.stopDispatchFailed(failed);
+        check(!r.pending(failed) && !r.confirmLocalStop(failed,301) && r.localStopReceipt()==null,"explicit failed dispatch");
+        long timed=r.localManualStop(400);
+        check(!r.expireStop(5399) && r.expireStop(5400),"matching timeout boundary");
+        check(!r.confirmLocalStop(timed,5400) && r.localStopReceipt()==null,"late ACK after timeout");
+        long boundary=r.localManualStop(1000);
+        check(!r.confirmLocalStop(boundary,6000) && !r.pending(boundary) &&
+                r.localStopReceipt()==null,"exact expiry ACK without poll retires local Stop");
+        long late=r.localManualStop(1000);
+        check(!r.confirmLocalStop(late,6001) && !r.pending(late) && r.localStopReceipt()==null,
+                "late ACK without poll retires local Stop");
+        check(!r.confirmLocalStop(late,5999),"later rollback cannot grant expired token");
+        long rollback=r.localManualStop(1000);
+        check(!r.confirmLocalStop(rollback,999) && !r.pending(rollback) && r.localStopReceipt()==null,
+                "clock rollback retires matching local Stop");
+        long negative=r.localManualStop(-1);
+        check(!r.confirmLocalStop(negative,0) && !r.pending(negative) && r.localStopReceipt()==null,
+                "negative Stop timestamp cannot grant");
+        long negativeAck=r.localManualStop(0);
+        check(!r.confirmLocalStop(negativeAck,-1) && !r.pending(negativeAck),"negative ACK cannot grant");
+        long saturated=r.localManualStop(Long.MAX_VALUE-4999);
+        check(r.confirmLocalStop(saturated,Long.MAX_VALUE) && r.localStopReceipt()!=null,
+                "deadline-minus-one timely ACK near clock limit");
+        long saturatedExpired=r.localManualStop(Long.MAX_VALUE-5000);
+        check(!r.confirmLocalStop(saturatedExpired,Long.MAX_VALUE) && !r.pending(saturatedExpired) &&
+                r.localStopReceipt()==null,"exact expiry near clock limit cannot overflow");
+        long old=r.localManualStop(6000),latest=r.localManualStop(6001);
+        check(!r.confirmLocalStop(old,6002),"stale ACK rejected");
+        r.stopHandled(old);
+        r.stopDispatchFailed(old);
+        check(r.pending(latest) && r.confirmLocalStop(latest,6002),"exact newest local ACK");
+        VideoSession.Requests.LocalStopReceipt first=r.localStopReceipt();
+        check(first!=null && !r.confirmLocalStop(latest,6002),"duplicate ACK cannot mint new token");
+        r.stopHandled(latest);
+        check(r.localStopReceipt()==first,"late generic ACK cannot clear newer receipt");
+        check(r.acceptedStart() && r.localStopReceipt()==null,"accepted Start retires receipt");
+        VideoSession.Requests.LocalStopReceipt second=confirmedLocalStop(r,7000);
+        check(second!=first,"new local receipt identity");
+        long pc=r.manualStop(7001);
+        r.stopHandled(pc);
+        check(r.localStopReceipt()==null && !r.confirmLocalStop(pc,7001),"PC Stop retires local receipt");
+    }
+
+    private static void diagnosticReservation() throws Exception {
+        VideoSession.Gate gate=new VideoSession.Gate();
+        VideoSession.Requests requests=new VideoSession.Requests(),other=new VideoSession.Requests();
+        VideoSession.Requests.LocalStopReceipt receipt=confirmedLocalStop(requests,100);
+        VideoSession.Requests.LocalStopReceipt otherReceipt=confirmedLocalStop(other,100);
+        check(gate.tryReserveDiagnostic(requests,null)==null &&
+                gate.tryReserveDiagnostic(requests,otherReceipt)==null,"no receipt/foreign receipt");
+        VideoSession.Gate.DiagnosticLease unstarted=gate.tryReserveDiagnostic(requests,receipt);
+        check(unstarted!=null && unstarted.workerState()==null && !unstarted.cancelled(),"exclusive unstarted reservation");
+        check(gate.tryReserveDiagnostic(requests,receipt)==null &&
+                gate.reapDiagnostic(unstarted)==VideoSession.Gate.DiagnosticRelease.PENDING,"pending reservation");
+        check(gate.cancelDiagnostic(unstarted) && unstarted.cancelled(),"cancel before worker launch");
+        check(gate.reapDiagnostic(unstarted)==VideoSession.Gate.DiagnosticRelease.STALE &&
+                !gate.startDiagnostic(unstarted,l -> {throw new AssertionError("retired worker started");}),"no worker retirement");
+        VideoSession.Gate.DiagnosticLease noWork=gate.tryReserveDiagnostic(requests,receipt);
+        check(noWork!=null && !gate.startDiagnostic(noWork,null) && noWork.cancelled(),"null work retires unstarted lease");
+        check(gate.reapDiagnostic(noWork)==VideoSession.Gate.DiagnosticRelease.STALE,"null work does not strand slot");
+        VideoSession.Gate.DiagnosticLease preempted=gate.tryReserveDiagnostic(requests,receipt);
+        List<String> events=log();
+        Fake first=new Fake("unstartedPreemption",VideoSession.AVC,"configure",events);
+        check(preempted!=null && requests.acceptedStart(),"new production request");
+        gate.start(first); // no diagnostic worker launched; ordinary decoder may start immediately
+        await(first.held,"production configure");
+        check(preempted.cancelled() && preempted.workerState()==null &&
+                gate.reapDiagnostic(preempted)==VideoSession.Gate.DiagnosticRelease.STALE,"new Start retires reservation without worker");
+        check(!gate.startDiagnostic(preempted,l -> {throw new AssertionError("preempted worker");}),"old lease blocked");
+        // Production opens a codec before any peer. A cancelled-but-blocked
+        // production worker still owns the slot, irrespective of local Stop receipt.
+        VideoSession.Requests.LocalStopReceipt nextReceipt=confirmedLocalStop(requests,200);
+        check(gate.tryReserveDiagnostic(requests,nextReceipt)==null,"production configure owns decoder");
+        gate.stop(first);
+        check(gate.tryReserveDiagnostic(requests,nextReceipt)==null,"retiring production configure owns decoder");
+        first.resume.countDown();
+        await(first.closed,"production teardown");
+        await(first.rxExit,"producer receiver retirement");
+        VideoSession.Gate.DiagnosticLease lease=null;
+        long deadline=System.nanoTime()+TimeUnit.SECONDS.toNanos(3);
+        while(lease==null && System.nanoTime()<deadline) {
+            lease=gate.tryReserveDiagnostic(requests,nextReceipt);
+            if(lease==null) Thread.sleep(1);
+        }
+        check(lease!=null,"diagnostic only after actual production retirement");
+        check(gate.cancelDiagnostic(lease),"unstarted cleanup");
+    }
+
+    private static void diagnosticPreemption() throws Exception {
+        VideoSession.Gate gate=new VideoSession.Gate();
+        VideoSession.Requests requests=new VideoSession.Requests();
+        VideoSession.Requests.LocalStopReceipt receipt=confirmedLocalStop(requests,100);
+        VideoSession.Gate.DiagnosticLease lease=gate.tryReserveDiagnostic(requests,receipt);
+        check(lease!=null,"reserve");
+        CountDownLatch entered=new CountDownLatch(1),retire=new CountDownLatch(1);
+        List<String> events=log();
+        check(gate.startDiagnostic(lease,own -> {
+            check(own==lease && !Thread.holdsLock(gate) && !own.cancelled(),"exact diagnostic worker outside Gate");
+            events.add("diagnostic:open");
+            entered.countDown();
+            try { await(retire,"diagnostic release"); }
+            catch (InterruptedException interrupted) { return false; }
+            check(own.cancelled(),"normal demand revokes cooperative scope");
+            events.add("diagnostic:released");
+            return true;
+        }),"diagnostic worker launched");
+        await(entered,"diagnostic entered");
+        check(lease.workerState()!=null && lease.workerState()!=Thread.State.NEW &&
+                lease.workerState()!=Thread.State.TERMINATED,"running diagnostic");
+        check(!gate.startDiagnostic(lease,l -> {throw new AssertionError("duplicate work");}),"single launch");
+        check(gate.reapDiagnostic(lease)==VideoSession.Gate.DiagnosticRelease.PENDING,"cannot reap running worker");
+        check(requests.acceptedStart() && lease.cancelled(),"receipt revocation precedes any Surface");
+        Fake b=new Fake("diagB",VideoSession.HEVC,"",events);
+        Fake c=new Fake("diagC",VideoSession.AVC,"",events);
+        Fake d=new Fake("diagD",VideoSession.AVC,"",events);
+        gate.start(b);gate.start(c);gate.stop(b);
+        check(b.stopped() && b.opens==0 && c.opens==0 && c.receiving.getCount()==1,"only newest queued, no overlap");
+        gate.stop(c); // pending production Stop must remove the unlaunched generation
+        gate.start(d);
+        check(c.stopped() && c.opens==0 && d.opens==0 && d.receiving.getCount()==1,"stopped pending generation stays retired");
+        check(gate.cancelDiagnostic(lease) && gate.reapDiagnostic(lease)==VideoSession.Gate.DiagnosticRelease.PENDING,
+                "cancel cannot physically release a running worker");
+        check(!lease.awaitWorkerTermination(1),"bounded off-main wait cannot certify a live worker");
+        retire.countDown();
+        check(lease.awaitWorkerTermination(3000) && lease.workerState()==Thread.State.TERMINATED,"actual worker termination");
+        check(d.opens==0 && d.receiving.getCount()==1,"terminal worker does not self-release reservation");
+        check(gate.reapDiagnostic(lease)==VideoSession.Gate.DiagnosticRelease.RETIRED,"confirmed reap releases reservation");
+        await(d.created,"latest production launches");
+        check(d.opens==1 && events.indexOf("diagD:open:video/avc")>events.indexOf("diagnostic:released"),
+                "native retirement precedes newest production");
+        check(gate.reapDiagnostic(lease)==VideoSession.Gate.DiagnosticRelease.STALE &&
+                !gate.cancelDiagnostic(lease),"stale lease cannot change active production");
+        gate.stop(d);
+        await(d.closed,"production closed");
+
+        // Explicit Cancel, not a Start, also keeps the slot reserved until
+        // actual worker completion. A stale token cannot affect the next run.
+        VideoSession.Gate cancelGate=new VideoSession.Gate();
+        VideoSession.Requests.LocalStopReceipt newReceipt=confirmedLocalStop(requests,200);
+        VideoSession.Gate.DiagnosticLease cancelled=cancelGate.tryReserveDiagnostic(requests,newReceipt);
+        CountDownLatch running=new CountDownLatch(1),done=new CountDownLatch(1);
+        check(cancelled!=null && cancelGate.startDiagnostic(cancelled,own -> {
+            running.countDown();
+            try { await(done,"cancelled worker"); } catch (InterruptedException failure) { return false; }
+            return own.cancelled();
+        }),"manual cancel fixture");
+        await(running,"cancel worker entered");
+        check(cancelGate.cancelDiagnostic(cancelled) && cancelGate.tryReserveDiagnostic(requests,newReceipt)==null,
+                "manual Cancel retains slot");
+        done.countDown();
+        check(cancelled.awaitWorkerTermination(3000) &&
+                cancelGate.reapDiagnostic(cancelled)==VideoSession.Gate.DiagnosticRelease.RETIRED,"cancelled worker retired");
+        VideoSession.Gate.DiagnosticLease replacement=cancelGate.tryReserveDiagnostic(requests,newReceipt);
+        check(replacement!=null && !cancelGate.cancelDiagnostic(cancelled) &&
+                cancelGate.reapDiagnostic(cancelled)==VideoSession.Gate.DiagnosticRelease.STALE &&
+                !replacement.cancelled(),"old token cannot cancel new run");
+        check(cancelGate.cancelDiagnostic(replacement),"replacement cleanup");
+    }
+
+    private static void diagnosticUncertainRetirement(boolean throwsFailure) throws Exception {
+        VideoSession.Gate gate=new VideoSession.Gate();
+        VideoSession.Requests requests=new VideoSession.Requests();
+        VideoSession.Requests.LocalStopReceipt receipt=confirmedLocalStop(requests,100);
+        VideoSession.Gate.DiagnosticLease lease=gate.tryReserveDiagnostic(requests,receipt);
+        CountDownLatch entered=new CountDownLatch(1),finish=new CountDownLatch(1);
+        check(lease!=null && gate.startDiagnostic(lease,own -> {
+            entered.countDown();
+            try { await(finish,"uncertain retirement"); } catch (InterruptedException failure) { return false; }
+            if (throwsFailure) throw new IllegalStateException("synthetic cleanup failure");
+            return false; // no affirmative native cleanup receipt
+        }),"uncertain diagnostic");
+        await(entered,"worker entered");
+        Fake pending=new Fake("diagUncertain",VideoSession.AVC,"",log());
+        gate.start(pending);
+        check(lease.cancelled() && gate.reapDiagnostic(lease)==VideoSession.Gate.DiagnosticRelease.PENDING &&
+                pending.opens==0,"uncertain still running");
+        finish.countDown();
+        check(lease.awaitWorkerTermination(3000),"failed worker actually ended");
+        check(gate.reapDiagnostic(lease)==VideoSession.Gate.DiagnosticRelease.QUARANTINED &&
+                gate.isQuarantined() && pending.stopped() && pending.opens==0,"uncertain cleanup quarantines");
+        Fake after=new Fake("afterDiagUncertain",VideoSession.AVC,"",log());
+        gate.start(after);
+        check(after.stopped() && after.opens==0 && gate.tryReserveDiagnostic(requests,receipt)==null,"quarantine permanent");
+    }
+
     private static void brightness() {
         VideoSession.Brightness state = new VideoSession.Brightness();
         VideoSession.Brightness.Mode system = VideoSession.Brightness.Mode.SYSTEM;
@@ -951,6 +1158,11 @@ public final class VideoSessionTest {
             try {
                 polling();
                 requests();
+                diagnosticStopReceipts();
+                diagnosticReservation();
+                diagnosticPreemption();
+                diagnosticUncertainRetirement(false);
+                diagnosticUncertainRetirement(true);
                 preferenceAndOutput();
                 outputNoticeLease();
                 outputNoticePolicy();
