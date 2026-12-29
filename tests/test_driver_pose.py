@@ -2549,6 +2549,92 @@ int main(){
 '''
 
 
+chair_sit_fixture = r'''
+#include <array>
+#include <atomic>
+#include <cassert>
+#include <cmath>
+#include <cstdint>
+#include <limits>
+#include "chair_sit_guard.h"
+#include "fbt_calibration.h"
+#include "floor_geometry.h"
+enum TrackingState { NOT_TRACKED, INFERRED, TRACKED };
+struct Vector4 {float x=0,y=0,z=0;};
+struct WaistCall {
+    float x=0,y=0,z=0;bool inferred=false;int updates=0,holds=0;
+    void UpdatePose(float a,float b,float c,int,bool,bool i,bool,bool){x=a;y=b;z=c;inferred=i;++updates;}
+    void InvalidateOffsetPose(){++holds;}
+    void HoldPoseZeroVel(){++holds;}
+};
+static WaistCall waist{};static WaistCall* g_trackerWaist=&waist;
+static std::atomic<bool> g_optInChairSitGuard{true};
+static vrfusion_fbt::ChairSitSessionTracker chairSitSession;
+static uint64_t fixtureTick=0;
+static uint64_t GetTickCount64(){return fixtureTick;}
+static bool KinectObservationFresh(uint64_t at,uint64_t now,uint64_t ttl){return at>0&&now>=at&&now-at<ttl;}
+static void ResetCase(){chairSitSession.Reset();waist={};g_optInChairSitGuard=true;}
+enum Lower { Full, HipOccluded, BothOffFloor, OneUnknown, KnownGroundedOtherMissing, OneNonfinite, LeftStraightRightOccluded, RightStraightLeftOccluded };
+static void Sample(uint64_t skeletonSampleMs,bool sitting,bool lowConfidence,Lower lower=Full,
+                   float headOverride=0.f,bool headMeasured=true,bool shoulderCenterMeasured=true,bool g_kinectSeated=false){
+    fixtureTick=skeletonSampleMs;
+    const bool guardRoomStable=true;const double heightOffset=0;
+    struct {bool measured;} floorBasis{true};
+    const uint64_t lastMeasuredFloorMs=skeletonSampleMs;
+    const float hy=headOverride!=0.f?headOverride:(sitting?1.30f:1.70f),hx=0,hz=0;
+    const float hipY=sitting?.70f:.90f;
+    const vrfusion::FbtPoint3 waistP{0,lowConfidence?.72f:.85f,.05f},chestP{0,hipY+.3f,0};
+    const Vector4 hip{0,hipY,0},shCenter{0,hipY+.3f,0};
+    const Vector4 lhip{-.12f,hipY,0},rhip{.12f,hipY,0};
+    const bool leftBent=sitting&&lower!=LeftStraightRightOccluded,rightBent=sitting&&lower!=RightStraightLeftOccluded;
+    const Vector4 lknee{-.12f,leftBent?hipY:.45f,leftBent?.4f:0.f},rknee{.12f,rightBent?hipY:.45f,rightBent?.4f:0.f};
+    const Vector4 lankle{-.12f,leftBent?.30f:.05f,leftBent?.4f:0.f},rankle{.12f,rightBent?.30f:.05f,rightBent?.4f:0.f};
+    const Vector4 lfoot{-.12f,lower==BothOffFloor||lower==OneUnknown||lower==OneNonfinite?.3f:.05f,0};
+    const Vector4 rfoot{.12f,lower==OneNonfinite?std::numeric_limits<float>::quiet_NaN():(lower==BothOffFloor?.3f:.05f),0};
+    const TrackingState st_lhip=lower==HipOccluded||lower==RightStraightLeftOccluded?INFERRED:TRACKED,
+        st_rhip=lower==LeftStraightRightOccluded?INFERRED:TRACKED;
+    const TrackingState st_lknee=TRACKED,st_rknee=TRACKED,st_lankle=TRACKED,st_rankle=TRACKED;
+    const TrackingState st_lfoot=TRACKED,st_rfoot=lower==OneUnknown||lower==KnownGroundedOtherMissing?NOT_TRACKED:TRACKED;
+    const bool hipMeasured=true;
+    const float hipConf=lowConfidence?0.f:1.f;
+    const auto tracked=[](TrackingState s){return s==TRACKED;};
+    const auto pointOf=[](Vector4 v){return vrfusion::FbtPoint3{v.x,v.y,v.z};};
+    const auto configured=[](size_t){return false;};const auto fresh=[](size_t){return true;};
+    std::array<bool,8> placementChanged{};std::array<bool,8> measured{};measured.fill(true);
+    std::array<int,8> profile{};const int waistQuat=0;
+    const auto resetChairSit=[](){chairSitSession.Reset();};
+''' + section("vrfusion::FbtPoint3 waistOut = waistP;", "if (g_trackerChest)") + r'''
+}
+static void Chair(){ResetCase();Sample(50,false,false);Sample(100,true,false);Sample(300,true,false);}
+int main(){
+    Chair();assert(waist.y==.85f&&!waist.inferred&&chairSitSession.guard.IsChairSitActive());
+    Sample(333,true,true,HipOccluded);assert(waist.y>.72f&&waist.y<.85f&&waist.inferred);
+    Sample(549,true,true,HipOccluded);assert(waist.y>.72f&&waist.inferred);
+    Sample(550,true,true,HipOccluded);assert(waist.y==.72f&&waist.inferred&&!chairSitSession.guard.IsChairSitActive());
+    Chair();Sample(333,true,true,BothOffFloor);assert(waist.y==.72f&&!chairSitSession.guard.IsChairSitActive());
+    Chair();Sample(333,true,true,LeftStraightRightOccluded);assert(waist.y==.72f&&!chairSitSession.guard.IsChairSitActive());
+    Chair();Sample(333,true,true,RightStraightLeftOccluded);assert(waist.y==.72f&&!chairSitSession.guard.IsChairSitActive());
+    ResetCase();Sample(50,false,false);Sample(100,true,false);Sample(350,true,false);
+    assert(!chairSitSession.guard.IsChairSitActive());
+    Sample(549,true,false);assert(!chairSitSession.guard.IsChairSitActive());
+    Sample(550,true,false);assert(chairSitSession.guard.IsChairSitActive());
+    Chair();Sample(333,true,true,OneUnknown);assert(waist.y>.72f&&chairSitSession.guard.IsChairSitActive());
+    Chair();Sample(333,true,true,OneNonfinite);assert(waist.y>.72f&&chairSitSession.guard.IsChairSitActive());
+    Chair();Sample(500,true,false,KnownGroundedOtherMissing);assert(waist.y==.85f&&!waist.inferred);
+    Sample(749,true,true,HipOccluded);assert(waist.y>.72f);
+    Sample(750,true,true,HipOccluded);assert(waist.y==.72f&&!chairSitSession.guard.IsChairSitActive());
+    Chair();Sample(333,true,true,HipOccluded,.95f);assert(waist.y==.72f&&!chairSitSession.guard.IsChairSitActive());
+    Chair();Sample(333,true,true,HipOccluded,0.f,true,false);assert(waist.y==.72f&&!chairSitSession.guard.IsChairSitActive());
+    Chair();Sample(333,true,true,HipOccluded,0.f,false);assert(waist.y==.72f&&!chairSitSession.guard.IsChairSitActive());
+    Chair();Sample(333,true,true,HipOccluded,0.f,true,true,true);assert(waist.y==.72f&&!chairSitSession.guard.IsChairSitActive());
+    Chair();Sample(333,false,true,Full);assert(waist.y==.72f&&chairSitSession.guard.IsChairSitActive());
+    Sample(483,false,true,Full);assert(waist.y==.72f&&!chairSitSession.guard.IsChairSitActive());
+    ResetCase();g_optInChairSitGuard=false;Sample(50,false,false);Sample(100,true,false);Sample(300,true,true,HipOccluded);
+    assert(waist.y==.72f&&!chairSitSession.guard.IsChairSitActive());
+}
+'''
+
+
 class DriverPoseTests(unittest.TestCase):
     def test_gamepad_request_generation_ownership(self):
         compiler = os.environ.get("CXX") or next(
@@ -2878,9 +2964,32 @@ class DriverPoseTests(unittest.TestCase):
                         velocity.index("g_hmd->UpdatePosition("))
         self.assertIn("hout.isFresh && hout.coupled",src)
         self.assertIn("sdec.isFresh && !p2HipConf",src)
-        self.assertIn("ChairFootGrounded(tracked(st_lfoot),pointOf(lfoot).y-heightOffset)",src)
-        self.assertIn("ChairFootGrounded(tracked(st_rfoot),pointOf(rfoot).y-heightOffset)",src)
+        self.assertIn("ChairFootGrounded(tracked(st_lfoot),leftFootFloorY)",src)
+        self.assertIn("leftFootFloorY=pointOf(lfoot).y-heightOffset",src)
+        self.assertIn("ChairFootGrounded(tracked(st_rfoot),rightFootFloorY)",src)
+        self.assertIn("rightFootFloorY=pointOf(rfoot).y-heightOffset",src)
+        self.assertIn("sin.feetBothMeasured = feetBothMeasured",src)
+        self.assertIn("sin.leftKneeMeasured = leftKneeMeasured",src)
+        self.assertIn("sin.rightKneeMeasured = rightKneeMeasured",src)
         self.assertIn("shCP2.x - rawPelvisP2.x",src)
+
+    def test_isolated_chair_sit_callsite(self):
+        compiler = os.environ.get("CXX") or next(
+            (path for name in ("g++", "clang++", "cl") if (path := shutil.which(name))), None)
+        if compiler is None:
+            self.skipTest("C++17 compiler required")
+        msvc = Path(compiler).stem.lower() in ("cl", "clang-cl")
+        with tempfile.TemporaryDirectory(prefix="vrfusion-chair-sit-") as temp:
+            path = Path(temp)
+            source = path / "chair-fixture.cpp"
+            source.write_text(chair_sit_fixture, encoding="utf-8")
+            binary = path / ("chair-fixture.exe" if os.name == "nt" else "chair-fixture")
+            if msvc:
+                flags = ["/nologo", "/W4", "/WX", "/std:c++17", "/EHsc", "/utf-8", "/O2", f"/I{root / 'driver_vrfusion/src'}", str(source), f"/Fe:{binary}"]
+            else:
+                flags = ["-std=c++17", "-Wall", "-Wextra", "-Werror", "-pedantic", "-O2", "-I", str(root / "driver_vrfusion/src"), str(source), "-o", str(binary)]
+            subprocess.run([compiler, *flags], cwd=path, check=True)
+            subprocess.run([binary], cwd=path, check=True)
 
     def test_isolated_coupled_hands_callsite(self):
         compiler = os.environ.get("CXX") or next(

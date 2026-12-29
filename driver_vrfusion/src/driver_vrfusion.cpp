@@ -4066,12 +4066,17 @@ static void KinectThread() {
                                 ? std::acos(std::clamp(tUy / tLen, -1.0, 1.0)) * 57.2957795130823208768 : 90.0;
                             const bool hipsAndKneesOk = tracked(st_lhip) && tracked(st_rhip) && tracked(st_lknee) && tracked(st_rknee);
                             const bool anklesOk = tracked(st_lankle) && tracked(st_rankle);
-                            const bool legsOk = hipsAndKneesOk && anklesOk && lKneeFlex.has_value() && rKneeFlex.has_value();
+                            const bool leftKneeMeasured=tracked(st_lhip)&&tracked(st_lknee)&&tracked(st_lankle)&&lKneeFlex.has_value();
+                            const bool rightKneeMeasured=tracked(st_rhip)&&tracked(st_rknee)&&tracked(st_rankle)&&rKneeFlex.has_value();
                             const bool torsoOk = hipMeasured && shoulderCenterMeasured;
                             // Physical floor evidence must not depend on avatar placement/offsets.
+                            const double leftFootFloorY=pointOf(lfoot).y-heightOffset;
+                            const double rightFootFloorY=pointOf(rfoot).y-heightOffset;
+                            const bool feetBothMeasured=tracked(st_lfoot)&&tracked(st_rfoot)&&
+                                std::isfinite(leftFootFloorY)&&std::isfinite(rightFootFloorY);
                             const bool feetGrounded =
-                                vrfusion_fbt::ChairFootGrounded(tracked(st_lfoot),pointOf(lfoot).y-heightOffset) ||
-                                vrfusion_fbt::ChairFootGrounded(tracked(st_rfoot),pointOf(rfoot).y-heightOffset);
+                                vrfusion_fbt::ChairFootGrounded(tracked(st_lfoot),leftFootFloorY) ||
+                                vrfusion_fbt::ChairFootGrounded(tracked(st_rfoot),rightFootFloorY);
                             const double physicalHeadY = hy-heightOffset;
                             chairSitSession.MaybeSeedStanding(g_kinectSeated, headMeasured, torsoOk,
                                 hipsAndKneesOk, anklesOk, lKneeFlex, rKneeFlex, feetGrounded, physicalHeadY, torsoPitch);
@@ -4087,8 +4092,10 @@ static void KinectThread() {
                                 sin.pelvis = {waistP.x, waistP.y, waistP.z};
                                 sin.pelvisConfident = p2HipConf;
                                 sin.torsoTracked = torsoOk;
-                                sin.legsTracked = legsOk;
+                                sin.leftKneeMeasured = leftKneeMeasured;
+                                sin.rightKneeMeasured = rightKneeMeasured;
                                 sin.feetGrounded = feetGrounded;
+                                sin.feetBothMeasured = feetBothMeasured;
                                 sin.leftKneeFlexDeg = lKneeFlex.value_or(0.0);
                                 sin.rightKneeFlexDeg = rKneeFlex.value_or(0.0);
                                 sin.torsoForwardPitchDeg = torsoPitch;

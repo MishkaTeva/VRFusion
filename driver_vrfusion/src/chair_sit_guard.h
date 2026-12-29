@@ -9,13 +9,14 @@ namespace vrfusion_fbt {
 // P2 + S3: Opt-in physical chair-sit pelvis collapse guard (VRFUSION_IDEAS.md).
 //
 // Standalone pure C++17 header: zero heap, zero Win32/OpenVR/Kinect SDK deps.
-// NOTE: Not wired into driver_vrfusion.cpp; default is disabled (opt-in).
+// Wired into driver_vrfusion.cpp as explicitly opt-in; disabled by default.
 // Thresholds (25..55 cm head drop, 200 ms hold, >=40 deg knee bend, <=25 deg
 // torso pitch) are hypotheses pending B5 synthetic tests and live VRChat checks.
 //
 // Safety contracts:
-//   - Distinguishes physical chair sitting from forward bends (torso pitch > 25 deg)
-//     and brief deep squats (< 200 ms hold or ungrounded/heavily leaning).
+//   - Models a plausible sitting posture, not proof of a physical chair.
+//   - Contradictory geometry never authorizes synthetic pelvis output; brief
+//     lower-body occlusion can use a prior full cue for less than 250 ms.
 //   - Never disables the four leg trackers in SeatedFull mode (S3); only reduces
 //     pelvis trust weight when pelvis confidence actually drops.
 //   - Never fabricates missing feet or mutates standing baseline calibration.
@@ -43,8 +44,10 @@ struct ChairSitInput {
     SitVec3d pelvis{};
     bool pelvisConfident = true;
     bool torsoTracked = false;
-    bool legsTracked = false;
+    bool leftKneeMeasured = false;
+    bool rightKneeMeasured = false;
     bool feetGrounded = false;
+    bool feetBothMeasured = false; // when neither grounded, true means known contradiction
     double leftKneeFlexDeg = 0.0;     // 0 = straight leg, 90 = right-angle chair sit.
     double rightKneeFlexDeg = 0.0;
     double torsoForwardPitchDeg = 0.0;// 0 = vertical spine, 35 = forward bend.
@@ -72,6 +75,7 @@ public:
     static constexpr uint64_t kEnterHoldMs = 200;
     static constexpr uint64_t kExitHoldMs = 150;
     static constexpr uint64_t kMaxGapMs = 500;
+    static constexpr uint64_t kFullPostureFreshMs = 250; // exclusive, no inferred refresh
     static constexpr double kLowConfPelvisWeight = 0.35;
     static constexpr double kBlendStep = 0.25; // 4-frame smooth ramp.
 
@@ -84,6 +88,8 @@ public:
         exitSinceMs_ = 0;
         exiting_ = false;
         blend_ = 0.0;
+        hasFullPosture_ = false;
+        lastFullPostureMs_ = 0;
         lastDecision_ = {};
     }
 
@@ -98,7 +104,8 @@ public:
         }
         if (!IsFinite(in.head) || !IsFinite(in.pelvis) ||
             !std::isfinite(in.standingHeadHeightM) || in.standingHeadHeightM <= 0.9 ||
-            !std::isfinite(in.leftKneeFlexDeg) || !std::isfinite(in.rightKneeFlexDeg) ||
+            (in.leftKneeMeasured && !std::isfinite(in.leftKneeFlexDeg)) ||
+            (in.rightKneeMeasured && !std::isfinite(in.rightKneeFlexDeg)) ||
             !std::isfinite(in.torsoForwardPitchDeg)) {
             Reset();
             return base;
@@ -117,42 +124,70 @@ public:
 
         const double dropM = in.standingHeadHeightM - in.head.y;
         const bool dropInChairBand = (dropM >= kMinDropM && dropM <= kMaxDropM);
+        const bool dropInStayBand = (dropM >= kExitDropM && dropM <= kMaxDropM);
         const bool uprightTorso = in.torsoTracked && std::fabs(in.torsoForwardPitchDeg) <= kMaxTorsoPitchDeg;
-        const bool kneesBent = in.legsTracked &&
-            in.leftKneeFlexDeg >= kMinKneeFlexDeg && in.leftKneeFlexDeg <= kMaxKneeFlexDeg &&
+        const bool leftBent = in.leftKneeMeasured &&
+            in.leftKneeFlexDeg >= kMinKneeFlexDeg && in.leftKneeFlexDeg <= kMaxKneeFlexDeg;
+        const bool rightBent = in.rightKneeMeasured &&
             in.rightKneeFlexDeg >= kMinKneeFlexDeg && in.rightKneeFlexDeg <= kMaxKneeFlexDeg;
-        const bool sitCandidate = dropInChairBand && uprightTorso && kneesBent && in.feetGrounded;
-        const bool standCandidate = (dropM < kExitDropM) || !uprightTorso;
+        const bool fullLowerCue = leftBent && rightBent && in.feetGrounded;
+        const bool sitCandidate = dropInChairBand && uprightTorso && fullLowerCue;
+        const bool contradiction = !std::isfinite(dropM) || dropM > kMaxDropM || !uprightTorso ||
+            (in.leftKneeMeasured && !leftBent) || (in.rightKneeMeasured && !rightBent) ||
+            (in.feetBothMeasured && !in.feetGrounded);
+        bool allowBlend = false;
 
-        if (!sitActive_) {
+        if (sitActive_ && std::isfinite(dropM) && dropM < kExitDropM && uprightTorso) {
+            // Ordinary standing keeps the former 150 ms latch hysteresis,
+            // including measured straight legs, but returns raw immediately.
+            entering_ = false;
+            hasFullPosture_ = false;
+            if (!exiting_) {
+                exiting_ = true;
+                exitSinceMs_ = in.timestampMs;
+            } else if (in.timestampMs - exitSinceMs_ >= kExitHoldMs) {
+                RetirePosture();
+            }
+        } else if (contradiction) {
+            // A measured deep squat/straight legs/unsupported feet, or absent
+            // current upright torso, retires the posture immediately. No tail
+            // of a previously active blend may alter raw pelvis coordinates.
+            RetirePosture();
+        } else if (!sitActive_) {
             exiting_ = false;
             if (sitCandidate) {
-                if (!entering_) {
+                // The dwell requires fresh successive full positive cues, not
+                // two isolated observations separated by an expired cue window.
+                const bool continuous = entering_ && hasFullPosture_ &&
+                    in.timestampMs-lastFullPostureMs_ < kFullPostureFreshMs;
+                RememberFullPosture(in.timestampMs);
+                if (!continuous) {
                     entering_ = true;
                     enterSinceMs_ = in.timestampMs;
                 } else if (in.timestampMs - enterSinceMs_ >= kEnterHoldMs) {
                     sitActive_ = true;
                     entering_ = false;
+                    allowBlend = true;
                 }
             } else {
                 entering_ = false;
+                hasFullPosture_ = false;
             }
         } else {
             entering_ = false;
-            if (standCandidate) {
-                if (!exiting_) {
-                    exiting_ = true;
-                    exitSinceMs_ = in.timestampMs;
-                } else if (in.timestampMs - exitSinceMs_ >= kExitHoldMs) {
-                    sitActive_ = false;
-                    exiting_ = false;
-                }
+            exiting_ = false;
+            if (dropInStayBand && fullLowerCue) RememberFullPosture(in.timestampMs);
+            // A missing knee/foot is unknown, not a measured contradiction.
+            // Only fresh full lower-body evidence can bridge this short
+            // occlusion; current head and upright torso are mandatory.
+            if (dropInStayBand && hasFullPosture_ && in.timestampMs-lastFullPostureMs_ < kFullPostureFreshMs) {
+                allowBlend = true;
             } else {
-                exiting_ = false;
+                RetirePosture();
             }
         }
 
-        if (sitActive_) {
+        if (allowBlend) {
             blend_ = (std::min)(1.0, blend_ + kBlendStep);
         } else {
             blend_ = (std::max)(0.0, blend_ - kBlendStep);
@@ -163,7 +198,7 @@ public:
         out.blendFactor = blend_;
         out.isFresh = true;
 
-        if (blend_ > 0.0 && !in.pelvisConfident &&
+        if (allowBlend && blend_ > 0.0 && !in.pelvisConfident &&
             in.hasKinematicFallback && IsFinite(in.kinematicPelvisFallback)) {
             const double weight = 1.0 - blend_ * (1.0 - kLowConfPelvisWeight);
             const double omt = 1.0 - weight;
@@ -185,6 +220,20 @@ public:
     bool IsChairSitActive() const noexcept { return sitActive_; }
 
 private:
+    void RememberFullPosture(uint64_t nowMs) noexcept {
+        hasFullPosture_ = true;
+        lastFullPostureMs_ = nowMs;
+    }
+    void RetirePosture() noexcept {
+        sitActive_ = false;
+        entering_ = false;
+        exiting_ = false;
+        enterSinceMs_ = 0;
+        exitSinceMs_ = 0;
+        blend_ = 0.0;
+        hasFullPosture_ = false;
+        lastFullPostureMs_ = 0;
+    }
     static bool IsFinite(SitVec3d v) noexcept {
         return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
     }
@@ -197,6 +246,8 @@ private:
     uint64_t exitSinceMs_ = 0;
     bool exiting_ = false;
     double blend_ = 0.0;
+    bool hasFullPosture_ = false;
+    uint64_t lastFullPostureMs_ = 0;
     ChairSitDecision lastDecision_{};
 };
 

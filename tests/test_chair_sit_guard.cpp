@@ -24,8 +24,10 @@ vrfusion_fbt::ChairSitInput make_chair_sample(uint64_t t, bool pelvisConfident =
     in.pelvis = {0.0, 0.72, 0.05};
     in.pelvisConfident = pelvisConfident;
     in.torsoTracked = true;
-    in.legsTracked = true;
+    in.leftKneeMeasured = true;
+    in.rightKneeMeasured = true;
     in.feetGrounded = true;
+    in.feetBothMeasured = true;
     in.leftKneeFlexDeg = 85.0;
     in.rightKneeFlexDeg = 85.0;
     in.torsoForwardPitchDeg = 5.0;
@@ -104,29 +106,111 @@ int main() {
 
         // Stand up -> exits only after >= 150 ms hold.
         auto stand = make_chair_sample(500, false);
-        stand.head.y = 1.68; // 2 cm drop
-        assert(g.Observe(stand).chairSitActive);
+        stand.head.y = 1.68; // 2 cm drop, measured straight legs
+        stand.leftKneeFlexDeg = stand.rightKneeFlexDeg = 5.0;
+        auto firstStand=g.Observe(stand);
+        assert(firstStand.chairSitActive && near(firstStand.pelvisWeight,1.0) && firstStand.pelvis.y==stand.pelvis.y);
         stand.timestampMs = 600;
         assert(g.Observe(stand).chairSitActive); // 100 ms < 150 ms
         stand.timestampMs = 650;
         assert(!g.Observe(stand).chairSitActive); // 150 ms reached!
     }
 
+    // Full lower-body cue is necessary to enter. Brief loss after a confirmed
+    // plausible seated posture may bridge; repeated inferior frames cannot renew it.
+    {
+        ChairSitGuard g;
+        auto missing=make_chair_sample(100,false);
+        missing.leftKneeMeasured=false;missing.rightKneeMeasured=false;missing.feetGrounded=false;missing.feetBothMeasured=false;
+        for(uint64_t ms : {100ULL,200ULL,300ULL,400ULL}){
+            missing.timestampMs=ms;const auto d=g.Observe(missing);
+            assert(!d.chairSitActive && d.pelvisWeight==1.0 && d.pelvis.y==missing.pelvis.y);
+        }
+        g.Reset();g.Observe(make_chair_sample(100));
+        assert(g.Observe(make_chair_sample(300)).chairSitActive);
+        for(uint64_t ms : {333ULL,366ULL,399ULL,432ULL,465ULL,498ULL,531ULL,549ULL}){
+            missing.timestampMs=ms;const auto d=g.Observe(missing);
+            assert(d.chairSitActive && d.keepLegTrackersActive && d.pelvisWeight<1.0);
+        }
+        const auto duplicate=g.Observe(make_chair_sample(549));
+        assert(!duplicate.isFresh); // no measured cue refresh on duplicate timestamp
+        missing.timestampMs=550;
+        const auto expired=g.Observe(missing);
+        assert(!expired.chairSitActive && expired.pelvisWeight==1.0 && expired.pelvis.y==missing.pelvis.y);
+        for(uint64_t ms : {551ULL,600ULL,700ULL,800ULL}){
+            missing.timestampMs=ms;assert(!g.Observe(missing).chairSitActive);
+        }
+        assert(!g.Observe(make_chair_sample(900)).chairSitActive);
+        assert(!g.Observe(make_chair_sample(1099)).chairSitActive);
+        assert(g.Observe(make_chair_sample(1100)).chairSitActive);
+    }
+    // Current positive measured knees + one grounded foot refresh while active
+    // in the original head-drop stay hysteresis band. Unknown feet do not.
+    {
+        ChairSitGuard g;g.Observe(make_chair_sample(100));g.Observe(make_chair_sample(300));
+        auto oneGrounded=make_chair_sample(500,true);
+        oneGrounded.head.y=1.48; // 22 cm drop: stay, not entry
+        oneGrounded.feetBothMeasured=false; // one grounded foot is sufficient
+        assert(g.Observe(oneGrounded).chairSitActive);
+        oneGrounded.timestampMs=749;oneGrounded.feetGrounded=false;oneGrounded.pelvisConfident=false;
+        auto d=g.Observe(oneGrounded);
+        assert(d.chairSitActive && d.pelvisWeight<1.0);
+        oneGrounded.timestampMs=750;d=g.Observe(oneGrounded);
+        assert(!d.chairSitActive && d.pelvisWeight==1.0);
+    }
+    // Known deep squat, measured straight knees, measured off-floor feet and
+    // missing/tilted torso must stop all synthetic pelvis immediately.
+    for(int scenario=0;scenario<5;++scenario){
+        ChairSitGuard g;g.Observe(make_chair_sample(100));g.Observe(make_chair_sample(300));
+        auto bad=make_chair_sample(333,false);
+        if(scenario==0){bad.head.y=.95;bad.leftKneeMeasured=false;bad.rightKneeMeasured=false;bad.feetGrounded=false;bad.feetBothMeasured=false;}
+        if(scenario==1){bad.leftKneeFlexDeg=5.0;}
+        if(scenario==2){bad.feetGrounded=false;}
+        if(scenario==3){bad.torsoTracked=false;}
+        if(scenario==4){bad.torsoForwardPitchDeg=35.0;}
+        auto d=g.Observe(bad);
+        assert(!d.chairSitActive && d.keepLegTrackersActive && d.pelvisWeight==1.0 && d.blendFactor==0.0);
+        assert(d.pelvis.x==bad.pelvis.x && d.pelvis.y==bad.pelvis.y && d.pelvis.z==bad.pelvis.z);
+        assert(!g.Observe(make_chair_sample(334)).chairSitActive);
+        assert(g.Observe(make_chair_sample(534)).chairSitActive);
+    }
+
+    // Either individually measured knee can contradict the chair model even
+    // if the other leg is occluded. Unmeasured knee values cannot substitute
+    // for a valid measurement, or by themselves force a contradiction.
+    for(bool leftMeasured: {false,true}) {
+        ChairSitGuard g;g.Observe(make_chair_sample(100));g.Observe(make_chair_sample(349));
+        assert(g.IsChairSitActive()); // positive cue gap 249ms remains valid
+        auto partial=make_chair_sample(350,false);
+        partial.leftKneeMeasured=leftMeasured;partial.rightKneeMeasured=!leftMeasured;
+        partial.leftKneeFlexDeg=leftMeasured?5.0:NAN;
+        partial.rightKneeFlexDeg=leftMeasured?NAN:5.0;
+        const auto rejected=g.Observe(partial);
+        assert(!rejected.chairSitActive && rejected.pelvisWeight==1.0 && rejected.pelvis.y==partial.pelvis.y);
+        g.Reset();g.Observe(make_chair_sample(100));g.Observe(make_chair_sample(300));
+        partial.timestampMs=333;
+        partial.leftKneeFlexDeg=leftMeasured?85.0:NAN;
+        partial.rightKneeFlexDeg=leftMeasured?NAN:85.0;
+        const auto allowed=g.Observe(partial);
+        assert(allowed.chairSitActive && allowed.pelvisWeight<1.0);
+    }
+
     // 6. Gap > 500 ms or backward clock or NaN resets safely.
     {
         ChairSitGuard g;
         g.Observe(make_chair_sample(100));
-        g.Observe(make_chair_sample(350));
-        assert(g.IsChairSitActive());
-        assert(!g.Observe(make_chair_sample(900)).chairSitActive); // 550 ms gap resets
+        assert(!g.Observe(make_chair_sample(350)).chairSitActive); // cue gap exactly 250 resets dwell
+        assert(!g.Observe(make_chair_sample(549)).chairSitActive);
+        assert(g.Observe(make_chair_sample(550)).chairSitActive);
+        assert(!g.Observe(make_chair_sample(1101)).chairSitActive); // 551 ms gap resets
 
-        g.Observe(make_chair_sample(1150));
+        g.Observe(make_chair_sample(1301));
         assert(g.IsChairSitActive());
-        assert(!g.Observe(make_chair_sample(1149)).chairSitActive); // backward resets
+        assert(!g.Observe(make_chair_sample(1300)).chairSitActive); // backward resets
 
-        g.Observe(make_chair_sample(1400));
+        g.Observe(make_chair_sample(1500));
         assert(g.IsChairSitActive());
-        auto bad = make_chair_sample(1450);
+        auto bad = make_chair_sample(1550);
         bad.head.y = std::numeric_limits<double>::quiet_NaN();
         assert(!g.Observe(bad).chairSitActive);
     }
