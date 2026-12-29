@@ -52,12 +52,34 @@ public:
     MenuChordDecision Evaluate(const MenuChordInput& in) noexcept {
         MenuChordDecision out{};
 
+        const bool anythingActive = in.backPressed || in.startPressed || in.anyGameInputActive;
         if (!in.enabled) {
-            // When disabled, do not inject a menu or linger old held state.
+            // Preserve an existing neutral barrier across disabling until clean release;
+            // keep an initially disabled instance completely transparent when connected.
             const bool wasOpen = menuOpen_;
+            const bool needBarrier = menuOpen_ || holding_ || waitingForRelease_;
+            const bool invalidTimestamp = hasTimestamp_ &&
+                (in.timestampMs < lastTimestampMs_ ||
+                 (in.timestampMs - lastTimestampMs_) > kMaxGapMs);
             Reset();
+            if (!in.connected || in.stopped) {
+                waitingForRelease_ = needBarrier;
+                out.exited = wasOpen;
+                out.waitingForRelease = needBarrier;
+                out.suppressGameInput = true;
+                return out;
+            }
+            if (needBarrier && (anythingActive || invalidTimestamp)) {
+                // Invalid clock samples may close the menu but cannot prove a
+                // clean release. Keep a clock baseline until the barrier clears,
+                // including across successive disabled frames or re-enabling.
+                waitingForRelease_ = true;
+                hasTimestamp_ = true;
+                lastTimestampMs_ = in.timestampMs;
+            }
             out.exited = wasOpen;
-            out.suppressGameInput = !in.connected || in.stopped;
+            out.waitingForRelease = waitingForRelease_;
+            out.suppressGameInput = waitingForRelease_;
             return out;
         }
 
@@ -84,32 +106,35 @@ public:
         hasTimestamp_ = true;
         lastTimestampMs_ = in.timestampMs;
 
-        const bool chordHeld = in.backPressed && in.startPressed;
-        if (!chordHeld) {
+        if (!menuOpen_ && waitingForRelease_) {
             holding_ = false;
             chordConsumed_ = false;
-        } else if (!chordConsumed_) {
-            if (!holding_) {
-                holding_ = true;
-                holdStartMs_ = in.timestampMs;
-            } else if (in.timestampMs - holdStartMs_ >= kChordHoldMs) {
-                chordConsumed_ = true;
+            if (!anythingActive) {
+                waitingForRelease_ = false;
+            }
+        } else {
+            const bool chordHeld = in.backPressed && in.startPressed;
+            if (!chordHeld) {
                 holding_ = false;
-                if (!menuOpen_) {
-                    menuOpen_ = true;
-                    waitingForRelease_ = false;
-                    out.entered = true;
-                } else {
-                    menuOpen_ = false;
-                    waitingForRelease_ = true;
-                    out.exited = true;
+                chordConsumed_ = false;
+            } else if (!chordConsumed_) {
+                if (!holding_) {
+                    holding_ = true;
+                    holdStartMs_ = in.timestampMs;
+                } else if (in.timestampMs - holdStartMs_ >= kChordHoldMs) {
+                    chordConsumed_ = true;
+                    holding_ = false;
+                    if (!menuOpen_) {
+                        menuOpen_ = true;
+                        waitingForRelease_ = false;
+                        out.entered = true;
+                    } else {
+                        menuOpen_ = false;
+                        waitingForRelease_ = true;
+                        out.exited = true;
+                    }
                 }
             }
-        }
-
-        const bool anythingActive = in.backPressed || in.startPressed || in.anyGameInputActive;
-        if (!menuOpen_ && waitingForRelease_ && !anythingActive) {
-            waitingForRelease_ = false;
         }
 
         out.menuOpen = menuOpen_;

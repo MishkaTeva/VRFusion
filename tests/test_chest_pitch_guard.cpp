@@ -1,5 +1,8 @@
 #include "chest_pitch_guard.h"
 
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
 #include <cassert>
 #include <cmath>
 #include <iostream>

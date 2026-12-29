@@ -1,5 +1,8 @@
 #include "floor_contact_fit.h"
 
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
 #include <cassert>
 #include <cmath>
 #include <iostream>
@@ -161,6 +164,59 @@ int main() {
         };
         assert(!profile.Fit(outside.data(), outside.size(), 0.018));
         assert(profile.UsingFallback());
+    }
+
+    // 9. Non-finite / negative / out-of-domain FloorFitConfig fails closed before arithmetic.
+    {
+        const double nan = std::numeric_limits<double>::quiet_NaN();
+        const double inf = std::numeric_limits<double>::infinity();
+        constexpr double kHalfPi = 1.57079632679489661923;
+        std::vector<FloorContactSample> flat = {
+            {{-0.6, 0.0, 1.6}, true, 1.0},
+            {{ 0.6, 0.0, 1.6}, true, 1.0},
+            {{-0.6, 0.0, 2.8}, true, 1.0},
+            {{ 0.6, 0.0, 2.8}, true, 1.0},
+        };
+        const auto checkRejected = [&](const FloorFitConfig& cfg) {
+            const auto r = FitWalkAroundFloorPlane(flat.data(), flat.size(), previous, cfg);
+            assert(!r.accepted && r.usedSamples == 0);
+            assert(r.plane.slopeX == previous.slopeX &&
+                   r.plane.slopeZ == previous.slopeZ &&
+                   r.plane.offsetY == previous.offsetY);
+        };
+
+        FloorFitConfig c{};
+        c = {}; c.minSamples = 2; checkRejected(c);
+        c = {}; c.minSamples = 0; checkRejected(c);
+
+        for (double bad : {nan, inf, -inf, -0.1, 0.0}) {
+            c = {}; c.minMinorSpreadMeters = bad; checkRejected(c);
+        }
+        for (double bad : {nan, inf, -inf, -0.001}) {
+            c = {}; c.maxRmsMeters = bad; checkRejected(c);
+            c = {}; c.maxOutlierMeters = bad; checkRejected(c);
+            c = {}; c.maxTiltRadians = bad; checkRejected(c);
+        }
+        c = {}; c.maxTiltRadians = kHalfPi; checkRejected(c);
+        c = {}; c.maxTiltRadians = kHalfPi + 0.1; checkRejected(c);
+
+        // Valid zero boundaries: exact flat noiseless plane accepted.
+        FloorFitConfig zeroOk{};
+        zeroOk.maxRmsMeters = 0.0;
+        zeroOk.maxOutlierMeters = 0.0;
+        zeroOk.maxTiltRadians = 0.0;
+        const auto okZero = FitWalkAroundFloorPlane(flat.data(), flat.size(), previous, zeroOk);
+        assert(okZero.accepted && okZero.usedSamples == 4 && near(okZero.plane.offsetY, 0.0));
+
+        // Slightly tilted plane rejected when maxTiltRadians == 0.0.
+        std::vector<FloorContactSample> tilted = {
+            {{-0.6, -0.01, 1.6}, true, 1.0},
+            {{ 0.6,  0.01, 1.6}, true, 1.0},
+            {{-0.6, -0.01, 2.8}, true, 1.0},
+            {{ 0.6,  0.01, 2.8}, true, 1.0},
+        };
+        const auto rejTilt = FitWalkAroundFloorPlane(tilted.data(), tilted.size(), previous, zeroOk);
+        assert(!rejTilt.accepted && rejTilt.plane.slopeX == previous.slopeX);
     }
 
     std::cout << "FLOOR_CONTACT_FIT_PASS\n";

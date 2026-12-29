@@ -105,6 +105,20 @@ inline bool Solve3x3(double a[3][3], double b[3], double out[3]) noexcept {
 }
 } // namespace floor_fit_detail
 
+inline bool IsValidFloorFitConfig(const FloorFitConfig& cfg) noexcept {
+    constexpr double kHalfPi = 1.57079632679489661923;
+    return cfg.minSamples >= 3 &&
+           floor_fit_detail::IsFinite(cfg.minMinorSpreadMeters) &&
+           cfg.minMinorSpreadMeters > 0.0 &&
+           floor_fit_detail::IsFinite(cfg.maxRmsMeters) &&
+           cfg.maxRmsMeters >= 0.0 &&
+           floor_fit_detail::IsFinite(cfg.maxOutlierMeters) &&
+           cfg.maxOutlierMeters >= 0.0 &&
+           floor_fit_detail::IsFinite(cfg.maxTiltRadians) &&
+           cfg.maxTiltRadians >= 0.0 &&
+           cfg.maxTiltRadians < kHalfPi;
+}
+
 inline FloorFitResult FitWalkAroundFloorPlane(const FloorContactSample* samples,
                                               size_t count,
                                               const FittedFloorPlane& previous,
@@ -112,7 +126,7 @@ inline FloorFitResult FitWalkAroundFloorPlane(const FloorContactSample* samples,
     constexpr double kRadToDeg = 180.0 / 3.14159265358979323846;
     FloorFitResult res{};
     res.plane = previous;
-    if (!samples || count == 0) return res;
+    if (!samples || count == 0 || !IsValidFloorFitConfig(cfg)) return res;
 
     // Pass 1: accumulate weighted means and count usable samples.
     size_t used = 0;

@@ -1,5 +1,9 @@
 #include "system_menu_chord.h"
 
+// Keep test assertions active in optimized builds too.
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
 #include <cassert>
 #include <iostream>
 
@@ -71,6 +75,70 @@ int main() {
         assert(!m.Evaluate({true, true, false, 2050, false, false, false}).suppressGameInput);
     }
 
+    // 4. Codex 409/410: reconnect with held Back+Start must NOT reopen menu before neutral release.
+    {
+        SystemMenuChord m;
+        m.Evaluate({true, true, false, 100, true, true, false});
+        assert(!m.Evaluate({true, true, false, 400, true, true, false}).menuOpen);
+        assert(m.Evaluate({true, true, false, 700, true, true, false}).menuOpen);
+        auto dc = m.Evaluate({true, false, false, 750, true, true, false});
+        assert(!dc.menuOpen && dc.exited && dc.waitingForRelease && dc.suppressGameInput);
+        for (uint64_t ts : {800ULL, 1100ULL, 1400ULL}) {
+            auto held = m.Evaluate({true, true, false, ts, true, true, false});
+            assert(!held.menuOpen && !held.entered && held.waitingForRelease && held.suppressGameInput);
+        }
+        // Neutral frame clears barrier cleanly.
+        auto clear = m.Evaluate({true, true, false, 1500, false, false, false});
+        assert(!clear.menuOpen && !clear.waitingForRelease && !clear.suppressGameInput);
+    }
+    // 5. Codex 409/410: disabling enabled from open menu preserves barrier until release; then transparent.
+    {
+        SystemMenuChord m;
+        m.Evaluate({true, true, false, 100, true, true, false});
+        assert(!m.Evaluate({true, true, false, 400, true, true, false}).menuOpen);
+        assert(m.Evaluate({true, true, false, 700, true, true, false}).menuOpen);
+        auto d1 = m.Evaluate({false, true, false, 750, false, false, true});
+        assert(!d1.menuOpen && d1.exited && d1.waitingForRelease && d1.suppressGameInput);
+        auto d2 = m.Evaluate({false, true, false, 800, false, false, true});
+        assert(!d2.menuOpen && !d2.exited && d2.waitingForRelease && d2.suppressGameInput);
+        auto rel = m.Evaluate({false, true, false, 850, false, false, false});
+        assert(!rel.menuOpen && !rel.waitingForRelease && !rel.suppressGameInput);
+        // Once released, disabled mode stays completely transparent even on held trigger.
+        auto pass = m.Evaluate({false, true, false, 900, false, false, true});
+        assert(!pass.menuOpen && !pass.waitingForRelease && !pass.suppressGameInput);
+    }
+    // 6. A rollback or stale gap while disabling must not masquerade as clean release.
+    for (uint64_t invalidTs : {600ULL, 1201ULL}) {
+        SystemMenuChord m;
+        m.Evaluate({true, true, false, 100, true, true, false});
+        assert(!m.Evaluate({true, true, false, 400, true, true, false}).menuOpen);
+        assert(m.Evaluate({true, true, false, 700, true, true, false}).menuOpen);
+        auto invalid = m.Evaluate({false, true, false, invalidTs, false, false, false});
+        assert(!invalid.menuOpen && invalid.exited && invalid.waitingForRelease && invalid.suppressGameInput);
+        auto held = m.Evaluate({false, true, false, invalidTs + 1, false, false, true});
+        assert(held.waitingForRelease && held.suppressGameInput);
+        auto clean = m.Evaluate({false, true, false, invalidTs + 2, false, false, false});
+        assert(!clean.waitingForRelease && !clean.suppressGameInput);
+        assert(!m.Evaluate({false, true, false, invalidTs + 3, false, false, true}).suppressGameInput);
+    }
+    // 7. While disabled but blocked, validate against the latest valid held frame.
+    for (uint64_t invalidTs : {799ULL, 1301ULL}) {
+        SystemMenuChord m;
+        m.Evaluate({true, true, false, 100, true, true, false});
+        assert(!m.Evaluate({true, true, false, 400, true, true, false}).menuOpen);
+        assert(m.Evaluate({true, true, false, 700, true, true, false}).menuOpen);
+        assert(m.Evaluate({false, true, false, 750, false, false, true}).waitingForRelease);
+        assert(m.Evaluate({false, true, false, 800, false, false, true}).waitingForRelease);
+        const auto invalid = m.Evaluate({false, true, false, invalidTs, false, false, false});
+        assert(!invalid.exited && invalid.waitingForRelease && invalid.suppressGameInput);
+        assert(m.Evaluate({true, true, false, invalidTs + 1, true, true, true}).waitingForRelease);
+        const auto clean = m.Evaluate({true, true, false, invalidTs + 2, false, false, false});
+        assert(!clean.waitingForRelease && !clean.suppressGameInput);
+        const auto start = invalidTs + 3;
+        assert(!m.Evaluate({true, true, false, start, true, true, false}).menuOpen);
+        assert(!m.Evaluate({true, true, false, start + 300, true, true, false}).menuOpen);
+        assert(m.Evaluate({true, true, false, start + 600, true, true, false}).entered);
+    }
     std::cout << "SYSTEM_MENU_CHORD_PASS\n";
     return 0;
 }
