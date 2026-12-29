@@ -136,7 +136,7 @@ inline Result Fit(const Sample* samples,std::size_t count){
     if(maxX-minX<kMinDirectionSpan||maxY-minY<kMinDirectionSpan)
         return {Status::InsufficientExcitation,std::nullopt};
     const auto low=FitBranch(samples,count,true,span),high=FitBranch(samples,count,false,span);
-    if(!low.excited&&!high.excited)return {Status::InsufficientExcitation,std::nullopt};
+    if(!low.excited||!high.excited)return {Status::InsufficientExcitation,std::nullopt};
     if(!low.inRange&&!high.inRange)return {Status::OutOfRange,std::nullopt};
     const bool lp=Passed(low),hp=Passed(high);
     if(!lp&&!hp)return {Status::ResidualTooHigh,std::nullopt};

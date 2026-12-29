@@ -1,5 +1,8 @@
 #include "../tools/diagnostics/neck_offset_fit.h"
 #include "../driver_vrfusion/src/hmd_imu.h"
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
 #include <cassert>
 #include <cmath>
 #include <limits>
@@ -93,6 +96,29 @@ void refusal(){
     reject(trace(.251),n::Status::OutOfRange);
     reject(trace(-.001),n::Status::OutOfRange);
     assert(!n::Fit(nullptr,9).candidate&&!n::Fit(s.data(),7).candidate&&!n::Fit(s.data(),257).candidate);
+    // If only the longer low-branch predictor is excited while the high-branch
+    // predictor stays below kMinPredictorRms, report InsufficientExcitation rather
+    // than misclassifying a valid high-branch offset as OutOfRange.
+    {
+        auto makeBand=[](int ext){
+            std::vector<n::Sample> b;std::uint64_t t=1000;
+            for(int i=0;i<256-ext*4;++i)b.push_back({analyticEye(.09,0.,0.),torso,q(0.,0.),{9,t+=1000}});
+            for(int i=0;i<ext;++i){
+                b.push_back({analyticEye(.09,.5,0.),torso,q(.5,0.),{9,t+=1000}});
+                b.push_back({analyticEye(.09,-.5,0.),torso,q(-.5,0.),{9,t+=1000}});
+                b.push_back({analyticEye(.09,0.,.5),torso,q(0.,.5),{9,t+=1000}});
+                b.push_back({analyticEye(.09,0.,-.5),torso,q(0.,-.5),{9,t+=1000}});
+            }
+            return b;
+        };
+        const auto band8=makeBand(8);
+        assert(n::detail::FitBranch(band8.data(),band8.size(),true,0.).excited);
+        assert(!n::detail::FitBranch(band8.data(),band8.size(),false,0.).excited);
+        reject(band8,n::Status::InsufficientExcitation);
+        const auto band12=fit(makeBand(12));
+        assert(band12.status==n::Status::Accepted&&band12.candidate);
+        close(band12.candidate->neckOffsetMetres,.09);
+    }
 }
 }
 int main(){known_offsets();world_transform_and_quaternion_sign();refusal();}

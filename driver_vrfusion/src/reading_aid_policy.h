@@ -54,24 +54,22 @@ public:
     FocusZoomDecision Evaluate(const FocusZoomInput& in) noexcept {
         FocusZoomDecision out{};
 
-        if (!in.holdPressed) {
-            latchedOut_ = false;
-        }
         if (!in.enabled || !in.sdrActive || !in.connected || !in.trackingValid ||
-            !std::isfinite(in.headAngularSpeedRadS) || in.headAngularSpeedRadS < 0.0) {
+            !std::isfinite(in.headAngularSpeedRadS) || in.headAngularSpeedRadS < 0.0 ||
+            (hasTimestamp_ && in.timestampMs < lastTimestampMs_)) {
+            // A disconnected controller can report a synthetic button-up.
+            // Only a valid release may rearm a cancelled or held zoom.
             out.releasedBySafety = active_;
-            Reset();
-            return out;
-        }
-        if (hasTimestamp_ && in.timestampMs < lastTimestampMs_) {
-            out.releasedBySafety = active_;
-            Reset();
+            latchedOut_ = latchedOut_ || active_ || in.holdPressed;
+            active_ = false;
+            hasTimestamp_ = false;
             return out;
         }
         hasTimestamp_ = true;
         lastTimestampMs_ = in.timestampMs;
 
         if (!in.holdPressed) {
+            latchedOut_ = false;
             active_ = false;
             return out;
         }

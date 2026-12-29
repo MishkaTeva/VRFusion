@@ -1,5 +1,8 @@
 #include "reading_aid_policy.h"
 
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
 #include <cassert>
 #include <cmath>
 #include <iostream>
@@ -52,6 +55,35 @@ int main() {
         auto timedOut = p.Evaluate({true, true, true, true, true, 300 + FocusZoomPolicy::kMaxHoldMs, 1.5, 0.0});
         assert(!timedOut.active && timedOut.releasedBySafety && timedOut.zoom == 1.0);
         assert(!p.Evaluate({true, true, true, true, true, 400 + FocusZoomPolicy::kMaxHoldMs, 1.5, 0.0}).active);
+    }
+
+    // Neither a held button nor a synthetic release may rearm after cancellation.
+    for (int reason = 0; reason < 6; ++reason) {
+        FocusZoomPolicy p;
+        FocusZoomInput in{true, true, true, true, true, 100, 1.5, 0.0};
+        assert(p.Evaluate(in).active);
+        auto bad = in;
+        switch (reason) {
+        case 0: bad.trackingValid = false; break;
+        case 1: bad.connected = false; bad.holdPressed = false; break;
+        case 2: bad.sdrActive = false; break;
+        case 3: bad.timestampMs = 90; break;
+        case 4: bad.headAngularSpeedRadS = std::numeric_limits<double>::quiet_NaN(); break;
+        case 5: bad.enabled = false; break;
+        }
+        const auto cancelled = p.Evaluate(bad);
+        assert(cancelled.releasedBySafety && !cancelled.active && cancelled.zoom == 1.0);
+        bad.connected = false;
+        bad.holdPressed = false;
+        assert(!p.Evaluate(bad).releasedBySafety);
+        in.timestampMs = 120;
+        assert(!p.Evaluate(in).active && !p.IsActive());
+        in.holdPressed = false;
+        ++in.timestampMs;
+        assert(!p.Evaluate(in).active);
+        in.holdPressed = true;
+        ++in.timestampMs;
+        assert(p.Evaluate(in).active);
     }
 
     // 4. ReadingLock: opt-in flat-reading only, holds micro-jitter, tapers smoothly, releases on turn.
