@@ -72,6 +72,18 @@ final class VideoWorker extends VideoSession {
         return "";
     }
 
+    DecoderActivity.LocalObservation captureLocalDecoderObservation(long started){
+        final StatsPeer peer=statsPeer;
+        final DecoderActivity.Window window=currentStats;
+        if(peer==null||window==null||window.peer!=peer.id)return null;
+        DecoderActivity.LocalObservation scope=new DecoderActivity.LocalObservation(window,
+                ()->!stopped()&&statsPeer==peer&&currentStats==window&&connectedPeer==peer.id
+                        &&acceptedPeerLifetime==peer.acceptedLifetime&&peer.valid.getAsBoolean()
+                        &&!stopped()&&statsPeer==peer&&currentStats==window&&connectedPeer==peer.id
+                        &&acceptedPeerLifetime==peer.acceptedLifetime,started);
+        return scope.current(started)?scope:null;
+    }
+
     VideoWorker(MainActivity activity, Surface surface, int port, String initialMime) {
         super(initialMime);
         this.activity = new WeakReference<>(activity);

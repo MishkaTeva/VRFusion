@@ -83,6 +83,35 @@ class HudContractTest(unittest.TestCase):
     def method(cls, name):
         return java_block(cls.java, rf"\b(?:void|boolean)\s+{name}\s*\([^)]*\)")
 
+    def test_local_power_decoder_observation_is_explicit_scoped_read_only(self):
+        panel = java_block(self.java, r"\bSettingsPanel\(Dialog\s+dialog\)")
+        self.assertIn("readPower.setOnClickListener(v->{", panel)
+        self.assertIn("observation=beginPowerDecoderObservation();", panel)
+        self.assertIn("observation!=null&&powerDecoderScope==observation", panel)
+        self.assertIn("observation.powerRead(sample.sampledAtMs,SystemClock.elapsedRealtime());", panel)
+        allowed = self.method("powerDecoderAllowed")
+        for gate in ("currentVideo(worker)", "videoResumed", "settingsPanel==this", "settingsDialog==dialog",
+                     "window.getDecorView().hasWindowFocus()", "proximityInteractiveUnlocked()",
+                     "renderSurface.isValid()", "!VIDEO.isQuarantined()", "!UPDATES.busy()"):
+            self.assertIn(gate, allowed)
+        reconciled = self.method("reconcilePowerDecoderObservation")
+        self.assertIn("scope.current(now)", reconciled)
+        self.assertIn("scope.observe(now)", reconciled)
+        self.assertIn("s.timeouts,s.tooLarge,s.interval", reconciled)
+        self.assertIn("clearPowerDecoderObservation();return;", reconciled)
+        self.assertIn("reconcilePowerDecoderObservation();", self.method("refreshSwitchStates"))
+        self.assertIn("panel.clearPowerDecoderObservation();", self.method("showSettingsDialog"))
+        for fn in ("surfaceCreated", "surfaceChanged", "surfaceDestroyed", "stopVideoReceiver", "onPause", "onStop"):
+            self.assertIn("settingsPanel.clearPowerDecoderObservation();", self.method(fn))
+        worker = source(ANDROID.with_name("VideoWorker.java"))
+        capture = java_block(worker, r"captureLocalDecoderObservation\(long\s+started\)")
+        for gate in ("statsPeer==peer", "currentStats==window", "connectedPeer==peer.id",
+                     "acceptedPeerLifetime==peer.acceptedLifetime", "peer.valid.getAsBoolean()"):
+            self.assertIn(gate, capture)
+        for body in (allowed, reconciled, capture):
+            for write in ("startVideoReceiver(", "stopVideoReceiver(", "setRemote", "setParameters(", "send(", "applyDisplaySettings("):
+                self.assertNotIn(write, body)
+
     def test_video_divider_and_hud_are_siblings(self):
         layout = self.method("buildStereoVRUI")
         self.assertIn("surfaceView=newSurfaceView(", layout)

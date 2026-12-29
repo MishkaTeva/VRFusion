@@ -189,6 +189,11 @@
     <string name="power_advice_hot">Hot: consider lowering FPS manually. Codec state unknown.</string>
     <string name="power_advice_critical">Critical numerical thermal reading: pause or let the phone cool.</string>
     <string name="power_advice_os_critical">Android reports critical or higher thermal status: pause or let the phone cool.</string>
+    <string name="power_decoder_unknown">Local decoder observation: unknown. Read during an active stream.</string>
+    <string name="power_decoder_wait">Local decoder observation: waiting for a complete fresh interval (up to 8 seconds).</string>
+    <string name="power_decoder_observed">Local decoder observations: %1$d input timeouts, %2$d oversized inputs in %3$d ms. Not a stability or panel FPS test.</string>
+    <string name="power_decoder_fault_advice">Check decoder/stream compatibility separately. The cause of these events is unknown.</string>
+    <string name="power_decoder_hint">One bounded local observation alongside the power read, from the same selected video connection; not a synchronized or causal thermal measurement. Results expire or clear on connection or focus loss; nothing is sent or changed.</string>
     <string name="power_temperature_value">%1$.1f °C</string>
     <string name="power_voltage_value">%1$d mV</string>
     <string name="power_current_value">%1$+d (nominal µA, scale unverified)</string>

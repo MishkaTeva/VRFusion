@@ -113,5 +113,39 @@ final class DecoderActivity {
         Sample current(){return current;}
         Sample currentForPeer(long connected){return connected>0&&connected==peer?current:null;}
     }
+    /** Explicit local power-read scope: only complete post-click windows from one
+     * positively current worker/peer/window. No polling of codec or thermal sensors. */
+    static final class LocalObservation {
+        static final long MAX_SCOPE_MS=8000;
+        private final Window window;
+        private final java.util.function.BooleanSupplier valid;
+        private final long started;
+        private boolean retired;
+        private long powerAt=-1,lastNow=-1;
+        LocalObservation(Window window,java.util.function.BooleanSupplier valid,long started){
+            this.window=window;this.valid=valid;this.started=started;
+        }
+        boolean current(long now){
+            if(retired)return false;
+            if(window==null||valid==null||started<0||now<started||now<lastNow||now-started>=MAX_SCOPE_MS){
+                retired=true;return false;
+            }
+            try{if(!valid.getAsBoolean()){retired=true;return false;}}
+            catch(RuntimeException unavailable){retired=true;return false;}
+            lastNow=now;return true;
+        }
+        void powerRead(long at,long now){
+            if(!current(now)||powerAt>=0||at<started||at>now){retired=true;return;}
+            powerAt=at;
+        }
+        Sample observe(long now){
+            if(!current(now)||powerAt<0)return null;
+            Sample s=window.current();
+            if(s==null||s.generation!=window.generation||s.seq<=0||s.interval<INTERVAL_MS
+                    ||s.interval>MAX_INTERVAL_MS||s.at<s.interval||s.at-s.interval<started
+                    ||s.at<powerAt||now<s.at||now-s.at>=MAX_AGE_MS)return null;
+            return current(now)&&window.current()==s?s:null;
+        }
+    }
     private DecoderActivity(){}
 }
