@@ -171,7 +171,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     private volatile int eyeSepX = 0;
     public static volatile int camMode = 0; // 0: OFF, 1: RGB, 2: DEPTH, 3: IR, 4: PIP
     private static final VideoSession.Preferences VIDEO_PREFERENCES = new VideoSession.Preferences();
-    public static volatile boolean phoneAudioMuted = false;
+    private static final PlaybackMute PLAYBACK_MUTE=new PlaybackMute();
+    static PlaybackMute.Snapshot playbackMuteState(){return PLAYBACK_MUTE.snapshot();}
     private Button camBtn = null;
     private boolean autoRecenterOnVideo = true;
     private long lastTapTime = 0;
@@ -2199,6 +2200,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         final ToggleRow auto;
         final ToggleRow flip;
         final ToggleRow installIdentitySharing;
+        final ToggleRow localPlaybackMute;
+        final TextView playbackMuteStatus;
         final Button camera;
         final Button livePreview;
         final Button alignmentButton;
@@ -2351,6 +2354,17 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
                 wakeStillnessDimmer();
             });
             addHint(controls, R.string.stillness_dimmer_hint);
+
+            addSection(controls,R.string.ui_playback_section);
+            localPlaybackMute=addSwitch(controls,R.string.ui_playback_local_mute,playbackMuteState().local,value -> {
+                if(localPlaybackMuteAllowed()){
+                    PLAYBACK_MUTE.setLocal(value);
+                }
+                refreshPlaybackMute();
+            });
+            playbackMuteStatus=label(playbackMuteText(playbackMuteState()),12,UI_MUTED,false);
+            controls.addView(playbackMuteStatus);
+            addHint(controls,R.string.ui_playback_mute_hint);
 
             addSection(controls, R.string.ui_tracking_section);
             roll = addSwitch(controls, R.string.ui_roll_inversion, VRFusionService.invertRoll, value -> {
@@ -3223,7 +3237,22 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
                     rootLayout.getWidth(), rootLayout.getHeight(), videoSize.width, videoSize.height));
             preview.invalidate();
         }
+        private boolean localPlaybackMuteAllowed(){
+            Window window=dialog.getWindow();
+            return android.os.Looper.myLooper()==android.os.Looper.getMainLooper()
+                    &&isAlive(MainActivity.this)&&videoResumed&&settingsPanel==this&&settingsDialog==dialog
+                    &&dialog.isShowing()&&window!=null&&window.getDecorView().getWindowVisibility()==View.VISIBLE
+                    &&window.getDecorView().hasWindowFocus()&&proximityInteractiveUnlocked()&&cameraDialog==null
+                    &&localPlaybackMute.isShown()&&localPlaybackMute.getGlobalVisibleRect(new android.graphics.Rect())&&!UPDATES.busy();
+        }
+        private void refreshPlaybackMute(){
+            PlaybackMute.Snapshot mute=playbackMuteState();
+            if(localPlaybackMute.isChecked()!=mute.local)localPlaybackMute.setChecked(mute.local);
+            setTextIfChanged(playbackMuteStatus,playbackMuteText(mute));
+        }
+
         void refreshSwitchStates() {
+            refreshPlaybackMute();
             reconcilePowerDecoderObservation();
             reconcileAlignment();
             reconcileGyroRest();
@@ -3746,17 +3775,24 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         // SPS/VPS arrives, keep decoding the existing stream with the existing decoder.
     }
 
+    private String playbackMuteText(PlaybackMute.Snapshot mute){
+        return text(mute.local?(mute.remote?R.string.ui_playback_muted_both:R.string.ui_playback_muted_local)
+                :mute.remote?R.string.ui_playback_muted_remote:R.string.ui_playback_not_muted);
+    }
     public static void setPhoneAudioMute(final boolean mute) {
-        phoneAudioMuted = mute;
-        // VRFusion's AudioTrack owns its gain; never mute Android's entire music stream.
-        final MainActivity activity = activeMainActivity;
-        if (activity != null) {
-            activity.runOnUiThread(() -> {
-                if (isAlive(activity)) {
-                    activity.showCenteredNotice(mute ? activity.text(R.string.audio_muted) : activity.text(R.string.audio_on));
-                }
-            });
-        }
+        PLAYBACK_MUTE.setRemote(mute);
+        notifyPlaybackMuteState();
+    }
+    private static void notifyPlaybackMuteState(){
+        // VRFusion's AudioTrack owns gain. No Android system volume, route or mic effect.
+        final MainActivity activity=activeMainActivity;
+        if(activity!=null)activity.runOnUiThread(() -> {
+            if(isAlive(activity)){
+                if(activity.settingsPanel!=null)activity.settingsPanel.refreshPlaybackMute();
+                // Read the current effective state, not a delayed remote command's old parameter.
+                activity.showCenteredNotice(activity.playbackMuteText(playbackMuteState()));
+            }
+        });
     }
 
     private String currentAppVersionName() {
@@ -3927,6 +3963,6 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     }
 
     public static void togglePhoneAudioMute() {
-        setPhoneAudioMute(!phoneAudioMuted);
+        PLAYBACK_MUTE.toggleRemote();notifyPlaybackMuteState();
     }
 }

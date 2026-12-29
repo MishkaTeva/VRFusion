@@ -79,6 +79,13 @@
     <string name="ui_link_render_hint" formatted="false">At the next VR start, scale below 100% lowers the SteamVR render ceiling. Stream stays 2160 × 1080; above 100% does not increase resolution.</string>
     <string name="ui_interface_section">INTERFACE</string>
     <string name="ui_hud_scale">HUD size</string>
+    <string name="ui_playback_section">VRFUSION PLAYBACK</string>
+    <string name="ui_playback_local_mute">Mute VRFusion playback locally</string>
+    <string name="ui_playback_muted_local">Playback mute requested locally.</string>
+    <string name="ui_playback_muted_remote">Playback mute requested by PC.</string>
+    <string name="ui_playback_muted_both">Playback mute requested locally and by PC.</string>
+    <string name="ui_playback_not_muted">Playback not muted (not a connection status).</string>
+    <string name="ui_playback_mute_hint">Applies only to VRFusion playback in this app process. The PC cannot undo local mute; the microphone and system volume are unaffected. Already queued native audio may take time to stop.</string>
     <string name="ui_tracking_section">HEAD TRACKING</string>
     <string name="ui_roll_inversion">Invert roll (tilt)</string>
     <string name="ui_flip_orientation">Reverse direction (yaw 180°)</string>

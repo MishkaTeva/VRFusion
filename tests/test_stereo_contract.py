@@ -143,6 +143,54 @@ class HudContractTest(unittest.TestCase):
         self.assertNotIn("readLocalDisplay(",self.hud)
         self.assertNotIn("readLocalDisplay(",self.method("refreshSwitchStates"))
 
+    def test_local_playback_mute_is_independent_visible_and_writer_only(self):
+        panel=java_block(self.java,r"\bSettingsPanel\(Dialog\s+dialog\)")
+        self.assertIn("localPlaybackMute=addSwitch(controls,R.string.ui_playback_local_mute,playbackMuteState().local,value->{",panel)
+        self.assertIn("if(localPlaybackMuteAllowed()){PLAYBACK_MUTE.setLocal(value);}",panel)
+        self.assertIn("refreshPlaybackMute();",self.method("refreshSwitchStates"))
+        allowed=self.method("localPlaybackMuteAllowed")
+        for gate in ("videoResumed","settingsPanel==this","settingsDialog==dialog","window.getDecorView().getWindowVisibility()==View.VISIBLE",
+                     "window.getDecorView().hasWindowFocus()","proximityInteractiveUnlocked()","localPlaybackMute.isShown()"):
+            self.assertIn(gate,allowed)
+        remote=self.method("setPhoneAudioMute")
+        toggle=self.method("togglePhoneAudioMute")
+        self.assertIn("PLAYBACK_MUTE.setRemote(mute);",remote)
+        self.assertIn("PLAYBACK_MUTE.toggleRemote();",toggle)
+        self.assertNotIn("setLocal(",remote+toggle)
+        self.assertIn("playbackMuteText(playbackMuteState())",self.method("notifyPlaybackMuteState"))
+        for body in (remote,toggle,allowed,self.method("notifyPlaybackMuteState")):
+            for call in ("setVolume(","setStreamVolume(","startAudioSession(","toggleLocalMic(","requestPermissions(","saveDisplaySettings("):
+                self.assertNotIn(call,body)
+        audio=source(ANDROID.with_name("AudioDuplex.java"))
+        receiver=java_block(re.sub(r"//[^\n]*","",audio),r"\brun\(\)\s*throws\s+IOException")
+        self.assertLess(receiver.index("finalObjectinitialMuteEpoch=MainActivity.playbackMuteState().epoch;"),
+                        receiver.index("playThread=newThread(()->playLoop(initialMuteEpoch),"))
+        self.assertLess(receiver.index("playThread=newThread(()->playLoop(initialMuteEpoch),"),
+                        receiver.index("playThread.start();"))
+        self.assertLess(receiver.index("playThread.start();"),
+                        receiver.index("AudioWire.Packetpacket=AudioWire.read(in,readHeader);"))
+        self.assertLess(receiver.index("ObjectreadMuteEpoch=MainActivity.playbackMuteState().epoch;"),
+                        receiver.index("AudioWire.Packetpacket=AudioWire.read(in,readHeader);"))
+        self.assertLess(receiver.index("if(packet.sequence!=nextPlaybackSequence++)"),
+                        receiver.index("MainActivity.playbackMuteState().allows(readMuteEpoch)"))
+        self.assertLess(receiver.index("lastControlAt>2500"),receiver.index("MainActivity.playbackMuteState().allows(readMuteEpoch)"))
+        self.assertIn("synchronized(this){if(playWanted&&MainActivity.playbackMuteState().allows(readMuteEpoch)){playback.offerLatest(packet);notifyAll();}}",receiver)
+        self.assertIn("if(packet.type==AudioWire.CONTROL){setRemote(packet.sequence,SystemClock.elapsedRealtime());}",receiver)
+        loop=java_block(audio,r"\bplayLoop\(Object\s+muteEpoch\)")
+        self.assertNotIn("ObjectmuteEpoch=MainActivity.playbackMuteState().epoch;",loop)
+        self.assertIn("muteEpoch!=muteState.epoch",loop)
+        self.assertIn("fade.reset();discardMutedPlayback();",loop)
+        self.assertIn("MainActivity.playbackMuteState().allows(muteEpoch)",loop)
+        self.assertIn("playbackWritten(trackEpoch,muteEpoch)",loop)
+        proof=java_block(audio,r"\bisPlaybackActive\(\)")
+        self.assertIn("mute.allows(playbackMuteProofEpoch)",proof)
+        self.assertNotIn("phoneAudioMuted",audio)
+        service=source(ANDROID.with_name("VRFusionService.java"))
+        status=java_block(service,r"\baudioStatus\(VRFusionService\s+service\)")
+        self.assertIn("PlaybackMute.Snapshotmute=MainActivity.playbackMuteState();",status)
+        self.assertIn("connected&&!mute.muted()&&audio.playing()",status)
+        self.assertIn('";AUDIO_MUTED="+(mute.muted()?1:0)',status)
+
     def test_video_divider_and_hud_are_siblings(self):
         layout = self.method("buildStereoVRUI")
         self.assertIn("surfaceView=newSurfaceView(", layout)

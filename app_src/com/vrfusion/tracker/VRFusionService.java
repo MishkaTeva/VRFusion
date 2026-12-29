@@ -1895,10 +1895,11 @@ public class VRFusionService extends Service implements SensorEventListener {
         AudioDuplex audio=service==null?null:service.audioDuplex;
         boolean connected=audio!=null&&audio.connected();
         int channels=connected?audio.micChannels():0;
+        PlaybackMute.Snapshot mute=MainActivity.playbackMuteState();
         return ";AUDIO_DUPLEX=1;AUDIO_READY="+(audio!=null&&audio.ready()?1:0)
-                +";AUDIO_CONNECTED="+(connected?1:0)+";AUDIO_PLAYBACK="+(connected&&audio.playing()?1:0)
+                +";AUDIO_CONNECTED="+(connected?1:0)+";AUDIO_PLAYBACK="+(connected&&!mute.muted()&&audio.playing()?1:0)
                 +";AUDIO_MIC="+(channels>0?1:0)+";AUDIO_MIC_CHANNELS="+channels
-                +";AUDIO_MUTED="+(MainActivity.phoneAudioMuted?1:0);
+                +";AUDIO_MUTED="+(mute.muted()?1:0);
     }
 
     public static String getStatusString() {

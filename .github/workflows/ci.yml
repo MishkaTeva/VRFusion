@@ -454,6 +454,7 @@ jobs:
           app_src/com/vrfusion/tracker/PcTrackingLease.java \
           app_src/com/vrfusion/tracker/DiscoveryProtocol.java \
           app_src/com/vrfusion/tracker/AudioWire.java \
+          app_src/com/vrfusion/tracker/PlaybackMute.java \
           app_src/com/vrfusion/tracker/AudioCapture.java \
           app_src/com/vrfusion/tracker/TcpCommandLine.java \
           app_src/com/vrfusion/tracker/NumericIp.java \
@@ -486,6 +487,7 @@ jobs:
         java -cp "$classes" com.vrfusion.tracker.PcTrackingLeaseTest
         java -cp "$classes" com.vrfusion.tracker.DiscoveryProtocolTest
         java -cp "$classes" com.vrfusion.tracker.AudioWireTest
+        java -cp "$classes" com.vrfusion.tracker.PlaybackMuteTest
         java -cp "$classes" com.vrfusion.tracker.AudioCaptureTest
         java -cp "$classes" com.vrfusion.tracker.TcpCommandLineTest
         java -cp "$classes" com.vrfusion.tracker.NumericIpTest

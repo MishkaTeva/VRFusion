@@ -103,6 +103,7 @@ final class AudioDuplex implements AutoCloseable {
         private volatile long screenMicApproval; // epoch 0 is only the first interactive service lifetime
         final AudioWire.ControlState control=new AudioWire.ControlState();
         final AudioWire.PlaybackFreshness playbackProof=new AudioWire.PlaybackFreshness();
+        private Object playbackMuteProofEpoch;
         int lastStatus=-1,lastChannels=-1, nextPlaybackSequence;
         private volatile long lastControlAt;
         long lastStatusAt;
@@ -111,17 +112,29 @@ final class AudioDuplex implements AutoCloseable {
         void run()throws IOException {
             if(closed||!fresh())return;
             writerThread=new Thread(this::writeLoop,"VRFusion-AudioWriter");
-            playThread=new Thread(this::playLoop,"VRFusion-AudioPlayback");
+            // Before starting either the receiver or playback worker: startup PCM
+            // must also be fenced against an effective mute ABA before scheduling.
+            final Object initialMuteEpoch=MainActivity.playbackMuteState().epoch;
+            playThread=new Thread(()->playLoop(initialMuteEpoch),"VRFusion-AudioPlayback");
             micThread=new Thread(this::micLoop,"VRFusion-AudioMic");
             lastControlAt=SystemClock.elapsedRealtime();
             writerThread.start();playThread.start();micThread.start();
             while(!closed&&fresh()){
+                // Stamp before the potentially blocking read. A delayed pre-mute packet
+                // must not enter a newer unmuted generation after its queue was cleared.
+                Object readMuteEpoch=MainActivity.playbackMuteState().epoch;
                 AudioWire.Packet packet=AudioWire.read(in,readHeader);
                 if(packet.type==AudioWire.CONTROL){setRemote(packet.sequence,SystemClock.elapsedRealtime());}
                 else if(packet.type==AudioWire.PLAYBACK){
                     if(packet.sequence!=nextPlaybackSequence++)throw new IOException("invalid playback sequence");
                     if(SystemClock.elapsedRealtime()-lastControlAt>2500)throw new IOException("audio control lease expired");
-                    synchronized(this){if(playWanted){playback.offerLatest(packet);notifyAll();}}
+                    synchronized(this){
+                        // The same monitor protects queue clearing and removal. Sequence
+                        // and CONTROL expiry are checked even when muted PCM is discarded.
+                        if(playWanted&&MainActivity.playbackMuteState().allows(readMuteEpoch)){
+                            playback.offerLatest(packet);notifyAll();
+                        }
+                    }
                 }
                 else throw new IOException("unexpected PC audio packet");
             }
@@ -196,7 +209,9 @@ final class AudioDuplex implements AutoCloseable {
         }
         synchronized boolean isPlaybackActive(){
             long now=SystemClock.elapsedRealtime();
-            return playbackCurrent(playbackEpoch,now)&&!MainActivity.phoneAudioMuted&&playbackProof.active(now);
+            PlaybackMute.Snapshot mute=MainActivity.playbackMuteState();
+            return playbackCurrent(playbackEpoch,now)&&mute.allows(playbackMuteProofEpoch)&&playbackProof.active(now)
+                    &&MainActivity.playbackMuteState().allows(mute.epoch);
         }
         private boolean playbackCurrent(long epoch,long now){
             // Acquire the published CONTROL timestamp before the flags/epoch
@@ -205,14 +220,18 @@ final class AudioDuplex implements AutoCloseable {
             return PlaybackFadeIn.controlFresh(controlAt,now)&&!closed&&fresh()&&playWanted&&playbackEpoch==epoch;
         }
         private boolean playbackCurrent(long epoch){return playbackCurrent(epoch,SystemClock.elapsedRealtime());}
-        private synchronized void playbackWritten(long epoch){
-            long now=SystemClock.elapsedRealtime();boolean was=playbackProof.active(now);
-            if(playbackCurrent(epoch,now)&&!MainActivity.phoneAudioMuted)playbackProof.wrote(now);
-            if(was!=playbackProof.active(now))notifyAll();
+        private synchronized void playbackWritten(long epoch,Object muteEpoch){
+            long now=SystemClock.elapsedRealtime();boolean was=isPlaybackActive();
+            if(playbackCurrent(epoch,now)&&MainActivity.playbackMuteState().allows(muteEpoch)){
+                playbackMuteProofEpoch=muteEpoch;playbackProof.wrote(now);
+            }
+            if(was!=isPlaybackActive())notifyAll();
         }
         private synchronized void playbackFailed(){
-            boolean was=playbackProof.active(SystemClock.elapsedRealtime());playbackProof.failed();if(was)notifyAll();
+            boolean was=playbackProof.active(SystemClock.elapsedRealtime());playbackMuteProofEpoch=null;playbackProof.failed();if(was)notifyAll();
         }
+        private synchronized void discardMutedPlayback(){playback.clear();playbackFailed();}
+
         private boolean captureAllowed(long intent) {
             long controlAt=lastControlAt;
             return PlaybackFadeIn.controlFresh(controlAt,SystemClock.elapsedRealtime()) &&
@@ -260,13 +279,17 @@ final class AudioDuplex implements AutoCloseable {
             if(t.getState()!=AudioTrack.STATE_INITIALIZED||t.getSampleRate()!=AudioWire.RATE||t.getChannelCount()!=2){t.release();return null;}
             return t;
         }
-        private void playLoop(){
+        private void playLoop(Object muteEpoch){
             try{android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_AUDIO);}catch(RuntimeException ignored){}
             AudioTrack track=null;boolean failed=false;float lastVolume=-1f;
             long trackEpoch=-1L;
             final PlaybackFadeIn fade=new PlaybackFadeIn();
             try{
                 while(!closed&&fresh()){
+                    PlaybackMute.Snapshot muteState=MainActivity.playbackMuteState();
+                    if(muteEpoch!=muteState.epoch){
+                        muteEpoch=muteState.epoch;fade.reset();discardMutedPlayback();
+                    }
                     long epoch=playbackEpoch;
                     if(trackEpoch!=epoch){
                         if(track!=null){track.release();track=null;}
@@ -288,12 +311,12 @@ final class AudioDuplex implements AutoCloseable {
                             track=createTrack();
                             if(track==null)failed=true;
                             else if(!playbackCurrent(trackEpoch)){track.release();track=null;continue;}
-                            else{lastVolume=MainActivity.phoneAudioMuted?0f:1f;track.setVolume(lastVolume);track.play();}
+                            else{lastVolume=MainActivity.playbackMuteState().muted()?0f:1f;track.setVolume(lastVolume);track.play();}
                         }catch(RuntimeException e){failed=true;lastVolume=-1f;fade.reset();Log.w(TAG,"Playback unavailable",e);if(track!=null){track.release();track=null;}}
                     }
                     // Observe the local playback mute even on an empty queue.
                     // No ramp or native write is added on mute, stop, revoke or expiry.
-                    if(track!=null&&MainActivity.phoneAudioMuted){
+                    if(track!=null&&MainActivity.playbackMuteState().muted()){
                         if(lastVolume!=0f){track.setVolume(0f);lastVolume=0f;}
                         fade.reset();playbackFailed();
                     }
@@ -305,15 +328,20 @@ final class AudioDuplex implements AutoCloseable {
                     }
                     if(packet==null)continue; // queue empty is not proof of native underrun
                     if(track==null||!playbackCurrent(trackEpoch))continue;
-                    boolean muted=MainActivity.phoneAudioMuted;
+                    muteState=MainActivity.playbackMuteState();
+                    // Mute/unmute can happen while waiting. Discard this old
+                    // packet, clear the queue and reset fade at the next epoch.
+                    if(muteState.epoch!=muteEpoch)continue;
+                    boolean muted=muteState.muted();
                     float vol=muted?0f:1f;
+                    if(MainActivity.playbackMuteState().epoch!=muteEpoch)continue;
                     if(vol!=lastVolume){track.setVolume(vol);lastVolume=vol;}
                     if(muted){fade.reset();playbackFailed();continue;}
                     // Only transform a queued PLAYBACK packet, once. Retried partial
                     // writes use the same bytes; progress counts actual accepted frames.
                     fade.preparePacket(packet.sequence,packet.data);
                     int offset=0;long deadline=SystemClock.elapsedRealtime()+20;
-                    while(playbackCurrent(trackEpoch)&&!MainActivity.phoneAudioMuted&&offset<packet.data.length&&SystemClock.elapsedRealtime()<deadline){
+                    while(playbackCurrent(trackEpoch)&&MainActivity.playbackMuteState().allows(muteEpoch)&&offset<packet.data.length&&SystemClock.elapsedRealtime()<deadline){
                         // No monitor held across JNI; once the native syscall begins,
                         // its already-entered write cannot be atomically recalled.
                         int written=track.write(packet.data,offset,packet.data.length-offset,AudioTrack.WRITE_NON_BLOCKING);
@@ -324,11 +352,11 @@ final class AudioDuplex implements AutoCloseable {
                             // closed until playback authorization changes.
                             track.release();track=null;failed=true;lastVolume=-1f;playbackFailed();break;
                         }
-                        offset+=written;playbackWritten(trackEpoch);
+                        offset+=written;playbackWritten(trackEpoch,muteEpoch);
                     }
                     // An observed revoke/mute cannot leave even a completed write's
                     // sequence proof behind. Already-entered native writes are not recalled.
-                    if(playbackCurrent(trackEpoch)&&!MainActivity.phoneAudioMuted)fade.finish();
+                    if(playbackCurrent(trackEpoch)&&MainActivity.playbackMuteState().allows(muteEpoch))fade.finish();
                     else fade.reset(); // also reset on an abandoned partial packet
                 }
             }catch(Exception e){if(!closed){Log.w(TAG,"Playback interrupted",e);close();}}

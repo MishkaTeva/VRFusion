@@ -79,6 +79,13 @@
     <string name="ui_link_render_hint" formatted="false">При следующем запуске VR масштаб ниже 100% уменьшит предел рендера SteamVR. Поток остаётся 2160 × 1080; выше 100% разрешение не повышается.</string>
     <string name="ui_interface_section">ИНТЕРФЕЙС</string>
     <string name="ui_hud_scale">Размер HUD</string>
+    <string name="ui_playback_section">ЗВУК VRFUSION</string>
+    <string name="ui_playback_local_mute">Отключить звук VRFusion локально</string>
+    <string name="ui_playback_muted_local">Локально запрошено отключение звука.</string>
+    <string name="ui_playback_muted_remote">Отключение звука запрошено с ПК.</string>
+    <string name="ui_playback_muted_both">Отключение звука запрошено локально и с ПК.</string>
+    <string name="ui_playback_not_muted">Звук не отключён (это не статус соединения).</string>
+    <string name="ui_playback_mute_hint">Действует только на воспроизведение VRFusion в текущем процессе приложения. ПК не может отменить локальное отключение; микрофон и системная громкость не меняются. Звук, уже переданный в системный буфер, может затихнуть не сразу.</string>
     <string name="ui_tracking_section">ТРЕКИНГ ГОЛОВЫ</string>
     <string name="ui_roll_inversion">Инверсия наклона (roll)</string>
     <string name="ui_flip_orientation">Развернуть взгляд (yaw 180°)</string>
