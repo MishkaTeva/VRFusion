@@ -5,10 +5,12 @@
 #include <array>
 #include <cstdlib>
 #include <iostream>
+#include <limits>
 
 namespace {
 using Wire=std::array<std::uint8_t,64>;
 using vrfusion::ImuSample;
+using vrfusion::HmdImuStream;
 constexpr std::uint32_t kSeed=0x4d354b31u;
 std::uint32_t rng=kSeed;
 std::uint64_t cases=0;
@@ -118,6 +120,80 @@ void SizeAndVersion() {
         Reject(bad.data(),static_cast<int>(bad.size()));
     }
 }
+// Real UDP receivers may dequeue several sensor packets at the same local
+// millisecond. Use synthetic clocks/endpoints only. A packet's stamp is not
+// a sequence ID, so these checks must not infer lost-packet counts or latency.
+void BurstFreshnessAndRestartBoundaries() {
+    constexpr std::uint64_t A=11,B=22,C=33;
+    for (const std::uint64_t stepUs : {2500ull,5000ull}) {
+        HmdImuStream stream;
+        constexpr std::uint64_t base=10000000,arrival=100;
+        ++cases;CHECK(Receive(stream,Packet(base,0,kDefault),A,arrival));
+        for (std::uint64_t i=1;i<=16;++i) {
+            // Every four packets in this fixture share one receipt timestamp.
+            const auto now=arrival+((i-1)/4+1)*20;
+            const auto stamp=base+i*stepUs;
+            ++cases;CHECK(Receive(stream,Packet(stamp,0,kDefault),A,now));
+            CHECK(stream.Last().stampUs==stamp&&stream.Phase(now)==vrfusion::ImuPhase::Live);
+            auto old=Packet(stamp-stepUs,1,kDefault); // valid checksum, stale recenter
+            auto duplicate=Packet(stamp,1,kDefault); // same timestamp, different payload
+            ++cases;CHECK(!Receive(stream,old,A,now));
+            ++cases;CHECK(!Receive(stream,duplicate,A,now));
+            CHECK(stream.Last().stampUs==stamp&&stream.Last().flags==0);
+        }
+        constexpr std::uint64_t finalArrival=arrival+4*20;
+        const auto finalStamp=base+16*stepUs;
+        // Valid stale traffic must not extend gyro hold or the accepted age.
+        for (const auto delta : {49ull,50ull,999ull,1999ull,2000ull}) {
+            ++cases;CHECK(!Receive(stream,Packet(finalStamp,1,kDefault),A,finalArrival+delta));
+            CHECK(stream.Last().stampUs==finalStamp&&stream.Last().flags==0);
+            CHECK(stream.Phase(finalArrival+delta)==(delta<50?vrfusion::ImuPhase::Live:
+                delta<2000?vrfusion::ImuPhase::Held:vrfusion::ImuPhase::Stale));
+        }
+    }
+    {
+        HmdImuStream stream;
+        constexpr std::uint64_t old=120000000;
+        ++cases;CHECK(Receive(stream,Packet(old,0,kDefault),A,100));
+        // The pre-quiet probe must not seed a restart candidate.
+        ++cases;CHECK(!Receive(stream,Packet(1000,1,kDefault),B,1099));
+        ++cases;CHECK(!Receive(stream,Packet(2000,1,kDefault),B,1100));
+        CHECK(stream.Last().stampUs==old&&stream.Last().flags==0);
+        // A later old-owner advance establishes a new quiet fence. B must
+        // earn that interval and a second advancing sample.
+        ++cases;CHECK(Receive(stream,Packet(old+5000,0,kDefault),A,1101));
+        ++cases;CHECK(!Receive(stream,Packet(3000,1,kDefault),B,2100));
+        ++cases;CHECK(!Receive(stream,Packet(4000,1,kDefault),B,2101));
+        // A different endpoint cannot confirm B, even with compatible stamps.
+        ++cases;CHECK(!Receive(stream,Packet(5000,1,kDefault),C,2102));
+        ++cases;CHECK(!Receive(stream,Packet(6000,1,kDefault),B,2103));
+        // Repeating the candidate just before expiry does not refresh its
+        // receipt; exactly 1s after the original receipt is too late.
+        ++cases;CHECK(!Receive(stream,Packet(6000,1,kDefault),B,3102));
+        ++cases;CHECK(!Receive(stream,Packet(7000,1,kDefault),B,3103));
+        CHECK(stream.Last().stampUs==old+5000&&stream.Last().flags==0&&
+            stream.Phase(3103)==vrfusion::ImuPhase::Stale);
+        ++cases;CHECK(Receive(stream,Packet(8000,0,kDefault),B,4102)); // 999ms confirmation
+        CHECK(stream.Last().stampUs==8000&&stream.Phase(4102)==vrfusion::ImuPhase::Live);
+    }
+    {
+        HmdImuStream stream;
+        constexpr auto max=std::numeric_limits<std::uint64_t>::max();
+        // Exercising both clocks near UINT64_MAX catches overflow on delta
+        // checks; a regressed clock is not silently treated as a wrap.
+        ++cases;CHECK(Receive(stream,Packet(max-5000,0,kDefault),A,max-2001));
+        ++cases;CHECK(Receive(stream,Packet(max,0,kDefault),A,max-2000));
+        ++cases;CHECK(!Receive(stream,Packet(0,1,kDefault),A,max-1001));
+        ++cases;CHECK(!Receive(stream,Packet(0,1,kDefault),A,max-1000));
+        CHECK(stream.Last().stampUs==max&&stream.Last().flags==0);
+        ++cases;CHECK(Receive(stream,Packet(2500,0,kDefault),A,max-999));
+        CHECK(stream.Last().stampUs==2500);
+        ++cases;CHECK(!Receive(stream,Packet(3000,1,kDefault),A,max-1000));
+        CHECK(stream.Phase(max-1000)==vrfusion::ImuPhase::Stale&&stream.Last().flags==0);
+        ++cases;CHECK(Receive(stream,Packet(5000,0,kDefault),A,max));
+        CHECK(stream.Phase(max)==vrfusion::ImuPhase::Live);
+    }
+}
 void QuaternionBoundariesAndNonfinite() {
     for(float scalar:{0.5f,2.0f,-0.5f,-2.0f,std::nextafter(0.5f,1.0f),
                       std::nextafter(2.0f,1.0f),std::nextafter(0.5f,0.0f),
@@ -144,5 +220,6 @@ int main() {
     SingleBitCorruption();
     SizeAndVersion();
     QuaternionBoundariesAndNonfinite();
+    BurstFreshnessAndRestartBoundaries();
     std::cout << "KVRI_PARSER_PROPERTIES_PASS seed=" << kSeed << " cases=" << cases << "\n";
 }

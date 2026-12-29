@@ -824,6 +824,54 @@ mod tests {
         assert!(!w.observe(Some(&key),time,raw(2000,-1200)));assert_eq!(w.stage(),WizardStage::Failed(WizardFailure::Fit(Status::InsufficientSweep)));
     }
 
+    #[test]
+    fn wizard_transition_interruption_cannot_reuse_trace_or_edge_credit() {
+        let key = 9_u64;
+        let other = 10_u64;
+        // A known route/scope change, a missing route, and explicit cancel
+        // must all discard a nearly-ready transition, not just pause it.
+        for interruption in [Some(Some(&other)), Some(None), None] {
+            let mut time = 100;
+            let mut w = CaptureWizard::default();
+            assert!(w.start(Some(key), Stick::Left, time));
+            wizard_idle(&mut w, &key, &mut time);
+            for _ in 0..EDGE_READY_SAMPLES {
+                assert!(w.observe(Some(&key), time, raw(28000, -1200)));
+                time += CAPTURE_INTERVAL_MS;
+            }
+            assert_eq!(w.stage(), WizardStage::Capturing(Phase::TransitionFirst));
+            assert_eq!(w.edge_ready, EDGE_READY_SAMPLES);
+            let old_epoch = w.epoch;
+            if let Some(scope) = interruption {
+                // Observe loss just one millisecond after the last actual
+                // sample, before another sample is due. Returning to A on
+                // the next due observation cannot resurrect the old trace.
+                assert!(!w.due(scope, time - CAPTURE_INTERVAL_MS + 1));
+                assert_eq!(w.stage(), WizardStage::Failed(WizardFailure::ScopeLost));
+            } else {
+                w.cancel();
+                assert_eq!(w.stage(), WizardStage::Cancelled);
+            }
+            assert!(w.samples.is_empty());
+            assert_eq!(w.edge_ready, 0);
+            assert!(w.center.is_none() && w.selected_stick().is_none());
+            assert!(!w.due(Some(&key), time));
+            assert!(!w.observe(Some(&key), time, raw(28000, -1200)));
+            assert!(w.candidate(Some(&key), time).is_none());
+
+            time += CAPTURE_INTERVAL_MS;
+            assert!(w.start(Some(key), Stick::Right, time));
+            assert_eq!(w.epoch, old_epoch + 1);
+            assert_eq!(w.stage(), WizardStage::Capturing(Phase::Idle));
+            assert!(w.observe(Some(&key), time, raw(0, 0)));
+            assert_eq!(w.samples.len(), 1);
+            assert_eq!(w.samples[0], Sample { raw:raw(0, 0), epoch:old_epoch + 1,
+                time_ms:time, stick:Stick::Right, phase:Phase::Idle });
+            assert_eq!(w.edge_ready, 0);
+            assert!(w.center.is_none());
+        }
+    }
+
 
     #[test]
     fn wizard_transition_exact_whole_deadline_and_fast_circle_hold() {

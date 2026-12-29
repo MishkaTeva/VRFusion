@@ -310,4 +310,48 @@ mod tests{
         let mut changed=s.clone();changed.key.epoch="1123456789abcdef0123456789abcdef".into();
         assert_eq!(make(Feedback::Applied,now).poll(Some(&changed),now),Some((Feedback::AckNotSaved,None)));
     }
+
+    #[test]
+    fn pending_ack_cannot_survive_observed_route_aba_or_renew_original_deadline() {
+        let at = Instant::now();
+        let a = route(at);
+        let mut b = route(at);
+        b.key.epoch = "1123456789abcdef0123456789abcdef".into();
+        b.key.slot = 2;
+        let refreshed_a = route(at + Duration::from_millis(20));
+        let before_loss = at + Duration::from_millis(20);
+        let loss_at = before_loss + Duration::from_millis(1);
+        let ack_at = at + Duration::from_millis(40);
+        let plan = Plan::Axis { vr:1, physical:3, invert:-1 };
+        let pending = || {
+            let (tx, rx) = mpsc::channel();
+            (tx, Work { key:a.key.clone(), plan, deadline:a.deadline, rx,
+                gate:SendGate::new(), cancelled:false })
+        };
+        assert!(b.current(loss_at, -1) && b.key != a.key);
+        assert!(refreshed_a.current(ack_at, -1) && refreshed_a.key == a.key);
+        // Same-key refreshed observations normally remain usable before the
+        // original ACK deadline. This is not permission to forget an observed
+        // change/loss while the ACK receiver is still empty.
+        let (tx, mut work) = pending();
+        assert_eq!(work.poll(Some(&a), before_loss), None);
+        tx.send(Completion { feedback:Feedback::Applied, received:ack_at }).unwrap();
+        assert_eq!(work.poll(Some(&refreshed_a), ack_at), Some((Feedback::Applied, Some(plan))));
+        for missing_or_changed in [None, Some(&b)] {
+            let (tx, mut work) = pending();
+            assert_eq!(work.poll(Some(&a), before_loss), None);
+            assert_eq!(work.poll(missing_or_changed, loss_at), None);
+            assert!(work.cancelled);
+            tx.send(Completion { feedback:Feedback::Applied, received:ack_at }).unwrap();
+            assert_eq!(work.poll(Some(&refreshed_a), ack_at), Some((Feedback::AckNotSaved, None)));
+        }
+        // Even uninterrupted same-key refresh cannot extend the operation's
+        // own original deadline. An ACK received early but adopted too late
+        // must not be persisted merely because the new route proof is fresh.
+        let (tx, mut work) = pending();
+        tx.send(Completion { feedback:Feedback::Applied, received:ack_at }).unwrap();
+        let late_route = route(a.deadline - Duration::from_millis(20));
+        assert!(late_route.current(a.deadline, -1));
+        assert_eq!(work.poll(Some(&late_route), a.deadline), Some((Feedback::AckNotSaved, None)));
+    }
 }
