@@ -167,6 +167,7 @@ jobs:
           tests\test_stick_calibration.cpp
           tests\test_kinect_body_selection.cpp
           tests\test_kinect_sensor_selection.cpp
+          tests\test_kinect_silhouette.cpp
           tests\test_pad_route.cpp
           tests\test_input_publish_retry.cpp
           tools\diagnostics\test_usb_topology_evidence.cpp
@@ -318,6 +319,7 @@ jobs:
           tests/test_stick_calibration.cpp \
           tests/test_kinect_body_selection.cpp \
           tests/test_kinect_sensor_selection.cpp \
+          tests/test_kinect_silhouette.cpp \
           tests/test_pad_route.cpp \
           tests/test_input_publish_retry.cpp \
           tools/diagnostics/test_usb_topology_evidence.cpp \
