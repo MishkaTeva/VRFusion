@@ -68,6 +68,9 @@ jobs:
       run: |
         python -B -c "import unittest; loader = unittest.TestLoader(); suite = loader.loadTestsFromNames(['test_codec_fixture','test_codec_doctor_avc_fixture']); keep = lambda s: unittest.TestSuite(keep(x) if isinstance(x, unittest.TestSuite) else x for x in s if isinstance(x, unittest.TestSuite) or not x._testMethodName.startswith('test_actual_local_')); res = unittest.TextTestRunner(verbosity=2).run(keep(suite)); raise SystemExit(0 if res.wasSuccessful() and res.testsRun > 0 else 1)"
 
+    - name: Test bounded synthetic sender timing attribution without networking
+      run: python -B tests/test_sender_timing.py
+
     - name: Test Windows launcher session ownership
       run: python -B tests/test_session_launcher.py
 
@@ -403,6 +406,7 @@ jobs:
       run: |
         python -B tests/test_codec_fixture.py
         python -B tests/test_codec_doctor_avc_fixture.py
+        python -B tests/test_sender_timing.py
         if command -v ffmpeg && command -v ffprobe; then
           python -B tools/diagnostics/codec_fixture.py --codec both
         else

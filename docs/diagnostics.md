@@ -59,12 +59,43 @@ python -B tools/diagnostics/run_pose_replay.py
 python -B tools/diagnostics/codec_fixture.py --codec both
 python -B tools/diagnostics/annexb_fixture.py --codec hevc --size 1280x640 --rate 120 --seconds 2
 python -B tests/test_neck_offset_cli.py
+python -B tests/test_sender_timing.py
 ```
 
 - **Pose replay:** C++17 compiler required (Windows: Visual Studio Developer Shell). Compiles a fixed synthetic pose fixture in a temporary directory, runs it twice and requires identical JSON output. Not a recording, real sensor measurement, latency or accuracy benchmark. / Нужен C++17; фиксированный синтетический прогон во временном каталоге, два побайтно одинаковых результата JSON. Это не запись реальных датчиков и не замер задержки или точности.
 - **CPU codec fixture:** trusted local FFmpeg and ffprobe with software H.264/HEVC encoders. Generates five small 128×64 SDR YUV420 frames, encodes, probes and CPU-decodes them; validates metadata and sample values. Exit 0: all selected cases pass; 1: codec non-pass; 2: preflight failure. No GPU, Android decoder, HDR or physical display test. / Нужны доверенные локальные FFmpeg и ffprobe с программными кодерами. Пять синтетических SDR-кадров 128×64: проверка метаданных и значений после CPU-декодирования. Код 0 — все выбранные проверки прошли, 1 — не пройдены, 2 — ошибка предварительной проверки. GPU, Android, HDR и экран не тестируются.
 - **CPU closed-GOP Annex-B fixture:** trusted local FFmpeg/ffprobe with `libx264` or `libx265`. `--codec h264|hevc`, `--size 128x64|320x160|640x320|1280x640`, `--rate 60|90|120`, `--seconds 1…6` (integer) select a generated SDR BT.709 pattern; at most 720 frames, 1 MiB encoded data and 256 KiB probe output. The nominal GOP intervals are 15/23/30 frames respectively, with one access-unit delimiter and one picture slice per access unit, repeated parameter sets before each literal IDR, and no B-frames. CPU decoding checks count and frame metadata; JSON reports structural evidence and nominal source/pacing values, not actual playback FPS or network timing. Optional `--output` writes verified elementary-stream bytes to a new local file without overwriting existing files (requires filesystem hard-link support). Exit 0: PASS; 1: non-pass/unavailable; 2: invalid CLI arguments. No GPU, Android decoder, HDR or physical display test. / Нужны доверенные локальные FFmpeg/ffprobe с `libx264` или `libx265`. Допустимы указанные выше размеры, частоты и целая длительность 1–6 с: не более 720 синтетических SDR-кадров BT.709, 1 МиБ потока и 256 КиБ результатов ffprobe. Номинальные закрытые GOP для 60/90/120 кадров/с — 15/23/30 кадров; один разделитель блока доступа и один срез изображения на блок, повтор параметров перед каждым IDR, без B-кадров. CPU-декодирование проверяет число кадров и метаданные. JSON содержит структурные данные и номинальную частоту/интервал, а не фактический FPS или сетевые задержки. `--output` опционально сохраняет проверенный поток в новый локальный файл без перезаписи (нужна поддержка жёстких ссылок). Код 0 — успех, 1 — не пройдено/недоступно, 2 — неверные аргументы CLI. GPU, Android-декодер, HDR и экран не тестируются.
 - **Legacy HEVC startup log:** ordinary `OMX.qcom.video.decoder.hevc` only (not explicit HDR10+/Dolby Vision). The existing first non-empty video sample reports a local-only bounded observation of at most eight complete access units: accepted/skipped/queued/too-large, actual first/retry dequeue counts and wait totals/maxima, timeout ordinal and whether it preceded observed ready output. Relative timings are microseconds, capped at 2,000,000; `-1` means unobserved/invalid timing (timeout ordinal 0 means no observed timeout, `startupTimeoutBeforeReady=-1` means none). `startupIncompleteAu` is the 1-based accepted AU ordinal still unfinished if the existing sample ends during input admission (0 means none); zero timeout in that partial sample is not success. Format events before the first accepted complete AU are unobserved. Format-change, ready and Surface submission times are separate; they are not physical FPS. The observer stops at AU 9 or the first sample, and is discarded on retired peer/decoder. No new waits, codec policy, network export, frame bytes, raw PTS, or addresses. / Только обычный `OMX.qcom.video.decoder.hevc` (не явный HDR10+/Dolby Vision). В первом непустом сэмпле локального журнала: не более восьми полных AU, реальные попытки получения входного буфера, ожидание и порядковый номер тайм-аута. Время относительно первого AU (кроме старта до первого AU), в мкс, максимум 2 000 000; `-1` — неизвестно. `startupIncompleteAu` — номер незавершённого принятого AU (0 — нет); нулевой счётчик тайм-аутов такого сэмпла не означает успех. События формата до первого принятого полного AU не наблюдаются. Смена формата, готовый вывод и отправка на Surface различаются; это не физический FPS. Наблюдение одноразовое, без новых ожиданий, изменения декодирования, отправки в сеть или сохранения данных кадров.
+- **Synthetic test sender timing:** `tools/diagnostics/sender_timing.py` is an opt-in helper for an already-authorized test harness, not a network tool or a production sender modification. Five fixed measured phases separate control connect/send/reply and video connect/sendall; three caller-recorded observations separate scheduled wake overshoot, pre-send deadline lateness and successful send-end intervals. One host clock (`time.perf_counter_ns`); completion-bucket windows are 2 s, at most eight, 4096 samples per metric per window. Counts, duration total/max in ns and timeout/error/interruption counts only. Invalid clock hides all timing windows; truncation/drop count explicitly marks omitted observations, and first timeout stage is independent of valid timing. No addresses, raw timestamps, payload, network access, new waits, retries or latency/throughput inference. / Модуль для уже разрешённого синтетического теста, не меняет отправитель и сеть. Раздельные замеры управляющего соединения/записи/ответа, видеосоединения/записи, опоздания пробуждения/отправки и интервалов завершения записей. Максимум восемь окон по 2 с и 4096 измерений на метрику. Только агрегаты в нс и счётчики; при неверных часах замеры скрываются, усечение явно обозначено. Этап первого тайм-аута сохраняется независимо. Это не задержка доставки, сетевой диагноз или FPS.
+
+Example inside an existing test sender, replacing only the corresponding calls (the helper has no sockets of its own) / Пример внутри существующего тестового отправителя:
+
+```python
+from time import perf_counter_ns
+from tools.diagnostics.sender_timing import SenderTiming
+
+timing = SenderTiming()
+# Wrap existing connect, send and receive operations separately; the original
+# return/exception is preserved. Use the same host clock for the scheduler.
+# timing.measure("renew_connect", connect_control)
+# timing.measure("renew_send", send_control)
+# timing.measure("renew_recv", read_complete_reply)
+# timing.measure("video_connect", connect_video)
+# After an actual scheduled sleep only:
+# wake = perf_counter_ns()
+# timing.note("scheduled_wake_overshoot", max(0, wake - deadline), wake)
+# Before an existing sendall, with the original deadline:
+# before = perf_counter_ns()
+# timing.note("pre_send_lateness", max(0, before - deadline), before)
+# timing.measure("video_sendall", send_existing_au)
+# end = perf_counter_ns()
+# if previous_successful_end is not None:
+#     timing.note("send_end_interval", end - previous_successful_end, end)
+# previous_successful_end = end
+# Read timing.summary() even on failure; no exception text is captured.
+```
+
+The test helper runs 15 deterministic unit tests with fake clocks/operations (no sockets). For real sender tests, a successful `sendall` is host-buffer acceptance, not proof of receiver output. Keep receiver logs scoped to their own clock and do not subtract host/phone timestamps. / 15 детерминированных тестов, без сокетов. Успешный `sendall` не доказывает вывод кадра на телефоне; нельзя вычитать показания разных часов.
 - **Neck offset CLI test:** builds a temporary C++17 executable and tests independent synthetic markers. A skip because the compiler is missing is not a pass; no reusable binary or applied calibration is produced. / Тест временно собирает C++17-программу и проверяет независимые синтетические метки. Пропуск без компилятора не считается успехом; постоянный бинарник и применённая калибровка не создаются.
 
 ### Explicit neck-offset model / Явная модель смещения шеи
