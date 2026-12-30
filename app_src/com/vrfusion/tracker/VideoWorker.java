@@ -227,7 +227,7 @@ final class VideoWorker extends VideoSession {
         transport.retired=true;
         connectedPeer=0;
         lastPacketTime=0;
-        Log.w(TAG,"Video peer retired after lost decoder input: "+failure.getMessage());
+        Log.w(TAG,"Video peer retired after decoder discontinuity: "+failure.getMessage());
         try { closeAcceptedPeer(transport.client,transport.selector); }
         catch(IOException e) { error("retire video peer",e); }
     }
@@ -506,6 +506,7 @@ final class VideoWorker extends VideoSession {
         }
 
         @Override public long outputPollMillis() { return outputPollMillis; }
+        @Override public boolean requiresFreshPeerAfterDecoderError() { return !completeHevcAu; }
 
         @Override public void feed(byte[] nal, int offset, int length, int header) {
             int first = nal[header] & 0xFF;

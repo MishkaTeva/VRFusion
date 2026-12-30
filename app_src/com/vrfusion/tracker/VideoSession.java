@@ -144,6 +144,7 @@ abstract class VideoSession {
         void drain();
         default void onPeerConnected() {}
         default void lostNal() {}
+        default boolean requiresFreshPeerAfterDecoderError() { return false; }
         default long outputPollMillis() { return 2L; }
         void close();
     }
@@ -924,7 +925,11 @@ abstract class VideoSession {
                         retirePeerAfterInputLoss(loss);
                         closeDecoder();
                     } catch (RuntimeException e) {
-                        lastRecoverAt = recoverOrRethrow(e, reader, preferredMime, lastRecoverAt);
+                        long now = nowNanos();
+                        String restartMime = currentMime != null ? currentMime : preferredMime;
+                        peerActive = recoverOrRethrow(e, reader, restartMime, lastRecoverAt, now);
+                        if (!peerActive) preferredMime = restartMime;
+                        lastRecoverAt = now;
                     }
                 }
                 if (next != EMPTY) {
@@ -935,7 +940,11 @@ abstract class VideoSession {
                     try {
                         decoder.drain();
                     } catch (RuntimeException e) {
-                        lastRecoverAt = recoverOrRethrow(e, reader, preferredMime, lastRecoverAt);
+                        long now = nowNanos();
+                        String restartMime = currentMime != null ? currentMime : preferredMime;
+                        peerActive = recoverOrRethrow(e, reader, restartMime, lastRecoverAt, now);
+                        if (!peerActive) preferredMime = restartMime;
+                        lastRecoverAt = now;
                     }
                 }
             }
@@ -994,19 +1003,26 @@ abstract class VideoSession {
         if (notify) switched(mime);
     }
 
-    private long recoverOrRethrow(RuntimeException failure, AnnexBReader reader,
-            String preferredMime, long lastRecoverAt) {
-        long now = nowNanos();
+    /** True only when the current transport may continue after codec recreation. */
+    private boolean recoverOrRethrow(RuntimeException failure, AnnexBReader reader,
+            String restartMime, long lastRecoverAt, long now) {
         if (stopped() || !isTransientDecoderError(failure)
                 || (lastRecoverAt != NO_CONFIGURE_FAILURE && now - lastRecoverAt < CONFIGURE_RETRY_NANOS)) {
             throw failure;
         }
         error("decoder (recovering)", failure);
         reader.reset();
-        String restartMime = currentMime != null ? currentMime : preferredMime;
+        if (decoder != null && decoder.requiresFreshPeerAfterDecoderError()) {
+            // A new per-NAL codec cannot use the old reference chain or an
+            // arbitrary tail of this TCP stream. Retire the exact transport
+            // before closing the codec, then wait for the next CONNECT.
+            retirePeerAfterInputLoss(new PeerDiscontinuity("direct decoder error"));
+            closeDecoder();
+            return false;
+        }
         closeDecoder();
         if (!stopped() && restartMime != null) selectCodec(restartMime, false);
-        return now;
+        return true;
     }
 
     private void closeDecoder() {

@@ -662,8 +662,9 @@ abandoned header-only AUD is a discontinuity; its parameter sets cannot be
 pooled with the subsequent AU. Header-before-first-AUD legacy order remains
 supported. Existing IDR/config recovery rules and original byte ordering apply.
 
-For the ordinary per-NAL decoder path, an Annex-B loss, input-buffer timeout
-or unavailable/too-small input buffer now retires only that TCP peer rather
+For the ordinary per-NAL decoder path, an Annex-B loss, input-buffer timeout,
+an unavailable/too-small input buffer, or an eligible transient/recoverable
+MediaCodec input/output error now retires only that TCP peer rather
 than dropping arbitrary reference bytes and silently continuing. On the codec
 thread the session discards the rest of the affected chunk and any queued
 old-peer bytes, revokes the exact accepted socket, wakes its NIO selector and
@@ -671,9 +672,11 @@ closes the old codec (including any held input). No synthetic empty buffer is
 queued. The listener remains owned by the receiver thread; a new peer is
 opened only after its EOF/CONNECT ownership barrier. Already-entered native
 render calls cannot be recalled. The complete-HEVC/Dolby recovery paths retain
-their separate IDR/config gates. Host regression checks cover all 256 pairs of
+their separate IDR/config gates and same-peer recovery. Nonrecoverable errors
+still stop the session. Host regression checks cover all 256 pairs of
 defined HEVC VCL types, every split through a malformed synthetic stream,
-abandoned AUD, peer retirement with queued old data, exact socket/selector
+abandoned AUD, peer retirement with queued old data after input loss or
+recoverable codec input/output failure, exact socket/selector
 wake and a second independent localhost socket. SDK34 source compilation
 and host tests pass; actual on-device loss/reconnect behavior and latency
 remain to be validated. No APK installation or new stream setting.

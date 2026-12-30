@@ -40,7 +40,7 @@ public final class VideoSessionTest {
         final String name;
         volatile int opens, closes, fed;
         volatile boolean emitIdle, failFirstOpen, failRelease, rejectAvc, surfaceLost, pipeline, profileChanged;
-        volatile boolean transientNextFeed, transientErrors;
+        volatile boolean transientNextFeed, transientNextDrain, transientErrors, directDecoder;
         volatile boolean discontinuityNextFeed;
         volatile int retiredPeers;
         volatile String requestedMime, launchFailure;
@@ -166,9 +166,14 @@ public final class VideoSessionTest {
                     events.add(name + ":nal:" + mime + ":" + (b[header] & 255));
                     if (len > header - offset + 1) events.add(name + ":payload:" + (b[header + 1] & 255));
                 }
+                @Override public boolean requiresFreshPeerAfterDecoderError() { return directDecoder; }
                 @Override public void drain() {
                     ownerOnly();
                     hold("output");
+                    if (outputPending && transientNextDrain) {
+                        transientNextDrain = false;
+                        throw new IllegalStateException("transient output error");
+                    }
                     outputPending = false;
                     if (emitIdle) idleOutput.countDown();
                 }
@@ -364,6 +369,52 @@ public final class VideoSessionTest {
         } finally { gate.stop(f);await(f.rxExit,"retired session stop"); }
     }
 
+    private static void directTransientRecovery(boolean drain) throws Exception {
+        VideoSession.Gate gate = new VideoSession.Gate();
+        Fake f = new Fake("direct", VideoSession.AVC, "", log());
+        f.directDecoder = f.transientErrors = true;
+        gate.start(f);
+        try {
+            await(f.send(VideoSession.CONNECT).done, "direct first peer");
+            f.transientNextFeed = !drain;
+            f.transientNextDrain = drain;
+            f.data((byte)0,(byte)0,(byte)1,(byte)0x65,(byte)1,
+                   (byte)0,(byte)0,(byte)1,(byte)0x61,(byte)2);
+            // Even the already published next chunk must not feed a replacement
+            // decoder; its dependent NAL belongs to the retired socket.
+            f.data((byte)0,(byte)0,(byte)1,(byte)0x67,(byte)3,
+                   (byte)0,(byte)0,(byte)1,(byte)0x61,(byte)4);
+            check(!f.stopped() && f.retiredPeers==1 && f.opens==1 && f.closes==1
+                    && f.fed==(drain?1:0), "direct codec error reused old transport");
+            await(f.send(VideoSession.EOF).done, "direct EOF");
+            await(f.send(VideoSession.CONNECT).done, "direct fresh peer");
+            f.data((byte)0,(byte)0,(byte)1,(byte)0x67,(byte)10,
+                   (byte)0,(byte)0,(byte)1,(byte)0x65,(byte)11,
+                   (byte)0,(byte)0,(byte)1,(byte)0x09,(byte)12);
+            check(f.opens==2 && f.retiredPeers==1 && f.fed==(drain?3:2)
+                    && !f.events.contains("direct:payload:2") && !f.events.contains("direct:payload:3")
+                    && f.events.contains("direct:payload:10") && f.events.contains("direct:payload:11"),
+                    "direct recovery leaked old data or failed fresh peer");
+            check(f.events.indexOf("direct:retirePeer") < f.events.indexOf("direct:released"),
+                    "direct transport must revoke before release");
+        } finally { gate.stop(f); await(f.rxExit,"direct session stop"); }
+    }
+    private static void fatalDirectDecoderError() throws Exception {
+        VideoSession.Gate gate = new VideoSession.Gate();
+        Fake f = new Fake("fatal", VideoSession.AVC, "", log());
+        f.directDecoder = true;
+        gate.start(f);
+        try {
+            await(f.send(VideoSession.CONNECT).done, "fatal first peer");
+            f.transientNextFeed = true; // classifier deliberately rejects it
+            f.send(10,(byte)0,(byte)0,(byte)1,(byte)0x65,(byte)1,
+                    (byte)0,(byte)0,(byte)1,(byte)0x61,(byte)2);
+            await(f.rxExit,"fatal receiver exits");
+            await(f.closed,"fatal codec closed");
+            check(f.stopped() && f.retiredPeers==0 && f.opens==1 && f.closes==1,
+                    "nonrecoverable error must stop instead of reconnecting");
+        } finally { gate.stop(f); }
+    }
     private static void transientRecovery() throws Exception {
         VideoSession.Gate gate = new VideoSession.Gate();
         Fake f = new Fake("recover", VideoSession.AVC, "", log());
@@ -1403,6 +1454,9 @@ public final class VideoSessionTest {
                 firstPeerProfileChange();
                 connectRefreshesPreferredMime();
                 transientRecovery();
+                directTransientRecovery(false);
+                directTransientRecovery(true);
+                fatalDirectDecoderError();
                 directLossRetiresPeer();
                 acceptedSocketRetirement();
                 peerConnectedHook();
