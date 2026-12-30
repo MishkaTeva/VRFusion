@@ -3125,7 +3125,11 @@ class DriverPoseTests(unittest.TestCase):
         self.assertLess(stat.index("reply = std::string(statBuf)"),stat.index(";YAW_NEUTRAL_READY="))
         self.assertIn("if (local) {\n                    bool yawImuAlive=false;",stat)
         self.assertIn("yawImuAge < vrfusion::HmdImuStream::kGyroHoldMs",stat)
-        self.assertIn("FormatStatus(sessionNow,request,g_lastImuPacketTime.load())",command)
+        session_branch=command[command.index("if (isSessionCmd)"):command.index("if(dispatch.kind==Command::SET_IPD_SHIFT")]
+        self.assertIn("HandleImuSessionControl(g_imuSession,cmd,local,",session_branch)
+        self.assertIn("sessionNow,routeEpoch,g_lastImuPacketTime.load()",session_branch)
+        self.assertLess(session_branch.index("ExpirePhoneImuSessionLocked(sessionNow)"),session_branch.index("HandleImuSessionControl("))
+        self.assertLess(session_branch.index("if(result.reset)ResetPhoneImuSessionLocked(sessionNow)"),session_branch.index("sendto(sock,reply.c_str()"))
         self.assertIn("g_lastImuPacketTime.store(0);",section("static void ResetPhoneImuSessionLocked", "static void ExpirePhoneImuSessionLocked"))
         receiver=section("static void UdpReceiverThread()", "//  Isolated SEH Helpers")
         self.assertLess(receiver.index("sessionLock(g_imuSessionMutex)"),receiver.index("if (!accepted)"))

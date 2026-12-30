@@ -65,6 +65,7 @@
 #include "stereo_layout.h"
 #include "display_settings_command.h"
 #include "driver_command_dispatch.h"
+#include "imu_session_control.h"
 #include "stereo_frame_pool.h"
 #include "gpu_stream_producer.h"
 #include "gpu_stream_gate.h"
@@ -4622,35 +4623,10 @@ static void DriverCommandThread() {
                     std::lock_guard<std::mutex> sessionLock(g_imuSessionMutex);
                     const uint64_t sessionNow = GetTickCount64();
                     ExpirePhoneImuSessionLocked(sessionNow);
-                    if (local) {
-                        reply = "ERROR:invalid-imu-session";
-                        if (dispatch.Is(Command::GET_IMU_SESSION)) {
-                            const auto separator=cmd.find(' ');
-                            const auto request=separator==std::string::npos?std::string_view{}:std::string_view(cmd).substr(separator+1);
-                            reply=g_imuSession.FormatStatus(sessionNow,request,g_lastImuPacketTime.load());
-                        } else if (dispatch.Is(Command::BIND_IMU_SESSION)) {
-                            const auto args = cmd.substr(17); const auto pos = args.find(' ');
-                            uint32_t ip = 0;
-                            if (pos!=std::string::npos && vrfusion::ParseImuSessionIp(args.substr(0,pos),ip)
-                                && vrfusion::ValidImuSessionNonce(args.substr(pos+1))) {
-                                bool changed = false;
-                                if (g_imuSession.Bind(args.substr(0,pos),args.substr(pos+1),sessionNow,changed,routeEpoch)) {
-                                    if (changed) ResetPhoneImuSessionLocked(sessionNow);
-                                    reply = "OK:IMU_SESSION_BOUND";
-                                } else reply = "ERROR:imu-session-mismatch";
-                            }
-                        } else if (dispatch.Is(Command::RENEW_IMU_SESSION) || dispatch.Is(Command::UNBIND_IMU_SESSION)) {
-                            const bool renew = dispatch.Is(Command::RENEW_IMU_SESSION);
-                            const auto nonce = cmd.substr(renew ? 18 : 19);
-                            if (vrfusion::ValidImuSessionNonce(nonce)) {
-                                if (renew) reply = g_imuSession.Renew(nonce,sessionNow)?"OK:IMU_SESSION_RENEWED":"ERROR:imu-session-mismatch";
-                                else if (g_imuSession.Unbind(nonce,sessionNow)) {
-                                    ResetPhoneImuSessionLocked(sessionNow);
-                                    reply = "OK:IMU_SESSION_UNBOUND";
-                                } else reply = "ERROR:imu-session-mismatch";
-                            }
-                        }
-                    } else ++g_imuSession.cmdRejected;
+                    const auto result=vrfusion::HandleImuSessionControl(g_imuSession,cmd,local,
+                        sessionNow,routeEpoch,g_lastImuPacketTime.load());
+                    if(result.reset)ResetPhoneImuSessionLocked(sessionNow);
+                    reply=result.reply;
                 }
                 sendto(sock,reply.c_str(),static_cast<int>(reply.size()),0,(sockaddr*)&clientAddr,clientLen);
                 continue;

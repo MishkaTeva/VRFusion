@@ -865,6 +865,14 @@ function Assert-Stopped([string]$Expected,[int]$Calls) {
 }
 $expiry='Selected IMU source lease expired or renewal became unsafe; stopping video session.'
 $rejected='SteamVR driver lost or rejected the selected IMU session renewal; stopping video session.'
+New-FakeLease -1
+Assert-Stopped $expiry 0
+New-FakeLease 1001
+$script:completeAt=1000;$script:response='ok'
+Assert-Stopped $expiry 1
+New-FakeLease 1001
+$script:completeAt=1000;$script:response='timeout'
+Assert-Stopped $expiry 1
 New-FakeLease 5000
 Assert-Stopped $expiry 0
 New-FakeLease 4999

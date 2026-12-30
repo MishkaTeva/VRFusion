@@ -236,6 +236,29 @@ void SelectedSessionLease() {
     assert(lease.Bind("192.0.2.6",n3,6600,changed)&&changed);
     assert(lease.Unbind(n3,6601)&&!lease.Allows(a,6601));
 }
+void ImuLeaseMutationClockBounds() {
+    using namespace vrfusion;
+    const std::string first(32,'a'),second(32,'b'),epoch(32,'1');
+    ImuSession lease;bool changed=false;
+    assert(lease.Bind("192.0.2.6",first,100,changed,epoch)&&changed);
+    assert(!lease.Renew(first,99));
+    assert(lease.LeftMs(100)==ImuSession::kTtlMs);
+    assert(lease.Renew(first,200));
+    assert(!lease.Renew(first,199));
+    assert(!lease.Bind("192.0.2.6",second,199,changed)&&!changed);
+    assert(!lease.Unbind(first,199));
+    assert(lease.LeftMs(200)==ImuSession::kTtlMs&&lease.Epoch()==epoch);
+    // Expire is called on a current host tick under the authority mutex, not
+    // on a previously received packet timestamp. Regression retires authority.
+    assert(lease.Expire(199)&&!lease.Bound());
+    assert(!lease.Bind("192.0.2.6",first,200,changed));
+    const auto maximum=(std::numeric_limits<uint64_t>::max)();
+    assert(!lease.Bind("192.0.2.6",second,maximum-ImuSession::kTtlMs+1,changed));
+    assert(lease.Bind("192.0.2.6",second,maximum-ImuSession::kTtlMs,changed));
+    assert(!lease.Renew(second,maximum-ImuSession::kTtlMs+1));
+    assert(lease.LeftMs(maximum-1)==1);
+    assert(lease.Expire(maximum)&&!lease.Bound());
+}
 void ImuRouteEpochProof() {
     using namespace vrfusion;
     ImuSession lease;bool changed=false;
@@ -281,7 +304,7 @@ void ImuRouteEpochProof() {
 }
 
 int main() {
-    SelectedSessionLease();ImuRouteEpochProof();
+    SelectedSessionLease();ImuLeaseMutationClockBounds();ImuRouteEpochProof();
     DisplayAxes();
     JavaGolden();
     FreshnessAndOrdering();

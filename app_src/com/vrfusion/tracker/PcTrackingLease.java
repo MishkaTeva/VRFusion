@@ -11,30 +11,32 @@ final class PcTrackingLease {
     /** Independent audio offer. A borrowed manual tracker never inherits PC audio lifetime. */
     static final class AudioLease {
         private String token;
-        private long deadline;
+        private long deadline,createdAt,lastGrantedAt;
         private boolean connectionClaimed;
         AudioLease(String token,long now) {
-            if (!validToken(token)) throw new IllegalArgumentException("audio token");
-            this.token=token;deadline=now+TTL_MS;
+            if (!validToken(token)||!canGrantAt(now)) throw new IllegalArgumentException("invalid audio offer");
+            this.token=token;createdAt=lastGrantedAt=now;deadline=now+TTL_MS;
         }
-        synchronized boolean live(long now) { return token!=null && now<deadline; }
+        // A playback/status thread may have sampled its clock just before a
+        // current renewal; that observation is not permission to re-grant.
+        synchronized boolean live(long now) { return token!=null && now>=createdAt && now<deadline; }
         synchronized boolean matches(String requested,long now) { return live(now) && token.equals(requested); }
         /** One authenticated peer per explicit offer; renewal preserves its
          * lifetime but can never authorize a second connection. */
         synchronized boolean claimConnection(String requested,long now) {
-            if(connectionClaimed||!matches(requested,now))return false;
+            if(connectionClaimed||now<lastGrantedAt||!matches(requested,now))return false;
             connectionClaimed=true;return true;
         }
         synchronized boolean renew(String requested,long now) {
-            if (!matches(requested,now)) return false;
-            deadline=now+TTL_MS;
+            if (!canGrantAt(now)||now<lastGrantedAt||!matches(requested,now)) return false;
+            lastGrantedAt=now;deadline=now+TTL_MS;
             return true;
         }
         synchronized boolean expire(long now) {
             if (token==null || now<deadline) return false;
             close();return true;
         }
-        synchronized void close() { token=null;deadline=0; }
+        synchronized void close() { token=null;deadline=createdAt=lastGrantedAt=0; }
     }
 
     /** Main-looper order for accepted tracking requests, independent of other service actions. */

@@ -51,7 +51,10 @@ public:
     uint64_t AuthorityRevision() const { return authorityRevision_; }
     uint64_t LeftMs(uint64_t now) const { return Bound() && now<deadline_?deadline_-now:0; }
     bool Expire(uint64_t now) {
-        if(Bound() && !LeftMs(now)) { Clear(); return true; }
+        // The driver samples this current time under its authority mutex.
+        // Unlike historical packet receipt times, regression here retires the
+        // old lease instead of letting it survive on an untrusted timeline.
+        if(Bound() && (now<lastGranted_ || !LeftMs(now))) { Clear(); return true; }
         return false;
     }
     // A public route epoch is never a secret authentication nonce, even
@@ -68,7 +71,8 @@ public:
     bool Bind(const std::string& ip,const std::string& nonce,uint64_t now,bool& changed,std::string_view epochCandidate={}) {
         changed=false;
         uint32_t value=0;
-        if(!ParseImuSessionIp(ip,value)||!ValidImuSessionNonce(nonce)) return false;
+        if(!ParseImuSessionIp(ip,value)||!ValidImuSessionNonce(nonce)||!CanGrantAt(now)||
+           (Bound()&&now<lastGranted_)) return false;
         if(Bound() && LeftMs(now) && nonce_==nonce && ip_==value) return Renew(nonce,now);
         if(!CanUseNewNonce(nonce)) return false;
         // Finish potentially throwing string copies before publishing a new
@@ -89,11 +93,11 @@ public:
         return true;
     }
     bool Renew(const std::string& nonce,uint64_t now) {
-        if(!Bound()||!LeftMs(now)||nonce_!=nonce) return false;
-        deadline_=now+kTtlMs; return true;
+        if(!Bound()||!LeftMs(now)||nonce_!=nonce||now<lastGranted_||!CanGrantAt(now)) return false;
+        lastGranted_=now; deadline_=now+kTtlMs; return true;
     }
     bool Unbind(const std::string& nonce,uint64_t now) {
-        if(!Bound()||!LeftMs(now)||nonce_!=nonce) return false;
+        if(!Bound()||!LeftMs(now)||nonce_!=nonce||now<lastGranted_) return false;
         Clear(); return true;
     }
     bool Allows(uint32_t source,uint64_t now) const { return now>=start_ && LeftMs(now)>0 && source==ip_; }
@@ -118,6 +122,9 @@ public:
 private:
     friend class PrimaryHandoff;
     static constexpr size_t kMaxIdentities=4096;
+    static constexpr bool CanGrantAt(uint64_t now) noexcept {
+        return now<=(std::numeric_limits<uint64_t>::max)()-kTtlMs;
+    }
     // Both names are spent as soon as a handoff is prepared. Cancellation,
     // expiry and coordinator replacement never make a public proposal usable
     // as a secret. Keep this budget separate from ordinary Bind capacity.
@@ -132,7 +139,7 @@ private:
     // under the same mutex after checking generation, revision and proof.
     bool CommitHandoff(const std::string& ip,const std::string& nonce,const std::string& epoch,uint64_t now) {
         uint32_t value=0;
-        if(Bound()||!ParseImuSessionIp(ip,value)||!handoffIds_.count(nonce)||
+        if(Bound()||!CanGrantAt(now)||!ParseImuSessionIp(ip,value)||!handoffIds_.count(nonce)||
            !handoffIds_.count(epoch)||nonce==epoch) return false;
         std::string stagedIp(ip), stagedNonce(nonce), stagedEpoch(epoch);
         Publish(value,std::move(stagedIp),std::move(stagedNonce),now);
@@ -141,12 +148,12 @@ private:
     }
     void Publish(uint32_t value,std::string ip,std::string nonce,uint64_t now) noexcept {
         ip_=value; ipText_=std::move(ip); nonce_=std::move(nonce);
-        start_=now; deadline_=now+kTtlMs; BumpAuthority();
+        start_=lastGranted_=now; deadline_=now+kTtlMs; BumpAuthority();
     }
     void BumpAuthority(){if(authorityRevision_!=(std::numeric_limits<uint64_t>::max)())++authorityRevision_;}
-    void Clear(){BumpAuthority();ip_=0;ipText_.clear();nonce_.clear();epoch_.clear();start_=deadline_=0;}
+    void Clear(){BumpAuthority();ip_=0;ipText_.clear();nonce_.clear();epoch_.clear();start_=lastGranted_=deadline_=0;}
     uint32_t ip_=0;
-    uint64_t start_=0,deadline_=0,authorityRevision_=0;
+    uint64_t start_=0,lastGranted_=0,deadline_=0,authorityRevision_=0;
     std::string ipText_,nonce_,epoch_;
     std::unordered_set<std::string> used_,usedEpochs_,handoffIds_;
 };

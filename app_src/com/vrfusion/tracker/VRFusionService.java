@@ -2061,14 +2061,9 @@ public class VRFusionService extends Service implements SensorEventListener {
     // owned tracker. Manual/legacy trackers and unmatched/expired owners never
     // receive a readiness ACK. No command here closes/creates a decoder or peer.
     private synchronized String readOwnedVideoIdle(String command,BooleanSupplier peer){
-        String[] parts=command.split(" ",-1);
-        if(parts.length!=2||!"PC_VIDEO_IDLE".equals(parts[0])||!PcTrackingLease.validToken(parts[1])
-            ||activeService!=this||!isRunning||peer==null||!peer.getAsBoolean()
-            ||!pcTrackingLease.liveOwner(parts[1],SystemClock.elapsedRealtime()))return "PC_VIDEO_IDLE:DENIED";
-        VideoSession.PeerIdleState state=MainActivity.videoPeerIdleState();
-        if(activeService!=this||!isRunning||!peer.getAsBoolean()
-            ||!pcTrackingLease.liveOwner(parts[1],SystemClock.elapsedRealtime()))return "PC_VIDEO_IDLE:DENIED";
-        return "PC_VIDEO_IDLE:"+state.name();
+        return OwnedVideoIdleQuery.read(command,pcTrackingLease,
+                ()->activeService==this&&isRunning&&peer!=null&&peer.getAsBoolean(),
+                SystemClock::elapsedRealtime,MainActivity::videoPeerIdleState);
     }
 
     private synchronized String renewAudioReply(String token,BooleanSupplier peer){

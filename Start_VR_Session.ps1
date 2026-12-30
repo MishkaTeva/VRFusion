@@ -383,6 +383,9 @@ function Update-PhoneTrackingLease($Lease) {
     if ($Lease.Mode -ne 'Owned' -and !$manualAudio) { return }
     $expected=if($manualAudio){'MANUAL'}else{'OWNED'}
     $now=$Lease.Clock.ElapsedMilliseconds
+    if ($now -lt 0 -or $now -lt $Lease.LastAck -or $now -lt $Lease.LastAttempt) {
+        throw [System.OperationCanceledException]::new('Selected Android tracking/audio lease clock regressed; stopping the PC stream.')
+    }
     if ($now-$Lease.LastAck -ge 8000) { Throw-PhoneTrackingLeaseLost $Lease $now }
     if ($now-$Lease.LastAck -lt 2000 -or $now-$Lease.LastAttempt -lt 500) { return }
     $Lease.LastAttempt=$now
@@ -391,7 +394,10 @@ function Update-PhoneTrackingLease($Lease) {
     $now=$Lease.Clock.ElapsedMilliseconds
     if ($state -ne 'UNKNOWN' -and $state -cne $expected) { throw [System.OperationCanceledException]::new('Android tracking/audio ownership changed; stopping the PC stream without touching the newer/manual tracker.') }
     if ($state -eq 'UNKNOWN') { $Lease.UnknownRenewals++ }
-    # A late ACK cannot extend the PC deadline. Cleanup still uses the original token.
+    # A late or regressing ACK cannot extend the PC deadline. Cleanup still uses the original token.
+    if ($now -lt 0 -or $now -lt $Lease.LastAck -or $now -lt $Lease.LastAttempt) {
+        throw [System.OperationCanceledException]::new('Selected Android tracking/audio lease clock regressed; stopping the PC stream.')
+    }
     if ($now-$Lease.LastAck -ge 8000) { Throw-PhoneTrackingLeaseLost $Lease $now }
     if ($state -ceq $expected) { $Lease.LastAck=$now; $Lease.UnknownRenewals=0 }
 }
@@ -762,22 +768,25 @@ function Update-ImuSession($Lease) {
     if ($script:sessionPowerCleanup -or (Test-Cancelled)) {return}
     Assert-SessionPowerLifetime
     if (!$Lease -or !$Lease.Bound) { return }
-    $elapsed=$Lease.Clock.ElapsedMilliseconds-$Lease.LastAck
+    $now=$Lease.Clock.ElapsedMilliseconds
+    if ($now -lt 0 -or $now -lt $Lease.LastAck) { throw [System.OperationCanceledException]::new('Selected IMU source lease expired or renewal became unsafe; stopping video session.') }
+    $elapsed=$now-$Lease.LastAck
     if ($elapsed -lt 1000) { return }
     # Driver TTL=6000ms. Never silently rebind after a stale/expired lease.
     for ($i=0;$i -lt 2;$i++) {
         # A previous timeout or scheduling delay must not permit another send
         # past the launcher's stricter five-second acknowledgement deadline.
         $now=$Lease.Clock.ElapsedMilliseconds
-        if ($now-$Lease.LastAck -ge 5000) { throw [System.OperationCanceledException]::new('Selected IMU source lease expired or renewal became unsafe; stopping video session.') }
+        if ($now -lt 0 -or $now -lt $Lease.LastAck -or $now-$Lease.LastAck -ge 5000) { throw [System.OperationCanceledException]::new('Selected IMU source lease expired or renewal became unsafe; stopping video session.') }
+        $attemptAt=$now
         $result=Invoke-ImuSessionCommand "RENEW_IMU_SESSION $($Lease.Nonce)" 'OK:IMU_SESSION_RENEWED'
         if ($result.Cancelled) { return }
         Assert-SessionPowerLifetime
         $now=$Lease.Clock.ElapsedMilliseconds
         # Preserve a definitive rejection's existing error classification.
         if (!$result.Ok -and $null -ne $result.Reply) { break }
-        # A delayed successful acknowledgement cannot extend our deadline.
-        if ($now-$Lease.LastAck -ge 5000) { throw [System.OperationCanceledException]::new('Selected IMU source lease expired or renewal became unsafe; stopping video session.') }
+        # A delayed or regressing successful acknowledgement cannot extend our deadline.
+        if ($now -lt $attemptAt -or $now -lt $Lease.LastAck -or $now-$Lease.LastAck -ge 5000) { throw [System.OperationCanceledException]::new('Selected IMU source lease expired or renewal became unsafe; stopping video session.') }
         if ($result.Ok) { $Lease.LastAck=$now; return }
     }
     throw [System.OperationCanceledException]::new('SteamVR driver lost or rejected the selected IMU session renewal; stopping video session.')

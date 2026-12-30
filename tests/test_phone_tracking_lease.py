@@ -3,6 +3,7 @@ a lightweight loopback socket. No Android, SteamVR, ADB or built EXEs."""
 from pathlib import Path
 import os
 import re
+import queue
 import shutil
 import socket
 import subprocess
@@ -83,6 +84,68 @@ class PhoneTrackingLeaseTests(unittest.TestCase):
                 capture_output=True,text=True,timeout=20)
             self.assertEqual(result.returncode,0,(result.stdout,result.stderr))
             return result.stdout
+
+    @unittest.skipUnless(shutil.which("java") and shutil.which("javac"),"JVM unavailable")
+    def test_actual_java_owned_video_idle_over_loopback(self):
+        src=ROOT/"app_src/com/vrfusion/tracker"
+        fixtures=ROOT/"tests/android"
+        sources=[src/name for name in ("PcTrackingLease.java","TcpCommandLine.java","VideoSession.java",
+            "AnnexBReader.java","DolbyP81Config.java","OwnedVideoIdleQuery.java")]
+        sources += [fixtures/"OwnedVideoIdleQueryTest.java",fixtures/"OwnedVideoIdleLoopback.java"]
+        with tempfile.TemporaryDirectory(prefix="vrfusion-i4-lease-java-") as temp:
+            out=Path(temp)/"classes";out.mkdir()
+            compiled=subprocess.run([shutil.which("javac"),"--release","8","-Xlint:all,-options","-Werror",
+                "-d",str(out),*map(str,sources)],capture_output=True,text=True,timeout=60)
+            self.assertEqual(compiled.returncode,0,compiled.stderr)
+            java=[shutil.which("java"),"-cp",str(out)]
+            unit=subprocess.run(java+["com.vrfusion.tracker.OwnedVideoIdleQueryTest"],
+                capture_output=True,text=True,timeout=15)
+            self.assertEqual((unit.returncode,unit.stdout.strip()),(0,"OWNED_VIDEO_IDLE_QUERY_PASS"),unit.stderr)
+            for scenario,expected in (("owned","BUSY,UNKNOWN,IDLE"),("expired","DENIED")):
+                with self.subTest(scenario=scenario):
+                    peer=subprocess.Popen(java+["com.vrfusion.tracker.OwnedVideoIdleLoopback",scenario],
+                        stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
+                    try:
+                        port_line=queue.Queue(maxsize=1)
+                        reader=threading.Thread(target=lambda:port_line.put(peer.stdout.readline()),daemon=True)
+                        reader.start()
+                        line=port_line.get(timeout=10).strip()
+                        self.assertRegex(line,r"^PORT [1-9][0-9]{0,4}$")
+                        port=int(line.split()[1]);self.assertLessEqual(port,65535)
+                        self.run_ps(r"""
+$lease=New-PhoneTrackingLease '127.0.0.1' $Port
+$lease.Token='0123456789abcdef0123456789abcdef'
+Confirm-PhoneTrackingLease $lease
+Equal $lease.Mode 'Owned' 'actual Java lease renewal'
+$probe=New-RefreshProbe '127.0.0.1' $Port
+try {
+    $clock=[Diagnostics.Stopwatch]::StartNew();$sample=$null
+    while (!$sample -and $clock.ElapsedMilliseconds -lt 2000) {
+        $sample=Poll-DisplayRefresh $probe
+        if (!$sample) {Start-Sleep -Milliseconds 10}
+    }
+    Equal $sample.VideoIdleSupported $true 'actual Java peer status fixture'
+    Observe-PhoneTrackingLeaseStatus $lease $sample
+    Equal $lease.VideoIdleSupported $true 'latched support'
+} finally {Close-RefreshProbe $probe}
+# Keep this test independent of scheduler throughput: the PC renewal is not due.
+$lease.Clock=@{ElapsedMilliseconds=1L};$lease.LastAck=1L;$lease.LastAttempt=1L
+$imuSession=$null;$pcAudio=$null;$script:uiDiagnosticCode=0
+$failed=$false;$idle=$false
+try {$idle=Wait-OwnedVideoIdle $lease} catch {$failed=$true}
+Equal $failed EXPECT_FAILED 'actual Java query verdict'
+Equal $idle EXPECT_IDLE 'only exact IDLE resumes'
+Equal $script:uiDiagnosticCode EXPECT_CODE 'terminal evidence'
+Stop-PhoneTrackingLease $lease
+""".replace("EXPECT_FAILED","$true" if scenario=="expired" else "$false")
+       .replace("EXPECT_IDLE","$false" if scenario=="expired" else "$true")
+       .replace("EXPECT_CODE","206" if scenario=="expired" else "0"),port)
+                        stdout,stderr=peer.communicate(timeout=12)
+                        self.assertEqual(peer.returncode,0,(stdout,stderr))
+                        self.assertEqual(stdout.strip(),f"RESULT renew=1 stop=1 owner=false observations={expected}")
+                    finally:
+                        if peer.poll() is None:peer.kill()
+                        peer.communicate(timeout=5)
 
     def test_exact_owned_renew_and_stop_after_cancellation(self):
         peer=ReplyPeer([b"PC_SESSION:OWNED\n",b"PC_SESSION:OWNED\n",b"PC_SESSION:STOPPED\n"])
@@ -334,6 +397,26 @@ $script:state='UNKNOWN'
 $failed=$false
 try {Stop-PhoneTrackingLease $lease}catch{$failed=$true}
 Equal $failed $true 'owned stop timeout is not success'
+""")
+
+    def test_phone_renewal_clock_regression_never_sends_or_accepts_old_ack(self):
+        self.run_ps(r"""
+$script:requests=0
+function Invoke-PhoneTrackingLeaseCommand($Lease,$Verb,[int]$TimeoutMs=700,[switch]$FinishOnStop) {
+    $script:requests++
+    $Lease.Clock.ElapsedMilliseconds=1999L
+    return 'OWNED'
+}
+$lease=New-PhoneTrackingLease '127.0.0.1' 12345
+$lease.Mode='Owned';$lease.Clock=@{ElapsedMilliseconds=1400L};$lease.LastAck=1000L;$lease.LastAttempt=1500L
+$failed=$false;try {Update-PhoneTrackingLease $lease}catch [System.OperationCanceledException] {$failed=$true}
+Equal $failed $true 'regression before retry fails closed'
+Equal $script:requests 0 'no command on regressed stopwatch'
+$lease.Clock.ElapsedMilliseconds=2000L;$lease.LastAck=0L;$lease.LastAttempt=0L
+$failed=$false;try {Update-PhoneTrackingLease $lease}catch [System.OperationCanceledException] {$failed=$true}
+Equal $failed $true 'regressed ACK fails closed'
+Equal $script:requests 1 'exactly one entered command'
+Equal $lease.LastAck 0L 'old acknowledgement not advanced'
 """)
 
     def test_native_capability_probes_propagate_ownership_loss(self):

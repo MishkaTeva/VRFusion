@@ -551,6 +551,31 @@ int main(){
         CHECK(f.h.Activate(g,123,true,reentrant));
         CHECK(f.Allows(bIp,124));
     }
+    // Exact unsigned TTL arithmetic boundary for the staged commit as well as
+    // ordinary Bind/Renew. The old primary remains revoked on overflow refusal.
+    for(bool overflow:{false,true}) {
+        ImuSession s;PrimaryHandoff h(s);bool changed=false;unsigned resets=0;
+        const uint64_t maximum=(std::numeric_limits<uint64_t>::max)();
+        const uint64_t latest=maximum-ImuSession::kTtlMs;
+        const uint64_t base=latest-1000;
+        CHECK(s.Bind(aIp,aNonce,base,changed,aEpoch)&&changed);
+        const auto revision=s.AuthorityRevision();
+        CHECK(!s.Renew(aNonce,base-1)&&s.AuthorityRevision()==revision);
+        auto generation=h.Prepare({PrimaryHandoff::Role::Primary,bIp,bNonce,bEpoch,base+1,latest+50},base+10,true);
+        CHECK(generation);
+        auto reset=[&](uint64_t) noexcept {++resets;return true;};
+        CHECK(h.RevokeOld(*generation,aNonce,base+20,reset)&&!s.Bound());
+        CHECK(h.DecoderReady({*generation,bIp,bEpoch,base+30,latest+50,true},base+30));
+        CHECK(h.Activate(*generation,latest+(overflow?1:0),true,reset)==!overflow);
+        CHECK(resets==(overflow?1u:2u));
+        if(overflow){CHECK(!s.Bound());}
+        else{
+            CHECK(s.Bound()&&s.Epoch()==bEpoch&&s.LeftMs(maximum-1)==1);
+            CHECK(s.Expire(maximum)&&!s.Bound());
+        }
+        CHECK(!s.Bind(aIp,aNonce,latest+1,changed,aEpoch));
+    }
+
     // Clock regression invalidates staged candidate rather than extending it.
     {
         Fixture f;auto g=f.Begin();f.Revoke(g);CHECK(!f.h.DecoderReady(f.Proof(g),119));

@@ -1084,3 +1084,46 @@ regression. Existing source epoch/sequence and 2.5 s TTL remain unchanged.
 Adapter startup classifications, independent audio capture reports and a new
 launcher owner are separate. No runtime video setting, GPU, clock or power
 state is changed; the result is diagnostic only.
+
+### I4: cross-language owned video-idle loopback
+
+The production service delegates the exact nonrenewing readiness query to a
+pure Java seam, retaining its synchronized service monitor and real selected
+peer callback. The helper validates the live owner before and after the
+Activity/worker observation. JVM tests cover exact token/grammar, BUSY,
+UNKNOWN, IDLE, expired/manual ownership, and expiry/peer loss during observation.
+The existing Python lease suite additionally starts an isolated Java listener
+on an ephemeral IPv4 localhost port. It uses actual TcpCommandLine framing,
+PcTrackingLease, OwnedVideoIdleQuery and PeerIdleBarrier with synthetic service
+and decoder events. Real PowerShell launcher functions renew the test lease,
+parse the modern readiness capability, wait through BUSY/UNKNOWN/IDLE (or
+stop on exact expiry/DENIED with code 206), then send exact-token STOP. No
+real Android, ADB, codec, SteamVR, microphone or system settings are touched;
+this validates the host language boundary, not a physical EOF or decoder.
+
+### N4/K7: lease mutation clock bounds
+
+The native selected IMU lease now rejects a Bind/Renew/Unbind mutation on a
+clock older than the last successful grant, and guards unsigned TTL addition
+before publishing an owner or renewal (including staged handoff commit).
+Authoritative expiry samples time under the driver mutex; a regressing
+current clock retires that owner. Historical packet receive timestamps remain
+scoped to the original binding start, not the later same-owner renewal, so
+late processing of a legitimate same-owner packet need not falsely expire
+its lease. The independent Java audio offer similarly bounds initial/renewal
+time and rejects stale mutating renewals and one-time connection claims;
+a stale watchdog/read must not revoke a newer valid offer. PowerShell's IMU
+and phone/audio renewal paths reject a regressing stopwatch before further
+sends or accepting an ACK, retaining exact-token cleanup. No new remote
+command, token output, automatic rebind, microphone re-arm or hardware tests.
+
+The native driver now shares its exact local IMU command parser/response seam
+with a bounded test process. The real driver still serializes expiry, command
+and required reset under the original mutex before writing its ACK. The
+separate I4 host test binds an ephemeral IPv4 localhost UDP socket, runs the
+actual `ParseDriverCommand`/`ImuSession`/`HandleImuSessionControl`, and exercises
+real launcher Bind/Renew/Unbind functions with a synthetic selected IP and
+clock. It covers foreign nonce refusal, exact expiry and cleanup, and confirms
+two required reset receipts in either successful or expired scenarios. Both
+Windows/Linux CI register it; no SteamVR, Kinect, driver DLL load or packet
+sent to a remote device is involved.

@@ -104,6 +104,23 @@ public final class PcTrackingLeaseTest {
         lease.manualStart();
         equal(PcTrackingLease.Status.MANUAL, lease.release(B));
         equal(false, lease.expire(Long.MAX_VALUE));
+        PcTrackingLease.AudioLease clockAudio = new PcTrackingLease.AudioLease(A, 100);
+        equal(false,clockAudio.live(99));
+        equal(false,clockAudio.renew(A,99));
+        equal(true,clockAudio.renew(A,200));
+        equal(false,clockAudio.renew(A,199));
+        equal(false,clockAudio.claimConnection(A,199));
+        equal(false,clockAudio.expire(199)); // old watchdog cannot revoke renewal
+        equal(true,clockAudio.claimConnection(A,200));
+        equal(true,clockAudio.live(15199));
+        equal(false,clockAudio.live(15200));
+        final long max=Long.MAX_VALUE;
+        boolean rejectedClock=false;
+        try{new PcTrackingLease.AudioLease(A,max-PcTrackingLease.TTL_MS+1);}catch(IllegalArgumentException expected){rejectedClock=true;}
+        equal(true,rejectedClock);
+        PcTrackingLease.AudioLease endAudio=new PcTrackingLease.AudioLease(A,max-PcTrackingLease.TTL_MS);
+        equal(false,endAudio.renew(A,max-PcTrackingLease.TTL_MS+1));
+        equal(true,endAudio.live(max-1));equal(true,endAudio.expire(max));
         PcTrackingLease.AudioLease audio = new PcTrackingLease.AudioLease(A, 100000);
         equal(true,audio.live(114999));
         equal(false,audio.renew(B,114999)); // manual status alone never authorizes other token
