@@ -56,7 +56,7 @@
 #include "chest_pitch_guard.h"
 #include "coupled_hands_guard.h"
 #include "torso_collision_guard.h"
-#include "thread_priority_policy.h"
+#include "thread_worker_schedule_win.h"
 #include "chair_sit_guard.h"
 #include "haptic_arbiter.h"
 #include "hmd_imu.h"
@@ -3060,79 +3060,6 @@ struct KinectSdkOpenApi {
     void Shutdown(Handle sensor){ObserveKinectSdkVoid(SdkPhase::Shutdown,[&]{sensor->NuiShutdown();});}
     void Release(Handle sensor){ObserveKinectSdkVoid(SdkPhase::Release,[&]{sensor->Release();});}
 };
-// L2: Best-effort RAII scheduling helper for our own Kinect worker thread only.
-// System32-only dynamic load of avrt.dll; never touches vrserver host threads,
-// CPU affinity, or REALTIME_PRIORITY_CLASS. Fail-soft on any OS refusal.
-// Lifetime: MUST remain scoped to the exiting KinectThread itself; EcoQoS
-// throttling opt-out has no portable prior-state readback and ends with the thread.
-struct ScopedWorkerSchedule {
-    using AvSetFn = HANDLE(WINAPI*)(LPCWSTR, LPDWORD);
-    using AvRevFn = BOOL(WINAPI*)(HANDLE);
-    HMODULE avrt = nullptr;
-    AvRevFn revert = nullptr;
-    HANDLE mmcss = nullptr;
-    int prevPriority = THREAD_PRIORITY_NORMAL;
-    bool changedPriority = false;
-    explicit ScopedWorkerSchedule(vrfusion::WorkerThreadRole role, bool optIn) noexcept {
-        vrfusion::ThreadScheduleConfig cfg{};
-        cfg.optIn = optIn;
-        struct WinOps {
-            ScopedWorkerSchedule* self;
-            bool registerMmcss(const char* task) noexcept {
-                if (!task) return false;
-                wchar_t wtask[32]{};
-                size_t i = 0;
-                while (task[i] && i + 1 < 32) { wtask[i] = static_cast<wchar_t>(task[i]); ++i; }
-                self->avrt = LoadLibraryExW(L"avrt.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-                if (!self->avrt) return false;
-                auto setFn = reinterpret_cast<AvSetFn>(GetProcAddress(self->avrt, "AvSetMmThreadCharacteristicsW"));
-                self->revert = reinterpret_cast<AvRevFn>(GetProcAddress(self->avrt, "AvRevertMmThreadCharacteristics"));
-                if (!setFn || !self->revert) {
-                    FreeLibrary(self->avrt); self->avrt = nullptr; self->revert = nullptr; return false;
-                }
-                DWORD taskIdx = 0;
-                HANDLE h = setFn(wtask, &taskIdx);
-                if (!h) { FreeLibrary(self->avrt); self->avrt = nullptr; self->revert = nullptr; return false; }
-                self->mmcss = h;
-                return true;
-            }
-            bool setEcoQos(vrfusion::EcoQosAction action) noexcept {
-                using SetInfoFn = BOOL(WINAPI*)(HANDLE, THREAD_INFORMATION_CLASS, LPVOID, DWORD);
-                HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
-                if (!k32) return false;
-                auto fn = reinterpret_cast<SetInfoFn>(GetProcAddress(k32, "SetThreadInformation"));
-                if (!fn) return false;
-                THREAD_POWER_THROTTLING_STATE pts{};
-                pts.Version = THREAD_POWER_THROTTLING_CURRENT_VERSION;
-                pts.ControlMask = THREAD_POWER_THROTTLING_EXECUTION_SPEED;
-                pts.StateMask = (action == vrfusion::EcoQosAction::EnableThrottling)
-                    ? THREAD_POWER_THROTTLING_EXECUTION_SPEED : 0;
-                return fn(GetCurrentThread(), ThreadPowerThrottling, &pts, sizeof(pts)) != FALSE;
-            }
-            bool setFallbackPriority(vrfusion::ThreadPriorityFallback prio) noexcept {
-                int target = THREAD_PRIORITY_NORMAL;
-                if (prio == vrfusion::ThreadPriorityFallback::AboveNormal) target = THREAD_PRIORITY_ABOVE_NORMAL;
-                else if (prio == vrfusion::ThreadPriorityFallback::BelowNormal) target = THREAD_PRIORITY_BELOW_NORMAL;
-                const int prior = GetThreadPriority(GetCurrentThread());
-                if (prior == THREAD_PRIORITY_ERROR_RETURN) return false;
-                self->prevPriority = prior;
-                if (SetThreadPriority(GetCurrentThread(), target) != FALSE) { self->changedPriority = true; return true; }
-                return false;
-            }
-        } ops{this};
-        vrfusion::ThreadScheduleGuard guard;
-        (void)guard.Apply(role, cfg, GetTickCount64(), ops);
-    }
-    ScopedWorkerSchedule(const ScopedWorkerSchedule&) = delete;
-    ScopedWorkerSchedule& operator=(const ScopedWorkerSchedule&) = delete;
-    ~ScopedWorkerSchedule() noexcept {
-        if (mmcss && revert) { revert(mmcss); mmcss = nullptr; }
-        if (avrt) { FreeLibrary(avrt); avrt = nullptr; revert = nullptr; }
-        if (changedPriority && prevPriority != THREAD_PRIORITY_ERROR_RETURN) {
-            SetThreadPriority(GetCurrentThread(), prevPriority);
-        }
-    }
-};
 static void KinectThread() {
     vrfusion::KinectDiagnostic skeletonDiag;
     skeletonDiag.init=vrfusion::KinectInit::Starting;PublishKinectDiagnostic(skeletonDiag);
@@ -3259,7 +3186,7 @@ static void KinectThread() {
         skeletonDiag.init=g_running?vrfusion::KinectInit::InitializeFailed:vrfusion::KinectInit::Stopped;
         PublishKinectDiagnostic(skeletonDiag);closeOwned();return;
     }
-    ScopedWorkerSchedule workerSchedule(vrfusion::WorkerThreadRole::KinectSkeleton,
+    vrfusion::ScopedWorkerSchedule workerSchedule(vrfusion::WorkerThreadRole::KinectSkeleton,
         g_optInThreadPriority.load(std::memory_order_relaxed));
     SetKinectCameraAvailability(colorOpened,depthOpened);
     skeletonDiag.init=vrfusion::KinectInit::Running;PublishKinectDiagnostic(skeletonDiag);

@@ -835,10 +835,26 @@ class HudContractTest(unittest.TestCase):
         self.assertIn("if(!hasFocus&&settingsDialog==dialog&&settingsPanel==panel){cancelLocalCodecAdvertisement();",dialog)
         self.assertIn("dialog.setOnDismissListener(d->{panel.clearCodecAdvertisementView();",dialog)
         formatter=java_block(self.java,r"String\s+formatCodecAdvertisement\([^)]*\)")
-        for field in ("h264Stream","h264Uhd","hevcStream","hevcUhd","main10","hdr10Plus","p81",
-                      "display.dolbyVision","display.hdr10","display.hlg","display.hdr10Plus","display.other"):
-            self.assertIn("report."+field,formatter)
-        self.assertEqual(formatter.count("codecAdvertisementRow("),12)
+        expected_rows = [
+            ("h264_stream", "Rate", "h264Stream"),
+            ("h264_preview", "Rate", "h264Preview"),
+            ("h264_uhd", "Rate", "h264Uhd"),
+            ("hevc_stream", "Rate", "hevcStream"),
+            ("hevc_preview", "Rate", "hevcPreview"),
+            ("hevc_uhd", "Rate", "hevcUhd"),
+            ("main10", "Support", "main10"),
+            ("hdr10plus", "Support", "hdr10Plus"),
+            ("p81", "Rate", "p81"),
+            ("display_dv", "Support", "display.dolbyVision"),
+            ("display_hdr10", "Support", "display.hdr10"),
+            ("display_hlg", "Support", "display.hlg"),
+            ("display_hdr10plus", "Support", "display.hdr10Plus"),
+            ("display_other", "Support", "display.other"),
+        ]
+        actual_rows = re.findall(r"codecAdvertisementRow\(out,R\.string\.codec_advertisement_(\w+),"
+                                 r"codecAdvertisement(Rate|Support)\(report\.([\w.]+)\)\);", formatter)
+        self.assertEqual(actual_rows, expected_rows)
+        self.assertEqual(formatter.count("codecAdvertisementRow("),len(expected_rows))
         self.assertNotRegex(formatter,r"getName|Build\.|getDevice|SharedPreferences|sendUdp")
         import xml.etree.ElementTree as ET
         catalogs=[]
@@ -849,12 +865,16 @@ class HudContractTest(unittest.TestCase):
             self.assertEqual(len(matches),len(dict(matches)))
             catalogs.append(dict(matches))
         self.assertEqual(catalogs[0].keys(),catalogs[1].keys())
-        self.assertEqual(len(catalogs[0]),27)
+        self.assertEqual(len(catalogs[0]),29)
         for catalog in catalogs:
             self.assertIn("%1$s",catalog["codec_advertisement_rate"])
             self.assertIn("%2$.4g",catalog["codec_advertisement_rate"])
             self.assertEqual(catalog["codec_advertisement_row"],"%1$s: %2$s")
             self.assertTrue(all(catalog.values()))
+            for key, _, _ in expected_rows:
+                self.assertIn("codec_advertisement_"+key,catalog)
+            for key in ("h264_preview","hevc_preview"):
+                self.assertIn("1440 × 720",catalog["codec_advertisement_"+key])
         self.assertIn("not tested",catalogs[0]["codec_advertisement_hint"])
         self.assertIn("does not prove",catalogs[0]["codec_advertisement_hint"])
 

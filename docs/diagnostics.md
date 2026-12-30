@@ -474,3 +474,57 @@ This synthetic reference accepts a bounded 320×240 sensor grid and a hand ROI o
 - The Android explicit local codec metadata dialog includes independent 1440×720 SDR H.264/HEVC candidate rows. These are vendor-advertised capability and rate bounds only, not selected-session ACKs, measured decode FPS, or permission to change resolution. Legacy GET_STAT/wire capability strings and existing default stream geometry remain unchanged.
 - H2: в изолированном тесте NVENC подтвердил 1440×720 для H.264 и HEVC, 200 кадров каждого формата, смены эпох с IDR. В Android добавлены локальные строки заявленной поддержки 1440×720; рабочий поток не меняется автоматически.
 - H2 manual hardware decoder gate: standalone `tools/diagnostics/H2DecoderProbe.java`, Android SDK 34/D8 API29, generated SDR 1440x720 120-AU fixture per codec. Real handset AVC and HEVC independently decoded 120/120 frames into YUV ImageReader Surface, exact crop and timestamp set, EOS. Screen remained asleep; no application, live stream, mic, or negotiated wire size. See [stereo downscale fixture](../tools/native_nvenc/stereo_downscale_plan.md#isolated-android-decoder-fixture-manual-hardware-test).
+
+### Windows worker scheduling (L2, manual opt-in diagnostic)
+
+The Kinect worker uses `thread_worker_schedule_win.h` and the existing pure
+`thread_priority_policy.h`; ordinary driver behavior is unchanged. The manual
+Windows fixture `tests/test_thread_worker_schedule_win.cpp` can be built with
+x64 MSVC C++17 `/W4 /WX /O2 /EHsc /I driver_vrfusion/src`. Run only as a separate
+process with short-lived owned worker threads. It makes no system-wide changes,
+does not open Kinect/SteamVR/audio, and does not change affinity or process
+priority. The OS may decline any scheduling request. The fixture reports the
+actual calls and query results, checks no operations for OFF and forbidden host
+roles, and verifies MMCSS reversion and fallback priority restoration. EcoQoS
+ends with thread termination; do not reuse that worker for unrelated work.
+
+Actual Windows test: Games and Pro Audio registration and reversion both
+succeeded, every requested EcoQoS call succeeded and read back with execution
+speed control bit set and the requested state, video left MMCSS disabled,
+preview changed priority to BelowNormal and restored Normal. OFF and host-role
+checks made no mutations. Six workers completed. This proves OS acceptance and
+cleanup in an isolated test, not scheduling latency, game FPS, active Kinect
+quality, power savings, or a recommendation to enable the production opt-in.
+
+### P5 SDR contrast fixture on a real GPU
+
+`tools/native_nvenc/test_sdr_luma_contrast_gpu.cpp` is a manual D3D11 hardware
+fixture, built with x64 MSVC C++17 `/W4 /WX /O2 /EHsc`. It creates a private
+hardware device and synthetic RGBA8 textures, dispatches the exact compiled
+P5 shader and reads back only test output. The full 2160x1080 and 1440x720 masked
+patterns, 130x67 partial workgroups, and disjoint flat eyes were byte-exact to
+the CPU reference (3,387,020 pixels). Independently checked every pixel for
+identical RGB shift, exact alpha, local luma extrema, delta cap, and seam
+isolation. Seven additional exact-copy cases covered disabled, stale, HDR,
+standby, both halves of a 64-bit generation mismatch and black (60,970 pixels).
+Total 3,447,990 pixels, zero maximum UNORM error. This validates the shader on
+one real hardware device, not optical readability, p99 encode cost, NVENC VBV
+impact or a live consumer; the effect remains OFF and non-wired.
+
+### L4 GPU PiP color reference (manual fixture)
+
+`tools/native_nvenc/test_sdr_pip_color_preview_gpu.cpp` is an isolated D3D11
+hardware fixture for the existing L4 HLSL shader. Build with x64 MSVC C++17
+`/W4 /WX /O2 /EHsc`. It uses generated RGBA8 scene/PiP pixels, private typed
+integer Y and UV textures, and test-only readback. 31 cases covered SDR10,
+PQ, HLG, both SDR transfers, full/limited ranges, BT.709/BT.2020 primaries,
+80/203/400-nit hypotheses, variable alpha, left/right aligned PiP, zero alpha,
+external overlay and a full 2160x1080 frame. 3,915,000 10-bit Y/UV code values
+matched the CPU reference within one code step (3,657 differed by one; all
+others exact). All untouched pixels and co-sited chroma blocks were byte-exact
+against the corresponding GPU no-PiP baseline. Invalid metadata was rejected
+before dispatch; four shader invalid output/size cases preserved sentinel
+textures and four invalid PiP geometry cases copied the no-PiP output exactly.
+No physical HDR display, dynamic metadata, NVENC or throughput claim. The
+production preview is still OFF/non-wired; HDR10+ and Dolby Vision are not tested
+as encoded composites and are rejected by this fixture.
