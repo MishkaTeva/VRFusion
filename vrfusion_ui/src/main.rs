@@ -70,7 +70,7 @@ use outbound::{send_udp, send_phone_cmd, send_udp_guarded, send_phone_cmd_guarde
 #[cfg(test)]
 use outbound::{enqueue_command, enqueue_routed, phone_control_address, CommandQueue, OutboundCmd, MAX_COMMAND_QUEUE};
 pub(crate) use process::{valid_usb_serial, run_process_with_timeout};
-use phone_target::{parse_driver_binding, parse_profile_binding, ProfileBinding, current_driver_binding, measured_imu_deadline, apply_adb_snapshot, start_destination, capability_phone_key, exact_adb_target};
+use phone_target::{parse_driver_binding, parse_profile_binding, ProfileBinding, current_driver_binding, driver_binding_receipt_in_future, measured_imu_deadline, apply_adb_snapshot, start_destination, capability_phone_key, exact_adb_target};
 #[cfg(test)]
 use phone_target::selected_phone_key;
 use xinput::poll_local_xinput_raw;
@@ -1856,7 +1856,7 @@ impl VRFusionApp {
 
     fn selection_locked(&self, st: &AppState, now: Instant) -> bool {
         self.preview || self.pending_start_save.is_some() || self.starting.is_some() || self.stopping.is_some() || self.retry_stop_after_start
-            || st.driver_sample.is_some_and(|sample|sample.imu_is_current(now)) || current_driver_binding(st, now).is_some()
+            || st.driver_sample.is_some_and(|sample|sample.imu_is_current(now)) || current_driver_binding(st, now).is_some() || driver_binding_receipt_in_future(st, now)
             || self.session_outcome.as_ref().is_some_and(|o| o.operation == Operation::Start
                 && matches!(o.status, SessionStatus::Started | SessionStatus::AlreadyRunning | SessionStatus::TimedOut | SessionStatus::OwnerUnobserved))
     }
@@ -6158,6 +6158,27 @@ mod tests {
         assert!(st.phone_ip.is_empty() && st.serial.is_empty());
     }
 
+    #[test]
+    fn future_binding_is_neither_route_authority_nor_permission_to_switch() {
+        let now=Instant::now();let received=now+Duration::from_secs(5);
+        let ip:Ipv4Addr="192.168.4.5".parse().unwrap();
+        let mut st=AppState::default();st.adb_target="ExactUSB".into();
+        let connected=AdbStatus::Connected {endpoint:"ExactUSB".into(),ip:None,
+            control_ip:Some(IpAddr::V4(ip)),battery:None,charging:false};
+        let mut app=offline_test_app(Path::new("synthetic-no-writes"));app.preview=false;
+        st.driver_binding=Some((received,Some(ip)));
+        assert_eq!(current_driver_binding(&st,now),None,"future bound receipt is not a current route");
+        assert!(app.selection_locked(&st,now),"uncertain route must keep selection locked");
+        apply_adb_snapshot(&mut st,connected.clone(),false);
+        assert!(!st.phone_connected&&st.phone_ip.is_empty(),"future route must not authorize control");
+        st.driver_binding=Some((received,None));
+        assert!(app.selection_locked(&st,now),"future unbound receipt is not confirmed unbound");
+        apply_adb_snapshot(&mut st,connected.clone(),false);
+        assert!(!st.phone_connected&&st.phone_ip.is_empty());
+        st.driver_binding=Some((now,Some(ip)));
+        apply_adb_snapshot(&mut st,connected,false);
+        assert!(st.phone_connected&&st.phone_ip==ip.to_string());
+    }
     #[test]
     fn direct_wifi_uses_saved_ip_without_a_stale_serial() {
         let mut st = AppState::default();

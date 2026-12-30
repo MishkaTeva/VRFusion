@@ -107,8 +107,12 @@ pub(super) fn parse_profile_binding(text:&str, nonce:&str, requested:Instant, re
 
 pub(super) fn current_driver_binding(st: &AppState, now: Instant) -> Option<Ipv4Addr> {
     st.driver_binding.and_then(|(at, ip)| {
-        (now.saturating_duration_since(at) <= Duration::from_secs(2)).then_some(ip).flatten()
+        (now.checked_duration_since(at)? <= Duration::from_secs(2)).then_some(ip).flatten()
     })
+}
+
+pub(super) fn driver_binding_receipt_in_future(st: &AppState, now: Instant) -> bool {
+    st.driver_binding.is_some_and(|(at, _)| now < at)
 }
 
 /// Only the exact modern nonce/epoch lease response can bind an accepted
@@ -149,7 +153,7 @@ pub(super) fn apply_adb_snapshot(st: &mut AppState, status: AdbStatus, preview: 
     }
     // With another active driver/phone binding, never send settings to the
     // selected-but-inactive phone. Keep its explicit selection unchanged.
-    let matches_binding = bound_ip.is_none_or(|ip| control_ip == Some(IpAddr::V4(ip)));
+    let matches_binding = !driver_binding_receipt_in_future(st, now) && bound_ip.is_none_or(|ip| control_ip == Some(IpAddr::V4(ip)));
     if !preview && matches_binding {
         if let Some(ip) = control_ip { st.phone_ip = ip.to_string(); }
     }

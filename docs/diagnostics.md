@@ -759,3 +759,12 @@ not physical screen-off timing or OLED wear. The same selected idle-device and
 cleanup precautions as the direct reconnect probe apply.
 
 Offline parser/peer evidence tests: `python -B tests/test_display_idle_probe.py`.
+### Asynchronous receipt freshness
+
+A receipt timestamp later than the current observation is not fresh evidence.
+The phone HDR capability cache and VRChat sample hide future receipts; an exact
+FBT preview reply may be kept privately until its receipt time is reached, but
+must not be displayed beforehand. An uncertain future driver binding, including
+an apparent unbound receipt, keeps phone selection locked and does not authorize
+a phone control address. These host regression tests do not establish hardware
+capability, optical calibration, or actual routing on a connected device.

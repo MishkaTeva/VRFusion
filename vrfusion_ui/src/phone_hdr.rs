@@ -496,7 +496,7 @@ impl DoviHelperProbe {
 
     fn current(&self, now: Instant) -> Option<bool> {
         let (at, result) = self.sample?;
-        if now.saturating_duration_since(at) <= DOVI_CAP_TTL { result } else { None }
+        if now.checked_duration_since(at)? <= DOVI_CAP_TTL { result } else { None }
     }
 
     fn needs_inspect(&self, root: &Path, now: Instant) -> bool {
@@ -589,7 +589,7 @@ impl Cache {
 
     fn current(&self, now: Instant) -> Option<&Capabilities> {
         let (at, caps) = self.sample.as_ref()?;
-        (now.saturating_duration_since(*at) <= if self.idle { IDLE_CAPS_TTL } else { SAMPLE_TTL }).then_some(caps)
+        (now.checked_duration_since(*at)? <= if self.idle { IDLE_CAPS_TTL } else { SAMPLE_TTL }).then_some(caps)
     }
 }
 
@@ -1190,6 +1190,29 @@ mod tests {
         assert!(mode_available_with_dovi(Some(&caps), "hevc", false, redmi));
     }
 
+    #[test]
+    fn future_capability_receipts_are_not_current() {
+        let now=Instant::now();let received=now+Duration::from_millis(1);
+        let files=DoviHelperFiles {exe:"mock.exe".into(),dll:"mock.dll".into(),
+            exe_modified:SystemTime::UNIX_EPOCH,dll_modified:SystemTime::UNIX_EPOCH,exe_len:1,dll_len:2};
+        let mut probe=DoviHelperProbe::default();probe.select(Some(files.clone()));
+        probe.accept((probe.generation,files,received,Some(true)));
+        assert_eq!(probe.current(now),None,"future helper receipt cannot enable Dolby");
+        assert_eq!(probe.current(received),Some(true));
+        assert_eq!(probe.current(received+DOVI_CAP_TTL),Some(true));
+        assert_eq!(probe.current(received+DOVI_CAP_TTL+Duration::from_millis(1)),None);
+        let key=PhoneKey::Usb{serial:"synthetic".into()};
+        let caps=Capabilities::parse("STAT:HDR_TYPES=2;HEVC_MAIN10=1;HEVC_DECODE=1").unwrap();
+        let mut cache=Cache::default();cache.select(Some(key.clone()));
+        cache.update(key,received,Some(caps));
+        assert!(cache.current(now).is_none(),"future phone receipt cannot authorize a mode");
+        assert!(cache.current(received).is_some());
+        assert!(cache.current(received+SAMPLE_TTL).is_some());
+        assert!(cache.current(received+SAMPLE_TTL+Duration::from_millis(1)).is_none());
+        cache.idle=true;
+        assert!(cache.current(now).is_none(),"future idle receipt is unknown too");
+        assert!(cache.current(received+IDLE_CAPS_TTL).is_some());
+    }
     #[test]
     fn native_dovi_capability_result_is_exact_and_expires_on_artifact_change() {
         assert!(parse_dovi_helper_cap("GPU_NATIVE_DOVI_CAPS:P81=1\n"));

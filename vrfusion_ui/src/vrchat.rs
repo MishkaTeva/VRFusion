@@ -140,7 +140,7 @@ impl Probe {
 }
 
 fn current_sample(sample: Option<(Instant, Sample)>, now: Instant) -> Option<Sample> {
-    sample.filter(|(captured, _)| now.saturating_duration_since(*captured) < MAX_SAMPLE_AGE)
+    sample.filter(|(captured, _)| now.checked_duration_since(*captured).is_some_and(|age|age < MAX_SAMPLE_AGE))
         .map(|(_, reading)| reading)
 }
 
@@ -394,6 +394,7 @@ mod tests {
     fn successful_readings_expire_and_runtime_paths_are_local() {
         let start = Instant::now();
         assert!(current_sample(Some((start, Sample::Unavailable)), start).is_some());
+        assert!(current_sample(Some((start+Duration::from_millis(1),Sample::Unavailable)),start).is_none());
         assert!(current_sample(Some((start, Sample::Unavailable)), start + MAX_SAMPLE_AGE).is_none());
         let roots = runtime_roots(r#"{"runtime":["\\\\host\\share","D:\\Steam,VR","relative"],"config":["C:\\not-runtime"]}"#);
         assert_eq!(roots, [PathBuf::from(r"D:\Steam,VR")]);

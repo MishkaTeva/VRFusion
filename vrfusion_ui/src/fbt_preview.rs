@@ -67,20 +67,31 @@ impl Preview {
             *invalidated|=Some(*pending_key)!=key;
             let eligible=!*invalidated;
             match rx.try_recv(){
-                Ok(reply)=>{self.pending=None;if eligible&&now.saturating_duration_since(reply.when)<Duration::from_secs(1){self.result=Some(reply);}},
+                Ok(reply)=>{self.pending=None;if eligible&&now.checked_duration_since(reply.when).is_none_or(|age|age<Duration::from_secs(1)){self.result=Some(reply);}},
                 Err(TryRecvError::Disconnected)=>self.pending=None,
                 Err(TryRecvError::Empty)=>{},
             }
         }
-        if self.result.as_ref().is_some_and(|r|Some(r.key)!=key|| now.saturating_duration_since(r.when)>=Duration::from_secs(10)){self.result=None;}
-        self.result.as_ref().map(|r|r.rows)
+        // A worker can start after this frame captured now. Keep the matching
+        // reply internally but never present it before its request time.
+        if self.result.as_ref().is_some_and(|r|Some(r.key)!=key|| now.checked_duration_since(r.when).is_some_and(|age|age>=Duration::from_secs(10))){self.result=None;}
+        self.result.as_ref().filter(|r|now.checked_duration_since(r.when).is_some()).map(|r|r.rows)
     }
 }
 #[cfg(test)]
 mod tests{
     use super::*;
     fn key()->Key{Key{id:2,saved:[0;8],saved_xyz:[[0;3];8],draft:[1;8],draft_xyz:[[0;3];8]}}
-    #[test]fn strict_response_and_stale_result(){
+    #[test]fn future_preview_reply_waits_for_receipt_time(){
+        let k=key();let now=Instant::now();let received=now+Duration::from_millis(1);
+        let (tx,rx)=mpsc::channel();let mut preview=Preview{pending:Some((rx,k,false)),..Default::default()};
+        tx.send(Reply{key:k,when:received,rows:Some([(1,2);8])}).unwrap();
+        assert!(preview.poll(Some(k),now).is_none(),"future reply must not be visible");
+        assert_eq!(preview.poll(Some(k),received),Some(Some([(1,2);8])));
+        assert!(preview.poll(Some(k),now).is_none(),"regressing poll time hides the preview");
+        assert_eq!(preview.poll(Some(k),received),Some(Some([(1,2);8])));
+        assert!(preview.poll(Some(k),received+Duration::from_secs(10)).is_none());
+    }    #[test]fn strict_response_and_stale_result(){
         let text=format!("FBT_PREVIEW_V1:1,2{}",",5,1049".repeat(8));
         assert_eq!(parse(&text,1,2),Some([(5,1049);8]));
         assert!(parse(&text,2,2).is_none());
