@@ -1,6 +1,7 @@
 #include "stream_policy.h"
 #include "adapter_affinity.h"
 #include "native_device_loss.h"
+#include "native_power_fence.h"
 #include <cassert>
 #include <initializer_list>
 #include <limits>
@@ -62,7 +63,44 @@ static void testNativeDeviceLoss(){
   assert(std::string(kNativeDeviceLossMarker)=="GPU_NATIVE_DEVICE_LOSS_V1 202 END_DEVICE");
  }
 }
+static void testNativePowerFence(){
+ using R=NativePowerObservation;
+ NativePowerFence f;
+ assert(f.Observe({1000,900,1002,true})==R::Stable);
+ assert(f.Observe({2000,1900,2002,true})==R::Stable); // ordinary scheduling stall
+ assert(f.Observe({3000,0,3200,true})==R::Unavailable); // invalid bracket does not reset
+ assert(f.Observe({3001,2900,3002,false})==R::Unavailable);
+ assert(f.Observe({3001,2900,3002,true})==R::Stable);
+ // Sleep bias lower bound must exceed original high by strictly >250 ms.
+ assert(f.Observe({4000,3648,4002,true})==R::Stable);
+ assert(f.Observe({5000,4647,5002,true})==R::SleepBiasIncreased);
+ assert(f.Observe({6000,5900,6002,true})==R::SleepBiasIncreased); // latched, never revive
+ NativePowerFence regression;
+ assert(regression.Observe({1000,990,1002,true})==R::Stable);
+ assert(regression.Observe({1001,991,1002,true})==R::ClockRegressed);
+ NativePowerFence unbiasedRegress;
+ assert(unbiasedRegress.Observe({1000,990,1001,true})==R::Stable);
+ assert(unbiasedRegress.Observe({1002,989,1003,true})==R::ClockRegressed);
+ NativePowerFence invalid;
+ assert(invalid.Observe({10,1000,11,true})==R::Unavailable);
+ assert(invalid.Observe({2000,1800,2001,true})==R::Stable);
+ assert(invalid.Observe({3000,2800,3001,true})==R::Stable);
+ // Quantization around zero bias is valid, bounded and not sleep evidence.
+ NativePowerFence zero;
+ assert(zero.Observe({0,1,1,true})==R::Stable);
+ assert(zero.Observe({2,3,3,true})==R::Stable);
+ assert(std::string(NativePowerMarker(R::SleepBiasIncreased))=="GPU_NATIVE_POWER_FENCE_V1 SLEEP_BIAS END_POWER");
+ assert(std::string(NativePowerMarker(R::ClockRegressed))=="GPU_NATIVE_POWER_FENCE_V1 CLOCK_UNKNOWN END_POWER");
+ assert(std::string(NativePowerMarker(R::Unavailable))=="GPU_NATIVE_POWER_FENCE_V1 CLOCK_UNKNOWN END_POWER");
+ try{throw NativePowerFenceError(R::SleepBiasIncreased);}catch(const NativePowerFenceError& e){
+  assert(e.observation==R::SleepBiasIncreased&&std::string(e.what())=="native Windows sleep bias increased");
+ }
+ try{throw NativePowerFenceError(R::ClockRegressed);}catch(const NativePowerFenceError& e){
+  assert(e.observation==R::ClockRegressed&&std::string(e.what())=="native Windows power-clock evidence unavailable or regressed");
+ }
+}
 int main(int argc,char**argv){
+ testNativePowerFence();
  testNativeDeviceLoss();
  testAdapterAffinity();
  assert(VbvBits(5000000,120)==83333);assert(VbvBits(32000000,60)==1066667);

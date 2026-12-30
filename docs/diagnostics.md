@@ -946,3 +946,67 @@ unregister/register or changing calibrated pose. Duplicate screen events
 remain no-ops. Host fixtures cover exact video-start gates and stale delivery
 epochs; physical lock/resume performance and phone-side video recovery have
 not been validated by these host tests.
+
+### N4: native Windows power-clock lifetime
+
+The native consumer brackets a read-only unbiased interrupt-time sample
+between biased uptime samples. The biased clock accounts for sleep/hibernate
+while the unbiased clock counts working time (see Microsoft's
+[interrupt time documentation](https://learn.microsoft.com/en-us/windows/desktop/SysInfo/interrupt-time)).
+A validated cumulative bias increase over the conservative 250 ms threshold
+is distinct from a regressing or unavailable clock; ordinary scheduling stalls
+and invalid wide samples alone are not reported as physical sleep. The original
+generation baseline is never silently rebased. A wide/unavailable read retries
+up to three times, then retires the native attempt as uncertain.
+
+Before key handoff, heartbeat, GPU completion processing and encoding output,
+the consumer checks that lifetime. On retirement it abandons the generation
+and retains only its exact claim cleanup; the launcher accepts the matching
+owned-child stderr pair and failed exit, ends the session rather than falling
+back or automatically rearming audio, and does not report DEVICE_REMOVED.
+This is a native-consumer fence, not a complete raw FFmpeg or system-wide power
+notification path. It neither requests system sleep nor forces a wake, and
+does not establish any exact suspend timestamp or power-state attribution.
+Host tests exercise synthetic clock samples and a real read-only awake clock
+probe; no physical sleep/resume or live GPU/decoder recovery is tested.
+
+The Windows launcher additionally owns a session-wide read-only clock fence
+(Session_Power_Fence.cs) initialized only after acquiring the session mutex,
+before any phone/IMU/audio ownership or encoder start. It uses the same
+bracket, threshold, and original baseline as the native consumer, and checks
+the lifetime before new commands, lease renewal, audio heartbeat, start and
+each raw/native stream monitoring loop. The raw FFmpeg path is therefore
+retired by the owning launcher too; no new encoder or audio lease is armed.
+Terminal cleanup suppresses renewal but uses the original exact tokens and
+known successful ADB-forward receipts for STOP/UNBIND/removal. A bounded
+forward-create transaction is allowed to return its ACK before the check so
+ownership is not lost during cleanup. The managed helper is included in the
+portable PC payload manifest and exact updater whitelist. Host tests use a
+synthetic clock transition during an isolated mock raw stream, not a physical
+Windows power event. Already submitted native/OS work cannot be recalled;
+the launcher policy neither wakes the system nor changes power settings.
+
+### U5: owned peer retirement observation before encoder replacement
+
+Modern clients advertise VIDEO_IDLE_V1=1. The selected PC can query
+PC_VIDEO_IDLE with its exact live PC tracking token over the existing TCP
+lease channel. This is read-only and does not renew the token, change codec,
+close a socket, reset a decoder, arm audio, or stop independent manual
+tracking. Invalid, foreign, expired, regressing and manual ownership is
+denied. The Activity's current VideoWorker observes its actual listener and
+accept/EOF barrier: BUSY on accept, IDLE only after socket retirement and
+the synchronous EOF handoff is drained, UNKNOWN for an unavailable,
+cancelled, replaced or uncertain worker. IDLE is an observation, not a
+reservation against another client's future accept or proof of rendering.
+
+After an owned encoder has exited and its cleanup completed, the launcher
+waits at most 2.5 seconds before starting its replacement, requiring a fresh
+matching IDLE response on a modern, explicitly supported owned session.
+BUSY/UNKNOWN wait within the bound; refusal, malformed evidence or deadline
+stop that session rather than resetting the phone remotely. Exact normal
+lease renewal and the power lifetime fence remain independent. Old clients,
+manual tracking and initial starts retain their existing behavior. Once
+support is observed it is not silently downgraded on later missing status
+fields. Host tests use isolated mock transports and a deliberately blocked
+decoder EOF; no actual ADB EOF latency or physical decoder recovery is
+claimed.

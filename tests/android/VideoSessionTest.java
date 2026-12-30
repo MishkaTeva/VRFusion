@@ -1374,6 +1374,37 @@ public final class VideoSessionTest {
         check(!VideoSession.keepScreenAwake(true, requests.wanted(), false, false), "EOF/stale output may sleep");
     }
 
+    private static void peerIdleBarrierAfterActualEof() throws Exception {
+        VideoSession.PeerIdleBarrier idle=new VideoSession.PeerIdleBarrier();
+        check(idle.observed(false)==VideoSession.PeerIdleState.UNKNOWN,"unbound listener not ready");
+        idle.listenerReady();
+        check(idle.observed(false)==VideoSession.PeerIdleState.IDLE,"bound idle listener");
+        VideoSession.Gate gate=new VideoSession.Gate();
+        Fake worker=new Fake("idle",VideoSession.AVC,"release",log());
+        gate.start(worker);
+        await(worker.receiving,"owned receiver");
+        idle.accepted();
+        await(worker.send(VideoSession.CONNECT).done,"peer connected");
+        Chunk eof=worker.send(VideoSession.EOF);
+        await(worker.held,"old decoder close stalled");
+        check(idle.observed(false)==VideoSession.PeerIdleState.BUSY,"socket EOF not decoder retirement");
+        worker.resume.countDown();
+        await(eof.done,"old codec retired and EOF drained");
+        idle.retired(true,true);
+        check(idle.observed(false)==VideoSession.PeerIdleState.IDLE,"confirmed EOF barrier");
+        idle.accepted();
+        idle.retired(false,true);
+        check(idle.observed(false)==VideoSession.PeerIdleState.UNKNOWN,"uncertain EOF cannot publish idle");
+        idle.retired(true,false);
+        check(idle.observed(false)==VideoSession.PeerIdleState.UNKNOWN,"closed listener cannot publish idle");
+        idle.listenerReady();
+        check(idle.observed(true)==VideoSession.PeerIdleState.UNKNOWN,"stopped owner revokes idle");
+        idle.unavailable();
+        check(idle.observed(false)==VideoSession.PeerIdleState.UNKNOWN,"listener retired");
+        gate.stop(worker);
+        await(worker.rxExit,"retired receiver");
+    }
+
     private static void lifecycleVideoStartScope() {
         for(int bits=0;bits<64;bits++){
             boolean current=(bits&1)!=0,resumed=(bits&2)!=0,interactive=(bits&4)!=0;
@@ -1487,6 +1518,7 @@ public final class VideoSessionTest {
                 brightness();
                 keepScreenAwake();
                 lifecycleVideoStartScope();
+                peerIdleBarrierAfterActualEof();
                 playback();
                 doubleBuffer(false);
                 doubleBuffer(true);

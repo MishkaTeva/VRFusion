@@ -34,7 +34,7 @@ BINARIES = {
 }
 ROOT_FILES = {
     "LICENSE", "README.md", "Start_VR_Session.bat", "Start_VR_Session.ps1",
-    "Stop_VR_Session.bat", "SteamVR_Render_Cap.ps1",
+    "Stop_VR_Session.bat", "Session_Power_Fence.cs", "SteamVR_Render_Cap.ps1",
     "SteamVR_Render_Cap_Watchdog.ps1", "SteamVR_Render_Settings.cs",
     "Video_Frame_Marker.cs", "VRFusion_Control_Center.bat",
     "VRFusion_Control_Center.py", VERSION_FILE, "driver_vrfusion/driver.vrdrivermanifest",

@@ -3919,6 +3919,19 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     static String getPreferredVideoMime() { return videoPreference().mime; }
     static boolean remoteHdr10PlusRequested() { return videoPreference().hdr10Plus; }
     static DolbyP81Config remoteDoviP81() { return videoPreference().dovi; }
+    // TCP read-only observation. A retired or replaced Activity/worker cannot
+    // authorize an encoder restart, regardless of its prior IDLE receipt.
+    static VideoSession.PeerIdleState videoPeerIdleState(){
+        MainActivity activity=activeMainActivity;
+        VideoWorker worker=activity==null?null:activity.videoWorker;
+        if(worker==null||worker.stopped()||!VIDEO_REQUESTS.wanted()||VIDEO.isQuarantined())
+            return VideoSession.PeerIdleState.UNKNOWN;
+        VideoSession.PeerIdleState state=worker.peerIdleState();
+        return activeMainActivity==activity&&activity.videoWorker==worker&&!worker.stopped()
+            &&VIDEO_REQUESTS.wanted()&&!VIDEO.isQuarantined()&&worker.peerIdleState()==state
+            ?state:VideoSession.PeerIdleState.UNKNOWN;
+    }
+
     static String decoderActivityStatus(long now) {
         MainActivity activity=activeMainActivity;
         VideoWorker worker=activity==null?null:activity.videoWorker;

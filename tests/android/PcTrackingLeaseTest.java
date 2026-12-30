@@ -46,8 +46,32 @@ public final class PcTrackingLeaseTest {
         equal(true,order.finish(next));equal(24,order.latestStartId());
     }
 
+    private static void readOnlyAuthorityAndClockBounds(){
+        PcTrackingLease lease=new PcTrackingLease();
+        equal(PcTrackingLease.Claim.INVALID,lease.claim(A,true,-1));
+        equal(PcTrackingLease.Claim.INVALID,lease.claim(A,true,Long.MAX_VALUE));
+        equal(PcTrackingLease.Claim.OWNED,lease.claim(A,true,100));
+        equal(false,lease.liveOwner(A,99));
+        equal(false,lease.liveOwner(B,100));
+        equal(PcTrackingLease.Status.OWNED,lease.renew(A,110));
+        equal(false,lease.liveOwner(A,109));
+        equal(PcTrackingLease.Status.EXPIRED,lease.renew(A,109));
+        equal(PcTrackingLease.Claim.CONFLICT,lease.claim(A,true,109));
+        equal(true,lease.liveOwner(A,110+PcTrackingLease.TTL_MS-1));
+        equal(false,lease.liveOwner(A,110+PcTrackingLease.TTL_MS)); // read does not renew
+        equal(PcTrackingLease.Status.STALE,lease.release(B));
+        equal(PcTrackingLease.Status.STOPPED,lease.release(A));
+        equal(PcTrackingLease.Claim.OWNED,lease.claim(B,true,20000));
+        equal(false,lease.liveOwner(A,20001));
+        lease.manualStart();
+        equal(false,lease.liveOwner(B,20001)); // manual/borrowed tracker has no PC authority
+        equal(PcTrackingLease.Claim.MANUAL,lease.claim(A,true,20001));
+        equal(false,lease.liveOwner(A,20002));
+    }
+
     public static void main(String[] args) {
         rejectedActions();
+        readOnlyAuthorityAndClockBounds();
         PcTrackingLease lease = new PcTrackingLease();
         equal(PcTrackingLease.Claim.INVALID, lease.claim("bad", true, 0));
         equal(PcTrackingLease.Claim.OWNED, lease.claim(A, true, 0));

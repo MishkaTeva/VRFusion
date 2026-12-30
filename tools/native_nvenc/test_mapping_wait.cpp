@@ -1,6 +1,7 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include "mapping_wait.h"
+#include "native_power_fence.h"
 #include <cassert>
 #include <atomic>
 #include <cwchar>
@@ -18,6 +19,13 @@ struct Writer {
 static std::wstring name(const wchar_t* suffix){return L"Local\\VRFusionMappingWait_"+std::to_wstring(GetCurrentProcessId())+L"_"+suffix;}
 static void noCancel(){} static void noNote(const std::string&){}
 int main(){
+ // Read-only Windows clock sampling; thread sleep is ordinary awake time,
+ // not a request for the OS to sleep or an actual suspend/resume test.
+ NativePowerFence power;
+ assert(CheckNativePowerFence(power)==NativePowerObservation::Stable);
+ std::this_thread::sleep_for(350ms);
+ assert(CheckNativePowerFence(power)==NativePowerObservation::Stable);
+
  // A contender may have observed READY/owner=0 before the first reader
  // claimed and activated. Its delayed CAS must still fail during/after teardown.
  State claim{};claim.generation=7;claim.producerPid=41;Store32(&claim.status,kReady);

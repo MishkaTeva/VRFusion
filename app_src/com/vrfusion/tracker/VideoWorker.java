@@ -38,6 +38,8 @@ final class VideoWorker extends VideoSession {
         }
     }
     private volatile PeerTransport activeTransport;
+    private final PeerIdleBarrier peerIdleBarrier=new PeerIdleBarrier();
+    PeerIdleState peerIdleState(){return peerIdleBarrier.observed(stopped());}
     private long rendered;
     private DolbyP81Config peerDoviP81;
     volatile boolean doviDecoderStarted;
@@ -104,7 +106,7 @@ final class VideoWorker extends VideoSession {
 
     private SocketChannel acceptNoticePeer(ServerSocketChannel listener) throws IOException {
         SocketChannel client=listener.accept();
-        if (client!=null) acceptedPeerLifetime=new Object();
+        if (client!=null) {peerIdleBarrier.accepted();acceptedPeerLifetime=new Object();}
         return client;
     }
 
@@ -117,6 +119,7 @@ final class VideoWorker extends VideoSession {
                 if (stopped()) return;
                 listener.socket().setReuseAddress(true);
                 listener.bind(new InetSocketAddress(port));
+                peerIdleBarrier.listenerReady();
                 Log.i(TAG, "TCP Video Server listening on port " + port + " (USB/Wi-Fi)");
                 while (!stopped()) {
                     boolean announced = false;
@@ -208,14 +211,20 @@ final class VideoWorker extends VideoSession {
                         statsPeer=null;
                         currentStats=null;
                         lastPacketTime = 0;
-                        if (announced && !stopped()) deliver(EOF);
+                        // This finally runs after try-with-resources closed the
+                        // accepted socket. Do not advertise IDLE before the
+                        // synchronous decoder EOF handoff confirms retirement.
+                        boolean drained=!announced&&!stopped();
+                        if(announced&&!stopped())drained=deliver(EOF);
+                        peerIdleBarrier.retired(drained&&!stopped(),listener.isOpen());
                     }
                 }
             } catch (IOException e) {
+                peerIdleBarrier.unavailable();
                 if (stopped()) return;
                 error("TCP listener (retry in 500ms)", e);
                 Thread.sleep(500);
-            }
+            } finally {peerIdleBarrier.unavailable();}
         }
     }
 

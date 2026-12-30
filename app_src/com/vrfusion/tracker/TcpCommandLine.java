@@ -69,7 +69,8 @@ final class TcpCommandLine {
             start+=4;
             while(start<command.length()&&command.charAt(start)<=' ')start++;
         }
-        return command.regionMatches(true,start,"PC_RENEW",0,8)||command.regionMatches(true,start,"PC_STOP",0,7);
+        return command.regionMatches(true,start,"PC_RENEW",0,8)||command.regionMatches(true,start,"PC_STOP",0,7)
+                ||command.regionMatches(true,start,"PC_VIDEO_IDLE",0,13);
     }
 
     // Keep the accepted wire grammar unchanged. The more conservative classifier
@@ -166,7 +167,7 @@ final class TcpCommandLine {
     }
 
     static boolean routesLease(String command) {
-        return command.startsWith("PC_RENEW")||command.startsWith("PC_STOP");
+        return command.startsWith("PC_RENEW")||command.startsWith("PC_STOP")||command.startsWith("PC_VIDEO_IDLE");
     }
 
     static boolean terminalStop(String command) {

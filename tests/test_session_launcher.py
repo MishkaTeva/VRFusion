@@ -20,6 +20,7 @@ import zlib
 PWSH = os.environ.get("PWSH") or shutil.which("pwsh") or shutil.which("powershell")
 LAUNCHER = Path(__file__).resolve().parents[1] / "Start_VR_Session.ps1"
 MARKER = LAUNCHER.with_name("Video_Frame_Marker.cs")
+POWER_FENCE = LAUNCHER.with_name("Session_Power_Fence.cs")
 DIAG_NONCE = "0123456789abcdef0123456789abcdef"
 DIAG_ENV = "VRFUSION_UI_DIAG_NONCE"
 
@@ -183,6 +184,10 @@ class FakeDisplayPeer:
         self.pc_renew_ack_limit = None
         self.pc_renew_acks = 0
         self.pc_renew_replies = []  # exact synthetic transition replies, before normal policy
+        self.video_idle_supported = False
+        self.video_idle_replies = []
+        self.video_idle_default = b"IDLE"
+        self.video_idle_commands = []
         self.codec_intent_supported = True
         self.codec_intent_requested = False
         self.codec_intent_accept = True
@@ -218,6 +223,14 @@ class FakeDisplayPeer:
                     if not chunk:
                         break
                     request += chunk
+                if request.startswith(b"PC_VIDEO_IDLE "):
+                    command, sep, token = request.rstrip(b"\r\n").partition(b" ")
+                    self.video_idle_commands.append((command,token))
+                    if self.video_idle_supported:
+                        state = b"DENIED" if self.pc_manual or token!=self.pc_token else (self.video_idle_replies.pop(0) if self.video_idle_replies else self.video_idle_default)
+                        try:client.sendall(b"PC_VIDEO_IDLE:"+state+b"\n")
+                        except OSError:pass
+                        continue
                 if request.startswith((b"PC_RENEW ", b"PC_STOP ")):
                     import re
                     command, sep, token = request.rstrip(b"\r\n").partition(b" ")
@@ -271,6 +284,8 @@ class FakeDisplayPeer:
                     response=response.rstrip(b"\r\n")+self.dimensions+b"\n"
                 if response is not None and self.pc_lease_supported and response.startswith(b"STAT:"):
                     response=response.rstrip(b"\r\n")+b";PC_SESSION_V1=1\n"
+                if response is not None and self.video_idle_supported and response.startswith(b"STAT:"):
+                    response=response.rstrip(b"\r\n")+b";VIDEO_IDLE_V1=1\n"
                 if response is not None and self.codec_intent_supported and response.startswith(b"STAT:"):
                     response = response.rstrip(b"\r\n") + b";HDR10PLUS_AU=1;HDR10PLUS_REQUESTED=" + (b"1" if self.codec_intent_requested else b"0") + b"\n"
                 if response is not None and self.dovi_history_path is not None and response.startswith(b"STAT:"):
@@ -382,6 +397,84 @@ Write-Output 'PASS'
                                 env=env, capture_output=True, text=True, timeout=30)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("PASS", result.stdout)
+
+    def test_power_fence_requires_exact_pair_and_failed_exit(self):
+        code = r"""
+$ErrorActionPreference='Stop'
+$tokens=$null;$errors=$null
+$ast=[System.Management.Automation.Language.Parser]::ParseFile($env:VRF_TEST_LAUNCHER,[ref]$tokens,[ref]$errors)
+if($errors.Count){throw 'launcher parse failed'}
+foreach($name in 'New-NativePowerEvidence','Read-NativePowerEvidence','Get-NativePowerEvidence'){
+    $node=$ast.Find({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name},$true)
+    if(!$node){throw 'function missing'}
+    . ([scriptblock]::Create($node.Extent.Text))
+}
+$m='GPU_NATIVE_POWER_FENCE_V1 SLEEP_BIAS END_POWER'
+$mc='GPU_NATIVE_POWER_FENCE_V1 CLOCK_UNKNOWN END_POWER'
+$r='GPU_NATIVE_FAILED: native Windows sleep bias increased'
+$rc='GPU_NATIVE_FAILED: native Windows power-clock evidence unavailable or regressed'
+function Expect($lines,$exited,$exitCode,$expected){
+    $e=New-NativePowerEvidence
+    foreach($line in $lines){Read-NativePowerEvidence $e $line}
+    if((Get-NativePowerEvidence $e $exited $exitCode) -ne $expected){throw 'power evidence diverged'}
+}
+Expect @($m,$r) $true 1 'SLEEP_BIAS'
+Expect @($mc,$rc) $true 1 'CLOCK_UNKNOWN'
+Expect @($m,$rc) $true 1 ''
+Expect @($mc,$r) $true 1 ''
+Expect @($m) $true 1 ''
+Expect @($r) $true 1 ''
+Expect @($m,$r,$m) $true 1 ''
+Expect @($m,$r,$r) $true 1 ''
+Expect @($m,'GPU_NATIVE_FAILED: NVENC completion timeout') $true 1 ''
+Expect @('GPU_NATIVE_POWER_FENCE_V1 SLEEP_BIAS END_POWER extra',$r) $true 1 ''
+Expect @($m,$r) $false 1 ''
+Expect @($m,$r) $true 0 ''
+Write-Output 'PASS'
+"""
+        env = dict(os.environ, VRF_TEST_LAUNCHER=str(LAUNCHER))
+        result = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-Command", code],
+                                env=env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("PASS", result.stdout)
+
+    def test_managed_session_power_fence_synthetic_and_awake_clock(self):
+        code = r"""
+$ErrorActionPreference='Stop'
+Add-Type -Path $env:VRF_TEST_POWER
+function Expect($actual,$expected){if($actual.ToString() -cne $expected){throw "power fence: expected $expected got $actual"}}
+$f=[VrfusionSessionPowerFence]::new()
+Expect ($f.Observe(1000,900,1002,$true)) Stable
+Expect ($f.Observe(2000,1900,2002,$true)) Stable
+Expect ($f.Observe(3000,0,3200,$true)) Unavailable
+Expect ($f.Observe(3001,2900,3002,$false)) Unavailable
+Expect ($f.Observe(3001,2900,3002,$true)) Stable
+Expect ($f.Observe(4000,3648,4002,$true)) Stable
+Expect ($f.Observe(5000,4647,5002,$true)) SleepBiasIncreased
+Expect ($f.Observe(6000,5900,6002,$true)) SleepBiasIncreased
+$f=[VrfusionSessionPowerFence]::new()
+Expect ($f.Observe(1000,990,1002,$true)) Stable
+Expect ($f.Observe(1001,991,1002,$true)) ClockRegressed
+$f=[VrfusionSessionPowerFence]::new()
+Expect ($f.Observe(1000,990,1001,$true)) Stable
+Expect ($f.Observe(1002,989,1003,$true)) ClockRegressed
+$f=[VrfusionSessionPowerFence]::new()
+Expect ($f.Observe(10,1000,11,$true)) Unavailable
+Expect ($f.Observe(2000,1800,2001,$true)) Stable
+Expect ($f.Observe(3000,2800,3001,$true)) Stable
+if([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
+    $f=[VrfusionSessionPowerFence]::new()
+    Expect ($f.Check()) Stable
+    Start-Sleep -Milliseconds 350
+    Expect ($f.Check()) Stable
+}
+Write-Output 'PASS'
+"""
+        env=dict(os.environ,VRF_TEST_POWER=str(POWER_FENCE))
+        result=subprocess.run([PWSH,"-NoProfile","-NonInteractive","-Command",code],
+                              env=env,capture_output=True,text=True,timeout=30)
+        self.assertEqual(result.returncode,0,result.stderr)
+        self.assertIn("PASS",result.stdout)
 
     def test_exact_native_stdout_parser(self):
         # Extract only the two actual function definitions, never source/execute launcher.
@@ -697,9 +790,10 @@ try {
 param([string]$Launcher)
 $ErrorActionPreference='Stop'
 $ast=[System.Management.Automation.Language.Parser]::ParseFile($Launcher,[ref]$null,[ref]$null)
-foreach($n in $ast.FindAll({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in @('Update-PhoneTrackingLease','Throw-PhoneTrackingLeaseLost')},$true)) {
+foreach($n in $ast.FindAll({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in @('Update-PhoneTrackingLease','Throw-PhoneTrackingLeaseLost','Assert-SessionPowerLifetime')},$true)) {
     . ([scriptblock]::Create($n.Extent.Text))
 }
+$script:sessionPowerFence=$null;$script:sessionPowerCleanup=$false
 function Test-Cancelled { return $false }
 $script:calls=0;$script:response='OWNED';$script:completeAt=0L
 function Invoke-PhoneTrackingLeaseCommand($Lease,$Verb) {
@@ -743,9 +837,10 @@ if($lease.LastAck -ne 2700 -or $lease.UnknownRenewals -ne 0){throw 'fresh exact 
 param([string]$Launcher)
 $ErrorActionPreference='Stop'
 $ast=[System.Management.Automation.Language.Parser]::ParseFile($Launcher,[ref]$null,[ref]$null)
-foreach($n in $ast.FindAll({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Update-ImuSession'},$true)) {
+foreach($n in $ast.FindAll({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in @('Update-ImuSession','Assert-SessionPowerLifetime')},$true)) {
     . ([scriptblock]::Create($n.Extent.Text))
 }
+$script:sessionPowerFence=$null;$script:sessionPowerCleanup=$false
 function Test-Cancelled { return $false }
 $script:calls=0;$script:completeAt=0L;$script:response='timeout'
 function Invoke-ImuSessionCommand($Command,$Expected) {
@@ -838,9 +933,10 @@ if(!$failed -or !$p.Killed -or !$p.Disposed -or (Test-Path $stop)){throw 'lease 
 param([string]$Launcher)
 $ErrorActionPreference='Stop'
 $ast=[System.Management.Automation.Language.Parser]::ParseFile($Launcher,[ref]$null,[ref]$null)
-foreach($n in $ast.FindAll({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in @('Test-CaptureClockRequest','Test-CaptureClockLine','Get-TimedCaptureClockFields','Clear-CaptureClockUiReport','Write-CaptureClockUiReport','Update-PcAudioBridge')},$true)) {
+foreach($n in $ast.FindAll({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in @('Test-CaptureClockRequest','Test-CaptureClockLine','Get-TimedCaptureClockFields','Clear-CaptureClockUiReport','Write-CaptureClockUiReport','Update-PcAudioBridge','Assert-SessionPowerLifetime')},$true)) {
     . ([scriptblock]::Create($n.Extent.Text))
 }
+$script:sessionPowerFence=$null;$script:sessionPowerCleanup=$false
 if (!(Test-CaptureClockRequest $false '' $true 'render' $true)){throw 'default behavior changed'}
 if (!(Test-CaptureClockRequest $true 'playback' $false '' $false)){throw 'valid opt-in rejected'}
 foreach($case in @(@('',$false,'',$false),@(' ',$false,'',$false),@('playback',$true,'',$false),@('playback',$false,'render',$false),@('playback',$false,'',$true))){
@@ -894,9 +990,10 @@ if($script:printed.Count -ne 1 -or $script:printed[0] -cne $status){throw 'ordin
 param([string]$Launcher,[string]$Nonce)
 $ErrorActionPreference='Stop'
 $ast=[System.Management.Automation.Language.Parser]::ParseFile($Launcher,[ref]$null,[ref]$null)
-foreach($n in $ast.FindAll({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in @('Test-CaptureClockLine','Get-TimedCaptureClockFields','Clear-CaptureClockUiReport','Write-CaptureClockUiReport','Update-PcAudioBridge','Stop-PcAudioBridge')},$true)) {
+foreach($n in $ast.FindAll({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in @('Test-CaptureClockLine','Get-TimedCaptureClockFields','Clear-CaptureClockUiReport','Write-CaptureClockUiReport','Update-PcAudioBridge','Stop-PcAudioBridge','Assert-SessionPowerLifetime')},$true)) {
     . ([scriptblock]::Create($n.Extent.Text))
 }
+$script:sessionPowerFence=$null;$script:sessionPowerCleanup=$false
 $script:uiDiagnosticNonce=$Nonce
 $script:cancelled=$false
 $script:legacyPrinted=@()
@@ -1567,6 +1664,12 @@ public class MockNative {
         if (File.ReadAllText(Path.Combine(root,"native-mode")) == "networkfail-lookalike") {
             Console.Error.WriteLine("connect SO_ERROR unexpected context"); return 1;
         }
+        if (File.ReadAllText(Path.Combine(root,"native-mode")) == "power-fence") {
+            Console.WriteLine("GPU_NATIVE_ACTIVE generation=1 producer=1 epoch=2");
+            Console.Error.WriteLine("GPU_NATIVE_POWER_FENCE_V1 SLEEP_BIAS END_POWER");
+            Console.Error.WriteLine("GPU_NATIVE_FAILED: native Windows sleep bias increased");
+            return 1;
+        }
         if (File.ReadAllText(Path.Combine(root,"native-mode")) == "device-loss") {
             Console.WriteLine("GPU_NATIVE_ACTIVE generation=1 producer=1 epoch=2");
             Console.Error.WriteLine("GPU_NATIVE_DEVICE_LOSS_V1 202 END_DEVICE");
@@ -1704,6 +1807,7 @@ class WindowsStop(unittest.TestCase):
         self.imu = FakeImuDriver()
         self.addCleanup(self.imu.close)
         self.launcher.write_text(LAUNCHER.read_text(encoding='utf-8').replace('$statusAddress = $PhoneAddress', "$statusAddress = '127.0.0.1'").replace('$statusPort = 9552', f'$statusPort = {self.display.port}').replace('$imuDriverPort = 9555', f'$imuDriverPort = {self.imu.port}'), encoding='utf-8')
+        shutil.copyfile(POWER_FENCE,self.root/POWER_FENCE.name)
         shutil.copyfile(LAUNCHER.with_name(self.bat.name), self.bat)
         # Production runtime API is tested independently. The launcher's
         # exact lifecycle uses this isolated fixture instead of live SteamVR.
@@ -2441,6 +2545,138 @@ function Stop-VrfusionRenderCapLease($Lease) {
         assert_diagnostic(self,output,202)
         self.assertTrue((self.root/"native.history").exists())
         self.assertFalse((self.root/"encoder.history").exists(),output)
+
+    def test_native_power_fence_stops_without_fallback_or_gpu_diagnosis(self):
+        self.install_adb_fixture("usb")
+        self.install_native_fixture("power-fence")
+        self.display.set_rate("120")
+        launcher=self.start(diagnostic_nonce=DIAG_NONCE)
+        output=launcher.communicate(timeout=30)[0]
+        self.assertEqual(launcher.returncode,1,output)
+        assert_diagnostic(self,output)  # not DEVICE_REMOVED
+        self.assertTrue((self.root/"native.history").exists())
+        self.assertFalse((self.root/"encoder.history").exists(),output)
+
+    def arm_fixture_power_transition(self):
+        # Only the isolated fixture replaces the actual observation; no production
+        # environment hook, device sleep, SteamVR or audio capture is involved.
+        source=self.launcher.read_text(encoding="utf-8")
+        boundary="$observation=$script:sessionPowerFence.Check()"
+        self.assertEqual(source.count(boundary),1)
+        self.launcher.write_text(source.replace(boundary,
+            "if (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'fixture-power-retired')) { "
+            "$observation=[VrfusionSessionPowerObservation]::SleepBiasIncreased } else { "+boundary+" }"),encoding="utf-8")
+
+    def test_power_transition_during_forward_creation_removes_only_acknowledged_port(self):
+        self.install_adb_fixture("slow-forward")
+        self.arm_fixture_power_transition()
+        launcher=self.start(diagnostic_nonce=DIAG_NONCE)
+        marker=self.root/"forward-started"
+        deadline=time.monotonic()+15
+        while not marker.exists() and time.monotonic()<deadline and launcher.poll() is None:time.sleep(.03)
+        self.assertTrue(marker.exists())
+        (self.root/"fixture-power-retired").touch()
+        output=launcher.communicate(timeout=15)[0]
+        self.assertEqual(launcher.returncode,1,output)
+        self.assertIn("Windowssleepbiasincreased","".join(output.split()))
+        assert_diagnostic(self,output)
+        self.assertFalse((self.root/"encoder.history").exists())
+        self.assertFalse(self.display.pc_lease_commands)
+        self.assertFalse(self.imu.requests)
+        rows=(self.root/"adb-args").read_text().splitlines()
+        self.assertEqual([row for row in rows if "|forward|" in row],[
+            "-s|MockUSB|forward|--no-rebind|tcp:6004|tcp:6004",
+            "-s|MockUSB|forward|--remove|tcp:6004",
+        ])
+
+    def test_raw_session_power_fence_retires_owned_video_audio_and_leases(self):
+        self.install_audio_fixture()
+        self.arm_fixture_power_transition()
+        launcher=self.start(diagnostic_nonce=DIAG_NONCE)
+        rows=self.wait_encoder_history(launcher,1)
+        encoder_exited=self.encoder_handle(int(rows[0][0]))
+        bind=[r.split() for r in self.imu.requests if r.startswith("BIND_IMU_SESSION ")]
+        self.assertEqual(len(bind),1)
+        token=self.display.pc_token
+        self.assertIsNotNone(token)
+        (self.root/"fixture-power-retired").touch()
+        output=launcher.communicate(timeout=30)[0]
+        self.assertEqual(launcher.returncode,1,output)
+        self.assertIn("Windowssleepbiasincreased","".join(output.split()))
+        assert_diagnostic(self,output)  # not GPU device loss
+        self.assertTrue(encoder_exited(1000))
+        self.assertEqual(len((self.root/"encoder.history").read_text().splitlines()),1)
+        self.assertEqual(len((self.root/"audio.history").read_text().splitlines()),1)
+        self.assertIn((b"PC_STOP",token),self.display.pc_lease_commands)
+        self.assertIsNone(self.display.pc_token)
+        self.assertIn("UNBIND_IMU_SESSION "+bind[0][2],self.imu.requests)
+        self.assertIsNone(self.imu.bound)
+        adb=(self.root/"adb-args").read_text().splitlines()
+        for port in (6004,9552,6005):
+            self.assertIn(f"-s|MockUSB|forward|--remove|tcp:{port}",adb)
+
+    def test_owned_video_restart_waits_for_exact_readonly_idle(self):
+        self.install_adb_fixture("usb")
+        self.display.video_idle_supported=True
+        self.display.video_idle_default=b"BUSY"
+        self.display.set_rate("60")
+        launcher=self.start()
+        self.wait_encoder_history(launcher,1)
+        token=self.display.pc_token
+        self.assertIsNotNone(token)
+        self.display.set_rate("90")
+        deadline=time.monotonic()+10
+        while not self.display.video_idle_commands and time.monotonic()<deadline and launcher.poll() is None:time.sleep(.03)
+        self.assertTrue(self.display.video_idle_commands)
+        self.assertEqual(len((self.root/"encoder.history").read_text().splitlines()),1)
+        self.display.video_idle_default=b"IDLE"
+        self.wait_encoder_history(launcher,2)
+        self.assertTrue(all(c==b"PC_VIDEO_IDLE" and t==token for c,t in self.display.video_idle_commands))
+        stopped=self.stop()
+        self.assertEqual(stopped.returncode,0,(stopped.stdout,stopped.stderr))
+        self.assertEqual(launcher.wait(timeout=5),0)
+
+    def test_owned_video_restart_refused_does_not_launch_replacement(self):
+        self.install_adb_fixture("usb")
+        self.display.video_idle_supported=True
+        self.display.video_idle_default=b"DENIED"
+        self.display.set_rate("60")
+        launcher=self.start()
+        self.wait_encoder_history(launcher,1)
+        self.display.set_rate("90")
+        output=launcher.communicate(timeout=20)[0]
+        self.assertEqual(launcher.returncode,1,output)
+        self.assertEqual(len((self.root/"encoder.history").read_text().splitlines()),1)
+        self.assertTrue(self.display.video_idle_commands)
+        self.assertIsNone(self.display.pc_token)
+
+    def test_owned_video_restart_busy_deadline_stops_without_replacement(self):
+        self.install_adb_fixture("usb")
+        self.display.video_idle_supported=True
+        self.display.video_idle_default=b"BUSY"
+        self.display.set_rate("60")
+        launcher=self.start()
+        self.wait_encoder_history(launcher,1)
+        self.display.set_rate("90")
+        output=launcher.communicate(timeout=20)[0]
+        self.assertEqual(launcher.returncode,1,output)
+        self.assertEqual(len((self.root/"encoder.history").read_text().splitlines()),1)
+        self.assertGreaterEqual(len(self.display.video_idle_commands),2)
+        self.assertIsNone(self.display.pc_token)
+
+    def test_manual_video_restart_does_not_query_owned_barrier(self):
+        self.install_adb_fixture("usb")
+        self.display.pc_manual=True
+        self.display.video_idle_supported=True
+        self.display.set_rate("60")
+        launcher=self.start()
+        self.wait_encoder_history(launcher,1)
+        self.display.set_rate("90")
+        self.wait_encoder_history(launcher,2)
+        self.assertFalse(self.display.video_idle_commands)
+        stopped=self.stop()
+        self.assertEqual(stopped.returncode,0,(stopped.stdout,stopped.stderr))
+        self.assertEqual(launcher.wait(timeout=5),0)
 
     def test_native_unsupported_falls_back_once_and_stays_raw(self):
         self.install_adb_fixture("usb")

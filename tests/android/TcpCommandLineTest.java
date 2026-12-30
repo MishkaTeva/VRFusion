@@ -114,6 +114,13 @@ public final class TcpCommandLineTest {
             try{pool.execute(()->{});throw new AssertionError("accepted over-capacity worker");}catch(RejectedExecutionException expected){}
         }finally{release.countDown();pool.shutdownNow();deadlines.shutdownNow();}
         equal(true,TcpCommandLine.isLeaseCommand("pc_renew fixture"));
+        equal(true,TcpCommandLine.isLeaseCommand("pc_video_idle fixture"));
+        equal(true,TcpCommandLine.isLeaseCommand("CMD:PC_VIDEO_IDLE malformed"));
+        equal(true,TcpCommandLine.routesLease("PC_VIDEO_IDLE fixture"));
+        equal(false,TcpCommandLine.routesLease("pc_video_idle fixture"));
+        equal(false,TcpCommandLine.routesRemote("PC_VIDEO_IDLE fixture"));
+        equal(false,TcpCommandLine.routesRemote("pc_video_idle fixture"));
+        equal(false,TcpCommandLine.terminalStop("PC_VIDEO_IDLE fixture"));
         equal(true,TcpCommandLine.isLeaseCommand("Pc_StOp fixture"));
         equal(true,TcpCommandLine.isLeaseCommand("PC_RENEWAL malformed"));
         equal(true,TcpCommandLine.isLeaseCommand("cmd: pc_renew fixture"));

@@ -25,6 +25,7 @@ foreach($node in $ast.FindAll({param($n) $n -is [System.Management.Automation.La
     . ([scriptblock]::Create($node.Extent.Text))
 }
 $script:cancelled=$false
+$script:sessionPowerFence=$null;$script:sessionPowerCleanup=$false
 function Test-Cancelled { return $script:cancelled }
 function Equal($Actual,$Expected,[string]$Why){
     if($Actual -cne $Expected){throw "$Why : expected '$Expected', got '$Actual'"}

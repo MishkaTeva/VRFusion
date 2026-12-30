@@ -26,6 +26,7 @@ driver_vrfusion/resources/input/vrfusion_hmd_profile.json
 driver_vrfusion/resources/input/vrfusion_tracker_profile.json
 LICENSE
 README.md
+Session_Power_Fence.cs
 Start_VR_Session.bat
 Start_VR_Session.ps1
 SteamVR_Render_Cap_Watchdog.ps1

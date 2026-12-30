@@ -29,6 +29,8 @@ if ($Stop -or $ResolveUi -or $OpenUi -or
     $uiDiagnosticNonce = $null
 }
 $script:uiDiagnosticCode = 0
+$script:sessionPowerFence=$null
+$script:sessionPowerCleanup=$false
 $root = $PSScriptRoot
 
 function Test-CaptureClockRequest([bool]$Enabled,[string]$Playback,[bool]$Mic,[string]$MicRender,[bool]$OtherMode) {
@@ -223,19 +225,22 @@ function Test-Cancelled {
 # expires a launcher-owned service after 15 seconds without renewal.
 function New-PhoneTrackingLease([string]$Address,[int]$Port) {
     return @{Address=$Address;Port=$Port;Token=[Guid]::NewGuid().ToString('N');Mode='Attempted';AudioRequested=$false;
-        Clock=[Diagnostics.Stopwatch]::StartNew();LastAck=0L;LastAttempt=-2000L;Phase="android-start";UnknownRenewals=0;ModernAdvertised=$false}
+        Clock=[Diagnostics.Stopwatch]::StartNew();LastAck=0L;LastAttempt=-2000L;Phase="android-start";UnknownRenewals=0;ModernAdvertised=$false;VideoIdleSupported=$false}
 }
 
 function Invoke-PhoneTrackingLeaseCommand($Lease,[ValidateSet('PC_RENEW','PC_STOP')][string]$Verb,
         [int]$TimeoutMs=700,[switch]$FinishOnStop) {
     if (!$Lease -or $Lease.Token -cnotmatch '^[0-9a-f]{32}$') { throw 'Invalid Android tracking lease.' }
     if (!$FinishOnStop -and (Test-Cancelled)) { return 'CANCELLED' }
+    if (!$FinishOnStop) { Assert-SessionPowerLifetime }
     $probe=New-RefreshProbe $Lease.Address $Lease.Port "$Verb $($Lease.Token)" -RequestTimeoutMs $TimeoutMs
     $clock=[Diagnostics.Stopwatch]::StartNew()
     try {
         while ($clock.ElapsedMilliseconds -lt ($TimeoutMs+150)) {
             if (!$FinishOnStop -and (Test-Cancelled)) { return 'CANCELLED' }
+            if (!$FinishOnStop) { Assert-SessionPowerLifetime }
             $reply=Poll-DisplayRefresh $probe
+            if (!$FinishOnStop) { Assert-SessionPowerLifetime }
             if ($reply -and $reply.SessionReply) { $Lease.ModernAdvertised=$true; return [string]$reply.SessionReply }
             if ($reply -and $reply.StatusReceived) {
                 if ($reply.PcLeaseAdvertised) { $Lease.ModernAdvertised=$true; return 'INVALID' }
@@ -288,7 +293,12 @@ function Confirm-PhoneTrackingLease($Lease) {
 # back to legacy or skip exact-token cleanup. Only the initial status stage
 # may re-confirm ownership; an already running legacy stream stops instead.
 function Observe-PhoneTrackingLeaseStatus($Lease,$Sample,[switch]$AllowInitialReconfirm) {
-    if (!$Lease -or !$Sample -or !($Sample.PcLeaseAdvertised -or $Sample.SessionReply)) { return }
+    if (!$Lease -or !$Sample) {return}
+    if ($Sample.VideoIdleAdvertised) {
+        if (!$Sample.VideoIdleSupported -and $Lease.Mode -eq 'Owned') {throw 'Selected phone advertised an invalid video-idle barrier.'}
+        if ($Sample.VideoIdleSupported) {$Lease.VideoIdleSupported=$true}
+    }
+    if (!($Sample.PcLeaseAdvertised -or $Sample.SessionReply)) { return }
     $Lease.ModernAdvertised=$true
     if ($Lease.Mode -eq 'Legacy') {
         $Lease.Mode='Unconfirmed'
@@ -313,8 +323,55 @@ function Confirm-PhoneTrackingLeaseForVideo($Lease,$Initial) {
     }
 }
 
+# Modern exact owned sessions can observe retirement of the previous video
+# peer without closing it remotely. Legacy/manual sessions retain the old path.
+function Wait-OwnedVideoIdle($Lease) {
+    if (!$Lease -or $Lease.Mode -ne 'Owned' -or !$Lease.VideoIdleSupported) {return $true}
+    $probe=New-RefreshProbe $Lease.Address $Lease.Port "PC_VIDEO_IDLE $($Lease.Token)" -RequestTimeoutMs 350
+    $clock=[Diagnostics.Stopwatch]::StartNew()
+    try {
+        while (!(Test-Cancelled) -and $clock.ElapsedMilliseconds -lt 2500) {
+            Update-ImuSession $imuSession
+            Update-PhoneTrackingLease $Lease
+            Update-PcAudioBridge $pcAudio
+            $reply=Poll-DisplayRefresh $probe
+            if ($reply -and $reply.VideoIdleReply -ceq 'IDLE' -and $clock.ElapsedMilliseconds -lt 2500) {
+                Assert-SessionPowerLifetime
+                return (!(Test-Cancelled))
+            }
+            if ($reply -and $reply.VideoIdleReply -cin @('DENIED','INVALID')) {
+                throw 'Selected owned video peer-readiness check was refused or invalid; not resuming the stream.'
+            }
+            Start-Sleep -Milliseconds 20
+        }
+        if (Test-Cancelled) {return $false}
+        throw 'Selected phone did not confirm prior video peer retirement in time; not resuming the stream.'
+    } finally {Close-RefreshProbe $probe}
+}
+
+function Initialize-SessionPowerLifetime {
+    if (!$isWindowsHost) {return}
+    if (!('VrfusionSessionPowerFence' -as [type])) {
+        Add-Type -Path (Join-Path $root 'Session_Power_Fence.cs')
+    }
+    $script:sessionPowerFence=[VrfusionSessionPowerFence]::new()
+    Assert-SessionPowerLifetime
+}
+
+function Assert-SessionPowerLifetime {
+    if (!$script:sessionPowerFence -or $script:sessionPowerCleanup -or (Test-Cancelled)) {return}
+    $observation=$script:sessionPowerFence.Check()
+    if ($observation -eq [VrfusionSessionPowerObservation]::Stable) {return}
+    if ($observation -eq [VrfusionSessionPowerObservation]::SleepBiasIncreased) {
+        throw [System.OperationCanceledException]::new('Windows sleep bias increased. Session stopped; start a fresh session.')
+    }
+    throw [System.OperationCanceledException]::new('Windows power-clock evidence unavailable or regressed. Session stopped; start a fresh session.')
+}
+
 function Update-PhoneTrackingLease($Lease) {
-    if (!$Lease -or (Test-Cancelled)) { return }
+    if ($script:sessionPowerCleanup -or (Test-Cancelled)) { return }
+    Assert-SessionPowerLifetime
+    if (!$Lease) { return }
     # The independent manual sensor tracker is never claimed by this PC.
     # An explicitly requested audio offer has its own exact-token TTL even
     # when that sensor tracker is manual; only that offer needs renewal.
@@ -387,6 +444,7 @@ function Wait-AudioLeaseTask($Task,$Process,$Clock) {
 }
 
 function Start-PcAudioBridge([string]$Helper,[string]$Address,[string]$Playback,[bool]$Mic,[string]$MicRender,$TrackingLease,[bool]$CaptureClockEvidence=$false) {
+    Assert-SessionPowerLifetime
     if (!(Test-CaptureClockRequest $CaptureClockEvidence $Playback $Mic $MicRender $false)) { throw 'Capture clock evidence requires explicit playback only.' }
     if (!$TrackingLease -or $TrackingLease.Mode -notin @('Owned','Manual') -or $TrackingLease.Token -cnotmatch '^[0-9a-f]{32}$') {
         throw 'Audio requires an authenticated selected Android PC tracking lease. No microphone or PC audio started.'
@@ -502,8 +560,9 @@ function Write-CaptureClockUiReport($Audio,[string]$Stream,[string]$Line) {
 
 function Update-PcAudioBridge($Audio) {
     if (!$Audio) { return }
-    if (Test-Cancelled) { Clear-CaptureClockUiReport $Audio; return }
+    if ($script:sessionPowerCleanup -or (Test-Cancelled)) { Clear-CaptureClockUiReport $Audio; return }
     try {
+    Assert-SessionPowerLifetime
     foreach($stream in @('Out','Err')) {
         if (!$Audio[$stream] -or !$Audio[$stream].IsCompleted) { continue }
         $line=$Audio[$stream].GetAwaiter().GetResult()
@@ -531,6 +590,7 @@ function Update-PcAudioBridge($Audio) {
         }
     }
     if ($Audio.Process.HasExited) { throw "Requested audio bridge stopped ($($Audio.Process.ExitCode)). $($Audio.LastError) No automatic audio restart." }
+    Assert-SessionPowerLifetime
     [void]$Audio.Heartbeat.Set()
     } catch { Clear-CaptureClockUiReport $Audio; throw }
 }
@@ -639,6 +699,7 @@ function Get-AdbWifiAddress([string[]]$Lines) {
 # Fresh connected UDP sockets prevent accepting a previous request's reply.
 function Invoke-ImuSessionCommand([string]$Command,[string]$Expected,[int]$TimeoutMs=400,[switch]$FinishOnStop) {
     if (!$FinishOnStop -and (Test-Cancelled)) { return @{Cancelled=$true;Ok=$false;Reply=$null} }
+    if (!$FinishOnStop) { Assert-SessionPowerLifetime }
     $udp=$null; $pending=$null
     try {
         $udp=[Net.Sockets.UdpClient]::new([Net.Sockets.AddressFamily]::InterNetwork)
@@ -675,6 +736,7 @@ function Bind-ImuSession($Lease) {
         $Lease.Attempted=$true
         $result=Invoke-ImuSessionCommand "BIND_IMU_SESSION $($Lease.Address) $($Lease.Nonce)" 'OK:IMU_SESSION_BOUND'
         if ($result.Cancelled) { return }
+        Assert-SessionPowerLifetime
         if ($result.Ok) {
             $Lease.Bound=$true; $Lease.LastAck=$Lease.Clock.ElapsedMilliseconds
             Write-Host "IMU source bound to selected phone $($Lease.Address)."
@@ -693,7 +755,9 @@ function Bind-ImuSession($Lease) {
 }
 
 function Update-ImuSession($Lease) {
-    if (!$Lease -or !$Lease.Bound -or (Test-Cancelled)) { return }
+    if ($script:sessionPowerCleanup -or (Test-Cancelled)) {return}
+    Assert-SessionPowerLifetime
+    if (!$Lease -or !$Lease.Bound) { return }
     $elapsed=$Lease.Clock.ElapsedMilliseconds-$Lease.LastAck
     if ($elapsed -lt 1000) { return }
     # Driver TTL=6000ms. Never silently rebind after a stale/expired lease.
@@ -704,6 +768,7 @@ function Update-ImuSession($Lease) {
         if ($now-$Lease.LastAck -ge 5000) { throw [System.OperationCanceledException]::new('Selected IMU source lease expired or renewal became unsafe; stopping video session.') }
         $result=Invoke-ImuSessionCommand "RENEW_IMU_SESSION $($Lease.Nonce)" 'OK:IMU_SESSION_RENEWED'
         if ($result.Cancelled) { return }
+        Assert-SessionPowerLifetime
         $now=$Lease.Clock.ElapsedMilliseconds
         # Preserve a definitive rejection's existing error classification.
         if (!$result.Ok -and $null -ne $result.Reply) { break }
@@ -731,6 +796,7 @@ function Invoke-SessionAdb([string]$Executable, [string[]]$Arguments, [int]$Time
     if (!$FinishOnStop -and (Test-Cancelled)) {
         return [pscustomobject]@{ Code = 124; Lines = @(); Error = ''; Cancelled = $true }
     }
+    Assert-SessionPowerLifetime
     $psi = [Diagnostics.ProcessStartInfo]::new()
     $psi.FileName = $Executable
     # Windows PowerShell 5.1 lacks ArgumentList. Quote each native argument,
@@ -747,7 +813,10 @@ function Invoke-SessionAdb([string]$Executable, [string[]]$Arguments, [int]$Time
         $stdout = $client.StandardOutput.ReadToEndAsync()
         $stderr = $client.StandardError.ReadToEndAsync()
         while ($true) {
-            try { Update-ImuSession $imuSession; Update-PhoneTrackingLease $phoneTrackingLease; Update-PcAudioBridge $pcAudio } catch {
+            # A bounded forward create must first collect its ACK so cleanup
+            # knows exactly which mapping belongs to this session. No lease
+            # or power check interruption while that transaction finishes.
+            try { if (!$FinishOnStop) { Update-ImuSession $imuSession; Update-PhoneTrackingLease $phoneTrackingLease; Update-PcAudioBridge $pcAudio } } catch {
                 # A lease loss while waiting for an owned ADB/helper child
                 # must not leave that child running after the session aborts.
                 if (!$client.HasExited) {
@@ -1097,6 +1166,27 @@ function Get-NativeDeviceLossEvidence($Evidence,[bool]$Exited,[int]$ExitCode) {
     return ($Exited -and $ExitCode -eq 1 -and !$Evidence.Invalid -and $Evidence.Marker -and $Evidence.Reason)
 }
 
+# Separate from device-loss and network evidence. Clock uncertainty or an
+# increased sleep bias retires this native attempt; neither proves GPU removal.
+function New-NativePowerEvidence { return @{Marker='';Reason='';Invalid=$false} }
+function Read-NativePowerEvidence($Evidence,[string]$Line) {
+    if (!$Line) {return}
+    if ($Line.StartsWith('GPU_NATIVE_POWER_FENCE_', [StringComparison]::Ordinal)) {
+        if ($Evidence.Marker -or $Line -cnotmatch '^GPU_NATIVE_POWER_FENCE_V1 (SLEEP_BIAS|CLOCK_UNKNOWN) END_POWER\z') {$Evidence.Invalid=$true;return}
+        $Evidence.Marker=$Matches[1];return
+    }
+    if ($Line.StartsWith('GPU_NATIVE_FAILED:', [StringComparison]::Ordinal)) {
+        if ($Evidence.Reason) {$Evidence.Invalid=$true;return}
+        if ($Line -ceq 'GPU_NATIVE_FAILED: native Windows sleep bias increased') {$Evidence.Reason='SLEEP_BIAS'}
+        elseif ($Line -ceq 'GPU_NATIVE_FAILED: native Windows power-clock evidence unavailable or regressed') {$Evidence.Reason='CLOCK_UNKNOWN'}
+        else {$Evidence.Invalid=$true}
+    }
+}
+function Get-NativePowerEvidence($Evidence,[bool]$Exited,[int]$ExitCode) {
+    if ($Exited -and $ExitCode -eq 1 -and !$Evidence.Invalid -and $Evidence.Marker -and $Evidence.Marker -ceq $Evidence.Reason) {return $Evidence.Marker}
+    return ''
+}
+
 function New-NativeStageOwner {
     return @{Generation='';Epoch=[UInt64]0;Seq=[UInt64]0;VramSeq=[UInt64]0;VramEmitted=[UInt64]0}
 }
@@ -1417,7 +1507,7 @@ function Observe-AbandonedTask($Task) {
 }
 
 function New-RefreshProbe([string]$Address, [int]$Port,
-    [ValidateScript({ $_ -cin @('GET_STAT','CODEC H264','CODEC HEVC','CODEC HEVC_HDR10PLUS') -or $_ -cmatch '^CODEC DOVI_P81 [0-9]{1,3}(?:\.[0-9]{1,3})? [0-9a-f]{48}$' -or $_ -cmatch '^PC_(?:RENEW|STOP) [0-9a-f]{32}$' })][string]$Command = 'GET_STAT',
+    [ValidateScript({ $_ -cin @('GET_STAT','CODEC H264','CODEC HEVC','CODEC HEVC_HDR10PLUS') -or $_ -cmatch '^CODEC DOVI_P81 [0-9]{1,3}(?:\.[0-9]{1,3})? [0-9a-f]{48}$' -or $_ -cmatch '^PC_(?:RENEW|STOP|VIDEO_IDLE) [0-9a-f]{32}$' })][string]$Command = 'GET_STAT',
     [ValidateRange(100,3000)][int]$RequestTimeoutMs=500) {
     return @{
         Address = $Address; Port = $Port; Clock = [Diagnostics.Stopwatch]::StartNew()
@@ -1486,6 +1576,16 @@ function Poll-DisplayRefresh($Probe) {
                         $newline = $text.IndexOf([char]10)
                         if ($newline -ge 0) {
                             $statusLine = $text.Substring(0, $newline).TrimEnd([char]13)
+                            # This one-command readiness receipt is not a
+                            # tracking ACK and never extends the ownership TTL.
+                            if ($statusLine.StartsWith('PC_VIDEO_IDLE:',[StringComparison]::Ordinal)) {
+                                $raw=$text.Substring(0,$newline)
+                                if($raw.EndsWith("`r")){$raw=$raw.Substring(0,$raw.Length-1)}
+                                if($newline -eq $text.Length-1 -and $raw -cmatch '^PC_VIDEO_IDLE:(IDLE|BUSY|UNKNOWN|DENIED)\z'){
+                                    $idle=$Matches[1];Close-RefreshProbe $Probe;return @{VideoIdleReply=$idle}
+                                }
+                                Close-RefreshProbe $Probe;return @{VideoIdleReply='INVALID'}
+                            }
                             if ($statusLine -cmatch '^PC_SESSION:(OWNED|MANUAL|STALE|EXPIRED|STOPPED|DENIED|INVALID|PENDING)$') {
                                 $state=$matches[1]
                                 Close-RefreshProbe $Probe
@@ -1497,6 +1597,8 @@ function Poll-DisplayRefresh($Probe) {
                             }
                             $leaseFields=@($statusLine.Substring(5) -split ';' | Where-Object { $_ -ceq 'PC_SESSION_V1' -or $_.StartsWith('PC_SESSION_V1=',[StringComparison]::Ordinal) })
                             $pcLeaseSupported=($leaseFields.Count -eq 1 -and $leaseFields[0] -ceq 'PC_SESSION_V1=1')
+                            $idleFields=@($statusLine.Substring(5) -split ';' | Where-Object { $_ -ceq 'VIDEO_IDLE_V1' -or $_.StartsWith('VIDEO_IDLE_V1=',[StringComparison]::Ordinal) })
+                            $videoIdleSupported=($idleFields.Count -eq 1 -and $idleFields[0] -ceq 'VIDEO_IDLE_V1=1')
                             $hz = Get-ReportedDisplayHz $statusLine
                             $dimensions = Get-ReportedDisplayDimensions $statusLine
                             $renderScalePercent = Get-ReportedRenderScalePercent $statusLine
@@ -1504,7 +1606,7 @@ function Poll-DisplayRefresh($Probe) {
                             $hdr = Get-ReportedHdrCapabilities $statusLine
                             $audio = Get-ReportedAudioCapabilities $statusLine
                             Close-RefreshProbe $Probe
-                            return @{ Audio=$audio; Hz = $hz; Dimensions = $dimensions; RenderScalePercent = $renderScalePercent; Optical = $optical; PcLeaseSupported = $pcLeaseSupported; PcLeaseAdvertised = ($leaseFields.Count -gt 0); Hdr = $hdr; StatusReceived = $statusLine.StartsWith('STAT:', [StringComparison]::Ordinal) }
+                            return @{ Audio=$audio; Hz = $hz; Dimensions = $dimensions; RenderScalePercent = $renderScalePercent; Optical = $optical; PcLeaseSupported = $pcLeaseSupported; PcLeaseAdvertised = ($leaseFields.Count -gt 0); VideoIdleAdvertised=($idleFields.Count -gt 0); VideoIdleSupported=$videoIdleSupported; Hdr = $hdr; StatusReceived = $statusLine.StartsWith('STAT:', [StringComparison]::Ordinal) }
                         }
                     }
                     if ($count -le 0 -or $Probe.Used -ge $Probe.Buffer.Length) {
@@ -1701,8 +1803,10 @@ try {
 
     # Compile the task observer before resource startup, never from probe
     # cleanup or an owned phone lease's shutdown path.
+    Initialize-SessionPowerLifetime
     Initialize-RefreshProbeObserver
     if (Test-Cancelled) { break SessionBody }
+    Assert-SessionPowerLifetime
 
     # Parse saved stream configuration once so preflight and launch agree.
     $streamCfg = $null
@@ -1882,6 +1986,7 @@ try {
                 if ($reply.Code -eq 124) { throw "ADB did not confirm the TCP forward for port $port; mapping ownership is unknown." }
                 if ($reply.Code -ne 0) { throw "Cannot create ADB TCP forward for port $port." }
                 $forwards += $port
+                Assert-SessionPowerLifetime
             }
             $target = 'tcp://127.0.0.1:6004'
             $statusAddress = '127.0.0.1'
@@ -2152,6 +2257,7 @@ try {
     $nativeRetryClock = $null
     $nativeRetryDelayMs = 0
     $streamFailureStreak = 0
+    $hadVideoChild=$false
     $driverCameraMode=0
     $driverDisplayPolling=$false
     $driverDisplayClock=[Diagnostics.Stopwatch]::StartNew()
@@ -2339,6 +2445,7 @@ try {
         $nativeStageOwner=New-NativeStageOwner
         $nativeAdapterEvidence=New-NativeAdapterEvidence
         $nativeDeviceLossEvidence=New-NativeDeviceLossEvidence
+        $nativePowerEvidence=New-NativePowerEvidence
         [Console]::WriteLine()
         [Console]::WriteLine('VRFUSION_STAGE_CLEAR_V1')
         if ($useNative) {
@@ -2347,7 +2454,9 @@ try {
         }
         Update-PhoneTrackingLease $phoneTrackingLease
         if (Test-Cancelled) { break SessionBody }
-        try { $ffmpegProcess = [Diagnostics.Process]::Start($psi) }
+        if ($hadVideoChild -and !(Wait-OwnedVideoIdle $phoneTrackingLease)) {break SessionBody}
+        if (Test-Cancelled) { break SessionBody }
+        try { $ffmpegProcess = [Diagnostics.Process]::Start($psi);$hadVideoChild=$true }
         catch {
             if (!$useNative -or $colorMode -eq 'hevc_dovi_p81') { throw }
             $fallbackName = if ($colorMode -eq 'hevc_hdr10plus') { 'raw HDR10+ helper (up to 60 FPS)' } else { 'FFmpeg' }
@@ -2385,6 +2494,7 @@ try {
         $doviReceiverActive = $false
         $doviReceiverLastAck = $null
         while (!(Test-Cancelled)) {
+            Assert-SessionPowerLifetime
             if ($markerTask -and $markerTask.IsFaulted) { break }
             # Drain both pipes without blocking on an encoder awaiting its input.
             if ($outLine -and $outLine.IsCompleted) {
@@ -2405,7 +2515,7 @@ try {
             if ($errLine -and $errLine.IsCompleted) {
                 $line = $errLine.GetAwaiter().GetResult()
                 $errLine = if ($null -ne $line) { $errorReader.ReadLineAsync() }
-                if ($useNative) {Read-NativeAdapterEvidence $nativeAdapterEvidence $line;Read-NativeDeviceLossEvidence $nativeDeviceLossEvidence $line}
+                if ($useNative) {Read-NativeAdapterEvidence $nativeAdapterEvidence $line;Read-NativeDeviceLossEvidence $nativeDeviceLossEvidence $line;Read-NativePowerEvidence $nativePowerEvidence $line}
                 if ($useNative -and $line -match '^GPU_(?:NATIVE|QA)_ACTIVE(?:\s|$)') {
                     if (!$nativeActive) { $nativeActiveAtMs = $nativeStartupClock.ElapsedMilliseconds }
                     $nativeActive = $true; Write-Host "Native GPU $colorMode active."
@@ -2518,6 +2628,7 @@ try {
         [Console]::WriteLine()
         [Console]::WriteLine('VRFUSION_STAGE_CLEAR_V1')
         if (Test-Cancelled) { break }
+        Assert-SessionPowerLifetime
         # Snapshot runtime before stopping/draining readers or joining children.
         if ($null -eq $streamExitAtMs) { $streamExitAtMs = $nativeStartupClock.ElapsedMilliseconds }
         if ($useNative -and (Test-StableNativeInterval $nativeActiveAtMs $streamExitAtMs)) { $nativeNetworkRetryCount = 0 }
@@ -2553,6 +2664,12 @@ try {
                         # Device loss is terminal; no fallback or blind retry of a dead GPU generation.
                         $script:uiDiagnosticCode=202
                         throw 'Confirmed native GPU device loss. Video session stopped; clean reinitialization required.'
+                    }
+                    $powerReason=Get-NativePowerEvidence $nativePowerEvidence $true $ffmpegProcess.ExitCode
+                    if ($powerReason) {
+                        # Never re-arm audio or retry from a retired Windows clock lifetime.
+                        if ($powerReason -ceq 'SLEEP_BIAS') {throw 'Native Windows sleep bias increased. Video session stopped; start a fresh session.'}
+                        throw 'Native Windows power-clock evidence unavailable or regressed. Video session stopped; start a fresh session.'
                     }
                     $adapterCode=Get-NativeAdapterEvidence $nativeAdapterEvidence $true $ffmpegProcess.ExitCode $nativeActive
                     if ($adapterCode) {
@@ -2617,6 +2734,9 @@ try {
     Write-Error $_ -ErrorAction Continue
     $result = 1
 } finally {
+    # Terminal cleanup must never renew an old phone/IMU/audio lifetime; exact
+    # STOP/UNBIND/removal commands still use their original owned tokens.
+    $script:sessionPowerCleanup=$true
     Clear-CaptureClockUiReport $pcAudio
     # Cancelled cleanup must not produce a typed failure marker. A concurrent
     # cancellation can become visible during the existing cleanup as well.

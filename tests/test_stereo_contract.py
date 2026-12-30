@@ -888,6 +888,27 @@ class HudContractTest(unittest.TestCase):
         self.assertIn("not tested",catalogs[0]["codec_advertisement_hint"])
         self.assertIn("does not prove",catalogs[0]["codec_advertisement_hint"])
 
+    def test_video_peer_idle_barrier_observes_owned_eof_without_remote_reset(self):
+        worker=(ROOT/"app_src/com/vrfusion/tracker/VideoWorker.java").read_text(encoding="utf-8")
+        receive=java_block(worker,r"void receive\(\) throws InterruptedException")
+        self.assertLess(receive.index("listener.bind("),receive.index("peerIdleBarrier.listenerReady()"))
+        self.assertLess(receive.index("connectedPeer=0"),receive.index("drained=deliver(EOF)"))
+        self.assertLess(receive.index("drained=deliver(EOF)"),receive.index("peerIdleBarrier.retired(drained&&!stopped(),listener.isOpen())"))
+        self.assertIn("finally{peerIdleBarrier.unavailable();}",receive)
+        accept=java_block(worker,r"private SocketChannel acceptNoticePeer\([^)]*\) throws IOException")
+        self.assertLess(accept.index("listener.accept()"),accept.index("peerIdleBarrier.accepted()"))
+        service=(ROOT/"app_src/com/vrfusion/tracker/VRFusionService.java").read_text(encoding="utf-8")
+        read=java_block(service,r"private synchronized String readOwnedVideoIdle\([^)]*\)")
+        self.assertEqual(read.count("pcTrackingLease.liveOwner("),2)
+        self.assertIn("MainActivity.videoPeerIdleState()",read)
+        self.assertIn("parts.length!=2",read)
+        self.assertNotIn(".renew(",read)
+        self.assertNotIn("stopVideoReceiver",read)
+        self.assertNotIn("retirePeer",read)
+        activity=java_block(self.java,r"static VideoSession.PeerIdleState videoPeerIdleState\(\)")
+        for guard in ("activeMainActivity==activity","activity.videoWorker==worker","!worker.stopped()","VIDEO_REQUESTS.wanted()","!VIDEO.isQuarantined()"):
+            self.assertIn(guard,activity)
+
     def test_video_lifecycle_retires_retained_surface_and_respects_screen(self):
         pause=self.method("onPause")
         self.assertLess(pause.index("videoResumed=false;"),pause.index("stopVideoReceiver();"))

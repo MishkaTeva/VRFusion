@@ -85,6 +85,7 @@ final class PcTrackingLease {
     private String owner;
     private boolean manual;
     private long deadline;
+    private long lastGrantedAt;
 
     static boolean validToken(String token) {
         if(token==null||token.length()!=32)return false;
@@ -112,34 +113,40 @@ final class PcTrackingLease {
     synchronized void manualStart() {
         owner = null;
         deadline = 0;
+        lastGrantedAt = 0;
         manual = true;
     }
 
     /** ADB explicitly started the same selected destination. A manual tracker
      * is only borrowed, never converted into a PC-owned tracker. */
     synchronized Claim claim(String token, boolean sameDestination, long now) {
-        if (!validToken(token)) return Claim.INVALID;
+        if (!validToken(token) || !canGrantAt(now)) return Claim.INVALID;
         if ((manual || owner != null) && !sameDestination) return Claim.CONFLICT;
         if (manual) return Claim.MANUAL;
         // A delayed ADB start from an old launcher must never steal a
         // still-owned service. Stop/expiry releases ownership explicitly.
-        if (owner != null && (!owner.equals(token) || now >= deadline)) return Claim.CONFLICT;
+        if (owner != null && (!owner.equals(token) || now < lastGrantedAt || now >= deadline)) return Claim.CONFLICT;
         owner = token;
+        lastGrantedAt = now;
         deadline = now + TTL_MS;
         return Claim.OWNED;
     }
 
     synchronized boolean isPcOwned() { return owner != null; }
 
-    /** Non-renewing check before completing an asynchronous start. */
+    private static boolean canGrantAt(long now){return now>=0&&now<=Long.MAX_VALUE-TTL_MS;}
+
+    /** Non-renewing check for asynchronous start or read-only video barrier.
+     * A stale/regressing clock sample cannot grant authority or extend TTL. */
     synchronized boolean liveOwner(String token, long now) {
-        return owner != null && owner.equals(token) && now < deadline;
+        return owner != null && owner.equals(token) && now>=lastGrantedAt && now < deadline;
     }
 
     synchronized Status renew(String token, long now) {
         if (manual) return Status.MANUAL;
         if (!validToken(token) || !token.equals(owner)) return Status.STALE;
-        if (now >= deadline) return Status.EXPIRED;
+        if (!canGrantAt(now) || now < lastGrantedAt || now >= deadline) return Status.EXPIRED;
+        lastGrantedAt = now;
         deadline = now + TTL_MS;
         return Status.OWNED;
     }
@@ -163,5 +170,6 @@ final class PcTrackingLease {
         owner = null;
         manual = false;
         deadline = 0;
+        lastGrantedAt = 0;
     }
 }

@@ -872,6 +872,21 @@ abstract class VideoSession {
         cancel();
     }
 
+    /** Receiver-owned, read-only observation of the accept/EOF barrier.
+     * IDLE says an old accepted socket was closed and its EOF handoff drained;
+     * it is not a reservation against a future accept or proof of rendering. */
+    enum PeerIdleState { UNKNOWN, BUSY, IDLE }
+    static final class PeerIdleBarrier {
+        private volatile PeerIdleState state=PeerIdleState.UNKNOWN;
+        void listenerReady(){state=PeerIdleState.IDLE;}
+        void accepted(){state=PeerIdleState.BUSY;}
+        void retired(boolean eofDrained,boolean listenerOpen){
+            state=eofDrained&&listenerOpen?PeerIdleState.IDLE:PeerIdleState.UNKNOWN;
+        }
+        void unavailable(){state=PeerIdleState.UNKNOWN;}
+        PeerIdleState observed(boolean stopped){return stopped?PeerIdleState.UNKNOWN:state;}
+    }
+
     /** Wait for all published work. Control marks use the same barrier across peers. */
     final synchronized boolean awaitDrained() throws InterruptedException {
         while (!cancelled && (message != EMPTY || processing)) wait();
