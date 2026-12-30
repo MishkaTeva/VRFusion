@@ -243,6 +243,15 @@ def run_named_pipe_case(exe,wrong_parent=False):
 
 if __name__=="__main__":
     ap=argparse.ArgumentParser();ap.add_argument("--exe",required=True);a=ap.parse_args()
+    # Invalid render diagnostics must fail before any lease/network/endpoint access.
+    for args in (["--mic"], ["--mic-render-endpoint","fixture"],
+                 ["--mic","--mic-render-endpoint","fixture","--playback-endpoint","other"],
+                 ["--mic","--mic-render-endpoint","fixture","--synthetic-test"],
+                 ["--mic","--mic-render-endpoint","fixture","--render-clock-evidence"]):
+        p=subprocess.run([a.exe,"--host","127.0.0.1","--stop-file","fixture.stop","--render-clock-evidence",*args],
+                         stdin=subprocess.DEVNULL,capture_output=True,timeout=3,creationflags=subprocess.CREATE_NO_WINDOW)
+        assert p.returncode!=0 and b"VRAUDIO_CONNECTED" not in p.stdout and (b"render clock diagnostic" in p.stderr or b"invalid audio directions" in p.stderr), (args,p.stdout,p.stderr)
+    print("render_clock_argument_guards PASS")
     run_pre_auth_cases(a.exe)
     run_named_pipe_case(a.exe)
     run_named_pipe_case(a.exe,wrong_parent=True)

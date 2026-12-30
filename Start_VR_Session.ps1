@@ -13,7 +13,8 @@ param(
     [string]$AudioPlaybackEndpoint,
     [switch]$AudioMic,
     [string]$AudioMicRenderEndpoint,
-    [switch]$AudioCaptureClockEvidence
+    [switch]$AudioCaptureClockEvidence,
+    [switch]$AudioRenderClockEvidence
 )
 
 $ErrorActionPreference = 'Stop'
@@ -35,6 +36,13 @@ $root = $PSScriptRoot
 
 function Test-CaptureClockRequest([bool]$Enabled,[string]$Playback,[bool]$Mic,[string]$MicRender,[bool]$OtherMode) {
     return (!$Enabled -or (!$OtherMode -and ![string]::IsNullOrWhiteSpace($Playback) -and !$Mic -and !$MicRender))
+}
+function Test-RenderClockRequest([bool]$Enabled,[string]$Playback,[bool]$Mic,[string]$MicRender,[bool]$OtherMode) {
+    return (!$Enabled -or (!$OtherMode -and !$Playback -and $Mic -and ![string]::IsNullOrWhiteSpace($MicRender)))
+}
+if (!(Test-RenderClockRequest ([bool]$AudioRenderClockEvidence) $AudioPlaybackEndpoint ([bool]$AudioMic) $AudioMicRenderEndpoint ([bool]($Stop -or $ResolveUi -or $OpenUi -or $AudioCaptureClockEvidence)))) {
+    Write-Error 'Render clock evidence requires explicit mic render only in a tracking session.' -ErrorAction Continue
+    exit 1
 }
 if (!(Test-CaptureClockRequest ([bool]$AudioCaptureClockEvidence) $AudioPlaybackEndpoint ([bool]$AudioMic) $AudioMicRenderEndpoint ([bool]($Stop -or $ResolveUi -or $OpenUi)))) {
     Write-Error 'Capture clock evidence requires explicit playback only in a tracking session.' -ErrorAction Continue
@@ -453,9 +461,10 @@ function Wait-AudioLeaseTask($Task,$Process,$Clock) {
     $null=$Task.GetAwaiter().GetResult()
 }
 
-function Start-PcAudioBridge([string]$Helper,[string]$Address,[string]$Playback,[bool]$Mic,[string]$MicRender,$TrackingLease,[bool]$CaptureClockEvidence=$false) {
+function Start-PcAudioBridge([string]$Helper,[string]$Address,[string]$Playback,[bool]$Mic,[string]$MicRender,$TrackingLease,[bool]$CaptureClockEvidence=$false,[bool]$RenderClockEvidence=$false) {
     Assert-SessionPowerLifetime
     if (!(Test-CaptureClockRequest $CaptureClockEvidence $Playback $Mic $MicRender $false)) { throw 'Capture clock evidence requires explicit playback only.' }
+    if (!(Test-RenderClockRequest $RenderClockEvidence $Playback $Mic $MicRender $CaptureClockEvidence)) { throw 'Render clock evidence requires explicit mic render only.' }
     if (!$TrackingLease -or $TrackingLease.Mode -notin @('Owned','Manual') -or $TrackingLease.Token -cnotmatch '^[0-9a-f]{32}$') {
         throw 'Audio requires an authenticated selected Android PC tracking lease. No microphone or PC audio started.'
     }
@@ -476,6 +485,7 @@ function Start-PcAudioBridge([string]$Helper,[string]$Address,[string]$Playback,
         if ($Mic) { $args+='--mic' }
         if ($MicRender) { $args+=@('--mic-render-endpoint',$MicRender) }
         if ($CaptureClockEvidence) { $args+='--capture-clock-evidence' }
+        if ($RenderClockEvidence) { $args+='--render-clock-evidence' }
         $psi=[Diagnostics.ProcessStartInfo]::new()
         $psi.FileName=$Helper; $psi.Arguments=Format-NativeArguments $args
         $psi.WorkingDirectory=$root; $psi.UseShellExecute=$false; $psi.CreateNoWindow=$true
@@ -491,7 +501,7 @@ function Start-PcAudioBridge([string]$Helper,[string]$Address,[string]$Playback,
         Wait-AudioLeaseTask $ackRead $proc $clock
         if ($ackRead.GetAwaiter().GetResult() -ne 1 -or $ack[0] -ne 1) { throw 'Audio lease pipe acknowledgement missing.' }
         return @{Process=$proc;StopFile=$stop;Heartbeat=$heartbeat;Out=$proc.StandardOutput.ReadLineAsync();
-            Err=$proc.StandardError.ReadLineAsync();Active=$false;LastError=$null;CaptureClockEvidence=$CaptureClockEvidence;
+            Err=$proc.StandardError.ReadLineAsync();Active=$false;LastError=$null;CaptureClockEvidence=$CaptureClockEvidence;RenderClockEvidence=$RenderClockEvidence;
             CaptureClockUiEnabled=($CaptureClockEvidence -and [bool]$script:uiDiagnosticNonce);CaptureClockUiRetired=$false}
     } catch {
         try { if ($proc) { Stop-OwnedProcess $proc } } finally { if ($heartbeat) { $heartbeat.Dispose() } }
@@ -513,6 +523,19 @@ function Test-CaptureClockLine([string]$Line) {
         $values+=$value
     }
     # decimal represents the sum of three UInt64 values exactly.
+    return ([decimal]$values[0] -eq ([decimal]$values[1]+[decimal]$values[2]+[decimal]$values[3]) -and
+        ($Matches[5] -eq '1' -or $values[0] -eq [uint64]::MaxValue))
+}
+
+# Render diagnostic is local stdout only, never the outer capture-clock UI protocol.
+function Test-RenderClockLine([string]$Line) {
+    if (!$Line -or $Line.Length -gt 120 -or !($Line -cmatch '^VRAUDIO_RENDER_CLOCK_V1 (0|[1-9][0-9]{0,19}) (0|[1-9][0-9]{0,19}) (0|[1-9][0-9]{0,19}) (0|[1-9][0-9]{0,19}) ([01])\z')) { return $false }
+    $values=@()
+    foreach($index in 1..4) {
+        [uint64]$value=0
+        if (![uint64]::TryParse($Matches[$index],[Globalization.NumberStyles]::None,[Globalization.CultureInfo]::InvariantCulture,[ref]$value)) { return $false }
+        $values+=$value
+    }
     return ([decimal]$values[0] -eq ([decimal]$values[1]+[decimal]$values[2]+[decimal]$values[3]) -and
         ($Matches[5] -eq '1' -or $values[0] -eq [uint64]::MaxValue))
 }
@@ -593,6 +616,8 @@ function Update-PcAudioBridge($Audio) {
         } elseif ($line -cmatch '^VRAUDIO_STATUS playback_actual=[01] mic_actual=[01] mic_channels=[012] tx_frames=[0-9]+ rx_frames=[0-9]+ dropped=[0-9]+ mic_route=(none|explicit-render)$') {
             Write-Host $line
         } elseif ($stream -eq 'Out' -and $Audio.CaptureClockEvidence -and (Test-CaptureClockLine $line)) {
+            Write-Host $line
+        } elseif ($stream -eq 'Out' -and $Audio.RenderClockEvidence -and (Test-RenderClockLine $line)) {
             Write-Host $line
         } elseif ($line.StartsWith('VRAUDIO_FAILED:',[StringComparison]::Ordinal)) {
             Clear-CaptureClockUiReport $Audio
@@ -2348,7 +2373,7 @@ try {
         if ($phoneTrackingLease) { $phoneTrackingLease.Phase='audio-start' }
         if ($audioRequested -and !$pcAudio) {
             Update-PhoneTrackingLease $phoneTrackingLease
-            $pcAudio=Start-PcAudioBridge $audioHelper $statusAddress $AudioPlaybackEndpoint ([bool]$AudioMic) $AudioMicRenderEndpoint $phoneTrackingLease ([bool]$AudioCaptureClockEvidence)
+            $pcAudio=Start-PcAudioBridge $audioHelper $statusAddress $AudioPlaybackEndpoint ([bool]$AudioMic) $AudioMicRenderEndpoint $phoneTrackingLease ([bool]$AudioCaptureClockEvidence) ([bool]$AudioRenderClockEvidence)
             $audioClock=[Diagnostics.Stopwatch]::StartNew()
             while (!(Test-Cancelled) -and !$pcAudio.Active -and $audioClock.ElapsedMilliseconds -lt 5000) {
                 Update-ImuSession $imuSession; Update-PhoneTrackingLease $phoneTrackingLease

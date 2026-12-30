@@ -992,6 +992,48 @@ if($script:printed.Count -ne 1 -or $script:printed[0] -cne $status){throw 'ordin
             self.assertNotEqual(result.returncode,0)
             self.assertIn("Capture clock evidence requires explicit playback only","".join(result.stderr.splitlines()))
 
+    def test_render_clock_evidence_explicit_guard_and_local_output(self):
+        script=self.root / "render-clock-evidence.ps1"
+        script.write_text(r"""
+param([string]$Launcher)
+$ErrorActionPreference='Stop'
+$ast=[System.Management.Automation.Language.Parser]::ParseFile($Launcher,[ref]$null,[ref]$null)
+foreach($n in $ast.FindAll({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in @('Test-RenderClockRequest','Test-RenderClockLine','Update-PcAudioBridge','Clear-CaptureClockUiReport','Assert-SessionPowerLifetime')},$true)) {
+    . ([scriptblock]::Create($n.Extent.Text))
+}
+$script:sessionPowerFence=$null;$script:sessionPowerCleanup=$false
+if (!(Test-RenderClockRequest $true '' $true 'render' $false)){throw 'explicit mic-only render rejected'}
+if (!(Test-RenderClockRequest $false 'playback' $false '' $true)){throw 'default behavior changed'}
+foreach($case in @(@('',$false,'render',$false),@('',$true,' ',$false),@('playback',$true,'render',$false),@('',$true,'render',$true))){
+    if(Test-RenderClockRequest $true $case[0] $case[1] $case[2] $case[3]){throw 'invalid render diagnostic accepted'}
+}
+$good='VRAUDIO_RENDER_CLOCK_V1 10 6 1 3 1'
+$max='VRAUDIO_RENDER_CLOCK_V1 18446744073709551615 18446744073709551614 0 1 0'
+foreach($line in @($good,$max,'VRAUDIO_RENDER_CLOCK_V1 0 0 0 0 1')){if(!(Test-RenderClockLine $line)){throw 'valid line rejected'}}
+foreach($line in @($good+' ', $good+"`n",$good.Replace('10 6','010 6'),$good.Replace('10 6','10 7'),$good.Replace('3 1','3 0'),$max.Replace('61615','61616'),$good.ToLowerInvariant(),'VRAUDIO_CAPTURE_CLOCK_V1 10 6 1 3 1')){
+    if(Test-RenderClockLine $line){throw 'invalid line accepted'}
+}
+$script:printed=@()
+function Write-Host($line){$script:printed+=@($line)}
+function Test-Cancelled {return $false}
+foreach($case in @(@($good,$true,'Out',1),@($good,$false,'Out',0),@($good,$true,'Err',0),@($good.Replace('10 6','10 7'),$true,'Out',0))){
+    $script:printed=@();$reader=[IO.StringReader]::new($case[0]);$heartbeat=[pscustomobject]@{Beats=0}
+    $heartbeat|Add-Member ScriptMethod Set {$this.Beats++;return $true}
+    $proc=[pscustomobject]@{HasExited=$false;StandardOutput=$reader;StandardError=$reader}
+    $audio=@{Process=$proc;Heartbeat=$heartbeat;Active=$false;LastError=$null;RenderClockEvidence=$case[1]}
+    $audio[$case[2]]=$reader.ReadLineAsync();Update-PcAudioBridge $audio
+    if($script:printed.Count -ne $case[3] -or $audio.Active -or $audio.LastError -or $heartbeat.Beats -ne 1){throw 'diagnostic affected transport state or output'}
+    if($case[3] -eq 1 -and $script:printed[0] -cne $good){throw 'diagnostic output changed'}
+}
+""",encoding="ascii")
+        result=subprocess.run([PWSH,"-NoProfile","-ExecutionPolicy","Bypass","-File",str(script),str(self.launcher)],capture_output=True,text=True,timeout=15)
+        self.assertEqual(result.returncode,0,(result.stdout,result.stderr))
+        for args in (["-AudioRenderClockEvidence"],["-AudioRenderClockEvidence","-AudioMic","-AudioMicRenderEndpoint","fixture","-AudioPlaybackEndpoint","other"],
+                     ["-AudioRenderClockEvidence","-AudioMic","-AudioMicRenderEndpoint","fixture","-ResolveUi"]):
+            result=subprocess.run([PWSH,"-NoProfile","-ExecutionPolicy","Bypass","-File",str(self.launcher),*args],capture_output=True,text=True,timeout=15)
+            self.assertNotEqual(result.returncode,0)
+            self.assertIn("Render clock evidence requires explicit mic render only","".join(result.stderr.splitlines()))
+
     def test_timed_capture_clock_owned_report_fences(self):
         script=self.root / "capture-clock-timed.ps1"
         script.write_text(r"""
@@ -1774,6 +1816,10 @@ public class MockAudio {
             if(playback!=1||mic!=0||route!="none")return 10;
             Console.WriteLine("VRAUDIO_CAPTURE_CLOCK_V1 packets=10 pairs=6 unusable=1 no_delta=3 exact=1");
             Console.WriteLine("VRAUDIO_CAPTURE_CLOCK_TIMED_V1 "+GetTickCount64().ToString(System.Globalization.CultureInfo.InvariantCulture)+" 10 6 1 3 1");
+        }
+        if(Array.IndexOf(args,"--render-clock-evidence")>=0){
+            if(playback!=0||mic!=1||route!="explicit-render")return 11;
+            Console.WriteLine("VRAUDIO_RENDER_CLOCK_V1 10 6 1 3 1");
         }
         int index=Array.IndexOf(args,"--stop-file");if(index<0)return 5;
         while(!File.Exists(args[index+1]))Thread.Sleep(20);
@@ -2840,6 +2886,26 @@ function Stop-VrfusionRenderCapLease($Lease) {
         self.assertIn("VRAUDIO_CAPTURE_CLOCK_V1 packets=10 pairs=6 unusable=1 no_delta=3 exact=1",output)
         self.assertIn("VRAUDIO_STATUS playback_actual=1 mic_actual=0",output)
         self.assertNotIn("VRAUDIO_CAPTURE_CLOCK_TIMED_V1",output)
+        self.assertNotIn("VRFUSION_AUDIO_CLOCK_",output)
+        self.assertTrue((self.root/"audio.stopped").exists())
+
+    def test_render_clock_opt_in_forwarded_to_mic_render_only_mock(self):
+        self.install_audio_fixture(directions="-AudioMic -AudioMicRenderEndpoint 'fixture-render-A' -AudioRenderClockEvidence")
+        launcher=self.start()
+        self.wait_encoder_history(launcher,1)
+        rows=(self.root/"audio.history").read_text().splitlines()
+        self.assertEqual(len(rows),1)
+        args=rows[0].split("\t")
+        self.assertEqual(args.count("--render-clock-evidence"),1)
+        self.assertEqual(args[args.index("--mic-render-endpoint")+1],"fixture-render-A")
+        self.assertIn("--mic",args)
+        self.assertNotIn("--playback-endpoint",args)
+        self.assertNotIn("--capture-clock-evidence",args)
+        self.assertEqual(self.stop().returncode,0)
+        self.assertEqual(launcher.wait(timeout=10),0)
+        output=launcher.stdout.read()
+        self.assertIn("VRAUDIO_RENDER_CLOCK_V1 10 6 1 3 1",output)
+        self.assertIn("VRAUDIO_STATUS playback_actual=0 mic_actual=1",output)
         self.assertNotIn("VRFUSION_AUDIO_CLOCK_",output)
         self.assertTrue((self.root/"audio.stopped").exists())
 

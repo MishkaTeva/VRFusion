@@ -504,7 +504,7 @@ jobs:
         printf '#[path = "%s/vrfusion_ui/src/vrchat_audit.rs"]\nmod vrchat_audit;\n#[path = "%s/vrfusion_ui/src/vrchat_audit_io.rs"]\nmod vrchat_audit_io;\n' "$PWD" "$PWD" > "$RUNNER_TEMP/fixture.rs"
         rustc --edition=2021 --test "$RUNNER_TEMP/fixture.rs" -o "$RUNNER_TEMP/vrfusion-rust-fixture"
         "$RUNNER_TEMP/vrfusion-rust-fixture" vrchat_audit_io::tests::
-        printf '#[path = "%s/vrfusion_ui/src/appkey_advice.rs"]\nmod appkey_advice;\n#[path = "%s/vrfusion_ui/src/appkey_manual.rs"]\nmod appkey_manual;\n' "$PWD" "$PWD" > "$RUNNER_TEMP/fixture.rs"
+        printf '#[path = "%s/vrfusion_ui/src/appkey_advice.rs"]\nmod appkey_advice;\n#[path = "%s/vrfusion_ui/src/appkey_scene.rs"]\nmod appkey_scene;\n#[path = "%s/vrfusion_ui/src/appkey_manual.rs"]\nmod appkey_manual;\n' "$PWD" "$PWD" "$PWD" > "$RUNNER_TEMP/fixture.rs"
         rustc --edition=2021 --test "$RUNNER_TEMP/fixture.rs" -o "$RUNNER_TEMP/vrfusion-rust-fixture"
         "$RUNNER_TEMP/vrfusion-rust-fixture"
         rustc --edition=2021 --test vrfusion_overlay/tests/silhouette_preview_contract.rs -o "$RUNNER_TEMP/vrfusion-silhouette-preview-test"
@@ -533,6 +533,7 @@ jobs:
           app_src/com/vrfusion/tracker/RollInversion.java \
           app_src/com/vrfusion/tracker/DecodedOutputDrain.java \
           app_src/com/vrfusion/tracker/StereoGeometry.java \
+          app_src/com/vrfusion/tracker/FocusChartSession.java \
           app_src/com/vrfusion/tracker/DisplayRefreshTelemetry.java \
           app_src/com/vrfusion/tracker/DriverDisplayQuery.java \
           app_src/com/vrfusion/tracker/HdrStatusTelemetry.java \
@@ -591,6 +592,7 @@ jobs:
         java -cp "$classes" com.vrfusion.tracker.RollInversionTest
         java -cp "$classes" com.vrfusion.tracker.DecodedOutputDrainTest
         java -cp "$classes" com.vrfusion.tracker.StereoGeometryTest
+        java -cp "$classes" com.vrfusion.tracker.FocusChartSessionTest
         java -cp "$classes" com.vrfusion.tracker.DisplayRefreshTelemetryTest
         java -cp "$classes" com.vrfusion.tracker.HdrStatusTelemetryTest
         java -cp "$classes" com.vrfusion.tracker.CodecStatusTelemetryTest

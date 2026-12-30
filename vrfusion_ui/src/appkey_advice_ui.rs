@@ -120,6 +120,31 @@ pub(crate) fn draw(ui: &mut egui::Ui, en: bool, a: &mut ManualAdvice, allowed: b
     purge_editors(a,ui.ctx());
 }
 
+/// Separate explicit sampled-scene action; no raw key is displayed or copied
+/// into the hypothetical editor. Returning true asks the owned worker once.
+pub(super) fn draw_scene(ui:&mut egui::Ui,en:bool,a:&ManualAdvice,allowed:bool,now:Instant)->bool{
+    if !a.enabled{return false;}
+    ui.separator();
+    ui.weak(Text::AppKeySceneProvenance.get(en));
+    let request=ui.add_enabled(allowed&&a.rule_count()!=0&&!a.scene_waiting(),
+        egui::Button::new(Text::AppKeySceneCompare.get(en))).clicked();
+    if !allowed{return false;}
+    if a.scene_waiting(){ui.label(Text::AppKeySceneReading.get(en));}
+    if let Some(result)=a.scene_result(now){
+        match result{
+            Outcome::Proposed(draft)=>{
+                ui.label(egui::RichText::new(Text::AppKeySceneSample.get(en)).strong());
+                if let Some(v)=draft.view_scale_x100{ui.label(field_label(en,Field::ViewScaleX100(v)));}
+                if let Some(v)=draft.vertical_offset{ui.label(field_label(en,Field::VerticalOffset(v)));}
+                if let Some(v)=draft.hud_scale_x100{ui.label(field_label(en,Field::HudScaleX100(v)));}
+            }
+            Outcome::NoRule=>{ui.weak(Text::AppKeyNoExactRule.get(en));}
+            _=>{ui.weak(Text::AppKeySceneUnavailable.get(en));}
+        }
+    }
+    request
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -159,5 +184,27 @@ mod tests {
         assert!(visible(Text::AppKeyPreviewOnly.get(true)));assert!(!visible("fixture.Private-Key"));
         assert!(!visible(Text::ProfileApplyDraft.get(true)));
         let _=draw_frame(&mut a,vec![],false);assert!(!a.enabled);assert_eq!(a.rule_count(),0);assert_eq!(a.result(now),None);
+    }
+    #[test]
+    fn sampled_widget_shows_only_numeric_draft_and_never_the_observed_key(){
+        let ctx=egui::Context::default();let now=Instant::now();let mut a=ManualAdvice::default();
+        a.enabled=true;a.rule_key="fixture.Private-Key".into();a.hud_enabled=true;a.hud_scale=125;a.add_rule(now);
+        let scope=crate::appkey_scene::Scope{owner:std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),revision:1};
+        let job=a.begin_scene(scope.clone(),now).unwrap();
+        job.run(||9,|_|{
+            let key=b"fixture.Private-Key";let mut out=[0u8;crate::appkey_scene::KEY_CAPACITY];
+            out[..key.len()].copy_from_slice(key);Some(out)
+        });
+        let received=Instant::now();a.reconcile_scene(Some(&scope),received);
+        for en in [false,true]{
+            let out=ctx.run(egui::RawInput::default(),|ctx|{
+                egui::CentralPanel::default().show(ctx,|ui|{assert!(!draw_scene(ui,en,&a,true,received));});
+            });
+            let visible=|s:&str|out.shapes.iter().any(|entry|matches!(&entry.shape,egui::Shape::Text(t) if t.galley.text().contains(s)));
+            assert!(visible(Text::AppKeySceneSample.get(en)));
+            assert!(!visible("fixture.Private-Key")&&!visible(Text::ProfileApplyDraft.get(en)));
+            assert!(out.platform_output.copied_text.is_empty());
+        }
+        a.reconcile_scene(None,received);assert!(a.scene_result(received).is_none());
     }
 }

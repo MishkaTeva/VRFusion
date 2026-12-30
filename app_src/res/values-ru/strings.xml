@@ -99,6 +99,10 @@
     <string name="ui_alignment_show">Показать схему\nНе калибровка</string>
     <string name="ui_alignment_hide">Скрыть схему\nНе калибровка</string>
     <string name="ui_alignment_description">Масштабированная парная схема: сетка, деления и перекрестия. Не физическая калибровка оптики.</string>
+    <string name="focus_chart_show">Открыть текстовую пробу SDR</string>
+    <string name="focus_chart_hide">Закрыть текстовую пробу SDR</string>
+    <string name="focus_chart_description">Удерживай схему для 1,5×, отпусти для 1× (до 10 с).</string>
+    <string name="focus_chart_hint">Удерживай схему для 1,5×, отпусти для 1× (до 10 с). Синтетическая схема 1080 пкс на глаз, только в простое. Видео, оптика и сохранённые настройки не меняются. Не измеряет реальный комфорт или разрешение линз.</string>
     <string name="ui_driver_pending">Драйвер: нет подтверждения</string>
     <string name="ui_driver_shift">Смещение драйвера: %1$+d px</string>
     <string name="ui_camera_driver_off">Драйвер: камера выключена</string>

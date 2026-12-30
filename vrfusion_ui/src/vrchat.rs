@@ -96,15 +96,16 @@ pub(super) enum Sample {
 }
 
 pub(super) struct Probe {
-    wake: SyncSender<Instant>,
+    wake: SyncSender<Request>,
     results: Receiver<(Instant, Sample)>,
     latest: Option<(Instant, Sample)>,
     next_request: Instant,
 }
+enum Request{Trackers(Instant),Scene(crate::appkey_scene::Job)}
 
 impl Probe {
     pub(super) fn start(now: Instant) -> Option<Self> {
-        let (wake, requests) = mpsc::sync_channel::<Instant>(1);
+        let (wake, requests) = mpsc::sync_channel::<Request>(1);
         let (results, rx) = mpsc::sync_channel(1);
         std::thread::Builder::new().name("vrchat-diagnostics".into()).spawn(move || {
             // Keep the connection only while the panel is being read. An unresponsive
@@ -112,13 +113,19 @@ impl Probe {
             let mut session = None;
             loop {
                 match requests.recv_timeout(Duration::from_secs(3)) {
-                    Ok(requested) if requested.elapsed() < MAX_SAMPLE_AGE => {
+                    Ok(Request::Trackers(requested)) if Instant::now().checked_duration_since(requested).is_some_and(|age|age<MAX_SAMPLE_AGE) => {
                         let captured = Instant::now();
                         if session.is_none() { session = OpenVr::connect(); }
                         let reading = session.as_ref().and_then(OpenVr::read);
                         if reading.is_none() { session = None; }
                         let sample = reading.map(Sample::Reading).unwrap_or(Sample::Unavailable);
                         let _ = results.try_send((captured, sample));
+                    }
+                    Ok(Request::Scene(job))=>{
+                        if !job.current(Instant::now()){continue;}
+                        if session.is_none(){session=OpenVr::connect();}
+                        if let Some(vr)=session.as_ref(){vr.compare_scene(job);}
+                        else{job.unavailable();}
                     }
                     Ok(_) => {}
                     Err(RecvTimeoutError::Timeout) => { session = None; }
@@ -133,9 +140,14 @@ impl Probe {
         while let Ok(sample) = self.results.try_recv() { self.latest = Some(sample); }
         if now >= self.next_request {
             self.next_request = now + READ_INTERVAL;
-            let _ = self.wake.try_send(now);
+            let _ = self.wake.try_send(Request::Trackers(now));
         }
         current_sample(self.latest, now)
+    }
+    pub(super) fn request_scene(&self,job:crate::appkey_scene::Job){
+        if let Err(mpsc::TrySendError::Full(Request::Scene(job))|mpsc::TrySendError::Disconnected(Request::Scene(job)))=self.wake.try_send(Request::Scene(job)){
+            job.unavailable();
+        }
     }
 }
 
@@ -215,6 +227,16 @@ impl OpenVr {
             return Scene::Unknown;
         };
         if key == VRCHAT_APP_KEY { Scene::Vrchat } else { Scene::OtherOrNone }
+    }
+
+    fn compare_scene(&self,job:crate::appkey_scene::Job){
+        // Same single background OpenVR session, no pose or registered-app
+        // enumeration for this explicit one-shot comparison.
+        job.run(||unsafe{(self.scene_pid)()},|pid|{
+            let mut buf=[0xff;crate::appkey_scene::KEY_CAPACITY];
+            let error=unsafe{(self.app_key)(pid,buf.as_mut_ptr().cast(),buf.len() as u32)};
+            (error==0).then_some(buf)
+        });
     }
 
     fn read(&self) -> Option<Reading> {

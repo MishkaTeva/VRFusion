@@ -150,4 +150,38 @@ public:
     }
     const CaptureCounts& counts() const noexcept {return counts_;}
 };
+
+// Render samples are observations of the endpoint clock, not PCM packets.
+// Keep this independent of CaptureAggregate and restart on an inactive route.
+class RenderAggregate {
+    Observer observer_;
+    CaptureCounts counts_;
+public:
+    void reset() noexcept { observer_.reset(); counts_={}; }
+    void observe(const RenderPoint& p) noexcept {
+        const bool usable=p.position_status==S_OK&&p.frequency_status==S_OK&&
+            p.owner.stream&&p.owner.route&&p.units_per_second;
+        const auto delta=observer_.observe(p);
+        counts_.add(!usable?CaptureCounts::Kind::Unusable:
+            delta?CaptureCounts::Kind::Pair:CaptureCounts::Kind::NoDelta);
+    }
+    const CaptureCounts& counts() const noexcept {return counts_;}
+};
+
+// No position, frequency, QPC or PCM is disclosed. Locale-independent and
+// bounded; this distinct protocol cannot be mistaken for capture evidence.
+inline void write_render_report(std::ostream& out,const CaptureCounts& counts) {
+    constexpr char prefix[]="VRAUDIO_RENDER_CLOCK_V1 ";
+    char line[sizeof(prefix)-1+4*21+2];
+    std::memcpy(line,prefix,sizeof(prefix)-1);
+    char* at=line+sizeof(prefix)-1;
+    const uint64_t values[]={counts.packets,counts.pairs,counts.unusable,counts.no_delta};
+    for(uint64_t value:values) {
+        const auto written=std::to_chars(at,line+sizeof(line),value);
+        if(written.ec!=std::errc{})return;
+        at=written.ptr;*at++=' ';
+    }
+    *at++=counts.exact?'1':'0';*at++='\n';
+    out.write(line,static_cast<std::streamsize>(at-line));out.flush();
+}
 } // namespace vraudio::clock_evidence

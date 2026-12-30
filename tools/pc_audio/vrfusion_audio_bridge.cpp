@@ -157,12 +157,25 @@ public:
 };
 class Render:public AudioClient{
     ComPtr<IAudioRenderClient> render_;UINT32 capacity_=0;
+    ComPtr<IAudioClock> endpoint_clock_;
+    clock_evidence::RenderAggregate clock_;
 public:
-    explicit Render(const std::wstring& id){
+    explicit Render(const std::wstring& id,bool clock_enabled){
         init(id,0);require(client_->GetService(IID_PPV_ARGS(&render_)),"WASAPI render service");
         require(client_->GetBufferSize(&capacity_),"WASAPI render buffer size");
+        // Optional observation of the existing render client only. Failure
+        // to acquire its clock must not prevent ordinary audio rendering.
+        if(clock_enabled&&client_->GetService(IID_PPV_ARGS(&endpoint_clock_))!=S_OK)endpoint_clock_.Reset();
         if(!capacity_||capacity_>sample_rate)throw std::runtime_error("unexpected WASAPI render capacity");start();
     }
+    void reset_clock() noexcept {clock_.reset();}
+    void sample_clock() noexcept {
+        UINT64 position=0,qpc100ns=0,frequency=0;
+        HRESULT ps=E_NOINTERFACE,fs=E_NOINTERFACE;
+        if(endpoint_clock_){fs=endpoint_clock_->GetFrequency(&frequency);ps=endpoint_clock_->GetPosition(&position,&qpc100ns);}
+        clock_.observe({{1,1},ps,fs,position,{qpc100ns},frequency});
+    }
+    const clock_evidence::CaptureCounts& clock_counts() const noexcept{return clock_.counts();}
     void pump(Queue& q){
         UINT32 padded=0;require(client_->GetCurrentPadding(&padded),"WASAPI render padding");
         if(padded>capacity_)throw std::runtime_error("invalid WASAPI render padding");
@@ -179,7 +192,7 @@ public:
 };
 struct Args{
     std::wstring host, playback, mic_render, stop, heartbeat, lease_pipe;unsigned port=6005,seconds=0,parent=0;
-    uint64_t parent_time=0;bool mic=false,synthetic=false,synth_playback=false,capture_clock=false;
+    uint64_t parent_time=0;bool mic=false,synthetic=false,synth_playback=false,capture_clock=false,render_clock=false;
 };
 uint64_t number(const std::wstring& s,uint64_t max){
     if(s.empty())throw std::runtime_error("invalid numeric argument");uint64_t v=0;
@@ -192,6 +205,7 @@ Args parse(int argc,wchar_t** argv){
         std::wstring k=argv[i];
         if(k==L"--mic"){a.mic=true;continue;}
         if(k==L"--capture-clock-evidence"){if(a.capture_clock)throw std::runtime_error("duplicate capture clock diagnostic");a.capture_clock=true;continue;}
+        if(k==L"--render-clock-evidence"){if(a.render_clock)throw std::runtime_error("duplicate render clock diagnostic");a.render_clock=true;continue;}
         if(k==L"--synthetic-test"){a.synthetic=true;continue;}
         if(k==L"--synthetic-playback"){a.synth_playback=true;continue;}
         if(i+1==argc)throw std::runtime_error("missing audio argument");std::wstring v=argv[++i];
@@ -206,6 +220,8 @@ Args parse(int argc,wchar_t** argv){
         (!a.mic_render.empty()&&_wcsicmp(a.mic_render.c_str(),a.playback.c_str())==0))throw std::runtime_error("invalid audio directions/endpoints");
     if(a.capture_clock&&(a.playback.empty()||a.mic||!a.mic_render.empty()||a.synthetic||a.synth_playback))
         throw std::runtime_error("capture clock diagnostic requires explicit playback only");
+    if(a.render_clock&&(!a.mic||a.mic_render.empty()||!a.playback.empty()||a.capture_clock||a.synthetic||a.synth_playback))
+        throw std::runtime_error("render clock diagnostic requires explicit mic render only");
     if(a.synthetic){
         if(a.host!=L"127.0.0.1"||!a.seconds||!a.playback.empty()||!a.mic_render.empty())throw std::runtime_error("synthetic mode is bounded loopback-only, never opens audio endpoints");
     }else if(a.synth_playback||a.seconds||a.port!=6005||!a.parent||!a.parent_time||a.heartbeat.empty())throw std::runtime_error("production audio requires parent ownership and port6005");
@@ -385,12 +401,13 @@ int bridge(const Args& a,std::string token,const Lifetime& life){
     std::unique_ptr<Com> com;std::unique_ptr<Capture> capture;std::unique_ptr<Render> render;
     if(!a.synthetic&&(!a.playback.empty()||!a.mic_render.empty()))com=std::make_unique<Com>();
     if(!a.playback.empty())capture=std::make_unique<Capture>(a.playback,a.capture_clock);
-    if(!a.mic_render.empty())render=std::make_unique<Render>(a.mic_render);
+    if(!a.mic_render.empty())render=std::make_unique<Render>(a.mic_render,a.render_clock);
     const uint32_t desired=(!a.playback.empty()||a.synth_playback?1u:0u)|(a.mic?2u:0u);
     std::cout<<"VRAUDIO_CONNECTED desired_playback="<<(desired&1u?1:0)<<" desired_mic="<<(desired&2u?1:0)<<" mic_route="<<(render?"explicit-render":"none")<<std::endl;
     Queue tx,rx;Decoder decoder;Sequence txseq,rxseq;Bytes sending;size_t sent=0;uint16_t sending_frames=0;
     uint64_t tx_frames=0,rx_frames=0;uint32_t actual=0;unsigned mic_channels=0;
     auto now=Clock::now(),last_status=now,last_control=now-Ms(1000),last_report=now,last_clock_report=now,sending_since=now,next_synth=now;
+    auto last_render_sample=now,last_render_report=now;
     while(!life.stopped()){
         now=Clock::now();
         if(!status_fresh(last_status,now))throw std::runtime_error("phone audio status timeout");
@@ -422,7 +439,7 @@ int bridge(const Args& a,std::string token,const Lifetime& life){
                 if(h.kind==Kind::Status){
                     if(h.seq&~desired)throw std::runtime_error("phone reported unrequested audio direction");
                     actual=h.seq;mic_channels=h.channels;last_status=received;
-                    if(!(actual&2u)){rx.clear();}
+                    if(!(actual&2u)){rx.clear();if(a.render_clock&&render){render->reset_clock();last_render_sample=received;last_render_report=received;}}
                 }else if(h.kind==Kind::Mic){
                     if(!(desired&2u))throw std::runtime_error("unrequested phone microphone frame");
                     rxseq.accept(h.seq);rx_frames+=h.frames;
@@ -434,6 +451,12 @@ int bridge(const Args& a,std::string token,const Lifetime& life){
         if(render)render->pump(rx);
         now=Clock::now();
         if(!status_fresh(last_status,now))throw std::runtime_error("phone audio status timeout");
+        if(a.render_clock&&render&&(actual&2u)&&now-last_render_sample>=Ms(250)){
+            render->sample_clock();last_render_sample=now;
+            if(now-last_render_report>=Ms(5000)){
+                clock_evidence::write_render_report(std::cout,render->clock_counts());last_render_report=now;
+            }
+        }
         if(sending.empty()){
             if(now-last_control>=Ms(800)){sending=packet({Kind::Desired,0,0,desired});sending_frames=0;last_control=now;}
             else if(!tx.empty()){

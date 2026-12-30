@@ -132,11 +132,32 @@ static void report_checks() {
         "VRAUDIO_CAPTURE_CLOCK_TIMED_V1 18446744073709551615 18446744073709551615 18446744073709551613 1 1 0\n");
     CHECK(out.flags()==flags&&out.getloc()==locale&&out.fill()=='*'&&out.width()==9);
 }
+static void render_aggregate_checks() {
+    RenderAggregate a,b;
+    a.observe(render(0,100));a.observe(render(8,200));
+    a.observe(render(8,250));
+    auto failure=render(16,300);failure.position_status=S_FALSE;a.observe(failure);
+    a.observe(render(24,400));a.observe(render(32,500));
+    auto changed=render(40,600);changed.units_per_second=96000;a.observe(changed);
+    CHECK(a.counts().packets==7&&a.counts().pairs==2&&a.counts().unusable==1&&a.counts().no_delta==4);
+    b.observe(render(32,500));CHECK(b.counts().pairs==0);
+    std::ostringstream out;
+    out<<std::hex<<std::showbase<<std::boolalpha;
+    write_render_report(out,a.counts());
+    a.reset();a.observe(render(48,700));
+    CHECK(a.counts().packets==1&&a.counts().pairs==0&&a.counts().no_delta==1);
+    write_render_report(out,a.counts());
+    write_render_report(out,CaptureCounts{UINT64_MAX,UINT64_MAX-2,1,1,false});
+    CHECK(out.str()=="VRAUDIO_RENDER_CLOCK_V1 7 2 1 4 1\n"
+        "VRAUDIO_RENDER_CLOCK_V1 1 0 0 1 1\n"
+        "VRAUDIO_RENDER_CLOCK_V1 18446744073709551615 18446744073709551613 1 1 0\n");
+}
 int main() {
     aggregate_checks();
     report_checks();
     capture_checks();
     render_checks();
     domain_checks();
+    render_aggregate_checks();
     std::puts("native audio clock evidence PASS");
 }

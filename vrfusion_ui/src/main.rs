@@ -34,6 +34,7 @@ mod profile_identity;
 mod profile_store;
 mod profile_session;
 mod appkey_advice;
+mod appkey_scene;
 mod appkey_manual;
 mod appkey_advice_ui;
 mod avatar_profile;
@@ -3401,6 +3402,33 @@ impl VRFusionApp {
             .then_some(revision)
     }
 
+    fn appkey_scene_scope(&self)->Option<appkey_scene::Scope>{
+        let revision={
+            let shared=lock_unpoisoned(&self.state);
+            let at=Instant::now();
+            if shared.driver_binding_fault||!shared.driver_sample.is_some_and(|s|s.is_current(at)){return None;}
+            let (stamp,Some(ip))=shared.driver_binding? else{return None;};
+            let proof=shared.driver_profile_binding.as_ref()?;
+            if !at.checked_duration_since(stamp).is_some_and(|age|age<Duration::from_secs(2))
+                ||proof.ip!=ip||!proof.current_at(at){return None;}
+            shared.driver_binding_revision
+        };
+        if revision==0||self.update_probe.installing()||self.pc_history_scope(revision).is_none(){return None;}
+        Some(appkey_scene::Scope{owner:self.owned_stages.as_ref()?.scene_owner(),revision})
+    }
+
+    fn request_appkey_scene(&mut self,expected:&appkey_scene::Scope){
+        let Some(scope)=self.appkey_scene_scope().filter(|s|expected.matches(s))else{return;};
+        let now=Instant::now();
+        let Some(job)=self.appkey_advisory.begin_scene(scope,now)else{return;};
+        if self.vrchat_probe.is_none()&&self.vrchat_retry_at.is_none_or(|t|now>=t){
+            self.vrchat_probe=vrchat::Probe::start(now);
+            self.vrchat_retry_at=if self.vrchat_probe.is_none(){Some(now+VRCHAT_SPAWN_RETRY_BACKOFF)}else{None};
+        }
+        if let Some(probe)=self.vrchat_probe.as_ref(){probe.request_scene(job);}
+        else{job.unavailable();}
+    }
+
     fn pc_history_context(&self) -> (Instant,Option<u64>,Option<DriverSample>) {
         let (revision,driver,at)={
             let shared=lock_unpoisoned(&self.state);
@@ -3425,6 +3453,8 @@ impl VRFusionApp {
             &&self.pending_start_save.is_none()&&self.starting.is_none()&&self.stopping.is_none()
             &&!self.retry_stop_after_start&&!self.update_probe.installing();
         self.appkey_advisory.reconcile(appkey_allowed,now);
+        let scene_scope=appkey_allowed.then(||self.appkey_scene_scope()).flatten();
+        self.appkey_advisory.reconcile_scene(scene_scope.as_ref(),Instant::now());
         appkey_advice_ui::purge_editors(&mut self.appkey_advisory,ctx);
         if closing||self.preview{self.retire_audio_clock();}
         self.reconcile_historical_audit(ctx,closing,false);
@@ -4323,12 +4353,18 @@ impl VRFusionApp {
 
                         ui.add_space(12.0);
                         Self::card(ui, Text::AppKeyManualTitle.get(en), |ui| {
-                            // Explicit hypothetical input only; the existing OpenVR
-                            // diagnostic does not establish an owned scene revision.
+                            // Manual preview and a separate explicit sampled scene
+                            // comparison. Neither authorizes profile settings.
                             let allowed=!closing&&!self.preview&&!update_busy&&ctx.input(|i|i.focused)
                                 &&self.pending_start_save.is_none()&&self.starting.is_none()&&self.stopping.is_none()
                                 &&!self.retry_stop_after_start&&!self.update_probe.installing();
-                            appkey_advice_ui::draw(ui,en,&mut self.appkey_advisory,allowed,Instant::now());
+                            let scope=allowed.then(||self.appkey_scene_scope()).flatten();
+                            let at=Instant::now();
+                            self.appkey_advisory.reconcile_scene(scope.as_ref(),at);
+                            appkey_advice_ui::draw(ui,en,&mut self.appkey_advisory,allowed,at);
+                            if appkey_advice_ui::draw_scene(ui,en,&self.appkey_advisory,scope.is_some(),Instant::now()){
+                                if let Some(scope)=scope.as_ref(){self.request_appkey_scene(scope);}
+                            }
                         });
                         ui.add_space(12.0);
                         Self::card(ui, Text::PhoneConnectionWiFiADB.get(en), |ui| {
@@ -8018,6 +8054,7 @@ mod tests {
             assert!(matches!(app.appkey_advisory.result(now),Some(appkey_advice::Outcome::Proposed(_))));
         };
         app.tab=Tab::Optics;prepare(&mut app);
+        assert!(app.appkey_scene_scope().is_none()&&app.vrchat_probe.is_none());
         let before=state_optics(&lock_unpoisoned(&app.state));
         let mut pad=None;app.select_tab(Tab::Dashboard,&mut pad);
         assert!(!app.appkey_advisory.enabled);assert_eq!(app.appkey_advisory.rule_count(),0);
@@ -8025,6 +8062,30 @@ mod tests {
         app.tab=Tab::Optics;prepare(&mut app);app.revoke_optics();
         assert!(!app.appkey_advisory.enabled);assert_eq!(app.appkey_advisory.rule_count(),0);
         assert_eq!(app.appkey_advisory.result(now),None);assert!(!root.exists());
+    }
+
+    #[test]
+    fn appkey_scene_requires_exact_current_owned_binding_without_starting_runtime(){
+        let mut app=offline_test_app(Path::new("synthetic-no-writes"));
+        app.preview=false;
+        let now=Instant::now();
+        let owner=stage_telemetry::Session::default();
+        app.owned_stages=Some(owner.clone());
+        app.session_outcome=Some(Outcome{operation:Operation::Start,status:SessionStatus::Started,detail:String::new(),diagnostic:None});
+        {
+            let mut s=lock_unpoisoned(&app.state);
+            s.driver_binding_revision=1;
+            s.driver_sample=Some(DriverSample::parse("IMU_ALIVE=1",now));
+            s.driver_binding=Some((now,Some(Ipv4Addr::new(192,0,2,1))));
+        }
+        assert!(app.appkey_scene_scope().is_none()); // legacy hint alone is not evidence
+        lock_unpoisoned(&app.state).driver_profile_binding=Some(profile_proof(BINDING_EPOCH_A,2000,now,now));
+        let scope=app.appkey_scene_scope().unwrap();
+        assert!(app.vrchat_probe.is_none()); // scope computation alone does not read OpenVR
+        lock_unpoisoned(&app.state).driver_binding_revision=2;
+        assert!(!scope.matches(&app.appkey_scene_scope().unwrap()));
+        owner.finish(stage_telemetry::OwnedExit::Clean);
+        assert!(app.appkey_scene_scope().is_none());
     }
 
     #[test]

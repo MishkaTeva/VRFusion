@@ -52,6 +52,7 @@ import android.app.AlertDialog;
 import android.content.SharedPreferences;
 import android.graphics.drawable.ColorDrawable;
 import android.view.KeyEvent;
+import android.view.MotionEvent;
 import android.view.Window;
 import com.vrfusion.tracker.VideoSession.Requests.ButtonAction;
 
@@ -1897,7 +1898,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     }
 
     private void clearAlignmentSchematic() {
-        if (settingsPanel != null) settingsPanel.hideAlignment();
+        if (settingsPanel != null) settingsPanel.clearCalibrationPreviews();
     }
 
     private void cancelCodecDoctorReadback() {
@@ -1957,10 +1958,12 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     // outline; the preview size never changes the pixel unit of a control.
     private final class CalibrationPreview extends View {
         private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final FocusChartRenderer focusRenderer = new FocusChartRenderer();
         CalibrationPreview() {
             super(MainActivity.this);
             setContentDescription(text(R.string.ui_preview_description));
             setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_YES);
+            setOnTouchListener((v,event)->handleFocusChartTouch(event));
         }
 
         private void box(Canvas canvas, StereoGeometry.Rect r, int color, float stroke) {
@@ -1987,7 +1990,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
 
         private void clearOwnAlignment() {
             SettingsPanel panel = settingsPanel;
-            if (panel != null && panel.preview == this) panel.hideAlignment();
+            if (panel != null && panel.preview == this) panel.clearCalibrationPreviews();
         }
 
         @Override protected void onSizeChanged(int w, int h, int oldw, int oldh) {
@@ -1999,6 +2002,33 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             super.onWindowFocusChanged(hasWindowFocus);
             if (!hasWindowFocus) clearOwnAlignment();
         }
+
+        void clearFocusRenderer(){focusRenderer.clear();if(getParent()!=null)getParent().requestDisallowInterceptTouchEvent(false);}
+
+        private boolean handleFocusChartTouch(MotionEvent event){
+            SettingsPanel panel=settingsPanel;
+            if(panel==null||panel.preview!=this||!panel.focusChart.visible())return false;
+            int action=event.getActionMasked();
+            if(action==MotionEvent.ACTION_DOWN){
+                if(panel.focusChart.press(event.getPointerId(0),panel.focusChartAllowed(),SystemClock.elapsedRealtime())){
+                    if(getParent()!=null)getParent().requestDisallowInterceptTouchEvent(true);
+                    postInvalidateDelayed(FocusChartSession.MAX_HOLD_MS);
+                }
+            }else if(action==MotionEvent.ACTION_MOVE){
+                int pointer=panel.focusChart.pointer(),index=event.findPointerIndex(pointer);
+                boolean inside=index>=0&&event.getX(index)>=0&&event.getX(index)<getWidth()
+                        &&event.getY(index)>=0&&event.getY(index)<getHeight();
+                panel.focusChart.move(pointer,inside);
+                if(!inside&&getParent()!=null)getParent().requestDisallowInterceptTouchEvent(false);
+            }else if(action==MotionEvent.ACTION_UP||action==MotionEvent.ACTION_CANCEL
+                    ||action==MotionEvent.ACTION_POINTER_DOWN||action==MotionEvent.ACTION_POINTER_UP){
+                panel.focusChart.release();
+                if(getParent()!=null)getParent().requestDisallowInterceptTouchEvent(false);
+                if(action==MotionEvent.ACTION_UP)performClick();
+            }
+            invalidate();return true;
+        }
+        @Override public boolean performClick(){return super.performClick();}
 
         private void drawAlignmentEye(Canvas canvas, StereoGeometry.Placement p, boolean left, float unit) {
             StereoGeometry.Rect eye = left ? p.leftEye : p.rightEye;
@@ -2018,6 +2048,13 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             super.onDraw(canvas);
             SettingsPanel panel = settingsPanel;
             boolean alignment = panel != null && panel.preview == this && panel.reconcileAlignment();
+            if(panel!=null&&panel.preview==this){
+                FocusChartSession.State focus=panel.reconcileFocusChart();
+                if(focus!=FocusChartSession.State.HIDDEN){
+                    if(focusRenderer.draw(canvas,getWidth(),getHeight(),dp(8),focus))return;
+                    panel.hideFocusChart(); // allocation/layout failure: ordinary schematic
+                }
+            }
             int panelW = rootLayout == null ? 0 : rootLayout.getWidth();
             int panelH = rootLayout == null ? 0 : rootLayout.getHeight();
             if (panelW <= 0 || panelH <= 0 || getWidth() <= dp(16) || getHeight() <= dp(16)) return;
@@ -2105,7 +2142,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             }
             if (view.getPaddingLeft() != l || view.getPaddingTop() != t
                     || view.getPaddingRight() != r || view.getPaddingBottom() != b) {
-                panel.hideAlignment();
+                panel.clearCalibrationPreviews();
                 view.setPadding(l, t, r, b);
             }
             return insets;
@@ -2128,7 +2165,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         dialog.setOnDismissListener(d -> {
             panel.clearCodecAdvertisementView();
             panel.clearCodecDoctorView();
-            panel.hideAlignment();
+            panel.clearCalibrationPreviews();
             panel.clearPowerDecoderObservation();
             panel.clearPowerDisplayObservation();
             panel.clearVsyncView();
@@ -2256,6 +2293,9 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         final Button camera;
         final Button livePreview;
         final Button alignmentButton;
+        final Button focusChartButton;
+        final FocusChartSession focusChart=new FocusChartSession();
+        private boolean focusChartUi;
         final Button updateBtn;
         final Button cableZero,cableDisable;
         final TextView cableReport;
@@ -2377,6 +2417,12 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             }
 
             addSection(controls, R.string.ui_optics_section);
+            focusChartButton=createStyledButton(text(R.string.focus_chart_show),UI_CARD);
+            focusChartButton.setLines(2);
+            focusChartButton.setEnabled(false);
+            focusChartButton.setOnClickListener(v -> toggleFocusChart());
+            controls.addView(focusChartButton);
+            addHint(controls,R.string.focus_chart_hint);
             addAdjustment(controls, R.string.ui_picture_scale, 50, 150, 5,
                     () -> Math.round(eyeScale * 100), v -> eyeScale = v / 100f, "%", false);
             addAdjustment(controls, R.string.ui_vertical_offset, -400, 400, 10,
@@ -3366,6 +3412,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         private void toggleAlignment() {
             if (alignmentVisible) { hideAlignment(); return; }
             if (!alignmentAllowed()) return;
+            hideFocusChart();
             alignmentSurface = renderSurface;
             alignmentHolder = videoHolder;
             alignmentRootWidth = rootLayout.getWidth();
@@ -3401,13 +3448,56 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             preview.invalidate();
         }
 
+        private boolean focusChartAllowed(){
+            android.graphics.Rect visible=new android.graphics.Rect();
+            return alignmentAllowed()&&proximityInteractiveUnlocked()&&cameraDialog==null&&!UPDATES.busy()
+                    &&preview.getGlobalVisibleRect(visible)&&visible.width()>dp(16)&&visible.height()>dp(16);
+        }
+
+        private void toggleFocusChart(){
+            if(focusChartUi){hideFocusChart();return;}
+            if(!focusChartAllowed())return;
+            hideAlignment();
+            if(!focusChart.show(focusChartAllowed(),SystemClock.elapsedRealtime()))return;
+            focusChartUi=true;
+            setTextIfChanged(focusChartButton,text(R.string.focus_chart_hide));
+            preview.setContentDescription(text(R.string.focus_chart_description));
+            // Leave the weighted diagram's info label unchanged: changing its
+            // height would resize the preview and immediately cancel the chart.
+            preview.invalidate();
+        }
+
+        FocusChartSession.State reconcileFocusChart(){
+            boolean allowed=focusChartAllowed();
+            FocusChartSession.State state=focusChart.poll(allowed,SystemClock.elapsedRealtime());
+            if(state==FocusChartSession.State.HIDDEN&&focusChartUi)hideFocusChart();
+            if(focusChartButton.isEnabled()!=allowed)focusChartButton.setEnabled(allowed);
+            return state;
+        }
+
+        void hideFocusChart(){
+            focusChart.hide();
+            if(!focusChartUi)return;
+            focusChartUi=false;
+            setTextIfChanged(focusChartButton,text(R.string.focus_chart_show));
+            preview.clearFocusRenderer();
+            preview.setContentDescription(text(alignmentVisible?R.string.ui_alignment_description:R.string.ui_preview_description));
+            preview.invalidate();
+        }
+
+        void clearCalibrationPreviews(){hideAlignment();hideFocusChart();}
+
+        private void refreshPreviewInfo(){
+            if(rootLayout!=null)setTextIfChanged(previewInfo,text(R.string.ui_preview_size,
+                    rootLayout.getWidth(),rootLayout.getHeight(),videoSize.width,videoSize.height));
+        }
+
         void refresh() {
             refreshing = true;
             for (AdjustmentRow adjustment : adjustments) adjustment.refresh();
             refreshing = false;
             refreshSwitchStates();
-            setTextIfChanged(previewInfo, text(R.string.ui_preview_size,
-                    rootLayout.getWidth(), rootLayout.getHeight(), videoSize.width, videoSize.height));
+            refreshPreviewInfo();
             preview.invalidate();
         }
         private boolean localPlaybackMuteAllowed(){
@@ -3428,6 +3518,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             refreshPlaybackMute();
             reconcilePowerDecoderObservation();
             reconcileAlignment();
+            reconcileFocusChart();
             reconcileGyroRest();
             reconcileProximity();
             reconcileCodecAdvertisement();

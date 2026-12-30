@@ -1,5 +1,5 @@
 //! Read-only native PC stage summary, scoped to the one launcher owned by this UI.
-use std::sync::{Arc,Mutex};
+use std::sync::{Arc,Mutex,atomic::{AtomicBool,Ordering}};
 use crate::diagnostic::Code;
 
 // Kept with the owned launcher state; the pure module also has an independent
@@ -49,6 +49,7 @@ enum AudioClockSlot{
 }
 #[derive(Default)]
 struct Owner{
+    scene_owner:Arc<AtomicBool>,
     end:Option<OwnedExit>,
     diagnostic:Option<Code>,
     // Terminal loss of the one owned launcher stdout, not an encoder switch.
@@ -104,6 +105,9 @@ fn generation(s:&str)->Option<u64>{
 }
 pub(super) fn ticks()->u64{unsafe{windows_sys::Win32::System::SystemInformation::GetTickCount64()}}
 impl Session{
+    pub(super) fn scene_owner(&self)->Arc<AtomicBool>{
+        self.0.lock().unwrap_or_else(|e|e.into_inner()).scene_owner.clone()
+    }
     pub fn clear(&self){
         let mut o=self.0.lock().unwrap_or_else(|e|e.into_inner());
         o.clear_video();
@@ -162,7 +166,9 @@ impl Session{
         let mut o=self.0.lock().unwrap_or_else(|e|e.into_inner());
         if o.end.is_none(){
             let diagnostic=if end==OwnedExit::Failed{diagnostic}else{None};
-            *o=Owner{end:Some(end),diagnostic,audio_clock:AudioClockSlot::Retired,..Owner::default()};
+            let scene_owner=o.scene_owner.clone();
+            scene_owner.store(true,Ordering::Release);
+            *o=Owner{scene_owner,end:Some(end),diagnostic,audio_clock:AudioClockSlot::Retired,..Owner::default()};
         }
     }
     pub fn ended(&self)->Option<OwnedExit>{self.0.lock().unwrap_or_else(|e|e.into_inner()).end}
@@ -298,6 +304,16 @@ impl Session{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn appkey_scene_token_is_owned_independently_of_video_generation(){
+        let owner=Session::default();let token=owner.scene_owner();let other=Session::default();
+        assert!(!Arc::ptr_eq(&token,&other.scene_owner()));
+        owner.clear();
+        assert!(Arc::ptr_eq(&token,&owner.scene_owner()));
+        assert!(!token.load(Ordering::Acquire));
+        owner.finish(OwnedExit::Clean);
+        assert!(token.load(Ordering::Acquire)&&Arc::ptr_eq(&token,&owner.scene_owner()));
+        assert!(!other.scene_owner().load(Ordering::Acquire));
+    }
     #[test]fn audio_clock_owner_is_independent_of_video_clear_and_irreversibly_retired(){
         const NONCE:&str="0123456789abcdef0123456789abcdef";
         const OTHER:&str="fedcba9876543210fedcba9876543210";

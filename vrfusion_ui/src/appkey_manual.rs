@@ -1,6 +1,7 @@
-//! Explicit manual AppKey advisory only. No live evidence, persistence, I/O,
-//! profile Apply, telemetry, config, or raw key Debug/Display.
+//! Explicit manual input and an optional one-shot sampled scene comparison.
+//! No persistence, profile Apply, telemetry, config, or raw key Debug/Display.
 use crate::appkey_advice::{self, Field, Outcome, Rule};
+use crate::appkey_scene::{self,Job,Pending,Poll,Receipt,Scope};
 use std::time::{Duration, Instant};
 
 pub(crate) const MAX_KEY_CHARS: usize = 127;
@@ -22,6 +23,8 @@ pub(crate) struct ManualAdvice {
     pub(crate) hud_scale: i16,
     rules: Vec<OwnedRule>,
     preview: Option<(Instant, Outcome)>,
+    scene_pending:Option<Pending>,
+    scene_receipt:Option<Receipt>,
     pub(crate) purge_rule: bool,
     pub(crate) purge_candidate: bool,
 }
@@ -29,7 +32,7 @@ impl Default for ManualAdvice {
     fn default() -> Self {
         Self { enabled: false, rule_key: String::new(), candidate: String::new(),
             view_enabled: false, view_scale: 100, offset_enabled: false, offset: 0,
-            hud_enabled: false, hud_scale: 100, rules: Vec::new(), preview: None,
+            hud_enabled: false, hud_scale: 100, rules: Vec::new(), preview: None,scene_pending:None,scene_receipt:None,
             purge_rule: false, purge_candidate: false }
     }
 }
@@ -41,8 +44,9 @@ impl ManualAdvice {
         if !allowed { self.clear(); return; }
         if self.preview.is_some() && self.result(now).is_none() { self.preview = None; }
     }
-    pub(crate) fn invalidate(&mut self) { self.preview = None; }
+    pub(crate) fn invalidate(&mut self) { self.preview = None;self.scene_pending=None;self.scene_receipt=None; }
     pub(crate) fn reject_editor(&mut self, rule: bool, now: Instant) {
+        self.invalidate();
         if rule { self.rule_key = String::new(); self.purge_rule = true; }
         else { self.candidate = String::new(); self.purge_candidate = true; }
         self.preview = Some((now, if rule { Outcome::InvalidRuleSet } else { Outcome::InvalidSceneKey }));
@@ -77,6 +81,7 @@ impl ManualAdvice {
     }
     pub(crate) fn preview(&mut self, now: Instant) {
         if !self.enabled { return; }
+        self.invalidate();
         let candidate = std::mem::take(&mut self.candidate);
         self.purge_candidate = true;
         let result = appkey_advice::preview_manual(&self.borrowed_rules(), &candidate);
@@ -86,6 +91,27 @@ impl ManualAdvice {
         if !self.enabled { return None; }
         let (at, result) = self.preview?;
         now.checked_duration_since(at).filter(|age| *age < PREVIEW_TTL).map(|_| result)
+    }
+    pub(super) fn begin_scene(&mut self,scope:Scope,now:Instant)->Option<Job>{
+        if !self.enabled||self.rules.is_empty()||self.scene_pending.is_some()||!scope.active(){return None;}
+        self.invalidate();
+        let rules=self.rules.iter().map(|r|appkey_scene::OwnedRule{key:r.key.clone(),fields:r.fields.clone()}).collect();
+        let (pending,job)=appkey_scene::begin(scope,now,rules);self.scene_pending=Some(pending);Some(job)
+    }
+    pub(super) fn reconcile_scene(&mut self,scope:Option<&Scope>,now:Instant){
+        if !self.enabled{self.scene_pending=None;self.scene_receipt=None;return;}
+        if let Some(pending)=self.scene_pending.as_mut(){
+            match pending.poll(scope,now){
+                Poll::Waiting=>{},
+                Poll::Retired=>self.scene_pending=None,
+                Poll::Ready(receipt)=>{self.scene_pending=None;self.scene_receipt=Some(receipt);}
+            }
+        }
+        if self.scene_receipt.as_mut().is_some_and(|r|!r.reconcile(scope,now)){self.scene_receipt=None;}
+    }
+    pub(super) fn scene_waiting(&self)->bool{self.scene_pending.is_some()}
+    pub(super) fn scene_result(&self,now:Instant)->Option<Outcome>{
+        self.enabled.then(||self.scene_receipt.as_ref()?.outcome(now)).flatten()
     }
 }
 
@@ -122,5 +148,26 @@ mod tests {
         a.reject_editor(false,now);assert_eq!(a.result(now),Some(Outcome::InvalidSceneKey));
         a.reconcile(false,now);assert!(!a.enabled);assert_eq!(a.rule_count(),0);assert!(a.rule_key.is_empty()&&a.candidate.is_empty());assert_eq!(a.result(now),None);
         assert!(a.purge_rule&&a.purge_candidate);
+    }
+    #[test]
+    fn sample_uses_current_rule_copy_and_retires_on_edit_or_owner_loss(){
+        let mut a=ManualAdvice::default();let now=Instant::now();
+        let scope=Scope{owner:std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),revision:1};
+        assert!(a.begin_scene(scope.clone(),now).is_none());
+        a.enabled=true;add(&mut a,"fixture.A",now);
+        let job=a.begin_scene(scope.clone(),now).unwrap();
+        a.invalidate();assert!(!job.current(now));
+        let job=a.begin_scene(scope.clone(),now).unwrap();
+        job.run(||8,|_|{
+            let mut out=[0u8;appkey_scene::KEY_CAPACITY];
+            out[..9].copy_from_slice(b"fixture.A");Some(out)
+        });
+        let received=Instant::now();
+        a.reconcile_scene(Some(&scope),received);
+        assert!(matches!(a.scene_result(received),Some(Outcome::Proposed(_))));
+        assert!(a.candidate.is_empty()&&a.result(received).is_none());
+        let replacement=Scope{owner:std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),revision:1};
+        a.reconcile_scene(Some(&replacement),received);
+        assert!(a.scene_result(received).is_none());
     }
 }

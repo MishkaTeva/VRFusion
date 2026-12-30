@@ -476,9 +476,37 @@ class HudContractTest(unittest.TestCase):
         preview = java_block(self.java, r"class\s+CalibrationPreview\s+extends\s+View")
         self.assertIn("if(!hasWindowFocus)clearOwnAlignment();", preview)
         dialog = self.method("showSettingsDialog")
-        self.assertIn("dialog.setOnDismissListener(d->{panel.clearCodecAdvertisementView();panel.clearCodecDoctorView();panel.hideAlignment();", dialog)
-        self.assertIn("panel.hideAlignment();view.setPadding(l,t,r,b);", dialog)
+        self.assertIn("dialog.setOnDismissListener(d->{panel.clearCodecAdvertisementView();panel.clearCodecDoctorView();panel.clearCalibrationPreviews();", dialog)
+        self.assertIn("panel.clearCalibrationPreviews();view.setPadding(l,t,r,b);", dialog)
+        self.assertIn("hideAlignment();hideFocusChart();", self.method("clearCalibrationPreviews"))
         self.assertIn("alignmentVisible=false;", self.method("hideAlignment"))
+
+    def test_focus_chart_is_local_idle_schematic_and_hold_only(self):
+        gate=self.method("focusChartAllowed")
+        for required in ("alignmentAllowed()","proximityInteractiveUnlocked()","cameraDialog==null",
+                         "!UPDATES.busy()","preview.getGlobalVisibleRect(visible)"):
+            self.assertIn(required,gate)
+        toggle=self.method("toggleFocusChart")
+        self.assertLess(toggle.index("if(!focusChartAllowed())return;"),
+                        toggle.index("focusChart.show(focusChartAllowed(),SystemClock.elapsedRealtime())"))
+        touch=self.method("handleFocusChartTouch")
+        self.assertIn("focusChart.press(event.getPointerId(0),panel.focusChartAllowed(),SystemClock.elapsedRealtime())",touch)
+        for required in ("MotionEvent.ACTION_CANCEL","MotionEvent.ACTION_UP","MotionEvent.ACTION_POINTER_DOWN",
+                         "MotionEvent.ACTION_POINTER_UP","focusChart.release()"):
+            self.assertIn(required,touch)
+        draw=self.method("onDraw")
+        self.assertLess(draw.index("focusRenderer.draw("),draw.index("displayPlacement(true)"))
+        for body in (gate,toggle,touch,self.method("hideFocusChart")):
+            self.assertNotRegex(body,r"sendUdp|saveDisplay|SharedPreferences|startService|requestPermissions|setFrameRate|setVisibility")
+        self.assertIn("settingsPanel.clearCalibrationPreviews()",self.method("clearAlignmentSchematic"))
+        renderer=source(ANDROID.with_name("FocusChartRenderer.java"))
+        self.assertEqual(renderer.count("Bitmap.createBitmap("),1)
+        self.assertIn("canvas.clipRect(x,top,x+side,top+side)",renderer)
+        self.assertIn("side/FocusChartSession.cropSide(state)",renderer)
+        for locale in ("values","values-ru"):
+            strings=source(ROOT/"app_src"/"res"/locale/"strings.xml")
+            for key in ("focus_chart_show","focus_chart_hide","focus_chart_description","focus_chart_hint"):
+                self.assertIn(f'name="{key}"',strings)
 
     def test_proximity_explicit_local_scope_and_advisory_only(self):
         compact = re.sub(r"\s+", "", self.java)

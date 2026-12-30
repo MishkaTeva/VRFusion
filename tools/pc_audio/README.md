@@ -46,6 +46,22 @@ No automatic reconnect or restart is attempted after a failed audio lease.
 The selected LAN TCP transport is not encrypted; use it only on a trusted
 local network or the selected USB forwarding route.
 
+## Optional render-clock observations
+
+The tracking launcher accepts `-AudioRenderClockEvidence` only together with
+an explicitly requested `-AudioMic` and `-AudioMicRenderEndpoint`, without
+PC playback or capture-clock evidence. It never requests either audio direction
+on its own. The helper uses the matching `--render-clock-evidence` flag and
+samples `IAudioClock` from that existing WASAPI render client at most once per
+250 ms while phone microphone status is active. Every five seconds it emits
+`VRAUDIO_RENDER_CLOCK_V1 samples pairs unusable no_delta exact` to the local
+launcher console; there is no Control Center display, persistent setting,
+raw audio, position, clock frequency, or QPC export. An inactive microphone
+status resets the aggregate; an unavailable clock is counted as unusable rather
+than interrupting rendering. Counts are observations, not drift, latency,
+microphone quality, or evidence that physical sound reached the endpoint.
+No resampler or automatic clock correction is enabled by this diagnostic.
+
 ## Build and tests
 
 From an x64 Visual Studio Developer PowerShell (no installation performed):

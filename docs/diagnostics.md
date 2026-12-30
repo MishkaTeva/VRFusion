@@ -322,6 +322,24 @@ In **Optics → AppKey advice (manual)**, explicitly enable temporary advice, en
 
 В **Оптика → Подсказка по AppKey (вручную)** явно включи временную подсказку, введи точный ключ и до трёх допустимых оптических значений, затем введи точный ключ для предварительного просмотра совпавшего правила. Ключ скрыт; до 16 правил хранятся только в памяти. Подсказка действует 10 секунд и очищается при изменении ввода, уходе со вкладки, потере фокуса или отзыве сессии. Это ручное предположение, а не подтверждённая сцена SteamVR. Нет применения настроек, автоматического выбора, записи профиля, экспорта и журналирования ключей.
 
+An additional explicit **Compare SteamVR scene snapshot** action is available
+only with a verified current binding and the owned active launcher.
+It uses the existing single OpenVR background worker, never starts SteamVR,
+and does not enumerate installed applications or poses for this request.
+The worker checks the scene PID before, between and after two bounded
+exact-key reads, and compares against a temporary copy of the user's rules.
+Missing, changing or malformed evidence remains unknown. Only a numerical
+draft or a fixed outcome category returns, never a PID or the observed key.
+The result expires from request start at 1.8 seconds and is discarded on
+rule edits, scope replacement, launcher end, focus loss or tab exit.
+Cancellation discards the queued rule copy without waiting for a blocked
+native accessor; the worker takes that copy only after the scene read.
+This is a sampled observation, not continuous scene identity or permission
+to apply settings; an unobserved scene change cannot be excluded. There is
+no polling, automatic profile selection, Apply, persistence or export.
+Mock accessors and headless GUI tests cover this path; the actual OpenVR
+call is not hardware-verified.
+
 ## Offline calibration and handoff preparation / Оффлайн-подготовка калибровки и передачи сессии
 
 The local AVC readback result requires the exact diagnostic worker to terminate and confirm cleanup before it can appear in the still-current settings dialog. A competing decoder reservation, production start, loss of the local Stop receipt, expiry, or scope change invalidates the result. It does not populate the production codec cache or report throughput. The F1 primary handoff state machine uses the existing IMU lease authority and explicit neutral/reset and decoder-ready evidence; it does not switch phones in the running product. The P4 heading calculation requires independently provided Kinect origin, world-to-floor transform and fresh measured HMD pose. The F7 mask presenter accepts only a current authorized in-process 40×30 receipt for a dedicated preview; there is no live mask source or transport yet. Neither P4 nor F7 constitutes a tracked physical boundary, calibration accuracy or safety measurement.
@@ -1196,3 +1214,21 @@ error. Native backend calls are not atomic; the guards suppress and retire
 on observed failures, not a guarantee of invisible compositor content.
 The regression tests use mock backends and synthetic pixels only; no
 OpenVR, D3D11 device, live camera, physical radar or safety validation.
+
+### R4: interactive stationary SDR text chart
+
+The Android optics settings include an explicit local SDR reading chart
+button. It uses the existing idle, focused calibration preview, with the
+additional interactive/unlocked display gate. One generated 1080×1080
+SDR bitmap is used independently in each clipped eye. Holding the chart
+crops the immutable raster symmetrically to 720×720 (1.5×); release,
+pointer cancellation, leaving the chart or ten-second timeout restores
+1×. Closing, resize/focus loss, tracking start, a connected video peer,
+screen lock or lifecycle retirement removes the chart. The clock fence
+rejects rollback and timeout does not rearm the same held gesture.
+It is a synthetic stationary comparison with fixed symmetric centers,
+not the user's lens calibration, live render, head-motion compensation,
+resolution increase, or measured readability. It does not start a
+service, alter the stream, use camera/gyro/mic data or save any settings.
+Host tests cover the interaction state and source wiring; actual phone
+presentation and subjective readability remain untested.
