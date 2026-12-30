@@ -26,9 +26,8 @@
 #if defined(VRFUSION_TEST_RECONFIGURE) && defined(VRFUSION_TEST_DOWNSCALE)
 #error Use one isolated fixture at a time
 #endif
-#ifdef VRFUSION_TEST_DOWNSCALE
+#include "stereo_downscale_session.h"
 #include "stereo_downscale_gpu.h"
-#endif
 #include <memory>
 #include <algorithm>
 #include <array>
@@ -70,6 +69,8 @@ static void hr(HRESULT r,const char* s){if(FAILED(r))hrFailure(r,s);}
 static double ms(Clock::duration d){return std::chrono::duration<double,std::milli>(d).count();}
 static LONG64 ticks(){LARGE_INTEGER t{};QueryPerformanceCounter(&t);return t.QuadPart;}
 struct Args{std::wstring host,stopFile,codec=L"hevc",hdr=L"off";int port=6004,bitrate=50,seconds=0;double fps=120;
+ // Trusted in-process selection only. No CLI flag may manufacture a peer ACK.
+ vrfusion_native::downscale::Selection downscale{};
 #ifdef VRFUSION_TEST_RECONFIGURE
  int testBitrate=0;
 #endif
@@ -112,9 +113,7 @@ struct Sock {SOCKET s=INVALID_SOCKET;bool started=false;DWORD sendTimeoutMs=kNat
   nonblock=0;req(ioctlsocket(s,FIONBIO,&nonblock)==0,"blocking socket");BOOL noDelay=TRUE;req(setsockopt(s,SOL_SOCKET,SO_SNDTIMEO,reinterpret_cast<const char*>(&sendTimeoutMs),sizeof(sendTimeoutMs))==0,"TCP send timeout");req(setsockopt(s,IPPROTO_TCP,TCP_NODELAY,reinterpret_cast<const char*>(&noDelay),sizeof(noDelay))==0,"TCP_NODELAY"); }
 };
 struct SlotIn{ComPtr<ID3D11Texture2D> texture;ComPtr<IDXGIKeyedMutex> key;ComPtr<ID3D11ShaderResourceView> sourceView;vrfusion_native::GpuHdrP010::Surface converted;NV_ENC_REGISTERED_PTR reg=nullptr;NV_ENC_INPUT_PTR mapped=nullptr;bool held=false,inFlight=false;LONG64 seq=0,epoch=0,qpc=0;
-#ifdef VRFUSION_TEST_DOWNSCALE
  std::unique_ptr<vrfusion_native::downscale::GpuAreaScaler> scaled;
-#endif
 };
 struct Consumer{
  Args a;HANDLE mapping=nullptr;State* st=nullptr;uint64_t gen=0,vramSeq=0;uint32_t pid=0,producer=0;LONG64 epoch=0;bool claimed=false,active=false;
@@ -128,20 +127,51 @@ struct Consumer{
  NV_ENC_CONFIG testCfg{};NV_ENC_INITIALIZE_PARAMS testInit{};LONG64 testEpoch=0;
  bool testIssued=false,testPending=false;uint64_t testBefore=0;
 #endif
+ std::optional<vrfusion_native::downscale::ScaleSession> scale;
+ unsigned EncodeWidth()const noexcept{return scale?scale->Geometry().Width():kWidth;}
+ unsigned EncodeHeight()const noexcept{return scale?scale->Geometry().Height():kHeight;}
+ void configureScale(){
+  using namespace vrfusion_native::downscale;
 #ifdef VRFUSION_TEST_DOWNSCALE
- vrfusion_native::downscale::Source scaleSource{};vrfusion_native::downscale::Plan scalePlan{};
+  if(a.testDownscaleEye){
+   req(!a.downscale.request.explicitOptIn&&!a.downscale.current,"conflicting scale fixture");
+   // Only the isolated localhost build injects synthetic evidence.
+   const auto codec=a.codec==L"h264"?Codec::H264Sdr:Codec::HevcSdr;
+   a.downscale.request={true,1,codec,a.testDownscaleEye,a.fps};
+   a.downscale.current=[this,codec](){
+    return DecoderAck{{gen,1,codec,2*a.testDownscaleEye,a.testDownscaleEye,a.fps,true},
+                      static_cast<uint64_t>(Load64(&st->epoch)),a.host,a.port};
+   };
+  }
 #endif
- unsigned EncodeWidth()const noexcept{
-#ifdef VRFUSION_TEST_DOWNSCALE
-  if(a.testDownscaleEye)return scalePlan.Width();
-#endif
-  return kWidth;
+  if(!a.downscale.request.explicitOptIn)return;
+  req(!scale&&a.hdr==L"off"&&(a.codec==L"h264"||a.codec==L"hevc"),"downscale requires SDR");
+  // attach() has verified the descriptors of every shared slot.
+  const Source source{gen,kWidth,kHeight,kFormat,1,1,1};
+  scale.emplace(std::move(a.downscale),source,a.codec==L"h264"?Codec::H264Sdr:Codec::HevcSdr,
+                a.fps,a.host,a.port,static_cast<uint64_t>(Load64(&st->epoch)));
+  req(scale->Valid(),"downscale decoder acknowledgement missing or mismatched");
  }
- unsigned EncodeHeight()const noexcept{
-#ifdef VRFUSION_TEST_DOWNSCALE
-  if(a.testDownscaleEye)return scalePlan.Height();
-#endif
-  return kHeight;
+ void checkScaleOwner(LONG64 expectedEpoch){
+  // The coordinator read can race a producer retirement or standby change.
+  guard(active);
+  req(Load64(&st->epoch)==expectedEpoch,"downscale epoch changed during acknowledgement");
+ }
+ void checkScalePeer(LONG64 currentEpoch){
+  if(!scale)return;
+  req(scale->Current(st->generation,static_cast<uint64_t>(currentEpoch)),"downscale peer changed");
+  checkScaleOwner(currentEpoch);
+ }
+ vrfusion_native::downscale::FrameEvidence checkScaleFrame(const SlotIn& sl,vrfusion_native::downscale::ScaleStage stage){
+  guard(true);
+  const vrfusion_native::downscale::FrameEvidence evidence{
+   scale->Geometry().sessionRevision,static_cast<uint64_t>(sl.epoch),static_cast<uint64_t>(Load64(&st->epoch)),
+   static_cast<uint64_t>(sl.seq),static_cast<uint64_t>(lastSeq),claimed&&active&&alive(true),sl.held};
+  req(scale->CheckFrame(st->generation,evidence,stage,sl.mapped!=nullptr,sl.inFlight),"downscale frame ownership lost");
+  checkScaleOwner(sl.epoch);
+  const auto now=ticks();
+  req(sl.qpc>0&&sl.qpc<=now&&qpf.QuadPart>0&&(now-sl.qpc)*1000.0/qpf.QuadPart<=100,"downscale frame expired");
+  return evidence;
  }
  explicit Consumer(Args args):a(std::move(args)),pid(GetCurrentProcessId()){QueryPerformanceFrequency(&qpf);}
  void check(NVENCSTATUS status,const char* op){if(status!=NV_ENC_SUCCESS){const char* detail=enc&&api.nvEncGetLastErrorString?api.nvEncGetLastErrorString(enc):nullptr;throw std::runtime_error(std::string(op)+" NVENC="+std::to_string(status)+(detail?std::string(" ")+detail:""));}}
@@ -198,18 +228,7 @@ struct Consumer{
   if(a.hdr==L"hdr10plus")dynamicAnalysis=std::make_unique<vrfusion_native::GpuHdr10PlusAnalysis>(device.Get(),kWidth,kHeight);
   if(a.hdr==L"dovi_p81"){doviRpu=std::make_unique<vrfusion_native::DoviRpu>();doviAnalysis=std::make_unique<vrfusion_native::GpuDoviLuma>(device.Get(),kWidth,kHeight);}
 
-#ifdef VRFUSION_TEST_DOWNSCALE
-  if(a.testDownscaleEye){
-   using namespace vrfusion_native::downscale;
-   const auto scaleCodec=h264?Codec::H264Sdr:Codec::HevcSdr;
-   // Only the explicit localhost synthetic fixture may construct this receipt.
-   // This is NOT a live selected-phone acknowledgement or a wire contract.
-   scaleSource={gen,kWidth,kHeight,kSourceFormat,1,1,1};
-   const Request request{true,1,scaleCodec,a.testDownscaleEye,a.fps};
-   const PeerGeometry fixture{gen,1,scaleCodec,2*a.testDownscaleEye,a.testDownscaleEye,a.fps,true};
-   scalePlan=MakePlan(request,scaleSource,fixture);req(scalePlan.MatchesSource(scaleSource),"test downscale plan rejected");
-  }
-#endif
+  if(scale)checkScalePeer(Load64(&st->epoch));
   NV_ENC_INITIALIZE_PARAMS init{};init.version=NV_ENC_INITIALIZE_PARAMS_VER;init.encodeGUID=codec;init.presetGUID=NV_ENC_PRESET_P1_GUID;init.tuningInfo=NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY;init.encodeWidth=EncodeWidth();init.encodeHeight=EncodeHeight();init.darWidth=EncodeWidth();init.darHeight=EncodeHeight();init.frameRateNum=static_cast<uint32_t>(std::lround(a.fps*1000));init.frameRateDen=1000;init.enableEncodeAsync=1;init.enablePTD=1;init.encodeConfig=&cfg;init.maxEncodeWidth=EncodeWidth();init.maxEncodeHeight=EncodeHeight();check(api.nvEncInitializeEncoder(enc,&init),h264?"initialize H264 High SDR":(main10?"initialize HEVC Main10":"initialize HEVC Main SDR"));
 #ifdef VRFUSION_TEST_RECONFIGURE
   if(a.testBitrate){
@@ -222,9 +241,7 @@ struct Consumer{
   for(auto& sl:slots){
    if(converter){hr(device->CreateShaderResourceView(sl.texture.Get(),nullptr,&sl.sourceView),"HDR source SRV");sl.converted=converter->CreateSurface();}
    ID3D11Texture2D* encodeTexture=converter?sl.converted.texture.Get():sl.texture.Get();
-#ifdef VRFUSION_TEST_DOWNSCALE
-   if(a.testDownscaleEye){sl.scaled=std::make_unique<vrfusion_native::downscale::GpuAreaScaler>(device.Get(),scalePlan,scaleSource,sl.texture.Get());encodeTexture=sl.scaled->Output();}
-#endif
+   if(scale){sl.scaled=std::make_unique<vrfusion_native::downscale::GpuAreaScaler>(device.Get(),scale->Geometry(),scale->Input(),sl.texture.Get());encodeTexture=sl.scaled->Output();}
    NV_ENC_REGISTER_RESOURCE reg{};reg.version=NV_ENC_REGISTER_RESOURCE_VER;reg.resourceType=NV_ENC_INPUT_RESOURCE_TYPE_DIRECTX;reg.width=EncodeWidth();reg.height=EncodeHeight();reg.resourceToRegister=encodeTexture;reg.bufferFormat=inputFormat;reg.bufferUsage=NV_ENC_INPUT_IMAGE;check(api.nvEncRegisterResource(enc,&reg),"register GPU input");sl.reg=reg.registeredResource;}
   NV_ENC_CREATE_BITSTREAM_BUFFER bs{};bs.version=NV_ENC_CREATE_BITSTREAM_BUFFER_VER;check(api.nvEncCreateBitstreamBuffer(enc,&bs),"output bitstream");bitstream=bs.bitstreamBuffer;
   event=CreateEventW(nullptr,FALSE,FALSE,nullptr);eos=CreateEventW(nullptr,FALSE,FALSE,nullptr);req(event&&eos,"create NVENC event");NV_ENC_EVENT_PARAMS ev{};ev.version=NV_ENC_EVENT_PARAMS_VER;ev.completionEvent=event;check(api.nvEncRegisterAsyncEvent(enc,&ev),"register output event");eventRegistered=true;ev.completionEvent=eos;check(api.nvEncRegisterAsyncEvent(enc,&ev),"register EOS event");eosRegistered=true;
@@ -244,6 +261,7 @@ struct Consumer{
   // A partial AU is never resumed on the same connection after a timeout.
   const auto sendDeadline=Clock::now()+std::chrono::milliseconds(kNativeAuSendBudgetMs);
   bool began=false;while(n){guard(true);if(Load64(&st->epoch)!=auEpoch){if(began)throw std::runtime_error("epoch changed mid-TCP access unit; restart transport");return false;}
+   checkScalePeer(auEpoch);
    const auto now=Clock::now();
    if(now>=sendDeadline)throw TransportFailure("TCP send failed/timeout","send",WSAETIMEDOUT);
    const DWORD remaining=static_cast<DWORD>(std::chrono::ceil<std::chrono::milliseconds>(sendDeadline-now).count());
@@ -267,16 +285,13 @@ struct Consumer{
   if(doviAnalysis)doviAnalysis->Dispatch(ctx.Get(),sl.sourceView.Get(),static_cast<uint64_t>(sl.seq));
   if(converter){const auto mode=(a.hdr==L"hdr10"||a.hdr==L"hdr10plus"||a.hdr==L"dovi_p81")?vrfusion_native::HdrTransfer::PQ:(a.hdr==L"hlg"?vrfusion_native::HdrTransfer::HLG:vrfusion_native::HdrTransfer::SDR10);converter->Convert(ctx.Get(),sl.sourceView.Get(),sl.converted,mode);ctx->Flush();}
   if(dynamicAnalysis){const auto measured=dynamicAnalysis->Readback(ctx.Get());const auto stats=vrfusion_native::hdr10plus::ReduceSampled(measured.histogram,measured.maxScl,measured.sumMaxQ6,measured.count,(kWidth/12)*(kHeight/12));dynamicPayload=vrfusion_native::hdr10plus::SerializeT35(stats);}
-#ifdef VRFUSION_TEST_DOWNSCALE
   if(sl.scaled){
-   guard(true);req(Load64(&st->epoch)==auEpoch&&sl.seq>lastSeq&&lastSeq>=0,"test scale freshness lost before dispatch");
-   const vrfusion_native::downscale::FrameEvidence evidence{scalePlan.sessionRevision,static_cast<uint64_t>(auEpoch),static_cast<uint64_t>(Load64(&st->epoch)),static_cast<uint64_t>(sl.seq),static_cast<uint64_t>(lastSeq),alive(true),sl.held};
-   req(sl.scaled->Dispatch(ctx.Get(),scaleSource,evidence),"test scale rejected");
+   const auto evidence=checkScaleFrame(sl,vrfusion_native::downscale::ScaleStage::Dispatch);
+   req(sl.scaled->Dispatch(ctx.Get(),scale->Input(),evidence),"downscale dispatch rejected");
    // Until encode completion, any failing map/submit must abandon the generation
    // rather than return the keyed source while compute may still read it.
    abandoned=true;ctx->Flush();
   }
-#endif
   vrfusion_native::DoviRpu::Result rpu{};
   NV_ENC_MAP_INPUT_RESOURCE map{};map.version=NV_ENC_MAP_INPUT_RESOURCE_VER;map.registeredResource=sl.reg;check(api.nvEncMapInputResource(enc,&map),"map frame");sl.mapped=map.mappedResource;req(map.mappedBufferFmt==inputFormat,"mapped format mismatch");
   NV_ENC_PIC_PARAMS p{};p.version=NV_ENC_PIC_PARAMS_VER;p.inputBuffer=sl.mapped;p.bufferFmt=inputFormat;p.inputWidth=EncodeWidth();p.inputHeight=EncodeHeight();p.outputBitstream=bitstream;p.completionEvent=event;p.pictureStruct=NV_ENC_PIC_STRUCT_FRAME;p.inputTimeStamp=static_cast<uint64_t>(sl.seq);p.inputDuration=1;p.frameIdx=static_cast<uint32_t>(sl.seq);
@@ -289,6 +304,7 @@ struct Consumer{
   NV_ENC_SEI_PAYLOAD dynamicSei{};
   if(dynamicAnalysis){dynamicSei.payloadType=4;dynamicSei.payloadSize=static_cast<uint32_t>(dynamicPayload.size());dynamicSei.payload=dynamicPayload.data();p.codecPicParams.hevcPicParams.seiPayloadArrayCnt=1;p.codecPicParams.hevcPicParams.seiPayloadArray=&dynamicSei;}
   if(forceIdr)p.encodePicFlags=NV_ENC_PIC_FLAG_FORCEIDR|NV_ENC_PIC_FLAG_OUTPUT_SPSPPS;
+  if(sl.scaled)checkScaleFrame(sl,vrfusion_native::downscale::ScaleStage::Submit);
   const auto code=api.nvEncEncodePicture(enc,&p);if(code!=NV_ENC_SUCCESS){check(code,"encode picture");}sl.inFlight=true;
   if(doviAnalysis){try{const auto luma=doviAnalysis->Readback(ctx.Get());rpu=doviRpu->Generate(luma.minNits,luma.maxNits,luma.meanNits);if(rpu.stats.normalized)++doviNormalized;if(doviLoggedEpoch!=static_cast<uint64_t>(auEpoch)){doviLoggedEpoch=static_cast<uint64_t>(auEpoch);const auto& stt=rpu.stats;std::cout<<"GPU_NATIVE_DOVI_L1 epoch="<<auEpoch<<" measured="<<stt.measured_min<<","<<stt.measured_max<<","<<stt.measured_avg<<" encoded="<<stt.encoded_min<<","<<stt.encoded_max<<","<<stt.encoded_avg<<" normalized="<<stt.normalized<<" samples="<<luma.samples<<"\n"<<std::flush;}}catch(...){if(WaitForSingleObject(event,1000)==WAIT_OBJECT_0)sl.inFlight=false;else abandoned=true;throw;}}
   const auto until=Clock::now()+std::chrono::seconds(1);bool stale=false;
@@ -296,9 +312,7 @@ struct Consumer{
    if(!alive(true)||Load64(&st->epoch)!=auEpoch||cancelled()||(a.seconds&&Clock::now()>=deadline))stale=true;
    if(alive(true))heartbeat();}
   sl.inFlight=false;
-#ifdef VRFUSION_TEST_DOWNSCALE
   if(sl.scaled)abandoned=false; // encoder completion owns the private surface fence
-#endif
   NV_ENC_LOCK_BITSTREAM lock{};lock.version=NV_ENC_LOCK_BITSTREAM_VER;lock.outputBitstream=bitstream;lock.doNotWait=1;check(api.nvEncLockBitstream(enc,&lock),"lock bitstream");locked=true;const auto encodeDoneQpc=ticks();
   req(lock.outputTimeStamp==static_cast<uint64_t>(sl.seq)&&lock.pictureType!=NV_ENC_PIC_TYPE_B&&lock.bitstreamBufferPtr&&lock.bitstreamSizeInBytes>=5&&lock.bitstreamSizeInBytes<=8*1024*1024,"bad encoded frame identity");
   req(a.codec==L"h264"?vrfusion_native::ValidH264Au(static_cast<const uint8_t*>(lock.bitstreamBufferPtr),lock.bitstreamSizeInBytes,forceIdr):vrfusion_native::ValidAu(static_cast<const uint8_t*>(lock.bitstreamBufferPtr),lock.bitstreamSizeInBytes,forceIdr),"invalid codec AU or missing epoch parameter sets/IDR");
@@ -315,7 +329,7 @@ struct Consumer{
    std::cout<<"GPU_NATIVE_TEST_RECONFIGURED epoch="<<auEpoch<<" before="<<testBefore<<" bitrate="<<a.bitrate<<" idr=1\n"<<std::flush;}
 #endif
 #ifdef VRFUSION_TEST_DOWNSCALE
-  if(sl.scaled&&forceIdr)std::cout<<"GPU_NATIVE_TEST_DOWNSCALE epoch="<<auEpoch<<" width="<<EncodeWidth()<<" height="<<EncodeHeight()<<" before="<<sent<<" idr=1\n"<<std::flush;
+  if(a.testDownscaleEye&&forceIdr)std::cout<<"GPU_NATIVE_TEST_DOWNSCALE epoch="<<auEpoch<<" width="<<EncodeWidth()<<" height="<<EncodeHeight()<<" before="<<sent<<" idr=1\n"<<std::flush;
 #endif
   epochs.Commit(static_cast<uint64_t>(auEpoch));const vrfusion_telemetry::FrameKey key{gen,static_cast<uint64_t>(auEpoch),static_cast<uint64_t>(sl.seq)};const vrfusion_telemetry::FrameTimings timings{qpf.QuadPart,sl.qpc,tickNow,encodeDoneQpc,ticks()};frameTelemetry.Observe(key,timings);sceneStages.Observe(key,timings);bytes+=packet.size();++sent;lag.push(ms(Clock::now()-capture));age.push(sourceAge+ms(Clock::now()-capture));return true;
  }
@@ -362,7 +376,9 @@ struct Consumer{
   testCfg=candidate;testInit.encodeConfig=&testCfg;a.bitrate=a.testBitrate;testIssued=true;testPending=true;testBefore=sent;epochs.DiscardEncoded();
  }
 #endif
- void runCore(){if(cancelled())throw Stop();attach();guard(false);initEncoder();guard(false);tcp.connectTo(a);claim();
+ void runCore(){if(cancelled())throw Stop();attach();guard(false);configureScale();initEncoder();guard(false);
+  if(scale)checkScalePeer(Load64(&st->epoch));
+  tcp.connectTo(a);claim();
 #ifdef VRFUSION_TEST_RECONFIGURE
   testEpoch=epoch;
 #endif

@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 mod hud_text;
 mod hud_notice;
+mod hud_evidence;
 mod radar;
 mod texture_backend;
 mod radar_texture;
@@ -24,7 +25,7 @@ use std::io::Read;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use radar_texture::{RadarTexture, TextureBackend};
-use radar::{decode_vfrd, VFRadarPacket, camera_frame_current, floor_ring, has_current_radar, measured_hand, read_current_camera_frame, set_camera_enabled, current_frame_grid, ProximityAlert, RADAR_MAX_AGE};
+use radar::{decode_vfrd, VFRadarPacket, camera_frame_current, floor_ring, has_current_radar, lowest_hand, map_grid_pixel, measured_hands, tracked_radar_head, read_current_camera_frame, set_camera_enabled, current_frame_grid, RADAR_MAX_AGE};
 
 const HUD_W: usize = 340;
 const HUD_H: usize = 260;
@@ -627,34 +628,17 @@ fn render_floor_grid(c: &mut Canvas, pkt: Option<&VFRadarPacket>, alert_dist: f3
     }
 }
 
-fn tracked_radar_head(pkt: &VFRadarPacket) -> bool {
-    pkt.kinect_tracking != 0 && pkt.head_y > 0.25
-        && [pkt.head_x, pkt.head_y, pkt.head_z].into_iter().all(f32::is_finite)
-}
-
-fn measured_hands(pkt: &VFRadarPacket) -> [Option<[f32; 3]>; 2] {
-    let head = [pkt.head_x, pkt.head_y, pkt.head_z];
-    let tracked = pkt.kinect_tracking != 0;
-    [
-        measured_hand(tracked, head, [pkt.lhand_x, pkt.lhand_y, pkt.lhand_z]),
-        measured_hand(tracked, head, [pkt.rhand_x, pkt.rhand_y, pkt.rhand_z]),
-    ]
-}
-
-fn lowest_hand(hands: [Option<[f32; 3]>; 2]) -> Option<f32> {
-    hands.into_iter().flatten().map(|p| p[1]).reduce(f32::min)
-}
-
 fn render_radar_hud(c: &mut Canvas, pkt: &VFRadarPacket, alert_dist: f32) {
     c.clear(14, 17, 26, 220);
     let w = c.w as isize;
     let h = c.h as isize;
 
-    let min_obs = if pkt.min_obs_dist.is_finite() { pkt.min_obs_dist } else { 99.0 };
-    let floor_y = if pkt.floor_y.is_finite() { pkt.floor_y.clamp(-9.99, 9.99) } else { 0.0 };
-    let tilt_deg = if pkt.tilt_deg.is_finite() { pkt.tilt_deg.clamp(-99.0, 99.0) } else { 0.0 };
+    let min_obs = (0.0..10.0).contains(&{pkt.min_obs_dist}).then_some(pkt.min_obs_dist);
+    let floor_y = (-9.99..=9.99).contains(&{pkt.floor_y}).then_some(pkt.floor_y);
+    let tilt_deg = (-99.0..=99.0).contains(&{pkt.tilt_deg}).then_some(pkt.tilt_deg);
 
-    let warn = min_obs < alert_dist;
+    let zone = hud_notice::grid_safety(&pkt.grid, pkt.min_obs_dist, alert_dist);
+    let warn = zone == hud_notice::GridSafety::NearObstacle;
     let border_col = if warn { (255, 70, 70) } else { (0, 210, 255) };
     c.fill_rect(0, 0, w, 3, border_col.0, border_col.1, border_col.2, 255);
     c.fill_rect(0, h - 3, w, 3, border_col.0, border_col.1, border_col.2, 255);
@@ -662,10 +646,9 @@ fn render_radar_hud(c: &mut Canvas, pkt: &VFRadarPacket, alert_dist: f32) {
     c.fill_rect(w - 3, 0, 3, h, border_col.0, border_col.1, border_col.2, 255);
 
     // Header
-    let zone = hud_notice::grid_safety(&pkt.grid, pkt.min_obs_dist, alert_dist);
     if warn {
         c.fill_rect(3, 3, w - 6, 28, 170, 25, 25, 230);
-        let msg = hud_text::object_near(min_obs);
+        let msg = hud_text::object_near(pkt.min_obs_dist);
         c.draw_text(12, 10, &msg, 2, 255, 255, 255, 255);
     } else if zone == hud_notice::GridSafety::Unknown {
         c.fill_rect(3, 3, w - 6, 28, 70, 50, 15, 230);
@@ -694,32 +677,32 @@ fn render_radar_hud(c: &mut Canvas, pkt: &VFRadarPacket, alert_dist: f32) {
     }
 
     // Head & Hands on radar (exact 4m x 4m)
-    let map_pt = |px: f32, pz: f32| -> (isize, isize) {
-        let gx = ((px + 2.0) / 4.0 * 192.0).clamp(2.0, 189.0) as isize;
-        let gz = ((pz + 2.0) / 4.0 * 192.0).clamp(2.0, 189.0) as isize;
-        (rx0 + gx, ry0 + gz)
+    let map_pt = |px: f32, pz: f32| -> Option<(isize, isize)> {
+        Some((rx0+map_grid_pixel(px,192)?,ry0+map_grid_pixel(pz,192)?))
     };
-    let (hx, hz) = map_pt(pkt.head_x, pkt.head_z);
     let hands = measured_hands(pkt);
     for [x, _, z] in hands.into_iter().flatten() {
-        let (px, pz) = map_pt(x, z);
-        c.fill_circle(px, pz, 4, 0, 240, 120, 255);
+        if let Some((px,pz))=map_pt(x,z){c.fill_circle(px,pz,4,0,240,120,255);}
     }
-    c.fill_circle(hx, hz, 6, 0, 220, 255, 255);
+    if tracked_radar_head(pkt){
+        if let Some((hx,hz))=map_pt(pkt.head_x,pkt.head_z){c.fill_circle(hx,hz,6,0,220,255,255);}
+    }
 
     // Right column telemetry
     let tx = 212isize;
-    let obs_str = hud_text::obstacle((min_obs < 10.0).then_some(min_obs));
+    let obs_str = hud_text::obstacle(min_obs);
     let flr_str = hud_text::height(floor_y);
     let tlt_str = hud_text::tilt(tilt_deg);
-    let kin_str = hud_text::kinect(pkt.kinect_tracking != 0);
-    let imu_str = hud_text::imu(pkt.imu_alive != 0);
+    let kin_reported=tracked_radar_head(pkt);
+    let imu_reported=pkt.imu_alive==1;
+    let kin_str = hud_text::kinect(kin_reported);
+    let imu_str = hud_text::imu(imu_reported);
 
     c.draw_text(tx, 44, &obs_str, 2, if warn { 255 } else { 220 }, if warn { 90 } else { 240 }, 90, 255);
     c.draw_text(tx, 68, &flr_str, 2, 180, 230, 255, 255);
     c.draw_text(tx, 92, &tlt_str, 2, 180, 230, 255, 255);
-    c.draw_text(tx, 124, kin_str, 2, if pkt.kinect_tracking != 0 { 0 } else { 180 }, 240, 140, 255);
-    c.draw_text(tx, 148, imu_str, 2, if pkt.imu_alive != 0 { 0 } else { 180 }, 240, 140, 255);
+    c.draw_text(tx, 124, kin_str, 2, if kin_reported { 0 } else { 180 }, 240, 140, 255);
+    c.draw_text(tx, 148, imu_str, 2, if imu_reported { 0 } else { 180 }, 240, 140, 255);
 
     // A visible packet heartbeat distinguishes a stationary room from a
     // stopped overlay. Keep it compact in the existing telemetry column.
@@ -731,6 +714,20 @@ fn render_radar_hud(c: &mut Canvas, pkt: &VFRadarPacket, alert_dist: f32) {
     let floor_warn = min_hand_y.is_some_and(|y| y < 0.35);
     let flr_msg = hud_text::hand(min_hand_y, floor_warn);
     c.draw_text(12, 238, &flr_msg, 2, if floor_warn { 255 } else { 140 }, if floor_warn { 190 } else { 210 }, 120, 255);
+}
+
+/// No map, ring, obstacle distance, pose marker or clear judgement without
+/// radar evidence. Only a fresh independent hand coordinate can fill one row.
+fn render_partial_hud(c:&mut Canvas,hand_y:Option<f32>){
+    c.clear(14,17,26,220);
+    c.draw_text(12,12,hud_text::RADAR_TITLE,2,0,230,255,255);
+    c.draw_text(12,44,hud_text::RADAR_NO_DATA,2,255,195,90,255);
+    c.draw_text(12,72,hud_text::RADAR_UNKNOWN_NOT_SAFE,2,255,195,90,255);
+    if let Some(y)=hand_y.filter(|v|v.is_finite()&&v.abs()<=10.0){
+        c.draw_text(12,114,hud_text::HAND_REPORTED,2,140,180,210,255);
+        let near=y<0.35;
+        c.draw_text(12,146,&hud_text::hand(Some(y),near),2,if near{255}else{140},if near{190}else{210},120,255);
+    }
 }
 
 fn main() {
@@ -911,7 +908,7 @@ fn main() {
     let mut hud_alpha: f32 = 0.0;
     let mut floor_texture = RadarTexture::default();
     let mut hud_texture = RadarTexture::default();
-    let mut proximity = ProximityAlert::default();
+    let mut proximity = hud_evidence::ProximityChannels::default();
     let mut radar_notice = hud_notice::RadarLossNotice::default();
     let start = Instant::now();
     let mut last_cam_seq: u64 = 0;
@@ -923,6 +920,7 @@ fn main() {
     let mut packet_count = 0u64;
     let mut rejected_packets = 0u64;
     let mut previous_live = false;
+    let mut previous_hud_content=hud_evidence::Content::Unavailable;
     let mut raw_buf = [0u8; 4608];
     let mut cmd_buf = [0u8; COMMAND_DATAGRAM_CAPACITY];
 
@@ -1019,11 +1017,9 @@ fn main() {
                 if !next.accepts_after(pkt.seq, age) { rejected_packets += 1; continue; }
                 let now = Instant::now();
                 has_current_grid = next.grid.iter().any(|&v| v != 0);
-                let measured = has_current_radar(Duration::ZERO, tracked_radar_head(&next), has_current_grid, next.min_obs_dist);
-                if age >= RADAR_MAX_AGE { radar_notice.reset(); }
-                if age >= RADAR_MAX_AGE || !measured {
-                    proximity = ProximityAlert::default();
-                }
+                let evidence=hud_evidence::Evidence::observe(&next,Duration::ZERO,has_current_grid);
+                if age>=RADAR_MAX_AGE{radar_notice.reset();proximity.reset();}
+                proximity.retire_missing(evidence);
                 packet_count += 1;
                 pkt = next;
                 got_pkt = true;
@@ -1034,38 +1030,37 @@ fn main() {
         }
 
         let packet_age = last_packet_time.elapsed();
-        let active_stream = packet_age < RADAR_MAX_AGE;
-        let has_valid_skel = tracked_radar_head(&pkt);
-        let radar_live =
-            has_current_radar(packet_age, has_valid_skel, has_current_grid, pkt.min_obs_dist);
+        let evidence=hud_evidence::Evidence::observe(&pkt,packet_age,has_current_grid);
+        let radar_live=evidence.radar_live;
         let raw_near_obs = radar_live && pkt.min_obs_dist < alert_dist;
-        let raw_near_floor = active_stream && has_valid_skel
-            && lowest_hand(measured_hands(&pkt)).is_some_and(|y| y < 0.35);
-        if alert_distance_changed { proximity = ProximityAlert::default(); }
-        let show_auto = proximity.update(start.elapsed(), active_stream && has_valid_skel,
-            got_pkt, raw_near_obs || raw_near_floor);
+        if alert_distance_changed { proximity.reset_obstacle(); }
+        let auto=proximity.update(start.elapsed(),evidence,got_pkt,raw_near_obs);
 
         let target_floor_alpha = match floor_mode {
             2 => 0.85,
-            1 if show_auto => 0.85,
+            1 if auto.floor => 0.85,
             _ => 0.0,
         };
         // Auto mode can explain a previously measured radar becoming unavailable.
         // This is a local P0 availability notice, not an obstacle/safety inference.
-        // The existing no-data render branch below is the only content when not live.
+        // A fresh hand coordinate can remain visible separately; an unknown
+        // occupancy grid is never presented as measured/cleared space.
         let notice = radar_notice.update(start.elapsed(), radar_mode==1, radar_live,
             got_pkt && radar_live);
-        let target_hud_alpha = hud_notice::radar_hud_target(radar_mode, show_auto, notice);
+        let target_hud_alpha = hud_notice::radar_hud_target(radar_mode, auto.hud, notice);
 
         floor_alpha = smooth_alpha(floor_alpha, target_floor_alpha);
         hud_alpha = smooth_alpha(hud_alpha, target_hud_alpha);
 
         let live_changed = previous_live != radar_live;
         previous_live = radar_live;
+        let hud_content=evidence.content();
+        let hud_changed=previous_hud_content!=hud_content;
+        previous_hud_content=hud_content;
         if !radar_live {
             // Never fade an expired radar surface for automatic/off modes.
             if target_floor_alpha == 0.0 { floor_alpha = 0.0; }
-            if target_hud_alpha == 0.0 { hud_alpha = 0.0; }
+            if target_hud_alpha == 0.0 && !hud_content.requires_receipt() { hud_alpha = 0.0; }
         }
         let mut render_pkt = pkt;
         // VFRD has no coordinate-frame identity. Never merge cells from
@@ -1089,16 +1084,13 @@ fn main() {
             });
         }
         if let Some(h) = hud_handle {
-            if live_changed || grid_changed || alert_distance_changed || (radar_live && got_pkt) { hud_texture.invalidate(); }
+            if hud_changed || grid_changed || alert_distance_changed || (hud_content.requires_receipt() && got_pkt) { hud_texture.invalidate(); }
             hud_texture.update_guarded(&vr, h, hud_alpha, &mut hud_canvas,
-                || !radar_live||Instant::now().checked_duration_since(last_packet_time).is_some_and(|age|age<RADAR_MAX_AGE), |hud_canvas| {
+                || !hud_content.requires_receipt()||Instant::now().checked_duration_since(last_packet_time).is_some_and(|age|age<RADAR_MAX_AGE), |hud_canvas| {
                 if radar_live {
                     render_radar_hud(hud_canvas, &render_pkt, alert_dist);
                 } else {
-                    hud_canvas.clear(14, 17, 26, 220);
-                    hud_canvas.draw_text(12, 12, hud_text::RADAR_TITLE, 2, 0, 230, 255, 255);
-                    hud_canvas.draw_text(12, 44, hud_text::RADAR_NO_DATA, 2, 255, 195, 90, 255);
-                    hud_canvas.draw_text(12, 72, hud_text::RADAR_UNKNOWN_NOT_SAFE, 2, 255, 195, 90, 255);
+                    render_partial_hud(hud_canvas,evidence.hand_y);
                 }
             });
         }
@@ -1222,11 +1214,39 @@ mod tests {
         assert_border(&canvas, [0, 210, 255, 255]);
         assert!(count(&canvas, [0, 240, 120, 255]) > 0);
         assert!(count(&canvas, [255, 190, 120, 255]) > 0);
-        // Verify non-warning bottom bar ("FLOOR: 0.00M  HAND: 1.25M") and worst-case
+        // Verify non-warning bottom bar ("HAND Y: 1.25M") and worst-case
         // right-column strings ("OBS:9.99M", "HGT:-1.65M") fit strictly inside the border.
         pkt.rhand_y = 1.25;
         render_radar_hud(&mut canvas, &pkt, 0.85);
         assert_border(&canvas, [0, 210, 255, 255]);
+    }
+
+    #[test]
+    fn partial_hud_keeps_current_hand_warning_but_no_map_or_old_marker(){
+        let mut canvas=Canvas::new(HUD_W,HUD_H);
+        let has=|c:&Canvas,rgba:[u8;4]|c.buf.chunks_exact(4).any(|p|p==rgba);
+        render_partial_hud(&mut canvas,Some(0.12));
+        assert!(has(&canvas,[255,190,120,255]));
+        assert!(!has(&canvas,[0,240,120,255])&&!has(&canvas,[0,220,255,255]));
+        assert!(!has(&canvas,[0,240,180,160]));
+        render_partial_hud(&mut canvas,None);
+        assert!(!has(&canvas,[255,190,120,255]));
+        render_partial_hud(&mut canvas,Some(f32::NAN));
+        assert!(!has(&canvas,[255,190,120,255]));
+        assert!(has(&canvas,[255,195,90,255])); // unknown status remains
+    }
+
+    #[test]
+    fn radar_hud_does_not_invent_coordinates_or_warning_from_invalid_fields(){
+        let mut pkt:VFRadarPacket=unsafe{std::mem::zeroed()};
+        pkt.kinect_tracking=1;pkt.head_y=1.6;pkt.head_x=2.2;
+        pkt.lhand_x=3.0;pkt.lhand_y=0.8;pkt.rhand_x=3.0;pkt.rhand_y=0.9;
+        pkt.min_obs_dist=-0.1;pkt.floor_y=f32::NAN;pkt.tilt_deg=f32::INFINITY;
+        let mut canvas=Canvas::new(HUD_W,HUD_H);
+        render_radar_hud(&mut canvas,&pkt,0.85);
+        assert_eq!(&canvas.buf[..4],&[0,210,255,255]);
+        assert!(!canvas.buf.chunks_exact(4).any(|p|p==[0,240,120,255]||p==[0,220,255,255]));
+        assert!(canvas.buf.chunks_exact(4).any(|p|p==[255,195,90,255]));
     }
 
     #[test]
@@ -1313,7 +1333,7 @@ mod tests {
 
     #[test]
     fn warning_strings_use_supported_bitmap_glyphs() {
-        for label in [hud_text::RADAR_NO_DATA, hud_text::RADAR_UNKNOWN_NOT_SAFE, hud_text::RADAR_LOW_GRID] {
+        for label in [hud_text::RADAR_NO_DATA, hud_text::RADAR_UNKNOWN_NOT_SAFE, hud_text::RADAR_LOW_GRID,hud_text::HAND_REPORTED] {
             for ch in label.chars().filter(|c| !c.is_ascii_whitespace()) {
                 let mut c = Canvas::new(12, 12);
                 let s = ch.to_string();

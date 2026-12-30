@@ -627,9 +627,9 @@ class HudContractTest(unittest.TestCase):
         self.assertIn("!gyroRestProbe.running()", reconcile)
         self.assertIn("cancelGyroRestDiagnostic()", reconcile)
         self.assertIn("settingsPanel.reconcileGyroRest()", self.hud)
-        self.assertIn("(activePeer!=0||trackingEpoch!=null)&&settingsPanel!=null&&settingsPanel.gyroRestScope!=null)cancelGyroRestDiagnostic()", self.hud)
-        self.assertIn("(connected||quarantined)&&settingsPanel!=null&&settingsPanel.gyroRestScope!=null)cancelGyroRestDiagnostic()", self.method("updateVideoStatus"))
-        self.assertIn("startButtonAction!=ButtonAction.START&&settingsPanel!=null&&settingsPanel.gyroRestScope!=null)cancelGyroRestDiagnostic()", self.method("updateStartButton"))
+        self.assertIn("(activePeer!=0||trackingEpoch!=null)&&settingsPanel!=null&&(settingsPanel.gyroRestScope!=null||settingsPanel.magneticScope!=null))cancelGyroRestDiagnostic()", self.hud)
+        self.assertIn("(connected||quarantined)&&settingsPanel!=null&&(settingsPanel.gyroRestScope!=null||settingsPanel.magneticScope!=null))cancelGyroRestDiagnostic()", self.method("updateVideoStatus"))
+        self.assertIn("startButtonAction!=ButtonAction.START&&settingsPanel!=null&&(settingsPanel.gyroRestScope!=null||settingsPanel.magneticScope!=null))cancelGyroRestDiagnostic()", self.method("updateStartButton"))
         self.assertIn("reconcileGyroRest()", self.method("refreshSwitchStates"))
         for name in ("onPause", "onStop", "onDestroy", "makeCurrentActivity", "buildStereoVRUI",
                      "surfaceCreated", "surfaceChanged", "surfaceDestroyed", "startVideoReceiver",
@@ -645,8 +645,83 @@ class HudContractTest(unittest.TestCase):
         self.assertLess(previous.index("previous.cancelGyroRestDiagnostic()"), previous.index("activeMainActivity=this"))
         dialog = self.method("showSettingsDialog")
         self.assertIn("if(!hasFocus&&settingsDialog==dialog&&settingsPanel==panel){cancelLocalCodecAdvertisement();cancelGyroRestDiagnostic();}", dialog)
-        self.assertIn("if(settingsDialog==dialog){if(settingsPanel==panel)cancelGyroRestDiagnostic();elsepanel.clearGyroRestView();settingsDialog=null;settingsPanel=null;}", dialog)
+        self.assertIn("if(settingsDialog==dialog){if(settingsPanel==panel)cancelGyroRestDiagnostic();else{panel.clearGyroRestView();panel.clearMagneticView();}settingsDialog=null;settingsPanel=null;}", dialog)
         self.assertIn("removeOnWindowFocusChangeListener(gyroFocus)", dialog)
+
+    def test_imu_priority_is_one_shot_local_only_and_retires_marked_socket(self):
+        toggle=self.method("toggleTrackingService")
+        self.assertIn("ImuTrafficPriority.LOCAL_CONSENT.issue(imuPriorityOwner,destination,SystemClock.elapsedRealtime())",toggle)
+        self.assertIn("if(priorityTicket!=null)intent.putExtra(VRFusionService.EXTRA_IMU_PRIORITY,priorityTicket)",toggle)
+        self.assertIn("if(!dispatched)cancelImuPriorityConsent()",toggle)
+        self.assertIn("cancelImuPriorityConsent()",self.method("onPause"))
+        self.assertIn("cancelImuPriorityConsent()",self.method("onStop"))
+        self.assertIn("cancelImuPriorityConsent()",self.method("onDestroy"))
+        self.assertIn("cancelImuPriorityConsent()",self.method("buildStereoVRUI"))
+        self.assertIn("cancelImuPriorityConsent()",self.method("videoScreenChanged"))
+        gate=self.method("imuPriorityArmAllowed")
+        for required in ("videoResumed","activeMainActivity==MainActivity.this","settingsPanel==this","settingsDialog==dialog",
+                         "window.getDecorView().hasWindowFocus()","proximityInteractiveUnlocked()","!VRFusionService.trackingBusy()",
+                         "==ButtonAction.START","ImuTrafficPriority.privateV4("):
+            self.assertIn(required,gate)
+        service=source(ANDROID.with_name("VRFusionService.java"))
+        start=java_block(service,r"\bint\s+onStartCommand\s*\([^)]*\)")
+        self.assertIn("if(!pcStart&&!isRunning&&!startOrder.pending()&&numericIp!=null)",start)
+        self.assertIn("LOCAL_CONSENT.take(intent.getStringExtra(EXTRA_IMU_PRIORITY),ip,SystemClock.elapsedRealtime())",start)
+        self.assertIn("targetHost,immediateDestination,startId,imuPriorityRequested)",start)
+        self.assertIn("hostToResolve,destination,startOrder.latestStartId(),false)",start)
+        self.assertNotIn("getBooleanExtra(EXTRA_IMU_PRIORITY",start)
+        track=java_block(service,r"\bboolean\s+startTracking\s*\([^)]*\)")
+        self.assertIn("imuPriorityAttempted=imuPriorityRequested&&ImuTrafficPriority.privateV4(destination.getHostAddress())",track)
+        self.assertLess(track.index("ImuTrafficPriority.unmarkedReplacement(imuSocket"),track.index("imuSocket=replacement"))
+        self.assertIn("publicDatagramSocketfresh()throwsjava.net.SocketException{returncreateImuSocket();}",track)
+        self.assertLess(track.index("imuSocket=replacement"),track.index("updatePcAddress(destination)"))
+        self.assertEqual(service.count(".setTrafficClass("),1)
+        self.assertIn("selectedImu.setTrafficClass(value)",track)
+        stop=java_block(service,r"\bvoid\s+stopTracking\s*\([^)]*\)")
+        self.assertIn("imuPriorityReadback=ImuTrafficPriority.Readback.OFF",stop)
+        self.assertIn("imuPriorityAttempted=false",stop)
+        send=java_block(service,r"\bvoid\s+sendImuPacket\s*\([^)]*\)")
+        self.assertLess(send.index("sender!=imuSocket||!destination.equals(pcAddress)"),send.index("sender.send(imuDatagram)"))
+        self.assertEqual(send.count("sender.send(imuDatagram)"),1)
+        for locale in ("values","values-ru"):
+            strings=source(ROOT/"app_src"/"res"/locale/"strings.xml")
+            for key in ("title","help","arm","cancel","off","armed","local_match","unknown"):
+                self.assertEqual(strings.count('name="imu_priority_'+key+'"'),1)
+
+    def test_magnetic_observation_explicit_visible_and_local_only(self):
+        compact=re.sub(r"\s+","",self.java)
+        self.assertEqual(compact.count("magneticRead.setOnClickListener(v->beginMagnetic());"),1)
+        self.assertEqual(compact.count("magneticProbe.start(scope)"),1)
+        begin=self.method("beginMagnetic")
+        self.assertLess(begin.index("if(!magneticAllowed()||magneticRunning())return;"),begin.index("magneticProbe.start(scope)"))
+        self.assertLess(begin.index("magneticScope=scope;"),begin.index("magneticProbe.start(scope)"))
+        gate=self.method("magneticAllowed")
+        for required in ("videoResumed","settingsPanel==this","settingsDialog==dialog","window.getDecorView().hasWindowFocus()",
+                         "magneticRead.getGlobalVisibleRect(newandroid.graphics.Rect())","proximityInteractiveUnlocked()",
+                         "!VRFusionService.trackingBusy()","==ButtonAction.START","worker==null||worker.connectedPeer==0",
+                         "!VIDEO.isQuarantined()","!UPDATES.busy()","!gyroRestCollecting","!gyroRestProbe.running()"):
+            self.assertIn(required,gate)
+        scope=java_block(self.java,r"private\s+final\s+class\s+MagneticScope\s+implements\s+MagneticFieldProbe\.Scope")
+        for required in ("magneticScope==this","magneticAllowed()","worker==videoWorker","holder==videoHolder","surface==renderSurface"):
+            self.assertIn(required,scope)
+        cancel=self.method("cancelGyroRestDiagnostic")
+        self.assertLess(cancel.index("settingsPanel.clearMagneticView()"),cancel.index("magneticProbe.cancel()"))
+        self.assertIn("magneticScope=null;",self.method("clearMagneticView"))
+        self.assertIn("reconcileMagnetic()",self.method("reconcileGyroRest"))
+        self.assertIn("!magneticRunning()",self.method("proximityAllowed"))
+        adapter=source(ANDROID.with_name("AndroidMagneticFieldSensors.java"))
+        self.assertIn("getDefaultSensor(Sensor.TYPE_MAGNETIC_FIELD,false)",adapter)
+        self.assertIn("AndroidGyroRestSensors.PROCESS_GATE.acquire(target)",adapter)
+        self.assertIn("AndroidGyroRestSensors.PROCESS_GATE.release(target,retired)",adapter)
+        self.assertIn("manager.unregisterListener(owned)",adapter)
+        for body in (begin,gate,scope,self.method("reconcileMagnetic"),adapter,source(ANDROID.with_name("MagneticFieldProbe.java"))):
+            self.assertNotRegex(body,r"sendUdp|SharedPreferences|Socket|WakeLock|startService|requestPermissions|requestRecenter|TYPE_ROTATION_VECTOR|Log\.")
+        for locale in ("values","values-ru"):
+            strings=source(ROOT/"app_src"/"res"/locale/"strings.xml")
+            for key in ("title","hint","read","idle","reading","unknown","result","low","medium","high"):
+                self.assertEqual(strings.count('name="magnetic_'+key+'"'),1)
+            result=re.search(r'<string name="magnetic_result">([^<]+)</string>',strings).group(1)
+            self.assertEqual(re.findall(r"%\d+\$(?:\.\d+f|d|s)",result),["%1$.1f","%2$.1f","%3$d","%4$s"])
 
     def test_gyro_rest_ru_en_resources_have_same_fixed_format(self):
         import xml.etree.ElementTree as ET

@@ -154,6 +154,8 @@ jobs:
         "%RUNNER_TEMP%\mapping-wait.exe" || exit /b 1
         cl /nologo /W4 /WX /DNDEBUG /O2 /utf-8 /EHsc /std:c++17 /I"driver_vrfusion\src" /I"tools\native_nvenc\third_party" /Fo"%RUNNER_TEMP%\consumer-network.obj" /Fe:"%RUNNER_TEMP%\consumer-network.exe" tools\native_nvenc\test_consumer_network.cpp /link d3d11.lib dxgi.lib ws2_32.lib || exit /b 1
         "%RUNNER_TEMP%\consumer-network.exe" || exit /b 1
+        cl /nologo /W4 /WX /DNDEBUG /O2 /utf-8 /EHsc /std:c++17 /I"driver_vrfusion\src" /I"tools\native_nvenc\third_party" /Fo"%RUNNER_TEMP%\downscale-session.obj" /Fe:"%RUNNER_TEMP%\downscale-session.exe" tools\native_nvenc\test_stereo_downscale_session.cpp /link d3d11.lib dxgi.lib ws2_32.lib || exit /b 1
+        "%RUNNER_TEMP%\downscale-session.exe" || exit /b 1
 
     - name: Test Windows audio transport and dedicated headset endpoint policy without live audio
       timeout-minutes: 5
@@ -379,6 +381,7 @@ jobs:
           tools/pc_audio/test_fractional_playback_resampler.cpp \
           tools/native_nvenc/test_vram_budget_guard.cpp \
           tests/test_stereo_downscale_plan.cpp \
+          tools/native_nvenc/test_stereo_downscale_session.cpp \
           tests/test_vsync_phase_advisor.cpp \
           tests/test_phone_mount_alignment.cpp \
           tests/test_focus_zoom_preview.cpp \
@@ -496,11 +499,14 @@ jobs:
 
     - name: Test Rust telemetry and radar without SteamVR
       run: |
-        for module in vrfusion_ui/src/telemetry.rs vrfusion_overlay/src/radar.rs vrfusion_ui/src/lan_discovery.rs vrfusion_ui/src/stick_calibration.rs vrfusion_ui/src/vrchat_audit.rs vrfusion_ui/src/audio_clock_report.rs vrfusion_ui/src/firewall_preflight.rs; do
+        for module in vrfusion_ui/src/telemetry.rs vrfusion_overlay/src/radar.rs vrfusion_ui/src/lan_discovery.rs vrfusion_ui/src/stick_calibration.rs vrfusion_ui/src/vrchat_audit.rs vrfusion_ui/src/audio_clock_report.rs vrfusion_ui/src/firewall_preflight.rs vrfusion_ui/src/mount_alignment.rs; do
           printf '#[path = "%s/%s"]\nmod tested;\n' "$PWD" "$module" > "$RUNNER_TEMP/fixture.rs"
           rustc --edition=2021 --test "$RUNNER_TEMP/fixture.rs" -o "$RUNNER_TEMP/vrfusion-rust-fixture"
           "$RUNNER_TEMP/vrfusion-rust-fixture"
         done
+        printf '#[path = "%s/vrfusion_overlay/src/radar.rs"]\nmod radar;\n#[path = "%s/vrfusion_overlay/src/hud_evidence.rs"]\nmod hud_evidence;\n' "$PWD" "$PWD" > "$RUNNER_TEMP/fixture.rs"
+        rustc --edition=2021 --test "$RUNNER_TEMP/fixture.rs" -o "$RUNNER_TEMP/vrfusion-rust-fixture"
+        "$RUNNER_TEMP/vrfusion-rust-fixture" hud_evidence::tests::
         printf '#[path = "%s/vrfusion_ui/src/vrchat_audit.rs"]\nmod vrchat_audit;\n#[path = "%s/vrfusion_ui/src/vrchat_audit_io.rs"]\nmod vrchat_audit_io;\n' "$PWD" "$PWD" > "$RUNNER_TEMP/fixture.rs"
         rustc --edition=2021 --test "$RUNNER_TEMP/fixture.rs" -o "$RUNNER_TEMP/vrfusion-rust-fixture"
         "$RUNNER_TEMP/vrfusion-rust-fixture" vrchat_audit_io::tests::
@@ -523,10 +529,12 @@ jobs:
         javac --release 8 -d "$classes" \
           app_src/com/vrfusion/tracker/AnnexBReader.java \
           app_src/com/vrfusion/tracker/KvriPacket.java \
+          app_src/com/vrfusion/tracker/ImuTrafficPriority.java \
           app_src/com/vrfusion/tracker/GyroFreshness.java \
           app_src/com/vrfusion/tracker/GyroRestDiagnostic.java \
           app_src/com/vrfusion/tracker/VsyncCallbackSample.java \
           app_src/com/vrfusion/tracker/AndroidGyroRestProbe.java \
+          app_src/com/vrfusion/tracker/MagneticFieldProbe.java \
           app_src/com/vrfusion/tracker/LocalProximityProbe.java \
           app_src/com/vrfusion/tracker/RotationSourceStatus.java \
           app_src/com/vrfusion/tracker/CableTurnEstimate.java \
@@ -573,10 +581,12 @@ jobs:
           app_src/com/vrfusion/tracker/VideoSession.java tests/android/*.java
         java -cp "$classes" com.vrfusion.tracker.AnnexBReaderTest
         java -cp "$classes" com.vrfusion.tracker.KvriPacketTest
+        java -cp "$classes" com.vrfusion.tracker.ImuTrafficPriorityTest
         java -cp "$classes" com.vrfusion.tracker.GyroFreshnessTest
         java -cp "$classes" com.vrfusion.tracker.GyroRestDiagnosticTest
         java -cp "$classes" com.vrfusion.tracker.VsyncCallbackSampleTest
         java -cp "$classes" com.vrfusion.tracker.AndroidGyroRestProbeTest
+        java -cp "$classes" com.vrfusion.tracker.MagneticFieldProbeTest
         java -cp "$classes" com.vrfusion.tracker.LocalProximityProbeTest
         java -cp "$classes" com.vrfusion.tracker.RotationSourceStatusTest
         java -cp "$classes" com.vrfusion.tracker.CableTurnEstimateTest

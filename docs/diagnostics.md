@@ -19,6 +19,7 @@ These controls describe the **matching source checkout**, not necessarily the la
 | Kinect & floor → **Kinect USB topology (PnP)** → **Read USB topology** | Manual read-only Windows PnP metadata, available in the focused tab when Control Center observes an idle state. Shows recognized Kinect v1 USB camera-function counts (not SDK sensor count), PnP problem count and, for exactly two functions with consistent paths, shared nearest/upstream hub or shared/different controllers. Incomplete or ambiguous evidence is Unknown. PnP devnodes advertising the exact ADB-compatible ID are not phones; the selected phone topology remains Unknown. The snapshot expires 30 s from request; leaving the eligible state discards it, and an unfinished read must finish before another starts. No Kinect/ADB startup, system changes, raw identifiers or export; no proof of bandwidth, load or fault cause. |
 | Kinect & floor → **VRChat: historical FBT binding audit** → **Analyze selected file** | Manually paste an exact absolute local drive-letter path, without quotes, to one closed UTF-8 log (≤32 MiB). The path is hidden; a busy log needs a closed local copy. Fixed historical role results use an empirical mapping, not a stable VRChat API, current trackers or placement accuracy. No file discovery, calibration application or export. |
 | Audio controls → **Capture-clock evidence at next Start** | First verify the exact selected ADB phone and PC playback endpoint, with phone microphone disabled. The separate one-shot consent lasts up to 30 s while that selection remains confirmed and is not saved. It does not start audio separately. During a matching session the local packet counters describe positive-delta pairs, unusable and no-delta/baseline observations, not audible playback, clock precision, drift, rate or latency. No audio recording. See the [audio prerequisites](../tools/pc_audio/README.md). |
+| Headset, video & audio → **Phone mount: schematic preview** | Open a temporary synthetic preview while the window is focused and no active/uncertain session is observed. Local pitch ±10° maps phone −Z into head-local coordinates (not a world horizon); relative disparity ±15 synthetic source px splits as −d/2 left and +d/2 right from a zero base. Markers are exaggerated for readability, not display pixels. The two sliders are independent and never change real optics, tracking, profiles or device settings. Closing, route/tab/focus loss or an observed session clears the draft. |
 
 ### Kinect selection troubleshooting
 
@@ -29,6 +30,7 @@ These controls describe the **matching source checkout**, not necessarily the la
 ### Android Settings
 
 - **Resting gyroscope observation** → **Measure at rest**. With the visible settings window focused and tracking/video idle, rest the phone on a stable surface for up to 3 s. The mean calibrated gyro output and paired motion statistics are advisory. Slow constant yaw can resemble residual gyro output; this is not true bias, optical or tracking calibration. Nothing is applied or saved.
+- **Local magnetic field** → **Measure magnetic field**. Keep the phone still, then compare the observed mean magnitude and range near the mount and away from electronics. The explicit local measurement needs a visible focused, unlocked idle settings window; it uses only the calibrated, non-wakeup Android magnetic-field sensor for up to 3 s and rejects missing, stale or unreliable evidence. The reported accuracy is Android metadata, not calibration or an interference detector. No raw vectors, heading, location, correction, tracking or storage; the historical result is cleared on scope loss.
 - **Phone yaw-turn estimate** → **Cable checked: zero yaw estimate**. Requires the current selected video session. Check the actual cable yourself, then explicitly establish a reference. A lost or ambiguous observation becomes unknown; check the cable and zero again. This is phone yaw, not physical cable twist or Kinect direction, and is not a safety indicator.
 - **Video output interruption notice** and **Dim display after quiet rotation** are optional local display aids, off by default for the screen. A software output interruption does not identify its cause or prove physical display output; 45 s of observed quiet rotation does not prove the headset is off-head. Touch or movement restores brightness. Neither is a safety alert or changes tracking/audio.
 
@@ -49,6 +51,7 @@ These controls describe the **matching source checkout**, not necessarily the la
 | Kinect и пол → **USB-топология Kinect (PnP)** → **Проверить USB-топологию** | Разовое чтение метаданных Windows PnP в активной вкладке при наблюдаемом Control Center простое. Число известных USB-функций камеры Kinect v1 (не число сенсоров SDK), число функций с проблемой PnP и для ровно двух функций с согласованными цепочками — общий ближайший/вышестоящий хаб либо общий/разные контроллеры. При неполных или неоднозначных данных — «Неизвестно». Число узлов PnP с объявленным точным ADB-совместимым ID не равно числу телефонов; топология выбранного телефона неизвестна. Снимок истекает через 30 с от запроса; потеря допустимого состояния скрывает его, предыдущий запрос должен завершиться до нового. Без запуска Kinect/ADB, изменения системы, исходных идентификаторов и экспорта; не доказывает пропускную способность, нагрузку или причину ошибки. |
 | Kinect и пол → **VRChat: история привязки FBT** → **Анализировать выбранный файл** | Вручную вставьте точный абсолютный путь с буквой диска без кавычек к одному закрытому локальному UTF-8-логу (≤32 МиБ). Путь скрыт; для занятого лога выберите закрытую локальную копию. Схема исторических ролей эмпирическая, не стабильный API VRChat, не текущие трекеры и не доказательство точности размещения. Без поиска файлов, применения калибровки и экспорта. |
 | Настройки звука → **Диагностика часов захвата звука при следующем запуске** | Нужен точно подтверждённый ADB-телефон, выбранный источник звука ПК и выключенный микрофон телефона. Разовое согласие действует до 30 с при подтверждённом выборе, не сохраняется и отдельно звук не запускает. Счётчики пакетов текущего моста (положительные приращения, непригодные и начальные/без приращения) не измеряют слышимый звук, точность часов, дрейф, частоту или задержку. Записи звука нет. См. [условия запуска звука](../tools/pc_audio/README.md). |
+| Шлем, видео и звук → **Установка телефона: черновой предпросмотр** | Явно откройте временную схему в сфокусированном окне при отсутствии наблюдаемой или неопределённой активной сессии. Локальный наклон ±10° отображает −Z телефона в локальных осях головы (не мировой горизонт), а относительная разница ±15 условных пикселей источника делится на −d/2 слева и +d/2 справа от нуля. Смещения меток увеличены для наглядности, не в экранных пикселях. Независимые ползунки не меняют оптику, трекинг, профили или настройки. Закрытие, смена маршрута/вкладки, потеря фокуса или обнаруженная активная сессия очищают черновик. |
 
 ### Диагностика выбора Kinect
 
@@ -59,6 +62,7 @@ These controls describe the **matching source checkout**, not necessarily the la
 ### Настройки Android
 
 - **Наблюдение гироскопа в покое** → **Измерить в покое**. В видимом сфокусированном окне настроек и при неактивных трекинге и видео положите телефон на устойчивую поверхность и запустите измерение до 3 с. Средние значения калиброванного датчика и статистика парных измерений справочные. Медленное постоянное вращение по yaw может выглядеть как остаточный сигнал, это не истинное смещение гироскопа и не калибровка. Ничего не применяется и не сохраняется.
+- **Магнитное поле рядом с телефоном** → **Измерить магнитное поле**. Держите телефон неподвижно, сравните средний модуль и разброс в креплении и вдали от электроники. Явный локальный замер до 3 с использует стандартный непробуждающий магнитный датчик только в видимом сфокусированном, разблокированном окне при неактивном трекинге и видео. Точность — метаданные Android, не доказательство помех или калибровки. Нет передачи векторов, курса, местоположения, коррекции или хранения; при выходе из области действия результат сбрасывается.
 - **Оценка поворотов телефона** → **Кабель проверен: обнулить оценку**. Нужен текущий выбранный видеопоток. Сначала сами проверьте кабель, затем явно задайте ноль. После потери или неоднозначности снова проверьте кабель и обнулите. Поворот телефона не равен физическому скручиванию кабеля или направлению на Kinect; это не сигнал безопасности.
 - **Уведомление о прерывании видео** и **Затемнять экран при неподвижности** — опциональные локальные средства отображения, по умолчанию выключены для экрана. Отсутствие свежего программного вывода не объясняет причину и не подтверждает физический вывод; 45 с наблюдаемой неподвижности не доказывают, что шлем снят. Касание или движение восстанавливает яркость. Это не сигналы безопасности, трекинг и звук не меняются.
 
@@ -492,6 +496,8 @@ This synthetic reference accepts a bounded 320×240 sensor grid and a hand ROI o
 - The Android explicit local codec metadata dialog includes independent 1440×720 SDR H.264/HEVC candidate rows. These are vendor-advertised capability and rate bounds only, not selected-session ACKs, measured decode FPS, or permission to change resolution. Legacy GET_STAT/wire capability strings and existing default stream geometry remain unchanged.
 - H2: в изолированном тесте NVENC подтвердил 1440×720 для H.264 и HEVC, 200 кадров каждого формата, смены эпох с IDR. В Android добавлены локальные строки заявленной поддержки 1440×720; рабочий поток не меняется автоматически.
 - H2 manual hardware decoder gate: standalone `tools/diagnostics/H2DecoderProbe.java`, Android SDK 34/D8 API29, generated SDR 1440x720 120-AU fixture per codec. Real handset AVC and HEVC independently decoded 120/120 frames into YUV ImageReader Surface, exact crop and timestamp set, EOS. Screen remained asleep; no application, live stream, mic, or negotiated wire size. The opt-in high-rate probe also decoded the first 120 actual scaled native NVENC scene AUs per codec at 90 and 120 target rates on the Redmi Note 11 Pro: AVC 870/825 ms and HEVC 792/676 ms respectively, exact frame/image/PTS counts and EOS, no screen wake or APK change. These elapsed batch-decode times exclude codec initialization and do not establish paced rendering, panel refresh, real-game throughput or glass-to-glass latency. See [stereo downscale fixture](../tools/native_nvenc/stereo_downscale_plan.md#isolated-android-decoder-fixture-manual-hardware-test).
+- **Native session integration, dormant by default:** the ordinary consumer now has an internal SDR-only selection seam with an explicit request and a current decoder acknowledgement from a future trusted coordinator. Dimensions for initialization, aspect, registration and pictures share one plan, with per-slot private output and ownership/key/epoch/age checks before dispatch, submit and TCP fragments. Loss of exact evidence abandons the stream instead of silently reverting to full size. The ordinary CLI still cannot construct an ACK; default output remains 2160×1080. The isolated test macro alone supplies synthetic evidence. CPU/mock and normal compilation checks are not a physical GPU run or a negotiated Android decoder path.
+- **Внутренняя интеграция H2 пока выключена:** обычный consumer принимает только явное внутреннее SDR-разрешение с актуальным ACK будущего доверенного координатора. Один план задаёт размеры NVENC и приватный выход слота; проверяются владение, ключ, эпоха и свежесть перед этапами. При отзыве поток прекращается, а не переходит незаметно на полный размер. Обычный CLI не активирует H2, 2160×1080 остаётся стандартом; синтетический ACK только в тестовой сборке. CPU/mock и компиляция не доказывают работу с реальным декодером.
 
 ### Windows worker scheduling (L2, manual opt-in diagnostic)
 
@@ -647,6 +653,33 @@ comfort result. Source sequence/scope evidence here is constructed by the
 fixture, not an authenticated live render receipt.
 
 ### F8 private DS-field diagnostic (manual, not enabled in the stream)
+
+**Optional production IMU socket hint (off by default).** In Android Settings,
+enter the exact private IPv4 PC address beforehand, then choose **Request for
+next manual Start**, close settings and press Start within 30 seconds. The
+local gesture is one-shot and in-memory; address edits, backgrounding, stopped
+or superseded starts revoke it. An exported service intent or PC launcher
+cannot request the hint on its own. Only the newly opened manual KVRI UDP
+socket attempts traffic class 184 (EF); failed set/readback remains best
+effort, and the next different route uses a fresh unmarked socket after the
+attempted socket is closed. If the replacement cannot be established, the
+tracker stops rather than reusing the attempted socket across peers. No
+system/router/firewall change, additional datagrams, video/command socket
+change or automatic retry. The Settings receipt is the local socket readback
+at creation only, never on-wire DS marking, delivery guarantee or latency
+measurement. Actual phone/PC path proof remains unverified.
+
+**Опциональная подсказка для IMU-сокета (по умолчанию выключена).** Введите
+точный частный IPv4 ПК, в настройках Android выберите запрос при следующем
+ручном старте, закройте настройки и нажмите «Старт» до истечения 30 секунд.
+Смена адреса, уход в фон, остановка или вытесненный запуск отменяют разовый
+запрос. Внешний Intent и PC-запуск не активируют подсказку самостоятельно.
+Только новый UDP-сокет KVRI запрашивает класс 184 (EF); при смене адреса
+прежний сокет закрывается, новый не маркируется. При недоступной замене
+трекинг останавливается, а не переиспользует прежний сокет. Локальный ответ
+сокета не доказывает маркировку в сети или улучшение задержки. Нет изменения
+системы, роутера, видео, команд или формата и числа пакетов; реальный сетевой
+маршрут не проверен.
 
 Compile `tools/diagnostics/f8_dscp_receiver.cpp` with x64 C++17 and `ws2_32.lib`.
 The receiver binds only an explicitly chosen private local IPv4, an exclusive
@@ -1207,13 +1240,38 @@ frame, and recovery requires another frame rather than replaying bytes.
 Camera timestamps here remain local pipe-read completion times, not sensor
 capture times. Radar expiry uses its existing one-second receipt budget;
 camera uses its existing 500 ms read-receipt budget. Unknown radar remains
-the existing no-data/unknown display, not a safety assertion.
+the no-data/unknown display, not a safety assertion; separate current hand
+evidence may fill a clearly labeled partial row as described below.
 The existing HUD_VIS/FLOOR_VIS fields mean confirmed current visibility;
 zero is not proof of physical suppression when the compositor reports an
 error. Native backend calls are not atomic; the guards suppress and retire
 on observed failures, not a guarantee of invisible compositor content.
 The regression tests use mock backends and synthetic pixels only; no
 OpenVR, D3D11 device, live camera, physical radar or safety validation.
+
+### G4: independent partial HUD evidence
+
+The Auto HUD now confirms low reported hand height and near obstacle distance
+on separate four-packet histories. Loss of one channel revokes only that
+channel (even if a newer datagram arrives in the same drain); cached frames
+cannot rearm the alert. When the current VFRD packet has a tracked head and
+distinct valid hand but no current grid, the HUD can show a fresh hand-only
+row alongside **NO CURRENT RADAR DATA** and **UNKNOWN IS NOT SAFE**. It never
+shows an inferred map, clear ring or obstacle distance from hand evidence;
+the Auto floor surface stays hidden without radar. Current hand-only content
+has the same guarded one-second receipt lifetime as full radar. Missing or
+invalid height/tilt are placeholders, exact Boolean flags are required, and
+out-of-grid markers are omitted, not clamped to a false position. These are
+reported coordinates/availability, not proof of a physical safety boundary.
+
+В автоматическом HUD близкое препятствие и низкое положение руки подтверждаются
+независимыми сериями из четырёх принятых пакетов. Потеря данных сбрасывает только
+соответствующий канал. При свежей корректной руке, но пустой карте, отображается
+отдельное показание руки вместе с предупреждением об отсутствии радара; карта,
+зелёное кольцо и расстояние до препятствия не выдумываются. Автоматический
+оверлей пола без карты скрывается. По истечении секунды числовые показания
+прекращаются, вне области маркеры не прижимаются к краю. Это данные датчика,
+не физическая гарантия безопасности.
 
 ### R4: interactive stationary SDR text chart
 

@@ -37,6 +37,8 @@ mod appkey_advice;
 mod appkey_scene;
 mod appkey_manual;
 mod appkey_advice_ui;
+mod mount_alignment;
+mod mount_alignment_ui;
 mod avatar_profile;
 mod fbt_preview;
 mod fbt_desktop;
@@ -1198,6 +1200,7 @@ struct VRFusionApp {
     profile_feedback: Option<Text>,
     import_panel: Option<ImportPanel>,
     appkey_advisory: appkey_manual::ManualAdvice,
+    mount_alignment: mount_alignment::Draft,
     config_writer: Option<ConfigWriter>,
     config_retry: [std::cell::Cell<SaveRetry>; 3],
     pending_start_save: Option<(u64, PendingStartSave)>,
@@ -1362,6 +1365,7 @@ impl VRFusionApp {
             profile_session, profile_binding_revision: 0, rotation_route: Default::default(), profile_slug: "default".into(), legacy_optics,
             profile_work: None, profile_feedback: None, import_panel: None,
             appkey_advisory: Default::default(),
+            mount_alignment: Default::default(),
             config_writer,
             config_retry: Default::default(),
             pending_start_save: None,
@@ -1381,6 +1385,7 @@ impl VRFusionApp {
 
     fn revoke_optics(&mut self) {
         self.appkey_advisory.clear();
+        self.mount_alignment.clear();
         self.profile_session.revoke();
         self.optics_pending = OpticsPending::default();
         self.profile_feedback = None;
@@ -2326,7 +2331,7 @@ impl VRFusionApp {
     }
 
     fn select_tab(&mut self,tab:Tab,pad_current:&mut Option<pad_route::Sample>) {
-        if self.tab==Tab::Optics && tab!=Tab::Optics {self.appkey_advisory.clear();}
+        if self.tab==Tab::Optics && tab!=Tab::Optics {self.appkey_advisory.clear();self.mount_alignment.clear();}
         if self.tab==Tab::Controller&&tab!=Tab::Controller {self.cancel_pad_route(pad_current);}
         if tab!=Tab::Kinect {self.kinect_select.cancel();self.fbt_desktop.cancel();self.historical_audit.clear(false);}
         self.tab=tab;
@@ -3393,6 +3398,7 @@ impl VRFusionApp {
         self.retire_audio_clock();
         self.owned_stages=None;self.owned_decoder=None;
         self.appkey_advisory.clear();
+        self.mount_alignment.clear();
         self.session_outcome=Some(outcome);
     }
     fn pc_history_scope(&self, revision:u64) -> Option<u64> {
@@ -3437,6 +3443,14 @@ impl VRFusionApp {
         (at,self.pc_history_scope(revision),driver)
     }
 
+    fn mount_preview_allowed(&self,ctx:&egui::Context,closing:bool,update_busy:bool)->bool {
+        if closing||update_busy||self.preview||self.tab!=Tab::Optics||!ctx.input(|i|i.focused)
+            ||self.owned_stages.is_some()||self.update_probe.installing(){return false;}
+        // A purely local draft, with no identity or live pose input. Do not
+        // display it during observed or uncertain tracking/stream sessions.
+        !self.phone_session_uncertain(&lock_unpoisoned(&self.state),Instant::now())
+    }
+
     fn paint(&mut self, ctx: &egui::Context) {
         // A visible, still eligible desktop card must reconcile the proof in every frame.
         let mut desktop_seen=false;
@@ -3448,6 +3462,8 @@ impl VRFusionApp {
             st.last_log = Some(Notice::Message(Text::CommandQueueFull));
         }
         let closing=ctx.input(|i|i.viewport().close_requested());
+        let mount_allowed=self.mount_preview_allowed(ctx,closing,false);
+        self.mount_alignment.reconcile(mount_allowed);
         if closing || self.preview || self.tab!=Tab::Dashboard { self.adaptive_advice.hide(); }
         let appkey_allowed=!closing&&!self.preview&&self.tab==Tab::Optics&&ctx.input(|i|i.focused)
             &&self.pending_start_save.is_none()&&self.starting.is_none()&&self.stopping.is_none()
@@ -3632,6 +3648,7 @@ impl VRFusionApp {
         } else { None };
         if self.profile_session.observe_fenced(route,evidence,now,st.driver_binding_revision) {
             self.appkey_advisory.clear();
+            self.mount_alignment.clear();
             self.optics_pending=OpticsPending::default(); self.profile_feedback=None; self.import_panel=None;
             let neutral=state_optics(&AppState::default());
             set_state_optics(&mut st,neutral); set_state_optics(&mut lock_unpoisoned(&self.state),neutral);
@@ -3680,7 +3697,7 @@ impl VRFusionApp {
         let update_launched=self.update_probe.poll_install_launched();
         let update_busy=self.update_probe.installing()||update_launched;
         self.reconcile_audio_clock(closing,update_busy);
-        if update_busy {self.cancel_stick();self.historical_audit.clear(false);self.historical_audit.purge_text_state(ctx);self.appkey_advisory.clear();}
+        if update_busy {self.cancel_stick();self.historical_audit.clear(false);self.historical_audit.purge_text_state(ctx);self.appkey_advisory.clear();self.mount_alignment.clear();}
         if update_launched {ctx.send_viewport_cmd(egui::ViewportCommand::Close);}
         else if update_busy && ctx.input(|i|i.viewport().close_requested()) {
             // Finish or fail the bounded download before exit so its private
@@ -4351,6 +4368,11 @@ impl VRFusionApp {
                             if let Some(text)=self.profile_feedback {Self::help(ui,text.get(en));}
                         });
 
+                        ui.add_space(12.0);
+                        Self::card(ui,Text::MountPreviewTitle.get(en),|ui|{
+                            let allowed=self.mount_preview_allowed(ctx,closing,update_busy);
+                            mount_alignment_ui::draw(ui,en,&mut self.mount_alignment,allowed);
+                        });
                         ui.add_space(12.0);
                         Self::card(ui, Text::AppKeyManualTitle.get(en), |ui| {
                             // Manual preview and a separate explicit sampled scene
@@ -7489,6 +7511,7 @@ mod tests {
             profile_session: Default::default(), profile_binding_revision: 0, rotation_route: Default::default(), profile_slug: "default".into(), legacy_optics: state_optics(&AppState::default()),
             profile_work: None, profile_feedback: None, import_panel: None,
             appkey_advisory: Default::default(),
+            mount_alignment: Default::default(),
             config_writer: None,
             config_retry: Default::default(),
             pending_start_save: None,
@@ -8062,6 +8085,21 @@ mod tests {
         app.tab=Tab::Optics;prepare(&mut app);app.revoke_optics();
         assert!(!app.appkey_advisory.enabled);assert_eq!(app.appkey_advisory.rule_count(),0);
         assert_eq!(app.appkey_advisory.result(now),None);assert!(!root.exists());
+    }
+
+    #[test]
+    fn mount_preview_is_discarded_by_tab_or_route_revocation_without_changing_optics(){
+        let mut app=offline_test_app(Path::new("synthetic-no-writes"));
+        app.tab=Tab::Optics;
+        app.mount_alignment.open(true);
+        assert!(app.mount_alignment.edit(true,5.5,-11.0));
+        let before=state_optics(&lock_unpoisoned(&app.state));
+        let mut pad=None;app.select_tab(Tab::Dashboard,&mut pad);
+        assert!(!app.mount_alignment.enabled());assert_eq!(app.mount_alignment.values(),(0.0,0.0));
+        assert!(state_optics(&lock_unpoisoned(&app.state))==before);
+        app.tab=Tab::Optics;app.mount_alignment.open(true);
+        app.mount_alignment.edit(true,-10.0,15.0);app.revoke_optics();
+        assert!(!app.mount_alignment.enabled());assert!(app.mount_alignment.geometry().is_none());
     }
 
     #[test]

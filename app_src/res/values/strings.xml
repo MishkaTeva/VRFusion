@@ -278,4 +278,22 @@
     <string name="vsync_callback_running">Measuring software callbacks…</string>
     <string name="vsync_callback_unknown">Sample unavailable or timed out.</string>
     <string name="vsync_callback_result">Callback cadence %1$.2f Hz · median %2$.2f ms · p95 deviation %3$.2f ms</string>
+    <string name="magnetic_title">Local magnetic field</string>
+    <string name="magnetic_hint">Keep the phone still and compare a reading near the mount with one away from nearby electronics. This observes the Android sensor only; it cannot establish interference, heading or calibration.</string>
+    <string name="magnetic_read">Measure magnetic field</string>
+    <string name="magnetic_idle">No local observation.</string>
+    <string name="magnetic_reading">Collecting local samples (up to 3 seconds)…</string>
+    <string name="magnetic_unknown">Unknown: insufficient, unreliable or unavailable samples.</string>
+    <string name="magnetic_result">Observed mean: %1$.1f µT; range: %2$.1f µT; %3$d samples. Lowest Android accuracy: %4$s. Historical observation only.</string>
+    <string name="magnetic_low">low</string>
+    <string name="magnetic_medium">medium</string>
+    <string name="magnetic_high">high</string>
+    <string name="imu_priority_title">Experimental IMU packet priority</string>
+    <string name="imu_priority_help">Optional one-shot request for the next local Start (30 seconds). Enter an exact private IPv4 address first. Only the new IMU UDP socket receives the DSCP EF hint; no system, router, video or command changes. Local readback does not establish wire marking or improved latency.</string>
+    <string name="imu_priority_arm">Request for next manual Start</string>
+    <string name="imu_priority_cancel">Cancel pending request</string>
+    <string name="imu_priority_off">Priority hint off; default socket behavior.</string>
+    <string name="imu_priority_armed">Armed for the exact current address. Close settings and press Start within 30 seconds; changes or backgrounding revoke it.</string>
+    <string name="imu_priority_local_match">Local socket readback matched the requested class; actual network behavior is unverified.</string>
+    <string name="imu_priority_unknown">Local socket priority could not be confirmed; tracking uses the existing best-effort route.</string>
 </resources>

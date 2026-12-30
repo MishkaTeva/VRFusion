@@ -61,6 +61,7 @@ public class VRFusionService extends Service implements SensorEventListener {
     public static final String ACTION_TOGGLE_MIC = "com.vrfusion.tracker.TOGGLE_MIC";
     public static final String EXTRA_IP = "extra_ip";
     public static final String EXTRA_PC_SESSION = "extra_pc_session";
+    static final String EXTRA_IMU_PRIORITY = "extra_imu_priority_ticket";
     public static final int CMD_PORT = 9552;
 
     private PowerManager.WakeLock wakeLock;
@@ -72,6 +73,10 @@ public class VRFusionService extends Service implements SensorEventListener {
     private Sensor rotVectorSensor;
     private Sensor gyroSensor;
     private volatile DatagramSocket imuSocket;
+    // Under the service monitor. An attempted socket is retired before a
+    // different peer, even if its local traffic-class readback failed.
+    private boolean imuPriorityAttempted;
+    private ImuTrafficPriority.Readback imuPriorityReadback=ImuTrafficPriority.Readback.OFF;
     private DatagramSocket cmdSocket;
     private Thread cmdThread;
     private ServerSocket tcpCmdServer;
@@ -83,6 +88,12 @@ public class VRFusionService extends Service implements SensorEventListener {
     // Null means not attempted; empty means unavailable for this service lifetime.
     // Kept private: never part of generic STAT, discovery, or diagnostic logs.
     private String installIdentityField;
+
+    static ImuTrafficPriority.Readback currentImuPriorityReadback(){
+        VRFusionService s=activeService;
+        if(s==null)return ImuTrafficPriority.Readback.OFF;
+        synchronized(s){return activeService==s&&s.isRunning&&s.imuSocket!=null&&!s.imuSocket.isClosed()?s.imuPriorityReadback:ImuTrafficPriority.Readback.OFF;}
+    }
 
     static boolean canShareInstallIdentity() {
         VRFusionService s = activeService;
@@ -740,6 +751,7 @@ public class VRFusionService extends Service implements SensorEventListener {
                 }
                 return pcTrackingLease.isPcOwned()?START_NOT_STICKY:START_STICKY;
             }
+            ImuTrafficPriority.LOCAL_CONSENT.clear();
             stopTracking();
             MainActivity.videoLocalStopAcknowledged(stopToken);
             stopSelfResult(startId);
@@ -840,6 +852,15 @@ public class VRFusionService extends Service implements SensorEventListener {
         }
         // A newly accepted tracking start takes priority over a readback
         // diagnostic before foreground setup or asynchronous name resolution.
+        // Only a new, explicit local manual Start with the process-owned
+        // ticket and exact private IPv4 can request a socket hint. Exported
+        // Service intents, PC starts, pending/duplicate starts and DNS cannot.
+        boolean imuPriorityRequested=false;
+        if(!pcStart&&!isRunning&&!startOrder.pending()&&numericIp!=null){
+            try{imuPriorityRequested=ImuTrafficPriority.LOCAL_CONSENT.take(intent.getStringExtra(EXTRA_IMU_PRIORITY),ip,SystemClock.elapsedRealtime());}
+            catch(RuntimeException invalidTicket){/* exported malformed extra cannot enable the hint */}
+        }
+        ImuTrafficPriority.LOCAL_CONSENT.clear();
         MainActivity.trackingStartAccepted();
         // Keep the existing destination when a repeated start omits it.
         if (!safeStartTrackingForeground(buildNotification(uiStrings.get(R.string.notification_starting, displayAddress, imuPort)), false)) {
@@ -854,7 +875,7 @@ public class VRFusionService extends Service implements SensorEventListener {
         InetAddress immediateDestination = targetHost.isEmpty() ? current : parseNumericIp(targetHost);
         if (targetHost.isEmpty() || immediateDestination != null) {
             startOrder.finish(ticket);
-            return finishStartCommand(action, pcStart, pcToken, targetHost, immediateDestination, startId);
+            return finishStartCommand(action, pcStart, pcToken, targetHost, immediateDestination, startId,imuPriorityRequested);
         }
         // Resolve hostnames off the main thread so DNS can never block/ANR or trigger StrictMode.
         // PC ownership is time-bounded even before a tracking destination can be installed.
@@ -884,16 +905,16 @@ public class VRFusionService extends Service implements SensorEventListener {
                     }
                     return;
                 }
-                finishStartCommand(action, pcStart, pcToken, hostToResolve, destination, startOrder.latestStartId());
+                finishStartCommand(action, pcStart, pcToken, hostToResolve, destination, startOrder.latestStartId(),false);
             });
         });
         return pcStart ? START_NOT_STICKY : START_STICKY;
     }
 
     private int finishStartCommand(String action, boolean pcStart, String pcToken,
-            String requestedHost, InetAddress destination, int startId) {
+            String requestedHost, InetAddress destination, int startId,boolean imuPriorityRequested) {
         if (pcStart && !pcStartStillOwned(pcToken)) return START_NOT_STICKY;
-        if (!startTracking(requestedHost, destination)) {
+        if (!startTracking(requestedHost, destination,imuPriorityRequested)) {
             if (pcStart) synchronized(this) {pcTrackingLease.release(pcToken);}
             stopSelfResult(startId);
             return START_NOT_STICKY;
@@ -951,10 +972,35 @@ public class VRFusionService extends Service implements SensorEventListener {
         pcAddress=destination;
     }
 
-    private synchronized boolean startTracking(String requestedHost, InetAddress destination) {
+    private static DatagramSocket createImuSocket() throws java.net.SocketException {
+        DatagramSocket socket=new DatagramSocket();
+        try{socket.setSendBufferSize(64*1024);return socket;}
+        catch(java.net.SocketException|RuntimeException failure){socket.close();throw failure;}
+    }
+
+    private synchronized boolean startTracking(String requestedHost, InetAddress destination,boolean imuPriorityRequested) {
         if (destination == null) return isRunning;
         if (isRunning) {
             if (!destination.equals(pcAddress)) {
+                if(imuPriorityAttempted){
+                    // This hint belongs only to the initial selected peer. A
+                    // failed set/get may still have marked that socket. Create
+                    // a fresh default socket, close the old one BEFORE the new
+                    // address is published; no mark can follow a retarget.
+                    try{
+                        DatagramSocket replacement=ImuTrafficPriority.unmarkedReplacement(imuSocket,new ImuTrafficPriority.SocketRoute<DatagramSocket>(){
+                            public DatagramSocket fresh()throws java.net.SocketException{return createImuSocket();}
+                            public void close(DatagramSocket socket){socket.close();}
+                            public boolean closed(DatagramSocket socket){return socket.isClosed();}
+                        });
+                        imuSocket=replacement;
+                        imuPriorityAttempted=false;
+                        imuPriorityReadback=ImuTrafficPriority.Readback.OFF;
+                    }catch(Exception unavailable){
+                        Log.w(TAG,"IMU priority route retirement failed; stopping tracking");
+                        stopTracking();return false;
+                    }
+                }
                 // A video socket has no authenticated tracking-lease identity
                 // (USB forwarding in particular is loopback). A manual
                 // retarget can leave that old socket alive, so do not re-arm
@@ -971,8 +1017,13 @@ public class VRFusionService extends Service implements SensorEventListener {
             updatePcAddress(destination);
             pcRequestedHost = requestedHost != null && !requestedHost.isEmpty()
                     ? requestedHost : destination.getHostAddress();
-            imuSocket = new DatagramSocket();
-            imuSocket.setSendBufferSize(64 * 1024);
+            imuSocket = createImuSocket();
+            imuPriorityAttempted=imuPriorityRequested&&ImuTrafficPriority.privateV4(destination.getHostAddress());
+            DatagramSocket selectedImu=imuSocket;
+            imuPriorityReadback=ImuTrafficPriority.request(imuPriorityAttempted,new ImuTrafficPriority.SocketOptions(){
+                public void set(int value)throws java.net.SocketException{selectedImu.setTrafficClass(value);}
+                public int get()throws java.net.SocketException{return selectedImu.getTrafficClass();}
+            });
 
             try {
                 cmdSocket = new DatagramSocket(null);
@@ -1037,6 +1088,7 @@ public class VRFusionService extends Service implements SensorEventListener {
     }
 
     private synchronized void stopTracking() {
+        ImuTrafficPriority.LOCAL_CONSENT.clear();
         installSharing.select(null);
         // Cleanup is required even if startup failed before publishing isRunning.
         boolean stoppedPcOwner = pcTrackingLease.isPcOwned();
@@ -1102,6 +1154,8 @@ public class VRFusionService extends Service implements SensorEventListener {
 
         DatagramSocket sender = imuSocket;
         imuSocket = null;
+        imuPriorityAttempted=false;
+        imuPriorityReadback=ImuTrafficPriority.Readback.OFF;
         updatePcAddress(null);
         pcRequestedHost = null;
         if (sender != null) sender.close();
@@ -1745,7 +1799,7 @@ public class VRFusionService extends Service implements SensorEventListener {
             // A rate change can retire the captured epoch while formatting this packet.
             // Never hold the pose lock across the native send; an entered syscall cannot be recalled.
             synchronized (curQuat) {
-                if (!isCurrentTracking(generation)) return;
+                if (!isCurrentTracking(generation)||sender!=imuSocket||!destination.equals(pcAddress)) return;
                 gyroFreshness.clearExpiredPacket(packetBuffer, capturedGyro, rotationTimestamp,
                         SystemClock.elapsedRealtimeNanos(), flags, stampUs, qw, qx, qy, qz, gx, gy, gz);
             }

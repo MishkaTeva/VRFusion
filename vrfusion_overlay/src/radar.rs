@@ -132,12 +132,16 @@ pub(super) fn current_frame_grid(packet: &VFRadarPacket, live: bool) -> [u8; 409
     if live { packet.grid } else { [0; 4096] }
 }
 
+pub(super) fn map_grid_pixel(meters:f32,extent:isize)->Option<isize>{
+    if extent<=0||!(-2.0..2.0).contains(&meters){return None;}
+    // The upper representable in-domain coordinate can round to the last
+    // boundary. Clamp only that in-domain pixel, never an outside location.
+    Some((((f64::from(meters)+2.0)*0.25*extent as f64) as isize).min(extent-1))
+}
 pub(super) fn floor_ring(x: f32, z: f32, distance: f32, alert: f32,
                          w: isize, h: isize) -> Option<(isize, isize, bool)> {
-    if !x.is_finite() || !z.is_finite() { return None; }
-    Some((((x + 2.0) / 4.0 * w as f32).clamp(0.0, w as f32) as isize,
-          ((z + 2.0) / 4.0 * h as f32).clamp(0.0, h as f32) as isize,
-          distance.is_finite() && distance < alert))
+    Some((map_grid_pixel(x,w)?,map_grid_pixel(z,h)?,
+          distance.is_finite()&&distance>=0.0&&alert.is_finite()&&alert>0.0&&distance<alert))
 }
 
 const CONFIRM_GAP: Duration = Duration::from_millis(250);
@@ -152,6 +156,27 @@ pub(super) fn measured_hand(tracked: bool, head: [f32; 3], hand: [f32; 3]) -> Op
     // VFRD compatible with older overlays. Other positions must be finite.
     (tracked && head.into_iter().all(f32::is_finite) && hand.into_iter().all(f32::is_finite)
         && hand != head).then_some(hand)
+}
+
+/// VFRD producer uses exact Boolean bytes, not arbitrary nonzero values.
+/// The wide coordinate bounds only reject implausible numeric corruption;
+/// they are not a physical tracking/calibration or safety guarantee.
+pub(super) fn tracked_radar_head(pkt:&VFRadarPacket)->bool {
+    pkt.kinect_tracking==1 && pkt.head_y>0.25 && pkt.head_y<=10.0
+        && [pkt.head_x,pkt.head_z].into_iter().all(|v|v.is_finite()&&v.abs()<=10.0)
+}
+
+pub(super) fn measured_hands(pkt:&VFRadarPacket)->[Option<[f32;3]>;2] {
+    let head=[pkt.head_x,pkt.head_y,pkt.head_z];
+    let tracked=tracked_radar_head(pkt);
+    [
+        measured_hand(tracked,head,[pkt.lhand_x,pkt.lhand_y,pkt.lhand_z]),
+        measured_hand(tracked,head,[pkt.rhand_x,pkt.rhand_y,pkt.rhand_z]),
+    ].map(|hand|hand.filter(|p|p.iter().all(|v|v.abs()<=10.0)))
+}
+
+pub(super) fn lowest_hand(hands:[Option<[f32;3]>;2])->Option<f32> {
+    hands.into_iter().flatten().map(|p|p[1]).reduce(f32::min)
 }
 
 pub(super) fn accepts_sequence(previous: u32, next: u32, age: Duration) -> bool {
@@ -452,6 +477,12 @@ mod tests {
         assert_ne!(ring, floor_ring(0.03, 0.0, 0.8, 0.85, 256, 256));
         assert_ne!(ring, floor_ring(0.0, 0.0, 0.9, 0.85, 256, 256));
         assert_eq!(floor_ring(f32::NAN, 0.0, 0.8, 0.85, 256, 256), None);
+        assert_eq!(floor_ring(-2.01,0.0,0.8,0.85,256,256),None);
+        assert_eq!(floor_ring(2.0,0.0,0.8,0.85,256,256),None);
+        assert_eq!(map_grid_pixel(-2.0,192),Some(0));
+        assert_eq!(map_grid_pixel(f32::from_bits(2.0f32.to_bits()-1),192),Some(191));
+        assert_eq!(map_grid_pixel(0.0,0),None);
+        assert_eq!(floor_ring(0.0,0.0,-0.01,0.85,256,256).unwrap().2,false);
     }
 
     #[test]

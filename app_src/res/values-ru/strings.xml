@@ -278,4 +278,22 @@
     <string name="vsync_callback_running">Измерение программных кадров…</string>
     <string name="vsync_callback_unknown">Измерение недоступно или истекло время.</string>
     <string name="vsync_callback_result">Частота callbacks %1$.2f Гц · медиана %2$.2f мс · отклонение p95 %3$.2f мс</string>
+    <string name="magnetic_title">Магнитное поле рядом с телефоном</string>
+    <string name="magnetic_hint">Держи телефон неподвижно и сравни замер в креплении с замером вдали от электроники. Это лишь показания датчика Android, а не определение помех, курса или калибровка.</string>
+    <string name="magnetic_read">Измерить магнитное поле</string>
+    <string name="magnetic_idle">Нет локального замера.</string>
+    <string name="magnetic_reading">Сбор локальных показаний (до 3 секунд)…</string>
+    <string name="magnetic_unknown">Неизвестно: недостаточно, ненадёжные или недоступные показания.</string>
+    <string name="magnetic_result">Среднее: %1$.1f мкТл; разброс: %2$.1f мкТл; отсчётов: %3$d. Минимальная точность по Android: %4$s. Это результат прошедшего замера.</string>
+    <string name="magnetic_low">низкая</string>
+    <string name="magnetic_medium">средняя</string>
+    <string name="magnetic_high">высокая</string>
+    <string name="imu_priority_title">Экспериментальный приоритет IMU-пакетов</string>
+    <string name="imu_priority_help">Необязательный разовый запрос при следующем ручном старте (30 секунд). Сначала введи точный частный IPv4-адрес. Подсказка DSCP EF относится только к новому UDP-сокету IMU, не меняет систему, роутер, видео и команды. Локальный ответ не доказывает маркировку в сети или улучшение задержки.</string>
+    <string name="imu_priority_arm">Запросить при следующем ручном старте</string>
+    <string name="imu_priority_cancel">Отменить ожидающий запрос</string>
+    <string name="imu_priority_off">Подсказка приоритета выключена, обычное поведение сокета.</string>
+    <string name="imu_priority_armed">Запрос привязан к текущему адресу. Закрой настройки и нажми «Старт» в течение 30 секунд; смена адреса или уход в фон отменяет его.</string>
+    <string name="imu_priority_local_match">Локальный класс сокета совпал с запросом; реальное поведение сети не проверено.</string>
+    <string name="imu_priority_unknown">Локальный приоритет не подтверждён; продолжается обычная доставка без гарантий.</string>
 </resources>

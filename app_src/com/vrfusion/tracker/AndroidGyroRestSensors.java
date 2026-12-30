@@ -16,7 +16,9 @@ import android.os.SystemClock;
 final class AndroidGyroRestSensors {
     // Diagnostic-only process lifetime. A failed native unregister cannot
     // be bypassed by opening another dialog or recreating an Activity.
-    private static final AndroidGyroRestProbe.ProcessGate PROCESS_GATE = new AndroidGyroRestProbe.ProcessGate();
+    // Shared with the separate magnetic-field observation: no overlapping
+    // inertial diagnostic listeners, including uncertain native retirement.
+    static final AndroidGyroRestProbe.ProcessGate PROCESS_GATE = new AndroidGyroRestProbe.ProcessGate();
     private AndroidGyroRestSensors() {}
 
     static AndroidGyroRestProbe create(SensorManager manager) {

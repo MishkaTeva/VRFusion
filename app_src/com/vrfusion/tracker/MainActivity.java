@@ -124,6 +124,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     public static volatile MainActivity activeMainActivity = null;
 
     private EditText ipInput;
+    private final Object imuPriorityOwner=new Object();
+    private void cancelImuPriorityConsent(){ImuTrafficPriority.LOCAL_CONSENT.cancel(imuPriorityOwner);}
     private Button startBtn;
     private ButtonAction startButtonAction;
     private Button centerBtn;
@@ -145,6 +147,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     private Dialog settingsDialog;
     // One explicit diagnostic source per Activity, never per dialog/click.
     private AndroidGyroRestProbe gyroRestProbe;
+    private MagneticFieldProbe magneticProbe;
     private LocalProximityProbe localProximityProbe; // explicit local settings observation only
     private AlertDialog cameraDialog;
     private long noticeUntil;
@@ -296,6 +299,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     }
 
     private void buildStereoVRUI() {
+        cancelImuPriorityConsent();
         retireCableTurn();
         wakeStillnessDimmer();
         clearVideoOutputNotice();
@@ -605,6 +609,11 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
 
         ipInput = new EditText(this);
         ipInput.setText(getSharedPreferences("vr_settings", MODE_PRIVATE).getString("ui_pc_draft", ""));
+        ipInput.addTextChangedListener(new android.text.TextWatcher(){
+            public void beforeTextChanged(CharSequence s,int start,int count,int after){}
+            public void onTextChanged(CharSequence s,int start,int before,int count){cancelImuPriorityConsent();}
+            public void afterTextChanged(android.text.Editable s){}
+        });
         ipInput.setHint(text(R.string.ui_pc_address));
         ipInput.setContentDescription(text(R.string.ui_pc_address));
         ipInput.setSingleLine(true);
@@ -906,6 +915,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         cancelLocalProximityDiagnostic();
         Intent intent = new Intent(this, VRFusionService.class);
         if (action == ButtonAction.STOP) {
+            cancelImuPriorityConsent();
             intent.setAction(VRFusionService.ACTION_STOP);
             long token = VIDEO_REQUESTS.localManualStop(SystemClock.elapsedRealtime());
             intent.putExtra(EXTRA_VIDEO_STOP, token);
@@ -918,7 +928,14 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             String destination = ipInput.getText().toString().trim();
             getSharedPreferences("vr_settings", MODE_PRIVATE).edit().putString("ui_pc_draft", destination).apply();
             intent.putExtra(VRFusionService.EXTRA_IP, destination);
-            if (dispatchTrackingIntent(intent) && VIDEO_REQUESTS.acceptedStart()) startVideoReceiver();
+            String priorityTicket=null;
+            try{if(videoResumed&&proximityInteractiveUnlocked())priorityTicket=ImuTrafficPriority.LOCAL_CONSENT.issue(imuPriorityOwner,destination,SystemClock.elapsedRealtime());}
+            catch(RuntimeException unavailable){cancelImuPriorityConsent();}
+            if(priorityTicket!=null)intent.putExtra(VRFusionService.EXTRA_IMU_PRIORITY,priorityTicket);
+            else cancelImuPriorityConsent();
+            boolean dispatched=dispatchTrackingIntent(intent);
+            if(!dispatched)cancelImuPriorityConsent();
+            if (dispatched && VIDEO_REQUESTS.acceptedStart()) startVideoReceiver();
             updateStartButton();
         }
     }
@@ -939,7 +956,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         startButtonAction = VIDEO_REQUESTS.buttonAction(VRFusionService.isServiceActive);
         if (startButtonAction != ButtonAction.START) cancelLocalCodecAdvertisement();
         if (startButtonAction != ButtonAction.START && settingsPanel != null
-                && settingsPanel.gyroRestScope != null) cancelGyroRestDiagnostic();
+                && (settingsPanel.gyroRestScope != null || settingsPanel.magneticScope != null)) cancelGyroRestDiagnostic();
         if (startButtonAction != ButtonAction.START && settingsPanel != null
                 && settingsPanel.proximityScope != null) cancelLocalProximityDiagnostic();
         startBtn.setEnabled(startButtonAction != ButtonAction.STOPPING);
@@ -992,7 +1009,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         // Honor an already observed active peer/session even if it changes
         // again before the next diagnostic callback or HUD poll.
         if ((activePeer != 0 || trackingEpoch != null) && settingsPanel != null
-                && settingsPanel.gyroRestScope != null) cancelGyroRestDiagnostic();
+                && (settingsPanel.gyroRestScope != null || settingsPanel.magneticScope != null)) cancelGyroRestDiagnostic();
         if ((activePeer != 0 || trackingEpoch != null) && settingsPanel != null
                 && settingsPanel.proximityScope != null) cancelLocalProximityDiagnostic();
         if (activePeer != 0 || trackingEpoch != null) cancelLocalCodecAdvertisement();
@@ -1470,6 +1487,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         MainActivity activity=activeMainActivity;
         if(!isAlive(activity))return;
         if(!interactive){
+            activity.cancelImuPriorityConsent();
             activity.videoDisplayInteractive=false;
             activity.stopVideoReceiver();
         } else {
@@ -1681,7 +1699,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         boolean connected = currentVideo(worker) && worker.connectedPeer != 0;
         if (connected || quarantined) cancelLocalCodecAdvertisement();
         if ((connected || quarantined) && settingsPanel != null
-                && settingsPanel.gyroRestScope != null) cancelGyroRestDiagnostic();
+                && (settingsPanel.gyroRestScope != null || settingsPanel.magneticScope != null)) cancelGyroRestDiagnostic();
         if ((connected || quarantined) && settingsPanel != null
                 && settingsPanel.proximityScope != null) cancelLocalProximityDiagnostic();
         boolean submitted = connected && worker.hasRecentOutput(SystemClock.elapsedRealtime());
@@ -1931,8 +1949,9 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
 
     private void cancelGyroRestDiagnostic() {
         // Revoke the exact visible result scope before native listener retirement.
-        if (settingsPanel != null) settingsPanel.clearGyroRestView();
+        if (settingsPanel != null) {settingsPanel.clearGyroRestView();settingsPanel.clearMagneticView();}
         if (gyroRestProbe != null) gyroRestProbe.cancel();
+        if (magneticProbe != null) magneticProbe.cancel();
     }
 
     private void cancelVsyncDiagnostic() {
@@ -2173,10 +2192,10 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             else panel.clearProximityView();
             if (settingsDialog == dialog) {
                 if (settingsPanel == panel) cancelGyroRestDiagnostic();
-                else panel.clearGyroRestView();
+                else {panel.clearGyroRestView();panel.clearMagneticView();}
                 settingsDialog = null;
                 settingsPanel = null;
-            } else panel.clearGyroRestView();
+            } else {panel.clearGyroRestView();panel.clearMagneticView();}
             if (host.getViewTreeObserver().isAlive()) {
                 host.getViewTreeObserver().removeOnWindowFocusChangeListener(gyroFocus);
             }
@@ -2288,6 +2307,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         final ToggleRow auto;
         final ToggleRow flip;
         final ToggleRow installIdentitySharing;
+        final Button imuPriorityArm;
+        final TextView imuPriorityReport;
         final ToggleRow localPlaybackMute;
         final TextView playbackMuteStatus;
         final Button camera;
@@ -2301,6 +2322,9 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         final TextView cableReport;
         final Button gyroRestButton, gyroRestCancel;
         final TextView gyroRestReport;
+        final Button magneticRead,magneticCancel;
+        final TextView magneticReport;
+        private MagneticScope magneticScope;
         final Button proximityRead, proximityCancel;
         final TextView proximityReport;
         private ProximityScope proximityScope;
@@ -2500,6 +2524,20 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
                     });
             addHint(controls, R.string.profile_identity_hint);
 
+            addSection(controls,R.string.imu_priority_title);
+            addHint(controls,R.string.imu_priority_help);
+            imuPriorityArm=createStyledButton(text(R.string.imu_priority_arm),UI_CARD);
+            imuPriorityArm.setEnabled(false);
+            imuPriorityReport=label(text(R.string.imu_priority_off),12,UI_MUTED,false);
+            controls.addView(imuPriorityArm);controls.addView(imuPriorityReport);
+            imuPriorityArm.setOnClickListener(v->{
+                if(!imuPriorityArmAllowed())return;
+                String destination=ipInput.getText().toString().trim();long now=SystemClock.elapsedRealtime();
+                if(ImuTrafficPriority.LOCAL_CONSENT.armed(imuPriorityOwner,destination,now))cancelImuPriorityConsent();
+                else ImuTrafficPriority.LOCAL_CONSENT.arm(imuPriorityOwner,destination,now);
+                reconcileImuPriority();
+            });
+
             addSection(controls, R.string.cable_turn_title);
             cableZero=createStyledButton(text(R.string.cable_turn_zero),UI_CARD);
             cableDisable=createStyledButton(text(R.string.cable_turn_disable),UI_CARD);
@@ -2639,6 +2677,22 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
                 if (settingsPanel != this || settingsDialog != dialog) return;
                 cancelGyroRestDiagnostic();
                 gyroRestReport.setText(text(R.string.gyro_rest_cancelled));
+            });
+
+            addSection(controls,R.string.magnetic_title);
+            addHint(controls,R.string.magnetic_hint);
+            magneticRead=createStyledButton(text(R.string.magnetic_read),UI_CARD);
+            magneticCancel=createStyledButton(text(R.string.gyro_rest_cancel),UI_CARD);
+            magneticReport=label(text(R.string.magnetic_idle),12,UI_MUTED,false);
+            magneticRead.setEnabled(false);magneticCancel.setEnabled(false);
+            LinearLayout magneticActions=row();
+            addWeighted(magneticActions,magneticRead,1f);addWeighted(magneticActions,magneticCancel,1f);
+            controls.addView(magneticActions);controls.addView(magneticReport);
+            magneticRead.setOnClickListener(v->beginMagnetic());
+            magneticCancel.setOnClickListener(v->{
+                if(settingsPanel!=this||settingsDialog!=dialog)return;
+                cancelGyroRestDiagnostic();
+                magneticReport.setText(text(R.string.gyro_rest_cancelled));
             });
 
             addSection(controls, R.string.proximity_title);
@@ -2895,7 +2949,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
                     &&!VRFusionService.trackingBusy()&&!VIDEO_REQUESTS.wanted()
                     &&VIDEO_REQUESTS.buttonAction(VRFusionService.isServiceActive)==ButtonAction.START
                     &&videoWorker==null&&!UPDATES.busy()&&!CODEC_ADVERTISEMENT_FLIGHT.busy()
-                    &&!POWER_DIAGNOSTICS_ACTIVE.get()&&!gyroRestCollecting
+                    &&!POWER_DIAGNOSTICS_ACTIVE.get()&&!gyroRestCollecting&&!magneticRunning()
                     &&(gyroRestProbe==null||!gyroRestProbe.running())
                     &&(localProximityProbe==null||!localProximityProbe.running());
         }
@@ -3151,7 +3205,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         }
 
         private void beginGyroRest() {
-            if (!gyroRestAllowed() || gyroRestCollecting
+            if (!gyroRestAllowed() || gyroRestCollecting || magneticRunning()
                     || (gyroRestProbe != null && gyroRestProbe.running())) return;
             clearCodecDoctorView();
             cancelGyroRestDiagnostic();
@@ -3220,9 +3274,66 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
                 else clearGyroRestView();
             }
             boolean allowed = gyroRestAllowed();
-            gyroRestButton.setEnabled(allowed && !gyroRestCollecting
+            gyroRestButton.setEnabled(allowed && !gyroRestCollecting && !magneticRunning()
                     && (gyroRestProbe == null || !gyroRestProbe.running()));
             gyroRestCancel.setEnabled(gyroRestScope != null);
+            reconcileMagnetic();
+        }
+
+        private boolean magneticRunning(){return magneticProbe!=null&&magneticProbe.running();}
+
+        private boolean magneticAllowed(){
+            Window window=dialog.getWindow();VideoWorker worker=videoWorker;
+            return isAlive(MainActivity.this)&&videoResumed&&settingsPanel==this&&settingsDialog==dialog
+                    &&dialog.isShowing()&&window!=null&&window.getDecorView().getWindowVisibility()==View.VISIBLE
+                    &&window.getDecorView().hasWindowFocus()&&magneticRead.isShown()
+                    &&magneticRead.getGlobalVisibleRect(new android.graphics.Rect())&&proximityInteractiveUnlocked()
+                    &&cameraDialog==null&&!VRFusionService.trackingBusy()
+                    &&VIDEO_REQUESTS.buttonAction(VRFusionService.isServiceActive)==ButtonAction.START
+                    &&(worker==null||worker.connectedPeer==0)&&!VIDEO.isQuarantined()&&!UPDATES.busy()
+                    &&!CODEC_DOCTOR_FLIGHT.busy()&&!CODEC_ADVERTISEMENT_FLIGHT.busy()&&!POWER_DIAGNOSTICS_ACTIVE.get()
+                    &&!gyroRestCollecting&&(gyroRestProbe==null||!gyroRestProbe.running())
+                    &&(localProximityProbe==null||!localProximityProbe.running());
+        }
+        private final class MagneticScope implements MagneticFieldProbe.Scope {
+            final VideoWorker worker=videoWorker;final SurfaceHolder holder=videoHolder;final Surface surface=renderSurface;
+            public boolean current(){return magneticScope==this&&magneticAllowed()&&worker==videoWorker&&holder==videoHolder&&surface==renderSurface;}
+        }
+        private void beginMagnetic(){
+            if(!magneticAllowed()||magneticRunning())return;
+            clearCodecDoctorView();clearCalibrationPreviews();cancelGyroRestDiagnostic();cancelLocalProximityDiagnostic();
+            MagneticScope scope=new MagneticScope();magneticScope=scope;
+            MagneticFieldProbe.Start started;
+            try{
+                if(magneticProbe==null)magneticProbe=AndroidMagneticFieldSensors.create((SensorManager)getSystemService(SENSOR_SERVICE));
+                started=magneticProbe.start(scope);
+            }catch(RuntimeException unavailable){if(magneticProbe!=null)magneticProbe.cancel();started=MagneticFieldProbe.Start.UNAVAILABLE;}
+            if(magneticScope!=scope)return;
+            if(!scope.current()){cancelGyroRestDiagnostic();return;}
+            if(started!=MagneticFieldProbe.Start.STARTED){magneticScope=null;setTextIfChanged(magneticReport,text(R.string.magnetic_unknown));}
+            reconcileMagnetic();
+        }
+        void clearMagneticView(){
+            magneticScope=null;setTextIfChanged(magneticReport,text(R.string.magnetic_idle));
+            magneticRead.setEnabled(false);magneticCancel.setEnabled(false);
+        }
+        private void reconcileMagnetic(){
+            MagneticScope scope=magneticScope;
+            if(scope!=null&&!scope.current()){
+                if(settingsPanel==this&&settingsDialog==dialog)cancelGyroRestDiagnostic();else clearMagneticView();
+            }else if(scope!=null&&magneticProbe!=null){
+                MagneticFieldProbe.Reading value=magneticProbe.reading();
+                if(magneticScope==scope&&scope.current()){
+                    String report;
+                    if(value.state==MagneticFieldProbe.State.MEASURED){
+                        int quality=value.lowestAccuracy==3?R.string.magnetic_high:value.lowestAccuracy==2?R.string.magnetic_medium:R.string.magnetic_low;
+                        report=text(R.string.magnetic_result,value.mean,value.spread,value.samples,text(quality));
+                    }else report=text(value.state==MagneticFieldProbe.State.COLLECTING?R.string.magnetic_reading:R.string.magnetic_unknown);
+                    setTextIfChanged(magneticReport,report);
+                }
+            }
+            magneticRead.setEnabled(magneticAllowed()&&!magneticRunning());
+            magneticCancel.setEnabled(magneticScope!=null);
         }
 
         private boolean proximityAllowed() {
@@ -3237,7 +3348,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
                     && VIDEO_REQUESTS.buttonAction(VRFusionService.isServiceActive)==ButtonAction.START
                     && (worker==null || worker.connectedPeer==0)
                     && !VIDEO.isQuarantined() && !UPDATES.busy() && !CODEC_DOCTOR_FLIGHT.busy()
-                    && !gyroRestCollecting && (gyroRestProbe==null || !gyroRestProbe.running());
+                    && !gyroRestCollecting && !magneticRunning() && (gyroRestProbe==null || !gyroRestProbe.running());
         }
 
         private final class ProximityScope implements LocalProximityProbe.Scope {
@@ -3326,7 +3437,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
                     &&VIDEO_REQUESTS.buttonAction(VRFusionService.isServiceActive)==ButtonAction.START
                     &&(worker==null||worker.connectedPeer==0)&&!VIDEO.isQuarantined()
                     &&!UPDATES.busy()&&!CODEC_DOCTOR_FLIGHT.busy()&&!CODEC_ADVERTISEMENT_FLIGHT.busy()
-                    &&!POWER_DIAGNOSTICS_ACTIVE.get()&&!gyroRestCollecting
+                    &&!POWER_DIAGNOSTICS_ACTIVE.get()&&!gyroRestCollecting&&!magneticRunning()
                     &&(gyroRestProbe==null||!gyroRestProbe.running())
                     &&(localProximityProbe==null||!localProximityProbe.running());
         }
@@ -3514,8 +3625,28 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             setTextIfChanged(playbackMuteStatus,playbackMuteText(mute));
         }
 
+        private boolean imuPriorityArmAllowed(){
+            Window window=dialog.getWindow();
+            return isAlive(MainActivity.this)&&videoResumed&&activeMainActivity==MainActivity.this
+                    &&settingsPanel==this&&settingsDialog==dialog&&dialog.isShowing()&&window!=null
+                    &&window.getDecorView().hasWindowFocus()&&imuPriorityArm.isShown()&&proximityInteractiveUnlocked()
+                    &&!VRFusionService.trackingBusy()&&VIDEO_REQUESTS.buttonAction(VRFusionService.isServiceActive)==ButtonAction.START
+                    &&!UPDATES.busy()&&ipInput!=null&&ImuTrafficPriority.privateV4(ipInput.getText().toString().trim());
+        }
+        private void reconcileImuPriority(){
+            String destination=ipInput==null?"":ipInput.getText().toString().trim();
+            boolean armed=ImuTrafficPriority.LOCAL_CONSENT.armed(imuPriorityOwner,destination,SystemClock.elapsedRealtime());
+            setTextIfChanged(imuPriorityArm,text(armed?R.string.imu_priority_cancel:R.string.imu_priority_arm));
+            imuPriorityArm.setEnabled(imuPriorityArmAllowed());
+            ImuTrafficPriority.Readback current=VRFusionService.currentImuPriorityReadback();
+            int report=armed?R.string.imu_priority_armed:current==ImuTrafficPriority.Readback.LOCAL_MATCH
+                    ?R.string.imu_priority_local_match:current==ImuTrafficPriority.Readback.NOT_CONFIRMED
+                    ?R.string.imu_priority_unknown:R.string.imu_priority_off;
+            setTextIfChanged(imuPriorityReport,text(report));
+        }
         void refreshSwitchStates() {
             refreshPlaybackMute();
+            reconcileImuPriority();
             reconcilePowerDecoderObservation();
             reconcileAlignment();
             reconcileFocusChart();
@@ -3647,6 +3778,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     private void makeCurrentActivity() {
         MainActivity previous = activeMainActivity;
         if (previous != null && previous != this) {
+            previous.cancelImuPriorityConsent();
             previous.retireCableTurn();
             previous.clearStillnessDimmer();
             previous.clearVideoOutputNotice();
@@ -3687,6 +3819,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
 
     @Override
     protected void onStop() {
+        cancelImuPriorityConsent();
         videoResumed=false;
         if(videoWorker!=null)stopVideoReceiver();
         if(settingsPanel!=null){settingsPanel.clearPowerDecoderObservation();settingsPanel.clearPowerDisplayObservation();}
@@ -3741,6 +3874,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
 
     @Override
     protected void onPause() {
+        cancelImuPriorityConsent();
         if(settingsPanel!=null){settingsPanel.clearPowerDecoderObservation();settingsPanel.clearPowerDisplayObservation();}
         videoResumed = false;
         setKeepScreenAwake(false);
@@ -3769,6 +3903,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
 
     @Override
     protected void onDestroy() {
+        cancelImuPriorityConsent();
         if(settingsPanel!=null)settingsPanel.clearPowerDisplayObservation();
         setKeepScreenAwake(false);
         retireCableTurn();
