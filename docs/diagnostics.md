@@ -742,3 +742,19 @@ instant precedes the receipt. This applies to liveness, manual yaw readiness,
 floor/obstacle/FBT diagnostics and pipe/GPU delivery statistics. The existing
 age/expiry limits still apply at and after the receipt time; a future sample
 must never be treated as a measured zero-age observation.
+#### Manual real-phone idle display flag probe (E3)
+
+The sibling `tools/diagnostics/display_idle_probe.py` accepts the same explicit
+`--adb`, `--ffmpeg`, `--device` and `--expected-apk-sha256` arguments, without
+`--codec` or `--fps` (fixed synthetic AVC 60 FPS). It observes only the visible
+VRFusion MainActivity window's `KEEP_SCREEN_ON` flag. Expected state sequence:
+idle listener OFF, connected without video OFF, new decoded output ON, stale
+output while the original TCP socket demonstrably remains open OFF, fresh peer
+output ON, and disconnected OFF. Unknown window or ownership, stale evidence,
+failed cleanup or insufficient real output is a failure. No Android settings,
+lock state, actual display timeout, microphone, tracking, camera or raw screen
+content is modified/read for this test. A pass establishes window flag policy,
+not physical screen-off timing or OLED wear. The same selected idle-device and
+cleanup precautions as the direct reconnect probe apply.
+
+Offline parser/peer evidence tests: `python -B tests/test_display_idle_probe.py`.
