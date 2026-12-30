@@ -805,3 +805,56 @@ Independently verified ADB and explicit-idle phone settings now use a separate
 500 ms binding-only permit, revoked on binding/reselection and rechecked by the
 existing transport worker. It does not grant optical/profile authority. No
 already-entered network syscall is recalled.
+
+The deliberately copied schema-1 diagnostic JSON additionally includes a fixed
+`phone_binding_evidence` value: `bound`, `unbound`, `inconsistent`, or `unknown`.
+It is captured under the current shared-state lock at click time; bound/unbound
+require a non-future driver receipt at most 2 s old. Inconsistent is the
+latched malformed-route fault, not a device-failure diagnosis. This field never
+contains an address, serial, epoch, token or timestamp, and is not proof of
+phone reachability or tracking liveness. No automatic clipboard or upload.
+
+Local port snapshots also retire their result/in-flight publication on a
+regressed monotonic observation clock, matching the firewall and USB readers.
+The original worker keeps its slot until actual completion; catching up does
+not restore an expired result, and another explicit read is required.
+
+Each desktop `GET_STAT`, `GET_PAD`, and overlay `PING` now uses a separate
+bounded local connected UDP query instead of draining a shared socket without
+limit. Wrong-prefix, full-buffer, non-ASCII and late replies are rejected.
+`STAT` age is conservatively based on request start; missing or inconsistent
+pad status is neutral instead of retaining old slot/mask. Host loopback tests
+verify fixed response boundaries and separate sockets. Legacy UDP still has no
+cryptographic correlation; these checks do not prove physical device liveness.
+
+### C1: Android software VSync callback sample
+In the idle Android Settings window, select **Measure callbacks**. The local
+one-shot observation collects 61 Choreographer frame timestamps (60 intervals),
+bounded by 3 seconds of monotonic elapsed time. It reports median-derived
+callback cadence, median interval, and nearest-rank p95 absolute interval
+deviation from the median. Duplicate/regressing timestamps, unqualified
+intervals outside 1–250 ms, or timeout yield no result. Closing, losing focus,
+backgrounding, losing the visible idle scope, or cancelling retires the callback
+and timeout and clears the result. No frame timestamps leave the phone; nothing
+is stored, sent to the driver, or applied to the display. This is a software
+callback observation, not physical refresh/scanout, panel latency, or live PLL.
+
+### N2: configuration compatibility and local profile publication
+Control Center writes schema_version 1 into UI, stream and window JSON.
+Unversioned, recognized flat legacy objects (including UTF-8 BOM) remain
+readable; an ordinary confirmed save writes the current schema. A malformed
+object, duplicate field, unsupported schema, unknown member or incompatible
+field type is not loaded or overwritten. Nonfinite numeric values in a legacy
+object are ignored by the existing per-field read policy and prevent writing
+over that object. The UI uses defaults when the file is ineligible; a failed
+save is reported by the normal writer completion. Preserve the file and
+resolve incompatibility before saving; do not delete it automatically.
+The launcher also recognizes only the bounded flat stream profile; invalid
+profiles are ignored with the existing default warning. Existing saved bytes
+are compared again before atomic publication to detect ordinary competing
+edits, not hostile path races. No new backup copies are generated.
+
+The device-pair optics catalog verifies the full staged bytes through its
+owned handle before replacing the current catalog. Truncated, modified or
+extended staging content is refused even if the write returned success; the
+previous catalog and its single inline rollback remain intact.

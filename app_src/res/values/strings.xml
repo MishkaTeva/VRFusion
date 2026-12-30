@@ -266,4 +266,12 @@
     <string name="codec_doctor_readback_pass">Readback matched all %1$d synthetic frames.</string>
     <string name="codec_doctor_readback_mismatch">Readback mismatch or decoder error; matched %1$d frames.</string>
     <string name="codec_doctor_readback_timeout">Readback timed out; matched %1$d frames.</string>
+    <string name="vsync_callback_title">Software VSync callback cadence</string>
+    <string name="vsync_callback_hint">One local sample of 60 callback intervals. This is not panel refresh, physical scanout or a PLL calibration.</string>
+    <string name="vsync_callback_start">Measure callbacks</string>
+    <string name="vsync_callback_cancel">Cancel</string>
+    <string name="vsync_callback_idle">Ready when visible and idle.</string>
+    <string name="vsync_callback_running">Measuring software callbacks…</string>
+    <string name="vsync_callback_unknown">Sample unavailable or timed out.</string>
+    <string name="vsync_callback_result">Callback cadence %1$.2f Hz · median %2$.2f ms · p95 deviation %3$.2f ms</string>
 </resources>

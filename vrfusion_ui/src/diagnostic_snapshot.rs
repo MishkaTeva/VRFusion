@@ -5,6 +5,22 @@ use crate::{decoder_activity::DecoderActivity,phone_hdr::RotationSource,session_
 use eframe::egui;
 use std::{collections::VecDeque,time::{Duration,Instant}};
 
+/// Fixed, identifier-free driver route observation. Not a phone liveness claim.
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub(super) enum BindingEvidence { Unknown, Bound, Unbound, Inconsistent }
+impl BindingEvidence {
+    pub(super) fn observe(driver_ok:bool,fault:bool,receipt:Option<(Instant,bool)>,now:Instant)->Self {
+        if !driver_ok{return Self::Unknown;}
+        if fault{return Self::Inconsistent;}
+        match receipt {
+            Some((at,bound)) if now.checked_duration_since(at).is_some_and(|age|age<=Duration::from_secs(2))=>
+                if bound {Self::Bound}else{Self::Unbound},
+            _=>Self::Unknown,
+        }
+    }
+    fn name(self)->&'static str {match self{Self::Unknown=>"unknown",Self::Bound=>"bound",Self::Unbound=>"unbound",Self::Inconsistent=>"inconsistent"}}
+}
+
 #[derive(Clone,Copy)]
 struct SessionSummary{operation:Operation,status:Status,code:Option<crate::diagnostic::Code>}
 pub(super) struct Snapshot{
@@ -15,6 +31,7 @@ pub(super) struct Snapshot{
     decoder:Option<DecoderActivity>,
     depth:Option<([u8;9],u8)>,
     rotation_source:Option<RotationSource>,
+    binding_evidence:BindingEvidence,
 }
 impl Snapshot{
     pub fn capture(outcome:Option<&Outcome>,driver:Option<DriverSample>,stages:Option<&stage_telemetry::Session>,
@@ -32,8 +49,9 @@ impl Snapshot{
         let mut decoder=decoder.filter(|d|owned&&d.fresh_at(now));
         if stages.is_some_and(|s|s.ended().is_some()){stage=None;decoder=None;}
         let depth=driver.and_then(|s|s.depth_grid9(now)).filter(|(cells,bits)|cells.iter().all(|v|*v<=100)&&*bits<=15);
-        Self{session,path,publication_rate_millifps,stage,decoder,depth,rotation_source}
+        Self{session,path,publication_rate_millifps,stage,decoder,depth,rotation_source,binding_evidence:BindingEvidence::Unknown}
     }
+    pub(super) fn with_binding_evidence(mut self,evidence:BindingEvidence)->Self {self.binding_evidence=evidence;self}
     pub fn json(&self)->String{
         fn opt<T>(v:Option<T>,f:impl FnOnce(T)->String)->String{v.map(f).unwrap_or_else(||"null".into())}
         let session=opt(self.session,|s|{
@@ -59,7 +77,7 @@ impl Snapshot{
             Some(RotationSource::Fused)=>"\"fused\"",
             _=>"null",
         };
-        format!("{{\"schema_version\":1,\"scope\":\"current_snapshot\",\"last_ui_outcome\":{session},\"pc\":{{\"delivery_path\":{path},\"publication_rate_millifps\":{rate},\"owned_native_stages\":{stage}}},\"phone_decoder_activity\":{decoder},\"depth_coverage\":{depth},\"phone_rotation_source_last_reported\":{rotation}}}")
+        format!("{{\"schema_version\":1,\"scope\":\"current_snapshot\",\"last_ui_outcome\":{session},\"pc\":{{\"delivery_path\":{path},\"publication_rate_millifps\":{rate},\"owned_native_stages\":{stage}}},\"phone_decoder_activity\":{decoder},\"depth_coverage\":{depth},\"phone_rotation_source_last_reported\":{rotation},\"phone_binding_evidence\":\"{}\"}}",self.binding_evidence.name())
     }
 }
 /// Only a deliberate click requests text for the local UI clipboard integration.
@@ -201,6 +219,22 @@ mod tests{
     const NATIVE:&str = "GPU_NATIVE_ACTIVE=1;GPU_NATIVE_SCENE_FPS_MILLI=119150;GPU_NATIVE_AGE_MS=0;PHONE_IP=192.0.2.3;SECRET=private sentinel";
     const FALLBACK:&str = "GPU_NATIVE_ACTIVE=0;PIPE_SCENE_FPS_MILLI=60000;PIPE_AGE_MS=0";
     fn poll(at:Instant, fields:&str)->Option<DriverSample> { Some(DriverSample::parse(fields,at)) }
+
+    #[test]fn binding_evidence_is_fresh_typed_and_identifier_free(){
+        let at=Instant::now();let later=at+Duration::from_secs(2);
+        assert_eq!(BindingEvidence::observe(true,false,Some((at,true)),at),BindingEvidence::Bound);
+        assert_eq!(BindingEvidence::observe(true,false,Some((at,false)),later),BindingEvidence::Unbound);
+        assert_eq!(BindingEvidence::observe(true,false,Some((at,true)),later+Duration::from_nanos(1)),BindingEvidence::Unknown);
+        assert_eq!(BindingEvidence::observe(true,false,Some((later,true)),at),BindingEvidence::Unknown);
+        assert_eq!(BindingEvidence::observe(false,true,Some((at,true)),at),BindingEvidence::Unknown);
+        assert_eq!(BindingEvidence::observe(true,true,Some((at,true)),at),BindingEvidence::Inconsistent);
+        assert_eq!(BindingEvidence::observe(true,false,None,at),BindingEvidence::Unknown);
+        for evidence in [BindingEvidence::Unknown,BindingEvidence::Bound,BindingEvidence::Unbound,BindingEvidence::Inconsistent] {
+            let json=Snapshot::capture(None,None,None,None,None,at,0).with_binding_evidence(evidence).json();
+            assert!(json.contains(&format!("\"phone_binding_evidence\":\"{}\"",evidence.name())));
+            for private in ["PHONE_IP","192.0.2.","serial","epoch","token","timestamp"] {assert!(!json.contains(private));}
+        }
+    }
 
     #[test]fn history_opt_in_fresh_unique_poll_cadence_and_whitelist() {
         let base=Instant::now();let at=|ms|base+Duration::from_millis(ms);
@@ -354,7 +388,7 @@ mod tests{
             "{\"schema_version\":1,\"scope\":\"current_snapshot\",\"last_ui_outcome\":{\"operation\":\"start\",\"status\":\"accepted\",\"diagnostic\":null},",
             "\"pc\":{\"delivery_path\":\"native_gpu\",\"publication_rate_millifps\":119150,\"owned_native_stages\":{\"samples\":2,\"publication_to_encode_entry_p95_us\":1,\"encode_entry_to_lock_p95_us\":2,\"lock_to_local_tcp_send_p95_us\":3,\"pc_total_p95_us\":5}},",
             "\"phone_decoder_activity\":{\"route\":\"loopback_sender_unverified\",\"interval_ms\":2000,\"queued_unit\":\"vcl_nal\",\"queued\":20,\"input_timeouts\":1,\"input_too_large\":0,\"decoded_ready\":10,\"coalesced\":2,\"surface_submissions\":8},",
-            "\"depth_coverage\":{\"valid_percent_3x3\":[90,80,70,60,50,40,30,20,10],\"edge_mask\":6,\"not_safety_boundary\":true},\"phone_rotation_source_last_reported\":\"game\"}"));
+            "\"depth_coverage\":{\"valid_percent_3x3\":[90,80,70,60,50,40,30,20,10],\"edge_mask\":6,\"not_safety_boundary\":true},\"phone_rotation_source_last_reported\":\"game\",\"phone_binding_evidence\":\"unknown\"}"));
         for forbidden in ["private sentinel","192.0.2.3","serial","token","PHONE_IP","generation","timestamp"]{
             assert!(!text.contains(forbidden));
         }

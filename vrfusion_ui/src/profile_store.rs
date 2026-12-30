@@ -5,7 +5,7 @@ use crate::profile_identity::{
     self as identity, DecisionCategory, IdentityPair, PreviewToken, ProfileCandidate,
 };
 use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 pub(crate) const NAME: &str = "vrfusion_profiles.bin";
@@ -563,7 +563,15 @@ impl Pending {
         }
         let mut stage = OwnedFile::create(root.join(STAGE))?;
         let mut file = stage.file.take().ok_or(Error::Io)?;
-        write(&mut file, &self.next.encode())?;
+        let expected=self.next.encode();
+        write(&mut file,&expected)?;
+        // A successful write callback is not itself proof of the staged bytes.
+        // Verify the exact bounded content through the owned handle before
+        // making any replacement of the currently durable catalog.
+        file.seek(SeekFrom::Start(0))?;
+        let mut readback=Vec::new();
+        (&mut file).take(MAX as u64+1).read_to_end(&mut readback)?;
+        if readback!=expected {return Err(Error::Io);}
         drop(file);
         self.verify()?;
         let guard = current.lock().map_err(|_| Error::Stale)?;
@@ -588,6 +596,7 @@ impl OwnedFile {
     fn create(path: PathBuf) -> Result<Self> {
         let file = File::options()
             .create_new(true)
+            .read(true)
             .write(true)
             .open(&path)
             .map_err(|e| {

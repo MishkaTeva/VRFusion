@@ -28,6 +28,7 @@ mod text;
 use text::Text;
 mod session_control;
 mod telemetry;
+mod telemetry_udp;
 mod phone_hdr;
 mod profile_identity;
 mod profile_store;
@@ -61,6 +62,8 @@ mod phone_target;
 mod xinput;
 mod config;
 mod update_check;
+mod json_cursor;
+mod config_schema;
 use config::{ConfigKind, ConfigWriter, SaveRetry, resolve_start, stream_json, load_ui_cfg, load_stream_cfg,
     json_num, json_bool, valid_profile_bitrate, valid_fps_cap, parse_fps_cap_input,
     apply_saved_driver_cfg, apply_saved_overlay_cfg, state_optics, set_state_optics, ui_json_with_legacy, private_profile_root, saved_phone_commands};
@@ -442,14 +445,6 @@ fn vr_root_dir() -> String {
     r"F:\source\repos\VRFusion".to_string()
 }
 
-fn drain_stale_udp(sock: &UdpSocket) {
-    let mut discard = [0u8; 256];
-    if sock.set_nonblocking(true).is_ok() {
-        while sock.recv(&mut discard).is_ok() {}
-        let _ = sock.set_nonblocking(false);
-    }
-}
-
 fn connect_telemetry_udp(port: u16, read_timeout: Duration) -> Option<UdpSocket> {
     let sock = UdpSocket::bind("127.0.0.1:0").ok()?;
     sock.connect(SocketAddr::from(([127, 0, 0, 1], port))).ok()?;
@@ -531,28 +526,18 @@ fn publish_optical_binding(st:&mut AppState,binding:Option<Option<Ipv4Addr>>,pro
 
 fn start_telemetry_thread(state: Arc<Mutex<AppState>>, optics_binding: profile_session::BindingRevoker) {
     thread::spawn(move || {
-        let mut stat_sock = connect_telemetry_udp(DRIVER_PORT, Duration::from_millis(250));
-        let mut overlay_sock = connect_telemetry_udp(OVERLAY_PORT, Duration::from_millis(150));
-        let mut buf = [0u8; 2048];
-        let mut pbuf = [0u8; 512];
-        let mut obuf = [0u8; 256];
         loop {
             // 1. Poll Driver (9555)
             let mut drv_ok = false;
             let mut driver_sample = None;
-            if stat_sock.is_none() {
-                stat_sock = connect_telemetry_udp(DRIVER_PORT, Duration::from_millis(250));
-            }
-            if let Some(sock) = stat_sock.as_ref() {
-                drain_stale_udp(sock);
-                let _ = sock.set_read_timeout(Some(Duration::from_millis(250)));
-                if sock.send(b"GET_STAT").is_ok() {
-                    if let Ok(n) = sock.recv(&mut buf) {
-                        let resp = String::from_utf8_lossy(&buf[..n]);
-                        if let Some(body) = resp.strip_prefix("STAT:") {
-                            drv_ok = true;
-                            driver_sample = Some(DriverSample::parse(body, Instant::now()));
-                            let mut st = lock_unpoisoned(&state);
+            let mut pad=None;
+            if let Some(reply)=telemetry_udp::query::<4096>(SocketAddr::from(([127,0,0,1],DRIVER_PORT)),Duration::from_millis(250),b"GET_STAT","STAT:") {
+                let body=reply.body.as_str();
+                // The request time is the conservative earliest evidence bound.
+                drv_ok=true;
+                driver_sample=Some(DriverSample::parse(body,reply.requested));
+                {
+                    let mut st = lock_unpoisoned(&state);
                             for pair in body.trim().split(';') {
                                 if let Some((k, v)) = pair.split_once('=') {
                                     match k {
@@ -574,25 +559,9 @@ fn start_telemetry_thread(state: Arc<Mutex<AppState>>, optics_binding: profile_s
                                     }
                                 }
                             }
-                        }
-                    }
-                    if drv_ok && sock.send(b"GET_PAD").is_ok() {
-                        if let Ok(pn) = sock.recv(&mut pbuf) {
-                            let presp = String::from_utf8_lossy(&pbuf[..pn]);
-                            if let Some(pbody) = presp.strip_prefix("PAD:") {
-                                let mut st = lock_unpoisoned(&state);
-                                for pair in pbody.trim().split(';') {
-                                    if let Some((k, v)) = pair.split_once('=') {
-                                        match k {
-                                            "SLOT" => if let Ok(x) = v.parse::<i32>() { st.active_pad_slot = x.clamp(-1, 3); },
-                                            "MASK" => if let Ok(x) = v.parse() { st.pad_mask = x; },
-                                            _ => {}
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
+                }
+                if let Some(reply)=telemetry_udp::query::<512>(SocketAddr::from(([127,0,0,1],DRIVER_PORT)),Duration::from_millis(250),b"GET_PAD","PAD:") {
+                    pad=telemetry_udp::pad_state(&reply.body);
                 }
             }
 
@@ -606,30 +575,13 @@ fn start_telemetry_thread(state: Arc<Mutex<AppState>>, optics_binding: profile_s
                 st.driver_ok = drv_ok;
                 st.imu_alive = driver_sample.is_some_and(|sample| sample.imu_is_current(Instant::now()));
                 st.driver_sample = driver_sample;
-                if !drv_ok {
-                    st.kinect_tracking = false;
-                    st.active_pad_slot = -1;
-                    st.pad_mask = 0;
-                }
+                let (slot,mask)=pad.unwrap_or((-1,0));
+                st.active_pad_slot=slot;st.pad_mask=mask;
+                if !drv_ok {st.kinect_tracking=false;}
             }
 
             // 2. Poll Rust VR Overlay (9557)
-            let mut ovl_ok = false;
-            if overlay_sock.is_none() {
-                overlay_sock = connect_telemetry_udp(OVERLAY_PORT, Duration::from_millis(150));
-            }
-            if let Some(sock) = overlay_sock.as_ref() {
-                drain_stale_udp(sock);
-                let _ = sock.set_read_timeout(Some(Duration::from_millis(150)));
-                if sock.send(b"PING").is_ok() {
-                    if let Ok(n) = sock.recv(&mut obuf) {
-                        let resp = String::from_utf8_lossy(&obuf[..n]);
-                        if resp.starts_with("OVERLAY_OK") {
-                            ovl_ok = true;
-                        }
-                    }
-                }
-            }
+            let ovl_ok=telemetry_udp::query::<1024>(SocketAddr::from(([127,0,0,1],OVERLAY_PORT)),Duration::from_millis(150),b"PING","OVERLAY_OK").is_some();
 
             lock_unpoisoned(&state).overlay_ok = ovl_ok;
 
@@ -3826,7 +3778,7 @@ impl VRFusionApp {
                     // Read current raw binding and clock on the deliberate
                     // click, not the previously rendered diagnostic value.
                     let decoder_owned=decoder_owner_active(self.session_outcome.as_ref(),self.owned_stages.as_ref());
-                    let (copied_rotation,copied_decoder,clicked_at)={
+                    let (copied_rotation,copied_decoder,copied_binding,clicked_at)={
                         let shared=lock_unpoisoned(&self.state);
                         let clicked_at=Instant::now();
                         let active=allow_phone_probe&&!idle_probe&&!closing&&!self.preview&&self.selection_locked(&st,clicked_at)
@@ -3835,10 +3787,12 @@ impl VRFusionApp {
                             |at,floor|phone_caps.as_ref()?.rotation_source_after(at,floor));
                         let decoder=decoder_for_copy(&st,&shared,phone_key.as_ref(),&self.rotation_route,clicked_at,active,
                             decoder_owned,self.owned_decoder.as_ref());
-                        (source,decoder,clicked_at)
+                        let binding=diagnostic_snapshot::BindingEvidence::observe(shared.driver_ok,shared.driver_binding_fault,
+                            shared.driver_binding.map(|(at,ip)|(at,ip.is_some())),clicked_at);
+                        (source,decoder,binding,clicked_at)
                     };
                     diagnostic_snapshot::Snapshot::capture(self.session_outcome.as_ref(),st.driver_sample,
-                        self.owned_stages.as_ref(),copied_decoder,copied_rotation,clicked_at,stage_telemetry::ticks()).json()
+                        self.owned_stages.as_ref(),copied_decoder,copied_rotation,clicked_at,stage_telemetry::ticks()).with_binding_evidence(copied_binding).json()
                 });
                 // Start/Stop can change the owner earlier in this same frame.
                 // Recheck the shared revision and current path without adding a sample.
@@ -5389,7 +5343,7 @@ if ui.add_enabled(sensor_controls_allowed,egui::Button::new(Text::SetCurrentAsCe
                 && self.config_retry_ready(ConfigKind::Window,now)) || close_req {
                 self.last_win_save = Instant::now();
                 let json = format!(
-                    "{{\"x\":{:.0},\"y\":{:.0},\"w\":{:.0},\"h\":{:.0},\"max\":{}}}\n",
+                    "{{\"schema_version\":1,\"x\":{:.0},\"y\":{:.0},\"w\":{:.0},\"h\":{:.0},\"max\":{}}}\n",
                     r.min.x, r.min.y, r.width(), r.height(), if win_max { "true" } else { "false" }
                 );
                 if self.config_writer.as_ref().and_then(|w|w.submit(ConfigKind::Window,json)).is_some() {
@@ -5412,11 +5366,10 @@ fn main() -> eframe::Result<()> {
             .map(|seconds| Instant::now() + Duration::from_secs(seconds))
     } else { None };
     let root = vr_root_dir();
-    let wpath = format!(r"{}\vrfusion_ui_win.json", root);
     let mut vp = egui::ViewportBuilder::default()
         .with_inner_size([1024.0, 800.0])
         .with_min_inner_size([860.0, 580.0]);
-    if let Some(txt) = (!preview).then(|| std::fs::read_to_string(&wpath).ok()).flatten() {
+    if let Some(txt) = (!preview).then(|| config::read_config(&root, ConfigKind::Window)).flatten() {
         let w = json_num(&txt, "w").and_then(|s| s.parse::<f32>().ok()).filter(|v| v.is_finite()).unwrap_or(1024.0).clamp(860.0, 8192.0);
         let h = json_num(&txt, "h").and_then(|s| s.parse::<f32>().ok()).filter(|v| v.is_finite()).unwrap_or(800.0).clamp(580.0, 8192.0);
         vp = vp.with_inner_size([w, h]);
@@ -6452,7 +6405,7 @@ mod tests {
             "ipd_mm": 1e309,
             "neck_offset_cm": -5,
             "ctrl_orient_mode": 9,
-            "stick_deadzone": NaN,
+            "stick_deadzone": 1e309,
             "stick_sens": 9.0,
             "haptic_strength": -2.0,
             "kinect_smooth": 1e309,
@@ -6460,7 +6413,7 @@ mod tests {
             "kinect_height": -5.0,
             "cam_mode": 99,
             "ipd_shift": 500,
-            "lens_scale": inf,
+            "lens_scale": 1e309,
             "offset_y": -999,
             "divider_px": 999,
             "hud_scale": -1.0,
@@ -7857,7 +7810,7 @@ mod tests {
             let click=|pressed|egui::Event::PointerButton{pos,button:egui::PointerButton::Primary,pressed,modifiers:egui::Modifiers::NONE};
             assert!(draw(&mut app,vec![egui::Event::PointerMoved(pos),click(true)]).platform_output.copied_text.is_empty());
             let json=draw(&mut app,vec![click(false)]).platform_output.copied_text;
-            assert_eq!(json,"{\"schema_version\":1,\"scope\":\"current_snapshot\",\"last_ui_outcome\":{\"operation\":\"start\",\"status\":\"owned_launcher_error\",\"diagnostic\":{\"id\":110,\"symbol\":\"ADB_SELECTED_UNAVAILABLE\"}},\"pc\":{\"delivery_path\":null,\"publication_rate_millifps\":null,\"owned_native_stages\":null},\"phone_decoder_activity\":null,\"depth_coverage\":null,\"phone_rotation_source_last_reported\":null}");
+            assert_eq!(json,"{\"schema_version\":1,\"scope\":\"current_snapshot\",\"last_ui_outcome\":{\"operation\":\"start\",\"status\":\"owned_launcher_error\",\"diagnostic\":{\"id\":110,\"symbol\":\"ADB_SELECTED_UNAVAILABLE\"}},\"pc\":{\"delivery_path\":null,\"publication_rate_millifps\":null,\"owned_native_stages\":null},\"phone_decoder_activity\":null,\"depth_coverage\":null,\"phone_rotation_source_last_reported\":null,\"phone_binding_evidence\":\"unknown\"}");
             let (stop_tx,stop_rx)=mpsc::channel();app.stopping=Some(stop_rx);
             let pending=draw(&mut app,vec![]);
             assert!(shown(&pending,Text::TroubleshootingPending.get(en)));
@@ -7904,7 +7857,17 @@ mod tests {
         // Real VRFusionApp -> egui platform output only. No eframe integration or OS clipboard.
         assert!(draw(&mut app,vec![egui::Event::PointerMoved(pos),click(pos,true)]).platform_output.copied_text.is_empty());
         let copied=draw(&mut app,vec![click(pos,false)]).platform_output.copied_text;
-        assert_eq!(copied,"{\"schema_version\":1,\"scope\":\"current_snapshot\",\"last_ui_outcome\":null,\"pc\":{\"delivery_path\":null,\"publication_rate_millifps\":null,\"owned_native_stages\":null},\"phone_decoder_activity\":null,\"depth_coverage\":null,\"phone_rotation_source_last_reported\":null}");
+        assert_eq!(copied,"{\"schema_version\":1,\"scope\":\"current_snapshot\",\"last_ui_outcome\":null,\"pc\":{\"delivery_path\":null,\"publication_rate_millifps\":null,\"owned_native_stages\":null},\"phone_decoder_activity\":null,\"depth_coverage\":null,\"phone_rotation_source_last_reported\":null,\"phone_binding_evidence\":\"unknown\"}");
+        {
+            let mut raw=lock_unpoisoned(&app.state);
+            raw.driver_ok=true;raw.driver_binding_fault=true;
+            raw.driver_binding=Some((Instant::now(),Some("192.0.2.7".parse().unwrap())));
+        }
+        let inconsistent=draw(&mut app,vec![]);let pos=position(&inconsistent);
+        assert!(draw(&mut app,vec![egui::Event::PointerMoved(pos),click(pos,true)]).platform_output.copied_text.is_empty());
+        let copied=draw(&mut app,vec![click(pos,false)]).platform_output.copied_text;
+        assert!(copied.contains("\"phone_binding_evidence\":\"inconsistent\""));
+        assert!(!copied.contains("192.0.2.7"));
         assert!(!root.exists());
         app.preview=true;
     }

@@ -266,4 +266,12 @@
     <string name="codec_doctor_readback_pass">Все тестовые кадры совпали: %1$d.</string>
     <string name="codec_doctor_readback_mismatch">Несовпадение или ошибка декодера; совпало кадров: %1$d.</string>
     <string name="codec_doctor_readback_timeout">Время проверки истекло; совпало кадров: %1$d.</string>
+    <string name="vsync_callback_title">Программные VSync-кадры</string>
+    <string name="vsync_callback_hint">Локальное измерение 60 интервалов callbacks. Это не частота панели, не физическая развёртка и не калибровка PLL.</string>
+    <string name="vsync_callback_start">Измерить кадры</string>
+    <string name="vsync_callback_cancel">Отмена</string>
+    <string name="vsync_callback_idle">Доступно в видимых настройках без активного сеанса.</string>
+    <string name="vsync_callback_running">Измерение программных кадров…</string>
+    <string name="vsync_callback_unknown">Измерение недоступно или истекло время.</string>
+    <string name="vsync_callback_result">Частота callbacks %1$.2f Гц · медиана %2$.2f мс · отклонение p95 %3$.2f мс</string>
 </resources>

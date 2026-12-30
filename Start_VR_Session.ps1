@@ -578,6 +578,38 @@ function Wait-Session([int]$Milliseconds) {
     }
 }
 
+# The saved profile is a small flat object. Reject ambiguous/unknown schema
+# before accessing fields; do not silently consume a future profile.
+function Read-StreamConfigText([string]$Text) {
+    if ($Text.Length -gt 65536) { throw 'Stream config too large.' }
+    $outer = [regex]::Match($Text, '\A[ \t\r\n]*\{(?<body>.*)\}[ \t\r\n]*\z', 'Singleline')
+    if (!$outer.Success) { throw 'Invalid stream config.' }
+    $body = $outer.Groups['body'].Value
+    $pos = 0
+    $seen = @{}
+    $ws = '[ \t\r\n]*'
+    $num = '-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?'
+    $codec = '"(?:h264|hevc|hevc10|hevc_hdr10|hevc_hlg|hevc_hdr10plus|hevc_dovi_p81)"'
+    $field = [regex]::new('\G'+$ws+'"(schema_version|codec|bitrate_mbps|fps)"'+$ws+':'+$ws+'('+ $num +'|'+ $codec +')'+$ws)
+    if ($body -notmatch '\A[ \t\r\n]*\z') {
+        while ($true) {
+            $m = $field.Match($body,$pos)
+            if (!$m.Success) { throw 'Invalid or unsupported stream config field.' }
+            $key=$m.Groups[1].Value; $value=$m.Groups[2].Value
+            if ($seen.ContainsKey($key)) { throw 'Duplicate stream config field.' }
+            $seen[$key]=$true
+            if (($key -ceq 'schema_version' -and $value -cne '1') -or
+                ($key -ceq 'codec' -and !$value.StartsWith('"')) -or
+                ($key -cne 'codec' -and $value.StartsWith('"'))) { throw 'Unsupported stream config schema or field.' }
+            $pos=$m.Index+$m.Length
+            if ($pos -eq $body.Length) { break }
+            if ($body[$pos] -ne ',') { throw 'Invalid stream config separator.' }
+            $pos++
+        }
+    }
+    return ($Text | ConvertFrom-Json -ErrorAction Stop)
+}
+
 function Test-StreamBitrateValue($Value) {
     return ($Value -is [int] -or $Value -is [long]) -and ($Value -eq 0 -or ($Value -ge 5 -and $Value -le 150))
 }
@@ -1635,7 +1667,10 @@ try {
     $streamCfgReadFailed = $false
     $cfgPath = Join-Path $root 'vrfusion_stream_cfg.json'
     if (Test-Path -LiteralPath $cfgPath -PathType Leaf) {
-        try { $streamCfg = [IO.File]::ReadAllText($cfgPath, [Text.UTF8Encoding]::new($false)) | ConvertFrom-Json }
+        try {
+            if ((Get-Item -LiteralPath $cfgPath).Length -gt 65536) { throw 'Stream config too large.' }
+            $streamCfg = Read-StreamConfigText ([IO.File]::ReadAllText($cfgPath, [Text.UTF8Encoding]::new($false,$true)))
+        }
         catch { $streamCfgReadFailed = $true }
     }
     # Recognize the reserved Dolby mode in both CLI and saved profiles.

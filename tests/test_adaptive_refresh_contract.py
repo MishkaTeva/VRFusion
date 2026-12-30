@@ -24,7 +24,7 @@ $ErrorActionPreference = 'Stop'
 $tokens = $null; $errors = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($Launcher, [ref]$tokens, [ref]$errors)
 if ($errors.Count) { throw $errors[0] }
-foreach ($name in @('Get-ReportedDisplayHz','Format-FrameRate','Update-RefreshRate','Get-InitialStreamFps')) {
+foreach ($name in @('Get-ReportedDisplayHz','Format-FrameRate','Update-RefreshRate','Get-InitialStreamFps','Read-StreamConfigText')) {
     $nodes = @($ast.FindAll({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $name }, $false))
     if ($nodes.Count -ne 1) { throw "Expected exactly one $name function" }
     . ([scriptblock]::Create($nodes[0].Extent.Text))
@@ -49,6 +49,22 @@ class AdaptiveRefreshContractTest(unittest.TestCase):
                 capture_output=True, text=True, timeout=15,
             )
             self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
+
+    def test_saved_stream_schema_is_explicit_and_unambiguous(self):
+        self.run_checks(r"""
+foreach ($text in @('{"fps":89.9}', '{"schema_version":1,"codec":"hevc","fps":90,"bitrate_mbps":70}')) {
+    $value=Read-StreamConfigText $text
+    if (!$value.fps) { throw 'Valid profile not parsed.' }
+}
+foreach ($bad in @('{"schema_version":2}', '{"schema_version":1.0}', '{"schema_version":"1"}',
+    '{"fps":90,"fps":60}', '{"fps":60,"extra":1}', '{"fps":{"fps":60}}',
+    '{"fps":NaN}', '{"fps":01}', '{"fps":1,}', '{"fps":90}{}',
+    '{"codec":900}', '{"fps":"hevc"}', '{"codec":"other"}')) {
+    $threw=$false
+    try { $null=Read-StreamConfigText $bad } catch { $threw=$true }
+    if (!$threw) { throw "Incompatible profile accepted: $bad" }
+}
+""")
 
     def test_native_quarter_gop_rounding_matches_raw_encoder(self):
         # Extract the real raw fallback assignment, not a second formula.

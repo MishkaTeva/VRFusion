@@ -34,6 +34,7 @@ import android.os.Looper;
 import android.os.SystemClock;
 import android.util.Log;
 import android.view.Display;
+import android.view.Choreographer;
 import android.view.Gravity;
 import android.view.Surface;
 import android.view.SurfaceHolder;
@@ -972,6 +973,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             settingsPanel.reconcileAlignment();
             settingsPanel.reconcileGyroRest();
             settingsPanel.reconcileProximity();
+            settingsPanel.reconcileVsync();
         }
         boolean hudOrDialogVisible = isHudVisible || settingsDialog != null || cameraDialog != null;
         if (hudOrDialogVisible) enableImmersiveMode();
@@ -1907,9 +1909,14 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         if (gyroRestProbe != null) gyroRestProbe.cancel();
     }
 
+    private void cancelVsyncDiagnostic() {
+        if (settingsPanel != null) settingsPanel.clearVsyncView();
+    }
+
     private void cancelLocalProximityDiagnostic() {
         if (settingsPanel != null) settingsPanel.clearProximityView();
         if (localProximityProbe != null) localProximityProbe.cancel();
+        cancelVsyncDiagnostic();
     }
 
     /** Read-only additional gate for a show-when-locked Activity. */
@@ -2099,6 +2106,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             panel.hideAlignment();
             panel.clearPowerDecoderObservation();
             panel.clearPowerDisplayObservation();
+            panel.clearVsyncView();
             if (settingsDialog == dialog && settingsPanel == panel) cancelLocalProximityDiagnostic();
             else panel.clearProximityView();
             if (settingsDialog == dialog) {
@@ -2231,6 +2239,9 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         final Button proximityRead, proximityCancel;
         final TextView proximityReport;
         private ProximityScope proximityScope;
+        final Button vsyncRead, vsyncCancel;
+        final TextView vsyncReport;
+        private VsyncScope vsyncScope;
         final Button codecRead, codecCancel;
         final TextView codecReport;
         final Button codecDoctorRead,codecDoctorCancel;
@@ -2576,6 +2587,21 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
                 if (settingsPanel!=this || settingsDialog!=dialog) return;
                 cancelLocalProximityDiagnostic();
             });
+
+            addSection(controls, R.string.vsync_callback_title);
+            addHint(controls, R.string.vsync_callback_hint);
+            vsyncRead=createStyledButton(text(R.string.vsync_callback_start),UI_CARD);
+            vsyncCancel=createStyledButton(text(R.string.vsync_callback_cancel),UI_CARD);
+            vsyncReport=label(text(R.string.vsync_callback_idle),12,UI_MUTED,false);
+            vsyncRead.setEnabled(false);
+            vsyncCancel.setEnabled(false);
+            LinearLayout vsyncActions=row();
+            addWeighted(vsyncActions,vsyncRead,1f);
+            addWeighted(vsyncActions,vsyncCancel,1f);
+            controls.addView(vsyncActions);
+            controls.addView(vsyncReport);
+            vsyncRead.setOnClickListener(v -> beginVsync());
+            vsyncCancel.setOnClickListener(v -> clearVsyncView());
 
             notice = label(text(R.string.ui_calibration_hint), 11, UI_MUTED, false);
             notice.setMaxLines(2);
@@ -3212,6 +3238,90 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             proximityRead.setEnabled(proximityAllowed() && proximityScope==null
                     && (localProximityProbe==null || !localProximityProbe.running()));
             proximityCancel.setEnabled(proximityScope!=null);
+        }
+
+        // A visible, explicitly requested software callback sample only. No
+        // physical scanout, display-mode changes, driver messages or persistence.
+        private boolean vsyncAllowed() {
+            Window window=dialog.getWindow();
+            VideoWorker worker=videoWorker;
+            return activeMainActivity==MainActivity.this && isAlive(MainActivity.this)
+                    &&videoResumed&&settingsPanel==this&&settingsDialog==dialog&&dialog.isShowing()
+                    &&window!=null&&window.getDecorView().getWindowVisibility()==View.VISIBLE
+                    &&window.getDecorView().hasWindowFocus()&&vsyncRead.isShown()
+                    &&vsyncRead.getGlobalVisibleRect(new android.graphics.Rect())
+                    &&proximityInteractiveUnlocked()&&cameraDialog==null&&uiHandler!=null
+                    &&!VRFusionService.trackingBusy()&&!VIDEO_REQUESTS.wanted()
+                    &&VIDEO_REQUESTS.buttonAction(VRFusionService.isServiceActive)==ButtonAction.START
+                    &&(worker==null||worker.connectedPeer==0)&&!VIDEO.isQuarantined()
+                    &&!UPDATES.busy()&&!CODEC_DOCTOR_FLIGHT.busy()&&!CODEC_ADVERTISEMENT_FLIGHT.busy()
+                    &&!POWER_DIAGNOSTICS_ACTIVE.get()&&!gyroRestCollecting
+                    &&(gyroRestProbe==null||!gyroRestProbe.running())
+                    &&(localProximityProbe==null||!localProximityProbe.running());
+        }
+
+        private final class VsyncScope implements Choreographer.FrameCallback {
+            final Choreographer clock=Choreographer.getInstance();
+            final Handler handler=uiHandler;
+            final VsyncCallbackSample sample=new VsyncCallbackSample(SystemClock.elapsedRealtimeNanos());
+            final Runnable timeout=this::onTimeout;
+            private void onTimeout() {
+                if (vsyncScope!=this) return;
+                if (!vsyncAllowed()) { clearVsyncView(); return; }
+                long now=SystemClock.elapsedRealtimeNanos();
+                if (sample.expire(now)==VsyncCallbackSample.State.COLLECTING) {
+                    // Handler uses uptime, not elapsedRealtime. Repost if early.
+                    handler.postDelayed(this.timeout,50);
+                } else finishVsync(this);
+            }
+            @Override public void doFrame(long frameTimeNanos) {
+                if (vsyncScope!=this) return;
+                if (!vsyncAllowed()) { clearVsyncView(); return; }
+                VsyncCallbackSample.State state=sample.observe(frameTimeNanos,SystemClock.elapsedRealtimeNanos());
+                if (state==VsyncCallbackSample.State.COLLECTING) clock.postFrameCallback(this);
+                else finishVsync(this);
+            }
+            void retire() {
+                clock.removeFrameCallback(this);
+                handler.removeCallbacks(timeout);
+            }
+        }
+
+        private void beginVsync() {
+            if (vsyncScope!=null||!vsyncAllowed()) return;
+            VsyncScope scope=new VsyncScope();
+            vsyncScope=scope;
+            vsyncReport.setText(text(R.string.vsync_callback_running));
+            scope.handler.postDelayed(scope.timeout,VsyncCallbackSample.TIMEOUT_NS/1_000_000L);
+            scope.clock.postFrameCallback(scope);
+            reconcileVsync();
+        }
+
+        private void finishVsync(VsyncScope scope) {
+            if (vsyncScope!=scope) return;
+            if (!vsyncAllowed()) { clearVsyncView(); return; }
+            vsyncScope=null;
+            scope.retire();
+            VsyncCallbackSample.Result result=scope.sample.result();
+            vsyncReport.setText(result==null?text(R.string.vsync_callback_unknown):
+                    text(R.string.vsync_callback_result,result.callbackHz,result.medianMs,result.jitterP95Ms));
+            reconcileVsync();
+        }
+
+        void clearVsyncView() {
+            VsyncScope scope=vsyncScope;
+            vsyncScope=null;
+            if (scope!=null) scope.retire();
+            setTextIfChanged(vsyncReport,text(R.string.vsync_callback_idle));
+            vsyncRead.setEnabled(false);
+            vsyncCancel.setEnabled(false);
+        }
+
+        void reconcileVsync() {
+            boolean allowed=vsyncAllowed();
+            if (!allowed) { clearVsyncView(); return; }
+            vsyncRead.setEnabled(vsyncScope==null);
+            vsyncCancel.setEnabled(vsyncScope!=null);
         }
 
         private boolean alignmentAllowed() {

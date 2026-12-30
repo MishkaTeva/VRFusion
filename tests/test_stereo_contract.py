@@ -235,10 +235,15 @@ class HudContractTest(unittest.TestCase):
                         receiver.index("AudioWire.Packetpacket=AudioWire.read(in,readHeader);"))
         self.assertLess(receiver.index("ObjectreadMuteEpoch=MainActivity.playbackMuteState().epoch;"),
                         receiver.index("AudioWire.Packetpacket=AudioWire.read(in,readHeader);"))
-        self.assertLess(receiver.index("if(packet.sequence!=nextPlaybackSequence++)"),
-                        receiver.index("MainActivity.playbackMuteState().allows(readMuteEpoch)"))
-        self.assertLess(receiver.index("lastControlAt>2500"),receiver.index("MainActivity.playbackMuteState().allows(readMuteEpoch)"))
-        self.assertIn("synchronized(this){if(playWanted&&MainActivity.playbackMuteState().allows(readMuteEpoch)){playback.offerLatest(packet);notifyAll();}}",receiver)
+        # The exact sequence and strict CONTROL check now share the queue monitor.
+        ingress = java_block(source(ANDROID.with_name("AudioWire.java")),
+                             r"\bacceptPlaybackSequence\(int expected,int observed,long controlAt,long now\)\s*throws IOException")
+        self.assertLess(ingress.index("if(observed!=expected)"), ingress.index("if(!PlaybackFadeIn.controlFresh(controlAt,now))"))
+        self.assertLess(ingress.index("if(!PlaybackFadeIn.controlFresh(controlAt,now))"), ingress.index("returnexpected+1;"))
+        queue_gate = 'synchronized(this){if(closed||!fresh())thrownewIOException("audiosessionexpired");'
+        validation = "nextPlaybackSequence=AudioWire.acceptPlaybackSequence(nextPlaybackSequence,packet.sequence,lastControlAt,SystemClock.elapsedRealtime());"
+        mute_gate = "if(playWanted&&MainActivity.playbackMuteState().allows(readMuteEpoch)){playback.offerLatest(packet);notifyAll();}}"
+        self.assertIn(queue_gate+validation+mute_gate,receiver)
         self.assertIn("if(packet.type==AudioWire.CONTROL){setRemote(packet.sequence,SystemClock.elapsedRealtime());}",receiver)
         loop=java_block(audio,r"\bplayLoop\(Object\s+muteEpoch\)")
         self.assertNotIn("ObjectmuteEpoch=MainActivity.playbackMuteState().epoch;",loop)
@@ -423,7 +428,10 @@ class HudContractTest(unittest.TestCase):
         self.assertIn("StereoGeometry.layout(", preview)
         self.assertNotRegex(preview, r"VRFusionService|send|save|Surface|Camera")
         self.assertLess(placement.index("if(preview)returnrequestedPreviewPlacement();"),
-                        placement.index("VRFusionService.getCameraAppliedMode()"))
+                        placement.index("VRFusionService.freshDriverDisplay()"))
+        self.assertEqual(placement.count("VRFusionService.freshDriverDisplay()"),1)
+        self.assertIn("intappliedCam=applied==null?-1:applied.cameraMode;",placement)
+        self.assertIn("intappliedShift=applied==null?Integer.MIN_VALUE:applied.shift;",placement)
         self.assertEqual(self.java.count("alignmentVisible = true"), 1)
         self.assertEqual(self.java.count("alignmentButton.setOnClickListener(v -> toggleAlignment())"), 1)
         self.assertEqual(self.java.count("diagram.addView(alignmentButton)"), 2)
@@ -1051,6 +1059,33 @@ class StereoContractTest(unittest.TestCase):
         self.assertNotIn(r"\\.\pipe\vrfusion_stream", raw_input)
         # Match the raw input directly, not the unrelated stream config file.
         self.assertEqual(raw_input.count(expected_stream), 1)
+
+    def test_local_vsync_callback_observation_is_explicit_and_bounded(self):
+        activity = source(ROOT / "app_src/com/vrfusion/tracker/MainActivity.java")
+        begin = activity.split("private void beginVsync() {", 1)[1].split("private void finishVsync", 1)[0]
+        scope = activity.split("private final class VsyncScope", 1)[1].split("private void beginVsync", 1)[0]
+        gate = activity.split("private boolean vsyncAllowed()", 1)[1].split("private final class VsyncScope", 1)[0]
+        clear = activity.split("void clearVsyncView() {", 1)[1].split("void reconcileVsync()", 1)[0]
+        self.assertIn("vsyncRead.setOnClickListener(v -> beginVsync())", activity)
+        self.assertEqual(activity.count("beginVsync()"), 2)
+        self.assertIn("!vsyncAllowed()", begin)
+        self.assertIn("scope.handler.postDelayed(scope.timeout", begin)
+        self.assertIn("vsyncScope!=this", scope)
+        self.assertIn("sample.observe(frameTimeNanos,SystemClock.elapsedRealtimeNanos())", scope)
+        self.assertIn("clock.removeFrameCallback(this)", scope)
+        self.assertIn("handler.removeCallbacks(timeout)", scope)
+        self.assertLess(clear.index("vsyncScope=null"), clear.index("scope.retire()"))
+        for token in ("videoResumed", "dialog.isShowing()", "hasWindowFocus()",
+                      "proximityInteractiveUnlocked()", "!VIDEO_REQUESTS.wanted()"):
+            self.assertIn(token, gate)
+        for lifecycle in ("protected void onPause()", "protected void onStop()", "protected void onDestroy()"):
+            body = activity.split(lifecycle, 1)[1].split("super.", 1)[0]
+            self.assertIn("cancelLocalProximityDiagnostic();", body)
+        self.assertIn("cancelVsyncDiagnostic();", activity.split(
+            "private void cancelLocalProximityDiagnostic()", 1)[1].split("private boolean", 1)[0])
+        self.assertIn("panel.clearVsyncView();", activity)
+        for token in ("sendUdpToDriver", "setPreferredDisplayModeId", "setRefreshRate"):
+            self.assertNotIn(token, begin + scope)
 
     def test_android_default_geometry_matches_stream(self):
         geometry = driver_geometry()

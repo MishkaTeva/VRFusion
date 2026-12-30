@@ -2,7 +2,8 @@
 use crate::{AppState, audio_ui, exact_adb_target, send_udp, radar_alert_command,
     DRIVER_PORT, OVERLAY_PORT, RADAR_ALERT_MIN_METERS, RADAR_ALERT_MAX_METERS,
     STREAM_FPS_MIN, STREAM_FPS_MAX, KINECT_HEIGHT_MIN, KINECT_HEIGHT_MAX, lock_unpoisoned};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
+use crate::config_schema;
 use std::net::Ipv4Addr;
 use std::sync::{Arc, Condvar, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -31,7 +32,11 @@ pub(super) fn parse_fps_cap_input(input: &str) -> Option<f64> {
     valid_fps_cap(input.trim().replace(',', ".").parse().ok()?)
 }
 
+#[cfg(test)]
 pub(super) fn write_file_atomic(path: &str, content: &str) -> std::io::Result<()> {
+    write_file_atomic_checked(path, content, || Ok(()))
+}
+fn write_file_atomic_checked(path: &str, content: &str, before_rename: impl Fn() -> io::Result<()>) -> io::Result<()> {
     // Each writer owns a unique same-directory file. In particular, a second
     // Control Center (or interrupted previous writer) must not truncate our
     // staged payload or have its temporary file removed by us.
@@ -57,6 +62,7 @@ pub(super) fn write_file_atomic(path: &str, content: &str) -> std::io::Result<()
     }
     let mut last_err = None;
     for attempt in 0..4 {
+        if let Err(err)=before_rename() { last_err=Some(err); break; }
         match std::fs::rename(&tmp, path) {
             Ok(()) => { last_err = None; break; }
             Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied && attempt < 3 => {
@@ -80,7 +86,7 @@ pub(super) fn stream_json(codec: &str, bitrate: i32, fps: f64) -> std::io::Resul
     let fps = valid_fps_cap(fps).ok_or_else(||
         std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid stream FPS"))?;
     let json = format!(
-        "{{\"codec\":\"{}\",\"bitrate_mbps\":{},\"fps\":{}}}\n",
+        "{{\"schema_version\":1,\"codec\":\"{}\",\"bitrate_mbps\":{},\"fps\":{}}}\n",
         codec, bitrate, fps
     );
     Ok(json)
@@ -88,12 +94,11 @@ pub(super) fn stream_json(codec: &str, bitrate: i32, fps: f64) -> std::io::Resul
 
 #[cfg(test)]
 pub(super) fn save_stream_cfg(root: &str, codec: &str, bitrate: i32, fps: f64) -> std::io::Result<()> {
-    write_file_atomic(&config_path(root, ConfigKind::Stream), &stream_json(codec, bitrate, fps)?)
+    write_config(root, ConfigKind::Stream, &stream_json(codec, bitrate, fps)?)
 }
 
 pub(super) fn load_stream_cfg(root: &str, st: &mut AppState) {
-    let path = format!(r"{}\vrfusion_stream_cfg.json", root);
-    if let Ok(txt) = std::fs::read_to_string(path) {
+    if let Some(txt) = read_config(root, ConfigKind::Stream) {
         if txt.contains("\"hevc_dovi_p81\"") {
             st.video_codec = "hevc_dovi_p81".into();
         } else if txt.contains("\"hevc_hdr10plus\"") {
@@ -207,7 +212,7 @@ pub(super) fn ui_json(st: &AppState) -> String {
     let ax_str: Vec<String> = st.stick_axis_map.iter().map(|v| v.to_string()).collect();
     let ainv_str: Vec<String> = st.stick_axis_inv.iter().map(|v| v.to_string()).collect();
     let json = format!(
-        "{{\n  \"adb_target\": \"{}\",\n  \"lan_selection\": {},\n  \"lang_en\": {},\n  \"auto_yaw_fix\": {},\n  \"ipd_mm\": {:.1},\n  \"neck_offset_cm\": {:.1},\n  \"ctrl_orient_mode\": {},\n  \"stick_deadzone\": {:.2},\n  \"stick_sens\": {:.2},\n  \"haptic_strength\": {:.2},\n  \"kinect_smooth\": {:.2},\n  \"kinect_center_z\": {:.2},\n  \"kinect_seated\": {},\n  \"kinect_mirror\": {},\n  \"kinect_auto_tilt\": {},\n  \"kinect_motor_locked\": {},\n  \"kinect_height\": {:.2},\n  \"cam_mode\": {},\n  \"ipd_shift\": {},\n  \"lens_scale\": {:.2},\n  \"offset_y\": {},\n  \"divider_px\": {},\n  \"hud_scale\": {:.2},\n  \"flip_180\": {},\n  \"roll_inv\": {},\n  \"audio_preferences_v1\": \"{}\",\n  \"radar_mode\": {},\n  \"floor_mode\": {},\n  \"cam_vr\": {},\n  \"alert_dist\": {:.2},\n  \"xinput_slot\": {},\n  \"left_stick_src\": {},\n  \"right_stick_src\": {},\n  \"stick_axis_map\": [{}],\n  \"stick_axis_inv\": [{}],\n  \"pad_map\": [{}]\n}}\n",
+        "{{\n  \"schema_version\": 1,\n  \"adb_target\": \"{}\",\n  \"lan_selection\": {},\n  \"lang_en\": {},\n  \"auto_yaw_fix\": {},\n  \"ipd_mm\": {:.1},\n  \"neck_offset_cm\": {:.1},\n  \"ctrl_orient_mode\": {},\n  \"stick_deadzone\": {:.2},\n  \"stick_sens\": {:.2},\n  \"haptic_strength\": {:.2},\n  \"kinect_smooth\": {:.2},\n  \"kinect_center_z\": {:.2},\n  \"kinect_seated\": {},\n  \"kinect_mirror\": {},\n  \"kinect_auto_tilt\": {},\n  \"kinect_motor_locked\": {},\n  \"kinect_height\": {:.2},\n  \"cam_mode\": {},\n  \"ipd_shift\": {},\n  \"lens_scale\": {:.2},\n  \"offset_y\": {},\n  \"divider_px\": {},\n  \"hud_scale\": {:.2},\n  \"flip_180\": {},\n  \"roll_inv\": {},\n  \"audio_preferences_v1\": \"{}\",\n  \"radar_mode\": {},\n  \"floor_mode\": {},\n  \"cam_vr\": {},\n  \"alert_dist\": {:.2},\n  \"xinput_slot\": {},\n  \"left_stick_src\": {},\n  \"right_stick_src\": {},\n  \"stick_axis_map\": [{}],\n  \"stick_axis_inv\": [{}],\n  \"pad_map\": [{}]\n}}\n",
         st.adb_target, st.lan_selection, st.lang_en, st.auto_yaw_fix, st.ipd_mm, st.neck_offset_cm, st.ctrl_orient_mode, st.stick_deadzone, st.stick_sens, st.haptic_strength, st.kinect_smooth, st.kinect_center_z,
         st.kinect_seated, st.kinect_mirror, st.kinect_auto_tilt, st.kinect_motor_locked, st.kinect_height, st.cam_mode,
         st.ipd_shift, st.lens_scale, st.offset_y, st.divider_px, st.hud_scale,
@@ -249,8 +254,7 @@ pub(super) fn saved_radar_alert_distance(txt: &str) -> Option<f32> {
 }
 
 pub(super) fn load_ui_cfg(root: &str, st: &mut AppState) {
-    let path = format!(r"{}\vrfusion_ui_cfg.json", root);
-    if let Ok(txt) = std::fs::read_to_string(path) {
+    if let Some(txt) = read_config(root, ConfigKind::Ui) {
         if let Some((_, rest)) = txt.split_once("\"adb_target\":") {
             if let Some((target, _)) = rest.trim_start().strip_prefix('"').and_then(|value| value.split_once('"')) {
                 if target.is_empty() || exact_adb_target(target).is_some() { st.adb_target = target.to_owned(); }
@@ -421,6 +425,40 @@ impl SaveRetry {
 fn config_path(root: &str, kind: ConfigKind) -> String {
     format!(r"{}\{}", root, kind.filename())
 }
+fn invalid_config() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData,"unsupported or damaged configuration preserved")
+}
+fn read_existing(path:&str)->io::Result<Option<String>> {
+    let meta=match std::fs::symlink_metadata(path) {
+        Ok(meta)=>meta,
+        Err(e) if e.kind()==io::ErrorKind::NotFound=>return Ok(None),
+        Err(e)=>return Err(e),
+    };
+    let redirected=meta.file_type().is_symlink();
+    #[cfg(windows)]
+    let redirected=redirected||{use std::os::windows::fs::MetadataExt;meta.file_attributes()&0x400!=0};
+    if redirected||!meta.is_file()||meta.len()>config_schema::MAX_BYTES as u64{return Err(invalid_config());}
+    let mut bytes=Vec::new();
+    std::fs::File::open(path)?.take(config_schema::MAX_BYTES as u64+1).read_to_end(&mut bytes)?;
+    if bytes.len()>config_schema::MAX_BYTES{return Err(invalid_config());}
+    String::from_utf8(bytes).map(Some).map_err(|_|invalid_config())
+}
+pub(super) fn read_config(root:&str,kind:ConfigKind)->Option<String> {
+    let original=read_existing(&config_path(root,kind)).ok()??;
+    config_schema::canonical(kind,&original,false)
+}
+fn write_config(root:&str,kind:ConfigKind,payload:&str)->io::Result<()> {
+    config_schema::canonical(kind,payload,true).ok_or_else(invalid_config)?;
+    let path=config_path(root,kind);
+    let previous=read_existing(&path)?;
+    if let Some(ref text)=previous {config_schema::canonical(kind,text,true).ok_or_else(invalid_config)?;}
+    // Detect ordinary competing edits before each atomic rename attempt.
+    // The final compare+rename is not a hostile external path-race guarantee.
+    write_file_atomic_checked(&path,payload,||{
+        if read_existing(&path)?!=previous {return Err(invalid_config());}
+        Ok(())
+    })
+}
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct Completion { pub(super) kind: ConfigKind, pub(super) ticket: u64, pub(super) success: bool }
 struct Job { kind: ConfigKind, ticket: u64, payload: String }
@@ -458,7 +496,7 @@ pub(super) struct ConfigWriter {
 }
 impl ConfigWriter {
     pub(super) fn new(root: String) -> io::Result<Self> {
-        Self::with_sink(move |kind, payload| write_file_atomic(&config_path(&root, kind), payload))
+        Self::with_sink(move |kind, payload| write_config(&root,kind,payload))
     }
     fn with_sink(mut sink: impl FnMut(ConfigKind, &str) -> io::Result<()> + Send + 'static) -> io::Result<Self> {
         let shared = Arc::new((Mutex::new(Mailbox::default()), Condvar::new()));
@@ -534,6 +572,71 @@ pub(super) fn resolve_start<T>(intent: &mut Option<(u64,T)>, completion: Complet
 mod tests {
     use super::*;
     use std::sync::mpsc;
+    #[test]
+    fn incompatible_configuration_is_preserved_instead_of_downgraded() {
+        let dir=std::env::temp_dir().join(format!("vrfusion-schema-{}-{}",std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir(&dir).unwrap();
+        let root=dir.to_str().unwrap();
+        let ui=dir.join("vrfusion_ui_cfg.json");
+        let stream=dir.join("vrfusion_stream_cfg.json");
+        let ui_future=r#"{"schema_version":2,"ipd_mm":77,"future_setting":10}"#;
+        let stream_future=r#"{"schema_version":2,"codec":"hevc","fps":90,"bitrate_mbps":70}"#;
+        std::fs::write(&ui,ui_future).unwrap();
+        std::fs::write(&stream,stream_future).unwrap();
+        let mut state=AppState::default();
+        load_ui_cfg(root,&mut state);
+        load_stream_cfg(root,&mut state);
+        let mut writer=ConfigWriter::new(root.to_owned()).unwrap();
+        writer.submit(ConfigKind::Ui,ui_json(&state)).unwrap();
+        writer.submit(ConfigKind::Stream,stream_json("h264",20,60.0).unwrap()).unwrap();
+        writer.finish();
+        let done=writer.completions();
+        let ui_after=std::fs::read_to_string(&ui).unwrap();
+        let stream_after=std::fs::read_to_string(&stream).unwrap();
+        std::fs::remove_file(ui).unwrap();
+        std::fs::remove_file(stream).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+        assert_eq!(state.ipd_mm,AppState::default().ipd_mm);
+        assert_eq!(state.video_codec,AppState::default().video_codec);
+        assert_eq!(ui_after,ui_future);
+        assert_eq!(stream_after,stream_future);
+        assert!(!done[0].unwrap().success && !done[1].unwrap().success);
+    }
+
+    #[test]
+    fn config_migration_preserves_bad_or_unknown_objects_and_supports_legacy() {
+        let dir=std::env::temp_dir().join(format!("vrfusion-schema-migrate-{}-{}",std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir(&dir).unwrap();
+        let root=dir.to_str().unwrap();
+        let path=dir.join("vrfusion_stream_cfg.json");
+        let next=stream_json("hevc",50,90.0).unwrap();
+        for bad in [r#"{"fps":60,"fps":90}"#,r#"{"fps":60,"new_setting":1}"#,
+                    r#"{"fps":60"#,r#"{"fps":1e309}"#,r#"{"schema_version":2}"#] {
+            std::fs::write(&path,bad).unwrap();
+            assert!(write_config(root,ConfigKind::Stream,&next).is_err());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(),bad);
+        }
+        let legacy=format!("{}{}",char::from_u32(0xfeff).unwrap(),r#"{"codec":"h264","fps":60,"bitrate_mbps":20}"#);
+        std::fs::write(&path,legacy).unwrap();
+        assert!(read_config(root,ConfigKind::Stream).is_some());
+        write_config(root,ConfigKind::Stream,&next).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(),next);
+        assert!(next.contains("\"schema_version\":1"));
+        // An intervening ordinary edit must not be overwritten by the staged job.
+        let foreign=r#"{"schema_version":2,"fps":72}"#;
+        let path_string=path.to_str().unwrap();
+        assert!(write_file_atomic_checked(path_string,&next,||{
+            std::fs::write(&path,foreign)?;
+            if std::fs::read_to_string(&path)?!=next {return Err(invalid_config());}
+            Ok(())
+        }).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(),foreign);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(),1);
+        std::fs::remove_file(path).unwrap();std::fs::remove_dir(dir).unwrap();
+    }
+
     #[test]
     fn exponential_retry_is_bounded_and_resets() {
         let start = Instant::now();

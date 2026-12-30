@@ -305,6 +305,33 @@ fn stale_epoch_revoke_mid_write_and_io_failure_keep_old_catalog() {
 }
 
 #[test]
+fn successful_but_inexact_stage_cannot_replace_last_known_good() {
+    let d=Temp::new();
+    let key=sel("A");
+    let snapshot=save(&d.load(),&key,LOW,Intent::Create);
+    let bytes=d.read();
+    let current=Mutex::new(Some(key.clone()));
+    for mode in 0..3 {
+        let pending=snapshot.prepare_save(&key,HIGH,Intent::Overwrite).unwrap();
+        let result=pending.simulate_write(&current,|file,expected|{
+            match mode {
+                0=>file.write_all(&expected[..expected.len()-1])?,
+                1=>{let mut altered=expected.to_vec();altered[8]^=1;file.write_all(&altered)?;},
+                _=>{file.write_all(expected)?;file.write_all(&[0])?;},
+            }
+            file.sync_all()
+        });
+        assert!(matches!(result,Err(Error::Io)));
+        assert_eq!(d.read(),bytes);
+        assert!(d.load().selected(&key).unwrap()==LOW);
+        assert_eq!(fs::read_dir(&d.0).unwrap().count(),1);
+    }
+    let final_snapshot=save(&d.load(),&key,HIGH,Intent::Overwrite);
+    assert!(final_snapshot.selected(&key).unwrap()==HIGH);
+    assert!(final_snapshot.prepare_rollback(&key).unwrap().preview().unwrap()==LOW);
+}
+
+#[test]
 fn stale_lock_or_orphan_is_preserved() {
     let d = Temp::new();
     let k = sel("A");

@@ -160,14 +160,26 @@ enum Display { Idle, Reading, RetiredPending, Expired, Ready(Snapshot) }
 pub(super) struct Probe {
     pending:Option<Pending>,
     latest:Option<Latest>,
+    highwater:Option<Instant>,
 }
 impl Probe {
     pub(super) fn suppress(&mut self){
         self.latest=None;
         if let Some(pending)=self.pending.as_mut(){pending.publish=false;}
     }
+    fn observe_time(&mut self,now:Instant)->bool {
+        if self.highwater.is_some_and(|last|now<last){
+            // Retire evidence even when the clock is still past the request;
+            // catching up may not revive a result or release an active worker.
+            if let Some(pending)=self.pending.as_mut(){pending.expired=true;}
+            if matches!(self.latest,Some(Latest::Ready(..))){self.latest=Some(Latest::Expired);}
+            return false;
+        }
+        self.highwater=Some(now);true
+    }
+
     fn request_with(&mut self,enabled:bool,requested:Instant,spawn:impl FnOnce()->Option<Worker>)->bool {
-        if !enabled || self.pending.is_some(){return false;}
+        if !self.observe_time(requested)||!enabled || self.pending.is_some(){return false;}
         self.latest=None;
         // Bound all rows by the earliest possible evidence time, including
         // worker scheduling and the time spent reading the four tables.
@@ -178,6 +190,7 @@ impl Probe {
         true
     }
     fn reconcile(&mut self,enabled:bool,now:Instant){
+        self.observe_time(now);
         if !enabled{self.suppress();}
         if let Some(pending)=self.pending.as_mut(){
             if !snapshot_fresh(pending.requested,now){pending.expired=true;}
@@ -192,7 +205,8 @@ impl Probe {
             self.latest=Some(Latest::Expired);
         }
     }
-    fn display(&self,enabled:bool,now:Instant)->Display {
+    fn display(&mut self,enabled:bool,now:Instant)->Display {
+        self.observe_time(now);
         if !enabled{return Display::Idle;}
         if let Some(pending)=self.pending.as_ref(){
             if !pending.publish{return Display::RetiredPending;}
@@ -418,6 +432,26 @@ mod tests{
         assert!(probe.request_with(true,expired,||None));
         assert_eq!(probe.display(true,expired),Display::Ready(Snapshot::default()));
     }
+    #[test]fn clock_rollback_never_republishes_port_observation() {
+        use std::sync::atomic::Ordering;
+        let t=Instant::now();let at=|s|t+Duration::from_secs(s);
+        let mut probe=Probe::default();
+        let(tx,done,worker)=fake_worker();
+        assert!(probe.request_with(true,at(0),||Some(worker)));
+        tx.send(observed()).unwrap();done.store(true,Ordering::Release);
+        probe.reconcile(true,at(10));assert_eq!(probe.display(true,at(10)),Display::Ready(observed()));
+        probe.reconcile(true,at(5));assert_eq!(probe.display(true,at(5)),Display::Expired);
+        assert!(!probe.request_with(true,at(9),||panic!("rollback request")));
+        probe.reconcile(true,at(10));assert_eq!(probe.display(true,at(10)),Display::Expired);
+        let(tx,done,worker)=fake_worker();assert!(probe.request_with(true,at(10),||Some(worker)));
+        probe.reconcile(true,at(20));probe.reconcile(true,at(15));
+        tx.send(observed()).unwrap();done.store(true,Ordering::Release);
+        probe.reconcile(true,at(20));assert_eq!(probe.display(true,at(20)),Display::Expired);
+        assert!(probe.pending.is_none());
+        assert!(probe.request_with(true,at(20),||None));
+        assert_eq!(probe.display(true,at(20)),Display::Ready(Snapshot::default()));
+    }
+
     #[test]fn terminal_channel_and_worker_completion_both_required(){
         use std::sync::atomic::Ordering;
         let now=Instant::now();let mut probe=Probe::default();
