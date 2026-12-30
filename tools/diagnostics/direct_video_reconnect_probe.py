@@ -96,6 +96,12 @@ def apk_path(answer):
     return path
 
 
+def display_awake(answer):
+    # Only the single framework wakefulness value is evidence. Dreaming,
+    # dozing, asleep, missing or contradictory values never authorize launch.
+    values = re.findall(r"(?m)^\s*mWakefulness=([A-Za-z]+)\s*$", answer)
+    return values == ["Awake"]
+
 def port_number(answer):
     require(re.fullmatch(r"[0-9]{1,5}", answer.strip()) is not None, "FORWARD_PORT_INVALID")
     number = int(answer.strip())
@@ -153,8 +159,13 @@ class DeviceSession:
         require(re.fullmatch(r"[1-9][0-9]{0,8}", pid) is not None, "APP_PROCESS_AMBIGUOUS")
         return pid
 
+    def require_awake(self):
+        require(display_awake(self.text("shell", "dumpsys", "power", timeout=5)),
+                "DEVICE_DISPLAY_NOT_AWAKE")
+
     def preflight(self):
         self.identity()
+        self.require_awake()
         require(self.current_pid() is None, "APP_ALREADY_ACTIVE")
         path = apk_path(self.text("shell", "pm", "path", "--user", "0", APP, timeout=5))
         actual = self.text("shell", "sha256sum", path, timeout=10).split()
@@ -166,6 +177,7 @@ class DeviceSession:
         stamp = self.text("shell", "date", "+%s.%N", timeout=5)
         require(re.fullmatch(r"[0-9]{1,12}\.[0-9]{9}", stamp) is not None, "DEVICE_LOG_TIME_UNKNOWN")
         self.started_log_time = stamp
+        self.require_awake()
         self.launch_attempted = True
         result = self.text("shell", "am", "start", "-W", "--user", "0", "-n", ACTIVITY,
                            timeout=20, reason="ACTIVITY_START_FAILED")

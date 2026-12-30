@@ -708,8 +708,9 @@ physical display FPS or game latency. No new stream setting is enabled.
 #### Manual real-phone direct video recovery probe
 
 From the repository root, an operator may explicitly select the **sole USB**
-ADB device, confirm it is idle, and supply the SHA-256 of the APK already
+ADB device, confirm it is idle and the display is awake, and supply the SHA-256 of the APK already
 installed for Android user 0. Replace both quoted placeholders. The probe
+refuses an asleep or ambiguous display before launch; it does not wake or unlock it. It
 never installs an APK, selects another device, starts tracking or captures
 microphone, screen, camera or game content.
 

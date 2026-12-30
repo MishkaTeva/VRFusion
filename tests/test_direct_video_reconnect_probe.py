@@ -24,6 +24,7 @@ class FakeRunner:
         self.calls = []
         self.serial = SERIAL
         self.user = "0"
+        self.wake = "mWakefulness=Awake"
         self.pid = None
         self.path = "package:" + APK
         self.hash = HASH
@@ -43,6 +44,8 @@ class FakeRunner:
         cmd = args[3:]
         if cmd == ["shell", "am", "get-current-user"]:
             return result(text=self.user)
+        if cmd == ["shell", "dumpsys", "power"]:
+            return result(text=self.wake)
         if cmd == ["shell", "pidof", p.APP]:
             return self.bad_pid_result or (result(1) if self.pid is None else result(text=self.pid))
         if cmd == ["shell", "pm", "path", "--user", "0", p.APP]:
@@ -123,6 +126,18 @@ class Contract(unittest.TestCase):
         self.assertFalse(p.first_peer_ok(dict(before, samples=[]), 60, 60))
         self.assertFalse(p.second_peer_ok(before, dict(after, samples=[sample]), 60, 60))
         self.assertFalse(p.second_peer_ok(before, dict(after, last_mark=240), 60, 60))
+    def test_sleep_or_ambiguous_wake_never_allows_launch(self):
+        self.assertTrue(p.display_awake("  mWakefulness=Awake"))
+        for state in ("", "mWakefulness=Asleep", "mWakefulness=Dreaming", "mWakefulness=Dozing",
+                      "mWakefulness=Awake\nmWakefulness=Asleep", "mWakefulness=Awake\nmWakefulness=Awake"):
+            fake = FakeRunner()
+            fake.wake = state
+            session = p.DeviceSession("adb", SERIAL, HASH, fake)
+            with self.assertRaisesRegex(p.ProbeError, "DEVICE_DISPLAY_NOT_AWAKE"):
+                session.start()
+            self.assertFalse(fake.mutated("start"))
+            self.assertEqual(session.close(), [])
+
     def test_strict_adb_outputs(self):
         self.assertEqual(p.apk_path("package:" + APK), APK)
         for value in ("", "package:/data/app/test/base.apk\npackage:/split.apk",
