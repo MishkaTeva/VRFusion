@@ -704,3 +704,33 @@ and two peers per codec/rate passed the synthetic parser-overflow/reconnection
 test after the startup wait change, with no observed input timeouts and
 resumed submission counters through frame 600. This is not a measurement of
 physical display FPS or game latency. No new stream setting is enabled.
+
+#### Manual real-phone direct video recovery probe
+
+From the repository root, an operator may explicitly select the **sole USB**
+ADB device, confirm it is idle, and supply the SHA-256 of the APK already
+installed for Android user 0. Replace both quoted placeholders. The probe
+never installs an APK, selects another device, starts tracking or captures
+microphone, screen, camera or game content.
+
+```powershell
+python -B tools/diagnostics/direct_video_reconnect_probe.py `
+  --adb .\platform-tools\adb.exe --ffmpeg .\ffmpeg.exe `
+  --device "USB_DEVICE_SERIAL" --expected-apk-sha256 "APK_SHA256" `
+  --codec h264 --fps 60
+```
+
+Supported rates are 30/60/90/120 and codecs `h264`/`hevc`. It generates a
+bounded solid-color 2160x1080 NVENC fixture, launches only the idle selected
+app, opens an ADB-assigned localhost forward, verifies normal submissions,
+intentionally overflows the Annex-B parser, checks the old socket closes and
+then checks resumed submissions on one fresh connection. Reports contain only
+numeric counters and fixed reason codes, not a serial, private path, raw video
+or raw logs. The forward and app are stopped only when their original identity
+still matches; an uncertain cleanup is a failure, never an excuse to stop a
+replacement. If launch/forward ownership is uncertain, check the device and
+remove only the test-owned resource manually. Do not use the test with an active
+VR session or during gameplay. Native transient `MediaCodec` exceptions, full
+frame delivery, actual scanout, physical optics, app display FPS, and live
+latency are not proven by a PASS. Offline unit tests are available via
+`python -B tests/test_direct_video_reconnect_probe.py` (no device required).

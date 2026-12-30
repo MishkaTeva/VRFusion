@@ -92,6 +92,7 @@ jobs:
       run: |
         python -B tests/test_stereo_contract.py
         python -B tests/test_codec_doctor_runtime_wiring.py
+        python -B tests/test_direct_video_reconnect_probe.py
 
     - name: Test adaptive refresh parser and rate debounce
       run: python -B tests/test_adaptive_refresh_contract.py
@@ -324,6 +325,7 @@ jobs:
       run: |
         python -B tests/test_stereo_contract.py
         python -B tests/test_codec_doctor_runtime_wiring.py
+        python -B tests/test_direct_video_reconnect_probe.py
         python -B tests/test_adaptive_refresh_contract.py
         python -B tests/test_driver_pose.py
         python -B tests/test_vrchat_fbt_audit.py
