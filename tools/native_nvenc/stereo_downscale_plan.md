@@ -82,3 +82,57 @@ pixel count, not a promised compression ratio, frame rate or latency win.
    actual GPU timing, ring drops, frame age/latency and encoder/decoder
    throughput at 60/90/120 when supported. Require improvement without
    measured latency/quality regression before considering live opt-in.
+
+## Isolated GPU implementation and hardware fixture
+
+`stereo_downscale_gpu.h` now contains the separately tested D3D11 compute
+implementation of the exact area footprint, not an encoder integration. It
+requires a same-device default RGBA8 SRV source, validated declared plan and
+frame evidence, typed UAV capability, a dedicated immediate context and a
+private default-usage output texture. No source pixels are copied to CPU in
+this implementation. Submission is only an enqueue receipt, not a completion
+fence; the future real owner must keep source and destination alive and prevent
+reuse until the downstream native encode completion event.
+
+Build `tools/native_nvenc/test_stereo_downscale_gpu.cpp` with x64 MSVC C++17,
+`/W4 /WX /O2 /EHsc`; the fixture links D3D11 and D3DCompiler via header pragmas.
+It is an explicit hardware test of synthetic textures only, not a default CI
+run. The regular Windows CPU-plan test compiles the exact HLSL without opening a
+GPU device. The hardware fixture compared 2,691,984 synthetic output pixels
+across 1080×540, 1440×720, 1996×998 and 2156×1078 against the independent CPU
+reference (max 1 UNORM step); solid red/blue eye isolation and black were exact.
+Wrong geometry, changed epoch and missing key evidence were rejected. No
+NVENC registration, wire geometry, actual decoder acceptance, real scene,
+glass-to-glass latency or performance improvement is claimed.
+### Isolated encoder integration fixture (not deployed)
+
+Compile `consumer.cpp` with `/DVRFUSION_TEST_DOWNSCALE` and the normal build
+settings, and `tests/test_gpu_stream_native.cpp` as an explicit synthetic
+producer. The test-only consumer accepts `--test-downscale-eye 720` exclusively
+for five-second localhost 60 FPS SDR CBR runs. It is not a trusted real peer ACK.
+Run `python -B tools/native_nvenc/test_downscale_tcp.py --producer <test_producer.exe> --consumer <diagnostic_consumer.exe> --ffmpeg <ffmpeg.exe> --ffprobe <ffprobe.exe> --isolated-hardware-test` with no live VR/ADB forward on 6004. The actual tests decoded 200 frames in each codec, correct eye colors and black/wake epochs with fresh parameter sets/IDR. The ordinary consumer still rejects the flag and sends its unchanged full geometry; no real phone, HDR/DV, rollback, actual latency or performance claim.
+### Isolated Android decoder fixture (manual hardware test)
+
+`tools/diagnostics/H2DecoderProbe.java` is a standalone, headless, test-only
+Android 10+ diagnostic. Compile with the Android SDK 34 `android.jar` and
+D8 `--min-api 29` into a jar containing `classes.dex`. It consumes exactly
+120 generated AUD-delimited AVC or HEVC access units; it refuses other counts,
+overlarge streams, unsupported format/rate, and software-only codecs. Use only
+synthetic files, e.g. FFmpeg `testsrc2=size=1440x720:rate=60`, 120 frames,
+8-bit yuv420p SDR BT.709, `aud=1:repeat-headers=1:keyint=15:min-keyint=15:scenecut=0:bframes=0`
+with libx264 or libx265 and zerolatency. On an explicitly selected authorized
+ADB device with the ordinary app stopped, copy the jar and fixture to a new
+shell-owned temporary directory; make the jar read-only and invoke
+`CLASSPATH=<temporary>/probe.jar timeout 35 app_process /system/bin H2DecoderProbe video/avc <temporary>/avc.h264 surface`
+(or `video/hevc` and the HEVC fixture). Remove only those temporary files
+and directory afterwards. No root, service, network listener, UI or microphone
+is required. The `image` mode is a separate optional ByteBuffer/image path;
+it is not equivalent to a passed Surface test.
+
+Actual Redmi Note 11 Pro hardware: AVC and HEVC independently returned 120/120
+output frames and 120/120 YUV ImageReader Surface images, exact 1440x720 crop,
+120 unique expected presentation timestamps and EOS; the phone remained asleep
+and the VRFusion process did not start. This is separate from the NVENC loopback
+fixture, not an end-to-end live stream, authenticated capability ACK, physical
+refresh/throughput benchmark, or support claim for another device. Production
+negotiation remains unchanged/off.

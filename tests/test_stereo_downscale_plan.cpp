@@ -1,4 +1,9 @@
+#ifdef _WIN32
+#define NOMINMAX
+#include "../tools/native_nvenc/stereo_downscale_gpu.h"
+#else
 #include "../tools/native_nvenc/stereo_downscale_plan.h"
+#endif
 #include <cstdlib>
 #include <iostream>
 #include <limits>
@@ -7,6 +12,13 @@ using namespace vrfusion_native::downscale;
 #define CHECK(v) do {if(!(v)){std::cerr<<"failed: "<<#v<<" line "<<__LINE__<<'\n';std::exit(1);}} while(false)
 
 int main(){
+#ifdef _WIN32
+    // Compile the actual candidate shader in Windows CI, never create a device.
+    Microsoft::WRL::ComPtr<ID3DBlob> code,errors;
+    CHECK(SUCCEEDED(D3DCompile(kAreaShader,sizeof(kAreaShader)-1,nullptr,nullptr,nullptr,"main","cs_5_0",
+                              D3DCOMPILE_ENABLE_STRICTNESS|D3DCOMPILE_OPTIMIZATION_LEVEL3,0,&code,&errors)));
+    CHECK(code && code->GetBufferSize()>0);
+#endif
     const Source src{11,2160,1080,28,1,1,1};
     const Request req{true,25,Codec::HevcSdr,720,59.94};
     const PeerGeometry peer{11,25,Codec::HevcSdr,1440,720,59.94,true};

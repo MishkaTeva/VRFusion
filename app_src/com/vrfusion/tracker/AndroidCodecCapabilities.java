@@ -34,8 +34,10 @@ final class AndroidCodecCapabilities {
     static LocalCodecAdvertisement.Report inspectLocal(Context context) {
         LocalCodecAdvertisement.Rate h264Stream = LocalCodecAdvertisement.Rate.UNKNOWN;
         LocalCodecAdvertisement.Rate h264Uhd = LocalCodecAdvertisement.Rate.UNKNOWN;
+        LocalCodecAdvertisement.Rate h264Preview = LocalCodecAdvertisement.Rate.UNKNOWN;
         LocalCodecAdvertisement.Rate hevcStream = LocalCodecAdvertisement.Rate.UNKNOWN;
         LocalCodecAdvertisement.Rate hevcUhd = LocalCodecAdvertisement.Rate.UNKNOWN;
+        LocalCodecAdvertisement.Rate hevcPreview = LocalCodecAdvertisement.Rate.UNKNOWN;
         LocalCodecAdvertisement.Rate p81 = LocalCodecAdvertisement.Rate.UNKNOWN;
         HdrStatusTelemetry.DecoderCapabilities hdr = HdrStatusTelemetry.DecoderCapabilities.UNKNOWN;
         // API 29 is required for reliable advertised HW/SW classification.
@@ -48,6 +50,9 @@ final class AndroidCodecCapabilities {
                 h264Uhd = LocalCodecAdvertisement.Rate.fromSurvey(survey(infos, false, true, false));
                 hevcStream = LocalCodecAdvertisement.Rate.fromSurvey(survey(infos, true, false, false));
                 hevcUhd = LocalCodecAdvertisement.Rate.fromSurvey(survey(infos, true, true, false));
+                // H2 fixed candidate geometry, explicit local metadata only: no wire/decoder change.
+                h264Preview = LocalCodecAdvertisement.Rate.fromSurvey(surveySize(infos, false, 1440, 720, false));
+                hevcPreview = LocalCodecAdvertisement.Rate.fromSurvey(surveySize(infos, true, 1440, 720, false));
             }
             hdr = AndroidHdrCapabilities.inspectLocalHardwareHevc(StereoGeometry.STREAM_WIDTH, StereoGeometry.STREAM_HEIGHT);
             p81 = AndroidHdrCapabilities.inspectLocalP81();
@@ -55,15 +60,20 @@ final class AndroidCodecCapabilities {
         return new LocalCodecAdvertisement.Report(h264Stream, h264Uhd, hevcStream, hevcUhd,
                 LocalCodecAdvertisement.hdrSupport(hdr.main10),
                 LocalCodecAdvertisement.hdrSupport(hdr.hdr10Plus), p81,
-                LocalCodecAdvertisement.DisplayTypes.fromReported(AndroidHdrCapabilities.displayTypes(context)));
+                LocalCodecAdvertisement.DisplayTypes.fromReported(AndroidHdrCapabilities.displayTypes(context)),
+                h264Preview, hevcPreview);
     }
 
     private static CodecStatusTelemetry.Survey survey(MediaCodecInfo[] infos, boolean hevc, boolean uhd,
             boolean logExistingServiceDetails) {
+        return surveySize(infos, hevc, uhd ? 3840 : StereoGeometry.STREAM_WIDTH,
+                uhd ? 2160 : StereoGeometry.STREAM_HEIGHT, logExistingServiceDetails);
+    }
+
+    private static CodecStatusTelemetry.Survey surveySize(MediaCodecInfo[] infos, boolean hevc, int width, int height,
+            boolean logExistingServiceDetails) {
         CodecStatusTelemetry.Survey result = new CodecStatusTelemetry.Survey();
         String mime = hevc ? MediaFormat.MIMETYPE_VIDEO_HEVC : MediaFormat.MIMETYPE_VIDEO_AVC;
-        int width = uhd ? 3840 : StereoGeometry.STREAM_WIDTH;
-        int height = uhd ? 2160 : StereoGeometry.STREAM_HEIGHT;
         for (MediaCodecInfo info : infos) {
             try {
                 if (info == null) { result.observe(UNKNOWN, 0); continue; }

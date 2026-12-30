@@ -191,7 +191,7 @@ static constexpr int FixtureEpochSeconds(uint64_t epoch,bool longScene){
 }
 static_assert(FixtureEpochSeconds(2,false)==2&&FixtureEpochSeconds(3,false)==2&&FixtureEpochSeconds(4,false)==2);
 static_assert(FixtureEpochSeconds(2,true)==10&&FixtureEpochSeconds(3,true)==2&&FixtureEpochSeconds(4,true)==10);
-static void Serve(bool moving=false,bool longScene=false){
+static void Serve(bool moving=false,bool longScene=false,bool stereo=false){
     NoExistingProducer();Device dev;Source src(dev);Producer producer;
     assert(producer.Init(dev.d.Get(),2));std::puts("READY");std::fflush(stdout);
     const auto limit=Clock::now()+std::chrono::seconds(10);
@@ -202,6 +202,12 @@ static void Serve(bool moving=false,bool longScene=false){
     for(uint64_t epoch:{2,3,4}){
         producer.UpdateEpoch(epoch);auto next=Clock::now(),end=next+std::chrono::seconds(FixtureEpochSeconds(epoch,longScene));
         if(epoch==2)src.Color(dev,0,1,0);else if(epoch==4)src.Color(dev,0,0,1);
+        if(stereo&&!(epoch&1)){
+            const float green[]={0,1,0,1},blue[]={0,0,1,1};
+            const D3D11_RECT left{0,0,1080,1080},right{1080,0,2160,1080};
+            c1->ClearView(src.rtv.Get(),epoch==2?green:blue,&left,1);
+            c1->ClearView(src.rtv.Get(),epoch==2?blue:green,&right,1);
+        }
         while(Clock::now()<end){
             if(!producer.Tick(true,epoch,false)){std::fputs("reader lost\n",stderr);return;}
             if(moving&&!(epoch&1)){
@@ -220,5 +226,5 @@ static void Serve(bool moving=false,bool longScene=false){
     }
     producer.Stop();producer.Close();
 }
-int main(int argc,char** argv){if(argc==2&&std::strcmp(argv[1],"--serve")==0)Serve();else if(argc==2&&std::strcmp(argv[1],"--serve-moving")==0)Serve(true);else if(argc==2&&std::strcmp(argv[1],"--serve-moving-long")==0)Serve(true,true);else SelfTest();}
+int main(int argc,char** argv){if(argc==2&&std::strcmp(argv[1],"--serve")==0)Serve();else if(argc==2&&std::strcmp(argv[1],"--serve-moving")==0)Serve(true);else if(argc==2&&std::strcmp(argv[1],"--serve-moving-long")==0)Serve(true,true);else if(argc==2&&std::strcmp(argv[1],"--serve-stereo")==0)Serve(false,false,true);else SelfTest();}
 #endif

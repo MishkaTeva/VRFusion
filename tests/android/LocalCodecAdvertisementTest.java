@@ -30,6 +30,13 @@ public final class LocalCodecAdvertisementTest {
         LocalCodecAdvertisement.Rate rate = LocalCodecAdvertisement.Rate.fromSurvey(survey);
         check(rate.support == YES && rate.maximumFps == 59.94, "only supported maximum");
         check(survey.fields("HEVC", true).equals(";HEVC_4K_DECODE=1;HEVC_4K_MAX_FPS=59.94"), "wire parity");
+        LocalCodecAdvertisement.Report preview = new LocalCodecAdvertisement.Report(null,null,null,null,null,null,null,null,
+                new LocalCodecAdvertisement.Rate(YES,120),new LocalCodecAdvertisement.Rate(NO,120));
+        check(preview.h264Preview.support==YES && preview.h264Preview.maximumFps==120 && preview.hevcPreview.support==NO
+                && preview.hevcPreview.maximumFps==null && preview.h264Stream.support==UNKNOWN && preview.hevcStream.support==UNKNOWN,
+                "downscale advertised rows independent from existing size and not an ACK");
+        check(LocalCodecAdvertisement.Report.unknown().h264Preview.support==UNKNOWN && LocalCodecAdvertisement.Report.unknown().hevcPreview.support==UNKNOWN,
+                "downscale unknown when unavailable");
         LocalCodecAdvertisement.Report report = new LocalCodecAdvertisement.Report(
                 rate, null, null, null, NO, UNKNOWN, new LocalCodecAdvertisement.Rate(YES, 60), null);
         check(report.h264Stream == rate && report.hevcUhd.support == UNKNOWN && report.main10 == NO

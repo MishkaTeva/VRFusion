@@ -67,11 +67,18 @@ final class LocalCodecAdvertisement {
 
     /** Fixed independent rows. No arbitrary strings, identifiers or raw arrays retained. */
     static final class Report {
-        final Rate h264Stream, h264Uhd, hevcStream, hevcUhd, p81;
+        final Rate h264Stream, h264Uhd, hevcStream, hevcUhd, p81, h264Preview, hevcPreview;
         final Support main10, hdr10Plus;
         final DisplayTypes display;
         Report(Rate h264Stream, Rate h264Uhd, Rate hevcStream, Rate hevcUhd,
                 Support main10, Support hdr10Plus, Rate p81, DisplayTypes display) {
+            this(h264Stream,h264Uhd,hevcStream,hevcUhd,main10,hdr10Plus,p81,display,null,null);
+        }
+        Report(Rate h264Stream, Rate h264Uhd, Rate hevcStream, Rate hevcUhd,
+                Support main10, Support hdr10Plus, Rate p81, DisplayTypes display,
+                Rate h264Preview, Rate hevcPreview) {
+            this.h264Preview = h264Preview == null ? Rate.UNKNOWN : h264Preview;
+            this.hevcPreview = hevcPreview == null ? Rate.UNKNOWN : hevcPreview;
             this.h264Stream = h264Stream == null ? Rate.UNKNOWN : h264Stream;
             this.h264Uhd = h264Uhd == null ? Rate.UNKNOWN : h264Uhd;
             this.hevcStream = hevcStream == null ? Rate.UNKNOWN : hevcStream;

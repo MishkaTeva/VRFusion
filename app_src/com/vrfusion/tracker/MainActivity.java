@@ -3008,8 +3008,10 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         private String formatCodecAdvertisement(LocalCodecAdvertisement.Report report) {
             StringBuilder out=new StringBuilder(text(R.string.codec_advertisement_snapshot));
             codecAdvertisementRow(out,R.string.codec_advertisement_h264_stream,codecAdvertisementRate(report.h264Stream));
+            codecAdvertisementRow(out,R.string.codec_advertisement_h264_preview,codecAdvertisementRate(report.h264Preview));
             codecAdvertisementRow(out,R.string.codec_advertisement_h264_uhd,codecAdvertisementRate(report.h264Uhd));
             codecAdvertisementRow(out,R.string.codec_advertisement_hevc_stream,codecAdvertisementRate(report.hevcStream));
+            codecAdvertisementRow(out,R.string.codec_advertisement_hevc_preview,codecAdvertisementRate(report.hevcPreview));
             codecAdvertisementRow(out,R.string.codec_advertisement_hevc_uhd,codecAdvertisementRate(report.hevcUhd));
             codecAdvertisementRow(out,R.string.codec_advertisement_main10,codecAdvertisementSupport(report.main10));
             codecAdvertisementRow(out,R.string.codec_advertisement_hdr10plus,codecAdvertisementSupport(report.hdr10Plus));

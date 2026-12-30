@@ -241,8 +241,10 @@
     <string name="codec_advertisement_rate">%1$s (заявленный максимум ≈ %2$.4g кадр/с)</string>
     <string name="codec_advertisement_row">%1$s: %2$s</string>
     <string name="codec_advertisement_h264_stream">H.264 SDR 2160 × 1080</string>
+    <string name="codec_advertisement_h264_preview">H.264 SDR 1440 × 720 (кандидат)</string>
     <string name="codec_advertisement_h264_uhd">H.264 SDR 3840 × 2160</string>
     <string name="codec_advertisement_hevc_stream">HEVC SDR 2160 × 1080</string>
+    <string name="codec_advertisement_hevc_preview">HEVC SDR 1440 × 720 (кандидат)</string>
     <string name="codec_advertisement_hevc_uhd">HEVC SDR 3840 × 2160</string>
     <string name="codec_advertisement_main10">Профили HEVC Main10 2160 × 1080</string>
     <string name="codec_advertisement_hdr10plus">HEVC HDR10+ 2160 × 1080</string>
