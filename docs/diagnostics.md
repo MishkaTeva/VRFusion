@@ -567,3 +567,53 @@ sockets, fixed synthetic bytes and no GPU mapping or encoder. It verifies:
 This timing-dependent probe is opt-in and not executed by normal CI. It is not
 a physical network or codec/reference-chain test, does not prove a global AU
 deadline, and changes no system or network configuration.
+
+### H.264 stereo QP map preview (offline candidate)
+
+`tools/native_nvenc/h264_qp_preview.h` models a fixed 2160×1080 SDR H.264
+macroblock grid (135×68, 9180 signed bytes). It requires explicit opt-in and
+verified per-frame geometry with matching nonzero scene epoch and sequence,
+two source-eye centres and the applied outward pixel shift. Invalid/unknown
+geometry produces an all-zero flat map. The seam-crossing macroblock, shifted
+black padding and blocks touching it stay neutral. Central −3, outer +2 and
+middle 0 are experimental QP deltas, not a bitrate or visual-quality result.
+The pure test covers all 241 legal shifts and 11 fail-closed cases. There is
+no production caller or NVENC configuration change; HEVC CTB size, HDR/10-bit,
+downscaling, actual optical calibration and production VBV parity are intentionally
+not inferred.
+
+Manual Windows NVENC A/B: compile `tools/native_nvenc/test_h264_qp_nvenc.cpp` as
+a separate executable with the pinned SDK header, C++17 and d3d11/dxgi libraries.
+Run it with `--isolated-hardware-test <empty-stage-dir>`; repeat in another empty
+stage with `--delta-first` to reverse order. It writes only two short synthetic
+H.264 streams, using the same private RGBA texture pattern, 2160×1080, 120 frames,
+60 Hz nominal, 12 Mbps CBR, GOP 15, one-frame VBV and no AQ/lookahead. It requires
+actual initialization and every NVENC output, not an emphasis-capability proxy.
+Analyze the paths with `python -B tools/native_nvenc/test_h264_qp_quality.py
+--stage <stage> --ffmpeg <ffmpeg.exe> --ffprobe <ffprobe.exe>` (NumPy needed).
+The decoder verifies codec geometry/colors, 120 complete AUs/frames and compares
+the synthetic luma pattern in the centre/middle/outer MB regions without writing
+raw frames to disk. A tested RTX 5060 produced byte-identical results on repeat
+with reversed order at 12 Mbps: centre +1.18 dB, middle -0.01 dB and outer -0.79 dB relative
+PSNR changes, encoded size -0.06% (12.046 vs 12.038 Mbps nominal). With the optional --24mbps fixture the centre improved +2.45 dB, middle +0.73 dB, outer -0.20 dB, and total bytes -0.38% (24.027 vs 23.936 Mbps nominal). This is one
+synthetic pattern and one device; per-frame p95 bytes increased, and neither
+actual VBV conformance nor game readability, live shift evidence, glass optics,
+phone decoding or HDR/HEVC support is established. The manual path stays off
+in normal CI and production.
+
+### R4 focus zoom image preview (manual D3D11)
+
+`tools/native_nvenc/test_focus_zoom_gpu.cpp` is a private synthetic RGBA8 D3D11
+compute fixture for the existing R4 still-preview policy. The candidate packs
+only a fresh matching scope, sequence, scene epoch, SDR format and source size;
+unknown or unsafe input cancels the hold. The shader maps output pixels around
+separate per-eye crop centres with bilinear loads clamped within each eye, and
+copies the original image exactly on a disabled or rejected same-sized input.
+The shader has a no-write guard for mismatched texture dimensions; a live
+caller must avoid dispatch in that case.
+The fixture compared 3,378,310 active pixels at 2160×1080, 1440×720 and 130×67
+against an independent double-precision oracle (maximum 1 RGBA8 code value),
+and 6,817,590 bypass pixels were byte-exact. No production caller, SteamVR input
+binding, lens/IPD calibration, HDR, NVENC, latency or subjective readability/
+comfort result. Source sequence/scope evidence here is constructed by the
+fixture, not an authenticated live render receipt.

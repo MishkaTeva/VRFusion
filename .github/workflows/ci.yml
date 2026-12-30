@@ -139,6 +139,10 @@ jobs:
         "%RUNNER_TEMP%\hdr10plus-metadata.exe" || exit /b 1
         cl /nologo /W4 /WX /O2 /utf-8 /EHsc /std:c++17 /Fo"%RUNNER_TEMP%\sdr-luma-contrast.obj" /Fe"%RUNNER_TEMP%\sdr-luma-contrast.exe" tools\native_nvenc\test_sdr_luma_contrast.cpp || exit /b 1
         "%RUNNER_TEMP%\sdr-luma-contrast.exe" || exit /b 1
+        cl /nologo /W4 /WX /O2 /utf-8 /EHsc /std:c++17 /Fo"%RUNNER_TEMP%\h264-qp-preview.obj" /Fe"%RUNNER_TEMP%\h264-qp-preview.exe" tools\native_nvenc\test_h264_qp_preview.cpp || exit /b 1
+        "%RUNNER_TEMP%\h264-qp-preview.exe" || exit /b 1
+        cl /nologo /W4 /WX /O2 /utf-8 /EHsc /std:c++17 /Fo"%RUNNER_TEMP%\focus-zoom-gpu.obj" /Fe"%RUNNER_TEMP%\focus-zoom-gpu.exe" tools\native_nvenc\test_focus_zoom_gpu.cpp /link d3d11.lib d3dcompiler.lib || exit /b 1
+        cl /nologo /W4 /WX /O2 /utf-8 /EHsc /std:c++17 /I"driver_vrfusion\src" /I"tools\native_nvenc\third_party" /Fo"%RUNNER_TEMP%\h264-qp-nvenc.obj" /Fe"%RUNNER_TEMP%\h264-qp-nvenc.exe" tools\native_nvenc\test_h264_qp_nvenc.cpp /link d3d11.lib dxgi.lib || exit /b 1
         cl /nologo /W4 /WX /O2 /utf-8 /EHsc /std:c++17 /Fo"%RUNNER_TEMP%\sdr-pip-color-preview.obj" /Fe"%RUNNER_TEMP%\sdr-pip-color-preview.exe" tools\native_nvenc\test_sdr_pip_color_preview.cpp || exit /b 1
         "%RUNNER_TEMP%\sdr-pip-color-preview.exe" || exit /b 1
         cl /nologo /W4 /WX /O2 /utf-8 /EHsc /std:c++17 /I"tools\native_nvenc" /Fo"%RUNNER_TEMP%\dovi-bridge.obj" /Fe"%RUNNER_TEMP%\dovi-bridge.exe" tools\native_nvenc\test_dovi_bridge.cpp || exit /b 1
@@ -339,6 +343,8 @@ jobs:
         "$RUNNER_TEMP/vrfusion-hmd-imu-test"
         g++ -std=c++17 -Wall -Wextra -Werror -pedantic tools/native_nvenc/test_stream_policy.cpp -o "$RUNNER_TEMP/vrfusion-native-stream-policy-test"
         "$RUNNER_TEMP/vrfusion-native-stream-policy-test"
+        g++ -std=c++17 -Wall -Wextra -Werror -pedantic tools/native_nvenc/test_h264_qp_preview.cpp -o "$RUNNER_TEMP/vrfusion-h264-qp-preview-test"
+        "$RUNNER_TEMP/vrfusion-h264-qp-preview-test"
         g++ -std=c++17 -Wall -Wextra -Werror -pedantic tools/native_nvenc/test_hdr10plus_metadata.cpp -o "$RUNNER_TEMP/vrfusion-hdr10plus-metadata-test"
         "$RUNNER_TEMP/vrfusion-hdr10plus-metadata-test"
 
