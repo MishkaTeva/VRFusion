@@ -109,8 +109,8 @@ glass-to-glass latency or performance improvement is claimed.
 Compile `consumer.cpp` with `/DVRFUSION_TEST_DOWNSCALE` and the normal build
 settings, and `tests/test_gpu_stream_native.cpp` as an explicit synthetic
 producer. The test-only consumer accepts `--test-downscale-eye 720` exclusively
-for five-second localhost 60 FPS SDR CBR runs. It is not a trusted real peer ACK.
-Run `python -B tools/native_nvenc/test_downscale_tcp.py --producer <test_producer.exe> --consumer <diagnostic_consumer.exe> --ffmpeg <ffmpeg.exe> --ffprobe <ffprobe.exe> --isolated-hardware-test` with no live VR/ADB forward on 6004. The actual tests decoded 200 frames in each codec, correct eye colors and black/wake epochs with fresh parameter sets/IDR. The ordinary consumer still rejects the flag and sends its unchanged full geometry; no real phone, HDR/DV, rollback, actual latency or performance claim.
+for five-second localhost 60/90/120 FPS SDR CBR runs. It is not a trusted real peer ACK.
+Run `python -B tools/native_nvenc/test_downscale_tcp.py --producer <test_producer.exe> --consumer <diagnostic_consumer.exe> --ffmpeg <ffmpeg.exe> --ffprobe <ffprobe.exe> --isolated-hardware-test` with no live VR/ADB forward on 6004. The actual tests decoded 200 frames in each codec, correct eye colors and black/wake epochs with fresh parameter sets/IDR. Add `--rates 90 120` for the two higher target rates, and optionally `--decoder-fixtures <empty-stage-directory>` to retain only the first 120 fully checked synthetic scene AUs per codec/rate for the independent handset probe. RTX 5060 passed both codecs at both rates; 290 frames per run at 90, 380–381 at 120, zero ring drops, and decoded correct geometry/eye/black/wake/IDR. The displayed progress reports actual scene windows, while whole-run FPS includes the 10 Hz standby. The ordinary consumer still rejects the flag and sends its unchanged full geometry; no real phone, HDR/DV, rollback, actual latency or performance claim.
 ### Isolated Android decoder fixture (manual hardware test)
 
 `tools/diagnostics/H2DecoderProbe.java` is a standalone, headless, test-only
@@ -124,7 +124,7 @@ with libx264 or libx265 and zerolatency. On an explicitly selected authorized
 ADB device with the ordinary app stopped, copy the jar and fixture to a new
 shell-owned temporary directory; make the jar read-only and invoke
 `CLASSPATH=<temporary>/probe.jar timeout 35 app_process /system/bin H2DecoderProbe video/avc <temporary>/avc.h264 surface`
-(or `video/hevc` and the HEVC fixture). Remove only those temporary files
+(or `video/hevc` and the HEVC fixture). Append an explicit `90` or `120` argument for matching high-rate AUs exported by the native fixture (default 60 is unchanged). The diagnostic requires vendor-advertised size/rate support before MediaCodec configure, and reports elapsed batch-decode time after start. Remove only those temporary files
 and directory afterwards. No root, service, network listener, UI or microphone
 is required. The `image` mode is a separate optional ByteBuffer/image path;
 it is not equivalent to a passed Surface test.
@@ -133,6 +133,10 @@ Actual Redmi Note 11 Pro hardware: AVC and HEVC independently returned 120/120
 output frames and 120/120 YUV ImageReader Surface images, exact 1440x720 crop,
 120 unique expected presentation timestamps and EOS; the phone remained asleep
 and the VRFusion process did not start. This is separate from the NVENC loopback
-fixture, not an end-to-end live stream, authenticated capability ACK, physical
-refresh/throughput benchmark, or support claim for another device. Production
+fixture. A subsequent test used 120 exported actual native downscale AUs for each
+of H.264 and HEVC at both 90/120 target rates: 120/120 frames, images, PTS and EOS
+in all four cases, elapsed after codec start AVC 870/825 ms and HEVC 792/676 ms.
+The phone stayed asleep; no application installation or microphone. This is not
+an end-to-end live stream, authenticated capability ACK, physical refresh/
+real-game throughput benchmark, or support claim for another device. Production
 negotiation remains unchanged/off.

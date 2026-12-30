@@ -84,7 +84,7 @@ static Args parse(int argc,wchar_t**argv){Args a;for(int i=1;i<argc;i+=2){if(i+1
     if(a.testBitrate&&(a.host!=L"127.0.0.1"||a.hdr!=L"off"||a.bitrate==0||a.bitrate==a.testBitrate||a.seconds!=5||a.fps!=60.))throw std::invalid_argument("reconfigure fixture requires local SDR CBR, 60fps, 5s, distinct bitrate");
 #endif
 #ifdef VRFUSION_TEST_DOWNSCALE
-    if(a.testDownscaleEye&&(a.host!=L"127.0.0.1"||a.hdr!=L"off"||a.bitrate==0||a.seconds!=5||a.fps!=60.))throw std::invalid_argument("downscale fixture requires local SDR CBR, 60fps, 5s");
+    if(a.testDownscaleEye&&(a.host!=L"127.0.0.1"||a.hdr!=L"off"||a.bitrate==0||a.seconds!=5||(a.fps!=60.&&a.fps!=90.&&a.fps!=120.)))throw std::invalid_argument("downscale fixture requires local SDR CBR, 60/90/120fps, 5s");
 #endif
     return a;}
 // Keep the launcher recovery category stable while reporting the actual Winsock
@@ -92,7 +92,8 @@ static Args parse(int argc,wchar_t**argv){Args a;for(int i=1;i<argc;i+=2){if(i+1
 static std::runtime_error TransportFailure(const char* category,const char* stage,int error){
  return std::runtime_error(std::string(category)+" stage="+stage+" WSA="+std::to_string(error));
 }
-struct Sock {SOCKET s=INVALID_SOCKET;bool started=false;~Sock(){if(s!=INVALID_SOCKET){shutdown(s,SD_BOTH);closesocket(s);}if(started)WSACleanup();}
+constexpr DWORD kNativeAuSendBudgetMs=500;
+struct Sock {SOCKET s=INVALID_SOCKET;bool started=false;DWORD sendTimeoutMs=kNativeAuSendBudgetMs;~Sock(){if(s!=INVALID_SOCKET){shutdown(s,SD_BOTH);closesocket(s);}if(started)WSACleanup();}
  void connectTo(const Args& a){WSADATA w{};req(WSAStartup(MAKEWORD(2,2),&w)==0,"Winsock startup");started=true;SOCKADDR_IN addr{};addr.sin_family=AF_INET;addr.sin_port=htons(static_cast<u_short>(a.port));req(InetPtonW(AF_INET,a.host.c_str(),&addr.sin_addr)==1,"host must be numeric IPv4");
   s=socket(AF_INET,SOCK_STREAM,IPPROTO_TCP);req(s!=INVALID_SOCKET,"create socket");u_long nonblock=1;req(ioctlsocket(s,FIONBIO,&nonblock)==0,"nonblocking socket");if(connect(s,reinterpret_cast<SOCKADDR*>(&addr),sizeof(addr))!=0){
    const int initial=WSAGetLastError();if(initial!=WSAEWOULDBLOCK)throw TransportFailure("connect timed out/failed","connect",initial);
@@ -102,7 +103,7 @@ struct Sock {SOCKET s=INVALID_SOCKET;bool started=false;~Sock(){if(s!=INVALID_SO
    int err=0,len=sizeof(err);if(getsockopt(s,SOL_SOCKET,SO_ERROR,reinterpret_cast<char*>(&err),&len)!=0)throw TransportFailure("connect timed out/failed","getsockopt",WSAGetLastError());
    if(err||!FD_ISSET(s,&wr)||FD_ISSET(s,&er))throw TransportFailure("connect timed out/failed","SO_ERROR",err);
   }
-  nonblock=0;req(ioctlsocket(s,FIONBIO,&nonblock)==0,"blocking socket");DWORD timeout=500;BOOL noDelay=TRUE;req(setsockopt(s,SOL_SOCKET,SO_SNDTIMEO,reinterpret_cast<const char*>(&timeout),sizeof(timeout))==0,"TCP send timeout");req(setsockopt(s,IPPROTO_TCP,TCP_NODELAY,reinterpret_cast<const char*>(&noDelay),sizeof(noDelay))==0,"TCP_NODELAY"); }
+  nonblock=0;req(ioctlsocket(s,FIONBIO,&nonblock)==0,"blocking socket");BOOL noDelay=TRUE;req(setsockopt(s,SOL_SOCKET,SO_SNDTIMEO,reinterpret_cast<const char*>(&sendTimeoutMs),sizeof(sendTimeoutMs))==0,"TCP send timeout");req(setsockopt(s,IPPROTO_TCP,TCP_NODELAY,reinterpret_cast<const char*>(&noDelay),sizeof(noDelay))==0,"TCP_NODELAY"); }
 };
 struct SlotIn{ComPtr<ID3D11Texture2D> texture;ComPtr<IDXGIKeyedMutex> key;ComPtr<ID3D11ShaderResourceView> sourceView;vrfusion_native::GpuHdrP010::Surface converted;NV_ENC_REGISTERED_PTR reg=nullptr;NV_ENC_INPUT_PTR mapped=nullptr;bool held=false,inFlight=false;LONG64 seq=0,epoch=0,qpc=0;
 #ifdef VRFUSION_TEST_DOWNSCALE
@@ -211,7 +212,18 @@ struct Consumer{
    if(sl.epoch!=epoch||sl.seq<=lastSeq||sl.qpc<=0){release(sl);++skipped;continue;}if(best>=0){if(sl.seq<=slots[best].seq){release(sl);++skipped;continue;}release(slots[best]);++skipped;}best=static_cast<int>(i);}
   return best;}
  bool send(const char* p,size_t n,LONG64 auEpoch){
+  // One absolute budget for the entire AU, not a fresh 500 ms per chunk.
+  // A partial AU is never resumed on the same connection after a timeout.
+  const auto sendDeadline=Clock::now()+std::chrono::milliseconds(kNativeAuSendBudgetMs);
   bool began=false;while(n){guard(true);if(Load64(&st->epoch)!=auEpoch){if(began)throw std::runtime_error("epoch changed mid-TCP access unit; restart transport");return false;}
+   const auto now=Clock::now();
+   if(now>=sendDeadline)throw TransportFailure("TCP send failed/timeout","send",WSAETIMEDOUT);
+   const DWORD remaining=static_cast<DWORD>(std::chrono::ceil<std::chrono::milliseconds>(sendDeadline-now).count());
+   if(remaining!=tcp.sendTimeoutMs){
+    if(setsockopt(tcp.s,SOL_SOCKET,SO_SNDTIMEO,reinterpret_cast<const char*>(&remaining),sizeof(remaining))!=0)
+     throw TransportFailure("TCP send failed/timeout","send",WSAGetLastError());
+    tcp.sendTimeoutMs=remaining;
+   }
    int got=::send(tcp.s,p,static_cast<int>(std::min(n,size_t(65536))),0);if(got<=0)throw TransportFailure("TCP send failed/timeout",got==0?"closed":"send",got==0?0:WSAGetLastError());began=true;p+=got;n-=static_cast<size_t>(got);}
   // Already handed to TCP before this check; cannot retract in-flight bytes.
   return true;

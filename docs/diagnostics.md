@@ -470,10 +470,10 @@ This synthetic reference accepts a bounded 320×240 sensor grid and a hand ROI o
 - H2: реальная вычислительная шейдерная обработка синтетических стереокадров в отдельной GPU-текстуре; 2 691 984 пикселя, максимальная ошибка 1 шаг UNORM, глаза не смешиваются. NVENC и рабочий поток не изменены.
 ### Isolated encoded stereo downscale and handset metadata (H2)
 
-- The test-only build of `consumer.cpp` with `/DVRFUSION_TEST_DOWNSCALE` uses one private RGBA8 compute output per producer slot and consistently registers/encodes 1440×720. The explicit test flag is restricted to 127.0.0.1, SDR CBR, 60 FPS, five seconds; the normal build rejects it. A synthetic producer holds the source key through encode completion; a failure after dispatch abandons the generation rather than returning a potentially in-flight surface. No actual phone ACK or live geometry negotiation is claimed. The independently decoded hardware fixtures passed both H.264 High and HEVC Main: 200 frames each, 120 green/blue, 20 black/black, 60 blue/green, correct new IDRs at the epoch boundaries and unchanged BT.709/sRGB SDR. No running VR session or device was required.
+- The test-only build of `consumer.cpp` with `/DVRFUSION_TEST_DOWNSCALE` uses one private RGBA8 compute output per producer slot and consistently registers/encodes 1440×720. The explicit test flag is restricted to 127.0.0.1, SDR CBR, 60/90/120 FPS, five seconds; the normal build rejects it. A synthetic producer holds the source key through encode completion; a failure after dispatch abandons the generation rather than returning a potentially in-flight surface. No actual phone ACK or live geometry negotiation is claimed. The independently decoded hardware fixtures passed both H.264 High and HEVC Main: 200 frames each, 120 green/blue, 20 black/black, 60 blue/green, correct new IDRs at the epoch boundaries and unchanged BT.709/sRGB SDR. No running VR session or device was required. The same private loopback fixture also passed 90/120 target FPS for both codecs on RTX 5060, with 290 frames each at 90 (180/20/90 scene/black/wake), 380–381 each at 120 (240–241/20/119–121), zero producer ring drops, and measured scene-rate windows around 90.8 and 119.8–120.9 FPS. All frames decoded to the expected SDR geometry and new-epoch IDRs. These are solid-eye synthetic fixtures, not a game performance benchmark.
 - The Android explicit local codec metadata dialog includes independent 1440×720 SDR H.264/HEVC candidate rows. These are vendor-advertised capability and rate bounds only, not selected-session ACKs, measured decode FPS, or permission to change resolution. Legacy GET_STAT/wire capability strings and existing default stream geometry remain unchanged.
 - H2: в изолированном тесте NVENC подтвердил 1440×720 для H.264 и HEVC, 200 кадров каждого формата, смены эпох с IDR. В Android добавлены локальные строки заявленной поддержки 1440×720; рабочий поток не меняется автоматически.
-- H2 manual hardware decoder gate: standalone `tools/diagnostics/H2DecoderProbe.java`, Android SDK 34/D8 API29, generated SDR 1440x720 120-AU fixture per codec. Real handset AVC and HEVC independently decoded 120/120 frames into YUV ImageReader Surface, exact crop and timestamp set, EOS. Screen remained asleep; no application, live stream, mic, or negotiated wire size. See [stereo downscale fixture](../tools/native_nvenc/stereo_downscale_plan.md#isolated-android-decoder-fixture-manual-hardware-test).
+- H2 manual hardware decoder gate: standalone `tools/diagnostics/H2DecoderProbe.java`, Android SDK 34/D8 API29, generated SDR 1440x720 120-AU fixture per codec. Real handset AVC and HEVC independently decoded 120/120 frames into YUV ImageReader Surface, exact crop and timestamp set, EOS. Screen remained asleep; no application, live stream, mic, or negotiated wire size. The opt-in high-rate probe also decoded the first 120 actual scaled native NVENC scene AUs per codec at 90 and 120 target rates on the Redmi Note 11 Pro: AVC 870/825 ms and HEVC 792/676 ms respectively, exact frame/image/PTS counts and EOS, no screen wake or APK change. These elapsed batch-decode times exclude codec initialization and do not establish paced rendering, panel refresh, real-game throughput or glass-to-glass latency. See [stereo downscale fixture](../tools/native_nvenc/stereo_downscale_plan.md#isolated-android-decoder-fixture-manual-hardware-test).
 
 ### Windows worker scheduling (L2, manual opt-in diagnostic)
 
@@ -564,9 +564,19 @@ sockets, fixed synthetic bytes and no GPU mapping or encoder. It verifies:
 - A generation-local epoch change during a partially sent payload requires
   transport restart; the prefix is never reported as a completed access unit.
 
-This timing-dependent probe is opt-in and not executed by normal CI. It is not
-a physical network or codec/reference-chain test, does not prove a global AU
-deadline, and changes no system or network configuration.
+The `--trickle` case demonstrates partial progress is not a new timeout budget.
+The native consumer now starts one monotonic 500 ms budget per AU and sets
+each blocking send's socket timeout to the remaining rounded-up milliseconds.
+A timeout aborts transport with the established `TCP send failed/timeout
+stage=send WSA=10060` category; a partial AU is never resumed. The next AU gets
+a fresh budget even if the previous socket timeout was shorter. Windows
+scheduling can overshoot the nominal bound. In the slow-reader fixture the
+old per-call policy delivered 512 KiB in 1524 ms; the new policy aborted
+in 512–515 ms with an exact 256 KiB received prefix. A 300 ms stall still
+delivered all bytes for two successive AUs. Epoch-change abort and a
+non-reading peer remain covered. This timing-dependent probe is opt-in,
+not executed by normal CI; no physical network or hard real-time guarantee,
+and no system or global network setting is changed.
 
 ### H.264 stereo QP map preview (offline candidate)
 
@@ -617,3 +627,29 @@ and 6,817,590 bypass pixels were byte-exact. No production caller, SteamVR input
 binding, lens/IPD calibration, HDR, NVENC, latency or subjective readability/
 comfort result. Source sequence/scope evidence here is constructed by the
 fixture, not an authenticated live render receipt.
+
+### F8 private DS-field diagnostic (manual, not enabled in the stream)
+
+Compile `tools/diagnostics/f8_dscp_receiver.cpp` with x64 C++17 and `ws2_32.lib`.
+The receiver binds only an explicitly chosen private local IPv4, an exclusive
+ephemeral port, and accepts only 400 synthetic 64-byte sequence packets from
+an explicitly supplied private sender IPv4 with the matching 16-character
+nonce. `IP_RECVTOS`/`WSARecvMsg` samples the received DS field; missing ancillary
+evidence is counted separately. It stops after 12 s. Use a new private stage and
+`receiver <PC_PRIVATE_IP> <SENDER_PRIVATE_IP> <HEX_NONCE> <READY_FILE>`.
+A same-PC control supplies the PC address for both IPs and invokes
+`python -B tools/diagnostics/f8_dscp_control.py <PC_PRIVATE_IP> <PORT> <HEX_NONCE>`
+with the port from the ready file. For an explicitly authorized idle Android
+10+ handset, compile `F8DscpProbe.java` with SDK34/D8 API29, use a temporary
+`classes.dex` and `CLASSPATH=<temporary>/classes.dex app_process /system/bin
+F8DscpProbe <PC_PRIVATE_IP> <PORT> <HEX_NONCE>`. Clean up the temporary files.
+
+On Windows the same-PC control produced 200/200 received TOS 0 and 200/200
+received TOS 184 (EF), no duplicates, in two runs. Android accepted temporary
+socket traffic-class requests 0/184 and reported the matching readback, sending
+400 synthetic packets; no matching Wi-Fi packets arrived at the PC's test port.
+That negative result does not identify a firewall, router or routing cause, or
+prove the markings reached the network. The handset remained asleep; no
+production IMU packets, global QoS, firewall, router, audio, APK or system
+configuration changes. Do not silently enable DSCP or loosen system rules based
+on this diagnostic.

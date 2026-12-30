@@ -66,10 +66,73 @@ static void Backpressure(bool resume,bool epochBreak=false) {
  }else if(resume){
    require(complete&&failure.empty()&&valid&&received==payload.size(),"300ms stall must deliver every byte");
    require(elapsed>=200&&elapsed<1500,"expected real bounded backpressure");
+   require(c.tcp.sendTimeoutMs<kNativeAuSendBudgetMs,"first AU used reduced timeout");
+   // A successive AU gets its own fresh whole budget, not the previous
+   // call's remaining socket timeout. Reproduce another 300ms peer stall.
+   received=0;valid=true;
+   std::thread again([&]{
+       std::this_thread::sleep_for(std::chrono::milliseconds(300));
+       std::array<char,8192> chunk{};
+       while(received<payload.size()){
+           const int n=recv(peer.value,chunk.data(),static_cast<int>(std::min(chunk.size(),payload.size()-received)),0);
+           if(n<=0){valid=false;break;}
+           const auto count=static_cast<size_t>(n);
+           if(std::memcmp(chunk.data(),payload.data()+received,count)!=0){valid=false;break;}
+           received+=count;
+       }
+   });
+   Store64(&state.producerHeartbeatMs,static_cast<LONG64>(GetTickCount64()));
+   const auto secondStart=Clock::now();bool second=false;std::string secondError;
+   try{second=c.send(payload.data(),payload.size(),2);}catch(const std::exception& e){secondError=e.what();}
+   const double secondElapsed=ms(Clock::now()-secondStart);
+   if(!second)shutdown(c.tcp.s,SD_BOTH);
+   again.join();
+   std::cout<<"TCP_STALL_NEXT_AU elapsed_ms="<<secondElapsed<<" bytes="<<received<<" complete="<<second<<" error="<<secondError<<"\n";
+   require(second&&secondError.empty()&&valid&&received==payload.size()&&secondElapsed>=200&&secondElapsed<850,
+           "next AU must get a fresh absolute timeout budget");
  }else{
    require(!complete&&failure.rfind("TCP send failed/timeout stage=send WSA=",0)==0,"stalled peer must trigger transport failure");
    require(elapsed>=200&&elapsed<1500,"expected bounded native socket send timeout");
  }
+}
+// Partial progress below the per-call timeout must not renew an entire AU.
+static void Trickle() {
+ TestSocket listener;const int buffer=4096;
+ require(setsockopt(listener.value,SOL_SOCKET,SO_RCVBUF,reinterpret_cast<const char*>(&buffer),sizeof(buffer))==0,"trickle receive buffer");
+ Args a;a.host=L"127.0.0.1";a.port=static_cast<int>(BindPrivate(listener));
+ require(listen(listener.value,1)==0,"trickle listen");
+ Consumer c(a);State state{};state.generation=1;state.producerPid=GetCurrentProcessId();
+ Store32(&state.status,kActive);Store64(&state.epoch,2);c.st=&state;c.gen=1;c.producer=state.producerPid;
+ struct Detach { Consumer& c; ~Detach(){c.st=nullptr;} } detach{c};
+ c.tcp.connectTo(a);require(setsockopt(c.tcp.s,SOL_SOCKET,SO_SNDBUF,reinterpret_cast<const char*>(&buffer),sizeof(buffer))==0,"trickle send buffer");
+ TestSocket peer;closesocket(peer.value);peer.value=accept(listener.value,nullptr,nullptr);require(peer.value!=INVALID_SOCKET,"trickle accept");
+ const DWORD timeout=1000;require(setsockopt(peer.value,SOL_SOCKET,SO_RCVTIMEO,reinterpret_cast<const char*>(&timeout),sizeof(timeout))==0,"trickle timeout");
+ std::vector<char> payload(512u*1024u);for(size_t i=0;i<payload.size();++i)payload[i]=static_cast<char>((i*31u+i/257u)&127u);
+ size_t received=0;bool valid=true;
+ std::thread reader([&]{
+    std::array<char,8192> chunk{};
+    while(received<payload.size()){
+       std::this_thread::sleep_for(std::chrono::milliseconds(100));
+       Store64(&state.producerHeartbeatMs,static_cast<LONG64>(GetTickCount64()));
+       const size_t stop=std::min(received+32768u,payload.size());
+       while(received<stop){
+           const int n=recv(peer.value,chunk.data(),static_cast<int>(std::min(chunk.size(),stop-received)),0);
+           if(n<=0)return;
+           const auto count=static_cast<size_t>(n);
+           if(std::memcmp(chunk.data(),payload.data()+received,count)!=0){valid=false;return;}
+           received+=count;
+       }
+    }
+ });
+ Store64(&state.producerHeartbeatMs,static_cast<LONG64>(GetTickCount64()));
+ const auto start=Clock::now();bool complete=false;std::string failure;
+ try{complete=c.send(payload.data(),payload.size(),2);}catch(const std::exception& e){failure=e.what();}
+ const double elapsed=ms(Clock::now()-start);
+ if(!complete)shutdown(c.tcp.s,SD_BOTH);
+ reader.join();
+ std::cout<<"TCP_TRICKLE elapsed_ms="<<elapsed<<" bytes="<<received<<" complete="<<complete<<" error="<<failure<<"\n";
+ require(!complete&&failure.rfind("TCP send failed/timeout stage=send WSA=",0)==0,"whole AU deadline must fail transport");
+ require(elapsed>=300&&elapsed<850&&valid&&received>0&&received<payload.size(),"bounded partial prefix at whole AU deadline");
 }
 int main(int argc,char** argv){try{
  WSADATA w{};require(WSAStartup(MAKEWORD(2,2),&w)==0,"fixture Winsock");
@@ -84,6 +147,7 @@ int main(int argc,char** argv){try{
  require(std::string(TransportFailure("connect timed out/failed","SO_ERROR",WSAECONNREFUSED).what())=="connect timed out/failed stage=SO_ERROR WSA=10061","socket error preserved");
  require(std::string(TransportFailure("TCP send failed/timeout","send",WSAETIMEDOUT).what())=="TCP send failed/timeout stage=send WSA=10060","send timeout preserved");
  if(argc==2&&std::string(argv[1])=="--stall"){Backpressure(true);Backpressure(false);Backpressure(true,true);}
- else require(argc==1,"usage: test_consumer_network [--stall]");
+ else if(argc==2&&std::string(argv[1])=="--trickle"){Trickle();}
+ else require(argc==1,"usage: test_consumer_network [--stall|--trickle]");
  std::cout<<"Native consumer loopback refusal, success, config rejection and diagnostics PASS\n";return 0;
  }catch(const std::exception& e){std::cerr<<e.what()<<"\n";return 1;}}
