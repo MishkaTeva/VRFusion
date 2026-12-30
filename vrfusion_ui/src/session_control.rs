@@ -294,7 +294,7 @@ fn has_audio_clock_namespace(bytes:&[u8])->bool{
     bytes.windows(AUDIO_CLOCK_NAMESPACE.len()).any(|part|part==AUDIO_CLOCK_NAMESPACE.as_bytes())
 }
 fn has_stage_namespace(bytes:&[u8])->bool{
-    bytes.starts_with(b"VRFUSION_STAGE_")||bytes.starts_with(b"VRFUSION_VRAM_")
+    bytes.starts_with(b"VRFUSION_STAGE_")||bytes.starts_with(b"VRFUSION_VRAM_")||bytes.starts_with(b"VRFUSION_ADAPTER_")
 }
 
 // Cap input bytes before allocating, split both CR progress records and LF lines.
@@ -1020,6 +1020,28 @@ exit 0
         assert_eq!(check(invalid_then_valid.as_bytes(),true,Some(7),true),None);
     }
 
+    #[test]
+    fn owned_adapter_requires_complete_stdout_and_independent_attempt() {
+        let owner=stage_telemetry::Session::default();
+        let mut log=Log::default();
+        let mut record=|stdout,line:&str,terminated|log.owned_event_with_clock(
+            PipeEvent::Record{stdout,line:line.into(),terminated,oversized:false},&owner,||100);
+        record(true,"VRFUSION_ADAPTER_V1 1 0 END_ADAPTER",true);
+        record(false,"VRFUSION_ADAPTER_V1 2 201 END_ADAPTER",true);
+        assert!(owner.adapter_failure().is_none());
+        record(true,"VRFUSION_ADAPTER_V1 2 201 END_ADAPTER",false);
+        assert!(owner.adapter_failure().is_none());
+        record(true,"VRFUSION_ADAPTER_V1 2 201 END_ADAPTER",true);
+        assert_eq!(owner.adapter_failure(),Some(Code::AdapterLuidMismatch));
+        record(true,"VRFUSION_STAGE_CLEAR_V1",true);
+        assert_eq!(owner.adapter_failure(),Some(Code::AdapterLuidMismatch));
+        record(true,"VRFUSION_ADAPTER_V1 3 0 END_ADAPTER",true);
+        assert!(owner.adapter_failure().is_none());
+        record(true,"VRFUSION_ADAPTER_V1 4 200 END_ADAPTER",true);
+        assert_eq!(owner.adapter_failure(),Some(Code::NoNvidiaAdapter));
+        log.owned_event_with_clock(PipeEvent::StdoutEof,&owner,||101);
+        assert!(owner.adapter_failure().is_none());
+    }
     #[test]
     fn owned_vram_requires_complete_stdout_record_and_crlf_is_supported(){
         let owner=stage_telemetry::Session::default();

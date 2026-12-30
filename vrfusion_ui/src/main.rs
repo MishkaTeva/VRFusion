@@ -808,7 +808,13 @@ impl KinectDiagProbe {
             let n=sock.recv(&mut buf).ok()?;
             let received=Instant::now();
             if n>kinect_diag::MAX_REPLY_BYTES{return None;}
-            kinect_diag::KinectDiagSample::parse(std::str::from_utf8(&buf[..n]).ok()?,requested,received)
+            let sample=kinect_diag::KinectDiagSample::parse(std::str::from_utf8(&buf[..n]).ok()?,requested,received)?;
+            // Separate request and independent receipt: neither snapshot
+            // claims to be atomic with the other, or to authorize tracking.
+            let joints=telemetry_udp::query::<128>(SocketAddr::from(([127,0,0,1],DRIVER_PORT)),
+                Duration::from_millis(120),b"GET_JOINT_CONFIDENCE","JOINT_CONFIDENCE_V1:")
+                .and_then(|reply|kinect_diag::JointShadowReceipt::parse(&reply.body,reply.requested,Instant::now()));
+            Some(sample.with_joints(joints))
         });
     }
     fn current(&self,now:Instant)->Option<&kinect_diag::KinectDiag>{
@@ -2711,6 +2717,17 @@ impl VRFusionApp {
                     Text::KinectDiagInvalidId.get(en),c.invalid_id,Text::KinectDiagForeign.get(en),c.foreign,
                     Text::KinectDiagDuplicate.get(en),c.duplicate,Text::KinectDiagBlocked.get(en),c.blocked));
                 ui.label(format!("{}: {}",Text::KinectDiagInvalidClock.get(en),c.invalid_clock));
+                ui.separator();
+                ui.label(egui::RichText::new(Text::KinectJointShadowTitle.get(en)).strong());
+                if let Some(joints)=probe.latest.as_ref().and_then(|sample|sample.joints_at(now)) {
+                    let group=|start:usize| std::str::from_utf8(&joints.states[start..start+4]).unwrap_or("----");
+                    ui.label(format!("{}: {} ms",Text::KinectJointShadowAge.get(en),(joints.age_at_receipt.as_nanos()+999_999)/1_000_000));
+                    for (title,start) in [(Text::KinectJointShadowTorso,0),(Text::KinectJointShadowLeftArm,4),
+                        (Text::KinectJointShadowRightArm,8),(Text::KinectJointShadowLeftLeg,12),(Text::KinectJointShadowRightLeg,16)] {
+                        ui.label(format!("{}: {}",title.get(en),group(start)));
+                    }
+                    Self::help(ui,Text::KinectJointShadowLegend.get(en));
+                }else{Self::help(ui,Text::KinectJointShadowUnknown.get(en));}
             } else {Self::help(ui,Text::KinectDiagUnknown.get(en));}
         });
     }
@@ -3966,6 +3983,12 @@ impl VRFusionApp {
                                     fps.map(|v| format!("{v:.1} FPS")).unwrap_or_else(|| "—".into()),
                                     if fps.is_some() { Self::INK } else { Self::MUTED });
                                 Self::help(ui, Text::FrameDeliveryNotGameFps.get(en));
+                                if let Some(code)=self.owned_stages.as_ref().and_then(|owner|owner.adapter_failure()){
+                                    Self::metric(ui,if en{"Last native adapter failure"}else{"Последняя ошибка GPU-адаптера"},code.label(en),Self::AMBER);
+                                    Self::help(ui,code.hint(en));
+                                    Self::help(ui,if en{"This describes the owned native startup attempt, not proof of the fallback path."}
+                                        else{"Это результат попытки запуска NVENC, а не подтверждение резервного пути."});
+                                }
                                 if let Some((published, drops)) = st.driver_sample.and_then(|sample| sample.native_counters_at_poll(now)) {
                                     Self::metric(ui, Text::NativeGpuPublishedDropped.get(en), format!("{published} / {drops}"), Self::INK);
                                 }
@@ -5734,7 +5757,8 @@ mod tests {
     #[test]
     fn kinect_diagnostic_ui_one_shot_stale_and_late_reply() {
         let now=Instant::now();
-        let sample=kinect_diag::KinectDiagSample::parse(KINECT_DIAG_FIXTURE,now,now).unwrap();
+        let joints=kinect_diag::JointShadowReceipt::parse("STATE=observed;AGE_MS=4;JOINTS=MMMMHHHHRRRRLLLLMMMM",now,now).unwrap();
+        let sample=kinect_diag::KinectDiagSample::parse(KINECT_DIAG_FIXTURE,now,now).unwrap().with_joints(Some(joints));
         let mut probe=KinectDiagProbe::default();
         probe.request_with(false,||panic!("disabled request must not run"));
         assert!(probe.pending.is_none());
@@ -5750,6 +5774,8 @@ mod tests {
             assert!(output.shapes.iter().any(|entry|matches!(&entry.shape,egui::Shape::Text(t)
                 if t.galley.text().contains("NuiInitialize (full)")&&t.galley.text().contains(Text::KinectDiagEntering.get(en)))));
             assert!(output.shapes.iter().any(|entry|matches!(&entry.shape,egui::Shape::Text(t) if t.galley.text().contains("18000 ms"))));
+            assert!(output.shapes.iter().any(|entry|matches!(&entry.shape,egui::Shape::Text(t)
+                if t.galley.text().contains(Text::KinectJointShadowTorso.get(en))&&t.galley.text().contains("MMMM"))));
             assert!(probe.pending.is_none(),"painting must not auto request");
         }
         probe.reconcile(true,None,now+Duration::from_secs(2));
@@ -7810,7 +7836,7 @@ mod tests {
             let click=|pressed|egui::Event::PointerButton{pos,button:egui::PointerButton::Primary,pressed,modifiers:egui::Modifiers::NONE};
             assert!(draw(&mut app,vec![egui::Event::PointerMoved(pos),click(true)]).platform_output.copied_text.is_empty());
             let json=draw(&mut app,vec![click(false)]).platform_output.copied_text;
-            assert_eq!(json,"{\"schema_version\":1,\"scope\":\"current_snapshot\",\"last_ui_outcome\":{\"operation\":\"start\",\"status\":\"owned_launcher_error\",\"diagnostic\":{\"id\":110,\"symbol\":\"ADB_SELECTED_UNAVAILABLE\"}},\"pc\":{\"delivery_path\":null,\"publication_rate_millifps\":null,\"owned_native_stages\":null},\"phone_decoder_activity\":null,\"depth_coverage\":null,\"phone_rotation_source_last_reported\":null,\"phone_binding_evidence\":\"unknown\"}");
+            assert_eq!(json,"{\"schema_version\":1,\"scope\":\"current_snapshot\",\"last_ui_outcome\":{\"operation\":\"start\",\"status\":\"owned_launcher_error\",\"diagnostic\":{\"id\":110,\"symbol\":\"ADB_SELECTED_UNAVAILABLE\"}},\"pc\":{\"delivery_path\":null,\"publication_rate_millifps\":null,\"owned_native_stages\":null,\"last_native_adapter_failure\":null},\"phone_decoder_activity\":null,\"depth_coverage\":null,\"phone_rotation_source_last_reported\":null,\"phone_binding_evidence\":\"unknown\"}");
             let (stop_tx,stop_rx)=mpsc::channel();app.stopping=Some(stop_rx);
             let pending=draw(&mut app,vec![]);
             assert!(shown(&pending,Text::TroubleshootingPending.get(en)));
@@ -7857,7 +7883,7 @@ mod tests {
         // Real VRFusionApp -> egui platform output only. No eframe integration or OS clipboard.
         assert!(draw(&mut app,vec![egui::Event::PointerMoved(pos),click(pos,true)]).platform_output.copied_text.is_empty());
         let copied=draw(&mut app,vec![click(pos,false)]).platform_output.copied_text;
-        assert_eq!(copied,"{\"schema_version\":1,\"scope\":\"current_snapshot\",\"last_ui_outcome\":null,\"pc\":{\"delivery_path\":null,\"publication_rate_millifps\":null,\"owned_native_stages\":null},\"phone_decoder_activity\":null,\"depth_coverage\":null,\"phone_rotation_source_last_reported\":null,\"phone_binding_evidence\":\"unknown\"}");
+        assert_eq!(copied,"{\"schema_version\":1,\"scope\":\"current_snapshot\",\"last_ui_outcome\":null,\"pc\":{\"delivery_path\":null,\"publication_rate_millifps\":null,\"owned_native_stages\":null,\"last_native_adapter_failure\":null},\"phone_decoder_activity\":null,\"depth_coverage\":null,\"phone_rotation_source_last_reported\":null,\"phone_binding_evidence\":\"unknown\"}");
         {
             let mut raw=lock_unpoisoned(&app.state);
             raw.driver_ok=true;raw.driver_binding_fault=true;

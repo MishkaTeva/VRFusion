@@ -858,3 +858,41 @@ The device-pair optics catalog verifies the full staged bytes through its
 owned handle before replacing the current catalog. Truncated, modified or
 extended staging content is refused even if the write returned success; the
 previous catalog and its single inline rollback remain intact.
+
+### B2: selected raw Kinect joint shadow diagnostic
+Refresh **Kinect SDK diagnostics** in Control Center to request the separate
+loopback-only `GET_JOINT_CONFIDENCE` snapshot. The driver monitors the exact
+selected raw SDK skeleton before smoothing, coordinate conversion and mirrored
+role changes. The fixed 20 SDK-order joint categories are M (new accepted tracked
+measurement), H (held synthetic), R (reacquiring synthetic), L (lost). It rejects
+duplicate/regressing SDK source timestamps and receipt clocks, lost/foreign
+selection, sensor/tilt/mode retirement, and unavailable or stale samples. The
+consumer accepts only a complete category-only reply with software age plus
+request round-trip below 150 ms, displayed as a short-lived diagnostic sample,
+not simultaneous with unrelated SDK statistics and not live FBT poses.
+No body IDs, raw positions, bone-ratio calibration or output pose changes are
+sent; no velocity prediction, real accuracy, or physical occlusion proof.
+
+### N5: owned native adapter diagnostic
+The native consumer captures the producer adapter key with its generation and
+rechecks that key at the existing ownership guard. The enumerated NVIDIA
+adapter must match the producer and the actual created D3D11 device is checked
+again before opening shared textures. Any drift fails closed; no system GPU
+preferences or cross-adapter zero-copy are introduced.
+
+Only a complete successful enumeration for the still-current producer can
+produce the fixed 200 (no NVIDIA adapter) or 201 (adapter mismatch) marker.
+The launcher forwards a classified reason only after the same owned native
+child emits the complete stderr marker and matching failure reason, exits
+with code 1 before activation, and was not cancelled or deliberately switched.
+The reason is scoped to the owned launcher and cleared before its next native
+attempt or on stdout/owner retirement. Control Center and its explicitly
+copied diagnostic snapshot show it as the **last native adapter failure**,
+independent of the observed driver delivery path. It is not proof that the
+fallback is operating or that a physical GPU is absent. No LUID, device name,
+raw failure detail or adapter ID is exported.
+
+Actual read-only DXGI enumeration can include logical/software adapters; the
+count is not a physical GPU count. A synthetic match/mismatch against that
+enumeration is only an identity-classification test, not a live encoder
+capability or a verified SteamVR producer selection.

@@ -53,6 +53,11 @@ struct Owner{
     diagnostic:Option<Code>,
     // Terminal loss of the one owned launcher stdout, not an encoder switch.
     video_retired:bool,
+    // Last classified owned native startup failure, independent of raw fallback
+    // path evidence. Every new native attempt must clear before publishing.
+    adapter_revision:u64,
+    adapter_attempt_open:bool,
+    adapter_failure:Option<Code>,
     generation:u64,
     epoch:u64,
     seq:u64,
@@ -117,6 +122,7 @@ impl Session{
         let mut o=self.0.lock().unwrap_or_else(|e|e.into_inner());
         o.video_retired=true;
         o.clear_video();
+        o.adapter_attempt_open=false;o.adapter_failure=None;
         o.audio_clock=AudioClockSlot::Retired;
     }
     pub(super) fn record_audio_clock_with_clock(&self,stdout:bool,line:&str,terminated:bool,oversized:bool,now:impl FnOnce()->u64){
@@ -159,6 +165,27 @@ impl Session{
         let mut o=self.0.lock().unwrap_or_else(|e|e.into_inner());
         if o.end.is_some()||o.video_retired{return;}
         if verb=="VRFUSION_STAGE_CLEAR_V1"&&f.next().is_none(){o.clear_video();return;}
+        if verb.starts_with("VRFUSION_ADAPTER_")&&verb!="VRFUSION_ADAPTER_V1" {
+            o.adapter_failure=None;o.adapter_attempt_open=false;return;
+        }
+        if verb=="VRFUSION_ADAPTER_V1" {
+            let revision=f.next().and_then(|raw|decimal(raw).filter(|n|*n!=0&&n.to_string()==raw));
+            let Some(revision)=revision else {o.adapter_failure=None;o.adapter_attempt_open=false;return;};
+            if revision<=o.adapter_revision{return;}
+            let contiguous=o.adapter_revision.checked_add(1)==Some(revision);
+            o.adapter_revision=revision;
+            let code=f.next();let complete=f.next()==Some("END_ADAPTER")&&f.next().is_none();
+            if !contiguous||!complete {o.adapter_failure=None;o.adapter_attempt_open=false;return;}
+            match code{
+                Some("0")=>{o.adapter_failure=None;o.adapter_attempt_open=true;}
+                Some("200"|"201") if o.adapter_attempt_open=>{
+                    o.adapter_failure=Some(if code==Some("200"){Code::NoNvidiaAdapter}else{Code::AdapterLuidMismatch});
+                    o.adapter_attempt_open=false;
+                }
+                _=>{o.adapter_failure=None;o.adapter_attempt_open=false;}
+            }
+            return;
+        }
         let Some(g)=f.next().and_then(generation)else{return;};
         let Some(epoch)=f.next().and_then(decimal).filter(|v|*v!=0)else{return;};
         if verb=="VRFUSION_STAGE_OWNER_V1"&&f.next().is_none(){
@@ -211,6 +238,11 @@ impl Session{
         let mut us=[0;4];for s in &mut us{let Some(v)=f.next().and_then(decimal).filter(|v|*v<=10_000_000)else{return;};*s=v;}
         if f.next().is_some()||us[..3].iter().any(|v|*v>us[3]){return;}
         o.seq=seq;o.emitted=emitted;o.stage=Some(Snapshot{count:count as u16,us,emitted});
+    }
+    pub fn adapter_failure(&self)->Option<Code>{
+        let o=self.0.lock().unwrap_or_else(|e|e.into_inner());
+        if o.end.is_some()||o.video_retired{return None;}
+        o.adapter_failure
     }
     pub fn snapshot(&self,now:u64)->Option<Snapshot>{
         let o=self.0.lock().unwrap_or_else(|e|e.into_inner());
@@ -270,6 +302,38 @@ mod tests{
         let cancelled=Session::default();cancelled.retire_audio_clock();cancelled.arm_audio_clock(NONCE);
         cancelled.record_audio_clock_with_clock(true,&report(NONCE,100),true,false,||100);
         assert!(cancelled.audio_clock_snapshot_with_clock(||100).is_none());
+    }
+    #[test]fn adapter_evidence_requires_own_attempt_clear_and_never_claims_fallback(){
+        let a=Session::default();let b=Session::default();
+        a.record("VRFUSION_ADAPTER_V1 1 200 END_ADAPTER",1);
+        assert_eq!(a.adapter_failure(),None);
+        a.record("VRFUSION_ADAPTER_V1 2 0 END_ADAPTER",2);
+        a.record("VRFUSION_ADAPTER_V1 3 201 END_ADAPTER",3);
+        assert_eq!(a.adapter_failure(),Some(Code::AdapterLuidMismatch));assert_eq!(b.adapter_failure(),None);
+        a.record("VRFUSION_STAGE_CLEAR_V1",4);
+        assert_eq!(a.adapter_failure(),Some(Code::AdapterLuidMismatch));assert!(a.snapshot(4).is_none());
+        a.record("VRFUSION_ADAPTER_V1 2 200 END_ADAPTER",5);
+        assert_eq!(a.adapter_failure(),Some(Code::AdapterLuidMismatch));
+        a.record("VRFUSION_ADAPTER_V1 4 200 END_ADAPTER",6);
+        assert_eq!(a.adapter_failure(),None);
+        a.record("VRFUSION_ADAPTER_V1 5 0 END_ADAPTER",7);
+        a.record("VRFUSION_ADAPTER_V1 6 200 END_ADAPTER",8);
+        assert_eq!(a.adapter_failure(),Some(Code::NoNvidiaAdapter));
+        a.record("VRFUSION_ADAPTER_V1 7 0 END_ADAPTER",9);
+        a.record("VRFUSION_ADAPTER_V1 8 201 END_ADAPTE",10);
+        assert_eq!(a.adapter_failure(),None);
+        a.record("VRFUSION_ADAPTER_V1 9 0 END_ADAPTER",11);
+        a.record("VRFUSION_ADAPTER_V1 10 201 END_ADAPTER",12);
+        assert_eq!(a.adapter_failure(),Some(Code::AdapterLuidMismatch));
+        a.retire_stdout();assert_eq!(a.adapter_failure(),None);
+        a.record("VRFUSION_ADAPTER_V1 11 0 END_ADAPTER",13);
+        a.record("VRFUSION_ADAPTER_V1 12 200 END_ADAPTER",14);
+        assert_eq!(a.adapter_failure(),None);
+        b.record("VRFUSION_ADAPTER_V1 1 0 END_ADAPTER",1);
+        b.record("VRFUSION_ADAPTER_V1 2 200 END_ADAPTER",2);
+        b.record("VRFUSION_ADAPTER_V2 3 202 END_ADAPTER",3);
+        assert_eq!(b.adapter_failure(),None);
+        b.finish(OwnedExit::Clean);assert_eq!(b.adapter_failure(),None);
     }
     #[test]fn terminal_diagnostic_is_atomic_with_exact_owner_exit(){
         let failed=Session::default();let replacement=Session::default();

@@ -8,8 +8,58 @@
 #include <iostream>
 #include <limits>
 #include "joint_confidence.h"
+#include "kinect_joint_shadow.h"
+
+static void TestSelectedRawJointShadow() {
+    using namespace vrfusion;
+    using namespace vrfusion_fbt;
+    KinectJointShadow shadow;
+    std::array<KinectShadowJoint,kShadowJoints> raw{};
+    for(auto& joint:raw) joint={{0.1f,1.2f,2.f},JointTrackKind::Tracked};
+    const auto unknown="JOINT_CONFIDENCE_V1:STATE=unknown;AGE_MS=99999;JOINTS=--------------------";
+    const auto states=[&](){return std::string(shadow.Snapshot().states.begin(),shadow.Snapshot().states.end());};
+    assert(shadow.Snapshot().Format(100,true,0,false)==unknown);
+    assert(shadow.Observe(123,1,100,0,false,raw));
+    assert(states()==std::string(20,'M'));
+    assert(shadow.Snapshot().Format(249,true,0,false)=="JOINT_CONFIDENCE_V1:STATE=observed;AGE_MS=149;JOINTS=MMMMMMMMMMMMMMMMMMMM");
+    assert(shadow.Snapshot().Format(250,true,0,false)==unknown);
+    assert(shadow.Snapshot().Format(99,true,0,false)==unknown);
+    assert(shadow.Snapshot().Format(101,false,0,false)==unknown);
+    assert(shadow.Snapshot().Format(101,true,1,false)==unknown);
+    assert(shadow.Snapshot().Format(101,true,std::nullopt,false)==unknown);
+    assert(shadow.Snapshot().Format(101,true,0,true)==unknown);
+    raw[3].kind=JointTrackKind::Inferred;raw[4].kind=JointTrackKind::NotTracked;
+    assert(shadow.Observe(123,2,130,0,false,raw));
+    assert(states()[3]=='H'&&states()[4]=='H'&&states()[2]=='M');
+    raw[3].kind=JointTrackKind::Tracked;
+    assert(shadow.Observe(123,3,160,0,false,raw));
+    assert(states()[3]=='R'&&states()[4]=='H');
+    assert(shadow.Observe(123,4,451,0,false,raw));
+    assert(states()[4]=='L');
+    // Foreign selection and sensor tilt/seated epochs must not inherit history.
+    assert(shadow.Observe(124,5,480,0,false,raw));assert(states()[4]=='L'&&states()[3]=='M');
+    assert(shadow.Observe(124,6,510,1,false,raw));assert(states()[3]=='M');
+    assert(shadow.Observe(124,7,540,1,true,raw));assert(states()[3]=='M');
+    // A duplicated SDK frame cannot advance fresh evidence even at a new receipt.
+    assert(!shadow.Observe(124,7,570,1,true,raw));
+    assert(shadow.Snapshot().Format(570,true,1,true)==unknown);
+    assert(!shadow.Observe(124,6,600,1,true,raw));
+    assert(!shadow.Observe(124,8,599,1,true,raw));
+    assert(!shadow.Observe(124,8,630,1,true,raw));
+    assert(shadow.Observe(124,9,660,1,true,raw));
+    shadow.RetireAt(10,690);
+    assert(!shadow.Observe(124,10,720,1,true,raw));
+    assert(shadow.Observe(124,11,750,1,true,raw));
+    shadow.Retire();
+    assert(shadow.Snapshot().Format(751,true,1,true)==unknown);
+    assert(!shadow.Observe(124,11,780,1,true,raw));
+    assert(!shadow.Observe(124,12,810,std::nullopt,true,raw));
+    assert(!shadow.Observe(124,12,840,1,true,raw));
+    assert(shadow.Observe(124,13,870,1,true,raw));
+}
 
 int main() {
+    TestSelectedRawJointShadow();
     using namespace vrfusion_fbt;
 
     JointConfidenceTracker jt;

@@ -34,6 +34,14 @@ static void testAdapterAffinity(){
  assert(AdapterFailureText(Code::ADAPTER_LUID_MISMATCH)=="matching NVIDIA adapter unavailable [201:ADAPTER_LUID_MISMATCH]");
  assert(AdapterFailureText(Code::UNKNOWN)=="matching NVIDIA adapter unavailable");
  assert(AdapterFailureText(Code::DEVICE_REMOVED)=="matching NVIDIA adapter unavailable");
+ assert(different.SameProducer(producer)&&!different.SameProducer({-8,producer.low}));
+ assert(different.MatchesDevice(0x10de,producer)&&!different.MatchesDevice(0x1002,producer));
+ assert(!different.MatchesDevice(0x10de,{producer.high,producer.low+1}));
+ assert(std::string(AdapterFailureMarker(Code::NO_NVIDIA_ADAPTER))=="GPU_NATIVE_ADAPTER_V1 200 END_ADAPTER");
+ assert(std::string(AdapterFailureMarker(Code::ADAPTER_LUID_MISMATCH))=="GPU_NATIVE_ADAPTER_V1 201 END_ADAPTER");
+ assert(AdapterFailureMarker(Code::UNKNOWN)==nullptr&&AdapterFailureMarker(Code::DEVICE_REMOVED)==nullptr);
+ try {throw AdapterAffinityError(Code::ADAPTER_LUID_MISMATCH);}
+ catch(const AdapterAffinityError& e){assert(e.code==Code::ADAPTER_LUID_MISMATCH&&std::string(e.what())==AdapterFailureText(e.code));}
 }
 int main(int argc,char**argv){
  testAdapterAffinity();

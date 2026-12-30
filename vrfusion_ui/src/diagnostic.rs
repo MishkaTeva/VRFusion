@@ -1,10 +1,10 @@
 //! Runtime I1 subset. Only typed outcomes map to fixed canonical catalog entries.
 // Existing private launcher detail is deliberately not part of this record.
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
-pub(crate) enum Code { Unknown, AckTimeout, CommandQueueFull, InvalidInput, ResourceBusy, AdbSelectedUnavailable, AdbSelectionAmbiguous }
+pub(crate) enum Code { Unknown, AckTimeout, CommandQueueFull, InvalidInput, ResourceBusy, AdbSelectedUnavailable, AdbSelectionAmbiguous, NoNvidiaAdapter, AdapterLuidMismatch }
 impl Code {
-    pub fn id(self)->u16{match self{Self::Unknown=>0,Self::AckTimeout=>100,Self::CommandQueueFull=>104,Self::InvalidInput=>106,Self::ResourceBusy=>107,Self::AdbSelectedUnavailable=>110,Self::AdbSelectionAmbiguous=>111}}
-    pub fn symbol(self)->&'static str{match self{Self::Unknown=>"UNKNOWN",Self::AckTimeout=>"ACK_TIMEOUT",Self::CommandQueueFull=>"COMMAND_QUEUE_FULL",Self::InvalidInput=>"INVALID_INPUT",Self::ResourceBusy=>"RESOURCE_BUSY",Self::AdbSelectedUnavailable=>"ADB_SELECTED_UNAVAILABLE",Self::AdbSelectionAmbiguous=>"ADB_SELECTION_AMBIGUOUS"}}
+    pub fn id(self)->u16{match self{Self::Unknown=>0,Self::AckTimeout=>100,Self::CommandQueueFull=>104,Self::InvalidInput=>106,Self::ResourceBusy=>107,Self::AdbSelectedUnavailable=>110,Self::AdbSelectionAmbiguous=>111,Self::NoNvidiaAdapter=>200,Self::AdapterLuidMismatch=>201}}
+    pub fn symbol(self)->&'static str{match self{Self::Unknown=>"UNKNOWN",Self::AckTimeout=>"ACK_TIMEOUT",Self::CommandQueueFull=>"COMMAND_QUEUE_FULL",Self::InvalidInput=>"INVALID_INPUT",Self::ResourceBusy=>"RESOURCE_BUSY",Self::AdbSelectedUnavailable=>"ADB_SELECTED_UNAVAILABLE",Self::AdbSelectionAmbiguous=>"ADB_SELECTION_AMBIGUOUS",Self::NoNvidiaAdapter=>"NO_NVIDIA_ADAPTER",Self::AdapterLuidMismatch=>"ADAPTER_LUID_MISMATCH"}}
     /// Only these exact canonical decimal codes may originate in a Start terminal marker.
     pub(super) fn launcher_start(id:&str)->Option<Self>{match id{
         "100"=>Some(Self::AckTimeout),"107"=>Some(Self::ResourceBusy),
@@ -18,6 +18,8 @@ impl Code {
         (Self::ResourceBusy,true)=>"Resource busy",(Self::ResourceBusy,false)=>"Ресурс занят",
         (Self::AdbSelectedUnavailable,true)=>"Selected ADB device unavailable",(Self::AdbSelectedUnavailable,false)=>"Выбранное ADB-устройство недоступно",
         (Self::AdbSelectionAmbiguous,true)=>"ADB device selection ambiguous",(Self::AdbSelectionAmbiguous,false)=>"Неоднозначный выбор ADB-устройства",
+        (Self::NoNvidiaAdapter,true)=>"No NVIDIA adapter found",(Self::NoNvidiaAdapter,false)=>"Адаптер NVIDIA не найден",
+        (Self::AdapterLuidMismatch,true)=>"GPU adapter LUID mismatch",(Self::AdapterLuidMismatch,false)=>"Несовпадение GPU-адаптера (LUID)",
     }}
     pub fn hint(self,en:bool)->&'static str{match (self,en){
         (Self::Unknown,true)=>"The cause is unclassified. Re-check in isolated mode without assuming a hardware fault.",
@@ -34,6 +36,10 @@ impl Code {
         (Self::AdbSelectedUnavailable,false)=>"Выбранного устройства нет в полученном списке подключённых и авторизованных устройств. Проверьте подключение и разрешите ADB, затем выберите устройство снова.",
         (Self::AdbSelectionAmbiguous,true)=>"More than one eligible USB ADB entry was reported. Explicitly select the intended device before starting.",
         (Self::AdbSelectionAmbiguous,false)=>"Получено несколько подходящих записей USB ADB. Явно выберите нужное устройство перед запуском.",
+        (Self::NoNvidiaAdapter,true)=>"Native NVENC is unavailable; use only a verified fallback mode.",
+        (Self::NoNvidiaAdapter,false)=>"Нативный NVENC недоступен; используйте только проверенный резервный режим.",
+        (Self::AdapterLuidMismatch,true)=>"Producer and encoder are on different adapters. Cross-adapter zero-copy is disabled.",
+        (Self::AdapterLuidMismatch,false)=>"Продюсер и кодировщик используют разные видеоадаптеры. Кросс-адаптерный zero-copy отключён.",
     }}
 }
 #[cfg(test)]
@@ -41,7 +47,7 @@ mod tests{
     use super::*;
     #[test]fn runtime_subset_matches_canonical_catalog(){
         let catalog=include_str!("../../tools/diagnostics/error_catalog.json");
-        for code in [Code::Unknown,Code::AckTimeout,Code::CommandQueueFull,Code::InvalidInput,Code::ResourceBusy,Code::AdbSelectedUnavailable,Code::AdbSelectionAmbiguous]{
+        for code in [Code::Unknown,Code::AckTimeout,Code::CommandQueueFull,Code::InvalidInput,Code::ResourceBusy,Code::AdbSelectedUnavailable,Code::AdbSelectionAmbiguous,Code::NoNvidiaAdapter,Code::AdapterLuidMismatch]{
             let marker=format!("\"code_id\": {},",code.id());
             let entry=catalog.split_once(&marker).unwrap().1.split_once('}').unwrap().0;
             assert!(entry.contains(&format!("\"symbol\": \"{}\"",code.symbol())));

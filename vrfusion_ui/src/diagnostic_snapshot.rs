@@ -28,6 +28,7 @@ pub(super) struct Snapshot{
     path:Option<FrameDeliveryPath>,
     publication_rate_millifps:Option<u32>,
     stage:Option<stage_telemetry::Snapshot>,
+    adapter_failure:Option<crate::diagnostic::Code>,
     decoder:Option<DecoderActivity>,
     depth:Option<([u8;9],u8)>,
     rotation_source:Option<RotationSource>,
@@ -47,9 +48,10 @@ impl Snapshot{
                 s.us.iter().all(|v|*v<=10_000_000)&&s.us[..3].iter().all(|v|*v<=s.us[3]))
         }else{None};
         let mut decoder=decoder.filter(|d|owned&&d.fresh_at(now));
-        if stages.is_some_and(|s|s.ended().is_some()){stage=None;decoder=None;}
+        let mut adapter_failure=if owned{stages.and_then(|s|s.adapter_failure())}else{None};
+        if stages.is_some_and(|s|s.ended().is_some()){stage=None;decoder=None;adapter_failure=None;}
         let depth=driver.and_then(|s|s.depth_grid9(now)).filter(|(cells,bits)|cells.iter().all(|v|*v<=100)&&*bits<=15);
-        Self{session,path,publication_rate_millifps,stage,decoder,depth,rotation_source,binding_evidence:BindingEvidence::Unknown}
+        Self{session,path,publication_rate_millifps,stage,adapter_failure,decoder,depth,rotation_source,binding_evidence:BindingEvidence::Unknown}
     }
     pub(super) fn with_binding_evidence(mut self,evidence:BindingEvidence)->Self {self.binding_evidence=evidence;self}
     pub fn json(&self)->String{
@@ -68,6 +70,7 @@ impl Snapshot{
         let path=opt(self.path,|p|match p{FrameDeliveryPath::NativeGpu=>"\"native_gpu\"".into(),FrameDeliveryPath::FFmpeg=>"\"ffmpeg\"".into()});
         let rate=opt(self.publication_rate_millifps,|n|n.to_string());
         let stage=opt(self.stage,|s|format!("{{\"samples\":{},\"publication_to_encode_entry_p95_us\":{},\"encode_entry_to_lock_p95_us\":{},\"lock_to_local_tcp_send_p95_us\":{},\"pc_total_p95_us\":{}}}",s.count,s.us[0],s.us[1],s.us[2],s.us[3]));
+        let adapter=opt(self.adapter_failure,|code|format!("{{\"id\":{},\"symbol\":\"{}\"}}",code.id(),code.symbol()));
         let decoder=opt(self.decoder,|d|format!("{{\"route\":\"{}\",\"interval_ms\":{},\"queued_unit\":\"{}\",\"queued\":{},\"input_timeouts\":{},\"input_too_large\":{},\"decoded_ready\":{},\"coalesced\":{},\"surface_submissions\":{}}}",
             if d.local_only{"loopback_sender_unverified"}else{"selected_lan_route"},d.interval.as_millis(),
             if d.complete_au{"access_unit"}else{"vcl_nal"},d.queued,d.timeouts,d.too_large,d.ready,d.coalesced,d.submitted));
@@ -77,7 +80,7 @@ impl Snapshot{
             Some(RotationSource::Fused)=>"\"fused\"",
             _=>"null",
         };
-        format!("{{\"schema_version\":1,\"scope\":\"current_snapshot\",\"last_ui_outcome\":{session},\"pc\":{{\"delivery_path\":{path},\"publication_rate_millifps\":{rate},\"owned_native_stages\":{stage}}},\"phone_decoder_activity\":{decoder},\"depth_coverage\":{depth},\"phone_rotation_source_last_reported\":{rotation},\"phone_binding_evidence\":\"{}\"}}",self.binding_evidence.name())
+        format!("{{\"schema_version\":1,\"scope\":\"current_snapshot\",\"last_ui_outcome\":{session},\"pc\":{{\"delivery_path\":{path},\"publication_rate_millifps\":{rate},\"owned_native_stages\":{stage},\"last_native_adapter_failure\":{adapter}}},\"phone_decoder_activity\":{decoder},\"depth_coverage\":{depth},\"phone_rotation_source_last_reported\":{rotation},\"phone_binding_evidence\":\"{}\"}}",self.binding_evidence.name())
     }
 }
 /// Only a deliberate click requests text for the local UI clipboard integration.
@@ -386,7 +389,7 @@ mod tests{
         let text=Snapshot::capture(Some(&outcome),Some(driver),Some(&stage),phone,Some(RotationSource::Game),now,100).json();
         assert_eq!(text,concat!(
             "{\"schema_version\":1,\"scope\":\"current_snapshot\",\"last_ui_outcome\":{\"operation\":\"start\",\"status\":\"accepted\",\"diagnostic\":null},",
-            "\"pc\":{\"delivery_path\":\"native_gpu\",\"publication_rate_millifps\":119150,\"owned_native_stages\":{\"samples\":2,\"publication_to_encode_entry_p95_us\":1,\"encode_entry_to_lock_p95_us\":2,\"lock_to_local_tcp_send_p95_us\":3,\"pc_total_p95_us\":5}},",
+            "\"pc\":{\"delivery_path\":\"native_gpu\",\"publication_rate_millifps\":119150,\"owned_native_stages\":{\"samples\":2,\"publication_to_encode_entry_p95_us\":1,\"encode_entry_to_lock_p95_us\":2,\"lock_to_local_tcp_send_p95_us\":3,\"pc_total_p95_us\":5},\"last_native_adapter_failure\":null},",
             "\"phone_decoder_activity\":{\"route\":\"loopback_sender_unverified\",\"interval_ms\":2000,\"queued_unit\":\"vcl_nal\",\"queued\":20,\"input_timeouts\":1,\"input_too_large\":0,\"decoded_ready\":10,\"coalesced\":2,\"surface_submissions\":8},",
             "\"depth_coverage\":{\"valid_percent_3x3\":[90,80,70,60,50,40,30,20,10],\"edge_mask\":6,\"not_safety_boundary\":true},\"phone_rotation_source_last_reported\":\"game\",\"phone_binding_evidence\":\"unknown\"}"));
         for forbidden in ["private sentinel","192.0.2.3","serial","token","PHONE_IP","generation","timestamp"]{
@@ -403,6 +406,22 @@ mod tests{
         let out=Snapshot::capture(Some(&failed),None,None,None,None,now,100).json();
         assert!(out.contains("\"diagnostic\":{\"id\":100,\"symbol\":\"ACK_TIMEOUT\"}"));
         assert!(!out.contains("secret raw output"));
+    }
+    #[test]fn adapter_failure_is_fixed_enum_and_owned_independent_of_path(){
+        let now=Instant::now();
+        let outcome=Outcome{operation:Operation::Start,status:Status::Started,detail:"private".into(),diagnostic:None};
+        let owner=stage_telemetry::Session::default();
+        owner.record("VRFUSION_ADAPTER_V1 1 0 END_ADAPTER",100);
+        owner.record("VRFUSION_ADAPTER_V1 2 201 END_ADAPTER",100);
+        let text=Snapshot::capture(Some(&outcome),None,Some(&owner),None,None,now,100).json();
+        assert!(text.contains("\"delivery_path\":null"));
+        assert!(text.contains("\"last_native_adapter_failure\":{\"id\":201,\"symbol\":\"ADAPTER_LUID_MISMATCH\"}"));
+        assert!(!text.contains("private"));
+        let unowned=Snapshot::capture(None,None,Some(&owner),None,None,now,100).json();
+        assert!(unowned.contains("\"last_native_adapter_failure\":null"));
+        owner.retire_stdout();
+        let retired=Snapshot::capture(Some(&outcome),None,Some(&owner),None,None,now,100).json();
+        assert!(retired.contains("\"last_native_adapter_failure\":null"));
     }
     #[test]fn fallback_and_unowned_snapshot_do_not_claim_native_data(){
         let now=Instant::now();

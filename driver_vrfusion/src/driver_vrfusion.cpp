@@ -3210,7 +3210,9 @@ static void KinectThread() {
     vrfusion::FbtOffsets lastOffsets{};
     unsigned lastAppliedOffsets=0;
     bool lastRoleMirror=false,lastRoleSwapped=false;
+    vrfusion::KinectJointShadow jointShadow;
     const auto invalidateBody = [&]() {
+        jointShadow.Retire();skeletonDiag.jointShadow={};
         InvalidateHmdYawObservation();
         coupledHandsGuard.Reset();
         resetChairSit();
@@ -3303,6 +3305,7 @@ static void KinectThread() {
         }
         // Safe single-threaded hardware settings update between frames
         if (g_pendingSeatedChange.exchange(false)) {
+            jointShadow.Retire();skeletonDiag.jointShadow={};
             coupledHandsGuard.Reset();
             resetChairSit();
             guardRoomEpoch.Reset();
@@ -3314,12 +3317,15 @@ static void KinectThread() {
             }
             DWORD flags = seated ? NUI_SKELETON_TRACKING_FLAG_ENABLE_SEATED_SUPPORT : 0;
             skeletonDiag.Selection(bodySelection);
+            skelFlags=flags;
             enableSkeleton(flags);
         }
 
         const bool alignOptIn = g_optInLatencyAlign.load(std::memory_order_relaxed);
         const bool p1OptIn = g_optInTorsoCollisionGuard.load(std::memory_order_relaxed);
-        const auto tiltBeforeFrame = (alignOptIn || p1OptIn) ? g_kinectTiltMailbox.StableGeneration() : std::optional<uint64_t>{};
+        const bool shadowSeated=(skelFlags&NUI_SKELETON_TRACKING_FLAG_ENABLE_SEATED_SUPPORT)!=0;
+        const auto shadowTiltBefore=g_kinectTiltMailbox.StableGeneration();
+        const auto tiltBeforeFrame = (alignOptIn || p1OptIn) ? shadowTiltBefore : std::optional<uint64_t>{};
         const DWORD skeletonWait = g_hKinectSkelEvent ? WaitForSingleObject(g_hKinectSkelEvent, 200) : WAIT_FAILED;
         // Missing/invalid skeleton event must not busy-spin. Preserve depth
         // and camera processing below even when skeleton tracking is unavailable.
@@ -3333,7 +3339,9 @@ static void KinectThread() {
                 const uint64_t skeletonSampleMs=GetTickCount64();
                 skeletonDiag.Acquisition(vrfusion::KinectAcquisition::Frame,skeletonSampleMs);
                 const bool motionStableAtSample=g_kinectTiltMailbox.MotionStable();
-                const auto tiltAtReceipt = (alignOptIn || p1OptIn) ? g_kinectTiltMailbox.StableGeneration() : std::optional<uint64_t>{};
+                const auto shadowTiltAtReceipt=g_kinectTiltMailbox.StableGeneration();
+                const auto tiltAtReceipt = (alignOptIn || p1OptIn) ? shadowTiltAtReceipt : std::optional<uint64_t>{};
+                const NUI_SKELETON_FRAME rawConfidenceFrame=frame; // before SDK smoothing
                 radarSkeleton.ClearHands(); // A newer inferred/empty frame must not retain old hands.
                 // Read once per acquired frame. 0% bypasses the SDK transform, not
                 // the independent downstream pose interpolation.
@@ -3404,6 +3412,37 @@ static void KinectThread() {
                 const auto selection=bodySelection.Observe(candidates,skeletonSampleMs);
                 skeletonDiag.Observe(bodySelection,trackedCount,positionOnlyCount,invalidIdCount,selection.index.has_value(),skeletonSampleMs);
                 if(selection.invalidate) invalidateBody();
+                // B2: use exactly the selected raw SDK body, before smoothing,
+                // world transform, mirrored roles, or synthetic pose processing.
+                static_assert(static_cast<std::size_t>(NUI_SKELETON_POSITION_COUNT)==vrfusion::kShadowJoints,"SDK joint order");
+                bool shadowObserved=false;
+                const auto currentShadowTilt=g_kinectTiltMailbox.StableGeneration();
+                if(selection.index && !selection.invalidate && shadowTiltBefore &&
+                    shadowTiltBefore==shadowTiltAtReceipt && shadowTiltBefore==currentShadowTilt &&
+                    motionStableAtSample && skeletonDiag.enable==vrfusion::KinectEnable::Enabled &&
+                    shadowSeated==g_kinectSeated.load() && !g_pendingSeatedChange.load() &&
+                    rawConfidenceFrame.liTimeStamp.QuadPart>0) {
+                    const auto& raw=rawConfidenceFrame.SkeletonData[*selection.index];
+                    const auto& selected=frame.SkeletonData[*selection.index];
+                    if(raw.eTrackingState==NUI_SKELETON_TRACKED && raw.dwTrackingID!=0 &&
+                        raw.dwTrackingID==selected.dwTrackingID) {
+                        std::array<vrfusion::KinectShadowJoint,vrfusion::kShadowJoints> observations{};
+                        for(std::size_t j=0;j<observations.size();++j) {
+                            const auto& pos=raw.SkeletonPositions[j];
+                            const auto kind=raw.eSkeletonPositionTrackingState[j];
+                            observations[j]={{pos.x,pos.y,pos.z},
+                                kind==NUI_SKELETON_POSITION_TRACKED?vrfusion_fbt::JointTrackKind::Tracked:
+                                kind==NUI_SKELETON_POSITION_INFERRED?vrfusion_fbt::JointTrackKind::Inferred:
+                                vrfusion_fbt::JointTrackKind::NotTracked};
+                        }
+                        shadowObserved=jointShadow.Observe(raw.dwTrackingID,
+                            static_cast<uint64_t>(rawConfidenceFrame.liTimeStamp.QuadPart),
+                            skeletonSampleMs,shadowTiltBefore,shadowSeated,observations);
+                    }
+                }
+                if(!shadowObserved)jointShadow.RetireAt(rawConfidenceFrame.liTimeStamp.QuadPart>0?
+                    static_cast<uint64_t>(rawConfidenceFrame.liTimeStamp.QuadPart):0,skeletonSampleMs);
+                skeletonDiag.jointShadow=jointShadow.Snapshot();
                 bool found = false;
                 for (int i = 0; i < NUI_SKELETON_COUNT; i++) {
                     auto& skel = frame.SkeletonData[i];
@@ -4236,10 +4275,12 @@ static void KinectThread() {
             } else {
                 frameBudget.InterruptSkeletonWork();
                 skeletonDiag.Acquisition(vrfusion::KinectAcquisition::ReadFailed,0);
+                jointShadow.Retire();skeletonDiag.jointShadow={};
                 InvalidateHmdYawObservation();
             }
         } else {
             frameBudget.InterruptSkeletonWork();
+            jointShadow.Retire();skeletonDiag.jointShadow={};
             skeletonDiag.Acquisition(skeletonWait==WAIT_TIMEOUT?vrfusion::KinectAcquisition::Timeout:
                 vrfusion::KinectAcquisition::WaitFailed,0);
             InvalidateHmdYawObservation();
@@ -4933,6 +4974,13 @@ static void DriverCommandThread() {
                 bool maskFresh=false;uint64_t diagNow=0;
                 {std::lock_guard<std::mutex> lock(g_fbtMutex);diagNow=GetTickCount64();maskFresh=FbtDiagnosticFresh(diagNow);}
                 reply=snapshot.Format(diagNow,maskFresh)+sdkPhase.Format(diagNow);
+            } else if (dispatch.Is(Command::GET_JOINT_CONFIDENCE)) {
+                vrfusion::KinectJointShadowSnapshot snapshot;
+                {std::lock_guard<std::mutex> lock(g_kinectDiagnosticMutex);snapshot=g_kinectDiagnostic.jointShadow;}
+                const auto tilt=g_kinectTiltMailbox.StableGeneration();
+                const bool current=g_running.load()&&g_kinectSelectedActive.load()&&g_kinectTracking.load()
+                    &&!g_pendingSeatedChange.load();
+                reply=snapshot.Format(GetTickCount64(),current,tilt,g_kinectSeated.load());
             } else if (dispatch.Is(Command::GET_CAPTURE_STAT)) {
                 // Separate query: no expansion/truncation of legacy GET_STAT replies.
                 reply = "CAPTURE:US=" + std::to_string(PhonePipeNowUs());

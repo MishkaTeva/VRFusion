@@ -206,11 +206,36 @@ impl KinectDiag {
     }
 }
 
-/// Transport freshness is measured from the request start (not delayed receive).
-/// Callers must also discard the sample on driver/route lifecycle changes.
+/// Independent one-shot software observation; no raw coordinates or IDs.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct JointShadowReceipt {
+    pub(crate) states:[u8;20],
+    pub(crate) age_at_receipt:Duration,
+    received:Instant,
+    deadline:Instant,
+}
+impl JointShadowReceipt {
+    pub(crate) fn parse(body:&str,requested:Instant,received:Instant)->Option<Self> {
+        let delay=received.checked_duration_since(requested)?;
+        let mut fields=body.split(';');
+        if fields.next()? != "STATE=observed" {return None;}
+        let age=canonical_u32(fields.next()?.strip_prefix("AGE_MS=")?)?;
+        let states:[u8;20]=fields.next()?.strip_prefix("JOINTS=")?.as_bytes().try_into().ok()?;
+        if fields.next().is_some()||!states.iter().all(|b|matches!(*b,b'M'|b'H'|b'R'|b'L')) {return None;}
+        let age_at_receipt=Duration::from_millis(age.into()).checked_add(delay)?;
+        if age_at_receipt>=Duration::from_millis(150) {return None;}
+        Some(Self {states,age_at_receipt,received,deadline:requested.checked_add(SAMPLE_TTL)?})
+    }
+    fn at(&self,now:Instant)->Option<&Self> {
+        (now>=self.received&&now<self.deadline).then_some(self)
+    }
+}
+
+/// Transport freshness from request start; discard on route/lifecycle changes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct KinectDiagSample {
     diagnostic: KinectDiag,
+    joints: Option<JointShadowReceipt>,
     received: Instant,
     deadline: Instant,
 }
@@ -218,8 +243,10 @@ impl KinectDiagSample {
     pub(crate) fn parse(text: &str, request_started: Instant, received: Instant) -> Option<Self> {
         let deadline = request_started.checked_add(SAMPLE_TTL)?;
         if received < request_started || received >= deadline { return None; }
-        Some(Self { diagnostic: KinectDiag::parse(text)?, received, deadline })
+        Some(Self { diagnostic: KinectDiag::parse(text)?, joints:None, received, deadline })
     }
+    pub(crate) fn with_joints(mut self,joints:Option<JointShadowReceipt>)->Self {self.joints=joints;self}
+    pub(crate) fn joints_at(&self,now:Instant)->Option<&JointShadowReceipt> {self.current_at(now)?;self.joints.as_ref()?.at(now)}
     pub(crate) fn current_at(&self, now: Instant) -> Option<&KinectDiag> {
         (now >= self.received && now < self.deadline).then_some(&self.diagnostic)
     }
@@ -228,6 +255,27 @@ impl KinectDiagSample {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn joint_shadow_rejects_bad_age_scope_and_categories() {
+        let t=Instant::now();
+        let body="STATE=observed;AGE_MS=25;JOINTS=MMMMHHHRRRLLLLLLLLLL";
+        let receipt=JointShadowReceipt::parse(body,t,t+Duration::from_millis(124)).unwrap();
+        assert_eq!(receipt.age_at_receipt,Duration::from_millis(149));
+        assert!(receipt.at(t).is_none());
+        assert!(receipt.at(t+SAMPLE_TTL-Duration::from_millis(1)).is_some());
+        assert!(receipt.at(t+SAMPLE_TTL).is_none());
+        assert!(JointShadowReceipt::parse(body,t,t+Duration::from_millis(125)).is_none());
+        assert!(JointShadowReceipt::parse(body,t+Duration::from_millis(1),t).is_none());
+        for body in ["STATE=unknown;AGE_MS=99999;JOINTS=--------------------",
+            "STATE=observed;AGE_MS=150;JOINTS=MMMMMMMMMMMMMMMMMMMM",
+            "STATE=observed;AGE_MS=01;JOINTS=MMMMMMMMMMMMMMMMMMMM",
+            "STATE=observed;AGE_MS=1;JOINTS=MMMMMMMMMMMMMMMMMMM-",
+            "STATE=observed;AGE_MS=1;JOINTS=MMMMMMMMMMMMMMMMMMM",
+            "STATE=observed;AGE_MS=1;JOINTS=MMMMMMMMMMMMMMMMMMMM;ID=42"] {
+            assert!(JointShadowReceipt::parse(body,t,t).is_none(),"{body}");
+        }
+    }
+
     // Exact current driver field sequence, representative synthetic hung init:
     // transport is fresh even when the SDK phase age is very old.
     const SAMPLE: &str = concat!(

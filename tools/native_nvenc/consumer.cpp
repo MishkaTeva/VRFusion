@@ -112,6 +112,7 @@ struct SlotIn{ComPtr<ID3D11Texture2D> texture;ComPtr<IDXGIKeyedMutex> key;ComPtr
 };
 struct Consumer{
  Args a;HANDLE mapping=nullptr;State* st=nullptr;uint64_t gen=0,vramSeq=0;uint32_t pid=0,producer=0;LONG64 epoch=0;bool claimed=false,active=false;
+ vrfusion_native::AdapterKey producerAdapter{};
  ComPtr<ID3D11Device> device;ComPtr<ID3D11DeviceContext> ctx;ComPtr<ID3D11Device1> dev1;ComPtr<IDXGIAdapter3> adapter3;vrfusion_native::VramBudgetGuard vramGuard;std::array<SlotIn,kSlots> slots;std::unique_ptr<vrfusion_native::GpuHdrP010> converter;std::unique_ptr<vrfusion_native::GpuHdr10PlusAnalysis> dynamicAnalysis;std::unique_ptr<vrfusion_native::GpuDoviLuma> doviAnalysis;std::unique_ptr<vrfusion_native::DoviRpu> doviRpu;uint64_t doviNormalized=0,doviLoggedEpoch=0;NV_ENC_BUFFER_FORMAT inputFormat=NV_ENC_BUFFER_FORMAT_ABGR;
  HMODULE dll=nullptr;NV_ENCODE_API_FUNCTION_LIST api{};void* enc=nullptr;NV_ENC_OUTPUT_PTR bitstream=nullptr;HANDLE event=nullptr,eos=nullptr;bool eventRegistered=false,eosRegistered=false,locked=false,abandoned=false;
  Sock tcp;NativePollWait pollWait;std::vector<char> packet;Clock::time_point deadline{},started{};LONG64 lastSeq=0;uint64_t sent=0,skipped=0,bytes=0;struct Stats{double total=0;uint64_t n=0;std::deque<double> recent;void push(double v){total+=v;++n;recent.push_back(v);if(recent.size()>600)recent.pop_front();}double mean()const{return n?total/n:0;}double p95()const{if(recent.empty())return 0;auto v=std::vector<double>(recent.begin(),recent.end());std::sort(v.begin(),v.end());return v[std::min(v.size()-1,v.size()*95/100)];}} lag,age;vrfusion_native::EpochPolicy epochs;vrfusion_telemetry::FrameCorrelator frameTelemetry;vrfusion_telemetry::SceneStageWindow sceneStages;LARGE_INTEGER qpf{};
@@ -138,22 +139,31 @@ struct Consumer{
  explicit Consumer(Args args):a(std::move(args)),pid(GetCurrentProcessId()){QueryPerformanceFrequency(&qpf);}
  void check(NVENCSTATUS status,const char* op){if(status!=NV_ENC_SUCCESS){const char* detail=enc&&api.nvEncGetLastErrorString?api.nvEncGetLastErrorString(enc):nullptr;throw std::runtime_error(std::string(op)+" NVENC="+std::to_string(status)+(detail?std::string(" ")+detail:""));}}
  bool cancelled(){return !a.stopFile.empty()&&GetFileAttributesW(a.stopFile.c_str())!=INVALID_FILE_ATTRIBUTES;}
- bool alive(bool requireActive){if(!st||st->generation!=gen||st->producerPid!=producer)return false;const LONG status=Load32(&st->status);const LONG64 hb=Load64(&st->producerHeartbeatMs);const auto now=GetTickCount64();if(hb<=0||now<static_cast<ULONGLONG>(hb)||now-static_cast<ULONGLONG>(hb)>kHeartbeatTimeoutMs)return false;
+ vrfusion_native::AdapterKey adapterKey()const noexcept{return {static_cast<int32_t>(st->adapterLuid.HighPart),static_cast<uint32_t>(st->adapterLuid.LowPart)};}
+ bool alive(bool requireActive){if(!st||st->generation!=gen||st->producerPid!=producer||!(adapterKey()==producerAdapter))return false;const LONG status=Load32(&st->status);const LONG64 hb=Load64(&st->producerHeartbeatMs);const auto now=GetTickCount64();if(hb<=0||now<static_cast<ULONGLONG>(hb)||now-static_cast<ULONGLONG>(hb)>kHeartbeatTimeoutMs)return false;
   if(claimed&&Load32(&st->consumerPid)!=static_cast<LONG>(pid))return false;
   if(requireActive)return status==kActive;
   if(!claimed)return status==kReady&&Load32(&st->consumerPid)==0;
   return status==kReady||status==kActive;}
- void heartbeat(){if(claimed&&st->generation==gen&&Load32(&st->consumerPid)==static_cast<LONG>(pid))Store64(&st->consumerHeartbeatMs,static_cast<LONG64>(GetTickCount64()));}
+ void heartbeat(){if(claimed&&st&&st->generation==gen&&st->producerPid==producer&&adapterKey()==producerAdapter&&Load32(&st->consumerPid)==static_cast<LONG>(pid))Store64(&st->consumerHeartbeatMs,static_cast<LONG64>(GetTickCount64()));}
  void guard(bool requireActive){if(cancelled()||(active&&a.seconds&&Clock::now()>=deadline))throw Stop();if(!alive(requireActive))throw std::runtime_error("producer generation/epoch/status/heartbeat changed");heartbeat();}
  void attach(){
   vrfusion_native::MappingView ready;vrfusion_native::WaitReadyMapping(ready,kMapName,std::chrono::seconds(5),
     [&]{if(cancelled())throw Stop();},[&](const std::string& reason){std::cout<<"GPU_NATIVE_WAIT_READY reason="<<reason<<"\n"<<std::flush;});
-  ready.Transfer(mapping,st);gen=st->generation;producer=st->producerPid;guard(false);
+  ready.Transfer(mapping,st);gen=st->generation;producer=st->producerPid;producerAdapter=adapterKey();guard(false);
   ComPtr<IDXGIFactory1> factory;hr(CreateDXGIFactory1(IID_PPV_ARGS(&factory)),"factory");ComPtr<IDXGIAdapter1> adapter;
-  vrfusion_native::AdapterAffinity affinity({static_cast<int32_t>(st->adapterLuid.HighPart),static_cast<uint32_t>(st->adapterLuid.LowPart)});bool enumerationComplete=false;
+  vrfusion_native::AdapterAffinity affinity(producerAdapter);bool enumerationComplete=false;
   for(UINT i=0;;++i){ComPtr<IDXGIAdapter1> ad;auto r=factory->EnumAdapters1(i,&ad);if(r==DXGI_ERROR_NOT_FOUND){enumerationComplete=true;break;}hr(r,"enumerate adapters");DXGI_ADAPTER_DESC1 d{};hr(ad->GetDesc1(&d),"adapter desc");if(affinity.Observe(d.VendorId,{static_cast<int32_t>(d.AdapterLuid.HighPart),static_cast<uint32_t>(d.AdapterLuid.LowPart)})){adapter=ad;break;}}
-  if(!adapter)throw std::runtime_error(vrfusion_native::AdapterFailureText(affinity.FailureCode(enumerationComplete&&alive(false))));(void)adapter.As(&adapter3);const D3D_FEATURE_LEVEL levels[]={D3D_FEATURE_LEVEL_11_1,D3D_FEATURE_LEVEL_11_0};D3D_FEATURE_LEVEL actual{};hr(D3D11CreateDevice(adapter.Get(),D3D_DRIVER_TYPE_UNKNOWN,nullptr,D3D11_CREATE_DEVICE_BGRA_SUPPORT,levels,2,D3D11_SDK_VERSION,&device,&actual,&ctx),"create encoder device");hr(device.As(&dev1),"D3D11.1 encoder device");
-  for(uint32_t i=0;i<kSlots;++i){wchar_t name[128];TextureName(name,producer,gen,i);auto& sl=slots[i];hr(dev1->OpenSharedResourceByName(name,DXGI_SHARED_RESOURCE_READ|DXGI_SHARED_RESOURCE_WRITE,IID_PPV_ARGS(&sl.texture)),"open named texture");D3D11_TEXTURE2D_DESC d{};sl.texture->GetDesc(&d);req(d.Width==kWidth&&d.Height==kHeight&&d.Format==static_cast<DXGI_FORMAT>(kFormat)&&d.ArraySize==1&&d.MipLevels==1&&d.SampleDesc.Count==1,"shared texture descriptor mismatch");hr(sl.texture.As(&sl.key),"keyed mutex");}
+  guard(false); // A retired producer cannot establish adapter availability.
+  if(!adapter)throw vrfusion_native::AdapterAffinityError(affinity.FailureCode(enumerationComplete&&alive(false)));
+  (void)adapter.As(&adapter3);const D3D_FEATURE_LEVEL levels[]={D3D_FEATURE_LEVEL_11_1,D3D_FEATURE_LEVEL_11_0};D3D_FEATURE_LEVEL actual{};hr(D3D11CreateDevice(adapter.Get(),D3D_DRIVER_TYPE_UNKNOWN,nullptr,D3D11_CREATE_DEVICE_BGRA_SUPPORT,levels,2,D3D11_SDK_VERSION,&device,&actual,&ctx),"create encoder device");hr(device.As(&dev1),"D3D11.1 encoder device");
+  // Check the device actually created, not just the enumerated candidate.
+  ComPtr<IDXGIDevice> actualDxgi;ComPtr<IDXGIAdapter> actualAdapter;DXGI_ADAPTER_DESC actualDesc{};
+  hr(device.As(&actualDxgi),"query actual encoder adapter");hr(actualDxgi->GetAdapter(&actualAdapter),"get actual encoder adapter");
+  hr(actualAdapter->GetDesc(&actualDesc),"actual encoder adapter desc");
+  req(affinity.MatchesDevice(actualDesc.VendorId,{static_cast<int32_t>(actualDesc.AdapterLuid.HighPart),static_cast<uint32_t>(actualDesc.AdapterLuid.LowPart)}),"encoder adapter identity changed");
+  guard(false);
+  for(uint32_t i=0;i<kSlots;++i){guard(false);wchar_t name[128];TextureName(name,producer,gen,i);auto& sl=slots[i];hr(dev1->OpenSharedResourceByName(name,DXGI_SHARED_RESOURCE_READ|DXGI_SHARED_RESOURCE_WRITE,IID_PPV_ARGS(&sl.texture)),"open named texture");D3D11_TEXTURE2D_DESC d{};sl.texture->GetDesc(&d);req(d.Width==kWidth&&d.Height==kHeight&&d.Format==static_cast<DXGI_FORMAT>(kFormat)&&d.ArraySize==1&&d.MipLevels==1&&d.SampleDesc.Count==1,"shared texture descriptor mismatch");hr(sl.texture.As(&sl.key),"keyed mutex");}
  }
  void initEncoder(){dll=LoadLibraryExW(L"nvEncodeAPI64.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32);req(dll!=nullptr,"NVENC DLL unavailable");auto maxVersion=reinterpret_cast<NVENCSTATUS(NVENCAPI*)(uint32_t*)>(GetProcAddress(dll,"NvEncodeAPIGetMaxSupportedVersion"));auto create=reinterpret_cast<NVENCSTATUS(NVENCAPI*)(NV_ENCODE_API_FUNCTION_LIST*)>(GetProcAddress(dll,"NvEncodeAPICreateInstance"));req(maxVersion&&create,"NVENC exports");uint32_t v=0;check(maxVersion(&v),"max API");req(v>=((NVENCAPI_MAJOR_VERSION<<4)|NVENCAPI_MINOR_VERSION),"driver API too old");api.version=NV_ENCODE_API_FUNCTION_LIST_VER;check(create(&api),"create API");
   NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS open{};open.version=NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_VER;open.device=device.Get();open.deviceType=NV_ENC_DEVICE_TYPE_DIRECTX;open.apiVersion=NVENCAPI_VERSION;check(api.nvEncOpenEncodeSessionEx(&open,&enc),"open NVENC");
@@ -378,4 +388,7 @@ int wmain(int argc,wchar_t**argv){
    std::cout<<"GPU_NATIVE_DOVI_CONFIG:"<<vrfusion_native::DoviRecordHex(vrfusion_native::DoviP81Config(fps,bitrate))<<"\n";return 0;
   }catch(const std::exception&e){std::cerr<<"GPU_NATIVE_DOVI_UNAVAILABLE: "<<e.what()<<"\n";return 2;}
  }
-if(argc==2&&std::wstring(argv[1])==L"--native-hdr10plus-capabilities"){std::cout<<"GPU_NATIVE_HDR10PLUS_CAPS:HDR10PLUS=1\n";return 0;}if(argc==2&&std::wstring(argv[1])==L"--native10-capabilities"){std::cout<<"GPU_NATIVE_10BIT_CAPS:SDR10=1;HDR10=1;HLG=1\n";return 0;}if(argc==2&&std::wstring(argv[1])==L"--capabilities"){std::cout<<"GPU_NATIVE_CAPS:H264=1;HEVC=1\n";return 0;}try{Args a=parse(argc,argv);Consumer c(std::move(a));c.run();return 0;}catch(const Stop&){return 0;}catch(const std::invalid_argument& e){std::cerr<<"GPU_NATIVE_ARGS: "<<e.what()<<"\n";return 2;}catch(const std::exception& e){std::cerr<<"GPU_NATIVE_FAILED: "<<e.what()<<"\n";return 1;}}
+if(argc==2&&std::wstring(argv[1])==L"--native-hdr10plus-capabilities"){std::cout<<"GPU_NATIVE_HDR10PLUS_CAPS:HDR10PLUS=1\n";return 0;}if(argc==2&&std::wstring(argv[1])==L"--native10-capabilities"){std::cout<<"GPU_NATIVE_10BIT_CAPS:SDR10=1;HDR10=1;HLG=1\n";return 0;}if(argc==2&&std::wstring(argv[1])==L"--capabilities"){std::cout<<"GPU_NATIVE_CAPS:H264=1;HEVC=1\n";return 0;}try{Args a=parse(argc,argv);Consumer c(std::move(a));c.run();return 0;}catch(const Stop&){return 0;}catch(const std::invalid_argument& e){std::cerr<<"GPU_NATIVE_ARGS: "<<e.what()<<"\n";return 2;}catch(const vrfusion_native::AdapterAffinityError& e){
+  if(const auto* marker=vrfusion_native::AdapterFailureMarker(e.code))std::cerr<<marker<<"\n";
+  std::cerr<<"GPU_NATIVE_FAILED: "<<e.what()<<"\n";return 1;
+ }catch(const std::exception& e){std::cerr<<"GPU_NATIVE_FAILED: "<<e.what()<<"\n";return 1;}}

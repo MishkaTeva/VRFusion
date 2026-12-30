@@ -2938,6 +2938,24 @@ int main(){
 
 
 class DriverPoseTests(unittest.TestCase):
+    def test_joint_shadow_scope_is_raw_selected_and_diagnostic_only(self):
+        capture = section("const NUI_SKELETON_FRAME rawConfidenceFrame=frame", "bool found = false;")
+        self.assertLess(capture.index("rawConfidenceFrame=frame"),capture.index("SafeSmoothSkeleton"))
+        shadow = capture[capture.index("// B2: use exactly"):]
+        for token in ("selection.index", "!selection.invalidate", "shadowTiltBefore==currentShadowTilt",
+                      "raw.dwTrackingID==selected.dwTrackingID", "raw.eSkeletonPositionTrackingState",
+                      "shadowSeated==g_kinectSeated.load()", "jointShadow.Observe", "jointShadow.RetireAt"):
+            self.assertIn(token,shadow)
+        for token in ("UpdatePose(", "UpdatePosition(", "SetTracked(", "sendto(", "g_fbtDiagnostic="):
+            self.assertNotIn(token,shadow)
+        query = section("dispatch.Is(Command::GET_JOINT_CONFIDENCE)", "dispatch.Is(Command::GET_CAPTURE_STAT)")
+        for token in ("g_kinectDiagnosticMutex", "g_kinectSelectedActive.load()", "g_kinectTracking.load()",
+                      "g_pendingSeatedChange.load()", "snapshot.Format"):
+            self.assertIn(token,query)
+        self.assertNotIn("SkeletonPositions",query)
+        self.assertIn("jointShadow.Retire();skeletonDiag.jointShadow={};",
+                      section("const auto invalidateBody = [&]()", "const auto acquireCamSlot"))
+
     def test_gamepad_request_generation_ownership(self):
         compiler = os.environ.get("CXX") or next(
             (path for name in ("g++", "clang++", "cl") if (path := shutil.which(name))), None)

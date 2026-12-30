@@ -1055,6 +1055,30 @@ function Get-ReportedHdrCapabilities([string]$Line) {
 # established paths. Native H264, Main10 and HDR10+ require independently
 # confirmed helper capabilities and phone mode support.
 # Read-only native-child stage channel. No generic stdout, QA, stderr or fallback data.
+# One owned native child's stderr only; a matching marker and ordinary reason
+# must both be present exactly once. No inference from generic GPU failures.
+function New-NativeAdapterEvidence { return @{Marker=0;Reason=0;Invalid=$false} }
+function Read-NativeAdapterEvidence($Evidence,[string]$Line) {
+    if (!$Line) {return}
+    if ($Line.StartsWith('GPU_NATIVE_ADAPTER_', [StringComparison]::Ordinal)) {
+        if ($Evidence.Marker -ne 0 -or $Line -cnotmatch '^GPU_NATIVE_ADAPTER_V1 (200|201) END_ADAPTER\z') {
+            $Evidence.Invalid=$true;return
+        }
+        $Evidence.Marker=[int]$Matches[1];return
+    }
+    if ($Line.StartsWith('GPU_NATIVE_FAILED:', [StringComparison]::Ordinal)) {
+        if ($Evidence.Reason -ne 0) {$Evidence.Invalid=$true;return}
+        if ($Line -ceq 'GPU_NATIVE_FAILED: matching NVIDIA adapter unavailable [200:NO_NVIDIA_ADAPTER]') {$Evidence.Reason=200}
+        elseif ($Line -ceq 'GPU_NATIVE_FAILED: matching NVIDIA adapter unavailable [201:ADAPTER_LUID_MISMATCH]') {$Evidence.Reason=201}
+        else {$Evidence.Invalid=$true}
+    }
+}
+function Get-NativeAdapterEvidence($Evidence,[bool]$Exited,[int]$ExitCode,[bool]$Active) {
+    if ($Exited -and $ExitCode -eq 1 -and !$Active -and !$Evidence.Invalid -and
+        $Evidence.Marker -in @(200,201) -and $Evidence.Marker -eq $Evidence.Reason) {return $Evidence.Marker}
+    return 0
+}
+
 function New-NativeStageOwner {
     return @{Generation='';Epoch=[UInt64]0;Seq=[UInt64]0;VramSeq=[UInt64]0;VramEmitted=[UInt64]0}
 }
@@ -2105,6 +2129,7 @@ try {
         }
     }
     $nativeFailed = $false
+    $nativeAdapterRevision=[UInt64]0
     $nativeNetworkRetryCount = 0
     $nativeRetryClock = $null
     $nativeRetryDelayMs = 0
@@ -2294,8 +2319,13 @@ try {
         $psi.CreateNoWindow = $true
 
         $nativeStageOwner=New-NativeStageOwner
+        $nativeAdapterEvidence=New-NativeAdapterEvidence
         [Console]::WriteLine()
         [Console]::WriteLine('VRFUSION_STAGE_CLEAR_V1')
+        if ($useNative) {
+            $nativeAdapterRevision++
+            [Console]::WriteLine("VRFUSION_ADAPTER_V1 $nativeAdapterRevision 0 END_ADAPTER")
+        }
         Update-PhoneTrackingLease $phoneTrackingLease
         if (Test-Cancelled) { break SessionBody }
         try { $ffmpegProcess = [Diagnostics.Process]::Start($psi) }
@@ -2356,6 +2386,7 @@ try {
             if ($errLine -and $errLine.IsCompleted) {
                 $line = $errLine.GetAwaiter().GetResult()
                 $errLine = if ($null -ne $line) { $errorReader.ReadLineAsync() }
+                if ($useNative) {Read-NativeAdapterEvidence $nativeAdapterEvidence $line}
                 if ($useNative -and $line -match '^GPU_(?:NATIVE|QA)_ACTIVE(?:\s|$)') {
                     if (!$nativeActive) { $nativeActiveAtMs = $nativeStartupClock.ElapsedMilliseconds }
                     $nativeActive = $true; Write-Host "Native GPU $colorMode active."
@@ -2498,6 +2529,13 @@ try {
         } else {
             if ($useNative) {
                 $nativeExitError=if ($nativeFailureText) { $nativeFailureText } else { $lastError }
+                if ($ffmpegProcess.HasExited -and !$errLine) {
+                    $adapterCode=Get-NativeAdapterEvidence $nativeAdapterEvidence $true $ffmpegProcess.ExitCode $nativeActive
+                    if ($adapterCode) {
+                        $nativeAdapterRevision++
+                        [Console]::WriteLine("VRFUSION_ADAPTER_V1 $nativeAdapterRevision $adapterCode END_ADAPTER")
+                    }
+                }
                 if ($colorMode -eq 'hevc_dovi_p81') { throw "Native Dolby Vision P8.1 exited ($($ffmpegProcess.ExitCode)): $nativeExitError. No fallback allowed." }
                 # Disarm and retry use the same exact classifier, including the
                 # legacy unprefixed diagnostic accepted by older native helpers.

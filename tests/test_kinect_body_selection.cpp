@@ -111,6 +111,10 @@ void DiagnosticsOnly() {
     diag.Observe(selector,1,0,0,false,2000);
     assert(diag.frames==max&&diag.timeouts==max&&diag.waitFailed==max&&diag.readFailed==max&&diag.enableFailed==max&&diag.outcomes.back()==max);
     assert(diag.Format(2000).size()<1024);
+    const auto shadow=ParseDriverCommand("GET_JOINT_CONFIDENCE");
+    assert(shadow.Is(DriverCommandKind::GET_JOINT_CONFIDENCE)&&shadow.loopbackOnly&&!RequiresActiveKinectSensor(shadow));
+    for(auto bad:{"GET_JOINT_CONFIDENCE 1","GET_JOINT_CONFIDENCE ","GET_JOINT_CONFIDENCE\n","get_joint_confidence","GET_JOINT_CONFIDENCE_EXTRA"})
+        assert(!ParseDriverCommand(bad).valid);
     const auto route=ParseDriverCommand("GET_KINECT_DIAG");assert(route.Is(DriverCommandKind::GET_KINECT_DIAG)&&route.loopbackOnly);
     for(auto bad:{"GET_KINECT_DIAG 1","GET_KINECT_DIAG ","GET_KINECT_DIAG\n"," GET_KINECT_DIAG","get_kinect_diag","GET_KINECT_DIAG_EXTRA"})
         assert(!ParseDriverCommand(bad).valid);

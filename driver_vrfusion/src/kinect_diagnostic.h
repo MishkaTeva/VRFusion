@@ -1,5 +1,6 @@
 #pragma once
 #include "kinect_body_selection.h"
+#include "kinect_joint_shadow.h"
 #include <array>
 #include <limits>
 #include <string>
@@ -21,6 +22,7 @@ struct KinectDiagnostic {
     KinectSelectionTerminal terminal=KinectSelectionTerminal::None;
     int tracked=-1, positionOnly=-1, invalidId=-1, matches=-1;
     uint64_t lastPoll=0, lastFrame=0, lastAccept=0;
+    KinectJointShadowSnapshot jointShadow{};
     uint32_t frames=0,timeouts=0,waitFailed=0,readFailed=0,enableFailed=0;
     std::array<uint32_t,9> outcomes{};
     static void Inc(uint32_t& n) {if(n!=(std::numeric_limits<uint32_t>::max)())++n;}

@@ -309,6 +309,45 @@ class FakeDisplayPeer:
 @unittest.skipUnless(PWSH, "requires PowerShell")
 @unittest.skipUnless(PWSH, "PowerShell unavailable")
 class NativeStageChannel(unittest.TestCase):
+    def test_exact_native_adapter_failure_requires_complete_stderr_pair_and_exit(self):
+        code = r"""
+$ErrorActionPreference='Stop'
+$tokens=$null;$errors=$null
+$ast=[System.Management.Automation.Language.Parser]::ParseFile($env:VRF_TEST_LAUNCHER,[ref]$tokens,[ref]$errors)
+if($errors.Count){throw 'launcher parse failed'}
+foreach($name in 'New-NativeAdapterEvidence','Read-NativeAdapterEvidence','Get-NativeAdapterEvidence'){
+    $node=$ast.Find({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name},$true)
+    if(!$node){throw 'function missing'}
+    . ([scriptblock]::Create($node.Extent.Text))
+}
+$m='GPU_NATIVE_ADAPTER_V1 200 END_ADAPTER'
+$r='GPU_NATIVE_FAILED: matching NVIDIA adapter unavailable [200:NO_NVIDIA_ADAPTER]'
+$other='GPU_NATIVE_FAILED: matching NVIDIA adapter unavailable [201:ADAPTER_LUID_MISMATCH]'
+function Expect($lines,$exited,$exitCode,$active,$expected){
+    $e=New-NativeAdapterEvidence
+    foreach($line in $lines){Read-NativeAdapterEvidence $e $line}
+    if((Get-NativeAdapterEvidence $e $exited $exitCode $active) -ne $expected){throw 'adapter evidence diverged'}
+}
+Expect @($m,$r) $true 1 $false 200
+Expect @('GPU_NATIVE_ADAPTER_V1 201 END_ADAPTER',$other) $true 1 $false 201
+Expect @($m) $true 1 $false 0
+Expect @($r) $true 1 $false 0
+Expect @($m,$r,$m) $true 1 $false 0
+Expect @($m,$other) $true 1 $false 0
+Expect @($m,$r,$other) $true 1 $false 0
+Expect @('GPU_NATIVE_ADAPTER_V1 200 END_ADAPTE',$r) $true 1 $false 0
+Expect @($m,$r) $false 1 $false 0
+Expect @($m,$r) $true 0 $false 0
+Expect @($m,$r) $true 1 $true 0
+Write-Output 'PASS'
+"""
+        env = dict(os.environ, VRF_TEST_LAUNCHER=str(LAUNCHER))
+        result = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-Command", code],
+                                env=env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("PASS", result.stdout)
+
+
     def test_exact_native_stdout_parser(self):
         # Extract only the two actual function definitions, never source/execute launcher.
         code = r"""
@@ -1493,6 +1532,11 @@ public class MockNative {
         if (File.ReadAllText(Path.Combine(root,"native-mode")) == "networkfail-lookalike") {
             Console.Error.WriteLine("connect SO_ERROR unexpected context"); return 1;
         }
+        if (File.ReadAllText(Path.Combine(root,"native-mode")) == "adapter-mismatch") {
+            Console.Error.WriteLine("GPU_NATIVE_ADAPTER_V1 201 END_ADAPTER");
+            Console.Error.WriteLine("GPU_NATIVE_FAILED: matching NVIDIA adapter unavailable [201:ADAPTER_LUID_MISMATCH]");
+            return 1;
+        }
         if (File.ReadAllText(Path.Combine(root,"native-mode")) == "fail") {
             Console.Error.WriteLine("GPU_NATIVE_FAILED: fixture unsupported source"); return 1;
         }
@@ -2332,6 +2376,19 @@ function Stop-VrfusionRenderCapLease($Lease) {
                          ["VRFUSION_STAGE_V1 ff 2 3 2 100 1 2 3 5", "VRFUSION_STAGE_V1 ff 4 5 2 200 1 2 3 5"])
         self.assertIn("VRFUSION_STAGE_EPOCH_V1 ff 3", events)
         self.assertEqual(events[-1], "VRFUSION_STAGE_CLEAR_V1")
+
+    def test_native_adapter_failure_forwarded_only_for_owned_failed_attempt(self):
+        self.install_adb_fixture("usb")
+        self.install_native_fixture("adapter-mismatch")
+        self.display.set_rate("120")
+        launcher=self.start()
+        self.wait_native_history(launcher,1)
+        self.wait_encoder_history(launcher,1)
+        stopped=self.stop()
+        self.assertEqual(stopped.returncode,0,(stopped.stdout,stopped.stderr))
+        self.assertEqual(launcher.wait(timeout=5),0)
+        lines=[line.strip() for line in launcher.stdout.read().splitlines() if line.startswith("VRFUSION_ADAPTER_")]
+        self.assertEqual(lines,["VRFUSION_ADAPTER_V1 1 0 END_ADAPTER","VRFUSION_ADAPTER_V1 2 201 END_ADAPTER"])
 
     def test_native_unsupported_falls_back_once_and_stays_raw(self):
         self.install_adb_fixture("usb")
