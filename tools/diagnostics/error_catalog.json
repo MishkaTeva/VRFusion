@@ -171,6 +171,32 @@
       "hint_en": "More than one eligible USB ADB entry was reported. Explicitly select the intended device before starting."
     },
     {
+      "code_id": 112,
+      "symbol": "WINDOWS_SLEEP_BIAS",
+      "severity": "error",
+      "origin": "transport_control",
+      "retry_class": "user_action",
+      "remediation_key": "diag.remediation.windows_sleep_bias",
+      "capability_impact": "session_stopped",
+      "label_ru": "Увеличилось смещение часов сна Windows",
+      "label_en": "Windows sleep-clock bias increased",
+      "hint_ru": "Сессия остановлена: прежнее время жизни ресурсов больше не подтверждено. Запустите новую сессию вручную. Это не сбой GPU.",
+      "hint_en": "The session was stopped because its previous resource lifetime is no longer valid. Start a fresh session manually. This does not indicate GPU failure."
+    },
+    {
+      "code_id": 113,
+      "symbol": "WINDOWS_POWER_CLOCK_UNKNOWN",
+      "severity": "error",
+      "origin": "transport_control",
+      "retry_class": "user_action",
+      "remediation_key": "diag.remediation.windows_power_clock_unknown",
+      "capability_impact": "session_stopped",
+      "label_ru": "Часы питания Windows недоступны или нестабильны",
+      "label_en": "Windows power-clock evidence unavailable or regressed",
+      "hint_ru": "Сессия остановлена без подтверждения её непрерывности. Проверьте систему и запустите новую сессию вручную; причина сна или сбоя GPU не доказана.",
+      "hint_en": "The session was stopped because continuity could not be verified. Check the system and start a fresh session manually; sleep or GPU failure is not established."
+    },
+    {
       "code_id": 200,
       "symbol": "NO_NVIDIA_ADAPTER",
       "severity": "error",
@@ -247,6 +273,32 @@
       "label_en": "Color mode revoked",
       "hint_ru": "Выбранный режим HDR/DV перестал быть подтверждённым. Автоматическая тихая подмена на SDR запрещена.",
       "hint_en": "The selected HDR/DV mode is no longer verified. Silent fallback to SDR is disallowed."
+    },
+    {
+      "code_id": 206,
+      "symbol": "VIDEO_PEER_READY_REJECTED",
+      "severity": "error",
+      "origin": "video_pipeline",
+      "retry_class": "user_action",
+      "remediation_key": "diag.remediation.video_peer_ready_rejected",
+      "capability_impact": "session_stopped",
+      "label_ru": "Проверка готовности видеопотока отклонена",
+      "label_en": "Video peer readiness check refused or invalid",
+      "hint_ru": "Новый видеопроцесс не запущен. Проверьте выбранное устройство и состояние его сессии, затем запустите новую сессию вручную.",
+      "hint_en": "No replacement video process was started. Check the selected device and its session, then start a fresh session manually."
+    },
+    {
+      "code_id": 207,
+      "symbol": "VIDEO_PEER_READY_TIMEOUT",
+      "severity": "error",
+      "origin": "video_pipeline",
+      "retry_class": "user_action",
+      "remediation_key": "diag.remediation.video_peer_ready_timeout",
+      "capability_impact": "session_stopped",
+      "label_ru": "Не подтверждено завершение прежнего видеопотока",
+      "label_en": "Prior video peer retirement not confirmed",
+      "hint_ru": "Новый видеопроцесс не запущен: подтверждение не получено вовремя. Это не доказывает зависание декодера. Проверьте телефон и запустите новую сессию вручную.",
+      "hint_en": "No replacement video process was started: confirmation was not received in time. This does not prove a decoder hang. Check the phone and start a fresh session manually."
     },
     {
       "code_id": 300,

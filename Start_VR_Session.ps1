@@ -340,11 +340,13 @@ function Wait-OwnedVideoIdle($Lease) {
                 return (!(Test-Cancelled))
             }
             if ($reply -and $reply.VideoIdleReply -cin @('DENIED','INVALID')) {
+                $script:uiDiagnosticCode=206
                 throw 'Selected owned video peer-readiness check was refused or invalid; not resuming the stream.'
             }
             Start-Sleep -Milliseconds 20
         }
         if (Test-Cancelled) {return $false}
+        $script:uiDiagnosticCode=207
         throw 'Selected phone did not confirm prior video peer retirement in time; not resuming the stream.'
     } finally {Close-RefreshProbe $probe}
 }
@@ -363,8 +365,10 @@ function Assert-SessionPowerLifetime {
     $observation=$script:sessionPowerFence.Check()
     if ($observation -eq [VrfusionSessionPowerObservation]::Stable) {return}
     if ($observation -eq [VrfusionSessionPowerObservation]::SleepBiasIncreased) {
+        $script:uiDiagnosticCode=112
         throw [System.OperationCanceledException]::new('Windows sleep bias increased. Session stopped; start a fresh session.')
     }
+    $script:uiDiagnosticCode=113
     throw [System.OperationCanceledException]::new('Windows power-clock evidence unavailable or regressed. Session stopped; start a fresh session.')
 }
 
@@ -2668,7 +2672,8 @@ try {
                     $powerReason=Get-NativePowerEvidence $nativePowerEvidence $true $ffmpegProcess.ExitCode
                     if ($powerReason) {
                         # Never re-arm audio or retry from a retired Windows clock lifetime.
-                        if ($powerReason -ceq 'SLEEP_BIAS') {throw 'Native Windows sleep bias increased. Video session stopped; start a fresh session.'}
+                        if ($powerReason -ceq 'SLEEP_BIAS') {$script:uiDiagnosticCode=112;throw 'Native Windows sleep bias increased. Video session stopped; start a fresh session.'}
+                        $script:uiDiagnosticCode=113
                         throw 'Native Windows power-clock evidence unavailable or regressed. Video session stopped; start a fresh session.'
                     }
                     $adapterCode=Get-NativeAdapterEvidence $nativeAdapterEvidence $true $ffmpegProcess.ExitCode $nativeActive
@@ -2798,7 +2803,7 @@ try {
 }
 # Only the outer launcher emits this terminal record. Existing ACKs, exit
 # codes and cleanup remain authoritative; older callers get no new output.
-if ($result -ne 0 -and $uiDiagnosticNonce -and $script:uiDiagnosticCode -in @(100,107,110,111,202)) {
+if ($result -ne 0 -and $uiDiagnosticNonce -and $script:uiDiagnosticCode -in @(100,107,110,111,112,113,202,206,207)) {
     [Console]::WriteLine()
     [Console]::WriteLine("VRFUSION_DIAG_V1 $uiDiagnosticNonce START $script:uiDiagnosticCode")
 }

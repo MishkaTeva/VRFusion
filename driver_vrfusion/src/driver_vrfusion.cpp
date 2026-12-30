@@ -3199,6 +3199,7 @@ static void KinectThread() {
     bool lastRadarMirror=false; float lastRadarCenterZ=0.f;
     vrfusion::RadarSkeleton radarSkeleton;
     vrfusion::KinectHeadMotion headMotion;
+    vrfusion::KinectAlignmentFrameFence alignmentFrames;
     std::optional<uint64_t> headMotionTiltGeneration;
     vrfusion::KinectSdkSmoothing sdkSmoothing;
     vrfusion::KinectFrameBudget frameBudget;
@@ -3337,6 +3338,11 @@ static void KinectThread() {
             const auto autoFrameGeneration=PendingFbtAutoGeneration();
             if (SafeGetSkeletonFrame(sensor, 100, &frame)) {
                 const uint64_t skeletonSampleMs=GetTickCount64();
+                // The raw SDK timestamp is an ordering witness, not a PC
+                // capture timestamp. A later receipt cannot renew an old frame.
+                const bool alignmentFrameCurrent=alignmentFrames.Observe(
+                    frame.liTimeStamp.QuadPart>0?static_cast<uint64_t>(frame.liTimeStamp.QuadPart):0,
+                    skeletonSampleMs);
                 skeletonDiag.Acquisition(vrfusion::KinectAcquisition::Frame,skeletonSampleMs);
                 const bool motionStableAtSample=g_kinectTiltMailbox.MotionStable();
                 const auto shadowTiltAtReceipt=g_kinectTiltMailbox.StableGeneration();
@@ -3877,7 +3883,7 @@ static void KinectThread() {
                             // Role/mirror changes and pending physical camera motion must not be extrapolated.
                             std::optional<uint64_t> velocityTiltGeneration;
                             if (alignOptIn) {
-                                if (tiltBeforeFrame && tiltBeforeFrame == tiltAtReceipt &&
+                                if (alignmentFrameCurrent && tiltBeforeFrame && tiltBeforeFrame == tiltAtReceipt &&
                                     tiltBeforeFrame == g_kinectTiltMailbox.StableGeneration())
                                     velocityTiltGeneration=tiltBeforeFrame;
                                 // Same-angle queue/complete also changes the epoch:
@@ -5164,6 +5170,7 @@ static void GamepadThread() {
         vrfusion::PadRoute::Poll routePoll;
         {std::lock_guard<std::mutex> routeLock(g_padRouteMutex);routePoll=g_padRoute.BeginPoll();}
         const int reqSlot = routePoll.req;
+        const uint64_t routeStamp=GetTickCount64(); // before entering any native XInput read
         const auto pollNow = std::chrono::steady_clock::now();
         const bool requestChanged=routePoll.generation!=lastRequestGeneration;
         if (requestChanged) {
@@ -5196,7 +5203,9 @@ static void GamepadThread() {
                 }
             }
         }
-        const uint64_t routeStamp=GetTickCount64();
+        if (!vrfusion::PadRoute::ReadWindowCurrent(routeStamp,GetTickCount64())) {
+            foundSlot=-1; state={}; observedLoss=true; nextRescan={};
+        }
         // Revoke an observed loss/transition before any RNG, motor or input work.
         bool needsEpoch=false;
         {std::lock_guard<std::mutex> lock(g_padRouteMutex);needsEpoch=g_padRoute.PrepareObservation(routePoll,foundSlot,observedLoss,routeStamp);}
@@ -5228,11 +5237,14 @@ static void GamepadThread() {
         if(needsEpoch) {try {epoch=NewOpaqueDriverEpoch();} catch (...) {}}
         {
             std::lock_guard<std::mutex> lock(g_padRouteMutex);
-            if(g_running&&g_padRoute.Current(routePoll)) {
+            if(g_running&&g_padRoute.Current(routePoll)&&
+                vrfusion::PadRoute::ReadWindowCurrent(routeStamp,GetTickCount64())) {
                 g_padRoute.Observe(routePoll,foundSlot,mask,observedLoss,routeStamp,epoch);
             } else {
                 // The native read/RNG may have crossed a new request, even
-                // A->B->A. Discard its input, status and motor intent together.
+                // A->B->A, or exceeded the original read window. If this is
+                // still the same owned route, retire its old proof too.
+                g_padRoute.Lose(routePoll);
                 foundSlot=-1;mask=0;state={};observedLoss=true;
                 lastRequestGeneration=g_padRoute.BeginPoll().generation;
                 nextRescan={};

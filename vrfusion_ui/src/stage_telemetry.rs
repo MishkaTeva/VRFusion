@@ -69,7 +69,10 @@ struct Owner{
     advice_scope:Arc<()>,
     advice_conflict:bool,
     advice_incomplete:bool,
-    advice_clock:u64,
+    // Host monotonic time belongs to the entire launcher, not one encoder
+    // generation. A real regression retires only its time-based video data.
+    video_clock:Option<u64>,
+    video_clock_faulted:bool,
     audio_clock:AudioClockSlot,
 }
 impl Owner{
@@ -77,8 +80,17 @@ impl Owner{
         self.advice_scope=Arc::new(());
         self.advice_conflict=false;
         self.advice_incomplete=false;
-        self.advice_clock=0;
         self.generation=0;self.epoch=0;self.seq=0;self.emitted=0;self.stage=None;self.vram=None;self.vram_seq=0;self.vram_emitted=0;
+    }
+    fn observe_video_clock(&mut self,now:u64)->bool{
+        if self.video_clock_faulted{return false;}
+        if self.video_clock.is_some_and(|seen|now<seen){
+            self.video_clock_faulted=true;
+            self.clear_video();
+            return false;
+        }
+        self.video_clock=Some(now);
+        true
     }
 }
 #[derive(Clone,Default)]
@@ -158,13 +170,17 @@ impl Session{
         let o=self.0.lock().unwrap_or_else(|e|e.into_inner());
         o.end.map(|end|(end,o.diagnostic))
     }
-    pub fn record(&self,line:&str,now:u64){
+    #[cfg(test)]
+    pub fn record(&self,line:&str,now:u64){self.record_with_clock(line,||now);}
+    pub(super) fn record_with_clock(&self,line:&str,clock:impl FnOnce()->u64){
         if line.len()>256||!line.is_ascii(){return;}
         let mut f=line.split(' ');
         let Some(verb)=f.next()else{return;};
         let mut o=self.0.lock().unwrap_or_else(|e|e.into_inner());
         if o.end.is_some()||o.video_retired{return;}
-        if verb=="VRFUSION_STAGE_CLEAR_V1"&&f.next().is_none(){o.clear_video();return;}
+        if verb=="VRFUSION_STAGE_CLEAR_V1"&&f.next().is_none(){
+            o.observe_video_clock(clock());o.clear_video();return;
+        }
         if verb.starts_with("VRFUSION_ADAPTER_")&&verb!="VRFUSION_ADAPTER_V1" {
             o.adapter_failure=None;o.adapter_attempt_open=false;return;
         }
@@ -186,6 +202,11 @@ impl Session{
             }
             return;
         }
+        if !matches!(verb,"VRFUSION_STAGE_OWNER_V1"|"VRFUSION_STAGE_EPOCH_V1"|"VRFUSION_STAGE_V1"|"VRFUSION_VRAM_V2"){return;}
+        // Sample only after acquiring the owner's mutex, just like audio.
+        // Another UI read cannot overtake the sampled receipt clock.
+        let now=clock();
+        if !o.observe_video_clock(now){return;}
         let Some(g)=f.next().and_then(generation)else{return;};
         let Some(epoch)=f.next().and_then(decimal).filter(|v|*v!=0)else{return;};
         if verb=="VRFUSION_STAGE_OWNER_V1"&&f.next().is_none(){
@@ -244,22 +265,32 @@ impl Session{
         if o.end.is_some()||o.video_retired{return None;}
         o.adapter_failure
     }
-    pub fn snapshot(&self,now:u64)->Option<Snapshot>{
-        let o=self.0.lock().unwrap_or_else(|e|e.into_inner());
+    #[cfg(test)]
+    pub fn snapshot(&self,now:u64)->Option<Snapshot>{self.snapshot_with_clock(||now)}
+    pub(super) fn snapshot_with_clock(&self,clock:impl FnOnce()->u64)->Option<Snapshot>{
+        let mut o=self.0.lock().unwrap_or_else(|e|e.into_inner());
+        if o.end.is_some()||o.video_retired{return None;}
+        let now=clock();
+        if !o.observe_video_clock(now){return None;}
         o.stage.filter(|s|now>=s.emitted&&now-s.emitted<TTL_MS)
     }
-    pub fn vram_snapshot(&self,now:u64)->Option<VramSnapshot>{
-        let o=self.0.lock().unwrap_or_else(|e|e.into_inner());
+    #[cfg(test)]
+    pub fn vram_snapshot(&self,now:u64)->Option<VramSnapshot>{self.vram_snapshot_with_clock(||now)}
+    pub(super) fn vram_snapshot_with_clock(&self,clock:impl FnOnce()->u64)->Option<VramSnapshot>{
+        let mut o=self.0.lock().unwrap_or_else(|e|e.into_inner());
+        if o.end.is_some()||o.video_retired{return None;}
+        let now=clock();
+        if !o.observe_video_clock(now){return None;}
         o.vram.filter(|s|now>=s.emitted&&now-s.emitted<TTL_MS)
     }
     pub(super) fn advice_receipt(&self,clock:impl FnOnce()->u64)->Result<AdviceReceipt,AdviceGap>{
         let mut o=self.0.lock().map_err(|_|AdviceGap::Ambiguous)?;
-        if o.end.is_some()||o.video_retired||o.generation==0||o.epoch==0{return Err(AdviceGap::Owner);}
+        if o.end.is_some()||o.video_retired{return Err(AdviceGap::Owner);}
+        let now=clock();
+        if !o.observe_video_clock(now){return Err(AdviceGap::Stale);}
+        if o.generation==0||o.epoch==0{return Err(AdviceGap::Owner);}
         if o.advice_conflict||o.advice_incomplete{return Err(AdviceGap::Ambiguous);}
         let sample=o.vram.ok_or(AdviceGap::Missing)?;
-        let now=clock();
-        if now<o.advice_clock{return Err(AdviceGap::Stale);}
-        o.advice_clock=now;
         if !now.checked_sub(sample.emitted).is_some_and(|age|age<TTL_MS){return Err(AdviceGap::Stale);}
         Ok(AdviceReceipt{scope:o.advice_scope.clone(),sequence:o.vram_seq,emitted:sample.emitted,pressure:sample.pressure})
     }
@@ -428,6 +459,43 @@ mod tests{
         one.record("VRFUSION_STAGE_OWNER_V1 1 2",3000);
         one.record("VRFUSION_STAGE_V1 ff 4 8 3 3001 2 2 3 5",3001);assert!(one.snapshot(3001).is_none());
     }
+    #[test]fn production_video_clock_sample_is_owned_and_normal_expiry_recovers(){
+        let owner=Session::default();
+        owner.record_with_clock("VRFUSION_STAGE_OWNER_V1 ff 2",||{assert!(owner.0.try_lock().is_err());100});
+        owner.record_with_clock("VRFUSION_STAGE_V1 ff 2 1 1 100 1 2 3 6",||{assert!(owner.0.try_lock().is_err());100});
+        owner.record_with_clock("VRFUSION_VRAM_V2 ff 2 1 100 normal 100 0 0 0 END_VRAM",||100);
+        assert!(owner.snapshot_with_clock(||{assert!(owner.0.try_lock().is_err());100}).is_some());
+        assert!(owner.vram_snapshot_with_clock(||{assert!(owner.0.try_lock().is_err());2600}).is_none());
+        assert!(owner.snapshot(2600).is_none());
+        owner.record_with_clock("VRFUSION_STAGE_V1 ff 2 2 1 2601 1 2 3 6",||2601);
+        owner.record_with_clock("VRFUSION_VRAM_V2 ff 2 2 2601 high 950 0 1 1 END_VRAM",||2601);
+        assert!(owner.snapshot(2601).is_some()&&owner.vram_snapshot(2601).is_some());
+        assert!(owner.advice_receipt(||{assert!(owner.0.try_lock().is_err());2601}).is_ok());
+    }
+    #[test]fn expired_video_receipts_never_revive_on_regressed_host_clock(){
+        let owner=Session::default();
+        owner.record("VRFUSION_STAGE_OWNER_V1 ff 2",100);
+        owner.record("VRFUSION_STAGE_V1 ff 2 1 1 100 1 2 3 6",100);
+        owner.record("VRFUSION_VRAM_V2 ff 2 1 100 high 950 0 1 1 END_VRAM",100);
+        assert!(owner.snapshot(100).is_some()&&owner.vram_snapshot(100).is_some());
+        assert!(owner.advice_receipt(||100).is_ok());
+        assert!(owner.snapshot(2600).is_none()&&owner.vram_snapshot(2600).is_none());
+        assert!(owner.snapshot(101).is_none()&&owner.vram_snapshot(101).is_none());
+        assert!(owner.advice_receipt(||101).is_err());
+        owner.clear();owner.record("VRFUSION_STAGE_OWNER_V1 fe 2",2700);
+        owner.record("VRFUSION_STAGE_V1 fe 2 1 1 2700 1 2 3 6",2700);
+        owner.record("VRFUSION_VRAM_V2 fe 2 1 2700 high 950 0 1 1 END_VRAM",2700);
+        assert!(owner.snapshot(2700).is_none()&&owner.vram_snapshot(2700).is_none());
+        assert!(owner.advice_receipt(||2700).is_err());
+        // Adapter classification and a new launcher owner are independent.
+        owner.record("VRFUSION_ADAPTER_V1 1 0 END_ADAPTER",2700);
+        owner.record("VRFUSION_ADAPTER_V1 2 201 END_ADAPTER",2700);
+        assert_eq!(owner.adapter_failure(),Some(Code::AdapterLuidMismatch));
+        let replacement=Session::default();
+        replacement.record("VRFUSION_STAGE_OWNER_V1 fe 2",2700);
+        replacement.record("VRFUSION_STAGE_V1 fe 2 1 1 2700 1 2 3 6",2700);
+        assert!(replacement.snapshot(2700).is_some());
+    }
     #[test]fn impossible_vram_shrink_does_not_refresh_or_replace_over_budget(){
         let s=Session::default();
         s.record("VRFUSION_STAGE_OWNER_V1 ff 2",100);
@@ -450,7 +518,8 @@ mod tests{
         s.record(good,200); // producer clock, NOT pipe receipt
         let original=VramSnapshot{pressure:VramPressure::High,usage_pm:950,shrink_pm:220,suggest_lower_scale:true,suppress_net_blame:true,emitted:100};
         assert_eq!(s.vram_snapshot(200),Some(original));
-        assert!(s.vram_snapshot(99).is_none());
+        // Host clock regression is now a separate terminal video lifetime
+        // test, rather than a harmless nonmonotone read within this fixture.
         for bad in [
             good,
             "VRFUSION_VRAM_V2 ff 2 1 250 normal 100 0 0 0 END_VRAM",

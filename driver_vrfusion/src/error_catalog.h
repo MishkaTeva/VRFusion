@@ -47,12 +47,16 @@ enum class DiagnosticCode : uint16_t {
     SKIPPED_ACTIVE_SESSION = 109,
     ADB_SELECTED_UNAVAILABLE = 110,
     ADB_SELECTION_AMBIGUOUS = 111,
+    WINDOWS_SLEEP_BIAS = 112,
+    WINDOWS_POWER_CLOCK_UNKNOWN = 113,
     NO_NVIDIA_ADAPTER = 200,
     ADAPTER_LUID_MISMATCH = 201,
     DEVICE_REMOVED = 202,
     NVENC_INIT_FAILED = 203,
     DECODER_CONFIG_FAILED = 204,
     COLOR_MODE_REVOKED = 205,
+    VIDEO_PEER_READY_REJECTED = 206,
+    VIDEO_PEER_READY_TIMEOUT = 207,
     LEASE_PIPE_REJECTED = 300,
     CAPTURE_BUSY_TIMEOUT = 301,
     CAPTURE_UNCERTAIN_QUARANTINE = 302,
@@ -72,7 +76,7 @@ struct DiagnosticEntry {
     DiagnosticCapabilityImpact impact;
 };
 
-inline constexpr std::array<DiagnosticEntry, 26> kDiagnosticCatalog = {{
+inline constexpr std::array<DiagnosticEntry, 30> kDiagnosticCatalog = {{
     { DiagnosticCode::UNKNOWN, "UNKNOWN", DiagnosticSeverity::Error, DiagnosticOrigin::Unknown, DiagnosticRetryClass::UserAction, "diag.remediation.unknown", DiagnosticCapabilityImpact::Unknown },
     { DiagnosticCode::ACK_TIMEOUT, "ACK_TIMEOUT", DiagnosticSeverity::Warn, DiagnosticOrigin::TransportControl, DiagnosticRetryClass::Backoff, "diag.remediation.ack_timeout", DiagnosticCapabilityImpact::Unknown },
     { DiagnosticCode::LEASE_EXPIRED, "LEASE_EXPIRED", DiagnosticSeverity::Warn, DiagnosticOrigin::TransportControl, DiagnosticRetryClass::Backoff, "diag.remediation.lease_expired", DiagnosticCapabilityImpact::Unknown },
@@ -86,12 +90,16 @@ inline constexpr std::array<DiagnosticEntry, 26> kDiagnosticCatalog = {{
     { DiagnosticCode::SKIPPED_ACTIVE_SESSION, "SKIPPED_ACTIVE_SESSION", DiagnosticSeverity::Info, DiagnosticOrigin::TransportControl, DiagnosticRetryClass::UserAction, "diag.remediation.skipped_active_session", DiagnosticCapabilityImpact::None },
     { DiagnosticCode::ADB_SELECTED_UNAVAILABLE, "ADB_SELECTED_UNAVAILABLE", DiagnosticSeverity::Warn, DiagnosticOrigin::TransportControl, DiagnosticRetryClass::UserAction, "diag.remediation.adb_selected_unavailable", DiagnosticCapabilityImpact::Unknown },
     { DiagnosticCode::ADB_SELECTION_AMBIGUOUS, "ADB_SELECTION_AMBIGUOUS", DiagnosticSeverity::Warn, DiagnosticOrigin::TransportControl, DiagnosticRetryClass::UserAction, "diag.remediation.adb_selection_ambiguous", DiagnosticCapabilityImpact::Unknown },
+    { DiagnosticCode::WINDOWS_SLEEP_BIAS, "WINDOWS_SLEEP_BIAS", DiagnosticSeverity::Error, DiagnosticOrigin::TransportControl, DiagnosticRetryClass::UserAction, "diag.remediation.windows_sleep_bias", DiagnosticCapabilityImpact::SessionStopped },
+    { DiagnosticCode::WINDOWS_POWER_CLOCK_UNKNOWN, "WINDOWS_POWER_CLOCK_UNKNOWN", DiagnosticSeverity::Error, DiagnosticOrigin::TransportControl, DiagnosticRetryClass::UserAction, "diag.remediation.windows_power_clock_unknown", DiagnosticCapabilityImpact::SessionStopped },
     { DiagnosticCode::NO_NVIDIA_ADAPTER, "NO_NVIDIA_ADAPTER", DiagnosticSeverity::Error, DiagnosticOrigin::VideoPipeline, DiagnosticRetryClass::UserAction, "diag.remediation.no_nvidia_adapter", DiagnosticCapabilityImpact::DegradedVideo },
     { DiagnosticCode::ADAPTER_LUID_MISMATCH, "ADAPTER_LUID_MISMATCH", DiagnosticSeverity::Error, DiagnosticOrigin::VideoPipeline, DiagnosticRetryClass::UserAction, "diag.remediation.adapter_luid_mismatch", DiagnosticCapabilityImpact::DegradedVideo },
     { DiagnosticCode::DEVICE_REMOVED, "DEVICE_REMOVED", DiagnosticSeverity::Critical, DiagnosticOrigin::VideoPipeline, DiagnosticRetryClass::Backoff, "diag.remediation.device_removed", DiagnosticCapabilityImpact::SessionStopped },
     { DiagnosticCode::NVENC_INIT_FAILED, "NVENC_INIT_FAILED", DiagnosticSeverity::Error, DiagnosticOrigin::VideoPipeline, DiagnosticRetryClass::Backoff, "diag.remediation.nvenc_init_failed", DiagnosticCapabilityImpact::DegradedVideo },
     { DiagnosticCode::DECODER_CONFIG_FAILED, "DECODER_CONFIG_FAILED", DiagnosticSeverity::Error, DiagnosticOrigin::VideoPipeline, DiagnosticRetryClass::UserAction, "diag.remediation.decoder_config_failed", DiagnosticCapabilityImpact::DegradedVideo },
     { DiagnosticCode::COLOR_MODE_REVOKED, "COLOR_MODE_REVOKED", DiagnosticSeverity::Warn, DiagnosticOrigin::VideoPipeline, DiagnosticRetryClass::UserAction, "diag.remediation.color_mode_revoked", DiagnosticCapabilityImpact::DegradedVideo },
+    { DiagnosticCode::VIDEO_PEER_READY_REJECTED, "VIDEO_PEER_READY_REJECTED", DiagnosticSeverity::Error, DiagnosticOrigin::VideoPipeline, DiagnosticRetryClass::UserAction, "diag.remediation.video_peer_ready_rejected", DiagnosticCapabilityImpact::SessionStopped },
+    { DiagnosticCode::VIDEO_PEER_READY_TIMEOUT, "VIDEO_PEER_READY_TIMEOUT", DiagnosticSeverity::Error, DiagnosticOrigin::VideoPipeline, DiagnosticRetryClass::UserAction, "diag.remediation.video_peer_ready_timeout", DiagnosticCapabilityImpact::SessionStopped },
     { DiagnosticCode::LEASE_PIPE_REJECTED, "LEASE_PIPE_REJECTED", DiagnosticSeverity::Warn, DiagnosticOrigin::AudioPipeline, DiagnosticRetryClass::None, "diag.remediation.lease_pipe_rejected", DiagnosticCapabilityImpact::DegradedAudio },
     { DiagnosticCode::CAPTURE_BUSY_TIMEOUT, "CAPTURE_BUSY_TIMEOUT", DiagnosticSeverity::Warn, DiagnosticOrigin::AudioPipeline, DiagnosticRetryClass::Backoff, "diag.remediation.capture_busy_timeout", DiagnosticCapabilityImpact::DegradedAudio },
     { DiagnosticCode::CAPTURE_UNCERTAIN_QUARANTINE, "CAPTURE_UNCERTAIN_QUARANTINE", DiagnosticSeverity::Error, DiagnosticOrigin::AudioPipeline, DiagnosticRetryClass::UserAction, "diag.remediation.capture_uncertain_quarantine", DiagnosticCapabilityImpact::DegradedAudio },

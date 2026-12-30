@@ -356,6 +356,30 @@ static void testHmdWorldAlignment() {
     assert(near(e5Rev2.vecVelocity[0],lever.x));
     assert(near(e5Rev2.vecVelocity[1],lever.y));
     assert(near(e5Rev2.vecVelocity[2],lever.z));
+    // Actual GetPose path: a regressing poll or conflicting camera receipt
+    // must not become eligible again when the clock catches up. The HMD
+    // gyro lever-arm remains independent and poseTimeOffset is unchanged.
+    const auto acceptedSample=fixtureTickMs;
+    const auto e5Generation=g_kinectTiltMailbox.StableGeneration();
+    h.UpdatePosition(h.m_px,h.m_py,h.m_pz,{-1.0f,0.0f,0.0f},acceptedSample,e5Generation);
+    fixtureTickMs=acceptedSample+20;
+    auto freshE5=h.GetPose();
+    assert(freshE5.vecPosition[0]<h.m_px-0.01 && freshE5.poseTimeOffset==0.0);
+    fixtureTickMs=acceptedSample+10;
+    auto rolledE5=h.GetPose();
+    assert(near(rolledE5.vecPosition[0],h.m_px) && near(rolledE5.vecVelocity[0],lever.x));
+    fixtureTickMs=acceptedSample+25;
+    auto sameE5=h.GetPose();
+    assert(near(sameE5.vecPosition[0],h.m_px) && near(sameE5.vecVelocity[0],lever.x));
+    h.UpdatePosition(h.m_px,h.m_py,h.m_pz,{-1.0f,0.0f,0.0f},acceptedSample+1,e5Generation);
+    assert(h.GetPose().vecPosition[0]<h.m_px-0.01);
+    h.UpdatePosition(h.m_px,h.m_py,h.m_pz,{-0.9f,0.0f,0.0f},acceptedSample+1,e5Generation);
+    auto conflictE5=h.GetPose();
+    assert(near(conflictE5.vecPosition[0],h.m_px)&&near(conflictE5.vecVelocity[0],lever.x));
+    h.UpdatePosition(h.m_px,h.m_py,h.m_pz,{-1.0f,0.0f,0.0f},acceptedSample+1,e5Generation);
+    assert(near(h.GetPose().vecPosition[0],h.m_px));
+    h.UpdatePosition(h.m_px,h.m_py,h.m_pz,{-1.0f,0.0f,0.0f},acceptedSample+2,e5Generation);
+    assert(h.GetPose().vecPosition[0]<h.m_px-0.01);
     g_optInLatencyAlign=false;g_neckOffsetMeters=.09f;
     fixtureTickMs=h.m_headVelocityMs-30;
     h.HoldHeadVelocity();
@@ -3107,6 +3131,10 @@ class DriverPoseTests(unittest.TestCase):
         self.assertLess(receiver.index("sessionLock(g_imuSessionMutex)"),receiver.index("if (!accepted)"))
         self.assertLess(receiver.index("if (!accepted)"),receiver.index("g_lastImuPacketTime.store(receivedMs)"))
         self.assertIn("g_padRoute.Lose(routePoll)",gamepad)
+        self.assertLess(gamepad.index("const uint64_t routeStamp=GetTickCount64()"),gamepad.index("XInputGetState("))
+        self.assertEqual(gamepad.count("PadRoute::ReadWindowCurrent(routeStamp,GetTickCount64())"),2)
+        self.assertLess(gamepad.index("PadRoute::ReadWindowCurrent(routeStamp,GetTickCount64())"),gamepad.index("g_padRoute.PrepareObservation(routePoll"))
+        self.assertLess(gamepad.rindex("PadRoute::ReadWindowCurrent(routeStamp,GetTickCount64())"),gamepad.index("g_padRoute.Observe(routePoll"))
         self.assertIn("g_padRoute.PrepareObservation(routePoll",gamepad)
         self.assertIn("g_padRoute.Observe(routePoll",gamepad)
         self.assertIn("g_padRoute.Request(dispatch.ints[0])",command)
@@ -3119,7 +3147,7 @@ class DriverPoseTests(unittest.TestCase):
                         "g_hapticLeftEndMs.store(0)", "g_hapticRightEndMs.store(0)"):
             self.assertIn(cleared,haptic_clear)
         self.assertLess(gamepad.index("observedLoss=true"),gamepad.index(haptic_clear))
-        gate = gamepad.index("if(g_running&&g_padRoute.Current(routePoll))")
+        gate = gamepad.index("if(g_running&&g_padRoute.Current(routePoll)&&\n                vrfusion::PadRoute::ReadWindowCurrent(routeStamp,GetTickCount64()))")
         self.assertLess(gamepad.index("NewOpaqueDriverEpoch()"),gate)
         self.assertLess(gate,gamepad.index("g_activePadSlot.store(foundSlot)"))
         self.assertLess(gamepad.index("g_activePadSlot.store(foundSlot)"),gamepad.index("PublishGamepadInputs(neutral,-1,false,&mapping)"))
@@ -3298,6 +3326,10 @@ class DriverPoseTests(unittest.TestCase):
         self.assertLess(capture.index("tiltBeforeFrame"),capture.index("SafeGetSkeletonFrame("))
         self.assertLess(capture.index("SafeGetSkeletonFrame("),capture.index("tiltAtReceipt"))
         velocity = section("std::optional<uint64_t> velocityTiltGeneration;", "bool ctrlLeftInferred")
+        self.assertLess(capture.index("SafeGetSkeletonFrame("),capture.index("alignmentFrames.Observe("))
+        self.assertLess(capture.index("alignmentFrames.Observe("),capture.index("rawConfidenceFrame=frame"))
+        self.assertIn("frame.liTimeStamp.QuadPart>0",capture)
+        self.assertIn("alignmentFrameCurrent && tiltBeforeFrame",velocity)
         self.assertIn("tiltBeforeFrame == tiltAtReceipt",velocity)
         self.assertIn("headMotionTiltGeneration != velocityTiltGeneration",velocity)
         self.assertIn("!alignOptIn || velocityTiltGeneration.has_value()",velocity)

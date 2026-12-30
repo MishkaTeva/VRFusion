@@ -35,8 +35,13 @@ pub(super) struct Snapshot{
     binding_evidence:BindingEvidence,
 }
 impl Snapshot{
+    #[cfg(test)]
     pub fn capture(outcome:Option<&Outcome>,driver:Option<DriverSample>,stages:Option<&stage_telemetry::Session>,
         decoder:Option<DecoderActivity>,rotation_source:Option<RotationSource>,now:Instant,pc_ticks:u64)->Self{
+        Self::capture_with_clock(outcome,driver,stages,decoder,rotation_source,now,||pc_ticks)
+    }
+    pub(super) fn capture_with_clock(outcome:Option<&Outcome>,driver:Option<DriverSample>,stages:Option<&stage_telemetry::Session>,
+        decoder:Option<DecoderActivity>,rotation_source:Option<RotationSource>,now:Instant,pc_clock:impl FnOnce()->u64)->Self{
         let session=outcome.map(|o|SessionSummary{operation:o.operation,status:o.status,code:o.diagnostic});
         let owned=session.is_some_and(|s|s.operation==Operation::Start&&s.status==Status::Started)&&
             stages.is_some_and(|s|s.ended().is_none());
@@ -44,7 +49,7 @@ impl Snapshot{
         let publication_rate_millifps=rate.filter(|v|v.is_finite()&&(0.0..=240.0).contains(v))
             .map(|v|(v*1000.0).round() as u32);
         let mut stage=if owned&&path==Some(FrameDeliveryPath::NativeGpu){
-            stages.and_then(|s|s.snapshot(pc_ticks)).filter(|s|(1..=128).contains(&s.count)&&
+            stages.and_then(|s|s.snapshot_with_clock(pc_clock)).filter(|s|(1..=128).contains(&s.count)&&
                 s.us.iter().all(|v|*v<=10_000_000)&&s.us[..3].iter().all(|v|*v<=s.us[3]))
         }else{None};
         let mut decoder=decoder.filter(|d|owned&&d.fresh_at(now));
@@ -406,6 +411,20 @@ mod tests{
         let out=Snapshot::capture(Some(&failed),None,None,None,None,now,100).json();
         assert!(out.contains("\"diagnostic\":{\"id\":100,\"symbol\":\"ACK_TIMEOUT\"}"));
         assert!(!out.contains("secret raw output"));
+    }
+    #[test]fn diagnostic_copy_cannot_revive_retired_native_stage_on_clock_rollback(){
+        let now=Instant::now();let owner=stage_telemetry::Session::default();
+        let outcome=Outcome{operation:Operation::Start,status:Status::Started,detail:"private raw message".into(),diagnostic:None};
+        let driver=DriverSample::parse("GPU_NATIVE_ACTIVE=1;GPU_NATIVE_SCENE_FPS_MILLI=60000;GPU_NATIVE_AGE_MS=0",now);
+        owner.record("VRFUSION_STAGE_OWNER_V1 ff 2",100);
+        owner.record("VRFUSION_STAGE_V1 ff 2 1 1 100 1 2 3 6",100);
+        let copy=|clock|Snapshot::capture_with_clock(Some(&outcome),Some(driver),Some(&owner),None,None,now,||clock).json();
+        assert!(copy(100).contains("\"owned_native_stages\":{\"samples\":1"));
+        assert!(copy(2600).contains("\"owned_native_stages\":null"));
+        let rollback=copy(101);
+        assert!(rollback.contains("\"owned_native_stages\":null"));
+        assert!(rollback.contains("\"delivery_path\":\"native_gpu\""));
+        assert!(!rollback.contains("private raw message"));
     }
     #[test]fn adapter_failure_is_fixed_enum_and_owned_independent_of_path(){
         let now=Instant::now();

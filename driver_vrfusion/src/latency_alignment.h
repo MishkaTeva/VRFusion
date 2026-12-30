@@ -48,44 +48,66 @@ inline bool AlignFinite(const AlignVec3& v) noexcept {
     return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
 }
 
+// Raw SDK source time and PC receipt are independent monotonic domains.
+// A duplicate SDK frame cannot be made new by a later PC receipt. An owned
+// sensor acquisition thread has its own instance; mapping/body/tilt changes
+// retire motion but do not reset this source high-water fence.
+class KinectAlignmentFrameFence {
+public:
+    bool Observe(uint64_t source,uint64_t receipt) noexcept {
+        const bool current=source!=0 && receipt!=0 && source>highestSource_ && receipt>highestReceipt_;
+        if(source>highestSource_) highestSource_=source;
+        if(receipt>highestReceipt_) highestReceipt_=receipt;
+        return current;
+    }
+private:
+    uint64_t highestSource_=0,highestReceipt_=0;
+};
+
 class KinectLatencyAligner {
 public:
     static constexpr double kMaxValidSpeedMS = 4.5;
     static constexpr double kStopSpeedMS = 0.08;
     static constexpr uint64_t kMaxFreshAgeMs = 100;
 
+    // Explicit owner/coordinate-generation reset, never a response to a
+    // regressing poll or an invalid observation within that generation.
     void Reset() noexcept {
         hasPrevVel_ = false;
+        hasSample_ = false;
+        hasPoll_ = false;
         suppressSample_ = false;
-        prevVel_ = {};
+        lastSampleMs_ = lastPollMs_ = 0;
+        prevVel_ = lastPosition_ = lastVelocity_ = {};
     }
 
     LatencyAlignOutput Align(const LatencyAlignInput& in) noexcept {
         LatencyAlignOutput out{};
-        if (!AlignFinite(in.position)) {
+        if (AlignFinite(in.position)) out.alignedPosition = in.position;
+        if (!in.enabled) {
             Reset();
             return out;
         }
-        out.alignedPosition = in.position;
-
-        if (!in.enabled || !in.freshKinect || in.tiltMoving || in.mappingChanged) {
-            Reset();
+        // A regressing poll must not make an already stale observation appear
+        // younger. Retire the sample without lowering either high-water mark.
+        if (hasPoll_ && in.nowMs < lastPollMs_) {
+            SuppressThrough(in.sampleTimeMs);
             return out;
         }
-        if (!AlignFinite(in.velocityWorld) ||
+        hasPoll_ = true;
+        lastPollMs_ = in.nowMs;
+        if (!AlignFinite(in.position) || !in.freshKinect || in.tiltMoving || in.mappingChanged ||
+            !AlignFinite(in.velocityWorld) ||
             !std::isfinite(in.maxLeadMs) || in.maxLeadMs <= 0.0 ||
             !std::isfinite(in.maxShiftM) || in.maxShiftM <= 0.0 ||
-            !std::isfinite(in.decayTauMs) || in.decayTauMs <= 0.0) {
-            Reset();
-            return out;
-        }
-        if (in.nowMs < in.sampleTimeMs) {
-            Reset();
+            !std::isfinite(in.decayTauMs) || in.decayTauMs <= 0.0 ||
+            in.sampleTimeMs == 0 || in.nowMs < in.sampleTimeMs) {
+            SuppressThrough(in.sampleTimeMs);
             return out;
         }
         const uint64_t ageMs = in.nowMs - in.sampleTimeMs;
         if (ageMs > kMaxFreshAgeMs) {
-            Reset();
+            SuppressThrough(in.sampleTimeMs);
             return out;
         }
 
@@ -93,39 +115,47 @@ public:
                                        in.velocityWorld.y * in.velocityWorld.y +
                                        in.velocityWorld.z * in.velocityWorld.z);
         if (!std::isfinite(speed) || speed > kMaxValidSpeedMS) {
-            Reset();
+            SuppressThrough(in.sampleTimeMs);
             return out;
         }
 
-        // GetPose may poll the same camera frame many times. A reversal stays
-        // suppressed for that entire sample, even as its age increases.
-        if (hasPrevVel_ && in.sampleTimeMs < lastSampleMs_) {
-            Reset();
-            lastSampleMs_ = in.sampleTimeMs;
-            suppressSample_ = true;
+        // Repeated GetPose calls may change age, but an identical camera time
+        // must never silently acquire different measured position/velocity.
+        if (hasSample_ && in.sampleTimeMs < lastSampleMs_) {
+            SuppressThrough(in.sampleTimeMs);
             return out;
         }
-        if (suppressSample_ && in.sampleTimeMs == lastSampleMs_) return out;
-        lastSampleMs_ = in.sampleTimeMs;
-        suppressSample_ = false;
-
-        // Step-stop / sharp reversal guard: if velocity opposes previous direction
-        // or dropped below threshold, do not extrapolate past the stop point.
-        if (hasPrevVel_) {
-            const double prevSpeed = std::sqrt(prevVel_.x * prevVel_.x +
-                                               prevVel_.y * prevVel_.y +
-                                               prevVel_.z * prevVel_.z);
-            const double dot = prevVel_.x * in.velocityWorld.x +
-                               prevVel_.y * in.velocityWorld.y +
-                               prevVel_.z * in.velocityWorld.z;
-            if (prevSpeed > 0.25 && (speed < kStopSpeedMS || dot < 0.0)) {
-                prevVel_ = in.velocityWorld;
-                suppressSample_ = true;
+        if (hasSample_ && in.sampleTimeMs == lastSampleMs_) {
+            if (suppressSample_) return out;
+            if (!SameVector(in.position,lastPosition_) || !SameVector(in.velocityWorld,lastVelocity_)) {
+                SuppressThrough(in.sampleTimeMs);
                 return out;
             }
+        } else {
+            hasSample_ = true;
+            lastSampleMs_ = in.sampleTimeMs;
+            lastPosition_ = in.position;
+            lastVelocity_ = in.velocityWorld;
+            suppressSample_ = false;
+
+            // Step-stop / sharp reversal guard: do not extrapolate past the
+            // stop point. Keep the veto for every poll of this same sample.
+            if (hasPrevVel_) {
+                const double prevSpeed = std::sqrt(prevVel_.x * prevVel_.x +
+                                                   prevVel_.y * prevVel_.y +
+                                                   prevVel_.z * prevVel_.z);
+                const double dot = prevVel_.x * in.velocityWorld.x +
+                                   prevVel_.y * in.velocityWorld.y +
+                                   prevVel_.z * in.velocityWorld.z;
+                if (prevSpeed > 0.25 && (speed < kStopSpeedMS || dot < 0.0)) {
+                    prevVel_ = in.velocityWorld;
+                    suppressSample_ = true;
+                    return out;
+                }
+            }
+            prevVel_ = in.velocityWorld;
+            hasPrevVel_ = true;
         }
-        prevVel_ = in.velocityWorld;
-        hasPrevVel_ = true;
 
         if (ageMs == 0 || speed < kStopSpeedMS) {
             out.residualVelocityForOpenVr = in.velocityWorld;
@@ -171,10 +201,27 @@ public:
     }
 
 private:
+    static bool SameVector(const AlignVec3& a,const AlignVec3& b) noexcept {
+        return a.x==b.x && a.y==b.y && a.z==b.z;
+    }
+    void SuppressThrough(uint64_t sampleMs) noexcept {
+        if (sampleMs != 0 && (!hasSample_ || sampleMs > lastSampleMs_)) {
+            hasSample_ = true;
+            lastSampleMs_ = sampleMs;
+        }
+        suppressSample_ = hasSample_;
+        hasPrevVel_ = false;
+        prevVel_ = {};
+    }
     bool hasPrevVel_ = false;
+    bool hasSample_ = false;
+    bool hasPoll_ = false;
     bool suppressSample_ = false;
     uint64_t lastSampleMs_ = 0;
+    uint64_t lastPollMs_ = 0;
     AlignVec3 prevVel_{};
+    AlignVec3 lastPosition_{};
+    AlignVec3 lastVelocity_{};
 };
 
 } // namespace vrfusion

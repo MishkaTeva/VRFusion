@@ -43,6 +43,11 @@ inline std::string FormatPadRouteMap(const PadRouteCommand& request,bool applied
 class PadRoute {
 public:
     static constexpr uint64_t kMaxAgeMs=250;
+    // Conservative host read bracket, not XInput hardware capture time.
+    // Strict at the deadline, matching the desktop receipt's usable lifetime.
+    static constexpr bool ReadWindowCurrent(uint64_t started,uint64_t checked) noexcept {
+        return checked>=started && checked-started<kMaxAgeMs;
+    }
     struct Poll {uint64_t generation;int req;};
     Poll BeginPoll() const {return {generation_,req_};}
     void Reset(int req) {req_=req;++generation_;Clear();}

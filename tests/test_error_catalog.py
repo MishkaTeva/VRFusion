@@ -29,7 +29,7 @@ class ErrorCatalogTests(unittest.TestCase):
         self.assertIs(type(data["schema_version"]), int)
         self.assertEqual(data["schema_version"], 1)
         entries = data["entries"]
-        self.assertEqual(len(entries), 26)
+        self.assertEqual(len(entries), 30)
 
         seen_ids, seen_syms, seen_keys = set(), set(), set()
         for e in entries:
@@ -76,9 +76,11 @@ class ErrorCatalogTests(unittest.TestCase):
             "RESOURCE_BUSY": 107, "OWNERSHIP_UNKNOWN": 108,
             "SKIPPED_ACTIVE_SESSION": 109,
             "ADB_SELECTED_UNAVAILABLE": 110, "ADB_SELECTION_AMBIGUOUS": 111,
+            "WINDOWS_SLEEP_BIAS": 112, "WINDOWS_POWER_CLOCK_UNKNOWN": 113,
             "NO_NVIDIA_ADAPTER": 200, "ADAPTER_LUID_MISMATCH": 201,
             "DEVICE_REMOVED": 202, "NVENC_INIT_FAILED": 203,
             "DECODER_CONFIG_FAILED": 204, "COLOR_MODE_REVOKED": 205,
+            "VIDEO_PEER_READY_REJECTED": 206, "VIDEO_PEER_READY_TIMEOUT": 207,
             "LEASE_PIPE_REJECTED": 300, "CAPTURE_BUSY_TIMEOUT": 301,
             "CAPTURE_UNCERTAIN_QUARANTINE": 302, "MIC_PERMISSION_OR_FGS_DENIED": 303,
             "IMU_SESSION_UNBOUND": 400, "KINECT_UNAVAILABLE": 401,
@@ -147,7 +149,7 @@ int main() {
     static_assert(LookupDiagnosticErrorChecked(100, 0).code == DiagnosticCode::UNKNOWN);
     static_assert(LookupDiagnosticErrorChecked(100, 2).code == DiagnosticCode::UNKNOWN);
     static_assert(LookupDiagnosticErrorChecked(100, 1).code == DiagnosticCode::ACK_TIMEOUT);
-    // Verify all 26 catalog entries round-trip through checked lookup.
+    // Verify all 30 catalog entries round-trip through checked lookup.
     for (const auto& entry : kDiagnosticCatalog) {
         const auto id = static_cast<int64_t>(static_cast<uint16_t>(entry.code));
         const auto& found = LookupDiagnosticErrorChecked(id, kDiagnosticSchemaVersion);

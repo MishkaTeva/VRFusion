@@ -455,7 +455,7 @@ impl Log {
                 if stage_telemetry::audio_clock_namespace(line){
                     stages.record_audio_clock_with_clock(*stdout,line,*terminated,*oversized,now);
                 }else if *stdout&&*terminated&&!*oversized&&!has_diagnostic_namespace(line.as_bytes()){
-                    stages.record(line,now());
+                    stages.record_with_clock(line,now);
                 }
             }
         }
@@ -1009,11 +1009,14 @@ exit 0
             format!("VRFUSION_DIAG_V1 {nonce} STOP 107\n"),
             format!("VRFUSION_DIAG_V1 {nonce} START 205\n"),
             format!("VRFUSION_DIAG_V1 {nonce} START 0202\n"),
+            format!("VRFUSION_DIAG_V1 {nonce} START 0112\n"),
+            format!("VRFUSION_DIAG_V1 {nonce} START 0207\n"),
+            format!("VRFUSION_DIAG_V1 {nonce} START 208\n"),
             format!("VRFUSION_DIAG_V1 {} START 107\n","a".repeat(32)),
             format!("{valid}{}\n","x".repeat(LOG_LIMIT)),
             format!("VRFUSION_DIAG_V1 {nonce} START 107\u{fffd}\n"),
         ]{assert_eq!(check(bad.as_bytes(),true,Some(7),true),None);}
-        for (id,code) in [("100",Code::AckTimeout),("110",Code::AdbSelectedUnavailable),("111",Code::AdbSelectionAmbiguous),("202",Code::DeviceRemoved)]{
+        for (id,code) in [("100",Code::AckTimeout),("110",Code::AdbSelectedUnavailable),("111",Code::AdbSelectionAmbiguous),("202",Code::DeviceRemoved),("112",Code::WindowsSleepBias),("113",Code::WindowsPowerClockUnknown),("206",Code::VideoPeerReadyRejected),("207",Code::VideoPeerReadyTimeout)]{
             let line=format!("VRFUSION_DIAG_V1 {nonce} START {id}\n");
             assert_eq!(check(line.as_bytes(),true,Some(2),true),Some(code));
         }

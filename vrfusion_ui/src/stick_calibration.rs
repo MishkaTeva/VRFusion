@@ -117,6 +117,14 @@ pub(crate) const MAX_TRANSITION_SAMPLES: usize = 256;
 pub(crate) const MAX_SAMPLES: usize = MAX_IDLE_SAMPLES + 2 * MAX_SWEEP_SAMPLES + 2 * MAX_TRANSITION_SAMPLES;
 const BINS: usize = 16;
 pub(crate) const MAX_GAP_MS: u64 = 200;
+// A diagnostic raw observation is only as fresh as the start of its local
+// native read. This is a conservative receipt bracket, not hardware time.
+pub(crate) fn observation_window_current(started: std::time::Instant, received: std::time::Instant,
+    checked: std::time::Instant) -> bool {
+    started <= received && received <= checked && checked.checked_duration_since(started)
+        .is_some_and(|age| age <= std::time::Duration::from_millis(MAX_GAP_MS))
+}
+
 pub(crate) const MIN_IDLE_MS: u64 = 2000;
 pub(crate) const MAX_IDLE_MS: u64 = 5000;
 pub(crate) const MIN_SWEEP_MS: u64 = 1500;

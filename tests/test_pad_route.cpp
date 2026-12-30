@@ -8,6 +8,13 @@ int main() {
     constexpr auto b="22222222222222222222222222222222";
     constexpr auto c="33333333333333333333333333333333";
     constexpr auto n="1234567890abcdef";
+    static_assert(PadRoute::ReadWindowCurrent(100,100));
+    static_assert(PadRoute::ReadWindowCurrent(100,349));
+    static_assert(!PadRoute::ReadWindowCurrent(100,350));
+    static_assert(!PadRoute::ReadWindowCurrent(100,99));
+    static_assert(PadRoute::ReadWindowCurrent(UINT64_MAX-249,UINT64_MAX));
+    static_assert(!PadRoute::ReadWindowCurrent(UINT64_MAX-250,UINT64_MAX));
+    static_assert(!PadRoute::ReadWindowCurrent(UINT64_MAX,0));
     PadRoute r;
     r.Reset(-1);
     auto poll=r.BeginPoll();

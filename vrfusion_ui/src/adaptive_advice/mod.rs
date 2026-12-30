@@ -367,6 +367,12 @@ mod tests {
         assert!(matches!(view(&mut card, &s, true, 2500), Text::AdviceStale));
         let s = owner();
         assert!(matches!(view(&mut card, &s, true, 99), Text::AdviceStale));
+        // A genuine host-clock regression retires the whole old launcher's
+        // video advice lifetime, including subsequent valid producer data.
+        s.record("VRFUSION_VRAM_V2 ff 2 2 201 normal 100 0 0 0 END_VRAM", 201);
+        assert!(matches!(view(&mut card, &s, true, 202), Text::AdviceStale));
+        // An independently owned launcher can still prove new evidence.
+        let s = owner();
         s.record("VRFUSION_VRAM_V2 ff 2 1 110 normal 100 0 0 0 END_VRAM", 200);
         assert!(matches!(
             view(&mut card, &s, true, 200),

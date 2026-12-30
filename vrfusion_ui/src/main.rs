@@ -983,6 +983,7 @@ struct StickScope {
 struct StickPoll {
     raw: Option<xinput::LocalPad>,
     scope: Option<StickScope>,
+    started_at: Instant, // conservative beginning of native observation
     at: Instant, // immediate native-poll return, not later validation
     checked_at: Instant,
 }
@@ -2087,6 +2088,10 @@ impl VRFusionApp {
             Code::ResourceBusy=>(Text::TroubleshootingBusyObserved,Text::TroubleshootingBusyUnknown,Text::TroubleshootingBusyCheck),
             Code::AdbSelectedUnavailable=>(Text::TroubleshootingAdbMissingObserved,Text::TroubleshootingAdbMissingUnknown,Text::TroubleshootingAdbMissingCheck),
             Code::AdbSelectionAmbiguous=>(Text::TroubleshootingAdbAmbiguousObserved,Text::TroubleshootingAdbAmbiguousUnknown,Text::TroubleshootingAdbAmbiguousCheck),
+            Code::WindowsSleepBias=>(Text::TroubleshootingSleepBiasObserved,Text::TroubleshootingSleepBiasUnknown,Text::TroubleshootingSleepBiasCheck),
+            Code::WindowsPowerClockUnknown=>(Text::TroubleshootingPowerClockObserved,Text::TroubleshootingPowerClockUnknown,Text::TroubleshootingPowerClockCheck),
+            Code::VideoPeerReadyRejected=>(Text::TroubleshootingPeerRejectedObserved,Text::TroubleshootingPeerRejectedUnknown,Text::TroubleshootingPeerRejectedCheck),
+            Code::VideoPeerReadyTimeout=>(Text::TroubleshootingPeerTimeoutObserved,Text::TroubleshootingPeerTimeoutUnknown,Text::TroubleshootingPeerTimeoutCheck),
             _=>return,
         };
         Self::card(ui,Text::TroubleshootingTitle.get(en),|ui|{
@@ -2172,9 +2177,9 @@ impl VRFusionApp {
         // mutex. A later validation delay must not shorten a sample gap.
         let at=clock();
         let (checked_at,after_scope)=self.stick_scope_context(st,sample,wizard_enabled,&mut clock);
-        let scope=if before<=at&&at<=checked_at&&before_scope==after_scope&&raw.as_ref().is_some_and(|value|
+        let scope=if stick_calibration::observation_window_current(before,at,checked_at)&&before_scope==after_scope&&raw.as_ref().is_some_and(|value|
             pad_route::proven_raw(driver_current,st.xinput_slot,sample,checked_at,value)){after_scope}else{None};
-        StickPoll{raw,scope,at,checked_at}
+        StickPoll{raw,scope,started_at:before,at,checked_at}
     }
 
     fn stick_time_ms(&self,at:Instant)->Option<u64>{
@@ -2208,7 +2213,8 @@ impl VRFusionApp {
     fn stick_click_scope(&self,st:&AppState,sample:Option<&pad_route::Sample>,poll:&StickPoll,
         enabled:bool,clock:impl FnOnce()->Instant)->(Instant,Option<StickScope>){
         let (at,scope)=self.stick_scope_context(st,sample,enabled,clock);
-        let scope=if at>=poll.checked_at&&scope==poll.scope&&poll.raw.as_ref().is_some_and(|raw|
+        let scope=if at>=poll.checked_at&&stick_calibration::observation_window_current(poll.started_at,poll.at,at)
+            &&scope==poll.scope&&poll.raw.as_ref().is_some_and(|raw|
             pad_route::proven_raw(true,st.xinput_slot,sample,at,raw)){scope}else{None};
         (at,scope)
     }
@@ -3808,8 +3814,8 @@ impl VRFusionApp {
                             shared.driver_binding.map(|(at,ip)|(at,ip.is_some())),clicked_at);
                         (source,decoder,binding,clicked_at)
                     };
-                    diagnostic_snapshot::Snapshot::capture(self.session_outcome.as_ref(),st.driver_sample,
-                        self.owned_stages.as_ref(),copied_decoder,copied_rotation,clicked_at,stage_telemetry::ticks()).with_binding_evidence(copied_binding).json()
+                    diagnostic_snapshot::Snapshot::capture_with_clock(self.session_outcome.as_ref(),st.driver_sample,
+                        self.owned_stages.as_ref(),copied_decoder,copied_rotation,clicked_at,stage_telemetry::ticks).with_binding_evidence(copied_binding).json()
                 });
                 // Start/Stop can change the owner earlier in this same frame.
                 // Recheck the shared revision and current path without adding a sample.
@@ -4002,13 +4008,13 @@ impl VRFusionApp {
                                     Self::metric(ui,if en{"Surface submissions (not display FPS)"}else{"Отправлено в Surface (не FPS дисплея)"},d.submitted.to_string(),Self::INK);
                                 }
                                 if path==Some(FrameDeliveryPath::NativeGpu) {
-                                    let stage=self.owned_stages.as_ref().and_then(|owner|owner.snapshot(stage_telemetry::ticks()));
+                                    let stage=self.owned_stages.as_ref().and_then(|owner|owner.snapshot_with_clock(stage_telemetry::ticks));
                                     if let Some(stage)=stage{
                                         let labels=if en{["Publication → encode entry","Encode entry → lock","Lock → local TCP send","PC total"]}else{["Публикация → начало кодирования","Начало кодирования → lock","Lock → отправка TCP на ПК","Итого на ПК"]};
                                         for (label,us) in labels.into_iter().zip(stage.us){Self::metric(ui,label,format!("{:.2} ms p95",us as f64/1000.0),Self::INK);}
                                         Self::help(ui,&format!("{}: {}",if en{"Scene samples (last report interval; not end-to-end)" }else{"Кадры сцены (последний интервал; не сквозная задержка)"},stage.count));
                                     }
-                                    if let Some(vram)=self.owned_stages.as_ref().and_then(|owner|owner.vram_snapshot(stage_telemetry::ticks())){
+                                    if let Some(vram)=self.owned_stages.as_ref().and_then(|owner|owner.vram_snapshot_with_clock(stage_telemetry::ticks)){
                                         let (label,tone)=match vram.pressure{
                                             stage_telemetry::VramPressure::Normal=>(if en{"Normal"}else{"Норма"},Self::INK),
                                             stage_telemetry::VramPressure::Elevated=>(if en{"Elevated (budget shrink)"}else{"Повышено (сжатие бюджета)"},Self::AMBER),
@@ -5628,6 +5634,33 @@ mod tests {
             assert!(regressed.raw.is_some()&&regressed.scope.is_none());
         }
         app.preview=true;
+    }
+
+    #[test]
+    fn stick_actual_app_bounds_whole_native_read_to_adoption(){
+        use stick_calibration::{Stick,WizardStage,WizardFailure,Phase};
+        for delay in [200,201] {
+            let at=Instant::now();let mut app=offline_test_app(Path::new("synthetic-no-writes"));
+            app.preview=false;app.tab=Tab::Controller;app.stick_clock_origin=at;
+            let (st,sample,start_poll)=stick_test_frame(&mut app,at,[0,0]);
+            let end=at+Duration::from_millis(delay);
+            let mut clocks=[at,end,end].into_iter();
+            let late=app.poll_controller_pad(&st,Some(&sample),true,true,true,|_|start_poll.raw,||clocks.next().unwrap());
+            assert!(late.raw.is_some()); // ordinary display is unchanged
+            assert_eq!(late.scope.is_some(),delay==200);
+            let mut clocks=[at,at+Duration::from_millis(1),at+Duration::from_millis(1)].into_iter();
+            let fresh=app.poll_controller_pad(&st,Some(&sample),true,true,true,|_|start_poll.raw,||clocks.next().unwrap());
+            assert!(fresh.scope.is_some());
+            assert_eq!(app.start_stick_capture(&st,Some(&sample),&fresh,true,Stick::Left,||end),delay==200);
+            if app.stick_active(){app.cancel_stick();}
+            assert!(app.start_stick_capture(&st,Some(&sample),&start_poll,true,Stick::Left,||at));
+            let mut old=fresh;
+            app.tick_stick_capture(&st,Some(&sample),&mut old,true,||end);
+            assert_eq!(app.stick_wizard.stage(),if delay==200{
+                WizardStage::Capturing(Phase::Idle)
+            }else{WizardStage::Failed(WizardFailure::ScopeLost)});
+            app.preview=true;
+        }
     }
 
     #[test]
@@ -7803,6 +7836,10 @@ mod tests {
                 (Code::ResourceBusy,Text::TroubleshootingBusyObserved,Text::TroubleshootingBusyUnknown,Text::TroubleshootingBusyCheck),
                 (Code::AdbSelectedUnavailable,Text::TroubleshootingAdbMissingObserved,Text::TroubleshootingAdbMissingUnknown,Text::TroubleshootingAdbMissingCheck),
                 (Code::AdbSelectionAmbiguous,Text::TroubleshootingAdbAmbiguousObserved,Text::TroubleshootingAdbAmbiguousUnknown,Text::TroubleshootingAdbAmbiguousCheck),
+                (Code::WindowsSleepBias,Text::TroubleshootingSleepBiasObserved,Text::TroubleshootingSleepBiasUnknown,Text::TroubleshootingSleepBiasCheck),
+                (Code::WindowsPowerClockUnknown,Text::TroubleshootingPowerClockObserved,Text::TroubleshootingPowerClockUnknown,Text::TroubleshootingPowerClockCheck),
+                (Code::VideoPeerReadyRejected,Text::TroubleshootingPeerRejectedObserved,Text::TroubleshootingPeerRejectedUnknown,Text::TroubleshootingPeerRejectedCheck),
+                (Code::VideoPeerReadyTimeout,Text::TroubleshootingPeerTimeoutObserved,Text::TroubleshootingPeerTimeoutUnknown,Text::TroubleshootingPeerTimeoutCheck),
             ]{
                 app.session_outcome=Some(failure(code));
                 let out=draw(&mut app,vec![]);

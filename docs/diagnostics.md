@@ -1010,3 +1010,77 @@ support is observed it is not silently downgraded on later missing status
 fields. Host tests use isolated mock transports and a deliberately blocked
 decoder EOF; no actual ADB EOF latency or physical decoder recovery is
 claimed.
+
+### I1: explicit N4/U5 terminal diagnostics
+
+The existing correlated launcher `VRFUSION_DIAG_V1` terminal record has four
+new additive catalog codes: 112 (Windows sleep-clock bias increased), 113
+(power-clock evidence unavailable/regressed), 206 (owned video peer readiness
+refused or invalid), and 207 (prior video peer retirement not confirmed by the
+deadline). The managed clock fence emits 112/113 directly at its typed decision;
+the native path does so only for its previously validated complete owned-child
+stderr pair and failed exit. Neither is GPU removal (202). Code 206 requires a
+refused/invalid readiness observation and 207 a bounded wait without confirmed
+retirement, not proof of a stuck decoder. The terminal marker still requires
+a failed exit, exact nonce, final complete stdout record and no cancellation.
+The UI uses fixed bilingual hints and sanitized IDs; no tokens, endpoints or
+raw errors enter the catalog export. No new automatic recovery is enabled.
+
+### E5: opt-in camera observation high-water fence
+
+The existing opt-in Kinect latency aligner now holds per-lifetime sample and
+poll-time high-water marks. A regressing or invalid poll never makes a retired
+camera sample eligible again. Repeated polls of one timestamp must carry the
+same finite camera position and velocity; changed values, future or stale
+measurements, and clock regression suppress translation compensation and its
+Kinect residual velocity until a strictly newer admissible sample arrives.
+Explicit owner/mapping/tilt generation resets retain their existing meaning.
+The ordinary disabled path, independent IMU lever-arm, poseTimeOffset=0 and
+configured geometric lead limits are unchanged. Synthetic host trajectories
+and the extracted GetPose fixture are not physical motion, measured latency,
+or proof of reduced prediction error in SteamVR.
+The acquisition thread additionally checks independent strictly increasing raw
+SDK source timestamps and PC receipt times before opt-in velocity derivation.
+Duplicate/regressing SDK frames cannot receive a new opt-in velocity receipt;
+base position/legacy paths and the separate B2 diagnostic shadow are unchanged.
+The SDK source value is used only for ordering, never as a common clock or a
+physical capture-time measurement.
+
+### G2: bounded raw controller observation
+
+The optional read-only stick wizard already budgets at most 200 ms between
+observations. Its diagnostic receipt now also expires if more than 200 ms
+elapsed from the beginning of the native read through validation, adoption,
+preview or the explicit Start click, even when the separate 250 ms route
+receipt is still current. The raw sample keeps its original immediate return
+time; no delayed validation restamps it. The ordinary controller display,
+XInput route, driver settings, physical input and persistence are unchanged.
+This is a conservative host observation interval, not controller hardware time.
+
+The route probe independently holds its UI clock high-water mark: an observed
+regression retires its last receipt and any in-flight result while retaining
+the worker slot until completion. A mapping command still uses the original
+route lease deadline; the worker refuses sends before its explicit start or
+at/after expiry, rejects ACKs timestamped before the entered send, and the UI
+never saves a plan on a regressed clock or an ACK outside its start-to-adoption
+interval. Readback remains informational only. No driver protocol or default
+mapping changes; a send already entered at a valid boundary cannot be recalled.
+The native route's quoted age now starts before XInput is entered. A read or
+subsequent epoch-generation step that crosses its original 250 ms host window
+is discarded before status/input/motor ownership is published; the old exact
+route is retired and an observed loss takes the existing neutral rearm path.
+Ordinary in-window mapping/ownership is unchanged. No physical input latency
+or controller identity is inferred from this conservative host bracket.
+
+### A6/T3/J6: native telemetry time-lifetime fence
+
+The owned launcher stage and VRAM observations now share one host monotonic
+clock high-water across encoder generations. An actual regressing read or
+receipt clears and retires the stage/VRAM/advice families for that launcher;
+a CLEAR/epoch change cannot revive the old data. Host clock sampling for
+production records, dashboard reads, and explicit diagnostic copies occurs
+inside the owned state lock, preventing queue/lock ordering from fabricating
+regression. Existing source epoch/sequence and 2.5 s TTL remain unchanged.
+Adapter startup classifications, independent audio capture reports and a new
+launcher owner are separate. No runtime video setting, GPU, clock or power
+state is changed; the result is diagnostic only.

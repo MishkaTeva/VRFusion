@@ -99,6 +99,52 @@ int main() {
         assert(!aligner.Align(in).compensated);
         assert(!aligner.Align(in).compensated);
         ++in.sampleTimeMs;
+        assert(!aligner.Align(in).compensated); // still older than accepted high-water
+        in.sampleTimeMs += 9;
+        assert(!aligner.Align(in).compensated); // equal to retired high-water
+        ++in.sampleTimeMs;
+        assert(aligner.Align(in).compensated);
+    }
+
+    // A retired observation cannot become fresh again by time regression,
+    // and one timestamp cannot silently acquire a new velocity/position.
+    {
+        aligner.Reset();
+        LatencyAlignInput in{};
+        in.enabled=true;in.freshKinect=true;
+        in.sampleTimeMs=2000;in.nowMs=2030;
+        in.position={0.0,1.6,0.0};in.velocityWorld={1.0,0.0,0.0};
+        assert(aligner.Align(in).compensated);
+        in.nowMs=2020;
+        assert(!aligner.Align(in).compensated);
+        in.nowMs=2031;
+        assert(!aligner.Align(in).compensated);
+        in.sampleTimeMs=2032;in.nowMs=2042;
+        assert(aligner.Align(in).compensated);
+        in.velocityWorld.x=1.1;
+        assert(!aligner.Align(in).compensated);
+        in.velocityWorld.x=1.0;
+        assert(!aligner.Align(in).compensated);
+        in.sampleTimeMs=2043;in.nowMs=2055;
+        assert(aligner.Align(in).compensated);
+        in.position.x=0.1;
+        assert(!aligner.Align(in).compensated);
+        in.sampleTimeMs=2056;in.nowMs=2067;
+        assert(aligner.Align(in).compensated);
+        in.nowMs=2200;
+        assert(!aligner.Align(in).compensated);
+        in.nowMs=2070;
+        assert(!aligner.Align(in).compensated);
+        in.sampleTimeMs=2201;in.nowMs=2210;
+        assert(aligner.Align(in).compensated);
+        in.sampleTimeMs=2220;in.nowMs=2215;
+        assert(!aligner.Align(in).compensated);
+        in.nowMs=2225;
+        assert(!aligner.Align(in).compensated);
+        in.sampleTimeMs=2230;in.nowMs=2240;
+        assert(aligner.Align(in).compensated);
+        aligner.Reset(); // explicit coordinate-owner boundary permits new timeline
+        in.sampleTimeMs=1000;in.nowMs=1030;
         assert(aligner.Align(in).compensated);
     }
 
@@ -149,6 +195,7 @@ int main() {
         auto out = aligner.Align(in);
         assert(!out.compensated && out.residualVelocityForOpenVr.x == 0.0);
         in.tiltMoving = !afterSameAngle || afterSameAngle != mailbox.StableGeneration();
+        aligner.Reset(); // the production caller resets on a verified new generation
         assert(aligner.Align(in).compensated);
 
         assert(mailbox.QueueManual(0));
@@ -182,6 +229,23 @@ int main() {
         const auto newIdle=mailbox.StableGeneration();
         assert(mailbox.PublishIdleAngle(mailbox.Claim(),angle,5));
         assert(mailbox.StableGeneration()==newIdle);
+    }
+
+    // Independent source/receipt high-water; zero, duplicates and clock
+    // regression never become current by renewing only the other clock.
+    {
+        KinectAlignmentFrameFence frame;
+        assert(!frame.Observe(0,100));
+        assert(!frame.Observe(1000,100));
+        assert(frame.Observe(1001,101));
+        assert(!frame.Observe(1001,102));
+        assert(!frame.Observe(1002,101));
+        assert(!frame.Observe(1002,103));
+        assert(!frame.Observe(999,104));
+        assert(frame.Observe(1003,105));
+        assert(!frame.Observe(1003,105));
+        KinectAlignmentFrameFence newSensor;
+        assert(newSensor.Observe(1,1));
     }
 
     std::printf("LATENCY_ALIGNMENT_PASS\n");

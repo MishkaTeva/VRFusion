@@ -37,20 +37,36 @@ fn parse_route(text:&str,nonce:&str,requested:i32,started:Instant,received:Insta
     Some(Sample{key:RouteKey{epoch:epoch.into(),requested:req,slot},received,deadline,_mask:mask})
 }
 #[derive(Default)]
-pub(super) struct Probe { pending:Option<Receiver<Option<Sample>>>, latest:Option<Sample>, requested:Option<i32>, next:Option<Instant> }
+pub(super) struct Probe { pending:Option<Receiver<Option<Sample>>>, latest:Option<Sample>, requested:Option<i32>, next:Option<Instant>,
+    high_water:Option<Instant>, pending_retired:bool }
 impl Probe {
     pub(super) fn reset(&mut self){*self=Self::default();}
-    pub(super) fn current(&self,now:Instant,requested:i32)->Option<&Sample>{self.latest.as_ref().filter(|s|s.current(now,requested))}
+    pub(super) fn current(&self,now:Instant,requested:i32)->Option<&Sample>{
+        if self.high_water.is_some_and(|seen|now<seen){return None;}
+        self.latest.as_ref().filter(|s|s.current(now,requested))
+    }
     pub(super) fn tick(&mut self,enabled:bool,requested:i32,now:Instant,port:u16){
         if !enabled{self.reset();return;}
         if self.requested!=Some(requested){self.reset();self.requested=Some(requested);}
+        let regressed=self.high_water.is_some_and(|seen|now<seen);
+        if regressed {
+            self.latest=None;
+            // Keep the worker slot until actual completion, but its result
+            // belongs to the retired observation timeline.
+            self.pending_retired=self.pending.is_some();
+        }else{self.high_water=Some(now);}
         if let Some(rx)=&self.pending {
             match rx.try_recv(){
-                Ok(value)=>{self.pending=None;self.latest=value.filter(|s|s.current(now,requested));}
-                Err(TryRecvError::Disconnected)=>{self.pending=None;self.latest=None;}
+                Ok(value)=>{
+                    self.pending=None;
+                    self.latest=if self.pending_retired {None}else{value.filter(|s|s.current(now,requested))};
+                    self.pending_retired=false;
+                }
+                Err(TryRecvError::Disconnected)=>{self.pending=None;self.latest=None;self.pending_retired=false;}
                 Err(TryRecvError::Empty)=>{}
             }
         }
+        if regressed{return;}
         if self.latest.as_ref().is_some_and(|s|!s.current(now,requested)){self.latest=None;}
         if self.pending.is_some()||self.next.is_some_and(|at|now<at){return;}
         self.next=now.checked_add(POLL);
@@ -119,13 +135,15 @@ struct SendGate(Arc<Mutex<bool>>);
 impl SendGate {
     fn new()->Self{Self(Arc::new(Mutex::new(true)))}
     fn cancel(&self){if let Ok(mut open)=self.0.lock(){*open=false;}}
-    fn send<T>(&self,deadline:Instant,call:impl FnOnce()->Option<T>)->Option<T>{
+    fn send<T>(&self,started:Instant,deadline:Instant,call:impl FnOnce(Instant)->Option<T>)->Option<T>{
         let open=self.0.lock().ok()?;
-        (*open&&Instant::now()<deadline).then(call).flatten()
+        let at=Instant::now();
+        (*open&&started<=at&&at<deadline).then(||call(at)).flatten()
     }
 }
 struct Completion { feedback:Feedback, received:Instant }
-pub(super) struct Work { pub(super) key:RouteKey,plan:Plan,deadline:Instant,rx:Receiver<Completion>,gate:SendGate,cancelled:bool }
+pub(super) struct Work { pub(super) key:RouteKey,plan:Plan,started:Instant,last_poll:Instant,deadline:Instant,
+    rx:Receiver<Completion>,gate:SendGate,cancelled:bool }
 impl Work {
     #[cfg(test)]
     pub(super) fn fixture_ready_ack(now:Instant,plan:Plan)->(Sample,Self){
@@ -133,7 +151,7 @@ impl Work {
         let deadline=now+TTL;
         let sample=Sample{key:key.clone(),received:now,deadline,_mask:0};
         let(tx,rx)=mpsc::channel();tx.send(Completion{feedback:Feedback::Applied,received:now}).unwrap();
-        (sample,Self{key,plan,deadline,rx,gate:SendGate::new(),cancelled:false})
+        (sample,Self{key,plan,started:now,last_poll:now,deadline,rx,gate:SendGate::new(),cancelled:false})
     }
     pub(super) fn start(sample:&Sample,plan:Plan,now:Instant,port:u16)->Option<Self>{
         if !sample.current(now,sample.key.requested){return None;}
@@ -145,10 +163,10 @@ impl Work {
             let send=||->Option<(Feedback,Instant)>{
                 let sock=super::connect_telemetry_udp(port,IO)?;
                 sock.set_nonblocking(true).ok()?;
-                worker_gate.send(deadline,||sock.send(command.as_bytes()).ok().filter(|n|*n==command.len()))?;
+                let sent=worker_gate.send(now,deadline,|at|sock.send(command.as_bytes()).ok().filter(|n|*n==command.len()).map(|_|at))?;
                 sock.set_nonblocking(false).ok()?;
                 let mut buf=[0u8;256];let n=sock.recv(&mut buf).ok()?;let received=Instant::now();
-                if n>=buf.len()||received>=deadline{return None;}
+                if n>=buf.len()||received<sent||received>=deadline{return None;}
                 Some((parse_ack(std::str::from_utf8(&buf[..n]).ok()?,&nonce,&worker_key)?,received))
             };
             let (mut feedback,received)=send().unwrap_or((Feedback::Unknown,Instant::now()));
@@ -163,14 +181,15 @@ impl Work {
             }
             let _=tx.send(Completion{feedback,received});
         }).ok()?;
-        Some(Self{key,plan,deadline,rx,gate,cancelled:false})
+        Some(Self{key,plan,started:now,last_poll:now,deadline,rx,gate,cancelled:false})
     }
     pub(super) fn cancel(&mut self){self.cancelled=true;self.gate.cancel();}
     pub(super) fn poll(&mut self,current:Option<&Sample>,now:Instant)->Option<(Feedback,Option<Plan>)>{
-        if !current.is_some_and(|s|s.key==self.key&&s.current(now,self.key.requested)){self.cancel();}
+        if now<self.last_poll||now>=self.deadline||!current.is_some_and(|s|s.key==self.key&&s.current(now,self.key.requested)){self.cancel();}
+        if now>self.last_poll{self.last_poll=now;}
         match self.rx.try_recv(){
             Ok(done)=>{
-                let saved=(!self.cancelled&&done.feedback==Feedback::Applied&&done.received<self.deadline&&now<self.deadline).then_some(self.plan);
+                let saved=(!self.cancelled&&done.feedback==Feedback::Applied&&self.started<=done.received&&done.received<=now&&done.received<self.deadline&&now<self.deadline).then_some(self.plan);
                 let feedback=if saved.is_some(){Feedback::Applied}else if done.feedback==Feedback::Applied{Feedback::AckNotSaved}else{done.feedback};
                 Some((feedback,saved))
             }
@@ -236,6 +255,25 @@ mod tests{
             assert!(parse_route(&bad,N,-1,at,at).is_none());
         }
     }
+    #[test]fn route_probe_never_revives_old_receipts_on_clock_regression(){
+        let at=Instant::now();let (tx,rx)=mpsc::channel();
+        let mut probe=Probe{pending:Some(rx),latest:Some(route(at)),requested:Some(-1),
+            next:Some(at+Duration::from_secs(1)),..Probe::default()};
+        let high=at+Duration::from_millis(100);
+        probe.tick(true,-1,high,0);
+        assert!(probe.current(high,-1).is_some());
+        let backwards=at+Duration::from_millis(50);
+        assert!(probe.current(backwards,-1).is_none());
+        probe.tick(true,-1,backwards,0);
+        assert!(probe.pending.is_some()); // actual worker still owns the slot
+        assert!(probe.current(high,-1).is_none());
+        tx.send(Some(route(at+Duration::from_millis(40)))).unwrap();
+        probe.tick(true,-1,high+Duration::from_millis(1),0);
+        assert!(probe.pending.is_none());
+        assert!(probe.current(high+Duration::from_millis(1),-1).is_none());
+        assert!(probe.current(backwards,-1).is_none());
+        assert_eq!(probe.next,Some(at+Duration::from_secs(1)));
+    }
     #[test]fn guard_ack_and_readback_exact(){
         let at=Instant::now();let s=route(at);let p=Plan::Button{physical:2,action:5};
         assert_eq!(p.command(N,&s.key).unwrap(),format!("MAP_BTN_ROUTE {N} {E} -1 1 2 5"));
@@ -244,7 +282,7 @@ mod tests{
         assert_eq!(p.observed_match("PAD:MAP=0,0,5,0,0,0,0,0,0,0,0,0,0,0,0,0"),Some(true));
         assert_eq!(p.observed_match("PAD:MAP=5,0,5,0,0,0,0,0,0,0,0,0,0,0,0,0"),Some(false));
         let a=Plan::Axis{vr:1,physical:3,invert:-1};assert_eq!(a.observed_match("PAD:AXES=0,3,2,1;AINV=1,-1,1,1"),Some(true));
-        let gate=SendGate::new();gate.cancel();assert!(gate.send(at+TTL,||Some(1)).is_none());
+        let gate=SendGate::new();gate.cancel();assert!(gate.send(at,at+TTL,|_|Some(1)).is_none());
     }
     #[test]fn actual_ui_poll_never_falls_back_to_first_local_pad(){
         let at=Instant::now();let sample=route(at);let now=at+Duration::from_millis(20);
@@ -290,8 +328,14 @@ mod tests{
         use std::sync::Barrier;
         let gate=SendGate::new();let worker=gate.clone();
         let ready=Arc::new(Barrier::new(2));let resume=Arc::new(Barrier::new(2));let r=ready.clone();let g=resume.clone();
-        let task=std::thread::spawn(move||{r.wait();g.wait();worker.send(Instant::now()+TTL,||Some(1))});
+        let task=std::thread::spawn(move||{r.wait();g.wait();{let at=Instant::now();worker.send(at,at+TTL,|_|Some(1))}});
         ready.wait();gate.cancel();resume.wait();assert_eq!(task.join().unwrap(),None);
+    }
+    #[test]fn mapping_send_gate_rejects_future_origin_and_expired_receipt(){
+        let at=Instant::now();let gate=SendGate::new();
+        assert!(gate.send(at+Duration::from_secs(5),at+Duration::from_secs(10),|_|Some(1)).is_none());
+        assert!(gate.send(at-Duration::from_secs(5),at,|_|Some(1)).is_none());
+        assert_eq!(gate.send(at,at+Duration::from_secs(5),|_|Some(1)),Some(1));
     }
     #[test]fn neutral_and_held_edges_are_not_captured(){
         let mut neutral=false;let mut axes=[0.0;6];axes[2]=0.8;
@@ -302,8 +346,10 @@ mod tests{
     }
     #[test]fn ack_never_persists_on_route_change_or_expiry(){
         let at=Instant::now();let s=route(at);let now=at+Duration::from_millis(20);let plan=Plan::Button{physical:1,action:2};
-        let make=|feedback,received|{let(tx,rx)=mpsc::channel();tx.send(Completion{feedback,received}).unwrap();Work{key:s.key.clone(),plan,deadline:s.deadline,rx,gate:SendGate::new(),cancelled:false}};
+        let make=|feedback,received|{let(tx,rx)=mpsc::channel();tx.send(Completion{feedback,received}).unwrap();Work{key:s.key.clone(),plan,started:now,last_poll:now,deadline:s.deadline,rx,gate:SendGate::new(),cancelled:false}};
         assert_eq!(make(Feedback::Applied,now).poll(Some(&s),now),Some((Feedback::Applied,Some(plan))));
+        assert_eq!(make(Feedback::Applied,now+Duration::from_millis(1)).poll(Some(&s),now),Some((Feedback::AckNotSaved,None)));
+        assert_eq!(make(Feedback::Applied,at).poll(Some(&s),now),Some((Feedback::AckNotSaved,None)));
         assert_eq!(make(Feedback::Applied,now).poll(None,now),Some((Feedback::AckNotSaved,None)));
         assert_eq!(make(Feedback::Applied,now).poll(Some(&s),s.deadline),Some((Feedback::AckNotSaved,None)));
         assert_eq!(make(Feedback::ObservedMatch,now).poll(Some(&s),now),Some((Feedback::ObservedMatch,None)));
@@ -330,7 +376,7 @@ mod tests{
         let plan = Plan::Axis { vr:1, physical:3, invert:-1 };
         let pending = || {
             let (tx, rx) = mpsc::channel();
-            (tx, Work { key:a.key.clone(), plan, deadline:a.deadline, rx,
+            (tx, Work { key:a.key.clone(), plan, started:a.received,last_poll:a.received,deadline:a.deadline, rx,
                 gate:SendGate::new(), cancelled:false })
         };
         assert!(b.current(loss_at, -1) && b.key != a.key);
@@ -350,6 +396,13 @@ mod tests{
             tx.send(Completion { feedback:Feedback::Applied, received:ack_at }).unwrap();
             assert_eq!(work.poll(Some(&refreshed_a), ack_at), Some((Feedback::AckNotSaved, None)));
         }
+        // A regressing UI clock is also an observed discontinuity. A later
+        // same-key refreshed receipt cannot reinstate settings-save authority.
+        let (tx, mut work)=pending();
+        assert_eq!(work.poll(Some(&a),before_loss),None);
+        assert_eq!(work.poll(Some(&a),before_loss-Duration::from_millis(1)),None);
+        tx.send(Completion{feedback:Feedback::Applied,received:ack_at}).unwrap();
+        assert_eq!(work.poll(Some(&refreshed_a),ack_at),Some((Feedback::AckNotSaved,None)));
         // Even uninterrupted same-key refresh cannot extend the operation's
         // own original deadline. An ACK received early but adopted too late
         // must not be persisted merely because the new route proof is fresh.

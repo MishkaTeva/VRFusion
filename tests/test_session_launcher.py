@@ -28,7 +28,7 @@ DIAG_ENV = "VRFUSION_UI_DIAG_NONCE"
 def assert_diagnostic(test, output, code=None):
     records = [line for line in output.splitlines() if line.startswith("VRFUSION_DIAG_V1")]
     expected = [] if code is None else [f"VRFUSION_DIAG_V1 {DIAG_NONCE} START {code}"]
-    test.assertEqual(records, expected)
+    test.assertEqual(records, expected, output)
     test.assertEqual(output.count(DIAG_NONCE), 0 if code is None else 1)
 FAKE_ENCODER = r"""
 import os, pathlib, sys, time
@@ -1670,6 +1670,12 @@ public class MockNative {
             Console.Error.WriteLine("GPU_NATIVE_FAILED: native Windows sleep bias increased");
             return 1;
         }
+        if (File.ReadAllText(Path.Combine(root,"native-mode")) == "power-clock-unknown") {
+            Console.WriteLine("GPU_NATIVE_ACTIVE generation=1 producer=1 epoch=2");
+            Console.Error.WriteLine("GPU_NATIVE_POWER_FENCE_V1 CLOCK_UNKNOWN END_POWER");
+            Console.Error.WriteLine("GPU_NATIVE_FAILED: native Windows power-clock evidence unavailable or regressed");
+            return 1;
+        }
         if (File.ReadAllText(Path.Combine(root,"native-mode")) == "device-loss") {
             Console.WriteLine("GPU_NATIVE_ACTIVE generation=1 producer=1 epoch=2");
             Console.Error.WriteLine("GPU_NATIVE_DEVICE_LOSS_V1 202 END_DEVICE");
@@ -2553,19 +2559,31 @@ function Stop-VrfusionRenderCapLease($Lease) {
         launcher=self.start(diagnostic_nonce=DIAG_NONCE)
         output=launcher.communicate(timeout=30)[0]
         self.assertEqual(launcher.returncode,1,output)
-        assert_diagnostic(self,output)  # not DEVICE_REMOVED
+        assert_diagnostic(self,output,112)  # not DEVICE_REMOVED
         self.assertTrue((self.root/"native.history").exists())
         self.assertFalse((self.root/"encoder.history").exists(),output)
 
-    def arm_fixture_power_transition(self):
+    def test_native_power_clock_unknown_has_distinct_diagnostic(self):
+        self.install_adb_fixture("usb")
+        self.install_native_fixture("power-clock-unknown")
+        self.display.set_rate("120")
+        launcher=self.start(diagnostic_nonce=DIAG_NONCE)
+        output=launcher.communicate(timeout=30)[0]
+        self.assertEqual(launcher.returncode,1,output)
+        assert_diagnostic(self,output,113)
+        self.assertTrue((self.root/"native.history").exists())
+        self.assertFalse((self.root/"encoder.history").exists(),output)
+
+    def arm_fixture_power_transition(self, observation="SleepBiasIncreased"):
         # Only the isolated fixture replaces the actual observation; no production
         # environment hook, device sleep, SteamVR or audio capture is involved.
+        self.assertIn(observation,("SleepBiasIncreased","Unavailable","ClockRegressed"))
         source=self.launcher.read_text(encoding="utf-8")
         boundary="$observation=$script:sessionPowerFence.Check()"
         self.assertEqual(source.count(boundary),1)
         self.launcher.write_text(source.replace(boundary,
             "if (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'fixture-power-retired')) { "
-            "$observation=[VrfusionSessionPowerObservation]::SleepBiasIncreased } else { "+boundary+" }"),encoding="utf-8")
+            "$observation=[VrfusionSessionPowerObservation]::"+observation+" } else { "+boundary+" }"),encoding="utf-8")
 
     def test_power_transition_during_forward_creation_removes_only_acknowledged_port(self):
         self.install_adb_fixture("slow-forward")
@@ -2579,7 +2597,7 @@ function Stop-VrfusionRenderCapLease($Lease) {
         output=launcher.communicate(timeout=15)[0]
         self.assertEqual(launcher.returncode,1,output)
         self.assertIn("Windowssleepbiasincreased","".join(output.split()))
-        assert_diagnostic(self,output)
+        assert_diagnostic(self,output,112)
         self.assertFalse((self.root/"encoder.history").exists())
         self.assertFalse(self.display.pc_lease_commands)
         self.assertFalse(self.imu.requests)
@@ -2588,6 +2606,20 @@ function Stop-VrfusionRenderCapLease($Lease) {
             "-s|MockUSB|forward|--no-rebind|tcp:6004|tcp:6004",
             "-s|MockUSB|forward|--remove|tcp:6004",
         ])
+
+    def test_raw_clock_unknown_stops_owned_stream_with_distinct_diagnostic(self):
+        self.arm_fixture_power_transition("ClockRegressed")
+        launcher=self.start(diagnostic_nonce=DIAG_NONCE)
+        rows=self.wait_encoder_history(launcher,1)
+        encoder_exited=self.encoder_handle(int(rows[0][0]))
+        (self.root/"fixture-power-retired").touch()
+        output=launcher.communicate(timeout=30)[0]
+        self.assertEqual(launcher.returncode,1,output)
+        assert_diagnostic(self,output,113)
+        self.assertTrue(encoder_exited(1000))
+        self.assertEqual(len((self.root/"encoder.history").read_text().splitlines()),1)
+        self.assertIsNone(self.display.pc_token)
+        self.assertIsNone(self.imu.bound)
 
     def test_raw_session_power_fence_retires_owned_video_audio_and_leases(self):
         self.install_audio_fixture()
@@ -2603,7 +2635,7 @@ function Stop-VrfusionRenderCapLease($Lease) {
         output=launcher.communicate(timeout=30)[0]
         self.assertEqual(launcher.returncode,1,output)
         self.assertIn("Windowssleepbiasincreased","".join(output.split()))
-        assert_diagnostic(self,output)  # not GPU device loss
+        assert_diagnostic(self,output,112)  # not GPU device loss
         self.assertTrue(encoder_exited(1000))
         self.assertEqual(len((self.root/"encoder.history").read_text().splitlines()),1)
         self.assertEqual(len((self.root/"audio.history").read_text().splitlines()),1)
@@ -2641,11 +2673,12 @@ function Stop-VrfusionRenderCapLease($Lease) {
         self.display.video_idle_supported=True
         self.display.video_idle_default=b"DENIED"
         self.display.set_rate("60")
-        launcher=self.start()
+        launcher=self.start(diagnostic_nonce=DIAG_NONCE)
         self.wait_encoder_history(launcher,1)
         self.display.set_rate("90")
         output=launcher.communicate(timeout=20)[0]
         self.assertEqual(launcher.returncode,1,output)
+        assert_diagnostic(self,output,206)
         self.assertEqual(len((self.root/"encoder.history").read_text().splitlines()),1)
         self.assertTrue(self.display.video_idle_commands)
         self.assertIsNone(self.display.pc_token)
@@ -2655,11 +2688,12 @@ function Stop-VrfusionRenderCapLease($Lease) {
         self.display.video_idle_supported=True
         self.display.video_idle_default=b"BUSY"
         self.display.set_rate("60")
-        launcher=self.start()
+        launcher=self.start(diagnostic_nonce=DIAG_NONCE)
         self.wait_encoder_history(launcher,1)
         self.display.set_rate("90")
         output=launcher.communicate(timeout=20)[0]
         self.assertEqual(launcher.returncode,1,output)
+        assert_diagnostic(self,output,207)
         self.assertEqual(len((self.root/"encoder.history").read_text().splitlines()),1)
         self.assertGreaterEqual(len(self.display.video_idle_commands),2)
         self.assertIsNone(self.display.pc_token)
