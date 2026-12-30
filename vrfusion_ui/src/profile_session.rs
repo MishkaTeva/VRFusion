@@ -13,12 +13,14 @@ struct Gate {
     exhausted: bool,
 }
 
-/// Private capability for an explicitly initiated optical operation. No IDs in Debug.
+/// Private capability for an explicit optical operation or bounded phone setting. No IDs in Debug.
 #[derive(Clone)]
 pub(crate) struct Permit {
     gate: Arc<Mutex<Gate>>,
     epoch: u64,
     deadline: Instant,
+    // Non-optical settings have a separate, bounded binding-only authorization.
+    binding_issued: Option<Instant>,
 }
 impl std::fmt::Debug for Permit {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -37,9 +39,7 @@ impl Permit {
             return false;
         }
         self.gate.lock().ok().is_some_and(|gate| {
-            !gate.exhausted
-                && gate.epoch == self.epoch
-                && gate.deadline.is_some_and(|deadline| now < deadline)
+            self.valid_locked(&gate,now)
         })
     }
     /// Runtime checks sample time only after acquiring the gate, so waiting
@@ -47,20 +47,24 @@ impl Permit {
     pub(crate) fn valid_now(&self) -> bool {
         self.gate.lock().ok().is_some_and(|gate| {
             let now = Instant::now();
-            !gate.exhausted
-                && gate.epoch == self.epoch
-                && now < self.deadline
-                && gate.deadline.is_some_and(|deadline| now < deadline)
+            self.valid_locked(&gate,now)
         })
     }
+    fn valid_locked(&self,gate:&Gate,now:Instant)->bool {
+        !gate.exhausted&&gate.epoch==self.epoch&&now<self.deadline&&match self.binding_issued {
+            Some(issued)=>now>=issued,
+            None=>gate.deadline.is_some_and(|deadline|now<deadline),
+        }
+    }
+
     /// One explicitly requested action may require a stricter independent
     /// evidence deadline. It cannot extend the primary route permit.
     pub(crate) fn limited(&self,deadline:Instant,now:Instant)->Option<Self>{
-        let permit=Self{gate:self.gate.clone(),epoch:self.epoch,deadline:self.deadline.min(deadline)};
+        let permit=Self{gate:self.gate.clone(),epoch:self.epoch,deadline:self.deadline.min(deadline),binding_issued:self.binding_issued};
         permit.valid_at(now).then_some(permit)
     }
     pub(crate) fn same_epoch(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.gate, &other.gate) && self.epoch == other.epoch
+        Arc::ptr_eq(&self.gate, &other.gate) && self.epoch == other.epoch && self.binding_issued.is_some()==other.binding_issued.is_some()
     }
 }
 
@@ -266,6 +270,16 @@ impl<R: Eq> ProfileSession<R> {
         self.route = None;
         self.pair = None;
     }
+    /// A separately verified explicit phone-setting action may queue only for
+    /// this observed binding revision/epoch for 500 ms. Never grants optics or
+    /// profile authority, and cannot be extended by a later receipt.
+    pub(crate) fn binding_send_permit(&self,revision:u64,now:Instant)->Option<Permit> {
+        let gate=self.gate.lock().ok()?;
+        if gate.exhausted||gate.binding_revision!=revision{return None;}
+        let deadline=now.checked_add(std::time::Duration::from_millis(500))?;
+        Some(Permit{gate:self.gate.clone(),epoch:gate.epoch,deadline,binding_issued:Some(now)})
+    }
+
     /// Caller invokes only after an explicit manual optics action. No profile writes.
     pub(crate) fn manual_permit(&self, now: Instant) -> Option<Permit> {
         let gate = self.gate.lock().ok()?;
@@ -277,6 +291,7 @@ impl<R: Eq> ProfileSession<R> {
             gate: self.gate.clone(),
             epoch: gate.epoch,
             deadline,
+            binding_issued:None,
         })
     }
     /// Caller invokes only on explicit profile load/apply/save/import/rollback action.

@@ -1048,8 +1048,9 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         if (isHudVisible || settingsDialog != null) {
             updateVideoStatus();
         }
-        int appliedShift = VRFusionService.getAppliedEyeShift();
-        int appliedCamera = VRFusionService.getCameraAppliedMode();
+        DisplayRefreshTelemetry.DriverDisplayState applied=VRFusionService.freshDriverDisplay();
+        int appliedShift = applied==null?Integer.MIN_VALUE:applied.shift;
+        int appliedCamera = applied==null?-1:applied.cameraMode;
         if (lastReportedEyeShift != appliedShift || lastReportedCamera != appliedCamera) {
             lastReportedEyeShift = appliedShift;
             lastReportedCamera = appliedCamera;
@@ -1729,8 +1730,9 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
 
     private StereoGeometry.Placement displayPlacement(boolean preview) {
         if (preview) return requestedPreviewPlacement();
-        int appliedCam = VRFusionService.getCameraAppliedMode();
-        int appliedShift = VRFusionService.getAppliedEyeShift();
+        DisplayRefreshTelemetry.DriverDisplayState applied=VRFusionService.freshDriverDisplay();
+        int appliedCam = applied==null?-1:applied.cameraMode;
+        int appliedShift = applied==null?Integer.MIN_VALUE:applied.shift;
         int cameraMode = appliedCam >= 0 ? appliedCam : camMode;
         int sourceShift = appliedShift != Integer.MIN_VALUE ? appliedShift : eyeSepX;
         int effectiveShift = cameraMode >= 1 && cameraMode <= 3 ? 0 : sourceShift;
@@ -3307,16 +3309,17 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             setTextIfChanged(camera, getCamModeFullName(camMode));
             camera.setEnabled(hasCameraDestination() && ((remoteDoviP81() == null && !doviP81Active()) || camMode != 0));
             camera.setContentDescription(text(R.string.ui_camera_requested) + ": " + getCamModeFullName(camMode));
-            int appliedShift = VRFusionService.getAppliedEyeShift();
+            DisplayRefreshTelemetry.DriverDisplayState applied=VRFusionService.freshDriverDisplay();
+            int appliedShift = applied==null?Integer.MIN_VALUE:applied.shift;
             setTextIfChanged(shiftStatus, appliedShift == Integer.MIN_VALUE
                     ? text(R.string.ui_driver_pending)
                     : text(R.string.ui_driver_shift, appliedShift));
-            int appliedCam = VRFusionService.getCameraAppliedMode();
+            int appliedCam = applied==null?-1:applied.cameraMode;
             String status = !hasCameraDestination() ? text(R.string.ui_camera_requires_tracking)
                     : (remoteDoviP81() != null || doviP81Active()) ? text(R.string.ui_camera_dovi)
                     : appliedCam < 0 ? text(R.string.ui_driver_pending)
                     : appliedCam == 0 ? text(R.string.ui_camera_driver_off)
-                    : text(VRFusionService.isCameraReady() ? R.string.ui_camera_driver_ready : R.string.ui_camera_driver_waiting,
+                    : text(applied!=null&&applied.cameraReady ? R.string.ui_camera_driver_ready : R.string.ui_camera_driver_waiting,
                             getCamModeShortName(appliedCam));
             setTextIfChanged(cameraStatus, status);
             applyUpdateButton(updateBtn);

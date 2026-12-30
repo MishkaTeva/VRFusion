@@ -1,4 +1,4 @@
-﻿"""Actual native VRA1 TCP transport with synthetic PCM only; no WASAPI activation."""
+"""Actual native VRA1 TCP transport with synthetic PCM only; no WASAPI activation."""
 import argparse
 import pathlib
 import socket
@@ -68,12 +68,16 @@ def run_case(exe,mode):
                     while True:
                         magic,kind,channels,frames,num=HEADER.unpack(exact(conn,HEADER.size))
                         assert magic==b"VRA1"
+                        # Keep draining PCM so TCP backpressure cannot mask the
+                        # status deadline. Only a genuinely overdue receipt is offered.
+                        if mode=="late_status" and time.monotonic()-authenticated[0]>=2.7:
+                            conn.sendall(packet(4,1,0,desired));return
                         if kind==3:
                             assert (channels,frames,num)==(0,0,desired)
                             counts["controls"]+=1
                             if mode=="malformed":
                                 conn.sendall(packet(4,3,0,3));return
-                            if mode!="silent":
+                            if mode not in ("silent","late_status"):
                                 conn.sendall(packet(4,1,0,desired))
                                 if mode=="mic_only":
                                     conn.sendall(packet(2,1,480,seq,bytes(960)));seq+=1
@@ -124,6 +128,9 @@ def run_case(exe,mode):
             assert p.returncode==0,(p.stdout,p.stderr)
             assert 11.2<=elapsed<14.6,(elapsed,p.stdout,p.stderr)
             assert counts["playback"]>=100 and "VRAUDIO_STOPPED" in p.stdout,counts
+        elif mode in ("silent","late_status"):
+            assert p.returncode!=0 and "phone audio status timeout" in p.stderr,(mode,p.stdout,p.stderr)
+            assert 2.3<=elapsed<3.6,(mode,elapsed,p.stdout,p.stderr)
         elif mode=="refused":
             assert p.returncode!=0,(p.stdout,p.stderr)
             assert "VRAUDIO_FAILED" in p.stderr and "rejected" in p.stderr,(p.stdout,p.stderr)
@@ -239,4 +246,4 @@ if __name__=="__main__":
     run_pre_auth_cases(a.exe)
     run_named_pipe_case(a.exe)
     run_named_pipe_case(a.exe,wrong_parent=True)
-    for mode in ("ok","mic_only","reject","malformed","silent","refused","heartbeat"):run_case(a.exe,mode)
+    for mode in ("ok","mic_only","reject","malformed","silent","late_status","refused","heartbeat"):run_case(a.exe,mode)

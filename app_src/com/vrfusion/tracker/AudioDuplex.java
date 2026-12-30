@@ -129,11 +129,13 @@ final class AudioDuplex implements AutoCloseable {
                 AudioWire.Packet packet=AudioWire.read(in,readHeader);
                 if(packet.type==AudioWire.CONTROL){setRemote(packet.sequence,SystemClock.elapsedRealtime());}
                 else if(packet.type==AudioWire.PLAYBACK){
-                    if(packet.sequence!=nextPlaybackSequence++)throw new IOException("invalid playback sequence");
-                    if(SystemClock.elapsedRealtime()-lastControlAt>2500)throw new IOException("audio control lease expired");
                     synchronized(this){
                         // The same monitor protects queue clearing and removal. Sequence
-                        // and CONTROL expiry are checked even when muted PCM is discarded.
+                        // and the strict consumer CONTROL lifetime are checked at insertion,
+                        // even when muted PCM is discarded. Lock wait consumes that lifetime.
+                        if(closed||!fresh())throw new IOException("audio session expired");
+                        nextPlaybackSequence=AudioWire.acceptPlaybackSequence(nextPlaybackSequence,packet.sequence,
+                                lastControlAt,SystemClock.elapsedRealtime());
                         if(playWanted&&MainActivity.playbackMuteState().allows(readMuteEpoch)){
                             playback.offerLatest(packet);notifyAll();
                         }

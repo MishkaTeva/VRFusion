@@ -13,6 +13,14 @@ final class AudioWire {
     static final int RATE=48000, MAX_FRAMES=480, PORT=6005, HEADER=12;
     static final int PLAYBACK=1, MIC=2, CONTROL=3, STATUS=4;
     static final int PLAY_MASK=1, MIC_MASK=2;
+    /** Exact modulo-32 playback order and the same strict CONTROL lifetime
+     * as the consumer. Caller checks under the queue monitor, even while muted. */
+    static int acceptPlaybackSequence(int expected,int observed,long controlAt,long now)throws IOException {
+        if(observed!=expected)throw new IOException("invalid playback sequence");
+        if(!PlaybackFadeIn.controlFresh(controlAt,now))throw new IOException("audio control lease expired");
+        return expected+1;
+    }
+
     private static final byte[] MAGIC={'V','R','A','1'};
     /** Screen consent is per service epoch and per connection approval. A wake or
      * remote reconnect never certifies a new local gesture. Read one immutable snapshot. */

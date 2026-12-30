@@ -768,3 +768,40 @@ must not be displayed beforehand. An uncertain future driver binding, including
 an apparent unbound receipt, keeps phone selection locked and does not authorize
 a phone control address. These host regression tests do not establish hardware
 capability, optical calibration, or actual routing on a connected device.
+
+### Android display-control response scope
+
+The read-only `GET_DISPLAY_CONTROLS` query now uses a fresh connected UDP socket
+per poll, a 180 ms request deadline and up to 16 receives. It ignores other
+source ports, malformed and full-buffer replies; each receive restores packet
+capacity. A response carries one immutable state, peer, session generation and
+request/receipt time. Publication and selection reset share the service lock;
+UI placement, applied shift and camera-ready display consume a single sample
+per observation. The 1.5 s validity window starts with the request, never with a
+late response. The loopback test exercises short junk, unrelated-source and
+full-buffer replies before a valid response; it does not prove authenticated
+UDP, physical camera imagery, or actual phone/SteamVR operation.
+
+### VRA1 control and status deadlines
+
+Android validates each playback packet's modulo-32 sequence and strict 2500 ms
+CONTROL freshness under the queue monitor, including packets discarded while
+muted. Waiting for the lock consumes that interval; a future or exact-deadline
+receipt is not current. On PC the independent STATUS timeout is also strict:
+check before receiving, each decoded packet, and before rendering or sending.
+A late STATUS cannot re-arm a dead session. Host protocol tests cover deadline,
+backwards time and sequence rollovers. The native TCP integration uses synthetic
+PCM only; these tests do not establish physical capture/render accuracy.
+
+### Inconsistent phone-binding responses
+
+The Control Center accepts compatible legacy status with a canonical bound IP,
+or an empty IP for an unbound route. If present, `LEFT_MS` must be canonical
+and agree with the bound state. A recognizable malformed session response is
+not evidence of an idle route; the fault persists across lost polls until a
+valid route reply or driver loss. The UI shows an explicit warning. New phone
+commands, target changes, and measured route use are blocked meanwhile.
+Independently verified ADB and explicit-idle phone settings now use a separate
+500 ms binding-only permit, revoked on binding/reselection and rechecked by the
+existing transport worker. It does not grant optical/profile authority. No
+already-entered network syscall is recalled.

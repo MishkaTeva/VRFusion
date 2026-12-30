@@ -56,7 +56,70 @@ public final class DisplayRefreshTelemetryTest {
         }
     }
 
+    private static void driverReceiptScope() {
+        final java.net.InetAddress a,b;
+        try {
+            a=java.net.InetAddress.getByAddress(new byte[]{(byte)192,0,2,1});
+            b=java.net.InetAddress.getByAddress(new byte[]{(byte)192,0,2,2});
+        } catch(java.net.UnknownHostException ex){throw new AssertionError(ex);}
+        DisplayRefreshTelemetry.DriverDisplayState state=DisplayRefreshTelemetry.parseDriverDisplayState(
+                "DISPLAY_CONTROLS:SHIFT=7;CAM_MODE=3;CAM_READY=1");
+        DisplayRefreshTelemetry.DriverDisplayReceipt r=new DisplayRefreshTelemetry.DriverDisplayReceipt(state,a,17,100,150);
+        check(r.currentAt(a,17,149)==null,"future receipt unknown");
+        check(r.currentAt(a,17,150)==state&&r.currentAt(a,17,1600)==state,"exact same scope and original deadline");
+        check(r.currentAt(a,17,1601)==null,"request-time expiry");
+        check(r.currentAt(b,17,150)==null&&r.currentAt(a,18,150)==null&&r.currentAt(a,19,150)==null,
+                "wrong peer, generation and A/B/A must not replay old state");
+        check(r.currentAt(null,17,150)==null,"unbound unknown");
+        check(new DisplayRefreshTelemetry.DriverDisplayReceipt(state,a,17,150,149).currentAt(a,17,150)==null,"backward clock");
+        check(new DisplayRefreshTelemetry.DriverDisplayReceipt(state,a,17,100,1700).currentAt(a,17,1700)==null,"late reply");
+    }
+
+    private static void actualDriverQuery() {
+        final long started=System.nanoTime();
+        java.util.function.LongSupplier clock=()->1+(System.nanoTime()-started)/1_000_000L;
+        try {
+            java.net.InetAddress loop=java.net.InetAddress.getByAddress(new byte[]{127,0,0,1});
+            // Live loopback with an exact port. Short junk must not truncate the
+            // following valid response; a different source port cannot supply it.
+            try(java.net.DatagramSocket server=new java.net.DatagramSocket(0,loop);
+                java.net.DatagramSocket unrelated=new java.net.DatagramSocket(0,loop)) {
+                server.setSoTimeout(2000);
+                java.util.concurrent.atomic.AtomicReference<Throwable> failure=new java.util.concurrent.atomic.AtomicReference<>();
+                Thread peer=new Thread(()->{
+                    try {
+                        byte[] query=new byte[128];java.net.DatagramPacket request=new java.net.DatagramPacket(query,query.length);
+                        server.receive(request);
+                        equal("GET_DISPLAY_CONTROLS",new String(query,0,request.getLength(),java.nio.charset.StandardCharsets.US_ASCII));
+                        byte[] junk={79,75};
+                        server.send(new java.net.DatagramPacket(junk,junk.length,request.getSocketAddress()));
+                        byte[] spoof="DISPLAY_CONTROLS:SHIFT=99;CAM_MODE=4;CAM_READY=1".getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+                        unrelated.send(new java.net.DatagramPacket(spoof,spoof.length,request.getSocketAddress()));
+                        byte[] full=new byte[128];System.arraycopy(spoof,0,full,0,spoof.length);
+                        server.send(new java.net.DatagramPacket(full,full.length,request.getSocketAddress()));
+                        byte[] valid="DISPLAY_CONTROLS:SHIFT=9;CAM_MODE=2;CAM_READY=1".getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+                        server.send(new java.net.DatagramPacket(valid,valid.length,request.getSocketAddress()));
+                    }catch(Throwable ex){failure.set(ex);}
+                });peer.setDaemon(true);peer.start();
+                DisplayRefreshTelemetry.DriverDisplayReceipt r=DriverDisplayQuery.query(loop,server.getLocalPort(),123,clock);
+                peer.join(2500);check(!peer.isAlive()&&failure.get()==null,"loopback responder failed");
+                check(r!=null&&r.state.shift==9&&r.state.cameraMode==2&&r.state.cameraReady,"wrong port, junk or truncation supplied state");
+                check(r.currentAt(loop,123,r.receivedAt)==r.state&&r.currentAt(loop,124,r.receivedAt)==null,"query scope");
+            }
+            // The hard deadline and backwards clock fail closed before receive.
+            try(java.net.DatagramSocket silent=new java.net.DatagramSocket(0,loop)) {
+                long[] ticks={100,280};int[] index={0};
+                check(DriverDisplayQuery.query(loop,silent.getLocalPort(),5,()->ticks[Math.min(index[0]++,1)])==null,"exact deadline");
+                index[0]=0;ticks[1]=99;
+                check(DriverDisplayQuery.query(loop,silent.getLocalPort(),5,()->ticks[Math.min(index[0]++,1)])==null,"regressed clock");
+                check(DriverDisplayQuery.query(loop,silent.getLocalPort(),5,()->Long.MAX_VALUE)==null,"overflow clock");
+            }
+        }catch(Exception ex){throw new AssertionError(ex);}
+    }
+
     public static void main(String[] args) {
+        actualDriverQuery();
+        driverReceiptScope();
         localSnapshot();
         DisplayRefreshTelemetry.TimedCache<String> cache=new DisplayRefreshTelemetry.TimedCache<>(1000);
         equal("60",cache.get(()->100L,()->"60"));

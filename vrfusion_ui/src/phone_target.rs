@@ -5,18 +5,24 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::{Duration, Instant};
 
 pub(super) fn parse_driver_binding(text: &str) -> Option<Option<Ipv4Addr>> {
+    if text.len()>=256 || !text.is_ascii() {return None;}
     let body = text.strip_prefix("IMU_SESSION:")?;
-    let mut bound = None;
-    let mut ip = None;
+    let (mut bound,mut ip,mut left)=(None,None,None);
     for field in body.split(';') {
-        if let Some(value) = field.strip_prefix("BOUND=") {
-            if bound.replace(value).is_some() { return None; }
-        } else if let Some(value) = field.strip_prefix("IP=") {
-            if ip.replace(value).is_some() { return None; }
-        }
+        // Modern additive IMU_AGE can be malformed without granting motion
+        // evidence; retain the independently validated route/lease fields.
+        if field=="IMU_AGE"{continue;}
+        let (key,value)=field.split_once('=')?;
+        let slot=match key {"BOUND"=>&mut bound,"IP"=>&mut ip,"LEFT_MS"=>&mut left,_=>continue};
+        if slot.replace(value).is_some(){return None;}
     }
-    match (bound?, ip?) {
-        ("0", _) => Some(None),
+    let bound=bound?;
+    if let Some(raw)=left {
+        let remaining=raw.parse::<u64>().ok()?;
+        if raw!=remaining.to_string() || remaining>6000 || (bound=="0")!=(remaining==0){return None;}
+    }
+    match (bound, ip?) {
+        ("0", "") => Some(None),
         ("1", value) => value.parse::<Ipv4Addr>().ok()
             .filter(|v| adb_auto::allowed_wifi_ip(IpAddr::V4(*v))).map(Some),
         _ => None,
@@ -106,6 +112,7 @@ pub(super) fn parse_profile_binding(text:&str, nonce:&str, requested:Instant, re
 }
 
 pub(super) fn current_driver_binding(st: &AppState, now: Instant) -> Option<Ipv4Addr> {
+    if st.driver_binding_fault {return None;}
     st.driver_binding.and_then(|(at, ip)| {
         (now.checked_duration_since(at)? <= Duration::from_secs(2)).then_some(ip).flatten()
     })
@@ -118,6 +125,7 @@ pub(super) fn driver_binding_receipt_in_future(st: &AppState, now: Instant) -> b
 /// Only the exact modern nonce/epoch lease response can bind an accepted
 /// IMU packet age to this selected phone; legacy STAT is a display hint.
 pub(super) fn measured_imu_deadline(st:&AppState,now:Instant)->Option<Instant>{
+    if st.driver_binding_fault {return None;}
     let ip=st.phone_ip.parse::<Ipv4Addr>().ok()?;
     let (at,bound)=st.driver_binding?;
     if bound!=Some(ip)||now.checked_duration_since(at)? >= Duration::from_secs(2){return None;}
@@ -153,7 +161,7 @@ pub(super) fn apply_adb_snapshot(st: &mut AppState, status: AdbStatus, preview: 
     }
     // With another active driver/phone binding, never send settings to the
     // selected-but-inactive phone. Keep its explicit selection unchanged.
-    let matches_binding = !driver_binding_receipt_in_future(st, now) && bound_ip.is_none_or(|ip| control_ip == Some(IpAddr::V4(ip)));
+    let matches_binding = !st.driver_binding_fault && !driver_binding_receipt_in_future(st, now) && bound_ip.is_none_or(|ip| control_ip == Some(IpAddr::V4(ip)));
     if !preview && matches_binding {
         if let Some(ip) = control_ip { st.phone_ip = ip.to_string(); }
     }
@@ -162,6 +170,7 @@ pub(super) fn apply_adb_snapshot(st: &mut AppState, status: AdbStatus, preview: 
 }
 
 pub(super) fn start_destination(st: &AppState) -> Option<(Option<String>, Option<String>)> {
+    if st.driver_binding_fault {return None;}
     if st.adb_target.is_empty() {
         return Some((None, None)); // Explicit single-USB mode.
     }

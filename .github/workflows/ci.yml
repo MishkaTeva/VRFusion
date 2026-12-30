@@ -531,6 +531,7 @@ jobs:
           app_src/com/vrfusion/tracker/DecodedOutputDrain.java \
           app_src/com/vrfusion/tracker/StereoGeometry.java \
           app_src/com/vrfusion/tracker/DisplayRefreshTelemetry.java \
+          app_src/com/vrfusion/tracker/DriverDisplayQuery.java \
           app_src/com/vrfusion/tracker/HdrStatusTelemetry.java \
           app_src/com/vrfusion/tracker/CodecStatusTelemetry.java \
           app_src/com/vrfusion/tracker/LocalCodecAdvertisement.java \

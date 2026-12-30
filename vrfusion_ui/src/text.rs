@@ -483,6 +483,7 @@ catalog! {
     LanIdleCapsNeeded => ("Открой VRFusion на выбранном телефоне и нажми «Проверить кодеки/HDR».", "Open VRFusion on the selected phone and press Verify codecs/HDR."),
     LanSelectionLocked => ("Останови текущую VR-сессию, чтобы сменить телефон.", "Stop the current VR session before changing phones."),
     LanActiveBinding => ("Активный телефон (драйвер)", "Active phone (driver)"),
+    LanBindingUnconfirmed => ("Драйвер вернул противоречивое состояние телефона. Ждём подтверждения; команды и смена телефона заблокированы.", "The driver reported inconsistent phone state. Waiting for confirmation; phone commands and selection are blocked."),
     LanBindingMismatch => ("Активный телефон не совпадает с выбранным. Команды не отправляются.", "Active phone differs from selection. Phone commands are not sent."),
     DisabledInPreview => ("Выключено в просмотре", "Disabled in preview"),
     Connected => ("Подключён", "Connected"),

@@ -258,8 +258,7 @@ public class VRFusionService extends Service implements SensorEventListener {
                 :displayCapabilityCache.getUncached(SystemClock::elapsedRealtime,read);
         return value==null||activeService!=this||cached!=displayCacheEnabled?DisplayCapabilitySnapshot.UNKNOWN:value;
     }
-    private volatile DisplayRefreshTelemetry.DriverDisplayState driverDisplayState;
-    private volatile long driverDisplayAtMs;
+    private DisplayRefreshTelemetry.DriverDisplayReceipt driverDisplayReceipt;
     private volatile long driverDisplayNextPoll;
     private volatile long driverDisplayGeneration;
     private volatile boolean driverDisplayPollQueued;
@@ -415,12 +414,15 @@ public class VRFusionService extends Service implements SensorEventListener {
         }
     }
 
-    private static DisplayRefreshTelemetry.DriverDisplayState freshDriverDisplay() {
+    static DisplayRefreshTelemetry.DriverDisplayState freshDriverDisplay() {
         VRFusionService service = activeService;
-        if (service == null || !service.isRunning || service.pcAddress == null) return null;
-        service.scheduleDriverDisplayPoll();
-        if (SystemClock.elapsedRealtime() - service.driverDisplayAtMs > 1500) return null;
-        return service.driverDisplayState;
+        if (service == null) return null;
+        synchronized(service) {
+            if (activeService != service || !service.isRunning || service.pcAddress == null) return null;
+            service.scheduleDriverDisplayPoll();
+            DisplayRefreshTelemetry.DriverDisplayReceipt receipt=service.driverDisplayReceipt;
+            return receipt==null?null:receipt.currentAt(service.pcAddress,service.driverDisplayGeneration,SystemClock.elapsedRealtime());
+        }
     }
 
     public static int getCameraAppliedMode() {
@@ -440,8 +442,7 @@ public class VRFusionService extends Service implements SensorEventListener {
 
     private synchronized void resetDriverDisplayState() {
         driverDisplayGeneration++;
-        driverDisplayState = null;
-        driverDisplayAtMs = 0;
+        driverDisplayReceipt = null;
         driverDisplayNextPoll = 0;
     }
 
@@ -455,33 +456,14 @@ public class VRFusionService extends Service implements SensorEventListener {
         driverCommandExecutor.execute(() -> {
             try {
                 if (activeService != this || !isRunning || generation != driverDisplayGeneration || !address.equals(pcAddress)) return;
-                DisplayRefreshTelemetry.DriverDisplayState state = null;
-                try {
-                    DatagramSocket socket = ensureDriverSocket();
-                    byte[] data = "GET_DISPLAY_CONTROLS".getBytes("US-ASCII");
-                    socket.send(new DatagramPacket(data, data.length, address, 9555));
-                    byte[] reply = new byte[128];
-                    DatagramPacket packet = new DatagramPacket(reply, reply.length);
-                    long deadline = SystemClock.elapsedRealtime() + 180L;
-                    while (SystemClock.elapsedRealtime() < deadline) {
-                        socket.receive(packet);
-                        if (!address.equals(packet.getAddress()) || packet.getPort() != 9555) continue;
-                        DisplayRefreshTelemetry.DriverDisplayState parsed = DisplayRefreshTelemetry.parseDriverDisplayState(
-                                new String(reply, 0, packet.getLength(), "US-ASCII"));
-                        if (parsed != null) {
-                            state = parsed;
-                            break;
-                        }
+                DisplayRefreshTelemetry.DriverDisplayReceipt receipt=DriverDisplayQuery.query(address,9555,generation,SystemClock::elapsedRealtime);
+                // Publish atomically with selection reset and only for the current peer.
+                // A failed poll leaves the prior receipt to its original TTL.
+                synchronized(this) {
+                    if (receipt!=null && activeService==this && isRunning
+                            && receipt.currentAt(pcAddress,driverDisplayGeneration,SystemClock.elapsedRealtime())!=null) {
+                        driverDisplayReceipt=receipt;
                     }
-                } catch (java.net.SocketTimeoutException ignored) {
-                } catch (Exception ignored) {
-                    resetDriverSocket();
-                }
-                // Preserve last valid driverDisplayState on a single dropped poll; the 1500 ms TTL expires it.
-                if (state != null && activeService == this && isRunning
-                        && generation == driverDisplayGeneration && address.equals(pcAddress)) {
-                    driverDisplayState = state;
-                    driverDisplayAtMs = SystemClock.elapsedRealtime();
                 }
             } finally { driverDisplayPollQueued = false; }
         });

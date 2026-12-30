@@ -91,7 +91,22 @@ public final class AudioWireTest {
         retry.reset();check(retry.retry(50)&&retry.retry(60)&&!retry.retry(59)&&!retry.retry(61),"clock rollback above initial tick also retires retry");
         retry.reset();check(retry.retry(0),"new explicit generation resets retry");
     }
+    private static void playbackIngress()throws Exception {
+        check(AudioWire.acceptPlaybackSequence(0,0,100,100)==1,"first playback sequence");
+        check(AudioWire.acceptPlaybackSequence(Integer.MAX_VALUE,Integer.MAX_VALUE,100,2599)==Integer.MIN_VALUE,"signed rollover");
+        check(AudioWire.acceptPlaybackSequence(-1,-1,100,2599)==0,"wire rollover");
+        for(long now:new long[]{99,2600,2601,-1,Long.MAX_VALUE}) {
+            try{AudioWire.acceptPlaybackSequence(0,0,100,now);throw new AssertionError("expired/future playback control accepted: "+now);}
+            catch(IOException expected){check(expected.getMessage().equals("audio control lease expired"),"incorrect rejection");}
+        }
+        try{AudioWire.acceptPlaybackSequence(0,0,-1,0);throw new AssertionError("unknown control accepted");}
+        catch(IOException expected){check(expected.getMessage().equals("audio control lease expired"),"incorrect rejection");}
+        try{AudioWire.acceptPlaybackSequence(0,1,100,100);throw new AssertionError("wrong sequence accepted");}
+        catch(IOException expected){check(expected.getMessage().equals("invalid playback sequence"),"incorrect rejection");}
+    }
+
     public static void main(String[] args)throws Exception {
+        playbackIngress();
         playbackOwnership();
         byte[] tone=new byte[1920]; // synthetic stereo PCM impulse pattern, no recorded audio
         for(int i=0;i<tone.length;i++)tone[i]=(byte)(i&255);

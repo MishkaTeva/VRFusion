@@ -140,7 +140,18 @@ static void test_queue_model(){
     verify(actual.pop().empty(),"empty final pop");compare();
     verify(evictions&&multipleEvictions&&partialEvictions&&shortReads&&emptyPops&&zeroReads&&nonemptyClears&&rejectedPushes&&rejectedReads,"required operation coverage");
 }
+static void test_status_freshness(){
+    using Clock=std::chrono::steady_clock;using Ms=std::chrono::milliseconds;
+    auto t=Clock::time_point{}+Ms(5000);
+    CHECK(status_fresh(t,t));CHECK(status_fresh(t,t+Ms(2499)));
+    CHECK(!status_fresh(t,t+Ms(2500)));CHECK(!status_fresh(t,t+Ms(2501)));
+    CHECK(!status_fresh(t,t-Ms(1)));
+    CHECK(!status_fresh(Clock::time_point::min(),Clock::time_point::max()));
+    CHECK(status_fresh(Clock::time_point::max()-Ms(2499),Clock::time_point::max()));
+}
+
 int main(){
+    test_status_freshness();
     test_frame_ledger();
     test_queue_model();
     std::array<uint8_t,max_payload> pcm{};pcm[0]=0x5a;pcm.back()=0x9c;

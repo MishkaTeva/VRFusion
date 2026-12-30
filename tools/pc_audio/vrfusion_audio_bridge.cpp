@@ -1,4 +1,4 @@
-﻿#define WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -393,7 +393,7 @@ int bridge(const Args& a,std::string token,const Lifetime& life){
     auto now=Clock::now(),last_status=now,last_control=now-Ms(1000),last_report=now,last_clock_report=now,sending_since=now,next_synth=now;
     while(!life.stopped()){
         now=Clock::now();
-        if(now-last_status>Ms(2500))throw std::runtime_error("phone audio status timeout");
+        if(!status_fresh(last_status,now))throw std::runtime_error("phone audio status timeout");
         if(now-last_report>=Ms(1000)){
             std::cout<<"VRAUDIO_STATUS playback_actual="<<(actual&1u?1:0)<<" mic_actual="<<(actual&2u?1:0)
                 <<" mic_channels="<<mic_channels<<" tx_frames="<<tx_frames<<" rx_frames="<<rx_frames
@@ -417,9 +417,11 @@ int bridge(const Args& a,std::string token,const Lifetime& life){
             if(n==0)throw std::runtime_error("phone audio disconnected");
             if(n<0){if(WSAGetLastError()==WSAEWOULDBLOCK)break;throw std::runtime_error("audio receive failed");}
             decoder.feed(input.data(),static_cast<size_t>(n),[&](Header h,const uint8_t* p,size_t){
+                const auto received=Clock::now();
+                if(!status_fresh(last_status,received))throw std::runtime_error("phone audio status timeout");
                 if(h.kind==Kind::Status){
                     if(h.seq&~desired)throw std::runtime_error("phone reported unrequested audio direction");
-                    actual=h.seq;mic_channels=h.channels;last_status=Clock::now();
+                    actual=h.seq;mic_channels=h.channels;last_status=received;
                     if(!(actual&2u)){rx.clear();}
                 }else if(h.kind==Kind::Mic){
                     if(!(desired&2u))throw std::runtime_error("unrequested phone microphone frame");
@@ -428,7 +430,10 @@ int bridge(const Args& a,std::string token,const Lifetime& life){
                 }else throw std::runtime_error("invalid phone audio frame direction");
             });
         }
+        if(!status_fresh(last_status,Clock::now()))throw std::runtime_error("phone audio status timeout");
         if(render)render->pump(rx);
+        now=Clock::now();
+        if(!status_fresh(last_status,now))throw std::runtime_error("phone audio status timeout");
         if(sending.empty()){
             if(now-last_control>=Ms(800)){sending=packet({Kind::Desired,0,0,desired});sending_frames=0;last_control=now;}
             else if(!tx.empty()){

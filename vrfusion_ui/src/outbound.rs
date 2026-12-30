@@ -552,6 +552,31 @@ mod tests {
     }
 
     #[test]
+    fn binding_only_setting_permit_rechecked_at_queue_and_connect() {
+        let now=Instant::now();let owner=crate::profile_session::ProfileSession::<u8>::default();
+        let revoker=owner.binding_revoker();
+        let permit=owner.binding_send_permit(0,now).unwrap();
+        assert!(owner.manual_permit(now).is_none());
+        assert!(permit.valid_at(now)&&!permit.valid_at(now+Duration::from_millis(500)));
+        assert!(!permit.valid_at(now.checked_sub(Duration::from_millis(1)).unwrap()));
+        let cmd=OutboundCmd::GuardedPhoneReliable{addr:"192.0.2.1:9552".parse().unwrap(),payload:"LANG RU".into(),permit:permit.clone()};
+        assert!(cmd.valid_now());
+        let phone=CommandQueue::new();assert_eq!(phone.push(cmd.clone()),Ok(()));
+        // A fault/new route revision during TCP connect invalidates the queued permit;
+        // it must neither write nor fall back to UDP.
+        reliable_send(Some(&permit),||{revoker.invalidate();Ok(())},|_|panic!("stale settings write"),||panic!("stale settings fallback"));
+        assert!(!cmd.valid_now());
+        assert!(owner.binding_send_permit(0,now).is_none());
+        assert!(owner.binding_send_permit(1,now).is_some());
+        let mut active=crate::profile_session::ProfileSession::default();
+        assert!(active.observe(Some((1u8,now+Duration::from_secs(2))),None,now));
+        let optical=active.manual_permit(now).unwrap();
+        let binding=active.binding_send_permit(0,now).unwrap();
+        assert!(!binding.same_epoch(&optical));
+        active.revoke();assert!(!binding.valid_at(now));
+    }
+
+    #[test]
     fn expired_permit_never_connects_sends_or_writes() {
         let now = Instant::now();
         let mut owner = crate::profile_session::ProfileSession::default();

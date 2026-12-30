@@ -1141,7 +1141,7 @@ impl UpdateProbe {
     }
     fn portable_hint_with(&mut self,root:&std::path::Path,now:Instant,probe:impl FnOnce(&std::path::Path)->bool)->bool{
         if let Some((cached,at,result))=&self.portable_hint{
-            if cached==root && now.saturating_duration_since(*at)<Duration::from_secs(5){return *result;}
+            if cached==root && now.checked_duration_since(*at).is_some_and(|age|age<Duration::from_secs(5)){return *result;}
         }
         let result=probe(root);
         self.portable_hint=Some((root.to_owned(),now,result));result
@@ -1204,6 +1204,17 @@ mod tests {
         let mut failed=UpdateProbe::disabled();
         let (tx,rx)=mpsc::channel();failed.install_rx=Some(rx);tx.send(false).unwrap();
         assert!(!failed.poll_install_launched()&&!failed.installing()&&failed.failed);
+    }
+
+    #[test]
+    fn portable_hint_future_receipt_is_not_current(){
+        let mut probe=UpdateProbe::disabled();let t=Instant::now();
+        let root=std::path::Path::new("synthetic-root");
+        assert!(probe.portable_hint_with(root,t+Duration::from_secs(2),|_|true));
+        let mut calls=0;
+        assert!(!probe.portable_hint_with(root,t,|_|{calls+=1;false}));
+        assert_eq!(calls,1);
+        assert!(!probe.portable_hint_with(root,t+Duration::from_secs(1),|_|panic!("cached")));
     }
 
     #[test]

@@ -66,7 +66,7 @@ use config::{ConfigKind, ConfigWriter, SaveRetry, resolve_start, stream_json, lo
     apply_saved_driver_cfg, apply_saved_overlay_cfg, state_optics, set_state_optics, ui_json_with_legacy, private_profile_root, saved_phone_commands};
 #[cfg(test)]
 use config::{ui_json, write_file_atomic, save_stream_cfg, saved_fps_cap, saved_radar_alert_distance};
-use outbound::{send_udp, send_phone_cmd, send_udp_guarded, send_phone_cmd_guarded, send_phone_cmd_udp_guarded, COMMAND_QUEUE_OVERLOADED, COMMAND_WORKER_UNAVAILABLE};
+use outbound::{send_udp, send_udp_guarded, send_phone_cmd_guarded, send_phone_cmd_udp_guarded, COMMAND_QUEUE_OVERLOADED, COMMAND_WORKER_UNAVAILABLE};
 #[cfg(test)]
 use outbound::{enqueue_command, enqueue_routed, phone_control_address, CommandQueue, OutboundCmd, MAX_COMMAND_QUEUE};
 pub(crate) use process::{valid_usb_serial, run_process_with_timeout};
@@ -267,6 +267,7 @@ struct AppState {
     serial: String,
     phone_ip: String,
     driver_binding: Option<(Instant, Option<Ipv4Addr>)>,
+    driver_binding_fault: bool,
     driver_profile_binding: Option<ProfileBinding>,
     driver_binding_revision: u64,
     imu_alive: bool,
@@ -354,6 +355,7 @@ impl Default for AppState {
             serial: String::new(),
             phone_ip: String::new(),
             driver_binding: None,
+            driver_binding_fault: false,
             driver_profile_binding: None,
             driver_binding_revision: 0,
             imu_alive: false,
@@ -457,8 +459,9 @@ fn connect_telemetry_udp(port: u16, read_timeout: Duration) -> Option<UdpSocket>
 
 // A legacy status reply may describe the selected IP but cannot establish
 // optical authority. Each modern request has a new socket and echoed nonce.
-fn poll_imu_binding() -> (Option<Option<Ipv4Addr>>,Option<Option<ProfileBinding>>) {
+fn poll_imu_binding() -> (Option<Option<Ipv4Addr>>,Option<Option<ProfileBinding>>,bool) {
     let mut replied=false;
+    let mut malformed_route=false;
     if let Some(nonce)=phone_target::binding_nonce() {
         if let Some(sock)=connect_telemetry_udp(DRIVER_PORT,Duration::from_millis(120)) {
             let cmd=format!("GET_IMU_SESSION {nonce}");
@@ -471,9 +474,10 @@ fn poll_imu_binding() -> (Option<Option<Ipv4Addr>>,Option<Option<ProfileBinding>
                     if n<buf.len() {
                         if let Some((ip,proof))=std::str::from_utf8(&buf[..n]).ok()
                             .and_then(|text|parse_profile_binding(text,&nonce,requested,received)) {
-                            return (Some(ip),Some(proof));
+                            return (Some(ip),Some(proof),false);
                         }
                     }
+                    malformed_route|=buf[..n].starts_with(b"IMU_SESSION:");
                 }
             }
         }
@@ -486,10 +490,21 @@ fn poll_imu_binding() -> (Option<Option<Ipv4Addr>>,Option<Option<ProfileBinding>
         let mut buf=[0u8;256];
         let n=sock.recv(&mut buf).ok()?;
         legacy_replied=true;
+        malformed_route|=buf[..n].starts_with(b"IMU_SESSION:");
         if n>=buf.len(){return None;}
         parse_driver_binding(std::str::from_utf8(&buf[..n]).ok()?)
     });
-    (legacy,(replied||legacy_replied).then_some(None))
+    (legacy,(replied||legacy_replied).then_some(None),legacy.is_none()&&malformed_route)
+}
+
+// A recognizable but malformed route response is not a confirmed unbound
+// state. Retain the fault through lost polls until valid evidence or driver loss.
+fn publish_binding_fault(st:&mut AppState,binding:Option<Option<Ipv4Addr>>,malformed:bool,driver_ok:bool,
+    revoker:&profile_session::BindingRevoker) {
+    let fault=driver_ok&&binding.is_none()&&(st.driver_binding_fault||malformed);
+    if fault!=st.driver_binding_fault {st.driver_binding_revision=revoker.invalidate();}
+    st.driver_binding_fault=fault;
+    if fault {st.phone_connected=false;st.phone_ip.clear();}
 }
 
 fn publish_optical_binding(st:&mut AppState,binding:Option<Option<Ipv4Addr>>,proof:Option<Option<ProfileBinding>>,
@@ -582,10 +597,11 @@ fn start_telemetry_thread(state: Arc<Mutex<AppState>>, optics_binding: profile_s
             }
 
             // Correlated, request-start-bound local proof; legacy fallback status only.
-            let (binding,proof)=if drv_ok {poll_imu_binding()} else {(None,None)};
+            let (binding,proof,malformed)=if drv_ok {poll_imu_binding()} else {(None,None,false)};
             // Publish the current sample before polling the overlay.
             {
                 let mut st = lock_unpoisoned(&state);
+                publish_binding_fault(&mut st,binding,malformed,drv_ok,&optics_binding);
                 publish_optical_binding(&mut st,binding,proof,drv_ok,Instant::now(),&optics_binding);
                 st.driver_ok = drv_ok;
                 st.imu_alive = driver_sample.is_some_and(|sample| sample.imu_is_current(Instant::now()));
@@ -707,7 +723,7 @@ impl ImportPanel {
 }
 
 fn optical_route(st: &AppState, key: Option<phone_hdr::PhoneKey>, now: Instant, active: bool) -> Option<(OpticalRoute, Instant)> {
-    if !active || !st.phone_connected { return None; }
+    if !active || !st.phone_connected || st.driver_binding_fault { return None; }
     let (at, Some(bound)) = st.driver_binding? else { return None; };
     if at > now || st.phone_ip.parse::<Ipv4Addr>().ok() != Some(bound) { return None; }
     let proof=st.driver_profile_binding.as_ref()?;
@@ -907,7 +923,7 @@ struct AudioClockConsent {
     deadline:Instant,
 }
 fn audio_clock_idle(st:&AppState,now:Instant)->bool{
-    !st.driver_binding.is_some_and(|(_,ip)|ip.is_some())&&st.driver_profile_binding.is_none()
+    !st.driver_binding_fault&&!st.driver_binding.is_some_and(|(_,ip)|ip.is_some())&&st.driver_profile_binding.is_none()
         && !st.driver_sample.is_some_and(|s|!s.is_current(now)||s.imu_is_current(now))
 }
 impl AudioClockConsent {
@@ -1439,7 +1455,7 @@ impl VRFusionApp {
     }
 
     fn phone_setting_route(&self,st:&AppState,now:Instant,allow_explicit_idle:bool)->Option<PhoneSettingRoute>{
-        if self.preview {return None;}
+        if self.preview || st.driver_binding_fault {return None;}
         outbound::phone_control_address(&st.phone_ip)?;
         // Explicit current ADB selection is an independent existing workflow.
         if st.phone_connected&&!st.serial.is_empty(){return Some(PhoneSettingRoute::VerifiedAdb);}
@@ -1457,14 +1473,21 @@ impl VRFusionApp {
 
     fn send_phone_setting(&self,st:&AppState,command:&str,allow_explicit_idle:bool)->bool{
         match self.phone_setting_route(st,Instant::now(),allow_explicit_idle) {
-            Some(PhoneSettingRoute::VerifiedAdb)=>send_phone_cmd(&st.phone_ip,command),
+            Some(PhoneSettingRoute::VerifiedAdb)=>{
+                let shared=lock_unpoisoned(&self.state);
+                if shared.driver_binding_fault||shared.driver_binding_revision!=st.driver_binding_revision
+                    ||shared.adb_target!=st.adb_target{return false;}
+                let Some(permit)=self.profile_session.binding_send_permit(shared.driver_binding_revision,Instant::now()) else{return false;};
+                send_phone_cmd_guarded(&st.phone_ip,command,&permit);
+            },
             Some(PhoneSettingRoute::ExplicitIdle)=>{
                 // Recheck the real current revision before enqueue, while the
                 // telemetry publisher cannot change the shared binding. An
                 // already submitted explicit action is not recalled.
                 let shared=lock_unpoisoned(&self.state);
                 if !self.explicit_idle_allowed_locked(st,&shared,Instant::now()){return false;}
-                send_phone_cmd(&st.phone_ip,command);
+                let Some(permit)=self.profile_session.binding_send_permit(shared.driver_binding_revision,Instant::now()) else{return false;};
+                send_phone_cmd_guarded(&st.phone_ip,command,&permit);
             }
             Some(PhoneSettingRoute::Measured(permit))=>send_phone_cmd_guarded(&st.phone_ip,command,&permit),
             None=>return false,
@@ -1856,7 +1879,7 @@ impl VRFusionApp {
 
     fn selection_locked(&self, st: &AppState, now: Instant) -> bool {
         self.preview || self.pending_start_save.is_some() || self.starting.is_some() || self.stopping.is_some() || self.retry_stop_after_start
-            || st.driver_sample.is_some_and(|sample|sample.imu_is_current(now)) || current_driver_binding(st, now).is_some() || driver_binding_receipt_in_future(st, now)
+            || st.driver_sample.is_some_and(|sample|sample.imu_is_current(now)) || current_driver_binding(st, now).is_some() || driver_binding_receipt_in_future(st, now) || st.driver_binding_fault
             || self.session_outcome.as_ref().is_some_and(|o| o.operation == Operation::Start
                 && matches!(o.status, SessionStatus::Started | SessionStatus::AlreadyRunning | SessionStatus::TimedOut | SessionStatus::OwnerUnobserved))
     }
@@ -1874,6 +1897,7 @@ impl VRFusionApp {
             return;
         };
         self.retire_audio_clock();
+        self.profile_session.revoke(); // fence queued commands before publishing target
         {
             let mut s = lock_unpoisoned(&self.state);
             if s.adb_target != target || s.lan_selection {
@@ -1911,6 +1935,7 @@ impl VRFusionApp {
         if self.selection_locked(&lock_unpoisoned(&self.state), Instant::now()) || !phone.ip.is_private()
             || !self.lan_phones.iter().any(|known| known.ip == phone.ip) { return; }
         self.retire_audio_clock();
+        self.profile_session.revoke(); // fence queued commands before publishing target
         let target = phone.ip.to_string();
         {
             let mut s = lock_unpoisoned(&self.state);
@@ -3555,7 +3580,7 @@ impl VRFusionApp {
         }
         let idle_probe = idle_lan_probe || idle_usb_status;
         let active_selected_probe=target_locked && ((current_driver_binding(&st, now).is_some() && !st.phone_ip.is_empty()) || self.starting.is_some());
-        let allow_phone_probe = self.lan_scan.is_none() && (idle_usb_status || active_selected_probe
+        let allow_phone_probe = !st.driver_binding_fault && self.lan_scan.is_none() && (idle_usb_status || active_selected_probe
             || (idle_lan_probe && self.lan_verify_until.is_some_and(|until| now < until)));
         if self.profile_binding_revision != st.driver_binding_revision {
             // Invalidate pre-transition identity samples/pending polls, even if the
@@ -3943,7 +3968,9 @@ impl VRFusionApp {
                                 if st.adb_target.is_empty() && !self.preview {
                                     ui.label(egui::RichText::new(Text::SingleUSBDeviceMode.get(en)).size(14.0).color(Self::MUTED));
                                 }
-                                if let Some(bound) = current_driver_binding(&st, now) {
+                                if st.driver_binding_fault {
+                                    ui.label(egui::RichText::new(Text::LanBindingUnconfirmed.get(en)).color(Self::AMBER));
+                                } else if let Some(bound) = current_driver_binding(&st, now) {
                                     ui.label(format!("{}: {bound}", Text::LanActiveBinding.get(en)));
                                     if st.phone_ip.is_empty() {
                                         ui.label(egui::RichText::new(Text::LanBindingMismatch.get(en)).color(Self::AMBER));
@@ -6134,6 +6161,58 @@ mod tests {
         let other=AdbStatus::Connected {endpoint:"OtherUSB".into(),ip:None,control_ip:Some(IpAddr::V4(ip)),battery:None,charging:false};
         assert_eq!(capability_phone_key(&st,&other,false),Some(phone_hdr::PhoneKey::Usb {serial:"ExactUSB".into()}));
         assert!(capability_phone_key(&st,&status,true).is_none());
+    }
+
+    #[test]
+    fn legacy_binding_does_not_assert_contradictory_route() {
+        let ip:Ipv4Addr="192.0.2.5".parse().unwrap();
+        assert_eq!(parse_driver_binding("IMU_SESSION:BOUND=1;IP=192.0.2.5"),Some(Some(ip)));
+        assert_eq!(parse_driver_binding("IMU_SESSION:BOUND=0;IP=;LEFT_MS=0;ACCEPTED=0;FUTURE=1"),Some(None));
+        assert_eq!(parse_driver_binding("IMU_SESSION:BOUND=1;IP=192.0.2.5;LEFT_MS=6000;IMU_AGE"),Some(Some(ip)));
+        for malformed in ["IMU_SESSION:BOUND=0;IP=192.0.2.5", "IMU_SESSION:BOUND=0;IP=;LEFT_MS=1",
+            "IMU_SESSION:BOUND=1;IP=192.0.2.5;LEFT_MS=0", "IMU_SESSION:BOUND=1;IP=192.0.2.5;LEFT_MS=0600",
+            "IMU_SESSION:BOUND=1;IP=192.0.2.5;LEFT_MS=1;LEFT_MS=1", "IMU_SESSION:BOUND=0;IP=;BOUND",
+            "IMU_SESSION:BOUND=0;IP=;IP", "IMU_SESSION:BOUND=0;IP=;LEFT_MS",
+            "IMU_SESSION:BOUND=0;IP=;INVALID", "IMU_SESSION:BOUND=0;IP=;X=é"] {
+            assert_eq!(parse_driver_binding(malformed),None,"{malformed}");
+        }
+        assert_eq!(parse_driver_binding(&format!("IMU_SESSION:BOUND=0;IP=;X={}","x".repeat(256))),None);
+    }
+
+    #[test]
+    fn malformed_route_stays_uncertain_until_valid_reply_or_driver_loss() {
+        let now=Instant::now();let ip:Ipv4Addr="192.0.2.5".parse().unwrap();
+        let mut st=AppState::default();st.adb_target="ExactUSB".into();
+        let connected=AdbStatus::Connected{endpoint:"ExactUSB".into(),ip:None,control_ip:Some(IpAddr::V4(ip)),battery:None,charging:false};
+        let mut app=offline_test_app(Path::new("synthetic-no-writes"));app.preview=false;
+        let revoker=app.profile_session.binding_revoker();
+        apply_adb_snapshot(&mut st,connected.clone(),false);assert!(st.phone_connected);
+        assert!(!app.selection_locked(&st,now));
+        // A generic old driver failure does not masquerade as malformed route data.
+        publish_binding_fault(&mut st,None,false,true,&revoker);assert!(!st.driver_binding_fault);
+        let revision=st.driver_binding_revision;
+        publish_binding_fault(&mut st,None,true,true,&revoker);
+        assert!(st.driver_binding_fault&&st.driver_binding_revision!=revision);
+        st.driver_binding=Some((now,Some(ip)));
+        assert!(current_driver_binding(&st,now).is_none());
+        assert!(!st.phone_connected&&st.phone_ip.is_empty());
+        let fault_revision=st.driver_binding_revision;
+        publish_binding_fault(&mut st,None,false,true,&revoker);
+        assert!(st.driver_binding_fault&&st.driver_binding_revision==fault_revision);
+        apply_adb_snapshot(&mut st,connected.clone(),false);
+        assert!(!st.phone_connected&&st.phone_ip.is_empty());
+        assert!(app.selection_locked(&st,now)&&start_destination(&st).is_none()&&!audio_clock_idle(&st,now));
+        // A stale cloned ADB frame cannot be treated as newly verified.
+        st.phone_connected=true;st.phone_ip=ip.to_string();st.serial="ExactUSB".into();
+        assert!(app.phone_setting_route(&st,now,true).is_none());
+        publish_binding_fault(&mut st,Some(None),false,true,&revoker);
+        publish_optical_binding(&mut st,Some(None),Some(None),true,now,&revoker);
+        assert!(!st.driver_binding_fault&&st.driver_binding_revision!=fault_revision);
+        apply_adb_snapshot(&mut st,connected.clone(),false);assert!(st.phone_connected);
+        publish_binding_fault(&mut st,None,true,true,&revoker);
+        publish_binding_fault(&mut st,None,false,false,&revoker);
+        assert!(!st.driver_binding_fault);
+        apply_adb_snapshot(&mut st,connected,false);assert!(st.phone_connected);
     }
 
     #[test]

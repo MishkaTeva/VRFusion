@@ -166,6 +166,23 @@ final class DisplayRefreshTelemetry {
         }
     }
 
+    /** A single immutable response and its exact local session/peer fence.
+     * Request time bounds freshness; a delayed or future receipt is not evidence. */
+    static final class DriverDisplayReceipt {
+        final DriverDisplayState state;
+        final java.net.InetAddress peer;
+        final long generation, requestedAt, receivedAt;
+        DriverDisplayReceipt(DriverDisplayState state,java.net.InetAddress peer,long generation,long requestedAt,long receivedAt){
+            this.state=state;this.peer=peer;this.generation=generation;
+            this.requestedAt=requestedAt;this.receivedAt=receivedAt;
+        }
+        DriverDisplayState currentAt(java.net.InetAddress selected,long currentGeneration,long now){
+            return state!=null&&peer!=null&&peer.equals(selected)&&generation==currentGeneration
+                    &&requestedAt>=0&&receivedAt>=requestedAt&&now>=receivedAt&&now-requestedAt<=1500
+                    ?state:null;
+        }
+    }
+
     /** Selected driver response: strict grammar, unknown on any malformed
      * field; a camera command acceptance is not evidence of fresh imagery. */
     static DriverDisplayState parseDriverDisplayState(String reply) {

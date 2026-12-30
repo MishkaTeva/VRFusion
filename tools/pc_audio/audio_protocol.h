@@ -1,6 +1,8 @@
 #pragma once
 #include <algorithm>
 #include <array>
+#include <chrono>
+#include <type_traits>
 #include <deque>
 #include <utility>
 #include <cstddef>
@@ -16,6 +18,17 @@ constexpr unsigned sample_rate=48000, max_frames=480, header_bytes=12, max_paylo
 constexpr size_t queue_frames=sample_rate*60/1000, stereo_frame_bytes=4;
 constexpr size_t endpoint_limit=128, endpoint_scan_limit=256, endpoint_list_bytes=64*1024;
 constexpr unsigned heartbeat_timeout_ms=12000;
+// Phone STATUS freshness is separate from the process lifetime heartbeat.
+inline bool status_fresh(std::chrono::steady_clock::time_point last,std::chrono::steady_clock::time_point now)noexcept {
+    using Duration=std::chrono::steady_clock::duration;
+    using Unsigned=std::make_unsigned_t<Duration::rep>;
+    if(now<last)return false;
+    // Compare ordered ticks in unsigned arithmetic, including synthetic min/max.
+    const auto age=static_cast<Unsigned>(now.time_since_epoch().count())-
+                   static_cast<Unsigned>(last.time_since_epoch().count());
+    const auto limit=static_cast<Unsigned>(std::chrono::duration_cast<Duration>(std::chrono::milliseconds(2500)).count());
+    return age<limit;
+}
 inline bool valid_endpoint_id(const std::string& id) {
     if(id.empty()||id.size()>512||id.front()=='-')return false;
     for(unsigned char c:id)if(c<0x20||c>0x7e)return false;
