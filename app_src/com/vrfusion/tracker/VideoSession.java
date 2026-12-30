@@ -149,6 +149,40 @@ abstract class VideoSession {
         void close();
     }
 
+    static final long DIRECT_NORMAL_INPUT_NS = 20_000_000L;
+    private static final long DIRECT_STARTUP_INPUT_NS = 250_000_000L;
+
+    /** One startup window per codec, not a fresh 250 ms allowance for every NAL.
+     * After the first actual output or after the window, use the normal wait. */
+    static long directInputBudget(long firstInput, long now, boolean outputSeen) {
+        long elapsed = now - firstInput;
+        if (outputSeen || elapsed < 0 || elapsed >= DIRECT_STARTUP_INPUT_NS)
+            return DIRECT_NORMAL_INPUT_NS;
+        return Math.max(DIRECT_NORMAL_INPUT_NS, DIRECT_STARTUP_INPUT_NS - elapsed);
+    }
+
+    /** Retain the same NAL while the vendor codec starts. Poll and drain under
+     * one monotonic budget, checking cancellation between native calls. This
+     * cannot preempt a native call already entered. */
+    static int awaitStartupInput(long budget, java.util.function.LongToIntFunction dequeue,
+                                 Runnable drain, java.util.function.BooleanSupplier stopped,
+                                 java.util.function.LongSupplier clock) {
+        long started = clock.getAsLong();
+        budget = Math.min(DIRECT_STARTUP_INPUT_NS, budget);
+        for (int attempt=0; attempt<32 && !stopped.getAsBoolean(); attempt++) {
+            long elapsed=clock.getAsLong()-started;
+            if (elapsed<0 || elapsed>=budget) break;
+            long remainingUs=(budget-elapsed)/1000L;
+            if (remainingUs<=0) break;
+            int index=dequeue.applyAsInt(Math.min(10_000L,remainingUs));
+            if (stopped.getAsBoolean()) break;
+            if (index>=0) return index;
+            elapsed=clock.getAsLong()-started;
+            if (elapsed<0 || elapsed>=budget) break;
+            drain.run();
+        }
+        return -1;
+    }
     /** Poll finished codec outputs four times per refresh, regardless of TCP chunk timing.
      * The floor avoids spinning; unknown display rates use the low-latency default. */
     static long outputPollMillis(float refreshHz) {

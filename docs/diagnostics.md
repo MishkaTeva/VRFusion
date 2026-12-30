@@ -667,6 +667,15 @@ For direct playback only, omit a syntactically complete two-byte AVC AUD
 unit must not exhaust the codec input pool. Exact header and RBSP trailing bits
 are checked even before codec detection; SPS/PPS, SEI, slices, malformed AUD,
 and all complete-AU/Dolby bytes retain their original handling.
+
+For direct codecs during startup only, input misses retain the same NAL and
+retry in 10 ms slices, draining between attempts. The startup allowance is
+one 250 ms monotonic window per codec measured from its first actual NAL input
+attempt; it is not renewed per NAL, and the normal 20 ms wait is restored
+once the first output is submitted or the window expires. A pending attempt
+may finish its existing bounded wait; vendor calls already entered cannot be
+preempted. Stop and a terminal timeout still retire ownership as before.
+
 For the ordinary per-NAL decoder path, an Annex-B loss, input-buffer timeout,
 an unavailable/too-small input buffer, or an eligible transient/recoverable
 MediaCodec input/output error now retires only that TCP peer rather
@@ -690,4 +699,8 @@ per peer) each passed intentional parser overflow, old socket closure, fresh
 peer and resumed Surface submissions through frame 240, with zero observed
 input timeouts. This proves that synthetic transport/reconnection case, not
 physical optical output, live game latency, or other codec/device behavior.
-No new stream setting is enabled.
+At 60/90/120 FPS on the same Redmi, 360 generated NVENC frames per peer
+and two peers per codec/rate passed the synthetic parser-overflow/reconnection
+test after the startup wait change, with no observed input timeouts and
+resumed submission counters through frame 600. This is not a measurement of
+physical display FPS or game latency. No new stream setting is enabled.

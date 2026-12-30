@@ -415,6 +415,27 @@ public final class VideoSessionTest {
                     "nonrecoverable error must stop instead of reconnecting");
         } finally { gate.stop(f); }
     }
+    private static void boundedStartupInput() {
+        check(VideoSession.directInputBudget(0,0,false)==250_000_000L,"first startup window");
+        check(VideoSession.directInputBudget(0,200_000_000L,false)==50_000_000L,"no renewed startup budget");
+        check(VideoSession.directInputBudget(0,231_000_000L,false)==20_000_000L,"normal floor");
+        check(VideoSession.directInputBudget(0,1,true)==20_000_000L,"actual output ends startup allowance");
+        check(VideoSession.directInputBudget(0,-1,false)==20_000_000L,"regressing clock fail closed");
+        long[] now={0}; int[] calls={0}, drains={0};
+        int ready=VideoSession.awaitStartupInput(250_000_000L,us->{check(us==10000,"poll bound");now[0]+=us*1000;return ++calls[0]==4?7:-1;},
+                ()->drains[0]++,()->false,()->now[0]);
+        check(ready==7 && calls[0]==4 && drains[0]==3,"same NAL survives three misses");
+        now[0]=0;calls[0]=drains[0]=0;
+        int lost=VideoSession.awaitStartupInput(50_000_000L,us->{now[0]+=us*1000;calls[0]++;return -1;},
+                ()->{now[0]+=5_000_000L;drains[0]++;},()->false,()->now[0]);
+        check(lost==-1 && now[0]==50_000_000L && calls[0]==4 && drains[0]==3,"drain consumes remaining startup budget");
+        now[0]=0;calls[0]=drains[0]=0;
+        check(VideoSession.awaitStartupInput(250_000_000L,us->{calls[0]++;return -1;},()->drains[0]++,()->calls[0]>0,()->now[0])==-1
+                && calls[0]==1 && drains[0]==0,"Stop prevents retry/drain");
+        calls[0]=drains[0]=0;
+        check(VideoSession.awaitStartupInput(250_000_000L,us->{calls[0]++;return -1;},()->drains[0]++,()->false,()->now[0])==-1
+                && calls[0]==32,"broken clock cannot busy loop");
+    }
     private static void transientRecovery() throws Exception {
         VideoSession.Gate gate = new VideoSession.Gate();
         Fake f = new Fake("recover", VideoSession.AVC, "", log());
@@ -1453,6 +1474,7 @@ public final class VideoSessionTest {
                 doubleBuffer(true);
                 firstPeerProfileChange();
                 connectRefreshesPreferredMime();
+                boundedStartupInput();
                 transientRecovery();
                 directTransientRecovery(false);
                 directTransientRecovery(true);

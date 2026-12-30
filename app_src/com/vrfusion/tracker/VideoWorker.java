@@ -480,6 +480,8 @@ final class VideoWorker extends VideoSession {
         private static final long MIN_AU_IDLE_DRAIN_NS = 1_000_000L;
         private long sampleFrom, outputPollMillis, lastDrainNanos;
         private boolean inputSubmittedSinceDrain, renderedOutputThisDrain;
+        private boolean directInputStarted, directOutputSeen;
+        private long firstDirectInputNanos;
         private int queuedPictures, inputTimeouts, inputTooLarge, ready, coalesced, submitted;
         private final Hdr10PlusSeiProbe hdr10PlusProbe = new Hdr10PlusSeiProbe();
         private int hdr10PlusSeiReceived, hdr10PlusSeiQueued;
@@ -530,10 +532,19 @@ final class VideoWorker extends VideoSession {
                 legacyAu.accept(nal, offset, length, header, hdrMessages);
                 return;
             }
-            int index = codec.dequeueInputBuffer(10000);
-            if (index < 0 && !stopped()) {
-                drainNow();
-                if (!stopped()) index = codec.dequeueInputBuffer(10000);
+            long now = System.nanoTime();
+            if (!directInputStarted) { directInputStarted = true; firstDirectInputNanos = now; }
+            long budget = directInputBudget(firstDirectInputNanos, now, directOutputSeen);
+            int index;
+            if (budget > DIRECT_NORMAL_INPUT_NS) {
+                index = awaitStartupInput(budget, codec::dequeueInputBuffer, this::drainNow,
+                        VideoWorker.this::stopped, System::nanoTime);
+            } else {
+                index = codec.dequeueInputBuffer(10000);
+                if (index < 0 && !stopped()) {
+                    drainNow();
+                    if (!stopped()) index = codec.dequeueInputBuffer(10000);
+                }
             }
             if (stopped()) return;
             if (index < 0) {
@@ -711,6 +722,7 @@ final class VideoWorker extends VideoSession {
             outputDrain.drain(this);
             ready += outputDrain.readyFrames();
             if (renderedOutputThisDrain) {
+                directOutputSeen = true;
                 coalesced += outputDrain.coalescedFrames();
                 submitted++;
                 PeerOutput output = peerOutput;
