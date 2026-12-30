@@ -108,5 +108,37 @@ final class PowerDiagnostics {
         }
     }
 
+    /** R6: two explicit local snapshots, not a continuous reading or causal A/B test.
+     * Never infer charger watts, current scale, bypass support, or battery health. */
+    static final class ChargingTrend {
+        static final long MIN_GAP_MS=15_000L, MAX_GAP_MS=120_000L, MAX_SAMPLE_AGE_MS=5_000L;
+        static final class Observation {
+            final int deltaTenthsC;
+            final long intervalMs;
+            Observation(int deltaTenthsC,long intervalMs){this.deltaTenthsC=deltaTenthsC;this.intervalMs=intervalMs;}
+        }
+        private Sample baseline;
+        private long lastNow=-1L, lastSampled=-1L;
+        void clear(){baseline=null;}
+        Observation observe(Sample s,long now){
+            if(now<0L||(lastNow>=0L&&now<lastNow)){clear();lastNow=now;return null;}
+            lastNow=now;
+            if(s==null||s.sampledAtMs<0L||now<s.sampledAtMs||now-s.sampledAtMs>=MAX_SAMPLE_AGE_MS||
+                    s.temperatureTenthsC==null||s.charge!=Charge.CHARGING||
+                    (s.plug!=Plug.AC&&s.plug!=Plug.USB&&s.plug!=Plug.WIRELESS&&s.plug!=Plug.DOCK)){
+                clear();return null;
+            }
+            if(lastSampled>=0L&&s.sampledAtMs<=lastSampled){clear();return null;}
+            lastSampled=s.sampledAtMs;
+            Sample prior=baseline;
+            if(prior==null||prior.plug!=s.plug){baseline=s;return null;}
+            long interval=s.sampledAtMs-prior.sampledAtMs;
+            if(interval<MIN_GAP_MS)return null;
+            baseline=s;
+            if(interval>MAX_GAP_MS)return null;
+            return new Observation(s.temperatureTenthsC-prior.temperatureTenthsC,interval);
+        }
+    }
+
     private PowerDiagnostics() {}
 }

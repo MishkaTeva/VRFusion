@@ -95,6 +95,38 @@ public final class PowerDiagnosticsTest {
             check(thermal.invoke(null, unsupported) == PowerDiagnostics.Thermal.UNKNOWN);
         System.out.println("PowerDiagnosticsTest: actual Android mapper PASS");
     }
+    private static PowerDiagnostics.Sample charged(int temp,long time,PowerDiagnostics.Plug plug,PowerDiagnostics.Charge charge){
+        return new PowerDiagnostics.Sample(temp,4000,123,plug,charge,PowerDiagnostics.Thermal.MODERATE,null,time,false);
+    }
+    private static void testChargingTrend() throws Exception {
+        PowerDiagnostics.ChargingTrend trend=new PowerDiagnostics.ChargingTrend();
+        PowerDiagnostics.Plug usb=PowerDiagnostics.Plug.USB;
+        PowerDiagnostics.Charge charging=PowerDiagnostics.Charge.CHARGING;
+        check(trend.observe(charged(400,100,usb,charging),100)==null);
+        check(trend.observe(charged(401,15_099,usb,charging),15_099)==null);
+        PowerDiagnostics.ChargingTrend.Observation result=trend.observe(charged(405,15_100,usb,charging),15_100);
+        check(result!=null&&result.deltaTenthsC==5&&result.intervalMs==15_000);
+        result=trend.observe(charged(399,135_100,usb,charging),135_100);
+        check(result!=null&&result.deltaTenthsC==-6&&result.intervalMs==120_000);
+        check(trend.observe(charged(410,255_101,usb,charging),255_101)==null);
+        check(trend.observe(charged(412,270_101,PowerDiagnostics.Plug.AC,charging),270_101)==null);
+        check(trend.observe(charged(413,285_101,PowerDiagnostics.Plug.AC,PowerDiagnostics.Charge.FULL),285_101)==null);
+        check(trend.observe(charged(420,300_101,usb,charging),300_101)==null);
+        check(trend.observe(charged(430,315_101,usb,charging),320_101)==null); // expired
+        check(trend.observe(charged(440,335_101,usb,charging),335_101)==null);
+        check(trend.observe(charged(450,335_101,usb,charging),335_102)==null); // duplicate
+        check(trend.observe(charged(460,350_101,usb,charging),350_101)==null);
+        check(trend.observe(charged(470,350_000,usb,charging),350_000)==null); // clock rollback
+        check(trend.observe(charged(480,365_101,usb,charging),365_101)==null);
+        check(trend.observe(charged(0,380_101,usb,charging),380_101)==null); // unknown sensor
+        check(trend.observe(charged(490,395_101,usb,charging),395_101)==null);
+        trend.clear();
+        check(trend.observe(charged(495,410_101,usb,charging),410_101)==null);
+        for(String directory:new String[]{"values","values-ru"}){
+            String format=resource(directory,"power_charging_trend");
+            check(String.format(java.util.Locale.US,format,0.5,15L).contains("+0.5"));
+        }
+    }
     private static void check(boolean ok) {
         if (!ok) throw new AssertionError("power snapshot evidence");
     }
@@ -128,6 +160,7 @@ public final class PowerDiagnosticsTest {
         PowerDiagnostics.Sample tiny = new PowerDiagnostics.Sample(1,3700,-1,null,null,null);
         check(tiny.currentRaw == -1);
         testCurrentFormatting();
+        testChargingTrend();
         int[] bucketCodes={10,20,30,40,45};
         PowerDiagnostics.Standby[] buckets={PowerDiagnostics.Standby.ACTIVE,PowerDiagnostics.Standby.WORKING_SET,PowerDiagnostics.Standby.FREQUENT,PowerDiagnostics.Standby.RARE,PowerDiagnostics.Standby.RESTRICTED};
         for(int i=0;i<bucketCodes.length;i++)check(PowerDiagnostics.standbyBucket(bucketCodes[i])==buckets[i]);

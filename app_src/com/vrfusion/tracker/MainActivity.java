@@ -2435,6 +2435,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             Button readPower = createStyledButton(text(R.string.power_diagnostics_read), UI_CARD);
             TextView powerReport = label("", 12, UI_MUTED, false);
             final ThermalAdvisoryWindow thermalAdvice = new ThermalAdvisoryWindow();
+            final PowerDiagnostics.ChargingTrend chargingTrend = new PowerDiagnostics.ChargingTrend();
             powerDecoderReport=label(text(R.string.power_decoder_unknown),12,UI_MUTED,false);
             powerDisplayReport=label(formatLocalDisplay(DisplayRefreshTelemetry.LocalSample.unknown()),12,UI_MUTED,false);
             controls.addView(readPower, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
@@ -2469,8 +2470,14 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
                         final PowerDiagnostics.Sample sample = reading;
                         runOnUiThread(() -> {
                             if (settingsPanel != this || !dialog.isShowing() || isFinishing() || isDestroyed()) return;
-                            powerReport.setText(formatPowerDiagnostics(sample,
-                                    thermalAdvice.observe(sample, SystemClock.elapsedRealtime())));
+                            final long now=SystemClock.elapsedRealtime();
+                            PowerDiagnostics.ChargingTrend.Observation trend=null;
+                            if(powerDisplayAllowed())trend=chargingTrend.observe(sample,now);
+                            else chargingTrend.clear();
+                            String report=formatPowerDiagnostics(sample,thermalAdvice.observe(sample,now));
+                            if(trend!=null)report+="\n"+text(R.string.power_charging_trend,
+                                    trend.deltaTenthsC/10.0,trend.intervalMs/1000L);
+                            powerReport.setText(report);
                             if(displayRead!=null&&powerDisplayScope==displayRead){
                                 if(powerDisplayAllowed()){
                                     powerDisplayScope=null;

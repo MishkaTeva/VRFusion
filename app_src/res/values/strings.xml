@@ -189,6 +189,7 @@
     <string name="power_thermal_shutdown">Shutdown</string>
     <string name="power_headroom_value">%1$.2f (1 = severe-throttling threshold)</string>
     <string name="power_advice_result">Thermal headroom: %1$s\nLocal thermal advice: %2$s</string>
+    <string name="power_charging_trend">Battery temperature change: %1$+.1f °C in %2$d s (charging reported at both readings; not a cause or charger-power measurement).</string>
     <string name="power_advice_wait">Too soon for another advisory reading; wait at least 10 seconds between readings.</string>
     <string name="power_advice_pending">More readings needed; repeat after 10–15 seconds. No codec evidence.</string>
     <string name="power_advice_normal">No elevated numerical thermal pressure established; not a safety guarantee. Codec state unknown.</string>

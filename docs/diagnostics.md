@@ -430,3 +430,13 @@ This synthetic reference accepts a bounded 320×240 sensor grid and a hand ROI o
 
 - Offline camera-local square-marker pose from declared rectified 640x480 intrinsics, ordered corners and exact marker/session/calibration scope. Requires opt-in, fresh evidence, bounded marker size and reprojection error; rejects degenerate geometry, mirrored order and excessive tilt. 120 independently projected synthetic poses plus invalid-input checks pass strict MSVC. No physical marker detection, floor alignment, camera access, or runtime pose correction claimed.
 - H1: оффлайн-оценка положения квадратного маркера по четырём углам и заданной калибровке камеры. Проверено 120 синтетических положений; захват камеры, реальное распознавание и коррекция FBT не выполняются.
+
+### Hybrid position preview (A3/D3)
+
+- Position-only reference for caller-supplied calibrated, time-aligned VIO room-space metre deltas and measured Kinect head anchors. Explicit opt-in; fresh positive tracking, camera visibility, lighting and thermal receipts; exact phone, sensor, body, session, epoch and calibration. Seed from a zero delta and a valid anchor, bound relative velocity/travel and correction per update, retire on stale/missing evidence, large discrepancy, replay, scope change or clock rollback. 1,000 analytic translation cases and synthetic negative cases pass strict MSVC. No ARCore/optical-flow acquisition, physical extrinsic or latency calibration, orientation, full 6DoF, camera access or runtime correction.
+- A3/D3: эталонная модель только позиции по явно согласованным относительным смещениям VIO и измеренным якорям Kinect. 1 000 аналитических перемещений; при потере данных модель прекращает выдачу результата. Реальная камера, ARCore, калибровка и полноценный 6DoF пока не проверены.
+
+### Local charging temperature observation (R6)
+
+- Two explicit fresh Settings power snapshots with the same known external plug type and CHARGING status, sampled 15–120 seconds apart in the same open dialog, can show the signed battery temperature difference and interval. Missing/expired/duplicate/rollback or changed charging evidence clears the comparison. The reading does not establish that charging continued between snapshots, cause of heating, charger wattage, battery health, or OEM bypass support. No polling, system writes, power-mode changes or data export. Host PowerDiagnosticsTest and signed SDK34 APK build passed.
+- R6: два ручных локальных замера при совпадающем типе питания и статусе зарядки показывают разницу температуры. Это не контрольный A/B-тест, не мощность зарядника и не доказательство причины нагрева. Нет изменения настроек питания или передачи результатов.

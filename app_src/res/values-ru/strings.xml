@@ -189,6 +189,7 @@
     <string name="power_thermal_shutdown">Выключение</string>
     <string name="power_headroom_value">%1$.2f (1 — порог сильного троттлинга)</string>
     <string name="power_advice_result">Тепловой запас: %1$s\nЛокальная рекомендация: %2$s</string>
+    <string name="power_charging_trend">Изменение температуры батареи: %1$+.1f °C за %2$d с (зарядка отмечена в обоих замерах; это не измерение причины нагрева или мощности зарядника).</string>
     <string name="power_advice_wait">Слишком рано для нового замера рекомендации; выдержи не менее 10 секунд.</string>
     <string name="power_advice_pending">Нужно больше замеров; повтори через 10–15 секунд. Нет данных о кодеке.</string>
     <string name="power_advice_normal">Повышенная тепловая нагрузка по числовым данным не установлена; это не гарантия безопасности. Состояние кодека неизвестно.</string>
