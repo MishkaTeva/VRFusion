@@ -149,6 +149,20 @@ public final class AnnexBReaderTest {
         awaitDelimiter(bytes(0, 0, 1, 0x65, 2), bytes(0, 0, 0, 1, 0x09, 0xf0));
         awaitDelimiter(bytes(0, 0, 1, 0x26, 1, 2), bytes(0, 0, 0, 1, 0x46, 1, 0x50));
 
+        // Every primary_pic_type and each possible byte pair, no false skip of
+        // SPS/PPS, SEI, IDR, malformed delimiter or a valid HEVC header.
+        for (int first=0; first<256; first++) for (int second=0; second<256; second++) {
+            byte[] nal=bytes(0,0,1,first,second);
+            boolean expected=first==9 && (second%32)==16;
+            if (AnnexBReader.isAvcAccessUnitDelimiter(nal,3,nal.length)!=expected)
+                throw new AssertionError("AUD classification mismatch");
+        }
+        if (AnnexBReader.isAvcAccessUnitDelimiter(bytes(0,0,1,9,0x10,0x11),3,6)
+                || AnnexBReader.isAvcAccessUnitDelimiter(bytes(0,0,1,9),3,4)
+                || AnnexBReader.isAvcAccessUnitDelimiter(bytes(9,0x10),-1,2)
+                || AnnexBReader.isAvcAccessUnitDelimiter(bytes(9,0x10),0,3)
+                || AnnexBReader.isAvcAccessUnitDelimiter(bytes(9,0x10),Integer.MAX_VALUE,Integer.MIN_VALUE+1))
+            throw new AssertionError("Invalid AUD accepted");
         System.out.println("AnnexBReader regression fixtures passed");
     }
 }

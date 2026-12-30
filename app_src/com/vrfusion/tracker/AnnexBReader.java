@@ -28,6 +28,13 @@ final class AnnexBReader {
         return CodecMarker.NONE;
     }
 
+    /** Exact H.264 AUD: nal_ref_idc=0, type 9, three-bit primary_pic_type
+     * and rbsp_trailing_bits. Its boundary was already consumed by the reader.
+     * This two-byte NAL is not a valid HEVC picture, even before codec detection. */
+    static boolean isAvcAccessUnitDelimiter(byte[] data, int header, int end) {
+        return end >= 2 && end <= data.length && header == end - 2
+                && (data[header] & 0xFF) == 0x09 && (data[header + 1] & 0x1F) == 0x10;
+    }
     private final byte[] pending;
     private final int maxNalSize;
     private final Consumer consumer;

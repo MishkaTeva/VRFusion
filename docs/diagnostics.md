@@ -662,6 +662,11 @@ abandoned header-only AUD is a discontinuity; its parameter sets cannot be
 pooled with the subsequent AU. Header-before-first-AUD legacy order remains
 supported. Existing IDR/config recovery rules and original byte ordering apply.
 
+For direct playback only, omit a syntactically complete two-byte AVC AUD
+(type 9): the Annex-B reader has already consumed its boundary. This optional
+unit must not exhaust the codec input pool. Exact header and RBSP trailing bits
+are checked even before codec detection; SPS/PPS, SEI, slices, malformed AUD,
+and all complete-AU/Dolby bytes retain their original handling.
 For the ordinary per-NAL decoder path, an Annex-B loss, input-buffer timeout,
 an unavailable/too-small input buffer, or an eligible transient/recoverable
 MediaCodec input/output error now retires only that TCP peer rather
@@ -679,4 +684,10 @@ abandoned AUD, peer retirement with queued old data after input loss or
 recoverable codec input/output failure, exact socket/selector
 wake and a second independent localhost socket. SDK34 source compilation
 and host tests pass; actual on-device loss/reconnect behavior and latency
-remain to be validated. No APK installation or new stream setting.
+remain to be validated for transient MediaCodec exceptions. On one Redmi Note
+11 Pro, real 2160x1080 NVENC AVC and HEVC 30 FPS synthetic streams (165 frames
+per peer) each passed intentional parser overflow, old socket closure, fresh
+peer and resumed Surface submissions through frame 240, with zero observed
+input timeouts. This proves that synthetic transport/reconnection case, not
+physical optical output, live game latency, or other codec/device behavior.
+No new stream setting is enabled.

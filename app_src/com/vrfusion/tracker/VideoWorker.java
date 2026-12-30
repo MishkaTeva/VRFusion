@@ -382,6 +382,7 @@ final class VideoWorker extends VideoSession {
         }
 
         @Override public void feed(byte[] nal, int offset, int length, int header) {
+
             assembler.accept(nal, offset, length, header, 0);
         }
         @Override public void lostNal() { assembler.lostNal(); }
@@ -509,6 +510,10 @@ final class VideoWorker extends VideoSession {
         @Override public boolean requiresFreshPeerAfterDecoderError() { return !completeHevcAu; }
 
         @Override public void feed(byte[] nal, int offset, int length, int header) {
+            // Direct per-NAL playback already consumed this optional H.264
+            // access-unit boundary; do not spend a vendor codec input slot on it.
+            // Complete-AU/Dolby paths retain their original bytes and delimiters.
+            if (!completeHevcAu && AnnexBReader.isAvcAccessUnitDelimiter(nal, header, offset + length)) return;
             int first = nal[header] & 0xFF;
             int type = hevc ? (first >> 1) & 0x3F : first & 0x1F;
             boolean picture = hevc ? type <= 31 : type >= 1 && type <= 5;
@@ -533,7 +538,8 @@ final class VideoWorker extends VideoSession {
             if (stopped()) return;
             if (index < 0) {
                 if (picture) {inputTimeouts++; DecoderActivity.Window w=attachedDiagnostic(); if(w!=null)w.timeout(SystemClock.elapsedRealtime());}
-                throw new PeerDiscontinuity("direct NAL input timeout");
+                throw new PeerDiscontinuity("direct NAL input timeout type=" + type
+                        + " hevc=" + hevc + " pictures=" + queuedPictures + " submitted=" + submitted);
             }
             ByteBuffer input = codec.getInputBuffer(index);
             if (input != null) input.clear();
