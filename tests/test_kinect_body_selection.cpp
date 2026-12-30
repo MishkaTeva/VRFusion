@@ -115,6 +115,32 @@ void DiagnosticsOnly() {
     assert(shadow.Is(DriverCommandKind::GET_JOINT_CONFIDENCE)&&shadow.loopbackOnly&&!RequiresActiveKinectSensor(shadow));
     for(auto bad:{"GET_JOINT_CONFIDENCE 1","GET_JOINT_CONFIDENCE ","GET_JOINT_CONFIDENCE\n","get_joint_confidence","GET_JOINT_CONFIDENCE_EXTRA"})
         assert(!ParseDriverCommand(bad).valid);
+    const auto budgetRoute=ParseDriverCommand("GET_KINECT_BUDGET");
+    assert(budgetRoute.Is(DriverCommandKind::GET_KINECT_BUDGET)&&budgetRoute.loopbackOnly&&!RequiresActiveKinectSensor(budgetRoute));
+    for(auto bad:{"GET_KINECT_BUDGET 1","GET_KINECT_BUDGET ","GET_KINECT_BUDGET\n","get_kinect_budget","GET_KINECT_BUDGET_EXTRA"})
+        assert(!ParseDriverCommand(bad).valid);
+    KinectDiagnostic budgetDiag;
+    constexpr const char* unknown="KINECT_BUDGET_V1:STATE=unknown";
+    assert(budgetDiag.FormatBudget(0,true)==unknown);
+    budgetDiag.init=KinectInit::Running;
+    budgetDiag.enable=KinectEnable::Enabled;
+    budgetDiag.connection=KinectConnection::Connected;
+    budgetDiag.acquisition=KinectAcquisition::Frame;
+    KinectFrameBudget budget;
+    budget.ObserveSkeletonWorkMs(0,20);
+    budget.ObserveSkeletonWorkMs(33,20);
+    budget.ObserveSkeletonWorkMs(66,20);
+    budgetDiag.budget=budget.Snapshot();
+    assert(budgetDiag.FormatBudget(66,true)=="KINECT_BUDGET_V1:STATE=observed;TIER=half;AGE_MS=0");
+    assert(budgetDiag.FormatBudget(215,true)=="KINECT_BUDGET_V1:STATE=observed;TIER=half;AGE_MS=149");
+    assert(budgetDiag.FormatBudget(216,true)==unknown&&budgetDiag.FormatBudget(65,true)==unknown);
+    assert(budgetDiag.FormatBudget(66,false)==unknown);
+    budget.InterruptSkeletonWork();budgetDiag.budget=budget.Snapshot();
+    assert(budgetDiag.FormatBudget(67,true)==unknown);
+    budget.ObserveSkeletonWorkMs(99,20);budgetDiag.budget=budget.Snapshot();
+    assert(budgetDiag.FormatBudget(99,true)=="KINECT_BUDGET_V1:STATE=observed;TIER=half;AGE_MS=0");
+    budgetDiag.connection=KinectConnection::Disconnected;
+    assert(budgetDiag.FormatBudget(99,true)==unknown);
     const auto route=ParseDriverCommand("GET_KINECT_DIAG");assert(route.Is(DriverCommandKind::GET_KINECT_DIAG)&&route.loopbackOnly);
     for(auto bad:{"GET_KINECT_DIAG 1","GET_KINECT_DIAG ","GET_KINECT_DIAG\n"," GET_KINECT_DIAG","get_kinect_diag","GET_KINECT_DIAG_EXTRA"})
         assert(!ParseDriverCommand(bad).valid);

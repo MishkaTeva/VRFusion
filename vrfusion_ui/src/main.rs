@@ -814,7 +814,10 @@ impl KinectDiagProbe {
             let joints=telemetry_udp::query::<128>(SocketAddr::from(([127,0,0,1],DRIVER_PORT)),
                 Duration::from_millis(120),b"GET_JOINT_CONFIDENCE","JOINT_CONFIDENCE_V1:")
                 .and_then(|reply|kinect_diag::JointShadowReceipt::parse(&reply.body,reply.requested,Instant::now()));
-            Some(sample.with_joints(joints))
+            let budget=telemetry_udp::query::<128>(SocketAddr::from(([127,0,0,1],DRIVER_PORT)),
+                Duration::from_millis(120),b"GET_KINECT_BUDGET","KINECT_BUDGET_V1:")
+                .and_then(|reply|kinect_diag::BudgetReceipt::parse(&reply.body,reply.requested,Instant::now()));
+            Some(sample.with_joints(joints).with_budget(budget))
         });
     }
     fn current(&self,now:Instant)->Option<&kinect_diag::KinectDiag>{
@@ -2708,6 +2711,14 @@ impl VRFusionApp {
                 } else {ui.label(Text::KinectDiagNoRecordedError.get(en));}
                 ui.label(format!("{}: {:?} · {:?} · {:?}",Text::KinectDiagState.get(en),d.init,d.enable,d.connection));
                 ui.label(format!("{}: {:?} · {:?} · {:?} · {:?}",Text::KinectDiagAcquisition.get(en),d.acquisition,d.selection,d.last_outcome,d.terminal));
+                if let Some(budget)=probe.latest.as_ref().and_then(|sample|sample.budget_at(now)){
+                    use kinect_diag::BudgetTier;
+                    let tier=match budget.tier {BudgetTier::Full=>Text::KinectBudgetFull,
+                        BudgetTier::Half=>Text::KinectBudgetHalf,BudgetTier::Low=>Text::KinectBudgetLow};
+                    ui.label(format!("{}: {} · {} ms",Text::KinectBudgetPolicy.get(en),tier.get(en),
+                        (budget.age_at_receipt.as_nanos()+999_999)/1_000_000));
+                    Self::help(ui,Text::KinectBudgetHelp.get(en));
+                }else{ui.label(format!("{}: {}",Text::KinectBudgetPolicy.get(en),Text::KinectDiagUnknownValue.get(en)));}
                 ui.label(format!("{}: {} · {}: {} · {}: {}",Text::KinectDiagPollAge.get(en),age(d.poll_age),
                     Text::KinectDiagFrameAge.get(en),age(d.frame_age),Text::KinectDiagAcceptAge.get(en),age(d.accept_age)));
                 ui.label(format!("{}: {} · {}: {} · {}: {} · {}: {}",Text::KinectDiagTracked.get(en),count(d.last_tracked),
@@ -5791,7 +5802,8 @@ mod tests {
     fn kinect_diagnostic_ui_one_shot_stale_and_late_reply() {
         let now=Instant::now();
         let joints=kinect_diag::JointShadowReceipt::parse("STATE=observed;AGE_MS=4;JOINTS=MMMMHHHHRRRRLLLLMMMM",now,now).unwrap();
-        let sample=kinect_diag::KinectDiagSample::parse(KINECT_DIAG_FIXTURE,now,now).unwrap().with_joints(Some(joints));
+        let budget=kinect_diag::BudgetReceipt::parse("STATE=observed;TIER=half;AGE_MS=3",now,now).unwrap();
+        let sample=kinect_diag::KinectDiagSample::parse(KINECT_DIAG_FIXTURE,now,now).unwrap().with_joints(Some(joints)).with_budget(Some(budget));
         let mut probe=KinectDiagProbe::default();
         probe.request_with(false,||panic!("disabled request must not run"));
         assert!(probe.pending.is_none());
@@ -5809,10 +5821,13 @@ mod tests {
             assert!(output.shapes.iter().any(|entry|matches!(&entry.shape,egui::Shape::Text(t) if t.galley.text().contains("18000 ms"))));
             assert!(output.shapes.iter().any(|entry|matches!(&entry.shape,egui::Shape::Text(t)
                 if t.galley.text().contains(Text::KinectJointShadowTorso.get(en))&&t.galley.text().contains("MMMM"))));
+            assert!(output.shapes.iter().any(|entry|matches!(&entry.shape,egui::Shape::Text(t)
+                if t.galley.text().contains(Text::KinectBudgetPolicy.get(en))&&t.galley.text().contains(Text::KinectBudgetHalf.get(en)))));
             assert!(probe.pending.is_none(),"painting must not auto request");
         }
         probe.reconcile(true,None,now+Duration::from_secs(2));
         assert!(probe.current(now+Duration::from_secs(2)).is_none());
+        assert!(sample.budget_at(now+Duration::from_secs(2)).is_none());
         let (tx,rx)=mpsc::channel();probe.pending=Some(rx);
         probe.reconcile(false,None,now);
         assert!(tx.send(Some(sample)).is_err(),"late result after driver loss/tab exit must be discarded");

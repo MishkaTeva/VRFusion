@@ -689,15 +689,20 @@ impl PhoneTcp {
                 let request=Instant::now();
                 let line=command_reply(&mut stream,b"GET_STAT\n",deadline,cancel)?;
                 let caps=Capabilities::parse_modern(std::str::from_utf8(&line).ok()?,request,Instant::now())?;
-                Some((caps,stream))
+                Some(caps)
             })();
-            if let Some((caps,stream))=negotiated {
+            if let Some(caps)=negotiated {
                 self.live=Some(LiveTcp { stream,opened,last_used:Instant::now(),commands:2 });
                 self.hello_after=None;self.hello_failures=0;
                 return Some(caps);
             }
             // Never send a legacy request on a socket that declined negotiation.
             // Bound re-probes even if the single fresh read-only fallback also fails.
+            // Explicitly retire the original connected socket before releasing
+            // the cancellation handle. A dropped handle alone need not close
+            // the underlying connection while another clone still exists.
+            let _=stream.shutdown(Shutdown::Both);
+            drop(stream);
             cancel.close_socket();
             if cancel.canceled(){return None;}
             self.defer_hello(poll_now,old_stat);
@@ -1969,6 +1974,57 @@ mod tests {
         assert!(tcp.live.is_none());
         assert_eq!(tcp.hello_after,Some(now+Duration::from_secs(4)));
         worker.join().unwrap();
+    }
+    #[test]
+    fn abandoned_hello_closes_original_even_without_cancel_clone() {
+        let listener=std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address=listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let worker=thread::spawn(move||{
+            let next=||{
+                let deadline=Instant::now()+Duration::from_secs(2);
+                loop{
+                    match listener.accept(){
+                        Ok((socket,_))=>{socket.set_nonblocking(false).unwrap();break socket;}
+                        Err(e) if e.kind()==std::io::ErrorKind::WouldBlock=>{
+                            assert!(Instant::now()<deadline);thread::sleep(Duration::from_millis(1));
+                        }
+                        Err(e)=>panic!("fixture accept: {e}"),
+                    }
+                }
+            };
+            let mut hello=next();
+            expect_command(&mut hello,b"HELLO_V2\n");
+            let check=thread::spawn(move||{
+                let mut end=[0u8;1];
+                match hello.read(&mut end){
+                    Ok(0)=>{},
+                    Err(e) if e.kind()==std::io::ErrorKind::ConnectionReset=>{},
+                    result=>panic!("original negotiation socket not closed: {result:?}"),
+                }
+            });
+            let mut stat=next();
+            expect_command(&mut stat,b"GET_STAT\n");
+            stat.set_write_timeout(Some(Duration::from_secs(2))).unwrap();
+            stat.write_all(MOCK_STAT).unwrap();
+            check.join().unwrap();
+        });
+        let mut tcp=PhoneTcp::default();
+        let mut held=None;
+        let mut attempts=0;
+        let cancel=ProbeCancel::default();
+        assert!(tcp.query_at_with_connect(address,&cancel,Instant::now(),|addr,deadline,cancel|{
+            attempts+=1;
+            if attempts==1 {
+                let stream=TcpStream::connect_timeout(&addr,io_time_left(deadline,cancel)?).ok()?;
+                held=Some(stream.try_clone().ok()?);
+                Some(stream)
+            }else{connect_checked(addr,deadline,cancel)}
+        }).is_some());
+        assert_eq!(attempts,2);
+        assert!(held.is_some());
+        worker.join().unwrap();
+        drop(held); // still held when the server observed EOF
     }
     #[test]
     fn tcp_keepalive_eof_reconnects_with_new_negotiation() {

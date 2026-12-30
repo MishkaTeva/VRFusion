@@ -4297,6 +4297,7 @@ static void KinectThread() {
         const uint64_t bodyNow=GetTickCount64();
         if (bodySelection.Expire(bodyNow) ||
             !KinectObservationFresh(lastTrackedBodyMs, bodyNow, vrfusion::KinectBodySelection::kMaxGapMs)) invalidateBody();
+        skeletonDiag.budget=frameBudget.Snapshot();
         skeletonDiag.Selection(bodySelection);PublishKinectDiagnostic(skeletonDiag);
 
         // ── Continuous 3D Depth Room Radar & Obstacle Detection (for Rust VR Overlay) ──
@@ -4956,6 +4957,11 @@ static void DriverCommandThread() {
                 bool maskFresh=false;uint64_t diagNow=0;
                 {std::lock_guard<std::mutex> lock(g_fbtMutex);diagNow=GetTickCount64();maskFresh=FbtDiagnosticFresh(diagNow);}
                 reply=snapshot.Format(diagNow,maskFresh)+sdkPhase.Format(diagNow);
+            } else if (dispatch.Is(Command::GET_KINECT_BUDGET)) {
+                vrfusion::KinectDiagnostic snapshot;
+                {std::lock_guard<std::mutex> lock(g_kinectDiagnosticMutex);snapshot=g_kinectDiagnostic;}
+                const bool current=g_running.load()&&g_kinectSelectedActive.load()&&g_kinectTracking.load();
+                reply=snapshot.FormatBudget(GetTickCount64(),current);
             } else if (dispatch.Is(Command::GET_JOINT_CONFIDENCE)) {
                 vrfusion::KinectJointShadowSnapshot snapshot;
                 {std::lock_guard<std::mutex> lock(g_kinectDiagnosticMutex);snapshot=g_kinectDiagnostic.jointShadow;}

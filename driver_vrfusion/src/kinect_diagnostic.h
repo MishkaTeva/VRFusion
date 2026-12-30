@@ -1,6 +1,7 @@
 #pragma once
 #include "kinect_body_selection.h"
 #include "kinect_joint_shadow.h"
+#include "kinect_frame_budget.h"
 #include <array>
 #include <limits>
 #include <string>
@@ -23,6 +24,7 @@ struct KinectDiagnostic {
     int tracked=-1, positionOnly=-1, invalidId=-1, matches=-1;
     uint64_t lastPoll=0, lastFrame=0, lastAccept=0;
     KinectJointShadowSnapshot jointShadow{};
+    KinectBudgetSnapshot budget{};
     uint32_t frames=0,timeouts=0,waitFailed=0,readFailed=0,enableFailed=0;
     std::array<uint32_t,9> outcomes{};
     static void Inc(uint32_t& n) {if(n!=(std::numeric_limits<uint32_t>::max)())++n;}
@@ -50,6 +52,22 @@ struct KinectDiagnostic {
     }
     static uint64_t Age(uint64_t stamp,uint64_t now) {
         return !stamp||now<stamp||now-stamp>=99999?99999:now-stamp;
+    }
+    // Independent one-shot policy observation, never measured FPS or authority.
+    std::string FormatBudget(uint64_t now,bool active) const {
+        constexpr const char* unknown="KINECT_BUDGET_V1:STATE=unknown";
+        if(!active||init!=KinectInit::Running||enable!=KinectEnable::Enabled||
+            connection!=KinectConnection::Connected||acquisition!=KinectAcquisition::Frame||
+            !budget.valid||now<budget.sampledAtMs||now-budget.sampledAtMs>=150) return unknown;
+        const char* tier=nullptr;
+        switch(budget.tier){
+        case AuxiliaryRateTier::Full30Hz:tier="full";break;
+        case AuxiliaryRateTier::Half15Hz:tier="half";break;
+        case AuxiliaryRateTier::Low10Hz:tier="low";break;
+        }
+        if(!tier)return unknown;
+        return std::string("KINECT_BUDGET_V1:STATE=observed;TIER=")+tier+
+            ";AGE_MS="+std::to_string(now-budget.sampledAtMs);
     }
     std::string Format(uint64_t now,bool maskFresh=false) const {
         static constexpr const char* initNames[]={"not_started","starting","enumerate_failed","no_sensor","create_failed","initialize_failed","running","stopped"};

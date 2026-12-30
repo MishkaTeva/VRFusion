@@ -5,6 +5,7 @@ final class ThermalAdvisoryWindow {
     enum Advice { UNKNOWN, WAIT, PENDING, NORMAL, WARM, HOT, CRITICAL, OS_CRITICAL }
     private final ThermalGovernor governor = new ThermalGovernor();
     private long last = -1L;
+    private long lastNow = -1L, lastSampled = -1L;
     private int observed;
 
     private void reset() {
@@ -14,11 +15,26 @@ final class ThermalAdvisoryWindow {
     }
 
     Advice observe(PowerDiagnostics.Sample sample, long nowMs) {
-        if (sample == null || sample.sampledAtMs < 0L || nowMs < sample.sampledAtMs
-                || nowMs - sample.sampledAtMs > ThermalGovernor.MAX_SAMPLE_GAP_MS) {
+        // Reset the numerical window, not the dialog's observation chronology.
+        // A regressing clock must not let old numeric or OS evidence reappear.
+        if (nowMs < 0L || nowMs < lastNow) {
             reset();
             return Advice.UNKNOWN;
         }
+        lastNow = nowMs;
+        if (sample == null || sample.sampledAtMs < 0L || nowMs < sample.sampledAtMs) {
+            reset();
+            return Advice.UNKNOWN;
+        }
+        final long at = sample.sampledAtMs;
+        if (at < lastSampled) return Advice.UNKNOWN;
+        if (nowMs - at > ThermalGovernor.MAX_SAMPLE_GAP_MS) {
+            lastSampled = at;
+            reset();
+            return Advice.UNKNOWN;
+        }
+        if (at == lastSampled) return Advice.WAIT;
+        lastSampled = at;
         // A genuine categorical OS critical status is separate evidence, not a fake numeric sensor.
         if (sample.thermal == PowerDiagnostics.Thermal.CRITICAL
                 || sample.thermal == PowerDiagnostics.Thermal.EMERGENCY
@@ -27,10 +43,8 @@ final class ThermalAdvisoryWindow {
             return Advice.OS_CRITICAL;
         }
         if (!sample.advisoryFresh) return Advice.WAIT;
-        final long at = sample.sampledAtMs;
         if (last >= 0L) {
-            if (at == last) return Advice.WAIT;
-            if (at < last || at - last > ThermalGovernor.MAX_SAMPLE_GAP_MS) reset();
+            if (at - last > ThermalGovernor.MAX_SAMPLE_GAP_MS) reset();
             else if (at - last < PowerDiagnostics.ReadGate.MIN_INTERVAL_MS) return Advice.WAIT;
         }
         final boolean validH = sample.headroom != null;

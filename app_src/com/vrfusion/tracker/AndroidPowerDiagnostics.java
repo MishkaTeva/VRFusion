@@ -49,7 +49,9 @@ final class AndroidPowerDiagnostics {
         // The hardware API may return NaN when unsupported or polled too often.
         // Never reuse a cached headroom value as a fresh governor observation.
         final long sampledAt = SystemClock.elapsedRealtime();
+        if (startedAt < 0L || sampledAt < startedAt) return unknownRead();
         final boolean advisoryFresh = ADVISORY_GATE.reserve(sampledAt);
+        long finishedAt = sampledAt;
         if (advisoryFresh) {
             try {
                 if (Build.VERSION.SDK_INT >= 30) {
@@ -58,12 +60,22 @@ final class AndroidPowerDiagnostics {
                 }
             } catch (RuntimeException ignored) {
             } finally {
-                ADVISORY_GATE.complete(SystemClock.elapsedRealtime());
+                finishedAt = SystemClock.elapsedRealtime();
+                ADVISORY_GATE.complete(finishedAt);
             }
         }
+        if (finishedAt < sampledAt) return unknownRead();
+        final PowerDiagnostics.LocalEnvironment environment = readLocalEnvironment(context);
+        final DisplayRefreshTelemetry.LocalSample display = readLocalDisplay(context);
+        if (!PowerDiagnostics.coherentRead(startedAt,sampledAt,finishedAt,SystemClock.elapsedRealtime()))
+            return unknownRead();
         // Keep the oldest read time: a slow system call or UI handoff cannot label stale data fresh.
         return new PowerDiagnostics.Sample(temp, voltage, current, plug, charge, thermal,
-                headroom, startedAt, advisoryFresh, readLocalEnvironment(context),readLocalDisplay(context));
+                headroom, startedAt, advisoryFresh, environment,display);
+    }
+
+    private static PowerDiagnostics.Sample unknownRead(){
+        return new PowerDiagnostics.Sample(UNKNOWN,UNKNOWN,UNKNOWN,null,null,null);
     }
 
     /** Own app only, on the same explicit snapshot worker; no policy writes. */

@@ -86,27 +86,33 @@ final class ThermalGovernor {
     private long lastTimeMs;
 
     void reset() {
+        invalidateEvidence();
+        hasLastTime = false;
+        lastTimeMs = 0L;
+    }
+
+    // Missing or regressing telemetry invalidates the decision, but it does
+    // not rewind this owner's timestamp. Only an explicit reset does that.
+    private void invalidateEvidence() {
         level = Level.UNKNOWN;
         warmStreak = 0;
         hotStreak = 0;
         recoverStreak = 0;
         lastCodecUnstable = false;
-        hasLastTime = false;
-        lastTimeMs = 0L;
     }
 
     Level level() { return level; }
 
     Decision observe(Sample s) {
         if (s == null) {
-            reset();
+            invalidateEvidence();
             return decisionFor(Level.UNKNOWN, false);
         }
         final boolean codecUnstable = !s.codecStable;
         final boolean validHeadroom = s.hasHeadroom && Float.isFinite(s.headroom) && s.headroom >= 0.0f && s.headroom <= 5.0f;
         final boolean validTemp = s.hasTemp && s.batteryTempC10 >= MIN_TEMP_VALID_C10 && s.batteryTempC10 <= MAX_TEMP_VALID_C10;
-        if (s.nowMs < 0L || (!validHeadroom && !validTemp)) {
-            reset();
+        if (s.nowMs < 0L || (hasLastTime && s.nowMs < lastTimeMs)) {
+            invalidateEvidence();
             return decisionFor(Level.UNKNOWN, codecUnstable);
         }
         if (hasLastTime && s.nowMs == lastTimeMs) {
@@ -120,6 +126,11 @@ final class ThermalGovernor {
         }
         hasLastTime = true;
         lastTimeMs = s.nowMs;
+        if (!validHeadroom && !validTemp) {
+            invalidateEvidence();
+            lastCodecUnstable = codecUnstable;
+            return decisionFor(Level.UNKNOWN, codecUnstable);
+        }
         lastCodecUnstable = codecUnstable;
 
         // Critical is entered immediately on either validated sensor.
@@ -149,8 +160,8 @@ final class ThermalGovernor {
         }
 
         if (candidate == Level.HOT) {
-            ++hotStreak;
-            ++warmStreak;
+            if (hotStreak < CONSECUTIVE_ENTER) ++hotStreak;
+            if (warmStreak < CONSECUTIVE_ENTER) ++warmStreak;
             recoverStreak = 0;
             if (level.ordinal() < Level.HOT.ordinal() && hotStreak >= CONSECUTIVE_ENTER) {
                 level = Level.HOT;
@@ -163,7 +174,7 @@ final class ThermalGovernor {
         } else if (candidate == Level.WARM) {
             hotStreak = 0;
             if (level == Level.NORMAL) {
-                ++warmStreak;
+                if (warmStreak < CONSECUTIVE_ENTER) ++warmStreak;
                 recoverStreak = 0;
                 if (warmStreak >= CONSECUTIVE_ENTER) {
                     level = Level.WARM;

@@ -231,11 +231,38 @@ impl JointShadowReceipt {
     }
 }
 
+wire_enum!(BudgetTier { Full => "full", Half => "half", Low => "low" });
+/// A separate query of the measured-work policy, not a measured frame rate.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct BudgetReceipt {
+    pub(crate) tier:BudgetTier,
+    pub(crate) age_at_receipt:Duration,
+    received:Instant,
+    deadline:Instant,
+}
+impl BudgetReceipt {
+    pub(crate) fn parse(body:&str,requested:Instant,received:Instant)->Option<Self> {
+        let delay=received.checked_duration_since(requested)?;
+        let mut fields=body.split(';');
+        if fields.next()? != "STATE=observed" {return None;}
+        let tier=BudgetTier::parse(fields.next()?.strip_prefix("TIER=")?)?;
+        let age=canonical_u32(fields.next()?.strip_prefix("AGE_MS=")?)?;
+        if fields.next().is_some(){return None;}
+        let age_at_receipt=Duration::from_millis(age.into()).checked_add(delay)?;
+        if age_at_receipt>=Duration::from_millis(150){return None;}
+        Some(Self {tier,age_at_receipt,received,deadline:requested.checked_add(SAMPLE_TTL)?})
+    }
+    fn at(&self,now:Instant)->Option<&Self>{
+        (now>=self.received&&now<self.deadline).then_some(self)
+    }
+}
+
 /// Transport freshness from request start; discard on route/lifecycle changes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct KinectDiagSample {
     diagnostic: KinectDiag,
     joints: Option<JointShadowReceipt>,
+    budget: Option<BudgetReceipt>,
     received: Instant,
     deadline: Instant,
 }
@@ -243,10 +270,12 @@ impl KinectDiagSample {
     pub(crate) fn parse(text: &str, request_started: Instant, received: Instant) -> Option<Self> {
         let deadline = request_started.checked_add(SAMPLE_TTL)?;
         if received < request_started || received >= deadline { return None; }
-        Some(Self { diagnostic: KinectDiag::parse(text)?, joints:None, received, deadline })
+        Some(Self { diagnostic: KinectDiag::parse(text)?, joints:None, budget:None, received, deadline })
     }
     pub(crate) fn with_joints(mut self,joints:Option<JointShadowReceipt>)->Self {self.joints=joints;self}
     pub(crate) fn joints_at(&self,now:Instant)->Option<&JointShadowReceipt> {self.current_at(now)?;self.joints.as_ref()?.at(now)}
+    pub(crate) fn with_budget(mut self,budget:Option<BudgetReceipt>)->Self {self.budget=budget;self}
+    pub(crate) fn budget_at(&self,now:Instant)->Option<&BudgetReceipt>{self.current_at(now)?;self.budget.as_ref()?.at(now)}
     pub(crate) fn current_at(&self, now: Instant) -> Option<&KinectDiag> {
         (now >= self.received && now < self.deadline).then_some(&self.diagnostic)
     }
@@ -255,6 +284,23 @@ impl KinectDiagSample {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn budget_receipt_strict_grammar_and_independent_age(){
+        let t=Instant::now();
+        let half="STATE=observed;TIER=half;AGE_MS=25";
+        let receipt=BudgetReceipt::parse(half,t,t+Duration::from_millis(124)).unwrap();
+        assert_eq!(receipt.tier,BudgetTier::Half);
+        assert_eq!(receipt.age_at_receipt,Duration::from_millis(149));
+        assert!(receipt.at(t).is_none());
+        assert!(receipt.at(t+SAMPLE_TTL-Duration::from_millis(1)).is_some());
+        assert!(receipt.at(t+SAMPLE_TTL).is_none());
+        assert!(BudgetReceipt::parse(half,t,t+Duration::from_millis(125)).is_none());
+        assert!(BudgetReceipt::parse(half,t+Duration::from_millis(1),t).is_none());
+        for invalid in ["STATE=unknown","STATE=observed;TIER=half;AGE_MS=150","STATE=observed;TIER=half;AGE_MS=01",
+            "STATE=observed;TIER=15;AGE_MS=0","STATE=observed;TIER=low;AGE_MS=0;ID=42"] {
+            assert!(BudgetReceipt::parse(invalid,t,t).is_none(),"{invalid}");
+        }
+    }
     #[test]
     fn joint_shadow_rejects_bad_age_scope_and_categories() {
         let t=Instant::now();

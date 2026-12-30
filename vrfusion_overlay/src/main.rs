@@ -8,6 +8,7 @@ mod hud_notice;
 mod radar;
 mod texture_backend;
 mod radar_texture;
+mod camera_texture;
 // No capture/receipt transport exists yet. The preview adapter only accepts
 // explicit in-process evidence from a future authorized calibration caller.
 #[allow(dead_code)]
@@ -320,9 +321,6 @@ impl VrOverlayApi {
         unsafe { (self.fn_hide)(handle) }
     }
 
-    fn upload_camera(&self, handle: u64, rgba: &[u8], w: u32, h: u32) -> bool {
-        self.upload(handle, rgba, w, h) == 0
-    }
 }
 
 impl TextureBackend for VrOverlayApi {
@@ -834,7 +832,7 @@ fn main() {
 
     // Shared Kinect Camera frame buffer (640x480 RGBA), allocated lazily when enabled.
     let cam_vr_enabled = Arc::new(AtomicU64::new(0));
-    let cam_frame = Arc::new(Mutex::new((Vec::<u8>::new(), 0u64, None::<Instant>)));
+    let cam_frame = Arc::new(Mutex::new((Vec::<u8>::new(), 0u64, None::<Instant>, 0u64)));
     {
         let cam_enabled_bg = Arc::clone(&cam_vr_enabled);
         let cam_frame_bg = Arc::clone(&cam_frame);
@@ -885,6 +883,7 @@ fn main() {
                                 }
                                 guard.1 = guard.1.wrapping_add(1);
                                 guard.2 = Some(captured);
+                                guard.3 = epoch;
                             }
                         }
                     }
@@ -916,11 +915,8 @@ fn main() {
     let mut radar_notice = hud_notice::RadarLossNotice::default();
     let start = Instant::now();
     let mut last_cam_seq: u64 = 0;
-    let mut last_uploaded_camera = None;
-    let mut camera_generation = vr.generation();
+    let mut camera_texture = camera_texture::CameraTexture::default();
     let mut cam_enabled_since = None;
-    let mut camera_visible = false;
-    let mut cam_hide_pending = false;
     let mut camera_upload = Vec::<u8>::new();
     let mut last_packet_time = Instant::now() - Duration::from_secs(10);
     let mut has_current_grid = false;
@@ -945,8 +941,8 @@ fn main() {
                 let resp = format!("OVERLAY_OK;RADAR={};FLOOR={};CAM_VR={};DIST={:.2};PKTS={};REJECT={};SEQ={};AGE_MS={};GPU=1;LIVE={};GRID={};TRACK={};OBS={:.2};HUD_OK={};HUD_FAIL={};HUD_ERR={};HUD_VIS={};FLOOR_OK={};FLOOR_FAIL={};FLOOR_ERR={};FLOOR_VIS={}",
                     radar_mode, floor_mode, cv, alert_dist, packet_count, rejected_packets, seq,
                     age.as_millis(), u8::from(live), u8::from(has_current_grid && age < RADAR_MAX_AGE), u8::from(tracked_radar_head(&pkt)), obs,
-                    hud_texture.uploads, hud_texture.upload_failures, hud_texture.last_error, u8::from(hud_texture.visible),
-                    floor_texture.uploads, floor_texture.upload_failures, floor_texture.last_error, u8::from(floor_texture.visible));
+                    hud_texture.uploads, hud_texture.upload_failures, hud_texture.last_error, u8::from(hud_texture.confirmed_visible(&vr)),
+                    floor_texture.uploads, floor_texture.upload_failures, floor_texture.last_error, u8::from(floor_texture.confirmed_visible(&vr)));
                 cmd_sock.send_to(resp.as_bytes(), src).ok();
             } else if let Some(v) = cmd.strip_prefix("RADAR_MODE=") {
                 if let Ok(m) = v.parse::<u8>() {
@@ -964,11 +960,11 @@ fn main() {
                     set_camera_enabled(&cam_vr_enabled, c != 0);
                     if c == 0 {
                         cam_enabled_since = None;
-                        last_uploaded_camera = None;
                         camera_upload = Vec::new();
                         if let Ok(mut guard) = cam_frame.lock() {
                             guard.0 = Vec::new();
                             guard.2 = None;
+                            guard.3 = 0;
                         }
                     }
                 }
@@ -990,6 +986,7 @@ fn main() {
                 if let Ok(mut guard) = cam_frame.try_lock() {
                     if guard.0.len() == CAM_FRAME_BYTES
                         && guard.1 != last_cam_seq
+                        && guard.3 == cam_vr_enabled.load(Ordering::Acquire)
                         && guard.2.is_some_and(|captured| camera_frame_current(captured, enabled, Instant::now()))
                     {
                         if camera_upload.len() != CAM_FRAME_BYTES {
@@ -998,38 +995,19 @@ fn main() {
                             std::mem::swap(&mut guard.0, &mut camera_upload);
                         }
                         last_cam_seq = guard.1;
-                        upload = guard.2;
+                        upload = guard.2.map(|received|(received,guard.3));
                     }
                 }
             }
-            // Do not block the camera producer during OpenVR calls.
-            if let Some(captured) = upload {
-                if vr.upload_camera(h, &camera_upload, CAM_W as u32, CAM_H as u32) {
-                    last_uploaded_camera = Some(captured);
-                } else {
-                    last_uploaded_camera = None;
-                    let _ = vr.clear(h);
-                    cam_hide_pending = true;
-                }
-            }
-            let fresh = cam_enabled_since.zip(last_uploaded_camera)
-                .is_some_and(|(enabled, captured)| camera_frame_current(captured, enabled, Instant::now()));
-            if cam_hide_pending || (!fresh && camera_visible) {
-                if vr.hide(h) == 0 {
-                    camera_visible = false;
-                    cam_hide_pending = false;
-                } else {
-                    cam_hide_pending = true;
-                    let _ = vr.set_alpha(h, 0.0);
-                }
-            } else if fresh && !camera_visible {
-                if vr.set_alpha(h, 0.95) == 0 && vr.show(h) == 0 {
-                    camera_visible = true;
-                } else {
-                    let _ = vr.set_alpha(h, 0.0);
-                    cam_hide_pending = true;
-                }
-            }
+            // Do not hold the camera mailbox lock during OpenVR calls.
+            let scope=cam_enabled_since.map(|enabled|camera_texture::Scope{
+                epoch:cam_vr_enabled.load(Ordering::Acquire),enabled,
+            });
+            let frame=upload.map(|(received,epoch)|camera_texture::Frame{
+                epoch,sequence:last_cam_seq,received,pixels:&camera_upload,
+                width:CAM_W as u32,height:CAM_H as u32,
+            });
+            camera_texture.update(&vr,h,scope,frame,Instant::now);
         }
 
         // 2. Drain latest VFRadarPacket on port 9556
@@ -1105,13 +1083,15 @@ fn main() {
         previous_zone = zone;
         if let Some(h) = floor_handle {
             if floor_changed { floor_texture.invalidate(); }
-            floor_texture.update(&vr, h, floor_alpha, &mut floor_canvas, |canvas| {
+            floor_texture.update_guarded(&vr, h, floor_alpha, &mut floor_canvas,
+                || !radar_live||Instant::now().checked_duration_since(last_packet_time).is_some_and(|age|age<RADAR_MAX_AGE), |canvas| {
                 render_floor_grid(canvas, radar_live.then_some(&render_pkt), alert_dist);
             });
         }
         if let Some(h) = hud_handle {
             if live_changed || grid_changed || alert_distance_changed || (radar_live && got_pkt) { hud_texture.invalidate(); }
-            hud_texture.update(&vr, h, hud_alpha, &mut hud_canvas, |hud_canvas| {
+            hud_texture.update_guarded(&vr, h, hud_alpha, &mut hud_canvas,
+                || !radar_live||Instant::now().checked_duration_since(last_packet_time).is_some_and(|age|age<RADAR_MAX_AGE), |hud_canvas| {
                 if radar_live {
                     render_radar_hud(hud_canvas, &render_pkt, alert_dist);
                 } else {
@@ -1128,20 +1108,7 @@ fn main() {
         // would otherwise never upload again, before the next status poll.
         if let Some(h) = floor_handle { floor_texture.sync_generation(&vr, h); }
         if let Some(h) = hud_handle { hud_texture.sync_generation(&vr, h); }
-        if camera_generation != vr.generation() {
-            camera_generation = vr.generation();
-            last_uploaded_camera = None;
-            if let Some(h) = cam_handle {
-                let _ = vr.clear(h);
-                if vr.hide(h) == 0 {
-                    camera_visible = false;
-                    cam_hide_pending = false;
-                } else {
-                    cam_hide_pending = true;
-                    let _ = vr.set_alpha(h, 0.0);
-                }
-            }
-        }
+        if let Some(h)=cam_handle{camera_texture.sync_generation(&vr,h);}
 
         thread::sleep(Duration::from_millis(33));
     }

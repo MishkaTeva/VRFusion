@@ -122,6 +122,19 @@ public final class PowerDiagnosticsTest {
         check(trend.observe(charged(490,395_101,usb,charging),395_101)==null);
         trend.clear();
         check(trend.observe(charged(495,410_101,usb,charging),410_101)==null);
+        // A regression must not lower the observation clock high-water mark.
+        PowerDiagnostics.ChargingTrend fence=new PowerDiagnostics.ChargingTrend();
+        check(fence.observe(charged(400,96_000,usb,charging),100_000)==null);
+        check(fence.observe(charged(410,99_000,usb,charging),99_000)==null);
+        check(fence.observe(charged(420,99_500,usb,charging),99_500)==null);
+        check(fence.observe(charged(430,115_000,usb,charging),115_000)==null);
+        result=fence.observe(charged(435,130_000,usb,charging),130_000);
+        check(result!=null&&result.deltaTenthsC==5);
+        // An invalid observation cannot be corrected into a new baseline by
+        // replaying the same timestamp with different payload.
+        check(fence.observe(charged(0,145_000,usb,charging),145_000)==null);
+        check(fence.observe(charged(440,145_000,usb,charging),145_001)==null);
+        check(fence.observe(charged(450,160_000,usb,charging),160_000)==null);
         for(String directory:new String[]{"values","values-ru"}){
             String format=resource(directory,"power_charging_trend");
             check(String.format(java.util.Locale.US,format,0.5,15L).contains("+0.5"));
@@ -187,6 +200,13 @@ public final class PowerDiagnosticsTest {
         check(gate.reserve(Long.MAX_VALUE));
         gate.complete(Long.MAX_VALUE);
         check(!gate.reserve(Long.MAX_VALUE));
+        check(PowerDiagnostics.coherentRead(0,0,0,0));
+        check(PowerDiagnostics.coherentRead(10,20,30,40));
+        check(PowerDiagnostics.coherentRead(Long.MAX_VALUE-2,Long.MAX_VALUE-1,Long.MAX_VALUE,Long.MAX_VALUE));
+        check(!PowerDiagnostics.coherentRead(-1,0,0,0));
+        check(!PowerDiagnostics.coherentRead(10,9,30,40));
+        check(!PowerDiagnostics.coherentRead(10,20,19,40));
+        check(!PowerDiagnostics.coherentRead(10,20,30,29));
         PowerDiagnostics.Sample fresh = new PowerDiagnostics.Sample(420, 4000, 1, null, null,
                 PowerDiagnostics.Thermal.MODERATE, 0.8f, 20L, true);
         check(fresh.headroom == 0.8f && fresh.advisoryFresh && fresh.sampledAtMs == 20L);

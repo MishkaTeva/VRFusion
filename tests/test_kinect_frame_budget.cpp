@@ -51,7 +51,8 @@ int main() {
         assert(b.ObserveSkeletonWorkMs(t, 4.0) == AuxiliaryRateTier::Full30Hz);
     }
 
-    // 2. NaN / negative / huge bogus outliers are ignored; backward clock resets safely.
+    // 2. Invalid measurements break consecutive streaks. A backward clock
+    // cannot restore full auxiliary work or admit an early conversion.
     {
         KinectFrameBudget b;
         b.ObserveSkeletonWorkMs(100, 20.0);
@@ -61,8 +62,25 @@ int main() {
         b.ObserveSkeletonWorkMs(232, 99999.0);
         assert(b.Tier() == AuxiliaryRateTier::Full30Hz);
 
-        assert(b.ObserveSkeletonWorkMs(265, 20.0) == AuxiliaryRateTier::Half15Hz);
-        assert(b.ObserveSkeletonWorkMs(200, 4.0) == AuxiliaryRateTier::Full30Hz);
+        assert(b.ObserveSkeletonWorkMs(265, 20.0) == AuxiliaryRateTier::Full30Hz);
+        assert(b.ObserveSkeletonWorkMs(298, 20.0) == AuxiliaryRateTier::Full30Hz);
+        assert(b.ObserveSkeletonWorkMs(331, 20.0) == AuxiliaryRateTier::Half15Hz);
+        assert(b.AllowAuxiliary(340));
+        assert(b.ObserveSkeletonWorkMs(200, 4.0) == AuxiliaryRateTier::Half15Hz);
+        assert(!b.AllowAuxiliary(201, false));
+        assert(!b.AllowAuxiliary(339));
+        assert(!b.AllowAuxiliary(405));
+        assert(b.AllowAuxiliary(406));
+        // A later auxiliary observation fences delayed skeleton measurements.
+        assert(b.ObserveSkeletonWorkMs(400, 4.0) == AuxiliaryRateTier::Half15Hz);
+        for (uint64_t t = 2500; t < 2599; t += 33)
+            assert(b.ObserveSkeletonWorkMs(t, 4.0) == AuxiliaryRateTier::Half15Hz);
+        b.ObserveSkeletonWorkMs(2599, std::numeric_limits<double>::quiet_NaN());
+        // A repeated timestamp cannot turn an invalid sample into healthy work.
+        assert(b.ObserveSkeletonWorkMs(2599, 4.0) == AuxiliaryRateTier::Half15Hz);
+        for (uint64_t i = 0; i < 9; ++i)
+            assert(b.ObserveSkeletonWorkMs(2632 + i * 33, 4.0) == AuxiliaryRateTier::Half15Hz);
+        assert(b.ObserveSkeletonWorkMs(2929, 4.0) == AuxiliaryRateTier::Full30Hz);
     }
 
     // 3. Missing/failed frames cannot complete either consecutive streak.
@@ -99,6 +117,29 @@ int main() {
         for (int i = 0; i < 9; ++i)
             assert(b.ObserveSkeletonWorkMs(6700 + 40*i, 4) == AuxiliaryRateTier::Half15Hz);
         assert(b.ObserveSkeletonWorkMs(7060, 4) == AuxiliaryRateTier::Full30Hz);
+    }
+
+    // Both clock callers share the high-water fence. A probe that is not
+    // committed still observes present time, but may be repeated at that
+    // tick and does not consume any conversion spacing.
+    {
+        KinectFrameBudget b;
+        const uint64_t max = std::numeric_limits<uint64_t>::max();
+        b.ObserveSkeletonWorkMs(max - 300, 20);
+        b.ObserveSkeletonWorkMs(max - 250, 20);
+        assert(b.ObserveSkeletonWorkMs(max - 200, 20) == AuxiliaryRateTier::Half15Hz);
+        assert(b.AllowAuxiliary(max - 150));
+        assert(b.AllowAuxiliary(max - 70, false));
+        assert(!b.AllowAuxiliary(max - 71));
+        assert(b.AllowAuxiliary(max - 70, false));
+        assert(b.AllowAuxiliary(max - 70));
+        assert(!b.AllowAuxiliary(max - 69));
+        assert(b.AllowAuxiliary(max));
+        assert(b.ObserveSkeletonWorkMs(0, 4) == AuxiliaryRateTier::Half15Hz);
+        assert(!b.AllowAuxiliary(0));
+        b.Reset(); // explicitly new sensor/run
+        assert(b.Tier() == AuxiliaryRateTier::Full30Hz);
+        assert(b.AllowAuxiliary(0));
     }
 
     std::cout << "KINECT_FRAME_BUDGET_PASS\n";

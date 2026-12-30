@@ -8,6 +8,11 @@ final class PowerDiagnostics {
     enum Standby { UNKNOWN, ACTIVE, WORKING_SET, FREQUENT, RARE, RESTRICTED }
     enum BatteryExemption { UNKNOWN, EXEMPT, NOT_EXEMPT }
 
+    /** One read's phases use the same local elapsed clock, without time arithmetic. */
+    static boolean coherentRead(long start,long reservedAt,long completedAt,long returnedAt){
+        return start>=0L&&reservedAt>=start&&completedAt>=reservedAt&&returnedAt>=completedAt;
+    }
+
     /** Public Android SDK standby constants; unknown/vendor/private buckets stay unknown. */
     static Standby standbyBucket(int bucket){
         switch(bucket){
@@ -121,15 +126,16 @@ final class PowerDiagnostics {
         private long lastNow=-1L, lastSampled=-1L;
         void clear(){baseline=null;}
         Observation observe(Sample s,long now){
-            if(now<0L||(lastNow>=0L&&now<lastNow)){clear();lastNow=now;return null;}
+            if(now<0L||(lastNow>=0L&&now<lastNow)){clear();return null;}
             lastNow=now;
-            if(s==null||s.sampledAtMs<0L||now<s.sampledAtMs||now-s.sampledAtMs>=MAX_SAMPLE_AGE_MS||
-                    s.temperatureTenthsC==null||s.charge!=Charge.CHARGING||
+            if(s==null||s.sampledAtMs<0L||now<s.sampledAtMs){clear();return null;}
+            if(lastSampled>=0L&&s.sampledAtMs<=lastSampled){clear();return null;}
+            // Even an expired or invalid payload consumes this temporal observation.
+            lastSampled=s.sampledAtMs;
+            if(now-s.sampledAtMs>=MAX_SAMPLE_AGE_MS||s.temperatureTenthsC==null||s.charge!=Charge.CHARGING||
                     (s.plug!=Plug.AC&&s.plug!=Plug.USB&&s.plug!=Plug.WIRELESS&&s.plug!=Plug.DOCK)){
                 clear();return null;
             }
-            if(lastSampled>=0L&&s.sampledAtMs<=lastSampled){clear();return null;}
-            lastSampled=s.sampledAtMs;
             Sample prior=baseline;
             if(prior==null||prior.plug!=s.plug){baseline=s;return null;}
             long interval=s.sampledAtMs-prior.sampledAtMs;

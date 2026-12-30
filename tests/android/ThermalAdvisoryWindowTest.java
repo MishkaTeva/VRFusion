@@ -14,7 +14,7 @@ public final class ThermalAdvisoryWindowTest {
         ThermalAdvisoryWindow g = new ThermalAdvisoryWindow();
         eq(g.observe(s(0, true, 0.8f, 410, none), 0), pending);
         eq(g.observe(s(1000, false, 1.1f, 410, none), 1000), ThermalAdvisoryWindow.Advice.WAIT);
-        eq(g.observe(s(0, true, 0.8f, 410, none), 1000), ThermalAdvisoryWindow.Advice.WAIT);
+        eq(g.observe(s(0, true, 0.8f, 410, none), 1000), ThermalAdvisoryWindow.Advice.UNKNOWN);
         eq(g.observe(s(9999, true, 0.8f, 410, none), 9999), ThermalAdvisoryWindow.Advice.WAIT);
         eq(g.observe(s(10000, true, 0.8f, 410, none), 10000), pending);
         eq(g.observe(s(20000, true, 0.8f, 410, none), 20000), ThermalAdvisoryWindow.Advice.WARM);
@@ -24,11 +24,11 @@ public final class ThermalAdvisoryWindowTest {
         eq(g.observe(s(50000, true, null, 440, none), 50000), pending);
         eq(g.observe(s(60000, true, null, 440, none), 60000), ThermalAdvisoryWindow.Advice.HOT);
         eq(g.observe(s(70000, true, 0.2f, 320, none), 85001), ThermalAdvisoryWindow.Advice.UNKNOWN);
-        eq(g.observe(s(80000, true, 0.2f, 320, none), 80000), pending);
+        eq(g.observe(s(80000, true, 0.2f, 320, none), 80000), ThermalAdvisoryWindow.Advice.UNKNOWN);
         eq(g.observe(s(95001, true, 0.2f, 320, none), 95001), pending);
-        eq(g.observe(s(95000, true, 0.2f, 320, none), 95000), pending);
+        eq(g.observe(s(95000, true, 0.2f, 320, none), 95000), ThermalAdvisoryWindow.Advice.UNKNOWN);
         eq(g.observe(s(105000, true, 0.2f, 320, none), 105000), pending);
-        eq(g.observe(s(115000, true, 0.2f, 320, none), 115000), ThermalAdvisoryWindow.Advice.NORMAL);
+        eq(g.observe(s(115000, true, 0.2f, 320, none), 115000), pending);
         // Critical numeric and explicit OS categorical warnings are immediate and separate.
         eq(g.observe(s(125000, true, 1.1f, 320, none), 125000), ThermalAdvisoryWindow.Advice.CRITICAL);
         eq(g.observe(s(125001, false, null, absent, PowerDiagnostics.Thermal.EMERGENCY), 125001),
@@ -39,6 +39,18 @@ public final class ThermalAdvisoryWindowTest {
         eq(g.observe(s(-1, true, 1.2f, 460, none), 0), ThermalAdvisoryWindow.Advice.UNKNOWN);
         eq(g.observe(s(10, true, 1.2f, 460, none), 9), ThermalAdvisoryWindow.Advice.UNKNOWN);
         eq(g.observe(s(Long.MAX_VALUE, true, null, 460, none), Long.MAX_VALUE), ThermalAdvisoryWindow.Advice.CRITICAL);
+        // A current categorical or numeric warning cannot come from an older
+        // or already consumed snapshot, even after a reset of the numeric window.
+        ThermalAdvisoryWindow replay = new ThermalAdvisoryWindow();
+        eq(replay.observe(s(100000, true, .4f, 320, none), 100000), pending);
+        eq(replay.observe(s(101000, false, null, absent, PowerDiagnostics.Thermal.EMERGENCY), 101000),
+                ThermalAdvisoryWindow.Advice.OS_CRITICAL);
+        eq(replay.observe(s(101000, false, null, absent, PowerDiagnostics.Thermal.EMERGENCY), 101001),
+                ThermalAdvisoryWindow.Advice.WAIT);
+        eq(replay.observe(s(100500, true, 1.1f, 460, none), 101002),
+                ThermalAdvisoryWindow.Advice.UNKNOWN);
+        eq(replay.observe(s(102000, true, 1.1f, 460, none), 102000),
+                ThermalAdvisoryWindow.Advice.CRITICAL);
         System.out.println("THERMAL_ADVISORY_WINDOW_PASS");
     }
 }

@@ -17,6 +17,12 @@ enum class AuxiliaryRateTier : uint8_t {
     Low10Hz = 2,  // Min interval 100 ms (~10 Hz).
 };
 
+struct KinectBudgetSnapshot {
+    bool valid = false;
+    AuxiliaryRateTier tier = AuxiliaryRateTier::Full30Hz;
+    uint64_t sampledAtMs = 0;
+};
+
 class KinectFrameBudget {
 public:
     static constexpr double kOverBudgetMs = 12.0;
@@ -36,25 +42,27 @@ public:
         hasTransition_ = false;
         lastAuxMs_ = 0;
         hasAux_ = false;
+        hasClock_ = false;
+        lastClockMs_ = 0;
+        hasMeasuredWork_ = false;
     }
 
     // Observes one completed skeleton processing iteration duration.
     AuxiliaryRateTier ObserveSkeletonWorkMs(uint64_t nowMs, double workMs) noexcept {
-        if (!(workMs >= 0.0) || workMs > 10000.0) {
-            return tier_; // Ignore NaN/negative/bogus outlier without flapping.
-        }
-        if (hasTimestamp_ && nowMs < lastTimestampMs_) {
-            Reset();
-            return tier_;
-        }
+        if (!ObserveClock(nowMs)) return tier_;
         if (hasTimestamp_ && nowMs == lastTimestampMs_) {
             return tier_; // Duplicate timestamp never advances streaks.
         }
         hasTimestamp_ = true;
         lastTimestampMs_ = nowMs;
+        if (!(workMs >= 0.0) || workMs > 10000.0) {
+            InterruptSkeletonWork();
+            return tier_; // Invalid work is not a consecutive valid iteration.
+        }
+        hasMeasuredWork_ = true;
 
         if (workMs > kOverBudgetMs) {
-            ++overStreak_;
+            if (overStreak_ < kEnterConsecutive) ++overStreak_;
             okStreak_ = 0;
             const bool ready = !hasTransition_ || (nowMs - lastTransitionMs_ >= kEscalateCooldownMs);
             if (overStreak_ >= kEnterConsecutive && ready && tier_ != AuxiliaryRateTier::Low10Hz) {
@@ -66,7 +74,7 @@ public:
                 hasTransition_ = true;
             }
         } else if (workMs <= kRecoverBudgetMs) {
-            ++okStreak_;
+            if (okStreak_ < kRecoverConsecutive) ++okStreak_;
             overStreak_ = 0;
             const bool ready = !hasTransition_ || (nowMs - lastTransitionMs_ >= kRecoverCooldownMs);
             if (okStreak_ >= kRecoverConsecutive && ready && tier_ != AuxiliaryRateTier::Full30Hz) {
@@ -92,6 +100,7 @@ public:
     void InterruptSkeletonWork() noexcept {
         overStreak_ = 0;
         okStreak_ = 0;
+        hasMeasuredWork_ = false;
     }
 
     uint64_t MinAuxIntervalMs() const noexcept {
@@ -105,9 +114,7 @@ public:
 
     // Gate optional depth-preview / RGB conversion (never gates skeleton!).
     bool AllowAuxiliary(uint64_t nowMs, bool commit = true) noexcept {
-        if (hasAux_ && nowMs < lastAuxMs_) {
-            hasAux_ = false;
-        }
+        if (!ObserveClock(nowMs)) return false;
         const uint64_t minGap = MinAuxIntervalMs();
         if (minGap == 0) {
             if (commit) { lastAuxMs_ = nowMs; hasAux_ = true; }
@@ -121,8 +128,24 @@ public:
     }
 
     AuxiliaryRateTier Tier() const noexcept { return tier_; }
+    KinectBudgetSnapshot Snapshot() const noexcept {
+        return {hasMeasuredWork_, tier_, lastTimestampMs_};
+    }
 
 private:
+    // Both producer observations use the same local monotonic tick. Keep the
+    // high-water mark, tier and committed spacing on regression; only a new
+    // explicit sensor/run Reset may discard them. Skeleton work is not gated.
+    bool ObserveClock(uint64_t nowMs) noexcept {
+        if (hasClock_ && nowMs < lastClockMs_) {
+            InterruptSkeletonWork();
+            return false;
+        }
+        hasClock_ = true;
+        lastClockMs_ = nowMs;
+        return true;
+    }
+
     AuxiliaryRateTier tier_ = AuxiliaryRateTier::Full30Hz;
     uint32_t overStreak_ = 0;
     uint32_t okStreak_ = 0;
@@ -132,6 +155,9 @@ private:
     bool hasTransition_ = false;
     uint64_t lastAuxMs_ = 0;
     bool hasAux_ = false;
+    bool hasClock_ = false;
+    uint64_t lastClockMs_ = 0;
+    bool hasMeasuredWork_ = false;
 };
 
 } // namespace vrfusion

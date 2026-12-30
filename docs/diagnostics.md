@@ -1127,3 +1127,72 @@ clock. It covers foreign nonce refusal, exact expiry and cleanup, and confirms
 two required reset receipts in either successful or expired scenarios. Both
 Windows/Linux CI register it; no SteamVR, Kinect, driver DLL load or packet
 sent to a remote device is involved.
+
+### G1: optional Kinect conversion budget chronology
+
+The skeleton-work budget and auxiliary conversion gate use the same local
+monotonic clock. Invalid duration measurements interrupt consecutive work
+streaks; duplicate timestamps cannot count as new measurements. A regressing
+clock cannot reset the tier or forget committed conversion spacing, and an
+earlier auxiliary probe/commit is denied until the observation clock catches
+up. The valid streak counters saturate at their decision thresholds. Only
+the existing explicit reset/new sensor run discards that history. Skeleton
+acquisition and pose publication remain ungated, as does the independent
+depth radar path. The unit test covers clock regression, invalid samples,
+duplicate/probe/commit boundaries and the largest representable tick; it
+does not establish real Kinect frame cadence or latency.
+
+The explicit Kinect SDK diagnostics refresh also requests
+`GET_KINECT_BUDGET` on a separate local-only UDP socket. The independent
+`KINECT_BUDGET_V1` reply exposes only the optional conversion interval
+tier and age at receipt; unsuccessful/missing work, inactive sensor,
+regressing time or age plus query delay of 150 ms or more remains unknown.
+The displayed snapshot expires with the diagnostic scope (at most two
+seconds). Older drivers remain compatible with the original diagnostics
+query. No measured FPS, safety, pose confidence or performance claim.
+
+### B3/R6: chronological local power and thermal observations
+
+The per-dialog power advisory keeps receipt and sample high-water marks
+independently of its resettable numerical thermal window. A clock rollback
+cannot reintroduce an earlier warning or restart the evidence window at an
+old time. A duplicate snapshot cannot produce a new numerical or categorical
+OS warning; a fresh OS-critical or valid critical-temperature observation
+still produces an immediate advisory. Invalid and stale readings do not
+become new observations when replayed with another payload at the same tick.
+The numerical governor's independent timestamp fence survives invalidation
+until an explicit reset. Charging comparison similarly preserves chronology
+when its baseline is cleared and rejects a replayed invalid snapshot.
+These are local advisory-only tests, not thermal/load measurements, charger
+capability detection or changes to device power management.
+The Android snapshot worker also rejects an observed rollback between the
+start, advisory reservation, API completion and final return, returning an
+unknown snapshot rather than publishing values stamped with an older time.
+
+The read-only phone capability probe explicitly shuts down its original
+failed HELLO socket before releasing the cancellation handle and opening
+the single fresh legacy STAT connection. This preserves the existing poll
+deadline and cooldown; it never sends STAT on the abandoned negotiation
+socket. The loopback regression also holds an extra cloned handle until
+the fixture observes EOF, independently of cancellation-handle cleanup.
+
+### J2/C2/F5: checked radar and camera presentation lifetime
+
+The existing radar and camera surfaces now share the same checked
+texture-presentation path. Generation and source freshness are checked
+before and after upload, alpha and show; a change or an expired receipt
+retires the cached texture and attempts hide/clear. Failed suppression is
+retried before any new upload. The camera mailbox includes its exact
+enable epoch; disabling/re-enabling, including within one control tick,
+cannot reuse an earlier image. A failed presentation consumes that camera
+frame, and recovery requires another frame rather than replaying bytes.
+Camera timestamps here remain local pipe-read completion times, not sensor
+capture times. Radar expiry uses its existing one-second receipt budget;
+camera uses its existing 500 ms read-receipt budget. Unknown radar remains
+the existing no-data/unknown display, not a safety assertion.
+The existing HUD_VIS/FLOOR_VIS fields mean confirmed current visibility;
+zero is not proof of physical suppression when the compositor reports an
+error. Native backend calls are not atomic; the guards suppress and retire
+on observed failures, not a guarantee of invisible compositor content.
+The regression tests use mock backends and synthetic pixels only; no
+OpenVR, D3D11 device, live camera, physical radar or safety validation.

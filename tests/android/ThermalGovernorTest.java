@@ -89,7 +89,9 @@ public class ThermalGovernorTest {
         // 11. GPT 124: negative and extreme timestamps fail closed / remain overflow-safe.
         eq(g3.observe(new ThermalGovernor.Sample(true, 0.40f, true, 320, true, -1L)).level, ThermalGovernor.Level.UNKNOWN, "negative ts -> UNKNOWN");
         eq(g3.observe(new ThermalGovernor.Sample(true, 0.40f, true, 320, true, Long.MIN_VALUE)).level, ThermalGovernor.Level.UNKNOWN, "MIN_VALUE ts -> UNKNOWN");
-        eq(g3.observe(new ThermalGovernor.Sample(true, 0.40f, true, 320, true, 0L)).level, ThermalGovernor.Level.NORMAL, "ts=0 -> NORMAL");
+        eq(g3.observe(new ThermalGovernor.Sample(true, 0.40f, true, 320, true, 0L)).level, ThermalGovernor.Level.UNKNOWN, "rollback cannot reopen old time");
+        g3.reset(); // new explicit observation owner
+        eq(g3.observe(new ThermalGovernor.Sample(true, 0.40f, true, 320, true, 0L)).level, ThermalGovernor.Level.NORMAL, "new owner ts=0 -> NORMAL");
         eq(g3.observe(new ThermalGovernor.Sample(true, 0.80f, true, 360, true, 1000L)).level, ThermalGovernor.Level.NORMAL, "warm 1 before huge gap");
         eq(g3.observe(new ThermalGovernor.Sample(true, 0.80f, true, 360, true, 2000L)).level, ThermalGovernor.Level.NORMAL, "warm 2 before huge gap");
         eq(g3.observe(new ThermalGovernor.Sample(true, 0.80f, true, 360, true, Long.MAX_VALUE)).level, ThermalGovernor.Level.NORMAL, "huge gap to MAX_VALUE resets streak");
@@ -103,6 +105,17 @@ public class ThermalGovernorTest {
         eq(g4.observe(new ThermalGovernor.Sample(true, 0.80f, true, 360, true, Long.MAX_VALUE)).level, ThermalGovernor.Level.WARM, "near max 4 stays WARM");
         // Wraparound to negative fails closed to UNKNOWN.
         eq(g4.observe(new ThermalGovernor.Sample(true, 0.80f, true, 360, true, Long.MIN_VALUE)).level, ThermalGovernor.Level.UNKNOWN, "wraparound -> UNKNOWN");
+        eq(g4.observe(new ThermalGovernor.Sample(true, 1.1f, true, 460, true, Long.MAX_VALUE-1)).level,
+                ThermalGovernor.Level.UNKNOWN, "old critical must not revive evidence");
+        eq(g4.observe(new ThermalGovernor.Sample(true, 1.1f, true, 460, true, Long.MAX_VALUE)).level,
+                ThermalGovernor.Level.UNKNOWN, "duplicate cannot revive invalidated evidence");
+        ThermalGovernor g5 = new ThermalGovernor();
+        eq(g5.observe(new ThermalGovernor.Sample(false, 0f, false, 0, true, 1000)).level,
+                ThermalGovernor.Level.UNKNOWN, "invalid sample consumed");
+        eq(g5.observe(new ThermalGovernor.Sample(true, 1.1f, true, 460, true, 1000)).level,
+                ThermalGovernor.Level.UNKNOWN, "replayed invalid sample cannot become critical");
+        eq(g5.observe(new ThermalGovernor.Sample(true, 1.1f, true, 460, true, 1001)).level,
+                ThermalGovernor.Level.CRITICAL, "fresh critical still immediate");
 
         System.out.println("THERMAL_GOVERNOR_PASS");
     }
