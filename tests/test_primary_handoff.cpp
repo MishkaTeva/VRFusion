@@ -1,0 +1,273 @@
+#include "../driver_vrfusion/src/primary_handoff.h"
+#include <cstdlib>
+#include <iostream>
+
+using namespace vrfusion;
+#define CHECK(x) do { if(!(x)) {std::cerr<<"failed: "<<#x<<" at "<<__LINE__<<'\n';std::exit(1);} } while(false)
+
+static const std::string aNonce(32,'a'),aEpoch(32,'b'),bNonce(32,'c'),bEpoch(32,'d'),cNonce(32,'e'),cEpoch(32,'f');
+static const std::string aIp="192.168.1.2",bIp="192.168.1.3",cIp="192.168.1.4";
+struct Fixture {
+    ImuSession s;
+    PrimaryHandoff h{s};
+    unsigned resets=0;
+    auto Reset() {return [this](uint64_t) noexcept {++resets;return true;};}
+    Fixture(){bool changed=false;CHECK(s.Bind(aIp,aNonce,100,changed,aEpoch)&&changed);}
+    PrimaryHandoff::Candidate Candidate(){return {PrimaryHandoff::Role::Primary,bIp,bNonce,bEpoch,100,1000};}
+    uint64_t Begin(){auto g=h.Prepare(Candidate(),110,true);CHECK(g);return *g;}
+    void Revoke(uint64_t g){CHECK(h.RevokeOld(g,aNonce,120,Reset()));CHECK(!s.Bound());}
+    PrimaryHandoff::DecoderProof Proof(uint64_t g){return {g,bIp,bEpoch,121,800,true};}
+    bool Allows(const std::string& ip,uint64_t now){uint32_t val=0;CHECK(ParseImuSessionIp(ip,val));return s.Allows(val,now);}
+};
+
+// Even an rvalue callback is invoked as a named lvalue by this API.
+struct SafeLvalueReset {
+    unsigned* resets;
+    bool operator()(uint64_t) & noexcept {++*resets;return true;}
+    bool operator()(uint64_t) && =delete;
+};
+
+int main(){
+    using Phase=PrimaryHandoff::Phase;
+    // A named lvalue and temporary both use the same safe lvalue overload.
+    {
+        Fixture f;auto g=f.Begin();
+        SafeLvalueReset reset{&f.resets};
+        CHECK(f.h.RevokeOld(g,aNonce,120,reset));
+        CHECK(f.h.DecoderReady(f.Proof(g),122));
+        CHECK(f.h.Activate(g,123,true,SafeLvalueReset{&f.resets}));
+        CHECK(f.resets==2&&f.Allows(bIp,123)&&!f.Allows(aIp,123));
+    }
+    // Real lease checks before, during, and after the staged exchange.
+    {
+        Fixture f;auto g=f.Begin();
+        CHECK(f.Allows(aIp,111)&&!f.Allows(bIp,111));
+        CHECK(!f.h.Prepare(f.Candidate(),112,true));
+        CHECK(!f.h.DecoderReady(f.Proof(g),113));
+        CHECK(!f.h.Activate(g,114,true,f.Reset()));
+        auto rev=f.s.AuthorityRevision();CHECK(f.s.Renew(aNonce,115));CHECK(f.s.AuthorityRevision()==rev);
+        f.Revoke(g);
+        CHECK(!f.Allows(aIp,121)&&!f.Allows(bIp,121));
+        CHECK(f.h.DecoderReady(f.Proof(g),122));
+        CHECK(!f.h.Activate(g,123,false,f.Reset()));
+        CHECK(!f.Allows(bIp,123));
+        CHECK(f.h.Activate(g,124,true,f.Reset()));
+        CHECK(!f.Allows(aIp,124)&&f.Allows(bIp,124)&&!f.Allows(cIp,124));
+        CHECK(f.s.Epoch()==bEpoch&&f.resets==2);
+        CHECK(!f.s.Renew(aNonce,125)&&!f.s.Unbind(aNonce,125));
+        CHECK(!f.h.Activate(g,125,true,f.Reset()));
+    }
+    // A -> B -> A requires a fresh nonce and epoch. Delayed B (or first A)
+    // proof cannot complete the subsequent transaction despite same address.
+    {
+        Fixture f;auto g=f.Begin();f.Revoke(g);auto oldProof=f.Proof(g);
+        CHECK(f.h.DecoderReady(oldProof,122));CHECK(f.h.Activate(g,123,true,f.Reset()));
+        auto g2=f.h.Prepare({PrimaryHandoff::Role::Primary,aIp,cNonce,cEpoch,124,900},125,true);
+        CHECK(g2&&*g2!=g);
+        CHECK(f.h.RevokeOld(*g2,bNonce,126,f.Reset()));
+        CHECK(!f.h.DecoderReady(oldProof,127));
+        CHECK(f.h.DecoderReady({*g2,aIp,cEpoch,127,900,true},128));
+        CHECK(!f.h.Activate(g,129,true,f.Reset()));
+        CHECK(f.h.Activate(*g2,130,true,f.Reset()));
+        CHECK(f.Allows(aIp,130)&&!f.Allows(bIp,130)&&f.s.Epoch()==cEpoch);
+        CHECK(!f.s.Renew(aNonce,131)&&!f.s.Renew(bNonce,131));
+    }
+    // Companion / no approval / stale/future/long evidence / same IP.
+    {
+        Fixture f;auto c=f.Candidate();c.role=PrimaryHandoff::Role::Companion;
+        CHECK(!f.h.Prepare(c,110,true));c=f.Candidate();
+        CHECK(!f.h.Prepare(c,110,false));c.observed=111;CHECK(!f.h.Prepare(c,110,true));
+        c=f.Candidate();c.deadline=110;CHECK(!f.h.Prepare(c,110,true));
+        c=f.Candidate();c.deadline=5101;CHECK(!f.h.Prepare(c,110,true));
+        c=f.Candidate();c.ip=aIp;CHECK(!f.h.Prepare(c,110,true));
+        c=f.Candidate();c.epoch=aEpoch;CHECK(!f.h.Prepare(c,110,true));
+        c=f.Candidate();c.nonce=std::string(32,'0');CHECK(!f.h.Prepare(c,110,true));
+        CHECK(f.Allows(aIp,110)&&f.resets==0);
+    }
+    // Wrong old nonce and cancellation before revoke leave owner intact;
+    // stale old callbacks cannot cancel or complete new generation.
+    {
+        Fixture f;auto g=f.Begin();CHECK(!f.h.RevokeOld(g,bNonce,111,f.Reset()));
+        CHECK(f.Allows(aIp,111));auto g2=f.h.Prepare(f.Candidate(),112,true);CHECK(g2&&*g2!=g);
+        CHECK(!f.h.Cancel(g,113));CHECK(!f.h.RevokeOld(g,aNonce,114,f.Reset()));
+        CHECK(f.h.Cancel(*g2,115));CHECK(f.Allows(aIp,115)&&f.resets==0);
+    }
+    // Invalid decoder identity, old sampled proof and expiry fail neutral.
+    for(int i=0;i<5;++i){
+        Fixture f;auto g=f.Begin();f.Revoke(g);auto p=f.Proof(g);
+        switch(i){case 0:p.ip=aIp;break;case 1:p.epoch=aEpoch;break;case 2:p.observed=120;break;case 3:p.deadline=122;break;case 4:p.ready=false;break;}
+        CHECK(!f.h.DecoderReady(p,122));CHECK(f.h.State()==Phase::Idle);
+        CHECK(!f.h.Activate(g,123,true,f.Reset())&&!f.s.Bound());
+    }
+    {
+        Fixture f;auto g=f.Begin();f.Revoke(g);CHECK(f.h.DecoderReady(f.Proof(g),122));
+        CHECK(!f.h.Activate(g,800,true,f.Reset()));CHECK(!f.s.Bound());
+    }
+    {
+        Fixture f;auto g=f.Begin();f.Revoke(g);f.h.Poll(1000);
+        CHECK(f.h.State()==Phase::Idle&&!f.s.Bound());CHECK(!f.s.Renew(aNonce,1001));
+    }
+    {
+        Fixture f;auto g=f.Begin();f.Revoke(g);CHECK(f.h.Cancel(g,121));
+        CHECK(!f.s.Bound());CHECK(!f.h.DecoderReady(f.Proof(g),122));
+    }
+    // External competing owner and bind/unbind ABA never get overwritten.
+    for(bool unbind:{false,true}){
+        Fixture f;auto g=f.Begin();f.Revoke(g);CHECK(f.h.DecoderReady(f.Proof(g),122));
+        bool changed=false;CHECK(f.s.Bind(cIp,cNonce,123,changed,cEpoch)&&changed);
+        if(unbind)CHECK(f.s.Unbind(cNonce,124));
+        CHECK(!f.h.Activate(g,125,true,f.Reset()));CHECK(f.s.Bound()!=unbind);
+        if(!unbind)CHECK(f.Allows(cIp,125));
+        CHECK(f.resets==1);
+    }
+    // A competing ordinary owner between Prepare and RevokeOld is fenced
+    // even if it is later removed, so stale old nonce cannot revoke it.
+    {
+        Fixture f;auto g=f.Begin();bool changed=false;
+        CHECK(f.s.Bind(cIp,cNonce,111,changed,cEpoch)&&changed);
+        CHECK(!f.h.RevokeOld(g,aNonce,112,f.Reset()));
+        CHECK(f.Allows(cIp,112)&&f.resets==0);
+    }
+    // Known retired same-role or cross-role identifiers fail preflight,
+    // preserving the still-live old owner rather than failing after revoke.
+    for(int collision=0;collision<4;++collision){
+        Fixture f;bool changed=false;
+        const auto oldSecret=collision==0?bNonce:collision==3?bEpoch:cNonce;
+        const auto oldPublic=collision==1?bEpoch:collision==2?bNonce:cEpoch;
+        CHECK(f.s.Bind(cIp,oldSecret,105,changed,oldPublic)&&changed);
+        CHECK(f.s.Unbind(oldSecret,106));
+        const auto currentSecret=std::string(32,'1');
+        CHECK(f.s.Bind(aIp,currentSecret,107,changed,std::string(32,'2')));
+        CHECK(!f.h.Prepare(f.Candidate(),110,true));
+        CHECK(f.Allows(aIp,110)&&f.s.Renew(currentSecret,111)&&f.resets==0);
+    }
+    // The current public epoch is not an authentication nonce. Legitimate
+    // idempotent renew remains valid; future optional epoch collisions keep
+    // the legacy behavior (tracking can bind, but epoch is unknown).
+    {
+        Fixture f;bool changed=true;
+        const auto revision=f.s.AuthorityRevision();
+        CHECK(!f.s.CanUseNewNonce(aEpoch)&&!f.s.CanUseNewEpoch(aNonce));
+        CHECK(!f.s.Bind(bIp,aEpoch,110,changed,bEpoch)&&!changed);
+        CHECK(f.s.AuthorityRevision()==revision&&f.Allows(aIp,110));
+        auto c=f.Candidate();c.nonce=aEpoch;
+        CHECK(!f.h.Prepare(c,111,true));
+        c=f.Candidate();c.epoch=aNonce;
+        CHECK(!f.h.Prepare(c,112,true));
+        CHECK(f.s.Bind(aIp,aNonce,113,changed,bEpoch)&&!changed&&f.s.Epoch()==aEpoch);
+        CHECK(f.s.Renew(aNonce,114)&&!f.s.Renew(aEpoch,114));
+        CHECK(f.s.Unbind(aNonce,115));
+        CHECK(!f.s.Bind(bIp,aEpoch,116,changed,bEpoch)&&!changed);
+        CHECK(f.s.Bind(bIp,bNonce,117,changed,aNonce)&&changed&&f.s.Epoch().empty());
+        CHECK(f.s.Unbind(bNonce,118));
+        CHECK(f.s.Bind(cIp,cNonce,119,changed,aEpoch)&&changed&&f.s.Epoch().empty());
+    }
+    // Expiration also retains the public-role history.
+    {
+        Fixture f;bool changed=true;
+        CHECK(f.s.Expire(6100));
+        CHECK(!f.s.Bind(bIp,aEpoch,6101,changed,bEpoch)&&!changed&&!f.s.Bound());
+        CHECK(!f.s.CanUseNewNonce(aEpoch)&&!f.s.CanUseNewEpoch(aNonce));
+    }
+    // Exact 4096 entry cap: never evict history, never sacrifice a live
+    // owner to an impossible handoff, keep same-secret renew operational.
+    {
+        ImuSession s;PrimaryHandoff h(s);
+        auto id=[](unsigned n,char prefix){
+            std::string v(32,prefix);
+            for(unsigned i=0;i<8;++i){v[31-i]="0123456789abcdef"[n&15u];n>>=4;}
+            return v;
+        };
+        bool changed=false;
+        for(unsigned i=0;i<4096;++i) {
+            CHECK(s.Bind(aIp,id(i,'1'),100+i,changed,id(i,'2'))&&changed);
+            CHECK(s.Epoch()==id(i,'2'));
+        }
+        const uint64_t now=4196;
+        CHECK(!s.CanUseNewNonce(id(4096,'1'))&&!s.CanUseNewEpoch(id(4096,'2')));
+        CHECK(!s.CanUseNewNonce(id(0,'2'))&&!s.CanUseNewEpoch(id(0,'1')));
+        CHECK(!s.Bind(bIp,id(4096,'1'),now,changed,id(4096,'2'))&&!changed);
+        CHECK(!h.Prepare({PrimaryHandoff::Role::Primary,bIp,id(4096,'1'),id(4096,'2'),now,now+100},now,true));
+        CHECK(s.IpText()==aIp&&s.Allows(s.Ip(),now));
+        CHECK(s.Bind(aIp,id(4095,'1'),now+1,changed,id(4096,'2'))&&!changed);
+        CHECK(s.Renew(id(4095,'1'),now+2)&&s.Epoch()==id(4095,'2'));
+    }
+    // The legacy LeftMs accepts an earlier tick, but staged handoff must
+    // test actual timestamp-bounded Allows before preparing/revoking.
+    {
+        Fixture f;auto c=f.Candidate();c.observed=10;c.deadline=300;
+        CHECK(f.s.LeftMs(11)>0&&!f.Allows(aIp,11));
+        CHECK(!f.h.Prepare(c,11,true));CHECK(f.s.Bound()&&f.resets==0);
+        auto g=f.Begin();CHECK(!f.h.RevokeOld(g,aNonce,12,f.Reset()));
+        CHECK(f.s.Bound()&&f.resets==0);
+    }
+    // False means neutral/reset publication was not actually confirmed.
+    // Retire this transaction coordinator, never admit the new owner.
+    {
+        Fixture f;auto g=f.Begin();
+        auto failed=[&](uint64_t) noexcept {++f.resets;return false;};
+        CHECK(!f.h.RevokeOld(g,aNonce,120,failed));
+        CHECK(!f.s.Bound()&&f.h.State()==Phase::ResetFailed);
+        CHECK(!f.h.DecoderReady(f.Proof(g),122));
+        CHECK(!f.h.Activate(g,123,true,f.Reset()));
+        CHECK(!f.h.Cancel(g,124));f.h.Poll(125);
+        CHECK(f.h.State()==Phase::ResetFailed&&f.resets==1);
+    }
+    {
+        Fixture f;auto g=f.Begin();f.Revoke(g);
+        CHECK(f.h.DecoderReady(f.Proof(g),122));
+        auto failed=[&](uint64_t) noexcept {++f.resets;return false;};
+        CHECK(!f.h.Activate(g,123,true,failed));
+        CHECK(!f.s.Bound()&&!f.Allows(aIp,123)&&!f.Allows(bIp,123));
+        CHECK(f.h.State()==Phase::ResetFailed&&f.resets==2);
+        CHECK(!f.s.Renew(aNonce,124)&&!f.s.Renew(bNonce,124));
+        CHECK(!f.h.Activate(g,124,true,f.Reset()));
+    }
+    // A buggy reset may reenter ordinary lease authority under the owner
+    // mutex. Never absorb its new revision, even if it leaves it unbound.
+    for(bool unbind:{false,true}){
+        Fixture f;auto g=f.Begin();
+        auto competing=[&](uint64_t now) noexcept {
+            bool changed=false;CHECK(f.s.Bind(cIp,cNonce,now,changed,cEpoch)&&changed);
+            if(unbind) CHECK(f.s.Unbind(cNonce,now));
+            return true;
+        };
+        CHECK(!f.h.RevokeOld(g,aNonce,120,competing));
+        CHECK(f.h.State()==Phase::ResetFailed&&f.s.Bound()!=unbind);
+        if(!unbind) CHECK(f.Allows(cIp,121));
+        CHECK(!f.h.DecoderReady(f.Proof(g),122));
+    }
+    for(bool unbind:{false,true}){
+        Fixture f;auto g=f.Begin();f.Revoke(g);
+        CHECK(f.h.DecoderReady(f.Proof(g),122));
+        auto competing=[&](uint64_t now) noexcept {
+            bool changed=false;CHECK(f.s.Bind(cIp,cNonce,now,changed,cEpoch)&&changed);
+            if(unbind) CHECK(f.s.Unbind(cNonce,now));
+            return true;
+        };
+        CHECK(!f.h.Activate(g,123,true,competing));
+        CHECK(f.h.State()==Phase::ResetFailed&&f.s.Bound()!=unbind);
+        if(!unbind) CHECK(f.Allows(cIp,124));
+        CHECK(!f.s.Renew(bNonce,124));
+    }
+    // Erroneous coordinator reentry is rejected rather than clearing
+    // candidate storage underneath the outer reset invocation.
+    {
+        Fixture f;auto g=f.Begin();
+        auto reentrant=[&](uint64_t now) noexcept {
+            CHECK(!f.h.Cancel(g,now));
+            f.h.Poll(now);
+            return true;
+        };
+        CHECK(f.h.RevokeOld(g,aNonce,120,reentrant));
+        CHECK(f.h.DecoderReady(f.Proof(g),122));
+        CHECK(f.h.Activate(g,123,true,reentrant));
+        CHECK(f.Allows(bIp,124));
+    }
+    // Clock regression invalidates staged candidate rather than extending it.
+    {
+        Fixture f;auto g=f.Begin();f.Revoke(g);CHECK(!f.h.DecoderReady(f.Proof(g),119));
+        CHECK(!f.s.Bound()&&f.h.State()==Phase::Idle);
+    }
+    std::cout<<"primary handoff synthetic lease tests PASS\n";
+}

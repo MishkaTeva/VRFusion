@@ -32,6 +32,9 @@ mod phone_hdr;
 mod profile_identity;
 mod profile_store;
 mod profile_session;
+mod appkey_advice;
+mod appkey_manual;
+mod appkey_advice_ui;
 mod avatar_profile;
 mod fbt_preview;
 mod fbt_desktop;
@@ -1213,6 +1216,7 @@ struct VRFusionApp {
     profile_work: Option<Receiver<ProfileCompletion>>,
     profile_feedback: Option<Text>,
     import_panel: Option<ImportPanel>,
+    appkey_advisory: appkey_manual::ManualAdvice,
     config_writer: Option<ConfigWriter>,
     config_retry: [std::cell::Cell<SaveRetry>; 3],
     pending_start_save: Option<(u64, PendingStartSave)>,
@@ -1375,6 +1379,7 @@ impl VRFusionApp {
             optics_pending: OpticsPending::default(),
             profile_session, profile_binding_revision: 0, rotation_route: Default::default(), profile_slug: "default".into(), legacy_optics,
             profile_work: None, profile_feedback: None, import_panel: None,
+            appkey_advisory: Default::default(),
             config_writer,
             config_retry: Default::default(),
             pending_start_save: None,
@@ -1393,6 +1398,7 @@ impl VRFusionApp {
     }
 
     fn revoke_optics(&mut self) {
+        self.appkey_advisory.clear();
         self.profile_session.revoke();
         self.optics_pending = OpticsPending::default();
         self.profile_feedback = None;
@@ -2324,6 +2330,7 @@ impl VRFusionApp {
     }
 
     fn select_tab(&mut self,tab:Tab,pad_current:&mut Option<pad_route::Sample>) {
+        if self.tab==Tab::Optics && tab!=Tab::Optics {self.appkey_advisory.clear();}
         if self.tab==Tab::Controller&&tab!=Tab::Controller {self.cancel_pad_route(pad_current);}
         if tab!=Tab::Kinect {self.kinect_select.cancel();self.fbt_desktop.cancel();self.historical_audit.clear(false);}
         self.tab=tab;
@@ -3370,6 +3377,7 @@ impl VRFusionApp {
         if outcome.status!=SessionStatus::OwnerUnobserved{self.session_audio=None;}
         self.retire_audio_clock();
         self.owned_stages=None;self.owned_decoder=None;
+        self.appkey_advisory.clear();
         self.session_outcome=Some(outcome);
     }
     fn pc_history_scope(&self, revision:u64) -> Option<u64> {
@@ -3398,6 +3406,11 @@ impl VRFusionApp {
             st.last_log = Some(Notice::Message(Text::CommandQueueFull));
         }
         let closing=ctx.input(|i|i.viewport().close_requested());
+        let appkey_allowed=!closing&&!self.preview&&self.tab==Tab::Optics&&ctx.input(|i|i.focused)
+            &&self.pending_start_save.is_none()&&self.starting.is_none()&&self.stopping.is_none()
+            &&!self.retry_stop_after_start&&!self.update_probe.installing();
+        self.appkey_advisory.reconcile(appkey_allowed,now);
+        appkey_advice_ui::purge_editors(&mut self.appkey_advisory,ctx);
         if closing||self.preview{self.retire_audio_clock();}
         self.reconcile_historical_audit(ctx,closing,false);
         let stick_locked_at_frame_start=self.stick_active();
@@ -3415,6 +3428,7 @@ impl VRFusionApp {
             self.diagnostic_history.set_enabled(false,now);
             self.fbt_desktop.cancel();
             self.revoke_optics();
+            appkey_advice_ui::purge_editors(&mut self.appkey_advisory,ctx);
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             return;
         }
@@ -3572,6 +3586,7 @@ impl VRFusionApp {
                 profile_store::Pair::new(id.as_str(), &self.profile_slug).ok().map(|pair|(pair,expiry)))
         } else { None };
         if self.profile_session.observe_fenced(route,evidence,now,st.driver_binding_revision) {
+            self.appkey_advisory.clear();
             self.optics_pending=OpticsPending::default(); self.profile_feedback=None; self.import_panel=None;
             let neutral=state_optics(&AppState::default());
             set_state_optics(&mut st,neutral); set_state_optics(&mut lock_unpoisoned(&self.state),neutral);
@@ -3620,7 +3635,7 @@ impl VRFusionApp {
         let update_launched=self.update_probe.poll_install_launched();
         let update_busy=self.update_probe.installing()||update_launched;
         self.reconcile_audio_clock(closing,update_busy);
-        if update_busy {self.cancel_stick();self.historical_audit.clear(false);self.historical_audit.purge_text_state(ctx);}
+        if update_busy {self.cancel_stick();self.historical_audit.clear(false);self.historical_audit.purge_text_state(ctx);self.appkey_advisory.clear();}
         if update_launched {ctx.send_viewport_cmd(egui::ViewportCommand::Close);}
         else if update_busy && ctx.input(|i|i.viewport().close_requested()) {
             // Finish or fail the bounded download before exit so its private
@@ -4273,6 +4288,15 @@ impl VRFusionApp {
                             if let Some(text)=self.profile_feedback {Self::help(ui,text.get(en));}
                         });
 
+                        ui.add_space(12.0);
+                        Self::card(ui, Text::AppKeyManualTitle.get(en), |ui| {
+                            // Explicit hypothetical input only; the existing OpenVR
+                            // diagnostic does not establish an owned scene revision.
+                            let allowed=!closing&&!self.preview&&!update_busy&&ctx.input(|i|i.focused)
+                                &&self.pending_start_save.is_none()&&self.starting.is_none()&&self.stopping.is_none()
+                                &&!self.retry_stop_after_start&&!self.update_probe.installing();
+                            appkey_advice_ui::draw(ui,en,&mut self.appkey_advisory,allowed,Instant::now());
+                        });
                         ui.add_space(12.0);
                         Self::card(ui, Text::PhoneConnectionWiFiADB.get(en), |ui| {
                             ui.horizontal_wrapped(|ui| {
@@ -5308,12 +5332,13 @@ if ui.add_enabled(sensor_controls_allowed,egui::Button::new(Text::SetCurrentAsCe
 
         if !desktop_seen{self.fbt_desktop.cancel();}
         self.historical_audit.purge_text_state(ctx);
+        appkey_advice_ui::purge_editors(&mut self.appkey_advisory,ctx);
         if self.preview { return; }
         // Persist window size, position, and maximized state
         let win_rect = ctx.input(|i| i.viewport().inner_rect);
         let win_max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
         let close_req = ctx.input(|i| i.viewport().close_requested());
-        if close_req { self.revoke_optics(); }
+        if close_req { self.revoke_optics(); appkey_advice_ui::purge_editors(&mut self.appkey_advisory,ctx); }
         let phone = lock_unpoisoned(&self.state).phone_ip.clone();
         for slot in 0..5 {
             if let Some((cmd, permit)) = self.optics_pending.take(slot, &phone, now, false) { send_phone_cmd_guarded(&phone, &cmd, &permit); }
@@ -7287,6 +7312,7 @@ mod tests {
             optics_pending: OpticsPending::default(),
             profile_session: Default::default(), profile_binding_revision: 0, rotation_route: Default::default(), profile_slug: "default".into(), legacy_optics: state_optics(&AppState::default()),
             profile_work: None, profile_feedback: None, import_panel: None,
+            appkey_advisory: Default::default(),
             config_writer: None,
             config_retry: Default::default(),
             pending_start_save: None,
@@ -7821,6 +7847,32 @@ mod tests {
         assert!(draw(&mut app,vec![]).platform_output.copied_text.is_empty());
         assert!(!app.diagnostic_history.enabled());assert!(!root.exists());
     }
+    #[test]
+    fn appkey_manual_advice_retires_on_real_tab_and_optics_revocation_entry_points() {
+        let root=std::env::temp_dir().join(format!("vrfusion-appkey-advice-ui-{}",std::process::id()));
+        assert!(!root.exists());
+        let mut app=offline_test_app(&root);
+        let now=Instant::now();
+        let prepare=|app:&mut VRFusionApp| {
+            app.appkey_advisory.enabled=true;
+            app.appkey_advisory.rule_key="fixture.App".into();
+            app.appkey_advisory.hud_enabled=true;
+            app.appkey_advisory.hud_scale=125;
+            app.appkey_advisory.add_rule(now);
+            app.appkey_advisory.candidate="fixture.App".into();
+            app.appkey_advisory.preview(now);
+            assert!(matches!(app.appkey_advisory.result(now),Some(appkey_advice::Outcome::Proposed(_))));
+        };
+        app.tab=Tab::Optics;prepare(&mut app);
+        let before=state_optics(&lock_unpoisoned(&app.state));
+        let mut pad=None;app.select_tab(Tab::Dashboard,&mut pad);
+        assert!(!app.appkey_advisory.enabled);assert_eq!(app.appkey_advisory.rule_count(),0);
+        assert_eq!(app.appkey_advisory.result(now),None);assert!(state_optics(&lock_unpoisoned(&app.state))==before);
+        app.tab=Tab::Optics;prepare(&mut app);app.revoke_optics();
+        assert!(!app.appkey_advisory.enabled);assert_eq!(app.appkey_advisory.rule_count(),0);
+        assert_eq!(app.appkey_advisory.result(now),None);assert!(!root.exists());
+    }
+
     #[test]
     fn preview_renders_all_tabs_in_both_languages_without_writing_config() {
         let ctx=egui::Context::default(); ctx.set_style(VRFusionApp::control_style());

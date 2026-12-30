@@ -2789,6 +2789,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             final Surface surface=renderSurface;
             final CodecDoctorAvcReadback worker=new CodecDoctorAvcReadback();
             CodecDoctorDiagnosticFlight.Ticket ticket;
+            CodecDoctorDiagnosticFlight.Completion completion;
+            CodecDoctorAvcReadback.Result completed;
             boolean current() {
                 return codecDoctorScope==this&&codecDoctorVisibleIdle()&&receipt!=null
                         &&receipt==VIDEO_REQUESTS.localStopReceipt()
@@ -2816,6 +2818,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             codecDoctorScope=null;
             if(scope!=null){
                 CODEC_DOCTOR_FLIGHT.cancel(scope.ticket);
+                scope.completion=null;scope.completed=null;
                 codecDoctorReport.setText(text(R.string.codec_doctor_readback_idle));
             }
             codecDoctorCancel.setEnabled(false);
@@ -2829,16 +2832,24 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
                 if(!scope.current()||ticket==null||ticket.cancelled()||!ticket.fresh(now)){
                     clearCodecDoctorView();
                 } else if(ticket.release()!=null){
-                    CodecDoctorAvcReadback.Result result=ticket.deliverable(now)?scope.worker.resultFor(ticket.lease):null;
+                    // Publish once from the exact retired worker, then retain only
+                    // this local dialog/Stop/Surface scope's immutable snapshot.
+                    if(scope.completion==null){
+                        scope.completion=ticket.takeCompletion(now);
+                        scope.completed=scope.worker.resultFor(scope.completion,now);
+                    }
+                    CodecDoctorAvcReadback.Result result=scope.completed;
                     if(!scope.current()){clearCodecDoctorView();}
-                    else if(result==null||result.startedAt<ticket.startedAt||result.finishedAt<result.startedAt
-                            ||result.finishedAt>now){
+                    else if(scope.completion==null||!scope.completion.current(ticket,now)
+                            ||result==null||result.startedAt<ticket.startedAt||result.finishedAt<result.startedAt
+                            ||result.finishedAt>now||!CodecDoctorAvcFixture.SHA256.equals(result.fixtureSha256)){
                         clearCodecDoctorView();codecDoctorReport.setText(text(R.string.codec_doctor_readback_unknown));
                     } else {
                         int status=R.string.codec_doctor_readback_unknown;
                         switch(result.status){
                             case PASS:
-                                if(result.matchedFrames==CodecDoctorAvcFixture.FRAME_COUNT)
+                                if(result.codecName!=null&&!result.codecName.isEmpty()
+                                        &&result.matchedFrames==CodecDoctorAvcFixture.FRAME_COUNT)
                                     status=R.string.codec_doctor_readback_pass;
                                 break;
                             case MISMATCH_OR_ERROR:status=R.string.codec_doctor_readback_mismatch;break;

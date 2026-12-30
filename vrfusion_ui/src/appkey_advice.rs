@@ -90,24 +90,41 @@ fn canonical_key(key: &str) -> bool {
         b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
+fn validated_drafts(rules: &[Rule<'_>]) -> Result<[Draft; MAX_RULES], Outcome> {
+    if rules.len() > MAX_RULES { return Err(Outcome::InvalidRuleSet); }
+    let mut drafts = [Draft::default(); MAX_RULES];
+    for (i, rule) in rules.iter().enumerate() {
+        if !canonical_key(rule.app_key) { return Err(Outcome::InvalidRuleSet); }
+        let Some(draft) = Draft::checked(rule.fields) else { return Err(Outcome::InvalidRuleSet); };
+        drafts[i] = draft;
+    }
+    for (i, rule) in rules.iter().enumerate() {
+        if rules[..i].iter().any(|other| other.app_key == rule.app_key) {
+            return Err(Outcome::AmbiguousRuleSet);
+        }
+    }
+    Ok(drafts)
+}
+
+/// Explicit, hypothetical user input. This is intentionally NOT `propose`: it
+/// manufactures no session/scene evidence and cannot represent a live match.
+/// The result has the same numeric constraints and exact matching semantics.
+pub(crate) fn preview_manual(rules: &[Rule<'_>], candidate: &str) -> Outcome {
+    let drafts = match validated_drafts(rules) { Ok(d) => d, Err(e) => return e };
+    if !canonical_key(candidate) { return Outcome::InvalidSceneKey; }
+    match rules.iter().position(|rule| rule.app_key == candidate) {
+        Some(i) => Outcome::Proposed(drafts[i]),
+        None => Outcome::NoRule,
+    }
+}
+
 /// Validate every rule before examining scene evidence, including unmatched rules.
 /// No wildcard/prefix/case-folding, no arbitrary winner, no implicit settings.
 /// `current` must represent the caller's verified current owned session and
 /// exact scene revision; this function never manufactures either observation.
 pub(crate) fn propose(rules: &[Rule<'_>], observation: Option<&Observation<'_>>,
                       current: Option<Scope>, now: Instant) -> Outcome {
-    if rules.len() > MAX_RULES { return Outcome::InvalidRuleSet; }
-    let mut drafts = [Draft::default(); MAX_RULES];
-    for (i, rule) in rules.iter().enumerate() {
-        if !canonical_key(rule.app_key) { return Outcome::InvalidRuleSet; }
-        let Some(draft) = Draft::checked(rule.fields) else { return Outcome::InvalidRuleSet; };
-        drafts[i] = draft;
-    }
-    for (i, rule) in rules.iter().enumerate() {
-        if rules[..i].iter().any(|other| other.app_key == rule.app_key) {
-            return Outcome::AmbiguousRuleSet;
-        }
-    }
+    let drafts = match validated_drafts(rules) { Ok(d) => d, Err(e) => return e };
     let Some(current) = current.filter(|s| s.valid()) else { return Outcome::MissingSession; };
     let Some(observation) = observation else { return Outcome::MissingObservation; };
     if observation.scope.session_epoch != current.session_epoch { return Outcome::StaleSession; }
@@ -142,6 +159,17 @@ mod tests {
         let at = Instant::now(); propose(rules, Some(&exact(key, at)), Some(SCOPE), at)
     }
     fn expected() -> Outcome { Outcome::Proposed(Draft { view_scale_x100: None, vertical_offset: Some(-15), hud_scale_x100: Some(120) }) }
+
+    #[test]
+    fn explicit_manual_preview_is_hypothetical_and_exact() {
+        assert_eq!(preview_manual(&[rule(FIRST)], FIRST), expected());
+        assert_eq!(preview_manual(&[rule(FIRST)], "fixture.app-A"), Outcome::NoRule);
+        assert_eq!(preview_manual(&[rule(FIRST)], "fixture.App-A-extra"), Outcome::NoRule);
+        assert_eq!(preview_manual(&[rule(FIRST), rule(FIRST)], FIRST), Outcome::AmbiguousRuleSet);
+        assert_eq!(preview_manual(&[rule(FIRST)], "fixture.*"), Outcome::InvalidSceneKey);
+        assert_eq!(preview_manual(&[rule(FIRST)], ""), Outcome::InvalidSceneKey);
+        assert_eq!(preview_manual(&[], FIRST), Outcome::NoRule);
+    }
 
     #[test]
     fn exact_manual_rules_never_match_prefix_case_or_default() {

@@ -6,7 +6,12 @@ use std::time::{Duration, Instant};
 mod hud_text;
 mod hud_notice;
 mod radar;
+mod texture_backend;
 mod radar_texture;
+// No capture/receipt transport exists yet. The preview adapter only accepts
+// explicit in-process evidence from a future authorized calibration caller.
+#[allow(dead_code)]
+mod silhouette_preview;
 mod gpu_texture;
 use gpu_texture::{is_device_removed_hr, GpuTextures};
 use std::cell::{Cell, RefCell};

@@ -22,17 +22,22 @@ final class CodecDoctorAvcReadback implements VideoSession.Gate.DiagnosticWork {
         final Status status;
         final int matchedFrames;
         final long startedAt,finishedAt;
-        private Result(Status status,int matchedFrames,long startedAt,long finishedAt){
+        // Only actual verified named hardware selection; absent means unknown.
+        // This is a local fixture identity, never a production stream CacheKey.
+        final String codecName,fixtureSha256=CodecDoctorAvcFixture.SHA256;
+        private Result(Status status,int matchedFrames,long startedAt,long finishedAt,String codecName){
             this.status=status;this.matchedFrames=matchedFrames;this.startedAt=startedAt;this.finishedAt=finishedAt;
+            this.codecName=codecName;
         }
     }
     private static final long MAX_RUN_MS=5000, QUIET_MS=50;
     private static final long POLL_US=5000;
     private volatile VideoSession.Gate.DiagnosticLease owner;
     private volatile Result result;
-    /** Never returns evidence for a replaced/revoked lease. Gate retirement is separately required. */
-    Result resultFor(VideoSession.Gate.DiagnosticLease lease){
-        Result value=result;return value!=null&&lease!=null&&owner==lease&&!lease.cancelled()?value:null;
+    /** Evidence cannot leave the worker via a raw lease before confirmed physical retirement. */
+    Result resultFor(CodecDoctorDiagnosticFlight.Completion completion,long now){
+        Result value=result;
+        return value!=null&&completion!=null&&completion.covers(owner,now)?value:null;
     }
     private synchronized boolean claim(VideoSession.Gate.DiagnosticLease lease){
         if(owner!=null||lease==null)return false;
@@ -94,6 +99,7 @@ final class CodecDoctorAvcReadback implements VideoSession.Gate.DiagnosticWork {
         Deadline deadline=new Deadline(lease);
         CodecDoctorReadback.Ledger ledger=new CodecDoctorReadback.Ledger();
         Native nativeState=new Native();Status status=Status.UNKNOWN_OR_UNSUPPORTED;
+        String verifiedCodecName=null;
         try {
             deadline.check();
             if(Build.VERSION.SDK_INT>=29&&CodecDoctorAvcFixture.verified()){
@@ -105,6 +111,7 @@ final class CodecDoctorAvcReadback implements VideoSession.Gate.DiagnosticWork {
                     nativeState.codec=MediaCodec.createByCodecName(name);deadline.check();
                     MediaCodecInfo actual=nativeState.codec.getCodecInfo();
                     if(hardware(actual)&&name.equals(actual.getName())&&name.equals(nativeState.codec.getName())){
+                        verifiedCodecName=name;
                         MediaFormat format=sourceFormat();
                         format.setByteBuffer("csd-0",ByteBuffer.wrap(CodecDoctorAvcFixture.csd0()));
                         format.setByteBuffer("csd-1",ByteBuffer.wrap(CodecDoctorAvcFixture.csd1()));
@@ -126,7 +133,7 @@ final class CodecDoctorAvcReadback implements VideoSession.Gate.DiagnosticWork {
         if(finished<deadline.start)status=Status.MISMATCH_OR_ERROR;
         if(nativeState.stopFailed&&status==Status.PASS)status=Status.MISMATCH_OR_ERROR;
         if(nativeState.confirmed&&status!=null&&!lease.cancelled()&&!Thread.currentThread().isInterrupted())
-            result=new Result(status,ledger.matchedFrames(),deadline.start,finished);
+            result=new Result(status,ledger.matchedFrames(),deadline.start,finished,verifiedCodecName);
         return nativeState.confirmed;
     }
     private static final class Native {

@@ -1,5 +1,8 @@
 ﻿"""Physical render ceiling and scoped SteamVR setting lease, no real runtime writes."""
+from contextlib import contextmanager
 import json
+import re
+import sys
 import os
 from pathlib import Path
 import shutil
@@ -12,6 +15,96 @@ ROOT=Path(__file__).resolve().parents[1]
 PWSH=shutil.which("powershell.exe") or shutil.which("pwsh")
 MODULE=ROOT/"SteamVR_Render_Cap.ps1"
 LAUNCHER=ROOT/"Start_VR_Session.ps1"
+
+# Test fixture only. .NET UTC ticks use the year 0001 epoch; FILETIME uses 1601.
+_FILETIME_EPOCH_TICKS=504911232000000000
+_WATCHER_STARTUP_SECONDS=45
+
+def _watcher_identity(raw):
+    # The producer atomically publishes this complete ASCII record. Never
+    # infer ownership from a partial marker, PID alone, or a malformed record.
+    if not re.fullmatch(rb"[1-9][0-9]{0,9};[1-9][0-9]{0,18}",raw):
+        raise ValueError("invalid fixture watchdog identity")
+    pid,ticks=map(int,raw.split(b";"))
+    if pid>0xffffffff or not _FILETIME_EPOCH_TICKS<ticks<=3155378975999999999:
+        raise ValueError("invalid fixture watchdog identity")
+    return pid,ticks
+
+def _open_watcher_handle(kernel,pid,access,last_error):
+    # A missing PID is the only OpenProcess failure that proves there is
+    # no live process to inspect. Access denied/unknown is cleanup uncertainty.
+    handle=kernel.OpenProcess(access,False,pid)
+    if handle:return handle
+    code=last_error()
+    if code==87: # ERROR_INVALID_PARAMETER: non-existent process ID
+        return None
+    raise OSError(code,"cannot inspect fixture watchdog process")
+
+
+def _report_cleanup(primary,errors):
+    if not errors:return
+    detail="fixture cleanup: "+"; ".join(errors)
+    if primary is not None:
+        primary.add_note(detail)
+    else:
+        raise AssertionError(detail)
+
+@contextmanager
+def _native_fixture_directory():
+    temp=tempfile.TemporaryDirectory(prefix="vrfusion native \u0442\u0435\u0441\u0442 ")
+    try:
+        yield temp.name
+    except BaseException as primary:
+        try:
+            temp.cleanup()
+        except OSError as cleanup:
+            # Preserve the actual startup/test error. Retained fixture and
+            # cleanup failure remain explicit in the runner traceback.
+            _report_cleanup(primary,[f"{temp.name}: {cleanup}"])
+        raise
+    else:
+        temp.cleanup()
+
+class RenderCapFixtureTests(unittest.TestCase):
+    def test_watchdog_identity_is_exact_and_rejects_partial_or_out_of_range(self):
+        ticks=_FILETIME_EPOCH_TICKS+1
+        self.assertEqual(_watcher_identity(f"42;{ticks}".encode()),(42,ticks))
+        for raw in (b"",b"42",b"42;",b"42;1",b"0;504911232000000001",
+                    b"042;504911232000000001",b"4294967296;504911232000000001",
+                    b"42;504911232000000001\n",b"42;504911232000000001;3",
+                    b"42;3155378976000000000",b"42;504911232000000000"):
+            with self.subTest(raw=raw),self.assertRaises(ValueError):
+                _watcher_identity(raw)
+
+    def test_open_watcher_handle_distinguishes_absent_from_uninspectable(self):
+        from unittest.mock import Mock
+        kernel=Mock()
+        access=0x00100000|0x1000
+        kernel.OpenProcess.return_value=17
+        self.assertEqual(_open_watcher_handle(kernel,42,access,lambda:0),17)
+        kernel.OpenProcess.assert_called_with(access,False,42)
+        kernel.OpenProcess.return_value=None
+        self.assertIsNone(_open_watcher_handle(kernel,42,access,lambda:87))
+        for code in (0,5,6,123):
+            with self.subTest(code=code),self.assertRaises(OSError) as error:
+                _open_watcher_handle(kernel,42,access,lambda:code)
+            self.assertEqual(error.exception.errno,code)
+
+    def test_cleanup_error_never_masks_primary_or_passes_clean_test(self):
+        from unittest.mock import patch
+        class LockedDirectory:
+            name="isolated fixture"
+            def cleanup(self):raise PermissionError("locked staged watcher")
+        with patch.object(tempfile,"TemporaryDirectory",return_value=LockedDirectory()):
+            with self.assertRaisesRegex(AssertionError,"readiness missing") as result:
+                with _native_fixture_directory():raise AssertionError("readiness missing")
+            self.assertIn("locked staged watcher",result.exception.__notes__[0])
+            # With no primary failure the cleanup error itself must fail the test.
+            with self.assertRaisesRegex(PermissionError,"locked staged watcher"):
+                with _native_fixture_directory():pass
+        with self.assertRaisesRegex(AssertionError,"wait failed"):
+            _report_cleanup(None,["wait failed"])
+
 
 @unittest.skipUnless(PWSH,"PowerShell unavailable")
 class RenderCapTests(unittest.TestCase):
@@ -514,11 +607,50 @@ foreach($scenario in @('cancel','timeout')){
             ts=[wintypes.FILETIME() for _ in range(4)]
             if not kernel.GetProcessTimes(handle,*(ctypes.byref(t) for t in ts)):return None
             return sum((t.dwHighDateTime<<32)+t.dwLowDateTime for t in ts[2:])
+        def owned_watcher(identity_path,expected,access=0x00100000|0x1000):
+            try:
+                raw=identity_path.read_bytes()
+            except FileNotFoundError:
+                return None
+            pid,creation_ticks=_watcher_identity(raw)
+            handle=_open_watcher_handle(kernel,pid,access,ctypes.get_last_error)
+            if not handle:return None # exact PID absent; never wait by PID alone
+            try:
+                image=ctypes.create_unicode_buffer(32768)
+                size=wintypes.DWORD(len(image))
+                self.assertTrue(kernel.QueryFullProcessImageNameW(handle,0,image,ctypes.byref(size)),
+                                "cannot verify fixture watcher executable")
+                self.assertEqual(os.path.normcase(image.value),os.path.normcase(str(expected)),
+                                 "fixture watcher executable mismatch")
+                ts=[wintypes.FILETIME() for _ in range(4)]
+                self.assertTrue(kernel.GetProcessTimes(handle,*(ctypes.byref(t) for t in ts)),
+                                "cannot verify fixture watcher creation time")
+                observed_ticks=_FILETIME_EPOCH_TICKS+((ts[0].dwHighDateTime<<32)+ts[0].dwLowDateTime)
+                self.assertEqual(observed_ticks,creation_ticks,"fixture watcher PID creation mismatch")
+                return handle # only a pinned, exact identity may be waited on
+            except BaseException:
+                kernel.CloseHandle(handle)
+                raise
+        def working_set_verified(handle,identity_path,expected):
+            value=working_set(handle)
+            if value is not None:return value
+            # Some Windows versions require VM_READ for this advisory metric.
+            # Reopen only an independently reverified exact identity; lack of
+            # measurement rights cannot weaken the pinned cleanup handle.
+            metric_handle=None
+            try:
+                metric_handle=owned_watcher(identity_path,expected,0x0400|0x0010)
+                return working_set(metric_handle) if metric_handle else None
+            except (OSError,ValueError,AssertionError):
+                return None
+            finally:
+                if metric_handle and not kernel.CloseHandle(metric_handle):
+                    raise AssertionError("verified watcher measurement handle close failed")
         measurements={}
         source=Path(os.environ["VRF_RENDER_WATCHDOG_TEST_EXE"])
         self.assertTrue(source.is_file())
         for scenario in ("crash","graceful","user-change","legacy-crash"):
-            with self.subTest(scenario=scenario), tempfile.TemporaryDirectory(prefix="vrfusion native \u0442\u0435\u0441\u0442 ") as directory:
+            with self.subTest(scenario=scenario), _native_fixture_directory() as directory:
                 d=Path(directory); local=d/"local"; runtime=d/"runtime"; config=d/"config"
                 (local/"openvr").mkdir(parents=True)
                 (runtime/"bin/win64").mkdir(parents=True)
@@ -541,8 +673,26 @@ function Get-Process {
 }
 function Start-Process {
     param($FilePath,$ArgumentList,$WindowStyle,[switch]$PassThru)
+    [IO.File]::WriteAllText((Join-Path $PSScriptRoot 'watcher.launching'),'')
     $watch=Microsoft.PowerShell.Management\Start-Process -FilePath $FilePath -ArgumentList $ArgumentList -WindowStyle $WindowStyle -PassThru
-    [IO.File]::WriteAllText((Join-Path $PSScriptRoot 'watcher.pid'),[string]$watch.Id)
+    try {
+        $identity=('{0};{1}' -f $watch.Id,$watch.StartTime.ToUniversalTime().Ticks)
+        $staged=Join-Path $PSScriptRoot 'watcher.identity.new'
+        [IO.File]::WriteAllText($staged,$identity,[Text.Encoding]::ASCII)
+        [IO.File]::Move($staged,(Join-Path $PSScriptRoot 'watcher.identity'))
+    } catch {
+        # The wrapper still owns this exact Process when its marker cannot
+        # be published; do not leak a child before the real caller sees it.
+        $markerError=$_
+        $cleanupErrors=@()
+        try {
+            if (!$watch.HasExited) { $watch.Kill() }
+            if (!$watch.WaitForExit(2000)) { throw 'Fixture watcher did not exit after marker failure.' }
+        } catch { $cleanupErrors+=($_.Exception.Message) }
+        try { $watch.Dispose() } catch { $cleanupErrors+=($_.Exception.Message) }
+        if ($cleanupErrors.Count) { Write-Warning ('Fixture watcher marker cleanup: '+($cleanupErrors -join '; ')) -WarningAction Continue }
+        throw $markerError
+    }
     return $watch
 }
 """,encoding="utf-8-sig")
@@ -556,6 +706,7 @@ if($RecoveryOnly){[IO.File]::WriteAllText((Join-Path $PSScriptRoot 'recovery.inv
                 owner=d/"owner.ps1"
                 owner.write_text(r"""
 $ErrorActionPreference='Stop'
+[IO.File]::WriteAllText((Join-Path $PSScriptRoot 'owner.entered'),'')
 . (Join-Path $PSScriptRoot 'SteamVR_Render_Cap.ps1')
 $paths=Get-RenderCapPaths
 $record=@{Version=1;Config=$paths.Config;OriginalPresent=$false;Original=8192;Applied=720;OwnerPid=$PID;OwnerTicks=(Microsoft.PowerShell.Management\Get-Process -Id $PID).StartTime.ToUniversalTime().Ticks.ToString()}
@@ -568,31 +719,48 @@ Recover-RenderCapLease $paths -CurrentOwner
                 environment={**os.environ,"LOCALAPPDATA":str(local)}
                 # The exact staged copy must execute, not a local fallback.
                 watcher=None
-                with (d/"owner.log").open("w+b") as owner_log:
+                identity=d/"watcher.identity"
+                expected=Path(PWSH).resolve() if scenario=="legacy-crash" else native.resolve()
+                log_path=d/"owner.log"
+                with log_path.open("w+b") as owner_log:
                     proc=subprocess.Popen([PWSH,"-NoProfile","-NonInteractive","-File",str(owner)],
                                           env=environment,stdout=owner_log,stderr=subprocess.STDOUT)
+                    def startup_detail(reason):
+                        markers={name:(d/name).exists() for name in
+                                 ("owner.entered","watcher.launching","watcher.identity","owner.ready","recovery.invoked")}
+                        # Read with an independent file handle; never seek a
+                        # redirected handle while the child is still writing.
+                        try:
+                            with log_path.open("rb") as log:
+                                length=log.seek(0,os.SEEK_END);log.seek(max(0,length-8192))
+                                tail=log.read(8192).decode(errors="replace")
+                        except OSError as error:tail=f"cannot read owner log: {error}"
+                        return (f"{reason}; owner returncode={proc.poll()}, markers={markers}, "
+                                f"verified watcher handle={bool(watcher)}, journal={journal.exists()}\nowner.log:\n{tail}")
+                    def acquire_watcher():
+                        try:return owned_watcher(identity,expected)
+                        except (OSError,ValueError,AssertionError) as error:
+                            raise AssertionError(startup_detail(f"watcher identity rejected: {error}")) from error
                     try:
-                        deadline=time.monotonic()+12
+                        # Outer fixture budget includes a cold PowerShell
+                        # startup/runner scheduling, not the production 3s ACK.
+                        deadline=time.monotonic()+_WATCHER_STARTUP_SECONDS
                         while not (d/"owner.ready").exists() and time.monotonic()<deadline:
+                            if watcher is None:watcher=acquire_watcher()
                             if proc.poll() is not None:
-                                owner_log.seek(0);self.fail(owner_log.read().decode(errors="replace"))
+                                self.fail(startup_detail("owner exited before watchdog readiness"))
                             time.sleep(.05)
-                        self.assertTrue((d/"owner.ready").exists(),"native watchdog readiness missing")
-                        pid=int((d/"watcher.pid").read_text())
-                        watcher=kernel.OpenProcess(0x00100000|0x0400|0x0010,False,pid)
-                        self.assertTrue(watcher,"watcher is not alive")
-                        image=ctypes.create_unicode_buffer(32768)
-                        size=wintypes.DWORD(len(image))
-                        self.assertTrue(kernel.QueryFullProcessImageNameW(watcher,0,image,ctypes.byref(size)))
-                        expected=Path(PWSH).resolve() if scenario=="legacy-crash" else native.resolve()
-                        self.assertEqual(os.path.normcase(image.value),os.path.normcase(str(expected)))
+                        if not (d/"owner.ready").exists():
+                            self.fail(startup_detail("native watchdog readiness missing"))
+                        if watcher is None:watcher=acquire_watcher()
+                        if not watcher:self.fail(startup_detail("watcher is not alive or identity unavailable"))
                         self.assertEqual(kernel.WaitForSingleObject(watcher,0),0x102)
                         self.assertFalse((d/"recovery.invoked").exists(),"recovery started before owner exit")
                         if scenario in ("crash","legacy-crash"):
                             # Compare idle resources on the actual owned watcher,
                             # not a system-wide process list or SteamVR runtime.
                             cpu_before=cpu_ticks(watcher);time.sleep(1.2);cpu_after=cpu_ticks(watcher)
-                            measurements[scenario]={"working_set_bytes":working_set(watcher),
+                            measurements[scenario]={"working_set_bytes":working_set_verified(watcher,identity,expected),
                                 "cpu_100ns_delta":cpu_after-cpu_before if cpu_before is not None and cpu_after is not None else None}
                         if scenario!="legacy-crash":
                             # Wrong creation time must never acknowledge or restore.
@@ -621,12 +789,27 @@ Recover-RenderCapLease $paths -CurrentOwner
                         self.assertEqual(restored["steamvr"]["supersampleScale"],1.5)
                         self.assertEqual(restored["app"]["resolutionScale"],80)
                     finally:
-                        if proc.poll() is None:proc.terminate();proc.wait(timeout=5)
-                        if watcher:
-                            # After terminating our owner, the verified native watcher
-                            # finishes isolated recovery. Do not kill unknown processes.
-                            kernel.WaitForSingleObject(watcher,35000)
-                            kernel.CloseHandle(watcher)
+                        primary=sys.exc_info()[1]
+                        errors=[]
+                        try:
+                            if proc.poll() is None:proc.terminate();proc.wait(timeout=10)
+                        except (OSError,subprocess.TimeoutExpired) as error:
+                            errors.append(f"owner cleanup failed: {error}")
+                        try:
+                            # A failure before owner.ready still owns the
+                            # watcher if its exact identity was published.
+                            if watcher is None:watcher=owned_watcher(identity,expected)
+                            if watcher:
+                                result=kernel.WaitForSingleObject(watcher,45000)
+                                if result!=0:errors.append(f"verified watcher cleanup wait failed: {result}")
+                            elif (d/"watcher.launching").exists() and not identity.exists():
+                                errors.append("watcher identity not published; no unverified process was touched")
+                        except (OSError,ValueError,AssertionError) as error:
+                            errors.append(f"watcher cleanup identity unavailable: {error}")
+                        finally:
+                            if watcher and not kernel.CloseHandle(watcher):
+                                errors.append("verified watcher handle close failed")
+                        _report_cleanup(primary,errors)
         print("WATCHDOG_IDLE_MEASUREMENTS",json.dumps(measurements,sort_keys=True))
 
 if __name__=="__main__":unittest.main()

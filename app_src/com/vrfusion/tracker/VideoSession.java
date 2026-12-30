@@ -515,7 +515,7 @@ abstract class VideoSession {
     static final class Gate {
         private VideoSession active, wanted;
         private boolean quarantined;
-        private DiagnosticLease diagnostic;
+        private DiagnosticLease diagnostic,completedDiagnostic;
 
         /**
          * A separately owned diagnostic may use the decoder slot only after a
@@ -560,10 +560,17 @@ abstract class VideoSession {
             return !quarantined && active==null && wanted==null && diagnostic==null;
         }
 
+        /** Exact completed lease only; availability alone cannot detect an
+         * intervening reservation/start which was already retired. */
+        synchronized boolean diagnosticCompletionCurrent(DiagnosticLease lease) {
+            return lease!=null&&completedDiagnostic==lease&&!lease.cancelled()&&diagnosticAvailable();
+        }
+
         /** Main-looper caller validates visible/local scope separately. */
         synchronized DiagnosticLease tryReserveDiagnostic(Requests requests,Requests.LocalStopReceipt receipt) {
             if (!diagnosticAvailable() || requests==null || receipt==null || requests.localStopReceipt()!=receipt) return null;
             diagnostic=new DiagnosticLease(receipt);
+            completedDiagnostic=null;
             return diagnostic;
         }
 
@@ -609,6 +616,9 @@ abstract class VideoSession {
         }
 
         synchronized boolean cancelDiagnostic(DiagnosticLease lease) {
+            if(lease!=null&&completedDiagnostic==lease){
+                completedDiagnostic=null;lease.cancelled=true;return true;
+            }
             if (lease==null || diagnostic!=lease) return false;
             cancelDiagnosticLocked();
             return true;
@@ -635,7 +645,12 @@ abstract class VideoSession {
                 quarantine();
                 return DiagnosticRelease.QUARANTINED;
             }
+            // The old diagnostic may retire in order to launch a pending
+            // production worker. Even a failed/synchronously retired launch
+            // is not a return to the diagnostic's completion epoch.
+            boolean publish=active==null&&wanted==null&&!lease.cancelled();
             launch();
+            if(publish&&diagnosticAvailable())completedDiagnostic=lease;
             return DiagnosticRelease.RETIRED;
         }
 
@@ -645,6 +660,7 @@ abstract class VideoSession {
                 next.cancel();
                 return;
             }
+            completedDiagnostic=null;
             if (wanted != null && wanted != active) wanted.cancel();
             wanted = next;
             if (diagnostic!=null) {
@@ -669,6 +685,7 @@ abstract class VideoSession {
         }
 
         private void quarantine() {
+            completedDiagnostic=null;
             quarantined = true;
             if (wanted != null) wanted.cancel();
             wanted = null;

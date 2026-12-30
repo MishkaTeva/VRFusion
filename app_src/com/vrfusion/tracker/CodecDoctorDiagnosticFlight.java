@@ -18,14 +18,42 @@ final class CodecDoctorDiagnosticFlight {
         private final CountDownLatch attempted=new CountDownLatch(1);
         private volatile boolean cancelled;
         private volatile VideoSession.Gate.DiagnosticRelease release;
-        private Ticket(VideoSession.Gate.DiagnosticLease lease,long startedAt) {
-            this.lease=lease;this.startedAt=startedAt;
+        private final CodecDoctorDiagnosticFlight flight;
+        private long deliveryHighWater;
+        private boolean deliveryRetired,completionTaken;
+        private Ticket(CodecDoctorDiagnosticFlight flight,VideoSession.Gate.DiagnosticLease lease,long startedAt) {
+            this.flight=flight;this.lease=lease;this.startedAt=startedAt;deliveryHighWater=startedAt;
         }
         boolean cancelled() { return cancelled || lease.cancelled(); }
         VideoSession.Gate.DiagnosticRelease release() { return release; }
         boolean fresh(long now) { return startedAt>=0 && now>=startedAt && now-startedAt<MAX_AGE_MS; }
-        boolean deliverable(long now) {
-            return release==VideoSession.Gate.DiagnosticRelease.RETIRED && !cancelled() && fresh(now);
+        // Main-looper publication clock only. The reaper's independently
+        // sampled clock must not race this high-water observation.
+        synchronized boolean deliverable(long now) {
+            if(deliveryRetired)return false;
+            if(now<deliveryHighWater||!fresh(now)||cancelled()){
+                deliveryRetired=true;return false;
+            }
+            deliveryHighWater=now;
+            if(release!=VideoSession.Gate.DiagnosticRelease.RETIRED)return false;
+            if(!flight.gate.diagnosticCompletionCurrent(lease)){deliveryRetired=true;return false;}
+            return true;
+        }
+        synchronized Completion takeCompletion(long now) {
+            if(completionTaken||!deliverable(now))return null;
+            completionTaken=true;
+            return new Completion(this);
+        }
+    }
+
+    /** Exact, one-shot receipt of a terminated worker with confirmed cleanup.
+     * It names the local run only, not a stream/cache key or any performance tier. */
+    static final class Completion {
+        private final Ticket ticket;
+        private Completion(Ticket ticket){this.ticket=ticket;}
+        boolean current(Ticket expected,long now){return expected==ticket&&ticket.deliverable(now);}
+        boolean covers(VideoSession.Gate.DiagnosticLease lease,long now){
+            return lease!=null&&ticket.lease==lease&&ticket.deliverable(now);
         }
     }
 
@@ -49,7 +77,7 @@ final class CodecDoctorDiagnosticFlight {
         VideoSession.Gate.DiagnosticLease lease=gate.tryReserveDiagnostic(requests,receipt);
         if (lease==null) return null;
         final Ticket ticket;
-        try { ticket=new Ticket(lease,now); }
+        try { ticket=new Ticket(this,lease,now); }
         catch (RuntimeException | Error unavailable) { gate.cancelDiagnostic(lease);return null; }
         active=ticket;
         try {

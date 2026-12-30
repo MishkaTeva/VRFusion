@@ -1,8 +1,10 @@
 #pragma once
 #include <cstdint>
+#include <limits>
 #include <string>
 #include <string_view>
 #include <unordered_set>
+#include <utility>
 
 namespace vrfusion {
 // Host-order IPv4. Canonical decimal only; no loopback/multicast/broadcast.
@@ -45,26 +47,43 @@ public:
     uint32_t Ip() const { return ip_; }
     const std::string& IpText() const { return ipText_; }
     const std::string& Epoch() const { return epoch_; }
+    // In-process fence; saturation disables staged handoff, not legacy leases.
+    uint64_t AuthorityRevision() const { return authorityRevision_; }
     uint64_t LeftMs(uint64_t now) const { return Bound() && now<deadline_?deadline_-now:0; }
     bool Expire(uint64_t now) {
         if(Bound() && !LeftMs(now)) { Clear(); return true; }
         return false;
+    }
+    // A public route epoch is never a secret authentication nonce, even
+    // after unbind/expiry. Likewise retired secret nonces never become
+    // public epochs. These checks do not reserve or publish either value.
+    bool CanUseNewNonce(const std::string& nonce) const {
+        return ValidImuSessionNonce(nonce)&&used_.size()<kMaxIdentities&&
+            !used_.count(nonce)&&!usedEpochs_.count(nonce);
+    }
+    bool CanUseNewEpoch(const std::string& epoch) const {
+        return ValidImuProofHex(epoch,32)&&usedEpochs_.size()<kMaxIdentities&&
+            !used_.count(epoch)&&!usedEpochs_.count(epoch);
     }
     bool Bind(const std::string& ip,const std::string& nonce,uint64_t now,bool& changed,std::string_view epochCandidate={}) {
         changed=false;
         uint32_t value=0;
         if(!ParseImuSessionIp(ip,value)||!ValidImuSessionNonce(nonce)) return false;
         if(Bound() && LeftMs(now) && nonce_==nonce && ip_==value) return Renew(nonce,now);
-        if(used_.count(nonce) || used_.size()>=4096) return false;
-        used_.insert(nonce); ip_=value; ipText_=ip; nonce_=nonce;
-        start_=now; deadline_=now+kTtlMs; changed=true;
+        if(!CanUseNewNonce(nonce)) return false;
+        // Finish potentially throwing string copies before publishing a new
+        // live owner. The staged handoff may safely fail neutral on allocation.
+        std::string stagedIp(ip), stagedNonce(nonce);
+        used_.insert(nonce);
+        ip_=value; ipText_=std::move(stagedIp); nonce_=std::move(stagedNonce);
+        start_=now; deadline_=now+kTtlMs; changed=true; BumpAuthority();
         // Epoch availability never grants or denies the existing tracking
         // lease. Failed generation/collision/allocation leaves authority unknown.
         epoch_.clear();
         if(ValidImuProofHex(epochCandidate,32)) {
             try {
                 const std::string candidate(epochCandidate);
-                if(!used_.count(candidate)&&usedEpochs_.size()<4096&&usedEpochs_.insert(candidate).second)epoch_=candidate;
+                if(CanUseNewEpoch(candidate)&&usedEpochs_.insert(candidate).second)epoch_=candidate;
             } catch (...) {epoch_.clear();}
         }
         return true;
@@ -97,9 +116,11 @@ public:
     }
     uint64_t accepted=0,rejected=0,cmdRejected=0;
 private:
-    void Clear(){ip_=0;ipText_.clear();nonce_.clear();epoch_.clear();start_=deadline_=0;}
+    static constexpr size_t kMaxIdentities=4096;
+    void BumpAuthority(){if(authorityRevision_!=(std::numeric_limits<uint64_t>::max)())++authorityRevision_;}
+    void Clear(){BumpAuthority();ip_=0;ipText_.clear();nonce_.clear();epoch_.clear();start_=deadline_=0;}
     uint32_t ip_=0;
-    uint64_t start_=0,deadline_=0;
+    uint64_t start_=0,deadline_=0,authorityRevision_=0;
     std::string ipText_,nonce_,epoch_;
     std::unordered_set<std::string> used_,usedEpochs_;
 };

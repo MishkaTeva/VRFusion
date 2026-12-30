@@ -168,6 +168,8 @@ jobs:
           tests\test_kinect_body_selection.cpp
           tests\test_kinect_sensor_selection.cpp
           tests\test_kinect_silhouette.cpp
+          tests\test_kinect_heading_arrow.cpp
+          tests\test_primary_handoff.cpp
           tests\test_pad_route.cpp
           tests\test_input_publish_retry.cpp
           tools\diagnostics\test_usb_topology_evidence.cpp
@@ -207,6 +209,8 @@ jobs:
         "%RUNNER_TEMP%\test_system_menu_chord.exe" || exit /b 1
         cl /nologo /W4 /WX /O2 /utf-8 /EHsc /std:c++17 /I"driver_vrfusion\src" /Fo"%RUNNER_TEMP%\test_seated_accessibility.obj" /Fe"%RUNNER_TEMP%\test_seated_accessibility.exe" "tests\test_seated_accessibility.cpp" || exit /b 1
         "%RUNNER_TEMP%\test_seated_accessibility.exe" || exit /b 1
+        cl /nologo /W4 /WX /O2 /utf-8 /EHsc /std:c++17 /I"driver_vrfusion\src" /Fo"%RUNNER_TEMP%\test_seated_accessibility_preview.obj" /Fe"%RUNNER_TEMP%\test_seated_accessibility_preview.exe" "tests\test_seated_accessibility_preview.cpp" || exit /b 1
+        "%RUNNER_TEMP%\test_seated_accessibility_preview.exe" || exit /b 1
         cl /nologo /W4 /WX /O2 /utf-8 /EHsc /std:c++17 /I"driver_vrfusion\src" /Fo"%RUNNER_TEMP%\test_multipose_fbt_calibration.obj" /Fe"%RUNNER_TEMP%\test_multipose_fbt_calibration.exe" "tests\test_multipose_fbt_calibration.cpp" || exit /b 1
         "%RUNNER_TEMP%\test_multipose_fbt_calibration.exe" || exit /b 1
         cl /nologo /W4 /WX /O2 /utf-8 /EHsc /std:c++17 /I"driver_vrfusion\src" /Fo"%RUNNER_TEMP%\test_thread_priority_policy.obj" /Fe"%RUNNER_TEMP%\test_thread_priority_policy.exe" "tests\test_thread_priority_policy.cpp" || exit /b 1
@@ -234,13 +238,16 @@ jobs:
         python -B tests/test_floor_gravity_cli.py || exit /b 1
         python -B tests/test_walkaround_floor_cli.py || exit /b 1
 
-    - name: Test explicit-input multi-pose FBT preview without hardware
+    - name: Test explicit-input calibration and seated previews without hardware
       timeout-minutes: 3
       shell: cmd
       run: |
         for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do call "%%i\VC\Auxiliary\Build\vcvars64.bat"
         where cl.exe >nul || exit /b 1
         python -B tests/test_multipose_fbt_preview_cli.py || exit /b 1
+        python -B tests/test_seated_accessibility_preview_cli.py || exit /b 1
+        python -B tests/test_fbt_twist_axis_cli.py || exit /b 1
+        python -B tests/test_sole_contact_cli.py || exit /b 1
 
     - name: Test Rust Control Center
       run: cargo test --locked --manifest-path vrfusion_ui/Cargo.toml
@@ -320,6 +327,8 @@ jobs:
           tests/test_kinect_body_selection.cpp \
           tests/test_kinect_sensor_selection.cpp \
           tests/test_kinect_silhouette.cpp \
+          tests/test_kinect_heading_arrow.cpp \
+          tests/test_primary_handoff.cpp \
           tests/test_pad_route.cpp \
           tests/test_input_publish_retry.cpp \
           tools/diagnostics/test_usb_topology_evidence.cpp \
@@ -359,6 +368,8 @@ jobs:
         "$RUNNER_TEMP/test_system_menu_chord"
         g++ -std=c++17 -Wall -Wextra -Werror -pedantic -O2 -Idriver_vrfusion/src tests/test_seated_accessibility.cpp -o "$RUNNER_TEMP/test_seated_accessibility"
         "$RUNNER_TEMP/test_seated_accessibility"
+        g++ -std=c++17 -Wall -Wextra -Werror -pedantic -O2 -Idriver_vrfusion/src tests/test_seated_accessibility_preview.cpp -o "$RUNNER_TEMP/test_seated_accessibility_preview"
+        "$RUNNER_TEMP/test_seated_accessibility_preview"
         g++ -std=c++17 -Wall -Wextra -Werror -pedantic -O2 -Idriver_vrfusion/src tests/test_multipose_fbt_calibration.cpp -o "$RUNNER_TEMP/test_multipose_fbt_calibration"
         "$RUNNER_TEMP/test_multipose_fbt_calibration"
         g++ -std=c++17 -Wall -Wextra -Werror -pedantic -O2 -Idriver_vrfusion/src tests/test_thread_priority_policy.cpp -o "$RUNNER_TEMP/test_thread_priority_policy"
@@ -386,13 +397,16 @@ jobs:
         python -B tests/test_floor_gravity_cli.py
         python -B tests/test_walkaround_floor_cli.py
 
-    - name: Test explicit-input multi-pose FBT preview without hardware
+    - name: Test explicit-input calibration and seated previews without hardware
       timeout-minutes: 3
       shell: bash
       run: |
         set -euo pipefail
         command -v g++ >/dev/null
         python -B tests/test_multipose_fbt_preview_cli.py
+        python -B tests/test_seated_accessibility_preview_cli.py
+        python -B tests/test_fbt_twist_axis_cli.py
+        python -B tests/test_sole_contact_cli.py
 
     - name: Test HDR10+ CPU metadata fixture when dependencies are available
       shell: bash
@@ -429,6 +443,11 @@ jobs:
         printf '#[path = "%s/vrfusion_ui/src/vrchat_audit.rs"]\nmod vrchat_audit;\n#[path = "%s/vrfusion_ui/src/vrchat_audit_io.rs"]\nmod vrchat_audit_io;\n' "$PWD" "$PWD" > "$RUNNER_TEMP/fixture.rs"
         rustc --edition=2021 --test "$RUNNER_TEMP/fixture.rs" -o "$RUNNER_TEMP/vrfusion-rust-fixture"
         "$RUNNER_TEMP/vrfusion-rust-fixture" vrchat_audit_io::tests::
+        printf '#[path = "%s/vrfusion_ui/src/appkey_advice.rs"]\nmod appkey_advice;\n#[path = "%s/vrfusion_ui/src/appkey_manual.rs"]\nmod appkey_manual;\n' "$PWD" "$PWD" > "$RUNNER_TEMP/fixture.rs"
+        rustc --edition=2021 --test "$RUNNER_TEMP/fixture.rs" -o "$RUNNER_TEMP/vrfusion-rust-fixture"
+        "$RUNNER_TEMP/vrfusion-rust-fixture"
+        rustc --edition=2021 --test vrfusion_overlay/tests/silhouette_preview_contract.rs -o "$RUNNER_TEMP/vrfusion-silhouette-preview-test"
+        "$RUNNER_TEMP/vrfusion-silhouette-preview-test"
 
     - name: Set up JDK
       uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5

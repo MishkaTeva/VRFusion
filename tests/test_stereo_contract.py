@@ -147,6 +147,35 @@ class HudContractTest(unittest.TestCase):
             for write in ("startVideoReceiver(", "stopVideoReceiver(", "setRemote", "setParameters(", "send(", "applyDisplaySettings("):
                 self.assertNotIn(write, body)
 
+    def test_local_avc_readback_publishes_only_exact_retired_scope(self):
+        # Static integration contract: never a native decoder, stream cache or FPS test.
+        reconcile=self.method("reconcileCodecDoctor")
+        self.assertIn("scope.ticket",reconcile)
+        self.assertIn("scope.completion=ticket.takeCompletion(now);",reconcile)
+        self.assertIn("scope.completed=scope.worker.resultFor(scope.completion,now);",reconcile)
+        self.assertIn("!scope.current()",reconcile)
+        self.assertIn("!scope.completion.current(ticket,now)",reconcile)
+        self.assertIn("!CodecDoctorAvcFixture.SHA256.equals(result.fixtureSha256)",reconcile)
+        self.assertIn("result.codecName!=null&&!result.codecName.isEmpty()",reconcile)
+        self.assertIn("result.matchedFrames==CodecDoctorAvcFixture.FRAME_COUNT",reconcile)
+        self.assertNotIn("resultFor(ticket.lease)",reconcile)
+        clear=self.method("clearCodecDoctorView")
+        self.assertIn("CODEC_DOCTOR_FLIGHT.cancel(scope.ticket);",clear)
+        self.assertIn("scope.completion=null;scope.completed=null;",clear)
+        worker=source(ANDROID.with_name("CodecDoctorAvcReadback.java"))
+        read=java_block(worker,r"Result resultFor\(CodecDoctorDiagnosticFlight.Completion completion,long now\)")
+        self.assertIn("completion.covers(owner,now)",read)
+        self.assertIn("fixtureSha256=CodecDoctorAvcFixture.SHA256",worker)
+        self.assertNotIn("resultFor(VideoSession.Gate.DiagnosticLease",worker)
+        flight=source(ANDROID.with_name("CodecDoctorDiagnosticFlight.java"))
+        self.assertIn("flight.gate.diagnosticCompletionCurrent(lease)",flight)
+        gate=source(ANDROID.with_name("VideoSession.java"))
+        self.assertIn("completedDiagnostic==lease&&!lease.cancelled()&&diagnosticAvailable()",gate)
+        reserve=java_block(gate,r"synchronized DiagnosticLease tryReserveDiagnostic\(Requests requests,Requests.LocalStopReceipt receipt\)")
+        self.assertIn("diagnostic=newDiagnosticLease(receipt);completedDiagnostic=null;",reserve)
+        for forbidden in ("CodecDoctorStore", "CodecDoctorCache", "startVideoReceiver(","setFrameRate(","send("):
+            self.assertNotIn(forbidden,reconcile)
+
     def test_local_default_display_snapshot_is_explicit_scoped_read_only(self):
         panel = java_block(self.java, r"\bSettingsPanel\(Dialog\s+dialog\)")
         self.assertIn("readPower.setOnClickListener(v->{",panel)
