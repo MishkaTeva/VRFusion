@@ -26,8 +26,9 @@ final class HevcAccessUnit {
     private final byte[] unit;
     private final Sink sink;
     private int size, headers, hdrMessages, rpuCount;
+    private int pictureType = -1;
     private boolean invalidDolby;
-    private boolean picture, idr, discarding;
+    private boolean picture, idr, discarding, audSeen;
 
     HevcAccessUnit(int capacity, Sink sink) {
         unit = new byte[capacity];
@@ -52,12 +53,16 @@ final class HevcAccessUnit {
         boolean prefix = type >= 32 && type <= 35 || type == 39;
         boolean boundary = prefix || firstSlice;
         if (picture && boundary) emit();
+        // A second AUD with no picture abandons its predecessor. Preserve
+        // the legacy header-before-first-AUD order, but never pool two AUs.
+        if (type == 35 && audSeen) lostNal();
         if (discarding) {
             if (!boundary) return;
             discarding = false;
         }
-        if (vcl && !firstSlice && !picture) {
-            // A continuation without its first slice cannot be displayed safely.
+        if (vcl && !firstSlice && (!picture || type != pictureType)) {
+            // A continuation must belong to the same picture type. In particular
+            // a mixed IDR/non-IDR AU cannot serve as recovery evidence.
             lostNal();
             return;
         }
@@ -69,7 +74,8 @@ final class HevcAccessUnit {
         System.arraycopy(nal, offset, unit, size, length);
         size += length;
         if (type >= 32 && type <= 34) headers |= 1 << (type - 32);
-        if (firstSlice) { picture = true; idr = type == 19 || type == 20; }
+        if (type == 35) audSeen = true;
+        if (firstSlice) { picture = true; pictureType = type; idr = type == 19 || type == 20; }
         // P8.1 single layer: one original RPU after picture data, no enhancement layer.
         if (type == 62) {
             if (!picture || end - header < 4) invalidDolby = true;
@@ -98,6 +104,7 @@ final class HevcAccessUnit {
     private void resetUnit() {
         size = headers = hdrMessages = rpuCount = 0;
         invalidDolby = false;
-        picture = idr = false;
+        picture = idr = audSeen = false;
+        pictureType = -1;
     }
 }

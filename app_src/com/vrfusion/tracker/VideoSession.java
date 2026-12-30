@@ -10,6 +10,12 @@ abstract class VideoSession {
     private static final long NO_CONFIGURE_FAILURE = Long.MIN_VALUE;
     private static final long CONFIGURE_RETRY_NANOS = 1_000_000_000L;
 
+    /** A direct per-NAL codec lost bytes: do not continue its reference chain. */
+    static final class PeerDiscontinuity extends RuntimeException {
+        private static final long serialVersionUID = 1L;
+        PeerDiscontinuity(String reason) { super(reason); }
+    }
+
     /** Selector.select may wake without a key; an actual idle deadline is authoritative. */
     static long readIdleRemaining(long now, long lastData) {
         return Math.max(0L, 10_000L - Math.max(0L, now - lastData));
@@ -734,6 +740,15 @@ abstract class VideoSession {
     boolean newPeerPreferenceChanged() { return false; }
     String preferredMime() { return initialMime; }
     boolean isTransientDecoderError(Exception failure) { return false; }
+    // Production closes only the current accepted socket and wakes its reader.
+    // If an adapter cannot do that, stop rather than continue a corrupt stream.
+    void retirePeerAfterInputLoss(PeerDiscontinuity failure) { cancel(); }
+    /** Close only the supplied accepted channel; promptly unblock its selector. */
+    static void closeAcceptedPeer(java.nio.channels.SocketChannel client,
+            java.nio.channels.Selector selector) throws java.io.IOException {
+        try { client.close(); }
+        finally { selector.wakeup(); }
+    }
     long nowNanos() { return System.nanoTime(); }
 
     // Factory seam for deterministic startup-failure tests; production still
@@ -896,9 +911,18 @@ abstract class VideoSession {
                     reader.reset();
                     if (currentMime != null) preferredMime = currentMime;
                     closeDecoder();
-                } else if (next > 0) {
+                } else if (next > 0 && peerActive) {
                     try {
                         reader.append(chunks[chunkIndex].array(), next);
+                    } catch (PeerDiscontinuity loss) {
+                        // Abort this peer, including the rest of this chunk and
+                        // any queued old-peer chunk; wait for CONNECT before
+                        // reopening. The owner's close releases held codec input.
+                        peerActive = false;
+                        reader.reset();
+                        if (currentMime != null) preferredMime = currentMime;
+                        retirePeerAfterInputLoss(loss);
+                        closeDecoder();
                     } catch (RuntimeException e) {
                         lastRecoverAt = recoverOrRethrow(e, reader, preferredMime, lastRecoverAt);
                     }

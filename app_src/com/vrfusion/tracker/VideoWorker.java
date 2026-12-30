@@ -28,6 +28,16 @@ final class VideoWorker extends VideoSession {
     // Rotates on every successful socket accept, even before setup/route
     // validation. An unobserved accept -> EOF cannot resurrect a notice lease.
     private volatile Object acceptedPeerLifetime;
+    private static final class PeerTransport {
+        final long id;
+        final SocketChannel client;
+        final Selector selector;
+        volatile boolean retired;
+        PeerTransport(long id,SocketChannel client,Selector selector) {
+            this.id=id;this.client=client;this.selector=selector;
+        }
+    }
+    private volatile PeerTransport activeTransport;
     private long rendered;
     private DolbyP81Config peerDoviP81;
     volatile boolean doviDecoderStarted;
@@ -118,7 +128,9 @@ final class VideoWorker extends VideoSession {
                         client.socket().setReceiveBufferSize(SOCKET_RECEIVE_BUFFER);
                         client.configureBlocking(false);
                         client.register(selector, SelectionKey.OP_READ);
-                        connectedPeer = ++sequence;
+                        PeerTransport transport = new PeerTransport(++sequence, client, selector);
+                        activeTransport = transport;
+                        connectedPeer = transport.id;
                         java.net.InetAddress source=client.socket().getInetAddress();
                         java.util.function.BooleanSupplier binding=VRFusionService.bindVideoTelemetryPeer(source);
                         statsPeer=binding==null?null:new StatsPeer(connectedPeer,binding,source.isLoopbackAddress(),acceptedPeerLifetime);
@@ -129,7 +141,7 @@ final class VideoWorker extends VideoSession {
                         long sampleFrom = System.nanoTime(), readNs = 0, handoffNs = 0;
                         long maxReadNs = 0, maxHandoffNs = 0, receivedBytes = 0;
                         int chunks = 0;
-                        while (!stopped()) {
+                        while (!stopped() && !transport.retired) {
                             ByteBuffer bytes = receiveBuffer();
                             bytes.clear();
                             long readStarted = System.nanoTime();
@@ -143,6 +155,7 @@ final class VideoWorker extends VideoSession {
                                 }
                                 int selected = selector.select(remainingMs);
                                 if (stopped() || Thread.currentThread().isInterrupted()) return;
+                                if (transport.retired) break;
                                 if (selected == 0) {
                                     // A legal spurious selector wake is not a ten-second timeout.
                                     // Re-read and recompute the monotonic deadline on the next turn.
@@ -153,7 +166,7 @@ final class VideoWorker extends VideoSession {
                             }
                             long readFinished = System.nanoTime();
                             if (stopped()) return;
-                            if (count < 0) break;
+                            if (transport.retired || count < 0) break;
                             if (count == 0) {
                                 if (readIdleRemaining(SystemClock.elapsedRealtime(), lastDataMs) == 0L) {
                                     Log.w(TAG, "Video TCP read timeout; closing stalled peer");
@@ -191,6 +204,7 @@ final class VideoWorker extends VideoSession {
                         error("TCP client", e);
                     } finally {
                         connectedPeer = 0;
+                        activeTransport = null;
                         statsPeer=null;
                         currentStats=null;
                         lastPacketTime = 0;
@@ -203,6 +217,19 @@ final class VideoWorker extends VideoSession {
                 Thread.sleep(500);
             }
         }
+    }
+
+    @Override void retirePeerAfterInputLoss(PeerDiscontinuity failure) {
+        final PeerTransport transport=activeTransport;
+        if(transport==null||transport.id!=connectedPeer||transport.retired)return;
+        // The EOF/CONNECT drain barrier prevents a newer accept while this
+        // decoder callback runs. Revoke output before closing the exact socket.
+        transport.retired=true;
+        connectedPeer=0;
+        lastPacketTime=0;
+        Log.w(TAG,"Video peer retired after lost decoder input: "+failure.getMessage());
+        try { closeAcceptedPeer(transport.client,transport.selector); }
+        catch(IOException e) { error("retire video peer",e); }
     }
 
     @Override String preferredMime() {
@@ -505,14 +532,16 @@ final class VideoWorker extends VideoSession {
             if (stopped()) return;
             if (index < 0) {
                 if (picture) {inputTimeouts++; DecoderActivity.Window w=attachedDiagnostic(); if(w!=null)w.timeout(SystemClock.elapsedRealtime());}
-                return;
+                throw new PeerDiscontinuity("direct NAL input timeout");
             }
             ByteBuffer input = codec.getInputBuffer(index);
             if (input != null) input.clear();
             if (input == null || input.remaining() < length) {
                 if (!stopped()) {
-                    codec.queueInputBuffer(index, 0, 0, 0L, 0);
                     if (picture) {inputTooLarge++; DecoderActivity.Window w=attachedDiagnostic(); if(w!=null)w.tooLarge(SystemClock.elapsedRealtime());}
+                    // Retiring the codec releases the held input; an empty
+                    // fabricated buffer would not restore a missing reference.
+                    throw new PeerDiscontinuity("direct NAL input capacity");
                 }
                 return;
             }
@@ -566,6 +595,7 @@ final class VideoWorker extends VideoSession {
 
         @Override public void lostNal() {
             if (legacyAu != null) legacyAu.lostNal();
+            else if (!completeHevcAu) throw new PeerDiscontinuity("direct NAL parser loss");
         }
 
         private void recoverLegacyAu(boolean heldInput) {

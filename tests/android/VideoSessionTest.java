@@ -41,6 +41,8 @@ public final class VideoSessionTest {
         volatile int opens, closes, fed;
         volatile boolean emitIdle, failFirstOpen, failRelease, rejectAvc, surfaceLost, pipeline, profileChanged;
         volatile boolean transientNextFeed, transientErrors;
+        volatile boolean discontinuityNextFeed;
+        volatile int retiredPeers;
         volatile String requestedMime, launchFailure;
         volatile boolean fastReceiverExit;
         final Error fatalLaunch = new OutOfMemoryError("synthetic worker allocation failure");
@@ -128,6 +130,10 @@ public final class VideoSessionTest {
 
         void data(byte... bytes) throws InterruptedException { await(send(bytes.length, bytes).done, "data"); }
 
+        @Override void retirePeerAfterInputLoss(PeerDiscontinuity failure) {
+            retiredPeers++;events.add(name+":retirePeer");
+        }
+
         @Override Decoder openDecoder(String mime) throws Exception {
             opens++;
             events.add(name + ":open:" + mime);
@@ -146,6 +152,10 @@ public final class VideoSessionTest {
                 @Override public void feed(byte[] b, int offset, int len, int header) {
                     ownerOnly();
                     check(!outputPending, "many NALs arrived before any output drain");
+                    if (discontinuityNextFeed) {
+                        discontinuityNextFeed=false;
+                        throw new PeerDiscontinuity("synthetic lost direct NAL");
+                    }
                     if (transientNextFeed) {
                         transientNextFeed = false;
                         throw new IllegalStateException("transient codec error");
@@ -285,6 +295,73 @@ public final class VideoSessionTest {
             gate.stop(f);
             await(f.rxExit, "mimeRefresh receiver exits");
         }
+    }
+
+    private static void acceptedSocketRetirement() throws Exception {
+        try(java.nio.channels.ServerSocketChannel listener=java.nio.channels.ServerSocketChannel.open()){
+            listener.bind(new java.net.InetSocketAddress(java.net.InetAddress.getLoopbackAddress(),0));
+            try(java.nio.channels.SocketChannel first=java.nio.channels.SocketChannel.open(listener.getLocalAddress());
+                java.nio.channels.SocketChannel accepted=listener.accept();
+                java.nio.channels.Selector selector=java.nio.channels.Selector.open();
+                java.nio.channels.SocketChannel next=java.nio.channels.SocketChannel.open(listener.getLocalAddress());
+                java.nio.channels.SocketChannel acceptedNext=listener.accept()){
+                accepted.configureBlocking(false);accepted.register(selector,java.nio.channels.SelectionKey.OP_READ);
+                CountDownLatch entered=new CountDownLatch(1),woken=new CountDownLatch(1);
+                AtomicReference<Throwable> failure=new AtomicReference<>();
+                Thread waiter=new Thread(()->{
+                    entered.countDown();
+                    try{selector.select(3000);}
+                    catch(Throwable t){failure.set(t);}
+                    finally{woken.countDown();}
+                });
+                waiter.setDaemon(true);waiter.start();await(entered,"read selector entered");
+                VideoSession.closeAcceptedPeer(accepted,selector);
+                check(woken.await(1,TimeUnit.SECONDS),"accepted selector was not promptly woken");
+                check(failure.get()==null&&!accepted.isOpen()&&acceptedNext.isOpen()&&listener.isOpen(),
+                        "lost peer retirement closed unrelated transport");
+                next.write(java.nio.ByteBuffer.wrap(new byte[]{73}));
+                java.nio.ByteBuffer bytes=java.nio.ByteBuffer.allocate(1);
+                check(acceptedNext.read(bytes)==1&&bytes.array()[0]==73,"next peer cannot read");
+                waiter.join(1000);
+            }
+        }
+    }
+
+    private static void directLossRetiresPeer() throws Exception {
+        VideoSession.Gate gate=new VideoSession.Gate();
+        Fake f=new Fake("lost",VideoSession.AVC,"",log());
+        gate.start(f);
+        try {
+            await(f.send(VideoSession.CONNECT).done,"first peer");
+            f.data((byte)0,(byte)0,(byte)1,(byte)0x65,(byte)1,
+                   (byte)0,(byte)0,(byte)1,(byte)0x61,(byte)2);
+            check(f.fed==1&&f.opens==1,"first complete NAL");
+            f.discontinuityNextFeed=true;
+            // Delimit the previous pending NAL, then include another codec
+            // marker and picture in the same old-peer chunk; none may be fed.
+            f.data((byte)0,(byte)0,(byte)1,(byte)0x67,(byte)3,
+                   (byte)0,(byte)0,(byte)1,(byte)0x65,(byte)4,
+                   (byte)0,(byte)0,(byte)1,(byte)0x61,(byte)5);
+            check(!f.stopped()&&f.retiredPeers==1&&f.fed==1&&f.closes==1&&f.opens==1,
+                    "input loss must retire old transport and decoder");
+            // Receiver could already have published a further old chunk
+            // before the socket close reached it.
+            f.data((byte)0,(byte)0,(byte)1,(byte)0x40,(byte)1,(byte)9,
+                   (byte)0,(byte)0,(byte)1,(byte)0x65,(byte)8);
+            check(f.fed==1&&f.opens==1&&f.retiredPeers==1,"queued retired bytes reopened the decoder");
+            await(f.send(VideoSession.EOF).done,"old EOF");
+            await(f.send(VideoSession.CONNECT).done,"fresh peer");
+            f.data((byte)0,(byte)0,(byte)1,(byte)0x67,(byte)10,
+                   (byte)0,(byte)0,(byte)1,(byte)0x65,(byte)11,
+                   (byte)0,(byte)0,(byte)1,(byte)0x09,(byte)12);
+            check(f.opens==2&&f.closes==1&&f.fed==3&&f.retiredPeers==1,
+                    "fresh peer did not cleanly restart");
+            check(!f.events.contains("lost:payload:3")&&!f.events.contains("lost:payload:9")
+                    &&f.events.contains("lost:payload:10")&&f.events.contains("lost:payload:11"),
+                    "old-peer tail leaked into new decoder");
+            check(f.events.indexOf("lost:retirePeer")<f.events.indexOf("lost:released"),
+                    "transport must revoke before decoder release");
+        } finally { gate.stop(f);await(f.rxExit,"retired session stop"); }
     }
 
     private static void transientRecovery() throws Exception {
@@ -1326,6 +1403,8 @@ public final class VideoSessionTest {
                 firstPeerProfileChange();
                 connectRefreshesPreferredMime();
                 transientRecovery();
+                directLossRetiresPeer();
+                acceptedSocketRetirement();
                 peerConnectedHook();
                 reconnect();
                 configureBackoff();

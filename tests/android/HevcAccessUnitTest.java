@@ -91,6 +91,57 @@ public final class HevcAccessUnitTest {
         }
     }
 
+    private static void verifyAbandonedAud(byte[] aud, byte[] vps, byte[] sps, byte[] pps) {
+        Record r=new Record(); HevcAccessUnit a=new HevcAccessUnit(256,r);
+        add(a,aud);add(a,vps);add(a,sps); // abandoned header-only AU
+        add(a,aud);add(a,pps);add(a,nal(19,0x80));add(a,aud);
+        check(r.losses==1&&r.units.size()==1&&r.info.get(0).equals("true:false:0"),
+                "parameter sets from abandoned AUD incorrectly pooled");
+        check(Arrays.equals(r.units.get(0),join(aud,pps,nal(19,0x80))),
+                "abandoned header bytes leaked into subsequent picture");
+        add(a,vps);add(a,sps);add(a,pps);add(a,nal(20,0x80));add(a,aud);
+        check(r.units.size()==2&&r.info.get(1).equals("true:true:0"),"fresh config not accepted");
+        // Header-before-first-AUD remains supported for legacy producers.
+        Record legacy=new Record(); HevcAccessUnit b=new HevcAccessUnit(256,legacy);
+        add(b,vps);add(b,sps);add(b,pps);add(b,aud);add(b,nal(19,0x80));add(b,aud);
+        check(legacy.losses==0&&legacy.units.size()==1&&legacy.info.get(0).equals("true:true:0"),
+                "header-before-first-AUD compatibility lost");
+    }
+
+    private static void verifyUniformVcl(byte[] aud, byte[] vps, byte[] sps, byte[] pps) {
+        final int[] defined={0,1,2,3,4,5,6,7,8,9,16,17,18,19,20,21};
+        for(int first:defined) for(int continuation:defined) {
+            Record r=new Record(); HevcAccessUnit a=new HevcAccessUnit(256,r);
+            byte[] leading=nal(first,0x80), trailing=nal(continuation,0x20);
+            add(a,aud);add(a,vps);add(a,sps);add(a,pps);
+            add(a,leading);add(a,trailing);add(a,aud);
+            if(first==continuation) {
+                check(r.losses==0&&r.units.size()==1&&Arrays.equals(r.units.get(0),
+                        join(aud,vps,sps,pps,leading,trailing)), "uniform VCL slices must retain exact AU bytes");
+                check(r.info.get(0).equals((first==19||first==20)+":true:0"), "correct IDR/config label");
+            } else {
+                check(r.losses==1&&r.units.isEmpty(), "mixed VCL picture accepted: "+first+"/"+continuation);
+                // No parameter-set or slice from the malformed picture may
+                // become recovery evidence for the next clean picture.
+                add(a,nal(19,0x80));add(a,aud);
+                check(r.units.size()==1&&r.info.get(0).equals("true:false:0"),"mixed AU leaked configuration");
+                add(a,vps);add(a,sps);add(a,pps);add(a,nal(20,0x80));add(a,nal(20,0x20));add(a,aud);
+                check(r.units.size()==2&&r.info.get(1).equals("true:true:0"),"fresh uniform IDR/config not recovered");
+            }
+        }
+        // Every possible chunk split through Annex-B framing, including an
+        // interrupted continuation followed by the next genuine IDR.
+        byte[] stream=join(aud,vps,sps,pps,nal(19,0x80),nal(1,0x20),aud,vps,sps,pps,nal(20,0x80),nal(20,0x20),aud,nal(1,0x80));
+        for(int split=0;split<=stream.length;split++) {
+            Record r=new Record(); HevcAccessUnit a=new HevcAccessUnit(256,r);
+            AnnexBReader reader=new AnnexBReader(64,(n,o,l)->a.accept(n,o,l,AnnexBReader.headerOffset(n,o,l),0),a::lostNal);
+            reader.append(Arrays.copyOfRange(stream,0,split),split);
+            reader.append(Arrays.copyOfRange(stream,split,stream.length),stream.length-split);
+            check(r.losses==1&&r.units.size()==1&&r.info.get(0).equals("true:true:0"),
+                    "fragmentation leaked mixed AU at split "+split);
+        }
+    }
+
     public static void main(String[] args) {
         byte[] aud = nal(35,0x10), vps=nal(32,0x40), sps=nal(33,0x40), pps=nal(34,0x40);
         byte[] prefix=nal(39,0x55), suffix=nal(40,0x33), idr=nal(19,0x80), slice=nal(19,0x20);
@@ -138,6 +189,8 @@ public final class HevcAccessUnitTest {
         check(!gate.lost(false) && gate.lost(true),"hold release requires flush even while awaiting IDR");
         check(gate.accept(true,true),"recovery IDR accepted");
         verifyCraRecovery(aud, vps, sps, pps, p);
+        verifyUniformVcl(aud,vps,sps,pps);
+        verifyAbandonedAud(aud,vps,sps,pps);
         // 2-byte EOS_NUT (36) and EOB_NUT (37) must emit/reset cleanly without calling lost().
         Record eosRec = new Record();
         HevcAccessUnit eosAu = new HevcAccessUnit(256, eosRec);

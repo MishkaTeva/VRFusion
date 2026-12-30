@@ -653,3 +653,27 @@ prove the markings reached the network. The handset remained asleep; no
 production IMU packets, global QoS, firewall, router, audio, APK or system
 configuration changes. Do not silently enable DSCP or loosen system rules based
 on this diagnostic.
+
+### Android reference-chain recovery (A2/G5)
+
+The complete HEVC AU assembler rejects a continuation whose VCL NAL type
+is different from the first slice, even when the first slice was an IDR. An
+abandoned header-only AUD is a discontinuity; its parameter sets cannot be
+pooled with the subsequent AU. Header-before-first-AUD legacy order remains
+supported. Existing IDR/config recovery rules and original byte ordering apply.
+
+For the ordinary per-NAL decoder path, an Annex-B loss, input-buffer timeout
+or unavailable/too-small input buffer now retires only that TCP peer rather
+than dropping arbitrary reference bytes and silently continuing. On the codec
+thread the session discards the rest of the affected chunk and any queued
+old-peer bytes, revokes the exact accepted socket, wakes its NIO selector and
+closes the old codec (including any held input). No synthetic empty buffer is
+queued. The listener remains owned by the receiver thread; a new peer is
+opened only after its EOF/CONNECT ownership barrier. Already-entered native
+render calls cannot be recalled. The complete-HEVC/Dolby recovery paths retain
+their separate IDR/config gates. Host regression checks cover all 256 pairs of
+defined HEVC VCL types, every split through a malformed synthetic stream,
+abandoned AUD, peer retirement with queued old data, exact socket/selector
+wake and a second independent localhost socket. SDK34 source compilation
+and host tests pass; actual on-device loss/reconnect behavior and latency
+remain to be validated. No APK installation or new stream setting.
