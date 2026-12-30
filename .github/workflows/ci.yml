@@ -137,6 +137,8 @@ jobs:
         "%RUNNER_TEMP%\hdr10plus-metadata.exe" || exit /b 1
         cl /nologo /W4 /WX /O2 /utf-8 /EHsc /std:c++17 /Fo"%RUNNER_TEMP%\sdr-luma-contrast.obj" /Fe"%RUNNER_TEMP%\sdr-luma-contrast.exe" tools\native_nvenc\test_sdr_luma_contrast.cpp || exit /b 1
         "%RUNNER_TEMP%\sdr-luma-contrast.exe" || exit /b 1
+        cl /nologo /W4 /WX /O2 /utf-8 /EHsc /std:c++17 /Fo"%RUNNER_TEMP%\sdr-pip-color-preview.obj" /Fe"%RUNNER_TEMP%\sdr-pip-color-preview.exe" tools\native_nvenc\test_sdr_pip_color_preview.cpp || exit /b 1
+        "%RUNNER_TEMP%\sdr-pip-color-preview.exe" || exit /b 1
         cl /nologo /W4 /WX /O2 /utf-8 /EHsc /std:c++17 /I"tools\native_nvenc" /Fo"%RUNNER_TEMP%\dovi-bridge.obj" /Fe"%RUNNER_TEMP%\dovi-bridge.exe" tools\native_nvenc\test_dovi_bridge.cpp || exit /b 1
         "%RUNNER_TEMP%\dovi-bridge.exe" || exit /b 1
         cl /nologo /W4 /WX /O2 /utf-8 /EHsc /std:c++17 /I"driver_vrfusion\src" /Fo"%RUNNER_TEMP%\mapping-wait.obj" /Fe:"%RUNNER_TEMP%\mapping-wait.exe" tools\native_nvenc\test_mapping_wait.cpp || exit /b 1
@@ -181,11 +183,17 @@ jobs:
           tools\pc_audio\test_audio_clock_evidence.cpp
           tools\native_nvenc\test_vram_budget_guard.cpp
           tests\test_stereo_downscale_plan.cpp
+          tests\test_vsync_phase_advisor.cpp
+          tests\test_phone_mount_alignment.cpp
+          tests\test_focus_zoom_preview.cpp
+          tests\test_reading_lock_preview.cpp
           tools\diagnostics\test_adaptive_arbiter.cpp
         ) do (
           cl /nologo /W4 /WX /O2 /utf-8 /EHsc /std:c++17 /Fo"%RUNNER_TEMP%\%%~nT.obj" /Fe"%RUNNER_TEMP%\%%~nT.exe" "%%T" || exit /b 1
           "%RUNNER_TEMP%\%%~nT.exe" || exit /b 1
         )
+        cl /nologo /W4 /WX /O2 /utf-8 /EHsc /std:c++17 /Fo"%RUNNER_TEMP%\phone_mount_alignment_cli.obj" /Fe"%RUNNER_TEMP%\phone_mount_alignment_cli.exe" tools\diagnostics\phone_mount_alignment_cli.cpp || exit /b 1
+        "%RUNNER_TEMP%\phone_mount_alignment_cli.exe" --synthetic || exit /b 1
         cl /nologo /W4 /WX /O2 /utf-8 /EHsc /std:c++17 /I"driver_vrfusion\src" /Fo"%RUNNER_TEMP%\test_one_euro_filter.obj" /Fe"%RUNNER_TEMP%\test_one_euro_filter.exe" "tests\test_one_euro_filter.cpp" || exit /b 1
         "%RUNNER_TEMP%\test_one_euro_filter.exe" || exit /b 1
         cl /nologo /W4 /WX /O2 /utf-8 /EHsc /std:c++17 /I"driver_vrfusion\src" /Fo"%RUNNER_TEMP%\test_joint_confidence.obj" /Fe"%RUNNER_TEMP%\test_joint_confidence.exe" "tests\test_joint_confidence.cpp" || exit /b 1
@@ -341,12 +349,18 @@ jobs:
           tools/pc_audio/test_audio_soft_ramp.cpp \
           tools/native_nvenc/test_vram_budget_guard.cpp \
           tests/test_stereo_downscale_plan.cpp \
+          tests/test_vsync_phase_advisor.cpp \
+          tests/test_phone_mount_alignment.cpp \
+          tests/test_focus_zoom_preview.cpp \
+          tests/test_reading_lock_preview.cpp \
           tools/diagnostics/test_adaptive_arbiter.cpp; do
           name="${test##*/}"
           exe="$RUNNER_TEMP/${name%.cpp}"
           g++ -std=c++17 -Wall -Wextra -Werror -pedantic -O2 "$test" -o "$exe"
           "$exe"
         done
+        g++ -std=c++17 -Wall -Wextra -Werror -pedantic -O2 tools/diagnostics/phone_mount_alignment_cli.cpp -o "$RUNNER_TEMP/phone_mount_alignment_cli"
+        "$RUNNER_TEMP/phone_mount_alignment_cli" --synthetic
         g++ -std=c++17 -Wall -Wextra -Werror -pedantic -O2 -Idriver_vrfusion/src tests/test_one_euro_filter.cpp -o "$RUNNER_TEMP/test_one_euro_filter"
         "$RUNNER_TEMP/test_one_euro_filter"
         g++ -std=c++17 -Wall -Wextra -Werror -pedantic -O2 -Idriver_vrfusion/src tests/test_joint_confidence.cpp -o "$RUNNER_TEMP/test_joint_confidence"

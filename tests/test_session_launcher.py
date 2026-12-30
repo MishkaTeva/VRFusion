@@ -1867,11 +1867,13 @@ function Stop-VrfusionRenderCapLease($Lease) {
         launcher = self.start()
         initial = self.wait_encoder_history(launcher, 1)
         self.assertEqual(self.encoder_rate(initial[0]), "120")
+        self.assertEqual(initial[0][initial[0].index("-g") + 1], "30")
         exits = [self.encoder_handle(int(initial[0][0]))]
         expected = ["120"]
-        for measured, normalized in [
-            ("60.000004", "60"), ("90.000004", "90"), ("75.5", "75.5"),
-            ("59.94", "59.94"), ("120.00001", "120")
+        # Explicit quarter-GOP oracle: positive half ties round away from zero (90/4 = 22.5 -> 23).
+        for measured, normalized, expected_gop in [
+            ("60.000004", "60", "15"), ("90.000004", "90", "23"), ("75.5", "75.5", "19"),
+            ("59.94", "59.94", "15"), ("120.00001", "120", "30")
         ]:
             self.display.set_rate(measured)
             expected.append(normalized)
@@ -1879,7 +1881,7 @@ function Stop-VrfusionRenderCapLease($Lease) {
             self.assertEqual([self.encoder_rate(row) for row in rows], expected)
             self.assertTrue(exits[-1](3000), "old encoder still running after planned switch")
             exits.append(self.encoder_handle(int(rows[-1][0])))
-            self.assertEqual(rows[-1][rows[-1].index("-g") + 1], str(round(float(normalized) / 4)))
+            self.assertEqual(rows[-1][rows[-1].index("-g") + 1], expected_gop)
         # Malformed, legacy and unavailable replies retain the last good rate.
         for reply in [b"STAT:DISPLAY_HZ=60;DISPLAY_HZ=90\n",
                       b"STAT:DISPLAY_HZ=NaN\n", b"STAT:DISPLAY_HZ=60,0\n",
