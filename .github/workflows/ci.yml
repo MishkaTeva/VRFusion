@@ -190,6 +190,10 @@ jobs:
           tests\test_depth_hand_gesture_preview.cpp
           tests\test_lens_calibration_preview.cpp
           tests\test_rotational_timewarp_preview.cpp
+          tests\test_kinect_beam_azimuth_preview.cpp
+          tools\pc_audio\test_kinect_capture_route_preview.cpp
+          tests\test_scanout_skew_preview.cpp
+          tests\test_planar_marker_pose_preview.cpp
           tools\diagnostics\test_adaptive_arbiter.cpp
         ) do (
           cl /nologo /W4 /WX /O2 /utf-8 /EHsc /std:c++17 /Fo"%RUNNER_TEMP%\%%~nT.obj" /Fe"%RUNNER_TEMP%\%%~nT.exe" "%%T" || exit /b 1
@@ -361,6 +365,10 @@ jobs:
           tests/test_depth_hand_gesture_preview.cpp \
           tests/test_lens_calibration_preview.cpp \
           tests/test_rotational_timewarp_preview.cpp \
+          tests/test_kinect_beam_azimuth_preview.cpp \
+          tools/pc_audio/test_kinect_capture_route_preview.cpp \
+          tests/test_scanout_skew_preview.cpp \
+          tests/test_planar_marker_pose_preview.cpp \
           tools/diagnostics/test_adaptive_arbiter.cpp; do
           name="${test##*/}"
           exe="$RUNNER_TEMP/${name%.cpp}"

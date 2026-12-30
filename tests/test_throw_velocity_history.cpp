@@ -1,4 +1,5 @@
 #include "throw_velocity_history.h"
+#include "grip_profile_preview.h"
 
 #undef NDEBUG
 #include <cassert>
@@ -50,11 +51,28 @@ int main() {
         assert(!h.Observe(true, 1, 120, {9.0, 0.0, 0.0}, false));    // INFERRED
         assert(!h.Observe(true, 1, 140, {15.0, 0.0, 0.0}, true));    // spike > 12 m/s
         assert(!h.Observe(true, 1, 160, {std::numeric_limits<double>::quiet_NaN(), 0, 0}, true));
-        assert(h.Size() == 1);
-        const auto est = h.EstimateRelease(true, 1, 170);
-        assert(est.valid && est.usedSamples == 1 && near(est.velocity.x, 2.0));
+        assert(h.Size() == 0 && !h.EstimateRelease(true, 1, 170).valid);
+        assert(!h.Observe(true, 1, 160, {2.0, 0.0, 0.0}, true)); // same invalid stamp
+        assert(h.Observe(true, 1, 180, {1.5, 0.0, 0.0}, true));
+        const auto est = h.EstimateRelease(true, 1, 190);
+        assert(est.valid && est.usedSamples == 1 && near(est.velocity.x, 1.5));
     }
 
+    // Each individual loss clears history, including a same-stamp invalid sample.
+    {
+        ThrowVelocityHistory h;
+        assert(h.Observe(true, 9, 100, {3.0, 0.0, 0.0}, true));
+        assert(!h.Observe(true, 9, 100, {3.0, 0.0, 0.0}, false));
+        assert(!h.EstimateRelease(true, 9, 101).valid);
+        assert(h.Observe(true, 9, 110, {2.0, 0.0, 0.0}, true));
+        assert(!h.Observe(true, 9, 120, {13.0, 0.0, 0.0}, true));
+        assert(!h.EstimateRelease(true, 9, 121).valid);
+        assert(!h.Observe(true, 9, 119, {2.0, 0.0, 0.0}, true)); // delayed replay
+        assert(!h.Observe(true, 9, 130, {2.0, 0.0, 0.0}, true)); // sticky fault
+        h.Reset();
+        assert(h.Observe(true, 10, 130, {2.0, 0.0, 0.0}, true));
+        assert(h.EstimateRelease(true, 10, 140).valid);
+    }
     // 5. Stale history (> 100 ms since newest sample) fails closed.
     {
         ThrowVelocityHistory h(200);
@@ -71,10 +89,14 @@ int main() {
         assert(h.Observe(true, 3, 120, {1.0, 0.0, 0.0}, true));
         assert(h.Size() == 1); // old epoch cleared
 
-        assert(h.Observe(true, 3, 110, {0.5, 0.0, 0.0}, true)); // backward resets, records fresh
-        assert(h.Size() == 1);
-        const auto est = h.EstimateRelease(true, 3, 115);
+        assert(!h.Observe(true, 3, 110, {0.5, 0.0, 0.0}, true)); // backward retires epoch
+        assert(h.Size() == 0 && !h.EstimateRelease(true, 3, 115).valid);
+        assert(!h.Observe(true, 3, 130, {0.5, 0.0, 0.0}, true));
+        assert(h.Observe(true, 4, 110, {0.5, 0.0, 0.0}, true));
+        const auto est = h.EstimateRelease(true, 4, 115);
         assert(est.valid && near(est.velocity.x, 0.5));
+        assert(!h.Observe(true, 0, 140, {2.0, 0.0, 0.0}, true));
+        assert(!h.EstimateRelease(true, 4, 140).valid);
     }
 
     // 7. Ring buffer wraparound preserves newest kCapacity samples cleanly.
@@ -105,6 +127,42 @@ int main() {
         assert(h.Size() == 0 && !h.EstimateRelease(true, 7, end).valid);
     }
 
+    // R2 local virtual grip geometry: no change of input/velocity or raw pose.
+    {
+        using namespace vrfusion::grip_profile_preview;
+        using H = HandFrame<Hand::Left>;
+        using G = GripFrame<Hand::Left>;
+        Scope selected{1,2,3,4,5,Provenance::Synthetic};
+        Pose<Hand::Left> pose{selected,1,100,true,{1,2,3},
+            TaggedQuat<PreviewReference,H>::FromAxisAngle({0,0,1},{1.5707963267948966})};
+        Profile<Hand::Left> profile{selected,{.1,0,0},
+            TaggedQuat<H,G>::FromComponents(1,0,0,0)};
+        const auto off=Evaluate(false,selected,pose,profile,110);
+        assert(off.status==Status::Off&&!off.position&&!off.orientation&&!off.runtimeApplied);
+        auto preview=Evaluate(true,selected,pose,profile,110);
+        assert(preview.status==Status::Preview&&preview.position&&preview.orientation&&!preview.runtimeApplied);
+        assert(near(preview.position->x,1)&&near(preview.position->y,2.1)&&near(preview.position->z,3));
+        const auto original=preview.orientation->Rotate(TaggedVec3<G,UnitDirection>{1,0,0});
+        assert(near(original.x,0)&&near(original.y,1));
+        profile.localOffset={};
+        assert(Evaluate(true,selected,pose,profile,110).status==Status::Off);
+        profile.localRotation=TaggedQuat<H,G>::FromAxisAngle({0,0,1},{.2});
+        auto rotated=Evaluate(true,selected,pose,profile,110);
+        assert(rotated.orientation&&rotated.position);
+        const auto direction=rotated.orientation->Rotate(TaggedVec3<G,UnitDirection>{1,0,0});
+        assert(near(direction.x,-std::sin(.2))&&near(direction.y,std::cos(.2)));
+        profile.localRotation=TaggedQuat<H,G>::FromAxisAngle({0,0,1},{.6});
+        assert(Evaluate(true,selected,pose,profile,110).status==Status::Unknown);
+        profile.localRotation=TaggedQuat<H,G>::FromComponents(1,0,0,0);
+        profile.localOffset={.16,0,0};
+        assert(Evaluate(true,selected,pose,profile,110).status==Status::Unknown);
+        profile.localOffset={.1,0,0};
+        assert(Evaluate(true,selected,pose,profile,200).status==Status::Unknown);
+        assert(Evaluate(true,selected,pose,profile,99).status==Status::Unknown);
+        pose.measured=false;assert(Evaluate(true,selected,pose,profile,110).status==Status::Unknown);
+        pose.measured=true;profile.scope.owner=5;
+        assert(Evaluate(true,selected,pose,profile,110).status==Status::Unknown);
+    }
     std::cout << "THROW_VELOCITY_HISTORY_PASS\n";
     return 0;
 }

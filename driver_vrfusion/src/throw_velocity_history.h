@@ -18,8 +18,8 @@ namespace vrfusion_fbt {
 //   - Stores ONLY measured (non-INFERRED), finite velocities inside plausible
 //     speed bounds; never fabricates release events or boosts speed above the
 //     maximum observed sample in the active window.
-//   - Epoch change, backward timestamp, or Reset() immediately clears history
-//     so stale velocities never bleed into a new session/flip.
+//   - Invalid/inferred samples clear history; backward time within the same epoch
+//     retires it until a new epoch or explicit Reset. No stale velocity revival.
 //   - Never reads samples newer than the requested releaseTimestampMs.
 
 struct VelVec3d {
@@ -47,6 +47,7 @@ public:
         : windowMs_(std::clamp(windowMs, kMinWindowMs, kMaxWindowMs)) {}
 
     void Reset() noexcept {
+        faulted_ = false;
         hasEpoch_ = false;
         epoch_ = 0;
         hasTimestamp_ = false;
@@ -62,22 +63,28 @@ public:
                  uint64_t timestampMs,
                  VelVec3d velocity,
                  bool measured) noexcept {
-        if (!enabled) {
+        if (!enabled || epoch == 0) {
             Reset();
             return false;
         }
-        if (hasEpoch_ && epoch != epoch_) {
-            Reset();
-        }
-        if (hasTimestamp_ && timestampMs < lastTimestampMs_) {
-            Reset();
-        }
+        if (hasEpoch_ && epoch != epoch_) Reset();
         hasEpoch_ = true;
         epoch_ = epoch;
-
-        if (!measured || !IsFinite(velocity)) return false;
-        const double speed = Norm(velocity);
-        if (!std::isfinite(speed) || speed > kMaxPlausibleSpeedMs) return false;
+        if (faulted_) return false;
+        if (hasTimestamp_ && timestampMs < lastTimestampMs_) {
+            ClearSamples();
+            faulted_ = true;
+            return false;
+        }
+        const double speed = IsFinite(velocity) ? Norm(velocity) : -1.0;
+        if (!measured || !std::isfinite(speed) || speed < 0.0 || speed > kMaxPlausibleSpeedMs) {
+            // Do not release from the last known good hand after a loss or an
+            // inferred frame. Keep the time high-water mark to reject replay.
+            ClearSamples();
+            hasTimestamp_ = true;
+            lastTimestampMs_ = timestampMs;
+            return false;
+        }
         if (hasTimestamp_ && timestampMs == lastTimestampMs_) return false;
 
         hasTimestamp_ = true;
@@ -94,7 +101,7 @@ public:
                                      uint64_t epoch,
                                      uint64_t releaseTimestampMs) const noexcept {
         VelocityEstimate out{};
-        if (!enabled || !hasEpoch_ || epoch != epoch_ || count_ == 0) {
+        if (!enabled || faulted_ || !hasEpoch_ || epoch != epoch_ || count_ == 0) {
             return out;
         }
 
@@ -155,6 +162,13 @@ private:
         return std::hypot(std::hypot(v.x, v.y), v.z);
     }
 
+    void ClearSamples() noexcept {
+        count_ = 0;
+        write_ = 0;
+        samples_ = {};
+    }
+
+    bool faulted_ = false;
     uint64_t windowMs_ = kDefaultWindowMs;
     bool hasEpoch_ = false;
     uint64_t epoch_ = 0;
