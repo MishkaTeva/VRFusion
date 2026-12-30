@@ -714,15 +714,13 @@ private:
                                 } else {
                                     const bool isRgba8 = (m_format == DXGI_FORMAT_R8G8B8A8_UNORM || m_format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB);
                                     const bool isBgra8 = (m_format == DXGI_FORMAT_B8G8R8A8_UNORM || m_format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB);
-                                    if (isRgba8 || isBgra8) {
+                                    if (isBgra8) {
+                                        // One pass: crop/shift and swizzle together; raw wire remains RGBA.
+                                        vrfusion::CopyStereoBgraAsRgba(composed->data(), pSrc,
+                                            m_width, m_height, mapped.RowPitch, g_viewportIpdShift);
+                                    } else if (isRgba8) {
                                         vrfusion::CopyStereoRgba(composed->data(), pSrc,
                                             m_width, m_height, mapped.RowPitch, g_viewportIpdShift);
-                                        if (isBgra8) {
-                                            uint8_t* outBytes = composed->data();
-                                            for (std::size_t px = 0; px < STREAM_FRAME_BYTES; px += 4) {
-                                                std::swap(outBytes[px], outBytes[px + 2]);
-                                            }
-                                        }
                                     } else {
                                         std::memset(composed->data(), 0, STREAM_FRAME_BYTES);
                                         if (!m_cpuUnsupportedFormatLogged) {

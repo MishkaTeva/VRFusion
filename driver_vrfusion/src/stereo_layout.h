@@ -2,6 +2,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#if defined(_M_X64) || defined(__SSE2__)
+#include <emmintrin.h>
+#endif
 #include "kinect_camera.h"
 #include "eye_shift_regions.h"
 
@@ -28,7 +31,31 @@ static_assert(kCameraPipY >= 0);
 // If a compositor backbuffer unexpectedly has a different size, each of
 // its eyes is independently center-cropped/padded. Never copy across
 // the SBS dividing line, including for nonzero physical IPD shifts.
-inline void CopyStereoRgba(std::uint8_t* dst, const std::uint8_t* src,
+template<bool SwapRB>
+inline void CopyStereoPixels(std::uint8_t* dst,const std::uint8_t* src,std::size_t bytes) {
+    if constexpr (!SwapRB) {
+        std::memcpy(dst,src,bytes);
+    } else {
+        std::size_t p=0;
+#if defined(_M_X64) || defined(__SSE2__)
+        // x64 SSE2 baseline, unaligned rows and exact bounded 4-pixel chunks.
+        const __m128i rMask=_mm_set1_epi32(0x00ff0000);
+        const __m128i bMask=_mm_set1_epi32(0x000000ff);
+        const __m128i gaMask=_mm_set1_epi32(static_cast<int>(0xff00ff00u));
+        for(;bytes-p>=16;p+=16){
+            const auto v=_mm_loadu_si128(reinterpret_cast<const __m128i*>(src+p));
+            const auto rb=_mm_or_si128(_mm_srli_epi32(_mm_and_si128(v,rMask),16),
+                                        _mm_slli_epi32(_mm_and_si128(v,bMask),16));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst+p),_mm_or_si128(rb,_mm_and_si128(v,gaMask)));
+        }
+#endif
+        // Every caller supplies an exact multiple of four bytes. Portable tail.
+        for(;p<bytes;p+=4){dst[p]=src[p+2];dst[p+1]=src[p+1];dst[p+2]=src[p];dst[p+3]=src[p+3];}
+    }
+}
+
+template<bool SwapRB>
+inline void CopyStereoImpl(std::uint8_t* dst, const std::uint8_t* src,
                            int srcWidth, int srcHeight, std::size_t srcPitch, int shift) {
     if (!src || srcWidth <= 0 || srcHeight <= 0 || (srcWidth & 1) ||
         srcPitch < std::size_t(srcWidth) * 4) {
@@ -37,9 +64,9 @@ inline void CopyStereoRgba(std::uint8_t* dst, const std::uint8_t* src,
     }
     shift = ClampViewportShift(shift);
     if (srcWidth == kStereoWidth && srcHeight == kStereoHeight && shift == 0) {
-        if (srcPitch == kStereoPitch) std::memcpy(dst, src, kStereoFrameBytes);
+        if (srcPitch == kStereoPitch) CopyStereoPixels<SwapRB>(dst, src, kStereoFrameBytes);
         else for (int y = 0; y < kStereoHeight; ++y)
-            std::memcpy(dst + std::size_t(y)*kStereoPitch, src + std::size_t(y)*srcPitch, kStereoPitch);
+            CopyStereoPixels<SwapRB>(dst + std::size_t(y)*kStereoPitch, src + std::size_t(y)*srcPitch, kStereoPitch);
         return;
     }
 
@@ -74,10 +101,20 @@ inline void CopyStereoRgba(std::uint8_t* dst, const std::uint8_t* src,
             const auto* srcRow = src + std::size_t(srcY + y) * srcPitch + std::size_t(eye * srcEyeWidth + srcX) * 4;
             auto* dstEye = dst + std::size_t(dstY + y) * kStereoPitch + std::size_t(eye * kEyeWidth) * 4;
             if (leftPadBytes > 0) std::memset(dstEye, 0, std::size_t(leftPadBytes));
-            std::memcpy(dstEye + leftPadBytes, srcRow, copyBytes);
+            CopyStereoPixels<SwapRB>(dstEye + leftPadBytes, srcRow, copyBytes);
             if (rightPadBytes > 0) std::memset(dstEye + std::size_t(rightStart) * 4, 0, std::size_t(rightPadBytes));
         }
     }
+}
+
+inline void CopyStereoRgba(std::uint8_t* dst,const std::uint8_t* src,
+                           int srcWidth,int srcHeight,std::size_t srcPitch,int shift) {
+    CopyStereoImpl<false>(dst,src,srcWidth,srcHeight,srcPitch,shift);
+}
+
+inline void CopyStereoBgraAsRgba(std::uint8_t* dst,const std::uint8_t* src,
+                                 int srcWidth,int srcHeight,std::size_t srcPitch,int shift) {
+    CopyStereoImpl<true>(dst,src,srcWidth,srcHeight,srcPitch,shift);
 }
 
 inline void DrawStereoCamera(std::uint8_t* dst, const std::uint8_t* camera, bool pip) {

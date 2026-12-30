@@ -528,3 +528,25 @@ textures and four invalid PiP geometry cases copied the no-PiP output exactly.
 No physical HDR display, dynamic metadata, NVENC or throughput claim. The
 production preview is still OFF/non-wired; HDR10+ and Dolby Vision are not tested
 as encoded composites and are rejected by this fixture.
+
+### I5/M8 CPU BGRA fallback
+
+The CPU fallback now uses `CopyStereoBgraAsRgba` to crop/pad/shift each eye
+and swap red/blue in one pass. RGBA retains the memcpy fast path; SSE2 on x64
+uses bounded unaligned 16-byte chunks and the portable tail handles complete
+pixels, preserving G/alpha. The raw pipe remains RGBA; unsupported formats,
+letterbox/black behavior, camera PiP order, native GPU path, encoder matrix,
+ABI and wire geometry are unchanged. `tests/test_stereo_bgra.cpp` runs in the
+regular Windows/Linux suite. Fifty generated cases include unaligned pointers,
+odd row pitch, crop/pad, tiny geometry, ±120 and clamped shifts, plus six invalid
+inputs; compare every output byte to the old copy+swap and independent mapping,
+including PiP and guard bytes. The manual `--benchmark` reports local CPU-only
+copy time, not SteamVR/encoder FPS or glass-to-glass latency.
+
+Actual Ryzen PC optimized x64 build, 16 warmups and 120 alternating pairs per
+case (microseconds, median / p95): native 1481 / 1805 → 508 / 777; padded
+1237 / 1417 → 455 / 524; shifted 1377 / 1644 → 606 / 779; narrow 1360 / 1676 →
+526 / 690; cropped 1407 / 1692 → 680 / 846. All five median and p95 figures
+improved in this synthetic run; CPU composition stage only. Strict MSVC driver
+and stereo/contract tests passed; the installed driver and live video were not
+changed or benchmarked.
