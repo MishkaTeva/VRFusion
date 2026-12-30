@@ -734,3 +734,11 @@ VR session or during gameplay. Native transient `MediaCodec` exceptions, full
 frame delivery, actual scanout, physical optics, app display FPS, and live
 latency are not proven by a PASS. Offline unit tests are available via
 `python -B tests/test_direct_video_reconnect_probe.py` (no device required).
+
+#### Desktop telemetry receipt order
+
+Desktop driver status receipts are considered unknown when the UI's poll
+instant precedes the receipt. This applies to liveness, manual yaw readiness,
+floor/obstacle/FBT diagnostics and pipe/GPU delivery statistics. The existing
+age/expiry limits still apply at and after the receipt time; a future sample
+must never be treated as a measured zero-age observation.

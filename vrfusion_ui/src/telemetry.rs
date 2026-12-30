@@ -392,7 +392,7 @@ impl DriverSample {
     }
 
     pub(super) fn is_current(self, now: Instant) -> bool {
-        now.saturating_duration_since(self.received) < DRIVER_TTL
+        now.checked_duration_since(self.received).is_some_and(|age| age < DRIVER_TTL)
     }
 
     /// Legacy status-only liveness hint. Missing age is unknown, not zero
@@ -411,9 +411,10 @@ impl DriverSample {
     }
 
     pub(super) fn floor_distance(self, now: Instant) -> Option<f32> {
+        let elapsed = now.checked_duration_since(self.received)?;
         self.floor
             .filter(|&(_, age)| {
-                age.saturating_add(now.saturating_duration_since(self.received)) < RADAR_TTL
+                age.saturating_add(elapsed) < RADAR_TTL
             })
             .map(|(distance, _)| distance)
     }
@@ -434,7 +435,8 @@ impl DriverSample {
     }
 
     pub(super) fn yaw_neutral_ready(self, now: Instant) -> bool {
-        self.yaw_neutral_ready == Some(true) && now.saturating_duration_since(self.received) < RADAR_TTL
+        self.yaw_neutral_ready == Some(true)
+            && now.checked_duration_since(self.received).is_some_and(|age| age < RADAR_TTL)
     }
 
     pub(super) fn depth_grid9(self, now: Instant) -> Option<([u8; 9], u8)> {
@@ -444,7 +446,7 @@ impl DriverSample {
 
     // Sampled durations at the driver/encoder handoff, not FPS or headset latency.
     pub(super) fn pipe_timings_at_poll(self, now: Instant) -> (Option<f64>, Option<f64>) {
-        let poll_age = now.saturating_duration_since(self.received);
+        let Some(poll_age) = now.checked_duration_since(self.received) else { return (None, None); };
         let last = self.pipe_write
             .filter(|&(_, age)| age.saturating_add(poll_age) < RADAR_TTL)
             .map(|(us, _)| us as f64 / 1000.0);
@@ -457,13 +459,13 @@ impl DriverSample {
     // Age of the last successfully handed-off SteamVR frame at write start.
     pub(super) fn pipe_capture_at_poll(self, now: Instant) -> Option<f64> {
         let (us, age) = self.pipe_capture?;
-        let elapsed = now.saturating_duration_since(self.received);
+        let elapsed = now.checked_duration_since(self.received)?;
         (age.saturating_add(elapsed) < RADAR_TTL).then_some(us as f64 / 1000.0)
     }
 
     pub(super) fn pipe_scene_fps_at_poll(self, now: Instant) -> Option<f64> {
         let (milli_fps, age) = self.pipe_scene_fps?;
-        let elapsed = now.saturating_duration_since(self.received);
+        let elapsed = now.checked_duration_since(self.received)?;
         (age.saturating_add(elapsed) < RADAR_TTL).then_some(milli_fps as f64 / 1000.0)
     }
 
@@ -471,9 +473,10 @@ impl DriverSample {
     /// frames or delivered/decoded video. Never use a stale CPU pipe sample for an
     /// active native path. Native validity is supplied by the driver itself (-1).
     pub(super) fn frame_delivery_at_poll(self, now: Instant) -> (Option<FrameDeliveryPath>, Option<f64>) {
-        if now.saturating_duration_since(self.received) >= RADAR_TTL { return (None, None); }
+        let Some(elapsed) = now.checked_duration_since(self.received) else { return (None, None); };
+        if elapsed >= RADAR_TTL { return (None, None); }
         if self.native_active == Some(true) {
-            let fps = self.native_scene_fps.filter(|&(_, age)| age.saturating_add(now.saturating_duration_since(self.received)) < NATIVE_SCENE_TTL)
+            let fps = self.native_scene_fps.filter(|&(_, age)| age.saturating_add(elapsed) < NATIVE_SCENE_TTL)
                 .map(|(v, _)| v as f64 / 1000.0);
             return (Some(FrameDeliveryPath::NativeGpu), fps);
         }
@@ -502,7 +505,7 @@ impl DriverSample {
     }
 
     pub(super) fn native_counters_at_poll(self, now: Instant) -> Option<(u64, u64)> {
-        if self.native_active != Some(true) || now.saturating_duration_since(self.received) >= RADAR_TTL { return None; }
+        if self.native_active != Some(true) || now.checked_duration_since(self.received)? >= RADAR_TTL { return None; }
         self.native_published.zip(self.native_drops)
     }
 
@@ -542,7 +545,7 @@ impl DriverSample {
     pub(super) fn fbt_freeze_at_poll(self,now:Instant)->Option<FbtFreezeInfo> {
         if !self.is_current(now) {return None;}
         let mut f=self.fbt_freeze?;
-        f.left=f.left.saturating_sub(now.saturating_duration_since(self.received));
+        f.left=f.left.saturating_sub(now.checked_duration_since(self.received)?);
         Some(f)
     }
     pub(super) fn fbt_offsets_at_poll(self,now:Instant)->Option<(FbtOffsets,FbtXyzStatus)> {
@@ -551,18 +554,19 @@ impl DriverSample {
     }
     pub(super) fn fbt_xyz_diagnostic_at_poll(self,now:Instant)->Option<FbtXyzDiagnostic> {
         let mut diag=self.fbt_xyz_diag?;
-        diag.age=diag.age.saturating_add(now.saturating_duration_since(self.received));
+        diag.age=diag.age.saturating_add(now.checked_duration_since(self.received)?);
         (diag.age<Duration::from_millis(250)).then_some(diag)
     }
     pub(super) fn fbt_legs_at_poll(self, now: Instant) -> Option<[LegQuality; 4]> {
         // The driver quality and the independent OpenVR position snapshot may differ in time.
-        (now.saturating_duration_since(self.received) < RADAR_TTL).then_some(self.fbt_legs).flatten()
+        (now.checked_duration_since(self.received)? < RADAR_TTL).then_some(self.fbt_legs).flatten()
     }
 
     pub(super) fn obstacle_distance(self, now: Instant) -> Option<f32> {
+        let elapsed = now.checked_duration_since(self.received)?;
         self.radar
             .filter(|&(_, age)| {
-                age.saturating_add(now.saturating_duration_since(self.received)) < RADAR_TTL
+                age.saturating_add(elapsed) < RADAR_TTL
             })
             .map(|(distance, _)| distance)
     }
@@ -1000,4 +1004,65 @@ fn neutral_yaw_readiness_is_optional_and_expires() {
     let sample=DriverSample::parse("YAW_NEUTRAL_READY=1", now);
     assert!(sample.yaw_neutral_ready(now));
     assert!(!sample.yaw_neutral_ready(now + RADAR_TTL));
+}
+
+#[cfg(test)]
+#[test]
+fn driver_receipt_in_the_future_is_never_current() {
+    let now = Instant::now();
+    let received = now + Duration::from_millis(1);
+    let sample = DriverSample::parse(concat!(
+        "OBS=0.42;OBS_AGE=0;FLOOR_DIST=1.5;FLOOR_AGE=0;HEIGHT=0.2;FLOOR_SIDE_DEG=3;",
+        "DEPTH_COV=90,80,70;DEPTH_AGE=0;DEPTH_GRID9=90,80,70,60,50,40,30,20,10;DEPTH_EDGE_BITS=2;",
+        "YAW_NEUTRAL_READY=1;IMU_ALIVE=1;IMU_AGE=0;FBT_LEGS=MMHH;",
+        "PIPE_WRITE_US=4250;PIPE_BUSY_US=125000;PIPE_AGE_MS=0;PIPE_CAPTURE_US=4000;PIPE_SCENE_FPS_MILLI=59750;",
+        "GPU_NATIVE_ACTIVE=1;GPU_NATIVE_SCENE_FPS_MILLI=120000;GPU_NATIVE_AGE_MS=0;GPU_NATIVE_PUBLISHED=99;GPU_NATIVE_DROPS=5;",
+        "FBT_PROFILE=100,100,100,100,100,100,100,100;FBT_CAL=fit_limited;FBT_MODE=avatar;FBT_ERROR_PM=0;FBT_LIMITS=0;",
+        "FBT_ERRORS_PM=0,0,0,0,0,0,0,0;FBT_XYZ_STATUS=invalid_saved;FBT_JOINTS=255;FBT_SEGMENTS=255;",
+        "FBT_FRAMES=255;FBT_XYZ_APPLIED=255;FBT_POSE_AGE_MS=0"
+    ), received);
+    // Confirm each field actually supplies evidence at the exact receipt time.
+    assert!(sample.is_current(received));
+    assert!(sample.imu_reported_age_current(received));
+    assert_eq!(sample.floor_distance(received), Some(1.5));
+    assert_eq!(sample.measured_floor_offset(received), Some(0.2));
+    assert_eq!(sample.floor_side_tilt(received), Some(3.0));
+    assert!(sample.depth_coverage(received).is_some());
+    assert!(sample.depth_grid9(received).is_some());
+    assert!(sample.yaw_neutral_ready(received));
+    assert_eq!(sample.pipe_timings_at_poll(received), (Some(4.25), Some(125.0)));
+    assert_eq!(sample.pipe_capture_at_poll(received), Some(4.0));
+    assert_eq!(sample.pipe_scene_fps_at_poll(received), Some(59.75));
+    assert_eq!(sample.frame_delivery_at_poll(received), (Some(FrameDeliveryPath::NativeGpu), Some(120.0)));
+    assert_eq!(sample.native_counters_at_poll(received), Some((99,5)));
+    assert!(sample.fbt_profile_at_poll(received).is_some());
+    assert!(sample.fbt_avatar_fit_at_poll(received).is_some());
+    assert!(sample.fbt_errors_at_poll(received).is_some());
+    assert!(sample.fbt_xyz_diagnostic_at_poll(received).is_some());
+    assert!(sample.fbt_legs_at_poll(received).is_some());
+    assert_eq!(sample.obstacle_distance(received), Some(0.42));
+    // A caller may have captured its Instant before a newer poll completed.
+    // This is unknown evidence, not the zero-age observation of saturating_sub.
+    assert!(!sample.is_current(now));
+    assert!(!sample.imu_reported_age_current(now));
+    assert_eq!(sample.floor_distance(now), None);
+    assert_eq!(sample.measured_floor_offset(now), None);
+    assert_eq!(sample.floor_side_tilt(now), None);
+    assert_eq!(sample.depth_coverage(now), None);
+    assert_eq!(sample.depth_grid9(now), None);
+    assert!(!sample.yaw_neutral_ready(now));
+    assert_eq!(sample.pipe_timings_at_poll(now), (None, None));
+    assert_eq!(sample.pipe_capture_at_poll(now), None);
+    assert_eq!(sample.pipe_scene_fps_at_poll(now), None);
+    assert_eq!(sample.frame_delivery_at_poll(now), (None, None));
+    assert_eq!(sample.native_counters_at_poll(now), None);
+    assert_eq!(sample.fbt_profile_at_poll(now), None);
+    assert_eq!(sample.fbt_avatar_fit_at_poll(now), None);
+    assert_eq!(sample.fbt_errors_at_poll(now), None);
+    assert!(sample.fbt_xyz_diagnostic_at_poll(now).is_none());
+    assert!(sample.fbt_legs_at_poll(now).is_none());
+    assert_eq!(sample.obstacle_distance(now), None);
+    let cpu = DriverSample::parse("PIPE_SCENE_FPS_MILLI=60000;PIPE_AGE_MS=0;GPU_NATIVE_ACTIVE=0", received);
+    assert_eq!(cpu.frame_delivery_at_poll(received), (Some(FrameDeliveryPath::FFmpeg), Some(60.0)));
+    assert_eq!(cpu.frame_delivery_at_poll(now), (None, None));
 }
