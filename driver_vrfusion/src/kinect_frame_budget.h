@@ -85,6 +85,15 @@ public:
         return tier_;
     }
 
+    // A failed/missing acquisition is not measured skeleton work. Break both
+    // consecutive streaks, but keep the current auxiliary tier, cooldown,
+    // timestamp fence and committed auxiliary spacing. Recovery requires
+    // fresh consecutive completed iterations, not a series of fast failures.
+    void InterruptSkeletonWork() noexcept {
+        overStreak_ = 0;
+        okStreak_ = 0;
+    }
+
     uint64_t MinAuxIntervalMs() const noexcept {
         switch (tier_) {
             case AuxiliaryRateTier::Full30Hz: return 0;

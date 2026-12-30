@@ -4230,14 +4230,16 @@ static void KinectThread() {
                         }
                     }
                 }
+                const double skeletonWorkMs = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - skeletonWorkStart).count();
+                frameBudget.ObserveSkeletonWorkMs(GetTickCount64(), skeletonWorkMs);
             } else {
+                frameBudget.InterruptSkeletonWork();
                 skeletonDiag.Acquisition(vrfusion::KinectAcquisition::ReadFailed,0);
                 InvalidateHmdYawObservation();
             }
-            const double skeletonWorkMs = std::chrono::duration<double, std::milli>(
-                std::chrono::steady_clock::now() - skeletonWorkStart).count();
-            frameBudget.ObserveSkeletonWorkMs(GetTickCount64(), skeletonWorkMs);
         } else {
+            frameBudget.InterruptSkeletonWork();
             skeletonDiag.Acquisition(skeletonWait==WAIT_TIMEOUT?vrfusion::KinectAcquisition::Timeout:
                 vrfusion::KinectAcquisition::WaitFailed,0);
             InvalidateHmdYawObservation();

@@ -550,3 +550,20 @@ case (microseconds, median / p95): native 1481 / 1805 → 508 / 777; padded
 improved in this synthetic run; CPU composition stage only. Strict MSVC driver
 and stereo/contract tests passed; the installed driver and live video were not
 changed or benchmarked.
+
+### Native TCP backpressure fixture (manual, Windows)
+
+The existing `tools/native_nvenc/test_consumer_network.cpp` executable accepts an
+explicit `--stall` option after its normal CI checks. This uses the production
+`Consumer::send` method with a private stack state, ephemeral IPv4 loopback
+sockets, fixed synthetic bytes and no GPU mapping or encoder. It verifies:
+
+- A reader pause of 300 ms delivers the entire 256 KiB payload byte-for-byte.
+- A peer that stops reading triggers the existing native send timeout, rather
+  than reporting successful delivery.
+- A generation-local epoch change during a partially sent payload requires
+  transport restart; the prefix is never reported as a completed access unit.
+
+This timing-dependent probe is opt-in and not executed by normal CI. It is not
+a physical network or codec/reference-chain test, does not prove a global AU
+deadline, and changes no system or network configuration.

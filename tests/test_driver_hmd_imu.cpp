@@ -1,6 +1,8 @@
 #include "../driver_vrfusion/src/hmd_imu.h"
 #include "../driver_vrfusion/src/imu_session.h"
+#include <algorithm>
 #include <array>
+#include <vector>
 #include <cassert>
 
 namespace {
@@ -114,6 +116,51 @@ void RestartAndPeerChanges() {
     assert(Receive(s, Packet(5000000), B, 8110));
     assert(s.Phase(8110) == ImuPhase::Live);
 }
+// F8 candidate: receiving a redundant copy during a continuous, bounded
+// same-peer stream must not refresh age, replay recenter or overwrite a newer
+// sample. This exercises the existing receiver only; no sender repeat is enabled.
+void BoundedRedundantCopies() {
+    struct Delivery { std::uint64_t at, stamp; bool recenter; };
+    for (std::uint64_t period : {5u, 8u, 11u, 16u}) {
+        std::vector<Delivery> deliveries;
+        constexpr std::uint64_t base = 10000000;
+        for (std::uint64_t i=0; i<1200; ++i) {
+            const auto t=1000+i*period;
+            const auto stamp=base+i*period*1000;
+            const bool recenter=i%29==0;
+            if (i%7!=2) deliveries.push_back({t,stamp,recenter}); // original loss
+            if (i%11!=3) deliveries.push_back({t+2,stamp,recenter}); // repeat loss
+            if (i%13==4) deliveries.push_back({t+period+1,stamp,recenter}); // reordered old copy
+        }
+        std::stable_sort(deliveries.begin(),deliveries.end(),
+            [](const Delivery& a,const Delivery& b){return a.at<b.at;});
+        HmdImuStream s;
+        std::uint64_t latest=0,acceptedAt=0;
+        bool latestRecenter=false;
+        unsigned accepted=0,rejected=0;
+        for (const auto& event:deliveries) {
+            // The test domain is deliberately bounded below restart quiet.
+            assert(!accepted || event.at-acceptedAt<HmdImuStream::kRestartQuietMs);
+            const bool expected=event.stamp>latest;
+            const auto packet=Packet(event.stamp,event.recenter);
+            assert(Receive(s,packet,A,event.at)==expected);
+            if(expected) {
+                ++accepted;latest=event.stamp;acceptedAt=event.at;latestRecenter=event.recenter;
+            } else {
+                ++rejected;
+                // Last() and liveness continue to describe the actual newest
+                // accepted sample, not the arrival of any redundant copy.
+                assert(s.Phase(acceptedAt+49)==ImuPhase::Live);
+                assert(s.Phase(acceptedAt+50)==ImuPhase::Held);
+            }
+            assert(s.Last().stampUs==latest && (s.Last().flags!=0)==latestRecenter);
+        }
+        assert(accepted>1100 && rejected>800);
+        assert(s.Phase(acceptedAt+1999)==ImuPhase::Held);
+        assert(s.Phase(acceptedAt+2000)==ImuPhase::Stale);
+    }
+}
+
 void DisplayAxes() {
     // Compose independently from quaternion products Qy * Qx * Qz.
     const auto compose = [](double yaw, double pitch, double roll) {
@@ -240,4 +287,5 @@ int main() {
     FreshnessAndOrdering();
     RejectWithoutRefreshing();
     RestartAndPeerChanges();
+    BoundedRedundantCopies();
 }
