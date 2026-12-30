@@ -2510,6 +2510,7 @@ gamepad_route_fixture = r'''
 #include <string>
 #include <vector>
 #include "pad_route.h"
+#include "gamepad_input_owner.h"
 #include "haptic_output.h"
 #include "haptic_arbiter.h"
 #include "floor_geometry.h"

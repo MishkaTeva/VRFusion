@@ -73,6 +73,84 @@ final class AudioWire {
         boolean active(long now) { return enabled && lastWrite>=0 && now>=lastWrite && now-lastWrite<MAX_AGE_MS; }
         long remaining(long now) { return active(now) ? MAX_AGE_MS-(now-lastWrite) : Long.MAX_VALUE; }
     }
+    /** Process-local playback resource ownership. Socket close is not native
+     * release proof. Only the exact allocating worker can retire its lease;
+     * no native audio operation runs while the ownership monitor is held. */
+    static final class PlaybackOwner<T> {
+        private final java.util.function.Consumer<T> release;
+        private Lease<T> active;
+        private boolean uncertain;
+        PlaybackOwner(java.util.function.Consumer<T> release){this.release=release;}
+        synchronized boolean uncertain(){return uncertain;}
+        Lease<T> reserve(BusyRetry budget,java.util.function.LongSupplier clock){
+            if(!budget.retry(clock.getAsLong()))return null;
+            Lease<T> lease=reserveSlot();
+            if(lease==null)return null;
+            // Recheck after the actual slot acquisition, before handing it to
+            // the caller for native allocation. A preempted/expired waiter
+            // retires only its empty reservation. No clock callback under lock.
+            boolean accepted=false;
+            try{accepted=budget.retry(clock.getAsLong());return accepted?lease:null;}
+            finally{if(!accepted)lease.retire();}
+        }
+        private synchronized Lease<T> reserveSlot(){
+            if(uncertain||active!=null)return null;
+            active=new Lease<>(this,Thread.currentThread());return active;
+        }
+        static final class Lease<T> {
+            private final PlaybackOwner<T> owner;
+            private final Thread worker;
+            private T resource;
+            private boolean attempted,allocating,retiring;
+            private Lease(PlaybackOwner<T> owner,Thread worker){this.owner=owner;this.worker=worker;}
+            T allocate(java.util.function.Supplier<T> factory){
+                synchronized(owner){
+                    if(owner.active!=this||worker!=Thread.currentThread()||attempted||retiring)
+                        throw new IllegalStateException("playback allocation owner");
+                    attempted=allocating=true;
+                }
+                try{
+                    // Retain the exact returned native handle before any
+                    // validation, start or subsequent authorization check.
+                    resource=factory.get();return resource;
+                }finally{synchronized(owner){allocating=false;}}
+            }
+            boolean retire(){return owner.retire(this);}
+        }
+        private boolean retire(Lease<T> lease){
+            synchronized(this){
+                if(active!=lease||lease.worker!=Thread.currentThread()||lease.allocating||lease.retiring)return false;
+                lease.retiring=true;
+            }
+            boolean confirmed=false;
+            try{
+                if(lease.resource!=null)release.accept(lease.resource);
+                confirmed=true;return true;
+            }catch(RuntimeException unavailable){return false;}
+            finally{
+                synchronized(this){
+                    // Keep the reservation through the actual release call.
+                    // Any exception (including Error) quarantines the process.
+                    if(!confirmed)uncertain=true;
+                    lease.resource=null;active=null;
+                }
+            }
+        }
+        /** Retry a known busy old worker only within this explicit playback
+         * epoch. An invalid clock or exhausted budget stays terminal. */
+        static final class BusyRetry {
+            static final long MAX_MS=2000;
+            private long since=-1,last=-1;
+            private boolean terminal;
+            void reset(){since=last=-1;terminal=false;}
+            boolean terminal(){return terminal;}
+            boolean retry(long now){
+                if(terminal||now<0||now<last||(since>=0&&now-since>=MAX_MS)){terminal=true;return false;}
+                if(since<0)since=now;
+                last=now;return true;
+            }
+        }
+    }
     static final class Packet {
         final int type, channels, frames, sequence;
         final byte[] data;

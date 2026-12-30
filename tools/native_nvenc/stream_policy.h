@@ -41,7 +41,7 @@ inline size_t AnnexBPayloadEnd(const uint8_t* p,size_t header,size_t end) {
 inline bool ValidAu(const uint8_t* p,size_t n,bool requireIdr) {
     if(!p||n<5)return false;
     bool vps=false,sps=false,pps=false,idr=false,first=false,anyVcl=false;
-    unsigned terminal=0;
+    unsigned terminal=0, pictureNalType=64;
     size_t i=0;
     if(!AnnexBStartCodeSize(p,n,0))return false;
     while(i<n){
@@ -61,6 +61,11 @@ inline bool ValidAu(const uint8_t* p,size_t n,bool requireIdr) {
         if(type==32)vps=true;else if(type==33)sps=true;else if(type==34)pps=true;
         if(type>=22&&type<=31)return false;
         if(type<=31){const bool isFirst=(p[h+2]&0x80)!=0;
+            // H.265 v7 (11/2019), p. 67: a single-layer access
+            // unit has one coded slice NAL type. Different VCL types
+            // cannot be treated as extra slices of the same picture.
+            if(anyVcl&&pictureNalType!=type)return false;
+            pictureNalType=type;
             if(!anyVcl&&(!isFirst||(requireIdr&&!(vps&&sps&&pps))))return false;
             if(isFirst&&first)return false;
             if(isFirst)first=true;

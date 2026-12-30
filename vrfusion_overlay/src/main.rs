@@ -12,6 +12,10 @@ mod radar_texture;
 // explicit in-process evidence from a future authorized calibration caller.
 #[allow(dead_code)]
 mod silhouette_preview;
+// H5 integration seam (remains inactive until openvr_capi.h sort-order slots,
+// authenticated turn/session inputs, and live SteamVR draw-order proof exist).
+#[allow(dead_code)]
+mod comfort_vignette;
 mod gpu_texture;
 use gpu_texture::{is_device_removed_hr, GpuTextures};
 use std::cell::{Cell, RefCell};

@@ -2206,7 +2206,8 @@ try {
         if ($inputFps -ne $streamFps) { $filterParts += "fps=$rateText" }
         if ($colorFilter) { $filterParts += $colorFilter }
         $fpsArgs = if ($filterParts.Count -gt 0) { @('-vf', ($filterParts -join ',')) } else { @('-r', $rateText) }
-        $gop = [Math]::Max(1, [int][Math]::Round($streamFps / 4))
+        # Match native lround(fps/4) and the CPU fixture at half-frame ties.
+        $gop = [Math]::Max(1, [int][Math]::Round($streamFps / 4, [MidpointRounding]::AwayFromZero))
         $ffArgs = @(
             '-hide_banner', '-nostdin', '-nostats', '-progress', $progressPipe,
             '-f', 'rawvideo', '-pixel_format', 'rgba', '-video_size', '2160x1080',

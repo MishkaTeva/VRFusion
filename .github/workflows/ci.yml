@@ -124,6 +124,7 @@ jobs:
         python -B tests/test_driver_pose.py || exit /b 1
         python -B -m unittest discover -s tests -p test_error_catalog.py -v || exit /b 1
         python -B tests/test_smoke_harness_i4.py SmokeHarnessI4Tests.test_cpp_helpers_deterministic -v || exit /b 1
+        python -B tests/test_joint_confidence_replay.py || exit /b 1
 
     - name: Test native HEVC/H264 stream policy and HDR10+ metadata without GPU
       shell: cmd
@@ -134,6 +135,8 @@ jobs:
         if errorlevel 1 exit /b 1
         cl /nologo /W4 /WX /EHsc /std:c++17 /Fo"%RUNNER_TEMP%\hdr10plus-metadata.obj" /Fe"%RUNNER_TEMP%\hdr10plus-metadata.exe" tools\native_nvenc\test_hdr10plus_metadata.cpp || exit /b 1
         "%RUNNER_TEMP%\hdr10plus-metadata.exe" || exit /b 1
+        cl /nologo /W4 /WX /O2 /utf-8 /EHsc /std:c++17 /Fo"%RUNNER_TEMP%\sdr-luma-contrast.obj" /Fe"%RUNNER_TEMP%\sdr-luma-contrast.exe" tools\native_nvenc\test_sdr_luma_contrast.cpp || exit /b 1
+        "%RUNNER_TEMP%\sdr-luma-contrast.exe" || exit /b 1
         cl /nologo /W4 /WX /O2 /utf-8 /EHsc /std:c++17 /I"tools\native_nvenc" /Fo"%RUNNER_TEMP%\dovi-bridge.obj" /Fe"%RUNNER_TEMP%\dovi-bridge.exe" tools\native_nvenc\test_dovi_bridge.cpp || exit /b 1
         "%RUNNER_TEMP%\dovi-bridge.exe" || exit /b 1
         cl /nologo /W4 /WX /O2 /utf-8 /EHsc /std:c++17 /I"driver_vrfusion\src" /Fo"%RUNNER_TEMP%\mapping-wait.obj" /Fe:"%RUNNER_TEMP%\mapping-wait.exe" tools\native_nvenc\test_mapping_wait.cpp || exit /b 1
@@ -170,12 +173,14 @@ jobs:
           tests\test_kinect_silhouette.cpp
           tests\test_kinect_heading_arrow.cpp
           tests\test_primary_handoff.cpp
+          tests\test_gamepad_input_owner.cpp
           tests\test_pad_route.cpp
           tests\test_input_publish_retry.cpp
           tools\diagnostics\test_usb_topology_evidence.cpp
           tools\pc_audio\test_audio_soft_ramp.cpp
           tools\pc_audio\test_audio_clock_evidence.cpp
           tools\native_nvenc\test_vram_budget_guard.cpp
+          tests\test_stereo_downscale_plan.cpp
           tools\diagnostics\test_adaptive_arbiter.cpp
         ) do (
           cl /nologo /W4 /WX /O2 /utf-8 /EHsc /std:c++17 /Fo"%RUNNER_TEMP%\%%~nT.obj" /Fe"%RUNNER_TEMP%\%%~nT.exe" "%%T" || exit /b 1
@@ -329,11 +334,13 @@ jobs:
           tests/test_kinect_silhouette.cpp \
           tests/test_kinect_heading_arrow.cpp \
           tests/test_primary_handoff.cpp \
+          tests/test_gamepad_input_owner.cpp \
           tests/test_pad_route.cpp \
           tests/test_input_publish_retry.cpp \
           tools/diagnostics/test_usb_topology_evidence.cpp \
           tools/pc_audio/test_audio_soft_ramp.cpp \
           tools/native_nvenc/test_vram_budget_guard.cpp \
+          tests/test_stereo_downscale_plan.cpp \
           tools/diagnostics/test_adaptive_arbiter.cpp; do
           name="${test##*/}"
           exe="$RUNNER_TEMP/${name%.cpp}"
@@ -504,6 +511,7 @@ jobs:
           app_src/com/vrfusion/tracker/ThermalGovernor.java \
           app_src/com/vrfusion/tracker/ThermalAdvisoryWindow.java \
           app_src/com/vrfusion/tracker/PlaybackFadeIn.java \
+          app_src/com/vrfusion/tracker/HudOrbitPolicy.java \
           app_src/com/vrfusion/tracker/VideoSession.java tests/android/*.java
         java -cp "$classes" com.vrfusion.tracker.AnnexBReaderTest
         java -cp "$classes" com.vrfusion.tracker.KvriPacketTest
@@ -550,6 +558,7 @@ jobs:
         java -cp "$classes" com.vrfusion.tracker.ThermalGovernorTest
         java -cp "$classes" com.vrfusion.tracker.ThermalAdvisoryWindowTest
         java -cp "$classes" com.vrfusion.tracker.PlaybackFadeInTest
+        java -cp "$classes" com.vrfusion.tracker.HudOrbitPolicyTest
         java -cp "$classes" com.vrfusion.tracker.InstallIdentityTest
 
     - name: Test I1 diagnostic error catalog and I4 smoke harness without hardware
@@ -557,6 +566,7 @@ jobs:
       run: |
         python -B -m unittest discover -s tests -p test_error_catalog.py -v
         python -B -m unittest discover -s tests -p test_smoke_harness_i4.py -v
+        python -B tests/test_joint_confidence_replay.py
 
     - name: Set up Android SDK packages
       shell: bash

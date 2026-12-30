@@ -27,6 +27,17 @@ pub(super) struct VramSnapshot {
     pub suppress_net_blame:bool,
     emitted:u64,
 }
+// J6 reads the producer receipt and owner fence under the same mutex. A new
+// Arc also distinguishes clear/reacquire with identical generation/epoch.
+#[derive(Clone)]
+pub(super) struct AdviceReceipt {
+    pub scope:Arc<()>,
+    pub sequence:u64,
+    pub emitted:u64,
+    pub pressure:VramPressure,
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(super) enum AdviceGap { Owner, Ambiguous, Missing, Stale }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub(super) enum OwnedExit { Clean, Failed, Unobserved }
 #[derive(Default)]
@@ -50,10 +61,18 @@ struct Owner{
     vram:Option<VramSnapshot>,
     vram_seq:u64,
     vram_emitted:u64,
+    advice_scope:Arc<()>,
+    advice_conflict:bool,
+    advice_incomplete:bool,
+    advice_clock:u64,
     audio_clock:AudioClockSlot,
 }
 impl Owner{
     fn clear_video(&mut self){
+        self.advice_scope=Arc::new(());
+        self.advice_conflict=false;
+        self.advice_incomplete=false;
+        self.advice_clock=0;
         self.generation=0;self.epoch=0;self.seq=0;self.emitted=0;self.stage=None;self.vram=None;self.vram_seq=0;self.vram_emitted=0;
     }
 }
@@ -144,16 +163,23 @@ impl Session{
         let Some(epoch)=f.next().and_then(decimal).filter(|v|*v!=0)else{return;};
         if verb=="VRFUSION_STAGE_OWNER_V1"&&f.next().is_none(){
             if o.generation==0{o.generation=g;o.epoch=epoch;}
+            else if (o.generation,o.epoch)!=(g,epoch){o.advice_conflict=true;}
             return;
         }
         if o.generation!=g{return;}
         if verb=="VRFUSION_STAGE_EPOCH_V1"&&f.next().is_none(){
-            if epoch>o.epoch{o.epoch=epoch;o.stage=None;o.vram=None;}
+            if epoch>o.epoch{
+                o.epoch=epoch;o.stage=None;o.vram=None;
+                o.advice_scope=Arc::new(());o.advice_incomplete=false;
+            }
             return;
         }
         // V1 lacked producer identity/time and cannot be current advice. V2
         // supplies a distinct source observation on the same host monotonic clock.
         if verb=="VRFUSION_VRAM_V2"&&epoch==o.epoch{
+            // J6 never falls back to the last good sample on a malformed,
+            // replayed or conflicting record. The original T3 cache is independent.
+            o.advice_incomplete=true;
             let Some(seq)=f.next().and_then(decimal).filter(|v|*v>o.vram_seq)else{return;};
             let Some(emitted)=f.next().and_then(decimal).filter(|v|*v>o.vram_emitted&&*v<=now&&now-*v<TTL_MS)else{return;};
             let Some(pressure)=f.next().and_then(|v|match v{
@@ -174,6 +200,7 @@ impl Session{
                 suppress_net_blame!=matches!(pressure,VramPressure::Elevated|VramPressure::High|VramPressure::OverBudget)||
                 (pressure==VramPressure::Unknown&&(usage_pm!=0||shrink_pm!=0)){return;}
             o.vram_seq=seq;o.vram_emitted=emitted;
+            o.advice_incomplete=false;
             o.vram=Some(VramSnapshot{pressure,usage_pm,shrink_pm,suggest_lower_scale,suppress_net_blame,emitted});
             return;
         }
@@ -192,6 +219,17 @@ impl Session{
     pub fn vram_snapshot(&self,now:u64)->Option<VramSnapshot>{
         let o=self.0.lock().unwrap_or_else(|e|e.into_inner());
         o.vram.filter(|s|now>=s.emitted&&now-s.emitted<TTL_MS)
+    }
+    pub(super) fn advice_receipt(&self,clock:impl FnOnce()->u64)->Result<AdviceReceipt,AdviceGap>{
+        let mut o=self.0.lock().map_err(|_|AdviceGap::Ambiguous)?;
+        if o.end.is_some()||o.video_retired||o.generation==0||o.epoch==0{return Err(AdviceGap::Owner);}
+        if o.advice_conflict||o.advice_incomplete{return Err(AdviceGap::Ambiguous);}
+        let sample=o.vram.ok_or(AdviceGap::Missing)?;
+        let now=clock();
+        if now<o.advice_clock{return Err(AdviceGap::Stale);}
+        o.advice_clock=now;
+        if !now.checked_sub(sample.emitted).is_some_and(|age|age<TTL_MS){return Err(AdviceGap::Stale);}
+        Ok(AdviceReceipt{scope:o.advice_scope.clone(),sequence:o.vram_seq,emitted:sample.emitted,pressure:sample.pressure})
     }
 }
 #[cfg(test)]

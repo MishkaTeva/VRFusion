@@ -59,11 +59,11 @@ public:
     // public epochs. These checks do not reserve or publish either value.
     bool CanUseNewNonce(const std::string& nonce) const {
         return ValidImuSessionNonce(nonce)&&used_.size()<kMaxIdentities&&
-            !used_.count(nonce)&&!usedEpochs_.count(nonce);
+            !used_.count(nonce)&&!usedEpochs_.count(nonce)&&!handoffIds_.count(nonce);
     }
     bool CanUseNewEpoch(const std::string& epoch) const {
         return ValidImuProofHex(epoch,32)&&usedEpochs_.size()<kMaxIdentities&&
-            !used_.count(epoch)&&!usedEpochs_.count(epoch);
+            !used_.count(epoch)&&!usedEpochs_.count(epoch)&&!handoffIds_.count(epoch);
     }
     bool Bind(const std::string& ip,const std::string& nonce,uint64_t now,bool& changed,std::string_view epochCandidate={}) {
         changed=false;
@@ -75,8 +75,8 @@ public:
         // live owner. The staged handoff may safely fail neutral on allocation.
         std::string stagedIp(ip), stagedNonce(nonce);
         used_.insert(nonce);
-        ip_=value; ipText_=std::move(stagedIp); nonce_=std::move(stagedNonce);
-        start_=now; deadline_=now+kTtlMs; changed=true; BumpAuthority();
+        Publish(value,std::move(stagedIp),std::move(stagedNonce),now);
+        changed=true;
         // Epoch availability never grants or denies the existing tracking
         // lease. Failed generation/collision/allocation leaves authority unknown.
         epoch_.clear();
@@ -116,12 +116,38 @@ public:
     }
     uint64_t accepted=0,rejected=0,cmdRejected=0;
 private:
+    friend class PrimaryHandoff;
     static constexpr size_t kMaxIdentities=4096;
+    // Both names are spent as soon as a handoff is prepared. Cancellation,
+    // expiry and coordinator replacement never make a public proposal usable
+    // as a secret. Keep this budget separate from ordinary Bind capacity.
+    bool ReserveHandoff(const std::string& nonce,const std::string& epoch) {
+        if(handoffIds_.size()>2*kMaxIdentities-2 || nonce==epoch ||
+           !CanUseNewNonce(nonce)||!CanUseNewEpoch(epoch)) return false;
+        // Insert the public value first. Allocation failure cannot publish
+        // a lease or leave a partially reserved public epoch usable as a nonce.
+        return handoffIds_.insert(epoch).second && handoffIds_.insert(nonce).second;
+    }
+    // Only the owning PrimaryHandoff can commit its immutable candidate,
+    // under the same mutex after checking generation, revision and proof.
+    bool CommitHandoff(const std::string& ip,const std::string& nonce,const std::string& epoch,uint64_t now) {
+        uint32_t value=0;
+        if(Bound()||!ParseImuSessionIp(ip,value)||!handoffIds_.count(nonce)||
+           !handoffIds_.count(epoch)||nonce==epoch) return false;
+        std::string stagedIp(ip), stagedNonce(nonce), stagedEpoch(epoch);
+        Publish(value,std::move(stagedIp),std::move(stagedNonce),now);
+        epoch_=std::move(stagedEpoch);
+        return true;
+    }
+    void Publish(uint32_t value,std::string ip,std::string nonce,uint64_t now) noexcept {
+        ip_=value; ipText_=std::move(ip); nonce_=std::move(nonce);
+        start_=now; deadline_=now+kTtlMs; BumpAuthority();
+    }
     void BumpAuthority(){if(authorityRevision_!=(std::numeric_limits<uint64_t>::max)())++authorityRevision_;}
     void Clear(){BumpAuthority();ip_=0;ipText_.clear();nonce_.clear();epoch_.clear();start_=deadline_=0;}
     uint32_t ip_=0;
     uint64_t start_=0,deadline_=0,authorityRevision_=0;
     std::string ipText_,nonce_,epoch_;
-    std::unordered_set<std::string> used_,usedEpochs_;
+    std::unordered_set<std::string> used_,usedEpochs_,handoffIds_;
 };
 }

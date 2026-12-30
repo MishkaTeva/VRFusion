@@ -43,6 +43,7 @@
 
 #include "haptic_output.h"
 #include "input_publish_retry.h"
+#include "gamepad_input_owner.h"
 #include "floor_geometry.h"
 #include "fbt_calibration.h"
 #include "kinect_body_selection.h"
@@ -5173,7 +5174,7 @@ static void RetireGamepadInputs() {
 static void GamepadThread() {
     vrfusion::MotorOutput motorOutput;
     vrfusion::HapticArbiter hapticArbiter;
-    vrfusion::PadRouteInputGate inputGate;
+    vrfusion::GamepadInputOwner inputGate;
     int lastSlot = -1;
     uint64_t lastRequestGeneration;
     {std::lock_guard<std::mutex> lock(g_padRouteMutex);lastRequestGeneration=g_padRoute.BeginPoll().generation;}
@@ -5280,15 +5281,18 @@ static void GamepadThread() {
         // game input, even if a rescan found the same numeric slot immediately.
         // One mapping snapshot governs the neutral proof and both publications.
         const PadMapping mapping=ReadPadMapping();
-        if(inputGate.Begin(foundSlot>=0,requestChanged||observedLoss,needsEpoch)) {
+        const auto physical=ReadPhysicalPadInput(state);
+        // No live menu/action contract or selected keymap exists yet. Keep
+        // this production path explicitly OFF; the seam cannot be enabled
+        // by any device command or saved setting.
+        const auto ownership=inputGate.Begin(foundSlot>=0,requestChanged||observedLoss,
+            needsEpoch,false,routeStamp,physical,mapping);
+        if(ownership.publishGame) {
             PublishGamepadInputs(state,foundSlot,false,&mapping);
         } else {
             const XINPUT_STATE neutral{};
-            const auto physical=ReadPhysicalPadInput(state);
-            const bool mappedNeutral=vrfusion::MapPadInput(physical,mapping,true).Neutral()&&
-                vrfusion::MapPadInput(physical,mapping,false).Neutral();
             const bool published=PublishGamepadInputs(neutral,-1,false,&mapping);
-            inputGate.CompleteNeutral(mappedNeutral,published);
+            inputGate.CompleteNeutral(ownership.mappedNeutral,published);
         }
 
         // Never send a nonzero pulse in the observed-loss iteration, even

@@ -5,7 +5,94 @@ import java.util.Arrays;
 public final class AudioWireTest {
     static void check(boolean b,String m){if(!b)throw new AssertionError(m);}
     static void bad(byte[] bytes)throws Exception {try{AudioWire.read(new ByteArrayInputStream(bytes));throw new AssertionError("accepted invalid framing");}catch(IOException expected){}}
+    private static void waitFor(java.util.concurrent.CountDownLatch latch)throws Exception{
+        check(latch.await(3,java.util.concurrent.TimeUnit.SECONDS),"playback worker phase timed out");
+    }
+    private static void waitWorker(Thread worker)throws Exception{
+        worker.join(3000);check(!worker.isAlive(),"playback worker retirement timed out");
+    }
+    private static <T> AudioWire.PlaybackOwner.Lease<T> reserve(AudioWire.PlaybackOwner<T> owner){
+        return owner.reserve(new AudioWire.PlaybackOwner.BusyRetry(),()->0L);
+    }
+    private static void playbackOwnership()throws Exception{
+        final java.util.concurrent.CountDownLatch allocating=new java.util.concurrent.CountDownLatch(1),
+                allocated=new java.util.concurrent.CountDownLatch(1),writing=new java.util.concurrent.CountDownLatch(1),
+                wrote=new java.util.concurrent.CountDownLatch(1),retiring=new java.util.concurrent.CountDownLatch(1),
+                released=new java.util.concurrent.CountDownLatch(1);
+        final java.util.concurrent.atomic.AtomicReference<AudioWire.PlaybackOwner.Lease<Object>> old=new java.util.concurrent.atomic.AtomicReference<>();
+        final java.util.concurrent.atomic.AtomicReference<Throwable> error=new java.util.concurrent.atomic.AtomicReference<>();
+        final java.util.concurrent.atomic.AtomicInteger releases=new java.util.concurrent.atomic.AtomicInteger();
+        final Object handle=new Object();
+        AudioWire.PlaybackOwner<Object> owner=new AudioWire.PlaybackOwner<>(resource->{
+            check(resource==handle,"exact allocated playback handle");
+            releases.incrementAndGet();retiring.countDown();
+            try{waitFor(released);}catch(Exception e){throw new AssertionError(e);}
+        });
+        Thread worker=new Thread(()->{
+            try{
+                AudioWire.PlaybackOwner.Lease<Object> lease=reserve(owner);check(lease!=null,"first playback owner");old.set(lease);
+                check(lease.allocate(()->{allocating.countDown();try{waitFor(allocated);}catch(Exception e){throw new AssertionError(e);}return handle;})==handle,"retain returned handle");
+                writing.countDown();waitFor(wrote); // synthetic native write, may outlive socket close
+                check(lease.retire(),"same worker confirmed native release");
+                check(!lease.retire(),"duplicate retirement blocked");
+            }catch(Throwable failure){error.set(failure);}
+        });worker.setDaemon(true);worker.start();
+        waitFor(allocating);check(reserve(owner)==null,"startup already owns native slot");
+        check(!old.get().retire(),"foreign thread cannot retire in-flight allocation");
+        allocated.countDown();waitFor(writing);
+        check(reserve(owner)==null&&!old.get().retire(),"blocked old write still owns after logical revoke");
+        wrote.countDown();waitFor(retiring);check(reserve(owner)==null&&!old.get().retire(),"release in progress is not proof");
+        // A waiter sees busy, is preempted before its next reserve, and
+        // the old JNI release finishes after the budget. The fresh clock
+        // check inside reserve must reject even though now physically idle.
+        AudioWire.PlaybackOwner.BusyRetry deadline=new AudioWire.PlaybackOwner.BusyRetry();
+        java.util.concurrent.atomic.AtomicLong clock=new java.util.concurrent.atomic.AtomicLong(100);
+        check(owner.reserve(deadline,clock::get)==null&&!deadline.terminal(),"first busy observation");
+        clock.set(2099);check(owner.reserve(deadline,clock::get)==null&&!deadline.terminal(),"last eligible millisecond still busy");
+        java.util.concurrent.atomic.AtomicInteger reads=new java.util.concurrent.atomic.AtomicInteger();
+        check(owner.reserve(deadline,()->{
+            if(reads.getAndIncrement()==0){
+                // Preemption after an eligible clock sample, before slot lock:
+                // the old native release completes at the strict deadline.
+                clock.set(2100);released.countDown();
+                try{waitWorker(worker);}catch(Exception e){throw new AssertionError(e);}
+                return 2099;
+            }
+            return clock.get();
+        })==null&&deadline.terminal()&&reads.get()==2,"expired waiter retires empty acquired slot");
+        check(error.get()==null&&releases.get()==1,"exact worker release once; expired reservation never touched native resource");
+        clock.set(2099);check(owner.reserve(deadline,clock::get)==null,"rollback cannot revive expired acquisition");
+        deadline.reset();AudioWire.PlaybackOwner.Lease<Object> next=owner.reserve(deadline,clock::get);check(next!=null&&!old.get().retire(),"old lease cannot retire replacement ABA");
+        check(reserve(owner)==null&&next.retire(),"unallocated replacement may retire without native call");
+        check(releases.get()==1&&!owner.uncertain(),"empty reservation did not release another track");
+        // Validation/play failure after a returned handle still releases it.
+        java.util.concurrent.atomic.AtomicInteger partial=new java.util.concurrent.atomic.AtomicInteger();
+        AudioWire.PlaybackOwner<Object> candidate=new AudioWire.PlaybackOwner<>(resource->{check(resource==handle,"partial exact handle");partial.incrementAndGet();});
+        AudioWire.PlaybackOwner.Lease<Object> lease=reserve(candidate);
+        try{lease.allocate(()->handle);throw new IllegalStateException("synthetic validation failure");}
+        catch(IllegalStateException expected){}finally{check(lease.retire(),"partial resource retired");}
+        AudioWire.PlaybackOwner.Lease<Object> afterPartial=reserve(candidate);
+        check(partial.get()==1&&afterPartial!=null&&afterPartial.retire(),"partial release allows later explicit playback");
+        AudioWire.PlaybackOwner<Object> noHandle=new AudioWire.PlaybackOwner<>(resource->{throw new AssertionError("no handle release");});
+        AudioWire.PlaybackOwner.Lease<Object> absent=reserve(noHandle);
+        try{absent.allocate(()->{throw new IllegalArgumentException("allocation failed before returning handle");});throw new AssertionError("expected failure");}
+        catch(IllegalArgumentException expected){}finally{check(absent.retire(),"no returned handle");}
+        AudioWire.PlaybackOwner.Lease<Object> afterAbsent=reserve(noHandle);
+        check(afterAbsent!=null&&afterAbsent.retire(),"allocation refusal can be retried only by caller");
+        AudioWire.PlaybackOwner<Object> quarantine=new AudioWire.PlaybackOwner<>(resource->{throw new IllegalStateException("uncertain release");});
+        AudioWire.PlaybackOwner.Lease<Object> uncertain=reserve(quarantine);uncertain.allocate(()->handle);
+        check(!uncertain.retire()&&quarantine.uncertain()&&reserve(quarantine)==null,"uncertain release quarantines process");
+        AudioWire.PlaybackOwner<Object> fatal=new AudioWire.PlaybackOwner<>(resource->{throw new AssertionError("fatal release");});
+        AudioWire.PlaybackOwner.Lease<Object> fatalLease=reserve(fatal);fatalLease.allocate(()->handle);
+        try{fatalLease.retire();throw new IllegalStateException("fatal swallowed");}catch(AssertionError expected){}
+        check(fatal.uncertain()&&reserve(fatal)==null,"fatal release also quarantines");
+        AudioWire.PlaybackOwner.BusyRetry retry=new AudioWire.PlaybackOwner.BusyRetry();
+        check(retry.retry(100)&&retry.retry(2099)&&!retry.retry(2100)&&!retry.retry(100),"strict bounded retry, never revive after expiry");
+        retry.reset();check(retry.retry(50)&&retry.retry(60)&&!retry.retry(59)&&!retry.retry(61),"clock rollback above initial tick also retires retry");
+        retry.reset();check(retry.retry(0),"new explicit generation resets retry");
+    }
     public static void main(String[] args)throws Exception {
+        playbackOwnership();
         byte[] tone=new byte[1920]; // synthetic stereo PCM impulse pattern, no recorded audio
         for(int i=0;i<tone.length;i++)tone[i]=(byte)(i&255);
         ByteArrayOutputStream out=new ByteArrayOutputStream();

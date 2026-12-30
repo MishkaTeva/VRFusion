@@ -177,12 +177,9 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     private boolean autoRecenterOnVideo = true;
     private long lastTapTime = 0;
 
-    // Anti-OLED Burn-in Protection
-    private static final int[][] ORBIT_OFFSETS = {
-        {0, 0}, {2, 1}, {1, 2}, {-1, 2}, {-2, 0}, {-1, -2}, {1, -2}, {2, -1}
-    };
-    private int orbitIndex = 0;
-    private long lastOrbitShiftTime = 0;
+    // Anti-OLED Burn-in Protection (bounded +/-2 px orbit on static eye info boxes only)
+    private boolean hudOrbitEnabled = true;
+    private final HudOrbitPolicy hudOrbit = new HudOrbitPolicy();
     private long videoActiveStartTime = 0;
     private long hudHideTime = 0;
     // Explicit, Activity-local opt-in. Quiet rotation never means off-head.
@@ -1013,19 +1010,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             }
         }
 
-        // 1. Anti-OLED Pixel Orbiting: Shift static HUD by +/- 2 pixels every 25 seconds
-        if (isHudVisible && now - lastOrbitShiftTime > 25000) {
-            orbitIndex = (orbitIndex + 1) % ORBIT_OFFSETS.length;
-            if (leftEyeInfoBox != null) {
-                leftEyeInfoBox.setTranslationX(ORBIT_OFFSETS[orbitIndex][0]);
-                leftEyeInfoBox.setTranslationY(ORBIT_OFFSETS[orbitIndex][1]);
-            }
-            if (rightEyeInfoBox != null) {
-                rightEyeInfoBox.setTranslationX(ORBIT_OFFSETS[orbitIndex][0]);
-                rightEyeInfoBox.setTranslationY(ORBIT_OFFSETS[orbitIndex][1]);
-            }
-            lastOrbitShiftTime = now;
-        }
+        // 1. Anti-OLED Pixel Orbiting: bounded +/-2 px shift on static eye info boxes only
+        applyHudOrbitOffset(hudOrbit.update(hudOrbitEnabled, isHudVisible, hudOrbitAllowed(), now));
 
         // 2. Anti-OLED Auto-Hide HUD on active video. Brightness is reconciled
         // once after the stillness policy so receiving video cannot override intentional dimming.
@@ -1322,10 +1308,35 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         else window.clearFlags(flag);
     }
 
+    private boolean hudOrbitAllowed() {
+        return hudOrbitEnabled && isAlive(this) && videoResumed && hasWindowFocus()
+                && settingsDialog == null && cameraDialog == null;
+    }
+
+    private void applyHudOrbitOffset(HudOrbitPolicy.Offset offset) {
+        if (leftEyeInfoBox != null
+                && (leftEyeInfoBox.getTranslationX() != offset.x
+                || leftEyeInfoBox.getTranslationY() != offset.y)) {
+            leftEyeInfoBox.setTranslationX(offset.x);
+            leftEyeInfoBox.setTranslationY(offset.y);
+        }
+        if (rightEyeInfoBox != null
+                && (rightEyeInfoBox.getTranslationX() != offset.x
+                || rightEyeInfoBox.getTranslationY() != offset.y)) {
+            rightEyeInfoBox.setTranslationX(offset.x);
+            rightEyeInfoBox.setTranslationY(offset.y);
+        }
+    }
+
+    private void resetHudOrbit(HudOrbitPolicy.Reason reason) {
+        applyHudOrbitOffset(hudOrbit.reset(reason));
+    }
+
     private void setHudVisibility(boolean visible) {
         wakeStillnessDimmer();
         clearVideoOutputNotice();
         isHudVisible = visible;
+        if (!visible) resetHudOrbit(HudOrbitPolicy.Reason.RESET_HIDDEN);
         if (stereoContainer != null) stereoContainer.setVisibility(visible ? View.VISIBLE : View.GONE);
         if (controlViewport != null) controlViewport.setVisibility(visible ? View.VISIBLE : View.GONE);
         if (visible) {
@@ -1381,6 +1392,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     @Override
     public void surfaceCreated(SurfaceHolder holder) {
         if (holder != surfaceView.getHolder()) return;
+        resetHudOrbit(HudOrbitPolicy.Reason.RESET_REVOKED);
         if(settingsPanel!=null)settingsPanel.clearPowerDecoderObservation();
         retireCableTurn();
         wakeStillnessDimmer();
@@ -1410,6 +1422,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     @Override
     public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {
         if (holder == videoHolder) {
+            resetHudOrbit(HudOrbitPolicy.Reason.RESET_REVOKED);
             if(settingsPanel!=null)settingsPanel.clearPowerDecoderObservation();
             retireCableTurn();
             wakeStillnessDimmer();
@@ -1424,6 +1437,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     @Override
     public void surfaceDestroyed(SurfaceHolder holder) {
         if (holder != videoHolder) return;
+        resetHudOrbit(HudOrbitPolicy.Reason.RESET_REVOKED);
         if(settingsPanel!=null)settingsPanel.clearPowerDecoderObservation();
         retireCableTurn();
         wakeStillnessDimmer();
@@ -1442,6 +1456,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
                 !renderSurface.isValid() || (videoWorker != null && !videoWorker.stopped())) return;
         retireCableTurn();
         clearStillnessDimmer();
+        resetHudOrbit(HudOrbitPolicy.Reason.RESET_REVOKED);
         clearVideoOutputNotice();
         cancelLocalCodecAdvertisement();
         cancelGyroRestDiagnostic();
@@ -1457,6 +1472,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         if(settingsPanel!=null)settingsPanel.clearPowerDecoderObservation();
         retireCableTurn();
         clearStillnessDimmer();
+        resetHudOrbit(HudOrbitPolicy.Reason.RESET_REVOKED);
         clearVideoOutputNotice();
         cancelLocalCodecAdvertisement();
         cancelGyroRestDiagnostic();
@@ -3437,6 +3453,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         setKeepScreenAwake(false);
         retireCableTurn();
         clearStillnessDimmer();
+        resetHudOrbit(HudOrbitPolicy.Reason.RESET_DISALLOWED);
         syncBrightness(false);
         clearVideoOutputNotice();
         cancelLocalCodecAdvertisement();
@@ -3456,6 +3473,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         ensureDiscovery(); // handles an overlapping visible Activity returning to the foreground
         videoResumed = true;
         clearStillnessDimmer();
+        resetHudOrbit(HudOrbitPolicy.Reason.RESET_REVOKED);
         startVideoReceiver();
         applyDisplaySettings();
         syncBrightness(receivingVideo(SystemClock.elapsedRealtime()));
@@ -3470,7 +3488,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     @Override
     public void onWindowFocusChanged(boolean hasWindowFocus) {
         super.onWindowFocusChanged(hasWindowFocus);
-        if (!hasWindowFocus) { clearVideoOutputNotice(); wakeStillnessDimmer(); }
+        if (!hasWindowFocus) { clearVideoOutputNotice(); wakeStillnessDimmer(); resetHudOrbit(HudOrbitPolicy.Reason.RESET_DISALLOWED); }
         reconcileKeepScreenAwake();
     }
 
@@ -3481,6 +3499,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         setKeepScreenAwake(false);
         retireCableTurn();
         clearStillnessDimmer();
+        resetHudOrbit(HudOrbitPolicy.Reason.RESET_DISALLOWED);
         clearVideoOutputNotice();
         cancelLocalCodecAdvertisement();
         cancelGyroRestDiagnostic();
@@ -3504,6 +3523,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         setKeepScreenAwake(false);
         retireCableTurn();
         clearStillnessDimmer();
+        resetHudOrbit(HudOrbitPolicy.Reason.RESET_REVOKED);
         clearVideoOutputNotice();
         cancelLocalCodecAdvertisement();
         cancelGyroRestDiagnostic();

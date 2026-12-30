@@ -44,6 +44,23 @@ int main(int argc,char**argv){
  std::vector<uint8_t> v;nal(v,35);nal(v,32);nal(v,33);nal(v,34);nal(v,19,true);assert(valid(v,true));assert(valid(v,false));
  auto extra=v;nal(extra,19,false);assert(valid(extra,true));nal(extra,19,true);assert(!valid(extra,true));
  std::vector<uint8_t> pframe;nal(pframe,1,true);assert(valid(pframe,false));assert(!valid(pframe,true));
+ // Native HEVC output represents a single Annex-B picture. Even on
+ // ordinary AUs, an IDR cannot contain non-IDR slices (or vice versa).
+ auto mixedIdrThenP=v;nal(mixedIdrThenP,1,false);assert(!valid(mixedIdrThenP,false));assert(!valid(mixedIdrThenP,true));
+ auto mixedPThenIdr=pframe;nal(mixedPThenIdr,19,false);assert(!valid(mixedPThenIdr,false));assert(!valid(mixedPThenIdr,true));
+ // IDR_W_RADL and IDR_N_LP are distinct picture-level NAL types.
+ auto mixedIdrTypes=v;nal(mixedIdrTypes,20,false);assert(!valid(mixedIdrTypes,false));assert(!valid(mixedIdrTypes,true));
+ std::vector<uint8_t> idr20;nal(idr20,32);nal(idr20,33);nal(idr20,34);nal(idr20,20,true);nal(idr20,20,false);assert(valid(idr20,true));assert(valid(idr20,false));
+ auto ordinaryMulti=pframe;nal(ordinaryMulti,1,false);assert(valid(ordinaryMulti,false));
+ auto mixedOrdinaryTypes=pframe;nal(mixedOrdinaryTypes,0,false);assert(!valid(mixedOrdinaryTypes,false));
+ // Structural oracle for defined VCL types, not full RBSP validation:
+ // only matching VCL type is allowed; non-VCL NALs remain independent.
+ const unsigned definedTypes[]={0,1,2,3,4,5,6,7,8,9,16,17,18,19,20,21};
+ for(unsigned t:definedTypes)for(unsigned u:definedTypes){
+  std::vector<uint8_t> pair;nal(pair,35);nal(pair,32);nal(pair,33);nal(pair,34);nal(pair,t,true);nal(pair,u,false);nal(pair,40);
+  assert(valid(pair,false)==(t==u));
+  assert(valid(pair,true)==(t==u&&(t==19||t==20)));
+ }
  std::vector<uint8_t> missing;nal(missing,32);nal(missing,33);nal(missing,19,true);assert(!valid(missing,true));
  std::vector<uint8_t> late;nal(late,19,true);nal(late,32);nal(late,33);nal(late,34);assert(!valid(late,true));
  std::vector<uint8_t> broken;nal(broken,1,false);assert(!valid(broken,false));

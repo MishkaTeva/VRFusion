@@ -49,6 +49,7 @@ public:
             return {};
         }
         std::string oldEpoch(session_.Epoch());
+        if(!session_.ReserveHandoff(candidate.nonce,candidate.epoch)) return {};
         candidate_=std::move(candidate);
         oldIp_=session_.Ip();
         oldEpoch_=std::move(oldEpoch);
@@ -71,8 +72,7 @@ public:
                       std::is_same_v<std::invoke_result_t<Reset&,uint64_t>,bool>,
                       "reset must be nonthrowing and return actual bool success");
         if(!Tick(now)||generation!=generation_||phase_!=Phase::Prepared) return false;
-        if(!LiveCandidate(now)||!session_.CanUseNewNonce(candidate_->nonce)||
-           !session_.CanUseNewEpoch(candidate_->epoch)||!session_.Allows(session_.Ip(),now)||
+        if(!LiveCandidate(now)||!session_.Allows(session_.Ip(),now)||
            session_.Ip()!=oldIp_||session_.Epoch()!=oldEpoch_||!session_.Unbind(exactOldNonce,now)) {
             Clear();
             return false;
@@ -119,17 +119,15 @@ public:
             Clear();
             return false;
         }
-        bool changed=false;
         bool bound=false;
         try {
-            bound=session_.Bind(candidate_->ip,candidate_->nonce,now,changed,candidate_->epoch);
+            bound=session_.CommitHandoff(candidate_->ip,candidate_->nonce,candidate_->epoch,now);
         } catch (...) {
-            // ImuSession stages its potentially throwing copies before
-            // publishing a lease. Its optional epoch allocation fails empty.
+            // All throwing copies precede publication, including the epoch.
             Clear();
             return false;
         }
-        const bool valid=bound&&changed&&session_.Epoch()==candidate_->epoch;
+        const bool valid=bound&&session_.Epoch()==candidate_->epoch;
         if(bound&&!valid) session_.Unbind(candidate_->nonce,now);
         const auto boundRevision=session_.AuthorityRevision();
         const bool resetOk=!bound||RunReset(reset,now);

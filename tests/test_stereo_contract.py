@@ -255,6 +255,34 @@ class HudContractTest(unittest.TestCase):
         self.assertIn("connected&&!mute.muted()&&audio.playing()",status)
         self.assertIn('";AUDIO_MUTED="+(mute.muted()?1:0)',status)
 
+    def test_playback_native_owner_outlives_socket_and_exact_write_worker(self):
+        # Static wiring only; real AudioTrack is not opened by these tests.
+        audio=source(ANDROID.with_name("AudioDuplex.java"))
+        compact=re.sub(r"\s+","",audio)
+        self.assertIn("privatestaticfinalAudioWire.PlaybackOwner<AudioTrack>PLAYBACK=newAudioWire.PlaybackOwner<>(AudioTrack::release);",compact)
+        create=java_block(audio,r"\bcreateTrack\(AudioWire.PlaybackOwner.Lease<AudioTrack> owner,long epoch\)")
+        self.assertIn("if(!playbackCurrent(epoch))returnnull;returnowner.allocate(b::build);",create)
+        self.assertNotIn(".release()",create)
+        loop=java_block(audio,r"\bplayLoop\(Object\s+muteEpoch\)")
+        self.assertLess(loop.index("trackOwner=PLAYBACK.reserve(busyRetry,SystemClock::elapsedRealtime);"),loop.index("track=createTrack(trackOwner,trackEpoch);"))
+        self.assertNotIn("busyRetry.retry(",loop)
+        wire=source(ANDROID.with_name("AudioWire.java"))
+        reserve=java_block(wire,r"Lease<T> reserve\(BusyRetry budget,java.util.function.LongSupplier clock\)")
+        self.assertLess(reserve.index("budget.retry(clock.getAsLong())"),reserve.index("Lease<T>lease=reserveSlot();"))
+        self.assertLess(reserve.index("Lease<T>lease=reserveSlot();"),reserve.index("accepted=budget.retry(clock.getAsLong());"))
+        self.assertIn("finally{if(!accepted)lease.retire();}",reserve)
+        slot=java_block(wire,r"private synchronized Lease<T> reserveSlot\(\)")
+        self.assertIn("if(uncertain||active!=null)returnnull;",slot)
+        self.assertNotIn("clock",slot)
+        self.assertLess(loop.index("track=createTrack(trackOwner,trackEpoch);"),loop.index("track.getState()"))
+        self.assertIn("if(!playbackCurrent(trackEpoch))continue;track.play();keep=playbackCurrent(trackEpoch);",loop)
+        self.assertIn("finally{fade.reset();playbackFailed();retirePlayback(trackOwner);}",loop)
+        self.assertNotIn("track.release()",loop)
+        self.assertNotIn("AudioRecord",create+loop)
+        close=java_block(audio,r"public synchronized void close\(\)")
+        self.assertNotIn("retirePlayback",close) # socket close revokes, cannot release worker handle
+        self.assertNotIn("PLAYBACK.reserve",close)
+
     def test_video_divider_and_hud_are_siblings(self):
         layout = self.method("buildStereoVRUI")
         self.assertIn("surfaceView=newSurfaceView(", layout)
@@ -263,15 +291,34 @@ class HudContractTest(unittest.TestCase):
             self.assertEqual(re.findall(rf"(\w+)\.addView\({child}[,)]", layout), ["root"])
 
     def test_orbit_moves_only_info_boxes(self):
-        orbit = java_block(self.hud, r"if\(isHudVisible&&now-lastOrbitShiftTime>[^)]+\)")
-        self.assertCountEqual(
-            re.findall(r"(\w+)\.setTranslation([XY])\(ORBIT_OFFSETS\[orbitIndex\]\[(\d)\]\);", orbit),
-            [(eye + "EyeInfoBox", axis, index)
-             for eye in ("left", "right") for axis, index in (("X", "0"), ("Y", "1"))],
+        self.assertIn(
+            "applyHudOrbitOffset(hudOrbit.update(hudOrbitEnabled,isHudVisible,hudOrbitAllowed(),now));",
+            self.hud,
         )
-        self.assertEqual(orbit.count("setTranslation"), 4)
-        self.assertNotRegex(orbit, r"surfaceView|centerDivider|stereoContainer|controlViewport|"
-                                  r"applyDisplaySettings|LayoutParams|StereoGeometry|[Ee]yeShift")
+        apply_body = self.method("applyHudOrbitOffset")
+        self.assertCountEqual(
+            re.findall(r"(\w+)\.setTranslation([XY])\(offset\.([xy])\);", apply_body),
+            [(eye + "EyeInfoBox", axis, field)
+             for eye in ("left", "right") for axis, field in (("X", "x"), ("Y", "y"))],
+        )
+        self.assertEqual(apply_body.count("setTranslation"), 4)
+        self.assertEqual(self.java.count("hudOrbit.update("), 1)
+        self.assertEqual(len(re.findall(r"(?:left|right)EyeInfoBox\.setTranslation", self.java)), 4)
+        reset_body = self.method("resetHudOrbit")
+        self.assertIn("applyHudOrbitOffset(hudOrbit.reset(reason));", reset_body)
+        allowed_body = self.method("hudOrbitAllowed")
+        for guard in ("hudOrbitEnabled", "isAlive(this)", "videoResumed",
+                      "hasWindowFocus()", "settingsDialog==null", "cameraDialog==null"):
+            self.assertIn(guard, allowed_body)
+        for body in (apply_body, reset_body, allowed_body):
+            self.assertNotRegex(body, r"surfaceView|centerDivider|stereoContainer|controlViewport|"
+                                      r"applyDisplaySettings|LayoutParams|StereoGeometry|[Ee]yeShift")
+        self.assertIn("if(!visible)resetHudOrbit(HudOrbitPolicy.Reason.RESET_HIDDEN);",
+                      self.method("setHudVisibility"))
+        for name in ("surfaceCreated", "surfaceChanged", "surfaceDestroyed",
+                     "startVideoReceiver", "stopVideoReceiver",
+                     "onPause", "onStop", "onResume", "onDestroy"):
+            self.assertRegex(self.method(name), r"resetHudOrbit\(HudOrbitPolicy\.Reason\.", name)
 
     def test_auto_hide_is_video_only_and_dialog_safe(self):
         hide = java_block(self.hud, r"if\(hasVideo&&settingsDialog==null&&cameraDialog==null"
@@ -361,7 +408,7 @@ class HudContractTest(unittest.TestCase):
                      "onPause", "onStop", "onDestroy"):
             self.assertIn("clearVideoOutputNotice()", self.method(name), name)
         compact = re.sub(r"\s+", "", self.java)
-        self.assertIn("if(!hasWindowFocus){clearVideoOutputNotice();wakeStillnessDimmer();}", compact)
+        self.assertIn("if(!hasWindowFocus){clearVideoOutputNotice();wakeStillnessDimmer();resetHudOrbit(HudOrbitPolicy.Reason.RESET_DISALLOWED);}", compact)
         self.assertIn("activity.noticeUntil=SystemClock.elapsedRealtime()+2500;activity.clearVideoOutputNotice();", compact)
         self.assertIn("activity.stopVideoReceiver()", self.method("pcSessionVideoStopped"))
         worker = source(ANDROID.with_name("VideoWorker.java"))
@@ -871,7 +918,7 @@ class HudContractTest(unittest.TestCase):
         self.assertTrue(dispatch.endswith("returnsuper.dispatchTouchEvent(event);"))
         self.assertIn("brightness.setDimmed(false)", self.method("clearStillnessDimmer"))
         compact = re.sub(r"\s+", "", self.java)
-        self.assertIn("if(!hasWindowFocus){clearVideoOutputNotice();wakeStillnessDimmer();}", compact)
+        self.assertIn("if(!hasWindowFocus){clearVideoOutputNotice();wakeStillnessDimmer();resetHudOrbit(HudOrbitPolicy.Reason.RESET_DISALLOWED);}", compact)
         self.assertIn("activity.clearVideoOutputNotice();activity.wakeStillnessDimmer();", compact)
         service = source(ANDROID.with_name("VRFusionService.java"))
         self.assertEqual(service.count("rotationSource.acceptPose("), 1)

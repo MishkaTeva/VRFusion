@@ -43,6 +43,7 @@ mod kinect_diag;
 mod pad_route;
 mod stick_calibration;
 mod stage_telemetry;
+mod adaptive_advice;
 mod decoder_activity;
 mod diagnostic;
 mod diagnostic_snapshot;
@@ -1182,6 +1183,7 @@ struct VRFusionApp {
     owned_stages:Option<stage_telemetry::Session>,
     owned_decoder:Option<decoder_activity::Owner<phone_hdr::PhoneKey>>,
     diagnostic_history:diagnostic_snapshot::PcHistory,
+    adaptive_advice:adaptive_advice::Card,
     stopping: Option<Receiver<Outcome>>,
     session_outcome: Option<Outcome>,
     retry_stop_after_start: bool,
@@ -1351,6 +1353,7 @@ impl VRFusionApp {
             owned_stages:None,
             owned_decoder:None,
             diagnostic_history:diagnostic_snapshot::PcHistory::default(),
+            adaptive_advice:adaptive_advice::Card::default(),
             stopping: None,
             session_outcome: None,
             retry_stop_after_start: false,
@@ -3406,6 +3409,7 @@ impl VRFusionApp {
             st.last_log = Some(Notice::Message(Text::CommandQueueFull));
         }
         let closing=ctx.input(|i|i.viewport().close_requested());
+        if closing || self.preview || self.tab!=Tab::Dashboard { self.adaptive_advice.hide(); }
         let appkey_allowed=!closing&&!self.preview&&self.tab==Tab::Optics&&ctx.input(|i|i.focused)
             &&self.pending_start_save.is_none()&&self.starting.is_none()&&self.stopping.is_none()
             &&!self.retry_stop_after_start&&!self.update_probe.installing();
@@ -3880,6 +3884,14 @@ impl VRFusionApp {
                 match self.tab {
                     Tab::Dashboard => {
                         self.start_troubleshooting(ui,en,closing);
+                        let (at,route,driver)=self.pc_history_context();
+                        let native=driver.and_then(|sample|sample.fresh_pc_observation_at(at,None))
+                            .is_some_and(|sample|sample.path==Some(telemetry::FrameDeliveryPath::NativeGpu));
+                        Self::metric_card(ui,Text::AdviceTitle.get(en),|ui|{
+                            let _=self.adaptive_advice.ui(ui,en,!self.preview&&!closing,
+                                self.owned_stages.as_ref(),route,native);
+                        });
+                        ui.add_space(6.0);
                         Self::responsive_columns(ui, page_width, 850.0, |ui, column| {
                             if column == 0 {
                                 Self::metric_card(ui, Text::Devices.get(en), |ui| {
@@ -4004,7 +4016,7 @@ impl VRFusionApp {
                                         let value=if vram.pressure==stage_telemetry::VramPressure::Unknown{label.into()}
                                             else{format!("{label} ({:.1}% / -{:.1}%)",vram.usage_pm as f64/10.0,vram.shrink_pm as f64/10.0)};
                                         Self::metric(ui,if en{"GPU VRAM pressure (advisory)"}else{"Давление VRAM GPU (совет)"},value,tone);
-                                        if vram.suggest_lower_scale{
+                                        if vram.suggest_lower_scale && !self.adaptive_advice.enabled(){
                                             Self::help(ui,if en{"High VRAM pressure: consider lowering render scale before blaming Wi-Fi."}else{"Высокое давление VRAM: сначала проверь масштаб рендера, прежде чем винить Wi-Fi."});
                                         }
                                     }else{
@@ -7284,6 +7296,7 @@ mod tests {
             owned_stages:None,
             owned_decoder:None,
             diagnostic_history:diagnostic_snapshot::PcHistory::default(),
+            adaptive_advice:adaptive_advice::Card::default(),
             stopping: None,
             session_outcome: None,
             retry_stop_after_start: false,

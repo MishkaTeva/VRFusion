@@ -1,301 +1,328 @@
-# VRFusion 🥽
+# VRFusion
 
-[![Release](https://img.shields.io/github/v/release/MishkaTeva/VRFusion?color=00e676&label=Release&logo=github)](https://github.com/MishkaTeva/VRFusion/releases/latest)
-[![SteamVR](https://img.shields.io/badge/SteamVR-2.x%20Ready-0070BA?logo=steam)](https://store.steampowered.com/app/250820/SteamVR/)
-[![Display](https://img.shields.io/badge/Display-Adaptive%20FPS-76B900?logo=nvidia)](https://github.com/MishkaTeva/VRFusion)
-[![Tracking](https://img.shields.io/badge/FBT-Xbox%20360%20Kinect-107C41?logo=xbox)](https://github.com/MishkaTeva/VRFusion)
-[![Client](https://img.shields.io/badge/Client-Android%20APK-3DDC84?logo=android)](https://github.com/MishkaTeva/VRFusion/releases/latest)
-[![Driver](https://img.shields.io/badge/Driver-C%2B%2B17%20OpenVR-00599C?logo=c%2B%2B)](https://github.com/MishkaTeva/VRFusion)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![CI](https://github.com/MishkaTeva/VRFusion/actions/workflows/ci.yml/badge.svg)](https://github.com/MishkaTeva/VRFusion/actions)
+[![Releases](https://img.shields.io/github/v/release/MishkaTeva/VRFusion?label=release)](https://github.com/MishkaTeva/VRFusion/releases)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-**High-performance DIY SteamVR System: Adaptive NVENC Stereo Streaming up to 120 FPS, Android HMD, Xbox 360 Kinect Full Body Tracking (FBT) & Unified Control Center.**
+**DIY SteamVR headset with an Android phone, adaptive stereo video, optional Kinect full-body tracking, and a native Windows Control Center.**
 
-*Единая высокопроизводительная VR-система с адаптивным видеопотоком до 120 FPS на базе смартфона (Samsung Galaxy S21 FE), нативного драйвера SteamVR и трекинга тела через Xbox 360 Kinect.*
+VRFusion turns a compatible Android phone in a VR viewer into a SteamVR display and orientation sensor. A Windows OpenVR driver presents two square eye images, an NVIDIA encoder streams them to the phone, and an Xbox 360 Kinect can provide body and positional tracking. This is a DIY system, not a certified VR headset.
 
----
+**VR-система для SteamVR на базе Android-смартфона:** адаптивная стереотрансляция, отслеживание ориентации, опциональный трекинг тела через Kinect Xbox 360 и нативный центр управления Windows.
 
-## 🇬🇧 English Quick Start & Features
-
-- **Hardware:** Android phone with a MediaCodec decoder supporting the selected H.264/HEVC resolution and frame rate (AMOLED 90/120Hz recommended), NVIDIA GPU (NVENC), optional Xbox 360 Kinect for Full Body Tracking (8 trackers) + XInput gamepad for VR controllers.
-- **Language:** Auto-detects Windows/Android OS locale (`EN` / `RU`) with instant **`🌐 EN | RU`** toggle in the Control Center header.
-- **Key Features:**
-  - **Direct SteamVR Virtual Display** (recommended `1080×1080` render target per eye, `1080×1080` output viewport per eye, one `2160×1080` side-by-side stereo frame at up to 120 FPS via Named Pipe → NVENC `H.264`/`HEVC` → phone `MediaCodec` over USB or Wi-Fi).
-  - **Color modes:** HEVC Main10 SDR, SDR-to-HDR10 and HLG conversion, and experimental HDR10+ with sampled per-picture dynamic metadata (native GPU up to 120 FPS, raw fallback up to 60 FPS; see [HDR10+ helper](tools/hdr10plus/README.md)). The SteamVR source remains SDR; no native game HDR capture is implemented. An optional native GPU path supports SDR10, SDR-derived HDR10 PQ, HLG and experimental HDR10+. An additional native-only [Dolby Vision P8.1 experiment](tools/dolby_vision/README.md) generates actual sampled luminance-driven RPUs for SDR-derived PQ, with 466/466 and 243/243 valid RPUs at synthetic 120/60 FPS. This is not a certified Dolby encoder, and no compatible-phone rendering has been demonstrated. Its selectable mode is gated by explicit handset display/decoder and local sender capabilities; it is unavailable on the tested Redmi 11 Pro and Samsung S21 FE, whose actual launcher runs refused P8.1 before SteamVR startup (exit 1, saved config unchanged). The explicit HDR10+ Android mode requires a new client that acknowledges complete access-unit processing (`HDR10PLUS_AU=1;HDR10PLUS_REQUESTED=1`) after `CODEC HEVC_HDR10PLUS`; the acknowledgement indicates next-peer intent, not successful decoding. Its PTS-correlated output metadata counters are diagnostic. A subsequent Samsung hardware decoder live test confirmed changing 49-byte `hdr10-plus-info` output metadata with 406 PTS matches and zero unmatched inputs, and one output format log; this proves decoder-level metadata delivery, not physical panel tone mapping.
-  - **Native GPU HEVC/H.264 and Main10 fast path (pilot):** on supported Windows D3D11/NVIDIA hardware, shared GPU textures feed NVENC directly without CPU raw-frame readback. The launcher selects it for ordinary SDR HEVC or H.264 from the nominal 120 FPS native source with confirmed display refresh and any valid 1–120 FPS target, including fractional values, no greater than the actual display refresh. HEVC remains the helper default. Native H.264 requires both the exact helper capability reply `GPU_NATIVE_CAPS:H264=1;HEVC=1` and confirmed `H264_DECODE=1` on the selected phone, and is launched with `--codec h264`; older or unknown H.264 capability telemetry uses FFmpeg. An explicit negative SDR decoder flag rejects the unsupported mode without altering the saved profile. Native HEVC Main10 modes require the exact helper reply `GPU_NATIVE_10BIT_CAPS:SDR10=1;HDR10=1;HLG=1` from `--native10-capabilities`, and the corresponding phone Main10/display capability confirmation; `--hdr sdr10`, `--hdr hdr10`, and `--hdr hlg` perform GPU RGBA8-to-P010 conversion. These three modes passed synthetic GPU/TCP verification at 120 FPS and launcher mock tests, followed by a live Samsung sequential standby/reconnect check for SDR10, HDR10 and HLG. Physical panel tone mapping is not measured. In ordinary compatible color modes, an incompatible native path, missing helper or failure uses the existing raw/FFmpeg pipeline in the same color mode; experimental P8.1 instead stops without a fallback. Experimental native HDR10+ requires `GPU_NATIVE_HDR10PLUS_CAPS:HDR10PLUS=1` from `--native-hdr10plus-capabilities`, verified phone capabilities and explicit HDR10+ intent acknowledgement. It uses `--hdr hdr10plus` with GPU PQ conversion and sampled metadata; the raw fallback remains capped at 60 FPS. The native synthetic 120 FPS run produced 464 valid pictures (1 skip, 0 ring drops), each with an exact 49-byte dynamic metadata payload; encode+statistics+local TCP send averaged 1.465 ms (p95 1.798 ms). A subsequent live Samsung native HDR10+ test at 120 Hz/50 Mbps confirmed source cadence 113–120 FPS steady, latest Android samples submitted up to 236/2s (~118 FPS), 936 matched decoded frames, zero unmatched/metadata-less inputs and zero AU losses/skips, changing 49-byte output metadata. Startup timing recorded 602 frames, 115 reprojections, zero drops; this is not perfect 120 FPS or physical-panel validation. Synthetic TCP transfer was validated for both codecs at 120 and 60 FPS, including green/black/blue epochs and IDR refresh; other rates require their own live validation. See [native consumer build and protocol](tools/native_nvenc/README.md).
-  - **Selected-phone codec capability survey:** Android 10+ reports hardware SDR Surface decode support (`H264_DECODE`, `HEVC_DECODE`) for the actual 2160×1080 stream and separate `H264_4K_DECODE` / `HEVC_4K_DECODE` flags for 3840×2160. The associated `*_2160X1080_MAX_FPS` and `*_4K_MAX_FPS` values are advertised format limits, not sustainable measured throughput. Unknown fields are omitted; Main10/HDR gates are verified independently. The selected Redmi 11 Pro reported both SDR stream flags positive, HEVC configuration limited to 2560×1440, and both 4K flags negative; the tested Samsung and Note8 advertised both 4K flags positive (Note8 theoretical limit ~30.22 FPS), but 4K playback was not tested. Note8 also reports Main10 SDR and no HDR display support; the connected Redmi 11 Pro (120 Hz, H.264 and HEVC/Main10 advertised) reports only Dolby Vision for the display (type 1) and `DV_HW_DECODE=0`, i.e. no advertised regular hardware DV decoder from its Android API, not a physical-panel playback claim.
-  - **Adaptive video frame rate:** Follows the phone’s actual active refresh rate during a VR session without overriding battery saver or restarting SteamVR. The configured FPS is a ceiling, not a forced display mode.
-  - **6DoF / Sensor Fusion:** Phone `GAME_ROTATION_VECTOR` + real `TYPE_GYROSCOPE` prediction, Neck-Pivot rotation model, explicit, confirmed neutral yaw correction, and 180° back-facing Kinect auto-flip.
-  - **Yaw neutral correction:** look straight ahead and hold still, then explicitly confirm in Control Center. A held intentional gaze is not automatically aligned to shoulder yaw. The driver rejects stale/moving/unconfirmed samples; no continuous correction is inferred from a static gaze.
-  - **30→120 Hz Interpolation & Haptics:** Smooth pose interpolation for controllers & FBT trackers + real SteamVR haptic vibration forwarded to XInput gamepad.
-  - **Rust VR Safety Overlay:** Real-time 3D depth room radar & holographic floor grid inside SteamVR.
-- **1-Click Launch:**
-  1. Build and install the matching Android APK from the current source checkout (see build instructions below; USB or Wireless Debugging). The older [release APK](https://github.com/MishkaTeva/VRFusion/releases/latest) and repository-root `VRFusion.apk` are not necessarily compatible with this source.
-  2. Build the matching SteamVR driver with `build_driver.bat`; install/update it in `<SteamVR>\drivers\vrfusion`.
-  3. Build the Control Center and overlay using Cargo. Optionally build/deploy the native GPU encoder; the experimental Dolby mode needs its matching optional serializer DLL. Launch `vrfusion_ui/target/release/vrfusion_ui.exe` and click **`▶ Start VR`**.
-  4. With the new Android client open in the foreground on the same local network, optionally choose **Find phones** in the Control Center Dashboard before starting tracking. Select the intended result; discovery itself does not connect/pair ADB, start tracking, or start VR. A saved discovered IP keeps ADB automatic connection off until the user explicitly enables ADB or starts VR. Manual IP/port and exact wired ADB selection remain available.
-  5. Press **Volume +/-** on the phone to recenter your view.
-  6. USB can carry video and the launcher's TCP control; head tracking always uses the selected phone's physical Wi-Fi IPv4 over UDP. The Control Center routes phone settings only to the explicitly selected or exact USB-verified IPv4, not an arbitrary stale localhost forward. The launcher binds this address to the driver before any video encoder starts, preventing another phone's IMU from moving the headset.
-
-**Optional audio (Android 2.2.0):** The Control Center has separate, saved opt-in directions for selected Windows playback to the phone (PCM16 stereo, 48 kHz) and phone microphone reception (verified stereo when available, otherwise mono). Build the [Windows audio bridge](tools/pc_audio/README.md) before enabling it. Both directions stop with the session; no system audio defaults are changed. Three phones passed synthetic stereo playback/stop tests; live microphone capture was not tested. Dedicated SteamVR headphone/microphone endpoints require a separately implemented and signed [virtual audio driver](tools/pc_audio/VIRTUAL_AUDIO_DRIVER_PLAN.md); they are not currently available.
-
-The live ordinary SDR native-path performance measurements below are from SteamVR Home only. One live A/B test changed the unique scene cadence from 61.07 to 119.15 FPS and the share of unique timing records with repeated presents (`numFramePresents>1`) from 96.52% to 0.72%; the native consumer reported 118.75 FPS. GPU publication-to-send averaged 3.37 ms (p95 4.62 ms), not end-to-end delay. A repeat run improved 78.34 → 119.15 unique FPS. These observations are not a performance guarantee in other games.
-
-The `2160×1080` stream contains two square eye images (1:1 each), not a 1920×1080 Full HD desktop image. On Windows, the launcher now scopes SteamVR's recommended render-size ceiling to the selected phone's physical SBS viewport during an actual VRFusion session. The driver base recommendation is 1080×1080 per eye; the launcher uses the even floor of `min(1080, max(width,height)/2, min(width,height))`, also respecting an existing lower user ceiling. The output viewports and encoded frame remain fixed at 2160×1080; individual applications may choose a different render target, so this is not a hard renderer-wide limit. Android fits the stereo image to the physical phone display while preserving its aspect ratio; the panel itself does not have to be 2160×1080. The optional linked picture-scale control (enabled by default) reports `RENDER_SCALE_PERCENT` in the selected phone's status before a new VR session: a 70% picture scale lowers a 1080-pixel physical ceiling to 756 pixels per eye, while zoom above 100%, HUD scale, separation and offsets never raise the ceiling. Turning the link off or using a legacy client retains the physical cap. The current session keeps its leased cap; changing the optical scale itself is immediate, but its SteamVR effect takes place on the next session launch. A user's lower limit remains authoritative; the 2160×1080 encoded transport is unchanged. The new stereo frame contains 12.5% more pixels than the previous 1920×1080 stream. Actual throughput depends on the encoder, decoder, display refresh rate and transport; 120 FPS is a target, not a guarantee.
-
-The Android client reports the active physical display refresh rate in Hz as `DISPLAY_HZ` in the existing TCP `GET_STAT` reply (port 9552, direct Wi-Fi or the ADB USB forward). The PC launcher uses the lower of that rate, the configured FPS ceiling, and the source cadence. The current native SteamVR source is nominally 120 FPS. Enter a numeric **Stream FPS limit** in the Control Center (1–240 FPS, up to three decimal places, dot or comma); it takes effect at the next session launch. The default configured ceiling is 120 FPS; the target can be any valid fractional rate at or below both the ceiling and the source. Before launching an encoder, the startup probe waits up to 2 seconds for valid `DISPLAY_HZ`; a valid reply selects the corresponding target immediately. If refresh is still unconfirmed, startup uses a conservative target of `min(configured ceiling, source cadence, 60 FPS)`, leaving the configured ceiling and nominal 120 FPS source untouched. The optional CLI `-OutputFps 75.5` also sets a ceiling, not a forced frame rate. There is no 60/90/120 whitelist; finite valid fractional rates are supported (normalized to three decimal places). For example, with a ceiling of 120, reported refresh rates of 120 → 60 → 75.5 → 90 → 120 Hz produce the corresponding stream targets. These are example rates, not a claim that every panel supports them. The launcher polls the phone (250 ms between requests, 500 ms request timeout) and requires two successive valid matching rates before replacing only its active encoder (native helper or FFmpeg). SteamVR, the Android app, and the VR session stay running, although a brief video reconnect can occur. An older client without display telemetry retains the conservative 60 FPS ceiling (or the lower configured/source ceiling); a later valid rate can raise or lower the stream target after normal debounce. After receiving valid telemetry, temporary missing or invalid replies retain the last valid target rather than triggering a restart. No Android power or display settings are changed by the adaptation. Encoder output, decoder throughput, and physical display refresh are separate measurements; actual delivered FPS depends on hardware and transport.
-
-Use the driver, PC launcher, Control Center and Android client from the same revision/release. The raw RGBA pipe uses a fixed frame size (9,331,200 bytes per 2160×1080 frame instead of 8,294,400 bytes). The new stream pipe (`\\.\pipe\vrfusion_stream_sbs2160`) and mirror pipe (`\\.\pipe\vrfusion_mirror_sbs2160`) have distinct names so the previous 1920×1080 driver cannot accidentally connect to the new consumers. There is no fallback to the old pipe names. If the launcher or preview cannot connect after upgrading, rebuild and update the driver installed in SteamVR. An older published release or the repository-root APK may still use a previous format and will not expose newer codec-intent or capability fields. A source commit is not a new binary release; build the matching components together instead of assuming existing release assets were updated.
-
-See the [local diagnostics and offline verification guide](docs/diagnostics.md) for what the tools actually measure, and what they do not.
+[English](#english) · [Русский](#русский) · [Build / Сборка](#build--сборка) · [Tests / Проверки](#tests--проверки) · [Documentation / Документация](#documentation--документация)
 
 ---
 
-## 📥 Загрузка (Quick Download)
+## English
 
-* **[Архив опубликованных релизов VRFusion](https://github.com/MishkaTeva/VRFusion/releases/latest)**
+### What is implemented
 
-Для текущих исходников соберите драйвер, Control Center, оверлей и Android APK вместе по инструкции ниже. APK в корне репозитория и ранее опубликованные релизы могут не содержать новые функции/поля телеметрии или использовать прежний формат. Обновление исходного кода само по себе не публикует новый бинарный релиз и не обновляет установленные приложения.
+| Component | Purpose |
+| --- | --- |
+| Stereo video | Two **1080 × 1080** eyes in one fixed **2160 × 1080** SBS frame; H.264 or HEVC with NVIDIA NVENC. |
+| GPU fast path | Direct D3D11 shared textures → NVENC; compatible modes avoid raw-frame CPU readback. A same-mode FFmpeg fallback is available for ordinary supported codecs. |
+| Adaptive refresh | Follows the selected phone's actual refresh rate, including fractional values. Target: up to 120 FPS, subject to source, encoder, decoder and transport. |
+| Phone tracking | Quaternion orientation, gyroscope prediction, neck-offset model and explicit recentering; Kinect adds positional/body evidence when available. |
+| Kinect FBT | Eight virtual tracker roles: waist, chest, feet, knees and elbows. Optional calibration, interpolation and body-selection guards; an empty skeleton frame is not tracked-body evidence. |
+| Controllers | XInput gamepad mappings and haptics, with input-route ownership safeguards. |
+| Control Center and overlay | Native Rust UI (EN/RU), selected-device status, optics, input/calibration controls and optional OpenVR room radar/floor/camera views. |
+| Optional audio | Selected Windows playback to phone (PCM16 stereo, 48 kHz), and separately opt-in phone microphone reception (stereo when confirmed, otherwise mono). No virtual Windows sound-card endpoints. |
 
----
+### Requirements
 
-## 🌟 Основные возможности
+- **PC:** Windows 10/11 x64, SteamVR, an NVIDIA GPU and a compatible NVENC driver. The current native GPU path is D3D11, not Linux, D3D12 or an AMD/Intel hardware encoder.
+- **Phone:** Android 7.0+ (API 24; current APK targets API 34), hardware MediaCodec decoding capable of the selected codec, resolution and rate; a VR viewer. Capability reporting varies by Android version. A 90/120 Hz panel is useful but not required.
+- **Network:** a trusted local Wi-Fi/Ethernet network with stable phone ↔ PC connectivity. Optional USB debugging/ADB provides video/control via TCP forwarding; the selected phone's IMU still travels over its verified Wi-Fi IPv4/UDP route.
+- **Kinect (optional):** Xbox 360 Kinect v1 with the correct powered USB adapter, Kinect for Windows SDK 1.8 on Windows, adequate room and line of sight. XInput gamepad is optional.
+- **Tools:** compatible FFmpeg with NVENC for the fallback path; HDR conversion requires appropriate filters such as zscale. Only the raw HDR10+ fallback additionally needs Python 3.10+ and NumPy.
 
-* **⚡ Прямой стерео-стриминг 2160×1080 до 120 FPS (H.264 / HEVC NVENC):**
-  Базовое рекомендуемое разрешение рендера SteamVR — 1080×1080 на глаз; каждый выходной вьюпорт также 1080×1080 (1:1). В Windows во время подтверждённой сессии VRFusion лаунчер дополнительно ограничивает рекомендацию по физическому экрану выбранного телефона; это не принудительное разрешение каждой игры. В один стереокадр SBS (Side-by-Side, левый и правый глаз рядом) упаковываются два квадратных изображения, всего 2160×1080. Захват кадров напрямую из виртуального дисплея композитора SteamVR через именованный пайп (`\\.\pipe\vrfusion_stream_sbs2160`). Аппаратное кодирование через NVIDIA NVENC (`h264_nvenc` / `hevc_nvenc`, профиль `ull`, настраиваемый битрейт `5–150 Мбит/с` или режим без лимита `CQP 18`) с передачей по USB (ADB) или Wi-Fi (порт 6004).
-* **🚀 Нативный GPU HEVC/H.264 и Main10 (пилот):** для обычного SDR HEVC или H.264 при номинальном источнике 120 FPS, подтверждённой частоте экрана и целевом FPS от 1 до 120 (включая дробные значения), не превышающем частоту экрана лаунчер может выбрать прямое кодирование разделяемых D3D11-текстур через NVENC без чтения сырого кадра в CPU. Нужен собранный `tools/native_nvenc/vrfusion_gpu_consumer.exe` и совместимый драйвер. HEVC остаётся кодеком модуля по умолчанию. H.264 запускается с `--codec h264` только при точном ответе модуля `GPU_NATIVE_CAPS:H264=1;HEVC=1` и положительном `H264_DECODE=1` выбранного телефона; неизвестные возможности старого клиента/модуля оставляют H.264 в FFmpeg. Явный отрицательный SDR-флаг декодера блокирует неподдерживаемый режим без изменения сохранённого профиля. Для явных HEVC SDR10, HDR10 PQ и HLG добавлено GPU-преобразование RGBA8 → P010 Main10. Лаунчер проверяет отдельный точный ответ `GPU_NATIVE_10BIT_CAPS:SDR10=1;HDR10=1;HLG=1` на `--native10-capabilities`, соответствующие возможности выбранного телефона и передаёт `--hdr sdr10`, `--hdr hdr10` либо `--hdr hlg`. Если модуль отсутствует, частота экрана неизвестна, активирован несовместимый режим, экспериментальный маркер кадров, камера/IPD с CPU-компоновкой или сырой/зеркальный читатель, применяется прежний тракт чтения сырого кадра через CPU и FFmpeg с сохранением цветового режима. Экспериментальный GPU HDR10+ требует точного ответа `GPU_NATIVE_HDR10PLUS_CAPS:HDR10PLUS=1` на `--native-hdr10plus-capabilities`, подтверждённых возможностей телефона и явного ACK режима; запуск с `--hdr hdr10plus`. Резервный сырой тракт сохраняет HDR10+ с ограничением 60 FPS. Нативный синтетический тест при цели 120 FPS дал 464 кадра (1 пропуск, 0 потерь кольца), у каждого проверены точные 49 байт динамических метаданных. Анализ+NVENC+локальная TCP-отправка: в среднем 1,465 мс, p95 1,798 мс (не полная задержка до глаза). Последующая живая проверка нативного HDR10+ на Samsung (120 Гц, 50 Мбит/с) показала устойчивые ~113–120 FPS источника; в последних замерах Android передано в SurfaceView до 236 кадров за 2 с (~118 FPS), 936 совпадений PTS, 0 несовпадений/кадров без метаданных, 0 потерь и пропусков AU, меняющиеся 49-байтовые метаданные выхода. При запуске из 602 кадров 115 репроецированы, потерянных кадров 0; это не гарантия идеальных 120 FPS или физического тонмаппинга. Main10 SDR10/PQ/HLG прошли синтетическую GPU/TCP-проверку при 120 FPS, тесты запуска с заглушками и последовательную живую проверку standby/переподключения на Samsung; физический тонмаппинг не измерялся. При ошибке нативного энкодера лаунчер сообщает об этом и переходит на FFmpeg до конца сессии. При плановой смене частоты переоткрывается только кодирующий модуль с новым целевым FPS, а при несовместимых параметрах возможен переход на FFmpeg и обратно без перезапуска SteamVR. Синтетическая передача обоими кодеками проверена на 120 и 60 FPS с переходами зелёный → чёрный → синий и IDR в каждой эпохе; остальные частоты требуют отдельной живой проверки. В простое GPU-путь передаёт свежие чёрные кадры около 10 FPS по отдельной эпохе и принудительно обновляет декодер при пробуждении (IDR с VPS/SPS/PPS); старые кадры не начинают передаваться после обнаруженной смены эпохи. Сборка и протокол: [tools/native_nvenc/README.md](tools/native_nvenc/README.md).
-* **📱 Возможности декодера выбранного телефона:** Android 10+ отдельно сообщает аппаратную поддержку обычных SDR H.264 (Baseline/Main/High и их constrained-профили) и HEVC Main для вывода в Surface при 2160×1080 (`H264_DECODE`, `HEVC_DECODE`), а также при 3840×2160 (`H264_4K_DECODE`, `HEVC_4K_DECODE`). Поля `*_2160X1080_MAX_FPS` и `*_4K_MAX_FPS` — верхние пределы, заявленные MediaCodec для соответствующего разрешения, а не измеренный стабильный FPS. Неизвестные значения не выдаются за отказ или поддержку. Main10 и HDR проверяются отдельно. На проверенном Redmi 11 Pro SDR 2160×1080 поддерживается обоими кодеками, конфигурация HEVC ограничена 2560×1440, а оба флага 4K равны 0; на проверенном Samsung оба флага 4K равны 1. Воспроизведение 4K при этом не тестировалось, текущий VR-поток остаётся 2160×1080. На Redmi 11 Pro по Wi-Fi обычный HEVC при 90 FPS и 50 Мбит/с дал ~89–90 FPS; при цели 120 FPS по Wi-Fi измерено ~95–104 FPS. На Samsung HEVC при цели 120 приблизился к 120 FPS, а в нативном H.264 аппаратный декодер `c2.qti.avc` после начального переходного периода выдавал ~116–119 FPS, переданных на SurfaceView (не гарантированные 120 FPS на всём интервале и не измерение физической панели). На Galaxy Note8 подтвердили аппаратный OMX HEVC, экран 60 Гц, поддержку обоих SDR-кодеков в 2160×1080 и 4K (теоретический верхний предел 4K ~30,22 FPS), Main10 SDR и отсутствие HDR. После исправления старта обычный нативный H.264 на Note8 сразу запускался при 60 FPS, 20 Мбит/с; замерено ~56–60 FPS в установившемся режиме, живой снимок без видимых артефактов. После двойной буферизации HEVC улучшился до ~50–60 FPS с отдельными просадками, но пользователь сообщил оранжевые полосы; старая версия APK с двойной буферизацией пригодна для H.264. Для старого Qualcomm OMX HEVC добавлен отдельный сборщик полных блоков доступа (AU): максимум 2 МиБ на кадр, исходные заголовки и SEI сохраняются, при потере декодирование возобновляется только с настоящего IDR и полным набором VPS/SPS/PPS. Современные декодеры и H.264 не затронуты. Пересобранный APK `note8-hevc` ждёт ручной установки и повторного аппаратного теста. Чистое HEVC-воспроизведение на Note8 пока не подтверждено. Все 17 текущих JVM-тестов проходят, включая проверку AU, соответствие PTS HDR10+ и диагностические поля DV.
-* **🌈 Режимы цвета:** H.264 / HEVC SDR, HEVC Main10 (10 бит SDR), HDR10 и HLG (преобразование SDR RGBA8 в BT.2020 PQ/HLG, не нативный HDR игры). HDR10+ — экспериментальный Main10 PQ с реальными динамическими метаданными для каждого выбранного кадра: статистика яркости рассчитывается по выборке пикселей исходного SDR-кадра, поэтому она приблизительная. Детали: [tools/hdr10plus/README.md](tools/hdr10plus/README.md). Режим доступен только при подтверждённых возможностях именно выбранного телефона (`HEVC_MAIN10=1`, `HDR_TYPES` содержит `4`, `HDR10PLUS_DECODE=1`) и явном ACK. Нативный GPU-режим не требует Python; Python ≥3.10, NumPy и FFmpeg с zscale/NVENC проверяются при переходе на сырой резервный тракт. По ST 2094-40:2020 AppVersion1 значения для меток 5/10 зарезервированы и равны 0/255, метка 99 хранит измеренный 99,98-й перцентиль; доля ярких пикселей 0 означает «не вычислена». Эти приближённые данные не являются полноценным мастерингом. Dolby Vision P8.1 (эксперимент, SDR → PQ) доступен только при согласованных возможностях отправителя и выбранного телефона. Подключённый Redmi 11 Pro (120 Гц, H.264 и HEVC/Main10 заявлены) сообщает поддержку DV дисплеем (`HDR_TYPES=1`), но `DV_HW_DECODE=0`; Samsung не сообщает ни DV дисплей, ни DV декодер. Оба телефона отклонили корректный P8.1-запрос (`DOVI_P81_REQUESTED=0`, `DOVI_P81_ACTIVE=0`); реальные проверки лаунчера на обоих устройствах завершились кодом 1 до старта SteamVR, сохранённый профиль не изменился. Samsung подтвердил обычный HDR10+/HEVC ACK и сброс намерения. На обновлённых модуле и APK обычный HDR10+ затем подтвердил 116–120 native FPS, до 237/2 с (~118,5 FPS) переданных кадров, 910 совпадений PTS, 0 несовпадений, без Dolby RPU. При старте 1 таймаут входа вызвал 1 потерю AU и 25 пропусков, затем поток восстановился; в трёх следующих замерах потерь/пропусков 0. Это не проверка фактического DV-воспроизведения физической панелью. Новый клиент отдельно сообщает диагностические `DV_HW_DECODE`, `DV_HW_PROFILES`, `DV_2160X1080_DECODE`, `DV_2160X1080_PROFILES` и `DV_2160X1080_MAX_FPS`, когда данные доступны: это наличие аппаратного video/dolby-vision декодера, числовые пары profile:level из Android API и заявленная совместимость с текущим размером, не проверка реального декодирования. Выбираемый режим `hevc_dovi_p81` требует `HDR_TYPES` содержит 1, `DOVI_P81_DECODE=1`, `DOVI_P81_AU=1`, заявленный `DOVI_P81_MAX_FPS` не ниже целевого FPS и положительный локальный ответ `GPU_NATIVE_DOVI_CAPS:P81=1` на `--native-dovi-capabilities` (с совместимой DLL). Допустим CBR 5–150 Мбит/с, не CQP; неизвестная поддержка блокирует запуск, сохранённый профиль не меняется (66/66 тестов Control Center прошли). Лаунчер получает реальную 24-байтовую конфигурацию через `--dovi-config <fps> <bitrate>`, отправляет `CODEC DOVI_P81 <fps> <hex>`, требует согласованный ACK уровня, REQUESTED и AU, затем `ACTIVE=1` уже от декодера. Нативный запуск `--hdr dovi_p81`; неподдерживаемые параметры или ошибка завершают сеанс без незаметной подмены HDR10/HEVC. [Подробнее об эксперименте Dolby Vision P8.1](tools/dolby_vision/README.md): 4/4 синтетических сырьевых и 40/40 MP4 кадров, 7/7 CPU кадров через реальную DLL; синтетический GPU/TCP дал 466/466 RPU при 120 FPS и 243/243 при 60 FPS (средние 1,47/1,559 мс анализа+кодирования+локальной отправки). Правильный 24-байтовый dvvC уровня 8/6 совпал с FFmpeg. Это не сертифицированный Dolby CM и не восстановление HDR игры; совместимый телефон и физический тонмаппинг ещё не проверены. Цель нативного HDR10+ до 120 FPS в пределах частоты источника, экрана и заданного лимита; сырой резервный путь ограничен 60 FPS и не меняет сохранённый лимит других режимов. В первом живом тесте подключённый Samsung принял PQ-поток; измерено ~45–55 FPS (среднее ~47) у кодирующего модуля. Это не доказательство корректного физического HDR10+ тонмаппинга или доставки каждого кадра. Последующая диагностика Android подтвердила приём и постановку в очередь MediaCodec всех обнаруженных структурно корректных HDR10+ SEI. Декодер не предоставил выходной ключ HDR10+; это не доказывает применение метаданных дисплеем. Новый клиент в явном режиме HDR10+ выбирает аппаратный декодер Main10HDR10Plus, передаёт целые AU с исходным in-band SEI, сопоставляет вход и выход по PTS и выборочно проверяет выходные метаданные. PC перед стартом требует подтверждение `HDR10PLUS_AU=1;HDR10PLUS_REQUESTED=1` после `CODEC HEVC_HDR10PLUS`; это подтверждение намерения следующего подключения, а не успешного декодирования. На старом клиенте без подтверждения HDR10+ не запускается. Обычные команды CODEC сбрасывают HDR10+ намерение. При последующей живой проверке нового клиента Samsung подтвердил доставку до уровня аппаратного декодера: на выходе получены меняющиеся 49-байтовые `hdr10-plus-info`, 406 совпадений PTS, 0 несовпадений, одна запись выходного формата. Это не доказывает применение HDR10+ метаданных физической панелью.
-* **🔄 Адаптивная частота видеопотока:**
-  Во время VR-сессии лаунчер подбирает целевой FPS по реально активной частоте физического экрана (в том числе при включении/выключении энергосбережения), не меняя системные настройки Android. Заданное значение FPS — верхний предел. Целевая частота равна минимуму из частоты экрана, заданного предела и частоты источника; у текущего нативного драйвера SteamVR источник номинально 120 FPS. Дополнительные кадры выше частоты источника искусственно не создаются. Нет списка только из 60/90/120 Гц: допустимы и дробные значения (нормализация до трёх знаков после запятой), которые сообщает дисплей. Например, при пределе 120 последовательность 120 → 60 → 75,5 → 90 → 120 Гц меняет целевой FPS соответственно (если экран действительно сообщает эти частоты). Лаунчер опрашивает телефон (интервал 250 мс, тайм-аут запроса 500 мс); после двух одинаковых корректных ответов при смене частоты перезапускается только активный энкодер (нативный модуль или FFmpeg), без перезапуска SteamVR или приложения. Возможен короткий разрыв картинки при переподключении. При старте лаунчер до 2 секунд ждёт корректный `DISPLAY_HZ`; если частота подтверждена, сразу выбирается соответствующий FPS. Если ответа нет, старт идёт на минимуме из заданного предела, частоты источника и 60 FPS. Сохранённый предел и номинальный источник 120 FPS не меняются. Поздний корректный ответ разрешает повышение или снижение FPS по обычному правилу двух совпадающих ответов. Временная потеря или некорректный ответ после получения телеметрии сохраняют последний целевой FPS, не вызывая лишнего перезапуска.
-* **💤 Чёрный кадр в простое:** при отсутствии активности/присутствия шлема (таймаут 20 с) либо независимом standby устройства/SteamVR на телефон идут чёрные кадры до появления свежего изображения после пробуждения. На стенде подтверждено визуально и по области снимка: RGB=0 для 10-бит SDR, максимум 1 для HDR10 из-за дизеринга. При последующей живой проверке обычного нативного HEVC на Samsung центральная область чёрного кадра также имела RGB=0 во всех пикселях; после пробуждения 717 из 717 наблюдавшихся кадров были уникальными, флаги 0, нативный путь оставался активным. Это результат данного запуска, не гарантия всех игр или устройств.
-* **📶 Двойной режим связи (USB + Wi-Fi):**
-  Видео и управляющий TCP-канал работают через USB (ADB) или общую сеть Wi-Fi. Трекинг головы (UDP) требует сетевого соединения с ПК даже при видео по USB.
-* **🎯 Full Body Tracking (FBT) на базе Xbox 360 Kinect:**
-  Нативная C++ интеграция с Microsoft Kinect SDK 1.8 прямо внутри драйвера SteamVR: 8 виртуальных устройств (таз, грудь, колени, стопы, локти) и док-станция Kinect в VR.
-  В разделе «Kinect и пол → Автокалибровка FBT» можно независимо выбрать восемь точек вдоль измеренных костей: 0% сохраняет исходный сустав, 100% использует соседний сустав Kinect. Автокалибровка по устойчивой T-позе (до 15 с) размещает трекеры рук на верхней части руки, коленные — на бедре; отсутствие свежих измерений не изменяет профиль. Профиль хранится в SteamVR, есть сброс, исходные роли трекеров сохраняются. После изменения точек заново выполните Calibrate FBT в VRChat: координаты костей конкретного аватара не доступны драйверу OpenVR. Точные координаты плеч также доступны отдельной кнопкой в ручном профиле.
+### Start a session
 
-  **Автопрофиль под конкретный аватар (VRFAV1).** Вставьте код в этой же карточке и нажмите «Автокалибровка под аватар». Код экспортируется только по явной команде пользователя из собственного Unity-проекта аватара или частного мира VRChat через официальный Worlds SDK. Инструкции: [tools/vrchat/README.md](tools/vrchat/README.md). Алгоритм сопоставляет восемь фронтальных точек Т-позы с измеренными реальными сегментами, не меняет HMD, контроллеры, комнату и масштаб аватара; показывает невязки для каждой точки. При сильном расхождении оставляется прежний профиль. После этого требуется штатная FBT-калибровка VRChat; визуальное совпадение всех сфер не гарантируется. Если нет кода аватара, обычная автокалибровка тела остаётся доступной.
+1. Use matching PC and Android components from **one revision or compatible release**. See [releases](https://github.com/MishkaTeva/VRFusion/releases) and [build instructions](#build--сборка). A source commit is not a new binary release; a previously published APK or the root APK may be older.
+2. Install the matching Android app on the intended phone, and install the matching driver into SteamVR. Build the Windows UI and the overlay before using them. Put the optional encoder/helper binaries at their documented launcher paths.
+3. Connect the phone to the same local network. For USB video/control, enable USB debugging and accept ADB authorization on that phone; for wireless ADB, pair it explicitly. You can also use direct Wi-Fi and open the Android app manually.
+4. Open **VRFusion_Control_Center.bat**. Choose the exact phone via discovery or manual address/ADB serial, then choose codec, bitrate (5–150 Mbps CBR or CQP18 mode) and FPS ceiling. Discovery itself does not start tracking, pair ADB or launch SteamVR.
+5. Press **Start VR**, fit the phone into the viewer and recenter with a volume button. For Kinect, a ready singleton can be selected automatically; when multiple sensors are detected, explicitly select a ready session-local slot. There is no silent sensor switch. Follow the calibration instructions and use a safe physical play area.
+6. Press **Stop stream** to stop the owned session and its encoder/ADB forwards. This does not close an already-open SteamVR; exit SteamVR separately when you want the driver/Kinect to stop.
 
-  **Точная подгонка XYZ без SDK:** отдельная карточка «Точная подгонка XYZ (см)» позволяет независимо сместить каждый из восьми трекеров, поверх прежнего процентного положения. В Т-позе +X означает анатомически вправо, +Y вверх, +Z вперёд; при движении базис следует измеренной части тела (таз/грудь и минимальный поворот соответствующего верхнего плеча, бедра или стопы). Вращение вокруг самой кости Kinect не измеряет, поэтому произвольный twist не моделируется. ±20 см на ось и не более 25 см вектора; всё хранится отдельно от процентного профиля. Авто тела/аватара меняет только проценты; значения XYZ остаются прежними. Без свежего измеренного базиса применяется обычная анатомическая позиция без XYZ, без свежего самого сустава настроенный XYZ-трекер не публикуется как валидный. Результат подгонки конкретного аватара сообщает невязку **до** ручных XYZ; никакой автоматически выдуманной коррекции VRChat здесь нет.
+Useful launcher commands (run from the repository root):
 
-  **Зафиксировать Т-позу для настройки.** Нажмите «Захватить и зафиксировать Т-позу» и встаньте перед Kinect прямо, руки горизонтально в стороны, ноги прямые. Захват требует все восемь реально измеренных пар костей/базисов и 24 устойчивых кадра не менее 700 мс; таймаут 15 с не меняет позу. После сообщения «FBT ЗАФИКСИРОВАНЫ» можно опустить руки, подойти к ПК и изменять проценты/XYZ: восемь трекеров пересчитываются поверх зафиксированных сырых суставов, сегментов, анатомических осей и ориентаций, с нулевой скоростью. Захват не меняет и не сохраняет профиль. HMD, контроллеры, обработка Kinect и радар остаются живыми; при пропаже реальных данных радар действует по своему обычному правилу скрытия. Поэтому визуализатор VRChat может перемещаться с HMD — фиксация только трекеров не замораживает всю сцену. Не включайте FBT auto при зафиксированных трекерах: режимы взаимоисключены. Фиксация только на текущую сессию, до 5 минут; «Продлить на 5 мин» доступно только при активной фиксации. Перед обычной игрой снимите фиксацию явной кнопкой; по истечении времени и при остановке драйвера она автоматически снимается. Замороженные координаты на диск не записываются. Команды доступны только на локальном UDP 9555: `FBT_FREEZE_CAPTURE`, `FBT_FREEZE_RELEASE`, `FBT_FREEZE_RENEW`, `GET_FBT_FREEZE` (состояние/число кадров/оставшееся время и текущий выход `POS_MM`, только если удержание активно).
-
-  **Проверка фактических привязок VRChat.** Когда пользователь в Т-позе и завершит Calibrate FBT, утилита [tools/vrchat/audit_fbt_bindings.py](tools/vrchat/audit_fbt_bindings.py) проверяет последнюю завершённую попытку по штатному IK Debug Log VRChat. Запуск из корня: `python tools/vrchat/audit_fbt_bindings.py` (или `--log путь_к_конкретному_output_log`). Она показывает принятые роли/отсутствующие трекеры, а не скрытые 3D цели сфер; числовая карта ролей эмпирическая, не стабильный публичный API VRChat. Отдельные точки можно уточнить штатным Grab-To-Adjust в VRChat. Не требуется SDK аватара для чтения этого диагностического результата.
-
-  **Roll / pitch / mirror:** при известной плоскости пола один ортонормированный базис используется в позициях скелета, в векторах ориентаций и в глубинной сетке радара, чтобы боковой наклон Kinect не сдвигал горизонталь и не искажал расстояния. При отсутствии плоскости действует прежний fallback без поворота. Зеркало остаётся отражением X после выравнивания (не меняет номера ролей само по себе). 180° автообмен левых/правых суставов по плечам и направлению HMD не изменён; для подтверждения его корректности нужны контролируемые измерения с реальным пользователем, поворотом головы отдельно от корпуса и поднятием только одной руки/ноги. SteamVR-роль конкретного трекера можно отдельно проверить в Manage Trackers; строка имени драйвера сама по себе не означает назначенную приложением роль.
-
-  **Локальная диагностика:** UDP порт 9555 (`127.0.0.1`) принимает `GET_FBT_OFFSETS` (ответ `FBT_OFFSETS_V1:` и 24 целых см), `SET_FBT_OFFSETS <24 целых через запятую>`, `RESET_FBT_OFFSETS` (только XYZ), `GET_FBT_POSES` (ответ `FBT_POSES_V1:AGE_MS=...;JOINTS=...;SEGMENTS=...;FRAMES=...;APPLIED=...;TARGETS=...;SWAPPED=...;MIRROR=...;POS_MM=...`, либо `FBT_POSES_V1:STALE`). Маски битов соответствуют порядку таз, грудь, L/R стопы, L/R колени, L/R верхние руки. `POS_MM` — текущие цели драйвера до интерполяции, не позиции внутренних объектов VRChat; `-,-,-` для отсутствующих данных. Свежесть 150 мс, без записей в файл или отправки вовне. XYZ и эта дополнительная телеметрия доступны только loopback; старый профиль по умолчанию нулевой, новые параметры хранятся в `driver_vrfusion/fbt_offsets_cm_v1`.
-* **🛡️ Rust VR Оверлей (`vrfusion_overlay`):**
-  Радар препятствий в VR, сетка пола и окно камеры Kinect (Passthrough) прямо в мире SteamVR (`\\.\pipe\vrfusion_kinect_cam`, порт 9557).
-* **🎮 Эмуляция и ремаппер контроллеров (XInput → Valve Index Knuckles):**
-  Полноценный визуальный ремаппер в Control Center: назначение любых физических кнопок, нажатия на стик и каждой отдельной оси стиков/курков (`LS-X/Y`, `RS-X/Y`, `LT`, `RT` с инверсией) по нажатию/отклонению.
-* **🤖 Интеллектуальный авто-фокус и защита мотора Kinect:**
-  Плавный поворот в один шаг, динамическая мертвая зона комфорта ($\pm 14^\circ$), ограничение диапазона $[-8^\circ, +14^\circ]$, автовозврат в 0° при потере скелета, аппаратная блокировка мотора (Motor Lock) и отключение ИК-подсветки при завершении сессии.
-* **📱 Высокочастотный трекинг шлема 120 Hz (IMU) и аудио:**
-  Android-приложение считывает показания `TYPE_GAME_ROTATION_VECTOR` (120 Гц, порт 9550), поддерживает `MediaCodec` (H.264 / HEVC), игнорирование выреза камеры, управление звуком телефона и микрофоном с ПК.
-* **🎛️ VRFusion Control Center (Rust `eframe` / `egui`):**
-  Нативная панель управления (`vrfusion_ui`): запуск VR в фоне без окна консоли, настройка оптики/кодека/битрейта/аудио, визуальный ремаппер контроллеров, управление Kinect и VR-оверлеем, сохранение всех настроек и геометрии окна.
-
----
-
-## 📐 Архитектура портов и сетевых каналов
-
-Физическое разрешение дисплея телефона и разрешение видеопотока — разные величины. Android вписывает кадр с сохранением пропорций. Масштаб рендера SteamVR может отличаться от рекомендуемых 1080×1080 на глаз, но выходные вьюпорты и размер кодируемого кадра остаются фиксированными. По сравнению с прежним потоком 1920×1080 число пикселей выросло на 12,5%; достижимый FPS зависит от производительности ПК, декодера телефона, частоты экрана и соединения.
-
-```
-+-----------------------------------+               +-----------------------------------+
-|          PC (Windows 11)          |               |     Phone (Samsung S21 FE)        |
-|                                   |               |                                   |
-| SteamVR Compositor                |               |  VRFusion App (Android)           |
-|   └── Raw pipe or shared textures |               |                                   |
-|          │                        |               |                                   |
-|        FFmpeg / native HEVC       |  TCP 6004     |  Low-latency MediaCodec          |
-|   └── Adaptive NVENC Encoder ───┼──────────────>│  └── Stereo SBS (active Hz)       |
-|                                   | (USB / Wi-Fi) |                                   |
-| driver_vrfusion.dll (OpenVR)      |               |                                   |
-|   ├── Kinect 360 Skeleton FBT     |  UDP 9550     |  IMU Sensor Service               |
-|   └── HMD Orientation Receiver <──┼───────────────┤  └── Fast Quaternion Stream (120Hz)
-|                                   |               |                                   |
-| VRFusion Control Center (GUI)     |  UDP/TCP 9552 |  Settings & Touch HUD             |
-|   └── Driver UDP API (9555) <────>│<─────────────>│  └── IPD / HUD / Volume Center    |
-+-----------------------------------+               +-----------------------------------+
+```powershell
+.\VRFusion_Control_Center.bat
+.\Start_VR_Session.ps1 -ResolveUi
+.\Start_VR_Session.ps1 -OutputFps 75.5
+.\Stop_VR_Session.bat
 ```
 
-| Порт | Протокол | Направление | Описание |
-|---|---|---|---|
-| **9550** | UDP | Телефон $\rightarrow$ ПК | Пакеты ориентации IMU (120 Гц, кватернион $W, X, Y, Z$) |
-| **6004** | TCP | ПК $\rightarrow$ Телефон | Стереопоток SBS 2160×1080 (1080×1080 на глаз), H.264 / HEVC (NVENC), до 120 FPS |
-| **9552** | UDP / TCP | ПК $\leftrightarrow$ Телефон | Командный протокол (IPD, масштаб, кодек, звук/микрофон, сброс); в ответе TCP `GET_STAT` поле `DISPLAY_HZ` сообщает активную частоту экрана в Гц |
-| **9555** | UDP | Control Center $\leftrightarrow$ Driver | Телеметрия драйвера, ремаппер XInput, мотор Kinect, IPD |
-| **9557** | UDP | Control Center $\leftrightarrow$ Overlay | Управление VR-оверлеем (радар, сетка пола, камера Kinect в VR) |
+The third command starts a session: 75.5 is a ceiling, not a forced display mode. See the [launcher](Start_VR_Session.ps1) for explicit device and audio options.
+
+### Resolution, frame rate and color
+
+Each eye remains square. The encoded stereo transport is fixed at 2160 × 1080, independent of the phone's physical panel dimensions. Android fits the image while maintaining its proportions. The older 1920 × 1080 stream is wire-incompatible; the current raw and mirror pipes have versioned SBS2160 names. Rebuild all components if upgrading across that boundary.
+
+SteamVR receives a recommended per-eye ceiling rather than a hard limit on every game's render target. The launcher computes the largest even integer no greater than `min(1080, max(width,height)/2, min(width,height))` from the selected phone's physical display, respects a lower existing user limit and may link the phone's picture-scale preference. The temporary recommendation lease is restored or recovered on stop/crash; it does not change the fixed encoded geometry or permanently overwrite the user's scaling preference. See [render-cap watchdog](tools/render_cap/README.md).
+
+The effective video target is the minimum of the configured ceiling, actual current phone refresh and source cadence (nominally 120 FPS). The ceiling accepts 1–240 FPS with up to three decimals, but it does not generate extra source frames. Unknown refresh starts conservatively at no more than 60 FPS; after valid telemetry, transient missing replies retain the last valid target. Two successive valid matching refresh reports confirm a change; it then restarts only the owned encoder, so a short decoder reconnect may occur. The Android power-saving setting is never overridden.
+
+| Mode | Status and limitations |
+| --- | --- |
+| SDR H.264 / HEVC | Normal modes; native path when the selected device and helper meet the required gates, FFmpeg fallback otherwise. |
+| HEVC Main10 SDR | 10-bit encoding of the SDR source. |
+| HDR10 / HLG | SDR-derived PQ/HLG conversion; not native game HDR capture. Compatible selected-phone Main10/display support required. |
+| HDR10+ | Experimental per-picture sampled dynamic metadata, with explicit Android access-unit acknowledgement. Native GPU path up to 120 FPS; raw fallback capped at 60 FPS. |
+| Dolby Vision P8.1 | Experimental native-only sampled SDR → PQ with actual RPU metadata. Requires exact positive sender, selected display and decoder support. No silent HDR/SDR substitution on rejection; not certified and compatible-phone panel rendering is unverified. |
+
+See the [native encoder](tools/native_nvenc/README.md), [HDR10+ fallback](tools/hdr10plus/README.md) and [Dolby Vision experiment](tools/dolby_vision/README.md). Advertised codec/profile/resolution limits (including 4K) are not measured sustainable decoding performance.
+
+### What testing does and does not establish
+
+- Previous integrated tests used **Samsung Galaxy S21 FE, Redmi Note 11 Pro and Redmi Note 8T**. Compatibility depends on OS/decoder/transport and selected mode; these are reference devices, not a compatibility guarantee for every Android handset.
+- Synthetic NVIDIA GPU tests validated H.264/HEVC at 60 and 120 FPS, black standby/wake epochs, IDR recovery, and Main10 SDR/PQ/HLG encoding. A live SteamVR Home comparison reached near-120 unique scene frames in one compatible setup. This is not a guaranteed game FPS or an end-to-end latency number.
+- Previous Samsung HDR10+ tests confirmed changing, PTS-correlated output metadata at the hardware decoder. That is decoder evidence, not proof of physical-panel tone mapping or native HDR. Both tested DV-negative phones were correctly rejected.
+- Live Kinect tests confirmed sensor acquisition and fresh FBT evidence from a detected body. They do not prove absolute joint accuracy, comfort, floor correctness, or VRChat avatar calibration. Kinect can lose occluded joints and has a limited view.
+- The audio transport has passed synthetic playback/lifecycle tests. Microphone and endpoint routing remain device-specific; phone PCM reception does not create a Windows/SteamVR microphone.
+- CI and offline fixtures test code contracts, not actual phones, GPUs, SteamVR runtime, Kinect, or accessibility safety. Use the [diagnostics guide](docs/diagnostics.md) to distinguish evidence from assumptions.
 
 ---
 
-## 🚀 Быстрый старт
+## Русский
 
-### 1. Подготовка оборудования
-1. Подключите телефон и ПК к общей сети. Для передачи видео по USB дополнительно подключите кабель и разрешите отладку по USB. Для автостарта приложения по Wi-Fi включите и заранее настройте Wireless Debugging.
-2. Подключите датчик Xbox 360 Kinect через USB-адаптер с питанием 12V.
-3. Установите FFmpeg с NVENC (`ffmpeg.exe` рядом с лаунчером или в `PATH`); для преобразования HDR требуется `zscale`. Только для резервного сырого HDR10+ заранее нужен Python ≥3.10 с NumPy (`import numpy`); лаунчер не устанавливает зависимости сам. Для автостарта Android положите ADB в `platform-tools`. Эти исполняемые файлы могут отсутствовать в ZIP релиза.
+### Что умеет VRFusion
 
-### 2. Запуск в 1 клик
-Запустите `VRFusion_Control_Center.bat` (или `Start_VR_Session.bat`). Используйте драйвер, лаунчер ПК и Android-клиент из одной ревизии или одного релиза. У сырого RGBA-потока фиксированный размер кадра (9 331 200 байт вместо 8 294 400). Для нового формата изменены имена каналов видеопотока (`\\.\pipe\vrfusion_stream_sbs2160`) и зеркала предпросмотра (`\\.\pipe\vrfusion_mirror_sbs2160`), поэтому старый драйвер 1920×1080 не сможет подключиться к новым потребителям. Возврата к прежним именам каналов нет. Если после обновления лаунчер или предпросмотр не подключается, пересоберите и обновите установленный в SteamVR драйвер; используйте Control Center той же ревизии.
+VRFusion объединяет смартфон в VR-очках, SteamVR и опциональный Kinect Xbox 360. ПК формирует стереокадр, кодирует его через NVENC, а телефон декодирует и показывает изображение. Ориентация головы поступает с датчиков телефона; Kinect при наличии измерений дополняет её пространственным положением и трекингом тела.
 
-**Аудио (Android 2.2.0):** в Control Center отдельно выбираются звук ПК на телефон (стерео PCM16, 48 кГц) и приём микрофона телефона (стерео только при подтверждённой поддержке, иначе моно). Для включения соберите [аудиомост Windows](tools/pc_audio/README.md). Настройки сохраняются, но потоки активны только во время VR-сессии; системные устройства по умолчанию не меняются. Три телефона прошли тесты синтетического стереопотока и остановки. Живой микрофон не проверялся. Собственные наушники и микрофон SteamVR требуют отдельного [подписанного виртуального аудиодрайвера](tools/pc_audio/VIRTUAL_AUDIO_DRIVER_PLAN.md) и пока недоступны.
-
-Для стендовой проверки задержки запустите в PowerShell `./Start_VR_Session.ps1 -ExperimentalFrameMarker`. Этот режим добавляет маркер после каждого кодированного кадра; обновление APK не требуется. Без ключа используется прежний поток. Чтобы вернуться к нему, остановите сессию и запустите её без ключа.
-
-Центр управления автоматически:
-* Использует один однозначно выбранный телефон через ADB или указанный адрес телефона для Wi-Fi;
-* Настроит проброс портов и свяжется с телефоном;
-* Запустит приложение `com.vrfusion.tracker` на смартфоне;
-* Инициализирует драйвер SteamVR с поддержкой Kinect FBT;
-* Поднимет стереотрансляцию 2160×1080 через NVENC и будет подстраивать её целевой FPS под частоту экрана телефона в пределах заданного FPS и частоты источника.
-
-На вкладке **Обзор → Телефоны в локальной сети** нажмите **Найти телефоны**, пока новое приложение VRFusion открыто на телефоне. Трекинг ещё не нужен: приложение отвечает в пределах своей локальной сети только в foreground, а на ПК поиск выполняется по явному нажатию (один направленный UDP broadcast 9553 с проверенным случайным nonce на частный IPv4-подсетевой интерфейс физического Ethernet/Wi-Fi; без перебора адресов). Результаты объединяются по фактическому IP отправителя, а не по имени или заявленному адресу. Выберите нужный телефон сами, затем отдельно нажмите Start VR. Поиск не запускает ADB, спаривание, трекинг или SteamVR; сохранённый через поиск IP отключает фоновое ADB-подключение до явного включения ADB или запуска VR. Данные кодеков/HDR в списке только информационные; кнопка «Проверить кодеки/HDR» отправляет отдельный одноадресный запрос UDP 9553 со случайным nonce и точным выбранным IPv4, пока приложение открыто. Трекинг для этого не включается. Подробные результаты действуют 45 секунд, при запуске проверяются повторно; а критерии аппаратного декодера и дисплея остаются обязательными для HDR и Dolby Vision. Если ответов нет, проверьте общую локальную сеть, изоляцию Wi-Fi клиентов и разрешение локального UDP в брандмауэре; вручную вводить IP/USB-ID по-прежнему можно. Пока активна VR-сессия, выбор заблокирован; телеметрия драйвера отображает текущую привязку отдельно, не подменяя выбранный телефон.
-
-Control Center в фоне проверяет и переподключает только вручную сохранённый ADB-адрес либо адрес, для которого пользователь явно включил ADB. Телефон должен быть заранее сопряжён. Для Wireless Debugging сохраните IP без порта: если Android сменит порт, Control Center найдёт службу отладки по этому IP. При вводе `IP:порт` фоновая проверка использует только указанный порт. Для прямого Wi-Fi укажите `VRFUSION_PHONE_IP`. При нескольких ADB-устройствах укажите `VRFUSION_ADB_SERIAL`; при неправильном выборе сетевого интерфейса задайте `VRFUSION_PC_IP`. Без ADB откройте VRFusion на телефоне сами и укажите IP ПК на экране трекинга. После изменения кодека перезапустите трансляцию: Android определяет новый поток по его заголовкам, но смена кодека не выполняется автоматически. При смене частоты дисплея перезапускать трансляцию вручную не нужно: лаунчер сам подстраивает энкодер.
-
-В Control Center поле **Лимит FPS потока** принимает числовое значение от 1 до 240 FPS (до трёх знаков после запятой, точка или запятая); по умолчанию задан лимит 120 FPS; целевой FPS может быть любым допустимым дробным значением не выше лимита и частоты источника. Изменение лимита применяется при следующем запуске VR-сессии, а адаптация под текущую частоту дисплея работает автоматически во время самой сессии. Для запуска из PowerShell можно задать лимит, например `./Start_VR_Session.ps1 -OutputFps 75.5`. Значение выше частоты источника не создаёт лишние кадры.
-
-Строка состояния закреплена над всеми вкладками: телефон, ответ драйвера SteamVR, VR-оверлей и заряд. В карточке оптики «Тракт передачи» показывает «GPU → NVENC (прямой)» или «FFmpeg (резервный)»; «Передача кадров» — частоту доставки кадров SteamVR, не FPS игры и не частоту физического экрана. В простое или при устаревшей телеметрии отображается «—».
-
-**Остановить поток** отменяет запуск или повторы FFmpeg и завершает только процессы этой сессии. Зависший запрос ADB не держит кнопку бесконечно: клиент запроса отменяется, общий сервер ADB остаётся работать. Если не удалось подтвердить очистку USB-пробросов, Stop сообщает об ошибке. Уже открытый SteamVR не закрывается. Для полной остановки драйвера и Kinect выйдите из SteamVR отдельно. Радар показывает отсутствие свежих данных, если не получал актуальную карту. Не используйте его вместо безопасной игровой зоны.
-
-### 3. Калибровка в шлеме
-* Вставьте телефон в VR-кейс (очки).
-* Посмотрите прямо перед собой и нажмите **кнопку громкости (+ или -)** на телефоне — ориентация мгновенно сцентрируется.
-* Коснитесь экрана смартфона один раз, чтобы скрыть служебный HUD со счетчиками.
-* Для сброса наклона Kinect нажмите **0° Горизонт** в панели Control Center.
-
----
-
-## 🛠️ Сборка проекта
+- **Видео:** два квадратных изображения 1080 × 1080, общий SBS-кадр 2160 × 1080; H.264 или HEVC. Нативный тракт D3D11 → NVENC избегает чтения сырого кадра через CPU при совместимой конфигурации. Для обычных режимов есть резервный тракт FFmpeg того же цветового режима.
+- **Частота кадров:** адаптация к активной герцовке выбранного телефона, включая дробные значения. Цель до 120 FPS зависит от источника, кодировщика, декодера и сети.
+- **Трекинг:** кватернионы телефона, гироскоп, модель смещения шеи, ручное центрирование; Kinect передаёт восемь ролей виртуальных трекеров (таз, грудь, стопы, колени и локти), если тело действительно обнаружено. XInput позволяет управлять виртуальными контроллерами и получать вибрацию.
+- **Управление:** нативный Rust Control Center (RU/EN) с выбором телефона, оптикой, калибровкой, диагностикой и отдельным OpenVR-оверлеем (радар помещения, пол, режимы камеры). Радар не заменяет безопасную физическую зону.
+- **Звук:** две независимые опциональные передачи: звук выбранного выхода ПК → телефон (стерео PCM16, 48 кГц) и приём микрофона телефона (стерео только при подтверждённой поддержке, иначе моно). Это пользовательский аудиомост, а не виртуальная звуковая карта Windows.
 
 ### Требования
-* **ОС драйвера и Control Center:** Windows 10/11 x64
-* **Компилятор C++:** Visual Studio 2022 (MSVC v143 x64)
-* **SDK:** Microsoft Kinect for Windows SDK v1.8
-* **Android:** PowerShell на Windows или Linux, Java JDK 17+, Android SDK `android-34` и Build-Tools `34.0.0`
-* **Rust:** `cargo` / `rustc` (для сборки `vrfusion_ui` и `vrfusion_overlay`)
 
-### Сборка Rust Control Center и VR Оверлея
-```powershell
-cargo build --locked --release --manifest-path ./vrfusion_ui/Cargo.toml
-cargo build --locked --release --manifest-path ./vrfusion_overlay/Cargo.toml
-```
+| Компонент | Минимальная конфигурация / рекомендация |
+| --- | --- |
+| ПК | Windows 10/11 x64, SteamVR, NVIDIA с рабочим NVENC. Нативный GPU-тракт использует D3D11. |
+| Смартфон | Android 7.0+ (API 24; целевой API 34), MediaCodec с аппаратным декодированием выбранного формата, VR-кейс. Экран 90/120 Гц желателен, но не обязателен. |
+| Подключение | Общая доверенная локальная сеть; USB/ADB или Wi-Fi для видео. IMU всегда передаётся по физическому Wi-Fi IPv4 выбранного телефона. |
+| Kinect и геймпад | Опционально Kinect Xbox 360 v1 с адаптером питания и Kinect SDK 1.8; XInput-геймпад. |
+| Резервный видеотракт | FFmpeg с NVENC, для HDR-конверсии нужен соответствующий фильтр (zscale); только сырой HDR10+ требует Python 3.10+ и NumPy. |
 
-Запускайте команды из корня репозитория. Обновление исходников не обновляет уже запущенное окно. Закройте старый Control Center и откройте `VRFusion_Control_Center.bat` после успешной сборки. Драйвер, установленный в SteamVR, обновляется отдельно.
+### Быстрый старт
 
-### Сборка драйвера SteamVR (`driver_vrfusion.dll`)
-Выполните скрипт сборки:
-```cmd
-build_driver.bat
-```
-Скрипт автоматически скомпилирует `driver_vrfusion.dll` и скопирует его в директорию `SteamVR\drivers\vrfusion\bin\win64\`.
+1. Соберите или возьмите **совместимые версии** драйвера, лаунчера, Control Center, оверлея и APK. Архив релизов: [Releases](https://github.com/MishkaTeva/VRFusion/releases); актуальные исходники и старый APK могут отличаться.
+2. Установите драйвер SteamVR и APK именно на нужный телефон. Для USB разрешите отладку и подтвердите ADB на устройстве; для Wireless Debugging предварительно выполните сопряжение. При прямом Wi-Fi откройте приложение вручную.
+3. Запустите `VRFusion_Control_Center.bat`. Выберите телефон через явный поиск или ручной адрес/ADB-ID, формат, битрейт (CBR 5–150 Мбит/с или CQP18) и лимит FPS. Сам поиск телефонов не запускает VR, трекинг или спаривание.
+4. Нажмите **Start VR**, разместите смартфон в VR-очках и отцентрируйте вид кнопкой громкости. Единственный готовый Kinect может быть выбран автоматически; при нескольких обнаруженных датчиках явно выберите готовый слот текущей сессии, без тихого переключения. Не считайте состояние ACTIVE доказательством трекинга тела.
+5. Чтобы закончить, нажмите **Остановить поток** или запустите `Stop_VR_Session.bat`. Уже открытый SteamVR не будет закрыт автоматически; выйдите из него отдельно, чтобы остановить драйвер и Kinect.
 
-### Опциональная сборка нативного GPU-энкодера
+Подробные команды сборки: [Build / Сборка](#build--сборка). Проверка пути к актуальному UI без запуска VR: `./Start_VR_Session.ps1 -ResolveUi`.
 
-В Visual Studio x64 Developer PowerShell выполните `./tools/native_nvenc/build.ps1 -OutputDir "$env:TEMP\vrfusion-native-new-build"`. Скрипт проверяет контрольную сумму заголовка NVIDIA, собирает EXE в новый каталог, запускает тест политики потока без оборудования и ничего не устанавливает. Чтобы лаунчер мог использовать модуль, разместите проверенный `vrfusion_gpu_consumer.exe` из этой сборки в `tools/native_nvenc/` (вместе с соответствующей версией драйвера); если файла нет, обычные цветовые режимы используют совместимый резервный тракт. Экспериментальный Dolby P8.1 требует дополнительно соответствующую `vrfusion_dovi_live.dll` и завершается без подмены режима при отсутствии совместимого модуля; другие режимы эту DLL не требуют. Подробности и явные аппаратные тесты: [tools/native_nvenc/README.md](tools/native_nvenc/README.md).
+### Разрешение, FPS и цветовые режимы
 
-### Сборка приложения Android (`VRFusion.apk`)
-Соберите APK в отдельный файл через PowerShell:
-```powershell
-./build_apk.ps1 -SkipInstall -OutputPath ./build/VRFusion-local.apk
-```
+Разрешение каждого глаза — 1:1, общий передаваемый кадр — 2160 × 1080. Физический экран телефона может иметь иные размеры; приложение сохраняет пропорции при выводе. Прежний формат 1920 × 1080 несовместим с новым именованным каналом; после обновления необходимо использовать компоненты одной ревизии.
 
-Для предыдущего диагностического HDR10+ клиента использовался APK `VRFusion-hdr-au-formatlog-b871c3e2.apk`. Для клиента эксперимента P8.1 использовался `VRFusion-dovi-p81-exp-e34d87a1.apk`. Предыдущая сборка с физическими размерами экрана использовала `BUILD_ID=display-mode-5ac8f71b` в `GET_STAT`. Обновлённый Android-интерфейс, связанные настройки рендера и автоматическая остановка принадлежащего ПК трекера используют `BUILD_ID=audio-2.2.0-fresh-92c7e4b1`. Это идентификатор сборки и проверка установленного клиента, а не новое имя пакета: пакет `com.vrfusion.tracker`, версия манифеста `2.2.0` (`20200`) сохраняются. Имя файла само по себе не подтверждает, что обновилось именно основное приложение на выбранном телефоне. Не подменяйте ранее проверенный APK автоматически; новая сборка требует отдельной проверки на устройстве.
+Лаунчер определяет чётный потолок рекомендованного рендера SteamVR по физическому экрану выбранного телефона: `2 × floor(min(1080, max(width,height)/2, min(width,height))/2)`, с учётом уже установленного более низкого лимита и опциональной связи с масштабом картинки. Это рекомендация для рендера, а не жёсткий запрет для игры. Кодируемый кадр остаётся фиксированным; временный лимит восстанавливается после остановки или через механизм восстановления при сбое.
 
-Скрипт собирает исходники из `app_src`, упаковывает ресурсы и проверяет подпись APK. По умолчанию пишет новый файл `build/VRFusion.apk`, не перезаписывает существующий APK и не обращается к телефону. `-Plan` проверяет пути без запуска сборки. `-JavaHome` и `-SdkRoot` позволяют указать расположение инструментов. Установка выполняется только по явной команде `-Deploy -DeviceSerial <serial>`.
+Лимит FPS принимает 1–240 с точностью до трёх десятичных знаков. Фактическая цель равна минимуму лимита, текущих герц экрана и частоты источника (номинально 120 FPS). Если герцовка не подтверждена, стартует не более 60 FPS; после валидной телеметрии краткая потеря ответа сохраняет последнее значение. Смена частоты подтверждается двумя последовательными одинаковыми валидными показаниями, после чего перезапускается только энкодер, возможен краткий переподъём декодера. Энергосбережение и частота экрана Android не меняются программой.
 
-### Проверки без оборудования
+| Режим | Реализация |
+| --- | --- |
+| SDR H.264 / HEVC | Основные режимы; нативный NVENC при совместимости, иначе резервный FFmpeg. |
+| HEVC Main10 SDR | 10-битный SDR; источник SteamVR остаётся SDR. |
+| HDR10 / HLG | Конверсия SDR в PQ/HLG; нативный HDR игры не захватывается. |
+| HDR10+ | Экспериментальные динамические метаданные каждого кадра по выборке; требуется подтверждение Android. Нативно до 120 FPS, сырой резерв до 60 FPS. |
+| Dolby Vision P8.1 | Эксперимент SDR → PQ с RPU. Только при подтвердившихся возможностях энкодера, экрана и декодера; без подмены HDR/SDR. Нет сертификации и проверки воспроизведения на совместимой панели. |
 
-Краткое [руководство по локальной диагностике и офлайн-проверкам](docs/diagnostics.md): кнопки Control Center и Android, ограничения показаний и безопасные синтетические команды.
+Показания кодеков, профилей и 4K от Android — заявленные параметры, а не измеренный стабильный FPS. Подробнее: [NVENC](tools/native_nvenc/README.md), [HDR10+](tools/hdr10plus/README.md), [Dolby Vision](tools/dolby_vision/README.md).
 
-Обычная CI проверяет синтаксис PowerShell, сборку APK, математику трекинга и сценарии запуска с заглушками. Это не заменяет запуск SteamVR с телефоном, NVENC, Kinect и XInput. Скрипты диагностики Kinect в `tests/` отправляют команды реальному драйверу при явном запуске. Не включайте их в фоновый прогон.
+### Что проверено
 
-### Ограничение рекомендованного рендера SteamVR по экрану телефона
-
-Новый Android-клиент сообщает физические размеры активного `Display.Mode` в `DISPLAY_WIDTH` и `DISPLAY_HEIGHT` ответа `GET_STAT` (не логическое разрешение интерфейса). Размер квадратного изображения на глаз: `2 × floor(min(1080, max(width,height)/2, min(width,height))/2)`. Например, 1080×2340 и 1080×2400 дают 1080, 1920×1080 даёт 960, 721×1601 — 720. Для старого APK лаунчер может прочитать `wm size` только с точно выбранного ADB-устройства, учитывая более узкий override; без подтверждённых размеров запуск Windows-сессии блокируется до SteamVR/кодировщика.
-
-После проверки активного VRFusion HMD штатный Windows OpenVR API (`IVRSystem_026`, `IVRSettings_003`) временно понижает только `steamvr.maxRecommendedResolution` до меньшего из вычисленного лимита и уже установленного лимита пользователя. Он не меняет scale, ручной режим, настройки конкретной игры, другие HMD или сохранённый профиль. Не повышает существующий меньший лимит. При остановке возвращает исходное значение или отсутствие ключа; при аварийном завершении контрольный процесс и журнал владельца обеспечивают восстановление, а при конфликте сохраняют новое пользовательское значение. Если внешний лимит повышен, HMD перестал быть VRFusion или рекомендация превысила предел, сессия останавливается без подмены настроек. Уменьшение физического размера ниже действующего ограничения требует нового запуска с меньшим пределом. Транспорт, геометрия глаз, зеркальный поток и декодирование остаются фиксированными 2160×1080.
-
-В новых настройках телефона включена по умолчанию опция связи масштаба изображения с рендером. Поле выбранного телефона `RENDER_SCALE_PERCENT` задаёт дополнительный предел 50–100% от физического потолка, округлённый вниз до чётного числа пикселей: например, 70% от 1080 — 756 на глаз. Масштаб выше 100%, размер HUD, разделитель и смещения не повышают потолок, а отключение опции либо старый APK сохраняют физический предел. Картинка на телефоне масштабируется сразу, изменение рекомендации SteamVR вступает в силу при следующем запуске VR-сессии; это не принудительное изменение настроек игры или разрешения видеопотока.
-
-После привязки IMU лаунчер и новый драйвер согласуют сохранённое межглазное смещение выбранного телефона в пикселях исходного SBS-кадра (−100…100), без переноса чужих настроек между устройствами. Ненулевое смещение поддерживается нативным GPU-путём; Kinect-камера — отдельный режим совместимого композитинга через CPU. Только подтверждённый драйвером режим камеры разрешает плановую смену кодировщика, а выключение камеры возвращает подходящий нативный путь без остановки SteamVR. Недоступная камера отклоняется без смены режима; `CAM_READY=1` означает свежий кадр текущего выбранного режима, не просто факт нажатия кнопки. Экспериментальный Dolby Vision не поддерживает камерный композитинг.
-
-Проверено в реальном OpenVR: при scale=2 временный лимит 1080 до старта дал рекомендацию 1080×1080; после живого SetCap720 получено 720×720 в шести измерениях, после удаления ключа восстановлены исходный лимит 8192 и рекомендация 1080×1080. В последовательных реальных сессиях Samsung, Redmi 11 Pro и Note8 также подтверждены 1080×1080 на глаз, восстановление исходного лимита 8192 и очистка журнала после остановки. Повторный запуск Note8 через старый ADB fallback прошёл. Исходный файл настроек восстановлен по SHA-256 в обеих проверках. Для Samsung получили `DISPLAY_WIDTH/HEIGHT` 1080×2340, для Redmi 11 Pro 1080×2400, для старого Note8 — 1080×2340 через выбранный ADB. Это подтверждает рекомендацию OpenVR, а не фактический размер буфера каждой игры; приложение может игнорировать её. Проверки синтетических параметров, аварийного владельца и отката concurrent-edit выполняются в Windows CI с временными фиктивными файлами, без живого SteamVR.
-
-### Автоматическая остановка трекера Android
-
-На новом клиенте запуск через ADB использует отдельный, ограниченный пакетом `PC_START`, с случайным временным идентификатором сессии. Лаунчер подтверждает принадлежность сервиса через выбранный TCP-канал 9552, продлевает её примерно каждые две секунды и перед удалением ADB-forward отправляет точный условный Stop. Android подтверждает остановку после отключения IMU, микрофона, сетевых команд, опроса настроек и запроса видеоприёмника. При обрыве связи или смерти лаунчера сервис, запущенный ПК, самостоятельно завершает работу по 15-секундному сроку действия. Устаревший идентификатор не может остановить новый либо вручную запущенный трекер; отдельный ручной трекинг сохраняется. Лаунчер не использует принудительное завершение приложения. Старый APK без действия `PC_START` можно использовать только с вручную включённым трекером; автоматическая остановка требует обновления клиента. Идентификаторы не записываются в журнал и не являются заменой криптографической сетевой аутентификации.
-
-### Привязка IMU к выбранному телефону
-
-На одном компьютере несколько телефонов могут отправлять UDP-трекинг. Для каждой сессии PC связывает реальный IPv4 выбранного телефона с драйвером до старта любого кодировщика. В USB-режиме ADB отдельно проверяет физический Wi-Fi IPv4 именно выбранного устройства (TCP-forward использует loopback); несоответствие заданному адресу или неоднозначный Wi-Fi-адрес блокирует запуск до создания forward. В Wi-Fi-режиме используется тот же физический IP, что и у видеопотока. Профиль пользователя автоматически не переписывается.
-
-На локальном управляющем UDP 9555 команды `BIND_IMU_SESSION <ipv4> <nonce>`, `RENEW_IMU_SESSION <nonce>` и `UNBIND_IMU_SESSION <nonce>` принимают точный 32-символьный hex идентификатор сессии; только точный ACK разрешает видео. Лаунчер обновляет привязку каждую секунду, TTL драйвера 6000 мс, при потере подтверждения или старом драйвере останавливается без повторной привязки и без видео. При штатном завершении освобождает только собственную привязку, иначе она истекает по TTL. Устаревший nonce не может восстановить или снять новую сессию. IMU-пакеты принимаются только с совпадающего IP; это разделение источников, а не криптографическая аутентификация сетевых пакетов.
-
-Проверено с двумя телефонами: в первой сессии Samsung счётчик принятых пакетов вырос 157→1438 при одновременном росте отброшенных 2663→3874; после остановки `BOUND=0`. Во второй сессии с Redmi 11 Pro соответствующие счётчики выросли 1642→2846 и 6006→7283, после остановки `BOUND=0`. Видео и IMU использовали один и тот же выбранный телефон. Проверки функций драйвера и сценариев лаунчера проходят на синтетических данных без реальных устройств.
-
-### Проверка адаптивной частоты на телефоне
-
-Для проверки именно физического дисплея и полного видеотракта запустите VR-сессию с совместимым Android-клиентом и установите достаточный предел FPS. Сравните активную частоту экрана с целевым FPS потока при переключении энергосбережения или режима частоты вручную, например 120 → 60 → 120 Гц. Следите за восстановлением изображения, работой SteamVR и показаниями декодера после переключения; целевой FPS сам по себе не подтверждает, что каждый кадр дошёл до экрана. Автоматические тесты с заглушкой статуса телефона и тесты политики нативного потока проверяют логику переключений и структуру HEVC, но не фактический MediaCodec, физический дисплей и стабильность сети. Аппаратные D3D11/NVENC-тесты выполняются отдельно, по явному запуску. Система адаптации не отключает энергосбережение. На подключённом Samsung фактическая частота дисплея была 60 Гц при активном энергосбережении и вернулась к 120 Гц после того, как пользователь сам выключил энергосбережение (частота экрана, не подтверждение вывода 120 уникальных кадров).
-
-### Диагностика производительности SteamVR Home
-
-На одном стенде, в SteamVR Home (2160×1080 SBS, целевые 120 FPS), сравнили локальные режимы без передачи по сети: без читателя пайпа сцена шла ~118–120 FPS, при чтении сырых кадров без кодирования ~96 FPS, при NVENC с локальным выходом в null — ~60 уникальных кадров сцены при показании энкодера ~118,5 FPS. Счётчик энкодера не равен числу уникальных кадров игры: повтор кадров/репроекция может скрыть просадку. Это исходное измерение локализовало узкое место до сети; само по себе оно не доказывало конкретную причину. После добавления нативного GPU HEVC живой A/B в SteamVR Home дал 61,07 → 119,15 уникальных FPS сцены; доля уникальных записей тайминга с `numFramePresents>1` уменьшилась с 96,52% до 0,72%. Нативный потребитель сообщил 118,75 FPS, время от публикации GPU-кадра до отправки ~3,37 мс в среднем и 4,62 мс p95 (не полная задержка до глаза). Повторный запуск дал 78,34 → 119,15 уникальных FPS. На Samsung после изменения опроса декодера на 2 мс число отправленных в SurfaceView кадров стало ~118–119,5 FPS вместо ~105–112; физическое отображение всех кадров не измерялось. Это результат только данного стенда в Home, не гарантия 120 FPS в VRChat или других играх.
-
-В трёх живых снимках графика SteamVR оранжевые столбцы соответствовали репроекции (обозначение Valve); точный синий RGB-пиксель внизу совпадал с ними во всех случаях (317/317, 220/220 и 14/14) и отсутствовал под зелёными. Временное отключение мониторинга GPU Bus с последующим восстановлением корреляцию не нарушило. Публично точное внутреннее значение синего пикселя не подтверждено, поэтому он не трактуется как отдельный показатель приложения.
-
-### Проверка пола
-
-Камера Kinect измеряет плоскость в своих координатах; SteamVR использует отдельно откалиброванную точку стояния. Чтобы проверить совпадение, удерживайте Kinect неподвижным, используйте режим стоя и сравните сетку в работающем SteamVR с физической отметкой на полу. Отсутствие свежих данных или ровная сетка на экране сами по себе совпадение не подтверждают. Не меняйте границы игровой зоны по одному показанию радара.
+- В предыдущих интеграционных проверках участвовали Samsung Galaxy S21 FE, Redmi Note 11 Pro и Redmi Note 8T. Их результаты не гарантируют совместимость других телефонов или всех режимов.
+- На стенде NVIDIA проверены H.264/HEVC при 60/120 FPS, переходы изображения в чёрный режим ожидания и обратно, IDR и Main10 SDR/PQ/HLG. В одном тесте SteamVR Home получена близкая к 120 FPS частота уникальных кадров; это не гарантия FPS в играх.
+- На Samsung получены изменяющиеся HDR10+ метаданные на выходе аппаратного декодера с привязкой к PTS. Это не измерение физической яркости/тонмаппинга панели и не захват HDR игры. Несовместимые телефоны отклоняют Dolby Vision.
+- Реальные тесты Kinect подтвердили получение кадров и свежие данные FBT при обнаружении тела. Точность суставов, соответствие аватару, удобство и безопасность комнаты требуют отдельных проверок. Пустой кадр не подтверждает FBT.
+- Синтетические проверки звукового потока не подтверждают универсальную работу микрофона. Приём PCM не создаёт виртуальный микрофон Windows.
+- CI и офлайн-тесты проверяют контракты и алгоритмы, но не заменяют реальный запуск SteamVR с оборудованием.
 
 ---
 
-## 📁 Структура репозитория
+## Architecture / Архитектура
 
+```text
+Windows PC                                      Android phone
+SteamVR compositor                              VRFusion app
+  │  2160 × 1080 SBS                               │
+  ├─ D3D11 shared textures ─┐                       │
+  └─ versioned RGBA pipe ──┴─ NVENC ── TCP 6004 ─► MediaCodec
+OpenVR driver ◄────────────────────── UDP 9550 ─── IMU
+  ├─ Kinect v1 skeleton / FBT (optional)
+  └─ XInput controllers (optional)
+Control Center ◄───────────────────── TCP/UDP 9552 ─► phone control
+  ├─ driver telemetry/control (UDP 9555)
+  └─ overlay control (UDP 9557); radar data (UDP 9556)
 ```
-VRFusion/
-├── .github/                     # GitHub Actions CI & шаблоны Issues
-│   ├── workflows/ci.yml         # Сборка APK и проверки без оборудования
-│   └── ISSUE_TEMPLATE/          # Шаблоны баг-репортов и предложений
-├── AndroidApp/                  # Исходный Android-проект
-├── app_src/                     # Исходный код приложения VRFusion (Java, AndroidManifest, res)
-├── driver_vrfusion/             # Исходный код C++ драйвера SteamVR
-│   ├── openvr/                  # Заголовочные файлы OpenVR Driver API
-│   ├── resources/               # Манифесты драйвера, иконки статусов и профили ввода
-│   └── src/driver_vrfusion.cpp  # Основной код драйвера (Display, Kinect FBT, Named Pipe)
-├── platform-tools/              # Утилиты Android Debug Bridge (ADB)
-├── tests/                       # Автотесты без оборудования и диагностические тесты Kinect
-├── tools/                       # Вспомогательные модули и эксперименты
-│   ├── dolby_vision/            # Экспериментальный сериализатор Dolby Vision P8.1 (Rust)
-│   ├── hdr10plus/               # Сырой резервный генератор динамических метаданных HDR10+
-│   ├── native_nvenc/            # Нативный D3D11/NVENC GPU-энкодер (HEVC/H.264/Main10/HDR10+)
-│   ├── pc_audio/                # Нативный Windows аудиомост VRA1 и план виртуального драйвера
-│   └── vrchat/                  # Утилита аудита FBT и скрипты экспорта аватара (Unity/UdonSharp)
-├── build_driver.bat             # Скрипт сборки драйвера SteamVR
-├── build_driver.ps1             # PowerShell-сборщик драйвера
-├── build_apk.ps1                # Сборщик Android APK; установка только по явному флагу
-├── vrfusion_ui/                 # Нативный Rust GUI (VRFusion Control Center)
-├── vrfusion_overlay/            # Нативный Rust OpenVR оверлей (радар, пол, камера)
-├── SteamVR_Render_Cap.ps1       # Временная аренда лимита разрешения рендера SteamVR
-├── SteamVR_Render_Cap_Watchdog.ps1 # Сторожевой процесс восстановления лимита SteamVR
-├── SteamVR_Render_Settings.cs   # C# обёртка OpenVR IVRSystem/IVRSettings для аренды лимита
-├── Video_Frame_Marker.cs        # Экспериментальная разметка кадров (framecrc -> Annex B AUD)
-├── Start_VR_Session.bat         # 1-Click запуск VR сессии
-├── Start_VR_Session.ps1         # Логика запуска ADB, SteamVR и FFmpeg NVENC пайплайна
-├── Stop_VR_Session.bat          # Остановка трансляции и дочерних процессов VRFusion
-├── VRFusion_Control_Center.bat  # Быстрый запуск панели управления
-├── CONTRIBUTING.md              # Руководство по участию в проекте
-├── LICENSE                      # Лицензия MIT
-└── README.md                    # Документация проекта
-```
+
+The launcher owns the session and coordinates the selected peer, transport, encoder and temporary render-cap lease. Native and raw encoders do not own one stream simultaneously. The exact selected physical IPv4 is bound to the driver before the encoder starts; IP filtering is source selection, not cryptographic device authentication.
+
+Лаунчер управляет только своей сессией и связывает выбранный телефон, транспорт, энкодер и временный лимит рендера. Привязка IMU по точному физическому IPv4 предотвращает случайное управление от другого телефона, но не является криптографической аутентификацией.
+
+| Port | Protocol | Purpose / Назначение |
+| --- | --- | --- |
+| 6004 | TCP | Encoded stereo video / стереовидео |
+| 6005 | TCP | Optional session audio / опциональный звук |
+| 9550 | UDP | Phone IMU → PC / ориентация телефона |
+| 9552 | TCP/UDP | Phone control and status / команды, `GET_STAT` |
+| 9553 | UDP | Explicit local phone discovery / поиск и опрос возможностей |
+| 9555 | UDP | Driver command and telemetry / команды и состояние драйвера |
+| 9556 | UDP | Driver → radar overlay / данные радара |
+| 9557 | UDP | Overlay control / управление оверлеем |
+
+Keep these services on the trusted local network. Do not expose them directly to the Internet. Open only required firewall routes, and use USB/ADB forwards owned by the session.
+
+Используйте доверенную локальную сеть, не пробрасывайте эти сервисы напрямую в Интернет. Открывайте только необходимые правила и пробросы портов.
 
 ---
 
-## 📜 Лицензия
+## Build / Сборка
 
-Проект распространяется под открытой лицензией **MIT**. Подробности в файле [LICENSE](LICENSE).
+Build the matching components from repository root. **A build is not an installation.** Stop SteamVR before replacing its driver, close the older Control Center/overlay before replacing their executables, and keep the Android package signature compatible when updating an existing installation.
+
+Собирайте компоненты одной ревизии из корня репозитория. Сборка сама по себе не означает обновление установленной программы. Перед обновлением драйвера закройте SteamVR, перед заменой UI/оверлея завершите старые экземпляры; для обновления Android нужна совместимая подпись APK.
+
+### Toolchain
+
+- Visual Studio 2022, MSVC v143 x64, C++17; Microsoft Kinect for Windows SDK v1.8 for the driver.
+- Rust and Cargo for the Control Center and overlay.
+- JDK 17+ (Java 8-compatible APK source), Android SDK platform 34 and Build-Tools 34.0.0, PowerShell for the APK.
+- Python 3.10+ for Python diagnostics; FFmpeg/ffprobe where a fixture requires them.
+
+### Windows driver and Rust applications / Драйвер и приложения
+
+```powershell
+# Build the driver without installing it / Сборка без установки
+.\build_driver.ps1 -NoInstall
+
+# Build UI and overlay / Сборка UI и оверлея
+cargo build --locked --release --manifest-path .\vrfusion_ui\Cargo.toml
+cargo build --locked --release --manifest-path .\vrfusion_overlay\Cargo.toml
+```
+
+The driver build produces `driver_vrfusion/bin/win64/driver_vrfusion.dll` in the checkout. To install it into the script's SteamVR driver directory, use `build_driver.ps1` without `-NoInstall` only when intentionally updating that installation. `build_driver.bat` is the alternative installer-style script. If SteamVR is installed at a nonstandard location, inspect the scripts and use your actual driver path.
+
+The launcher prefers `vrfusion_ui/target/release/vrfusion_ui.exe` and `vrfusion_overlay/target/release/vrfusion_overlay.exe`, then the corresponding root release executable. Open the Control Center using `VRFusion_Control_Center.bat`.
+
+Драйвер собирается в `driver_vrfusion/bin/win64/driver_vrfusion.dll`; запуск `build_driver.ps1` без `-NoInstall` явно обновляет установку SteamVR по пути из скрипта. Если SteamVR установлен в другом месте, проверьте его фактическую папку. Лаунчер сначала использует Rust EXE из каталогов `target/release`, затем EXE в корне релиза.
+
+### Android APK
+
+```powershell
+# Validate paths without building / Проверка путей
+.\build_apk.ps1 -Plan
+
+# Build an APK into a new output file, no phone access
+# Собрать APK без установки на телефон
+.\build_apk.ps1 -SkipInstall -OutputPath .\build\VRFusion-local.apk
+```
+
+The active APK source is `app_src/`. The current manifest is package `com.vrfusion.tracker`, version 2.2.0 (20200), min SDK 24, target SDK 34. `BUILD_ID` in the selected client's status identifies the actual build, more reliably than an APK filename. The output path must not already exist. Use `-JavaHome` and `-SdkRoot` if needed; deployment requires the explicit `-Deploy -DeviceSerial <serial>` arguments.
+
+Актуальные исходники APK находятся в `app_src/`. Имя пакета и версия манифеста не меняются при каждой диагностической сборке; фактический установленный клиент проверяется по `BUILD_ID`. Сборщик не перезаписывает существующий файл и устанавливает APK только по явной команде с точным ID устройства.
+
+### Optional native helpers / Опциональные нативные модули
+
+From a Visual Studio x64 Developer PowerShell, each builder expects a **new output directory**. It builds and runs its targeted pure tests; it does not install into SteamVR or touch phones.
+
+Из Visual Studio x64 Developer PowerShell выполняйте сборку только в новый каталог. Скрипты запускают собственные целевые тесты, но не устанавливают компоненты автоматически.
+
+```powershell
+.\tools\native_nvenc\build.ps1 -OutputDir "$env:TEMP\vrfusion-nvenc-new"
+.\tools\pc_audio\build.ps1 -OutputDir "$env:TEMP\vrfusion-audio-new"
+.\tools\render_cap\build.ps1 -OutputDir "$env:TEMP\vrfusion-watchdog-new"
+```
+
+| Built executable | Expected launcher location |
+| --- | --- |
+| Native encoder | `tools/native_nvenc/vrfusion_gpu_consumer.exe` |
+| Audio bridge | `tools/pc_audio/vrfusion_audio_bridge.exe` |
+| Native restore watchdog | `tools/render_cap/vrfusion_render_cap_watchdog.exe` |
+
+Explicitly place only verified matching build artifacts at these paths. Missing native encoder uses the compatible FFmpeg path for ordinary modes; Dolby Vision requires its separate matching serializer DLL and fails closed if unavailable. The audio bridge is optional and only owns explicitly enabled session directions. See the [audio guide](tools/pc_audio/README.md), [virtual audio driver plan](tools/pc_audio/VIRTUAL_AUDIO_DRIVER_PLAN.md) and [watchdog guide](tools/render_cap/README.md).
+
+Размещайте только проверенные артефакты совместимой ревизии. Для обычного видео при отсутствии нативного энкодера используется резервный FFmpeg; эксперимент Dolby Vision требует отдельную DLL и не переключается на другой режим под тем же названием. Аудиомост работает только по явному включению направлений сессии.
+
+---
+
+## Tests / Проверки
+
+These commands exercise source contracts and synthetic fixtures without launching SteamVR, Kinect or a phone. Run C++ tests from a Developer Shell. Some fixture runners require FFmpeg/ffprobe or a C++17 compiler.
+
+Эти команды проверяют исходники и синтетические сценарии без запуска реального оборудования. Для C++-тестов используйте Developer Shell; некоторые тесты требуют FFmpeg/ffprobe.
+
+```powershell
+python -B tests/test_stereo_contract.py
+python -B tests/test_adaptive_refresh_contract.py
+python -B tests/test_driver_pose.py
+python -B tests/test_joint_confidence_replay.py
+python -B tests/test_codec_fixture.py
+cargo test --locked --manifest-path .\vrfusion_ui\Cargo.toml
+cargo test --locked --manifest-path .\vrfusion_overlay\Cargo.toml
+```
+
+See the [workflow](.github/workflows/ci.yml) and [diagnostics guide](docs/diagnostics.md) for additional Java/C++/Python tests and explicit hardware-only procedures. Avoid treating every test under `tests/` or every native fixture as an unattended safe command: some intentionally talk to a live driver or GPU.
+
+Не запускайте все скрипты диагностики без разбора: некоторые предназначены для явной проверки реального драйвера или GPU. Не интерпретируйте успех синтетического теста как доказательство работы устройства.
+
+## Documentation / Документация
+
+| Guide | Scope / Назначение |
+| --- | --- |
+| [Local diagnostics](docs/diagnostics.md) | Read-only telemetry, troubleshooting, exact ownership and offline checks / локальная диагностика и ограничения показаний |
+| [Native GPU encoder](tools/native_nvenc/README.md) | D3D11/NVENC protocol, modes, capability gates and fixture tests / нативный GPU-тракт |
+| [Render cap](tools/render_cap/README.md) | Temporary recommendation lease and recovery / временный лимит рендера |
+| [HDR10+](tools/hdr10plus/README.md), [Dolby Vision](tools/dolby_vision/README.md) | Experimental metadata and evidence limits / экспериментальные цветовые режимы |
+| [Audio bridge](tools/pc_audio/README.md) | Explicit selected phone and Windows endpoint routing / аудиомост |
+| [VRChat calibration](tools/vrchat/README.md) | Optional avatar-profile workflow and its limits / опциональная калибровка под аватар |
+| [Seated preview](docs/seated_accessibility_preview.md), [sole contact](docs/sole_contact_preview.md), [twist axis](tools/diagnostics/fbt_twist_axis_cli.md) | Offline hypothetical calibration/math, not applied live / офлайн-расчёты, не меняющие трекинг |
+| [SDR downscale contract](tools/native_nvenc/stereo_downscale_plan.md) | Offline geometry policy, not a live transport setting / офлайн-контракт масштабирования |
+
+**Experimental scope:** the offline calibration previews, confidence replay, handoff policies, silhouette presentation contracts and SDR downscale reference are preparation and testable building blocks. Their existence does not imply a deployed live mode, automatic physical calibration, invisible device handoff, or verified performance improvement. The live transport is still fixed at 2160 × 1080.
+
+**Границы экспериментов:** офлайн-предпросмотры калибровки, диагностический replay, политики передачи сессии, контракт силуэта и эталонное масштабирование SDR — проверяемые подготовительные модули, а не обещание готовых живых функций. Они не подтверждают автоматическую физическую калибровку, незаметное переключение устройств или ускорение реальной системы. Живой видеотранспорт пока фиксирован на 2160 × 1080.
+
+## Repository layout / Структура
+
+```text
+app_src/              Java Android client, manifest and resources
+driver_vrfusion/      C++ OpenVR driver, resources and bundled API headers
+vrfusion_ui/          Rust Control Center
+vrfusion_overlay/     Rust OpenVR overlay
+tools/native_nvenc/   Native D3D11/NVENC encoder and fixtures
+tools/hdr10plus/      Raw HDR10+ helper
+tools/dolby_vision/   Experimental P8.1 serializer
+tools/pc_audio/       Windows user-mode audio bridge
+tools/render_cap/    Native watchdog helper
+tools/diagnostics/   Offline diagnostic tools
+tools/vrchat/        Explicit VRChat calibration aids
+tests/               Unit, contract and fixture tests
+docs/                Diagnostics and offline previews
+legacy/              Historical prototypes (not the current runtime)
+sdk/                 Bundled Android SDK dependency files
+platform-tools/      Android platform-tool dependencies
+build/               Local build output (ignored; created as needed)
+tools/release/       Release metadata and packaging
+.github/             CI and issue templates
+build_apk.ps1        Active APK builder (app_src/)
+build_driver.ps1     Driver build/installation entry point
+Start_VR_Session.ps1 Session coordinator
+```
+
+[Legacy projects](legacy/README.md) are kept separately in `legacy/AndroidApp/`, `legacy/PCServer/` and `legacy/server_src/`. They are not the current APK, driver or launcher build entry points. The standalone legacy monitor must not run alongside a normal VRFusion session. The older Python Control Center remains a fallback; the Rust application is the primary UI. Root launch scripts, settings helpers and matching runtime binaries retain their established paths for portable releases. Local settings, caches and temporary artifacts are ignored; keep them out of source commits.
+
+[Устаревшие проекты](legacy/README.md) вынесены отдельно: `legacy/AndroidApp/`, `legacy/PCServer/` и `legacy/server_src/`. Они не являются актуальными точками сборки APK, драйвера или запуска. Отдельный старый монитор нельзя запускать одновременно с обычной сессией VRFusion. Python-панель сохранена как резервная, основная панель написана на Rust. Корневые скрипты и вспомогательные модули сохраняют привычные пути для переносимых релизов. Локальные настройки, кэши и временные артефакты исключены из Git.
+
+## License / Лицензия
+
+VRFusion is licensed under the [MIT License](LICENSE). Third-party libraries, headers and tools retain their own licenses. For bug reports and contributions, see [Issues](https://github.com/MishkaTeva/VRFusion/issues) and [CONTRIBUTING.md](CONTRIBUTING.md).
+
+VRFusion распространяется по [лицензии MIT](LICENSE). Сторонние библиотеки, заголовки и инструменты имеют собственные лицензии. Ошибки и предложения: [Issues](https://github.com/MishkaTeva/VRFusion/issues), правила участия — [CONTRIBUTING.md](CONTRIBUTING.md).

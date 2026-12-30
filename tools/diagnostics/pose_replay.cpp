@@ -1,12 +1,16 @@
 // B5/I4 deterministic SYNTHETIC replay of actual production pose math.
 // No device, OpenVR runtime, file trace, network, audio, or image access.
 #include "pose_math.h"
+#include "joint_confidence.h"
 #include <cassert>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <iostream>
 #include <stdexcept>
+#include <array>
+#include <string_view>
+#include <vector>
 
 namespace {
 constexpr uint32_t kSeed=0x9e3779b9u;
@@ -188,20 +192,25 @@ AngularRampStop angular_ramp_stop(){
     }
     return {millidegrees(peakError),settleMs};
 }
+// Shared synthetic input schedule. The opt-in confidence diagnostic shadows
+// these observations; the production-pose replay never consumes its outputs.
+constexpr uint64_t kLegStartMs=40000;
+constexpr int kLegMeasuredSamples=3,kLegMissingSamples=12;
+constexpr float kLegRecoveredX=.2f,kLegY=.4f,kLegZ=.3f;
+float leg_measured_x(int sample){return .02f*static_cast<float>(sample);}
 struct Dropout {int held,expired,firstExpiryAge;long long reacquireVelocityUmPerSec;};
 Dropout dropout(){
     Interpolator pose;MeasuredLeg leg;
-    uint64_t time=40000;
-    for(int sample=0;sample<3;++sample){
+    uint64_t time=kLegStartMs;
+    for(int sample=0;sample<kLegMeasuredSamples;++sample){
         ReplayClock::at(time);
-        if(!leg.Update(pose,time,true,true,.02f*static_cast<float>(sample),.4f,.3f,identity))
+        if(!leg.Update(pose,time,true,true,leg_measured_x(sample),kLegY,kLegZ,identity))
             throw std::runtime_error("leg trace rejected");
         time+=kSampleMs;
     }
     const uint64_t lastMeasured=time-kSampleMs;
     int held=0,expired=0,firstExpired=-1;
-    constexpr int lostSamples=12;
-    for(int frame=0;frame<lostSamples;++frame,time+=kSampleMs){
+    for(int frame=0;frame<kLegMissingSamples;++frame,time+=kSampleMs){
         ReplayClock::at(time);
         // Missing/inferred positions must never refresh measured validity.
         if(leg.Update(pose,time,true,false,9,9,9,identity))
@@ -217,21 +226,179 @@ Dropout dropout(){
         if(output.vecVelocity[0]!=0.0)throw std::runtime_error("dropout velocity was not held");
     }
     ReplayClock::at(time);
-    if(!leg.Update(pose,time,true,true,.2f,.4f,.3f,identity))
+    if(!leg.Update(pose,time,true,true,kLegRecoveredX,kLegY,kLegZ,identity))
         throw std::runtime_error("leg reacquisition rejected");
     vr::DriverPose_t output{};leg.FillPose(pose,output,time,true);
     if(!output.poseIsValid||leg.Phase(time)!=KinectLegPhase::Measured)
         throw std::runtime_error("leg did not reacquire");
     return {held,expired,firstExpired,micrometres(std::abs(output.vecVelocity[0]))};
 }
+
+// B2: measured/inferred are input evidence categories, while Held is a static
+// synthetic output, never a velocity prediction. No calibrated bone-ratio
+// evidence exists in the source replay; it stays explicitly absent on every
+// observation. The synthetic reference trajectory below is independent of the
+// tracker decision and is used only to score its shadow output, never as input
+// on missing frames or as a substitute pose for the production replay.
+using vrfusion_fbt::JointConfidenceTracker;
+using vrfusion_fbt::JointState;
+using vrfusion_fbt::JointTrackKind;
+using vrfusion_fbt::Vec3f;
+constexpr int kJointRecoverySamples=4;
+struct JointSampleMetric {
+    unsigned epoch;
+    uint64_t relativeMs;
+    JointTrackKind input;
+    JointState state;
+    bool fresh, synthetic, ratioVerified, duplicate;
+    bool hasResidual;
+    long long residualUm;
+};
+struct JointMetrics {
+    std::vector<JointSampleMetric> samples;
+    std::array<unsigned,4> stateCounts{};
+    unsigned freshMeasured=0, inputInferred=0, inputNotTracked=0, duplicates=0;
+    unsigned dropoutHeld=0, dropoutLost=0, reacquireSynthetic=0;
+    int firstLossAgeMs=-1, reacquireFreshAfterMs=-1;
+    bool epochResetLost=false, epochFreshMeasured=false;
+    Rms residual;
+    double maxResidual=0;
+};
+const char* joint_state(JointState v){
+    switch(v){
+    case JointState::Lost:return "lost";
+    case JointState::Measured:return "measured";
+    case JointState::Held:return "held";
+    case JointState::Reacquiring:return "reacquiring";
+    }
+    throw std::runtime_error("invalid synthetic joint state");
 }
-int main(){
+const char* joint_input(JointTrackKind v){
+    switch(v){
+    case JointTrackKind::NotTracked:return "not_tracked";
+    case JointTrackKind::Inferred:return "inferred";
+    case JointTrackKind::Tracked:return "tracked";
+    }
+    throw std::runtime_error("invalid synthetic joint input");
+}
+const char* json_bool(bool v){return v?"true":"false";}
+
+JointMetrics joint_confidence_replay(){
+    JointMetrics result;
+    JointConfidenceTracker tracker;
+    uint64_t time=kLegStartMs;
+    unsigned epoch=1;
+    uint64_t priorTime=0;
+    auto sample=[&](JointTrackKind kind,Vec3f observation,double referenceX){
+        const bool duplicate=time==priorTime;
+        priorTime=time;
+        const auto d=tracker.Observe({time,observation,kind,false,0.0f});
+        const auto stateIndex=static_cast<std::size_t>(d.state);
+        if(stateIndex>=result.stateCounts.size()||d.boneRatioVerified||
+                (d.isMeasured!=(d.state==JointState::Measured))||
+                (d.isFresh&&(d.state!=JointState::Measured||kind!=JointTrackKind::Tracked||duplicate))||
+                (d.isSynthetic!=(d.state==JointState::Held||d.state==JointState::Reacquiring)))
+            throw std::runtime_error("contradictory synthetic joint evidence");
+        ++result.stateCounts[stateIndex];
+        if(d.state==JointState::Measured&&d.isFresh)++result.freshMeasured;
+        if(kind==JointTrackKind::Inferred)++result.inputInferred;
+        if(kind==JointTrackKind::NotTracked)++result.inputNotTracked;
+        if(duplicate)++result.duplicates;
+        const bool valid=d.state!=JointState::Lost&&!duplicate;
+        long long um=0;
+        if(valid){
+            const double error=std::hypot(std::hypot(static_cast<double>(d.position.x)-referenceX,
+                static_cast<double>(d.position.y)-static_cast<double>(kLegY)),
+                static_cast<double>(d.position.z)-static_cast<double>(kLegZ));
+            um=micrometres(error);
+            result.residual.add(error);result.maxResidual=std::max(result.maxResidual,error);
+        }
+        // Lost has no valid position even if the pure tracker retains its last
+        // output internally. Duplicate timestamps are likewise not independent
+        // residual evidence. Never score or expose these stale coordinates.
+        result.samples.push_back({epoch,time-kLegStartMs,kind,d.state,d.isFresh,d.isSynthetic,d.boneRatioVerified,duplicate,valid,um});
+        return d;
+    };
+    for(int i=0;i<kLegMeasuredSamples;++i,time+=kSampleMs){
+        sample(JointTrackKind::Tracked,{leg_measured_x(i),kLegY,kLegZ},.02*static_cast<double>(i));
+    }
+    const uint64_t lastMeasured=time-kSampleMs;
+    for(int j=0;j<kLegMissingSamples;++j,time+=kSampleMs){
+        // The original leg replay marks all twelve observations as missing.
+        // Explicitly split them into two SYNTHETIC evidence kinds here: the
+        // original recording has no SDK-level Inferred vs NotTracked label.
+        const auto kind=(j%2==0)?JointTrackKind::Inferred:JointTrackKind::NotTracked;
+        const double reference=.04+.16*static_cast<double>(j+1)/static_cast<double>(kLegMissingSamples+1);
+        const auto d=sample(kind,{9,9,9},reference);
+        if(d.state==JointState::Held)++result.dropoutHeld;
+        if(d.state==JointState::Lost){
+            ++result.dropoutLost;
+            if(result.firstLossAgeMs<0)result.firstLossAgeMs=static_cast<int>(time-lastMeasured);
+        }
+    }
+    // Same first recovery observation as the original replay. Three more
+    // explicitly synthetic observations at the fixed target demonstrate the
+    // confidence tracker's own four-step reacquisition behavior.
+    const uint64_t recoveryStart=time;
+    for(int i=0;i<kJointRecoverySamples;++i){
+        const auto d=sample(JointTrackKind::Tracked,{kLegRecoveredX,kLegY,kLegZ},.2);
+        if(d.state==JointState::Reacquiring)++result.reacquireSynthetic;
+        if(d.state==JointState::Measured&&d.isFresh&&result.reacquireFreshAfterMs<0)
+            result.reacquireFreshAfterMs=static_cast<int>(time-recoveryStart);
+        if(i+1<kJointRecoverySamples)time+=kSampleMs;
+    }
+    // Explicit duplicate of the final recovery timestamp, contradictory raw
+    // position deliberately ignored by the actual state-machine duplicate rule.
+    sample(JointTrackKind::Tracked,{9,9,9},.2);
+    // Explicit synthetic owner epoch transition. Reset the shadow tracker,
+    // never allow prior output/measurement state to carry across this boundary.
+    ++epoch;tracker.Reset();time+=kSampleMs;
+    const auto lost=sample(JointTrackKind::NotTracked,{9,9,9},.8);
+    result.epochResetLost=lost.state==JointState::Lost&&!lost.isFresh;
+    time+=kSampleMs;
+    const auto renewed=sample(JointTrackKind::Tracked,{.8f,kLegY,kLegZ},.8);
+    result.epochFreshMeasured=renewed.state==JointState::Measured&&renewed.isFresh;
+    return result;
+}
+void print_joint_confidence(const JointMetrics& j){
+    std::cout<<",\"joint_confidence\":{\"scope\":\"synthetic_shadow_confidence_diagnostic\",\"runtime_wired\":false,\"provenance_verified\":false,\"pose_positions_overwritten\":false,\"heuristic_state_only\":true,\"bone_ratio_evidence\":\"unknown\",\"missing_kind_source\":\"explicit_alternating_synthetic\",\"residual_reference\":\"analytic_fixture_only\",\"samples\":[";
+    bool first=true;
+    for(const auto& row:j.samples){
+        if(!first)std::cout<<',';
+        first=false;
+        std::cout<<"{\"epoch\":"<<row.epoch<<",\"t_ms\":"<<row.relativeMs
+            <<",\"input\":\""<<joint_input(row.input)<<"\",\"state\":\""<<joint_state(row.state)
+            <<"\",\"fresh\":"<<json_bool(row.fresh)<<",\"synthetic\":"<<json_bool(row.synthetic)
+            <<",\"bone_ratio_verified\":"<<json_bool(row.ratioVerified)<<",\"duplicate_timestamp\":"<<json_bool(row.duplicate)
+            <<",\"residual_um\":";
+        if(row.hasResidual)std::cout<<row.residualUm;else std::cout<<"null";
+        std::cout<<'}';
+    }
+    std::cout<<"],\"state_counts\":{\"lost\":"<<j.stateCounts[0]<<",\"measured\":"<<j.stateCounts[1]
+        <<",\"held\":"<<j.stateCounts[2]<<",\"reacquiring\":"<<j.stateCounts[3]
+        <<"},\"fresh_measured_samples\":"<<j.freshMeasured<<",\"inferred_input_samples\":"<<j.inputInferred
+        <<",\"not_tracked_input_samples\":"<<j.inputNotTracked<<",\"duplicate_timestamp_samples\":"<<j.duplicates
+        <<",\"dropout\":{\"held_samples\":"<<j.dropoutHeld<<",\"lost_samples\":"<<j.dropoutLost
+        <<",\"first_loss_age_ms\":";
+    if(j.firstLossAgeMs<0)std::cout<<"null";else std::cout<<j.firstLossAgeMs;
+    std::cout<<",\"reacquiring_samples\":"<<j.reacquireSynthetic<<",\"fresh_reacquire_after_ms\":";
+    if(j.reacquireFreshAfterMs<0)std::cout<<"null";else std::cout<<j.reacquireFreshAfterMs;
+    std::cout<<"},\"residual\":{\"valid_samples\":"<<j.residual.count<<",\"rms_um\":"<<j.residual.value()
+        <<",\"max_um\":"<<micrometres(j.maxResidual)<<"},\"epoch_reset\":{\"first_missing_is_lost\":"<<json_bool(j.epochResetLost)
+        <<",\"first_tracked_is_fresh_measured\":"<<json_bool(j.epochFreshMeasured)<<"}}";
+}
+}
+int main(int argc,char** argv){
+    const bool includeJoint=argc==2&&std::string_view(argv[1])=="--joint-confidence";
+    if(argc!=1&&!includeJoint){std::cerr<<"usage: pose_replay [--joint-confidence] (fixed synthetic fixture only)\n";return 2;}
     try{
         const auto a=stationary();
         const auto b=step_stop();
         const auto c=dropout();
         const auto angular=angular_stationary();
         const auto ramp=angular_ramp_stop();
+        JointMetrics joint;
+        if(includeJoint)joint=joint_confidence_replay();
         std::cout<<"{\"schema\":1,\"scope\":\"synthetic_pose_replay\",\"seed\":"<<kSeed
             <<",\"sample_ms\":"<<kSampleMs<<",\"presentation_offset_ms\":"<<kPresentationMs
             <<",\"stationary\":{\"samples\":"<<kStationarySamples<<",\"raw_rms_um\":"<<a.rawRms
@@ -250,7 +417,9 @@ int main(){
             <<",\"settle_error_mdeg\":"<<millidegrees(kYawSettleDegrees)<<",\"settle_delta_mdeg\":"<<millidegrees(kYawSettleDegrees)
             <<",\"peak_error_mdeg\":"<<ramp.peakError<<",\"settled_after_ms\":";
         if(ramp.settleMs<0)std::cout<<"null";else std::cout<<ramp.settleMs;
-        std::cout<<"}}}\n";
+        std::cout<<"}}";
+        if(includeJoint)print_joint_confidence(joint);
+        std::cout<<"}\n";
         return 0;
     }catch(const std::exception& e){std::cerr<<"synthetic replay failed: "<<e.what()<<"\n";return 1;}
 }

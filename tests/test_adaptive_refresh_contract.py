@@ -50,6 +50,36 @@ class AdaptiveRefreshContractTest(unittest.TestCase):
             )
             self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
 
+    def test_native_quarter_gop_rounding_matches_raw_encoder(self):
+        # Extract the real raw fallback assignment, not a second formula.
+        self.run_checks(r"""
+$assignments = @($ast.FindAll({
+    param($x)
+    $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+    $x.Left -is [System.Management.Automation.Language.VariableExpressionAst] -and
+    $x.Left.VariablePath.UserPath -ceq 'gop'
+}, $false))
+Assert-Equal $assignments.Count 1 'unique actual FFmpeg GOP assignment'
+$gopAssignment = [scriptblock]::Create($assignments[0].Extent.Text)
+foreach ($case in @(
+    @{ Rate=1.0; Frames=1 },
+    @{ Rate=6.0; Frames=2 },
+    @{ Rate=10.0; Frames=3 },
+    @{ Rate=23.976; Frames=6 },
+    @{ Rate=59.94; Frames=15 },
+    @{ Rate=60.0; Frames=15 },
+    @{ Rate=75.5; Frames=19 },
+    @{ Rate=89.999; Frames=22 },
+    @{ Rate=90.0; Frames=23 },
+    @{ Rate=90.001; Frames=23 },
+    @{ Rate=120.0; Frames=30 }
+)) {
+    $streamFps=$case.Rate
+    . $gopAssignment
+    Assert-Equal $gop $case.Frames "Quarter-GOP at $streamFps FPS"
+}
+""")
+
     def test_wire_values_fractional_modes_and_locale(self):
         self.run_checks(r"""
 $culture = [Globalization.CultureInfo]::GetCultureInfo('ru-RU')

@@ -30,6 +30,9 @@ final class AudioDuplex implements AutoCloseable {
     private static final AudioCapture<AudioRecord> CAPTURE = new AudioCapture<>(
             AudioRecord::stop, AudioRecord::release,
             () -> Log.w(TAG,"AudioRecord release uncertain; capture quarantined until process restart"));
+    // Playback ownership also survives a cancelled socket or a stalled vendor
+    // write/configure/release. Never overlap two native playback tracks.
+    private static final AudioWire.PlaybackOwner<AudioTrack> PLAYBACK = new AudioWire.PlaybackOwner<>(AudioTrack::release);
     private final VRFusionService service;
     private final InetAddress selectedPc;
     private final String token;
@@ -268,21 +271,25 @@ final class AudioDuplex implements AutoCloseable {
                 }
             }catch(IOException|InterruptedException|RuntimeException e){close();}
         }
-        private AudioTrack createTrack(){
+        private AudioTrack createTrack(AudioWire.PlaybackOwner.Lease<AudioTrack> owner,long epoch){
             int min=AudioTrack.getMinBufferSize(AudioWire.RATE,AudioFormat.CHANNEL_OUT_STEREO,AudioFormat.ENCODING_PCM_16BIT);
             if(min<=0)return null;
             AudioTrack.Builder b=new AudioTrack.Builder().setAudioAttributes(new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build())
                 .setAudioFormat(new AudioFormat.Builder().setSampleRate(AudioWire.RATE).setEncoding(AudioFormat.ENCODING_PCM_16BIT).setChannelMask(AudioFormat.CHANNEL_OUT_STEREO).build())
                 .setTransferMode(AudioTrack.MODE_STREAM).setBufferSizeInBytes(Math.max(min,AudioWire.MAX_FRAMES*16));
             if(Build.VERSION.SDK_INT>=26)b.setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY);
-            AudioTrack t=b.build();
-            if(t.getState()!=AudioTrack.STATE_INITIALIZED||t.getSampleRate()!=AudioWire.RATE||t.getChannelCount()!=2){t.release();return null;}
-            return t;
+            if(!playbackCurrent(epoch))return null;
+            return owner.allocate(b::build);
+        }
+        private void retirePlayback(AudioWire.PlaybackOwner.Lease<AudioTrack> owner){
+            if(owner!=null&&!owner.retire())Log.w(TAG,"Playback release uncertain; playback quarantined until process restart");
         }
         private void playLoop(Object muteEpoch){
             try{android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_AUDIO);}catch(RuntimeException ignored){}
             AudioTrack track=null;boolean failed=false;float lastVolume=-1f;
+            AudioWire.PlaybackOwner.Lease<AudioTrack> trackOwner=null;
             long trackEpoch=-1L;
+            final AudioWire.PlaybackOwner.BusyRetry busyRetry=new AudioWire.PlaybackOwner.BusyRetry();
             final PlaybackFadeIn fade=new PlaybackFadeIn();
             try{
                 while(!closed&&fresh()){
@@ -292,12 +299,12 @@ final class AudioDuplex implements AutoCloseable {
                     }
                     long epoch=playbackEpoch;
                     if(trackEpoch!=epoch){
-                        if(track!=null){track.release();track=null;}
-                        trackEpoch=epoch;failed=false;lastVolume=-1f;fade.reset();playbackFailed();
+                        if(trackOwner!=null){retirePlayback(trackOwner);trackOwner=null;track=null;}
+                        trackEpoch=epoch;failed=false;lastVolume=-1f;busyRetry.reset();fade.reset();playbackFailed();
                     }
-                    if(!playWanted){if(track!=null){track.release();track=null;lastVolume=-1f;}failed=false;fade.reset();playbackFailed();synchronized(this){if(!closed&&!playWanted)wait(100);}continue;}
+                    if(!playWanted){if(trackOwner!=null){retirePlayback(trackOwner);trackOwner=null;track=null;lastVolume=-1f;}failed=false;busyRetry.reset();fade.reset();playbackFailed();synchronized(this){if(!closed&&!playWanted)wait(100);}continue;}
                     if(!playbackCurrent(trackEpoch)){
-                        if(track!=null){track.release();track=null;lastVolume=-1f;}
+                        if(trackOwner!=null){retirePlayback(trackOwner);trackOwner=null;track=null;lastVolume=-1f;}
                         fade.reset();playbackFailed();
                         synchronized(this){
                             if(!closed&&playWanted&&!PlaybackFadeIn.controlFresh(lastControlAt,SystemClock.elapsedRealtime())){
@@ -307,12 +314,26 @@ final class AudioDuplex implements AutoCloseable {
                         continue;
                     }
                     if(track==null&&!failed){
-                        try{
-                            track=createTrack();
-                            if(track==null)failed=true;
-                            else if(!playbackCurrent(trackEpoch)){track.release();track=null;continue;}
-                            else{lastVolume=MainActivity.playbackMuteState().muted()?0f:1f;track.setVolume(lastVolume);track.play();}
-                        }catch(RuntimeException e){failed=true;lastVolume=-1f;fade.reset();Log.w(TAG,"Playback unavailable",e);if(track!=null){track.release();track=null;}}
+                        // The exact acquired slot is rechecked against a fresh
+                        // clock before native allocation; an expired waiter retires empty.
+                        trackOwner=PLAYBACK.reserve(busyRetry,SystemClock::elapsedRealtime);
+                        if(trackOwner==null&&(PLAYBACK.uncertain()||busyRetry.terminal()))failed=true;
+                        if(trackOwner!=null){
+                            busyRetry.reset();boolean keep=false;
+                            try{
+                                if(!playbackCurrent(trackEpoch))continue;
+                                track=createTrack(trackOwner,trackEpoch);
+                                if(track==null||track.getState()!=AudioTrack.STATE_INITIALIZED
+                                        ||track.getSampleRate()!=AudioWire.RATE||track.getChannelCount()!=2){failed=true;continue;}
+                                if(!playbackCurrent(trackEpoch))continue;
+                                lastVolume=MainActivity.playbackMuteState().muted()?0f:1f;track.setVolume(lastVolume);
+                                if(!playbackCurrent(trackEpoch))continue;
+                                track.play();keep=playbackCurrent(trackEpoch);
+                            }catch(RuntimeException e){failed=true;Log.w(TAG,"Playback unavailable",e);}
+                            finally{
+                                if(!keep){retirePlayback(trackOwner);trackOwner=null;track=null;lastVolume=-1f;fade.reset();playbackFailed();}
+                            }
+                        }
                     }
                     // Observe the local playback mute even on an empty queue.
                     // No ramp or native write is added on mute, stop, revoke or expiry.
@@ -350,7 +371,7 @@ final class AudioDuplex implements AutoCloseable {
                         if(!fade.accept(written)){
                             // Framing is no longer trustworthy. Fail this endpoint
                             // closed until playback authorization changes.
-                            track.release();track=null;failed=true;lastVolume=-1f;playbackFailed();break;
+                            playbackFailed();retirePlayback(trackOwner);trackOwner=null;track=null;failed=true;lastVolume=-1f;break;
                         }
                         offset+=written;playbackWritten(trackEpoch,muteEpoch);
                     }
@@ -360,7 +381,7 @@ final class AudioDuplex implements AutoCloseable {
                     else fade.reset(); // also reset on an abandoned partial packet
                 }
             }catch(Exception e){if(!closed){Log.w(TAG,"Playback interrupted",e);close();}}
-            finally{fade.reset();playbackFailed();if(track!=null)try{track.release();}catch(RuntimeException ignored){}}
+            finally{fade.reset();playbackFailed();retirePlayback(trackOwner);}
         }
         // Written only by the mic worker. Diagnostics do not authorize any native call.
         private AudioWire.StereoReason stereoReason=AudioWire.StereoReason.CREATE_UNAVAILABLE;

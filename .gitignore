@@ -99,3 +99,9 @@ vrfusion_ui_win.json
 
 # --- Local  ---
 .agent_bridge/
+
+# --- Local build products outside standard output folders ---
+/VRFusion-*.apk
+/sdk/.temp/
+/legacy/server_src/*.res
+!/legacy/server_src/resource.res

@@ -1,3 +1,4 @@
+#include "../driver_vrfusion/src/primary_transfer.h"
 #include "../driver_vrfusion/src/primary_handoff.h"
 #include <cstdlib>
 #include <iostream>
@@ -27,7 +28,266 @@ struct SafeLvalueReset {
     bool operator()(uint64_t) && =delete;
 };
 
+using Transfer = PrimaryTransfer;
+struct TransferFixture final : Transfer::Authority {
+    ImuSession s;
+    Transfer transfer{s, *this};
+    Transfer::Selection selection{1, {1, 21, 31, aIp}, {2, 22, 32, bIp}, Transfer::Role::Primary, aEpoch, 1};
+    Transfer::Grant grant{selection, bNonce, bEpoch, 100, 1000};
+    Transfer::Ack ack{1, 1, 41, selection.target, bEpoch, 121, 500, true};
+    bool authenticated = true, silent = true, stopped = true, published = true;
+    unsigned resets = 0;
+    TransferFixture() {
+        bool changed = false;
+        CHECK(s.Bind(aIp, aNonce, 100, changed, aEpoch) && changed);
+    }
+    const Transfer::Grant* Current() const noexcept override { return authenticated ? &grant : nullptr; }
+    const Transfer::Ack* Decoder() const noexcept override { return published ? &ack : nullptr; }
+    bool AudioOff() const noexcept override { return silent; }
+    bool OldStopped(uint64_t request, uint64_t generation) const noexcept override {
+        return stopped && request == ack.request && generation == ack.generation;
+    }
+    auto Reset() {
+        return [this](uint64_t) noexcept { ++resets; return true; };
+    }
+    auto Begin(uint64_t now = 110) { return transfer.Begin(selection, Transfer::Decision::Select, now); }
+    void Neutral() {
+        CHECK(Begin() == 1);
+        CHECK(transfer.Revoke(1, aNonce, 120, Reset()));
+        CHECK(!s.Bound() && resets == 1);
+    }
+    void Ready() {
+        Neutral();
+        CHECK(transfer.Accept(1, ack, 130));
+        CHECK(!s.Bound());
+    }
+    bool Activate(uint64_t now = 140) {
+        return transfer.Activate(1, selection, Transfer::Decision::Activate, now, Reset());
+    }
+};
+
+static void TestTransfer() {
+    using Stage = Transfer::Stage;
+    for(int i=0;i<7;++i) {
+        TransferFixture f;
+        f.Ready();
+        auto drift=[&](uint64_t at) noexcept {
+            CHECK(f.s.Epoch()==bEpoch);
+            switch(i) {
+            case 0: f.authenticated=false; break;
+            case 1: ++f.grant.selected.target.route; break;
+            case 2: f.silent=false; break;
+            case 3: f.stopped=false; break;
+            case 4: ++f.ack.decoder; break;
+            case 5: f.published=false; break;
+            case 6: {
+                f.silent=false;
+                bool changed=false;
+                CHECK(f.s.Bind(cIp,cNonce,at,changed,cEpoch)&&changed);
+                break;
+            }
+            }
+            return true;
+        };
+        CHECK(!f.transfer.Activate(1,f.selection,Transfer::Decision::Activate,140,drift));
+        CHECK(f.transfer.State()==Stage::Fault);
+        CHECK(!f.s.Renew(aNonce,141)&&!f.s.Renew(bNonce,141));
+        if(i==6) CHECK(f.s.Epoch()==cEpoch&&f.s.Renew(cNonce,141));
+        else CHECK(!f.s.Bound());
+    }
+    // The staged epoch is public before activation. Ordinary Bind cannot
+    // claim it as a secret even after cancellation, timeout or destruction.
+    for(int i=0;i<4;++i) {
+        Fixture f;
+        {
+            PrimaryHandoff other(f.s);
+            auto id=other.Prepare(f.Candidate(),110,true);
+            CHECK(id);
+            bool changed=false;
+            CHECK(!f.s.Bind(cIp,bEpoch,111,changed,cEpoch)&&!changed);
+            CHECK(!f.s.Bind(cIp,bNonce,111,changed,cEpoch)&&!changed);
+            CHECK(f.s.Epoch()==aEpoch&&f.s.Renew(aNonce,112));
+            if(i==0) CHECK(other.Cancel(*id,113));
+            if(i==1) other.Poll(1000);
+            if(i==2) CHECK(other.RevokeOld(*id,aNonce,120,f.Reset()));
+        }
+        bool changed=false;
+        CHECK(!f.s.Bind(cIp,bEpoch,1001,changed,cEpoch)&&!changed);
+        CHECK(!f.s.CanUseNewEpoch(bNonce)&&!f.s.CanUseNewEpoch(bEpoch));
+        CHECK(!f.s.CanUseNewNonce(bNonce)&&!f.s.CanUseNewNonce(bEpoch));
+        CHECK(f.s.Bind(cIp,cNonce,1002,changed,bEpoch)&&changed);
+        CHECK(f.s.Epoch().empty()&&f.s.Renew(cNonce,1003));
+    }
+    {
+        TransferFixture f;
+        CHECK(!f.transfer.Begin(f.selection, Transfer::Decision::None, 110));
+        f.selection.role = Transfer::Role::Companion;
+        f.grant.selected = f.selection;
+        CHECK(!f.Begin());
+        f.selection.role = Transfer::Role::Primary;
+        f.grant.selected = f.selection;
+        f.authenticated = false;
+        CHECK(!f.Begin());
+        f.authenticated = true;
+        f.silent = false;
+        CHECK(!f.Begin());
+        f.silent = true;
+        ++f.grant.selected.target.session;
+        CHECK(!f.Begin());
+        CHECK(f.s.Epoch() == aEpoch && f.resets == 0);
+    }
+    {
+        TransferFixture f;
+        CHECK(f.Begin());
+        ++f.grant.selected.target.route;
+        CHECK(!f.transfer.Revoke(1, aNonce, 120, f.Reset()));
+        CHECK(f.s.Epoch() == aEpoch && f.resets == 0);
+        --f.grant.selected.target.route;
+        CHECK(!f.Begin(121));
+        ++f.selection.request;
+        f.grant.selected = f.selection;
+        f.grant.newNonce = cNonce;
+        CHECK(!f.Begin(122)); // even an abandoned epoch cannot be re-proposed
+        f.grant.newEpoch = cEpoch;
+        CHECK(f.Begin(123) == 2);
+        CHECK(!f.transfer.Stop(1, 124, f.Reset()));
+        CHECK(f.transfer.Stop(2, 125, f.Reset()) && f.s.Epoch() == aEpoch);
+    }
+    {
+        TransferFixture f;
+        CHECK(f.Begin());
+        CHECK(!f.transfer.Revoke(1, cNonce, 120, f.Reset()));
+        CHECK(f.s.Epoch() == aEpoch && f.resets == 0);
+    }
+    {
+        TransferFixture f;
+        CHECK(f.Begin());
+        CHECK(!f.transfer.Revoke(1, aNonce, 120, [](uint64_t) noexcept { return false; }));
+        CHECK(f.transfer.State() == Stage::Fault && !f.s.Bound());
+    }
+    for (int i = 0; i < 6; ++i) {
+        TransferFixture f;
+        f.Ready();
+        CHECK(f.Activate());
+        f.ack.observed = 200;
+        f.ack.deadline = 900;
+        f.transfer.Poll(201, f.Reset());
+        f.transfer.Poll(501, f.Reset());
+        CHECK(f.transfer.State() == Stage::Active && f.s.Epoch() == bEpoch);
+        switch (i) {
+        case 0: ++f.ack.decoder; break;
+        case 1: f.ack.observed = 199; break;
+        case 2: f.ack.deadline = 901; break;
+        case 3: f.authenticated = false; break;
+        case 4: ++f.grant.selected.target.session; break;
+        case 5: f.stopped = false; break;
+        }
+        f.transfer.Poll(502, f.Reset());
+        CHECK(f.transfer.State() == Stage::Idle && !f.s.Bound() && f.resets == 3);
+    }
+    {
+        TransferFixture f;
+        f.Ready();
+        CHECK(f.Activate());
+        f.ack.observed = 501;
+        f.ack.deadline = 900;
+        f.transfer.Poll(501, f.Reset()); // readiness gap cannot be healed later
+        CHECK(!f.s.Bound() && f.resets == 3);
+    }
+    for (int i = 0; i < 8; ++i) {
+        TransferFixture f;
+        f.Neutral();
+        switch (i) {
+        case 0: ++f.ack.target.phone; break;
+        case 1: ++f.ack.target.session; break;
+        case 2: ++f.ack.target.route; break;
+        case 3: f.ack.epoch = cEpoch; break;
+        case 4: f.ack.observed = 120; break;
+        case 5: f.stopped = false; break;
+        case 6: f.published = false; break;
+        case 7: f.ack.ready = false; break;
+        }
+        CHECK(!f.transfer.Accept(1, f.ack, 130));
+        CHECK(!f.s.Bound() && !f.s.Renew(aNonce, 140));
+        CHECK(f.transfer.State() == Stage::Idle);
+    }
+    {
+        TransferFixture f;
+        f.Neutral();
+        auto stale = f.ack;
+        ++stale.generation;
+        CHECK(!f.transfer.Accept(1, stale, 130));
+        CHECK(f.transfer.State() == Stage::Neutral);
+        f.transfer.Poll(1000, f.Reset());
+        CHECK(!f.s.Bound() && f.transfer.State() == Stage::Idle);
+    }
+    {
+        TransferFixture f;
+        f.Ready();
+        CHECK(!f.transfer.Activate(1, f.selection, Transfer::Decision::None, 140, f.Reset()));
+        CHECK(!f.s.Bound());
+    }
+    {
+        TransferFixture f;
+        f.Ready();
+        ++f.ack.decoder;
+        CHECK(!f.Activate() && !f.s.Bound());
+    }
+    {
+        TransferFixture f;
+        f.Ready();
+        CHECK(!f.Activate(500) && !f.s.Bound());
+    }
+    {
+        TransferFixture f;
+        f.Ready();
+        CHECK(!f.Activate(129) && !f.s.Bound());
+    }
+    {
+        TransferFixture f;
+        f.Ready();
+        CHECK(f.transfer.Stop(1, 131, f.Reset()));
+        CHECK(!f.Activate() && !f.s.Bound());
+    }
+    {
+        TransferFixture f;
+        f.Ready();
+        CHECK(f.Activate() && f.s.Epoch() == bEpoch && f.resets == 2);
+        CHECK(!f.s.Renew(aNonce, 150));
+        CHECK(f.transfer.Stop(1, 151, f.Reset()));
+        CHECK(!f.s.Bound() && f.resets == 3 && !f.s.Renew(bNonce, 152));
+    }
+    {
+        TransferFixture f;
+        f.Ready();
+        CHECK(f.Activate());
+        f.silent = false;
+        f.transfer.Poll(151, f.Reset());
+        CHECK(!f.s.Bound() && f.resets == 3);
+    }
+    {
+        TransferFixture f;
+        f.Ready();
+        CHECK(f.Activate());
+        bool changed = false;
+        CHECK(f.s.Bind(bIp, cNonce, 150, changed, cEpoch) && changed);
+        CHECK(!f.transfer.Stop(1, 151, f.Reset()));
+        CHECK(f.s.Epoch() == cEpoch && f.resets == 2);
+    }
+    {
+        TransferFixture f;
+        f.Ready();
+        auto reset = [&f](uint64_t now) noexcept {
+            CHECK(!f.transfer.Stop(1, now, f.Reset()));
+            return false;
+        };
+        CHECK(!f.transfer.Activate(1, f.selection, Transfer::Decision::Activate, 140, reset));
+        CHECK(!f.s.Bound() && f.transfer.State() == Stage::Fault);
+    }
+}
+
 int main(){
+    TestTransfer();
     using Phase=PrimaryHandoff::Phase;
     // A named lvalue and temporary both use the same safe lvalue overload.
     {
@@ -88,7 +348,9 @@ int main(){
     // stale old callbacks cannot cancel or complete new generation.
     {
         Fixture f;auto g=f.Begin();CHECK(!f.h.RevokeOld(g,bNonce,111,f.Reset()));
-        CHECK(f.Allows(aIp,111));auto g2=f.h.Prepare(f.Candidate(),112,true);CHECK(g2&&*g2!=g);
+        CHECK(f.Allows(aIp,111));CHECK(!f.h.Prepare(f.Candidate(),112,true));
+        auto fresh=f.Candidate();fresh.nonce=cNonce;fresh.epoch=cEpoch;
+        auto g2=f.h.Prepare(fresh,112,true);CHECK(g2&&*g2!=g);
         CHECK(!f.h.Cancel(g,113));CHECK(!f.h.RevokeOld(g,aNonce,114,f.Reset()));
         CHECK(f.h.Cancel(*g2,115));CHECK(f.Allows(aIp,115)&&f.resets==0);
     }
@@ -168,6 +430,31 @@ int main(){
         CHECK(f.s.Expire(6100));
         CHECK(!f.s.Bind(bIp,aEpoch,6101,changed,bEpoch)&&!changed&&!f.s.Bound());
         CHECK(!f.s.CanUseNewNonce(aEpoch)&&!f.s.CanUseNewEpoch(aNonce));
+    }
+    // The independent handoff reservation budget permits exactly 4096
+    // nonce/epoch pairs without consuming ordinary Bind capacity. Cancelled
+    // public epochs remain blocked even at saturation.
+    {
+        ImuSession s;PrimaryHandoff h(s);
+        auto id=[](unsigned n,char prefix){
+            std::string v(32,prefix);
+            for(unsigned i=0;i<8;++i){v[31-i]="0123456789abcdef"[n&15u];n>>=4;}
+            return v;
+        };
+        bool changed=false;
+        CHECK(s.Bind(aIp,aNonce,100,changed,aEpoch)&&changed);
+        for(unsigned i=0;i<4096;++i) {
+            auto g=h.Prepare({PrimaryHandoff::Role::Primary,bIp,id(i,'3'),id(i,'4'),110,1000},110,true);
+            CHECK(g&&*g==static_cast<uint64_t>(i)+1);
+            CHECK(h.Cancel(*g,110)&&s.Allows(s.Ip(),110)&&s.Epoch()==aEpoch);
+        }
+        CHECK(!h.Prepare({PrimaryHandoff::Role::Primary,bIp,id(4096,'3'),id(4096,'4'),111,1000},111,true));
+        CHECK(h.State()==PrimaryHandoff::Phase::Idle&&s.Epoch()==aEpoch);
+        CHECK(!s.CanUseNewNonce(id(0,'4'))&&!s.CanUseNewEpoch(id(4095,'3')));
+        CHECK(!s.Bind(cIp,id(0,'4'),112,changed,cEpoch)&&!changed);
+        CHECK(s.Bind(aIp,aNonce,113,changed,aEpoch)&&!changed&&s.Renew(aNonce,114));
+        CHECK(s.Bind(cIp,cNonce,115,changed,cEpoch)&&changed&&s.Epoch()==cEpoch);
+        CHECK(s.Renew(cNonce,116));
     }
     // Exact 4096 entry cap: never evict history, never sacrifice a live
     // owner to an impossible handoff, keep same-secret renew operational.
