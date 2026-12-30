@@ -180,6 +180,8 @@ jobs:
           tests\test_input_publish_retry.cpp
           tools\diagnostics\test_usb_topology_evidence.cpp
           tools\pc_audio\test_audio_soft_ramp.cpp
+          tools\pc_audio\test_audio_drift_advisor.cpp
+          tools\pc_audio\test_fractional_playback_resampler.cpp
           tools\pc_audio\test_audio_clock_evidence.cpp
           tools\native_nvenc\test_vram_budget_guard.cpp
           tests\test_stereo_downscale_plan.cpp
@@ -357,6 +359,8 @@ jobs:
           tests/test_input_publish_retry.cpp \
           tools/diagnostics/test_usb_topology_evidence.cpp \
           tools/pc_audio/test_audio_soft_ramp.cpp \
+          tools/pc_audio/test_audio_drift_advisor.cpp \
+          tools/pc_audio/test_fractional_playback_resampler.cpp \
           tools/native_nvenc/test_vram_budget_guard.cpp \
           tests/test_stereo_downscale_plan.cpp \
           tests/test_vsync_phase_advisor.cpp \

@@ -57,10 +57,21 @@ static void req(bool v,const char* s){if(!v)throw std::runtime_error(s);}
 static void hr(HRESULT r,const char* s){if(FAILED(r))throw std::runtime_error(std::string(s)+" HRESULT="+std::to_string(static_cast<unsigned>(r)));}
 static double ms(Clock::duration d){return std::chrono::duration<double,std::milli>(d).count();}
 static LONG64 ticks(){LARGE_INTEGER t{};QueryPerformanceCounter(&t);return t.QuadPart;}
-struct Args{std::wstring host,stopFile,codec=L"hevc",hdr=L"off";int port=6004,bitrate=50,seconds=0;double fps=120;};
+struct Args{std::wstring host,stopFile,codec=L"hevc",hdr=L"off";int port=6004,bitrate=50,seconds=0;double fps=120;
+#ifdef VRFUSION_TEST_RECONFIGURE
+ int testBitrate=0;
+#endif
+};
 static Args parse(int argc,wchar_t**argv){Args a;for(int i=1;i<argc;i+=2){if(i+1==argc)throw std::invalid_argument("missing value");std::wstring k=argv[i],v=argv[i+1];size_t pos=0;
+#ifdef VRFUSION_TEST_RECONFIGURE
+    if(k==L"--test-reconfigure-bitrate"){if(a.testBitrate)throw std::invalid_argument("duplicate test bitrate");a.testBitrate=std::stoi(v,&pos);if(pos!=v.size()||a.testBitrate<5||a.testBitrate>150)throw std::invalid_argument("test bitrate");continue;}
+#endif
     if(k==L"--host")a.host=v;else if(k==L"--codec")a.codec=v;else if(k==L"--hdr")a.hdr=v;else if(k==L"--stop-file")a.stopFile=v;else if(k==L"--port"){a.port=std::stoi(v,&pos);if(pos!=v.size())throw std::invalid_argument("port");}else if(k==L"--bitrate"){a.bitrate=std::stoi(v,&pos);if(pos!=v.size())throw std::invalid_argument("bitrate");}else if(k==L"--seconds"){a.seconds=std::stoi(v,&pos);if(pos!=v.size())throw std::invalid_argument("seconds");}else if(k==L"--fps"){a.fps=std::stod(v,&pos);if(pos!=v.size())throw std::invalid_argument("fps");}else throw std::invalid_argument("unknown argument");}
-    if((a.codec!=L"hevc"&&a.codec!=L"h264")||(a.hdr!=L"off"&&a.hdr!=L"sdr10"&&a.hdr!=L"hdr10"&&a.hdr!=L"hlg"&&a.hdr!=L"hdr10plus"&&a.hdr!=L"dovi_p81")||(a.hdr!=L"off"&&a.codec!=L"hevc")||a.host.empty()||a.stopFile.empty()||a.port!=6004||a.seconds<0||a.seconds>120||(a.seconds>0&&a.seconds<5)||!std::isfinite(a.fps)||a.fps<1||a.fps>120||(a.bitrate!=0&&(a.bitrate<5||a.bitrate>150)))throw std::invalid_argument("invalid codec/host/stop-file/port/rate/duration");if(a.hdr==L"dovi_p81")vrfusion_native::DoviP81Config(a.fps,a.bitrate);return a;}
+    if((a.codec!=L"hevc"&&a.codec!=L"h264")||(a.hdr!=L"off"&&a.hdr!=L"sdr10"&&a.hdr!=L"hdr10"&&a.hdr!=L"hlg"&&a.hdr!=L"hdr10plus"&&a.hdr!=L"dovi_p81")||(a.hdr!=L"off"&&a.codec!=L"hevc")||a.host.empty()||a.stopFile.empty()||a.port!=6004||a.seconds<0||a.seconds>120||(a.seconds>0&&a.seconds<5)||!std::isfinite(a.fps)||a.fps<1||a.fps>120||(a.bitrate!=0&&(a.bitrate<5||a.bitrate>150)))throw std::invalid_argument("invalid codec/host/stop-file/port/rate/duration");if(a.hdr==L"dovi_p81")vrfusion_native::DoviP81Config(a.fps,a.bitrate);
+#ifdef VRFUSION_TEST_RECONFIGURE
+    if(a.testBitrate&&(a.host!=L"127.0.0.1"||a.hdr!=L"off"||a.bitrate==0||a.bitrate==a.testBitrate||a.seconds!=5||a.fps!=60.))throw std::invalid_argument("reconfigure fixture requires local SDR CBR, 60fps, 5s, distinct bitrate");
+#endif
+    return a;}
 // Keep the launcher recovery category stable while reporting the actual Winsock
 // stage and error. Configuration and socket setup errors remain hard failures.
 static std::runtime_error TransportFailure(const char* category,const char* stage,int error){
@@ -84,6 +95,11 @@ struct Consumer{
  ComPtr<ID3D11Device> device;ComPtr<ID3D11DeviceContext> ctx;ComPtr<ID3D11Device1> dev1;ComPtr<IDXGIAdapter3> adapter3;vrfusion_native::VramBudgetGuard vramGuard;std::array<SlotIn,kSlots> slots;std::unique_ptr<vrfusion_native::GpuHdrP010> converter;std::unique_ptr<vrfusion_native::GpuHdr10PlusAnalysis> dynamicAnalysis;std::unique_ptr<vrfusion_native::GpuDoviLuma> doviAnalysis;std::unique_ptr<vrfusion_native::DoviRpu> doviRpu;uint64_t doviNormalized=0,doviLoggedEpoch=0;NV_ENC_BUFFER_FORMAT inputFormat=NV_ENC_BUFFER_FORMAT_ABGR;
  HMODULE dll=nullptr;NV_ENCODE_API_FUNCTION_LIST api{};void* enc=nullptr;NV_ENC_OUTPUT_PTR bitstream=nullptr;HANDLE event=nullptr,eos=nullptr;bool eventRegistered=false,eosRegistered=false,locked=false,abandoned=false;
  Sock tcp;NativePollWait pollWait;std::vector<char> packet;Clock::time_point deadline{},started{};LONG64 lastSeq=0;uint64_t sent=0,skipped=0,bytes=0;struct Stats{double total=0;uint64_t n=0;std::deque<double> recent;void push(double v){total+=v;++n;recent.push_back(v);if(recent.size()>600)recent.pop_front();}double mean()const{return n?total/n:0;}double p95()const{if(recent.empty())return 0;auto v=std::vector<double>(recent.begin(),recent.end());std::sort(v.begin(),v.end());return v[std::min(v.size()-1,v.size()*95/100)];}} lag,age;vrfusion_native::EpochPolicy epochs;vrfusion_telemetry::FrameCorrelator frameTelemetry;vrfusion_telemetry::SceneStageWindow sceneStages;LARGE_INTEGER qpf{};
+#ifdef VRFUSION_TEST_RECONFIGURE
+ // Test-only state: never included in the shipped consumer or launcher path.
+ NV_ENC_CONFIG testCfg{};NV_ENC_INITIALIZE_PARAMS testInit{};LONG64 testEpoch=0;
+ bool testIssued=false,testPending=false;uint64_t testBefore=0;
+#endif
  explicit Consumer(Args args):a(std::move(args)),pid(GetCurrentProcessId()){QueryPerformanceFrequency(&qpf);}
  void check(NVENCSTATUS status,const char* op){if(status!=NV_ENC_SUCCESS){const char* detail=enc&&api.nvEncGetLastErrorString?api.nvEncGetLastErrorString(enc):nullptr;throw std::runtime_error(std::string(op)+" NVENC="+std::to_string(status)+(detail?std::string(" ")+detail:""));}}
  bool cancelled(){return !a.stopFile.empty()&&GetFileAttributesW(a.stopFile.c_str())!=INVALID_FILE_ATTRIBUTES;}
@@ -124,6 +140,14 @@ struct Consumer{
   if(a.hdr==L"dovi_p81"){doviRpu=std::make_unique<vrfusion_native::DoviRpu>();doviAnalysis=std::make_unique<vrfusion_native::GpuDoviLuma>(device.Get(),kWidth,kHeight);}
 
   NV_ENC_INITIALIZE_PARAMS init{};init.version=NV_ENC_INITIALIZE_PARAMS_VER;init.encodeGUID=codec;init.presetGUID=NV_ENC_PRESET_P1_GUID;init.tuningInfo=NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY;init.encodeWidth=kWidth;init.encodeHeight=kHeight;init.darWidth=kWidth;init.darHeight=kHeight;init.frameRateNum=static_cast<uint32_t>(std::lround(a.fps*1000));init.frameRateDen=1000;init.enableEncodeAsync=1;init.enablePTD=1;init.encodeConfig=&cfg;init.maxEncodeWidth=kWidth;init.maxEncodeHeight=kHeight;check(api.nvEncInitializeEncoder(enc,&init),h264?"initialize H264 High SDR":(main10?"initialize HEVC Main10":"initialize HEVC Main SDR"));
+#ifdef VRFUSION_TEST_RECONFIGURE
+  if(a.testBitrate){
+   req(api.nvEncGetEncodeCaps&&api.nvEncReconfigureEncoder,"test reconfigure API missing");
+   NV_ENC_CAPS_PARAM caps{};caps.version=NV_ENC_CAPS_PARAM_VER;caps.capsToQuery=NV_ENC_CAPS_SUPPORT_DYN_BITRATE_CHANGE;int support=0;
+   check(api.nvEncGetEncodeCaps(enc,codec,&caps,&support),"test dynamic bitrate capability query");req(support>0,"test dynamic bitrate unavailable");
+   testCfg=cfg;testInit=init;testInit.encodeConfig=&testCfg;
+  }
+#endif
   for(auto& sl:slots){
    if(converter){hr(device->CreateShaderResourceView(sl.texture.Get(),nullptr,&sl.sourceView),"HDR source SRV");sl.converted=converter->CreateSurface();}
    NV_ENC_REGISTER_RESOURCE reg{};reg.version=NV_ENC_REGISTER_RESOURCE_VER;reg.resourceType=NV_ENC_INPUT_RESOURCE_TYPE_DIRECTX;reg.width=kWidth;reg.height=kHeight;reg.resourceToRegister=converter?sl.converted.texture.Get():sl.texture.Get();reg.bufferFormat=inputFormat;reg.bufferUsage=NV_ENC_INPUT_IMAGE;check(api.nvEncRegisterResource(enc,&reg),"register GPU input");sl.reg=reg.registeredResource;}
@@ -181,6 +205,10 @@ struct Consumer{
   check(api.nvEncUnlockBitstream(enc,bitstream),"unlock output");locked=false;check(api.nvEncUnmapInputResource(enc,sl.mapped),"unmap frame");sl.mapped=nullptr;release(sl);lastSeq=sl.seq;
   guard(true);if(stale||Load64(&st->epoch)!=auEpoch||sourceAge+ms(Clock::now()-capture)>100){epochs.DiscardEncoded();++skipped;return false;}
   if(!send(packet.data(),packet.size(),auEpoch)){epochs.DiscardEncoded();++skipped;return false;}
+#ifdef VRFUSION_TEST_RECONFIGURE
+  if(testPending){req(forceIdr&&auEpoch==testEpoch&&Load64(&st->epoch)==testEpoch,"test reconfigure first AU not current IDR");testPending=false;
+   std::cout<<"GPU_NATIVE_TEST_RECONFIGURED epoch="<<auEpoch<<" before="<<testBefore<<" bitrate="<<a.bitrate<<" idr=1\n"<<std::flush;}
+#endif
   epochs.Commit(static_cast<uint64_t>(auEpoch));const vrfusion_telemetry::FrameKey key{gen,static_cast<uint64_t>(auEpoch),static_cast<uint64_t>(sl.seq)};const vrfusion_telemetry::FrameTimings timings{qpf.QuadPart,sl.qpc,tickNow,encodeDoneQpc,ticks()};frameTelemetry.Observe(key,timings);sceneStages.Observe(key,timings);bytes+=packet.size();++sent;lag.push(ms(Clock::now()-capture));age.push(sourceAge+ms(Clock::now()-capture));return true;
  }
  static const char* VramPressureName(vrfusion_native::VramPressure p) noexcept {
@@ -212,7 +240,25 @@ struct Consumer{
   vramGuard=candidate;
   std::cout<<"GPU_NATIVE_VRAM_V2 "<<std::hex<<gen<<std::dec<<" "<<observedEpoch<<" "<<++vramSeq<<" "<<sample.timestampMs<<" "<<VramPressureName(adv.pressure)<<" "<<adv.usagePermille<<" "<<adv.budgetShrinkPermille<<" "<<(adv.suggestLowerRenderScale?1:0)<<" "<<(adv.suppressAutoNetworkBlame?1:0)<<" END_VRAM\n"<<std::flush;
  }
- void run(){if(cancelled())throw Stop();attach();guard(false);initEncoder();guard(false);tcp.connectTo(a);claim();auto next=Clock::now();auto lastFresh=next;auto reportAt=next;const auto interval=std::chrono::nanoseconds(static_cast<int64_t>(std::llround(1e9/a.fps)));uint64_t sceneWindow=0;
+#ifdef VRFUSION_TEST_RECONFIGURE
+ void TestReconfigure(){
+  if(!a.testBitrate||testIssued||sent<60)return;
+  guard(true);req(testEpoch>0&&!(testEpoch&1)&&epoch==testEpoch&&Load64(&st->epoch)==testEpoch,"test reconfigure epoch changed");
+  req(!locked&&!abandoned,"test reconfigure outstanding bitstream");for(const auto& sl:slots)req(!sl.held&&!sl.inFlight&&!sl.mapped,"test reconfigure outstanding surface");
+  NV_ENC_CONFIG candidate=testCfg;
+  candidate.rcParams.averageBitRate=static_cast<uint32_t>(a.testBitrate)*1000000;candidate.rcParams.maxBitRate=candidate.rcParams.averageBitRate;
+  const uint32_t vbv=vrfusion_native::VbvBits(candidate.rcParams.averageBitRate,a.fps);candidate.rcParams.vbvBufferSize=vbv;candidate.rcParams.vbvInitialDelay=vbv;
+  NV_ENC_RECONFIGURE_PARAMS change{};change.version=NV_ENC_RECONFIGURE_PARAMS_VER;change.reInitEncodeParams=testInit;change.reInitEncodeParams.encodeConfig=&candidate;change.resetEncoder=1;change.forceIDR=1;
+  check(api.nvEncReconfigureEncoder(enc,&change),"test dynamic bitrate reconfigure");
+  guard(true);req(Load64(&st->epoch)==testEpoch,"test reconfigure ownership changed");
+  testCfg=candidate;testInit.encodeConfig=&testCfg;a.bitrate=a.testBitrate;testIssued=true;testPending=true;testBefore=sent;epochs.DiscardEncoded();
+ }
+#endif
+ void run(){if(cancelled())throw Stop();attach();guard(false);initEncoder();guard(false);tcp.connectTo(a);claim();
+#ifdef VRFUSION_TEST_RECONFIGURE
+  testEpoch=epoch;
+#endif
+  auto next=Clock::now();auto lastFresh=next;auto reportAt=next;const auto interval=std::chrono::nanoseconds(static_cast<int64_t>(std::llround(1e9/a.fps)));uint64_t sceneWindow=0;
   try{while(true){guard(true);auto now=Clock::now();const LONG64 e=Load64(&st->epoch);req(e>0,"invalid epoch");if(e!=epoch){epoch=e;sceneStages.SetEpoch(static_cast<uint64_t>(e));lastFresh=next=now;sceneWindow=0;reportAt=now;std::cout<<"GPU_NATIVE_EPOCH epoch="<<epoch<<" black="<<(epoch&1)<<"\n"<<std::flush;}
     // Odd epochs contain GPU black from the producer at 10 fps; do not artificially sleep before clearing the screen.
     if((epoch&1)==0&&a.fps<120.0&&now<next){
@@ -221,6 +267,10 @@ struct Consumer{
       // a short window before the next deadline, then select the freshest.
       if(next-now>std::chrono::milliseconds(20)){const int drop=latest();if(drop>=0){release(slots[drop]);++skipped;}}
       pollWait.OneMs();continue;}
+#ifdef VRFUSION_TEST_RECONFIGURE
+    if(a.testBitrate&&epoch!=testEpoch)throw std::runtime_error("test reconfigure fixture epoch changed");
+    TestReconfigure();
+#endif
     int i=latest();if(i<0){if(now-lastFresh>std::chrono::milliseconds(1000))throw std::runtime_error("no fresh GPU frame for 1000 ms");pollWait.OneMs();}
     else{const bool scene=(slots[i].epoch&1)==0;const bool encoded=encode(slots[i]);if(encoded){lastFresh=now;if(scene&&Load64(&st->epoch)==epoch)++sceneWindow;}else if(now-lastFresh>std::chrono::milliseconds(1000))throw std::runtime_error("only stale GPU frames for 1000 ms");
       if(encoded&&(epoch&1)==0&&a.fps<120.0){next+=interval;if(next<=now)next=now+interval;}}

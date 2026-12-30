@@ -273,3 +273,27 @@ uses passthrough decode and verifies frame rate directly from SPS `time_scale /
 encode+local TCP send 1.485ms, p95 1.815ms. These are fixture measurements, not
 real headset or glass-to-glass performance. HEVC default retains the same
 configuration and actual 500-picture HEVC Annex-B fixture policy test passes.
+
+## Optional R8 isolated dynamic-bitrate hardware fixture
+
+This diagnostic uses the same native encoder path but a separately compiled
+`consumer.cpp` with `/DVRFUSION_TEST_RECONFIGURE`. Do not deploy that executable.
+The ordinary build does not accept `--test-reconfigure-bitrate`. No launcher or
+phone-side live bitrate control is exposed by this fixture. On a PC with no live
+VR producer or ADB forward on TCP 6004, build `tests/test_gpu_stream_native.cpp`
+and the diagnostic consumer using the normal x64 compiler/link settings from
+`build.ps1`, adding the macro only to the diagnostic consumer. Run:
+
+```powershell
+python -B tools/native_nvenc/test_reconfigure_tcp.py --producer <test_producer.exe> --consumer <diagnostic_consumer.exe> --ffprobe <ffprobe.exe> --isolated-hardware-test
+```
+
+The fixture exclusively binds localhost before it starts a synthetic producer,
+queries the actual encoder's dynamic bitrate capability, requests one CBR
+change after 60 sent frames, and verifies a new IDR with parameter sets and
+complete decoding before and after the boundary. It checks H.264 High SDR
+12→24 Mbps and HEVC Main SDR 24→12 Mbps at 2160×1080/60 fps, same epoch, 5 s each.
+It cleans only its own child processes and temporary stop-path directory.
+Bitrate configuration success on synthetic content is not measured target
+throughput, actual Android decoder acceptance, live SteamVR continuity, HDR/DV
+compatibility, persistent settings, or transaction rollback proof.
