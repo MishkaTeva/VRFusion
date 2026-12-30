@@ -53,7 +53,7 @@ void LayoutAndBinding() {
     bad=frame;bad.pitchBytes=100000;assert(!BuildCalibrationSilhouette(bad,choice,receipt,1000));
     // Final-row padding intentionally absent. Nonzero padding must never read as pixels.
     for(std::size_t y=0;y<239;++y)std::fill(f.bytes.begin()+static_cast<std::ptrdiff_t>(y*f.pitch+rowBytes),
-        f.bytes.begin()+static_cast<std::ptrdiff_t>((y+1)*f.pitch),255);
+        f.bytes.begin()+static_cast<std::ptrdiff_t>((y+1)*f.pitch),std::uint8_t{255});
     const auto padded=BuildCalibrationSilhouette(f.View(),choice,receipt,1000);
     assert(padded&&padded->mask==valid->mask&&padded->validSelectedPixels==2);
 }

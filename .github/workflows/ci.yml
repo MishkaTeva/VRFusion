@@ -187,6 +187,9 @@ jobs:
           tests\test_phone_mount_alignment.cpp
           tests\test_focus_zoom_preview.cpp
           tests\test_reading_lock_preview.cpp
+          tests\test_depth_hand_gesture_preview.cpp
+          tests\test_lens_calibration_preview.cpp
+          tests\test_rotational_timewarp_preview.cpp
           tools\diagnostics\test_adaptive_arbiter.cpp
         ) do (
           cl /nologo /W4 /WX /O2 /utf-8 /EHsc /std:c++17 /Fo"%RUNNER_TEMP%\%%~nT.obj" /Fe"%RUNNER_TEMP%\%%~nT.exe" "%%T" || exit /b 1
@@ -194,6 +197,8 @@ jobs:
         )
         cl /nologo /W4 /WX /O2 /utf-8 /EHsc /std:c++17 /Fo"%RUNNER_TEMP%\phone_mount_alignment_cli.obj" /Fe"%RUNNER_TEMP%\phone_mount_alignment_cli.exe" tools\diagnostics\phone_mount_alignment_cli.cpp || exit /b 1
         "%RUNNER_TEMP%\phone_mount_alignment_cli.exe" --synthetic || exit /b 1
+        cl /nologo /W4 /WX /O2 /utf-8 /EHsc /std:c++17 /Fo"%RUNNER_TEMP%\lens_calibration_preview_cli.obj" /Fe"%RUNNER_TEMP%\lens_calibration_preview_cli.exe" tools\diagnostics\lens_calibration_preview_cli.cpp || exit /b 1
+        "%RUNNER_TEMP%\lens_calibration_preview_cli.exe" --synthetic || exit /b 1
         cl /nologo /W4 /WX /O2 /utf-8 /EHsc /std:c++17 /I"driver_vrfusion\src" /Fo"%RUNNER_TEMP%\test_one_euro_filter.obj" /Fe"%RUNNER_TEMP%\test_one_euro_filter.exe" "tests\test_one_euro_filter.cpp" || exit /b 1
         "%RUNNER_TEMP%\test_one_euro_filter.exe" || exit /b 1
         cl /nologo /W4 /WX /O2 /utf-8 /EHsc /std:c++17 /I"driver_vrfusion\src" /Fo"%RUNNER_TEMP%\test_joint_confidence.obj" /Fe"%RUNNER_TEMP%\test_joint_confidence.exe" "tests\test_joint_confidence.cpp" || exit /b 1
@@ -353,6 +358,9 @@ jobs:
           tests/test_phone_mount_alignment.cpp \
           tests/test_focus_zoom_preview.cpp \
           tests/test_reading_lock_preview.cpp \
+          tests/test_depth_hand_gesture_preview.cpp \
+          tests/test_lens_calibration_preview.cpp \
+          tests/test_rotational_timewarp_preview.cpp \
           tools/diagnostics/test_adaptive_arbiter.cpp; do
           name="${test##*/}"
           exe="$RUNNER_TEMP/${name%.cpp}"
@@ -361,6 +369,8 @@ jobs:
         done
         g++ -std=c++17 -Wall -Wextra -Werror -pedantic -O2 tools/diagnostics/phone_mount_alignment_cli.cpp -o "$RUNNER_TEMP/phone_mount_alignment_cli"
         "$RUNNER_TEMP/phone_mount_alignment_cli" --synthetic
+        g++ -std=c++17 -Wall -Wextra -Werror -pedantic -O2 tools/diagnostics/lens_calibration_preview_cli.cpp -o "$RUNNER_TEMP/lens_calibration_preview_cli"
+        "$RUNNER_TEMP/lens_calibration_preview_cli" --synthetic
         g++ -std=c++17 -Wall -Wextra -Werror -pedantic -O2 -Idriver_vrfusion/src tests/test_one_euro_filter.cpp -o "$RUNNER_TEMP/test_one_euro_filter"
         "$RUNNER_TEMP/test_one_euro_filter"
         g++ -std=c++17 -Wall -Wextra -Werror -pedantic -O2 -Idriver_vrfusion/src tests/test_joint_confidence.cpp -o "$RUNNER_TEMP/test_joint_confidence"
