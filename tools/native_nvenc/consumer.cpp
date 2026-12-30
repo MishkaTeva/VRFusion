@@ -14,6 +14,7 @@
 #include "../../driver_vrfusion/src/frame_telemetry.h"
 #include "stream_policy.h"
 #include "adapter_affinity.h"
+#include "native_device_loss.h"
 #include "mapping_wait.h"
 #include "gpu_hdr.h"
 #include "gpu_hdr10plus.h"
@@ -60,7 +61,11 @@ public:
  }
 };
 static void req(bool v,const char* s){if(!v)throw std::runtime_error(s);}
-static void hr(HRESULT r,const char* s){if(FAILED(r))throw std::runtime_error(std::string(s)+" HRESULT="+std::to_string(static_cast<unsigned>(r)));}
+static void hrFailure(HRESULT r,const char* s){
+ if(vrfusion_native::NativeDeviceLossCode(static_cast<uint32_t>(r),0)==vrfusion::DiagnosticCode::DEVICE_REMOVED)throw vrfusion_native::NativeDeviceLossError();
+ throw std::runtime_error(std::string(s)+" HRESULT="+std::to_string(static_cast<unsigned>(r)));
+}
+static void hr(HRESULT r,const char* s){if(FAILED(r))hrFailure(r,s);}
 static double ms(Clock::duration d){return std::chrono::duration<double,std::milli>(d).count();}
 static LONG64 ticks(){LARGE_INTEGER t{};QueryPerformanceCounter(&t);return t.QuadPart;}
 struct Args{std::wstring host,stopFile,codec=L"hevc",hdr=L"off";int port=6004,bitrate=50,seconds=0;double fps=120;
@@ -217,8 +222,11 @@ struct Consumer{
  }
  void claim(){guard(false);req(Load32(&st->status)==kReady,"producer no longer READY");req(InterlockedCompareExchange(&st->consumerPid,static_cast<LONG>(pid),0)==0,"reader claim failed");claimed=true;heartbeat();
   const auto until=Clock::now()+std::chrono::seconds(3);while(Clock::now()<until){guard(false);if(Load32(&st->status)==kActive){epoch=Load64(&st->epoch);req(epoch!=0,"invalid active epoch");active=true;frameTelemetry.BindGeneration(gen);sceneStages.Bind(gen,static_cast<uint64_t>(epoch));started=Clock::now();if(a.seconds)deadline=started+std::chrono::seconds(a.seconds);std::cout<<"GPU_NATIVE_ACTIVE generation="<<std::hex<<gen<<std::dec<<" producer="<<producer<<" epoch="<<epoch<<" codec="<<(a.codec==L"h264"?"h264":"hevc")<<"\n"<<std::flush;return;}std::this_thread::sleep_for(std::chrono::milliseconds(2));}throw std::runtime_error("producer didn't activate");}
- void release(SlotIn& sl){if(sl.held){req(!sl.inFlight&&!sl.mapped,"unsafe texture release");hr(sl.key->ReleaseSync(0),"release producer key");sl.held=false;}}
- int latest(){guard(true);int best=-1;for(uint32_t i=0;i<kSlots;i++){auto& sl=slots[i];req(!sl.held&&!sl.inFlight,"unexpected held slot");HRESULT r=sl.key->AcquireSync(1,0);if(r==WAIT_TIMEOUT)continue;if(r!=S_OK)throw std::runtime_error("keyed consumer acquire failed "+std::to_string(r));sl.held=true;auto& m=st->slots[i];sl.seq=Load64(&m.seq);sl.epoch=Load64(&m.epoch);sl.qpc=Load64(&m.frameQpc);
+ void release(SlotIn& sl){if(sl.held){
+  if(!vrfusion_native::MayReturnNativeSlot(abandoned,sl.held,sl.mapped!=nullptr,sl.inFlight)){abandoned=true;throw std::runtime_error("unsafe texture release");}
+  const HRESULT r=sl.key->ReleaseSync(0);if(r!=S_OK){abandoned=true;hrFailure(r,"release producer key");}sl.held=false;
+ }}
+ int latest(){guard(true);int best=-1;for(uint32_t i=0;i<kSlots;i++){auto& sl=slots[i];req(!sl.held&&!sl.inFlight,"unexpected held slot");HRESULT r=sl.key->AcquireSync(1,0);if(r==WAIT_TIMEOUT)continue;if(r!=S_OK){abandoned=true;hrFailure(r,"keyed consumer acquire failed");}sl.held=true;auto& m=st->slots[i];sl.seq=Load64(&m.seq);sl.epoch=Load64(&m.epoch);sl.qpc=Load64(&m.frameQpc);
    if(sl.epoch!=epoch||sl.seq<=lastSeq||sl.qpc<=0){release(sl);++skipped;continue;}if(best>=0){if(sl.seq<=slots[best].seq){release(sl);++skipped;continue;}release(slots[best]);++skipped;}best=static_cast<int>(i);}
   return best;}
  bool send(const char* p,size_t n,LONG64 auEpoch){
@@ -343,7 +351,7 @@ struct Consumer{
   testCfg=candidate;testInit.encodeConfig=&testCfg;a.bitrate=a.testBitrate;testIssued=true;testPending=true;testBefore=sent;epochs.DiscardEncoded();
  }
 #endif
- void run(){if(cancelled())throw Stop();attach();guard(false);initEncoder();guard(false);tcp.connectTo(a);claim();
+ void runCore(){if(cancelled())throw Stop();attach();guard(false);initEncoder();guard(false);tcp.connectTo(a);claim();
 #ifdef VRFUSION_TEST_RECONFIGURE
   testEpoch=epoch;
 #endif
@@ -369,13 +377,37 @@ struct Consumer{
   const double fps=elapsed>0.0?sent/elapsed:0.0;
   std::cout<<std::fixed<<std::setprecision(3)<<"GPU_NATIVE_RESULT frames="<<sent<<" fps="<<fps<<" skipped="<<skipped<<" bytes="<<bytes<<" encode_send_avg_ms="<<lag.mean()<<" p95="<<lag.p95()<<" publication_to_send_avg_ms="<<age.mean()<<" p95="<<age.p95()<<" dovi_normalized="<<doviNormalized<<" src_p95_us="<<frameTelemetry.SourceAge().p95Us<<" enc_p95_us="<<frameTelemetry.Encode().p95Us<<" snd_p95_us="<<frameTelemetry.Send().p95Us<<" tot_p95_us="<<frameTelemetry.TotalPc().p95Us<<" corr_rej="<<frameTelemetry.Rejected()<<"\n"<<std::flush;
  }
+ void run(){
+  try{runCore();}
+  catch(const Stop&){throw;}
+  catch(const vrfusion_native::NativeDeviceLossError&){abandoned=true;throw;}
+  catch(const vrfusion_native::AdapterAffinityError&){throw;}
+  catch(const std::exception&){
+   // A failed operation may have queued GPU work before returning an error.
+   // Do not hand a potentially in-use source back to its producer.
+   if(locked)abandoned=true;
+   for(const auto& sl:slots)if(sl.held||sl.inFlight||sl.mapped)abandoned=true;
+   if(device&&vrfusion_native::NativeDeviceLossCode(0,static_cast<uint32_t>(device->GetDeviceRemovedReason()))==vrfusion::DiagnosticCode::DEVICE_REMOVED){
+    abandoned=true;throw vrfusion_native::NativeDeviceLossError();
+   }
+   throw;
+  }
+ }
  ~Consumer(){
   // No slot may be returned before its encode completion. If hardware is stuck,
   // invalidate claim and leave the generation abandoned; producer stops on heartbeat/reader loss.
   if(claimed){vrfusion_native::RetireOwnedClaim(st,gen,producer,static_cast<LONG>(pid));claimed=false;}
-  if(enc){if(locked)api.nvEncUnlockBitstream(enc,bitstream);
-   if(!abandoned){for(auto& sl:slots){if(sl.mapped)api.nvEncUnmapInputResource(enc,sl.mapped);sl.mapped=nullptr;if(sl.held&&!sl.inFlight){const HRESULT relHr=sl.key->ReleaseSync(0);if(relHr!=S_OK)std::cerr<<"GPU_NATIVE_CLEANUP_RELEASE_FAILED HRESULT="<<static_cast<unsigned>(relHr)<<"\n";}sl.held=false;}
-    if(eventRegistered){NV_ENC_EVENT_PARAMS ev{};ev.version=NV_ENC_EVENT_PARAMS_VER;ev.completionEvent=event;api.nvEncUnregisterAsyncEvent(enc,&ev);}if(eosRegistered){NV_ENC_EVENT_PARAMS ev{};ev.version=NV_ENC_EVENT_PARAMS_VER;ev.completionEvent=eos;api.nvEncUnregisterAsyncEvent(enc,&ev);}if(bitstream)api.nvEncDestroyBitstreamBuffer(enc,bitstream);for(auto& sl:slots)if(sl.reg)api.nvEncUnregisterResource(enc,sl.reg);}
+  if(enc){
+   // If the generation is abandoned, destroy the encoder without any per-slot
+   // return/unmap/unregister operations. Never clean up an in-flight surface.
+   for(const auto& sl:slots)if(sl.inFlight)abandoned=true;
+   if(!abandoned&&locked){if(api.nvEncUnlockBitstream(enc,bitstream)==NV_ENC_SUCCESS)locked=false;else abandoned=true;}
+   if(!abandoned){for(auto& sl:slots){
+    if(sl.mapped){if(api.nvEncUnmapInputResource(enc,sl.mapped)!=NV_ENC_SUCCESS){abandoned=true;break;}sl.mapped=nullptr;}
+    if(sl.held){if(!vrfusion_native::MayReturnNativeSlot(abandoned,sl.held,sl.mapped!=nullptr,sl.inFlight)){abandoned=true;break;}
+     const HRESULT relHr=sl.key->ReleaseSync(0);if(relHr!=S_OK){std::cerr<<"GPU_NATIVE_CLEANUP_RELEASE_FAILED HRESULT="<<static_cast<unsigned>(relHr)<<"\n";abandoned=true;break;}sl.held=false;}
+   }}
+   if(!abandoned){if(eventRegistered){NV_ENC_EVENT_PARAMS ev{};ev.version=NV_ENC_EVENT_PARAMS_VER;ev.completionEvent=event;api.nvEncUnregisterAsyncEvent(enc,&ev);}if(eosRegistered){NV_ENC_EVENT_PARAMS ev{};ev.version=NV_ENC_EVENT_PARAMS_VER;ev.completionEvent=eos;api.nvEncUnregisterAsyncEvent(enc,&ev);}if(bitstream)api.nvEncDestroyBitstreamBuffer(enc,bitstream);for(auto& sl:slots)if(sl.reg)api.nvEncUnregisterResource(enc,sl.reg);}
    api.nvEncDestroyEncoder(enc);}
   if(event)CloseHandle(event);if(eos)CloseHandle(eos);if(dll)FreeLibrary(dll);if(st)UnmapViewOfFile(st);if(mapping)CloseHandle(mapping);
  }
@@ -390,5 +422,8 @@ int wmain(int argc,wchar_t**argv){
  }
 if(argc==2&&std::wstring(argv[1])==L"--native-hdr10plus-capabilities"){std::cout<<"GPU_NATIVE_HDR10PLUS_CAPS:HDR10PLUS=1\n";return 0;}if(argc==2&&std::wstring(argv[1])==L"--native10-capabilities"){std::cout<<"GPU_NATIVE_10BIT_CAPS:SDR10=1;HDR10=1;HLG=1\n";return 0;}if(argc==2&&std::wstring(argv[1])==L"--capabilities"){std::cout<<"GPU_NATIVE_CAPS:H264=1;HEVC=1\n";return 0;}try{Args a=parse(argc,argv);Consumer c(std::move(a));c.run();return 0;}catch(const Stop&){return 0;}catch(const std::invalid_argument& e){std::cerr<<"GPU_NATIVE_ARGS: "<<e.what()<<"\n";return 2;}catch(const vrfusion_native::AdapterAffinityError& e){
   if(const auto* marker=vrfusion_native::AdapterFailureMarker(e.code))std::cerr<<marker<<"\n";
+  std::cerr<<"GPU_NATIVE_FAILED: "<<e.what()<<"\n";return 1;
+ }catch(const vrfusion_native::NativeDeviceLossError& e){
+  std::cerr<<vrfusion_native::kNativeDeviceLossMarker<<"\n";
   std::cerr<<"GPU_NATIVE_FAILED: "<<e.what()<<"\n";return 1;
  }catch(const std::exception& e){std::cerr<<"GPU_NATIVE_FAILED: "<<e.what()<<"\n";return 1;}}

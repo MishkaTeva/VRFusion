@@ -297,3 +297,15 @@ It cleans only its own child processes and temporary stop-path directory.
 Bitrate configuration success on synthetic content is not measured target
 throughput, actual Android decoder acceptance, live SteamVR continuity, HDR/DV
 compatibility, persistent settings, or transaction rollback proof.
+## Device loss and generation ownership
+
+A real D3D removal/hung/reset HRESULT (including the removal reason queried
+from the actual owned D3D device after a failed operation) is terminal. The
+consumer emits the fixed 202 marker and matching canonical failure reason only
+for that evidence; NVENC failures and wait timeouts alone do not qualify.
+A failed or ambiguous keyed-mutex operation abandons the generation rather
+than returning an unsafe texture. Cleanup retires only the exact owned claim,
+does not return mapped or in-flight resources, and skips per-resource
+operations after abandonment. The launcher stops instead of falling back to
+the same dead device. A fresh explicit session is required; no system GPU
+reset, GPU preference change or automatic hardware recovery is performed.

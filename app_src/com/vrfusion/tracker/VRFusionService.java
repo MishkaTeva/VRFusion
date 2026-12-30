@@ -510,6 +510,7 @@ public class VRFusionService extends Service implements SensorEventListener {
                 // Publish privacy revocation before taking a connection or sensor lock.
                 service.updateScreenMic(false);
                 service.isScreenOff = true;
+                MainActivity.videoScreenChanged(false);
                 // Even a no-op sensor rate transition after screen-off
                 // retires the local reference. Wake never re-arms it.
                 synchronized(service.curQuat){service.retireCableTurnLocked();}
@@ -520,6 +521,7 @@ public class VRFusionService extends Service implements SensorEventListener {
                 service.displayCapabilityCache.invalidate();
                 service.isScreenOff = false;
                 service.applyPowerSavingPolicy(false);
+                MainActivity.videoScreenChanged(true);
             } else if (Intent.ACTION_USER_PRESENT.equals(action)) {
                 // A service started behind the keyguard may not receive another SCREEN_ON.
                 // Unlock only makes a local gesture eligible; it never grants an approval.
@@ -674,6 +676,8 @@ public class VRFusionService extends Service implements SensorEventListener {
         });
         if (result == SensorRateTransition.Result.CHANGED) {
             Log.i(TAG, "Power policy updated: screenOff=" + screenOff + ", delay=" + sensorRate.activeDelay());
+        } else if (result == SensorRateTransition.Result.REFENCED) {
+            Log.i(TAG, "Power policy refreshed sensor epoch without re-registration");
         } else if (result == SensorRateTransition.Result.RESTORED) {
             Log.w(TAG, "Sensor rate change unavailable; previous registration restored");
         } else if (result == SensorRateTransition.Result.FAILED || result == SensorRateTransition.Result.INACTIVE) {

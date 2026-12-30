@@ -3,7 +3,7 @@ package com.vrfusion.tracker;
 /** Transactional registration-rate change, confined to the tracking service lock.
  * No sensor/clock/pose knowledge: the port fences and publishes the actual epoch. */
 final class SensorRateTransition {
-    enum Result { INACTIVE, UNCHANGED, CHANGED, RESTORED, FAILED }
+    enum Result { INACTIVE, UNCHANGED, REFENCED, CHANGED, RESTORED, FAILED }
     interface Port {
         void retire();
         void unregister();
@@ -23,7 +23,14 @@ final class SensorRateTransition {
         // A duplicate screen event does not retry a rate which just failed.
         if (requestedDelay == requested) return Result.UNCHANGED;
         requestedDelay = requested;
-        if (activeDelay == requested) return Result.UNCHANGED;
+        if (activeDelay == requested) {
+            // A genuine screen boundary following rollback may already have the
+            // desired rate. Keep vendor registration intact, but revoke queued
+            // and in-flight evidence from the preceding display lifetime.
+            port.retire();
+            port.publish();
+            return Result.REFENCED;
+        }
         int previous = activeDelay;
         // Retire old queued and in-flight callbacks before any vendor invocation.
         port.retire();

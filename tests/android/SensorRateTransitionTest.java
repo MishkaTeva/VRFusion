@@ -28,9 +28,9 @@ public final class SensorRateTransitionTest {
             registered=delay;
             if((delay==NEW&&throwNew)||(delay==OLD&&throwRestore))throw new IllegalStateException();
             return !(delay==NEW&&failNew)&&!(delay==OLD&&failRestore);}
-        public void publish(){operations.add("publish");currentTime=200;epoch.start(currentTime);}
-        void assertFresh(){equal(VideoSession.RecenterRequest.SensorEpoch.INVALID,epoch.capture(199));
-            equal(false,epoch.current(priorGeneration));equal(true,epoch.current(epoch.capture(200)));}
+        public void publish(){operations.add("publish");currentTime+=100;epoch.start(currentTime);}
+        void assertFresh(){equal(VideoSession.RecenterRequest.SensorEpoch.INVALID,epoch.capture(currentTime-1));
+            equal(false,epoch.current(priorGeneration));equal(true,epoch.current(epoch.capture(currentTime)));}
         void assertStopped(){equal(VideoSession.RecenterRequest.SensorEpoch.INVALID,epoch.capture(999));equal(false,epoch.current(priorGeneration));}
     }
     private static SensorRateTransition active(){SensorRateTransition rate=new SensorRateTransition();rate.started(OLD);return rate;}
@@ -50,8 +50,16 @@ public final class SensorRateTransitionTest {
             else equal(Arrays.asList("retire","unregister","unregister","register:0","publish"),f.operations);
             int afterRestore=f.operations.size();
             equal(SensorRateTransition.Result.UNCHANGED,rate.transition(NEW,f));
-            equal(SensorRateTransition.Result.UNCHANGED,rate.transition(OLD,f));
             equal(afterRestore,f.operations.size());
+            long restoredGeneration=f.epoch.capture(f.currentTime);
+            int unregisters=f.unregisters;
+            equal(SensorRateTransition.Result.REFENCED,rate.transition(OLD,f));
+            equal(Arrays.asList("retire","publish"),f.operations.subList(afterRestore,f.operations.size()));
+            equal(unregisters,f.unregisters);equal(OLD,f.registered);
+            equal(false,f.epoch.current(restoredGeneration));f.assertFresh();
+            int afterFence=f.operations.size();
+            equal(SensorRateTransition.Result.UNCHANGED,rate.transition(OLD,f));
+            equal(afterFence,f.operations.size());
             f.failNew=f.throwNew=f.failFirstUnregister=false;
             equal(SensorRateTransition.Result.CHANGED,rate.transition(NEW,f));
             equal(NEW,rate.activeDelay());

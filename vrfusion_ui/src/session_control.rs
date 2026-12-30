@@ -1008,11 +1008,12 @@ exit 0
             format!("VRFUSION_DIAG_V1 {nonce} START 0107\n"),
             format!("VRFUSION_DIAG_V1 {nonce} STOP 107\n"),
             format!("VRFUSION_DIAG_V1 {nonce} START 205\n"),
+            format!("VRFUSION_DIAG_V1 {nonce} START 0202\n"),
             format!("VRFUSION_DIAG_V1 {} START 107\n","a".repeat(32)),
             format!("{valid}{}\n","x".repeat(LOG_LIMIT)),
             format!("VRFUSION_DIAG_V1 {nonce} START 107\u{fffd}\n"),
         ]{assert_eq!(check(bad.as_bytes(),true,Some(7),true),None);}
-        for (id,code) in [("100",Code::AckTimeout),("110",Code::AdbSelectedUnavailable),("111",Code::AdbSelectionAmbiguous)]{
+        for (id,code) in [("100",Code::AckTimeout),("110",Code::AdbSelectedUnavailable),("111",Code::AdbSelectionAmbiguous),("202",Code::DeviceRemoved)]{
             let line=format!("VRFUSION_DIAG_V1 {nonce} START {id}\n");
             assert_eq!(check(line.as_bytes(),true,Some(2),true),Some(code));
         }

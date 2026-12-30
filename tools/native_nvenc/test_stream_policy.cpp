@@ -1,5 +1,6 @@
 #include "stream_policy.h"
 #include "adapter_affinity.h"
+#include "native_device_loss.h"
 #include <cassert>
 #include <initializer_list>
 #include <limits>
@@ -43,7 +44,26 @@ static void testAdapterAffinity(){
  try {throw AdapterAffinityError(Code::ADAPTER_LUID_MISMATCH);}
  catch(const AdapterAffinityError& e){assert(e.code==Code::ADAPTER_LUID_MISMATCH&&std::string(e.what())==AdapterFailureText(e.code));}
 }
+static void testNativeDeviceLoss(){
+ using Code=vrfusion::DiagnosticCode;
+ for(uint32_t exact:{0x887A0005u,0x887A0006u,0x887A0007u}){
+  assert(NativeDeviceLossCode(exact,0)==Code::DEVICE_REMOVED);
+  assert(NativeDeviceLossCode(0x80004005u,exact)==Code::DEVICE_REMOVED);
+ }
+ for(uint32_t ordinary:{0u,0x102u,0x80u,0x80004005u,0x887A0001u,0x887A000Au,0x887A0020u}){
+  assert(NativeDeviceLossCode(ordinary,0)==Code::UNKNOWN);
+  assert(NativeDeviceLossCode(0x80004005u,ordinary)==Code::UNKNOWN);
+ }
+ for(unsigned bits=0;bits<16;++bits){
+  assert(MayReturnNativeSlot((bits&1)!=0,(bits&2)!=0,(bits&4)!=0,(bits&8)!=0)==(bits==2));
+ }
+ try{throw NativeDeviceLossError();}catch(const NativeDeviceLossError& e){
+  assert(std::string(e.what())=="GPU device removed or reset [202:DEVICE_REMOVED]");
+  assert(std::string(kNativeDeviceLossMarker)=="GPU_NATIVE_DEVICE_LOSS_V1 202 END_DEVICE");
+ }
+}
 int main(int argc,char**argv){
+ testNativeDeviceLoss();
  testAdapterAffinity();
  assert(VbvBits(5000000,120)==83333);assert(VbvBits(32000000,60)==1066667);
  assert(VbvBits(150000000,120)==2500000);assert(VbvBits(5000000,1)==2500000);

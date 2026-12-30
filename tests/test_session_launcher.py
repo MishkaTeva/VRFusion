@@ -348,6 +348,41 @@ Write-Output 'PASS'
         self.assertIn("PASS", result.stdout)
 
 
+    def test_device_loss_requires_complete_stderr_pair_and_failed_exit(self):
+        code = r"""
+$ErrorActionPreference='Stop'
+$tokens=$null;$errors=$null
+$ast=[System.Management.Automation.Language.Parser]::ParseFile($env:VRF_TEST_LAUNCHER,[ref]$tokens,[ref]$errors)
+if($errors.Count){throw 'launcher parse failed'}
+foreach($name in 'New-NativeDeviceLossEvidence','Read-NativeDeviceLossEvidence','Get-NativeDeviceLossEvidence'){
+    $node=$ast.Find({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name},$true)
+    if(!$node){throw 'function missing'}
+    . ([scriptblock]::Create($node.Extent.Text))
+}
+$m='GPU_NATIVE_DEVICE_LOSS_V1 202 END_DEVICE'
+$r='GPU_NATIVE_FAILED: GPU device removed or reset [202:DEVICE_REMOVED]'
+function Expect($lines,$exited,$exitCode,$expected){
+    $e=New-NativeDeviceLossEvidence
+    foreach($line in $lines){Read-NativeDeviceLossEvidence $e $line}
+    if((Get-NativeDeviceLossEvidence $e $exited $exitCode) -ne $expected){throw 'device evidence diverged'}
+}
+Expect @($m,$r) $true 1 $true
+Expect @($m) $true 1 $false
+Expect @($r) $true 1 $false
+Expect @($m,$r,$m) $true 1 $false
+Expect @($m,$r,$r) $true 1 $false
+Expect @($m,'GPU_NATIVE_FAILED: NVENC completion timeout') $true 1 $false
+Expect @('GPU_NATIVE_DEVICE_LOSS_V1 202 END_DEVICE extra',$r) $true 1 $false
+Expect @($m,$r) $false 1 $false
+Expect @($m,$r) $true 0 $false
+Write-Output 'PASS'
+"""
+        env = dict(os.environ, VRF_TEST_LAUNCHER=str(LAUNCHER))
+        result = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-Command", code],
+                                env=env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("PASS", result.stdout)
+
     def test_exact_native_stdout_parser(self):
         # Extract only the two actual function definitions, never source/execute launcher.
         code = r"""
@@ -1532,6 +1567,12 @@ public class MockNative {
         if (File.ReadAllText(Path.Combine(root,"native-mode")) == "networkfail-lookalike") {
             Console.Error.WriteLine("connect SO_ERROR unexpected context"); return 1;
         }
+        if (File.ReadAllText(Path.Combine(root,"native-mode")) == "device-loss") {
+            Console.WriteLine("GPU_NATIVE_ACTIVE generation=1 producer=1 epoch=2");
+            Console.Error.WriteLine("GPU_NATIVE_DEVICE_LOSS_V1 202 END_DEVICE");
+            Console.Error.WriteLine("GPU_NATIVE_FAILED: GPU device removed or reset [202:DEVICE_REMOVED]");
+            return 1;
+        }
         if (File.ReadAllText(Path.Combine(root,"native-mode")) == "adapter-mismatch") {
             Console.Error.WriteLine("GPU_NATIVE_ADAPTER_V1 201 END_ADAPTER");
             Console.Error.WriteLine("GPU_NATIVE_FAILED: matching NVIDIA adapter unavailable [201:ADAPTER_LUID_MISMATCH]");
@@ -2389,6 +2430,17 @@ function Stop-VrfusionRenderCapLease($Lease) {
         self.assertEqual(launcher.wait(timeout=5),0)
         lines=[line.strip() for line in launcher.stdout.read().splitlines() if line.startswith("VRFUSION_ADAPTER_")]
         self.assertEqual(lines,["VRFUSION_ADAPTER_V1 1 0 END_ADAPTER","VRFUSION_ADAPTER_V1 2 201 END_ADAPTER"])
+
+    def test_native_confirmed_device_loss_stops_without_fallback(self):
+        self.install_adb_fixture("usb")
+        self.install_native_fixture("device-loss")
+        self.display.set_rate("120")
+        launcher=self.start(diagnostic_nonce=DIAG_NONCE)
+        output=launcher.communicate(timeout=30)[0]
+        self.assertEqual(launcher.returncode,1,output)
+        assert_diagnostic(self,output,202)
+        self.assertTrue((self.root/"native.history").exists())
+        self.assertFalse((self.root/"encoder.history").exists(),output)
 
     def test_native_unsupported_falls_back_once_and_stays_raw(self):
         self.install_adb_fixture("usb")

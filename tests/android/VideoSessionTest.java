@@ -1374,6 +1374,23 @@ public final class VideoSessionTest {
         check(!VideoSession.keepScreenAwake(true, requests.wanted(), false, false), "EOF/stale output may sleep");
     }
 
+    private static void lifecycleVideoStartScope() {
+        for(int bits=0;bits<64;bits++){
+            boolean current=(bits&1)!=0,resumed=(bits&2)!=0,interactive=(bits&4)!=0;
+            boolean wanted=(bits&8)!=0,surface=(bits&16)!=0,running=(bits&32)!=0;
+            check(VideoSession.mayStartVideo(current,resumed,interactive,wanted,surface,running)==(bits==31),
+                    "exact lifecycle conjunction "+bits);
+        }
+        VideoSession.Requests requests=new VideoSession.Requests();
+        requests.restore(true);
+        check(!VideoSession.mayStartVideo(true,false,true,requests.wanted(),true,false),"paused owner cannot restart");
+        check(!VideoSession.mayStartVideo(true,true,false,requests.wanted(),true,false),"retained surface while screen off cannot restart");
+        check(VideoSession.mayStartVideo(true,true,true,requests.wanted(),true,false),"fresh resumed owner can listen");
+        requests.manualStop(1000);
+        check(!VideoSession.mayStartVideo(true,true,true,requests.wanted(),true,false),"screen-on cannot revive explicit Stop");
+        check(!VideoSession.mayStartVideo(false,true,true,true,true,false),"foreign activity cannot start");
+    }
+
     private static void autoRecenterTrackingEpoch() {
         VideoSession.AutoRecenter gate = new VideoSession.AutoRecenter();
         VideoSession.RecenterRequest request = new VideoSession.RecenterRequest();
@@ -1469,6 +1486,7 @@ public final class VideoSessionTest {
                 autoRecenterTrackingEpoch();
                 brightness();
                 keepScreenAwake();
+                lifecycleVideoStartScope();
                 playback();
                 doubleBuffer(false);
                 doubleBuffer(true);

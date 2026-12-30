@@ -1079,6 +1079,24 @@ function Get-NativeAdapterEvidence($Evidence,[bool]$Exited,[int]$ExitCode,[bool]
     return 0
 }
 
+# Separate terminal evidence for an owned native helper. Both exact stderr
+# records are required; startup and active failures share the same stop path.
+function New-NativeDeviceLossEvidence { return @{Marker=$false;Reason=$false;Invalid=$false} }
+function Read-NativeDeviceLossEvidence($Evidence,[string]$Line) {
+    if (!$Line) {return}
+    if ($Line.StartsWith('GPU_NATIVE_DEVICE_LOSS_', [StringComparison]::Ordinal)) {
+        if ($Evidence.Marker -or $Line -cne 'GPU_NATIVE_DEVICE_LOSS_V1 202 END_DEVICE') {$Evidence.Invalid=$true;return}
+        $Evidence.Marker=$true;return
+    }
+    if ($Line.StartsWith('GPU_NATIVE_FAILED:', [StringComparison]::Ordinal)) {
+        if ($Evidence.Reason -or $Line -cne 'GPU_NATIVE_FAILED: GPU device removed or reset [202:DEVICE_REMOVED]') {$Evidence.Invalid=$true;return}
+        $Evidence.Reason=$true
+    }
+}
+function Get-NativeDeviceLossEvidence($Evidence,[bool]$Exited,[int]$ExitCode) {
+    return ($Exited -and $ExitCode -eq 1 -and !$Evidence.Invalid -and $Evidence.Marker -and $Evidence.Reason)
+}
+
 function New-NativeStageOwner {
     return @{Generation='';Epoch=[UInt64]0;Seq=[UInt64]0;VramSeq=[UInt64]0;VramEmitted=[UInt64]0}
 }
@@ -2320,6 +2338,7 @@ try {
 
         $nativeStageOwner=New-NativeStageOwner
         $nativeAdapterEvidence=New-NativeAdapterEvidence
+        $nativeDeviceLossEvidence=New-NativeDeviceLossEvidence
         [Console]::WriteLine()
         [Console]::WriteLine('VRFUSION_STAGE_CLEAR_V1')
         if ($useNative) {
@@ -2386,7 +2405,7 @@ try {
             if ($errLine -and $errLine.IsCompleted) {
                 $line = $errLine.GetAwaiter().GetResult()
                 $errLine = if ($null -ne $line) { $errorReader.ReadLineAsync() }
-                if ($useNative) {Read-NativeAdapterEvidence $nativeAdapterEvidence $line}
+                if ($useNative) {Read-NativeAdapterEvidence $nativeAdapterEvidence $line;Read-NativeDeviceLossEvidence $nativeDeviceLossEvidence $line}
                 if ($useNative -and $line -match '^GPU_(?:NATIVE|QA)_ACTIVE(?:\s|$)') {
                     if (!$nativeActive) { $nativeActiveAtMs = $nativeStartupClock.ElapsedMilliseconds }
                     $nativeActive = $true; Write-Host "Native GPU $colorMode active."
@@ -2530,6 +2549,11 @@ try {
             if ($useNative) {
                 $nativeExitError=if ($nativeFailureText) { $nativeFailureText } else { $lastError }
                 if ($ffmpegProcess.HasExited -and !$errLine) {
+                    if (Get-NativeDeviceLossEvidence $nativeDeviceLossEvidence $true $ffmpegProcess.ExitCode) {
+                        # Device loss is terminal; no fallback or blind retry of a dead GPU generation.
+                        $script:uiDiagnosticCode=202
+                        throw 'Confirmed native GPU device loss. Video session stopped; clean reinitialization required.'
+                    }
                     $adapterCode=Get-NativeAdapterEvidence $nativeAdapterEvidence $true $ffmpegProcess.ExitCode $nativeActive
                     if ($adapterCode) {
                         $nativeAdapterRevision++
@@ -2654,7 +2678,7 @@ try {
 }
 # Only the outer launcher emits this terminal record. Existing ACKs, exit
 # codes and cleanup remain authoritative; older callers get no new output.
-if ($result -ne 0 -and $uiDiagnosticNonce -and $script:uiDiagnosticCode -in @(100,107,110,111)) {
+if ($result -ne 0 -and $uiDiagnosticNonce -and $script:uiDiagnosticCode -in @(100,107,110,111,202)) {
     [Console]::WriteLine()
     [Console]::WriteLine("VRFUSION_DIAG_V1 $uiDiagnosticNonce START $script:uiDiagnosticCode")
 }

@@ -896,3 +896,53 @@ Actual read-only DXGI enumeration can include logical/software adapters; the
 count is not a physical GPU count. A synthetic match/mismatch against that
 enumeration is only an identity-classification test, not a live encoder
 capability or a verified SteamVR producer selection.
+
+### J2: confirmed native device loss
+
+Only DXGI DEVICE_REMOVED, DEVICE_HUNG or DEVICE_RESET from a failing D3D
+operation or the owned D3D device's removal reason establishes this diagnosis.
+NVENC errors, mutex timeouts and missing fresh frames alone stay unclassified.
+On confirmed loss the consumer abandons its resource generation and retires
+only its exact owned producer claim. In-flight or uncertain resources are not
+returned to the producer; failed unmap or non-S_OK key release also stops
+per-resource cleanup. The launcher accepts the exact matching stderr marker
+and failure reason only from its owned, exited child after stderr is drained.
+It stops the session without trying raw FFmpeg or a native retry on that
+generation. The existing nonce-scoped terminal diagnostic reports 202 after
+cleanup; cancellation or planned transitions do not claim this diagnosis.
+Synthetic tests do not reset a real GPU or establish live recovery performance.
+
+### M4: producer ring key retirement
+
+Only S_OK from AcquireSync owns a keyed texture; WAIT_TIMEOUT is the only
+recoverable non-acquisition. A source acquisition or query failure other than
+the explicitly supported no-key path or genuine timeout, or any non-S_OK key
+release, retires the producer generation. After an uncertain source operation
+the producer does not attempt another key return. When a genuine timeout or
+epoch change can safely roll a ring slot back, a non-S_OK rollback also retires
+the ring. Frame publication still occurs only after the output key transition
+succeeds. The hardware fixture now retains its consumer PID upon retirement
+and signals heartbeat zero, matching the real single-use owner contract.
+The shared VGS2 ABI, dimensions, format and slot count are unchanged; synthetic
+key-result and mapping tests are not a physical GPU recovery test.
+
+### N4: Android visible video and sensor retirement
+
+The Activity now retires its exact video worker on pause, even if Android
+retains the Surface, and on an observed noninteractive screen. This cancels
+the owned receiver/decoder generation without blocking the main looper,
+changing the remembered video request, or stopping independent IMU tracking.
+A resume, interactive screen or regained focus starts only a fresh eligible
+worker with a valid Surface and an existing video request; an explicit Stop
+remains a veto. Existing coordinator quarantine and peer/decoder generation
+checks remain authoritative. Ordinary focused dialogs do not retire video.
+The visible show-when-locked behavior and existing mic privacy gate remain
+separate; screen-on never grants or re-arms mic approval.
+
+A genuine screen boundary after a rolled-back sensor-rate change also retires
+the prior sensor/timing epoch even when the actual registration already uses
+the requested rate. It republishes a fresh epoch without another vendor
+unregister/register or changing calibrated pose. Duplicate screen events
+remain no-ops. Host fixtures cover exact video-start gates and stale delivery
+epochs; physical lock/resume performance and phone-side video recovery have
+not been validated by these host tests.

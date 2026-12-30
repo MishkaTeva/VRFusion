@@ -530,6 +530,14 @@ abstract class VideoSession {
     /** A visible owner may prevent normal display timeout only while an actual
      * tracking session or recent decoder submission exists. A request alone
      * (including the default listening state) confers no such permission. */
+    // A resumed Activity alone is insufficient on a retained/show-when-locked
+    // Surface. A fresh interactive display is required, while tracking intent
+    // and audio/privacy authorization remain independent.
+    static boolean mayStartVideo(boolean current, boolean resumed, boolean interactive,
+                                 boolean wanted, boolean validSurface, boolean workerRunning) {
+        return current && resumed && interactive && wanted && validSurface && !workerRunning;
+    }
+
     static boolean keepScreenAwake(boolean visible, boolean wanted, boolean tracking, boolean decoded) {
         return visible && wanted && (tracking || decoded);
     }

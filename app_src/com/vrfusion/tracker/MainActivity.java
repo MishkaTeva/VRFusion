@@ -105,6 +105,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     private Surface renderSurface;
     private volatile VideoWorker videoWorker;
     private boolean videoResumed;
+    private boolean videoDisplayInteractive; // main looper; refreshed at lifecycle/screen boundaries
     private final VideoSession.AutoRecenter.Delay videoRecenterDelay = new VideoSession.AutoRecenter.Delay();
 
     // Dual-eye HUDs
@@ -1290,7 +1291,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
 
     /** Window-only policy. Neither an open listener nor stale packets keep the display awake. */
     private void reconcileKeepScreenAwake() {
-        boolean visible = isAlive(this) && videoResumed
+        boolean visible = isAlive(this) && videoResumed && videoDisplayInteractive
                 && getWindow().getDecorView().getWindowVisibility() == View.VISIBLE;
         VideoWorker worker = videoWorker;
         boolean decoded = visible && currentVideo(worker) && !VIDEO.isQuarantined()
@@ -1454,9 +1455,33 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         stopVideoReceiver(); // Surface loss is not a request to stop IMU tracking.
     }
 
+    private boolean readVideoDisplayInteractive() {
+        try {
+            android.os.PowerManager power=(android.os.PowerManager)getSystemService(POWER_SERVICE);
+            return power!=null && power.isInteractive();
+        } catch (RuntimeException unavailable) { return false; }
+    }
+
+    /** Existing Service screen receiver and Activity callbacks run on the main
+     * looper. Retire only this Activity's video owner; never stop tracking or
+     * grant audio permission. The visible show-when-locked experience remains. */
+    static void videoScreenChanged(boolean interactive) {
+        MainActivity activity=activeMainActivity;
+        if(!isAlive(activity))return;
+        if(!interactive){
+            activity.videoDisplayInteractive=false;
+            activity.stopVideoReceiver();
+        } else {
+            activity.startVideoReceiver(); // re-read actual display; preserve explicit Stop
+            activity.reconcileKeepScreenAwake();
+        }
+    }
+
     private void startVideoReceiver() {
-        if (activeMainActivity != this || !videoResumed || !VIDEO_REQUESTS.wanted() || renderSurface == null ||
-                !renderSurface.isValid() || (videoWorker != null && !videoWorker.stopped())) return;
+        videoDisplayInteractive=readVideoDisplayInteractive();
+        if (!VideoSession.mayStartVideo(isAlive(this),videoResumed,videoDisplayInteractive,
+                VIDEO_REQUESTS.wanted(),renderSurface!=null&&renderSurface.isValid(),
+                videoWorker!=null&&!videoWorker.stopped())) return;
         retireCableTurn();
         clearStillnessDimmer();
         resetHudOrbit(HudOrbitPolicy.Reason.RESET_REVOKED);
@@ -3571,6 +3596,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
 
     @Override
     protected void onStop() {
+        videoResumed=false;
+        if(videoWorker!=null)stopVideoReceiver();
         if(settingsPanel!=null){settingsPanel.clearPowerDecoderObservation();settingsPanel.clearPowerDisplayObservation();}
         setKeepScreenAwake(false);
         retireCableTurn();
@@ -3610,7 +3637,14 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     @Override
     public void onWindowFocusChanged(boolean hasWindowFocus) {
         super.onWindowFocusChanged(hasWindowFocus);
-        if (!hasWindowFocus) { clearVideoOutputNotice(); wakeStillnessDimmer(); resetHudOrbit(HudOrbitPolicy.Reason.RESET_DISALLOWED); }
+        if (!hasWindowFocus) {
+            clearVideoOutputNotice(); wakeStillnessDimmer(); resetHudOrbit(HudOrbitPolicy.Reason.RESET_DISALLOWED);
+            // Ordinary dialogs/focus changes keep the live receiver. A real
+            // noninteractive display revokes it even if the Surface survives.
+            if(!readVideoDisplayInteractive()&&activeMainActivity==this)videoScreenChanged(false);
+        } else if(activeMainActivity==this) {
+            startVideoReceiver();
+        }
         reconcileKeepScreenAwake();
     }
 
@@ -3619,6 +3653,9 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         if(settingsPanel!=null){settingsPanel.clearPowerDecoderObservation();settingsPanel.clearPowerDisplayObservation();}
         videoResumed = false;
         setKeepScreenAwake(false);
+        // Pause retires the transport/decoder generation without changing the
+        // remembered video request. Resume starts a fresh worker, not stale output.
+        stopVideoReceiver();
         retireCableTurn();
         clearStillnessDimmer();
         resetHudOrbit(HudOrbitPolicy.Reason.RESET_DISALLOWED);

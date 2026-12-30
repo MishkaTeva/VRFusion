@@ -48,7 +48,11 @@ struct Reader{
     void Beat(){Store64(&s->consumerHeartbeatMs,GetTickCount64());}
     void Release(){
         if(!s)return;
-        InterlockedCompareExchange(&s->consumerPid,0,GetCurrentProcessId());
+        // Match production's single-use claim: retire heartbeat while the
+        // PID stays owned until the producer recreates the mapping.
+        assert(Load32(&s->consumerPid)==static_cast<LONG>(GetCurrentProcessId()));
+        Store64(&s->consumerHeartbeatMs,0);
+        assert(Load32(&s->consumerPid)==static_cast<LONG>(GetCurrentProcessId()));
         for(unsigned i=0;i<kSlots;i++){mutexes[i].Reset();textures[i].Reset();}
         UnmapViewOfFile(s);s=nullptr;CloseHandle(mapping);mapping=nullptr;
     }

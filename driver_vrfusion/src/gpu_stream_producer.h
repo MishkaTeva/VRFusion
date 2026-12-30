@@ -164,17 +164,20 @@ public:
               bool sourceKeyChecked=false,IDXGIKeyedMutex* cachedSourceKey=nullptr,
               vrfusion::CaptureDeviceLossObservation<HRESULT>* loss=nullptr) {
         if(loss)loss->Reset();
-        // Observe the existing result without changing any key transition,
-        // comparison or cleanup call (including ignored ordinary errors).
+        // Observe exact API evidence. Once a key operation becomes uncertain,
+        // stop the generation without another potentially unsafe key return.
         const auto observed=[loss](HRESULT result){if(loss)loss->Observe(result);return result;};
+        const auto acquire=[](HRESULT result){return vrfusion::ClassifyProducerKeyAcquire(static_cast<uint32_t>(result));};
+        const auto released=[](HRESULT result){return vrfusion::ProducerKeyReleased(static_cast<uint32_t>(result));};
+        using KeyAcquire=vrfusion::ProducerKeyAcquire;
         const bool black=(epoch&1)!=0;
         if(!state||Load32(&state->status)!=kActive||uint64_t(Load64(&state->epoch))!=epoch||
             (black?source!=nullptr:!Exact(source)))return false;
         for(uint32_t n=0;n<kSlots;n++){
             uint32_t i=(next+n)%kSlots;
             HRESULT hr=observed(mutexes[i]->AcquireSync(0,0));
-            if(hr==WAIT_TIMEOUT)continue;
-            if(hr!=S_OK){Stop();return false;} // abandoned is fatal
+            if(acquire(hr)==KeyAcquire::Retry)continue;
+            if(acquire(hr)!=KeyAcquire::Acquired){Stop();return false;} // abandoned is fatal
             Microsoft::WRL::ComPtr<IDXGIKeyedMutex> queriedSourceKey;
             IDXGIKeyedMutex* sourceKey=nullptr;
             if(source){
@@ -182,14 +185,17 @@ public:
                     sourceKey=cachedSourceKey;
                 }else{
                     HRESULT qhr=observed(source->QueryInterface(IID_PPV_ARGS(&queriedSourceKey)));
-                    if(SUCCEEDED(qhr)&&queriedSourceKey)sourceKey=queriedSourceKey.Get();
-                    else if(qhr!=E_NOINTERFACE){observed(mutexes[i]->ReleaseSync(0));Stop();return false;}
+                    if(qhr==S_OK&&queriedSourceKey)sourceKey=queriedSourceKey.Get();
+                    else if(qhr!=E_NOINTERFACE){Stop();return false;}
                 }
             }
             if(sourceKey){
                 hr=observed(sourceKey->AcquireSync(0,0));
-                if(hr!=S_OK){
-                    if(observed(mutexes[i]->ReleaseSync(0))!=S_OK || hr!=WAIT_TIMEOUT)Stop();
+                if(acquire(hr)!=KeyAcquire::Acquired){
+                    // Nothing was submitted on a genuine timeout. Every other
+                    // result, including WAIT_ABANDONED, retires the ring.
+                    if(acquire(hr)!=KeyAcquire::Retry)Stop();
+                    else if(!released(observed(mutexes[i]->ReleaseSync(0))))Stop();
                     InterlockedIncrement64(&state->ringDrops);return false;
                 }
             }
@@ -213,13 +219,14 @@ public:
             } else ctx->CopyResource(textures[i].Get(),source);
             // Flush submissions before handing ownership to the other device.
             ctx->Flush();
-            if(sourceKey&&observed(sourceKey->ReleaseSync(0))!=S_OK){observed(mutexes[i]->ReleaseSync(0));Stop();return false;}
+            if(sourceKey&&!released(observed(sourceKey->ReleaseSync(0)))){Stop();return false;}
             if(Load32(&state->status)!=kActive || uint64_t(Load64(&state->epoch))!=epoch){
-                observed(mutexes[i]->ReleaseSync(0));return false;
+                if(!released(observed(mutexes[i]->ReleaseSync(0))))Stop();
+                return false;
             }
             LARGE_INTEGER qpc{};QueryPerformanceCounter(&qpc);
             auto& slot=state->slots[i];Store64(&slot.frameQpc,qpc.QuadPart);Store64(&slot.epoch,epoch);Store64(&slot.seq,++sequence);
-            if(observed(mutexes[i]->ReleaseSync(1))!=S_OK){Stop();return false;}
+            if(!released(observed(mutexes[i]->ReleaseSync(1)))){Stop();return false;}
             InterlockedIncrement64(&state->published);next=(i+1)%kSlots;return true;
         }
         InterlockedIncrement64(&state->ringDrops);return false;

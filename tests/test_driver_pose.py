@@ -1606,6 +1606,14 @@ static void testCaptureDeviceLossRetirement(){
 static void testNativeInitDeviceLossEvidence(){
     // Keep exact type/bit evidence, never turn a generic failure or wait into
     // a loss. Each attempt resets; later reports cannot overwrite the first.
+    using Key=vrfusion::ProducerKeyAcquire;
+    assert(vrfusion::ClassifyProducerKeyAcquire(0)==Key::Acquired);
+    assert(vrfusion::ClassifyProducerKeyAcquire(258)==Key::Retry);
+    assert(vrfusion::ProducerKeyReleased(0));
+    for(HRESULT result:{1u,128u,258u,removed,hung,reset,invalidCall}){
+        assert(!vrfusion::ProducerKeyReleased(static_cast<uint32_t>(result)));
+        if(result!=258)assert(vrfusion::ClassifyProducerKeyAcquire(static_cast<uint32_t>(result))==Key::Retire);
+    }
     vrfusion::CaptureDeviceLossObservation<HRESULT> loss;
     assert(loss.First()==0);
     for(HRESULT ordinary:{0u,invalidCall,258u,128u,0x80004002u})loss.Observe(ordinary);
@@ -2981,18 +2989,21 @@ class DriverPoseTests(unittest.TestCase):
         self.assertIn("CaptureDeviceLossObservation<HRESULT>* loss=nullptr",copy)
         self.assertLess(copy.index("if(loss)loss->Reset();"),copy.index("if(!state||"))
         self.assertIn("if(loss)loss->Observe(result);return result;",copy)
-        self.assertEqual(copy.count("observed("),9)
-        self.assertEqual(copy.count("observed(mutexes[i]->ReleaseSync(0))"),4)
-        self.assertIn("HRESULT hr=observed(mutexes[i]->AcquireSync(0,0));\n            if(hr==WAIT_TIMEOUT)continue;\n            if(hr!=S_OK){Stop();return false;}",copy)
+        # Exact failure policy: no second key return after an ambiguous
+        # source operation, and failed rollback into key 0 retires the ring.
+        self.assertEqual(copy.count("observed("),7)
+        self.assertEqual(copy.count("observed(mutexes[i]->ReleaseSync(0))"),2)
+        self.assertIn("HRESULT hr=observed(mutexes[i]->AcquireSync(0,0));\n            if(acquire(hr)==KeyAcquire::Retry)continue;\n            if(acquire(hr)!=KeyAcquire::Acquired){Stop();return false;}",copy)
         self.assertIn("observed(source->QueryInterface(IID_PPV_ARGS(&queriedSourceKey)))",copy)
-        self.assertIn("else if(qhr!=E_NOINTERFACE){observed(mutexes[i]->ReleaseSync(0));Stop();return false;}",copy)
+        self.assertIn("else if(qhr!=E_NOINTERFACE){Stop();return false;}",copy)
         self.assertIn("hr=observed(sourceKey->AcquireSync(0,0));",copy)
-        self.assertIn("if(observed(mutexes[i]->ReleaseSync(0))!=S_OK || hr!=WAIT_TIMEOUT)Stop();",copy)
-        self.assertIn("if(sourceKey&&observed(sourceKey->ReleaseSync(0))!=S_OK){observed(mutexes[i]->ReleaseSync(0));Stop();return false;}",copy)
-        self.assertIn("observed(mutexes[i]->ReleaseSync(0));return false;",copy)
+        self.assertIn("if(acquire(hr)!=KeyAcquire::Retry)Stop();\n                    else if(!released(observed(mutexes[i]->ReleaseSync(0))))Stop();",copy)
+        self.assertIn("if(sourceKey&&!released(observed(sourceKey->ReleaseSync(0)))){Stop();return false;}",copy)
+        self.assertIn("if(!released(observed(mutexes[i]->ReleaseSync(0))))Stop();\n                return false;",copy)
         self.assertLess(copy.index("ctx->Flush();"),copy.index("observed(sourceKey->ReleaseSync(0))"))
-        self.assertLess(copy.index("Store64(&slot.seq,++sequence)"),copy.index("if(observed(mutexes[i]->ReleaseSync(1))!=S_OK){Stop();return false;}"))
-        self.assertLess(copy.index("if(observed(mutexes[i]->ReleaseSync(1))!=S_OK){Stop();return false;}"),copy.index("InterlockedIncrement64(&state->published)"))
+        publish="if(!released(observed(mutexes[i]->ReleaseSync(1)))){Stop();return false;}"
+        self.assertLess(copy.index("Store64(&slot.seq,++sequence)"),copy.index(publish))
+        self.assertLess(copy.index(publish),copy.index("InterlockedIncrement64(&state->published)"))
         self.assertNotIn("GetDeviceRemovedReason",copy)
         self.assertNotIn("observed(ctx->",copy)
         self.assertLess(capture_native_copy.index("m_native.Copy("),capture_native_copy.index("g_nativeDrops.fetch_add("))
