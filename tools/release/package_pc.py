@@ -427,6 +427,33 @@ def verify_bundle(repo: Path, bundle_manifest: Path, inspect) -> dict:
             "scope": "declared hashes, PE architecture and APK identity/signature only"}
 
 
+def verify_archive_payload(archive: Path, expected: dict[str, tuple[int, str]]) -> None:
+    """Re-read every exact logical payload byte before publishing an archive.
+
+    CRC and paths alone do not prove that the ZIP contains the selected input.
+    Hash and size bind each entry to the bytes handed to ZipFile in this same
+    package transaction; no source file is reopened or trusted after writing.
+    """
+    with zipfile.ZipFile(archive, "r") as z:
+        infos = z.infolist()
+        if [info.filename for info in infos] != list(expected):
+            raise ValueError("ZIP payload names/order mismatch")
+        for info in infos:
+            size, digest = expected[info.filename]
+            if info.file_size != size:
+                raise ValueError("ZIP payload size mismatch")
+            observed = 0
+            actual = hashlib.sha256()
+            with z.open(info, "r") as stream:
+                while chunk := stream.read(1024 * 1024):
+                    observed += len(chunk)
+                    if observed > size:
+                        raise ValueError("ZIP payload size mismatch")
+                    actual.update(chunk)
+            if observed != size or actual.hexdigest() != digest:
+                raise ValueError("ZIP payload digest mismatch")
+
+
 def package(repo: Path, stage_manifest: Path, output_dir: Path, tag: str) -> Path:
     repo = repo.resolve(strict=True)
     version, paths = version_and_payload(repo)
@@ -446,18 +473,18 @@ def package(repo: Path, stage_manifest: Path, output_dir: Path, tag: str) -> Pat
     fd, temporary = tempfile.mkstemp(prefix=".vrfusion-package-", suffix=".zip", dir=output_dir)
     os.close(fd)
     try:
+        expected: dict[str, tuple[int, str]] = {}
         with zipfile.ZipFile(temporary, "w", compression=zipfile.ZIP_DEFLATED,
                              compresslevel=9, allowZip64=True) as z:
             for name in paths:
                 data = binaries[name] if name in BINARIES else inside(repo, name).read_bytes()
+                expected[name] = (len(data), hashlib.sha256(data).hexdigest())
                 info = zipfile.ZipInfo(name, (1980, 1, 1, 0, 0, 0))
                 info.create_system = 3
                 info.external_attr = 0o100644 << 16
                 info.compress_type = zipfile.ZIP_DEFLATED
                 z.writestr(info, data, compress_type=zipfile.ZIP_DEFLATED, compresslevel=9)
-        with zipfile.ZipFile(temporary, "r") as z:
-            if z.namelist() != paths or z.testzip() is not None:
-                raise ValueError("ZIP verification failed")
+        verify_archive_payload(Path(temporary), expected)
         # Same-directory link is atomic and refuses an already existing target.
         os.link(temporary, dest)
     finally:

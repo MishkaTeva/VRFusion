@@ -202,6 +202,26 @@ impl RequestState {
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "Explicit local read-only Firewall COM getters; never in CI"]
+    fn local_system_firewall_snapshot_readonly() {
+        let Snapshot::Observed(profiles) = system_snapshot() else {
+            panic!("local firewall profile evidence unavailable; no firewall verdict");
+        };
+        let mut active=0;let mut known_fields=0;
+        for profile in profiles {
+            if let ProfileState::Active(s)=profile {
+                active+=1;
+                known_fields+=usize::from(s.enabled!=Toggle::Unknown);
+                known_fields+=usize::from(s.default_inbound!=Inbound::Unknown);
+                known_fields+=usize::from(s.block_all_inbound!=Toggle::Unknown);
+            }
+        }
+        assert!(active>0 && known_fields>0 && known_fields<=3*active);
+        println!("L3_FIREWALL_SYSTEM_READONLY active_profiles={active} known_setting_fields={known_fields}");
+    }
+
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     enum Call { Mask, Enabled(Profile), Default(Profile), All(Profile) }
     struct Fake {

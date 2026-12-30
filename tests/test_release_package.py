@@ -408,6 +408,38 @@ class ReleasePackage(unittest.TestCase):
         self.assertEqual(before,{p: p.read_bytes() for p in self.stage.rglob("*") if p.is_file()})
         self.assertEqual(list(self.out.iterdir()),[])
 
+    def test_archive_payload_digest_proves_content_beyond_internal_crc(self):
+        archive = self.out / "fixture.zip"
+        expected = {"a.txt": (3, hashlib.sha256(b"abc").hexdigest()),
+                    "b.txt": (0, hashlib.sha256(b"").hexdigest())}
+        with zipfile.ZipFile(archive, "w") as z:
+            z.writestr("a.txt", b"abc")
+            z.writestr("b.txt", b"")
+        pc.verify_archive_payload(archive, expected)
+        with zipfile.ZipFile(archive, "w") as z:
+            z.writestr("a.txt", b"xyz")  # self-consistent ZIP and CRC, wrong bytes
+            z.writestr("b.txt", b"")
+        with zipfile.ZipFile(archive) as z:
+            self.assertIsNone(z.testzip())
+        with self.assertRaisesRegex(ValueError, "digest mismatch"):
+            pc.verify_archive_payload(archive, expected)
+        with zipfile.ZipFile(archive, "w") as z:
+            z.writestr("a.txt", b"ab")
+            z.writestr("b.txt", b"")
+        with self.assertRaisesRegex(ValueError, "size mismatch"):
+            pc.verify_archive_payload(archive, expected)
+        with zipfile.ZipFile(archive, "w") as z:
+            z.writestr("b.txt", b"")
+            z.writestr("a.txt", b"abc")
+        with self.assertRaisesRegex(ValueError, "names/order mismatch"):
+            pc.verify_archive_payload(archive, expected)
+
+    def test_package_never_publishes_or_leaves_temp_on_digest_verifier_failure(self):
+        with mock.patch.object(pc, "verify_archive_payload", side_effect=ValueError("ZIP payload digest mismatch")):
+            with self.assertRaisesRegex(ValueError, "digest mismatch"):
+                pc.package(self.repo, self.manifest, self.out, "v" + self.version)
+        self.assertEqual(list(self.out.iterdir()), [])
+
     def test_exact_reproducible_payload_excludes_private_files(self):
         (self.repo / "vrfusion_ui_cfg.json").write_text("private fixture", encoding="utf-8")
         (self.repo / "token.txt").write_text("synthetic secret", encoding="utf-8")

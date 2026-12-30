@@ -336,6 +336,26 @@ pub(super) fn system_snapshot(_cancel: &AtomicBool) -> Snapshot { Snapshot::Unkn
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "Explicit local PnP metadata census; never in CI"]
+    fn local_system_usb_snapshot_readonly() {
+        let cancelled = AtomicBool::new(true);
+        assert_eq!(system_snapshot(&cancelled),Snapshot::Unknown);
+        let active = AtomicBool::new(false);
+        let Snapshot::Observed { cameras, problem_cameras, problem_codes, relation, adb_interfaces } = system_snapshot(&active) else {
+            panic!("PnP census unavailable or unstable; no USB topology verdict");
+        };
+        assert!(usize::from(cameras)<=MAX_CAMERAS);
+        if let Some(count)=problem_cameras { assert!(count<=cameras); }
+        if let Some(codes)=problem_codes {
+            let sum=u16::from(codes.failed_start_10)+u16::from(codes.disabled_22)+u16::from(codes.failed_post_start_43)+u16::from(codes.other);
+            assert_eq!(Some(sum),problem_cameras.map(u16::from));
+        }
+        if cameras<2 { assert_eq!(relation,Relation::Unknown); }
+        println!("H6_USB_SYSTEM_READONLY camera_nodes={cameras} problem_nodes={problem_cameras:?} relation={relation:?} adb_compatible_nodes={adb_interfaces:?}");
+    }
     fn branch(endpoint:Alias,path:&[(Alias,Role)]) -> Option<Branch> {
         trace(endpoint,|v| if v==endpoint { path.first().map(|n|n.0) }
             else { path.windows(2).find(|p|p[0].0==v).map(|p|p[1].0) },

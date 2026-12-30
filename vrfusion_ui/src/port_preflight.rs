@@ -251,6 +251,26 @@ impl Probe {
 #[cfg(test)]
 mod tests{
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "Explicit local IP Helper read-only snapshot; never in CI"]
+    fn local_system_port_snapshot_readonly() {
+        let sample = system_snapshot();
+        let tables = [(sample.udp4, UDP_PORTS.len()), (sample.udp6, UDP_PORTS.len()),
+                      (sample.tcp4, TCP_USB_PORTS.len()), (sample.tcp6, TCP_USB_PORTS.len())];
+        let mut available=0;let mut present=0;let mut absent=0;
+        for (mask, n) in tables {
+            if let Some(bits)=mask {
+                available+=1;
+                assert_eq!(bits & !((1u8 << n)-1),0);
+                present+=bits.count_ones() as usize;
+                absent+=n-bits.count_ones() as usize;
+            }
+        }
+        assert!(available>0,"all local tables unavailable; no port verdict");
+        println!("L3_PORT_SYSTEM_READONLY tables={available}/4 observed_listener_slots={present} observed_absent_slots={absent}");
+    }
     const UDP:Layout=Layout{first_row:4,row_size:8,port:4,listen_state:None};
     const TCP:Layout=Layout{first_row:4,row_size:20,port:8,listen_state:Some(0)};
     const UDP6:Layout=Layout{first_row:4,row_size:24,port:20,listen_state:None};
