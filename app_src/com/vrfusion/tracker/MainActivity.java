@@ -2066,7 +2066,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
 
         private void clearOwnAlignment() {
             SettingsPanel panel = settingsPanel;
-            if (panel != null && panel.preview == this) panel.clearCalibrationPreviews();
+            if (panel != null && panel.preview == this) panel.clearVisualCalibrationPreviews();
         }
 
         @Override protected void onSizeChanged(int w, int h, int oldw, int oldh) {
@@ -2229,6 +2229,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         // Opening its own dialog naturally removes the Activity's focus.
         android.view.ViewTreeObserver.OnWindowFocusChangeListener gyroFocus = hasFocus -> {
             if(!hasFocus&&settingsPanel==panel&&settingsDialog==dialog){
+                panel.closeRecipe(true);
                 panel.clearPowerDecoderObservation();panel.clearPowerDisplayObservation();
             }
             if (!hasFocus && settingsDialog == dialog && settingsPanel == panel)
@@ -2383,6 +2384,12 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         final Button focusChartButton;
         final Button fullAlignmentButton;
         final TextView fullAlignmentStatus;
+        final Button recipeOpen,recipeReview,recipeApply,recipeCancel;
+        final EditText recipeInput;final TextView recipeReport;
+        final OpticsRecipeSession recipeSession=new OpticsRecipeSession();
+        private OpticsRecipeSession.Ticket recipeTicket;
+        private OpticsRecipeSession.Review recipeResult;
+        private boolean recipeBadInput,recipeMutatingText;
         final FullPanelAlignmentSession fullAlignment=new FullPanelAlignmentSession();
         private FullAlignmentView fullAlignmentView;
         private View fullAlignmentUnderlay;
@@ -2530,6 +2537,30 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             controls.addView(fullAlignmentButton);
             fullAlignmentStatus=label("",11,UI_MUTED,false);controls.addView(fullAlignmentStatus);
             addHint(controls,R.string.full_alignment_hint);
+            recipeOpen=createStyledButton(text(R.string.portable_optics_open),UI_CARD);
+            recipeOpen.setEnabled(false);recipeOpen.setOnClickListener(v->openRecipe());controls.addView(recipeOpen);
+            recipeInput=new EditText(MainActivity.this);recipeInput.setSingleLine(false);recipeInput.setMaxLines(2);
+            recipeInput.setTextColor(UI_TEXT);recipeInput.setHint("VRFUSION-OPTICS-1:…");recipeInput.setSaveEnabled(false);
+            recipeInput.setInputType(android.text.InputType.TYPE_CLASS_TEXT|android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE|android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+            if(Build.VERSION.SDK_INT>=26){recipeInput.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);recipeInput.setImeOptions(android.view.inputmethod.EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING);}
+            recipeInput.setVisibility(View.GONE);controls.addView(recipeInput);
+            LinearLayout recipeActions=row();recipeReview=createStyledButton(text(R.string.portable_optics_review),UI_CARD);
+            recipeApply=createStyledButton(text(R.string.portable_optics_apply),UI_CARD);recipeCancel=createStyledButton(text(R.string.portable_optics_cancel),UI_CARD);
+            for(Button b:new Button[]{recipeReview,recipeApply,recipeCancel}){b.setVisibility(View.GONE);recipeActions.addView(b,new LinearLayout.LayoutParams(0,dp(42),1f));}
+            controls.addView(recipeActions);recipeReport=label("",11,UI_MUTED,false);controls.addView(recipeReport);
+            recipeInput.setFilters(new android.text.InputFilter[]{(src,start,end,dest,dstart,dend)->{
+                boolean valid=dest.length()-(dend-dstart)+(end-start)<=PortableOpticsRecipe.MAX_BYTES;
+                for(int i=start;valid&&i<end;i++)valid=PortableOpticsRecipe.allowedChar(src.charAt(i));
+                if(!valid){recipeBadInput=true;recipeSession.edited(recipeTicket);recipeResult=null;recipeReview.setEnabled(false);recipeApply.setEnabled(false);setTextIfChanged(recipeReport,text(R.string.portable_optics_invalid));return "";}
+                return null;
+            }});
+            recipeInput.addTextChangedListener(new android.text.TextWatcher(){
+                public void beforeTextChanged(CharSequence value,int start,int count,int after){}
+                public void onTextChanged(CharSequence value,int start,int before,int count){if(!recipeMutatingText){recipeSession.edited(recipeTicket);recipeResult=null;recipeApply.setEnabled(false);recipeReview.setEnabled(recipeTicket!=null&&!recipeBadInput&&value.length()>0);}}
+                public void afterTextChanged(android.text.Editable value){}
+            });
+            recipeReview.setOnClickListener(v->reviewRecipe());recipeApply.setOnClickListener(v->applyRecipe());recipeCancel.setOnClickListener(v->closeRecipe(true));
+            addHint(controls,R.string.portable_optics_hint);
             addAdjustment(controls, R.string.ui_picture_scale, 50, 150, 5,
                     () -> Math.round(eyeScale * 100), v -> eyeScale = v / 100f, "%", false);
             addAdjustment(controls, R.string.ui_vertical_offset, -400, 400, 10,
@@ -3720,7 +3751,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         private void toggleAlignment() {
             if (alignmentVisible) { hideAlignment(); return; }
             if (!alignmentAllowed()) return;
-            hideFocusChart();
+            closeRecipe(true);hideFocusChart();
             alignmentSurface = renderSurface;
             alignmentHolder = videoHolder;
             alignmentRootWidth = rootLayout.getWidth();
@@ -3765,7 +3796,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         private void toggleFocusChart(){
             if(focusChartUi){hideFocusChart();return;}
             if(!focusChartAllowed())return;
-            hideAlignment();
+            closeRecipe(true);hideAlignment();
             if(!focusChart.show(focusChartAllowed(),SystemClock.elapsedRealtime()))return;
             focusChartUi=true;
             setTextIfChanged(focusChartButton,text(R.string.focus_chart_hide));
@@ -3857,7 +3888,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
                 setTextIfChanged(fullAlignmentStatus,text(R.string.full_alignment_unavailable));return;
             }
             FrameLayout frame=(FrameLayout)host;View underlay=frame.getChildAt(0);
-            hideAlignment();hideFocusChart();
+            closeRecipe(true);hideAlignment();hideFocusChart();
             FullPanelAlignmentSession.Ticket ticket=fullAlignment.open(scope,fullAlignmentAllowed(),SystemClock.elapsedRealtime());
             if(ticket==null){setTextIfChanged(fullAlignmentStatus,text(R.string.full_alignment_unavailable));return;}
             try{
@@ -3888,7 +3919,48 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             boolean allowed=fullAlignmentAllowed();
             if(fullAlignmentButton.isEnabled()!=allowed)fullAlignmentButton.setEnabled(allowed);
         }
-        void clearCalibrationPreviews(){hideAlignment();hideFocusChart();closeFullAlignment(fullAlignmentView,false);}
+        private PortableOpticsRecipe.Local localOptics(){return new PortableOpticsRecipe.Local(Math.round(eyeScale*100),eyeOffsetY,dividerWidth,Math.round(uiScale*100));}
+        private boolean recipeCurrent(){return recipeSession.current(recipeTicket,this,fullAlignmentScope(),localOptics(),fullAlignmentAllowed(),SystemClock.elapsedRealtime());}
+        private void clearRecipeInput(){recipeMutatingText=true;recipeInput.setText("");recipeMutatingText=false;}
+        private void openRecipe(){
+            if(recipeTicket!=null||!fullAlignmentAllowed()||!recipeOpen.isShown()||!recipeOpen.getGlobalVisibleRect(new android.graphics.Rect()))return;
+            clearVisualCalibrationPreviews();recipeTicket=recipeSession.open(this,fullAlignmentScope(),localOptics(),fullAlignmentAllowed(),SystemClock.elapsedRealtime());
+            if(recipeTicket==null)return;recipeBadInput=false;recipeResult=null;clearRecipeInput();recipeInput.setVisibility(View.VISIBLE);
+            recipeReview.setVisibility(View.VISIBLE);recipeReview.setEnabled(false);recipeApply.setVisibility(View.GONE);recipeCancel.setVisibility(View.VISIBLE);
+            recipeOpen.setEnabled(false);setTextIfChanged(recipeReport,text(R.string.portable_optics_waiting));
+        }
+        private void reviewRecipe(){
+            if(recipeBadInput||!recipeCurrent()){closeRecipe(false);setTextIfChanged(recipeReport,text(R.string.portable_optics_invalid));return;}
+            recipeResult=recipeSession.prepare(recipeTicket,this,fullAlignmentScope(),localOptics(),fullAlignmentAllowed(),SystemClock.elapsedRealtime(),recipeInput.getText().toString());
+            clearRecipeInput();recipeInput.setVisibility(View.GONE);recipeReview.setVisibility(View.GONE);
+            if(recipeResult==null){closeRecipe(false);setTextIfChanged(recipeReport,text(R.string.portable_optics_invalid));return;}
+            PortableOpticsRecipe.Local a=recipeTicket.before,b=recipeResult.after;
+            setTextIfChanged(recipeReport,text(R.string.portable_optics_compare,a.scale,b.scale,a.vertical,b.vertical,a.divider,b.divider,a.hud,b.hud));
+            recipeApply.setVisibility(View.VISIBLE);recipeApply.setEnabled(true);
+        }
+        private void applyRecipe(){
+            PortableOpticsRecipe.Local v=recipeSession.consume(recipeResult,this,fullAlignmentScope(),localOptics(),fullAlignmentAllowed(),SystemClock.elapsedRealtime());
+            closeRecipe(false);if(v==null||!fullAlignmentAllowed()){setTextIfChanged(recipeReport,text(R.string.portable_optics_invalid));return;}
+            // Exactly four Android-local settings. No driver shifts, IPD, neck,
+            // orientation, render-scale link or tracking/transport commands.
+            try{
+                getSharedPreferences("vr_settings",MODE_PRIVATE).edit().putFloat("eye_scale",v.scale/100f)
+                        .putInt("eye_offset_y",v.vertical).putInt("divider_width",v.divider).putFloat("ui_scale",v.hud/100f).apply();
+                eyeScale=v.scale/100f;eyeOffsetY=v.vertical;dividerWidth=v.divider;uiScale=v.hud/100f;
+                applyDisplaySettings();refresh();setTextIfChanged(recipeReport,text(R.string.portable_optics_applied));
+            }catch(RuntimeException unavailable){setTextIfChanged(recipeReport,text(R.string.portable_optics_invalid));}
+        }
+        void closeRecipe(boolean clearReport){
+            if(recipeTicket!=null){recipeSession.close(recipeTicket);recipeTicket=null;recipeResult=null;recipeBadInput=false;clearRecipeInput();
+                recipeInput.setVisibility(View.GONE);recipeReview.setVisibility(View.GONE);recipeApply.setVisibility(View.GONE);recipeCancel.setVisibility(View.GONE);}
+            if(clearReport)setTextIfChanged(recipeReport,"");
+        }
+        private void reconcileRecipe(){
+            if(recipeTicket!=null&&!recipeCurrent())closeRecipe(true);
+            boolean allowed=recipeTicket==null&&fullAlignmentAllowed();if(recipeOpen.isEnabled()!=allowed)recipeOpen.setEnabled(allowed);
+        }
+        void clearVisualCalibrationPreviews(){hideAlignment();hideFocusChart();closeFullAlignment(fullAlignmentView,false);}
+        void clearCalibrationPreviews(){clearVisualCalibrationPreviews();closeRecipe(true);}
 
         private void refreshPreviewInfo(){
             if(rootLayout!=null)setTextIfChanged(previewInfo,text(R.string.ui_preview_size,
@@ -3985,6 +4057,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             reconcileAlignment();
             reconcileFocusChart();
             reconcileFullAlignment();
+            reconcileRecipe();
             reconcileGyroRest();
             reconcileProximity();
             reconcileCodecAdvertisement();

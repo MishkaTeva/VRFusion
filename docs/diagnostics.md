@@ -1813,3 +1813,38 @@ closes it; focus, size, requested settings, session or surface changes
 retire it. It draws synthetic lines, never camera/stream pixels, changes no
 settings and does not keep the display awake. This is a practical manual
 alignment reference, not measured physical lens calibration or accuracy.
+
+### J4/B2 actual FBT host submission flags (local Control Center)
+Each RunFrame uses the already computed pose once for the eight activated FBT
+roles, preserving the original host-call order. Only after each individual
+`TrackedDevicePoseUpdated` returns does the driver record that pose's validity,
+connection and Running_OK flags; valid calibration freeze and deliberate held
+pose are marked separately from ordinary valid. Inactive roles are unsubmitted.
+The local-only report contains no positions, IDs or new pose acquisition; one
+completed batch must span less than 100 ms and be younger than 250 ms, with
+provider-generation retirement. The UI shows the conservative request-bound age
+(up to one second) and all eight flags. These are completed host calls, not a
+claim of simultaneous sensor measurements, physical FBT accuracy or game receipt.
+
+### G3/N2 portable anonymous optics recipes (Control Center)
+For the exact current selected pair in Optics, **Copy recipe** copies seven
+bounded fixed-point geometry values only (IPD, neck, scale, vertical offset,
+divider, shift, HUD scale). No installation ID, profile name, route, orientation
+flags or actual hardware identity is included. **Paste recipe** starts an
+explicit non-renewing 30-second editor, accepts only the versioned canonical
+format, rejects overlong/noncanonical/partial input, consumes input at review
+and compares all values. **Load into draft only** requires the same current
+selection epoch, exact unchanged base and shared state; it preserves local
+flip/roll and clears pending optics commands. It never writes a profile or
+sends/apply commands. Focus, tab, session, update or owner loss retires the
+editor and clears its undo history. Use the existing separate Apply or Save
+action only if the recipe is appropriate for the actual phone/headset.
+
+**Android:** the same anonymous recipe may be pasted explicitly in idle
+Settings → Optics. Exact canonical bounds, 30-second nonrenewing owner-aware
+review and unchanged local/window/surface state are required. The preview
+compares only picture scale, vertical offset, divider and HUD scale; only
+these four local preferences are changed on explicit Apply. PC IPD, neck
+and source shift, orientation, render-scale link, transport and tracking
+are not changed. The raw editor is cleared on review, cancellation, focus
+or lifecycle loss, not automatically read from clipboard or saved.

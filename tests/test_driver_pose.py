@@ -76,6 +76,7 @@ fixture = r'''
 #include "fbt_calibration.h"
 #include "floor_geometry.h"
 #include "depth_stability.h"
+#include "fbt_submission.h"
 
 #include "mirror_lifecycle.h"
 #include "gpu_device_loss.h"
@@ -630,6 +631,10 @@ static void testRadarLifecycleRetirement() {
     g_running=false;sample=ReadRadarTelemetry(now);
     assert(sample.floorAgeMs==vrfusion::kUnknownFloorAgeMs&&sample.obstacleAgeMs==vrfusion::kUnknownFloorAgeMs&&sample.depthCoverageAgeMs==vrfusion::kUnknownFloorAgeMs);
     g_running=true;RetireRadarSensorSamples();g_kinectSelectedActive=false;g_kinectTracking=false;
+    std::array<char,8> submissions{'V','I','F','H','D','L','-','V'};
+    assert(g_fbtSubmission.Commit(now,now+1,submissions));assert(ReadFbtSubmission(now+1));
+    g_running=false;assert(!ReadFbtSubmission(now+1));g_fbtSubmission.Reset();g_running=true;
+    assert(!ReadFbtSubmission(now+1));
 }
 
 static void testKinectSilenceExpiresWithoutEmptyFrames() {
@@ -1981,14 +1986,15 @@ static void testNonLegExplicitHoldExpiry() {
         at(t+65);role.HoldPoseZeroVel();
         assert(role.m_nonLegHolding&&role.m_nonLegLastAccepted==t+33);
         at(t+100);role.HoldPoseZeroVel();
-        at(t+282);auto pose=role.GetPose(); // 249ms since last accepted pose
-        assert(pose.poseIsValid&&pose.result==TrackingResult_Running_OK);held(pose);
-        at(t+283);pose=role.GetPose(); // exact 250ms deadline, not first hold
-        assert(!pose.poseIsValid&&pose.result==TrackingResult_Running_OutOfRange);held(pose);
+        vrfusion::FbtOutputFlags output;
+        at(t+282);auto pose=role.PoseForPublication(&output); // 249ms since last accepted pose
+        assert(output.held&&!output.frozen&&pose.poseIsValid&&pose.result==TrackingResult_Running_OK);held(pose);
+        at(t+283);pose=role.PoseForPublication(&output); // exact 250ms deadline, not first hold
+        assert(output.held&&!output.frozen&&!pose.poseIsValid&&pose.result==TrackingResult_Running_OutOfRange);held(pose);
         at(t+400);role.HoldPoseZeroVel();pose=role.GetPose();
         assert(!pose.poseIsValid&&role.m_nonLegLastAccepted==t+33);held(pose);
         at(t+433);role.UpdatePose(.4f,0,0,identity,true);
-        assert(role.GetPose().poseIsValid&&!role.m_nonLegHolding&&role.m_nonLegLastAccepted==t+433);
+        assert(role.PoseForPublication(&output).poseIsValid&&!output.held&&!output.frozen&&!role.m_nonLegHolding&&role.m_nonLegLastAccepted==t+433);
         // No explicit loss observation: preserve pre-existing whole-body grace.
         at(t+700);assert(role.GetPose().poseIsValid&&!role.m_nonLegHolding);
         role.SetTracked(false);assert(!role.GetPose().poseIsValid&&!role.m_nonLegHolding&&role.m_nonLegLastAccepted==0);
@@ -2016,9 +2022,16 @@ static void testNonLegExplicitHoldExpiry() {
     FbtFrame body{};assert(BuildFbtFrame({1,0,0},{0,1,0},body));
     g_fbtFreeze.snapshot.joints[6]={0,.5f,6};g_fbtFreeze.snapshot.proximal[6]={0,.7f,6};g_fbtFreeze.snapshot.axes[6]=body;
     SyncFbtFreezeActiveLocked();
-    auto frozen=rejected.GetPose();assert(frozen.poseIsValid&&frozen.result==TrackingResult_Running_OK&&near(frozen.vecPosition[2],6));held(frozen);
+    vrfusion::FbtOutputFlags flags;auto frozen=rejected.PoseForPublication(&flags);assert(flags.frozen&&!flags.held&&frozen.poseIsValid&&frozen.result==TrackingResult_Running_OK&&near(frozen.vecPosition[2],6));held(frozen);
     g_fbtFreeze.Release();SyncFbtFreezeActiveLocked();
-    assert(!rejected.GetPose().poseIsValid&&rejected.m_nonLegHolding&&rejected.m_nonLegLastAccepted==21000);
+    assert(!rejected.PoseForPublication(&flags).poseIsValid&&!flags.frozen&&flags.held&&rejected.m_nonLegHolding&&rejected.m_nonLegLastAccepted==21000);
+    FixtureTrackerUpdates leg;leg.m_fbtIndex=2;
+    at(22000);leg.UpdateMeasuredLeg(22000,true,0,.4f,0,identity);
+    assert(leg.PoseForPublication(&flags).poseIsValid&&!flags.held&&!flags.frozen);
+    at(22050);assert(leg.PoseForPublication(&flags).poseIsValid&&flags.held&&!flags.frozen);
+    at(22250);assert(!leg.PoseForPublication(&flags).poseIsValid&&!flags.held&&!flags.frozen);
+    at(22283);leg.UpdateMeasuredLeg(22283,true,0,.5f,0,identity);leg.seated=true;
+    assert(!leg.PoseForPublication(&flags).poseIsValid&&!flags.held&&!flags.frozen);
 }
 static void testTrackerAcceptance() {
     const vr::HmdQuaternion_t identity{1,0,0,0},zero{0,0,0,0};
@@ -3178,6 +3191,15 @@ class DriverPoseTests(unittest.TestCase):
         self.assertIn("ReadDepthStability(GetTickCount64(),depthTilt)",local_depth)
         self.assertIn("g_kinectSensorSelector.Active()",local_depth)
         self.assertIn(";DEPTH_STABILITY=",local_depth)
+        self.assertEqual(stat.count(";FBT_SUBMISSION="),1)
+        self.assertIn("if (local) {\n                    if(const auto submitted=ReadFbtSubmission(GetTickCount64()))",stat)
+        run=section("    void RunFrame() override {", "    bool ShouldBlockStandbyMode() override")
+        self.assertLess(run.index("TrackedDevicePoseUpdated(tracker->GetDeviceId(),pose,sizeof(DriverPose_t));"),run.index("submitted[i]=vrfusion::FbtSubmissionCode"))
+        self.assertEqual(run.count("tracker->PoseForPublication(&flags)"),1)
+        for i,name in enumerate(("Waist","Chest","LeftFoot","RightFoot","LeftKnee","RightKnee","LeftElbow","RightElbow")):
+            self.assertIn(f"publishFbt({i},g_tracker{name})",run)
+        self.assertIn("submissionEpoch==g_fbtSubmissionEpoch.load()",run)
+        self.assertIn("g_fbtSubmission.Commit(submissionStart,submissionFinished,submitted)",run)
         self.assertIn("yawImuAge < vrfusion::HmdImuStream::kGyroHoldMs",stat)
         session_branch=command[command.index("if (isSessionCmd)"):command.index("if(dispatch.kind==Command::SET_IPD_SHIFT")]
         self.assertIn("HandleImuSessionControl(g_imuSession,cmd,local,",session_branch)

@@ -106,7 +106,7 @@ impl Optics {
             self.hud_x100,
         ]
     }
-    fn checked(self) -> Result<Self> {
+    pub(crate) fn checked(self) -> Result<Self> {
         let bounds = [
             500..=800,
             0..=150,

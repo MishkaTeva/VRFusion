@@ -78,6 +78,7 @@
 #include "pose_math.h"
 #include "kinect_smoothing.h"
 #include "depth_stability.h"
+#include "fbt_submission.h"
 
 using namespace vr;
 
@@ -2175,7 +2176,9 @@ public:
     void* GetComponent(const char*) override { return nullptr; }
     void DebugRequest(const char*, char*, uint32_t) override {}
 
-    DriverPose_t GetPose() override {
+    DriverPose_t GetPose() override { return PoseForPublication(nullptr); }
+    DriverPose_t PoseForPublication(vrfusion::FbtOutputFlags* flags) {
+        if(flags)*flags={};
         DriverPose_t pose{};
         pose.deviceIsConnected = true;
         pose.qWorldFromDriverRotation = { 1, 0, 0, 0 };
@@ -2185,10 +2188,12 @@ public:
         pose.willDriftInYaw = false;
 
         // Only FBT device classes publish a calibration hold, independent of live Kinect sampling.
-        if(TryFrozenFbtPose(m_fbtIndex,pose)) return pose;
+        if(TryFrozenFbtPose(m_fbtIndex,pose)){if(flags)flags->frozen=true;return pose;}
         std::lock_guard<std::mutex> lk(m_mutex);
         if (m_legSeated) {
-            m_leg.FillPose(m_interp, pose, GetTickCount64(), !m_legSeated->load());
+            const auto legAt=GetTickCount64();const bool standing=!m_legSeated->load();
+            if(flags)flags->held=standing&&m_leg.Phase(legAt)==KinectLegPhase::Held;
+            m_leg.FillPose(m_interp, pose, legAt, standing);
         } else {
             pose.poseIsValid = m_tracked;
             pose.result = m_tracked ? TrackingResult_Running_OK : TrackingResult_Uninitialized;
@@ -2197,6 +2202,7 @@ public:
             // is missing/rejected. Only that explicit hold arms this bound;
             // whole-body loss alone retains the existing body-selection grace.
             if(m_nonLegHolding) {
+                if(flags)flags->held=true;
                 if(m_tracked && !KinectObservationFresh(m_nonLegLastAccepted,GetTickCount64(),250)) {
                     pose.poseIsValid=false;pose.result=TrackingResult_Running_OutOfRange;
                 }
@@ -2492,6 +2498,14 @@ static std::optional<vrfusion::DepthStabilityReport> ReadDepthStability(uint64_t
     std::lock_guard<std::mutex> lock(g_obstacleSampleMutex);
     if(!g_running.load()||!g_kinectSelectedActive.load())return {};
     return g_depthStability.Report(now,tilt);
+}
+// Last completed RunFrame FBT host-call batch, independent of raw Kinect telemetry.
+static std::mutex g_fbtSubmissionMutex;
+static vrfusion::FbtSubmissionWindow g_fbtSubmission;
+static std::atomic<uint64_t> g_fbtSubmissionEpoch{1};
+static std::optional<vrfusion::FbtSubmissionReport> ReadFbtSubmission(uint64_t now){
+    std::lock_guard<std::mutex> lock(g_fbtSubmissionMutex);
+    return g_running.load()?g_fbtSubmission.Read(now):std::nullopt;
 }
 static std::mutex g_kinectSensorMutex;
 static vrfusion::KinectSensorSelector g_kinectSensorSelector;
@@ -5255,6 +5269,10 @@ static void DriverCommandThread() {
                         reply += ";DEPTH_STABILITY="+vrfusion::FormatDepthStability(*depthStability);
                 }
                 if (local) {
+                    if(const auto submitted=ReadFbtSubmission(GetTickCount64()))
+                        reply += ";FBT_SUBMISSION="+vrfusion::FormatFbtSubmission(*submitted);
+                }
+                if (local) {
                     bool yawImuAlive=false;
                     const auto yawImuAge=ImuPacketAgeMs(yawImuAlive);
                     reply += std::string(";YAW_NEUTRAL_READY=")+
@@ -5530,6 +5548,7 @@ public:
         {std::lock_guard<std::mutex> lock(g_kinectSensorMutex);g_kinectSensorSelector={};g_elbowPreview={};}
         g_kinectSelectedActive.store(false);g_pendingSeatedChange.store(false);
         RetireRadarSensorSamples();
+        {std::lock_guard<std::mutex> lock(g_fbtSubmissionMutex);g_fbtSubmission.Reset();g_fbtSubmissionEpoch.fetch_add(1);}
         {std::lock_guard<std::mutex> lock(g_kinectDiagnosticMutex);g_kinectSdkPhase={};}
         const bool motorWasLocked=g_kinectTiltMailbox.Locked();g_kinectTiltMailbox.SetLocked(true);g_kinectTiltMailbox.SetLocked(motorWasLocked);
         SetKinectCameraAvailability(false,false);SetKinectCameraMode(0);
@@ -5611,29 +5630,27 @@ public:
         if (g_ctrlRight && g_ctrlRight->IsActivated())
             VRServerDriverHost()->TrackedDevicePoseUpdated(g_ctrlRight->GetDeviceId(), g_ctrlRight->GetPose(), sizeof(DriverPose_t));
 
-        if (g_trackerWaist && g_trackerWaist->IsActivated())
-            VRServerDriverHost()->TrackedDevicePoseUpdated(g_trackerWaist->GetDeviceId(), g_trackerWaist->GetPose(), sizeof(DriverPose_t));
-
-        if (g_trackerChest && g_trackerChest->IsActivated())
-            VRServerDriverHost()->TrackedDevicePoseUpdated(g_trackerChest->GetDeviceId(), g_trackerChest->GetPose(), sizeof(DriverPose_t));
-
-        if (g_trackerLeftFoot && g_trackerLeftFoot->IsActivated())
-            VRServerDriverHost()->TrackedDevicePoseUpdated(g_trackerLeftFoot->GetDeviceId(), g_trackerLeftFoot->GetPose(), sizeof(DriverPose_t));
-
-        if (g_trackerRightFoot && g_trackerRightFoot->IsActivated())
-            VRServerDriverHost()->TrackedDevicePoseUpdated(g_trackerRightFoot->GetDeviceId(), g_trackerRightFoot->GetPose(), sizeof(DriverPose_t));
-
-        if (g_trackerLeftKnee && g_trackerLeftKnee->IsActivated())
-            VRServerDriverHost()->TrackedDevicePoseUpdated(g_trackerLeftKnee->GetDeviceId(), g_trackerLeftKnee->GetPose(), sizeof(DriverPose_t));
-
-        if (g_trackerRightKnee && g_trackerRightKnee->IsActivated())
-            VRServerDriverHost()->TrackedDevicePoseUpdated(g_trackerRightKnee->GetDeviceId(), g_trackerRightKnee->GetPose(), sizeof(DriverPose_t));
-
-        if (g_trackerLeftElbow && g_trackerLeftElbow->IsActivated())
-            VRServerDriverHost()->TrackedDevicePoseUpdated(g_trackerLeftElbow->GetDeviceId(), g_trackerLeftElbow->GetPose(), sizeof(DriverPose_t));
-
-        if (g_trackerRightElbow && g_trackerRightElbow->IsActivated())
-            VRServerDriverHost()->TrackedDevicePoseUpdated(g_trackerRightElbow->GetDeviceId(), g_trackerRightElbow->GetPose(), sizeof(DriverPose_t));
+        // Preserve the actual host-call order and evaluate each final pose once.
+        // Sample completion, not a second diagnostic GetPose or a raw joint guess.
+        const auto submissionEpoch=g_fbtSubmissionEpoch.load();
+        const auto submissionStart=GetTickCount64();
+        std::array<char,8> submitted{};submitted.fill('-');
+        const auto publishFbt=[&](size_t i,CVRFusionTracker* tracker){
+            if(!tracker||!tracker->IsActivated())return;
+            vrfusion::FbtOutputFlags flags;
+            const auto pose=tracker->PoseForPublication(&flags);
+            VRServerDriverHost()->TrackedDevicePoseUpdated(tracker->GetDeviceId(),pose,sizeof(DriverPose_t));
+            submitted[i]=vrfusion::FbtSubmissionCode(pose.deviceIsConnected,pose.poseIsValid,pose.result==TrackingResult_Running_OK,flags);
+        };
+        publishFbt(0,g_trackerWaist);publishFbt(1,g_trackerChest);
+        publishFbt(2,g_trackerLeftFoot);publishFbt(3,g_trackerRightFoot);
+        publishFbt(4,g_trackerLeftKnee);publishFbt(5,g_trackerRightKnee);
+        publishFbt(6,g_trackerLeftElbow);publishFbt(7,g_trackerRightElbow);
+        const auto submissionFinished=GetTickCount64();
+        {std::lock_guard<std::mutex> lock(g_fbtSubmissionMutex);
+            if(g_running.load()&&submissionEpoch==g_fbtSubmissionEpoch.load())
+                g_fbtSubmission.Commit(submissionStart,submissionFinished,submitted);
+        }
 
         if (g_baseStation && g_baseStation->IsActivated())
             VRServerDriverHost()->TrackedDevicePoseUpdated(g_baseStation->GetDeviceId(), g_baseStation->GetPose(), sizeof(DriverPose_t));

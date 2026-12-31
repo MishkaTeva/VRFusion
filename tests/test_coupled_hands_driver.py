@@ -53,6 +53,17 @@ struct Stub {
     int jointShadow=0;
 } frameBudget, skeletonDiag, jointShadow, headMotion;
 Stub* g_hmd=nullptr;
+// The production loss branches also retire the timed measured-elbow preview.
+// Keep those statements in the extracted replay, with independently observable
+// stubs rather than dropping the new lifecycle calls from the P6 fixture.
+unsigned elbowRetireCalls=0;
+void RetireElbowPreview(){++elbowRetireCalls;}
+struct StubElbow {
+    bool adaptive=true;unsigned disableCalls=0;
+    bool SetAdaptiveElbowOutput(bool enabled){const bool changed=adaptive!=enabled;adaptive=enabled;if(!enabled)++disableCalls;return changed;}
+} leftElbow,rightElbow;
+StubElbow* g_trackerLeftElbow=&leftElbow;
+StubElbow* g_trackerRightElbow=&rightElbow;
 void InvalidateHmdYawObservation() {}
 bool alignmentFrameCurrent=true;
 std::optional<uint64_t> shadowTiltBefore=1,shadowTiltAtReceipt=1;
@@ -69,6 +80,7 @@ int main() {
     int failures=0;
     for(int kind=0;kind<12;++kind) {
         coupledHandsGuard.Reset();
+        elbowRetireCalls=0;leftElbow={};rightElbow={};
         shadowTiltBefore=shadowTiltAtReceipt=g_kinectTiltMailbox.current=1;
         vrfusion::KinectAlignmentFrameFence frames;
         vrfusion::KinectBodySelection bodies;
@@ -101,6 +113,11 @@ int main() {
             if(kind==8) g_kinectTiltMailbox.current=2;
             Sample(133,measured,measured,-.05f,.05f);
             shadowTiltAtReceipt=g_kinectTiltMailbox.current=1;
+        }
+        if(kind<4||kind==9||kind==10){
+            if(!elbowRetireCalls||leftElbow.adaptive||rightElbow.adaptive||!leftElbow.disableCalls||!rightElbow.disableCalls)return 25;
+        }else if(kind==11){
+            if(elbowRetireCalls||!leftElbow.adaptive||!rightElbow.adaptive||leftElbow.disableCalls||rightElbow.disableCalls)return 26;
         }
         if(bodies.Observe(Frame{b,a},166).index!=1) return 23;
         alignmentFrameCurrent=frames.Observe(12,166);

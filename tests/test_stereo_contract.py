@@ -520,7 +520,8 @@ class HudContractTest(unittest.TestCase):
         dialog = self.method("showSettingsDialog")
         self.assertIn("dialog.setOnDismissListener(d->{panel.clearCodecAdvertisementView();panel.clearCodecDoctorView();panel.clearCalibrationPreviews();", dialog)
         self.assertIn("panel.clearCalibrationPreviews();view.setPadding(l,t,r,b);", dialog)
-        self.assertIn("hideAlignment();hideFocusChart();", self.method("clearCalibrationPreviews"))
+        self.assertIn("hideAlignment();hideFocusChart();", self.method("clearVisualCalibrationPreviews"))
+        self.assertIn("clearVisualCalibrationPreviews();closeRecipe(true);",self.method("clearCalibrationPreviews"))
         self.assertIn("alignmentVisible=false;", self.method("hideAlignment"))
 
     def test_full_alignment_exact_window_local_lease_and_retirement(self):
@@ -539,7 +540,7 @@ class HudContractTest(unittest.TestCase):
         end=self.method("closeFullAlignment")
         for required in ("fullAlignmentView!=v","fullAlignment.close(v.ticket)","setVisibility(fullAlignmentPriorVisibility)","removeView(v)"):
             self.assertIn(required,end)
-        self.assertIn("closeFullAlignment(fullAlignmentView,false)",self.method("clearCalibrationPreviews"))
+        self.assertIn("closeFullAlignment(fullAlignmentView,false)",self.method("clearVisualCalibrationPreviews"))
         self.assertIn("reconcileFullAlignment();",self.method("refreshSwitchStates"))
         view=java_block(self.java,r"class\s+FullAlignmentView\s+extends\s+View")
         self.assertIn("if(!fullAlignmentCurrent(this))",view)
@@ -554,6 +555,35 @@ class HudContractTest(unittest.TestCase):
         for locale in ("values","values-ru"):
             strings=source(ROOT/"app_src"/"res"/locale/"strings.xml")
             for key in ("full_alignment_open","full_alignment_hint","full_alignment_description","full_alignment_unavailable"):
+                self.assertIn('name="'+key+'"', strings)
+
+    def test_portable_recipe_android_writes_only_four_explicit_local_fields(self):
+        start=self.method("openRecipe")
+        for required in ("!fullAlignmentAllowed()","recipeOpen.getGlobalVisibleRect(","recipeSession.open(this,fullAlignmentScope(),localOptics(),fullAlignmentAllowed(),SystemClock.elapsedRealtime())"):
+            self.assertIn(required,start)
+        review=self.method("reviewRecipe")
+        self.assertIn("recipeSession.prepare(recipeTicket,this,fullAlignmentScope(),localOptics(),fullAlignmentAllowed(),SystemClock.elapsedRealtime(),recipeInput.getText().toString())",review)
+        self.assertIn("clearRecipeInput();recipeInput.setVisibility(View.GONE)",review)
+        apply=self.method("applyRecipe")
+        self.assertIn("recipeSession.consume(recipeResult,this,fullAlignmentScope(),localOptics(),fullAlignmentAllowed(),SystemClock.elapsedRealtime())",apply)
+        self.assertIn("if(v==null||!fullAlignmentAllowed())",apply)
+        self.assertIn("eyeScale=v.scale/100f;eyeOffsetY=v.vertical;dividerWidth=v.divider;uiScale=v.hud/100f;",apply)
+        self.assertIn("applyDisplaySettings();refresh();",apply)
+        raw=source(ANDROID.with_name("MainActivity.java"));raw_apply=java_block(raw,r"\bvoid\s+applyRecipe\s*\([^)]*\)")
+        self.assertEqual(set(re.findall(r'\.put(?:Float|Int)\("([^""]+)"',raw_apply)),{"eye_scale","eye_offset_y","divider_width","ui_scale"})
+        self.assertNotRegex(apply,r"sendUdp|sendRenderScale|setFrameRate|saveDisplaySettings|flipYaw180=|invertRoll=|eyeSepX=|linkRenderScale=")
+        self.assertIn("closeRecipe(true)",self.method("clearCalibrationPreviews"))
+        self.assertIn("reconcileRecipe();",self.method("refreshSwitchStates"))
+        self.assertIn("recipeInput.setSaveEnabled(false)",raw)
+        self.assertIn("recipeInput.setFilters",raw)
+        parser=source(ANDROID.with_name("PortableOpticsRecipe.java"));pc=source(ROOT/"vrfusion_ui/src/profile_recipe.rs")
+        self.assertIn('PREFIX="VRFUSION-OPTICS-1:"',parser);self.assertIn('PREFIX:&str="VRFUSION-OPTICS-1:"',pc)
+        self.assertIn("MAX_BYTES=96",parser);self.assertIn("MAX_BYTES:usize=96",pc)
+        self.assertIn("new Local(values[2],values[3],values[4],values[6])",parser)
+        self.assertIn("Integer.toString(v).equals(token)",parser)
+        for locale in ("values","values-ru"):
+            strings=source(ROOT/"app_src"/"res"/locale/"strings.xml")
+            for key in ("portable_optics_open","portable_optics_hint","portable_optics_compare","portable_optics_applied"):
                 self.assertIn('name="'+key+'"', strings)
 
     def test_focus_chart_is_local_idle_schematic_and_hold_only(self):

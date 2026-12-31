@@ -329,4 +329,13 @@
     <string name="full_alignment_hint">30 с в простое, при точном совпадении геометрии окна. Коснись экрана или нажми Назад для выхода. Без изменения видео, оптики или сохранённых настроек.</string>
     <string name="full_alignment_description">Оптическая сетка. Коснись экрана для выхода.</string>
     <string name="full_alignment_unavailable">Сетка недоступна: точные границы окна или простой не подтверждены.</string>
+    <string name="portable_optics_open">Импорт рецепта оптики с ПК</string>
+    <string name="portable_optics_hint">Вставь анонимный рецепт с ПК в простое. Сравни и примени только 4 локальных параметра экрана. IPD ПК, смещение шеи, сдвиг источника, ориентация и трекинг не меняются.</string>
+    <string name="portable_optics_waiting">Вставь рецепт и сравни в течение 30 с.</string>
+    <string name="portable_optics_review">Сравнить</string>
+    <string name="portable_optics_apply">Применить локально</string>
+    <string name="portable_optics_cancel">Отмена</string>
+    <string name="portable_optics_invalid">Рецепт неверен, истёк или состояние изменилось. Открой заново.</string>
+    <string name="portable_optics_compare">Картинка: %1$d%% → %2$d%%\nВертикаль: %3$d → %4$d px\nРазделитель: %5$d → %6$d px\nHUD: %7$d%% → %8$d%%\nIPD ПК, смещение шеи и сдвиг источника не применяются.</string>
+    <string name="portable_optics_applied">4 локальных параметра экрана применены.</string>
 </resources>

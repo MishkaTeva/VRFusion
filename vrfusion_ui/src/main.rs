@@ -36,6 +36,8 @@ mod phone_hdr;
 mod phone_control_trip;
 mod profile_identity;
 mod profile_store;
+mod profile_recipe;
+mod profile_recipe_ui;
 mod profile_session;
 mod appkey_advice;
 mod appkey_scene;
@@ -62,6 +64,7 @@ mod neck_fit_manual;
 mod neck_fit_manual_ui;
 mod avatar_profile;
 mod fbt_preview;
+mod fbt_submission;
 mod fbt_desktop;
 mod kinect_select;
 mod elbow_preview_ui;
@@ -1229,6 +1232,7 @@ struct VRFusionApp {
     profile_work: Option<Receiver<ProfileCompletion>>,
     profile_feedback: Option<Text>,
     import_panel: Option<ImportPanel>,
+    profile_recipe: profile_recipe::Panel,
     appkey_advisory: appkey_manual::ManualAdvice,
     mount_alignment: mount_alignment::Draft,
     grip_preview: grip_preview::Draft,
@@ -1405,7 +1409,7 @@ impl VRFusionApp {
             last_helper_check: Instant::now(),
             optics_pending: OpticsPending::default(),
             profile_session, profile_binding_revision: 0, rotation_route: Default::default(), profile_slug: "default".into(), legacy_optics,
-            profile_work: None, profile_feedback: None, import_panel: None,
+            profile_work: None, profile_feedback: None, import_panel: None, profile_recipe: Default::default(),
             appkey_advisory: Default::default(),
             mount_alignment: Default::default(),
             grip_preview: Default::default(),
@@ -1439,7 +1443,7 @@ impl VRFusionApp {
         self.profile_session.revoke();
         self.optics_pending = OpticsPending::default();
         self.profile_feedback = None;
-        self.import_panel=None;
+        self.import_panel=None;self.profile_recipe.clear();
         set_state_optics(&mut lock_unpoisoned(&self.state), state_optics(&AppState::default()));
     }
 
@@ -1616,6 +1620,19 @@ impl VRFusionApp {
             let _=tx.send(ProfileCompletion {permit:active,result});
         });
         if launched.is_ok(){self.profile_work=Some(rx);self.profile_feedback=Some(Text::ProfileWorking);} else {self.profile_feedback=Some(Text::ProfileUnavailable);}
+    }
+
+    fn accept_portable_recipe(&mut self,st:&mut AppState,confirmed:profile_recipe::Confirmed)->bool{
+        if self.preview||self.tab!=Tab::Optics||self.profile_work.is_some()||self.import_panel.is_some()
+            ||self.starting.is_some()||self.stopping.is_some()||self.update_probe.installing(){return false;}
+        let mut shared=lock_unpoisoned(&self.state);
+        let now=Instant::now();let Some(permit)=self.profile_session.profile_permit(now)else{return false;};
+        let before=state_optics(st);
+        if shared.driver_binding_revision!=st.driver_binding_revision||state_optics(&shared)!=before||!confirmed.matches(&permit,before,now){return false;}
+        // Exact same side-effect-free draft load as the existing saved-profile
+        // load path. No queued apply, persistence, network or device command.
+        self.optics_pending=OpticsPending::default();set_state_optics(st,confirmed.values.after);
+        set_state_optics(&mut shared,confirmed.values.after);true
     }
 
     fn show_import_values(ui:&mut egui::Ui, values:profile_store::Optics,en:bool) {
@@ -2389,7 +2406,7 @@ impl VRFusionApp {
     }
 
     fn select_tab(&mut self,tab:Tab,pad_current:&mut Option<pad_route::Sample>) {
-        if self.tab==Tab::Optics && tab!=Tab::Optics {self.appkey_advisory.clear();self.mount_alignment.clear();self.lens_fit_manual.clear();self.neck_fit_manual.clear();}
+        if self.tab==Tab::Optics && tab!=Tab::Optics {self.profile_recipe.clear();self.appkey_advisory.clear();self.mount_alignment.clear();self.lens_fit_manual.clear();self.neck_fit_manual.clear();}
         if self.tab==Tab::Controller&&tab!=Tab::Controller {self.cancel_pad_route(pad_current);self.grip_preview.clear();}
         if tab!=Tab::Kinect {self.kinect_select.cancel();self.fbt_desktop.cancel();self.historical_audit.clear(false);self.floor_fit_manual.clear();self.floor_gravity_manual.clear();self.sole_fit_manual.clear();self.twist_fit_manual.clear();}
         self.tab=tab;
@@ -3583,6 +3600,7 @@ impl VRFusionApp {
             self.fbt_desktop.cancel();
             self.revoke_optics();
             appkey_advice_ui::purge_editors(&mut self.appkey_advisory,ctx);
+            profile_recipe_ui::purge(&mut self.profile_recipe,ctx);
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             return;
         }
@@ -3744,11 +3762,17 @@ impl VRFusionApp {
             self.appkey_advisory.clear();
             self.mount_alignment.clear();
             self.lens_fit_manual.clear();self.neck_fit_manual.clear();
-            self.optics_pending=OpticsPending::default(); self.profile_feedback=None; self.import_panel=None;
+            self.optics_pending=OpticsPending::default(); self.profile_feedback=None; self.import_panel=None;self.profile_recipe.clear();
             let neutral=state_optics(&AppState::default());
             set_state_optics(&mut st,neutral); set_state_optics(&mut lock_unpoisoned(&self.state),neutral);
         }
         self.poll_profile_action(&mut st);
+        let recipe_allowed=!closing&&!self.preview&&self.tab==Tab::Optics&&ctx.input(|i|i.focused)
+            &&self.starting.is_none()&&self.stopping.is_none()&&!self.retry_stop_after_start
+            &&!self.update_probe.installing()&&self.profile_work.is_none()&&self.import_panel.is_none();
+        let recipe_permit=recipe_allowed.then(||self.profile_session.profile_permit(Instant::now())).flatten();
+        self.profile_recipe.reconcile(recipe_permit.as_ref(),state_optics(&st),Instant::now());
+        profile_recipe_ui::purge(&mut self.profile_recipe,ctx);
         let decoder_route=rotation_floor.filter(|_|decoder_owner_active(self.session_outcome.as_ref(),self.owned_stages.as_ref()))
             .map(|floor|(rotation_revision,floor));
         let decoder_status=self.owned_decoder.as_mut().and_then(|owner|owner.observe(phone_key.as_ref(),decoder_route,
@@ -3791,6 +3815,7 @@ impl VRFusionApp {
         let en = st.lang_en;
         let update_launched=self.update_probe.poll_install_launched();
         let update_busy=self.update_probe.installing()||update_launched;
+        if update_busy{self.profile_recipe.clear();profile_recipe_ui::purge(&mut self.profile_recipe,ctx);}
         self.reconcile_audio_clock(closing,update_busy);
         if update_busy {self.cancel_stick();self.historical_audit.clear(false);self.historical_audit.purge_text_state(ctx);self.appkey_advisory.clear();self.mount_alignment.clear();self.grip_preview.clear();self.floor_fit_manual.clear();self.floor_gravity_manual.clear();self.sole_fit_manual.clear();self.twist_fit_manual.clear();self.lens_fit_manual.clear();self.neck_fit_manual.clear();manual_measurements_ui::purge(&mut self.twist_fit_manual,ctx,twist_fit_manual_ui::id());floor_gravity_manual_ui::purge(&mut self.floor_gravity_manual,ctx);manual_measurements_ui::purge(&mut self.lens_fit_manual,ctx,lens_fit_manual_ui::id());manual_measurements_ui::purge(&mut self.neck_fit_manual,ctx,neck_fit_manual_ui::id());}
         if update_launched {ctx.send_viewport_cmd(egui::ViewportCommand::Close);}
@@ -4503,6 +4528,13 @@ impl VRFusionApp {
                                 if ui.add_enabled(available,egui::Button::new(Text::ProfileBrowseImport.get(en))).clicked() {self.begin_profile_action(ProfileAction::BrowseImports,state_optics(&st));}
                             });
                             self.draw_import_panel(ui,en);
+                            let recipe_allowed=recipe_allowed&&!update_busy&&self.profile_work.is_none()&&self.import_panel.is_none()
+                                &&self.starting.is_none()&&self.stopping.is_none()&&!self.retry_stop_after_start;
+                            let permit=recipe_allowed.then(||self.profile_session.profile_permit(Instant::now())).flatten();
+                            if let Some(confirm)=profile_recipe_ui::draw(ui,en,&mut self.profile_recipe,permit.as_ref(),state_optics(&st)){
+                                if self.accept_portable_recipe(&mut st,confirm){self.profile_feedback=Some(Text::RecipeDraftLoaded);}
+                                else{self.profile_feedback=Some(Text::ProfileStale);}
+                            }
                             if let Some(text)=self.profile_feedback {Self::help(ui,text.get(en));}
                         });
 
@@ -5126,6 +5158,20 @@ impl VRFusionApp {
                             use telemetry::FbtCalibration::*;
                             ui.label(Text::FbtDescription.get(en));
                             Self::help(ui, Text::FbtAvatarLimit.get(en));
+                            ui.separator();ui.label(egui::RichText::new(Text::FbtSubmissionTitle.get(en)).strong());
+                            if let Some(report)=st.driver_sample.and_then(|sample|sample.fbt_submission(now)){
+                                ui.weak(format!("{}: {} ms · {}: {} ms",Text::FbtSubmissionAge.get(en),report.age_ms,Text::FbtSubmissionSpan.get(en),report.span_ms));
+                                let roles=if en{["Waist","Chest","Left foot","Right foot","Left knee","Right knee","Left elbow","Right elbow"]}
+                                    else{["Таз","Грудь","Левая стопа","Правая стопа","Левое колено","Правое колено","Левый локоть","Правый локоть"]};
+                                egui::Grid::new("fbt_actual_submission_roles").num_columns(2).spacing(egui::vec2(12.,3.)).show(ui,|ui|{
+                                    for (role,code) in roles.into_iter().zip(report.states){
+                                        let (title,color)=match code{b'V'=>(Text::FbtSubmissionValid,Self::INK),b'H'=>(Text::FbtSubmissionHeld,Self::AMBER),b'F'=>(Text::FbtSubmissionFrozen,Self::AMBER),
+                                            b'I'=>(Text::FbtSubmissionInvalid,Self::ALERT),b'D'=>(Text::FbtSubmissionDisconnected,Self::ALERT),b'L'=>(Text::FbtSubmissionLimited,Self::AMBER),_=>(Text::FbtSubmissionAbsent,Self::MUTED)};
+                                        ui.label(role);ui.colored_label(color,title.get(en));ui.end_row();
+                                    }
+                                });
+                            }else{ui.weak(Text::FbtSubmissionUnavailable.get(en));}
+                            Self::help(ui,Text::FbtSubmissionHint.get(en));ui.separator();
                             if ui.add_enabled(actions.release, egui::Button::new(Text::FbtFreezeRelease.get(en))).clicked() {
                                 let at=Instant::now();let scope=fbt_desktop::Scope::from_sample(st.driver_sample,self.kinect_select.snapshot(at),at);
                                 self.fbt_desktop.release(scope);
@@ -7693,7 +7739,7 @@ mod tests {
             last_helper_check: Instant::now(),
             optics_pending: OpticsPending::default(),
             profile_session: Default::default(), profile_binding_revision: 0, rotation_route: Default::default(), profile_slug: "default".into(), legacy_optics: state_optics(&AppState::default()),
-            profile_work: None, profile_feedback: None, import_panel: None,
+            profile_work: None, profile_feedback: None, import_panel: None, profile_recipe: Default::default(),
             appkey_advisory: Default::default(),
             mount_alignment: Default::default(),
             grip_preview: Default::default(),
@@ -8294,6 +8340,32 @@ mod tests {
         app.tab=Tab::Optics;prepare(&mut app);app.revoke_optics();
         assert!(!app.appkey_advisory.enabled);assert_eq!(app.appkey_advisory.rule_count(),0);
         assert_eq!(app.appkey_advisory.result(now),None);assert!(!root.exists());
+    }
+
+    #[test]
+    fn portable_recipe_loads_only_current_draft_and_drops_queued_commands(){
+        let root=Path::new("synthetic-recipe-no-writes");let mut app=offline_test_app(root);app.preview=false;app.tab=Tab::Optics;
+        let now=Instant::now();let pair=profile_store::Pair::new("00000000-0000-4000-8000-000000000033","pair").unwrap();
+        let route=(None,"192.0.2.10".into(),"synthetic".into(),"synthetic".into());
+        app.profile_session.observe(Some((route.clone(),now+Duration::from_secs(60))),Some((pair.clone(),now+Duration::from_secs(60))),now);
+        let permit=app.profile_session.profile_permit(now).unwrap();let mut st=lock_unpoisoned(&app.state).clone();
+        let before=state_optics(&st);let mut recipe=before;recipe.ipd_mm_x10=711;recipe.y=-99;recipe.flip=!before.flip;recipe.roll=!before.roll;
+        assert!(app.profile_recipe.open(&permit,now));app.profile_recipe.text=profile_recipe::encode(recipe).unwrap();app.profile_recipe.prepare(&permit,before,now);
+        let confirm=app.profile_recipe.confirm(&permit,before,now).unwrap();
+        app.optics_pending.set(0,"192.0.2.10","SET_SCALE 1.01".into(),now,permit.send_permit());assert!(app.optics_pending.slots[0].is_some());
+        assert!(app.accept_portable_recipe(&mut st,confirm));let after=state_optics(&st);
+        assert_eq!(after.ipd_mm_x10,711);assert_eq!(after.y,-99);assert_eq!(after.flip,before.flip);assert_eq!(after.roll,before.roll);
+        assert!(state_optics(&lock_unpoisoned(&app.state))==after&&app.optics_pending.slots.iter().all(Option::is_none));
+        assert!(app.legacy_optics==before&&!app.ui_cfg_dirty&&!app.stream_cfg_dirty&&!root.exists());
+        assert!(app.profile_recipe.open(&permit,now));app.profile_recipe.text=profile_recipe::encode(before).unwrap();app.profile_recipe.prepare(&permit,after,now);
+        let stale=app.profile_recipe.confirm(&permit,after,now).unwrap();lock_unpoisoned(&app.state).offset_y+=1;
+        assert!(!app.accept_portable_recipe(&mut st,stale)&&state_optics(&st)==after);
+        assert!(app.profile_recipe.open(&permit,now));app.profile_recipe.text=profile_recipe::encode(before).unwrap();app.profile_recipe.prepare(&permit,after,now);
+        let stale=app.profile_recipe.confirm(&permit,after,now).unwrap();app.profile_session.revoke();
+        app.profile_session.observe(Some((route,now+Duration::from_secs(60))),Some((pair,now+Duration::from_secs(60))),now);
+        set_state_optics(&mut lock_unpoisoned(&app.state),after);assert!(!app.accept_portable_recipe(&mut st,stale));
+        let active=app.profile_session.profile_permit(now).unwrap();assert!(app.profile_recipe.open(&active,now));app.profile_recipe.text=profile_recipe::encode(before).unwrap();
+        let mut pad=None;app.select_tab(Tab::Dashboard,&mut pad);assert!(!app.profile_recipe.is_open()&&app.profile_recipe.text.is_empty()&&app.profile_recipe.purge);
     }
 
     #[test]

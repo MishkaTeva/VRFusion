@@ -329,4 +329,13 @@
     <string name="full_alignment_hint">30 s idle-only reference at the same requested window geometry. Tap anywhere or press Back to close. No lens calibration, video or saved setting changes.</string>
     <string name="full_alignment_description">Optical alignment reference. Tap anywhere to close.</string>
     <string name="full_alignment_unavailable">Full-window grid unavailable: exact window extent or idle state not verified.</string>
+    <string name="portable_optics_open">Import PC optical recipe</string>
+    <string name="portable_optics_hint">Paste the anonymous PC recipe while idle. Review and apply only four local display values. It cannot change PC IPD, neck, source shift, orientation or tracking.</string>
+    <string name="portable_optics_waiting">Paste the recipe and review within 30 s.</string>
+    <string name="portable_optics_review">Review</string>
+    <string name="portable_optics_apply">Apply local</string>
+    <string name="portable_optics_cancel">Cancel</string>
+    <string name="portable_optics_invalid">Recipe invalid, expired or state changed. Reopen to retry.</string>
+    <string name="portable_optics_compare">Picture: %1$d%% → %2$d%%\nVertical: %3$d → %4$d px\nDivider: %5$d → %6$d px\nHUD: %7$d%% → %8$d%%\nPC IPD, neck and source shift are not applied.</string>
+    <string name="portable_optics_applied">Four local display values applied.</string>
 </resources>

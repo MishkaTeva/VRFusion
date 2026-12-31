@@ -247,6 +247,8 @@ jobs:
         "%RUNNER_TEMP%\elbow-preview.exe" || exit /b 1
         cl /nologo /W4 /WX /O2 /utf-8 /EHsc /std:c++17 /I"driver_vrfusion\src" /Fo"%RUNNER_TEMP%\depth-stability.obj" /Fe"%RUNNER_TEMP%\depth-stability.exe" tests\test_depth_stability.cpp || exit /b 1
         "%RUNNER_TEMP%\depth-stability.exe" || exit /b 1
+        cl /nologo /W4 /WX /O2 /utf-8 /EHsc /std:c++17 /I"driver_vrfusion\src" /Fo"%RUNNER_TEMP%\fbt-submission.obj" /Fe"%RUNNER_TEMP%\fbt-submission.exe" tests\test_fbt_submission.cpp || exit /b 1
+        "%RUNNER_TEMP%\fbt-submission.exe" || exit /b 1
         cl /nologo /W4 /WX /O2 /utf-8 /EHsc /std:c++17 /I"driver_vrfusion\src" /Fo"%RUNNER_TEMP%\test_joint_confidence.obj" /Fe"%RUNNER_TEMP%\test_joint_confidence.exe" "tests\test_joint_confidence.cpp" || exit /b 1
         "%RUNNER_TEMP%\test_joint_confidence.exe" || exit /b 1
         cl /nologo /W4 /WX /O2 /utf-8 /EHsc /std:c++17 /I"driver_vrfusion\src" /Fo"%RUNNER_TEMP%\test_chest_pitch_guard.obj" /Fe"%RUNNER_TEMP%\test_chest_pitch_guard.exe" "tests\test_chest_pitch_guard.cpp" || exit /b 1
@@ -486,6 +488,8 @@ jobs:
         "$RUNNER_TEMP/elbow-preview"
         g++ -std=c++17 -Wall -Wextra -Werror -pedantic tests/test_depth_stability.cpp -o "$RUNNER_TEMP/depth-stability"
         "$RUNNER_TEMP/depth-stability"
+        g++ -std=c++17 -Wall -Wextra -Werror -pedantic tests/test_fbt_submission.cpp -o "$RUNNER_TEMP/fbt-submission"
+        "$RUNNER_TEMP/fbt-submission"
         g++ -std=c++17 -Wall -Wextra -Werror -pedantic -O2 -Idriver_vrfusion/src tests/test_joint_confidence.cpp -o "$RUNNER_TEMP/test_joint_confidence"
         "$RUNNER_TEMP/test_joint_confidence"
         g++ -std=c++17 -Wall -Wextra -Werror -pedantic -O2 -Idriver_vrfusion/src tests/test_chest_pitch_guard.cpp -o "$RUNNER_TEMP/test_chest_pitch_guard"
@@ -634,6 +638,8 @@ jobs:
           app_src/com/vrfusion/tracker/StereoGeometry.java \
           app_src/com/vrfusion/tracker/FocusChartSession.java \
           app_src/com/vrfusion/tracker/FullPanelAlignmentSession.java \
+          app_src/com/vrfusion/tracker/PortableOpticsRecipe.java \
+          app_src/com/vrfusion/tracker/OpticsRecipeSession.java \
           app_src/com/vrfusion/tracker/DisplayRefreshTelemetry.java \
           app_src/com/vrfusion/tracker/DriverDisplayQuery.java \
           app_src/com/vrfusion/tracker/HdrStatusTelemetry.java \
@@ -715,6 +721,7 @@ jobs:
         java -cp "$classes" com.vrfusion.tracker.StereoGeometryTest
         java -cp "$classes" com.vrfusion.tracker.FocusChartSessionTest
         java -cp "$classes" com.vrfusion.tracker.FullPanelAlignmentSessionTest
+        java -cp "$classes" com.vrfusion.tracker.OpticsRecipeSessionTest
         java -cp "$classes" com.vrfusion.tracker.DisplayRefreshTelemetryTest
         java -cp "$classes" com.vrfusion.tracker.HdrStatusTelemetryTest
         java -cp "$classes" com.vrfusion.tracker.CodecStatusTelemetryTest

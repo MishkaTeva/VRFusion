@@ -1,0 +1,80 @@
+//! Explicit portable optics recipe: no installation ID, profile name, network
+//! target, file, orientation or automatic application. Only bounded geometry.
+use crate::{profile_session::ProfilePermit,profile_store::Optics};
+use std::time::{Duration,Instant};
+pub(super) const MAX_BYTES:usize=96;
+const PREFIX:&str="VRFUSION-OPTICS-1:";
+const LEASE:Duration=Duration::from_secs(30);
+pub(super) fn values(v:Optics)->[i16;7]{[v.ipd_mm_x10,v.neck_cm_x10,v.scale_x100,v.y,v.divider,v.ipd_shift,v.hud_x100]}
+pub(super) fn encode(v:Optics)->Option<String>{
+    let [a,b,c,d,e,f,g]=values(v.checked().ok()?);
+    Some(format!("{PREFIX}{a},{b},{c},{d},{e},{f},{g}"))
+}
+pub(super) fn parse(text:&str,base:Optics)->Option<Optics>{
+    if text.len()>MAX_BYTES{return None;}let mut parts=text.strip_prefix(PREFIX)?.split(',');let mut fields=[0i16;7];
+    for value in &mut fields{let token=parts.next()?;let n=token.parse::<i16>().ok()?;if n.to_string()!=token{return None;}*value=n;}
+    if parts.next().is_some(){return None;}
+    let [ipd_mm_x10,neck_cm_x10,scale_x100,y,divider,ipd_shift,hud_x100]=fields;
+    Optics{ipd_mm_x10,neck_cm_x10,scale_x100,y,divider,ipd_shift,hud_x100,flip:base.flip,roll:base.roll}.checked().ok()
+}
+#[derive(Clone)]struct Scope{permit:ProfilePermit,opened:Instant,expires:Instant}
+impl Scope{fn matches(&self,active:&ProfilePermit,now:Instant)->bool{
+    now>=self.opened&&now<self.expires&&active.valid_now()&&Instant::now()<self.expires&&self.permit.selection()==active.selection()
+        &&self.permit.send_permit().same_epoch(&active.send_permit())
+}}
+#[derive(Clone,Copy)]pub(super) struct Preview{pub before:Optics,pub after:Optics}
+pub(super) struct Confirmed{scope:Scope,pub values:Preview}
+impl Confirmed{pub(super) fn matches(&self,active:&ProfilePermit,base:Optics,now:Instant)->bool{
+    self.scope.matches(active,now)&&self.values.before==base
+}}
+#[derive(Default)]pub(super) struct Panel{
+    scope:Option<Scope>,pub(super) text:String,pub(super) preview:Option<Preview>,pub(super) invalid:bool,pub(super) purge:bool,
+}
+impl Panel{
+    pub(super) fn is_open(&self)->bool{self.scope.is_some()}
+    pub(super) fn clear(&mut self){self.scope=None;self.text.clear();self.preview=None;self.invalid=false;self.purge=true;}
+    pub(super) fn open(&mut self,active:&ProfilePermit,now:Instant)->bool{
+        self.clear();let Some(expires)=now.checked_add(LEASE)else{return false;};if !active.valid_now(){return false;}
+        self.scope=Some(Scope{permit:active.clone(),opened:now,expires});true
+    }
+    pub(super) fn reconcile(&mut self,active:Option<&ProfilePermit>,base:Optics,now:Instant){
+        if self.scope.as_ref().is_some_and(|s|!active.is_some_and(|p|s.matches(p,now))){self.clear();return;}
+        if self.preview.is_some_and(|p|p.before!=base){self.preview=None;}
+    }
+    pub(super) fn edited(&mut self){self.preview=None;self.invalid=false;}
+    pub(super) fn reject_input(&mut self){self.text.clear();self.preview=None;self.invalid=true;self.purge=true;}
+    pub(super) fn prepare(&mut self,active:&ProfilePermit,base:Optics,now:Instant){
+        self.preview=None;
+        if !self.scope.as_ref().is_some_and(|s|s.matches(active,now)){self.clear();return;}
+        self.preview=parse(&self.text,base).filter(|_|base.checked().is_ok()).map(|after|Preview{before:base,after});
+        self.invalid=self.preview.is_none();self.text.clear();self.purge=true;
+    }
+    pub(super) fn confirm(&mut self,active:&ProfilePermit,base:Optics,now:Instant)->Option<Confirmed>{
+        let result=self.scope.take().zip(self.preview.take()).map(|(scope,values)|Confirmed{scope,values});
+        self.clear();result.filter(|c|c.matches(active,base,now))
+    }
+}
+#[cfg(test)]mod tests{
+    use super::*;use crate::{profile_store::Pair,profile_session::ProfileSession};
+    fn base()->Optics{Optics{ipd_mm_x10:640,neck_cm_x10:88,scale_x100:105,y:-20,divider:8,ipd_shift:12,hud_x100:110,flip:true,roll:false}}
+    #[test]fn exact_bounded_recipe_excludes_identity_and_orientation(){
+        let v=base();let raw=encode(v).unwrap();assert_eq!(raw,"VRFUSION-OPTICS-1:640,88,105,-20,8,12,110");
+        let mut dest=v;dest.flip=false;dest.roll=true;assert!(parse(&raw,dest)==Some(dest));
+        for bad in ["VRFUSION-OPTICS-1:0640,88,105,-20,8,12,110","VRFUSION-OPTICS-1:640,88,105,-0,8,12,110","VRFUSION-OPTICS-1:801,88,105,-20,8,12,110","VRFUSION-OPTICS-1:640,88,105,-20,8,12,161","VRFUSION-OPTICS-1:640,88,105,-20,8,12,110,1","VRFUSION-OPTICS-1:640,88,105,-20,8,12,110\n","VRFUSION-OPTICS-2:640,88,105,-20,8,12,110"," VRFUSION-OPTICS-1:640,88,105,-20,8,12,110","VRFUSION-OPTICS-1:640,88,105,-20,8,12,１１０"]{assert!(parse(bad,dest).is_none(),"{bad}");}
+        assert!(parse(&"x".repeat(97),dest).is_none());
+    }
+    #[test]fn preview_consumed_by_scope_base_or_edit_and_never_renewed(){
+        let now=Instant::now();let pair=Pair::new("01234567-89ab-4cde-8f01-23456789abcd","headset").unwrap();let mut session=ProfileSession::default();
+        session.observe(Some((1,now+Duration::from_secs(60))),Some((pair.clone(),now+Duration::from_secs(60))),now);
+        let permit=session.profile_permit(now).unwrap();let mut panel=Panel::default();let v=base();assert!(panel.open(&permit,now));
+        panel.text=encode(v).unwrap();panel.prepare(&permit,v,now);assert!(panel.text.is_empty()&&panel.preview.is_some());
+        let mut changed=v;changed.y+=1;panel.reconcile(Some(&permit),changed,now);assert!(panel.preview.is_none());
+        panel.text=encode(v).unwrap();panel.prepare(&permit,v,now);panel.edited();assert!(panel.preview.is_none());
+        panel.text=encode(v).unwrap();panel.prepare(&permit,v,now);let success=panel.confirm(&permit,v,now).unwrap();assert!(success.matches(&permit,v,now)&&!panel.is_open());assert!(panel.confirm(&permit,v,now).is_none());
+        assert!(panel.open(&permit,now));panel.text=encode(v).unwrap();panel.prepare(&permit,v,now);
+        assert!(panel.confirm(&permit,v,now+LEASE).is_none());
+        assert!(panel.open(&permit,now));panel.text=encode(v).unwrap();panel.prepare(&permit,v,now);session.revoke();
+        session.observe(Some((1,now+Duration::from_secs(60))),Some((pair,now+Duration::from_secs(60))),now);let new=session.profile_permit(now).unwrap();
+        panel.reconcile(Some(&new),v,now);assert!(!panel.is_open()&&panel.text.is_empty()&&panel.preview.is_none());assert!(!success.matches(&new,v,now));
+    }
+}

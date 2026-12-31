@@ -182,6 +182,7 @@ pub(super) struct DriverSample {
     depth_coverage: Option<([u8; 3], Duration)>,
     depth_grid9: Option<([u8; 9], u8, Duration)>,
     depth_stability: Option<super::depth_quality::Stability>,
+    fbt_submission: Option<super::fbt_submission::Receipt>,
     yaw_neutral_ready: Option<bool>,
 }
 
@@ -233,6 +234,8 @@ impl DriverSample {
         let mut depth_coverage = None;
         let mut depth_grid9 = None;
         let mut depth_stability = None;
+        let mut fbt_submission=None;
+        let mut fbt_submission_seen=false;
         let mut yaw_neutral_ready = None;
         let mut yaw_neutral_seen = false;
         let mut depth_edge_bits = None;
@@ -245,6 +248,11 @@ impl DriverSample {
                 Some((key, value)) => (key, Some(value)),
                 None => (field, None),
             };
+            if key.trim()=="FBT_SUBMISSION" {
+                let first=!fbt_submission_seen;fbt_submission_seen=true;
+                fbt_submission=value.filter(|_|first&&key==key.trim()).and_then(super::fbt_submission::Receipt::parse);
+                continue;
+            }
             let depth_component = match key.trim() {
                 "DEPTH_COV" => 1,
                 "DEPTH_AGE" => 2,
@@ -392,6 +400,7 @@ impl DriverSample {
                 _ => None,
             },
             depth_stability,
+            fbt_submission,
             yaw_neutral_ready,
         }
     }
@@ -448,6 +457,8 @@ impl DriverSample {
         let (values, bits, age) = self.depth_grid9?;
         (age.saturating_add(now.checked_duration_since(self.received)?) < RADAR_TTL).then_some((values, bits))
     }
+
+    pub(super) fn fbt_submission(self,now:Instant)->Option<super::fbt_submission::Receipt>{self.fbt_submission?.at_poll(self.received,now)}
 
     pub(super) fn depth_stability(self,now:Instant)->Option<super::depth_quality::Stability>{
         self.depth_stability?.at_poll(self.received,now)
