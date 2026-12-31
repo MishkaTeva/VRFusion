@@ -4,6 +4,7 @@ use crate::{profile_session::ProfilePermit,profile_store::Optics};
 use std::time::{Duration,Instant};
 pub(super) const MAX_BYTES:usize=96;
 const PREFIX:&str="VRFUSION-OPTICS-1:";
+const LOCAL_PREFIX:&str="VRFUSION-DISPLAY-1:";
 const LEASE:Duration=Duration::from_secs(30);
 pub(super) fn values(v:Optics)->[i16;7]{[v.ipd_mm_x10,v.neck_cm_x10,v.scale_x100,v.y,v.divider,v.ipd_shift,v.hud_x100]}
 pub(super) fn encode(v:Optics)->Option<String>{
@@ -11,10 +12,17 @@ pub(super) fn encode(v:Optics)->Option<String>{
     Some(format!("{PREFIX}{a},{b},{c},{d},{e},{f},{g}"))
 }
 pub(super) fn parse(text:&str,base:Optics)->Option<Optics>{
-    if text.len()>MAX_BYTES{return None;}let mut parts=text.strip_prefix(PREFIX)?.split(',');let mut fields=[0i16;7];
-    for value in &mut fields{let token=parts.next()?;let n=token.parse::<i16>().ok()?;if n.to_string()!=token{return None;}*value=n;}
-    if parts.next().is_some(){return None;}
-    let [ipd_mm_x10,neck_cm_x10,scale_x100,y,divider,ipd_shift,hud_x100]=fields;
+    if text.len()>MAX_BYTES{return None;}
+    fn fields<const N:usize>(text:&str)->Option<[i16;N]>{
+        let mut parts=text.split(',');let mut fields=[0i16;N];
+        for value in &mut fields{let token=parts.next()?;let n=token.parse::<i16>().ok()?;if n.to_string()!=token{return None;}*value=n;}
+        if parts.next().is_some(){return None;}Some(fields)
+    }
+    if let Some(local)=text.strip_prefix(LOCAL_PREFIX){
+        let [scale_x100,y,divider,hud_x100]=fields(local)?;
+        return Optics{scale_x100,y,divider,hud_x100,..base}.checked().ok();
+    }
+    let [ipd_mm_x10,neck_cm_x10,scale_x100,y,divider,ipd_shift,hud_x100]=fields(text.strip_prefix(PREFIX)?)?;
     Optics{ipd_mm_x10,neck_cm_x10,scale_x100,y,divider,ipd_shift,hud_x100,flip:base.flip,roll:base.roll}.checked().ok()
 }
 #[derive(Clone)]struct Scope{permit:ProfilePermit,opened:Instant,expires:Instant}
@@ -22,7 +30,7 @@ impl Scope{fn matches(&self,active:&ProfilePermit,now:Instant)->bool{
     now>=self.opened&&now<self.expires&&active.valid_now()&&Instant::now()<self.expires&&self.permit.selection()==active.selection()
         &&self.permit.send_permit().same_epoch(&active.send_permit())
 }}
-#[derive(Clone,Copy)]pub(super) struct Preview{pub before:Optics,pub after:Optics}
+#[derive(Clone,Copy)]pub(super) struct Preview{pub before:Optics,pub after:Optics,pub phone_only:bool}
 pub(super) struct Confirmed{scope:Scope,pub values:Preview}
 impl Confirmed{pub(super) fn matches(&self,active:&ProfilePermit,base:Optics,now:Instant)->bool{
     self.scope.matches(active,now)&&self.values.before==base
@@ -46,7 +54,7 @@ impl Panel{
     pub(super) fn prepare(&mut self,active:&ProfilePermit,base:Optics,now:Instant){
         self.preview=None;
         if !self.scope.as_ref().is_some_and(|s|s.matches(active,now)){self.clear();return;}
-        self.preview=parse(&self.text,base).filter(|_|base.checked().is_ok()).map(|after|Preview{before:base,after});
+        self.preview=parse(&self.text,base).filter(|_|base.checked().is_ok()).map(|after|Preview{before:base,after,phone_only:self.text.starts_with(LOCAL_PREFIX)});
         self.invalid=self.preview.is_none();self.text.clear();self.purge=true;
     }
     pub(super) fn confirm(&mut self,active:&ProfilePermit,base:Optics,now:Instant)->Option<Confirmed>{
@@ -62,6 +70,22 @@ impl Panel{
         let mut dest=v;dest.flip=false;dest.roll=true;assert!(parse(&raw,dest)==Some(dest));
         for bad in ["VRFUSION-OPTICS-1:0640,88,105,-20,8,12,110","VRFUSION-OPTICS-1:640,88,105,-0,8,12,110","VRFUSION-OPTICS-1:801,88,105,-20,8,12,110","VRFUSION-OPTICS-1:640,88,105,-20,8,12,161","VRFUSION-OPTICS-1:640,88,105,-20,8,12,110,1","VRFUSION-OPTICS-1:640,88,105,-20,8,12,110\n","VRFUSION-OPTICS-2:640,88,105,-20,8,12,110"," VRFUSION-OPTICS-1:640,88,105,-20,8,12,110","VRFUSION-OPTICS-1:640,88,105,-20,8,12,１１０"]{assert!(parse(bad,dest).is_none(),"{bad}");}
         assert!(parse(&"x".repeat(97),dest).is_none());
+    }
+    #[test]fn local_display_recipe_retains_non_phone_fields(){
+        let base=base();
+        let raw="VRFUSION-DISPLAY-1:120,25,4,125";
+        let result=parse(raw,base).unwrap();
+        assert!(result==Optics{scale_x100:120,y:25,divider:4,hud_x100:125,..base});
+        for bad in ["VRFUSION-DISPLAY-1:120,25,4,125,1","VRFUSION-DISPLAY-1:120,25,4","VRFUSION-DISPLAY-1:120,025,4,125","VRFUSION-DISPLAY-1:120,-0,4,125","VRFUSION-DISPLAY-1:151,25,4,125","VRFUSION-DISPLAY-1:120,401,4,125","VRFUSION-DISPLAY-1:120,25,201,125","VRFUSION-DISPLAY-1:120,25,4,161","VRFUSION-DISPLAY-1:120,25,4,125\n"]{
+            assert!(parse(bad,base).is_none(),"{bad}");
+        }
+        let now=Instant::now();let pair=Pair::new("01234567-89ab-4cde-8f01-23456789abcd","headset").unwrap();
+        let mut session=ProfileSession::default();
+        session.observe(Some((1,now+Duration::from_secs(60))),Some((pair,now+Duration::from_secs(60))),now);
+        let permit=session.profile_permit(now).unwrap();let mut panel=Panel::default();assert!(panel.open(&permit,now));
+        panel.text=raw.into();panel.prepare(&permit,base,now);
+        let confirmed=panel.confirm(&permit,base,now).unwrap();
+        assert!(confirmed.values.phone_only&&confirmed.values.after==result);
     }
     #[test]fn preview_consumed_by_scope_base_or_edit_and_never_renewed(){
         let now=Instant::now();let pair=Pair::new("01234567-89ab-4cde-8f01-23456789abcd","headset").unwrap();let mut session=ProfileSession::default();

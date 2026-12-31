@@ -76,6 +76,7 @@ fixture = r'''
 #include "fbt_calibration.h"
 #include "floor_geometry.h"
 #include "depth_stability.h"
+#include "sole_reference.h"
 #include "fbt_submission.h"
 
 #include "mirror_lifecycle.h"
@@ -635,6 +636,7 @@ static void testRadarLifecycleRetirement() {
     assert(g_fbtSubmission.Commit(now,now+1,submissions));assert(ReadFbtSubmission(now+1));
     g_running=false;assert(!ReadFbtSubmission(now+1));g_fbtSubmission.Reset();g_running=true;
     assert(!ReadFbtSubmission(now+1));
+    RetireSoleReference();assert(!ReadSoleReference({},0,now+1));
 }
 
 static void testKinectSilenceExpiresWithoutEmptyFrames() {
@@ -3191,6 +3193,8 @@ class DriverPoseTests(unittest.TestCase):
         self.assertIn("ReadDepthStability(GetTickCount64(),depthTilt)",local_depth)
         self.assertIn("g_kinectSensorSelector.Active()",local_depth)
         self.assertIn(";DEPTH_STABILITY=",local_depth)
+        self.assertIn("ReadSoleReference(g_kinectSensorSelector.ActiveRoute(),depthTilt,GetTickCount64())",local_depth)
+        self.assertIn(";SOLE_REFERENCE=",local_depth)
         self.assertEqual(stat.count(";FBT_SUBMISSION="),1)
         self.assertIn("if (local) {\n                    if(const auto submitted=ReadFbtSubmission(GetTickCount64()))",stat)
         run=section("    void RunFrame() override {", "    bool ShouldBlockStandbyMode() override")
@@ -3260,6 +3264,11 @@ class DriverPoseTests(unittest.TestCase):
         self.assertIn("g_lastDepthCoverageMs=published.coverage?depthSampleMs:0;",radar)
         self.assertIn("published.coverage&&depthTiltBefore==depthTiltAfter",radar)
         self.assertIn("g_depthStability.Observe(depthSampleMs,GetTickCount64(),depthTiltAfter,g_depthCoverage3x3)",radar)
+        reference=section("// T4/R7 contextual raw ankle/foot clearance", "bool found = false;")
+        for evidence in ("shadowObserved&&alignmentFrameCurrent&&!shadowSeated&&selection.index","rawConfidenceFrame.SkeletonData[*selection.index]","raw.eSkeletonPositionTrackingState[index]==NUI_SKELETON_POSITION_TRACKED","rawConfidenceFrame.vFloorClipPlane","tilt==shadowTiltBefore","!g_pendingSeatedChange.load()&&!g_kinectSeated.load()","g_soleReference.Observe(g_kinectSensorSelector.ActiveRoute(),raw.dwTrackingID"):
+            self.assertIn(evidence,reference)
+        self.assertNotIn("pointOf(",reference);self.assertNotIn("heightOffset",reference);self.assertNotIn("mirror",reference)
+        self.assertIn("else RetireSoleReference();",reference)
         self.assertIn("if(!usableDepth)",radar)
         self.assertIn("g_lastObstacleSampleMs=published.obstacleStamp;",radar)
         self.assertIn("if(!published.grid)std::fill_n(rp.grid",radar)

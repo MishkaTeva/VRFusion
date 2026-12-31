@@ -197,6 +197,19 @@
       "hint_en": "The session was stopped because continuity could not be verified. Check the system and start a fresh session manually; sleep or GPU failure is not established."
     },
     {
+      "code_id": 114,
+      "symbol": "DIRECT_LAN_UNAVAILABLE",
+      "severity": "warn",
+      "origin": "transport_control",
+      "retry_class": "user_action",
+      "remediation_key": "diag.remediation.direct_lan_unavailable",
+      "capability_impact": "unknown",
+      "label_ru": "Маршрут только LAN недоступен",
+      "label_en": "LAN-only route unavailable",
+      "hint_ru": "Запуск отменён без перехода на ADB: не подтверждён однозначный локальный маршрут LAN. Проверьте сеть и повторите запуск вручную.",
+      "hint_en": "Start was blocked without ADB fallback because a unique local LAN source was not verified. Check the network and retry manually."
+    },
+    {
       "code_id": 200,
       "symbol": "NO_NVIDIA_ADAPTER",
       "severity": "error",

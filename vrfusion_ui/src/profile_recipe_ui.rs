@@ -37,7 +37,7 @@ pub(super) fn draw(ui:&mut egui::Ui,en:bool,panel:&mut Panel,active:Option<&Prof
         let display=|i:usize,n:i16|match i{0|1=>format!("{:.1}",f32::from(n)/10.),2|6=>format!("{:.2}",f32::from(n)/100.),_=>n.to_string()};
         egui::Grid::new("optical_recipe_compare").num_columns(3).show(ui,|ui|{
             ui.label("");ui.weak(Text::RecipeBefore.get(en));ui.weak(Text::RecipeAfter.get(en));ui.end_row();
-            for i in 0..7{ui.small(labels[i].get(en));ui.monospace(display(i,before[i]));ui.monospace(display(i,after[i]));ui.end_row();}
+            for i in 0..7{ui.small(labels[i].get(en));ui.monospace(display(i,before[i]));if p.phone_only&&matches!(i,0|1|5){ui.weak(Text::RecipeNotProvided.get(en));}else{ui.monospace(display(i,after[i]));}ui.end_row();}
         });
         if ui.button(Text::RecipeLoadDraft.get(en)).clicked(){let result=panel.confirm(active,base,Instant::now());purge(panel,ui.ctx());return result;}
     }

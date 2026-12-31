@@ -9,6 +9,11 @@ public final class OpticsRecipeSessionTest {
         check(PortableOpticsRecipe.parse("VRFUSION-OPTICS-1:800,150,50,-400,200,-100,160")!=null);
         for(String bad:new String[]{"VRFUSION-OPTICS-1:0640,88,105,-20,8,12,110","VRFUSION-OPTICS-1:640,88,105,-0,8,12,110","VRFUSION-OPTICS-1:801,88,105,-20,8,12,110","VRFUSION-OPTICS-1:640,151,105,-20,8,12,110","VRFUSION-OPTICS-1:640,88,105,-20,8,101,110","VRFUSION-OPTICS-1:640,88,105,-20,8,12,161","VRFUSION-OPTICS-1:640,88,105,-20,8,12,110,1",raw+"\n"," "+raw,raw.replace("110","１１０"),"VRFUSION-OPTICS-2:640,88,105,-20,8,12,110"})check(PortableOpticsRecipe.parse(bad)==null);
         Object owner=new Object(),s=new Object(),h=new Object();FullPanelAlignmentSession.Scope a=scope(s,h,2160,1f);
+        String local=PortableOpticsRecipe.encodeLocal(new PortableOpticsRecipe.Local(120,25,4,125));
+        check("VRFUSION-DISPLAY-1:120,25,4,125".equals(local));
+        check(PortableOpticsRecipe.parse(local).same(new PortableOpticsRecipe.Local(120,25,4,125)));
+        check(PortableOpticsRecipe.encodeLocal(new PortableOpticsRecipe.Local(151,0,20,100))==null);
+        for(String bad:new String[]{"VRFUSION-DISPLAY-1:120,25,4,125,1","VRFUSION-DISPLAY-1:120,25,4","VRFUSION-DISPLAY-1:120,025,4,125","VRFUSION-DISPLAY-1:120,-0,4,125","VRFUSION-DISPLAY-1:151,25,4,125","VRFUSION-DISPLAY-1:120,401,4,125","VRFUSION-DISPLAY-1:120,25,201,125","VRFUSION-DISPLAY-1:120,25,4,161",local+"\n"})check(PortableOpticsRecipe.parse(bad)==null);
         PortableOpticsRecipe.Local base=new PortableOpticsRecipe.Local(100,0,20,100);
         OpticsRecipeSession p=new OpticsRecipeSession();check(p.open(owner,a,base,false,0)==null);
         OpticsRecipeSession.Ticket t=p.open(owner,a,base,true,10);check(t!=null&&p.open(owner,a,base,true,11)==null);
@@ -23,6 +28,8 @@ public final class OpticsRecipeSessionTest {
         t=p.open(owner,a,base,true,30031);p.close(t);OpticsRecipeSession.Ticket newer=p.open(owner,a,base,true,30032);p.close(t);
         check(newer!=null&&p.current(newer,owner,a,base,true,30033));
         check(p.prepare(newer,owner,a,base,true,30034,"bad")==null&&!p.current(newer,owner,a,base,true,30035));
+        t=p.open(owner,a,base,true,30036);r=p.prepare(t,owner,a,base,true,30037,local);
+        check(r!=null&&p.consume(r,owner,a,base,true,30038).same(PortableOpticsRecipe.parse(local)));
         System.out.println("OPTICS_RECIPE_ANDROID_PASS");
     }
 }

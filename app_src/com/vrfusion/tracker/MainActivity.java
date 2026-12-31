@@ -2384,9 +2384,10 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         final Button focusChartButton;
         final Button fullAlignmentButton;
         final TextView fullAlignmentStatus;
-        final Button recipeOpen,recipeReview,recipeApply,recipeCancel;
+        final Button recipeOpen,recipeCopy,recipeReview,recipeApply,recipeCancel,recipeUndo;
         final EditText recipeInput;final TextView recipeReport;
         final OpticsRecipeSession recipeSession=new OpticsRecipeSession();
+        final DisplayRecipeRollback recipeRollback=new DisplayRecipeRollback();
         private OpticsRecipeSession.Ticket recipeTicket;
         private OpticsRecipeSession.Review recipeResult;
         private boolean recipeBadInput,recipeMutatingText;
@@ -2539,8 +2540,10 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             addHint(controls,R.string.full_alignment_hint);
             recipeOpen=createStyledButton(text(R.string.portable_optics_open),UI_CARD);
             recipeOpen.setEnabled(false);recipeOpen.setOnClickListener(v->openRecipe());controls.addView(recipeOpen);
+            recipeCopy=createStyledButton(text(R.string.portable_optics_copy),UI_CARD);
+            recipeCopy.setEnabled(false);recipeCopy.setOnClickListener(v->copyLocalRecipe());controls.addView(recipeCopy);
             recipeInput=new EditText(MainActivity.this);recipeInput.setSingleLine(false);recipeInput.setMaxLines(2);
-            recipeInput.setTextColor(UI_TEXT);recipeInput.setHint("VRFUSION-OPTICS-1:…");recipeInput.setSaveEnabled(false);
+            recipeInput.setTextColor(UI_TEXT);recipeInput.setHint(text(R.string.portable_optics_input_hint));recipeInput.setSaveEnabled(false);
             recipeInput.setInputType(android.text.InputType.TYPE_CLASS_TEXT|android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE|android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
             if(Build.VERSION.SDK_INT>=26){recipeInput.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);recipeInput.setImeOptions(android.view.inputmethod.EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING);}
             recipeInput.setVisibility(View.GONE);controls.addView(recipeInput);
@@ -2548,6 +2551,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             recipeApply=createStyledButton(text(R.string.portable_optics_apply),UI_CARD);recipeCancel=createStyledButton(text(R.string.portable_optics_cancel),UI_CARD);
             for(Button b:new Button[]{recipeReview,recipeApply,recipeCancel}){b.setVisibility(View.GONE);recipeActions.addView(b,new LinearLayout.LayoutParams(0,dp(42),1f));}
             controls.addView(recipeActions);recipeReport=label("",11,UI_MUTED,false);controls.addView(recipeReport);
+            recipeUndo=createStyledButton(text(R.string.portable_optics_undo),UI_CARD);
+            recipeUndo.setEnabled(false);recipeUndo.setVisibility(View.GONE);recipeUndo.setOnClickListener(v->undoRecipe());controls.addView(recipeUndo);
             recipeInput.setFilters(new android.text.InputFilter[]{(src,start,end,dest,dstart,dend)->{
                 boolean valid=dest.length()-(dend-dstart)+(end-start)<=PortableOpticsRecipe.MAX_BYTES;
                 for(int i=start;valid&&i<end;i++)valid=PortableOpticsRecipe.allowedChar(src.charAt(i));
@@ -3920,14 +3925,26 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             if(fullAlignmentButton.isEnabled()!=allowed)fullAlignmentButton.setEnabled(allowed);
         }
         private PortableOpticsRecipe.Local localOptics(){return new PortableOpticsRecipe.Local(Math.round(eyeScale*100),eyeOffsetY,dividerWidth,Math.round(uiScale*100));}
+        private DisplayRecipeRollback.State rawRecipeState(){return new DisplayRecipeRollback.State(eyeScale,eyeOffsetY,dividerWidth,uiScale);}
         private boolean recipeCurrent(){return recipeSession.current(recipeTicket,this,fullAlignmentScope(),localOptics(),fullAlignmentAllowed(),SystemClock.elapsedRealtime());}
         private void clearRecipeInput(){recipeMutatingText=true;recipeInput.setText("");recipeMutatingText=false;}
+        private void copyLocalRecipe(){
+            if(recipeTicket!=null||!fullAlignmentAllowed()||!recipeCopy.isShown()||!recipeCopy.getGlobalVisibleRect(new android.graphics.Rect()))return;
+            String value=PortableOpticsRecipe.encodeLocal(localOptics());
+            if(value==null)return;
+            try{
+                android.content.ClipboardManager clipboard=(android.content.ClipboardManager)getSystemService(CLIPBOARD_SERVICE);
+                if(clipboard==null){setTextIfChanged(recipeReport,text(R.string.portable_optics_copy_failed));return;}
+                clipboard.setPrimaryClip(android.content.ClipData.newPlainText("VRFusion display recipe",value));
+                setTextIfChanged(recipeReport,text(R.string.portable_optics_copied));
+            }catch(RuntimeException unavailable){setTextIfChanged(recipeReport,text(R.string.portable_optics_copy_failed));}
+        }
         private void openRecipe(){
             if(recipeTicket!=null||!fullAlignmentAllowed()||!recipeOpen.isShown()||!recipeOpen.getGlobalVisibleRect(new android.graphics.Rect()))return;
-            clearVisualCalibrationPreviews();recipeTicket=recipeSession.open(this,fullAlignmentScope(),localOptics(),fullAlignmentAllowed(),SystemClock.elapsedRealtime());
+            clearRecipeRollback();clearVisualCalibrationPreviews();recipeTicket=recipeSession.open(this,fullAlignmentScope(),localOptics(),fullAlignmentAllowed(),SystemClock.elapsedRealtime());
             if(recipeTicket==null)return;recipeBadInput=false;recipeResult=null;clearRecipeInput();recipeInput.setVisibility(View.VISIBLE);
             recipeReview.setVisibility(View.VISIBLE);recipeReview.setEnabled(false);recipeApply.setVisibility(View.GONE);recipeCancel.setVisibility(View.VISIBLE);
-            recipeOpen.setEnabled(false);setTextIfChanged(recipeReport,text(R.string.portable_optics_waiting));
+            recipeOpen.setEnabled(false);recipeCopy.setEnabled(false);setTextIfChanged(recipeReport,text(R.string.portable_optics_waiting));
         }
         private void reviewRecipe(){
             if(recipeBadInput||!recipeCurrent()){closeRecipe(false);setTextIfChanged(recipeReport,text(R.string.portable_optics_invalid));return;}
@@ -3939,6 +3956,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             recipeApply.setVisibility(View.VISIBLE);recipeApply.setEnabled(true);
         }
         private void applyRecipe(){
+            DisplayRecipeRollback.State before=rawRecipeState();
             PortableOpticsRecipe.Local v=recipeSession.consume(recipeResult,this,fullAlignmentScope(),localOptics(),fullAlignmentAllowed(),SystemClock.elapsedRealtime());
             closeRecipe(false);if(v==null||!fullAlignmentAllowed()){setTextIfChanged(recipeReport,text(R.string.portable_optics_invalid));return;}
             // Exactly four Android-local settings. No driver shifts, IPD, neck,
@@ -3947,17 +3965,39 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
                 getSharedPreferences("vr_settings",MODE_PRIVATE).edit().putFloat("eye_scale",v.scale/100f)
                         .putInt("eye_offset_y",v.vertical).putInt("divider_width",v.divider).putFloat("ui_scale",v.hud/100f).apply();
                 eyeScale=v.scale/100f;eyeOffsetY=v.vertical;dividerWidth=v.divider;uiScale=v.hud/100f;
-                applyDisplaySettings();refresh();setTextIfChanged(recipeReport,text(R.string.portable_optics_applied));
+                applyDisplaySettings();refresh();
+                recipeRollback.arm(this,fullAlignmentScope(),before,rawRecipeState(),fullAlignmentAllowed(),SystemClock.elapsedRealtime());
+                reconcileRecipe();setTextIfChanged(recipeReport,text(R.string.portable_optics_applied));
             }catch(RuntimeException unavailable){setTextIfChanged(recipeReport,text(R.string.portable_optics_invalid));}
+        }
+        private void clearRecipeRollback(){
+            recipeRollback.clear();recipeUndo.setEnabled(false);recipeUndo.setVisibility(View.GONE);
+        }
+        private void undoRecipe(){
+            boolean allowed=recipeTicket==null&&fullAlignmentAllowed()&&recipeUndo.isShown()
+                    &&recipeUndo.getGlobalVisibleRect(new android.graphics.Rect());
+            DisplayRecipeRollback.State old=recipeRollback.consume(this,fullAlignmentScope(),rawRecipeState(),allowed,SystemClock.elapsedRealtime());
+            clearRecipeRollback();
+            if(old==null||!fullAlignmentAllowed()){setTextIfChanged(recipeReport,text(R.string.portable_optics_undo_expired));return;}
+            try{
+                getSharedPreferences("vr_settings",MODE_PRIVATE).edit().putFloat("eye_scale",old.scale)
+                        .putInt("eye_offset_y",old.vertical).putInt("divider_width",old.divider).putFloat("ui_scale",old.hud).apply();
+                eyeScale=old.scale;eyeOffsetY=old.vertical;dividerWidth=old.divider;uiScale=old.hud;
+                applyDisplaySettings();refresh();setTextIfChanged(recipeReport,text(R.string.portable_optics_undone));
+            }catch(RuntimeException unavailable){setTextIfChanged(recipeReport,text(R.string.portable_optics_undo_expired));}
         }
         void closeRecipe(boolean clearReport){
             if(recipeTicket!=null){recipeSession.close(recipeTicket);recipeTicket=null;recipeResult=null;recipeBadInput=false;clearRecipeInput();
                 recipeInput.setVisibility(View.GONE);recipeReview.setVisibility(View.GONE);recipeApply.setVisibility(View.GONE);recipeCancel.setVisibility(View.GONE);}
-            if(clearReport)setTextIfChanged(recipeReport,"");
+            if(clearReport){clearRecipeRollback();setTextIfChanged(recipeReport,"");}
         }
         private void reconcileRecipe(){
             if(recipeTicket!=null&&!recipeCurrent())closeRecipe(true);
             boolean allowed=recipeTicket==null&&fullAlignmentAllowed();if(recipeOpen.isEnabled()!=allowed)recipeOpen.setEnabled(allowed);
+            boolean canCopy=allowed&&localOptics().valid();if(recipeCopy.isEnabled()!=canCopy)recipeCopy.setEnabled(canCopy);
+            boolean canUndo=recipeRollback.current(this,fullAlignmentScope(),rawRecipeState(),allowed,SystemClock.elapsedRealtime());
+            if(recipeUndo.isEnabled()!=canUndo)recipeUndo.setEnabled(canUndo);
+            if(recipeUndo.getVisibility()!=(canUndo?View.VISIBLE:View.GONE))recipeUndo.setVisibility(canUndo?View.VISIBLE:View.GONE);
         }
         void clearVisualCalibrationPreviews(){hideAlignment();hideFocusChart();closeFullAlignment(fullAlignmentView,false);}
         void clearCalibrationPreviews(){clearVisualCalibrationPreviews();closeRecipe(true);}
@@ -4148,7 +4188,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             boolean change(int requested, boolean persist) {
                 int next = Math.max(min, Math.min(max, requested));
                 if (next == get.getAsInt()) return false;
-                set.accept(next);
+                clearRecipeRollback();set.accept(next);
                 applyDisplaySettings();
                 if (persist) saveDisplaySettings();
                 return true;
@@ -4167,6 +4207,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     private void resetDisplayDefaults() {
         cancelGyroRestDiagnostic();
         cancelLocalProximityDiagnostic();
+        if(settingsPanel!=null)settingsPanel.clearRecipeRollback();
         eyeScale = 1f;
         uiScale = 1f;
         eyeOffsetY = dividerWidth = eyeSepX = 0;
@@ -4374,6 +4415,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         @Override
         public void run() {
             if (activeMainActivity != act) return;
+            if(act.settingsPanel!=null)act.settingsPanel.clearRecipeRollback();
             act.eyeScale = StereoGeometry.clampPictureScale(scale);
             act.applyDisplaySettings();
             act.saveDisplaySettings();
@@ -4387,6 +4429,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         @Override
         public void run() {
             if (activeMainActivity != act) return;
+            if(act.settingsPanel!=null)act.settingsPanel.clearRecipeRollback();
             act.eyeOffsetY = StereoGeometry.clampVerticalOffset(offY);
             act.applyDisplaySettings();
             act.saveDisplaySettings();
@@ -4400,6 +4443,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         @Override
         public void run() {
             if (activeMainActivity != act) return;
+            if(act.settingsPanel!=null)act.settingsPanel.clearRecipeRollback();
             act.uiScale = StereoGeometry.clampHudScale(ui);
             act.applyDisplaySettings();
             act.saveDisplaySettings();
@@ -4413,6 +4457,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         @Override
         public void run() {
             if (activeMainActivity != act) return;
+            if(act.settingsPanel!=null)act.settingsPanel.clearRecipeRollback();
             act.dividerWidth = StereoGeometry.clampDivider(div);
             act.applyDisplaySettings();
             act.saveDisplaySettings();

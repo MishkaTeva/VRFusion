@@ -581,9 +581,27 @@ class HudContractTest(unittest.TestCase):
         self.assertIn("MAX_BYTES=96",parser);self.assertIn("MAX_BYTES:usize=96",pc)
         self.assertIn("new Local(values[2],values[3],values[4],values[6])",parser)
         self.assertIn("Integer.toString(v).equals(token)",parser)
+        self.assertIn('LOCAL_PREFIX="VRFUSION-DISPLAY-1:"',parser)
+        self.assertIn('LOCAL_PREFIX:&str="VRFUSION-DISPLAY-1:"',pc)
+        copy=self.method("copyLocalRecipe")
+        for required in ("recipeTicket!=null","!fullAlignmentAllowed()","recipeCopy.getGlobalVisibleRect(","PortableOpticsRecipe.encodeLocal(localOptics())","clipboard.setPrimaryClip("):
+            self.assertIn(required,copy)
+        self.assertNotRegex(copy,r"getPrimaryClip|SharedPreferences|sendUdp|saveDisplay|applyDisplaySettings|startService")
+        self.assertIn("recipeCopy.setOnClickListener(v->copyLocalRecipe())",raw)
+        self.assertIn("recipeUndo.setOnClickListener(v->undoRecipe())",raw)
+        undo=self.method("undoRecipe")
+        for required in ("recipeTicket==null","fullAlignmentAllowed()","recipeUndo.getGlobalVisibleRect(","recipeRollback.consume(this,fullAlignmentScope(),rawRecipeState(),allowed,SystemClock.elapsedRealtime())","clearRecipeRollback()"):
+            self.assertIn(required,undo)
+        self.assertLess(undo.index("recipeRollback.consume("),undo.index("getSharedPreferences("))
+        raw_undo=java_block(raw,r"\bvoid\s+undoRecipe\s*\([^)]*\)")
+        self.assertEqual(set(re.findall(r'\.put(?:Float|Int)\("([^""]+)"',raw_undo)),{"eye_scale","eye_offset_y","divider_width","ui_scale"})
+        self.assertNotRegex(undo,r"sendUdp|sendRenderScale|setFrameRate|saveDisplaySettings|flipYaw180=|invertRoll=|eyeSepX=|linkRenderScale=")
+        self.assertIn("recipeRollback.arm(this,fullAlignmentScope(),before,rawRecipeState(),fullAlignmentAllowed(),SystemClock.elapsedRealtime())",apply)
+        self.assertIn("clearRecipeRollback()",start)
+        self.assertIn("clearRecipeRollback()",self.method("closeRecipe"))
         for locale in ("values","values-ru"):
             strings=source(ROOT/"app_src"/"res"/locale/"strings.xml")
-            for key in ("portable_optics_open","portable_optics_hint","portable_optics_compare","portable_optics_applied"):
+            for key in ("portable_optics_open","portable_optics_hint","portable_optics_compare","portable_optics_applied","portable_optics_copy","portable_optics_copied","portable_optics_undo","portable_optics_undone","portable_optics_undo_expired"):
                 self.assertIn('name="'+key+'"', strings)
 
     def test_focus_chart_is_local_idle_schematic_and_hold_only(self):

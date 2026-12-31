@@ -329,8 +329,15 @@
     <string name="full_alignment_hint">30 s idle-only reference at the same requested window geometry. Tap anywhere or press Back to close. No lens calibration, video or saved setting changes.</string>
     <string name="full_alignment_description">Optical alignment reference. Tap anywhere to close.</string>
     <string name="full_alignment_unavailable">Full-window grid unavailable: exact window extent or idle state not verified.</string>
-    <string name="portable_optics_open">Import PC optical recipe</string>
-    <string name="portable_optics_hint">Paste the anonymous PC recipe while idle. Review and apply only four local display values. It cannot change PC IPD, neck, source shift, orientation or tracking.</string>
+    <string name="portable_optics_open">Import optical/display recipe</string>
+    <string name="portable_optics_copy">Copy local display recipe</string>
+    <string name="portable_optics_copied">Four local display values copied; no identity or PC-only values.</string>
+    <string name="portable_optics_hint">Paste an anonymous PC or display recipe while idle. Review and apply only four local display values. It cannot change PC IPD, neck, source shift, orientation or tracking.</string>
+    <string name="portable_optics_input_hint">VRFUSION-OPTICS-1:… or VRFUSION-DISPLAY-1:…</string>
+    <string name="portable_optics_copy_failed">Could not copy the local display recipe.</string>
+    <string name="portable_optics_undo">Undo last display import</string>
+    <string name="portable_optics_undone">Previous four local display values restored.</string>
+    <string name="portable_optics_undo_expired">Undo unavailable: the window, settings or time changed.</string>
     <string name="portable_optics_waiting">Paste the recipe and review within 30 s.</string>
     <string name="portable_optics_review">Review</string>
     <string name="portable_optics_apply">Apply local</string>

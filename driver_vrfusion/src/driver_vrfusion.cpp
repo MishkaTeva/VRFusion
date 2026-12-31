@@ -78,6 +78,7 @@
 #include "pose_math.h"
 #include "kinect_smoothing.h"
 #include "depth_stability.h"
+#include "sole_reference.h"
 #include "fbt_submission.h"
 
 using namespace vr;
@@ -122,6 +123,8 @@ static int g_depthCoverage[3] = { -1, -1, -1 };
 static int g_depthCoverage3x3[9] = { -1, -1, -1, -1, -1, -1, -1, -1, -1 };
 static uint8_t g_depthLowEdgeBits = 0;
 static vrfusion::DepthStabilityWindow g_depthStability; // g_obstacleSampleMutex
+static vrfusion::SoleReferenceWindow g_soleReference; // g_obstacleSampleMutex
+static void RetireSoleReference(){std::lock_guard<std::mutex> lock(g_obstacleSampleMutex);g_soleReference.Reset();}
 static std::mutex g_radarStateMutex;
 static float g_radarFloorPlane[4] = { 0.0f, 1.0f, 0.0f, 1.0f };
 static uint64_t g_lastRadarFloorSampleMs = 0;
@@ -2446,7 +2449,7 @@ static void RetireRadarSensorSamples() {
         std::lock_guard<std::mutex> lock(g_obstacleSampleMutex);
         g_nearestObstacleDist=99.0f;g_lastObstacleSampleMs=0;g_lastDepthCoverageMs=0;
         std::fill_n(g_depthCoverage,3,-1);std::fill_n(g_depthCoverage3x3,9,-1);
-        g_depthLowEdgeBits=0;g_depthStability.Reset();
+        g_depthLowEdgeBits=0;g_depthStability.Reset();g_soleReference.Reset();
     }
 }
 struct RadarTelemetrySnapshot {
@@ -2506,6 +2509,11 @@ static std::atomic<uint64_t> g_fbtSubmissionEpoch{1};
 static std::optional<vrfusion::FbtSubmissionReport> ReadFbtSubmission(uint64_t now){
     std::lock_guard<std::mutex> lock(g_fbtSubmissionMutex);
     return g_running.load()?g_fbtSubmission.Read(now):std::nullopt;
+}
+static std::optional<vrfusion::SoleReferenceReport> ReadSoleReference(const vrfusion::KinectActiveRoute& route,std::optional<uint64_t> tilt,uint64_t now){
+    std::lock_guard<std::mutex> lock(g_obstacleSampleMutex);
+    if(!g_running.load()||!g_kinectSelectedActive.load()||!g_kinectTracking.load())return {};
+    return g_soleReference.Read(route,tilt,now);
 }
 static std::mutex g_kinectSensorMutex;
 static vrfusion::KinectSensorSelector g_kinectSensorSelector;
@@ -3277,7 +3285,7 @@ static void KinectThread() {
     bool lastRoleMirror=false,lastRoleSwapped=false;
     vrfusion::KinectJointShadow jointShadow;
     const auto invalidateBody = [&]() {
-        RetireElbowPreview();
+        RetireElbowPreview();RetireSoleReference();
         jointShadow.Retire();skeletonDiag.jointShadow={};
         InvalidateHmdYawObservation();
         coupledHandsGuard.Reset();
@@ -3514,6 +3522,22 @@ static void KinectThread() {
                 if(!shadowObserved)jointShadow.RetireAt(rawConfidenceFrame.liTimeStamp.QuadPart>0?
                     static_cast<uint64_t>(rawConfidenceFrame.liTimeStamp.QuadPart):0,skeletonSampleMs);
                 skeletonDiag.jointShadow=jointShadow.Snapshot();
+                // T4/R7 contextual raw ankle/foot clearance above the SDK's own
+                // plane estimate, not sole contact or a calibrated floor fit.
+                if(shadowObserved&&alignmentFrameCurrent&&!shadowSeated&&selection.index){
+                    const auto& raw=rawConfidenceFrame.SkeletonData[*selection.index];
+                    const std::array<NUI_SKELETON_POSITION_INDEX,4> indices{NUI_SKELETON_POSITION_ANKLE_LEFT,NUI_SKELETON_POSITION_ANKLE_RIGHT,NUI_SKELETON_POSITION_FOOT_LEFT,NUI_SKELETON_POSITION_FOOT_RIGHT};
+                    std::array<vrfusion::FloorVec3,4> points{};bool measured=true;
+                    for(size_t j=0;j<indices.size();++j){const auto index=indices[j];const auto& p=raw.SkeletonPositions[index];
+                        measured=measured&&raw.eSkeletonPositionTrackingState[index]==NUI_SKELETON_POSITION_TRACKED;points[j]={p.x,p.y,p.z};}
+                    const auto& plane=rawConfidenceFrame.vFloorClipPlane;const float rawPlane[4]={plane.x,plane.y,plane.z,plane.w};
+                    std::lock_guard<std::mutex> owner(g_kinectSensorMutex);
+                    const auto tilt=g_kinectTiltMailbox.StableGeneration();
+                    std::lock_guard<std::mutex> sample(g_obstacleSampleMutex);
+                    if(measured&&g_running.load()&&g_kinectSelectedActive.load()&&tilt==shadowTiltBefore&&!g_pendingSeatedChange.load()&&!g_kinectSeated.load())
+                        g_soleReference.Observe(g_kinectSensorSelector.ActiveRoute(),raw.dwTrackingID,tilt,static_cast<uint64_t>(rawConfidenceFrame.liTimeStamp.QuadPart),skeletonSampleMs,GetTickCount64(),rawPlane,points);
+                    else g_soleReference.Reset();
+                }else RetireSoleReference();
                 bool found = false;
                 for (int i = 0; i < NUI_SKELETON_COUNT; i++) {
                     auto& skel = frame.SkeletonData[i];
@@ -4355,7 +4379,7 @@ static void KinectThread() {
                     g_kinectTracking = true;
                     lostFrames = 0;
                 } else {
-                    RetireElbowPreview();
+                    RetireElbowPreview();RetireSoleReference();
                     if(g_trackerLeftElbow)g_trackerLeftElbow->SetAdaptiveElbowOutput(false);
                     if(g_trackerRightElbow)g_trackerRightElbow->SetAdaptiveElbowOutput(false);
                     coupledHandsGuard.Reset();
@@ -4379,7 +4403,7 @@ static void KinectThread() {
                     std::chrono::steady_clock::now() - skeletonWorkStart).count();
                 frameBudget.ObserveSkeletonWorkMs(GetTickCount64(), skeletonWorkMs);
             } else {
-                RetireElbowPreview();
+                RetireElbowPreview();RetireSoleReference();
                 if(g_trackerLeftElbow)g_trackerLeftElbow->SetAdaptiveElbowOutput(false);
                 if(g_trackerRightElbow)g_trackerRightElbow->SetAdaptiveElbowOutput(false);
                 frameBudget.InterruptSkeletonWork();
@@ -4389,7 +4413,7 @@ static void KinectThread() {
                 InvalidateHmdYawObservation();
             }
         } else {
-            RetireElbowPreview();
+            RetireElbowPreview();RetireSoleReference();
             if(g_trackerLeftElbow)g_trackerLeftElbow->SetAdaptiveElbowOutput(false);
             if(g_trackerRightElbow)g_trackerRightElbow->SetAdaptiveElbowOutput(false);
             frameBudget.InterruptSkeletonWork();
@@ -5267,6 +5291,9 @@ static void DriverCommandThread() {
                     const auto depthStability=ReadDepthStability(GetTickCount64(),depthTilt);
                     if(depthStability&&g_kinectSensorSelector.Active()&&g_running.load()&&g_kinectSelectedActive.load()&&depthTilt==g_kinectTiltMailbox.StableGeneration())
                         reply += ";DEPTH_STABILITY="+vrfusion::FormatDepthStability(*depthStability);
+                    const auto sole=ReadSoleReference(g_kinectSensorSelector.ActiveRoute(),depthTilt,GetTickCount64());
+                    if(sole&&g_kinectSensorSelector.Active()&&!g_kinectSeated.load()&&!g_pendingSeatedChange.load()&&depthTilt==g_kinectTiltMailbox.StableGeneration())
+                        reply += ";SOLE_REFERENCE="+vrfusion::FormatSoleReference(*sole);
                 }
                 if (local) {
                     if(const auto submitted=ReadFbtSubmission(GetTickCount64()))

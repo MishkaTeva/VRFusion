@@ -49,6 +49,7 @@ enum class DiagnosticCode : uint16_t {
     ADB_SELECTION_AMBIGUOUS = 111,
     WINDOWS_SLEEP_BIAS = 112,
     WINDOWS_POWER_CLOCK_UNKNOWN = 113,
+    DIRECT_LAN_UNAVAILABLE = 114,
     NO_NVIDIA_ADAPTER = 200,
     ADAPTER_LUID_MISMATCH = 201,
     DEVICE_REMOVED = 202,
@@ -76,7 +77,7 @@ struct DiagnosticEntry {
     DiagnosticCapabilityImpact impact;
 };
 
-inline constexpr std::array<DiagnosticEntry, 30> kDiagnosticCatalog = {{
+inline constexpr std::array<DiagnosticEntry, 31> kDiagnosticCatalog = {{
     { DiagnosticCode::UNKNOWN, "UNKNOWN", DiagnosticSeverity::Error, DiagnosticOrigin::Unknown, DiagnosticRetryClass::UserAction, "diag.remediation.unknown", DiagnosticCapabilityImpact::Unknown },
     { DiagnosticCode::ACK_TIMEOUT, "ACK_TIMEOUT", DiagnosticSeverity::Warn, DiagnosticOrigin::TransportControl, DiagnosticRetryClass::Backoff, "diag.remediation.ack_timeout", DiagnosticCapabilityImpact::Unknown },
     { DiagnosticCode::LEASE_EXPIRED, "LEASE_EXPIRED", DiagnosticSeverity::Warn, DiagnosticOrigin::TransportControl, DiagnosticRetryClass::Backoff, "diag.remediation.lease_expired", DiagnosticCapabilityImpact::Unknown },
@@ -92,6 +93,7 @@ inline constexpr std::array<DiagnosticEntry, 30> kDiagnosticCatalog = {{
     { DiagnosticCode::ADB_SELECTION_AMBIGUOUS, "ADB_SELECTION_AMBIGUOUS", DiagnosticSeverity::Warn, DiagnosticOrigin::TransportControl, DiagnosticRetryClass::UserAction, "diag.remediation.adb_selection_ambiguous", DiagnosticCapabilityImpact::Unknown },
     { DiagnosticCode::WINDOWS_SLEEP_BIAS, "WINDOWS_SLEEP_BIAS", DiagnosticSeverity::Error, DiagnosticOrigin::TransportControl, DiagnosticRetryClass::UserAction, "diag.remediation.windows_sleep_bias", DiagnosticCapabilityImpact::SessionStopped },
     { DiagnosticCode::WINDOWS_POWER_CLOCK_UNKNOWN, "WINDOWS_POWER_CLOCK_UNKNOWN", DiagnosticSeverity::Error, DiagnosticOrigin::TransportControl, DiagnosticRetryClass::UserAction, "diag.remediation.windows_power_clock_unknown", DiagnosticCapabilityImpact::SessionStopped },
+    { DiagnosticCode::DIRECT_LAN_UNAVAILABLE, "DIRECT_LAN_UNAVAILABLE", DiagnosticSeverity::Warn, DiagnosticOrigin::TransportControl, DiagnosticRetryClass::UserAction, "diag.remediation.direct_lan_unavailable", DiagnosticCapabilityImpact::Unknown },
     { DiagnosticCode::NO_NVIDIA_ADAPTER, "NO_NVIDIA_ADAPTER", DiagnosticSeverity::Error, DiagnosticOrigin::VideoPipeline, DiagnosticRetryClass::UserAction, "diag.remediation.no_nvidia_adapter", DiagnosticCapabilityImpact::DegradedVideo },
     { DiagnosticCode::ADAPTER_LUID_MISMATCH, "ADAPTER_LUID_MISMATCH", DiagnosticSeverity::Error, DiagnosticOrigin::VideoPipeline, DiagnosticRetryClass::UserAction, "diag.remediation.adapter_luid_mismatch", DiagnosticCapabilityImpact::DegradedVideo },
     { DiagnosticCode::DEVICE_REMOVED, "DEVICE_REMOVED", DiagnosticSeverity::Critical, DiagnosticOrigin::VideoPipeline, DiagnosticRetryClass::Backoff, "diag.remediation.device_removed", DiagnosticCapabilityImpact::SessionStopped },

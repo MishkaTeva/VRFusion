@@ -183,6 +183,7 @@ pub(super) struct DriverSample {
     depth_grid9: Option<([u8; 9], u8, Duration)>,
     depth_stability: Option<super::depth_quality::Stability>,
     fbt_submission: Option<super::fbt_submission::Receipt>,
+    sole_reference: Option<super::sole_reference::Receipt>,
     yaw_neutral_ready: Option<bool>,
 }
 
@@ -236,6 +237,7 @@ impl DriverSample {
         let mut depth_stability = None;
         let mut fbt_submission=None;
         let mut fbt_submission_seen=false;
+        let mut sole_reference=None;let mut sole_reference_seen=false;
         let mut yaw_neutral_ready = None;
         let mut yaw_neutral_seen = false;
         let mut depth_edge_bits = None;
@@ -248,6 +250,10 @@ impl DriverSample {
                 Some((key, value)) => (key, Some(value)),
                 None => (field, None),
             };
+            if key.trim()=="SOLE_REFERENCE" {
+                let first=!sole_reference_seen;sole_reference_seen=true;
+                sole_reference=value.filter(|_|first&&key==key.trim()).and_then(super::sole_reference::Receipt::parse);continue;
+            }
             if key.trim()=="FBT_SUBMISSION" {
                 let first=!fbt_submission_seen;fbt_submission_seen=true;
                 fbt_submission=value.filter(|_|first&&key==key.trim()).and_then(super::fbt_submission::Receipt::parse);
@@ -401,6 +407,7 @@ impl DriverSample {
             },
             depth_stability,
             fbt_submission,
+            sole_reference,
             yaw_neutral_ready,
         }
     }
@@ -457,6 +464,8 @@ impl DriverSample {
         let (values, bits, age) = self.depth_grid9?;
         (age.saturating_add(now.checked_duration_since(self.received)?) < RADAR_TTL).then_some((values, bits))
     }
+
+    pub(super) fn sole_reference(self,now:Instant)->Option<super::sole_reference::Receipt>{self.sole_reference?.at_poll(self.received,now)}
 
     pub(super) fn fbt_submission(self,now:Instant)->Option<super::fbt_submission::Receipt>{self.fbt_submission?.at_poll(self.received,now)}
 

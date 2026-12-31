@@ -5,6 +5,7 @@ param(
     [string]$PhoneAddress = $env:VRFUSION_PHONE_IP,
     [string]$PcAddress = $env:VRFUSION_PC_IP,
     [string]$AdbSerial = $env:VRFUSION_ADB_SERIAL,
+    [switch]$DirectLan,
     [ValidateSet('h264', 'hevc', 'hevc10', 'hevc_hdr10', 'hevc_hlg', 'hevc_hdr10plus', 'hevc_dovi_p81')][string]$Codec,
     [ValidateScript({ $_ -ge 1 -and $_ -le 240 })][double]$OutputFps,
     [ValidateScript({ $_ -eq 0 -or ($_ -ge 5 -and $_ -le 150) })][int]$BitrateMbps,
@@ -40,6 +41,19 @@ $script:uiDiagnosticCode = 0
 $script:sessionPowerFence=$null
 $script:sessionPowerCleanup=$false
 $root = $PSScriptRoot
+
+function Test-DirectLanRequest([string]$Address,[string]$Serial,[bool]$Audio,[bool]$OtherMode) {
+    if ($Serial -or $Audio -or $OtherMode -or $Address -cnotmatch '^(?:0|[1-9][0-9]{0,2})(?:\.(?:0|[1-9][0-9]{0,2})){3}$') { return $false }
+    $parsed=$null
+    if (![Net.IPAddress]::TryParse($Address,[ref]$parsed) -or $parsed.ToString() -cne $Address) { return $false }
+    $b=$parsed.GetAddressBytes()
+    return ($b.Length -eq 4 -and ($b[0] -eq 10 -or ($b[0] -eq 172 -and $b[1] -ge 16 -and $b[1] -le 31) -or ($b[0] -eq 192 -and $b[1] -eq 168)))
+}
+
+if ($DirectLan -and !(Test-DirectLanRequest $PhoneAddress $AdbSerial ([bool]($AudioPlaybackEndpoint -or $AudioMic -or $AudioMicRenderEndpoint -or $AudioCaptureClockEvidence -or $AudioRenderClockEvidence)) ([bool]($Stop -or $ResolveUi -or $OpenUi -or $ExperimentalFrameMarker -or $ExperimentalSdrContrastPercent -gt 0 -or $ExperimentalCenterQp)))) {
+    Write-Error 'LAN-only Start requires a private IPv4 phone address and no ADB, phone audio or experimental mode.' -ErrorAction Continue
+    exit 1
+}
 
 function Test-CaptureClockRequest([bool]$Enabled,[string]$Playback,[bool]$Mic,[string]$MicRender,[bool]$OtherMode) {
     return (!$Enabled -or (!$OtherMode -and ![string]::IsNullOrWhiteSpace($Playback) -and !$Mic -and !$MicRender))
@@ -714,6 +728,15 @@ function Read-StreamConfigText([string]$Text) {
 
 function Test-StreamBitrateValue($Value) {
     return ($Value -is [int] -or $Value -is [long]) -and ($Value -eq 0 -or ($Value -ge 5 -and $Value -le 150))
+}
+
+function Get-DirectLanRouteSource([string]$Address) {
+    # This is local OS source selection only; UDP Connect sends no datagram.
+    $route=[Net.Sockets.UdpClient]::new()
+    try {
+        $route.Connect($Address,9550)
+        return (Confirm-IPv4 ($route.Client.LocalEndPoint.Address.ToString()))
+    } finally { $route.Close() }
 }
 
 function Confirm-IPv4([string]$Address) {
@@ -1960,8 +1983,19 @@ try {
     if (Get-Process -Name 'VRFusion_Server' -ErrorAction SilentlyContinue) {
         throw 'Close the standalone VRFusion_Server before starting the SteamVR driver; both use the same Kinect and IMU port.'
     }
+    if ($DirectLan) {
+        try {
+            $routeSource=Get-DirectLanRouteSource $PhoneAddress
+            if (!(Test-DirectLanRequest $routeSource '' $false $false) -or $routeSource -ceq $PhoneAddress -or
+                ($PcAddress -and (Confirm-IPv4 $PcAddress) -cne $routeSource)) { throw 'LAN source changed or is not private.' }
+            $PcAddress=$routeSource
+        } catch {
+            $script:uiDiagnosticCode=114
+            throw 'LAN-only local route could not be verified. No ADB fallback or session start.'
+        }
+    }
     $adb = Join-Path $root 'platform-tools/adb.exe'
-    $hasAdb = Test-Path -LiteralPath $adb -PathType Leaf
+    $hasAdb = !$DirectLan -and (Test-Path -LiteralPath $adb -PathType Leaf)
     $devices = if ($hasAdb) { @(Get-AdbDevices $adb) } else { @() }
     if (Test-Cancelled) { break SessionBody }
     if ($AdbSerial) {
@@ -2086,7 +2120,8 @@ try {
         if ($reply.Code -ne 0) { Write-Warning 'Android PC-start action unavailable; checking whether independent tracking is already active.' }
         Confirm-PhoneTrackingLease $phoneTrackingLease
     } else {
-        Write-Host "Using Wi-Fi: open VRFusion on $PhoneAddress and configure the PC address on the phone."
+        if ($DirectLan) { Write-Host "Using LAN only: manually open VRFusion on the phone, enter PC address $PcAddress and start tracking. ADB disabled." }
+        else { Write-Host "Using Wi-Fi: open VRFusion on $PhoneAddress and configure the PC address on the phone." }
     }
 
     if (Test-Cancelled) { break SessionBody }
@@ -2908,7 +2943,7 @@ try {
 }
 # Only the outer launcher emits this terminal record. Existing ACKs, exit
 # codes and cleanup remain authoritative; older callers get no new output.
-if ($result -ne 0 -and $uiDiagnosticNonce -and $script:uiDiagnosticCode -in @(100,107,110,111,112,113,202,206,207)) {
+if ($result -ne 0 -and $uiDiagnosticNonce -and $script:uiDiagnosticCode -in @(100,107,110,111,112,113,114,202,206,207)) {
     [Console]::WriteLine()
     [Console]::WriteLine("VRFUSION_DIAG_V1 $uiDiagnosticNonce START $script:uiDiagnosticCode")
 }

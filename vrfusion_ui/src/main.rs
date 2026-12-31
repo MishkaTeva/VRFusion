@@ -53,6 +53,7 @@ mod floor_fit_manual_ui;
 mod floor_gravity_manual;
 mod floor_gravity_manual_ui;
 mod sole_fit_manual;
+mod sole_reference;
 mod sole_fit_manual_ui;
 mod manual_measurements;
 mod manual_measurements_ui;
@@ -870,6 +871,7 @@ struct PendingStartSave {
     audio_clock: Option<AudioClockConsent>,
     contrast_percent:u8,
     center_qp:bool,
+    direct_lan:bool,
 }
 
 // Diagnostic-only local scope. No endpoint/phone identifier is serialized,
@@ -1172,6 +1174,7 @@ struct VRFusionApp {
     adb_auto: Option<AdbAuto>,
     lan_scan: Option<lan_discovery::Scan>,
     lan_phones: Vec<lan_discovery::Phone>,
+    lan_results_until: Option<Instant>,
     lan_scanned: bool,
     lan_error: Option<lan_discovery::ScanError>,
     lan_verify_until: Option<Instant>,
@@ -1356,6 +1359,7 @@ impl VRFusionApp {
             adb_auto,
             lan_scan: None,
             lan_phones: Vec::new(),
+            lan_results_until: None,
             lan_scanned: false,
             lan_error: None,
             lan_verify_until: None,
@@ -1631,8 +1635,21 @@ impl VRFusionApp {
         if shared.driver_binding_revision!=st.driver_binding_revision||state_optics(&shared)!=before||!confirmed.matches(&permit,before,now){return false;}
         // Exact same side-effect-free draft load as the existing saved-profile
         // load path. No queued apply, persistence, network or device command.
-        self.optics_pending=OpticsPending::default();set_state_optics(st,confirmed.values.after);
-        set_state_optics(&mut shared,confirmed.values.after);true
+        self.optics_pending=OpticsPending::default();
+        let values=confirmed.values.after;
+        if confirmed.values.phone_only {
+            // Preserve even noncanonical precision in the three absent fields.
+            let update=|target:&mut AppState|{
+                target.lens_scale=values.scale_x100 as f32/100.0;
+                target.offset_y=values.y as i32;
+                target.divider_px=values.divider as i32;
+                target.hud_scale=values.hud_x100 as f32/100.0;
+            };
+            update(st);update(&mut shared);
+        } else {
+            set_state_optics(st,values);set_state_optics(&mut shared,values);
+        }
+        true
     }
 
     fn show_import_values(ui:&mut egui::Ui, values:profile_store::Optics,en:bool) {
@@ -1894,7 +1911,7 @@ impl VRFusionApp {
                 self.diagnostic_history.reset_scope(Instant::now());
                 self.owned_stages=Some(stages.clone());
                 self.owned_decoder=Some(decoder_activity::Owner::new(Instant::now()));
-                self.starting=Some(session_control::run_owned_start_with_experiments(PathBuf::from(&self.root_dir),intent.serial,intent.ip,intent.audio,stages,request_clock,intent.contrast_percent,intent.center_qp));
+                self.starting=Some(session_control::run_owned_start_with_mode(PathBuf::from(&self.root_dir),intent.serial,intent.ip,intent.audio,stages,request_clock,intent.contrast_percent,intent.center_qp,intent.direct_lan));
             }
         }
     }
@@ -1974,8 +1991,9 @@ impl VRFusionApp {
     }
 
     fn select_discovered_phone(&mut self, phone: &lan_discovery::Phone) {
-        if self.selection_locked(&lock_unpoisoned(&self.state), Instant::now()) || !phone.ip.is_private()
-            || !self.lan_phones.iter().any(|known| known.ip == phone.ip) { return; }
+        let now=Instant::now();
+        if self.selection_locked(&lock_unpoisoned(&self.state), now)
+            || !lan_discovery::result_selectable(phone,&self.lan_phones,self.lan_results_until,now) {return;}
         self.diagnostic_history.reset_scope(Instant::now());
         self.retire_audio_clock();
         self.profile_session.revoke(); // fence queued commands before publishing target
@@ -2016,7 +2034,7 @@ impl VRFusionApp {
         if locked && !self.preview { Self::help(ui, Text::LanSelectionLocked.get(en)); }
         ui.horizontal_wrapped(|ui| {
             if ui.add_enabled(!locked && self.lan_scan.is_none(), egui::Button::new(Text::LanDiscover.get(en))).clicked() {
-                self.lan_phones.clear();
+                self.lan_phones.clear();self.lan_results_until=None;
                 self.lan_scanned = false;
                 self.lan_error = None;
                 match lan_discovery::Scan::start() {
@@ -2064,6 +2082,7 @@ impl VRFusionApp {
                 Some(lan_discovery::ScanError::NoInterface) => Text::LanNoInterface,
                 Some(lan_discovery::ScanError::NoSocket | lan_discovery::ScanError::Unavailable) => Text::LanScanUnavailable,
                 Some(lan_discovery::ScanError::Cancelled) => Text::LanScanCancelled,
+                Some(lan_discovery::ScanError::Expired) => Text::LanScanExpired,
                 None => Text::LanNoPhones,
             };
             ui.label(label.get(en));
@@ -2080,12 +2099,14 @@ impl VRFusionApp {
                     ui.horizontal_wrapped(|ui| {
                         ui.strong(&phone.name);
                         ui.monospace(phone.ip.to_string());
-                        if ui.add_enabled(!locked && !chosen, egui::Button::new(if chosen {
+                        let selectable=lan_discovery::result_selectable(&phone,&self.lan_phones,self.lan_results_until,Instant::now());
+                        if ui.add_enabled(!locked && !chosen && selectable, egui::Button::new(if chosen {
                             Text::LanSelected.get(en)
                         } else { Text::LanSelectPhone.get(en) })).clicked() {
                             self.select_discovered_phone(&phone);
                         }
                     });
+                    if phone.route_ambiguous {Self::help(ui,Text::LanAmbiguousRoute.get(en));}
                     let hz = if phone.max_hz_milli == 0 { "—".into() }
                         else { format_dolby_check_rate(Some(u64::from(phone.max_hz_milli)),en) };
                     ui.label(format!("{}×{} · {} {} · {}", phone.width, phone.height, hz, Text::DisplayHz.get(en),
@@ -2174,6 +2195,7 @@ impl VRFusionApp {
             Code::AdbSelectionAmbiguous=>(Text::TroubleshootingAdbAmbiguousObserved,Text::TroubleshootingAdbAmbiguousUnknown,Text::TroubleshootingAdbAmbiguousCheck),
             Code::WindowsSleepBias=>(Text::TroubleshootingSleepBiasObserved,Text::TroubleshootingSleepBiasUnknown,Text::TroubleshootingSleepBiasCheck),
             Code::WindowsPowerClockUnknown=>(Text::TroubleshootingPowerClockObserved,Text::TroubleshootingPowerClockUnknown,Text::TroubleshootingPowerClockCheck),
+            Code::DirectLanUnavailable=>(Text::TroubleshootingDirectLanObserved,Text::TroubleshootingDirectLanUnknown,Text::TroubleshootingDirectLanCheck),
             Code::VideoPeerReadyRejected=>(Text::TroubleshootingPeerRejectedObserved,Text::TroubleshootingPeerRejectedUnknown,Text::TroubleshootingPeerRejectedCheck),
             Code::VideoPeerReadyTimeout=>(Text::TroubleshootingPeerTimeoutObserved,Text::TroubleshootingPeerTimeoutUnknown,Text::TroubleshootingPeerTimeoutCheck),
             _=>return,
@@ -3669,13 +3691,18 @@ impl VRFusionApp {
             self.lan_scanned = true;
             self.lan_error = Some(lan_discovery::ScanError::Cancelled);
         }
-        if let Some(result) = self.lan_scan.as_ref().and_then(lan_discovery::Scan::poll) {
-            self.lan_scan = None;
-            self.lan_scanned = true;
+        if let Some((result,expires))=self.lan_scan.as_ref().and_then(|scan|scan.poll().map(|r|(r,scan.expires()))) {
+            self.lan_scan=None;self.lan_scanned=true;self.lan_results_until=None;
             match result {
-                Ok(phones) => { self.lan_phones=phones; self.lan_error=None; }
-                Err(error) => { self.lan_phones.clear(); self.lan_error=Some(error); }
+                Ok(phones) if Instant::now()<expires && !target_locked => {
+                    self.lan_phones=phones;self.lan_results_until=Some(expires);self.lan_error=None;
+                }
+                Ok(_) => {self.lan_phones.clear();self.lan_error=Some(lan_discovery::ScanError::Expired);}
+                Err(error) => {self.lan_phones.clear();self.lan_error=Some(error);}
             }
+        }
+        if self.lan_results_until.is_some_and(|until|target_locked||Instant::now()>=until){
+            self.lan_results_until=None;self.lan_phones.clear();self.lan_error=Some(lan_discovery::ScanError::Expired);
         }
         let phone_key=capability_phone_key(&st,&adb_status,self.preview);
         if self.mic_runtime_key.is_some() && self.mic_runtime_key != phone_key {
@@ -3927,14 +3954,18 @@ impl VRFusionApp {
                     .clicked();
                 let contrast_start=self.tab==Tab::Optics&&sdr_contrast_ui::draw(ui,en,can_start&&!ordinary_start,&st.video_codec,st.stream_fps,st.bitrate_mbps,&mut self.contrast_percent);
                 let center_qp_start=self.tab==Tab::Optics&&crate::sdr_contrast_ui::draw_center_qp(ui,en,can_start&&!ordinary_start&&!contrast_start,&st.video_codec,st.stream_fps,st.bitrate_mbps);
-                if ordinary_start||contrast_start||center_qp_start {
+                let direct_start=st.lan_selection&&ui.add_enabled(can_start&&!ordinary_start&&!contrast_start&&!center_qp_start
+                    && destination.as_ref().is_some_and(|(serial,ip)|serial.is_none()&&ip.as_deref().is_some_and(|s|s.parse::<Ipv4Addr>().is_ok_and(|v|v.is_private())))
+                    &&audio_effective.selection==audio_ui::Selection::default(),
+                    egui::Button::new(Text::StartDirectLan.get(en))).on_hover_text(Text::StartDirectLanHelp.get(en)).clicked();
+                if ordinary_start||contrast_start||center_qp_start||direct_start {
                     if let Some((serial, ip)) = destination {
                         self.cancel_stick();
                         // The normal launcher reads this file, not the staged
                         // widget values. Never start it with a stale profile.
                         let manual_wifi_start=serial.is_none() && ip.is_some() && st.serial.is_empty();
-                        let audio_clock=self.take_audio_clock_for_start(&serial,&ip,&audio_effective.selection);
-                        self.queue_start_save(&st.video_codec,st.bitrate_mbps,st.stream_fps,PendingStartSave{serial,ip,audio:audio_effective.selection.clone(),manual_wifi_start,audio_clock,contrast_percent:if contrast_start{self.contrast_percent}else{0},center_qp:center_qp_start});
+                        let audio_clock=if direct_start{None}else{self.take_audio_clock_for_start(&serial,&ip,&audio_effective.selection)};
+                        self.queue_start_save(&st.video_codec,st.bitrate_mbps,st.stream_fps,PendingStartSave{serial,ip,audio:audio_effective.selection.clone(),manual_wifi_start,audio_clock,contrast_percent:if contrast_start{self.contrast_percent}else{0},center_qp:center_qp_start,direct_lan:direct_start});
                     }
                 }
                 if let Some((percent,sent))=self.owned_stages.as_ref().and_then(stage_telemetry::Session::contrast_snapshot){
@@ -5144,6 +5175,17 @@ impl VRFusionApp {
                             let allowed=self.floor_fit_manual_allowed(ctx,closing,update_busy);
                             let floor=self.floor_fit_manual.result().and_then(Result::ok);
                             floor_gravity_manual_ui::draw(ui,en,&mut self.floor_gravity_manual,allowed,floor);
+                        });
+                        Self::card(ui,Text::SoleReferenceTitle.get(en),|ui|{
+                            Self::help(ui,Text::SoleReferenceHint.get(en));
+                            if let Some(window)=st.driver_sample.and_then(|sample|sample.sole_reference(now)){
+                                ui.weak(format!("{}: {} · {:.2} s · {}: {} ms",Text::DepthStabilitySamples.get(en),window.count,f64::from(window.span_ms)/1000.,Text::DepthStabilityAge.get(en),window.age_ms));
+                                ui.label(format!("{}: {} / {} mm",Text::SoleReferenceDepth.get(en),window.depth_mm[0],window.depth_mm[1]));
+                                let names=if en{["Left ankle","Right ankle","Left foot","Right foot"]}else{["Левый голеностоп","Правый голеностоп","Левая стопа","Правая стопа"]};
+                                egui::Grid::new("raw_sole_reference").num_columns(2).spacing(egui::vec2(12.,3.)).show(ui,|ui|{
+                                    for (name,(mean,lo,hi)) in names.into_iter().zip(window.heights){ui.label(name);ui.monospace(format!("{mean:+} mm · [{lo:+}, {hi:+}]"));ui.end_row();}
+                                });
+                            }else{ui.weak(Text::SoleReferenceUnavailable.get(en));}
                         });
                         Self::card(ui,Text::SoleFitManualTitle.get(en),|ui|{
                             let allowed=self.floor_fit_manual_allowed(ctx,closing,update_busy);
@@ -7686,6 +7728,7 @@ mod tests {
             adb_auto: None,
             lan_scan: None,
             lan_phones: Vec::new(),
+            lan_results_until: None,
             lan_scanned: false,
             lan_error: None,
             lan_verify_until: None,
@@ -7912,7 +7955,7 @@ mod tests {
             st.video_codec="h264".into(); st.bitrate_mbps=25; st.stream_fps=60.0;
         }
         app.config_writer=Some(ConfigWriter::new(app.root_dir.clone()).unwrap());
-        let intent=||PendingStartSave{serial:None,ip:None,audio:audio_ui::Selection::default(),manual_wifi_start:false,audio_clock:None,contrast_percent:0,center_qp:false};
+        let intent=||PendingStartSave{serial:None,ip:None,audio:audio_ui::Selection::default(),manual_wifi_start:false,audio_clock:None,contrast_percent:0,center_qp:false,direct_lan:false};
         app.queue_start_save("h264",25,60.0,intent());
         assert!(app.pending_start_save.is_some());
         app.config_writer.as_mut().unwrap().finish(); // wait only in test; no launcher
@@ -8149,6 +8192,7 @@ mod tests {
                 (Code::AdbSelectionAmbiguous,Text::TroubleshootingAdbAmbiguousObserved,Text::TroubleshootingAdbAmbiguousUnknown,Text::TroubleshootingAdbAmbiguousCheck),
                 (Code::WindowsSleepBias,Text::TroubleshootingSleepBiasObserved,Text::TroubleshootingSleepBiasUnknown,Text::TroubleshootingSleepBiasCheck),
                 (Code::WindowsPowerClockUnknown,Text::TroubleshootingPowerClockObserved,Text::TroubleshootingPowerClockUnknown,Text::TroubleshootingPowerClockCheck),
+                (Code::DirectLanUnavailable,Text::TroubleshootingDirectLanObserved,Text::TroubleshootingDirectLanUnknown,Text::TroubleshootingDirectLanCheck),
                 (Code::VideoPeerReadyRejected,Text::TroubleshootingPeerRejectedObserved,Text::TroubleshootingPeerRejectedUnknown,Text::TroubleshootingPeerRejectedCheck),
                 (Code::VideoPeerReadyTimeout,Text::TroubleshootingPeerTimeoutObserved,Text::TroubleshootingPeerTimeoutUnknown,Text::TroubleshootingPeerTimeoutCheck),
             ]{
@@ -8343,6 +8387,20 @@ mod tests {
     }
 
     #[test]
+    fn lan_selection_rejects_stale_and_ambiguous_discovery_rows(){
+        let root=Path::new("synthetic-lan-selection-no-writes");
+        let mut app=offline_test_app(root);app.preview=false;
+        assert!(!app.selection_locked(&lock_unpoisoned(&app.state),Instant::now()));
+        let phone=lan_discovery::Phone{ip:"192.168.4.5".parse().unwrap(),name:"synthetic".into(),width:1080,height:2400,max_hz_milli:60000,tracking:false,caps:3,route_ambiguous:false};
+        let old=app.adb_target.clone();
+        app.lan_phones=vec![phone.clone()];app.lan_results_until=Some(Instant::now());
+        app.select_discovered_phone(&phone);assert_eq!(app.adb_target,old);
+        app.lan_results_until=Some(Instant::now()+Duration::from_secs(30));app.lan_phones[0].route_ambiguous=true;
+        app.select_discovered_phone(&phone);assert_eq!(app.adb_target,old);
+        let ambiguous=app.lan_phones[0].clone();app.select_discovered_phone(&ambiguous);assert_eq!(app.adb_target,old);
+        assert!(!root.exists());
+    }
+    #[test]
     fn portable_recipe_loads_only_current_draft_and_drops_queued_commands(){
         let root=Path::new("synthetic-recipe-no-writes");let mut app=offline_test_app(root);app.preview=false;app.tab=Tab::Optics;
         let now=Instant::now();let pair=profile_store::Pair::new("00000000-0000-4000-8000-000000000033","pair").unwrap();
@@ -8357,6 +8415,17 @@ mod tests {
         assert_eq!(after.ipd_mm_x10,711);assert_eq!(after.y,-99);assert_eq!(after.flip,before.flip);assert_eq!(after.roll,before.roll);
         assert!(state_optics(&lock_unpoisoned(&app.state))==after&&app.optics_pending.slots.iter().all(Option::is_none));
         assert!(app.legacy_optics==before&&!app.ui_cfg_dirty&&!app.stream_cfg_dirty&&!root.exists());
+        // The rounded draft representation is unchanged, but the omitted
+        // PC-only field must not be re-quantized by an Android recipe.
+        st.ipd_mm=71.123;lock_unpoisoned(&app.state).ipd_mm=st.ipd_mm;
+        assert!(app.profile_recipe.open(&permit,now));app.profile_recipe.text="VRFUSION-DISPLAY-1:120,25,4,125".into();app.profile_recipe.prepare(&permit,after,now);
+        let confirm=app.profile_recipe.confirm(&permit,after,now).unwrap();
+        assert!(app.accept_portable_recipe(&mut st,confirm));
+        let local=state_optics(&st);
+        assert!(local==profile_store::Optics{scale_x100:120,y:25,divider:4,hud_x100:125,..after});
+        assert_eq!(st.ipd_mm,71.123);assert_eq!(lock_unpoisoned(&app.state).ipd_mm,71.123);
+        assert!(state_optics(&lock_unpoisoned(&app.state))==local&&app.legacy_optics==before&&!app.ui_cfg_dirty&&!app.stream_cfg_dirty&&!root.exists());
+        let after=local;
         assert!(app.profile_recipe.open(&permit,now));app.profile_recipe.text=profile_recipe::encode(before).unwrap();app.profile_recipe.prepare(&permit,after,now);
         let stale=app.profile_recipe.confirm(&permit,after,now).unwrap();lock_unpoisoned(&app.state).offset_y+=1;
         assert!(!app.accept_portable_recipe(&mut st,stale)&&state_optics(&st)==after);
@@ -8621,6 +8690,7 @@ mod tests {
                 audio_clock: None,
                 contrast_percent:0,
                 center_qp:false,
+                direct_lan:false,
             }));
             let _ = paint_frame(&mut app, true);
             assert!(cancel.load(Ordering::Acquire));

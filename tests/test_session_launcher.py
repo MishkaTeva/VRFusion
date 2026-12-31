@@ -896,6 +896,54 @@ if($script:lease.LastAck -ne 0 -or $script:calls -ne 1){throw 'cancelled renewal
         result=subprocess.run([PWSH,"-NoProfile","-ExecutionPolicy","Bypass","-File",str(script),str(self.launcher)],capture_output=True,text=True,timeout=15)
         self.assertEqual(result.returncode,0,(result.stdout,result.stderr))
 
+    def test_direct_lan_exact_start_validation_and_no_adb_branch(self):
+        script=self.root / "direct-lan-pure.ps1"
+        script.write_text(r"""
+param([string]$Launcher,[string]$TempRoot)
+$ErrorActionPreference='Stop'
+$tokens=$null;$errors=$null
+$ast=[System.Management.Automation.Language.Parser]::ParseFile($Launcher,[ref]$tokens,[ref]$errors)
+if($errors){throw 'launcher parse error'}
+foreach($n in $ast.FindAll({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in @('Confirm-IPv4','Test-DirectLanRequest')},$true)) {
+    . ([scriptblock]::Create($n.Extent.Text))
+}
+foreach($ip in @('10.0.0.2','172.16.0.2','192.168.4.5')) {
+    if(!(Test-DirectLanRequest $ip '' $false $false)){throw 'private IP refused'}
+}
+foreach($ip in @('192.0.2.5','127.0.0.1','172.32.0.2','192.168.04.1','192.168.4.5 ','0.0.0.0','::1')) {
+    if(Test-DirectLanRequest $ip '' $false $false){throw 'invalid IP accepted'}
+}
+if((Test-DirectLanRequest '192.168.4.5' 'USB' $false $false) -or
+   (Test-DirectLanRequest '192.168.4.5' '' $true $false) -or
+   (Test-DirectLanRequest '192.168.4.5' '' $false $true)){throw 'contradictory mode accepted'}
+$root=$TempRoot
+$adb=Join-Path $root 'fake-adb.exe';[IO.File]::WriteAllText($adb,'never executable')
+$script:adbCalls=0
+function Get-AdbDevices {param($Path);$script:adbCalls++;return 'fixture'}
+$hasAdbAst=@($ast.FindAll({param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -eq '$hasAdb'},$true))
+$devicesAst=@($ast.FindAll({param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -eq '$devices' -and $n.Right.Extent.Text -like '*if ($hasAdb)*'},$true))
+if($hasAdbAst.Count -ne 1 -or $devicesAst.Count -ne 1){throw 'unexpected launcher branch'}
+$DirectLan=$true
+. ([scriptblock]::Create($hasAdbAst[0].Extent.Text))
+. ([scriptblock]::Create($devicesAst[0].Extent.Text))
+if($hasAdb -or $script:adbCalls -ne 0 -or @($devices).Count -ne 0){throw 'direct LAN attempted ADB'}
+$DirectLan=$false
+. ([scriptblock]::Create($hasAdbAst[0].Extent.Text))
+. ([scriptblock]::Create($devicesAst[0].Extent.Text))
+if(!$hasAdb -or $script:adbCalls -ne 1 -or $devices -ne 'fixture'){throw 'ordinary ADB path changed'}
+$blocks=@($ast.FindAll({param($n) $n -is [System.Management.Automation.Language.IfStatementAst] -and $n.Extent.Text -match '\Aif \(\$DirectLan\) \{\s*try \{\s*\$routeSource=Get-DirectLanRouteSource'},$true))
+if($blocks.Count -ne 1){throw 'missing direct route recheck'}
+$DirectLan=$true;$PhoneAddress='192.168.4.5';$script:source='192.168.4.2';$PcAddress=$script:source
+function Get-DirectLanRouteSource([string]$Address){return $script:source}
+. ([scriptblock]::Create($blocks[0].Extent.Text))
+if($PcAddress -ne '192.168.4.2'){throw 'valid source lost'}
+$PcAddress='192.168.4.3';$script:uiDiagnosticCode=0;$rejected=$false
+try{. ([scriptblock]::Create($blocks[0].Extent.Text))}catch{$rejected=$true}
+if(!$rejected -or $script:uiDiagnosticCode -ne 114){throw 'changed route not rejected'}
+""",encoding="utf-8")
+        result=subprocess.run([PWSH,"-NoProfile","-ExecutionPolicy","Bypass","-File",str(script),str(self.launcher),str(self.root)],capture_output=True,text=True,timeout=15)
+        self.assertEqual(result.returncode,0,(result.stdout,result.stderr))
+
     def test_strict_ipv4_bitrate_and_planned_stop_heartbeats(self):
         script=self.root / "round2-pure.ps1"
         script.write_text(r"""

@@ -9,6 +9,7 @@ use std::{
 
 const PORT: u16 = 9553;
 const TIMEOUT: Duration = Duration::from_millis(1200);
+const RESULT_LEASE: Duration = Duration::from_secs(30);
 const MAX_INTERFACES: usize = 8;
 const MAX_PHONES: usize = 64;
 const MAX_REPLY: usize = 192;
@@ -23,6 +24,8 @@ pub(crate) struct Phone {
     pub(crate) tracking: bool,
     /// Discovery capabilities are informational, never the codec eligibility gate.
     pub(crate) caps: u8,
+    // A private address alone cannot select a physical path if local routes overlap.
+    pub(crate) route_ambiguous: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -31,6 +34,7 @@ struct Interface {
     network: Ipv4Addr,
     broadcast: Ipv4Addr,
     mask: u32,
+    interface_index: u32,
 }
 
 impl Interface {
@@ -44,12 +48,40 @@ impl Interface {
         if !network.is_private() || !broadcast.is_private() || ip == network || ip == broadcast {
             return None;
         }
-        Some(Self { ip, network, broadcast, mask })
+        Some(Self { ip, network, broadcast, mask, interface_index: 0 })
     }
 
     fn accepts(self, source: Ipv4Addr) -> bool {
         source.is_private() && source != self.ip && source != self.network && source != self.broadcast
             && (u32::from(source) & self.mask) == u32::from(self.network)
+    }
+}
+
+// Fail closed for overlapping on-link physical IPv4 prefixes, even if the
+// longest prefix or the first response would otherwise produce a choice.
+fn unique_interface(interfaces: &[Interface], selected: Ipv4Addr) -> Option<Interface> {
+    // A selected address assigned locally is never a remote phone.
+    if interfaces.iter().any(|i|i.ip==selected||i.network==selected||i.broadcast==selected){return None;}
+    let mut matching=interfaces.iter().copied().filter(|i|i.accepts(selected));
+    let chosen=matching.next()?;
+    if matching.any(|i|i!=chosen)||interfaces.iter().any(|i|i.ip==chosen.ip&&*i!=chosen) {return None;}
+    Some(chosen)
+}
+
+pub(crate) fn result_selectable(phone:&Phone, known:&[Phone], expires:Option<Instant>, now:Instant)->bool{
+    expires.is_some_and(|until|now<until)&&!phone.route_ambiguous&&phone.ip.is_private()
+        &&known.iter().any(|candidate|candidate==phone)
+}
+
+/// Endpoint-specific local route evidence for an explicit LAN-only Start.
+/// UDP connect selects a source address without sending a datagram.
+pub(crate) fn direct_lan_source(selected:Ipv4Addr)->Option<Ipv4Addr>{
+    let chosen=unique_interface(&physical_private_interfaces(),selected)?;
+    let socket=UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED,0)).ok()?;
+    socket.connect(SocketAddrV4::new(selected,9550)).ok()?;
+    match socket.local_addr().ok()?{
+        SocketAddr::V4(source) if *source.ip()==chosen.ip=>Some(chosen.ip),
+        _=>None,
     }
 }
 
@@ -114,7 +146,7 @@ fn parse_reply(data: &[u8], source: SocketAddr, interface: Interface, nonce: &st
     let tracking = match fields.next()? { "0" => false, "1" => true, _ => return None };
     let caps = decimal(fields.next()?, 127)? as u8;
     if fields.next().is_some() { return None; }
-    Some(Phone { ip, name, width, height, max_hz_milli, tracking, caps })
+    Some(Phone { ip, name, width, height, max_hz_milli, tracking, caps, route_ambiguous:false })
 }
 
 const MAX_CAPS_REPLY: usize = 2048;
@@ -146,8 +178,7 @@ fn parse_caps_reply(data: &[u8], source: SocketAddr, selected: Ipv4Addr, nonce: 
 /// The selected private IPv4 address is the only destination; no broadcast,
 /// ADB, service start, or request to any other phone. Nonce is fresh each poll.
 pub(crate) fn query_selected_caps(selected: Ipv4Addr) -> Option<String> {
-    let interface = physical_private_interfaces().into_iter().filter(|i| i.accepts(selected))
-        .max_by_key(|i| i.mask.count_ones())?;
+    let interface = unique_interface(&physical_private_interfaces(),selected)?;
     let nonce = random_nonce()?;
     let address = SocketAddrV4::new(selected, PORT);
     let socket = UdpSocket::bind(SocketAddrV4::new(interface.ip, 0)).ok()?;
@@ -167,29 +198,37 @@ pub(crate) fn query_selected_caps(selected: Ipv4Addr) -> Option<String> {
 }
 
 fn insert_phone(phones: &mut BTreeMap<Ipv4Addr, Phone>, phone: Phone) {
-    // Stable first valid response per actual UDP source. An attacker cannot
-    // change the row later by sending duplicate names or advertised IPs.
-    if phones.len() < MAX_PHONES { phones.entry(phone.ip).or_insert(phone); }
+    // Stable first metadata per actual UDP source. A later ambiguous
+    // observation may only retire selection, including when the table is full.
+    if let Some(existing)=phones.get_mut(&phone.ip) {
+        existing.route_ambiguous|=phone.route_ambiguous;
+    } else if phones.len()<MAX_PHONES {
+        phones.insert(phone.ip,phone);
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ScanError { NoInterface, NoSocket, Unavailable, Cancelled }
+pub(crate) enum ScanError { NoInterface, NoSocket, Unavailable, Cancelled, Expired }
 
 pub(crate) struct Scan {
     cancelled: Arc<AtomicBool>,
     result: Receiver<Result<Vec<Phone>, ScanError>>,
+    expires: Instant,
 }
 
 impl Scan {
     pub(crate) fn start() -> Result<Self, ScanError> {
+        let expires=Instant::now()+RESULT_LEASE;
         let cancelled = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&cancelled);
         let (tx, result) = mpsc::sync_channel(1);
         thread::Builder::new().name("vrfusion-lan-discovery".into()).spawn(move || {
             let _ = tx.send(discover(&flag));
         }).map_err(|_| ScanError::Unavailable)?;
-        Ok(Self { cancelled, result })
+        Ok(Self { cancelled, result, expires })
     }
+
+    pub(crate) fn expires(&self)->Instant{self.expires}
 
     pub(crate) fn poll(&self) -> Option<Result<Vec<Phone>, ScanError>> {
         match self.result.try_recv() {
@@ -211,7 +250,7 @@ fn discover(cancelled: &AtomicBool) -> Result<Vec<Phone>, ScanError> {
     let nonce = random_nonce().ok_or(ScanError::Unavailable)?;
     let request = format!("VRFUSION_DISCOVER_V1 {nonce}");
     let mut sockets = Vec::new();
-    for interface in interfaces.into_iter().take(MAX_INTERFACES) {
+    for interface in interfaces.iter().copied().take(MAX_INTERFACES) {
         if cancelled.load(Ordering::Acquire) { return Err(ScanError::Cancelled); }
         let Ok(socket) = UdpSocket::bind(SocketAddrV4::new(interface.ip, 0)) else { continue; };
         if socket.set_broadcast(true).is_err() || socket.set_nonblocking(true).is_err() { continue; }
@@ -230,7 +269,11 @@ fn discover(cancelled: &AtomicBool) -> Result<Vec<Phone>, ScanError> {
             for _ in 0..16 {
                 match socket.recv_from(&mut buf) {
                     Ok((length, source)) => {
-                        if let Some(phone) = parse_reply(&buf[..length], source, *interface, &nonce) {
+                        if let Some(mut phone) = parse_reply(&buf[..length], source, *interface, &nonce) {
+                            // The interface snapshot is fixed for this scan. Classify
+                            // each admitted source only once, not every duplicate packet.
+                            if phones.contains_key(&phone.ip)||phones.len()>=MAX_PHONES{continue;}
+                            phone.route_ambiguous=unique_interface(&interfaces,phone.ip)!=Some(*interface);
                             insert_phone(&mut phones, phone);
                         }
                     }
@@ -295,10 +338,16 @@ fn physical_private_interfaces() -> Vec<Interface> {
             let sockaddr = unsafe { &*raw.cast::<SOCKADDR_IN>() };
             if sockaddr.sin_family != AF_INET { continue; }
             let ip = Ipv4Addr::from(unsafe { sockaddr.sin_addr.S_un.S_addr }.to_ne_bytes());
-            if let Some(interface) = Interface::new(ip, entry.OnLinkPrefixLength) { found.insert(interface); }
+            if let Some(mut interface) = Interface::new(ip, entry.OnLinkPrefixLength) {
+                interface.interface_index=row.InterfaceIndex;found.insert(interface);
+            }
         }
+        // Do not certify uniqueness from a truncated address enumeration.
+        if !address.is_null(){return Vec::new();}
     }
-    found.into_iter().take(MAX_INTERFACES).collect()
+    if !adapter.is_null(){return Vec::new();}
+    // Inspect the entire bounded enumeration for overlap; only broadcasts are capped.
+    found.into_iter().collect()
 }
 
 #[cfg(not(windows))]
@@ -366,6 +415,35 @@ mod tests {
         assert!(parse_caps_reply(format!("{good}=").as_bytes(),src,ip,NONCE).is_none());
         assert!(parse_caps_reply(&vec![b'A';MAX_CAPS_REPLY+1],src,ip,NONCE).is_none());
         assert!(parse_caps_reply(message("STAT:HDR_TYPES=;HDR10PLUS_AU=1;DOVI_P81_AU=1").as_bytes(),src,ip,NONCE).is_some());
+    }
+    #[test]
+    fn ambiguous_physical_routes_and_expired_rows_fail_closed(){
+        let a=interface();let selected="192.168.4.5".parse().unwrap();
+        let other=Interface::new("192.168.4.3".parse().unwrap(),24).unwrap();
+        let broad=Interface::new("192.168.10.2".parse().unwrap(),16).unwrap();
+        let unrelated=Interface::new("10.0.0.2".parse().unwrap(),24).unwrap();
+        let same_local_other_adapter=Interface{interface_index:2,..a};
+        assert_eq!(unique_interface(&[a,unrelated],selected),Some(a));
+        assert_eq!(unique_interface(&[a,other],selected),None);
+        assert_eq!(unique_interface(&[a,broad],selected),None);
+        assert_eq!(unique_interface(&[a,same_local_other_adapter],selected),None);
+        assert_eq!(unique_interface(&[unrelated],selected),None);
+        let local_conflict=Interface::new(selected,16).unwrap();
+        assert_eq!(unique_interface(&[a,local_conflict],selected),None);
+        let narrow=Interface::new("192.168.4.6".parse().unwrap(),30).unwrap();
+        assert_eq!(unique_interface(&[a,narrow],"192.168.4.7".parse().unwrap()),None);
+        let mut phone=parse(&reply("Zm9v","1080 2400 120000 0 3")).unwrap();
+        let known=vec![phone.clone()];let now=Instant::now();let expiry=now+RESULT_LEASE;
+        assert!(result_selectable(&phone,&known,Some(expiry),now));
+        assert!(!result_selectable(&phone,&known,Some(expiry),expiry));
+        assert!(!result_selectable(&phone,&known,None,now));
+        phone.route_ambiguous=true;
+        assert!(!result_selectable(&phone,&known,Some(expiry),now));
+        let mut found=BTreeMap::new();insert_phone(&mut found,known[0].clone());insert_phone(&mut found,phone.clone());
+        assert!(found[&phone.ip].route_ambiguous);
+        insert_phone(&mut found,known[0].clone());
+        assert!(found[&phone.ip].route_ambiguous);
+        assert!(!result_selectable(&known[0],&found.into_values().collect::<Vec<_>>(),Some(expiry),now));
     }
     #[test]
     fn zero_one_multiple_and_duplicate_sources() {

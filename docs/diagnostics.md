@@ -1848,3 +1848,56 @@ these four local preferences are changed on explicit Apply. PC IPD, neck
 and source shift, orientation, render-scale link, transport and tracking
 are not changed. The raw editor is cleared on review, cancellation, focus
 or lifecycle loss, not automatically read from clipboard or saved.
+
+The idle Android editor can explicitly copy its four local display values as
+an anonymous VRFUSION-DISPLAY-1 recipe. This clipboard action never reads the
+clipboard and does not change settings. The PC accepts both recipe types:
+the phone recipe leaves PC IPD, neck and source shift unchanged and labels
+them as not provided. Imported values still require separate draft loading
+and the existing profile approval. Android accepts either recipe type with
+the same idle, 30-second, explicit review/apply gate. No identity, route,
+orientation, or calibration accuracy is implied.
+
+After a successful explicit Android import, Undo last display import is
+available for up to 60 seconds in the same focused idle settings window,
+only if the four values and exact display/surface scope still match the
+imported state. It restores the prior four values with their original float
+precision and consumes its receipt before the write. A subsequent edit,
+other import, remote display setting command, scope/focus loss or expiry
+retires the receipt. No automatic restore, profile/network write or durable
+rollback history; normal settings persistence semantics remain unchanged.
+
+### B6 LAN selection freshness and overlapping local IPv4 networks
+Discovery rows are selectable only for 30 seconds from the request (not
+from delayed UI receipt), and expire when a session locks selection.
+If the reply address is locally assigned, a local network/broadcast address,
+or more than one eligible physical local IPv4 interface matches it, the row shows an ambiguity warning and
+cannot be selected.
+The explicit idle codec survey also refuses an ambiguous interface instead
+of choosing a longest prefix arbitrarily. This does not identify a physical
+phone, change routes, modify Firewall, or automatically clear a previously
+saved target. A fresh unambiguous search is still not authentication.
+
+The explicit **Start VR via LAN only** action (selected private LAN IP,
+phone audio off) keeps normal Start unchanged. The PC worker requires a
+unique physical on-link source matching OS UDP source selection without a
+datagram, then passes that source to the launcher. The launcher checks
+its local route again before any ADB operation, disables even ADB device
+enumeration and never falls back to ADB, wake/unlock or phone-service start.
+Start tracking manually on the selected phone. Code 114 means the local
+route could not be verified; remote reachability and phone identity remain
+unknown. This is a one-start option, not a persisted routing policy.
+
+### T4/R7 contextual raw ankle/foot clearance (local Control Center)
+While the already-active selected Kinect body has both ankles and feet tracked
+by the raw SDK, the driver derives their signed heights above that same raw
+frame's normalized SDK floor estimate, and leveled ankle depth. It uses no
+mirrored roles, avatar height, recenter offset, smoothing, new acquisition or
+settings write. A fixed rolling window requires 18 distinct frame receipts over
+at least 750 ms, up to 2 s; source/body/tilt changes, invalid reading, 150 ms
+gap, >8 cm raw joint motion or changing estimated plane restart the window.
+Only aggregate count/span/age, ankle depths and four height mean/ranges are
+reported locally; raw coordinates/IDs never leave the driver. UI expires recent
+reports at the conservative request-bound age of one second. This is a practical
+contextual reference when standing still, not independently measured floor,
+sole contact, physical accuracy or an automatic offset/calibration.

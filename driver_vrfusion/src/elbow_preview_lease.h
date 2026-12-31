@@ -1,7 +1,9 @@
 #pragma once
 #include "kinect_sensor_selection.h"
+#include <algorithm>
 #include <array>
 #include <charconv>
+#include <cstdint>
 #include <limits>
 
 namespace vrfusion {

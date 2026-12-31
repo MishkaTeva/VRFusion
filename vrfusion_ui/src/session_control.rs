@@ -80,7 +80,7 @@ pub fn run_with_audio(
     phone_address: Option<String>,
     audio: AudioSelection,
 ) -> Receiver<Outcome> {
-    run_with_audio_timeout(root, operation, adb_serial, phone_address, audio, wait_limit(operation),None,false,0,false)
+    run_with_audio_timeout(root, operation, adb_serial, phone_address, audio, wait_limit(operation),None,false,0,false,false)
 }
 
 #[cfg(test)]
@@ -91,7 +91,7 @@ fn run_with_timeout(
     phone_address: Option<String>,
     timeout: Duration,
 ) -> Receiver<Outcome> {
-    run_with_audio_timeout(root, operation, adb_serial, phone_address, AudioSelection::default(), timeout,None,false,0,false)
+    run_with_audio_timeout(root, operation, adb_serial, phone_address, AudioSelection::default(), timeout,None,false,0,false,false)
 }
 
 pub fn run_owned_start(root:PathBuf,adb_serial:Option<String>,phone_address:Option<String>,audio:AudioSelection,
@@ -108,7 +108,12 @@ pub fn run_owned_start_with_audio_clock(root:PathBuf,adb_serial:Option<String>,p
 
 pub fn run_owned_start_with_experiments(root:PathBuf,adb_serial:Option<String>,phone_address:Option<String>,
     audio:AudioSelection,stages:stage_telemetry::Session,request_audio_clock:bool,contrast_percent:u8,center_qp:bool)->Receiver<Outcome>{
-    run_with_audio_timeout(root,Operation::Start,adb_serial,phone_address,audio,START_WAIT_LIMIT,Some(stages),request_audio_clock,contrast_percent,center_qp)
+    run_owned_start_with_mode(root,adb_serial,phone_address,audio,stages,request_audio_clock,contrast_percent,center_qp,false)
+}
+
+pub fn run_owned_start_with_mode(root:PathBuf,adb_serial:Option<String>,phone_address:Option<String>,
+    audio:AudioSelection,stages:stage_telemetry::Session,request_audio_clock:bool,contrast_percent:u8,center_qp:bool,direct_lan:bool)->Receiver<Outcome>{
+    run_with_audio_timeout(root,Operation::Start,adb_serial,phone_address,audio,START_WAIT_LIMIT,Some(stages),request_audio_clock,contrast_percent,center_qp,direct_lan)
 }
 
 fn run_with_audio_timeout(
@@ -122,8 +127,9 @@ fn run_with_audio_timeout(
     request_audio_clock:bool,
     contrast_percent:u8,
     center_qp:bool,
+    direct_lan:bool,
 ) -> Receiver<Outcome> {
-    run_with_audio_timeout_with_nonce(root,operation,adb_serial,phone_address,audio,timeout,stages,request_audio_clock,contrast_percent,center_qp,diagnostic_nonce)
+    run_with_audio_timeout_with_nonce(root,operation,adb_serial,phone_address,audio,timeout,stages,request_audio_clock,contrast_percent,center_qp,direct_lan,diagnostic_nonce)
 }
 
 fn run_with_audio_timeout_with_nonce(
@@ -137,6 +143,7 @@ fn run_with_audio_timeout_with_nonce(
     request_audio_clock:bool,
     contrast_percent:u8,
     center_qp:bool,
+    direct_lan:bool,
     make_nonce:impl FnOnce()->Option<String>+Send+'static,
 ) -> Receiver<Outcome> {
     let (tx, rx) = mpsc::channel();
@@ -148,6 +155,21 @@ fn run_with_audio_timeout_with_nonce(
             // Only our explicit argument validator, not arbitrary OS InvalidInput,
             // authorizes the canonical INVALID_INPUT code.
             let invalid=invalid_start(operation,adb_serial.as_deref(),phone_address.as_deref(),&audio)||!valid_contrast_request(operation,contrast_percent)||!valid_center_qp_request(operation,contrast_percent,center_qp);
+            let direct_valid=valid_direct_lan(operation,adb_serial.as_deref(),phone_address.as_deref(),&audio,request_audio_clock,contrast_percent,center_qp,direct_lan);
+            let direct_source=if direct_lan{
+                if !direct_valid{
+                    if let Some(stages)=stages{stages.retire_audio_clock();}
+                    let mut failure=outcome(operation,Status::Failed,"Invalid LAN-only request".into());
+                    failure.diagnostic=Some(Code::InvalidInput);let _=tx.send(failure);return;
+                }
+                let selected=phone_address.as_deref().and_then(|s|s.parse().ok()).unwrap();
+                let Some(source)=crate::lan_discovery::direct_lan_source(selected) else{
+                    if let Some(stages)=stages{stages.retire_audio_clock();}
+                    let mut failure=outcome(operation,Status::Failed,"LAN-only local route could not be verified".into());
+                    failure.diagnostic=Some(Code::DirectLanUnavailable);let _=tx.send(failure);return;
+                };
+                Some(source)
+            }else{None};
             let nonce=(operation==Operation::Start).then(make_nonce).flatten();
             let request_audio_clock=request_audio_clock && operation==Operation::Start && stages.is_some()
                 && nonce.is_some()&&capture_clock_playback_only(&audio);
@@ -159,7 +181,7 @@ fn run_with_audio_timeout_with_nonce(
                 &audio,
                 nonce.as_deref(),
                 if request_audio_clock{stages.as_ref()}else{None},
-                contrast_percent,center_qp,
+                contrast_percent,center_qp,direct_source,
             );
             match result {
                 Ok((child,clock_requested)) => supervise(child, operation, timeout, tx,stages,nonce,clock_requested,contrast_percent),
@@ -192,6 +214,13 @@ fn valid_contrast_request(operation:Operation,percent:u8)->bool{
     percent==0||(operation==Operation::Start&&(1..=40).contains(&percent))
 }
 
+fn valid_direct_lan(operation:Operation,adb_serial:Option<&str>,phone_address:Option<&str>,audio:&AudioSelection,
+    clock:bool,contrast:u8,qp:bool,direct:bool)->bool{
+    !direct||(operation==Operation::Start&&adb_serial.is_none_or(str::is_empty)&&!clock&&contrast==0&&!qp
+        &&*audio==AudioSelection::default()
+        &&phone_address.is_some_and(|s|s.parse::<std::net::Ipv4Addr>().is_ok_and(|ip|ip.is_private()&&ip.to_string()==s)))
+}
+
 fn valid_center_qp_request(operation:Operation,percent:u8,center_qp:bool)->bool{
     !center_qp||(operation==Operation::Start&&percent==0)
 }
@@ -206,7 +235,12 @@ fn launch(
     audio_clock_owner:Option<&stage_telemetry::Session>,
     contrast_percent:u8,
     center_qp:bool,
+    direct_source:Option<std::net::Ipv4Addr>,
 ) -> std::io::Result<(Child,bool)> {
+    if !valid_direct_lan(operation,adb_serial,phone_address,audio,audio_clock_owner.is_some(),contrast_percent,center_qp,direct_source.is_some())
+        ||direct_source.is_some_and(|source|!source.is_private()||phone_address==Some(source.to_string().as_str())){
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput,"Invalid LAN-only route request"));
+    }
     if !valid_contrast_request(operation,contrast_percent)||!valid_center_qp_request(operation,contrast_percent,center_qp){
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput,"Invalid experimental SDR contrast request"));
     }
@@ -252,6 +286,7 @@ fn launch(
             command
                 .env_remove("VRFUSION_ADB_SERIAL")
                 .env_remove("VRFUSION_PHONE_IP");
+            if let Some(source)=direct_source{command.arg("-DirectLan").arg("-PcAddress").arg(source.to_string());}
             if let Some(serial) = adb_serial.filter(|s| !s.is_empty()) {
                 command.arg("-AdbSerial").arg(serial);
             }
@@ -1046,7 +1081,7 @@ exit 0
             format!("{valid}{}\n","x".repeat(LOG_LIMIT)),
             format!("VRFUSION_DIAG_V1 {nonce} START 107\u{fffd}\n"),
         ]{assert_eq!(check(bad.as_bytes(),true,Some(7),true),None);}
-        for (id,code) in [("100",Code::AckTimeout),("110",Code::AdbSelectedUnavailable),("111",Code::AdbSelectionAmbiguous),("202",Code::DeviceRemoved),("112",Code::WindowsSleepBias),("113",Code::WindowsPowerClockUnknown),("206",Code::VideoPeerReadyRejected),("207",Code::VideoPeerReadyTimeout)]{
+        for (id,code) in [("100",Code::AckTimeout),("110",Code::AdbSelectedUnavailable),("111",Code::AdbSelectionAmbiguous),("202",Code::DeviceRemoved),("112",Code::WindowsSleepBias),("113",Code::WindowsPowerClockUnknown),("114",Code::DirectLanUnavailable),("206",Code::VideoPeerReadyRejected),("207",Code::VideoPeerReadyTimeout)]{
             let line=format!("VRFUSION_DIAG_V1 {nonce} START {id}\n");
             assert_eq!(check(line.as_bytes(),true,Some(2),true),Some(code));
         }
@@ -1257,7 +1292,7 @@ exit 0
             let stub=Stub::new(body);
             let stages=owned.then(stage_telemetry::Session::default);
             if retired{stages.as_ref().unwrap().retire_audio_clock();}
-            let rx=run_with_audio_timeout_with_nonce(stub.0.clone(),op,None,None,audio,wait_limit(op),stages.clone(),true,0,false,move||rng_ok.then(||NONCE.into()));
+            let rx=run_with_audio_timeout_with_nonce(stub.0.clone(),op,None,None,audio,wait_limit(op),stages.clone(),true,0,false,false,move||rng_ok.then(||NONCE.into()));
             let outcome=rx.recv_timeout(Duration::from_secs(15)).unwrap();
             assert_eq!(outcome.status,if op==Operation::Stop{Status::Stopped}else{Status::Started});
             assert_eq!(fs::read_to_string(stub.0.join("flag")).unwrap(),"0");
@@ -1372,6 +1407,26 @@ exit 0
     }
 
     #[test]
+    fn direct_lan_start_is_explicit_and_never_uses_adb_or_audio(){
+        let body=r#"
+param([switch]$DirectLan,[string]$PcAddress,[string]$PhoneAddress,[string]$AdbSerial)
+[IO.File]::WriteAllText((Join-Path $PSScriptRoot 'mode'),"$DirectLan|$PcAddress|$PhoneAddress|$AdbSerial")
+exit 0
+"#;
+        let stub=Stub::new(body);
+        let source="192.168.4.2".parse().unwrap();
+        let audio=AudioSelection::default();
+        let (mut child,clock)=launch(&stub.0,Operation::Start,None,Some("192.168.4.5"),&audio,None,None,0,false,Some(source)).unwrap();
+        assert!(!clock&&child.wait().unwrap().success());
+        assert_eq!(fs::read_to_string(stub.0.join("mode")).unwrap(),"True|192.168.4.2|192.168.4.5|");
+        for (op,serial,ip) in [(Operation::Stop,None,Some("192.168.4.5")),(Operation::Start,Some("USB"),Some("192.168.4.5")),
+            (Operation::Start,None,Some("192.0.2.5")),(Operation::Start,None,None),(Operation::Start,None,Some("192.168.4.2"))]{
+            assert!(launch(&stub.0,op,serial,ip,&audio,None,None,0,false,Some(source)).is_err());
+        }
+        let audio=AudioSelection{playback_endpoint:Some("fixture".into()),mic:false,mic_render_endpoint:None};
+        assert!(launch(&stub.0,Operation::Start,None,Some("192.168.4.5"),&audio,None,None,0,false,Some(source)).is_err());
+    }
+    #[test]
     fn center_qp_launch_is_exclusive_and_explicit(){
         let body=r#"
 param([switch]$Stop,[switch]$ExperimentalCenterQp,[int]$ExperimentalSdrContrastPercent=0)
@@ -1381,7 +1436,7 @@ exit 0
 "#;
         for (op,pct,qp,ok) in [(Operation::Start,0,true,true),(Operation::Start,0,false,true),(Operation::Stop,0,true,false),(Operation::Start,20,true,false)]{
             let stub=Stub::new(body);
-            let rx=run_with_audio_timeout(stub.0.clone(),op,None,None,AudioSelection::default(),wait_limit(op),None,false,pct,qp);
+            let rx=run_with_audio_timeout(stub.0.clone(),op,None,None,AudioSelection::default(),wait_limit(op),None,false,pct,qp,false);
             let outcome=rx.recv_timeout(Duration::from_secs(15)).unwrap();
             if ok{assert_eq!(outcome.status,Status::Started);assert_eq!(fs::read_to_string(stub.0.join("qp")).unwrap(),if qp{"True"}else{"False"});}
             else{assert_eq!(outcome.status,Status::Failed);assert!(!stub.0.join("qp").exists());}
@@ -1398,7 +1453,7 @@ exit 0
 "#;
         for (op,percent,ok) in [(Operation::Start,20,true),(Operation::Start,0,true),(Operation::Stop,0,true),(Operation::Stop,20,false),(Operation::Start,41,false)]{
             let stub=Stub::new(body);
-            let result=run_with_audio_timeout(stub.0.clone(),op,None,None,AudioSelection::default(),wait_limit(op),None,false,percent,false);
+            let result=run_with_audio_timeout(stub.0.clone(),op,None,None,AudioSelection::default(),wait_limit(op),None,false,percent,false,false);
             let outcome=result.recv_timeout(Duration::from_secs(15)).unwrap();
             if ok{
                 assert_eq!(outcome.status,if op==Operation::Stop{Status::Stopped}else{Status::Started});
@@ -1418,7 +1473,7 @@ exit 0
         assert!(!deadline_exceeded(false, now, now + POLL));
         let stub = Stub::new("throw 'must not run'");
         for (serial, address) in [(Some("-Stop"), None), (None, Some("-Stop"))] {
-            let error = launch(&stub.0, Operation::Start, serial, address, &AudioSelection::default(),None,None,0,false).unwrap_err();
+            let error = launch(&stub.0, Operation::Start, serial, address, &AudioSelection::default(),None,None,0,false,None).unwrap_err();
             assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
         }
     }
