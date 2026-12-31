@@ -144,6 +144,7 @@ pub(crate) struct Capabilities {
     pub(crate) decoder_activity:Option<DecoderActivity>,
     extension_caps:Option<ExtensionCaps>,
     rotation_source:Option<RotationSourceSample>,
+    pub(crate) control_trip:Option<crate::phone_control_trip::Trip>,
     install_id:Option<InstallId>,
     pub(crate) display_millihz: Option<u64>,
     pub(crate) display_max_millihz: Option<u64>,
@@ -258,6 +259,7 @@ impl Capabilities {
             decoder_activity:None,
             extension_caps:None,
             rotation_source:None,
+            control_trip:None,
             install_id:None,
             display_millihz: parse_rate(disp_hz_raw),
             display_max_millihz: parse_rate(disp_max_hz_raw),
@@ -276,6 +278,11 @@ impl Capabilities {
         caps.extension_caps=ExtensionCaps::parse(text,request,received);
         caps.rotation_source=RotationSourceSample::parse(text,request,received);
         caps.install_id=caps.extension_caps.and_then(|extension|InstallId::parse(text,extension));
+        // Only a recognized modern negotiated GET_STAT, never discovery/legacy fallback.
+        // This duration uses the PC monotonic clock on both ends of the command.
+        if caps.extension_caps.is_some() && caps.hdr_types_known() && caps.main10_known(){
+            caps.control_trip=crate::phone_control_trip::Trip::new(request,received);
+        }
         Some(caps)
     }
 
@@ -576,10 +583,10 @@ impl Cache {
             if let Some(caps)=caps.as_ref().filter(|c| c.hdr_types_known() && c.main10_known()) {
                 let mut retained=caps.clone();
                 // A retained hardware survey is never proof of current negotiated intent or decoder activity.
-                retained.dovi_p81_requested=None; retained.dovi_p81_active=None;retained.decoder_activity=None;retained.extension_caps=None;retained.install_id=None;retained.rotation_source=None;
+                retained.dovi_p81_requested=None; retained.dovi_p81_active=None;retained.decoder_activity=None;retained.extension_caps=None;retained.install_id=None;retained.rotation_source=None;retained.control_trip=None;
                 self.last_verified=Some((at,retained));
             }
-            self.sample = caps.map(|mut caps| {if self.idle{caps.decoder_activity=None;caps.extension_caps=None;caps.install_id=None;caps.rotation_source=None;} (at, caps)});
+            self.sample = caps.map(|mut caps| {if self.idle{caps.decoder_activity=None;caps.extension_caps=None;caps.install_id=None;caps.rotation_source=None;caps.control_trip=None;} (at, caps)});
         }
     }
 
@@ -809,7 +816,7 @@ impl Probe {
         if !allow_poll {
             self.pause_transport();
             // Paused status is not evidence that local identity sharing remains enabled.
-            if let Some((_,caps))=&mut self.cache.sample { caps.install_id=None;caps.rotation_source=None; }
+            if let Some((_,caps))=&mut self.cache.sample { caps.install_id=None;caps.rotation_source=None;caps.control_trip=None; }
         }
         if let Some(rx) = &self.pending {
             match rx.try_recv() {
@@ -1752,6 +1759,36 @@ mod tests {
         assert_eq!(probe.cache.current(now).unwrap().rotation_source_at(now),None);
         probe.cache.select(Some(PhoneKey::Usb{serial:"SYNTHETIC_2".into()}));
         assert!(probe.cache.current(now).is_none());
+    }
+
+    #[test]
+    fn control_trip_is_modern_current_only_not_retained_or_idle(){
+        let t=Instant::now();let received=t+Duration::from_millis(10);
+        let text="STAT:HDR_TYPES=2;HEVC_MAIN10=1;EXT_CAPS_V1=7";
+        let caps=Capabilities::parse_modern(text,t,received).unwrap();
+        assert!(caps.control_trip.unwrap().current_after(received,t).is_some());
+        assert!(caps.control_trip.unwrap().current_after(received,t+Duration::from_millis(1)).is_none());
+        assert!(Capabilities::parse(text).unwrap().control_trip.is_none());
+        assert!(Capabilities::parse_modern("STAT:HDR_TYPES=2;HEVC_MAIN10=1",t,received).unwrap().control_trip.is_none());
+        assert!(Capabilities::parse_modern("STAT:HDR_TYPES=2;HEVC_MAIN10=1;EXT_CAPS_V1=7;EXT_CAPS_V1=7",t,received).unwrap().control_trip.is_none());
+        assert!(Capabilities::parse_modern(text,t,t+Duration::from_millis(351)).unwrap().control_trip.is_none());
+        let key=PhoneKey::Usb{serial:"SYNTHETIC_1".into()};let mut p=Probe::default();p.cache.select(Some(key.clone()));p.cache.update(key.clone(),received,Some(caps.clone()));
+        assert!(p.cache.current(received).unwrap().control_trip.is_some());assert!(p.cache.retained().unwrap().control_trip.is_none());
+        assert!(p.tick_controlled(Some(key.clone()),received,PathBuf::new(),false,false).unwrap().control_trip.is_none());
+        p.cache.idle=true;p.cache.update(key.clone(),received,Some(caps));assert!(p.cache.current(received).unwrap().control_trip.is_none());
+        p.cache.select(Some(PhoneKey::Usb{serial:"SYNTHETIC_OTHER".into()}));assert!(p.cache.current(received).is_none());
+    }
+
+    #[test]
+    fn actual_negotiated_get_stat_timing_no_extra_queries(){
+        let listener=std::net::TcpListener::bind("127.0.0.1:0").unwrap();let address=listener.local_addr().unwrap();
+        let worker=thread::spawn(move||{let(mut s,_)=listener.accept().unwrap();expect_command(&mut s,b"HELLO_V2\n");s.write_all(b"KEEPALIVE\n").unwrap();
+            for _ in 0..2{expect_command(&mut s,b"GET_STAT\n");s.write_all(b"STAT:HDR_TYPES=2;HEVC_MAIN10=1;EXT_CAPS_V1=7\n").unwrap();}
+            let mut end=[0u8;1];assert_eq!(s.read(&mut end).unwrap(),0);
+            let(mut legacy,_)=listener.accept().unwrap();expect_command(&mut legacy,b"GET_STAT\n");legacy.write_all(b"STAT:HDR_TYPES=2;HEVC_MAIN10=1;EXT_CAPS_V1=7\n").unwrap();});
+        let mut tcp=PhoneTcp::default();let before=Instant::now();let a=tcp.query(address,&ProbeCancel::default()).unwrap().control_trip.unwrap();
+        let b=tcp.query(address,&ProbeCancel::default()).unwrap().control_trip.unwrap();assert_ne!(a,b);assert!(a.current_after(Instant::now(),before).is_some());assert!(b.current_after(Instant::now(),before).is_some());
+        tcp.reset();assert!(query_tcp(address).unwrap().control_trip.is_none());worker.join().unwrap();
     }
 
     #[test]

@@ -33,6 +33,7 @@ mod telemetry;
 mod depth_quality;
 mod telemetry_udp;
 mod phone_hdr;
+mod phone_control_trip;
 mod profile_identity;
 mod profile_store;
 mod profile_session;
@@ -68,6 +69,7 @@ mod pad_route;
 mod stick_calibration;
 mod stage_telemetry;
 mod adaptive_advice;
+mod present_cadence;
 mod decoder_activity;
 mod diagnostic;
 mod diagnostic_snapshot;
@@ -1189,6 +1191,8 @@ struct VRFusionApp {
     owned_decoder:Option<decoder_activity::Owner<phone_hdr::PhoneKey>>,
     diagnostic_history:diagnostic_snapshot::PcHistory,
     adaptive_advice:adaptive_advice::Card,
+    present_cadence:present_cadence::Probe,
+    phone_control_trip:phone_control_trip::Panel,
     stopping: Option<Receiver<Outcome>>,
     session_outcome: Option<Outcome>,
     retry_stop_after_start: bool,
@@ -1369,6 +1373,8 @@ impl VRFusionApp {
             owned_decoder:None,
             diagnostic_history:diagnostic_snapshot::PcHistory::default(),
             adaptive_advice:adaptive_advice::Card::default(),
+            present_cadence:present_cadence::Probe::default(),
+            phone_control_trip:phone_control_trip::Panel::default(),
             stopping: None,
             session_outcome: None,
             retry_stop_after_start: false,
@@ -3544,7 +3550,10 @@ impl VRFusionApp {
         self.sole_fit_manual.reconcile(floor_allowed);
         self.twist_fit_manual.reconcile(floor_allowed);
         manual_measurements_ui::purge(&mut self.twist_fit_manual,ctx,twist_fit_manual_ui::id());floor_gravity_manual_ui::purge(&mut self.floor_gravity_manual,ctx);
-        if closing || self.preview || self.tab!=Tab::Dashboard { self.adaptive_advice.hide(); }
+        if closing || self.preview || self.tab!=Tab::Dashboard { self.adaptive_advice.hide();self.phone_control_trip.clear(); }
+        if !ctx.input(|i|i.focused){self.phone_control_trip.clear();}
+        let cadence_scope=if !closing&&self.tab==Tab::Dashboard&&ctx.input(|i|i.focused){self.appkey_scene_scope()}else{None};
+        self.present_cadence.reconcile(cadence_scope.as_ref(),now);
         let appkey_allowed=!closing&&!self.preview&&self.tab==Tab::Optics&&ctx.input(|i|i.focused)
             &&self.pending_start_save.is_none()&&self.starting.is_none()&&self.stopping.is_none()
             &&!self.retry_stop_after_start&&!self.update_probe.installing();
@@ -4059,6 +4068,15 @@ impl VRFusionApp {
                         Self::metric_card(ui,Text::AdviceTitle.get(en),|ui|{
                             let _=self.adaptive_advice.ui(ui,en,!self.preview&&!closing,
                                 self.owned_stages.as_ref(),route,native);
+                        });
+                        Self::metric_card(ui,Text::PresentCadenceTitle.get(en),|ui|{
+                            let scope=if !closing&&!update_busy&&ctx.input(|i|i.focused){self.appkey_scene_scope()}else{None};
+                            self.present_cadence.draw(ui,en,scope.as_ref());
+                        });
+                        Self::metric_card(ui,Text::PhoneTripTitle.get(en),|ui|{
+                            let scope=if !closing&&!update_busy&&ctx.input(|i|i.focused)&&rotation_floor.is_some(){self.appkey_scene_scope().filter(|s|s.revision==rotation_revision)}else{None};
+                            let at=Instant::now();let trip=rotation_floor.and_then(|floor|phone_caps.as_ref()?.control_trip?.current_after(at,floor));
+                            self.phone_control_trip.draw(ui,en,scope.as_ref(),phone_key.as_ref(),trip,at);
                         });
                         ui.add_space(6.0);
                         Self::responsive_columns(ui, page_width, 850.0, |ui, column| {
@@ -7629,6 +7647,8 @@ mod tests {
             owned_decoder:None,
             diagnostic_history:diagnostic_snapshot::PcHistory::default(),
             adaptive_advice:adaptive_advice::Card::default(),
+            present_cadence:present_cadence::Probe::default(),
+            phone_control_trip:phone_control_trip::Panel::default(),
             stopping: None,
             session_outcome: None,
             retry_stop_after_start: false,

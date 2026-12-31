@@ -1720,3 +1720,48 @@ calculation is revoked or refused. Manually entered separate directions can also
 be used. The result is a signed angle (inverted normals are not treated as aligned),
 with advisory 3° warning and 8° critical thresholds. No automatic calibration,
 physical safety claim, sensor sampling, storage, or output of raw vectors.
+
+### A6/B4 compositor callback cadence (Control Center)
+In Dashboard, with a current locally owned session and selected-phone binding,
+choose **Sample local callbacks**. The driver reports a bounded recent window of
+valid `IVRVirtualDisplay::Present` callback intervals (at least eight, at most
+128, at most two seconds), and counts consecutive callback-ID comparisons that
+repeat, jump, or reverse. Missing/zero frame IDs, truncated Present metadata,
+clock regression, long pause, generation or phone epoch change, inactive driver,
+or stale sample yield unknown rather than fabricated values. The one-shot receipt
+expires after two seconds or owner/route/focus loss. Counts are not dropped-frame
+counts, game FPS, rendered orientation, network or decoder health, measured
+panel VSync or motion-to-photon latency; current OpenVR PresentInfo contains
+backbuffer handle, VSync metadata and frame ID, not rendered pose. This diagnostic
+uses no renderer/encoder settings or sensor/device activation and does not change
+the frame delivery path.
+
+### A6/C1 selected-phone control response time (Control Center)
+In Dashboard, **Observe existing replies** watches the existing negotiated
+`GET_STAT` TCP command on the exact selected active phone route; it does not
+issue new queries or change transport. The local PC monotonic interval starts
+just before the command write and ends after the complete reply, excluding
+connection/HELLO setup but including phone command handling and all TCP/ADB
+transport time. Only a recognized modern negotiated reply with valid extension
+and core capability fields is eligible; legacy/UDP, retained/idle and failed
+or paused polls are not timing evidence. The selected-route label distinguishes
+direct TCP from TCP through ADB forwarding (not necessarily the video route).
+Up to eight unique fresh responses in the last ten seconds are shown, duplicate
+UI polls cannot add samples, a missing/stale response retires the displayed
+history, and selection/session/focus loss clears the observation. No IP, install
+ID or clock values are exported. This is measured control-command round trip,
+not network-only RTT, one-way latency, clock offset, VSync phase or photon delay.
+
+### C1 Android preferred frame timeline sample (API 33+)
+In visible unlocked idle Settings, explicitly sample 60 platform-preferred
+frame timelines. The Android framework's deadline and expected presentation
+values are in the `System.nanoTime` domain; the callback's local clock gives
+signed deadline headroom, with a separate elapsed-realtime deadline for sample
+lifetime. See [Android FrameTimeline API](https://developer.android.com/reference/android/view/Choreographer.FrameTimeline).
+The report shows minimum/median headroom, the count of callbacks at a non-positive
+headroom, and median predicted deadline-to-presentation interval. This is a
+software scheduling prediction, not actual missed frames, physical scanout,
+media/one-way latency or proof of rendering. Android 24–32 report unsupported;
+no changes to display mode, rendering, tracking or audio. A one-use callback
+registration ticket prevents stale callbacks from rearming after cancel, and
+results expire after ten seconds or visibility/idle-scope loss.

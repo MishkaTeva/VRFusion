@@ -2397,6 +2397,10 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         final Button vsyncRead, vsyncCancel;
         final TextView vsyncReport;
         private VsyncScope vsyncScope;
+        final Button timelineRead,timelineCancel;
+        final TextView timelineReport;
+        private TimelineScope timelineScope;
+        private long timelineFinishedAt=-1;
         final Button codecRead, codecCancel;
         final TextView codecReport;
         final Button codecDoctorRead,codecDoctorCancel;
@@ -2846,6 +2850,17 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             controls.addView(vsyncReport);
             vsyncRead.setOnClickListener(v -> beginVsync());
             vsyncCancel.setOnClickListener(v -> clearVsyncView());
+            timelineRead=createStyledButton(text(R.string.frame_timeline_start),UI_CARD);
+            timelineCancel=createStyledButton(text(R.string.vsync_callback_cancel),UI_CARD);
+            timelineReport=label(text(Build.VERSION.SDK_INT>=33?R.string.frame_timeline_idle:R.string.frame_timeline_unsupported),12,UI_MUTED,false);
+            timelineRead.setEnabled(false);timelineCancel.setEnabled(false);
+            LinearLayout timelineActions=row();
+            addWeighted(timelineActions,timelineRead,1f);addWeighted(timelineActions,timelineCancel,1f);
+            controls.addView(timelineActions);controls.addView(timelineReport);
+            addHint(controls,R.string.frame_timeline_hint);
+            timelineRead.setOnClickListener(v -> beginTimeline());
+            timelineCancel.setOnClickListener(v -> clearTimelineView());
+
 
             notice = label(text(R.string.ui_calibration_hint), 11, UI_MUTED, false);
             notice.setMaxLines(2);
@@ -3543,14 +3558,16 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
 
         // A visible, explicitly requested software callback sample only. No
         // physical scanout, display-mode changes, driver messages or persistence.
-        private boolean vsyncAllowed() {
+        private boolean vsyncAllowed() {return timingAllowed(vsyncRead);}
+        private boolean timelineAllowed() {return Build.VERSION.SDK_INT>=33&&timingAllowed(timelineRead);}
+        private boolean timingAllowed(View button) {
             Window window=dialog.getWindow();
             VideoWorker worker=videoWorker;
             return activeMainActivity==MainActivity.this && isAlive(MainActivity.this)
                     &&videoResumed&&settingsPanel==this&&settingsDialog==dialog&&dialog.isShowing()
                     &&window!=null&&window.getDecorView().getWindowVisibility()==View.VISIBLE
-                    &&window.getDecorView().hasWindowFocus()&&vsyncRead.isShown()
-                    &&vsyncRead.getGlobalVisibleRect(new android.graphics.Rect())
+                    &&window.getDecorView().hasWindowFocus()&&button.isShown()
+                    &&button.getGlobalVisibleRect(new android.graphics.Rect())
                     &&proximityInteractiveUnlocked()&&cameraDialog==null&&uiHandler!=null
                     &&!VRFusionService.trackingBusy()&&!VIDEO_REQUESTS.wanted()
                     &&VIDEO_REQUESTS.buttonAction(VRFusionService.isServiceActive)==ButtonAction.START
@@ -3589,7 +3606,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         }
 
         private void beginVsync() {
-            if (vsyncScope!=null||!vsyncAllowed()) return;
+            if (vsyncScope!=null||timelineScope!=null||!vsyncAllowed()) return;
             VsyncScope scope=new VsyncScope();
             vsyncScope=scope;
             vsyncReport.setText(text(R.string.vsync_callback_running));
@@ -3609,7 +3626,53 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             reconcileVsync();
         }
 
-        void clearVsyncView() {
+        private final class TimelineScope {
+            final Handler handler=uiHandler;
+            final FrameTimelineSample sample=new FrameTimelineSample(SystemClock.elapsedRealtimeNanos());
+            AndroidFrameTimeline.Handle handle;
+            final Runnable timeout=this::onTimeout;
+            private void onTimeout(){
+                if(timelineScope!=this)return;
+                if(!timelineAllowed()){clearTimelineView();return;}
+                long now=SystemClock.elapsedRealtimeNanos();
+                if(sample.expire(now)==FrameTimelineSample.State.COLLECTING){if(!handler.postDelayed(timeout,50))clearTimelineView();}
+                else finishTimeline(this,now);
+            }
+            boolean onSample(long id,long deadline,long expected,long mono,long receipt){
+                if(timelineScope!=this)return false;
+                if(!timelineAllowed()){clearTimelineView();return false;}
+                if(sample.observe(id,deadline,expected,mono,receipt)==FrameTimelineSample.State.COLLECTING)return true;
+                finishTimeline(this,receipt);return false;
+            }
+            void retire(){if(handle!=null)handle.cancel();handler.removeCallbacks(timeout);}
+        }
+        private void beginTimeline(){
+            if(timelineScope!=null||vsyncScope!=null||!timelineAllowed())return;
+            TimelineScope s=new TimelineScope();timelineScope=s;timelineFinishedAt=-1;
+            timelineReport.setText(text(R.string.frame_timeline_running));
+            try{
+                s.handle=AndroidFrameTimeline.create(s::onSample);
+                if(s.handle==null||!s.handler.postDelayed(s.timeout,FrameTimelineSample.TIMEOUT_NS/1_000_000L))throw new IllegalStateException("timeline unavailable");
+                s.handle.start();
+            }catch(RuntimeException unavailable){finishTimeline(s,SystemClock.elapsedRealtimeNanos());}
+            reconcileVsync();
+        }
+        private void finishTimeline(TimelineScope s,long receipt){
+            if(timelineScope!=s)return;
+            if(!timelineAllowed()){clearTimelineView();return;}
+            timelineScope=null;s.retire();timelineFinishedAt=receipt;
+            FrameTimelineSample.Result r=s.sample.result();
+            setTextIfChanged(timelineReport,r==null?text(R.string.frame_timeline_unknown):text(R.string.frame_timeline_result,r.minSlackMs,r.medianSlackMs,r.deadlineReached,FrameTimelineSample.COUNT,r.medianExpectedGapMs));
+            reconcileVsync();
+        }
+        private void clearTimelineView(){
+            TimelineScope s=timelineScope;timelineScope=null;timelineFinishedAt=-1;
+            if(s!=null)s.retire();
+            setTextIfChanged(timelineReport,text(Build.VERSION.SDK_INT>=33?R.string.frame_timeline_idle:R.string.frame_timeline_unsupported));
+            timelineRead.setEnabled(false);timelineCancel.setEnabled(false);
+        }
+        void clearVsyncView() {clearVsyncOnly();clearTimelineView();}
+        private void clearVsyncOnly() {
             VsyncScope scope=vsyncScope;
             vsyncScope=null;
             if (scope!=null) scope.retire();
@@ -3619,10 +3682,12 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         }
 
         void reconcileVsync() {
-            boolean allowed=vsyncAllowed();
-            if (!allowed) { clearVsyncView(); return; }
-            vsyncRead.setEnabled(vsyncScope==null);
-            vsyncCancel.setEnabled(vsyncScope!=null);
+            boolean allowed=vsyncAllowed(),timeline=timelineAllowed();
+            if(!allowed)clearVsyncOnly();
+            else {vsyncRead.setEnabled(vsyncScope==null&&timelineScope==null);vsyncCancel.setEnabled(vsyncScope!=null);}
+            long now=SystemClock.elapsedRealtimeNanos();
+            if(!timeline||(timelineFinishedAt>=0&&(now<timelineFinishedAt||now-timelineFinishedAt>=FrameTimelineSample.RESULT_TTL_NS)))clearTimelineView();
+            if(timeline){timelineRead.setEnabled(timelineScope==null&&vsyncScope==null);timelineCancel.setEnabled(timelineScope!=null);}
         }
 
         private boolean alignmentAllowed() {

@@ -328,7 +328,7 @@ static void testLocalDriverControls() {
         else if (spec.form != DriverCommandForm::Exact) assert(!ParseDriverCommand(spec.verb).valid);
         else assert(!ParseDriverCommand(text + " junk").valid);
     }
-    for (const auto text : {"GET_STAT", "GET_TELEMETRY", "PING", "GET_CAPTURE_STAT", "GET_PAD",
+    for (const auto text : {"GET_STAT", "GET_TELEMETRY", "PING", "GET_CAPTURE_STAT", "GET_PRESENT_CADENCE", "GET_PAD",
                             "RECENTER_KINECT", "RESET_YAW_FIX", "TOGGLE_KINECT_MIRROR"}) {
         const auto route = ParseDriverCommand(text);
         assert(route.valid);
@@ -336,6 +336,9 @@ static void testLocalDriverControls() {
         assert(!ParseDriverCommand(std::string(text) + "_EXTRA").valid);
         assert(!ParseDriverCommand(std::string("PHONE_BATT ") + text).Is(route.kind));
     }
+    assert(ParseDriverCommand("GET_PRESENT_CADENCE").Is(Cmd::GET_PRESENT_CADENCE));
+    assert(RequiresLoopbackDriverControl("GET_PRESENT_CADENCE"));
+    assert(!ParseDriverCommand("GET_PRESENT_CADENCE extra").valid);
     assert(ParseDriverCommand("TOGGLE_KINECT_MIRROR").Is(Cmd::TOGGLE_KINECT_MIRROR));
     assert(!ParseDriverCommand("toggle_kinect_mirror").valid);
     assert(ParseDriverCommand("SET_KINECT_MIRROR 1").Is(Cmd::SET_KINECT_MIRROR));

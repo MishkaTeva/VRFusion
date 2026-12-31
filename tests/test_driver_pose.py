@@ -44,7 +44,7 @@ base_fields = base_station[base_station.index("    std::atomic<bool> m_connected
 tracker_updates = section("    void UpdateMeasuredLeg(uint64_t frameMs,", "    bool IsActivated() const")
 display_protocol = section("static void ExpirePhoneImuSessionLocked(", "static void UdpReceiverThread()")
 capture_device_loss = section("    void ClearPhonePipeTimingLocked()", "    void ThreadProc()")
-capture_present = section("    void PresentTexture(SharedTextureHandle_t handle,", "\nprivate:\n    // Only the capture worker")
+capture_present = section("    void PresentTexture(SharedTextureHandle_t handle,", "    std::string PresentCadenceReply()")
 capture_staging = section("    bool CreateStagingTextures()", "    static bool WriteOverlappedAll(")
 capture_native_init = section("    void EnsureNativeMapping(uint64_t epoch)", "    bool PublishNative(")
 capture_native_copy = section("    bool PublishNative(", "\n    // Caller holds m_frameMutex.")
@@ -63,6 +63,7 @@ fixture = r'''
 #include <memory>
 #include <thread>
 #include "hmd_imu.h"
+#include "present_cadence.h"
 #include "latency_alignment.h"
 #include "neutral_yaw_confirmation.h"
 #include "imu_session.h"
@@ -1546,6 +1547,8 @@ struct FakeNativeProducer {
 struct CaptureLossFixture {
     std::atomic<bool> m_running{true};
     std::mutex m_presentMutex,m_frameMutex;
+    vrfusion::PresentCadence m_presentCadence;
+    uint64_t CadenceGeneration() const{return 1;}
     SharedTextureHandle_t m_pendingHandle=9;uint64_t m_pendingEpoch=2;int64_t m_pendingPresentedUs=21;
     std::shared_ptr<int> m_frameBuffer=std::make_shared<int>(17);
     uint64_t m_frameEpoch=2,m_readyEpoch=2;int64_t m_framePresentedUs=20;
@@ -1594,7 +1597,7 @@ static void testCaptureDeviceLossRetirement(){
         for(int i=0;i<2;++i)assert(!c.m_stagingEpoch[i]&&!c.m_stagingPresentedUs[i]);
         assert(!g_nativeSceneUs&&g_nativeSceneFpsMilli==-1&&!g_kinectCamPipeActive);
         c.FinishPhonePipeWrite(true,50,60,20,2,rate); // no resurrection after observed loss
-        assert(!c.BeginPhonePipeWrite(70));c.PresentTexture(10,2);
+        assert(!c.BeginPhonePipeWrite(70));c.PresentTexture(10,2,1,true,1);
         assert(!c.BeginKinectCameraPipe()&&!g_kinectCamPipeActive);
         assert(!c.m_pendingHandle&&!g_phonePipeWriteStartedUs&&!g_phonePipeWriteEndedUs);
         assert(g_phonePipeWriteDurationUs==-1&&g_phonePipeCaptureAgeUs==-1&&g_phonePipeSceneFpsMilli==-1);
@@ -2987,6 +2990,19 @@ class DriverPoseTests(unittest.TestCase):
         self.assertNotIn("SkeletonPositions",query)
         self.assertIn("jointShadow.Retire();skeletonDiag.jointShadow={};",
                       section("const auto invalidateBody = [&]()", "const auto acquireCamSlot"))
+
+    def test_present_cadence_uses_only_real_virtual_display_callback_metadata(self):
+        present=section("void Present(const PresentInfo_t", "void WaitForPresent()")
+        for token in ("unPresentInfoSize>=sizeof(PresentInfo_t)", "fullMetadata?pPresentInfo->nFrameId:0", "CadenceGeneration()", "PhoneEpoch()", "PresentTexture("):
+            self.assertIn(token,present)
+        mailbox=section("void PresentTexture(", "// Only the capture worker changes active state")
+        for token in ("m_presentMutex", "epoch==m_phoneGate.Epoch()", "cadenceGeneration==CadenceGeneration()", "m_presentCadence.Observe", "std::try_to_lock", "sample.Read(epoch", "m_pendingHandle = handle;"):
+            self.assertIn(token,mailbox)
+        for token in ("GetPose(", "flVSyncTimeInSeconds", "GetFrameTiming("):
+            self.assertNotIn(token,present+mailbox)
+        query=section("dispatch.Is(Command::GET_PRESENT_CADENCE)", "dispatch.Is(Command::GET_CAPTURE_STAT)")
+        self.assertIn("PresentCadenceReply()",query)
+        self.assertNotIn("SetPhoneStandby",query)
 
     def test_gamepad_request_generation_ownership(self):
         compiler = os.environ.get("CXX") or next(

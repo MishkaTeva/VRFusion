@@ -318,4 +318,11 @@
     <string name="h2_video_stop">Stop H2 test</string>
     <string name="h2_video_armed">H2 test allowed for 30 seconds. Open settings to cancel.</string>
     <string name="h2_video_help">Only after pairing, with tracking stopped. This closes settings and permits one loopback-only encrypted video test for up to 30 seconds; Stop, screen-off, or a replaced Surface cancels it. The previous video request is restored after normal expiry. No saved opt-in or HDR fallback.</string>
+    <string name="frame_timeline_start">Sample frame schedule headroom</string>
+    <string name="frame_timeline_idle">Frame timeline sample off.</string>
+    <string name="frame_timeline_unsupported">Frame timeline requires Android 13 or later.</string>
+    <string name="frame_timeline_running">Observing 60 preferred software frame timelines…</string>
+    <string name="frame_timeline_unknown">No current valid frame timeline sample.</string>
+    <string name="frame_timeline_result">Deadline headroom: min %1$.2f ms · median %2$.2f ms · non-positive at callback %3$d/%4$d · deadline to expected present %5$.2f ms median</string>
+    <string name="frame_timeline_hint">Predicted local software schedule only. No video start, display changes, actual missed-frame count, physical scanout or latency measurement.</string>
 </resources>

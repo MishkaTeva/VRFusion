@@ -132,6 +132,8 @@ jobs:
         "%RUNNER_TEMP%\fbt-calibration.exe" || exit /b 1
         cl /nologo /W4 /WX /utf-8 /EHsc /std:c++17 /Fo"%RUNNER_TEMP%\frame-telemetry.obj" /Fe"%RUNNER_TEMP%\frame-telemetry.exe" tests\test_frame_telemetry.cpp || exit /b 1
         "%RUNNER_TEMP%\frame-telemetry.exe" || exit /b 1
+        cl /nologo /W4 /WX /utf-8 /EHsc /std:c++17 /Fo"%RUNNER_TEMP%\present-cadence.obj" /Fe"%RUNNER_TEMP%\present-cadence.exe" tests\test_present_cadence.cpp || exit /b 1
+        "%RUNNER_TEMP%\present-cadence.exe" || exit /b 1
         set "CXX=cl"
         python -B tests/test_driver_pose.py || exit /b 1
         python -B tests/test_coupled_hands_driver.py || exit /b 1
@@ -405,6 +407,8 @@ jobs:
         "$RUNNER_TEMP/vrfusion-fbt-calibration-test"
         g++ -std=c++17 -Wall -Wextra -Werror -pedantic tests/test_frame_telemetry.cpp -o "$RUNNER_TEMP/vrfusion-frame-telemetry-test"
         "$RUNNER_TEMP/vrfusion-frame-telemetry-test"
+        g++ -std=c++17 -Wall -Wextra -Werror -pedantic tests/test_present_cadence.cpp -o "$RUNNER_TEMP/vrfusion-present-cadence-test"
+        "$RUNNER_TEMP/vrfusion-present-cadence-test"
         g++ -std=c++17 -Wall -Wextra -Werror -pedantic tests/test_driver_hmd_imu.cpp -o "$RUNNER_TEMP/vrfusion-hmd-imu-test"
         "$RUNNER_TEMP/vrfusion-hmd-imu-test"
         python -B tests/test_imu_session_loopback.py
@@ -609,6 +613,8 @@ jobs:
           app_src/com/vrfusion/tracker/GyroFreshness.java \
           app_src/com/vrfusion/tracker/GyroRestDiagnostic.java \
           app_src/com/vrfusion/tracker/VsyncCallbackSample.java \
+          app_src/com/vrfusion/tracker/FrameTimelineSample.java \
+          app_src/com/vrfusion/tracker/FrameTimelineFlight.java \
           app_src/com/vrfusion/tracker/AndroidGyroRestProbe.java \
           app_src/com/vrfusion/tracker/MagneticFieldProbe.java \
           app_src/com/vrfusion/tracker/LocalProximityProbe.java \
@@ -677,6 +683,8 @@ jobs:
         java -cp "$classes" com.vrfusion.tracker.GyroFreshnessTest
         java -cp "$classes" com.vrfusion.tracker.GyroRestDiagnosticTest
         java -cp "$classes" com.vrfusion.tracker.VsyncCallbackSampleTest
+        java -cp "$classes" com.vrfusion.tracker.FrameTimelineSampleTest
+        java -cp "$classes" com.vrfusion.tracker.FrameTimelineFlightTest
         java -cp "$classes" com.vrfusion.tracker.AndroidGyroRestProbeTest
         java -cp "$classes" com.vrfusion.tracker.MagneticFieldProbeTest
         java -cp "$classes" com.vrfusion.tracker.LocalProximityProbeTest

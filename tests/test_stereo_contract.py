@@ -1287,6 +1287,31 @@ class StereoContractTest(unittest.TestCase):
         for token in ("sendUdpToDriver", "setPreferredDisplayModeId", "setRefreshRate"):
             self.assertNotIn(token, begin + scope)
 
+    def test_preferred_frame_timeline_is_explicit_local_idle_and_api_guarded(self):
+        activity=source(ROOT / "app_src/com/vrfusion/tracker/MainActivity.java")
+        adapter=source(ROOT / "app_src/com/vrfusion/tracker/AndroidFrameTimeline.java")
+        gate=activity.split("private boolean timelineAllowed()",1)[1].split("private final class VsyncScope",1)[0]
+        for token in ("Build.VERSION.SDK_INT>=33", "timingAllowed(timelineRead)", "button.getGlobalVisibleRect", "proximityInteractiveUnlocked()", "!VRFusionService.trackingBusy()", "!VIDEO_REQUESTS.wanted()"):
+            self.assertIn(token,gate)
+        begin=activity.split("private void beginTimeline(){",1)[1].split("private void finishTimeline",1)[0]
+        scope=activity.split("private final class TimelineScope",1)[1].split("private void beginTimeline",1)[0]
+        clear=activity.split("private void clearTimelineView(){",1)[1].split("void clearVsyncView()",1)[0]
+        self.assertIn("timelineRead.setOnClickListener(v -> beginTimeline())",activity)
+        self.assertEqual(activity.count("beginTimeline()"),2)
+        self.assertIn("vsyncScope!=null||!timelineAllowed()",begin)
+        self.assertIn("timelineScope!=null||!vsyncAllowed()",activity)
+        self.assertLess(begin.index("timelineScope=s"),begin.index("s.handle.start()"))
+        self.assertIn("timelineScope!=this",scope)
+        self.assertIn("sample.observe(id,deadline,expected,mono,receipt)",scope)
+        self.assertLess(clear.index("timelineScope=null"),clear.index("s.retire()"))
+        self.assertIn("clearVsyncView() {clearVsyncOnly();clearTimelineView();}",activity)
+        self.assertIn("FrameTimelineSample.RESULT_TTL_NS",activity)
+        self.assertIn("Build.VERSION.SDK_INT>=33?new Api33(sink):null",adapter)
+        for token in ("System.nanoTime()", "SystemClock.elapsedRealtimeNanos()", "getPreferredFrameTimeline()", "getDeadlineNanos()", "getExpectedPresentationTimeNanos()", "removeVsyncCallback(a)", "flight.enter(current.ticket)", "flight.finish(current.ticket,again)", "armed!=current"):
+            self.assertIn(token,adapter)
+        for token in ("sendUdpToDriver", "setPreferredDisplayModeId", "setRefreshRate", "startAudioSession", "toggleLocalMic"):
+            self.assertNotIn(token,begin+scope+adapter)
+
     def test_android_default_geometry_matches_stream(self):
         geometry = driver_geometry()
         text = source(ANDROID)
