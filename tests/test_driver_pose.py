@@ -76,6 +76,8 @@ fixture = r'''
 #include "fbt_calibration.h"
 #include "floor_geometry.h"
 #include "depth_stability.h"
+#include "kinect_pair_cadence.h"
+#include "raw_pip_handoff.h"
 #include "sole_reference.h"
 #include "fbt_submission.h"
 
@@ -614,6 +616,10 @@ static void testRadarLifecycleRetirement() {
     int cells[9]={};
     for(uint64_t i=0;i<8;++i)assert(g_depthStability.Observe(now+i*110,now+i*110,0,cells));
     assert(ReadDepthStability(now+770,0));assert(!ReadDepthStability(now+770,1));
+    vrfusion::KinectActiveRoute pairRoute;pairRoute.slot=1;pairRoute.epoch.fill('a');
+    for(uint64_t i=0;i<8;++i){assert(g_depthPair.Skeleton(pairRoute,3,0,false,1000+i,now+i*80));assert(g_depthPair.Depth(pairRoute,0,false,1000+i,now+i*80+1));}
+    assert(g_depthPair.Read(pairRoute,0,false,now+561));
+    RetireDepthPair();assert(!g_depthPair.Read(pairRoute,0,false,now+561));
     g_kinectSelectedActive=false;assert(!ReadDepthStability(now+770,0));
     RetireRadarSensorSamples();g_kinectSelectedActive=true;assert(!ReadDepthStability(now+770,0));
     fill();sample=ReadRadarTelemetry(now+1);
@@ -1508,6 +1514,7 @@ static std::atomic<int64_t> g_nativeSceneFpsMilli{-1},g_nativeSceneUs{0};
 static std::atomic<uint64_t> g_nativePublished{0},g_nativeDrops{0},g_nativeSceneEpoch{0};
 static std::atomic<int> g_viewportIpdShift{0};
 static std::atomic<bool> g_kinectCamPipeActive{false};
+static std::atomic<uint64_t> g_kinectCamSelection{4};
 struct FakeCaptureSignal {int notifications=0;void notify_all(){++notifications;}void notify_one(){++notifications;}};
 static FakeCaptureSignal g_kinectCamCv;
 struct FakeCaptureLog {int notices=0;void Log(const char*){++notices;}};
@@ -1562,6 +1569,7 @@ struct CaptureLossFixture {
     std::atomic<bool> m_running{true};
     std::mutex m_presentMutex,m_frameMutex;
     vrfusion::PresentCadence m_presentCadence;
+    vrfusion::RawPipHandoff m_rawPip;
     uint64_t CadenceGeneration() const{return 1;}
     SharedTextureHandle_t m_pendingHandle=9;uint64_t m_pendingEpoch=2;int64_t m_pendingPresentedUs=21;
     std::shared_ptr<int> m_frameBuffer=std::make_shared<int>(17);
@@ -1601,7 +1609,9 @@ static void testCaptureDeviceLossRetirement(){
         assert(!c.BeginKinectCameraPipe()&&!g_kinectCamPipeActive);
         g_kinectSelectedActive=true;assert(c.BeginKinectCameraPipe()&&g_kinectCamPipeActive);
         g_nativeSceneFpsMilli=120000;g_nativeSceneUs=900;
-        assert(c.BeginPhonePipeWrite(30));c.FinishPhonePipeWrite(true,30,40,20,2,rate);
+        assert(c.BeginPhonePipeWrite(30));c.FinishPhonePipeWrite(true,30,40,20,2,rate,vrfusion::RawPipTag{4,true});
+        assert(c.m_rawPip.Read(2,4,40)->copied);
+        assert(!c.m_rawPip.Read(2,12,40));
         assert(g_phonePipeWriteEndedUs==40&&g_phonePipeCaptureAgeUs==10&&g_phonePipeWriteDurationUs==10);
         assert(c.BeginPhonePipeWrite(50)); // already-entered write may finish late
         assert(!c.RetireCaptureDeviceLoss(invalidCall)&&c.m_running&&c.m_readyEpoch==2&&c.nativeRetires==0);
@@ -1614,6 +1624,7 @@ static void testCaptureDeviceLossRetirement(){
         assert(!c.BeginPhonePipeWrite(70));c.PresentTexture(10,2,1,true,1);
         assert(!c.BeginKinectCameraPipe()&&!g_kinectCamPipeActive);
         assert(!c.m_pendingHandle&&!g_phonePipeWriteStartedUs&&!g_phonePipeWriteEndedUs);
+        assert(!c.m_rawPip.Read(2,4,60));
         assert(g_phonePipeWriteDurationUs==-1&&g_phonePipeCaptureAgeUs==-1&&g_phonePipeSceneFpsMilli==-1);
     }
     // A just-completed camera connection may arrive while retirement is
@@ -3142,6 +3153,12 @@ class DriverPoseTests(unittest.TestCase):
         pipe=section("    void PipeThreadProc()", "    void MirrorPipeThreadProc()")
         self.assertLess(pipe.index("if (!BeginPhonePipeWrite(writeStartedUs)) break;"),pipe.index("WriteOverlappedAll(pipe"))
         self.assertLess(pipe.index("WriteOverlappedAll(pipe"),pipe.index("FinishPhonePipeWrite(writeOk,"))
+        self.assertIn("pipTag=m_framePipTag;",pipe)
+        self.assertIn("sceneRate,pipTag",pipe)
+        self.assertIn("m_rawPip.Finish(pipTag,epoch,m_phoneGate.Epoch(),g_kinectCamSelection.load(),writeOk",capture_device_loss)
+        self.assertIn("m_rawPip.Clear()",capture_device_loss)
+        self.assertIn("m_framePipTag=camMode==4?",section("void ThreadProc()", "bool CreateStagingTextures()"))
+        self.assertIn("if (local&&g_hmd) {\n                    if(const auto pip=g_hmd->RawPipReply())",src)
         camera=section("    void KinectCamPipeThreadProc()", "    std::atomic<bool> m_running")
         self.assertLess(camera.index("if(!BeginKinectCameraPipe())"),camera.index("while (m_running && g_kinectSelectedActive.load())"))
         self.assertNotIn("g_kinectCamPipeActive.store(true)",camera)
@@ -3193,6 +3210,10 @@ class DriverPoseTests(unittest.TestCase):
         self.assertIn("ReadDepthStability(GetTickCount64(),depthTilt)",local_depth)
         self.assertIn("g_kinectSensorSelector.Active()",local_depth)
         self.assertIn(";DEPTH_STABILITY=",local_depth)
+        self.assertEqual(stat.count(";DEPTH_PAIR="),1)
+        self.assertIn("g_depthPair.Read(g_kinectSensorSelector.ActiveRoute(),depthTilt,seated,GetTickCount64())",local_depth)
+        self.assertIn(";DEPTH_PAIR=",local_depth)
+        self.assertIn("g_kinectTracking.load()&&!g_pendingSeatedChange.load()",local_depth)
         self.assertIn("ReadSoleReference(g_kinectSensorSelector.ActiveRoute(),depthTilt,GetTickCount64())",local_depth)
         self.assertIn(";SOLE_REFERENCE=",local_depth)
         self.assertEqual(stat.count(";FBT_SUBMISSION="),1)
@@ -3264,6 +3285,18 @@ class DriverPoseTests(unittest.TestCase):
         self.assertIn("g_lastDepthCoverageMs=published.coverage?depthSampleMs:0;",radar)
         self.assertIn("published.coverage&&depthTiltBefore==depthTiltAfter",radar)
         self.assertIn("g_depthStability.Observe(depthSampleMs,GetTickCount64(),depthTiltAfter,g_depthCoverage3x3)",radar)
+        compare=section("// F7: compare raw SDK metadata", "// T4/R7 contextual raw ankle/foot clearance")
+        for gate in ("shadowObserved&&alignmentFrameCurrent&&selection.index","rawConfidenceFrame.SkeletonData[*selection.index]","tilt==shadowTiltBefore","g_depthPair.Skeleton(g_kinectSensorSelector.ActiveRoute(),raw.dwTrackingID","RetireDepthPair()"):
+            self.assertIn(gate,compare)
+        self.assertIn("g_depthPair.Depth(g_kinectSensorSelector.ActiveRoute(),tilt,g_kinectSeated.load()",radar)
+        self.assertIn("std::try_to_lock",compare)
+        self.assertIn("g_depthPairRetired.store(true)",compare)
+        self.assertIn("std::try_to_lock",radar)
+        self.assertIn("g_depthPairRetired.store(true)",radar)
+        self.assertIn("if(pair&&!g_depthPairRetired.load()",command)
+        self.assertIn("g_depthStability.Reset();g_depthPair.Reset();",radar)
+        self.assertEqual(radar.count("SafeGetImageFrame(sensor, hDepthStream, &imgFrame)"),1)
+        self.assertNotIn("BuildCalibrationSilhouette",compare+radar)
         reference=section("// T4/R7 contextual raw ankle/foot clearance", "bool found = false;")
         for evidence in ("shadowObserved&&alignmentFrameCurrent&&!shadowSeated&&selection.index","rawConfidenceFrame.SkeletonData[*selection.index]","raw.eSkeletonPositionTrackingState[index]==NUI_SKELETON_POSITION_TRACKED","rawConfidenceFrame.vFloorClipPlane","tilt==shadowTiltBefore","!g_pendingSeatedChange.load()&&!g_kinectSeated.load()","g_soleReference.Observe(g_kinectSensorSelector.ActiveRoute(),raw.dwTrackingID"):
             self.assertIn(evidence,reference)

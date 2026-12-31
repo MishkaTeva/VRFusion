@@ -2688,15 +2688,28 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             recipeOpen.setEnabled(false);recipeOpen.setOnClickListener(v->openRecipe());controls.addView(recipeOpen);
             recipeCopy=createStyledButton(text(R.string.portable_optics_copy),UI_CARD);
             recipeCopy.setEnabled(false);recipeCopy.setOnClickListener(v->copyLocalRecipe());controls.addView(recipeCopy);
-            recipeInput=new EditText(MainActivity.this);recipeInput.setSingleLine(false);recipeInput.setMaxLines(2);
+            recipeInput=new EditText(MainActivity.this);
+            recipeInput.setInputType(android.text.InputType.TYPE_CLASS_TEXT|android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+            recipeInput.setSingleLine(true);recipeInput.setHorizontallyScrolling(true);
             recipeInput.setTextColor(UI_TEXT);recipeInput.setHint(text(R.string.portable_optics_input_hint));recipeInput.setSaveEnabled(false);
-            recipeInput.setInputType(android.text.InputType.TYPE_CLASS_TEXT|android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE|android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
-            if(Build.VERSION.SDK_INT>=26){recipeInput.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);recipeInput.setImeOptions(android.view.inputmethod.EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING);}
+            int recipeIme=android.view.inputmethod.EditorInfo.IME_ACTION_DONE|android.view.inputmethod.EditorInfo.IME_FLAG_NO_EXTRACT_UI|android.view.inputmethod.EditorInfo.IME_FLAG_NO_FULLSCREEN;
+            if(Build.VERSION.SDK_INT>=26){recipeInput.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);recipeIme|=android.view.inputmethod.EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING;}
+            recipeInput.setImeOptions(recipeIme);
+            recipeInput.setImeActionLabel(text(R.string.portable_optics_review),android.view.inputmethod.EditorInfo.IME_ACTION_DONE);
             recipeInput.setVisibility(View.GONE);controls.addView(recipeInput);
             LinearLayout recipeActions=row();recipeReview=createStyledButton(text(R.string.portable_optics_review),UI_CARD);
             recipeApply=createStyledButton(text(R.string.portable_optics_apply),UI_CARD);recipeCancel=createStyledButton(text(R.string.portable_optics_cancel),UI_CARD);
             for(Button b:new Button[]{recipeReview,recipeApply,recipeCancel}){b.setVisibility(View.GONE);recipeActions.addView(b,new LinearLayout.LayoutParams(0,dp(42),1f));}
             controls.addView(recipeActions);recipeReport=label("",11,UI_MUTED,false);controls.addView(recipeReport);
+            // Landscape keyboards can overlay the dialog's Compare button.
+            // Their explicit action performs review only; never Apply or a newline.
+            recipeInput.setOnEditorActionListener((view,action,event)->{
+                final boolean enter=event!=null&&event.getKeyCode()==android.view.KeyEvent.KEYCODE_ENTER;
+                if(action!=android.view.inputmethod.EditorInfo.IME_ACTION_DONE&&!enter)return false;
+                if(event!=null&&((event.getAction()!=android.view.KeyEvent.ACTION_DOWN&&event.getAction()!=android.view.KeyEvent.ACTION_UP)||event.getRepeatCount()!=0))return true;
+                if(recipeInput.isShown()&&recipeReview.isEnabled()&&!recipeBadInput&&recipeCurrent())reviewRecipe();
+                return true;
+            });
             recipeUndo=createStyledButton(text(R.string.portable_optics_undo),UI_CARD);
             recipeUndo.setEnabled(false);recipeUndo.setVisibility(View.GONE);recipeUndo.setOnClickListener(v->undoRecipe());controls.addView(recipeUndo);
             recipeInput.setFilters(new android.text.InputFilter[]{(src,start,end,dest,dstart,dend)->{
@@ -4152,6 +4165,12 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         private DisplayRecipeRollback.State rawRecipeState(){return new DisplayRecipeRollback.State(eyeScale,eyeOffsetY,dividerWidth,uiScale);}
         private boolean recipeCurrent(){return recipeSession.current(recipeTicket,this,fullAlignmentScope(),localOptics(),fullAlignmentAllowed(),SystemClock.elapsedRealtime());}
         private void clearRecipeInput(){recipeMutatingText=true;recipeInput.setText("");recipeMutatingText=false;}
+        private void hideRecipeKeyboard(){
+            if(recipeInput.getVisibility()!=View.VISIBLE||recipeInput.getWindowToken()==null)return;
+            android.view.inputmethod.InputMethodManager ime=(android.view.inputmethod.InputMethodManager)getSystemService(INPUT_METHOD_SERVICE);
+            if(ime!=null)ime.hideSoftInputFromWindow(recipeInput.getWindowToken(),0);
+            recipeInput.clearFocus();
+        }
         private void copyLocalRecipe(){
             if(recipeTicket!=null||!fullAlignmentAllowed()||!recipeCopy.isShown()||!recipeCopy.getGlobalVisibleRect(new android.graphics.Rect()))return;
             String value=PortableOpticsRecipe.encodeLocal(localOptics());
@@ -4173,7 +4192,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         private void reviewRecipe(){
             if(recipeBadInput||!recipeCurrent()){closeRecipe(false);setTextIfChanged(recipeReport,text(R.string.portable_optics_invalid));return;}
             recipeResult=recipeSession.prepare(recipeTicket,this,fullAlignmentScope(),localOptics(),fullAlignmentAllowed(),SystemClock.elapsedRealtime(),recipeInput.getText().toString());
-            clearRecipeInput();recipeInput.setVisibility(View.GONE);recipeReview.setVisibility(View.GONE);
+            hideRecipeKeyboard();clearRecipeInput();recipeInput.setVisibility(View.GONE);recipeReview.setVisibility(View.GONE);
             if(recipeResult==null){closeRecipe(false);setTextIfChanged(recipeReport,text(R.string.portable_optics_invalid));return;}
             PortableOpticsRecipe.Local a=recipeTicket.before,b=recipeResult.after;
             setTextIfChanged(recipeReport,text(R.string.portable_optics_compare,a.scale,b.scale,a.vertical,b.vertical,a.divider,b.divider,a.hud,b.hud));
@@ -4211,7 +4230,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             }catch(RuntimeException unavailable){setTextIfChanged(recipeReport,text(R.string.portable_optics_undo_expired));}
         }
         void closeRecipe(boolean clearReport){
-            if(recipeTicket!=null){recipeSession.close(recipeTicket);recipeTicket=null;recipeResult=null;recipeBadInput=false;clearRecipeInput();
+            if(recipeTicket!=null){recipeSession.close(recipeTicket);recipeTicket=null;recipeResult=null;recipeBadInput=false;hideRecipeKeyboard();clearRecipeInput();
                 recipeInput.setVisibility(View.GONE);recipeReview.setVisibility(View.GONE);recipeApply.setVisibility(View.GONE);recipeCancel.setVisibility(View.GONE);}
             if(clearReport){clearRecipeRollback();setTextIfChanged(recipeReport,"");}
         }

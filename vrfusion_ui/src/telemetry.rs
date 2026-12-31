@@ -182,6 +182,8 @@ pub(super) struct DriverSample {
     depth_coverage: Option<([u8; 3], Duration)>,
     depth_grid9: Option<([u8; 9], u8, Duration)>,
     depth_stability: Option<super::depth_quality::Stability>,
+    depth_pair:Option<super::depth_quality::PairCadence>,
+    raw_pip:Option<super::depth_quality::RawPip>,
     fbt_submission: Option<super::fbt_submission::Receipt>,
     sole_reference: Option<super::sole_reference::Receipt>,
     yaw_neutral_ready: Option<bool>,
@@ -235,6 +237,8 @@ impl DriverSample {
         let mut depth_coverage = None;
         let mut depth_grid9 = None;
         let mut depth_stability = None;
+        let mut depth_pair=None;
+        let mut raw_pip=None;let mut raw_pip_seen=false;
         let mut fbt_submission=None;
         let mut fbt_submission_seen=false;
         let mut sole_reference=None;let mut sole_reference_seen=false;
@@ -250,6 +254,10 @@ impl DriverSample {
                 Some((key, value)) => (key, Some(value)),
                 None => (field, None),
             };
+            if key.trim()=="RAW_PIP" {
+                let first=!raw_pip_seen;raw_pip_seen=true;
+                raw_pip=value.filter(|_|first&&key==key.trim()).and_then(super::depth_quality::RawPip::parse);continue;
+            }
             if key.trim()=="SOLE_REFERENCE" {
                 let first=!sole_reference_seen;sole_reference_seen=true;
                 sole_reference=value.filter(|_|first&&key==key.trim()).and_then(super::sole_reference::Receipt::parse);continue;
@@ -265,6 +273,7 @@ impl DriverSample {
                 "DEPTH_GRID9" => 4,
                 "DEPTH_EDGE_BITS" => 8,
                 "DEPTH_STABILITY" => 16,
+                "DEPTH_PAIR" => 32,
                 _ => 0,
             };
             if depth_component != 0 {
@@ -296,6 +305,7 @@ impl DriverSample {
                     8 => depth_edge_bits = value.filter(|v| decimal(v))
                         .and_then(|v| v.parse::<u8>().ok()).filter(|v| *v <= 15),
                     16 => depth_stability = value.and_then(super::depth_quality::Stability::parse),
+                    32 => depth_pair=value.and_then(super::depth_quality::PairCadence::parse),
                     _ => unreachable!(),
                 }
                 continue;
@@ -406,6 +416,8 @@ impl DriverSample {
                 _ => None,
             },
             depth_stability,
+            depth_pair,
+            raw_pip,
             fbt_submission,
             sole_reference,
             yaw_neutral_ready,
@@ -472,6 +484,9 @@ impl DriverSample {
     pub(super) fn depth_stability(self,now:Instant)->Option<super::depth_quality::Stability>{
         self.depth_stability?.at_poll(self.received,now)
     }
+
+    pub(super) fn depth_pair(self,now:Instant)->Option<super::depth_quality::PairCadence>{self.depth_pair?.at_poll(self.received,now)}
+    pub(super) fn raw_pip(self,now:Instant)->Option<super::depth_quality::RawPip>{self.raw_pip?.at_poll(self.received,now)}
 
     // Sampled durations at the driver/encoder handoff, not FPS or headset latency.
     pub(super) fn pipe_timings_at_poll(self, now: Instant) -> (Option<f64>, Option<f64>) {

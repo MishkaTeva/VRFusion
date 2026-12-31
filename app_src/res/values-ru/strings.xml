@@ -363,7 +363,7 @@
     <string name="portable_optics_undo">Отменить последний импорт экрана</string>
     <string name="portable_optics_undone">Восстановлены предыдущие 4 локальных параметра экрана.</string>
     <string name="portable_optics_undo_expired">Отмена недоступна: окно, настройки или время изменились.</string>
-    <string name="portable_optics_waiting">Вставь рецепт и сравни в течение 30 с.</string>
+    <string name="portable_optics_waiting">Вставь рецепт и нажми «Сравнить» на клавиатуре или кнопку в течение 30 с.</string>
     <string name="portable_optics_review">Сравнить</string>
     <string name="portable_optics_apply">Применить локально</string>
     <string name="portable_optics_cancel">Отмена</string>

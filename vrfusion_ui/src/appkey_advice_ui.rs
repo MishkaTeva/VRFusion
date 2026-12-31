@@ -1,5 +1,5 @@
 //! The visible F3 advisory: exact explicit manual input, never a live scene claim.
-//! No clipboard/export action or Apply. Explicit local Save/Load only; both key inputs are masked.
+//! No clipboard/export action or Apply. Explicit local Save/Load and reviewed draft-only transfer; both key inputs are masked.
 use crate::appkey_advice::{Field, Outcome};
 use crate::appkey_manual::{ManualAdvice, MAX_KEY_CHARS,StorageNotice};
 use crate::text::Text;
@@ -151,6 +151,40 @@ pub(crate) fn draw_storage(ui:&mut egui::Ui,en:bool,a:&mut ManualAdvice,allowed:
     purge_editors(a,ui.ctx());
 }
 
+/// Explicit review of a manually entered match only; no sampled scene
+/// authorization. The current selection and exact complete draft are frozen.
+pub(super) fn draw_manual_load(ui:&mut egui::Ui,en:bool,a:&mut ManualAdvice,permit:Option<&crate::profile_session::ProfilePermit>,st:&crate::AppState)->bool{
+    let permit=permit.filter(|p|ui.is_enabled()&&ui.ctx().input(|i|i.focused)&&p.valid_now());
+    let base=crate::profile_recipe::Draft::capture(st);
+    let revision=st.driver_binding_revision;
+    let now=Instant::now();
+    let review=a.load_review(permit,base,revision,now);
+    if a.manual_proposal(now).is_none(){return false;}
+    if let Some(d)=review{
+        ui.small(Text::AppKeyDraftReviewHelp.get(en));
+        egui::Grid::new("appkey_manual_draft_review").num_columns(3).show(ui,|ui|{
+            ui.label("");ui.weak(Text::RecipeBefore.get(en));ui.weak(Text::AppKeyDraftProposed.get(en));ui.end_row();
+            for (label,before,after) in [
+                (Text::LensImageScale,format!("{:.3}",st.lens_scale),d.view_scale_x100.map(|v|format!("{:.2}",f32::from(v)/100.))),
+                (Text::VerticalOffsetPx,st.offset_y.to_string(),d.vertical_offset.map(|v|v.to_string())),
+                (Text::PhoneHUDScale,format!("{:.3}",st.hud_scale),d.hud_scale_x100.map(|v|format!("{:.2}",f32::from(v)/100.))),
+            ]{
+                if let Some(after)=after{ui.small(label.get(en));ui.monospace(before);ui.monospace(after);ui.end_row();}
+            }
+        });
+        let mut confirmed=false;
+        ui.horizontal_wrapped(|ui|{
+            if ui.button(Text::RecipeLoadDraft.get(en)).clicked(){confirmed=true;}
+            if ui.button(Text::RecipeCancel.get(en)).clicked(){a.cancel_load_review();confirmed=false;}
+        });
+        return confirmed;
+    }
+    if ui.add_enabled(permit.is_some(),egui::Button::new(Text::AppKeyDraftReview.get(en))).clicked(){
+        if let Some(p)=permit{a.begin_load_review(p,base,revision,Instant::now());}
+    }
+    false
+}
+
 /// Separate explicit sampled-scene action; no raw key is displayed or copied
 /// into the hypothetical editor. Returning true asks the owned worker once.
 pub(super) fn draw_scene(ui:&mut egui::Ui,en:bool,a:&ManualAdvice,allowed:bool,now:Instant)->bool{
@@ -215,6 +249,43 @@ mod tests {
         assert!(visible(Text::AppKeyPreviewOnly.get(true)));assert!(!visible("fixture.Private-Key"));
         assert!(!visible(Text::ProfileApplyDraft.get(true)));
         let _=draw_frame(&mut a,vec![],false);assert!(!a.enabled);assert_eq!(a.rule_count(),0);assert_eq!(a.result(now),None);
+    }
+    #[test]
+    fn actual_manual_load_requires_two_clicks_and_retires_changed_base(){
+        let ctx=egui::Context::default();let now=Instant::now();let mut a=ManualAdvice::default();
+        let mut st=crate::AppState::default();let mut session=crate::profile_session::ProfileSession::default();
+        let pair=crate::profile_store::Pair::new("01234567-89ab-4cde-8f01-23456789abcd","headset").unwrap();
+        session.observe(Some((1,now+std::time::Duration::from_secs(60))),Some((pair,now+std::time::Duration::from_secs(60))),now);
+        let permit=session.profile_permit(now).unwrap();
+        a.enabled=true;a.rule_key="fixture.Private-Key".into();a.hud_enabled=true;a.hud_scale=125;a.add_rule(now);
+        a.candidate="fixture.Private-Key".into();a.preview(now);
+        let frame=|a:&mut ManualAdvice,st:&crate::AppState,events,permit:Option<&crate::profile_session::ProfilePermit>|{
+            let mut clicked=false;
+            let out=ctx.run(egui::RawInput{focused:true,screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(900.,500.))),events,..Default::default()},|ctx|{
+                egui::CentralPanel::default().show(ctx,|ui|{clicked=draw_manual_load(ui,true,a,permit,st);});
+            });(out,clicked)
+        };
+        let pos=|out:&egui::FullOutput,label:&str|out.shapes.iter().find_map(|s|match &s.shape{
+            egui::Shape::Text(t) if t.galley.text()==label=>Some(t.visual_bounding_rect().center()),_=>None
+        });
+        let press=|pos,pressed|egui::Event::PointerButton{pos,button:egui::PointerButton::Primary,pressed,modifiers:egui::Modifiers::NONE};
+        let first=frame(&mut a,&st,vec![],Some(&permit));
+        let p=pos(&first.0,Text::AppKeyDraftReview.get(true)).unwrap();
+        assert!(!first.1&&pos(&first.0,Text::RecipeLoadDraft.get(true)).is_none());
+        assert!(!frame(&mut a,&st,vec![egui::Event::PointerMoved(p),press(p,true)],Some(&permit)).1);
+        assert!(!frame(&mut a,&st,vec![press(p,false)],Some(&permit)).1);
+        let review=frame(&mut a,&st,vec![],Some(&permit));
+        let p=pos(&review.0,Text::RecipeLoadDraft.get(true)).unwrap();
+        assert!(!frame(&mut a,&st,vec![egui::Event::PointerMoved(p),press(p,true)],Some(&permit)).1);
+        assert!(frame(&mut a,&st,vec![press(p,false)],Some(&permit)).1);
+        assert_eq!(a.take_load_review(&permit,crate::profile_recipe::Draft::capture(&st),st.driver_binding_revision,Instant::now()).unwrap().hud_scale_x100,Some(125));
+        assert!(a.manual_proposal(Instant::now()).is_none());
+        a.candidate="fixture.Private-Key".into();a.preview(Instant::now());
+        assert!(a.begin_load_review(&permit,crate::profile_recipe::Draft::capture(&st),st.driver_binding_revision,Instant::now()));
+        st.lens_scale+=0.0001;
+        let changed=frame(&mut a,&st,vec![],Some(&permit));
+        assert!(pos(&changed.0,Text::RecipeLoadDraft.get(true)).is_none()&&!changed.1);
+        assert!(a.take_load_review(&permit,crate::profile_recipe::Draft::capture(&st),st.driver_binding_revision,Instant::now()).is_none());
     }
     #[test]
     fn sampled_widget_shows_only_numeric_draft_and_never_the_observed_key(){

@@ -78,6 +78,8 @@
 #include "pose_math.h"
 #include "kinect_smoothing.h"
 #include "depth_stability.h"
+#include "kinect_pair_cadence.h"
+#include "raw_pip_handoff.h"
 #include "sole_reference.h"
 #include "fbt_submission.h"
 
@@ -124,6 +126,13 @@ static int g_depthCoverage3x3[9] = { -1, -1, -1, -1, -1, -1, -1, -1, -1 };
 static uint8_t g_depthLowEdgeBits = 0;
 static vrfusion::DepthStabilityWindow g_depthStability; // g_obstacleSampleMutex
 static vrfusion::SoleReferenceWindow g_soleReference; // g_obstacleSampleMutex
+static vrfusion::DepthPairWindow g_depthPair; // g_obstacleSampleMutex
+static std::atomic<bool> g_depthPairRetired{true};
+static void RetireDepthPair(){
+    g_depthPairRetired.store(true);
+    std::unique_lock<std::mutex> lock(g_obstacleSampleMutex,std::try_to_lock);
+    if(lock.owns_lock())g_depthPair.Reset();
+}
 static void RetireSoleReference(){std::lock_guard<std::mutex> lock(g_obstacleSampleMutex);g_soleReference.Reset();}
 static std::mutex g_radarStateMutex;
 static float g_radarFloorPlane[4] = { 0.0f, 1.0f, 0.0f, 1.0f };
@@ -357,6 +366,15 @@ public:
         if(!m_running||epoch!=m_phoneGate.Epoch()||generation==UINT64_MAX||generation!=CadenceGeneration()||now<=0)return vrfusion::PresentCadence::Format(std::nullopt);
         return vrfusion::PresentCadence::Format(sample.Read(epoch,static_cast<uint64_t>(now)));
     }
+    std::optional<vrfusion::RawPipReport> RawPipReply(){
+        std::unique_lock<std::mutex> lk(m_frameMutex,std::try_to_lock);
+        if(!lk.owns_lock()||!m_running||!m_pipeConnected.load()||m_nativeActive.load())return {};
+        const auto epoch=m_phoneGate.Epoch(),selection=g_kinectCamSelection.load();
+        const auto result=m_rawPip.Read(epoch,selection,PhonePipeNowUs());
+        if(!m_running||!m_pipeConnected.load()||m_nativeActive.load()||epoch!=m_phoneGate.Epoch()||
+            selection!=g_kinectCamSelection.load())return {};
+        return result;
+    }
 
 private:
     // Start/Stop already serialize on the lifecycle mutex. Saturate rather than reuse.
@@ -373,7 +391,7 @@ private:
             m_nativeGate.StartInputGrace(GetTickCount64());
             m_stagingEpoch[0]=m_stagingEpoch[1]=0;
             m_stagingPresentedUs[0]=m_stagingPresentedUs[1]=0;
-            {std::lock_guard<std::mutex> lk(m_frameMutex);m_frameBuffer.reset();m_frameEpoch=m_readyEpoch=0;++m_frameCounter;}
+            {std::lock_guard<std::mutex> lk(m_frameMutex);m_frameBuffer.reset();m_frameEpoch=m_readyEpoch=0;m_rawPip.Clear();++m_frameCounter;}
             g_phonePipeCaptureAgeUs.store(-1);g_phonePipeSceneFpsMilli.store(-1);g_phonePipeWriteEndedUs.store(0);
         }
         m_frameCv.notify_all();
@@ -432,6 +450,7 @@ private:
     // recalled; its eventual completion cannot republish live timing after
     // confirmed device-loss retirement.
     void ClearPhonePipeTimingLocked() {
+        m_rawPip.Clear();
         g_phonePipeWriteStartedUs.store(0);
         g_phonePipeWriteEndedUs.store(0);
         g_phonePipeWriteDurationUs.store(-1);
@@ -451,9 +470,11 @@ private:
         return true;
     }
     void FinishPhonePipeWrite(bool writeOk, int64_t writeStartedUs, int64_t writeEndedUs,
-                              int64_t presentedUs, uint64_t epoch, PhoneSceneRate& sceneRate) {
+                              int64_t presentedUs, uint64_t epoch, PhoneSceneRate& sceneRate,
+                              std::optional<vrfusion::RawPipTag> pipTag={}) {
         std::lock_guard<std::mutex> lk(m_frameMutex);
         if (!m_running) return; // retirement clears the published fields under this lock
+        m_rawPip.Finish(pipTag,epoch,m_phoneGate.Epoch(),g_kinectCamSelection.load(),writeOk,writeStartedUs,writeEndedUs);
         if (writeOk) {
             const int64_t captureAge = PhoneFrameCursor::CaptureAgeAtWrite(presentedUs, writeStartedUs, epoch, m_phoneGate.Epoch());
             g_phonePipeCaptureAgeUs.store(captureAge);
@@ -768,6 +789,9 @@ private:
                                     std::lock_guard<std::mutex> lk(m_frameMutex);
                                     m_frameBuffer = std::move(composed);
                                     m_frameEpoch = m_stagingEpoch[readStg];
+                                    // Set only from the actual branch which drew the
+                                    // PiP into these immutable raw RGBA bytes.
+                                    m_framePipTag=camMode==4?std::optional<vrfusion::RawPipTag>{vrfusion::RawPipTag{camSelection,camPtr!=nullptr}}:std::nullopt;
                                     // Full-screen passthrough does not show the SteamVR frame.
                                     m_framePresentedUs = (camMode >= 1 && camMode <= 3) ? 0 : m_stagingPresentedUs[readStg];
                                     if (m_frameEpoch == m_phoneGate.Epoch()) m_readyEpoch = m_frameEpoch;
@@ -881,6 +905,7 @@ private:
             g_phonePipeWriteEndedUs.store(0);
             g_phonePipeCaptureAgeUs.store(-1);
             g_phonePipeSceneFpsMilli.store(-1);
+            {std::lock_guard<std::mutex> lk(m_frameMutex);m_rawPip.Clear();}
             m_pipeConnected.store(true);
             PhoneFrameCursor cursor;
             PhoneSceneRate sceneRate;
@@ -890,6 +915,7 @@ private:
                 uint64_t epoch = 0;
                 int64_t presentedUs = 0;
                 vrfusion::StereoFramePool::Snapshot sendBuf;
+                std::optional<vrfusion::RawPipTag> pipTag;
                 {
                     std::unique_lock<std::mutex> lk(m_frameMutex);
                     for (;;) {
@@ -909,6 +935,7 @@ private:
                         if (!m_frameBuffer || m_frameBuffer->size() != STREAM_FRAME_BYTES) continue;
                         sendBuf = m_frameBuffer;
                         presentedUs = m_framePresentedUs;
+                        pipTag=m_framePipTag;
                     }
                 }
 
@@ -939,7 +966,7 @@ private:
                     CountCapture(g_capture.pipeWrites);
                     CountCapture(g_capture.pipeWriteUs, writeEndedUs - writeStartedUs);
                 }
-                FinishPhonePipeWrite(writeOk, writeStartedUs, writeEndedUs, presentedUs, epoch, sceneRate);
+                FinishPhonePipeWrite(writeOk, writeStartedUs, writeEndedUs, presentedUs, epoch, sceneRate,pipTag);
                 if (!writeOk) {
                     m_pipeConnected.store(false);
                     break;
@@ -1125,6 +1152,8 @@ private:
     int64_t m_framePresentedUs = 0;
     vrfusion::StereoFramePool m_framePool{STREAM_FRAME_BYTES};
     vrfusion::StereoFramePool::Snapshot m_frameBuffer;
+    std::optional<vrfusion::RawPipTag> m_framePipTag; // m_frameMutex
+    vrfusion::RawPipHandoff m_rawPip; // m_frameMutex
     std::shared_ptr<const std::vector<uint8_t>> m_camCopySnap;
     uint64_t m_camCopySequence = 0;
 };
@@ -1563,6 +1592,7 @@ public:
         }
     }
 
+    std::optional<vrfusion::RawPipReport> RawPipReply(){return m_activated?m_mirrorPresenter.RawPipReply():std::nullopt;}
     std::string PresentCadenceReply() {return m_activated?m_mirrorPresenter.PresentCadenceReply():vrfusion::PresentCadence::Format(std::nullopt);}
 
     void WaitForPresent() override {
@@ -2449,7 +2479,7 @@ static void RetireRadarSensorSamples() {
         std::lock_guard<std::mutex> lock(g_obstacleSampleMutex);
         g_nearestObstacleDist=99.0f;g_lastObstacleSampleMs=0;g_lastDepthCoverageMs=0;
         std::fill_n(g_depthCoverage,3,-1);std::fill_n(g_depthCoverage3x3,9,-1);
-        g_depthLowEdgeBits=0;g_depthStability.Reset();g_soleReference.Reset();
+        g_depthLowEdgeBits=0;g_depthStability.Reset();g_soleReference.Reset();g_depthPair.Reset();g_depthPairRetired.store(true);
     }
 }
 struct RadarTelemetrySnapshot {
@@ -3285,7 +3315,7 @@ static void KinectThread() {
     bool lastRoleMirror=false,lastRoleSwapped=false;
     vrfusion::KinectJointShadow jointShadow;
     const auto invalidateBody = [&]() {
-        RetireElbowPreview();RetireSoleReference();
+        RetireElbowPreview();RetireSoleReference();RetireDepthPair();
         jointShadow.Retire();skeletonDiag.jointShadow={};
         InvalidateHmdYawObservation();
         coupledHandsGuard.Reset();
@@ -3522,6 +3552,24 @@ static void KinectThread() {
                 if(!shadowObserved)jointShadow.RetireAt(rawConfidenceFrame.liTimeStamp.QuadPart>0?
                     static_cast<uint64_t>(rawConfidenceFrame.liTimeStamp.QuadPart):0,skeletonSampleMs);
                 skeletonDiag.jointShadow=jointShadow.Snapshot();
+                // F7: compare raw SDK metadata for an already-selected body
+                // with the next usable depth acquisition; no label inference.
+                if(shadowObserved&&alignmentFrameCurrent&&selection.index){
+                    const auto& raw=rawConfidenceFrame.SkeletonData[*selection.index];
+                    std::unique_lock<std::mutex> owner(g_kinectSensorMutex,std::try_to_lock);
+                    if(owner.owns_lock()){
+                        const auto tilt=g_kinectTiltMailbox.StableGeneration();
+                        std::unique_lock<std::mutex> sample(g_obstacleSampleMutex,std::try_to_lock);
+                        if(sample.owns_lock()){
+                            if(g_depthPairRetired.exchange(false))g_depthPair.Reset();
+                            if(g_running.load()&&g_kinectSelectedActive.load()&&tilt==shadowTiltBefore&&
+                                !g_pendingSeatedChange.load()&&shadowSeated==g_kinectSeated.load())
+                                g_depthPair.Skeleton(g_kinectSensorSelector.ActiveRoute(),raw.dwTrackingID,tilt,shadowSeated,
+                                    static_cast<uint64_t>(rawConfidenceFrame.liTimeStamp.QuadPart),skeletonSampleMs);
+                            else g_depthPair.Reset();
+                        }else g_depthPairRetired.store(true);
+                    }else g_depthPairRetired.store(true);
+                }else RetireDepthPair();
                 // T4/R7 contextual raw ankle/foot clearance above the SDK's own
                 // plane estimate, not sole contact or a calibrated floor fit.
                 if(shadowObserved&&alignmentFrameCurrent&&!shadowSeated&&selection.index){
@@ -4379,7 +4427,7 @@ static void KinectThread() {
                     g_kinectTracking = true;
                     lostFrames = 0;
                 } else {
-                    RetireElbowPreview();RetireSoleReference();
+                    RetireElbowPreview();RetireSoleReference();RetireDepthPair();
                     if(g_trackerLeftElbow)g_trackerLeftElbow->SetAdaptiveElbowOutput(false);
                     if(g_trackerRightElbow)g_trackerRightElbow->SetAdaptiveElbowOutput(false);
                     coupledHandsGuard.Reset();
@@ -4403,7 +4451,7 @@ static void KinectThread() {
                     std::chrono::steady_clock::now() - skeletonWorkStart).count();
                 frameBudget.ObserveSkeletonWorkMs(GetTickCount64(), skeletonWorkMs);
             } else {
-                RetireElbowPreview();RetireSoleReference();
+                RetireElbowPreview();RetireSoleReference();RetireDepthPair();
                 if(g_trackerLeftElbow)g_trackerLeftElbow->SetAdaptiveElbowOutput(false);
                 if(g_trackerRightElbow)g_trackerRightElbow->SetAdaptiveElbowOutput(false);
                 frameBudget.InterruptSkeletonWork();
@@ -4413,7 +4461,7 @@ static void KinectThread() {
                 InvalidateHmdYawObservation();
             }
         } else {
-            RetireElbowPreview();RetireSoleReference();
+            RetireElbowPreview();RetireSoleReference();RetireDepthPair();
             if(g_trackerLeftElbow)g_trackerLeftElbow->SetAdaptiveElbowOutput(false);
             if(g_trackerRightElbow)g_trackerRightElbow->SetAdaptiveElbowOutput(false);
             frameBudget.InterruptSkeletonWork();
@@ -4468,6 +4516,21 @@ static void KinectThread() {
                     if (depthLocked && lockedRect.pBits &&
                         vrfusion::HasKinectDepthCapacity(lockedRect.Pitch, lockedRect.size)) {
                         usableDepth=true;
+                        {
+                            std::unique_lock<std::mutex> owner(g_kinectSensorMutex,std::try_to_lock);
+                            if(owner.owns_lock()){
+                                const auto tilt=g_kinectTiltMailbox.StableGeneration();
+                                std::unique_lock<std::mutex> sample(g_obstacleSampleMutex,std::try_to_lock);
+                                if(sample.owns_lock()){
+                                    if(g_depthPairRetired.exchange(false))g_depthPair.Reset();
+                                    if(g_running.load()&&g_kinectSelectedActive.load()&&g_kinectTracking.load()&&
+                                        !g_pendingSeatedChange.load()&&tilt==depthTiltBefore)
+                                        g_depthPair.Depth(g_kinectSensorSelector.ActiveRoute(),tilt,g_kinectSeated.load(),
+                                            static_cast<uint64_t>(imgFrame.liTimeStamp.QuadPart),depthSampleMs);
+                                    else g_depthPair.Reset();
+                                }else g_depthPairRetired.store(true);
+                            }else g_depthPairRetired.store(true);
+                        }
                         if (radarDue && !skeletonPending()) {
                             // Build VFRadarPacket
                             VFRadarPacket rp{};
@@ -4621,7 +4684,7 @@ static void KinectThread() {
                 SafeReleaseImageFrame(sensor, hDepthStream, &imgFrame);
             }
             // A failed/invalid acquisition cannot bridge the diagnostic window.
-            if(!usableDepth){std::lock_guard<std::mutex> lk(g_obstacleSampleMutex);g_depthStability.Reset();}
+            if(!usableDepth){std::lock_guard<std::mutex> lk(g_obstacleSampleMutex);g_depthStability.Reset();g_depthPair.Reset();g_depthPairRetired.store(true);}
         }
 
         if ((activeMode == 1 || activeMode == 4) && allowAuxiliary(false) && hColorStream != INVALID_HANDLE_VALUE &&
@@ -5291,9 +5354,23 @@ static void DriverCommandThread() {
                     const auto depthStability=ReadDepthStability(GetTickCount64(),depthTilt);
                     if(depthStability&&g_kinectSensorSelector.Active()&&g_running.load()&&g_kinectSelectedActive.load()&&depthTilt==g_kinectTiltMailbox.StableGeneration())
                         reply += ";DEPTH_STABILITY="+vrfusion::FormatDepthStability(*depthStability);
+                    const auto seated=g_kinectSeated.load();
+                    std::optional<vrfusion::DepthPairReport> pair;
+                    {
+                        std::lock_guard<std::mutex> sample(g_obstacleSampleMutex);
+                        if(!g_depthPairRetired.load()&&g_kinectSensorSelector.Active()&&g_running.load()&&g_kinectSelectedActive.load()&&
+                            g_kinectTracking.load()&&!g_pendingSeatedChange.load())
+                            pair=g_depthPair.Read(g_kinectSensorSelector.ActiveRoute(),depthTilt,seated,GetTickCount64());
+                    }
+                    if(pair&&!g_depthPairRetired.load()&&depthTilt==g_kinectTiltMailbox.StableGeneration()&&seated==g_kinectSeated.load()&&
+                        !g_pendingSeatedChange.load()&&g_running.load()&&g_kinectSelectedActive.load()&&g_kinectTracking.load())
+                        reply += ";DEPTH_PAIR="+vrfusion::FormatDepthPair(*pair);
                     const auto sole=ReadSoleReference(g_kinectSensorSelector.ActiveRoute(),depthTilt,GetTickCount64());
                     if(sole&&g_kinectSensorSelector.Active()&&!g_kinectSeated.load()&&!g_pendingSeatedChange.load()&&depthTilt==g_kinectTiltMailbox.StableGeneration())
                         reply += ";SOLE_REFERENCE="+vrfusion::FormatSoleReference(*sole);
+                }
+                if (local&&g_hmd) {
+                    if(const auto pip=g_hmd->RawPipReply())reply += ";RAW_PIP="+vrfusion::FormatRawPip(*pip);
                 }
                 if (local) {
                     if(const auto submitted=ReadFbtSubmission(GetTickCount64()))

@@ -1657,6 +1657,33 @@ impl VRFusionApp {
         true
     }
 
+    fn accept_manual_appkey_draft(&mut self,st:&mut AppState)->bool{
+        if self.preview||self.tab!=Tab::Optics||self.profile_work.is_some()||self.import_panel.is_some()
+            ||self.profile_recipe.is_open()||self.pending_start_save.is_some()||self.starting.is_some()||self.stopping.is_some()
+            ||self.retry_stop_after_start||self.update_probe.installing(){
+            self.appkey_advisory.cancel_load_review();return false;
+        }
+        let mut shared=lock_unpoisoned(&self.state);
+        let now=Instant::now();
+        let base=profile_recipe::Draft::capture(st);
+        if shared.driver_binding_revision!=st.driver_binding_revision||profile_recipe::Draft::capture(&shared)!=base {
+            self.appkey_advisory.cancel_load_review();return false;
+        }
+        let Some(permit)=self.profile_session.profile_permit(now)else{self.appkey_advisory.cancel_load_review();return false;};
+        let Some(d)=self.appkey_advisory.take_load_review(&permit,base,st.driver_binding_revision,now)else{return false;};
+        let update=|target:&mut AppState|{
+            if let Some(v)=d.view_scale_x100{target.lens_scale=f32::from(v)/100.;}
+            if let Some(v)=d.vertical_offset{target.offset_y=i32::from(v);}
+            if let Some(v)=d.hud_scale_x100{target.hud_scale=f32::from(v)/100.;}
+        };
+        // Same draft-only path as portable recipes. Preserve all absent fields
+        // bit-exactly, cancel stale queued edits, and reuse the one-shot Undo.
+        self.optics_pending=OpticsPending::default();
+        update(st);update(&mut shared);
+        self.profile_recipe.remember_undo(&permit,base,profile_recipe::Draft::capture(st),st.driver_binding_revision,now);
+        true
+    }
+
     fn undo_portable_recipe(&mut self,st:&mut AppState)->bool{
         if self.preview||self.tab!=Tab::Optics||self.profile_work.is_some()||self.import_panel.is_some()
             ||self.starting.is_some()||self.stopping.is_some()||self.retry_stop_after_start||self.update_probe.installing(){
@@ -4420,6 +4447,12 @@ impl VRFusionApp {
                                     });
                                 }else{ui.weak(Text::DepthStabilityUnavailable.get(en));}
                                 Self::help(ui,Text::DepthStabilityHint.get(en));
+                                ui.label(egui::RichText::new(Text::DepthPairTitle.get(en)).color(Self::INK));
+                                if let Some(pair)=st.driver_sample.and_then(|sample|sample.depth_pair(now)){
+                                    ui.weak(format!("{}: {} · {:.2} s · {}: {} ms",Text::DepthStabilitySamples.get(en),pair.count,f64::from(pair.span_ms)/1000.,Text::DepthStabilityAge.get(en),pair.age_ms));
+                                    ui.monospace(format!("{}: {} · {}: {} · {}: {}",Text::DepthPairEqual.get(en),pair.equal,Text::DepthPairEarlier.get(en),pair.depth_earlier,Text::DepthPairLater.get(en),pair.depth_later));
+                                }else{ui.weak(Text::DepthStabilityUnavailable.get(en));}
+                                Self::help(ui,Text::DepthPairHint.get(en));
                                 Self::help(ui, Text::MissingDepthDoesNotMeanClearSpace.get(en));
                                 let floor = st.driver_sample.and_then(|sample| sample.floor_distance(now))
                                     .map(|distance| format!("{distance:.3} {}", Text::M.get(en))).unwrap_or_else(|| "—".into());
@@ -4678,6 +4711,11 @@ impl VRFusionApp {
                             appkey_advice_ui::draw(ui,en,&mut self.appkey_advisory,allowed,at);
                             appkey_advice_ui::draw_visible_draft(ui,en,&mut self.appkey_advisory,allowed,st.lens_scale,st.offset_y,st.hud_scale);
                             appkey_advice_ui::draw_storage(ui,en,&mut self.appkey_advisory,allowed);
+                            let can_load=allowed&&recipe_allowed&&self.profile_work.is_none()&&self.import_panel.is_none()&&!self.profile_recipe.is_open();
+                            let draft_permit=can_load.then(||self.profile_session.profile_permit(Instant::now())).flatten();
+                            if appkey_advice_ui::draw_manual_load(ui,en,&mut self.appkey_advisory,draft_permit.as_ref(),&st){
+                                self.profile_feedback=Some(if self.accept_manual_appkey_draft(&mut st){Text::AppKeyDraftLoaded}else{Text::ProfileStale});
+                            }
                             if appkey_advice_ui::draw_scene(ui,en,&self.appkey_advisory,scope.is_some(),Instant::now()){
                                 if let Some(scope)=scope.as_ref(){self.request_appkey_scene(scope);}
                             }
@@ -5713,6 +5751,16 @@ if ui.add_enabled(sensor_controls_allowed,egui::Button::new(Text::SetCurrentAsCe
                                     }
                                 }
                             });
+                            if st.cam_mode==4 {
+                                let observation=st.driver_sample.and_then(|sample|sample.raw_pip(Instant::now()));
+                                ui.label(match observation{
+                                    Some(r) if r.copied=>Text::RawPipCopied.get(en),
+                                    Some(_)=>Text::RawPipNotCopied.get(en),
+                                    None=>Text::RawPipUnknown.get(en)
+                                });
+                                if let Some(r)=observation{ui.weak(format!("{}: {} ms",Text::DepthStabilityAge.get(en),r.age_ms));}
+                                Self::help(ui,Text::RawPipHint.get(en));
+                            }
                         });
                     }
 
@@ -8537,6 +8585,51 @@ mod tests {
         set_state_optics(&mut lock_unpoisoned(&app.state),after);assert!(!app.accept_portable_recipe(&mut st,stale));
         let active=app.profile_session.profile_permit(now).unwrap();assert!(app.profile_recipe.open(&active,now));app.profile_recipe.text=profile_recipe::encode(before).unwrap();
         let mut pad=None;app.select_tab(Tab::Dashboard,&mut pad);assert!(!app.profile_recipe.is_open()&&app.profile_recipe.text.is_empty()&&app.profile_recipe.purge);
+    }
+
+    #[test]
+    fn manual_appkey_review_loads_only_present_fields_and_undoes_without_writes(){
+        let root=Path::new("synthetic-appkey-load-no-writes");let mut app=offline_test_app(root);app.preview=false;app.tab=Tab::Optics;
+        let now=Instant::now();let pair=profile_store::Pair::new("00000000-0000-4000-8000-000000000033","pair").unwrap();
+        let route=(None,"192.0.2.10".into(),"synthetic".into(),"synthetic".into());
+        app.profile_session.observe(Some((route.clone(),now+Duration::from_secs(60))),Some((pair.clone(),now+Duration::from_secs(60))),now);
+        let permit=app.profile_session.profile_permit(now).unwrap();let mut st=lock_unpoisoned(&app.state).clone();
+        st.ipd_mm=63.127;st.lens_scale=1.037;st.hud_scale=1.123;
+        *lock_unpoisoned(&app.state)=st.clone();
+        let before=profile_recipe::Draft::capture(&st);
+        app.appkey_advisory.enabled=true;
+        app.appkey_advisory.rule_key="fixture.App".into();
+        app.appkey_advisory.hud_enabled=true;app.appkey_advisory.hud_scale=125;
+        app.appkey_advisory.add_rule(now);
+        assert!(app.appkey_advisory.manual_proposal(now).is_none());
+        let review=|app:&mut VRFusionApp,st:&AppState,permit:&profile_session::ProfilePermit|{
+            let at=Instant::now();
+            app.appkey_advisory.candidate="fixture.App".into();app.appkey_advisory.preview(at);
+            assert!(app.appkey_advisory.begin_load_review(permit,profile_recipe::Draft::capture(st),st.driver_binding_revision,at));
+        };
+        review(&mut app,&st,&permit);
+        app.optics_pending.set(0,"192.0.2.10","SET_SCALE 1.01".into(),now,permit.send_permit());
+        assert!(app.accept_manual_appkey_draft(&mut st));
+        assert_eq!(st.hud_scale,1.25);
+        assert_eq!(st.ipd_mm.to_bits(),63.127_f32.to_bits());
+        assert_eq!(st.lens_scale.to_bits(),1.037_f32.to_bits());
+        assert!(profile_recipe::Draft::capture(&lock_unpoisoned(&app.state))==profile_recipe::Draft::capture(&st));
+        assert!(app.optics_pending.slots.iter().all(Option::is_none));
+        assert!(!app.accept_manual_appkey_draft(&mut st));
+        assert!(app.undo_portable_recipe(&mut st));assert!(profile_recipe::Draft::capture(&st)==before);
+        assert!(!app.undo_portable_recipe(&mut st));
+        review(&mut app,&st,&permit);
+        lock_unpoisoned(&app.state).lens_scale=1.038;
+        assert!(!app.accept_manual_appkey_draft(&mut st));
+        *lock_unpoisoned(&app.state)=st.clone();
+        review(&mut app,&st,&permit);
+        app.profile_session.revoke();
+        app.profile_session.observe(Some((route,now+Duration::from_secs(60))),Some((pair,now+Duration::from_secs(60))),now);
+        assert!(!app.accept_manual_appkey_draft(&mut st));
+        let active=app.profile_session.profile_permit(now).unwrap();
+        review(&mut app,&st,&active);
+        app.appkey_advisory.invalidate();assert!(!app.accept_manual_appkey_draft(&mut st));
+        assert!(profile_recipe::Draft::capture(&st)==before&&!app.ui_cfg_dirty&&!app.stream_cfg_dirty&&!root.exists());
     }
 
     #[test]

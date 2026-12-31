@@ -363,7 +363,7 @@
     <string name="portable_optics_undo">Undo last display import</string>
     <string name="portable_optics_undone">Previous four local display values restored.</string>
     <string name="portable_optics_undo_expired">Undo unavailable: the window, settings or time changed.</string>
-    <string name="portable_optics_waiting">Paste the recipe and review within 30 s.</string>
+    <string name="portable_optics_waiting">Paste the recipe and press Review on the keyboard or the button within 30 s.</string>
     <string name="portable_optics_review">Review</string>
     <string name="portable_optics_apply">Apply local</string>
     <string name="portable_optics_cancel">Cancel</string>

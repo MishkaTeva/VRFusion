@@ -4,6 +4,7 @@ use crate::appkey_advice::{self, Field, Outcome, Rule};
 use crate::appkey_scene::{self,Job,Pending,Poll,Receipt,Scope};
 use crate::appkey_rule_store::{self,StoredRule};
 use std::path::Path;
+use crate::{profile_recipe,profile_session::ProfilePermit};
 use std::time::{Duration, Instant};
 
 pub(crate) const MAX_KEY_CHARS: usize = 127;
@@ -14,6 +15,14 @@ const PREVIEW_TTL: Duration = Duration::from_secs(10);
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub(crate) enum StorageNotice{Saved(usize),Loaded(usize),Missing,Busy,Refused}
 
+// Only a manual lookup can authorize this review. A failed Add or a sampled
+// live scene is never a source of draft changes.
+struct LoadReview {
+    permit:ProfilePermit,
+    base:profile_recipe::Draft,
+    revision:u64,
+    proposed:appkey_advice::Draft,
+}
 pub(crate) struct ManualAdvice {
     pub(crate) enabled: bool,
     pub(crate) rule_key: String,
@@ -27,6 +36,8 @@ pub(crate) struct ManualAdvice {
     rules: Vec<StoredRule>,
     pub(crate) storage_notice:Option<StorageNotice>,
     preview: Option<(Instant, Outcome)>,
+    manual_lookup:bool,
+    load_review:Option<LoadReview>,
     scene_pending:Option<Pending>,
     scene_receipt:Option<Receipt>,
     pub(crate) purge_rule: bool,
@@ -36,7 +47,7 @@ impl Default for ManualAdvice {
     fn default() -> Self {
         Self { enabled: false, rule_key: String::new(), candidate: String::new(),
             view_enabled: false, view_scale: 100, offset_enabled: false, offset: 0,
-            hud_enabled: false, hud_scale: 100, rules: Vec::new(), storage_notice:None, preview: None,scene_pending:None,scene_receipt:None,
+            hud_enabled: false, hud_scale: 100, rules: Vec::new(), storage_notice:None, preview: None,manual_lookup:false,load_review:None,scene_pending:None,scene_receipt:None,
             purge_rule: false, purge_candidate: false }
     }
 }
@@ -46,9 +57,9 @@ impl ManualAdvice {
     }
     pub(crate) fn reconcile(&mut self, allowed: bool, now: Instant) {
         if !allowed { self.clear(); return; }
-        if self.preview.is_some() && self.result(now).is_none() { self.preview = None; }
+        if self.preview.is_some() && self.result(now).is_none() { self.preview = None;self.manual_lookup=false;self.load_review=None; }
     }
-    pub(crate) fn invalidate(&mut self) { self.preview = None;self.scene_pending=None;self.scene_receipt=None; }
+    pub(crate) fn invalidate(&mut self) { self.preview = None;self.manual_lookup=false;self.load_review=None;self.scene_pending=None;self.scene_receipt=None; }
     pub(crate) fn reject_editor(&mut self, rule: bool, now: Instant) {
         self.invalidate();
         if rule { self.rule_key = String::new(); self.purge_rule = true; }
@@ -130,7 +141,31 @@ impl ManualAdvice {
         self.purge_candidate = true;
         let result = appkey_advice::preview_manual(&self.borrowed_rules(), &candidate);
         self.preview = Some((now, result));
+        self.manual_lookup=true;
     }
+    pub(super) fn manual_proposal(&self,now:Instant)->Option<appkey_advice::Draft>{
+        if !self.manual_lookup{return None;}
+        match self.result(now)?{Outcome::Proposed(d)=>Some(d),_=>None}
+    }
+    pub(super) fn begin_load_review(&mut self,active:&ProfilePermit,base:profile_recipe::Draft,revision:u64,now:Instant)->bool{
+        self.load_review=None;
+        let Some(proposed)=self.manual_proposal(now)else{return false;};
+        if !active.valid_now(){return false;}
+        self.load_review=Some(LoadReview{permit:active.clone(),base,revision,proposed});true
+    }
+    pub(super) fn load_review(&mut self,active:Option<&ProfilePermit>,base:profile_recipe::Draft,revision:u64,now:Instant)->Option<appkey_advice::Draft>{
+        let proposal=self.manual_proposal(now);
+        let valid=self.load_review.as_ref().is_some_and(|r|active.is_some_and(|p|
+            p.valid_now()&&r.permit.valid_now()&&p.selection()==r.permit.selection()&&p.send_permit().same_epoch(&r.permit.send_permit())
+            &&r.base==base&&r.revision==revision&&proposal==Some(r.proposed)));
+        if !valid{self.load_review=None;}
+        self.load_review.as_ref().map(|r|r.proposed)
+    }
+    pub(super) fn take_load_review(&mut self,active:&ProfilePermit,base:profile_recipe::Draft,revision:u64,now:Instant)->Option<appkey_advice::Draft>{
+        let value=self.load_review(Some(active),base,revision,now);
+        self.invalidate();value
+    }
+    pub(super) fn cancel_load_review(&mut self){self.load_review=None;}
     pub(crate) fn result(&self, now: Instant) -> Option<Outcome> {
         if !self.enabled { return None; }
         let (at, result) = self.preview?;

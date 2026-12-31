@@ -25,6 +25,43 @@ impl Stability {
     }
 }
 
+// Comparisons of already-acquired SDK metadata. Counts neither establish
+// co-capture nor associate player labels or tracking IDs.
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub(super) struct PairCadence {
+    pub count:u8,pub span_ms:u16,pub age_ms:u16,
+    pub equal:u8,pub depth_earlier:u8,pub depth_later:u8,
+}
+impl PairCadence {
+    pub(super) fn parse(raw:&str)->Option<Self>{
+        fn num(s:&str)->Option<u16>{if s.is_empty()||s.len()>4||s.len()>1&&s.starts_with('0')||!s.bytes().all(|b|b.is_ascii_digit()){return None;}s.parse().ok()}
+        let mut f=raw.split(',');if f.next()!=Some("1"){return None;}
+        let count=num(f.next()?)?;let span_ms=num(f.next()?)?;let age_ms=num(f.next()?)?;
+        let equal=num(f.next()?)?;let earlier=num(f.next()?)?;let later=num(f.next()?)?;
+        if f.next().is_some()||!(8..=64).contains(&count)||span_ms<500||age_ms>=250||
+            span_ms.checked_add(age_ms)? >=2000||equal.checked_add(earlier)?.checked_add(later)?!=count{return None;}
+        Some(Self{count:count as u8,span_ms,age_ms,equal:equal as u8,depth_earlier:earlier as u8,depth_later:later as u8})
+    }
+    pub(super) fn at_poll(mut self,received:Instant,now:Instant)->Option<Self>{
+        let age=std::time::Duration::from_millis(self.age_ms.into()).saturating_add(now.checked_duration_since(received)?);
+        if age>=std::time::Duration::from_millis(1000)||u64::from(self.span_ms)+age.as_millis() as u64>=2000{return None;}
+        self.age_ms=age.as_millis() as u16;Some(self)
+    }
+}
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub(super) struct RawPip {pub copied:bool,pub age_ms:u16}
+impl RawPip {
+    pub(super) fn parse(raw:&str)->Option<Self>{
+        let mut f=raw.split(',');if f.next()!=Some("1"){return None;}
+        let copied=match f.next()?{"0"=>false,"1"=>true,_=>return None};
+        let age=f.next()?;if f.next().is_some()||age.is_empty()||age.len()>3||age.len()>1&&age.starts_with('0')||!age.bytes().all(|b|b.is_ascii_digit()){return None;}
+        let age_ms=age.parse::<u16>().ok()?;(age_ms<500).then_some(Self{copied,age_ms})
+    }
+    pub(super) fn at_poll(mut self,received:Instant,now:Instant)->Option<Self>{
+        let age=std::time::Duration::from_millis(self.age_ms.into()).saturating_add(now.checked_duration_since(received)?);
+        if age>=std::time::Duration::from_millis(1000){return None;}self.age_ms=age.as_millis() as u16;Some(self)
+    }
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Cell {
     pub(super) percent: u8,
@@ -52,6 +89,35 @@ impl GridPresentation {
 mod tests {
     use super::*;
     use std::time::Duration;
+    #[test]
+    fn raw_pip_receipt_distinguishes_absent_unknown_and_copied(){
+        let now=Instant::now();
+        let copied=DriverSample::parse("RAW_PIP=1,1,499",now);
+        assert!(copied.raw_pip(now).unwrap().copied);
+        assert!(copied.raw_pip(now+Duration::from_millis(500)).is_some());
+        assert!(copied.raw_pip(now+Duration::from_millis(501)).is_none());
+        assert!(copied.raw_pip(now-Duration::from_millis(1)).is_none());
+        assert!(!DriverSample::parse("RAW_PIP=1,0,20",now).raw_pip(now).unwrap().copied);
+        for bad in ["CAM_READY=1","RAW_PIP=1,2,0","RAW_PIP=1,1,500","RAW_PIP=1,1,01","RAW_PIP=1,1,0;RAW_PIP=1,0,0","RAW_PIP =1,1,0","RAW_PIP=1,1,0;RAW_PIP"]{
+            assert!(DriverSample::parse(bad,now).raw_pip(now).is_none(),"{bad}");
+        }
+    }
+    #[test]
+    fn pair_cadence_strict_counts_and_age(){
+        let now=Instant::now();let status="DEPTH_PAIR=1,8,560,3,3,3,2";
+        let sample=DriverSample::parse(status,now);let p=sample.depth_pair(now).unwrap();
+        assert_eq!((p.count,p.span_ms,p.age_ms,p.equal,p.depth_earlier,p.depth_later),(8,560,3,3,3,2));
+        assert!(sample.depth_pair(now+Duration::from_millis(996)).is_some());
+        assert!(sample.depth_pair(now+Duration::from_millis(997)).is_none());
+        assert!(sample.depth_pair(now-Duration::from_millis(1)).is_none());
+        for malformed in [format!("{status};{status}"),format!("{status};DEPTH_PAIR"),status.replace("DEPTH_PAIR=","DEPTH_PAIR ="),format!("{status},1"),
+            status.replace("1,8","1,08"),status.replace("560","499"),status.replace("560","1998"),status.replace(",3,3,3,2",",250,3,3,2"),
+            status.replace(",3,3,3,2",",3,4,3,2"),status.replace(",3,3,3,2",",3,-1,3,6")]{assert!(DriverSample::parse(&malformed,now).depth_pair(now).is_none(),"{malformed}");}
+        assert!(DriverSample::parse("DEPTH_AGE=0",now).depth_pair(now).is_none());
+        let near=DriverSample::parse("DEPTH_PAIR=1,8,1900,20,8,0,0",now);
+        assert!(near.depth_pair(now+Duration::from_millis(79)).is_some());
+        assert!(near.depth_pair(now+Duration::from_millis(80)).is_none());
+    }
     #[test]
     fn stability_window_receipt_is_bounded_and_expires_without_new_poll(){
         let now=Instant::now();let body="1,8,770,30,0,7,1,8,2,9,3,10,4,11,5,12,6,13,7,14,8,15";
