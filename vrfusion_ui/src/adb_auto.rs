@@ -4,7 +4,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{mpsc, Arc, Mutex},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -72,7 +72,37 @@ struct State {
     target: Option<Target>,
     revision: u64,
     status: Status,
+    connected_started: Option<Instant>,
+    status_high_water: Option<Instant>,
     read_cancel: Option<Arc<crate::adb_client::Cancel>>,
+}
+
+// Polls normally repeat every ten seconds. An old positive result must not
+// authorize an exact USB serial or its WLAN address indefinitely while a
+// later probe stalls, a computer sleeps, or its worker exits.
+const CONNECTED_MAX_AGE: Duration = Duration::from_secs(15);
+impl State {
+    fn status_at(&mut self, now: Instant) -> Status {
+        let current_clock = self.status_high_water.is_none_or(|old| now >= old);
+        if current_clock { self.status_high_water = Some(now); }
+        if matches!(self.status, Status::Connected { .. }) && (!current_clock ||
+            !self.connected_started.and_then(|start| now.checked_duration_since(start)).is_some_and(|age| age < CONNECTED_MAX_AGE)) {
+            self.status = Status::Waiting;
+            self.connected_started = None;
+        }
+        self.status.clone()
+    }
+    fn publish_probe(&mut self, status: Status, started: Instant, now: Instant) {
+        let current_clock = self.status_high_water.is_none_or(|old| now >= old);
+        if current_clock { self.status_high_water = Some(now); }
+        self.connected_started = None;
+        self.status = if matches!(status, Status::Connected { .. }) {
+            if current_clock && now.checked_duration_since(started).is_some_and(|age| age < CONNECTED_MAX_AGE) {
+                self.connected_started = Some(started);
+                status
+            } else { Status::Waiting }
+        } else { status };
+    }
 }
 
 pub(crate) struct AdbAuto {
@@ -87,6 +117,8 @@ impl AdbAuto {
             target: None,
             revision: 0,
             status: Status::Disabled,
+            connected_started: None,
+            status_high_water: None,
             read_cancel:None,
         }));
         let (wake, rx) = mpsc::sync_channel(1);
@@ -105,6 +137,7 @@ impl AdbAuto {
         state.target_text = value.to_owned();
         state.target = Target::parse(value);
         state.revision = state.revision.wrapping_add(1);
+        state.connected_started = None;
         state.status = if value.is_empty() {
             Status::Disabled
         } else if state.target.is_some() {
@@ -121,12 +154,13 @@ impl AdbAuto {
             if let Some(cancel)=state.read_cancel.take(){cancel.cancel();}
             state.revision = state.revision.wrapping_add(1);
             state.status = Status::Waiting;
+            state.connected_started = None;
             let _ = self.wake.try_send(());
         }
     }
 
     pub(crate) fn status(&self) -> Status {
-        crate::lock_unpoisoned(&self.state).status.clone()
+        crate::lock_unpoisoned(&self.state).status_at(Instant::now())
     }
 }
 
@@ -165,6 +199,7 @@ fn worker(adb: PathBuf, state: Arc<Mutex<State>>, wake: mpsc::Receiver<()>) {
             }
             continue;
         };
+        let started = Instant::now();
         let status = probe_target(&target, |args| {
             if crate::lock_unpoisoned(&state).revision != revision {
                 return Err(io::Error::new(
@@ -174,7 +209,16 @@ fn worker(adb: PathBuf, state: Arc<Mutex<State>>, wake: mpsc::Receiver<()>) {
             }
             run_adb(&adb,args,&cancel)
         });
-        let delay = if matches!(status, Status::Connected { .. }) {
+        let connected = {
+            let mut state = crate::lock_unpoisoned(&state);
+            if state.revision != revision {
+                continue;
+            }
+            state.read_cancel=None;
+            state.publish_probe(status, started, Instant::now());
+            matches!(state.status, Status::Connected { .. })
+        };
+        let delay = if connected {
             retry = FIRST_RETRY;
             HEALTH_CHECK
         } else {
@@ -182,14 +226,6 @@ fn worker(adb: PathBuf, state: Arc<Mutex<State>>, wake: mpsc::Receiver<()>) {
             retry = (retry * 2).min(MAX_RETRY);
             delay
         };
-        {
-            let mut state = crate::lock_unpoisoned(&state);
-            if state.revision != revision {
-                continue;
-            }
-            state.read_cancel=None;
-            state.status = status;
-        }
         if matches!(
             wake.recv_timeout(delay),
             Err(mpsc::RecvTimeoutError::Disconnected)
@@ -223,7 +259,7 @@ fn rejected_transport(text: &str) -> Transport {
 }
 
 fn transport(reply: &Reply) -> Transport {
-    if reply.success && reply.text.lines().any(|line| line.trim() == "device") {
+    if reply.success && reply.text.trim() == "device" {
         return Transport::Device;
     }
     rejected_transport(&reply.text)
@@ -459,6 +495,32 @@ fn run_adb(adb: &Path, args: &[&str],cancel:&crate::adb_client::Cancel) -> io::R
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn connected_probe_age_and_clock_fence_uses_request_start(){
+        let at=Instant::now();
+        let mut state=State {target_text:"USB".into(),target:Target::parse("USB"),revision:1,
+            status:Status::Waiting,connected_started:None,status_high_water:None,read_cancel:None};
+        let connected=Status::Connected {endpoint:"USB".into(),ip:None,control_ip:None,battery:Some(75),charging:true};
+        state.publish_probe(connected.clone(),at,at+Duration::from_secs(10));
+        assert_eq!(state.status_at(at+CONNECTED_MAX_AGE-Duration::from_nanos(1)),connected);
+        assert_eq!(state.status_at(at+CONNECTED_MAX_AGE),Status::Waiting);
+        // An expired positive cannot reappear after clock regression.
+        assert_eq!(state.status_at(at+Duration::from_secs(11)),Status::Waiting);
+        state.publish_probe(connected.clone(),at+Duration::from_secs(11),at+Duration::from_secs(12));
+        assert_eq!(state.status_at(at+Duration::from_secs(12)),Status::Waiting);
+        state.publish_probe(connected.clone(),at+Duration::from_secs(16),at+Duration::from_secs(17));
+        assert_eq!(state.status_at(at+Duration::from_secs(17)),connected);
+        // A new probe spanning the entire age cap must not publish authority.
+        state.publish_probe(connected.clone(),at+Duration::from_secs(18),at+Duration::from_secs(33));
+        assert_eq!(state.status_at(at+Duration::from_secs(33)),Status::Waiting);
+        // A current request can recover without carrying old evidence.
+        state.publish_probe(connected.clone(),at+Duration::from_secs(34),at+Duration::from_secs(35));
+        assert_eq!(state.status_at(at+Duration::from_secs(35)),connected);
+        assert_eq!(state.status_at(at+Duration::from_secs(34)),Status::Waiting);
+        for mixed in ["device\noffline","device\nerror: device unauthorized","junk\ndevice"]{
+            assert_ne!(transport(&Reply{success:true,text:mixed.into()}),Transport::Device);
+        }
+    }
     use std::collections::VecDeque;
     #[test]
     fn smart_state_preserves_denial_and_only_unavailable_allows_cli() {

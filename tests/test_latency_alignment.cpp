@@ -248,6 +248,23 @@ int main() {
         assert(newSensor.Observe(1,1));
     }
 
+    // Independent image streams share the same strict source/receipt
+    // chronology, but not the same fence. A newer receipt alone cannot
+    // make a repeated SDK image current for radar or camera publication.
+    {
+        KinectSourceFrameFence depth, color;
+        assert(depth.Observe(100,10));
+        assert(color.Observe(10,10));
+        assert(!depth.Observe(100,20));
+        assert(color.Observe(11,20));
+        assert(!depth.Observe(101,19));
+        assert(!depth.Observe(101,21));
+        assert(depth.Observe(102,22));
+        assert(!color.Observe(0,21));
+        assert(!color.Observe(12,21));
+        assert(color.Observe(13,22));
+    }
+
     std::printf("LATENCY_ALIGNMENT_PASS\n");
     return 0;
 }

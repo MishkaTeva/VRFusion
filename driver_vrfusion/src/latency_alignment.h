@@ -52,7 +52,7 @@ inline bool AlignFinite(const AlignVec3& v) noexcept {
 // A duplicate SDK frame cannot be made new by a later PC receipt. An owned
 // sensor acquisition thread has its own instance; mapping/body/tilt changes
 // retire motion but do not reset this source high-water fence.
-class KinectAlignmentFrameFence {
+class KinectSourceFrameFence {
 public:
     bool Observe(uint64_t source,uint64_t receipt) noexcept {
         const bool current=source!=0 && receipt!=0 && source>highestSource_ && receipt>highestReceipt_;
@@ -63,6 +63,7 @@ public:
 private:
     uint64_t highestSource_=0,highestReceipt_=0;
 };
+using KinectAlignmentFrameFence = KinectSourceFrameFence;
 
 class KinectLatencyAligner {
 public:

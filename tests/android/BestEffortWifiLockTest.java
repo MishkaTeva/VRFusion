@@ -7,13 +7,13 @@ public final class BestEffortWifiLockTest {
     }
     private static final class Fake implements BestEffortWifiLock.Lock {
         int configure, queries, acquires, releases, creations;
-        boolean held, failConfigure, failQuery, failAcquireBefore, failAcquireAfter, failReleaseBefore, failReleaseAfter;
+        boolean held, failConfigure, failQuery, failAcquireBefore, failAcquireAfter, failReleaseBefore, failReleaseAfter, silentRelease;
         Runnable queryHook;
         BestEffortWifiLock create() {return BestEffortWifiLock.create(() -> {creations++; return this;});}
         public void configure() {configure++; if (failConfigure) throw new SecurityException();}
         public boolean isHeld() {queries++; if(queryHook!=null){Runnable hook=queryHook;queryHook=null;hook.run();} if (failQuery) throw new SecurityException(); return held;}
         public void acquire() {acquires++; if (failAcquireBefore) throw new SecurityException(); held=true; if(failAcquireAfter)throw new IllegalStateException();}
-        public void release() {releases++; if(failReleaseBefore)throw new SecurityException(); held=false; if(failReleaseAfter)throw new IllegalStateException();}
+        public void release() {releases++; if(failReleaseBefore)throw new SecurityException(); if(!silentRelease)held=false; if(failReleaseAfter)throw new IllegalStateException();}
     }
     public static void main(String[] args) throws Exception {
         BestEffortWifiLock absent=BestEffortWifiLock.create(() -> null);
@@ -76,7 +76,11 @@ public final class BestEffortWifiLockTest {
         Fake after=new Fake();after.failAcquireAfter=true;lock=after.create();
         equal(BestEffortWifiLock.State.UNCERTAIN,lock.start());equal(true,after.held);equal(BestEffortWifiLock.State.IDLE,lock.stop());equal(false,after.held);equal(1,after.releases);
         Fake query=new Fake();query.failQuery=true;lock=query.create();
-        equal(BestEffortWifiLock.State.UNCERTAIN,lock.start());equal(0,query.acquires);equal(BestEffortWifiLock.State.IDLE,lock.stop());equal(1,query.releases);
+        equal(BestEffortWifiLock.State.UNCERTAIN,lock.start());equal(0,query.acquires);equal(BestEffortWifiLock.State.UNCERTAIN,lock.stop());equal(1,query.releases);
+        query.failQuery=false;equal(BestEffortWifiLock.State.IDLE,lock.stop());equal(1,query.releases);
+        Fake silent=new Fake();lock=silent.create();lock.start();silent.silentRelease=true;
+        equal(BestEffortWifiLock.State.UNCERTAIN,lock.stop());equal(true,silent.held);
+        silent.silentRelease=false;equal(BestEffortWifiLock.State.IDLE,lock.stop());equal(2,silent.releases);equal(false,silent.held);
         Fake partial=new Fake();lock=partial.create();lock.start();partial.failQuery=true;partial.failReleaseBefore=true;
         equal(BestEffortWifiLock.State.UNCERTAIN,lock.stop());equal(true,partial.held);equal(1,partial.releases);
         // No new handle or automatic acquire while the original is uncertain.
@@ -88,6 +92,12 @@ public final class BestEffortWifiLockTest {
         equal(BestEffortWifiLock.State.IDLE,lock.stop());equal(1,released.releases);
         // Existing framework lock state is adopted without a duplicate acquire.
         Fake held=new Fake();held.held=true;lock=held.create();equal(BestEffortWifiLock.State.HELD,lock.start());equal(0,held.acquires);lock.stop();equal(1,held.releases);
+        // The same retirement path is used by the service's CPU wake lock.
+        Fake wake=new Fake();wake.held=true;wake.failQuery=true;
+        equal(false,BestEffortLockRelease.releaseAndVerify(wake));equal(1,wake.releases);equal(false,wake.held);
+        wake.failQuery=false;equal(true,BestEffortLockRelease.releaseAndVerify(wake));equal(1,wake.releases);
+        wake.held=true;wake.failQuery=true;wake.failReleaseBefore=true;
+        equal(false,BestEffortLockRelease.releaseAndVerify(wake));equal(true,wake.held);equal(2,wake.releases);
         System.out.println("BEST_EFFORT_WIFI_LOCK_PASS");
     }
 }

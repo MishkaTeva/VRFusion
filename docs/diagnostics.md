@@ -1331,3 +1331,47 @@ The read-only VRChat FBT audit accepts only the recognized calibration
 lifecycle message forms. Unrecognized suffixes are uncertainty, never
 new attempt or completion authority. This is historical log evidence,
 not verification of current physical tracker accuracy.
+
+### J2/L5/F7: resource retirement and current presentation
+
+Native video cleanup checks the owned D3D device's explicit loss reason
+before returning a keyed slot and before per-resource teardown. A known
+removed, reset or hung device abandons that generation; a generic failure
+or an ordinary timeout alone does not establish device loss. Cancelled
+sessions remain cancelled. Synthetic cleanup replay is not a GPU reset test.
+
+The Android tracking service attempts release on its own CPU wake lock even
+when the ownership query fails; a failed query no longer skips subsequent
+Wi-Fi, transport and audio cleanup. The optional Wi-Fi lock remains uncertain
+until a local readback confirms it is not held. A later stop may retry the
+same handle. This does not establish actual radio performance or OEM power
+behavior.
+
+The isolated F7 coarse-mask presenter rechecks the caller's live ownership,
+receipt clock and backend generation before and after each presentation
+step, including cached visibility. A mismatch retires the preview lease.
+It is not a live silhouette acquisition or a physical visibility guarantee.
+
+G1 gives a queued skeleton frame precedence over new depth/radar or RGB
+work. The worker uses a non-consuming check of its manual-reset skeleton
+event and samples the auxiliary gate again immediately before conversion.
+An admitted conversion attempt is paced even if conversion fails; an
+earlier probe or a skipped attempt does not advance the pacing interval.
+Missing skeleton events may still provide depth-only diagnostics. Already
+entered SDK calls are not interrupted, and under continuous skeleton
+backlog radar/preview may become unavailable rather than remain falsely
+fresh. Actual Kinect latency and coverage require device validation.
+
+Depth and RGB frames also carry independent SDK timestamp and local
+receipt-order fences for the lifetime of the selected sensor. A duplicate,
+zero or regressing timestamp cannot renew coverage, radar or camera data.
+Rejected frames are still released to the SDK; previous valid receipts age
+normally. SDK timestamps are ordering witnesses, not measured capture times.
+
+Control Center ADB connection evidence is bounded to 15 seconds from the
+probe start; an overdue or backward-clock result is retired rather than
+reused as authority for a serial or its WLAN address. A completed local
+ADB reply still has to meet its request deadline and exact state framing.
+Android release metadata likewise expires from the check start; a delayed
+check or clock regression cannot enable an old installer. These are local
+evidence limits, not guarantees that a remote device remains connected.

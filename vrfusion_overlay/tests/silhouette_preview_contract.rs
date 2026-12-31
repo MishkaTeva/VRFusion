@@ -47,7 +47,7 @@ impl TextureBackend for Backend {
 trait TickAt { fn tick(&mut self,current:Current,receipt:Option<&Receipt<'_>>,now:Instant)->Presentation; }
 impl<B:TextureBackend> TickAt for Preview<'_,B> {
     fn tick(&mut self,current:Current,receipt:Option<&Receipt<'_>>,now:Instant)->Presentation {
-        self.tick_with_clock(current,receipt,||now)
+        self.tick_with_clock(||current,receipt,||now)
     }
 }
 const SCOPE: Scope=Scope{owner:11,epoch:12,lease:13};
@@ -161,11 +161,49 @@ fn expired_during_upload_is_never_shown_and_owner_revoke_clears() {
     // Initial check and pre-upload are fresh, then simulated blocking upload
     // crosses the 100 ms boundary before alpha/show.
     let mut times=[at,at+Duration::from_millis(99),at+Duration::from_millis(100)].into_iter();
-    assert_eq!(p.tick_with_clock(current(1),Some(&r),||times.next().unwrap()),Presentation::Hidden);
+    assert_eq!(p.tick_with_clock(||current(1),Some(&r),||times.next().unwrap()),Presentation::Hidden);
     assert_eq!(b.take(),["upload","alpha0","hide","clear"]);assert!(!b.visible.get());
     let b2=Backend::default();let mut p2=open(&b2,at);assert_eq!(p2.tick(current(1),Some(&r),at),Presentation::Visible);b2.take();
     assert_eq!(p2.tick(Current::Exact{scope:Scope{owner:99,..SCOPE},sequence:1},Some(&r),at),Presentation::Hidden);
     assert_eq!(b2.take(),["alpha0","hide","clear"]);assert!(b2.image.borrow().is_empty());
+}
+
+#[test]
+fn cached_receipt_rechecks_expiry_before_confirming_visibility() {
+    let at=Instant::now();let b=Backend::default();let mut p=open(&b,at);let mask=sample();let r=receipt(at,1,&mask);
+    assert_eq!(p.tick(current(1),Some(&r),at),Presentation::Visible);b.take();
+    let calls=Cell::new(0);
+    let observed=p.tick_with_clock(||current(1),Some(&r),||{
+        let n=calls.get();calls.set(n+1);at+Duration::from_millis(if n==0{99}else{100})
+    });
+    assert_eq!(observed,Presentation::Hidden);
+    assert_eq!(b.take(),["alpha0","hide","clear"]);assert!(!b.visible.get());
+}
+
+#[test]
+fn live_owner_change_at_each_presentation_boundary_retires_lease() {
+    let at=Instant::now();let mask=sample();let r=receipt(at,1,&mask);
+    // First live query establishes expected ownership; subsequent queries
+    // before upload and after upload/alpha/show may observe revocation.
+    for boundary in 1..=4 {
+        let b=Backend::default();let mut p=open(&b,at);let checks=Cell::new(0);
+        assert_eq!(p.tick_with_clock(||{
+            let n=checks.get();checks.set(n+1);if n>=boundary{Current::Missing}else{current(1)}
+        },Some(&r),||at),Presentation::Hidden);
+        let calls=b.take();assert!(calls.ends_with(&["alpha0","hide","clear"]));
+        if boundary<4{assert!(!calls.contains(&"show"));}
+        if boundary==1{assert!(!calls.contains(&"upload"));}
+        assert!(!b.visible.get());assert!(b.image.borrow().is_empty());
+        assert_eq!(p.tick(current(1),Some(&r),at),Presentation::Hidden);
+        assert!(b.take().is_empty());
+    }
+    let b=Backend::default();let mut p=open(&b,at);
+    assert_eq!(p.tick(current(1),Some(&r),at),Presentation::Visible);b.take();
+    let checks=Cell::new(0);
+    assert_eq!(p.tick_with_clock(||{
+        let n=checks.get();checks.set(n+1);if n==0{current(1)}else{current(2)}
+    },Some(&r),||at),Presentation::Hidden);
+    assert_eq!(b.take(),["alpha0","hide","clear"]);
 }
 
 #[test]

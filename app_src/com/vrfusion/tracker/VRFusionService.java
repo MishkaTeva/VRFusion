@@ -1145,8 +1145,12 @@ public class VRFusionService extends Service implements SensorEventListener {
             tcpCmdThread = null;
         }
 
-        if (wakeLock != null && wakeLock.isHeld()) {
-            try { wakeLock.release(); } catch (RuntimeException ignored) {}
+        final PowerManager.WakeLock ownedWakeLock = wakeLock;
+        if (ownedWakeLock != null && !BestEffortLockRelease.releaseAndVerify(new BestEffortLockRelease.Handle() {
+            public boolean isHeld() { return ownedWakeLock.isHeld(); }
+            public void release() { ownedWakeLock.release(); }
+        })) {
+            Log.w(TAG, "Service wake lock release uncertain");
         }
         if (wifiLock != null && wifiLock.stop() == BestEffortWifiLock.State.UNCERTAIN)
             Log.w(TAG, "Optional Wi-Fi lock release uncertain");

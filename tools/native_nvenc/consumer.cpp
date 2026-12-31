@@ -189,6 +189,12 @@ struct Consumer{
    abandoned=true;throw vrfusion_native::NativePowerFenceError(observation);
   }
  }
+ bool observeOwnedDeviceLoss() noexcept {
+  if(device&&vrfusion_native::NativeDeviceLossCode(0,static_cast<uint32_t>(device->GetDeviceRemovedReason()))==vrfusion::DiagnosticCode::DEVICE_REMOVED){
+   abandoned=true;return true;
+  }
+  return false;
+ }
  void guard(bool requireActive){if(cancelled()||(active&&a.seconds&&Clock::now()>=deadline))throw Stop();checkPowerFence();if(!alive(requireActive))throw std::runtime_error("producer generation/epoch/status/heartbeat changed");heartbeat();}
  void attach(){
   checkPowerFence();
@@ -250,6 +256,8 @@ struct Consumer{
   const auto until=Clock::now()+std::chrono::seconds(3);while(Clock::now()<until){guard(false);if(Load32(&st->status)==kActive){epoch=Load64(&st->epoch);req(epoch!=0,"invalid active epoch");active=true;frameTelemetry.BindGeneration(gen);sceneStages.Bind(gen,static_cast<uint64_t>(epoch));started=Clock::now();if(a.seconds)deadline=started+std::chrono::seconds(a.seconds);std::cout<<"GPU_NATIVE_ACTIVE generation="<<std::hex<<gen<<std::dec<<" producer="<<producer<<" epoch="<<epoch<<" codec="<<(a.codec==L"h264"?"h264":"hevc")<<"\n"<<std::flush;return;}std::this_thread::sleep_for(std::chrono::milliseconds(2));}throw std::runtime_error("producer didn't activate");}
  void release(SlotIn& sl){if(sl.held){
   checkPowerFence();
+  // A successful wait/encode is not permission to return a removed device's key.
+  if(observeOwnedDeviceLoss())throw vrfusion_native::NativeDeviceLossError();
   if(!vrfusion_native::MayReturnNativeSlot(abandoned,sl.held,sl.mapped!=nullptr,sl.inFlight)){abandoned=true;throw std::runtime_error("unsafe texture release");}
   const HRESULT r=sl.key->ReleaseSync(0);if(r!=S_OK){abandoned=true;hrFailure(r,"release producer key");}sl.held=false;
  }}
@@ -418,9 +426,7 @@ struct Consumer{
    // Do not hand a potentially in-use source back to its producer.
    if(locked)abandoned=true;
    for(const auto& sl:slots)if(sl.held||sl.inFlight||sl.mapped)abandoned=true;
-   if(device&&vrfusion_native::NativeDeviceLossCode(0,static_cast<uint32_t>(device->GetDeviceRemovedReason()))==vrfusion::DiagnosticCode::DEVICE_REMOVED){
-    abandoned=true;throw vrfusion_native::NativeDeviceLossError();
-   }
+   if(observeOwnedDeviceLoss())throw vrfusion_native::NativeDeviceLossError();
    throw;
   }
  }
@@ -430,16 +436,20 @@ struct Consumer{
   if(claimed){vrfusion_native::RetireOwnedClaim(st,gen,producer,static_cast<LONG>(pid));claimed=false;}
   if(enc){
    if(vrfusion_native::CheckNativePowerFence(powerFence)!=vrfusion_native::NativePowerObservation::Stable)abandoned=true;
+   // Stop/cancellation can bypass the exception-based device loss observation.
+   // Query the owned device before any per-resource cleanup, not just failures.
+   (void)observeOwnedDeviceLoss();
    // If the generation is abandoned, destroy the encoder without any per-slot
    // return/unmap/unregister operations. Never clean up an in-flight surface.
    for(const auto& sl:slots)if(sl.inFlight)abandoned=true;
    if(!abandoned&&locked){if(api.nvEncUnlockBitstream(enc,bitstream)==NV_ENC_SUCCESS)locked=false;else abandoned=true;}
    if(!abandoned){for(auto& sl:slots){
+    if(observeOwnedDeviceLoss())break;
     if(sl.mapped){if(api.nvEncUnmapInputResource(enc,sl.mapped)!=NV_ENC_SUCCESS){abandoned=true;break;}sl.mapped=nullptr;}
-    if(sl.held){if(!vrfusion_native::MayReturnNativeSlot(abandoned,sl.held,sl.mapped!=nullptr,sl.inFlight)){abandoned=true;break;}
+    if(sl.held){if(observeOwnedDeviceLoss()||!vrfusion_native::MayReturnNativeSlot(abandoned,sl.held,sl.mapped!=nullptr,sl.inFlight)){abandoned=true;break;}
      const HRESULT relHr=sl.key->ReleaseSync(0);if(relHr!=S_OK){std::cerr<<"GPU_NATIVE_CLEANUP_RELEASE_FAILED HRESULT="<<static_cast<unsigned>(relHr)<<"\n";abandoned=true;break;}sl.held=false;}
    }}
-   if(!abandoned){if(eventRegistered){NV_ENC_EVENT_PARAMS ev{};ev.version=NV_ENC_EVENT_PARAMS_VER;ev.completionEvent=event;api.nvEncUnregisterAsyncEvent(enc,&ev);}if(eosRegistered){NV_ENC_EVENT_PARAMS ev{};ev.version=NV_ENC_EVENT_PARAMS_VER;ev.completionEvent=eos;api.nvEncUnregisterAsyncEvent(enc,&ev);}if(bitstream)api.nvEncDestroyBitstreamBuffer(enc,bitstream);for(auto& sl:slots)if(sl.reg)api.nvEncUnregisterResource(enc,sl.reg);}
+   if(!abandoned&&!observeOwnedDeviceLoss()){if(eventRegistered){NV_ENC_EVENT_PARAMS ev{};ev.version=NV_ENC_EVENT_PARAMS_VER;ev.completionEvent=event;api.nvEncUnregisterAsyncEvent(enc,&ev);}if(eosRegistered){NV_ENC_EVENT_PARAMS ev{};ev.version=NV_ENC_EVENT_PARAMS_VER;ev.completionEvent=eos;api.nvEncUnregisterAsyncEvent(enc,&ev);}if(bitstream)api.nvEncDestroyBitstreamBuffer(enc,bitstream);for(auto& sl:slots)if(sl.reg)api.nvEncUnregisterResource(enc,sl.reg);}
    api.nvEncDestroyEncoder(enc);}
   if(event)CloseHandle(event);if(eos)CloseHandle(eos);if(dll)FreeLibrary(dll);if(st)UnmapViewOfFile(st);if(mapping)CloseHandle(mapping);
  }

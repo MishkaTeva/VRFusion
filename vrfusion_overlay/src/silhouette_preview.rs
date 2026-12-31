@@ -46,7 +46,7 @@ impl Lease {
 
 // `Exact` is a caller assertion of independent unique player binding, owner,
 // current epoch and receipt, not a way to infer those from the bitmap itself.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 pub(super) enum Current {
     Missing,
     Ambiguous,
@@ -140,13 +140,19 @@ impl<'a, B: TextureBackend> Preview<'a, B> {
         now.checked_duration_since(captured).is_some_and(|age| age < MAX_AGE)
     }
 
-    // Supply the same local monotonic clock used for receipts (Instant::now
-    // in the actual render loop). Recheck around potentially blocking calls.
-    pub(super) fn tick_with_clock(&mut self, current: Current, receipt: Option<&Receipt<'_>>, mut clock: impl FnMut() -> Instant) -> Presentation {
+    // Both current ownership and the receipt clock must be live queries, not
+    // cached snapshots. Recheck around potentially blocking backend calls.
+    fn presentation_current(&mut self, expected: Current, captured: Instant, generation: u64,
+        current: &mut impl FnMut() -> Current, clock: &mut impl FnMut() -> Instant) -> bool {
+        self.backend.generation() == generation && current() == expected
+            && self.time_current(captured, clock()) && self.backend.generation() == generation
+    }
+    pub(super) fn tick_with_clock(&mut self, mut current: impl FnMut() -> Current, receipt: Option<&Receipt<'_>>, mut clock: impl FnMut() -> Instant) -> Presentation {
         let now = clock();
         if self.closed || now < self.last_tick || !self.lease.current(now) { return self.close(); }
         self.last_tick = now;
-        let Current::Exact { scope, sequence } = current else { return self.close(); };
+        let expected = current();
+        let Current::Exact { scope, sequence } = expected else { return self.close(); };
         if scope != self.lease.scope || sequence == 0 || sequence < self.high_sequence { return self.close(); }
         // No retained content after a missing/invalid receipt. Retire this
         // lease rather than allow an old receipt to resurrect it later.
@@ -172,7 +178,7 @@ impl<'a, B: TextureBackend> Preview<'a, B> {
         // Sample generation before returning every visible result, including
         // the cached-receipt path. A change during a call retires this lease.
         if self.visible && self.accepted == Some(next) {
-            return if self.backend.generation() == generation { Presentation::Visible } else { self.close() };
+            return if self.presentation_current(expected,next.captured,generation,&mut current,&mut clock) { Presentation::Visible } else { self.close() };
         }
         // Before replacing a previous picture, suppress it rather than leave
         // stale content on the compositor if any subsequent call fails.
@@ -180,20 +186,13 @@ impl<'a, B: TextureBackend> Preview<'a, B> {
         if self.generation != generation || self.backend.generation() != generation { return self.close(); }
         render(&mut self.pixels, &next.mask);
         self.suppressed = false;
-        if !self.time_current(next.captured, clock())
-            || self.backend.generation() != generation
+        if !self.presentation_current(expected,next.captured,generation,&mut current,&mut clock)
             || self.backend.upload(self.handle, &self.pixels, PREVIEW_W as u32, PREVIEW_H as u32) != 0
-            || self.backend.generation() != generation
-            || !self.time_current(next.captured, clock())
-            || self.backend.generation() != generation
+            || !self.presentation_current(expected,next.captured,generation,&mut current,&mut clock)
             || self.backend.alpha(self.handle, 1.0) != 0
-            || self.backend.generation() != generation
-            || !self.time_current(next.captured, clock())
-            || self.backend.generation() != generation
+            || !self.presentation_current(expected,next.captured,generation,&mut current,&mut clock)
             || self.backend.show(self.handle) != 0
-            || self.backend.generation() != generation
-            || !self.time_current(next.captured, clock())
-            || self.backend.generation() != generation {
+            || !self.presentation_current(expected,next.captured,generation,&mut current,&mut clock) {
             return self.close();
         }
         self.high_sequence = sequence;

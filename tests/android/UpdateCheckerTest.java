@@ -309,6 +309,23 @@ public class UpdateCheckerTest {
         long success = retry + 1800000L;
         require(flow.beginCheck(success, true), "thirty minute successful cooldown");
         flow.finishCheck(success, available);
+        // A release from the future cannot authorize an install; rollback
+        // must retire the cached release even after the clock catches up.
+        UpdateChecker.State rollback = new UpdateChecker.State();
+        require(rollback.beginCheck(1000L,false), "start timestamp fence fixture");
+        rollback.finishCheck(1001L,available);
+        require(rollback.fresh(1001L), "current release");
+        require(!rollback.fresh(1000L) && !rollback.beginDownload(1000L), "clock regression retires authority");
+        require(!rollback.fresh(1002L), "old release cannot resurrect");
+        UpdateChecker.State late = new UpdateChecker.State();
+        require(late.beginCheck(1000L,true), "start delayed result fixture");
+        late.finishCheck(31000L,available);
+        require(!late.fresh(31000L) && late.takeCompletion()==UpdateChecker.State.Completion.CHECK_FAILED,
+                "late worker result cannot renew release evidence");
+        UpdateChecker.State extreme = new UpdateChecker.State();
+        require(extreme.beginCheck(Long.MAX_VALUE-2L,false), "bounded clock fixture");
+        extreme.finishCheck(Long.MAX_VALUE-1L,available);
+        require(extreme.fresh(Long.MAX_VALUE) && !extreme.beginCheck(Long.MAX_VALUE,false), "no cooldown arithmetic overflow");
         require(flow.info() == info && flow.takeCompletion() == UpdateChecker.State.Completion.CHECK_AVAILABLE
                 && flow.takeCompletion() == UpdateChecker.State.Completion.NONE, "newer explicit result needs a second tap");
     }

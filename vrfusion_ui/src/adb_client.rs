@@ -51,6 +51,11 @@ fn remaining(deadline:Instant,cancel:&Cancel)->Result<Duration,Error> {
     if cancel.canceled(){return Err(Error::Canceled);}
     deadline.checked_duration_since(Instant::now()).filter(|v|!v.is_zero()).ok_or(Error::Timeout)
 }
+fn finish_query<T>(result:Result<T,Error>,deadline:Instant,cancel:&Cancel,now:Instant)->Result<T,Error>{
+    if cancel.canceled(){Err(Error::Canceled)}
+    else if now>=deadline{Err(Error::Timeout)}
+    else{result}
+}
 fn io_error(cancel:&Cancel,error:std::io::Error,otherwise:Error)->Error {
     if cancel.canceled(){Error::Canceled}
     else if matches!(error.kind(),std::io::ErrorKind::TimedOut|std::io::ErrorKind::WouldBlock){Error::Timeout}
@@ -133,7 +138,9 @@ fn query(address:SocketAddr,service:Service<'_>,cancel:&Cancel)->Result<String,E
     })();
     let _=stream.shutdown(Shutdown::Both);
     cancel.detach();
-    if cancel.canceled(){Err(Error::Canceled)}else{result}
+    // The final read may return after its timeout was rounded or the worker
+    // was descheduled. A completed late result is not fresh ADB evidence.
+    finish_query(result,deadline,cancel,Instant::now())
 }
 fn get_state_at(address:SocketAddr,serial:&str,cancel:&Cancel)->Result<String,Error>{
     let state=query(address,Service::GetState(serial),cancel)?;
@@ -170,6 +177,14 @@ pub(crate) fn devices(cancel:&Cancel)->Result<Vec<Device>,Error>{devices_at(loca
 mod tests {
     use super::*;
     use std::{net::TcpListener,thread,sync::{Arc,mpsc}};
+    #[test]
+    fn completed_result_does_not_cross_deadline_or_cancellation(){
+        let at=Instant::now();let deadline=at+Duration::from_secs(1);let cancel=Cancel::default();
+        assert_eq!(finish_query(Ok("device"),deadline,&cancel,deadline-Duration::from_nanos(1)),Ok("device"));
+        assert_eq!(finish_query(Ok("device"),deadline,&cancel,deadline),Err(Error::Timeout));
+        assert_eq!(finish_query(Err::<String,_>(Error::Protocol),deadline,&cancel,at),Err(Error::Protocol));
+        cancel.cancel();assert_eq!(finish_query(Ok("device"),deadline,&cancel,at),Err(Error::Canceled));
+    }
     fn request(stream:&mut TcpStream,expected:&str){
         stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         let mut prefix=[0;4];stream.read_exact(&mut prefix).unwrap();

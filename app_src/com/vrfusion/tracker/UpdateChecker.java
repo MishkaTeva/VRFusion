@@ -547,26 +547,50 @@ public final class UpdateChecker {
                     : permission ? InstallBlock.NONE : InstallBlock.PERMISSION;
         }
         private static final long SUCCESS_MS = 30L * 60L * 1000L, RETRY_MS = 5L * 60L * 1000L;
-        private long nextCheck = Long.MIN_VALUE;
+        private static final long CHECK_MAX_MS = 30000L;
+        private long highWater = -1L, checkStarted = -1L, cooldownStarted = -1L, cooldownMs, infoSince = -1L;
         private UpdateInfo info;
-        private boolean checking, downloading, explicitCheck;
+        private boolean checking, downloading, explicitCheck, checkInvalid;
         private Completion completion = Completion.NONE;
         UpdateInfo info() { return info; }
         boolean busy() { return downloading || completion != Completion.NONE; }
-        boolean fresh(long now) { return !checking && info != null && now < nextCheck; }
+        private static boolean within(long since,long now,long limit) {
+            return since>=0 && now>=since && now-since<limit;
+        }
+        private boolean observeClock(long now) {
+            if(now<0 || now<highWater) {
+                info=null;infoSince=-1L;
+                if(checking)checkInvalid=true;
+                return false;
+            }
+            highWater=now;
+            return true;
+        }
+        boolean fresh(long now) {
+            if(!observeClock(now))return false;
+            if(info!=null&&!within(infoSince,now,SUCCESS_MS)){info=null;infoSince=-1L;}
+            return !checking&&info!=null;
+        }
         boolean beginCheck(long now, boolean explicit) {
+            if(!observeClock(now))return false;
             if (checking) {
                 explicitCheck |= explicit;
                 return false;
             }
-            if (busy() || now < nextCheck) return false;
-            checking = true; explicitCheck = explicit; info = null;
+            if (busy() || within(cooldownStarted,now,cooldownMs)) return false;
+            checking = true; explicitCheck = explicit; checkInvalid=false;checkStarted=now;info=null;infoSince=-1L;
             return true;
         }
         void finishCheck(long now, CheckResult result) {
             if (!checking) return;
-            checking = false; info = result.info;
-            nextCheck = now + (result.status == CheckStatus.FAILED ? RETRY_MS : SUCCESS_MS);
+            if(!observeClock(now)||checkInvalid||!within(checkStarted,now,CHECK_MAX_MS)||result==null)
+                result=CheckResult.FAILED;
+            checking=false;info=result.info;infoSince=info!=null?checkStarted:-1L;
+            // A late worker/looper result cannot renew the source receipt.
+            // Store start + duration separately, avoiding deadline overflow.
+            cooldownStarted=result.status==CheckStatus.FAILED?highWater:checkStarted;
+            cooldownMs=result.status==CheckStatus.FAILED?RETRY_MS:SUCCESS_MS;
+            checkStarted=-1L;checkInvalid=false;
             if (explicitCheck) {
                 switch (result.status) {
                     case AVAILABLE: completion = Completion.CHECK_AVAILABLE; break;

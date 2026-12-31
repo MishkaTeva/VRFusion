@@ -128,6 +128,8 @@ jobs:
         set "CXX=cl"
         python -B tests/test_driver_pose.py || exit /b 1
         python -B tests/test_coupled_hands_driver.py || exit /b 1
+        python -B tests/test_native_cleanup_device_loss.py || exit /b 1
+        python -B tests/test_kinect_aux_priority.py || exit /b 1
         python -B tests/test_vrchat_fbt_audit.py || exit /b 1
         python -B -m unittest discover -s tests -p test_error_catalog.py -v || exit /b 1
         python -B tests/test_smoke_harness_i4.py SmokeHarnessI4Tests.test_cpp_helpers_deterministic -v || exit /b 1
@@ -338,6 +340,8 @@ jobs:
         python -B tests/test_adaptive_refresh_contract.py
         python -B tests/test_driver_pose.py
         python -B tests/test_coupled_hands_driver.py
+        python -B tests/test_native_cleanup_device_loss.py
+        python -B tests/test_kinect_aux_priority.py
         python -B tests/test_vrchat_fbt_audit.py
         g++ -std=c++17 -Wall -Wextra -Werror -pedantic tests/test_driver_stereo.cpp -o "$RUNNER_TEMP/vrfusion-stereo-test"
         "$RUNNER_TEMP/vrfusion-stereo-test"
@@ -581,6 +585,7 @@ jobs:
           app_src/com/vrfusion/tracker/PowerDiagnostics.java \
           app_src/com/vrfusion/tracker/SensorRateTransition.java \
           app_src/com/vrfusion/tracker/BestEffortWifiLock.java \
+          app_src/com/vrfusion/tracker/BestEffortLockRelease.java \
           app_src/com/vrfusion/tracker/InstallIdentity.java \
           app_src/com/vrfusion/tracker/ThermalGovernor.java \
           app_src/com/vrfusion/tracker/ThermalAdvisoryWindow.java \

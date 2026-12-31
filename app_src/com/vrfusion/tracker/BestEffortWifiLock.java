@@ -24,11 +24,9 @@ final class BestEffortWifiLock {
         // Lock-free handoff fence; a stop/start ABA always publishes a new immutable view.
         boolean currentFor(BestEffortWifiLock lock){return owner!=null&&owner==lock&&stamp!=null&&!stamp.busy&&owner.view==stamp;}
     }
-    interface Lock {
+    interface Lock extends BestEffortLockRelease.Handle {
         void configure();
-        boolean isHeld();
         void acquire();
-        void release();
     }
     interface Factory { Lock create(); }
 
@@ -100,13 +98,10 @@ final class BestEffortWifiLock {
         // If ownership cannot be queried, conservatively try the same handle.
         // All platform failures stay local; later independent service cleanup
         // must continue even when the vendor's release behavior is uncertain.
-        boolean release = true;
-        try { release = lock.isHeld(); } catch (RuntimeException uncertain) { }
-        try {
-            if (release) lock.release();
+        if (BestEffortLockRelease.releaseAndVerify(lock)) {
             mayBeHeld = false;
             state = State.IDLE;
-        } catch (RuntimeException failure) {
+        } else {
             state = State.UNCERTAIN;
         }
         return publishState();

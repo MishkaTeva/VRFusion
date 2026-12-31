@@ -142,6 +142,26 @@ int main() {
         assert(b.AllowAuxiliary(0));
     }
 
+    // G1: optional conversion is admitted at the actual attempt timestamp,
+    // not the earlier skeleton completion tick. Pending skeleton work never
+    // consumes optional spacing; even an unsuccessful admitted conversion
+    // has consumed CPU work and is paced from the real attempt.
+    {
+        KinectFrameBudget b;
+        b.ObserveSkeletonWorkMs(100, 15);
+        b.ObserveSkeletonWorkMs(133, 15);
+        b.ObserveSkeletonWorkMs(166, 15);
+        assert(b.AllowAuxiliary(170, false, false)); // earlier probe
+        assert(!b.AllowAuxiliary(190, true, true)); // a skeleton arrived
+        assert(b.AllowAuxiliary(200, true, false)); // actual conversion attempt
+        assert(!b.AllowAuxiliary(265, true, false)); // 65, not 95 ms
+        assert(!b.AllowAuxiliary(266, true, true));
+        assert(b.AllowAuxiliary(266, true, false));
+        assert(!b.AllowAuxiliary(267, false, true));
+        assert(!b.AllowAuxiliary(331, true, false));
+        assert(b.AllowAuxiliary(332, true, false));
+    }
+
     std::cout << "KINECT_FRAME_BUDGET_PASS\n";
     return 0;
 }

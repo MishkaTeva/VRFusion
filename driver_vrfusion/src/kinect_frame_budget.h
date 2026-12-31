@@ -113,8 +113,8 @@ public:
     }
 
     // Gate optional depth-preview / RGB conversion (never gates skeleton!).
-    bool AllowAuxiliary(uint64_t nowMs, bool commit = true) noexcept {
-        if (!ObserveClock(nowMs)) return false;
+    bool AllowAuxiliary(uint64_t nowMs, bool commit = true, bool skeletonPending = false) noexcept {
+        if (!ObserveClock(nowMs) || skeletonPending) return false;
         const uint64_t minGap = MinAuxIntervalMs();
         if (minGap == 0) {
             if (commit) { lastAuxMs_ = nowMs; hasAux_ = true; }

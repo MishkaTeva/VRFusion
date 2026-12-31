@@ -4236,6 +4236,10 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
 
     private void applyUpdateButton(Button button) {
         if (button == null) return;
+        // Expired/backward-clock release metadata must not leave an enabled
+        // update button. A busy download remains subject to fresh() before
+        // an installer can be presented.
+        UPDATES.fresh(SystemClock.elapsedRealtime());
         UpdateChecker.UpdateInfo info = UPDATES.info();
         if (info == null) {
             button.setVisibility(View.GONE);
