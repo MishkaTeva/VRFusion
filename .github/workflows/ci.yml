@@ -107,6 +107,8 @@ jobs:
 
     - name: Test HDR and native SDR codec launcher capability policy
       run: python -B tests/test_hdr_launcher.py
+    - name: Test explicit HDR PiP launcher identity and no fallback
+      run: python -B tests/test_l4_launcher.py
 
     - name: Test Windows camera pipe and IMU session policy without hardware
       timeout-minutes: 2
@@ -250,6 +252,14 @@ jobs:
         cl /nologo /W4 /WX /O2 /utf-8 /EHsc /std:c++17 /Fo"%RUNNER_TEMP%\l4-atlas-contract.obj" /Fe"%RUNNER_TEMP%\l4-atlas-contract.exe" tests\test_l4_atlas_contract.cpp || exit /b 1
         "%RUNNER_TEMP%\l4-atlas-contract.exe" || exit /b 1
         cl /nologo /W4 /WX /O2 /utf-8 /EHsc /std:c++17 /c /Fo"%RUNNER_TEMP%\l4-atlas-gpu.obj" tools\native_nvenc\test_l4_atlas_gpu.cpp || exit /b 1
+        cl /nologo /W4 /WX /O2 /utf-8 /EHsc /std:c++17 /Fo"%RUNNER_TEMP%\l4-session-contract.obj" /Fe"%RUNNER_TEMP%\l4-session-contract.exe" tests\test_l4_session_contract.cpp || exit /b 1
+        "%RUNNER_TEMP%\l4-session-contract.exe" || exit /b 1
+        cl /nologo /W4 /WX /O2 /utf-8 /EHsc /std:c++17 /Fo"%RUNNER_TEMP%\l4-local-offer.obj" /Fe"%RUNNER_TEMP%\l4-local-offer.exe" tests\test_l4_local_offer_contract.cpp || exit /b 1
+        "%RUNNER_TEMP%\l4-local-offer.exe" || exit /b 1
+        cl /nologo /W4 /WX /O2 /utf-8 /EHsc /std:c++17 /c /Fo"%RUNNER_TEMP%\l4-session-gpu.obj" tools\native_nvenc\test_l4_session_gpu.cpp || exit /b 1
+        cl /nologo /W4 /WX /O2 /utf-8 /EHsc /std:c++17 /Fo"%RUNNER_TEMP%\l4-native-intent.obj" /Fe"%RUNNER_TEMP%\l4-native-intent.exe" tools\native_nvenc\test_l4_native_intent.cpp || exit /b 1
+        "%RUNNER_TEMP%\l4-native-intent.exe" || exit /b 1
+        cl /nologo /W4 /WX /O2 /utf-8 /EHsc /std:c++17 /c /Fo"%RUNNER_TEMP%\l4-native-producer.obj" tools\native_nvenc\test_l4_native_producer.cpp || exit /b 1
         cl /nologo /W4 /WX /O2 /utf-8 /EHsc /std:c++17 /I"driver_vrfusion\src" /Fo"%RUNNER_TEMP%\fbt-submission.obj" /Fe"%RUNNER_TEMP%\fbt-submission.exe" tests\test_fbt_submission.cpp || exit /b 1
         "%RUNNER_TEMP%\fbt-submission.exe" || exit /b 1
         cl /nologo /W4 /WX /O2 /utf-8 /EHsc /std:c++17 /I"driver_vrfusion\src" /Fo"%RUNNER_TEMP%\sole-reference.obj" /Fe"%RUNNER_TEMP%\sole-reference.exe" tests\test_sole_reference.cpp || exit /b 1
@@ -388,6 +398,7 @@ jobs:
         command -v pwsh
         python -B tests/test_session_launcher.py
         python -B tests/test_hdr_launcher.py
+        python -B tests/test_l4_launcher.py
         python -B tests/test_phone_tracking_lease.py
 
     - name: Test driver math and haptic adapter without hardware
@@ -495,6 +506,12 @@ jobs:
         "$RUNNER_TEMP/depth-stability"
         g++ -std=c++17 -Wall -Wextra -Werror -pedantic tests/test_l4_atlas_contract.cpp -o "$RUNNER_TEMP/l4-atlas-contract"
         "$RUNNER_TEMP/l4-atlas-contract"
+        g++ -std=c++17 -Wall -Wextra -Werror -pedantic tests/test_l4_session_contract.cpp -o "$RUNNER_TEMP/l4-session-contract"
+        "$RUNNER_TEMP/l4-session-contract"
+        g++ -std=c++17 -Wall -Wextra -Werror -pedantic tests/test_l4_local_offer_contract.cpp -o "$RUNNER_TEMP/l4-local-offer"
+        "$RUNNER_TEMP/l4-local-offer"
+        g++ -std=c++17 -Wall -Wextra -Werror -pedantic tools/native_nvenc/test_l4_native_intent.cpp -o "$RUNNER_TEMP/l4-native-intent"
+        "$RUNNER_TEMP/l4-native-intent"
         g++ -std=c++17 -Wall -Wextra -Werror -pedantic tests/test_fbt_submission.cpp -o "$RUNNER_TEMP/fbt-submission"
         "$RUNNER_TEMP/fbt-submission"
         g++ -std=c++17 -Wall -Wextra -Werror -pedantic tests/test_sole_reference.cpp -o "$RUNNER_TEMP/sole-reference"

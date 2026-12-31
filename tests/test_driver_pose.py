@@ -1845,6 +1845,7 @@ static void testPhoneStandby() {
     const auto at = [](int ms) { return PhoneFrameCursor::Clock::time_point{} + std::chrono::milliseconds(ms); };
     const auto step = [&](int ms) { return phone.Select(gate.Epoch(), ready, staged, count, at(ms)); };
 
+    assert(!gate.WouldChange(Reason::Device,false)&&gate.WouldChange(Reason::Device,true));
     assert(step(0) == Output::Wait); // No synthetic black on normal startup.
     staged = ready = gate.Epoch();
     ++count;
@@ -1853,6 +1854,7 @@ static void testPhoneStandby() {
     assert(gate.Set(Reason::Device, true));
     const auto asleepEpoch = gate.Epoch();
     assert(step(5) == Output::Black);
+    assert(!gate.WouldChange(Reason::Device,true)&&!gate.WouldChange(Reason::Runtime,true));
     assert(!gate.Set(Reason::Device, true) && gate.Epoch() == asleepEpoch);
     assert(step(104) == Output::Wait && step(105) == Output::Black); // No Present at all.
     ++count;
@@ -3328,7 +3330,9 @@ class DriverPoseTests(unittest.TestCase):
         self.assertLess(last_gate,commit_lock)
         self.assertLess(commit_lock,kinect.index("activated=finalReady&&g_running&&g_kinectSensorSelector.CanFinish()"))
         self.assertLess(last_gate,kinect.index("g_kinectSensorSelector.Finish(activated)"))
-        self.assertLess(last_gate,kinect.index("g_kinectSelectedActive.store(activated)"))
+        self.assertLess(last_gate,kinect.index("SetKinectSelectedActive(activated)"))
+        selected_scope=section("static void SetKinectSelectedActive(", "static void SetKinectCameraMode(")
+        self.assertIn("g_l4Capture.ScopeChange([&]{g_kinectSelectedActive.store(active);});",selected_scope)
         # Diagnostic publication is short and split around the native call;
         # the pending/blocked phase remains observable without the SDK lock.
         phase_call=section("static auto ObserveKinectSdkCall(", "static void PublishKinectDiagnostic(")

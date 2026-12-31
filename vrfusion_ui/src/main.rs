@@ -872,6 +872,7 @@ struct PendingStartSave {
     audio_clock: Option<AudioClockConsent>,
     contrast_percent:u8,
     center_qp:bool,
+    hdr_pip:bool,
     direct_lan:bool,
 }
 
@@ -1961,7 +1962,9 @@ impl VRFusionApp {
                 self.diagnostic_history.reset_scope(Instant::now());
                 self.owned_stages=Some(stages.clone());
                 self.owned_decoder=Some(decoder_activity::Owner::new(Instant::now()));
-                self.starting=Some(session_control::run_owned_start_with_mode(PathBuf::from(&self.root_dir),intent.serial,intent.ip,intent.audio,stages,request_clock,intent.contrast_percent,intent.center_qp,intent.direct_lan));
+                self.starting=Some(if intent.hdr_pip{
+                    session_control::run_owned_hdr_pip_start(PathBuf::from(&self.root_dir),intent.serial,intent.ip,intent.audio,stages,request_clock)
+                }else{session_control::run_owned_start_with_mode(PathBuf::from(&self.root_dir),intent.serial,intent.ip,intent.audio,stages,request_clock,intent.contrast_percent,intent.center_qp,intent.direct_lan)});
             }
         }
     }
@@ -4047,18 +4050,21 @@ impl VRFusionApp {
                     .clicked();
                 let contrast_start=self.tab==Tab::Optics&&sdr_contrast_ui::draw(ui,en,can_start&&!ordinary_start,&st.video_codec,st.stream_fps,st.bitrate_mbps,&mut self.contrast_percent);
                 let center_qp_start=self.tab==Tab::Optics&&crate::sdr_contrast_ui::draw_center_qp(ui,en,can_start&&!ordinary_start&&!contrast_start,&st.video_codec,st.stream_fps,st.bitrate_mbps);
-                let direct_start=st.lan_selection&&ui.add_enabled(can_start&&!ordinary_start&&!contrast_start&&!center_qp_start
+                let hdr_pip_start=self.tab==Tab::Optics&&crate::sdr_contrast_ui::draw_hdr_pip(ui,en,
+                    can_start&&!ordinary_start&&!contrast_start&&!center_qp_start&&!st.lan_selection&&destination.as_ref().is_some_and(|(serial,_)|serial.as_deref().is_some_and(|s|!s.is_empty())),
+                    &st.video_codec,st.stream_fps,st.bitrate_mbps);
+                let direct_start=st.lan_selection&&ui.add_enabled(can_start&&!ordinary_start&&!contrast_start&&!center_qp_start&&!hdr_pip_start
                     && destination.as_ref().is_some_and(|(serial,ip)|serial.is_none()&&ip.as_deref().is_some_and(|s|s.parse::<Ipv4Addr>().is_ok_and(|v|v.is_private())))
                     &&audio_effective.selection==audio_ui::Selection::default(),
                     egui::Button::new(Text::StartDirectLan.get(en))).on_hover_text(Text::StartDirectLanHelp.get(en)).clicked();
-                if ordinary_start||contrast_start||center_qp_start||direct_start {
+                if ordinary_start||contrast_start||center_qp_start||hdr_pip_start||direct_start {
                     if let Some((serial, ip)) = destination {
                         self.cancel_stick();
                         // The normal launcher reads this file, not the staged
                         // widget values. Never start it with a stale profile.
                         let manual_wifi_start=serial.is_none() && ip.is_some() && st.serial.is_empty();
                         let audio_clock=if direct_start{None}else{self.take_audio_clock_for_start(&serial,&ip,&audio_effective.selection)};
-                        self.queue_start_save(&st.video_codec,st.bitrate_mbps,st.stream_fps,PendingStartSave{serial,ip,audio:audio_effective.selection.clone(),manual_wifi_start,audio_clock,contrast_percent:if contrast_start{self.contrast_percent}else{0},center_qp:center_qp_start,direct_lan:direct_start});
+                        self.queue_start_save(&st.video_codec,st.bitrate_mbps,st.stream_fps,PendingStartSave{serial,ip,audio:audio_effective.selection.clone(),manual_wifi_start,audio_clock,contrast_percent:if contrast_start{self.contrast_percent}else{0},center_qp:center_qp_start,hdr_pip:hdr_pip_start,direct_lan:direct_start});
                     }
                 }
                 if let Some((percent,sent))=self.owned_stages.as_ref().and_then(stage_telemetry::Session::contrast_snapshot){
@@ -8091,7 +8097,7 @@ mod tests {
             st.video_codec="h264".into(); st.bitrate_mbps=25; st.stream_fps=60.0;
         }
         app.config_writer=Some(ConfigWriter::new(app.root_dir.clone()).unwrap());
-        let intent=||PendingStartSave{serial:None,ip:None,audio:audio_ui::Selection::default(),manual_wifi_start:false,audio_clock:None,contrast_percent:0,center_qp:false,direct_lan:false};
+        let intent=||PendingStartSave{serial:None,ip:None,audio:audio_ui::Selection::default(),manual_wifi_start:false,audio_clock:None,contrast_percent:0,center_qp:false,hdr_pip:false,direct_lan:false};
         app.queue_start_save("h264",25,60.0,intent());
         assert!(app.pending_start_save.is_some());
         app.config_writer.as_mut().unwrap().finish(); // wait only in test; no launcher
@@ -8930,6 +8936,7 @@ mod tests {
                 audio_clock: None,
                 contrast_percent:0,
                 center_qp:false,
+                hdr_pip:false,
                 direct_lan:false,
             }));
             let _ = paint_frame(&mut app, true);

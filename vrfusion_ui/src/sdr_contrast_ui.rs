@@ -35,3 +35,23 @@ pub(crate) fn draw_center_qp(ui:&mut egui::Ui,en:bool,can_start:bool,codec:&str,
         else{"Эксп. приоритет качества центра виртуальной проекции, не трекинг глаз. Только H.264 SDR CBR до 60 FPS; без отката."});
     ui.add_enabled(can_start&&codec=="h264"&&allowed(codec,fps,bitrate,1),egui::Button::new(if en{"Start with central quality"}else{"Запустить с приоритетом центра"})).clicked()
 }
+
+pub(crate) fn hdr_pip_allowed(codec:&str,fps:f64,bitrate:i32)->bool{
+    codec=="hevc_hdr10"&&fps.is_finite()&&(1.0..=120.0).contains(&fps)&&(bitrate==0||(5..=150).contains(&bitrate))
+}
+
+pub(crate) fn draw_hdr_pip(ui:&mut egui::Ui,en:bool,can_start:bool,codec:&str,fps:f64,bitrate:i32)->bool{
+    ui.small(if en{"Experimental native HDR10 picture-in-picture. Select PiP manually on the selected ADB phone within 20 seconds of the launcher prompt. No automatic camera activation or fallback."}
+        else{"Эксп. HDR10 с PiP на GPU. После запуска вручную выбери PiP на подключённом по ADB телефоне в течение 20 секунд. Без автовключения камеры и отката."});
+    ui.add_enabled(can_start&&hdr_pip_allowed(codec,fps,bitrate),egui::Button::new(if en{"Start with HDR10 PiP"}else{"Запустить HDR10 PiP"})).clicked()
+}
+
+#[cfg(test)]
+#[test]
+fn explicit_hdr_pip_mode_only(){
+    assert!(hdr_pip_allowed("hevc_hdr10",120.,30));
+    assert!(hdr_pip_allowed("hevc_hdr10",59.94,0));
+    for mode in ["h264","hevc","hevc10","hevc_hlg","hevc_hdr10plus","hevc_dovi_p81"]{assert!(!hdr_pip_allowed(mode,60.,30));}
+    for fps in [0.,120.1,f64::NAN,f64::INFINITY]{assert!(!hdr_pip_allowed("hevc_hdr10",fps,30));}
+    for bitrate in [1,4,151]{assert!(!hdr_pip_allowed("hevc_hdr10",60.,bitrate));}
+}

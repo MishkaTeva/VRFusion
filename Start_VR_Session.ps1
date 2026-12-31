@@ -13,6 +13,7 @@ param(
     [switch]$ExperimentalFrameMarker,
     [ValidateRange(0,40)][int]$ExperimentalSdrContrastPercent=0,
     [switch]$ExperimentalCenterQp,
+    [switch]$ExperimentalHdrPip,
     [string]$AudioPlaybackEndpoint,
     [switch]$AudioMic,
     [string]$AudioMicRenderEndpoint,
@@ -21,6 +22,9 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+if ($ExperimentalHdrPip -and ($Stop -or $ResolveUi -or $OpenUi -or $DirectLan -or $ExperimentalFrameMarker -or $ExperimentalCenterQp -or $ExperimentalSdrContrastPercent -gt 0 -or $Codec -cne "hevc_hdr10")) {
+    throw "Experimental HDR PiP requires explicit -Codec hevc_hdr10, selected phone and no other previews."
+}
 if ($ExperimentalCenterQp -and $ExperimentalSdrContrastPercent -gt 0) { throw 'Choose only one experimental video quality mode.' }
 if (($ExperimentalSdrContrastPercent -gt 0 -or $ExperimentalCenterQp) -and ($Stop -or $ResolveUi -or $OpenUi -or $ExperimentalFrameMarker)) {
     Write-Error 'SDR contrast is an explicit native streaming request only.' -ErrorAction Continue
@@ -50,7 +54,7 @@ function Test-DirectLanRequest([string]$Address,[string]$Serial,[bool]$Audio,[bo
     return ($b.Length -eq 4 -and ($b[0] -eq 10 -or ($b[0] -eq 172 -and $b[1] -ge 16 -and $b[1] -le 31) -or ($b[0] -eq 192 -and $b[1] -eq 168)))
 }
 
-if ($DirectLan -and !(Test-DirectLanRequest $PhoneAddress $AdbSerial ([bool]($AudioPlaybackEndpoint -or $AudioMic -or $AudioMicRenderEndpoint -or $AudioCaptureClockEvidence -or $AudioRenderClockEvidence)) ([bool]($Stop -or $ResolveUi -or $OpenUi -or $ExperimentalFrameMarker -or $ExperimentalSdrContrastPercent -gt 0 -or $ExperimentalCenterQp)))) {
+if ($DirectLan -and !(Test-DirectLanRequest $PhoneAddress $AdbSerial ([bool]($AudioPlaybackEndpoint -or $AudioMic -or $AudioMicRenderEndpoint -or $AudioCaptureClockEvidence -or $AudioRenderClockEvidence)) ([bool]($Stop -or $ResolveUi -or $OpenUi -or $ExperimentalFrameMarker -or $ExperimentalSdrContrastPercent -gt 0 -or $ExperimentalCenterQp -or $ExperimentalHdrPip)))) {
     Write-Error 'LAN-only Start requires a private IPv4 phone address and no ADB, phone audio or experimental mode.' -ErrorAction Continue
     exit 1
 }
@@ -1309,6 +1313,42 @@ function Test-NativeStreamMode([string]$RequestedMode, [double]$SourceRate, [dou
         ($OutputRate -le $SourceRate) -and ($OutputRate -le $actual)
 }
 
+function Test-L4Request([string]$Mode,[double]$SourceRate,[bool]$OtherPreview) {
+    return $Mode -ceq 'hevc_hdr10' -and $SourceRate -eq 120 -and !$OtherPreview
+}
+
+function Test-NativeL4Helper([string]$Path) {
+    try {
+        $cap = Invoke-SessionAdb $Path @('--native-l4-capabilities') -TimeoutMs 5000 -Quiet
+        if ($cap.Cancelled -or $cap.Code -ne 0) { return $false }
+        $lines=@($cap.Lines | Where-Object { $_ -ne '' })
+        return ($lines.Count -eq 1) -and ($lines[0] -ceq 'GPU_NATIVE_L4_CAPS:V1=1')
+    } catch [System.OperationCanceledException] { throw } catch { return $false }
+}
+
+function Get-L4ProducerIdentity {
+    # Use the same unique locally registered OpenVR runtime as the render-cap
+    # lease. A local UDP response, guessed PID or filename alone is not identity.
+    $paths=Get-RenderCapPaths
+    $expected=[IO.Path]::GetFullPath((Join-Path (Split-Path -Parent $paths.Dll) 'vrserver.exe'))
+    if (!(Test-Path -LiteralPath $expected -PathType Leaf)) { throw 'L4 expected registered vrserver executable unavailable.' }
+    $processes=@(Get-Process -Name 'vrserver' -ErrorAction SilentlyContinue)
+    if ($processes.Count -ne 1) { throw 'L4 requires exactly one registered vrserver process.' }
+    $proc=$processes[0]
+    if ($proc.HasExited -or !$proc.Path -or ![string]::Equals([IO.Path]::GetFullPath($proc.Path),$expected,[StringComparison]::OrdinalIgnoreCase)) {
+        throw 'L4 registered vrserver process identity unavailable.'
+    }
+    $id=[UInt32]$proc.Id
+    $created=[UInt64]$proc.StartTime.ToUniversalTime().ToFileTimeUtc()
+    if (!$id -or !$created) { throw 'L4 invalid vrserver creation identity.' }
+    $again=Get-Process -Id $id -ErrorAction Stop
+    if ($again.HasExited -or !$again.Path -or ![string]::Equals([IO.Path]::GetFullPath($again.Path),$expected,[StringComparison]::OrdinalIgnoreCase) -or
+        [UInt64]$again.StartTime.ToUniversalTime().ToFileTimeUtc() -ne $created) {
+        throw 'L4 vrserver process changed before explicit launch.'
+    }
+    return ('{0}:{1}' -f $id,$created)
+}
+
 function Test-NativeH264Helper([string]$Path) {
     # Only a new helper explicitly implementing AVC answers this side-effect
     # free query. Old binaries reject it; HEVC never needs this probe or an
@@ -1920,6 +1960,14 @@ try {
     $isDoviRequested = ($earlyMode -eq 'hevc_dovi_p81')
     $doviHelper = Join-Path $root 'tools/native_nvenc/vrfusion_gpu_consumer.exe'
     $doviDll = Join-Path $root 'tools/native_nvenc/vrfusion_dovi_live.dll'
+    if ($ExperimentalHdrPip) {
+        $l4Input=if ($PSBoundParameters.ContainsKey('SourceFps')) { $SourceFps } else { 120 }
+        if (!$isWindowsHost -or !(Test-L4Request $earlyMode $l4Input $false) -or
+            !(Test-Path -LiteralPath $doviHelper -PathType Leaf) -or !(Test-NativeL4Helper $doviHelper)) {
+            throw 'Experimental HDR PiP requires the verified native HEVC base HDR10 sender and 120-FPS source. No stream started.'
+        }
+        if (Test-Cancelled) { break SessionBody }
+    }
     if ($ExperimentalSdrContrastPercent -gt 0 -or $ExperimentalCenterQp) {
         # The saved profile is read exactly once above. Invalid/missing
         # settings do not implicitly enable or downgrade an experimental route.
@@ -1968,7 +2016,7 @@ try {
         throw 'Requested PC audio requires the native Windows audio helper; no audio capture started.'
     }
     $ffmpeg = $null
-    if (!$isDoviRequested) {
+    if (!$isDoviRequested -and !$ExperimentalHdrPip) {
         $ffmpeg = Join-Path $root 'ffmpeg.exe'
         if (!(Test-Path -LiteralPath $ffmpeg -PathType Leaf)) {
             $ffmpegCommand = Get-Command 'ffmpeg.exe' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
@@ -2077,6 +2125,7 @@ try {
     # Android lease. Cold Add-Type may block in an otherwise healthy startup.
     # This does not load OpenVR, start SteamVR or alter settings before the
     # existing phone capability and ownership checks (including Dolby Vision).
+    if ($ExperimentalHdrPip -and !$serial) { throw 'Experimental HDR PiP requires the exact selected ADB phone. No unowned stream started.' }
     if ($audioRequested -and !$serial) {
         throw 'Requested phone audio requires the selected ADB PC tracking lease (USB or wireless ADB). No audio capture started.'
     }
@@ -2302,6 +2351,7 @@ try {
         }
         if ($streamBitrate -lt 5 -or $streamBitrate -gt 150) { throw 'Dolby Vision P8.1 requires bounded 5-150 Mbps bitrate, not CQP.' }
     } elseif (!(Test-PhoneColorMode $colorMode $initial.Hdr)) {
+        if ($ExperimentalHdrPip) { throw 'Experimental HDR PiP requires confirmed HDR10 and Main10 support. No fallback allowed.' }
         if ($colorMode -eq 'hevc_hdr10plus') {
             throw 'Phone does not confirm HDR10+ display, Main10 and HDR10+ decode support. Choose another color mode; saved profile unchanged.'
         }
@@ -2313,6 +2363,7 @@ try {
         $pixelArgs = @('-pix_fmt','yuv420p','-sws_flags','fast_bilinear')
         $inputColorArgs = @(); $encoderColorArgs = @(); $videoBsf = 'dump_extra=freq=keyframe'
     }
+    if ($ExperimentalHdrPip -and $null -eq $refreshState.ConfirmedHz) { throw 'Experimental HDR PiP requires confirmed phone refresh. No fallback allowed.' }
     if (!$isDoviRequested) {
         . $sessionPrerequisites
         $sessionPrerequisitesStarted = $true
@@ -2347,6 +2398,7 @@ try {
         if (Test-Cancelled) { break SessionBody }
         if (!$nativeH264Supported) { Write-Warning 'Native GPU H264 capability not confirmed by the installed helper; using compatible FFmpeg H264.' }
     }
+    if ($ExperimentalHdrPip -and $colorMode -cne "hevc_hdr10") { throw "Experimental HDR PiP phone HDR10 capability not established. No fallback allowed." }
     $native10Mode = Get-Native10Mode $colorMode
     $native10Supported = $false
     # $colorMode is validated above; an unconfirmed HDR request that fell back
@@ -2473,9 +2525,30 @@ try {
             Update-PhoneTrackingLease $phoneTrackingLease
             if ($phoneTrackingLease) { $phoneTrackingLease.Phase='optical-init' }
             $opticalControls=if ($intentReply -and $intentReply.Optical) { $intentReply.Optical } elseif ($initial) { $initial.Optical }
-            $driverCameraMode=Initialize-SelectedPhoneOpticalControls $opticalControls $colorMode
-            if (Test-Cancelled) { break SessionBody }
-            $driverDisplay=Read-DriverDisplayControls
+            if ($ExperimentalHdrPip) {
+                # Do not send SET_CAM_MODE (or infer a camera mode from saved phone
+                # controls). IMU binding may have reset the old selection. Only a
+                # new manual selection on the owned phone can make PiP ready.
+                Write-Host 'Select PiP manually on the selected phone. Waiting for the actual ready driver mode (no automatic camera activation).'
+                $l4Wait=[Diagnostics.Stopwatch]::StartNew()
+                $driverDisplay=$null
+                while (!(Test-Cancelled) -and $l4Wait.ElapsedMilliseconds -lt 20000) {
+                    Update-ImuSession $imuSession
+                    Update-PhoneTrackingLease $phoneTrackingLease
+                    Update-PcAudioBridge $pcAudio
+                    if ($renderCapLease) { Test-VrfusionRenderCapLease $renderCapLease }
+                    $driverDisplay=Read-DriverDisplayControls
+                    if ($driverDisplay -and $driverDisplay.Camera -eq 4 -and $driverDisplay.Ready) { break }
+                    Start-Sleep -Milliseconds 100
+                }
+                if (Test-Cancelled) { break SessionBody }
+                if (!$driverDisplay -or $driverDisplay.Camera -ne 4 -or !$driverDisplay.Ready) { throw 'Explicit HDR PiP requires a manually selected, ready PiP camera. No fallback allowed.' }
+                $driverCameraMode=4
+            } else {
+                $driverCameraMode=Initialize-SelectedPhoneOpticalControls $opticalControls $colorMode
+                if (Test-Cancelled) { break SessionBody }
+                $driverDisplay=Read-DriverDisplayControls
+            }
             $driverDisplayPolling=($null -ne $driverDisplay) -or ($null -ne $opticalControls)
             $driverCameraMode=Get-AppliedCameraMode $driverCameraMode $driverDisplay
             $driverDisplayClock.Restart()
@@ -2488,14 +2561,16 @@ try {
         # Kinect camera composition uses the compatible raw path. Switching
         # only the owned encoder for an explicit camera request avoids a
         # native timeout and restores the GPU path when the camera is off.
-        $useNative = $nativeAvailable -and !$nativeFailed -and $nativeCompatible -and $driverCameraMode -eq 0
+        $nativeCameraMode=if($ExperimentalHdrPip){4}else{0}
+        $useNative = $nativeAvailable -and !$nativeFailed -and $nativeCompatible -and $driverCameraMode -eq $nativeCameraMode
+        if ($ExperimentalHdrPip -and (!$useNative -or !$native10Supported -or $colorMode -cne "hevc_hdr10")) { throw "Experimental HDR PiP local native route not ready. No fallback allowed." }
         if ($ExperimentalCenterQp -and (!$useNative -or $colorMode -cne 'h264' -or !(Test-SdrContrastRequest 1 $colorMode $streamFps $streamBitrate $inputFps ([bool]$ExperimentalFrameMarker)))) {
             throw 'Experimental center QP native route incompatible or unavailable. No fallback allowed.'
         }
         if ($ExperimentalSdrContrastPercent -gt 0 -and (!$useNative -or !(Test-SdrContrastRequest $ExperimentalSdrContrastPercent $colorMode $streamFps $streamBitrate $inputFps ([bool]$ExperimentalFrameMarker)))) {
             throw 'Experimental SDR contrast native route incompatible or unavailable. No fallback allowed.'
         }
-        if ($driverCameraMode -ne 0) { Write-Host 'Driver confirmed Kinect camera mode; using compatible stream path while camera is on.' }
+        if ($driverCameraMode -ne 0 -and !$ExperimentalHdrPip) { Write-Host 'Driver confirmed Kinect camera mode; using compatible stream path while camera is on.' }
         if ($colorMode -eq 'hevc_dovi_p81' -and !$useNative) { throw 'Native Dolby Vision P8.1 path unavailable; no SDR or HEVC fallback allowed.' }
         if ($nativeCompatible -and !$nativeAvailable -and !$nativeMissingLogged -and $driverCameraMode -eq 0) {
             Write-Warning 'Native GPU HEVC helper unavailable; using compatible FFmpeg raw stream.'
@@ -2543,6 +2618,7 @@ try {
             if ($native10Supported -and $native10Mode) { $nativeArgs += @('--hdr', $native10Mode) }
             if ($colorMode -eq 'hevc_hdr10plus') { $nativeArgs += @('--hdr', 'hdr10plus') }
             if ($colorMode -eq 'hevc_dovi_p81') { $nativeArgs += @('--hdr', 'dovi_p81') }
+            if ($ExperimentalHdrPip) { $nativeArgs += @('--experimental-l4-producer',(Get-L4ProducerIdentity)) }
             if ($ExperimentalCenterQp) { $nativeArgs += @('--experimental-center-qp','1') }
             if ($ExperimentalSdrContrastPercent -gt 0) {
                 $nativeArgs += @('--experimental-sdr-contrast-percent', [string]$ExperimentalSdrContrastPercent)
@@ -2587,7 +2663,7 @@ try {
         if (Test-Cancelled) { break SessionBody }
         try { $ffmpegProcess = [Diagnostics.Process]::Start($psi);$hadVideoChild=$true }
         catch {
-            if ($ExperimentalCenterQp) { throw }
+            if ($ExperimentalCenterQp -or $ExperimentalHdrPip) { throw }
             if (!$useNative -or $colorMode -eq 'hevc_dovi_p81' -or $ExperimentalSdrContrastPercent -gt 0) { throw }
             $fallbackName = if ($colorMode -eq 'hevc_hdr10plus') { 'raw HDR10+ helper (up to 60 FPS)' } else { 'FFmpeg' }
             Write-Warning "Native GPU $colorMode could not start: $_. Falling back to $fallbackName for this session."
@@ -2686,6 +2762,7 @@ try {
                 if ($colorMode -eq 'hevc_dovi_p81') { throw 'Native Dolby Vision P8.1 did not activate. No fallback allowed.' }
                 if ($ExperimentalSdrContrastPercent -gt 0) { throw 'Experimental SDR contrast native stream did not activate. No fallback allowed.' }
                 if ($ExperimentalCenterQp) { throw 'Experimental center QP native stream did not activate. No fallback allowed.' }
+                if ($ExperimentalHdrPip) { throw 'Experimental HDR PiP native stream did not activate. No fallback allowed.' }
                 $fallbackName = if ($colorMode -eq 'hevc_hdr10plus') { 'raw HDR10+ helper (up to 60 FPS)' } else { 'FFmpeg' }
                 Write-Warning "Native GPU $colorMode did not activate within 12 seconds. Falling back to $fallbackName for this session."
                 $nativeFailed = $true; $nativeStartupTimeout = $true
@@ -2700,7 +2777,9 @@ try {
             $cameraPathChanged=$false
             if ($driverDisplayPolling -and $driverDisplayClock.ElapsedMilliseconds -ge 250) {
                 $driverDisplayClock.Restart()
-                $nextCameraMode=Get-AppliedCameraMode $driverCameraMode (Read-DriverDisplayControls)
+                $nextDriverDisplay=Read-DriverDisplayControls
+                $nextCameraMode=Get-AppliedCameraMode $driverCameraMode $nextDriverDisplay
+                if ($ExperimentalHdrPip -and $nextDriverDisplay -and ($nextCameraMode -ne 4 -or !$nextDriverDisplay.Ready)) { throw 'Experimental HDR PiP selected camera retired. No fallback allowed.' }
                 if ($colorMode -eq 'hevc_dovi_p81' -and $nextCameraMode -ne 0) { throw 'Camera mode is incompatible with native Dolby Vision; stopping without SDR fallback.' }
                 $cameraPathChanged=($nextCameraMode -eq 0) -ne ($driverCameraMode -eq 0)
                 $driverCameraMode=$nextCameraMode
@@ -2742,9 +2821,10 @@ try {
                 $nativeRetryDelayMs = 0
                 $nativeRecovered = $true
             }
-            $wantNative = $nativeAvailable -and !$nativeFailed -and $driverCameraMode -eq 0 -and (Test-NativeStreamMode $requestedColorMode $inputFps $refreshState.Rate $refreshState.ConfirmedHz ([bool]$ExperimentalFrameMarker) ($nativeH264Supported -and $h264PhoneConfirmed) $native10Supported $nativeHdr10PlusSupported $nativeDoviSupported)
+            $wantNative = $nativeAvailable -and !$nativeFailed -and $driverCameraMode -eq $nativeCameraMode -and (Test-NativeStreamMode $requestedColorMode $inputFps $refreshState.Rate $refreshState.ConfirmedHz ([bool]$ExperimentalFrameMarker) ($nativeH264Supported -and $h264PhoneConfirmed) $native10Supported $nativeHdr10PlusSupported $nativeDoviSupported)
             if ($ExperimentalSdrContrastPercent -gt 0 -and !$wantNative) { throw 'Experimental SDR contrast lost the compatible native route. No fallback allowed.' }
             if ($ExperimentalCenterQp -and !$wantNative) { throw 'Experimental center QP lost the compatible native route. No fallback allowed.' }
+            if ($ExperimentalHdrPip -and (!$wantNative -or $rateChanged)) { throw 'Experimental HDR PiP scope/rate changed; start a fresh explicit session. No fallback allowed.' }
             # Even with an unchanged capped output rate, confirmed actual Hz
             # may enter/leave the compatible range. Switch only the
             # owned encoder; never restart the phone or SteamVR. An already
@@ -2775,7 +2855,7 @@ try {
         # The driver may retire the native mapping immediately when a
         # camera is enabled, before the next 250 ms poll. An applied mode is
         # sufficient to classify this exit as a planned camera path change.
-        if ($useNative -and $driverDisplayPolling -and !$plannedRateChange -and !$nativeStartupTimeout) {
+        if (!$ExperimentalHdrPip -and $useNative -and $driverDisplayPolling -and !$plannedRateChange -and !$nativeStartupTimeout) {
             $driverCameraMode=Get-AppliedCameraMode $driverCameraMode (Read-DriverDisplayControls)
             if ($driverCameraMode -ne 0) {
                 if ($colorMode -eq 'hevc_dovi_p81') { throw 'Camera mode is incompatible with native Dolby Vision; stopping without SDR fallback.' }
@@ -2825,6 +2905,7 @@ try {
                 # legacy unprefixed diagnostic accepted by older native helpers.
                 if ($ExperimentalSdrContrastPercent -gt 0) { throw 'Experimental SDR contrast native stream ended unexpectedly. No fallback allowed.' }
                 if ($ExperimentalCenterQp) { throw 'Experimental center QP native stream ended unexpectedly. No fallback allowed.' }
+                if ($ExperimentalHdrPip) { throw 'Experimental HDR PiP native stream ended unexpectedly. No fallback allowed.' }
                 $transientNativeNetwork = Test-TransientNativeNetworkError $nativeExitError
                 # A confirmed typed video transport failure crosses the reconnect
                 # boundary, even if the independent audio socket still responds.

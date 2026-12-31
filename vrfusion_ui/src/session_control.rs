@@ -116,6 +116,12 @@ pub fn run_owned_start_with_mode(root:PathBuf,adb_serial:Option<String>,phone_ad
     run_with_audio_timeout(root,Operation::Start,adb_serial,phone_address,audio,START_WAIT_LIMIT,Some(stages),request_audio_clock,contrast_percent,center_qp,direct_lan)
 }
 
+pub fn run_owned_hdr_pip_start(root:PathBuf,adb_serial:Option<String>,phone_address:Option<String>,
+    audio:AudioSelection,stages:stage_telemetry::Session,request_audio_clock:bool)->Receiver<Outcome>{
+    run_with_mode_nonce(root,Operation::Start,adb_serial,phone_address,audio,START_WAIT_LIMIT,Some(stages),
+        request_audio_clock,0,false,false,true,diagnostic_nonce)
+}
+
 fn run_with_audio_timeout(
     root: PathBuf,
     operation: Operation,
@@ -146,6 +152,16 @@ fn run_with_audio_timeout_with_nonce(
     direct_lan:bool,
     make_nonce:impl FnOnce()->Option<String>+Send+'static,
 ) -> Receiver<Outcome> {
+    run_with_mode_nonce(root,operation,adb_serial,phone_address,audio,timeout,stages,request_audio_clock,
+        contrast_percent,center_qp,direct_lan,false,make_nonce)
+}
+
+fn run_with_mode_nonce(
+    root:PathBuf,operation:Operation,adb_serial:Option<String>,phone_address:Option<String>,
+    audio:AudioSelection,timeout:Duration,stages:Option<stage_telemetry::Session>,request_audio_clock:bool,
+    contrast_percent:u8,center_qp:bool,direct_lan:bool,hdr_pip:bool,
+    make_nonce:impl FnOnce()->Option<String>+Send+'static,
+) -> Receiver<Outcome> {
     let (tx, rx) = mpsc::channel();
     let error_tx = tx.clone();
     let stage_on_spawn_failure=stages.clone();
@@ -154,7 +170,8 @@ fn run_with_audio_timeout_with_nonce(
         .spawn(move || {
             // Only our explicit argument validator, not arbitrary OS InvalidInput,
             // authorizes the canonical INVALID_INPUT code.
-            let invalid=invalid_start(operation,adb_serial.as_deref(),phone_address.as_deref(),&audio)||!valid_contrast_request(operation,contrast_percent)||!valid_center_qp_request(operation,contrast_percent,center_qp);
+            let invalid=invalid_start(operation,adb_serial.as_deref(),phone_address.as_deref(),&audio)||!valid_contrast_request(operation,contrast_percent)||!valid_center_qp_request(operation,contrast_percent,center_qp)
+                ||!valid_hdr_pip_request(operation,adb_serial.as_deref(),contrast_percent,center_qp,direct_lan,hdr_pip);
             let direct_valid=valid_direct_lan(operation,adb_serial.as_deref(),phone_address.as_deref(),&audio,request_audio_clock,contrast_percent,center_qp,direct_lan);
             let direct_source=if direct_lan{
                 if !direct_valid{
@@ -173,7 +190,7 @@ fn run_with_audio_timeout_with_nonce(
             let nonce=(operation==Operation::Start).then(make_nonce).flatten();
             let request_audio_clock=request_audio_clock && operation==Operation::Start && stages.is_some()
                 && nonce.is_some()&&capture_clock_playback_only(&audio);
-            let result = launch(
+            let result = launch_mode(
                 &root,
                 operation,
                 adb_serial.as_deref(),
@@ -181,7 +198,7 @@ fn run_with_audio_timeout_with_nonce(
                 &audio,
                 nonce.as_deref(),
                 if request_audio_clock{stages.as_ref()}else{None},
-                contrast_percent,center_qp,direct_source,
+                contrast_percent,center_qp,direct_source,hdr_pip,
             );
             match result {
                 Ok((child,clock_requested)) => supervise(child, operation, timeout, tx,stages,nonce,clock_requested,contrast_percent),
@@ -225,7 +242,18 @@ fn valid_center_qp_request(operation:Operation,percent:u8,center_qp:bool)->bool{
     !center_qp||(operation==Operation::Start&&percent==0)
 }
 
-fn launch(
+fn valid_hdr_pip_request(operation:Operation,adb_serial:Option<&str>,contrast:u8,qp:bool,direct:bool,hdr_pip:bool)->bool{
+    !hdr_pip||(operation==Operation::Start&&adb_serial.is_some_and(|s|!s.trim().is_empty())&&contrast==0&&!qp&&!direct)
+}
+
+#[cfg(test)]
+fn launch(root:&Path,operation:Operation,adb_serial:Option<&str>,phone_address:Option<&str>,audio:&AudioSelection,
+    nonce:Option<&str>,audio_clock_owner:Option<&stage_telemetry::Session>,contrast_percent:u8,center_qp:bool,
+    direct_source:Option<std::net::Ipv4Addr>)->std::io::Result<(Child,bool)>{
+    launch_mode(root,operation,adb_serial,phone_address,audio,nonce,audio_clock_owner,contrast_percent,center_qp,direct_source,false)
+}
+
+fn launch_mode(
     root: &Path,
     operation: Operation,
     adb_serial: Option<&str>,
@@ -236,7 +264,11 @@ fn launch(
     contrast_percent:u8,
     center_qp:bool,
     direct_source:Option<std::net::Ipv4Addr>,
+    hdr_pip:bool,
 ) -> std::io::Result<(Child,bool)> {
+    if !valid_hdr_pip_request(operation,adb_serial,contrast_percent,center_qp,direct_source.is_some(),hdr_pip){
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput,"Invalid explicit HDR PiP request"));
+    }
     if !valid_direct_lan(operation,adb_serial,phone_address,audio,audio_clock_owner.is_some(),contrast_percent,center_qp,direct_source.is_some())
         ||direct_source.is_some_and(|source|!source.is_private()||phone_address==Some(source.to_string().as_str())){
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput,"Invalid LAN-only route request"));
@@ -282,6 +314,7 @@ fn launch(
         Operation::Start => {
             if contrast_percent>0{command.arg("-ExperimentalSdrContrastPercent").arg(contrast_percent.to_string());}
             if center_qp{command.arg("-ExperimentalCenterQp");}
+            if hdr_pip{command.args(["-Codec","hevc_hdr10","-ExperimentalHdrPip"]);}
             if let Some(nonce)=nonce{command.env(DIAG_ENV,nonce);}
             command
                 .env_remove("VRFUSION_ADB_SERIAL")
@@ -1443,6 +1476,36 @@ exit 0
         }
     }
 
+    #[test]
+    fn hdr_pip_launch_requires_exact_adb_and_does_not_persist_flag(){
+        let body=r#"
+param([switch]$Stop,[string]$AdbSerial,[string]$Codec,[switch]$ExperimentalHdrPip)
+[IO.File]::WriteAllText((Join-Path $PSScriptRoot 'l4'),("$AdbSerial|$Codec|"+[string]$ExperimentalHdrPip.IsPresent))
+if($Stop){Write-Output 'VRFUSION_STOP status=stopped'}else{Write-Output 'VRFUSION_START status=accepted'}
+exit 0
+"#;
+        for (op,serial,pct,qp,direct,hdr,ok) in [
+            (Operation::Start,Some("fixture-serial"),0,false,false,true,true),
+            (Operation::Start,Some("fixture-serial"),0,false,false,false,true),
+            (Operation::Start,None,0,false,false,true,false),
+            (Operation::Start,Some("fixture-serial"),20,false,false,true,false),
+            (Operation::Start,Some("fixture-serial"),0,true,false,true,false),
+            (Operation::Start,Some("fixture-serial"),0,false,true,true,false),
+            (Operation::Stop,Some("fixture-serial"),0,false,false,true,false),
+        ]{
+            let stub=Stub::new(body);
+            let result=run_with_mode_nonce(stub.0.clone(),op,serial.map(str::to_owned),None,
+                AudioSelection::default(),wait_limit(op),None,false,pct,qp,direct,hdr,||None);
+            let outcome=result.recv_timeout(Duration::from_secs(15)).unwrap();
+            if ok{
+                assert_eq!(outcome.status,Status::Started);
+                assert_eq!(fs::read_to_string(stub.0.join("l4")).unwrap(),
+                    if hdr{"fixture-serial|hevc_hdr10|True"}else{"fixture-serial||False"});
+            }else{
+                assert_eq!(outcome.status,Status::Failed);assert!(!stub.0.join("l4").exists());
+            }
+        }
+    }
     #[test]
     fn explicit_contrast_argument_is_one_start_only() {
         let body=r#"

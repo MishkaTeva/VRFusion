@@ -80,6 +80,12 @@ public:
     enum class Reason : unsigned { Device = 1, Runtime = 2, Presence = 4 };
     static constexpr uint64_t kInitialEpoch = 2;
 
+    bool WouldChange(Reason reason,bool standby) const {
+        const unsigned bit=static_cast<unsigned>(reason);
+        const unsigned next=standby?(m_reasons|bit):(m_reasons&~bit);
+        return (m_reasons!=0)!=(next!=0);
+    }
+
     bool Set(Reason reason, bool standby) {
         const bool wasInStandby = m_reasons != 0;
         const unsigned bit = static_cast<unsigned>(reason);

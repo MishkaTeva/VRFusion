@@ -114,7 +114,7 @@ class NativeCleanupReplay(unittest.TestCase):
     def test_removed_device_never_returns_or_unmaps_slot(self):
         # Compile production code, not a separate implementation of the policy.
         helper = section(' bool observeOwnedDeviceLoss()', ' void guard(') if ' bool observeOwnedDeviceLoss()' in SRC else ''
-        release = section(' void release(SlotIn& sl)', ' int latest()')
+        release = section(' void release(SlotIn& sl)', ' int latestL4(bool discard)')
         destructor = section(' ~Consumer(){', 'int wmain(')
         cleanup = destructor[destructor.index('  if(enc){'):destructor.index('  if(event)CloseHandle(event);')]
         fixture = PREAMBLE + helper + release + '\n void cleanup(){\n' + cleanup + '\n }\n' + REPLAY

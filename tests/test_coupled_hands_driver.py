@@ -60,6 +60,8 @@ unsigned elbowRetireCalls=0;
 void RetireElbowPreview(){++elbowRetireCalls;}
 unsigned soleRetireCalls=0;
 void RetireSoleReference(){++soleRetireCalls;}
+unsigned depthPairRetireCalls=0;
+void RetireDepthPair(){++depthPairRetireCalls;}
 struct StubElbow {
     bool adaptive=true;unsigned disableCalls=0;
     bool SetAdaptiveElbowOutput(bool enabled){const bool changed=adaptive!=enabled;adaptive=enabled;if(!enabled)++disableCalls;return changed;}
@@ -82,7 +84,7 @@ int main() {
     int failures=0;
     for(int kind=0;kind<12;++kind) {
         coupledHandsGuard.Reset();
-        elbowRetireCalls=0;soleRetireCalls=0;leftElbow={};rightElbow={};
+        elbowRetireCalls=0;soleRetireCalls=0;depthPairRetireCalls=0;leftElbow={};rightElbow={};
         shadowTiltBefore=shadowTiltAtReceipt=g_kinectTiltMailbox.current=1;
         vrfusion::KinectAlignmentFrameFence frames;
         vrfusion::KinectBodySelection bodies;
@@ -117,7 +119,7 @@ int main() {
             shadowTiltAtReceipt=g_kinectTiltMailbox.current=1;
         }
         if(kind<4||kind==9||kind==10){
-            if(!elbowRetireCalls||!soleRetireCalls||leftElbow.adaptive||rightElbow.adaptive||!leftElbow.disableCalls||!rightElbow.disableCalls)return 25;
+            if(!elbowRetireCalls||!soleRetireCalls||!depthPairRetireCalls||leftElbow.adaptive||rightElbow.adaptive||!leftElbow.disableCalls||!rightElbow.disableCalls)return 25;
         }else if(kind==11){
             if(elbowRetireCalls||soleRetireCalls||!leftElbow.adaptive||!rightElbow.adaptive||leftElbow.disableCalls||rightElbow.disableCalls)return 26;
         }

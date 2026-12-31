@@ -69,6 +69,7 @@
 #include "imu_session_control.h"
 #include "stereo_frame_pool.h"
 #include "gpu_stream_producer.h"
+#include "l4_capture_coordinator.h"
 #include "gpu_stream_gate.h"
 #include "gpu_device_loss.h"
 #include "audio_endpoints_win.h"
@@ -161,6 +162,7 @@ static std::atomic<float> g_kinectCenterZ{ 0.0f };
 static std::atomic<float> g_lastHeadZ{ 2.0f };
 
 // ── Kinect Camera Stream & Passthrough ──
+static vrfusion::l4::session::local::CaptureCoordinator g_l4Capture;
 static std::atomic<uint64_t> g_kinectCamSelection{ 0 }; // 0: OFF, 1: RGB, 2: DEPTH, 3: IR, 4: PIP
 static std::atomic<bool> g_kinectCamPipeActive{ false };
 static std::atomic<bool> g_kinectSelectedActive{false};
@@ -177,10 +179,17 @@ static std::condition_variable g_kinectCamCv;
 // stream open is distinct from a fresh camera frame.
 static bool g_kinectColorAvailable=false, g_kinectDepthAvailable=false;
 
+static void PublishCameraSelection(uint64_t previous,uint64_t next){
+    if(previous!=next)g_l4Capture.ScopeChange([&]{g_kinectCamSelection.store(next);});
+}
+static void SetKinectSelectedActive(bool active){
+    if(g_kinectSelectedActive.load()!=active)g_l4Capture.ScopeChange([&]{g_kinectSelectedActive.store(active);});
+}
+
 static void SetKinectCameraMode(int mode) {
     std::lock_guard<std::mutex> lk(g_kinectCamMutex);
     const auto previous = g_kinectCamSelection.load();
-    g_kinectCamSelection.store(vrfusion::SelectCameraMode(previous,
+    PublishCameraSelection(previous,vrfusion::SelectCameraMode(previous,
         mode < 0 ? (vrfusion::CameraMode(previous) + 1) % 5 : mode));
 }
 
@@ -191,7 +200,7 @@ static bool RequestKinectCameraMode(int mode,int& applied) {
     const int requested=mode<0?(applied+1)%5:mode;
     if(requested!=0&&!g_kinectSelectedActive.load())return false;
     if(!vrfusion::CameraModeAvailable(requested,g_kinectColorAvailable,g_kinectDepthAvailable))return false;
-    g_kinectCamSelection.store(vrfusion::SelectCameraMode(previous,requested));
+    PublishCameraSelection(previous,vrfusion::SelectCameraMode(previous,requested));
     applied=requested;
     return true;
 }
@@ -213,7 +222,7 @@ static void SetKinectCameraAvailability(bool color,bool depth) {
     g_kinectColorAvailable=color; g_kinectDepthAvailable=depth;
     const auto selection=g_kinectCamSelection.load();
     if(!vrfusion::CameraModeAvailable(vrfusion::CameraMode(selection),color,depth))
-        g_kinectCamSelection.store(vrfusion::SelectCameraMode(selection,0));
+        PublishCameraSelection(selection,vrfusion::SelectCameraMode(selection,0));
 }
 
 // ════════════════════════════════════════════════════════════════════
@@ -287,6 +296,7 @@ public:
             m_pipeThread = std::thread(&CVRFusionMirrorPresenter::PipeThreadProc, this);
             m_mirrorPipeThread = std::thread(&CVRFusionMirrorPresenter::MirrorPipeThreadProc, this);
             m_camPipeThread = std::thread(&CVRFusionMirrorPresenter::KinectCamPipeThreadProc, this);
+            m_l4Thread = std::thread([this]{g_l4Capture.Worker(m_running);});
         });
         if(result==MirrorWorkerLifecycle::StartResult::Failed)
             if(auto log=VRDriverLog())log->Log("VRFusion mirror presenter worker startup failed");
@@ -296,7 +306,7 @@ public:
 
 private:
     void StopLocked() {
-        m_running.store(false);
+        g_l4Capture.ScopeChange([this]{m_running.store(false);});
         AdvancePresentCadenceGeneration();
         {std::lock_guard<std::mutex> lk(m_presentMutex);m_presentCadence.Clear();}
         g_kinectCamPipeActive.store(false);
@@ -307,6 +317,8 @@ private:
         if (m_pipeThread.joinable()) m_pipeThread.join();
         if (m_mirrorPipeThread.joinable()) m_mirrorPipeThread.join();
         if (m_camPipeThread.joinable()) m_camPipeThread.join();
+        if (m_l4Thread.joinable()) m_l4Thread.join();
+        g_l4Capture.CaptureExit();
         {
             std::lock_guard<std::mutex> lk(m_frameMutex);
             m_frameBuffer.reset();
@@ -323,7 +335,9 @@ public:
         uint64_t epoch = 0;
         {
             std::lock_guard<std::mutex> lk(m_frameMutex);
-            changed = m_phoneGate.Set(reason, standby);
+            if(m_phoneGate.WouldChange(reason,standby))
+                g_l4Capture.ScopeChange([&]{changed=m_phoneGate.Set(reason,standby);});
+            else changed=m_phoneGate.Set(reason,standby);
             if (changed) {
                 epoch = m_phoneGate.Epoch();
                 g_nativeEpoch.store(epoch);
@@ -406,6 +420,39 @@ private:
             }
         }
         m_native.Stop();SetNativeActive(false);m_native.Close();
+    }
+    vrfusion::l4::session::local::CaptureCoordinator::Scope L4Scope()const{
+        const auto selection=g_kinectCamSelection.load();
+        return {selection,m_phoneGate.Epoch(),m_running.load()&&vrfusion::CameraMode(selection)==4&&
+            g_kinectSelectedActive.load()&&!m_pipeConnected.load()&&!m_mirrorConnected.load()&&!m_nativeActive.load()};
+    }
+    vrfusion::l4::session::Result PublishL4(ID3D11Texture2D* source,uint64_t epoch,
+            bool sourceKeyChecked,IDXGIKeyedMutex* sourceKey){
+        const auto selection=g_kinectCamSelection.load();
+        uint64_t cameraSequence=0,cameraAt=0;
+        std::shared_ptr<const std::vector<uint8_t>> camera;
+        std::chrono::steady_clock::time_point captured{};
+        if(!(epoch&1)){
+            std::lock_guard<std::mutex> lock(g_kinectCamMutex);
+            if(selection!=g_kinectCamSelection.load()||
+               !g_kinectCamStamp.Current(selection,std::chrono::steady_clock::now())||
+               !g_kinectCamFrame||g_kinectCamFrame->size()!=vrfusion::l4::CameraBytes)
+                return vrfusion::l4::session::Result::NotReady;
+            camera=g_kinectCamFrame;cameraSequence=g_kinectCamStamp.sequence;captured=g_kinectCamStamp.captured;
+        }
+        if(camera){
+            // Convert age conservatively to the same-boot millisecond clock.
+            const auto steadyNow=std::chrono::steady_clock::now();
+            if(steadyNow<captured)return vrfusion::l4::session::Result::NotReady;
+            const auto age=std::chrono::duration_cast<std::chrono::milliseconds>(steadyNow-captured).count()+1;
+            const auto now=GetTickCount64();
+            if(age>=500||now<=static_cast<uint64_t>(age))return vrfusion::l4::session::Result::NotReady;
+            cameraAt=now-static_cast<uint64_t>(age);
+        }
+        LARGE_INTEGER qpc{};if(!QueryPerformanceCounter(&qpc)||qpc.QuadPart<=0)return vrfusion::l4::session::Result::NotReady;
+        return g_l4Capture.Publish(m_pContext,source,sourceKeyChecked,sourceKey,
+            camera?camera->data():nullptr,camera?camera->size():0,selection,cameraSequence,cameraAt,
+            epoch,static_cast<uint64_t>(qpc.QuadPart),g_viewportIpdShift.load(),[this]{return L4Scope();});
     }
     bool NativeAllowed() const {
         return vrfusion::CameraMode(g_kinectCamSelection.load())==0 &&
@@ -550,11 +597,19 @@ private:
         ID3D11Texture2D* pSharedTex = nullptr;
         IDXGIKeyedMutex* pSharedKeyed = nullptr;
         bool sharedKeyChecked = false;
+        bool l4ExactSource=false,l4RawCleared=false;
+        uint64_t l4BlackAt=0;
+        const auto clearL4Raw=[&]{
+            if(l4RawCleared)return;
+            {std::lock_guard<std::mutex> lk(m_frameMutex);m_frameBuffer.reset();m_frameEpoch=m_readyEpoch=0;m_rawPip.Clear();}
+            l4RawCleared=true;
+        };
         const auto releaseSharedSource = [&]() {
             if (pSharedKeyed) { pSharedKeyed->Release(); pSharedKeyed = nullptr; }
             if (pSharedTex) { pSharedTex->Release(); pSharedTex = nullptr; }
             activeHandle = 0;
             sharedKeyChecked = false;
+            l4ExactSource=false;
         };
 
         // A terminal creation failure skips the loop but takes the same
@@ -612,6 +667,17 @@ private:
                 }
                 if(m_nativeGate.InputStale(nowMs))RetireNative("awake frame input timeout >1000ms");
             }
+            // L4 is independent of the VGS2 map and default raw route. A
+            // live reserved owner can submit only its matching selected PiP.
+            const bool l4Reserved=g_l4Capture.Tick(m_pDevice,l4ExactSource,[this]{return L4Scope();});
+            if(l4Reserved&&(liveEpoch&1)){
+                clearL4Raw();
+                if(!l4BlackAt||nowMs-l4BlackAt>=100){
+                    if(PublishL4(nullptr,liveEpoch,true,nullptr)==vrfusion::l4::session::Result::Frame)l4BlackAt=nowMs;
+                }
+                continue;
+            }
+            if(!l4Reserved){l4BlackAt=0;l4RawCleared=false;}
             if (curHandle != 0 && m_pDevice && m_pContext) {
                 CountCapture(g_capture.dequeued);
                 if (!pSharedTex || curHandle != activeHandle) {
@@ -655,6 +721,7 @@ private:
                     // camera composition and no raw mirror consumers. Optical
                     // shift is handled by clipped GPU copies in the producer.
                     const bool exact=vrfusion_gpu_stream::Producer::Exact(pSharedTex);
+                    l4ExactSource=exact&&sharedKeyChecked;
                     m_nativeGate.RememberSource(exact);
                     if(!exact&&!m_nativeUnsupportedLogged){
                         m_nativeUnsupportedLogged=true;
@@ -688,6 +755,16 @@ private:
                             if(!m_running)break;
                             continue; // Stale epoch, busy ring or source = drop; no CPU staging.
                         }
+                    }
+                    if(g_l4Capture.Tick(m_pDevice,l4ExactSource,[this]{return L4Scope();})){
+                        clearL4Raw();
+                        // Capture remains single-owner. No staging, scene-only
+                        // substitute or extra camera acquisition for this route.
+                        if(epochFresh){
+                            const auto result=PublishL4(pSharedTex,curEpoch,sharedKeyChecked,pSharedKeyed);
+                            if(result==vrfusion::l4::session::Result::Retired)releaseSharedSource();
+                        }
+                        continue;
                     }
                     int writeStg = m_stagingIdx;
                     int readStg = 1 - m_stagingIdx;
@@ -814,6 +891,7 @@ private:
             }
         }
 
+        g_l4Capture.CaptureExit();
         RetireNative("capture worker exit");
         releaseSharedSource();
         for (int i = 0; i < 2; i++) {
@@ -906,7 +984,7 @@ private:
             g_phonePipeCaptureAgeUs.store(-1);
             g_phonePipeSceneFpsMilli.store(-1);
             {std::lock_guard<std::mutex> lk(m_frameMutex);m_rawPip.Clear();}
-            m_pipeConnected.store(true);
+            g_l4Capture.ScopeChange([this]{m_pipeConnected.store(true);});
             PhoneFrameCursor cursor;
             PhoneSceneRate sceneRate;
 
@@ -1010,7 +1088,7 @@ private:
                 continue;
             }
 
-            m_mirrorConnected.store(true);
+            g_l4Capture.ScopeChange([this]{m_mirrorConnected.store(true);});
             uint64_t lastMirrorCounter = 0;
 
             while (m_running) {
@@ -1119,6 +1197,7 @@ private:
     std::thread m_pipeThread;
     std::thread m_mirrorPipeThread;
     std::thread m_camPipeThread;
+    std::thread m_l4Thread;
     std::mutex m_presentMutex;
     vrfusion::PresentCadence m_presentCadence;
     std::atomic<uint64_t> m_presentCadenceGeneration{0};
@@ -3274,7 +3353,7 @@ static void KinectThread() {
         activated=finalReady&&g_running&&g_kinectSensorSelector.CanFinish();
         if(!g_running)g_kinectSensorSelector.Stop();
         else g_kinectSensorSelector.Finish(activated);
-        g_kinectSelectedActive.store(activated);
+        SetKinectSelectedActive(activated);
     }
     if(!activated) {
         sensorRunning.store(false);
@@ -3393,7 +3472,7 @@ static void KinectThread() {
                 // No automatic resume or takeover by another attached sensor.
                 readinessLost=true;sensorRunning.store(false);
                 {std::lock_guard<std::mutex> lock(g_kinectSensorMutex);
-                    g_kinectSelectedActive.store(false);g_kinectSensorSelector.Disconnect();
+                    SetKinectSelectedActive(false);g_kinectSensorSelector.Disconnect();
                     const bool wasLocked=g_kinectTiltMailbox.Locked();g_kinectTiltMailbox.SetLocked(true);g_kinectTiltMailbox.SetLocked(wasLocked);
                     g_pendingSeatedChange.store(false);
                     std::lock_guard<std::mutex> freezeLock(g_fbtMutex);
@@ -4715,7 +4794,7 @@ static void KinectThread() {
 
     sensorRunning.store(false);
     {std::lock_guard<std::mutex> lock(g_kinectSensorMutex);
-        g_kinectSelectedActive.store(false);g_kinectSensorSelector.Stop();
+        SetKinectSelectedActive(false);g_kinectSensorSelector.Stop();
         const bool wasLocked=g_kinectTiltMailbox.Locked();g_kinectTiltMailbox.SetLocked(true);g_kinectTiltMailbox.SetLocked(wasLocked);
         g_pendingSeatedChange.store(false);
         std::lock_guard<std::mutex> freezeLock(g_fbtMutex);
@@ -5650,7 +5729,7 @@ public:
         // Start a fresh selection lifetime before the command receiver can
         // accept a stale request. Retire queued motor/seated/camera work.
         {std::lock_guard<std::mutex> lock(g_kinectSensorMutex);g_kinectSensorSelector={};g_elbowPreview={};}
-        g_kinectSelectedActive.store(false);g_pendingSeatedChange.store(false);
+        SetKinectSelectedActive(false);g_pendingSeatedChange.store(false);
         RetireRadarSensorSamples();
         {std::lock_guard<std::mutex> lock(g_fbtSubmissionMutex);g_fbtSubmission.Reset();g_fbtSubmissionEpoch.fetch_add(1);}
         {std::lock_guard<std::mutex> lock(g_kinectDiagnosticMutex);g_kinectSdkPhase={};}
