@@ -370,4 +370,4 @@ VRFusion is licensed under the [MIT License](LICENSE). Third-party libraries, he
 
 VRFusion распространяется по [лицензии MIT](LICENSE). Сторонние библиотеки, заголовки и инструменты имеют собственные лицензии. Ошибки и предложения: [Issues](https://github.com/MishkaTeva/VRFusion/issues), правила участия — [CONTRIBUTING.md](CONTRIBUTING.md).
 
-- [Exclusive primary admission (experimental)](docs/exclusive_primary.md): explicit stop/retire/start with an exact owned phone; no seamless hot-swap.
+- [Exclusive primary admission (experimental)](docs/exclusive_primary.md): explicit Optics-tab or CLI stop/retire/start with an exact owned phone, SDR and no audio; Control Center waits for the owned retirement receipt or a deliberate manual check. No seamless hot-swap.

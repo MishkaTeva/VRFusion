@@ -167,6 +167,18 @@ public class VRFusionService extends Service implements SensorEventListener {
         return TRACKING_STATUS.read(s==null?null:s.trackingStatusOwner,
                 s!=null&&s.isRunning,SystemClock.elapsedRealtime());
     }
+    /** Main-looper, local owner observation only; no token, network or lease renewal. */
+    static LocalHandoffStatus.Tracking localTrackingForHandoff(){
+        if(Looper.myLooper()!=Looper.getMainLooper())return LocalHandoffStatus.Tracking.UNKNOWN;
+        VRFusionService s=activeService;
+        if(s==null)return isServiceActive?LocalHandoffStatus.Tracking.UNKNOWN:LocalHandoffStatus.Tracking.INACTIVE;
+        synchronized(s){
+            if(activeService!=s)return LocalHandoffStatus.Tracking.UNKNOWN;
+            if(s.startOrder.pending())return LocalHandoffStatus.Tracking.TRANSITION;
+            if(s.isRunning||isServiceActive||s.pcTrackingLease.isPcOwned()||s.audioDuplex!=null)return LocalHandoffStatus.Tracking.ACTIVE;
+            return LocalHandoffStatus.Tracking.INACTIVE;
+        }
+    }
     private final Handler pcLeaseHandler = new Handler(Looper.getMainLooper());
     private final Runnable pcLeaseWatchdog = new Runnable() {
         @Override public void run() {

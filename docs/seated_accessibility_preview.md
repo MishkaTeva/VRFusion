@@ -72,3 +72,7 @@ third row produces -0.03 m and +1.75°; the last row returns null.
 Tests: `tests/test_seated_accessibility_preview.cpp` (portable C++17) and
 `python -B tests/test_seated_accessibility_preview_cli.py`. No hardware or
 live application is exercised.
+
+## Control Center
+
+In Optics, open **Seated view-offset preview (E2)** while no session is active or uncertain. The sliders describe a hypothetical constant-axis hold after a neutral start, with 50 ms samples and up to two seconds' duration. A local schematic shows the resulting height and pitch relative to neutral (not the physical floor). Reset or close clears the draft; losing focus, leaving Optics, or starting a session discards it. No hardware data, commands, profile, or persisted settings are used. The result reproduces the constant-axis integration only, not ownership or live tracking behavior.

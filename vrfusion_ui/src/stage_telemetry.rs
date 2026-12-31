@@ -60,6 +60,7 @@ struct Owner{
     scene_owner:Arc<AtomicBool>,
     end:Option<OwnedExit>,
     diagnostic:Option<Code>,
+    exclusive_retirement:Option<crate::exclusive_retirement::Evidence>,
     // Terminal loss of the one owned launcher stdout, not an encoder switch.
     video_retired:bool,
     // Last classified owned native startup failure, independent of raw fallback
@@ -209,14 +210,19 @@ impl Session{
         self.finish_with_diagnostic(end,None);
     }
     pub fn finish_with_diagnostic(&self,end:OwnedExit,diagnostic:Option<Code>){
+        self.finish_with_retirement(end,diagnostic,None);
+    }
+    pub(super) fn finish_with_retirement(&self,end:OwnedExit,diagnostic:Option<Code>,exclusive:Option<crate::exclusive_retirement::Evidence>){
         let mut o=self.0.lock().unwrap_or_else(|e|e.into_inner());
         if o.end.is_none(){
             let diagnostic=if end==OwnedExit::Failed{diagnostic}else{None};
             let scene_owner=o.scene_owner.clone();
             scene_owner.store(true,Ordering::Release);
-            *o=Owner{scene_owner,end:Some(end),diagnostic,audio_clock:AudioClockSlot::Retired,..Owner::default()};
+            let exclusive_retirement=exclusive.map(|proof|if end==OwnedExit::Clean{proof}else{crate::exclusive_retirement::Evidence::Unconfirmed});
+            *o=Owner{scene_owner,end:Some(end),diagnostic,exclusive_retirement,audio_clock:AudioClockSlot::Retired,..Owner::default()};
         }
     }
+    pub(super) fn exclusive_retirement(&self)->Option<crate::exclusive_retirement::Evidence>{self.0.lock().unwrap_or_else(|e|e.into_inner()).exclusive_retirement}
     pub fn ended(&self)->Option<OwnedExit>{self.0.lock().unwrap_or_else(|e|e.into_inner()).end}
     pub fn finished(&self)->Option<(OwnedExit,Option<Code>)>{
         let o=self.0.lock().unwrap_or_else(|e|e.into_inner());

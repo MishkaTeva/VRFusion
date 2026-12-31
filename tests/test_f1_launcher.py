@@ -97,4 +97,8 @@ $script:phoneState='STOPPED';Stop-PhoneTrackingLease $phone -RequireOwnedAck
         self.assertIn('Confirm-ExclusiveVideoRetirement $phoneTrackingLease',source)
         self.assertIn("BIND_IMU_SESSION_EXCLUSIVE",source)
         self.assertIn("Exclusive primary requires modern exact phone ownership",source)
+        self.assertEqual(source.count('VRFUSION_EXCLUSIVE_RETIRE_V1'),1)
+        self.assertLess(source.index('Confirm-ExclusiveVideoRetirement $phoneTrackingLease'),source.index('$exclusiveRetirementConfirmed=($strictRetirement -and $result -eq 0)'))
+        self.assertIn('if ($result -eq 0 -and $exclusiveRetirementConfirmed -and $uiDiagnosticNonce)',source)
+        self.assertLess(source.index('$exclusiveRetirementConfirmed=($strictRetirement -and $result -eq 0)'),source.index('VRFUSION_EXCLUSIVE_RETIRE_V1'))
 if __name__=='__main__':unittest.main()

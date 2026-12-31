@@ -901,6 +901,15 @@ latched malformed-route fault, not a device-failure diagnosis. This field never
 contains an address, serial, epoch, token or timestamp, and is not proof of
 phone reachability or tracking liveness. No automatic clipboard or upload.
 
+For exclusive-primary sessions the current snapshot also includes the fixed
+`exclusive_primary_retirement` state (`not_requested`, `pending`,
+`verified_retirement`, `unconfirmed`, or `manual_acknowledged`). No session nonce
+or device identity is copied. The Android Settings diagnostic button copies
+`local_session_occupancy` (`inactive`, `active_or_requested`, `settling`,
+`unknown`) with `remote_retirement_proof: false`. Local phone idle is only a
+manual checking aid and cannot substitute for the PC launcher receipt. Both
+exports require an explicit clipboard action; no automatic sending or upload.
+
 Local port snapshots also retire their result/in-flight publication on a
 regressed monotonic observation clock, matching the firewall and USB readers.
 The original worker keeps its slot until actual completion; catching up does
@@ -2008,3 +2017,9 @@ same displayed observation, never launches a new query, and does not change
 firewall or device state. Unknown is not a negative result, the port report
 is not a bind/conflict/reachability guarantee, and topology is not physical
 bandwidth or selected phone identity. No automatic clipboard read or send.
+
+### Manual Android report viewer / Ручной просмотр отчёта Android
+
+Dashboard → Android report viewer: explicitly arm the paste target, then press Ctrl+V. The five exact V1 Android local reports (occupancy, playback queue, frame timeline, VSync callbacks, power snapshot) are parsed into bounded typed fields only. Unknown, extra, malformed, oversized or multiple records are rejected. No raw text editor, automatic clipboard read, history, file, network, settings or session action. The imported result is historical and unverified, never remote retirement proof or end-to-end latency. Clear, leave the Dashboard, or lose focus to discard. This is a local viewer, not a transfer mechanism between devices.
+
+The power snapshot is copied explicitly from a recent local read (strictly under five seconds from the oldest sample), at most once per read. Only temperature, battery voltage and fixed plug/charge/thermal state are exported; no raw current, clock, charger wattage inference or identifiers. Losing scope clears the receipt. Shared synthetic JSONL golden fixtures are consumed by Java and Rust tests.

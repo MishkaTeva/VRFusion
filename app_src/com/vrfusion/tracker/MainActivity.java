@@ -187,7 +187,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     private LinearLayout primaryActions, secondaryActions;
     private boolean compactActions;
     private LinearLayout stereoContainer;
-    private TextView connectionStatus,trackingStartStatus;
+    private TextView connectionStatus,trackingStartStatus,localHandoffStatus;
     private SettingsPanel settingsPanel;
     private Dialog settingsDialog;
     // One explicit diagnostic source per Activity, never per dialog/click.
@@ -684,6 +684,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         trackingStartStatus=label(text(R.string.tracking_state_idle),12,UI_MUTED,false);
         trackingStartStatus.setMaxLines(2);
         bar.addView(connectionRow);bar.addView(trackingStartStatus);
+        localHandoffStatus=label(text(R.string.local_handoff_unknown),12,UI_MUTED,false);
+        localHandoffStatus.setMaxLines(2);bar.addView(localHandoffStatus);
         updateStartButton();
 
         primaryActions = row();
@@ -1015,6 +1017,12 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         return false;
     }
 
+    private LocalHandoffStatus.State observeLocalHandoff(){
+        return LocalHandoffStatus.observe(VRFusionService.localTrackingForHandoff(),VIDEO.localUse(),
+                VIDEO_REQUESTS.wanted(),VIDEO_REQUESTS.buttonAction(VRFusionService.isServiceActive)==ButtonAction.STOPPING,
+                h2SurfaceFence!=null,CompanionRole.active());
+    }
+
     private void updateTrackingStartStatus(){
         if(trackingStartStatus==null)return;
         TrackingStartStatus.Phase phase=VRFusionService.trackingStartPhase();
@@ -1030,6 +1038,18 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             default:label=R.string.tracking_state_idle;break;
         }
         setTextIfChanged(trackingStartStatus,text(label));trackingStartStatus.setTextColor(color);
+        if(localHandoffStatus!=null){
+            LocalHandoffStatus.State local=observeLocalHandoff();
+            final int localLabel;
+            switch(local){
+                case INACTIVE:localLabel=R.string.local_handoff_idle;break;
+                case ACTIVE:localLabel=R.string.local_handoff_active;break;
+                case SETTLING:localLabel=R.string.local_handoff_settling;break;
+                default:localLabel=R.string.local_handoff_unknown;break;
+            }
+            setTextIfChanged(localHandoffStatus,text(localLabel));
+            localHandoffStatus.setTextColor(local==LocalHandoffStatus.State.SETTLING||local==LocalHandoffStatus.State.UNKNOWN?UI_WARN:UI_MUTED);
+        }
     }
 
     private void updateStartButton() {
@@ -2533,7 +2553,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         private LocalDiagnosticExport.TimedReceipt vsyncExport;
         final TextView vsyncReport;
         private VsyncScope vsyncScope;
-        final Button timelineRead,timelineCancel,timelineCopy;
+        final Button timelineRead,timelineCancel,timelineCopy,localHandoffCopy;
         private LocalDiagnosticExport.TimedReceipt timelineExport;
         final TextView timelineReport;
         private TimelineScope timelineScope;
@@ -2552,6 +2572,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         private DecoderActivity.LocalObservation powerDecoderScope;
         private VideoWorker powerDecoderWorker;
         final TextView powerDecoderReport,powerDisplayReport;
+        final Button powerCopy;
+        private PowerReportReceipt powerExport;
         private Object powerDisplayScope;
         private Surface alignmentSurface;
         private SurfaceHolder alignmentHolder;
@@ -2928,6 +2950,10 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             controls.addView(readPower, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT));
             controls.addView(powerReport);
+            powerCopy=createStyledButton(text(R.string.local_diag_copy),UI_CARD);
+            powerCopy.setEnabled(false);
+            powerCopy.setOnClickListener(v -> copyPowerReport());
+            controls.addView(powerCopy);
             controls.addView(powerDisplayReport);
             controls.addView(powerDecoderReport);
             addHint(controls,R.string.power_decoder_hint);
@@ -2965,6 +2991,13 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
                             if(trend!=null)report+="\n"+text(R.string.power_charging_trend,
                                     trend.deltaTenthsC/10.0,trend.intervalMs/1000L);
                             powerReport.setText(report);
+                            clearPowerExport();
+                            PowerReportReceipt candidate=PowerReportReceipt.create(sample,now,powerDisplayAllowed()&&!UPDATES.busy());
+                            powerExport=candidate;
+                            if(candidate!=null){
+                                powerCopy.setText(text(R.string.local_diag_copy));powerCopy.setEnabled(true);
+                                powerCopy.postDelayed(() -> {if(powerExport==candidate&&candidate.current(SystemClock.elapsedRealtime(),powerDisplayAllowed()&&!UPDATES.busy())==null)clearPowerExport();},Math.max(0L,PowerReportReceipt.MAX_AGE_MS-(now-sample.sampledAtMs)));
+                            }
                             if(displayRead!=null&&powerDisplayScope==displayRead){
                                 if(powerDisplayAllowed()){
                                     powerDisplayScope=null;
@@ -3104,6 +3137,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             timelineCopy=createStyledButton(text(R.string.local_diag_copy),UI_CARD);
             timelineCopy.setEnabled(false);timelineCopy.setOnClickListener(v->copyTimeline());
             controls.addView(timelineCopy);
+            localHandoffCopy=createStyledButton(text(R.string.local_handoff_copy),UI_CARD);
+            localHandoffCopy.setOnClickListener(v->copyLocalHandoff());controls.addView(localHandoffCopy);
             addHint(controls,R.string.local_diag_copy_hint);
             addHint(controls,R.string.frame_timeline_hint);
             timelineRead.setOnClickListener(v -> beginTimeline());
@@ -3239,6 +3274,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             powerDisplayScope=new Object();return powerDisplayScope;
         }
         void clearPowerDisplayObservation(){
+            clearPowerExport();
             powerDisplayScope=null;
             if(powerDisplayReport!=null)setTextIfChanged(powerDisplayReport,formatLocalDisplay(DisplayRefreshTelemetry.LocalSample.unknown()));
         }
@@ -3962,6 +3998,28 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
                 clipboard.setPrimaryClip(android.content.ClipData.newPlainText("VRFusion local diagnostic",json));
                 return true;
             }catch(RuntimeException unavailable){return false;}
+        }
+        private void copyLocalHandoff(){
+            if(!diagnosticCopyVisible(localHandoffCopy))return;
+            LocalHandoffStatus.State observed=observeLocalHandoff();
+            String value=LocalDiagnosticExport.handoff(observed);
+            if(value!=null&&diagnosticCopyVisible(localHandoffCopy)&&observed==observeLocalHandoff()&&copyLocalDiagnostic(value))
+                setTextIfChanged(localHandoffCopy,text(R.string.local_diag_copied));
+        }
+        private void clearPowerExport(){
+            if(powerExport!=null)powerExport.clear();powerExport=null;
+            if(powerCopy!=null){powerCopy.setEnabled(false);powerCopy.setText(text(R.string.local_diag_copy));}
+        }
+        private void copyPowerReport(){
+            PowerReportReceipt receipt=powerExport;
+            if(receipt==null)return;
+            boolean allowed=diagnosticCopyVisible(powerCopy)&&powerDisplayAllowed()&&!POWER_DIAGNOSTICS_ACTIVE.get();
+            String value=receipt.current(SystemClock.elapsedRealtime(),allowed);
+            boolean valid=powerExport==receipt&&diagnosticCopyVisible(powerCopy)&&powerDisplayAllowed()&&!POWER_DIAGNOSTICS_ACTIVE.get();
+            String checked=receipt.current(SystemClock.elapsedRealtime(),valid);
+            if(value!=null&&value.equals(checked)&&copyLocalDiagnostic(checked)){
+                clearPowerExport();powerCopy.setText(text(R.string.local_diag_copied));
+            }else clearPowerExport();
         }
         private void copyTimeline(){
             LocalDiagnosticExport.TimedReceipt receipt=timelineExport;

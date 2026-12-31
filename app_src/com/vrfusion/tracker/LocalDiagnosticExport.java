@@ -1,10 +1,30 @@
 package com.vrfusion.tracker;
 
-/** Fixed numeric whitelist. Never serializes raw text, device/route identity,
+/** Fixed numeric and enum whitelist. Never serializes raw text, device/route identity,
  * logs, clocks, frame IDs, PCM or user-selected paths. No I/O. */
 final class LocalDiagnosticExport {
     private static final String PREFIX="{\"schema_version\":1,\"scope\":\"android_local\",";
     private LocalDiagnosticExport(){}
+    /** A local observation, not an attestation of remote or hardware retirement. */
+    static String handoff(LocalHandoffStatus.State state){
+        if(state==null)return null;
+        final String value;
+        switch(state){
+            case INACTIVE:value="inactive";break;
+            case ACTIVE:value="active_or_requested";break;
+            case SETTLING:value="settling";break;
+            default:value="unknown";break;
+        }
+        return PREFIX+"\"kind\":\"local_session_occupancy\",\"state\":\""+value+"\",\"remote_retirement_proof\":false}";
+    }
+    static String power(PowerDiagnostics.Sample sample){
+        if(sample==null)return null;
+        Integer temp=sample.temperatureTenthsC,voltage=sample.voltageMv;
+        if(temp!=null&&(temp==0||temp< -400||temp>1000)||voltage!=null&&(voltage<2000||voltage>6000))return null;
+        if(temp==null&&voltage==null&&sample.plug==PowerDiagnostics.Plug.UNKNOWN&&sample.charge==PowerDiagnostics.Charge.UNKNOWN&&sample.thermal==PowerDiagnostics.Thermal.UNKNOWN)return null;
+        return PREFIX+"\"kind\":\"power_snapshot\",\"temperature_tenths_c\":"+temp+",\"voltage_mv\":"+voltage+
+                ",\"plug\":\""+sample.plug.name().toLowerCase(java.util.Locale.ROOT)+"\",\"charge\":\""+sample.charge.name().toLowerCase(java.util.Locale.ROOT)+"\",\"thermal\":\""+sample.thermal.name().toLowerCase(java.util.Locale.ROOT)+"\"}";
+    }
     static String playback(PlaybackQueueSample.Result r){
         if(r==null||r.offeredFrames<=0||r.offeredFrames>PlaybackQueueSample.MAX_COUNT||
                 r.writtenFrames<=0||r.writtenFrames>PlaybackQueueSample.MAX_COUNT||

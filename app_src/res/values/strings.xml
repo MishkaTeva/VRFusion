@@ -384,4 +384,9 @@
     <string name="companion_connected">Connected. Touch the pad to point.</string>
     <string name="companion_retired">Pointer retired. A fresh PC challenge and local arm are required.</string>
     <string name="companion_invalid">Enter a fresh exact 32-character challenge.</string>
+    <string name="local_handoff_idle">Phone: no tracking/video owner (local only)</string>
+    <string name="local_handoff_active">Phone: tracking/video still active or requested</string>
+    <string name="local_handoff_settling">Phone: local session still settling</string>
+    <string name="local_handoff_unknown">Phone: local session state uncertain</string>
+    <string name="local_handoff_copy">Copy local phone session state</string>
 </resources>

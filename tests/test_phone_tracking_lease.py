@@ -475,12 +475,20 @@ class LeaseWiringTests(unittest.TestCase):
         cleanup=cleanup[:end.start()]
         stop=re.search(
             r"(?m)^[ \t]*try\s*\{\s*Stop-PhoneTrackingLease\s+\$phoneTrackingLease\s+"
-            r"-ReleaseAudio\s*:\s*\$audioCleanupRequested\s*\}\s*catch\s*\{",cleanup)
+            r"-ReleaseAudio\s*:\s*\$audioCleanupRequested\s+-RequireOwnedAck\s*:\s*\$strictRetirement\s*\}\s*catch\s*\{",cleanup)
         forward=re.search(r"(?m)^[ \t]*foreach\s*\(\s*\$port\s+in\s+\$forwards\s*\)\s*\{",cleanup)
         remove=re.search(
             r"(?m)^[ \t]*\$reply\s*=\s*Invoke-SessionAdb\s+\$adb\s+@\(\s*'-s'\s*,\s*\$serial\s*,"
             r"\s*'forward'\s*,\s*'--remove'\s*,\s*\"tcp:\$port\"\s*\)",cleanup)
         self.assertIsNotNone(stop); self.assertIsNotNone(forward); self.assertIsNotNone(remove)
+        strict=re.search(r"(?m)^\s*\$strictRetirement\s*=\s*\(\s*\$ExclusivePrimary\s+-and\s+\$imuSession\s+-and\s+\$imuSession\.Bound\s*\)",cleanup)
+        idle=re.search(r"(?m)^\s*try\s*\{\s*Confirm-ExclusiveVideoRetirement\s+\$phoneTrackingLease\s*\}\s*catch",cleanup)
+        unbind=re.search(r"(?m)^\s*try\s*\{\s*Stop-ImuSession\s+\$imuSession\s*\}\s*catch",cleanup)
+        self.assertIsNotNone(strict); self.assertIsNotNone(idle); self.assertIsNotNone(unbind)
+        self.assertLess(strict.start(),idle.start())
+        self.assertLess(idle.start(),stop.start())
+        self.assertLess(stop.start(),unbind.start())
+        self.assertLess(unbind.start(),forward.start())
         self.assertLess(stop.start(),forward.start())
         self.assertLess(forward.start(),remove.start())
         # Cleanup intent is initialized and snapshots the explicit request only

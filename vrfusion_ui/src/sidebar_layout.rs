@@ -1,0 +1,41 @@
+//! Resizable sidebar width policy and real egui panel. The central page keeps
+//! its own viewport; intrinsic child overflow remains inside the scroll area.
+use eframe::egui;
+const DEFAULT:f32=195.0;
+const MIN:f32=164.0;
+const MAX:f32=420.0;
+fn limits(available:f32)->(f32,f32){
+    let w=if available.is_finite(){available.max(0.0)}else{0.0};
+    // Reserve 360 points of content where practical; a very narrow window
+    // retains at least 45% of its width for the central page.
+    let max=(w-360.0).max(w*0.35).min(MAX).min(w*0.55);
+    (MIN.min(max),max)
+}
+pub(super) fn show<R>(ctx:&egui::Context,contents:impl FnOnce(&mut egui::Ui)->R)->egui::InnerResponse<egui::scroll_area::ScrollAreaOutput<R>>{
+    let(min,max)=limits(ctx.available_rect().width());
+    egui::SidePanel::left("sidebar").default_width(DEFAULT).width_range(min..=max)
+        .resizable(max>min).show_separator_line(true)
+        .frame(egui::Frame::none().fill(egui::Color32::from_rgb(14,18,26)).inner_margin(egui::Margin::same(12.0)))
+        .show(ctx,|ui|egui::ScrollArea::both().id_salt("sidebar-scroll").auto_shrink([false,false])
+            .show_viewport(ui,|ui,viewport|{ui.set_width(viewport.width().max(1.0));ui.style_mut().wrap_mode=Some(egui::TextWrapMode::Wrap);contents(ui)}))
+}
+#[cfg(test)]mod tests{
+    use super::*;
+    #[test]fn bounds_keep_central_page_visible(){for w in [0.,100.,400.,640.,860.,1024.,1920.,4096.,f32::NAN]{let(lo,hi)=limits(w);assert!(lo>=0.&&hi>=lo&&hi<=MAX);if w.is_finite(){assert!(hi<=w*0.55+0.001);if w>=600.{assert!(w-hi>=360.0);}}}assert_eq!(limits(860.),(MIN,MAX));}
+    #[test]fn actual_mouse_drag_expands_and_clamps_sidebar(){
+        let ctx=egui::Context::default();ctx.style_mut(|s|s.animation_time=0.0);
+        let frame=|w:f32,events:Vec<egui::Event>|{let mut rects=None;let _=ctx.run(egui::RawInput{focused:true,screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(w,800.))),events,..Default::default()},|ctx|{
+            let side=show(ctx,|ui|{ui.label("Launch / Stop");ui.label("Ordinary wrapped navigation");});let central=egui::CentralPanel::default().frame(egui::Frame::none()).show(ctx,|ui|ui.min_rect().left());rects=Some((side.response.rect.right(),central.inner));
+        });rects.unwrap()};
+        let initial=frame(1024.,vec![]);assert!((initial.0-DEFAULT).abs()<1.0);assert!((initial.0-initial.1).abs()<1.0);
+        let from=egui::pos2(initial.0,300.);let end=egui::pos2(340.,300.);
+        let press=|pos,pressed|egui::Event::PointerButton{pos,button:egui::PointerButton::Primary,pressed,modifiers:egui::Modifiers::NONE};
+        let _=frame(1024.,vec![egui::Event::PointerMoved(from)]);
+        let _=frame(1024.,vec![press(from,true)]);
+        let _=frame(1024.,vec![egui::Event::PointerMoved(end)]);
+        let _=frame(1024.,vec![]);
+        let _=frame(1024.,vec![press(end,false)]);
+        let expanded=frame(1024.,vec![]);assert!((expanded.0-340.).abs()<3.,"{expanded:?}");assert!((expanded.0-expanded.1).abs()<1.0);
+        let narrow=frame(640.,vec![]);assert!(narrow.0<=limits(640.).1+1.);assert!((narrow.0-narrow.1).abs()<1.0);
+    }
+}

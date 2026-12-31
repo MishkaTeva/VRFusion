@@ -384,4 +384,9 @@
     <string name="companion_connected">Подключено. Касайся панели, чтобы указывать.</string>
     <string name="companion_retired">Указка отключена. Нужен новый код с ПК и разрешение на телефоне.</string>
     <string name="companion_invalid">Введи новый точный 32-символьный код.</string>
+    <string name="local_handoff_idle">Телефон: нет владельца трекинга/видео (локально)</string>
+    <string name="local_handoff_active">Телефон: трекинг/видео активны или запрошены</string>
+    <string name="local_handoff_settling">Телефон: локальный сеанс ещё завершается</string>
+    <string name="local_handoff_unknown">Телефон: состояние локального сеанса неясно</string>
+    <string name="local_handoff_copy">Копировать состояние локального сеанса</string>
 </resources>

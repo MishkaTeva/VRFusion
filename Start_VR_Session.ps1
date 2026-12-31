@@ -61,6 +61,7 @@ if ($Stop -or $ResolveUi -or $OpenUi -or
     $uiDiagnosticNonce = $null
 }
 $script:uiDiagnosticCode = 0
+$exclusiveRetirementConfirmed = $false
 $script:sessionPowerFence=$null
 $script:sessionPowerCleanup=$false
 $root = $PSScriptRoot
@@ -3186,6 +3187,7 @@ try {
                 if ($reply.Code -ne 0) { throw "Cannot remove ADB TCP forward for port $port." }
             } catch { Write-Warning "Cannot remove ADB TCP forward for port $($port): $_"; $result = 1 }
         }
+        $exclusiveRetirementConfirmed=($strictRetirement -and $result -eq 0)
         if ($isWindowsHost) {
             # Stop may hold the gate while waiting; cleanup cannot take it.
             try {
@@ -3216,5 +3218,10 @@ try {
 if ($result -ne 0 -and $uiDiagnosticNonce -and $script:uiDiagnosticCode -in @(100,107,110,111,112,113,114,202,206,207)) {
     [Console]::WriteLine()
     [Console]::WriteLine("VRFUSION_DIAG_V1 $uiDiagnosticNonce START $script:uiDiagnosticCode")
+}
+if ($result -eq 0 -and $exclusiveRetirementConfirmed -and $uiDiagnosticNonce) {
+    # Only the owned outer launcher can attest exact decoder/PC/driver cleanup.
+    [Console]::WriteLine()
+    [Console]::WriteLine("VRFUSION_EXCLUSIVE_RETIRE_V1 $uiDiagnosticNonce OK")
 }
 exit $result

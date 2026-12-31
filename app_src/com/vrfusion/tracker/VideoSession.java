@@ -724,6 +724,11 @@ abstract class VideoSession {
 
         synchronized boolean isQuarantined() { return quarantined; }
         synchronized boolean isIdleForCompanion(){return !quarantined&&active==null&&wanted==null&&diagnostic==null;}
+        enum LocalUse { EMPTY, BUSY, UNKNOWN }
+        synchronized LocalUse localUse(){
+            if(quarantined)return LocalUse.UNKNOWN;
+            return active==null&&wanted==null&&diagnostic==null?LocalUse.EMPTY:LocalUse.BUSY;
+        }
 
         synchronized void stop(VideoSession session) {
             if (wanted == session) wanted = null;

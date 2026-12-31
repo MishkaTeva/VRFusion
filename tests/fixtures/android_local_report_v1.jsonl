@@ -1,0 +1,6 @@
+{"schema_version":1,"scope":"android_local","kind":"playback_queue","window_ms":2000,"sample_rate_hz":48000,"offered_frames":96000,"overflow_frames":480,"written_frames":95520,"min_queue_frames":0,"max_queue_frames":1920}
+{"schema_version":1,"scope":"android_local","kind":"software_frame_timeline","callback_count":60,"min_slack_us":-1250,"median_slack_us":2500,"median_expected_gap_us":4125,"deadline_reached":7}
+{"schema_version":1,"scope":"android_local","kind":"software_vsync_callbacks","interval_count":60,"callback_millihz":50000,"median_interval_us":20000,"jitter_p95_us":1250}
+{"schema_version":1,"scope":"android_local","kind":"local_session_occupancy","state":"inactive","remote_retirement_proof":false}
+{"schema_version":1,"scope":"android_local","kind":"power_snapshot","temperature_tenths_c":420,"voltage_mv":4120,"plug":"usb","charge":"charging","thermal":"moderate"}
+{"schema_version":1,"scope":"android_local","kind":"power_snapshot","temperature_tenths_c":null,"voltage_mv":null,"plug":"unknown","charge":"unknown","thermal":"light"}

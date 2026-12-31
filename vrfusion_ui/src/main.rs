@@ -30,6 +30,10 @@ mod lan_route_prep;
 mod text;
 use text::Text;
 mod session_control;
+mod exclusive_retirement;
+mod android_local_report;
+mod android_local_report_ui;
+mod sidebar_layout;
 mod companion_ui;
 mod telemetry;
 mod depth_quality;
@@ -49,6 +53,7 @@ mod appkey_rule_store;
 mod appkey_advice_ui;
 mod mount_alignment;
 mod mount_alignment_ui;
+mod seated_preview_ui;
 mod grip_preview;
 mod grip_preview_ui;
 mod floor_fit_manual;
@@ -876,6 +881,7 @@ struct PendingStartSave {
     contrast_percent:u8,
     center_qp:bool,
     hdr_pip:bool,
+    exclusive_primary:Option<session_control::ExclusivePrimaryCodec>,
     view_menu_slot:Option<u8>,
     view_menu_reading:bool,
     companion:Option<companion_ui::Request>,
@@ -1205,8 +1211,10 @@ struct VRFusionApp {
     audio_clock_run:Option<AudioClockRun>,
     starting: Option<Receiver<Outcome>>,
     owned_stages:Option<stage_telemetry::Session>,
+    exclusive_handoff:exclusive_retirement::Handoff,
     owned_decoder:Option<decoder_activity::Owner<phone_hdr::PhoneKey>>,
     diagnostic_history:diagnostic_snapshot::PcHistory,
+    android_local_report:android_local_report_ui::Panel,
     adaptive_advice:adaptive_advice::Card,
     present_cadence:present_cadence::Probe,
     render_timing_evidence:render_timing_evidence::Probe,
@@ -1249,6 +1257,7 @@ struct VRFusionApp {
     profile_recipe: profile_recipe::Panel,
     appkey_advisory: appkey_manual_profile::ManualAdvice,
     mount_alignment: mount_alignment::Draft,
+    seated_preview: seated_preview_ui::Draft,
     grip_preview: grip_preview::Draft,
     floor_fit_manual: floor_fit_manual::Draft,
     floor_gravity_manual: floor_gravity_manual::Draft,
@@ -1393,8 +1402,10 @@ impl VRFusionApp {
             audio_clock_run:None,
             starting: None,
             owned_stages:None,
+            exclusive_handoff:exclusive_retirement::Handoff::default(),
             owned_decoder:None,
             diagnostic_history:diagnostic_snapshot::PcHistory::default(),
+            android_local_report:Default::default(),
             adaptive_advice:adaptive_advice::Card::default(),
             present_cadence:present_cadence::Probe::default(),
             render_timing_evidence:render_timing_evidence::Probe::default(),
@@ -1430,6 +1441,7 @@ impl VRFusionApp {
             profile_work: None, profile_feedback: None, import_panel: None, profile_recipe: Default::default(),
             appkey_advisory: Default::default(),
             mount_alignment: Default::default(),
+            seated_preview: Default::default(),
             grip_preview: Default::default(),
             floor_fit_manual: Default::default(),
             floor_gravity_manual: Default::default(),
@@ -1456,7 +1468,7 @@ impl VRFusionApp {
 
     fn revoke_optics(&mut self) {
         self.appkey_advisory.clear();
-        self.mount_alignment.clear();
+        self.mount_alignment.clear();self.seated_preview.clear();
         self.lens_fit_manual.clear();self.neck_fit_manual.clear();
         self.profile_session.revoke();
         self.optics_pending = OpticsPending::default();
@@ -1971,9 +1983,13 @@ impl VRFusionApp {
                 let stages=stage_telemetry::Session::default();
                 self.diagnostic_history.reset_scope(Instant::now());
                 self.owned_stages=Some(stages.clone());
+                if intent.exclusive_primary.is_some(){self.exclusive_handoff.begin(stages.clone());}
+                else{self.exclusive_handoff=exclusive_retirement::Handoff::default();}
                 self.owned_decoder=Some(decoder_activity::Owner::new(Instant::now()));
                 self.starting=Some(if let Some(slot)=intent.view_menu_slot{
                     session_control::run_owned_view_menu_start(PathBuf::from(&self.root_dir),intent.serial,intent.ip,intent.audio,stages,request_clock,slot,intent.view_menu_reading,intent.companion)
+                }else if let Some(codec)=intent.exclusive_primary{
+                    session_control::run_owned_exclusive_primary_start(PathBuf::from(&self.root_dir),intent.serial,intent.ip,intent.audio,stages,codec)
                 }else if intent.hdr_pip{
                     session_control::run_owned_hdr_pip_start(PathBuf::from(&self.root_dir),intent.serial,intent.ip,intent.audio,stages,request_clock)
                 }else{session_control::run_owned_start_with_mode(PathBuf::from(&self.root_dir),intent.serial,intent.ip,intent.audio,stages,request_clock,intent.contrast_percent,intent.center_qp,intent.direct_lan)});
@@ -2528,9 +2544,10 @@ impl VRFusionApp {
 
     fn select_tab(&mut self,tab:Tab,pad_current:&mut Option<pad_route::Sample>) {
         if tab!=Tab::Dashboard{self.lan_route_prep.clear();}
-        if self.tab==Tab::Optics && tab!=Tab::Optics {self.profile_recipe.clear();self.appkey_advisory.clear();self.mount_alignment.clear();self.lens_fit_manual.clear();self.neck_fit_manual.clear();}
+        if self.tab==Tab::Optics && tab!=Tab::Optics {self.profile_recipe.clear();self.appkey_advisory.clear();self.mount_alignment.clear();self.seated_preview.clear();self.lens_fit_manual.clear();self.neck_fit_manual.clear();}
         if self.tab==Tab::Controller&&tab!=Tab::Controller {self.cancel_pad_route(pad_current);self.grip_preview.clear();}
         if tab!=Tab::Kinect {self.kinect_select.cancel();self.fbt_desktop.cancel();self.historical_audit.clear(false);self.floor_fit_manual.clear();self.floor_gravity_manual.clear();self.sole_fit_manual.clear();self.twist_fit_manual.clear();}
+        if self.tab!=tab{self.android_local_report.clear();}
         self.tab=tab;
     }
 
@@ -2957,17 +2974,7 @@ impl VRFusionApp {
     // wrap ordinary text to that viewport, and scroll only intrinsic overflow.
     fn sidebar_panel<R>(ctx: &egui::Context, contents: impl FnOnce(&mut egui::Ui) -> R)
         -> egui::InnerResponse<egui::scroll_area::ScrollAreaOutput<R>> {
-        egui::SidePanel::left("sidebar")
-            .exact_width(195.0)
-            .frame(egui::Frame::none().fill(egui::Color32::from_rgb(14, 18, 26)).inner_margin(egui::Margin::same(12.0)))
-            .show(ctx, |ui| {
-                egui::ScrollArea::both().id_salt("sidebar-scroll").auto_shrink([false,false])
-                    .show_viewport(ui, |ui, viewport| {
-                        ui.set_width(viewport.width().max(1.0));
-                        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
-                        contents(ui)
-                    })
-            })
+        sidebar_layout::show(ctx,contents)
     }
 
     // Egui's set_max_width is not a clamp: giving it 1600 on a 1024-wide
@@ -3606,7 +3613,7 @@ impl VRFusionApp {
         self.retire_audio_clock();
         self.owned_stages=None;self.owned_decoder=None;
         self.appkey_advisory.clear();
-        self.mount_alignment.clear();
+        self.mount_alignment.clear();self.seated_preview.clear();
         self.lens_fit_manual.clear();self.neck_fit_manual.clear();
         self.session_outcome=Some(outcome);
     }
@@ -3684,8 +3691,9 @@ impl VRFusionApp {
             st.last_log = Some(Notice::Message(Text::CommandQueueFull));
         }
         let closing=ctx.input(|i|i.viewport().close_requested());
+        self.android_local_report.reconcile(!closing&&!self.preview&&self.tab==Tab::Dashboard&&ctx.input(|i|i.focused));
         let mount_allowed=self.mount_preview_allowed(ctx,closing,false);
-        self.mount_alignment.reconcile(mount_allowed);
+        self.mount_alignment.reconcile(mount_allowed);self.seated_preview.reconcile(mount_allowed);
         self.lens_fit_manual.reconcile(mount_allowed);self.neck_fit_manual.reconcile(mount_allowed);
         manual_measurements_ui::purge(&mut self.lens_fit_manual,ctx,lens_fit_manual_ui::id());manual_measurements_ui::purge(&mut self.neck_fit_manual,ctx,neck_fit_manual_ui::id());
         let grip_allowed=self.grip_preview_allowed(ctx,closing,false);
@@ -3736,7 +3744,7 @@ impl VRFusionApp {
         let start_was_pending = self.starting.is_some();
         if let Some(outcome) = Self::poll_operation(&mut self.starting, Operation::Start) {
             let requested = self.pending_audio.take();
-            if outcome.status!=SessionStatus::Started{self.retire_audio_clock();}
+            if outcome.status!=SessionStatus::Started{self.retire_audio_clock();self.exclusive_handoff.start_failed();}
             self.session_audio = if outcome.status == SessionStatus::Started { requested } else { self.owned_stages=None;self.owned_decoder=None; None };
             // Desired audio preferences survive Start/Stop; the launcher owns
             // this session only, with actual transport stopped on termination.
@@ -3752,6 +3760,7 @@ impl VRFusionApp {
             }
         }
         if let Some(outcome) = Self::poll_operation(&mut self.stopping, Operation::Stop) {
+            self.exclusive_handoff.stop_observed(now);
             if outcome.status == SessionStatus::Idle && start_was_pending {
                 // Stop can beat the new launcher to the ownership lock. Retry once
                 // after the handshake rather than reporting a false successful Stop.
@@ -3770,6 +3779,7 @@ impl VRFusionApp {
             self.owned_stages=None;self.owned_decoder=None;
             self.stopping = Some(session_control::run(PathBuf::from(&self.root_dir), Operation::Stop, None, None));
         }
+        self.exclusive_handoff.poll(now);
         let adb_status = self.adb_auto.as_ref().map(AdbAuto::status).unwrap_or(AdbStatus::Disabled);
         let mut st = lock_unpoisoned(&self.state).clone();
         st.driver_ok = st.driver_sample.is_some_and(|sample| sample.is_current(now));
@@ -3895,7 +3905,7 @@ impl VRFusionApp {
         } else { None };
         if self.profile_session.observe_fenced(route,evidence,now,st.driver_binding_revision) {
             self.appkey_advisory.clear();
-            self.mount_alignment.clear();
+            self.mount_alignment.clear();self.seated_preview.clear();
             self.lens_fit_manual.clear();self.neck_fit_manual.clear();
             self.optics_pending=OpticsPending::default(); self.profile_feedback=None; self.import_panel=None;self.profile_recipe.clear();
             let neutral=state_optics(&AppState::default());
@@ -3953,7 +3963,7 @@ impl VRFusionApp {
         let update_busy=self.update_probe.installing()||update_launched;
         if update_busy{self.profile_recipe.clear();profile_recipe_ui::purge(&mut self.profile_recipe,ctx);}
         self.reconcile_audio_clock(closing,update_busy);
-        if update_busy {self.cancel_stick();self.historical_audit.clear(false);self.historical_audit.purge_text_state(ctx);self.appkey_advisory.clear();self.mount_alignment.clear();self.grip_preview.clear();self.floor_fit_manual.clear();self.floor_gravity_manual.clear();self.sole_fit_manual.clear();self.twist_fit_manual.clear();self.lens_fit_manual.clear();self.neck_fit_manual.clear();manual_measurements_ui::purge(&mut self.twist_fit_manual,ctx,twist_fit_manual_ui::id());floor_gravity_manual_ui::purge(&mut self.floor_gravity_manual,ctx);manual_measurements_ui::purge(&mut self.lens_fit_manual,ctx,lens_fit_manual_ui::id());manual_measurements_ui::purge(&mut self.neck_fit_manual,ctx,neck_fit_manual_ui::id());}
+        if update_busy {self.cancel_stick();self.historical_audit.clear(false);self.historical_audit.purge_text_state(ctx);self.appkey_advisory.clear();self.mount_alignment.clear();self.seated_preview.clear();self.grip_preview.clear();self.floor_fit_manual.clear();self.floor_gravity_manual.clear();self.sole_fit_manual.clear();self.twist_fit_manual.clear();self.lens_fit_manual.clear();self.neck_fit_manual.clear();manual_measurements_ui::purge(&mut self.twist_fit_manual,ctx,twist_fit_manual_ui::id());floor_gravity_manual_ui::purge(&mut self.floor_gravity_manual,ctx);manual_measurements_ui::purge(&mut self.lens_fit_manual,ctx,lens_fit_manual_ui::id());manual_measurements_ui::purge(&mut self.neck_fit_manual,ctx,neck_fit_manual_ui::id());}
         if update_launched {ctx.send_viewport_cmd(egui::ViewportCommand::Close);}
         else if update_busy && ctx.input(|i|i.viewport().close_requested()) {
             // Finish or fail the bounded download before exit so its private
@@ -4049,7 +4059,7 @@ impl VRFusionApp {
                 let destination = start_destination(&st);
                 // The top-bar click can start an update earlier in this same frame.
                 let update_in_progress=update_busy||self.update_probe.installing();
-                let can_start = !self.preview && !update_in_progress && !any_pending && !self.h2_preview.busy() && !target_locked && destination.is_some() && selected_mode_available && selected_bitrate_valid;
+                let can_start = !self.exclusive_handoff.blocks_start() && !self.preview && !update_in_progress && !any_pending && !self.h2_preview.busy() && !target_locked && destination.is_some() && selected_mode_available && selected_bitrate_valid;
                 let start_btn = egui::Button::new(egui::RichText::new(Text::StartVR.get(en)).strong().color(egui::Color32::from_rgb(10, 30, 30)))
                     .fill(Self::ACCENT)
                     .rounding(8.0)
@@ -4066,6 +4076,12 @@ impl VRFusionApp {
                 let hdr_pip_start=self.tab==Tab::Optics&&crate::sdr_contrast_ui::draw_hdr_pip(ui,en,
                     can_start&&!ordinary_start&&!contrast_start&&!center_qp_start&&!st.lan_selection&&destination.as_ref().is_some_and(|(serial,_)|serial.as_deref().is_some_and(|s|!s.is_empty())),
                     &st.video_codec,st.stream_fps,st.bitrate_mbps);
+                let exclusive_codec=session_control::ExclusivePrimaryCodec::from_codec(&st.video_codec);
+                let exclusive_start=self.tab==Tab::Optics&&ui.add_enabled(can_start&&!ordinary_start&&!contrast_start&&!center_qp_start&&!hdr_pip_start
+                    &&!st.lan_selection&&exclusive_codec.is_some()&&audio_effective.selection==audio_ui::Selection::default()
+                    &&destination.as_ref().is_some_and(|(serial,_)|serial.as_deref().is_some_and(|s|!s.is_empty())),
+                    egui::Button::new(if en{"Start exclusive primary"}else{"Запуск с эксклюзивным телефоном"}))
+                    .on_hover_text(if en{"One selected ADB phone, H.264/HEVC SDR, no audio. Stop and wait for exact retirement before selecting another phone; no automatic handoff."}else{"Один выбранный ADB-телефон, H.264/HEVC SDR, без звука. Перед сменой телефона останови сеанс и дождись подтверждения; автоматического переключения нет."}).clicked();
                 let (view_menu_slot,view_menu_reading,companion)=if self.tab==Tab::Controller{
                     let reserved=(0..=3).contains(&st.xinput_slot)&&st.pad_map[6]==0&&st.pad_map[7]==0;
                     let start=ui.add_enabled(can_start&&!ordinary_start&&!st.lan_selection&&reserved,
@@ -4091,15 +4107,15 @@ impl VRFusionApp {
                     && destination.as_ref().is_some_and(|(serial,ip)|serial.is_none()&&ip.as_deref().is_some_and(|s|s.parse::<Ipv4Addr>().is_ok_and(|v|v.is_private())))
                     &&audio_effective.selection==audio_ui::Selection::default(),
                     egui::Button::new(Text::StartDirectLan.get(en))).on_hover_text(Text::StartDirectLanHelp.get(en)).clicked();
-                if ordinary_start||contrast_start||center_qp_start||hdr_pip_start||direct_start||view_menu_slot.is_some() {
+                if ordinary_start||contrast_start||center_qp_start||hdr_pip_start||exclusive_start||direct_start||view_menu_slot.is_some() {
                     self.companion_draft.clear();
                     if let Some((serial, ip)) = destination {
                         self.cancel_stick();
                         // The normal launcher reads this file, not the staged
                         // widget values. Never start it with a stale profile.
                         let manual_wifi_start=serial.is_none() && ip.is_some() && st.serial.is_empty();
-                        let audio_clock=if direct_start{None}else{self.take_audio_clock_for_start(&serial,&ip,&audio_effective.selection)};
-                        self.queue_start_save(&st.video_codec,st.bitrate_mbps,st.stream_fps,PendingStartSave{serial,ip,audio:audio_effective.selection.clone(),manual_wifi_start,audio_clock,contrast_percent:if contrast_start{self.contrast_percent}else{0},center_qp:center_qp_start,hdr_pip:hdr_pip_start,view_menu_slot,view_menu_reading,companion,direct_lan:direct_start});
+                        let audio_clock=if direct_start||exclusive_start{None}else{self.take_audio_clock_for_start(&serial,&ip,&audio_effective.selection)};
+                        self.queue_start_save(&st.video_codec,st.bitrate_mbps,st.stream_fps,PendingStartSave{serial,ip,audio:audio_effective.selection.clone(),manual_wifi_start,audio_clock,contrast_percent:if contrast_start{self.contrast_percent}else{0},center_qp:center_qp_start,hdr_pip:hdr_pip_start,exclusive_primary:if exclusive_start{exclusive_codec}else{None},view_menu_slot,view_menu_reading,companion,direct_lan:direct_start});
                     }
                 }
                 if let Some((percent,sent))=self.owned_stages.as_ref().and_then(stage_telemetry::Session::contrast_snapshot){
@@ -4143,6 +4159,25 @@ impl VRFusionApp {
                         self.stopping = Some(session_control::run(PathBuf::from(&self.root_dir), Operation::Stop, None, None));
                     }
                 }
+                match self.exclusive_handoff.view(){
+                    exclusive_retirement::HandoffView::Idle=>{},
+                    exclusive_retirement::HandoffView::Pending=>{
+                        ui.small(if en{"Exclusive session: another Start is blocked until retirement."}else{"Эксклюзивный сеанс: новый запуск заблокирован до завершения."});
+                    },
+                    exclusive_retirement::HandoffView::Verified=>{
+                        ui.label(egui::RichText::new(if en{"Decoder, phone tracking and driver IMU binding released (acknowledged)."}else{"Декодер, трекинг телефона и IMU-привязка освобождены (подтверждено)."}).color(Self::ACCENT));
+                    },
+                    exclusive_retirement::HandoffView::Unconfirmed=>{
+                        ui.label(egui::RichText::new(if en{"Previous phone retirement is unconfirmed. Stop and check the old phone before starting again."}else{"Завершение прошлого сеанса не подтверждено. Останови его и проверь прежний телефон перед новым запуском."}).color(Self::AMBER));
+                        if ui.add_enabled(!self.preview&&!any_pending&&!target_locked&&!st.driver_binding_fault&&!update_in_progress&&!self.h2_preview.busy(),
+                            egui::Button::new(if en{"I checked the old phone is stopped"}else{"Я проверил, что прежний телефон остановлен"})).clicked(){
+                            self.exclusive_handoff.acknowledge_manual(true);
+                        }
+                    },
+                    exclusive_retirement::HandoffView::ManualAcknowledged=>{
+                        ui.small(if en{"Manual check acknowledged; no automatic retirement proof."}else{"Ручная проверка принята; автоматического подтверждения нет."});
+                    },
+                }
                 let (session, color) = self.session_status(en);
                 let response = ui.label(egui::RichText::new(session).color(color).size(14.0));
                 if st.ui_cfg_save_failed || st.stream_cfg_save_failed || st.win_cfg_save_failed {
@@ -4180,7 +4215,7 @@ impl VRFusionApp {
                         (source,decoder,binding,clicked_at)
                     };
                     diagnostic_snapshot::Snapshot::capture_with_clock(self.session_outcome.as_ref(),st.driver_sample,
-                        self.owned_stages.as_ref(),copied_decoder,copied_rotation,clicked_at,stage_telemetry::ticks).with_binding_evidence(copied_binding).json()
+                        self.owned_stages.as_ref(),copied_decoder,copied_rotation,clicked_at,stage_telemetry::ticks).with_binding_evidence(copied_binding).with_exclusive_handoff(self.exclusive_handoff.current_view()).json()
                 });
                 // Start/Stop can change the owner earlier in this same frame.
                 // Recheck the shared revision and current path without adding a sample.
@@ -4536,6 +4571,9 @@ impl VRFusionApp {
                                 });
                             }
                         });
+                        Self::card(ui,Text::AndroidReportTitle.get(en),|ui|{
+                            android_local_report_ui::draw(ui,en,&mut self.android_local_report,!closing&&!self.preview&&!update_busy&&ctx.input(|i|i.focused));
+                        });
                     }
 
                     Tab::Optics => {
@@ -4734,6 +4772,10 @@ impl VRFusionApp {
                         Self::card(ui,Text::MountPreviewTitle.get(en),|ui|{
                             let allowed=self.mount_preview_allowed(ctx,closing,update_busy);
                             mount_alignment_ui::draw(ui,en,&mut self.mount_alignment,allowed);
+                        });
+                        Self::card(ui,Text::SeatedPreviewTitle.get(en),|ui|{
+                            let allowed=self.mount_preview_allowed(ctx,closing,update_busy);
+                            seated_preview_ui::draw(ui,en,&mut self.seated_preview,allowed);
                         });
                         Self::card(ui,Text::LensManualTitle.get(en),|ui|{
                             let allowed=self.mount_preview_allowed(ctx,closing,update_busy);
@@ -7931,8 +7973,10 @@ mod tests {
             audio_clock_run:None,
             starting: None,
             owned_stages:None,
+            exclusive_handoff:exclusive_retirement::Handoff::default(),
             owned_decoder:None,
             diagnostic_history:diagnostic_snapshot::PcHistory::default(),
+            android_local_report:Default::default(),
             adaptive_advice:adaptive_advice::Card::default(),
             present_cadence:present_cadence::Probe::default(),
             render_timing_evidence:render_timing_evidence::Probe::default(),
@@ -7968,6 +8012,7 @@ mod tests {
             profile_work: None, profile_feedback: None, import_panel: None, profile_recipe: Default::default(),
             appkey_advisory: Default::default(),
             mount_alignment: Default::default(),
+            seated_preview: Default::default(),
             grip_preview: Default::default(),
             floor_fit_manual: Default::default(),
             floor_gravity_manual: Default::default(),
@@ -8138,7 +8183,7 @@ mod tests {
             st.video_codec="h264".into(); st.bitrate_mbps=25; st.stream_fps=60.0;
         }
         app.config_writer=Some(ConfigWriter::new(app.root_dir.clone()).unwrap());
-        let intent=||PendingStartSave{serial:None,ip:None,audio:audio_ui::Selection::default(),manual_wifi_start:false,audio_clock:None,contrast_percent:0,center_qp:false,hdr_pip:false,view_menu_slot:None,view_menu_reading:false,companion:None,direct_lan:false};
+        let intent=||PendingStartSave{serial:None,ip:None,audio:audio_ui::Selection::default(),manual_wifi_start:false,audio_clock:None,contrast_percent:0,center_qp:false,hdr_pip:false,exclusive_primary:None,view_menu_slot:None,view_menu_reading:false,companion:None,direct_lan:false};
         app.queue_start_save("h264",25,60.0,intent());
         assert!(app.pending_start_save.is_some());
         app.config_writer.as_mut().unwrap().finish(); // wait only in test; no launcher
@@ -8411,7 +8456,7 @@ mod tests {
             let click=|pressed|egui::Event::PointerButton{pos,button:egui::PointerButton::Primary,pressed,modifiers:egui::Modifiers::NONE};
             assert!(draw(&mut app,vec![egui::Event::PointerMoved(pos),click(true)]).platform_output.copied_text.is_empty());
             let json=draw(&mut app,vec![click(false)]).platform_output.copied_text;
-            assert_eq!(json,"{\"schema_version\":1,\"scope\":\"current_snapshot\",\"last_ui_outcome\":{\"operation\":\"start\",\"status\":\"owned_launcher_error\",\"diagnostic\":{\"id\":110,\"symbol\":\"ADB_SELECTED_UNAVAILABLE\"}},\"pc\":{\"delivery_path\":null,\"publication_rate_millifps\":null,\"owned_native_stages\":null,\"last_native_adapter_failure\":null},\"phone_decoder_activity\":null,\"depth_coverage\":null,\"phone_rotation_source_last_reported\":null,\"phone_binding_evidence\":\"unknown\"}");
+            assert_eq!(json,"{\"schema_version\":1,\"scope\":\"current_snapshot\",\"last_ui_outcome\":{\"operation\":\"start\",\"status\":\"owned_launcher_error\",\"diagnostic\":{\"id\":110,\"symbol\":\"ADB_SELECTED_UNAVAILABLE\"}},\"pc\":{\"delivery_path\":null,\"publication_rate_millifps\":null,\"owned_native_stages\":null,\"last_native_adapter_failure\":null},\"phone_decoder_activity\":null,\"depth_coverage\":null,\"phone_rotation_source_last_reported\":null,\"phone_binding_evidence\":\"unknown\",\"exclusive_primary_retirement\":\"not_requested\"}");
             let (stop_tx,stop_rx)=mpsc::channel();app.stopping=Some(stop_rx);
             let pending=draw(&mut app,vec![]);
             assert!(shown(&pending,Text::TroubleshootingPending.get(en)));
@@ -8458,7 +8503,7 @@ mod tests {
         // Real VRFusionApp -> egui platform output only. No eframe integration or OS clipboard.
         assert!(draw(&mut app,vec![egui::Event::PointerMoved(pos),click(pos,true)]).platform_output.copied_text.is_empty());
         let copied=draw(&mut app,vec![click(pos,false)]).platform_output.copied_text;
-        assert_eq!(copied,"{\"schema_version\":1,\"scope\":\"current_snapshot\",\"last_ui_outcome\":null,\"pc\":{\"delivery_path\":null,\"publication_rate_millifps\":null,\"owned_native_stages\":null,\"last_native_adapter_failure\":null},\"phone_decoder_activity\":null,\"depth_coverage\":null,\"phone_rotation_source_last_reported\":null,\"phone_binding_evidence\":\"unknown\"}");
+        assert_eq!(copied,"{\"schema_version\":1,\"scope\":\"current_snapshot\",\"last_ui_outcome\":null,\"pc\":{\"delivery_path\":null,\"publication_rate_millifps\":null,\"owned_native_stages\":null,\"last_native_adapter_failure\":null},\"phone_decoder_activity\":null,\"depth_coverage\":null,\"phone_rotation_source_last_reported\":null,\"phone_binding_evidence\":\"unknown\",\"exclusive_primary_retirement\":\"not_requested\"}");
         {
             let mut raw=lock_unpoisoned(&app.state);
             raw.driver_ok=true;raw.driver_binding_fault=true;
@@ -8468,6 +8513,13 @@ mod tests {
         assert!(draw(&mut app,vec![egui::Event::PointerMoved(pos),click(pos,true)]).platform_output.copied_text.is_empty());
         let copied=draw(&mut app,vec![click(pos,false)]).platform_output.copied_text;
         assert!(copied.contains("\"phone_binding_evidence\":\"inconsistent\""));
+        assert!(!copied.contains("192.0.2.7"));
+        let owner=stage_telemetry::Session::default();app.exclusive_handoff.begin(owner.clone());
+        owner.finish_with_retirement(stage_telemetry::OwnedExit::Clean,None,Some(exclusive_retirement::Evidence::Verified));
+        let retired=draw(&mut app,vec![]);let pos=position(&retired);
+        assert!(draw(&mut app,vec![egui::Event::PointerMoved(pos),click(pos,true)]).platform_output.copied_text.is_empty());
+        let copied=draw(&mut app,vec![click(pos,false)]).platform_output.copied_text;
+        assert!(copied.contains("\"exclusive_primary_retirement\":\"verified_retirement\""));
         assert!(!copied.contains("192.0.2.7"));
         assert!(!root.exists());
         app.preview=true;
@@ -8978,6 +9030,7 @@ mod tests {
                 contrast_percent:0,
                 center_qp:false,
                 hdr_pip:false,
+                exclusive_primary:None,
                 view_menu_slot:None,
                 view_menu_reading:false,
                 companion:None,

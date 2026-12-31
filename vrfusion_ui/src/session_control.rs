@@ -44,6 +44,13 @@ fn wait_limit(operation: Operation) -> Duration {
     }
 }
 
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub enum ExclusivePrimaryCodec { H264, Hevc }
+impl ExclusivePrimaryCodec {
+    pub fn from_codec(codec:&str)->Option<Self>{match codec{"h264"=>Some(Self::H264),"hevc"=>Some(Self::Hevc),_=>None}}
+    fn as_arg(self)->&'static str{match self{Self::H264=>"h264",Self::Hevc=>"hevc"}}
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Status {
     Started,
@@ -120,13 +127,19 @@ pub fn run_owned_start_with_mode(root:PathBuf,adb_serial:Option<String>,phone_ad
 pub fn run_owned_hdr_pip_start(root:PathBuf,adb_serial:Option<String>,phone_address:Option<String>,
     audio:AudioSelection,stages:stage_telemetry::Session,request_audio_clock:bool)->Receiver<Outcome>{
     run_with_mode_nonce(root,Operation::Start,adb_serial,phone_address,audio,START_WAIT_LIMIT,Some(stages),
-        request_audio_clock,0,false,false,true,None,false,None,diagnostic_nonce)
+        request_audio_clock,0,false,false,true,None,false,None,None,diagnostic_nonce)
 }
 
 pub fn run_owned_view_menu_start(root:PathBuf,adb_serial:Option<String>,phone_address:Option<String>,
     audio:AudioSelection,stages:stage_telemetry::Session,request_audio_clock:bool,slot:u8,reading_lock:bool,companion:Option<crate::companion_ui::Request>)->Receiver<Outcome>{
     run_with_mode_nonce(root,Operation::Start,adb_serial,phone_address,audio,START_WAIT_LIMIT,Some(stages),
-        request_audio_clock,0,false,false,false,Some(slot),reading_lock,companion,diagnostic_nonce)
+        request_audio_clock,0,false,false,false,Some(slot),reading_lock,companion,None,diagnostic_nonce)
+}
+
+pub fn run_owned_exclusive_primary_start(root:PathBuf,adb_serial:Option<String>,phone_address:Option<String>,
+    audio:AudioSelection,stages:stage_telemetry::Session,codec:ExclusivePrimaryCodec)->Receiver<Outcome>{
+    run_with_mode_nonce(root,Operation::Start,adb_serial,phone_address,audio,START_WAIT_LIMIT,Some(stages),
+        false,0,false,false,false,None,false,None,Some(codec),diagnostic_nonce)
 }
 
 fn run_with_audio_timeout(
@@ -160,13 +173,13 @@ fn run_with_audio_timeout_with_nonce(
     make_nonce:impl FnOnce()->Option<String>+Send+'static,
 ) -> Receiver<Outcome> {
     run_with_mode_nonce(root,operation,adb_serial,phone_address,audio,timeout,stages,request_audio_clock,
-        contrast_percent,center_qp,direct_lan,false,None,false,None,make_nonce)
+        contrast_percent,center_qp,direct_lan,false,None,false,None,None,make_nonce)
 }
 
 fn run_with_mode_nonce(
     root:PathBuf,operation:Operation,adb_serial:Option<String>,phone_address:Option<String>,
     audio:AudioSelection,timeout:Duration,stages:Option<stage_telemetry::Session>,request_audio_clock:bool,
-    contrast_percent:u8,center_qp:bool,direct_lan:bool,hdr_pip:bool,view_menu_slot:Option<u8>,reading_lock:bool,companion:Option<crate::companion_ui::Request>,
+    contrast_percent:u8,center_qp:bool,direct_lan:bool,hdr_pip:bool,view_menu_slot:Option<u8>,reading_lock:bool,companion:Option<crate::companion_ui::Request>,exclusive:Option<ExclusivePrimaryCodec>,
     make_nonce:impl FnOnce()->Option<String>+Send+'static,
 ) -> Receiver<Outcome> {
     let (tx, rx) = mpsc::channel();
@@ -177,6 +190,11 @@ fn run_with_mode_nonce(
         .spawn(move || {
             // Only our explicit argument validator, not arbitrary OS InvalidInput,
             // authorizes the canonical INVALID_INPUT code.
+            if !valid_exclusive_primary(operation,adb_serial.as_deref(),&audio,request_audio_clock,contrast_percent,center_qp,direct_lan,hdr_pip,view_menu_slot,reading_lock,companion.is_some(),exclusive){
+                if let Some(stages)=stages{stages.retire_audio_clock();}
+                let mut failure=outcome(operation,Status::Failed,"Invalid exclusive primary request".into());
+                failure.diagnostic=Some(Code::InvalidInput);let _=tx.send(failure);return;
+            }
             let invalid=invalid_start(operation,adb_serial.as_deref(),phone_address.as_deref(),&audio)||!valid_contrast_request(operation,contrast_percent)||!valid_center_qp_request(operation,contrast_percent,center_qp)
                 ||!valid_hdr_pip_request(operation,adb_serial.as_deref(),contrast_percent,center_qp,direct_lan,hdr_pip)
                 ||!valid_view_menu_request(operation,contrast_percent,center_qp,direct_lan,hdr_pip,view_menu_slot,reading_lock)
@@ -207,10 +225,10 @@ fn run_with_mode_nonce(
                 &audio,
                 nonce.as_deref(),
                 if request_audio_clock{stages.as_ref()}else{None},
-                contrast_percent,center_qp,direct_source,hdr_pip,view_menu_slot,reading_lock,companion.as_ref(),
+                contrast_percent,center_qp,direct_source,hdr_pip,view_menu_slot,reading_lock,companion.as_ref(),exclusive,
             );
             match result {
-                Ok((child,clock_requested)) => supervise(child, operation, timeout, tx,stages,nonce,clock_requested,contrast_percent),
+                Ok((child,clock_requested)) => supervise(child, operation, timeout, tx,stages,nonce,clock_requested,contrast_percent,exclusive.is_some()),
                 Err(error) => {
                     if let Some(stages)=stages{stages.retire_audio_clock();}
                     let mut failure=outcome(operation,Status::Failed,error.to_string());
@@ -259,11 +277,20 @@ fn valid_hdr_pip_request(operation:Operation,adb_serial:Option<&str>,contrast:u8
     !hdr_pip||(operation==Operation::Start&&adb_serial.is_some_and(|s|!s.trim().is_empty())&&contrast==0&&!qp&&!direct)
 }
 
+fn valid_adb_serial(serial:&str)->bool{
+    let b=serial.as_bytes();(1..=128).contains(&b.len())&&b[0].is_ascii_alphanumeric()&&b.iter().all(|c|c.is_ascii_alphanumeric()||matches!(c,b'_'|b'.'|b':'|b'-'))
+}
+fn valid_exclusive_primary(operation:Operation,serial:Option<&str>,audio:&AudioSelection,clock:bool,
+    contrast:u8,qp:bool,direct:bool,hdr:bool,slot:Option<u8>,reading:bool,companion:bool,exclusive:Option<ExclusivePrimaryCodec>)->bool{
+    exclusive.is_none()||(operation==Operation::Start&&serial.is_some_and(valid_adb_serial)&&*audio==AudioSelection::default()
+        &&!clock&&contrast==0&&!qp&&!direct&&!hdr&&slot.is_none()&&!reading&&!companion)
+}
+
 #[cfg(test)]
 fn launch(root:&Path,operation:Operation,adb_serial:Option<&str>,phone_address:Option<&str>,audio:&AudioSelection,
     nonce:Option<&str>,audio_clock_owner:Option<&stage_telemetry::Session>,contrast_percent:u8,center_qp:bool,
     direct_source:Option<std::net::Ipv4Addr>)->std::io::Result<(Child,bool)>{
-    launch_mode(root,operation,adb_serial,phone_address,audio,nonce,audio_clock_owner,contrast_percent,center_qp,direct_source,false,None,false,None)
+    launch_mode(root,operation,adb_serial,phone_address,audio,nonce,audio_clock_owner,contrast_percent,center_qp,direct_source,false,None,false,None,None)
 }
 
 fn launch_mode(
@@ -277,8 +304,9 @@ fn launch_mode(
     contrast_percent:u8,
     center_qp:bool,
     direct_source:Option<std::net::Ipv4Addr>,
-    hdr_pip:bool,view_menu_slot:Option<u8>,reading_lock:bool,companion:Option<&crate::companion_ui::Request>,
+    hdr_pip:bool,view_menu_slot:Option<u8>,reading_lock:bool,companion:Option<&crate::companion_ui::Request>,exclusive:Option<ExclusivePrimaryCodec>,
 ) -> std::io::Result<(Child,bool)> {
+    if !valid_exclusive_primary(operation,adb_serial,audio,audio_clock_owner.is_some(),contrast_percent,center_qp,direct_source.is_some(),hdr_pip,view_menu_slot,reading_lock,companion.is_some(),exclusive){return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput,"Invalid exclusive primary request"));}
     if companion.is_some_and(|c|operation!=Operation::Start||!c.current(adb_serial,view_menu_slot,Instant::now())){return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput,"Invalid companion role or expired challenge"));}
     if !valid_view_menu_request(operation,contrast_percent,center_qp,direct_source.is_some(),hdr_pip,view_menu_slot,reading_lock){
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput,"Invalid view-only menu request"));
@@ -333,6 +361,7 @@ fn launch_mode(
             if contrast_percent>0{command.arg("-ExperimentalSdrContrastPercent").arg(contrast_percent.to_string());}
             if center_qp{command.arg("-ExperimentalCenterQp");}
             if hdr_pip{command.args(["-Codec","hevc_hdr10","-ExperimentalHdrPip"]);}
+            if let Some(codec)=exclusive{command.args(["-ExclusivePrimary","-Codec",codec.as_arg()]);}
             if let Some(slot)=view_menu_slot{command.arg("-ViewMenuSlot").arg(slot.to_string());if reading_lock{command.arg("-ViewMenuReadingLock");}}
             if let Some(c)=companion{command.arg("-CompanionSerial").arg(&c.serial).env("VRFUSION_F1_CHALLENGE",&c.challenge);}
             if let Some(nonce)=nonce{command.env(DIAG_ENV,nonce);}
@@ -406,6 +435,9 @@ fn has_diagnostic_namespace(bytes:&[u8])->bool{
 fn has_audio_clock_namespace(bytes:&[u8])->bool{
     bytes.windows(AUDIO_CLOCK_NAMESPACE.len()).any(|part|part==AUDIO_CLOCK_NAMESPACE.as_bytes())
 }
+fn has_exclusive_framing(bytes:&[u8])->bool{
+    bytes.starts_with(b"VRFUSION_START status=")||bytes.windows(b"VRFUSION_EXCLUSIVE_RETIRE_".len()).any(|part|part==b"VRFUSION_EXCLUSIVE_RETIRE_")
+}
 fn has_stage_namespace(bytes:&[u8])->bool{
     bytes.starts_with(b"VRFUSION_STAGE_")||bytes.starts_with(b"VRFUSION_VRAM_")||bytes.starts_with(b"VRFUSION_ADAPTER_")||bytes.starts_with(b"VRFUSION_CONTRAST_")
 }
@@ -420,7 +452,7 @@ fn bounded_records(mut reader: impl BufRead, mut record: impl FnMut(&[u8],bool,b
         let bytes = reader.fill_buf()?;
         if bytes.is_empty() { break; }
         for &b in bytes {
-            // Only a reserved diagnostic record waits one byte to distinguish
+            // Reserved protocol records wait one byte to distinguish
             // CRLF from a CR progress delimiter. Ordinary CR records remain immediate.
             if pending_cr {
                 record(&line,b==b'\n',oversized);
@@ -428,7 +460,7 @@ fn bounded_records(mut reader: impl BufRead, mut record: impl FnMut(&[u8],bool,b
                 if b==b'\n'{continue;}
             }
             if b == b'\r' || b == b'\n' {
-                if b==b'\r' && (has_diagnostic_namespace(&line)||has_audio_clock_namespace(&line)||has_stage_namespace(&line)){pending_cr=true;continue;}
+                if b==b'\r' && (has_diagnostic_namespace(&line)||has_audio_clock_namespace(&line)||has_stage_namespace(&line)||has_exclusive_framing(&line)){pending_cr=true;continue;}
                 if !line.is_empty() || oversized { record(&line,b==b'\n',oversized); }
                 line.clear(); oversized = false;
             } else if line.len() < LOG_LIMIT && !oversized {
@@ -473,6 +505,7 @@ struct Log {
     conflicting_stop_marker: bool,
     start_marker: Option<Status>,
     diagnostic:TerminalDiagnostic,
+    exclusive:crate::exclusive_retirement::Receipt,
 }
 
 #[derive(Default)]
@@ -533,10 +566,10 @@ fn append_tail(tail: &mut String, line: &str) {
 impl Log {
     fn event(&mut self,event:PipeEvent){
         match event {
-            PipeEvent::StdoutEof=>self.diagnostic.stdout_eof=true,
-            PipeEvent::StdoutReadFailed=>{},
+            PipeEvent::StdoutEof=>{self.diagnostic.stdout_eof=true;self.exclusive.stdout_eof();},
+            PipeEvent::StdoutReadFailed=>{self.exclusive.stdout_failed();},
             PipeEvent::Record{stdout,line,terminated,oversized}=>{
-                if !self.diagnostic.record(stdout,&line,terminated,oversized) && !oversized && !stage_telemetry::contrast_namespace(&line) {
+                if !self.exclusive.record(stdout,&line,terminated,oversized) && !self.diagnostic.record(stdout,&line,terminated,oversized) && !oversized && !stage_telemetry::contrast_namespace(&line) {
                     self.record(stdout,&line);
                 }
             }
@@ -679,10 +712,10 @@ fn follow_owned_stages(mut child:Child,lines:Receiver<PipeEvent>,stages:stage_te
         None=>stage_telemetry::OwnedExit::Unobserved,
     };
     let diagnostic=log.diagnostic.failed_code(status.and_then(|s|s.code()));
-    stages.finish_with_diagnostic(end,diagnostic);
+    stages.finish_with_retirement(end,diagnostic,log.exclusive.finish(end==stage_telemetry::OwnedExit::Clean));
 }
 
-fn supervise(mut child: Child, operation: Operation, timeout: Duration, result: Sender<Outcome>,stages:Option<stage_telemetry::Session>,nonce:Option<String>,request_audio_clock:bool,contrast_percent:u8) {
+fn supervise(mut child: Child, operation: Operation, timeout: Duration, result: Sender<Outcome>,stages:Option<stage_telemetry::Session>,nonce:Option<String>,request_audio_clock:bool,contrast_percent:u8,exclusive:bool) {
     let (lines_tx, lines) = mpsc::sync_channel(128);
     let stdout_tx = lines_tx.clone();
     let started_readers = child
@@ -710,7 +743,8 @@ fn supervise(mut child: Child, operation: Operation, timeout: Duration, result: 
         return;
     }
 
-    let mut log = Log{diagnostic:TerminalDiagnostic{nonce,..TerminalDiagnostic::default()},..Log::default()};
+    let retirement=crate::exclusive_retirement::Receipt::new(exclusive,nonce.as_deref());
+    let mut log = Log{diagnostic:TerminalDiagnostic{nonce,..TerminalDiagnostic::default()},exclusive:retirement,..Log::default()};
     let deadline = Instant::now() + timeout;
     let mut exit: Option<(ExitStatus, Instant)> = None;
     let mut streams_closed = false;
@@ -843,6 +877,19 @@ mod tests {
             if !oversized{lines.push(r.to_vec());}
         }).unwrap();
         assert_eq!(lines, vec![b"progress".to_vec(), b"VRFUSION_STOP status=stopped".to_vec(), b"last".to_vec()]);
+    }
+
+    #[test]
+    fn exclusive_markers_require_lf_or_crlf_not_progress_cr(){
+        let nonce="0123456789abcdef0123456789abcdef";
+        let mut r=crate::exclusive_retirement::Receipt::new(true,Some(nonce));
+        let bytes=format!("VRFUSION_START status=accepted\r\nVRFUSION_EXCLUSIVE_RETIRE_V1 {nonce} OK\r\n");
+        bounded_records(BufReader::with_capacity(3,bytes.as_bytes()),|line,term,over|{r.record(true,std::str::from_utf8(line).unwrap(),term,over);}).unwrap();
+        r.stdout_eof();assert_eq!(r.finish(true),Some(crate::exclusive_retirement::Evidence::Verified));
+        let mut bad=crate::exclusive_retirement::Receipt::new(true,Some(nonce));
+        let bytes=format!("VRFUSION_START status=accepted\rprogress\nVRFUSION_EXCLUSIVE_RETIRE_V1 {nonce} OK\r\n");
+        bounded_records(BufReader::with_capacity(3,bytes.as_bytes()),|line,term,over|{bad.record(true,std::str::from_utf8(line).unwrap(),term,over);}).unwrap();
+        bad.stdout_eof();assert_eq!(bad.finish(true),Some(crate::exclusive_retirement::Evidence::Unconfirmed));
     }
 
     struct Stub(PathBuf);
@@ -1515,7 +1562,7 @@ exit 0
         ]{
             let stub=Stub::new(body);
             let result=run_with_mode_nonce(stub.0.clone(),op,serial.map(str::to_owned),None,
-                AudioSelection::default(),wait_limit(op),None,false,pct,qp,direct,hdr,None,false,None,||None);
+                AudioSelection::default(),wait_limit(op),None,false,pct,qp,direct,hdr,None,false,None,None,||None);
             let outcome=result.recv_timeout(Duration::from_secs(15)).unwrap();
             if ok{
                 assert_eq!(outcome.status,Status::Started);
@@ -1525,6 +1572,66 @@ exit 0
                 assert_eq!(outcome.status,Status::Failed);assert!(!stub.0.join("l4").exists());
             }
         }
+    }
+    #[test]
+    fn exclusive_primary_launch_exact_opt_in_and_no_fallback(){
+        let body=r#"
+param([switch]$Stop,[string]$AdbSerial,[string]$Codec,[switch]$ExclusivePrimary)
+[IO.File]::WriteAllText((Join-Path $PSScriptRoot 'exclusive'),("$AdbSerial|$Codec|"+[string]$ExclusivePrimary.IsPresent))
+if($Stop){Write-Output 'VRFUSION_STOP status=stopped'}else{Write-Output 'VRFUSION_START status=accepted'}
+exit 0
+"#;
+        for (op,serial,codec,clock,contrast,qp,hdr,ok) in [
+            (Operation::Start,Some("fixture-serial"),Some(ExclusivePrimaryCodec::H264),false,0,false,false,true),
+            (Operation::Start,Some("192.0.2.1:5555"),Some(ExclusivePrimaryCodec::Hevc),false,0,false,false,true),
+            (Operation::Start,Some("fixture-serial"),None,false,0,false,false,true),
+            (Operation::Start,None,Some(ExclusivePrimaryCodec::H264),false,0,false,false,false),
+            (Operation::Start,Some("bad serial"),Some(ExclusivePrimaryCodec::H264),false,0,false,false,false),
+            (Operation::Start,Some("fixture-serial"),Some(ExclusivePrimaryCodec::Hevc),true,0,false,false,false),
+            (Operation::Start,Some("fixture-serial"),Some(ExclusivePrimaryCodec::H264),false,20,false,false,false),
+            (Operation::Start,Some("fixture-serial"),Some(ExclusivePrimaryCodec::H264),false,0,true,false,false),
+            (Operation::Start,Some("fixture-serial"),Some(ExclusivePrimaryCodec::H264),false,0,false,true,false),
+            (Operation::Stop,Some("fixture-serial"),Some(ExclusivePrimaryCodec::H264),false,0,false,false,false),
+        ]{
+            let stub=Stub::new(body);
+            let rx=run_with_mode_nonce(stub.0.clone(),op,serial.map(str::to_owned),None,AudioSelection::default(),wait_limit(op),None,clock,contrast,qp,false,hdr,None,false,None,codec,||None);
+            let result=rx.recv_timeout(Duration::from_secs(15)).unwrap();
+            if ok{assert_eq!(result.status,Status::Started);assert_eq!(fs::read_to_string(stub.0.join("exclusive")).unwrap(),format!("{}|{}|{}",serial.unwrap(),codec.map(ExclusivePrimaryCodec::as_arg).unwrap_or(""),if codec.is_some(){"True"}else{"False"}));}
+            else{assert_eq!(result.status,Status::Failed);assert!(!stub.0.join("exclusive").exists());}
+        }
+    }
+    #[test]
+    fn exclusive_retirement_observed_from_exact_owned_launcher(){
+        use crate::exclusive_retirement::Evidence;
+        let nonce="0123456789abcdef0123456789abcdef";
+        for (marker,exit,expect) in [
+            ("Write-Output \"VRFUSION_EXCLUSIVE_RETIRE_V1 $token OK\"",0,Evidence::Verified),
+            ("Write-Output 'VRFUSION_EXCLUSIVE_RETIRE_V1 11111111111111111111111111111111 OK'",0,Evidence::Unconfirmed),
+            ("Write-Output 'ordinary clean shutdown'",0,Evidence::Unconfirmed),
+            ("Write-Output \"VRFUSION_EXCLUSIVE_RETIRE_V1 $token OK\"",7,Evidence::Unconfirmed),
+        ]{
+            let body=format!(r#"
+param([switch]$ExclusivePrimary,[string]$AdbSerial,[string]$Codec)
+$token=$env:VRFUSION_UI_DIAG_NONCE
+Write-Output 'VRFUSION_START status=accepted'
+Start-Sleep -Milliseconds 250
+{marker}
+exit {exit}
+"#);
+            let stub=Stub::new(&body);let owner=stage_telemetry::Session::default();
+            let rx=run_with_mode_nonce(stub.0.clone(),Operation::Start,Some("fixture-serial".into()),None,AudioSelection::default(),START_WAIT_LIMIT,Some(owner.clone()),false,0,false,false,false,None,false,None,Some(ExclusivePrimaryCodec::H264),move||Some(nonce.into()));
+            let accepted=rx.recv_timeout(Duration::from_secs(15)).unwrap();assert_eq!(accepted.status,Status::Started);assert!(!accepted.detail.contains(nonce));
+            let deadline=Instant::now()+Duration::from_secs(5);
+            while owner.exclusive_retirement().is_none()&&Instant::now()<deadline{thread::sleep(Duration::from_millis(20));}
+            assert_eq!(owner.exclusive_retirement(),Some(expect));
+        }
+    }
+    #[test]
+    fn exclusive_primary_validates_audio_and_codec(){
+        let mut audio=AudioSelection::default();audio.mic=true;
+        assert!(!valid_exclusive_primary(Operation::Start,Some("phone"),&audio,false,0,false,false,false,None,false,false,Some(ExclusivePrimaryCodec::H264)));
+        assert_eq!(ExclusivePrimaryCodec::from_codec("hevc10"),None);
+        assert_eq!(ExclusivePrimaryCodec::from_codec("hevc"),Some(ExclusivePrimaryCodec::Hevc));
     }
     #[test]
     fn companion_secret_only_in_exact_owned_start_environment(){
@@ -1538,7 +1645,7 @@ exit 0
         let token="0123456789abcdef0123456789abcdef";
         for (primary,slot,companion,ok) in [("primary",Some(2),true,true),("other",Some(2),true,false),("primary",Some(1),true,false),("primary",None,true,false),("primary",None,false,true)]{
             let stub=Stub::new(body);let req=companion.then(||crate::companion_ui::Request::new("primary","second",2,token.to_owned(),Instant::now()).unwrap());
-            let rx=run_with_mode_nonce(stub.0.clone(),Operation::Start,Some(primary.to_owned()),None,AudioSelection::default(),START_WAIT_LIMIT,None,false,0,false,false,false,slot,false,req,||None);
+            let rx=run_with_mode_nonce(stub.0.clone(),Operation::Start,Some(primary.to_owned()),None,AudioSelection::default(),START_WAIT_LIMIT,None,false,0,false,false,false,slot,false,req,None,||None);
             let result=rx.recv_timeout(Duration::from_secs(15)).unwrap();
             if ok{assert_eq!(result.status,Status::Started);assert_eq!(fs::read_to_string(stub.0.join("f1")).unwrap(),if companion{"primary|second|2|True"}else{"primary||0|False"});}
             else{assert_eq!(result.status,Status::Failed);assert!(!stub.0.join("f1").exists());}
@@ -1568,7 +1675,7 @@ exit 0
             (Operation::Start,Some(1),0,false,false,true,false,false),
         ]{
             let stub=Stub::new(body);
-            let rx=run_with_mode_nonce(stub.0.clone(),op,Some("fixture-serial".into()),None,AudioSelection::default(),wait_limit(op),None,false,pct,qp,direct,hdr,slot,reading,None,||None);
+            let rx=run_with_mode_nonce(stub.0.clone(),op,Some("fixture-serial".into()),None,AudioSelection::default(),wait_limit(op),None,false,pct,qp,direct,hdr,slot,reading,None,None,||None);
             let result=rx.recv_timeout(Duration::from_secs(15)).unwrap();
             if ok{assert_eq!(result.status,if op==Operation::Stop{Status::Stopped}else{Status::Started});
                 let expected=format!("{}|{}|{}|{}",if slot.is_some(){"True"}else{"False"},slot.unwrap_or(0),if op==Operation::Stop{"True"}else{"False"},if reading{"True"}else{"False"});
