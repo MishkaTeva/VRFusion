@@ -119,7 +119,13 @@ pub fn run_owned_start_with_mode(root:PathBuf,adb_serial:Option<String>,phone_ad
 pub fn run_owned_hdr_pip_start(root:PathBuf,adb_serial:Option<String>,phone_address:Option<String>,
     audio:AudioSelection,stages:stage_telemetry::Session,request_audio_clock:bool)->Receiver<Outcome>{
     run_with_mode_nonce(root,Operation::Start,adb_serial,phone_address,audio,START_WAIT_LIMIT,Some(stages),
-        request_audio_clock,0,false,false,true,diagnostic_nonce)
+        request_audio_clock,0,false,false,true,None,diagnostic_nonce)
+}
+
+pub fn run_owned_view_menu_start(root:PathBuf,adb_serial:Option<String>,phone_address:Option<String>,
+    audio:AudioSelection,stages:stage_telemetry::Session,request_audio_clock:bool,slot:u8)->Receiver<Outcome>{
+    run_with_mode_nonce(root,Operation::Start,adb_serial,phone_address,audio,START_WAIT_LIMIT,Some(stages),
+        request_audio_clock,0,false,false,false,Some(slot),diagnostic_nonce)
 }
 
 fn run_with_audio_timeout(
@@ -153,13 +159,13 @@ fn run_with_audio_timeout_with_nonce(
     make_nonce:impl FnOnce()->Option<String>+Send+'static,
 ) -> Receiver<Outcome> {
     run_with_mode_nonce(root,operation,adb_serial,phone_address,audio,timeout,stages,request_audio_clock,
-        contrast_percent,center_qp,direct_lan,false,make_nonce)
+        contrast_percent,center_qp,direct_lan,false,None,make_nonce)
 }
 
 fn run_with_mode_nonce(
     root:PathBuf,operation:Operation,adb_serial:Option<String>,phone_address:Option<String>,
     audio:AudioSelection,timeout:Duration,stages:Option<stage_telemetry::Session>,request_audio_clock:bool,
-    contrast_percent:u8,center_qp:bool,direct_lan:bool,hdr_pip:bool,
+    contrast_percent:u8,center_qp:bool,direct_lan:bool,hdr_pip:bool,view_menu_slot:Option<u8>,
     make_nonce:impl FnOnce()->Option<String>+Send+'static,
 ) -> Receiver<Outcome> {
     let (tx, rx) = mpsc::channel();
@@ -171,7 +177,8 @@ fn run_with_mode_nonce(
             // Only our explicit argument validator, not arbitrary OS InvalidInput,
             // authorizes the canonical INVALID_INPUT code.
             let invalid=invalid_start(operation,adb_serial.as_deref(),phone_address.as_deref(),&audio)||!valid_contrast_request(operation,contrast_percent)||!valid_center_qp_request(operation,contrast_percent,center_qp)
-                ||!valid_hdr_pip_request(operation,adb_serial.as_deref(),contrast_percent,center_qp,direct_lan,hdr_pip);
+                ||!valid_hdr_pip_request(operation,adb_serial.as_deref(),contrast_percent,center_qp,direct_lan,hdr_pip)
+                ||!valid_view_menu_request(operation,contrast_percent,center_qp,direct_lan,hdr_pip,view_menu_slot);
             let direct_valid=valid_direct_lan(operation,adb_serial.as_deref(),phone_address.as_deref(),&audio,request_audio_clock,contrast_percent,center_qp,direct_lan);
             let direct_source=if direct_lan{
                 if !direct_valid{
@@ -198,7 +205,7 @@ fn run_with_mode_nonce(
                 &audio,
                 nonce.as_deref(),
                 if request_audio_clock{stages.as_ref()}else{None},
-                contrast_percent,center_qp,direct_source,hdr_pip,
+                contrast_percent,center_qp,direct_source,hdr_pip,view_menu_slot,
             );
             match result {
                 Ok((child,clock_requested)) => supervise(child, operation, timeout, tx,stages,nonce,clock_requested,contrast_percent),
@@ -242,6 +249,10 @@ fn valid_center_qp_request(operation:Operation,percent:u8,center_qp:bool)->bool{
     !center_qp||(operation==Operation::Start&&percent==0)
 }
 
+fn valid_view_menu_request(operation:Operation,contrast:u8,qp:bool,direct:bool,hdr:bool,slot:Option<u8>)->bool{
+    slot.is_none_or(|s|s<=3&&operation==Operation::Start&&contrast==0&&!qp&&!direct&&!hdr)
+}
+
 fn valid_hdr_pip_request(operation:Operation,adb_serial:Option<&str>,contrast:u8,qp:bool,direct:bool,hdr_pip:bool)->bool{
     !hdr_pip||(operation==Operation::Start&&adb_serial.is_some_and(|s|!s.trim().is_empty())&&contrast==0&&!qp&&!direct)
 }
@@ -250,7 +261,7 @@ fn valid_hdr_pip_request(operation:Operation,adb_serial:Option<&str>,contrast:u8
 fn launch(root:&Path,operation:Operation,adb_serial:Option<&str>,phone_address:Option<&str>,audio:&AudioSelection,
     nonce:Option<&str>,audio_clock_owner:Option<&stage_telemetry::Session>,contrast_percent:u8,center_qp:bool,
     direct_source:Option<std::net::Ipv4Addr>)->std::io::Result<(Child,bool)>{
-    launch_mode(root,operation,adb_serial,phone_address,audio,nonce,audio_clock_owner,contrast_percent,center_qp,direct_source,false)
+    launch_mode(root,operation,adb_serial,phone_address,audio,nonce,audio_clock_owner,contrast_percent,center_qp,direct_source,false,None)
 }
 
 fn launch_mode(
@@ -264,8 +275,11 @@ fn launch_mode(
     contrast_percent:u8,
     center_qp:bool,
     direct_source:Option<std::net::Ipv4Addr>,
-    hdr_pip:bool,
+    hdr_pip:bool,view_menu_slot:Option<u8>,
 ) -> std::io::Result<(Child,bool)> {
+    if !valid_view_menu_request(operation,contrast_percent,center_qp,direct_source.is_some(),hdr_pip,view_menu_slot){
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput,"Invalid view-only menu request"));
+    }
     if !valid_hdr_pip_request(operation,adb_serial,contrast_percent,center_qp,direct_source.is_some(),hdr_pip){
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput,"Invalid explicit HDR PiP request"));
     }
@@ -315,6 +329,7 @@ fn launch_mode(
             if contrast_percent>0{command.arg("-ExperimentalSdrContrastPercent").arg(contrast_percent.to_string());}
             if center_qp{command.arg("-ExperimentalCenterQp");}
             if hdr_pip{command.args(["-Codec","hevc_hdr10","-ExperimentalHdrPip"]);}
+            if let Some(slot)=view_menu_slot{command.arg("-ViewMenuSlot").arg(slot.to_string());}
             if let Some(nonce)=nonce{command.env(DIAG_ENV,nonce);}
             command
                 .env_remove("VRFUSION_ADB_SERIAL")
@@ -1495,7 +1510,7 @@ exit 0
         ]{
             let stub=Stub::new(body);
             let result=run_with_mode_nonce(stub.0.clone(),op,serial.map(str::to_owned),None,
-                AudioSelection::default(),wait_limit(op),None,false,pct,qp,direct,hdr,||None);
+                AudioSelection::default(),wait_limit(op),None,false,pct,qp,direct,hdr,None,||None);
             let outcome=result.recv_timeout(Duration::from_secs(15)).unwrap();
             if ok{
                 assert_eq!(outcome.status,Status::Started);
@@ -1504,6 +1519,34 @@ exit 0
             }else{
                 assert_eq!(outcome.status,Status::Failed);assert!(!stub.0.join("l4").exists());
             }
+        }
+    }
+    #[test]
+    fn view_menu_argument_is_explicit_start_only(){
+        let body=r#"
+param([switch]$Stop,[int]$ViewMenuSlot,[string]$AdbSerial)
+[IO.File]::WriteAllText((Join-Path $PSScriptRoot 'menu'),("$($PSBoundParameters.ContainsKey('ViewMenuSlot'))|$ViewMenuSlot|$Stop"))
+if($Stop){Write-Output 'VRFUSION_STOP status=stopped'}else{Write-Output 'VRFUSION_START status=accepted'}
+exit 0
+"#;
+        for (op,slot,pct,qp,direct,hdr,ok) in [
+            (Operation::Start,Some(0),0,false,false,false,true),
+            (Operation::Start,Some(3),0,false,false,false,true),
+            (Operation::Start,None,0,false,false,false,true),
+            (Operation::Stop,None,0,false,false,false,true),
+            (Operation::Stop,Some(1),0,false,false,false,false),
+            (Operation::Start,Some(4),0,false,false,false,false),
+            (Operation::Start,Some(1),20,false,false,false,false),
+            (Operation::Start,Some(1),0,true,false,false,false),
+            (Operation::Start,Some(1),0,false,false,true,false),
+        ]{
+            let stub=Stub::new(body);
+            let rx=run_with_mode_nonce(stub.0.clone(),op,Some("fixture-serial".into()),None,AudioSelection::default(),wait_limit(op),None,false,pct,qp,direct,hdr,slot,||None);
+            let result=rx.recv_timeout(Duration::from_secs(15)).unwrap();
+            if ok{assert_eq!(result.status,if op==Operation::Stop{Status::Stopped}else{Status::Started});
+                let expected=format!("{}|{}|{}",if slot.is_some(){"True"}else{"False"},slot.unwrap_or(0),if op==Operation::Stop{"True"}else{"False"});
+                assert_eq!(fs::read_to_string(stub.0.join("menu")).unwrap(),expected);
+            }else{assert_eq!(result.status,Status::Failed);assert!(!stub.0.join("menu").exists());}
         }
     }
     #[test]

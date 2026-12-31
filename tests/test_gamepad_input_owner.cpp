@@ -25,7 +25,9 @@ struct Fixture {
         const PhysicalPadInput output=d.publishGame?phys:PhysicalPadInput{};
         if(!d.publishGame) {
             CHECK(MapPadInput(output,map,true).Neutral()&&MapPadInput(output,map,false).Neutral());
-            owner.CompleteNeutral(d.mappedNeutral,both);
+            const bool visible=owner.CompleteNeutral(d.mappedNeutral,both);
+            CHECK(visible==(d.menuRequested&&both));
+            CHECK(!owner.CompleteNeutral(false,true));
         }
         CHECK(!d.menuRequested||!d.publishGame);
         return d;
@@ -148,6 +150,24 @@ int main(){
         Fixture f;f.Arm();f.Open();
         CHECK(!f.Step(time).menuRequested);CHECK(!f.Step(time+10).publishGame);
         f.Chord(false);CHECK(!f.Step(time+20).publishGame);CHECK(f.Step(time+30).publishGame);
+    }
+    // Candidate is never visible from a failed dual neutral publication.
+    // It may not reopen while the physical chord is still held.
+    {
+        Fixture f;f.Arm();f.Chord(true);f.Step(200);f.Step(500);
+        CHECK(f.Step(800,false,false,false).menuRequested);
+        CHECK(!f.Step(810).menuRequested);CHECK(!f.Step(1000).menuRequested);
+        f.Chord(false);CHECK(!f.Step(1010).publishGame);CHECK(f.Step(1020).publishGame);
+        f.Chord(true);CHECK(!f.Step(1030).menuRequested);CHECK(!f.Step(1330).menuRequested);
+        CHECK(f.Step(1630).menuRequested);
+    }
+    // After an open, releasing just one chord key cannot re-toggle.
+    {
+        Fixture f;f.Arm();f.Open();f.phys.buttons[7]=0;CHECK(f.Step(810).menuRequested);
+        f.Chord(true);CHECK(f.Step(820).menuRequested);CHECK(f.Step(1120).menuRequested);
+        CHECK(f.Step(1420).menuRequested);f.Chord(false);CHECK(f.Step(1430).menuRequested);
+        f.Chord(true);CHECK(f.Step(1440).menuRequested);CHECK(f.Step(1740).menuRequested);
+        CHECK(!f.Step(2040).menuRequested);
     }
     // Existing retry contract: first failure cannot acknowledge neutral,
     // a skip before the retry interval does not erase the failure.

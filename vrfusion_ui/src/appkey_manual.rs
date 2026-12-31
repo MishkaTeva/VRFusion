@@ -4,7 +4,7 @@ use crate::appkey_advice::{self, Field, Outcome, Rule};
 use crate::appkey_scene::{self,Job,Pending,Poll,Receipt,Scope};
 use crate::appkey_rule_store::{self,StoredRule};
 use std::path::Path;
-use crate::{profile_recipe,profile_session::ProfilePermit};
+
 use std::time::{Duration, Instant};
 
 pub(crate) const MAX_KEY_CHARS: usize = 127;
@@ -17,13 +17,20 @@ pub(crate) enum StorageNotice{Saved(usize),Loaded(usize),Missing,Busy,Refused}
 
 // Only a manual lookup can authorize this review. A failed Add or a sampled
 // live scene is never a source of draft changes.
-struct LoadReview {
-    permit:ProfilePermit,
-    base:profile_recipe::Draft,
+// The concrete production authority implements these exact scope checks in
+// a separate adapter. The manual review state itself stays headless/testable.
+pub(crate) trait ReviewAuthority: Clone {
+    type Base: Copy+Eq;
+    fn review_valid(&self)->bool;
+    fn same_review_scope(&self,other:&Self)->bool;
+}
+struct LoadReview<A:ReviewAuthority> {
+    permit:A,
+    base:A::Base,
     revision:u64,
     proposed:appkey_advice::Draft,
 }
-pub(crate) struct ManualAdvice {
+pub(crate) struct ManualAdvice<A:ReviewAuthority> {
     pub(crate) enabled: bool,
     pub(crate) rule_key: String,
     pub(crate) candidate: String,
@@ -37,13 +44,13 @@ pub(crate) struct ManualAdvice {
     pub(crate) storage_notice:Option<StorageNotice>,
     preview: Option<(Instant, Outcome)>,
     manual_lookup:bool,
-    load_review:Option<LoadReview>,
+    load_review:Option<LoadReview<A>>,
     scene_pending:Option<Pending>,
     scene_receipt:Option<Receipt>,
     pub(crate) purge_rule: bool,
     pub(crate) purge_candidate: bool,
 }
-impl Default for ManualAdvice {
+impl<A:ReviewAuthority> Default for ManualAdvice<A> {
     fn default() -> Self {
         Self { enabled: false, rule_key: String::new(), candidate: String::new(),
             view_enabled: false, view_scale: 100, offset_enabled: false, offset: 0,
@@ -51,7 +58,7 @@ impl Default for ManualAdvice {
             purge_rule: false, purge_candidate: false }
     }
 }
-impl ManualAdvice {
+impl<A:ReviewAuthority> ManualAdvice<A> {
     pub(crate) fn clear(&mut self) {
         *self = Self { purge_rule: true, purge_candidate: true, ..Self::default() };
     }
@@ -147,21 +154,21 @@ impl ManualAdvice {
         if !self.manual_lookup{return None;}
         match self.result(now)?{Outcome::Proposed(d)=>Some(d),_=>None}
     }
-    pub(super) fn begin_load_review(&mut self,active:&ProfilePermit,base:profile_recipe::Draft,revision:u64,now:Instant)->bool{
+    pub(super) fn begin_load_review(&mut self,active:&A,base:A::Base,revision:u64,now:Instant)->bool{
         self.load_review=None;
         let Some(proposed)=self.manual_proposal(now)else{return false;};
-        if !active.valid_now(){return false;}
+        if !active.review_valid(){return false;}
         self.load_review=Some(LoadReview{permit:active.clone(),base,revision,proposed});true
     }
-    pub(super) fn load_review(&mut self,active:Option<&ProfilePermit>,base:profile_recipe::Draft,revision:u64,now:Instant)->Option<appkey_advice::Draft>{
+    pub(super) fn load_review(&mut self,active:Option<&A>,base:A::Base,revision:u64,now:Instant)->Option<appkey_advice::Draft>{
         let proposal=self.manual_proposal(now);
         let valid=self.load_review.as_ref().is_some_and(|r|active.is_some_and(|p|
-            p.valid_now()&&r.permit.valid_now()&&p.selection()==r.permit.selection()&&p.send_permit().same_epoch(&r.permit.send_permit())
+            p.review_valid()&&r.permit.review_valid()&&p.same_review_scope(&r.permit)
             &&r.base==base&&r.revision==revision&&proposal==Some(r.proposed)));
         if !valid{self.load_review=None;}
         self.load_review.as_ref().map(|r|r.proposed)
     }
-    pub(super) fn take_load_review(&mut self,active:&ProfilePermit,base:profile_recipe::Draft,revision:u64,now:Instant)->Option<appkey_advice::Draft>{
+    pub(super) fn take_load_review(&mut self,active:&A,base:A::Base,revision:u64,now:Instant)->Option<appkey_advice::Draft>{
         let value=self.load_review(Some(active),base,revision,now);
         self.invalidate();value
     }
@@ -197,6 +204,14 @@ impl ManualAdvice {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Arc,atomic::{AtomicBool,Ordering}};
+    #[derive(Clone)]struct TestPermit{gate:Arc<AtomicBool>,epoch:u64}
+    impl ReviewAuthority for TestPermit{
+        type Base=[i16;3];
+        fn review_valid(&self)->bool{self.gate.load(Ordering::Acquire)}
+        fn same_review_scope(&self,other:&Self)->bool{self.epoch==other.epoch&&Arc::ptr_eq(&self.gate,&other.gate)}
+    }
+    type ManualAdvice=super::ManualAdvice<TestPermit>;
     fn add(a: &mut ManualAdvice, key: &str, now: Instant) {
         a.rule_key = key.into(); a.hud_enabled = true; a.hud_scale = 125; a.add_rule(now);
     }
@@ -216,6 +231,31 @@ mod tests {
         a.remove_rule(0);assert_eq!(a.result(now),None); assert_eq!(a.rule_count(),0);
     }
     #[test]
+    fn headless_review_exact_scope_revision_base_expiry_and_single_use(){
+        let now=Instant::now();let mut a=ManualAdvice::default();a.enabled=true;
+        add(&mut a,"fixture.review",now);
+        let permit=TestPermit{gate:Arc::new(AtomicBool::new(true)),epoch:7};
+        let same=permit.clone();let other=TestPermit{gate:permit.gate.clone(),epoch:8};
+        let foreign=TestPermit{gate:Arc::new(AtomicBool::new(true)),epoch:7};
+        let base=[100,0,100];let revision=19;
+        let begin=|a:&mut ManualAdvice|{
+            a.candidate="fixture.review".into();a.preview(now);
+            assert!(a.begin_load_review(&permit,base,revision,now));
+        };
+        for bad in [&other,&foreign]{
+            begin(&mut a);assert!(a.load_review(Some(bad),base,revision,now).is_none());
+        }
+        begin(&mut a);assert!(a.load_review(Some(&same),[101,0,100],revision,now).is_none());
+        begin(&mut a);assert!(a.load_review(Some(&same),base,revision+1,now).is_none());
+        begin(&mut a);assert!(a.load_review(Some(&same),base,revision,now+PREVIEW_TTL).is_none());
+        begin(&mut a);assert!(a.load_review(Some(&same),base,revision,now).is_some());
+        a.cancel_load_review();assert!(a.load_review(Some(&same),base,revision,now).is_none());
+        begin(&mut a);assert!(a.take_load_review(&same,base,revision,now).is_some());
+        assert!(a.take_load_review(&same,base,revision,now).is_none());
+        begin(&mut a);permit.gate.store(false,Ordering::Release);
+        assert!(a.load_review(Some(&same),base,revision,now).is_none());
+        assert!(!a.begin_load_review(&permit,base,revision,now));
+    }    #[test]
     fn duplicate_invalid_overflow_and_clear_never_retain_old_preview() {
         let now=Instant::now();let mut a=ManualAdvice::default();a.enabled=true;
         add(&mut a,"fixture.A",now); a.candidate="fixture.A".into(); a.preview(now);

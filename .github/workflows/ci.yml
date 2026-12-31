@@ -109,6 +109,8 @@ jobs:
       run: python -B tests/test_hdr_launcher.py
     - name: Test explicit HDR PiP launcher identity and no fallback
       run: python -B tests/test_l4_launcher.py
+    - name: Test C5 view menu launcher
+      run: python -B tests/test_c5_launcher.py
 
     - name: Test Windows camera pipe and IMU session policy without hardware
       timeout-minutes: 2
@@ -206,6 +208,7 @@ jobs:
           tests\test_kinect_heading_arrow.cpp
           tests\test_physical_yaw_turn_preview.cpp
           tests\test_primary_handoff.cpp
+          tests\test_menu_owner_lease.cpp
           tests\test_gamepad_input_owner.cpp
           tests\test_pad_route.cpp
           tests\test_input_publish_retry.cpp
@@ -254,8 +257,11 @@ jobs:
         cl /nologo /W4 /WX /O2 /utf-8 /EHsc /std:c++17 /c /Fo"%RUNNER_TEMP%\l4-atlas-gpu.obj" tools\native_nvenc\test_l4_atlas_gpu.cpp || exit /b 1
         cl /nologo /W4 /WX /O2 /utf-8 /EHsc /std:c++17 /Fo"%RUNNER_TEMP%\l4-session-contract.obj" /Fe"%RUNNER_TEMP%\l4-session-contract.exe" tests\test_l4_session_contract.cpp || exit /b 1
         "%RUNNER_TEMP%\l4-session-contract.exe" || exit /b 1
+        cl /nologo /W4 /WX /O2 /utf-8 /EHsc /std:c++17 /Fo"%RUNNER_TEMP%\kinect-metadata-match.obj" /Fe"%RUNNER_TEMP%\kinect-metadata-match.exe" tools\diagnostics\test_kinect_metadata_match.cpp || exit /b 1
+        "%RUNNER_TEMP%\kinect-metadata-match.exe" || exit /b 1
         cl /nologo /W4 /WX /O2 /utf-8 /EHsc /std:c++17 /Fo"%RUNNER_TEMP%\l4-local-offer.obj" /Fe"%RUNNER_TEMP%\l4-local-offer.exe" tests\test_l4_local_offer_contract.cpp || exit /b 1
         "%RUNNER_TEMP%\l4-local-offer.exe" || exit /b 1
+        cl /nologo /W4 /WX /O2 /utf-8 /EHsc /std:c++17 /I"driver_vrfusion\src" /Fo"%RUNNER_TEMP%\c5-pipe-fixture.obj" /Fe"%RUNNER_TEMP%\c5-pipe-fixture.exe" tests\test_menu_owner_pipe_win.cpp /link d3d11.lib dxgi.lib || exit /b 1
         cl /nologo /W4 /WX /O2 /utf-8 /EHsc /std:c++17 /c /Fo"%RUNNER_TEMP%\l4-session-gpu.obj" tools\native_nvenc\test_l4_session_gpu.cpp || exit /b 1
         cl /nologo /W4 /WX /O2 /utf-8 /EHsc /std:c++17 /Fo"%RUNNER_TEMP%\l4-native-intent.obj" /Fe"%RUNNER_TEMP%\l4-native-intent.exe" tools\native_nvenc\test_l4_native_intent.cpp || exit /b 1
         "%RUNNER_TEMP%\l4-native-intent.exe" || exit /b 1
@@ -367,7 +373,11 @@ jobs:
       env:
         CARGO_PROFILE_DEV_DEBUG: '0'
         CARGO_PROFILE_TEST_DEBUG: '0'
-      run: cargo test --locked --manifest-path vrfusion_overlay/Cargo.toml
+      run: |
+        cargo test --locked --manifest-path vrfusion_overlay/Cargo.toml
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        $env:VRFUSION_C5_FIXTURE = Join-Path $env:RUNNER_TEMP 'c5-pipe-fixture.exe'
+        cargo test --locked --manifest-path vrfusion_overlay/Cargo.toml actual_cpp_pipe_owner_client -- --ignored
 
   headless:
     runs-on: ubuntu-24.04
@@ -399,6 +409,7 @@ jobs:
         python -B tests/test_session_launcher.py
         python -B tests/test_hdr_launcher.py
         python -B tests/test_l4_launcher.py
+        python -B tests/test_c5_launcher.py
         python -B tests/test_phone_tracking_lease.py
 
     - name: Test driver math and haptic adapter without hardware
@@ -460,6 +471,7 @@ jobs:
           tests/test_kinect_heading_arrow.cpp \
           tests/test_physical_yaw_turn_preview.cpp \
           tests/test_primary_handoff.cpp \
+          tests/test_menu_owner_lease.cpp \
           tests/test_gamepad_input_owner.cpp \
           tests/test_pad_route.cpp \
           tests/test_input_publish_retry.cpp \
@@ -510,6 +522,8 @@ jobs:
         "$RUNNER_TEMP/l4-session-contract"
         g++ -std=c++17 -Wall -Wextra -Werror -pedantic tests/test_l4_local_offer_contract.cpp -o "$RUNNER_TEMP/l4-local-offer"
         "$RUNNER_TEMP/l4-local-offer"
+        g++ -std=c++17 -Wall -Wextra -Werror -pedantic tools/diagnostics/test_kinect_metadata_match.cpp -o "$RUNNER_TEMP/kinect-metadata-match"
+        "$RUNNER_TEMP/kinect-metadata-match"
         g++ -std=c++17 -Wall -Wextra -Werror -pedantic tools/native_nvenc/test_l4_native_intent.cpp -o "$RUNNER_TEMP/l4-native-intent"
         "$RUNNER_TEMP/l4-native-intent"
         g++ -std=c++17 -Wall -Wextra -Werror -pedantic tests/test_fbt_submission.cpp -o "$RUNNER_TEMP/fbt-submission"

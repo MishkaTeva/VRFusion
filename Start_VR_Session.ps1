@@ -14,6 +14,7 @@ param(
     [ValidateRange(0,40)][int]$ExperimentalSdrContrastPercent=0,
     [switch]$ExperimentalCenterQp,
     [switch]$ExperimentalHdrPip,
+    [ValidateRange(0,3)][int]$ViewMenuSlot,
     [string]$AudioPlaybackEndpoint,
     [switch]$AudioMic,
     [string]$AudioMicRenderEndpoint,
@@ -22,6 +23,8 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+$viewMenuRequested=$PSBoundParameters.ContainsKey('ViewMenuSlot')
+if ($viewMenuRequested -and ($Stop -or $ResolveUi -or $OpenUi -or $DirectLan -or $ExperimentalFrameMarker -or $ExperimentalCenterQp -or $ExperimentalHdrPip -or $ExperimentalSdrContrastPercent -gt 0)) { throw 'View-only menu requires a normal explicit Start and selected gamepad slot 0-3.' }
 if ($ExperimentalHdrPip -and ($Stop -or $ResolveUi -or $OpenUi -or $DirectLan -or $ExperimentalFrameMarker -or $ExperimentalCenterQp -or $ExperimentalSdrContrastPercent -gt 0 -or $Codec -cne "hevc_hdr10")) {
     throw "Experimental HDR PiP requires explicit -Codec hevc_hdr10, selected phone and no other previews."
 }
@@ -1349,6 +1352,54 @@ function Get-L4ProducerIdentity {
     return ('{0}:{1}' -f $id,$created)
 }
 
+# Read-only readiness hint, not authorization. The kernel-authenticated C5
+# pipe independently verifies the current explicit route and mapping epoch.
+function Test-C5PadReply([int]$Slot,[string]$line) {
+    if ($Slot -lt 0 -or $Slot -gt 3) { return $false }
+        if ($line -cnotmatch ('\APAD:SLOT={0};REQ={0};MASK=[0-9]+;SWAP=[01];LSTK=[0-9]+;RSTK=[0-9]+;AXES=-?[0-9]+,-?[0-9]+,-?[0-9]+,-?[0-9]+;AINV=-?[0-9]+,-?[0-9]+,-?[0-9]+,-?[0-9]+;MAP=([0-9]+(?:,[0-9]+){{15}})\z' -f $Slot)) { return $false }
+        $mapping=$matches[1].Split(',')
+        return ($mapping.Count -eq 16 -and $mapping[6] -ceq '0' -and $mapping[7] -ceq '0')
+}
+function Test-C5PadReady([int]$Slot) {
+    $udp=$null
+    try {
+        $udp=[Net.Sockets.UdpClient]::new([Net.Sockets.AddressFamily]::InterNetwork)
+        $udp.Connect([Net.IPAddress]::Loopback,$imuDriverPort)
+        $udp.Client.ReceiveTimeout=100
+        $bytes=[Text.Encoding]::ASCII.GetBytes('GET_PAD')
+        [void]$udp.Send($bytes,$bytes.Length)
+        $remote=[Net.IPEndPoint]::new([Net.IPAddress]::Any,0)
+        $reply=$udp.Receive([ref]$remote)
+        if ($reply.Length -gt 256 -or $remote.Address -ne [Net.IPAddress]::Loopback -or $remote.Port -ne $imuDriverPort) { return $false }
+        $line=[Text.Encoding]::ASCII.GetString($reply)
+        return (Test-C5PadReply $Slot $line)
+    } catch { return $false } finally { if ($udp) { $udp.Dispose() } }
+}
+# Read-only overlay status is a startup hint, not an authorization or proof of
+# menu visibility. The actual renderer lease remains the authenticated pipe.
+function Test-C5OverlayReply([string]$line) {
+    return ($line.StartsWith('OVERLAY_OK;', [StringComparison]::Ordinal) -and
+        $line.EndsWith(';C5_MENU=armed',[StringComparison]::Ordinal) -and
+        [regex]::Matches($line,'(?:^|;)C5_MENU=').Count -eq 1)
+}
+function Test-C5OverlayReady {
+    $udp=$null
+    try {
+        $udp=[Net.Sockets.UdpClient]::new([Net.Sockets.AddressFamily]::InterNetwork)
+        $udp.Connect([Net.IPAddress]::Loopback,9557);$udp.Client.ReceiveTimeout=100
+        $bytes=[Text.Encoding]::ASCII.GetBytes('PING');[void]$udp.Send($bytes,$bytes.Length)
+        $remote=[Net.IPEndPoint]::new([Net.IPAddress]::Any,0);$reply=$udp.Receive([ref]$remote)
+        if($reply.Length -gt 1024 -or $remote.Address -ne [Net.IPAddress]::Loopback -or $remote.Port -ne 9557){return $false}
+        return (Test-C5OverlayReply ([Text.Encoding]::ASCII.GetString($reply)))
+    } catch {return $false} finally {if($udp){$udp.Dispose()}}
+}
+function Get-C5OverlayArgs([int]$Slot) {
+    if ($Slot -lt 0 -or $Slot -gt 3) { throw 'View menu needs explicit slot 0-3.' }
+    $identity=Get-L4ProducerIdentity
+    if ($identity -cnotmatch '\A([1-9][0-9]*):([1-9][0-9]*)\z') { throw 'View menu registered runtime identity unavailable.' }
+    return @('--view-menu',[string]$Slot,$matches[1],$matches[2])
+}
+
 function Test-NativeH264Helper([string]$Path) {
     # Only a new helper explicitly implementing AVC answers this side-effect
     # free query. Old binaries reject it; HEVC never needs this probe or an
@@ -2216,7 +2267,7 @@ try {
     Update-PhoneTrackingLease $phoneTrackingLease
     if ($phoneTrackingLease) { $phoneTrackingLease.Phase='overlay-start' }
     $overlayExe = Find-ReleaseExe 'vrfusion_overlay'
-    if ($overlayExe -and !(Get-Process -Name 'vrfusion_overlay' -ErrorAction SilentlyContinue)) {
+    if (!$viewMenuRequested -and $overlayExe -and !(Get-Process -Name 'vrfusion_overlay' -ErrorAction SilentlyContinue)) {
         $overlayProcess = Start-Process -FilePath $overlayExe -WorkingDirectory $root -WindowStyle Hidden -PassThru
     }
     Update-PhoneTrackingLease $phoneTrackingLease
@@ -2232,6 +2283,31 @@ try {
             $uiVisible = Get-Process -Name 'python','pythonw' -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowTitle -match 'VRFusion' }
             if (!$uiVisible) { Open-ControlCenter $uiPath }
         }
+    }
+    if ($viewMenuRequested) {
+        if (!$isWindowsHost -or !$overlayExe -or (Get-Process -Name 'vrfusion_overlay' -ErrorAction SilentlyContinue)) { throw 'View menu requires one new owned Windows overlay; existing overlay will not be stopped.' }
+        # Control Center applies its existing mapping on driver connection. Do
+        # not change mappings or select a controller on the user's behalf.
+        $menuWait=[Diagnostics.Stopwatch]::StartNew()
+        $ready=$false
+        while (!(Test-Cancelled) -and $menuWait.ElapsedMilliseconds -lt 3000) {
+            Update-PhoneTrackingLease $phoneTrackingLease; Update-ImuSession $imuSession
+            if (Test-C5PadReady $ViewMenuSlot) { $ready=$true;break }
+            Wait-Session 100
+        }
+        if (Test-Cancelled) { break SessionBody }
+        if (!$ready) { throw 'View menu requires the selected connected slot and explicit unmapped Back/Start. No mapping was changed.' }
+        $menuArgs=Get-C5OverlayArgs $ViewMenuSlot
+        if (Get-Process -Name 'vrfusion_overlay' -ErrorAction SilentlyContinue) { throw 'An existing overlay appeared; view menu refused.' }
+        $overlayProcess=Start-Process -FilePath $overlayExe -ArgumentList $menuArgs -WorkingDirectory $root -WindowStyle Hidden -PassThru
+        $menuWait.Restart();$ready=$false
+        while (!(Test-Cancelled) -and !$overlayProcess.HasExited -and $menuWait.ElapsedMilliseconds -lt 2500) {
+            Update-PhoneTrackingLease $phoneTrackingLease; Update-ImuSession $imuSession
+            if(Test-C5OverlayReady){$ready=$true;break}
+            Wait-Session 50
+        }
+        if (Test-Cancelled) { break SessionBody }
+        if (!$ready -or $overlayProcess.HasExited) { throw 'View menu did not establish its local owner; explicit Start refused.' }
     }
     Update-PhoneTrackingLease $phoneTrackingLease
     if (Test-Cancelled) { break SessionBody }

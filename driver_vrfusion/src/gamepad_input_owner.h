@@ -4,21 +4,22 @@
 
 namespace vrfusion {
 // One GamepadThread owns this adapter. No remote command, settings, menu
-// renderer, or input acquisition. The real caller currently passes false.
-// A future local owner must explicitly validate a keymap with Back/Start
+// renderer, or input acquisition. The driver supplies a verified local lease.
+// The local owner must explicitly validate a keymap with Back/Start
 // reserved (unmapped), and tie opt-in to a verified current local scope.
 class GamepadInputOwner {
 public:
     struct Decision {
         bool publishGame=false;
         bool mappedNeutral=false; // effective release proof for CompleteNeutral
-        bool menuRequested=false; // hypothetical only; no action dispatched
+        bool menuRequested=false; // candidate only; CompleteNeutral returns confirmed visibility
         bool optInAccepted=false;
     };
     template<class Mapping>
     Decision Begin(bool connected,bool observedTransition,bool newEpoch,
                    bool explicitLocalOptIn,uint64_t now,
                    const PhysicalPadInput& physical,const Mapping& mapping) noexcept {
+        pendingMenu_=false; // an older frame may never authorize a later publication
         // These are the exact physical indexes from ReadPhysicalPadInput.
         const bool active=explicitLocalOptIn&&mapping.buttons[6]==0&&mapping.buttons[7]==0;
         const auto neutral=[&] {
@@ -67,20 +68,27 @@ public:
         // changes are simply additional barrier inputs. In particular a
         // canceled partial chord cannot expose held non-chord mapped actions.
         const bool game=gate_.Begin(connected,observedTransition||menuBoundary||suppressed,newEpoch);
+        pendingMenu_=menuRequested&&!game;
         return {game,mappedNeutral&&(!(active_||releaseChord_)||(!back&&!start)),menuRequested,active_};
     }
-    void CompleteNeutral(bool mappedNeutral,bool bothPublished) noexcept {
+    // Confirm only a current candidate after both actual controller neutral
+    // publications. A failed publication retires the chord, not just its UI.
+    bool CompleteNeutral(bool mappedNeutral,bool bothPublished) noexcept {
+        const bool show=pendingMenu_&&bothPublished;
+        if(pendingMenu_&&!bothPublished){menu_.Reset();armed_=false;}
+        pendingMenu_=false;
         gate_.CompleteNeutral(mappedNeutral,bothPublished);
         if(!gate_.Waiting()) {
             releaseChord_=false;
             if(active_&&!armed_) armed_=true;
         }
+        return show;
     }
     bool Waiting() const noexcept {return gate_.Waiting();}
 private:
     PadRouteInputGate gate_;
     SystemMenuChord menu_;
-    bool active_=false,armed_=false,hasOptInStamp_=false,releaseChord_=false;
+    bool active_=false,armed_=false,hasOptInStamp_=false,releaseChord_=false,pendingMenu_=false;
     uint64_t version_=0,lastOptInStamp_=0;
 };
 }

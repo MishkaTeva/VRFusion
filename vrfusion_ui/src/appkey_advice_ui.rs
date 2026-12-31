@@ -1,7 +1,8 @@
 //! The visible F3 advisory: exact explicit manual input, never a live scene claim.
 //! No clipboard/export action or Apply. Explicit local Save/Load and reviewed draft-only transfer; both key inputs are masked.
 use crate::appkey_advice::{Field, Outcome};
-use crate::appkey_manual::{ManualAdvice, MAX_KEY_CHARS,StorageNotice};
+use crate::appkey_manual::{MAX_KEY_CHARS,StorageNotice};
+use crate::appkey_manual_profile::ManualAdvice;
 use crate::text::Text;
 use eframe::egui;
 use std::time::Instant;

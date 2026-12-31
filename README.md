@@ -87,6 +87,8 @@ These are explicit source-build features, not defaults or guarantees for a previ
 | --- | --- |
 | Start with SDR contrast | Native H.264/HEVC SDR, 1–60 FPS cap, CBR 5–150 Mbps, 1–40% strength for one session. No silent raw/HDR fallback. |
 | Start with central quality | Native H.264 SDR, 1–60 FPS cap, CBR 5–150 Mbps; weights the virtual projection centre, not gaze or a measured lens centre. Cannot be combined with contrast or protected preview. |
+| Start with HDR10 PiP | Explicit native HEVC Main10/PQ, selected ADB phone with confirmed HDR10 and refresh. Manually choose ready PiP within the launcher wait; no automatic camera activation or silent fallback. Synthetic RTX encoder/loopback verified; real camera/phone display not yet verified. |
+| Start with view menu | In Controller, select a fixed XInput slot and explicitly unmap Back and Start. Start with view menu opens one session-scoped, view-only HMD panel on a 600 ms chord, after both virtual controllers acknowledge neutral input. Release both, then hold again to close. No automatic remapping, actions or haptics. Windows C++/Rust local transport tested; physical SteamVR/gamepad display not yet verified. |
 | Start protected test | Separate experimental USB video test, one selected authorized USB device, existing READY native producer and explicit certificate/video consent on PC and phone. H.264 SDR 1440 × 720, 60 FPS, 30 Mbps, up to 25 seconds. It starts neither SteamVR nor phone tracking. |
 
 An encoded frame sent is not proof of phone display; live end-to-end video quality and latency for these experiments remain unverified. Cancel the protected test in either UI. See the [experiment procedures and evidence limits](docs/diagnostics.md#protected-usb-video-preview-experimental).
@@ -162,6 +164,8 @@ VRFusion объединяет смартфон в VR-очках, SteamVR и оп
 
 Это отдельные действия в актуальных сборках из исходников, а не режимы по умолчанию или гарантия наличия в старом APK:
 
+- **HDR10 PiP:** отдельный экспериментальный запуск HEVC Main10/PQ на GPU. Нужен выбранный через ADB телефон с подтверждёнными HDR10 и частотой обновления. PiP выбирается вручную после запуска; без автоматического включения камеры и отката на другой тракт. Синтетический поток RTX проверен, реальная камера и экран телефона ещё нет.
+- **VR-меню:** в разделе геймпада выбери конкретный XInput-слот и явно освободи Back и Start. «Запуск с VR-меню» создаёт только панель просмотра на одну сессию: удержание 600 мс, после подтверждения нейтрального ввода обоими виртуальными контроллерами. Отпусти обе кнопки и повтори удержание для закрытия. Без автоматического переназначения, действий и вибрации. Локальный транспорт Windows C++/Rust проверен; реальный SteamVR и геймпад ещё не проверены.
 - **Контраст SDR:** нативный H.264/HEVC SDR, ограничение 1–60 FPS, CBR 5–150 Мбит/с, сила эффекта 1–40% на один сеанс. Без тихого переключения на сырой тракт или HDR.
 - **Качество в центре кадра:** нативный H.264 SDR, 1–60 FPS, CBR 5–150 Мбит/с. Веса привязаны к центру виртуальной проекции, а не к взгляду или измеренному центру линзы. Не совмещается с контрастом и защищённым тестом.
 - **Защищённый USB-тест видео:** один выбранный авторизованный USB-телефон, уже готовый нативный источник и отдельное подтверждение сертификата и видеотеста на ПК и телефоне. H.264 SDR 1440 × 720, 60 FPS, 30 Мбит/с, до 25 секунд. SteamVR и трекинг телефона самостоятельно не запускаются; отмена доступна в обеих панелях.

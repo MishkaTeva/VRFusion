@@ -45,6 +45,7 @@
 #include "haptic_output.h"
 #include "input_publish_retry.h"
 #include "gamepad_input_owner.h"
+#include "menu_owner_win.h"
 #include "floor_geometry.h"
 #include "fbt_calibration.h"
 #include "kinect_body_selection.h"
@@ -5490,10 +5491,12 @@ static void RetireGamepadInputs() {
     g_lastPadMask.store(0);g_activePadSlot.store(-1);
 }
 
+static vrfusion::c5::LocalMenuOwner g_menuOwner;
 static void GamepadThread() {
     vrfusion::MotorOutput motorOutput;
     vrfusion::HapticArbiter hapticArbiter;
     vrfusion::GamepadInputOwner inputGate;
+    uint64_t lastMenuSession=0;
     int lastSlot = -1;
     uint64_t lastRequestGeneration;
     {std::lock_guard<std::mutex> lock(g_padRouteMutex);lastRequestGeneration=g_padRoute.BeginPoll().generation;}
@@ -5605,19 +5608,44 @@ static void GamepadThread() {
         // A route loss, request transition or stale epoch cannot publish held
         // game input, even if a rescan found the same numeric slot immediately.
         // One mapping snapshot governs the neutral proof and both publications.
-        const PadMapping mapping=ReadPadMapping();
+        PadMapping mapping{};
+        vrfusion::c5::Ticket ticket{};
+        // Lock order matches the route-authorized map commands. No OpenVR
+        // call while these locks are held. One exact source snapshot binds
+        // the local lease and the real two-controller publication.
+        {
+            std::lock_guard<std::mutex> routeLock(g_padRouteMutex);
+            std::lock_guard<std::mutex> mapLock(g_padMapMutex);
+            mapping=g_padMap;
+            const auto checked=GetTickCount64();
+            const auto scope=g_running&&foundSlot>=0&&g_padRoute.Current(routePoll)&&
+                vrfusion::PadRoute::ReadWindowCurrent(routeStamp,checked)?g_padRoute.MenuScope(mapping.version,
+                    mapping.buttons[6]==0&&mapping.buttons[7]==0,checked):vrfusion::c5::Scope{};
+            ticket=g_menuOwner.Observe(scope,checked);
+        }
         const auto physical=ReadPhysicalPadInput(state);
-        // No live menu/action contract or selected keymap exists yet. Keep
-        // this production path explicitly OFF; the seam cannot be enabled
-        // by any device command or saved setting.
-        const auto ownership=inputGate.Begin(foundSlot>=0,requestChanged||observedLoss,
-            needsEpoch,false,routeStamp,physical,mapping);
+        const bool menuSessionChanged=lastMenuSession!=ticket.session;
+        lastMenuSession=ticket.session;
+        const auto ownership=inputGate.Begin(foundSlot>=0,requestChanged||observedLoss||menuSessionChanged,
+            needsEpoch,static_cast<bool>(ticket),routeStamp,physical,mapping);
+        bool menuVisible=false;
         if(ownership.publishGame) {
             PublishGamepadInputs(state,foundSlot,false,&mapping);
         } else {
             const XINPUT_STATE neutral{};
             const bool published=PublishGamepadInputs(neutral,-1,false,&mapping);
-            inputGate.CompleteNeutral(ownership.mappedNeutral,published);
+            menuVisible=inputGate.CompleteNeutral(ownership.mappedNeutral,published);
+        }
+        if(ticket){
+            // Revalidate after the actual publication. A racing map/route
+            // change can never produce a visible receipt from old input.
+            std::lock_guard<std::mutex> routeLock(g_padRouteMutex);
+            std::lock_guard<std::mutex> mapLock(g_padMapMutex);
+            const auto checked=GetTickCount64();
+            const auto current=g_running&&g_padRoute.Current(routePoll)&&
+                vrfusion::PadRoute::ReadWindowCurrent(routeStamp,checked)?g_padRoute.MenuScope(g_padMap.version,
+                    g_padMap.buttons[6]==0&&g_padMap.buttons[7]==0,checked):vrfusion::c5::Scope{};
+            g_menuOwner.Confirm(ticket,current,menuVisible,checked);
         }
 
         // Never send a nonzero pulse in the observed-loss iteration, even
@@ -5673,6 +5701,7 @@ static void GamepadThread() {
         Sleep(foundSlot >= 0 ? 10 : 50);
     }
     {std::lock_guard<std::mutex> lock(g_padRouteMutex);g_padRoute.Reset(g_xinputSlot.load());}
+    g_menuOwner.Retire();
     RetireGamepadInputs();
     motorOutput.Update(-1, 0, 0, sendMotors);
 }
@@ -5741,6 +5770,7 @@ public:
         m_udpThread     = std::thread(UdpReceiverThread);
         m_kinectThread  = std::thread(KinectThread);
         m_gamepadThread = std::thread(GamepadThread);
+        m_menuThread    = std::thread([]{g_menuOwner.Worker(g_running);});
         m_cmdThread     = std::thread(DriverCommandThread);
 
         return VRInitError_None;
@@ -5752,6 +5782,7 @@ public:
         if (m_udpThread.joinable())     m_udpThread.join();
         if (m_kinectThread.joinable())  m_kinectThread.join();
         if (m_gamepadThread.joinable()) m_gamepadThread.join();
+        if (m_menuThread.joinable())    m_menuThread.join();
         if (m_cmdThread.joinable())     m_cmdThread.join();
         {std::lock_guard<std::mutex> lock(g_fbtMutex);g_fbtFreeze.Release();SyncFbtFreezeActiveLocked();}
         delete g_hmd;               g_hmd = nullptr;
@@ -5852,6 +5883,7 @@ private:
     std::thread m_udpThread;
     std::thread m_kinectThread;
     std::thread m_gamepadThread;
+    std::thread m_menuThread;
     std::thread m_cmdThread;
 };
 

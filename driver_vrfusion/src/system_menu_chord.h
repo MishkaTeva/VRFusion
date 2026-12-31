@@ -6,7 +6,7 @@ namespace vrfusion {
 // C5 + N3/Q5: Opt-in headset system menu chord with atomic neutral barrier.
 //
 // Standalone pure C++17 header: zero heap, zero Win32/OpenVR/XInput deps.
-// NOTE: Not wired into driver_vrfusion.cpp; default is disabled (opt-in).
+// Driver adapter requires an explicit current local owner; default disabled.
 // Hold duration (600 ms) is a hypothesis from VRFUSION_IDEAS.md.
 //
 // Safety contracts:
@@ -116,7 +116,7 @@ public:
             const bool chordHeld = in.backPressed && in.startPressed;
             if (!chordHeld) {
                 holding_ = false;
-                chordConsumed_ = false;
+                if (!in.backPressed && !in.startPressed) chordConsumed_ = false;
             } else if (!chordConsumed_) {
                 if (!holding_) {
                     holding_ = true;

@@ -34,7 +34,7 @@ pad_globals = section("static std::atomic<int>  g_activePadSlot", "static std::a
 pad_globals += section("struct PadMapping {", "class CVRFusionController")
 pad_input = section("    bool UpdateFromXInput(", "    bool IsActivated() const")
 pad_members = section("    std::mutex m_inputMutex;", "\n};")
-pad_publish = section("static bool PublishGamepadInputs(", "static void GamepadThread()")
+pad_publish = section("static bool PublishGamepadInputs(", "static vrfusion::c5::LocalMenuOwner g_menuOwner;")
 vsync_query = section("    bool GetTimeSinceLastVsync(", "\nprivate:").replace(" override", "")
 tracker_class = section("class CVRFusionTracker : public ITrackedDeviceServerDriver", "class CVRFusionBaseStation")
 tracker_pose = tracker_class[tracker_class.index("    DriverPose_t GetPose() override"):tracker_class.index("    void UpdateMeasuredLeg(")].replace(" override", "")
@@ -2639,6 +2639,10 @@ static void Request(int slot){std::lock_guard<std::mutex> l(g_padRouteMutex);g_p
 static void Pulse(){if(scenario<3){g_hapticLeftAmp=1;g_hapticRightAmp=1;g_hapticLeftEndMs=4000;g_hapticRightEndMs=4000;}}
 static DWORD XInputGetState(DWORD slot,XINPUT_STATE* out){
     out->Gamepad.wButtons=XINPUT_GAMEPAD_A;
+    if(scenario==8){
+        const bool held=roundNo<4||(roundNo>=6&&roundNo<=67)||(roundNo>=71&&roundNo<=140);
+        out->Gamepad.wButtons=held?static_cast<WORD>(XINPUT_GAMEPAD_BACK|XINPUT_GAMEPAD_START|XINPUT_GAMEPAD_A):static_cast<WORD>(roundNo>=144?XINPUT_GAMEPAD_A:0);
+    }
     if(scenario==7&&roundNo==2&&slot==0){if(!fixtureLost){fixtureLost=true;return 1167;} }
     if(scenario==7&&roundNo==3)out->Gamepad.wButtons=0;
     if(scenario==7&&roundNo==4)out->Gamepad.wButtons=0;
@@ -2654,10 +2658,24 @@ static std::string NewOpaqueDriverEpoch(){
     std::string result(32,'1');result.back()=static_cast<char>('1'+epochCounter++);return result;
 }
 ''' + section("struct PadMapping {", "static std::mutex g_padMapMutex;") + section("static vrfusion::PhysicalPadInput ReadPhysicalPadInput(", "class CVRFusionController") + r'''
-static PadMapping ReadPadMapping(){return {};}
+static PadMapping g_padMap;
+static std::mutex g_padMapMutex;
+// Exact pure lease; the synthetic client renews only in scenario 8.
+static vrfusion::c5::Identity menuPeer{{1,100},10,20};
+static uint64_t menuHeartbeat=1;
+static std::vector<int> menuVisibleRounds;
+struct FixtureMenuOwner {
+    vrfusion::c5::Lease lease;
+    vrfusion::c5::Ticket Observe(const vrfusion::c5::Scope& s,uint64_t now){return lease.Observe(s,now);}
+    void Confirm(vrfusion::c5::Ticket t,const vrfusion::c5::Scope& s,bool v,uint64_t now){
+        if(lease.Confirm(t,s,v,now)){assert(!inputs.empty()&&inputs.back().slot==-1&&inputs.back().buttons==0);menuVisibleRounds.push_back(roundNo);}
+    }
+    void Retire(){lease.Retire();}
+};
+static FixtureMenuOwner g_menuOwner;
 static bool PublishGamepadInputs(const XINPUT_STATE& state,int slot,bool,const PadMapping*){
     inputs.push_back({slot,g_activePadSlot.load(),g_lastPadMask.load(),state.Gamepad.wButtons});
-    return !(scenario==7&&roundNo==3);
+    return !(scenario==7&&roundNo==3)&&!(scenario==8&&roundNo==66);
 }
 static void RetireGamepadInputs(){++retired;}
 static void Sleep(unsigned){
@@ -2669,12 +2687,17 @@ static void Sleep(unsigned){
     }
     if(scenario==5&&roundNo==1){g_hapticStrength=0.0f;}
     if(scenario==6&&roundNo==1){g_hapticLeftAmp=1;g_hapticRightAmp=1;g_hapticLeftEndMs=4000;g_hapticRightEndMs=4000;}
-    if(++roundNo==(scenario==7?6:5))g_running=false;
+    if(scenario==8){
+        if(roundNo==132){g_menuOwner.lease.Close(menuPeer);menuPeer.nonceHigh++;menuHeartbeat=1;assert(g_menuOwner.lease.Start(menuPeer,0,GetTickCount64()));}
+        else if(roundNo%10==0)assert(g_menuOwner.lease.Renew(menuPeer,++menuHeartbeat,GetTickCount64()));
+    }
+    if(++roundNo==(scenario==8?146:(scenario==7?6:5)))g_running=false;
     else Pulse();
 }
 ''' + section("static void GamepadThread()", "// ════════════════════════════════════════════════════════════════════\n//  Server Driver Provider") + r'''
 static void Reset(int which){
     scenario=which;roundNo=epochCounter=retired=0;fixtureLost=false;inputs.clear();motors.clear();
+    g_padMap=PadMapping{};g_menuOwner=FixtureMenuOwner{};menuVisibleRounds.clear();menuHeartbeat=1;menuPeer={{1,100},10,20};
     g_padRoute=vrfusion::PadRoute{};Request(0);g_running=true;g_activePadSlot=-1;g_lastPadMask=0;g_optInRadarHaptic=false;g_hapticStrength=1.0f;g_hapticLeftAmp=0;g_hapticRightAmp=0;g_hapticLeftEndMs=0;g_hapticRightEndMs=0;fixtureRadar={};Pulse();
 }
 static bool Nonzero(int round,int slot){for(auto m:motors)if(m.round==round&&m.slot==slot&&(m.left||m.right))return true;return false;}
@@ -2727,6 +2750,14 @@ int main(){
     assert(inputs.size()==6&&retired==1);
     Expect(0,0,0,1);Expect(1,0,0,1);
     Expect(2,-1,0,1);Expect(3,-1,0,0);Expect(4,-1,0,0);Expect(5,0,0,1);
+    // C5 actual extracted GamepadThread: occupied chord, failed neutral at the opening edge,
+    // a fresh successful hold, and a new connection while the chord stays held.
+    Reset(8);g_padMap.buttons[6]=0;g_padMap.buttons[7]=0;
+    assert(g_menuOwner.lease.Start(menuPeer,0,GetTickCount64()));GamepadThread();
+    assert(inputs.size()==146&&retired==1);
+    assert((menuVisibleRounds==std::vector<int>{131,132}));
+    for(int r:{0,1,2,3,6,66,67,71,131,132,133,140})assert(inputs.at(static_cast<size_t>(r)).slot==-1&&inputs.at(static_cast<size_t>(r)).buttons==0);
+    assert(inputs.at(144).slot==0&&inputs.at(144).buttons==XINPUT_GAMEPAD_A);
     g_optInRadarHaptic=false;fixtureRadar={};g_hapticStrength=1.0f;
 }
 '''

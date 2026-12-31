@@ -7,6 +7,7 @@
 #include <string_view>
 #include <unordered_set>
 #include "imu_session.h"
+#include "menu_owner_lease.h"
 
 namespace vrfusion {
 struct PadRouteCommand {
@@ -80,6 +81,12 @@ public:
         const uint64_t age=now-stamp_;return age>99999?99999:age;
     }
     bool Fresh(uint64_t now) const {return slot_>=0&&!epoch_.empty()&&Age(now)<=kMaxAgeMs;}
+    // The local C5 lease needs an explicitly selected route, not auto-slot
+    // discovery. The exact epoch rejects a same-slot disconnect/reconnect.
+    c5::Scope MenuScope(uint64_t version,bool reserved,uint64_t now)const noexcept {
+        if(req_<0||req_!=slot_||!Fresh(now)||Age(now)>=kMaxAgeMs)return {};
+        return c5::MakeScope(generation_,version,slot_,epoch_,reserved);
+    }
     bool Authorizes(const PadRouteCommand& request,uint64_t now)const {
         return Fresh(now)&&request.req==req_&&request.slot==slot_&&request.epoch==epoch_;
     }

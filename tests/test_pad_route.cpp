@@ -51,6 +51,16 @@ int main() {
     assert(r.Format(n,367)=="PAD_ROUTE:REQ=1234567890abcdef;EPOCH=;IDX=-1;SLOT=-1;MASK=0;AGE_MS=0");
     r.Request(2);poll=r.BeginPoll();
     r.Observe(poll,1,2,false,368,c);assert(!r.Fresh(368));
+    {
+        PadRoute menu;menu.Reset(-1);auto p=menu.BeginPoll();menu.Observe(p,2,0,false,100,a);
+        assert(!menu.MenuScope(1,true,101).Valid()); // auto slot is not an explicit selection
+        menu.Request(2);p=menu.BeginPoll();menu.Observe(p,2,0,false,110,b);
+        auto scope=menu.MenuScope(1,true,110);assert(scope.Valid());
+        assert(!menu.MenuScope(1,false,110).Valid()&&!menu.MenuScope(0,true,110).Valid());
+        assert(!menu.MenuScope(1,true,360).Valid());
+        menu.Lose(p);assert(!menu.MenuScope(1,true,111).Valid());menu.Observe(p,2,0,true,112,c);
+        assert(menu.MenuScope(1,true,112).Valid()&&!(scope==menu.MenuScope(1,true,112)));
+    }
     PadRouteCommand req;
     const std::string prefix=std::string(n)+" "+a+" ";
     assert(ParsePadRouteMap(prefix+"-1 1 4 8",false,req)&&req.first==4&&req.second==8);
