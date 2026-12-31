@@ -176,6 +176,24 @@ class HudContractTest(unittest.TestCase):
         for forbidden in ("CodecDoctorStore", "CodecDoctorCache", "startVideoReceiver(","setFrameRate(","send("):
             self.assertNotIn(forbidden,reconcile)
 
+    def test_surface_geometry_is_exact_selected_buffer_readback_not_negotiation(self):
+        worker=source(ANDROID.with_name("VideoWorker.java"))
+        output=java_block(worker,r"void releaseOutput\(int id, boolean render\)")
+        self.assertIn("finalMediaFormatactual=codec.getOutputFormat(id);",output)
+        self.assertLess(output.index("getOutputFormat(id)"),output.index("codec.releaseOutputBuffer(id,render)"))
+        self.assertLess(output.index("codec.releaseOutputBuffer(id,render)"),output.index("geometry.complete("))
+        self.assertIn("submittedGeometry&&currentGeometry(geometry)?size:null",output)
+        readback=java_block(worker,r"DecoderSurfaceGeometry.Size submittedGeometry\(long now\)")
+        self.assertIn("window.matches(output,accepted)",readback)
+        self.assertIn("surfaceGeometry==window&&peerOutput==output&&acceptedPeerLifetime==accepted",readback)
+        self.assertIn("isCurrentPeer(peer)&&!stopped()",readback)
+        panel=self.method("updateVideoStatus")
+        self.assertIn("worker.submittedGeometry(SystemClock.elapsedRealtime())",panel)
+        self.assertIn("setTextIfChanged(connectionStatus,panelStatus)",panel)
+        self.assertIn("setTextIfChanged(leftEyeStatus,status)",panel)
+        self.assertIn("setTextIfChanged(rightEyeStatus,status)",panel)
+        self.assertNotIn("H2DecoderAck",output)
+
     def test_local_default_display_snapshot_is_explicit_scoped_read_only(self):
         panel = java_block(self.java, r"\bSettingsPanel\(Dialog\s+dialog\)")
         self.assertIn("readPower.setOnClickListener(v->{",panel)

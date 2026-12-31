@@ -202,6 +202,7 @@ jobs:
           tools\native_nvenc\test_vram_budget_guard.cpp
           tests\test_stereo_downscale_plan.cpp
           tools\native_nvenc\test_h2_decoder_ack.cpp
+          tools\native_nvenc\test_h2_wire.cpp
           tests\test_vsync_phase_advisor.cpp
           tests\test_phone_mount_alignment.cpp
           tests\test_focus_zoom_preview.cpp
@@ -393,6 +394,7 @@ jobs:
           tests/test_stereo_downscale_plan.cpp \
           tools/native_nvenc/test_stereo_downscale_session.cpp \
           tools/native_nvenc/test_h2_decoder_ack.cpp \
+          tools/native_nvenc/test_h2_wire.cpp \
           tests/test_vsync_phase_advisor.cpp \
           tests/test_phone_mount_alignment.cpp \
           tests/test_focus_zoom_preview.cpp \
@@ -542,6 +544,7 @@ jobs:
           app_src/com/vrfusion/tracker/KvriPacket.java \
           app_src/com/vrfusion/tracker/ImuTrafficPriority.java \
           app_src/com/vrfusion/tracker/H2DecoderAck.java \
+          app_src/com/vrfusion/tracker/H2Wire.java \
           app_src/com/vrfusion/tracker/GyroFreshness.java \
           app_src/com/vrfusion/tracker/GyroRestDiagnostic.java \
           app_src/com/vrfusion/tracker/VsyncCallbackSample.java \
@@ -552,6 +555,7 @@ jobs:
           app_src/com/vrfusion/tracker/CableTurnEstimate.java \
           app_src/com/vrfusion/tracker/RollInversion.java \
           app_src/com/vrfusion/tracker/DecodedOutputDrain.java \
+          app_src/com/vrfusion/tracker/DecoderSurfaceGeometry.java \
           app_src/com/vrfusion/tracker/StereoGeometry.java \
           app_src/com/vrfusion/tracker/FocusChartSession.java \
           app_src/com/vrfusion/tracker/DisplayRefreshTelemetry.java \
@@ -596,6 +600,7 @@ jobs:
         java -cp "$classes" com.vrfusion.tracker.KvriPacketTest
         java -cp "$classes" com.vrfusion.tracker.ImuTrafficPriorityTest
         java -cp "$classes" com.vrfusion.tracker.H2DecoderAckTest
+        java -cp "$classes" com.vrfusion.tracker.H2WireTest
         java -cp "$classes" com.vrfusion.tracker.GyroFreshnessTest
         java -cp "$classes" com.vrfusion.tracker.GyroRestDiagnosticTest
         java -cp "$classes" com.vrfusion.tracker.VsyncCallbackSampleTest
@@ -615,6 +620,7 @@ jobs:
         java -cp "$classes" com.vrfusion.tracker.NumericIpTest
         java -cp "$classes" com.vrfusion.tracker.RollInversionTest
         java -cp "$classes" com.vrfusion.tracker.DecodedOutputDrainTest
+        java -cp "$classes" com.vrfusion.tracker.DecoderSurfaceGeometryTest
         java -cp "$classes" com.vrfusion.tracker.StereoGeometryTest
         java -cp "$classes" com.vrfusion.tracker.FocusChartSessionTest
         java -cp "$classes" com.vrfusion.tracker.DisplayRefreshTelemetryTest

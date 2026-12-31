@@ -103,6 +103,9 @@ const HISTORY_CAP: usize = 60;
 #[derive(Default)]
 pub(super) struct PcHistory {
     enabled: bool,
+    retain_on_failure: bool,
+    // Only a confirmed exit of the exact owned launcher; no raw exit detail.
+    frozen_failure: Option<Option<crate::diagnostic::Code>>,
     // Internal revision only, never serialized or interpreted as identity.
     scope: Option<u64>,
     floor: Option<Instant>,
@@ -113,6 +116,8 @@ pub(super) struct PcHistory {
 }
 impl PcHistory {
     pub(super) fn enabled(&self) -> bool { self.enabled }
+    pub(super) fn retain_on_failure(&self) -> bool { self.enabled && self.retain_on_failure }
+    pub(super) fn frozen(&self) -> bool { self.frozen_failure.is_some() && self.has_samples() }
     pub(super) fn has_samples(&self) -> bool { self.enabled && !self.samples.is_empty() }
     // Only the UI thread mutates this history; final reconciliation can prune
     // or clear, never append. Compare the oldest receipt and count so an
@@ -123,6 +128,7 @@ impl PcHistory {
     }
     pub(super) fn reset_scope(&mut self, now: Instant) {
         self.scope = None;
+        self.frozen_failure = None;
         // A regressed observation clock cannot resurrect an already seen
         // receipt when it later catches up; retain the highest prior floor.
         self.floor = Some(self.floor.into_iter().chain(self.last_now).fold(now, |latest,at| latest.max(at)));
@@ -134,6 +140,15 @@ impl PcHistory {
     pub(super) fn set_enabled(&mut self, enabled: bool, now: Instant) {
         if enabled != self.enabled {
             self.enabled = enabled;
+            self.retain_on_failure = false;
+            self.reset_scope(now);
+        }
+    }
+    pub(super) fn set_retain_on_failure(&mut self, enabled: bool, now: Instant) {
+        let enabled = self.enabled && enabled;
+        if self.retain_on_failure != enabled {
+            self.retain_on_failure = enabled;
+            // No observations from before this separate consent are retained.
             self.reset_scope(now);
         }
     }
@@ -146,6 +161,20 @@ impl PcHistory {
         self.last_now = Some(now);
         self.samples.retain(|sample| now.checked_duration_since(sample.received)
             .is_some_and(|age| age < HISTORY_WINDOW));
+        if self.samples.is_empty() { self.frozen_failure = None; }
+    }
+    // Called only for a confirmed error exit of the previously owned launcher,
+    // before the caller drops that owner. Scope, path and age are revalidated;
+    // never add a new observation, and never extend the original row lifetime.
+    pub(super) fn freeze_confirmed_failure(&mut self, now: Instant, scope: u64,
+        driver: Option<DriverSample>, code: Option<crate::diagnostic::Code>) {
+        if !self.retain_on_failure() || self.scope != Some(scope) {
+            self.reset_scope(now); return;
+        }
+        self.reconcile_for_copy(now,Some(scope),driver);
+        if self.scope != Some(scope) || !self.has_samples() { self.reset_scope(now);return; }
+        self.scope = None;
+        self.frozen_failure = Some(code);
     }
     pub(super) fn observe(&mut self, now: Instant, scope: Option<u64>, driver: Option<DriverSample>) {
         self.reconcile(now, scope);
@@ -189,7 +218,7 @@ impl PcHistory {
     // Reconcile and expire on the deliberate click, without another capture.
     pub(super) fn json(&mut self, now: Instant, scope: Option<u64>, driver: Option<DriverSample>) -> Option<String> {
         self.reconcile_for_copy(now, scope, driver);
-        if scope.is_none() || !self.has_samples() { return None; }
+        if (scope.is_none() && !self.frozen()) || !self.has_samples() { return None; }
         let observations = self.samples.iter().map(|sample| {
             let age = now.saturating_duration_since(sample.received).as_millis();
             let path = match sample.path {
@@ -200,22 +229,32 @@ impl PcHistory {
             let rate = sample.publication_rate_millifps.map(|v| v.to_string()).unwrap_or_else(|| "null".into());
             format!("{{\"age_ms\":{age},\"delivery_path\":{path},\"publication_rate_millifps\":{rate}}}")
         }).collect::<Vec<_>>().join(",");
-        Some(format!("{{\"schema_version\":1,\"scope\":\"pc_history\",\"max_window_ms\":60000,\"observations\":[{observations}]}}"))
+        if let Some(code)=self.frozen_failure {
+            let diagnostic=code.map(|c|format!("{{\"id\":{},\"symbol\":\"{}\"}}",c.id(),c.symbol())).unwrap_or_else(||"null".into());
+            Some(format!("{{\"schema_version\":1,\"scope\":\"pc_history_after_confirmed_failure\",\"max_window_ms\":60000,\"terminal_diagnostic\":{diagnostic},\"observations\":[{observations}]}}"))
+        }else{
+            Some(format!("{{\"schema_version\":1,\"scope\":\"pc_history\",\"max_window_ms\":60000,\"observations\":[{observations}]}}"))
+        }
     }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum HistoryAction { None, SetEnabled(bool), Copy }
+pub(super) enum HistoryAction { None, SetEnabled(bool), SetRetainOnFailure(bool), Copy }
 // Rendering does not collect or copy. The caller reconciles current scope and
 // handles these explicit actions, rechecking it before clipboard output.
 pub(super) fn history_controls(ui: &mut egui::Ui, allowed: bool, en: bool, history: &PcHistory) -> HistoryAction {
     let mut selected = history.enabled();
     let changed = ui.add_enabled(allowed, egui::Checkbox::new(&mut selected, Text::DiagnosticHistoryEnable.get(en)))
         .on_hover_text(Text::DiagnosticHistoryHint.get(en)).changed();
-    let copied = ui.add_enabled(allowed && !changed && history.has_samples(),
+    let mut retain=history.retain_on_failure();
+    let retain_changed=ui.add_enabled(allowed && !changed && history.enabled(),egui::Checkbox::new(&mut retain,Text::DiagnosticHistoryRetain.get(en)))
+        .on_hover_text(Text::DiagnosticHistoryRetainHint.get(en)).changed();
+    if history.frozen(){ui.label(Text::DiagnosticHistoryFrozen.get(en));}
+    let copied = ui.add_enabled(allowed && !changed && !retain_changed && history.has_samples(),
         egui::Button::new(Text::DiagnosticHistoryCopy.get(en)))
         .on_hover_text(Text::DiagnosticHistoryHint.get(en)).clicked();
     if changed { HistoryAction::SetEnabled(selected) }
+    else if retain_changed {HistoryAction::SetRetainOnFailure(retain)}
     else if copied { HistoryAction::Copy }
     else { HistoryAction::None }
 }
@@ -347,6 +386,42 @@ mod tests{
         h.observe(at(2600),Some(2),poll(at(2600),NATIVE));assert!(h.has_samples());
         h.set_enabled(false,at(2700));assert!(!h.enabled());assert!(h.samples.is_empty());
         h.observe(at(2800),Some(2),poll(at(2800),NATIVE));assert!(h.json(at(2800),Some(2),None).is_none());
+    }
+
+    #[test]fn separately_enabled_confirmed_failure_retains_only_current_redacted_rows() {
+        use crate::diagnostic::Code;
+        let base=Instant::now();let at=|ms|base+Duration::from_millis(ms);
+        let mut h=PcHistory::default();h.set_enabled(true,base);h.reconcile(base,Some(7));
+        h.observe(at(100),Some(7),poll(at(100),NATIVE));
+        h.freeze_confirmed_failure(at(200),7,None,Some(Code::DeviceRemoved));
+        assert!(!h.has_samples()); // basic PC history never freezes
+        h.reconcile(at(300),Some(7));h.observe(at(400),Some(7),poll(at(400),NATIVE));
+        h.set_retain_on_failure(true,at(500));h.reconcile(at(500),Some(7));
+        assert!(!h.has_samples()); // separate consent discards earlier observations
+        h.observe(at(600),Some(7),poll(at(600),NATIVE));
+        h.observe(at(1600),Some(7),poll(at(1600),NATIVE));
+        h.freeze_confirmed_failure(at(1700),7,None,Some(Code::DeviceRemoved));
+        assert!(h.frozen());
+        h.observe(at(2000),None,poll(at(2000),FALLBACK)); // no new owner/collection
+        let json=h.json(at(2000),None,None).unwrap();
+        assert!(json.contains("\"scope\":\"pc_history_after_confirmed_failure\""));
+        assert!(json.contains("\"terminal_diagnostic\":{\"id\":202,\"symbol\":\"DEVICE_REMOVED\"}"));
+        assert_eq!(json.matches("age_ms").count(),2);
+        assert!(!json.contains("private sentinel")&&!json.contains("192.0.2.3"));
+        assert!(h.json(at(60600),None,None).unwrap().matches("age_ms").count()==1);
+        assert!(h.json(at(61600),None,None).is_none()); // exact original row expiry
+        h.reconcile(at(62000),Some(8));h.observe(at(62100),Some(8),poll(at(62100),NATIVE));
+        h.freeze_confirmed_failure(at(62200),9,None,None);assert!(!h.has_samples()); // wrong revision
+        h.reconcile(at(62300),Some(8));h.observe(at(62400),Some(8),poll(at(62400),NATIVE));
+        h.freeze_confirmed_failure(at(62500),8,poll(at(62500),FALLBACK),None);assert!(!h.has_samples()); // route changed
+        h.reconcile(at(62600),Some(8));h.observe(at(62700),Some(8),poll(at(62700),NATIVE));
+        h.freeze_confirmed_failure(at(62800),8,None,None);assert!(h.frozen());
+        assert!(h.json(at(62799),None,None).is_none()); // rollback retires frozen evidence
+        h.reconcile(at(63000),Some(8));h.observe(at(63100),Some(8),poll(at(63100),NATIVE));
+        h.freeze_confirmed_failure(at(63200),8,None,None);assert!(h.frozen());
+        h.reconcile(at(63300),Some(9));assert!(!h.has_samples()); // new owner
+        h.observe(at(63400),Some(9),poll(at(63400),NATIVE));h.freeze_confirmed_failure(at(63500),9,None,None);assert!(h.frozen());
+        h.set_retain_on_failure(false,at(63600));assert!(!h.has_samples());
     }
 
     #[test]fn history_controls_require_enabled_explicit_clicks() {

@@ -40,6 +40,8 @@ mod appkey_manual;
 mod appkey_advice_ui;
 mod mount_alignment;
 mod mount_alignment_ui;
+mod grip_preview;
+mod grip_preview_ui;
 mod avatar_profile;
 mod fbt_preview;
 mod fbt_desktop;
@@ -1202,6 +1204,7 @@ struct VRFusionApp {
     import_panel: Option<ImportPanel>,
     appkey_advisory: appkey_manual::ManualAdvice,
     mount_alignment: mount_alignment::Draft,
+    grip_preview: grip_preview::Draft,
     config_writer: Option<ConfigWriter>,
     config_retry: [std::cell::Cell<SaveRetry>; 3],
     pending_start_save: Option<(u64, PendingStartSave)>,
@@ -1367,6 +1370,7 @@ impl VRFusionApp {
             profile_work: None, profile_feedback: None, import_panel: None,
             appkey_advisory: Default::default(),
             mount_alignment: Default::default(),
+            grip_preview: Default::default(),
             config_writer,
             config_retry: Default::default(),
             pending_start_save: None,
@@ -1766,6 +1770,8 @@ impl VRFusionApp {
 
     fn queue_start_save(&mut self, codec: &str, bitrate: i32, fps: f64, intent: PendingStartSave) {
         self.retire_audio_clock();
+        self.grip_preview.clear();
+        self.diagnostic_history.reset_scope(Instant::now());
         self.start_profile_unconfirmed=false;
         self.session_outcome=None;
         if let Some(ticket)=self.save_stream_cfg_now(codec,bitrate,fps) {
@@ -1865,6 +1871,7 @@ impl VRFusionApp {
             lock_unpoisoned(&self.state).last_log = Some(Notice::Message(Text::InvalidAddressOrUSBSerial));
             return;
         };
+        self.diagnostic_history.reset_scope(Instant::now());
         self.retire_audio_clock();
         self.profile_session.revoke(); // fence queued commands before publishing target
         {
@@ -1903,6 +1910,7 @@ impl VRFusionApp {
     fn select_discovered_phone(&mut self, phone: &lan_discovery::Phone) {
         if self.selection_locked(&lock_unpoisoned(&self.state), Instant::now()) || !phone.ip.is_private()
             || !self.lan_phones.iter().any(|known| known.ip == phone.ip) { return; }
+        self.diagnostic_history.reset_scope(Instant::now());
         self.retire_audio_clock();
         self.profile_session.revoke(); // fence queued commands before publishing target
         let target = phone.ip.to_string();
@@ -2333,7 +2341,7 @@ impl VRFusionApp {
 
     fn select_tab(&mut self,tab:Tab,pad_current:&mut Option<pad_route::Sample>) {
         if self.tab==Tab::Optics && tab!=Tab::Optics {self.appkey_advisory.clear();self.mount_alignment.clear();}
-        if self.tab==Tab::Controller&&tab!=Tab::Controller {self.cancel_pad_route(pad_current);}
+        if self.tab==Tab::Controller&&tab!=Tab::Controller {self.cancel_pad_route(pad_current);self.grip_preview.clear();}
         if tab!=Tab::Kinect {self.kinect_select.cancel();self.fbt_desktop.cancel();self.historical_audit.clear(false);}
         self.tab=tab;
     }
@@ -3395,6 +3403,11 @@ impl VRFusionApp {
             !self.session_outcome.as_ref().is_some_and(|o|o.operation==Operation::Start&&o.status==SessionStatus::Started){return;}
         let Some((end,code))=self.owned_stages.as_ref().and_then(stage_telemetry::Session::finished)else{return;};
         let outcome=session_control::owned_exit_outcome_with_code(end,code);
+        if outcome.status==SessionStatus::EndedWithError {
+            let (now,revision,driver)={let shared=lock_unpoisoned(&self.state);
+                (Instant::now(),shared.driver_binding_revision,shared.driver_sample)};
+            self.diagnostic_history.freeze_confirmed_failure(now,revision,driver,outcome.diagnostic);
+        }
         if outcome.status!=SessionStatus::OwnerUnobserved{self.session_audio=None;}
         self.retire_audio_clock();
         self.owned_stages=None;self.owned_decoder=None;
@@ -3452,6 +3465,13 @@ impl VRFusionApp {
         !self.phone_session_uncertain(&lock_unpoisoned(&self.state),Instant::now())
     }
 
+    fn grip_preview_allowed(&self,ctx:&egui::Context,closing:bool,update_busy:bool)->bool {
+        if closing||update_busy||self.preview||self.tab!=Tab::Controller||!ctx.input(|i|i.focused)
+            ||self.owned_stages.is_some()||self.update_probe.installing()||self.stick_active()
+            ||self.binding_vr_action.is_some()||self.binding_vr_axis.is_some()||self.pad_map_work.is_some(){return false;}
+        !self.phone_session_uncertain(&lock_unpoisoned(&self.state),Instant::now())
+    }
+
     fn paint(&mut self, ctx: &egui::Context) {
         // A visible, still eligible desktop card must reconcile the proof in every frame.
         let mut desktop_seen=false;
@@ -3465,6 +3485,8 @@ impl VRFusionApp {
         let closing=ctx.input(|i|i.viewport().close_requested());
         let mount_allowed=self.mount_preview_allowed(ctx,closing,false);
         self.mount_alignment.reconcile(mount_allowed);
+        let grip_allowed=self.grip_preview_allowed(ctx,closing,false);
+        self.grip_preview.reconcile(grip_allowed);
         if closing || self.preview || self.tab!=Tab::Dashboard { self.adaptive_advice.hide(); }
         let appkey_allowed=!closing&&!self.preview&&self.tab==Tab::Optics&&ctx.input(|i|i.focused)
             &&self.pending_start_save.is_none()&&self.starting.is_none()&&self.stopping.is_none()
@@ -3698,7 +3720,7 @@ impl VRFusionApp {
         let update_launched=self.update_probe.poll_install_launched();
         let update_busy=self.update_probe.installing()||update_launched;
         self.reconcile_audio_clock(closing,update_busy);
-        if update_busy {self.cancel_stick();self.historical_audit.clear(false);self.historical_audit.purge_text_state(ctx);self.appkey_advisory.clear();self.mount_alignment.clear();}
+        if update_busy {self.cancel_stick();self.historical_audit.clear(false);self.historical_audit.purge_text_state(ctx);self.appkey_advisory.clear();self.mount_alignment.clear();self.grip_preview.clear();}
         if update_launched {ctx.send_viewport_cmd(egui::ViewportCommand::Close);}
         else if update_busy && ctx.input(|i|i.viewport().close_requested()) {
             // Finish or fail the bounded download before exit so its private
@@ -3884,6 +3906,11 @@ impl VRFusionApp {
                     diagnostic_snapshot::HistoryAction::SetEnabled(enabled)=>{
                         let (at,scope,_)=self.pc_history_context();
                         self.diagnostic_history.set_enabled(enabled,at);
+                        self.diagnostic_history.reconcile(at,scope);
+                    }
+                    diagnostic_snapshot::HistoryAction::SetRetainOnFailure(enabled)=>{
+                        let (at,scope,_)=self.pc_history_context();
+                        self.diagnostic_history.set_retain_on_failure(enabled,at);
                         self.diagnostic_history.reconcile(at,scope);
                     }
                     diagnostic_snapshot::HistoryAction::Copy=>{
@@ -4671,6 +4698,11 @@ impl VRFusionApp {
                         // Hold the lock for this whole frame, even when the
                         // diagnostic was discarded or failed during it.
                         let stick_locked=stick_locked_before||self.stick_active();
+                        ui.add_space(10.0);
+                        Self::card(ui,Text::GripPreviewTitle.get(en),|ui|{
+                            let allowed=!stick_locked&&self.grip_preview_allowed(ctx,closing,update_busy);
+                            grip_preview_ui::draw(ui,en,&mut self.grip_preview,allowed);
+                        });
                         ui.add_space(10.0);
                         ui.add_enabled_ui(!stick_locked,|ui|{
                         Self::card(ui, Text::ControllerXInputVirtualVRControllers.get(en), |ui| {
@@ -7512,6 +7544,7 @@ mod tests {
             profile_work: None, profile_feedback: None, import_panel: None,
             appkey_advisory: Default::default(),
             mount_alignment: Default::default(),
+            grip_preview: Default::default(),
             config_writer: None,
             config_retry: Default::default(),
             pending_start_save: None,
@@ -8056,6 +8089,24 @@ mod tests {
         let lost=draw(&mut app,vec![]);assert!(lost.platform_output.copied_text.is_empty());
         assert!(!app.diagnostic_history.has_samples());assert!(app.diagnostic_history.enabled());
         assert_eq!(app.pc_history_scope(0),None);
+        // Confirmed error with separate opt-in preserves only earlier redacted
+        // observations. The same real UI copy path works after owner retirement.
+        let failed_owner=stage_telemetry::Session::default();
+        app.owned_stages=Some(failed_owner.clone());
+        app.session_outcome=Some(Outcome{operation:Operation::Start,status:SessionStatus::Started,detail:String::new(),diagnostic:None});
+        let now=Instant::now();app.diagnostic_history.set_retain_on_failure(true,now);
+        app.diagnostic_history.reconcile(now,Some(0));
+        let received=Instant::now()+Duration::from_millis(2);
+        let sample=DriverSample::parse("GPU_NATIVE_ACTIVE=1;GPU_NATIVE_SCENE_FPS_MILLI=119150;GPU_NATIVE_AGE_MS=0;SECRET=private sentinel",received);
+        app.diagnostic_history.observe(received,Some(0),Some(sample));
+        std::thread::sleep(Duration::from_millis(4));
+        failed_owner.finish_with_diagnostic(stage_telemetry::OwnedExit::Failed,Some(diagnostic::Code::DeviceRemoved));
+        let frozen=draw(&mut app,vec![]);assert!(app.diagnostic_history.frozen());assert!(frozen.platform_output.copied_text.is_empty());
+        let pos=position(&frozen);
+        assert!(draw(&mut app,vec![egui::Event::PointerMoved(pos),click(pos,true)]).platform_output.copied_text.is_empty());
+        let copied=draw(&mut app,vec![click(pos,false)]).platform_output.copied_text;
+        assert!(copied.contains("pc_history_after_confirmed_failure")&&copied.contains("DEVICE_REMOVED"));
+        assert!(!copied.contains("private sentinel"));
         app.preview=true;
         assert!(draw(&mut app,vec![]).platform_output.copied_text.is_empty());
         assert!(!app.diagnostic_history.enabled());assert!(!root.exists());
@@ -8100,6 +8151,21 @@ mod tests {
         app.tab=Tab::Optics;app.mount_alignment.open(true);
         app.mount_alignment.edit(true,-10.0,15.0);app.revoke_optics();
         assert!(!app.mount_alignment.enabled());assert!(app.mount_alignment.geometry().is_none());
+    }
+
+    #[test]
+    fn grip_preview_is_local_to_controller_tab_and_no_owned_session(){
+        let mut app=offline_test_app(Path::new("synthetic-no-writes"));
+        app.tab=Tab::Controller;assert!(app.grip_preview.open(true));
+        let i=grip_preview::Input{offset_cm:[2.,3.,-4.],angle_deg:20.,..Default::default()};
+        assert!(app.grip_preview.edit(true,i));
+        let mut pad=None;app.select_tab(Tab::Dashboard,&mut pad);
+        assert!(!app.grip_preview.enabled());assert_eq!(app.grip_preview.input(),Default::default());
+        app.tab=Tab::Controller;app.preview=false;app.grip_preview.open(true);
+        app.owned_stages=Some(stage_telemetry::Session::default());
+        let ctx=egui::Context::default();let allowed=app.grip_preview_allowed(&ctx,false,false);
+        assert!(!allowed);app.grip_preview.reconcile(allowed);assert!(!app.grip_preview.enabled());
+        assert!(!Path::new("synthetic-no-writes").exists());
     }
 
     #[test]

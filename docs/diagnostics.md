@@ -1375,3 +1375,45 @@ ADB reply still has to meet its request deadline and exact state framing.
 Android release metadata likewise expires from the check start; a delayed
 check or clock regression cannot enable an old installer. These are local
 evidence limits, not guarantees that a remote device remains connected.
+
+H4 offers a separate, off-by-default **Keep history on failure** option
+inside PC history. Once enabled, only observations collected after that
+consent can survive a confirmed error exit of the exact owned launcher.
+The report contains the same redacted PC rows and optional typed error code;
+the original 60-second row lifetimes are not extended. No new observations
+are collected after the exit. A clean or unconfirmed exit, changed route,
+new Start, phone selection, clock regression or opt-out clears the eligible
+history. Copying is still an explicit click. No disk or network destination,
+raw device identities, addresses, transport logs, audio or pixels are kept.
+
+R2 adds an idle-only **Virtual grip preview** card on the Controller tab.
+It shows hand-local translation (combined length at most 15 cm) and a
+single right-handed rotation up to 30° in X/Z, Y/Z and X/Y projections.
+The synthetic forward and up axes are drawn separately, so a roll is
+visible without inventing motion. Left/right are explicit draft labels;
+there is no automatic mirroring, saved profile, live input/pose adjustment
+or throw-velocity prediction. Leaving the tab or losing idle eligibility
+discards the draft. Actual grip/aim calibration remains a hardware gate.
+
+H2 preparation: the phone connection row can show the **buffer** dimensions
+from an actual selected MediaCodec output buffer, after successful Surface
+submission. The read-only metadata query is paced to at most twice per
+second; strict complete crop bounds, current accepted-peer/decoder lifetime,
+original receipt age (<1.5 s) and format/flush invalidation apply. Missing,
+partial or unavailable metadata is omitted rather than replaced by the
+configured size. No pixel readback, scaling change, transport message or
+H2 acceptance is produced. These dimensions do not prove physical display,
+ordinal correlation, encoder readiness or the requested stream geometry.
+
+H2 candidate control framing is a strictly bounded, canonical ASCII record
+codec shared by C++ and Java (`H2V1 OFFER`, `CONFIGURED`, `VISIBLE`, and
+`REVOKE`). The expected attempt/route-generation/epoch/geometry/rate scope
+and nonzero per-connection correlation challenge are provided by the caller,
+not constructed from the received record. The challenge is **not** peer
+authentication. Only an independently verified negotiated channel may use
+these records; never sniff or inject them into legacy Annex-B. `AU` and
+one-use `CHECK` remain local events, not accepted peer messages. Visible
+geometry requires exact complete output/crop fields and a positive admitted
+ordinal. The codec alone issues no permission: the separate ACK state machine,
+same-connection AU framing, trusted owner binding and real decoder output
+correlation are still required before any scaled stream can be enabled.

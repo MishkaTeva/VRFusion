@@ -46,6 +46,7 @@
     <string name="auto_recenter_on">АВТО-ЦЕНТР ПОТОКА: ВКЛ (1.5 сек)</string>
     <string name="auto_recenter_off">АВТО-ЦЕНТР ПОТОКА: ВЫКЛ</string>
     <string name="video_status_codec">%1$s (%2$s)</string>
+    <string name="video_status_submitted_size">%1$s · буфер %2$d×%3$d</string>
     <string name="codec_hevc_long">HEVC (H.265)</string>
     <string name="codec_avc">H.264</string>
     <string name="codec_hevc">HEVC</string>

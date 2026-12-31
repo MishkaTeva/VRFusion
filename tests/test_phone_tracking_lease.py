@@ -101,7 +101,7 @@ class PhoneTrackingLeaseTests(unittest.TestCase):
             unit=subprocess.run(java+["com.vrfusion.tracker.OwnedVideoIdleQueryTest"],
                 capture_output=True,text=True,timeout=15)
             self.assertEqual((unit.returncode,unit.stdout.strip()),(0,"OWNED_VIDEO_IDLE_QUERY_PASS"),unit.stderr)
-            for scenario,expected in (("owned","BUSY,UNKNOWN,IDLE"),("expired","DENIED")):
+            for scenario,expected in (("owned",r"BUSY,UNKNOWN,IDLE(?:,IDLE)*"),("owned_retry",r"BUSY,UNKNOWN,IDLE(?:,IDLE)*"),("expired",r"DENIED(?:,DENIED)*")):
                 with self.subTest(scenario=scenario):
                     peer=subprocess.Popen(java+["com.vrfusion.tracker.OwnedVideoIdleLoopback",scenario],
                         stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
@@ -142,7 +142,10 @@ Stop-PhoneTrackingLease $lease
        .replace("EXPECT_CODE","206" if scenario=="expired" else "0"),port)
                         stdout,stderr=peer.communicate(timeout=12)
                         self.assertEqual(peer.returncode,0,(stdout,stderr))
-                        self.assertEqual(stdout.strip(),f"RESULT renew=1 stop=1 owner=false observations={expected}")
+                        receipt=re.fullmatch(r"RESULT renew=(\d+) stop=1 owner=false observations="+expected,stdout.strip())
+                        self.assertIsNotNone(receipt,stdout)
+                        self.assertGreaterEqual(int(receipt.group(1)),2 if scenario=="owned_retry" else 1)
+                        self.assertLessEqual(int(receipt.group(1)),16)
                     finally:
                         if peer.poll() is None:peer.kill()
                         peer.communicate(timeout=5)

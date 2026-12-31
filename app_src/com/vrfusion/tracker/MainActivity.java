@@ -1712,7 +1712,12 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
                     ? text(R.string.codec_hevc) : text(R.string.codec_avc));
         }
         int color = quarantined ? 0xffff8a7a : submitted ? 0xff77e4b5 : 0xffffcc78;
-        setTextIfChanged(connectionStatus, status);
+        // Local panel only: dimensions read from the exact selected/issued
+        // output buffer. Do not treat this as physical display or H2 ACK.
+        DecoderSurfaceGeometry.Size geometry=!quarantined&&submitted
+                ?worker.submittedGeometry(SystemClock.elapsedRealtime()):null;
+        String panelStatus=geometry==null?status:text(R.string.video_status_submitted_size,status,geometry.width,geometry.height);
+        setTextIfChanged(connectionStatus, panelStatus);
         if (connectionStatus != null) connectionStatus.setTextColor(color);
         if (SystemClock.elapsedRealtime() < noticeUntil) return;
         setTextIfChanged(leftEyeStatus, status);

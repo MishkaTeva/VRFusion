@@ -46,6 +46,7 @@
     <string name="auto_recenter_on">VIDEO AUTO-RECENTER: ON (1.5 s)</string>
     <string name="auto_recenter_off">VIDEO AUTO-RECENTER: OFF</string>
     <string name="video_status_codec">%1$s (%2$s)</string>
+    <string name="video_status_submitted_size">%1$s · buffer %2$d×%3$d</string>
     <string name="codec_hevc_long">HEVC (H.265)</string>
     <string name="codec_avc">H.264</string>
     <string name="codec_hevc">HEVC</string>

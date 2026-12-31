@@ -46,6 +46,7 @@ final class VideoWorker extends VideoSession {
     private boolean peerHdr10Plus; // decoder-thread snapshot per TCP peer
     private VideoPreference peerPreference;
     private volatile PeerOutput peerOutput;
+    private volatile DecoderSurfaceGeometry.Window surfaceGeometry;
     private static final java.util.concurrent.atomic.AtomicLong STATS_GENERATION=new java.util.concurrent.atomic.AtomicLong();
     private static final class StatsPeer {
         final long id;
@@ -255,6 +256,9 @@ final class VideoWorker extends VideoSession {
 
     @Override boolean newPeerPreferenceChanged() {
         peerPreference = MainActivity.videoPreference();
+        DecoderSurfaceGeometry.Window previous=surfaceGeometry;
+        if(previous!=null)previous.retire();
+        surfaceGeometry=null;
         peerOutput = new PeerOutput(connectedPeer);
         boolean next = peerPreference.hdr10Plus;
         DolbyP81Config dovi = peerPreference.dovi;
@@ -300,6 +304,18 @@ final class VideoWorker extends VideoSession {
     }
 
     boolean isCurrentPeer(long peer) { return peer != 0L && currentPeerId() == peer; }
+
+    /** A local diagnostic for an exact currently accepted peer, never a
+     * capability or decoder ACK sent to a different transport. */
+    DecoderSurfaceGeometry.Size submittedGeometry(long now){
+        DecoderSurfaceGeometry.Window window=surfaceGeometry;
+        PeerOutput output=peerOutput;Object accepted=acceptedPeerLifetime;
+        long peer=currentPeerId();
+        if(stopped()||peer==0||window==null||!window.matches(output,accepted))return null;
+        DecoderSurfaceGeometry.Size size=window.current(now);
+        return surfaceGeometry==window&&peerOutput==output&&acceptedPeerLifetime==accepted
+                &&isCurrentPeer(peer)&&!stopped()?size:null;
+    }
 
     @Override Decoder openDecoder(String mime) throws Exception {
         if (stopped() || !surface.isValid()) return null;
@@ -467,6 +483,7 @@ final class VideoWorker extends VideoSession {
         private StatsPeer diagnosticPeer;
         private DecoderActivity.Window diagnostic;
         private boolean diagnosticAttached;
+        private DecoderSurfaceGeometry.Window geometryWindow;
         private final boolean hevc;
         private final HevcAccessUnit legacyAu;
         private final Hdr10PlusFrameTracker hdrFrameTracker;
@@ -506,6 +523,7 @@ final class VideoWorker extends VideoSession {
             this.dolby = dolby;
             this.completeHevcAu = completeHevcAu;
             attachDiagnosticWindow();
+            attachGeometryWindow();
             this.outputPollMillis = VideoSession.outputPollMillis(refresh);
             hdrFrameTracker = explicitHdrPlus ? new Hdr10PlusFrameTracker() : null;
             auRecovery = completeHevcAu ? new HevcAccessUnit.Recovery() : null;
@@ -587,6 +605,24 @@ final class VideoWorker extends VideoSession {
 
         @Override public void onPeerConnected() {
             attachDiagnosticWindow();
+            attachGeometryWindow();
+        }
+
+        private void attachGeometryWindow(){
+            PeerOutput output=peerOutput;Object accepted=acceptedPeerLifetime;
+            long peer=currentPeerId();
+            if(stopped()||peer==0||output==null||accepted==null)return;
+            if(geometryWindow!=null&&geometryWindow.matches(output,accepted))return;
+            if(geometryWindow!=null)geometryWindow.retire();
+            DecoderSurfaceGeometry.Window fresh=new DecoderSurfaceGeometry.Window(output,accepted);
+            if(!stopped()&&peerOutput==output&&acceptedPeerLifetime==accepted&&isCurrentPeer(peer)){
+                geometryWindow=fresh;surfaceGeometry=fresh;
+            }
+        }
+
+        private boolean currentGeometry(DecoderSurfaceGeometry.Window window){
+            return window!=null&&window==surfaceGeometry&&window==geometryWindow
+                    &&window.matches(peerOutput,acceptedPeerLifetime)&&currentPeerId()!=0&&!stopped();
         }
 
         private void attachDiagnosticWindow() {
@@ -633,6 +669,7 @@ final class VideoWorker extends VideoSession {
             if (flush && !stopped()) {
                 DecoderActivity.Window w = attachedDiagnostic();
                 if (w != null) w.invalidate();
+                if(geometryWindow!=null)geometryWindow.invalidate();
                 codec.flush();
                 if (hdrFrameTracker != null) hdrFrameTracker.clear();
             }
@@ -853,6 +890,7 @@ final class VideoWorker extends VideoSession {
             boolean staticChanged = formatSignature.changed(staticFormatValues,
                     formatBuffer(format, MediaFormat.KEY_HDR_STATIC_INFO));
             if (!staticChanged) return;
+            if(geometryWindow!=null)geometryWindow.invalidate();
             formatStaticChanges++;
             Log.i(TAG, "MediaCodec Decoder Output Format: " + format);
             int width = staticFormatValues[0], height = staticFormatValues[1];
@@ -885,10 +923,32 @@ final class VideoWorker extends VideoSession {
                 hdrOutputFramesUntilProbe = 119;
                 probeHdrOutput(id);
             }
+            // Read the exact chosen buffer, never the global format of the
+            // last dequeued output. Throttle metadata to at most 2 Hz.
+            DecoderSurfaceGeometry.Window geometry=geometryWindow;
+            DecoderSurfaceGeometry.Window.Probe geometryProbe=null;
+            DecoderSurfaceGeometry.Size size=null;
+            if(render&&currentGeometry(geometry)){
+                geometryProbe=geometry.begin(SystemClock.elapsedRealtime());
+                if(geometryProbe!=null)try{
+                    final MediaFormat actual=codec.getOutputFormat(id);
+                    size=DecoderSurfaceGeometry.read(new DecoderSurfaceGeometry.Keys(){
+                        public boolean contains(String key){return actual.containsKey(key);}
+                        public int integer(String key){return actual.getInteger(key);}
+                    });
+                }catch(RuntimeException unavailable){/* Unknown, no fallback geometry. */}
+            }
             // Native metadata may have blocked whilst Stop or peer retirement won.
             // Release every acquired buffer, but never start another stale render.
             render = render && !stopped() && canRender() && !stopped();
-            codec.releaseOutputBuffer(id, render);
+            boolean submittedGeometry=false;
+            try{
+                codec.releaseOutputBuffer(id, render);
+                submittedGeometry=render;
+            }finally{
+                if(geometryProbe!=null)geometry.complete(geometryProbe,SystemClock.elapsedRealtime(),
+                        submittedGeometry&&currentGeometry(geometry)?size:null);
+            }
             if (render) renderedOutputThisDrain = true;
         }
 
@@ -911,6 +971,11 @@ final class VideoWorker extends VideoSession {
         }
 
         @Override public void close() {
+            if(geometryWindow!=null){
+                geometryWindow.retire();
+                if(surfaceGeometry==geometryWindow)surfaceGeometry=null;
+                geometryWindow=null;
+            }
             if (startup != null) { startup.cancel(); startup = null; }
             DecoderActivity.Window window = diagnostic;
             if (window != null) {
