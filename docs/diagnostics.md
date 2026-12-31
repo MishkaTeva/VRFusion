@@ -1495,3 +1495,71 @@ residual ≤0.005. Refusal contains no coefficients. UI reports one selected
 channel only; it does not apply or save optical distortion, change HDR,
 infer another eye/channel, or verify physical lens accuracy. Both manual
 text editors clear on consumption, loss of eligibility, or closure.
+
+H2 now also has a dedicated Java TLS channel implementation exercised with
+real mutual TLS on host loopback sockets. An externally verified selected
+owner must provide the exact fresh scope, challenge, local identity and
+both SHA-256 leaf certificate pins before opening its connected socket. A
+fresh context and single-use attempt restrict TLS to 1.2/1.3 and ECDHE/AEAD
+or TLS 1.3 AEAD suites; mutual certificate possession, role/usage, validity,
+self-signed leaf and exact local/peer pins are checked, with no public trust
+store fallback or identity supplied by an incoming record. On the encrypted
+stream, PC sends one scoped OFFER, waits for CONFIGURED, and sends complete
+H2A1 frames; phone sends scoped CONFIGURED/VISIBLE/REVOKE. Initial admission
+is limited to eight frames, and phone VISIBLE needs its exact one-use
+successful rendered PTS release. Record reads have a local two-second
+deadline; malformed records, pin mismatch, repeated attempts and observed
+owner retirement close the channel. The external coordinator must still
+own and close the socket on route/handshake expiry and enforce the separate
+ACK model's tighter lease. This host test exercises actual TLS; its decoder
+callback is synthetic. No production listener, complete selected ADB pin-exchange,
+native Schannel client, MediaCodec wiring, screen output proof or downscale
+activation has been added. The default legacy stream remains unchanged.
+
+The Windows-side in-process candidate is now a static Rustls/ring library
+with an ephemeral rcgen P-256 identity. Its FFI accepts an already-owned byte
+stream and exact selected public leaf/pin, transfers and closes only that
+stream, delegates certificate/handshake validation to WebPKI/Rustls, and
+does not use a system certificate store, private-key file, resumption, or
+early data. Windows MSVC links with the matching static CRT. Host tests use
+real Rustls-to-JSSE mutual TLS, including the C++ native H2V1/H2A1 framing
+through the static ABI. The tested decoder is synthetic and the coordinator,
+complete ADB public-pin exchange, production native consumer and MediaCodec remain
+unwired. This does not enable video scaling. See
+[`tools/h2_tls`](../tools/h2_tls/README.md) for the candidate build and its
+external ownership/deadline contract.
+
+Android settings now expose an explicit H2 public-certificate preview. The
+operator enters the exact 64-character lowercase SHA-256 leaf fingerprint
+from the selected PC and grants a single 30-second rendezvous. No saved
+preference allows this automatically. Closing settings, editing the pin or
+route, replacing the Activity, screen-off, focus loss and backgrounding
+cancel the current gesture. The only provider operation is
+`prepare_h2_v1` on `content://com.vrfusion.tracker.h2pairing` with that exact
+public fingerprint as its argument and no extras. The incoming Binder UID
+must be Android shell (2000), not root, system, or another app; the manifest
+also restricts the provider with DUMP, and neither URI file access nor query
+is implemented. The phone must be interactive and unlocked. A call cannot
+arm itself or reuse a successful/failed in-flight claim. An app-owned
+AndroidKeyStore P-256 signing key is not exportable; the generated
+self-signed leaf must verify, and only its bounded public DER hex and
+SHA-256 are returned. The exact ephemeral alias is retired at cancellation
+or expiry; abandoned aliases in the dedicated namespace are swept on the
+next explicit preparation after process death. The service does not start,
+listen, or configure a decoder here. The pure ownership gate and SDK build
+are checked offline; actual phone KeyStore, Binder and selected ADB
+interoperability still require device verification before production enablement.
+
+The PC selected-USB pairing example consumes a fresh in-memory Rustls
+identity, permits only one fixed synthetic provider-call request, validates
+the exact bounded public certificate reply and checks the independently
+supplied selected owner generation before and after the call. It rejects
+ambiguous selection and same-serial replacement; live ADB transport
+ownership and the real Android Bundle serialization remain unverified.
+
+Native J2 teardown also rechecks the owned D3D device immediately before
+each NVENC event removal, bitstream release and registered-resource removal.
+Once device loss is observed, remaining per-resource calls are skipped and
+the single encoder-destroy path remains. CPU replay covers removal during
+each of four cleanup stages and distinguishes known loss reasons from an
+unknown HRESULT. It does not claim a tested real GPU reset.

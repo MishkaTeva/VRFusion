@@ -297,4 +297,14 @@
     <string name="imu_priority_armed">Armed for the exact current address. Close settings and press Start within 30 seconds; changes or backgrounding revoke it.</string>
     <string name="imu_priority_local_match">Local socket readback matched the requested class; actual network behavior is unverified.</string>
     <string name="imu_priority_unknown">Local socket priority could not be confirmed; tracking uses the existing best-effort route.</string>
+    <string name="h2_pairing_title">H2 encrypted pairing preview</string>
+    <string name="h2_pairing_help">Enter the exact SHA-256 fingerprint displayed by the selected PC. Allow one certificate exchange through authorized ADB for 30 seconds; this does not enable video scaling or start tracking. Closing settings or backgrounding cancels it.</string>
+    <string name="h2_pairing_pin">64 lowercase hexadecimal characters</string>
+    <string name="h2_pairing_arm">Allow one public certificate exchange</string>
+    <string name="h2_pairing_cancel">Cancel H2 pairing</string>
+    <string name="h2_pairing_off">Pairing off.</string>
+    <string name="h2_pairing_invalid">Not armed: check the exact PC fingerprint.</string>
+    <string name="h2_pairing_armed">One exchange permitted for up to 30 seconds. Keep settings open; no video stream started.</string>
+    <string name="h2_pairing_preparing">Preparing one local certificate.</string>
+    <string name="h2_pairing_exchanged">Public certificate prepared. Tracking and video remain unchanged.</string>
 </resources>

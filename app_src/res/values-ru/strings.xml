@@ -297,4 +297,14 @@
     <string name="imu_priority_armed">Запрос привязан к текущему адресу. Закрой настройки и нажми «Старт» в течение 30 секунд; смена адреса или уход в фон отменяет его.</string>
     <string name="imu_priority_local_match">Локальный класс сокета совпал с запросом; реальное поведение сети не проверено.</string>
     <string name="imu_priority_unknown">Локальный приоритет не подтверждён; продолжается обычная доставка без гарантий.</string>
+    <string name="h2_pairing_title">Пробное защищённое сопряжение H2</string>
+    <string name="h2_pairing_help">Введи точный отпечаток SHA-256, показанный выбранным ПК. Разреши один обмен сертификатами через авторизованный ADB на 30 секунд. Масштабирование видео и трекинг не запускаются. Закрытие настроек или уход в фон отменяет разрешение.</string>
+    <string name="h2_pairing_pin">64 строчных шестнадцатеричных символа</string>
+    <string name="h2_pairing_arm">Разрешить один обмен сертификатами</string>
+    <string name="h2_pairing_cancel">Отменить сопряжение H2</string>
+    <string name="h2_pairing_off">Сопряжение выключено.</string>
+    <string name="h2_pairing_invalid">Не разрешено: проверь точный отпечаток ПК.</string>
+    <string name="h2_pairing_armed">Один обмен разрешён на 30 секунд. Не закрывай настройки. Видеопоток не запущен.</string>
+    <string name="h2_pairing_preparing">Подготовка одного локального сертификата.</string>
+    <string name="h2_pairing_exchanged">Публичный сертификат подготовлен. Трекинг и видео без изменений.</string>
 </resources>

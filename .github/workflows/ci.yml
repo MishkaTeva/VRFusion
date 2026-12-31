@@ -297,6 +297,21 @@ jobs:
     - name: Test Rust Control Center
       run: cargo test --locked --manifest-path vrfusion_ui/Cargo.toml
 
+    - name: Test static native H2 TLS against Java on loopback
+      timeout-minutes: 4
+      shell: cmd
+      run: |
+        for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do call "%%i\VC\Auxiliary\Build\vcvars64.bat"
+        where cl.exe >nul || exit /b 1
+        set "RUSTFLAGS=-C target-feature=+crt-static"
+        cargo build --release --locked --manifest-path tools/h2_tls/Cargo.toml --target-dir "%RUNNER_TEMP%\h2-tls-rust" --lib || exit /b 1
+        cl /nologo /std:c++17 /EHsc /utf-8 /W4 /WX /O2 /MT /Fo:"%RUNNER_TEMP%\h2-tls-native.obj" /Fe:"%RUNNER_TEMP%\h2-tls-native.exe" tools\native_nvenc\test_h2_tls_native.cpp /link /WX "%RUNNER_TEMP%\h2-tls-rust\release\vrfusion_h2_tls.lib" bcrypt.lib advapi32.lib kernel32.lib ntdll.lib userenv.lib ws2_32.lib dbghelp.lib || exit /b 1
+        mkdir "%RUNNER_TEMP%\h2-tls-classes"
+        javac --release 8 -d "%RUNNER_TEMP%\h2-tls-classes" app_src\com\vrfusion\tracker\H2DecoderAck.java app_src\com\vrfusion\tracker\H2Wire.java app_src\com\vrfusion\tracker\H2AuFrame.java app_src\com\vrfusion\tracker\H2TlsChannel.java tests\android\H2TlsChannelTest.java || exit /b 1
+        python -B tests/test_h2_rust_java_tls.py --client "%RUNNER_TEMP%\h2-tls-native.exe" --classes "%RUNNER_TEMP%\h2-tls-classes" || exit /b 1
+        cargo build --release --locked --manifest-path tools/h2_tls/Cargo.toml --target-dir "%RUNNER_TEMP%\h2-tls-rust" --example selected_pairing || exit /b 1
+        python -B tests/test_h2_selected_pairing.py --client "%RUNNER_TEMP%\h2-tls-rust\release\examples\selected_pairing.exe" || exit /b 1
+
     - name: Test experimental Dolby metadata ABI without GPU
       run: cargo test --locked --manifest-path tools/dolby_vision/Cargo.toml --lib
 
@@ -550,6 +565,8 @@ jobs:
           app_src/com/vrfusion/tracker/H2DecoderAck.java \
           app_src/com/vrfusion/tracker/H2Wire.java \
           app_src/com/vrfusion/tracker/H2AuFrame.java \
+          app_src/com/vrfusion/tracker/H2TlsChannel.java \
+          app_src/com/vrfusion/tracker/H2PairingGate.java \
           app_src/com/vrfusion/tracker/GyroFreshness.java \
           app_src/com/vrfusion/tracker/GyroRestDiagnostic.java \
           app_src/com/vrfusion/tracker/VsyncCallbackSample.java \
@@ -607,6 +624,13 @@ jobs:
         java -cp "$classes" com.vrfusion.tracker.H2DecoderAckTest
         java -cp "$classes" com.vrfusion.tracker.H2WireTest
         java -cp "$classes" com.vrfusion.tracker.H2AuFrameTest
+        java -cp "$classes" com.vrfusion.tracker.H2TlsChannelTest
+        java -cp "$classes" com.vrfusion.tracker.H2PairingGateTest
+        cargo test --release --locked --manifest-path tools/h2_tls/Cargo.toml --target-dir "$RUNNER_TEMP/h2-tls-rust"
+        cargo build --release --locked --manifest-path tools/h2_tls/Cargo.toml --target-dir "$RUNNER_TEMP/h2-tls-rust" --example java_interop
+        python -B tests/test_h2_rust_java_tls.py --client "$RUNNER_TEMP/h2-tls-rust/release/examples/java_interop" --classes "$classes"
+        cargo build --release --locked --manifest-path tools/h2_tls/Cargo.toml --target-dir "$RUNNER_TEMP/h2-tls-rust" --example selected_pairing
+        python -B tests/test_h2_selected_pairing.py --client "$RUNNER_TEMP/h2-tls-rust/release/examples/selected_pairing"
         java -cp "$classes" com.vrfusion.tracker.GyroFreshnessTest
         java -cp "$classes" com.vrfusion.tracker.GyroRestDiagnosticTest
         java -cp "$classes" com.vrfusion.tracker.VsyncCallbackSampleTest

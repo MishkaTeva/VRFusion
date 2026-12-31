@@ -126,6 +126,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     private EditText ipInput;
     private final Object imuPriorityOwner=new Object();
     private void cancelImuPriorityConsent(){ImuTrafficPriority.LOCAL_CONSENT.cancel(imuPriorityOwner);}
+    private final Object h2PairingOwner=new Object();
+    private void cancelH2Pairing(){H2AndroidPairing.cancel(h2PairingOwner);}
     private Button startBtn;
     private ButtonAction startButtonAction;
     private Button centerBtn;
@@ -300,6 +302,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
 
     private void buildStereoVRUI() {
         cancelImuPriorityConsent();
+        cancelH2Pairing();
         retireCableTurn();
         wakeStillnessDimmer();
         clearVideoOutputNotice();
@@ -611,7 +614,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         ipInput.setText(getSharedPreferences("vr_settings", MODE_PRIVATE).getString("ui_pc_draft", ""));
         ipInput.addTextChangedListener(new android.text.TextWatcher(){
             public void beforeTextChanged(CharSequence s,int start,int count,int after){}
-            public void onTextChanged(CharSequence s,int start,int before,int count){cancelImuPriorityConsent();}
+            public void onTextChanged(CharSequence s,int start,int before,int count){cancelImuPriorityConsent();cancelH2Pairing();}
             public void afterTextChanged(android.text.Editable s){}
         });
         ipInput.setHint(text(R.string.ui_pc_address));
@@ -914,6 +917,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         cancelGyroRestDiagnostic();
         cancelLocalProximityDiagnostic();
         Intent intent = new Intent(this, VRFusionService.class);
+        cancelH2Pairing();
         if (action == ButtonAction.STOP) {
             cancelImuPriorityConsent();
             intent.setAction(VRFusionService.ACTION_STOP);
@@ -1488,6 +1492,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         if(!isAlive(activity))return;
         if(!interactive){
             activity.cancelImuPriorityConsent();
+            activity.cancelH2Pairing();
             activity.videoDisplayInteractive=false;
             activity.stopVideoReceiver();
         } else {
@@ -2181,12 +2186,14 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             if (!hasFocus && settingsDialog == dialog && settingsPanel == panel)
                 cancelLocalProximityDiagnostic();
             if (!hasFocus && settingsDialog == dialog && settingsPanel == panel) {
+                cancelH2Pairing();
                 cancelLocalCodecAdvertisement();
                 cancelGyroRestDiagnostic();
             }
         };
         host.getViewTreeObserver().addOnWindowFocusChangeListener(gyroFocus);
         dialog.setOnDismissListener(d -> {
+            if(settingsDialog==dialog&&settingsPanel==panel)cancelH2Pairing();
             panel.clearCodecAdvertisementView();
             panel.clearCodecDoctorView();
             panel.clearCalibrationPreviews();
@@ -2542,6 +2549,42 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
                 else ImuTrafficPriority.LOCAL_CONSENT.arm(imuPriorityOwner,destination,now);
                 reconcileImuPriority();
             });
+
+            addSection(controls,R.string.h2_pairing_title);
+            addHint(controls,R.string.h2_pairing_help);
+            EditText h2Pin=new EditText(MainActivity.this);
+            h2Pin.setSingleLine(true);h2Pin.setSaveEnabled(false);
+            h2Pin.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+            h2Pin.setHint(text(R.string.h2_pairing_pin));
+            // Preserve an excess character so malformed paste is rejected, not silently truncated to a valid pin.
+            h2Pin.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(65)});
+            controls.addView(h2Pin,new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,ViewGroup.LayoutParams.WRAP_CONTENT));
+            Button armH2=createStyledButton(text(R.string.h2_pairing_arm),UI_CARD);
+            Button cancelH2=createStyledButton(text(R.string.h2_pairing_cancel),UI_CARD);
+            TextView pairReport=label(text(R.string.h2_pairing_off),12,UI_MUTED,false);
+            final Object[] reportEpoch={null};
+            controls.addView(armH2);controls.addView(cancelH2);controls.addView(pairReport);
+            h2Pin.addTextChangedListener(new android.text.TextWatcher(){
+                public void beforeTextChanged(CharSequence s,int start,int count,int after){}
+                public void onTextChanged(CharSequence s,int start,int before,int count){cancelH2Pairing();reportEpoch[0]=null;pairReport.setText(text(R.string.h2_pairing_off));}
+                public void afterTextChanged(android.text.Editable value){}
+            });
+            armH2.setOnClickListener(v->{
+                Window window=dialog.getWindow();
+                if(!isAlive(MainActivity.this)||!videoResumed||activeMainActivity!=MainActivity.this||settingsPanel!=this||settingsDialog!=dialog||!dialog.isShowing()||window==null||!window.getDecorView().hasWindowFocus()||!armH2.isShown()||!proximityInteractiveUnlocked()||VRFusionService.trackingBusy()||VIDEO_REQUESTS.buttonAction(VRFusionService.isServiceActive)!=ButtonAction.START||UPDATES.busy())return;
+                String pin=h2Pin.getText().toString();
+                if(!H2AndroidPairing.arm(h2PairingOwner,pin)){reportEpoch[0]=null;pairReport.setText(text(R.string.h2_pairing_invalid));return;}
+                pairReport.setText(text(R.string.h2_pairing_armed));
+                // Do not let an earlier timer overwrite a subsequent state.
+                Object epoch=new Object();reportEpoch[0]=epoch;
+                pairReport.postDelayed(new Runnable(){public void run(){
+                    if(reportEpoch[0]!=epoch||settingsPanel!=SettingsPanel.this||settingsDialog!=dialog||!dialog.isShowing())return;
+                    H2PairingGate.Status status=H2AndroidPairing.status(h2PairingOwner);
+                    int message=status==H2PairingGate.Status.WAITING?R.string.h2_pairing_armed:status==H2PairingGate.Status.PREPARING?R.string.h2_pairing_preparing:status==H2PairingGate.Status.EXCHANGED?R.string.h2_pairing_exchanged:R.string.h2_pairing_off;
+                    pairReport.setText(text(message));if(status!=H2PairingGate.Status.OFF)pairReport.postDelayed(this,500L);
+                }},500L);
+            });
+            cancelH2.setOnClickListener(v->{cancelH2Pairing();reportEpoch[0]=null;pairReport.setText(text(R.string.h2_pairing_off));});
 
             addSection(controls, R.string.cable_turn_title);
             cableZero=createStyledButton(text(R.string.cable_turn_zero),UI_CARD);
@@ -3784,6 +3827,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         MainActivity previous = activeMainActivity;
         if (previous != null && previous != this) {
             previous.cancelImuPriorityConsent();
+            previous.cancelH2Pairing();
             previous.retireCableTurn();
             previous.clearStillnessDimmer();
             previous.clearVideoOutputNotice();
@@ -3825,6 +3869,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     @Override
     protected void onStop() {
         cancelImuPriorityConsent();
+        cancelH2Pairing();
         videoResumed=false;
         if(videoWorker!=null)stopVideoReceiver();
         if(settingsPanel!=null){settingsPanel.clearPowerDecoderObservation();settingsPanel.clearPowerDisplayObservation();}
@@ -3880,6 +3925,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     @Override
     protected void onPause() {
         cancelImuPriorityConsent();
+        cancelH2Pairing();
         if(settingsPanel!=null){settingsPanel.clearPowerDecoderObservation();settingsPanel.clearPowerDisplayObservation();}
         videoResumed = false;
         setKeepScreenAwake(false);
@@ -3909,6 +3955,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     @Override
     protected void onDestroy() {
         cancelImuPriorityConsent();
+        cancelH2Pairing();
         if(settingsPanel!=null)settingsPanel.clearPowerDisplayObservation();
         setKeepScreenAwake(false);
         retireCableTurn();

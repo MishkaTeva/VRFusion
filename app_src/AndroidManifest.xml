@@ -52,5 +52,11 @@
             android:authorities="com.vrfusion.tracker.updates"
             android:exported="false"
             android:grantUriPermissions="true" />
+        <provider
+            android:name=".H2PairingProvider"
+            android:authorities="com.vrfusion.tracker.h2pairing"
+            android:exported="true"
+            android:grantUriPermissions="false"
+            android:permission="android.permission.DUMP" />
     </application>
 </manifest>

@@ -30,25 +30,38 @@ NativePowerObservation CheckNativePowerFence(bool stable) {
 }
 }
 struct Device {
- HRESULT reason=S_OK,lateReason=S_OK; unsigned queries=0,after=0;
- HRESULT GetDeviceRemovedReason(){++queries;return after&&queries>=after?lateReason:reason;}
+ HRESULT reason=S_OK;
+ HRESULT GetDeviceRemovedReason(){return reason;}
 };
 struct Key { unsigned returned=0; HRESULT ReleaseSync(int){++returned;return S_OK;} };
 struct SlotIn { bool held=true,inFlight=false; void* mapped=nullptr; int reg=1; Key* key=nullptr; };
 struct Api {
+ enum class Step { None, Unmap, Output, Eos, Bitstream, FirstResource };
+ Device* device;
+ Step loseAt=Step::None;
+ HRESULT lateReason=0x887A0007u;
+ int finish(Step step){
+  if(loseAt==step)device->reason=lateReason;
+  return NV_ENC_SUCCESS; // removal can be observable even after a successful call
+ }
  unsigned unlock=0,unmap=0,unregisterEvent=0,destroyBitstream=0,unregisterResource=0,destroy=0;
  int nvEncUnlockBitstream(int,int){++unlock;return 0;}
- int nvEncUnmapInputResource(int,void*){++unmap;return 0;}
- int nvEncUnregisterAsyncEvent(int,NV_ENC_EVENT_PARAMS*){++unregisterEvent;return 0;}
- int nvEncDestroyBitstreamBuffer(int,int){++destroyBitstream;return 0;}
- int nvEncUnregisterResource(int,int){++unregisterResource;return 0;}
+ int nvEncUnmapInputResource(int,void*){++unmap;return finish(Step::Unmap);}
+ int nvEncUnregisterAsyncEvent(int,NV_ENC_EVENT_PARAMS* ev){
+  ++unregisterEvent;return finish(ev->completionEvent==1?Step::Output:Step::Eos);
+ }
+ int nvEncDestroyBitstreamBuffer(int,int){++destroyBitstream;return finish(Step::Bitstream);}
+ int nvEncUnregisterResource(int,int reg){
+  ++unregisterResource;return reg==1?finish(Step::FirstResource):NV_ENC_SUCCESS;
+ }
  int nvEncDestroyEncoder(int){++destroy;return 0;}
 };
 void hrFailure(HRESULT,const char*){throw std::runtime_error("release failed");}
 struct Consumer {
- Device owned; Device* device=&owned; Key key; SlotIn slots[1]={{true,false,nullptr,1,&key}};
+ Device owned; Device* device=&owned; Key key;
+ SlotIn slots[2]={{true,false,nullptr,1,&key},{false,false,nullptr,2,nullptr}};
  bool abandoned=false,locked=true,powerFence=true,eventRegistered=true,eosRegistered=true;
- int enc=1,bitstream=1,event=1,eos=2; Api api;
+ int enc=1,bitstream=1,event=1,eos=2; Api api{&owned};
  void checkPowerFence(){}
 '''
 
@@ -70,13 +83,29 @@ int main(){
   Consumer c;c.owned.reason=reason;c.release(c.slots[0]);assert(!c.abandoned&&c.key.returned==1);
   Consumer cleanup;cleanup.owned.reason=reason;cleanup.slots[0].mapped=&cleanup;cleanup.cleanup();
   assert(!cleanup.abandoned&&cleanup.key.returned==1&&cleanup.api.unlock==1&&cleanup.api.unmap==1);
-  assert(cleanup.api.unregisterEvent==2&&cleanup.api.unregisterResource==1&&cleanup.api.destroy==1);
+  assert(cleanup.api.unregisterEvent==2&&cleanup.api.unregisterResource==2&&cleanup.api.destroy==1);
  }
  Consumer inflight;inflight.slots[0].inFlight=true;inflight.cleanup();
  assert(inflight.abandoned&&inflight.key.returned==0&&inflight.api.destroy==1);
- Consumer late;late.owned.lateReason=0x887A0007u;late.owned.after=3;late.slots[0].mapped=&late;late.cleanup();
+ Consumer late;late.api.loseAt=Api::Step::Unmap;late.slots[0].mapped=&late;late.cleanup();
  assert(late.abandoned&&late.key.returned==0&&late.api.unlock==1&&late.api.unmap==1);
  assert(late.api.unregisterEvent==0&&late.api.unregisterResource==0&&late.api.destroy==1);
+ using Step=Api::Step;
+ for(auto step:{Step::Output,Step::Eos,Step::Bitstream,Step::FirstResource}){
+  for(uint32_t reason:{0x887A0005u,0x887A0006u,0x887A0007u,0x80004005u}){
+   Consumer c;c.api.loseAt=step;c.api.lateReason=reason;c.cleanup();
+   const auto& api=c.api;
+   const bool lost=reason!=0x80004005u;
+   if(c.abandoned!=lost || c.key.returned!=1 || api.destroy!=1 ||
+      api.unregisterEvent!=(lost && step==Step::Output?1u:2u) ||
+      api.destroyBitstream!=(lost && (step==Step::Output||step==Step::Eos)?0u:1u) ||
+      api.unregisterResource!=(!lost?2u:step==Step::FirstResource?1u:0u)){
+    std::cerr<<"late loss at step "<<static_cast<int>(step)<<": events="<<api.unregisterEvent
+             <<" bitstream="<<api.destroyBitstream<<" resources="<<api.unregisterResource<<"\n";
+    return 2;
+   }
+  }
+ }
 }
 '''
 

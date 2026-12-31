@@ -449,7 +449,20 @@ struct Consumer{
     if(sl.held){if(observeOwnedDeviceLoss()||!vrfusion_native::MayReturnNativeSlot(abandoned,sl.held,sl.mapped!=nullptr,sl.inFlight)){abandoned=true;break;}
      const HRESULT relHr=sl.key->ReleaseSync(0);if(relHr!=S_OK){std::cerr<<"GPU_NATIVE_CLEANUP_RELEASE_FAILED HRESULT="<<static_cast<unsigned>(relHr)<<"\n";abandoned=true;break;}sl.held=false;}
    }}
-   if(!abandoned&&!observeOwnedDeviceLoss()){if(eventRegistered){NV_ENC_EVENT_PARAMS ev{};ev.version=NV_ENC_EVENT_PARAMS_VER;ev.completionEvent=event;api.nvEncUnregisterAsyncEvent(enc,&ev);}if(eosRegistered){NV_ENC_EVENT_PARAMS ev{};ev.version=NV_ENC_EVENT_PARAMS_VER;ev.completionEvent=eos;api.nvEncUnregisterAsyncEvent(enc,&ev);}if(bitstream)api.nvEncDestroyBitstreamBuffer(enc,bitstream);for(auto& sl:slots)if(sl.reg)api.nvEncUnregisterResource(enc,sl.reg);}
+   // Removal can become visible during any successful NVENC teardown call.
+   // Once observed, skip all remaining per-resource calls, even in this loop.
+   const auto canClean=[&]{return !abandoned&&!observeOwnedDeviceLoss();};
+   const auto unregisterEvent=[&](auto handle){
+    NV_ENC_EVENT_PARAMS ev{};ev.version=NV_ENC_EVENT_PARAMS_VER;ev.completionEvent=handle;
+    api.nvEncUnregisterAsyncEvent(enc,&ev);
+   };
+   if(eventRegistered&&canClean())unregisterEvent(event);
+   if(eosRegistered&&canClean())unregisterEvent(eos);
+   if(bitstream&&canClean())api.nvEncDestroyBitstreamBuffer(enc,bitstream);
+   for(auto& sl:slots)if(sl.reg){
+    if(!canClean())break;
+    api.nvEncUnregisterResource(enc,sl.reg);
+   }
    api.nvEncDestroyEncoder(enc);}
   if(event)CloseHandle(event);if(eos)CloseHandle(eos);if(dll)FreeLibrary(dll);if(st)UnmapViewOfFile(st);if(mapping)CloseHandle(mapping);
  }

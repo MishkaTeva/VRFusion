@@ -1,0 +1,19 @@
+[package]
+name = "vrfusion_h2_tls"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+publish = false
+license = "MIT"
+
+[lib]
+crate-type = ["rlib", "staticlib"]
+
+[dependencies]
+rustls = { version = "=0.23.49", default-features = false, features = ["std", "ring", "tls12"] }
+rcgen = { version = "=0.14.12", default-features = false, features = ["ring", "zeroize"] }
+ring = "=0.17.14"
+time = { version = "=0.3.47", default-features = false, features = ["std"] }
+
+[profile.release]
+opt-level = 2
