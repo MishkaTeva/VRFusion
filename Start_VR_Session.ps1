@@ -10,6 +10,8 @@ param(
     [ValidateScript({ $_ -eq 0 -or ($_ -ge 5 -and $_ -le 150) })][int]$BitrateMbps,
     [ValidateRange(1, 240)][int]$SourceFps,
     [switch]$ExperimentalFrameMarker,
+    [ValidateRange(0,40)][int]$ExperimentalSdrContrastPercent=0,
+    [switch]$ExperimentalCenterQp,
     [string]$AudioPlaybackEndpoint,
     [switch]$AudioMic,
     [string]$AudioMicRenderEndpoint,
@@ -18,6 +20,11 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+if ($ExperimentalCenterQp -and $ExperimentalSdrContrastPercent -gt 0) { throw 'Choose only one experimental video quality mode.' }
+if (($ExperimentalSdrContrastPercent -gt 0 -or $ExperimentalCenterQp) -and ($Stop -or $ResolveUi -or $OpenUi -or $ExperimentalFrameMarker)) {
+    Write-Error 'SDR contrast is an explicit native streaming request only.' -ErrorAction Continue
+    exit 1
+}
 # One UI invocation's correlation value, never a tracker/audio lease or
 # authorization. Consume it before any subprocess can inherit it.
 $uiDiagnosticNonce = [Environment]::GetEnvironmentVariable('VRFUSION_UI_DIAG_NONCE','Process')
@@ -1291,6 +1298,30 @@ function Test-NativeH264Helper([string]$Path) {
     } catch [System.OperationCanceledException] { throw } catch { return $false }
 }
 
+function Test-SdrContrastRequest([int]$Strength,[string]$Mode,[double]$Fps,[int]$Bitrate,[int]$SourceRate,[bool]$FrameMarker) {
+    return ($Strength -ge 1 -and $Strength -le 40 -and $Mode -cin @('h264','hevc') -and
+        $Fps -ge 1 -and $Fps -le 60 -and $Bitrate -ge 5 -and $Bitrate -le 150 -and
+        $SourceRate -eq 120 -and !$FrameMarker)
+}
+
+function Test-NativeCenterQpHelper([string]$Path) {
+    try {
+        $cap = Invoke-SessionAdb $Path @('--native-center-qp-capabilities') -TimeoutMs 5000 -Quiet
+        if ($cap.Cancelled -or $cap.Code -ne 0) { return $false }
+        $lines = @($cap.Lines | Where-Object { $_ -ne '' })
+        return ($lines.Count -eq 1) -and ($lines[0] -ceq 'GPU_NATIVE_CENTER_QP_CAPS:V1=1')
+    } catch [System.OperationCanceledException] { throw } catch { return $false }
+}
+
+function Test-NativeSdrContrastHelper([string]$Path) {
+    try {
+        $cap = Invoke-SessionAdb $Path @('--native-sdr-contrast-capabilities') -TimeoutMs 5000 -Quiet
+        if ($cap.Cancelled -or $cap.Code -ne 0) { return $false }
+        $lines = @($cap.Lines | Where-Object { $_ -ne '' })
+        return ($lines.Count -eq 1) -and ($lines[0] -ceq 'GPU_NATIVE_SDR_CONTRAST_CAPS:V1=1')
+    } catch [System.OperationCanceledException] { throw } catch { return $false }
+}
+
 function Test-Native10BitHelper([string]$Path) {
     # Separate exact probe preserves both the old HEVC default and the
     # already deployed H264 capability grammar. Only tested GPU conversion
@@ -1866,6 +1897,21 @@ try {
     $isDoviRequested = ($earlyMode -eq 'hevc_dovi_p81')
     $doviHelper = Join-Path $root 'tools/native_nvenc/vrfusion_gpu_consumer.exe'
     $doviDll = Join-Path $root 'tools/native_nvenc/vrfusion_dovi_live.dll'
+    if ($ExperimentalSdrContrastPercent -gt 0 -or $ExperimentalCenterQp) {
+        # The saved profile is read exactly once above. Invalid/missing
+        # settings do not implicitly enable or downgrade an experimental route.
+        $contrastMode=if ($earlyMode) { $earlyMode } else { 'h264' }
+        $contrastFps=if ($PSBoundParameters.ContainsKey('OutputFps')) { $OutputFps } elseif ($streamCfg) { $streamCfg.fps } else { 120.0 }
+        $contrastBitrate=if ($PSBoundParameters.ContainsKey('BitrateMbps')) { $BitrateMbps } elseif ($streamCfg) { $streamCfg.bitrate_mbps } else { 20 }
+        $contrastSource=if ($PSBoundParameters.ContainsKey('SourceFps')) { $SourceFps } else { 120 }
+        if ($streamCfgReadFailed -or ($ExperimentalCenterQp -and $contrastMode -cne "h264") -or !(Test-SdrContrastRequest $(if($ExperimentalCenterQp){1}else{$ExperimentalSdrContrastPercent}) $contrastMode $contrastFps $contrastBitrate $contrastSource ([bool]$ExperimentalFrameMarker))) {
+            throw 'Experimental native quality requires SDR H264/HEVC (center QP: H264 only), 1-60 FPS, 5-150 Mbps CBR and native 120-FPS source. No stream started.'
+        }
+        if (!$isWindowsHost -or !(Test-Path -LiteralPath $doviHelper -PathType Leaf) -or ($ExperimentalCenterQp -and !(Test-NativeCenterQpHelper $doviHelper)) -or (!$ExperimentalCenterQp -and !(Test-NativeSdrContrastHelper $doviHelper))) {
+            throw 'Experimental native quality helper unavailable. No fallback allowed.'
+        }
+        if (Test-Cancelled) { break SessionBody }
+    }
     $nativeDoviSupported = $false
     if ($isDoviRequested) {
         if ($ExperimentalFrameMarker -or ($PSBoundParameters.ContainsKey('SourceFps') -and $SourceFps -ne 120)) {
@@ -2408,6 +2454,12 @@ try {
         # only the owned encoder for an explicit camera request avoids a
         # native timeout and restores the GPU path when the camera is off.
         $useNative = $nativeAvailable -and !$nativeFailed -and $nativeCompatible -and $driverCameraMode -eq 0
+        if ($ExperimentalCenterQp -and (!$useNative -or $colorMode -cne 'h264' -or !(Test-SdrContrastRequest 1 $colorMode $streamFps $streamBitrate $inputFps ([bool]$ExperimentalFrameMarker)))) {
+            throw 'Experimental center QP native route incompatible or unavailable. No fallback allowed.'
+        }
+        if ($ExperimentalSdrContrastPercent -gt 0 -and (!$useNative -or !(Test-SdrContrastRequest $ExperimentalSdrContrastPercent $colorMode $streamFps $streamBitrate $inputFps ([bool]$ExperimentalFrameMarker)))) {
+            throw 'Experimental SDR contrast native route incompatible or unavailable. No fallback allowed.'
+        }
         if ($driverCameraMode -ne 0) { Write-Host 'Driver confirmed Kinect camera mode; using compatible stream path while camera is on.' }
         if ($colorMode -eq 'hevc_dovi_p81' -and !$useNative) { throw 'Native Dolby Vision P8.1 path unavailable; no SDR or HEVC fallback allowed.' }
         if ($nativeCompatible -and !$nativeAvailable -and !$nativeMissingLogged -and $driverCameraMode -eq 0) {
@@ -2456,6 +2508,10 @@ try {
             if ($native10Supported -and $native10Mode) { $nativeArgs += @('--hdr', $native10Mode) }
             if ($colorMode -eq 'hevc_hdr10plus') { $nativeArgs += @('--hdr', 'hdr10plus') }
             if ($colorMode -eq 'hevc_dovi_p81') { $nativeArgs += @('--hdr', 'dovi_p81') }
+            if ($ExperimentalCenterQp) { $nativeArgs += @('--experimental-center-qp','1') }
+            if ($ExperimentalSdrContrastPercent -gt 0) {
+                $nativeArgs += @('--experimental-sdr-contrast-percent', [string]$ExperimentalSdrContrastPercent)
+            }
             $psi.FileName = $nativeHelper
             $psi.Arguments = Format-NativeArguments $nativeArgs
         } elseif ($colorMode -eq 'hevc_hdr10plus') {
@@ -2496,7 +2552,8 @@ try {
         if (Test-Cancelled) { break SessionBody }
         try { $ffmpegProcess = [Diagnostics.Process]::Start($psi);$hadVideoChild=$true }
         catch {
-            if (!$useNative -or $colorMode -eq 'hevc_dovi_p81') { throw }
+            if ($ExperimentalCenterQp) { throw }
+            if (!$useNative -or $colorMode -eq 'hevc_dovi_p81' -or $ExperimentalSdrContrastPercent -gt 0) { throw }
             $fallbackName = if ($colorMode -eq 'hevc_hdr10plus') { 'raw HDR10+ helper (up to 60 FPS)' } else { 'FFmpeg' }
             Write-Warning "Native GPU $colorMode could not start: $_. Falling back to $fallbackName for this session."
             $nativeFailed = $true
@@ -2545,6 +2602,12 @@ try {
                 if ($useNative -and $line -match '^GPU_(?:NATIVE|QA)_ACTIVE(?:\s|$)') {
                     if (!$nativeActive) { $nativeActiveAtMs = $nativeStartupClock.ElapsedMilliseconds }
                     $nativeActive = $true; Write-Host "Native GPU $colorMode active."
+                } elseif ($useNative -and $ExperimentalCenterQp -and $line -ceq 'GPU_NATIVE_CENTER_QP_ACTIVE') {
+                    Write-Host 'Experimental center QP: first weighted scene frame sent.'
+                } elseif ($useNative -and $ExperimentalSdrContrastPercent -gt 0 -and
+                    $line -ceq "GPU_NATIVE_SDR_CONTRAST_ACTIVE percent=$ExperimentalSdrContrastPercent") {
+                    Write-Output ("VRFUSION_CONTRAST_V1 {0}" -f $ExperimentalSdrContrastPercent)
+                    Write-Host "Experimental SDR contrast: first enhanced scene frame sent (strength $ExperimentalSdrContrastPercent%)."
                 } elseif ($useNative -and $line -match '^GPU_(?:NATIVE|QA)_PROGRESS\b.*\bfps=([0-9.]+)(?:\s|$)') {
                     [Console]::Write(([char]13 + "[VR native] FPS: $($matches[1])    "))
                 } elseif ($useNative -and $line -match '^GPU_(?:NATIVE|QA)_FAILED') { $lastError = $line; $nativeFailureText = $line }
@@ -2586,6 +2649,8 @@ try {
             }
             if ($useNative -and !$nativeActive -and !$ffmpegProcess.HasExited -and $nativeStartupClock.ElapsedMilliseconds -ge 12000) {
                 if ($colorMode -eq 'hevc_dovi_p81') { throw 'Native Dolby Vision P8.1 did not activate. No fallback allowed.' }
+                if ($ExperimentalSdrContrastPercent -gt 0) { throw 'Experimental SDR contrast native stream did not activate. No fallback allowed.' }
+                if ($ExperimentalCenterQp) { throw 'Experimental center QP native stream did not activate. No fallback allowed.' }
                 $fallbackName = if ($colorMode -eq 'hevc_hdr10plus') { 'raw HDR10+ helper (up to 60 FPS)' } else { 'FFmpeg' }
                 Write-Warning "Native GPU $colorMode did not activate within 12 seconds. Falling back to $fallbackName for this session."
                 $nativeFailed = $true; $nativeStartupTimeout = $true
@@ -2643,6 +2708,8 @@ try {
                 $nativeRecovered = $true
             }
             $wantNative = $nativeAvailable -and !$nativeFailed -and $driverCameraMode -eq 0 -and (Test-NativeStreamMode $requestedColorMode $inputFps $refreshState.Rate $refreshState.ConfirmedHz ([bool]$ExperimentalFrameMarker) ($nativeH264Supported -and $h264PhoneConfirmed) $native10Supported $nativeHdr10PlusSupported $nativeDoviSupported)
+            if ($ExperimentalSdrContrastPercent -gt 0 -and !$wantNative) { throw 'Experimental SDR contrast lost the compatible native route. No fallback allowed.' }
+            if ($ExperimentalCenterQp -and !$wantNative) { throw 'Experimental center QP lost the compatible native route. No fallback allowed.' }
             # Even with an unchanged capped output rate, confirmed actual Hz
             # may enter/leave the compatible range. Switch only the
             # owned encoder; never restart the phone or SteamVR. An already
@@ -2677,6 +2744,8 @@ try {
             $driverCameraMode=Get-AppliedCameraMode $driverCameraMode (Read-DriverDisplayControls)
             if ($driverCameraMode -ne 0) {
                 if ($colorMode -eq 'hevc_dovi_p81') { throw 'Camera mode is incompatible with native Dolby Vision; stopping without SDR fallback.' }
+                if ($ExperimentalSdrContrastPercent -gt 0) { throw 'Camera mode is incompatible with experimental SDR contrast; stopping without fallback.' }
+                if ($ExperimentalCenterQp) { throw 'Camera mode is incompatible with experimental center QP; stopping without fallback.' }
                 Write-Host 'Driver confirmed camera mode during native retirement; switching to compatible stream path.'
                 $plannedRateChange=$true
             }
@@ -2719,6 +2788,8 @@ try {
                 if ($colorMode -eq 'hevc_dovi_p81') { throw "Native Dolby Vision P8.1 exited ($($ffmpegProcess.ExitCode)): $nativeExitError. No fallback allowed." }
                 # Disarm and retry use the same exact classifier, including the
                 # legacy unprefixed diagnostic accepted by older native helpers.
+                if ($ExperimentalSdrContrastPercent -gt 0) { throw 'Experimental SDR contrast native stream ended unexpectedly. No fallback allowed.' }
+                if ($ExperimentalCenterQp) { throw 'Experimental center QP native stream ended unexpectedly. No fallback allowed.' }
                 $transientNativeNetwork = Test-TransientNativeNetworkError $nativeExitError
                 # A confirmed typed video transport failure crosses the reconnect
                 # boundary, even if the independent audio socket still responds.

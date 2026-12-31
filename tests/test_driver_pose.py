@@ -3026,7 +3026,9 @@ class DriverPoseTests(unittest.TestCase):
         self.assertIn("if(!released(observed(mutexes[i]->ReleaseSync(0))))Stop();\n                return false;",copy)
         self.assertLess(copy.index("ctx->Flush();"),copy.index("observed(sourceKey->ReleaseSync(0))"))
         publish="if(!released(observed(mutexes[i]->ReleaseSync(1)))){Stop();return false;}"
-        self.assertLess(copy.index("Store64(&slot.seq,++sequence)"),copy.index(publish))
+        self.assertLess(copy.index("const auto frameSequence=++sequence"),copy.index("geometry::MakeFrame(frameSequence"))
+        self.assertLess(copy.index("geometry::MakeFrame(frameSequence"),copy.index("Store64(&slot.seq,frameSequence)"))
+        self.assertLess(copy.index("Store64(&slot.seq,frameSequence)"),copy.index(publish))
         self.assertLess(copy.index(publish),copy.index("InterlockedIncrement64(&state->published)"))
         self.assertNotIn("GetDeviceRemovedReason",copy)
         self.assertNotIn("observed(ctx->",copy)

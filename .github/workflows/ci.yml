@@ -12,7 +12,10 @@ permissions:
 jobs:
   validate:
     runs-on: windows-2025
-    timeout-minutes: 15
+    # CI171 hit the old hard 15-minute limit during cold Rust dependency
+    # compilation, not a failed test. Keep a bounded allowance for remaining
+    # native interop/overlay tests; strip debug symbols from test builds.
+    timeout-minutes: 22
 
     steps:
     - name: Checkout code
@@ -94,6 +97,8 @@ jobs:
         python -B tests/test_codec_doctor_runtime_wiring.py
         python -B tests/test_h2_transport_wiring.py
         python -B tests/test_h2_native_wiring.py
+        python -B tests/test_sdr_contrast_wiring.py
+        python -B tests/test_center_qp_wiring.py
         python -B tests/test_direct_video_reconnect_probe.py
         python -B tests/test_display_idle_probe.py
 
@@ -147,6 +152,10 @@ jobs:
         cl /nologo /W4 /WX /EHsc /std:c++17 /Fo"%RUNNER_TEMP%\hdr10plus-metadata.obj" /Fe"%RUNNER_TEMP%\hdr10plus-metadata.exe" tools\native_nvenc\test_hdr10plus_metadata.cpp || exit /b 1
         "%RUNNER_TEMP%\hdr10plus-metadata.exe" || exit /b 1
         cl /nologo /W4 /WX /O2 /utf-8 /EHsc /std:c++17 /Fo"%RUNNER_TEMP%\sdr-luma-contrast.obj" /Fe"%RUNNER_TEMP%\sdr-luma-contrast.exe" tools\native_nvenc\test_sdr_luma_contrast.cpp || exit /b 1
+        cl /nologo /W4 /WX /O2 /utf-8 /EHsc /std:c++17 /Fo"%RUNNER_TEMP%\sdr-contrast-session.obj" /Fe"%RUNNER_TEMP%\sdr-contrast-session.exe" tools\native_nvenc\test_sdr_contrast_session.cpp || exit /b 1
+        "%RUNNER_TEMP%\sdr-contrast-session.exe" || exit /b 1
+        cl /nologo /W4 /WX /O2 /utf-8 /EHsc /std:c++17 /Fo"%RUNNER_TEMP%\gpu-geometry-sidecar.obj" /Fe"%RUNNER_TEMP%\gpu-geometry-sidecar.exe" tests\test_gpu_geometry_sidecar.cpp || exit /b 1
+        "%RUNNER_TEMP%\gpu-geometry-sidecar.exe" || exit /b 1
         "%RUNNER_TEMP%\sdr-luma-contrast.exe" || exit /b 1
         cl /nologo /W4 /WX /O2 /utf-8 /EHsc /std:c++17 /Fo"%RUNNER_TEMP%\h264-qp-preview.obj" /Fe"%RUNNER_TEMP%\h264-qp-preview.exe" tools\native_nvenc\test_h264_qp_preview.cpp || exit /b 1
         "%RUNNER_TEMP%\h264-qp-preview.exe" || exit /b 1
@@ -299,6 +308,9 @@ jobs:
         python -B tests/test_sole_contact_cli.py || exit /b 1
 
     - name: Test Rust Control Center
+      env:
+        CARGO_PROFILE_DEV_DEBUG: '0'
+        CARGO_PROFILE_TEST_DEBUG: '0'
       run: cargo test --locked --manifest-path vrfusion_ui/Cargo.toml
 
     - name: Test static native H2 TLS against Java on loopback
@@ -316,6 +328,8 @@ jobs:
         cl /nologo /std:c++17 /EHsc /utf-8 /W4 /WX /O2 /MT /DVRFUSION_H2_SELECTED_ADB /Idriver_vrfusion/src /Itools/native_nvenc/third_party /Fo:"%RUNNER_TEMP%\h2-consumer-candidate.obj" /Fe:"%RUNNER_TEMP%\h2-consumer-candidate.exe" tools\native_nvenc\consumer.cpp /link /WX "%RUNNER_TEMP%\h2-tls-rust\release\vrfusion_h2_tls.lib" d3d11.lib dxgi.lib ws2_32.lib bcrypt.lib advapi32.lib kernel32.lib ntdll.lib userenv.lib dbghelp.lib synchronization.lib iphlpapi.lib || exit /b 1
         python -B tools/h2_tls/generate_notices.py --check --allow-fetch || exit /b 1
         python -B tests/test_h2_native_wiring.py --candidate "%RUNNER_TEMP%\h2-consumer-candidate.exe" || exit /b 1
+        python -B tests/test_sdr_contrast_wiring.py --candidate "%RUNNER_TEMP%\h2-consumer-candidate.exe" || exit /b 1
+        python -B tests/test_center_qp_wiring.py --candidate "%RUNNER_TEMP%\h2-consumer-candidate.exe" || exit /b 1
         mkdir "%RUNNER_TEMP%\h2-tls-classes"
         javac --release 8 -d "%RUNNER_TEMP%\h2-tls-classes" app_src\com\vrfusion\tracker\H2DecoderAck.java app_src\com\vrfusion\tracker\H2Wire.java app_src\com\vrfusion\tracker\H2AuFrame.java app_src\com\vrfusion\tracker\H2TlsChannel.java app_src\com\vrfusion\tracker\H2LoopbackEndpoint.java tests\android\H2TlsChannelTest.java || exit /b 1
         python -B tests/test_h2_rust_java_tls.py --client "%RUNNER_TEMP%\h2-tls-native.exe" --classes "%RUNNER_TEMP%\h2-tls-classes" || exit /b 1
@@ -327,6 +341,9 @@ jobs:
       run: cargo test --locked --manifest-path tools/dolby_vision/Cargo.toml --lib
 
     - name: Test Rust overlay
+      env:
+        CARGO_PROFILE_DEV_DEBUG: '0'
+        CARGO_PROFILE_TEST_DEBUG: '0'
       run: cargo test --locked --manifest-path vrfusion_overlay/Cargo.toml
 
   headless:
@@ -366,6 +383,8 @@ jobs:
         python -B tests/test_codec_doctor_runtime_wiring.py
         python -B tests/test_h2_transport_wiring.py
         python -B tests/test_h2_native_wiring.py
+        python -B tests/test_sdr_contrast_wiring.py
+        python -B tests/test_center_qp_wiring.py
         python -B tests/test_direct_video_reconnect_probe.py
         python -B tests/test_display_idle_probe.py
         python -B tests/test_adaptive_refresh_contract.py
@@ -390,6 +409,8 @@ jobs:
         "$RUNNER_TEMP/vrfusion-hmd-imu-test"
         python -B tests/test_imu_session_loopback.py
         g++ -std=c++17 -Wall -Wextra -Werror -pedantic tools/native_nvenc/test_stream_policy.cpp -o "$RUNNER_TEMP/vrfusion-native-stream-policy-test"
+        g++ -std=c++17 -Wall -Wextra -Werror -pedantic tools/native_nvenc/test_sdr_contrast_session.cpp -o "$RUNNER_TEMP/vrfusion-sdr-contrast-session-test"
+        "$RUNNER_TEMP/vrfusion-sdr-contrast-session-test"
         "$RUNNER_TEMP/vrfusion-native-stream-policy-test"
         g++ -std=c++17 -Wall -Wextra -Werror -pedantic tools/native_nvenc/test_h264_qp_preview.cpp -o "$RUNNER_TEMP/vrfusion-h264-qp-preview-test"
         "$RUNNER_TEMP/vrfusion-h264-qp-preview-test"

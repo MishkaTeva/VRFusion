@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 mod adb_auto;
 mod adb_client;
 mod h2_preview;
+mod sdr_contrast_ui;
 mod audio_ui;
 mod lan_discovery;
 mod text;
@@ -856,6 +857,8 @@ enum PhoneSettingRoute {
 struct PendingStartSave {
     serial: Option<String>, ip: Option<String>, audio: audio_ui::Selection, manual_wifi_start: bool,
     audio_clock: Option<AudioClockConsent>,
+    contrast_percent:u8,
+    center_qp:bool,
 }
 
 // Diagnostic-only local scope. No endpoint/phone identifier is serialized,
@@ -1165,6 +1168,7 @@ struct VRFusionApp {
     lan_next_probe_at: Option<Instant>,
     video_details_open: bool,
     h2_preview: h2_preview::Preview,
+    contrast_percent:u8,
     audio_preferences: audio_ui::Preferences,
     mic_runtime_key: Option<phone_hdr::PhoneKey>,
     audio_endpoints: Vec<audio_ui::Endpoint>,
@@ -1342,6 +1346,7 @@ impl VRFusionApp {
             lan_next_probe_at: None,
             video_details_open: false,
             h2_preview: Default::default(),
+            contrast_percent:20,
             audio_preferences,
             mic_runtime_key: None,
             audio_endpoints: Vec::new(),
@@ -1854,7 +1859,7 @@ impl VRFusionApp {
                 self.diagnostic_history.reset_scope(Instant::now());
                 self.owned_stages=Some(stages.clone());
                 self.owned_decoder=Some(decoder_activity::Owner::new(Instant::now()));
-                self.starting=Some(session_control::run_owned_start_with_audio_clock(PathBuf::from(&self.root_dir),intent.serial,intent.ip,intent.audio,stages,request_clock));
+                self.starting=Some(session_control::run_owned_start_with_experiments(PathBuf::from(&self.root_dir),intent.serial,intent.ip,intent.audio,stages,request_clock,intent.contrast_percent,intent.center_qp));
             }
         }
     }
@@ -3864,21 +3869,31 @@ impl VRFusionApp {
                     .fill(Self::ACCENT)
                     .rounding(8.0)
                     .min_size(egui::vec2(ui.available_width().min(170.0), 40.0));
-                if ui.add_enabled(can_start, start_btn)
+                let ordinary_start=ui.add_enabled(can_start, start_btn)
                     .on_disabled_hover_text(if update_in_progress { Text::UpdateDownloading.get(en) }
                     else if !selected_mode_available {
                         Text::HdrSavedModeUnavailable.get(en)
                     } else if !selected_bitrate_valid { Text::DolbyP81CbrOnly.get(en) }
                     else { Text::SpecifyAWiFiIPOrVerify.get(en) })
-                    .clicked() {
+                    .clicked();
+                let contrast_start=self.tab==Tab::Optics&&sdr_contrast_ui::draw(ui,en,can_start&&!ordinary_start,&st.video_codec,st.stream_fps,st.bitrate_mbps,&mut self.contrast_percent);
+                let center_qp_start=self.tab==Tab::Optics&&crate::sdr_contrast_ui::draw_center_qp(ui,en,can_start&&!ordinary_start&&!contrast_start,&st.video_codec,st.stream_fps,st.bitrate_mbps);
+                if ordinary_start||contrast_start||center_qp_start {
                     if let Some((serial, ip)) = destination {
                         self.cancel_stick();
                         // The normal launcher reads this file, not the staged
                         // widget values. Never start it with a stale profile.
                         let manual_wifi_start=serial.is_none() && ip.is_some() && st.serial.is_empty();
                         let audio_clock=self.take_audio_clock_for_start(&serial,&ip,&audio_effective.selection);
-                        self.queue_start_save(&st.video_codec,st.bitrate_mbps,st.stream_fps,PendingStartSave{serial,ip,audio:audio_effective.selection.clone(),manual_wifi_start,audio_clock});
+                        self.queue_start_save(&st.video_codec,st.bitrate_mbps,st.stream_fps,PendingStartSave{serial,ip,audio:audio_effective.selection.clone(),manual_wifi_start,audio_clock,contrast_percent:if contrast_start{self.contrast_percent}else{0},center_qp:center_qp_start});
                     }
+                }
+                if let Some((percent,sent))=self.owned_stages.as_ref().and_then(stage_telemetry::Session::contrast_snapshot){
+                    ui.small(if en {
+                        if sent{format!("SDR contrast {percent}%: first scene frame sent.")}else{format!("SDR contrast {percent}%: waiting for first scene frame.")}
+                    }else{
+                        if sent{format!("Контраст SDR {percent}%: первый кадр отправлен.")}else{format!("Контраст SDR {percent}%: ожидаю первый кадр.")}
+                    });
                 }
                 if using_last_caps && selected_mode_available { Self::help(ui,Text::VideoLastCapsStartRechecks.get(en)); }
                 if !selected_mode_available {
@@ -7576,6 +7591,7 @@ mod tests {
             lan_next_probe_at: None,
             video_details_open: false,
             h2_preview: Default::default(),
+            contrast_percent:20,
             audio_preferences: audio_ui::Preferences::default(),
             mic_runtime_key: None,
             audio_endpoints: Vec::new(),
@@ -7789,7 +7805,7 @@ mod tests {
             st.video_codec="h264".into(); st.bitrate_mbps=25; st.stream_fps=60.0;
         }
         app.config_writer=Some(ConfigWriter::new(app.root_dir.clone()).unwrap());
-        let intent=||PendingStartSave{serial:None,ip:None,audio:audio_ui::Selection::default(),manual_wifi_start:false,audio_clock:None};
+        let intent=||PendingStartSave{serial:None,ip:None,audio:audio_ui::Selection::default(),manual_wifi_start:false,audio_clock:None,contrast_percent:0,center_qp:false};
         app.queue_start_save("h264",25,60.0,intent());
         assert!(app.pending_start_save.is_some());
         app.config_writer.as_mut().unwrap().finish(); // wait only in test; no launcher
@@ -8468,6 +8484,8 @@ mod tests {
                 audio: audio_ui::Selection::default(),
                 manual_wifi_start: false,
                 audio_clock: None,
+                contrast_percent:0,
+                center_qp:false,
             }));
             let _ = paint_frame(&mut app, true);
             assert!(cancel.load(Ordering::Acquire));

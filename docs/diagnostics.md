@@ -557,7 +557,7 @@ isolation. Seven additional exact-copy cases covered disabled, stale, HDR,
 standby, both halves of a 64-bit generation mismatch and black (60,970 pixels).
 Total 3,447,990 pixels, zero maximum UNORM error. This validates the shader on
 one real hardware device, not optical readability, p99 encode cost, NVENC VBV
-impact or a live consumer; the effect remains OFF and non-wired.
+impact or a live consumer; the fixture by itself did not enable the effect.
 
 ### L4 GPU PiP color reference (manual fixture)
 
@@ -635,8 +635,8 @@ two source-eye centres and the applied outward pixel shift. Invalid/unknown
 geometry produces an all-zero flat map. The seam-crossing macroblock, shifted
 black padding and blocks touching it stay neutral. Central −3, outer +2 and
 middle 0 are experimental QP deltas, not a bitrate or visual-quality result.
-The pure test covers all 241 legal shifts and 11 fail-closed cases. There is
-no production caller or NVENC configuration change; HEVC CTB size, HDR/10-bit,
+The pure test covers all 241 legal shifts and 11 fail-closed cases. The original
+fixture did not include a production caller or NVENC configuration change; HEVC CTB size, HDR/10-bit,
 downscaling, actual optical calibration and production VBV parity are intentionally
 not inferred.
 
@@ -1642,3 +1642,42 @@ either UI; leaving the Optics tab, changing selection or closing the PC app
 also cancels. No fallback to ordinary streaming, saved opt-in or physical
 image-quality claim. Actual phone/SteamVR/GPU end-to-end operation remains
 unverified.
+
+### Experimental native SDR contrast session
+
+Control Center → Optics → **Start with SDR contrast** uses a one-session 1–40%
+strength choice. Select H.264/HEVC SDR, 1–60 FPS cap and 5–150 Mbps CBR first.
+Ordinary Start VR remains off and no preference is saved. The same explicit
+launcher mode requires a capable native binary, the 120-FPS native source,
+and no frame-marker/camera/raw/HDR/H2 fallback. A separate exact output texture
+is registered per slot with no readback or source modification.
+The encoded scene AU receipt is formatted by the owned launcher and shown as
+first scene frame sent in Control Center; it is not a phone display receipt.
+Only isolated GPU parity was physically verified before this integration;
+live NVENC p99, bitrate/quality impact and optical readability still need
+hardware validation. No automatic effect or adaptive change.
+
+### Native per-frame virtual projection geometry (A5/D5 precursor)
+
+The producer now publishes an optional generation-specific metadata sidecar
+with the same user ACL as the native texture ring. Existing VGS2 shared
+state and texture names are unchanged. Under the same producer texture key,
+metadata identifies the exact base sequence, scene epoch, capture QPC,
+clamped applied stereo shift and the symmetric **virtual render-frustum**
+centre from the same constants used by GetProjectionRaw. Standby frames
+never carry scene geometry. This is not a measured physical lens centre.
+The reader uses a read-only mapping and requires the actual current texture
+key and exact matching receipt; absence or mismatch cannot authorize quality
+weighting. Source publication does not enable QP maps or alter video.
+
+### Experimental native central-quality H.264 session
+
+Choose the separate Optics **Start with central quality** action, with an
+H.264 SDR 1–60 FPS and 5–150 Mbps CBR profile. No saved opt-in, no simultaneous
+SDR contrast/H2/downscale/HDR. Actual keyed slot VGM1 geometry gates the scene
+QP DELTA map. The scene map uses a virtual projection centre (not physical lens
+centre or gaze) and actual frame shift; standby is neutral. Old helpers or
+drivers and uncertain geometry cannot start a silent unweighted stream.
+First weighted scene AU sent is a launcher log, not phone display evidence.
+Isolated NVENC DELTA synthetic A/B previously ran; this production integration
+still needs coordinated live hardware testing.

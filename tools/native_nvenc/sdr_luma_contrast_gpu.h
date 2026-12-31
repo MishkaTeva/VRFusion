@@ -61,8 +61,9 @@ inline RejectReason PackGpuParams(const Config& cfg, const FrameMeta& meta, GpuP
 // Source-compatible HLSL cs_5_0 compute shader for DXGI_FORMAT_R8G8B8A8_UNORM
 // SDR stereo frames (matches gpu_stream_protocol.h::kFormat = 28 and consumer.cpp).
 //
-// Runtime status: OFF / compile-only candidate. Do NOT wire into consumer.cpp
-// until D3D11 GPU parity, p99 encode budget, VBV impact, and optical A/B are verified.
+// Runtime status: OFF by default. Isolated D3D11 parity was verified; the
+// separate explicit experimental consumer path still needs live NVENC p99,
+// VBV impact and optical A/B validation before any default use.
 // Never reads across the stereo seam, checks full 64-bit generation match, uses
 // exact integer BT.709 luma10k (2126, 7152, 722) post-quantization bounds so a
 // single integer shift dInt guarantees ZERO overshoot/ringing after 8-bit rounding

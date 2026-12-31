@@ -1,5 +1,6 @@
 #pragma once
 #include "gpu_stream_protocol.h"
+#include "gpu_geometry_sidecar.h"
 #include "eye_shift_regions.h"
 #include "gpu_device_loss.h"
 #include <d3d11.h>
@@ -46,6 +47,8 @@ class Producer {
     using Mutex=Microsoft::WRL::ComPtr<IDXGIKeyedMutex>;
     HANDLE mapping=nullptr;
     State* state=nullptr;
+    HANDLE geometryMapping=nullptr;
+    geometry::Table* geometryState=nullptr;
     std::array<Tex,kSlots> textures;
     std::array<Mutex,kSlots> mutexes;
     std::array<Microsoft::WRL::ComPtr<ID3D11RenderTargetView>,kSlots> rtvs;
@@ -59,6 +62,8 @@ class Producer {
 
     void CloseLocked() {
         if(state){Store32(&state->status,kStopped);UnmapViewOfFile(state);state=nullptr;}
+        if(geometryState){UnmapViewOfFile(geometryState);geometryState=nullptr;}
+        if(geometryMapping){CloseHandle(geometryMapping);geometryMapping=nullptr;}
         for(uint32_t i=0;i<kSlots;i++){
             if(handles[i]){CloseHandle(handles[i]);handles[i]=nullptr;}
             rtvs[i].Reset();mutexes[i].Reset();textures[i].Reset();
@@ -113,6 +118,17 @@ public:
                 failed(resource->CreateSharedHandle(&sec.sa,DXGI_SHARED_RESOURCE_READ|DXGI_SHARED_RESOURCE_WRITE,name,&handles[i]))){
                 CloseLocked();return false;
             }
+        }
+        // The optional quality sidecar never changes the VGS2 ABI or blocks
+        // existing streams. Publish its immutable header before READY.
+        wchar_t geometryName[128];geometry::Name(geometryName,state->producerPid,generation);
+        geometryMapping=CreateFileMappingW(INVALID_HANDLE_VALUE,&sec.sa,PAGE_READWRITE,0,sizeof(geometry::Table),geometryName);
+        if(geometryMapping){
+            if(GetLastError()!=ERROR_ALREADY_EXISTS){
+                geometryState=static_cast<geometry::Table*>(MapViewOfFile(geometryMapping,FILE_MAP_READ|FILE_MAP_WRITE,0,0,sizeof(geometry::Table)));
+                if(geometryState)geometry::Initialize(*geometryState,state->producerPid,generation);
+            }
+            if(!geometryState){CloseHandle(geometryMapping);geometryMapping=nullptr;}
         }
         Store64(&state->producerHeartbeatMs,GetTickCount64());
         Store32(&state->status,kReady);return true;
@@ -225,7 +241,11 @@ public:
                 return false;
             }
             LARGE_INTEGER qpc{};QueryPerformanceCounter(&qpc);
-            auto& slot=state->slots[i];Store64(&slot.frameQpc,qpc.QuadPart);Store64(&slot.epoch,epoch);Store64(&slot.seq,++sequence);
+            // The applied shift is exactly the clamped value used above.
+            // Write sidecar under the same texture key before base seq.
+            const auto frameSequence=++sequence;
+            if(geometryState)geometryState->slots[i]=geometry::MakeFrame(frameSequence,static_cast<LONG64>(epoch),qpc.QuadPart,viewportShift);
+            auto& slot=state->slots[i];Store64(&slot.frameQpc,qpc.QuadPart);Store64(&slot.epoch,epoch);Store64(&slot.seq,frameSequence);
             if(!released(observed(mutexes[i]->ReleaseSync(1)))){Stop();return false;}
             InterlockedIncrement64(&state->published);next=(i+1)%kSlots;return true;
         }

@@ -4,6 +4,7 @@
 // Xbox Controller mapped to VR controllers with anti-sleep keep-alive
 
 #define WIN32_LEAN_AND_MEAN
+#include "virtual_projection.h"
 #include <windows.h>
 #include <ole2.h>
 #include <oleauto.h>
@@ -1505,7 +1506,8 @@ public:
     }
 
     void GetProjectionRaw(EVREye, float* pfLeft, float* pfRight, float* pfTop, float* pfBottom) override {
-        *pfLeft = -1.0f; *pfRight = 1.0f; *pfTop = -1.0f; *pfBottom = 1.0f;
+        *pfLeft = vrfusion::kRawProjection.left; *pfRight = vrfusion::kRawProjection.right;
+        *pfTop = vrfusion::kRawProjection.top; *pfBottom = vrfusion::kRawProjection.bottom;
     }
 
     DistortionCoordinates_t ComputeDistortion(EVREye, float u, float v) override {

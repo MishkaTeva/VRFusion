@@ -1670,6 +1670,14 @@ public class MockNative {
             if(File.ReadAllText(Path.Combine(root,"native-mode"))=="legacy") return 2;
             Console.WriteLine("GPU_NATIVE_CAPS:H264=1;HEVC=1"); return 0;
         }
+        if (args.Length==1 && args[0]=="--native-sdr-contrast-capabilities") {
+            if(File.ReadAllText(Path.Combine(root,"native-mode"))=="legacycontrast") return 2;
+            Console.WriteLine("GPU_NATIVE_SDR_CONTRAST_CAPS:V1=1"); return 0;
+        }
+        if (args.Length==1 && args[0]=="--native-center-qp-capabilities") {
+            if(File.ReadAllText(Path.Combine(root,"native-mode"))=="legacyqp") return 2;
+            Console.WriteLine("GPU_NATIVE_CENTER_QP_CAPS:V1=1"); return 0;
+        }
         if (args.Length==1 && args[0]=="--native10-capabilities") {
             File.AppendAllText(Path.Combine(root,"native.probe10"),"probe10\n");
             if(File.ReadAllText(Path.Combine(root,"native-mode"))=="legacy10") return 2;
@@ -2226,6 +2234,44 @@ function Stop-VrfusionRenderCapLease($Lease) {
         # Windows PowerShell may wrap even inside a word after a long path.
         expected = "Selected phone reports no compatible hardware decoder for hevc at 2160x1080."
         self.assertIn("".join(expected.split()), "".join(launcher.stdout.read().split()))
+
+    def test_sdr_contrast_explicit_native_and_no_fallback(self):
+        self.install_adb_fixture("usb")
+        self.install_native_fixture("fail")
+        (self.root / "vrfusion_stream_cfg.json").write_text('{"codec":"h264","fps":60,"bitrate_mbps":30}', encoding="ascii")
+        self.display.reply = b"STAT:DISPLAY_HZ=60;H264_DECODE=1\n"
+        self.mock_launcher.write_text(WRAPPER.replace("-PhoneAddress $Phone","-ExperimentalSdrContrastPercent 20 -PhoneAddress $Phone"))
+        launcher=self.start()
+        self.assertEqual(launcher.wait(timeout=25),1)
+        native=(self.root / "native.history").read_text().splitlines()
+        self.assertEqual(len(native),1)
+        self.assertIn("--experimental-sdr-contrast-percent",native[0])
+        self.assertFalse((self.root / "encoder.history").exists())
+        self.assertIn("Nofallbackallowed","".join(launcher.stdout.read().split()))
+
+    def test_center_qp_explicit_native_and_no_fallback(self):
+        self.install_adb_fixture("usb")
+        self.install_native_fixture("fail")
+        (self.root / "vrfusion_stream_cfg.json").write_text('{"codec":"h264","fps":60,"bitrate_mbps":30}', encoding="ascii")
+        self.display.reply = b"STAT:DISPLAY_HZ=60;H264_DECODE=1\n"
+        self.mock_launcher.write_text(WRAPPER.replace("-PhoneAddress $Phone","-ExperimentalCenterQp -PhoneAddress $Phone"))
+        launcher=self.start()
+        self.assertEqual(launcher.wait(timeout=25),1)
+        native=(self.root / "native.history").read_text().splitlines()
+        self.assertEqual(len(native),1)
+        self.assertIn("--experimental-center-qp",native[0])
+        self.assertFalse((self.root / "encoder.history").exists())
+        self.assertIn("Nofallbackallowed","".join(launcher.stdout.read().split()))
+
+    def test_center_qp_old_helper_rejected_before_stream(self):
+        self.install_adb_fixture("usb")
+        self.install_native_fixture("legacyqp")
+        (self.root / "vrfusion_stream_cfg.json").write_text('{"codec":"h264","fps":60,"bitrate_mbps":30}', encoding="ascii")
+        self.mock_launcher.write_text(WRAPPER.replace("-PhoneAddress $Phone","-ExperimentalCenterQp -PhoneAddress $Phone"))
+        launcher=self.start()
+        self.assertEqual(launcher.wait(timeout=15),1)
+        self.assertFalse((self.root / "native.history").exists())
+        self.assertFalse((self.root / "encoder.history").exists())
 
     def test_h264_native_requires_both_capabilities_and_keeps_rate(self):
         self.install_adb_fixture("usb")

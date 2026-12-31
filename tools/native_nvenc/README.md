@@ -313,3 +313,50 @@ does not return mapped or in-flight resources, and skips per-resource
 operations after abandonment. The launcher stops instead of falling back to
 the same dead device. A fresh explicit session is required; no system GPU
 reset, GPU preference change or automatic hardware recovery is performed.
+
+## Experimental SDR text contrast (P5)
+
+Normal Start VR and ordinary native arguments leave contrast off. The Control
+Center Optics tab has a different **Start with SDR contrast** action with a
+1–40% strength slider. Use an SDR H.264 or HEVC profile with a 1–60 FPS cap,
+5–150 Mbps CBR and the ordinary 120-FPS native source. The option is one
+launcher invocation only; it is not saved in the stream profile. CLI equivalent:
+
+```powershell
+.\Start_VR_Session.ps1 -Codec h264 -OutputFps 60 -BitrateMbps 30 -ExperimentalSdrContrastPercent 20
+```
+
+The launcher proves capability before starting the phone or SteamVR and
+refuses incompatible native paths or runtime fallback (including a camera
+route change). This is separate from the H2 protected preview, HDR, and
+other native fixtures. The helper capability command exits without GPU
+initialization. A dedicated private RGBA8 output per keyed source slot is
+registered for encoding; standby stays exact-copy, ownership/freshness
+loss ends the experimental route, no source texture is modified. The UI
+first-frame status means an enhanced scene access unit was sent by this
+owned launcher, not a decoded/displayed frame or a measured quality gain.
+Isolated shader parity was previously verified on one RTX device; live
+NVENC cost, VBV, real optical A/B and runtime interoperability remain unverified.
+
+## Experimental central quality weighting (A5/D5)
+
+In Control Center → Optics choose **Start with central quality**. This is
+a separate one-session experiment, not eye tracking, physical lens
+calibration, or a permanent setting. It requires H.264 SDR, 1–60 output FPS,
+5–150 Mbps CBR and the native 120-FPS source. It cannot combine with SDR
+contrast, H2, HDR or downscale. CLI:
+
+```powershell
+.\Start_VR_Session.ps1 -Codec h264 -OutputFps 60 -BitrateMbps 30 -ExperimentalCenterQp
+```
+
+The producer's optional VGM1 per-generation sidecar carries the actual
+clamped shift and virtual render projection centre, matched to a current
+keyed slot by generation, epoch, sequence and QPC. The 135×68 signed MB map
+is held per slot through NVENC completion. Standby uses a neutral map.
+Missing or stale scene geometry, incompatible codec, driver/native helper,
+or runtime route failure refuses the requested experiment without raw or
+ordinary fallback. The real encoder initialization with DELTA map mode is
+the support gate, not a proxy capability. The isolated RTX test previously
+showed improved central synthetic PSNR at similar bytes; live optics,
+VBV, encoder load and phone presentation remain unverified.

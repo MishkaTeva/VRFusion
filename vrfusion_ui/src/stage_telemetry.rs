@@ -47,6 +47,14 @@ enum AudioClockSlot{
     Active(audio_clock_report::ReportState),
     Retired,
 }
+#[derive(Clone,Copy,Default)]
+enum ContrastSlot {
+    #[default] Unarmed,
+    Requested(u8),
+    Sent(u8),
+    Retired,
+}
+pub(super) fn contrast_namespace(line:&str)->bool{line.contains("VRFUSION_CONTRAST_")}
 #[derive(Default)]
 struct Owner{
     scene_owner:Arc<AtomicBool>,
@@ -75,6 +83,7 @@ struct Owner{
     video_clock:Option<u64>,
     video_clock_faulted:bool,
     audio_clock:AudioClockSlot,
+    contrast:ContrastSlot,
 }
 impl Owner{
     fn clear_video(&mut self){
@@ -140,6 +149,7 @@ impl Session{
         o.clear_video();
         o.adapter_attempt_open=false;o.adapter_failure=None;
         o.audio_clock=AudioClockSlot::Retired;
+        o.contrast=ContrastSlot::Retired;
     }
     pub(super) fn record_audio_clock_with_clock(&self,stdout:bool,line:&str,terminated:bool,oversized:bool,now:impl FnOnce()->u64){
         let mut o=self.0.lock().unwrap_or_else(|e|e.into_inner());
@@ -158,6 +168,42 @@ impl Session{
         let mut o=self.0.lock().unwrap_or_else(|e|e.into_inner());
         if o.end.is_some(){return None;}
         if let AudioClockSlot::Active(state)=&mut o.audio_clock{state.snapshot(now())}else{None}
+    }
+    pub(super) fn arm_contrast(&self,percent:u8){
+        let mut o=self.0.lock().unwrap_or_else(|e|e.into_inner());
+        if o.end.is_none()&&!o.video_retired&&matches!(o.contrast,ContrastSlot::Unarmed)&&(1..=40).contains(&percent){
+            o.contrast=ContrastSlot::Requested(percent);
+        }
+    }
+    pub(super) fn retire_contrast(&self){
+        self.0.lock().unwrap_or_else(|e|e.into_inner()).contrast=ContrastSlot::Retired;
+    }
+    pub(super) fn record_contrast(&self,stdout:bool,line:&str,terminated:bool,oversized:bool){
+        if !contrast_namespace(line){return;}
+        let mut o=self.0.lock().unwrap_or_else(|e|e.into_inner());
+        if o.end.is_some()||o.video_retired{return;}
+        match o.contrast {
+            ContrastSlot::Requested(percent)|ContrastSlot::Sent(percent)=>{
+                if stdout&&terminated&&!oversized&&line==format!("VRFUSION_CONTRAST_V1 {percent}"){
+                    o.contrast=ContrastSlot::Sent(percent);
+                }else if stdout{
+                    o.contrast=ContrastSlot::Retired;
+                }
+            }
+            ContrastSlot::Unarmed if stdout=>o.contrast=ContrastSlot::Retired,
+            _=>(),
+        }
+    }
+    // Historical first scene AU sent by the exact owned launcher, not a
+    // display receipt and not a live estimate of enhancement quality.
+    pub(super) fn contrast_snapshot(&self)->Option<(u8,bool)>{
+        let o=self.0.lock().unwrap_or_else(|e|e.into_inner());
+        if o.end.is_some()||o.video_retired{return None;}
+        match o.contrast{
+            ContrastSlot::Requested(p)=>Some((p,false)),
+            ContrastSlot::Sent(p)=>Some((p,true)),
+            _=>None,
+        }
     }
     pub fn finish(&self,end:OwnedExit){
         self.finish_with_diagnostic(end,None);
@@ -303,6 +349,37 @@ impl Session{
 }
 #[cfg(test)]
 mod tests{
+    #[test]
+    fn contrast_receipt_exact_owner_and_strength(){
+        let a=Session::default();
+        assert_eq!(a.contrast_snapshot(),None);
+        a.arm_contrast(20);
+        assert_eq!(a.contrast_snapshot(),Some((20,false)));
+        a.record_contrast(false,"VRFUSION_CONTRAST_V1 20",true,false);
+        assert_eq!(a.contrast_snapshot(),Some((20,false)));
+        a.record_contrast(true,"VRFUSION_CONTRAST_V1 20",true,false);
+        assert_eq!(a.contrast_snapshot(),Some((20,true)));
+        a.record_contrast(true,"VRFUSION_CONTRAST_V1 20",true,false);
+        assert_eq!(a.contrast_snapshot(),Some((20,true)));
+        a.retire_stdout();
+        assert_eq!(a.contrast_snapshot(),None);
+        a.arm_contrast(20);
+        assert_eq!(a.contrast_snapshot(),None);
+        for bad in ["VRFUSION_CONTRAST_V1 020","VRFUSION_CONTRAST_V1 19","VRFUSION_CONTRAST_V1 20 extra"]{
+            let b=Session::default();b.arm_contrast(20);
+            b.record_contrast(true,bad,true,false);
+            assert_eq!(b.contrast_snapshot(),None);
+        }
+        let b=Session::default();b.record_contrast(true,"VRFUSION_CONTRAST_V1 20",true,false);b.arm_contrast(20);
+        assert_eq!(b.contrast_snapshot(),None);
+        let b=Session::default();b.arm_contrast(20);b.record_contrast(true,"VRFUSION_CONTRAST_V1 20",false,false);
+        assert_eq!(b.contrast_snapshot(),None);
+        let b=Session::default();b.arm_contrast(20);b.record_contrast(true,"VRFUSION_CONTRAST_V1 20",true,true);
+        assert_eq!(b.contrast_snapshot(),None);
+        let b=Session::default();b.arm_contrast(20);b.finish(OwnedExit::Clean);
+        assert_eq!(b.contrast_snapshot(),None);
+    }
+
     use super::*;
     #[test]fn appkey_scene_token_is_owned_independently_of_video_generation(){
         let owner=Session::default();let token=owner.scene_owner();let other=Session::default();

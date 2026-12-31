@@ -80,7 +80,7 @@ pub fn run_with_audio(
     phone_address: Option<String>,
     audio: AudioSelection,
 ) -> Receiver<Outcome> {
-    run_with_audio_timeout(root, operation, adb_serial, phone_address, audio, wait_limit(operation),None,false)
+    run_with_audio_timeout(root, operation, adb_serial, phone_address, audio, wait_limit(operation),None,false,0,false)
 }
 
 #[cfg(test)]
@@ -91,7 +91,7 @@ fn run_with_timeout(
     phone_address: Option<String>,
     timeout: Duration,
 ) -> Receiver<Outcome> {
-    run_with_audio_timeout(root, operation, adb_serial, phone_address, AudioSelection::default(), timeout,None,false)
+    run_with_audio_timeout(root, operation, adb_serial, phone_address, AudioSelection::default(), timeout,None,false,0,false)
 }
 
 pub fn run_owned_start(root:PathBuf,adb_serial:Option<String>,phone_address:Option<String>,audio:AudioSelection,
@@ -103,7 +103,12 @@ pub fn run_owned_start(root:PathBuf,adb_serial:Option<String>,phone_address:Opti
 // retire this same owner synchronously on Stop/replacement/route loss.
 pub fn run_owned_start_with_audio_clock(root:PathBuf,adb_serial:Option<String>,phone_address:Option<String>,
     audio:AudioSelection,stages:stage_telemetry::Session,request_audio_clock:bool)->Receiver<Outcome>{
-    run_with_audio_timeout(root,Operation::Start,adb_serial,phone_address,audio,START_WAIT_LIMIT,Some(stages),request_audio_clock)
+    run_owned_start_with_experiments(root,adb_serial,phone_address,audio,stages,request_audio_clock,0,false)
+}
+
+pub fn run_owned_start_with_experiments(root:PathBuf,adb_serial:Option<String>,phone_address:Option<String>,
+    audio:AudioSelection,stages:stage_telemetry::Session,request_audio_clock:bool,contrast_percent:u8,center_qp:bool)->Receiver<Outcome>{
+    run_with_audio_timeout(root,Operation::Start,adb_serial,phone_address,audio,START_WAIT_LIMIT,Some(stages),request_audio_clock,contrast_percent,center_qp)
 }
 
 fn run_with_audio_timeout(
@@ -115,8 +120,10 @@ fn run_with_audio_timeout(
     timeout: Duration,
     stages:Option<stage_telemetry::Session>,
     request_audio_clock:bool,
+    contrast_percent:u8,
+    center_qp:bool,
 ) -> Receiver<Outcome> {
-    run_with_audio_timeout_with_nonce(root,operation,adb_serial,phone_address,audio,timeout,stages,request_audio_clock,diagnostic_nonce)
+    run_with_audio_timeout_with_nonce(root,operation,adb_serial,phone_address,audio,timeout,stages,request_audio_clock,contrast_percent,center_qp,diagnostic_nonce)
 }
 
 fn run_with_audio_timeout_with_nonce(
@@ -128,6 +135,8 @@ fn run_with_audio_timeout_with_nonce(
     timeout: Duration,
     stages:Option<stage_telemetry::Session>,
     request_audio_clock:bool,
+    contrast_percent:u8,
+    center_qp:bool,
     make_nonce:impl FnOnce()->Option<String>+Send+'static,
 ) -> Receiver<Outcome> {
     let (tx, rx) = mpsc::channel();
@@ -138,7 +147,7 @@ fn run_with_audio_timeout_with_nonce(
         .spawn(move || {
             // Only our explicit argument validator, not arbitrary OS InvalidInput,
             // authorizes the canonical INVALID_INPUT code.
-            let invalid=invalid_start(operation,adb_serial.as_deref(),phone_address.as_deref(),&audio);
+            let invalid=invalid_start(operation,adb_serial.as_deref(),phone_address.as_deref(),&audio)||!valid_contrast_request(operation,contrast_percent)||!valid_center_qp_request(operation,contrast_percent,center_qp);
             let nonce=(operation==Operation::Start).then(make_nonce).flatten();
             let request_audio_clock=request_audio_clock && operation==Operation::Start && stages.is_some()
                 && nonce.is_some()&&capture_clock_playback_only(&audio);
@@ -150,9 +159,10 @@ fn run_with_audio_timeout_with_nonce(
                 &audio,
                 nonce.as_deref(),
                 if request_audio_clock{stages.as_ref()}else{None},
+                contrast_percent,center_qp,
             );
             match result {
-                Ok((child,clock_requested)) => supervise(child, operation, timeout, tx,stages,nonce,clock_requested),
+                Ok((child,clock_requested)) => supervise(child, operation, timeout, tx,stages,nonce,clock_requested,contrast_percent),
                 Err(error) => {
                     if let Some(stages)=stages{stages.retire_audio_clock();}
                     let mut failure=outcome(operation,Status::Failed,error.to_string());
@@ -178,6 +188,14 @@ fn capture_clock_playback_only(audio:&AudioSelection)->bool{
 fn valid_diagnostic_nonce(nonce:&str)->bool{
     nonce.len()==32&&nonce.bytes().all(|b|matches!(b,b'0'..=b'9'|b'a'..=b'f'))&&nonce.bytes().any(|b|b!=b'0')
 }
+fn valid_contrast_request(operation:Operation,percent:u8)->bool{
+    percent==0||(operation==Operation::Start&&(1..=40).contains(&percent))
+}
+
+fn valid_center_qp_request(operation:Operation,percent:u8,center_qp:bool)->bool{
+    !center_qp||(operation==Operation::Start&&percent==0)
+}
+
 fn launch(
     root: &Path,
     operation: Operation,
@@ -186,7 +204,12 @@ fn launch(
     audio: &AudioSelection,
     nonce: Option<&str>,
     audio_clock_owner:Option<&stage_telemetry::Session>,
+    contrast_percent:u8,
+    center_qp:bool,
 ) -> std::io::Result<(Child,bool)> {
+    if !valid_contrast_request(operation,contrast_percent)||!valid_center_qp_request(operation,contrast_percent,center_qp){
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput,"Invalid experimental SDR contrast request"));
+    }
     if operation == Operation::Start && [adb_serial, phone_address].into_iter().flatten().any(|s| s.starts_with('-')) {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "Invalid launcher argument"));
     }
@@ -223,6 +246,8 @@ fn launch(
             command.arg("-Stop");
         }
         Operation::Start => {
+            if contrast_percent>0{command.arg("-ExperimentalSdrContrastPercent").arg(contrast_percent.to_string());}
+            if center_qp{command.arg("-ExperimentalCenterQp");}
             if let Some(nonce)=nonce{command.env(DIAG_ENV,nonce);}
             command
                 .env_remove("VRFUSION_ADB_SERIAL")
@@ -294,7 +319,7 @@ fn has_audio_clock_namespace(bytes:&[u8])->bool{
     bytes.windows(AUDIO_CLOCK_NAMESPACE.len()).any(|part|part==AUDIO_CLOCK_NAMESPACE.as_bytes())
 }
 fn has_stage_namespace(bytes:&[u8])->bool{
-    bytes.starts_with(b"VRFUSION_STAGE_")||bytes.starts_with(b"VRFUSION_VRAM_")||bytes.starts_with(b"VRFUSION_ADAPTER_")
+    bytes.starts_with(b"VRFUSION_STAGE_")||bytes.starts_with(b"VRFUSION_VRAM_")||bytes.starts_with(b"VRFUSION_ADAPTER_")||bytes.starts_with(b"VRFUSION_CONTRAST_")
 }
 
 // Cap input bytes before allocating, split both CR progress records and LF lines.
@@ -423,7 +448,7 @@ impl Log {
             PipeEvent::StdoutEof=>self.diagnostic.stdout_eof=true,
             PipeEvent::StdoutReadFailed=>{},
             PipeEvent::Record{stdout,line,terminated,oversized}=>{
-                if !self.diagnostic.record(stdout,&line,terminated,oversized) && !oversized {
+                if !self.diagnostic.record(stdout,&line,terminated,oversized) && !oversized && !stage_telemetry::contrast_namespace(&line) {
                     self.record(stdout,&line);
                 }
             }
@@ -439,8 +464,10 @@ impl Log {
             PipeEvent::Record{line,..}=>stage_telemetry::audio_clock_namespace(line)&&
                 self.diagnostic.nonce.as_ref().is_some_and(|nonce|line.contains(nonce.as_str())),
         };
+        let early_contrast=matches!(&event,PipeEvent::Record{stdout:true,line,..} if stage_telemetry::contrast_namespace(line));
         self.event(event);
         if let Some(stages)=stages{
+            if early_contrast{stages.retire_contrast();}
             if lost_stdout{stages.retire_stdout();}
             else if retire||self.diagnostic.candidate.is_some(){stages.retire_audio_clock();}
         }
@@ -452,7 +479,9 @@ impl Log {
         match &event{
             PipeEvent::StdoutEof|PipeEvent::StdoutReadFailed=>stages.retire_stdout(),
             PipeEvent::Record{stdout,line,terminated,oversized}=>{
-                if stage_telemetry::audio_clock_namespace(line){
+                if stage_telemetry::contrast_namespace(line){
+                    stages.record_contrast(*stdout,line,*terminated,*oversized);
+                }else if stage_telemetry::audio_clock_namespace(line){
                     stages.record_audio_clock_with_clock(*stdout,line,*terminated,*oversized,now);
                 }else if *stdout&&*terminated&&!*oversized&&!has_diagnostic_namespace(line.as_bytes()){
                     stages.record_with_clock(line,now);
@@ -565,7 +594,7 @@ fn follow_owned_stages(mut child:Child,lines:Receiver<PipeEvent>,stages:stage_te
     stages.finish_with_diagnostic(end,diagnostic);
 }
 
-fn supervise(mut child: Child, operation: Operation, timeout: Duration, result: Sender<Outcome>,stages:Option<stage_telemetry::Session>,nonce:Option<String>,request_audio_clock:bool) {
+fn supervise(mut child: Child, operation: Operation, timeout: Duration, result: Sender<Outcome>,stages:Option<stage_telemetry::Session>,nonce:Option<String>,request_audio_clock:bool,contrast_percent:u8) {
     let (lines_tx, lines) = mpsc::sync_channel(128);
     let stdout_tx = lines_tx.clone();
     let started_readers = child
@@ -655,6 +684,7 @@ fn supervise(mut child: Child, operation: Operation, timeout: Duration, result: 
                                 if let Some(nonce)=log.diagnostic.nonce.as_deref(){stages.arm_audio_clock(nonce);}
                                 else{stages.retire_audio_clock();}
                             }else{stages.retire_audio_clock();}
+                            if sent&&exit.is_none(){stages.arm_contrast(contrast_percent);}
                             follow_owned_stages(child,lines,stages.clone(),log);return;
                         }
                     }
@@ -1227,7 +1257,7 @@ exit 0
             let stub=Stub::new(body);
             let stages=owned.then(stage_telemetry::Session::default);
             if retired{stages.as_ref().unwrap().retire_audio_clock();}
-            let rx=run_with_audio_timeout_with_nonce(stub.0.clone(),op,None,None,audio,wait_limit(op),stages.clone(),true,move||rng_ok.then(||NONCE.into()));
+            let rx=run_with_audio_timeout_with_nonce(stub.0.clone(),op,None,None,audio,wait_limit(op),stages.clone(),true,0,false,move||rng_ok.then(||NONCE.into()));
             let outcome=rx.recv_timeout(Duration::from_secs(15)).unwrap();
             assert_eq!(outcome.status,if op==Operation::Stop{Status::Stopped}else{Status::Started});
             assert_eq!(fs::read_to_string(stub.0.join("flag")).unwrap(),"0");
@@ -1321,6 +1351,66 @@ exit 0
     }
 
     #[test]
+    fn owned_contrast_stdout_reports_only_the_expected_scene_receipt(){
+        let stub=Stub::new(r#"
+param([int]$ExperimentalSdrContrastPercent=0)
+Write-Output 'VRFUSION_START status=accepted'
+Write-Output "VRFUSION_CONTRAST_V1 $ExperimentalSdrContrastPercent"
+$clock=[Diagnostics.Stopwatch]::StartNew()
+while(!(Test-Path -LiteralPath (Join-Path $PSScriptRoot 'exit-gate')) -and $clock.ElapsedMilliseconds -lt 10000){Start-Sleep -Milliseconds 40}
+exit 0
+"#);
+        let owner=stage_telemetry::Session::default();
+        let rx=run_owned_start_with_experiments(stub.0.clone(),None,None,AudioSelection::default(),owner.clone(),false,20,false);
+        assert_eq!(rx.recv_timeout(Duration::from_secs(15)).unwrap().status,Status::Started);
+        let deadline=Instant::now()+Duration::from_secs(5);
+        while owner.contrast_snapshot()!=Some((20,true)){assert!(Instant::now()<deadline);thread::sleep(POLL);}
+        fs::write(stub.0.join("exit-gate"),b"go").unwrap();
+        let deadline=Instant::now()+Duration::from_secs(5);
+        while owner.ended().is_none(){assert!(Instant::now()<deadline);thread::sleep(POLL);}
+        assert_eq!(owner.contrast_snapshot(),None);
+    }
+
+    #[test]
+    fn center_qp_launch_is_exclusive_and_explicit(){
+        let body=r#"
+param([switch]$Stop,[switch]$ExperimentalCenterQp,[int]$ExperimentalSdrContrastPercent=0)
+[IO.File]::WriteAllText((Join-Path $PSScriptRoot 'qp'),[string]$ExperimentalCenterQp.IsPresent)
+if($Stop){Write-Output 'VRFUSION_STOP status=stopped'}else{Write-Output 'VRFUSION_START status=accepted'}
+exit 0
+"#;
+        for (op,pct,qp,ok) in [(Operation::Start,0,true,true),(Operation::Start,0,false,true),(Operation::Stop,0,true,false),(Operation::Start,20,true,false)]{
+            let stub=Stub::new(body);
+            let rx=run_with_audio_timeout(stub.0.clone(),op,None,None,AudioSelection::default(),wait_limit(op),None,false,pct,qp);
+            let outcome=rx.recv_timeout(Duration::from_secs(15)).unwrap();
+            if ok{assert_eq!(outcome.status,Status::Started);assert_eq!(fs::read_to_string(stub.0.join("qp")).unwrap(),if qp{"True"}else{"False"});}
+            else{assert_eq!(outcome.status,Status::Failed);assert!(!stub.0.join("qp").exists());}
+        }
+    }
+
+    #[test]
+    fn explicit_contrast_argument_is_one_start_only() {
+        let body=r#"
+param([switch]$Stop,[int]$ExperimentalSdrContrastPercent=0)
+[IO.File]::WriteAllText((Join-Path $PSScriptRoot 'contrast'),[string]$ExperimentalSdrContrastPercent)
+if($Stop){Write-Output 'VRFUSION_STOP status=stopped'}else{Write-Output 'VRFUSION_START status=accepted'}
+exit 0
+"#;
+        for (op,percent,ok) in [(Operation::Start,20,true),(Operation::Start,0,true),(Operation::Stop,0,true),(Operation::Stop,20,false),(Operation::Start,41,false)]{
+            let stub=Stub::new(body);
+            let result=run_with_audio_timeout(stub.0.clone(),op,None,None,AudioSelection::default(),wait_limit(op),None,false,percent,false);
+            let outcome=result.recv_timeout(Duration::from_secs(15)).unwrap();
+            if ok{
+                assert_eq!(outcome.status,if op==Operation::Stop{Status::Stopped}else{Status::Started});
+                assert_eq!(fs::read_to_string(stub.0.join("contrast")).unwrap(),percent.to_string());
+            }else{
+                assert_eq!(outcome.status,Status::Failed);
+                assert!(!stub.0.join("contrast").exists());
+            }
+        }
+    }
+
+    #[test]
     fn exited_process_has_drain_grace_and_leading_flags_never_launch() {
         let now = Instant::now();
         assert!(deadline_exceeded(false, now, now));
@@ -1328,7 +1418,7 @@ exit 0
         assert!(!deadline_exceeded(false, now, now + POLL));
         let stub = Stub::new("throw 'must not run'");
         for (serial, address) in [(Some("-Stop"), None), (None, Some("-Stop"))] {
-            let error = launch(&stub.0, Operation::Start, serial, address, &AudioSelection::default(),None,None).unwrap_err();
+            let error = launch(&stub.0, Operation::Start, serial, address, &AudioSelection::default(),None,None,0,false).unwrap_err();
             assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
         }
     }

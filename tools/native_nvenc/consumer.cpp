@@ -28,6 +28,8 @@
 #endif
 #include "stereo_downscale_session.h"
 #include "stereo_downscale_gpu.h"
+#include "sdr_contrast_runtime.h"
+#include "center_qp_runtime.h"
 #ifdef VRFUSION_H2_SELECTED_ADB
 #include "h2_selected_transport.h"
 #include "h2_preview_pipe.h"
@@ -50,6 +52,9 @@
 using Microsoft::WRL::ComPtr;
 using namespace vrfusion_gpu_stream;
 using Clock=std::chrono::steady_clock;
+static_assert(kWidth==vrfusion_native::sdr_luma_contrast::kPreviewWidth&&
+              kHeight==vrfusion_native::sdr_luma_contrast::kPreviewHeight&&
+              kFormat==vrfusion_native::sdr_luma_contrast::kExpectedRgba8Format,"P5 applies only to the exact native RGBA8 stereo geometry");
 
 struct Stop:std::exception{};
 // Windows can round Sleep(1) to 15.6ms when no other process raises timer
@@ -74,6 +79,8 @@ static void hr(HRESULT r,const char* s){if(FAILED(r))hrFailure(r,s);}
 static double ms(Clock::duration d){return std::chrono::duration<double,std::milli>(d).count();}
 static LONG64 ticks(){LARGE_INTEGER t{};QueryPerformanceCounter(&t);return t.QuadPart;}
 struct Args{std::wstring host,stopFile,codec=L"hevc",hdr=L"off";int port=6004,bitrate=50,seconds=0;double fps=120;
+ bool centerQp=false;
+ unsigned contrastPercent=0; // one explicit experimental session only
  // Trusted in-process selection only. No CLI flag may manufacture a peer ACK.
  vrfusion_native::downscale::Selection downscale{};
 #ifdef VRFUSION_H2_SELECTED_ADB
@@ -90,6 +97,13 @@ struct Args{std::wstring host,stopFile,codec=L"hevc",hdr=L"off";int port=6004,bi
 #endif
 };
 static Args parse(int argc,wchar_t**argv){Args a;for(int i=1;i<argc;i+=2){if(i+1==argc)throw std::invalid_argument("missing value");std::wstring k=argv[i],v=argv[i+1];size_t pos=0;
+    if(k==L"--experimental-center-qp"){if(a.centerQp||v!=L"1")throw std::invalid_argument("invalid center QP opt-in");a.centerQp=true;continue;}
+    if(k==L"--experimental-sdr-contrast-percent"){
+      if(a.contrastPercent)throw std::invalid_argument("duplicate SDR contrast");
+      a.contrastPercent=vrfusion_native::sdr_luma_contrast::ParsePreviewPercent(v);
+      if(!a.contrastPercent)throw std::invalid_argument("SDR contrast strength 1..40");
+      continue;
+    }
 #ifdef VRFUSION_H2_SELECTED_ADB
     if(k==L"--h2-selected-preview-eye"){if(a.h2PreviewEye)throw std::invalid_argument("duplicate H2 preview");const auto eye=std::stoul(v,&pos);if(pos!=v.size()||eye<540||eye>=1080||(eye&1))throw std::invalid_argument("H2 preview eye");a.h2PreviewEye=static_cast<unsigned>(eye);continue;}
 #endif
@@ -114,6 +128,35 @@ static Args parse(int argc,wchar_t**argv){Args a;for(int i=1;i<argc;i+=2){if(i+1
 #ifdef VRFUSION_H2_SELECTED_ADB
     if(a.h2PreviewEye&&(a.host!=L"127.0.0.1"||a.hdr!=L"off"||a.bitrate==0||a.seconds<5||a.seconds>25))throw std::invalid_argument("H2 explicit preview requires local SDR CBR and 5–25s");
 #endif
+    if(a.contrastPercent){
+      bool incompatible=a.hdr!=L"off"||a.bitrate==0||a.downscale.request.explicitOptIn||static_cast<bool>(a.downscale.current);
+#ifdef VRFUSION_H2_SELECTED_ADB
+      incompatible=incompatible||a.h2PreviewEye!=0||static_cast<bool>(a.selectedH2);
+#endif
+#ifdef VRFUSION_TEST_RECONFIGURE
+      incompatible=incompatible||a.testBitrate!=0;
+#endif
+#ifdef VRFUSION_TEST_DOWNSCALE
+      incompatible=incompatible||a.testDownscaleEye!=0;
+#endif
+      using namespace vrfusion_native::sdr_luma_contrast;
+      if(!PreviewAllowed(a.contrastPercent,a.codec==L"h264"?Mode::SdrH264:Mode::SdrHevc,a.fps,incompatible))
+        throw std::invalid_argument("experimental SDR contrast requires native SDR CBR at up to 60 FPS without other previews");
+    }
+    if(a.centerQp){
+      bool conflict=a.contrastPercent!=0||a.downscale.request.explicitOptIn||static_cast<bool>(a.downscale.current);
+#ifdef VRFUSION_H2_SELECTED_ADB
+      conflict=conflict||a.h2PreviewEye!=0||static_cast<bool>(a.selectedH2);
+#endif
+#ifdef VRFUSION_TEST_RECONFIGURE
+      conflict=conflict||a.testBitrate!=0;
+#endif
+#ifdef VRFUSION_TEST_DOWNSCALE
+      conflict=conflict||a.testDownscaleEye!=0;
+#endif
+      if(!vrfusion_native::qp_preview::SessionAllowed(a.codec==L"h264",a.hdr==L"off",a.bitrate,a.fps,conflict))
+        throw std::invalid_argument("center QP requires native H264 SDR CBR <=60 FPS, no other preview");
+    }
     return a;}
 // Keep the launcher recovery category stable while reporting the actual Winsock
 // stage and error. Configuration and socket setup errors remain hard failures.
@@ -135,9 +178,12 @@ struct Sock {SOCKET s=INVALID_SOCKET;bool started=false;DWORD sendTimeoutMs=kNat
 };
 struct SlotIn{ComPtr<ID3D11Texture2D> texture;ComPtr<IDXGIKeyedMutex> key;ComPtr<ID3D11ShaderResourceView> sourceView;vrfusion_native::GpuHdrP010::Surface converted;NV_ENC_REGISTERED_PTR reg=nullptr;NV_ENC_INPUT_PTR mapped=nullptr;bool held=false,inFlight=false;LONG64 seq=0,epoch=0,qpc=0;
  std::unique_ptr<vrfusion_native::downscale::GpuAreaScaler> scaled;
+ vrfusion_native::sdr_luma_contrast::GpuContrast::Surface contrastSurface;
+ vrfusion_native::qp_preview::Map centerMap{};
 };
 struct Consumer{
- Args a;HANDLE mapping=nullptr;State* st=nullptr;uint64_t gen=0,vramSeq=0;uint32_t pid=0,producer=0;LONG64 epoch=0;bool claimed=false,active=false;
+ Args a;HANDLE mapping=nullptr;State* st=nullptr;uint64_t gen=0,vramSeq=0;uint32_t pid=0,producer=0;LONG64 epoch=0;bool claimed=false,active=false;bool contrastReported=false,centerQpReported=false;
+ vrfusion_gpu_stream::geometry::Reader centerGeometry;
  vrfusion_native::AdapterKey producerAdapter{};
  vrfusion_native::NativePowerFence powerFence;
  ComPtr<ID3D11Device> device;ComPtr<ID3D11DeviceContext> ctx;ComPtr<ID3D11Device1> dev1;ComPtr<IDXGIAdapter3> adapter3;vrfusion_native::VramBudgetGuard vramGuard;std::array<SlotIn,kSlots> slots;std::unique_ptr<vrfusion_native::GpuHdrP010> converter;std::unique_ptr<vrfusion_native::GpuHdr10PlusAnalysis> dynamicAnalysis;std::unique_ptr<vrfusion_native::GpuDoviLuma> doviAnalysis;std::unique_ptr<vrfusion_native::DoviRpu> doviRpu;uint64_t doviNormalized=0,doviLoggedEpoch=0;NV_ENC_BUFFER_FORMAT inputFormat=NV_ENC_BUFFER_FORMAT_ABGR;
@@ -149,6 +195,7 @@ struct Consumer{
  bool testIssued=false,testPending=false;uint64_t testBefore=0;
 #endif
  std::optional<vrfusion_native::downscale::ScaleSession> scale;
+ std::unique_ptr<vrfusion_native::sdr_luma_contrast::GpuContrast> contrast;
 #ifdef VRFUSION_H2_SELECTED_ADB
  std::unique_ptr<vrfusion_native::h2::SenderSession> selectedSender;
  bool selectedVisibleReported=false;
@@ -275,6 +322,7 @@ struct Consumer{
   vrfusion_native::MappingView ready;vrfusion_native::WaitReadyMapping(ready,kMapName,std::chrono::seconds(5),
     [&]{if(cancelled())throw Stop();checkPowerFence();},[&](const std::string& reason){std::cout<<"GPU_NATIVE_WAIT_READY reason="<<reason<<"\n"<<std::flush;});
   ready.Transfer(mapping,st);gen=st->generation;producer=st->producerPid;producerAdapter=adapterKey();guard(false);
+  if(a.centerQp)req(centerGeometry.Open(producer,gen),"center QP geometry sidecar unavailable");
   ComPtr<IDXGIFactory1> factory;hr(CreateDXGIFactory1(IID_PPV_ARGS(&factory)),"factory");ComPtr<IDXGIAdapter1> adapter;
   vrfusion_native::AdapterAffinity affinity(producerAdapter);bool enumerationComplete=false;
   for(UINT i=0;;++i){ComPtr<IDXGIAdapter1> ad;auto r=factory->EnumAdapters1(i,&ad);if(r==DXGI_ERROR_NOT_FOUND){enumerationComplete=true;break;}hr(r,"enumerate adapters");DXGI_ADAPTER_DESC1 d{};hr(ad->GetDesc1(&d),"adapter desc");if(affinity.Observe(d.VendorId,{static_cast<int32_t>(d.AdapterLuid.HighPart),static_cast<uint32_t>(d.AdapterLuid.LowPart)})){adapter=ad;break;}}
@@ -293,6 +341,11 @@ struct Consumer{
   NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS open{};open.version=NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_VER;open.device=device.Get();open.deviceType=NV_ENC_DEVICE_TYPE_DIRECTX;open.apiVersion=NVENCAPI_VERSION;check(api.nvEncOpenEncodeSessionEx(&open,&enc),"open NVENC");
   const bool h264=a.codec==L"h264",main10=a.hdr!=L"off";const GUID codec=h264?NV_ENC_CODEC_H264_GUID:NV_ENC_CODEC_HEVC_GUID;
   NV_ENC_PRESET_CONFIG p{};p.version=NV_ENC_PRESET_CONFIG_VER;p.presetCfg.version=NV_ENC_CONFIG_VER;check(api.nvEncGetEncodePresetConfigEx(enc,codec,NV_ENC_PRESET_P1_GUID,NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY,&p),"preset");NV_ENC_CONFIG cfg=p.presetCfg;cfg.version=NV_ENC_CONFIG_VER;cfg.profileGUID=h264?NV_ENC_H264_PROFILE_HIGH_GUID:(main10?NV_ENC_HEVC_PROFILE_MAIN10_GUID:NV_ENC_HEVC_PROFILE_MAIN_GUID);cfg.gopLength=std::max(1u,static_cast<unsigned>(std::lround(a.fps/4)));cfg.frameIntervalP=1;
+  if(a.centerQp){
+    req(!scale&&!converter&&!a.contrastPercent&&a.codec==L"h264"&&a.hdr==L"off"&&a.bitrate>0&&a.fps<=60,
+        "center QP incompatible runtime geometry");
+    cfg.rcParams.qpMapMode=NV_ENC_QP_MAP_DELTA;
+  }
   cfg.rcParams.enableLookahead=0;cfg.rcParams.lookaheadDepth=0;cfg.rcParams.zeroReorderDelay=1;cfg.rcParams.enableAQ=0;cfg.rcParams.enableTemporalAQ=0;cfg.rcParams.multiPass=NV_ENC_MULTI_PASS_DISABLED;
   if(a.bitrate==0){cfg.rcParams.rateControlMode=NV_ENC_PARAMS_RC_CONSTQP;cfg.rcParams.constQP={18,18,18};}else{cfg.rcParams.rateControlMode=NV_ENC_PARAMS_RC_CBR;cfg.rcParams.averageBitRate=static_cast<uint32_t>(a.bitrate)*1000000;cfg.rcParams.maxBitRate=cfg.rcParams.averageBitRate;const uint32_t vbvBits=vrfusion_native::VbvBits(cfg.rcParams.averageBitRate,a.fps);cfg.rcParams.vbvBufferSize=vbvBits;cfg.rcParams.vbvInitialDelay=vbvBits;}
   // Same SDR range/primaries/transfer for both codec-specific VUI structures.
@@ -318,10 +371,18 @@ struct Consumer{
    testCfg=cfg;testInit=init;testInit.encodeConfig=&testCfg;
   }
 #endif
+  if(a.contrastPercent){
+   using namespace vrfusion_native::sdr_luma_contrast;
+   req(!converter&&!scale&&a.hdr==L"off"&&a.bitrate>0&&inputFormat==NV_ENC_BUFFER_FORMAT_ABGR&&
+       PreviewAllowed(a.contrastPercent,a.codec==L"h264"?Mode::SdrH264:Mode::SdrHevc,a.fps,false),
+       "SDR contrast source/codec conflict");
+   contrast=std::make_unique<GpuContrast>(device.Get(),a.contrastPercent,a.codec==L"h264"?Mode::SdrH264:Mode::SdrHevc,gen);
+  }
   for(auto& sl:slots){
    if(converter){hr(device->CreateShaderResourceView(sl.texture.Get(),nullptr,&sl.sourceView),"HDR source SRV");sl.converted=converter->CreateSurface();}
    ID3D11Texture2D* encodeTexture=converter?sl.converted.texture.Get():sl.texture.Get();
    if(scale){sl.scaled=std::make_unique<vrfusion_native::downscale::GpuAreaScaler>(device.Get(),scale->Geometry(),scale->Input(),sl.texture.Get());encodeTexture=sl.scaled->Output();}
+   if(contrast){sl.contrastSurface=contrast->CreateSurface(sl.texture.Get());encodeTexture=sl.contrastSurface.Output();}
    NV_ENC_REGISTER_RESOURCE reg{};reg.version=NV_ENC_REGISTER_RESOURCE_VER;reg.resourceType=NV_ENC_INPUT_RESOURCE_TYPE_DIRECTX;reg.width=EncodeWidth();reg.height=EncodeHeight();reg.resourceToRegister=encodeTexture;reg.bufferFormat=inputFormat;reg.bufferUsage=NV_ENC_INPUT_IMAGE;check(api.nvEncRegisterResource(enc,&reg),"register GPU input");sl.reg=reg.registeredResource;}
   NV_ENC_CREATE_BITSTREAM_BUFFER bs{};bs.version=NV_ENC_CREATE_BITSTREAM_BUFFER_VER;check(api.nvEncCreateBitstreamBuffer(enc,&bs),"output bitstream");bitstream=bs.bitstreamBuffer;
   event=CreateEventW(nullptr,FALSE,FALSE,nullptr);eos=CreateEventW(nullptr,FALSE,FALSE,nullptr);req(event&&eos,"create NVENC event");NV_ENC_EVENT_PARAMS ev{};ev.version=NV_ENC_EVENT_PARAMS_VER;ev.completionEvent=event;check(api.nvEncRegisterAsyncEvent(enc,&ev),"register output event");eventRegistered=true;ev.completionEvent=eos;check(api.nvEncRegisterAsyncEvent(enc,&ev),"register EOS event");eosRegistered=true;
@@ -359,6 +420,16 @@ struct Consumer{
   // Already handed to TCP before this check; cannot retract in-flight bytes.
   return true;
  }
+ vrfusion_native::sdr_luma_contrast::FrameEvidence checkContrastFrame(const SlotIn& sl,vrfusion_native::sdr_luma_contrast::Stage stage){
+  using namespace vrfusion_native::sdr_luma_contrast;
+  guard(true);const auto now=ticks();
+  FrameEvidence e{st->generation,static_cast<uint64_t>(sl.epoch),static_cast<uint64_t>(Load64(&st->epoch)),
+   static_cast<uint64_t>(sl.seq),static_cast<uint64_t>(lastSeq),claimed&&active&&alive(true),
+   sl.held,sl.mapped!=nullptr,sl.inFlight,sl.qpc>0&&sl.qpc<=now&&qpf.QuadPart>0&&(now-sl.qpc)*1000.0/qpf.QuadPart<=100};
+  req(contrast&&sl.epoch>0&&sl.seq>0&&lastSeq>=0&&contrast->Current(e,stage),"SDR contrast frame ownership lost");
+  guard(true);req(Load64(&st->epoch)==sl.epoch,"SDR contrast epoch changed");
+  return e;
+ }
  bool encode(SlotIn& sl){
   guard(true);const LONG64 auEpoch=sl.epoch;
   if(Load64(&st->epoch)!=auEpoch){lastSeq=sl.seq;release(sl);++skipped;return false;}
@@ -377,6 +448,14 @@ struct Consumer{
    // rather than return the keyed source while compute may still read it.
    abandoned=true;ctx->Flush();
   }
+  if(contrast){
+   const auto evidence=checkContrastFrame(sl,vrfusion_native::sdr_luma_contrast::Stage::Dispatch);
+   // A dispatch or copy may still read the keyed texture if map or submit
+   // fails. Only real encoder completion permits returning the key again.
+   abandoned=true;
+   req(contrast->Dispatch(ctx.Get(),sl.contrastSurface,evidence),"SDR contrast dispatch rejected");
+   ctx->Flush();
+  }
   vrfusion_native::DoviRpu::Result rpu{};
   NV_ENC_MAP_INPUT_RESOURCE map{};map.version=NV_ENC_MAP_INPUT_RESOURCE_VER;map.registeredResource=sl.reg;check(api.nvEncMapInputResource(enc,&map),"map frame");sl.mapped=map.mappedResource;req(map.mappedBufferFmt==inputFormat,"mapped format mismatch");
   NV_ENC_PIC_PARAMS p{};p.version=NV_ENC_PIC_PARAMS_VER;p.inputBuffer=sl.mapped;p.bufferFmt=inputFormat;p.inputWidth=EncodeWidth();p.inputHeight=EncodeHeight();p.outputBitstream=bitstream;p.completionEvent=event;p.pictureStruct=NV_ENC_PIC_STRUCT_FRAME;p.inputTimeStamp=static_cast<uint64_t>(sl.seq);p.inputDuration=1;p.frameIdx=static_cast<uint32_t>(sl.seq);
@@ -390,6 +469,18 @@ struct Consumer{
   if(dynamicAnalysis){dynamicSei.payloadType=4;dynamicSei.payloadSize=static_cast<uint32_t>(dynamicPayload.size());dynamicSei.payload=dynamicPayload.data();p.codecPicParams.hevcPicParams.seiPayloadArrayCnt=1;p.codecPicParams.hevcPicParams.seiPayloadArray=&dynamicSei;}
   if(forceIdr)p.encodePicFlags=NV_ENC_PIC_FLAG_FORCEIDR|NV_ENC_PIC_FLAG_OUTPUT_SPSPPS;
   if(sl.scaled)checkScaleFrame(sl,vrfusion_native::downscale::ScaleStage::Submit);
+  if(contrast)checkContrastFrame(sl,vrfusion_native::sdr_luma_contrast::Stage::Submit);
+  if(a.centerQp){
+   guard(true);
+   const auto now=ticks();
+   const bool ownsHeld=claimed&&active&&alive(true)&&sl.held&&sl.mapped&&!sl.inFlight&&
+      sl.epoch>0&&sl.seq>lastSeq&&sl.qpc>0&&sl.qpc<=now&&qpf.QuadPart>0&&
+      (now-sl.qpc)*1000.0/qpf.QuadPart<=100&&Load64(&st->epoch)==sl.epoch;
+   req(vrfusion_native::qp_preview::BuildHeld(centerGeometry,producer,gen,static_cast<uint32_t>(&sl-slots.data()),
+       sl.seq,sl.epoch,sl.qpc,ownsHeld,sl.centerMap),"center QP current frame evidence refused");
+   guard(true);req(Load64(&st->epoch)==sl.epoch,"center QP epoch changed");
+   p.qpDeltaMap=sl.centerMap.data();p.qpDeltaMapSize=static_cast<uint32_t>(sl.centerMap.size());
+  }
   const auto code=api.nvEncEncodePicture(enc,&p);if(code!=NV_ENC_SUCCESS){check(code,"encode picture");}sl.inFlight=true;
   if(doviAnalysis){try{const auto luma=doviAnalysis->Readback(ctx.Get());rpu=doviRpu->Generate(luma.minNits,luma.maxNits,luma.meanNits);if(rpu.stats.normalized)++doviNormalized;if(doviLoggedEpoch!=static_cast<uint64_t>(auEpoch)){doviLoggedEpoch=static_cast<uint64_t>(auEpoch);const auto& stt=rpu.stats;std::cout<<"GPU_NATIVE_DOVI_L1 epoch="<<auEpoch<<" measured="<<stt.measured_min<<","<<stt.measured_max<<","<<stt.measured_avg<<" encoded="<<stt.encoded_min<<","<<stt.encoded_max<<","<<stt.encoded_avg<<" normalized="<<stt.normalized<<" samples="<<luma.samples<<"\n"<<std::flush;}}catch(...){if(WaitForSingleObject(event,1000)==WAIT_OBJECT_0)sl.inFlight=false;else abandoned=true;throw;}}
   const auto until=Clock::now()+std::chrono::seconds(1);bool stale=false;
@@ -397,7 +488,7 @@ struct Consumer{
    if(!alive(true)||Load64(&st->epoch)!=auEpoch||cancelled()||(a.seconds&&Clock::now()>=deadline))stale=true;
    if(alive(true))heartbeat();}
   sl.inFlight=false;
-  if(sl.scaled)abandoned=false; // encoder completion owns the private surface fence
+  if(sl.scaled||contrast)abandoned=false; // encoder completion owns the private surface fence
   NV_ENC_LOCK_BITSTREAM lock{};lock.version=NV_ENC_LOCK_BITSTREAM_VER;lock.outputBitstream=bitstream;lock.doNotWait=1;check(api.nvEncLockBitstream(enc,&lock),"lock bitstream");locked=true;const auto encodeDoneQpc=ticks();
   req(lock.outputTimeStamp==static_cast<uint64_t>(sl.seq)&&lock.pictureType!=NV_ENC_PIC_TYPE_B&&lock.bitstreamBufferPtr&&lock.bitstreamSizeInBytes>=5&&lock.bitstreamSizeInBytes<=8*1024*1024,"bad encoded frame identity");
   req(a.codec==L"h264"?vrfusion_native::ValidH264Au(static_cast<const uint8_t*>(lock.bitstreamBufferPtr),lock.bitstreamSizeInBytes,forceIdr):vrfusion_native::ValidAu(static_cast<const uint8_t*>(lock.bitstreamBufferPtr),lock.bitstreamSizeInBytes,forceIdr),"invalid codec AU or missing epoch parameter sets/IDR");
@@ -416,6 +507,10 @@ struct Consumer{
 #ifdef VRFUSION_TEST_DOWNSCALE
   if(a.testDownscaleEye&&forceIdr)std::cout<<"GPU_NATIVE_TEST_DOWNSCALE epoch="<<auEpoch<<" width="<<EncodeWidth()<<" height="<<EncodeHeight()<<" before="<<sent<<" idr=1\n"<<std::flush;
 #endif
+  if(contrast&&!contrastReported&&!(auEpoch&1)){
+    contrastReported=true;std::cout<<"GPU_NATIVE_SDR_CONTRAST_ACTIVE percent="<<a.contrastPercent<<"\n"<<std::flush;
+  }
+  if(a.centerQp&&!centerQpReported&&!(auEpoch&1)){centerQpReported=true;std::cout<<"GPU_NATIVE_CENTER_QP_ACTIVE\n"<<std::flush;}
   epochs.Commit(static_cast<uint64_t>(auEpoch));const vrfusion_telemetry::FrameKey key{gen,static_cast<uint64_t>(auEpoch),static_cast<uint64_t>(sl.seq)};const vrfusion_telemetry::FrameTimings timings{qpf.QuadPart,sl.qpc,tickNow,encodeDoneQpc,ticks()};frameTelemetry.Observe(key,timings);sceneStages.Observe(key,timings);bytes+=packet.size();++sent;lag.push(ms(Clock::now()-capture));age.push(sourceAge+ms(Clock::now()-capture));return true;
  }
  static const char* VramPressureName(vrfusion_native::VramPressure p) noexcept {
@@ -565,6 +660,10 @@ struct Consumer{
  }
 };
 int wmain(int argc,wchar_t**argv){
+ if(argc==2&&std::wstring(argv[1])==L"--native-center-qp-capabilities"){std::cout<<"GPU_NATIVE_CENTER_QP_CAPS:V1=1\n";return 0;}
+ if(argc==2&&std::wstring(argv[1])==L"--native-sdr-contrast-capabilities"){
+  std::cout<<"GPU_NATIVE_SDR_CONTRAST_CAPS:V1=1\n";return 0;
+ }
  if(argc==2&&std::wstring(argv[1])==L"--native-h2-preview-capabilities"){
 #ifdef VRFUSION_H2_SELECTED_ADB
   std::cout<<"GPU_NATIVE_H2_PREVIEW_CAPS:V1=1\n";return 0;
