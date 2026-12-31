@@ -1,5 +1,6 @@
 #include "../driver_vrfusion/src/primary_transfer.h"
 #include "../driver_vrfusion/src/primary_handoff.h"
+#include "../driver_vrfusion/src/imu_session_control.h"
 #include <cstdlib>
 #include <iostream>
 
@@ -286,7 +287,36 @@ static void TestTransfer() {
     }
 }
 
+static void TestExclusiveAdmission(){
+    ImuSession s;
+    auto Cmd=[&](std::string verb,const std::string& ip,const std::string& nonce,uint64_t now,std::string epoch,bool local=true){
+        return HandleImuSessionControl(s,verb+" "+ip+" "+nonce,local,now,epoch);
+    };
+    const std::string ex="BIND_IMU_SESSION_EXCLUSIVE",old="BIND_IMU_SESSION";
+    CHECK(Cmd(ex,aIp,aNonce,100,aEpoch,false).reply=="ERROR:local-only"&&!s.Bound());
+    CHECK(Cmd(ex,aIp,aNonce,100,"").reply=="ERROR:imu-session-mismatch"&&!s.Bound());
+    CHECK(Cmd(ex,aIp,aNonce,100,aNonce).reply=="ERROR:imu-session-mismatch"&&!s.Bound());
+    CHECK(Cmd(ex,aIp,aNonce,100,aEpoch).reset&&s.Exclusive()&&s.Epoch()==aEpoch);
+    auto revision=s.AuthorityRevision();
+    auto dup=Cmd(ex,aIp,aNonce,101,bEpoch);
+    CHECK(dup.reply=="OK:IMU_SESSION_EXCLUSIVE_BOUND"&&!dup.reset&&s.AuthorityRevision()==revision&&s.Epoch()==aEpoch);
+    CHECK(Cmd(old,bIp,bNonce,102,bEpoch).reply=="ERROR:imu-session-mismatch");
+    CHECK(Cmd(ex,bIp,bNonce,102,bEpoch).reply=="ERROR:imu-session-mismatch");
+    CHECK(Cmd(ex,bIp,aNonce,102,bEpoch).reply=="ERROR:imu-session-mismatch");
+    CHECK(s.Exclusive()&&s.Epoch()==aEpoch&&s.AuthorityRevision()==revision);
+    CHECK(HandleImuSessionControl(s,"UNBIND_IMU_SESSION "+bNonce,true,103).reply=="ERROR:imu-session-mismatch");
+    CHECK(HandleImuSessionControl(s,"UNBIND_IMU_SESSION "+aNonce,true,104).reset&&!s.Bound()&&!s.Exclusive());
+    CHECK(Cmd(ex,bIp,aNonce,105,bEpoch).reply=="ERROR:imu-session-mismatch");
+    CHECK(Cmd(ex,bIp,aEpoch,105,bEpoch).reply=="ERROR:imu-session-mismatch");
+    CHECK(Cmd(ex,bIp,bNonce,105,aEpoch).reply=="ERROR:imu-session-mismatch");
+    CHECK(Cmd(ex,bIp,bNonce,105,bEpoch).reset&&s.Exclusive());
+    CHECK(s.Expire(105+ImuSession::kTtlMs)&&!s.Bound());
+    CHECK(Cmd(old,cIp,cNonce,6200,cEpoch).reset&&!s.Exclusive());
+    CHECK(Cmd(ex,cIp,cNonce,6201,aEpoch).reply=="ERROR:imu-session-mismatch");
+    CHECK(Cmd(ex,aIp,std::string(32,'0'),6201,aEpoch).reply=="ERROR:invalid-imu-session");
+}
 int main(){
+    TestExclusiveAdmission();
     TestTransfer();
     using Phase=PrimaryHandoff::Phase;
     // A named lvalue and temporary both use the same safe lvalue overload.

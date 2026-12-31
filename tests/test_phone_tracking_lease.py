@@ -89,7 +89,7 @@ class PhoneTrackingLeaseTests(unittest.TestCase):
     def test_actual_java_owned_video_idle_over_loopback(self):
         src=ROOT/"app_src/com/vrfusion/tracker"
         fixtures=ROOT/"tests/android"
-        sources=[src/name for name in ("PcTrackingLease.java","TcpCommandLine.java","VideoSession.java",
+        sources=[src/name for name in ("PcTrackingLease.java","TcpCommandLine.java","VideoSession.java","CompanionRole.java",
             "AnnexBReader.java","DolbyP81Config.java","OwnedVideoIdleQuery.java")]
         sources += [fixtures/"OwnedVideoIdleQueryTest.java",fixtures/"OwnedVideoIdleLoopback.java"]
         with tempfile.TemporaryDirectory(prefix="vrfusion-i4-lease-java-") as temp:

@@ -398,6 +398,7 @@ class SmokeHarnessI4Tests(unittest.TestCase):
             src_dir / "PcTrackingLease.java",
             src_dir / "AudioCapture.java",
             src_dir / "VideoSession.java",
+            src_dir / "CompanionRole.java",
             src_dir / "AnnexBReader.java",
             src_dir / "DolbyP81Config.java",
         ]

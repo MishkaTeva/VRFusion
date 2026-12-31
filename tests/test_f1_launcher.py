@@ -52,4 +52,49 @@ Assert-Test (!(Test-C5OverlayReply 'OVERLAY_OK;F1_POINTER=ready;C5_MENU=armed' $
         branch=source[source.index('function Open-F1Companion'):source.index('function Test-NativeH264Helper')]
         for forbidden in ('PC_START','SET_PAD','am start','--remove-all','IMU_SESSION','AudioMic'):
             self.assertNotIn(forbidden,branch)
+    def test_exclusive_primary_admission_and_retirement(self):
+        script=r"""
+$ErrorActionPreference='Stop'
+$ast=[System.Management.Automation.Language.Parser]::ParseFile($env:VRF_LAUNCHER,[ref]$null,[ref]$null)
+foreach($node in $ast.FindAll({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in @('New-ImuSession','Bind-ImuSession','Stop-ImuSession','Stop-PhoneTrackingLease','Confirm-ExclusiveVideoRetirement')},$true)){. ([ScriptBlock]::Create($node.Extent.Text))}
+function Assert-Test($ok){if(!$ok){throw 'exclusive fixture assertion failed'}}
+function Confirm-IPv4($Address){return $Address}
+function Test-Cancelled{return $false}
+function Assert-SessionPowerLifetime {}
+function Update-PhoneTrackingLease($Lease) {}
+$script:commands=@();$script:reply='OK:IMU_SESSION_EXCLUSIVE_BOUND'
+function Invoke-ImuSessionCommand($Command,$Expected,[switch]$FinishOnStop){
+    $script:commands+=@($Command)
+    return @{Cancelled=$false;Ok=($script:reply -ceq $Expected);Reply=$script:reply}
+}
+$lease=New-ImuSession '192.0.2.7' -Exclusive
+Bind-ImuSession $lease
+Assert-Test ($lease.Bound -and $lease.Exclusive -and $script:commands.Count -eq 1 -and $script:commands[0] -ceq "BIND_IMU_SESSION_EXCLUSIVE 192.0.2.7 $($lease.Nonce)")
+$script:reply='ERROR:imu-session-mismatch';$bad=$false;try{Stop-ImuSession $lease}catch{$bad=$true};Assert-Test $bad
+$script:reply='OK:IMU_SESSION_UNBOUND';Stop-ImuSession $lease
+$legacy=New-ImuSession '192.0.2.8';$script:reply='OK:IMU_SESSION_BOUND';Bind-ImuSession $legacy
+Assert-Test ($script:commands[-1] -ceq "BIND_IMU_SESSION 192.0.2.8 $($legacy.Nonce)")
+$script:reply='ERROR:imu-session-mismatch';Stop-ImuSession $legacy
+$script:reply='OK:IMU_SESSION_BOUND';$bad=$false;$candidate=New-ImuSession '192.0.2.9' -Exclusive
+try{Bind-ImuSession $candidate}catch{$bad=$true};Assert-Test ($bad -and !$candidate.Bound)
+$phone=@{Address='127.0.0.1';Port=1234;Token=('a'*32);Mode='Owned';VideoIdleSupported=$true;ModernAdvertised=$true}
+$script:idle='IDLE';$script:probeClosed=0
+function New-RefreshProbe($Address,$Port,$Command,$RequestTimeoutMs){Assert-Test ($Command -ceq "PC_VIDEO_IDLE $($phone.Token)");return @{}}
+function Poll-DisplayRefresh($Probe){return @{VideoIdleReply=$script:idle}}
+function Close-RefreshProbe($Probe){$script:probeClosed++}
+Confirm-ExclusiveVideoRetirement $phone
+Assert-Test ($script:probeClosed -eq 1)
+$script:idle='DENIED';$bad=$false;try{Confirm-ExclusiveVideoRetirement $phone}catch{$bad=$true}
+Assert-Test ($bad -and $script:probeClosed -eq 2)
+function Invoke-PhoneTrackingLeaseCommand($Lease,$Verb,$TimeoutMs,[switch]$FinishOnStop){Assert-Test ($Verb -ceq 'PC_STOP' -and $FinishOnStop);return $script:phoneState}
+$script:phoneState='STALE';$bad=$false;try{Stop-PhoneTrackingLease $phone -RequireOwnedAck}catch{$bad=$true};Assert-Test $bad
+$script:phoneState='STOPPED';Stop-PhoneTrackingLease $phone -RequireOwnedAck
+'PASS'
+"""
+        r=subprocess.run([PWSH,'-NoProfile','-NonInteractive','-Command',script],env={**os.environ,'VRF_LAUNCHER':str(LAUNCHER)},capture_output=True,text=True,timeout=20)
+        self.assertEqual(r.returncode,0,r.stdout+r.stderr);self.assertIn('PASS',r.stdout)
+        source=LAUNCHER.read_text(encoding='utf-8')
+        self.assertIn('Confirm-ExclusiveVideoRetirement $phoneTrackingLease',source)
+        self.assertIn("BIND_IMU_SESSION_EXCLUSIVE",source)
+        self.assertIn("Exclusive primary requires modern exact phone ownership",source)
 if __name__=='__main__':unittest.main()

@@ -44,6 +44,7 @@ class ImuSession {
 public:
     static constexpr uint64_t kTtlMs=6000;
     bool Bound() const { return ip_!=0; }
+    bool Exclusive() const { return Bound() && exclusive_; }
     uint32_t Ip() const { return ip_; }
     const std::string& IpText() const { return ipText_; }
     const std::string& Epoch() const { return epoch_; }
@@ -74,6 +75,7 @@ public:
         if(!ParseImuSessionIp(ip,value)||!ValidImuSessionNonce(nonce)||!CanGrantAt(now)||
            (Bound()&&now<lastGranted_)) return false;
         if(Bound() && LeftMs(now) && nonce_==nonce && ip_==value) return Renew(nonce,now);
+        if(Exclusive() && LeftMs(now)) return false;
         if(!CanUseNewNonce(nonce)) return false;
         // Finish potentially throwing string copies before publishing a new
         // live owner. The staged handoff may safely fail neutral on allocation.
@@ -91,6 +93,25 @@ public:
             } catch (...) {epoch_.clear();}
         }
         return true;
+    }
+    // Exclusive admission is opt-in. It cannot replace or upgrade a live
+    // ordinary lease. Exact retransmission renews only the same exclusive
+    // authority; the original public epoch remains unchanged.
+    bool BindExclusive(const std::string& ip,const std::string& nonce,uint64_t now,bool& changed,std::string_view epochCandidate) {
+        changed=false;
+        uint32_t value=0;
+        if(!ParseImuSessionIp(ip,value)||!ValidImuProofHex(nonce,32)||!CanGrantAt(now))return false;
+        if(Bound()) {
+            return Exclusive()&&nonce_==nonce&&ip_==value&&Renew(nonce,now);
+        }
+        try {
+            std::string candidate(epochCandidate);
+            if(candidate==nonce||!CanUseNewNonce(nonce)||!CanUseNewEpoch(candidate))return false;
+            std::string stagedIp(ip),stagedNonce(nonce);
+            if(!used_.insert(nonce).second||!usedEpochs_.insert(candidate).second)return false;
+            Publish(value,std::move(stagedIp),std::move(stagedNonce),now);
+            epoch_=std::move(candidate);exclusive_=true;changed=true;return true;
+        }catch(...){return false;}
     }
     bool Renew(const std::string& nonce,uint64_t now) {
         if(!Bound()||!LeftMs(now)||nonce_!=nonce||now<lastGranted_||!CanGrantAt(now)) return false;
@@ -147,12 +168,13 @@ private:
         return true;
     }
     void Publish(uint32_t value,std::string ip,std::string nonce,uint64_t now) noexcept {
-        ip_=value; ipText_=std::move(ip); nonce_=std::move(nonce);
+        ip_=value; ipText_=std::move(ip); nonce_=std::move(nonce); exclusive_=false;
         start_=lastGranted_=now; deadline_=now+kTtlMs; BumpAuthority();
     }
     void BumpAuthority(){if(authorityRevision_!=(std::numeric_limits<uint64_t>::max)())++authorityRevision_;}
-    void Clear(){BumpAuthority();ip_=0;ipText_.clear();nonce_.clear();epoch_.clear();start_=lastGranted_=deadline_=0;}
+    void Clear(){BumpAuthority();exclusive_=false;ip_=0;ipText_.clear();nonce_.clear();epoch_.clear();start_=lastGranted_=deadline_=0;}
     uint32_t ip_=0;
+    bool exclusive_=false;
     uint64_t start_=0,lastGranted_=0,deadline_=0,authorityRevision_=0;
     std::string ipText_,nonce_,epoch_;
     std::unordered_set<std::string> used_,usedEpochs_,handoffIds_;

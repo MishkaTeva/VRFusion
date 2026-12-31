@@ -140,6 +140,8 @@ jobs:
         "%RUNNER_TEMP%\frame-telemetry.exe" || exit /b 1
         cl /nologo /W4 /WX /utf-8 /EHsc /std:c++17 /Fo"%RUNNER_TEMP%\present-cadence.obj" /Fe"%RUNNER_TEMP%\present-cadence.exe" tests\test_present_cadence.cpp || exit /b 1
         "%RUNNER_TEMP%\present-cadence.exe" || exit /b 1
+        cl /nologo /W4 /WX /utf-8 /EHsc /std:c++17 /Fo"%RUNNER_TEMP%\render-timing-evidence.obj" /Fe"%RUNNER_TEMP%\render-timing-evidence.exe" tests\test_render_timing_evidence.cpp || exit /b 1
+        "%RUNNER_TEMP%\render-timing-evidence.exe" || exit /b 1
         set "CXX=cl"
         python -B tests/test_driver_pose.py || exit /b 1
         python -B tests/test_coupled_hands_driver.py || exit /b 1
@@ -445,6 +447,8 @@ jobs:
         "$RUNNER_TEMP/vrfusion-frame-telemetry-test"
         g++ -std=c++17 -Wall -Wextra -Werror -pedantic tests/test_present_cadence.cpp -o "$RUNNER_TEMP/vrfusion-present-cadence-test"
         "$RUNNER_TEMP/vrfusion-present-cadence-test"
+        g++ -std=c++17 -Wall -Wextra -Werror -pedantic tests/test_render_timing_evidence.cpp -o "$RUNNER_TEMP/vrfusion-render-timing-evidence-test"
+        "$RUNNER_TEMP/vrfusion-render-timing-evidence-test"
         g++ -std=c++17 -Wall -Wextra -Werror -pedantic tests/test_driver_hmd_imu.cpp -o "$RUNNER_TEMP/vrfusion-hmd-imu-test"
         "$RUNNER_TEMP/vrfusion-hmd-imu-test"
         python -B tests/test_imu_session_loopback.py

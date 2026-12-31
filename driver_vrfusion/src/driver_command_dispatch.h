@@ -16,6 +16,7 @@ namespace vrfusion {
 enum class DriverCommandKind {
     Unknown,
     BIND_IMU_SESSION,
+    BIND_IMU_SESSION_EXCLUSIVE,
     CONFIRM_YAW_NEUTRAL,
     FBT_AUTO,
     FBT_AUTO_AVATAR,
@@ -29,6 +30,7 @@ enum class DriverCommandKind {
     FBT_RESET,
     GET_CAPTURE_STAT,
     GET_PRESENT_CADENCE,
+    GET_RENDER_TIMING_EVIDENCE,
     GET_DISPLAY_CONTROLS,
     GET_FBT_DESKTOP_V2,
     GET_FBT_FREEZE,
@@ -110,6 +112,7 @@ struct DriverCommandSpec {
 // operations are explicitly loopback-only before their dedicated handlers.
 inline constexpr DriverCommandSpec kDriverCommands[] = {
     {DriverCommandKind::BIND_IMU_SESSION, "BIND_IMU_SESSION", DriverCommandForm::Arguments, true},
+    {DriverCommandKind::BIND_IMU_SESSION_EXCLUSIVE, "BIND_IMU_SESSION_EXCLUSIVE", DriverCommandForm::Arguments, true},
     {DriverCommandKind::CONFIRM_YAW_NEUTRAL, "CONFIRM_YAW_NEUTRAL", DriverCommandForm::Arguments, true},
     {DriverCommandKind::FBT_AUTO, "FBT_AUTO", DriverCommandForm::Exact, true},
     {DriverCommandKind::FBT_AUTO_AVATAR, "FBT_AUTO_AVATAR", DriverCommandForm::Arguments, true},
@@ -123,6 +126,7 @@ inline constexpr DriverCommandSpec kDriverCommands[] = {
     {DriverCommandKind::FBT_RESET, "FBT_RESET", DriverCommandForm::Exact, true},
     {DriverCommandKind::GET_CAPTURE_STAT, "GET_CAPTURE_STAT", DriverCommandForm::Exact, false},
     {DriverCommandKind::GET_PRESENT_CADENCE, "GET_PRESENT_CADENCE", DriverCommandForm::Exact, true},
+    {DriverCommandKind::GET_RENDER_TIMING_EVIDENCE, "GET_RENDER_TIMING_EVIDENCE", DriverCommandForm::Exact, true},
     {DriverCommandKind::GET_DISPLAY_CONTROLS, "GET_DISPLAY_CONTROLS", DriverCommandForm::Exact, false},
     {DriverCommandKind::GET_FBT_DESKTOP_V2, "GET_FBT_DESKTOP_V2", DriverCommandForm::Arguments, true},
     {DriverCommandKind::GET_FBT_FREEZE, "GET_FBT_FREEZE", DriverCommandForm::Exact, true},

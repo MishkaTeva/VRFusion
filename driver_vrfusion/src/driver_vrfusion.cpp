@@ -76,6 +76,7 @@
 #include "audio_endpoints_win.h"
 #include "mirror_lifecycle.h"
 #include "present_cadence.h"
+#include "render_timing_evidence.h"
 #include "kinect_tilt_mailbox.h"
 #include "pose_math.h"
 #include "kinect_smoothing.h"
@@ -280,7 +281,7 @@ public:
                 m_pendingHandle = 0;
                 m_pendingEpoch = 0;
                 m_pendingPresentedUs = 0;
-                m_presentCadence.Clear();
+                m_presentCadence.Clear();m_renderTimingPresents.Clear();
                 AdvancePresentCadenceGeneration();
             }
             {
@@ -309,7 +310,7 @@ private:
     void StopLocked() {
         g_l4Capture.ScopeChange([this]{m_running.store(false);});
         AdvancePresentCadenceGeneration();
-        {std::lock_guard<std::mutex> lk(m_presentMutex);m_presentCadence.Clear();}
+        {std::lock_guard<std::mutex> lk(m_presentMutex);m_presentCadence.Clear();m_renderTimingPresents.Clear();}
         g_kinectCamPipeActive.store(false);
         m_presentCv.notify_all();
         m_frameCv.notify_all();
@@ -357,13 +358,17 @@ public:
     uint64_t PhoneEpoch() const { return m_phoneGate.Epoch(); }
     uint64_t CadenceGeneration() const {return m_presentCadenceGeneration.load();}
 
-    void PresentTexture(SharedTextureHandle_t handle, uint64_t epoch, uint64_t compositorFrameId, bool fullMetadata, uint64_t cadenceGeneration) {
+    void PresentTexture(SharedTextureHandle_t handle, uint64_t epoch, uint64_t compositorFrameId, bool fullMetadata, uint64_t cadenceGeneration,double vsyncTime=0.0) {
         if (!m_running || !handle) return;
         const int64_t presentedUs = PhonePipeNowUs();
         {
             std::lock_guard<std::mutex> lk(m_presentMutex);
             if (!m_running) return; // device-loss retirement may have preceded this lock
-            if (epoch==m_phoneGate.Epoch()&&cadenceGeneration!=UINT64_MAX&&cadenceGeneration==CadenceGeneration()) m_presentCadence.Observe(epoch,presentedUs>0?static_cast<uint64_t>(presentedUs):0,compositorFrameId,fullMetadata);
+            if (epoch==m_phoneGate.Epoch()&&cadenceGeneration!=UINT64_MAX&&cadenceGeneration==CadenceGeneration()) {
+                const auto at=presentedUs>0?static_cast<uint64_t>(presentedUs):0;
+                m_presentCadence.Observe(epoch,at,compositorFrameId,fullMetadata);
+                m_renderTimingPresents.Observe({epoch,cadenceGeneration},at,compositorFrameId,vsyncTime,fullMetadata);
+            }
             CountCapture(g_capture.present);
             if (m_pendingHandle) CountCapture(g_capture.overwritten);
             m_pendingHandle = handle;
@@ -381,6 +386,12 @@ public:
         if(!m_running||epoch!=m_phoneGate.Epoch()||generation==UINT64_MAX||generation!=CadenceGeneration()||now<=0)return vrfusion::PresentCadence::Format(std::nullopt);
         return vrfusion::PresentCadence::Format(sample.Read(epoch,static_cast<uint64_t>(now)));
     }
+    vrfusion::render_evidence::PresentBatch RenderTimingPresents(vrfusion::render_evidence::Scope s,uint64_t now) {
+        std::unique_lock<std::mutex> lk(m_presentMutex,std::try_to_lock);
+        if(!lk.owns_lock()||!m_running||s.epoch!=m_phoneGate.Epoch()||s.generation!=CadenceGeneration())return {};
+        return m_renderTimingPresents.Read(s,now);
+    }
+
     std::optional<vrfusion::RawPipReport> RawPipReply(){
         std::unique_lock<std::mutex> lk(m_frameMutex,std::try_to_lock);
         if(!lk.owns_lock()||!m_running||!m_pipeConnected.load()||m_nativeActive.load())return {};
@@ -1201,6 +1212,7 @@ private:
     std::thread m_l4Thread;
     std::mutex m_presentMutex;
     vrfusion::PresentCadence m_presentCadence;
+    vrfusion::render_evidence::PresentRing m_renderTimingPresents;
     std::atomic<uint64_t> m_presentCadenceGeneration{0};
     std::condition_variable m_presentCv;
     SharedTextureHandle_t m_pendingHandle = 0;
@@ -1666,14 +1678,55 @@ public:
     void Present(const PresentInfo_t *pPresentInfo, uint32_t unPresentInfoSize) override {
         const uint64_t cadenceGeneration=m_mirrorPresenter.CadenceGeneration();
         const uint64_t epoch = m_mirrorPresenter.PhoneEpoch();
-        if (pPresentInfo && pPresentInfo->backbufferTextureHandle) {
+        if (pPresentInfo && unPresentInfoSize>=sizeof(SharedTextureHandle_t) && pPresentInfo->backbufferTextureHandle) {
             const bool fullMetadata=unPresentInfoSize>=sizeof(PresentInfo_t);
-            m_mirrorPresenter.PresentTexture(pPresentInfo->backbufferTextureHandle, epoch,fullMetadata?pPresentInfo->nFrameId:0,fullMetadata,cadenceGeneration);
+            m_mirrorPresenter.PresentTexture(pPresentInfo->backbufferTextureHandle, epoch,fullMetadata?pPresentInfo->nFrameId:0,fullMetadata,cadenceGeneration,fullMetadata?pPresentInfo->flVSyncTimeInSeconds:0.0);
         }
     }
 
     std::optional<vrfusion::RawPipReport> RawPipReply(){return m_activated?m_mirrorPresenter.RawPipReply():std::nullopt;}
     std::string PresentCadenceReply() {return m_activated?m_mirrorPresenter.PresentCadenceReply():vrfusion::PresentCadence::Format(std::nullopt);}
+
+    vrfusion::render_evidence::Scope RenderTimingScope() const {
+        return m_activated?vrfusion::render_evidence::Scope{m_mirrorPresenter.PhoneEpoch(),m_mirrorPresenter.CadenceGeneration()}:vrfusion::render_evidence::Scope{};
+    }
+    std::string RenderTimingReply(){
+        std::unique_lock<std::mutex> lk(m_renderTimingMutex,std::try_to_lock);
+        const auto now=PhonePipeNowUs();
+        if(!lk.owns_lock()||now<=0)return "RENDER_TIMING_V1:UNKNOWN";
+        auto reply=m_renderTimingQuery.Request(RenderTimingScope(),static_cast<uint64_t>(now));
+        if(reply=="RENDER_TIMING_V1:PENDING") m_renderTimingPending.store(true);
+        return reply;
+    }
+    // Called only on the provider's runtime RunFrame thread. No query in
+    // Present, no lock held across GetFrameTimings, and no raw pose exported.
+    void PollRenderTimingEvidence(){
+        using namespace vrfusion::render_evidence;
+        if(!m_renderTimingPending.exchange(false))return;
+        const auto start=PhonePipeNowUs();if(start<=0)return;
+        const auto scope=RenderTimingScope();std::optional<QueryGate::Ticket> ticket;
+        {std::unique_lock<std::mutex> lk(m_renderTimingMutex,std::try_to_lock);if(!lk.owns_lock())return;ticket=m_renderTimingQuery.Take(scope,static_cast<uint64_t>(start));}
+        if(!ticket)return;
+        const auto presents=m_mirrorPresenter.RenderTimingPresents(scope,static_cast<uint64_t>(start));
+        std::optional<Report> report;
+        if(presents.count&&scope==RenderTimingScope()){
+            std::array<Compositor_FrameTiming,kTimingCapacity> raw{};raw[0].m_nSize=sizeof(Compositor_FrameTiming);
+            const auto count=VRServerDriverHost()->GetFrameTimings(raw.data(),static_cast<uint32_t>(raw.size()));
+            TimingBatch timings{};
+            if(count<=raw.size()){
+                timings.count=count;
+                for(size_t i=0;i<count;++i){const auto& t=raw[i];const auto& pose=t.m_HmdPose;
+                    timings.entries[i]={t.m_nFrameIndex,t.m_flSystemTimeInSeconds,
+                        properPose(pose.mDeviceToAbsoluteTracking.m,pose.bPoseIsValid,pose.bDeviceIsConnected,pose.eTrackingResult==TrackingResult_Running_OK),
+                        t.m_nReprojectionFlags!=0,t.m_nNumFramePresents>1};
+                }
+                report=Compare(presents,timings);
+            }
+        }
+        const auto done=PhonePipeNowUs();
+        std::unique_lock<std::mutex> lk(m_renderTimingMutex,std::try_to_lock);
+        if(lk.owns_lock()&&done>=start)m_renderTimingQuery.Complete(*ticket,RenderTimingScope(),static_cast<uint64_t>(done),report);
+    }
 
     void WaitForPresent() override {
         // Locked 120 Hz (8333us) vsync grid using high-resolution waitable timer with fallback.
@@ -1828,6 +1881,9 @@ private:
     VirtualVsyncTiming m_vsyncTiming;
     SynchronizedHandle<HANDLE> m_vsyncTimer;
     CVRFusionMirrorPresenter m_mirrorPresenter;
+    std::atomic<bool> m_renderTimingPending{false};
+    std::mutex m_renderTimingMutex;
+    vrfusion::render_evidence::QueryGate m_renderTimingQuery;
     bool m_userPresent = false;
     PhoneStandbyActivity m_phoneActivity;
     VRInputComponentHandle_t m_hProximity = k_ulInvalidInputComponentHandle;
@@ -4854,7 +4910,7 @@ static void DriverCommandThread() {
                 continue;
             }
             const bool isSessionCmd = dispatch.kind == Command::GET_IMU_SESSION ||
-                dispatch.kind == Command::BIND_IMU_SESSION || dispatch.kind == Command::RENEW_IMU_SESSION ||
+                dispatch.kind == Command::BIND_IMU_SESSION || dispatch.kind == Command::BIND_IMU_SESSION_EXCLUSIVE || dispatch.kind == Command::RENEW_IMU_SESSION ||
                 dispatch.kind == Command::UNBIND_IMU_SESSION;
             if (!local && dispatch.loopbackOnly) {
                 {
@@ -4941,7 +4997,7 @@ static void DriverCommandThread() {
                 // duplicate/rejected bind discards it; RNG failure does not
                 // change the underlying tracking lease or renewal semantics.
                 std::string routeEpoch;
-                if(local&&dispatch.Is(Command::BIND_IMU_SESSION)) {
+                if(local&&(dispatch.Is(Command::BIND_IMU_SESSION)||dispatch.Is(Command::BIND_IMU_SESSION_EXCLUSIVE))) {
                     try {routeEpoch=NewOpaqueDriverEpoch();}catch(...){routeEpoch.clear();}
                 }
                 {
@@ -5295,6 +5351,8 @@ static void DriverCommandThread() {
                 reply=snapshot.Format(GetTickCount64(),current,tilt,g_kinectSeated.load());
             } else if (dispatch.Is(Command::GET_PRESENT_CADENCE)) {
                 reply=g_hmd?g_hmd->PresentCadenceReply():vrfusion::PresentCadence::Format(std::nullopt);
+            } else if (dispatch.Is(Command::GET_RENDER_TIMING_EVIDENCE)) {
+                reply=g_hmd?g_hmd->RenderTimingReply():"RENDER_TIMING_V1:UNKNOWN";
             } else if (dispatch.Is(Command::GET_CAPTURE_STAT)) {
                 // Separate query: no expansion/truncation of legacy GET_STAT replies.
                 reply = "CAPTURE:US=" + std::to_string(PhonePipeNowUs());
@@ -5804,6 +5862,7 @@ public:
     const char* const* GetInterfaceVersions() override { return k_InterfaceVersions; }
 
     void RunFrame() override {
+        if(g_hmd&&g_hmd->IsActivated())g_hmd->PollRenderTimingEvidence();
         // Drain events & dispatch VR haptic vibration to XInput gamepad
         VREvent_t vrEvent;
         while (VRServerDriverHost()->PollNextEvent(&vrEvent, sizeof(vrEvent))) {

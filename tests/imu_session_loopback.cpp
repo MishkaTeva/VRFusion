@@ -29,8 +29,8 @@ int main(int argc,char** argv){
     using namespace vrfusion;
     if(argc!=2)return 2;
     const std::string_view scenario(argv[1]);
-    if(scenario!="owned"&&scenario!="expired")return 2;
-    const bool expired=scenario=="expired";
+    if(scenario!="owned"&&scenario!="expired"&&scenario!="exclusive")return 2;
+    const bool expired=scenario=="expired",exclusive=scenario=="exclusive";
     const std::string epoch(32,'1');
     ImuSession negative;
     const auto denied=HandleImuSessionControl(negative,"GET_IMU_SESSION",false,1000);
@@ -58,7 +58,7 @@ int main(int argc,char** argv){
         if(n<=0||static_cast<size_t>(n)>=sizeof(buffer))return 5;
         const std::string_view command(buffer,static_cast<size_t>(n));
         const auto dispatch=ParseDriverCommand(command);
-        if(dispatch.Is(DriverCommandKind::BIND_IMU_SESSION))++binds;
+        if(dispatch.Is(DriverCommandKind::BIND_IMU_SESSION)||dispatch.Is(DriverCommandKind::BIND_IMU_SESSION_EXCLUSIVE))++binds;
         if(dispatch.Is(DriverCommandKind::RENEW_IMU_SESSION)){
             ++renewals;if(expired)now=1000+ImuSession::kTtlMs;
         }
@@ -66,10 +66,12 @@ int main(int argc,char** argv){
         if(session.Expire(now))++resets;
         const auto result=HandleImuSessionControl(session,command,ntohl(source.sin_addr.s_addr)==INADDR_LOOPBACK,now,epoch);
         if(result.reset)++resets;
+        if(exclusive&&dispatch.Is(DriverCommandKind::BIND_IMU_SESSION)&&
+           (result.reset||result.reply!="ERROR:imu-session-mismatch"||!session.Exclusive()))return 7;
         if(sendto(sock.value,result.reply.data(),static_cast<int>(result.reply.size()),0,
             reinterpret_cast<const sockaddr*>(&source),sourceSize)!=static_cast<int>(result.reply.size()))return 5;
         now+=100;
     }
-    if(session.Bound()||binds!=1||renewals!=(expired?1:2)||stops!=1||resets!=2)return 6;
-    std::cout<<"RESULT bind=1 renew="<<renewals<<" stop=1 resets=2 bound=false"<<std::endl;
+    if(session.Bound()||binds!=(exclusive?2:1)||renewals!=(expired?1:2)||stops!=1||resets!=2)return 6;
+    std::cout<<"RESULT bind="<<binds<<" renew="<<renewals<<" stop=1 resets=2 bound=false"<<std::endl;
 }

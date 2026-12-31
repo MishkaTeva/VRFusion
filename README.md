@@ -320,6 +320,7 @@ See the [workflow](.github/workflows/ci.yml) and [diagnostics guide](docs/diagno
 | Guide | Scope / Назначение |
 | --- | --- |
 | [Local diagnostics](docs/diagnostics.md) | Read-only telemetry, troubleshooting, exact ownership and offline checks / локальная диагностика и ограничения показаний |
+| [Rendered pose source evidence](docs/render_timing_evidence.md) | Explicit OpenVR timing/Present coincidence counts; no ATW or physical scanout claim / проверка источника позы, без применения ATW |
 | [Native GPU encoder](tools/native_nvenc/README.md) | D3D11/NVENC protocol, modes, capability gates and fixture tests / нативный GPU-тракт |
 | [Render cap](tools/render_cap/README.md) | Temporary recommendation lease and recovery / временный лимит рендера |
 | [HDR10+](tools/hdr10plus/README.md), [Dolby Vision](tools/dolby_vision/README.md) | Experimental metadata and evidence limits / экспериментальные цветовые режимы |
@@ -368,3 +369,5 @@ Start_VR_Session.ps1 Session coordinator
 VRFusion is licensed under the [MIT License](LICENSE). Third-party libraries, headers and tools retain their own licenses. For bug reports and contributions, see [Issues](https://github.com/MishkaTeva/VRFusion/issues) and [CONTRIBUTING.md](CONTRIBUTING.md).
 
 VRFusion распространяется по [лицензии MIT](LICENSE). Сторонние библиотеки, заголовки и инструменты имеют собственные лицензии. Ошибки и предложения: [Issues](https://github.com/MishkaTeva/VRFusion/issues), правила участия — [CONTRIBUTING.md](CONTRIBUTING.md).
+
+- [Exclusive primary admission (experimental)](docs/exclusive_primary.md): explicit stop/retire/start with an exact owned phone; no seamless hot-swap.

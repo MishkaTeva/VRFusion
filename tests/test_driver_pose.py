@@ -64,6 +64,7 @@ fixture = r'''
 #include <thread>
 #include "hmd_imu.h"
 #include "present_cadence.h"
+#include "render_timing_evidence.h"
 #include "latency_alignment.h"
 #include "neutral_yaw_confirmation.h"
 #include "imu_session.h"
@@ -1569,6 +1570,7 @@ struct CaptureLossFixture {
     std::atomic<bool> m_running{true};
     std::mutex m_presentMutex,m_frameMutex;
     vrfusion::PresentCadence m_presentCadence;
+    vrfusion::render_evidence::PresentRing m_renderTimingPresents;
     vrfusion::RawPipHandoff m_rawPip;
     uint64_t CadenceGeneration() const{return 1;}
     SharedTextureHandle_t m_pendingHandle=9;uint64_t m_pendingEpoch=2;int64_t m_pendingPresentedUs=21;
@@ -3080,17 +3082,30 @@ class DriverPoseTests(unittest.TestCase):
                       section("const auto invalidateBody = [&]()", "const auto acquireCamSlot"))
 
     def test_present_cadence_uses_only_real_virtual_display_callback_metadata(self):
-        present=section("void Present(const PresentInfo_t", "void WaitForPresent()")
+        present=section("void Present(const PresentInfo_t", "std::optional<vrfusion::RawPipReport> RawPipReply()")
         for token in ("unPresentInfoSize>=sizeof(PresentInfo_t)", "fullMetadata?pPresentInfo->nFrameId:0", "CadenceGeneration()", "PhoneEpoch()", "PresentTexture("):
             self.assertIn(token,present)
         mailbox=section("void PresentTexture(", "// Only the capture worker changes active state")
         for token in ("m_presentMutex", "epoch==m_phoneGate.Epoch()", "cadenceGeneration==CadenceGeneration()", "m_presentCadence.Observe", "std::try_to_lock", "sample.Read(epoch", "m_pendingHandle = handle;"):
             self.assertIn(token,mailbox)
-        for token in ("GetPose(", "flVSyncTimeInSeconds", "GetFrameTiming("):
+        for token in ("GetPose(", "GetFrameTiming(", "GetFrameTimings("):
             self.assertNotIn(token,present+mailbox)
         query=section("dispatch.Is(Command::GET_PRESENT_CADENCE)", "dispatch.Is(Command::GET_CAPTURE_STAT)")
         self.assertIn("PresentCadenceReply()",query)
         self.assertNotIn("SetPhoneStandby",query)
+
+    def test_render_timing_query_is_observational_and_runtime_thread_only(self):
+        present=section("void Present(const PresentInfo_t", "std::optional<vrfusion::RawPipReport> RawPipReply()")
+        self.assertIn("fullMetadata?pPresentInfo->flVSyncTimeInSeconds:0.0",present)
+        self.assertNotIn("GetFrameTimings",present)
+        poll=section("void PollRenderTimingEvidence()", "void WaitForPresent()")
+        for token in ("m_renderTimingPending.exchange(false)", "m_renderTimingQuery.Take", "VRServerDriverHost()->GetFrameTimings",
+                      "t.m_HmdPose", "properPose", "Compare(presents,timings)", "m_renderTimingQuery.Complete"):
+            self.assertIn(token,poll)
+        for token in ("TrackedDevicePoseUpdated", "SetPhoneStandby", "SetDisplay", "SetFloatProperty", "SendPose"):
+            self.assertNotIn(token,poll)
+        provider=section("void RunFrame() override", "// Preserve the actual host-call order")
+        self.assertIn("g_hmd->PollRenderTimingEvidence()",provider)
 
     def test_gamepad_request_generation_ownership(self):
         compiler = os.environ.get("CXX") or next(

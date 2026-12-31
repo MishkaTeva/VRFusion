@@ -6,6 +6,7 @@ param(
     [string]$PcAddress = $env:VRFUSION_PC_IP,
     [string]$AdbSerial = $env:VRFUSION_ADB_SERIAL,
     [switch]$DirectLan,
+    [switch]$ExclusivePrimary,
     [ValidateSet('h264', 'hevc', 'hevc10', 'hevc_hdr10', 'hevc_hlg', 'hevc_hdr10plus', 'hevc_dovi_p81')][string]$Codec,
     [ValidateScript({ $_ -ge 1 -and $_ -le 240 })][double]$OutputFps,
     [ValidateScript({ $_ -eq 0 -or ($_ -ge 5 -and $_ -le 150) })][int]$BitrateMbps,
@@ -27,6 +28,13 @@ param(
 $ErrorActionPreference = 'Stop'
 $viewMenuRequested=$PSBoundParameters.ContainsKey('ViewMenuSlot')
 $companionRequested=$PSBoundParameters.ContainsKey('CompanionSerial')
+if($ExclusivePrimary -and (!$AdbSerial -or $AdbSerial -cnotmatch '\A[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}\z' -or
+    $Stop -or $ResolveUi -or $OpenUi -or $DirectLan -or $companionRequested -or $viewMenuRequested -or
+    $AudioPlaybackEndpoint -or $AudioMic -or $AudioMicRenderEndpoint -or $AudioCaptureClockEvidence -or $AudioRenderClockEvidence -or
+    $ExperimentalFrameMarker -or $ExperimentalCenterQp -or $ExperimentalHdrPip -or $ExperimentalSdrContrastPercent -gt 0 -or
+    ($Codec -cnotin @('h264','hevc')))){
+    throw 'Exclusive primary requires an explicit selected ADB phone and ordinary SDR video only.'
+}
 $companionChallenge=[Environment]::GetEnvironmentVariable('VRFUSION_F1_CHALLENGE','Process')
 if($null -ne $companionChallenge){Remove-Item -LiteralPath Env:VRFUSION_F1_CHALLENGE -ErrorAction Stop}
 if($companionRequested -and (!$viewMenuRequested -or !$AdbSerial -or $CompanionSerial -cnotmatch '\A[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}\z' -or $AdbSerial -cnotmatch '\A[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}\z' -or $CompanionSerial -ieq $AdbSerial -or $companionChallenge -cnotmatch '\A[0-9a-f]{32}\z' -or $companionChallenge -ceq '00000000000000000000000000000000')){throw 'Companion pointer needs distinct explicit ADB phones, a view-menu slot, and a fresh local challenge.'}
@@ -395,6 +403,23 @@ function Wait-OwnedVideoIdle($Lease) {
     } finally {Close-RefreshProbe $probe}
 }
 
+# Terminal exclusive retirement: query the exact owned decoder without
+# renewing tracking or IMU leases and even after the UI Stop was requested.
+function Confirm-ExclusiveVideoRetirement($Lease) {
+    if(!$Lease -or $Lease.Mode -cne 'Owned' -or !$Lease.VideoIdleSupported){throw 'Exclusive primary has no exact owned decoder to retire.'}
+    $probe=New-RefreshProbe $Lease.Address $Lease.Port "PC_VIDEO_IDLE $($Lease.Token)" -RequestTimeoutMs 350
+    $clock=[Diagnostics.Stopwatch]::StartNew()
+    try {
+        while($clock.ElapsedMilliseconds -lt 2500){
+            $reply=Poll-DisplayRefresh $probe
+            if($reply -and $reply.VideoIdleReply -ceq 'IDLE' -and $clock.ElapsedMilliseconds -lt 2500){return}
+            if($reply -and $reply.VideoIdleReply -cin @('DENIED','INVALID')){break}
+            Start-Sleep -Milliseconds 20
+        }
+        throw 'Exclusive primary decoder retirement was not acknowledged; no handover is confirmed.'
+    }finally{Close-RefreshProbe $probe}
+}
+
 function Initialize-SessionPowerLifetime {
     if (!$isWindowsHost) {return}
     if (!('VrfusionSessionPowerFence' -as [type])) {
@@ -452,12 +477,13 @@ function Throw-PhoneTrackingLeaseLost($Lease,[long]$Now) {
     throw [System.OperationCanceledException]::new("Selected Android tracking/audio lease lost; stopping the PC stream before the phone lease expires. ($detail)")
 }
 
-function Stop-PhoneTrackingLease($Lease,[switch]$ReleaseAudio) {
+function Stop-PhoneTrackingLease($Lease,[switch]$ReleaseAudio,[switch]$RequireOwnedAck) {
     if (!$Lease -or ($Lease.Mode -eq 'Legacy' -and !$Lease.ModernAdvertised) -or ($Lease.Mode -eq 'Manual' -and !$ReleaseAudio)) { return }
     # The exact token is safe even if an interrupted startup command reached
     # the Android service. Never issue broad am stopservice/force-stop.
     $state=Invoke-PhoneTrackingLeaseCommand $Lease 'PC_STOP' -TimeoutMs 1900 -FinishOnStop
     if ($state -eq 'STOPPED') { Write-Host 'Selected Android owned sensor, settings, microphone and video service stopped (acknowledged).'; return }
+    if($RequireOwnedAck){throw 'Exclusive primary tracking retirement lacks exact STOPPED acknowledgment.'}
     if ($state -cin @('MANUAL','STALE')) { Write-Host 'Selected Android tracker no longer belongs to this stream; preserved.'; return }
     if ($state -eq 'LEGACY') { Write-Warning 'Legacy Android tracker cannot be stopped conditionally; stop it on the phone.'; return }
     if ($Lease.Mode -eq 'Owned') { throw 'Android owned stop not acknowledged; its 15-second lease watchdog will release tracking when renewals cease.' }
@@ -803,8 +829,8 @@ function Invoke-ImuSessionCommand([string]$Command,[string]$Expected,[int]$Timeo
     } finally { try { if ($udp) { $udp.Dispose() } } finally { Observe-AbandonedTask $pending } }
 }
 
-function New-ImuSession([string]$Address) {
-    return @{Address=(Confirm-IPv4 $Address);Nonce=[Guid]::NewGuid().ToString('N');Attempted=$false;
+function New-ImuSession([string]$Address,[switch]$Exclusive) {
+    return @{Address=(Confirm-IPv4 $Address);Nonce=[Guid]::NewGuid().ToString('N');Attempted=$false;Exclusive=[bool]$Exclusive;
         Bound=$false;Clock=[Diagnostics.Stopwatch]::StartNew();LastAck=0L}
 }
 
@@ -814,7 +840,11 @@ function Bind-ImuSession($Lease) {
     while (!(Test-Cancelled) -and $clock.ElapsedMilliseconds -lt 2500) {
         Update-PhoneTrackingLease $phoneTrackingLease
         $Lease.Attempted=$true
-        $result=Invoke-ImuSessionCommand "BIND_IMU_SESSION $($Lease.Address) $($Lease.Nonce)" 'OK:IMU_SESSION_BOUND'
+        if($Lease.Exclusive) {
+            $result=Invoke-ImuSessionCommand "BIND_IMU_SESSION_EXCLUSIVE $($Lease.Address) $($Lease.Nonce)" 'OK:IMU_SESSION_EXCLUSIVE_BOUND'
+        } else {
+            $result=Invoke-ImuSessionCommand "BIND_IMU_SESSION $($Lease.Address) $($Lease.Nonce)" 'OK:IMU_SESSION_BOUND'
+        }
         if ($result.Cancelled) { return }
         Assert-SessionPowerLifetime
         if ($result.Ok) {
@@ -868,7 +898,7 @@ function Stop-ImuSession($Lease) {
     # nonce is ours; stale unbind cannot release a newer lease.
     for ($i=0;$i -lt 2;$i++) {
         $result=Invoke-ImuSessionCommand "UNBIND_IMU_SESSION $($Lease.Nonce)" 'OK:IMU_SESSION_UNBOUND' -FinishOnStop
-        if ($result.Ok -or $result.Reply -ceq 'ERROR:imu-session-mismatch') { return }
+        if ($result.Ok -or (!$Lease.Exclusive -and $result.Reply -ceq 'ERROR:imu-session-mismatch')) { return }
         if ($null -ne $result.Reply) { break }
     }
     throw 'SteamVR driver did not acknowledge IMU session release; binding will expire by driver TTL.'
@@ -2466,6 +2496,9 @@ try {
     }
     if (Test-Cancelled) { break SessionBody }
     Confirm-PhoneTrackingLeaseForVideo $phoneTrackingLease $initial
+    if($ExclusivePrimary -and (!$phoneTrackingLease -or $phoneTrackingLease.Mode -cne 'Owned' -or !$phoneTrackingLease.VideoIdleSupported)){
+        throw 'Exclusive primary requires modern exact phone ownership and decoder-idle support; no video encoder started.'
+    }
     if (Test-Cancelled) { break SessionBody }
     if ($audioRequested -and ($phoneTrackingLease.Mode -notin @('Owned','Manual') -or !(Test-PhoneAudioReady $initial.Audio))) {
         throw 'Selected phone did not confirm authenticated duplex audio readiness. Update VRFusion on the phone; no microphone or PC audio started.'
@@ -2668,7 +2701,7 @@ try {
         }
         if ($phoneTrackingLease) { $phoneTrackingLease.Phase='imu-bind' }
         if (!$imuSession) {
-            $imuSession=New-ImuSession $PhoneAddress
+            $imuSession=New-ImuSession $PhoneAddress -Exclusive:$ExclusivePrimary
             Bind-ImuSession $imuSession
             if (Test-Cancelled) { break SessionBody }
             if (!$imuSession.Bound) { throw 'Selected phone IMU binding was not established.' }
@@ -3133,7 +3166,11 @@ try {
             $markerTask = $null; $markerInput = $null; $markerCts = $null
         } catch { Write-Warning $_; $result = 1 }
         # The selected status endpoint/ADB forward still exists at this point.
-        try { Stop-PhoneTrackingLease $phoneTrackingLease -ReleaseAudio:$audioCleanupRequested } catch { Write-Warning $_; $result = 1 }
+        $strictRetirement=($ExclusivePrimary -and $imuSession -and $imuSession.Bound)
+        if($strictRetirement){
+            try { Confirm-ExclusiveVideoRetirement $phoneTrackingLease } catch { Write-Warning $_; $result=1 }
+        }
+        try { Stop-PhoneTrackingLease $phoneTrackingLease -ReleaseAudio:$audioCleanupRequested -RequireOwnedAck:$strictRetirement } catch { Write-Warning $_; $result = 1 }
         $phoneTrackingLease=$null
         try { Stop-ImuSession $imuSession } catch { Write-Warning $_; $result = 1 }
         $imuSession=$null

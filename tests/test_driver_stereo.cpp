@@ -329,7 +329,7 @@ static void testLocalDriverControls() {
         else if (spec.form != DriverCommandForm::Exact) assert(!ParseDriverCommand(spec.verb).valid);
         else assert(!ParseDriverCommand(text + " junk").valid);
     }
-    for (const auto text : {"GET_STAT", "GET_TELEMETRY", "PING", "GET_CAPTURE_STAT", "GET_PRESENT_CADENCE", "GET_PAD",
+    for (const auto text : {"GET_STAT", "GET_TELEMETRY", "PING", "GET_CAPTURE_STAT", "GET_PRESENT_CADENCE", "GET_RENDER_TIMING_EVIDENCE", "GET_PAD",
                             "RECENTER_KINECT", "RESET_YAW_FIX", "TOGGLE_KINECT_MIRROR"}) {
         const auto route = ParseDriverCommand(text);
         assert(route.valid);
@@ -340,6 +340,9 @@ static void testLocalDriverControls() {
     assert(ParseDriverCommand("GET_PRESENT_CADENCE").Is(Cmd::GET_PRESENT_CADENCE));
     assert(RequiresLoopbackDriverControl("GET_PRESENT_CADENCE"));
     assert(!ParseDriverCommand("GET_PRESENT_CADENCE extra").valid);
+    assert(ParseDriverCommand("GET_RENDER_TIMING_EVIDENCE").Is(Cmd::GET_RENDER_TIMING_EVIDENCE));
+    assert(RequiresLoopbackDriverControl("GET_RENDER_TIMING_EVIDENCE"));
+    assert(!ParseDriverCommand("GET_RENDER_TIMING_EVIDENCE extra").valid);
     assert(ParseDriverCommand("TOGGLE_KINECT_MIRROR").Is(Cmd::TOGGLE_KINECT_MIRROR));
     assert(!ParseDriverCommand("toggle_kinect_mirror").valid);
     assert(ParseDriverCommand("SET_KINECT_MIRROR 1").Is(Cmd::SET_KINECT_MIRROR));
@@ -366,7 +369,7 @@ static void testLocalDriverControls() {
         if(spec.verb.find("FBT")!=std::string_view::npos){assert(spec.loopbackOnly);++localFbt;}
         if(spec.verb.find("IMU_SESSION")!=std::string_view::npos){assert(spec.loopbackOnly);++localSession;}
     }
-    assert(localFbt==18&&localSession==4);
+    assert(localFbt==18&&localSession==5);
     const auto preview=ParseDriverCommand("GET_FBT_PREVIEW 1 2 0 0 1 0");
     assert(preview.Is(Cmd::GET_FBT_PREVIEW)&&preview.loopbackOnly);
     for(auto bad:{"SET_KINECT_TILT 5junk","SET_XINPUT_IDX 99","SET_CTRL_MODE 2","SET_IPD nan","SET_NECK_OFFSET inf",

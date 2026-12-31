@@ -78,6 +78,7 @@ mod stick_calibration;
 mod stage_telemetry;
 mod adaptive_advice;
 mod present_cadence;
+mod render_timing_evidence;
 mod decoder_activity;
 mod diagnostic;
 mod diagnostic_snapshot;
@@ -1208,6 +1209,7 @@ struct VRFusionApp {
     diagnostic_history:diagnostic_snapshot::PcHistory,
     adaptive_advice:adaptive_advice::Card,
     present_cadence:present_cadence::Probe,
+    render_timing_evidence:render_timing_evidence::Probe,
     phone_control_trip:phone_control_trip::Panel,
     stopping: Option<Receiver<Outcome>>,
     session_outcome: Option<Outcome>,
@@ -1395,6 +1397,7 @@ impl VRFusionApp {
             diagnostic_history:diagnostic_snapshot::PcHistory::default(),
             adaptive_advice:adaptive_advice::Card::default(),
             present_cadence:present_cadence::Probe::default(),
+            render_timing_evidence:render_timing_evidence::Probe::default(),
             phone_control_trip:phone_control_trip::Panel::default(),
             stopping: None,
             session_outcome: None,
@@ -3698,6 +3701,7 @@ impl VRFusionApp {
         if !ctx.input(|i|i.focused){self.phone_control_trip.clear();}
         let cadence_scope=if !closing&&self.tab==Tab::Dashboard&&ctx.input(|i|i.focused){self.appkey_scene_scope()}else{None};
         self.present_cadence.reconcile(cadence_scope.as_ref(),now);
+        self.render_timing_evidence.reconcile(cadence_scope.as_ref(),now);
         let appkey_allowed=!closing&&!self.preview&&self.tab==Tab::Optics&&ctx.input(|i|i.focused)
             &&self.pending_start_save.is_none()&&self.starting.is_none()&&self.stopping.is_none()
             &&!self.retry_stop_after_start&&!self.update_probe.installing();
@@ -4262,6 +4266,10 @@ impl VRFusionApp {
                         Self::metric_card(ui,Text::PresentCadenceTitle.get(en),|ui|{
                             let scope=if !closing&&!update_busy&&ctx.input(|i|i.focused){self.appkey_scene_scope()}else{None};
                             self.present_cadence.draw(ui,en,scope.as_ref());
+                        });
+                        Self::metric_card(ui,Text::RenderTimingTitle.get(en),|ui|{
+                            let scope=if !closing&&!update_busy&&ctx.input(|i|i.focused){self.appkey_scene_scope()}else{None};
+                            self.render_timing_evidence.draw(ui,en,scope.as_ref());
                         });
                         Self::metric_card(ui,Text::PhoneTripTitle.get(en),|ui|{
                             let scope=if !closing&&!update_busy&&ctx.input(|i|i.focused)&&rotation_floor.is_some(){self.appkey_scene_scope().filter(|s|s.revision==rotation_revision)}else{None};
@@ -7927,6 +7935,7 @@ mod tests {
             diagnostic_history:diagnostic_snapshot::PcHistory::default(),
             adaptive_advice:adaptive_advice::Card::default(),
             present_cadence:present_cadence::Probe::default(),
+            render_timing_evidence:render_timing_evidence::Probe::default(),
             phone_control_trip:phone_control_trip::Panel::default(),
             stopping: None,
             session_outcome: None,
