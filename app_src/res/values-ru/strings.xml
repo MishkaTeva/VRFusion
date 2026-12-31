@@ -87,6 +87,13 @@
     <string name="ui_playback_muted_both">Отключение звука запрошено локально и с ПК.</string>
     <string name="ui_playback_not_muted">Звук не отключён (это не статус соединения).</string>
     <string name="ui_playback_mute_hint">Действует только на воспроизведение VRFusion в текущем процессе приложения. ПК не может отменить локальное отключение; микрофон и системная громкость не меняются. Звук, уже переданный в системный буфер, может затихнуть не сразу.</string>
+    <string name="playback_stats_read">Измерить очередь звука</string>
+    <string name="playback_stats_cancel">Очистить замер</string>
+    <string name="playback_stats_idle">Замер очереди выключен.</string>
+    <string name="playback_stats_running">Считаю кадры текущего воспроизведения 2 секунды…</string>
+    <string name="playback_stats_unknown">Нет актуального замера только воспроизведения. Сначала включи обычное воспроизведение с выключенным микрофоном.</string>
+    <string name="playback_stats_result">Кадры: в очередь %1$d · отброшено при переполнении %2$d · принято AudioTrack %3$d · наблюдаемая очередь %4$d–%5$d</string>
+    <string name="playback_stats_hint">Только локальные счётчики, без записи PCM, микрофона, изменения громкости, скорости или отправки. Отбрасывание очереди не равно сбою AudioTrack; принятые кадры не доказывают слышимый звук.</string>
     <string name="ui_tracking_section">ТРЕКИНГ ГОЛОВЫ</string>
     <string name="ui_roll_inversion">Инверсия наклона (roll)</string>
     <string name="ui_flip_orientation">Развернуть взгляд (yaw 180°)</string>

@@ -162,5 +162,62 @@ class NeckOffsetCliTest(unittest.TestCase):
         self.refused(encode(rows(.251)),"OUT_OF_RANGE",1)
 
 
+class NeckOffsetDesktopTest(unittest.TestCase):
+    """Compile the actual desktop solver and challenge it with independent analytic data."""
+    @classmethod
+    def setUpClass(cls):
+        rustc=shutil.which("rustc")
+        if not rustc:
+            raise unittest.SkipTest("rustc unavailable")
+        cls.tmp=tempfile.TemporaryDirectory(prefix="vrfusion-neck-desktop-")
+        cls.addClassCleanup(cls.tmp.cleanup)
+        base=Path(cls.tmp.name)
+        cls.exe=base/("neck_desktop.exe" if __import__("os").name=="nt" else "neck_desktop")
+        src=base/"harness.rs"
+        src.write_text('''#![allow(dead_code)]
+#[path = "{manual}"] mod manual_measurements;
+#[path = "{neck}"] mod neck_fit_manual;
+use std::io::Read;
+fn main() {{
+    let mut raw = String::new();
+    if std::io::stdin().take(67001).read_to_string(&mut raw).is_err() {{println!("Invalid");return;}}
+    match neck_fit_manual::fit(&raw) {{ Ok(f)=>println!("Accepted {{:.12}} {{:.12}} {{:.12}} {{:.12}} {{:.12}}",f.offset_m,f.rms_m,f.max_m,f.excitation,f.torso_span_m), Err(e)=>println!("{{:?}}",e) }}
+}}
+'''.format(manual=(ROOT/"vrfusion_ui/src/manual_measurements.rs").as_posix(),neck=(ROOT/"vrfusion_ui/src/neck_fit_manual.rs").as_posix()),encoding="ascii")
+        subprocess.run([rustc,"--edition=2021","-Dwarnings",str(src),"-o",str(cls.exe)],cwd=base,capture_output=True,check=True,timeout=60)
+
+    def invoke(self,data):
+        r=subprocess.run([str(self.exe)],input=data,capture_output=True,check=True,timeout=3)
+        self.assertEqual(r.stderr,b"")
+        return r.stdout.decode().split()
+
+    def test_independent_markers_across_range_and_world_rotation(self):
+        for d in (0,.005,.019,.02,.021,.09,.15,.18,.25):
+            for world in (False,True):
+                for count in (8,9,256):
+                    with self.subTest(d=d,world=world,count=count):
+                        report=self.invoke(encode(rows(d,count=count,world=world,sign=True),ending="\r\n"))
+                        self.assertEqual(report[0],"Accepted")
+                        self.assertEqual(len(report),6)
+                        offset,rms,max_err,excitation,span=map(float,report[1:])
+                        self.assertAlmostEqual(offset,d,places=8)
+                        self.assertLess(rms,1e-8);self.assertLess(max_err,1e-8)
+                        self.assertGreaterEqual(excitation,.20);self.assertLess(span,1e-8)
+
+    def test_refusals(self):
+        valid=encode(rows())
+        for value in (b"",valid[:-1],valid+b"\n",valid.replace(b"7 1000",b"7  1000",1),valid.replace(b"7 1000",b"7\xff1000",1),encode(rows(count=7)),encode(rows(count=257))):
+            self.assertEqual(self.invoke(value),["Invalid"])
+        for index,bad in ((0,"8"),(1,"1000"),(2,"NaN"),(2,"1e-9999"),(2,"1001"),(8,"2")):
+            data=rows();data[1][index]=bad
+            self.assertEqual(self.invoke(encode(data)),["Invalid"])
+        self.assertEqual(self.invoke(encode(rows(flat=True))),["Excitation"])
+        data=rows();data[4][3]=str(float(data[4][3])+.05)
+        self.assertEqual(self.invoke(encode(data)),["Residual"])
+        data=rows();data[1][5]=str(float(data[1][5])+.04)
+        self.assertEqual(self.invoke(encode(data)),["MovingTorso"])
+        self.assertEqual(self.invoke(encode(rows(.251))),["Range"])
+
+
 if __name__=="__main__":
     unittest.main()

@@ -2248,6 +2248,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             panel.clearPowerDecoderObservation();
             panel.clearPowerDisplayObservation();
             panel.clearVsyncView();
+            panel.clearPlaybackStats();
             if (settingsDialog == dialog && settingsPanel == panel) cancelLocalProximityDiagnostic();
             else panel.clearProximityView();
             if (settingsDialog == dialog) {
@@ -2371,6 +2372,11 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         final TextView imuPriorityReport;
         final ToggleRow localPlaybackMute;
         final TextView playbackMuteStatus;
+        final Button playbackStatsRead,playbackStatsCancel;
+        final TextView playbackStatsReport;
+        AudioDuplex.PlaybackDiagnostic playbackDiagnostic;
+        Handler playbackStatsHandler;
+        final Runnable playbackStatsTick=this::pollPlaybackStats;
         final Button camera;
         final Button livePreview;
         final Button alignmentButton;
@@ -2549,6 +2555,18 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             playbackMuteStatus=label(playbackMuteText(playbackMuteState()),12,UI_MUTED,false);
             controls.addView(playbackMuteStatus);
             addHint(controls,R.string.ui_playback_mute_hint);
+            LinearLayout playbackStatsActions=row();
+            playbackStatsRead=createStyledButton(text(R.string.playback_stats_read),UI_CARD);
+            playbackStatsCancel=createStyledButton(text(R.string.playback_stats_cancel),UI_CARD);
+            playbackStatsActions.addView(playbackStatsRead,new LinearLayout.LayoutParams(0,dp(42),1f));
+            playbackStatsActions.addView(playbackStatsCancel,new LinearLayout.LayoutParams(0,dp(42),1f));
+            controls.addView(playbackStatsActions);
+            playbackStatsReport=label(text(R.string.playback_stats_idle),12,UI_MUTED,false);
+            controls.addView(playbackStatsReport);
+            addHint(controls,R.string.playback_stats_hint);
+            playbackStatsRead.setOnClickListener(v -> beginPlaybackStats());
+            playbackStatsCancel.setOnClickListener(v -> clearPlaybackStats());
+            playbackStatsCancel.setEnabled(false);
 
             addSection(controls, R.string.ui_tracking_section);
             roll = addSwitch(controls, R.string.ui_roll_inversion, VRFusionService.invertRoll, value -> {
@@ -3712,6 +3730,47 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             refreshPreviewInfo();
             preview.invalidate();
         }
+        private boolean playbackStatsAllowed(){
+            Window window=dialog.getWindow();
+            return android.os.Looper.myLooper()==android.os.Looper.getMainLooper()
+                    &&activeMainActivity==MainActivity.this&&isAlive(MainActivity.this)&&videoResumed
+                    &&settingsPanel==this&&settingsDialog==dialog&&dialog.isShowing()&&window!=null
+                    &&window.getDecorView().getWindowVisibility()==View.VISIBLE&&window.getDecorView().hasWindowFocus()
+                    &&proximityInteractiveUnlocked()&&cameraDialog==null&&!UPDATES.busy()&&uiHandler!=null
+                    &&playbackStatsRead.isShown()&&playbackStatsRead.getGlobalVisibleRect(new android.graphics.Rect());
+        }
+        private void beginPlaybackStats(){
+            if(!playbackStatsAllowed()||playbackDiagnostic!=null)return;
+            playbackDiagnostic=VRFusionService.beginLocalPlaybackDiagnostic();
+            if(playbackDiagnostic==null){setTextIfChanged(playbackStatsReport,text(R.string.playback_stats_unknown));return;}
+            playbackStatsHandler=uiHandler;
+            setTextIfChanged(playbackStatsReport,text(R.string.playback_stats_running));
+            playbackStatsRead.setEnabled(false);playbackStatsCancel.setEnabled(true);
+            playbackStatsHandler.post(playbackStatsTick);
+        }
+        private void pollPlaybackStats(){
+            if(playbackDiagnostic==null)return;
+            if(!playbackStatsAllowed()){clearPlaybackStats();return;}
+            PlaybackQueueSample.State state=playbackDiagnostic.poll();
+            if(state==PlaybackQueueSample.State.UNKNOWN){
+                clearPlaybackStats();setTextIfChanged(playbackStatsReport,text(R.string.playback_stats_unknown));return;
+            }
+            if(state==PlaybackQueueSample.State.COMPLETE){
+                PlaybackQueueSample.Result r=playbackDiagnostic.result();
+                if(r==null){clearPlaybackStats();setTextIfChanged(playbackStatsReport,text(R.string.playback_stats_unknown));return;}
+                setTextIfChanged(playbackStatsReport,text(R.string.playback_stats_result,r.offeredFrames,r.overflowFrames,
+                        r.writtenFrames,r.minQueueFrames,r.maxQueueFrames));
+            }
+            if(playbackStatsHandler!=null)playbackStatsHandler.postDelayed(playbackStatsTick,100);
+        }
+        private void clearPlaybackStats(){
+            AudioDuplex.PlaybackDiagnostic old=playbackDiagnostic;playbackDiagnostic=null;
+            if(old!=null)old.cancel();
+            if(playbackStatsHandler!=null){playbackStatsHandler.removeCallbacks(playbackStatsTick);playbackStatsHandler=null;}
+            setTextIfChanged(playbackStatsReport,text(R.string.playback_stats_idle));
+            playbackStatsRead.setEnabled(true);playbackStatsCancel.setEnabled(false);
+        }
+
         private boolean localPlaybackMuteAllowed(){
             Window window=dialog.getWindow();
             return android.os.Looper.myLooper()==android.os.Looper.getMainLooper()
@@ -3722,6 +3781,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         }
         private void refreshPlaybackMute(){
             PlaybackMute.Snapshot mute=playbackMuteState();
+            if(playbackDiagnostic!=null&&!playbackStatsAllowed())clearPlaybackStats();
             if(localPlaybackMute.isChecked()!=mute.local)localPlaybackMute.setChecked(mute.local);
             setTextIfChanged(playbackMuteStatus,playbackMuteText(mute));
         }
@@ -3925,7 +3985,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         cancelH2Pairing();
         videoResumed=false;
         if(videoWorker!=null)stopVideoReceiver();
-        if(settingsPanel!=null){settingsPanel.clearPowerDecoderObservation();settingsPanel.clearPowerDisplayObservation();}
+        if(settingsPanel!=null){settingsPanel.clearPowerDecoderObservation();settingsPanel.clearPowerDisplayObservation();settingsPanel.clearPlaybackStats();}
         setKeepScreenAwake(false);
         retireCableTurn();
         clearStillnessDimmer();
@@ -3979,7 +4039,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     protected void onPause() {
         cancelImuPriorityConsent();
         cancelH2Pairing();
-        if(settingsPanel!=null){settingsPanel.clearPowerDecoderObservation();settingsPanel.clearPowerDisplayObservation();}
+        if(settingsPanel!=null){settingsPanel.clearPowerDecoderObservation();settingsPanel.clearPowerDisplayObservation();settingsPanel.clearPlaybackStats();}
         videoResumed = false;
         setKeepScreenAwake(false);
         // Pause retires the transport/decoder generation without changing the
@@ -4009,7 +4069,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     protected void onDestroy() {
         cancelImuPriorityConsent();
         cancelH2Pairing();
-        if(settingsPanel!=null)settingsPanel.clearPowerDisplayObservation();
+        if(settingsPanel!=null){settingsPanel.clearPowerDisplayObservation();settingsPanel.clearPlaybackStats();}
         setKeepScreenAwake(false);
         retireCableTurn();
         clearStillnessDimmer();

@@ -260,7 +260,9 @@ class HudContractTest(unittest.TestCase):
         self.assertLess(ingress.index("if(!PlaybackFadeIn.controlFresh(controlAt,now))"), ingress.index("returnexpected+1;"))
         queue_gate = 'synchronized(this){if(closed||!fresh())thrownewIOException("audiosessionexpired");'
         validation = "nextPlaybackSequence=AudioWire.acceptPlaybackSequence(nextPlaybackSequence,packet.sequence,lastControlAt,SystemClock.elapsedRealtime());"
-        mute_gate = "if(playWanted&&MainActivity.playbackMuteState().allows(readMuteEpoch)){playback.offerLatest(packet);notifyAll();}}"
+        mute_gate = ("if(playWanted&&MainActivity.playbackMuteState().allows(readMuteEpoch)){"
+                     "intdropped=playback.offerLatest(packet);PlaybackDiagnosticd=playbackDiagnostic;"
+                     "if(d!=null&&diagnosticCurrent(d))d.sample.queued(SystemClock.elapsedRealtime(),packet.frames,dropped,playback.frames());notifyAll();}}")
         self.assertIn(queue_gate+validation+mute_gate,receiver)
         self.assertIn("if(packet.type==AudioWire.CONTROL){setRemote(packet.sequence,SystemClock.elapsedRealtime());}",receiver)
         loop=java_block(audio,r"\bplayLoop\(Object\s+muteEpoch\)")
@@ -268,7 +270,7 @@ class HudContractTest(unittest.TestCase):
         self.assertIn("muteEpoch!=muteState.epoch",loop)
         self.assertIn("fade.reset();discardMutedPlayback();",loop)
         self.assertIn("MainActivity.playbackMuteState().allows(muteEpoch)",loop)
-        self.assertIn("playbackWritten(trackEpoch,muteEpoch)",loop)
+        self.assertIn("playbackWritten(trackEpoch,muteEpoch,written/4)",loop)
         proof=java_block(audio,r"\bisPlaybackActive\(\)")
         self.assertIn("mute.allows(playbackMuteProofEpoch)",proof)
         self.assertNotIn("phoneAudioMuted",audio)
@@ -305,6 +307,28 @@ class HudContractTest(unittest.TestCase):
         close=java_block(audio,r"public synchronized void close\(\)")
         self.assertNotIn("retirePlayback",close) # socket close revokes, cannot release worker handle
         self.assertNotIn("PLAYBACK.reserve",close)
+
+    def test_playback_queue_observation_is_explicit_local_owner_and_count_only(self):
+        audio=source(ANDROID.with_name("AudioDuplex.java"))
+        owner=java_block(audio,r"\bboolean\s+diagnosticCurrent\([^)]*\)")
+        for gate in ("playbackDiagnostic!=d", "service.ownsPlaybackDiagnostic(AudioDuplex.this)", "current!=this", "playbackEpoch!=d.epoch", "control.remoteFlags&AudioWire.MIC_MASK", "allows(d.muteEpoch)", "!isPlaybackActive()", "retireDiagnostic()"):
+            self.assertIn(gate,owner)
+        begin=java_block(audio,r"\bprivate synchronized PlaybackDiagnostic beginPlaybackDiagnostic\(\)")
+        self.assertIn("!isPlaybackActive()",begin)
+        self.assertIn("control.remoteFlags&AudioWire.MIC_MASK",begin)
+        service=source(ANDROID.with_name("VRFusionService.java"))
+        self.assertEqual(java_block(service,r"\bboolean ownsPlaybackDiagnostic\([^)]*\)"),"returnactiveService==this&&isRunning&&audioDuplex==expected;")
+        self.assertIn("retireDiagnostic();closed=true;",audio.replace(" ",""))
+        allowed=self.method("playbackStatsAllowed")
+        for gate in ("activeMainActivity==MainActivity.this", "videoResumed", "settingsPanel==this", "settingsDialog==dialog", "hasWindowFocus()", "proximityInteractiveUnlocked()", "getGlobalVisibleRect("):
+            self.assertIn(gate,allowed)
+        begin_ui=self.method("beginPlaybackStats")
+        self.assertIn("!playbackStatsAllowed()",begin_ui)
+        self.assertIn("VRFusionService.beginLocalPlaybackDiagnostic()",begin_ui)
+        self.assertIn("clearPlaybackStats()",self.method("onPause"))
+        self.assertIn("clearPlaybackStats()",self.method("onDestroy"))
+        for forbidden in ("startAudioSession(", "toggleLocalMic(", "requestPermissions(", "setStreamVolume(", "sendToPc("):
+            self.assertNotIn(forbidden,begin_ui+owner+begin)
 
     def test_video_divider_and_hud_are_siblings(self):
         layout = self.method("buildStereoVRUI")

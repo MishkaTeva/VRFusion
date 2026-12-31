@@ -50,6 +50,23 @@ final class AudioDuplex implements AutoCloseable {
     boolean matchesToken(String t){return !closed&&token.equals(t);}
     boolean connected(){Connection c=current;return fresh()&&c!=null&&!c.closed;}
     boolean playing(){Connection c=current;return fresh()&&c!=null&&c.isPlaybackActive();}
+    PlaybackDiagnostic beginPlaybackDiagnostic(){Connection c=current;return fresh()&&c!=null?c.beginPlaybackDiagnostic():null;}
+    /** A local explicit observation handle, never an audio authorization. */
+    final class PlaybackDiagnostic {
+        private final Connection owner;
+        private final long epoch;
+        private final Object muteEpoch;
+        private final PlaybackQueueSample sample;
+        private PlaybackDiagnostic(Connection owner,long epoch,Object muteEpoch,long now,int frames){
+            this.owner=owner;this.epoch=epoch;this.muteEpoch=muteEpoch;
+            sample=new PlaybackQueueSample(now,frames);
+        }
+        PlaybackQueueSample.State poll(){synchronized(owner){return owner.diagnosticCurrent(this)
+                ?sample.expire(SystemClock.elapsedRealtime()):PlaybackQueueSample.State.UNKNOWN;}}
+        PlaybackQueueSample.Result result(){synchronized(owner){return owner.diagnosticCurrent(this)
+                ?sample.result(SystemClock.elapsedRealtime()):null;}}
+        void cancel(){synchronized(owner){if(owner.playbackDiagnostic==this)owner.retireDiagnostic();else sample.retire();}}
+    }
     int micChannels(){Connection c=current;return fresh()&&c!=null&&!c.closed&&c.screenMicAllowed()?c.micChannels:0;}
     boolean ready(){return ready&&fresh();}
     void start(){new Thread(this::listen,"VRFusion-AudioListener").start();}
@@ -107,6 +124,7 @@ final class AudioDuplex implements AutoCloseable {
         final AudioWire.ControlState control=new AudioWire.ControlState();
         final AudioWire.PlaybackFreshness playbackProof=new AudioWire.PlaybackFreshness();
         private Object playbackMuteProofEpoch;
+        private PlaybackDiagnostic playbackDiagnostic;
         int lastStatus=-1,lastChannels=-1, nextPlaybackSequence;
         private volatile long lastControlAt;
         long lastStatusAt;
@@ -137,7 +155,10 @@ final class AudioDuplex implements AutoCloseable {
                         nextPlaybackSequence=AudioWire.acceptPlaybackSequence(nextPlaybackSequence,packet.sequence,
                                 lastControlAt,SystemClock.elapsedRealtime());
                         if(playWanted&&MainActivity.playbackMuteState().allows(readMuteEpoch)){
-                            playback.offerLatest(packet);notifyAll();
+                            int dropped=playback.offerLatest(packet);
+                            PlaybackDiagnostic d=playbackDiagnostic;
+                            if(d!=null&&diagnosticCurrent(d))d.sample.queued(SystemClock.elapsedRealtime(),packet.frames,dropped,playback.frames());
+                            notifyAll();
                         }
                     }
                 }
@@ -169,7 +190,7 @@ final class AudioDuplex implements AutoCloseable {
                 control.revokeStaleMic();
             if(expired&&playWanted&&(flags&AudioWire.PLAY_MASK)!=0){
                 if(playbackEpoch==Long.MAX_VALUE){close();return;}
-                ++playbackEpoch;playback.clear();playbackProof.failed();
+                ++playbackEpoch;retireDiagnostic();playback.clear();playbackProof.failed();
             }
             control.remote(flags);applyControl();lastControlAt=now;
             if(expired)notifyAll();
@@ -199,6 +220,7 @@ final class AudioDuplex implements AutoCloseable {
         }
         synchronized void muteLocalMic(){control.muteLocalMic();applyControl();}
         private void applyControl(){
+            if(playbackDiagnostic!=null&&(!control.playback||(control.remoteFlags&AudioWire.MIC_MASK)!=0))retireDiagnostic();
             if(!screenMicAllowed())control.revokeStaleMic();
             boolean playbackChanged=playWanted!=control.playback;
             boolean changed=playbackChanged||micIntent.wanted()!=control.microphone;
@@ -211,6 +233,27 @@ final class AudioDuplex implements AutoCloseable {
             if(!playWanted)playback.clear();
             if(!micIntent.wanted()){mic.clear();micChannels=0;}
             if(changed)notifyAll();
+        }
+        private synchronized PlaybackDiagnostic beginPlaybackDiagnostic(){
+            retireDiagnostic();
+            if(!isPlaybackActive()||(control.remoteFlags&AudioWire.MIC_MASK)!=0||current!=this)return null;
+            Object muted=MainActivity.playbackMuteState().epoch;
+            PlaybackDiagnostic d=new PlaybackDiagnostic(this,playbackEpoch,muted,SystemClock.elapsedRealtime(),playback.frames());
+            playbackDiagnostic=d;
+            return diagnosticCurrent(d)?d:null;
+        }
+        // Every caller holds this Connection monitor. A new track, mute ABA,
+        // microphone request or changed connection retires the exact receipt.
+        private boolean diagnosticCurrent(PlaybackDiagnostic d){
+            if(playbackDiagnostic!=d)return false;
+            if(!service.ownsPlaybackDiagnostic(AudioDuplex.this)||current!=this||playbackEpoch!=d.epoch||(control.remoteFlags&AudioWire.MIC_MASK)!=0
+                    ||!MainActivity.playbackMuteState().allows(d.muteEpoch)||!isPlaybackActive()){
+                retireDiagnostic();return false;
+            }
+            return true;
+        }
+        private void retireDiagnostic(){
+            if(playbackDiagnostic!=null){playbackDiagnostic.sample.retire();playbackDiagnostic=null;}
         }
         synchronized boolean isPlaybackActive(){
             long now=SystemClock.elapsedRealtime();
@@ -225,14 +268,17 @@ final class AudioDuplex implements AutoCloseable {
             return PlaybackFadeIn.controlFresh(controlAt,now)&&!closed&&fresh()&&playWanted&&playbackEpoch==epoch;
         }
         private boolean playbackCurrent(long epoch){return playbackCurrent(epoch,SystemClock.elapsedRealtime());}
-        private synchronized void playbackWritten(long epoch,Object muteEpoch){
+        private synchronized void playbackWritten(long epoch,Object muteEpoch,int frames){
             long now=SystemClock.elapsedRealtime();boolean was=isPlaybackActive();
+            if(!was)retireDiagnostic();
             if(playbackCurrent(epoch,now)&&MainActivity.playbackMuteState().allows(muteEpoch)){
                 playbackMuteProofEpoch=muteEpoch;playbackProof.wrote(now);
+                PlaybackDiagnostic d=playbackDiagnostic;if(d!=null&&diagnosticCurrent(d))d.sample.nativeWrite(now,frames,playback.frames());
             }
             if(was!=isPlaybackActive())notifyAll();
         }
         private synchronized void playbackFailed(){
+            retireDiagnostic();
             boolean was=playbackProof.active(SystemClock.elapsedRealtime());playbackMuteProofEpoch=null;playbackProof.failed();if(was)notifyAll();
         }
         private synchronized void discardMutedPlayback(){playback.clear();playbackFailed();}
@@ -348,6 +394,7 @@ final class AudioDuplex implements AutoCloseable {
                         if(playback.isEmpty()&&!closed&&playWanted)wait(100);
                         if(!playbackCurrent(trackEpoch))continue;
                         packet=playback.pollFirst();
+                        PlaybackDiagnostic d=playbackDiagnostic;if(d!=null&&diagnosticCurrent(d))d.sample.observedQueue(SystemClock.elapsedRealtime(),playback.frames());
                     }
                     if(packet==null)continue; // queue empty is not proof of native underrun
                     if(track==null||!playbackCurrent(trackEpoch))continue;
@@ -375,7 +422,7 @@ final class AudioDuplex implements AutoCloseable {
                             // closed until playback authorization changes.
                             playbackFailed();retirePlayback(trackOwner);trackOwner=null;track=null;failed=true;lastVolume=-1f;break;
                         }
-                        offset+=written;playbackWritten(trackEpoch,muteEpoch);
+                        offset+=written;playbackWritten(trackEpoch,muteEpoch,written/4);
                     }
                     // An observed revoke/mute cannot leave even a completed write's
                     // sequence proof behind. Already-entered native writes are not recalled.
@@ -542,7 +589,7 @@ final class AudioDuplex implements AutoCloseable {
             }catch(Exception e){if(!closed)Log.w(TAG,"Mic unavailable",e);}
             finally{releaseRecord(record);statusMic(0);if(foreground)service.finishAudioMic(AudioDuplex.this);if(captureOwned)CAPTURE_OWNED.set(false);}
         }
-        @Override public synchronized void close(){closed=true;playWanted=false;micIntent.setWanted(false);playbackProof.control(false);micChannels=0;playback.clear();mic.clear();notifyAll();try{peer.close();}catch(IOException ignored){}}
+        @Override public synchronized void close(){retireDiagnostic();closed=true;playWanted=false;micIntent.setWanted(false);playbackProof.control(false);micChannels=0;playback.clear();mic.clear();notifyAll();try{peer.close();}catch(IOException ignored){}}
         void awaitWorkers(){
             boolean interrupted=Thread.interrupted();
             try {

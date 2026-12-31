@@ -352,6 +352,14 @@ public class VRFusionService extends Service implements SensorEventListener {
         return accepted;
     }
 
+    /** Explicit local diagnostic owner; no service/connection activation. */
+    boolean ownsPlaybackDiagnostic(AudioDuplex expected){return activeService==this&&isRunning&&audioDuplex==expected;}
+    static AudioDuplex.PlaybackDiagnostic beginLocalPlaybackDiagnostic(){
+        VRFusionService s=activeService;
+        AudioDuplex audio=s==null?null:s.audioDuplex;
+        return s!=null&&activeService==s&&s.isRunning&&audio!=null?audio.beginPlaybackDiagnostic():null;
+    }
+
     /** Display actual local streaming state, not the last requested toggle. */
     public static boolean isMicActive() {
         VRFusionService service = activeService;

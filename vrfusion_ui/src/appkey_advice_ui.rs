@@ -1,7 +1,7 @@
 //! The visible F3 advisory: exact explicit manual input, never a live scene claim.
-//! No clipboard/export action, no Apply and no I/O. Both key inputs are masked.
+//! No clipboard/export action or Apply. Explicit local Save/Load only; both key inputs are masked.
 use crate::appkey_advice::{Field, Outcome};
-use crate::appkey_manual::{ManualAdvice, MAX_KEY_CHARS};
+use crate::appkey_manual::{ManualAdvice, MAX_KEY_CHARS,StorageNotice};
 use crate::text::Text;
 use eframe::egui;
 use std::time::Instant;
@@ -117,6 +117,37 @@ pub(crate) fn draw(ui: &mut egui::Ui, en: bool, a: &mut ManualAdvice, allowed: b
         }
     }
     if ui.button(Text::AppKeyClear.get(en)).clicked() { a.clear(); }
+    purge_editors(a,ui.ctx());
+}
+
+/// Only a deliberate click accesses the fixed application-private file.
+/// No startup load, automatic write, or access when the card is disabled.
+pub(crate) fn draw_visible_draft(ui:&mut egui::Ui,en:bool,a:&mut ManualAdvice,allowed:bool,view:f32,offset:i32,hud:f32){
+    if allowed&&a.enabled&&ui.button(if en{"Fill rule fields from current UI draft"}else{"Заполнить поля правила из текущих значений интерфейса"}).clicked(){
+        a.fill_visible_draft(view,offset,hud);
+    }
+}
+
+pub(crate) fn draw_storage(ui:&mut egui::Ui,en:bool,a:&mut ManualAdvice,allowed:bool){
+    if !a.enabled||!allowed||!ui.is_enabled(){return;}
+    ui.separator();
+    ui.weak(if en{"Save stores manually entered exact AppKeys in a separate local file (not encrypted). No live scene key, no upload or auto-apply. Load replaces the current temporary rules. Clearing memory does not erase the file; save an empty set to remove saved entries."}
+        else{"Сохранение записывает введённые вручную точные AppKey в отдельный локальный файл (без шифрования). Без ключа текущей сцены, отправки или автоприменения. Загрузка заменяет временные правила. Очистка памяти не удаляет файл; сохрани пустой набор, чтобы убрать записи."});
+    if ui.button(if en{format!("Save / replace local rule set ({})",a.rule_count())}else{format!("Сохранить / заменить локальные правила ({})",a.rule_count())}).clicked(){
+        let base=crate::config::local_profile_base();a.save_rules(base.as_deref());
+    }
+    if ui.button(if en{"Load saved rules (replace current)"}else{"Загрузить сохранённые правила (заменить текущие)"}).clicked(){
+        let base=crate::config::local_profile_base();a.load_rules(base.as_deref());
+    }
+    if let Some(notice)=a.storage_notice{
+        ui.small(match notice{
+            StorageNotice::Saved(n)=>if en{format!("Saved {n} local rules.")}else{format!("Локально сохранено правил: {n}.")},
+            StorageNotice::Loaded(n)=>if en{format!("Loaded {n} rules for advisory use only.")}else{format!("Загружено правил только для подсказок: {n}.")},
+            StorageNotice::Missing=>if en{"No saved rule set.".into()}else{"Сохранённого набора нет.".into()},
+            StorageNotice::Busy=>if en{"Local file is busy; no change.".into()}else{"Локальный файл занят; без изменений.".into()},
+            StorageNotice::Refused=>if en{"Local storage refused; existing rules preserved.".into()}else{"Локальное хранилище недоступно; текущие правила сохранены.".into()},
+        });
+    }
     purge_editors(a,ui.ctx());
 }
 

@@ -578,7 +578,7 @@ jobs:
         printf '#[path = "%s/vrfusion_ui/src/vrchat_audit.rs"]\nmod vrchat_audit;\n#[path = "%s/vrfusion_ui/src/vrchat_audit_io.rs"]\nmod vrchat_audit_io;\n' "$PWD" "$PWD" > "$RUNNER_TEMP/fixture.rs"
         rustc --edition=2021 --test "$RUNNER_TEMP/fixture.rs" -o "$RUNNER_TEMP/vrfusion-rust-fixture"
         "$RUNNER_TEMP/vrfusion-rust-fixture" vrchat_audit_io::tests::
-        printf '#[path = "%s/vrfusion_ui/src/appkey_advice.rs"]\nmod appkey_advice;\n#[path = "%s/vrfusion_ui/src/appkey_scene.rs"]\nmod appkey_scene;\n#[path = "%s/vrfusion_ui/src/appkey_manual.rs"]\nmod appkey_manual;\n' "$PWD" "$PWD" "$PWD" > "$RUNNER_TEMP/fixture.rs"
+        printf '#[path = "%s/vrfusion_ui/src/appkey_advice.rs"]\nmod appkey_advice;\n#[path = "%s/vrfusion_ui/src/appkey_scene.rs"]\nmod appkey_scene;\n#[path = "%s/vrfusion_ui/src/appkey_manual.rs"]\nmod appkey_manual;\n#[path = "%s/vrfusion_ui/src/appkey_rule_store.rs"]\nmod appkey_rule_store;\n' "$PWD" "$PWD" "$PWD" "$PWD" > "$RUNNER_TEMP/fixture.rs"
         rustc --edition=2021 --test "$RUNNER_TEMP/fixture.rs" -o "$RUNNER_TEMP/vrfusion-rust-fixture"
         "$RUNNER_TEMP/vrfusion-rust-fixture"
         rustc --edition=2021 --test vrfusion_overlay/tests/silhouette_preview_contract.rs -o "$RUNNER_TEMP/vrfusion-silhouette-preview-test"
@@ -634,6 +634,7 @@ jobs:
           app_src/com/vrfusion/tracker/OwnedVideoIdleQuery.java \
           app_src/com/vrfusion/tracker/DiscoveryProtocol.java \
           app_src/com/vrfusion/tracker/AudioWire.java \
+          app_src/com/vrfusion/tracker/PlaybackQueueSample.java \
           app_src/com/vrfusion/tracker/PlaybackMute.java \
           app_src/com/vrfusion/tracker/AudioCapture.java \
           app_src/com/vrfusion/tracker/TcpCommandLine.java \
@@ -686,6 +687,7 @@ jobs:
         java -cp "$classes" com.vrfusion.tracker.OwnedVideoIdleQueryTest
         java -cp "$classes" com.vrfusion.tracker.DiscoveryProtocolTest
         java -cp "$classes" com.vrfusion.tracker.AudioWireTest
+        java -cp "$classes" com.vrfusion.tracker.PlaybackQueueSampleTest
         java -cp "$classes" com.vrfusion.tracker.PlaybackMuteTest
         java -cp "$classes" com.vrfusion.tracker.AudioCaptureTest
         java -cp "$classes" com.vrfusion.tracker.TcpCommandLineTest

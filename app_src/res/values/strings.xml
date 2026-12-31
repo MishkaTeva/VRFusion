@@ -87,6 +87,13 @@
     <string name="ui_playback_muted_both">Playback mute requested locally and by PC.</string>
     <string name="ui_playback_not_muted">Playback not muted (not a connection status).</string>
     <string name="ui_playback_mute_hint">Applies only to VRFusion playback in this app process. The PC cannot undo local mute; the microphone and system volume are unaffected. Already queued native audio may take time to stop.</string>
+    <string name="playback_stats_read">Sample playback queue</string>
+    <string name="playback_stats_cancel">Clear sample</string>
+    <string name="playback_stats_idle">Queue sample off.</string>
+    <string name="playback_stats_running">Counting the existing playback for 2 seconds…</string>
+    <string name="playback_stats_unknown">No current playback-only observation. Start existing playback with microphone off first.</string>
+    <string name="playback_stats_result">Frames: queued %1$d · overflow dropped %2$d · accepted by AudioTrack %3$d · observed queue %4$d–%5$d</string>
+    <string name="playback_stats_hint">Local counts only, no PCM recording, microphone, system volume, rate change or transmission. Queue drops are not native underruns; written frames do not prove audible output.</string>
     <string name="ui_tracking_section">HEAD TRACKING</string>
     <string name="ui_roll_inversion">Invert roll (tilt)</string>
     <string name="ui_flip_orientation">Reverse direction (yaw 180°)</string>

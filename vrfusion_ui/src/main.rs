@@ -39,6 +39,7 @@ mod profile_session;
 mod appkey_advice;
 mod appkey_scene;
 mod appkey_manual;
+mod appkey_rule_store;
 mod appkey_advice_ui;
 mod mount_alignment;
 mod mount_alignment_ui;
@@ -46,6 +47,8 @@ mod grip_preview;
 mod grip_preview_ui;
 mod floor_fit_manual;
 mod floor_fit_manual_ui;
+mod floor_gravity_manual;
+mod floor_gravity_manual_ui;
 mod sole_fit_manual;
 mod sole_fit_manual_ui;
 mod manual_measurements;
@@ -54,6 +57,8 @@ mod twist_fit_manual;
 mod twist_fit_manual_ui;
 mod lens_fit_manual;
 mod lens_fit_manual_ui;
+mod neck_fit_manual;
+mod neck_fit_manual_ui;
 mod avatar_profile;
 mod fbt_preview;
 mod fbt_desktop;
@@ -1222,9 +1227,11 @@ struct VRFusionApp {
     mount_alignment: mount_alignment::Draft,
     grip_preview: grip_preview::Draft,
     floor_fit_manual: floor_fit_manual::Draft,
+    floor_gravity_manual: floor_gravity_manual::Draft,
     sole_fit_manual: sole_fit_manual::Draft,
     twist_fit_manual: twist_fit_manual::Manual,
     lens_fit_manual: lens_fit_manual::Manual,
+    neck_fit_manual: neck_fit_manual::Manual,
     config_writer: Option<ConfigWriter>,
     config_retry: [std::cell::Cell<SaveRetry>; 3],
     pending_start_save: Option<(u64, PendingStartSave)>,
@@ -1394,9 +1401,11 @@ impl VRFusionApp {
             mount_alignment: Default::default(),
             grip_preview: Default::default(),
             floor_fit_manual: Default::default(),
+            floor_gravity_manual: Default::default(),
             sole_fit_manual: Default::default(),
             twist_fit_manual: Default::default(),
             lens_fit_manual: Default::default(),
+            neck_fit_manual: Default::default(),
             config_writer,
             config_retry: Default::default(),
             pending_start_save: None,
@@ -1417,7 +1426,7 @@ impl VRFusionApp {
     fn revoke_optics(&mut self) {
         self.appkey_advisory.clear();
         self.mount_alignment.clear();
-        self.lens_fit_manual.clear();
+        self.lens_fit_manual.clear();self.neck_fit_manual.clear();
         self.profile_session.revoke();
         self.optics_pending = OpticsPending::default();
         self.profile_feedback = None;
@@ -1798,10 +1807,10 @@ impl VRFusionApp {
     fn queue_start_save(&mut self, codec: &str, bitrate: i32, fps: f64, intent: PendingStartSave) {
         self.retire_audio_clock();
         self.grip_preview.clear();
-        self.floor_fit_manual.clear();
+        self.floor_fit_manual.clear();self.floor_gravity_manual.clear();
         self.sole_fit_manual.clear();
         self.twist_fit_manual.clear();
-        self.lens_fit_manual.clear();
+        self.lens_fit_manual.clear();self.neck_fit_manual.clear();
         self.diagnostic_history.reset_scope(Instant::now());
         self.start_profile_unconfirmed=false;
         self.session_outcome=None;
@@ -2371,9 +2380,9 @@ impl VRFusionApp {
     }
 
     fn select_tab(&mut self,tab:Tab,pad_current:&mut Option<pad_route::Sample>) {
-        if self.tab==Tab::Optics && tab!=Tab::Optics {self.appkey_advisory.clear();self.mount_alignment.clear();self.lens_fit_manual.clear();}
+        if self.tab==Tab::Optics && tab!=Tab::Optics {self.appkey_advisory.clear();self.mount_alignment.clear();self.lens_fit_manual.clear();self.neck_fit_manual.clear();}
         if self.tab==Tab::Controller&&tab!=Tab::Controller {self.cancel_pad_route(pad_current);self.grip_preview.clear();}
-        if tab!=Tab::Kinect {self.kinect_select.cancel();self.fbt_desktop.cancel();self.historical_audit.clear(false);self.floor_fit_manual.clear();self.sole_fit_manual.clear();self.twist_fit_manual.clear();}
+        if tab!=Tab::Kinect {self.kinect_select.cancel();self.fbt_desktop.cancel();self.historical_audit.clear(false);self.floor_fit_manual.clear();self.floor_gravity_manual.clear();self.sole_fit_manual.clear();self.twist_fit_manual.clear();}
         self.tab=tab;
     }
 
@@ -3445,7 +3454,7 @@ impl VRFusionApp {
         self.owned_stages=None;self.owned_decoder=None;
         self.appkey_advisory.clear();
         self.mount_alignment.clear();
-        self.lens_fit_manual.clear();
+        self.lens_fit_manual.clear();self.neck_fit_manual.clear();
         self.session_outcome=Some(outcome);
     }
     fn pc_history_scope(&self, revision:u64) -> Option<u64> {
@@ -3524,15 +3533,17 @@ impl VRFusionApp {
         let closing=ctx.input(|i|i.viewport().close_requested());
         let mount_allowed=self.mount_preview_allowed(ctx,closing,false);
         self.mount_alignment.reconcile(mount_allowed);
-        self.lens_fit_manual.reconcile(mount_allowed);
-        manual_measurements_ui::purge(&mut self.lens_fit_manual,ctx,lens_fit_manual_ui::id());
+        self.lens_fit_manual.reconcile(mount_allowed);self.neck_fit_manual.reconcile(mount_allowed);
+        manual_measurements_ui::purge(&mut self.lens_fit_manual,ctx,lens_fit_manual_ui::id());manual_measurements_ui::purge(&mut self.neck_fit_manual,ctx,neck_fit_manual_ui::id());
         let grip_allowed=self.grip_preview_allowed(ctx,closing,false);
         self.grip_preview.reconcile(grip_allowed);
         let floor_allowed=self.floor_fit_manual_allowed(ctx,closing,false);
         self.floor_fit_manual.reconcile(floor_allowed);
+        self.floor_gravity_manual.reconcile(floor_allowed,self.floor_fit_manual.result().and_then(Result::ok));
+        floor_gravity_manual_ui::purge(&mut self.floor_gravity_manual,ctx);
         self.sole_fit_manual.reconcile(floor_allowed);
         self.twist_fit_manual.reconcile(floor_allowed);
-        manual_measurements_ui::purge(&mut self.twist_fit_manual,ctx,twist_fit_manual_ui::id());
+        manual_measurements_ui::purge(&mut self.twist_fit_manual,ctx,twist_fit_manual_ui::id());floor_gravity_manual_ui::purge(&mut self.floor_gravity_manual,ctx);
         if closing || self.preview || self.tab!=Tab::Dashboard { self.adaptive_advice.hide(); }
         let appkey_allowed=!closing&&!self.preview&&self.tab==Tab::Optics&&ctx.input(|i|i.focused)
             &&self.pending_start_save.is_none()&&self.starting.is_none()&&self.stopping.is_none()
@@ -3719,7 +3730,7 @@ impl VRFusionApp {
         if self.profile_session.observe_fenced(route,evidence,now,st.driver_binding_revision) {
             self.appkey_advisory.clear();
             self.mount_alignment.clear();
-            self.lens_fit_manual.clear();
+            self.lens_fit_manual.clear();self.neck_fit_manual.clear();
             self.optics_pending=OpticsPending::default(); self.profile_feedback=None; self.import_panel=None;
             let neutral=state_optics(&AppState::default());
             set_state_optics(&mut st,neutral); set_state_optics(&mut lock_unpoisoned(&self.state),neutral);
@@ -3768,7 +3779,7 @@ impl VRFusionApp {
         let update_launched=self.update_probe.poll_install_launched();
         let update_busy=self.update_probe.installing()||update_launched;
         self.reconcile_audio_clock(closing,update_busy);
-        if update_busy {self.cancel_stick();self.historical_audit.clear(false);self.historical_audit.purge_text_state(ctx);self.appkey_advisory.clear();self.mount_alignment.clear();self.grip_preview.clear();self.floor_fit_manual.clear();self.sole_fit_manual.clear();self.twist_fit_manual.clear();self.lens_fit_manual.clear();manual_measurements_ui::purge(&mut self.twist_fit_manual,ctx,twist_fit_manual_ui::id());manual_measurements_ui::purge(&mut self.lens_fit_manual,ctx,lens_fit_manual_ui::id());}
+        if update_busy {self.cancel_stick();self.historical_audit.clear(false);self.historical_audit.purge_text_state(ctx);self.appkey_advisory.clear();self.mount_alignment.clear();self.grip_preview.clear();self.floor_fit_manual.clear();self.floor_gravity_manual.clear();self.sole_fit_manual.clear();self.twist_fit_manual.clear();self.lens_fit_manual.clear();self.neck_fit_manual.clear();manual_measurements_ui::purge(&mut self.twist_fit_manual,ctx,twist_fit_manual_ui::id());floor_gravity_manual_ui::purge(&mut self.floor_gravity_manual,ctx);manual_measurements_ui::purge(&mut self.lens_fit_manual,ctx,lens_fit_manual_ui::id());manual_measurements_ui::purge(&mut self.neck_fit_manual,ctx,neck_fit_manual_ui::id());}
         if update_launched {ctx.send_viewport_cmd(egui::ViewportCommand::Close);}
         else if update_busy && ctx.input(|i|i.viewport().close_requested()) {
             // Finish or fail the bounded download before exit so its private
@@ -4474,6 +4485,10 @@ impl VRFusionApp {
                             let allowed=self.mount_preview_allowed(ctx,closing,update_busy);
                             lens_fit_manual_ui::draw(ui,en,&mut self.lens_fit_manual,allowed);
                         });
+                        Self::card(ui,Text::NeckManualTitle.get(en),|ui|{
+                            let allowed=self.mount_preview_allowed(ctx,closing,update_busy);
+                            neck_fit_manual_ui::draw(ui,en,&mut self.neck_fit_manual,allowed);
+                        });
                         ui.add_space(12.0);
                         Self::card(ui, Text::AppKeyManualTitle.get(en), |ui| {
                             // Manual preview and a separate explicit sampled scene
@@ -4485,6 +4500,8 @@ impl VRFusionApp {
                             let at=Instant::now();
                             self.appkey_advisory.reconcile_scene(scope.as_ref(),at);
                             appkey_advice_ui::draw(ui,en,&mut self.appkey_advisory,allowed,at);
+                            appkey_advice_ui::draw_visible_draft(ui,en,&mut self.appkey_advisory,allowed,st.lens_scale,st.offset_y,st.hud_scale);
+                            appkey_advice_ui::draw_storage(ui,en,&mut self.appkey_advisory,allowed);
                             if appkey_advice_ui::draw_scene(ui,en,&self.appkey_advisory,scope.is_some(),Instant::now()){
                                 if let Some(scope)=scope.as_ref(){self.request_appkey_scene(scope);}
                             }
@@ -5057,6 +5074,11 @@ impl VRFusionApp {
                             let allowed=self.floor_fit_manual_allowed(ctx,closing,update_busy);
                             floor_fit_manual_ui::draw(ui,en,&mut self.floor_fit_manual,allowed);
                         });
+                        Self::card(ui,Text::FloorGravityTitle.get(en),|ui|{
+                            let allowed=self.floor_fit_manual_allowed(ctx,closing,update_busy);
+                            let floor=self.floor_fit_manual.result().and_then(Result::ok);
+                            floor_gravity_manual_ui::draw(ui,en,&mut self.floor_gravity_manual,allowed,floor);
+                        });
                         Self::card(ui,Text::SoleFitManualTitle.get(en),|ui|{
                             let allowed=self.floor_fit_manual_allowed(ctx,closing,update_busy);
                             sole_fit_manual_ui::draw(ui,en,&mut self.sole_fit_manual,allowed);
@@ -5544,8 +5566,8 @@ if ui.add_enabled(sensor_controls_allowed,egui::Button::new(Text::SetCurrentAsCe
 
         if !desktop_seen{self.fbt_desktop.cancel();}
         self.historical_audit.purge_text_state(ctx);
-        manual_measurements_ui::purge(&mut self.twist_fit_manual,ctx,twist_fit_manual_ui::id());
-        manual_measurements_ui::purge(&mut self.lens_fit_manual,ctx,lens_fit_manual_ui::id());
+        manual_measurements_ui::purge(&mut self.twist_fit_manual,ctx,twist_fit_manual_ui::id());floor_gravity_manual_ui::purge(&mut self.floor_gravity_manual,ctx);
+        manual_measurements_ui::purge(&mut self.lens_fit_manual,ctx,lens_fit_manual_ui::id());manual_measurements_ui::purge(&mut self.neck_fit_manual,ctx,neck_fit_manual_ui::id());
         appkey_advice_ui::purge_editors(&mut self.appkey_advisory,ctx);
         if self.preview { return; }
         // Persist window size, position, and maximized state
@@ -7639,9 +7661,11 @@ mod tests {
             mount_alignment: Default::default(),
             grip_preview: Default::default(),
             floor_fit_manual: Default::default(),
+            floor_gravity_manual: Default::default(),
             sole_fit_manual: Default::default(),
             twist_fit_manual: Default::default(),
             lens_fit_manual: Default::default(),
+            neck_fit_manual: Default::default(),
             config_writer: None,
             config_retry: Default::default(),
             pending_start_save: None,
@@ -8241,11 +8265,13 @@ mod tests {
         app.tab=Tab::Optics;
         app.mount_alignment.open(true);
         app.lens_fit_manual.open(true);app.lens_fit_manual.text="synthetic optics references".into();
+        app.neck_fit_manual.open(true);app.neck_fit_manual.text="synthetic independent neck references".into();
         assert!(app.mount_alignment.edit(true,5.5,-11.0));
         let before=state_optics(&lock_unpoisoned(&app.state));
         let mut pad=None;app.select_tab(Tab::Dashboard,&mut pad);
         assert!(!app.mount_alignment.enabled());assert_eq!(app.mount_alignment.values(),(0.0,0.0));
         assert!(!app.lens_fit_manual.enabled&&app.lens_fit_manual.text.is_empty()&&app.lens_fit_manual.purge_editor);
+        assert!(!app.neck_fit_manual.enabled&&app.neck_fit_manual.text.is_empty()&&app.neck_fit_manual.purge_editor);
         assert!(state_optics(&lock_unpoisoned(&app.state))==before);
         app.tab=Tab::Optics;app.mount_alignment.open(true);
         app.mount_alignment.edit(true,-10.0,15.0);app.revoke_optics();

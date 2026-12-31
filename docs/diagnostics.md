@@ -346,9 +346,9 @@ In Android Settings, use **Local proximity observation → Read proximity** with
 
 ## Manual AppKey advice (F3) / Ручная подсказка по AppKey
 
-In **Optics → AppKey advice (manual)**, explicitly enable temporary advice, enter an exact AppKey and up to three permitted optical values, then enter an exact key to preview a matching rule. The key is masked; rules live only in memory (up to 16). The preview lasts 10 seconds and is cleared by edits, leaving the tab, loss of focus or session revocation. This is hypothetical input, not a verified SteamVR scene. There is no Apply, automatic selection, profile write, export or logging of keys.
+In **Optics → AppKey advice (manual)**, explicitly enable temporary advice, enter an exact AppKey and up to three permitted optical values, then enter an exact key to preview a matching rule. The key is masked; rules are temporary by default (up to 16). The preview lasts 10 seconds and is cleared by edits, leaving the tab, loss of focus or session revocation. This is hypothetical input, not a verified SteamVR scene. There is no Apply, automatic selection, optical profile write, export or logging of keys. The manual fill button copies only the three current UI numeric draft values into the rule editor, not a key or actual verified live optics; Add remains separate. The separate explicit Save/replace action stores only manually entered rules in the fixed application-private LocalAppData VRFusion/AppKeyRulesV1 file (not encrypted); Load deliberately replaces temporary rules without applying them. The file is not loaded on startup, never includes a sampled native scene key, and is not included in the repository or release payload. Saving an empty set removes saved entries; clearing the card only clears memory. Invalid, foreign, oversized, redirected or occupied files are refused; writes use an owned exclusive lock, checked stage and same-directory replacement.
 
-В **Оптика → Подсказка по AppKey (вручную)** явно включи временную подсказку, введи точный ключ и до трёх допустимых оптических значений, затем введи точный ключ для предварительного просмотра совпавшего правила. Ключ скрыт; до 16 правил хранятся только в памяти. Подсказка действует 10 секунд и очищается при изменении ввода, уходе со вкладки, потере фокуса или отзыве сессии. Это ручное предположение, а не подтверждённая сцена SteamVR. Нет применения настроек, автоматического выбора, записи профиля, экспорта и журналирования ключей.
+В **Оптика → Подсказка по AppKey (вручную)** явно включи временную подсказку, введи точный ключ и до трёх допустимых оптических значений, затем введи точный ключ для предварительного просмотра совпавшего правила. Ключ скрыт; до 16 правил по умолчанию временные. Подсказка действует 10 секунд и очищается при изменении ввода, уходе со вкладки, потере фокуса или отзыве сессии. Это ручное предположение, а не подтверждённая сцена SteamVR. Нет применения настроек, автоматического выбора, записи оптического профиля, экспорта и журналирования ключей. Кнопка заполнения переносит лишь три текущих числовых значения интерфейса в поля правила, без ключа и без подтверждения реально применённой оптики; добавление правила отдельно. Отдельная кнопка сохранения заменяет локальный файл с введёнными вручную правилами в LocalAppData VRFusion/AppKeyRulesV1 (без шифрования), кнопка загрузки заменяет временный набор без применения. Автозагрузки нет; ключ подсмотренной сцены не записывается, файл не попадает в репозиторий или сборку. Сохранение пустого набора удаляет сохранённые записи; очистка карточки очищает только память. Неизвестный, испорченный, слишком большой, перенаправленный или занятый файл отклоняется.
 
 An additional explicit **Compare SteamVR scene snapshot** action is available
 only with a verified current binding and the owned active launcher.
@@ -1681,3 +1681,42 @@ drivers and uncertain geometry cannot start a silent unweighted stream.
 First weighted scene AU sent is a launcher log, not phone display evidence.
 Isolated NVENC DELTA synthetic A/B previously ran; this production integration
 still needs coordinated live hardware testing.
+
+### Local playback queue observation (Android)
+In the visible Settings playback section, choose **Sample playback queue**
+while the current connection is already producing fresh accepted-write playback proof.
+The two-second observation counts frames offered to the bounded Java queue,
+whole packets dropped for overflow, aligned frames accepted by AudioTrack writes,
+and minimum/maximum observed queue depth. The result expires after ten seconds,
+and is revoked on mute, connection/track replacement, microphone request, loss
+of playback proof, or closing/leaving the panel. Clear sample discards it.
+It does not start audio, store PCM, enable the microphone, change the stream,
+or infer hardware underruns, acoustic latency or device-clock drift.
+
+### F2 independent neck-offset model preview (Control Center)
+In Optics, open **Manual neck offset check** and explicitly confirm independent
+markers. Paste the same bounded input as `neck_offset_cli`:
+`VRFUSION_NECK_FIT_V1`, followed by 8–256 rows of `epoch time_us eye_x eye_y eye_z torso_x torso_y torso_z qw qx qy qz`.
+Positions are metres in one OpenVR world frame; the quaternion maps HMD local to
+world (wxyz). A single positive epoch, increasing positive microseconds and final
+newline are required. Independently measured eye/torso markers, a stationary torso,
+and varied turns and nods are essential. Using the generated VRFusion eye pose is
+circular. The numerical preview shows the candidate offset and residual/torso span,
+not the inferred absolute pivot. It refuses insufficient excitation, motion,
+residuals, out-of-range or ambiguous fits; candidates outside the current 0–15 cm
+slider range are explicitly marked. No automatic apply, persistence, live capture,
+or physical accuracy claim. Input is consumed on calculation and retired with the
+Optics panel/focus/session boundary.
+
+### F2 floor versus independent up reference (Control Center)
+In Kinect, **Floor vs gravity check** accepts the same three-line format as
+`floor_gravity_cli` (`VRFUSION_FLOOR_GRAVITY_V1`, `floor_normal x y z`, `imu_up x y z`).
+The normal can be explicitly filled from the current accepted manual floor fit
+`Y = ax + bz + c`, using its signed up-facing normal `(-a, 1, -b)`.
+Supply an independently measured UP direction (opposite gravity down), already in
+the exact same physical coordinate frame. Do not derive it from the floor under
+check. If the linked plane changes or its filled normal line is edited, the linked
+calculation is revoked or refused. Manually entered separate directions can also
+be used. The result is a signed angle (inverted normals are not treated as aligned),
+with advisory 3° warning and 8° critical thresholds. No automatic calibration,
+physical safety claim, sensor sampling, storage, or output of raw vectors.

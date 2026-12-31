@@ -1,7 +1,9 @@
 //! Explicit manual input and an optional one-shot sampled scene comparison.
-//! No persistence, profile Apply, telemetry, config, or raw key Debug/Display.
+//! Optional manual-only local rule persistence; no profile Apply, telemetry, or raw key Debug/Display.
 use crate::appkey_advice::{self, Field, Outcome, Rule};
 use crate::appkey_scene::{self,Job,Pending,Poll,Receipt,Scope};
+use crate::appkey_rule_store::{self,StoredRule};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 pub(crate) const MAX_KEY_CHARS: usize = 127;
@@ -9,7 +11,8 @@ const MAX_RULES: usize = 16;
 // A hypothetical preview need not track a live scene, but it is still transient.
 const PREVIEW_TTL: Duration = Duration::from_secs(10);
 
-struct OwnedRule { key: String, fields: Vec<Field> }
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(crate) enum StorageNotice{Saved(usize),Loaded(usize),Missing,Busy,Refused}
 
 pub(crate) struct ManualAdvice {
     pub(crate) enabled: bool,
@@ -21,7 +24,8 @@ pub(crate) struct ManualAdvice {
     pub(crate) offset: i16,
     pub(crate) hud_enabled: bool,
     pub(crate) hud_scale: i16,
-    rules: Vec<OwnedRule>,
+    rules: Vec<StoredRule>,
+    pub(crate) storage_notice:Option<StorageNotice>,
     preview: Option<(Instant, Outcome)>,
     scene_pending:Option<Pending>,
     scene_receipt:Option<Receipt>,
@@ -32,7 +36,7 @@ impl Default for ManualAdvice {
     fn default() -> Self {
         Self { enabled: false, rule_key: String::new(), candidate: String::new(),
             view_enabled: false, view_scale: 100, offset_enabled: false, offset: 0,
-            hud_enabled: false, hud_scale: 100, rules: Vec::new(), preview: None,scene_pending:None,scene_receipt:None,
+            hud_enabled: false, hud_scale: 100, rules: Vec::new(), storage_notice:None, preview: None,scene_pending:None,scene_receipt:None,
             purge_rule: false, purge_candidate: false }
     }
 }
@@ -69,9 +73,49 @@ impl ManualAdvice {
             appkey_advice::preview_manual(&rules, &key)
         };
         if self.rules.len() < MAX_RULES && matches!(result, Outcome::Proposed(_)) {
-            self.rules.push(OwnedRule { key, fields });
+            self.rules.push(StoredRule { key, fields });
             self.view_enabled = false; self.offset_enabled = false; self.hud_enabled = false;
         } else { self.preview = Some((now, result)); }
+    }
+    /// Fill only the three advisory numeric fields from the caller's visible
+    /// Control Center draft. Never read or manufacture an AppKey, add a rule,
+    /// apply optics, or save anything here.
+    pub(crate) fn fill_visible_draft(&mut self,view:f32,offset:i32,hud:f32)->bool{
+        if !self.enabled||!view.is_finite()||!hud.is_finite()||!(0.5..=1.5).contains(&view)
+            ||!(0.5..=1.6).contains(&hud)||!(-400..=400).contains(&offset){return false;}
+        self.invalidate();
+        self.view_enabled=true;self.view_scale=(view*100.).round() as i16;
+        self.offset_enabled=true;self.offset=offset as i16;
+        self.hud_enabled=true;self.hud_scale=(hud*100.).round() as i16;
+        true
+    }
+    fn storage_error(e:appkey_rule_store::Error)->StorageNotice{
+        match e{appkey_rule_store::Error::Missing=>StorageNotice::Missing,appkey_rule_store::Error::Busy=>StorageNotice::Busy,_=>StorageNotice::Refused}
+    }
+    pub(crate) fn save_rules(&mut self,base:Option<&Path>){
+        if !self.enabled{return;}
+        self.storage_notice=Some(match base{
+            Some(base)=>match appkey_rule_store::save(base,&self.rules){Ok(())=>StorageNotice::Saved(self.rules.len()),Err(e)=>Self::storage_error(e)},
+            None=>StorageNotice::Refused,
+        });
+    }
+    pub(crate) fn load_rules(&mut self,base:Option<&Path>){
+        if !self.enabled{return;}
+        // No old hypothetical or sampled scene receipt can outlive a Load.
+        self.invalidate();
+        self.storage_notice=Some(match base{
+            Some(base)=>match appkey_rule_store::load(base){
+                Ok(rules)=>{
+                    self.rules=rules;
+                    self.rule_key.clear();self.candidate.clear();
+                    self.purge_rule=true;self.purge_candidate=true;
+                    self.view_enabled=false;self.offset_enabled=false;self.hud_enabled=false;
+                    StorageNotice::Loaded(self.rules.len())
+                }
+                Err(e)=>Self::storage_error(e),
+            },
+            None=>StorageNotice::Refused,
+        });
     }
     pub(crate) fn rule_count(&self) -> usize { self.rules.len() }
     pub(crate) fn rule_fields(&self,index:usize)->Option<&[Field]>{self.rules.get(index).map(|rule|rule.fields.as_slice())}
@@ -148,6 +192,48 @@ mod tests {
         a.reject_editor(false,now);assert_eq!(a.result(now),Some(Outcome::InvalidSceneKey));
         a.reconcile(false,now);assert!(!a.enabled);assert_eq!(a.rule_count(),0);assert!(a.rule_key.is_empty()&&a.candidate.is_empty());assert_eq!(a.result(now),None);
         assert!(a.purge_rule&&a.purge_candidate);
+    }
+    #[test]
+    fn fill_visible_draft_only_numeric_fields_without_add_or_save(){
+        let mut a=ManualAdvice::default();
+        assert!(!a.fill_visible_draft(1.2,33,1.4));
+        a.enabled=true;a.rule_key="fixture.manual".into();
+        assert!(!a.fill_visible_draft(f32::NAN,33,1.4));
+        assert!(!a.fill_visible_draft(1.2,401,1.4));
+        assert!(a.fill_visible_draft(1.2,-33,1.4));
+        assert_eq!((a.view_scale,a.offset,a.hud_scale),(120,-33,140));
+        assert!(a.view_enabled&&a.offset_enabled&&a.hud_enabled);
+        assert_eq!(a.rule_count(),0);assert_eq!(a.rule_key,"fixture.manual");
+        a.add_rule(Instant::now());assert_eq!(a.rule_count(),1);
+    }
+    #[test]
+    fn explicit_storage_keeps_memory_clear_and_never_uses_scene_key(){
+        let base=std::env::temp_dir().join(format!("vrfusion-appkey-manual-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir(&base).unwrap();let at=Instant::now();
+        let mut a=ManualAdvice::default();
+        a.save_rules(Some(&base));a.load_rules(Some(&base));assert!(!base.join("VRFusion").exists());
+        a.enabled=true;add(&mut a,"fixture.saved",at);
+        a.candidate="fixture.hypothetical".into();a.preview(at);
+        let scope=Scope{owner:std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),revision:1};
+        let job=a.begin_scene(scope.clone(),at).unwrap();
+        job.run(||1,|_|{let mut out=[0u8;appkey_scene::KEY_CAPACITY];out[..13].copy_from_slice(b"fixture.scene");Some(out)});
+        a.reconcile_scene(Some(&scope),Instant::now());
+        a.save_rules(Some(&base));assert_eq!(a.storage_notice,Some(StorageNotice::Saved(1)));
+        let file=base.join("VRFusion").join("AppKeyRulesV1").join("manual_appkey_rules.v1");
+        let bytes=std::fs::read(&file).unwrap();
+        assert!(!bytes.windows(13).any(|w|w==b"fixture.scene"));
+        assert!(!bytes.windows(20).any(|w|w==b"fixture.hypothetical"));
+        a.clear();assert_eq!(a.rule_count(),0);assert!(!a.enabled);
+        a.enabled=true;assert_eq!(a.rule_count(),0); // no automatic load
+        add(&mut a,"fixture.temporary",at);a.load_rules(Some(&base));
+        assert_eq!(a.storage_notice,Some(StorageNotice::Loaded(1)));
+        assert_eq!(a.rule_count(),1);assert!(a.result(at).is_none());
+        a.candidate="fixture.saved".into();a.preview(at);
+        assert!(matches!(a.result(at),Some(Outcome::Proposed(_))));
+        std::fs::write(&file,b"broken").unwrap();a.load_rules(Some(&base));
+        assert_eq!(a.storage_notice,Some(StorageNotice::Refused));assert_eq!(a.rule_count(),1);assert!(a.result(at).is_none());
+        a.reconcile(false,at);assert_eq!(a.rule_count(),0);assert_eq!(a.storage_notice,None);
+        std::fs::remove_file(&file).unwrap();std::fs::remove_dir(file.parent().unwrap()).unwrap();std::fs::remove_dir(base.join("VRFusion")).unwrap();std::fs::remove_dir(base).unwrap();
     }
     #[test]
     fn sample_uses_current_rule_copy_and_retires_on_edit_or_owner_loss(){

@@ -172,10 +172,11 @@ final class AudioWire {
         private final int limit;
         private int frames;
         FrameQueue(int limit) { if(limit<MAX_FRAMES)throw new IllegalArgumentException("frame limit");this.limit=limit; }
-        void offerLatest(Packet packet) {
+        int offerLatest(Packet packet) {
             if(packet.frames<1||packet.frames>MAX_FRAMES)throw new IllegalArgumentException("frame count");
-            while(frames+packet.frames>limit)pollFirst();
-            packets.addLast(packet);frames+=packet.frames;
+            int dropped=0;
+            while(frames+packet.frames>limit){Packet old=pollFirst();if(old==null)throw new IllegalStateException("queue ledger");dropped+=old.frames;}
+            packets.addLast(packet);frames+=packet.frames;return dropped;
         }
         Packet pollFirst() { Packet packet=packets.pollFirst();if(packet!=null)frames-=packet.frames;return packet; }
         boolean isEmpty(){return packets.isEmpty();}
