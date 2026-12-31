@@ -53,6 +53,10 @@
     <string name="notification_channel">Отслеживание VRFusion</string>
     <string name="notification_channel_description">Беспроводная передача данных движения для VR в фоновом режиме</string>
     <string name="notification_title">VRFusion VR-трекинг</string>
+    <string name="ui_pc_address_required">Введи IP-адрес или имя ПК.</string>
+    <string name="ui_pc_address_invalid">Некорректный адрес ПК. Укажи IP или имя без порта.</string>
+    <string name="notification_tracking_not_started">Трекинг не запущен.</string>
+    <string name="notification_invalid_destination">Трекинг не запущен: нет корректного адреса ПК.</string>
     <string name="notification_starting">Подключение к %1$s:%2$d</string>
     <string name="notification_tracking">Активен: передача на %1$s:%2$d</string>
     <string name="app_name">VRFusion</string>
@@ -82,6 +86,10 @@
     <string name="ui_hud_scale">Размер HUD</string>
     <string name="ui_playback_section">ЗВУК VRFUSION</string>
     <string name="ui_playback_local_mute">Отключить звук VRFusion локально</string>
+    <string name="ui_playback_gain">Громкость звука VRFusion</string>
+    <string name="ui_playback_gain_value">%1$d%%</string>
+    <string name="ui_playback_gain_hint">Только громкость воспроизведения VRFusion; 0% отключает звук. Локальное отключение и отключение с ПК сохраняются. Системная громкость и микрофон не меняются; сброс при перезапуске процесса.</string>
+    <string name="ui_playback_muted_gain">Звук отключён локальной громкостью (0%).</string>
     <string name="ui_playback_muted_local">Локально запрошено отключение звука.</string>
     <string name="ui_playback_muted_remote">Отключение звука запрошено с ПК.</string>
     <string name="ui_playback_muted_both">Отключение звука запрошено локально и с ПК.</string>

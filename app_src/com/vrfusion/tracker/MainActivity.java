@@ -124,6 +124,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     public static volatile MainActivity activeMainActivity = null;
 
     private EditText ipInput;
+    private final TrackingAddressDraft trackingAddressDraft = new TrackingAddressDraft();
     private final Object imuPriorityOwner=new Object();
     private void cancelImuPriorityConsent(){ImuTrafficPriority.LOCAL_CONSENT.cancel(imuPriorityOwner);}
     private final Object h2PairingOwner=new Object();
@@ -651,7 +652,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         ipInput.setText(getSharedPreferences("vr_settings", MODE_PRIVATE).getString("ui_pc_draft", ""));
         ipInput.addTextChangedListener(new android.text.TextWatcher(){
             public void beforeTextChanged(CharSequence s,int start,int count,int after){}
-            public void onTextChanged(CharSequence s,int start,int before,int count){cancelImuPriorityConsent();cancelH2Pairing();}
+            public void onTextChanged(CharSequence s,int start,int before,int count){ipInput.setError(null);cancelImuPriorityConsent();cancelH2Pairing();}
             public void afterTextChanged(android.text.Editable s){}
         });
         ipInput.setHint(text(R.string.ui_pc_address));
@@ -948,6 +949,16 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             return;
         }
 
+        String destination=null;
+        if(action==ButtonAction.START){
+            String raw=ipInput==null?"":ipInput.getText().toString();
+            destination=TrackingDestination.normalize(raw);
+            if(destination==null){
+                int message=raw.trim().isEmpty()?R.string.ui_pc_address_required:R.string.ui_pc_address_invalid;
+                if(ipInput!=null)ipInput.setError(text(message));
+                showCenteredNotice(text(message));return;
+            }
+        }
         retireCableTurn();
         wakeStillnessDimmer();
         clearVideoOutputNotice();
@@ -967,7 +978,6 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         } else {
             clearAlignmentSchematic();
             intent.setAction(VRFusionService.ACTION_START);
-            String destination = ipInput.getText().toString().trim();
             getSharedPreferences("vr_settings", MODE_PRIVATE).edit().putString("ui_pc_draft", destination).apply();
             intent.putExtra(VRFusionService.EXTRA_IP, destination);
             String priorityTicket=null;
@@ -1018,11 +1028,11 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         colorButton(startBtn, startButtonAction == ButtonAction.START ? UI_OK : UI_WARN);
         if (ipInput != null) {
             boolean active = VRFusionService.isServiceActive;
-            if (active) {
-                String destination = VRFusionService.getTrackingDestination();
-                if (destination != null && !destination.isEmpty()) setTextIfChanged(ipInput, destination);
-            }
-            ipInput.setEnabled(!active);
+            String destination = active ? VRFusionService.getTrackingDestination() : null;
+            // Do not turn a PC-owned endpoint into the user's next manual Start.
+            // Retire the display overlay before re-enabling editing.
+            setTextIfChanged(ipInput, trackingAddressDraft.observe(active, ipInput.getText().toString(), destination));
+            ipInput.setEnabled(!active && startButtonAction == ButtonAction.START);
         }
     }
 
@@ -2372,7 +2382,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         final Button imuPriorityArm;
         final TextView imuPriorityReport;
         final ToggleRow localPlaybackMute;
-        final TextView playbackMuteStatus;
+        final TextView playbackMuteStatus,playbackGainValue;
+        final SeekBar playbackGain;
         final Button playbackStatsRead,playbackStatsCancel;
         final TextView playbackStatsReport;
         AudioDuplex.PlaybackDiagnostic playbackDiagnostic;
@@ -2608,6 +2619,23 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             playbackMuteStatus=label(playbackMuteText(playbackMuteState()),12,UI_MUTED,false);
             controls.addView(playbackMuteStatus);
             addHint(controls,R.string.ui_playback_mute_hint);
+            LinearLayout gainHeader=row();
+            addWeighted(gainHeader,label(text(R.string.ui_playback_gain),13,UI_TEXT,true),1);
+            playbackGainValue=label(text(R.string.ui_playback_gain_value,playbackMuteState().gainPercent),13,UI_TEXT,false);
+            gainHeader.addView(playbackGainValue);controls.addView(gainHeader);
+            playbackGain=new SeekBar(MainActivity.this);playbackGain.setMax(100);
+            playbackGain.setSaveEnabled(false);playbackGain.setContentDescription(text(R.string.ui_playback_gain));
+            playbackGain.setProgress(playbackMuteState().gainPercent);controls.addView(playbackGain,new LinearLayout.LayoutParams(-1,dp(48)));
+            playbackGain.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener(){
+                public void onProgressChanged(SeekBar bar,int progress,boolean fromUser){
+                    if(!fromUser)return;
+                    if(localPlaybackGainAllowed())PLAYBACK_MUTE.setLocalGain(progress);
+                    refreshPlaybackMute();
+                }
+                public void onStartTrackingTouch(SeekBar bar){}
+                public void onStopTrackingTouch(SeekBar bar){}
+            });
+            addHint(controls,R.string.ui_playback_gain_hint);
             LinearLayout playbackStatsActions=row();
             playbackStatsRead=createStyledButton(text(R.string.playback_stats_read),UI_CARD);
             playbackStatsCancel=createStyledButton(text(R.string.playback_stats_cancel),UI_CARD);
@@ -4064,11 +4092,22 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
                     &&window.getDecorView().hasWindowFocus()&&proximityInteractiveUnlocked()&&cameraDialog==null
                     &&localPlaybackMute.isShown()&&localPlaybackMute.getGlobalVisibleRect(new android.graphics.Rect())&&!UPDATES.busy();
         }
+        private boolean localPlaybackGainAllowed(){
+            Window window=dialog.getWindow();
+            return android.os.Looper.myLooper()==android.os.Looper.getMainLooper()
+                    &&isAlive(MainActivity.this)&&videoResumed&&activeMainActivity==MainActivity.this
+                    &&settingsPanel==this&&settingsDialog==dialog&&dialog.isShowing()&&window!=null
+                    &&window.getDecorView().getWindowVisibility()==View.VISIBLE&&window.getDecorView().hasWindowFocus()
+                    &&proximityInteractiveUnlocked()&&cameraDialog==null&&!UPDATES.busy()
+                    &&playbackGain.isShown()&&playbackGain.getGlobalVisibleRect(new android.graphics.Rect());
+        }
         private void refreshPlaybackMute(){
             PlaybackMute.Snapshot mute=playbackMuteState();
             if(playbackDiagnostic!=null&&!playbackStatsAllowed())clearPlaybackStats();
             if(localPlaybackMute.isChecked()!=mute.local)localPlaybackMute.setChecked(mute.local);
             setTextIfChanged(playbackMuteStatus,playbackMuteText(mute));
+            if(playbackGain.getProgress()!=mute.gainPercent)playbackGain.setProgress(mute.gainPercent);
+            setTextIfChanged(playbackGainValue,text(R.string.ui_playback_gain_value,mute.gainPercent));
         }
 
         private boolean imuPriorityArmAllowed(){
@@ -4663,7 +4702,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
 
     private String playbackMuteText(PlaybackMute.Snapshot mute){
         return text(mute.local?(mute.remote?R.string.ui_playback_muted_both:R.string.ui_playback_muted_local)
-                :mute.remote?R.string.ui_playback_muted_remote:R.string.ui_playback_not_muted);
+                :mute.remote?R.string.ui_playback_muted_remote:mute.gainPercent==0?R.string.ui_playback_muted_gain:R.string.ui_playback_not_muted);
     }
     public static void setPhoneAudioMute(final boolean mute) {
         PLAYBACK_MUTE.setRemote(mute);

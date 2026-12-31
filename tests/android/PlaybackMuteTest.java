@@ -56,7 +56,22 @@ public final class PlaybackMuteTest {
         a.start();b.start();a.join();b.join();
         check(mute.snapshot().local&&!mute.snapshot().remote&&mute.snapshot().epoch==latched,"concurrent toggles preserve latch/parity");
         mute.setLocal(false);check(!mute.snapshot().muted()&&mute.snapshot().epoch!=latched,"local explicit release");
-        check(!new PlaybackMute().snapshot().muted(),"process restart default, no persistence");
+        PlaybackMute gain=new PlaybackMute();
+        PlaybackMute.Snapshot defaultGain=gain.snapshot();
+        check(defaultGain.gainPercent==100&&defaultGain.gain()==1f,"unity gain default");
+        check(gain.setLocalGain(35)&&gain.snapshot().gain()==.35f&&gain.snapshot().allows(defaultGain.epoch),"positive attenuation preserves current write proof");
+        PlaybackMute.Snapshot reduced=gain.snapshot();
+        check(!gain.setLocalGain(35)&&!gain.setLocalGain(-1)&&!gain.setLocalGain(101)&&gain.snapshot()==reduced,"gain bounds and idempotence");
+        check(gain.setLocalGain(0)&&gain.snapshot().muted()&&gain.snapshot().gain()==0f&&!gain.snapshot().allows(reduced.epoch),"zero is a mute boundary");
+        Object zeroEpoch=gain.snapshot().epoch;
+        gain.setRemote(true);gain.setLocal(true);gain.setRemote(false);
+        check(gain.snapshot().epoch==zeroEpoch&&gain.snapshot().muted(),"gain zero is independent of latches");
+        check(gain.setLocalGain(65)&&gain.snapshot().gain()==0f&&gain.snapshot().gainPercent==65&&gain.snapshot().epoch==zeroEpoch,"volume cannot release local mute");
+        gain.setLocal(false);
+        check(gain.snapshot().gain()==.65f&&!gain.snapshot().allows(reduced.epoch)&&!gain.snapshot().allows(zeroEpoch),"unmute resumes chosen gain with fresh epoch");
+        check(gain.setRemote(true)&&gain.setLocalGain(10)&&gain.snapshot().gain()==0f,"remote mute dominates new gain");
+        gain.setRemote(false);check(gain.snapshot().gain()==.1f,"remote clear resumes local attenuation");
+        check(!new PlaybackMute().snapshot().muted()&&new PlaybackMute().snapshot().gain()==1f,"process restart default, no persistence");
         System.out.println("PLAYBACK_MUTE_PASS");
     }
 }

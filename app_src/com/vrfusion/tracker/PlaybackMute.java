@@ -4,22 +4,30 @@ package com.vrfusion.tracker;
 final class PlaybackMute {
     static final class Snapshot {
         final boolean local,remote;
+        final int gainPercent;
         /** Opaque effective mute transition identity; even mute/unmute ABA cannot revive old write proof. */
         final Object epoch;
-        private Snapshot(boolean local,boolean remote,Object epoch){this.local=local;this.remote=remote;this.epoch=epoch;}
-        boolean muted(){return local||remote;}
+        private Snapshot(boolean local,boolean remote,int gainPercent,Object epoch){
+            this.local=local;this.remote=remote;this.gainPercent=gainPercent;this.epoch=epoch;
+        }
+        boolean muted(){return local||remote||gainPercent==0;}
+        float gain(){return muted()?0f:gainPercent/100f;}
         boolean allows(Object expectedEpoch){return !muted()&&epoch==expectedEpoch;}
     }
-    private volatile Snapshot state=new Snapshot(false,false,new Object());
+    private volatile Snapshot state=new Snapshot(false,false,100,new Object());
     Snapshot snapshot(){return state;}
-    synchronized boolean setLocal(boolean mute){return update(mute,state.remote);}
-    synchronized boolean setRemote(boolean mute){return update(state.local,mute);}
-    synchronized boolean toggleRemote(){return update(state.local,!state.remote);}
-    private boolean update(boolean local,boolean remote){
+    synchronized boolean setLocal(boolean mute){return update(mute,state.remote,state.gainPercent);}
+    synchronized boolean setRemote(boolean mute){return update(state.local,mute,state.gainPercent);}
+    synchronized boolean toggleRemote(){return update(state.local,!state.remote,state.gainPercent);}
+    synchronized boolean setLocalGain(int percent){
+        if(percent<0||percent>100)return false; // no amplification or malformed setting
+        return update(state.local,state.remote,percent);
+    }
+    private boolean update(boolean local,boolean remote,int percent){
         Snapshot prior=state;
-        if(prior.local==local&&prior.remote==remote)return false;
-        boolean effective=local||remote;
-        state=new Snapshot(local,remote,effective!=prior.muted()?new Object():prior.epoch);
+        if(prior.local==local&&prior.remote==remote&&prior.gainPercent==percent)return false;
+        boolean effective=local||remote||percent==0;
+        state=new Snapshot(local,remote,percent,effective!=prior.muted()?new Object():prior.epoch);
         return true;
     }
 }

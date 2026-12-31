@@ -26,6 +26,7 @@ mod h2_preview;
 mod sdr_contrast_ui;
 mod audio_ui;
 mod lan_discovery;
+mod lan_route_prep;
 mod text;
 use text::Text;
 mod session_control;
@@ -1175,6 +1176,7 @@ struct VRFusionApp {
     lan_scan: Option<lan_discovery::Scan>,
     lan_phones: Vec<lan_discovery::Phone>,
     lan_results_until: Option<Instant>,
+    lan_route_prep: lan_route_prep::Probe,
     lan_scanned: bool,
     lan_error: Option<lan_discovery::ScanError>,
     lan_verify_until: Option<Instant>,
@@ -1360,6 +1362,7 @@ impl VRFusionApp {
             lan_scan: None,
             lan_phones: Vec::new(),
             lan_results_until: None,
+            lan_route_prep: lan_route_prep::Probe::default(),
             lan_scanned: false,
             lan_error: None,
             lan_verify_until: None,
@@ -1540,7 +1543,7 @@ impl VRFusionApp {
     fn begin_profile_action(&mut self, action: ProfileAction, draft: profile_store::Optics) {
         if self.preview || self.profile_work.is_some() { return; }
         let Some(permit) = self.profile_session.profile_permit(Instant::now()) else { return; };
-        self.import_panel=None;
+        self.import_panel=None;self.profile_recipe.retire_undo();
         let (tx, rx) = std::sync::mpsc::channel();
         let launched = thread::Builder::new().name("vrfusion-profile".into()).spawn(move || {
             let perform = || -> Result<ProfileResult, profile_store::Error> {
@@ -1632,7 +1635,8 @@ impl VRFusionApp {
         let mut shared=lock_unpoisoned(&self.state);
         let now=Instant::now();let Some(permit)=self.profile_session.profile_permit(now)else{return false;};
         let before=state_optics(st);
-        if shared.driver_binding_revision!=st.driver_binding_revision||state_optics(&shared)!=before||!confirmed.matches(&permit,before,now){return false;}
+        let raw_before=profile_recipe::Draft::capture(st);
+        if shared.driver_binding_revision!=st.driver_binding_revision||profile_recipe::Draft::capture(&shared)!=raw_before||!confirmed.matches(&permit,before,now){return false;}
         // Exact same side-effect-free draft load as the existing saved-profile
         // load path. No queued apply, persistence, network or device command.
         self.optics_pending=OpticsPending::default();
@@ -1649,6 +1653,25 @@ impl VRFusionApp {
         } else {
             set_state_optics(st,values);set_state_optics(&mut shared,values);
         }
+        self.profile_recipe.remember_undo(&permit,raw_before,profile_recipe::Draft::capture(st),st.driver_binding_revision,now);
+        true
+    }
+
+    fn undo_portable_recipe(&mut self,st:&mut AppState)->bool{
+        if self.preview||self.tab!=Tab::Optics||self.profile_work.is_some()||self.import_panel.is_some()
+            ||self.starting.is_some()||self.stopping.is_some()||self.retry_stop_after_start||self.update_probe.installing(){
+            self.profile_recipe.retire_undo();return false;
+        }
+        let mut shared=lock_unpoisoned(&self.state);
+        let now=Instant::now();
+        let base=profile_recipe::Draft::capture(st);
+        if shared.driver_binding_revision!=st.driver_binding_revision||profile_recipe::Draft::capture(&shared)!=base {
+            self.profile_recipe.retire_undo();return false;
+        }
+        let Some(permit)=self.profile_session.profile_permit(now) else{self.profile_recipe.retire_undo();return false;};
+        let Some(before)=self.profile_recipe.take_undo(&permit,base,st.driver_binding_revision,now) else{return false;};
+        self.optics_pending=OpticsPending::default();
+        before.restore(st);before.restore(&mut shared);
         true
     }
 
@@ -1848,7 +1871,7 @@ impl VRFusionApp {
     }
 
     fn queue_start_save(&mut self, codec: &str, bitrate: i32, fps: f64, intent: PendingStartSave) {
-        self.retire_audio_clock();
+        self.lan_route_prep.clear();self.retire_audio_clock();
         self.grip_preview.clear();
         self.floor_fit_manual.clear();self.floor_gravity_manual.clear();
         self.sole_fit_manual.clear();
@@ -1956,6 +1979,7 @@ impl VRFusionApp {
         };
         self.diagnostic_history.reset_scope(Instant::now());
         self.retire_audio_clock();
+        self.lan_route_prep.clear();
         self.profile_session.revoke(); // fence queued commands before publishing target
         {
             let mut s = lock_unpoisoned(&self.state);
@@ -1996,6 +2020,7 @@ impl VRFusionApp {
             || !lan_discovery::result_selectable(phone,&self.lan_phones,self.lan_results_until,now) {return;}
         self.diagnostic_history.reset_scope(Instant::now());
         self.retire_audio_clock();
+        self.lan_route_prep.clear();
         self.profile_session.revoke(); // fence queued commands before publishing target
         let target = phone.ip.to_string();
         {
@@ -2027,14 +2052,21 @@ impl VRFusionApp {
         if let Some(worker) = &self.adb_auto { worker.set_target(""); }
     }
 
-    fn draw_lan_discovery(&mut self, ui: &mut egui::Ui, st: &AppState, en: bool, locked: bool, idle_caps_possible: bool) {
+    fn lan_route_prep_scope(&self,focused:bool,now:Instant)->Option<Ipv4Addr>{
+        if self.preview||!focused||self.tab!=Tab::Dashboard||self.update_probe.installing()||self.lan_scan.is_some()||self.h2_preview.busy(){return None;}
+        let st=lock_unpoisoned(&self.state);
+        if self.selection_locked(&st,now)||!st.lan_selection||st.adb_target!=self.adb_target{return None;}
+        st.adb_target.parse::<Ipv4Addr>().ok().filter(Ipv4Addr::is_private)
+    }
+
+    fn draw_lan_discovery(&mut self, ui: &mut egui::Ui, st: &AppState, en: bool, locked: bool, idle_caps_possible: bool, closing:bool) {
         ui.separator();
         ui.label(egui::RichText::new(Text::LanDiscoveryTitle.get(en)).strong());
         Self::help(ui, Text::LanDiscoveryHelp.get(en));
         if locked && !self.preview { Self::help(ui, Text::LanSelectionLocked.get(en)); }
         ui.horizontal_wrapped(|ui| {
             if ui.add_enabled(!locked && self.lan_scan.is_none(), egui::Button::new(Text::LanDiscover.get(en))).clicked() {
-                self.lan_phones.clear();self.lan_results_until=None;
+                self.lan_route_prep.clear();self.lan_phones.clear();self.lan_results_until=None;
                 self.lan_scanned = false;
                 self.lan_error = None;
                 match lan_discovery::Scan::start() {
@@ -2121,6 +2153,10 @@ impl VRFusionApp {
             }
         }
         Self::help(ui, Text::LanCapsNotAuthority.get(en));
+        if st.lan_selection {
+            let scope=self.lan_route_prep_scope(!closing&&ui.ctx().input(|i|i.focused),Instant::now());
+            self.lan_route_prep.ui(ui,scope,en);
+        }
     }
 
     fn poll_operation(slot: &mut Option<Receiver<Outcome>>, operation: Operation) -> Option<Outcome> {
@@ -2395,6 +2431,27 @@ impl VRFusionApp {
                         Phase::SweepSecond=>Text::StickWizardSecond,
                     };
                     ui.label(egui::RichText::new(instruction.get(en)).strong());
+                    let (at,scope)=self.stick_click_scope(st,sample,poll,enabled,&mut clock);
+                    if let Some(p)=self.stick_time_ms(at).and_then(|ms|self.stick_wizard.progress(scope.as_ref(),ms)){
+                        use stick_calibration::CaptureProgress;
+                        match p{
+                            CaptureProgress::Idle{samples,required,observed_ms,required_ms}=>{
+                                let fraction=(observed_ms as f32/required_ms as f32).min(samples as f32/required as f32).clamp(0.0,1.0);
+                                ui.add(egui::ProgressBar::new(fraction).text(format!("{:.2}/{:.2} s",observed_ms as f32/1000.,required_ms as f32/1000.)));
+                                ui.small(format!("{}: {samples}/{required}",Text::StickWizardSamples.get(en)));
+                            }
+                            CaptureProgress::Edge{consecutive,required,remaining_ms}=>{
+                                ui.add(egui::ProgressBar::new(consecutive as f32/required as f32).text(format!("{consecutive}/{required}")));
+                                ui.small(format!("{}: {:.1} s",Text::StickWizardRemaining.get(en),remaining_ms as f32/1000.));
+                            }
+                            CaptureProgress::Sweep{samples,required,covered,sectors,winding_deg,observed_ms,remaining_ms}=>{
+                                ui.add(egui::ProgressBar::new(covered as f32/sectors as f32).text(format!("{} {covered}/{sectors}",Text::StickWizardSectors.get(en))));
+                                ui.small(format!("{}: {winding_deg}° · {}: {samples}/{required} · {:.2} s",
+                                    Text::StickWizardWinding.get(en),Text::StickWizardSamples.get(en),observed_ms as f32/1000.));
+                                ui.small(format!("{}: {:.1} s",Text::StickWizardRemaining.get(en),remaining_ms as f32/1000.));
+                            }
+                        }
+                    }
                 }
                 if let Some((c,raw,corrected))=preview {
                     ui.label(Text::StickWizardReady.get(en));
@@ -2428,6 +2485,7 @@ impl VRFusionApp {
     }
 
     fn select_tab(&mut self,tab:Tab,pad_current:&mut Option<pad_route::Sample>) {
+        if tab!=Tab::Dashboard{self.lan_route_prep.clear();}
         if self.tab==Tab::Optics && tab!=Tab::Optics {self.profile_recipe.clear();self.appkey_advisory.clear();self.mount_alignment.clear();self.lens_fit_manual.clear();self.neck_fit_manual.clear();}
         if self.tab==Tab::Controller&&tab!=Tab::Controller {self.cancel_pad_route(pad_current);self.grip_preview.clear();}
         if tab!=Tab::Kinect {self.kinect_select.cancel();self.fbt_desktop.cancel();self.historical_audit.clear(false);self.floor_fit_manual.clear();self.floor_gravity_manual.clear();self.sole_fit_manual.clear();self.twist_fit_manual.clear();}
@@ -3704,6 +3762,8 @@ impl VRFusionApp {
         if self.lan_results_until.is_some_and(|until|target_locked||Instant::now()>=until){
             self.lan_results_until=None;self.lan_phones.clear();self.lan_error=Some(lan_discovery::ScanError::Expired);
         }
+        let prep_scope=self.lan_route_prep_scope(!closing&&ctx.input(|i|i.focused),Instant::now());
+        self.lan_route_prep.reconcile(prep_scope,Instant::now());
         let phone_key=capability_phone_key(&st,&adb_status,self.preview);
         if self.mic_runtime_key.is_some() && self.mic_runtime_key != phone_key {
             self.mic_runtime_key = None;
@@ -3799,6 +3859,7 @@ impl VRFusionApp {
             &&!self.update_probe.installing()&&self.profile_work.is_none()&&self.import_panel.is_none();
         let recipe_permit=recipe_allowed.then(||self.profile_session.profile_permit(Instant::now())).flatten();
         self.profile_recipe.reconcile(recipe_permit.as_ref(),state_optics(&st),Instant::now());
+        self.profile_recipe.undo_available(recipe_permit.as_ref(),profile_recipe::Draft::capture(&st),st.driver_binding_revision,Instant::now());
         profile_recipe_ui::purge(&mut self.profile_recipe,ctx);
         let decoder_route=rotation_floor.filter(|_|decoder_owner_active(self.session_outcome.as_ref(),self.owned_stages.as_ref()))
             .map(|floor|(rotation_revision,floor));
@@ -4198,7 +4259,7 @@ impl VRFusionApp {
                                         ui.label(egui::RichText::new(Text::LanBindingMismatch.get(en)).color(Self::AMBER));
                                     }
                                 }
-                                self.draw_lan_discovery(ui, &st, en, target_locked, idle_caps_possible);
+                                self.draw_lan_discovery(ui, &st, en, target_locked, idle_caps_possible,closing);
                             });
                             } else {
                                 Self::metric_card(ui, Text::NavOptics.get(en), |ui| {
@@ -4411,6 +4472,7 @@ impl VRFusionApp {
                                 if r.drag_stopped() { stopped_ipd = true; }
                             });
                             if changed_ipd {
+                                self.profile_recipe.retire_undo();
                                 lock_unpoisoned(&self.state).ipd_mm = st.ipd_mm;
                                 if let Some(permit)=&manual { send_udp_guarded(DRIVER_PORT,&format!("SET_IPD {:.4}", st.ipd_mm / 1000.0),permit); }
                             }
@@ -4425,6 +4487,7 @@ impl VRFusionApp {
                                 if r.drag_stopped() { stopped_neck = true; }
                             });
                             if changed_neck {
+                                self.profile_recipe.retire_undo();
                                 lock_unpoisoned(&self.state).neck_offset_cm = st.neck_offset_cm;
                                 if let Some(permit)=&manual { send_udp_guarded(DRIVER_PORT,&format!("SET_NECK_OFFSET {:.3}", st.neck_offset_cm / 100.0),permit); }
                             }
@@ -4439,6 +4502,7 @@ impl VRFusionApp {
                                 if r.drag_stopped() { stopped_scale = true; }
                             });
                             if changed_scale {
+                                self.profile_recipe.retire_undo();
                                 lock_unpoisoned(&self.state).lens_scale = st.lens_scale;
                                 let cmd = format!("SCALE {:.2}", st.lens_scale);
                                 if let Some(permit)=&manual { send_phone_cmd_udp_guarded(&st.phone_ip,&cmd,permit); self.optics_pending.set(0,&st.phone_ip,cmd,now,permit.clone()); }
@@ -4456,6 +4520,7 @@ impl VRFusionApp {
                                 if r.drag_stopped() { stopped_off = true; }
                             });
                             if changed_off {
+                                self.profile_recipe.retire_undo();
                                 lock_unpoisoned(&self.state).offset_y = st.offset_y;
                                 let cmd = format!("OFFSET_Y {}", st.offset_y);
                                 if let Some(permit)=&manual { send_phone_cmd_udp_guarded(&st.phone_ip,&cmd,permit); self.optics_pending.set(1,&st.phone_ip,cmd,now,permit.clone()); }
@@ -4473,6 +4538,7 @@ impl VRFusionApp {
                                 if r.drag_stopped() { stopped_div = true; }
                             });
                             if changed_div {
+                                self.profile_recipe.retire_undo();
                                 lock_unpoisoned(&self.state).divider_px = st.divider_px;
                                 let cmd = format!("DIVIDER {}", st.divider_px);
                                 if let Some(permit)=&manual { send_phone_cmd_udp_guarded(&st.phone_ip,&cmd,permit); self.optics_pending.set(2,&st.phone_ip,cmd,now,permit.clone()); }
@@ -4490,6 +4556,7 @@ impl VRFusionApp {
                                 if r.drag_stopped() { stopped_shift = true; }
                             });
                             if changed_shift {
+                                self.profile_recipe.retire_undo();
                                 lock_unpoisoned(&self.state).ipd_shift = st.ipd_shift;
                                 let cmd = format!("IPD_SHIFT {}", st.ipd_shift);
                                 if let Some(permit)=&manual { send_phone_cmd_udp_guarded(&st.phone_ip,&cmd,permit); self.optics_pending.set(3,&st.phone_ip,cmd,now,permit.clone()); }
@@ -4507,6 +4574,7 @@ impl VRFusionApp {
                                 if r.drag_stopped() { stopped_hud = true; }
                             });
                             if changed_hud {
+                                self.profile_recipe.retire_undo();
                                 lock_unpoisoned(&self.state).hud_scale = st.hud_scale;
                                 let cmd = format!("UI_SCALE {:.2}", st.hud_scale);
                                 if let Some(permit)=&manual { send_phone_cmd_udp_guarded(&st.phone_ip,&cmd,permit); self.optics_pending.set(4,&st.phone_ip,cmd,now,permit.clone()); }
@@ -4519,23 +4587,27 @@ impl VRFusionApp {
                             ui.horizontal_wrapped(|ui| {
                                 let flip_lbl = if st.flip_180 { Text::Text180FlipON.get(en) } else { Text::Text180FlipOFF.get(en) };
                                 if Self::choice(ui, st.flip_180, flip_lbl).clicked() {
+                                    self.profile_recipe.retire_undo();
                                     st.flip_180 = !st.flip_180;
                                     lock_unpoisoned(&self.state).flip_180=st.flip_180;
                                     if let Some(permit)=&manual {send_phone_cmd_guarded(&st.phone_ip,if st.flip_180 {"SET_FLIP 1"} else {"SET_FLIP 0"},permit);}
                                 }
                                 let roll_lbl = if st.roll_inv { Text::InvertRollON.get(en) } else { Text::InvertRollOFF.get(en) };
                                 if Self::choice(ui, st.roll_inv, roll_lbl).clicked() {
+                                    self.profile_recipe.retire_undo();
                                     st.roll_inv = !st.roll_inv;
                                     lock_unpoisoned(&self.state).roll_inv=st.roll_inv;
                                     if let Some(permit)=&manual {send_phone_cmd_guarded(&st.phone_ip,if st.roll_inv {"ROLL_INV 1"} else {"ROLL_INV 0"},permit);}
                                 }
                                 if ui.button(Text::ResetLensSettings.get(en)).clicked() {
+                                    self.profile_recipe.retire_undo();
                                     self.optics_pending=OpticsPending::default();
                                     let mut neutral=state_optics(&AppState::default()); neutral.flip=st.flip_180; neutral.roll=st.roll_inv;
                                     set_state_optics(&mut st,neutral); set_state_optics(&mut lock_unpoisoned(&self.state),neutral);
                                     if let Some(permit)=&manual {self.send_optical_draft(&st,permit);}
                                 }
                                 if ui.button(Text::ProfileApplyDraft.get(en)).clicked() {
+                                    self.profile_recipe.retire_undo();
                                     self.optics_pending=OpticsPending::default();
                                     if let Some(permit)=&manual {self.send_optical_draft(&st,permit);}
                                 }
@@ -4565,6 +4637,12 @@ impl VRFusionApp {
                             if let Some(confirm)=profile_recipe_ui::draw(ui,en,&mut self.profile_recipe,permit.as_ref(),state_optics(&st)){
                                 if self.accept_portable_recipe(&mut st,confirm){self.profile_feedback=Some(Text::RecipeDraftLoaded);}
                                 else{self.profile_feedback=Some(Text::ProfileStale);}
+                            }
+                            if self.profile_recipe.undo_available(permit.as_ref(),profile_recipe::Draft::capture(&st),st.driver_binding_revision,Instant::now()) {
+                                ui.small(Text::RecipeUndoHelp.get(en));
+                                if ui.button(Text::RecipeUndo.get(en)).clicked(){
+                                    self.profile_feedback=Some(if self.undo_portable_recipe(&mut st){Text::RecipeUndone}else{Text::ProfileStale});
+                                }
                             }
                             if let Some(text)=self.profile_feedback {Self::help(ui,text.get(en));}
                         });
@@ -7729,6 +7807,7 @@ mod tests {
             lan_scan: None,
             lan_phones: Vec::new(),
             lan_results_until: None,
+            lan_route_prep: lan_route_prep::Probe::default(),
             lan_scanned: false,
             lan_error: None,
             lan_verify_until: None,
@@ -8387,6 +8466,20 @@ mod tests {
     }
 
     #[test]
+    fn lan_route_prep_requires_current_focused_idle_selection(){
+        let mut app=offline_test_app(Path::new("synthetic-route-prep-no-writes"));app.preview=false;
+        let ip="192.168.4.5";
+        app.adb_target=ip.into();
+        {let mut st=lock_unpoisoned(&app.state);st.lan_selection=true;st.adb_target=ip.into();}
+        let now=Instant::now();
+        assert_eq!(app.lan_route_prep_scope(true,now),Some(ip.parse().unwrap()));
+        assert!(app.lan_route_prep_scope(false,now).is_none());
+        app.adb_target="192.168.4.6".into();assert!(app.lan_route_prep_scope(true,now).is_none());
+        app.adb_target=ip.into();app.tab=Tab::Optics;assert!(app.lan_route_prep_scope(true,now).is_none());
+        app.tab=Tab::Dashboard;lock_unpoisoned(&app.state).driver_binding_fault=true;
+        assert!(app.lan_route_prep_scope(true,now).is_none());
+    }
+    #[test]
     fn lan_selection_rejects_stale_and_ambiguous_discovery_rows(){
         let root=Path::new("synthetic-lan-selection-no-writes");
         let mut app=offline_test_app(root);app.preview=false;
@@ -8435,6 +8528,51 @@ mod tests {
         set_state_optics(&mut lock_unpoisoned(&app.state),after);assert!(!app.accept_portable_recipe(&mut st,stale));
         let active=app.profile_session.profile_permit(now).unwrap();assert!(app.profile_recipe.open(&active,now));app.profile_recipe.text=profile_recipe::encode(before).unwrap();
         let mut pad=None;app.select_tab(Tab::Dashboard,&mut pad);assert!(!app.profile_recipe.is_open()&&app.profile_recipe.text.is_empty()&&app.profile_recipe.purge);
+    }
+
+    #[test]
+    fn recipe_undo_exact_local_draft_one_shot_and_rejects_stale_state(){
+        let root=Path::new("synthetic-recipe-undo-no-writes");let mut app=offline_test_app(root);app.preview=false;app.tab=Tab::Optics;
+        let now=Instant::now();let pair=profile_store::Pair::new("00000000-0000-4000-8000-000000000033","pair").unwrap();
+        let route=(None,"192.0.2.10".into(),"synthetic".into(),"synthetic".into());
+        app.profile_session.observe(Some((route.clone(),now+Duration::from_secs(120))),Some((pair.clone(),now+Duration::from_secs(120))),now);
+        let permit=app.profile_session.profile_permit(now).unwrap();let mut st=lock_unpoisoned(&app.state).clone();
+        st.ipd_mm=63.127;st.lens_scale=1.037;st.hud_scale=1.123;
+        *lock_unpoisoned(&app.state)=st.clone();
+        let raw=profile_recipe::Draft::capture(&st);
+        let load=|app:&mut VRFusionApp,st:&mut AppState,permit:&profile_session::ProfilePermit|{
+            let now=Instant::now();let before=state_optics(st);
+            assert!(app.profile_recipe.open(permit,now));
+            app.profile_recipe.text="VRFUSION-DISPLAY-1:120,25,4,125".into();
+            app.profile_recipe.prepare(permit,before,now);
+            let confirmed=app.profile_recipe.confirm(permit,before,now).unwrap();
+            assert!(app.accept_portable_recipe(st,confirmed));
+        };
+        load(&mut app,&mut st,&permit);
+        assert!(app.undo_portable_recipe(&mut st));
+        assert!(profile_recipe::Draft::capture(&st)==raw&&profile_recipe::Draft::capture(&lock_unpoisoned(&app.state))==raw);
+        assert!(!app.undo_portable_recipe(&mut st)&&!app.ui_cfg_dirty&&!app.stream_cfg_dirty&&!root.exists());
+        load(&mut app,&mut st,&permit);
+        let after=profile_recipe::Draft::capture(&st);
+        // Same rounded value but different bits is an intervening edit.
+        lock_unpoisoned(&app.state).ipd_mm+=0.001;
+        assert!(!app.undo_portable_recipe(&mut st)&&profile_recipe::Draft::capture(&st)==after);
+        *lock_unpoisoned(&app.state)=st.clone();
+        raw.restore(&mut st);raw.restore(&mut lock_unpoisoned(&app.state));
+        load(&mut app,&mut st,&permit);
+        assert!(!app.profile_recipe.undo_available(Some(&permit),profile_recipe::Draft::capture(&st),st.driver_binding_revision,Instant::now()+Duration::from_secs(60)));
+        assert!(!app.undo_portable_recipe(&mut st));
+        raw.restore(&mut st);raw.restore(&mut lock_unpoisoned(&app.state));
+        load(&mut app,&mut st,&permit);
+        app.profile_session.revoke();
+        app.profile_session.observe(Some((route,now+Duration::from_secs(120))),Some((pair,now+Duration::from_secs(120))),now);
+        assert!(!app.undo_portable_recipe(&mut st));
+        assert!(profile_recipe::Draft::capture(&st)==after);
+        let permit=app.profile_session.profile_permit(now).unwrap();
+        raw.restore(&mut st);raw.restore(&mut lock_unpoisoned(&app.state));
+        load(&mut app,&mut st,&permit);
+        let mut pad=None;app.select_tab(Tab::Dashboard,&mut pad);app.select_tab(Tab::Optics,&mut pad);
+        assert!(!app.undo_portable_recipe(&mut st));
     }
 
     #[test]

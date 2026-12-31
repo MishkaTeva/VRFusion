@@ -57,9 +57,13 @@ Useful launcher commands (run from the repository root):
 
 The third command starts a session: 75.5 is a ceiling, not a forced display mode. See the [launcher](Start_VR_Session.ps1) for explicit device and audio options.
 
+### Direct LAN without ADB
+
+For a compatible source build, the Dashboard → Devices **Start VR via LAN only** action is separate from ordinary Start VR. Choose a freshly discovered, unambiguous private LAN IPv4 target and turn off phone audio. Open VRFusion on that phone and start tracking manually with the PC's local address. The launcher checks the PC's physical on-link source again before starting; it does not enumerate ADB devices, wake the phone, enable phone audio or start the phone service. Code **114** means the local route could not be verified. Discovery and local route verification do not prove phone identity or remote reachability. If the route is ambiguous, resolve the network configuration rather than expecting an automatic ADB fallback.
+
 ### Resolution, frame rate and color
 
-Each eye remains square. The encoded stereo transport is fixed at 2160 × 1080, independent of the phone's physical panel dimensions. Android fits the image while maintaining its proportions. The older 1920 × 1080 stream is wire-incompatible; the current raw and mirror pipes have versioned SBS2160 names. Rebuild all components if upgrading across that boundary.
+Each eye remains square. The ordinary encoded stereo transport is fixed at 2160 × 1080, independent of the phone's physical panel dimensions. Android fits the image while maintaining its proportions. The older 1920 × 1080 stream is wire-incompatible; the current raw and mirror pipes have versioned SBS2160 names. Rebuild all components if upgrading across that boundary.
 
 SteamVR receives a recommended per-eye ceiling rather than a hard limit on every game's render target. The launcher computes the largest even integer no greater than `min(1080, max(width,height)/2, min(width,height))` from the selected phone's physical display, respects a lower existing user limit and may link the phone's picture-scale preference. The temporary recommendation lease is restored or recovered on stop/crash; it does not change the fixed encoded geometry or permanently overwrite the user's scaling preference. See [render-cap watchdog](tools/render_cap/README.md).
 
@@ -74,6 +78,20 @@ The effective video target is the minimum of the configured ceiling, actual curr
 | Dolby Vision P8.1 | Experimental native-only sampled SDR → PQ with actual RPU metadata. Requires exact positive sender, selected display and decoder support. No silent HDR/SDR substitution on rejection; not certified and compatible-phone panel rendering is unverified. |
 
 See the [native encoder](tools/native_nvenc/README.md), [HDR10+ fallback](tools/hdr10plus/README.md) and [Dolby Vision experiment](tools/dolby_vision/README.md). Advertised codec/profile/resolution limits (including 4K) are not measured sustainable decoding performance.
+
+### Optional experiments and portable settings
+
+These are explicit source-build features, not defaults or guarantees for a previously published APK:
+
+| Optics action | Constraints |
+| --- | --- |
+| Start with SDR contrast | Native H.264/HEVC SDR, 1–60 FPS cap, CBR 5–150 Mbps, 1–40% strength for one session. No silent raw/HDR fallback. |
+| Start with central quality | Native H.264 SDR, 1–60 FPS cap, CBR 5–150 Mbps; weights the virtual projection centre, not gaze or a measured lens centre. Cannot be combined with contrast or protected preview. |
+| Start protected test | Separate experimental USB video test, one selected authorized USB device, existing READY native producer and explicit certificate/video consent on PC and phone. H.264 SDR 1440 × 720, 60 FPS, 30 Mbps, up to 25 seconds. It starts neither SteamVR nor phone tracking. |
+
+An encoded frame sent is not proof of phone display; live end-to-end video quality and latency for these experiments remain unverified. Cancel the protected test in either UI. See the [experiment procedures and evidence limits](docs/diagnostics.md#protected-usb-video-preview-experimental).
+
+Use **Copy recipe / Paste recipe** to transfer opt-in optical geometry between compatible builds. PC import only loads a draft: review before separately applying or saving. Android idle Settings → Optics can copy or import the four local screen values (scale, vertical offset, divider and HUD scale), with an explicit review; Android import does not change PC IPD, neck, source shift or orientation. These anonymous recipes contain no route or identity and do not establish optical calibration. [Details](docs/diagnostics.md#g3n2-portable-anonymous-optics-recipes-control-center).
 
 ### What testing does and does not establish
 
@@ -118,9 +136,13 @@ VRFusion объединяет смартфон в VR-очках, SteamVR и оп
 
 Подробные команды сборки: [Build / Сборка](#build--сборка). Проверка пути к актуальному UI без запуска VR: `./Start_VR_Session.ps1 -ResolveUi`.
 
+### Подключение только по LAN, без ADB
+
+В совместимой сборке из исходников на панели выбора устройств доступно отдельное действие **Запустить VR только по LAN**. Выбери свежий однозначный частный IPv4-адрес телефона в локальной сети и отключи телефонный звук. Открой VRFusion на этом телефоне и вручную начни трекинг с локальным адресом ПК. Лаунчер повторно проверяет физический локальный маршрут до запуска; ADB не опрашивается, телефон не пробуждается, служба и звук телефона не запускаются автоматически. Код **114** означает, что локальный маршрут не подтверждён. Поиск и проверка маршрута не подтверждают личность телефона или его доступность. При неоднозначной сети исправь подключение, автоматического перехода на ADB не будет.
+
 ### Разрешение, FPS и цветовые режимы
 
-Разрешение каждого глаза — 1:1, общий передаваемый кадр — 2160 × 1080. Физический экран телефона может иметь иные размеры; приложение сохраняет пропорции при выводе. Прежний формат 1920 × 1080 несовместим с новым именованным каналом; после обновления необходимо использовать компоненты одной ревизии.
+Разрешение каждого глаза — 1:1, общий кадр обычного потока — 2160 × 1080. Физический экран телефона может иметь иные размеры; приложение сохраняет пропорции при выводе. Прежний формат 1920 × 1080 несовместим с новым именованным каналом; после обновления необходимо использовать компоненты одной ревизии.
 
 Лаунчер определяет чётный потолок рекомендованного рендера SteamVR по физическому экрану выбранного телефона: `2 × floor(min(1080, max(width,height)/2, min(width,height))/2)`, с учётом уже установленного более низкого лимита и опциональной связи с масштабом картинки. Это рекомендация для рендера, а не жёсткий запрет для игры. Кодируемый кадр остаётся фиксированным; временный лимит восстанавливается после остановки или через механизм восстановления при сбое.
 
@@ -135,6 +157,18 @@ VRFusion объединяет смартфон в VR-очках, SteamVR и оп
 | Dolby Vision P8.1 | Эксперимент SDR → PQ с RPU. Только при подтвердившихся возможностях энкодера, экрана и декодера; без подмены HDR/SDR. Нет сертификации и проверки воспроизведения на совместимой панели. |
 
 Показания кодеков, профилей и 4K от Android — заявленные параметры, а не измеренный стабильный FPS. Подробнее: [NVENC](tools/native_nvenc/README.md), [HDR10+](tools/hdr10plus/README.md), [Dolby Vision](tools/dolby_vision/README.md).
+
+### Дополнительные эксперименты и перенос настроек
+
+Это отдельные действия в актуальных сборках из исходников, а не режимы по умолчанию или гарантия наличия в старом APK:
+
+- **Контраст SDR:** нативный H.264/HEVC SDR, ограничение 1–60 FPS, CBR 5–150 Мбит/с, сила эффекта 1–40% на один сеанс. Без тихого переключения на сырой тракт или HDR.
+- **Качество в центре кадра:** нативный H.264 SDR, 1–60 FPS, CBR 5–150 Мбит/с. Веса привязаны к центру виртуальной проекции, а не к взгляду или измеренному центру линзы. Не совмещается с контрастом и защищённым тестом.
+- **Защищённый USB-тест видео:** один выбранный авторизованный USB-телефон, уже готовый нативный источник и отдельное подтверждение сертификата и видеотеста на ПК и телефоне. H.264 SDR 1440 × 720, 60 FPS, 30 Мбит/с, до 25 секунд. SteamVR и трекинг телефона самостоятельно не запускаются; отмена доступна в обеих панелях.
+
+Отправленный кодированный кадр не подтверждает отображение на телефоне. Сквозное качество изображения и задержка этих экспериментальных режимов остаются непроверенными на реальном VR. [Процедуры и границы проверок](docs/diagnostics.md#protected-usb-video-preview-experimental).
+
+Для переноса оптики выбери **Копировать рецепт / Вставить рецепт**. Импорт на ПК меняет только черновик; применение и сохранение выполняются отдельно после проверки. В настройках оптики Android без активного сеанса можно копировать или импортировать четыре локальных значения экрана (масштаб, вертикальное смещение, разделитель и масштаб HUD), явно подтвердив сравнение. Импорт на телефоне не меняет IPD, смещение шеи, исходный сдвиг или ориентацию. Анонимный рецепт не содержит маршрута или идентификатора и сам по себе не подтверждает калибровку. [Подробнее](docs/diagnostics.md#g3n2-portable-anonymous-optics-recipes-control-center).
 
 ### Что проверено
 

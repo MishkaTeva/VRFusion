@@ -53,6 +53,10 @@
     <string name="notification_channel">VRFusion Tracking Service</string>
     <string name="notification_channel_description">Background wireless motion tracking for VR</string>
     <string name="notification_title">VRFusion VR tracking</string>
+    <string name="ui_pc_address_required">Enter the PC IP address or hostname.</string>
+    <string name="ui_pc_address_invalid">Invalid PC address. Enter a unicast IP or hostname without a port.</string>
+    <string name="notification_tracking_not_started">Tracking not started.</string>
+    <string name="notification_invalid_destination">Tracking not started: no valid PC address.</string>
     <string name="notification_starting">Connecting to %1$s:%2$d</string>
     <string name="notification_tracking">Tracking: streaming to %1$s:%2$d</string>
     <string name="app_name">VRFusion</string>
@@ -82,6 +86,10 @@
     <string name="ui_hud_scale">HUD size</string>
     <string name="ui_playback_section">VRFUSION PLAYBACK</string>
     <string name="ui_playback_local_mute">Mute VRFusion playback locally</string>
+    <string name="ui_playback_gain">VRFusion playback volume</string>
+    <string name="ui_playback_gain_value">%1$d%%</string>
+    <string name="ui_playback_gain_hint">Only this app’s playback attenuation; 0% is effective mute. PC mute and local mute still apply. No system volume or microphone change; resets on process restart.</string>
+    <string name="ui_playback_muted_gain">Playback muted by local volume (0%).</string>
     <string name="ui_playback_muted_local">Playback mute requested locally.</string>
     <string name="ui_playback_muted_remote">Playback mute requested by PC.</string>
     <string name="ui_playback_muted_both">Playback mute requested locally and by PC.</string>

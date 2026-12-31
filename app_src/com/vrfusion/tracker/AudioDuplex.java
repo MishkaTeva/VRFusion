@@ -332,6 +332,11 @@ final class AudioDuplex implements AutoCloseable {
         private void retirePlayback(AudioWire.PlaybackOwner.Lease<AudioTrack> owner){
             if(owner!=null&&!owner.retire())Log.w(TAG,"Playback release uncertain; playback quarantined until process restart");
         }
+        // Called only by the owner playback thread. A refused gain write
+        // cannot be treated as applied, especially at zero/mute.
+        private void checkedTrackVolume(AudioTrack track,float volume)throws IOException{
+            if(track.setVolume(volume)!=AudioTrack.SUCCESS)throw new IOException("AudioTrack gain rejected");
+        }
         private void playLoop(Object muteEpoch){
             try{android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_AUDIO);}catch(RuntimeException ignored){}
             AudioTrack track=null;boolean failed=false;float lastVolume=-1f;
@@ -344,6 +349,11 @@ final class AudioDuplex implements AutoCloseable {
                     PlaybackMute.Snapshot muteState=MainActivity.playbackMuteState();
                     if(muteEpoch!=muteState.epoch){
                         muteEpoch=muteState.epoch;fade.reset();discardMutedPlayback();
+                        // Even a zero/mute ABA observed after the latch reopened
+                        // re-silences the owned track until a fresh packet.
+                        if(track!=null&&playbackCurrent(trackEpoch)&&lastVolume!=0f){
+                            checkedTrackVolume(track,0f);lastVolume=0f;
+                        }
                     }
                     long epoch=playbackEpoch;
                     if(trackEpoch!=epoch){
@@ -374,7 +384,7 @@ final class AudioDuplex implements AutoCloseable {
                                 if(track==null||track.getState()!=AudioTrack.STATE_INITIALIZED
                                         ||track.getSampleRate()!=AudioWire.RATE||track.getChannelCount()!=2){failed=true;continue;}
                                 if(!playbackCurrent(trackEpoch))continue;
-                                lastVolume=MainActivity.playbackMuteState().muted()?0f:1f;track.setVolume(lastVolume);
+                                lastVolume=MainActivity.playbackMuteState().gain();checkedTrackVolume(track,lastVolume);
                                 if(!playbackCurrent(trackEpoch))continue;
                                 track.play();keep=playbackCurrent(trackEpoch);
                             }catch(RuntimeException e){failed=true;Log.w(TAG,"Playback unavailable",e);}
@@ -383,11 +393,19 @@ final class AudioDuplex implements AutoCloseable {
                             }
                         }
                     }
-                    // Observe the local playback mute even on an empty queue.
-                    // No ramp or native write is added on mute, stop, revoke or expiry.
-                    if(track!=null&&MainActivity.playbackMuteState().muted()){
-                        if(lastVolume!=0f){track.setVolume(0f);lastVolume=0f;}
-                        fade.reset();playbackFailed();
+                    // Observe current combined latches and local attenuation,
+                    // even on an empty queue. Zero is a real mute generation.
+                    // No native PCM write is added on mute, stop, revoke or expiry.
+                    if(track!=null){
+                        PlaybackMute.Snapshot volumeState=MainActivity.playbackMuteState();
+                        if(volumeState.epoch!=muteEpoch||!playbackCurrent(trackEpoch))continue;
+                        float volume=volumeState.gain();
+                        // Never raise a muted track on an empty queue. The
+                        // first fresh packet retains the existing fade-in.
+                        if(volume!=lastVolume&&(volume==0f||lastVolume>0f)){
+                            checkedTrackVolume(track,volume);lastVolume=volume;
+                        }
+                        if(volumeState.muted()){fade.reset();playbackFailed();}
                     }
                     AudioWire.Packet packet;
                     synchronized(this){
@@ -403,9 +421,9 @@ final class AudioDuplex implements AutoCloseable {
                     // packet, clear the queue and reset fade at the next epoch.
                     if(muteState.epoch!=muteEpoch)continue;
                     boolean muted=muteState.muted();
-                    float vol=muted?0f:1f;
+                    float vol=muteState.gain();
                     if(MainActivity.playbackMuteState().epoch!=muteEpoch)continue;
-                    if(vol!=lastVolume){track.setVolume(vol);lastVolume=vol;}
+                    if(vol!=lastVolume){checkedTrackVolume(track,vol);lastVolume=vol;}
                     if(muted){fade.reset();playbackFailed();continue;}
                     // Only transform a queued PLAYBACK packet, once. Retried partial
                     // writes use the same bytes; progress counts actual accepted frames.

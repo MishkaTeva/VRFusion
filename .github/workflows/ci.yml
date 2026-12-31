@@ -587,7 +587,9 @@ jobs:
 
     - name: Test Rust telemetry and radar without SteamVR
       run: |
-        for module in vrfusion_ui/src/telemetry.rs vrfusion_overlay/src/radar.rs vrfusion_ui/src/lan_discovery.rs vrfusion_ui/src/stick_calibration.rs vrfusion_ui/src/vrchat_audit.rs vrfusion_ui/src/audio_clock_report.rs vrfusion_ui/src/firewall_preflight.rs vrfusion_ui/src/mount_alignment.rs; do
+        rustc --edition=2021 --test tests/telemetry_headless_contract.rs -o "$RUNNER_TEMP/vrfusion-telemetry-fixture"
+        "$RUNNER_TEMP/vrfusion-telemetry-fixture"
+        for module in vrfusion_overlay/src/radar.rs vrfusion_ui/src/lan_discovery.rs vrfusion_ui/src/stick_calibration.rs vrfusion_ui/src/vrchat_audit.rs vrfusion_ui/src/audio_clock_report.rs vrfusion_ui/src/firewall_preflight.rs vrfusion_ui/src/mount_alignment.rs; do
           printf '#[path = "%s/%s"]\nmod tested;\n' "$PWD" "$module" > "$RUNNER_TEMP/fixture.rs"
           rustc --edition=2021 --test "$RUNNER_TEMP/fixture.rs" -o "$RUNNER_TEMP/vrfusion-rust-fixture"
           "$RUNNER_TEMP/vrfusion-rust-fixture"
@@ -665,6 +667,8 @@ jobs:
           app_src/com/vrfusion/tracker/AudioCapture.java \
           app_src/com/vrfusion/tracker/TcpCommandLine.java \
           app_src/com/vrfusion/tracker/NumericIp.java \
+          app_src/com/vrfusion/tracker/TrackingDestination.java \
+          app_src/com/vrfusion/tracker/TrackingAddressDraft.java \
           app_src/com/vrfusion/tracker/UpdateChecker.java \
           app_src/com/vrfusion/tracker/CodecDoctorCache.java \
           app_src/com/vrfusion/tracker/CodecDoctorStore.java \
@@ -720,6 +724,8 @@ jobs:
         java -cp "$classes" com.vrfusion.tracker.AudioCaptureTest
         java -cp "$classes" com.vrfusion.tracker.TcpCommandLineTest
         java -cp "$classes" com.vrfusion.tracker.NumericIpTest
+        java -cp "$classes" com.vrfusion.tracker.TrackingDestinationTest
+        java -cp "$classes" com.vrfusion.tracker.TrackingAddressDraftTest
         java -cp "$classes" com.vrfusion.tracker.RollInversionTest
         java -cp "$classes" com.vrfusion.tracker.DecodedOutputDrainTest
         java -cp "$classes" com.vrfusion.tracker.DecoderSurfaceGeometryTest

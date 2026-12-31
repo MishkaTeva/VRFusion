@@ -1,6 +1,6 @@
 //! Explicit portable optics recipe: no installation ID, profile name, network
 //! target, file, orientation or automatic application. Only bounded geometry.
-use crate::{profile_session::ProfilePermit,profile_store::Optics};
+use crate::{AppState,profile_session::ProfilePermit,profile_store::Optics};
 use std::time::{Duration,Instant};
 pub(super) const MAX_BYTES:usize=96;
 const PREFIX:&str="VRFUSION-OPTICS-1:";
@@ -35,12 +35,31 @@ pub(super) struct Confirmed{scope:Scope,pub values:Preview}
 impl Confirmed{pub(super) fn matches(&self,active:&ProfilePermit,base:Optics,now:Instant)->bool{
     self.scope.matches(active,now)&&self.values.before==base
 }}
+// Exact draft snapshot, not the rounded portable format. Undo restores bits,
+ // including fields omitted by a phone recipe, only while the whole draft matches.
+#[derive(Clone,Copy,PartialEq,Eq)]
+pub(super) struct Draft {
+    floats:[u32;4], ints:[i32;3], flip:bool, roll:bool,
+}
+impl Draft {
+    pub(super) fn capture(s:&AppState)->Self {
+        Self{floats:[s.ipd_mm.to_bits(),s.neck_offset_cm.to_bits(),s.lens_scale.to_bits(),s.hud_scale.to_bits()],
+            ints:[s.offset_y,s.divider_px,s.ipd_shift],flip:s.flip_180,roll:s.roll_inv}
+    }
+    pub(super) fn restore(self,s:&mut AppState) {
+        [s.ipd_mm,s.neck_offset_cm,s.lens_scale,s.hud_scale]=self.floats.map(f32::from_bits);
+        [s.offset_y,s.divider_px,s.ipd_shift]=self.ints;
+        s.flip_180=self.flip;s.roll_inv=self.roll;
+    }
+}
+const UNDO_LEASE:Duration=Duration::from_secs(60);
+struct Undo{scope:Scope,before:Draft,after:Draft,revision:u64}
 #[derive(Default)]pub(super) struct Panel{
-    scope:Option<Scope>,pub(super) text:String,pub(super) preview:Option<Preview>,pub(super) invalid:bool,pub(super) purge:bool,
+    scope:Option<Scope>,undo:Option<Undo>,pub(super) text:String,pub(super) preview:Option<Preview>,pub(super) invalid:bool,pub(super) purge:bool,
 }
 impl Panel{
     pub(super) fn is_open(&self)->bool{self.scope.is_some()}
-    pub(super) fn clear(&mut self){self.scope=None;self.text.clear();self.preview=None;self.invalid=false;self.purge=true;}
+    pub(super) fn clear(&mut self){self.scope=None;self.undo=None;self.text.clear();self.preview=None;self.invalid=false;self.purge=true;}
     pub(super) fn open(&mut self,active:&ProfilePermit,now:Instant)->bool{
         self.clear();let Some(expires)=now.checked_add(LEASE)else{return false;};if !active.valid_now(){return false;}
         self.scope=Some(Scope{permit:active.clone(),opened:now,expires});true
@@ -48,6 +67,22 @@ impl Panel{
     pub(super) fn reconcile(&mut self,active:Option<&ProfilePermit>,base:Optics,now:Instant){
         if self.scope.as_ref().is_some_and(|s|!active.is_some_and(|p|s.matches(p,now))){self.clear();return;}
         if self.preview.is_some_and(|p|p.before!=base){self.preview=None;}
+    }
+    pub(super) fn retire_undo(&mut self){self.undo=None;}
+    pub(super) fn remember_undo(&mut self,active:&ProfilePermit,before:Draft,after:Draft,revision:u64,now:Instant){
+        self.undo=None;
+        if before==after||!active.valid_now(){return;}
+        if let Some(expires)=now.checked_add(UNDO_LEASE){
+            self.undo=Some(Undo{scope:Scope{permit:active.clone(),opened:now,expires},before,after,revision});
+        }
+    }
+    pub(super) fn undo_available(&mut self,active:Option<&ProfilePermit>,base:Draft,revision:u64,now:Instant)->bool{
+        if !self.undo.as_ref().is_some_and(|u|active.is_some_and(|p|u.scope.matches(p,now))
+            &&u.after==base&&u.revision==revision){self.undo=None;}
+        self.undo.is_some()
+    }
+    pub(super) fn take_undo(&mut self,active:&ProfilePermit,base:Draft,revision:u64,now:Instant)->Option<Draft>{
+        self.undo_available(Some(active),base,revision,now).then(||self.undo.take().map(|u|u.before)).flatten()
     }
     pub(super) fn edited(&mut self){self.preview=None;self.invalid=false;}
     pub(super) fn reject_input(&mut self){self.text.clear();self.preview=None;self.invalid=true;self.purge=true;}

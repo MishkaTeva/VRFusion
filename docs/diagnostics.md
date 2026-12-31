@@ -1827,6 +1827,12 @@ provider-generation retirement. The UI shows the conservative request-bound age
 claim of simultaneous sensor measurements, physical FBT accuracy or game receipt.
 
 ### G3/N2 portable anonymous optics recipes (Control Center)
+After loading a recipe into the PC draft, **Undo recipe load** restores the
+exact previous local draft (including original float precision) once, within
+60 seconds and only while the same selected pair and draft remain current.
+An edit, explicit Apply, reset, another profile action, focus/tab/route loss,
+or expiry discards the undo. Undo never sends a headset/driver command or
+writes a profile; it is not a rollback of settings already applied to hardware.
 For the exact current selected pair in Optics, **Copy recipe** copies seven
 bounded fixed-point geometry values only (IPD, neck, scale, vertical offset,
 divider, shift, HUD scale). No installation ID, profile name, route, orientation
@@ -1867,6 +1873,18 @@ other import, remote display setting command, scope/focus loss or expiry
 retires the receipt. No automatic restore, profile/network write or durable
 rollback history; normal settings persistence semantics remain unchanged.
 
+### T1/B7 local Android playback attenuation
+Settings → Playback provides a 0–100% VRFusion-only AudioTrack gain control.
+It never boosts above unity, changes Android system volume, starts playback,
+or affects microphone capture. Local and remote mute latches still override
+gain; zero percent is an effective mute generation (old app-queued PCM
+cannot revive after zero/unzero; accepted native frames cannot be recalled).
+Positive attenuation changes do not reset the queue epoch. The exact owner
+playback thread applies attenuation on an empty queue but never raises a
+muted track until a fresh packet, checks native setVolume results, and
+retains the existing fresh CONTROL/mute/write fences and fade-in. It resets to unity on process restart.
+No physical audio volume or audible ramp quality is claimed by JVM tests.
+
 ### B6 LAN selection freshness and overlapping local IPv4 networks
 Discovery rows are selectable only for 30 seconds from the request (not
 from delayed UI receipt), and expire when a session locks selection.
@@ -1887,6 +1905,29 @@ enumeration and never falls back to ADB, wake/unlock or phone-service start.
 Start tracking manually on the selected phone. Code 114 means the local
 route could not be verified; remote reachability and phone identity remain
 unknown. This is a one-start option, not a persisted routing policy.
+
+Dashboard → Devices → LAN selection also offers **Check PC address**.
+It uses the same local-only route source check on one bounded background
+worker, reports the PC IPv4 address for 30 seconds from the request and
+allows explicit Copy PC IP while the exact selected idle target and focused
+Dashboard remain current. Switching target, tab, focus or Start retires
+the result; a late worker cannot publish for a replacement target. No
+automatic clipboard access, phone packet, settings or ADB action; Start
+still independently rechecks its source. On Android, manual Start and the
+exported tracking Start require an explicit valid unicast IP or hostname,
+with no implicit default PC. The form rejects blank/malformed addresses
+before dispatch; the service rejects invalid requests before ownership or
+sensor/audio changes. Hostnames (including IDN) and scoped IPv6 are resolved
+only on the existing asynchronous resolver path; invalid/non-unicast
+resolved addresses are rejected. No automatic DNS lookup from the editor,
+and no claim of reachability from syntax validation.
+
+The Android address editor retains its exact pre-session manual draft while
+showing an active tracking destination. Ending that session restores the
+draft once, including an empty field or unsubmitted edits; an externally
+started/retargeted session cannot overwrite the saved manual address.
+The editor remains disabled during active tracking or Stop retirement.
+This is Activity-local display state only, not a new connection or route.
 
 ### T4/R7 contextual raw ankle/foot clearance (local Control Center)
 While the already-active selected Kinect body has both ankles and feet tracked

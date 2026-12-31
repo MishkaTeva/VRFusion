@@ -393,6 +393,13 @@ pub(crate) enum WizardStage {
     Cancelled,
     Failed(WizardFailure),
 }
+/// Read-only, aggregate guidance from the same admitted samples used for fit.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(crate) enum CaptureProgress {
+    Idle{samples:usize,required:usize,observed_ms:u64,required_ms:u64},
+    Edge{consecutive:u8,required:u8,remaining_ms:u64},
+    Sweep{samples:usize,required:usize,covered:usize,sectors:usize,winding_deg:u16,observed_ms:u64,remaining_ms:u64},
+}
 pub(crate) struct CaptureWizard<K> {
     epoch: u64, // never reuse a capture generation, including after cancellation
     scope: Option<K>,
@@ -460,6 +467,29 @@ impl<K: Eq> CaptureWizard<K> {
             if too_long { return self.fail(WizardFailure::Limit); }
         }
         true
+    }
+    // No new observation, phase transition or clock advancement. A stale
+    // display receipt must not make progress appear current after scope loss.
+    pub(crate) fn progress(&self,scope:Option<&K>,now_ms:u64)->Option<CaptureProgress>{
+        let WizardStage::Capturing(phase)=self.stage else{return None;};
+        if scope.is_none()||self.scope.as_ref()!=scope||now_ms<self.last_seen_ms{return None;}
+        let last=self.samples.last().map_or(self.started_ms,|s|s.time_ms);
+        if now_ms.checked_sub(last)?>MAX_GAP_MS{return None;}
+        let samples=self.samples.len().checked_sub(self.phase_start)?;
+        let observed_ms=match (self.samples.get(self.phase_start),self.samples.last()){
+            (Some(first),Some(last))=>last.time_ms.checked_sub(first.time_ms)?,
+            _=>0,
+        };
+        match phase{
+            Phase::Idle=>Some(CaptureProgress::Idle{samples,required:MIN_IDLE_SAMPLES,observed_ms,required_ms:MIN_IDLE_MS}),
+            Phase::TransitionFirst|Phase::TransitionSecond=>Some(CaptureProgress::Edge{
+                consecutive:self.edge_ready,required:EDGE_READY_SAMPLES+1,
+                remaining_ms:MAX_TRANSITION_MS.checked_sub(now_ms.checked_sub(self.transition_origin_ms)?)?}),
+            Phase::SweepFirst|Phase::SweepSecond=>Some(CaptureProgress::Sweep{
+                samples,required:MIN_SWEEP_SAMPLES,covered:self.sweep.bins.iter().filter(|v|**v).count(),sectors:BINS,
+                winding_deg:self.sweep.winding().to_degrees().floor() as u16,observed_ms,
+                remaining_ms:MAX_SWEEP_MS.checked_sub(now_ms.checked_sub(self.samples.get(self.phase_start)?.time_ms)?)?}),
+        }
     }
     fn interval_due(&self, now_ms: u64) -> bool {
         self.samples.last().is_none_or(|s| now_ms - s.time_ms >= CAPTURE_INTERVAL_MS)
@@ -737,6 +767,29 @@ mod tests {
         t=original.clone(); for s in &mut t[IDLE+SWEEP..]{s.raw.x=2000+(f64::from(s.raw.x-2000)*0.86) as i32;} reject(&t,Status::InconsistentSweep);
         reject(&[],Status::InvalidInput);
         reject(&vec![original[0];MAX_SAMPLES+1],Status::InvalidInput);
+    }
+
+    #[test]
+    fn progress_only_uses_admitted_samples_and_current_scope(){
+        let key=7_u64;let mut w=CaptureWizard::default();
+        assert!(w.start(Some(key),Stick::Left,100));
+        assert_eq!(w.progress(Some(&key),100),Some(CaptureProgress::Idle{samples:0,required:32,observed_ms:0,required_ms:2000}));
+        for i in 0..40{assert!(w.observe(Some(&key),100+i*50,raw(0,0)));}
+        assert_eq!(w.progress(Some(&key),2050),Some(CaptureProgress::Idle{samples:40,required:32,observed_ms:1950,required_ms:2000}));
+        assert_eq!(w.progress(Some(&key),2190),w.progress(Some(&key),2050)); // wall clock cannot invent an observation
+        assert!(w.progress(Some(&key),2251).is_none());
+        assert!(w.progress(Some(&8),2050).is_none());
+        assert!(w.progress(None,2050).is_none());
+        assert!(w.observe(Some(&key),2100,raw(0,0)));
+        assert_eq!(w.progress(Some(&key),2100),Some(CaptureProgress::Edge{consecutive:0,required:4,remaining_ms:3000}));
+        for i in 1..=3{assert!(w.observe(Some(&key),2100+i*50,raw(30000,0)));}
+        assert_eq!(w.progress(Some(&key),2250),Some(CaptureProgress::Edge{consecutive:3,required:4,remaining_ms:2850}));
+        assert!(w.observe(Some(&key),2300,raw(30000,0)));
+        assert_eq!(w.progress(Some(&key),2300),Some(CaptureProgress::Sweep{samples:1,required:64,covered:1,sectors:16,winding_deg:0,observed_ms:0,remaining_ms:15000}));
+        assert!(w.observe(Some(&key),2350,raw(29000,8000)));
+        let Some(CaptureProgress::Sweep{samples,covered,winding_deg,observed_ms,..})=w.progress(Some(&key),2350)else{panic!("sweep")};
+        assert_eq!(samples,2);assert_eq!(covered,1);assert!((14..=16).contains(&winding_deg));assert_eq!(observed_ms,50);
+        w.cancel();assert!(w.progress(Some(&key),2350).is_none());
     }
 
     #[test]

@@ -140,7 +140,6 @@ public class VRFusionService extends Service implements SensorEventListener {
                 && installSharing.current(permit, source) ? field : "";
     }
     private int imuPort = 9550;
-    private static final String DEFAULT_TARGET_IP = "192.168.31.2";
     private static final long WAKELOCK_TIMEOUT_MS = 12L * 60L * 60L * 1000L;
     private static final int MAX_TCP_CLIENTS = 8;
     private final Set<Socket> activeTcpClients = Collections.newSetFromMap(new ConcurrentHashMap<>());
@@ -382,7 +381,7 @@ public class VRFusionService extends Service implements SensorEventListener {
     }
 
     // One ordered sender avoids reordering rapid camera selections. Never route
-    // an inactive/stale phone's command to the hard-coded default PC.
+    // an inactive/stale phone's command to an unrelated PC.
     private static final ExecutorService driverCommandExecutor = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "VRFusion-DriverCommands");
         t.setDaemon(true);
@@ -775,7 +774,7 @@ public class VRFusionService extends Service implements SensorEventListener {
                 // Match invalid PC_START retirement: satisfy a possible
                 // startForegroundService obligation, then retire only this
                 // exact Android startId (a newer queued start wins).
-                safeStartTrackingForeground(buildNotification(uiStrings.get(R.string.notification_starting, DEFAULT_TARGET_IP, imuPort)), false);
+                safeStartTrackingForeground(buildNotification(uiStrings.get(R.string.notification_tracking_not_started)), false);
                 stopSelfResult(startId);
                 return START_NOT_STICKY;
             }
@@ -791,26 +790,38 @@ public class VRFusionService extends Service implements SensorEventListener {
         }
 
         String rawIp = intent.getStringExtra(EXTRA_IP);
-        String ip = rawIp == null ? "" : rawIp.trim();
+        String ip = TrackingDestination.normalize(rawIp);
+        if(ip==null){
+            // Reject before claiming ownership, starting sensors/audio or
+            // replacing an active or pending destination. No implicit PC.
+            PcTrackingLease.StartOrder.RejectedAction rejected =
+                    startOrder.rejectedAction(isRunning,pcTrackingLease.isPcOwned());
+            if(rejected==PcTrackingLease.StartOrder.RejectedAction.RETIRE_IDLE){
+                safeStartTrackingForeground(buildNotification(uiStrings.get(R.string.notification_invalid_destination)),false);
+                stopSelfResult(startId);
+                return START_NOT_STICKY;
+            }
+            return rejected==PcTrackingLease.StartOrder.RejectedAction.KEEP_PC?START_NOT_STICKY:START_STICKY;
+        }
         String pcToken = intent.getStringExtra(EXTRA_PC_SESSION);
         boolean pcStart = ACTION_PC_START.equals(action);
         InetAddress current = pcAddress;
-        String displayAddress = current != null ? current.getHostAddress() : (ip.isEmpty() ? DEFAULT_TARGET_IP : ip);
-        InetAddress numericIp = ip.isEmpty() ? null : parseNumericIp(ip);
+        String displayAddress = current != null ? current.getHostAddress() : ip;
+        InetAddress numericIp = parseNumericIp(ip);
 
         if (pcStart) {
             // The accepted but unresolved destination is already owned. A retry
             // may renew only that target, not replace it before DNS completes.
             boolean pending = startOrder.pending();
             boolean sameDestination = pending ? startOrder.matchesPendingTarget(ip) : !isRunning;
-            if (!pending && isRunning && !ip.isEmpty()) {
+            if (!pending && isRunning) {
                 sameDestination = numericIp != null
                         ? numericIp.equals(current)
                         : PcTrackingLease.StartOrder.sameTarget(ip,pcRequestedHost);
             }
-            if (ip.isEmpty() || !PcTrackingLease.validToken(pcToken)) {
+            if (!PcTrackingLease.validToken(pcToken)) {
                 if (!isRunning && !startOrder.pending()) {
-                    safeStartTrackingForeground(buildNotification(uiStrings.get(R.string.notification_starting, displayAddress, imuPort)), false);
+                    safeStartTrackingForeground(buildNotification(uiStrings.get(R.string.notification_tracking_not_started)), false);
                     stopSelfResult(startId);
                 }
                 return pcTrackingLease.isPcOwned() ? START_NOT_STICKY : START_STICKY;
@@ -831,7 +842,7 @@ public class VRFusionService extends Service implements SensorEventListener {
             if (claim != PcTrackingLease.Claim.OWNED) {
                 Log.w(TAG, "Refusing to replace existing tracking owner or destination");
                 if (!isRunning && !startOrder.pending()) {
-                    safeStartTrackingForeground(buildNotification(uiStrings.get(R.string.notification_starting, displayAddress, imuPort)), false);
+                    safeStartTrackingForeground(buildNotification(uiStrings.get(R.string.notification_tracking_not_started)), false);
                     stopSelfResult(startId);
                 }
                 return pcTrackingLease.isPcOwned() ? START_NOT_STICKY : START_STICKY;
@@ -869,7 +880,7 @@ public class VRFusionService extends Service implements SensorEventListener {
         }
         ImuTrafficPriority.LOCAL_CONSENT.clear();
         MainActivity.trackingStartAccepted();
-        // Keep the existing destination when a repeated start omits it.
+        // An accepted Start has an explicit, validated destination.
         if (!safeStartTrackingForeground(buildNotification(uiStrings.get(R.string.notification_starting, displayAddress, imuPort)), false)) {
             if (!isRunning) {
                 stopTracking();
@@ -877,10 +888,10 @@ public class VRFusionService extends Service implements SensorEventListener {
             }
             return START_NOT_STICKY;
         }
-        String targetHost = ip.isEmpty() ? (isRunning && current != null ? "" : DEFAULT_TARGET_IP) : ip;
+        String targetHost = ip;
         final long ticket = startOrder.begin(targetHost);
-        InetAddress immediateDestination = targetHost.isEmpty() ? current : parseNumericIp(targetHost);
-        if (targetHost.isEmpty() || immediateDestination != null) {
+        InetAddress immediateDestination = numericIp;
+        if (immediateDestination != null) {
             startOrder.finish(ticket);
             return finishStartCommand(action, pcStart, pcToken, targetHost, immediateDestination, startId,imuPriorityRequested);
         }
@@ -891,9 +902,12 @@ public class VRFusionService extends Service implements SensorEventListener {
         resolveExecutor.execute(() -> {
             InetAddress resolved = null;
             try {
-                if (NumericIp.canResolveHost(hostToResolve)) resolved = InetAddress.getByName(hostToResolve);
+                if (NumericIp.canResolveHost(hostToResolve)) {
+                    InetAddress candidate=InetAddress.getByName(hostToResolve);
+                    if(TrackingDestination.usableResolved(candidate))resolved=candidate;
+                }
             } catch (Exception e) {
-                Log.e(TAG, "Cannot resolve requested tracking destination", e);
+                Log.w(TAG, "Cannot resolve requested tracking destination");
             }
             final InetAddress destination = resolved;
             pcLeaseHandler.post(() -> {

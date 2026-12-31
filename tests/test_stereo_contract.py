@@ -230,6 +230,14 @@ class HudContractTest(unittest.TestCase):
         self.assertIn("localPlaybackMute=addSwitch(controls,R.string.ui_playback_local_mute,playbackMuteState().local,value->{",panel)
         self.assertIn("if(localPlaybackMuteAllowed()){PLAYBACK_MUTE.setLocal(value);}",panel)
         self.assertIn("refreshPlaybackMute();",self.method("refreshSwitchStates"))
+        self.assertIn("if(localPlaybackGainAllowed())PLAYBACK_MUTE.setLocalGain(progress);",panel)
+        self.assertIn("if(!fromUser)return;",panel)
+        gain_allowed=self.method("localPlaybackGainAllowed")
+        for gate in ("activeMainActivity==MainActivity.this","settingsPanel==this","settingsDialog==dialog","hasWindowFocus()","proximityInteractiveUnlocked()","playbackGain.isShown()","getGlobalVisibleRect("):
+            self.assertIn(gate,gain_allowed)
+        for forbidden in ("saveDisplaySettings(","setStreamVolume(","setVolume(","startAudioSession(","toggleLocalMic("):
+            self.assertNotIn(forbidden,gain_allowed)
+        self.assertIn("playbackGain.setProgress(mute.gainPercent)",self.method("refreshPlaybackMute"))
         allowed=self.method("localPlaybackMuteAllowed")
         for gate in ("videoResumed","settingsPanel==this","settingsDialog==dialog","window.getDecorView().getWindowVisibility()==View.VISIBLE",
                      "window.getDecorView().hasWindowFocus()","proximityInteractiveUnlocked()","localPlaybackMute.isShown()"):
@@ -270,6 +278,13 @@ class HudContractTest(unittest.TestCase):
         self.assertIn("muteEpoch!=muteState.epoch",loop)
         self.assertIn("fade.reset();discardMutedPlayback();",loop)
         self.assertIn("MainActivity.playbackMuteState().allows(muteEpoch)",loop)
+        self.assertIn("lastVolume=MainActivity.playbackMuteState().gain();checkedTrackVolume(track,lastVolume)",loop)
+        self.assertIn("floatvolume=volumeState.gain();",loop)
+        self.assertIn("volume!=lastVolume&&(volume==0f||lastVolume>0f)",loop)
+        self.assertIn("if(track!=null&&playbackCurrent(trackEpoch)&&lastVolume!=0f){checkedTrackVolume(track,0f);lastVolume=0f;}",loop)
+        self.assertIn("if(volumeState.epoch!=muteEpoch||!playbackCurrent(trackEpoch))continue;",loop)
+        self.assertIn("floatvol=muteState.gain();",loop)
+        self.assertIn("track.setVolume(volume)!=AudioTrack.SUCCESS",java_block(audio,r"\bcheckedTrackVolume\([^)]*\)\s*throws IOException"))
         self.assertIn("playbackWritten(trackEpoch,muteEpoch,written/4)",loop)
         proof=java_block(audio,r"\bisPlaybackActive\(\)")
         self.assertIn("mute.allows(playbackMuteProofEpoch)",proof)
@@ -1279,7 +1294,7 @@ class StereoContractTest(unittest.TestCase):
         nonstarter = java_block(service, r"if \(!ACTION_START\.equals\(action\) && !ACTION_PC_START\.equals\(action\)\)")
         self.assertIn("startOrder.rejectedAction(isRunning,pcTrackingLease.isPcOwned())", nonstarter)
         retirement = java_block(service, r"if \(rejected == PcTrackingLease\.StartOrder\.RejectedAction\.RETIRE_IDLE\)")
-        self.assertEqual(retirement, "safeStartTrackingForeground(buildNotification(uiStrings.get(R.string.notification_starting,DEFAULT_TARGET_IP,imuPort)),false);stopSelfResult(startId);returnSTART_NOT_STICKY;")
+        self.assertEqual(retirement, "safeStartTrackingForeground(buildNotification(uiStrings.get(R.string.notification_tracking_not_started)),false);stopSelfResult(startId);returnSTART_NOT_STICKY;")
         self.assertLess(nonstarter.index(retirement), nonstarter.index("recenterOrientation();"))
         self.assertLess(nonstarter.index(retirement), nonstarter.index("audio.muteLocalMic();"))
         self.assertEqual(nonstarter.count("recenterOrientation();"), 1)
@@ -1292,6 +1307,21 @@ class StereoContractTest(unittest.TestCase):
                           "videoLocalStopAcknowledged(", "stopTracking("):
             self.assertNotIn(forbidden, nonstarter)
         self.assertLess(start.index(nonstarter), start.index("intent.getStringExtra(EXTRA_IP)"))
+        self.assertIn("Stringip=TrackingDestination.normalize(rawIp);",start)
+        reject=java_block(service,r"if\(ip==null\)")
+        self.assertIn("startOrder.rejectedAction(isRunning,pcTrackingLease.isPcOwned())",reject)
+        self.assertLess(start.index(reject),start.index("pcTrackingLease.claim("))
+        for forbidden in ("pcTrackingLease.claim(","manualStart(","startAudioSession(","startOrder.begin(","explicitVideoStart("):
+            self.assertNotIn(forbidden,reject)
+        self.assertNotIn("DEFAULT_TARGET_IP",service)
+        self.assertIn("TrackingDestination.usableResolved(candidate)",start)
+        ui=java_block(source(ANDROID.with_name("MainActivity.java")),r"\bvoid\s+toggleTrackingService\(\)")
+        self.assertLess(ui.index("TrackingDestination.normalize(raw)"),ui.index("retireCableTurn()"))
+        self.assertLess(ui.index("if(destination==null)"),ui.index("dispatchTrackingIntent(intent)"))
+        view=java_block(source(ANDROID.with_name("MainActivity.java")),r"\bvoid\s+updateStartButton\(\)")
+        self.assertIn("trackingAddressDraft.observe(active,ipInput.getText().toString(),destination)",view)
+        self.assertIn("ipInput.setEnabled(!active&&startButtonAction==ButtonAction.START)",view)
+        self.assertNotIn("putString(",view)
 
     def test_driver_eye_and_pipe_geometry(self):
         geometry = driver_geometry()
