@@ -20,9 +20,13 @@ Assert-Test (Test-C5PadReply 2 $good)
 foreach($bad in @($good.Replace('REQ=2','REQ=-1'),$good.Replace('SLOT=2','SLOT=1'),$good.Replace('7,0,0,11','7,10,5,11'),$good.Replace('7,0,0,11','7,0,5,11'),($good+';EXTRA=1'))){Assert-Test (!(Test-C5PadReply 2 $bad))}
 Assert-Test (!(Test-C5PadReply 1 $good))
 Assert-Test (Test-C5OverlayReply 'OVERLAY_OK;LIVE=0;C5_MENU=armed')
+Assert-Test (Test-C5OverlayReply 'OVERLAY_OK;LIVE=0;T5_READ=ready;C5_MENU=armed' $true)
+foreach($m in @('OVERLAY_OK;C5_MENU=armed','OVERLAY_OK;T5_READ=retired;C5_MENU=armed','OVERLAY_OK;T5_READ=ready;T5_READ=ready;C5_MENU=armed')){Assert-Test (!(Test-C5OverlayReply $m $true))}
+Assert-Test (!(Test-C5OverlayReply 'OVERLAY_OK;T5_READ=ready;C5_MENU=armed'))
 foreach($m in @('OVERLAY_OK;C5_MENU=pending','OVERLAY_OK;C5_MENU=retired','OVERLAY_OK;C5_MENU=armed;C5_MENU=armed','OVERLAY_OK;C5_MENU=armed;X=1','OLD;C5_MENU=armed')){Assert-Test (!(Test-C5OverlayReply $m))}
 function Get-L4ProducerIdentity { '123:456' }
 $a=@(Get-C5OverlayArgs 2);Assert-Test ($a.Count -eq 4 -and ($a -join '|') -ceq '--view-menu|2|123|456')
+$a=@(Get-C5OverlayArgs 2 $true);Assert-Test ($a.Count -eq 4 -and ($a -join '|') -ceq '--view-menu-reading|2|123|456')
 $bad=$false;try{$null=Get-C5OverlayArgs -1}catch{$bad=$true};Assert-Test $bad
 function Get-L4ProducerIdentity { '123:0' }
 $bad=$false;try{$null=Get-C5OverlayArgs 2}catch{$bad=$true};Assert-Test $bad

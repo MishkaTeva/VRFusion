@@ -17,7 +17,7 @@ public final class H2PairingProvider extends ContentProvider {
     @Override public boolean onCreate(){return true;}
     @Override public Bundle call(String method,String arg,Bundle extras){
         int uid=Binder.getCallingUid();
-        if(uid!=H2PairingGate.SHELL_UID||extras!=null&&!extras.isEmpty())return null;
+        if(CompanionRole.active()||uid!=H2PairingGate.SHELL_UID||extras!=null&&!extras.isEmpty())return null;
         if(!interactiveUnlocked())return null;
         if("open_h2_v1".equals(method)){
             // Separate explicit local video gesture is compulsory; this

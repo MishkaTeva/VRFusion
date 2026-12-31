@@ -765,6 +765,15 @@ public class VRFusionService extends Service implements SensorEventListener {
         if (intent == null) return START_NOT_STICKY;
 
         String action = intent.getAction();
+        // A locally selected companion is not a primary HMD. Refuse all
+        // service intents while it owns the role; never activate sensors/mic.
+        if (CompanionRole.active()) {
+            if(!isRunning&&!startOrder.pending()&&!pcTrackingLease.isPcOwned()){
+                safeStartTrackingForeground(buildNotification(uiStrings.get(R.string.notification_tracking_not_started)), false);
+                stopSelfResult(startId);
+            }
+            return START_NOT_STICKY;
+        }
         if (ACTION_STOP.equals(action)) {
             long stopToken=intent.getLongExtra(MainActivity.EXTRA_VIDEO_STOP,0);
             if(stopToken!=0&&!MainActivity.isManualStopPending(stopToken)) {
@@ -1026,6 +1035,7 @@ public class VRFusionService extends Service implements SensorEventListener {
     }
 
     private synchronized boolean startTracking(String requestedHost, InetAddress destination,boolean imuPriorityRequested,TrackingStartStatus.Attempt statusAttempt,long ticket) {
+        if(CompanionRole.active())return false;
         if (destination == null) return isRunning;
         if (isRunning) {
             if (!destination.equals(pcAddress)) {

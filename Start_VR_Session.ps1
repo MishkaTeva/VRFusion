@@ -15,6 +15,8 @@ param(
     [switch]$ExperimentalCenterQp,
     [switch]$ExperimentalHdrPip,
     [ValidateRange(0,3)][int]$ViewMenuSlot,
+    [switch]$ViewMenuReadingLock,
+    [string]$CompanionSerial,
     [string]$AudioPlaybackEndpoint,
     [switch]$AudioMic,
     [string]$AudioMicRenderEndpoint,
@@ -24,6 +26,12 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $viewMenuRequested=$PSBoundParameters.ContainsKey('ViewMenuSlot')
+$companionRequested=$PSBoundParameters.ContainsKey('CompanionSerial')
+$companionChallenge=[Environment]::GetEnvironmentVariable('VRFUSION_F1_CHALLENGE','Process')
+if($null -ne $companionChallenge){Remove-Item -LiteralPath Env:VRFUSION_F1_CHALLENGE -ErrorAction Stop}
+if($companionRequested -and (!$viewMenuRequested -or !$AdbSerial -or $CompanionSerial -cnotmatch '\A[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}\z' -or $AdbSerial -cnotmatch '\A[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}\z' -or $CompanionSerial -ieq $AdbSerial -or $companionChallenge -cnotmatch '\A[0-9a-f]{32}\z' -or $companionChallenge -ceq '00000000000000000000000000000000')){throw 'Companion pointer needs distinct explicit ADB phones, a view-menu slot, and a fresh local challenge.'}
+if(!$companionRequested){$companionChallenge=$null}
+if ($ViewMenuReadingLock -and !$viewMenuRequested) { throw 'Reading lock requires an explicit view menu slot.' }
 if ($viewMenuRequested -and ($Stop -or $ResolveUi -or $OpenUi -or $DirectLan -or $ExperimentalFrameMarker -or $ExperimentalCenterQp -or $ExperimentalHdrPip -or $ExperimentalSdrContrastPercent -gt 0)) { throw 'View-only menu requires a normal explicit Start and selected gamepad slot 0-3.' }
 if ($ExperimentalHdrPip -and ($Stop -or $ResolveUi -or $OpenUi -or $DirectLan -or $ExperimentalFrameMarker -or $ExperimentalCenterQp -or $ExperimentalSdrContrastPercent -gt 0 -or $Codec -cne "hevc_hdr10")) {
     throw "Experimental HDR PiP requires explicit -Codec hevc_hdr10, selected phone and no other previews."
@@ -1377,12 +1385,16 @@ function Test-C5PadReady([int]$Slot) {
 }
 # Read-only overlay status is a startup hint, not an authorization or proof of
 # menu visibility. The actual renderer lease remains the authenticated pipe.
-function Test-C5OverlayReply([string]$line) {
+function Test-C5OverlayReply([string]$line,[bool]$ReadingLock=$false,[bool]$Companion=$false) {
+    $suffix=if($ReadingLock){';T5_READ=ready;C5_MENU=armed'}else{';C5_MENU=armed'}
+    if($Companion){$suffix=';F1_POINTER=ready'+$suffix}
     return ($line.StartsWith('OVERLAY_OK;', [StringComparison]::Ordinal) -and
-        $line.EndsWith(';C5_MENU=armed',[StringComparison]::Ordinal) -and
-        [regex]::Matches($line,'(?:^|;)C5_MENU=').Count -eq 1)
+        $line.EndsWith($suffix,[StringComparison]::Ordinal) -and
+        [regex]::Matches($line,'(?:^|;)C5_MENU=').Count -eq 1 -and
+        [regex]::Matches($line,'(?:^|;)F1_POINTER=').Count -eq [int]$Companion -and
+        $(if ($ReadingLock) { $line.EndsWith(';T5_READ=ready;C5_MENU=armed',[StringComparison]::Ordinal) -and [regex]::Matches($line,'(?:^|;)T5_READ=').Count -eq 1 } else { [regex]::Matches($line,'(?:^|;)T5_READ=').Count -eq 0 }))
 }
-function Test-C5OverlayReady {
+function Test-C5OverlayReady([bool]$ReadingLock=$false,[bool]$Companion=$false) {
     $udp=$null
     try {
         $udp=[Net.Sockets.UdpClient]::new([Net.Sockets.AddressFamily]::InterNetwork)
@@ -1390,14 +1402,71 @@ function Test-C5OverlayReady {
         $bytes=[Text.Encoding]::ASCII.GetBytes('PING');[void]$udp.Send($bytes,$bytes.Length)
         $remote=[Net.IPEndPoint]::new([Net.IPAddress]::Any,0);$reply=$udp.Receive([ref]$remote)
         if($reply.Length -gt 1024 -or $remote.Address -ne [Net.IPAddress]::Loopback -or $remote.Port -ne 9557){return $false}
-        return (Test-C5OverlayReply ([Text.Encoding]::ASCII.GetString($reply)))
+        return (Test-C5OverlayReply ([Text.Encoding]::ASCII.GetString($reply)) $ReadingLock $Companion)
     } catch {return $false} finally {if($udp){$udp.Dispose()}}
 }
-function Get-C5OverlayArgs([int]$Slot) {
+function Get-C5OverlayArgs([int]$Slot,[bool]$ReadingLock=$false,[int]$CompanionPort=0) {
     if ($Slot -lt 0 -or $Slot -gt 3) { throw 'View menu needs explicit slot 0-3.' }
     $identity=Get-L4ProducerIdentity
     if ($identity -cnotmatch '\A([1-9][0-9]*):([1-9][0-9]*)\z') { throw 'View menu registered runtime identity unavailable.' }
-    return @('--view-menu',[string]$Slot,$matches[1],$matches[2])
+    $verb=if ($ReadingLock) { '--view-menu-reading' } else { '--view-menu' }
+    if($CompanionPort -lt 0 -or $CompanionPort -gt 65535){throw 'Invalid companion port.'}
+    $args=@($verb,[string]$Slot,$matches[1],$matches[2]);if($CompanionPort){$args+=@('--companion-port',[string]$CompanionPort)};return $args
+}
+
+# Read only the identity needed to disambiguate USB/Wi-Fi aliases. Values
+# are compared in memory, never logged, saved, or sent to the overlay.
+function Get-F1PhysicalProof([string]$Adb,[string]$Serial) {
+    $reply=Invoke-SessionAdb $Adb @('-s',$Serial,'shell','getprop','ro.serialno') -TimeoutMs 2500 -Quiet
+    $rows=@($reply.Lines|Where-Object {$_ -ne ''})
+    if($reply.Code -ne 0 -or $reply.Cancelled -or $rows.Count -ne 1 -or $rows[0] -cnotmatch '\A[A-Za-z0-9][A-Za-z0-9_.-]{3,127}\z' -or $rows[0] -imatch '\A(?:unknown|none|null|0+)\z'){throw 'Cannot prove distinct physical companion devices.'}
+    return $rows[0]
+}
+function Get-F1PairProof([string]$Adb,[string]$Primary,[string]$Companion) {
+    $devices=@(Get-AdbDevices $Adb)
+    if(!$Primary -or !$Companion -or $Primary -ieq $Companion -or $Primary -cnotin $devices -or $Companion -cnotin $devices){throw 'Both explicit ADB devices must be authorized.'}
+    $a=Get-F1PhysicalProof $Adb $Primary;$b=Get-F1PhysicalProof $Adb $Companion
+    if($a -ieq $b){throw 'The companion is another route to the primary phone; refused.'}
+    return @{Primary=$a;Companion=$b}
+}
+function Get-F1ForwardRows([string]$Adb,[int]$Local) {
+    $reply=Invoke-SessionAdb $Adb @('forward','--list') -TimeoutMs 2000 -FinishOnStop -Quiet
+    if($reply.Code -ne 0){throw 'Cannot prove companion forward ownership.'}
+    return @($reply.Lines|Where-Object {$_ -cmatch ('\A\S+ tcp:{0} \S+\z' -f $Local)})
+}
+function Open-F1Companion([string]$Adb,[string]$Primary,[string]$Companion,[string]$Challenge,$ExpectedProof) {
+    $proof=Get-F1PairProof $Adb $Primary $Companion
+    if($proof.Primary -cne $ExpectedProof.Primary -or $proof.Companion -cne $ExpectedProof.Companion){throw 'Companion device identity changed.'}
+    # The exact token is entered locally on the companion and used only on
+    # the selected shell route. No phone app launch or HMD service command.
+    $response=Invoke-SessionAdb $Adb @('-s',$Companion,'shell','content','call','--uri','content://com.vrfusion.tracker.companion','--method','open_f1_pointer_v1','--arg',$Challenge) -TimeoutMs 3000 -Quiet
+    $rows=@($response.Lines|Where-Object {$_ -ne ''})
+    if($response.Code -ne 0 -or $response.Cancelled -or $rows.Count -ne 1 -or $rows[0] -cnotmatch '\AResult: Bundle\[\{companion_port=([1-9][0-9]{0,4})\}\]\z' -or [int]$matches[1] -gt 65535){throw 'Companion local gesture was not accepted. Enter the fresh challenge on the separate phone and retry explicitly.'}
+    $remote=[int]$matches[1];$listener=[Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,0)
+    try{$listener.Start();$local=[int]$listener.LocalEndpoint.Port}finally{$listener.Stop()}
+    if(@(Get-F1ForwardRows $Adb $local).Count){throw 'Companion port already owned; refused.'}
+    $result=Invoke-SessionAdb $Adb @('-s',$Companion,'forward','--no-rebind',"tcp:$local","tcp:$remote") -TimeoutMs 2000 -FinishOnStop -ExitCodeOnly -Quiet
+    if($result.Code -ne 0){throw 'Cannot create exact companion forward.'}
+    $owned=@{Serial=$Companion;Local=$local;Remote=$remote}
+    try{
+        $actual=@(Get-F1ForwardRows $Adb $local)
+        if($actual.Count -ne 1 -or $actual[0] -cne ('{0} tcp:{1} tcp:{2}' -f $Companion,$local,$remote)){throw 'Companion forward ownership is not exact.'}
+        return $owned
+    }catch{try{Close-F1Companion $Adb $owned}catch{};throw 'Companion forward validation failed.'}
+}
+function Close-F1Companion([string]$Adb,$Owned) {
+    if(!$Owned){return}
+    $rows=@(Get-F1ForwardRows $Adb $Owned.Local)
+    if($rows.Count -eq 0){return}
+    if($rows.Count -ne 1 -or $rows[0] -cne ('{0} tcp:{1} tcp:{2}' -f $Owned.Serial,$Owned.Local,$Owned.Remote)){throw 'Companion forward ownership changed; left intact.'}
+    $result=Invoke-SessionAdb $Adb @('-s',$Owned.Serial,'forward','--remove',"tcp:$($Owned.Local)") -TimeoutMs 2000 -FinishOnStop -ExitCodeOnly -Quiet
+    if($result.Code -ne 0){throw 'Cannot remove the owned companion forward.'}
+}
+function Start-F1Overlay([string]$Exe,[string[]]$Arguments,[string]$Challenge) {
+    $psi=[Diagnostics.ProcessStartInfo]::new();$psi.FileName=$Exe;$psi.WorkingDirectory=$root
+    $psi.Arguments=Format-NativeArguments $Arguments;$psi.UseShellExecute=$false;$psi.CreateNoWindow=$true
+    $psi.EnvironmentVariables['VRFUSION_F1_CHALLENGE']=$Challenge
+    return [Diagnostics.Process]::Start($psi)
 }
 
 function Test-NativeH264Helper([string]$Path) {
@@ -1948,6 +2017,7 @@ $markerCts = $null
 $markerInput = $null
 $refreshProbe = $null
 $overlayProcess = $null
+$companionForward=$null; $companionProof=$null
 $renderCapLease = $null
 $imuSession = $null
 $phoneTrackingLease = $null
@@ -2139,6 +2209,7 @@ try {
         }
     }
     if (Test-Cancelled) { break SessionBody }
+    if($companionRequested){$companionProof=Get-F1PairProof $adb $serial $CompanionSerial}
     if ($serial) {
         # USB forwards point at loopback; IMU comes from the physical phone.
         # Reject any supplied IP that conflicts with the exact ADB device.
@@ -2297,13 +2368,16 @@ try {
         }
         if (Test-Cancelled) { break SessionBody }
         if (!$ready) { throw 'View menu requires the selected connected slot and explicit unmapped Back/Start. No mapping was changed.' }
-        $menuArgs=Get-C5OverlayArgs $ViewMenuSlot
+        $companionPort=0
+        if($companionRequested){$companionForward=Open-F1Companion $adb $serial $CompanionSerial $companionChallenge $companionProof;$companionPort=$companionForward.Local; $companionProof=$null}
+        $menuArgs=Get-C5OverlayArgs $ViewMenuSlot ([bool]$ViewMenuReadingLock) $companionPort
         if (Get-Process -Name 'vrfusion_overlay' -ErrorAction SilentlyContinue) { throw 'An existing overlay appeared; view menu refused.' }
-        $overlayProcess=Start-Process -FilePath $overlayExe -ArgumentList $menuArgs -WorkingDirectory $root -WindowStyle Hidden -PassThru
+        if($companionRequested){$overlayProcess=Start-F1Overlay $overlayExe $menuArgs $companionChallenge;$companionChallenge=$null}
+        else{$overlayProcess=Start-Process -FilePath $overlayExe -ArgumentList $menuArgs -WorkingDirectory $root -WindowStyle Hidden -PassThru}
         $menuWait.Restart();$ready=$false
         while (!(Test-Cancelled) -and !$overlayProcess.HasExited -and $menuWait.ElapsedMilliseconds -lt 2500) {
             Update-PhoneTrackingLease $phoneTrackingLease; Update-ImuSession $imuSession
-            if(Test-C5OverlayReady){$ready=$true;break}
+            if(Test-C5OverlayReady ([bool]$ViewMenuReadingLock) $companionRequested){$ready=$true;break}
             Wait-Session 50
         }
         if (Test-Cancelled) { break SessionBody }
@@ -3067,6 +3141,8 @@ try {
         # Leave SteamVR and its driver alone. SHUTDOWN_KINECT stops the driver
         # worker threads until SteamVR is restarted, not just the IR emitter.
         try { Stop-OwnedProcess $overlayProcess } catch { Write-Warning $_; $result = 1 }
+        try { Close-F1Companion $adb $companionForward } catch { Write-Warning $_; $result=1 }
+        $companionForward=$null; $companionChallenge=$null; $companionProof=$null
         foreach ($port in $forwards) {
             try {
                 $reply = Invoke-SessionAdb $adb @('-s', $serial, 'forward', '--remove', "tcp:$port") -TimeoutMs 2000 -FinishOnStop -ExitCodeOnly

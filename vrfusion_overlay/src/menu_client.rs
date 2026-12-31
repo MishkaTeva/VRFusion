@@ -30,13 +30,14 @@ struct Owned(Handle);
 impl Owned {fn new(h:Handle)->Option<Self>{if h.is_null()||h as isize == -1 {None}else{Some(Self(h))}}}
 impl Drop for Owned {fn drop(&mut self){unsafe{CloseHandle(self.0);}}}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub struct Config{pub slot:u32,pub pid:u32,pub created:u64}
+pub struct Config{pub slot:u32,pub pid:u32,pub created:u64,pub reading:bool,pub companion_port:Option<u16>}
 impl Config {
     pub fn parse(args:&[String])->Result<Option<Self>,()> {
         if args.is_empty(){return Ok(None);}
-        if args.len()!=4||args[0]!="--view-menu"{return Err(());}
+        if !matches!(args.len(),4|6)||!matches!(args[0].as_str(),"--view-menu"|"--view-menu-reading"){return Err(());}
         fn canonical<T:std::str::FromStr+ToString>(s:&str)->Result<T,()>{let n:T=s.parse().map_err(|_|())?;if n.to_string()!=s{return Err(());}Ok(n)}
-        let c=Self{slot:canonical(&args[1])?,pid:canonical(&args[2])?,created:canonical(&args[3])?};
+        let companion_port=if args.len()==6{if args[4]!="--companion-port"{return Err(());}let p:u16=canonical(&args[5])?;if p==0{return Err(());}Some(p)}else{None};
+        let c=Self{slot:canonical(&args[1])?,pid:canonical(&args[2])?,created:canonical(&args[3])?,reading:args[0]=="--view-menu-reading",companion_port};
         if c.slot>3||c.pid==0||c.created==0{return Err(());}Ok(Some(c))
     }
 }
@@ -114,8 +115,8 @@ fn run(c:Config,s:&Shared,name:&str){
 }
 #[cfg(test)] mod tests{
     use super::*;
-    #[test]fn config_and_wire(){let c=Config{slot:2,pid:11,created:22};let a=|v:&[&str]|v.iter().map(|x|x.to_string()).collect::<Vec<_>>();
-        assert_eq!(Config::parse(&[]),Ok(None));assert_eq!(Config::parse(&a(&["--view-menu","2","11","22"])),Ok(Some(c)));
+    #[test]fn config_and_wire(){let c=Config{slot:2,pid:11,created:22,reading:false,companion_port:None};let a=|v:&[&str]|v.iter().map(|x|x.to_string()).collect::<Vec<_>>();
+        assert_eq!(Config::parse(&[]),Ok(None));assert_eq!(Config::parse(&a(&["--view-menu-reading","2","11","22"])),Ok(Some(Config{reading:true,..c})));assert_eq!(Config::parse(&a(&["--view-menu","2","11","22"])),Ok(Some(c)));
         for v in [["--view-menu","02","11","22"],["--view-menu","4","11","22"],["--view-menu","2","0","22"],["--view-menu","2","11","0"]]{assert!(Config::parse(&a(&v)).is_err());}
         let q=request(c,[7,9],1);assert_eq!(&q[..4],b"C5Q1");assert_eq!(u32at(&q,12),2);assert_eq!(u64at(&q,24),22);assert_eq!(u64at(&q,48),1);
     }
@@ -139,7 +140,7 @@ fn run(c:Config,s:&Shared,name:&str){
         let mut child=OwnedChild(Command::new(exe).stdout(Stdio::piped()).spawn().expect("start fixture"));
         let mut first=String::new();BufReader::new(child.0.stdout.take().unwrap()).read_line(&mut first).unwrap();
         let parts:Vec<_>=first.split_whitespace().collect();assert_eq!(parts.len(),3);
-        let c=Config{slot:2,pid:parts[0].parse().unwrap(),created:parts[1].parse().unwrap()};let name=parts[2].to_owned();
+        let c=Config{slot:2,pid:parts[0].parse().unwrap(),created:parts[1].parse().unwrap(),reading:false,companion_port:None};let name=parts[2].to_owned();
         let mut wrong=Client::start_at(Config{created:c.created+1,..c},name.clone());
         let deadline=Instant::now()+Duration::from_secs(1);while wrong.healthy()&&Instant::now()<deadline{wrong.rendered();thread::sleep(Duration::from_millis(10));}
         assert!(!wrong.healthy());assert!(!wrong.visible());wrong.stop();thread::sleep(Duration::from_millis(100));

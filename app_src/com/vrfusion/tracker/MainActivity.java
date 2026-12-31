@@ -1656,7 +1656,9 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         }
     }
 
+    static boolean companionDecoderIdle(){return VIDEO.isIdleForCompanion();}
     private void startVideoReceiver() {
+        if(CompanionRole.active())return;
         videoDisplayInteractive=readVideoDisplayInteractive();
         if(h2SurfaceFence!=null)return;
         if (!VideoSession.mayStartVideo(isAlive(this),videoResumed,videoDisplayInteractive,
@@ -2827,6 +2829,17 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             controls.addView(cameraStatus);
             addHint(controls, R.string.ui_camera_hint);
 
+            addSection(controls,R.string.companion_title);
+            addHint(controls,R.string.companion_help);
+            Button companion=createStyledButton(text(R.string.companion_open),UI_CARD);
+            controls.addView(companion);
+            companion.setOnClickListener(v->{
+                Window window=dialog.getWindow();VideoWorker worker=videoWorker;
+                if(!isAlive(MainActivity.this)||!videoResumed||settingsPanel!=this||settingsDialog!=dialog||!dialog.isShowing()||window==null||!window.getDecorView().hasWindowFocus()||!proximityInteractiveUnlocked()||VRFusionService.trackingBusy()||h2SurfaceFence!=null||UPDATES.busy()||VIDEO.isQuarantined()||(worker!=null&&worker.connectedPeer!=0)){
+                    showCenteredNotice(text(R.string.companion_busy));return;
+                }
+                dialog.dismiss();startActivity(new Intent(MainActivity.this,CompanionActivity.class));
+            });
             addSection(controls, R.string.profile_identity_title);
             installIdentitySharing = addSwitch(controls, R.string.profile_identity_allow,
                     VRFusionService.installIdentitySharingEnabled(), value -> {

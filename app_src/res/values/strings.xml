@@ -370,4 +370,18 @@
     <string name="portable_optics_invalid">Recipe invalid, expired or state changed. Reopen to retry.</string>
     <string name="portable_optics_compare">Picture: %1$d%% → %2$d%%\nVertical: %3$d → %4$d px\nDivider: %5$d → %6$d px\nHUD: %7$d%% → %8$d%%\nPC IPD, neck and source shift are not applied.</string>
     <string name="portable_optics_applied">Four local display values applied.</string>
+    <string name="companion_title">Companion pointer (F1)</string>
+    <string name="companion_open">Open companion pointer</string>
+    <string name="companion_help">For a separate phone only. Enter the one-time PC challenge and arm locally, then touch the pad to move a pointer in the view-only VR menu. No headset tracking, audio or game input.</string>
+    <string name="companion_challenge_hint">32-character PC challenge</string>
+    <string name="companion_arm">Arm pointer</string>
+    <string name="companion_stop">Stop pointer</string>
+    <string name="companion_pad">Companion view-only pointer pad</string>
+    <string name="companion_off">Pointer off</string>
+    <string name="companion_busy">Tracking or decoder is active or retiring. Companion unavailable.</string>
+    <string name="companion_waiting">Waiting for the selected PC to claim within 30 seconds</string>
+    <string name="companion_connecting">Connecting the one-time local pointer</string>
+    <string name="companion_connected">Connected. Touch the pad to point.</string>
+    <string name="companion_retired">Pointer retired. A fresh PC challenge and local arm are required.</string>
+    <string name="companion_invalid">Enter a fresh exact 32-character challenge.</string>
 </resources>

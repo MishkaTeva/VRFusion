@@ -30,6 +30,7 @@ mod lan_route_prep;
 mod text;
 use text::Text;
 mod session_control;
+mod companion_ui;
 mod telemetry;
 mod depth_quality;
 mod telemetry_udp;
@@ -875,6 +876,8 @@ struct PendingStartSave {
     center_qp:bool,
     hdr_pip:bool,
     view_menu_slot:Option<u8>,
+    view_menu_reading:bool,
+    companion:Option<companion_ui::Request>,
     direct_lan:bool,
 }
 
@@ -1187,6 +1190,7 @@ struct VRFusionApp {
     lan_next_probe_at: Option<Instant>,
     video_details_open: bool,
     h2_preview: h2_preview::Preview,
+    companion_draft:companion_ui::Draft,
     contrast_percent:u8,
     audio_preferences: audio_ui::Preferences,
     mic_runtime_key: Option<phone_hdr::PhoneKey>,
@@ -1373,6 +1377,7 @@ impl VRFusionApp {
             lan_next_probe_at: None,
             video_details_open: false,
             h2_preview: Default::default(),
+            companion_draft:Default::default(),
             contrast_percent:20,
             audio_preferences,
             mic_runtime_key: None,
@@ -1965,7 +1970,7 @@ impl VRFusionApp {
                 self.owned_stages=Some(stages.clone());
                 self.owned_decoder=Some(decoder_activity::Owner::new(Instant::now()));
                 self.starting=Some(if let Some(slot)=intent.view_menu_slot{
-                    session_control::run_owned_view_menu_start(PathBuf::from(&self.root_dir),intent.serial,intent.ip,intent.audio,stages,request_clock,slot)
+                    session_control::run_owned_view_menu_start(PathBuf::from(&self.root_dir),intent.serial,intent.ip,intent.audio,stages,request_clock,slot,intent.view_menu_reading,intent.companion)
                 }else if intent.hdr_pip{
                     session_control::run_owned_hdr_pip_start(PathBuf::from(&self.root_dir),intent.serial,intent.ip,intent.audio,stages,request_clock)
                 }else{session_control::run_owned_start_with_mode(PathBuf::from(&self.root_dir),intent.serial,intent.ip,intent.audio,stages,request_clock,intent.contrast_percent,intent.center_qp,intent.direct_lan)});
@@ -4057,25 +4062,40 @@ impl VRFusionApp {
                 let hdr_pip_start=self.tab==Tab::Optics&&crate::sdr_contrast_ui::draw_hdr_pip(ui,en,
                     can_start&&!ordinary_start&&!contrast_start&&!center_qp_start&&!st.lan_selection&&destination.as_ref().is_some_and(|(serial,_)|serial.as_deref().is_some_and(|s|!s.is_empty())),
                     &st.video_codec,st.stream_fps,st.bitrate_mbps);
-                let view_menu_slot=if self.tab==Tab::Controller{
+                let (view_menu_slot,view_menu_reading,companion)=if self.tab==Tab::Controller{
                     let reserved=(0..=3).contains(&st.xinput_slot)&&st.pad_map[6]==0&&st.pad_map[7]==0;
                     let start=ui.add_enabled(can_start&&!ordinary_start&&!st.lan_selection&&reserved,
                         egui::Button::new(if en{"Start with view menu"}else{"Запуск с VR-меню"}))
                         .on_hover_text(if en{"View only; requires a fixed connected controller slot and unmapped Back / Start. Hold both for 600 ms."}else{"Только просмотр: выбери конкретный слот и освободи Back / Start. Удерживай обе кнопки 600 мс."}).clicked();
-                    if start{Some(st.xinput_slot as u8)}else{None}
-                }else{None};
+                    let reading=ui.add_enabled(can_start&&!ordinary_start&&!start&&!st.lan_selection&&reserved,
+                        egui::Button::new(if en{"Start reading menu"}else{"Запуск меню для чтения"}))
+                        .on_hover_text(if en{"Experimental: stabilizes only the flat menu during tiny head motion. No HMD pose or world changes."}else{"Эксперимент: стабилизация только плоского меню при микродвижениях головы. Не меняет позу шлема или мир."}).clicked();
+                    ui.separator();ui.small(if en{"Separate ADB companion phone (pointer only)"}else{"Отдельный телефон ADB (только указка)"});
+                    if ui.add_enabled(!self.preview,egui::TextEdit::singleline(&mut self.companion_draft.serial).hint_text(if en{"Exact second ADB serial"}else{"Точный ADB ID второго телефона"})).changed(){self.companion_draft.clear();}
+                    let primary=destination.as_ref().and_then(|(serial,_)|serial.as_deref());let now=Instant::now();
+                    let can_companion=can_start&&!ordinary_start&&!start&&!reading&&!st.lan_selection&&reserved&&self.companion_draft.eligible(primary,st.xinput_slot);
+                    if ui.add_enabled(can_companion,egui::Button::new(if en{"New one-time challenge"}else{"Новый одноразовый код"})).clicked(){self.companion_draft.prepare(primary,st.xinput_slot,now,session_control::companion_nonce());}
+                    if self.preview{self.companion_draft.clear();}
+                    let ready=self.companion_draft.ready(primary,st.xinput_slot,now).map(str::to_owned);
+                    if let Some(code)=&ready{ui.small(if en{"Enter this code on the second phone, arm locally, then Start."}else{"Введи код на втором телефоне, разреши указку, затем запусти."});ui.monospace(code);
+                        if ui.add_enabled(can_companion,egui::Button::new(if en{"Copy code"}else{"Копировать код"})).clicked(){ui.output_mut(|o|o.copied_text=code.clone());}}
+                    let companion_start=ui.add_enabled(can_companion&&ready.is_some(),egui::Button::new(if en{"Start with companion"}else{"Запуск с телефоном-указкой"})).clicked();
+                    if companion_start{let c=self.companion_draft.take(primary,st.xinput_slot,now);(c.as_ref().map(|_|st.xinput_slot as u8),false,c)}
+                    else if start||reading{self.companion_draft.clear();(Some(st.xinput_slot as u8),reading,None)}else{(None,false,None)}
+                }else{self.companion_draft.clear();(None,false,None)};
                 let direct_start=st.lan_selection&&ui.add_enabled(can_start&&!ordinary_start&&!contrast_start&&!center_qp_start&&!hdr_pip_start
                     && destination.as_ref().is_some_and(|(serial,ip)|serial.is_none()&&ip.as_deref().is_some_and(|s|s.parse::<Ipv4Addr>().is_ok_and(|v|v.is_private())))
                     &&audio_effective.selection==audio_ui::Selection::default(),
                     egui::Button::new(Text::StartDirectLan.get(en))).on_hover_text(Text::StartDirectLanHelp.get(en)).clicked();
                 if ordinary_start||contrast_start||center_qp_start||hdr_pip_start||direct_start||view_menu_slot.is_some() {
+                    self.companion_draft.clear();
                     if let Some((serial, ip)) = destination {
                         self.cancel_stick();
                         // The normal launcher reads this file, not the staged
                         // widget values. Never start it with a stale profile.
                         let manual_wifi_start=serial.is_none() && ip.is_some() && st.serial.is_empty();
                         let audio_clock=if direct_start{None}else{self.take_audio_clock_for_start(&serial,&ip,&audio_effective.selection)};
-                        self.queue_start_save(&st.video_codec,st.bitrate_mbps,st.stream_fps,PendingStartSave{serial,ip,audio:audio_effective.selection.clone(),manual_wifi_start,audio_clock,contrast_percent:if contrast_start{self.contrast_percent}else{0},center_qp:center_qp_start,hdr_pip:hdr_pip_start,view_menu_slot,direct_lan:direct_start});
+                        self.queue_start_save(&st.video_codec,st.bitrate_mbps,st.stream_fps,PendingStartSave{serial,ip,audio:audio_effective.selection.clone(),manual_wifi_start,audio_clock,contrast_percent:if contrast_start{self.contrast_percent}else{0},center_qp:center_qp_start,hdr_pip:hdr_pip_start,view_menu_slot,view_menu_reading,companion,direct_lan:direct_start});
                     }
                 }
                 if let Some((percent,sent))=self.owned_stages.as_ref().and_then(stage_telemetry::Session::contrast_snapshot){
@@ -7889,6 +7909,7 @@ mod tests {
             lan_next_probe_at: None,
             video_details_open: false,
             h2_preview: Default::default(),
+            companion_draft:Default::default(),
             contrast_percent:20,
             audio_preferences: audio_ui::Preferences::default(),
             mic_runtime_key: None,
@@ -8108,7 +8129,7 @@ mod tests {
             st.video_codec="h264".into(); st.bitrate_mbps=25; st.stream_fps=60.0;
         }
         app.config_writer=Some(ConfigWriter::new(app.root_dir.clone()).unwrap());
-        let intent=||PendingStartSave{serial:None,ip:None,audio:audio_ui::Selection::default(),manual_wifi_start:false,audio_clock:None,contrast_percent:0,center_qp:false,hdr_pip:false,view_menu_slot:None,direct_lan:false};
+        let intent=||PendingStartSave{serial:None,ip:None,audio:audio_ui::Selection::default(),manual_wifi_start:false,audio_clock:None,contrast_percent:0,center_qp:false,hdr_pip:false,view_menu_slot:None,view_menu_reading:false,companion:None,direct_lan:false};
         app.queue_start_save("h264",25,60.0,intent());
         assert!(app.pending_start_save.is_some());
         app.config_writer.as_mut().unwrap().finish(); // wait only in test; no launcher
@@ -8949,6 +8970,8 @@ mod tests {
                 center_qp:false,
                 hdr_pip:false,
                 view_menu_slot:None,
+                view_menu_reading:false,
+                companion:None,
                 direct_lan:false,
             }));
             let _ = paint_frame(&mut app, true);

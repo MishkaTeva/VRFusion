@@ -37,6 +37,11 @@
             </intent-filter>
         </activity>
 
+        <activity android:name=".CompanionActivity" android:exported="false"
+            android:screenOrientation="landscape" android:configChanges="orientation|screenSize|screenLayout|keyboardHidden" />
+        <provider android:name=".CompanionProvider" android:authorities="com.vrfusion.tracker.companion"
+            android:exported="true" android:grantUriPermissions="false" android:permission="android.permission.DUMP" />
+
         <service
             android:name=".VRFusionService"
             android:enabled="true"

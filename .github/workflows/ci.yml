@@ -111,6 +111,8 @@ jobs:
       run: python -B tests/test_l4_launcher.py
     - name: Test C5 view menu launcher
       run: python -B tests/test_c5_launcher.py
+    - name: Test F1 companion launcher ownership
+      run: python -B tests/test_f1_launcher.py
 
     - name: Test Windows camera pipe and IMU session policy without hardware
       timeout-minutes: 2
@@ -410,6 +412,7 @@ jobs:
         python -B tests/test_hdr_launcher.py
         python -B tests/test_l4_launcher.py
         python -B tests/test_c5_launcher.py
+        python -B tests/test_f1_launcher.py
         python -B tests/test_phone_tracking_lease.py
 
     - name: Test driver math and haptic adapter without hardware
@@ -660,6 +663,10 @@ jobs:
           app_src/com/vrfusion/tracker/H2Wire.java \
           app_src/com/vrfusion/tracker/H2AuFrame.java \
           app_src/com/vrfusion/tracker/H2TlsChannel.java \
+          app_src/com/vrfusion/tracker/CompanionRole.java \
+          app_src/com/vrfusion/tracker/CompanionProtocol.java \
+          app_src/com/vrfusion/tracker/CompanionGate.java \
+          app_src/com/vrfusion/tracker/CompanionWireSession.java \
           app_src/com/vrfusion/tracker/H2PairingGate.java \
           app_src/com/vrfusion/tracker/H2DecodePump.java \
           app_src/com/vrfusion/tracker/H2ProvisionedOffer.java \
@@ -734,6 +741,8 @@ jobs:
         java -cp "$classes" com.vrfusion.tracker.H2WireTest
         java -cp "$classes" com.vrfusion.tracker.H2AuFrameTest
         java -cp "$classes" com.vrfusion.tracker.H2TlsChannelTest
+        java -cp "$classes" com.vrfusion.tracker.CompanionProtocolTest
+        java -cp "$classes" com.vrfusion.tracker.CompanionWireSessionTest
         java -cp "$classes" com.vrfusion.tracker.H2PairingGateTest
         java -cp "$classes" com.vrfusion.tracker.H2DecodePumpTest
         java -cp "$classes" com.vrfusion.tracker.H2GateTest

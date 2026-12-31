@@ -370,4 +370,18 @@
     <string name="portable_optics_invalid">Рецепт неверен, истёк или состояние изменилось. Открой заново.</string>
     <string name="portable_optics_compare">Картинка: %1$d%% → %2$d%%\nВертикаль: %3$d → %4$d px\nРазделитель: %5$d → %6$d px\nHUD: %7$d%% → %8$d%%\nIPD ПК, смещение шеи и сдвиг источника не применяются.</string>
     <string name="portable_optics_applied">4 локальных параметра экрана применены.</string>
+    <string name="companion_title">Телефон-указка (F1)</string>
+    <string name="companion_open">Открыть телефон-указку</string>
+    <string name="companion_help">Только для отдельного телефона. Введи одноразовый код с ПК и разреши подключение здесь. Касайся панели, чтобы перемещать указку в VR-меню просмотра. Без трекинга шлема, аудио и игрового ввода.</string>
+    <string name="companion_challenge_hint">32-символьный код с ПК</string>
+    <string name="companion_arm">Разрешить указку</string>
+    <string name="companion_stop">Отключить указку</string>
+    <string name="companion_pad">Панель указки для просмотра VR-меню</string>
+    <string name="companion_off">Указка выключена</string>
+    <string name="companion_busy">Трекинг или декодер активен либо завершает работу. Указка недоступна.</string>
+    <string name="companion_waiting">Ожидание выбранного ПК в течение 30 секунд</string>
+    <string name="companion_connecting">Подключение одноразовой локальной указки</string>
+    <string name="companion_connected">Подключено. Касайся панели, чтобы указывать.</string>
+    <string name="companion_retired">Указка отключена. Нужен новый код с ПК и разрешение на телефоне.</string>
+    <string name="companion_invalid">Введи новый точный 32-символьный код.</string>
 </resources>

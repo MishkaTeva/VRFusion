@@ -12,6 +12,9 @@ mod radar_texture;
 mod camera_texture;
 mod menu_client;
 mod menu_panel;
+mod companion_client;
+mod reading_lock;
+mod reading_pose;
 // No capture/receipt transport exists yet. The preview adapter only accepts
 // explicit in-process evidence from a future authorized calibration caller.
 #[allow(dead_code)]
@@ -739,6 +742,13 @@ fn main() {
     let menu_config=match menu_client::Config::parse(&std::env::args().skip(1).collect::<Vec<_>>()) {
         Ok(c)=>c,Err(())=>{eprintln!("[VRFusion Overlay] Invalid view menu arguments");return;}
     };
+    // Consumed only by an explicitly selected companion port; no challenge
+    // is logged, placed in command-line arguments, or inherited by children.
+    let raw_companion=std::env::var("VRFUSION_F1_CHALLENGE").ok();
+    std::env::remove_var("VRFUSION_F1_CHALLENGE");
+    let companion_token=if menu_config.is_some_and(|c|c.companion_port.is_some()){
+        let Some(token)=raw_companion.and_then(|s|companion_client::challenge(&s))else{eprintln!("[VRFusion Overlay] Invalid companion authorization");return;};Some(token)
+    }else{None};
     println!("[VRFusion Overlay] Starting Rust VR Safety & HUD Overlay...");
 
     // Wait for SteamVR to be ready (retry OpenVR init cleanly)
@@ -928,7 +938,7 @@ fn main() {
     let mut previous_hud_content=hud_evidence::Content::Unavailable;
     let mut raw_buf = [0u8; 4608];
     let mut cmd_buf = [0u8; COMMAND_DATAGRAM_CAPACITY];
-    let mut menu=menu_config.and_then(|config|menu_panel::Panel::start(&vr,config));
+    let mut menu=menu_config.and_then(|config|menu_panel::Panel::start(&vr,config,companion_token));
     if menu_config.is_some()&&menu.is_none(){eprintln!("[VRFusion Overlay] View-only menu unavailable; ordinary overlays remain active");}
 
     loop {
@@ -948,6 +958,8 @@ fn main() {
                     age.as_millis(), u8::from(live), u8::from(has_current_grid && age < RADAR_MAX_AGE), u8::from(tracked_radar_head(&pkt)), obs,
                     hud_texture.uploads, hud_texture.upload_failures, hud_texture.last_error, u8::from(hud_texture.confirmed_visible(&vr)),
                     floor_texture.uploads, floor_texture.upload_failures, floor_texture.last_error, u8::from(floor_texture.confirmed_visible(&vr)));
+                if menu_config.is_some_and(|c|c.companion_port.is_some()){resp.push_str(";F1_POINTER=");resp.push_str(menu.as_ref().map_or("retired",menu_panel::Panel::companion_status));}
+                if menu_config.is_some_and(|c|c.reading){resp.push_str(";T5_READ=");resp.push_str(menu.as_ref().map_or("retired",menu_panel::Panel::reading_status));}
                 if menu_config.is_some(){resp.push_str(";C5_MENU=");resp.push_str(menu.as_ref().map_or("retired",menu_panel::Panel::status));}
                 cmd_sock.send_to(resp.as_bytes(), src).ok();
             } else if let Some(v) = cmd.strip_prefix("RADAR_MODE=") {

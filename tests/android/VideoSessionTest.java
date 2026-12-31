@@ -1496,6 +1496,17 @@ public final class VideoSessionTest {
                 !gate.tryRequest(timed, request), "manual/orientation reset wins while waiting");
     }
 
+    private static void companionRoleIsolation() throws Exception {
+        VideoSession.Gate gate=new VideoSession.Gate();Object role=new Object();List<String> events=Collections.synchronizedList(new ArrayList<String>());
+        check(gate.isIdleForCompanion()&&CompanionRole.reserve(role,true),"companion reserves only an idle role");
+        try{
+            Fake denied=new Fake("companion-denied",VideoSession.AVC,null,events);
+            gate.start(denied);check(denied.stopped()&&gate.isIdleForCompanion()&&denied.receiving.getCount()==1,"companion cannot open decoder");
+        }finally{CompanionRole.release(role);}
+        Fake live=new Fake("primary-after-companion",VideoSession.AVC,null,events);gate.start(live);await(live.receiving,"ordinary primary still starts after companion release");
+        check(!gate.isIdleForCompanion()&&!CompanionRole.reserve(role,gate.isIdleForCompanion()),"active decoder cannot be claimed as companion");
+        gate.stop(live);await(live.rxExit,"ordinary receiver exit");
+    }
     public static void main(String[] args) throws Exception {
         AtomicReference<Throwable> failure = new AtomicReference<>();
         Thread.UncaughtExceptionHandler previous = Thread.getDefaultUncaughtExceptionHandler();
@@ -1504,6 +1515,7 @@ public final class VideoSessionTest {
             try {
                 polling();
                 requests();
+                companionRoleIsolation();
                 diagnosticStopReceipts();
                 diagnosticReservation();
                 diagnosticPreemption();

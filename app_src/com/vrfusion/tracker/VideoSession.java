@@ -617,6 +617,7 @@ abstract class VideoSession {
 
         /** Main-looper caller validates visible/local scope separately. */
         synchronized DiagnosticLease tryReserveDiagnostic(Requests requests,Requests.LocalStopReceipt receipt) {
+            if(CompanionRole.active())return null;
             if (!diagnosticAvailable() || requests==null || receipt==null || requests.localStopReceipt()!=receipt) return null;
             diagnostic=new DiagnosticLease(receipt);
             completedDiagnostic=null;
@@ -704,6 +705,7 @@ abstract class VideoSession {
         }
 
         synchronized void start(VideoSession next) {
+            if(CompanionRole.active()){next.cancel();return;}
             if (next == wanted || next.stopped()) return;
             if (quarantined) {
                 next.cancel();
@@ -721,6 +723,7 @@ abstract class VideoSession {
         }
 
         synchronized boolean isQuarantined() { return quarantined; }
+        synchronized boolean isIdleForCompanion(){return !quarantined&&active==null&&wanted==null&&diagnostic==null;}
 
         synchronized void stop(VideoSession session) {
             if (wanted == session) wanted = null;
@@ -728,6 +731,7 @@ abstract class VideoSession {
         }
 
         private void launch() {
+            if(CompanionRole.active()){if(wanted!=null){wanted.cancel();wanted=null;}return;}
             if (active!=null || diagnostic!=null || quarantined) return;
             active = wanted;
             if (active != null) active.launchWorkers(this);
