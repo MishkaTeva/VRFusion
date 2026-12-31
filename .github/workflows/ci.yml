@@ -93,6 +93,7 @@ jobs:
         python -B tests/test_stereo_contract.py
         python -B tests/test_codec_doctor_runtime_wiring.py
         python -B tests/test_h2_transport_wiring.py
+        python -B tests/test_h2_native_wiring.py
         python -B tests/test_direct_video_reconnect_probe.py
         python -B tests/test_display_idle_probe.py
 
@@ -205,6 +206,8 @@ jobs:
           tools\native_nvenc\test_h2_decoder_ack.cpp
           tools\native_nvenc\test_h2_wire.cpp
           tools\native_nvenc\test_h2_au_frame.cpp
+          tools\native_nvenc\test_h2_sender_session.cpp
+          tools\native_nvenc\test_h2_preview_pipe.cpp
           tests\test_vsync_phase_advisor.cpp
           tests\test_phone_mount_alignment.cpp
           tests\test_focus_zoom_preview.cpp
@@ -307,6 +310,12 @@ jobs:
         set "RUSTFLAGS=-C target-feature=+crt-static"
         cargo build --release --locked --manifest-path tools/h2_tls/Cargo.toml --target-dir "%RUNNER_TEMP%\h2-tls-rust" --lib || exit /b 1
         cl /nologo /std:c++17 /EHsc /utf-8 /W4 /WX /O2 /MT /Fo:"%RUNNER_TEMP%\h2-tls-native.obj" /Fe:"%RUNNER_TEMP%\h2-tls-native.exe" tools\native_nvenc\test_h2_tls_native.cpp /link /WX "%RUNNER_TEMP%\h2-tls-rust\release\vrfusion_h2_tls.lib" bcrypt.lib advapi32.lib kernel32.lib ntdll.lib userenv.lib ws2_32.lib dbghelp.lib synchronization.lib iphlpapi.lib || exit /b 1
+        cl /nologo /std:c++17 /EHsc /utf-8 /W4 /WX /O2 /MT /Fo:"%RUNNER_TEMP%\h2-selected-native.obj" /Fe:"%RUNNER_TEMP%\h2-selected-native.exe" tools\native_nvenc\test_h2_selected_abi_native.cpp /link /WX "%RUNNER_TEMP%\h2-tls-rust\release\vrfusion_h2_tls.lib" bcrypt.lib advapi32.lib kernel32.lib ntdll.lib userenv.lib ws2_32.lib dbghelp.lib synchronization.lib iphlpapi.lib || exit /b 1
+        "%RUNNER_TEMP%\h2-selected-native.exe" || exit /b 1
+        rem Compile only the optional authenticated NVENC path; never start it in CI.
+        cl /nologo /std:c++17 /EHsc /utf-8 /W4 /WX /O2 /MT /DVRFUSION_H2_SELECTED_ADB /Idriver_vrfusion/src /Itools/native_nvenc/third_party /Fo:"%RUNNER_TEMP%\h2-consumer-candidate.obj" /Fe:"%RUNNER_TEMP%\h2-consumer-candidate.exe" tools\native_nvenc\consumer.cpp /link /WX "%RUNNER_TEMP%\h2-tls-rust\release\vrfusion_h2_tls.lib" d3d11.lib dxgi.lib ws2_32.lib bcrypt.lib advapi32.lib kernel32.lib ntdll.lib userenv.lib dbghelp.lib synchronization.lib iphlpapi.lib || exit /b 1
+        python -B tools/h2_tls/generate_notices.py --check --allow-fetch || exit /b 1
+        python -B tests/test_h2_native_wiring.py --candidate "%RUNNER_TEMP%\h2-consumer-candidate.exe" || exit /b 1
         mkdir "%RUNNER_TEMP%\h2-tls-classes"
         javac --release 8 -d "%RUNNER_TEMP%\h2-tls-classes" app_src\com\vrfusion\tracker\H2DecoderAck.java app_src\com\vrfusion\tracker\H2Wire.java app_src\com\vrfusion\tracker\H2AuFrame.java app_src\com\vrfusion\tracker\H2TlsChannel.java app_src\com\vrfusion\tracker\H2LoopbackEndpoint.java tests\android\H2TlsChannelTest.java || exit /b 1
         python -B tests/test_h2_rust_java_tls.py --client "%RUNNER_TEMP%\h2-tls-native.exe" --classes "%RUNNER_TEMP%\h2-tls-classes" || exit /b 1
@@ -356,6 +365,7 @@ jobs:
         python -B tests/test_stereo_contract.py
         python -B tests/test_codec_doctor_runtime_wiring.py
         python -B tests/test_h2_transport_wiring.py
+        python -B tests/test_h2_native_wiring.py
         python -B tests/test_direct_video_reconnect_probe.py
         python -B tests/test_display_idle_probe.py
         python -B tests/test_adaptive_refresh_contract.py
@@ -416,6 +426,8 @@ jobs:
           tools/native_nvenc/test_h2_decoder_ack.cpp \
           tools/native_nvenc/test_h2_wire.cpp \
           tools/native_nvenc/test_h2_au_frame.cpp \
+          tools/native_nvenc/test_h2_sender_session.cpp \
+          tools/native_nvenc/test_h2_preview_pipe.cpp \
           tests/test_vsync_phase_advisor.cpp \
           tests/test_phone_mount_alignment.cpp \
           tests/test_focus_zoom_preview.cpp \

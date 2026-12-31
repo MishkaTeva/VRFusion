@@ -34,6 +34,9 @@ use std::{
 use time::OffsetDateTime;
 mod ffi;
 pub mod selected_adb;
+#[cfg(windows)]
+mod selected_ffi;
+pub mod video_scope;
 pub mod windows_adb_owner;
 
 const MAX_CERT: usize = 8192;
@@ -286,6 +289,35 @@ impl<T: Read + Write, F: Fn() -> bool> Client<T, F> {
             self.retire();
         }
         self.stream.is_some()
+    }
+    /// Only for an I/O adapter explicitly put into nonblocking poll mode.
+    /// Retain the same TLS state for WouldBlock (including partial records);
+    /// EOF, other errors, deadline or owner loss still retire the channel.
+    #[cfg(any(windows, test))]
+    pub(crate) fn poll_read(&mut self, buf: &mut [u8]) -> io::Result<Option<usize>> {
+        if buf.is_empty() {
+            return Ok(Some(0));
+        }
+        if !self.is_current() {
+            return Err(failure());
+        }
+        let result = self.stream.as_mut().ok_or_else(failure)?.read(buf);
+        if !(self.current)() {
+            self.retire();
+            return Err(failure());
+        }
+        match result {
+            Ok(0) => {
+                self.retire();
+                Ok(Some(0))
+            }
+            Ok(n) => Ok(Some(n)),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(None),
+            Err(_) => {
+                self.retire();
+                Err(failure())
+            }
+        }
     }
     fn operation<R>(
         &mut self,

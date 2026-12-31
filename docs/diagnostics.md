@@ -1606,9 +1606,39 @@ ADB forwarding and production native sender integration remain unverified.
 No physical decoding or display latency has been verified. Default legacy
 Annex-B is unchanged.
 
+PC-side selected H2 now also has a complete direct-ADB TCP service and
+mutual-TLS implementation tested against a synthetic loopback daemon. The
+optional `VRFUSION_H2_SELECTED_ADB` native consumer candidate supports a
+bounded parent-pipe preview protocol, a separately provided public pin and
+the two explicit Android gestures. A successful CONFIGURED is required
+before private scaling/encoder initialization; all subsequent sends use
+H2A1 and the authenticated VISIBLE lease rather than legacy TCP. Delayed
+already-in-flight output cannot renew the lease. A new source epoch or
+lost selection/pipe closes the attempt without a legacy downgrade. The
+candidate builds and CPU tests pass; the ordinary packaged consumer is
+unchanged, the GUI/controller is not yet wired and actual hardware has not
+been exercised. See `tools/h2_tls/README.md` for the precise boundary.
+
 Native J2 teardown also rechecks the owned D3D device immediately before
 each NVENC event removal, bitstream release and registered-resource removal.
 Once device loss is observed, remaining per-resource calls are skipped and
 the single encoder-destroy path remains. CPU replay covers removal during
 each of four cleanup stages and distinguishes known loss reasons from an
 unknown HRESULT. It does not claim a tested real GPU reset.
+
+### Protected USB video preview (experimental)
+
+In Control Center → Optics, with only one authorized USB device selected and
+no ordinary session running, choose **Start protected test**. A READY native
+producer must already exist; the preview does not start SteamVR or phone tracking.
+The optional native build checks its capability without opening GPU resources.
+Enter the displayed public fingerprint on the phone and permit one certificate
+exchange. Confirm pairing on PC only after the phone gesture. When the phone
+reports the public certificate prepared, explicitly allow one encrypted video
+test there, then confirm on PC. The bounded H.264 SDR test uses 1440×720 at 60 FPS
+and 30 Mbps for up to 25 seconds. TLS connected is not frame evidence: only
+the authenticated Surface-submission receipt changes that status. Cancel in
+either UI; leaving the Optics tab, changing selection or closing the PC app
+also cancels. No fallback to ordinary streaming, saved opt-in or physical
+image-quality claim. Actual phone/SteamVR/GPU end-to-end operation remains
+unverified.

@@ -20,7 +20,7 @@ pub(crate) fn valid_usb_serial(value: &str) -> bool {
 // A child exit does not imply EOF: the ADB server or another descendant can
 // inherit the pipe's write handle. Never block waiting for that descendant.
 #[cfg(windows)]
-fn drain_available<R: Read + std::os::windows::io::AsRawHandle>(
+pub(crate) fn drain_available<R: Read + std::os::windows::io::AsRawHandle>(
     reader: &mut Option<R>, out: &mut Vec<u8>, limit: usize,
 ) -> std::io::Result<bool> {
     use std::ffi::c_void;

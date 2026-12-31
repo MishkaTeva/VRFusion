@@ -111,11 +111,12 @@ pub(crate) fn classify_failure(text:&str)->Rejection {
 }
 // No general command entry point outside this module; Service constructs a fixed
 // host service string from strictly validated USB identity only.
-enum Service<'a>{Devices,GetState(&'a str)}
+enum Service<'a>{Devices,DevicesLong,GetState(&'a str)}
 fn query(address:SocketAddr,service:Service<'_>,cancel:&Cancel)->Result<String,Error>{
     if !address.ip().is_loopback()||!address.is_ipv4(){return Err(Error::Protocol);}
     let (request,max)=match service{
         Service::Devices=>("host:devices".to_owned(),MAX_DEVICE_LIST),
+        Service::DevicesLong=>("host:devices-l".to_owned(),MAX_DEVICE_LIST),
         Service::GetState(serial) if crate::valid_usb_serial(serial)=>(format!("host-serial:{serial}:get-state"),MAX_STATE),
         Service::GetState(_)=>return Err(Error::Protocol),
     };
@@ -173,6 +174,46 @@ fn devices_at(address:SocketAddr,cancel:&Cancel)->Result<Vec<Device>,Error>{
 #[allow(dead_code)]
 pub(crate) fn devices(cancel:&Cancel)->Result<Vec<Device>,Error>{devices_at(local_endpoint()?,cancel)}
 
+// Discovery is not authentication. The native selected route must independently
+// prove the held daemon identity and repeat this exact inventory before use.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct SelectedUsb {
+    pub(crate) serial: String,
+    pub(crate) usb: String,
+    pub(crate) transport: u64,
+}
+fn parse_selected_usb(reply: &str, serial: &str) -> Result<SelectedUsb, Error> {
+    let bad = Error::Protocol;
+    if !crate::valid_usb_serial(serial) || !serial.as_bytes()[0].is_ascii_alphanumeric() {
+        return Err(bad);
+    }
+    let row = reply.strip_suffix('\n').ok_or(bad)?;
+    if !row.bytes().all(|b| b.is_ascii_graphic() || b == b' ') { return Err(bad); }
+    let rest = row.strip_prefix(serial).and_then(|s| s.strip_prefix(' ')).ok_or(bad)?;
+    let mut fields = rest.trim_start().split(' ');
+    if fields.next() != Some("device") { return Err(bad); }
+    let usb = fields.next().ok_or(bad)?;
+    if usb.len() > 128 || !usb.strip_prefix("usb:").is_some_and(|path|
+        path.split(['-', '.']).all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))) {
+        return Err(bad);
+    }
+    let id = fields.next_back().and_then(|s| s.strip_prefix("transport_id:")).ok_or(bad)?;
+    let transport: u64 = id.parse().map_err(|_| bad)?;
+    if transport == 0 || transport > i64::MAX as u64 || id != transport.to_string() { return Err(bad); }
+    let mut fields = fields.peekable();
+    for key in ["product:", "model:", "device:"] {
+        if fields.peek().is_some_and(|field| field.starts_with(key) && field.len() > key.len()) {
+            fields.next();
+        }
+    }
+    if fields.next().is_some() { return Err(bad); }
+    Ok(SelectedUsb { serial: serial.to_owned(), usb: usb.to_owned(), transport })
+}
+pub(crate) fn selected_usb(serial: &str, cancel: &Cancel) -> Result<SelectedUsb, Error> {
+    if !crate::valid_usb_serial(serial) { return Err(Error::Protocol); }
+    parse_selected_usb(&query(local_endpoint()?, Service::DevicesLong, cancel)?, serial)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -184,6 +225,20 @@ mod tests {
         assert_eq!(finish_query(Ok("device"),deadline,&cancel,deadline),Err(Error::Timeout));
         assert_eq!(finish_query(Err::<String,_>(Error::Protocol),deadline,&cancel,at),Err(Error::Protocol));
         cancel.cancel();assert_eq!(finish_query(Ok("device"),deadline,&cancel,at),Err(Error::Canceled));
+    }
+    #[test]
+    fn selected_usb_requires_exact_single_authorized_route() {
+        let row = "USB_1   device usb:1-4.2 product:test model:X device:Y transport_id:17\n";
+        let selected = parse_selected_usb(row, "USB_1").unwrap();
+        assert_eq!(selected.transport, 17);
+        assert_eq!(selected.usb, "usb:1-4.2");
+        for bad in [row.replace("USB_1", "USB_2"), row.replace("device usb", "offline usb"),
+            row.replace("usb:1-4.2", "usb:1..2"), row.replace("17", "017"),
+            row.replace("17", "0"), row.replace("17", "9223372036854775808"),
+            row.replace("model:X", "model:X model:Y"), row.replace("17", "17 "),
+            format!("{row}{row}"), row.trim_end().to_owned()] {
+            assert!(parse_selected_usb(&bad, "USB_1").is_err());
+        }
     }
     fn request(stream:&mut TcpStream,expected:&str){
         stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();

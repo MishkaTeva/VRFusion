@@ -70,6 +70,15 @@ public:
         return Enter(Phase::Armed,now);
     }
 
+    // Polling the authenticated owner is not a lease renewal. Encoding can
+    // wait for the eighth startup AU's VISIBLE without discarding the owner.
+    bool LeaseCurrent(const VerifiedBinding* binding,const Scope& s,int64_t now) noexcept {
+        if(phase_==Phase::Off||phase_==Phase::Retired)return false;
+        if(binding!=owner_.get()||!intent_.Matches(s)||now<last_||now-since_>=leaseMs||!owner_->Current(intent_,decoder_))return Retire();
+        last_=now;return true;
+    }
+    bool ReadyToAdmit()const noexcept{return phase_==Phase::Visible||(phase_==Phase::Configured&&sent_<startupLimit);}
+
     // now is a local monotonic millisecond reading. AccessUnit is a local
     // admission before send, not a peer command. Ordinals count admitted AUs
     // from one, independently of dropped producer frames. Visible describes

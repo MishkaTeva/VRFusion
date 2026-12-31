@@ -49,6 +49,9 @@ class ReleasePackage(unittest.TestCase):
             file = self.repo / p
             file.parent.mkdir(parents=True, exist_ok=True)
             file.write_bytes(self.version.encode("ascii") if p == pc.VERSION_FILE else b"fixture file")
+        notices = self.repo / pc.H2_NOTICES
+        notices.parent.mkdir(parents=True, exist_ok=True)
+        notices.write_bytes(b"H2 fixture notices")
         (self.repo / pc.PAYLOAD_FILE).write_text("\n".join(self.paths) + "\n", encoding="ascii")
         manifest = self.repo / "app_src/AndroidManifest.xml"
         manifest.parent.mkdir(parents=True)
@@ -88,6 +91,19 @@ class ReleasePackage(unittest.TestCase):
                   "apk":{"file":apk.name,"sha256":pc.sha256_file(apk),**actual}}
         bundle_path=self.stage/"bundle.json"
         return apk,actual,bundle,bundle_path
+
+    def test_h2_license_notices_are_mandatory_without_changing_updater_names(self):
+        self.assertNotIn(pc.H2_NOTICES, self.paths)
+        self.assertIn("LICENSE", self.paths)
+        self.assertTrue((ROOT / pc.H2_NOTICES).is_file())
+        archive = self.build()
+        with zipfile.ZipFile(archive) as z:
+            self.assertEqual(z.read("LICENSE"), b"fixture file\n\nH2 fixture notices")
+            self.assertNotIn(pc.H2_NOTICES, z.namelist())
+        self.assertEqual((self.repo / "LICENSE").read_bytes(), b"fixture file")
+        (self.repo / pc.H2_NOTICES).unlink()
+        with self.assertRaises(FileNotFoundError):
+            pc.version_and_payload(self.repo)
 
     def test_verify_bundle_no_writes_and_cross_artifact_identity(self):
         apk,actual,bundle,bundle_path=self.bundle_fixture()

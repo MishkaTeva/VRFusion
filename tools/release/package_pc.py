@@ -24,6 +24,7 @@ import zipfile
 REPO = Path(__file__).resolve().parents[2]
 VERSION_FILE = "tools/release/version.txt"
 PAYLOAD_FILE = "tools/release/pc_payload.txt"
+H2_NOTICES = "tools/native_nvenc/H2_THIRD_PARTY_LICENSES.txt"
 BINARIES = {
     "vrfusion_ui.exe", "vrfusion_overlay.exe",
     "driver_vrfusion/bin/win64/driver_vrfusion.dll",
@@ -83,7 +84,7 @@ def version_and_payload(repo: Path) -> tuple[str, list[str]]:
              inside(repo, PAYLOAD_FILE).read_text(encoding="ascii").splitlines()]
     if len(set(p.casefold() for p in paths)) != len(paths):
         raise ValueError("duplicate payload path")
-    if not BINARIES <= set(paths) or VERSION_FILE not in paths:
+    if not BINARIES | {VERSION_FILE, "LICENSE"} <= set(paths):
         raise ValueError("incomplete PC payload")
     for p in paths:
         low = p.lower()
@@ -93,7 +94,22 @@ def version_and_payload(repo: Path) -> tuple[str, list[str]]:
             raise ValueError("forbidden release payload path")
         if p not in BINARIES | ROOT_FILES and not (p.startswith("driver_vrfusion/resources/") and p.endswith((".png", ".json", ".vrresources"))):
             raise ValueError("unexpected portable payload path")
+    # Keep the existing updater's exact payload names compatible. The notice
+    # source is mandatory, but its bytes travel in the already allowed LICENSE.
+    inside(repo, H2_NOTICES)
     return version, sorted(paths)
+
+
+def portable_bytes(repo: Path, name: str, binaries: dict[str, bytes]) -> bytes:
+    if name in BINARIES:
+        return binaries[name]
+    data = inside(repo, name).read_bytes()
+    if name == "LICENSE":
+        notices = inside(repo, H2_NOTICES).read_bytes()
+        if not notices:
+            raise ValueError("empty H2 third-party notices")
+        return data.rstrip(b"\r\n") + b"\n\n" + notices
+    return data
 
 
 def unique_pairs(items):
@@ -491,7 +507,7 @@ def verify_existing_pc_archive(repo: Path, stage_manifest: Path, archive: Path,
         binaries = artifact_bytes(stage_manifest)
         expected = {}
         for name in names:
-            data = binaries[name] if name in BINARIES else inside(repo, name).read_bytes()
+            data = portable_bytes(repo, name, binaries)
             expected[name] = (len(data), hashlib.sha256(data).hexdigest())
         return version, expected
 
@@ -543,7 +559,7 @@ def package(repo: Path, stage_manifest: Path, output_dir: Path, tag: str) -> Pat
         with zipfile.ZipFile(temporary, "w", compression=zipfile.ZIP_DEFLATED,
                              compresslevel=9, allowZip64=True) as z:
             for name in paths:
-                data = binaries[name] if name in BINARIES else inside(repo, name).read_bytes()
+                data = portable_bytes(repo, name, binaries)
                 expected[name] = (len(data), hashlib.sha256(data).hexdigest())
                 info = zipfile.ZipInfo(name, (1980, 1, 1, 0, 0, 0))
                 info.create_system = 3

@@ -22,6 +22,7 @@ use std::time::{Duration, Instant};
 
 mod adb_auto;
 mod adb_client;
+mod h2_preview;
 mod audio_ui;
 mod lan_discovery;
 mod text;
@@ -1163,6 +1164,7 @@ struct VRFusionApp {
     lan_idle_key: Option<phone_hdr::PhoneKey>,
     lan_next_probe_at: Option<Instant>,
     video_details_open: bool,
+    h2_preview: h2_preview::Preview,
     audio_preferences: audio_ui::Preferences,
     mic_runtime_key: Option<phone_hdr::PhoneKey>,
     audio_endpoints: Vec<audio_ui::Endpoint>,
@@ -1339,6 +1341,7 @@ impl VRFusionApp {
             lan_idle_key: None,
             lan_next_probe_at: None,
             video_details_open: false,
+            h2_preview: Default::default(),
             audio_preferences,
             mic_runtime_key: None,
             audio_endpoints: Vec::new(),
@@ -3205,6 +3208,7 @@ impl VRFusionApp {
 
 impl Drop for VRFusionApp {
     fn drop(&mut self) {
+        self.h2_preview.cancel();
         self.retire_audio_clock();
         self.historical_audit.clear(false);
         self.cancel_stick();
@@ -3538,8 +3542,9 @@ impl VRFusionApp {
         if closing||self.preview { self.diagnostic_history.set_enabled(false,now); self.local_port_probe.suppress(); self.firewall_probe.suppress(); self.usb_topology_probe.suppress(); }
         if closing||self.preview||self.tab!=Tab::Controller||!ctx.input(|i|i.focused){self.cancel_stick();}
         if closing||self.preview||self.tab!=Tab::Kinect||!ctx.input(|i|i.focused){self.fbt_desktop.cancel();}
-        if closing { self.revoke_optics(); }
+        if closing { self.h2_preview.cancel(); self.revoke_optics(); }
         if self.close_after.is_some_and(|deadline| now >= deadline) {
+            self.h2_preview.cancel();
             self.local_port_probe.suppress();
             self.firewall_probe.suppress();
             self.usb_topology_probe.suppress();
@@ -3765,7 +3770,14 @@ impl VRFusionApp {
             // staging directory can be cleaned. No session can start meanwhile.
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         }
-        let update_session_active=target_locked||st.driver_ok||st.overlay_ok;
+        let h2_route = (!self.preview && !closing && !update_busy && !target_locked
+            && self.tab==Tab::Optics && !st.lan_selection && !st.driver_binding_fault
+            && st.driver_binding_revision != u64::MAX
+            && crate::valid_usb_serial(&st.adb_target)
+            && matches!(&adb_status, AdbStatus::Connected{endpoint,..} if endpoint==&st.adb_target))
+            .then(|| h2_preview::Route { serial:st.adb_target.clone(), revision:st.driver_binding_revision });
+        self.h2_preview.reconcile(h2_route.as_ref());
+        let update_session_active=target_locked||st.driver_ok||st.overlay_ok||self.h2_preview.busy();
         let release=self.update_probe.available().cloned();
 
         egui::TopBottomPanel::top("top_bar")
@@ -3847,7 +3859,7 @@ impl VRFusionApp {
                 let destination = start_destination(&st);
                 // The top-bar click can start an update earlier in this same frame.
                 let update_in_progress=update_busy||self.update_probe.installing();
-                let can_start = !self.preview && !update_in_progress && !any_pending && !target_locked && destination.is_some() && selected_mode_available && selected_bitrate_valid;
+                let can_start = !self.preview && !update_in_progress && !any_pending && !self.h2_preview.busy() && !target_locked && destination.is_some() && selected_mode_available && selected_bitrate_valid;
                 let start_btn = egui::Button::new(egui::RichText::new(Text::StartVR.get(en)).strong().color(egui::Color32::from_rgb(10, 30, 30)))
                     .fill(Self::ACCENT)
                     .rounding(8.0)
@@ -3888,14 +3900,19 @@ impl VRFusionApp {
                     update_launched,update_session_active);
                 let stop_tip=if update_launched&&!update_session_active {Text::UpdateDownloading} else {Text::SteamVRStaysOpen};
                 if update_tooltip(ui.add_enabled(can_stop,stop_btn),stop_tip.get(en)).clicked() {
-                    self.retire_audio_clock();
-                    self.cancel_stick();
-                    self.revoke_optics();
-                    self.clear_start_save(); // explicit Stop cancels unsent Start and its old result
-                    self.session_outcome = None;
-                    self.diagnostic_history.reset_scope(Instant::now());
-                    self.owned_stages=None;self.owned_decoder=None;
-                    self.stopping = Some(session_control::run(PathBuf::from(&self.root_dir), Operation::Stop, None, None));
+                    if self.h2_preview.busy() {
+                        // H2 owns only its child and pipe, never the ordinary launcher.
+                        self.h2_preview.cancel();
+                    } else {
+                        self.retire_audio_clock();
+                        self.cancel_stick();
+                        self.revoke_optics();
+                        self.clear_start_save(); // explicit Stop cancels unsent Start and its old result
+                        self.session_outcome = None;
+                        self.diagnostic_history.reset_scope(Instant::now());
+                        self.owned_stages=None;self.owned_decoder=None;
+                        self.stopping = Some(session_control::run(PathBuf::from(&self.root_dir), Operation::Stop, None, None));
+                    }
                 }
                 let (session, color) = self.session_status(en);
                 let response = ui.label(egui::RichText::new(session).color(color).size(14.0));
@@ -4623,6 +4640,9 @@ impl VRFusionApp {
                             }
                             if st.video_codec=="hevc_hdr10plus" { Self::help(ui,Text::VideoHdr10PlusRateCompact.get(en)); }
 
+                            ui.separator();
+                            self.h2_preview.ui(ui,en,Path::new(&self.root_dir),
+                                h2_route.clone().filter(|_| self.tab==Tab::Optics && !self.update_probe.installing()));
                             ui.separator();
                             let disclosure=if self.video_details_open { "▾" } else { "▸" };
                             if Self::choice(ui, self.video_details_open,format!("{disclosure}  {}",Text::VideoCodecHdrDetails.get(en))).clicked() {
@@ -7555,6 +7575,7 @@ mod tests {
             lan_idle_key: None,
             lan_next_probe_at: None,
             video_details_open: false,
+            h2_preview: Default::default(),
             audio_preferences: audio_ui::Preferences::default(),
             mic_runtime_key: None,
             audio_endpoints: Vec::new(),

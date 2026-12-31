@@ -12,6 +12,10 @@ From the installed Visual Studio x64 Developer PowerShell:
 .\tools\native_nvenc\build.ps1 -OutputDir "$env:TEMP\vrfusion-native-new-build"
 ```
 
+For the explicit experimental H2 Control Center test, add `-EnableH2Preview`.
+This builds the pinned static Rust TLS library, checks the exact third-party
+notices, and stages the candidate and notices. Normal streaming stays unchanged.
+
 The script verifies the vendored NVIDIA header SHA256, builds the executable and
 runs pure epoch/access-unit tests and actual Windows named-mapping wait tests
 (1.2-second delayed creation, stopped-generation recreation, duplicate-owner and

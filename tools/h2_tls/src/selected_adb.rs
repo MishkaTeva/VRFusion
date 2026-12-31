@@ -1,11 +1,15 @@
 //! Selected USB H2 preparation, independent of the launcher. No daemon startup,
 //! command runner, serial fallback, saved trust or TLS authentication here.
 use crate::{public_pin, Identity};
+#[cfg(any(windows, test))]
+use crate::{video_scope::VideoScope, Client, OFFER_TTL};
 use rustls::{pki_types::CertificateDer, server::ParsedCertificate};
 #[cfg(any(windows, test))]
 use std::{
+    cell::Cell,
     io::{self, Read, Write},
-    net::{Ipv4Addr, SocketAddr, TcpStream},
+    net::{Ipv4Addr, Shutdown, SocketAddr, TcpStream},
+    rc::Rc,
     thread,
     time::{Duration, Instant},
 };
@@ -63,6 +67,26 @@ pub fn phone_leaf(stdout: &[u8]) -> Option<(Vec<u8>, [u8; 32])> {
     Some((bytes, digest))
 }
 
+/// A separate local video gesture returns only the public ephemeral port.
+/// Reject unknown/duplicate fields, noncanonical numbers and extra lines.
+pub fn loopback_port(stdout: &[u8]) -> Option<u16> {
+    if stdout.len() > 64 {
+        return None;
+    }
+    let s = std::str::from_utf8(stdout).ok()?;
+    let s = s
+        .strip_suffix("\r\n")
+        .or_else(|| s.strip_suffix('\n'))
+        .unwrap_or(s);
+    let n = s
+        .strip_prefix("Result: Bundle[{loopback_port=")?
+        .strip_suffix("}]")?;
+    if n.is_empty() || n.len() > 5 || n.starts_with('0') || !n.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    n.parse::<u16>().ok().filter(|n| *n > 0)
+}
+
 pub fn valid_serial(serial: &str) -> bool {
     (1..=128).contains(&serial.len())
         && serial.as_bytes()[0].is_ascii_alphanumeric()
@@ -84,7 +108,7 @@ pub struct Selection<'a> {
 
 #[cfg(any(windows, test))]
 impl Selection<'_> {
-    fn valid(self) -> bool {
+    pub(crate) fn valid(self) -> bool {
         valid_serial(self.serial)
             && self.selection_epoch != 0
             && self.daemon_epoch != 0
@@ -137,11 +161,53 @@ impl Selection<'_> {
 
 /// Provisional only. Recheck the lease at handoff and require the TLS peer
 /// to prove possession of this key before trusting or persisting anything.
-pub struct Candidate<'a> {
-    pub selected: Selection<'a>,
-    pub pc: Identity,
-    pub phone_der: Vec<u8>,
-    pub phone_pin: [u8; 32],
+#[derive(Clone, PartialEq, Eq)]
+pub struct OwnedSelection {
+    serial: String,
+    usb_path: String,
+    transport_id: u64,
+    selection_epoch: u64,
+    daemon_epoch: u64,
+}
+impl OwnedSelection {
+    pub fn from_selection(s: Selection<'_>) -> Self {
+        Self {
+            serial: s.serial.to_owned(),
+            usb_path: s.usb_path.to_owned(),
+            transport_id: s.transport_id,
+            selection_epoch: s.selection_epoch,
+            daemon_epoch: s.daemon_epoch,
+        }
+    }
+    pub fn view(&self) -> Selection<'_> {
+        Selection {
+            serial: &self.serial,
+            usb_path: &self.usb_path,
+            transport_id: self.transport_id,
+            selection_epoch: self.selection_epoch,
+            daemon_epoch: self.daemon_epoch,
+        }
+    }
+}
+pub struct Candidate {
+    selected: OwnedSelection,
+    pc: Identity,
+    phone_der: Vec<u8>,
+    phone_pin: [u8; 32],
+}
+impl Candidate {
+    pub fn selection(&self) -> Selection<'_> {
+        self.selected.view()
+    }
+    pub fn public_pc_pin(&self) -> [u8; 32] {
+        self.pc.pin()
+    }
+    pub fn public_phone_pin(&self) -> [u8; 32] {
+        self.phone_pin
+    }
+    pub fn public_phone_der(&self) -> &[u8] {
+        &self.phone_der
+    }
 }
 
 #[cfg(any(windows, test))]
@@ -289,7 +355,7 @@ pub fn prepare_selected_windows<'a>(
     daemon: &crate::windows_adb_owner::DaemonOwner,
     current: impl Fn() -> Option<Selection<'a>>,
     budget: Duration,
-) -> Option<Candidate<'a>> {
+) -> Option<Candidate> {
     if [
         "ADB_SERVER_SOCKET",
         "ANDROID_ADB_SERVER_ADDRESS",
@@ -329,7 +395,7 @@ fn prepare_on<'a>(
     selected: Selection<'a>,
     current: impl Fn(Option<&TcpStream>) -> Option<Selection<'a>>,
     budget: Duration,
-) -> Option<Candidate<'a>> {
+) -> Option<Candidate> {
     prepare_bound(port, pc, selected, current, |_| true, budget)
 }
 
@@ -341,7 +407,7 @@ fn prepare_bound<'a>(
     current: impl Fn(Option<&TcpStream>) -> Option<Selection<'a>>,
     attest: impl Fn(&TcpStream) -> bool,
     budget: Duration,
-) -> Option<Candidate<'a>> {
+) -> Option<Candidate> {
     let until = Instant::now() + budget.min(Duration::from_secs(5));
     if !selected.valid() {
         return None;
@@ -370,10 +436,317 @@ fn prepare_bound<'a>(
     }
     attempt.remaining(Some(&socket))?;
     Some(Candidate {
-        selected,
+        selected: OwnedSelection::from_selection(selected),
         pc,
         phone_der,
         phone_pin,
+    })
+}
+
+#[cfg(any(windows, test))]
+struct VideoLife<'a> {
+    owner: Box<dyn Fn() -> bool + 'a>,
+    hard: Instant,
+    window: Cell<Instant>,
+    retired: Cell<bool>,
+    poll: Cell<bool>,
+}
+#[cfg(any(windows, test))]
+impl VideoLife<'_> {
+    fn remaining(&self) -> Option<Duration> {
+        if self.retired.get() {
+            return None;
+        }
+        let left = self
+            .window
+            .get()
+            .min(self.hard)
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero());
+        if left.is_none() || !(self.owner)() {
+            self.retired.set(true);
+            return None;
+        }
+        left
+    }
+    fn begin_window(&self, budget: Duration) -> bool {
+        if self.remaining().is_none() || budget.is_zero() {
+            self.retired.set(true);
+            return false;
+        }
+        self.window
+            .set((Instant::now() + budget.min(Duration::from_secs(1))).min(self.hard));
+        true
+    }
+}
+#[cfg(any(windows, test))]
+struct AdbVideoIo<'a> {
+    socket: TcpStream,
+    life: Rc<VideoLife<'a>>,
+}
+#[cfg(any(windows, test))]
+impl AdbVideoIo<'_> {
+    fn transfer(&self, mut op: impl FnMut(&TcpStream) -> io::Result<usize>) -> io::Result<usize> {
+        loop {
+            let left = self.life.remaining().ok_or_else(crate::failure)?;
+            match op(&self.socket) {
+                Ok(n) if self.life.remaining().is_some() => return Ok(n),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock && self.life.poll.get() => {
+                    return Err(e)
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    thread::sleep(left.min(Duration::from_millis(3)))
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                _ => {
+                    self.life.retired.set(true);
+                    return Err(crate::failure());
+                }
+            }
+        }
+    }
+}
+#[cfg(any(windows, test))]
+impl Read for AdbVideoIo<'_> {
+    fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
+        self.transfer(|mut s| s.read(b))
+    }
+}
+#[cfg(any(windows, test))]
+impl Write for AdbVideoIo<'_> {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        self.transfer(|mut s| s.write(b))
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.life.remaining().map(|_| ()).ok_or_else(crate::failure)
+    }
+}
+#[cfg(any(windows, test))]
+impl Drop for AdbVideoIo<'_> {
+    fn drop(&mut self) {
+        let _ = self.socket.shutdown(Shutdown::Both);
+    }
+}
+
+/// Authenticated direct ADB device-local TCP stream, with one public scope
+/// and challenge. Keep all accesses on the owning thread; the current lease
+/// and absolute per-record I/O deadline are enforced even during TLS I/O.
+#[cfg(any(windows, test))]
+pub struct SelectedVideo<'a> {
+    channel: Client<AdbVideoIo<'a>, Box<dyn Fn() -> bool + 'a>>,
+    life: Rc<VideoLife<'a>>,
+    scope: VideoScope,
+    challenge: [u8; 16],
+}
+#[cfg(any(windows, test))]
+impl SelectedVideo<'_> {
+    pub fn scope(&self) -> VideoScope {
+        self.scope
+    }
+    pub fn challenge(&self) -> [u8; 16] {
+        self.challenge
+    }
+    pub fn offer_record(&self) -> String {
+        self.scope.offer(self.challenge).expect("validated scope")
+    }
+    /// Begin one bounded complete control record/AU transaction. No extension
+    /// of an expired window or of the fixed 30-second test lifetime.
+    pub fn begin_io_window(&mut self, budget: Duration) -> bool {
+        if !self.channel.is_current() || !self.life.begin_window(budget) {
+            self.channel.retire();
+            return false;
+        }
+        true
+    }
+    pub fn is_current(&mut self) -> bool {
+        self.channel.is_current()
+    }
+    /// Nonblocking peek at authenticated plaintext. A partial TLS record
+    /// stays inside the same Rustls session; no application ACK is invented.
+    pub fn poll_read(&mut self, b: &mut [u8]) -> io::Result<Option<usize>> {
+        self.life.poll.set(true);
+        let result = self.channel.poll_read(b);
+        self.life.poll.set(false);
+        result
+    }
+    pub fn retire(&mut self) {
+        self.life.retired.set(true);
+        self.channel.retire();
+    }
+}
+#[cfg(any(windows, test))]
+impl Read for SelectedVideo<'_> {
+    fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
+        self.channel.read(b)
+    }
+}
+#[cfg(any(windows, test))]
+impl Write for SelectedVideo<'_> {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        self.channel.write(b)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.channel.flush()
+    }
+}
+
+#[cfg(windows)]
+pub fn open_selected_video_windows<'a>(
+    candidate: Candidate,
+    scope: VideoScope,
+    daemon: &'a crate::windows_adb_owner::DaemonOwner,
+    current: impl Fn() -> Option<Selection<'a>> + 'a,
+    scope_current: impl Fn() -> bool + 'a,
+    budget: Duration,
+) -> Option<SelectedVideo<'a>> {
+    if [
+        "ADB_SERVER_SOCKET",
+        "ANDROID_ADB_SERVER_ADDRESS",
+        "ANDROID_ADB_SERVER_PORT",
+        "ADB_SERVER_PORT",
+    ]
+    .iter()
+    .any(|name| std::env::var_os(name).is_some())
+    {
+        return None;
+    }
+    let selected = candidate.selected.clone();
+    let epoch = selected.daemon_epoch;
+    if daemon.verify(None)? != epoch || current()? != selected.view() || !scope_current() {
+        return None;
+    }
+    open_video_bound(
+        5037,
+        candidate,
+        scope,
+        Box::new(move || {
+            daemon.liveness_epoch() == Some(epoch)
+                && current() == Some(selected.view())
+                && scope_current()
+        }),
+        |socket| daemon.verify(Some(socket)) == Some(epoch),
+        || daemon.verify(None) == Some(epoch),
+        budget,
+    )
+}
+
+/// Same owned Windows route, suitable for a native opaque handle that must
+/// not borrow its own strings or process object. The callback must enforce
+/// the precise selected-device generation and source scope throughout.
+#[cfg(windows)]
+pub(crate) fn open_selected_video_owned_windows(
+    candidate: Candidate,
+    scope: VideoScope,
+    daemon: Rc<crate::windows_adb_owner::DaemonOwner>,
+    current: Rc<dyn Fn() -> bool>,
+    budget: Duration,
+) -> Option<SelectedVideo<'static>> {
+    if [
+        "ADB_SERVER_SOCKET",
+        "ANDROID_ADB_SERVER_ADDRESS",
+        "ANDROID_ADB_SERVER_PORT",
+        "ADB_SERVER_PORT",
+    ]
+    .iter()
+    .any(|name| std::env::var_os(name).is_some())
+    {
+        return None;
+    }
+    let epoch = candidate.selection().daemon_epoch;
+    if daemon.verify(None)? != epoch || !current() {
+        return None;
+    }
+    let held = daemon.clone();
+    open_video_bound(
+        5037,
+        candidate,
+        scope,
+        Box::new(move || held.liveness_epoch() == Some(epoch) && current()),
+        |socket| daemon.verify(Some(socket)) == Some(epoch),
+        || daemon.verify(None) == Some(epoch),
+        budget,
+    )
+}
+
+#[cfg(any(windows, test))]
+fn open_video_bound<'a>(
+    port: u16,
+    candidate: Candidate,
+    scope: VideoScope,
+    owner: Box<dyn Fn() -> bool + 'a>,
+    attest: impl Fn(&TcpStream) -> bool,
+    final_owner: impl Fn() -> bool,
+    budget: Duration,
+) -> Option<SelectedVideo<'a>> {
+    use ring::rand::{SecureRandom, SystemRandom};
+    if !scope.valid()
+        || !candidate.selected.view().valid()
+        || candidate.pc.born.elapsed() >= OFFER_TTL
+        || budget.is_zero()
+        || !owner()
+    {
+        return None;
+    }
+    let mut challenge = [0u8; 16];
+    SystemRandom::new().fill(&mut challenge).ok()?;
+    let arg = scope.provision_argument(candidate.pc.pin(), challenge)?;
+    let now = Instant::now();
+    let until = now + budget.min(Duration::from_secs(5));
+    let selected = candidate.selected.view();
+    let life = Rc::new(VideoLife {
+        owner,
+        hard: now + Duration::from_secs(30),
+        window: Cell::new(until),
+        retired: Cell::new(false),
+        poll: Cell::new(false),
+    });
+    let socket = {
+        let attempt = Attempt {
+            selected,
+            current: |_: Option<&TcpStream>| life.remaining().map(|_| selected),
+            attest,
+            until,
+        };
+        attempt.verify_list(port)?;
+        let shell = attempt.connect(port)?;
+        let transport = format!("host:transport-id:{}", selected.transport_id);
+        attempt.request(&shell, &transport)?;
+        let service=format!("shell,v2,raw:content call --uri content://com.vrfusion.tracker.h2pairing --method open_h2_v1 --arg {arg}");
+        attempt.request(&shell, &service)?;
+        let phone_port = loopback_port(&attempt.stdout(&shell)?)?;
+        drop(shell);
+        let stream = attempt.connect(port)?;
+        attempt.request(&stream, &transport)?;
+        // AOSP local service tcp:<port>: phone localhost only. No forwarding
+        // rule, persistent listener, alternate hostname, or serial fallback.
+        attempt.request(&stream, &format!("tcp:{phone_port}"))?;
+        attempt.remaining(Some(&stream))?;
+        stream
+    };
+    if !final_owner() || life.remaining().is_none() {
+        return None;
+    }
+    let io = AdbVideoIo {
+        socket,
+        life: life.clone(),
+    };
+    let check = life.clone();
+    let channel = Client::open(
+        candidate.pc,
+        &candidate.phone_der,
+        candidate.phone_pin,
+        io,
+        Box::new(move || check.remaining().is_some()) as Box<dyn Fn() -> bool + 'a>,
+    )
+    .ok()?;
+    if !life.begin_window(Duration::from_secs(1)) {
+        return None;
+    }
+    Some(SelectedVideo {
+        channel,
+        life,
+        scope,
+        challenge,
     })
 }
 
@@ -396,6 +769,43 @@ mod tests {
         "Demo_A-1               device usb:1-4.2 product:test model:X device:Y transport_id:17\n";
     const LIMIT: Duration = Duration::from_secs(3);
     const EXIT: &[u8] = &[3, 1, 0, 0, 0, 0];
+
+    const VIDEO_SCOPE: VideoScope = VideoScope {
+        attempt: 7,
+        revision: 8,
+        generation: u64::MAX - 2,
+        epoch: 9,
+        codec: 1,
+        width: 1600,
+        height: 800,
+        fps_milli: 60000,
+    };
+
+    fn read_service(s: &mut TcpStream) -> String {
+        let mut size = [0; 4];
+        s.read_exact(&mut size).unwrap();
+        let n = usize::from_str_radix(std::str::from_utf8(&size).unwrap(), 16).unwrap();
+        assert!((1..=1024).contains(&n));
+        let mut b = vec![0; n];
+        s.read_exact(&mut b).unwrap();
+        String::from_utf8(b).unwrap()
+    }
+
+    fn scope_request(stream: &mut TcpStream, pin: [u8; 32]) -> [u8; 16] {
+        expect(stream, "host:transport-id:17");
+        stream.write_all(b"OKAY").unwrap();
+        let service = read_service(stream);
+        let arg=service.strip_prefix("shell,v2,raw:content call --uri content://com.vrfusion.tracker.h2pairing --method open_h2_v1 --arg ").unwrap();
+        let c = arg.split(':').nth(1).unwrap();
+        assert_eq!(c.len(), 32);
+        let mut challenge = [0; 16];
+        for i in 0..16 {
+            challenge[i] = u8::from_str_radix(&c[i * 2..i * 2 + 2], 16).unwrap();
+        }
+        assert_eq!(arg, VIDEO_SCOPE.provision_argument(pin, challenge).unwrap());
+        stream.write_all(b"OKAY").unwrap();
+        challenge
+    }
 
     fn accept(listener: &TcpListener) -> TcpStream {
         let start = Instant::now();
@@ -472,7 +882,7 @@ mod tests {
     fn run(
         budget: Duration,
         server: impl FnOnce(&TcpListener, &AtomicU8, &str, &[u8]) + Send,
-    ) -> Option<Candidate<'static>> {
+    ) -> Option<Candidate> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         listener.set_nonblocking(true).unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -516,7 +926,7 @@ mod tests {
                 "unexpected extra connection"
             );
             if let Some(c) = &result {
-                assert!(c.selected == ROUTE);
+                assert!(c.selected.view() == ROUTE);
                 assert_eq!(c.pc.public_der(), public);
             }
             result
@@ -639,6 +1049,146 @@ mod tests {
             )
             .is_none());
             server.join().unwrap();
+            assert_eq!(
+                listener.accept().unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+        });
+    }
+
+    #[test]
+    fn strict_video_port_reply() {
+        assert_eq!(
+            loopback_port(b"Result: Bundle[{loopback_port=65535}]\r\n"),
+            Some(65535)
+        );
+        for bad in [
+            "Result: Bundle[{loopback_port=0}]",
+            "Result: Bundle[{loopback_port=0655}]",
+            "Result: Bundle[{loopback_port=65536}]",
+            "Result: Bundle[{loopback_port=-1}]",
+            "Result: Bundle[{loopback_port=12, extra=4}]",
+            "Result: Bundle[{loopback_port=12, loopback_port=12}]",
+            "Result: Bundle[{loopback_port=12}]\n\n",
+            "Result: Bundle[{loopback_port=12}] ",
+            "Result: null",
+        ] {
+            assert_eq!(loopback_port(bad.as_bytes()), None);
+        }
+    }
+
+    #[test]
+    fn selected_direct_video_real_mutual_tls() {
+        use crate::{provider, RootCertStore, StreamOwned};
+        use rustls::{
+            server::WebPkiClientVerifier, sign::SingleCertAndKey, ServerConfig, ServerConnection,
+        };
+        use std::{
+            cell::Cell,
+            sync::{atomic::AtomicBool, Arc},
+        };
+        let pc = Identity::new().unwrap();
+        let phone = Identity::create(true).unwrap();
+        let pin = pc.pin();
+        let mut roots = RootCertStore::empty();
+        roots.add(pc.key.cert[0].clone()).unwrap();
+        let p = Arc::new(provider());
+        let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), p.clone())
+            .build()
+            .unwrap();
+        let config = Arc::new(
+            ServerConfig::builder_with_provider(p)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_client_cert_verifier(verifier)
+                .with_cert_resolver(Arc::new(SingleCertAndKey::from(phone.key.clone()))),
+        );
+        let public_reply = bundle(phone.public_der());
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let live = Arc::new(AtomicBool::new(true));
+        let reply_allowed = AtomicBool::new(false);
+        let attestations = Cell::new(0);
+        thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                let mut first = shell(&listener, &hex(&pin));
+                first
+                    .write_all(
+                        &[b"OKAY".as_slice(), &frame(public_reply.as_bytes()), EXIT].concat(),
+                    )
+                    .unwrap();
+                drop(first);
+                listing(&listener, format!("OKAY{:04X}{ROW}", ROW.len()).as_bytes());
+                let mut provision = accept(&listener);
+                let challenge = scope_request(&mut provision, pin);
+                provision
+                    .write_all(
+                        &[&frame(b"Result: Bundle[{loopback_port=45777}]\n")[..], EXIT].concat(),
+                    )
+                    .unwrap();
+                drop(provision);
+                let mut raw = accept(&listener);
+                expect(&mut raw, "host:transport-id:17");
+                raw.write_all(b"OKAY").unwrap();
+                expect(&mut raw, "tcp:45777");
+                raw.write_all(b"OKAY").unwrap();
+                let mut tls = StreamOwned::new(ServerConnection::new(config).unwrap(), raw);
+                let offer = VIDEO_SCOPE.offer(challenge).unwrap();
+                let mut b = vec![0; offer.len()];
+                tls.read_exact(&mut b).unwrap();
+                assert_eq!(b, offer.as_bytes());
+                let until = Instant::now() + LIMIT;
+                while !reply_allowed.load(SeqCst) {
+                    assert!(Instant::now() < until);
+                    thread::sleep(Duration::from_millis(1));
+                }
+                tls.write_all(b"ready").unwrap();
+                tls.flush().unwrap();
+            });
+            let candidate = prepare_bound(
+                port,
+                pc,
+                ROUTE,
+                |_| Some(ROUTE),
+                |_| {
+                    attestations.set(attestations.get() + 1);
+                    true
+                },
+                LIMIT,
+            )
+            .unwrap();
+            let check = live.clone();
+            let mut video = open_video_bound(
+                port,
+                candidate,
+                VIDEO_SCOPE,
+                Box::new(move || check.load(SeqCst)),
+                |_| {
+                    attestations.set(attestations.get() + 1);
+                    true
+                },
+                || true,
+                LIMIT,
+            )
+            .unwrap();
+            assert_eq!(attestations.get(), 5);
+            assert!(video.scope() == VIDEO_SCOPE && video.is_current());
+            let offer = video.offer_record();
+            video.write_all(offer.as_bytes()).unwrap();
+            video.flush().unwrap();
+            let mut b = [0; 5];
+            let poll_started = Instant::now();
+            assert_eq!(video.poll_read(&mut b).unwrap(), None);
+            assert!(poll_started.elapsed() < Duration::from_millis(250) && video.is_current());
+            reply_allowed.store(true, SeqCst);
+            video.read_exact(&mut b).unwrap();
+            assert_eq!(&b, b"ready");
+            live.store(false, SeqCst);
+            assert!(!video.is_current());
+            live.store(true, SeqCst);
+            assert!(!video.is_current());
+            worker.join().unwrap();
             assert_eq!(
                 listener.accept().unwrap_err().kind(),
                 io::ErrorKind::WouldBlock

@@ -28,6 +28,11 @@
 #endif
 #include "stereo_downscale_session.h"
 #include "stereo_downscale_gpu.h"
+#ifdef VRFUSION_H2_SELECTED_ADB
+#include "h2_selected_transport.h"
+#include "h2_preview_pipe.h"
+#include <bcrypt.h>
+#endif
 #include <memory>
 #include <algorithm>
 #include <array>
@@ -71,6 +76,12 @@ static LONG64 ticks(){LARGE_INTEGER t{};QueryPerformanceCounter(&t);return t.Qua
 struct Args{std::wstring host,stopFile,codec=L"hevc",hdr=L"off";int port=6004,bitrate=50,seconds=0;double fps=120;
  // Trusted in-process selection only. No CLI flag may manufacture a peer ACK.
  vrfusion_native::downscale::Selection downscale{};
+#ifdef VRFUSION_H2_SELECTED_ADB
+ // Only the in-process explicit selected-route coordinator may transfer an
+ // authenticated test transport; parse() cannot construct it from CLI flags.
+ std::unique_ptr<vrfusion_native::h2::SelectedSenderTransport> selectedH2;
+ unsigned h2PreviewEye=0;
+#endif
 #ifdef VRFUSION_TEST_RECONFIGURE
  int testBitrate=0;
 #endif
@@ -79,6 +90,9 @@ struct Args{std::wstring host,stopFile,codec=L"hevc",hdr=L"off";int port=6004,bi
 #endif
 };
 static Args parse(int argc,wchar_t**argv){Args a;for(int i=1;i<argc;i+=2){if(i+1==argc)throw std::invalid_argument("missing value");std::wstring k=argv[i],v=argv[i+1];size_t pos=0;
+#ifdef VRFUSION_H2_SELECTED_ADB
+    if(k==L"--h2-selected-preview-eye"){if(a.h2PreviewEye)throw std::invalid_argument("duplicate H2 preview");const auto eye=std::stoul(v,&pos);if(pos!=v.size()||eye<540||eye>=1080||(eye&1))throw std::invalid_argument("H2 preview eye");a.h2PreviewEye=static_cast<unsigned>(eye);continue;}
+#endif
 #ifdef VRFUSION_TEST_RECONFIGURE
     if(k==L"--test-reconfigure-bitrate"){if(a.testBitrate)throw std::invalid_argument("duplicate test bitrate");a.testBitrate=std::stoi(v,&pos);if(pos!=v.size()||a.testBitrate<5||a.testBitrate>150)throw std::invalid_argument("test bitrate");continue;}
 #endif
@@ -86,12 +100,19 @@ static Args parse(int argc,wchar_t**argv){Args a;for(int i=1;i<argc;i+=2){if(i+1
     if(k==L"--test-downscale-eye"){if(a.testDownscaleEye||v!=L"720")throw std::invalid_argument("test downscale eye must be 720");a.testDownscaleEye=720;continue;}
 #endif
     if(k==L"--host")a.host=v;else if(k==L"--codec")a.codec=v;else if(k==L"--hdr")a.hdr=v;else if(k==L"--stop-file")a.stopFile=v;else if(k==L"--port"){a.port=std::stoi(v,&pos);if(pos!=v.size())throw std::invalid_argument("port");}else if(k==L"--bitrate"){a.bitrate=std::stoi(v,&pos);if(pos!=v.size())throw std::invalid_argument("bitrate");}else if(k==L"--seconds"){a.seconds=std::stoi(v,&pos);if(pos!=v.size())throw std::invalid_argument("seconds");}else if(k==L"--fps"){a.fps=std::stod(v,&pos);if(pos!=v.size())throw std::invalid_argument("fps");}else throw std::invalid_argument("unknown argument");}
-    if((a.codec!=L"hevc"&&a.codec!=L"h264")||(a.hdr!=L"off"&&a.hdr!=L"sdr10"&&a.hdr!=L"hdr10"&&a.hdr!=L"hlg"&&a.hdr!=L"hdr10plus"&&a.hdr!=L"dovi_p81")||(a.hdr!=L"off"&&a.codec!=L"hevc")||a.host.empty()||a.stopFile.empty()||a.port!=6004||a.seconds<0||a.seconds>120||(a.seconds>0&&a.seconds<5)||!std::isfinite(a.fps)||a.fps<1||a.fps>120||(a.bitrate!=0&&(a.bitrate<5||a.bitrate>150)))throw std::invalid_argument("invalid codec/host/stop-file/port/rate/duration");if(a.hdr==L"dovi_p81")vrfusion_native::DoviP81Config(a.fps,a.bitrate);
+    bool ownedStop=!a.stopFile.empty();
+#ifdef VRFUSION_H2_SELECTED_ADB
+    ownedStop=ownedStop||a.h2PreviewEye!=0; // the owned inherited pipe is an explicit stop fence
+#endif
+    if((a.codec!=L"hevc"&&a.codec!=L"h264")||(a.hdr!=L"off"&&a.hdr!=L"sdr10"&&a.hdr!=L"hdr10"&&a.hdr!=L"hlg"&&a.hdr!=L"hdr10plus"&&a.hdr!=L"dovi_p81")||(a.hdr!=L"off"&&a.codec!=L"hevc")||a.host.empty()||!ownedStop||a.port!=6004||a.seconds<0||a.seconds>120||(a.seconds>0&&a.seconds<5)||!std::isfinite(a.fps)||a.fps<1||a.fps>120||(a.bitrate!=0&&(a.bitrate<5||a.bitrate>150)))throw std::invalid_argument("invalid codec/host/stop-file/port/rate/duration");if(a.hdr==L"dovi_p81")vrfusion_native::DoviP81Config(a.fps,a.bitrate);
 #ifdef VRFUSION_TEST_RECONFIGURE
     if(a.testBitrate&&(a.host!=L"127.0.0.1"||a.hdr!=L"off"||a.bitrate==0||a.bitrate==a.testBitrate||a.seconds!=5||a.fps!=60.))throw std::invalid_argument("reconfigure fixture requires local SDR CBR, 60fps, 5s, distinct bitrate");
 #endif
 #ifdef VRFUSION_TEST_DOWNSCALE
     if(a.testDownscaleEye&&(a.host!=L"127.0.0.1"||a.hdr!=L"off"||a.bitrate==0||a.seconds!=5||(a.fps!=60.&&a.fps!=90.&&a.fps!=120.)))throw std::invalid_argument("downscale fixture requires local SDR CBR, 60/90/120fps, 5s");
+#endif
+#ifdef VRFUSION_H2_SELECTED_ADB
+    if(a.h2PreviewEye&&(a.host!=L"127.0.0.1"||a.hdr!=L"off"||a.bitrate==0||a.seconds<5||a.seconds>25))throw std::invalid_argument("H2 explicit preview requires local SDR CBR and 5–25s");
 #endif
     return a;}
 // Keep the launcher recovery category stable while reporting the actual Winsock
@@ -128,6 +149,54 @@ struct Consumer{
  bool testIssued=false,testPending=false;uint64_t testBefore=0;
 #endif
  std::optional<vrfusion_native::downscale::ScaleSession> scale;
+#ifdef VRFUSION_H2_SELECTED_ADB
+ std::unique_ptr<vrfusion_native::h2::SenderSession> selectedSender;
+ bool selectedVisibleReported=false;
+ struct PreviewOwner{
+  Consumer* consumer;std::shared_ptr<vrfusion_native::h2::PreviewPipe> pipe;vrfusion_native::h2::Scope scope;uint64_t selection,transport;
+  bool Live(const H2SelectedScope* expected=nullptr)const noexcept{
+   try{if(!pipe->Live()||consumer->cancelled()||!consumer->alive(consumer->active)||consumer->st->generation!=static_cast<uint64_t>(scope.generation)||Load64(&consumer->st->epoch)!=scope.epoch)return false;
+    if(!expected)return true;const auto s=vrfusion_native::h2::NativeScope(scope);return expected->attempt==s.attempt&&expected->revision==s.revision&&expected->generation==s.generation&&expected->epoch==s.epoch&&expected->codec==s.codec&&expected->width==s.width&&expected->height==s.height&&expected->fps_milli==s.fps_milli;
+   }catch(...){return false;}
+  }
+  static int32_t Current(void* raw,uint64_t epoch,uint64_t id,const H2SelectedScope* scope){const auto& owner=*static_cast<PreviewOwner*>(raw);return owner.selection==epoch&&owner.transport==id&&owner.Live(scope)?1:0;}
+  static void Close(void* raw){delete static_cast<PreviewOwner*>(raw);}
+ };
+ void prepareSelectedPreview(){
+  if(!a.h2PreviewEye)return;
+  using namespace vrfusion_native::h2;
+  auto pipe=std::make_shared<PreviewPipe>();req(pipe->Live(),"H2 preview requires owned parent pipe");
+  const auto line=pipe->Line(std::chrono::seconds(5),[this]{return !cancelled()&&alive(false);});req(line.has_value(),"H2 preview route unavailable");
+  const auto route=ParsePreviewRoute(*line);req(route.has_value(),"H2 preview route invalid");
+  int64_t attempt=0;req(BCryptGenRandom(nullptr,reinterpret_cast<PUCHAR>(&attempt),sizeof(attempt),BCRYPT_USE_SYSTEM_PREFERRED_RNG)==0,"H2 scope unavailable");attempt=static_cast<int64_t>(static_cast<uint64_t>(attempt)&static_cast<uint64_t>((std::numeric_limits<int64_t>::max)()));req(attempt>0,"H2 scope unavailable");
+  Scope s{attempt,static_cast<int64_t>(route->selection),0,Load64(&st->epoch),a.codec==L"h264"?1:2,static_cast<int>(2*a.h2PreviewEye),static_cast<int>(a.h2PreviewEye),static_cast<int>(std::lround(a.fps*1000))};std::memcpy(&s.generation,&gen,sizeof(gen));req(s.Valid(),"H2 scope invalid");
+  auto* owner=new PreviewOwner{this,pipe,s,route->selection,route->transport};
+  a.selectedH2=SelectedSenderTransport::Begin(route->adb,route->Native(),{owner,PreviewOwner::Current,PreviewOwner::Close});req(a.selectedH2!=nullptr,"H2 selected route refused");
+  std::array<uint8_t,32> pin{};req(a.selectedH2->PublicPin(pin),"H2 public pin unavailable");
+  static constexpr char hex[]="0123456789abcdef";std::string value;for(auto b:pin){value+=hex[b>>4];value+=hex[b&15];}
+  std::cout<<"GPU_H2_PUBLIC_PIN "<<value<<"\n"<<std::flush;
+  const auto pair=pipe->Line(std::chrono::seconds(40),[owner]{return owner->Live();});req(pair&&*pair=="H2_PAIR","H2 pairing cancelled");
+  req(a.selectedH2->Prepare(),"H2 public pairing refused");std::cout<<"GPU_H2_PAIRED\n"<<std::flush;
+  const auto open=pipe->Line(std::chrono::seconds(10),[owner]{return owner->Live();});req(open&&*open=="H2_OPEN","H2 video gesture cancelled");
+  req(a.selectedH2->Open(s),"H2 selected TLS stream refused");std::cout<<"GPU_H2_AUTHENTICATED\n"<<std::flush;
+ }
+ void configureSelectedH2(){
+  if(!a.selectedH2)return;
+  using namespace vrfusion_native;
+  const auto intent=a.selectedH2->Intent();req(intent&&intent->Valid()&&!a.downscale.current&&!a.downscale.request.explicitOptIn,"H2 selected intent missing or conflicting");
+  const auto s=*intent;const auto codec=a.codec==L"h264"?downscale::Codec::H264Sdr:downscale::Codec::HevcSdr;
+  req(a.host==L"127.0.0.1"&&a.port==6004&&a.hdr==L"off"&&a.bitrate>0&&a.seconds<=30&&
+      s.codec==(a.codec==L"h264"?1:2)&&a.fps==s.fpsMilli/1000.&&static_cast<uint64_t>(s.generation)==gen&&s.epoch==Load64(&st->epoch),"H2 selected source mismatch");
+  req(a.selectedH2->BindSourceFence([this,s]{return !cancelled()&&alive(active)&&st->generation==static_cast<uint64_t>(s.generation)&&Load64(&st->epoch)==s.epoch;}),"H2 source fence refused");
+  selectedSender=std::make_unique<h2::SenderSession>(*a.selectedH2,s,a.selectedH2->Challenge(),[]{return static_cast<int64_t>(GetTickCount64());},[this]{pollWait.OneMs();});
+  req(selectedSender->Start(),"H2 selected decoder configure refused");
+  a.downscale.request={true,static_cast<uint64_t>(s.revision),codec,static_cast<unsigned>(s.height),a.fps};
+  a.downscale.current=[this,s,codec](){
+   if(!selectedSender||!selectedSender->CheckReady()||Load64(&st->epoch)!=s.epoch)return downscale::DecoderAck{};
+   return downscale::DecoderAck{{static_cast<uint64_t>(s.generation),static_cast<uint64_t>(s.revision),codec,static_cast<unsigned>(s.width),static_cast<unsigned>(s.height),s.fpsMilli/1000.,true},static_cast<uint64_t>(s.epoch),a.host,a.port};
+  };
+ }
+#endif
  unsigned EncodeWidth()const noexcept{return scale?scale->Geometry().Width():kWidth;}
  unsigned EncodeHeight()const noexcept{return scale?scale->Geometry().Height():kHeight;}
  void configureScale(){
@@ -175,7 +244,12 @@ struct Consumer{
  }
  explicit Consumer(Args args):a(std::move(args)),pid(GetCurrentProcessId()){QueryPerformanceFrequency(&qpf);}
  void check(NVENCSTATUS status,const char* op){if(status!=NV_ENC_SUCCESS){const char* detail=enc&&api.nvEncGetLastErrorString?api.nvEncGetLastErrorString(enc):nullptr;throw std::runtime_error(std::string(op)+" NVENC="+std::to_string(status)+(detail?std::string(" ")+detail:""));}}
- bool cancelled(){return !a.stopFile.empty()&&GetFileAttributesW(a.stopFile.c_str())!=INVALID_FILE_ATTRIBUTES;}
+ bool cancelled(){
+#ifdef VRFUSION_H2_SELECTED_ADB
+  if(a.h2PreviewEye&&!vrfusion_native::h2::PreviewPipe{}.Live())return true;
+#endif
+  return !a.stopFile.empty()&&GetFileAttributesW(a.stopFile.c_str())!=INVALID_FILE_ATTRIBUTES;
+ }
  vrfusion_native::AdapterKey adapterKey()const noexcept{return {static_cast<int32_t>(st->adapterLuid.HighPart),static_cast<uint32_t>(st->adapterLuid.LowPart)};}
  bool alive(bool requireActive){if(!st||st->generation!=gen||st->producerPid!=producer||!(adapterKey()==producerAdapter))return false;const LONG status=Load32(&st->status);const LONG64 hb=Load64(&st->producerHeartbeatMs);const auto now=GetTickCount64();if(hb<=0||now<static_cast<ULONGLONG>(hb)||now-static_cast<ULONGLONG>(hb)>kHeartbeatTimeoutMs)return false;
   if(claimed&&Load32(&st->consumerPid)!=static_cast<LONG>(pid))return false;
@@ -265,6 +339,9 @@ struct Consumer{
    if(sl.epoch!=epoch||sl.seq<=lastSeq||sl.qpc<=0){release(sl);++skipped;continue;}if(best>=0){if(sl.seq<=slots[best].seq){release(sl);++skipped;continue;}release(slots[best]);++skipped;}best=static_cast<int>(i);}
   return best;}
  bool send(const char* p,size_t n,LONG64 auEpoch){
+#ifdef VRFUSION_H2_SELECTED_ADB
+  if(selectedSender){guard(true);req(Load64(&st->epoch)==auEpoch,"H2 source epoch retired");return selectedSender->SendAu(reinterpret_cast<const uint8_t*>(p),n);}
+#endif
   // One absolute budget for the entire AU, not a fresh 500 ms per chunk.
   // A partial AU is never resumed on the same connection after a timeout.
   const auto sendDeadline=Clock::now()+std::chrono::milliseconds(kNativeAuSendBudgetMs);
@@ -384,9 +461,19 @@ struct Consumer{
   testCfg=candidate;testInit.encodeConfig=&testCfg;a.bitrate=a.testBitrate;testIssued=true;testPending=true;testBefore=sent;epochs.DiscardEncoded();
  }
 #endif
- void runCore(){if(cancelled())throw Stop();attach();guard(false);configureScale();initEncoder();guard(false);
+ void runCore(){if(cancelled())throw Stop();attach();guard(false);
+#ifdef VRFUSION_H2_SELECTED_ADB
+  prepareSelectedPreview();
+  configureSelectedH2();
+#endif
+  configureScale();initEncoder();guard(false);
   if(scale)checkScalePeer(Load64(&st->epoch));
-  tcp.connectTo(a);claim();
+#ifdef VRFUSION_H2_SELECTED_ADB
+  if(!selectedSender)tcp.connectTo(a);
+#else
+  tcp.connectTo(a);
+#endif
+  claim();
 #ifdef VRFUSION_TEST_RECONFIGURE
   testEpoch=epoch;
 #endif
@@ -402,6 +489,13 @@ struct Consumer{
 #ifdef VRFUSION_TEST_RECONFIGURE
     if(a.testBitrate&&epoch!=testEpoch)throw std::runtime_error("test reconfigure fixture epoch changed");
     TestReconfigure();
+#endif
+#ifdef VRFUSION_H2_SELECTED_ADB
+    // Wait for bounded startup VISIBLE before taking a keyed texture.
+    if(selectedSender)req(selectedSender->AllowEncode(),"H2 selected video lease retired");
+    if(selectedSender&&!selectedVisibleReported&&selectedSender->State()==vrfusion_native::h2::Phase::Visible){
+      selectedVisibleReported=true;std::cout<<"GPU_H2_VISIBLE\n"<<std::flush;
+    }
 #endif
     int i=latest();if(i<0){if(now-lastFresh>std::chrono::milliseconds(1000))throw std::runtime_error("no fresh GPU frame for 1000 ms");pollWait.OneMs();}
     else{const bool scene=(slots[i].epoch&1)==0;const bool encoded=encode(slots[i]);if(encoded){lastFresh=now;if(scene&&Load64(&st->epoch)==epoch)++sceneWindow;}else if(now-lastFresh>std::chrono::milliseconds(1000))throw std::runtime_error("only stale GPU frames for 1000 ms");
@@ -431,6 +525,9 @@ struct Consumer{
   }
  }
  ~Consumer(){
+#ifdef VRFUSION_H2_SELECTED_ADB
+  if(selectedSender){selectedSender->Stop();selectedSender.reset();}if(a.selectedH2){a.selectedH2->Close();a.selectedH2.reset();}
+#endif
   // No slot may be returned before its encode completion. If hardware is stuck,
   // invalidate claim and leave the generation abandoned; producer stops on heartbeat/reader loss.
   if(claimed){vrfusion_native::RetireOwnedClaim(st,gen,producer,static_cast<LONG>(pid));claimed=false;}
@@ -468,6 +565,13 @@ struct Consumer{
  }
 };
 int wmain(int argc,wchar_t**argv){
+ if(argc==2&&std::wstring(argv[1])==L"--native-h2-preview-capabilities"){
+#ifdef VRFUSION_H2_SELECTED_ADB
+  std::cout<<"GPU_NATIVE_H2_PREVIEW_CAPS:V1=1\n";return 0;
+#else
+  std::cout<<"GPU_NATIVE_H2_PREVIEW_CAPS:V1=0\n";return 0;
+#endif
+ }
  if((argc==2&&std::wstring(argv[1])==L"--native-dovi-capabilities")||(argc==4&&std::wstring(argv[1])==L"--dovi-config")){
   try{vrfusion_native::DoviRpu probe;if(argc==2){std::cout<<"GPU_NATIVE_DOVI_CAPS:P81=1\n";return 0;}
    size_t fEnd=0,bEnd=0;std::wstring f=argv[2],b=argv[3];const double fps=std::stod(f,&fEnd);const int bitrate=std::stoi(b,&bEnd);

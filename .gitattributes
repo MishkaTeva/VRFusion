@@ -1,2 +1,5 @@
 # Keep the pinned upstream NVIDIA SDK header byte-for-byte unchanged.
 tools/native_nvenc/third_party/nvEncodeAPI.h -text -whitespace
+
+# Reproducible locked dependency notices are compared byte-for-byte.
+tools/native_nvenc/H2_THIRD_PARTY_LICENSES.txt text eol=lf -whitespace
