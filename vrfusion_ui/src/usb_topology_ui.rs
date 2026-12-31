@@ -117,14 +117,21 @@ impl Probe {
     pub(super) fn is_admissible_for_test(&self)->bool { self.pending.as_ref().is_some_and(|p|p.admissible) }
     #[cfg(test)]
     pub(super) fn latest_for_test(&self)->Option<Snapshot> { self.latest.map(|(_,value)|value) }
-    pub(super) fn ui(&mut self,ui:&mut egui::Ui,enabled:bool,en:bool) {
+    fn copy_candidate(&mut self,enabled:bool,now:Instant,shown:Snapshot)->Option<String>{
+        self.reconcile(enabled,now);
+        match self.display(enabled,now){
+            Display::Ready(current) if current==shown=>current.sanitized_json(),
+            _=>None,
+        }
+    }
+    pub(super) fn ui(&mut self,ui:&mut egui::Ui,enabled:bool,en:bool,copy_guard:impl Fn()->bool) {
         let enabled=enabled&&ui.is_enabled();
         self.reconcile(enabled,Instant::now());
-        self.body_with(ui,enabled,en,Instant::now(),spawn_system);
+        self.body_with(ui,enabled,en,Instant::now(),spawn_system,copy_guard);
         if self.busy(){ui.ctx().request_repaint_after(Duration::from_millis(100));}
         else if matches!(self.display(enabled,Instant::now()),Display::Ready(_)){ui.ctx().request_repaint_after(Duration::from_secs(1));}
     }
-    fn body_with(&mut self,ui:&mut egui::Ui,enabled:bool,en:bool,now:Instant,spawn:impl FnOnce()->Option<Worker>)->egui::Rect {
+    fn body_with(&mut self,ui:&mut egui::Ui,enabled:bool,en:bool,now:Instant,spawn:impl FnOnce()->Option<Worker>,copy_guard:impl Fn()->bool)->egui::Rect {
         let enabled=enabled&&ui.is_enabled();
         ui.label(Text::UsbTopologyHint.get(en));
         let button=ui.add_enabled(enabled&&!self.busy(),egui::Button::new(Text::UsbTopologyRead.get(en)));
@@ -134,7 +141,10 @@ impl Probe {
             Display::Idle=>{},
             Display::Reading=>{ui.label(Text::UsbTopologyReading.get(en));},
             Display::Expired=>{ui.label(Text::UsbTopologyExpired.get(en));},
-            Display::Ready(Snapshot::Unknown)=>{ui.label(Text::UsbTopologyUnknown.get(en));},
+            Display::Ready(Snapshot::Unknown)=>{
+                ui.label(Text::UsbTopologyUnknown.get(en));
+                crate::diagnostic_snapshot::copy_preflight_button(ui,enabled,en,||self.copy_candidate(enabled&&copy_guard(),Instant::now(),Snapshot::Unknown));
+            },
             Display::Ready(Snapshot::Observed{cameras,problem_cameras,problem_codes,relation,adb_interfaces})=>{
                 ui.label(format!("{}: {}",Text::UsbTopologyCameras.get(en),cameras));
                 ui.label(format!("{}: {}",Text::UsbTopologyProblems.get(en),problem_cameras.map(|n|n.to_string()).unwrap_or_else(||Text::UsbTopologyUnknown.get(en).into())));
@@ -159,6 +169,8 @@ impl Probe {
                 if matches!(relation,Relation::SameNearestHub|Relation::SharedUpstreamHub|Relation::SharedController){
                     ui.label(Text::UsbTopologySharedHint.get(en));
                 }
+                let shown=Snapshot::Observed{cameras,problem_cameras,problem_codes,relation,adb_interfaces};
+                crate::diagnostic_snapshot::copy_preflight_button(ui,enabled,en,||self.copy_candidate(enabled&&copy_guard(),Instant::now(),shown));
             },
         }
         if self.busy() && !self.pending.as_ref().is_some_and(|p|p.admissible) {
@@ -171,6 +183,20 @@ impl Probe {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn preflight_copy_is_exact_and_rejects_stale_or_invalid_counts(){
+        let now=Instant::now();let value=observed();let json=value.sanitized_json().unwrap();
+        assert_eq!(json,r#"{"schema_version":1,"scope":"pc_local_preflight","kind":"usb_topology","observation":{"camera_functions":2,"problem_cameras":1,"problem_codes":{"code_10":1,"code_22":0,"code_43":0,"other":0},"relationship":"shared_upstream_hub","adb_compatible_interfaces":1,"selected_phone_mapping":"unknown"}}"#);
+        assert!(Snapshot::Observed{cameras:1,problem_cameras:Some(2),problem_codes:Some(usb_topology::ProblemCounts{failed_start_10:2,..Default::default()}),relation:Relation::Unknown,adb_interfaces:None}.sanitized_json().is_none());
+        assert!(Snapshot::Observed{cameras:2,problem_cameras:Some(1),problem_codes:None,relation:Relation::Unknown,adb_interfaces:None}.sanitized_json().is_none());
+        let mut probe=Probe::default();probe.latest=Some((now,value));
+        assert_eq!(probe.copy_candidate(true,now,value),Some(json));
+        assert!(probe.copy_candidate(true,now,Snapshot::Unknown).is_none());
+        assert!(probe.copy_candidate(true,now+TTL,value).is_none());
+        assert!(probe.copy_candidate(true,now,value).is_none());
+        let mut probe=Probe::default();probe.latest=Some((now,value));
+        assert!(probe.copy_candidate(false,now,value).is_none());
+        assert!(probe.copy_candidate(true,now,value).is_none());
+    }
     fn observed()->Snapshot{Snapshot::Observed{cameras:2,problem_cameras:Some(1),problem_codes:Some(usb_topology::ProblemCounts{failed_start_10:1,disabled_22:0,failed_post_start_43:0,other:0}),relation:Relation::SharedUpstreamHub,adb_interfaces:Some(1)}}
     fn fake()->(mpsc::SyncSender<Snapshot>,Arc<AtomicBool>,Arc<AtomicBool>,Worker){ Probe::fake_worker() }
     #[test]
@@ -243,7 +269,7 @@ mod tests {
         let output=ctx.run(egui::RawInput{screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(900.0,720.0))),events,..Default::default()},|ctx|{
             egui::CentralPanel::default().show(ctx,|ui|{
                 probe.reconcile(enabled,now);
-                button=probe.body_with(ui,enabled,en,now,spawn.take().unwrap());
+                button=probe.body_with(ui,enabled,en,now,spawn.take().unwrap(),||true);
             });
         });
         (button,output)
@@ -254,7 +280,7 @@ mod tests {
         output.shapes.iter().any(|entry|matches!(&entry.shape,egui::Shape::Text(t) if t.galley.text()==value))
     }
     #[test]
-    fn actual_button_path_is_manual_bilingual_and_never_exports(){
+    fn actual_read_button_path_is_manual_bilingual_and_never_auto_exports(){
         for en in [false,true] {
             let now=Instant::now();let mut probe=Probe::default();let ctx=egui::Context::default();
             let (r,_)=paint(&mut probe,&ctx,false,en,now,vec![],||panic!("disabled render spawned"));

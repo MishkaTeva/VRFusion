@@ -114,6 +114,11 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     private HudMetric[] leftMetrics, rightMetrics;
     private TextView leftEyeStatus;
     private TextView rightEyeStatus;
+    private ShadeView shadeView;
+    private VideoWorker shadeWorker;
+    private VideoSession.OutputLease shadeLease;
+    private PeripheralShade shadeRegion;
+    private int shadePercent;
     private FrameLayout leftEyeOverlay;
     private FrameLayout rightEyeOverlay;
     private LinearLayout leftEyeInfoBox;
@@ -182,7 +187,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     private LinearLayout primaryActions, secondaryActions;
     private boolean compactActions;
     private LinearLayout stereoContainer;
-    private TextView connectionStatus;
+    private TextView connectionStatus,trackingStartStatus;
     private SettingsPanel settingsPanel;
     private Dialog settingsDialog;
     // One explicit diagnostic source per Activity, never per dialog/click.
@@ -385,6 +390,11 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         centerDivider.setBackgroundColor(Color.BLACK);
         centerDivider.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
         centerDivider.setVisibility(View.GONE);
+
+        // Local optional shade is above video but below every HUD/notice/control.
+        shadeView=new ShadeView();
+        shadeView.setVisibility(View.GONE);
+        root.addView(shadeView,new FrameLayout.LayoutParams(-1,-1));
 
         // 2. Dual-Eye Container (Side-by-Side: 50% Left Eye, 50% Right Eye)
         stereoContainer = new LinearLayout(this);
@@ -671,8 +681,10 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         startBtn = createStyledButton("", UI_OK);
         startBtn.setOnClickListener(this);
         addWeighted(connectionRow, startBtn, 1.1f);
+        trackingStartStatus=label(text(R.string.tracking_state_idle),12,UI_MUTED,false);
+        trackingStartStatus.setMaxLines(2);
+        bar.addView(connectionRow);bar.addView(trackingStartStatus);
         updateStartButton();
-        bar.addView(connectionRow);
 
         primaryActions = row();
         primaryActions.setPadding(0, dp(3), 0, 0);
@@ -1003,8 +1015,26 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         return false;
     }
 
+    private void updateTrackingStartStatus(){
+        if(trackingStartStatus==null)return;
+        TrackingStartStatus.Phase phase=VRFusionService.trackingStartPhase();
+        boolean running=VRFusionService.isServiceActive;
+        int label,color=UI_MUTED;
+        switch(phase){
+            case STARTING:label=running?R.string.tracking_state_retarget:R.string.tracking_state_starting;color=UI_WARN;break;
+            case RESOLVING:label=running?R.string.tracking_state_resolving_previous:R.string.tracking_state_resolving;color=UI_WARN;break;
+            case ACTIVE:label=R.string.tracking_state_active;color=UI_OK;break;
+            case INVALID_ADDRESS:label=R.string.tracking_state_invalid;color=UI_WARN;break;
+            case RESOLUTION_FAILED:label=running?R.string.tracking_state_resolve_failed_previous:R.string.tracking_state_resolve_failed;color=UI_WARN;break;
+            case SETUP_FAILED:label=running?R.string.tracking_state_setup_failed_previous:R.string.tracking_state_setup_failed;color=UI_WARN;break;
+            default:label=R.string.tracking_state_idle;break;
+        }
+        setTextIfChanged(trackingStartStatus,text(label));trackingStartStatus.setTextColor(color);
+    }
+
     private void updateStartButton() {
         if (startBtn == null) return;
+        updateTrackingStartStatus();
         if(h2SurfaceFence!=null){
             // This is a local video-only Stop, not a tracking Start/Stop receipt.
             startButtonAction=null;String title=text(R.string.h2_video_stop);startBtn.setEnabled(true);
@@ -1134,9 +1164,79 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             lastReportedCamera = appliedCamera;
             applyDisplaySettings();
         }
+        reconcileShade();
         if (settingsPanel != null) settingsPanel.refreshSwitchStates();
         updateCableTurn();
         updateVideoOutputNotice();
+    }
+
+    private void clearShade(){
+        shadePercent=0;shadeWorker=null;shadeLease=null;shadeRegion=null;
+        if(shadeView!=null)shadeView.setVisibility(View.GONE);
+    }
+
+    private PeripheralShade shadeCandidate(VideoWorker worker,VideoSession.OutputLease lease,int strength){
+        if(!currentVideo(worker)||lease==null||!VIDEO_REQUESTS.wanted()||VIDEO.isQuarantined()||
+                UPDATES.busy()||h2SurfaceFence!=null||camMode!=0||cameraDialog!=null||
+                !MediaFormat.MIMETYPE_VIDEO_AVC.equals(worker.mime())||!proximityInteractiveUnlocked()||
+                renderSurface==null||!renderSurface.isValid())return null;
+        long now=SystemClock.elapsedRealtime();
+        VideoSession.OutputLease.Observation observed=lease.observe();
+        if(observed==null||!observed.connected||observed.submittedAtMs<0||observed.submittedAtMs>now||
+                now-observed.submittedAtMs>=750L)return null;
+        DecoderSurfaceGeometry.Size actual=worker.submittedSdrGeometry(now);
+        DisplayRefreshTelemetry.DriverDisplayState applied=VRFusionService.peekDriverDisplay();
+        if(actual==null||!actual.sdr||actual.width!=2L*actual.height||actual.width!=videoSize.width||
+                actual.height!=videoSize.height||applied==null||applied.cameraMode!=0||
+                applied.shift<-100||applied.shift>100||rootLayout==null)return null;
+        // Exact applied shift and viewport; no default/guessed optical centre.
+        StereoGeometry.Placement placement=StereoGeometry.layout(rootLayout.getWidth(),rootLayout.getHeight(),
+                actual.width,actual.height,eyeScale,eyeOffsetY,dividerWidth,applied.shift);
+        PeripheralShade result=PeripheralShade.create(placement,strength);
+        VideoSession.OutputLease.Observation verified=lease.observe();
+        return currentVideo(worker)&&verified!=null&&verified.connected?result:null;
+    }
+    private boolean shadeCurrent(){
+        if(shadeRegion==null||shadePercent<=0)return false;
+        return shadeRegion.sameGeometry(shadeCandidate(shadeWorker,shadeLease,shadePercent));
+    }
+    private void reconcileShade(){
+        if(shadeRegion==null)return;
+        // Our Settings dialog can temporarily own focus; no drawing behind it.
+        if(!shadeCurrent()||(!hasWindowFocus()&&settingsDialog==null)){
+            clearShade();return;
+        }
+        if(shadeView!=null){
+            boolean visible=hasWindowFocus()&&settingsDialog==null&&cameraDialog==null;
+            shadeView.setVisibility(visible?View.VISIBLE:View.GONE);
+            if(visible)shadeView.invalidate();
+        }
+    }
+    private final class ShadeView extends View{
+        private final android.graphics.Paint paint=new android.graphics.Paint();
+        private PeripheralShade cached;
+        private android.graphics.RadialGradient left,right;
+        ShadeView(){
+            super(MainActivity.this);setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+            setClickable(false);setFocusable(false);
+        }
+        private android.graphics.RadialGradient gradient(PeripheralShade.Eye eye,int alpha){
+            return new android.graphics.RadialGradient(eye.x,eye.y,eye.radius,
+                    new int[]{Color.TRANSPARENT,Color.TRANSPARENT,Color.argb(alpha,0,0,0)},
+                    new float[]{0f,PeripheralShade.CLEAR_RADIUS,1f},android.graphics.Shader.TileMode.CLAMP);
+        }
+        private void drawEye(android.graphics.Canvas canvas,PeripheralShade.Eye eye,android.graphics.Shader shader){
+            int save=canvas.save();canvas.clipRect(eye.clip.left,eye.clip.top,eye.clip.right,eye.clip.bottom);
+            paint.setShader(shader);canvas.drawRect(eye.clip.left,eye.clip.top,eye.clip.right,eye.clip.bottom,paint);
+            paint.setShader(null);canvas.restoreToCount(save);
+        }
+        @Override protected void onDraw(android.graphics.Canvas canvas){
+            super.onDraw(canvas);
+            if(!hasWindowFocus()||settingsDialog!=null||cameraDialog!=null||!shadeCurrent())return;
+            PeripheralShade region=shadeRegion;
+            if(cached!=region){cached=region;left=gradient(region.left,region.alpha);right=gradient(region.right,region.alpha);}
+            drawEye(canvas,region.left,left);drawEye(canvas,region.right,right);
+        }
     }
 
     private boolean videoOutputNoticeAllowed(VideoWorker worker) {
@@ -1501,6 +1601,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     @Override
     public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {
         if (holder == videoHolder) {
+            clearShade();
             if(h2SurfaceFence!=null){cancelH2Pairing();startVideoReceiver();}
             resetHudOrbit(HudOrbitPolicy.Reason.RESET_REVOKED);
             if(settingsPanel!=null)settingsPanel.clearPowerDecoderObservation();
@@ -1576,6 +1677,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     }
 
     private void stopVideoReceiver() {
+        clearShade();
         cancelH2Pairing();
         if(settingsPanel!=null)settingsPanel.clearPowerDecoderObservation();
         retireCableTurn();
@@ -1624,6 +1726,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         CODEC_DOCTOR_FLIGHT.cancelCurrent();
         MainActivity activity=activeMainActivity;
         if(activity!=null)activity.cancelCodecDoctorReadback();
+        if(activity!=null&&activity.settingsPanel!=null)activity.settingsPanel.clearVsyncView();
         if(activity!=null)activity.cancelH2Pairing();
     }
 
@@ -1689,6 +1792,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             cancelGyroRestDiagnostic();
             cancelLocalProximityDiagnostic();
             clearAlignmentSchematic();
+            clearShade();
             if (videoSize.width == size.width && videoSize.height == size.height) return;
             videoSize = size;
             // A valid Surface may keep decoding during a transient Activity pause.
@@ -1700,6 +1804,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     void videoCodecChanged(VideoWorker session, long peer, String mime) {
         runOnUiThread(() -> {
             if (!currentVideo(session) || !session.isCurrentPeer(peer) || !mime.equals(session.mime())) return;
+            clearShade();
             cancelLocalCodecAdvertisement();
             cancelGyroRestDiagnostic();
             cancelLocalProximityDiagnostic();
@@ -2240,6 +2345,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         android.view.ViewTreeObserver.OnWindowFocusChangeListener gyroFocus = hasFocus -> {
             if(!hasFocus&&settingsPanel==panel&&settingsDialog==dialog){
                 panel.closeRecipe(true);
+                panel.clearVsyncView();panel.clearPlaybackStats();
                 panel.clearPowerDecoderObservation();panel.clearPowerDisplayObservation();
             }
             if (!hasFocus && settingsDialog == dialog && settingsPanel == panel)
@@ -2384,7 +2490,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         final ToggleRow localPlaybackMute;
         final TextView playbackMuteStatus,playbackGainValue;
         final SeekBar playbackGain;
-        final Button playbackStatsRead,playbackStatsCancel;
+        final SeekBar shadeSlider;final TextView shadeValue;
+        final Button playbackStatsRead,playbackStatsCancel,playbackStatsCopy;
         final TextView playbackStatsReport;
         AudioDuplex.PlaybackDiagnostic playbackDiagnostic;
         Handler playbackStatsHandler;
@@ -2420,10 +2527,12 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         final Button proximityRead, proximityCancel;
         final TextView proximityReport;
         private ProximityScope proximityScope;
-        final Button vsyncRead, vsyncCancel;
+        final Button vsyncRead, vsyncCancel,vsyncCopy;
+        private LocalDiagnosticExport.TimedReceipt vsyncExport;
         final TextView vsyncReport;
         private VsyncScope vsyncScope;
-        final Button timelineRead,timelineCancel;
+        final Button timelineRead,timelineCancel,timelineCopy;
+        private LocalDiagnosticExport.TimedReceipt timelineExport;
         final TextView timelineReport;
         private TimelineScope timelineScope;
         private long timelineFinishedAt=-1;
@@ -2537,6 +2646,32 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             }
 
             addSection(controls, R.string.ui_optics_section);
+            shadeValue=label(text(R.string.peripheral_shade_value,shadePercent),13,UI_TEXT,true);controls.addView(shadeValue);
+            shadeSlider=new SeekBar(MainActivity.this);shadeSlider.setMax(PeripheralShade.MAX_PERCENT);
+            shadeSlider.setSaveEnabled(false);shadeSlider.setContentDescription(text(R.string.peripheral_shade_title));
+            shadeSlider.setProgress(shadePercent);controls.addView(shadeSlider,new LinearLayout.LayoutParams(-1,dp(48)));
+            shadeSlider.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener(){
+                public void onProgressChanged(SeekBar bar,int progress,boolean fromUser){
+                    if(!fromUser)return;
+                    if(shadeGestureAllowed()){
+                        if(progress==0)clearShade();
+                        else{
+                            VideoWorker worker=videoWorker;
+                            VideoSession.OutputLease lease=shadeRegion!=null?shadeLease:
+                                    (worker==null?null:worker.captureOutputNoticeLease());
+                            PeripheralShade region=shadeRegion!=null&&worker!=shadeWorker?null:
+                                    shadeCandidate(worker,lease,progress);
+                            if(region!=null&&(shadeRegion==null||shadeRegion.sameGeometry(region))){
+                                shadePercent=progress;shadeWorker=worker;shadeLease=lease;shadeRegion=region;
+                            }else clearShade();
+                        }
+                    }
+                    refreshShade();
+                }
+                public void onStartTrackingTouch(SeekBar bar){}
+                public void onStopTrackingTouch(SeekBar bar){}
+            });
+            addHint(controls,R.string.peripheral_shade_hint);
             focusChartButton=createStyledButton(text(R.string.focus_chart_show),UI_CARD);
             focusChartButton.setLines(2);
             focusChartButton.setEnabled(false);
@@ -2644,6 +2779,10 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             controls.addView(playbackStatsActions);
             playbackStatsReport=label(text(R.string.playback_stats_idle),12,UI_MUTED,false);
             controls.addView(playbackStatsReport);
+            playbackStatsCopy=createStyledButton(text(R.string.local_diag_copy),UI_CARD);
+            playbackStatsCopy.setEnabled(false);playbackStatsCopy.setOnClickListener(v->copyPlaybackStats());
+            controls.addView(playbackStatsCopy);
+            addHint(controls,R.string.local_diag_copy_hint);
             addHint(controls,R.string.playback_stats_hint);
             playbackStatsRead.setOnClickListener(v -> beginPlaybackStats());
             playbackStatsCancel.setOnClickListener(v -> clearPlaybackStats());
@@ -2925,6 +3064,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             addWeighted(vsyncActions,vsyncCancel,1f);
             controls.addView(vsyncActions);
             controls.addView(vsyncReport);
+            vsyncCopy=createStyledButton(text(R.string.local_diag_copy),UI_CARD);
+            vsyncCopy.setEnabled(false);vsyncCopy.setOnClickListener(v->copyVsync());controls.addView(vsyncCopy);
             vsyncRead.setOnClickListener(v -> beginVsync());
             vsyncCancel.setOnClickListener(v -> clearVsyncView());
             timelineRead=createStyledButton(text(R.string.frame_timeline_start),UI_CARD);
@@ -2934,6 +3075,10 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             LinearLayout timelineActions=row();
             addWeighted(timelineActions,timelineRead,1f);addWeighted(timelineActions,timelineCancel,1f);
             controls.addView(timelineActions);controls.addView(timelineReport);
+            timelineCopy=createStyledButton(text(R.string.local_diag_copy),UI_CARD);
+            timelineCopy.setEnabled(false);timelineCopy.setOnClickListener(v->copyTimeline());
+            controls.addView(timelineCopy);
+            addHint(controls,R.string.local_diag_copy_hint);
             addHint(controls,R.string.frame_timeline_hint);
             timelineRead.setOnClickListener(v -> beginTimeline());
             timelineCancel.setOnClickListener(v -> clearTimelineView());
@@ -3684,6 +3829,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
 
         private void beginVsync() {
             if (vsyncScope!=null||timelineScope!=null||!vsyncAllowed()) return;
+            clearTimelineView();vsyncExport=null;vsyncCopy.setEnabled(false);setTextIfChanged(vsyncCopy,text(R.string.local_diag_copy));
             VsyncScope scope=new VsyncScope();
             vsyncScope=scope;
             vsyncReport.setText(text(R.string.vsync_callback_running));
@@ -3698,6 +3844,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             vsyncScope=null;
             scope.retire();
             VsyncCallbackSample.Result result=scope.sample.result();
+            vsyncExport=result==null?null:LocalDiagnosticExport.vsyncReceipt(result,SystemClock.elapsedRealtimeNanos());
             vsyncReport.setText(result==null?text(R.string.vsync_callback_unknown):
                     text(R.string.vsync_callback_result,result.callbackHz,result.medianMs,result.jitterP95Ms));
             reconcileVsync();
@@ -3725,7 +3872,9 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         }
         private void beginTimeline(){
             if(timelineScope!=null||vsyncScope!=null||!timelineAllowed())return;
-            TimelineScope s=new TimelineScope();timelineScope=s;timelineFinishedAt=-1;
+            clearVsyncOnly();
+            TimelineScope s=new TimelineScope();timelineScope=s;timelineFinishedAt=-1;timelineExport=null;
+            timelineCopy.setEnabled(false);setTextIfChanged(timelineCopy,text(R.string.local_diag_copy));
             timelineReport.setText(text(R.string.frame_timeline_running));
             try{
                 s.handle=AndroidFrameTimeline.create(s::onSample);
@@ -3739,32 +3888,79 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             if(!timelineAllowed()){clearTimelineView();return;}
             timelineScope=null;s.retire();timelineFinishedAt=receipt;
             FrameTimelineSample.Result r=s.sample.result();
+            timelineExport=r==null?null:LocalDiagnosticExport.timelineReceipt(r,receipt);
             setTextIfChanged(timelineReport,r==null?text(R.string.frame_timeline_unknown):text(R.string.frame_timeline_result,r.minSlackMs,r.medianSlackMs,r.deadlineReached,FrameTimelineSample.COUNT,r.medianExpectedGapMs));
             reconcileVsync();
         }
         private void clearTimelineView(){
-            TimelineScope s=timelineScope;timelineScope=null;timelineFinishedAt=-1;
+            TimelineScope s=timelineScope;timelineScope=null;timelineFinishedAt=-1;timelineExport=null;
             if(s!=null)s.retire();
             setTextIfChanged(timelineReport,text(Build.VERSION.SDK_INT>=33?R.string.frame_timeline_idle:R.string.frame_timeline_unsupported));
             timelineRead.setEnabled(false);timelineCancel.setEnabled(false);
+            timelineCopy.setEnabled(false);setTextIfChanged(timelineCopy,text(R.string.local_diag_copy));
         }
         void clearVsyncView() {clearVsyncOnly();clearTimelineView();}
         private void clearVsyncOnly() {
             VsyncScope scope=vsyncScope;
-            vsyncScope=null;
+            vsyncScope=null;vsyncExport=null;
             if (scope!=null) scope.retire();
             setTextIfChanged(vsyncReport,text(R.string.vsync_callback_idle));
             vsyncRead.setEnabled(false);
-            vsyncCancel.setEnabled(false);
+            vsyncCancel.setEnabled(false);vsyncCopy.setEnabled(false);setTextIfChanged(vsyncCopy,text(R.string.local_diag_copy));
         }
 
         void reconcileVsync() {
             boolean allowed=vsyncAllowed(),timeline=timelineAllowed();
-            if(!allowed)clearVsyncOnly();
-            else {vsyncRead.setEnabled(vsyncScope==null&&timelineScope==null);vsyncCancel.setEnabled(vsyncScope!=null);}
             long now=SystemClock.elapsedRealtimeNanos();
+            if(!allowed||(vsyncExport!=null&&vsyncExport.current(now,vsyncScope==null&&timelineScope==null)==null))clearVsyncOnly();
+            else {vsyncRead.setEnabled(vsyncScope==null&&timelineScope==null);vsyncCancel.setEnabled(vsyncScope!=null);}
+            vsyncCopy.setEnabled(vsyncExport!=null&&vsyncExport.current(now,allowed&&vsyncScope==null&&timelineScope==null)!=null);
             if(!timeline||(timelineFinishedAt>=0&&(now<timelineFinishedAt||now-timelineFinishedAt>=FrameTimelineSample.RESULT_TTL_NS)))clearTimelineView();
             if(timeline){timelineRead.setEnabled(timelineScope==null&&vsyncScope==null);timelineCancel.setEnabled(timelineScope!=null);}
+            timelineCopy.setEnabled(timelineExport!=null&&timelineExport.current(now,timeline&&timelineScope==null&&vsyncScope==null)!=null);
+        }
+
+        private boolean diagnosticCopyVisible(View button){
+            Window window=dialog.getWindow();
+            return android.os.Looper.myLooper()==android.os.Looper.getMainLooper()&&
+                    isAlive(MainActivity.this)&&videoResumed&&settingsPanel==this&&settingsDialog==dialog&&
+                    dialog.isShowing()&&window!=null&&window.getDecorView().hasWindowFocus()&&
+                    proximityInteractiveUnlocked()&&cameraDialog==null&&!UPDATES.busy()&&
+                    button.isShown()&&button.getGlobalVisibleRect(new android.graphics.Rect());
+        }
+        private boolean copyLocalDiagnostic(String json){
+            if(json==null)return false;
+            try{
+                android.content.ClipboardManager clipboard=(android.content.ClipboardManager)getSystemService(CLIPBOARD_SERVICE);
+                if(clipboard==null)return false;
+                clipboard.setPrimaryClip(android.content.ClipData.newPlainText("VRFusion local diagnostic",json));
+                return true;
+            }catch(RuntimeException unavailable){return false;}
+        }
+        private void copyTimeline(){
+            LocalDiagnosticExport.TimedReceipt receipt=timelineExport;
+            if(receipt==null||!diagnosticCopyVisible(timelineCopy))return;
+            boolean allowed=timelineAllowed()&&vsyncScope==null&&timelineScope==null;
+            String value=receipt.current(SystemClock.elapsedRealtimeNanos(),allowed);
+            boolean valid=timelineExport==receipt&&diagnosticCopyVisible(timelineCopy)&&timelineAllowed()&&
+                    vsyncScope==null&&timelineScope==null;
+            String checked=receipt.current(SystemClock.elapsedRealtimeNanos(),valid);
+            if(value!=null&&value.equals(checked)&&copyLocalDiagnostic(checked))
+                setTextIfChanged(timelineCopy,text(R.string.local_diag_copied));
+            else reconcileVsync();
+        }
+
+        private void copyVsync(){
+            LocalDiagnosticExport.TimedReceipt receipt=vsyncExport;
+            if(receipt==null||!diagnosticCopyVisible(vsyncCopy))return;
+            boolean allowed=vsyncAllowed()&&vsyncScope==null&&timelineScope==null;
+            String value=receipt.current(SystemClock.elapsedRealtimeNanos(),allowed);
+            boolean valid=vsyncExport==receipt&&diagnosticCopyVisible(vsyncCopy)&&vsyncAllowed()&&
+                    vsyncScope==null&&timelineScope==null;
+            String checked=receipt.current(SystemClock.elapsedRealtimeNanos(),valid);
+            if(value!=null&&value.equals(checked)&&copyLocalDiagnostic(checked))
+                setTextIfChanged(vsyncCopy,text(R.string.local_diag_copied));
+            else reconcileVsync();
         }
 
         private boolean alignmentAllowed() {
@@ -4059,6 +4255,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             playbackStatsHandler=uiHandler;
             setTextIfChanged(playbackStatsReport,text(R.string.playback_stats_running));
             playbackStatsRead.setEnabled(false);playbackStatsCancel.setEnabled(true);
+            playbackStatsCopy.setEnabled(false);setTextIfChanged(playbackStatsCopy,text(R.string.local_diag_copy));
             playbackStatsHandler.post(playbackStatsTick);
         }
         private void pollPlaybackStats(){
@@ -4073,6 +4270,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
                 if(r==null){clearPlaybackStats();setTextIfChanged(playbackStatsReport,text(R.string.playback_stats_unknown));return;}
                 setTextIfChanged(playbackStatsReport,text(R.string.playback_stats_result,r.offeredFrames,r.overflowFrames,
                         r.writtenFrames,r.minQueueFrames,r.maxQueueFrames));
+                playbackStatsCopy.setEnabled(LocalDiagnosticExport.playback(r)!=null);
             }
             if(playbackStatsHandler!=null)playbackStatsHandler.postDelayed(playbackStatsTick,100);
         }
@@ -4082,8 +4280,31 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             if(playbackStatsHandler!=null){playbackStatsHandler.removeCallbacks(playbackStatsTick);playbackStatsHandler=null;}
             setTextIfChanged(playbackStatsReport,text(R.string.playback_stats_idle));
             playbackStatsRead.setEnabled(true);playbackStatsCancel.setEnabled(false);
+            playbackStatsCopy.setEnabled(false);setTextIfChanged(playbackStatsCopy,text(R.string.local_diag_copy));
         }
 
+        private void copyPlaybackStats(){
+            AudioDuplex.PlaybackDiagnostic sample=playbackDiagnostic;
+            if(sample==null||!diagnosticCopyVisible(playbackStatsCopy)||!playbackStatsAllowed())return;
+            String value=LocalDiagnosticExport.playback(sample.result());
+            if(value==null||sample!=playbackDiagnostic||!diagnosticCopyVisible(playbackStatsCopy)||
+                    !playbackStatsAllowed())return;
+            String checked=LocalDiagnosticExport.playback(sample.result());
+            if(value.equals(checked)&&copyLocalDiagnostic(checked))
+                setTextIfChanged(playbackStatsCopy,text(R.string.local_diag_copied));
+        }
+
+        private boolean shadeGestureAllowed(){
+            Window window=dialog.getWindow();
+            return isAlive(MainActivity.this)&&videoResumed&&settingsPanel==this&&settingsDialog==dialog&&
+                    dialog.isShowing()&&window!=null&&window.getDecorView().hasWindowFocus()&&
+                    shadeSlider.isShown()&&shadeSlider.getGlobalVisibleRect(new android.graphics.Rect())&&
+                    proximityInteractiveUnlocked()&&cameraDialog==null&&!UPDATES.busy();
+        }
+        private void refreshShade(){
+            if(shadeSlider.getProgress()!=shadePercent)shadeSlider.setProgress(shadePercent);
+            setTextIfChanged(shadeValue,text(R.string.peripheral_shade_value,shadePercent));
+        }
         private boolean localPlaybackMuteAllowed(){
             Window window=dialog.getWindow();
             return android.os.Looper.myLooper()==android.os.Looper.getMainLooper()
@@ -4130,6 +4351,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             setTextIfChanged(imuPriorityReport,text(report));
         }
         void refreshSwitchStates() {
+            refreshShade();
             refreshPlaybackMute();
             reconcileImuPriority();
             reconcilePowerDecoderObservation();
@@ -4244,6 +4466,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     }
 
     private void resetDisplayDefaults() {
+        clearShade();
         cancelGyroRestDiagnostic();
         cancelLocalProximityDiagnostic();
         if(settingsPanel!=null)settingsPanel.clearRecipeRollback();
@@ -4352,6 +4575,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     public void onWindowFocusChanged(boolean hasWindowFocus) {
         super.onWindowFocusChanged(hasWindowFocus);
         if (!hasWindowFocus) {
+            if(shadeView!=null)shadeView.setVisibility(View.GONE);
+            if(settingsDialog==null)clearShade();
             clearVideoOutputNotice(); wakeStillnessDimmer(); resetHudOrbit(HudOrbitPolicy.Reason.RESET_DISALLOWED);
             // Ordinary dialogs/focus changes keep the live receiver. A real
             // noninteractive display revokes it even if the Surface survives.

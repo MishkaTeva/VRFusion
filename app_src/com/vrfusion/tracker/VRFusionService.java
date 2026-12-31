@@ -160,6 +160,13 @@ public class VRFusionService extends Service implements SensorEventListener {
     // Android startIds protect stopSelfResult; only accepted tracking intents
     // supersede an asynchronous resolver callback.
     private final PcTrackingLease.StartOrder startOrder = new PcTrackingLease.StartOrder();
+    private static final TrackingStartStatus TRACKING_STATUS=new TrackingStartStatus();
+    private final Object trackingStatusOwner=new Object();
+    static TrackingStartStatus.Phase trackingStartPhase(){
+        VRFusionService s=activeService;
+        return TRACKING_STATUS.read(s==null?null:s.trackingStatusOwner,
+                s!=null&&s.isRunning,SystemClock.elapsedRealtime());
+    }
     private final Handler pcLeaseHandler = new Handler(Looper.getMainLooper());
     private final Runnable pcLeaseWatchdog = new Runnable() {
         @Override public void run() {
@@ -432,11 +439,20 @@ public class VRFusionService extends Service implements SensorEventListener {
     }
 
     static DisplayRefreshTelemetry.DriverDisplayState freshDriverDisplay() {
+        return driverDisplayState(true);
+    }
+
+    /** Consume existing proof only; display overlays must not request packets. */
+    static DisplayRefreshTelemetry.DriverDisplayState peekDriverDisplay() {
+        return driverDisplayState(false);
+    }
+
+    private static DisplayRefreshTelemetry.DriverDisplayState driverDisplayState(boolean poll) {
         VRFusionService service = activeService;
         if (service == null) return null;
         synchronized(service) {
             if (activeService != service || !service.isRunning || service.pcAddress == null) return null;
-            service.scheduleDriverDisplayPoll();
+            if(poll)service.scheduleDriverDisplayPoll();
             DisplayRefreshTelemetry.DriverDisplayReceipt receipt=service.driverDisplayReceipt;
             return receipt==null?null:receipt.currentAt(service.pcAddress,service.driverDisplayGeneration,SystemClock.elapsedRealtime());
         }
@@ -577,6 +593,7 @@ public class VRFusionService extends Service implements SensorEventListener {
         super.onCreate();
         Log.i(TAG, "VRFusion build=" + BUILD_ID);
         activeService = this;
+        TRACKING_STATUS.install(trackingStatusOwner,SystemClock.elapsedRealtime());
         loadLanguage(this);
         uiStrings = new UiStrings(this);
         createNotificationChannel();
@@ -758,6 +775,7 @@ public class VRFusionService extends Service implements SensorEventListener {
                 return pcTrackingLease.isPcOwned()?START_NOT_STICKY:START_STICKY;
             }
             ImuTrafficPriority.LOCAL_CONSENT.clear();
+            TRACKING_STATUS.clear(trackingStatusOwner);
             stopTracking();
             MainActivity.videoLocalStopAcknowledged(stopToken);
             stopSelfResult(startId);
@@ -797,6 +815,7 @@ public class VRFusionService extends Service implements SensorEventListener {
             PcTrackingLease.StartOrder.RejectedAction rejected =
                     startOrder.rejectedAction(isRunning,pcTrackingLease.isPcOwned());
             if(rejected==PcTrackingLease.StartOrder.RejectedAction.RETIRE_IDLE){
+                TRACKING_STATUS.invalidIdle(trackingStatusOwner,SystemClock.elapsedRealtime());
                 safeStartTrackingForeground(buildNotification(uiStrings.get(R.string.notification_invalid_destination)),false);
                 stopSelfResult(startId);
                 return START_NOT_STICKY;
@@ -880,8 +899,10 @@ public class VRFusionService extends Service implements SensorEventListener {
         }
         ImuTrafficPriority.LOCAL_CONSENT.clear();
         MainActivity.trackingStartAccepted();
+        final TrackingStartStatus.Attempt statusAttempt=TRACKING_STATUS.begin(trackingStatusOwner,SystemClock.elapsedRealtime());
         // An accepted Start has an explicit, validated destination.
         if (!safeStartTrackingForeground(buildNotification(uiStrings.get(R.string.notification_starting, displayAddress, imuPort)), false)) {
+            TRACKING_STATUS.failBeforeBind(trackingStatusOwner,statusAttempt,SystemClock.elapsedRealtime());
             if (!isRunning) {
                 stopTracking();
                 stopSelfResult(startId);
@@ -890,10 +911,11 @@ public class VRFusionService extends Service implements SensorEventListener {
         }
         String targetHost = ip;
         final long ticket = startOrder.begin(targetHost);
+        TRACKING_STATUS.bind(trackingStatusOwner,statusAttempt,ticket,numericIp==null,SystemClock.elapsedRealtime());
         InetAddress immediateDestination = numericIp;
         if (immediateDestination != null) {
             startOrder.finish(ticket);
-            return finishStartCommand(action, pcStart, pcToken, targetHost, immediateDestination, startId,imuPriorityRequested);
+            return finishStartCommand(action, pcStart, pcToken, targetHost, immediateDestination, startId,imuPriorityRequested,statusAttempt,ticket);
         }
         // Resolve hostnames off the main thread so DNS can never block/ANR or trigger StrictMode.
         // PC ownership is time-bounded even before a tracking destination can be installed.
@@ -914,6 +936,7 @@ public class VRFusionService extends Service implements SensorEventListener {
                 if (activeService != this || !startOrder.finish(ticket)) return;
                 if (pcStart && !pcStartStillOwned(pcToken)) return;
                 if (destination == null) {
+                    TRACKING_STATUS.failed(trackingStatusOwner,statusAttempt,ticket,true,SystemClock.elapsedRealtime());
                     if (!isRunning) {
                         stopTracking();
                         stopSelfResult(startOrder.latestStartId());
@@ -926,22 +949,25 @@ public class VRFusionService extends Service implements SensorEventListener {
                     }
                     return;
                 }
-                finishStartCommand(action, pcStart, pcToken, hostToResolve, destination, startOrder.latestStartId(),false);
+                finishStartCommand(action, pcStart, pcToken, hostToResolve, destination, startOrder.latestStartId(),false,statusAttempt,ticket);
             });
         });
         return pcStart ? START_NOT_STICKY : START_STICKY;
     }
 
     private int finishStartCommand(String action, boolean pcStart, String pcToken,
-            String requestedHost, InetAddress destination, int startId,boolean imuPriorityRequested) {
+            String requestedHost, InetAddress destination, int startId,boolean imuPriorityRequested,
+            TrackingStartStatus.Attempt statusAttempt,long ticket) {
         if (pcStart && !pcStartStillOwned(pcToken)) return START_NOT_STICKY;
-        if (!startTracking(requestedHost, destination,imuPriorityRequested)) {
+        TRACKING_STATUS.installing(trackingStatusOwner,statusAttempt,ticket,SystemClock.elapsedRealtime());
+        if (!startTracking(requestedHost, destination,imuPriorityRequested,statusAttempt,ticket)) {
             if (pcStart) synchronized(this) {pcTrackingLease.release(pcToken);}
             stopSelfResult(startId);
             return START_NOT_STICKY;
         }
         // Native sensor/socket setup can itself cross the lease deadline.
         if (pcStart && !pcStartStillOwned(pcToken)) return START_NOT_STICKY;
+        TRACKING_STATUS.active(trackingStatusOwner,statusAttempt,ticket,SystemClock.elapsedRealtime());
         if (pcStart) startAudioSession(pcToken);
         if (ACTION_START.equals(action) || pcStart) {
             resetDriverDisplayState();
@@ -999,7 +1025,7 @@ public class VRFusionService extends Service implements SensorEventListener {
         catch(java.net.SocketException|RuntimeException failure){socket.close();throw failure;}
     }
 
-    private synchronized boolean startTracking(String requestedHost, InetAddress destination,boolean imuPriorityRequested) {
+    private synchronized boolean startTracking(String requestedHost, InetAddress destination,boolean imuPriorityRequested,TrackingStartStatus.Attempt statusAttempt,long ticket) {
         if (destination == null) return isRunning;
         if (isRunning) {
             if (!destination.equals(pcAddress)) {
@@ -1019,6 +1045,7 @@ public class VRFusionService extends Service implements SensorEventListener {
                         imuPriorityReadback=ImuTrafficPriority.Readback.OFF;
                     }catch(Exception unavailable){
                         Log.w(TAG,"IMU priority route retirement failed; stopping tracking");
+                        TRACKING_STATUS.failed(trackingStatusOwner,statusAttempt,ticket,false,SystemClock.elapsedRealtime());
                         stopTracking();return false;
                     }
                 }
@@ -1103,12 +1130,14 @@ public class VRFusionService extends Service implements SensorEventListener {
             return true;
         } catch (Exception e) {
             Log.e(TAG, "Error starting tracking", e);
+            TRACKING_STATUS.failed(trackingStatusOwner,statusAttempt,ticket,false,SystemClock.elapsedRealtime());
             stopTracking();
             return false;
         }
     }
 
     private synchronized void stopTracking() {
+        TRACKING_STATUS.stopResources(trackingStatusOwner);
         ImuTrafficPriority.LOCAL_CONSENT.clear();
         installSharing.select(null);
         // Cleanup is required even if startup failed before publishing isRunning.
@@ -1834,6 +1863,7 @@ public class VRFusionService extends Service implements SensorEventListener {
     @Override
     public void onDestroy() {
         if (activeService == this) activeService = null;
+        TRACKING_STATUS.destroyed(trackingStatusOwner,SystemClock.elapsedRealtime());
         screenMicReceiverReady=false;
         try { unregisterReceiver(screenStateReceiver); } catch (Exception ignored) {}
         try { unregisterReceiver(commandReceiver); } catch (Exception ignored) {}
@@ -2119,6 +2149,7 @@ public class VRFusionService extends Service implements SensorEventListener {
                         // All other peers/listeners/resources are closed by normal tracking cleanup.
                         activeTcpClients.remove(client);
                         try{
+                            TRACKING_STATUS.clear(trackingStatusOwner);
                             stopTracking();
                             MainActivity.pcSessionVideoStopped();
                         }finally{completion.stopped(stoppedStartId);}

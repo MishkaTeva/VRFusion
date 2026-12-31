@@ -43,6 +43,19 @@ public final class DecoderSurfaceGeometryTest {
         DecoderSurfaceGeometry.Window replacement=new DecoderSurfaceGeometry.Window(peer,new Object());
         DecoderSurfaceGeometry.Window.Probe p=replacement.begin(1);replacement.retire();
         replacement.complete(p,2,valid);check(replacement.current(2)==null);
+        Fake sdr=new Fake(2160,1080);
+        check(!DecoderSurfaceGeometry.read(sdr).sdr);
+        sdr.values.put("color-transfer",3);check(DecoderSurfaceGeometry.read(sdr).sdr);
+        DecoderSurfaceGeometry.Size color=DecoderSurfaceGeometry.read(sdr);
+        sdr.values.put("hdr-static-info",1);check(!DecoderSurfaceGeometry.read(sdr).sdr);
+        sdr.values.remove("hdr-static-info");sdr.values.put("color-transfer",6);check(!DecoderSurfaceGeometry.read(sdr).sdr);
+        DecoderSurfaceGeometry.Window visual=new DecoderSurfaceGeometry.Window(peer,accepted);
+        DecoderSurfaceGeometry.Window.Probe v=visual.begin(100);visual.complete(v,101,color);
+        check(visual.currentVisual(101)==color&&visual.currentVisual(599)==color);
+        v=visual.begin(600);check(visual.current(600)==null&&visual.currentVisual(600)==color);
+        visual.complete(v,601,null);check(visual.currentVisual(601)==null);
+        v=visual.begin(1100);visual.complete(v,1101,color);check(visual.currentVisual(1849)==color);
+        check(visual.currentVisual(1850)==null);visual.invalidate();check(visual.currentVisual(1851)==null);
         System.out.println("DECODER_SURFACE_GEOMETRY_PASS");
     }
 }

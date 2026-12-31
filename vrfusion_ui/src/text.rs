@@ -453,6 +453,8 @@ catalog! {
     TroubleshootingPeerTimeoutObserved => ("За 2,5 с не получено подтверждение завершения прежнего видеопотока.", "Prior video peer retirement was not confirmed within 2.5 seconds."),
     TroubleshootingPeerTimeoutUnknown => ("Это не доказывает зависание декодера или сбой сети.", "This does not prove a decoder hang or a network fault."),
     TroubleshootingPeerTimeoutCheck => ("Проверь состояние приложения на телефоне и повтори запуск вручную.", "Check the phone app state and retry manually."),
+    PreflightCopy => ("Копировать отчёт JSON", "Copy preflight JSON"),
+    PreflightCopyHint => ("Только текущие локальные наблюдения, без адресов, имён устройств и новых проверок.", "Current local observations only, no addresses, device names or new queries."),
     DiagnosticSnapshotCopy => ("Копировать JSON", "Copy diagnostic JSON"),
     DiagnosticHistoryEnable => ("История ПК (60 с)", "PC history (60 s)"),
     DiagnosticHistoryCopy => ("Копировать историю ПК", "Copy PC history"),

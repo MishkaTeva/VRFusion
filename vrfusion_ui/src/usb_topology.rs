@@ -73,6 +73,32 @@ struct Camera { endpoint: Alias, problem: Option<ProblemKind>, branch: Option<Br
 #[derive(Clone, PartialEq, Eq)]
 struct Census { cameras: Vec<Camera>, adb_interfaces: Option<Vec<Alias>> }
 
+impl Snapshot {
+    pub(super) fn sanitized_json(self)->Option<String>{
+        fn num<T:std::fmt::Display>(v:Option<T>)->String{v.map(|n|n.to_string()).unwrap_or_else(||"null".into())}
+        let observation=match self{
+            Self::Unknown=>"null".into(),
+            Self::Observed{cameras,problem_cameras,problem_codes,relation,adb_interfaces}=>{
+                if usize::from(cameras)>MAX_CAMERAS||adb_interfaces.is_some_and(|n|usize::from(n)>MAX_DEVICES)||
+                    (cameras!=2&&relation!=Relation::Unknown){return None;}
+                let codes=match (problem_cameras,problem_codes){
+                    (None,None)=>"null".into(),
+                    (Some(n),Some(c)) if n<=cameras&&u16::from(n)==u16::from(c.failed_start_10)+u16::from(c.disabled_22)+u16::from(c.failed_post_start_43)+u16::from(c.other)=>
+                        format!(r#"{{"code_10":{},"code_22":{},"code_43":{},"other":{}}}"#,c.failed_start_10,c.disabled_22,c.failed_post_start_43,c.other),
+                    _=>return None,
+                };
+                let relation=match relation{
+                    Relation::Unknown=>"unknown",Relation::SameNearestHub=>"same_nearest_hub",
+                    Relation::SharedUpstreamHub=>"shared_upstream_hub",Relation::SharedController=>"shared_controller",
+                    Relation::DifferentControllers=>"different_controllers",
+                };
+                format!(r#"{{"camera_functions":{cameras},"problem_cameras":{},"problem_codes":{codes},"relationship":"{relation}","adb_compatible_interfaces":{},"selected_phone_mapping":"unknown"}}"#,num(problem_cameras),num(adb_interfaces))
+            }
+        };
+        Some(format!(r#"{{"schema_version":1,"scope":"pc_local_preflight","kind":"usb_topology","observation":{observation}}}"#))
+    }
+}
+
 /// One normalized metadata view. No unknown/software ancestor is skipped.
 /// Controller is terminal by definition; don't walk PCI/ACPI/machine parents.
 fn trace(endpoint: Alias, mut parent: impl FnMut(Alias) -> Option<Alias>,

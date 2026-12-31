@@ -22,6 +22,17 @@
     <string name="camera_ir_full">Глубина · ч/б</string>
     <string name="status_stopping">Остановка…</string>
     <string name="status_stop">Стоп</string>
+    <string name="tracking_state_idle">Трекинг: неактивен</string>
+    <string name="tracking_state_starting">Трекинг: локальный запуск</string>
+    <string name="tracking_state_retarget">Трекинг: смена адреса, прежний трекер работает</string>
+    <string name="tracking_state_resolving">Трекинг: определение адреса</string>
+    <string name="tracking_state_resolving_previous">Трекинг: определение нового адреса, прежний трекер работает</string>
+    <string name="tracking_state_active">Трекинг: локальные датчики работают · приём на ПК не подтверждён</string>
+    <string name="tracking_state_invalid">Трекинг не запущен: адрес отсутствует или некорректен</string>
+    <string name="tracking_state_resolve_failed">Трекинг не запущен: не удалось определить подходящий адрес</string>
+    <string name="tracking_state_resolve_failed_previous">Новый адрес недоступен, прежний трекер работает</string>
+    <string name="tracking_state_setup_failed">Трекинг не запущен: ошибка локальной службы, датчиков или сокета</string>
+    <string name="tracking_state_setup_failed_previous">Ошибка нового запуска, прежний трекер работает</string>
     <string name="status_start">Старт</string>
     <string name="view_auto_recentered">АВТО-ЦЕНТРОВКА ВЗГЛЯДА</string>
     <string name="video_receiving">Приём видео</string>
@@ -74,6 +85,9 @@
     <string name="ui_preview_title">Геометрия стерео</string>
     <string name="ui_preview_description">Масштабная схема экрана, рамок изображения, центров глаз и разделителя</string>
     <string name="ui_preview_size">Экран %1$d × %2$d px\nПоток %3$d × %4$d px</string>
+    <string name="peripheral_shade_title">Затемнение периферии</string>
+    <string name="peripheral_shade_value">Затемнение периферии: %1$d%%</string>
+    <string name="peripheral_shade_hint">По умолчанию выключено. Локальное затемнение краёв каждого глаза только для текущего подтверждённого потока H.264 SDR (0–35%). Закрой настройки для просмотра. При смене потока или геометрии сбрасывается. Снижает периферическую видимость; улучшение комфорта и безопасность не доказаны.</string>
     <string name="ui_optics_section">ОПТИКА · ВИДЕО</string>
     <string name="ui_picture_scale">Масштаб изображения</string>
     <string name="ui_vertical_offset">Смещение по вертикали</string>
@@ -101,6 +115,9 @@
     <string name="playback_stats_running">Считаю кадры текущего воспроизведения 2 секунды…</string>
     <string name="playback_stats_unknown">Нет актуального замера только воспроизведения. Сначала включи обычное воспроизведение с выключенным микрофоном.</string>
     <string name="playback_stats_result">Кадры: в очередь %1$d · отброшено при переполнении %2$d · принято AudioTrack %3$d · наблюдаемая очередь %4$d–%5$d</string>
+    <string name="local_diag_copy">Копировать JSON</string>
+    <string name="local_diag_copied">JSON скопирован</string>
+    <string name="local_diag_copy_hint">Только явное копирование текущих числовых измерений. Без адресов, идентификаторов, логов, изображений и звука; автоматической отправки нет.</string>
     <string name="playback_stats_hint">Только локальные счётчики, без записи PCM, микрофона, изменения громкости, скорости или отправки. Отбрасывание очереди не равно сбою AudioTrack; принятые кадры не доказывают слышимый звук.</string>
     <string name="ui_tracking_section">ТРЕКИНГ ГОЛОВЫ</string>
     <string name="ui_roll_inversion">Инверсия наклона (roll)</string>

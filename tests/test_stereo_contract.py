@@ -805,8 +805,8 @@ class HudContractTest(unittest.TestCase):
         start=java_block(service,r"\bint\s+onStartCommand\s*\([^)]*\)")
         self.assertIn("if(!pcStart&&!isRunning&&!startOrder.pending()&&numericIp!=null)",start)
         self.assertIn("LOCAL_CONSENT.take(intent.getStringExtra(EXTRA_IMU_PRIORITY),ip,SystemClock.elapsedRealtime())",start)
-        self.assertIn("targetHost,immediateDestination,startId,imuPriorityRequested)",start)
-        self.assertIn("hostToResolve,destination,startOrder.latestStartId(),false)",start)
+        self.assertIn("targetHost,immediateDestination,startId,imuPriorityRequested,statusAttempt,ticket)",start)
+        self.assertIn("hostToResolve,destination,startOrder.latestStartId(),false,statusAttempt,ticket)",start)
         self.assertNotIn("getBooleanExtra(EXTRA_IMU_PRIORITY",start)
         track=java_block(service,r"\bboolean\s+startTracking\s*\([^)]*\)")
         self.assertIn("imuPriorityAttempted=imuPriorityRequested&&ImuTrafficPriority.privateV4(destination.getHostAddress())",track)
@@ -1322,6 +1322,65 @@ class StereoContractTest(unittest.TestCase):
         self.assertIn("trackingAddressDraft.observe(active,ipInput.getText().toString(),destination)",view)
         self.assertIn("ipInput.setEnabled(!active&&startButtonAction==ButtonAction.START)",view)
         self.assertNotIn("putString(",view)
+
+    def test_peripheral_shade_is_local_explicit_and_below_hud(self):
+        ui=source(ANDROID.with_name("MainActivity.java"))
+        self.assertLess(ui.index("root.addView(surfaceView"),ui.index("root.addView(shadeView"))
+        self.assertLess(ui.index("root.addView(shadeView"),ui.index("root.addView(stereoContainer"))
+        scope=java_block(ui,r"\bPeripheralShade\s+shadeCandidate\([^)]*\)")
+        for required in ("currentVideo(worker)","lease.observe()","worker.submittedSdrGeometry(now)",
+                         "VRFusionService.peekDriverDisplay()","MediaFormat.MIMETYPE_VIDEO_AVC.equals(worker.mime())",
+                         "applied.cameraMode!=0","actual.width!=2L*actual.height"):
+            self.assertIn(required,scope)
+        self.assertNotIn("freshDriverDisplay()",scope)
+        for forbidden in ("sendUdpToDriver","startVideoReceiver","saveDisplaySettings","putInt","setBrightness"):
+            self.assertNotIn(forbidden,scope)
+        service=source(ANDROID.with_name("VRFusionService.java"))
+        peek=java_block(service,r"\bDisplayRefreshTelemetry.DriverDisplayState\s+peekDriverDisplay\(\)")
+        self.assertIn("return driverDisplayState(false);".replace(" ",""),peek)
+        self.assertIn("clearShade();",java_block(ui,r"\bvoid\s+stopVideoReceiver\(\)"))
+        self.assertIn("if(!fromUser)return;",ui.replace(" ",""))
+
+    def test_local_diagnostic_copy_only_on_current_typed_receipt(self):
+        ui=source(ANDROID.with_name("MainActivity.java"))
+        copy=java_block(ui,r"\bvoid\s+copyPlaybackStats\(\)")
+        self.assertIn("LocalDiagnosticExport.playback(sample.result())",copy)
+        self.assertEqual(copy.count("sample.result()"),2)
+        self.assertIn("sample!=playbackDiagnostic",copy)
+        self.assertIn("diagnosticCopyVisible(playbackStatsCopy)",copy)
+        self.assertIn("playbackStatsAllowed()",copy)
+        timeline=java_block(ui,r"\bvoid\s+copyTimeline\(\)")
+        self.assertIn("timelineExport==receipt",timeline)
+        self.assertEqual(timeline.count("receipt.current("),2)
+        self.assertIn("timelineAllowed()",timeline)
+        self.assertIn("copyLocalDiagnostic(checked)",timeline)
+        clipboard=java_block(ui,r"\bboolean\s+copyLocalDiagnostic\(String json\)")
+        self.assertIn("setPrimaryClip(",clipboard)
+        self.assertNotIn("getPrimaryClip",clipboard)
+        vsync=java_block(ui,r"\bvoid\s+copyVsync\(\)")
+        self.assertIn("vsyncExport==receipt",vsync)
+        self.assertEqual(vsync.count("receipt.current("),2)
+        self.assertIn("vsyncAllowed()",vsync)
+        self.assertIn("copyLocalDiagnostic(checked)",vsync)
+        for block in (copy,timeline,vsync,clipboard):
+            for forbidden in ("sendUdpToDriver","startVideoReceiver","getText()","System.currentTimeMillis"):
+                self.assertNotIn(forbidden,block)
+
+    def test_tracking_start_status_is_separate_and_ticket_fenced(self):
+        service=source(ANDROID.with_name("VRFusionService.java"))
+        start=java_block(service,r"\bint\s+onStartCommand\(Intent intent, int flags, int startId\)")
+        self.assertLess(start.index("longticket=startOrder.begin(targetHost)"),start.index("TRACKING_STATUS.bind("))
+        self.assertLess(start.index("!startOrder.finish(ticket)"),start.index("TRACKING_STATUS.failed(trackingStatusOwner,statusAttempt,ticket,true"))
+        self.assertLess(start.index("if(pcStart&&!pcStartStillOwned(pcToken))"),start.index("TRACKING_STATUS.failed(trackingStatusOwner,statusAttempt,ticket,true"))
+        finish=java_block(service,r"\bint\s+finishStartCommand\([^)]*\)")
+        self.assertLess(finish.index("startTracking("),finish.index("TRACKING_STATUS.active("))
+        self.assertLess(finish.index("if(pcStart&&!pcStartStillOwned(pcToken))"),finish.index("TRACKING_STATUS.active("))
+        ui=source(ANDROID.with_name("MainActivity.java"))
+        tracking=java_block(ui,r"\bvoid\s+updateTrackingStartStatus\(\)")
+        self.assertIn("VRFusionService.trackingStartPhase()",tracking)
+        self.assertNotIn("connectionStatus",tracking)
+        for forbidden in ("dispatchTrackingIntent","startVideoReceiver","sendUdpToDriver","getTrackingDestination"):
+            self.assertNotIn(forbidden,tracking)
 
     def test_driver_eye_and_pipe_geometry(self):
         geometry = driver_geometry()

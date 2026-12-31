@@ -642,6 +642,7 @@ jobs:
           app_src/com/vrfusion/tracker/DecodedOutputDrain.java \
           app_src/com/vrfusion/tracker/DecoderSurfaceGeometry.java \
           app_src/com/vrfusion/tracker/StereoGeometry.java \
+          app_src/com/vrfusion/tracker/PeripheralShade.java \
           app_src/com/vrfusion/tracker/FocusChartSession.java \
           app_src/com/vrfusion/tracker/FullPanelAlignmentSession.java \
           app_src/com/vrfusion/tracker/PortableOpticsRecipe.java \
@@ -663,12 +664,14 @@ jobs:
           app_src/com/vrfusion/tracker/DiscoveryProtocol.java \
           app_src/com/vrfusion/tracker/AudioWire.java \
           app_src/com/vrfusion/tracker/PlaybackQueueSample.java \
+          app_src/com/vrfusion/tracker/LocalDiagnosticExport.java \
           app_src/com/vrfusion/tracker/PlaybackMute.java \
           app_src/com/vrfusion/tracker/AudioCapture.java \
           app_src/com/vrfusion/tracker/TcpCommandLine.java \
           app_src/com/vrfusion/tracker/NumericIp.java \
           app_src/com/vrfusion/tracker/TrackingDestination.java \
           app_src/com/vrfusion/tracker/TrackingAddressDraft.java \
+          app_src/com/vrfusion/tracker/TrackingStartStatus.java \
           app_src/com/vrfusion/tracker/UpdateChecker.java \
           app_src/com/vrfusion/tracker/CodecDoctorCache.java \
           app_src/com/vrfusion/tracker/CodecDoctorStore.java \
@@ -720,16 +723,19 @@ jobs:
         java -cp "$classes" com.vrfusion.tracker.DiscoveryProtocolTest
         java -cp "$classes" com.vrfusion.tracker.AudioWireTest
         java -cp "$classes" com.vrfusion.tracker.PlaybackQueueSampleTest
+        java -cp "$classes" com.vrfusion.tracker.LocalDiagnosticExportTest
         java -cp "$classes" com.vrfusion.tracker.PlaybackMuteTest
         java -cp "$classes" com.vrfusion.tracker.AudioCaptureTest
         java -cp "$classes" com.vrfusion.tracker.TcpCommandLineTest
         java -cp "$classes" com.vrfusion.tracker.NumericIpTest
         java -cp "$classes" com.vrfusion.tracker.TrackingDestinationTest
         java -cp "$classes" com.vrfusion.tracker.TrackingAddressDraftTest
+        java -cp "$classes" com.vrfusion.tracker.TrackingStartStatusTest
         java -cp "$classes" com.vrfusion.tracker.RollInversionTest
         java -cp "$classes" com.vrfusion.tracker.DecodedOutputDrainTest
         java -cp "$classes" com.vrfusion.tracker.DecoderSurfaceGeometryTest
         java -cp "$classes" com.vrfusion.tracker.StereoGeometryTest
+        java -cp "$classes" com.vrfusion.tracker.PeripheralShadeTest
         java -cp "$classes" com.vrfusion.tracker.FocusChartSessionTest
         java -cp "$classes" com.vrfusion.tracker.FullPanelAlignmentSessionTest
         java -cp "$classes" com.vrfusion.tracker.OpticsRecipeSessionTest

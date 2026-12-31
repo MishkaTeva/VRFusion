@@ -1,5 +1,5 @@
 //! Explicit, local L3 firewall profile card. Separate from socket snapshots.
-//! No automatic reads, network, export or settings changes; an expired COM
+//! No automatic reads, network, automatic export or settings changes; an expired COM
 //! worker still owns its slot until actual completion. Never join on UI.
 use crate::firewall_preflight::{self, Display, Inbound, Profile, ProfileState, RequestState, Snapshot, Ticket, Toggle};
 use crate::text::Text;
@@ -79,6 +79,13 @@ impl Probe {
         let value = self.state.display(now);
         if !enabled || (!self.publish && !self.pending()) { Display::Idle } else { value }
     }
+    fn copy_candidate(&mut self,enabled:bool,now:Instant,shown:Snapshot)->Option<String>{
+        self.begin_frame(enabled,now);
+        match self.display(enabled,now){
+            Display::Ready(current) if current==shown=>Some(current.sanitized_json()),
+            _=>None,
+        }
+    }
     pub(super) fn ui(&mut self, ui: &mut egui::Ui, enabled: bool, en: bool) {
         let enabled = enabled && ui.is_enabled();
         self.begin_frame(enabled, Instant::now());
@@ -104,7 +111,10 @@ impl Probe {
                 ui.label(Text::FirewallExpired.get(en));
                 if self.pending() { ui.label(Text::FirewallStillPending.get(en)); }
             },
-            Display::Ready(Snapshot::Unknown) => { ui.label(Text::FirewallUnknown.get(en)); },
+            Display::Ready(Snapshot::Unknown) => {
+                ui.label(Text::FirewallUnknown.get(en));
+                crate::diagnostic_snapshot::copy_preflight_button(ui,enabled,en,||self.copy_candidate(enabled,Instant::now(),Snapshot::Unknown));
+            },
             Display::Ready(Snapshot::Observed(profiles)) => {
                 for (profile, state) in Profile::ALL.into_iter().zip(profiles) {
                     let label = match profile {
@@ -122,6 +132,8 @@ impl Probe {
                         }
                     }
                 }
+                let shown=Snapshot::Observed(profiles);
+                crate::diagnostic_snapshot::copy_preflight_button(ui,enabled,en,||self.copy_candidate(enabled,Instant::now(),shown));
             }
         }
         response.rect
@@ -140,6 +152,19 @@ mod tests {
     use super::*;
     use crate::firewall_preflight::Settings;
     use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+    #[test] fn preflight_copy_reconciles_age_and_scope(){
+        let now=Instant::now();let mut probe=Probe::default();let value=observed();
+        let ticket=probe.state.begin(true,now).unwrap();probe.publish=true;
+        assert!(probe.state.complete(ticket,value,now));
+        assert_eq!(probe.copy_candidate(true,now,value),Some(value.sanitized_json()));
+        assert!(probe.copy_candidate(true,now,Snapshot::Unknown).is_none());
+        assert!(probe.copy_candidate(true,now+Duration::from_secs(30),value).is_none());
+        assert!(probe.copy_candidate(true,now,value).is_none());
+        let mut probe=Probe::default();let ticket=probe.state.begin(true,now).unwrap();probe.publish=true;
+        assert!(probe.state.complete(ticket,value,now));
+        assert!(probe.copy_candidate(false,now,value).is_none());
+        assert!(probe.copy_candidate(true,now,value).is_none());
+    }
     fn observed() -> Snapshot { Snapshot::Observed([
         ProfileState::Inactive,
         ProfileState::Active(Settings { enabled: Toggle::On, default_inbound: Inbound::Block, block_all_inbound: Toggle::Unknown }),

@@ -1,0 +1,38 @@
+package com.vrfusion.tracker;
+public final class LocalDiagnosticExportTest {
+    private static void check(boolean ok){if(!ok)throw new AssertionError("export contract");}
+    public static void main(String[] args){
+        PlaybackQueueSample.Result p=new PlaybackQueueSample.Result(96000,480,95520,0,1920);
+        String q=LocalDiagnosticExport.playback(p);
+        check(q.equals("{\"schema_version\":1,\"scope\":\"android_local\",\"kind\":\"playback_queue\",\"window_ms\":2000,\"sample_rate_hz\":48000,\"offered_frames\":96000,\"overflow_frames\":480,\"written_frames\":95520,\"min_queue_frames\":0,\"max_queue_frames\":1920}"));
+        check(LocalDiagnosticExport.playback(null)==null);
+        check(LocalDiagnosticExport.playback(new PlaybackQueueSample.Result(0,0,1,1,2))==null);
+        check(LocalDiagnosticExport.playback(new PlaybackQueueSample.Result(1,-1,1,1,2))==null);
+        check(LocalDiagnosticExport.playback(new PlaybackQueueSample.Result(1,0,Long.MAX_VALUE,1,2))==null);
+        check(LocalDiagnosticExport.playback(new PlaybackQueueSample.Result(1,0,1,2,1))==null);
+        check(LocalDiagnosticExport.playback(new PlaybackQueueSample.Result(1,0,1,0,1921))==null);
+        FrameTimelineSample.Result t=new FrameTimelineSample.Result(-1.25,2.5,4.125,7);
+        String value=LocalDiagnosticExport.timeline(t);
+        check(value.equals("{\"schema_version\":1,\"scope\":\"android_local\",\"kind\":\"software_frame_timeline\",\"callback_count\":60,\"min_slack_us\":-1250,\"median_slack_us\":2500,\"median_expected_gap_us\":4125,\"deadline_reached\":7}"));
+        check(LocalDiagnosticExport.timeline(new FrameTimelineSample.Result(Double.NaN,0,1,0))==null);
+        check(LocalDiagnosticExport.timeline(new FrameTimelineSample.Result(2,1,1,0))==null);
+        check(LocalDiagnosticExport.timeline(new FrameTimelineSample.Result(1,2,-1,0))==null);
+        check(LocalDiagnosticExport.timeline(new FrameTimelineSample.Result(1,2,1,61))==null);
+        LocalDiagnosticExport.TimedReceipt r=LocalDiagnosticExport.timelineReceipt(t,100);
+        check(value.equals(r.current(100,true)));check(value.equals(r.current(101,true)));
+        check(r.current(100,true)==null&&r.current(102,true)==null);
+        r=LocalDiagnosticExport.timelineReceipt(t,100);
+        check(value.equals(r.current(100+FrameTimelineSample.RESULT_TTL_NS-1,true)));
+        check(r.current(100+FrameTimelineSample.RESULT_TTL_NS,true)==null);
+        r=LocalDiagnosticExport.timelineReceipt(t,100);
+        check(r.current(100,false)==null&&r.current(101,true)==null);
+        VsyncCallbackSample.Result v=new VsyncCallbackSample.Result(50,20,1.25);
+        String vs=LocalDiagnosticExport.vsync(v);
+        check(vs.equals("{\"schema_version\":1,\"scope\":\"android_local\",\"kind\":\"software_vsync_callbacks\",\"interval_count\":60,\"callback_millihz\":50000,\"median_interval_us\":20000,\"jitter_p95_us\":1250}"));
+        check(LocalDiagnosticExport.vsync(new VsyncCallbackSample.Result(51,20,0))==null);
+        check(LocalDiagnosticExport.vsync(new VsyncCallbackSample.Result(50,20,Double.POSITIVE_INFINITY))==null);
+        r=LocalDiagnosticExport.vsyncReceipt(v,100);
+        check(vs.equals(r.current(100,true))&&r.current(101,false)==null&&r.current(102,true)==null);
+        System.out.println("LOCAL_DIAGNOSTIC_EXPORT_PASS");
+    }
+}

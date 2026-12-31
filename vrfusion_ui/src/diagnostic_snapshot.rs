@@ -95,6 +95,16 @@ pub(super) fn copy_button(ui:&mut egui::Ui,enabled:bool,en:bool,capture:impl FnO
     if enabled&&response.clicked(){ui.output_mut(|o|o.copied_text=capture());}
     response.on_hover_text(Text::DiagnosticSnapshotHint.get(en))
 }
+/// Preflight cards supply an exact current typed observation on click, not
+/// the previously formatted UI text. Disabled/unfocused clicks never capture.
+pub(super) fn copy_preflight_button(ui:&mut egui::Ui,enabled:bool,en:bool,capture:impl FnOnce()->Option<String>)->egui::Response{
+    let allowed=enabled&&ui.is_enabled()&&ui.input(|i|i.focused);
+    let response=ui.add_enabled(allowed,egui::Button::new(Text::PreflightCopy.get(en)));
+    if allowed&&response.clicked()&&ui.input(|i|i.focused){
+        if let Some(json)=capture(){ui.output_mut(|o|o.copied_text=json);}
+    }
+    response.on_hover_text(Text::PreflightCopyHint.get(en))
+}
 // H4 additive PC-only history. Nothing is retained until explicit opt-in.
 const HISTORY_WINDOW: Duration = Duration::from_secs(60);
 const HISTORY_INTERVAL: Duration = Duration::from_secs(1);
@@ -536,6 +546,37 @@ mod tests{
         assert!(unknown.contains("\"status\":\"already_running\""));
         assert!(unknown.contains("\"delivery_path\":\"ffmpeg\",\"publication_rate_millifps\":null,\"owned_native_stages\":null"));
         assert!(unknown.contains("\"phone_decoder_activity\":null"));
+    }
+    #[test] fn preflight_copy_requires_focus_and_current_click_receipt(){
+        let ctx=egui::Context::default();let calls=Cell::new(0);
+        let at=Cell::new(egui::Pos2::ZERO);
+        let draw=|enabled,focused,events,available|ctx.run(egui::RawInput{
+            screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(400.,200.))),
+            focused,events,..Default::default()},|ctx|{
+                egui::CentralPanel::default().show(ctx,|ui|{
+                    let response=copy_preflight_button(ui,enabled,true,||{
+                        calls.set(calls.get()+1);
+                        if available{Some(r#"{"schema_version":1}"#.into())}else{None}
+                    });
+                    at.set(response.rect.center());
+                });
+            });
+        assert!(draw(true,true,vec![],true).platform_output.copied_text.is_empty());
+        let pos=at.get();let click=|pressed|egui::Event::PointerButton{pos,button:egui::PointerButton::Primary,pressed,modifiers:egui::Modifiers::NONE};
+        let press=vec![egui::Event::PointerMoved(pos),click(true)];let release=vec![click(false)];
+        assert!(draw(false,true,press.clone(),true).platform_output.copied_text.is_empty());
+        assert!(draw(false,true,release.clone(),true).platform_output.copied_text.is_empty());
+        assert!(draw(true,false,press.clone(),true).platform_output.copied_text.is_empty());
+        assert!(draw(true,false,release.clone(),true).platform_output.copied_text.is_empty());
+        assert_eq!(calls.get(),0);
+        draw(true,true,vec![],true);
+        assert!(draw(true,true,press.clone(),true).platform_output.copied_text.is_empty());
+        assert!(draw(true,true,release.clone(),false).platform_output.copied_text.is_empty()); // stale at click
+        assert_eq!(calls.get(),1);
+        draw(true,true,vec![],true);
+        assert!(draw(true,true,press,true).platform_output.copied_text.is_empty());
+        assert_eq!(draw(true,true,release,true).platform_output.copied_text,r#"{"schema_version":1}"#);
+        assert_eq!(calls.get(),2);
     }
     #[test]fn clipboard_output_only_on_explicit_enabled_click(){
         let calls=Cell::new(0);

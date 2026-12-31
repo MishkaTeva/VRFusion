@@ -1942,3 +1942,51 @@ reported locally; raw coordinates/IDs never leave the driver. UI expires recent
 reports at the conservative request-bound age of one second. This is a practical
 contextual reference when standing still, not independently measured floor,
 sole contact, physical accuracy or an automatic offset/calibration.
+
+### H5 manual local peripheral shade (Android)
+Settings → Optics: select 0–35% for the currently confirmed ordinary H.264
+SDR stream, then close Settings. Zero is off and the choice is never saved.
+A local paired radial black-alpha overlay is clipped to the two actual
+visible eye content rectangles, below HUD/status/controls, with transparent
+central radius. It uses exact applied source shift, current selected
+peer/route and bounded decoded-buffer SDR metadata; unknown color, camera
+mode, changed geometry/peer, interruption, Stop or lifecycle loss retires
+the choice. No codec, brightness, system, audio, tracking or network change,
+no automatic response to motion or tracking loss. It reduces peripheral
+visibility and is not a safety boundary or a proven comfort improvement.
+
+### H4 Android local diagnostic copy
+In Settings, **Copy JSON sample** is available for a completed current
+local playback queue sample or an idle software VSync/frame-timeline sample.
+The action rechecks the exact audio owner/lease or focused idle timeline
+receipt and age on click, uses fixed typed numeric keys with explicit units,
+and copies only that report (never the whole Settings text). No raw callbacks,
+addresses, identifiers, paths, clocks, PCM, images, logs or automated
+transmission. The clipboard is only written on explicit consent; it is
+never read. The JSON is diagnostic evidence, not physical display latency,
+audio underrun count, audible playback, or a calibration result.
+
+### G5 local tracking-start status (Android)
+The phone's bottom bar separates tracking startup from video reception.
+An accepted start records local starting/resolving, actual local sensor
+setup completion, or a bounded 10-second invalid address/resolution/setup
+failure. When a retarget fails and the previous tracker is still running,
+the label makes that distinction. An accepted resolver's exact service
+instance and start ticket gate completion; delayed/cancelled or replaced
+requests cannot overwrite the current label. Rejected starts do not replace
+an active/pending owner. No retry, new network query, tracking or audio
+control, host string, identifier, or stored history is added. Locally
+running sensors do not prove reception by the PC or a displayed frame.
+
+### H4/L3/H6 desktop preflight JSON copy
+The separate local socket, firewall profile and USB topology cards offer
+**Copy preflight JSON** only for their current completed 30-second
+request-bound receipt and a focused enabled click. Each report is independent:
+fixed VRFusion port-presence states; profile settings with known inactive
+distinct from unknown; or aggregate camera-function counts, fixed PnP problem
+categories and observed topology relation. No IP, PID, paths, rule or device
+names, serials, USB aliases, token, raw logs or timestamps. Copy rechecks the
+same displayed observation, never launches a new query, and does not change
+firewall or device state. Unknown is not a negative result, the port report
+is not a bind/conflict/reachability guarantee, and topology is not physical
+bandwidth or selected phone identity. No automatic clipboard read or send.

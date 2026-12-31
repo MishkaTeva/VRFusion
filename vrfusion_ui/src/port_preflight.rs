@@ -32,6 +32,23 @@ fn port_state(mask:Option<u8>,index:usize)->Observed {
         None=>Observed::Unknown,
     }
 }
+impl Snapshot {
+    fn sanitized_json(self)->Option<String>{
+        let mut rows=Vec::with_capacity(UDP_PORTS.len()+TCP_USB_PORTS.len());
+        let state=|v:Observed|match v{Observed::Present=>"present",Observed::NoneObserved=>"none_observed",Observed::Unknown=>"unknown"};
+        for (ports,protocol,v4,v6) in [
+            (&UDP_PORTS[..],"udp",self.udp4,self.udp6),
+            (&TCP_USB_PORTS[..],"tcp_usb_listener",self.tcp4,self.tcp6)]{
+            let valid=(1u8<<ports.len())-1;
+            if [v4,v6].into_iter().flatten().any(|bits|bits&!valid!=0){return None;}
+            for (index,port) in ports.iter().enumerate(){
+                rows.push(format!(r#"{{"protocol":"{protocol}","port":{port},"ipv4":"{}","ipv6":"{}"}}"#,
+                    state(port_state(v4,index)),state(port_state(v6,index))));
+            }
+        }
+        Some(format!(r#"{{"schema_version":1,"scope":"pc_local_preflight","kind":"local_sockets","observations":[{}]}}"#,rows.join(",")))
+    }
+}
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
 struct Layout {
     first_row:usize,row_size:usize,port:usize,listen_state:Option<usize>,
@@ -219,6 +236,13 @@ impl Probe {
             None=>Display::Idle,
         }
     }
+    fn copy_candidate(&mut self,enabled:bool,now:Instant,shown:Snapshot)->Option<String>{
+        self.reconcile(enabled,now);
+        match self.display(enabled,now){
+            Display::Ready(current) if current==shown=>current.sanitized_json(),
+            _=>None,
+        }
+    }
     pub(super) fn ui(&mut self,ui:&mut egui::Ui,enabled:bool,en:bool){
         let enabled=enabled&&ui.is_enabled();
         self.reconcile(enabled,Instant::now());
@@ -257,6 +281,7 @@ impl Probe {
                         ui.label(format!("{protocol} {port} · IPv4: {} · IPv6: {}",state(port_state(v4,index)),state(port_state(v6,index))));
                     }
                 }
+                crate::diagnostic_snapshot::copy_preflight_button(ui,enabled,en,||self.copy_candidate(enabled,Instant::now(),snapshot));
             }
         }
         response.rect
@@ -266,6 +291,22 @@ impl Probe {
 mod tests{
     use super::*;
 
+    #[test] fn preflight_copy_is_fixed_and_current(){
+        let now=Instant::now();let value=Snapshot{udp4:Some(1),udp6:None,tcp4:Some(0),tcp6:Some(4)};
+        let json=value.sanitized_json().unwrap();
+        assert_eq!(json.matches("\"port\":").count(),7);
+        assert!(json.contains(r#"{"protocol":"udp","port":9550,"ipv4":"present","ipv6":"unknown"}"#));
+        assert!(json.contains(r#"{"protocol":"tcp_usb_listener","port":9552,"ipv4":"none_observed","ipv6":"present"}"#));
+        assert!(Snapshot{udp4:Some(16),..value}.sanitized_json().is_none());
+        let mut probe=Probe::default();probe.latest=Some(Latest::Ready(now,value));
+        assert_eq!(probe.copy_candidate(true,now,value),Some(json));
+        assert!(probe.copy_candidate(true,now,Snapshot::default()).is_none());
+        assert!(probe.copy_candidate(true,now+SNAPSHOT_TTL,value).is_none());
+        assert!(probe.copy_candidate(true,now,value).is_none());
+        let mut probe=Probe::default();probe.latest=Some(Latest::Ready(now,value));
+        assert!(probe.copy_candidate(false,now,value).is_none());
+        assert!(probe.copy_candidate(true,now,value).is_none());
+    }
     #[cfg(windows)]
     #[test]
     #[ignore = "Explicit local IP Helper read-only snapshot; never in CI"]

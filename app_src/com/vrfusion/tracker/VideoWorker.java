@@ -317,6 +317,16 @@ final class VideoWorker extends VideoSession {
                 &&isCurrentPeer(peer)&&!stopped()?size:null;
     }
 
+    DecoderSurfaceGeometry.Size submittedSdrGeometry(long now){
+        DecoderSurfaceGeometry.Window window=surfaceGeometry;
+        PeerOutput output=peerOutput;Object accepted=acceptedPeerLifetime;
+        long peer=currentPeerId();
+        if(stopped()||peer==0||window==null||!window.matches(output,accepted))return null;
+        DecoderSurfaceGeometry.Size size=window.currentVisual(now);
+        return surfaceGeometry==window&&peerOutput==output&&acceptedPeerLifetime==accepted
+                &&isCurrentPeer(peer)&&!stopped()?size:null;
+    }
+
     @Override Decoder openDecoder(String mime) throws Exception {
         if (stopped() || !surface.isValid()) return null;
         if (peerDoviP81 != null) {

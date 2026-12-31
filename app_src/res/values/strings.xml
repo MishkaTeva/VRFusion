@@ -23,6 +23,17 @@
     <string name="status_stopping">Stopping…</string>
     <string name="status_stop">Stop</string>
     <string name="status_start">Start</string>
+    <string name="tracking_state_idle">Tracking: inactive</string>
+    <string name="tracking_state_starting">Tracking: starting locally</string>
+    <string name="tracking_state_retarget">Tracking: changing destination; previous tracker running</string>
+    <string name="tracking_state_resolving">Tracking: resolving address</string>
+    <string name="tracking_state_resolving_previous">Tracking: resolving new address; previous tracker running</string>
+    <string name="tracking_state_active">Tracking: local sensors running · PC reception unconfirmed</string>
+    <string name="tracking_state_invalid">Tracking not started: invalid or missing address</string>
+    <string name="tracking_state_resolve_failed">Tracking not started: address could not be resolved to a usable destination</string>
+    <string name="tracking_state_resolve_failed_previous">New address unavailable; previous tracker still running</string>
+    <string name="tracking_state_setup_failed">Tracking start failed: local service or sensor/socket setup</string>
+    <string name="tracking_state_setup_failed_previous">Tracking start failed; previous tracker still running</string>
     <string name="view_auto_recentered">VIEW AUTO-RECENTERED</string>
     <string name="video_receiving">Video receiving</string>
     <string name="settings_center">Center</string>
@@ -74,6 +85,9 @@
     <string name="ui_preview_title">Stereo geometry</string>
     <string name="ui_preview_description">Scale diagram of the phone screen, image bounds, eye centers and divider</string>
     <string name="ui_preview_size">Screen %1$d × %2$d px\nStream %3$d × %4$d px</string>
+    <string name="peripheral_shade_title">Peripheral shade</string>
+    <string name="peripheral_shade_value">Peripheral shade: %1$d%%</string>
+    <string name="peripheral_shade_hint">Off by default. Local per-eye edge darkening for the current confirmed H.264 SDR stream only (0–35%). Close Settings to see it; resets if the stream or geometry changes. Reduced peripheral visibility is not a safety feature or proven comfort improvement.</string>
     <string name="ui_optics_section">OPTICS · VIDEO</string>
     <string name="ui_picture_scale">Picture zoom</string>
     <string name="ui_vertical_offset">Vertical shift</string>
@@ -101,6 +115,9 @@
     <string name="playback_stats_running">Counting the existing playback for 2 seconds…</string>
     <string name="playback_stats_unknown">No current playback-only observation. Start existing playback with microphone off first.</string>
     <string name="playback_stats_result">Frames: queued %1$d · overflow dropped %2$d · accepted by AudioTrack %3$d · observed queue %4$d–%5$d</string>
+    <string name="local_diag_copy">Copy JSON sample</string>
+    <string name="local_diag_copied">Copied JSON</string>
+    <string name="local_diag_copy_hint">Explicit copy of current numeric sample only. No addresses, identifiers, logs, images or audio; nothing sent automatically.</string>
     <string name="playback_stats_hint">Local counts only, no PCM recording, microphone, system volume, rate change or transmission. Queue drops are not native underruns; written frames do not prove audible output.</string>
     <string name="ui_tracking_section">HEAD TRACKING</string>
     <string name="ui_roll_inversion">Invert roll (tilt)</string>

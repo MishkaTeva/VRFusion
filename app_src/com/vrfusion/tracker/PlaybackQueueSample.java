@@ -6,7 +6,7 @@ package com.vrfusion.tracker;
 final class PlaybackQueueSample {
     static final long DURATION_MS=2000,RESULT_TTL_MS=10000;
     static final int CAPACITY_FRAMES=4*AudioWire.MAX_FRAMES;
-    private static final long MAX_COUNT=48000L*20;
+    static final long MAX_COUNT=AudioWire.RATE*20L;
     enum State { COLLECTING, COMPLETE, UNKNOWN }
     static final class Result {
         final long offeredFrames,overflowFrames,writtenFrames;

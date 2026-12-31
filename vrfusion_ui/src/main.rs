@@ -3348,6 +3348,11 @@ impl eframe::App for VRFusionApp {
 }
 
 impl VRFusionApp {
+    fn usb_topology_shared_idle(st:&AppState,now:Instant)->bool{
+        !st.driver_sample.is_some_and(|sample|sample.is_current(now)||sample.imu_is_current(now))
+            &&current_driver_binding(st,now).is_none()&&!driver_binding_receipt_in_future(st,now)
+            &&!st.driver_binding_fault&&!st.overlay_ok
+    }
     fn usb_topology_allowed(&self,ctx:&egui::Context,closing:bool,update_busy:bool)->bool {
         if closing||update_busy||self.preview||self.tab!=Tab::Kinect||self.update_probe.installing()
             ||!ctx.input(|i|i.focused){return false;}
@@ -3356,7 +3361,7 @@ impl VRFusionApp {
         // that no other process owns a USB device.
         let st=lock_unpoisoned(&self.state);
         let now=Instant::now();
-        !self.selection_locked(&st,now)&&!st.driver_sample.is_some_and(|sample|sample.is_current(now))&&!st.overlay_ok
+        !self.selection_locked(&st,now)&&Self::usb_topology_shared_idle(&st,now)
     }
 
     fn historical_audit_allowed(&self,closing:bool,update_busy:bool)->bool{
@@ -5223,8 +5228,12 @@ impl VRFusionApp {
                         });
                         Self::kinect_diag_card(ui,&mut self.kinect_diag,driver_current&&!self.preview,en,now);
                         let usb_allowed=self.usb_topology_allowed(ctx,closing,update_busy);
+                        let usb_shared=Arc::clone(&self.state);
                         Self::card(ui, Text::UsbTopologyTitle.get(en), |ui| {
-                            self.usb_topology_probe.ui(ui,usb_allowed,en);
+                            self.usb_topology_probe.ui(ui,usb_allowed,en,||{
+                                let shared=lock_unpoisoned(&usb_shared);
+                                usb_allowed&&Self::usb_topology_shared_idle(&shared,Instant::now())
+                            });
                         });
                         if !self.preview && self.vrchat_probe.is_none() && self.vrchat_retry_at.is_none_or(|t| now >= t) {
                             match vrchat::Probe::start(now) {

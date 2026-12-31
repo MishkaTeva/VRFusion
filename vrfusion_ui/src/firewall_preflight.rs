@@ -35,6 +35,25 @@ pub(super) enum ProfileState { Inactive, Active(Settings) }
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(super) enum Snapshot { #[default] Unknown, Observed([ProfileState; 3]) }
 
+impl Snapshot {
+    pub(super) fn sanitized_json(self)->String{
+        let observation=match self{
+            Self::Unknown=>"null".into(),
+            Self::Observed(profiles)=>{
+                let toggle=|v|match v{Toggle::On=>"on",Toggle::Off=>"off",Toggle::Unknown=>"unknown"};
+                let inbound=|v|match v{Inbound::Allow=>"allow",Inbound::Block=>"block",Inbound::Unknown=>"unknown"};
+                let rows=["domain","private","public"].into_iter().zip(profiles).map(|(name,state)|match state{
+                    ProfileState::Inactive=>format!(r#"{{"profile":"{name}","active":false}}"#),
+                    ProfileState::Active(s)=>format!(r#"{{"profile":"{name}","active":true,"enabled":"{}","default_inbound":"{}","block_all_inbound":"{}"}}"#,
+                        toggle(s.enabled),inbound(s.default_inbound),toggle(s.block_all_inbound)),
+                }).collect::<Vec<_>>();
+                format!("[{}]",rows.join(","))
+            }
+        };
+        format!(r#"{{"schema_version":1,"scope":"pc_local_preflight","kind":"firewall_profiles","observation":{observation}}}"#)
+    }
+}
+
 /// Provider boundary: only fixed numeric values from read-only getters.
 /// No HRESULT, exception string, rule enumeration or system-specific identity.
 pub(super) trait Provider {
@@ -202,6 +221,11 @@ impl RequestState {
 mod tests {
     use super::*;
 
+    #[test] fn sanitized_firewall_is_exact(){
+        assert_eq!(Snapshot::Unknown.sanitized_json(),r#"{"schema_version":1,"scope":"pc_local_preflight","kind":"firewall_profiles","observation":null}"#);
+        let value=Snapshot::Observed([ProfileState::Inactive,ProfileState::Active(Settings{enabled:Toggle::On,default_inbound:Inbound::Block,block_all_inbound:Toggle::Unknown}),ProfileState::Active(Settings{enabled:Toggle::Off,default_inbound:Inbound::Allow,block_all_inbound:Toggle::Off})]);
+        assert_eq!(value.sanitized_json(),r#"{"schema_version":1,"scope":"pc_local_preflight","kind":"firewall_profiles","observation":[{"profile":"domain","active":false},{"profile":"private","active":true,"enabled":"on","default_inbound":"block","block_all_inbound":"unknown"},{"profile":"public","active":true,"enabled":"off","default_inbound":"allow","block_all_inbound":"off"}]}"#);
+    }
     #[cfg(windows)]
     #[test]
     #[ignore = "Explicit local read-only Firewall COM getters; never in CI"]
