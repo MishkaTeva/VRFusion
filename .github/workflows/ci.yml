@@ -203,6 +203,7 @@ jobs:
           tests\test_stereo_downscale_plan.cpp
           tools\native_nvenc\test_h2_decoder_ack.cpp
           tools\native_nvenc\test_h2_wire.cpp
+          tools\native_nvenc\test_h2_au_frame.cpp
           tests\test_vsync_phase_advisor.cpp
           tests\test_phone_mount_alignment.cpp
           tests\test_focus_zoom_preview.cpp
@@ -224,6 +225,7 @@ jobs:
         "%RUNNER_TEMP%\phone_mount_alignment_cli.exe" --synthetic || exit /b 1
         cl /nologo /W4 /WX /O2 /utf-8 /EHsc /std:c++17 /Fo"%RUNNER_TEMP%\lens_calibration_preview_cli.obj" /Fe"%RUNNER_TEMP%\lens_calibration_preview_cli.exe" tools\diagnostics\lens_calibration_preview_cli.cpp || exit /b 1
         "%RUNNER_TEMP%\lens_calibration_preview_cli.exe" --synthetic || exit /b 1
+        python -B tests/test_lens_calibration_manual_cli.py "%RUNNER_TEMP%\lens_calibration_preview_cli.exe" || exit /b 1
         cl /nologo /W4 /WX /O2 /utf-8 /EHsc /std:c++17 /I"driver_vrfusion\src" /Fo"%RUNNER_TEMP%\test_one_euro_filter.obj" /Fe"%RUNNER_TEMP%\test_one_euro_filter.exe" "tests\test_one_euro_filter.cpp" || exit /b 1
         "%RUNNER_TEMP%\test_one_euro_filter.exe" || exit /b 1
         cl /nologo /W4 /WX /O2 /utf-8 /EHsc /std:c++17 /I"driver_vrfusion\src" /Fo"%RUNNER_TEMP%\test_joint_confidence.obj" /Fe"%RUNNER_TEMP%\test_joint_confidence.exe" "tests\test_joint_confidence.cpp" || exit /b 1
@@ -395,6 +397,7 @@ jobs:
           tools/native_nvenc/test_stereo_downscale_session.cpp \
           tools/native_nvenc/test_h2_decoder_ack.cpp \
           tools/native_nvenc/test_h2_wire.cpp \
+          tools/native_nvenc/test_h2_au_frame.cpp \
           tests/test_vsync_phase_advisor.cpp \
           tests/test_phone_mount_alignment.cpp \
           tests/test_focus_zoom_preview.cpp \
@@ -417,6 +420,7 @@ jobs:
         "$RUNNER_TEMP/phone_mount_alignment_cli" --synthetic
         g++ -std=c++17 -Wall -Wextra -Werror -pedantic -O2 tools/diagnostics/lens_calibration_preview_cli.cpp -o "$RUNNER_TEMP/lens_calibration_preview_cli"
         "$RUNNER_TEMP/lens_calibration_preview_cli" --synthetic
+        python -B tests/test_lens_calibration_manual_cli.py "$RUNNER_TEMP/lens_calibration_preview_cli"
         g++ -std=c++17 -Wall -Wextra -Werror -pedantic -O2 -Idriver_vrfusion/src tests/test_one_euro_filter.cpp -o "$RUNNER_TEMP/test_one_euro_filter"
         "$RUNNER_TEMP/test_one_euro_filter"
         g++ -std=c++17 -Wall -Wextra -Werror -pedantic -O2 -Idriver_vrfusion/src tests/test_joint_confidence.cpp -o "$RUNNER_TEMP/test_joint_confidence"
@@ -545,6 +549,7 @@ jobs:
           app_src/com/vrfusion/tracker/ImuTrafficPriority.java \
           app_src/com/vrfusion/tracker/H2DecoderAck.java \
           app_src/com/vrfusion/tracker/H2Wire.java \
+          app_src/com/vrfusion/tracker/H2AuFrame.java \
           app_src/com/vrfusion/tracker/GyroFreshness.java \
           app_src/com/vrfusion/tracker/GyroRestDiagnostic.java \
           app_src/com/vrfusion/tracker/VsyncCallbackSample.java \
@@ -601,6 +606,7 @@ jobs:
         java -cp "$classes" com.vrfusion.tracker.ImuTrafficPriorityTest
         java -cp "$classes" com.vrfusion.tracker.H2DecoderAckTest
         java -cp "$classes" com.vrfusion.tracker.H2WireTest
+        java -cp "$classes" com.vrfusion.tracker.H2AuFrameTest
         java -cp "$classes" com.vrfusion.tracker.GyroFreshnessTest
         java -cp "$classes" com.vrfusion.tracker.GyroRestDiagnosticTest
         java -cp "$classes" com.vrfusion.tracker.VsyncCallbackSampleTest

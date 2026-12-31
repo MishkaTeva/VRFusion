@@ -1417,3 +1417,81 @@ geometry requires exact complete output/crop fields and a positive admitted
 ordinal. The codec alone issues no permission: the separate ACK state machine,
 same-connection AU framing, trusted owner binding and real decoder output
 correlation are still required before any scaled stream can be enabled.
+
+H2 candidate data framing now has a dedicated `H2A1` record: four magic
+bytes, a big-endian unsigned payload length (1 byte through 2 MiB),
+a positive big-endian signed 64-bit consecutive ordinal starting at 1,
+and exactly that many original Annex-B bytes. This is not a legacy stream
+format. Both ends validate a structurally single AVC/HEVC picture, with
+repeated parameter sets and IDR required on the first frame; there is no
+wire IDR flag. This is structural validation, not full RBSP decoding or
+proof of SDR color metadata. A malformed, truncated or failed record retires
+the connection adapter instead of resynchronizing. The Android reader keeps
+at most 32 exact positive input PTS-to-ordinal mappings, published only after
+the complete-AU submission callback succeeds; a dropped output consumes its
+mapping without a visible ACK. Duplicate/unknown release or exhausted ledger
+retires it. No actual MediaCodec caller, authentication, session negotiation,
+socket activation or downscale is added by this adapter. Both H2 framing
+tests use the same fixture; the native test can also emit its two records
+to a local test file for the Java reader to consume byte for byte.
+
+R7 manual floor plane check is available on the Kinect tab while the
+Control Center is focused and no streaming session is active or uncertain.
+Enter independent X/Y/Z floor-contact measurements in millimetres in one
+coordinate frame (+Y up), explicitly confirm each entry, and add at least
+four distinct horizontal positions (up to 32). Calculate fits the centered
+equal-weight plane `Y = slopeX * X + slopeZ * Z + offset`, using the native
+reference's 150 mm minor-axis spread, 15° tilt, 25 mm RMS and 60 mm maximum
+residual bounds. The plane is reported only when all checks pass; adding or
+removing a retained point invalidates the result. Uncommitted entries are
+not part of the calculation. Leaving the tab, losing
+eligibility or closing the draft clears entries. This calculator does not
+read Kinect, modify floor/profile/Chaperone, persist points or infer a safe
+walking area. It checks consistency of manually entered measurements, not
+their provenance or physical accuracy.
+
+T4 manual sole offset calculator is a separate idle-only card on the same
+tab. Enter independently measured foot-reference Y and physical-floor Y in
+millimetres for each selected depth; the R7 fitted floor is not a substitute.
+It requires at least two distinct depths in each of four bins over
+1500–3200 mm, excludes ambiguous bin edges 1925/2350/2775 mm, accepts up to
+32 manually confirmed samples, and rejects duplicate depths. The reference
+four-knot envelope bounds offsets to ±40 mm and slope to 0.03, with constant
+clamping outside the extreme knots. A residual RMS above 25 mm refuses the
+candidate; the maximum residual is also reported. Neither an unaccepted fit,
+fallback value nor the manually entered measurements alters tracking or
+saved calibration; closing or losing eligibility discards the draft.
+
+L1 manual limb hinge-axis check is available on the Kinect tab. Paste the
+same explicit `VRFUSION_TWIST_AXIS_FIT_V1` input accepted by
+[`fbt_twist_axis_cli`](../tools/diagnostics/fbt_twist_axis_cli.md), with one
+limb and epoch, independent proximal directions, a sign hint and increasing
+relative timestamps. Confirm independently observed inputs and calculate.
+The exact model requires at least eight samples, observable cross products,
+at least 30° sweep, non-ambiguous sign and at most 12° RMS wobble. A refusal
+does not yield an axis. The result has only the numerical unit axis and
+aggregate quality. The source text is consumed and the editor's undo state
+cleared; no files are read, no data is saved or sent, no live pose is changed.
+
+A5/D5 manual per-eye/per-channel estimator on the Optics tab accepts the
+following bounded text with one normalized radius pair per row (6–256):
+
+```text
+VRFUSION_LENS_RADIAL_V1
+SCOPE left red 1
+POINT reference_r observed_r
+```
+
+The last line is a format placeholder, not a measured point. Scope selects
+`left`/`right`, `red`/`green`/`blue`, and a positive maximum normalized
+radius ≤2. All rows must use the same independently established center and
+normalization; the calculator cannot determine physical center/scale. The
+same input, terminated with LF or CRLF, can be passed explicitly to
+`lens_calibration_preview_cli --independent-normalized-radii` (default OFF
+and `--synthetic` remain unchanged). The numerical fitter enforces at least
+four distinct radii spanning 25% of domain, condition ≤1e6, coefficients
+within ±1.5, analytic derivative ≥0.05 across the entire domain, and maximum
+residual ≤0.005. Refusal contains no coefficients. UI reports one selected
+channel only; it does not apply or save optical distortion, change HDR,
+infer another eye/channel, or verify physical lens accuracy. Both manual
+text editors clear on consumption, loss of eligibility, or closure.

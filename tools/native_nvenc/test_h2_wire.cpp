@@ -29,8 +29,12 @@ int main(int argc,char** argv){
         const bool expected=line[0]=='1';line.erase(0,2);line+='\n';
         auto r=Parse(line,challenge,s);
         if(r.has_value()!=expected){std::cerr<<"row "<<rows<<'\n';return 1;}
-        if(r){if(accepted>=validRecords.size())return 2;validRecords[accepted++]=*r;
-            if(Encode(*r,challenge)!=line)return 1;if(good.empty())good=line;}
+        if(r){
+            if(accepted>=validRecords.size())return 2;
+            validRecords[accepted++]=*r;
+            if(Encode(*r,challenge)!=line)return 1;
+            if(good.empty())good=line;
+        }
     }
     if(!input.eof()||rows!=25||accepted!=6)return 2;
     auto replace=[&](std::string target,std::string replacement){auto a=good;a.replace(a.find(target),target.size(),replacement);return a;};
