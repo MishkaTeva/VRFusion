@@ -181,6 +181,7 @@ pub(super) struct DriverSample {
     native_drops: Option<u64>,
     depth_coverage: Option<([u8; 3], Duration)>,
     depth_grid9: Option<([u8; 9], u8, Duration)>,
+    depth_stability: Option<super::depth_quality::Stability>,
     yaw_neutral_ready: Option<bool>,
 }
 
@@ -231,6 +232,7 @@ impl DriverSample {
         let mut native_drops = None;
         let mut depth_coverage = None;
         let mut depth_grid9 = None;
+        let mut depth_stability = None;
         let mut yaw_neutral_ready = None;
         let mut yaw_neutral_seen = false;
         let mut depth_edge_bits = None;
@@ -248,6 +250,7 @@ impl DriverSample {
                 "DEPTH_AGE" => 2,
                 "DEPTH_GRID9" => 4,
                 "DEPTH_EDGE_BITS" => 8,
+                "DEPTH_STABILITY" => 16,
                 _ => 0,
             };
             if depth_component != 0 {
@@ -278,6 +281,7 @@ impl DriverSample {
                     }),
                     8 => depth_edge_bits = value.filter(|v| decimal(v))
                         .and_then(|v| v.parse::<u8>().ok()).filter(|v| *v <= 15),
+                    16 => depth_stability = value.and_then(super::depth_quality::Stability::parse),
                     _ => unreachable!(),
                 }
                 continue;
@@ -387,6 +391,7 @@ impl DriverSample {
                 (Some(g), Some(b), Some(a)) => Some((g, b, a)),
                 _ => None,
             },
+            depth_stability,
             yaw_neutral_ready,
         }
     }
@@ -442,6 +447,10 @@ impl DriverSample {
     pub(super) fn depth_grid9(self, now: Instant) -> Option<([u8; 9], u8)> {
         let (values, bits, age) = self.depth_grid9?;
         (age.saturating_add(now.checked_duration_since(self.received)?) < RADAR_TTL).then_some((values, bits))
+    }
+
+    pub(super) fn depth_stability(self,now:Instant)->Option<super::depth_quality::Stability>{
+        self.depth_stability?.at_poll(self.received,now)
     }
 
     // Sampled durations at the driver/encoder handoff, not FPS or headset latency.

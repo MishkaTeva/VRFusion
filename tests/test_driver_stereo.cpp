@@ -307,7 +307,8 @@ static void testLocalDriverControls() {
             case Cmd::MAP_AXIS_ROUTE:text+=" 0123456789abcdef 0123456789abcdef0123456789abcdef -1 1 1 1 -1";break;
             case Cmd::GET_FBT_DESKTOP_V2:text+=" 0123456789abcdef";break;
             case Cmd::FBT_FREEZE_DESKTOP_V2:text+=" 0123456789abcdef 0123456789abcdef0123456789abcdef 1 1 1 CONFIRM_HEADSET_REMOVED";break;
-            case Cmd::SELECT_KINECT:text+=" 0123456789abcdef 0123456789abcdef0123456789abcdef 1";break;
+            case Cmd::SELECT_KINECT:case Cmd::CANCEL_ELBOW_PREVIEW:text+=" 0123456789abcdef 0123456789abcdef0123456789abcdef 1";break;
+            case Cmd::PREVIEW_ELBOW_FILTER:text+=" 0123456789abcdef 0123456789abcdef0123456789abcdef 1 1234";break;
             case Cmd::SET_IPD:text+=" .064";break;
             case Cmd::SET_NECK_OFFSET:case Cmd::SET_DEADZONE:case Cmd::SET_SMOOTH:text+=" .1";break;
             case Cmd::MAP_AXIS:case Cmd::MAP_BTN:case Cmd::SET_STICK_SRC:text+=" 1 1";break;

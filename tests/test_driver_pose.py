@@ -75,6 +75,7 @@ fixture = r'''
 #include <vector>
 #include "fbt_calibration.h"
 #include "floor_geometry.h"
+#include "depth_stability.h"
 
 #include "mirror_lifecycle.h"
 #include "gpu_device_loss.h"
@@ -607,6 +608,12 @@ static void testRadarLifecycleRetirement() {
     for(int c:g_depthCoverage)assert(c==-1);
     for(int c:g_depthCoverage3x3)assert(c==-1);
     assert(g_depthLowEdgeBits==0);
+    // Fresh aggregate is valid only on the current active sensor and stable tilt generation.
+    int cells[9]={};
+    for(uint64_t i=0;i<8;++i)assert(g_depthStability.Observe(now+i*110,now+i*110,0,cells));
+    assert(ReadDepthStability(now+770,0));assert(!ReadDepthStability(now+770,1));
+    g_kinectSelectedActive=false;assert(!ReadDepthStability(now+770,0));
+    RetireRadarSensorSamples();g_kinectSelectedActive=true;assert(!ReadDepthStability(now+770,0));
     fill();sample=ReadRadarTelemetry(now+1);
     assert(sample.floorAgeMs==1&&sample.obstacleAgeMs==1&&sample.depthCoverageAgeMs==1);
     sample=ReadRadarTelemetry(now+999);
@@ -2185,6 +2192,24 @@ static void testSdkSmoothingRebase() {
         for(auto& role:roles)assert(role.m_interp.vel[0]>0);
     }
 }
+static void testAdaptiveElbowOutputRawGate(){
+    const vr::HmdQuaternion_t q{1,0,0,0};
+    FixtureClock::value=FixtureClock::time_point{}+std::chrono::milliseconds(1000);
+    FixturePoseInterpolator f,legacy;
+    f.SetAdaptivePosition(true);assert(f.OnKinectSample(0,0,0,q,false,true,4.5f));assert(legacy.OnKinectSample(0,0,0,q,false,true,4.5f));
+    FixtureClock::step(33);assert(f.OnKinectSample(.05f,0,0,q,false,true,4.5f));assert(legacy.OnKinectSample(.05f,0,0,q,false,true,4.5f));
+    assert(f.currPos[0]>0&&f.currPos[0]<legacy.currPos[0]&&near(f.adaptiveRaw[0],.05));
+    FixtureClock::step(33);assert(f.OnKinectSample(.10f,0,0,q,false,true,4.5f));assert(near(f.adaptiveRaw[0],.10));
+    const float prior=f.currPos[0];FixtureClock::step(33);assert(!f.OnKinectSample(1.0f,0,0,q,false,true,4.5f));assert(near(f.currPos[0],prior)&&near(f.adaptiveRaw[0],.10)&&near(f.vel[0],0));
+    FixtureClock::step(33);assert(!f.OnKinectSample(1.0f,0,0,q,false,true,4.5f));
+    FixtureClock::step(33);assert(f.OnKinectSample(1.0f,0,0,q,false,true,4.5f));assert(near(f.currPos[0],1)&&near(f.adaptiveRaw[0],1)&&near(f.vel[0],0));
+    FixtureClock::step(33);assert(!f.OnKinectSample(2.0f,0,0,q,true,true,4.5f));assert(!f.initialized&&near(f.vel[0],0));
+    FixtureClock::step(33);assert(f.OnKinectSample(.30f,0,0,q,false,true,4.5f));assert(near(f.currPos[0],.30)&&near(f.vel[0],0));
+    FixtureClock::step(-50);assert(!f.OnKinectSample(.31f,0,0,q,false,true,4.5f));assert(!f.initialized&&near(f.vel[0],0));FixtureClock::step(100);assert(f.OnKinectSample(.30f,0,0,q,false,true,4.5f));
+    f.SetAdaptivePosition(false);assert(!f.initialized);FixtureClock::step(33);assert(!f.OnKinectSample(2.f,0,0,q,true,true,4.5f));assert(!f.initialized&&f.awaitMeasuredAfterAdaptive);FixtureClock::step(33);assert(!f.OnKinectSample(2.f,0,0,q,true,true,4.5f));FixtureClock::step(33);assert(f.OnKinectSample(.25f,0,0,q,false,true,4.5f));assert(!f.awaitMeasuredAfterAdaptive);assert(near(f.currPos[0],.25)&&near(f.vel[0],0));
+    FixtureTrackerUpdates t;t.m_legSeated=nullptr;t.m_fbtIndex=6;assert(t.SetAdaptiveElbowOutput(true));assert(!t.SetAdaptiveElbowOutput(true));t.SetTracked(false);assert(!t.m_interp.adaptivePosition);FixtureClock::step(33);t.UpdatePose(1.f,0,0,q,true,true,true);assert(!t.m_tracked&&t.m_interp.awaitMeasuredAfterAdaptive);FixtureClock::step(33);t.UpdatePose(.2f,0,0,q,true,false,true);assert(t.m_tracked&&!t.m_interp.awaitMeasuredAfterAdaptive);
+    t.m_fbtIndex=0;assert(!t.SetAdaptiveElbowOutput(true));assert(!t.m_interp.adaptivePosition);
+}
 static void testSdkSmoothingRebaseInferredAndPendingSpike() {
     const vr::HmdQuaternion_t identity{1,0,0,0}, turn{0,0,1,0};
     const auto at=[](uint64_t t){fixtureTickMs=t;FixtureClock::value=FixtureClock::time_point{}+std::chrono::milliseconds(t);};
@@ -2526,6 +2551,7 @@ int main() {
     testNativeCopyDeviceLossEvidence();
     testSdkSmoothingMode();
     testSdkSmoothingRebase();
+    testAdaptiveElbowOutputRawGate();
     testSdkSmoothingRebaseInferredAndPendingSpike();
     testDesktopV2();
     testHmdWorldAlignment(); testFbtPersistenceWithoutPoseLock(); testFrozenDriverEntryPoint();
@@ -2835,6 +2861,7 @@ torso_collision_fixture = r'''
 #include <cstdint>
 #include <limits>
 #include <optional>
+#include <mutex>
 #include "fbt_calibration.h"
 #include "floor_geometry.h"
 #include "torso_collision_guard.h"
@@ -2848,6 +2875,7 @@ struct ElbowCall {
     void UpdatePose(float a,float b,float c,int,bool,bool i,bool,bool config){x=a;y=b;z=c;inferred=i;strict=config;++updates;}
     void InvalidateOffsetPose(){++invalid;}
     void HoldPoseZeroVel(){++holds;}
+    bool SetAdaptiveElbowOutput(bool enabled){assert(!enabled);return false;}
 };
 static ElbowCall left{},right{};
 static ElbowCall* g_trackerLeftElbow=&left;static ElbowCall* g_trackerRightElbow=&right;
@@ -2911,6 +2939,7 @@ static void Sample(Case c={}){
     std::array<int,8> profile{};profile.fill(c.profileApplied?25:0);
     const int lelbQuat=0,relbQuat=0;
     const auto proximalQuat=[](size_t,int q){return q;};
+    const bool elbowAdaptive=false;std::unique_lock<std::mutex> elbowOwner;
 ''' + section("auto applyElbowTorsoGuard =", "                        {\n                            std::lock_guard<std::mutex> lock(g_fbtMutex);") + r'''
 }
 static void raw(bool mirror=false){
@@ -3142,6 +3171,13 @@ class DriverPoseTests(unittest.TestCase):
         self.assertEqual(stat.count(";YAW_NEUTRAL_READY="),1)
         self.assertLess(stat.index("reply = std::string(statBuf)"),stat.index(";YAW_NEUTRAL_READY="))
         self.assertIn("if (local) {\n                    bool yawImuAlive=false;",stat)
+        self.assertEqual(stat.count(";DEPTH_STABILITY="),1)
+        self.assertLess(stat.index("reply = std::string(statBuf)"),stat.index(";DEPTH_STABILITY="))
+        local_depth=stat[stat.index("if (local) {\n                    // Read the aggregate"):stat.index("if (local) {\n                    bool yawImuAlive=false;")]
+        self.assertIn("depthRouteOwner.lock()",local_depth)
+        self.assertIn("ReadDepthStability(GetTickCount64(),depthTilt)",local_depth)
+        self.assertIn("g_kinectSensorSelector.Active()",local_depth)
+        self.assertIn(";DEPTH_STABILITY=",local_depth)
         self.assertIn("yawImuAge < vrfusion::HmdImuStream::kGyroHoldMs",stat)
         session_branch=command[command.index("if (isSessionCmd)"):command.index("if(dispatch.kind==Command::SET_IPD_SHIFT")]
         self.assertIn("HandleImuSessionControl(g_imuSession,cmd,local,",session_branch)
@@ -3200,6 +3236,9 @@ class DriverPoseTests(unittest.TestCase):
         self.assertIn("g_kinectMirror.load()==radarMirror&&currentCenterZ==centerZ",radar)
         self.assertLess(radar.index("for (int dy = 0;"),radar.index("published=evidenceAt(GetTickCount64()"))
         self.assertIn("g_lastDepthCoverageMs=published.coverage?depthSampleMs:0;",radar)
+        self.assertIn("published.coverage&&depthTiltBefore==depthTiltAfter",radar)
+        self.assertIn("g_depthStability.Observe(depthSampleMs,GetTickCount64(),depthTiltAfter,g_depthCoverage3x3)",radar)
+        self.assertIn("if(!usableDepth)",radar)
         self.assertIn("g_lastObstacleSampleMs=published.obstacleStamp;",radar)
         self.assertIn("if(!published.grid)std::fill_n(rp.grid",radar)
         self.assertIn("rp.headX=rp.headY=rp.headZ=rp.floorY=0.f;",radar)
@@ -3323,7 +3362,8 @@ class DriverPoseTests(unittest.TestCase):
             self.assertIn(name, smoothing)
         self.assertIn("if(tracker)tracker->RebaseSmoothingMode();", smoothing)
         self.assertLess(smoothing.index("g_ctrlRight->RebaseSmoothingMode()"), smoothing.index("if (smoothing.enabled)"))
-        self.assertEqual(src.count("m_interp.HoldPublishedAndInvalidateBaseline();"),2)
+        self.assertEqual(src.count("m_interp.HoldPublishedAndInvalidateBaseline();"),3)
+        self.assertIn("if(m_interp.adaptivePosition)m_interp.HoldPublishedAndInvalidateBaseline();",src)
         sdk = section("static bool SafeSmoothSkeleton(", "static bool SafeGetImageFrame(")
         self.assertLess(sdk.index("sm <= 0.0f"), sdk.index("NuiTransformSmooth("))
         self.assertIn("sp.fPrediction = 0.25f * (1.0f - sm * 0.5f);", sdk)

@@ -325,4 +325,8 @@
     <string name="frame_timeline_unknown">No current valid frame timeline sample.</string>
     <string name="frame_timeline_result">Deadline headroom: min %1$.2f ms · median %2$.2f ms · non-positive at callback %3$d/%4$d · deadline to expected present %5$.2f ms median</string>
     <string name="frame_timeline_hint">Predicted local software schedule only. No video start, display changes, actual missed-frame count, physical scanout or latency measurement.</string>
+    <string name="full_alignment_open">Open full-window optical grid</string>
+    <string name="full_alignment_hint">30 s idle-only reference at the same requested window geometry. Tap anywhere or press Back to close. No lens calibration, video or saved setting changes.</string>
+    <string name="full_alignment_description">Optical alignment reference. Tap anywhere to close.</string>
+    <string name="full_alignment_unavailable">Full-window grid unavailable: exact window extent or idle state not verified.</string>
 </resources>

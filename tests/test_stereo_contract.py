@@ -482,7 +482,7 @@ class HudContractTest(unittest.TestCase):
         click = self.method("toggleAlignment")
         self.assertLess(click.index("if(!alignmentAllowed())return;"), click.index("alignmentVisible=true;"))
         self.assertIn("if(alignmentVisible){hideAlignment();return;}", click)
-        draw = self.method("onDraw")
+        draw = java_block(self.java[self.java.index("private final class CalibrationPreview"):self.java.index("private void showSettingsDialog()")],r"\bvoid\s+onDraw\s*\([^)]*\)")
         self.assertIn("panel.preview==this&&panel.reconcileAlignment()", draw)
         self.assertIn("displayPlacement(true)", draw)
         self.assertIn("if(alignment){drawAlignmentEye(canvas,p,true,unit);drawAlignmentEye(canvas,p,false,unit);}", draw)
@@ -514,7 +514,7 @@ class HudContractTest(unittest.TestCase):
                      "startVideoReceiver", "stopVideoReceiver", "explicitVideoStart", "videoFormatChanged",
                      "videoCodecChanged", "makeCurrentActivity", "toggleTrackingService", "buildStereoVRUI"):
             self.assertIn("clearAlignmentSchematic()", self.method(name), name)
-        self.assertIn("clearOwnAlignment()", self.method("onSizeChanged"))
+        self.assertIn("clearOwnAlignment()", java_block(self.java[self.java.index("private final class CalibrationPreview"):self.java.index("private void showSettingsDialog()")],r"\bvoid\s+onSizeChanged\s*\([^)]*\)"))
         preview = java_block(self.java, r"class\s+CalibrationPreview\s+extends\s+View")
         self.assertIn("if(!hasWindowFocus)clearOwnAlignment();", preview)
         dialog = self.method("showSettingsDialog")
@@ -522,6 +522,39 @@ class HudContractTest(unittest.TestCase):
         self.assertIn("panel.clearCalibrationPreviews();view.setPadding(l,t,r,b);", dialog)
         self.assertIn("hideAlignment();hideFocusChart();", self.method("clearCalibrationPreviews"))
         self.assertIn("alignmentVisible=false;", self.method("hideAlignment"))
+
+    def test_full_alignment_exact_window_local_lease_and_retirement(self):
+        gate=self.method("fullAlignmentAllowed")
+        for required in ("Looper.getMainLooper()","settingsPanel==this","settingsDialog==dialog","window.getDecorView().hasWindowFocus()","proximityInteractiveUnlocked()","!UPDATES.busy()","h2SurfaceFence==null","!VIDEO.isQuarantined()","!VRFusionService.trackingBusy()","==ButtonAction.START","worker==null||(currentVideo(worker)&&worker.connectedPeer==0)","renderSurface.isValid()"):
+            self.assertIn(required,gate)
+        scope=java_block(self.java,r"\bFullPanelAlignmentSession\.Scope\s+fullAlignmentScope\s*\([^)]*\)")
+        for required in ("rootLayout.getLocationOnScreen(origin)","renderSurface,videoHolder,rootLayout.getWidth(),rootLayout.getHeight()","videoSize.width,videoSize.height,eyeScale,eyeOffsetY,dividerWidth,eyeSepX,camMode"):
+            self.assertIn(required,scope)
+        start=self.method("openFullAlignment")
+        for required in ("!fullAlignmentButton.isShown()","window.findViewById(android.R.id.content)","!windowMatches(host,scope)","fullAlignment.open(scope,fullAlignmentAllowed(),SystemClock.elapsedRealtime())","underlay.setVisibility(View.INVISIBLE)","frame.addView(v,","v.postDelayed(()->closeFullAlignment(v,false),FullPanelAlignmentSession.LIMIT_MS)"):
+            self.assertIn(required,start)
+        self.assertIn("visible.width()==view.getWidth()&&visible.height()==view.getHeight()",self.method("windowMatches"))
+        self.assertIn("fullAlignment.current(v.ticket,fullAlignmentScope(),",self.method("fullAlignmentCurrent"))
+        self.assertIn("windowMatches(v,v.ticket.scope)",self.method("fullAlignmentCurrent"))
+        end=self.method("closeFullAlignment")
+        for required in ("fullAlignmentView!=v","fullAlignment.close(v.ticket)","setVisibility(fullAlignmentPriorVisibility)","removeView(v)"):
+            self.assertIn(required,end)
+        self.assertIn("closeFullAlignment(fullAlignmentView,false)",self.method("clearCalibrationPreviews"))
+        self.assertIn("reconcileFullAlignment();",self.method("refreshSwitchStates"))
+        view=java_block(self.java,r"class\s+FullAlignmentView\s+extends\s+View")
+        self.assertIn("if(!fullAlignmentCurrent(this))",view)
+        self.assertIn("if(!focused&&fullAlignmentView==this)closeFullAlignment(this,false)",view)
+        self.assertIn("setOnClickListener(v->closeFullAlignment(this,false))",view)
+        for body in (gate,scope,start,end,view):
+            self.assertNotRegex(body,r"sendUdp|saveDisplay|SharedPreferences|startService|requestPermissions|setFrameRate|KEEP_SCREEN_ON")
+        renderer=source(ANDROID.with_name("FullPanelAlignmentRenderer.java"))
+        self.assertIn("StereoGeometry.alignmentLines(placement,true)",renderer)
+        self.assertIn("c.clipRect(rect.left,rect.top,rect.right,rect.bottom)",renderer)
+        self.assertNotRegex(renderer,r"Bitmap|SurfaceTexture|MediaCodec|Camera")
+        for locale in ("values","values-ru"):
+            strings=source(ROOT/"app_src"/"res"/locale/"strings.xml")
+            for key in ("full_alignment_open","full_alignment_hint","full_alignment_description","full_alignment_unavailable"):
+                self.assertIn('name="'+key+'"', strings)
 
     def test_focus_chart_is_local_idle_schematic_and_hold_only(self):
         gate=self.method("focusChartAllowed")
@@ -536,7 +569,7 @@ class HudContractTest(unittest.TestCase):
         for required in ("MotionEvent.ACTION_CANCEL","MotionEvent.ACTION_UP","MotionEvent.ACTION_POINTER_DOWN",
                          "MotionEvent.ACTION_POINTER_UP","focusChart.release()"):
             self.assertIn(required,touch)
-        draw=self.method("onDraw")
+        draw=java_block(self.java[self.java.index("private final class CalibrationPreview"):self.java.index("private void showSettingsDialog()")],r"\bvoid\s+onDraw\s*\([^)]*\)")
         self.assertLess(draw.index("focusRenderer.draw("),draw.index("displayPlacement(true)"))
         for body in (gate,toggle,touch,self.method("hideFocusChart")):
             self.assertNotRegex(body,r"sendUdp|saveDisplay|SharedPreferences|startService|requestPermissions|setFrameRate|setVisibility")

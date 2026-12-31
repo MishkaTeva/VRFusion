@@ -2381,6 +2381,13 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         final Button livePreview;
         final Button alignmentButton;
         final Button focusChartButton;
+        final Button fullAlignmentButton;
+        final TextView fullAlignmentStatus;
+        final FullPanelAlignmentSession fullAlignment=new FullPanelAlignmentSession();
+        private FullAlignmentView fullAlignmentView;
+        private View fullAlignmentUnderlay;
+        private int fullAlignmentPriorAccessibility;
+        private int fullAlignmentPriorVisibility;
         final FocusChartSession focusChart=new FocusChartSession();
         private boolean focusChartUi;
         final Button updateBtn;
@@ -2517,6 +2524,12 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             focusChartButton.setOnClickListener(v -> toggleFocusChart());
             controls.addView(focusChartButton);
             addHint(controls,R.string.focus_chart_hint);
+            fullAlignmentButton=createStyledButton(text(R.string.full_alignment_open),UI_CARD);
+            fullAlignmentButton.setLines(2);fullAlignmentButton.setEnabled(false);
+            fullAlignmentButton.setOnClickListener(v -> openFullAlignment());
+            controls.addView(fullAlignmentButton);
+            fullAlignmentStatus=label("",11,UI_MUTED,false);controls.addView(fullAlignmentStatus);
+            addHint(controls,R.string.full_alignment_hint);
             addAdjustment(controls, R.string.ui_picture_scale, 50, 150, 5,
                     () -> Math.round(eyeScale * 100), v -> eyeScale = v / 100f, "%", false);
             addAdjustment(controls, R.string.ui_vertical_offset, -400, 400, 10,
@@ -3780,7 +3793,102 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             preview.invalidate();
         }
 
-        void clearCalibrationPreviews(){hideAlignment();hideFocusChart();}
+        // This chart uses the actual Settings window only if its pixel extent AND
+        // origin equal the current video root. No guessed physical panel geometry.
+        private FullPanelAlignmentSession.Scope fullAlignmentScope(){
+            if(rootLayout==null||videoSize==null||videoHolder==null||renderSurface==null)return null;
+            int[] origin=new int[2];rootLayout.getLocationOnScreen(origin);
+            return new FullPanelAlignmentSession.Scope(renderSurface,videoHolder,rootLayout.getWidth(),rootLayout.getHeight(),origin[0],origin[1],
+                    videoSize.width,videoSize.height,eyeScale,eyeOffsetY,dividerWidth,eyeSepX,camMode);
+        }
+        private boolean fullAlignmentAllowed(){
+            Window window=dialog.getWindow();VideoWorker worker=videoWorker;
+            return android.os.Looper.myLooper()==android.os.Looper.getMainLooper()
+                    &&isAlive(MainActivity.this)&&videoResumed&&activeMainActivity==MainActivity.this
+                    &&settingsPanel==this&&settingsDialog==dialog&&dialog.isShowing()&&window!=null
+                    &&window.getDecorView().getWindowVisibility()==View.VISIBLE&&window.getDecorView().hasWindowFocus()
+                    &&proximityInteractiveUnlocked()&&cameraDialog==null&&!UPDATES.busy()&&h2SurfaceFence==null&&!VIDEO.isQuarantined()
+                    &&!VRFusionService.trackingBusy()&&VIDEO_REQUESTS.buttonAction(VRFusionService.isServiceActive)==ButtonAction.START
+                    &&(worker==null||(currentVideo(worker)&&worker.connectedPeer==0))
+                    &&rootLayout!=null&&videoHolder!=null&&renderSurface!=null&&renderSurface.isValid();
+        }
+        private boolean windowMatches(View view,FullPanelAlignmentSession.Scope scope){
+            if(view==null||scope==null)return false;
+            int[] origin=new int[2];view.getLocationOnScreen(origin);
+            android.graphics.Rect visible=new android.graphics.Rect();
+            return view.getGlobalVisibleRect(visible)&&visible.width()==view.getWidth()&&visible.height()==view.getHeight()
+                    &&scope.matchesWindow(view.getWidth(),view.getHeight(),origin[0],origin[1]);
+        }
+        private final class FullAlignmentView extends View {
+            final FullPanelAlignmentSession.Ticket ticket;
+            final FullPanelAlignmentRenderer renderer;
+            FullAlignmentView(FullPanelAlignmentSession.Ticket ticket){
+                super(MainActivity.this);this.ticket=ticket;renderer=new FullPanelAlignmentRenderer(ticket.scope);
+                setBackgroundColor(Color.BLACK);setContentDescription(text(R.string.full_alignment_description));
+                setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_YES);
+                setFocusable(true);setFocusableInTouchMode(true);
+                setOnClickListener(v->closeFullAlignment(this,false));
+            }
+            @Override protected void onDraw(Canvas c){
+                super.onDraw(c);
+                if(!fullAlignmentCurrent(this)){c.drawColor(Color.BLACK);post(()->closeFullAlignment(this,true));return;}
+                renderer.draw(c);
+            }
+            @Override public void onWindowFocusChanged(boolean focused){
+                super.onWindowFocusChanged(focused);if(!focused&&fullAlignmentView==this)closeFullAlignment(this,false);
+            }
+            @Override protected void onSizeChanged(int w,int h,int ow,int oh){
+                super.onSizeChanged(w,h,ow,oh);if(ow>0&&(w!=ow||h!=oh)&&fullAlignmentView==this)post(()->closeFullAlignment(this,true));
+            }
+            @Override protected void onDetachedFromWindow(){
+                super.onDetachedFromWindow();fullAlignment.close(ticket);
+                if(fullAlignmentView==this)post(()->closeFullAlignment(this,false));
+            }
+        }
+        private boolean fullAlignmentCurrent(FullAlignmentView v){
+            return fullAlignmentView==v&&v.isAttachedToWindow()&&v.isShown()&&fullAlignment.current(v.ticket,fullAlignmentScope(),
+                    fullAlignmentAllowed()&&windowMatches(v,v.ticket.scope),SystemClock.elapsedRealtime());
+        }
+        private void openFullAlignment(){
+            if(fullAlignmentView!=null||!fullAlignmentAllowed()||!fullAlignmentButton.isShown()||!fullAlignmentButton.getGlobalVisibleRect(new android.graphics.Rect()))return;
+            Window window=dialog.getWindow();View host=window==null?null:window.findViewById(android.R.id.content);
+            FullPanelAlignmentSession.Scope scope=fullAlignmentScope();
+            if(!(host instanceof FrameLayout)||((FrameLayout)host).getChildCount()!=1||!windowMatches(host,scope)){
+                setTextIfChanged(fullAlignmentStatus,text(R.string.full_alignment_unavailable));return;
+            }
+            FrameLayout frame=(FrameLayout)host;View underlay=frame.getChildAt(0);
+            hideAlignment();hideFocusChart();
+            FullPanelAlignmentSession.Ticket ticket=fullAlignment.open(scope,fullAlignmentAllowed(),SystemClock.elapsedRealtime());
+            if(ticket==null){setTextIfChanged(fullAlignmentStatus,text(R.string.full_alignment_unavailable));return;}
+            try{
+                FullAlignmentView v=new FullAlignmentView(ticket);
+                fullAlignmentView=v;fullAlignmentUnderlay=underlay;
+                fullAlignmentPriorAccessibility=underlay.getImportantForAccessibility();fullAlignmentPriorVisibility=underlay.getVisibility();
+                underlay.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
+                // The covered settings must not receive focus, keyboard or accessibility actions.
+                underlay.setVisibility(View.INVISIBLE);
+                frame.addView(v,new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,ViewGroup.LayoutParams.MATCH_PARENT));
+                v.requestFocus();setTextIfChanged(fullAlignmentStatus,"");
+                v.postDelayed(()->closeFullAlignment(v,false),FullPanelAlignmentSession.LIMIT_MS);
+            }catch(RuntimeException|OutOfMemoryError unavailable){
+                fullAlignment.close(ticket);closeFullAlignment(fullAlignmentView,true);
+                setTextIfChanged(fullAlignmentStatus,text(R.string.full_alignment_unavailable));
+            }
+        }
+        private void closeFullAlignment(FullAlignmentView v,boolean unavailable){
+            if(v==null||fullAlignmentView!=v)return;
+            fullAlignmentView=null;fullAlignment.close(v.ticket);
+            if(fullAlignmentUnderlay!=null){fullAlignmentUnderlay.setImportantForAccessibility(fullAlignmentPriorAccessibility);fullAlignmentUnderlay.setVisibility(fullAlignmentPriorVisibility);fullAlignmentUnderlay=null;}
+            if(v.getParent() instanceof ViewGroup)((ViewGroup)v.getParent()).removeView(v);
+            if(unavailable)setTextIfChanged(fullAlignmentStatus,text(R.string.full_alignment_unavailable));
+        }
+        void reconcileFullAlignment(){
+            FullAlignmentView v=fullAlignmentView;
+            if(v!=null&&v.getWidth()>0&&!fullAlignmentCurrent(v))closeFullAlignment(v,false);
+            boolean allowed=fullAlignmentAllowed();
+            if(fullAlignmentButton.isEnabled()!=allowed)fullAlignmentButton.setEnabled(allowed);
+        }
+        void clearCalibrationPreviews(){hideAlignment();hideFocusChart();closeFullAlignment(fullAlignmentView,false);}
 
         private void refreshPreviewInfo(){
             if(rootLayout!=null)setTextIfChanged(previewInfo,text(R.string.ui_preview_size,
@@ -3876,6 +3984,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             reconcilePowerDecoderObservation();
             reconcileAlignment();
             reconcileFocusChart();
+            reconcileFullAlignment();
             reconcileGyroRest();
             reconcileProximity();
             reconcileCodecAdvertisement();

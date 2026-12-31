@@ -1,7 +1,29 @@
 //! E4 camera-image coverage presentation. Missing measurements stay absent.
 //! An edge bit describes an entire reported edge, not any one cell's cause.
 use super::telemetry::DriverSample;
-use std::time::Instant;
+use std::time::{Duration,Instant};
+
+// The authoritative sample count and extrema are from the same driver-side
+// depth window; repeated UDP polls do not contribute additional samples.
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub(super) struct Stability {
+    pub count:u8,pub span_ms:u16,pub age_ms:u16,
+    pub ranges:[(u8,u8);9],
+}
+impl Stability {
+    pub(super) fn parse(raw:&str)->Option<Self>{
+        fn num(s:&str)->Option<u16>{if s.is_empty()||s.len()>4||s.len()>1&&s.starts_with('0')||!s.bytes().all(|b|b.is_ascii_digit()){return None;}s.parse().ok()}
+        let mut f=raw.split(',');if f.next()!=Some("1"){return None;}
+        let count=num(f.next()?)?;let span_ms=num(f.next()?)?;let age_ms=num(f.next()?)?;
+        if !(8..=64).contains(&count)||span_ms<750||age_ms>=300||span_ms.checked_add(age_ms)? >=2000{return None;}
+        let mut ranges=[(0,0);9];for pair in &mut ranges{let lo=num(f.next()?)?;let hi=num(f.next()?)?;if lo>hi||hi>100{return None;}*pair=(lo as u8,hi as u8);}
+        f.next().is_none().then_some(Self{count:count as u8,span_ms,age_ms,ranges})
+    }
+    pub(super) fn at_poll(mut self,received:Instant,now:Instant)->Option<Self>{
+        let age=Duration::from_millis(self.age_ms.into()).saturating_add(now.checked_duration_since(received)?);
+        if age>=Duration::from_secs(1){return None;}self.age_ms=age.as_millis() as u16;Some(self)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Cell {
@@ -30,6 +52,16 @@ impl GridPresentation {
 mod tests {
     use super::*;
     use std::time::Duration;
+    #[test]
+    fn stability_window_receipt_is_bounded_and_expires_without_new_poll(){
+        let now=Instant::now();let body="1,8,770,30,0,7,1,8,2,9,3,10,4,11,5,12,6,13,7,14,8,15";
+        let status=format!("DEPTH_STABILITY={body}");let sample=DriverSample::parse(&status,now);
+        let r=sample.depth_stability(now).unwrap();assert_eq!((r.count,r.span_ms,r.age_ms),(8,770,30));assert_eq!(r.ranges[8],(8,15));
+        assert_eq!(sample.depth_stability(now+Duration::from_millis(969)).unwrap().age_ms,999);
+        assert!(sample.depth_stability(now+Duration::from_millis(970)).is_none());assert!(sample.depth_stability(now-Duration::from_millis(1)).is_none());
+        for bad in [format!("{status};{status}"),format!("DEPTH_STABILITY ={body}"),format!("{status};DEPTH_STABILITY"),format!("{status},1"),status.replace("1,8,770,30","1,7,770,30"),status.replace("1,8,770,30","1,8,749,30"),status.replace("1,8,770,30","1,8,1700,300"),status.replace("1,8,770,30","1,8,1990,30"),status.replace("0,7,1,8","8,7,1,8"),status.replace("8,15","8,101"),status.replace("1,8,770,30","1,08,770,30")]{assert!(DriverSample::parse(&bad,now).depth_stability(now).is_none(),"{bad}");}
+        let legacy=DriverSample::parse("DEPTH_AGE=0;DEPTH_GRID9=0,0,0,0,0,0,0,0,0;DEPTH_EDGE_BITS=0",now);assert!(legacy.depth_stability(now).is_none());assert!(legacy.depth_grid9(now).is_some());
+    }
     #[test]
     fn independently_present_grid_without_lcr_and_respect_age() {
         let received = Instant::now();

@@ -1765,3 +1765,51 @@ media/one-way latency or proof of rendering. Android 24–32 report unsupported;
 no changes to display mode, rendering, tracking or audio. A one-use callback
 registration ticket prevents stale callbacks from rearming after cancel, and
 results expire after ten seconds or visibility/idle-scope loss.
+
+### A4/R1 optional measured-elbow output experiment (Control Center)
+In Kinect, with an active selected sensor, raw SDK smoothing 0, and a visible
+focused Control Center, explicitly choose **Try for 15 seconds**. The driver
+accepts only a fresh local command tied to the selected opaque sensor route,
+with a one-use nonce and short same-PC monotonic deadline. It does not persist
+or renew the preview. Eligibility is checked again for each newly acquired
+body frame: current ownership, monotonic SDK sample, stable tilt/coordinate
+frame, raw SDK bypass, both measured elbows, no saved elbow profile/offset,
+no active or pending FBT calibration or torso collision guard, standing mode.
+On any loss or transition the preview is retired. Cancellation applies to the
+exact start token only. It alters only final virtual elbow position output,
+with provisional 5 Hz minimum cutoff and speed adaptation; the raw outlier
+gate is still based on the last accepted raw position, inferred samples hold
+and reset the adaptive baseline. After cancellation or loss, a measured
+frame must reacquire the position before inferred input is accepted again;
+accepted output velocity is bounded.
+The ordinary path and all other trackers, HMD, controllers, calibration, radar
+and sensor states are unchanged. The accepted UI response is a requested lease,
+not confirmation of physical tracking quality or every individual filtered
+frame. This is not a fixed-bone or foot-lock implementation and has no physical
+Kinect/VRChat validation.
+
+### E4 depth coverage stability (local Control Center)
+The recent 3×3 coverage minimum–maximum is derived from the driver's actual
+processed depth samples, not repeated UDP polls. The fixed 64-entry window is
+at most two seconds, with at least eight distinct receipt times covering
+750 ms. A 300 ms gap, invalid reading, selected-sensor retirement or tilt
+request-generation change clears the window; a report requires newest
+receipt younger than 300 ms and a stable software tilt generation. The local
+STAT extension carries only aggregate percentages/count/span/age; no image,
+identity or recording. The UI shows the age and expires the report within
+one second, including local time elapsed since the conservative request bound.
+The coverage range is useful when adjusting Kinect placement, not a sensor
+FPS measurement, physical stability, skeletal accuracy or clear-space proof.
+No new depth acquisitions or setting changes are requested.
+
+### A5/P3 full-window optical reference (Android, idle only)
+In Settings → Optics, the full-window reference uses the same requested
+`StereoGeometry` as the existing schematic, with per-eye clipped grid,
+reticle and vernier. An explicit local click starts a non-renewing 30-second
+preview only when the Settings content area has the exact dimensions and
+screen origin of the current video root, the live selected surface/holder
+are present, and tracking/video/update/H2 are idle. Touch anywhere or Back
+closes it; focus, size, requested settings, session or surface changes
+retire it. It draws synthetic lines, never camera/stream pixels, changes no
+settings and does not keep the display awake. This is a practical manual
+alignment reference, not measured physical lens calibration or accuracy.

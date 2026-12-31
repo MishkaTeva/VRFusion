@@ -64,6 +64,7 @@ mod avatar_profile;
 mod fbt_preview;
 mod fbt_desktop;
 mod kinect_select;
+mod elbow_preview_ui;
 mod kinect_diag;
 mod pad_route;
 mod stick_calibration;
@@ -1208,6 +1209,7 @@ struct VRFusionApp {
     fbt_draft: Option<[u8; 8]>,
     frozen_preview: fbt_preview::Preview,
     kinect_select: kinect_select::Probe,
+    elbow_preview: elbow_preview_ui::Panel,
     kinect_diag: KinectDiagProbe,
     fbt_desktop: fbt_desktop::Probe,
     fbt_last_profile: Option<[u8; 8]>,
@@ -1390,6 +1392,7 @@ impl VRFusionApp {
             fbt_draft: None,
             frozen_preview: fbt_preview::Preview::default(),
             kinect_select: kinect_select::Probe::default(),
+            elbow_preview: elbow_preview_ui::Panel::default(),
             kinect_diag: KinectDiagProbe::default(),
             fbt_desktop: fbt_desktop::Probe::default(),
             fbt_last_profile: None,
@@ -3630,6 +3633,7 @@ impl VRFusionApp {
         self.diagnostic_history.observe(Instant::now(),history_scope,st.driver_sample);
         let driver_current = !self.preview && st.driver_ok;
         self.kinect_select.tick(driver_current, DRIVER_PORT, now);
+        self.elbow_preview.tick(self.kinect_select.snapshot(now),now);
         self.kinect_diag.reconcile(driver_current && !closing && self.tab==Tab::Kinect,
             self.kinect_select.snapshot(now),now);
         let sensor_controls_allowed=self.kinect_select.hardware_allowed(now);
@@ -4286,6 +4290,14 @@ impl VRFusionApp {
                                 } else {
                                     Self::help(ui,if en {"Current depth grid unavailable."} else {"Актуальная сетка глубины недоступна."});
                                 }
+                                ui.label(egui::RichText::new(Text::DepthStabilityTitle.get(en)).color(Self::INK));
+                                if let Some(window)=st.driver_sample.and_then(|sample|sample.depth_stability(now)){
+                                    ui.weak(format!("{}: {} · {:.2} s · {}: {} ms",Text::DepthStabilitySamples.get(en),window.count,f64::from(window.span_ms)/1000.,Text::DepthStabilityAge.get(en),window.age_ms));
+                                    egui::Grid::new("depth_stability_range").spacing(egui::vec2(12.,4.)).show(ui,|ui|{
+                                        for row in 0..3{for col in 0..3{let (lo,hi)=window.ranges[row*3+col];ui.monospace(format!("{lo}–{hi}%"));}ui.end_row();}
+                                    });
+                                }else{ui.weak(Text::DepthStabilityUnavailable.get(en));}
+                                Self::help(ui,Text::DepthStabilityHint.get(en));
                                 Self::help(ui, Text::MissingDepthDoesNotMeanClearSpace.get(en));
                                 let floor = st.driver_sample.and_then(|sample| sample.floor_distance(now))
                                     .map(|distance| format!("{distance:.3} {}", Text::M.get(en))).unwrap_or_else(|| "—".into());
@@ -5088,6 +5100,10 @@ impl VRFusionApp {
                         Self::vrchat_card(ui, en, result, &st, now);
                         let historical_allowed=self.historical_audit_allowed(closing,update_busy);
                         Self::historical_vrchat_card(ui,en,&mut self.historical_audit,historical_allowed,HistoricalAudit::spawn_read);
+                        Self::card(ui,Text::ElbowPreviewTitle.get(en),|ui|{
+                            let eligible=driver_current&&!closing&&!update_busy&&ctx.input(|i|i.focused)&&st.kinect_smooth==0.0;
+                            self.elbow_preview.draw(ui,en,self.kinect_select.snapshot(Instant::now()),Instant::now(),eligible);
+                        });
                         Self::card(ui,Text::FloorFitManualTitle.get(en),|ui|{
                             let allowed=self.floor_fit_manual_allowed(ctx,closing,update_busy);
                             floor_fit_manual_ui::draw(ui,en,&mut self.floor_fit_manual,allowed);
@@ -7664,6 +7680,7 @@ mod tests {
             fbt_draft: None,
             frozen_preview: fbt_preview::Preview::default(),
             kinect_select: kinect_select::Probe::default(),
+            elbow_preview: elbow_preview_ui::Panel::default(),
             kinect_diag: KinectDiagProbe::default(),
             fbt_desktop: fbt_desktop::Probe::default(),
             fbt_last_profile: None,

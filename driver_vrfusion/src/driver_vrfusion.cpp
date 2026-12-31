@@ -77,6 +77,7 @@
 #include "kinect_tilt_mailbox.h"
 #include "pose_math.h"
 #include "kinect_smoothing.h"
+#include "depth_stability.h"
 
 using namespace vr;
 
@@ -119,6 +120,7 @@ static uint64_t g_lastDepthCoverageMs = 0;
 static int g_depthCoverage[3] = { -1, -1, -1 };
 static int g_depthCoverage3x3[9] = { -1, -1, -1, -1, -1, -1, -1, -1, -1 };
 static uint8_t g_depthLowEdgeBits = 0;
+static vrfusion::DepthStabilityWindow g_depthStability; // g_obstacleSampleMutex
 static std::mutex g_radarStateMutex;
 static float g_radarFloorPlane[4] = { 0.0f, 1.0f, 0.0f, 1.0f };
 static uint64_t g_lastRadarFloorSampleMs = 0;
@@ -2226,8 +2228,16 @@ public:
         m_interp.HoldPublishedAndInvalidateBaseline();
     }
 
+    bool SetAdaptiveElbowOutput(bool enabled){
+        std::lock_guard<std::mutex> lk(m_mutex);
+        enabled=enabled&&!m_legSeated&&(m_fbtIndex==6||m_fbtIndex==7);
+        const bool changed=m_interp.adaptivePosition!=enabled;
+        m_interp.SetAdaptivePosition(enabled);return changed;
+    }
+
     void InvalidateOffsetPose() {
         std::lock_guard<std::mutex> lk(m_mutex);
+        m_interp.SetAdaptivePosition(false);
         m_tracked = false; m_xyzLastMeasured=0; m_nonLegLastAccepted=0; m_nonLegHolding=false;
         m_leg.Clear(); m_interp.initialized=false; m_interp.ZeroVelocity();
     }
@@ -2259,6 +2269,7 @@ public:
         std::lock_guard<std::mutex> lk(m_mutex);
         m_tracked = tracked;
         if (!tracked) {
+            m_interp.SetAdaptivePosition(false);
             m_interp.ZeroVelocity();
             m_leg.Clear(); m_xyzLastMeasured=0; m_nonLegLastAccepted=0; m_nonLegHolding=false;
         }
@@ -2266,7 +2277,8 @@ public:
 
     void HoldPoseZeroVel() {
         std::lock_guard<std::mutex> lk(m_mutex);
-        m_interp.ZeroVelocity();
+        if(m_interp.adaptivePosition)m_interp.HoldPublishedAndInvalidateBaseline();
+        else m_interp.ZeroVelocity();
         if(!m_legSeated && m_tracked)m_nonLegHolding=true;
     }
 
@@ -2274,8 +2286,9 @@ public:
         std::lock_guard<std::mutex> lk(m_mutex);
         if(m_xyzStrict!=xyzStrict || placementChanged || !tracked || isInferred) m_xyzLastMeasured=0;
         m_xyzStrict=xyzStrict;
-        const bool accepted=placementChanged && tracked ? m_interp.Reset(x,y,z,qTarget) :
+        const bool accepted=placementChanged && tracked && !(isInferred&&m_interp.awaitMeasuredAfterAdaptive) ? m_interp.Reset(x,y,z,qTarget) :
             m_interp.OnKinectSample(x, y, z, qTarget, isInferred, tracked, 4.5f);
+        if(accepted&&!isInferred)m_interp.awaitMeasuredAfterAdaptive=false;
         if (!tracked || (placementChanged && !accepted)) m_tracked=false;
         else if(accepted) m_tracked=true;
         RecordNonLegAcceptance(accepted);
@@ -2427,7 +2440,7 @@ static void RetireRadarSensorSamples() {
         std::lock_guard<std::mutex> lock(g_obstacleSampleMutex);
         g_nearestObstacleDist=99.0f;g_lastObstacleSampleMs=0;g_lastDepthCoverageMs=0;
         std::fill_n(g_depthCoverage,3,-1);std::fill_n(g_depthCoverage3x3,9,-1);
-        g_depthLowEdgeBits=0;
+        g_depthLowEdgeBits=0;g_depthStability.Reset();
     }
 }
 struct RadarTelemetrySnapshot {
@@ -2475,8 +2488,15 @@ static RadarTelemetrySnapshot ReadRadarTelemetry(uint64_t now) {
     }
     return sample;
 }
+static std::optional<vrfusion::DepthStabilityReport> ReadDepthStability(uint64_t now,std::optional<uint64_t> tilt){
+    std::lock_guard<std::mutex> lock(g_obstacleSampleMutex);
+    if(!g_running.load()||!g_kinectSelectedActive.load())return {};
+    return g_depthStability.Report(now,tilt);
+}
 static std::mutex g_kinectSensorMutex;
 static vrfusion::KinectSensorSelector g_kinectSensorSelector;
+static vrfusion::ElbowPreviewLease g_elbowPreview; // g_kinectSensorMutex
+static void RetireElbowPreview(){std::lock_guard<std::mutex> lock(g_kinectSensorMutex);g_elbowPreview.Retire();}
 static std::mutex g_kinectDiagnosticMutex;
 static vrfusion::KinectDiagnostic g_kinectDiagnostic;
 static vrfusion::KinectSdkPhaseSnapshot g_kinectSdkPhase;
@@ -3243,6 +3263,7 @@ static void KinectThread() {
     bool lastRoleMirror=false,lastRoleSwapped=false;
     vrfusion::KinectJointShadow jointShadow;
     const auto invalidateBody = [&]() {
+        RetireElbowPreview();
         jointShadow.Retire();skeletonDiag.jointShadow={};
         InvalidateHmdYawObservation();
         coupledHandsGuard.Reset();
@@ -4228,6 +4249,26 @@ static void KinectThread() {
                         updateLeg(g_trackerRightFoot,3,rfP,rfootQuat);
                         updateLeg(g_trackerLeftKnee,4,lkP,proximalQuat(4,lkneeQuat));
                         updateLeg(g_trackerRightKnee,5,rkP,proximalQuat(5,rkneeQuat));
+                        // A4/R1: explicit short measured-only elbow-output preview.
+                        // No SDK smoothing (including change in flight), no configured/profiled elbows,
+                        // no inferred input, no body/coordinate/tilt transition or calibration work.
+                        const bool elbowEligible=!smoothing.enabled&&g_kinectSmooth.load()==0.f&&
+                            alignmentFrameCurrent&&!selection.invalidate&&!frameFlipped&&!shadowSeated&&
+                            motionStableAtSample&&shadowTiltBefore&&shadowTiltBefore==shadowTiltAtReceipt&&
+                            shadowTiltBefore==g_kinectTiltMailbox.StableGeneration()&&!g_pendingSeatedChange.load()&&
+                            KinectObservationFresh(skeletonSampleMs,GetTickCount64(),100)&&!g_fbtFreezeActive.load()&&
+                            !frameGeneration&&!autoFrameGeneration&&!p1OptIn&&!configured(6)&&!configured(7)&&
+                            !profile[6]&&!profile[7]&&!placementChanged[6]&&!placementChanged[7]&&
+                            st_lelbow==NUI_SKELETON_POSITION_TRACKED&&st_relbow==NUI_SKELETON_POSITION_TRACKED;
+                        // Hold selector only across an active preview publication; cancel and
+                        // ownership change cannot complete while a stale preview publishes.
+                        std::unique_lock<std::mutex> elbowOwner(g_kinectSensorMutex);
+                        bool elbowStillEligible=elbowEligible&&g_kinectSelectedActive.load()&&g_kinectSmooth.load()==0.f;
+                        if(elbowStillEligible){std::lock_guard<std::mutex> freezeLock(g_fbtMutex);
+                            elbowStillEligible=g_fbtOffsetRevision==offsetRevision&&g_fbtProfile[6]==0&&g_fbtProfile[7]==0&&
+                                !g_fbtFreezeActive.load()&&!g_fbtFreeze.CaptureGeneration(CurrentFbtRouteLocked())&&!g_fbtAuto.CaptureGeneration(CurrentFbtRouteLocked());}
+                        const bool elbowAdaptive=g_elbowPreview.ObserveFrame(g_kinectSensorSelector.ActiveRoute(),GetTickCount64(),skeletonSampleMs,elbowStillEligible);
+                        if(!elbowAdaptive)elbowOwner.unlock();
                         auto applyElbowTorsoGuard = [&](vrfusion::FbtPoint3 p, auto elbowState) {
                             // Only a current measured torso may displace an inferred
                             // elbow. Plausible coordinates alone do not prove a capsule.
@@ -4271,17 +4312,20 @@ static void KinectThread() {
                                 vrfusion::FbtPoint3{static_cast<float>(tres.joint.x), static_cast<float>(tres.joint.y), static_cast<float>(tres.joint.z)} : p;
                         };
                         if (g_trackerLeftElbow) {
+                            const bool changed=g_trackerLeftElbow->SetAdaptiveElbowOutput(elbowAdaptive);
                             const auto elOut = applyElbowTorsoGuard(leP, st_lelbow);
                             if ((configured(6)||placementChanged[6])&&!fresh(6)) g_trackerLeftElbow->InvalidateOffsetPose();
-                            else if (st_lelbow == NUI_SKELETON_POSITION_NOT_TRACKED || (!configured(6)&&!placementChanged[6]&&profile[6]&&!measured[6])) g_trackerLeftElbow->HoldPoseZeroVel();
+                            else if ((changed&&st_lelbow!=NUI_SKELETON_POSITION_TRACKED)||st_lelbow == NUI_SKELETON_POSITION_NOT_TRACKED || (!configured(6)&&!placementChanged[6]&&profile[6]&&!measured[6])) g_trackerLeftElbow->HoldPoseZeroVel();
                             else g_trackerLeftElbow->UpdatePose(elOut.x,elOut.y,elOut.z,proximalQuat(6,lelbQuat),true,st_lelbow == NUI_SKELETON_POSITION_INFERRED,placementChanged[6],configured(6));
                         }
                         if (g_trackerRightElbow) {
+                            const bool changed=g_trackerRightElbow->SetAdaptiveElbowOutput(elbowAdaptive);
                             const auto erOut = applyElbowTorsoGuard(reP, st_relbow);
                             if ((configured(7)||placementChanged[7])&&!fresh(7)) g_trackerRightElbow->InvalidateOffsetPose();
-                            else if (st_relbow == NUI_SKELETON_POSITION_NOT_TRACKED || (!configured(7)&&!placementChanged[7]&&profile[7]&&!measured[7])) g_trackerRightElbow->HoldPoseZeroVel();
+                            else if ((changed&&st_relbow!=NUI_SKELETON_POSITION_TRACKED)||st_relbow == NUI_SKELETON_POSITION_NOT_TRACKED || (!configured(7)&&!placementChanged[7]&&profile[7]&&!measured[7])) g_trackerRightElbow->HoldPoseZeroVel();
                             else g_trackerRightElbow->UpdatePose(erOut.x,erOut.y,erOut.z,proximalQuat(7,relbQuat),true,st_relbow == NUI_SKELETON_POSITION_INFERRED,placementChanged[7],configured(7));
                         }
+                        if(elbowOwner.owns_lock())elbowOwner.unlock();
                         {
                             std::lock_guard<std::mutex> lock(g_fbtMutex);
                             if(g_fbtOffsetRevision==offsetRevision) g_fbtDiagnostic=diagnostic;
@@ -4297,6 +4341,9 @@ static void KinectThread() {
                     g_kinectTracking = true;
                     lostFrames = 0;
                 } else {
+                    RetireElbowPreview();
+                    if(g_trackerLeftElbow)g_trackerLeftElbow->SetAdaptiveElbowOutput(false);
+                    if(g_trackerRightElbow)g_trackerRightElbow->SetAdaptiveElbowOutput(false);
                     coupledHandsGuard.Reset();
                     InvalidateHmdYawObservation();
                     headMotion.Reset();if(g_hmd)g_hmd->HoldHeadVelocity();
@@ -4318,6 +4365,9 @@ static void KinectThread() {
                     std::chrono::steady_clock::now() - skeletonWorkStart).count();
                 frameBudget.ObserveSkeletonWorkMs(GetTickCount64(), skeletonWorkMs);
             } else {
+                RetireElbowPreview();
+                if(g_trackerLeftElbow)g_trackerLeftElbow->SetAdaptiveElbowOutput(false);
+                if(g_trackerRightElbow)g_trackerRightElbow->SetAdaptiveElbowOutput(false);
                 frameBudget.InterruptSkeletonWork();
                 skeletonDiag.Acquisition(vrfusion::KinectAcquisition::ReadFailed,0);
                 coupledHandsGuard.Reset();
@@ -4325,6 +4375,9 @@ static void KinectThread() {
                 InvalidateHmdYawObservation();
             }
         } else {
+            RetireElbowPreview();
+            if(g_trackerLeftElbow)g_trackerLeftElbow->SetAdaptiveElbowOutput(false);
+            if(g_trackerRightElbow)g_trackerRightElbow->SetAdaptiveElbowOutput(false);
             frameBudget.InterruptSkeletonWork();
             coupledHandsGuard.Reset();
             jointShadow.Retire();skeletonDiag.jointShadow={};
@@ -4363,6 +4416,8 @@ static void KinectThread() {
         // a frame from under the other when depth preview is active.
         if ((radarDue || (depthPreview && allowAuxiliary(false))) && !skeletonPending() && hDepthStream != INVALID_HANDLE_VALUE &&
             WaitForSingleObject(hDepthEvent, 0) == WAIT_OBJECT_0) {
+            const auto depthTiltBefore=g_kinectTiltMailbox.StableGeneration();
+            bool usableDepth=false;
             NUI_IMAGE_FRAME imgFrame{};
             if (SafeGetImageFrame(sensor, hDepthStream, &imgFrame)) {
                 const uint64_t depthSampleMs = GetTickCount64();
@@ -4374,7 +4429,7 @@ static void KinectThread() {
                     const bool depthLocked = SUCCEEDED(pTex->LockRect(0, &lockedRect, nullptr, 0));
                     if (depthLocked && lockedRect.pBits &&
                         vrfusion::HasKinectDepthCapacity(lockedRect.Pitch, lockedRect.size)) {
-
+                        usableDepth=true;
                         if (radarDue && !skeletonPending()) {
                             // Build VFRadarPacket
                             VFRadarPacket rp{};
@@ -4475,6 +4530,7 @@ static void KinectThread() {
 
                             vrfusion::RadarEvidence published;
                             const bool validHeadHeight=std::isfinite(rp.headY)&&rp.headY>0.1f;
+                            const auto depthTiltAfter=g_kinectTiltMailbox.StableGeneration();
                             {
                                 std::lock_guard<std::mutex> lk(g_obstacleSampleMutex);
                                 published=evidenceAt(GetTickCount64(),hasGridData,validHeadHeight);
@@ -4498,6 +4554,9 @@ static void KinectThread() {
                                 for (int i = 0; i < 3; ++i) g_depthCoverage[i] = published.coverage?coverage.Percent(i):-1;
                                 for (int i = 0; i < 9; ++i) g_depthCoverage3x3[i] = published.coverage?coverage3x3.Percent(i):-1;
                                 g_depthLowEdgeBits=published.coverage?coverage3x3.LowCoverageEdgeBits():0;
+                                if(published.coverage&&depthTiltBefore==depthTiltAfter)
+                                    g_depthStability.Observe(depthSampleMs,GetTickCount64(),depthTiltAfter,g_depthCoverage3x3);
+                                else g_depthStability.Reset();
                             }
                             // No lock over UDP/SDK. If evidence expires between publication
                             // and send, withhold this packet; an entered send cannot be recalled.
@@ -4523,6 +4582,8 @@ static void KinectThread() {
                 }
                 SafeReleaseImageFrame(sensor, hDepthStream, &imgFrame);
             }
+            // A failed/invalid acquisition cannot bridge the diagnostic window.
+            if(!usableDepth){std::lock_guard<std::mutex> lk(g_obstacleSampleMutex);g_depthStability.Reset();}
         }
 
         if ((activeMode == 1 || activeMode == 4) && allowAuxiliary(false) && hColorStream != INVALID_HANDLE_VALUE &&
@@ -4653,6 +4714,31 @@ static void DriverCommandThread() {
                 }
                 sendto(sock,reply.c_str(),static_cast<int>(reply.size()),0,(sockaddr*)&clientAddr,clientLen);
                 continue;
+            }
+            if(dispatch.kind==Command::PREVIEW_ELBOW_FILTER||dispatch.kind==Command::CANCEL_ELBOW_PREVIEW) {
+                std::string reply="ERROR:invalid-command";
+                if(dispatch.valid&&local){
+                    const std::string_view args=std::string_view(cmd).substr(cmd.find(' ')+1);
+                    std::lock_guard<std::mutex> lock(g_kinectSensorMutex);
+                    const auto route=g_kinectSensorSelector.ActiveRoute();
+                    if(dispatch.Is(Command::PREVIEW_ELBOW_FILTER)){
+                        vrfusion::ElbowPreviewCommand request;
+                        if(vrfusion::ParseElbowPreview(args,request)){
+                            const bool eligible=g_running.load()&&g_kinectSelectedActive.load()&&g_kinectTracking.load()&&
+                                g_kinectSmooth.load()==0.f&&!g_kinectSeated.load()&&!g_pendingSeatedChange.load()&&
+                                g_kinectTiltMailbox.MotionStable()&&!g_fbtFreezeActive.load()&&!g_optInTorsoCollisionGuard.load();
+                            const auto result=g_elbowPreview.Start(route,request,GetTickCount64(),eligible);
+                            reply="ELBOW_PREVIEW_V1:"+std::string(request.target.nonce)+","+std::string(request.target.epoch)+","+vrfusion::ElbowPreviewReply(result);
+                        }
+                    }else{
+                        vrfusion::KinectSelectionCommand request;
+                        if(vrfusion::ParseKinectSensorSelect(args,request)){
+                            const auto result=g_elbowPreview.Cancel(route,request);
+                            reply="ELBOW_PREVIEW_V1:"+std::string(request.nonce)+","+std::string(request.epoch)+","+vrfusion::ElbowPreviewReply(result);
+                        }
+                    }
+                }
+                sendto(sock,reply.c_str(),static_cast<int>(reply.size()),0,(sockaddr*)&clientAddr,clientLen);continue;
             }
             if(dispatch.kind==Command::GET_KINECT_SENSORS||dispatch.kind==Command::SELECT_KINECT) {
                 std::string reply="ERROR:invalid-command";
@@ -5159,6 +5245,16 @@ static void DriverCommandThread() {
                 // Append only after the final STAT assignment and outside the
                 // FBT lock. This is a local readiness hint, not authorization.
                 if (local) {
+                    // Read the aggregate against one selected sensor lifetime. No
+                    // SDK/network call inside the selector lock.
+                    std::unique_lock<std::mutex> depthRouteOwner(g_kinectSensorMutex,std::defer_lock);
+                    if(!selectedActionLock.owns_lock())depthRouteOwner.lock();
+                    const auto depthTilt=g_kinectTiltMailbox.StableGeneration();
+                    const auto depthStability=ReadDepthStability(GetTickCount64(),depthTilt);
+                    if(depthStability&&g_kinectSensorSelector.Active()&&g_running.load()&&g_kinectSelectedActive.load()&&depthTilt==g_kinectTiltMailbox.StableGeneration())
+                        reply += ";DEPTH_STABILITY="+vrfusion::FormatDepthStability(*depthStability);
+                }
+                if (local) {
                     bool yawImuAlive=false;
                     const auto yawImuAge=ImuPacketAgeMs(yawImuAlive);
                     reply += std::string(";YAW_NEUTRAL_READY=")+
@@ -5431,7 +5527,7 @@ public:
 
         // Start a fresh selection lifetime before the command receiver can
         // accept a stale request. Retire queued motor/seated/camera work.
-        {std::lock_guard<std::mutex> lock(g_kinectSensorMutex);g_kinectSensorSelector={};}
+        {std::lock_guard<std::mutex> lock(g_kinectSensorMutex);g_kinectSensorSelector={};g_elbowPreview={};}
         g_kinectSelectedActive.store(false);g_pendingSeatedChange.store(false);
         RetireRadarSensorSamples();
         {std::lock_guard<std::mutex> lock(g_kinectDiagnosticMutex);g_kinectSdkPhase={};}

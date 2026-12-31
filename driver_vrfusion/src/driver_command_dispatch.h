@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <limits>
 #include "kinect_sensor_selection.h"
+#include "elbow_preview_lease.h"
 #include "imu_session.h"
 #include "pad_route.h"
 
@@ -61,6 +62,8 @@ enum class DriverCommandKind {
     RESET_MAP,
     RESET_YAW_FIX,
     SELECT_KINECT,
+    PREVIEW_ELBOW_FILTER,
+    CANCEL_ELBOW_PREVIEW,
     SET_AUTO_YAW_FIX,
     SET_CAM_MODE,
     SET_CENTER_Z,
@@ -153,6 +156,8 @@ inline constexpr DriverCommandSpec kDriverCommands[] = {
     {DriverCommandKind::RESET_MAP, "RESET_MAP", DriverCommandForm::Exact, true},
     {DriverCommandKind::RESET_YAW_FIX, "RESET_YAW_FIX", DriverCommandForm::Exact, false},
     {DriverCommandKind::SELECT_KINECT, "SELECT_KINECT", DriverCommandForm::Arguments, true},
+    {DriverCommandKind::PREVIEW_ELBOW_FILTER, "PREVIEW_ELBOW_FILTER", DriverCommandForm::Arguments, true},
+    {DriverCommandKind::CANCEL_ELBOW_PREVIEW, "CANCEL_ELBOW_PREVIEW", DriverCommandForm::Arguments, true},
     {DriverCommandKind::SET_AUTO_YAW_FIX, "SET_AUTO_YAW_FIX", DriverCommandForm::Arguments, true},
     {DriverCommandKind::SET_CAM_MODE, "SET_CAM_MODE", DriverCommandForm::Arguments, false},
     {DriverCommandKind::SET_CENTER_Z, "SET_CENTER_Z", DriverCommandForm::Arguments, true},
@@ -268,6 +273,8 @@ inline bool ParseDriverArguments(std::string_view args, DriverCommandDispatch& d
     case K::FBT_FREEZE_DESKTOP_V2:return ParseDesktopV2(args,true,d.desktop);
     case K::GET_KINECT_SENSORS: {KinectSelectionCommand request;return ParseKinectSensorQuery(args,request);}
     case K::SELECT_KINECT: {KinectSelectionCommand request;return ParseKinectSensorSelect(args,request);}
+    case K::CANCEL_ELBOW_PREVIEW: {KinectSelectionCommand request;return ParseKinectSensorSelect(args,request);}
+    case K::PREVIEW_ELBOW_FILTER: {ElbowPreviewCommand request;return ParseElbowPreview(args,request);}
     case K::SET_KINECT_HEIGHT:return floats(-2.0f,2.0f);
     case K::SET_IPD:return floats(.050f,.080f);
     case K::SET_NECK_OFFSET:return floats(0,.25f);

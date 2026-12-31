@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdint>
 #include "fbt_calibration.h"
+#include "one_euro_filter.h"
 
 // Build a normalized OpenVR quaternion from Right (+X), Up (+Y) basis vectors
 inline vr::HmdQuaternion_t MakeQuatFromAxes(
@@ -266,11 +267,29 @@ struct BasicPoseInterpolator {
     int outlierFrames = 0;
     bool holdRotVel = true;
     bool initialized = false;
+    // Optional output-position variant for explicitly scoped measured elbows.
+    // Tracked spike rejection continues to use the last accepted RAW position,
+    // never filter lag. Rotation and the legacy default path are unchanged.
+    bool adaptivePosition = false;
+    bool awaitMeasuredAfterAdaptive = false;
+    float adaptiveRaw[3] = {0,0,0};
+    vrfusion_fbt::OneEuroFilter3D adaptiveFilter{5.0,0.10,1.0,0.15};
+
+    void SetAdaptivePosition(bool enabled) {
+        if(adaptivePosition==enabled)return;
+        adaptivePosition=enabled;
+        awaitMeasuredAfterAdaptive=true;
+        adaptiveFilter.Reset();
+        HoldPublishedAndInvalidateBaseline();
+    }
 
     bool Reset(float x, float y, float z, const vr::HmdQuaternion_t& q) {
         auto unit=q;
         if(!ValidPoseSample(x,y,z,q)||!NormalizePoseQuat(unit)){ZeroVelocity();return false;}
         auto now = Clock::now();
+        adaptiveRaw[0]=x;adaptiveRaw[1]=y;adaptiveRaw[2]=z;
+        adaptiveFilter.Reset();
+        if(adaptivePosition){vrfusion_fbt::Vec3d seeded{};if(!adaptiveFilter.Filter({x,y,z},std::chrono::duration<double>(now.time_since_epoch()).count(),seeded)){ZeroVelocity();return false;}}
         prevPos[0] = currPos[0] = x;
         prevPos[1] = currPos[1] = y;
         prevPos[2] = currPos[2] = z;
@@ -288,22 +307,31 @@ struct BasicPoseInterpolator {
     bool OnKinectSample(float x, float y, float z, const vr::HmdQuaternion_t& q, bool isInferred, bool tracked, float maxVel) {
         if (!tracked) {
             initialized = false;
+            adaptiveFilter.Reset();
             outlierFrames = 0;
             ZeroVelocity();
             return false;
         }
         if(!ValidPoseSample(x,y,z,q) || !std::isfinite(maxVel) || maxVel<=0){ZeroVelocity();return false;}
+        if((adaptivePosition||awaitMeasuredAfterAdaptive)&&isInferred){
+            // No inferred evidence in the measured-only experimental path.
+            // Hold the last published pose, invalidate only its motion baseline.
+            HoldPublishedAndInvalidateBaseline();adaptiveFilter.Reset();return false;
+        }
         // Inferred observations cannot confirm or replace a held tracked spike.
         if(isInferred && outlierFrames>0){ZeroVelocity();return false;}
         auto now = Clock::now();
         float dt = std::chrono::duration<float>(now - tCurr).count();
+        if(adaptivePosition&&initialized&&dt<0){HoldPublishedAndInvalidateBaseline();return false;}
         if (!initialized || dt > 0.25f) {
-            return Reset(x, y, z, q);
+            const bool accepted=Reset(x, y, z, q);
+            if(accepted&&!isInferred)awaitMeasuredAfterAdaptive=false;
+            return accepted;
         }
         if (dt >= 0.012f) {
-            float rx = (x - currPos[0]) / dt;
-            float ry = (y - currPos[1]) / dt;
-            float rz = (z - currPos[2]) / dt;
+            float rx = (x - (adaptivePosition?adaptiveRaw[0]:currPos[0])) / dt;
+            float ry = (y - (adaptivePosition?adaptiveRaw[1]:currPos[1])) / dt;
+            float rz = (z - (adaptivePosition?adaptiveRaw[2]:currPos[2])) / dt;
             float vMag = std::sqrt(rx * rx + ry * ry + rz * rz);
             const bool hadOutliers = outlierFrames > 0;
             bool inferredSpike = false;
@@ -322,6 +350,22 @@ struct BasicPoseInterpolator {
                     }
                     // Persistent jump (real teleport / re-acquisition): accept cleanly.
                     return Reset(x, y, z, q);
+                }
+                if(adaptivePosition){
+                    // Commit the bounded filter only after the raw spike gate.
+                    // Derive reported velocity from the filtered accepted endpoints.
+                    auto candidate=adaptiveFilter;vrfusion_fbt::Vec3d filtered{};
+                    if(!candidate.Filter({x,y,z},std::chrono::duration<double>(now.time_since_epoch()).count(),filtered)
+                        ||!ValidPoseSample(static_cast<float>(filtered.x),static_cast<float>(filtered.y),static_cast<float>(filtered.z),q)){
+                        HoldPublishedAndInvalidateBaseline();adaptiveFilter.Reset();return false;
+                    }
+                    adaptiveRaw[0]=x;adaptiveRaw[1]=y;adaptiveRaw[2]=z;
+                    adaptiveFilter=candidate;
+                    x=static_cast<float>(filtered.x);y=static_cast<float>(filtered.y);z=static_cast<float>(filtered.z);
+                    rx=(x-currPos[0])/dt;ry=(y-currPos[1])/dt;rz=(z-currPos[2])/dt;
+                    const float filteredSpeed=std::sqrt(rx*rx+ry*ry+rz*rz);
+                    if(!std::isfinite(filteredSpeed)){HoldPublishedAndInvalidateBaseline();adaptiveFilter.Reset();return false;}
+                    if(filteredSpeed>maxVel){const float scale=maxVel/filteredSpeed;rx*=scale;ry*=scale;rz*=scale;}
                 }
                 outlierFrames = 0;
                 holdRotVel = false;
@@ -344,6 +388,7 @@ struct BasicPoseInterpolator {
             tPrev = tCurr;
             tCurr = now;
             if (!hadOutliers && dt <= 0.10f) avgDt = avgDt * 0.8f + dt * 0.2f;
+            if(!isInferred)awaitMeasuredAfterAdaptive=false;
             return true;
         }
         return false;
@@ -359,6 +404,7 @@ struct BasicPoseInterpolator {
                   float(displayed.vecPosition[2]), displayed.qRotation);
         }
         initialized = false;
+        adaptiveFilter.Reset();
         outlierFrames = 0;
         ZeroVelocity();
     }
