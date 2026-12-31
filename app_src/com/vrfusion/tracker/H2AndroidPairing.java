@@ -6,24 +6,43 @@ import android.os.SystemClock;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 
-/** Local gesture to ADB shell public-certificate rendezvous only. No listener,
- * decoder, network route, persistent settings, or enabled downscale. */
+/** Local gesture to ADB shell public-certificate rendezvous. A distinct
+ * subsequent local gesture can transfer the prepared key to one bounded
+ * H2 test transport; no persistent setting or automatic activation. */
 final class H2AndroidPairing {
     private static final H2PairingGate<H2AndroidIdentity> GATE=new H2PairingGate<>();
     private static final ExecutorService KEYS=Executors.newSingleThreadExecutor(r->{Thread t=new Thread(r,"h2-pairing-key");t.setDaemon(true);return t;});
     private static final Handler MAIN=new Handler(Looper.getMainLooper());
+    private static final AtomicReference<H2AndroidTransport> STREAM=new AtomicReference<>();
     private H2AndroidPairing(){}
     static boolean arm(Object owner,String pcPin){
         if(Looper.myLooper()!=Looper.getMainLooper())return false;
+        if(STREAM.get()!=null)return false;
         cancel(owner);
         H2PairingGate.Ticket ticket=GATE.arm(owner,pcPin,SystemClock.elapsedRealtime());
         if(ticket==null)return false;
         MAIN.postDelayed(()->dispose(GATE.retire(ticket)),H2PairingGate.TTL_MS);
         return true;
     }
-    static void cancel(Object owner){dispose(GATE.cancel(owner));}
+    static void cancel(Object owner){dispose(GATE.cancel(owner));H2AndroidTransport stream=STREAM.get();if(stream!=null&&stream.owner==owner)stream.close();}
     static H2PairingGate.Status status(Object owner){return GATE.status(owner,SystemClock.elapsedRealtime());}
+    static H2AndroidTransport armVideo(Object owner,BooleanSupplier current,H2AndroidTransport.Start start,Consumer<H2AndroidTransport> retired){
+        if(Looper.myLooper()!=Looper.getMainLooper()||current==null||start==null||retired==null||STREAM.get()!=null)return null;
+        H2PairingGate.Transfer<H2AndroidIdentity> transfer=GATE.transfer(owner,SystemClock.elapsedRealtime());if(transfer==null)return null;
+        H2AndroidTransport stream=new H2AndroidTransport(transfer,current,start,retired);
+        if(!STREAM.compareAndSet(null,stream)){dispose(transfer.identity);return null;}
+        stream.expire();return stream;
+    }
+    static int prepareVideo(int uid,String arg){H2AndroidTransport stream=STREAM.get();return stream==null?0:stream.prepare(uid,arg);}
+    static void retireTransport(H2AndroidTransport exact,H2AndroidIdentity identity,H2LoopbackEndpoint socket){
+        // Main-thread cancellation revokes immediately, then closes the raw
+        // socket and retires its key on the single owned background worker.
+        KEYS.execute(()->{if(socket!=null)socket.close();close(identity);});STREAM.compareAndSet(exact,null);
+    }
     private static void dispose(H2AndroidIdentity identity){if(identity!=null)KEYS.execute(()->close(identity));}
     private static void close(H2AndroidIdentity identity){try{identity.close();}catch(Exception ignored){/* isolated alias swept on next explicit attempt */}}
     static final class PublicIdentity {

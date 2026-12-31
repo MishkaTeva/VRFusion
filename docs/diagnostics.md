@@ -1534,7 +1534,7 @@ operator enters the exact 64-character lowercase SHA-256 leaf fingerprint
 from the selected PC and grants a single 30-second rendezvous. No saved
 preference allows this automatically. Closing settings, editing the pin or
 route, replacing the Activity, screen-off, focus loss and backgrounding
-cancel the current gesture. The only provider operation is
+cancel the current gesture. The pairing provider operation is
 `prepare_h2_v1` on `content://com.vrfusion.tracker.h2pairing` with that exact
 public fingerprint as its argument and no extras. The incoming Binder UID
 must be Android shell (2000), not root, system, or another app; the manifest
@@ -1556,6 +1556,55 @@ the exact bounded public certificate reply and checks the independently
 supplied selected owner generation before and after the call. It rejects
 ambiguous selection and same-serial replacement; live ADB transport
 ownership and the real Android Bundle serialization remain unverified.
+
+The selected-ADB library module also implements the real bounded smartsocket and
+shell-v2 wire exchange against an existing loopback daemon. It requires an
+independent, still-current daemon/selection lease and exact USB serial,
+USB path and transport ID; a transport ID alone is not a daemon generation.
+It uses `host:devices-l`, exact `host:transport-id`, and a single fixed
+public-certificate provider call, with strict bounded stdout, zero exit and
+EOF. It now has a Windows process owner that verifies the exact expected
+executable path, holds the selected daemon process handle/creation time,
+and checks each fresh socket's exact reverse owner row before any command.
+During reads through FIN it checks the held process and selected generation,
+not a stale tuple. Twelve protocol tests and seven Windows owner tests use
+synthetic loopback endpoints; the real selected-device controller and real
+ADB remain unverified. No daemon is started or real device queried by the
+fixture CLI.
+
+The Android `H2SurfaceVideoSession` now provides a real MediaCodec adapter
+and an alternate framed decoder-owner loop within the existing exclusive
+`VideoSession.Gate`. It requires an externally authenticated connected
+channel, exact scope and current Surface owner. CONFIGURED is sent only
+after codec configure/start; complete AUs are submitted with unique
+positive PTS. Before releasing an output, the pump rejects unknown PTS,
+invalid or partial crop, mismatched dimensions, and non-SDR transfer
+readback. Only an exact current successful Surface submission consumes
+the corresponding TLS ledger entry and emits VISIBLE; drops consume
+without an ACK. A bounded startup drain waits after the eighth AU rather
+than reading an impossible ninth. Owner cancellation closes the exact
+channel; the existing Gate waits for both workers and quarantines an
+uncertain native release before permitting any replacement. Unit tests
+cover actual pump/gate logic with synthetic media ports; SDK compilation
+checks the real MediaCodec adapter. The route is now available only through
+a second explicit local gesture after the public-certificate preview,
+with tracking stopped. This transfers the exact ephemeral key and arms one
+30-second test. A separate verified shell UID call `open_h2_v1` on the same
+provider supplies the canonical public
+`pcPin:challenge:attempt:revision:generationHex:epoch:codec:width:height:fpsMilli`
+argument, checked against the locally selected PC pin. It binds an ephemeral
+IPv4 loopback-only listener, then the Activity requests the existing Gate
+to retire the legacy decoder and start the exact H2 Surface owner. After
+one accept the listener is closed; an absolute deadline or owner revocation
+closes the exact raw socket, including any blocked TLS handshake. The
+returned `loopback_port` is public and must be reached only through the
+independently selected ADB transport. A normal test retirement restores
+the previous video request; opening settings, Stop, screen-off, Activity
+or Surface change revokes it. No persistent opt-in. The host cross-engine
+fixture now uses the real bounded endpoint, but actual Android KeyStore,
+ADB forwarding and production native sender integration remain unverified.
+No physical decoding or display latency has been verified. Default legacy
+Annex-B is unchanged.
 
 Native J2 teardown also rechecks the owned D3D device immediately before
 each NVENC event removal, bitstream release and registered-resource removal.

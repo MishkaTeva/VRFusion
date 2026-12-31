@@ -129,11 +129,10 @@ public final class H2TlsChannelTest {
      * no real device identity or private key leaves the fixture. */
     private static void rustPeer(Path phonePath)throws Exception{
         Identity phone=new Identity(phonePath,"serverAuth");AtomicBoolean live=new AtomicBoolean(true);
-        try(ServerSocket s=new ServerSocket()){
-            s.bind(new InetSocketAddress(InetAddress.getByName("127.0.0.1"),0));s.setSoTimeout(10000);
-            System.out.println("READY "+s.getLocalPort()+" "+hex(phone.cert.getEncoded())+" "+hex(phone.pin));System.out.flush();
-            byte[] pcPin=readPublicPin();H2TlsChannel.Attempt b=attempt(H2TlsChannel.Role.PHONE,phone,pcPin,live);
-            try(H2TlsChannel c=b.open(s.accept())){
+        try(H2LoopbackEndpoint endpoint=H2LoopbackEndpoint.bind(live::get,15000L)){
+            System.out.println("READY "+endpoint.port()+" "+hex(phone.cert.getEncoded())+" "+hex(phone.pin));System.out.flush();
+            byte[] pcPin=readPublicPin();H2TlsChannel.Attempt b=new H2TlsChannel.Attempt(H2TlsChannel.Role.PHONE,SCOPE,CHALLENGE,s->endpoint.current()&&SCOPE.matches(s),phone.managers,phone.pin,pcPin);
+            try(H2TlsChannel c=endpoint.open(b)){
                 check(c.readControl().kind==H2Wire.Kind.OFFER);c.writeControl(rec(H2Wire.Kind.CONFIGURED,7,0));
                 check(c.readAu((n,buf,len,startup)->{check(n==1&&startup&&java.util.Arrays.equals(buf,KEY));return 100;}));
                 check(c.released(100,true)==1);c.writeControl(rec(H2Wire.Kind.VISIBLE,7,1));

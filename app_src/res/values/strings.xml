@@ -307,4 +307,8 @@
     <string name="h2_pairing_armed">One exchange permitted for up to 30 seconds. Keep settings open; no video stream started.</string>
     <string name="h2_pairing_preparing">Preparing one local certificate.</string>
     <string name="h2_pairing_exchanged">Public certificate prepared. Tracking and video remain unchanged.</string>
+    <string name="h2_video_start">Allow one encrypted H2 video test</string>
+    <string name="h2_video_stop">Stop H2 test</string>
+    <string name="h2_video_armed">H2 test allowed for 30 seconds. Open settings to cancel.</string>
+    <string name="h2_video_help">Only after pairing, with tracking stopped. This closes settings and permits one loopback-only encrypted video test for up to 30 seconds; Stop, screen-off, or a replaced Surface cancels it. The previous video request is restored after normal expiry. No saved opt-in or HDR fallback.</string>
 </resources>

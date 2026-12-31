@@ -1,61 +1,7 @@
-//! CPU-only selected USB pairing example. There is deliberately no command
-//! runner, device discovery, socket, trust-store update or saved identity.
-use rustls::{pki_types::CertificateDer, server::ParsedCertificate};
+//! CPU-only fixture. The CLI never connects to a server or opens a device.
 use std::io::{self, Read};
+use vrfusion_h2_tls::selected_adb::{hex, phone_leaf, valid_serial, MAX_REPLY};
 use vrfusion_h2_tls::{public_pin, Identity};
-
-const MAX_DER: usize = 4096;
-const MAX_REPLY: usize = 2 * MAX_DER + 128;
-
-fn hex(bytes: &[u8]) -> String {
-    use std::fmt::Write;
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        write!(out, "{b:02x}").unwrap();
-    }
-    out
-}
-
-fn phone_leaf(stdout: &[u8]) -> Option<(Vec<u8>, [u8; 32])> {
-    if stdout.len() > MAX_REPLY {
-        return None;
-    }
-    let text = std::str::from_utf8(stdout).ok()?;
-    let line = text
-        .strip_suffix("\r\n")
-        .or_else(|| text.strip_suffix('\n'))
-        .unwrap_or(text);
-    let fields = line.strip_prefix("Result: Bundle[{")?.strip_suffix("}]")?;
-    let (a, b) = fields.split_once(", ")?;
-    // Bundle iteration order is not a protocol property. Accept either order
-    // but no duplicate, unknown, whitespace-padded or additional field.
-    let (der, pin) = if a.starts_with("cert_der_hex=") {
-        (a, b)
-    } else {
-        (b, a)
-    };
-    let der = der.strip_prefix("cert_der_hex=")?;
-    let pin = pin.strip_prefix("cert_sha256=")?;
-    if !(2..=2 * MAX_DER).contains(&der.len())
-        || !der.len().is_multiple_of(2)
-        || !der
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    {
-        return None;
-    }
-    let bytes = (0..der.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&der[i..i + 2], 16).ok())
-        .collect::<Option<Vec<_>>>()?;
-    let digest = public_pin(&bytes);
-    if pin != hex(&digest) {
-        return None;
-    }
-    // Syntax only. TLS peer possession, usage and validity still require Client::open.
-    ParsedCertificate::try_from(&CertificateDer::from(bytes.as_slice())).ok()?;
-    Some((bytes, digest))
-}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct SelectedUsb<'a> {
@@ -88,14 +34,7 @@ fn prepare<'a>(
 ) -> Option<Prepared<'a>> {
     let &[transport] = selected else { return None };
     let serial = transport.serial;
-    if transport.generation == 0
-        || !current(transport)
-        || !(1..=128).contains(&serial.len())
-        || !serial.as_bytes()[0].is_ascii_alphanumeric()
-        || !serial
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-    {
+    if transport.generation == 0 || !current(transport) || !valid_serial(serial) {
         return None;
     }
     let pc_pin = pc.pin();

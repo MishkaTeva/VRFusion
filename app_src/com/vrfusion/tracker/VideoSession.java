@@ -779,6 +779,9 @@ abstract class VideoSession {
     abstract void receive() throws Exception;
     abstract Decoder openDecoder(String mime) throws Exception;
     abstract void error(String where, Exception failure);
+    // Alternate authenticated framing can run on the SAME gated decoder owner.
+    // Legacy sessions retain the existing Annex-B loop unchanged.
+    void decodeOwned() throws Exception { decode(); }
     void switched(String mime) {}
     boolean newPeerPreferenceChanged() { return false; }
     String preferredMime() { return initialMime; }
@@ -843,7 +846,7 @@ abstract class VideoSession {
         try {
             if (!stopped()) {
                 if (read) receive();
-                else decode();
+                else decodeOwned();
             }
         } catch (Exception e) {
             if (!stopped()) error(read ? "receiver" : "decoder", e);

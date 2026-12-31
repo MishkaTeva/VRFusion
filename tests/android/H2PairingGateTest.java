@@ -32,6 +32,11 @@ public final class H2PairingGateTest {
             threads[i]=new Thread(()->{try{go.await();if(gate.claim(2000,PC,301)==race)winners.incrementAndGet();}catch(InterruptedException e){Thread.currentThread().interrupt();}});threads[i].start();
         }
         go.countDown();for(Thread t:threads)t.join();require(winners.get()==1);require(gate.publish(race,key,302));require(gate.retire(race)==key);
+        H2PairingGate.Ticket handoff=gate.arm(a,PC,400);require(handoff!=null);
+        require(gate.transfer(a,401)==null);require(gate.claim(2000,PC,402)==handoff);require(gate.publish(handoff,key,403));
+        require(gate.transfer(b,404)==null);H2PairingGate.Transfer<Object> transfer=gate.transfer(a,405);
+        require(transfer!=null&&transfer.ticket==handoff&&transfer.identity==key&&gate.retire(handoff)==null);
+        require(gate.transfer(a,406)==null&&gate.status(a,406)==H2PairingGate.Status.OFF);
         System.out.println("H2 pairing gate: exact pin, UID, expiry, one-shot, cancellation, rollback, 16-way race PASS");
     }
 }

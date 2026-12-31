@@ -13,6 +13,10 @@ final class H2PairingGate<T> {
         final long deadline;
         private Ticket(Object owner,String pin,long deadline){this.owner=owner;pcPin=pin;this.deadline=deadline;}
     }
+    static final class Transfer<T> {
+        final Ticket ticket; final T identity;
+        private Transfer(Ticket ticket,T identity){this.ticket=ticket;this.identity=identity;}
+    }
     private Ticket ticket;
     private boolean claimed,invalid;
     private long floor;
@@ -47,6 +51,12 @@ final class H2PairingGate<T> {
         return identity!=null?Status.EXCHANGED:claimed?Status.PREPARING:Status.WAITING;
     }
     synchronized T cancel(Object owner){return ticket!=null&&ticket.owner==owner?retire(ticket):null;}
+    /** A second explicit local gesture transfers exactly the prepared key;
+     * the original pairing expiry can never retire the new stream owner. */
+    synchronized Transfer<T> transfer(Object owner,long now){
+        if(ticket==null||owner==null||ticket.owner!=owner||identity==null||!current(ticket,now))return null;
+        Ticket old=ticket;return new Transfer<>(old,retire(old));
+    }
     synchronized T retire(Ticket t){
         if(t==null||ticket!=t)return null;
         T retired=identity;identity=null;ticket=null;claimed=false;invalid=false;floor=0;return retired;

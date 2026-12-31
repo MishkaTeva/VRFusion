@@ -33,6 +33,8 @@ use std::{
 };
 use time::OffsetDateTime;
 mod ffi;
+pub mod selected_adb;
+pub mod windows_adb_owner;
 
 const MAX_CERT: usize = 8192;
 const OFFER_TTL: Duration = Duration::from_secs(60);
