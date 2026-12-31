@@ -28,6 +28,7 @@ mod text;
 use text::Text;
 mod session_control;
 mod telemetry;
+mod depth_quality;
 mod telemetry_udp;
 mod phone_hdr;
 mod profile_identity;
@@ -4132,35 +4133,34 @@ impl VRFusionApp {
                                 if let Some([l, c, r]) = st.driver_sample.and_then(|sample| sample.depth_coverage(now)) {
                                     Self::metric(ui, Text::ValidDepthLCR.get(en),
                                         format!("{l}% / {c}% / {r}%"), Self::INK);
-                                    if let Some((g, bits)) = st.driver_sample.and_then(|sample| sample.depth_grid9(now)) {
-                                        let mut edges = Vec::new();
-                                        if bits & 1 != 0 { edges.push(if en { "top" } else { "верх" }); }
-                                        if bits & 2 != 0 { edges.push(if en { "bottom" } else { "низ" }); }
-                                        if bits & 4 != 0 { edges.push(if en { "left" } else { "лево" }); }
-                                        if bits & 8 != 0 { edges.push(if en { "right" } else { "право" }); }
-                                        let grid_text = format!(
-                                            "{}% {}% {}% | {}% {}% {}% | {}% {}% {}%",
-                                            g[0], g[1], g[2], g[3], g[4], g[5], g[6], g[7], g[8]
-                                        );
-                                        Self::metric(
-                                            ui,
-                                            if en { "Depth grid 3x3" } else { "Сетка глубины 3x3" },
-                                            grid_text,
-                                            if bits != 0 { Self::ALERT } else { Self::INK },
-                                        );
-                                        if !edges.is_empty() {
-                                            Self::help(
-                                                ui,
-                                                &format!(
-                                                    "{} {}",
-                                                    if en { "Low coverage edge:" } else { "Низкое покрытие края:" },
-                                                    edges.join(", ")
-                                                ),
-                                            );
-                                        }
-                                    }
-                                    Self::help(ui, Text::MissingDepthDoesNotMeanClearSpace.get(en));
+                                } else {
+                                    Self::metric(ui, Text::ValidDepthLCR.get(en), "—", Self::MUTED);
                                 }
+                                // The grid has its own validated evidence and age;
+                                // it must not be hidden by a missing legacy L/C/R field.
+                                let coverage=depth_quality::GridPresentation::from_sample(st.driver_sample,now);
+                                ui.label(egui::RichText::new(if en { "Depth grid 3×3 · camera image" } else { "Сетка глубины 3×3 · изображение камеры" }).color(Self::INK));
+                                if let Some(grid)=coverage {
+                                    egui::Grid::new("depth_grid9_camera_image").spacing(egui::vec2(12.,4.)).show(ui,|ui| {
+                                        ui.label("");
+                                        for title in if en {["Left","Center","Right"]} else {["Лево","Центр","Право"]} { ui.label(egui::RichText::new(title).color(Self::MUTED)); }
+                                        ui.end_row();
+                                        for (row,title) in (if en {["Top","Middle","Bottom"]} else {["Верх","Середина","Низ"]}).into_iter().enumerate() {
+                                            ui.label(egui::RichText::new(title).color(Self::MUTED));
+                                            for col in 0..3 {
+                                                let cell=grid.cells[row][col];
+                                                ui.label(egui::RichText::new(format!("{}%",cell.percent)).monospace().color(if cell.flagged_edge {Self::AMBER} else {Self::INK}));
+                                            }
+                                            ui.end_row();
+                                        }
+                                    });
+                                    if grid.low_edge_bits!=0 {
+                                        Self::help(ui,if en {"Highlighted cells border a reported low-coverage edge. Check image framing and depth visibility; cause is unknown."} else {"Выделенные ячейки примыкают к краю с низким покрытием. Проверь кадрирование и видимость глубины; причина неизвестна."});
+                                    }
+                                } else {
+                                    Self::help(ui,if en {"Current depth grid unavailable."} else {"Актуальная сетка глубины недоступна."});
+                                }
+                                Self::help(ui, Text::MissingDepthDoesNotMeanClearSpace.get(en));
                                 let floor = st.driver_sample.and_then(|sample| sample.floor_distance(now))
                                     .map(|distance| format!("{distance:.3} {}", Text::M.get(en))).unwrap_or_else(|| "—".into());
                                 Self::metric(ui, Text::KinectFloorPlane.get(en), floor, Self::INK);

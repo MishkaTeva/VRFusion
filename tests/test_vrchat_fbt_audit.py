@@ -232,6 +232,30 @@ class FbtAuditTest(unittest.TestCase):
         self.assertEqual(a.audit(["unrelated"]) ["status"], "no_attempt")
         self.assertEqual(a.audit([row("Calibrating trackers...")])["status"], "incomplete")
 
+    def test_lifecycle_prefix_with_noncanonical_suffix_cannot_grant_or_reset(self):
+        rows=self.full_attempt()
+        no_apply=rows[:1]+rows[2:]
+        for suffix in (" failed", "... type: 11 failed", "... type: 011", "... type: +11",
+                       "... type: 99999999999", "... type: ١١", "ization"):
+            with self.subTest(suffix=suffix):
+                result=a.audit(no_apply+[row("Applying calibration to avatar"+suffix,"23:59:59")])
+                self.assertEqual(result["status"],"incomplete")
+                self.assertEqual(result["evidence"],"unknown")
+                self.assertEqual(a.audit(no_apply+[row("Applying calibration to avatar"+suffix,"23:59:59")]+rows)["evidence"],"historical_match")
+        for message in ("Calibrating trackers... cancelled", "Preparing for calibration... failed",
+                        "Applying calibration to avatar failed"):
+            with self.subTest(message=message):
+                malformed=row(message,"23:59:59")
+                result=a.audit(rows+[malformed])
+                self.assertEqual(result["status"],"complete")
+                self.assertEqual(result["primary_count"],8)
+                self.assertIsNone(result["pending_since"])
+                self.assertEqual(result["evidence"],"unknown")
+                self.assertEqual(a.audit(rows+[malformed]+rows)["evidence"],"historical_match")
+        for apply in ("Applying calibration to avatar", "Applying calibration to avatar...",
+                      "Applying calibration to avatar... type: 11\t"):
+            self.assertEqual(a.audit(rows[:1]+[row(apply)]+rows[2:])["evidence"],"historical_match")
+
 
 if __name__ == "__main__":
     unittest.main()

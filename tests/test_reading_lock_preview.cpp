@@ -10,6 +10,7 @@ namespace c=vrfusion::coordinates;
 #define CHECK(x) do {if(!(x)){std::cerr<<"failed: "<<#x<<" at "<<__LINE__<<'\n';std::exit(1);}}while(false)
 static_assert(!std::is_convertible_v<c::TaggedQuat<c::OpenVrWorld,c::HmdLocal>,Orientation>);
 static_assert(!std::is_convertible_v<Correction,c::TaggedQuat<c::HmdLocal,c::HmdLocal>>);
+static_assert(!std::is_copy_constructible_v<Preview>);
 static constexpr Scope scope{0x100000001ULL,0x100000002ULL,0x100000003ULL,
     0x100000004ULL,0x100000005ULL,Provenance::Synthetic};
 static constexpr double pi=3.14159265358979323846;
@@ -29,6 +30,7 @@ static Orientation Raw(double degrees,bool negate=false){
 static Input Sample(uint64_t seq,uint64_t us,double degrees,double speed=0,bool negate=false){
     return {scope,seq,us,true,true,true,true,Raw(degrees,negate),speed};
 }
+static Presentation Present(uint64_t seq,uint64_t us){return {scope,seq,us,true,true,true,true};}
 static Orientation Apply(Orientation raw,const Decision& d){
     return d.localCorrection?*raw.Compose(*d.localCorrection):raw;
 }
@@ -162,12 +164,12 @@ static void Faults(){
         }
         Off(p.Update(s,now));
         Off(p.Update(Sample(seq+1,t+10000,0.03),t+10000)); // no bare reactivation
-        Off(p.Poll(t+20000));
+        Off(p.Poll(Present(seq+1,t+10000),t+20000));
     }
     Preview off(false,scope);
     Off(off.Update(Sample(1,100,0.1),100));
     const auto original=Raw(0.1,true);
-    const auto result=Apply(original,off.Poll(100));
+    const auto result=Apply(original,off.Poll(Present(1,100),100));
     CHECK(original.w()==result.w()&&original.x()==result.x()&&
           original.y()==result.y()&&original.z()==result.z());
     Preview unknown(true,Scope{});
@@ -180,13 +182,47 @@ static void Faults(){
     Off(gap.Update(Sample(3,160001,0.02),160001));
     Preview expiry(true,scope);
     Off(expiry.Update(Sample(1,100000,0),100000));
-    Off(expiry.Poll(200000)); // exact TTL
+    Off(expiry.Poll(Present(1,100000),200000)); // exact TTL
     Off(expiry.Update(Sample(2,200001,0.01),200001));
     Preview wrap(true,scope);
     Off(wrap.Update(Sample(UINT64_MAX,UINT64_MAX-10000,0),UINT64_MAX-10000));
     Off(wrap.Update(Sample(0,UINT64_MAX,0.01),UINT64_MAX));
 }
+static void PresentationRetirement(){
+    for(int cause=0;cause<16;++cause){
+        Preview p(true,scope);uint64_t t=1000000,seq=0;
+        for(int i=0;i<40;++i){p.Update(Sample(++seq,t,0),t);t+=10000;}
+        CHECK(p.Update(Sample(++seq,t,0.01),t).localCorrection);
+        auto current=Present(seq,t);
+        const auto first=p.Poll(current,t+1);
+        CHECK(first.localCorrection&&first.rawBlend<1.0);
+        const auto repeat=p.Poll(current,t+2);
+        CHECK(repeat.localCorrection&&repeat.rawBlend==first.rawBlend);
+        uint64_t now=t+3;
+        switch(cause){
+        case 0: current.scope.session++;break;
+        case 1: current.scope.owner++;break;
+        case 2: current.scope.route++;break;
+        case 3: current.scope.generation++;break;
+        case 4: current.scope.window++;break;
+        case 5: current.scope.provenance=Provenance::OperatorDeclaredFlat;break;
+        case 6: current.localOptIn=false;break;
+        case 7: current.visibleFlatWindow=false;break;
+        case 8: current.connected=false;break;
+        case 9: current.trackingValid=false;break;
+        case 10: current.sequence--;break;
+        case 11: current.sequence++;break;
+        case 12: current.observedUs--;break;
+        case 13: current.observedUs++;break;
+        case 14: now=t+1;break;
+        case 15: now=t+Preview::kMaxAgeUs;break;
+        }
+        Off(p.Poll(current,now));
+        Off(p.Poll(Present(seq,t),(std::max)(now,t+4))); // retired, not cache resurrection
+        Off(p.Update(Sample(seq+1,t+10000,0.02),(std::max)(now,t+10000)));
+    }
+}
 int main(){
-    NoiseOracle();TurnAndRebound();SmoothGate();AngleGate();Faults();
+    NoiseOracle();TurnAndRebound();SmoothGate();AngleGate();Faults();PresentationRetirement();
     std::cout<<"T5 reading lock local preview PASS\n";
 }

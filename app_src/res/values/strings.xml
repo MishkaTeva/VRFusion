@@ -225,7 +225,7 @@
     <string name="cable_turn_title">Phone yaw-turn estimate</string>
     <string name="cable_turn_zero">Cable checked: zero yaw estimate</string>
     <string name="cable_turn_disable">Stop estimate</string>
-    <string name="cable_turn_hint">Local estimate only; phone yaw is not cable twist or Kinect direction. It can drift or become unknown and is not a safety indicator. Check the cable yourself before choosing zero. Requires current selected video; after loss, check and zero again.</string>
+    <string name="cable_turn_hint">Local estimate only; phone yaw is not cable twist or Kinect direction. It can drift or become unknown and is not a safety indicator. Check the cable yourself before choosing zero. Requires current selected video. After loss or five minutes, check and zero again.</string>
     <string name="cable_turn_off">Off</string>
     <string name="cable_turn_unknown">Unknown — check cable and zero again</string>
     <string name="cable_turn_waiting">Waiting for fresh raw rotation</string>

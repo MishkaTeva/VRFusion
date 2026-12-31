@@ -13,6 +13,9 @@ final class CableTurnEstimate {
 
     static final long ZERO_TIMEOUT_NS=250_000_000L;
     static final long FRESH_NS=100_000_000L, MAX_GAP_NS=100_000_000L;
+    // Bound the lifetime of a single zero even if callbacks remain fresh.
+    // This does not measure drift or promise accuracy during the interval.
+    static final long MAX_OBSERVATION_NS=300_000_000_000L;
     // Conservative prototype thresholds, not physical/safety guarantees.
     static final double MIN_HORIZONTAL_SQ=0.25, MAX_HORIZONTAL_SQ=1.001;
     static final double MAX_DELTA=Math.PI/2.0, MAX_RATE=4.0*Math.PI; // rad, rad/s
@@ -23,11 +26,13 @@ final class CableTurnEstimate {
     static final class Snapshot {
         final State state;
         final int tenths; // meaningful only for ESTIMATE
-        private Snapshot(State state,int tenths){this.state=state;this.tenths=tenths;}
+        final long validUntilNs; // same monotonic clock, exclusive; 0 if unknown/off
+        private Snapshot(State state,int tenths,long validUntilNs){
+            this.state=state;this.tenths=tenths;this.validUntilNs=validUntilNs;
+        }
     }
-    private static final Snapshot DISABLED=new Snapshot(State.DISABLED,0);
-    private static final Snapshot AWAITING=new Snapshot(State.AWAITING_ZERO,0);
-    private static final Snapshot UNKNOWN=new Snapshot(State.UNKNOWN,0);
+    private static final Snapshot DISABLED=new Snapshot(State.DISABLED,0,0);
+    private static final Snapshot UNKNOWN=new Snapshot(State.UNKNOWN,0,0);
 
     private State state=State.DISABLED;
     private Object owner,epoch;
@@ -54,7 +59,7 @@ final class CableTurnEstimate {
      */
     boolean requestZero(Object currentOwner,Object currentEpoch,long now){
         reset(State.UNKNOWN);
-        if(currentOwner==null||currentEpoch==null||now<=0L)return false;
+        if(currentOwner==null||currentEpoch==null||now<=0L||now>Long.MAX_VALUE-MAX_OBSERVATION_NS)return false;
         owner=currentOwner;epoch=currentEpoch;requestedAt=lastNow=now;
         state=State.AWAITING_ZERO;
         return true;
@@ -66,6 +71,7 @@ final class CableTurnEstimate {
             invalidate();return false;
         }
         lastNow=now;
+        if(now-requestedAt>=MAX_OBSERVATION_NS){invalidate();return false;}
         if(state==State.AWAITING_ZERO&&now-requestedAt>=ZERO_TIMEOUT_NS){
             invalidate();return false;
         }
@@ -119,10 +125,13 @@ final class CableTurnEstimate {
     Snapshot snapshot(Object currentOwner,Object currentEpoch,long now){
         if(!current(currentOwner,currentEpoch,now))
             return state==State.DISABLED?DISABLED:UNKNOWN;
-        if(state==State.AWAITING_ZERO)return AWAITING;
+        if(state==State.AWAITING_ZERO)return new Snapshot(State.AWAITING_ZERO,0,requestedAt+ZERO_TIMEOUT_NS);
         if(now<lastSample||now-lastSample>=FRESH_NS){invalidate();return UNKNOWN;}
         int magnitude=(int)Math.floor(Math.abs(total)/TWO_PI*10.0+0.5);
         // Rounding is symmetric around zero and only a coarse advisory.
-        return new Snapshot(State.ESTIMATE,total<0.0?-magnitude:magnitude);
+        long sessionDeadline=requestedAt+MAX_OBSERVATION_NS;
+        // Avoid adding past the range of a long when the horizon comes first.
+        long deadline=sessionDeadline-lastSample<=FRESH_NS?sessionDeadline:lastSample+FRESH_NS;
+        return new Snapshot(State.ESTIMATE,total<0.0?-magnitude:magnitude,deadline);
     }
 }

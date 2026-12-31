@@ -56,11 +56,21 @@ public:
     static constexpr uint64_t kMaxConfidentAnchorAgeMs = 250; // exclusive
 
     void Reset() noexcept {
+        frameRejected_ = false;
+        cameraGeneration_ = 0;
         hasTimestamp_ = false;
         lastTimestampMs_ = 0;
         ClearConfidentAnchor();
         coupled_ = false;
         lastOutput_ = {};
+    }
+
+    // The driver validates SDK ordering and camera continuity before each
+    // selected sample. A rejected frame must neither use nor seed a pair.
+    void BeginFrame(bool current, uint64_t cameraGeneration) noexcept {
+        if (!current || cameraGeneration != cameraGeneration_) Reset();
+        frameRejected_ = !current;
+        cameraGeneration_ = cameraGeneration;
     }
 
     CoupledHandsOutput Observe(const CoupledHandsInput& in) noexcept {
@@ -70,6 +80,10 @@ public:
 
         if (!in.enabled) {
             Reset();
+            return passthrough;
+        }
+        if (frameRejected_) {
+            passthrough.ambiguous = true;
             return passthrough;
         }
         if (!IsFinite(in.left) || !IsFinite(in.right)) {
@@ -125,6 +139,9 @@ public:
         // At least one hand lost confidence: apply enter/exit hysteresis.
         const bool shouldCouple = coupled_ ? (dist <= kExitDistanceM) : (dist < kEnterDistanceM);
         if (!shouldCouple) {
+            // A real separation ends this merge. A fast inferred return may
+            // already be on the other side of a crossing.
+            if (dist > kExitDistanceM) ClearConfidentAnchor();
             coupled_ = false;
             passthrough.isFresh = true;
             lastOutput_ = passthrough;
@@ -196,6 +213,8 @@ private:
     static double Dot(HandVec3d a, HandVec3d b) noexcept { return a.x * b.x + a.y * b.y + a.z * b.z; }
     static double Norm(HandVec3d v) noexcept { return std::hypot(std::hypot(v.x, v.y), v.z); }
 
+    bool frameRejected_ = false;
+    uint64_t cameraGeneration_ = 0;
     bool hasTimestamp_ = false;
     uint64_t lastTimestampMs_ = 0;
     bool hasConfidentRel_ = false;

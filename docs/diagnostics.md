@@ -6,6 +6,14 @@
 
 These controls describe the **matching source checkout**, not necessarily the latest released or installed binaries. Build the matching components as described in the [README](../README.md). A successful build, synthetic fixture or reported capability is not proof of actual hardware behavior. Unknown means the relevant evidence is missing, stale or inconclusive; it is not automatically a failure.
 
+**P4/S5 offline head-turn model (not a user control):** `physical_yaw_turn_preview.h` estimates signed net head yaw relative to an explicitly confirmed physical basis for an opted-in wired profile. It requires independently bounded physical yaw, rate and drift, exact lifetime ownership, fresh intervals and a new confirmation after loss. Software recenter is deliberately not an input; missing or changed physical evidence retires the result. The estimate does not measure cable twist, tension or safety, and is not connected to live tracking, overlay warnings or settings. Synthetic tests include ±1080° and reversal, clock rollback, stale samples and conflicting duplicates.
+
+The existing Android local phone yaw estimate is separate from the offline physical-basis model. Its one-time manual zero now expires after five minutes even if the data remains fresh. The display also respects the shorter individual sample deadline. No measured drift or cable-twist accuracy is implied.
+
+**H2 decoder ACK contract (offline, OFF):** Java and C++ share a deterministic acceptance fixture for one attempt and decoder lifetime. Only the exact latest accepted visible buffer ordinal can consume a one-time display grant, and delayed outputs do not renew or create a grant. The test model does not establish an authenticated peer, network format, MediaCodec ordinal mapping, or atomic real buffer ownership. No live H2 connection or resolution change is enabled.
+
+**E4 depth quality:** the Room/Floor card shows the 3×3 camera-image grid independently of legacy left/center/right coverage. The amber edge marks come from the driver's reported edge bits, not an inferred per-cell failure or safe-space classifier. Stale or invalid evidence is unavailable, rather than a zero-valued grid. No optical cause is inferred and nothing is adjusted automatically.
+
 ### Windows Control Center
 
 | Where / action | What it can tell you (and cannot) |
@@ -35,6 +43,14 @@ These controls describe the **matching source checkout**, not necessarily the la
 - **Video output interruption notice** and **Dim display after quiet rotation** are optional local display aids, off by default for the screen. A software output interruption does not identify its cause or prove physical display output; 45 s of observed quiet rotation does not prove the headset is off-head. Touch or movement restores brightness. Neither is a safety alert or changes tracking/audio.
 
 ## Русский
+
+**E4 — качество глубины:** сетка 3×3 в карточке комнаты/пола показывает покрытие в координатах изображения камеры независимо от старых трёх значений. Янтарным отмечено примыкание к краю, отмеченному драйвером, а не диагноз конкретной ячейки. Недействительные и устаревшие данные не заменяются нулями; пустые зоны не доказывают безопасность. Система ничего не регулирует автоматически.
+
+**P4/S5 — офлайн-модель поворота головы:** требуется явно подтверждённый физический базис, отдельное подтверждение проводного профиля, проверяемые границы скорости и дрейфа, свежие измерения. При потере данных результат сбрасывается до нового подтверждения. Программный RECENTER не является входом. Это не измерение кабеля, не предупреждение о его натяжении и не функция, подключённая к живому трекингу.
+
+Действующая локальная оценка поворотов телефона Android отделена от этой офлайн-модели. Одно ручное обнуление действует не более пяти минут, даже при свежих данных, и отображение учитывает более короткий срок актуальности отдельного замера. Это не доказательство точности угла или скручивания кабеля.
+
+**H2 ACK декодера (офлайн, выключено):** общие тесты Java/C++ проверяют попытку и срок жизни декодера. Только точный последний принятый ordinal видимого буфера разрешает один показ. Задержанные кадры не продлевают разрешение и не создают новое. Реальная аутентификация, транспорт, сопоставление MediaCodec с ordinal и атомарное владение буфером остаются отдельными задачами; живое уменьшение разрешения не включено.
 
 Эти функции относятся к **совместимым исходникам одной ревизии**, а не обязательно к последнему релизу или уже установленным приложениям. Сборка описана в [README](../README.md). Успешная сборка, синтетический тест и заявленная возможность не доказывают работу реального оборудования. «Неизвестно» означает отсутствие свежего однозначного свидетельства, а не обязательно неисправность.
 
@@ -67,6 +83,14 @@ These controls describe the **matching source checkout**, not necessarily the la
 - **Уведомление о прерывании видео** и **Затемнять экран при неподвижности** — опциональные локальные средства отображения, по умолчанию выключены для экрана. Отсутствие свежего программного вывода не объясняет причину и не подтверждает физический вывод; 45 с наблюдаемой неподвижности не доказывают, что шлем снят. Касание или движение восстанавливает яркость. Это не сигналы безопасности, трекинг и звук не меняются.
 
 ## Offline commands / Офлайн-команды
+
+**J5 existing portable ZIP / проверка готового ZIP.** Without creating or extracting an archive, pass the independently trusted ZIP and staging-manifest SHA-256 values:
+
+```powershell
+python tools/release/package_pc.py --verify-pc-archive <portable-zip> --archive-stage-manifest <pc-manifest.json> --expected-archive-sha256 <zip-sha256> --expected-stage-manifest-sha256 <manifest-sha256>
+```
+
+The verifier checks exact canonical payload names, member metadata, bytes, stage x64 binaries and current source allowlist, then rechecks both pins and source inputs. It does not certify the commit that built the binaries, or protect against changes after the check. It never writes or extracts files. / Проверка сверяет точный состав, метаданные и байты ZIP с указанными хешами, x64-бинарниками и текущим allowlist. Это не доказательство происхождения бинарников или неизменности после проверки; архив не создаётся и не распаковывается.
 
 Run from the repository root / Запускайте из корня репозитория:
 
@@ -1290,3 +1314,20 @@ resolution increase, or measured readability. It does not start a
 service, alter the stream, use camera/gyro/mic data or save any settings.
 Host tests cover the interaction state and source wiring; actual phone
 presentation and subjective readability remain untested.
+
+### P6/T5/L6: stale evidence boundaries
+
+The opt-in coupled-hands guard retires its measured pair on an empty or
+failed skeleton acquisition, rejected SDK ordering, camera generation
+change, or separation beyond the exit threshold. It does not infer a
+replacement pair across a crossing. P6 remains disabled by default;
+the acquisition replay tests do not establish physical tracking accuracy.
+
+The offline T5 reading-lock preview requires an exact presentation-time
+scope, sample sequence, freshness and current eligibility before correction
+is exposed. It is not connected to a live display or headset.
+
+The read-only VRChat FBT audit accepts only the recognized calibration
+lifecycle message forms. Unrecognized suffixes are uncertainty, never
+new attempt or completion authority. This is historical log evidence,
+not verification of current physical tracker accuracy.

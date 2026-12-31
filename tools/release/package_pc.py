@@ -427,7 +427,7 @@ def verify_bundle(repo: Path, bundle_manifest: Path, inspect) -> dict:
             "scope": "declared hashes, PE architecture and APK identity/signature only"}
 
 
-def verify_archive_payload(archive: Path, expected: dict[str, tuple[int, str]]) -> None:
+def verify_archive_payload(archive: Path, expected: dict[str, tuple[int, str]], *, canonical=False) -> None:
     """Re-read every exact logical payload byte before publishing an archive.
 
     CRC and paths alone do not prove that the ZIP contains the selected input.
@@ -439,6 +439,11 @@ def verify_archive_payload(archive: Path, expected: dict[str, tuple[int, str]]) 
         if [info.filename for info in infos] != list(expected):
             raise ValueError("ZIP payload names/order mismatch")
         for info in infos:
+            if canonical and (info.is_dir() or info.create_system != 3
+                              or info.external_attr != 0o100644 << 16
+                              or info.compress_type != zipfile.ZIP_DEFLATED
+                              or info.flag_bits & 1):
+                raise ValueError("noncanonical ZIP member metadata")
             size, digest = expected[info.filename]
             if info.file_size != size:
                 raise ValueError("ZIP payload size mismatch")
@@ -452,6 +457,67 @@ def verify_archive_payload(archive: Path, expected: dict[str, tuple[int, str]]) 
                     actual.update(chunk)
             if observed != size or actual.hexdigest() != digest:
                 raise ValueError("ZIP payload digest mismatch")
+
+
+def verify_existing_pc_archive(repo: Path, stage_manifest: Path, archive: Path,
+                               expected_manifest_sha256: str, expected_archive_sha256: str) -> dict:
+    """Recheck an existing portable ZIP, without producing or extracting files.
+
+    Caller-supplied SHA-256 pins bind the exact archive and staged manifest;
+    contents must also match canonical source allowlist and validated x64 bytes.
+    This is current local byte consistency, not build provenance or attestation.
+    """
+    if not valid_signer_pin(expected_manifest_sha256) or not valid_signer_pin(expected_archive_sha256):
+        raise ValueError("invalid PC archive SHA-256 pin")
+
+    def unlinked_file(path: Path, suffix: str) -> Path:
+        path = path.absolute()
+        for component in (path, *path.parents):
+            if component.is_symlink() or getattr(component.lstat(), "st_file_attributes", 0) & REPARSE:
+                raise ValueError("linked PC archive input")
+        if not path.is_file() or path.suffix.lower() != suffix:
+            raise ValueError("invalid PC archive input")
+        return path.resolve(strict=True)
+
+    def manifest_digest(path: Path) -> str:
+        with path.open("rb") as stream:
+            data = stream.read(64 * 1024 + 1)
+        if len(data) > 64 * 1024:
+            raise ValueError("stage manifest too large")
+        return hashlib.sha256(data).hexdigest()
+
+    def payload() -> tuple[str, dict[str, tuple[int, str]]]:
+        version, names = version_and_payload(repo)
+        binaries = artifact_bytes(stage_manifest)
+        expected = {}
+        for name in names:
+            data = binaries[name] if name in BINARIES else inside(repo, name).read_bytes()
+            expected[name] = (len(data), hashlib.sha256(data).hexdigest())
+        return version, expected
+
+    archive = unlinked_file(archive, ".zip")
+    stage_manifest = unlinked_file(stage_manifest, ".json")
+    expected_archive_sha256 = expected_archive_sha256.lower()
+    expected_manifest_sha256 = expected_manifest_sha256.lower()
+
+    def require_pins() -> None:
+        if manifest_digest(unlinked_file(stage_manifest, ".json")) != expected_manifest_sha256:
+            raise ValueError("PC stage manifest pin mismatch")
+        if sha256_file(unlinked_file(archive, ".zip")) != expected_archive_sha256:
+            raise ValueError("PC ZIP pin mismatch")
+
+    require_pins()
+    version, expected = payload()
+    if archive.name != f"VRFusion_PC_Binaries_v{version}.zip":
+        raise ValueError("PC ZIP name does not match canonical version")
+    verify_archive_payload(archive, expected, canonical=True)
+    # Detect ordinary edits during inspection; not an adversarial ABA proof.
+    if payload() != (version, expected):
+        raise ValueError("PC ZIP source inputs changed during verification")
+    require_pins()
+    return {"tag": "v" + version, "pc_x64_count": len(BINARIES), "payload_count": len(expected),
+            "archive_sha256": expected_archive_sha256, "pc_manifest_sha256": expected_manifest_sha256,
+            "scope": "declared pins and current exact ZIP payload only; not build provenance"}
 
 
 def package(repo: Path, stage_manifest: Path, output_dir: Path, tag: str) -> Path:
@@ -484,7 +550,7 @@ def package(repo: Path, stage_manifest: Path, output_dir: Path, tag: str) -> Pat
                 info.external_attr = 0o100644 << 16
                 info.compress_type = zipfile.ZIP_DEFLATED
                 z.writestr(info, data, compress_type=zipfile.ZIP_DEFLATED, compresslevel=9)
-        verify_archive_payload(Path(temporary), expected)
+        verify_archive_payload(Path(temporary), expected, canonical=True)
         # Same-directory link is atomic and refuses an already existing target.
         os.link(temporary, dest)
     finally:
@@ -498,12 +564,32 @@ def main():
     mode.add_argument("--stage-manifest", type=Path)
     mode.add_argument("--verify-bundle", type=Path,
                       help="read-only manifest: schema 1, tag, pc_manifest {file,sha256}, apk {file,sha256,package,version_name,version_code,native_abis}")
+    mode.add_argument("--verify-pc-archive", type=Path, help="read-only verification of an existing portable PC ZIP")
+    parser.add_argument("--archive-stage-manifest", type=Path)
+    parser.add_argument("--expected-archive-sha256", action="append", metavar="HEX")
+    parser.add_argument("--expected-stage-manifest-sha256", action="append", metavar="HEX")
     parser.add_argument("--output-dir", type=Path)
     parser.add_argument("--tag")
     parser.add_argument("--sdk-root", type=Path, help="installed Android SDK34 root for verify-only mode")
     parser.add_argument("--expected-apk-signer-sha256", action="append", metavar="HEX",
                         help="verify-only: require one APK signer matching a caller-trusted certificate SHA-256")
     args = parser.parse_args()
+    archive_args=(args.archive_stage_manifest,args.expected_archive_sha256,args.expected_stage_manifest_sha256)
+    if args.verify_pc_archive is not None:
+        if (args.output_dir is not None or args.tag is not None or args.sdk_root is not None
+                or args.expected_apk_signer_sha256 is not None or any(value is None for value in archive_args)
+                or len(args.expected_archive_sha256)!=1 or len(args.expected_stage_manifest_sha256)!=1):
+            parser.error("--verify-pc-archive requires --archive-stage-manifest and both SHA-256 pins once")
+        try:
+            result=verify_existing_pc_archive(REPO,args.archive_stage_manifest,args.verify_pc_archive,
+                                               args.expected_stage_manifest_sha256[0],args.expected_archive_sha256[0])
+        except (OSError,ValueError,ET.ParseError,zipfile.BadZipFile,RuntimeError,NotImplementedError):
+            print("PC ZIP verification rejected",file=sys.stderr)
+            raise SystemExit(1) from None
+        print(json.dumps(result,ensure_ascii=True,sort_keys=True))
+        return
+    if any(value is not None for value in archive_args):
+        parser.error("archive pins and stage manifest require --verify-pc-archive")
     pin = None
     if args.expected_apk_signer_sha256 is not None:
         if args.verify_bundle is None or len(args.expected_apk_signer_sha256) != 1:

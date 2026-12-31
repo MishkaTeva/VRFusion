@@ -193,11 +193,26 @@ fn unstamped_row(line:&str)->Option<&str>{
 
 #[derive(Clone,Copy)]
 enum LifecycleRow { Preparing, Begin, Apply }
-fn lifecycle(body:&str,shaped:bool)->Option<LifecycleRow>{
+fn canonical_lifecycle_tail(kind:LifecycleRow,rest:&str)->bool{
+    let tail=rest.trim_end_matches(py_space);
+    if tail.is_empty(){return true;}
+    if !matches!(kind,LifecycleRow::Apply){return false;}
+    let Some(rest)=tail.strip_prefix("...") else{return false;};
+    if rest.is_empty(){return true;}
+    let Some(digits)=required_hspace(rest).and_then(|s|s.strip_prefix("type:"))
+        .and_then(required_hspace) else{return false;};
+    (1..=10).contains(&digits.len())&&digits.bytes().all(|b|b.is_ascii_digit())&&
+        (digits.len()==1||!digits.starts_with('0'))
+}
+// Recognizable shaped prefixes with an unexpected tail are uncertainty only;
+// they must never begin/reset a calibration or mark it applied.
+fn lifecycle(body:&str,shaped:bool)->Option<(LifecycleRow,bool)>{
     let body=if shaped{body.trim_start_matches(py_space)}else{body.trim_start_matches(hspace)};
     for (prefix,kind) in [(PREPARING,LifecycleRow::Preparing),(BEGIN,LifecycleRow::Begin),(APPLY,LifecycleRow::Apply)]{
         if let Some(rest)=body.strip_prefix(prefix){
-            if shaped||rest.is_empty()||rest.starts_with("...")||rest.starts_with(hspace){return Some(kind);}
+            if shaped||rest.is_empty()||rest.starts_with("...")||rest.starts_with(hspace){
+                return Some((kind,canonical_lifecycle_tail(kind,rest)));
+            }
         }
     }
     None
@@ -271,9 +286,9 @@ impl Audit {
         if !line.contains(MARKER){return Ok(());}
         let shaped=stamped_row(line);
         if let Some((stamp,body))=shaped{
-            if let Some(kind)=lifecycle(body,true){
-                // Invalid calendar must not mutate lifecycle or the watermark.
-                if stamp.is_none(){self.uncertain=true;return Ok(());}
+            if let Some((kind,canonical))=lifecycle(body,true){
+                // Invalid calendar/tail must not mutate lifecycle or the watermark.
+                if stamp.is_none()||!canonical{self.uncertain=true;return Ok(());}
                 let ordered=self.observe_stamp(stamp);
                 match kind {
                     LifecycleRow::Preparing=>{self.uncertain|=!ordered;self.preparing=true;}
@@ -357,6 +372,35 @@ mod tests {
         rows.iter().map(|r|r.replace("15:00:00",time)).collect()
     }
     fn evidence(rows:&[String],wanted:Evidence){assert_eq!(audit(rows).evidence,wanted);}
+
+    #[test]
+    fn lifecycle_prefix_with_noncanonical_suffix_cannot_grant_or_reset(){
+        let rows=full();
+        let no_apply=append(&rows[..1],rows[2..].iter().cloned());
+        for suffix in [" failed","... type: 11 failed","... type: 011","... type: +11",
+                       "... type: 99999999999","... type: ١١","ization"]{
+            let extra=row(&format!("{APPLY}{suffix}"),"23:59:59");
+            let case=append(&no_apply,[extra]);
+            let got=audit(&case);
+            assert_eq!(got.lifecycle,Lifecycle::Incomplete);
+            assert_eq!(got.evidence,Evidence::Unknown);
+            evidence(&append(&case,rows.clone()),Evidence::HistoricalMatch);
+        }
+        for message in ["Calibrating trackers... cancelled","Preparing for calibration... failed",
+                        "Applying calibration to avatar failed"]{
+            let case=append(&rows,[row(message,"23:59:59")]);
+            let got=audit(&case);
+            assert_eq!(got.lifecycle,Lifecycle::Complete);
+            assert_eq!(got.primary_count,8);
+            assert!(!got.preparing);
+            assert_eq!(got.evidence,Evidence::Unknown);
+            evidence(&append(&case,rows.clone()),Evidence::HistoricalMatch);
+        }
+        for message in [APPLY,"Applying calibration to avatar...","Applying calibration to avatar... type: 11\t"]{
+            let case=append(&[rows[0].clone(),standard(message)],rows[2..].iter().cloned());
+            evidence(&case,Evidence::HistoricalMatch);
+        }
+    }
 
     #[test]
     fn lifecycle_roles_and_optional_elbows_match_python(){

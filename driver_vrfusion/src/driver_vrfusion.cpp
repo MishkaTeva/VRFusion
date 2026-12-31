@@ -3908,6 +3908,14 @@ static void KinectThread() {
                             headMotion.Reset();if(g_hmd)g_hmd->HoldHeadVelocity();
                         }
 
+                        // P6: a later host receipt cannot renew an old SDK frame.
+                        // Same-angle camera moves also retire the measured pair.
+                        if (g_optInCoupledHandsGuard.load(std::memory_order_relaxed)) {
+                            coupledHandsGuard.BeginFrame(alignmentFrameCurrent && shadowTiltBefore &&
+                                shadowTiltBefore == shadowTiltAtReceipt &&
+                                shadowTiltBefore == g_kinectTiltMailbox.StableGeneration(),
+                                shadowTiltBefore.value_or(0));
+                        }
                         bool ctrlLeftInferred = (st_lhand == NUI_SKELETON_POSITION_INFERRED);
                         bool ctrlRightInferred = (st_rhand == NUI_SKELETON_POSITION_INFERRED);
                         if (!guardRoomStable) {
@@ -4260,6 +4268,7 @@ static void KinectThread() {
                     g_kinectTracking = true;
                     lostFrames = 0;
                 } else {
+                    coupledHandsGuard.Reset();
                     InvalidateHmdYawObservation();
                     headMotion.Reset();if(g_hmd)g_hmd->HoldHeadVelocity();
                     jointRollMemory={};sFallbackRight={1,0,0};
@@ -4282,11 +4291,13 @@ static void KinectThread() {
             } else {
                 frameBudget.InterruptSkeletonWork();
                 skeletonDiag.Acquisition(vrfusion::KinectAcquisition::ReadFailed,0);
+                coupledHandsGuard.Reset();
                 jointShadow.Retire();skeletonDiag.jointShadow={};
                 InvalidateHmdYawObservation();
             }
         } else {
             frameBudget.InterruptSkeletonWork();
+            coupledHandsGuard.Reset();
             jointShadow.Retire();skeletonDiag.jointShadow={};
             skeletonDiag.Acquisition(skeletonWait==WAIT_TIMEOUT?vrfusion::KinectAcquisition::Timeout:
                 vrfusion::KinectAcquisition::WaitFailed,0);

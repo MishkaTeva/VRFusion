@@ -44,6 +44,14 @@ struct Decision {
     std::optional<Correction> localCorrection;
     double rawBlend=1.0; // instantaneous weighting, not a measured gain/latency
 };
+// Render-time observation of the exact raw flat-window sample. This is
+// separate from Update because an owner, window or route can be retired
+// before the renderer receives another motion sample.
+struct Presentation {
+    Scope scope{};
+    uint64_t sequence=0,observedUs=0;
+    bool localOptIn=false,visibleFlatWindow=false,connected=false,trackingValid=false;
+};
 class Preview {
 public:
     static constexpr double kPi=3.14159265358979323846;
@@ -58,6 +66,8 @@ public:
     static constexpr uint64_t kQuietRampUs=150000;
 
     Preview(bool enabled,Scope scope) noexcept:scope_(scope),enabled_(enabled&&scope.Valid()) {}
+    Preview(const Preview&)=delete;
+    Preview& operator=(const Preview&)=delete;
     Decision Update(const Input& in,uint64_t nowUs) noexcept {
         if(!enabled_||fault_)return {};
         if(!Advance(nowUs)||!(in.scope==scope_)||!in.localOptIn||
@@ -119,11 +129,16 @@ public:
         decision_={correction,1.0-attenuation};
         return decision_;
     }
-    // Never use a cached Decision without current freshness validation.
-    Decision Poll(uint64_t nowUs) noexcept {
+    // Never present a cached correction against another raw frame, owner,
+    // location or expired/lost window. Closing before the next motion sample
+    // retires this preview, not merely the last Update's value.
+    Decision Poll(const Presentation& current,uint64_t nowUs) noexcept {
         if(!enabled_||fault_)return {};
-        if(!Advance(nowUs))return Fault();
-        if(lastRaw_&&nowUs-lastObserved_>=kMaxAgeUs)return Fault();
+        if(!Advance(nowUs)||!(current.scope==scope_)||!current.localOptIn||
+           !current.visibleFlatWindow||!current.connected||!current.trackingValid)return Fault();
+        if(!lastRaw_)return {};
+        if(current.sequence!=sequence_||current.observedUs!=lastObserved_||
+           nowUs<lastObserved_||nowUs-lastObserved_>=kMaxAgeUs)return Fault();
         return decision_;
     }
 

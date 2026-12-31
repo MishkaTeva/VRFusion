@@ -127,6 +127,8 @@ jobs:
         "%RUNNER_TEMP%\frame-telemetry.exe" || exit /b 1
         set "CXX=cl"
         python -B tests/test_driver_pose.py || exit /b 1
+        python -B tests/test_coupled_hands_driver.py || exit /b 1
+        python -B tests/test_vrchat_fbt_audit.py || exit /b 1
         python -B -m unittest discover -s tests -p test_error_catalog.py -v || exit /b 1
         python -B tests/test_smoke_harness_i4.py SmokeHarnessI4Tests.test_cpp_helpers_deterministic -v || exit /b 1
         python -B tests/test_joint_confidence_replay.py || exit /b 1
@@ -185,6 +187,7 @@ jobs:
           tests\test_kinect_sensor_selection.cpp
           tests\test_kinect_silhouette.cpp
           tests\test_kinect_heading_arrow.cpp
+          tests\test_physical_yaw_turn_preview.cpp
           tests\test_primary_handoff.cpp
           tests\test_gamepad_input_owner.cpp
           tests\test_pad_route.cpp
@@ -196,6 +199,7 @@ jobs:
           tools\pc_audio\test_audio_clock_evidence.cpp
           tools\native_nvenc\test_vram_budget_guard.cpp
           tests\test_stereo_downscale_plan.cpp
+          tools\native_nvenc\test_h2_decoder_ack.cpp
           tests\test_vsync_phase_advisor.cpp
           tests\test_phone_mount_alignment.cpp
           tests\test_focus_zoom_preview.cpp
@@ -333,6 +337,7 @@ jobs:
         python -B tests/test_display_idle_probe.py
         python -B tests/test_adaptive_refresh_contract.py
         python -B tests/test_driver_pose.py
+        python -B tests/test_coupled_hands_driver.py
         python -B tests/test_vrchat_fbt_audit.py
         g++ -std=c++17 -Wall -Wextra -Werror -pedantic tests/test_driver_stereo.cpp -o "$RUNNER_TEMP/vrfusion-stereo-test"
         "$RUNNER_TEMP/vrfusion-stereo-test"
@@ -371,6 +376,7 @@ jobs:
           tests/test_kinect_sensor_selection.cpp \
           tests/test_kinect_silhouette.cpp \
           tests/test_kinect_heading_arrow.cpp \
+          tests/test_physical_yaw_turn_preview.cpp \
           tests/test_primary_handoff.cpp \
           tests/test_gamepad_input_owner.cpp \
           tests/test_pad_route.cpp \
@@ -382,6 +388,7 @@ jobs:
           tools/native_nvenc/test_vram_budget_guard.cpp \
           tests/test_stereo_downscale_plan.cpp \
           tools/native_nvenc/test_stereo_downscale_session.cpp \
+          tools/native_nvenc/test_h2_decoder_ack.cpp \
           tests/test_vsync_phase_advisor.cpp \
           tests/test_phone_mount_alignment.cpp \
           tests/test_focus_zoom_preview.cpp \
@@ -530,6 +537,7 @@ jobs:
           app_src/com/vrfusion/tracker/AnnexBReader.java \
           app_src/com/vrfusion/tracker/KvriPacket.java \
           app_src/com/vrfusion/tracker/ImuTrafficPriority.java \
+          app_src/com/vrfusion/tracker/H2DecoderAck.java \
           app_src/com/vrfusion/tracker/GyroFreshness.java \
           app_src/com/vrfusion/tracker/GyroRestDiagnostic.java \
           app_src/com/vrfusion/tracker/VsyncCallbackSample.java \
@@ -582,6 +590,7 @@ jobs:
         java -cp "$classes" com.vrfusion.tracker.AnnexBReaderTest
         java -cp "$classes" com.vrfusion.tracker.KvriPacketTest
         java -cp "$classes" com.vrfusion.tracker.ImuTrafficPriorityTest
+        java -cp "$classes" com.vrfusion.tracker.H2DecoderAckTest
         java -cp "$classes" com.vrfusion.tracker.GyroFreshnessTest
         java -cp "$classes" com.vrfusion.tracker.GyroRestDiagnosticTest
         java -cp "$classes" com.vrfusion.tracker.VsyncCallbackSampleTest

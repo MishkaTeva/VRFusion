@@ -440,6 +440,71 @@ class ReleasePackage(unittest.TestCase):
                 pc.package(self.repo, self.manifest, self.out, "v" + self.version)
         self.assertEqual(list(self.out.iterdir()), [])
 
+    def test_existing_archive_verifier_is_read_only_and_requires_both_pins_and_payload(self):
+        archive=self.build()
+        original=archive.read_bytes()
+        stage_pin=pc.sha256_file(self.manifest)
+        archive_pin=pc.sha256_file(archive)
+        result=pc.verify_existing_pc_archive(self.repo,self.manifest,archive,stage_pin,archive_pin)
+        self.assertEqual(result["payload_count"],len(self.paths))
+        self.assertEqual(result["pc_x64_count"],len(pc.BINARIES))
+        self.assertEqual(result["archive_sha256"],archive_pin)
+        self.assertEqual(archive.read_bytes(),original)
+        self.assertEqual([entry.resolve() for entry in self.out.iterdir()],[archive.resolve()])
+        for manifest_hash,zip_hash in (("0"*64,archive_pin),(stage_pin,"0"*64),(stage_pin,"bad")):
+            with self.assertRaises(ValueError):
+                pc.verify_existing_pc_archive(self.repo,self.manifest,archive,manifest_hash,zip_hash)
+        # A pinned ZIP is still rejected if the current selected payload differs.
+        (self.repo/"README.md").write_bytes(b"new selected source")
+        with self.assertRaisesRegex(ValueError,"ZIP payload (size|digest) mismatch"):
+            pc.verify_existing_pc_archive(self.repo,self.manifest,archive,stage_pin,archive_pin)
+        self.assertEqual(archive.read_bytes(),original)
+
+    def test_existing_archive_rejects_link_metadata_even_with_correct_byte_payload_and_pins(self):
+        archive=self.build()
+        with zipfile.ZipFile(archive) as z:
+            entries=[(i,z.read(i)) for i in z.infolist()]
+        entries[0][0].external_attr=0o120777 << 16  # symlink mode with correct bytes
+        with zipfile.ZipFile(archive,"w") as z:
+            for info,data in entries:
+                z.writestr(info,data)
+        with self.assertRaisesRegex(ValueError,"noncanonical ZIP member metadata"):
+            pc.verify_existing_pc_archive(self.repo,self.manifest,archive,pc.sha256_file(self.manifest),pc.sha256_file(archive))
+
+    def test_existing_archive_rechecks_source_and_pins_after_payload_verification(self):
+        archive=self.build()
+        stage_pin=pc.sha256_file(self.manifest)
+        archive_pin=pc.sha256_file(archive)
+        original=pc.verify_archive_payload
+        def mutate_source(*args,**kwargs):
+            original(*args,**kwargs)
+            (self.repo/"README.md").write_bytes(b"modified during verification")
+        with mock.patch.object(pc,"verify_archive_payload",side_effect=mutate_source):
+            with self.assertRaisesRegex(ValueError,"source inputs changed"):
+                pc.verify_existing_pc_archive(self.repo,self.manifest,archive,stage_pin,archive_pin)
+        (self.repo/"README.md").write_bytes(b"fixture file")
+        def mutate_archive(*args,**kwargs):
+            original(*args,**kwargs)
+            with archive.open("ab") as stream: stream.write(b"trailing bytes")
+        with mock.patch.object(pc,"verify_archive_payload",side_effect=mutate_archive):
+            with self.assertRaisesRegex(ValueError,"ZIP pin mismatch"):
+                pc.verify_existing_pc_archive(self.repo,self.manifest,archive,stage_pin,archive_pin)
+
+    def test_existing_archive_cli_requires_single_independent_pins_and_no_output(self):
+        archive=self.build()
+        base=["package_pc.py","--verify-pc-archive",str(archive),"--archive-stage-manifest",str(self.manifest)]
+        pins=["--expected-archive-sha256",pc.sha256_file(archive),
+              "--expected-stage-manifest-sha256",pc.sha256_file(self.manifest)]
+        with mock.patch.object(pc,"REPO",self.repo),mock.patch.object(sys,"argv",base+pins),contextlib.redirect_stdout(io.StringIO()) as out:
+            pc.main()
+        self.assertEqual(json.loads(out.getvalue())["payload_count"],len(self.paths))
+        for extra in ([],pins[:2],pins+pins[:2],pins+["--output-dir",str(self.out2)]):
+            with mock.patch.object(pc,"REPO",self.repo),mock.patch.object(sys,"argv",base+extra),contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as failure:
+                    pc.main()
+            self.assertEqual(failure.exception.code,2)
+        self.assertEqual(list(self.out2.iterdir()),[])
+
     def test_exact_reproducible_payload_excludes_private_files(self):
         (self.repo / "vrfusion_ui_cfg.json").write_text("private fixture", encoding="utf-8")
         (self.repo / "token.txt").write_text("synthetic secret", encoding="utf-8")

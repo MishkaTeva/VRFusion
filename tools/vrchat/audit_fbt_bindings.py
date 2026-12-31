@@ -50,6 +50,16 @@ UNSTAMPED_LIFECYCLE = re.compile(
     r"|Applying calibration to avatar)(?:[ \t]|\.\.\.|$)"
 )
 BIND = re.compile(PREFIX + r"\s*\[Steam\]\s*Avatar calibration for tracker: vrfusion_tracker_(?P<name>[a-z_]+) as (?P<role>\d+) \((?P<kind>primary|secondary)\)")
+APPLY_TYPE_SUFFIX = re.compile(r"\.\.\.[ \t]+type:[ \t]+(?:0|[1-9][0-9]{0,9})")
+
+
+def canonical_lifecycle_tail(line, match, apply=False):
+    # A recognized prefix is not a successful lifecycle event. Preserve the
+    # observed bare/apply-ellipsis/type forms without interpreting errors or
+    # arbitrary new suffixes as completion. Malformed rows are uncertainty
+    # only, never timestamp or attempt authority.
+    tail = line[match.end():].rstrip()
+    return not tail or (apply and (tail == "..." or APPLY_TYPE_SUFFIX.fullmatch(tail) is not None))
 
 
 def audit(lines):
@@ -82,14 +92,14 @@ def audit(lines):
             continue
         if match := PREP.match(line):
             stamp = parse_stamp(match)
-            if stamp is None:
+            if stamp is None or not canonical_lifecycle_tail(line, match):
                 uncertain = True
                 continue
             uncertain |= not observe_stamp(stamp)
             preparing = match["stamp"]
         elif match := BEGIN.match(line):
             stamp = parse_stamp(match)
-            if stamp is None:
+            if stamp is None or not canonical_lifecycle_tail(line, match):
                 uncertain = True
                 continue
             attempt = {"time": match["stamp"], "applied": False, "bindings": {}}
@@ -99,7 +109,7 @@ def audit(lines):
             preparing = None
         elif match := APPLY.match(line):
             stamp = parse_stamp(match)
-            if stamp is None:
+            if stamp is None or not canonical_lifecycle_tail(line, match, apply=True):
                 uncertain = True
                 continue
             ordered = observe_stamp(stamp)

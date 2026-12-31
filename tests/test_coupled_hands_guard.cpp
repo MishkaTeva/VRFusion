@@ -153,6 +153,23 @@ int main() {
         assert(close.coupled && near(close.right.x-close.left.x,.16*.75+.08*.25));
     }
 
+    // 10. A separated pair ends the merge even if one hand remains inferred.
+    // A quick return on the other side must not inherit pre-crossing order.
+    {
+        CoupledHandsGuard g;
+        g.Observe({true,100,{-.05,1,0},{.05,1,0},true,true});
+        assert(g.Observe({true,133,{-.02,1,0},{.02,1,0},true,false}).coupled);
+        const auto apart=g.Observe({true,166,{.11,1,0},{-.11,1,0},true,false});
+        const auto back=g.Observe({true,199,{.04,1,0},{-.01,1,0},true,false});
+        if (apart.coupled || back.isSynthetic || !back.ambiguous || back.right.x!=-.01) {
+            std::cerr << "old P6 separation reused after inferred exit\n";
+            return 1;
+        }
+        g.Observe({true,232,{.05,1,0},{-.05,1,0},true,true});
+        const auto next=g.Observe({true,265,{.04,1,0},{-.01,1,0},true,false});
+        assert(next.coupled && next.rightSynthetic && near(next.right.x,-.0475));
+    }
+
     std::cout << "COUPLED_HANDS_GUARD_PASS\n";
     return 0;
 }

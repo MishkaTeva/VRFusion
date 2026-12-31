@@ -47,11 +47,13 @@ public final class CableTurnEstimateTest {
         check(!estimate.requestZero(OWNER,EPOCH,0),"zero clock");
         long start=BASE+10*MS;
         check(estimate.requestZero(OWNER,EPOCH,start),"new explicit zero");
+        check(estimate.snapshot(OWNER,EPOCH,start).validUntilNs==start+CableTurnEstimate.ZERO_TIMEOUT_NS,"zero deadline");
         raw(estimate,OWNER,EPOCH,GAME,start-MS,start+MS,130,1);
         raw(estimate,OWNER,EPOCH,GAME,start,start+2*MS,140,1);
         state(estimate,OWNER,EPOCH,start+2*MS,CableTurnEstimate.State.AWAITING_ZERO);
         at(estimate,start+3*MS,170);
         count(estimate,start+3*MS,0);
+        check(estimate.snapshot(OWNER,EPOCH,start+3*MS).validUntilNs==start+3*MS+CableTurnEstimate.FRESH_NS,"freshness deadline");
         at(estimate,start+53*MS,190);
         count(estimate,start+53*MS,1);
         estimate.disable();at(estimate,start+54*MS,200);
@@ -161,6 +163,23 @@ public final class CableTurnEstimateTest {
 
     public static void main(String[] args){
         consentAndZero();unwrapAndRecenterInert();timingAndScope();projectionRateAndBound();
+        // Five minutes of plausible stationary readings do not establish
+        // indefinite physical heading stability. The request-wide limit is
+        // independent of receipt freshness, and requires a new manual zero.
+        CableTurnEstimate drift=zero(BASE,0);
+        long deadline=BASE-MS+300_000*MS;
+        for(long time=BASE+50*MS;time<deadline;time+=50*MS)at(drift,time,0);
+        at(drift,deadline-MS,0);count(drift,deadline-MS,0);
+        check(drift.snapshot(OWNER,EPOCH,deadline-MS).validUntilNs==deadline,"display deadline must be clipped to zero lifetime");
+        at(drift,deadline,0);unknownSticky(drift,deadline);
+        check(drift.snapshot(OWNER,EPOCH,deadline+MS).validUntilNs==0,"unknown has no deadline");
+        check(drift.requestZero(OWNER,EPOCH,deadline+2*MS),"explicit new zero after lifetime");
+        at(drift,deadline+3*MS,0);count(drift,deadline+3*MS,0);
+        long nearMax=Long.MAX_VALUE-CableTurnEstimate.MAX_OBSERVATION_NS;
+        CableTurnEstimate extreme=new CableTurnEstimate();
+        check(!extreme.requestZero(OWNER,EPOCH,nearMax+1),"reject unrepresentable lifetime");
+        check(extreme.requestZero(OWNER,EPOCH,nearMax),"exact representable lifetime");
+        at(extreme,nearMax+MS,0);count(extreme,nearMax+MS,0);
         System.out.println("CABLE_TURN_ESTIMATE_PASS");
     }
 }
