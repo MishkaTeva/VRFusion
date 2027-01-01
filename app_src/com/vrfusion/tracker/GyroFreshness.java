@@ -5,15 +5,17 @@ package com.vrfusion.tracker;
  * elapsedRealtimeNanos, including sleep; packet send time cannot refresh a gyro sample. */
 final class GyroFreshness {
     static final long HOLD_NS = 50_000_000L;
-    private long timestamp;
+    private long timestamp,observedTimestamp;
 
-    void reset() { timestamp = 0L; }
+    void reset() { timestamp = observedTimestamp = 0L; }
 
-    /** Caller validates the three finite angular components before accepting. */
-    boolean accept(long sample, long now) {
-        if (sample <= 0L || sample <= timestamp || now < sample || now - sample >= HOLD_NS) return false;
-        timestamp = sample;
-        return true;
+    /** A fresh invalid vector retires the old rate proof; a duplicate/older
+     * callback cannot retire newer proof or restore a pre-fault vector. */
+    boolean accept(long sample,long now,float x,float y,float z) {
+        if(sample<=0L||sample<=observedTimestamp||now<sample||now-sample>=HOLD_NS)return false;
+        observedTimestamp=sample;
+        if(!KvriPacket.gyroRateUsable(x,y,z)){timestamp=0L;return false;}
+        timestamp=sample;return true;
     }
 
     /** Reject look-ahead and old pose pairings, including out-of-order callbacks.

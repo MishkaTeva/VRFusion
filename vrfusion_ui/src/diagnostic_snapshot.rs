@@ -27,6 +27,8 @@ pub(super) struct Snapshot{
     session:Option<SessionSummary>,
     path:Option<FrameDeliveryPath>,
     publication_rate_millifps:Option<u32>,
+    raw_stale_drops:Option<u64>,
+    native_age_drops:Option<stage_telemetry::AgeDropsSnapshot>,
     stage:Option<stage_telemetry::Snapshot>,
     adapter_failure:Option<crate::diagnostic::Code>,
     decoder:Option<DecoderActivity>,
@@ -49,15 +51,17 @@ impl Snapshot{
         let (path,rate)=driver.map(|s|s.frame_delivery_at_poll(now)).unwrap_or_default();
         let publication_rate_millifps=rate.filter(|v|v.is_finite()&&(0.0..=240.0).contains(v))
             .map(|v|(v*1000.0).round() as u32);
-        let mut stage=if owned&&path==Some(FrameDeliveryPath::NativeGpu){
-            stages.and_then(|s|s.snapshot_with_clock(pc_clock)).filter(|s|(1..=128).contains(&s.count)&&
-                s.us.iter().all(|v|*v<=10_000_000)&&s.us[..3].iter().all(|v|*v<=s.us[3]))
-        }else{None};
+        let (stage,mut native_age_drops)=if owned&&path==Some(FrameDeliveryPath::NativeGpu){
+            stages.map(|s|s.stage_and_age_with_clock(pc_clock)).unwrap_or_default()
+        }else{(None,None)};
+        let mut stage=stage.filter(|s|(1..=128).contains(&s.count)&&
+            s.us.iter().all(|v|*v<=10_000_000)&&s.us[..3].iter().all(|v|*v<=s.us[3]));
         let mut decoder=decoder.filter(|d|owned&&d.fresh_at(now));
         let mut adapter_failure=if owned{stages.and_then(|s|s.adapter_failure())}else{None};
-        if stages.is_some_and(|s|s.ended().is_some()){stage=None;decoder=None;adapter_failure=None;}
+        if stages.is_some_and(|s|s.ended().is_some()){stage=None;native_age_drops=None;decoder=None;adapter_failure=None;}
+        let raw_stale_drops=driver.and_then(|s|s.pipe_stale_drops_at_poll(now));
         let depth=driver.and_then(|s|s.depth_grid9(now)).filter(|(cells,bits)|cells.iter().all(|v|*v<=100)&&*bits<=15);
-        Self{session,path,publication_rate_millifps,stage,adapter_failure,decoder,depth,rotation_source,binding_evidence:BindingEvidence::Unknown,exclusive_handoff:crate::exclusive_retirement::HandoffView::Idle}
+        Self{session,path,publication_rate_millifps,raw_stale_drops,native_age_drops,stage,adapter_failure,decoder,depth,rotation_source,binding_evidence:BindingEvidence::Unknown,exclusive_handoff:crate::exclusive_retirement::HandoffView::Idle}
     }
     pub(super) fn with_binding_evidence(mut self,evidence:BindingEvidence)->Self {self.binding_evidence=evidence;self}
     pub(super) fn with_exclusive_handoff(mut self,evidence:crate::exclusive_retirement::HandoffView)->Self{self.exclusive_handoff=evidence;self}
@@ -78,15 +82,18 @@ impl Snapshot{
         let rate=opt(self.publication_rate_millifps,|n|n.to_string());
         let stage=opt(self.stage,|s|format!("{{\"samples\":{},\"publication_to_encode_entry_p95_us\":{},\"encode_entry_to_lock_p95_us\":{},\"lock_to_local_tcp_send_p95_us\":{},\"pc_total_p95_us\":{}}}",s.count,s.us[0],s.us[1],s.us[2],s.us[3]));
         let adapter=opt(self.adapter_failure,|code|format!("{{\"id\":{},\"symbol\":\"{}\"}}",code.id(),code.symbol()));
-        let decoder=opt(self.decoder,|d|format!("{{\"route\":\"{}\",\"interval_ms\":{},\"queued_unit\":\"{}\",\"queued\":{},\"input_timeouts\":{},\"input_too_large\":{},\"decoded_ready\":{},\"coalesced\":{},\"surface_submissions\":{}}}",
+        let decoder=opt(self.decoder,|d|format!("{{\"route\":\"{}\",\"interval_ms\":{},\"queued_unit\":\"{}\",\"queued\":{},\"input_timeouts\":{},\"input_too_large\":{},\"decoded_ready\":{},\"coalesced\":{},\"surface_submissions\":{}{}}}",
             if d.local_only{"loopback_sender_unverified"}else{"selected_lan_route"},d.interval.as_millis(),
-            if d.complete_au{"access_unit"}else{"vcl_nal"},d.queued,d.timeouts,d.too_large,d.ready,d.coalesced,d.submitted));
+            if d.complete_au{"access_unit"}else{"vcl_nal"},d.queued,d.timeouts,d.too_large,d.ready,d.coalesced,d.submitted,
+            d.stale_pts_dropped.map(|n|format!(",\"stale_pts_dropped\":{n}")).unwrap_or_default()));
         let depth=opt(self.depth,|(cells,edge)|format!("{{\"valid_percent_3x3\":[{}],\"edge_mask\":{},\"not_safety_boundary\":true}}",cells.iter().map(u8::to_string).collect::<Vec<_>>().join(","),edge));
         let rotation=match self.rotation_source {
             Some(RotationSource::Game)=>"\"game\"",
             Some(RotationSource::Fused)=>"\"fused\"",
             _=>"null",
         };
+        let raw_drops=self.raw_stale_drops.map(|n|format!(",\"raw_stale_scene_drops\":{n}")).unwrap_or_default();
+        let native_drops=self.native_age_drops.map(|d|format!(",\"native_source_age_drops\":{{\"before_encode\":{},\"before_send\":{}}}",d.before_encode,d.before_send)).unwrap_or_default();
         let handoff=match self.exclusive_handoff{
             crate::exclusive_retirement::HandoffView::Idle=>"not_requested",
             crate::exclusive_retirement::HandoffView::Pending=>"pending",
@@ -94,7 +101,7 @@ impl Snapshot{
             crate::exclusive_retirement::HandoffView::Unconfirmed=>"unconfirmed",
             crate::exclusive_retirement::HandoffView::ManualAcknowledged=>"manual_acknowledged",
         };
-        format!("{{\"schema_version\":1,\"scope\":\"current_snapshot\",\"last_ui_outcome\":{session},\"pc\":{{\"delivery_path\":{path},\"publication_rate_millifps\":{rate},\"owned_native_stages\":{stage},\"last_native_adapter_failure\":{adapter}}},\"phone_decoder_activity\":{decoder},\"depth_coverage\":{depth},\"phone_rotation_source_last_reported\":{rotation},\"phone_binding_evidence\":\"{}\",\"exclusive_primary_retirement\":\"{handoff}\"}}",self.binding_evidence.name())
+        format!("{{\"schema_version\":1,\"scope\":\"current_snapshot\",\"last_ui_outcome\":{session},\"pc\":{{\"delivery_path\":{path},\"publication_rate_millifps\":{rate},\"owned_native_stages\":{stage},\"last_native_adapter_failure\":{adapter}{raw_drops}{native_drops}}},\"phone_decoder_activity\":{decoder},\"depth_coverage\":{depth},\"phone_rotation_source_last_reported\":{rotation},\"phone_binding_evidence\":\"{}\",\"exclusive_primary_retirement\":\"{handoff}\"}}",self.binding_evidence.name())
     }
 }
 /// Only a deliberate click requests text for the local UI clipboard integration.
@@ -500,6 +507,12 @@ mod tests{
             "\"pc\":{\"delivery_path\":\"native_gpu\",\"publication_rate_millifps\":119150,\"owned_native_stages\":{\"samples\":2,\"publication_to_encode_entry_p95_us\":1,\"encode_entry_to_lock_p95_us\":2,\"lock_to_local_tcp_send_p95_us\":3,\"pc_total_p95_us\":5},\"last_native_adapter_failure\":null},",
             "\"phone_decoder_activity\":{\"route\":\"loopback_sender_unverified\",\"interval_ms\":2000,\"queued_unit\":\"vcl_nal\",\"queued\":20,\"input_timeouts\":1,\"input_too_large\":0,\"decoded_ready\":10,\"coalesced\":2,\"surface_submissions\":8},",
             "\"depth_coverage\":{\"valid_percent_3x3\":[90,80,70,60,50,40,30,20,10],\"edge_mask\":6,\"not_safety_boundary\":true},\"phone_rotation_source_last_reported\":\"game\",\"phone_binding_evidence\":\"unknown\",\"exclusive_primary_retirement\":\"not_requested\"}"));
+        stage.record("VRFUSION_STAGE_AGE_DROPS_V1 ff 2 1 100 3 4 END_DROPS",100);
+        let extended=DecoderActivity::parse_modern("STAT:DEC_ACTIVITY_V1=4,2,100,2000,1,0,20,1,0,12,2,8;DEC_STALE_PTS_V1=4,2,2",now,now);
+        let extended_text=Snapshot::capture(Some(&outcome),Some(driver),Some(&stage),extended,Some(RotationSource::Game),now,100).json();
+        assert!(extended_text.contains("\"surface_submissions\":8,\"stale_pts_dropped\":2}"));
+        assert!(extended_text.contains("\"native_source_age_drops\":{\"before_encode\":3,\"before_send\":4}"));
+        assert!(!text.contains("stale_pts_dropped")&&!extended_text.contains("generation"));
         for forbidden in ["private sentinel","192.0.2.3","serial","token","PHONE_IP","generation","timestamp"]{
             assert!(!text.contains(forbidden));
         }
@@ -553,10 +566,11 @@ mod tests{
         assert!(stage.snapshot(100).is_some());
         let phone=DecoderActivity::parse_modern("STAT:DEC_ACTIVITY_V1=4,1,100,2000,0,1,20,1,0,10,2,8",now,now);
         let accepted=Outcome{operation:Operation::Start,status:Status::Started,detail:String::new(),diagnostic:None};
-        let raw_pipe=DriverSample::parse("GPU_NATIVE_ACTIVE=0;PIPE_SCENE_FPS_MILLI=60000;PIPE_AGE_MS=0",now);
+        let raw_pipe=DriverSample::parse("GPU_NATIVE_ACTIVE=0;PIPE_SCENE_FPS_MILLI=60000;PIPE_AGE_MS=0;PIPE_STALE_DROPS=3",now);
         let fallback=Snapshot::capture(Some(&accepted),Some(raw_pipe),Some(&stage),phone,Some(RotationSource::Fused),now,100).json();
         assert!(fallback.contains("\"delivery_path\":\"ffmpeg\",\"publication_rate_millifps\":60000,\"owned_native_stages\":null"));
         assert!(fallback.contains("\"phone_decoder_activity\":{\"route\":\"selected_lan_route\",\"interval_ms\":2000"));
+        assert!(fallback.contains("\"raw_stale_scene_drops\":3"));
         assert!(fallback.contains("\"phone_rotation_source_last_reported\":\"fused\""));
         let external=Outcome{operation:Operation::Start,status:Status::AlreadyRunning,detail:String::new(),diagnostic:None};
         let impossible_rate=DriverSample::parse("GPU_NATIVE_ACTIVE=0;PIPE_SCENE_FPS_MILLI=241000;PIPE_AGE_MS=0",now);

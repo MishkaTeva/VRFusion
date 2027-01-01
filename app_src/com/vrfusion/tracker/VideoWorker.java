@@ -790,7 +790,7 @@ final class VideoWorker extends VideoSession {
             DecoderActivity.Window window = attachedDiagnostic();
             if (window != null && diagnosticPeer.valid.getAsBoolean()) {
                 long observed = SystemClock.elapsedRealtime();
-                window.outputs(observed, outputDrain.readyFrames(), renderedOutputThisDrain ? outputDrain.coalescedFrames() : 0, renderedOutputThisDrain);
+                window.outputs(observed, outputDrain.readyFrames(), renderedOutputThisDrain ? outputDrain.coalescedFrames() : 0, renderedOutputThisDrain, outputDrain.staleFrames());
                 window.publish(observed);
             } else if (window != null) {
                 window.invalidate();

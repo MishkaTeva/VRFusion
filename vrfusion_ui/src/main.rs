@@ -4495,10 +4495,16 @@ impl VRFusionApp {
                                     Self::metric(ui,queued,d.queued.to_string(),Self::INK);
                                     Self::metric(ui,if en{"Input timeouts / too large"}else{"Таймауты / слишком большие входы"},format!("{} / {}",d.timeouts,d.too_large),Self::INK);
                                     Self::metric(ui,if en{"Decoded ready / coalesced"}else{"Готовые / объединённые выходы"},format!("{} / {}",d.ready,d.coalesced),Self::INK);
+                                    Self::metric(ui,if en{"Stale/duplicate presentation frames"}else{"Отброшено старых / повторных кадров"},
+                                        d.stale_pts_dropped.map(|n|n.to_string()).unwrap_or_else(||(if en{"Unknown"}else{"Нет данных"}).into()),Self::INK);
                                     Self::metric(ui,if en{"Surface submissions (not display FPS)"}else{"Отправлено в Surface (не FPS дисплея)"},d.submitted.to_string(),Self::INK);
                                 }
                                 if path==Some(FrameDeliveryPath::NativeGpu) {
-                                    let stage=self.owned_stages.as_ref().and_then(|owner|owner.snapshot_with_clock(stage_telemetry::ticks));
+                                    let (stage,age_drops)=self.owned_stages.as_ref().map(|owner|owner.stage_and_age_with_clock(stage_telemetry::ticks)).unwrap_or_default();
+                                    if let Some(d)=age_drops{
+                                        Self::metric(ui,if en{"Native stale drops (encode / send)"}else{"Старые кадры NVENC (до кодирования / отправки)"},
+                                            format!("{} / {}",d.before_encode,d.before_send),Self::INK);
+                                    }
                                     if let Some(stage)=stage{
                                         let labels=if en{["Publication → encode entry","Encode entry → lock","Lock → local TCP send","PC total"]}else{["Публикация → начало кодирования","Начало кодирования → lock","Lock → отправка TCP на ПК","Итого на ПК"]};
                                         for (label,us) in labels.into_iter().zip(stage.us){Self::metric(ui,label,format!("{:.2} ms p95",us as f64/1000.0),Self::INK);}
@@ -4522,6 +4528,9 @@ impl VRFusionApp {
                                     }else{
                                         Self::help(ui,if en{"GPU VRAM pressure unavailable (requires fresh telemetry from updated native helper)."}else{"Давление VRAM недоступно (нужна свежая телеметрия обновлённого GPU-помощника)."});
                                     }
+                                }
+                                if let Some(drops)=st.driver_sample.and_then(|sample|sample.pipe_stale_drops_at_poll(now)){
+                                    Self::metric(ui,if en{"Raw stale scene drops (driver run)"}else{"Отброшено старых кадров FFmpeg (за запуск драйвера)"},drops.to_string(),Self::INK);
                                 }
                                 if path == Some(FrameDeliveryPath::FFmpeg) {
                                     let (last_write, busy) = st.driver_sample.map(|sample| sample.pipe_timings_at_poll(now)).unwrap_or_default();

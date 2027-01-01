@@ -1302,7 +1302,7 @@ function Get-NativePowerEvidence($Evidence,[bool]$Exited,[int]$ExitCode) {
 }
 
 function New-NativeStageOwner {
-    return @{Generation='';Epoch=[UInt64]0;Seq=[UInt64]0;VramSeq=[UInt64]0;VramEmitted=[UInt64]0}
+    return @{Generation='';Epoch=[UInt64]0;Seq=[UInt64]0;VramSeq=[UInt64]0;VramEmitted=[UInt64]0;AgeSeq=[UInt64]0;AgeEmitted=[UInt64]0;AgeBefore=[UInt64]0;AgeAfter=[UInt64]0}
 }
 function Read-NativeStageLine($Owner, [string]$Line) {
     if (!$Line -or $Line.Length -gt 256) { return }
@@ -1316,7 +1316,7 @@ function Read-NativeStageLine($Owner, [string]$Line) {
     if ($Line -cmatch '^GPU_NATIVE_EPOCH epoch=([0-9]{1,20}) black=([01])$') {
         $epoch=[UInt64]0;$black=[int]$Matches[2]
         if (![UInt64]::TryParse($Matches[1],[ref]$epoch) -or $epoch -le $Owner.Epoch -or ($epoch%2) -ne $black) {return}
-        $Owner.Epoch=$epoch
+        $Owner.Epoch=$epoch;$Owner.AgeBefore=[UInt64]0;$Owner.AgeAfter=[UInt64]0
         return "VRFUSION_STAGE_EPOCH_V1 $($Owner.Generation) $epoch"
     }
     # V1 has no producer identity/time; an old helper remains usable for video,
@@ -1335,6 +1335,16 @@ function Read-NativeStageLine($Owner, [string]$Line) {
         if ($pressure -eq 'unknown' -and ($nums[3] -ne 0 -or $nums[4] -ne 0)) {return}
         $Owner.VramSeq=$nums[1];$Owner.VramEmitted=$nums[2]
         return "VRFUSION_VRAM_V2 $($groups[0]) $($nums[0]) $($nums[1]) $($nums[2]) $pressure $($nums[3]) $($nums[4]) $suggest $suppress END_VRAM"
+    }
+    # Age counters are cumulative only within the exact scene epoch. The
+    # completion delimiter protects an EOF tail from becoming a status report.
+    if ($Line -cmatch '^GPU_NATIVE_AGE_DROPS_V1 ([0-9a-f]{1,16}) ([0-9]{1,20}) ([0-9]{1,20}) ([0-9]{1,20}) ([0-9]{1,20}) ([0-9]{1,20}) END_DROPS\z') {
+        $groups=@();for($i=1;$i -le 6;$i++){$groups+=($Matches[$i])}
+        if($groups[0] -cne $Owner.Generation){return}
+        $nums=@();for($i=1;$i -le 5;$i++){$v=[UInt64]0;if(![UInt64]::TryParse($groups[$i],[ref]$v)){return};$nums+=$v}
+        if($nums[0] -ne $Owner.Epoch -or ($nums[0]%2) -ne 0 -or $nums[1] -le $Owner.AgeSeq -or $nums[2] -le $Owner.AgeEmitted -or $nums[3] -lt $Owner.AgeBefore -or $nums[4] -lt $Owner.AgeAfter){return}
+        $Owner.AgeSeq=$nums[1];$Owner.AgeEmitted=$nums[2];$Owner.AgeBefore=$nums[3];$Owner.AgeAfter=$nums[4]
+        return "VRFUSION_STAGE_AGE_DROPS_V1 $($Owner.Generation) $($nums -join ' ') END_DROPS"
     }
     if ($Line -cnotmatch '^GPU_NATIVE_STAGE_V1 ([0-9a-f]{1,16}) ([0-9]{1,20}) ([0-9]{1,20}) ([0-9]{1,3}) ([0-9]{1,20}) ([0-9]{1,8}) ([0-9]{1,8}) ([0-9]{1,8}) ([0-9]{1,8})$') {return}
     $groups=@();for($i=1;$i -le 9;$i++){$groups+=($Matches[$i])}

@@ -1722,6 +1722,43 @@ First weighted scene AU sent is a launcher log, not phone display evidence.
 Isolated NVENC DELTA synthetic A/B previously ran; this production integration
 still needs coordinated live hardware testing.
 
+### Native encoder source-age admission
+
+Native GPU frames use the same host QPC clock for publication age checks before
+encoding, after encoding and immediately before the first TCP/H2 transport
+handoff. The 100 ms limit is compared in integer ticks. If an encoded AU expires
+before any byte is sent, it is discarded and the next picture requests IDR;
+partial TCP AUs still complete or fail under the existing whole-AU deadline.
+`GPU_NATIVE_AGE_DROPS_V1` / `VRFUSION_STAGE_AGE_DROPS_V1` report two cumulative
+scene-epoch counts (before encode / before send), with exact generation, epoch,
+sequence and monotonic emission time and completion delimiter. Retired, black,
+foreign, replayed and expired samples cannot become current evidence. The UI
+and sanitized snapshot show those counts only for the current owned native path.
+They do not measure transport loss, panel FPS or complete headset latency.
+
+### Raw FFmpeg scene freshness
+
+At the raw pipe handoff, the driver now samples the local clock after locking
+and rejects a presented scene older than 100 ms (or with invalid timing) before
+writing any bytes. Retired/native epochs cannot start a raw write. Camera-only
+and standby black frames do not claim a SteamVR Present timestamp and retain
+their previous behavior. Once a whole raw frame starts, it completes intact or
+fails; an entered native write cannot be recalled. `PIPE_STALE_DROPS` is a
+cumulative driver-run count of raw scene admission failures, visible only with
+a fresh non-native driver report, even when no scene was recently handed off.
+It is not a network loss or display FPS measurement.
+
+### Decoder stale presentation drops
+
+The existing selected-route `DEC_ACTIVITY_V1` window remains byte-compatible.
+An optional `DEC_STALE_PTS_V1` field carries only its exact generation, sequence
+and count of rejected old/duplicate presentation timestamps. The launcher
+accepts only a unique matching field bounded by ready minus coalesced and
+submitted outputs. Missing/malformed/foreign samples leave this count unknown,
+not zero; no old sample resurrection or freshness extension. The diagnostics
+panel shows the count separately and the sanitized current snapshot exports it
+only when measured. This is a decoder drop count, not network loss or display FPS.
+
 ### Live rotation freshness (Android)
 
 Live Android rotation callbacks have a strict 100 ms local sensor-event-to-send
@@ -1730,6 +1767,13 @@ The held/stale PC pose horizon and 2 s local source observation are separate.
 Recenter flags count only successful local UDP sends; skipped/failed sends do
 not consume the ten-packet burst, and old receipts cannot debit a new burst.
 This changes no KVRI wire fields, and successful send is not remote delivery proof.
+The Android sensor gate and packet serializer, and the receiving PC decoder,
+reject angular-rate vectors above a generous 100 rad/s magnitude fault ceiling.
+A newer invalid sensor event revokes its previous gyro proof; reordered events
+cannot resurrect it. Finite implausible rates are zeroed while preserving valid
+rotation, timing and recenter flags. Existing malformed nonfinite wire packets
+are still rejected. The ceiling is an engineering guard, not a sensor calibration
+or measured user's physical motion limit.
 
 ### Local playback queue observation (Android)
 In the visible Settings playback section, choose **Sample playback queue**
@@ -1744,6 +1788,11 @@ removal and before each native write attempt. Expired packets/remainders are
 discarded and the fade restarted; the existing sample is retired rather than
 counting expiry as overflow. This does not measure TCP transit, queued native
 audio, acoustic latency or device-clock drift.
+Microphone PCM uses the same strict 80 ms local budget from the first
+nonempty fill's read attempt (including a partial read and queue wait).
+Expired partial fills and queued packets are discarded before a new read
+or wire write; rejected packets do not consume microphone sequence numbers.
+The age is not a hardware capture timestamp and does not change consent.
 It does not start audio, store PCM, enable the microphone, change the stream,
 or infer hardware underruns, acoustic latency or device-clock drift.
 

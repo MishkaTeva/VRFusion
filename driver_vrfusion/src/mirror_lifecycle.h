@@ -116,6 +116,20 @@ struct PhoneFrameCursor {
         return presentedUs > 0 && presentedUs <= startedUs && frameEpoch == currentEpoch ? startedUs - presentedUs : -1;
     }
 
+    // Mirror the native encoder's 100 ms local scene age limit. Only the
+    // exact raw scene has a SteamVR Present timestamp; camera-only/black are
+    // deliberately not mistaken for scene frames with missing timestamps.
+    static constexpr int64_t kMaxSceneAgeUs=100000;
+    enum class WriteAdmission {Stopped, Retired, StaleScene, Ready};
+    static WriteAdmission AdmitWrite(bool running,bool nativeActive,uint64_t epoch,uint64_t currentEpoch,
+            bool hasScene,int64_t presentedUs,int64_t startedUs) noexcept {
+        if(!running)return WriteAdmission::Stopped;
+        if(nativeActive||epoch!=currentEpoch)return WriteAdmission::Retired;
+        if(hasScene){const auto age=CaptureAgeAtWrite(presentedUs,startedUs,epoch,currentEpoch);
+            if(age<0||age>kMaxSceneAgeUs)return WriteAdmission::StaleScene;}
+        return WriteAdmission::Ready;
+    }
+
     using Clock = std::chrono::steady_clock;
     enum class Output { Wait, Frame, Black };
     uint64_t blackEpoch = 0, lastCounter = 0;

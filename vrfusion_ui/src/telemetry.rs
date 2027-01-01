@@ -175,6 +175,7 @@ pub(super) struct DriverSample {
     pipe_busy_us: Option<u64>,
     pipe_capture: Option<(u64, Duration)>,
     pipe_scene_fps: Option<(u64, Duration)>,
+    pipe_stale_drops: Option<u64>,
     native_active: Option<bool>,
     native_scene_fps: Option<(u64, Duration)>,
     native_published: Option<u64>,
@@ -229,6 +230,7 @@ impl DriverSample {
         let mut pipe_busy_us = None;
         let mut pipe_capture_us = None;
         let mut pipe_scene_fps = None;
+        let mut pipe_stale_drops=None;let mut pipe_stale_seen=false;
         let mut native_active = None;
         let mut native_scene_fps = None;
         let mut native_scene_age = None;
@@ -360,6 +362,10 @@ impl DriverSample {
                 "PIPE_BUSY_US" => pipe_busy_us = value.parse::<u64>().ok(),
                 "PIPE_CAPTURE_US" => pipe_capture_us = value.parse::<u64>().ok(),
                 "PIPE_SCENE_FPS_MILLI" => pipe_scene_fps = value.parse::<u64>().ok(),
+                "PIPE_STALE_DROPS" => {
+                    pipe_stale_drops=if pipe_stale_seen||value.is_empty()||!value.bytes().all(|b|b.is_ascii_digit()) {None}else{value.parse::<u64>().ok()};
+                    pipe_stale_seen=true;
+                },
                 "GPU_NATIVE_ACTIVE" => native_active = match value { "0" => Some(false), "1" => Some(true), _ => None },
                 // Driver reports -1 for no valid native scene publication, including black standby.
                 "GPU_NATIVE_SCENE_FPS_MILLI" => native_scene_fps = value.parse::<u64>().ok().filter(|v| *v > 0),
@@ -406,6 +412,7 @@ impl DriverSample {
             pipe_busy_us,
             pipe_capture: pipe_capture_us.zip(pipe_age),
             pipe_scene_fps: pipe_scene_fps.zip(pipe_age),
+            pipe_stale_drops,
             native_active,
             native_scene_fps: native_scene_fps.zip(native_scene_age),
             native_published,
@@ -505,6 +512,13 @@ impl DriverSample {
         let (us, age) = self.pipe_capture?;
         let elapsed = now.checked_duration_since(self.received)?;
         (age.saturating_add(elapsed) < RADAR_TTL).then_some(us as f64 / 1000.0)
+    }
+
+    // Cumulative scene admission drops in this driver run; independent of
+    // the last completed raw write, so all-stale input can still be diagnosed.
+    pub(super) fn pipe_stale_drops_at_poll(self,now:Instant)->Option<u64>{
+        if self.native_active!=Some(false)||now.checked_duration_since(self.received)? >= RADAR_TTL{return None;}
+        self.pipe_stale_drops
     }
 
     pub(super) fn pipe_scene_fps_at_poll(self, now: Instant) -> Option<f64> {
@@ -658,6 +672,16 @@ mod tests {
         assert_eq!(idle.frame_delivery_at_poll(now), (None, None));
     }
 
+    #[test]
+    fn raw_scene_drops_require_current_non_native_driver(){
+        let now=Instant::now();let sample=DriverSample::parse("GPU_NATIVE_ACTIVE=0;PIPE_STALE_DROPS=19",now);
+        assert_eq!(sample.pipe_stale_drops_at_poll(now),Some(19));
+        assert_eq!(sample.pipe_stale_drops_at_poll(now+RADAR_TTL),None);
+        assert_eq!(DriverSample::parse("GPU_NATIVE_ACTIVE=0;PIPE_STALE_DROPS=0",now).pipe_stale_drops_at_poll(now),Some(0));
+        for bad in ["GPU_NATIVE_ACTIVE=1;PIPE_STALE_DROPS=19","PIPE_STALE_DROPS=19","GPU_NATIVE_ACTIVE=0;PIPE_STALE_DROPS=-1","GPU_NATIVE_ACTIVE=0;PIPE_STALE_DROPS=1;PIPE_STALE_DROPS=2"]{
+            assert_eq!(DriverSample::parse(bad,now).pipe_stale_drops_at_poll(now),None,"{bad}");
+        }
+    }
     #[test]
     fn pc_capture_age_is_explicit_and_expires() {
         let now = Instant::now();

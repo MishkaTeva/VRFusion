@@ -10,6 +10,14 @@ final class KvriPacket {
         return eventNanos>0&&elapsedNow>=eventNanos&&elapsedNow-eventNanos<ROTATION_MAX_AGE_NS;
     }
 
+    // Very generous engineering fault ceiling (not a calibrated human/sensor
+    // limit). A broken finite vector must not become an extreme predictor.
+    static final double MAX_GYRO_RAD_S=100.0;
+    static boolean gyroRateUsable(float x,float y,float z){
+        double squared=(double)x*x+(double)y*y+(double)z*z;
+        return Double.isFinite(squared)&&squared<=MAX_GYRO_RAD_S*MAX_GYRO_RAD_S;
+    }
+
     private KvriPacket() {}
 
     // Preserve the previous uptime clock on the wire, but timestamp the actual
@@ -35,6 +43,9 @@ final class KvriPacket {
         putFloatLE(packet, 20, qx);
         putFloatLE(packet, 24, qy);
         putFloatLE(packet, 28, qz);
+        // Preserve the actual orientation/time/recenter when angular-rate proof
+        // is invalid, including faults introduced by local coordinate mapping.
+        if(!gyroRateUsable(gx,gy,gz))gx=gy=gz=0f;
         putFloatLE(packet, 32, gx);
         putFloatLE(packet, 36, gy);
         putFloatLE(packet, 40, gz);

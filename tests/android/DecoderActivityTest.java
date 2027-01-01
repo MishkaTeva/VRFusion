@@ -4,25 +4,28 @@ public final class DecoderActivityTest {
     public static void main(String[] args) {
         DecoderActivity.Window w=new DecoderActivity.Window(100,1,false);
         w.input(1000);w.timeout(1001);w.tooLarge(1002);
-        w.outputs(1003,3,2,true);
+        w.outputs(1003,5,2,true,2);
         w.publish(2999);check(w.current()==null);
         w.publish(3000);DecoderActivity.Sample a=w.current();
         check(w.currentForPeer(2)==null&&w.currentForPeer(0)==null&&w.currentForPeer(1)==a);
-        check(a!=null&&a.queued==1&&a.ready==3&&a.coalesced==2&&a.submitted==1);
-        check(a.field(3100,true).equals(";DEC_ACTIVITY_V1=100,1,100,2000,1,0,1,1,1,3,2,1"));
+        check(a!=null&&a.queued==1&&a.ready==5&&a.coalesced==2&&a.submitted==1&&a.stalePtsDropped==2);
+        check(a.field(3100,true).equals(";DEC_ACTIVITY_V1=100,1,100,2000,1,0,1,1,1,5,2,1;DEC_STALE_PTS_V1=100,1,2"));
         check(a.field(2999,true).isEmpty()&&a.field(7000,true).isEmpty());
         w.invalidate();check(w.current()==null);
-        w.outputs(4000,1,0,true);w.publish(6000);check(w.current().seq==2);
+        w.outputs(4000,1,0,true,0);w.publish(6000);check(w.current().seq==2);
+        check(w.current().stalePtsDropped==0&&w.current().field(6000,false).endsWith(";DEC_STALE_PTS_V1=100,2,0"));
+        w.outputs(6100,2,0,false,2);w.publish(8100);check(w.current().stalePtsDropped==2&&w.current().submitted==0);
+        w.outputs(8200,2,1,true,1);w.publish(10200);check(w.current()==null); // impossible disjoint counts
         w.invalidate();w.input(7000);w.publish(6999);check(w.current()==null);
         DecoderActivity.Window next=new DecoderActivity.Window(101,2,true);
-        next.input(8000);next.outputs(8001,2,1,true);next.publish(10000);
+        next.input(8000);next.outputs(8001,2,1,true,0);next.publish(10000);
         check(next.current().generation==101&&next.current().seq==1&&next.current().completeAu);
         check(next.current().field(10000,false).startsWith(";DEC_ACTIVITY_V1=101,1,0,2000,0,1,"));
         // A resumed input starts a new interval rather than being discarded with
         // the old pending counters. Exact 10s still belongs to the old interval.
         DecoderActivity.Window resumed=new DecoderActivity.Window(102,3,true);
         resumed.input(1000);resumed.input(12000);
-        resumed.outputs(13000,1,0,true);resumed.publish(14000);
+        resumed.outputs(13000,1,0,true,0);resumed.publish(14000);
         check(resumed.current()!=null&&resumed.current().interval==2000&&resumed.current().queued==1&&resumed.current().submitted==1);
         check(resumed.current().seq==1);
         resumed.input(15000);resumed.timeout(25000);resumed.publish(25000);
@@ -30,9 +33,9 @@ public final class DecoderActivityTest {
         // Old current is cleared before a fresh event on clock rollback, even when
         // no unfinished window exists; its sequence cannot restart.
         resumed.tooLarge(20000);check(resumed.current()==null);
-        resumed.outputs(21000,1,0,true);resumed.publish(22000);
+        resumed.outputs(21000,1,0,true,0);resumed.publish(22000);
         check(resumed.current().seq==3&&resumed.current().interval==2000&&resumed.current().tooLarge==1&&resumed.current().queued==0);
-        resumed.timeout(23000);resumed.outputs(34001,1,0,true);
+        resumed.timeout(23000);resumed.outputs(34001,1,0,true,0);
         check(resumed.current()==null);
         resumed.publish(36001);
         check(resumed.current().seq==4&&resumed.current().timeouts==0&&resumed.current().submitted==1);

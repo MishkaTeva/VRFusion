@@ -5,6 +5,21 @@
 #include <stdexcept>
 #include <cstdint>
 namespace vrfusion_native {
+// Source publication and consumer QPC share one host monotonic clock.
+// Compare integer ticks rather than mixing steady-clock and QPC deltas.
+enum class FrameAge {Invalid,Fresh,Expired};
+inline FrameAge ClassifySourceAge(int64_t published,int64_t now,int64_t frequency) noexcept {
+    if(published<=0||now<published||frequency<=0)return FrameAge::Invalid;
+    return now-published>frequency/10?FrameAge::Expired:FrameAge::Fresh;
+}
+struct SceneAgeDrops {
+    uint64_t epoch=0,beforeEncode=0,beforeSend=0;
+    void SetEpoch(uint64_t e) noexcept {if(e!=epoch){epoch=e;beforeEncode=beforeSend=0;}}
+    void Note(uint64_t e,bool encoded) noexcept {
+        if(!e||(e&1)||e!=epoch)return;
+        auto& n=encoded?beforeSend:beforeEncode;if(n!=UINT64_MAX)++n;
+    }
+};
 // Two output pictures (rather than a fixed 500 kbit minimum), with the
 // existing half-second upper cap for unusually low requested frame rates.
 inline uint32_t VbvBits(uint32_t bitsPerSecond,double fps) {

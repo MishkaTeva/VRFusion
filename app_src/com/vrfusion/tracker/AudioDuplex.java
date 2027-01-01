@@ -315,7 +315,7 @@ final class AudioDuplex implements AutoCloseable {
                     }
                     if(packet.type!=AudioWire.MIC)AudioWire.write(out,packet,writeHeader);
                     else{
-                        try{if(captureAllowed(intent)&&micChannels==packet.channels)micSequence.write(out,packet,writeHeader);}
+                        try{if(captureAllowed(intent)&&micChannels==packet.channels)micSequence.writeFresh(out,packet,writeHeader,SystemClock.elapsedRealtime());}
                         finally{synchronized(this){recycleMicBuffer(packet.data);}}
                     }
                 }
@@ -509,6 +509,7 @@ final class AudioDuplex implements AutoCloseable {
             AudioRecord record=null;int channels=0,fill=0;byte[] buffer=null;boolean failed=false,foreground=false,captureOwned=false;long nextRouteCheck=0,activeIntent=-1,lastScreenAudit=-1;
             AudioCapture.OwnershipAttempt ownershipAttempt=new AudioCapture.OwnershipAttempt();
             AudioWire.StereoReport stereoReport=new AudioWire.StereoReport();boolean routeDowngrade=false;
+            AudioWire.MicFillDeadline fillDeadline=new AudioWire.MicFillDeadline();
             try{
                 while(!closed&&fresh()){
                     // Per-read socket timeouts alone do not bound an incomplete
@@ -516,7 +517,7 @@ final class AudioDuplex implements AutoCloseable {
                     revokeStaleMic();
                     long requestedIntent=micIntent.stamp();
                     if(!micIntent.current(requestedIntent)||activeIntent!=requestedIntent){
-                        releaseRecord(record);record=null;channels=0;fill=0;failed=false;ownershipAttempt.reset();statusMic(0);
+                        releaseRecord(record);record=null;channels=0;fill=0;fillDeadline.reset();failed=false;ownershipAttempt.reset();statusMic(0);
                         stereoReport.reset();routeDowngrade=false;stereoReason=AudioWire.StereoReason.CREATE_UNAVAILABLE;
                         if(foreground){service.finishAudioMic(AudioDuplex.this);foreground=false;}
                         if(captureOwned){CAPTURE_OWNED.set(false);captureOwned=false;}
@@ -567,7 +568,7 @@ final class AudioDuplex implements AutoCloseable {
                         }
                         if(record!=null&&!captureAllowed(intent)){releaseRecord(record);record=null;}
                         if(record==null){failed=true;statusMic(0);service.finishAudioMic(AudioDuplex.this);foreground=false;CAPTURE_OWNED.set(false);captureOwned=false;continue;}
-                        buffer=acquireMicBuffer(AudioWire.MAX_FRAMES*channels*2);fill=0;nextRouteCheck=SystemClock.elapsedRealtime()+1000;
+                        buffer=acquireMicBuffer(AudioWire.MAX_FRAMES*channels*2);fill=0;fillDeadline.reset();nextRouteCheck=SystemClock.elapsedRealtime()+1000;
                     }
                     if(record==null){synchronized(this){if(!closed)wait(100);}continue;}
                     if(!captureAllowed(intent))continue;
@@ -579,20 +580,22 @@ final class AudioDuplex implements AutoCloseable {
                             if(captureAllowed(intent)&&!CAPTURE.uncertain()){try{record=createRecord(1,intent);}catch(RuntimeException ignored){}}
                             if(record!=null&&!captureAllowed(intent)){releaseRecord(record);record=null;}
                             if(record==null){failed=true;if(foreground){service.finishAudioMic(AudioDuplex.this);foreground=false;}if(captureOwned){CAPTURE_OWNED.set(false);captureOwned=false;}continue;}
-                            channels=1;fill=0;buffer=acquireMicBuffer(AudioWire.MAX_FRAMES*2);
+                            channels=1;fill=0;fillDeadline.reset();buffer=acquireMicBuffer(AudioWire.MAX_FRAMES*2);
                         }
                     }
                     if(!captureAllowed(intent))continue;
+                    if(!fillDeadline.beforeRead(fill,SystemClock.elapsedRealtime())){fill=0;fillDeadline.reset();continue;}
                     int read=record.read(buffer,fill,buffer.length-fill,AudioRecord.READ_NON_BLOCKING);
                     if(!captureAllowed(intent))continue;
                     if(read<0){releaseRecord(record);record=null;statusMic(0);failed=true;if(foreground){service.finishAudioMic(AudioDuplex.this);foreground=false;}if(captureOwned){CAPTURE_OWNED.set(false);captureOwned=false;}continue;}
+                    if(!fillDeadline.fresh(SystemClock.elapsedRealtime())){fill=0;fillDeadline.reset();continue;}
                     if(read==0){Thread.sleep(2);continue;}
                     fill+=read;
                     if(fill==buffer.length){
                         boolean queued=false;
                         synchronized(this){
-                            if(captureAllowed(intent)){
-                                AudioWire.Packet dropped=offerLatest(mic,new AudioWire.Packet(AudioWire.MIC,channels,AudioWire.MAX_FRAMES,0,buffer),2);
+                            if(captureAllowed(intent)&&fillDeadline.fresh(SystemClock.elapsedRealtime())){
+                                AudioWire.Packet dropped=offerLatest(mic,fillDeadline.stamp(new AudioWire.Packet(AudioWire.MIC,channels,AudioWire.MAX_FRAMES,0,buffer)),2);
                                 if(dropped!=null)recycleMicBuffer(dropped.data);
                                 statusMic(channels);
                                 notifyAll();
@@ -605,7 +608,7 @@ final class AudioDuplex implements AutoCloseable {
                             // Local, fixed-format event only on actual authorized PCM publication.
                             if(diagnostic!=null)try{Log.i(TAG,diagnostic);}catch(RuntimeException ignored){}
                         }
-                        fill=0;
+                        fill=0;fillDeadline.reset();
                     }
                 }
             }catch(Exception e){if(!closed)Log.w(TAG,"Mic unavailable",e);}

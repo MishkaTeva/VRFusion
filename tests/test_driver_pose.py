@@ -991,6 +991,15 @@ static void testPhoneCaptureAge() {
     assert(PhoneFrameCursor::CaptureAgeAtWrite(0, 18500, 3, 3) == -1);
     assert(PhoneFrameCursor::CaptureAgeAtWrite(10000, 18500, 2, 3) == -1);
     assert(PhoneFrameCursor::CaptureAgeAtWrite(18400, 18000, 2, 2) == -1);
+    using A=PhoneFrameCursor::WriteAdmission;
+    assert(PhoneFrameCursor::AdmitWrite(true,false,2,2,true,1000,101000)==A::Ready);
+    assert(PhoneFrameCursor::AdmitWrite(true,false,2,2,true,1000,101001)==A::StaleScene);
+    assert(PhoneFrameCursor::AdmitWrite(true,false,2,2,true,0,101001)==A::StaleScene);
+    assert(PhoneFrameCursor::AdmitWrite(true,false,2,2,true,1001,1000)==A::StaleScene);
+    assert(PhoneFrameCursor::AdmitWrite(true,false,2,2,false,0,101001)==A::Ready);
+    assert(PhoneFrameCursor::AdmitWrite(true,false,2,3,false,0,101001)==A::Retired);
+    assert(PhoneFrameCursor::AdmitWrite(true,true,2,2,true,1000,1001)==A::Retired);
+    assert(PhoneFrameCursor::AdmitWrite(false,false,2,2,true,1000,1001)==A::Stopped);
 }
 
 
@@ -1528,6 +1537,7 @@ static constexpr HRESULT removed=0x887A0005u, hung=0x887A0006u, reset=0x887A0007
 static constexpr HRESULT invalidCall=0x887A0001u;
 static std::atomic<int64_t> g_phonePipeWriteStartedUs{0},g_phonePipeWriteEndedUs{0},g_phonePipeWriteDurationUs{-1};
 static std::atomic<int64_t> g_phonePipeCaptureAgeUs{-1},g_phonePipeSceneFpsMilli{-1};
+static std::atomic<uint64_t> g_phonePipeStaleDrops{0};
 static std::atomic<int64_t> g_nativeSceneFpsMilli{-1},g_nativeSceneUs{0};
 static std::atomic<uint64_t> g_nativePublished{0},g_nativeDrops{0},g_nativeSceneEpoch{0};
 static std::atomic<int> g_viewportIpdShift{0};
@@ -1538,7 +1548,8 @@ static FakeCaptureSignal g_kinectCamCv;
 struct FakeCaptureLog {int notices=0;void Log(const char*){++notices;}};
 static FakeCaptureLog captureLog;
 static FakeCaptureLog* VRDriverLog(){return &captureLog;}
-static int64_t PhonePipeNowUs(){return 123;}
+static int64_t fakePhoneNowUs=123;
+static int64_t PhonePipeNowUs(){return fakePhoneNowUs;}
 struct FakeCaptureCounts {std::atomic<uint64_t> present{0},overwritten{0};};
 static FakeCaptureCounts g_capture;
 static void CountCapture(std::atomic<uint64_t>& value){++value;}
@@ -1584,7 +1595,7 @@ struct FakeNativeProducer {
     }
 };
 struct CaptureLossFixture {
-    std::atomic<bool> m_running{true};
+    std::atomic<bool> m_running{true},m_nativeActive{false};
     std::mutex m_presentMutex,m_frameMutex;
     vrfusion::PresentCadence m_presentCadence;
     vrfusion::render_evidence::PresentRing m_renderTimingPresents;
@@ -1592,7 +1603,7 @@ struct CaptureLossFixture {
     uint64_t CadenceGeneration() const{return 1;}
     SharedTextureHandle_t m_pendingHandle=9;uint64_t m_pendingEpoch=2;int64_t m_pendingPresentedUs=21;
     std::shared_ptr<int> m_frameBuffer=std::make_shared<int>(17);
-    uint64_t m_frameEpoch=2,m_readyEpoch=2;int64_t m_framePresentedUs=20;
+    uint64_t m_frameEpoch=2,m_readyEpoch=2;int64_t m_framePresentedUs=20;bool m_frameHasScene=true;
     uint64_t m_stagingEpoch[2]={2,2};int64_t m_stagingPresentedUs[2]={20,21};
     PhoneFrameGate m_phoneGate;
     FakeCaptureSignal m_presentCv,m_frameCv;
@@ -1628,19 +1639,30 @@ static void testCaptureDeviceLossRetirement(){
         assert(!c.BeginKinectCameraPipe()&&!g_kinectCamPipeActive);
         g_kinectSelectedActive=true;assert(c.BeginKinectCameraPipe()&&g_kinectCamPipeActive);
         g_nativeSceneFpsMilli=120000;g_nativeSceneUs=900;
-        assert(c.BeginPhonePipeWrite(30));c.FinishPhonePipeWrite(true,30,40,20,2,rate,vrfusion::RawPipTag{4,true});
+        using Admission=PhoneFrameCursor::WriteAdmission;
+        int64_t started=0;fakePhoneNowUs=30;g_phonePipeStaleDrops=0;
+        assert(c.BeginPhonePipeWrite(2,true,20,started)==Admission::Ready&&started==30);
+        c.FinishPhonePipeWrite(true,30,40,20,2,rate,vrfusion::RawPipTag{4,true});
         assert(c.m_rawPip.Read(2,4,40)->copied);
         assert(!c.m_rawPip.Read(2,12,40));
         assert(g_phonePipeWriteEndedUs==40&&g_phonePipeCaptureAgeUs==10&&g_phonePipeWriteDurationUs==10);
-        assert(c.BeginPhonePipeWrite(50)); // already-entered write may finish late
+        fakePhoneNowUs=100021;
+        assert(c.BeginPhonePipeWrite(2,true,20,started)==Admission::StaleScene);
+        assert(g_phonePipeStaleDrops==1&&!g_phonePipeWriteStartedUs);
+        assert(c.BeginPhonePipeWrite(2,false,0,started)==Admission::Ready); // camera-only bypass
+        c.FinishPhonePipeWrite(true,started,started+1,0,2,rate);
+        c.m_nativeActive=true;assert(c.BeginPhonePipeWrite(2,true,100020,started)==Admission::Retired);c.m_nativeActive=false;
+        assert(c.BeginPhonePipeWrite(3,true,100020,started)==Admission::Retired);
+        fakePhoneNowUs=50;
+        assert(c.BeginPhonePipeWrite(2,true,20,started)==Admission::Ready); // already-entered write may finish late
         assert(!c.RetireCaptureDeviceLoss(invalidCall)&&c.m_running&&c.m_readyEpoch==2&&c.nativeRetires==0);
         assert(c.RetireCaptureDeviceLoss(failure)&&!c.m_running&&c.nativeRetires==1);
         assert(!c.m_pendingHandle&&!c.m_pendingEpoch&&!c.m_pendingPresentedUs);
-        assert(!c.m_frameBuffer&&!c.m_readyEpoch&&!c.m_frameEpoch&&!c.m_framePresentedUs);
+        assert(!c.m_frameBuffer&&!c.m_readyEpoch&&!c.m_frameEpoch&&!c.m_framePresentedUs&&!c.m_frameHasScene);
         for(int i=0;i<2;++i)assert(!c.m_stagingEpoch[i]&&!c.m_stagingPresentedUs[i]);
         assert(!g_nativeSceneUs&&g_nativeSceneFpsMilli==-1&&!g_kinectCamPipeActive);
         c.FinishPhonePipeWrite(true,50,60,20,2,rate); // no resurrection after observed loss
-        assert(!c.BeginPhonePipeWrite(70));c.PresentTexture(10,2,1,true,1);
+        fakePhoneNowUs=70;assert(c.BeginPhonePipeWrite(2,true,20,started)==Admission::Stopped);fakePhoneNowUs=123;c.PresentTexture(10,2,1,true,1);
         assert(!c.BeginKinectCameraPipe()&&!g_kinectCamPipeActive);
         assert(!c.m_pendingHandle&&!g_phonePipeWriteStartedUs&&!g_phonePipeWriteEndedUs);
         assert(!c.m_rawPip.Read(2,4,60));
@@ -3216,7 +3238,7 @@ class DriverPoseTests(unittest.TestCase):
         self.assertNotIn("GetDeviceRemovedReason",capture)
         self.assertLess(capture_present.index("m_presentMutex"),capture_present.index("if (!m_running) return;"))
         pipe=section("    void PipeThreadProc()", "    void MirrorPipeThreadProc()")
-        self.assertLess(pipe.index("if (!BeginPhonePipeWrite(writeStartedUs)) break;"),pipe.index("WriteOverlappedAll(pipe"))
+        self.assertLess(pipe.index("if(admission!=PhoneFrameCursor::WriteAdmission::Ready)continue;"),pipe.index("WriteOverlappedAll(pipe"))
         self.assertLess(pipe.index("WriteOverlappedAll(pipe"),pipe.index("FinishPhonePipeWrite(writeOk,"))
         self.assertIn("pipTag=m_framePipTag;",pipe)
         self.assertIn("sceneRate,pipTag",pipe)

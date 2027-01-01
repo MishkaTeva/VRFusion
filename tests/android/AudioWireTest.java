@@ -105,7 +105,31 @@ public final class AudioWireTest {
         catch(IOException expected){check(expected.getMessage().equals("invalid playback sequence"),"incorrect rejection");}
     }
 
+    private static void micLocalDeadline()throws Exception {
+        AudioWire.MicFillDeadline fill=new AudioWire.MicFillDeadline();
+        AudioWire.Packet raw=new AudioWire.Packet(AudioWire.MIC,1,1,0,new byte[2]);
+        check(!raw.micFresh(0),"wire lacks local capture timing");
+        check(fill.beforeRead(0,100)&&fill.beforeRead(1,179)&&fill.fresh(179),"partial fill retains first attempt");
+        AudioWire.Packet stamped=fill.stamp(raw);
+        check(stamped.data==raw.data&&stamped.micFresh(179)&&!stamped.playbackFresh(179),"mic receipt preserves bytes and role");
+        check(!fill.beforeRead(1,180)&&!stamped.micFresh(180)&&!stamped.micFresh(99),"strict expiry and rollback");
+        check(!stamped.micFresh(Long.MAX_VALUE),"large clock age expires");
+        try{stamped.capturedMic(179);throw new AssertionError("restamped mic");}catch(IllegalArgumentException expected){}
+        try{raw.receivedPlayback(100);throw new AssertionError("wrong receipt type");}catch(IllegalArgumentException expected){}
+        fill.reset();check(!fill.fresh(180),"route reset");
+        check(fill.beforeRead(0,200)&&!fill.fresh(280),"native read can expire before return");
+        check(fill.beforeRead(0,300)&&fill.beforeRead(0,400)&&fill.fresh(479),"empty retries do not age later capture");
+        AudioWire.Packet fresh=fill.stamp(raw);
+        ByteArrayOutputStream out=new ByteArrayOutputStream();byte[] hdr=new byte[AudioWire.HEADER];
+        AudioWire.MicSequence seq=new AudioWire.MicSequence();
+        check(!seq.writeFresh(out,stamped,hdr,180)&&!seq.writeFresh(out,raw,hdr,400)&&out.size()==0,"stale and unstamped never begin wire");
+        check(seq.writeFresh(out,fresh,hdr,479),"fresh starts wire");
+        AudioWire.Packet wire=AudioWire.read(new ByteArrayInputStream(out.toByteArray()));
+        check(wire.sequence==0&&!wire.micFresh(479),"drops didn't consume sequence; timing is not transmitted");
+    }
+
     public static void main(String[] args)throws Exception {
+        micLocalDeadline();
         playbackIngress();
         playbackOwnership();
         byte[] tone=new byte[1920]; // synthetic stereo PCM impulse pattern, no recorded audio
@@ -233,19 +257,19 @@ public final class AudioWireTest {
         AudioWire.MicSequence sequence=new AudioWire.MicSequence();
         AudioWire.FrameQueue micQueue=new AudioWire.FrameQueue(960);
         for(int i=0;i<3;i++)micQueue.offerLatest(new AudioWire.Packet(AudioWire.MIC,2,480,99+i,new byte[1920]));
-        out.reset();sequence.write(out,micQueue.pollFirst(),hdr); // first enqueued packet dropped
+        out.reset();sequence.writeFresh(out,micQueue.pollFirst().capturedMic(100),hdr,100); // first enqueued packet dropped
         micQueue.clear(); // muted/revoked pending packet does not consume sequence
         micQueue.offerLatest(new AudioWire.Packet(AudioWire.MIC,2,480,200,new byte[1920]));
         micQueue.pollFirst(); // channel no longer active; not sent
-        sequence.write(out,new AudioWire.Packet(AudioWire.MIC,1,480,300,new byte[960]),hdr);
+        sequence.writeFresh(out,new AudioWire.Packet(AudioWire.MIC,1,480,300,new byte[960]).capturedMic(100),hdr,100);
         AudioWire.write(out,new AudioWire.Packet(AudioWire.STATUS,1,0,2,new byte[0]),hdr);
-        sequence.write(out,new AudioWire.Packet(AudioWire.MIC,1,480,301,new byte[960]),hdr);
+        sequence.writeFresh(out,new AudioWire.Packet(AudioWire.MIC,1,480,301,new byte[960]).capturedMic(100),hdr,100);
         ByteArrayInputStream stream=new ByteArrayInputStream(out.toByteArray());
         check(AudioWire.read(stream).sequence==0&&AudioWire.read(stream).sequence==1,"drop, clear and route change keep real wire sequence contiguous");
         check(AudioWire.read(stream).type==AudioWire.STATUS&&AudioWire.read(stream).sequence==2,"status independent of mic sequence");
         sequence=new AudioWire.MicSequence(-1);out.reset();
         AudioWire.Packet sample=new AudioWire.Packet(AudioWire.MIC,1,1,123,new byte[2]);
-        sequence.write(out,sample,hdr);sequence.write(out,sample,hdr);
+        sequence.writeFresh(out,sample.capturedMic(100),hdr,100);sequence.writeFresh(out,sample.capturedMic(101),hdr,101);
         stream=new ByteArrayInputStream(out.toByteArray());
         check(AudioWire.read(stream).sequence==-1&&AudioWire.read(stream).sequence==0,"uint32 wire wrap without reset");
         System.out.println("Audio VRA1: synthetic PCM, fragmentation, bounds, exact token, stereo proof, buffer reuse and explicit controls passed");

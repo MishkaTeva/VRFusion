@@ -55,7 +55,7 @@ static void Backpressure(bool resume,bool epochBreak=false) {
  });
  Store64(&state.producerHeartbeatMs,static_cast<LONG64>(GetTickCount64()));
  const auto start=Clock::now();bool complete=false;std::string failure;
- try{complete=c.send(payload.data(),payload.size(),2);}catch(const std::exception& e){failure=e.what();}
+ try{complete=c.send(payload.data(),payload.size(),2,ticks());}catch(const std::exception& e){failure=e.what();}
  const double elapsed=ms(Clock::now()-start);
  if(!complete)shutdown(c.tcp.s,SD_BOTH);
  if(reader.joinable())reader.join();
@@ -83,7 +83,7 @@ static void Backpressure(bool resume,bool epochBreak=false) {
    });
    Store64(&state.producerHeartbeatMs,static_cast<LONG64>(GetTickCount64()));
    const auto secondStart=Clock::now();bool second=false;std::string secondError;
-   try{second=c.send(payload.data(),payload.size(),2);}catch(const std::exception& e){secondError=e.what();}
+   try{second=c.send(payload.data(),payload.size(),2,ticks());}catch(const std::exception& e){secondError=e.what();}
    const double secondElapsed=ms(Clock::now()-secondStart);
    if(!second)shutdown(c.tcp.s,SD_BOTH);
    again.join();
@@ -126,7 +126,7 @@ static void Trickle() {
  });
  Store64(&state.producerHeartbeatMs,static_cast<LONG64>(GetTickCount64()));
  const auto start=Clock::now();bool complete=false;std::string failure;
- try{complete=c.send(payload.data(),payload.size(),2);}catch(const std::exception& e){failure=e.what();}
+ try{complete=c.send(payload.data(),payload.size(),2,ticks());}catch(const std::exception& e){failure=e.what();}
  const double elapsed=ms(Clock::now()-start);
  if(!complete)shutdown(c.tcp.s,SD_BOTH);
  reader.join();
@@ -134,9 +134,30 @@ static void Trickle() {
  require(!complete&&failure.rfind("TCP send failed/timeout stage=send WSA=",0)==0,"whole AU deadline must fail transport");
  require(elapsed>=300&&elapsed<850&&valid&&received>0&&received<payload.size(),"bounded partial prefix at whole AU deadline");
 }
+// Production send() must discard a stale encoded frame before emitting any
+// bytes, but a fresh later AU on the same connection remains usable.
+static void PreFirstByteFreshness(){
+ TestSocket listener;Args a;a.host=L"127.0.0.1";a.port=static_cast<int>(BindPrivate(listener));
+ require(listen(listener.value,1)==0,"freshness listen");
+ Consumer c(a);State state{};state.generation=1;state.producerPid=GetCurrentProcessId();
+ Store32(&state.status,kActive);Store64(&state.epoch,2);c.st=&state;c.gen=1;c.producer=state.producerPid;c.ageDrops.SetEpoch(2);
+ struct Detach { Consumer& c; ~Detach(){c.st=nullptr;} } detach{c};
+ c.tcp.connectTo(a);TestSocket peer;closesocket(peer.value);peer.value=accept(listener.value,nullptr,nullptr);require(peer.value!=INVALID_SOCKET,"freshness accept");
+ const DWORD timeout=1000;require(setsockopt(peer.value,SOL_SOCKET,SO_RCVTIMEO,reinterpret_cast<const char*>(&timeout),sizeof(timeout))==0,"freshness timeout");
+ Store64(&state.producerHeartbeatMs,static_cast<LONG64>(GetTickCount64()));
+ const char stale[]="stale",fresh[]="fresh";
+ require(!c.send(stale,sizeof(stale),2,ticks()-c.qpf.QuadPart/5),"expired first byte must discard AU");
+ require(c.ageDrops.beforeSend==1&&!c.ageDrops.beforeEncode,"count only expired pre-send");
+ require(c.send(fresh,sizeof(fresh),2,ticks()),"fresh AU must still send");
+ char received[sizeof(fresh)]{};size_t total=0;
+ while(total<sizeof(fresh)){int n=recv(peer.value,received+total,static_cast<int>(sizeof(fresh)-total),0);require(n>0,"fresh receive");total+=static_cast<size_t>(n);}
+ require(std::memcmp(received,fresh,sizeof(fresh))==0,"no stale prefix leaked");
+ std::cout<<"Native pre-first-byte stale discard PASS\n";
+}
 int main(int argc,char** argv){try{
  WSADATA w{};require(WSAStartup(MAKEWORD(2,2),&w)==0,"fixture Winsock");
  struct Runtime{~Runtime(){WSACleanup();}} runtime;
+ PreFirstByteFreshness();
  TestSocket refused;Args a;a.host=L"127.0.0.1";a.port=static_cast<int>(BindPrivate(refused));
  bool failed=false;try{Sock client;client.connectTo(a);}catch(const std::runtime_error& e){const std::string msg=e.what();failed=msg.rfind("connect timed out/failed stage=",0)==0&&msg.find(" WSA=")!=std::string::npos;}
  require(failed,"unlistened local port must produce canonical transport diagnosis");

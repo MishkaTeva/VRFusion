@@ -956,7 +956,9 @@ Add-Type -Name Tick -Namespace StageTest -MemberDefinition '[System.Runtime.Inte
 Write-Output 'VRFUSION_STAGE_OWNER_V1 ff 2'
 $t=[StageTest.Tick]::GetTickCount64()
 [Console]::Error.WriteLine("VRFUSION_STAGE_V1 ff 2 99 2 $t 9 9 9 9")
+[Console]::Error.WriteLine("VRFUSION_STAGE_AGE_DROPS_V1 ff 2 99 $t 9 9 END_DROPS")
 Write-Output "VRFUSION_STAGE_V1 ff 2 3 2 $t 1 2 3 5"
+Write-Output "VRFUSION_STAGE_AGE_DROPS_V1 ff 2 1 $t 2 3 END_DROPS"
 Start-Sleep -Milliseconds 1000
 "#);
         let stage=stage_telemetry::Session::default();
@@ -964,15 +966,16 @@ Start-Sleep -Milliseconds 1000
         let rx=run_owned_start(stub.0.clone(),None,None,AudioSelection::default(),stage.clone());
         assert_eq!(rx.recv_timeout(Duration::from_secs(15)).unwrap().status,Status::Started);
         let deadline=Instant::now()+Duration::from_secs(10);
-        let snapshot=loop{
-            if let Some(s)=stage.snapshot(stage_telemetry::ticks()){break s;}
+        let (snapshot,age)=loop{
+            if let (Some(s),Some(a))=stage.stage_and_age_with_clock(stage_telemetry::ticks){break (s,a);}
             assert!(Instant::now()<deadline,"owned stdout record not received");
             thread::sleep(POLL);
         };
         assert_eq!(snapshot.us,[1,2,3,5]);
-        assert!(other.snapshot(stage_telemetry::ticks()).is_none());
+        assert_eq!((age.before_encode,age.before_send),(2,3));
+        assert_eq!(other.stage_and_age_with_clock(stage_telemetry::ticks),(None,None));
         let deadline=Instant::now()+Duration::from_secs(2);
-        while stage.snapshot(stage_telemetry::ticks()).is_some(){
+        while stage.stage_and_age_with_clock(stage_telemetry::ticks)!=(None,None){
             assert!(Instant::now()<deadline,"snapshot did not clear on child exit before TTL");
             thread::sleep(POLL);
         }

@@ -236,6 +236,7 @@ static void SetKinectCameraAvailability(bool color,bool depth) {
 static std::atomic<int64_t> g_phonePipeWriteStartedUs{0}, g_phonePipeWriteEndedUs{0}, g_phonePipeWriteDurationUs{-1};
 
 static std::atomic<int64_t> g_phonePipeCaptureAgeUs{-1}, g_phonePipeSceneFpsMilli{-1};
+static std::atomic<uint64_t> g_phonePipeStaleDrops{0}; // driver-lifetime scene admission drops
 static std::atomic<bool> g_nativeActive{false};
 static std::atomic<int64_t> g_nativeSceneFpsMilli{-1},g_nativeSceneUs{0};
 static std::atomic<uint64_t> g_nativePublished{0},g_nativeDrops{0},g_nativeEpoch{2},g_nativeSceneEpoch{0};
@@ -288,6 +289,7 @@ public:
                 std::lock_guard<std::mutex> lk(m_frameMutex);
                 m_frameEpoch = m_readyEpoch = 0;
                 m_framePresentedUs = 0;
+                m_frameHasScene = false;
                 m_frameBuffer.reset();
                 m_frameCounter = 0;
                 g_nativeEpoch.store(m_phoneGate.Epoch());
@@ -516,11 +518,16 @@ private:
         g_phonePipeCaptureAgeUs.store(-1);
         g_phonePipeSceneFpsMilli.store(-1);
     }
-    bool BeginPhonePipeWrite(int64_t writeStartedUs) {
+    PhoneFrameCursor::WriteAdmission BeginPhonePipeWrite(uint64_t epoch,bool hasScene,int64_t presentedUs,int64_t& writeStartedUs) {
         std::lock_guard<std::mutex> lk(m_frameMutex);
-        if (!m_running) return false;
-        g_phonePipeWriteStartedUs.store(writeStartedUs);
-        return true;
+        // Sample AFTER lock contention and recheck epoch/native ownership before
+        // committing any timing or handing the first whole frame to the pipe.
+        writeStartedUs=PhonePipeNowUs();
+        const auto admission=PhoneFrameCursor::AdmitWrite(m_running.load(),m_nativeActive.load(),epoch,
+            m_phoneGate.Epoch(),hasScene,presentedUs,writeStartedUs);
+        if(admission==PhoneFrameCursor::WriteAdmission::StaleScene)g_phonePipeStaleDrops.fetch_add(1,std::memory_order_relaxed);
+        if(admission==PhoneFrameCursor::WriteAdmission::Ready)g_phonePipeWriteStartedUs.store(writeStartedUs);
+        return admission;
     }
     bool BeginKinectCameraPipe() {
         std::lock_guard<std::mutex> lk(m_frameMutex);
@@ -565,6 +572,7 @@ private:
             m_frameBuffer.reset();
             m_frameEpoch = m_readyEpoch = 0;
             m_framePresentedUs = 0;
+            m_frameHasScene = false;
             ClearPhonePipeTimingLocked();
             g_kinectCamPipeActive.store(false);
         }
@@ -882,7 +890,8 @@ private:
                                     // PiP into these immutable raw RGBA bytes.
                                     m_framePipTag=camMode==4?std::optional<vrfusion::RawPipTag>{vrfusion::RawPipTag{camSelection,camPtr!=nullptr}}:std::nullopt;
                                     // Full-screen passthrough does not show the SteamVR frame.
-                                    m_framePresentedUs = (camMode >= 1 && camMode <= 3) ? 0 : m_stagingPresentedUs[readStg];
+                                    m_frameHasScene = !(camMode >= 1 && camMode <= 3);
+                                    m_framePresentedUs = m_frameHasScene ? m_stagingPresentedUs[readStg] : 0;
                                     if (m_frameEpoch == m_phoneGate.Epoch()) m_readyEpoch = m_frameEpoch;
                                     m_frameCounter++;
                                 }
@@ -1004,6 +1013,7 @@ private:
                 PhoneFrameCursor::Output output = PhoneFrameCursor::Output::Wait;
                 uint64_t epoch = 0;
                 int64_t presentedUs = 0;
+                bool hasScene=false;
                 vrfusion::StereoFramePool::Snapshot sendBuf;
                 std::optional<vrfusion::RawPipTag> pipTag;
                 {
@@ -1025,15 +1035,17 @@ private:
                         if (!m_frameBuffer || m_frameBuffer->size() != STREAM_FRAME_BYTES) continue;
                         sendBuf = m_frameBuffer;
                         presentedUs = m_framePresentedUs;
+                        hasScene=m_frameHasScene;
                         pipTag=m_framePipTag;
                     }
                 }
 
                 // Recheck before handing off; once a raw frame starts, finish it
                 // intact before the next selection, without any state lock held.
-                if (epoch != m_phoneGate.Epoch() || m_nativeActive.load()) continue;
-                const int64_t writeStartedUs = PhonePipeNowUs();
-                if (!BeginPhonePipeWrite(writeStartedUs)) break;
+                int64_t writeStartedUs=0;
+                const auto admission=BeginPhonePipeWrite(epoch,hasScene,presentedUs,writeStartedUs);
+                if(admission==PhoneFrameCursor::WriteAdmission::Stopped)break;
+                if(admission!=PhoneFrameCursor::WriteAdmission::Ready)continue;
                 bool writeOk = false;
                 if (sendBuf) {
                     writeOk = WriteOverlappedAll(pipe, event, sendBuf->data(), STREAM_FRAME_BYTES, m_running);
@@ -1242,6 +1254,7 @@ private:
     PhoneFrameGate m_phoneGate;
     uint64_t m_frameEpoch = 0, m_readyEpoch = 0; // latest composed frame, first-ready generation
     int64_t m_framePresentedUs = 0;
+    bool m_frameHasScene=false; // m_frameMutex, exact composed source
     vrfusion::StereoFramePool m_framePool{STREAM_FRAME_BYTES};
     vrfusion::StereoFramePool::Snapshot m_frameBuffer;
     std::optional<vrfusion::RawPipTag> m_framePipTag; // m_frameMutex
@@ -5469,6 +5482,7 @@ static void DriverCommandThread() {
                         +";GPU_NATIVE_AGE_MS="+std::to_string(nativeAge)
                         +";GPU_NATIVE_PUBLISHED="+std::to_string(g_nativePublished.load())
                         +";GPU_NATIVE_DROPS="+std::to_string(g_nativeDrops.load())
+                        +";PIPE_STALE_DROPS="+std::to_string(g_phonePipeStaleDrops.load())
                         +";CAM_READY="+(camera.frameAgeMs>=0?"1":"0")
                         +";CAM_FRAME_AGE_MS="+std::to_string(camera.frameAgeMs)
                         + ";FBT_PROFILE=" + vrfusion::FormatFbtProfile(g_fbtProfile)

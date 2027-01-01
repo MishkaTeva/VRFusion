@@ -159,25 +159,46 @@ final class AudioWire {
             }
         }
     }
+    // Local application age only, not hardware capture or acoustic latency.
+    static final long MAX_LOCAL_AUDIO_AGE_MS=80;
+    private static boolean localAudioFresh(long start,long now){
+        return start>=0&&now>=start&&now-start<MAX_LOCAL_AUDIO_AGE_MS;
+    }
+    /** Capture worker only: preserve the first read attempt of each nonempty fill. */
+    static final class MicFillDeadline {
+        private long started=-1;
+        void reset(){started=-1;}
+        boolean beforeRead(int fill,long now){
+            if(fill==0)started=now;
+            return fresh(now);
+        }
+        boolean fresh(long now){return localAudioFresh(started,now);}
+        Packet stamp(Packet packet){return packet.capturedMic(started);}
+    }
     static final class Packet {
-        // Local receive-to-write budget, not sender timestamp or acoustic latency.
-        static final long PLAYBACK_MAX_LOCAL_AGE_MS=80;
         final int type, channels, frames, sequence;
         final byte[] data;
-        private final long playbackReceivedAt;
+        private final long localReceivedAt;
         Packet(int type,int channels,int frames,int sequence,byte[] data){
             this(type,channels,frames,sequence,data,-1);
         }
         private Packet(int type,int channels,int frames,int sequence,byte[] data,long receivedAt){
             this.type=type;this.channels=channels;this.frames=frames;this.sequence=sequence;this.data=data;
-            playbackReceivedAt=receivedAt;
+            localReceivedAt=receivedAt;
         }
         Packet receivedPlayback(long now){
-            if(type!=PLAYBACK||playbackReceivedAt!=-1||now<0)throw new IllegalArgumentException("playback receipt");
+            if(type!=PLAYBACK||localReceivedAt!=-1||now<0)throw new IllegalArgumentException("playback receipt");
             return new Packet(type,channels,frames,sequence,data,now);
         }
         boolean playbackFresh(long now){
-            return type==PLAYBACK&&playbackReceivedAt>=0&&now>=playbackReceivedAt&&now-playbackReceivedAt<PLAYBACK_MAX_LOCAL_AGE_MS;
+            return type==PLAYBACK&&localAudioFresh(localReceivedAt,now);
+        }
+        Packet capturedMic(long firstReadAt){
+            if(type!=MIC||localReceivedAt!=-1||firstReadAt<0)throw new IllegalArgumentException("mic capture receipt");
+            return new Packet(type,channels,frames,sequence,data,firstReadAt);
+        }
+        boolean micFresh(long now){
+            return type==MIC&&localAudioFresh(localReceivedAt,now);
         }
     }
     /** Bound by audio duration, not arbitrary TCP packet fragmentation. Caller serializes access. */
@@ -202,9 +223,11 @@ final class AudioWire {
         private int next;
         MicSequence(){this(0);}
         MicSequence(int initial){next=initial;}
-        void write(OutputStream out,Packet packet,byte[] headerBuf)throws IOException {
+        boolean writeFresh(OutputStream out,Packet packet,byte[] headerBuf,long now)throws IOException {
             if(packet.type!=MIC)throw new IOException("expected mic packet");
+            if(!packet.micFresh(now))return false;
             writeWithSequence(out,packet,next++,headerBuf);
+            return true;
         }
     }
     static boolean handshake(InputStream in,String token) throws IOException {

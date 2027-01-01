@@ -95,6 +95,25 @@ void RejectWithoutRefreshing() {
     assert(Receive(s, next, A, 2011));
 }
 
+void GyroOutlierDoesNotPredict() {
+    auto with=[&](uint64_t stamp,float x,float y,float z){
+        Wire w=Packet(stamp,true);
+        const float v[]={x,y,z};for(int i=0;i<3;++i){uint32_t bits;std::memcpy(&bits,&v[i],sizeof(bits));U32(w,32+4*i,bits);}
+        Checksum(w);return w;
+    };
+    HmdImuStream s;
+    assert(vrfusion::GyroRateUsable(60.f,80.f,0.f)&&!vrfusion::GyroRateUsable(100.01f,0.f,0.f));
+    assert(Receive(s,with(1000,60.f,80.f,0.f),A,1));
+    assert(s.Last().gx==60.f&&s.Last().gy==80.f);
+    assert(Receive(s,with(2000,80.f,80.f,0.f),A,2));
+    assert(s.Last().stampUs==2000&&s.Last().flags==1&&s.Last().qw==1.f&&s.Last().gx==0.f&&s.Last().gy==0.f&&s.Last().gz==0.f);
+    assert(Receive(s,with(3000,(std::numeric_limits<float>::max)(),0.f,0.f),A,3));
+    assert(s.Last().gx==0.f&&s.Last().flags==1&&s.Phase(3)==ImuPhase::Live);
+    assert(!Receive(s,with(4000,std::numeric_limits<float>::quiet_NaN(),0.f,0.f),A,4));
+    assert(s.Last().stampUs==3000); // existing malformed nonfinite wire rejection
+    assert(Receive(s,with(5000,1.f,2.f,3.f),A,5));
+    assert(s.Last().gx==1.f&&s.Last().gy==2.f&&s.Last().gz==3.f);
+}
 void RestartAndPeerChanges() {
     HmdImuStream s;
     assert(Receive(s, Packet(120000000), A, 100));
@@ -309,6 +328,7 @@ int main() {
     JavaGolden();
     FreshnessAndOrdering();
     RejectWithoutRefreshing();
+    GyroOutlierDoesNotPredict();
     RestartAndPeerChanges();
     BoundedRedundantCopies();
 }

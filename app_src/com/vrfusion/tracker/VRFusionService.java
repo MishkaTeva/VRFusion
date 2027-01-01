@@ -1539,7 +1539,6 @@ public class VRFusionService extends Service implements SensorEventListener {
             float wx = event.values[0];
             float wy = event.values[1];
             float wz = event.values[2];
-            if (!Float.isFinite(wx) || !Float.isFinite(wy) || !Float.isFinite(wz)) return;
             float hx, hy, hz;
             if (isLandscapeFlipped) {
                 hx =  wy;
@@ -1552,7 +1551,7 @@ public class VRFusionService extends Service implements SensorEventListener {
             }
             synchronized (curQuat) {
                 if (!isCurrentTracking(generation) ||
-                        !gyroFreshness.accept(event.timestamp, SystemClock.elapsedRealtimeNanos())) return;
+                        !gyroFreshness.accept(event.timestamp, SystemClock.elapsedRealtimeNanos(),hx,hy,hz)) return;
                 lastLocalWx = hx; lastLocalWy = hy; lastLocalWz = hz;
                 RollInversion.worldGyro(curRotMat, hx, hy, hz, poseInverted, curGyro);
             }

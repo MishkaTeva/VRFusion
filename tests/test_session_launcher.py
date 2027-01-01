@@ -494,6 +494,12 @@ Expect 'GPU_NATIVE_STAGE_V1 ff 2 3 1 100 1 2 3 5' $null
 Expect 'GPU_QA_ACTIVE generation=ff producer=1 epoch=2 codec=h264' $null
 Expect 'GPU_NATIVE_ACTIVE generation=ff producer=1 epoch=2 codec=h264' 'VRFUSION_STAGE_OWNER_V1 ff 2'
 Expect 'GPU_NATIVE_STAGE_V1 ff 2 3 1 100 1 2 3 5' 'VRFUSION_STAGE_V1 ff 2 3 1 100 1 2 3 5'
+Expect 'GPU_NATIVE_AGE_DROPS_V1 ff 2 1 100 0 2 END_DROPS' 'VRFUSION_STAGE_AGE_DROPS_V1 ff 2 1 100 0 2 END_DROPS'
+Expect 'GPU_NATIVE_AGE_DROPS_V1 ff 2 1 101 0 3 END_DROPS' $null
+Expect 'GPU_NATIVE_AGE_DROPS_V1 ff 2 2 101 0 1 END_DROPS' $null
+Expect 'GPU_NATIVE_AGE_DROPS_V1 aa 2 2 101 0 3 END_DROPS' $null
+Expect 'GPU_NATIVE_AGE_DROPS_V1 ff 2 2 101 0 3' $null
+Expect 'GPU_NATIVE_AGE_DROPS_V1 ff 2 2 101 0 3 END_DROPS' 'VRFUSION_STAGE_AGE_DROPS_V1 ff 2 2 101 0 3 END_DROPS'
 Expect 'GPU_NATIVE_STAGE_V1 ff 2 3 1 200 1 2 3 5' $null
 Expect 'GPU_NATIVE_STAGE_V1 aa 2 4 1 100 1 2 3 5' $null
 Expect 'GPU_NATIVE_STAGE_V1 ff 2 4 129 100 1 2 3 5' $null
@@ -502,9 +508,12 @@ Expect 'GPU_NATIVE_STAGE_V1 ff 2 4 1 100 1 2 3 5 extra' $null
 Expect 'GPU_NATIVE_EPOCH epoch=3 black=0' $null
 Expect 'GPU_NATIVE_EPOCH epoch=3 black=1' 'VRFUSION_STAGE_EPOCH_V1 ff 3'
 Expect 'GPU_NATIVE_STAGE_V1 ff 3 4 1 100 1 2 3 5' $null
+Expect 'GPU_NATIVE_AGE_DROPS_V1 ff 3 3 102 0 0 END_DROPS' $null
 Expect 'GPU_NATIVE_EPOCH epoch=2 black=0' $null
 Expect 'GPU_NATIVE_EPOCH epoch=4 black=0' 'VRFUSION_STAGE_EPOCH_V1 ff 4'
 Expect 'GPU_NATIVE_STAGE_V1 ff 4 4 1 100 1 2 3 5' 'VRFUSION_STAGE_V1 ff 4 4 1 100 1 2 3 5'
+Expect 'GPU_NATIVE_AGE_DROPS_V1 ff 4 3 102 0 0 END_DROPS' 'VRFUSION_STAGE_AGE_DROPS_V1 ff 4 3 102 0 0 END_DROPS'
+Expect 'GPU_NATIVE_AGE_DROPS_V1 ff 2 4 103 1 1 END_DROPS' $null
 Expect 'GPU_NATIVE_VRAM_V1 pressure=high usage_pm=950 shrink_pm=220 suggest_lower_scale=1 suppress_net_blame=1' $null
 Expect 'GPU_NATIVE_VRAM_V2 ff 4 1 100 high 950 220 1 1 END_VRAM' 'VRFUSION_VRAM_V2 ff 4 1 100 high 950 220 1 1 END_VRAM'
 Expect 'GPU_NATIVE_VRAM_V2 ff 4 1 101 normal 100 0 0 0 END_VRAM' $null
@@ -1799,12 +1808,17 @@ public class MockNative {
         if (File.ReadAllText(Path.Combine(root,"native-mode")) == "stage") {
             Console.WriteLine("GPU_NATIVE_ACTIVE generation=ff producer=1 epoch=2 codec=h264");
             Console.Error.WriteLine("GPU_NATIVE_STAGE_V1 ff 2 99 1 100 1 2 3 6");
+            Console.Error.WriteLine("GPU_NATIVE_AGE_DROPS_V1 ff 2 99 100 9 9 END_DROPS");
+            Console.WriteLine("GPU_NATIVE_AGE_DROPS_V1 ff 2 1 100 1 2 END_DROPS");
+            Console.WriteLine("GPU_NATIVE_AGE_DROPS_V1 ff 2 1 101 1 3 END_DROPS");
             Console.WriteLine("GPU_NATIVE_STAGE_V1 ff 2 3 2 100 1 2 3 5");
             Console.WriteLine("GPU_NATIVE_STAGE_V1 ff 2 3 2 200 1 2 3 5");
             Console.WriteLine("GPU_NATIVE_EPOCH epoch=3 black=1");
             Console.WriteLine("GPU_NATIVE_STAGE_V1 ff 3 4 2 100 1 2 3 5");
+            Console.WriteLine("GPU_NATIVE_AGE_DROPS_V1 ff 3 2 102 0 0 END_DROPS");
             Console.WriteLine("GPU_NATIVE_EPOCH epoch=4 black=0");
             Console.WriteLine("GPU_NATIVE_STAGE_V1 ff 4 5 2 200 1 2 3 5");
+            Console.WriteLine("GPU_NATIVE_AGE_DROPS_V1 ff 4 2 103 0 0 END_DROPS");
         } else Console.WriteLine("GPU_NATIVE_ACTIVE generation=1 producer=1 epoch=2");
         Console.WriteLine("GPU_NATIVE_PROGRESS frames=120 fps=120.0 black=0");
         int index=Array.IndexOf(args,"--stop-file");
@@ -2674,6 +2688,8 @@ function Stop-VrfusionRenderCapLease($Lease) {
         self.assertEqual([x for x in events if x.startswith("VRFUSION_STAGE_V1 ")],
                          ["VRFUSION_STAGE_V1 ff 2 3 2 100 1 2 3 5", "VRFUSION_STAGE_V1 ff 4 5 2 200 1 2 3 5"])
         self.assertIn("VRFUSION_STAGE_EPOCH_V1 ff 3", events)
+        self.assertEqual([x for x in events if x.startswith("VRFUSION_STAGE_AGE_DROPS_V1 ")],
+                         ["VRFUSION_STAGE_AGE_DROPS_V1 ff 2 1 100 1 2 END_DROPS", "VRFUSION_STAGE_AGE_DROPS_V1 ff 4 2 103 0 0 END_DROPS"])
         self.assertEqual(events[-1], "VRFUSION_STAGE_CLEAR_V1")
 
     def test_native_adapter_failure_forwarded_only_for_owned_failed_attempt(self):

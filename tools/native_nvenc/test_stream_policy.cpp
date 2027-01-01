@@ -99,7 +99,24 @@ static void testNativePowerFence(){
   assert(e.observation==R::ClockRegressed&&std::string(e.what())=="native Windows power-clock evidence unavailable or regressed");
  }
 }
+static void testSourceAgeAndDrops(){
+ using A=FrameAge;
+ assert(ClassifySourceAge(1000,1100,1000)==A::Fresh);
+ assert(ClassifySourceAge(1000,1101,1000)==A::Expired);
+ assert(ClassifySourceAge(1000,1100,1003)==A::Fresh);
+ assert(ClassifySourceAge(1000,1101,1003)==A::Expired);
+ assert(ClassifySourceAge(0,1100,1000)==A::Invalid);
+ assert(ClassifySourceAge(1000,999,1000)==A::Invalid);
+ assert(ClassifySourceAge(1000,1100,0)==A::Invalid);
+ assert(ClassifySourceAge(1,std::numeric_limits<int64_t>::max(),1000)==A::Expired);
+ SceneAgeDrops drops;drops.SetEpoch(2);drops.Note(2,false);drops.Note(2,true);drops.Note(4,true);
+ assert(drops.beforeEncode==1&&drops.beforeSend==1);
+ drops.SetEpoch(2);assert(drops.beforeEncode==1);drops.SetEpoch(3);drops.Note(3,true);assert(!drops.beforeSend&&!drops.beforeEncode);
+ drops.SetEpoch(4);drops.Note(2,false);drops.Note(4,true);assert(drops.beforeSend==1&&!drops.beforeEncode);
+ drops.beforeSend=UINT64_MAX;drops.Note(4,true);assert(drops.beforeSend==UINT64_MAX);
+}
 int main(int argc,char**argv){
+ testSourceAgeAndDrops();
  testNativePowerFence();
  testNativeDeviceLoss();
  testAdapterAffinity();

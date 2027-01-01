@@ -11,6 +11,14 @@ namespace vrfusion {
 // KVRI v1 is little-endian. The sender clock is in microseconds, not a local
 // arrival time or a 32-bit sequence number. The checksum detects corruption.
 constexpr int kKvriBytes = 64;
+// Keep the same generous fault ceiling as the Android serializer. This is
+// not a calibration limit; it prevents extreme finite rate corruption from
+// entering OpenVR prediction while preserving valid orientation.
+constexpr double kMaxGyroRadS=100.0;
+inline bool GyroRateUsable(float x,float y,float z) noexcept {
+    const double squared=double(x)*x+double(y)*y+double(z)*z;
+    return std::isfinite(squared)&&squared<=kMaxGyroRadS*kMaxGyroRadS;
+}
 struct ImuSample {
     std::uint64_t stampUs = 0;
     std::uint16_t flags = 0;
@@ -125,9 +133,11 @@ inline bool DecodeKvri(const void *data, int bytes, ImuSample &out) {
     // unusable near-zero direction or arbitrary out-of-scale coordinates.
     if (n2 < 0.25 || n2 > 4.0) return false;
     const double n = std::sqrt(n2);
+    const bool gyroUsable=GyroRateUsable(v[4],v[5],v[6]);
     out = {std::uint64_t(KvriU32(p + 8)) | (std::uint64_t(KvriU32(p + 12)) << 32),
            static_cast<std::uint16_t>(p[6] | (std::uint16_t(p[7]) << 8)),
-           float(v[0]/n), float(v[1]/n), float(v[2]/n), float(v[3]/n), v[4], v[5], v[6]};
+           float(v[0]/n), float(v[1]/n), float(v[2]/n), float(v[3]/n),
+           gyroUsable?v[4]:0.0f, gyroUsable?v[5]:0.0f, gyroUsable?v[6]:0.0f};
     return true;
 }
 

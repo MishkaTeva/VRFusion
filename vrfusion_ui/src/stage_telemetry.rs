@@ -17,6 +17,12 @@ pub(super) struct Snapshot {
     emitted:u64,
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(super) struct AgeDropsSnapshot {
+    pub before_encode:u64,
+    pub before_send:u64,
+    emitted:u64,
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub(super) enum VramPressure { Unknown, Normal, Elevated, High, OverBudget }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub(super) struct VramSnapshot {
@@ -73,6 +79,7 @@ struct Owner{
     seq:u64,
     emitted:u64,
     stage:Option<Snapshot>,
+    age_drops:Option<AgeDropsSnapshot>,age_seq:u64,age_emitted:u64,
     vram:Option<VramSnapshot>,
     vram_seq:u64,
     vram_emitted:u64,
@@ -91,7 +98,7 @@ impl Owner{
         self.advice_scope=Arc::new(());
         self.advice_conflict=false;
         self.advice_incomplete=false;
-        self.generation=0;self.epoch=0;self.seq=0;self.emitted=0;self.stage=None;self.vram=None;self.vram_seq=0;self.vram_emitted=0;
+        self.generation=0;self.epoch=0;self.seq=0;self.emitted=0;self.stage=None;self.age_drops=None;self.age_seq=0;self.age_emitted=0;self.vram=None;self.vram_seq=0;self.vram_emitted=0;
     }
     fn observe_video_clock(&mut self,now:u64)->bool{
         if self.video_clock_faulted{return false;}
@@ -260,7 +267,7 @@ impl Session{
             }
             return;
         }
-        if !matches!(verb,"VRFUSION_STAGE_OWNER_V1"|"VRFUSION_STAGE_EPOCH_V1"|"VRFUSION_STAGE_V1"|"VRFUSION_VRAM_V2"){return;}
+        if !matches!(verb,"VRFUSION_STAGE_OWNER_V1"|"VRFUSION_STAGE_EPOCH_V1"|"VRFUSION_STAGE_V1"|"VRFUSION_STAGE_AGE_DROPS_V1"|"VRFUSION_VRAM_V2"){return;}
         // Sample only after acquiring the owner's mutex, just like audio.
         // Another UI read cannot overtake the sampled receipt clock.
         let now=clock();
@@ -275,9 +282,21 @@ impl Session{
         if o.generation!=g{return;}
         if verb=="VRFUSION_STAGE_EPOCH_V1"&&f.next().is_none(){
             if epoch>o.epoch{
-                o.epoch=epoch;o.stage=None;o.vram=None;
+                o.epoch=epoch;o.stage=None;o.age_drops=None;o.vram=None;
                 o.advice_scope=Arc::new(());o.advice_incomplete=false;
             }
+            return;
+        }
+        // Optional per-scene-epoch cumulative counters; older launchers leave
+        // them unknown, wrong owner/age/replay cannot update the snapshot.
+        if verb=="VRFUSION_STAGE_AGE_DROPS_V1" {
+            if epoch!=o.epoch||epoch%2!=0||o.advice_conflict{return;}
+            let Some(seq)=f.next().and_then(decimal).filter(|v|*v>o.age_seq)else{return;};
+            let Some(emitted)=f.next().and_then(decimal).filter(|v|*v>o.age_emitted&&*v<=now&&now-*v<TTL_MS)else{return;};
+            let Some(before_encode)=f.next().and_then(decimal)else{return;};
+            let Some(before_send)=f.next().and_then(decimal)else{return;};
+            if f.next()!=Some("END_DROPS")||f.next().is_some()||o.age_drops.is_some_and(|old|before_encode<old.before_encode||before_send<old.before_send){return;}
+            o.age_seq=seq;o.age_emitted=emitted;o.age_drops=Some(AgeDropsSnapshot{before_encode,before_send,emitted});
             return;
         }
         // V1 lacked producer identity/time and cannot be current advice. V2
@@ -325,12 +344,14 @@ impl Session{
     }
     #[cfg(test)]
     pub fn snapshot(&self,now:u64)->Option<Snapshot>{self.snapshot_with_clock(||now)}
-    pub(super) fn snapshot_with_clock(&self,clock:impl FnOnce()->u64)->Option<Snapshot>{
+    pub(super) fn snapshot_with_clock(&self,clock:impl FnOnce()->u64)->Option<Snapshot>{self.stage_and_age_with_clock(clock).0}
+    pub(super) fn stage_and_age_with_clock(&self,clock:impl FnOnce()->u64)->(Option<Snapshot>,Option<AgeDropsSnapshot>){
         let mut o=self.0.lock().unwrap_or_else(|e|e.into_inner());
-        if o.end.is_some()||o.video_retired{return None;}
+        if o.end.is_some()||o.video_retired{return (None,None);}
         let now=clock();
-        if !o.observe_video_clock(now){return None;}
-        o.stage.filter(|s|now>=s.emitted&&now-s.emitted<TTL_MS)
+        if !o.observe_video_clock(now){return (None,None);}
+        (o.stage.filter(|s|now>=s.emitted&&now-s.emitted<TTL_MS),
+         o.age_drops.filter(|s|!o.advice_conflict&&now>=s.emitted&&now-s.emitted<TTL_MS))
     }
     #[cfg(test)]
     pub fn vram_snapshot(&self,now:u64)->Option<VramSnapshot>{self.vram_snapshot_with_clock(||now)}
@@ -355,6 +376,26 @@ impl Session{
 }
 #[cfg(test)]
 mod tests{
+    #[test]
+    fn native_age_drops_exact_epoch_source_and_ttl(){
+        let s=Session::default();
+        s.record("VRFUSION_STAGE_AGE_DROPS_V1 ff 2 1 100 0 2 END_DROPS",100);
+        assert_eq!(s.stage_and_age_with_clock(||100).1,None);
+        s.record("VRFUSION_STAGE_OWNER_V1 ff 2",100);
+        s.record("VRFUSION_STAGE_AGE_DROPS_V1 ff 2 1 100 0 2 END_DROPS",100);
+        let good=s.stage_and_age_with_clock(||100).1.unwrap();assert_eq!((good.before_encode,good.before_send),(0,2));
+        for bad in ["VRFUSION_STAGE_AGE_DROPS_V1 ff 2 1 101 0 3 END_DROPS","VRFUSION_STAGE_AGE_DROPS_V1 aa 2 2 101 0 3 END_DROPS",
+            "VRFUSION_STAGE_AGE_DROPS_V1 ff 2 2 101 0 1 END_DROPS","VRFUSION_STAGE_AGE_DROPS_V1 ff 2 2 101 0 3"]{
+            s.record(bad,101);assert_eq!(s.stage_and_age_with_clock(||101).1,Some(good));
+        }
+        assert_eq!(s.stage_and_age_with_clock(||2600).1,None);
+        s.record("VRFUSION_STAGE_AGE_DROPS_V1 ff 2 1 2601 0 2 END_DROPS",2601);assert_eq!(s.stage_and_age_with_clock(||2601).1,None);
+        s.record("VRFUSION_STAGE_EPOCH_V1 ff 3",2602);s.record("VRFUSION_STAGE_AGE_DROPS_V1 ff 3 2 2602 0 0 END_DROPS",2602);
+        assert_eq!(s.stage_and_age_with_clock(||2602).1,None);
+        s.record("VRFUSION_STAGE_EPOCH_V1 ff 4",2603);s.record("VRFUSION_STAGE_AGE_DROPS_V1 ff 4 2 2603 0 0 END_DROPS",2603);
+        assert_eq!(s.stage_and_age_with_clock(||2603).1.unwrap().before_send,0);
+        s.retire_stdout();assert_eq!(s.stage_and_age_with_clock(||2604).1,None);
+    }
     #[test]
     fn contrast_receipt_exact_owner_and_strength(){
         let a=Session::default();

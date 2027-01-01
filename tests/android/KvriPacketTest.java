@@ -36,6 +36,15 @@ public final class KvriPacketTest {
                 + "0000c03f000020c0000050400000000000000000000000000000f041ef7b2d54";
         assertBytes(hex, packet);
 
+        // The serialized quaternion/timestamp/flag and checksum remain valid
+        // when pathological finite or nonfinite angular-rate fields are replaced.
+        byte[] zero=new byte[KvriPacket.SIZE],bad=new byte[KvriPacket.SIZE];
+        KvriPacket.write(zero,(short)1,456L,1f,0f,0f,0f,0f,0f,0f);
+        for(float[] rate:new float[][]{{Float.MAX_VALUE,0,0},{80,80,0},{Float.NaN,0,0},{0,Float.POSITIVE_INFINITY,0}}){
+            KvriPacket.write(bad,(short)1,456L,1f,0f,0f,0f,rate[0],rate[1],rate[2]);
+            if(!Arrays.equals(zero,bad))throw new AssertionError("unsafe gyro leaked or altered orientation/time/flags");
+        }
+        if(!KvriPacket.gyroRateUsable(60,80,0)||KvriPacket.gyroRateUsable(100.01f,0,0))throw new AssertionError("gyro magnitude guard boundary");
         // A subsequent sensor update rewrites the same backing array, including flags and checksum.
         KvriPacket.write(packet, (short) 0, 9L, 0.5f, -0.5f, 0.5f, -0.5f, -1f, 2f, -3f);
         assertBytes("4b5652490100000009000000000000000000003f000000bf0000003f000000bf"

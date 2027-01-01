@@ -300,6 +300,25 @@ class HudContractTest(unittest.TestCase):
         self.assertIn("connected&&!mute.muted()&&audio.playing()",status)
         self.assertIn('";AUDIO_MUTED="+(mute.muted()?1:0)',status)
 
+    def test_microphone_local_age_before_read_queue_and_wire(self):
+        audio=source(ANDROID.with_name("AudioDuplex.java"))
+        loop=java_block(audio,r"\bmicLoop\(\)")
+        before="if(!fillDeadline.beforeRead(fill,SystemClock.elapsedRealtime())){fill=0;fillDeadline.reset();continue;}"
+        read="intread=record.read(buffer,fill,buffer.length-fill,AudioRecord.READ_NON_BLOCKING);"
+        expiry="if(!fillDeadline.fresh(SystemClock.elapsedRealtime())){fill=0;fillDeadline.reset();continue;}"
+        queue="if(captureAllowed(intent)&&fillDeadline.fresh(SystemClock.elapsedRealtime())){"
+        stamp="fillDeadline.stamp(newAudioWire.Packet(AudioWire.MIC,channels,AudioWire.MAX_FRAMES,0,buffer))"
+        self.assertLess(loop.index(before),loop.index(read))
+        self.assertLess(loop.index(read),loop.index(expiry))
+        self.assertLess(loop.index(expiry),loop.index("fill+=read;"))
+        self.assertLess(loop.index(queue),loop.index(stamp))
+        self.assertLess(loop.index(stamp),loop.index("statusMic(channels);"))
+        writer=java_block(audio,r"\bwriteLoop\(\)")
+        self.assertIn("if(captureAllowed(intent)&&micChannels==packet.channels)micSequence.writeFresh(out,packet,writeHeader,SystemClock.elapsedRealtime());",writer)
+        self.assertIn("finally{synchronized(this){recycleMicBuffer(packet.data);}}",writer)
+        wire=java_block(source(ANDROID.with_name("AudioWire.java")),r"\bwriteFresh\([^)]*\)\s*throws IOException")
+        self.assertLess(wire.index("if(!packet.micFresh(now))returnfalse;"),wire.index("writeWithSequence(out,packet,next++,headerBuf);"))
+
     def test_playback_native_owner_outlives_socket_and_exact_write_worker(self):
         # Static wiring only; real AudioTrack is not opened by these tests.
         audio=source(ANDROID.with_name("AudioDuplex.java"))

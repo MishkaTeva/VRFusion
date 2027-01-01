@@ -215,7 +215,7 @@ struct Consumer{
  std::unique_ptr<vrfusion_native::GpuL4AtlasP010> l4Converter;
  ComPtr<ID3D11Device> device;ComPtr<ID3D11DeviceContext> ctx;ComPtr<ID3D11Device1> dev1;ComPtr<IDXGIAdapter3> adapter3;vrfusion_native::VramBudgetGuard vramGuard;std::array<SlotIn,kSlots> slots;std::unique_ptr<vrfusion_native::GpuHdrP010> converter;std::unique_ptr<vrfusion_native::GpuHdr10PlusAnalysis> dynamicAnalysis;std::unique_ptr<vrfusion_native::GpuDoviLuma> doviAnalysis;std::unique_ptr<vrfusion_native::DoviRpu> doviRpu;uint64_t doviNormalized=0,doviLoggedEpoch=0;NV_ENC_BUFFER_FORMAT inputFormat=NV_ENC_BUFFER_FORMAT_ABGR;
  HMODULE dll=nullptr;NV_ENCODE_API_FUNCTION_LIST api{};void* enc=nullptr;NV_ENC_OUTPUT_PTR bitstream=nullptr;HANDLE event=nullptr,eos=nullptr;bool eventRegistered=false,eosRegistered=false,locked=false,abandoned=false;
- Sock tcp;NativePollWait pollWait;std::vector<char> packet;Clock::time_point deadline{},started{};LONG64 lastSeq=0;uint64_t sent=0,skipped=0,bytes=0;struct Stats{double total=0;uint64_t n=0;std::deque<double> recent;void push(double v){total+=v;++n;recent.push_back(v);if(recent.size()>600)recent.pop_front();}double mean()const{return n?total/n:0;}double p95()const{if(recent.empty())return 0;auto v=std::vector<double>(recent.begin(),recent.end());std::sort(v.begin(),v.end());return v[std::min(v.size()-1,v.size()*95/100)];}} lag,age;vrfusion_native::EpochPolicy epochs;vrfusion_telemetry::FrameCorrelator frameTelemetry;vrfusion_telemetry::SceneStageWindow sceneStages;LARGE_INTEGER qpf{};
+ Sock tcp;NativePollWait pollWait;std::vector<char> packet;Clock::time_point deadline{},started{};LONG64 lastSeq=0;uint64_t sent=0,skipped=0,bytes=0;struct Stats{double total=0;uint64_t n=0;std::deque<double> recent;void push(double v){total+=v;++n;recent.push_back(v);if(recent.size()>600)recent.pop_front();}double mean()const{return n?total/n:0;}double p95()const{if(recent.empty())return 0;auto v=std::vector<double>(recent.begin(),recent.end());std::sort(v.begin(),v.end());return v[std::min(v.size()-1,v.size()*95/100)];}} lag,age;vrfusion_native::EpochPolicy epochs;vrfusion_telemetry::FrameCorrelator frameTelemetry;vrfusion_telemetry::SceneStageWindow sceneStages;vrfusion_native::SceneAgeDrops ageDrops;uint64_t ageDropSeq=0;LARGE_INTEGER qpf{};
 #ifdef VRFUSION_TEST_RECONFIGURE
  // Test-only state: never included in the shipped consumer or launcher path.
  NV_ENC_CONFIG testCfg{};NV_ENC_INITIALIZE_PARAMS testInit{};LONG64 testEpoch=0;
@@ -432,7 +432,7 @@ struct Consumer{
   if(l4Source)req(claimed,"L4 atlas not claimed");
   else{req(Load32(&st->status)==kReady,"producer no longer READY");req(InterlockedCompareExchange(&st->consumerPid,static_cast<LONG>(pid),0)==0,"reader claim failed");claimed=true;}
   heartbeat();
-  const auto until=Clock::now()+std::chrono::seconds(3);while(Clock::now()<until){guard(false);if(l4Source?l4Source->Alive(true):Load32(&st->status)==kActive){epoch=currentEpoch();req(epoch!=0,"invalid active epoch");active=true;frameTelemetry.BindGeneration(gen);sceneStages.Bind(gen,static_cast<uint64_t>(epoch));started=Clock::now();if(a.seconds)deadline=started+std::chrono::seconds(a.seconds);std::cout<<"GPU_NATIVE_ACTIVE generation="<<std::hex<<gen<<std::dec<<" producer="<<producer<<" epoch="<<epoch<<" codec="<<(a.codec==L"h264"?"h264":"hevc")<<"\n"<<std::flush;return;}std::this_thread::sleep_for(std::chrono::milliseconds(2));}throw std::runtime_error("producer didn't activate");}
+  const auto until=Clock::now()+std::chrono::seconds(3);while(Clock::now()<until){guard(false);if(l4Source?l4Source->Alive(true):Load32(&st->status)==kActive){epoch=currentEpoch();req(epoch!=0,"invalid active epoch");active=true;frameTelemetry.BindGeneration(gen);sceneStages.Bind(gen,static_cast<uint64_t>(epoch));ageDrops.SetEpoch(static_cast<uint64_t>(epoch));started=Clock::now();if(a.seconds)deadline=started+std::chrono::seconds(a.seconds);std::cout<<"GPU_NATIVE_ACTIVE generation="<<std::hex<<gen<<std::dec<<" producer="<<producer<<" epoch="<<epoch<<" codec="<<(a.codec==L"h264"?"h264":"hevc")<<"\n"<<std::flush;return;}std::this_thread::sleep_for(std::chrono::milliseconds(2));}throw std::runtime_error("producer didn't activate");}
  void release(SlotIn& sl){if(sl.held){
   checkPowerFence();
   // A successful wait/encode is not permission to return a removed device's key.
@@ -448,8 +448,9 @@ struct Consumer{
       const vrfusion::l4::Receipt& receipt,const vrfusion::l4::Expected& expected){
     checkPowerFence();
     const auto now=ticks();
-    if(discard||receipt.sequence<=static_cast<uint64_t>(lastSeq)||receipt.qpc>static_cast<uint64_t>(now)||
-       qpf.QuadPart<=0||(now-static_cast<LONG64>(receipt.qpc))*1000.0/qpf.QuadPart>100){++skipped;return true;}
+    if(discard||receipt.sequence<=static_cast<uint64_t>(lastSeq)){++skipped;return true;}
+    if(now<=0||receipt.qpc>static_cast<uint64_t>(now)||vrfusion_native::ClassifySourceAge(static_cast<LONG64>(receipt.qpc),now,qpf.QuadPart)!=vrfusion_native::FrameAge::Fresh){
+       ageDrops.Note(receipt.epoch,false);++skipped;return true;}
     if(!l4Converter->ConvertHeld(ctx.Get(),atlas,receipt,expected,GetTickCount64(),slot.converted))return false;
     slot.seq=static_cast<LONG64>(receipt.sequence);slot.epoch=static_cast<LONG64>(receipt.epoch);
     slot.qpc=static_cast<LONG64>(receipt.qpc);converted=true;return true;
@@ -462,9 +463,11 @@ struct Consumer{
  int latest(bool discard=false){guard(true);if(l4Source)return latestL4(discard);int best=-1;for(uint32_t i=0;i<kSlots;i++){auto& sl=slots[i];req(!sl.held&&!sl.inFlight,"unexpected held slot");HRESULT r=sl.key->AcquireSync(1,0);if(r==WAIT_TIMEOUT)continue;if(r!=S_OK){abandoned=true;hrFailure(r,"keyed consumer acquire failed");}sl.held=true;checkPowerFence();auto& m=st->slots[i];sl.seq=Load64(&m.seq);sl.epoch=Load64(&m.epoch);sl.qpc=Load64(&m.frameQpc);
    if(sl.epoch!=epoch||sl.seq<=lastSeq||sl.qpc<=0){release(sl);++skipped;continue;}if(best>=0){if(sl.seq<=slots[best].seq){release(sl);++skipped;continue;}release(slots[best]);++skipped;}best=static_cast<int>(i);}
   return best;}
- bool send(const char* p,size_t n,LONG64 auEpoch){
+ bool send(const char* p,size_t n,LONG64 auEpoch,LONG64 frameQpc){
 #ifdef VRFUSION_H2_SELECTED_ADB
-  if(selectedSender){guard(true);req(Load64(&st->epoch)==auEpoch,"H2 source epoch retired");return selectedSender->SendAu(reinterpret_cast<const uint8_t*>(p),n);}
+  if(selectedSender){guard(true);req(Load64(&st->epoch)==auEpoch,"H2 source epoch retired");
+   if(vrfusion_native::ClassifySourceAge(frameQpc,ticks(),qpf.QuadPart)!=vrfusion_native::FrameAge::Fresh){ageDrops.Note(static_cast<uint64_t>(auEpoch),true);return false;}
+   return selectedSender->SendAu(reinterpret_cast<const uint8_t*>(p),n);}
 #endif
   // One absolute budget for the entire AU, not a fresh 500 ms per chunk.
   // A partial AU is never resumed on the same connection after a timeout.
@@ -479,6 +482,9 @@ struct Consumer{
      throw TransportFailure("TCP send failed/timeout","send",WSAGetLastError());
     tcp.sendTimeoutMs=remaining;
    }
+   // Do not start a stale AU after guard or socket-option work consumed its
+   // budget. After any byte enters TCP, finish or fail the original transport.
+   if(!began&&vrfusion_native::ClassifySourceAge(frameQpc,ticks(),qpf.QuadPart)!=vrfusion_native::FrameAge::Fresh){ageDrops.Note(static_cast<uint64_t>(auEpoch),true);return false;}
    int got=::send(tcp.s,p,static_cast<int>(std::min(n,size_t(65536))),0);if(got<=0)throw TransportFailure("TCP send failed/timeout",got==0?"closed":"send",got==0?0:WSAGetLastError());began=true;p+=got;n-=static_cast<size_t>(got);}
   // Already handed to TCP before this check; cannot retract in-flight bytes.
   return true;
@@ -496,8 +502,8 @@ struct Consumer{
  bool encode(SlotIn& sl){
   guard(true);const LONG64 auEpoch=sl.epoch;
   if(currentEpoch()!=auEpoch){lastSeq=sl.seq;release(sl);++skipped;return false;}
-  const auto capture=Clock::now();const auto tickNow=ticks();req(sl.qpc<=tickNow&&qpf.QuadPart>0,"invalid source timestamp");const double sourceAge=(tickNow-sl.qpc)*1000.0/qpf.QuadPart;
-  if(sourceAge>100){release(sl);++skipped;lastSeq=sl.seq;return false;}
+  const auto capture=Clock::now();const auto tickNow=ticks();const auto sourceState=vrfusion_native::ClassifySourceAge(sl.qpc,tickNow,qpf.QuadPart);req(sourceState!=vrfusion_native::FrameAge::Invalid,"invalid source timestamp");const double sourceAge=(tickNow-sl.qpc)*1000.0/qpf.QuadPart;
+  if(sourceState==vrfusion_native::FrameAge::Expired){ageDrops.Note(static_cast<uint64_t>(auEpoch),false);release(sl);++skipped;lastSeq=sl.seq;return false;}
   const bool forceIdr=epochs.NeedsIdr(static_cast<uint64_t>(auEpoch));
   vrfusion_native::hdr10plus::Payload dynamicPayload{};
   if(dynamicAnalysis)dynamicAnalysis->Dispatch(ctx.Get(),sl.sourceView.Get(),static_cast<uint64_t>(sl.seq));
@@ -562,8 +568,9 @@ struct Consumer{
   if(doviRpu)vrfusion_native::DoviRpu::Append(packet,rpu,forceIdr);
   checkPowerFence();
   check(api.nvEncUnlockBitstream(enc,bitstream),"unlock output");locked=false;check(api.nvEncUnmapInputResource(enc,sl.mapped),"unmap frame");sl.mapped=nullptr;release(sl);lastSeq=sl.seq;
-  guard(true);if(stale||currentEpoch()!=auEpoch||sourceAge+ms(Clock::now()-capture)>100){epochs.DiscardEncoded();++skipped;return false;}
-  if(!send(packet.data(),packet.size(),auEpoch)){epochs.DiscardEncoded();++skipped;return false;}
+  guard(true);if(stale||currentEpoch()!=auEpoch){epochs.DiscardEncoded();++skipped;return false;}
+  if(vrfusion_native::ClassifySourceAge(sl.qpc,ticks(),qpf.QuadPart)!=vrfusion_native::FrameAge::Fresh){ageDrops.Note(static_cast<uint64_t>(auEpoch),true);epochs.DiscardEncoded();++skipped;return false;}
+  if(!send(packet.data(),packet.size(),auEpoch,sl.qpc)){epochs.DiscardEncoded();++skipped;return false;}
 #ifdef VRFUSION_TEST_RECONFIGURE
   if(testPending){req(forceIdr&&auEpoch==testEpoch&&Load64(&st->epoch)==testEpoch,"test reconfigure first AU not current IDR");testPending=false;
    std::cout<<"GPU_NATIVE_TEST_RECONFIGURED epoch="<<auEpoch<<" before="<<testBefore<<" bitrate="<<a.bitrate<<" idr=1\n"<<std::flush;}
@@ -637,7 +644,7 @@ struct Consumer{
   testEpoch=epoch;
 #endif
   auto next=Clock::now();auto lastFresh=next;auto reportAt=next;const auto interval=std::chrono::nanoseconds(static_cast<int64_t>(std::llround(1e9/a.fps)));uint64_t sceneWindow=0;
-  try{while(true){guard(true);auto now=Clock::now();const LONG64 e=currentEpoch();req(e>0,"invalid epoch");if(e!=epoch){epoch=e;sceneStages.SetEpoch(static_cast<uint64_t>(e));lastFresh=next=now;sceneWindow=0;reportAt=now;std::cout<<"GPU_NATIVE_EPOCH epoch="<<epoch<<" black="<<(epoch&1)<<"\n"<<std::flush;}
+  try{while(true){guard(true);auto now=Clock::now();const LONG64 e=currentEpoch();req(e>0,"invalid epoch");if(e!=epoch){epoch=e;sceneStages.SetEpoch(static_cast<uint64_t>(e));ageDrops.SetEpoch(static_cast<uint64_t>(e));lastFresh=next=now;sceneWindow=0;reportAt=now;std::cout<<"GPU_NATIVE_EPOCH epoch="<<epoch<<" black="<<(epoch&1)<<"\n"<<std::flush;}
     // Odd epochs contain GPU black from the producer at 10 fps; do not artificially sleep before clearing the screen.
     if((epoch&1)==0&&a.fps<120.0&&now<next){
       // A low-rate reader must still return ready slots so the 120-Hz producer
@@ -659,7 +666,7 @@ struct Consumer{
     int i=latest();if(i<0){if(now-lastFresh>std::chrono::milliseconds(1000))throw std::runtime_error("no fresh GPU frame for 1000 ms");pollWait.OneMs();}
     else{const bool scene=(slots[i].epoch&1)==0;const bool encoded=encode(slots[i]);if(encoded){lastFresh=now;if(scene&&currentEpoch()==epoch)++sceneWindow;}else if(now-lastFresh>std::chrono::milliseconds(1000))throw std::runtime_error("only stale GPU frames for 1000 ms");
       if(encoded&&(epoch&1)==0&&a.fps<120.0){next+=interval;if(next<=now)next=now+interval;}}
-    const auto reportNow=Clock::now();if(reportNow-reportAt>=std::chrono::seconds(1)){double sceneFps=(epoch&1)?0.0:sceneWindow/std::chrono::duration<double>(reportNow-reportAt).count();std::cout<<"GPU_NATIVE_PROGRESS frames="<<sent<<" fps="<<sceneFps<<" skipped="<<skipped<<" ringDrops="<<ringDrops()<<" black="<<(epoch&1)<<"\n"<<std::flush;reportVramAdvisory();const auto stage=sceneStages.Drain();if(stage.count&&!(epoch&1)&&stage.epoch==static_cast<uint64_t>(epoch)&&currentEpoch()==epoch){std::cout<<"GPU_NATIVE_STAGE_V1 "<<std::hex<<stage.generation<<std::dec<<" "<<stage.epoch<<" "<<stage.seq<<" "<<stage.count<<" "<<GetTickCount64()<<" "<<stage.src<<" "<<stage.enc<<" "<<stage.snd<<" "<<stage.total<<"\n"<<std::flush;}reportAt=reportNow;sceneWindow=0;}
+    const auto reportNow=Clock::now();if(reportNow-reportAt>=std::chrono::seconds(1)){double sceneFps=(epoch&1)?0.0:sceneWindow/std::chrono::duration<double>(reportNow-reportAt).count();std::cout<<"GPU_NATIVE_PROGRESS frames="<<sent<<" fps="<<sceneFps<<" skipped="<<skipped<<" ringDrops="<<ringDrops()<<" black="<<(epoch&1)<<"\n"<<std::flush;reportVramAdvisory();if(!(epoch&1)&&currentEpoch()==epoch&&ageDrops.epoch==static_cast<uint64_t>(epoch)){std::cout<<"GPU_NATIVE_AGE_DROPS_V1 "<<std::hex<<gen<<std::dec<<" "<<epoch<<" "<<++ageDropSeq<<" "<<GetTickCount64()<<" "<<ageDrops.beforeEncode<<" "<<ageDrops.beforeSend<<" END_DROPS\n"<<std::flush;}const auto stage=sceneStages.Drain();if(stage.count&&!(epoch&1)&&stage.epoch==static_cast<uint64_t>(epoch)&&currentEpoch()==epoch){std::cout<<"GPU_NATIVE_STAGE_V1 "<<std::hex<<stage.generation<<std::dec<<" "<<stage.epoch<<" "<<stage.seq<<" "<<stage.count<<" "<<GetTickCount64()<<" "<<stage.src<<" "<<stage.enc<<" "<<stage.snd<<" "<<stage.total<<"\n"<<std::flush;}reportAt=reportNow;sceneWindow=0;}
    }}catch(const Stop&){ }
   const double elapsed=std::chrono::duration<double>(Clock::now()-started).count();
   const double fps=elapsed>0.0?sent/elapsed:0.0;
