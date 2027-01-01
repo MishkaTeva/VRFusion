@@ -869,6 +869,9 @@ final class VideoWorker extends VideoSession {
             return id;
         }
         @Override public long presentationTimeUs() { return info.presentationTimeUs; }
+        @Override public boolean presentationFresh(long pts) {
+            return LocalVideoAge.fresh(pts,System.nanoTime()/1000L);
+        }
         @Override public boolean displayable() {
             return (info.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0;
         }
@@ -924,6 +927,9 @@ final class VideoWorker extends VideoSession {
             return currentPeerId() != 0L && surface.isValid() && (auRecovery == null || !auRecovery.awaiting());
         }
         @Override public boolean releaseOutput(int id, boolean render) {
+            return releaseSelected(id,render,0,false)==DecodedOutputDrain.ReleaseResult.RENDERED;
+        }
+        @Override public DecodedOutputDrain.ReleaseResult releaseSelected(int id,boolean render,long pts,boolean enforceAge) {
             // Only inspect the selected output before its buffer is released. One
             // inexpensive metadata query per 120 rendered outputs; never touch pixels.
             render = render && !stopped() && canRender();
@@ -951,6 +957,10 @@ final class VideoWorker extends VideoSession {
             // Native metadata may have blocked whilst Stop or peer retirement won.
             // Release every acquired buffer, but never start another stale render.
             render = render && !stopped() && canRender() && !stopped();
+            // The chosen PTS is immutable; metadata work can consume the age
+            // budget. The first valid Surface submission keeps its startup fence.
+            boolean expired=render&&enforceAge&&!presentationFresh(pts);
+            render=render&&!expired;
             boolean submittedGeometry=false;
             try{
                 codec.releaseOutputBuffer(id, render);
@@ -959,7 +969,8 @@ final class VideoWorker extends VideoSession {
                 if(geometryProbe!=null)geometry.complete(geometryProbe,SystemClock.elapsedRealtime(),
                         submittedGeometry&&currentGeometry(geometry)?size:null);
             }
-            return render;
+            return expired?DecodedOutputDrain.ReleaseResult.EXPIRED:render?
+                    DecodedOutputDrain.ReleaseResult.RENDERED:DecodedOutputDrain.ReleaseResult.DROPPED;
         }
 
         private void probeHdrOutput(int id) {

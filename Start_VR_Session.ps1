@@ -565,7 +565,8 @@ function Start-PcAudioBridge([string]$Helper,[string]$Address,[string]$Playback,
         if ($ackRead.GetAwaiter().GetResult() -ne 1 -or $ack[0] -ne 1) { throw 'Audio lease pipe acknowledgement missing.' }
         return @{Process=$proc;StopFile=$stop;Heartbeat=$heartbeat;Out=$proc.StandardOutput.ReadLineAsync();
             Err=$proc.StandardError.ReadLineAsync();Active=$false;LastError=$null;CaptureClockEvidence=$CaptureClockEvidence;RenderClockEvidence=$RenderClockEvidence;
-            CaptureClockUiEnabled=($CaptureClockEvidence -and [bool]$script:uiDiagnosticNonce);CaptureClockUiRetired=$false}
+            CaptureClockUiEnabled=($CaptureClockEvidence -and [bool]$script:uiDiagnosticNonce);CaptureClockUiRetired=$false;
+            AgeUiEnabled=[bool]$script:uiDiagnosticNonce;AgeUiConnected=$false;AgeUiRetired=$false}
     } catch {
         try { if ($proc) { Stop-OwnedProcess $proc } } finally { if ($heartbeat) { $heartbeat.Dispose() } }
         if ([IO.File]::Exists($stop)) { [IO.File]::Delete($stop) }
@@ -654,20 +655,55 @@ function Write-CaptureClockUiReport($Audio,[string]$Stream,[string]$Line) {
     } catch { Clear-CaptureClockUiReport $Audio }
 }
 
+# Per owned helper, count-only local application queue expiry. No audio data,
+# endpoint identifiers, control messages or physical latency inference.
+function Get-AudioAgeFields([string]$Line) {
+    if (!$Line -or $Line.Length -gt 120 -or !($Line -cmatch '\AVRAUDIO_AGE_V1 ([1-9][0-9]{0,19}) (0|[1-9][0-9]{0,19}) (0|[1-9][0-9]{0,19}) 1 END_AGE\z')) { return }
+    foreach($index in 1..3) {
+        [uint64]$value=0
+        if (![uint64]::TryParse($Matches[$index],[Globalization.NumberStyles]::None,[Globalization.CultureInfo]::InvariantCulture,[ref]$value)) { return }
+    }
+    return "$($Matches[1]) $($Matches[2]) $($Matches[3]) END_AGE"
+}
+function Clear-AudioAgeUiReport($Audio) {
+    if (!$Audio -or !$Audio['AgeUiEnabled'] -or $Audio['AgeUiRetired']) { return }
+    $Audio['AgeUiRetired']=$true
+    try {
+        [Console]::WriteLine()
+        [Console]::WriteLine("VRFUSION_AUDIO_AGE_CLEAR_V1 $script:uiDiagnosticNonce")
+    } catch { }
+}
+function Write-AudioAgeUiReport($Audio,[string]$Stream,[string]$Line) {
+    if (!$Audio['AgeUiEnabled'] -or $Audio['AgeUiRetired']) { return }
+    try {
+        $fields=Get-AudioAgeFields $Line
+        if ($Stream -cne 'Out' -or !$fields -or !$Audio['AgeUiConnected'] -or
+            $Audio.Process.HasExited -or (Test-Cancelled)) { Clear-AudioAgeUiReport $Audio; return }
+        $next=$Audio['Out']
+        if ($next -and $next.IsCompleted -and $null -eq $next.GetAwaiter().GetResult()) {
+            Clear-AudioAgeUiReport $Audio; return
+        }
+        [Console]::WriteLine()
+        [Console]::WriteLine("VRFUSION_AUDIO_AGE_V1 $script:uiDiagnosticNonce $fields")
+    } catch { Clear-AudioAgeUiReport $Audio }
+}
+
 function Update-PcAudioBridge($Audio) {
     if (!$Audio) { return }
-    if ($script:sessionPowerCleanup -or (Test-Cancelled)) { Clear-CaptureClockUiReport $Audio; return }
+    if ($script:sessionPowerCleanup -or (Test-Cancelled)) { Clear-CaptureClockUiReport $Audio; if($Audio['AgeUiEnabled']){Clear-AudioAgeUiReport $Audio}; return }
     try {
     Assert-SessionPowerLifetime
     foreach($stream in @('Out','Err')) {
         if (!$Audio[$stream] -or !$Audio[$stream].IsCompleted) { continue }
         $line=$Audio[$stream].GetAwaiter().GetResult()
         if ($null -eq $line) {
-            if ($stream -eq 'Out') { Clear-CaptureClockUiReport $Audio }
+            if ($stream -eq 'Out') { Clear-CaptureClockUiReport $Audio; if($Audio['AgeUiEnabled']){Clear-AudioAgeUiReport $Audio} }
             $Audio[$stream]=$null; continue
         }
         $Audio[$stream]=if($stream -eq 'Out'){$Audio.Process.StandardOutput.ReadLineAsync()}else{$Audio.Process.StandardError.ReadLineAsync()}
-        if ($line.IndexOf('VRAUDIO_CAPTURE_CLOCK_TIMED_',[StringComparison]::Ordinal) -ge 0 -or
+        if ($line.IndexOf('VRAUDIO_AGE_',[StringComparison]::Ordinal) -ge 0 -or $line.IndexOf('VRFUSION_AUDIO_AGE_',[StringComparison]::Ordinal) -ge 0) {
+            if($Audio['AgeUiEnabled']){Write-AudioAgeUiReport $Audio $stream $line}
+        } elseif ($line.IndexOf('VRAUDIO_CAPTURE_CLOCK_TIMED_',[StringComparison]::Ordinal) -ge 0 -or
             $line.IndexOf('VRFUSION_AUDIO_CLOCK_',[StringComparison]::Ordinal) -ge 0) {
             # Reserve both namespaces against arbitrary child output. A
             # timed native stdout line alone may become our outer report.
@@ -675,6 +711,7 @@ function Update-PcAudioBridge($Audio) {
             if ($line.StartsWith('VRAUDIO_FAILED:',[StringComparison]::Ordinal)) { $Audio.LastError='VRAUDIO_FAILED: unclassified audio diagnostic output' }
         } elseif ($line -cmatch '^VRAUDIO_CONNECTED desired_playback=[01] desired_mic=[01] mic_route=(none|explicit-render)$') {
             $Audio.Active=$true
+            if($stream -ceq 'Out' -and $Audio['AgeUiEnabled']){$Audio['AgeUiConnected']=$true}
             Write-Host "Audio transport authenticated. $line"
         } elseif ($line -cmatch '^VRAUDIO_STATUS playback_actual=[01] mic_actual=[01] mic_channels=[012] tx_frames=[0-9]+ rx_frames=[0-9]+ dropped=[0-9]+ mic_route=(none|explicit-render)$') {
             Write-Host $line
@@ -684,18 +721,20 @@ function Update-PcAudioBridge($Audio) {
             Write-Host $line
         } elseif ($line.StartsWith('VRAUDIO_FAILED:',[StringComparison]::Ordinal)) {
             Clear-CaptureClockUiReport $Audio
+            if($Audio['AgeUiEnabled']){Clear-AudioAgeUiReport $Audio}
             $Audio.LastError=$line
         }
     }
     if ($Audio.Process.HasExited) { throw "Requested audio bridge stopped ($($Audio.Process.ExitCode)). $($Audio.LastError) No automatic audio restart." }
     Assert-SessionPowerLifetime
     [void]$Audio.Heartbeat.Set()
-    } catch { Clear-CaptureClockUiReport $Audio; throw }
+    } catch { Clear-CaptureClockUiReport $Audio; if($Audio['AgeUiEnabled']){Clear-AudioAgeUiReport $Audio}; throw }
 }
 
 function Stop-PcAudioBridge($Audio) {
     if (!$Audio) { return }
     Clear-CaptureClockUiReport $Audio
+    if($Audio['AgeUiEnabled']){Clear-AudioAgeUiReport $Audio}
     $failure=$null
     try {
         if (!$Audio.Process.HasExited) {

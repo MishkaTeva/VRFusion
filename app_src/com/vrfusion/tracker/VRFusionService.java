@@ -378,6 +378,13 @@ public class VRFusionService extends Service implements SensorEventListener {
         return s!=null&&activeService==s&&s.isRunning&&audio!=null?audio.beginPlaybackDiagnostic():null;
     }
 
+    /** Local settings-only count snapshot; no listener, route or permission mutation. */
+    static AudioWire.AgeDrops.Snapshot localAudioAgeDrops(){
+        VRFusionService s=activeService;
+        AudioDuplex audio=s==null?null:s.audioDuplex;
+        return s!=null&&s.ownsPlaybackDiagnostic(audio)&&audio!=null?audio.localAgeDrops():null;
+    }
+
     /** Display actual local streaming state, not the last requested toggle. */
     public static boolean isMicActive() {
         VRFusionService service = activeService;

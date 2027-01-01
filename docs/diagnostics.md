@@ -2123,3 +2123,54 @@ echoes the tuple. The older V1 command remains available to older tools but the
 new viewer does not fall back to it. This is local scope evidence, not a
 physical or cryptographic ownership proof; it never renews the freeze or
 applies settings.
+
+
+### Local Windows native CI preflight
+
+Run from an x64 Visual Studio Developer Command Prompt or Developer PowerShell:
+
+    python -B tools/diagnostics/native_preflight.py --group quick
+    python -B tools/diagnostics/native_preflight.py --group all
+
+The quick group checks the KVRI parser and downscale consumer session contracts.
+The full group shares the Windows CI native and initial deterministic fixture
+catalog: 51 CPU-only runs, two GPU-dependent fixtures link-only. It does not
+launch SteamVR, connect physical devices or install anything. These are not
+the entire CI workflow or a Linux/compiler parity claim. Outputs are isolated
+under build/native-preflight-*; for a custom location use a new directory via
+--output-dir. Tests run sequentially with /W4 /WX, bounded compile/run time,
+and stop on the first failure. No workflow shell code is interpreted locally.
+
+Native stale-frame totals remain cumulative per scene. The PC interface also
+shows a recent pair of drop counts only between adjacent, fresh reports from
+the same active scene, with the observed interval duration. A gap, first
+report, retired scene, expired observation or clock fault cannot produce a
+recent count. The sanitized snapshot includes only those counts and interval,
+never a source identity or absolute time. These observations are local
+advice, not proof of network loss or a request to change settings.
+
+The Android local audio settings show count-only age discard events for the
+currently connected audio session. Playback counts discarded packets or
+unwritten remainders; microphone counts expired partial/full capture blocks
+or queued blocks before wire write. Empty reads, queue overflow and ordinary
+mute/revoke are not counted as age discards. Counts saturate, reset on a new
+connection, are not sent in STAT or VRA1, and are not acoustic delay, packet
+loss, microphone activity proof or a hardware underrun measurement.
+
+The PC audio card can display expired stereo queue frames for the owned
+bridge (send/render). The native count-only report is forwarded only from
+the authenticated helper stdout under this launch's ephemeral correlation.
+Unknown, inexact, missing, expired, malformed or retired reports are not
+shown; no PCM, endpoint identities or source timestamps enter the UI.
+These are PC application-queue discards, not a network loss or sound delay
+measurement.
+
+After the first successful Surface submission, Android rejects decoder
+outputs with local input PTS age of 100 ms or more (or invalid/future
+local clock). The legacy adapter rechecks the exact chosen PTS after
+metadata work before Surface release; startup is exempt to preserve
+the first visible acknowledgement. H2 coalesces already decoded ready
+outputs to one newest candidate after startup, releases unrendered
+known PTSs without a visible ACK and applies the same local age gate.
+Compressed reference input is unchanged. This measures local decoder
+residence only, not network transit or display latency.

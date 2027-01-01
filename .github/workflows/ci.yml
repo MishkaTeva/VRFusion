@@ -156,31 +156,8 @@ jobs:
       shell: cmd
       run: |
         for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do call "%%i\VC\Auxiliary\Build\vcvars64.bat"
-        cl /nologo /W4 /WX /EHsc /std:c++17 /Fo"%RUNNER_TEMP%\native-stream-policy.obj" /Fe"%RUNNER_TEMP%\native-stream-policy.exe" tools\native_nvenc\test_stream_policy.cpp || exit /b 1
-        "%RUNNER_TEMP%\native-stream-policy.exe"
-        if errorlevel 1 exit /b 1
-        cl /nologo /W4 /WX /EHsc /std:c++17 /Fo"%RUNNER_TEMP%\hdr10plus-metadata.obj" /Fe"%RUNNER_TEMP%\hdr10plus-metadata.exe" tools\native_nvenc\test_hdr10plus_metadata.cpp || exit /b 1
-        "%RUNNER_TEMP%\hdr10plus-metadata.exe" || exit /b 1
-        cl /nologo /W4 /WX /O2 /utf-8 /EHsc /std:c++17 /Fo"%RUNNER_TEMP%\sdr-luma-contrast.obj" /Fe"%RUNNER_TEMP%\sdr-luma-contrast.exe" tools\native_nvenc\test_sdr_luma_contrast.cpp || exit /b 1
-        cl /nologo /W4 /WX /O2 /utf-8 /EHsc /std:c++17 /Fo"%RUNNER_TEMP%\sdr-contrast-session.obj" /Fe"%RUNNER_TEMP%\sdr-contrast-session.exe" tools\native_nvenc\test_sdr_contrast_session.cpp || exit /b 1
-        "%RUNNER_TEMP%\sdr-contrast-session.exe" || exit /b 1
-        cl /nologo /W4 /WX /O2 /utf-8 /EHsc /std:c++17 /Fo"%RUNNER_TEMP%\gpu-geometry-sidecar.obj" /Fe"%RUNNER_TEMP%\gpu-geometry-sidecar.exe" tests\test_gpu_geometry_sidecar.cpp || exit /b 1
-        "%RUNNER_TEMP%\gpu-geometry-sidecar.exe" || exit /b 1
-        "%RUNNER_TEMP%\sdr-luma-contrast.exe" || exit /b 1
-        cl /nologo /W4 /WX /O2 /utf-8 /EHsc /std:c++17 /Fo"%RUNNER_TEMP%\h264-qp-preview.obj" /Fe"%RUNNER_TEMP%\h264-qp-preview.exe" tools\native_nvenc\test_h264_qp_preview.cpp || exit /b 1
-        "%RUNNER_TEMP%\h264-qp-preview.exe" || exit /b 1
-        cl /nologo /W4 /WX /O2 /utf-8 /EHsc /std:c++17 /Fo"%RUNNER_TEMP%\focus-zoom-gpu.obj" /Fe"%RUNNER_TEMP%\focus-zoom-gpu.exe" tools\native_nvenc\test_focus_zoom_gpu.cpp /link d3d11.lib d3dcompiler.lib || exit /b 1
-        cl /nologo /W4 /WX /O2 /utf-8 /EHsc /std:c++17 /I"driver_vrfusion\src" /I"tools\native_nvenc\third_party" /Fo"%RUNNER_TEMP%\h264-qp-nvenc.obj" /Fe"%RUNNER_TEMP%\h264-qp-nvenc.exe" tools\native_nvenc\test_h264_qp_nvenc.cpp /link d3d11.lib dxgi.lib || exit /b 1
-        cl /nologo /W4 /WX /O2 /utf-8 /EHsc /std:c++17 /Fo"%RUNNER_TEMP%\sdr-pip-color-preview.obj" /Fe"%RUNNER_TEMP%\sdr-pip-color-preview.exe" tools\native_nvenc\test_sdr_pip_color_preview.cpp || exit /b 1
-        "%RUNNER_TEMP%\sdr-pip-color-preview.exe" || exit /b 1
-        cl /nologo /W4 /WX /O2 /utf-8 /EHsc /std:c++17 /I"tools\native_nvenc" /Fo"%RUNNER_TEMP%\dovi-bridge.obj" /Fe"%RUNNER_TEMP%\dovi-bridge.exe" tools\native_nvenc\test_dovi_bridge.cpp || exit /b 1
-        "%RUNNER_TEMP%\dovi-bridge.exe" || exit /b 1
-        cl /nologo /W4 /WX /O2 /utf-8 /EHsc /std:c++17 /I"driver_vrfusion\src" /Fo"%RUNNER_TEMP%\mapping-wait.obj" /Fe:"%RUNNER_TEMP%\mapping-wait.exe" tools\native_nvenc\test_mapping_wait.cpp || exit /b 1
-        "%RUNNER_TEMP%\mapping-wait.exe" || exit /b 1
-        cl /nologo /W4 /WX /DNDEBUG /O2 /utf-8 /EHsc /std:c++17 /I"driver_vrfusion\src" /I"tools\native_nvenc\third_party" /Fo"%RUNNER_TEMP%\consumer-network.obj" /Fe:"%RUNNER_TEMP%\consumer-network.exe" tools\native_nvenc\test_consumer_network.cpp /link d3d11.lib dxgi.lib ws2_32.lib || exit /b 1
-        "%RUNNER_TEMP%\consumer-network.exe" || exit /b 1
-        cl /nologo /W4 /WX /DNDEBUG /O2 /utf-8 /EHsc /std:c++17 /I"driver_vrfusion\src" /I"tools\native_nvenc\third_party" /Fo"%RUNNER_TEMP%\downscale-session.obj" /Fe:"%RUNNER_TEMP%\downscale-session.exe" tools\native_nvenc\test_stereo_downscale_session.cpp /link d3d11.lib dxgi.lib ws2_32.lib || exit /b 1
-        "%RUNNER_TEMP%\downscale-session.exe" || exit /b 1
+        python -B tests/test_native_preflight.py || exit /b 1
+        python -B tools/diagnostics/native_preflight.py --group native --output-dir "%RUNNER_TEMP%\native-preflight-native" || exit /b 1
 
     - name: Test Windows audio transport and dedicated headset endpoint policy without live audio
       timeout-minutes: 5
@@ -200,51 +177,7 @@ jobs:
       run: |
         for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do call "%%i\VC\Auxiliary\Build\vcvars64.bat"
         where cl.exe >nul || exit /b 1
-        for %%T in (
-          tests\test_vra1_parser_properties.cpp
-          tests\test_kvri_parser_properties.cpp
-          tests\test_coordinate_frames.cpp
-          tests\test_neck_offset_fit.cpp
-          tests\test_stick_calibration.cpp
-          tests\test_kinect_body_selection.cpp
-          tests\test_kinect_sensor_selection.cpp
-          tests\test_kinect_silhouette.cpp
-          tests\test_kinect_heading_arrow.cpp
-          tests\test_physical_yaw_turn_preview.cpp
-          tests\test_primary_handoff.cpp
-          tests\test_menu_owner_lease.cpp
-          tests\test_gamepad_input_owner.cpp
-          tests\test_pad_route.cpp
-          tests\test_input_publish_retry.cpp
-          tools\diagnostics\test_usb_topology_evidence.cpp
-          tools\pc_audio\test_audio_soft_ramp.cpp
-          tools\pc_audio\test_audio_drift_advisor.cpp
-          tools\pc_audio\test_fractional_playback_resampler.cpp
-          tools\pc_audio\test_audio_clock_evidence.cpp
-          tools\native_nvenc\test_vram_budget_guard.cpp
-          tests\test_stereo_downscale_plan.cpp
-          tools\native_nvenc\test_h2_decoder_ack.cpp
-          tools\native_nvenc\test_h2_wire.cpp
-          tools\native_nvenc\test_h2_au_frame.cpp
-          tools\native_nvenc\test_h2_sender_session.cpp
-          tools\native_nvenc\test_h2_preview_pipe.cpp
-          tests\test_vsync_phase_advisor.cpp
-          tests\test_phone_mount_alignment.cpp
-          tests\test_focus_zoom_preview.cpp
-          tests\test_reading_lock_preview.cpp
-          tests\test_depth_hand_gesture_preview.cpp
-          tests\test_lens_calibration_preview.cpp
-          tests\test_rotational_timewarp_preview.cpp
-          tests\test_kinect_beam_azimuth_preview.cpp
-          tools\pc_audio\test_kinect_capture_route_preview.cpp
-          tests\test_scanout_skew_preview.cpp
-          tests\test_planar_marker_pose_preview.cpp
-          tests\test_hybrid_position_preview.cpp
-          tools\diagnostics\test_adaptive_arbiter.cpp
-        ) do (
-          cl /nologo /W4 /WX /O2 /utf-8 /EHsc /std:c++17 /Fo"%RUNNER_TEMP%\%%~nT.obj" /Fe"%RUNNER_TEMP%\%%~nT.exe" "%%T" || exit /b 1
-          "%RUNNER_TEMP%\%%~nT.exe" || exit /b 1
-        )
+        python -B tools/diagnostics/native_preflight.py --group deterministic --output-dir "%RUNNER_TEMP%\native-preflight-deterministic" || exit /b 1
         cl /nologo /W4 /WX /O2 /utf-8 /EHsc /std:c++17 /Fo"%RUNNER_TEMP%\phone_mount_alignment_cli.obj" /Fe"%RUNNER_TEMP%\phone_mount_alignment_cli.exe" tools\diagnostics\phone_mount_alignment_cli.cpp || exit /b 1
         "%RUNNER_TEMP%\phone_mount_alignment_cli.exe" --synthetic || exit /b 1
         cl /nologo /W4 /WX /O2 /utf-8 /EHsc /std:c++17 /Fo"%RUNNER_TEMP%\lens_calibration_preview_cli.obj" /Fe"%RUNNER_TEMP%\lens_calibration_preview_cli.exe" tools\diagnostics\lens_calibration_preview_cli.cpp || exit /b 1
@@ -687,6 +620,7 @@ jobs:
           app_src/com/vrfusion/tracker/RotationSourceStatus.java \
           app_src/com/vrfusion/tracker/CableTurnEstimate.java \
           app_src/com/vrfusion/tracker/RollInversion.java \
+          app_src/com/vrfusion/tracker/LocalVideoAge.java \
           app_src/com/vrfusion/tracker/DecodedOutputDrain.java \
           app_src/com/vrfusion/tracker/DecoderSurfaceGeometry.java \
           app_src/com/vrfusion/tracker/StereoGeometry.java \
@@ -787,6 +721,7 @@ jobs:
         java -cp "$classes" com.vrfusion.tracker.LocalHandoffStatusTest
         java -cp "$classes" com.vrfusion.tracker.RollInversionTest
         java -cp "$classes" com.vrfusion.tracker.DecodedOutputDrainTest
+        java -cp "$classes" com.vrfusion.tracker.LocalVideoAgeTest
         java -cp "$classes" com.vrfusion.tracker.DecoderSurfaceGeometryTest
         java -cp "$classes" com.vrfusion.tracker.StereoGeometryTest
         java -cp "$classes" com.vrfusion.tracker.PeripheralShadeTest

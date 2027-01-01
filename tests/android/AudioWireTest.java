@@ -130,6 +130,14 @@ public final class AudioWireTest {
 
     public static void main(String[] args)throws Exception {
         micLocalDeadline();
+        AudioWire.AgeDrops drops=new AudioWire.AgeDrops();
+        check(drops.snapshot().playback==0&&drops.snapshot().mic==0,"new connection starts at zero");
+        drops.playback();drops.mic();drops.mic();
+        AudioWire.AgeDrops.Snapshot local=drops.snapshot();
+        drops.playback();
+        check(local.playback==1&&local.mic==2&&drops.snapshot().playback==2,"immutable count-only local snapshot");
+        check(AudioWire.AgeDrops.increment(Long.MAX_VALUE)==Long.MAX_VALUE,"saturating counter");
+        check(new AudioWire.AgeDrops().snapshot().mic==0,"new connection never inherits count");
         playbackIngress();
         playbackOwnership();
         byte[] tone=new byte[1920]; // synthetic stereo PCM impulse pattern, no recorded audio

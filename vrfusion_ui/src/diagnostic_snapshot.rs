@@ -93,7 +93,8 @@ impl Snapshot{
             _=>"null",
         };
         let raw_drops=self.raw_stale_drops.map(|n|format!(",\"raw_stale_scene_drops\":{n}")).unwrap_or_default();
-        let native_drops=self.native_age_drops.map(|d|format!(",\"native_source_age_drops\":{{\"before_encode\":{},\"before_send\":{}}}",d.before_encode,d.before_send)).unwrap_or_default();
+        let native_drops=self.native_age_drops.map(|d|format!(",\"native_source_age_drops\":{{\"before_encode\":{},\"before_send\":{}}}{}",d.before_encode,d.before_send,
+            d.interval.map(|i|format!(",\"native_source_age_recent\":{{\"before_encode\":{},\"before_send\":{},\"interval_ms\":{}}}",i.before_encode,i.before_send,i.duration_ms)).unwrap_or_default())).unwrap_or_default();
         let handoff=match self.exclusive_handoff{
             crate::exclusive_retirement::HandoffView::Idle=>"not_requested",
             crate::exclusive_retirement::HandoffView::Pending=>"pending",
@@ -512,7 +513,11 @@ mod tests{
         let extended_text=Snapshot::capture(Some(&outcome),Some(driver),Some(&stage),extended,Some(RotationSource::Game),now,100).json();
         assert!(extended_text.contains("\"surface_submissions\":8,\"stale_pts_dropped\":2}"));
         assert!(extended_text.contains("\"native_source_age_drops\":{\"before_encode\":3,\"before_send\":4}"));
-        assert!(!text.contains("stale_pts_dropped")&&!extended_text.contains("generation"));
+        assert!(!extended_text.contains("native_source_age_recent"));
+        stage.record("VRFUSION_STAGE_AGE_DROPS_V1 ff 2 2 1100 6 7 END_DROPS",1100);
+        let recent=Snapshot::capture(Some(&outcome),Some(driver),Some(&stage),extended,None,now,1100).json();
+        assert!(recent.contains("\"native_source_age_recent\":{\"before_encode\":3,\"before_send\":3,\"interval_ms\":1000}"));
+        assert!(!text.contains("stale_pts_dropped")&&!recent.contains("generation")&&!recent.contains("timestamp"));
         for forbidden in ["private sentinel","192.0.2.3","serial","token","PHONE_IP","generation","timestamp"]{
             assert!(!text.contains(forbidden));
         }

@@ -50,6 +50,12 @@ final class AudioDuplex implements AutoCloseable {
     boolean matchesToken(String t){return !closed&&token.equals(t);}
     boolean connected(){Connection c=current;return fresh()&&c!=null&&!c.closed;}
     boolean playing(){Connection c=current;return fresh()&&c!=null&&c.isPlaybackActive();}
+    AudioWire.AgeDrops.Snapshot localAgeDrops(){
+        Connection c=current;
+        if(!fresh()||c==null||c.closed||!service.ownsPlaybackDiagnostic(this))return null;
+        AudioWire.AgeDrops.Snapshot snapshot=c.ageDrops.snapshot();
+        return fresh()&&current==c&&!c.closed&&service.ownsPlaybackDiagnostic(this)?snapshot:null;
+    }
     PlaybackDiagnostic beginPlaybackDiagnostic(){Connection c=current;return fresh()&&c!=null?c.beginPlaybackDiagnostic():null;}
     /** A local explicit observation handle, never an audio authorization. */
     final class PlaybackDiagnostic {
@@ -111,6 +117,7 @@ final class AudioDuplex implements AutoCloseable {
         final AudioWire.FrameQueue playback=new AudioWire.FrameQueue(4*AudioWire.MAX_FRAMES); // 40ms at 48kHz
         final ArrayDeque<AudioWire.Packet> mic=new ArrayDeque<>(2);
         final AudioWire.MicSequence micSequence=new AudioWire.MicSequence();
+        final AudioWire.AgeDrops ageDrops=new AudioWire.AgeDrops();
         final ArrayDeque<byte[]> freeMicBuffers=new ArrayDeque<>(3);
         int activeMicBytes;
         final byte[] readHeader=new byte[AudioWire.HEADER], writeHeader=new byte[AudioWire.HEADER];
@@ -315,7 +322,7 @@ final class AudioDuplex implements AutoCloseable {
                     }
                     if(packet.type!=AudioWire.MIC)AudioWire.write(out,packet,writeHeader);
                     else{
-                        try{if(captureAllowed(intent)&&micChannels==packet.channels)micSequence.writeFresh(out,packet,writeHeader,SystemClock.elapsedRealtime());}
+                        try{if(captureAllowed(intent)&&micChannels==packet.channels&&!micSequence.writeFresh(out,packet,writeHeader,SystemClock.elapsedRealtime()))ageDrops.mic();}
                         finally{synchronized(this){recycleMicBuffer(packet.data);}}
                     }
                 }
@@ -417,7 +424,10 @@ final class AudioDuplex implements AutoCloseable {
                         PlaybackDiagnostic d=playbackDiagnostic;if(d!=null&&diagnosticCurrent(d))d.sample.observedQueue(SystemClock.elapsedRealtime(),playback.frames());
                     }
                     if(packet==null)continue; // queue empty is not proof of native underrun
-                    if(!packet.playbackFresh(SystemClock.elapsedRealtime())){fade.reset();playbackFailed();continue;}
+                    if(!packet.playbackFresh(SystemClock.elapsedRealtime())){
+                        if(playbackCurrent(trackEpoch)&&MainActivity.playbackMuteState().allows(muteEpoch))ageDrops.playback();
+                        fade.reset();playbackFailed();continue;
+                    }
                     if(track==null||!playbackCurrent(trackEpoch))continue;
                     muteState=MainActivity.playbackMuteState();
                     // Mute/unmute can happen while waiting. Discard this old
@@ -447,7 +457,10 @@ final class AudioDuplex implements AutoCloseable {
                     }
                     // An observed revoke/mute cannot leave even a completed write's
                     // sequence proof behind. Already-entered native writes are not recalled.
-                    if(offset<packet.data.length&&!packet.playbackFresh(SystemClock.elapsedRealtime()))playbackFailed();
+                    if(offset<packet.data.length&&!packet.playbackFresh(SystemClock.elapsedRealtime())){
+                        if(track!=null&&playbackCurrent(trackEpoch)&&MainActivity.playbackMuteState().allows(muteEpoch))ageDrops.playback();
+                        playbackFailed();
+                    }
                     if(playbackCurrent(trackEpoch)&&MainActivity.playbackMuteState().allows(muteEpoch))fade.finish();
                     else fade.reset(); // also reset on an abandoned partial packet
                 }
@@ -584,11 +597,11 @@ final class AudioDuplex implements AutoCloseable {
                         }
                     }
                     if(!captureAllowed(intent))continue;
-                    if(!fillDeadline.beforeRead(fill,SystemClock.elapsedRealtime())){fill=0;fillDeadline.reset();continue;}
+                    if(!fillDeadline.beforeRead(fill,SystemClock.elapsedRealtime())){if(fill>0)ageDrops.mic();fill=0;fillDeadline.reset();continue;}
                     int read=record.read(buffer,fill,buffer.length-fill,AudioRecord.READ_NON_BLOCKING);
                     if(!captureAllowed(intent))continue;
                     if(read<0){releaseRecord(record);record=null;statusMic(0);failed=true;if(foreground){service.finishAudioMic(AudioDuplex.this);foreground=false;}if(captureOwned){CAPTURE_OWNED.set(false);captureOwned=false;}continue;}
-                    if(!fillDeadline.fresh(SystemClock.elapsedRealtime())){fill=0;fillDeadline.reset();continue;}
+                    if(!fillDeadline.fresh(SystemClock.elapsedRealtime())){if(fill>0||read>0)ageDrops.mic();fill=0;fillDeadline.reset();continue;}
                     if(read==0){Thread.sleep(2);continue;}
                     fill+=read;
                     if(fill==buffer.length){
@@ -600,7 +613,7 @@ final class AudioDuplex implements AutoCloseable {
                                 statusMic(channels);
                                 notifyAll();
                                 queued=true;
-                            }
+                            }else if(captureAllowed(intent)){ageDrops.mic();}
                         }
                         if(queued){
                             buffer=acquireMicBuffer(AudioWire.MAX_FRAMES*channels*2);

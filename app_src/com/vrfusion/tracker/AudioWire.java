@@ -164,6 +164,20 @@ final class AudioWire {
     private static boolean localAudioFresh(long start,long now){
         return start>=0&&now>=start&&now-start<MAX_LOCAL_AUDIO_AGE_MS;
     }
+    /** Local count-only observation; owned by exactly one audio connection.
+     * Each increment represents one age-discarded block or remainder, not bytes,
+     * samples, hardware underruns, remote loss or capture proof. */
+    static final class AgeDrops {
+        static final class Snapshot {
+            final long playback,mic;
+            Snapshot(long playback,long mic){this.playback=playback;this.mic=mic;}
+        }
+        private long playback,mic;
+        static long increment(long n){return n==Long.MAX_VALUE?n:n+1;}
+        synchronized void playback(){playback=increment(playback);}
+        synchronized void mic(){mic=increment(mic);}
+        synchronized Snapshot snapshot(){return new Snapshot(playback,mic);}
+    }
     /** Capture worker only: preserve the first read attempt of each nonempty fill. */
     static final class MicFillDeadline {
         private long started=-1;

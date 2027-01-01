@@ -178,7 +178,7 @@ class HudContractTest(unittest.TestCase):
 
     def test_surface_geometry_is_exact_selected_buffer_readback_not_negotiation(self):
         worker=source(ANDROID.with_name("VideoWorker.java"))
-        output=java_block(worker,r"boolean releaseOutput\(int id, boolean render\)")
+        output=java_block(worker,r"DecodedOutputDrain.ReleaseResult releaseSelected\(int id,boolean render,long pts,boolean enforceAge\)")
         self.assertIn("finalMediaFormatactual=codec.getOutputFormat(id);",output)
         self.assertLess(output.index("getOutputFormat(id)"),output.index("codec.releaseOutputBuffer(id,render)"))
         self.assertLess(output.index("codec.releaseOutputBuffer(id,render)"),output.index("geometry.complete("))
@@ -280,7 +280,7 @@ class HudContractTest(unittest.TestCase):
         self.assertLess(loop.index("if(!packet.playbackFresh(SystemClock.elapsedRealtime()))"),loop.index("fade.preparePacket(packet.sequence,packet.data);"))
         self.assertIn("&&SystemClock.elapsedRealtime()<deadline&&packet.playbackFresh(SystemClock.elapsedRealtime())){",loop)
         self.assertLess(loop.index("&&SystemClock.elapsedRealtime()<deadline&&packet.playbackFresh(SystemClock.elapsedRealtime())){"),loop.index("intwritten=track.write("))
-        self.assertIn("if(offset<packet.data.length&&!packet.playbackFresh(SystemClock.elapsedRealtime()))playbackFailed();",loop)
+        self.assertIn("if(offset<packet.data.length&&!packet.playbackFresh(SystemClock.elapsedRealtime())){",loop)
         self.assertIn("fade.reset();discardMutedPlayback();",loop)
         self.assertIn("MainActivity.playbackMuteState().allows(muteEpoch)",loop)
         self.assertIn("lastVolume=MainActivity.playbackMuteState().gain();checkedTrackVolume(track,lastVolume)",loop)
@@ -303,9 +303,9 @@ class HudContractTest(unittest.TestCase):
     def test_microphone_local_age_before_read_queue_and_wire(self):
         audio=source(ANDROID.with_name("AudioDuplex.java"))
         loop=java_block(audio,r"\bmicLoop\(\)")
-        before="if(!fillDeadline.beforeRead(fill,SystemClock.elapsedRealtime())){fill=0;fillDeadline.reset();continue;}"
+        before="if(!fillDeadline.beforeRead(fill,SystemClock.elapsedRealtime())){if(fill>0)ageDrops.mic();fill=0;fillDeadline.reset();continue;}"
         read="intread=record.read(buffer,fill,buffer.length-fill,AudioRecord.READ_NON_BLOCKING);"
-        expiry="if(!fillDeadline.fresh(SystemClock.elapsedRealtime())){fill=0;fillDeadline.reset();continue;}"
+        expiry="if(!fillDeadline.fresh(SystemClock.elapsedRealtime())){if(fill>0||read>0)ageDrops.mic();fill=0;fillDeadline.reset();continue;}"
         queue="if(captureAllowed(intent)&&fillDeadline.fresh(SystemClock.elapsedRealtime())){"
         stamp="fillDeadline.stamp(newAudioWire.Packet(AudioWire.MIC,channels,AudioWire.MAX_FRAMES,0,buffer))"
         self.assertLess(loop.index(before),loop.index(read))
@@ -314,10 +314,26 @@ class HudContractTest(unittest.TestCase):
         self.assertLess(loop.index(queue),loop.index(stamp))
         self.assertLess(loop.index(stamp),loop.index("statusMic(channels);"))
         writer=java_block(audio,r"\bwriteLoop\(\)")
-        self.assertIn("if(captureAllowed(intent)&&micChannels==packet.channels)micSequence.writeFresh(out,packet,writeHeader,SystemClock.elapsedRealtime());",writer)
+        self.assertIn("if(captureAllowed(intent)&&micChannels==packet.channels&&!micSequence.writeFresh(out,packet,writeHeader,SystemClock.elapsedRealtime()))ageDrops.mic();",writer)
         self.assertIn("finally{synchronized(this){recycleMicBuffer(packet.data);}}",writer)
         wire=java_block(source(ANDROID.with_name("AudioWire.java")),r"\bwriteFresh\([^)]*\)\s*throws IOException")
         self.assertLess(wire.index("if(!packet.micFresh(now))returnfalse;"),wire.index("writeWithSequence(out,packet,next++,headerBuf);"))
+
+    def test_audio_age_counts_local_only_current_connection(self):
+        audio=source(ANDROID.with_name("AudioDuplex.java"))
+        snapshot=java_block(audio,r"\blocalAgeDrops\(\)")
+        self.assertIn("AudioWire.AgeDrops.Snapshotsnapshot=c.ageDrops.snapshot();",snapshot)
+        self.assertIn("fresh()&&current==c&&!c.closed&&service.ownsPlaybackDiagnostic(this)?snapshot:null",snapshot)
+        service=source(ANDROID.with_name("VRFusionService.java"))
+        status=java_block(service,r"\baudioStatus\(VRFusionService\s+service\)")
+        self.assertNotIn("AgeDrops",status)
+        self.assertNotIn("localAudioAgeDrops",status)
+        local=java_block(service,r"\blocalAudioAgeDrops\(\)")
+        self.assertIn("s.ownsPlaybackDiagnostic(audio)",local)
+        main=source(ANDROID.with_name("MainActivity.java"))
+        refresh=java_block(main,r"\brefreshPlaybackMute\(\)")
+        self.assertIn("localPlaybackMuteAllowed()?VRFusionService.localAudioAgeDrops():null",refresh)
+        self.assertIn("text(R.string.audio_age_counts,age.playback,age.mic)",refresh)
 
     def test_playback_native_owner_outlives_socket_and_exact_write_worker(self):
         # Static wiring only; real AudioTrack is not opened by these tests.

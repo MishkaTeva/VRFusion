@@ -3302,6 +3302,12 @@ impl VRFusionApp {
                         } else { Text::AudioSessionMicReceiveRequested.get(en) });
                     }
                 } else { Self::help(ui, Text::AudioSessionUnknown.get(en)); }
+                if let Some((tx,rx))=self.owned_stages.as_ref().and_then(|owner|owner.audio_age_snapshot()){
+                    Self::metric(ui,if en{"Expired PC audio frames (send / render)"}else{"Просроченные аудиокадры ПК (отправка / вывод)"},
+                        format!("{tx} / {rx}"),Self::INK);
+                    Self::help(ui,if en{"Local stereo queue frames, not network loss or an acoustic delay measurement."}
+                        else{"Стереокадры локальных очередей, не потери в сети и не акустическая задержка."});
+                }
             }
             ui.separator();
             ui.add_enabled_ui(!locked && !self.preview, |ui| {
@@ -4504,6 +4510,19 @@ impl VRFusionApp {
                                     if let Some(d)=age_drops{
                                         Self::metric(ui,if en{"Native stale drops (encode / send)"}else{"Старые кадры NVENC (до кодирования / отправки)"},
                                             format!("{} / {}",d.before_encode,d.before_send),Self::INK);
+                                        if let Some(recent)=d.interval{
+                                            Self::metric(ui,if en{"Recent stale drops (encode / send)"}else{"Новые просроченные кадры (кодирование / отправка)"},
+                                                format!("{} / {} ({:.2} s)",recent.before_encode,recent.before_send,recent.duration_ms as f64/1000.0),
+                                                if recent.before_encode>0||recent.before_send>0{Self::AMBER}else{Self::INK});
+                                            if recent.before_encode>0{
+                                                Self::help(ui,if en{"Frames expired before encoding. Check render load or reduce the stream resolution."}
+                                                    else{"Кадры устаревают до кодирования. Проверь нагрузку рендера или снизь разрешение потока."});
+                                            }
+                                            if recent.before_send>0{
+                                                Self::help(ui,if en{"Frames expired after encoding. Check encoding and local send pressure; this does not prove a network fault."}
+                                                    else{"Кадры устаревают после кодирования. Проверь нагрузку кодирования и отправки; это не доказывает проблему сети."});
+                                            }
+                                        }
                                     }
                                     if let Some(stage)=stage{
                                         let labels=if en{["Publication → encode entry","Encode entry → lock","Lock → local TCP send","PC total"]}else{["Публикация → начало кодирования","Начало кодирования → lock","Lock → отправка TCP на ПК","Итого на ПК"]};

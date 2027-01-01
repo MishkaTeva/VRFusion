@@ -114,6 +114,8 @@
     <string name="playback_stats_idle">Queue sample off.</string>
     <string name="playback_stats_running">Counting the existing playback for 2 seconds…</string>
     <string name="playback_stats_unknown">No current playback-only observation. Start existing playback with microphone off first.</string>
+    <string name="audio_age_unknown">Expired audio blocks: no current connection observation.</string>
+    <string name="audio_age_counts">Expired audio blocks (this connection): playback %1$d · microphone %2$d</string>
     <string name="playback_stats_result">Frames: queued %1$d · overflow dropped %2$d · accepted by AudioTrack %3$d · observed queue %4$d–%5$d</string>
     <string name="local_diag_copy">Copy JSON sample</string>
     <string name="local_diag_copied">Copied JSON</string>

@@ -2510,7 +2510,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         final Button imuPriorityArm;
         final TextView imuPriorityReport;
         final ToggleRow localPlaybackMute;
-        final TextView playbackMuteStatus,playbackGainValue;
+        final TextView playbackMuteStatus,playbackGainValue,audioAgeStatus;
         final SeekBar playbackGain;
         final SeekBar shadeSlider;final TextView shadeValue;
         final Button playbackStatsRead,playbackStatsCancel,playbackStatsCopy;
@@ -2791,6 +2791,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             });
             playbackMuteStatus=label(playbackMuteText(playbackMuteState()),12,UI_MUTED,false);
             controls.addView(playbackMuteStatus);
+            audioAgeStatus=label(text(R.string.audio_age_unknown),12,UI_MUTED,false);
+            controls.addView(audioAgeStatus);
             addHint(controls,R.string.ui_playback_mute_hint);
             LinearLayout gainHeader=row();
             addWeighted(gainHeader,label(text(R.string.ui_playback_gain),13,UI_TEXT,true),1);
@@ -4457,6 +4459,9 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             if(playbackDiagnostic!=null&&!playbackStatsAllowed())clearPlaybackStats();
             if(localPlaybackMute.isChecked()!=mute.local)localPlaybackMute.setChecked(mute.local);
             setTextIfChanged(playbackMuteStatus,playbackMuteText(mute));
+            AudioWire.AgeDrops.Snapshot age=localPlaybackMuteAllowed()?VRFusionService.localAudioAgeDrops():null;
+            setTextIfChanged(audioAgeStatus,age==null?text(R.string.audio_age_unknown):
+                    text(R.string.audio_age_counts,age.playback,age.mic));
             if(playbackGain.getProgress()!=mute.gainPercent)playbackGain.setProgress(mute.gainPercent);
             setTextIfChanged(playbackGainValue,text(R.string.ui_playback_gain_value,mute.gainPercent));
         }

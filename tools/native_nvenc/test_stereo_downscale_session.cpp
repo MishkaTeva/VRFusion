@@ -144,7 +144,7 @@ void CheckConsumer(){
     slot.mapped=static_cast<void*>(&state);
     CHECK(c.checkScaleFrame(slot,ScaleStage::Submit).seq==5);
     peer.ack.peer.exactCurrentAck=false;
-    try{c.send("x",1,2);CHECK(false);}
+    try{c.send("x",1,2,ticks());CHECK(false);}
     catch(const std::runtime_error& e){
         CHECK(std::string(e.what())=="downscale peer changed"&&!c.scale->Valid());
     }
@@ -154,7 +154,7 @@ void CheckConsumer(){
     race.st=&state;race.gen=7;race.producer=1;race.claimed=race.active=true;
     race.configureScale();
     changeEpoch=true;
-    try{race.send("x",1,2);CHECK(false);}
+    try{race.send("x",1,2,ticks());CHECK(false);}
     catch(const std::runtime_error& e){
         CHECK(std::string(e.what())=="downscale epoch changed during acknowledgement");
     }

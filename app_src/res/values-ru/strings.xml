@@ -114,6 +114,8 @@
     <string name="playback_stats_idle">Замер очереди выключен.</string>
     <string name="playback_stats_running">Считаю кадры текущего воспроизведения 2 секунды…</string>
     <string name="playback_stats_unknown">Нет актуального замера только воспроизведения. Сначала включи обычное воспроизведение с выключенным микрофоном.</string>
+    <string name="audio_age_unknown">Просроченные аудиоблоки: нет данных текущего соединения.</string>
+    <string name="audio_age_counts">Просроченные аудиоблоки (это соединение): звук %1$d · микрофон %2$d</string>
     <string name="playback_stats_result">Кадры: в очередь %1$d · отброшено при переполнении %2$d · принято AudioTrack %3$d · наблюдаемая очередь %4$d–%5$d</string>
     <string name="local_diag_copy">Копировать JSON</string>
     <string name="local_diag_copied">JSON скопирован</string>

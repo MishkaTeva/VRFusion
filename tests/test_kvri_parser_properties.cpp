@@ -66,7 +66,13 @@ void CheckAccepted(const Wire& w,std::uint64_t stamp,std::uint16_t flags,
     for(std::size_t i=0;i<4;++i)CHECK(std::abs(double(q[i])-double(values[i])/n)<1e-7);
     CHECK(std::abs(std::hypot(std::hypot(double(q[0]),double(q[1])),
                               std::hypot(double(q[2]),double(q[3])))-1.0)<1e-7);
-    CHECK(out.gx==values[4] && out.gy==values[5] && out.gz==values[6]);
+    // Independent magnitude oracle: a finite outlier preserves pose/flags/time
+    // but all three angular velocity components must be discarded together.
+    const double rate=std::hypot(std::hypot(double(values[4]),double(values[5])),double(values[6]));
+    if(rate<=100.0)
+        CHECK(out.gx==values[4] && out.gy==values[5] && out.gz==values[6]);
+    else
+        CHECK(out.gx==0 && out.gy==0 && out.gz==0);
 }
 void Reject(const void* bytes,int n) {
     ImuSample out=kSentinel;
@@ -194,6 +200,20 @@ void BurstFreshnessAndRestartBoundaries() {
         CHECK(stream.Phase(max)==vrfusion::ImuPhase::Live);
     }
 }
+void GyroMagnitudeBoundaries() {
+    const std::array<std::array<float,3>,8> rates{{
+        {{100,0,0}},{{-100,0,0}},
+        {{std::nextafter(100.0f,0.0f),0,0}},
+        {{std::nextafter(100.0f,101.0f),0,0}},
+        {{60,80,0}},{{60,80,1}},{{80,80,80}},
+        {{std::numeric_limits<float>::max(),1,-2}}
+    }};
+    for(const auto& rate:rates){
+        auto values=kDefault;
+        std::copy(rate.begin(),rate.end(),values.begin()+4);
+        ++cases;CheckAccepted(Packet(0x102030405ull,0x8001,values),0x102030405ull,0x8001,values);
+    }
+}
 void QuaternionBoundariesAndNonfinite() {
     for(float scalar:{0.5f,2.0f,-0.5f,-2.0f,std::nextafter(0.5f,1.0f),
                       std::nextafter(2.0f,1.0f),std::nextafter(0.5f,0.0f),
@@ -220,6 +240,7 @@ int main() {
     SingleBitCorruption();
     SizeAndVersion();
     QuaternionBoundariesAndNonfinite();
+    GyroMagnitudeBoundaries();
     BurstFreshnessAndRestartBoundaries();
     std::cout << "KVRI_PARSER_PROPERTIES_PASS seed=" << kSeed << " cases=" << cases << "\n";
 }

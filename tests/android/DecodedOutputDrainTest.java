@@ -12,6 +12,11 @@ public final class DecodedOutputDrainTest {
         long[] times;
         int next, formats, stopAt = -1, invalidId = -1, failRelease = -1;
         boolean failFormat, valid = true, suppressRender;
+        int freshChecks, expireAt=Integer.MAX_VALUE;
+        long localNow=0;
+        @Override public boolean presentationFresh(long pts){
+            return ++freshChecks<expireAt&&(localNow==0||LocalVideoAge.fresh(pts,localNow));
+        }
         Fake(int... ids) { this.ids = ids; }
         Fake pts(long... times) { this.times = times; return this; }
         @Override public int pollOutput() { return next < ids.length ? ids[next++] : -1; }
@@ -80,6 +85,14 @@ public final class DecodedOutputDrainTest {
         fails(drain,failedSubmit);expect(failedSubmit,"14:true");
         Fake afterFailure=new Fake(15).pts(14);
         check(drain.drain(afterFailure));expect(afterFailure,"15:true");
+        Fake oldByAge=new Fake(16).pts(15);oldByAge.localNow=100015;
+        check(!drain.drain(oldByAge));expect(oldByAge,"16:false");
+        check(drain.staleFrames()==1);
+        Fake expireAfterPoll=new Fake(17).pts(16);expireAfterPoll.expireAt=2;
+        check(!drain.drain(expireAfterPoll));expect(expireAfterPoll,"17:false");
+        check(drain.staleFrames()==1);
+        Fake recovered=new Fake(18).pts(17);
+        check(drain.drain(recovered));expect(recovered,"18:true");
         check(!drain.drain(new Fake()));
         check(drain.readyFrames() == 0 && drain.coalescedFrames() == 0);
         // The following unrelated fixtures each model a new decoder lifetime.

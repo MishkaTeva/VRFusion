@@ -992,6 +992,52 @@ if(!$failed -or !$p.Killed -or !$p.Disposed -or (Test-Path $stop)){throw 'lease 
         result=subprocess.run([PWSH,"-NoProfile","-ExecutionPolicy","Bypass","-File",str(script),str(self.launcher),str(self.root)],capture_output=True,text=True,timeout=15)
         self.assertEqual(result.returncode,0,(result.stdout,result.stderr))
 
+    def test_owned_audio_age_forwarding_and_clear(self):
+        script=self.root / "audio-age.ps1"
+        script.write_text(r"""
+param([string]$Launcher)
+$ErrorActionPreference='Stop'
+$ast=[System.Management.Automation.Language.Parser]::ParseFile($Launcher,[ref]$null,[ref]$null)
+foreach($n in $ast.FindAll({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in @('Get-AudioAgeFields','Write-AudioAgeUiReport','Clear-AudioAgeUiReport','Update-PcAudioBridge','Clear-CaptureClockUiReport','Assert-SessionPowerLifetime')},$true)) {
+    . ([scriptblock]::Create($n.Extent.Text))
+}
+$script:sessionPowerFence=$null;$script:sessionPowerCleanup=$false
+$script:uiDiagnosticNonce='1234567890abcdef1234567890abcdef'
+function Test-Cancelled {return $false}
+function Write-Host($line){}
+$good='VRAUDIO_AGE_V1 1000 2 3 1 END_AGE'
+if((Get-AudioAgeFields $good) -cne '1000 2 3 END_AGE'){throw 'valid age report rejected'}
+foreach($bad in @($good+' ', $good+' extra',$good.Replace('1000','01000'),$good.Replace('1000','18446744073709551616'),$good.Replace(' 1 END',' 0 END'))){
+    if(Get-AudioAgeFields $bad){throw 'bad age report accepted'}
+}
+function Fixture([string]$Text,[string]$Err=''){
+    $outReader=[IO.StringReader]::new($Text);$errReader=[IO.StringReader]::new($Err)
+    $hb=[pscustomobject]@{Beats=0};$hb|Add-Member ScriptMethod Set {$this.Beats++;return $true}
+    return @{Process=[pscustomobject]@{HasExited=$false;StandardOutput=$outReader;StandardError=$errReader};Heartbeat=$hb;
+        Out=$outReader.ReadLineAsync();Err=$errReader.ReadLineAsync();Active=$false;
+        AgeUiEnabled=$true;AgeUiConnected=$false;AgeUiRetired=$false}
+}
+$connected='VRAUDIO_CONNECTED desired_playback=1 desired_mic=0 mic_route=none'
+$report="VRFUSION_AUDIO_AGE_V1 $script:uiDiagnosticNonce 1000 2 3 END_AGE"
+$clear="VRFUSION_AUDIO_AGE_CLEAR_V1 $script:uiDiagnosticNonce"
+$original=[Console]::Out;$w=[IO.StringWriter]::new()
+try {
+    [Console]::SetOut($w)
+    $audio=Fixture ($connected+"`n"+$good+"`n"+"other")
+    Update-PcAudioBridge $audio;Update-PcAudioBridge $audio;Update-PcAudioBridge $audio;Update-PcAudioBridge $audio
+    $lines=@($w.ToString() -split '\r?\n' | Where-Object {$_ -ne ''})
+    if(($lines -join '|') -cne "$report|$clear"){throw 'owned age forwarding or EOF clear mismatch'}
+    $audio.Out=[IO.StringReader]::new($good).ReadLineAsync();Update-PcAudioBridge $audio
+    if(@($w.ToString() -split '\r?\n' | Where-Object {$_ -ne ''}).Count -ne 2){throw 'retired owner revived'}
+    $w.GetStringBuilder().Clear()|Out-Null
+    $audio=Fixture ($good+"`nother") $connected
+    Update-PcAudioBridge $audio
+    if(($w.ToString().Trim()) -cne $clear){throw 'stderr connected granted age evidence'}
+} finally {[Console]::SetOut($original)}
+""",encoding="ascii")
+        result=subprocess.run([PWSH,"-NoProfile","-ExecutionPolicy","Bypass","-File",str(script),str(self.launcher)],capture_output=True,text=True,timeout=15)
+        self.assertEqual(result.returncode,0,(result.stdout,result.stderr))
+
     def test_capture_clock_evidence_explicit_guard_and_local_output(self):
         script=self.root / "capture-clock-evidence.ps1"
         script.write_text(r"""
@@ -2799,7 +2845,12 @@ function Stop-VrfusionRenderCapLease($Lease) {
         output=launcher.communicate(timeout=30)[0]
         self.assertEqual(launcher.returncode,1,output)
         self.assertIn("Windowssleepbiasincreased","".join(output.split()))
-        assert_diagnostic(self,output,112)  # not GPU device loss
+        # Owned audio retirement emits exactly one authenticated age clear,
+        # independently of the terminal power-fence diagnostic.
+        age_clear = f"VRFUSION_AUDIO_AGE_CLEAR_V1 {DIAG_NONCE}"
+        lines = output.splitlines()
+        self.assertEqual([line for line in lines if line.startswith("VRFUSION_AUDIO_AGE_CLEAR_V1")], [age_clear], output)
+        assert_diagnostic(self,"\n".join(line for line in lines if line != age_clear),112)  # not GPU device loss
         self.assertTrue(encoder_exited(1000))
         self.assertEqual(len((self.root/"encoder.history").read_text().splitlines()),1)
         self.assertEqual(len((self.root/"audio.history").read_text().splitlines()),1)
@@ -3068,7 +3119,10 @@ function Stop-VrfusionRenderCapLease($Lease) {
         self.assertLess(reports[0].start(),output.index(clear))
         self.assertIn("VRFUSION_STAGE_CLEAR_V1",output[reports[0].end():output.index(clear)])
         self.assertLess(output.index(clear),output.index("Audio disabled for this session after video transport failure"))
-        self.assertEqual(output.count(DIAG_NONCE),2)
+        age_clear="VRFUSION_AUDIO_AGE_CLEAR_V1 "+DIAG_NONCE
+        self.assertEqual(output.count(age_clear),1)
+        self.assertLess(output.index(age_clear),output.index("Audio disabled for this session after video transport failure"))
+        self.assertEqual(output.count(DIAG_NONCE),3)
         self.assertNotIn("VRAUDIO_CAPTURE_CLOCK_TIMED_V1",output)
         self.assertFalse((self.root/"audio-diagnostic-env-leaked").exists())
         self.assertFalse((self.root/"diagnostic-env-leaked").exists())

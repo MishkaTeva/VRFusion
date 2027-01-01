@@ -26,16 +26,19 @@ public final class H2DecodePumpTest {
     }
     private static final class Codec implements H2DecodePump.Port {
         final Wire wire;final ArrayDeque<H2DecodePump.Output> outputs=new ArrayDeque<>();final List<Boolean> releases=new ArrayList<>();
-        int input,closed,opened;String mode="ok"; long previous;
+        int input,closed,opened;String mode="ok"; long previous,elapsed;
         Codec(Wire wire){this.wire=wire;}
         public boolean submit(byte[] data,int length,long pts,boolean startup){
             input++;check(length==2&&pts>0&&startup==(input==1));
             if("inputfail".equals(mode))return false;
             if("silent".equals(mode))return true;
-            if("reorder".equals(mode)&&input==1){previous=pts;return true;}
+            if(("reorder".equals(mode)&&input==1)||(("burst".equals(mode)||"burst-reverse".equals(mode))&&input==2)){previous=pts;return true;}
             H2DecoderAck.Output g="crop".equals(mode)?new H2DecoderAck.Output(1600,800,7,0,0,1599,799):GOOD;
             long outPts="unknown".equals(mode)?pts+99:pts;
+            if("burst".equals(mode)&&input==3)outputs.add(new H2DecodePump.Output(99,previous,true,false,g));
             outputs.add(new H2DecodePump.Output(input,outPts,true,false,g));
+            if("burst-reverse".equals(mode)&&input==3)outputs.add(new H2DecodePump.Output(99,previous,true,false,g));
+            if("expired".equals(mode)&&input==2)elapsed+=100_000L;
             if("duplicate".equals(mode))outputs.add(new H2DecodePump.Output(input+100,outPts,true,false,g));
             if("reorder".equals(mode)&&input==2)outputs.add(new H2DecodePump.Output(99,previous,true,false,g));
             if("config".equals(mode))outputs.add(new H2DecodePump.Output(100+input,0,false,false,null));
@@ -46,7 +49,8 @@ public final class H2DecodePumpTest {
         public void close(){closed++;}
     }
     private static void run(Wire w,Codec c){
-        try{new H2DecodePump(w,S,7,()->w.live,()->123L).run(s->{check(s.matches(S));c.opened++;return c;});throw new AssertionError("expected terminal outcome");}
+        final long[] time={1_000_000L};
+        try{new H2DecodePump(w,S,7,()->w.live,()->++time[0]+c.elapsed).run(s->{check(s.matches(S));c.opened++;return c;});throw new AssertionError("expected terminal outcome");}
         catch(IOException|IllegalStateException expected){}catch(Exception failure){throw new AssertionError(failure);}
     }
     public static void main(String[] args){
@@ -55,12 +59,18 @@ public final class H2DecodePumpTest {
         w=new Wire();c=new Codec(w);c.mode="crop";run(w,c);check(w.visible.isEmpty()&&c.releases.equals(java.util.Arrays.asList(false)));
         w=new Wire();c=new Codec(w);c.mode="duplicate";run(w,c);check(w.visible.equals(java.util.Arrays.asList(1L))&&c.releases.equals(java.util.Arrays.asList(true,false)));
         w=new Wire();c=new Codec(w);c.mode="reorder";run(w,c);check(w.visible.equals(java.util.Arrays.asList(2L))&&c.releases.equals(java.util.Arrays.asList(true,false)));
-        w=new Wire();c=new Codec(w);c.mode="config";run(w,c);check(w.visible.size()==2&&c.releases.equals(java.util.Arrays.asList(true,false,true,false)));
+        w=new Wire();c=new Codec(w);c.mode="config";run(w,c);check(w.visible.size()==2&&c.releases.equals(java.util.Arrays.asList(true,false,false,true)));
         w=new Wire();c=new Codec(w);c.mode="revoked";run(w,c);check(w.visible.isEmpty()&&c.releases.equals(java.util.Arrays.asList(false))&&c.closed==1);
         w=new Wire();c=new Codec(w);c.mode="releasefail";run(w,c);check(w.visible.isEmpty()&&c.closed==1);
         w=new Wire();c=new Codec(w);c.mode="inputfail";run(w,c);check(w.visible.isEmpty()&&c.releases.isEmpty()&&c.closed==1);
         w=new Wire();w.frames=9;c=new Codec(w);c.mode="silent";run(w,c);check(w.submitted==8&&w.visible.isEmpty()&&c.closed==1);
         w=new Wire();w.wrongOffer=true;c=new Codec(w);run(w,c);check(c.opened==0&&w.configured==0);
-        System.out.println("H2 decode pump: 11 output/owner/startup cases PASS");
+        w=new Wire();w.frames=3;c=new Codec(w);c.mode="burst";run(w,c);
+        check(w.visible.equals(java.util.Arrays.asList(1L,3L))&&c.releases.equals(java.util.Arrays.asList(true,false,true))&&w.pending.isEmpty());
+        w=new Wire();w.frames=3;c=new Codec(w);c.mode="burst-reverse";run(w,c);
+        check(w.visible.equals(java.util.Arrays.asList(1L,3L))&&c.releases.equals(java.util.Arrays.asList(true,false,true))&&w.pending.isEmpty());
+        w=new Wire();w.frames=3;c=new Codec(w);c.mode="expired";run(w,c);
+        check(w.visible.equals(java.util.Arrays.asList(1L,3L))&&c.releases.equals(java.util.Arrays.asList(true,false,true))&&w.pending.isEmpty());
+        System.out.println("H2 decode pump: 14 output/owner/startup/coalescing/age cases PASS");
     }
 }

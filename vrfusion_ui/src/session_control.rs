@@ -454,7 +454,8 @@ fn has_diagnostic_namespace(bytes:&[u8])->bool{
     bytes.windows(DIAG_NAMESPACE.len()).any(|part|part==DIAG_NAMESPACE.as_bytes())
 }
 fn has_audio_clock_namespace(bytes:&[u8])->bool{
-    bytes.windows(AUDIO_CLOCK_NAMESPACE.len()).any(|part|part==AUDIO_CLOCK_NAMESPACE.as_bytes())
+    bytes.windows(AUDIO_CLOCK_NAMESPACE.len()).any(|part|part==AUDIO_CLOCK_NAMESPACE.as_bytes())||
+        bytes.windows(b"VRFUSION_AUDIO_AGE_".len()).any(|part|part==b"VRFUSION_AUDIO_AGE_")
 }
 fn has_exclusive_framing(bytes:&[u8])->bool{
     bytes.starts_with(b"VRFUSION_START status=")||bytes.windows(b"VRFUSION_EXCLUSIVE_RETIRE_".len()).any(|part|part==b"VRFUSION_EXCLUSIVE_RETIRE_")
@@ -539,7 +540,7 @@ struct TerminalDiagnostic {
 impl TerminalDiagnostic {
     // Returns whether the record is reserved/private and must not enter any log.
     fn record(&mut self,stdout:bool,line:&str,terminated:bool,oversized:bool)->bool{
-        let audio=stage_telemetry::audio_clock_namespace(line);
+        let audio=stage_telemetry::audio_clock_namespace(line)||stage_telemetry::audio_age_namespace(line);
         let reserved=audio || has_diagnostic_namespace(line.as_bytes()) ||
             self.nonce.as_ref().is_some_and(|nonce|line.contains(nonce.as_str()));
         if !stdout{return reserved;}
@@ -607,9 +608,11 @@ impl Log {
                 self.diagnostic.nonce.as_ref().is_some_and(|nonce|line.contains(nonce.as_str())),
         };
         let early_contrast=matches!(&event,PipeEvent::Record{stdout:true,line,..} if stage_telemetry::contrast_namespace(line));
+        let early_age=matches!(&event,PipeEvent::Record{stdout:true,line,..} if stage_telemetry::audio_age_namespace(line));
         self.event(event);
         if let Some(stages)=stages{
             if early_contrast{stages.retire_contrast();}
+            if early_age{stages.retire_audio_age();}
             if lost_stdout{stages.retire_stdout();}
             else if retire||self.diagnostic.candidate.is_some(){stages.retire_audio_clock();}
         }
@@ -623,6 +626,8 @@ impl Log {
             PipeEvent::Record{stdout,line,terminated,oversized}=>{
                 if stage_telemetry::contrast_namespace(line){
                     stages.record_contrast(*stdout,line,*terminated,*oversized);
+                }else if stage_telemetry::audio_age_namespace(line){
+                    stages.record_audio_age_with_clock(*stdout,line,*terminated,*oversized,now);
                 }else if stage_telemetry::audio_clock_namespace(line){
                     stages.record_audio_clock_with_clock(*stdout,line,*terminated,*oversized,now);
                 }else if *stdout&&*terminated&&!*oversized&&!has_diagnostic_namespace(line.as_bytes()){
@@ -631,7 +636,7 @@ impl Log {
             }
         }
         self.event(event);
-        if self.diagnostic.candidate.is_some(){stages.retire_audio_clock();}
+        if self.diagnostic.candidate.is_some(){stages.retire_audio_clock();stages.retire_audio_age();}
     }
     fn record(&mut self, stdout: bool, line: &str) {
         let line = line.trim();
@@ -852,7 +857,10 @@ fn supervise(mut child: Child, operation: Operation, deadline: Instant, result: 
                                 if let Some(nonce)=log.diagnostic.nonce.as_deref(){stages.arm_audio_clock(nonce);}
                                 else{stages.retire_audio_clock();}
                             }else{stages.retire_audio_clock();}
-                            if sent&&exit.is_none(){stages.arm_contrast(contrast_percent);}
+                            if sent&&exit.is_none(){
+                                stages.arm_contrast(contrast_percent);
+                                if let Some(nonce)=log.diagnostic.nonce.as_deref(){stages.arm_audio_age(nonce);}
+                            }
                             follow_owned_stages(child,lines,stages.clone(),log);return;
                         }
                     }
@@ -922,17 +930,29 @@ mod tests {
 
     struct Stub(PathBuf);
 
+    fn allocate_stub_dir(mut candidate: impl FnMut() -> PathBuf) -> PathBuf {
+        loop {
+            let path = candidate();
+            match fs::create_dir(&path) {
+                Ok(()) => return path,
+                // Windows can reuse a PID after a previous test process crashed.
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => panic!("cannot create test directory: {err}"),
+            }
+        }
+    }
+
     impl Stub {
         fn new(body: &str) -> Self {
             static NEXT: AtomicUsize = AtomicUsize::new(0);
-            let path = std::env::temp_dir().join(format!(
+            let path = allocate_stub_dir(|| std::env::temp_dir().join(format!(
                 "VRFusion test {} {}",
                 std::process::id(),
                 NEXT.fetch_add(1, Ordering::Relaxed)
-            ));
-            fs::create_dir(&path).unwrap();
-            fs::write(path.join("Start_VR_Session.ps1"), body).unwrap();
-            Self(path)
+            )));
+            let stub = Self(path);
+            fs::write(stub.0.join("Start_VR_Session.ps1"), body).unwrap();
+            stub
         }
 
         fn run(&self, op: Operation) -> Outcome {
@@ -946,6 +966,16 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn stub_allocator_skips_existing_directory_without_touching_it() {
+        let owner = Stub::new("original");
+        let occupied = owner.0.clone();
+        let fresh = owner.0.join("fresh");
+        let mut candidates = [occupied.clone(), fresh.clone()].into_iter();
+        assert_eq!(allocate_stub_dir(|| candidates.next().unwrap()), fresh);
+        assert_eq!(fs::read_to_string(occupied.join("Start_VR_Session.ps1")).unwrap(), "original");
     }
 
     #[test]
@@ -1292,6 +1322,32 @@ exit 0
         }
     }
 
+    #[test]
+    fn audio_age_namespace_uses_owned_stdout_and_no_log_nonce(){
+        const NONCE:&str="0123456789abcdef0123456789abcdef";
+        let make_log=||Log{diagnostic:TerminalDiagnostic{nonce:Some(NONCE.into()),..TerminalDiagnostic::default()},..Log::default()};
+        let report=format!("VRFUSION_AUDIO_AGE_V1 {NONCE} 100 8 12 END_AGE");
+        let event=|line:&str|PipeEvent::Record{stdout:true,line:line.into(),terminated:true,oversized:false};
+        let owner=stage_telemetry::Session::default();owner.arm_audio_age(NONCE);
+        let mut log=make_log();
+        bounded_records(BufReader::with_capacity(3,format!("{report}\r\n").as_bytes()),|r,terminated,oversized|{
+            log.owned_event_with_clock(PipeEvent::Record{stdout:true,line:String::from_utf8_lossy(r).into_owned(),terminated,oversized},&owner,||100);
+        }).unwrap();
+        assert_eq!(owner.audio_age_snapshot_with_clock(||100),Some((8,12)));
+        assert!(!log.detail(String::new()).contains(NONCE));
+        assert!(!log.detail(String::new()).contains("VRFUSION_AUDIO_AGE_"));
+        log.owned_event_with_clock(event(&format!("VRFUSION_AUDIO_AGE_CLEAR_V1 {NONCE}")),&owner,||101);
+        log.owned_event_with_clock(event(&report),&owner,||102);
+        assert!(owner.audio_age_snapshot_with_clock(||102).is_none());
+        let early=stage_telemetry::Session::default();let mut log=make_log();
+        log.preaccept_event(event(&report),Some(&early));early.arm_audio_age(NONCE);
+        log.owned_event_with_clock(event(&report),&early,||100);
+        assert!(early.audio_age_snapshot_with_clock(||100).is_none());
+        let owner=stage_telemetry::Session::default();owner.arm_audio_age(NONCE);
+        log.owned_event_with_clock(event(&report),&owner,||100);
+        log.owned_event(PipeEvent::StdoutEof,&owner);
+        assert!(owner.audio_age_snapshot_with_clock(||101).is_none());
+    }
     #[test]
     fn audio_namespace_isolated_from_terminal_diagnostic_and_fenced_by_owned_lifecycle(){
         const NONCE:&str="0123456789abcdef0123456789abcdef";

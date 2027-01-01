@@ -121,6 +121,12 @@ def run_case(exe,mode):
             assert p.returncode==0,(p.stdout,p.stderr)
             assert counts["playback"]>=120 and counts["mic"]>=120 and counts["controls"]>=2,counts
             assert "VRAUDIO_CONNECTED" in p.stdout and "mic_actual=1" in p.stdout and "VRAUDIO_STOPPED" in p.stdout,p.stdout
+            age=[line.split() for line in p.stdout.splitlines() if line.startswith("VRAUDIO_AGE_V1 ")]
+            assert age and all(len(row)==6 and row[4:]==["1","END_AGE"] and
+                               all(v.isdecimal() for v in row[1:4]) for row in age),p.stdout
+            assert all(int(row[1])>0 for row in age),age
+            assert all(all(int(b[i])>=int(a[i]) for i in (2,3)) and int(b[1])>int(a[1])
+                       for a,b in zip(age,age[1:])),age
         elif mode=="mic_only":
             assert p.returncode==0,(p.stdout,p.stderr)
             assert counts["playback"]==0 and counts["mic"]>=2 and "mic_route=none" in p.stdout,counts

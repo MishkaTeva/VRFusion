@@ -66,30 +66,53 @@ final class H2DecodePump {
             }
         }finally{queued.clear();}
     }
+    private void publish(Port port,Output out,boolean allowRender)throws IOException{
+        boolean render=allowRender&&out.pts>lastRendered&&current()&&
+                (lastVisible==0||LocalVideoAge.fresh(out.pts,micros.getAsLong()));
+        port.release(out.id,render);
+        require();long ordinal=channel.released(out.pts,render);
+        if(render){
+            if(ordinal<=lastVisible||ordinal>submitted)throw new IOException("H2 visible ordinal mismatch");
+            lastRendered=out.pts;lastVisible=ordinal;
+            require();channel.writeControl(record(H2Wire.Kind.VISIBLE,ordinal,out.geometry));
+        }else if(ordinal!=0)throw new IOException("H2 dropped output acquired ordinal");
+    }
     private void drain(Port port,long waitUs)throws IOException{
         long start=System.nanoTime();
+        Output best=null;
+        try{
         for(int i=0;i<34;i++){
             // A config/format notification does not consume the startup
             // picture wait; all polls share one absolute budget.
             long elapsed=Math.max(0,(System.nanoTime()-start)/1000L);
             long remaining=(i==0||lastVisible==0&&submitted==8)?Math.max(0,waitUs-elapsed):0;
             require();Output out=port.poll(remaining);
-            if(out==null)return;
+            if(out==null){
+                if(best!=null){Output selected=best;best=null;publish(port,selected,true);}
+                return;
+            }
             if(!out.picture||out.eos){port.release(out.id,false);if(out.eos)throw new IOException("H2 EOS");continue;}
             // A stale/unknown output must NEVER reach the Surface. The TLS
             // ledger independently consumes its PTS only after release.
             boolean known=queued.remove(out.pts);
             boolean geometry=out.geometry!=null&&out.geometry.width>0&&out.geometry.height>0&&out.geometry.width<=4096&&out.geometry.height<=4096&&out.geometry.matches(scope);
-            boolean render=known&&geometry&&out.pts>lastRendered&&current();
-            port.release(out.id,render);
-            if(!known||!geometry)throw new IOException("H2 output identity or geometry mismatch");
-            require();long ordinal=channel.released(out.pts,render);
-            if(render){
-                if(ordinal<=lastVisible||ordinal>submitted)throw new IOException("H2 visible ordinal mismatch");
-                lastRendered=out.pts;lastVisible=ordinal;
-                require();channel.writeControl(record(H2Wire.Kind.VISIBLE,ordinal,out.geometry));
-            }else if(ordinal!=0)throw new IOException("H2 dropped output acquired ordinal");
+            if(!known||!geometry){port.release(out.id,false);throw new IOException("H2 output identity or geometry mismatch");}
+            // Startup keeps the first visible ACK behavior. Once streaming,
+            // keep at most one candidate and discard others after decoding
+            // (never omit compressed reference input).
+            if(lastVisible==0){publish(port,out,true);continue;}
+            if(out.pts<=lastRendered||!LocalVideoAge.fresh(out.pts,micros.getAsLong())){
+                publish(port,out,false);continue;
+            }
+            if(best==null)best=out;
+            else if(out.pts>best.pts){
+                Output old=best;best=out;publish(port,old,false);
+            }else publish(port,out,false);
         }
         throw new IOException("H2 output drain overflow");
+        }finally{
+            // A failed/retired owner cannot render any retained candidate.
+            if(best!=null)port.release(best.id,false);
+        }
     }
 }

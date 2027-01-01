@@ -417,6 +417,9 @@ int bridge(const Args& a,std::string token,const Lifetime& life){
             std::cout<<"VRAUDIO_STATUS playback_actual="<<(actual&1u?1:0)<<" mic_actual="<<(actual&2u?1:0)
                 <<" mic_channels="<<mic_channels<<" tx_frames="<<tx_frames<<" rx_frames="<<rx_frames
                 <<" dropped="<<tx.dropped+rx.dropped<<" mic_route="<<(render?"explicit-render":"none")<<std::endl;
+            const auto sentLedger=tx.frame_ledger(),renderLedger=rx.frame_ledger();
+            std::cout<<"VRAUDIO_AGE_V1 "<<GetTickCount64()<<" "<<sentLedger.expired<<" "<<renderLedger.expired
+                <<" "<<(sentLedger.exact&&renderLedger.exact?1:0)<<" END_AGE"<<std::endl;
             last_report=now;
             if(a.capture_clock&&capture&&now-last_clock_report>=Ms(5000)){
                 const auto& c=capture->clock_counts();

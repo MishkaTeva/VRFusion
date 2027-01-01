@@ -43,6 +43,7 @@ final class DecodedOutputDrain {
         }
     }
 
+    enum ReleaseResult { RENDERED, DROPPED, EXPIRED }
     interface CodecOutput {
         int pollOutput();
         long presentationTimeUs();
@@ -53,6 +54,12 @@ final class DecodedOutputDrain {
         // Return true only if this exact buffer was successfully submitted to the Surface.
         // The adapter can revoke rendering at its final peer/surface check.
         boolean releaseOutput(int id, boolean render);
+        default boolean presentationFresh(long pts){return true;}
+        default ReleaseResult releaseSelected(int id,boolean render,long pts,boolean enforceAge){
+            boolean expired=render&&enforceAge&&!presentationFresh(pts);
+            boolean actual=releaseOutput(id,render&&!expired);
+            return expired?ReleaseResult.EXPIRED:actual&&render?ReleaseResult.RENDERED:ReleaseResult.DROPPED;
+        }
     }
 
     private final int[] acquired = new int[MAX_POLLS];
@@ -85,7 +92,7 @@ final class DecodedOutputDrain {
                     long time = codec.presentationTimeUs();
                     if (codec.displayable()) {
                         readyFrames++;
-                        if (hasSubmitted && time <= submittedPts) {
+                        if (hasSubmitted && (time <= submittedPts || !codec.presentationFresh(time))) {
                             // Reordered or duplicate PTS is never fresher than the Surface submission.
                             staleFrames++;
                         } else if (time >= newestTime) {
@@ -117,7 +124,11 @@ final class DecodedOutputDrain {
                 boolean requestRender = false;
                 try { requestRender = collected && failure == null && !codec.stopped() && codec.canRender() && !codec.stopped(); }
                 catch (RuntimeException e) { failure = remember(failure, e); }
-                try { rendered = codec.releaseOutput(acquired[newest], requestRender) && requestRender; }
+                try {
+                    ReleaseResult result=codec.releaseSelected(acquired[newest],requestRender,newestTime,hasSubmitted);
+                    rendered=requestRender&&result==ReleaseResult.RENDERED;
+                    if(result==ReleaseResult.EXPIRED)staleFrames++;
+                }
                 catch (RuntimeException e) { failure = remember(failure, e); }
             }
         }

@@ -6,6 +6,9 @@ use crate::diagnostic::Code;
 // headless test entry point in CI.
 #[path="audio_clock_report.rs"]
 mod audio_clock_report;
+#[path="audio_age_report.rs"]
+mod audio_age_report;
+pub(super) fn audio_age_namespace(line:&str)->bool{audio_age_report::has_namespace(line)}
 pub(super) use audio_clock_report::Counts as AudioClockCounts;
 pub(super) fn audio_clock_namespace(line:&str)->bool{audio_clock_report::has_namespace(line)}
 
@@ -17,9 +20,16 @@ pub(super) struct Snapshot {
     emitted:u64,
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(super) struct AgeDropsInterval {
+    pub before_encode:u64,
+    pub before_send:u64,
+    pub duration_ms:u64,
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub(super) struct AgeDropsSnapshot {
     pub before_encode:u64,
     pub before_send:u64,
+    pub interval:Option<AgeDropsInterval>,
     emitted:u64,
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
@@ -91,6 +101,8 @@ struct Owner{
     video_clock:Option<u64>,
     video_clock_faulted:bool,
     audio_clock:AudioClockSlot,
+    audio_age:Option<audio_age_report::ReportState>,
+    audio_age_retired:bool,
     contrast:ContrastSlot,
 }
 impl Owner{
@@ -149,6 +161,30 @@ impl Session{
         let mut o=self.0.lock().unwrap_or_else(|e|e.into_inner());
         o.audio_clock=AudioClockSlot::Retired;
     }
+    pub(super) fn arm_audio_age(&self,nonce:&str){
+        let mut o=self.0.lock().unwrap_or_else(|e|e.into_inner());
+        if o.end.is_none()&&!o.video_retired&&!o.audio_age_retired&&o.audio_age.is_none(){
+            o.audio_age=audio_age_report::ReportState::new(nonce);
+            if o.audio_age.is_none(){o.audio_age_retired=true;}
+        }
+    }
+    pub(super) fn retire_audio_age(&self){
+        let mut o=self.0.lock().unwrap_or_else(|e|e.into_inner());
+        o.audio_age=None;o.audio_age_retired=true;
+    }
+    pub(super) fn record_audio_age_with_clock(&self,stdout:bool,line:&str,terminated:bool,oversized:bool,now:impl FnOnce()->u64){
+        let mut o=self.0.lock().unwrap_or_else(|e|e.into_inner());
+        if o.end.is_none()&&!o.video_retired&&!o.audio_age_retired{
+            if let Some(state)=o.audio_age.as_mut(){state.record(stdout,line,terminated,oversized,now());}
+        }
+    }
+    pub(super) fn audio_age_snapshot(&self)->Option<(u64,u64)>{self.audio_age_snapshot_with_clock(ticks)}
+    pub(super) fn audio_age_snapshot_with_clock(&self,now:impl FnOnce()->u64)->Option<(u64,u64)>{
+        let mut o=self.0.lock().unwrap_or_else(|e|e.into_inner());
+        if o.end.is_some()||o.video_retired||o.audio_age_retired{return None;}
+        o.audio_age.as_mut()?.snapshot(now()).map(|c|(c.tx,c.rx))
+    }
+
     // Loss of this launcher's sole authoritative stdout is irreversible.
     // Clear both report families atomically, without declaring process exit.
     pub fn retire_stdout(&self){
@@ -157,6 +193,7 @@ impl Session{
         o.clear_video();
         o.adapter_attempt_open=false;o.adapter_failure=None;
         o.audio_clock=AudioClockSlot::Retired;
+        o.audio_age=None;o.audio_age_retired=true;
         o.contrast=ContrastSlot::Retired;
     }
     pub(super) fn record_audio_clock_with_clock(&self,stdout:bool,line:&str,terminated:bool,oversized:bool,now:impl FnOnce()->u64){
@@ -296,7 +333,14 @@ impl Session{
             let Some(before_encode)=f.next().and_then(decimal)else{return;};
             let Some(before_send)=f.next().and_then(decimal)else{return;};
             if f.next()!=Some("END_DROPS")||f.next().is_some()||o.age_drops.is_some_and(|old|before_encode<old.before_encode||before_send<old.before_send){return;}
-            o.age_seq=seq;o.age_emitted=emitted;o.age_drops=Some(AgeDropsSnapshot{before_encode,before_send,emitted});
+            // Only compare adjacent, still-current observations of the exact
+            // same scene. A first report, report gap or retired epoch is not
+            // evidence of the rate at which frames are being discarded now.
+            let interval=o.age_drops.filter(|old|
+                o.age_seq.checked_add(1)==Some(seq)&&now-old.emitted<TTL_MS)
+                .map(|old|AgeDropsInterval{before_encode:before_encode-old.before_encode,
+                    before_send:before_send-old.before_send,duration_ms:emitted-old.emitted});
+            o.age_seq=seq;o.age_emitted=emitted;o.age_drops=Some(AgeDropsSnapshot{before_encode,before_send,interval,emitted});
             return;
         }
         // V1 lacked producer identity/time and cannot be current advice. V2
@@ -395,6 +439,31 @@ mod tests{
         s.record("VRFUSION_STAGE_EPOCH_V1 ff 4",2603);s.record("VRFUSION_STAGE_AGE_DROPS_V1 ff 4 2 2603 0 0 END_DROPS",2603);
         assert_eq!(s.stage_and_age_with_clock(||2603).1.unwrap().before_send,0);
         s.retire_stdout();assert_eq!(s.stage_and_age_with_clock(||2604).1,None);
+    }
+    #[test]
+    fn age_drop_interval_only_adjacent_live_owned_reports(){
+        let s=Session::default();
+        s.record("VRFUSION_STAGE_OWNER_V1 ff 2",100);
+        s.record("VRFUSION_STAGE_AGE_DROPS_V1 ff 2 1 100 8 12 END_DROPS",100);
+        assert_eq!(s.stage_and_age_with_clock(||100).1.unwrap().interval,None);
+        s.record("VRFUSION_STAGE_AGE_DROPS_V1 ff 2 2 1100 11 17 END_DROPS",1100);
+        let sample=s.stage_and_age_with_clock(||1100).1.unwrap();
+        assert_eq!(sample.interval,Some(AgeDropsInterval{before_encode:3,before_send:5,duration_ms:1000}));
+        s.record("VRFUSION_STAGE_AGE_DROPS_V1 ff 2 2 1101 12 18 END_DROPS",1101);
+        assert_eq!(s.stage_and_age_with_clock(||1101).1,Some(sample));
+        s.record("VRFUSION_STAGE_AGE_DROPS_V1 ff 2 4 1200 15 18 END_DROPS",1200);
+        assert_eq!(s.stage_and_age_with_clock(||1200).1.unwrap().interval,None);
+        s.record("VRFUSION_STAGE_AGE_DROPS_V1 ff 2 5 2200 15 18 END_DROPS",2200);
+        assert_eq!(s.stage_and_age_with_clock(||2200).1.unwrap().interval,
+            Some(AgeDropsInterval{before_encode:0,before_send:0,duration_ms:1000}));
+        s.record("VRFUSION_STAGE_AGE_DROPS_V1 ff 2 6 4700 20 24 END_DROPS",4700);
+        assert_eq!(s.stage_and_age_with_clock(||4700).1.unwrap().interval,None);
+        s.record("VRFUSION_STAGE_EPOCH_V1 ff 4",4701);
+        s.record("VRFUSION_STAGE_AGE_DROPS_V1 ff 4 7 4701 0 0 END_DROPS",4701);
+        assert_eq!(s.stage_and_age_with_clock(||4701).1.unwrap().interval,None);
+        s.record("VRFUSION_STAGE_AGE_DROPS_V1 ff 4 8 5701 0 2 END_DROPS",5701);
+        assert_eq!(s.stage_and_age_with_clock(||5701).1.unwrap().interval.unwrap().before_send,2);
+        assert_eq!(s.stage_and_age_with_clock(||8201).1,None);
     }
     #[test]
     fn contrast_receipt_exact_owner_and_strength(){
