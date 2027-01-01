@@ -159,8 +159,10 @@
     <string name="video_waiting_frame">TCP connected — waiting for decoded frame</string>
     <string name="update_available_button">Install update %1$s</string>
     <string name="update_downloading">Downloading %1$s…</string>
-    <string name="update_downloading_progress">Downloading %1$s: %2$d%%</string>
-    <string name="update_verifying">Checking update %1$s…</string>
+    <string name="update_downloading_progress">Downloading %1$s: %2$d%% · Tap to cancel</string>
+    <string name="update_verifying">Checking update %1$s… · Tap to cancel</string>
+    <string name="update_cancelling">Cancelling update %1$s…</string>
+    <string name="update_cancelled">Update download cancelled.</string>
     <string name="update_allow_install">Allow installing updates from VRFusion, then tap again</string>
     <string name="update_download_failed">Update download failed or checksum mismatch</string>
     <string name="update_open_failed">Could not open the release page</string>

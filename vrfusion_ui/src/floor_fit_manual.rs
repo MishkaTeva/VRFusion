@@ -44,6 +44,7 @@ pub(crate) struct Draft {
     pub confirmed:bool,
     points:Vec<[i32;3]>,
     result:Option<Result<Fit,Rejection>>,
+    editing:Option<usize>,
 }
 impl Draft{
     pub fn enabled(&self)->bool{self.enabled}
@@ -52,16 +53,34 @@ impl Draft{
     pub fn clear(&mut self){*self=Self::default();}
     pub fn reconcile(&mut self,allowed:bool){if !allowed{self.clear();}}
     pub fn open(&mut self,allowed:bool)->bool{self.clear();self.enabled=allowed;allowed}
-    pub fn can_add(&self)->bool{self.enabled&&self.confirmed&&valid(self.entry)&&self.points.len()<MAX_ROWS&&!self.points.iter().any(|p|p[0]==self.entry[0]&&p[2]==self.entry[2])}
+    pub fn editing(&self)->Option<usize>{self.editing}
+    fn valid_entry(&self,except:Option<usize>)->bool{self.enabled&&self.confirmed&&valid(self.entry)&&!self.points.iter().enumerate().any(|(i,p)|Some(i)!=except&&p[0]==self.entry[0]&&p[2]==self.entry[2])}
+    pub fn can_add(&self)->bool{self.editing.is_none()&&self.points.len()<MAX_ROWS&&self.valid_entry(None)}
     pub fn add(&mut self,allowed:bool)->bool{
         self.reconcile(allowed);if !self.can_add(){return false;}
         self.points.push(self.entry);self.entry=[0;3];self.confirmed=false;self.result=None;true
     }
+    // Draft a correction without deleting or modifying the measured row.
+    // All row removals and calculations are blocked until save/cancel.
+    pub fn begin_edit(&mut self,allowed:bool,i:usize)->bool{
+        self.reconcile(allowed);if !self.enabled||self.editing.is_some(){return false;}
+        let Some(&entry)=self.points.get(i)else{return false;};self.entry=entry;self.confirmed=false;self.editing=Some(i);true
+    }
+    pub fn can_replace(&self)->bool{self.editing.is_some_and(|i|self.points.get(i).is_some()&&self.valid_entry(Some(i)))}
+    pub fn replace(&mut self,allowed:bool)->bool{
+        self.reconcile(allowed);if !self.can_replace(){return false;}
+        let Some(i)=self.editing else{return false;};if self.points[i]!=self.entry{self.points[i]=self.entry;self.result=None;}
+        self.editing=None;self.entry=[0;3];self.confirmed=false;true
+    }
+    pub fn cancel_edit(&mut self,allowed:bool)->bool{
+        self.reconcile(allowed);if self.editing.take().is_none(){return false;}
+        self.entry=[0;3];self.confirmed=false;true
+    }
     pub fn remove(&mut self,allowed:bool,i:usize)->bool{
-        self.reconcile(allowed);if !self.enabled||i>=self.points.len(){return false;}
+        self.reconcile(allowed);if !self.enabled||self.editing.is_some()||i>=self.points.len(){return false;}
         self.points.remove(i);self.result=None;true
     }
-    pub fn calculate(&mut self,allowed:bool){self.reconcile(allowed);if self.enabled{self.result=Some(fit(&self.points));}}
+    pub fn calculate(&mut self,allowed:bool){self.reconcile(allowed);if self.enabled&&self.editing.is_none(){self.result=Some(fit(&self.points));}}
 }
 
 #[cfg(test)]
@@ -79,6 +98,18 @@ mod tests{
         assert_eq!(fit(&[[0,0,0],[1000,500,0],[0,0,1000],[1000,500,1000]]),Err(Rejection::Tilt));
         assert_eq!(fit(&[[0,0,0],[1000,0,0],[0,0,1000],[1000,200,1000]]),Err(Rejection::Residual));
         assert_eq!(fit(&[[0,0,0],[1000,0,0],[0,0,1000],[10001,0,1000]]),Err(Rejection::Invalid));
+    }
+    #[test]fn correction_is_explicit_atomic_and_cancellable(){
+        let mut d=Draft::default();d.open(true);let original=[[0,0,0],[0,0,1000],[1000,0,0],[1000,0,1000]];
+        for p in original{d.entry=p;d.confirmed=true;assert!(d.add(true));}d.calculate(true);let before=d.result();assert!(before.unwrap().is_ok());
+        assert!(!d.begin_edit(true,4));assert!(d.begin_edit(true,1));assert_eq!(d.entry,original[1]);assert_eq!(d.editing(),Some(1));assert!(!d.confirmed&&!d.can_replace());
+        d.entry=[1000,55,1000];d.confirmed=true;assert!(!d.can_replace()&&!d.replace(true));assert!(!d.add(true)&&!d.remove(true,0)&&!d.begin_edit(true,2));d.calculate(true);
+        assert_eq!(d.points(),&original);assert_eq!(d.result(),before);assert!(d.cancel_edit(true));assert_eq!(d.points(),&original);assert_eq!(d.result(),before);
+        assert!(d.begin_edit(true,1));d.entry=[0,5,1000];d.confirmed=true;assert!(d.can_replace()&&d.replace(true));assert_eq!(d.points()[1],[0,5,1000]);assert_eq!(d.points().len(),4);assert!(d.result().is_none()&&!d.confirmed&&d.editing().is_none());
+        d.calculate(true);assert!(d.result().unwrap().is_ok());assert!(d.begin_edit(true,1));d.confirmed=true;assert!(d.replace(true));assert!(d.result().unwrap().is_ok()); // no changed data
+        assert!(d.begin_edit(true,2));d.entry=[1,2,3];d.confirmed=true;assert!(!d.replace(false));assert!(!d.enabled()&&d.points().is_empty()&&d.editing().is_none()&&d.result().is_none());
+        let mut full=Draft::default();full.open(true);for n in 0..MAX_ROWS{full.entry=[n as i32*100,0,0];full.confirmed=true;assert!(full.add(true));}
+        full.entry=[0,0,1000];full.confirmed=true;assert!(!full.can_add());assert!(full.begin_edit(true,MAX_ROWS-1));full.entry=[0,0,1000];full.confirmed=true;assert!(full.replace(true));assert_eq!(full.points().len(),MAX_ROWS);
     }
     #[test]fn explicit_add_and_no_stale_result(){
         let mut d=Draft::default();assert!(!d.open(false));assert!(!d.add(true));assert!(d.open(true));

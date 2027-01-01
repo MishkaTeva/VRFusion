@@ -1,5 +1,7 @@
 package com.vrfusion.tracker;
 
+import java.net.InetAddress;
+
 public final class TrackingDestinationTest {
     private static void check(boolean ok,String message){if(!ok)throw new AssertionError(message);}
     public static void main(String[] args){
@@ -16,6 +18,14 @@ public final class TrackingDestinationTest {
         check(!TrackingDestination.usableResolved(NumericIp.parseV4("127.0.0.1")),"DNS loopback refusal");
         check(!TrackingDestination.usableResolved(NumericIp.parseV6("fe80::1")),"unscoped link-local refusal");
         check(TrackingDestination.usableResolved(NumericIp.parseV4("192.168.4.2")),"unicast result");
+        InetAddress loopback=NumericIp.parseV4("127.0.0.1"),unscoped=NumericIp.parseV6("fe80::1");
+        InetAddress accepted=NumericIp.parseV4("192.168.4.2"),next=NumericIp.parseV6("2001:db8::1");
+        check(TrackingDestination.firstUsable(new InetAddress[]{loopback,null,unscoped,accepted,next})==accepted,
+                "unusable first DNS answer must not hide a later usable selected-host address");
+        check(TrackingDestination.firstUsable(new InetAddress[]{next,accepted})==next,"preserve OS DNS answer order");
+        check(TrackingDestination.firstUsable(new InetAddress[]{loopback,unscoped,null})==null,"reject all unusable answers");
+        check(TrackingDestination.firstUsable(null)==null&&TrackingDestination.firstUsable(new InetAddress[0])==null,
+                "empty answer set cannot grant a route");
         System.out.println("TRACKING_DESTINATION_PASS");
     }
 }

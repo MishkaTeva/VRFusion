@@ -30,7 +30,7 @@ use std::io::Read;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use radar_texture::{RadarTexture, TextureBackend};
-use radar::{decode_vfrd, VFRadarPacket, camera_frame_current, floor_ring, has_current_radar, lowest_hand, map_grid_pixel, measured_hands, tracked_radar_head, read_current_camera_frame, set_camera_enabled, current_frame_grid, RADAR_MAX_AGE};
+use radar::{decode_vfrd, VFRadarPacket, camera_frame_current, floor_ring, has_current_radar, lowest_hand, map_grid_pixel, measured_hands, nearest_obstacle_cell, tracked_radar_head, read_current_camera_frame, set_camera_enabled, current_frame_grid, RADAR_MAX_AGE};
 
 const HUD_W: usize = 340;
 const HUD_H: usize = 260;
@@ -633,6 +633,27 @@ fn render_floor_grid(c: &mut Canvas, pkt: Option<&VFRadarPacket>, alert_dist: f3
     }
 }
 
+// Mark only the confirmed occupied cell, not a physical direction or
+// calibrated distance to the head. Clip the reticle to the map rectangle
+// so an edge measurement cannot spill into labels or telemetry.
+fn render_nearest_reticle(c:&mut Canvas,rx0:isize,ry0:isize,gx:usize,gz:usize){
+    let cx=rx0+gx as isize*3+1;
+    let cy=ry0+gz as isize*3+1;
+    for dy in -8isize..=8 {
+        for dx in -8isize..=8 {
+            let px=cx+dx;let py=cy+dy;
+            if !(rx0..rx0+192).contains(&px)||!(ry0..ry0+192).contains(&py){continue;}
+            let radius=dx.abs().max(dy.abs());
+            // Square corner brackets with a dark outline, leaving the
+            // actual colored obstacle cell/hand/head marker visible.
+            if (5..=8).contains(&radius)&&dx.abs().min(dy.abs())>=3 {
+                let rgb=if (6..=7).contains(&radius){(255,232,140)}else{(6,10,16)};
+                c.blend_px(px,py,rgb.0,rgb.1,rgb.2,255);
+            }
+        }
+    }
+}
+
 fn render_radar_hud(c: &mut Canvas, pkt: &VFRadarPacket, alert_dist: f32) {
     c.clear(14, 17, 26, 220);
     let w = c.w as isize;
@@ -644,7 +665,11 @@ fn render_radar_hud(c: &mut Canvas, pkt: &VFRadarPacket, alert_dist: f32) {
 
     let zone = hud_notice::grid_safety(&pkt.grid, pkt.min_obs_dist, alert_dist);
     let warn = zone == hud_notice::GridSafety::NearObstacle;
-    let border_col = if warn { (255, 70, 70) } else { (0, 210, 255) };
+    let border_col = match zone {
+        hud_notice::GridSafety::NearObstacle => (255,70,70),
+        hud_notice::GridSafety::Unknown => (255,195,90),
+        hud_notice::GridSafety::MeasuredClear => (0,210,255),
+    };
     c.fill_rect(0, 0, w, 3, border_col.0, border_col.1, border_col.2, 255);
     c.fill_rect(0, h - 3, w, 3, border_col.0, border_col.1, border_col.2, 255);
     c.fill_rect(0, 0, 3, h, border_col.0, border_col.1, border_col.2, 255);
@@ -693,6 +718,9 @@ fn render_radar_hud(c: &mut Canvas, pkt: &VFRadarPacket, alert_dist: f32) {
         if let Some((hx,hz))=map_pt(pkt.head_x,pkt.head_z){c.fill_circle(hx,hz,6,0,220,255,255);}
     }
 
+    let nearest=nearest_obstacle_cell(pkt);
+    if let Some((gx,gz))=nearest {render_nearest_reticle(c,rx0,ry0,gx,gz);}
+
     // Right column telemetry
     let tx = 212isize;
     let obs_str = hud_text::obstacle(min_obs);
@@ -713,6 +741,9 @@ fn render_radar_hud(c: &mut Canvas, pkt: &VFRadarPacket, alert_dist: f32) {
     // stopped overlay. Keep it compact in the existing telemetry column.
     let seq = pkt.seq;
     c.draw_text(tx, 172, &format!("SEQ:{:04}", seq % 10000), 2, 140, 180, 210, 255);
+    let target_color=if nearest.is_some(){(255,232,140)}else{(145,165,185)};
+    c.draw_text(tx,196,hud_text::target(nearest.is_some()),2,target_color.0,target_color.1,target_color.2,255);
+    c.draw_text(tx,216,hud_text::MAP_ONLY,2,145,165,185,255);
 
     // Floor proximity bar at bottom
     let min_hand_y = lowest_hand(hands);
@@ -1195,7 +1226,7 @@ mod tests {
         assert_ne!(drawn, [8, 10, 16, 255]);
 
         render_radar_hud(&mut canvas, &pkt, 0.10);
-        assert_eq!(&canvas.buf[..4], &[0, 210, 255, 255]);
+        assert_eq!(&canvas.buf[..4], &[255, 195, 90, 255]);
         assert_eq!(&canvas.buf[cell..cell + 4], drawn);
 
         pkt.min_obs_dist = 0.09;
@@ -1228,7 +1259,7 @@ mod tests {
             }
         };
         render_radar_hud(&mut canvas, &pkt, 0.85);
-        assert_border(&canvas, [0, 210, 255, 255]);
+        assert_border(&canvas, [255, 195, 90, 255]);
         assert_eq!(count(&canvas, [0, 240, 120, 255]), 0);
         assert_eq!(count(&canvas, [255, 190, 120, 255]), 0);
         assert_eq!(lowest_hand(measured_hands(&pkt)), None);
@@ -1236,14 +1267,50 @@ mod tests {
         pkt.rhand_y = -0.12;
         assert_eq!(lowest_hand(measured_hands(&pkt)), Some(-0.12));
         render_radar_hud(&mut canvas, &pkt, 0.85);
-        assert_border(&canvas, [0, 210, 255, 255]);
+        assert_border(&canvas, [255, 195, 90, 255]);
         assert!(count(&canvas, [0, 240, 120, 255]) > 0);
         assert!(count(&canvas, [255, 190, 120, 255]) > 0);
         // Verify non-warning bottom bar ("HAND Y: 1.25M") and worst-case
         // right-column strings ("OBS:9.99M", "HGT:-1.65M") fit strictly inside the border.
         pkt.rhand_y = 1.25;
         render_radar_hud(&mut canvas, &pkt, 0.85);
-        assert_border(&canvas, [0, 210, 255, 255]);
+        assert_border(&canvas, [255, 195, 90, 255]);
+    }
+
+    #[test]
+    fn nearest_reticle_is_distinct_clipped_and_never_drawn_from_unknown_location(){
+        let mut pkt:VFRadarPacket=unsafe{std::mem::zeroed()};
+        pkt.grid_w=64;pkt.grid_h=64;pkt.kinect_tracking=1;pkt.head_y=1.6;
+        pkt.lhand_y=1.6;pkt.rhand_y=1.6;
+        pkt.nearest_obs_x=-2.0;pkt.nearest_obs_z=-2.0;pkt.min_obs_dist=8.0f32.sqrt();
+        pkt.grid[0]=100;
+        let mut c=Canvas::new(HUD_W,HUD_H);
+        render_radar_hud(&mut c,&pkt,0.85);
+        let target=[255,232,140,255];
+        let count_map=|c:&Canvas| {
+            let mut count=0;
+            for y in 38..230 {for x in 10..202 {
+                let i=(y*HUD_W+x)*4;if c.buf[i..i+4]==target{count+=1;}
+            }}
+            count
+        };
+        assert!(count_map(&c)>0);
+        // At map's upper-left edge, reticle cannot spill into header/side.
+        for y in 30..38{for x in 3..25{
+            let i=(y*HUD_W+x)*4;assert_ne!(c.buf[i..i+4],target);
+        }}
+        for y in 38..55{for x in 3..10{
+            let i=(y*HUD_W+x)*4;assert_ne!(c.buf[i..i+4],target);
+        }}
+        let cell=(39*HUD_W+11)*4;
+        let drawn=c.buf[cell..cell+4].to_vec();
+        pkt.min_obs_dist=99.0;render_radar_hud(&mut c,&pkt,0.85);
+        assert_eq!(count_map(&c),0);assert_eq!(&c.buf[cell..cell+4],drawn);
+        pkt.min_obs_dist=0.2;render_radar_hud(&mut c,&pkt,0.85);
+        assert_eq!(count_map(&c),0); // inconsistent position does not create target
+        assert_eq!(&c.buf[..4],&[255,70,70,255]); // retain reported distance warning
+        render_partial_hud(&mut c,None);
+        assert_eq!(count_map(&c),0);
     }
 
     #[test]
@@ -1269,7 +1336,7 @@ mod tests {
         pkt.min_obs_dist=-0.1;pkt.floor_y=f32::NAN;pkt.tilt_deg=f32::INFINITY;
         let mut canvas=Canvas::new(HUD_W,HUD_H);
         render_radar_hud(&mut canvas,&pkt,0.85);
-        assert_eq!(&canvas.buf[..4],&[0,210,255,255]);
+        assert_eq!(&canvas.buf[..4],&[255,195,90,255]);
         assert!(!canvas.buf.chunks_exact(4).any(|p|p==[0,240,120,255]||p==[0,220,255,255]));
         assert!(canvas.buf.chunks_exact(4).any(|p|p==[255,195,90,255]));
     }
@@ -1358,7 +1425,7 @@ mod tests {
 
     #[test]
     fn warning_strings_use_supported_bitmap_glyphs() {
-        for label in [hud_text::RADAR_NO_DATA, hud_text::RADAR_UNKNOWN_NOT_SAFE, hud_text::RADAR_LOW_GRID,hud_text::HAND_REPORTED] {
+        for label in [hud_text::RADAR_NO_DATA, hud_text::RADAR_UNKNOWN_NOT_SAFE, hud_text::RADAR_LOW_GRID,hud_text::HAND_REPORTED,hud_text::MAP_ONLY,hud_text::target(true),hud_text::target(false)] {
             for ch in label.chars().filter(|c| !c.is_ascii_whitespace()) {
                 let mut c = Canvas::new(12, 12);
                 let s = ch.to_string();

@@ -1388,7 +1388,16 @@ class StereoContractTest(unittest.TestCase):
         for forbidden in ("pcTrackingLease.claim(","manualStart(","startAudioSession(","startOrder.begin(","explicitVideoStart("):
             self.assertNotIn(forbidden,reject)
         self.assertNotIn("DEFAULT_TARGET_IP",service)
-        self.assertIn("TrackingDestination.usableResolved(candidate)",start)
+        self.assertLess(start.index("NumericIp.canResolveHost(hostToResolve)"),
+                        start.index("TrackingDestination.firstUsable(InetAddress.getAllByName(hostToResolve))"))
+        destination_source=source(ANDROID.with_name("TrackingDestination.java"))
+        select=java_block(destination_source,r"static InetAddress firstUsable\(InetAddress\[\] answers\)")
+        self.assertIn("for(InetAddresscandidate:answers)if(usableResolved(candidate))returncandidate;",select)
+        self.assertTrue(select.endswith("returnnull;"))
+        usable=java_block(destination_source,r"static boolean usableResolved\(InetAddress address\)")
+        self.assertIn("if(!unicast(address))returnfalse;",usable)
+        self.assertIn("address instanceof Inet6Address".replace(" ", "")+"&&address.isLinkLocalAddress()",usable)
+        self.assertIn("v6.getScopeId()>0||v6.getScopedInterface()!=null",usable)
         ui=java_block(source(ANDROID.with_name("MainActivity.java")),r"\bvoid\s+toggleTrackingService\(\)")
         self.assertLess(ui.index("TrackingDestination.normalize(raw)"),ui.index("retireCableTurn()"))
         self.assertLess(ui.index("if(destination==null)"),ui.index("dispatchTrackingIntent(intent)"))
@@ -1446,6 +1455,21 @@ class StereoContractTest(unittest.TestCase):
         self.assertLess(start.index("longticket=startOrder.begin(targetHost)"),start.index("TRACKING_STATUS.bind("))
         self.assertLess(start.index("!startOrder.finish(ticket)"),start.index("TRACKING_STATUS.failed(trackingStatusOwner,statusAttempt,ticket,true"))
         self.assertLess(start.index("if(pcStart&&!pcStartStillOwned(pcToken))"),start.index("TRACKING_STATUS.failed(trackingStatusOwner,statusAttempt,ticket,true"))
+        self.assertLess(start.index("startOrder.resolutionCurrent(ticket,SystemClock.elapsedRealtime())"),
+                        start.index("!startOrder.finish(ticket)"))
+        self.assertLess(start.index("if(destination==null||!timely)"),
+                        start.index("finishStartCommand(action,pcStart,pcToken,hostToResolve,destination"))
+        self.assertLess(start.index("startOrder.armResolution(ticket,SystemClock.elapsedRealtime())"),
+                        start.index("pcLeaseHandler.postDelayed(resolveDeadline,PcTrackingLease.StartOrder.RESOLUTION_TIMEOUT_MS)"))
+        self.assertLess(start.index("pcLeaseHandler.postDelayed(resolveDeadline,PcTrackingLease.StartOrder.RESOLUTION_TIMEOUT_MS)"),
+                        start.index("resolveExecutor.submit("))
+        self.assertIn("resolveDeadline=()->complete.accept(null);",start)
+        order=source(ANDROID.with_name("PcTrackingLease.java"))
+        self.assertIn("RESOLUTION_TIMEOUT_MS=10_000L",re.sub(r"\s+","",order))
+        timely=java_block(order,r"boolean resolutionCurrent\(long ticket,long now\)")
+        self.assertIn("pending()&&ticket==generation&&resolvingSince>=0&&now>=resolvingSince",timely)
+        self.assertIn("now-resolvingSince<RESOLUTION_TIMEOUT_MS",timely)
+        self.assertIn("retireResolution();",start)
         finish=java_block(service,r"\bint\s+finishStartCommand\([^)]*\)")
         self.assertLess(finish.index("startTracking("),finish.index("TRACKING_STATUS.active("))
         self.assertLess(finish.index("if(pcStart&&!pcStartStillOwned(pcToken))"),finish.index("TRACKING_STATUS.active("))

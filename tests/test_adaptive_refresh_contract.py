@@ -173,7 +173,7 @@ Assert-Equal $state.ConfirmedHz 120 'actual native eligibility updates independe
 
     def test_actual_loopback_probe_bound_and_prefix(self):
         self.run_checks(r"""
-foreach($n in $ast.FindAll({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and ($n.Name -in @('Initialize-RefreshProbeObserver','New-RefreshProbe','Close-RefreshProbe','Poll-DisplayRefresh') -or $n.Name -like 'Get-Reported*')},$true)) {
+foreach($n in $ast.FindAll({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and ($n.Name -in @('Initialize-RefreshProbeObserver','New-RefreshProbe','Close-RefreshProbe','Get-RefreshTypedReceipt','Complete-RefreshProbe','Poll-DisplayRefresh') -or $n.Name -like 'Get-Reported*')},$true)) {
     . ([scriptblock]::Create($n.Extent.Text))
 }
 if ('VrfusionTaskObserver' -as [type]) { throw 'observer already compiled before initialization fixture' }

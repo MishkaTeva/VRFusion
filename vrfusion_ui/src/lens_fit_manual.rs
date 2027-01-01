@@ -3,7 +3,15 @@
 use crate::manual_measurements::{fields,lines,number,Draft};
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]pub(crate) enum Eye{Left,Right}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]pub(crate) enum Channel{Red,Green,Blue}
-#[derive(Clone,Copy,Debug,PartialEq)]pub(crate) struct Fit{pub eye:Eye,pub channel:Channel,pub k1:f64,pub k2:f64,pub max_r:f64,pub derivative:f64,pub condition:f64,pub rms:f64,pub max_residual:f64,pub count:usize}
+#[derive(Clone,Copy,Debug,PartialEq)]pub(crate) struct Fit{pub eye:Eye,pub channel:Channel,pub k1:f64,pub k2:f64,pub max_r:f64,pub measured_min_r:f64,pub measured_max_r:f64,pub derivative:f64,pub condition:f64,pub rms:f64,pub max_residual:f64,pub count:usize}
+impl Fit{
+    // Derived model-versus-identity curve; not the original measurements.
+    // The independently measured radius span is retained as a coverage hint,
+    // so the UI can distinguish model extrapolation from measured support.
+    pub(crate) fn radial_delta_curve(&self)->[(f64,f64);33]{
+        std::array::from_fn(|i|{let r=self.max_r*i as f64/32.;let r2=r*r;(r,r*(self.k1*r2+self.k2*r2*r2))})
+    }
+}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]pub(crate) enum Rejection{Invalid,TooFew,Domain,Degenerate,Condition,Coeff,NonMonotonic,Residual}
 pub(crate) type Manual=Draft<Fit,Rejection>;
 fn derivative(k1:f64,k2:f64,r:f64)->f64{
@@ -35,12 +43,20 @@ pub(crate) fn fit(raw:&str)->Result<Fit,Rejection>{
     let(mut ss,mut max_residual)=(0.,0_f64);
     for &(r,rd)in &points{let r2=r*r;let err=(r*(1.+k1*r2+k2*r2*r2)-rd).abs();if !err.is_finite(){return Err(Rejection::Residual);}ss+=err*err;max_residual=max_residual.max(err);}
     let rms=(ss/points.len() as f64).sqrt();if !rms.is_finite()||max_residual>0.005{return Err(Rejection::Residual);}
-    Ok(Fit{eye,channel,k1,k2,max_r,derivative,condition,rms,max_residual,count:points.len()})
+    Ok(Fit{eye,channel,k1,k2,max_r,measured_min_r:low,measured_max_r:high,derivative,condition,rms,max_residual,count:points.len()})
 }
 #[cfg(test)]mod tests{
     use super::*;
     fn make(k1:f64,k2:f64,bad:bool)->String{let mut s="VRFUSION_LENS_RADIAL_V1\nSCOPE right blue 1\n".to_owned();for i in 1..=10{let r=i as f64/10.;let rd=r*(1.+k1*r*r+k2*r*r*r*r)+if bad&&i==4{0.03}else{0.};s+=&format!("POINT {r:.12} {rd:.12}\n");}s}
     #[test]fn known_channels_and_rejections(){for i in -10..=10{for j in 0..=10{let a=i as f64/100.;let b=j as f64/100.;let f=fit(&make(a,b,false)).unwrap();assert_eq!((f.eye,f.channel),(Eye::Right,Channel::Blue));assert!((f.k1-a).abs()<1e-9&&(f.k2-b).abs()<1e-9&&f.rms<1e-9);}}
         assert_eq!(fit(&make(-0.15,0.07,true)),Err(Rejection::Residual));assert_eq!(fit(&make(-0.6,0.0,false)),Err(Rejection::NonMonotonic));assert_eq!(fit(&make(2.,0.,false)),Err(Rejection::Coeff));assert_eq!(fit(&make(0.,0.,false).replace("SCOPE right","SCOPE other")),Err(Rejection::Invalid));assert_eq!(fit(&make(0.,0.,false).replace("blue 1","blue 0")),Err(Rejection::Domain));assert_eq!(fit(&format!("VRFUSION_LENS_RADIAL_V1\nSCOPE left green 1\n{}","POINT 0.1 0.1\n".repeat(6))),Err(Rejection::Degenerate));}
+    #[test]fn radial_model_preview_marks_measured_support_separately(){
+        let mut raw="VRFUSION_LENS_RADIAL_V1\nSCOPE left green 1\n".to_owned();
+        for i in 2..=8{let r=i as f64/10.;let d=r*(1.+0.1*r*r-0.025*r.powi(4));raw+=&format!("POINT {r:.12} {d:.12}\n");}
+        let f=fit(&raw).unwrap();assert_eq!((f.measured_min_r,f.measured_max_r,f.max_r),(0.2,0.8,1.0));
+        let curve=f.radial_delta_curve();assert_eq!(curve[0],(0.,0.));assert_eq!(curve[32].0,1.);
+        for (i,&(r,d)) in curve.iter().enumerate(){assert_eq!(r,i as f64/32.);assert!(d.is_finite()&&(d-r*(0.1*r*r-0.025*r.powi(4))).abs()<1e-10);}
+        let identity=fit(&make(0.,0.,false)).unwrap().radial_delta_curve();assert!(identity.iter().all(|(_,d)|d.abs()<1e-12));
+    }
     #[test]fn derivative_interior_minimum(){let r=derivative(-0.8,0.6,1.);assert!((r-0.52).abs()<1e-12);assert!(r<derivative(-0.8,0.6,0.)&&r<1.-2.4+3.);}
 }

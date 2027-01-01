@@ -33,6 +33,7 @@ struct VramSample {
     uint64_t currentUsageBytes = 0;
     uint64_t timestampMs = 0;
     VramQueryStatus status = VramQueryStatus::Unavailable;
+    uint64_t epoch = 0;
 };
 
 struct VramAdvisory {
@@ -55,13 +56,7 @@ public:
 
     void Reset() noexcept {
         baselineBudget_ = 0;
-        lastTimestampMs_ = 0;
-        hasTimestamp_ = false;
-        highStreak_ = 0;
-        elevatedStreak_ = 0;
-        highExitStreak_ = 0;
-        calmStreak_ = 0;
-        state_ = VramPressure::Unknown;
+        BeginEpoch(0);
     }
 
     VramAdvisory Observe(const VramSample& sample) noexcept {
@@ -70,6 +65,9 @@ public:
             Reset();
             return out;
         }
+        // The budget peak spans the session. Pressure and its supporting
+        // readings belong only to the epoch printed on the advisory.
+        if (sample.epoch != epoch_) BeginEpoch(sample.epoch);
         if (hasTimestamp_ && sample.timestampMs == lastTimestampMs_) {
             // Duplicate timestamp must never advance hysteresis streaks.
             out.usagePermille = RatioPermille(sample.currentUsageBytes, sample.budgetBytes);
@@ -216,6 +214,17 @@ public:
     }
 
 private:
+    void BeginEpoch(uint64_t epoch) noexcept {
+        epoch_ = epoch;
+        lastTimestampMs_ = 0;
+        hasTimestamp_ = false;
+        highStreak_ = 0;
+        elevatedStreak_ = 0;
+        highExitStreak_ = 0;
+        calmStreak_ = 0;
+        state_ = VramPressure::Unknown;
+    }
+
     // Exact pure-integer floor((r * factor) / den) for 0 <= r < den, factor <= 1000.
     // Avoids floating-point rounding (e.g., MSVC 64-bit long double rounding
     // (UINT64_MAX - 1) / UINT64_MAX up to 1000 instead of truncating to 999).
@@ -249,6 +258,7 @@ private:
     }
 
     uint64_t baselineBudget_ = 0;
+    uint64_t epoch_ = 0;
     uint64_t lastTimestampMs_ = 0;
     bool hasTimestamp_ = false;
     uint32_t highStreak_ = 0;

@@ -3,8 +3,48 @@
 #include <iostream>
 #include "vram_budget_guard.h"
 
+static void TestEpochBoundaries() {
+    using namespace vrfusion_native;
+    VramBudgetGuard guard;
+    uint64_t tick = 0;
+    auto observe = [&](uint64_t epoch, uint64_t usage, uint64_t budget = 1000) {
+        tick += 1000;
+        return guard.Observe({budget, usage, tick, VramQueryStatus::Ok, epoch});
+    };
+
+    // Scene -> black -> scene. Deadband usage cannot keep a previous
+    // epoch's OverBudget warning alive, but a real excess is immediate.
+    assert(observe(2, 1001).pressure == VramPressure::OverBudget);
+    auto a = observe(3, 900);
+    assert(a.pressure == VramPressure::Normal && !a.suggestLowerRenderScale && !a.suppressAutoNetworkBlame);
+    assert(observe(3, 1001).pressure == VramPressure::OverBudget);
+    assert(observe(4, 900).pressure == VramPressure::Normal);
+    assert(observe(5, 1001).pressure == VramPressure::OverBudget);
+
+    // No black sample between two scenes. Epoch identity, not parity,
+    // determines whether consecutive observations belong together.
+    for (uint64_t epoch : {6u, 8u}) {
+        assert(observe(epoch, 950).pressure == VramPressure::Normal);
+        assert(observe(epoch, 950).pressure == VramPressure::Normal);
+    }
+    assert(observe(8, 950).pressure == VramPressure::High);
+    assert(observe(8, 900).pressure == VramPressure::High);
+
+    // Keep the session peak budget across transitions, but build a fresh
+    // shrink streak and ignore duplicate timestamps within each epoch.
+    assert(observe(9, 100, 800).pressure == VramPressure::Normal);
+    assert(observe(9, 100, 800).pressure == VramPressure::Normal);
+    a = observe(10, 100, 800);
+    assert(a.pressure == VramPressure::Normal && a.budgetShrinkPermille == 200);
+    assert(guard.Observe({800, 100, tick, VramQueryStatus::Ok, 10}).pressure == VramPressure::Normal);
+    assert(observe(10, 100, 800).pressure == VramPressure::Normal);
+    assert(observe(10, 100, 800).pressure == VramPressure::Elevated);
+    assert(observe(12, 100, 800).pressure == VramPressure::Normal);
+}
+
 int main() {
     using namespace vrfusion_native;
+    TestEpochBoundaries();
 
     VramBudgetGuard guard;
     constexpr uint64_t k8Gb = 8ULL * 1024 * 1024 * 1024;

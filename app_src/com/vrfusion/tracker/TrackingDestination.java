@@ -24,6 +24,13 @@ final class TrackingDestination {
         }
         return true;
     }
+    /** DNS answers retain OS order, but an unusable first address is not a
+     * reason to discard a later unicast answer for the same explicit host. */
+    static InetAddress firstUsable(InetAddress[] answers) {
+        if(answers==null)return null;
+        for(InetAddress candidate:answers)if(usableResolved(candidate))return candidate;
+        return null;
+    }
     static String normalize(String raw) {
         if(raw==null||raw.length()>1024)return null;
         for(int i=0;i<raw.length();i++){

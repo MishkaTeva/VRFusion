@@ -26,8 +26,9 @@ public final class UpdateApkProvider extends ContentProvider {
         return new File(apkFile(context).getParentFile(), APK_FILE_NAME + ".part");
     }
 
-    static boolean download(android.content.Context context, UpdateChecker.UpdateInfo info,UpdateChecker.Progress progress) {
-        return VERIFIED.download(info,partFile(context),apkFile(context),progress,android.os.SystemClock::elapsedRealtimeNanos);
+    static boolean download(android.content.Context context, UpdateChecker.UpdateInfo info,UpdateChecker.Progress progress,
+                            UpdateChecker.DownloadCancellation cancellation) {
+        return VERIFIED.download(info,partFile(context),apkFile(context),progress,android.os.SystemClock::elapsedRealtimeNanos,cancellation);
     }
 
     static boolean available(android.content.Context context) {

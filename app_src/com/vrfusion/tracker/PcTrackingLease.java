@@ -41,8 +41,10 @@ final class PcTrackingLease {
 
     /** Main-looper order for accepted tracking requests, independent of other service actions. */
     static final class StartOrder {
+        static final long RESOLUTION_TIMEOUT_MS=10_000L;
         private int latestStartId;
         private long generation;
+        private long resolvingSince=-1L;
         private String pendingTarget;
 
         void observe(int startId) { latestStartId = startId; }
@@ -55,7 +57,17 @@ final class PcTrackingLease {
             if(pcOwned)return RejectedAction.KEEP_PC;
             return running||pending()?RejectedAction.KEEP_MANUAL:RejectedAction.RETIRE_IDLE;
         }
-        long begin(String target) { pendingTarget = normalizeTarget(target); return ++generation; }
+        long begin(String target) { pendingTarget = normalizeTarget(target); resolvingSince=-1L; return ++generation; }
+        // The resolver's deadline does not follow a same-target PC renewal.
+        // A newly accepted intent gets its own generation and receipt.
+        boolean armResolution(long ticket,long now) {
+            if(!pending()||ticket!=generation||now<0||resolvingSince>=0)return false;
+            resolvingSince=now;return true;
+        }
+        boolean resolutionCurrent(long ticket,long now) {
+            return pending()&&ticket==generation&&resolvingSince>=0&&now>=resolvingSince
+                    &&now-resolvingSince<RESOLUTION_TIMEOUT_MS;
+        }
         boolean matchesPendingTarget(String target) {
             return pendingTarget != null && pendingTarget.equals(normalizeTarget(target));
         }
@@ -64,10 +76,10 @@ final class PcTrackingLease {
         }
         boolean finish(long ticket) {
             if (!pending() || ticket != generation) return false;
-            pendingTarget = null;
+            pendingTarget = null; resolvingSince=-1L;
             return true;
         }
-        void cancel() { pendingTarget = null; generation++; }
+        void cancel() { pendingTarget = null; resolvingSince=-1L; generation++; }
 
         static boolean sameTarget(String a,String b) {
             return a!=null&&b!=null&&normalizeTarget(a).equals(normalizeTarget(b));

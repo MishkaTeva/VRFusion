@@ -3608,13 +3608,16 @@ static void KinectThread() {
             NUI_SKELETON_FRAME frame{};
             const auto frameGeneration=PendingFbtGeneration();
             const auto autoFrameGeneration=PendingFbtAutoGeneration();
-            if (SafeGetSkeletonFrame(sensor, 100, &frame)) {
-                const uint64_t skeletonSampleMs=GetTickCount64();
-                // The raw SDK timestamp is an ordering witness, not a PC
-                // capture timestamp. A later receipt cannot renew an old frame.
-                const bool alignmentFrameCurrent=alignmentFrames.Observe(
-                    frame.liTimeStamp.QuadPart>0?static_cast<uint64_t>(frame.liTimeStamp.QuadPart):0,
-                    skeletonSampleMs);
+            const bool skeletonRead=SafeGetSkeletonFrame(sensor, 100, &frame);
+            const uint64_t skeletonSampleMs=GetTickCount64();
+            // The raw SDK timestamp is an ordering witness, not a PC capture
+            // timestamp. A later receipt cannot renew an old frame for ANY
+            // consumer: floor, body selection, ordinary pose/motion, optional
+            // calibration guards, or measured skeleton-budget work.
+            const bool alignmentFrameCurrent=skeletonRead && alignmentFrames.Observe(
+                frame.liTimeStamp.QuadPart>0?static_cast<uint64_t>(frame.liTimeStamp.QuadPart):0,
+                skeletonSampleMs);
+            if (alignmentFrameCurrent) {
                 skeletonDiag.Acquisition(vrfusion::KinectAcquisition::Frame,skeletonSampleMs);
                 const bool motionStableAtSample=g_kinectTiltMailbox.MotionStable();
                 const auto shadowTiltAtReceipt=g_kinectTiltMailbox.StableGeneration();
@@ -4592,7 +4595,9 @@ static void KinectThread() {
                 }
 
                 if (found) {
-                    lastTrackedBodyMs = GetTickCount64();
+                    // Freshness belongs to the acquired body measurement,
+                    // not the later completion of potentially expensive work.
+                    lastTrackedBodyMs = skeletonSampleMs;
                     g_kinectTracking = true;
                     lostFrames = 0;
                 } else {
@@ -4620,6 +4625,10 @@ static void KinectThread() {
                     std::chrono::steady_clock::now() - skeletonWorkStart).count();
                 frameBudget.ObserveSkeletonWorkMs(GetTickCount64(), skeletonWorkMs);
             } else {
+                // A failed read and an unusable SDK frame share the existing
+                // acquisition-loss path. The old frame cannot renew any body,
+                // floor, pose or measurement receipt. Elapsed-time expiry
+                // below still applies, rather than fabricating a new sample.
                 RetireElbowPreview();RetireSoleReference();RetireDepthPair();
                 if(g_trackerLeftElbow)g_trackerLeftElbow->SetAdaptiveElbowOutput(false);
                 if(g_trackerRightElbow)g_trackerRightElbow->SetAdaptiveElbowOutput(false);

@@ -3373,6 +3373,12 @@ class DriverPoseTests(unittest.TestCase):
         self.assertIn("lastMeasuredRadarHeadMs = skeletonSampleMs;",kinect)
         self.assertIn("lastRadarHeadFloorMs = floorBasis.measured ? lastMeasuredFloorMs : 0;",kinect)
         self.assertLess(kinect.index("const uint64_t skeletonSampleMs=GetTickCount64();"),kinect.index("SafeSmoothSkeleton(sensor"))
+        admission=kinect.index("if (alignmentFrameCurrent) {")
+        self.assertLess(kinect.index("const bool alignmentFrameCurrent=skeletonRead && alignmentFrames.Observe("),admission)
+        self.assertLess(admission,kinect.index("skeletonDiag.Acquisition(vrfusion::KinectAcquisition::Frame,skeletonSampleMs);"))
+        self.assertLess(admission,kinect.index("g_lastRadarFloorSampleMs = skeletonSampleMs;"))
+        self.assertLess(admission,kinect.index("lastTrackedBodyMs = skeletonSampleMs;"))
+        self.assertLess(admission,kinect.index("frameBudget.ObserveSkeletonWorkMs(GetTickCount64(), skeletonWorkMs);"))
         radar=kinect[kinect.index("if (SafeGetImageFrame(sensor, hDepthStream, &imgFrame))"):kinect.index("if ((activeMode == 1 || activeMode == 4)")]
         self.assertLess(radar.index("const uint64_t depthSampleMs = GetTickCount64();"),radar.index("pTex->LockRect"))
         self.assertIn("gridFloorMs = g_lastRadarFloorSampleMs;",radar)

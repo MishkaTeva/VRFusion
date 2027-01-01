@@ -9,6 +9,10 @@ pub(super) const RADAR_UNKNOWN_NOT_SAFE: &str = "UNKNOWN IS NOT SAFE";
 // The unknown classification covers sparse grid OR unavailable distance.
 pub(super) const RADAR_LOW_GRID: &str = "RADAR UNKNOWN";
 pub(super) const HAND_REPORTED: &str = "HAND Y REPORTED";
+pub(super) const MAP_ONLY: &str = "MAP ONLY";
+pub(super) fn target(located:bool)->&'static str {
+    if located {"TARGET:ON"} else {"TARGET:--"}
+}
 
 pub(super) fn object_near(meters: f32) -> String {
     format!("OBJECT NEAR: {meters:.2}M")
@@ -52,6 +56,9 @@ mod tests {
     #[test]
     fn hud_copy_preserves_values_and_placeholders() {
         assert_eq!(RADAR_LOW_GRID, "RADAR UNKNOWN");
+        assert_eq!(MAP_ONLY, "MAP ONLY");
+        assert_eq!(target(true), "TARGET:ON");
+        assert_eq!(target(false), "TARGET:--");
         assert_eq!(object_near(0.55), "OBJECT NEAR: 0.55M");
         assert_eq!(obstacle(Some(1.0)), "OBS:1.00M");
         assert_eq!(obstacle(None), "OBS:--");

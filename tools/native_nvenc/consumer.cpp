@@ -613,7 +613,7 @@ struct Consumer{
   // never relabel an old pipe line with the launcher's later epoch.
   const LONG64 observedEpoch=epoch;
   if(observedEpoch<=0||vramSeq==UINT64_MAX||cancelled()||!alive(true)||currentEpoch()!=observedEpoch)return;
-  vrfusion_native::VramSample sample{};sample.timestampMs=GetTickCount64();
+  vrfusion_native::VramSample sample{};sample.epoch=static_cast<uint64_t>(observedEpoch);sample.timestampMs=GetTickCount64();
   if(!sample.timestampMs)return;
   DXGI_QUERY_VIDEO_MEMORY_INFO info{};
   if(adapter3&&SUCCEEDED(adapter3->QueryVideoMemoryInfo(0,DXGI_MEMORY_SEGMENT_GROUP_LOCAL,&info))){

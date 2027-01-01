@@ -15,19 +15,29 @@ pub(crate) fn draw(ui:&mut egui::Ui,en:bool,d:&mut Draft,allowed:bool){
         ui.label(*axis);if ui.add(egui::DragValue::new(&mut d.entry[i]).range(-10000..=10000).speed(1.).suffix(" mm")).changed(){d.confirmed=false;}
     }});
     ui.checkbox(&mut d.confirmed,Text::FloorFitManualConfirm.get(en));
-    if d.confirmed&&!d.can_add(){ui.weak(if d.points().len()>=MAX_ROWS{Text::FloorFitManualFull}else{Text::FloorFitManualInvalid}.get(en));}
-    if ui.add_enabled(d.can_add(),egui::Button::new(Text::FloorFitManualAdd.get(en))).clicked(){d.add(allowed);}
+    if let Some(i)=d.editing(){
+        ui.weak(if en{format!("Correcting point {}. The original remains until you confirm.",i+1)}else{format!("Исправление точки {}. Исходная точка остаётся до подтверждения.",i+1)});
+        if d.confirmed&&!d.can_replace(){ui.weak(Text::FloorFitManualInvalid.get(en));}
+        ui.horizontal_wrapped(|ui|{
+            if ui.add_enabled(d.can_replace(),egui::Button::new(if en{"Confirm correction"}else{"Подтвердить исправление"})).clicked(){d.replace(allowed);}
+            if ui.button(if en{"Cancel correction"}else{"Отменить исправление"}).clicked(){d.cancel_edit(allowed);}
+        });
+    }else{
+        if d.confirmed&&!d.can_add(){ui.weak(if d.points().len()>=MAX_ROWS{Text::FloorFitManualFull}else{Text::FloorFitManualInvalid}.get(en));}
+        if ui.add_enabled(d.can_add(),egui::Button::new(Text::FloorFitManualAdd.get(en))).clicked(){d.add(allowed);}
+    }
     ui.label(format!("{}: {} / {}",Text::FloorFitManualRows.get(en),d.points().len(),MAX_ROWS));
-    let mut remove=None;
+    let mut remove=None;let mut edit=None;let editing=d.editing();
     egui::ScrollArea::vertical().id_salt("floor_manual_points").max_height(172.).show(ui,|ui|{
         egui::Grid::new("floor_manual_grid").striped(true).show(ui,|ui|{
-            for (i,p) in d.points().iter().enumerate(){ui.label(format!("{:2}.  X {:+}  Y {:+}  Z {:+}",i+1,p[0],p[1],p[2]));
-                if ui.small_button(Text::FloorFitManualRemove.get(en)).clicked(){remove=Some(i);}ui.end_row();}
+            for (i,p) in d.points().iter().enumerate(){let row=format!("{:2}.  X {:+}  Y {:+}  Z {:+}",i+1,p[0],p[1],p[2]);if editing==Some(i){ui.label(egui::RichText::new(row).strong());}else{ui.label(row);}
+                if ui.add_enabled(editing.is_none(),egui::Button::new(if en{"Edit"}else{"Исправить"}).small()).clicked(){edit=Some(i);}
+                if ui.add_enabled(editing.is_none(),egui::Button::new(Text::FloorFitManualRemove.get(en)).small()).clicked(){remove=Some(i);}ui.end_row();}
         });
     });
-    if let Some(i)=remove{d.remove(allowed,i);}
-    if ui.add_enabled(d.points().len()>=4,egui::Button::new(Text::FloorFitManualCalculate.get(en))).clicked(){d.calculate(allowed);}
-    if let Some(r)=d.result(){match r {
+    if let Some(i)=edit{d.begin_edit(allowed,i);}else if let Some(i)=remove{d.remove(allowed,i);}
+    if ui.add_enabled(d.editing().is_none()&&d.points().len()>=4,egui::Button::new(Text::FloorFitManualCalculate.get(en))).clicked(){d.calculate(allowed);}
+    if let Some(r)=d.result().filter(|_|d.editing().is_none()){match r {
         Ok(f)=>{
             ui.label(Text::FloorFitManualAccepted.get(en));
             ui.monospace(format!("Y = {:+.5} X {:+.5} Z {:+.5} m",f.slope_x,f.slope_z,f.offset_m));

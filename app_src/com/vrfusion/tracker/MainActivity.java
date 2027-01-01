@@ -5092,19 +5092,20 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
 
     private void applyUpdateButton(Button button) {
         if (button == null) return;
-        // Expired/backward-clock release metadata must not leave an enabled
-        // update button. A busy download remains subject to fresh() before
-        // an installer can be presented.
+        // Expired release metadata revokes install authority, not the live
+        // transfer controls. Keep the owned download cancellable until it retires.
         UPDATES.fresh(SystemClock.elapsedRealtime());
-        UpdateChecker.UpdateInfo info = UPDATES.info();
+        UpdateChecker.UpdateInfo transfer = UPDATES.downloadInfo();
+        UpdateChecker.UpdateInfo info = transfer != null ? transfer : UPDATES.info();
         if (info == null) {
             button.setVisibility(View.GONE);
             return;
         }
         int percent=UPDATES.downloadPercent();
-        String label=percent==100?text(R.string.update_verifying,info.tag):percent>=0?text(R.string.update_downloading_progress,info.tag,percent):
+        String label=UPDATES.cancelling()?text(R.string.update_cancelling,info.tag):
+                percent==100?text(R.string.update_verifying,info.tag):percent>=0?text(R.string.update_downloading_progress,info.tag,percent):
                 UPDATES.busy()?text(R.string.update_downloading,info.tag):text(R.string.update_available_button,info.tag);
-        button.setEnabled(!UPDATES.busy());
+        button.setEnabled(transfer!=null?!UPDATES.cancelling():!UPDATES.busy());
         setTextIfChanged(button, label);
         button.setContentDescription(label);
         button.setVisibility(View.VISIBLE);
@@ -5125,6 +5126,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             case CHECK_CURRENT: showCenteredNotice(text(R.string.update_check_current)); return;
             case CHECK_FAILED: showCenteredNotice(text(R.string.update_check_failed)); return;
             case FAILED: showCenteredNotice(text(R.string.update_download_failed)); return;
+            case CANCELLED: showCenteredNotice(text(R.string.update_cancelled)); return;
             case READY: break;
         }
         if (!UpdateApkProvider.available(this)) {
@@ -5152,7 +5154,12 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     }
 
     private void openAvailableUpdate() {
-        if (!isAlive(this) || !videoResumed || UPDATES.busy()) return;
+        if (!isAlive(this) || !videoResumed) return;
+        if (UPDATES.cancelDownload()) {
+            applyAvailableUpdate();
+            return; // worker owns its bounded shutdown; no second download yet
+        }
+        if (UPDATES.busy()) return;
         cancelLocalCodecAdvertisement();
         cancelGyroRestDiagnostic();
         cancelLocalProximityDiagnostic();
@@ -5218,7 +5225,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             try{ok=UpdateApkProvider.download(application,info,bytes->main.post(()->{
                 if(!UPDATES.reportProgress(ticket,bytes))return;
                 MainActivity target=activeMainActivity;if(isAlive(target)&&target.videoResumed)target.applyAvailableUpdate();
-            }));}
+            }),ticket.cancellation);}
             finally{final boolean verified=ok;postUpdateResult(()->UPDATES.finishDownload(ticket,verified));}
         },"vrfusion-apk-dl");
         thread.setDaemon(true);

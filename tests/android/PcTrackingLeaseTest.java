@@ -69,8 +69,40 @@ public final class PcTrackingLeaseTest {
         equal(false,lease.liveOwner(A,20002));
     }
 
+    private static void boundedDnsReceipt() {
+        PcTrackingLease.StartOrder order=new PcTrackingLease.StartOrder();
+        PcTrackingLease owned=new PcTrackingLease();
+        final long start=1000L,budget=PcTrackingLease.StartOrder.RESOLUTION_TIMEOUT_MS;
+        order.observe(10);
+        long first=order.begin("old.example");
+        equal(true,order.armResolution(first,start));
+        equal(false,order.armResolution(first,start+1)); // same retry must not extend DNS
+        equal(false,order.resolutionCurrent(first,start-1));
+        equal(true,order.resolutionCurrent(first,start));
+        equal(true,order.resolutionCurrent(first,start+budget-1));
+        equal(false,order.resolutionCurrent(first,start+budget));
+        equal(PcTrackingLease.Claim.OWNED,owned.claim(A,true,start));
+        equal(PcTrackingLease.Claim.OWNED,owned.claim(A,order.matchesPendingTarget("OLD.EXAMPLE"),start+budget-1));
+        equal(true,owned.liveOwner(A,start+budget)); // renewal ≠ DNS authority
+        equal(false,order.resolutionCurrent(first,start+budget));
+        // A timeout retires exactly its callback generation. A delayed result
+        // that would otherwise succeed cannot affect the replacement start.
+        equal(true,order.finish(first));equal(false,order.pending());
+        order.observe(11);long replacement=order.begin("new.example");
+        equal(true,order.armResolution(replacement,start+budget));
+        equal(false,order.finish(first));equal(false,order.resolutionCurrent(first,start+budget+1));
+        equal(true,order.resolutionCurrent(replacement,start+budget+1));
+        equal(true,order.finish(replacement));equal(false,order.resolutionCurrent(replacement,start+budget+1));
+        long stopped=order.begin("stop.example");equal(true,order.armResolution(stopped,start+budget));
+        order.cancel();equal(false,order.finish(stopped));equal(false,order.resolutionCurrent(stopped,start+budget+1));
+        long extreme=order.begin("extreme.example");equal(true,order.armResolution(extreme,Long.MAX_VALUE-1));
+        equal(true,order.resolutionCurrent(extreme,Long.MAX_VALUE)); // no overflow constructing deadline
+        order.cancel();
+    }
+
     public static void main(String[] args) {
         rejectedActions();
+        boundedDnsReceipt();
         readOnlyAuthorityAndClockBounds();
         PcTrackingLease lease = new PcTrackingLease();
         equal(PcTrackingLease.Claim.INVALID, lease.claim("bad", true, 0));

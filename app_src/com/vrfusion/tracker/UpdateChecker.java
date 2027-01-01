@@ -17,6 +17,7 @@ import java.util.Map;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.function.LongSupplier;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Pure-Java GitHub Releases update checker (no android.* dependencies so JVM
@@ -397,12 +398,27 @@ public final class UpdateChecker {
     interface ConnectionFactory { HttpURLConnection open(URL url) throws IOException; }
     interface Progress {void transferred(long bytes);}
     private static final Progress NO_PROGRESS=bytes->{};
+    /** One revocable gesture, shared by the main looper, downloader and APK proof. */
+    static final class DownloadCancellation {
+        private final AtomicBoolean cancelled=new AtomicBoolean();
+        boolean cancel(){return cancelled.compareAndSet(false,true);}
+        boolean cancelled(){return cancelled.get();}
+    }
     /** One monotonic budget spans connection, redirects, body, verification and publication.
      * Per-call socket timeouts are capped by it; a late OS return cannot publish proof. */
     private static final class Budget {
         final LongSupplier clock;final long started,limit;long high;
-        Budget(LongSupplier clock,long limit){this.clock=clock;this.limit=limit;started=clock.getAsLong();}
-        long remaining()throws IOException{long elapsed=clock.getAsLong()-started;if(elapsed<0||elapsed<high||elapsed>=limit)throw new IOException("update budget expired");high=elapsed;return limit-elapsed;}
+        final DownloadCancellation cancellation;
+        Budget(LongSupplier clock,long limit){this(clock,limit,null);}
+        Budget(LongSupplier clock,long limit,DownloadCancellation cancellation){
+            this.clock=clock;this.limit=limit;this.cancellation=cancellation;started=clock.getAsLong();
+        }
+        long remaining()throws IOException{
+            if(cancellation!=null&&cancellation.cancelled())throw new IOException("update cancelled");
+            long elapsed=clock.getAsLong()-started;
+            if(elapsed<0||elapsed<high||elapsed>=limit)throw new IOException("update budget expired");
+            high=elapsed;return limit-elapsed;
+        }
         int timeout(int cap)throws IOException{return (int)Math.min(cap,(remaining()+999_999L)/1_000_000L);}
         void check()throws IOException{remaining();}
     }
@@ -540,29 +556,39 @@ public final class UpdateChecker {
     static final class VerifiedApk {
         private File file;
         private long bytes, modified;
-        synchronized void clear() { file = null; }
+        private DownloadCancellation proofCancellation;
+        synchronized void clear() { file = null; proofCancellation = null; }
         boolean download(UpdateInfo info, File part, File apk, ConnectionFactory factory) {return download(info,part,apk,factory,NO_PROGRESS);}
         boolean download(UpdateInfo info,File part,File apk,ConnectionFactory factory,Progress progress){return download(info,part,apk,factory,progress,System::nanoTime);}
         boolean download(UpdateInfo info,File part,File apk,ConnectionFactory factory,Progress progress,LongSupplier clock){
-            clear();Budget budget=new Budget(clock,DOWNLOAD_BUDGET_NS);
+            return download(info,part,apk,factory,progress,clock,new DownloadCancellation());
+        }
+        boolean download(UpdateInfo info,File part,File apk,ConnectionFactory factory,Progress progress,LongSupplier clock,DownloadCancellation cancellation){
+            if(cancellation==null)return false;
+            clear();Budget budget=new Budget(clock,DOWNLOAD_BUDGET_NS,cancellation);
             if(!downloadApk(info,part,apk,factory,budget,progress))return false;
             synchronized(this){
                 if(!apk.isFile()||apk.length()!=info.apkSize)return false;
                 long actual=apk.length(),changed=apk.lastModified();
                 try{budget.check();}catch(IOException expired){return false;}
-                bytes=actual;modified=changed;file=apk;return true;
+                bytes=actual;modified=changed;file=apk;proofCancellation=cancellation;return !cancellation.cancelled();
             }
         }
-        boolean download(UpdateInfo info,File part,File apk,Progress progress,LongSupplier clock){return download(info,part,apk,HTTPS,progress,clock);}
+        boolean download(UpdateInfo info,File part,File apk,Progress progress,LongSupplier clock,DownloadCancellation cancellation){
+            return download(info,part,apk,HTTPS,progress,clock,cancellation);
+        }
         synchronized File resolve(File apk) {
-            return apk.equals(file) && apk.isFile() && apk.length() == bytes && apk.lastModified() == modified
+            // Cancel may win even after rename/proof publication, before the
+            // main looper consumes completion. Such an APK is never exposed.
+            return proofCancellation!=null&&!proofCancellation.cancelled()&&apk.equals(file)
+                    && apk.isFile() && apk.length() == bytes && apk.lastModified() == modified
                     ? apk : null;
         }
     }
 
     /** Main-looper state survives Activity replacement; workers post immutable results. */
     static final class State {
-        enum Completion { NONE, READY, FAILED, CHECK_AVAILABLE, CHECK_CURRENT, CHECK_FAILED }
+        enum Completion { NONE, READY, FAILED, CANCELLED, CHECK_AVAILABLE, CHECK_CURRENT, CHECK_FAILED }
         enum InstallBlock { NONE, TRACKING, PERMISSION }
         static InstallBlock installBlock(boolean trackingBusy, boolean permission) {
             return trackingBusy ? InstallBlock.TRACKING
@@ -573,12 +599,21 @@ public final class UpdateChecker {
         private long highWater = -1L, checkStarted = -1L, cooldownStarted = -1L, cooldownMs, infoSince = -1L;
         private UpdateInfo info;
         private boolean checking, downloading, explicitCheck, checkInvalid;
-        static final class DownloadTicket{final UpdateInfo source;private DownloadTicket(UpdateInfo source){this.source=source;}}
+        static final class DownloadTicket{
+            final UpdateInfo source;
+            final DownloadCancellation cancellation=new DownloadCancellation();
+            private DownloadTicket(UpdateInfo source){this.source=source;}
+        }
         private DownloadTicket downloadTicket;private long downloadBytes;
         DownloadTicket downloadTicket(){return downloadTicket;}
+        // Transfer identity outlives the refresh receipt solely for progress
+        // and cancellation. The installer itself still needs fresh metadata.
+        UpdateInfo downloadInfo(){return downloading&&downloadTicket!=null?downloadTicket.source:null;}
+        boolean cancelling(){return downloading&&downloadTicket!=null&&downloadTicket.cancellation.cancelled();}
+        boolean cancelDownload(){return downloading&&downloadTicket!=null&&downloadTicket.cancellation.cancel();}
         int downloadPercent(){return downloading&&downloadTicket!=null?(int)(downloadBytes*100/downloadTicket.source.apkSize):-1;}
         boolean reportProgress(DownloadTicket ticket,long bytes){
-            if(!downloading||ticket==null||ticket!=downloadTicket||info!=ticket.source||bytes<downloadBytes||bytes>ticket.source.apkSize)return false;
+            if(!downloading||ticket==null||ticket!=downloadTicket||ticket.cancellation.cancelled()||bytes<downloadBytes||bytes>ticket.source.apkSize)return false;
             int before=downloadPercent();downloadBytes=bytes;return downloadPercent()!=before;
         }
         private Completion completion = Completion.NONE;
@@ -639,7 +674,7 @@ public final class UpdateChecker {
         void finishDownload(DownloadTicket ticket,boolean success){
             if(!downloading||ticket==null||ticket!=downloadTicket)return;
             downloading=false;downloadTicket=null;downloadBytes=0;
-            completion=success?Completion.READY:Completion.FAILED;
+            completion=ticket.cancellation.cancelled()?Completion.CANCELLED:success?Completion.READY:Completion.FAILED;
         }
         Completion takeCompletion() {
             Completion current = completion; completion = Completion.NONE; return current;

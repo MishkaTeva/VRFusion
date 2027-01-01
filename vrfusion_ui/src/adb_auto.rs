@@ -299,23 +299,36 @@ fn metadata_reply_ok(reply: &Reply, serial: &str) -> bool {
     })
 }
 
+const WIRELESS_CONNECT_SERVICE: &str = "_adb-tls-connect._tcp";
+fn wireless_row(row: &str) -> Option<(&str, SocketAddr)> {
+    let mut parts = row.split_ascii_whitespace();
+    let label = parts.next()?.trim_end_matches('.');
+    let service = parts.next()?.trim_end_matches('.');
+    let address = parts.next()?.parse::<SocketAddr>().ok()?;
+    if parts.next().is_some() || service != WIRELESS_CONNECT_SERVICE || address.port() == 0 ||
+        label.len() > 63 || !label.starts_with("adb-") ||
+        !label.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')) {
+        return None;
+    }
+    Some((label,address))
+}
+
 fn wireless_service(text: &str, ip: IpAddr) -> Option<(String, String)> {
-    const SERVICE: &str = "_adb-tls-connect._tcp";
     let mut matched = None;
-    for row in text.lines() {
-        let parts: Vec<_> = row.split_ascii_whitespace().collect();
-        let [label, service, address] = parts.as_slice() else { continue };
-        if service.trim_end_matches('.') != SERVICE { continue; }
-        let Ok(address) = address.parse::<SocketAddr>() else { continue };
-        if address.ip() != ip || address.port() == 0 { continue; }
-        let label = label.trim_end_matches('.');
-        if label.len() > 63 || !label.starts_with("adb-") ||
-            !label.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')) { continue; }
-        let candidate = (format!("{label}.{SERVICE}"), address.to_string());
-        if matched.as_ref().is_some_and(|existing| existing != &candidate) { return None; }
+    for (label,address) in text.lines().filter_map(wireless_row) {
+        if address.ip() != ip { continue; }
+        let candidate = (label,address);
+        if matched.is_some_and(|existing| existing != candidate) { return None; }
         matched = Some(candidate);
     }
-    matched
+    let (label,address)=matched?;
+    // The ADB serial is a service alias, not a literal IP. A record with
+    // the same name on another interface/IP/port also makes that serial
+    // ambiguous, even if the selected IP itself appeared exactly once.
+    if text.lines().filter_map(wireless_row).any(|(name,other)| name==label && other!=address) {
+        return None;
+    }
+    Some((format!("{label}.{WIRELESS_CONNECT_SERVICE}"),address.to_string()))
 }
 
 pub(crate) fn matches_connected_target(value: &str, endpoint: &str, ip: Option<IpAddr>) -> bool {
@@ -392,10 +405,13 @@ fn probe_target(target: &Target, mut adb: impl FnMut(&[&str]) -> io::Result<Repl
             charging = false;
             control_ip = target.ip; // Configured Wi-Fi identity, not USB-derived metadata.
         }
-        if uncertain || battery.is_none() || control_ip.is_none() {
-            // An mDNS serial is an alias, not a literal IP:port. Before
-            // accepting its recovery, re-prove the same selected mapping.
-            // No discovery fallback, connect, pairing or alternate endpoint.
+        // A successful metadata read proves neither that the mDNS name
+        // still identifies the selected IP nor that the transport survived
+        // the read. Always re-prove a selected alias, not just on recovery.
+        let selected_alias=wireless_binding.as_ref().is_some_and(|(service,_)| &serial==service);
+        if selected_alias || uncertain || battery.is_none() || control_ip.is_none() {
+            // Revalidate the exact selected mapping. No discovery fallback,
+            // connect, pairing or alternate endpoint in this probe.
             if let Some((service, endpoint)) = wireless_binding.as_ref() {
                 if &serial == service {
                     let reply = adb(&["mdns", "services"])?;
@@ -633,6 +649,8 @@ mod tests {
             ("mdns services", true, rows),
             ("-s adb-phone._adb-tls-connect._tcp get-state", true, "device"),
             ("-s adb-phone._adb-tls-connect._tcp shell dumpsys battery", true, "level: 55"),
+            ("mdns services", true, rows),
+            ("-s adb-phone._adb-tls-connect._tcp get-state", true, "device"),
         ]);
         let Status::Connected { endpoint, ip, battery, .. } = status else { panic!("not connected") };
         assert_eq!(battery, Some(55));
@@ -649,6 +667,44 @@ mod tests {
         assert!(wireless_service(&format!("{one}\nadb-phone _adb-tls-connect._tcp. 192.0.2.6:38588"), ip).is_none());
         assert!(wireless_service("adb-phone _adb-tls-pairing._tcp. 192.0.2.6:38587", ip).is_none());
         assert!(wireless_service("adb-phone _adb-tls-connect._tcp. 192.0.2.60:38587", ip).is_none());
+        assert!(wireless_service(&format!("{one}\nadb-phone _adb-tls-connect._tcp. 192.0.2.60:38587"),ip).is_none());
+        assert!(wireless_service(&format!("{one}\nadb-phone _adb-tls-connect._tcp. [fd00::1]:38587"),ip).is_none());
+        assert!(wireless_service(&format!("{one}\nadb-other _adb-tls-connect._tcp. 192.0.2.60:38587"),ip).is_some());
+    }
+
+    #[test]
+    fn successful_alias_metadata_never_refreshes_a_changed_or_ambiguous_route() {
+        let original="adb-phone _adb-tls-connect._tcp. 192.0.2.6:38587";
+        let changed_port="adb-phone _adb-tls-connect._tcp. 192.0.2.6:38588";
+        let changed_ip="adb-phone _adb-tls-connect._tcp. 192.0.2.60:38587";
+        let alias_collision=format!("{original}\n{changed_ip}");
+        let changed_name="adb-other _adb-tls-connect._tcp. 192.0.2.6:38587";
+        let contradictory=format!("{original}\nadb: error: service discovery failed");
+        for rows in ["",changed_port,changed_ip,&alias_collision,changed_name,&contradictory] {
+            assert_eq!(scripted("192.0.2.6",&[
+                ("-s 192.0.2.6:5555 get-state",false,"not found"),
+                ("mdns services",true,original),
+                ("-s adb-phone._adb-tls-connect._tcp get-state",true,"device"),
+                // The old implementation published this as Connected without
+                // another alias challenge, because the battery was present.
+                ("-s adb-phone._adb-tls-connect._tcp shell dumpsys battery",true,"level: 99\nUSB powered: true"),
+                ("mdns services",true,rows),
+            ]),Status::Waiting,"changed service {rows}");
+        }
+        for (reply,expected) in [
+            ("offline",Status::Offline),("unauthorized",Status::Unauthorized),
+            ("error: device busy",Status::Unavailable("ADB host is busy".into())),
+            ("device\nadb: error: transport failed",Status::Waiting),
+        ] {
+            assert_eq!(scripted("192.0.2.6",&[
+                ("-s 192.0.2.6:5555 get-state",false,"not found"),
+                ("mdns services",true,original),
+                ("-s adb-phone._adb-tls-connect._tcp get-state",true,"device"),
+                ("-s adb-phone._adb-tls-connect._tcp shell dumpsys battery",true,"level: 99"),
+                ("mdns services",true,original),
+                ("-s adb-phone._adb-tls-connect._tcp get-state",true,reply),
+            ]),expected);
+        }
     }
 
     #[test]

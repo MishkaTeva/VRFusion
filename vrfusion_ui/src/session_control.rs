@@ -457,8 +457,12 @@ fn has_audio_clock_namespace(bytes:&[u8])->bool{
     bytes.windows(AUDIO_CLOCK_NAMESPACE.len()).any(|part|part==AUDIO_CLOCK_NAMESPACE.as_bytes())||
         bytes.windows(b"VRFUSION_AUDIO_AGE_".len()).any(|part|part==b"VRFUSION_AUDIO_AGE_")
 }
+fn has_control_namespace(bytes:&[u8])->bool{
+    [b"VRFUSION_START".as_slice(),b"VRFUSION_STOP".as_slice()].into_iter()
+        .any(|prefix|bytes.windows(prefix.len()).any(|part|part==prefix))
+}
 fn has_exclusive_framing(bytes:&[u8])->bool{
-    bytes.starts_with(b"VRFUSION_START status=")||bytes.windows(b"VRFUSION_EXCLUSIVE_RETIRE_".len()).any(|part|part==b"VRFUSION_EXCLUSIVE_RETIRE_")
+    has_control_namespace(bytes)||bytes.windows(b"VRFUSION_EXCLUSIVE_RETIRE_".len()).any(|part|part==b"VRFUSION_EXCLUSIVE_RETIRE_")
 }
 fn has_stage_namespace(bytes:&[u8])->bool{
     bytes.starts_with(b"VRFUSION_STAGE_")||bytes.starts_with(b"VRFUSION_VRAM_")||bytes.starts_with(b"VRFUSION_ADAPTER_")||bytes.starts_with(b"VRFUSION_CONTRAST_")
@@ -523,11 +527,52 @@ fn drain<R: Read + Send + 'static>(
 struct Log {
     stdout: String,
     stderr: String,
-    stop_marker: Option<String>,
-    conflicting_stop_marker: bool,
-    start_marker: Option<Status>,
+    control:ControlReceipt,
     diagnostic:TerminalDiagnostic,
     exclusive:crate::exclusive_retirement::Receipt,
+}
+
+// Exact stdout control records, separate from trimmed user-facing logs. Stop
+// and already_running terminate the request; an accepted Start is deliberately
+// only an early registration handshake for a potentially long-lived owner.
+#[derive(Default)]
+struct ControlReceipt {
+    start:Option<Status>,
+    stop:Option<Status>,
+    invalid:bool,
+    stdout_eof:bool,
+}
+impl ControlReceipt {
+    fn record(&mut self,stdout:bool,line:&str,terminated:bool,oversized:bool){
+        if !stdout{return;}
+        if self.stop.is_some()&&(!line.trim().is_empty()||oversized){self.invalid=true;}
+        if !has_control_namespace(line.as_bytes()){return;}
+        if self.invalid||self.stdout_eof||!terminated||oversized||self.start.is_some()||self.stop.is_some(){
+            self.invalid=true;return;
+        }
+        match line {
+            "VRFUSION_START status=accepted"=>self.start=Some(Status::Started),
+            "VRFUSION_START status=already_running"=>self.start=Some(Status::AlreadyRunning),
+            "VRFUSION_STOP status=stopped"=>self.stop=Some(Status::Stopped),
+            "VRFUSION_STOP status=idle"=>self.stop=Some(Status::Idle),
+            "VRFUSION_STOP status=timeout"=>self.stop=Some(Status::TimedOut),
+            "VRFUSION_STOP status=failed"=>self.stop=Some(Status::Failed),
+            _=>self.invalid=true,
+        }
+    }
+    fn start_status(&self)->Option<Status>{
+        if self.invalid{return None;}
+        self.start.filter(|status|*status!=Status::AlreadyRunning||self.stdout_eof)
+    }
+    fn stop_status(&self,code:Option<i32>)->Status{
+        if self.invalid||!self.stdout_eof{return Status::Failed;}
+        match (code,self.stop){
+            (Some(0),Some(Status::Stopped))=>Status::Stopped,
+            (Some(0),Some(Status::Idle))=>Status::Idle,
+            (Some(2),Some(Status::TimedOut))=>Status::TimedOut,
+            _=>Status::Failed,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -588,9 +633,10 @@ fn append_tail(tail: &mut String, line: &str) {
 impl Log {
     fn event(&mut self,event:PipeEvent){
         match event {
-            PipeEvent::StdoutEof=>{self.diagnostic.stdout_eof=true;self.exclusive.stdout_eof();},
-            PipeEvent::StdoutReadFailed=>{self.exclusive.stdout_failed();},
+            PipeEvent::StdoutEof=>{self.control.stdout_eof=true;self.diagnostic.stdout_eof=true;self.exclusive.stdout_eof();},
+            PipeEvent::StdoutReadFailed=>{self.control.invalid=true;self.exclusive.stdout_failed();},
             PipeEvent::Record{stdout,line,terminated,oversized}=>{
+                self.control.record(stdout,&line,terminated,oversized);
                 if !self.exclusive.record(stdout,&line,terminated,oversized) && !self.diagnostic.record(stdout,&line,terminated,oversized) && !oversized && !stage_telemetry::contrast_namespace(&line) {
                     self.record(stdout,&line);
                 }
@@ -641,23 +687,6 @@ impl Log {
     fn record(&mut self, stdout: bool, line: &str) {
         let line = line.trim();
         if stdout {
-            match line {
-                "VRFUSION_START status=accepted" => self.start_marker = Some(Status::Started),
-                "VRFUSION_START status=already_running" => {
-                    self.start_marker = Some(Status::AlreadyRunning)
-                }
-                _ => {}
-            }
-            if let Some(marker) = line.strip_prefix("VRFUSION_STOP status=") {
-                if self
-                    .stop_marker
-                    .as_deref()
-                    .is_some_and(|previous| previous != marker)
-                {
-                    self.conflicting_stop_marker = true;
-                }
-                self.stop_marker = Some(marker.into());
-            }
             append_tail(&mut self.stdout, line);
         } else {
             append_tail(&mut self.stderr, line);
@@ -673,17 +702,6 @@ impl Log {
         }
     }
 
-    fn stop_status(&self, code: Option<i32>) -> Status {
-        if self.conflicting_stop_marker {
-            return Status::Failed;
-        }
-        match (code, self.stop_marker.as_deref()) {
-            (Some(0), Some("stopped")) => Status::Stopped,
-            (Some(0), Some("idle")) => Status::Idle,
-            (Some(2), Some("timeout")) => Status::TimedOut,
-            _ => Status::Failed,
-        }
-    }
 }
 
 // Only this short-lived Stop request is ours to terminate, never the active
@@ -836,7 +854,7 @@ fn supervise(mut child: Child, operation: Operation, deadline: Instant, result: 
             return;
         }
         if operation == Operation::Start {
-            if let Some(status) = log.start_marker {
+            if let Some(status) = log.control.start_status() {
                 // accepted proves the stop protocol is registered, not that SteamVR or the phone is ready.
                 // already_running is a terminating request; require its success exit.
                 let can_report = match (status, exit.as_ref()) {
@@ -877,14 +895,21 @@ fn supervise(mut child: Child, operation: Operation, deadline: Instant, result: 
             if streams_closed || observed_at.elapsed() >= EXIT_DRAIN {
                 if let Some(stages)=&stages{stages.retire_audio_clock();}
                 let status_kind = if operation == Operation::Stop {
-                    log.stop_status(status.code())
+                    log.control.stop_status(status.code())
                 } else {
                     Status::Failed
                 };
+                let detail=if status.success()&&status_kind==Status::Failed {
+                    // A clean child exit is not affirmative control evidence.
+                    // Report why the UI cannot confirm the requested operation.
+                    let reason=if operation==Operation::Stop{"Stop not confirmed: missing, malformed or incomplete launcher receipt."}
+                        else{"Start not confirmed: missing, malformed or incomplete launcher receipt."};
+                    format!("{reason} ({status})")
+                }else{status.to_string()};
                 let mut failure=outcome(
                     operation,
                     status_kind,
-                    log.detail(status.to_string()),
+                    log.detail(detail),
                 );
                 if operation==Operation::Start && status_kind==Status::Failed {
                     if let Some(code)=log.diagnostic.failed_code(status.code()){failure.diagnostic=Some(code);}
@@ -913,6 +938,44 @@ mod tests {
             if !oversized{lines.push(r.to_vec());}
         }).unwrap();
         assert_eq!(lines, vec![b"progress".to_vec(), b"VRFUSION_STOP status=stopped".to_vec(), b"last".to_vec()]);
+    }
+
+    #[test]
+    fn common_control_receipt_requires_complete_exact_stdout_and_terminal_stop(){
+        fn parse(bytes:&[u8],eof:bool)->Log{
+            let mut log=Log::default();
+            bounded_records(BufReader::with_capacity(3,bytes),|line,terminated,oversized|{
+                log.event(PipeEvent::Record{stdout:true,line:String::from_utf8_lossy(line).into_owned(),terminated,oversized});
+            }).unwrap();
+            if eof{log.event(PipeEvent::StdoutEof);}
+            log
+        }
+        assert_eq!(parse(b"VRFUSION_STOP status=stopped\r\n",true).control.stop_status(Some(0)),Status::Stopped);
+        assert_eq!(parse(b"notice\r\nVRFUSION_STOP status=idle\n\n",true).control.stop_status(Some(0)),Status::Idle);
+        for malformed in [
+            b"VRFUSION_STOP status=stopped".as_slice(),
+            b"VRFUSION_STOP status=stopped\r",
+            b"VRFUSION_STOP status=stopped\r\r\n",
+            b" VRFUSION_STOP status=stopped\n",
+            b"VRFUSION_STOP status=stopped \n",
+            b"VRFUSION_STOP status=stopped\nVRFUSION_STOP status=stopped\n",
+            b"VRFUSION_STOP status=idle\nVRFUSION_STOP status=stopped\n",
+            b"VRFUSION_STOP status=stopped\nlate output\n",
+            b"VRFUSION_START status=accepted\nVRFUSION_STOP status=stopped\n",
+        ]{assert_eq!(parse(malformed,true).control.stop_status(Some(0)),Status::Failed,"{:?}",malformed);}
+        let mut oversized=b"VRFUSION_STOP status=stopped".to_vec();oversized.extend(std::iter::repeat_n(b' ',LOG_LIMIT));oversized.push(b'\n');
+        assert_eq!(parse(&oversized,true).control.stop_status(Some(0)),Status::Failed);
+        assert_eq!(parse(b"VRFUSION_STOP status=stopped\n",false).control.stop_status(Some(0)),Status::Failed);
+        let mut failed=Log::default();failed.event(PipeEvent::Record{stdout:true,line:"VRFUSION_STOP status=stopped".into(),terminated:true,oversized:false});
+        failed.event(PipeEvent::StdoutReadFailed);assert_eq!(failed.control.stop_status(Some(0)),Status::Failed);
+        let mut stderr=Log::default();stderr.event(PipeEvent::Record{stdout:false,line:"VRFUSION_STOP status=stopped".into(),terminated:true,oversized:false});stderr.event(PipeEvent::StdoutEof);
+        assert_eq!(stderr.control.stop_status(Some(0)),Status::Failed);
+        assert_eq!(parse(b"VRFUSION_START status=accepted\n",false).control.start_status(),Some(Status::Started));
+        assert_eq!(parse(b"VRFUSION_START status=already_running\n",false).control.start_status(),None);
+        assert_eq!(parse(b"VRFUSION_START status=already_running\r\n",true).control.start_status(),Some(Status::AlreadyRunning));
+        for malformed in [b"VRFUSION_START status=accepted".as_slice(),b"VRFUSION_START status=accepted\r",b" VRFUSION_START status=accepted\n",b"VRFUSION_START status=accepted\nVRFUSION_START status=already_running\n"]{
+            assert_eq!(parse(malformed,true).control.start_status(),None);
+        }
     }
 
     #[test]
@@ -1569,6 +1632,25 @@ exit 0
             let result = stub.run(Operation::Stop);
             assert_eq!(result.status, want, "{}", result.detail);
             assert_eq!(result.operation, Operation::Stop);
+        }
+    }
+
+    #[test]
+    fn launcher_supervisor_rejects_malformed_start_stop_receipts(){
+        // Every stub is an isolated short-lived PowerShell process. Exercise
+        // the actual piped supervisor rather than a duplicate parsing model.
+        for (operation,body) in [
+            (Operation::Start,"[Console]::Write('VRFUSION_START status=accepted')"),
+            (Operation::Start,"Write-Output ' VRFUSION_START status=accepted'"),
+            (Operation::Stop,"[Console]::Write('VRFUSION_STOP status=stopped')"),
+            (Operation::Stop,"[Console]::Write(('VRFUSION_STOP status=stopped'+[char]13))"),
+            (Operation::Stop,"Write-Output 'VRFUSION_STOP status=stopped'; Write-Output 'VRFUSION_STOP status=stopped'"),
+            (Operation::Stop,"Write-Output 'VRFUSION_STOP status=stopped'; Write-Output 'late output'"),
+        ]{
+            let stub=Stub::new(&format!("param([switch]$Stop)\n{body}\nexit 0"));
+            let result=stub.run(operation);
+            assert_eq!(result.status,Status::Failed,"{}: {}",body,result.detail);
+            assert!(result.detail.contains(if operation==Operation::Stop{"Stop not confirmed:"}else{"Start not confirmed:"}),"{}",result.detail);
         }
     }
 

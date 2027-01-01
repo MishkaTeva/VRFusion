@@ -175,6 +175,30 @@ pub(super) fn measured_hands(pkt:&VFRadarPacket)->[Option<[f32;3]>;2] {
     ].map(|hand|hand.filter(|p|p.iter().all(|v|v.abs()<=10.0)))
 }
 
+/// Locate the reported nearest obstacle in the same measured VFRD map.
+/// The producer computes horizontal distance to the head/hands only for
+/// obstacle cells. Do not invent a location from a distance, a floor cell,
+/// the unavailable sentinel, or incompatible coordinates. The caller must
+/// already hold a current accepted radar receipt.
+pub(super) fn nearest_obstacle_cell(pkt:&VFRadarPacket)->Option<(usize,usize)> {
+    if !tracked_radar_head(pkt)||pkt.grid_w!=64||pkt.grid_h!=64{return None;}
+    let reported=pkt.min_obs_dist;
+    if !(0.0..10.0).contains(&reported){return None;}
+    let x=pkt.nearest_obs_x;let z=pkt.nearest_obs_z;
+    let axis=|v:f32|->Option<usize>{
+        // Match C++ RadarGridAxis f32 rounding, including the upper edge.
+        (-2.0..2.0).contains(&v).then(||(((v+2.0)*16.0) as usize).min(63))
+    };
+    let gx=axis(x)?;let gz=axis(z)?;
+    if pkt.grid[gz*64+gx]<=1{return None;}
+    let distance=|p:[f32;3]|(p[0]-x).hypot(p[2]-z);
+    let measured=measured_hands(pkt).into_iter().flatten().map(distance)
+        .fold(distance([pkt.head_x,pkt.head_y,pkt.head_z]),f32::min);
+    // A small tolerance avoids rejecting float differences in sqrt/hypot;
+    // it does not assert calibrated physical precision.
+    ((measured-reported).abs()<=0.03).then_some((gx,gz))
+}
+
 pub(super) fn lowest_hand(hands:[Option<[f32;3]>;2])->Option<f32> {
     hands.into_iter().flatten().map(|p|p[1]).reduce(f32::min)
 }
@@ -241,6 +265,27 @@ mod tests {
         bytes[64..68].copy_from_slice(&[1, 0, 64, 64]);
         for (i, byte) in bytes[68..].iter_mut().enumerate() { *byte = (i % 256) as u8; }
         bytes
+    }
+
+    #[test]
+    fn nearest_obstacle_needs_matching_current_map_cell_and_distance() {
+        let mut p:VFRadarPacket=unsafe{std::mem::zeroed()};
+        p.grid_w=64;p.grid_h=64;p.kinect_tracking=1;p.head_y=1.6;
+        p.lhand_y=p.head_y;p.rhand_y=p.head_y;
+        p.nearest_obs_x=1.0;p.nearest_obs_z=0.0;p.min_obs_dist=1.0;
+        assert_eq!(nearest_obstacle_cell(&p),None);
+        p.grid[32*64+48]=1;assert_eq!(nearest_obstacle_cell(&p),None);
+        p.grid[32*64+48]=100;assert_eq!(nearest_obstacle_cell(&p),Some((48,32)));
+        p.min_obs_dist=99.0;assert_eq!(nearest_obstacle_cell(&p),None);
+        p.min_obs_dist=0.2;assert_eq!(nearest_obstacle_cell(&p),None);
+        p.rhand_x=0.8;assert_eq!(nearest_obstacle_cell(&p),Some((48,32)));
+        p.min_obs_dist=f32::NAN;assert_eq!(nearest_obstacle_cell(&p),None);
+        p.min_obs_dist=0.2;p.nearest_obs_x=f32::NAN;assert_eq!(nearest_obstacle_cell(&p),None);
+        p.nearest_obs_x=2.0;assert_eq!(nearest_obstacle_cell(&p),None);
+        p.nearest_obs_x=-2.0;p.nearest_obs_z=-2.0;p.min_obs_dist=8.0f32.sqrt();
+        p.grid[0]=100;assert_eq!(nearest_obstacle_cell(&p),Some((0,0)));
+        p.kinect_tracking=0;assert_eq!(nearest_obstacle_cell(&p),None);
+        p.kinect_tracking=1;p.grid_w=63;assert_eq!(nearest_obstacle_cell(&p),None);
     }
 
     #[test]

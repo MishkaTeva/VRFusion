@@ -36,14 +36,18 @@ import java.net.Socket;
 import java.util.Collections;
 import java.util.Locale;
 import java.util.Set;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.Semaphore;
 import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
@@ -149,11 +153,17 @@ public class VRFusionService extends Service implements SensorEventListener {
     private final ExecutorService tcpClientExecutor = TcpCommandLine.clientExecutor(MAX_TCP_CLIENTS);
     private final Semaphore tcpPersistentSlots = TcpCommandLine.persistentSlots();
     private final ScheduledThreadPoolExecutor tcpWriteDeadlines = TcpCommandLine.writeDeadlines();
-    private final ExecutorService resolveExecutor = Executors.newSingleThreadExecutor(r -> {
+    // Native DNS may ignore interruption. Keep two bounded resolver workers
+    // (one superseded lookup cannot block its replacement), with one queued
+    // request at most. Only the exact main-looper generation may publish.
+    private final ThreadPoolExecutor resolveExecutor = new ThreadPoolExecutor(2,2,0L,TimeUnit.MILLISECONDS,
+            new ArrayBlockingQueue<>(1),r -> {
         Thread t = new Thread(r, "VRFusion-ResolveHost");
         t.setDaemon(true);
         return t;
     });
+    private Future<?> resolveWork; // main looper only
+    private Runnable resolveDeadline;
 
     private volatile boolean isRunning = false;
     private final PcTrackingLease pcTrackingLease = new PcTrackingLease();
@@ -200,6 +210,15 @@ public class VRFusionService extends Service implements SensorEventListener {
     private void schedulePcLeaseWatchdog() {
         pcLeaseHandler.removeCallbacks(pcLeaseWatchdog);
         if (pcTrackingLease.isPcOwned()) pcLeaseHandler.postDelayed(pcLeaseWatchdog, 500L);
+    }
+
+    /** Retire only the current resolver work; no join on the main looper. */
+    private void retireResolution() {
+        if(resolveDeadline!=null)pcLeaseHandler.removeCallbacks(resolveDeadline);
+        resolveDeadline=null;
+        if(resolveWork!=null)resolveWork.cancel(true);
+        resolveWork=null;
+        resolveExecutor.purge();
     }
 
     private boolean pcStartStillOwned(String token) {
@@ -926,6 +945,10 @@ public class VRFusionService extends Service implements SensorEventListener {
             catch(RuntimeException invalidTicket){/* exported malformed extra cannot enable the hint */}
         }
         ImuTrafficPriority.LOCAL_CONSENT.clear();
+        // The newly accepted intent supersedes any previous unresolved one,
+        // even if its own foreground/setup attempt subsequently fails.
+        startOrder.cancel();
+        retireResolution();
         MainActivity.trackingStartAccepted();
         final TrackingStartStatus.Attempt statusAttempt=TRACKING_STATUS.begin(trackingStatusOwner,SystemClock.elapsedRealtime());
         // An accepted Start has an explicit, validated destination.
@@ -945,41 +968,55 @@ public class VRFusionService extends Service implements SensorEventListener {
             startOrder.finish(ticket);
             return finishStartCommand(action, pcStart, pcToken, targetHost, immediateDestination, startId,imuPriorityRequested,statusAttempt,ticket);
         }
-        // Resolve hostnames off the main thread so DNS can never block/ANR or trigger StrictMode.
-        // PC ownership is time-bounded even before a tracking destination can be installed.
+        // DNS runs off the looper, but its result has a bounded receipt even
+        // for independent/manual tracking. Native lookups need not be interruptible.
         if (pcStart) schedulePcLeaseWatchdog();
         final String hostToResolve = targetHost;
-        resolveExecutor.execute(() -> {
-            InetAddress resolved = null;
-            try {
-                if (NumericIp.canResolveHost(hostToResolve)) {
-                    InetAddress candidate=InetAddress.getByName(hostToResolve);
-                    if(TrackingDestination.usableResolved(candidate))resolved=candidate;
+        final Consumer<InetAddress> complete = destination -> {
+            boolean timely=startOrder.resolutionCurrent(ticket,SystemClock.elapsedRealtime());
+            if (activeService != this || !startOrder.finish(ticket)) return;
+            retireResolution();
+            if (pcStart && !pcStartStillOwned(pcToken)) return;
+            if (destination == null || !timely) {
+                TRACKING_STATUS.failed(trackingStatusOwner,statusAttempt,ticket,true,SystemClock.elapsedRealtime());
+                if (!isRunning) {
+                    stopTracking();
+                    stopSelfResult(startOrder.latestStartId());
+                } else {
+                    // Failed retarget leaves the existing tracking destination intact.
+                    InetAddress activeAddress = pcAddress;
+                    if (activeAddress != null) safeStartTrackingForeground(
+                            buildNotification(uiStrings.get(R.string.notification_tracking, activeAddress.getHostAddress(), imuPort)), isMicActive());
                 }
-            } catch (Exception e) {
-                Log.w(TAG, "Cannot resolve requested tracking destination");
+                return;
             }
-            final InetAddress destination = resolved;
-            pcLeaseHandler.post(() -> {
-                if (activeService != this || !startOrder.finish(ticket)) return;
-                if (pcStart && !pcStartStillOwned(pcToken)) return;
-                if (destination == null) {
-                    TRACKING_STATUS.failed(trackingStatusOwner,statusAttempt,ticket,true,SystemClock.elapsedRealtime());
-                    if (!isRunning) {
-                        stopTracking();
-                        stopSelfResult(startOrder.latestStartId());
-                    } else {
-                        // A failed duplicate/retarget lookup does not relinquish an
-                        // already-running tracker or alter its active audio type.
-                        InetAddress activeAddress = pcAddress;
-                        if (activeAddress != null) safeStartTrackingForeground(
-                                buildNotification(uiStrings.get(R.string.notification_tracking, activeAddress.getHostAddress(), imuPort)), isMicActive());
-                    }
-                    return;
+            finishStartCommand(action, pcStart, pcToken, hostToResolve, destination, startOrder.latestStartId(),false,statusAttempt,ticket);
+        };
+        if(!startOrder.armResolution(ticket,SystemClock.elapsedRealtime())) {
+            complete.accept(null);
+            return START_NOT_STICKY;
+        }
+        resolveDeadline=()->complete.accept(null);
+        if(!pcLeaseHandler.postDelayed(resolveDeadline,PcTrackingLease.StartOrder.RESOLUTION_TIMEOUT_MS)) {
+            complete.accept(null);
+            return START_NOT_STICKY;
+        }
+        try {
+            resolveWork=resolveExecutor.submit(() -> {
+                InetAddress resolved = null;
+                try {
+                    if (NumericIp.canResolveHost(hostToResolve))
+                        resolved=TrackingDestination.firstUsable(InetAddress.getAllByName(hostToResolve));
+                } catch (Exception e) {
+                    Log.w(TAG, "Cannot resolve requested tracking destination");
                 }
-                finishStartCommand(action, pcStart, pcToken, hostToResolve, destination, startOrder.latestStartId(),false,statusAttempt,ticket);
+                final InetAddress destination = resolved;
+                pcLeaseHandler.post(() -> complete.accept(destination));
             });
-        });
+        } catch (RejectedExecutionException full) {
+            complete.accept(null);
+            return START_NOT_STICKY;
+        }
         return pcStart ? START_NOT_STICKY : START_STICKY;
     }
 
@@ -1172,6 +1209,7 @@ public class VRFusionService extends Service implements SensorEventListener {
         // Cleanup is required even if startup failed before publishing isRunning.
         boolean stoppedPcOwner = pcTrackingLease.isPcOwned();
         startOrder.cancel();
+        retireResolution();
         pcTrackingLease.clear();
         pcLeaseHandler.removeCallbacks(pcLeaseWatchdog);
         autoRecenter.stop();

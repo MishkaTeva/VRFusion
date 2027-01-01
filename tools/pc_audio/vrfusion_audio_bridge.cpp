@@ -414,20 +414,32 @@ int bridge(const Args& a,std::string token,const Lifetime& life){
         now=Clock::now();
         if(!status_fresh(last_status,now))throw std::runtime_error("phone audio status timeout");
         if(now-last_report>=Ms(1000)){
+            // Snapshot the source time and cumulative counters before
+            // potentially blocking stdout. A delayed pipe must not make
+            // an old observation appear current when it finally drains.
+            const auto emitted=GetTickCount64();
+            if(life.stopped())break;
+            now=Clock::now();
+            if(!status_fresh(last_status,now))throw std::runtime_error("phone audio status timeout");
+            const auto sentLedger=tx.frame_ledger(),renderLedger=rx.frame_ledger();
             std::cout<<"VRAUDIO_STATUS playback_actual="<<(actual&1u?1:0)<<" mic_actual="<<(actual&2u?1:0)
                 <<" mic_channels="<<mic_channels<<" tx_frames="<<tx_frames<<" rx_frames="<<rx_frames
                 <<" dropped="<<tx.dropped+rx.dropped<<" mic_route="<<(render?"explicit-render":"none")<<std::endl;
-            const auto sentLedger=tx.frame_ledger(),renderLedger=rx.frame_ledger();
-            std::cout<<"VRAUDIO_AGE_V1 "<<GetTickCount64()<<" "<<sentLedger.expired<<" "<<renderLedger.expired
-                <<" "<<(sentLedger.exact&&renderLedger.exact?1:0)<<" END_AGE"<<std::endl;
+            clock_evidence::write_timed_age_report(std::cout,emitted,sentLedger.expired,renderLedger.expired,
+                                                    sentLedger.exact&&renderLedger.exact);
             last_report=now;
             if(a.capture_clock&&capture&&now-last_clock_report>=Ms(5000)){
                 const auto& c=capture->clock_counts();
                 std::cout<<"VRAUDIO_CAPTURE_CLOCK_V1 packets="<<c.packets<<" pairs="<<c.pairs
                     <<" unusable="<<c.unusable<<" no_delta="<<c.no_delta<<" exact="<<(c.exact?1:0)<<std::endl;
-                clock_evidence::write_timed_capture_report(std::cout,GetTickCount64(),c);
+                clock_evidence::write_timed_capture_report(std::cout,emitted,c);
                 last_clock_report=now;
             }
+            // Logging or pipe writes can consume the whole owner/status budget.
+            // Do not start a new native capture after that boundary.
+            if(life.stopped())break;
+            now=Clock::now();
+            if(!status_fresh(last_status,now))throw std::runtime_error("phone audio status timeout");
         }
         if(capture)capture->pump(tx);
         if(a.synth_playback&&now>=next_synth){

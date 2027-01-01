@@ -133,6 +133,26 @@ inline void write_timed_capture_report(std::ostream& out, uint64_t emitted, cons
     out.flush();
 }
 
+// Exact same-boot source tick and count-only queue expiry, sampled by
+// the bridge before any potentially blocking stdout records. Keep the
+// existing VRAUDIO_AGE_V1 grammar even with non-default stream formatting.
+inline void write_timed_age_report(std::ostream& out,uint64_t emitted,
+                                  uint64_t tx_expired,uint64_t rx_expired,bool exact) {
+    constexpr char prefix[]="VRAUDIO_AGE_V1 ", suffix[]=" END_AGE\n";
+    char line[sizeof(prefix)-1+3*21+1+sizeof(suffix)-1];
+    std::memcpy(line,prefix,sizeof(prefix)-1);
+    char* at=line+sizeof(prefix)-1;
+    const uint64_t values[]={emitted,tx_expired,rx_expired};
+    for(uint64_t value:values){
+        const auto written=std::to_chars(at,line+sizeof(line),value);
+        if(written.ec!=std::errc{})return;
+        at=written.ptr;*at++=' ';
+    }
+    *at++=exact?'1':'0';
+    std::memcpy(at,suffix,sizeof(suffix)-1);at+=sizeof(suffix)-1;
+    out.write(line,static_cast<std::streamsize>(at-line));out.flush();
+}
+
 // One instance per existing fixed capture stream. Counts positive deltas,
 // not rate, loss, clock precision, independent-device drift or PCM quality.
 class CaptureAggregate {

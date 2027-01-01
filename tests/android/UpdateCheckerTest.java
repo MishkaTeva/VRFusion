@@ -288,6 +288,38 @@ public class UpdateCheckerTest {
             require(new UpdateChecker.VerifiedApk().resolve(apk) == null, "process restart revokes proof");
             Files.write(apk.toPath(), new byte[] {0});
             require(proof.resolve(apk) == null, "changed cache file not served");
+
+            // Cancellation before the worker begins never opens a connection.
+            UpdateChecker.DownloadCancellation before=new UpdateChecker.DownloadCancellation();
+            require(before.cancel()&&!before.cancel(),"cancel token is one-shot");
+            Network untouched=new Network();
+            require(!proof.download(info,part,apk,untouched,n->{},()->0L,before),"pre-cancelled worker rejected");
+            untouched.closed(0);
+            require(!part.exists()&&proof.resolve(apk)==null,"pre-cancelled proof unavailable");
+            // Cancellation in the progress callback after exact bytes arrived
+            // may not publish a file or leave the partial download around.
+            UpdateChecker.DownloadCancellation during=new UpdateChecker.DownloadCancellation();
+            Network stopped=new Network(new Reply(200,null,bytes));
+            require(!proof.download(info,part,apk,stopped,n->{require(n==bytes.length,"fixture exact bytes");during.cancel();},()->0L,during),
+                    "cancel after bytes but before verification rejected");
+            stopped.closed(1);
+            require(!part.exists()&&proof.resolve(apk)==null&&Arrays.equals(Files.readAllBytes(apk.toPath()),new byte[]{0}),
+                    "cancellation keeps prior untrusted cache and removes only part");
+            // A cancellation can beat the queued main-looper completion even
+            // after proof was published. The provider must revoke that proof.
+            Files.delete(apk.toPath());
+            UpdateChecker.DownloadCancellation lateCancel=new UpdateChecker.DownloadCancellation();
+            Network verified=new Network(new Reply(200,null,bytes));
+            require(proof.download(info,part,apk,verified,n->{},()->0L,lateCancel),"verified fixture ready");
+            verified.closed(1);
+            require(apk.equals(proof.resolve(apk))&&lateCancel.cancel()&&proof.resolve(apk)==null,
+                    "late cancellation revokes current-process provider authority");
+            // A new explicit job has a new token; cancellation of the old one
+            // cannot poison a valid replacement or reuse an old completion.
+            Files.delete(apk.toPath());
+            Network retryNet=new Network(new Reply(200,null,bytes));
+            require(proof.download(info,part,apk,retryNet),"replacement succeeds");retryNet.closed(1);
+            require(apk.equals(proof.resolve(apk)),"replacement proof independent of cancelled token");
         } finally {
             Files.deleteIfExists(part.toPath());
             Files.deleteIfExists(apk.toPath());
@@ -342,6 +374,30 @@ public class UpdateCheckerTest {
         flow.finishCheck(success, available);
         // A release from the future cannot authorize an install; rollback
         // must retire the cached release even after the clock catches up.
+        // A live transfer remains visible and cancellable even when its
+        // release receipt expires, but never becomes installable again.
+        UpdateChecker.State cancelled=new UpdateChecker.State();
+        require(cancelled.beginCheck(now,false),"cancel flow receipt");cancelled.finishCheck(now,available);
+        require(cancelled.beginDownload(now),"cancel flow starts");
+        UpdateChecker.State.DownloadTicket cancelledTicket=cancelled.downloadTicket();
+        require(!cancelled.fresh(later)&&cancelled.info()==null&&cancelled.downloadInfo()==info,
+                "expired metadata must not remove active transfer controls");
+        require(cancelled.reportProgress(cancelledTicket,bytes.length)&&cancelled.downloadPercent()==100,
+                "owned transfer progress independent of stale receipt");
+        require(cancelled.cancelDownload()&&!cancelled.cancelDownload()&&cancelled.cancelling()&&cancelled.busy(),
+                "cancellation stays busy until worker retirement");
+        require(!cancelled.reportProgress(cancelledTicket,bytes.length)&&!cancelled.beginCheck(later,true)&&!cancelled.beginDownload(later),
+                "cancelled worker cannot publish progress or overlap retry");
+        cancelled.finishDownload(cancelledTicket,true); // worker verified, result queued before cancel
+        require(cancelled.takeCompletion()==UpdateChecker.State.Completion.CANCELLED&&cancelled.takeCompletion()==UpdateChecker.State.Completion.NONE
+                &&!cancelled.busy()&&cancelled.downloadInfo()==null&&!cancelled.cancelling(),
+                "late success is replaced by one cancellation notice, never READY");
+        require(cancelled.beginCheck(later,true),"retry once worker retired and receipt expired");
+        cancelled.finishCheck(later,available);require(cancelled.takeCompletion()==UpdateChecker.State.Completion.CHECK_AVAILABLE,"explicit refresh");
+        require(cancelled.beginDownload(later),"new explicit gesture after refresh");
+        cancelled.finishDownload(cancelledTicket,true); // stale completion cannot retire new worker
+        require(cancelled.busy()&&!cancelled.downloadTicket().cancellation.cancelled(),"replacement ticket remains active");
+
         UpdateChecker.State rollback = new UpdateChecker.State();
         require(rollback.beginCheck(1000L,false), "start timestamp fence fixture");
         rollback.finishCheck(1001L,available);

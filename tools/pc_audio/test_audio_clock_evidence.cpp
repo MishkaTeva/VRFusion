@@ -131,6 +131,18 @@ static void report_checks() {
         "VRAUDIO_CAPTURE_CLOCK_TIMED_V1 1234567 10 6 1 3 1\n"
         "VRAUDIO_CAPTURE_CLOCK_TIMED_V1 18446744073709551615 18446744073709551615 18446744073709551613 1 1 0\n");
     CHECK(out.flags()==flags&&out.getloc()==locale&&out.fill()=='*'&&out.width()==9);
+    out.str("");out.clear();
+    // Age reports share the already-sampled source tick, not time at
+    // formatter/pipe completion. Canonical decimal framing survives a
+    // stream with hex, grouping, showbase, boolalpha and nonzero width.
+    const uint64_t sampled=1234567;
+    write_timed_age_report(out,sampled,0,0,true);
+    write_timed_age_report(out,sampled+1,12,34,true);
+    write_timed_age_report(out,UINT64_MAX,UINT64_MAX,UINT64_MAX,false);
+    CHECK(out.str()=="VRAUDIO_AGE_V1 1234567 0 0 1 END_AGE\n"
+        "VRAUDIO_AGE_V1 1234568 12 34 1 END_AGE\n"
+        "VRAUDIO_AGE_V1 18446744073709551615 18446744073709551615 18446744073709551615 0 END_AGE\n");
+    CHECK(out.flags()==flags&&out.getloc()==locale&&out.fill()=='*'&&out.width()==9);
 }
 static void render_aggregate_checks() {
     RenderAggregate a,b;
