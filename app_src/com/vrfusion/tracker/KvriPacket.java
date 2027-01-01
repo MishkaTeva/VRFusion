@@ -3,15 +3,21 @@ package com.vrfusion.tracker;
 /** Wire representation of the 64-byte little-endian BinaryIMUPacket used by the PC driver. */
 final class KvriPacket {
     static final int SIZE = 64;
+    // Live rotation sample freshness is a local sensor-to-send budget,
+    // not the PC's separate held/stale pose display horizon.
+    static final long ROTATION_MAX_AGE_NS=100_000_000L;
+    static boolean rotationFresh(long eventNanos,long elapsedNow){
+        return eventNanos>0&&elapsedNow>=eventNanos&&elapsedNow-eventNanos<ROTATION_MAX_AGE_NS;
+    }
 
     private KvriPacket() {}
 
     // Preserve the previous uptime clock on the wire, but timestamp the actual
     // sensor sample (Android SensorEvent uses elapsedRealtimeNanos, including sleep).
     static long sensorStampUs(long eventNanos,long elapsedNow,long uptimeNow,long previousUs){
-        if(eventNanos<=0||elapsedNow<eventNanos||uptimeNow<=0)return 0;
+        if(!rotationFresh(eventNanos,elapsedNow)||uptimeNow<=0)return 0;
         long age=elapsedNow-eventNanos;
-        if(age>=2_000_000_000L||uptimeNow<=age)return 0; // PC HMD stale interval: 2s
+        if(uptimeNow<=age)return 0;
         long stamp=(uptimeNow-age)/1000L;
         return stamp>previousUs?stamp:0;
     }

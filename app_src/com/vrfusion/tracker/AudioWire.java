@@ -160,10 +160,24 @@ final class AudioWire {
         }
     }
     static final class Packet {
+        // Local receive-to-write budget, not sender timestamp or acoustic latency.
+        static final long PLAYBACK_MAX_LOCAL_AGE_MS=80;
         final int type, channels, frames, sequence;
         final byte[] data;
+        private final long playbackReceivedAt;
         Packet(int type,int channels,int frames,int sequence,byte[] data){
+            this(type,channels,frames,sequence,data,-1);
+        }
+        private Packet(int type,int channels,int frames,int sequence,byte[] data,long receivedAt){
             this.type=type;this.channels=channels;this.frames=frames;this.sequence=sequence;this.data=data;
+            playbackReceivedAt=receivedAt;
+        }
+        Packet receivedPlayback(long now){
+            if(type!=PLAYBACK||playbackReceivedAt!=-1||now<0)throw new IllegalArgumentException("playback receipt");
+            return new Packet(type,channels,frames,sequence,data,now);
+        }
+        boolean playbackFresh(long now){
+            return type==PLAYBACK&&playbackReceivedAt>=0&&now>=playbackReceivedAt&&now-playbackReceivedAt<PLAYBACK_MAX_LOCAL_AGE_MS;
         }
     }
     /** Bound by audio duration, not arbitrary TCP packet fragmentation. Caller serializes access. */

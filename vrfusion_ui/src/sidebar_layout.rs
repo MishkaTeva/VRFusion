@@ -4,6 +4,15 @@ use eframe::egui;
 const DEFAULT:f32=195.0;
 const MIN:f32=164.0;
 const MAX:f32=420.0;
+fn wanted_id()->egui::Id {egui::Id::new("sidebar").with("explicit_sidebar_width")}
+fn valid_width(width:f32)->Option<f32>{(width.is_finite()&&(MIN..=MAX).contains(&width)).then_some(width)}
+// Only the explicit preference is persisted, never the temporary clamped panel width.
+pub(super) fn desired(ctx:&egui::Context)->f32{
+    ctx.data_mut(|d|d.get_temp::<f32>(wanted_id())).and_then(valid_width).unwrap_or(DEFAULT)
+}
+pub(super) fn restore(ctx:&egui::Context,width:Option<f32>){
+    if let Some(width)=width.and_then(valid_width){ctx.data_mut(|d|d.insert_temp(wanted_id(),width));}
+}
 fn limits(available:f32)->(f32,f32){
     let w=if available.is_finite(){available.max(0.0)}else{0.0};
     // Reserve 360 points of content where practical; a very narrow window
@@ -13,11 +22,11 @@ fn limits(available:f32)->(f32,f32){
 }
 pub(super) fn show<R>(ctx:&egui::Context,contents:impl FnOnce(&mut egui::Ui)->R)->egui::InnerResponse<egui::scroll_area::ScrollAreaOutput<R>>{
     let available=ctx.available_rect();let(min,max)=limits(available.width());
-    let id=egui::Id::new("sidebar");let wanted_id=id.with("explicit_sidebar_width");
+    let id=egui::Id::new("sidebar");let wanted_id=wanted_id();
     // egui 0.29's PanelState remembers the *clamped* previous width. Keep a
     // separate per-window preference and only update it on actual resizing,
     // so maximizing a narrowed window restores the user's chosen width.
-    let desired=ctx.data_mut(|d|d.get_temp::<f32>(wanted_id)).filter(|w|w.is_finite()).unwrap_or(DEFAULT).clamp(MIN,MAX);
+    let desired=desired(ctx);
     let mut rect=available;rect.max.x=rect.min.x+desired.clamp(min,max);
     ctx.data_mut(|d|d.insert_persisted(id,egui::containers::panel::PanelState{rect}));
     let result=egui::SidePanel::left("sidebar").default_width(DEFAULT).width_range(min..=max)
@@ -34,6 +43,15 @@ pub(super) fn show<R>(ctx:&egui::Context,contents:impl FnOnce(&mut egui::Ui)->R)
 }
 #[cfg(test)]mod tests{
     use super::*;
+    #[test]fn restored_preference_survives_a_narrow_first_frame(){
+        let old=egui::Context::default();restore(&old,Some(340.));let saved=desired(&old);
+        let ctx=egui::Context::default();ctx.style_mut(|s|s.animation_time=0.0);restore(&ctx,Some(saved));
+        for (window,expected) in [(640.,limits(640.).1),(1024.,340.)]{
+            let mut width=0.;let _=ctx.run(egui::RawInput{focused:true,screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(window,800.))),..Default::default()},|ctx|{width=show(ctx,|ui|{ui.label("example");}).response.rect.width();});
+            assert!((width-expected).abs()<2.,"{width}/{expected}");assert_eq!(desired(&ctx),saved);
+        }
+        for bad in [None,Some(f32::NAN),Some(f32::INFINITY),Some(100.),Some(900.)]{let ctx=egui::Context::default();restore(&ctx,bad);assert_eq!(desired(&ctx),DEFAULT);}
+    }
     #[test]fn bounds_keep_central_page_visible(){for w in [0.,100.,400.,640.,860.,1024.,1920.,4096.,f32::NAN]{let(lo,hi)=limits(w);assert!(lo>=0.&&hi>=lo&&hi<=MAX);if w.is_finite(){assert!(hi<=w*0.55+0.001);if w>=600.{assert!(w-hi>=360.0);}}}assert_eq!(limits(860.),(MIN,MAX));}
     #[test]fn actual_mouse_drag_expands_and_clamps_sidebar(){
         let ctx=egui::Context::default();ctx.style_mut(|s|s.animation_time=0.0);

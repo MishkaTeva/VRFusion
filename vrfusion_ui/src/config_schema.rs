@@ -14,7 +14,7 @@ fn field(kind: ConfigKind,key:&str)->Option<Field> {
             "codec"=>Codec,"bitrate_mbps"|"fps"=>Number,_=>return None,
         },
         ConfigKind::Window=>match key {
-            "x"|"y"|"w"|"h"=>Number,"max"=>Bool,_=>return None,
+            "x"|"y"|"w"|"h"|"sidebar_width"=>Number,"max"=>Bool,_=>return None,
         },
         ConfigKind::Ui=>match key {
             "adb_target"|"audio_preferences_v1"=>String,
@@ -99,5 +99,7 @@ mod tests {
         assert!(canonical(Ui,r#"{"lang_en":truex}"#,false).is_none());
         assert!(canonical(Ui,r#"{"lang_en":"true"}"#,false).is_none());
         assert!(canonical(Window,r#"{"schema_version":1,"x":1,"y":0,"w":1024,"h":800,"max":false}"#,true).is_some());
+        assert_eq!(canonical(Window,r#"{"schema_version":1,"sidebar_width":340.5}"#,true).as_deref(),Some(r#"{"schema_version":1,"sidebar_width":340.5}"#));
+        for bad in [r#"{"sidebar_width":"340"}"#,r#"{"sidebar_width":200,"sidebar_width":340}"#,r#"{"sidebar_width":1e309}"#]{assert!(canonical(Window,bad,true).is_none());}
     }
 }

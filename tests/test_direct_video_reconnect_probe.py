@@ -109,6 +109,12 @@ class Contract(unittest.TestCase):
         self.assertEqual(r["samples"], [{"ms": 2001, "queued": 120, "timeouts": 0,
                                           "too_large": 0, "ready": 119, "coalesced": 1, "submitted": 118}])
         self.assertNotIn("private", str(r))
+        # New decoder sample adds stale-PTS evidence without changing the existing private-safe receipt schema.
+        updated = log.replace("decodedReady=119 coalesced=1 submitted=118 displayHz=120",
+                              "decodedReady=121 coalesced=1 submitted=118 stalePtsDropped=2 displayHz=120")
+        newer = p.parse_receipt(updated)
+        self.assertEqual(newer["samples"], [{**r["samples"][0], "ready": 121}])
+        self.assertNotIn("stalePtsDropped", str(newer))
         self.assertFalse(p.healthy(p.parse_receipt(log + p.TIMEOUT)))
         self.assertFalse(p.healthy(p.parse_receipt(log.replace("inputTooLarge=0", "inputTooLarge=1"))))
 

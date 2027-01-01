@@ -76,11 +76,22 @@ abstract class VideoSession {
 
         /** Keep the existing ten packet KVRI flag burst tied to the new pose, not the request. */
         static final class PacketFlags {
-            private final java.util.concurrent.atomic.AtomicInteger packets =
-                    new java.util.concurrent.atomic.AtomicInteger();
-            void calibrated() { packets.set(10); }
-            void clear() { packets.set(0); }
-            short next() { return packets.getAndUpdate(v -> v > 0 ? v - 1 : 0) > 0 ? (short) 1 : (short) 0; }
+            static final class Ticket {
+                private final int remaining;
+                private Ticket(int remaining){this.remaining=remaining;}
+                short flags(){return remaining>0?(short)1:(short)0;}
+            }
+            private static final Ticket EMPTY=new Ticket(0);
+            private Ticket pending=EMPTY;
+            synchronized void calibrated(){pending=new Ticket(10);}
+            synchronized void clear(){pending=EMPTY;}
+            synchronized Ticket peek(){return pending;}
+            // Failed/abandoned sends do not spend a pulse. A duplicate receipt,
+            // old lifetime or newly calibrated burst cannot spend another pulse.
+            synchronized void sent(Ticket captured){
+                if(captured!=pending||captured==EMPTY)return;
+                pending=captured.remaining==1?EMPTY:new Ticket(captured.remaining-1);
+            }
         }
     }
 

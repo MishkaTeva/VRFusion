@@ -182,12 +182,20 @@ fn run_with_mode_nonce(
     contrast_percent:u8,center_qp:bool,direct_lan:bool,hdr_pip:bool,view_menu_slot:Option<u8>,reading_lock:bool,companion:Option<crate::companion_ui::Request>,exclusive:Option<ExclusivePrimaryCodec>,
     make_nonce:impl FnOnce()->Option<String>+Send+'static,
 ) -> Receiver<Outcome> {
+    // One original budget includes worker scheduling, route preparation,
+    // nonce creation, process spawn and its first authoritative response.
+    let deadline = Instant::now() + timeout;
     let (tx, rx) = mpsc::channel();
     let error_tx = tx.clone();
     let stage_on_spawn_failure=stages.clone();
     if let Err(error) = thread::Builder::new()
         .name("vrfusion-session".into())
         .spawn(move || {
+            if Instant::now() >= deadline {
+                if let Some(stages)=stages{stages.retire_audio_clock();}
+                let _=tx.send(timeout_outcome(operation, "Launcher preparation expired before start.".into()));
+                return;
+            }
             // Only our explicit argument validator, not arbitrary OS InvalidInput,
             // authorizes the canonical INVALID_INPUT code.
             if !valid_exclusive_primary(operation,adb_serial.as_deref(),&audio,request_audio_clock,contrast_percent,center_qp,direct_lan,hdr_pip,view_menu_slot,reading_lock,companion.is_some(),exclusive){
@@ -215,6 +223,11 @@ fn run_with_mode_nonce(
                 Some(source)
             }else{None};
             let nonce=(operation==Operation::Start).then(make_nonce).flatten();
+            if Instant::now() >= deadline {
+                if let Some(stages)=stages{stages.retire_audio_clock();}
+                let _=tx.send(timeout_outcome(operation, "Launcher preparation expired before start.".into()));
+                return;
+            }
             let request_audio_clock=request_audio_clock && operation==Operation::Start && stages.is_some()
                 && nonce.is_some()&&capture_clock_playback_only(&audio);
             let result = launch_mode(
@@ -225,12 +238,16 @@ fn run_with_mode_nonce(
                 &audio,
                 nonce.as_deref(),
                 if request_audio_clock{stages.as_ref()}else{None},
-                contrast_percent,center_qp,direct_source,hdr_pip,view_menu_slot,reading_lock,companion.as_ref(),exclusive,
+                contrast_percent,center_qp,direct_source,hdr_pip,view_menu_slot,reading_lock,companion.as_ref(),exclusive,Some(deadline),
             );
             match result {
-                Ok((child,clock_requested)) => supervise(child, operation, timeout, tx,stages,nonce,clock_requested,contrast_percent,exclusive.is_some()),
+                Ok((child,clock_requested)) => supervise(child, operation, deadline, tx,stages,nonce,clock_requested,contrast_percent,exclusive.is_some()),
                 Err(error) => {
                     if let Some(stages)=stages{stages.retire_audio_clock();}
+                    if Instant::now() >= deadline {
+                        let _=tx.send(timeout_outcome(operation, error.to_string()));
+                        return;
+                    }
                     let mut failure=outcome(operation,Status::Failed,error.to_string());
                     if invalid{failure.diagnostic=Some(Code::InvalidInput);}
                     let _ = tx.send(failure);
@@ -290,7 +307,7 @@ fn valid_exclusive_primary(operation:Operation,serial:Option<&str>,audio:&AudioS
 fn launch(root:&Path,operation:Operation,adb_serial:Option<&str>,phone_address:Option<&str>,audio:&AudioSelection,
     nonce:Option<&str>,audio_clock_owner:Option<&stage_telemetry::Session>,contrast_percent:u8,center_qp:bool,
     direct_source:Option<std::net::Ipv4Addr>)->std::io::Result<(Child,bool)>{
-    launch_mode(root,operation,adb_serial,phone_address,audio,nonce,audio_clock_owner,contrast_percent,center_qp,direct_source,false,None,false,None,None)
+    launch_mode(root,operation,adb_serial,phone_address,audio,nonce,audio_clock_owner,contrast_percent,center_qp,direct_source,false,None,false,None,None,None)
 }
 
 fn launch_mode(
@@ -305,6 +322,7 @@ fn launch_mode(
     center_qp:bool,
     direct_source:Option<std::net::Ipv4Addr>,
     hdr_pip:bool,view_menu_slot:Option<u8>,reading_lock:bool,companion:Option<&crate::companion_ui::Request>,exclusive:Option<ExclusivePrimaryCodec>,
+    deadline:Option<Instant>,
 ) -> std::io::Result<(Child,bool)> {
     if !valid_exclusive_primary(operation,adb_serial,audio,audio_clock_owner.is_some(),contrast_percent,center_qp,direct_source.is_some(),hdr_pip,view_menu_slot,reading_lock,companion.is_some(),exclusive){return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput,"Invalid exclusive primary request"));}
     if companion.is_some_and(|c|operation!=Operation::Start||!c.current(adb_serial,view_menu_slot,Instant::now())){return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput,"Invalid companion role or expired challenge"));}
@@ -394,6 +412,9 @@ fn launch_mode(
     let clock_requested=operation==Operation::Start&&nonce.is_some_and(valid_diagnostic_nonce)&&capture_clock_playback_only(audio)
         &&audio_clock_owner.is_some_and(stage_telemetry::Session::audio_clock_request_open);
     if clock_requested{command.arg("-AudioCaptureClockEvidence");}
+    if deadline.is_some_and(|d|Instant::now()>=d){
+        return Err(std::io::Error::new(std::io::ErrorKind::TimedOut,"Launcher preparation expired before spawn."));
+    }
     command.spawn().map(|child|(child,clock_requested))
 }
 
@@ -674,8 +695,15 @@ fn terminate_stop_request(child: &mut Child) {
     }
 }
 
-fn deadline_exceeded(exit_observed: bool, now: Instant, deadline: Instant) -> bool {
-    !exit_observed && now >= deadline
+fn deadline_exceeded(exit_observed: Option<Instant>, now: Instant, deadline: Instant) -> bool {
+    // Existing bounded exit-drain grace applies only when we independently
+    // observed the child exit BEFORE the original deadline. A late exit is
+    // not proof that the operation was confirmed in time.
+    now >= deadline && exit_observed.is_none_or(|t|t >= deadline)
+}
+
+fn timeout_outcome(operation:Operation,detail:String)->Outcome{
+    outcome(operation,Status::TimedOut,detail)
 }
 
 fn follow_owned_stages(mut child:Child,lines:Receiver<PipeEvent>,stages:stage_telemetry::Session,mut log:Log){
@@ -715,7 +743,7 @@ fn follow_owned_stages(mut child:Child,lines:Receiver<PipeEvent>,stages:stage_te
     stages.finish_with_retirement(end,diagnostic,log.exclusive.finish(end==stage_telemetry::OwnedExit::Clean));
 }
 
-fn supervise(mut child: Child, operation: Operation, timeout: Duration, result: Sender<Outcome>,stages:Option<stage_telemetry::Session>,nonce:Option<String>,request_audio_clock:bool,contrast_percent:u8,exclusive:bool) {
+fn supervise(mut child: Child, operation: Operation, deadline: Instant, result: Sender<Outcome>,stages:Option<stage_telemetry::Session>,nonce:Option<String>,request_audio_clock:bool,contrast_percent:u8,exclusive:bool) {
     let (lines_tx, lines) = mpsc::sync_channel(128);
     let stdout_tx = lines_tx.clone();
     let started_readers = child
@@ -745,12 +773,12 @@ fn supervise(mut child: Child, operation: Operation, timeout: Duration, result: 
 
     let retirement=crate::exclusive_retirement::Receipt::new(exclusive,nonce.as_deref());
     let mut log = Log{diagnostic:TerminalDiagnostic{nonce,..TerminalDiagnostic::default()},exclusive:retirement,..Log::default()};
-    let deadline = Instant::now() + timeout;
     let mut exit: Option<(ExitStatus, Instant)> = None;
     let mut streams_closed = false;
     loop {
+        let wait=if exit.is_some(){POLL}else{POLL.min(deadline.saturating_duration_since(Instant::now()))};
         if !streams_closed {
-            match lines.recv_timeout(POLL) {
+            match lines.recv_timeout(wait) {
                 Ok(event) => log.preaccept_event(event,stages.as_ref()),
                 Err(RecvTimeoutError::Disconnected) => {
                     streams_closed=true;
@@ -759,7 +787,7 @@ fn supervise(mut child: Child, operation: Operation, timeout: Duration, result: 
                 Err(RecvTimeoutError::Timeout) => {}
             }
         } else {
-            thread::sleep(POLL);
+            thread::sleep(wait);
         }
 
         if exit.is_none() {
@@ -784,6 +812,24 @@ fn supervise(mut child: Child, operation: Operation, timeout: Duration, result: 
             }
         }
 
+        if deadline_exceeded(exit.as_ref().map(|(_,observed)|*observed), Instant::now(), deadline) {
+            if let Some(stages)=&stages{stages.retire_audio_clock();}
+            let _ = result.send(outcome(
+                operation,
+                Status::TimedOut,
+                log.detail(
+                    "The launcher did not confirm the requested operation before the timeout."
+                        .into(),
+                ),
+            ));
+            drop(lines);
+            if operation == Operation::Stop {
+                terminate_stop_request(&mut child);
+            } else {
+                let _ = child.wait();
+            }
+            return;
+        }
         if operation == Operation::Start {
             if let Some(status) = log.start_marker {
                 // accepted proves the stop protocol is registered, not that SteamVR or the phone is ready.
@@ -840,24 +886,6 @@ fn supervise(mut child: Child, operation: Operation, timeout: Duration, result: 
             }
         }
 
-        if deadline_exceeded(exit.is_some(), Instant::now(), deadline) {
-            if let Some(stages)=&stages{stages.retire_audio_clock();}
-            let _ = result.send(outcome(
-                operation,
-                Status::TimedOut,
-                log.detail(
-                    "The launcher did not confirm the requested operation before the timeout."
-                        .into(),
-                ),
-            ));
-            drop(lines);
-            if operation == Operation::Stop {
-                terminate_stop_request(&mut child);
-            } else {
-                let _ = child.wait();
-            }
-            return;
-        }
     }
 }
 
@@ -1708,9 +1736,11 @@ exit 0
     #[test]
     fn exited_process_has_drain_grace_and_leading_flags_never_launch() {
         let now = Instant::now();
-        assert!(deadline_exceeded(false, now, now));
-        assert!(!deadline_exceeded(true, now + EXIT_DRAIN, now));
-        assert!(!deadline_exceeded(false, now, now + POLL));
+        assert!(deadline_exceeded(None, now, now));
+        assert!(deadline_exceeded(Some(now), now, now));
+        assert!(deadline_exceeded(Some(now+POLL), now+POLL, now));
+        assert!(!deadline_exceeded(Some(now-POLL), now + EXIT_DRAIN, now));
+        assert!(!deadline_exceeded(None, now, now + POLL));
         let stub = Stub::new("throw 'must not run'");
         for (serial, address) in [(Some("-Stop"), None), (None, Some("-Stop"))] {
             let error = launch(&stub.0, Operation::Start, serial, address, &AudioSelection::default(),None,None,0,false,None).unwrap_err();
@@ -1799,6 +1829,32 @@ Write-Output 'VRFUSION_START status=accepted'
         let result = failed.run(Operation::Start);
         assert_eq!(result.status, Status::Failed);
         assert!(result.detail.contains("stub detail"), "{}", result.detail);
+    }
+
+    #[test]
+    fn expired_spawned_start_is_not_accepted_or_force_terminated() {
+        let stub=Stub::new("Set-Content -LiteralPath 'owner-finished' -Value 'yes'\nWrite-Output 'VRFUSION_START status=accepted'\nexit 0");
+        let (mut child,_)=launch(&stub.0,Operation::Start,None,None,&AudioSelection::default(),None,None,0,false,None).unwrap();
+        // Observe an already exited synthetic owner with queued stdout. Its
+        // late acceptance cannot become success even with a clean exit code.
+        assert!(child.wait().unwrap().success());
+        let (tx,rx)=mpsc::channel();
+        supervise(child,Operation::Start,Instant::now()-POLL,tx,None,None,false,0,false);
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap().status,Status::TimedOut);
+        assert!(stub.0.join("owner-finished").exists());
+    }
+
+    #[test]
+    fn expired_preparation_does_not_launch_or_accept_late_start() {
+        let stub=Stub::new("Set-Content -LiteralPath 'launched' -Value 'yes'\nWrite-Output 'VRFUSION_START status=accepted'\nexit 0");
+        let owner=stage_telemetry::Session::default();
+        let result=run_with_audio_timeout_with_nonce(stub.0.clone(),Operation::Start,None,None,
+            AudioSelection::default(),Duration::from_secs(2),Some(owner),false,0,false,false,||{
+                thread::sleep(Duration::from_millis(2200));
+                Some("0123456789abcdef0123456789abcdef".into())
+            }).recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(result.status,Status::TimedOut);
+        assert!(!stub.0.join("launched").exists(),"expired preparation must not launch even a synthetic child");
     }
 
     #[test]

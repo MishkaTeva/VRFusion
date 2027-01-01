@@ -1675,11 +1675,11 @@ public class VRFusionService extends Service implements SensorEventListener {
             }
 
             synchronized (curQuat) {
-                if (!isCurrentTracking(generation)) return;
+                long rotationReceipt=SystemClock.elapsedRealtimeNanos();
+                if (!isCurrentTracking(generation)||!KvriPacket.rotationFresh(event.timestamp,rotationReceipt)) return;
                 if (!VideoSession.RecenterRequest.commitQuaternion(curQuat, qw, qx, qy, qz,
                         recenter, recenterFlagPackets)) return;
                 // Diagnostic only: a selected/registered sensor alone is not measured evidence.
-                long rotationReceipt=SystemClock.elapsedRealtimeNanos();
                 boolean acceptedMotion=rotationSource.acceptPose(generation,
                         event.sensor.getType()==Sensor.TYPE_GAME_ROTATION_VECTOR
                                 ?RotationSourceStatus.Source.GAME:RotationSourceStatus.Source.FUSED,
@@ -1847,20 +1847,23 @@ public class VRFusionService extends Service implements SensorEventListener {
         InetAddress destination;
         float qw, qx, qy, qz, gx, gy, gz;
         short flags;
+        VideoSession.RecenterRequest.PacketFlags.Ticket pulse;
         long capturedGyro;
         synchronized (curQuat) {
-            if (!isCurrentTracking(generation)) return;
+            long captureNow=SystemClock.elapsedRealtimeNanos();
+            if (!isCurrentTracking(generation)||!KvriPacket.rotationFresh(rotationTimestamp,captureNow)) return;
             sender = imuSocket;
             destination = pcAddress;
             if (sender == null || destination == null) return;
             qw = curQuat[0]; qx = curQuat[1]; qy = curQuat[2]; qz = curQuat[3];
-            capturedGyro = gyroFreshness.captureAt(rotationTimestamp, SystemClock.elapsedRealtimeNanos());
+            capturedGyro = gyroFreshness.captureAt(rotationTimestamp, captureNow);
             if (capturedGyro != 0L) {
                 gx = curGyro[0]; gy = curGyro[1]; gz = curGyro[2];
             } else {
                 gx = gy = gz = 0f;
             }
-            flags = recenterFlagPackets.next();
+            pulse = recenterFlagPackets.peek();
+            flags = pulse.flags();
         }
 
         KvriPacket.write(packetBuffer, flags, stampUs, qw, qx, qy, qz, gx, gy, gz);
@@ -1871,11 +1874,18 @@ public class VRFusionService extends Service implements SensorEventListener {
             // A rate change can retire the captured epoch while formatting this packet.
             // Never hold the pose lock across the native send; an entered syscall cannot be recalled.
             synchronized (curQuat) {
-                if (!isCurrentTracking(generation)||sender!=imuSocket||!destination.equals(pcAddress)) return;
+                long sendNow=SystemClock.elapsedRealtimeNanos();
+                if (!isCurrentTracking(generation)||sender!=imuSocket||!destination.equals(pcAddress)
+                        ||!KvriPacket.rotationFresh(rotationTimestamp,sendNow)) return;
                 gyroFreshness.clearExpiredPacket(packetBuffer, capturedGyro, rotationTimestamp,
-                        SystemClock.elapsedRealtimeNanos(), flags, stampUs, qw, qx, qy, qz, gx, gy, gz);
+                        sendNow, flags, stampUs, qw, qx, qy, qz, gx, gy, gz);
             }
             sender.send(imuDatagram);
+            synchronized(curQuat){
+                // The exact ticket cannot debit a newer calibration/cleared burst.
+                if(isCurrentTracking(generation)&&sender==imuSocket&&destination.equals(pcAddress))
+                    recenterFlagPackets.sent(pulse);
+            }
             lastImuStampUs=stampUs;
             packetCounter++;
             activePackets = packetCounter;

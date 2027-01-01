@@ -29,6 +29,16 @@ inline bool status_fresh(std::chrono::steady_clock::time_point last,std::chrono:
     const auto limit=static_cast<Unsigned>(std::chrono::duration_cast<Duration>(std::chrono::milliseconds(2500)).count());
     return age<limit;
 }
+// Strict local queue age, not physical capture or network transit time.
+inline bool local_audio_fresh(std::chrono::steady_clock::time_point queued,std::chrono::steady_clock::time_point now)noexcept {
+    using Duration=std::chrono::steady_clock::duration;
+    using Unsigned=std::make_unsigned_t<Duration::rep>;
+    if(now<queued)return false;
+    const auto age=static_cast<Unsigned>(now.time_since_epoch().count())-
+                   static_cast<Unsigned>(queued.time_since_epoch().count());
+    const auto limit=static_cast<Unsigned>(std::chrono::duration_cast<Duration>(std::chrono::milliseconds(80)).count());
+    return age<limit;
+}
 inline bool valid_endpoint_id(const std::string& id) {
     if(id.empty()||id.size()>512||id.front()=='-')return false;
     for(unsigned char c:id)if(c<0x20||c>0x7e)return false;
@@ -44,9 +54,9 @@ inline bool nonblank_endpoint_name(const std::wstring& name) {
 }
 using Bytes=std::vector<uint8_t>;
 // Caller uses the same synchronization as Queue. Consumption ends at pop/read.
-// While exact, accepted == consumed + overflow + cleared + depth (stereo frames).
+// While exact, accepted == consumed + overflow + expired + cleared + depth (stereo frames).
 struct FrameLedger {
-    uint64_t accepted=0,consumed=0,overflow=0,cleared=0;
+    uint64_t accepted=0,consumed=0,overflow=0,expired=0,cleared=0;
     size_t depth=0;
     bool exact=true;
 };
@@ -58,7 +68,8 @@ inline void add_frames(uint64_t& total,uint64_t frames,bool& exact) noexcept {
 }
 class Queue {
     static constexpr size_t limit=queue_frames*stereo_frame_bytes;
-    std::deque<Bytes> q_;
+    struct Entry {Bytes bytes;std::chrono::steady_clock::time_point queued;};
+    std::deque<Entry> q_;
     size_t offset_=0,bytes_=0;
     FrameLedger totals_;
 public:
@@ -66,19 +77,32 @@ public:
     FrameLedger frame_ledger()const noexcept {
         auto result=totals_;result.depth=pending_frames();return result;
     }
-    void push(Bytes b) {
+    void push(Bytes b,std::chrono::steady_clock::time_point queued=std::chrono::steady_clock::now()) {
         if(b.empty()||b.size()>max_payload||b.size()%stereo_frame_bytes)
             throw std::runtime_error("invalid bounded stereo queue sample");
         while(bytes_+b.size()>limit) {
-            const auto remaining=q_.front().size()-offset_;
+            const auto remaining=q_.front().bytes.size()-offset_;
             detail::add_frames(totals_.overflow,remaining/stereo_frame_bytes,totals_.exact);
             bytes_-=remaining;
             q_.pop_front();offset_=0;
             detail::add_frames(dropped,1,totals_.exact); // entries, not frames
         }
         const auto size=b.size();
-        q_.push_back(std::move(b));bytes_+=size;
+        q_.push_back({std::move(b),queued});bytes_+=size;
         detail::add_frames(totals_.accepted,size/stereo_frame_bytes,totals_.exact);
+    }
+    // Only the remaining portion of a partially rendered entry expires.
+    // Do not touch the sequence or already serialized/in-flight TCP packet.
+    size_t discard_expired(std::chrono::steady_clock::time_point now){
+        size_t expired=0;
+        while(!q_.empty()&&!local_audio_fresh(q_.front().queued,now)){
+            const auto remaining=q_.front().bytes.size()-offset_;
+            const auto frames=remaining/stereo_frame_bytes;
+            expired+=frames;bytes_-=remaining;q_.pop_front();offset_=0;
+            detail::add_frames(totals_.expired,frames,totals_.exact);
+            detail::add_frames(dropped,1,totals_.exact);
+        }
+        return expired;
     }
     bool empty()const{return q_.empty();}
     size_t pending_frames()const{return bytes_/stereo_frame_bytes;}
@@ -88,7 +112,7 @@ public:
     }
     Bytes pop(){
         if(q_.empty())return {};
-        auto b=std::move(q_.front());q_.pop_front();
+        auto b=std::move(q_.front().bytes);q_.pop_front();
         bytes_-=b.size()-offset_;
         if(offset_){b.erase(b.begin(),b.begin()+static_cast<std::ptrdiff_t>(offset_));offset_=0;}
         detail::add_frames(totals_.consumed,b.size()/stereo_frame_bytes,totals_.exact);
@@ -98,7 +122,7 @@ public:
         if(n%stereo_frame_bytes)throw std::runtime_error("unaligned stereo queue read");
         size_t used=0;
         while(used<n&&!q_.empty()){
-            auto& b=q_.front();size_t k=(std::min)(n-used,b.size()-offset_);
+            auto& b=q_.front().bytes;size_t k=(std::min)(n-used,b.size()-offset_);
             std::memcpy(out+used,b.data()+offset_,k);used+=k;offset_+=k;bytes_-=k;
             if(offset_==b.size()){q_.pop_front();offset_=0;}
         }
@@ -172,7 +196,8 @@ public:
 };
 // Called only when the previous pending wire packet is completely sent.
 // Dropped/cleared queue entries never consume a sequence number.
-inline Bytes take_playback_packet(Queue& queue, Sequence& outgoing, uint16_t& frames){
+inline Bytes take_playback_packet(Queue& queue, Sequence& outgoing, uint16_t& frames,std::chrono::steady_clock::time_point now){
+    queue.discard_expired(now);
     Bytes samples=queue.pop();
     frames=static_cast<uint16_t>(samples.size()/stereo_frame_bytes);
     if(samples.empty())return {};

@@ -136,6 +136,7 @@ public:
             const HRESULT status=capture_->GetBuffer(&data,&frames,&flags,
                 clock_enabled_?&firstFrame:nullptr,clock_enabled_?&qpc100ns:nullptr);
             require(status,"WASAPI capture buffer");
+            const auto queued=Clock::now(); // shared local receipt for all chunks of this buffer
             try{
                 if(frames>sample_rate)throw std::runtime_error("unexpectedly large WASAPI packet");
                 for(UINT32 at=0;at<frames;){
@@ -145,7 +146,7 @@ public:
                         if(!data)throw std::runtime_error("null WASAPI capture buffer");
                         std::memcpy(out.data(),data+size_t(at)*4,out.size());
                     }
-                    q.push(std::move(out));at+=take;
+                    q.push(std::move(out),queued);at+=take;
                 }
             }catch(...){capture_->ReleaseBuffer(frames);throw;}
             require(capture_->ReleaseBuffer(frames),"WASAPI capture release");
@@ -185,6 +186,7 @@ public:
         UINT32 frames=target-padded;BYTE* out=nullptr;
         require(render_->GetBuffer(frames,&out),"WASAPI render buffer");
         const size_t n=size_t(frames)*4;
+        q.discard_expired(Clock::now()); // native GetBuffer can consume queue lifetime
         size_t got=q.read(out,n);
         if(got<n)std::memset(out+got,0,n-got);
         require(render_->ReleaseBuffer(frames,got?0:AUDCLNT_BUFFERFLAGS_SILENT),"WASAPI render release");
@@ -427,7 +429,7 @@ int bridge(const Args& a,std::string token,const Lifetime& life){
         if(capture)capture->pump(tx);
         if(a.synth_playback&&now>=next_synth){
             Bytes b(max_payload);for(size_t i=0;i<b.size();++i)b[i]=static_cast<uint8_t>((i+tx_frames)%251);
-            tx.push(std::move(b));next_synth=now+Ms(10);
+            tx.push(std::move(b),now);next_synth=now+Ms(10);
         }
         for(unsigned i=0;i<8;++i){
             std::array<uint8_t,8192> input{};int n=recv(s.value,reinterpret_cast<char*>(input.data()),static_cast<int>(input.size()),0);
@@ -443,7 +445,7 @@ int bridge(const Args& a,std::string token,const Lifetime& life){
                 }else if(h.kind==Kind::Mic){
                     if(!(desired&2u))throw std::runtime_error("unrequested phone microphone frame");
                     rxseq.accept(h.seq);rx_frames+=h.frames;
-                    if(render&&(actual&2u))rx.push(stereo(h,p));
+                    if(render&&(actual&2u))rx.push(stereo(h,p),received);
                 }else throw std::runtime_error("invalid phone audio frame direction");
             });
         }
@@ -460,7 +462,7 @@ int bridge(const Args& a,std::string token,const Lifetime& life){
         if(sending.empty()){
             if(now-last_control>=Ms(800)){sending=packet({Kind::Desired,0,0,desired});sending_frames=0;last_control=now;}
             else if(!tx.empty()){
-                sending=take_playback_packet(tx,txseq,sending_frames);
+                sending=take_playback_packet(tx,txseq,sending_frames,Clock::now());
             }
             if(!sending.empty()){sent=0;sending_since=now;}
         }

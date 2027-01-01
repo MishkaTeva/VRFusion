@@ -515,10 +515,10 @@ final class VideoWorker extends VideoSession {
         private static final long REPORT_INTERVAL_NS = 2_000_000_000L;
         private static final long MIN_AU_IDLE_DRAIN_NS = 1_000_000L;
         private long sampleFrom, outputPollMillis, lastDrainNanos;
-        private boolean inputSubmittedSinceDrain, renderedOutputThisDrain;
+        private boolean inputSubmittedSinceDrain;
         private boolean directInputStarted, directOutputSeen;
         private long firstDirectInputNanos;
-        private int queuedPictures, inputTimeouts, inputTooLarge, ready, coalesced, submitted;
+        private int queuedPictures, inputTimeouts, inputTooLarge, ready, coalesced, submitted, stalePtsDropped;
         private final Hdr10PlusSeiProbe hdr10PlusProbe = new Hdr10PlusSeiProbe();
         private int hdr10PlusSeiReceived, hdr10PlusSeiQueued;
         private boolean hdr10PlusSeen, pqOutput, hdrOutputProbeUnavailable;
@@ -774,9 +774,9 @@ final class VideoWorker extends VideoSession {
         private void drainNow(long now) {
             lastDrainNanos = now;
             inputSubmittedSinceDrain = false;
-            renderedOutputThisDrain = false;
-            outputDrain.drain(this);
+            boolean renderedOutputThisDrain = outputDrain.drain(this);
             ready += outputDrain.readyFrames();
+            stalePtsDropped += outputDrain.staleFrames();
             if (renderedOutputThisDrain) {
                 directOutputSeen = true;
                 coalesced += outputDrain.coalescedFrames();
@@ -824,7 +824,7 @@ final class VideoWorker extends VideoSession {
             Log.i(TAG, "Video sample ms=" + elapsed / 1_000_000L
                     + " pictureNalsQueued=" + queuedPictures + " inputTimeout=" + inputTimeouts
                     + " inputTooLarge=" + inputTooLarge + " decodedReady=" + ready
-                    + " coalesced=" + coalesced + " submitted=" + submitted + " displayHz=" + refresh
+                    + " coalesced=" + coalesced + " submitted=" + submitted + " stalePtsDropped=" + stalePtsDropped + " displayHz=" + refresh
                     + " outputPollMillis=" + outputPollMillis
                     + " formatEvents=" + formatEvents + " formatStaticChanges=" + formatStaticChanges
                     + " formatHdr10PlusEvents=" + formatHdr10PlusEvents
@@ -843,7 +843,7 @@ final class VideoWorker extends VideoSession {
                             + " hdr10PlusOutputWithoutInputMetadata=" + hdrOutputWithoutInputMetadata
                             + " hdr10PlusOutputChanges=" + hdrOutputChanges : "") : "") + startupFields);
             sampleFrom = now;
-            queuedPictures = inputTimeouts = inputTooLarge = ready = coalesced = submitted = auLosses = auSkipped = 0;
+            queuedPictures = inputTimeouts = inputTooLarge = ready = coalesced = submitted = stalePtsDropped = auLosses = auSkipped = 0;
             hdr10PlusSeiReceived = hdr10PlusSeiQueued = doviRpuQueued = 0;
             hdrOutputSamples = hdrOutputNonempty = hdrOutputMaxBytes = hdrOutputUnknown = 0;
             hdrOutputMatchedInputs = hdrOutputUnmatchedInputs = hdrOutputWithoutInputMetadata = hdrOutputChanges = 0;
@@ -923,7 +923,7 @@ final class VideoWorker extends VideoSession {
         @Override public boolean canRender() {
             return currentPeerId() != 0L && surface.isValid() && (auRecovery == null || !auRecovery.awaiting());
         }
-        @Override public void releaseOutput(int id, boolean render) {
+        @Override public boolean releaseOutput(int id, boolean render) {
             // Only inspect the selected output before its buffer is released. One
             // inexpensive metadata query per 120 rendered outputs; never touch pixels.
             render = render && !stopped() && canRender();
@@ -959,7 +959,7 @@ final class VideoWorker extends VideoSession {
                 if(geometryProbe!=null)geometry.complete(geometryProbe,SystemClock.elapsedRealtime(),
                         submittedGeometry&&currentGeometry(geometry)?size:null);
             }
-            if (render) renderedOutputThisDrain = true;
+            return render;
         }
 
         private void probeHdrOutput(int id) {

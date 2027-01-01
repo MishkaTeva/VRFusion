@@ -169,9 +169,8 @@ fn devices_at(address:SocketAddr,cancel:&Cancel)->Result<Vec<Device>,Error>{
     }
     Ok(list)
 }
-// Future inventory integration can use this fixed host command. Currently only
-// get_state is wired into the existing exact USB polling paths.
-#[allow(dead_code)]
+// Explicit idle inventory uses this fixed read-only host service. It never
+// starts a daemon, connects devices, or grants permission to use a route.
 pub(crate) fn devices(cancel:&Cancel)->Result<Vec<Device>,Error>{devices_at(local_endpoint()?,cancel)}
 
 // Discovery is not authentication. The native selected route must independently

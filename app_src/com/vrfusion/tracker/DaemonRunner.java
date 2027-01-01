@@ -6,11 +6,10 @@ import android.hardware.SensorEvent;
 import android.hardware.SensorEventListener;
 import android.hardware.SensorManager;
 import android.os.Looper;
+import android.os.SystemClock;
 import java.net.DatagramPacket;
 import java.net.DatagramSocket;
 import java.net.InetAddress;
-import java.nio.ByteBuffer;
-import java.nio.ByteOrder;
 import java.lang.reflect.Method;
 
 public class DaemonRunner {
@@ -59,6 +58,7 @@ public class DaemonRunner {
         private final int port;
         private final float[] q;
         private final byte[] buf;
+        private long lastStampUs;
 
         DaemonSensorListener(DatagramSocket socket, InetAddress pcAddr, int port, float[] q, byte[] buf) {
             this.socket = socket;
@@ -70,30 +70,17 @@ public class DaemonRunner {
 
         @Override
         public void onSensorChanged(SensorEvent event) {
-            SensorManager.getQuaternionFromVector(q, event.values);
-            ByteBuffer bb = ByteBuffer.wrap(buf);
-            bb.order(ByteOrder.LITTLE_ENDIAN);
-            bb.put((byte) 'K'); bb.put((byte) 'V'); bb.put((byte) 'R'); bb.put((byte) 'I');
-            bb.putShort((short) 1);
-            bb.putShort((short) 0);
-            bb.putLong(System.nanoTime() / 1000L);
-            bb.putFloat(q[0]); // w
-            bb.putFloat(q[1]); // x
-            bb.putFloat(q[2]); // y
-            bb.putFloat(q[3]); // z
-            bb.putFloat(0f); bb.putFloat(0f); bb.putFloat(0f); // gyro
-            bb.putFloat(0f); bb.putFloat(0f); bb.putFloat(0f); // accel
-            bb.putFloat(30.0f); // temp
-
-            int cs = 0;
-            for (int i = 0; i < 60; i++) {
-                cs ^= (buf[i] & 0xFF);
-                cs = ((cs << 1) | (cs >>> 31));
-            }
-            bb.putInt(cs);
-
+            long uptime=System.nanoTime();
+            long elapsed=SystemClock.elapsedRealtimeNanos();
+            long stamp=KvriPacket.sensorStampUs(event.timestamp,elapsed,uptime,lastStampUs);
+            if(stamp==0)return;
+            SensorManager.getQuaternionFromVector(q,event.values);
+            for(float component:q)if(!Float.isFinite(component))return;
+            KvriPacket.write(buf,(short)0,stamp,q[0],q[1],q[2],q[3],0f,0f,0f);
             try {
-                socket.send(new DatagramPacket(buf, 64, pcAddr, port));
+                if(!KvriPacket.rotationFresh(event.timestamp,SystemClock.elapsedRealtimeNanos()))return;
+                socket.send(new DatagramPacket(buf,KvriPacket.SIZE,pcAddr,port));
+                lastStampUs=stamp;
             } catch (Exception ignored) {}
         }
 

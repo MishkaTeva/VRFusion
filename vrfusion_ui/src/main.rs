@@ -22,6 +22,7 @@ use std::time::{Duration, Instant};
 
 mod adb_auto;
 mod adb_client;
+mod adb_inventory;
 mod h2_preview;
 mod sdr_contrast_ui;
 mod audio_ui;
@@ -876,7 +877,9 @@ enum PhoneSettingRoute {
     Measured(profile_session::Permit),
 }
 
+const START_PROFILE_SAVE_MAX_AGE:Duration=Duration::from_secs(10);
 struct PendingStartSave {
+    requested_at:Instant,
     serial: Option<String>, ip: Option<String>, audio: audio_ui::Selection, manual_wifi_start: bool,
     audio_clock: Option<AudioClockConsent>,
     contrast_percent:u8,
@@ -887,6 +890,11 @@ struct PendingStartSave {
     view_menu_reading:bool,
     companion:Option<companion_ui::Request>,
     direct_lan:bool,
+}
+impl PendingStartSave {
+    fn current(&self,now:Instant)->bool {
+        now>=self.requested_at && now.checked_duration_since(self.requested_at).is_some_and(|age|age<START_PROFILE_SAVE_MAX_AGE)
+    }
 }
 
 // Diagnostic-only local scope. No endpoint/phone identifier is serialized,
@@ -1194,6 +1202,7 @@ struct VRFusionApp {
     // Runtime-only explicit idle target; never inferred from config/default/discovery scan.
     explicit_phone_settings_target: Option<ExplicitIdleToken>,
     adb_auto: Option<AdbAuto>,
+    adb_inventory: adb_inventory::Inventory,
     lan_scan: Option<lan_discovery::Scan>,
     lan_phones: Vec<lan_discovery::Phone>,
     lan_results_until: Option<Instant>,
@@ -1385,6 +1394,7 @@ impl VRFusionApp {
             adb_target,
             explicit_phone_settings_target:None,
             adb_auto,
+            adb_inventory: Default::default(),
             lan_scan: None,
             lan_phones: Vec::new(),
             lan_results_until: None,
@@ -1929,6 +1939,7 @@ impl VRFusionApp {
     }
 
     fn queue_start_save(&mut self, codec: &str, bitrate: i32, fps: f64, intent: PendingStartSave) {
+        if !intent.current(Instant::now()) {self.report_start_profile_unconfirmed();return;}
         self.lan_route_prep.clear();self.retire_audio_clock();
         self.grip_preview.clear();
         self.floor_fit_manual.clear();self.floor_gravity_manual.clear();
@@ -1951,8 +1962,17 @@ impl VRFusionApp {
         self.start_profile_unconfirmed=false;
     }
 
+    fn expire_start_save(&mut self,now:Instant) {
+        if self.pending_start_save.as_ref().is_some_and(|(_,intent)|!intent.current(now)) {
+            // A late successful write may still save preferences; it never grants
+            // permission to launch the prior request.
+            self.report_start_profile_unconfirmed();
+        }
+    }
+
     fn poll_config_results(&mut self, closing: bool) {
         if closing { self.pending_start_save=None; }
+        else {self.expire_start_save(Instant::now());}
         let Some(writer)=self.config_writer.as_ref() else { return; };
         let superseded=self.pending_start_save.as_ref().is_some_and(|(ticket,_)|!writer.is_latest(ConfigKind::Stream,*ticket));
         let completions=writer.completions();
@@ -1976,11 +1996,13 @@ impl VRFusionApp {
                     },
                 }
             }
+            self.expire_start_save(Instant::now());
             let matching_failure=done.kind==ConfigKind::Stream && !done.success &&
                 self.pending_start_save.as_ref().is_some_and(|(ticket,_)|*ticket==done.ticket);
             let resolved=resolve_start(&mut self.pending_start_save,done);
             if matching_failure { self.report_start_profile_unconfirmed(); }
             if let Some(mut intent)=resolved {
+                if !intent.current(Instant::now()){self.report_start_profile_unconfirmed();continue;}
                 self.manual_wifi_start=intent.manual_wifi_start;
                 self.session_outcome=None;
                 self.pending_audio=Some(intent.audio.clone());
@@ -2031,9 +2053,17 @@ impl VRFusionApp {
                 && matches!(o.status, SessionStatus::Started | SessionStatus::AlreadyRunning | SessionStatus::TimedOut | SessionStatus::OwnerUnobserved))
     }
 
+    fn adb_inventory_allowed(&self,ctx:&egui::Context,closing:bool,update_busy:bool,now:Instant)->bool {
+        !closing && !self.preview && self.tab==Tab::Dashboard && ctx.input(|i|i.focused)
+            && !update_busy && !self.update_probe.installing() && !self.h2_preview.busy()
+            && self.adb_auto.is_some() && self.lan_scan.is_none()
+            && !self.selection_locked(&lock_unpoisoned(&self.state),now)
+    }
+
     fn set_adb_target(&mut self) {
         if self.selection_locked(&lock_unpoisoned(&self.state), Instant::now()) { return; }
         if self.adb_auto.is_none() { return; }
+        self.adb_inventory.clear();
         let draft = self.adb_target.trim();
         let target = if draft.is_empty() {
             String::new()
@@ -2553,7 +2583,7 @@ impl VRFusionApp {
     }
 
     fn select_tab(&mut self,tab:Tab,pad_current:&mut Option<pad_route::Sample>) {
-        if tab!=Tab::Dashboard{self.lan_route_prep.clear();}
+        if tab!=Tab::Dashboard{self.lan_route_prep.clear();self.adb_inventory.clear();}
         if self.tab==Tab::Optics && tab!=Tab::Optics {self.h2_preview.reconcile(None);self.profile_recipe.clear();self.appkey_advisory.clear();self.mount_alignment.clear();self.seated_preview.clear();self.lens_fit_manual.clear();self.neck_fit_manual.clear();}
         if self.tab==Tab::Controller&&tab!=Tab::Controller {self.cancel_pad_route(pad_current);self.grip_preview.clear();self.companion_draft.clear();}
         if tab!=Tab::Kinect {self.kinect_select.cancel();self.fbt_desktop.cancel();self.frozen_preview.clear();self.historical_audit.clear(false);self.floor_fit_manual.clear();self.floor_gravity_manual.clear();self.sole_fit_manual.clear();self.twist_fit_manual.clear();}
@@ -3981,6 +4011,8 @@ impl VRFusionApp {
         let en = st.lang_en;
         let update_launched=self.update_probe.poll_install_launched();
         let update_busy=self.update_probe.installing()||update_launched;
+        let inventory_scope=self.adb_inventory_allowed(ctx,closing,update_busy,now).then_some(self.adb_target.as_str());
+        self.adb_inventory.reconcile(inventory_scope,now);
         if update_busy{self.profile_recipe.clear();profile_recipe_ui::purge(&mut self.profile_recipe,ctx);}
         self.reconcile_audio_clock(closing,update_busy);
         if update_busy {self.cancel_stick();self.historical_audit.clear(false);self.historical_audit.purge_text_state(ctx);self.appkey_advisory.clear();self.mount_alignment.clear();self.seated_preview.clear();self.grip_preview.clear();self.floor_fit_manual.clear();self.floor_gravity_manual.clear();self.sole_fit_manual.clear();self.twist_fit_manual.clear();self.lens_fit_manual.clear();self.neck_fit_manual.clear();manual_measurements_ui::purge(&mut self.twist_fit_manual,ctx,twist_fit_manual_ui::id());floor_gravity_manual_ui::purge(&mut self.floor_gravity_manual,ctx);manual_measurements_ui::purge(&mut self.lens_fit_manual,ctx,lens_fit_manual_ui::id());manual_measurements_ui::purge(&mut self.neck_fit_manual,ctx,neck_fit_manual_ui::id());}
@@ -4146,7 +4178,7 @@ impl VRFusionApp {
                         // widget values. Never start it with a stale profile.
                         let manual_wifi_start=serial.is_none() && ip.is_some() && st.serial.is_empty();
                         let audio_clock=if direct_start||exclusive_start{None}else{self.take_audio_clock_for_start(&serial,&ip,&audio_effective.selection)};
-                        self.queue_start_save(&st.video_codec,st.bitrate_mbps,st.stream_fps,PendingStartSave{serial,ip,audio:audio_effective.selection.clone(),manual_wifi_start,audio_clock,contrast_percent:if contrast_start{self.contrast_percent}else{0},center_qp:center_qp_start,hdr_pip:hdr_pip_start,exclusive_primary:if exclusive_start{exclusive_codec}else{None},view_menu_slot,view_menu_reading,companion,direct_lan:direct_start});
+                        self.queue_start_save(&st.video_codec,st.bitrate_mbps,st.stream_fps,PendingStartSave{requested_at:Instant::now(),serial,ip,audio:audio_effective.selection.clone(),manual_wifi_start,audio_clock,contrast_percent:if contrast_start{self.contrast_percent}else{0},center_qp:center_qp_start,hdr_pip:hdr_pip_start,exclusive_primary:if exclusive_start{exclusive_codec}else{None},view_menu_slot,view_menu_reading,companion,direct_lan:direct_start});
                     }
                 }
                 if let Some((percent,sent))=self.owned_stages.as_ref().and_then(stage_telemetry::Session::contrast_snapshot){
@@ -4380,7 +4412,7 @@ impl VRFusionApp {
                                     if matches!(rotation_source,Some(phone_hdr::RotationSource::Game|phone_hdr::RotationSource::Fused)) {Self::INK} else {Self::MUTED});
                                 ui.add_space(3.0);
                                 ui.horizontal_wrapped(|ui| {
-                                    let input_width = (ui.available_width() - 150.0).clamp(120.0,340.0);
+                                    let input_width = (ui.available_width() - 205.0).clamp(120.0,340.0);
                                     let field = egui::TextEdit::singleline(&mut self.adb_target)
                                         .hint_text(Text::AdbTargetHint.get(en)).char_limit(128).desired_width(input_width);
                                     let input = ui.add_enabled(!target_locked, field);
@@ -4390,7 +4422,16 @@ impl VRFusionApp {
                                     if submit.clicked() || (!target_locked && input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
                                         self.set_adb_target();
                                     }
+                                    let inventory_now=Instant::now();
+                                    let inventory_scope=self.adb_inventory_allowed(ctx,closing,update_busy,inventory_now).then_some(self.adb_target.as_str());
+                                    self.adb_inventory.button(ui,en,inventory_scope,inventory_now);
                                 });
+                                let inventory_now=Instant::now();
+                                let inventory_scope=self.adb_inventory_allowed(ctx,closing,update_busy,inventory_now).then_some(self.adb_target.as_str());
+                                if let Some(draft)=self.adb_inventory.ui(ui,en,inventory_scope,inventory_now){
+                                    // Draft only. Existing explicit Save/Retry handles connection and persistence.
+                                    self.adb_target=draft;
+                                }
                                 if st.adb_target.is_empty() && !self.preview {
                                     ui.label(egui::RichText::new(Text::SingleUSBDeviceMode.get(en)).size(14.0).color(Self::MUTED));
                                 }
@@ -5949,7 +5990,7 @@ if ui.add_enabled(sensor_controls_allowed,egui::Button::new(Text::SetCurrentAsCe
         manual_measurements_ui::purge(&mut self.lens_fit_manual,ctx,lens_fit_manual_ui::id());manual_measurements_ui::purge(&mut self.neck_fit_manual,ctx,neck_fit_manual_ui::id());
         appkey_advice_ui::purge_editors(&mut self.appkey_advisory,ctx);
         if self.preview { return; }
-        // Persist window size, position, and maximized state
+        // Persist window size, position, maximized state and explicit sidebar preference.
         let win_rect = ctx.input(|i| i.viewport().inner_rect);
         let win_max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
         let close_req = ctx.input(|i| i.viewport().close_requested());
@@ -5960,13 +6001,14 @@ if ui.add_enabled(sensor_controls_allowed,egui::Button::new(Text::SetCurrentAsCe
         }
         self.flush_dirty_cfg(close_req, now);
         if let Some(r) = win_rect {
-            let sig = format!("{:.0},{:.0},{:.0},{:.0},{}", r.min.x, r.min.y, r.width(), r.height(), if win_max { 1 } else { 0 });
+            let sidebar_width=sidebar_layout::desired(ctx);
+            let sig = format!("{:.0},{:.0},{:.0},{:.0},{},{:.1}", r.min.x, r.min.y, r.width(), r.height(), if win_max { 1 } else { 0 },sidebar_width);
             if (sig != self.last_win_sig && self.last_win_save.elapsed() >= Duration::from_millis(400)
                 && self.config_retry_ready(ConfigKind::Window,now)) || close_req {
                 self.last_win_save = Instant::now();
                 let json = format!(
-                    "{{\"schema_version\":1,\"x\":{:.0},\"y\":{:.0},\"w\":{:.0},\"h\":{:.0},\"max\":{}}}\n",
-                    r.min.x, r.min.y, r.width(), r.height(), if win_max { "true" } else { "false" }
+                    "{{\"schema_version\":1,\"x\":{:.0},\"y\":{:.0},\"w\":{:.0},\"h\":{:.0},\"max\":{},\"sidebar_width\":{:.1}}}\n",
+                    r.min.x, r.min.y, r.width(), r.height(), if win_max { "true" } else { "false" },sidebar_width
                 );
                 if self.config_writer.as_ref().and_then(|w|w.submit(ConfigKind::Window,json)).is_some() {
                     self.last_win_sig=sig;
@@ -5991,7 +6033,9 @@ fn main() -> eframe::Result<()> {
     let mut vp = egui::ViewportBuilder::default()
         .with_inner_size([1024.0, 800.0])
         .with_min_inner_size([860.0, 580.0]);
+    let mut saved_sidebar_width=None;
     if let Some(txt) = (!preview).then(|| config::read_config(&root, ConfigKind::Window)).flatten() {
+        saved_sidebar_width=json_num(&txt,"sidebar_width").and_then(|s|s.parse::<f32>().ok());
         let w = json_num(&txt, "w").and_then(|s| s.parse::<f32>().ok()).filter(|v| v.is_finite()).unwrap_or(1024.0).clamp(860.0, 8192.0);
         let h = json_num(&txt, "h").and_then(|s| s.parse::<f32>().ok()).filter(|v| v.is_finite()).unwrap_or(800.0).clamp(580.0, 8192.0);
         vp = vp.with_inner_size([w, h]);
@@ -6015,7 +6059,10 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "VRFusion Control Center",
         options,
-        Box::new(move |cc| Ok(Box::new(VRFusionApp::new(cc, preview, close_after)))),
+        Box::new(move |cc| {
+            if !preview{sidebar_layout::restore(&cc.egui_ctx,saved_sidebar_width);}
+            Ok(Box::new(VRFusionApp::new(cc, preview, close_after)))
+        }),
     )
 }
 
@@ -8018,6 +8065,7 @@ mod tests {
             adb_target: "192.0.2.10:5555".into(),
             explicit_phone_settings_target:None,
             adb_auto: None,
+            adb_inventory: Default::default(),
             lan_scan: None,
             lan_phones: Vec::new(),
             lan_results_until: None,
@@ -8253,7 +8301,7 @@ mod tests {
             st.video_codec="h264".into(); st.bitrate_mbps=25; st.stream_fps=60.0;
         }
         app.config_writer=Some(ConfigWriter::new(app.root_dir.clone()).unwrap());
-        let intent=||PendingStartSave{serial:None,ip:None,audio:audio_ui::Selection::default(),manual_wifi_start:false,audio_clock:None,contrast_percent:0,center_qp:false,hdr_pip:false,exclusive_primary:None,view_menu_slot:None,view_menu_reading:false,companion:None,direct_lan:false};
+        let intent=||PendingStartSave{requested_at:Instant::now(),serial:None,ip:None,audio:audio_ui::Selection::default(),manual_wifi_start:false,audio_clock:None,contrast_percent:0,center_qp:false,hdr_pip:false,exclusive_primary:None,view_menu_slot:None,view_menu_reading:false,companion:None,direct_lan:false};
         app.queue_start_save("h264",25,60.0,intent());
         assert!(app.pending_start_save.is_some());
         app.config_writer.as_mut().unwrap().finish(); // wait only in test; no launcher
@@ -8292,6 +8340,28 @@ mod tests {
         assert!(app.start_profile_unconfirmed && app.starting.is_none());
         app.preview=true; drop(app);
         std::fs::remove_file(stream_path).unwrap(); std::fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn expired_start_profile_save_cannot_launch_when_disk_write_succeeds() {
+        let root=std::env::temp_dir().join(format!("vrfusion-expired-start-save-test-{}",std::process::id()));
+        assert!(!root.exists());std::fs::create_dir(&root).unwrap();
+        let mut app=offline_test_app(&root);app.preview=false;
+        app.config_writer=Some(ConfigWriter::new(app.root_dir.clone()).unwrap());
+        let start=Instant::now();let intent=PendingStartSave{requested_at:start,serial:None,ip:None,audio:audio_ui::Selection::default(),manual_wifi_start:false,audio_clock:None,contrast_percent:0,center_qp:false,hdr_pip:false,exclusive_primary:None,view_menu_slot:None,view_menu_reading:false,companion:None,direct_lan:false};
+        // QPC-backed Windows Instant resolution is coarser than one nanosecond.
+        assert!(intent.current(start+START_PROFILE_SAVE_MAX_AGE-Duration::from_millis(1)));
+        assert!(!intent.current(start+START_PROFILE_SAVE_MAX_AGE));assert!(!intent.current(start-Duration::from_millis(1)));
+        app.queue_start_save("h264",25,60.0,intent);
+        assert!(app.pending_start_save.is_some());
+        // Observe a delayed successful completion without a real launcher or sleep.
+        app.config_writer.as_mut().unwrap().finish();
+        app.pending_start_save.as_mut().unwrap().1.requested_at=Instant::now()-START_PROFILE_SAVE_MAX_AGE;
+        app.poll_config_results(false);
+        assert!(root.join("vrfusion_stream_cfg.json").is_file());
+        assert!(app.pending_start_save.is_none()&&app.starting.is_none()&&app.owned_stages.is_none());
+        assert!(app.start_profile_unconfirmed&&!lock_unpoisoned(&app.state).stream_cfg_save_failed);
+        app.preview=true;drop(app);std::fs::remove_file(root.join("vrfusion_stream_cfg.json")).unwrap();std::fs::remove_dir(root).unwrap();
     }
 
     #[test]
@@ -9092,6 +9162,7 @@ mod tests {
             assert!(app.usb_topology_probe.is_admissible_for_test() && !cancel.load(Ordering::Acquire));
 
             app.pending_start_save = Some((1, PendingStartSave {
+                requested_at:Instant::now(),
                 serial: None,
                 ip: None,
                 audio: audio_ui::Selection::default(),

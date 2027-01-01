@@ -2,7 +2,8 @@ package com.vrfusion.tracker;
 
 /** Actual accepted rotation callback source, not a sensor registration or magnetic quality claim.
  * Caller confines this diagnostic to the existing pose lock and SensorEpoch lifecycle.
- * The strict 2s sample-age limit matches KvriPacket.sensorStampUs; it is not live gyro proof. */
+ * New source evidence requires the live rotation budget; an accepted observation
+ * remains visible for 2s. It is not live gyro or successful network-send proof. */
 final class RotationSourceStatus {
     enum Source { GAME, FUSED, UNKNOWN }
     static final long FRESH_NS=2_000_000_000L;
@@ -35,7 +36,7 @@ final class RotationSourceStatus {
     }
     boolean accept(long generation,Source accepted,long sample,long now){
         if(epoch<=0||generation!=epoch||!observeNow(now)||accepted==null||accepted==Source.UNKNOWN
-                ||sample<=0||sample<=timestamp||now<sample||now-sample>=FRESH_NS)return false;
+                ||sample<=timestamp||!KvriPacket.rotationFresh(sample,now))return false;
         timestamp=sample;source=accepted;hasMotionPose=false;return true;
     }
     /** Record a copy only for the same accepted callback as the source/time.

@@ -147,6 +147,8 @@ final class AudioDuplex implements AutoCloseable {
                 AudioWire.Packet packet=AudioWire.read(in,readHeader);
                 if(packet.type==AudioWire.CONTROL){setRemote(packet.sequence,SystemClock.elapsedRealtime());}
                 else if(packet.type==AudioWire.PLAYBACK){
+                    // Timestamp before queue-lock contention; no cross-device clock inference.
+                    packet=packet.receivedPlayback(SystemClock.elapsedRealtime());
                     synchronized(this){
                         // The same monitor protects queue clearing and removal. Sequence
                         // and the strict consumer CONTROL lifetime are checked at insertion,
@@ -415,6 +417,7 @@ final class AudioDuplex implements AutoCloseable {
                         PlaybackDiagnostic d=playbackDiagnostic;if(d!=null&&diagnosticCurrent(d))d.sample.observedQueue(SystemClock.elapsedRealtime(),playback.frames());
                     }
                     if(packet==null)continue; // queue empty is not proof of native underrun
+                    if(!packet.playbackFresh(SystemClock.elapsedRealtime())){fade.reset();playbackFailed();continue;}
                     if(track==null||!playbackCurrent(trackEpoch))continue;
                     muteState=MainActivity.playbackMuteState();
                     // Mute/unmute can happen while waiting. Discard this old
@@ -429,7 +432,7 @@ final class AudioDuplex implements AutoCloseable {
                     // writes use the same bytes; progress counts actual accepted frames.
                     fade.preparePacket(packet.sequence,packet.data);
                     int offset=0;long deadline=SystemClock.elapsedRealtime()+20;
-                    while(playbackCurrent(trackEpoch)&&MainActivity.playbackMuteState().allows(muteEpoch)&&offset<packet.data.length&&SystemClock.elapsedRealtime()<deadline){
+                    while(playbackCurrent(trackEpoch)&&MainActivity.playbackMuteState().allows(muteEpoch)&&offset<packet.data.length&&SystemClock.elapsedRealtime()<deadline&&packet.playbackFresh(SystemClock.elapsedRealtime())){
                         // No monitor held across JNI; once the native syscall begins,
                         // its already-entered write cannot be atomically recalled.
                         int written=track.write(packet.data,offset,packet.data.length-offset,AudioTrack.WRITE_NON_BLOCKING);
@@ -444,6 +447,7 @@ final class AudioDuplex implements AutoCloseable {
                     }
                     // An observed revoke/mute cannot leave even a completed write's
                     // sequence proof behind. Already-entered native writes are not recalled.
+                    if(offset<packet.data.length&&!packet.playbackFresh(SystemClock.elapsedRealtime()))playbackFailed();
                     if(playbackCurrent(trackEpoch)&&MainActivity.playbackMuteState().allows(muteEpoch))fade.finish();
                     else fade.reset(); // also reset on an abandoned partial packet
                 }

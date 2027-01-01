@@ -38,8 +38,14 @@ exact acknowledgement. Frames use a 12-byte VRA1 header, PCM16LE 48 kHz,
 stereo PC playback and 1/2-channel phone microphone; up to 480 sample frames.
 Desired direction bits are refreshed every 800 ms; actual status is reported
 by the phone. PCM sequences are checked in both directions. Audio uses bounded
-queues (2880 frames / 60 ms maximum at the PC), nonblocking socket operations,
-500 ms per-packet completion deadline, and 2.5 s phone status timeout. A stop file,
+queues (2880 frames / 60 ms maximum at the PC), an 80 ms local queue-age
+limit before serialization or WASAPI render copy, nonblocking socket operations,
+500 ms per-packet completion deadline, and 2.5 s phone status timeout. Expired
+queue entries consume no outbound sequence number; partially consumed render
+entries discard only their unread remainder. The frame ledger distinguishes age
+expiry from overflow/clear. A serialized TCP packet is still completed or the
+connection fails; already submitted native audio cannot be recalled. The age
+limit is local receipt-to-consumption, not measured network or acoustic latency. A stop file,
 exact parent PID/creation time and an owner heartbeat event stop the helper;
 the 12-second heartbeat timeout also stops audio if the parent is suspended.
 No automatic reconnect or restart is attempted after a failed audio lease.

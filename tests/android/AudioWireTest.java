@@ -213,6 +213,17 @@ public final class AudioWireTest {
         out.reset();AudioWire.write(out,new AudioWire.Packet(AudioWire.PLAYBACK,2,480,0x11223344,tone),hdr);
         AudioWire.Packet reused=AudioWire.read(new ByteArrayInputStream(out.toByteArray()),hdr);
         check(reused.sequence==0x11223344&&Arrays.equals(reused.data,tone),"buffer-reusing read/write exact");
+        // A queue with very few packets can still contain arbitrarily old PCM.
+        AudioWire.Packet unstamped=new AudioWire.Packet(AudioWire.PLAYBACK,2,480,7,new byte[1920]);
+        check(!unstamped.playbackFresh(1000),"wire packet is not local timing proof");
+        AudioWire.Packet received=unstamped.receivedPlayback(1000);
+        check(received.data==unstamped.data&&received.sequence==7,"receipt preserves wire bytes and order");
+        check(received.playbackFresh(1000)&&received.playbackFresh(1079),"strict local playback window");
+        check(!received.playbackFresh(1080)&&!received.playbackFresh(999)&&!received.playbackFresh(Long.MAX_VALUE),"expiry and clock rollback fail closed");
+        try{received.receivedPlayback(1079);throw new AssertionError("old receipt renewed");}catch(IllegalArgumentException expected){}
+        AudioWire.FrameQueue delayed=new AudioWire.FrameQueue(1920);
+        delayed.offerLatest(received);delayed.offerLatest(unstamped.receivedPlayback(1075));
+        check(delayed.frames()==960&&!delayed.pollFirst().playbackFresh(1080)&&delayed.pollFirst().playbackFresh(1080),"sparse queue can hold stale and fresh packets");
         AudioWire.FrameQueue queue=new AudioWire.FrameQueue(1920);
         for(int i=0;i<40;i++)queue.offerLatest(new AudioWire.Packet(AudioWire.PLAYBACK,2,48,i,new byte[192]));
         check(queue.frames()==1920&&queue.pollFirst().sequence==0,"40 fragmented packets retain 40ms, not 4ms");

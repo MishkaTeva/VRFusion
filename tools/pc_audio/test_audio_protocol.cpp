@@ -8,7 +8,7 @@ static void check_ledger(const Queue& q,uint64_t accepted,uint64_t consumed,
                          uint64_t overflow,uint64_t cleared,size_t depth){
     const auto s=q.frame_ledger();
     CHECK(s.exact&&s.accepted==accepted&&s.consumed==consumed);
-    CHECK(s.overflow==overflow&&s.cleared==cleared&&s.depth==depth);
+    CHECK(s.overflow==overflow&&s.expired==0&&s.cleared==cleared&&s.depth==depth);
     CHECK(s.depth==q.pending_frames()&&s.accepted==s.consumed+s.overflow+s.cleared+s.depth);
 }
 static void test_frame_ledger(){
@@ -75,7 +75,7 @@ static void test_queue_model(){
     };
     auto compare=[&](){
         const auto n=depth();const auto a=actual.frame_ledger();
-        verify(a.exact&&a.accepted==accepted&&a.consumed==consumed&&a.overflow==overflow&&a.cleared==cleared,"ledger fields");
+        verify(a.exact&&a.accepted==accepted&&a.consumed==consumed&&a.overflow==overflow&&a.expired==0&&a.cleared==cleared,"ledger fields");
         verify(a.depth==n&&actual.pending_frames()==n&&actual.empty()==model.empty(),"depth/empty");
         verify(actual.dropped==dropped,"dropped entries");
         verify(accepted==consumed+overflow+cleared+n&&n<=queue_frames,"conservation/capacity");
@@ -150,8 +150,32 @@ static void test_status_freshness(){
     CHECK(status_fresh(Clock::time_point::max()-Ms(2499),Clock::time_point::max()));
 }
 
+static void test_local_queue_age(){
+    using Clock=std::chrono::steady_clock;using Ms=std::chrono::milliseconds;
+    const auto t=Clock::time_point{}+Ms(1000);
+    CHECK(local_audio_fresh(t,t)&&local_audio_fresh(t,t+Ms(79)));
+    CHECK(!local_audio_fresh(t,t+Ms(80))&&!local_audio_fresh(t,t-Ms(1)));
+    CHECK(!local_audio_fresh(Clock::time_point::min(),Clock::time_point::max()));
+    CHECK(local_audio_fresh(Clock::time_point::max()-Ms(79),Clock::time_point::max()));
+    Queue q;std::array<uint8_t,40> partial{};
+    q.push(Bytes(40*4,1),t);q.push(Bytes(24*4,2),t+Ms(70));
+    CHECK(q.read(partial.data(),partial.size())==partial.size());
+    CHECK(q.discard_expired(t+Ms(79))==0);
+    CHECK(q.discard_expired(t+Ms(80))==30&&q.pending_frames()==24&&q.dropped==1);
+    auto s=q.frame_ledger();CHECK(s.exact&&s.accepted==64&&s.consumed==10&&s.expired==30&&s.overflow==0&&s.cleared==0&&s.depth==24);
+    CHECK(q.pop()==Bytes(24*4,2));
+    q.push(Bytes(16*4,3),t+Ms(90));CHECK(q.discard_expired(t+Ms(89))==16&&q.empty());
+    q.push(Bytes(7*4,4),t+Ms(100));q.clear();s=q.frame_ledger();
+    CHECK(s.exact&&s.accepted==87&&s.consumed==34&&s.expired==46&&s.overflow==0&&s.cleared==7&&s.depth==0);
+    Queue tx;Sequence seq;uint16_t frames=99;
+    tx.push(Bytes(48*4,5),t);CHECK(take_playback_packet(tx,seq,frames,t+Ms(80)).empty()&&frames==0);
+    tx.push(Bytes(24*4,6),t+Ms(80));auto fresh=take_playback_packet(tx,seq,frames,t+Ms(81));
+    Decoder wire;unsigned seen=0;wire.feed(fresh.data(),fresh.size(),[&](Header h,const uint8_t* payload,size_t n){
+        CHECK(h.seq==0&&h.frames==24&&n==24*4&&payload[0]==6);++seen;
+    });CHECK(seen==1&&seq.take()==1);
+}
 int main(){
-    test_status_freshness();
+    test_status_freshness();test_local_queue_age();
     test_frame_ledger();
     test_queue_model();
     std::array<uint8_t,max_payload> pcm{};pcm[0]=0x5a;pcm.back()=0x9c;
@@ -189,17 +213,18 @@ int main(){
     // queued frames into a six-frame capacity, then clear before building the
     // next packet. Neither discard nor an empty poll consumes a sequence.
     Queue pending;Sequence outgoing, receiver;Decoder wire;
-    for(unsigned i=0;i<7;++i)pending.push(Bytes(max_payload,static_cast<uint8_t>(i)));
+    const auto queueNow=std::chrono::steady_clock::time_point{};
+    for(unsigned i=0;i<7;++i)pending.push(Bytes(max_payload,static_cast<uint8_t>(i)),queueNow);
     CHECK(pending.dropped==1&&pending.pending_frames()==queue_frames);
     uint16_t sending_frames=0;
-    auto first=take_playback_packet(pending,outgoing,sending_frames);
+    auto first=take_playback_packet(pending,outgoing,sending_frames,queueNow);
     CHECK(sending_frames==max_frames&&first.size()==header_bytes+max_payload);
     pending.clear(); // the already-serialized partial send remains authoritative
-    const auto emptyPacket=take_playback_packet(pending,outgoing,sending_frames);CHECK(emptyPacket.empty()&&sending_frames==0);
-    pending.push(Bytes(24*4,0xab));pending.push(Bytes(48*4,0xcd));
-    auto second=take_playback_packet(pending,outgoing,sending_frames);
+    const auto emptyPacket=take_playback_packet(pending,outgoing,sending_frames,queueNow);CHECK(emptyPacket.empty()&&sending_frames==0);
+    pending.push(Bytes(24*4,0xab),queueNow);pending.push(Bytes(48*4,0xcd),queueNow);
+    auto second=take_playback_packet(pending,outgoing,sending_frames,queueNow);
     CHECK(sending_frames==24);
-    auto third=take_playback_packet(pending,outgoing,sending_frames);
+    auto third=take_playback_packet(pending,outgoing,sending_frames,queueNow);
     CHECK(sending_frames==48&&pending.empty());
     first.insert(first.end(),second.begin(),second.end());
     first.insert(first.end(),third.begin(),third.end());

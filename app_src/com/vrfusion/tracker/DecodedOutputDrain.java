@@ -3,7 +3,7 @@ package com.vrfusion.tracker;
 import java.nio.ByteBuffer;
 import java.util.Arrays;
 
-/** Coalesce only outputs that have already been decoded and are ready now. */
+/** Coalesce ready decoded outputs; never move the submitted presentation time backwards. */
 final class DecodedOutputDrain {
     static final int TRY_AGAIN = -1;
     static final int FORMAT_CHANGED = -2;
@@ -50,19 +50,27 @@ final class DecodedOutputDrain {
         void formatChanged();
         boolean stopped();
         boolean canRender();
-        void releaseOutput(int id, boolean render);
+        // Return true only if this exact buffer was successfully submitted to the Surface.
+        // The adapter can revoke rendering at its final peer/surface check.
+        boolean releaseOutput(int id, boolean render);
     }
 
     private final int[] acquired = new int[MAX_POLLS];
     private int readyFrames;
     private int coalescedFrames;
+    private int staleFrames;
+    // One instance per decoder lifetime. Input PTS continues monotonically even
+    // through legacy codec.flush(), so the fence must survive recovery too.
+    private boolean hasSubmitted;
+    private long submittedPts;
 
     // Codec thread only. Snapshots of the most recent drain, including empty polls.
     int readyFrames() { return readyFrames; }
     int coalescedFrames() { return coalescedFrames; }
+    int staleFrames() { return staleFrames; }
 
     boolean drain(CodecOutput codec) {
-        readyFrames = coalescedFrames = 0;
+        readyFrames = coalescedFrames = staleFrames = 0;
         int count = 0, newest = -1;
         long newestTime = Long.MIN_VALUE;
         boolean rendered = false, collected = false;
@@ -77,7 +85,10 @@ final class DecodedOutputDrain {
                     long time = codec.presentationTimeUs();
                     if (codec.displayable()) {
                         readyFrames++;
-                        if (time >= newestTime) {
+                        if (hasSubmitted && time <= submittedPts) {
+                            // Reordered or duplicate PTS is never fresher than the Surface submission.
+                            staleFrames++;
+                        } else if (time >= newestTime) {
                             newestTime = time;
                             newest = count - 1;
                         }
@@ -103,14 +114,19 @@ final class DecodedOutputDrain {
                 catch (RuntimeException e) { failure = remember(failure, e); }
             }
             if (newest >= 0) {
-                try { rendered = collected && failure == null && !codec.stopped() && codec.canRender() && !codec.stopped(); }
+                boolean requestRender = false;
+                try { requestRender = collected && failure == null && !codec.stopped() && codec.canRender() && !codec.stopped(); }
                 catch (RuntimeException e) { failure = remember(failure, e); }
-                try { codec.releaseOutput(acquired[newest], rendered); }
+                try { rendered = codec.releaseOutput(acquired[newest], requestRender) && requestRender; }
                 catch (RuntimeException e) { failure = remember(failure, e); }
             }
         }
         if (failure != null) throw failure;
-        if (rendered) coalescedFrames = readyFrames - 1;
+        if (rendered) {
+            submittedPts = newestTime;
+            hasSubmitted = true;
+            coalescedFrames = readyFrames - staleFrames - 1;
+        }
         return rendered;
     }
 

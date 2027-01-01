@@ -41,7 +41,7 @@ public final class RotationSourceStatusTest {
         status.start(1);check(status.currentAt(base)==unknown,"registration is not evidence");
         check(!status.accept(1,unknown,base,base)&&!status.accept(1,null,base,base),"unknown type denied");
         check(!status.accept(1,game,0,base)&&!status.accept(1,game,base+1,base),"zero and future denied");
-        check(!status.accept(1,game,base-RotationSourceStatus.FRESH_NS,base),"exact stale sample denied");
+        check(!status.accept(1,game,base-KvriPacket.ROTATION_MAX_AGE_NS,base),"exact live rotation deadline denied");
         check(status.accept(1,game,base,base)&&status.currentAt(base)==game,"actual game accepted");
         check(!status.accept(1,fused,base,base+1)&&!status.accept(1,fused,base-1,base+2),"duplicate or older never refresh/switch");
         check(!status.accept(2,fused,base+1,base+1)&&status.currentAt(base+2)==game,"unrelated generation denied");

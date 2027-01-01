@@ -276,15 +276,16 @@ public class SmokeHarnessI4 {
         float[] q = { 1f, 0f, 0f, 0f };
         assertEq(VideoSession.RecenterRequest.commitQuaternion(q, Float.NaN, 0f, 0f, 0f, recAttempt, flags),
                 false, "invalid quat leaves state untouched");
-        assertEq(flags.next(), (short) 0, "no burst before valid commit");
+        assertEq(flags.peek().flags(), (short) 0, "no burst before valid commit");
         assertEq(VideoSession.RecenterRequest.commitQuaternion(q, 2f, 0f, 0f, 0f, recAttempt, flags),
                 true, "valid quat commits");
         assertEq(q[0], 1f, "normalized qw");
-        short firstFlag = flags.next();
+        VideoSession.RecenterRequest.PacketFlags.Ticket firstPulse=flags.peek();
+        short firstFlag=firstPulse.flags();flags.sent(firstPulse);
         epoch.stop();
         flags.clear();
         assertEq(firstFlag, (short) 1, "burst flag emitted");
-        assertEq(flags.next(), (short) 0, "burst cleared");
+        assertEq(flags.peek().flags(), (short) 0, "burst cleared");
         assertEq(epoch.current(g1), false, "stopped epoch rejects stale callback");
 
         System.out.println("JAVA_I4:b_alive=" + bAliveAfterStaleStop
@@ -292,7 +293,7 @@ public class SmokeHarnessI4 {
                 + ",revoked=" + (!intent.current(midStamp))
                 + ",mid_aborted=" + (midActivated.get() == 0 && midReleased.get() == 1)
                 + ",uncertain=" + capture.uncertain()
-                + ",flags_cleared=" + (flags.next() == 0)
+                + ",flags_cleared=" + (flags.peek().flags() == 0)
                 + ",stale_rejected=" + (!epoch.current(g1)));
     }
 
