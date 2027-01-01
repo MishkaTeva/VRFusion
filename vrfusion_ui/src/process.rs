@@ -75,7 +75,19 @@ pub(crate) fn run_process_with_timeout_env(
     timeout: Duration,
     capture_stderr: bool,
 ) -> std::io::Result<Output> {
-    const MAX_CAPTURE_BYTES: usize = 1024 * 1024;
+    run_process_with_timeout_env_observed(program,args,envs,timeout,capture_stderr,|_|Ok(()))
+}
+
+/// The observer may revoke this one owned child. It sees bounded stdout data
+/// and runs before spawn and at each capture pass, never shell source.
+pub(crate) fn run_process_with_timeout_env_observed(
+    program:&Path,args:&[&str],envs:&[(&OsStr,&OsStr)],timeout:Duration,capture_stderr:bool,
+    mut observe:impl FnMut(&[u8])->std::io::Result<()>,
+)->std::io::Result<Output>{
+    const MAX_CAPTURE_BYTES:usize=1024*1024;
+    let deadline=Instant::now().checked_add(timeout).ok_or_else(||std::io::Error::new(std::io::ErrorKind::InvalidInput,"invalid command timeout"))?;
+    let check_time=||if Instant::now()>=deadline{Err(std::io::Error::new(std::io::ErrorKind::TimedOut,"command timed out"))}else{Ok(())};
+    check_time()?;observe(&[])?;check_time()?;
     let mut command = Command::new(program);
     command
         .args(args)
@@ -90,23 +102,16 @@ pub(crate) fn run_process_with_timeout_env(
     let mut stderr_pipe = child.stderr.take();
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
-    let deadline = Instant::now() + timeout;
     let result = (|| {
         loop {
-            let status = child.try_wait()?;
-            if status.is_none() && Instant::now() >= deadline {
-                return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "command timed out"));
-            }
+            check_time()?;let status=child.try_wait()?;check_time()?;
             // Bound each pass independently so noisy stderr cannot starve stdout
             // or prevent checking the child/deadline.
             let stdout_progress = drain_available(&mut stdout_pipe, &mut stdout, MAX_CAPTURE_BYTES)?;
             let stderr_progress = drain_available(&mut stderr_pipe, &mut stderr, MAX_CAPTURE_BYTES)?;
-            let progress = stdout_progress || stderr_progress;
-            if let Some(status) = status {
-                if !progress || Instant::now() >= deadline {
-                    return Ok(Output { status, stdout, stderr });
-                }
-            }
+            let progress=stdout_progress||stderr_progress;
+            check_time()?;observe(&stdout)?;check_time()?;
+            if let Some(status)=status{if !progress{return Ok(Output{status,stdout,stderr});}}
             if !progress {
                 thread::sleep(deadline.saturating_duration_since(Instant::now())
                     .min(Duration::from_millis(5)));
@@ -130,6 +135,17 @@ pub(crate) fn run_process_with_timeout_env(
 #[cfg(all(test,windows))]
 mod tests {
     use super::*;
+    #[test]
+    fn observed_child_can_be_revoked_and_late_success_is_not_published(){
+        let ps=std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32/WindowsPowerShell/v1.0/powershell.exe");
+        let args=["-NoProfile","-NonInteractive","-Command","[Console]::WriteLine('fixture'); Start-Sleep -Seconds 5"];
+        let started=Instant::now();let result=run_process_with_timeout_env_observed(&ps,&args,&[],Duration::from_secs(8),false,|out|if out.windows(7).any(|s|s==b"fixture"){Err(std::io::Error::new(std::io::ErrorKind::Interrupted,"fixture revoke"))}else{Ok(())});
+        assert_eq!(result.unwrap_err().kind(),std::io::ErrorKind::Interrupted);assert!(started.elapsed()<Duration::from_secs(5));
+        let mut saw_output=false;
+        let result=run_process_with_timeout_env_observed(&ps,&["-NoProfile","-NonInteractive","-Command","[Console]::WriteLine('fixture')"],&[],Duration::from_secs(3),false,|out|{if !out.is_empty(){saw_output=true;thread::sleep(Duration::from_secs(3));}Ok(())});
+        assert!(saw_output);assert_eq!(result.unwrap_err().kind(),std::io::ErrorKind::TimedOut);
+        assert_eq!(run_process_with_timeout(&ps,&[],Duration::ZERO,false).unwrap_err().kind(),std::io::ErrorKind::TimedOut);
+    }
     #[test]
     fn child_only_env_preserves_unicode_quote_path_data(){
         let ps=std::path::PathBuf::from(std::env::var_os("SystemRoot").expect("Windows system root"))

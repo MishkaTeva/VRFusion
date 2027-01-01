@@ -1,5 +1,5 @@
 //! Explicit, connection-scoped C5 view-only menu transport. No command verbs.
-use std::{ffi::c_void, ptr::null_mut, sync::{Arc, atomic::{AtomicBool,AtomicU64,Ordering}}, thread, time::Duration};
+use std::{ffi::c_void, ptr::null_mut, sync::{Arc,Mutex, atomic::{AtomicBool,AtomicU64,Ordering}}, thread, time::Duration};
 const FRAME_MS:u64=100;
 const REQUEST_MAGIC:u32=0x31513543;
 const REPLY_MAGIC:u32=0x31523543;
@@ -75,21 +75,41 @@ fn transfer(pipe:&Owned,b:&mut [u8],write:bool)->bool{unsafe{
         if WaitForSingleObject(event.0,60)!=0{CancelIoEx(pipe.0,&mut ol);GetOverlappedResult(pipe.0,&mut ol,&mut actual,1);return false;}}
     GetOverlappedResult(pipe.0,&mut ol,&mut actual,0)!=0&&actual==b.len() as u32
 }}
-struct Shared{run:AtomicBool,armed:AtomicBool,render:AtomicU64,visible:AtomicU64}
+// Only locally verified receipt windows. A close observed by the pipe worker
+// is not lost when the render thread skips that intermediate frame.
+#[derive(Default)]struct Visibility{stamp:u64,epoch:u64,last_observed:u64}
+impl Visibility{
+    fn close(&mut self){self.stamp=0;}
+    fn observe(&mut self,r:Receipt,at:u64)->bool{
+        if r.state!=2{self.close();return true;}
+        if !fresh(r.observed,at,FRAME_MS)||r.observed<self.last_observed{self.close();return false;}
+        self.last_observed=r.observed;
+        if !r.visible{self.close();return true;}
+        if !fresh(self.stamp,at,FRAME_MS){let Some(next)=self.epoch.checked_add(1)else{self.close();return false;};self.epoch=next;}
+        self.stamp=r.observed;true
+    }
+    fn window(&self,at:u64)->Option<u64>{(self.epoch!=0&&fresh(self.stamp,at,FRAME_MS)).then_some(self.epoch)}
+}
+struct Shared{run:AtomicBool,armed:AtomicBool,render:AtomicU64,visible:Mutex<Visibility>}
 pub struct Client{shared:Arc<Shared>,thread:Option<thread::JoinHandle<()>>}
 impl Client {
     pub fn start(c:Config)->Self{Self::start_at(c,r"\\.\pipe\VRFusionC5ViewMenuV1".to_owned())}
     fn start_at(c:Config,name:String)->Self{
-        let shared=Arc::new(Shared{run:AtomicBool::new(true),armed:AtomicBool::new(false),render:AtomicU64::new(now()),visible:AtomicU64::new(0)});
-        let state=shared.clone();let join=thread::Builder::new().name("vrfusion-c5-owner".into()).spawn(move||{run(c,&state,&name);state.visible.store(0,Ordering::Release);state.run.store(false,Ordering::Release);});
+        let shared=Arc::new(Shared{run:AtomicBool::new(true),armed:AtomicBool::new(false),render:AtomicU64::new(now()),visible:Mutex::new(Visibility::default())});
+        let state=shared.clone();let join=thread::Builder::new().name("vrfusion-c5-owner".into()).spawn(move||{run(c,&state,&name);state.run.store(false,Ordering::Release);if let Ok(mut v)=state.visible.lock(){v.close();}});
         if join.is_err(){shared.run.store(false,Ordering::Release);}
         Self{shared,thread:join.ok()}
     }
     pub fn healthy(&self)->bool{self.shared.run.load(Ordering::Acquire)}
     pub fn armed(&self)->bool{self.healthy()&&self.shared.armed.load(Ordering::Acquire)}
     pub fn rendered(&self){self.shared.render.store(now(),Ordering::Release);}
-    pub fn visible(&self)->bool{self.healthy()&&fresh(self.shared.visible.load(Ordering::Acquire),now(),FRAME_MS)}
-    pub fn cancel(&self){self.shared.run.store(false,Ordering::Release);self.shared.visible.store(0,Ordering::Release);}
+    pub(super) fn visible_window(&self)->Option<u64>{
+        if !self.healthy(){return None;}
+        let window=self.shared.visible.lock().ok()?.window(now());
+        if self.healthy(){window}else{None}
+    }
+    #[cfg(test)]pub fn visible(&self)->bool{self.visible_window().is_some()}
+    pub fn cancel(&self){self.shared.run.store(false,Ordering::Release);if let Ok(mut v)=self.shared.visible.lock(){v.close();}}
     pub fn stop(&mut self){self.cancel();if let Some(t)=self.thread.take(){let _=t.join();}}
 }
 impl Drop for Client{fn drop(&mut self){self.stop();}}
@@ -108,7 +128,7 @@ fn run(c:Config,s:&Shared,name:&str){
         if r.state==3||(armed&&r.state!=2)||(r.state==1&&!fresh(pending_start,at,250)){return;}
         armed|=r.state==2;session=Some(r.session);
         if !s.run.load(Ordering::Acquire)||!fresh(s.render.load(Ordering::Acquire),at,FRAME_MS){return;}
-        s.visible.store(if r.visible{r.observed}else{0},Ordering::Release);
+        {let Ok(mut v)=s.visible.lock()else{return;};let publish=now();if !s.run.load(Ordering::Acquire)||!fresh(s.render.load(Ordering::Acquire),publish,FRAME_MS)||!v.observe(r,publish){return;}}
         s.armed.store(armed,Ordering::Release);
         let Some(next)=seq.checked_add(1)else{return;};seq=next;thread::sleep(Duration::from_millis(25));
     }
@@ -119,6 +139,17 @@ fn run(c:Config,s:&Shared,name:&str){
         assert_eq!(Config::parse(&[]),Ok(None));assert_eq!(Config::parse(&a(&["--view-menu-reading","2","11","22"])),Ok(Some(Config{reading:true,..c})));assert_eq!(Config::parse(&a(&["--view-menu","2","11","22"])),Ok(Some(c)));
         for v in [["--view-menu","02","11","22"],["--view-menu","4","11","22"],["--view-menu","2","0","22"],["--view-menu","2","11","0"]]{assert!(Config::parse(&a(&v)).is_err());}
         let q=request(c,[7,9],1);assert_eq!(&q[..4],b"C5Q1");assert_eq!(u32at(&q,12),2);assert_eq!(u64at(&q,24),22);assert_eq!(u64at(&q,48),1);
+    }
+    #[test]fn receipt_windows_survive_skipped_close_and_expired_gap(){
+        let r=|observed,visible|Receipt{state:2,session:1,observed,visible};let mut v=Visibility::default();
+        assert!(v.observe(r(1000,true),1001));let first=v.window(1001).unwrap();
+        assert!(v.observe(r(1020,true),1021));assert_eq!(v.window(1021),Some(first));
+        // Both replies land before the next render: the next visible lease
+        // must have a different identity even without a rendered false frame.
+        assert!(v.observe(r(1040,false),1041));assert!(v.observe(r(1060,true),1061));let second=v.window(1061).unwrap();assert_ne!(first,second);
+        assert_eq!(v.window(1160),None);assert!(v.observe(r(1160,true),1160));let third=v.window(1160).unwrap();assert_ne!(second,third);
+        assert!(!v.observe(r(1159,true),1161));assert_eq!(v.window(1161),None);
+        v.epoch=u64::MAX;assert!(!v.observe(r(1180,true),1181));assert_eq!(v.window(1181),None);
     }
     #[test]fn reply_exact_and_fresh(){let mut b=[0u8;64];for (i,v) in [(0,REPLY_MAGIC),(4,1),(8,64),(12,2),(56,1)]{put32(&mut b,i,v);}
         for(i,v)in[(16,7),(24,9),(32,1),(40,3),(48,1000)]{put64(&mut b,i,v);}

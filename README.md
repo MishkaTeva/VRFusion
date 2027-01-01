@@ -228,9 +228,9 @@ Keep these services on the trusted local network. Do not expose them directly to
 
 ## Build / Сборка
 
-Build the matching components from repository root. **A build is not an installation.** Stop SteamVR before replacing its driver, close the older Control Center/overlay before replacing their executables, and keep the Android package signature compatible when updating an existing installation.
+Build the matching components from repository root. **A build is not an installation.** The portable Control Center shows download progress and allows cancellation until verified installer handoff. Android shows verification at 100%; installation still requires an explicit gesture and validation. Stop SteamVR before replacing its driver, close the older Control Center/overlay before replacing their executables, and keep the Android package signature compatible when updating an existing installation.
 
-Собирайте компоненты одной ревизии из корня репозитория. Сборка сама по себе не означает обновление установленной программы. Перед обновлением драйвера закройте SteamVR, перед заменой UI/оверлея завершите старые экземпляры; для обновления Android нужна совместимая подпись APK.
+Собирайте компоненты одной ревизии из корня репозитория. Сборка сама по себе не означает обновление установленной программы. В переносимой версии Control Center показывает прогресс скачивания обновления; до передачи проверенного архива установщику доступна отмена. На Android 100% загрузки означает проверку файла, а не установку. Установщик по-прежнему запускается только после явного действия и проверок. Перед обновлением драйвера закройте SteamVR, перед заменой UI/оверлея завершите старые экземпляры; для обновления Android нужна совместимая подпись APK.
 
 ### Toolchain
 

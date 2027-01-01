@@ -16,6 +16,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.util.function.LongSupplier;
 
 /**
  * Pure-Java GitHub Releases update checker (no android.* dependencies so JVM
@@ -32,6 +33,7 @@ public final class UpdateChecker {
     public static final int MAX_RESPONSE_BYTES = 65536;
     public static final long MAX_APK_BYTES = 100L * 1024L * 1024L;
     private static final int MAX_JSON_DEPTH = 32;
+    static final long CHECK_BUDGET_NS=30_000_000_000L,DOWNLOAD_BUDGET_NS=600_000_000_000L;
 
     private UpdateChecker() {}
 
@@ -393,20 +395,31 @@ public final class UpdateChecker {
     }
 
     interface ConnectionFactory { HttpURLConnection open(URL url) throws IOException; }
+    interface Progress {void transferred(long bytes);}
+    private static final Progress NO_PROGRESS=bytes->{};
+    /** One monotonic budget spans connection, redirects, body, verification and publication.
+     * Per-call socket timeouts are capped by it; a late OS return cannot publish proof. */
+    private static final class Budget {
+        final LongSupplier clock;final long started,limit;long high;
+        Budget(LongSupplier clock,long limit){this.clock=clock;this.limit=limit;started=clock.getAsLong();}
+        long remaining()throws IOException{long elapsed=clock.getAsLong()-started;if(elapsed<0||elapsed<high||elapsed>=limit)throw new IOException("update budget expired");high=elapsed;return limit-elapsed;}
+        int timeout(int cap)throws IOException{return (int)Math.min(cap,(remaining()+999_999L)/1_000_000L);}
+        void check()throws IOException{remaining();}
+    }
     private static final ConnectionFactory HTTPS = url -> (HttpURLConnection)url.openConnection();
 
     private static HttpURLConnection get(URL url, ConnectionFactory factory, int connectMs, int readMs,
-                                         String version) throws IOException {
-        HttpURLConnection conn = factory.open(url);
+                                         String version,Budget budget) throws IOException {
+        budget.check();HttpURLConnection conn = factory.open(url);
         try {
             conn.setRequestMethod("GET");
             conn.setInstanceFollowRedirects(false);
             conn.setUseCaches(false);
-            conn.setConnectTimeout(connectMs);
-            conn.setReadTimeout(readMs);
+            conn.setConnectTimeout(budget.timeout(connectMs));
+            conn.setReadTimeout(budget.timeout(readMs));
             conn.setRequestProperty("User-Agent", "VRFusion-Android/" + version);
             conn.setRequestProperty("Accept-Encoding", "identity");
-            return conn;
+            budget.check();return conn;
         } catch (IOException | RuntimeException failure) {
             disconnect(conn);
             throw failure;
@@ -423,7 +436,14 @@ public final class UpdateChecker {
         return downloadApk(info, destPart, destFinal, HTTPS);
     }
     static boolean downloadApk(UpdateInfo info, File destPart, File destFinal, ConnectionFactory factory) {
-        if (!validApk(info) || destPart == null || destFinal == null) return false;
+        return downloadApk(info,destPart,destFinal,factory,System::nanoTime,NO_PROGRESS);
+    }
+    static boolean downloadApk(UpdateInfo info, File destPart, File destFinal, ConnectionFactory factory,LongSupplier clock,Progress progress) {
+        if(clock==null||progress==null)return false;
+        return downloadApk(info,destPart,destFinal,factory,new Budget(clock,DOWNLOAD_BUDGET_NS),progress);
+    }
+    private static boolean downloadApk(UpdateInfo info,File destPart,File destFinal,ConnectionFactory factory,Budget budget,Progress progress){
+        if(!validApk(info)||destPart==null||destFinal==null)return false;
         // Never allow the temporary write to alias the final APK.
         try {
             destPart = destPart.getCanonicalFile();
@@ -438,8 +458,8 @@ public final class UpdateChecker {
             for (int hop = 0; hop < 5; hop++) {
                 // Absolute approved HTTPS locations only, including after each redirect.
                 if (!allowedDownloadHost(current)) return false;
-                conn = get(new URL(current), factory, 8000, 15000, CURRENT_VERSION_FALLBACK);
-                int status = conn.getResponseCode();
+                conn = get(new URL(current), factory, 8000, 15000, CURRENT_VERSION_FALLBACK,budget);
+                int status = conn.getResponseCode();budget.check();
                 if (redirect(status)) {
                     current = conn.getHeaderField("Location");
                     disconnect(conn); conn = null;
@@ -451,22 +471,24 @@ public final class UpdateChecker {
             }
             if (conn == null) return false;
             MessageDigest sha = MessageDigest.getInstance("SHA-256");
-            long total = 0, started = System.nanoTime();
+            long total=0;int lastPercent=-1;
+            conn.setReadTimeout(budget.timeout(15000));
             try (InputStream in = conn.getInputStream(); FileOutputStream out = new FileOutputStream(destPart)) {
-                byte[] buf = new byte[16384];
-                for (int n; (n = in.read(buf)) != -1;) {
-                    total += n;
-                    if (n <= 0 || total > info.apkSize || System.nanoTime() - started > 600_000_000_000L)
-                        return false;
-                    sha.update(buf, 0, n);
-                    out.write(buf, 0, n);
+                budget.check();byte[] buf = new byte[16384];
+                for (;;) {
+                    conn.setReadTimeout(budget.timeout(15000));int n=in.read(buf);budget.check();
+                    if(n==-1)break;total+=n;
+                    if(n<=0||total>info.apkSize)return false;
+                    sha.update(buf,0,n);out.write(buf,0,n);budget.check();
+                    int percent=(int)(total*100/info.apkSize);
+                    if(percent!=lastPercent){lastPercent=percent;progress.transferred(total);budget.check();}
                 }
                 if (total != info.apkSize || !info.apkSha256.equalsIgnoreCase(toHex(sha.digest()))) return false;
-                out.getFD().sync();
+                budget.check();out.getFD().sync();budget.check();
             }
-            // On Android these paths are on the same filesystem and rename replaces atomically.
-            // If replacement is unavailable, leave any previous file alone and report failure.
-            return destPart.renameTo(destFinal);
+            // Same filesystem, atomic rename on Android. A late return cannot
+            // create current-process verification proof (even if bytes moved).
+            budget.check();if(!destPart.renameTo(destFinal))return false;budget.check();return true;
         } catch (Exception ignored) {
             return false;
         } finally {
@@ -485,26 +507,25 @@ public final class UpdateChecker {
     }
 
     static CheckResult fetchLatest(String currentVersion) { return fetchLatest(currentVersion, HTTPS); }
+    static CheckResult fetchLatest(String currentVersion,LongSupplier clock){return fetchLatest(currentVersion,HTTPS,clock);}
 
-    static CheckResult fetchLatest(String currentVersion, ConnectionFactory factory) {
+    static CheckResult fetchLatest(String currentVersion, ConnectionFactory factory) {return fetchLatest(currentVersion,factory,System::nanoTime);}
+    static CheckResult fetchLatest(String currentVersion, ConnectionFactory factory,LongSupplier clock) {
         HttpURLConnection conn = null;
         try {
+            Budget budget=new Budget(clock,CHECK_BUDGET_NS);
             String version = parseSemver(currentVersion) != null ? currentVersion : CURRENT_VERSION_FALLBACK;
-            conn = get(new URL(RELEASES_API_URL), factory, 4000, 4000, version);
+            conn = get(new URL(RELEASES_API_URL), factory, 4000, 4000, version,budget);
             conn.setRequestProperty("Accept", "application/vnd.github+json");
-            if (conn.getResponseCode() != HttpURLConnection.HTTP_OK) return CheckResult.FAILED;
-            ByteArrayOutputStream out = new ByteArrayOutputStream();
-            long started = System.nanoTime();
-            try (InputStream in = conn.getInputStream()) {
-                byte[] buf = new byte[4096];
-                for (int n; (n = in.read(buf)) != -1;) {
-                    if (n <= 0 || out.size() + n > MAX_RESPONSE_BYTES
-                            || System.nanoTime() - started > 30_000_000_000L) return CheckResult.FAILED;
-                    out.write(buf, 0, n);
-                }
+            int status=conn.getResponseCode();budget.check();if(status!=HttpURLConnection.HTTP_OK)return CheckResult.FAILED;
+            ByteArrayOutputStream out=new ByteArrayOutputStream();conn.setReadTimeout(budget.timeout(4000));
+            try(InputStream in=conn.getInputStream()){
+                budget.check();byte[] buf=new byte[4096];
+                for(;;){conn.setReadTimeout(budget.timeout(4000));int n=in.read(buf);budget.check();if(n==-1)break;
+                    if(n<=0||out.size()+n>MAX_RESPONSE_BYTES)return CheckResult.FAILED;out.write(buf,0,n);}
             }
-            String body = StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(out.toByteArray())).toString();
-            return classifyRelease(body, currentVersion);
+            budget.check();String body=StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(out.toByteArray())).toString();
+            CheckResult result=classifyRelease(body,currentVersion);budget.check();return result;
         } catch (Exception ignored) {
             return CheckResult.FAILED;
         } finally { disconnect(conn); }
@@ -520,18 +541,19 @@ public final class UpdateChecker {
         private File file;
         private long bytes, modified;
         synchronized void clear() { file = null; }
-        boolean download(UpdateInfo info, File part, File apk, ConnectionFactory factory) {
-            clear();
-            if (!downloadApk(info, part, apk, factory)) return false;
-            synchronized (this) {
-                if (!apk.isFile() || apk.length() != info.apkSize) return false;
-                bytes = apk.length(); modified = apk.lastModified(); file = apk;
-                return true;
+        boolean download(UpdateInfo info, File part, File apk, ConnectionFactory factory) {return download(info,part,apk,factory,NO_PROGRESS);}
+        boolean download(UpdateInfo info,File part,File apk,ConnectionFactory factory,Progress progress){return download(info,part,apk,factory,progress,System::nanoTime);}
+        boolean download(UpdateInfo info,File part,File apk,ConnectionFactory factory,Progress progress,LongSupplier clock){
+            clear();Budget budget=new Budget(clock,DOWNLOAD_BUDGET_NS);
+            if(!downloadApk(info,part,apk,factory,budget,progress))return false;
+            synchronized(this){
+                if(!apk.isFile()||apk.length()!=info.apkSize)return false;
+                long actual=apk.length(),changed=apk.lastModified();
+                try{budget.check();}catch(IOException expired){return false;}
+                bytes=actual;modified=changed;file=apk;return true;
             }
         }
-        boolean download(UpdateInfo info, File part, File apk) {
-            return download(info, part, apk, HTTPS);
-        }
+        boolean download(UpdateInfo info,File part,File apk,Progress progress,LongSupplier clock){return download(info,part,apk,HTTPS,progress,clock);}
         synchronized File resolve(File apk) {
             return apk.equals(file) && apk.isFile() && apk.length() == bytes && apk.lastModified() == modified
                     ? apk : null;
@@ -551,6 +573,14 @@ public final class UpdateChecker {
         private long highWater = -1L, checkStarted = -1L, cooldownStarted = -1L, cooldownMs, infoSince = -1L;
         private UpdateInfo info;
         private boolean checking, downloading, explicitCheck, checkInvalid;
+        static final class DownloadTicket{final UpdateInfo source;private DownloadTicket(UpdateInfo source){this.source=source;}}
+        private DownloadTicket downloadTicket;private long downloadBytes;
+        DownloadTicket downloadTicket(){return downloadTicket;}
+        int downloadPercent(){return downloading&&downloadTicket!=null?(int)(downloadBytes*100/downloadTicket.source.apkSize):-1;}
+        boolean reportProgress(DownloadTicket ticket,long bytes){
+            if(!downloading||ticket==null||ticket!=downloadTicket||info!=ticket.source||bytes<downloadBytes||bytes>ticket.source.apkSize)return false;
+            int before=downloadPercent();downloadBytes=bytes;return downloadPercent()!=before;
+        }
         private Completion completion = Completion.NONE;
         UpdateInfo info() { return info; }
         boolean busy() { return downloading || completion != Completion.NONE; }
@@ -602,13 +632,14 @@ public final class UpdateChecker {
         }
         boolean beginDownload(long now) {
             if (busy() || !fresh(now) || !validApk(info)) return false;
-            downloading = true;
+            downloading=true;downloadTicket=new DownloadTicket(info);downloadBytes=0;
             return true;
         }
-        void finishDownload(boolean success) {
-            if (!downloading) return;
-            downloading = false;
-            completion = success ? Completion.READY : Completion.FAILED;
+        void finishDownload(boolean success){finishDownload(downloadTicket,success);}
+        void finishDownload(DownloadTicket ticket,boolean success){
+            if(!downloading||ticket==null||ticket!=downloadTicket)return;
+            downloading=false;downloadTicket=null;downloadBytes=0;
+            completion=success?Completion.READY:Completion.FAILED;
         }
         Completion takeCompletion() {
             Completion current = completion; completion = Completion.NONE; return current;

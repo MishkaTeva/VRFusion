@@ -54,6 +54,13 @@ pub(super) fn draw(ui:&mut egui::Ui,en:bool,p:&mut Panel,allowed:bool){
                 ui.label(format!("{}: {:.3} m/s²",Text::AndroidReportAccelRms.get(en),accel_mm_s2 as f64/1000.0));
                 ui.small(Text::AndroidReportGyroLimit.get(en));
             },
+            Report::Magnetic{samples,span_ms,mean_nt,spread_nt,accuracy}=>{
+                ui.label(Text::AndroidReportMagnetic.get(en));
+                ui.label(format!("{}: {samples} | {:.3} s",Text::AndroidReportMagneticSamples.get(en),span_ms as f64/1000.0));
+                ui.label(format!("{}: {:.3} / {:.3} µT",Text::AndroidReportMagneticMagnitude.get(en),mean_nt as f64/1000.0,spread_nt as f64/1000.0));
+                let quality=match accuracy{1=>if en{"Low"}else{"Низкая"},2=>if en{"Medium"}else{"Средняя"},_=>if en{"High"}else{"Высокая"}};
+                ui.label(format!("{}: {quality}",Text::AndroidReportMagneticAccuracy.get(en)));ui.small(Text::AndroidReportMagneticLimit.get(en));
+            },
             Report::Vsync{millihz,median_us,jitter_us}=>{
                 ui.label(Text::AndroidReportVsync.get(en));
                 ui.label(format!("{:.3} Hz | {:.3} ms | {:.3} ms",millihz as f64/1000.0,median_us as f64/1000.0,jitter_us as f64/1000.0));
@@ -76,6 +83,15 @@ pub(super) fn draw(ui:&mut egui::Ui,en:bool,p:&mut Panel,allowed:bool){
         let out=ctx.run(egui::RawInput{focused:true,screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(800.,500.))),..Default::default()},|ctx|{egui::CentralPanel::default().show(ctx,|ui|draw(ui,true,&mut p,true));});
         assert!(out.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text()==Text::AndroidReportGyroLimit.get(true))));
         assert!(out.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text().contains("3.742 / 1.000 mrad/s"))));
+        assert!(out.platform_output.copied_text.is_empty());p.reconcile(false);assert!(p.report.is_none());
+    }
+    #[test]fn magnetic_report_renders_only_aggregate_and_limit(){
+        let ctx=egui::Context::default();let mut p=Panel::default();let record=include_str!("../../tests/fixtures/android_local_report_v1.jsonl").lines().nth(7).unwrap();
+        p.arm();let mut events=vec![egui::Event::Paste(record.into())];p.consume(&mut events);assert!(events.is_empty()&&!p.armed);
+        assert!(matches!(p.report,Some(Report::Magnetic{samples:16,..})));
+        let out=ctx.run(egui::RawInput{focused:true,screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(800.,500.))),..Default::default()},|ctx|{egui::CentralPanel::default().show(ctx,|ui|draw(ui,true,&mut p,true));});
+        assert!(out.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text()==Text::AndroidReportMagneticLimit.get(true))));
+        assert!(out.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text().contains("40.000 / 20.000 µT"))));
         assert!(out.platform_output.copied_text.is_empty());p.reconcile(false);assert!(p.report.is_none());
     }
     #[test]fn real_egui_button_paste_and_focus_revocation(){

@@ -1653,6 +1653,14 @@ the single encoder-destroy path remains. CPU replay covers removal during
 each of four cleanup stages and distinguishes known loss reasons from an
 unknown HRESULT. It does not claim a tested real GPU reset.
 
+### Windows update download
+
+The portable Control Center reports preparation, downloaded-byte percentage (capped at 99% until exact size), archive verification, and installer handoff. Cancel is available before handoff; closing during that phase requests cancellation and keeps the UI alive until its owned worker retires. Only the exact spawned curl or hash-probe child can be stopped; the actual installer/rollback transaction is never cancelled after the atomic handoff claim. Redirect bodies cannot count as archive progress; stage and SHA-256 verification remain unchanged. The shared process runner checks its original deadline before spawn, after polling/reading/observer callbacks and before successful return. A late successful exit cannot publish an expired result. Synthetic tests exercise cancellation-versus-handoff and owned child cleanup, not real download or installation.
+
+### Android update download
+
+Manual APK downloads show bounded transferred-byte percentage. At 100%, the label changes to checking; only a verified exact size/SHA-256 and current-process private provider receipt can offer the normal Android installer. Progress and completion belong to one download ticket, so delayed UI events cannot affect a later attempt. One 30-second metadata and one ten-minute download budget use Android elapsed-realtime (including device sleep) and include connection, redirects, reads and verification; per-call socket timeouts are capped by the remaining budget. An OS call that returns after the deadline cannot publish proof; no promise that an individual blocked system call is instantly interruptible. The phone must still be idle, the release current, and install permission valid. No automatic APK installation. Tests use synthetic HTTPS responses, not an external network or a device.
+
 ### Protected USB video preview (experimental)
 
 In Control Center → Optics, with only one authorized USB device selected and
@@ -1665,8 +1673,12 @@ reports the public certificate prepared, explicitly allow one encrypted video
 test there, then confirm on PC. The bounded H.264 SDR test uses 1440×720 at 60 FPS
 and 30 Mbps for up to 25 seconds. TLS connected is not frame evidence: only
 the authenticated Surface-submission receipt changes that status. Cancel in
-either UI; leaving the Optics tab, changing selection or closing the PC app
-also cancels. No fallback to ordinary streaming, saved opt-in or physical
+either UI; leaving the Optics tab, losing PC window focus, changing the selected
+USB route or uncommitted target draft, or closing the PC app also cancels. The
+PC has one absolute 88-second deadline from Start, including preparation. At
+expiry no new gesture or queued receipt can publish, and a new test must wait
+for the old child to retire. Completed results are historical and cleared on
+route/scope loss. No fallback to ordinary streaming, saved opt-in or physical
 image-quality claim. Actual phone/SteamVR/GPU end-to-end operation remains
 unverified.
 
@@ -2020,7 +2032,9 @@ bandwidth or selected phone identity. No automatic clipboard read or send.
 
 ### Manual Android report viewer / Ручной просмотр отчёта Android
 
-Dashboard → Android report viewer: explicitly arm the paste target, then press Ctrl+V. The six exact V1 Android local reports (occupancy, playback queue, frame timeline, VSync callbacks, power snapshot, resting gyroscope observation) are parsed into bounded typed fields only. Unknown, extra, malformed, oversized or multiple records are rejected. No raw text editor, automatic clipboard read, history, file, network, settings or session action. The imported result is historical and unverified, never remote retirement proof or end-to-end latency. Clear, leave the Dashboard, or lose focus to discard. This is a local viewer, not a transfer mechanism between devices.
+Dashboard → Android report viewer: explicitly arm the paste target, then press Ctrl+V. The seven exact V1 Android local reports (occupancy, playback queue, frame timeline, VSync callbacks, power snapshot, resting gyroscope observation, magnetic magnitude observation) are parsed into bounded typed fields only. Unknown, extra, malformed, oversized or multiple records are rejected. No raw text editor, automatic clipboard read, history, file, network, settings or session action. The imported result is historical and unverified, never remote retirement proof or end-to-end latency. Clear, leave the Dashboard, or lose focus to discard. This is a local viewer, not a transfer mechanism between devices.
+
+The magnetic magnitude observation can be copied once, strictly within ten seconds of the actual measured receipt, in the same eligible focused idle Settings scope. Only sample count, elapsed span, mean and spread of magnitude in nT, and lowest Android-reported accuracy are exported. No raw axes, heading, location, timestamps, calibration or interference verdict. A revoked, consumed or clock-regressing receipt cannot rearm from a UI refresh.
 
 The power snapshot is copied explicitly from a recent local read (strictly under five seconds from the oldest sample), at most once per read. Only temperature, battery voltage and fixed plug/charge/thermal state are exported; no raw current, clock, charger wattage inference or identifiers. Losing scope clears the receipt. Shared synthetic JSONL golden fixtures are consumed by Java and Rust tests.
 

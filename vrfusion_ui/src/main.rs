@@ -101,6 +101,7 @@ mod phone_target;
 mod xinput;
 mod config;
 mod update_check;
+mod update_job;
 mod json_cursor;
 mod config_schema;
 use config::{ConfigKind, ConfigWriter, SaveRetry, resolve_start, stream_json, load_ui_cfg, load_stream_cfg,
@@ -897,6 +898,13 @@ struct AudioClockScope {
     target:String,
     ip:Ipv4Addr,
     destination:(Option<String>,Option<String>),
+}
+
+fn protected_usb_route(st:&AppState,status:&AdbStatus,draft:&str,allowed:bool,focused:bool)->Option<h2_preview::Route>{
+    if !allowed||!focused||st.lan_selection||st.driver_binding_fault||st.driver_binding_revision==u64::MAX||
+        draft.trim()!=st.adb_target||!crate::valid_usb_serial(&st.adb_target)||
+        !matches!(status,AdbStatus::Connected{endpoint,..} if endpoint==&st.adb_target){return None;}
+    Some(h2_preview::Route{serial:st.adb_target.clone(),revision:st.driver_binding_revision})
 }
 
 fn exact_audio_clock_scope(st:&AppState,status:&AdbStatus,draft:&audio_ui::Draft,
@@ -2038,6 +2046,7 @@ impl VRFusionApp {
         self.diagnostic_history.reset_scope(Instant::now());
         self.retire_audio_clock();
         self.lan_route_prep.clear();
+        self.h2_preview.reconcile(None); // retire the old preview before publishing a new selection
         self.profile_session.revoke(); // fence queued commands before publishing target
         {
             let mut s = lock_unpoisoned(&self.state);
@@ -2079,6 +2088,7 @@ impl VRFusionApp {
         self.diagnostic_history.reset_scope(Instant::now());
         self.retire_audio_clock();
         self.lan_route_prep.clear();
+        self.h2_preview.reconcile(None); // retire the old preview before publishing a new selection
         self.profile_session.revoke(); // fence queued commands before publishing target
         let target = phone.ip.to_string();
         {
@@ -2544,7 +2554,7 @@ impl VRFusionApp {
 
     fn select_tab(&mut self,tab:Tab,pad_current:&mut Option<pad_route::Sample>) {
         if tab!=Tab::Dashboard{self.lan_route_prep.clear();}
-        if self.tab==Tab::Optics && tab!=Tab::Optics {self.profile_recipe.clear();self.appkey_advisory.clear();self.mount_alignment.clear();self.seated_preview.clear();self.lens_fit_manual.clear();self.neck_fit_manual.clear();}
+        if self.tab==Tab::Optics && tab!=Tab::Optics {self.h2_preview.reconcile(None);self.profile_recipe.clear();self.appkey_advisory.clear();self.mount_alignment.clear();self.seated_preview.clear();self.lens_fit_manual.clear();self.neck_fit_manual.clear();}
         if self.tab==Tab::Controller&&tab!=Tab::Controller {self.cancel_pad_route(pad_current);self.grip_preview.clear();self.companion_draft.clear();}
         if tab!=Tab::Kinect {self.kinect_select.cancel();self.fbt_desktop.cancel();self.frozen_preview.clear();self.historical_audit.clear(false);self.floor_fit_manual.clear();self.floor_gravity_manual.clear();self.sole_fit_manual.clear();self.twist_fit_manual.clear();}
         if self.tab!=tab{self.android_local_report.clear();}
@@ -3976,16 +3986,14 @@ impl VRFusionApp {
         if update_busy {self.cancel_stick();self.historical_audit.clear(false);self.historical_audit.purge_text_state(ctx);self.appkey_advisory.clear();self.mount_alignment.clear();self.seated_preview.clear();self.grip_preview.clear();self.floor_fit_manual.clear();self.floor_gravity_manual.clear();self.sole_fit_manual.clear();self.twist_fit_manual.clear();self.lens_fit_manual.clear();self.neck_fit_manual.clear();manual_measurements_ui::purge(&mut self.twist_fit_manual,ctx,twist_fit_manual_ui::id());floor_gravity_manual_ui::purge(&mut self.floor_gravity_manual,ctx);manual_measurements_ui::purge(&mut self.lens_fit_manual,ctx,lens_fit_manual_ui::id());manual_measurements_ui::purge(&mut self.neck_fit_manual,ctx,neck_fit_manual_ui::id());}
         if update_launched {ctx.send_viewport_cmd(egui::ViewportCommand::Close);}
         else if update_busy && ctx.input(|i|i.viewport().close_requested()) {
-            // Finish or fail the bounded download before exit so its private
-            // staging directory can be cleaned. No session can start meanwhile.
+            // Closing during preparation requests cancellation of only the
+            // owned download. Once handed off the installer owns rollback.
+            self.update_probe.cancel_install();
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         }
-        let h2_route = (!self.preview && !closing && !update_busy && !target_locked
-            && self.tab==Tab::Optics && !st.lan_selection && !st.driver_binding_fault
-            && st.driver_binding_revision != u64::MAX
-            && crate::valid_usb_serial(&st.adb_target)
-            && matches!(&adb_status, AdbStatus::Connected{endpoint,..} if endpoint==&st.adb_target))
-            .then(|| h2_preview::Route { serial:st.adb_target.clone(), revision:st.driver_binding_revision });
+        let h2_route=protected_usb_route(&st,&adb_status,&self.adb_target,
+            !self.preview&&!closing&&!update_busy&&!target_locked&&self.tab==Tab::Optics,
+            ctx.input(|i|i.focused));
         self.h2_preview.reconcile(h2_route.as_ref());
         let update_session_active=target_locked||st.driver_ok||st.overlay_ok||self.h2_preview.busy();
         let release=self.update_probe.available().cloned();
@@ -4019,6 +4027,7 @@ impl VRFusionApp {
                                 lock_unpoisoned(&self.state).last_log=Some(Notice::Message(Text::PhoneSettingSkipped));
                             }
                         }
+                        if self.update_probe.cancelled{self.update_probe.cancelled=false;lock_unpoisoned(&self.state).last_log=Some(Notice::Message(Text::UpdateCancelled));}
                         if self.update_probe.failed {
                             self.update_probe.failed=false;
                             lock_unpoisoned(&self.state).last_log=Some(Notice::Message(Text::UpdateFailed));
@@ -4026,9 +4035,18 @@ impl VRFusionApp {
                         if let Some(release)=release.as_ref() {
                             let portable=self.preview||self.update_probe.portable_hint(Path::new(&self.root_dir),now);
                             let auto=portable&&release.pc_asset.is_some();
-                            let text=if update_busy {Text::UpdateDownloading.get(en).to_owned()}
+                            let phase=self.update_probe.install_phase();
+                            let busy_label=match phase{
+                                Some(update_job::Phase::Preparing)=>Text::UpdatePreparing.get(en).to_owned(),
+                                Some(update_job::Phase::Downloading(percent))=>format!("{} {percent}%",Text::UpdateDownloadProgress.get(en)),
+                                Some(update_job::Phase::Verifying)=>Text::UpdateVerifying.get(en).to_owned(),
+                                Some(update_job::Phase::HandingOff)=>Text::UpdateHandingOff.get(en).to_owned(),
+                                Some(update_job::Phase::Cancelled)=>Text::UpdateCancelling.get(en).to_owned(),
+                                None=>Text::UpdateDownloading.get(en).to_owned(),
+                            };
+                            let text=if update_busy{busy_label.clone()}
                                 else {format!("{} {}",if auto{Text::UpdateAvailableShort}else{Text::UpdateReleaseShort}.get(en),release.tag)};
-                            let tip=if update_busy {Text::UpdateDownloading.get(en).to_owned()}
+                            let tip=if update_busy {busy_label}
                                 else if auto&&update_session_active {Text::UpdateStopVr.get(en).to_owned()}
                                 else if !auto {Text::UpdateReleaseTooltip.get(en).to_owned()}
                                 else {format!("{}\n{}: v{}\n{}",Text::UpdateAvailableTooltip.get(en),
@@ -4048,6 +4066,9 @@ impl VRFusionApp {
                                     lock_unpoisoned(&self.state).last_log=Some(Notice::Message(Text::UpdateOpenFailed));
                                 }
                             }
+                        }
+                        if matches!(self.update_probe.install_phase(),Some(update_job::Phase::Preparing|update_job::Phase::Downloading(_)|update_job::Phase::Verifying)){
+                            if ui.button(Text::UpdateCancel.get(en)).clicked(){self.update_probe.cancel_install();}
                         }
                         let check_tip=if update_busy||self.update_probe.installing(){Text::UpdateDownloading}
                             else{update_check_tip(self.update_probe.checking(), self.update_probe.check_failed,
@@ -4985,7 +5006,7 @@ impl VRFusionApp {
 
                             ui.separator();
                             self.h2_preview.ui(ui,en,Path::new(&self.root_dir),
-                                h2_route.clone().filter(|_| self.tab==Tab::Optics && !self.update_probe.installing()));
+                                h2_route.clone().filter(|route|self.tab==Tab::Optics&&!self.update_probe.installing()&&route.serial==self.adb_target.trim()));
                             ui.separator();
                             let disclosure=if self.video_details_open { "▾" } else { "▸" };
                             if Self::choice(ui, self.video_details_open,format!("{disclosure}  {}",Text::VideoCodecHdrDetails.get(en))).clicked() {
@@ -6002,6 +6023,20 @@ fn main() -> eframe::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn protected_usb_scope_requires_focused_exact_draft_and_connected_route(){
+        let mut st=AppState::default();st.adb_target="fixtureUsb123".into();st.driver_binding_revision=7;st.driver_binding_fault=false;st.lan_selection=false;
+        let status=AdbStatus::Connected{endpoint:st.adb_target.clone(),ip:None,control_ip:None,battery:None,charging:false};
+        let valid=protected_usb_route(&st,&status,&st.adb_target,true,true).expect("exact route");assert_eq!(valid.revision,7);
+        assert!(protected_usb_route(&st,&status,&st.adb_target,true,false).is_none());
+        assert!(protected_usb_route(&st,&status,&st.adb_target,false,true).is_none());
+        assert!(protected_usb_route(&st,&status,"otherUsb",true,true).is_none());
+        assert!(protected_usb_route(&st,&AdbStatus::Disabled,&st.adb_target,true,true).is_none());
+        st.driver_binding_revision=8;assert!(protected_usb_route(&st,&status,&st.adb_target,true,true).is_some_and(|r|r!=valid));
+        st.driver_binding_fault=true;assert!(protected_usb_route(&st,&status,&st.adb_target,true,true).is_none());
+        st.driver_binding_fault=false;st.lan_selection=true;assert!(protected_usb_route(&st,&status,&st.adb_target,true,true).is_none());
+    }
 
     const FBT_PROFILE: &str = "FBT_PROFILE=10,20,30,40,50,60,70,80;FBT_CAL=ready";
     const FBT_XYZ: &str = "FBT_OFFSETS_CM=0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0;FBT_XYZ_STATUS=saved";

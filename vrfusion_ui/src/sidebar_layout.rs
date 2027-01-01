@@ -12,12 +12,25 @@ fn limits(available:f32)->(f32,f32){
     (MIN.min(max),max)
 }
 pub(super) fn show<R>(ctx:&egui::Context,contents:impl FnOnce(&mut egui::Ui)->R)->egui::InnerResponse<egui::scroll_area::ScrollAreaOutput<R>>{
-    let(min,max)=limits(ctx.available_rect().width());
-    egui::SidePanel::left("sidebar").default_width(DEFAULT).width_range(min..=max)
+    let available=ctx.available_rect();let(min,max)=limits(available.width());
+    let id=egui::Id::new("sidebar");let wanted_id=id.with("explicit_sidebar_width");
+    // egui 0.29's PanelState remembers the *clamped* previous width. Keep a
+    // separate per-window preference and only update it on actual resizing,
+    // so maximizing a narrowed window restores the user's chosen width.
+    let desired=ctx.data_mut(|d|d.get_temp::<f32>(wanted_id)).filter(|w|w.is_finite()).unwrap_or(DEFAULT).clamp(MIN,MAX);
+    let mut rect=available;rect.max.x=rect.min.x+desired.clamp(min,max);
+    ctx.data_mut(|d|d.insert_persisted(id,egui::containers::panel::PanelState{rect}));
+    let result=egui::SidePanel::left("sidebar").default_width(DEFAULT).width_range(min..=max)
         .resizable(max>min).show_separator_line(true)
         .frame(egui::Frame::none().fill(egui::Color32::from_rgb(14,18,26)).inner_margin(egui::Margin::same(12.0)))
         .show(ctx,|ui|egui::ScrollArea::both().id_salt("sidebar-scroll").auto_shrink([false,false])
-            .show_viewport(ui,|ui,viewport|{ui.set_width(viewport.width().max(1.0));ui.style_mut().wrap_mode=Some(egui::TextWrapMode::Wrap);contents(ui)}))
+            .show_viewport(ui,|ui,viewport|{ui.set_width(viewport.width().max(1.0));ui.style_mut().wrap_mode=Some(egui::TextWrapMode::Wrap);contents(ui)}));
+    // This is the resize interaction ID of the pinned egui 0.29 SidePanel.
+    // The full mouse regression below exercises the actual panel interaction.
+    if max>min&&ctx.input(|i|i.focused)&&ctx.read_response(id.with("__resize")).is_some_and(|r|r.dragged()){
+        let width=result.response.rect.width();if width.is_finite(){ctx.data_mut(|d|d.insert_temp(wanted_id,width.clamp(MIN,MAX)));}
+    }
+    result
 }
 #[cfg(test)]mod tests{
     use super::*;
@@ -37,5 +50,11 @@ pub(super) fn show<R>(ctx:&egui::Context,contents:impl FnOnce(&mut egui::Ui)->R)
         let _=frame(1024.,vec![press(end,false)]);
         let expanded=frame(1024.,vec![]);assert!((expanded.0-340.).abs()<3.,"{expanded:?}");assert!((expanded.0-expanded.1).abs()<1.0);
         let narrow=frame(640.,vec![]);assert!(narrow.0<=limits(640.).1+1.);assert!((narrow.0-narrow.1).abs()<1.0);
+        let restored=frame(1024.,vec![]);assert!((restored.0-expanded.0).abs()<3.,"width lost after shrink: {restored:?}");assert!((restored.0-restored.1).abs()<1.0);
+        let from=egui::pos2(restored.0,300.);let end=egui::pos2(230.,300.);
+        let _=frame(1024.,vec![egui::Event::PointerMoved(from)]);let _=frame(1024.,vec![press(from,true)]);
+        let _=frame(1024.,vec![egui::Event::PointerMoved(end)]);let _=frame(1024.,vec![]);let _=frame(1024.,vec![press(end,false)]);
+        let adjusted=frame(1024.,vec![]);assert!((adjusted.0-230.).abs()<3.,"{adjusted:?}");
+        let _=frame(400.,vec![]);let restored=frame(1024.,vec![]);assert!((restored.0-adjusted.0).abs()<3.);
     }
 }

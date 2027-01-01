@@ -2544,7 +2544,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         final Button gyroRestButton, gyroRestCancel, gyroRestCopy;
         private LocalDiagnosticExport.TimedReceipt gyroRestExport;
         final TextView gyroRestReport;
-        final Button magneticRead,magneticCancel;
+        final Button magneticRead,magneticCancel,magneticCopy;
         final TextView magneticReport;
         private MagneticScope magneticScope;
         final Button proximityRead, proximityCancel;
@@ -3084,11 +3084,13 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             addHint(controls,R.string.magnetic_hint);
             magneticRead=createStyledButton(text(R.string.magnetic_read),UI_CARD);
             magneticCancel=createStyledButton(text(R.string.gyro_rest_cancel),UI_CARD);
+            magneticCopy=createStyledButton(text(R.string.local_diag_copy),UI_CARD);
             magneticReport=label(text(R.string.magnetic_idle),12,UI_MUTED,false);
-            magneticRead.setEnabled(false);magneticCancel.setEnabled(false);
+            magneticRead.setEnabled(false);magneticCancel.setEnabled(false);magneticCopy.setEnabled(false);
             LinearLayout magneticActions=row();
             addWeighted(magneticActions,magneticRead,1f);addWeighted(magneticActions,magneticCancel,1f);
-            controls.addView(magneticActions);controls.addView(magneticReport);
+            controls.addView(magneticActions);controls.addView(magneticReport);controls.addView(magneticCopy);
+            magneticCopy.setOnClickListener(v->copyMagnetic());
             magneticRead.setOnClickListener(v->beginMagnetic());
             magneticCancel.setOnClickListener(v->{
                 if(settingsPanel!=this||settingsDialog!=dialog)return;
@@ -3759,9 +3761,18 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             if(started!=MagneticFieldProbe.Start.STARTED){magneticScope=null;setTextIfChanged(magneticReport,text(R.string.magnetic_unknown));}
             reconcileMagnetic();
         }
+        private void copyMagnetic(){
+            MagneticScope scope=magneticScope;MagneticFieldProbe owner=magneticProbe;
+            if(scope==null||owner==null||!scope.current()||!diagnosticCopyVisible(magneticCopy))return;
+            String value=LocalDiagnosticExport.magnetic(owner.takeExportReading());
+            boolean copied=value!=null&&magneticScope==scope&&magneticProbe==owner&&scope.current()&&
+                    diagnosticCopyVisible(magneticCopy)&&copyLocalDiagnostic(value);
+            magneticCopy.setEnabled(false);if(copied)magneticCopy.setText(text(R.string.local_diag_copied));
+        }
         void clearMagneticView(){
             magneticScope=null;setTextIfChanged(magneticReport,text(R.string.magnetic_idle));
-            magneticRead.setEnabled(false);magneticCancel.setEnabled(false);
+            magneticRead.setEnabled(false);magneticCancel.setEnabled(false);magneticCopy.setEnabled(false);
+            magneticCopy.setText(text(R.string.local_diag_copy));
         }
         private void reconcileMagnetic(){
             MagneticScope scope=magneticScope;
@@ -3780,6 +3791,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             }
             magneticRead.setEnabled(magneticAllowed()&&!magneticRunning());
             magneticCancel.setEnabled(magneticScope!=null);
+            magneticCopy.setEnabled(magneticScope!=null&&magneticProbe!=null&&magneticProbe.exportReady());
         }
 
         private boolean proximityAllowed() {
@@ -5084,9 +5096,9 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             button.setVisibility(View.GONE);
             return;
         }
-        String label = UPDATES.busy()
-                ? text(R.string.update_downloading, info.tag)
-                : text(R.string.update_available_button, info.tag);
+        int percent=UPDATES.downloadPercent();
+        String label=percent==100?text(R.string.update_verifying,info.tag):percent>=0?text(R.string.update_downloading_progress,info.tag,percent):
+                UPDATES.busy()?text(R.string.update_downloading,info.tag):text(R.string.update_available_button,info.tag);
         button.setEnabled(!UPDATES.busy());
         setTextIfChanged(button, label);
         button.setContentDescription(label);
@@ -5153,7 +5165,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         if (updateInstallBlocked(true)) return;
         if (!UPDATES.beginDownload(now)) return;
         applyAvailableUpdate();
-        try { startUpdateDownload(getApplicationContext(), info); }
+        try { startUpdateDownload(getApplicationContext(), info,UPDATES.downloadTicket()); }
         catch (RuntimeException ignored) {
             UPDATES.finishDownload(false);
             presentUpdateState();
@@ -5193,15 +5205,17 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         });
     }
 
-    private static void startUpdateDownload(android.content.Context application, UpdateChecker.UpdateInfo info) {
-        Thread thread = new Thread(() -> {
-            boolean ok = false;
-            try { ok = UpdateApkProvider.download(application, info); }
-            finally {
-                final boolean verified = ok;
-                postUpdateResult(() -> UPDATES.finishDownload(verified));
-            }
-        }, "vrfusion-apk-dl");
+    private static void startUpdateDownload(android.content.Context application,UpdateChecker.UpdateInfo info,UpdateChecker.State.DownloadTicket ticket) {
+        if(ticket==null||ticket.source!=info)throw new IllegalStateException("update ticket missing");
+        Handler main=new Handler(Looper.getMainLooper());
+        Thread thread=new Thread(()->{
+            boolean ok=false;
+            try{ok=UpdateApkProvider.download(application,info,bytes->main.post(()->{
+                if(!UPDATES.reportProgress(ticket,bytes))return;
+                MainActivity target=activeMainActivity;if(isAlive(target)&&target.videoResumed)target.applyAvailableUpdate();
+            }));}
+            finally{final boolean verified=ok;postUpdateResult(()->UPDATES.finishDownload(ticket,verified));}
+        },"vrfusion-apk-dl");
         thread.setDaemon(true);
         thread.start();
     }
@@ -5209,7 +5223,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     private static void startUpdateCheck(String version) {
         Thread thread = new Thread(() -> {
             UpdateChecker.CheckResult result = UpdateChecker.CheckResult.FAILED;
-            try { result = UpdateChecker.fetchLatest(version); }
+            try { result = UpdateChecker.fetchLatest(version,SystemClock::elapsedRealtimeNanos); }
             finally {
                 final UpdateChecker.CheckResult latest = result;
                 postUpdateResult(() -> UPDATES.finishCheck(SystemClock.elapsedRealtime(), latest));

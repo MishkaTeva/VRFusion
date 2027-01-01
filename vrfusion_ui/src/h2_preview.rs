@@ -16,10 +16,15 @@ use std::{
 pub(crate) struct Route { pub(crate) serial: String, pub(crate) revision: u64 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
-enum Phase { Opening, Pin(String), Pairing, Paired, Connecting, Authenticated, Visible, Ended, Passed, Failed, Cancelled, Unavailable }
+enum Phase { Opening, Pin(String), Pairing, Paired, Connecting, Authenticated, Visible, Ended, Passed, Failed, Cancelled, Unavailable, TimedOut }
+const TOTAL_BUDGET:Duration=Duration::from_secs(88);
+fn scope_fault(cancel:&adb_client::Cancel,deadline:Instant,now:Instant)->Option<Phase>{
+    if cancel.canceled(){Some(Phase::Cancelled)}else if now>=deadline{Some(Phase::TimedOut)}else{None}
+}
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Gesture { Pair, Open }
 impl Phase {
+    fn terminal(&self)->bool{matches!(self,Self::Ended|Self::Passed|Self::Failed|Self::Unavailable|Self::Cancelled|Self::TimedOut)}
     fn gesture(&mut self, gesture: Gesture) -> Option<&'static [u8]> {
         match (&*self, gesture) {
             (Self::Pin(_), Gesture::Pair) => { *self = Self::Pairing; Some(b"H2_PAIR\n") }
@@ -68,49 +73,55 @@ impl Drop for OwnedChild {
     }
 }
 
-fn run(root: PathBuf, route: Route, epoch: u64, cancel: &adb_client::Cancel,
+fn run(root: PathBuf, route: Route, epoch: u64, cancel: &adb_client::Cancel,deadline:Instant,
         commands: Receiver<Gesture>, events: &Sender<Phase>) -> Phase {
+    let fault=||scope_fault(cancel,deadline,Instant::now());
     let binary = root.join("tools/native_nvenc/vrfusion_gpu_consumer.exe");
     let adb = root.join("platform-tools/adb.exe");
-    if cancel.canceled() { return Phase::Cancelled; }
+    if let Some(p)=fault(){return p;}
     // This option exits before native mapping/driver/GPU initialization.
     let supported = process::run_process_with_timeout(&binary,
         &["--native-h2-preview-capabilities"], Duration::from_secs(2), false)
         .is_ok_and(|o| o.status.success() && matches!(o.stdout.as_slice(),
             b"GPU_NATIVE_H2_PREVIEW_CAPS:V1=1\r\n" | b"GPU_NATIVE_H2_PREVIEW_CAPS:V1=1\n"));
+    if let Some(p)=fault(){return p;}
     if !supported { return Phase::Unavailable; }
     let Ok(found) = adb_client::selected_usb(&route.serial, cancel) else { return Phase::Failed; };
     let Some(line) = route_line(&found, epoch, &adb) else { return Phase::Failed; };
-    if cancel.canceled() { return Phase::Cancelled; }
+    if let Some(p)=fault(){return p;}
     let Ok(child) = Command::new(binary).args(["--h2-selected-preview-eye","720",
         "--host","127.0.0.1","--port","6004","--codec","h264","--hdr","off",
         "--bitrate","30","--fps","60","--seconds","25"])
         .creation_flags(CREATE_NO_WINDOW).stdin(Stdio::piped()).stdout(Stdio::piped())
         .stderr(Stdio::null()).spawn() else { return Phase::Failed; };
     let mut child = OwnedChild(child);
+    if let Some(p)=fault(){return p;}
     let mut stdout = child.0.stdout.take();
     if child.0.stdin.as_mut().is_none_or(|pipe| pipe.write_all(line.as_bytes()).is_err()) { return Phase::Failed; }
+    if let Some(p)=fault(){return p;}
     let mut partial = Vec::new();
     let mut phase = Phase::Opening;
-    let deadline = Instant::now()+Duration::from_secs(88);
     loop {
-        if cancel.canceled() { return Phase::Cancelled; }
-        if Instant::now() >= deadline { return Phase::Failed; }
+        if let Some(p)=fault(){return p;}
         match commands.try_recv() {
             Ok(command) => {
+                if let Some(p)=fault(){return p;}
                 let Some(bytes) = phase.gesture(command) else { return Phase::Failed; };
                 if child.0.stdin.as_mut().is_none_or(|pipe| pipe.write_all(bytes).is_err()) { return Phase::Failed; }
+                if let Some(p)=fault(){return p;}
             }
             Err(TryRecvError::Disconnected) => return Phase::Cancelled,
             Err(TryRecvError::Empty) => (),
         }
         let mut chunk = Vec::new();
         if process::drain_available(&mut stdout, &mut chunk, 16384).is_err() { return Phase::Failed; }
+        if let Some(p)=fault(){return p;}
         for byte in chunk {
             if byte == b'\n' {
+                if let Some(p)=fault(){return p;}
                 if partial.last() == Some(&b'\r') { partial.pop(); }
                 match phase.observe(&partial) {
-                    Ok(true) => if events.send(phase.clone()).is_err() { return Phase::Cancelled; },
+                    Ok(true) => {if let Some(p)=fault(){return p;}if events.send(phase.clone()).is_err() { return Phase::Cancelled; }},
                     Ok(false) => (),
                     Err(()) => return Phase::Failed,
                 }
@@ -120,8 +131,9 @@ fn run(root: PathBuf, route: Route, epoch: u64, cancel: &adb_client::Cancel,
                 partial.push(byte);
             }
         }
+        if let Some(p)=fault(){return p;}
         match child.0.try_wait() {
-            Ok(Some(status)) => return if status.success() && phase == Phase::Visible { Phase::Passed } else { Phase::Failed },
+            Ok(Some(status)) => {if let Some(p)=fault(){return p;}return if status.success() && phase == Phase::Visible { Phase::Passed } else { Phase::Failed };},
             Err(_) => return Phase::Failed,
             Ok(None) => (),
         }
@@ -129,25 +141,30 @@ fn run(root: PathBuf, route: Route, epoch: u64, cancel: &adb_client::Cancel,
     }
 }
 
-struct Work { route: Route, cancel: Arc<adb_client::Cancel>, commands: Sender<Gesture>, events: Receiver<Phase> }
-pub(crate) struct Preview { work: Option<Work>, phase: Phase, epoch: u64 }
+struct Work { route: Route, cancel: Arc<adb_client::Cancel>, commands: Sender<Gesture>, events: Receiver<Phase>, deadline:Instant }
+pub(crate) struct Preview { work: Option<Work>, phase: Phase, epoch: u64, result_route:Option<Route> }
 impl Default for Preview {
-    fn default() -> Self { Self { work: None, phase: Phase::Ended, epoch: 0 } }
+    fn default() -> Self { Self { work: None, phase: Phase::Ended, epoch: 0, result_route:None } }
 }
 impl Preview {
     pub(crate) fn busy(&self) -> bool { self.work.is_some() }
-    pub(crate) fn cancel(&mut self) { if let Some(w) = &self.work { w.cancel.cancel(); self.phase = Phase::Cancelled; } }
-    pub(crate) fn reconcile(&mut self, route: Option<&Route>) {
-        if self.work.as_ref().is_some_and(|w| Some(&w.route) != route) { self.cancel(); }
-        let Some(w) = &self.work else { return; };
-        loop {
-            match w.events.try_recv() {
-                Ok(p) => { if !w.cancel.canceled() { self.phase = p; } }
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => {
-                    if w.cancel.canceled() { self.phase = Phase::Cancelled; }
-                    else if !matches!(self.phase, Phase::Ended | Phase::Passed | Phase::Failed | Phase::Unavailable | Phase::Cancelled) { self.phase = Phase::Failed; }
-                    self.work = None; break;
+    pub(crate) fn cancel(&mut self) {
+        if let Some(w)=&self.work {w.cancel.cancel();if self.phase!=Phase::TimedOut{self.phase=Phase::Cancelled;}}
+        else{self.phase=Phase::Ended;self.result_route=None;}
+    }
+    pub(crate) fn reconcile(&mut self, route: Option<&Route>) {self.reconcile_at(route,Instant::now());}
+    fn reconcile_at(&mut self,route:Option<&Route>,now:Instant){
+        if self.result_route.as_ref()!=route{self.result_route=None;if self.work.is_none(){self.phase=Phase::Ended;}}
+        if self.work.as_ref().is_some_and(|w|Some(&w.route)!=route){self.cancel();}
+        let Some(w)=&self.work else{return;};
+        if !w.cancel.canceled()&&now>=w.deadline{w.cancel.cancel();self.phase=Phase::TimedOut;}
+        loop{
+            match w.events.try_recv(){
+                Ok(p)=>{if !w.cancel.canceled(){self.phase=p;}},
+                Err(TryRecvError::Empty)=>break,
+                Err(TryRecvError::Disconnected)=>{
+                    if !self.phase.terminal(){self.phase=if w.cancel.canceled(){Phase::Cancelled}else{Phase::Failed};}
+                    self.work=None;break;
                 }
             }
         }
@@ -160,19 +177,24 @@ impl Preview {
         let (tx, rx) = mpsc::channel();
         let (event_tx, event_rx) = mpsc::channel();
         let (worker_cancel, worker_route, root) = (cancel.clone(), route.clone(), root.to_owned());
+        let deadline=Instant::now()+TOTAL_BUDGET;
         self.phase = Phase::Opening;
-        self.work = Some(Work { route, cancel, commands: tx, events: event_rx });
+        self.result_route=Some(route.clone());
+        self.work = Some(Work { route, cancel, commands: tx, events: event_rx, deadline });
         thread::spawn(move || {
-            let result = run(root, worker_route, epoch, &worker_cancel, rx, &event_tx);
+            let result = run(root, worker_route, epoch, &worker_cancel,deadline, rx, &event_tx);
             let _ = event_tx.send(result);
         });
     }
-    fn gesture(&mut self, gesture: Gesture) {
-        if let Some(w) = &self.work {
-            if !w.cancel.canceled() && self.phase.gesture(gesture).is_some() && w.commands.send(gesture).is_err() { self.cancel(); }
+    fn gesture(&mut self,gesture:Gesture){self.gesture_at(gesture,Instant::now());}
+    fn gesture_at(&mut self,gesture:Gesture,now:Instant){
+        if let Some(w)=&self.work {
+            if !w.cancel.canceled()&&now>=w.deadline{w.cancel.cancel();self.phase=Phase::TimedOut;return;}
+            if !w.cancel.canceled()&&self.phase.gesture(gesture).is_some()&&w.commands.send(gesture).is_err(){self.cancel();}
         }
     }
     pub(crate) fn ui(&mut self, ui: &mut egui::Ui, en: bool, root: &Path, route: Option<Route>) {
+        let route=route.filter(|_|ui.is_enabled()&&ui.ctx().input(|i|i.focused));
         self.reconcile(route.as_ref());
         ui.label(if en { "Protected USB video preview (experimental)" } else { "Защищённый USB-тест видео (эксперимент)" });
         ui.label(if en { "Requires an already READY native producer, one authorized USB phone and stopped phone tracking. H.264 SDR, 1440×720, 60 FPS, up to 25 s. No SteamVR startup or normal streaming fallback." }
@@ -199,6 +221,7 @@ impl Preview {
             Phase::Failed => { ui.label(if en {"Test refused or interrupted. No fallback."} else {"Тест отклонён или прерван. Без переключения на обычный стрим."}); }
             Phase::Unavailable => { ui.label(if en {"Installed native binary has no H2 preview support."} else {"Установленный нативный бинарник не поддерживает H2-тест."}); }
             Phase::Cancelled => { ui.label(if en {"Cancelled."} else {"Отменено."}); }
+            Phase::TimedOut => {ui.label(if en {"Protected test timed out. Start a new test to try again."} else {"Время защищённого теста истекло. Для повтора начни новый тест."});}
             Phase::Ended => (),
         }
         if self.busy() && ui.button(if en {"Cancel protected test"} else {"Отменить защищённый тест"}).clicked() { self.cancel(); }
@@ -238,8 +261,8 @@ mod tests {
         let (commands, rx) = mpsc::channel();
         let (tx, events) = mpsc::channel();
         let mut preview = Preview { work: Some(Work {
-            route: route.clone(), cancel: cancel.clone(), commands, events
-        }), phase: Phase::Opening, epoch: 1 };
+            route: route.clone(), cancel: cancel.clone(), commands, events,deadline:Instant::now()+TOTAL_BUDGET
+        }), phase: Phase::Opening, epoch: 1,result_route:Some(route.clone()) };
         preview.reconcile(Some(&route));
         assert!(!cancel.canceled());
         preview.reconcile(Some(&other));
@@ -253,6 +276,35 @@ mod tests {
         preview.reconcile(Some(&route));
         assert!(!preview.busy());
         assert_eq!(preview.phase, Phase::Cancelled);
+    }
+    #[test]
+    fn deadline_cancels_queued_receipt_and_gesture_without_rearming(){
+        let now=Instant::now();let until=now+Duration::from_secs(1);let route=Route{serial:"USB_1".into(),revision:1};
+        let cancel=Arc::new(adb_client::Cancel::default());let(tx,events)=mpsc::channel();let(commands,rx)=mpsc::channel();
+        let mut p=Preview{work:Some(Work{route:route.clone(),cancel:cancel.clone(),commands,events,deadline:until}),phase:Phase::Opening,epoch:1,result_route:Some(route.clone())};
+        tx.send(Phase::Pin("a".repeat(64))).unwrap();p.reconcile_at(Some(&route),until-Duration::from_nanos(1));assert!(matches!(p.phase,Phase::Pin(_)));
+        p.gesture_at(Gesture::Pair,until);assert_eq!(p.phase,Phase::TimedOut);assert!(cancel.canceled()&&rx.try_recv().is_err());
+        tx.send(Phase::Visible).unwrap();tx.send(Phase::Passed).unwrap();p.reconcile_at(Some(&route),until);assert_eq!(p.phase,Phase::TimedOut);assert!(p.busy());
+        drop(tx);p.reconcile_at(Some(&route),until);assert!(!p.busy()&&p.phase==Phase::TimedOut);
+        p.reconcile_at(None,until);assert_eq!(p.phase,Phase::Ended);
+        assert_eq!(scope_fault(&adb_client::Cancel::default(),until,until),Some(Phase::TimedOut));
+        assert_eq!(scope_fault(&adb_client::Cancel::default(),until,until-Duration::from_nanos(1)),None);
+    }
+    #[test]
+    fn completed_result_belongs_to_exact_route_and_is_retired_on_loss(){
+        let now=Instant::now();let route=Route{serial:"USB_1".into(),revision:1};let other=Route{serial:route.serial.clone(),revision:2};
+        let mut p=Preview{work:None,phase:Phase::Passed,epoch:1,result_route:Some(route.clone())};
+        p.reconcile_at(Some(&route),now);assert_eq!(p.phase,Phase::Passed);
+        p.reconcile_at(Some(&other),now);assert_eq!(p.phase,Phase::Ended);p.reconcile_at(Some(&route),now);assert_eq!(p.phase,Phase::Ended);
+    }
+    #[test]
+    fn actual_unfocused_ui_retires_pending_pin_and_disables_old_gesture(){
+        let route=Route{serial:"USB_1".into(),revision:1};let cancel=Arc::new(adb_client::Cancel::default());
+        let(tx,events)=mpsc::channel();let(commands,rx)=mpsc::channel();
+        let mut p=Preview{work:Some(Work{route:route.clone(),cancel:cancel.clone(),commands,events,deadline:Instant::now()+TOTAL_BUDGET}),phase:Phase::Opening,epoch:1,result_route:Some(route.clone())};
+        tx.send(Phase::Pin("a".repeat(64))).unwrap();let ctx=egui::Context::default();
+        let out=ctx.run(egui::RawInput{focused:false,screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(850.,600.))),..Default::default()},|ctx|{egui::CentralPanel::default().show(ctx,|ui|p.ui(ui,true,Path::new("synthetic-not-used"),Some(route.clone())));});
+        assert!(p.busy()&&cancel.canceled()&&p.phase==Phase::Cancelled);assert!(out.platform_output.copied_text.is_empty());p.gesture(Gesture::Pair);assert!(rx.try_recv().is_err());
     }
     #[test]
     fn private_route_canonical_and_bounded() {

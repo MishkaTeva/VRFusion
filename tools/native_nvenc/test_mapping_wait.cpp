@@ -5,6 +5,7 @@
 #include <cassert>
 #include <atomic>
 #include <cwchar>
+#include <cstdio>
 #include <thread>
 #include <chrono>
 using namespace vrfusion_native;
@@ -18,7 +19,70 @@ struct Writer {
 };
 static std::wstring name(const wchar_t* suffix){return L"Local\\VRFusionMappingWait_"+std::to_wstring(GetCurrentProcessId())+L"_"+suffix;}
 static void noCancel(){} static void noNote(const std::string&){}
+struct TestClock {
+ static inline std::chrono::milliseconds elapsed{};
+ static auto now(){return elapsed;}
+};
+enum class Edge { Before, FirstCheck, LastCheck, Cancel, Stopped, Claimed, Stale,
+                  Generation, Producer, Abi, InvalidInitially, Note };
+static bool startupBoundary(Edge edge){
+ const auto key=name(L"deadline");
+ MappingView view;
+ bool returned=false,cancelled=false;
+ struct Cancelled{};
+ unsigned checks=0;
+ TestClock::elapsed=0ms;
+ {
+  Writer writer(key.c_str());writer.Ready(51);
+  if(edge==Edge::InvalidInitially)writer.s->magic=0;
+  if(edge==Edge::Note)Store32(&writer.s->status,kInitializing);
+  auto probe=[&]{
+   ++checks;
+   if(checks==1){
+    if(edge==Edge::Before)TestClock::elapsed=4999ms;
+    if(edge==Edge::FirstCheck)TestClock::elapsed=5s;
+    return;
+   }
+   if(checks>2)throw Cancelled();
+   TestClock::elapsed=4999ms;
+   switch(edge){
+    case Edge::LastCheck:TestClock::elapsed=5s;break;
+    case Edge::Cancel:throw Cancelled();
+    case Edge::Stopped:Store32(&writer.s->status,kStopped);break;
+    case Edge::Claimed:Store32(&writer.s->consumerPid,87);Store64(&writer.s->consumerHeartbeatMs,1);break;
+    case Edge::Stale:Store64(&writer.s->producerHeartbeatMs,0);break;
+    case Edge::Generation:++writer.s->generation;break;
+    case Edge::Producer:++writer.s->producerPid;break;
+    case Edge::Abi:writer.s->magic=0;break;
+    default:break;
+   }
+  };
+  try{
+   WaitReadyMapping<TestClock>(view,key.c_str(),5s,probe,[&](const std::string&){
+    // Let the writer become ready during the notification, exactly at expiry.
+    if(edge==Edge::Note)writer.Ready(52);
+    TestClock::elapsed=5s;
+   });
+   returned=true;
+  }catch(const Cancelled&){cancelled=true;}catch(const std::runtime_error&){}
+  if(edge==Edge::Before){
+   if(!returned||!view.handle||!view.state||view.state->generation!=51)return false;
+   view.Close();
+  }else if(returned||view.state||view.handle||cancelled!=(edge==Edge::Cancel))return false;
+  if(Load32(&writer.s->consumerPid)!=(edge==Edge::Claimed?87:0))return false;
+ }
+ // Even while the output object is alive, no failed attempt can pin the name.
+ HANDLE stale=OpenFileMappingW(FILE_MAP_READ,FALSE,key.c_str());
+ if(stale){CloseHandle(stale);return false;}
+ return GetLastError()==ERROR_FILE_NOT_FOUND;
+}
 int main(){
+ unsigned failures=0;
+ for(auto edge:{Edge::Before,Edge::FirstCheck,Edge::LastCheck,Edge::Cancel,Edge::Stopped,Edge::Claimed,
+                Edge::Stale,Edge::Generation,Edge::Producer,Edge::Abi,Edge::InvalidInitially,Edge::Note}){
+  if(!startupBoundary(edge)){std::fprintf(stderr,"mapping boundary failed: %d\n",static_cast<int>(edge));++failures;}
+ }
+ if(failures)return 1;
  // Read-only Windows clock sampling; thread sleep is ordinary awake time,
  // not a request for the OS to sleep or an actual suspend/resume test.
  NativePowerFence power;

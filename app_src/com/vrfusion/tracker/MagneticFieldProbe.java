@@ -7,6 +7,7 @@ final class MagneticFieldProbe {
     static final long DURATION=3_000_000_000L, MIN_SPAN=1_500_000_000L;
     static final long MAX_AGE=200_000_000L, MAX_GAP=250_000_000L, FIRST_DELAY=500_000_000L;
     static final int MIN_SAMPLES=16, MAX_SAMPLES=512;
+    static final long EXPORT_TTL_NS=10_000_000_000L;
     enum Start { STARTED, BUSY, INELIGIBLE, UNAVAILABLE }
     enum State { COLLECTING, MEASURED, UNKNOWN }
     interface Clock { long nowNs(); }
@@ -18,12 +19,13 @@ final class MagneticFieldProbe {
         final State state;
         final double mean,spread;
         final int samples,lowestAccuracy;
-        private Reading(State state,double mean,double spread,int samples,int lowestAccuracy) {
-            this.state=state;this.mean=mean;this.spread=spread;this.samples=samples;this.lowestAccuracy=lowestAccuracy;
+        final long spanNs;
+        private Reading(State state,double mean,double spread,int samples,int lowestAccuracy,long spanNs) {
+            this.state=state;this.mean=mean;this.spread=spread;this.samples=samples;this.lowestAccuracy=lowestAccuracy;this.spanNs=spanNs;
         }
     }
-    private static final Reading UNKNOWN=new Reading(State.UNKNOWN,0,0,0,0);
-    private static final Reading COLLECTING=new Reading(State.COLLECTING,0,0,0,0);
+    private static final Reading UNKNOWN=new Reading(State.UNKNOWN,0,0,0,0,0);
+    private static final Reading COLLECTING=new Reading(State.COLLECTING,0,0,0,0,0);
     private final Clock clock; private final Source source; private final Timer timer;
     private Session active,starting,receipt;
     private boolean cleaning,broken;
@@ -31,7 +33,8 @@ final class MagneticFieldProbe {
     private final class Session {
         final Scope scope; final long start,deadline;
         final Listener listener; final Runnable timeout;
-        long clockFloor,first,last;
+        long clockFloor,first,last,exportFinished,exportHigh;
+        boolean exportSpent;
         double mean,min=Double.POSITIVE_INFINITY,max;
         int samples,accuracy=3;
         boolean registrationAttempted,timerAttempted,armed,retired,cleaned;
@@ -89,6 +92,19 @@ final class MagneticFieldProbe {
         if(!eligible(s.scope)||receipt!=s){if(receipt==s)receipt=null;return UNKNOWN;}
         return s.result;
     }
+    /** Export authority uses the actual accepted observation time, never a UI refresh. */
+    private Reading freshExport(boolean consume){
+        Session s=receipt;
+        if(starting!=null||cleaning||s==null||s.exportSpent||s.result.state!=State.MEASURED)return null;
+        if(!eligible(s.scope)||receipt!=s){s.exportSpent=true;return null;}
+        long t=now();
+        if(receipt!=s||s.exportSpent||t<s.exportHigh||t<s.exportFinished||t-s.exportFinished>=EXPORT_TTL_NS){s.exportSpent=true;return null;}
+        s.exportHigh=t;
+        if(consume)s.exportSpent=true;
+        return s.result;
+    }
+    boolean exportReady(){return freshExport(false)!=null;}
+    Reading takeExportReading(){return freshExport(true);}
     private void onSample(Session s,long stamp,int quality,double x,double y,double z){
         if(!owns(s)||!s.armed)return;
         long t=now();if(!current(s))return;
@@ -107,9 +123,9 @@ final class MagneticFieldProbe {
         s.last=stamp;s.samples++;s.mean+=(norm-s.mean)/s.samples;
         s.min=Math.min(s.min,norm);s.max=Math.max(s.max,norm);s.accuracy=Math.min(s.accuracy,quality);
         if(s.samples>=MIN_SAMPLES&&stamp-s.first>=MIN_SPAN)
-            finish(s,new Reading(State.MEASURED,s.mean,s.max-s.min,s.samples,s.accuracy));
+            finish(s,new Reading(State.MEASURED,s.mean,s.max-s.min,s.samples,s.accuracy,stamp-s.first));
     }
-    private void finish(Session s,Reading result){if(current(s)){s.result=result;retire(s,true);}}
+    private void finish(Session s,Reading result){if(current(s)){s.result=result;if(result.state==State.MEASURED)s.exportFinished=s.exportHigh=s.clockFloor;retire(s,true);}}
     private void retire(Session s,boolean publish){
         if(s.retired)return;
         s.retired=true;

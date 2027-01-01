@@ -55,14 +55,24 @@ public:
         if(input_==nullptr||input_==INVALID_HANDLE_VALUE||GetFileType(input_)!=FILE_TYPE_PIPE)return false;
         DWORD available=0;return PeekNamedPipe(input_,nullptr,0,nullptr,&available,nullptr)!=FALSE;
     }
+    template<class Clock=std::chrono::steady_clock>
     std::optional<std::string> Line(std::chrono::milliseconds budget,const std::function<bool()>& current){
         if(budget.count()<=0||!current)return {};
-        const auto until=std::chrono::steady_clock::now()+budget;std::string line;
-        while(std::chrono::steady_clock::now()<until&&current()){
-            DWORD available=0;if(!Live()||!PeekNamedPipe(input_,nullptr,0,nullptr,&available,nullptr))return {};
+        const auto until=Clock::now()+budget;std::string line;
+        const auto permitted=[&]{
+            return Clock::now()<until&&current()&&Live()&&Clock::now()<until;
+        };
+        while(permitted()){
+            DWORD available=0;if(!PeekNamedPipe(input_,nullptr,0,nullptr,&available,nullptr))return {};
             if(!available){std::this_thread::sleep_for(std::chrono::milliseconds(2));continue;}
             char c=0;DWORD got=0;if(!ReadFile(input_,&c,1,&got,nullptr)||got!=1)return {};
-            if(c=='\n'){if(!line.empty()&&line.back()=='\r')line.pop_back();return line;}
+            if(c=='\n'){
+                if(!line.empty()&&line.back()=='\r')line.pop_back();
+                // Reading the terminator or checking the owner can cross the
+                // command deadline. Never hand a late command to a fresh phase.
+                if(!permitted())return {};
+                return line;
+            }
             if((!line.empty()&&line.back()=='\r')||(c!='\r'&&(c<' '||c>'~'))||line.size()>=8192)return {};
             line.push_back(c);
         }return {};

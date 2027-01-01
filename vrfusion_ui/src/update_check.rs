@@ -2,7 +2,9 @@
 //! Uses Windows built-in `curl.exe` from System32 so no extra Cargo dependency is needed.
 use crate::process::run_process_with_timeout;
 #[cfg(windows)]
-use crate::process::run_process_with_timeout_env;
+use crate::process::run_process_with_timeout_env_observed;
+use crate::update_job::{Job,Phase};
+use std::sync::Arc;
 #[cfg(windows)]
 use std::ffi::OsStr;
 use std::path::PathBuf;
@@ -427,8 +429,18 @@ impl Drop for OwnedStage{
 }
 
 #[cfg(windows)]
-fn download_and_launch_installer(asset: AssetInfo, tag:String, root_dir: PathBuf) -> bool {
-    if !exact_asset(&asset,&tag) {
+fn observe_download_bytes(job:&Job,headers:&[u8],sample:impl FnOnce()->std::io::Result<Option<u64>>)->std::io::Result<()>{
+    let cancelled=||std::io::Error::new(std::io::ErrorKind::Interrupted,"update cancelled");
+    if !job.current(){return Err(cancelled());}
+    if matches!(download_response(headers),Some(DownloadResponse::Complete)){
+        if let Some(n)=sample()?{if !job.report(n){return Err(std::io::Error::new(std::io::ErrorKind::InvalidData,"invalid update length or cancelled"));}}
+    }
+    if job.current(){Ok(())}else{Err(cancelled())}
+}
+#[cfg(windows)]
+fn download_and_launch_installer(asset:AssetInfo,tag:String,root_dir:PathBuf,job:Arc<Job>)->bool{
+    let check=||if job.current(){Ok(())}else{Err(std::io::Error::new(std::io::ErrorKind::Interrupted,"update cancelled"))};
+    if check().is_err()||!exact_asset(&asset,&tag) {
         return false;
     }
     let (Some(curl), Some(ps), Ok(exe)) = (system_curl_path(), system_powershell(), std::env::current_exe()) else {
@@ -439,13 +451,13 @@ fn download_and_launch_installer(asset: AssetInfo, tag:String, root_dir: PathBuf
     // acquires both for the entire transaction and rollback after UI exit.
     let idle_cmd=format!("{SESSION_GUARD_PS1}\n{GUARD_PROBE_PS1}");
     let pid_s=std::process::id().to_string();
-    let Ok(probe)=run_process_with_timeout_env(&ps,&["-NoProfile","-NonInteractive","-Command",&idle_cmd],
+    let Ok(probe)=run_process_with_timeout_env_observed(&ps,&["-NoProfile","-NonInteractive","-Command",&idle_cmd],
         &[(OsStr::new("VRFUSION_UPDATE_PATH"),root_dir.as_os_str()),
-          (OsStr::new("VRFUSION_UPDATE_PID"),OsStr::new(&pid_s))],FETCH_TIMEOUT,false) else{return false;};
+          (OsStr::new("VRFUSION_UPDATE_PID"),OsStr::new(&pid_s))],FETCH_TIMEOUT,false,|_|check()) else{return false;};
     if !probe.status.success(){return false;}
     let Some(started_ticks)=std::str::from_utf8(&probe.stdout).ok().and_then(|s|s.trim().parse::<i64>().ok()).filter(|v|*v>0)
         else{return false;};
-    let started_s=started_ticks.to_string();
+    let started_s=started_ticks.to_string();if !job.begin_download(){return false;}
     let Some(epoch)=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok().map(|d|d.as_nanos()) else{return false;};
     let path=std::env::temp_dir().join(format!("vrfusion-update-{}-{epoch}",std::process::id()));
     if std::fs::create_dir(&path).is_err(){return false;}
@@ -457,22 +469,36 @@ fn download_and_launch_installer(asset: AssetInfo, tag:String, root_dir: PathBuf
     let max_size = asset.size.to_string();
     let deadline=Instant::now()+DOWNLOAD_TIMEOUT;
     let downloaded=follow_download_redirects(&asset.url,deadline,Instant::now,|url,left|{
-        // A positive millisecond curl timeout; the outer deadline stays exact.
+        // Only this private, newly created staging directory is involved.
+        // A redirect body must never become the next hop's progress.
+        check().ok()?;
+        match std::fs::symlink_metadata(&zip){Ok(m) if m.is_file()=>std::fs::remove_file(&zip).ok()?,Err(e) if e.kind()==std::io::ErrorKind::NotFound=>(),_=>return None}
         let timeout=format!("{:.3}",left.as_secs_f64().max(0.001));
-        let out=run_process_with_timeout(&curl,&[
+        let mut last_sample:Option<Instant>=None;
+        let out=run_process_with_timeout_env_observed(&curl,&[
             "-q","-fsS","--dump-header","-","--suppress-connect-headers","--globoff",
             "--proto","=https","--max-redirs","0","--max-filesize",&max_size,
             "--output",zip_s,"--max-time",&timeout,"--",url,
-        ],left,false).ok()?;
+        ],&[],left,false,|headers|{
+            check()?;let now=Instant::now();
+            // No progress from a redirect's body, incomplete header, or a stale file.
+            if matches!(download_response(headers),Some(DownloadResponse::Complete))&&last_sample.is_none_or(|t|now.saturating_duration_since(t)>=Duration::from_millis(100)){
+                last_sample=Some(now);
+                observe_download_bytes(&job,headers,||match std::fs::symlink_metadata(&zip){
+                    Ok(m) if m.is_file()=>Ok(Some(m.len())),
+                    Err(e) if e.kind()==std::io::ErrorKind::NotFound=>Ok(None),
+                    _=>Err(std::io::Error::new(std::io::ErrorKind::InvalidData,"invalid update staging file")),
+                })?;
+            }
+            check()
+        }).ok()?;
         out.status.success().then_some(out.stdout)
     });
-    if !downloaded || std::fs::metadata(&zip).ok().map(|m| m.len()) != Some(asset.size) {
-        return false;
-    }
+    if !downloaded||std::fs::symlink_metadata(&zip).ok().filter(|m|m.is_file()).map(|m|m.len())!=Some(asset.size)||!job.report(asset.size)||!job.verify(){return false;}
     // Streaming .NET SHA-256 works in WinPS without module auto-loading
     // and never allocates a 200 MiB archive as one buffer.
-    let hash_out=run_process_with_timeout_env(&ps,&["-NoProfile","-NonInteractive","-Command",HASH_PROBE_PS1],
-        &[(OsStr::new("VRFUSION_UPDATE_PATH"),zip.as_os_str())],Duration::from_secs(20),false);
+    let hash_out=run_process_with_timeout_env_observed(&ps,&["-NoProfile","-NonInteractive","-Command",HASH_PROBE_PS1],
+        &[(OsStr::new("VRFUSION_UPDATE_PATH"),zip.as_os_str())],Duration::from_secs(20),false,|_|check());
     let ok_hash = hash_out.ok().filter(|o| o.status.success())
         .is_some_and(|o| String::from_utf8_lossy(&o.stdout).trim() == asset.sha256);
     if !ok_hash {
@@ -483,6 +509,8 @@ fn download_and_launch_installer(asset: AssetInfo, tag:String, root_dir: PathBuf
         return false;
     }
     use std::os::windows::process::CommandExt;
+    // Exact point of no return: cancellation and handoff share one lock.
+    if !job.claim_handoff(){return false;}
     let spawned = std::process::Command::new(&ps)
         .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"])
         .arg(&script)
@@ -501,7 +529,7 @@ fn download_and_launch_installer(asset: AssetInfo, tag:String, root_dir: PathBuf
 }
 
 #[cfg(not(windows))]
-fn download_and_launch_installer(_asset: AssetInfo, _tag:String, _root_dir: PathBuf) -> bool { false }
+fn download_and_launch_installer(_asset: AssetInfo, _tag:String, _root_dir: PathBuf,_job:Arc<Job>) -> bool { false }
 
 const SESSION_GUARD_PS1: &str = r#"
 function Normalize-UpdateDirectory([string]$path){
@@ -842,7 +870,9 @@ Write-Output 'UPDATE_OK'
 
 pub(crate) struct UpdateProbe {
     rx: Option<Receiver<Result<Option<ReleaseInfo>, ()>>>,
-    install_rx: Option<Receiver<bool>>,
+    install_rx:Option<Receiver<bool>>,
+    install_job:Option<Arc<Job>>,
+    pub(crate) cancelled:bool,
     install_handed_off:bool,
     portable_hint:Option<(PathBuf,Instant,bool)>,
     available: Option<ReleaseInfo>,
@@ -853,7 +883,7 @@ pub(crate) struct UpdateProbe {
 }
 impl UpdateProbe {
     pub(crate) fn disabled() -> Self {
-        Self{rx:None,install_rx:None,install_handed_off:false,portable_hint:None,available:None,next_check:None,check_failed:false,checked:false,failed:false}
+        Self{rx:None,install_rx:None,install_job:None,cancelled:false,install_handed_off:false,portable_hint:None,available:None,next_check:None,check_failed:false,checked:false,failed:false}
     }
     pub(crate) fn start()->Self{
         let mut probe=Self::disabled();probe.check_again(Instant::now());probe
@@ -887,15 +917,18 @@ impl UpdateProbe {
         self.portable_hint=Some((root.to_owned(),now,result));result
     }
     pub(crate) fn installing(&self)->bool{self.install_handed_off||self.install_rx.is_some()}
+    pub(super) fn install_phase(&self)->Option<Phase>{self.install_job.as_ref().map(|j|j.phase())}
+    pub(crate) fn cancel_install(&self)->bool{self.install_job.as_ref().is_some_and(|j|j.cancel())}
     pub(crate) fn start_install(&mut self,asset:AssetInfo,root_dir:PathBuf,session_active:bool)->bool{
         if session_active||self.installing()||!current_portable_install(&root_dir){return false;}
         let Some(release)=self.available.as_ref().filter(|r|r.pc_asset.as_ref()==Some(&asset)) else{return false;};
         let tag=release.tag.clone();if !exact_asset(&asset,&tag){return false;}
-        self.failed=false;
-        let (tx,rx)=mpsc::channel();
+        self.failed=false;self.cancelled=false;
+        let Some(job)=Job::new(asset.size).map(Arc::new)else{return false;};let worker=job.clone();
+        let(tx,rx)=mpsc::channel();
         if thread::Builder::new().name("vrfusion-update-dl".into())
-            .spawn(move||{let _=tx.send(download_and_launch_installer(asset,tag,root_dir));}).is_err(){self.failed=true;return false;}
-        self.install_rx=Some(rx);true
+            .spawn(move||{let _=tx.send(download_and_launch_installer(asset,tag,root_dir,worker));}).is_err(){self.failed=true;return false;}
+        self.install_rx=Some(rx);self.install_job=Some(job);true
     }
     pub(crate) fn poll_install_launched(&mut self)->bool{
         // Never allow new session/update commands between a successful
@@ -903,8 +936,8 @@ impl UpdateProbe {
         if self.install_handed_off{return true;}
         if let Some(rx)=&self.install_rx{
             match rx.try_recv(){
-                Ok(true)=>{self.install_rx=None;self.install_handed_off=true;return true;}
-                Ok(false)|Err(TryRecvError::Disconnected)=>{self.install_rx=None;self.failed=true;}
+                Ok(true) if self.install_phase()==Some(Phase::HandingOff)=>{self.install_rx=None;self.install_handed_off=true;return true;}
+                Ok(_)|Err(TryRecvError::Disconnected)=>{self.cancelled=self.install_phase()==Some(Phase::Cancelled);self.install_rx=None;self.install_job=None;self.failed=!self.cancelled;}
                 Err(TryRecvError::Empty)=>{}
             }
         }
@@ -933,7 +966,7 @@ mod tests {
     #[test]
     fn installer_handoff_stays_latched_until_app_exit(){
         let mut probe=UpdateProbe::disabled();
-        let (tx,rx)=mpsc::channel();probe.install_rx=Some(rx);
+        let(tx,rx)=mpsc::channel();probe.install_rx=Some(rx);let job=Arc::new(Job::new(1).unwrap());assert!(job.begin_download()&&job.report(1)&&job.verify()&&job.claim_handoff());probe.install_job=Some(job);
         tx.send(true).unwrap();
         assert!(probe.poll_install_launched());
         assert!(probe.poll_install_launched());
@@ -946,6 +979,22 @@ mod tests {
         assert!(!failed.poll_install_launched()&&!failed.installing()&&failed.failed);
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn download_observer_only_counts_complete_200_and_current_job(){
+        let job=Job::new(100).unwrap();assert!(job.begin_download());
+        for hdr in [b"HTTP/2 200\r\n".as_slice(),b"HTTP/2 302\r\nLocation: https://github.com/x\r\n\r\n"]{observe_download_bytes(&job,hdr,||panic!("redirect or incomplete body" )).unwrap();}
+        let good=b"HTTP/2 200\r\n\r\n";observe_download_bytes(&job,good,||Ok(None)).unwrap();observe_download_bytes(&job,good,||Ok(Some(45))).unwrap();assert_eq!(job.phase(),Phase::Downloading(45));
+        assert!(observe_download_bytes(&job,good,||Ok(Some(101))).is_err());assert!(observe_download_bytes(&job,good,||Ok(Some(44))).is_err());
+        assert!(observe_download_bytes(&job,good,||{assert!(job.cancel());Ok(Some(50))}).is_err());assert_eq!(job.phase(),Phase::Cancelled);
+        assert!(observe_download_bytes(&job,good,||panic!("revoked")).is_err());
+    }
+    #[test]
+    fn cancelled_job_remains_busy_until_worker_retires_and_cannot_handoff(){
+        let mut p=UpdateProbe::disabled();let(tx,rx)=mpsc::channel();p.install_rx=Some(rx);let job=Arc::new(Job::new(50).unwrap());assert!(job.begin_download()&&job.report(25));p.install_job=Some(job.clone());
+        assert_eq!(p.install_phase(),Some(Phase::Downloading(50)));assert!(p.cancel_install()&&p.installing());assert!(!p.poll_install_launched()&&p.installing());
+        assert!(!job.claim_handoff());tx.send(false).unwrap();assert!(!p.poll_install_launched()&&!p.installing()&&p.cancelled&&!p.failed);
+    }
     #[test]
     fn portable_hint_future_receipt_is_not_current(){
         let mut probe=UpdateProbe::disabled();let t=Instant::now();

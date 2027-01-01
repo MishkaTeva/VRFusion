@@ -154,7 +154,7 @@ public class UpdateCheckerTest {
         final int status;
         final String location;
         final byte[] data;
-        boolean closed;
+        boolean closed;Runnable onStatus,onEof;int maxRead=Integer.MAX_VALUE;
         Reply(int status, String location, byte[] data) throws Exception {
             super(new URL("https://github.com/fixture"));
             this.status = status; this.location = location; this.data = data;
@@ -162,11 +162,11 @@ public class UpdateCheckerTest {
         public void connect() {}
         public boolean usingProxy() { return false; }
         public void disconnect() { closed = true; }
-        public int getResponseCode() { return status; }
+        public int getResponseCode() { if(onStatus!=null)onStatus.run();return status; }
         public String getHeaderField(String key) { return "Location".equals(key) ? location : null; }
         public InputStream getInputStream() throws IOException {
             if (data == null) throw new IOException("fixture read failure");
-            return new ByteArrayInputStream(data);
+            return new ByteArrayInputStream(data){@Override public synchronized int read(byte[] b,int off,int len){int n=super.read(b,off,Math.min(len,maxRead));if(n==-1&&onEof!=null)onEof.run();return n;}};
         }
     }
     private static final class Network implements UpdateChecker.ConnectionFactory {
@@ -214,6 +214,15 @@ public class UpdateCheckerTest {
             require(result.status == UpdateChecker.CheckStatus.FAILED && result.info == null,
                     "HTTP or parse failure must not look current");
         }
+        long[] clock={0L};
+        Reply lateStatus=new Reply(200,null,metadata);lateStatus.onStatus=()->clock[0]=UpdateChecker.CHECK_BUDGET_NS;
+        Network lateMeta=new Network(lateStatus);require(UpdateChecker.fetchLatest("2.2.0",lateMeta,()->clock[0]).status==UpdateChecker.CheckStatus.FAILED,"metadata status at deadline denied");lateMeta.closed(1);
+        clock[0]=0;Reply lateEof=new Reply(200,null,metadata);lateEof.onEof=()->clock[0]=UpdateChecker.CHECK_BUDGET_NS;
+        Network lateBody=new Network(lateEof);require(UpdateChecker.fetchLatest("2.2.0",lateBody,()->clock[0]).status==UpdateChecker.CheckStatus.FAILED,"metadata EOF at deadline denied");lateBody.closed(1);
+        clock[0]=0;Reply validEdge=new Reply(200,null,metadata);validEdge.onEof=()->clock[0]=UpdateChecker.CHECK_BUDGET_NS-1;
+        Network edgeMeta=new Network(validEdge);require(UpdateChecker.fetchLatest("2.2.0",edgeMeta,()->clock[0]).status==UpdateChecker.CheckStatus.AVAILABLE,"metadata one ns inside deadline");edgeMeta.closed(1);
+        clock[0]=0;Reply nearStatus=new Reply(200,null,metadata);nearStatus.onStatus=()->clock[0]=UpdateChecker.CHECK_BUDGET_NS-1;
+        Network capMeta=new Network(nearStatus);require(UpdateChecker.fetchLatest("2.2.0",capMeta,()->clock[0]).status==UpdateChecker.CheckStatus.AVAILABLE&&nearStatus.getReadTimeout()==1,"read timeout capped to remaining budget");capMeta.closed(1);
         File dir = Files.createTempDirectory("vrf-update-fixture").toFile();
         File part = new File(dir, "VRFusion.apk.part"), apk = new File(dir, "VRFusion.apk");
         try {
@@ -254,7 +263,22 @@ public class UpdateCheckerTest {
                     UpdateChecker.ALLOWED_DOWNLOAD_PREFIX + "v02.2.1/VRFusion.apk", info.apkSha256, info.apkSize),
                     part, apk, never), "padded manually supplied release cannot start a download");
             never.closed(0);
+            clock[0]=0;Reply redirectDeadline=new Reply(302,"https://github.com/again",null);redirectDeadline.onStatus=()->clock[0]=UpdateChecker.DOWNLOAD_BUDGET_NS;
+            Network redirectLate=new Network(redirectDeadline);require(!UpdateChecker.downloadApk(info,part,apk,redirectLate,()->clock[0],n->{}),"redirect cannot reset original deadline");redirectLate.closed(1);
+            clock[0]=0;Reply eofDeadline=new Reply(200,null,bytes);eofDeadline.onEof=()->clock[0]=UpdateChecker.DOWNLOAD_BUDGET_NS;
+            Network expiredBody=new Network(eofDeadline);List<Long> expiredProgress=new ArrayList<>();require(!UpdateChecker.downloadApk(info,part,apk,expiredBody,()->clock[0],expiredProgress::add),"exact bytes but EOF at deadline cannot publish");expiredBody.closed(1);
+            require(expiredProgress.equals(Arrays.asList((long)bytes.length))&&!part.exists()&&Arrays.equals(Files.readAllBytes(apk.toPath()),new byte[]{1,2,3}),"progress is not proof; old file intact");
+            clock[0]=0;Network callbackLate=new Network(new Reply(200,null,bytes));require(!UpdateChecker.downloadApk(info,part,apk,callbackLate,()->clock[0],n->clock[0]=UpdateChecker.DOWNLOAD_BUDGET_NS),"late progress callback cannot publish");callbackLate.closed(1);
+            require(!part.exists()&&Arrays.equals(Files.readAllBytes(apk.toPath()),new byte[]{1,2,3}),"late callback cleanup");
+            clock[0]=0;Network clockBack=new Network(new Reply(200,null,bytes));require(!UpdateChecker.downloadApk(info,part,apk,clockBack,()->clock[0],n->clock[0]=-1L),"clock regression retires download");clockBack.closed(1);
             Files.delete(apk.toPath()); // simulate cold-process exact cache cleanup
+            clock[0]=0;Reply chunked=new Reply(200,null,bytes);chunked.maxRead=5;Network progressNet=new Network(chunked);List<Long> progress=new ArrayList<>();
+            require(UpdateChecker.downloadApk(info,part,apk,progressNet,()->clock[0],progress::add),"complete exact budget progress fixture");progressNet.closed(1);
+            require(progress.size()>1&&progress.get(progress.size()-1)==bytes.length,"progress reaches exact length");for(int i=1;i<progress.size();i++)require(progress.get(i)>progress.get(i-1),"monotonic progress");
+            Files.delete(apk.toPath());
+            Network latePublish=new Network(new Reply(200,null,bytes));
+            require(!proof.download(info,part,apk,latePublish,n->{},()->apk.isFile()?UpdateChecker.DOWNLOAD_BUDGET_NS:0),"late rename cannot publish provider proof");latePublish.closed(1);
+            require(apk.isFile()&&proof.resolve(apk)==null&&!part.exists(),"unverified late bytes not exposed");Files.delete(apk.toPath());
             Network ok = new Network(new Reply(302, "https://release-assets.githubusercontent.com/asset?sig=local", null),
                     new Reply(200, null, bytes));
             require(proof.download(info, part, apk, ok), "approved absolute redirect and matching bytes");
@@ -277,7 +301,11 @@ public class UpdateCheckerTest {
         require(flow.takeCompletion() == UpdateChecker.State.Completion.NONE, "automatic check stays silent");
         require(flow.fresh(now) && flow.info() == info && flow.beginDownload(now), "one explicit install request");
         require(!flow.beginDownload(now) && !flow.beginCheck(now, false), "no duplicate work whilst downloading");
-        flow.finishDownload(true);
+        UpdateChecker.State.DownloadTicket previous=flow.downloadTicket();require(previous!=null&&flow.downloadPercent()==0,"initial progress");
+        require(flow.reportProgress(previous,bytes.length/2)&&flow.downloadPercent()>0&&flow.downloadPercent()<100,"partial exact ticket progress");
+        require(!flow.reportProgress(previous,1)&&!flow.reportProgress(previous,bytes.length+1),"regress and overflow rejected");
+        require(flow.reportProgress(previous,bytes.length)&&flow.downloadPercent()==100&&flow.takeCompletion()==UpdateChecker.State.Completion.NONE,"100 percent means checking not ready");
+        flow.finishDownload(previous,true);require(flow.downloadPercent()==-1,"completed progress cleared");
         require(flow.busy() && !flow.beginDownload(now), "completed while paused stays pending");
         require(flow.takeCompletion() == UpdateChecker.State.Completion.READY
                 && UpdateChecker.State.installBlock(true, true) == UpdateChecker.State.InstallBlock.TRACKING
@@ -287,7 +315,10 @@ public class UpdateCheckerTest {
                 && UpdateChecker.State.installBlock(false, true) == UpdateChecker.State.InstallBlock.NONE,
                 "stopping tracking cannot launch an old completion");
         require(flow.beginDownload(now), "explicit retry allowed");
-        flow.finishDownload(true);
+        UpdateChecker.State.DownloadTicket next=flow.downloadTicket();require(next!=previous&&flow.downloadPercent()==0,"fresh progress identity");
+        require(!flow.reportProgress(previous,bytes.length),"stale job cannot update current progress");flow.finishDownload(previous,true);
+        require(flow.busy()&&flow.takeCompletion()==UpdateChecker.State.Completion.NONE,"stale completion cannot finish new job");
+        flow.finishDownload(next,true);
         require(flow.takeCompletion() == UpdateChecker.State.Completion.READY
                 && UpdateChecker.State.installBlock(false, false) == UpdateChecker.State.InstallBlock.PERMISSION
                 && flow.takeCompletion() == UpdateChecker.State.Completion.NONE, "revoked install permission is not a deferred launch");

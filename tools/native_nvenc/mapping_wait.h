@@ -35,19 +35,26 @@ inline bool RetireOwnedClaim(State* s,uint64_t generation,uint32_t producerPid,L
 }
 // Returns with one validated, unclaimed READY generation mapped. No claim, GPU
 // setup or network action occurs here. Check cancellation on every retry.
-template<class CancelCheck,class WaitNote>
+template<class Clock=std::chrono::steady_clock,class CancelCheck,class WaitNote>
 void WaitReadyMapping(MappingView& view,const wchar_t* name,std::chrono::milliseconds timeout,CancelCheck&& cancel,WaitNote&& note){
-    using Clock=std::chrono::steady_clock;
     const auto deadline=Clock::now()+timeout;bool announced=false;std::string reason="absent";
+    view.Close();
+    const auto checkTime=[&]{
+        const auto now=Clock::now();
+        if(now>=deadline)throw std::runtime_error("GPU mapping not READY after startup wait: "+reason);
+        return now;
+    };
     for(;;){
+        checkTime();
         cancel();
-        view.Close();
-        view.handle=OpenFileMappingW(FILE_MAP_READ|FILE_MAP_WRITE,FALSE,name);
-        if(!view.handle){const DWORD error=GetLastError();if(error!=ERROR_FILE_NOT_FOUND)throw std::runtime_error("open GPU mapping failed Win32="+std::to_string(error));reason="absent";}
+        checkTime();
+        MappingView candidate;
+        candidate.handle=OpenFileMappingW(FILE_MAP_READ|FILE_MAP_WRITE,FALSE,name);
+        if(!candidate.handle){const DWORD error=GetLastError();if(error!=ERROR_FILE_NOT_FOUND)throw std::runtime_error("open GPU mapping failed Win32="+std::to_string(error));reason="absent";}
         else{
-            view.state=static_cast<State*>(MapViewOfFile(view.handle,FILE_MAP_READ|FILE_MAP_WRITE,0,0,sizeof(State)));
-            if(!view.state)throw std::runtime_error("incompatible GPU mapping size/access");
-            State* s=view.state;const LONG status=Load32(&s->status);const LONG owner=Load32(&s->consumerPid);
+            candidate.state=static_cast<State*>(MapViewOfFile(candidate.handle,FILE_MAP_READ|FILE_MAP_WRITE,0,0,sizeof(State)));
+            if(!candidate.state)throw std::runtime_error("incompatible GPU mapping size/access");
+            State* s=candidate.state;const LONG status=Load32(&s->status);const LONG owner=Load32(&s->consumerPid);
             // An owner is never reusable within its generation. STOPPED and
             // owner-with-zero-heartbeat are nonclaimable transitions (including
             // the tiny initial claim/heartbeat gap). Drop the mapping view and
@@ -62,17 +69,32 @@ void WaitReadyMapping(MappingView& view,const wchar_t* name,std::chrono::millise
             }else if(status==kReady){
                 if(!ValidAbi(s))throw std::runtime_error("invalid GPU state ABI/generation");
                 if(!FreshHeartbeat(s))reason="READY heartbeat stale";
-                else if(Load32(&s->status)==kReady&&Load32(&s->consumerPid)==0)return;
-                else if(Load32(&s->consumerPid)!=0&&Load64(&s->consumerHeartbeatMs)!=0)
-                    throw std::runtime_error("GPU mapping reader claimed during startup");
-                else reason="READY changed during startup";
+                else{
+                    // Cancellation and power checks can yield. Keep the candidate
+                    // private until the same unclaimed generation is still READY.
+                    const auto generation=s->generation;
+                    const auto producer=s->producerPid;
+                    checkTime();
+                    cancel();
+                    checkTime();
+                    if(!ValidAbi(s)||s->generation!=generation||s->producerPid!=producer)
+                        throw std::runtime_error("GPU mapping identity changed during startup");
+                    if(FreshHeartbeat(s)&&Load32(&s->status)==kReady&&Load32(&s->consumerPid)==0){
+                        checkTime();
+                        candidate.Transfer(view.handle,view.state);
+                        return;
+                    }
+                    if(Load32(&s->consumerPid)!=0&&Load64(&s->consumerHeartbeatMs)!=0)
+                        throw std::runtime_error("GPU mapping reader claimed during startup");
+                    reason="READY changed during startup";
+                }
             }else if(status==kInitializing)reason="initializing";
             else reason="ACTIVE without reader (transitioning)";
         }
-        view.Close(); // let producer recreate after a stopped/raw-reader grace interval
-        const auto now=Clock::now();if(now>=deadline)throw std::runtime_error("GPU mapping not READY after startup wait: "+reason);
+        candidate.Close(); // let producer recreate before reporting or sleeping
+        checkTime();
         if(!announced){note(reason);announced=true;}
-        const auto remainingMs = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now);
+        const auto remainingMs = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - checkTime());
         std::this_thread::sleep_for(remainingMs < std::chrono::milliseconds(1)
             ? std::chrono::milliseconds(1)
             : std::min(std::chrono::milliseconds(50), remainingMs));

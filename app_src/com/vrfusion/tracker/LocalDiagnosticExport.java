@@ -69,6 +69,17 @@ final class LocalDiagnosticExport {
                 ",\"gyro_rms_urad_s\":"+Math.round(r.gyroRms*1_000_000)+
                 ",\"accel_rms_mm_s2\":"+Math.round(r.accelRms*1000)+"}";
     }
+    /** Only aggregate magnetic magnitude and reported sensor accuracy; no heading,
+     * raw axes, location, calibration or proof of interference. */
+    static String magnetic(MagneticFieldProbe.Reading r){
+        if(r==null||r.state!=MagneticFieldProbe.State.MEASURED||r.samples<MagneticFieldProbe.MIN_SAMPLES||
+                r.samples>MagneticFieldProbe.MAX_SAMPLES||r.spanNs<MagneticFieldProbe.MIN_SPAN||r.spanNs>=MagneticFieldProbe.DURATION||
+                !bounded(r.mean,0,2000)||r.mean==0||!bounded(r.spread,0,2000)||r.lowestAccuracy<1||r.lowestAccuracy>3)return null;
+        return PREFIX+"\"kind\":\"magnetic_magnitude_observation\",\"sample_count\":"+r.samples+
+                ",\"span_ms\":"+Math.round(r.spanNs/1_000_000.0)+
+                ",\"mean_nt\":"+Math.round(r.mean*1000)+",\"spread_nt\":"+Math.round(r.spread*1000)+
+                ",\"lowest_accuracy\":"+r.lowestAccuracy+"}";
+    }
     static TimedReceipt gyroRestReceipt(GyroRestDiagnostic.Result r,long at){return new TimedReceipt(gyroRest(r),at);}
     static TimedReceipt timelineReceipt(FrameTimelineSample.Result r,long at){return new TimedReceipt(timeline(r),at);}
     static TimedReceipt vsyncReceipt(VsyncCallbackSample.Result r,long at){return new TimedReceipt(vsync(r),at);}

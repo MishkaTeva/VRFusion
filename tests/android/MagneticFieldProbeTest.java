@@ -7,10 +7,10 @@ public final class MagneticFieldProbeTest {
         long now=1000*MS; boolean eligible=true,registerOk=true,scheduleOk=true,unregisterThrows;
         int registrations,retirements,cancels;
         MagneticFieldProbe.Listener listener;
-        Runnable task,duringRegister,duringUnregister;
+        Runnable task,duringRegister,duringUnregister,duringScope;
         final MagneticFieldProbe probe=new MagneticFieldProbe(this,this,this);
         public long nowNs(){return now;}
-        public boolean current(){return eligible;}
+        public boolean current(){if(duringScope!=null)duringScope.run();return eligible;}
         public boolean register(MagneticFieldProbe.Listener l){registrations++;listener=l;if(duringRegister!=null)duringRegister.run();return registerOk;}
         public void unregister(MagneticFieldProbe.Listener l){check(l==listener);retirements++;if(duringUnregister!=null)duringUnregister.run();if(unregisterThrows)throw new IllegalStateException();}
         public boolean schedule(Runnable r,long delay){check(delay>0&&delay<=MagneticFieldProbe.DURATION);task=r;return scheduleOk;}
@@ -20,7 +20,31 @@ public final class MagneticFieldProbeTest {
         void measure(){for(int i=0;i<16;i++)sample(i%2==0?30:50,i==7?1:3);}
         void unknown(){check(probe.reading().state==MagneticFieldProbe.State.UNKNOWN);}
     }
+    static MagneticFieldProbe.Reading measuredFixture(){Fixture f=new Fixture();f.start();f.measure();return f.probe.takeExportReading();}
+    private static void exportLifetime(){
+        Fixture live=new Fixture();live.start();check(!live.probe.exportReady()&&live.probe.takeExportReading()==null);
+        live.measure();long finished=live.now;check(live.probe.exportReady());
+        live.now=finished+MagneticFieldProbe.EXPORT_TTL_NS-1;check(live.probe.exportReady());
+        MagneticFieldProbe.Reading taken=live.probe.takeExportReading();check(taken!=null&&taken.spanNs==1500*MS);
+        check(!live.probe.exportReady()&&live.probe.takeExportReading()==null&&live.probe.reading().state==MagneticFieldProbe.State.MEASURED);
+        Fixture stale=new Fixture();stale.start();stale.measure();stale.now+=MagneticFieldProbe.EXPORT_TTL_NS;
+        check(stale.probe.reading().state==MagneticFieldProbe.State.MEASURED&&!stale.probe.exportReady());
+        stale.now--;check(stale.probe.takeExportReading()==null);
+        Fixture rollback=new Fixture();rollback.start();rollback.measure();rollback.now++;check(rollback.probe.exportReady());rollback.now--;
+        check(!rollback.probe.exportReady());rollback.now++;check(rollback.probe.takeExportReading()==null);
+        Fixture scope=new Fixture();scope.start();scope.measure();scope.eligible=false;check(!scope.probe.exportReady());scope.eligible=true;
+        check(scope.probe.takeExportReading()==null);scope.start();scope.measure();check(scope.probe.exportReady());scope.probe.cancel();check(scope.probe.takeExportReading()==null);
+        Fixture slowCleanup=new Fixture();slowCleanup.start();slowCleanup.duringUnregister=()->slowCleanup.now+=MagneticFieldProbe.EXPORT_TTL_NS;
+        slowCleanup.measure();check(!slowCleanup.probe.exportReady()&&slowCleanup.probe.takeExportReading()==null);
+        Fixture boundary=new Fixture();boundary.start();boundary.measure();long ended=boundary.now;
+        boundary.now=ended+MagneticFieldProbe.EXPORT_TTL_NS-1;check(boundary.probe.exportReady());
+        boundary.duringScope=()->boundary.now++;check(boundary.probe.takeExportReading()==null);
+        boundary.duringScope=null;boundary.now--;check(!boundary.probe.exportReady());
+        Fixture reentrant=new Fixture();reentrant.start();reentrant.measure();reentrant.duringScope=reentrant.probe::cancel;
+        check(reentrant.probe.takeExportReading()==null);reentrant.duringScope=null;check(!reentrant.probe.exportReady());
+    }
     public static void main(String[] args){
+        exportLifetime();
         Fixture f=new Fixture();f.start();
         f.listener.sample(f.now-1,3,2000,0,0); // cached before consent
         check(f.probe.reading().state==MagneticFieldProbe.State.COLLECTING);
