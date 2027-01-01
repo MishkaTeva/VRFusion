@@ -48,13 +48,18 @@ impl Q{
 }
 #[derive(Clone,Copy,Debug)]
 pub(crate) struct Sample{pub orientation:Q,pub speed:f64,pub at_us:u64}
+// Local display state only: Ready means the existing quiet ramp has
+// settled, not that physical stabilization or a compositor is verified.
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+pub(crate) enum Activity{#[default]Acquiring,Following,Ready,Retired}
 #[derive(Default)]
-pub(crate) struct Filter{raw:Option<Q>,low:Option<Q>,at:u64,quiet:u64,last_now:u64,fault:bool}
+pub(crate) struct Filter{raw:Option<Q>,low:Option<Q>,at:u64,quiet:u64,last_now:u64,fault:bool,activity:Activity}
 fn smooth(x:f64)->f64{let c=x.clamp(0.,1.);c*c*(3.-2.*c)}
 impl Filter{
     pub(crate) fn reset_window(&mut self){if !self.fault{*self=Self::default();}}
     pub(crate) fn retired(&self)->bool{self.fault}
-    pub(crate) fn retire(&mut self){self.fault=true;self.raw=None;self.low=None;}
+    pub(crate) fn activity(&self)->Activity{self.activity}
+    pub(crate) fn retire(&mut self){self.fault=true;self.raw=None;self.low=None;self.activity=Activity::Retired;}
     fn fail(&mut self)->Option<Q>{self.retire();None}
     // Timestamps are local monotonic query-completion observations, not
     // sensor capture or compositor timestamps. Missing/stale/gapped samples
@@ -74,13 +79,22 @@ impl Filter{
         let speed=(raw.distance(q)/seconds).max(s.speed);let excursion=low.distance(q);
         self.raw=Some(q);self.at=s.at_us;
         if !speed.is_finite()||!excursion.is_finite()||speed>=DELIBERATE||excursion>=MAX{
-            self.low=Some(q);self.quiet=s.at_us;return None;
+            self.low=Some(q);self.quiet=s.at_us;self.activity=Activity::Following;return None;
         }
         let Some(filtered)=low.blend(q,-(-2.*PI*1.5*seconds).exp_m1()) else{return self.fail()};
         self.low=Some(filtered);let error=q.distance(filtered);
-        if !error.is_finite()||error>=MAX{self.low=Some(q);self.quiet=s.at_us;return None;}
+        if !error.is_finite()||error>=MAX{self.low=Some(q);self.quiet=s.at_us;self.activity=Activity::Following;return None;}
         let elapsed=s.at_us.saturating_sub(self.quiet);
         let ramp=smooth(elapsed.saturating_sub(100_000) as f64/150_000.);
+        // Show only a state supported by the same validated samples used
+        // for the original filter. A quiet zero-error sample is healthy.
+        self.activity=if speed>=QUIET||excursion>=FADE{
+            Activity::Following
+        }else if elapsed<250_000{
+            Activity::Acquiring
+        }else{
+            Activity::Ready
+        };
         let attenuation=(1.-smooth((speed-QUIET)/(DELIBERATE-QUIET)))*(1.-smooth((excursion-FADE)/(MAX-FADE)))*ramp;
         if attenuation<=0.||error<1e-12{return None;}
         let Some(delta)=q.blend(filtered,attenuation).and_then(|v|q.inverse().compose(v)) else{return self.fail()};
@@ -116,6 +130,29 @@ pub(crate) fn panel_matrix(correction:Option<Q>)->[[f32;4];3]{
     }
     #[test]fn strict_fault_no_resurrection(){let mut f=Filter::default();assert!(f.update(sample(0.,0.,1),1).is_none());assert!(f.update(sample(0.,0.,50_002),50_002).is_none()&&f.retired());f.reset_window();assert!(f.retired());assert!(f.update(sample(0.,0.,50_003),50_003).is_none());
         let mut f=Filter::default();assert!(f.update(sample(0.,0.,1),100_001).is_none()&&f.retired());let mut f=Filter::default();assert!(f.update(None,2).is_none()&&f.retired());}
+    #[test]fn display_activity_tracks_warmup_motion_reacquisition_and_fault(){
+        let mut f=Filter::default();
+        assert_eq!(f.activity(),Activity::Acquiring);
+        let mut at=1;
+        assert!(f.update(sample(0.,0.,at),at).is_none());
+        for _ in 0..7{
+            at+=33_000;assert!(f.update(sample(0.,0.,at),at).is_none());
+            assert_eq!(f.activity(),Activity::Acquiring);
+        }
+        at+=33_000;assert!(f.update(sample(0.,0.,at),at).is_none());
+        assert_eq!(f.activity(),Activity::Ready); // settled, exact identity needs no delta
+        at+=33_000;assert!(f.update(sample(0.1,0.2,at),at).is_none());
+        assert_eq!(f.activity(),Activity::Following);assert!(!f.retired());
+        for _ in 0..7{
+            at+=33_000;assert!(f.update(sample(0.1,0.,at),at).is_none());
+            assert_eq!(f.activity(),Activity::Acquiring);
+        }
+        at+=33_000;assert!(f.update(sample(0.1,0.,at),at).is_none());
+        assert_eq!(f.activity(),Activity::Ready);
+        f.reset_window();assert_eq!(f.activity(),Activity::Acquiring);
+        assert!(f.update(None,at+1).is_none());assert_eq!(f.activity(),Activity::Retired);
+        f.reset_window();assert_eq!(f.activity(),Activity::Retired);
+    }
     #[test]fn exact_matrix_basis_and_rejections(){let q=yaw(MAX*0.5);let m=panel_matrix(Some(q));let round=Q::from_matrix(m).unwrap();assert!(round.distance(q)<1e-6);assert!((m[0][3] as f64+1.10*(MAX*0.5).sin()).abs()<1e-7);
         let a=panel_matrix(None);assert_eq!(a,[[1.,0.,0.,0.],[0.,1.,0.,0.],[0.,0.,1.,-1.10]]);
         let mut bad=a;bad[0][0]=-1.;assert!(Q::from_matrix(bad).is_none());bad=a;bad[0][1]=0.1;assert!(Q::from_matrix(bad).is_none());bad=a;bad[1][3]=f32::NAN;assert!(Q::from_matrix(bad).is_none());}

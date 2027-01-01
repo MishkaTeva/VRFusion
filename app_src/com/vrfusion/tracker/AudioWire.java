@@ -95,6 +95,31 @@ final class AudioWire {
         boolean active(long now) { return enabled && lastWrite>=0 && now>=lastWrite && now-lastWrite<MAX_AGE_MS; }
         long remaining(long now) { return active(now) ? MAX_AGE_MS-(now-lastWrite) : Long.MAX_VALUE; }
     }
+    /** Recent authorized capture receipt, not a desired-state indicator or
+     * proof that the remote PC has received or rendered the PCM. Connection
+     * monitor serializes publication, revocation and visibility. */
+    static final class MicFreshness {
+        static final long MAX_AGE_MS=350;
+        private long stamp,screenEpoch=-1,lastQueued=-1;
+        private int channels;
+        void queued(long intent,long approval,int actual,long now) {
+            if((intent&1L)==0||approval<0||(actual!=1&&actual!=2)||now<0
+                    ||(lastQueued>=0&&now<lastQueued)){
+                failed();return;
+            }
+            stamp=intent;screenEpoch=approval;channels=actual;lastQueued=now;
+        }
+        void failed(){channels=0;screenEpoch=lastQueued=-1;}
+        int visible(long intent,long approval,long controlAt,long now,boolean eligible){
+            return eligible&&(intent&1L)!=0&&stamp==intent&&approval==screenEpoch
+                    &&screenEpoch>=0&&lastQueued>=0&&now>=lastQueued
+                    &&now-lastQueued<MAX_AGE_MS&&PlaybackFadeIn.controlFresh(controlAt,now)?channels:0;
+        }
+        long remaining(long intent,long approval,long controlAt,long now,boolean eligible){
+            return visible(intent,approval,controlAt,now,eligible)!=0
+                    ?Math.min(MAX_AGE_MS-(now-lastQueued),PlaybackFadeIn.controlRemaining(controlAt,now)):Long.MAX_VALUE;
+        }
+    }
     /** Process-local playback resource ownership. Socket close is not native
      * release proof. Only the exact allocating worker can retire its lease;
      * no native audio operation runs while the ownership monitor is held. */

@@ -73,7 +73,11 @@ final class AudioDuplex implements AutoCloseable {
                 ?sample.result(SystemClock.elapsedRealtime()):null;}}
         void cancel(){synchronized(owner){if(owner.playbackDiagnostic==this)owner.retireDiagnostic();else sample.retire();}}
     }
-    int micChannels(){Connection c=current;return fresh()&&c!=null&&!c.closed&&c.screenMicAllowed()?c.micChannels:0;}
+    int micChannels(){
+        Connection c=current;if(!fresh()||c==null)return 0;
+        int channels=c.visibleMic();
+        return fresh()&&current==c&&!c.closed?channels:0;
+    }
     boolean ready(){return ready&&fresh();}
     void start(){new Thread(this::listen,"VRFusion-AudioListener").start();}
     private void listen(){
@@ -130,6 +134,7 @@ final class AudioDuplex implements AutoCloseable {
         private volatile long screenMicApproval; // epoch 0 is only the first interactive service lifetime
         final AudioWire.ControlState control=new AudioWire.ControlState();
         final AudioWire.PlaybackFreshness playbackProof=new AudioWire.PlaybackFreshness();
+        final AudioWire.MicFreshness micProof=new AudioWire.MicFreshness();
         private Object playbackMuteProofEpoch;
         private PlaybackDiagnostic playbackDiagnostic;
         int lastStatus=-1,lastChannels=-1, nextPlaybackSequence;
@@ -240,7 +245,7 @@ final class AudioDuplex implements AutoCloseable {
             playWanted=control.playback;micIntent.setWanted(control.microphone);
             playbackProof.control(playWanted&&!closed);
             if(!playWanted)playback.clear();
-            if(!micIntent.wanted()){mic.clear();micChannels=0;}
+            if(!micIntent.wanted()){mic.clear();micChannels=0;micProof.failed();}
             if(changed)notifyAll();
         }
         private synchronized PlaybackDiagnostic beginPlaybackDiagnostic(){
@@ -302,8 +307,15 @@ final class AudioDuplex implements AutoCloseable {
             return PlaybackFadeIn.controlFresh(controlAt,SystemClock.elapsedRealtime()) &&
                     !closed && fresh() && screenMicAllowed() && micIntent.current(intent);
         }
+        private boolean micStatusEligible(){return current==this&&!closed&&fresh()&&screenMicAllowed();}
+        private synchronized int visibleMic(){return visibleMic(SystemClock.elapsedRealtime());}
+        private synchronized int visibleMic(long now){
+            return micProof.visible(micIntent.stamp(),screenMicApproval,lastControlAt,now,micStatusEligible());
+        }
         private synchronized void statusMic(int channels){
-            int actual=micIntent.wanted()&&!closed&&screenMicAllowed()?channels:0;if(actual!=micChannels){micChannels=actual;notifyAll();}
+            int actual=micIntent.wanted()&&!closed&&screenMicAllowed()?channels:0;
+            if(actual==0)micProof.failed();
+            if(actual!=micChannels){micChannels=actual;notifyAll();}
         }
         private void writeLoop(){
             try{
@@ -311,13 +323,19 @@ final class AudioDuplex implements AutoCloseable {
                     AudioWire.Packet packet;
                     long intent;
                     synchronized(this){
-                        int visibleMic=screenMicAllowed()?micChannels:0;
+                        int visibleMic=visibleMic(SystemClock.elapsedRealtime());
                         int flags=(isPlaybackActive()?1:0)|(visibleMic>0?2:0);
                         while(!closed&&fresh()&&mic.isEmpty()&&flags==lastStatus&&visibleMic==lastChannels&&SystemClock.elapsedRealtime()-lastStatusAt<800){
                             long now=SystemClock.elapsedRealtime();
                             long delay=Math.min(800-(now-lastStatusAt),playbackProof.remaining(now));
                             if((flags&AudioWire.PLAY_MASK)!=0)delay=Math.min(delay,PlaybackFadeIn.controlRemaining(lastControlAt,now));
-                            wait(Math.max(1,delay));visibleMic=screenMicAllowed()?micChannels:0;flags=(isPlaybackActive()?1:0)|(visibleMic>0?2:0);
+                            if(visibleMic>0)delay=Math.min(delay,micProof.remaining(micIntent.stamp(),screenMicApproval,lastControlAt,now,micStatusEligible()));
+                            // A proof can expire between the snapshot above and
+                            // this wait calculation. Recheck instead of sleeping
+                            // for the periodic status interval in that case.
+                            int currentMic=visibleMic(now);
+                            if(currentMic!=visibleMic){visibleMic=currentMic;flags=(isPlaybackActive()?1:0)|(visibleMic>0?2:0);continue;}
+                            wait(Math.max(1,delay));visibleMic=visibleMic(SystemClock.elapsedRealtime());flags=(isPlaybackActive()?1:0)|(visibleMic>0?2:0);
                         }
                         if(closed||!fresh())return;
                         if(flags!=lastStatus||visibleMic!=lastChannels||SystemClock.elapsedRealtime()-lastStatusAt>=800){
@@ -623,6 +641,9 @@ final class AudioDuplex implements AutoCloseable {
                             if(captureAllowed(intent)&&fillDeadline.fresh(SystemClock.elapsedRealtime())){
                                 AudioWire.Packet dropped=offerLatest(mic,fillDeadline.stamp(new AudioWire.Packet(AudioWire.MIC,channels,AudioWire.MAX_FRAMES,0,buffer)),2);
                                 if(dropped!=null)recycleMicBuffer(dropped.data);
+                                long receiptAt=SystemClock.elapsedRealtime();
+                                if(captureAllowed(intent)&&fillDeadline.fresh(receiptAt))
+                                    micProof.queued(intent,screenMicApproval,channels,receiptAt);
                                 statusMic(channels);
                                 notifyAll();
                                 queued=true;
@@ -640,7 +661,7 @@ final class AudioDuplex implements AutoCloseable {
             }catch(Exception e){if(!closed)Log.w(TAG,"Mic unavailable",e);}
             finally{releaseRecord(record);statusMic(0);if(foreground)service.finishAudioMic(AudioDuplex.this);if(captureOwned)CAPTURE_OWNED.set(false);}
         }
-        @Override public synchronized void close(){retireDiagnostic();closed=true;playWanted=false;micIntent.setWanted(false);playbackProof.control(false);micChannels=0;playback.clear();mic.clear();notifyAll();try{peer.close();}catch(IOException ignored){}}
+        @Override public synchronized void close(){retireDiagnostic();closed=true;playWanted=false;micIntent.setWanted(false);playbackProof.control(false);micChannels=0;micProof.failed();playback.clear();mic.clear();notifyAll();try{peer.close();}catch(IOException ignored){}}
         void awaitWorkers(){
             boolean interrupted=Thread.interrupted();
             try {

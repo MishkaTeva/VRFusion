@@ -4,6 +4,7 @@
 #include <chrono>
 #include <type_traits>
 #include <deque>
+#include <optional>
 #include <utility>
 #include <cstddef>
 #include <cstdint>
@@ -106,6 +107,18 @@ public:
     }
     bool empty()const{return q_.empty();}
     size_t pending_frames()const{return bytes_/stereo_frame_bytes;}
+    // A non-owning front reservation, valid until the caller mutates this
+    // single-threaded queue. Preparing wire bytes does not consume PCM.
+    struct Front {
+        const uint8_t* data;
+        size_t bytes;
+        std::chrono::steady_clock::time_point queued;
+    };
+    std::optional<Front> front()const noexcept{
+        if(q_.empty())return std::nullopt;
+        const auto& entry=q_.front();
+        return Front{entry.bytes.data()+offset_,entry.bytes.size()-offset_,entry.queued};
+    }
     void clear(){
         detail::add_frames(totals_.cleared,pending_frames(),totals_.exact);
         q_.clear();offset_=0;bytes_=0;
@@ -193,14 +206,76 @@ class Sequence{
 public:
     void accept(uint32_t value){if(value!=next_)throw std::runtime_error("non-contiguous PCM sequence");++next_;}
     uint32_t take(){return next_++;}
+    uint32_t next()const noexcept{return next_;}
 };
-// Called only when the previous pending wire packet is completely sent.
-// Dropped/cleared queue entries never consume a sequence number.
-inline Bytes take_playback_packet(Queue& queue, Sequence& outgoing, uint16_t& frames,std::chrono::steady_clock::time_point now){
-    queue.discard_expired(now);
-    Bytes samples=queue.pop();
-    frames=static_cast<uint16_t>(samples.size()/stereo_frame_bytes);
-    if(samples.empty())return {};
-    return packet({Kind::Playback,2,frames,outgoing.take()},samples.data());
+
+// Existing 500ms continuation budget applies only to a committed wire
+// packet (or CONTROL). It must never be extended by a retry or clock reset.
+inline bool pending_wire_fresh(std::chrono::steady_clock::time_point started,
+                               std::chrono::steady_clock::time_point now)noexcept{
+    using Duration=std::chrono::steady_clock::duration;
+    using Unsigned=std::make_unsigned_t<Duration::rep>;
+    if(now<started)return false;
+    const auto age=static_cast<Unsigned>(now.time_since_epoch().count())-
+                   static_cast<Unsigned>(started.time_since_epoch().count());
+    const auto limit=static_cast<Unsigned>(std::chrono::duration_cast<Duration>(std::chrono::milliseconds(500)).count());
+    return age<=limit;
+}
+struct FirstPlaybackWrite {
+    enum class State { Empty, WouldBlock, ControlDue, Complete, Partial, Retired };
+    State state=State::Empty;
+    // Only Partial carries already-serialized bytes which must be continued
+    // exactly, never re-created or skipped. sent is actual accepted bytes.
+    Bytes wire{};
+    size_t sent=0;
+    uint16_t frames=0;
+    std::chrono::steady_clock::time_point admitted{};
+};
+
+// Called only when there is no committed pending wire packet. Clock
+// returns nullopt on owner retirement, otherwise the admission time.
+// The CONTROL predicate is checked again after serialization. Writer accepts
+// a prefix or returns zero for WouldBlock; it must not mutate the queue or
+// sequence. On zero progress
+// the head remains an ordinary queue entry (age/overflow accounting intact),
+// so a later CONTROL or a fresher PCM packet can preempt this reservation.
+template<class CurrentClock,class ControlDue,class Writer>
+FirstPlaybackWrite write_first_playback(Queue& queue,Sequence& outgoing,CurrentClock&& current_clock,ControlDue&& control_due,Writer&& writer){
+    const auto now=current_clock();
+    if(!now)return {FirstPlaybackWrite::State::Retired};
+    queue.discard_expired(*now);
+    if(control_due(*now))return {FirstPlaybackWrite::State::ControlDue};
+    const auto front=queue.front();
+    if(!front)return {};
+    const auto frames=static_cast<uint16_t>(front->bytes/stereo_frame_bytes);
+    const auto number=outgoing.next();
+    Bytes wire=packet({Kind::Playback,2,frames,number},front->data);
+    // Serialization and a clock/owner check can consume the local age
+    // budget. Until the first accepted TCP byte it is safe to discard.
+    const auto admitted=current_clock();
+    if(!admitted)return {FirstPlaybackWrite::State::Retired};
+    if(*admitted<*now)throw std::runtime_error("audio admission clock regressed");
+    if(!local_audio_fresh(front->queued,*admitted)){
+        queue.discard_expired(*admitted);
+        return {};
+    }
+    if(control_due(*admitted))return {FirstPlaybackWrite::State::ControlDue};
+    const size_t sent=writer(wire.data(),wire.size());
+    if(!sent){
+        // Even a zero-progress vendor call can resume late. Remove only
+        // actually expired queued PCM, without consuming its wire sequence.
+        const auto after=current_clock();
+        if(!after)return {FirstPlaybackWrite::State::Retired};
+        if(*after<*admitted)throw std::runtime_error("audio admission clock regressed");
+        queue.discard_expired(*after);
+        return {FirstPlaybackWrite::State::WouldBlock};
+    }
+    if(sent>wire.size())throw std::runtime_error("invalid PCM write progress");
+    // Sequence/ledger commit only after TCP accepted at least one byte.
+    // Already-entered bytes cannot be recalled, even if a later deadline
+    // expires. The bridge owns this exact serialized suffix from here on.
+    (void)queue.pop();outgoing.accept(number);
+    if(sent==wire.size())return {FirstPlaybackWrite::State::Complete,{},sent,frames,*admitted};
+    return {FirstPlaybackWrite::State::Partial,std::move(wire),sent,frames,*admitted};
 }
 }

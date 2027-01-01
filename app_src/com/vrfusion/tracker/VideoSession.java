@@ -172,33 +172,58 @@ abstract class VideoSession {
         return Math.max(DIRECT_NORMAL_INPUT_NS, DIRECT_STARTUP_INPUT_NS - elapsed);
     }
 
-    /** Retain the same NAL during direct input admission. Poll and drain under
-     * one monotonic budget, checking cancellation between native calls. Keep
-     * the two-poll steady-state cap and the longer bounded startup allowance.
-     * A native call already entered cannot be preempted; an index returned at
-     * or after the deadline is NOT admitted. The owning decoder must retire
-     * the peer and close its codec to release any such held input. */
-    static int awaitStartupInput(long budget, java.util.function.LongToIntFunction dequeue,
-                                 Runnable drain, java.util.function.BooleanSupplier stopped,
-                                 java.util.function.LongSupplier clock) {
-        long started = clock.getAsLong();
-        budget = Math.min(DIRECT_STARTUP_INPUT_NS, budget);
-        int maxPolls = budget > DIRECT_NORMAL_INPUT_NS ? 32 : 2;
-        for (int attempt=0; attempt<maxPolls && !stopped.getAsBoolean(); attempt++) {
-            long elapsed=clock.getAsLong()-started;
-            if (elapsed<0 || elapsed>=budget) break;
-            long remainingUs=(budget-elapsed)/1000L;
-            if (remainingUs<=0) break;
-            int index=dequeue.applyAsInt(Math.min(10_000L,remainingUs));
-            if (stopped.getAsBoolean()) break;
-            // A successful dequeue is not evidence that the vendor respected
-            // its timeout. Recheck even if a real input buffer is now held.
-            elapsed=clock.getAsLong()-started;
-            if (elapsed<0 || elapsed>=budget) break;
-            if (index>=0) return index;
-            if (attempt+1<maxPolls) drain.run();
+    /** Native dequeue succeeded too late, or Stop revoked a held input.
+     * Complete-AU recovery must flush this buffer rather than queue it. */
+    static final int INPUT_HELD_REJECTED = -2;
+    interface InputPoll { int dequeue(long timeoutUs, boolean retry); }
+    /** Codec-thread-local receipt, reused by complete-AU callers. */
+    static final class InputReceipt {
+        private long observedAt;
+        long observedAt(){return observedAt;}
+    }
+    static boolean inputBudgetCurrent(long started,long lastObserved,long now,long budget) {
+        long elapsed=now-started;
+        return now>=lastObserved&&elapsed>=0&&elapsed<budget;
+    }
+
+    /** One monotonic budget spans both native input waits and the intervening
+     * output drain. Keep the 2-poll steady-state and 32-poll startup caps.
+     * A native call already entered cannot be preempted. Report a late held
+     * buffer separately so the caller can release it by its own recovery policy. */
+    static int awaitInputAdmission(long started,long budget,InputPoll poll,
+                                   Runnable drain,java.util.function.BooleanSupplier stopped,
+                                   java.util.function.LongSupplier clock,InputReceipt receipt) {
+        if(receipt!=null)receipt.observedAt=started;
+        budget=Math.min(DIRECT_STARTUP_INPUT_NS,budget);
+        int maxPolls=budget>DIRECT_NORMAL_INPUT_NS?32:2;
+        long high=started;
+        for(int attempt=0;attempt<maxPolls&&!stopped.getAsBoolean();attempt++) {
+            long now=clock.getAsLong();
+            if(!inputBudgetCurrent(started,high,now,budget))break;
+            high=now;
+            long remainingUs=(budget-(now-started))/1000L;
+            if(remainingUs<=0||stopped.getAsBoolean())break;
+            int index=poll.dequeue(Math.min(10_000L,remainingUs),attempt>0);
+            // Index ownership remains real even if a vendor returned after
+            // its timeout (or Stop won during the syscall).
+            if(stopped.getAsBoolean())return index>=0?INPUT_HELD_REJECTED:-1;
+            now=clock.getAsLong();
+            if(!inputBudgetCurrent(started,high,now,budget))return index>=0?INPUT_HELD_REJECTED:-1;
+            high=now;
+            if(index>=0){if(receipt!=null)receipt.observedAt=now;return index;}
+            if(attempt+1<maxPolls&&!stopped.getAsBoolean())drain.run();
         }
         return -1;
+    }
+
+    /** Direct per-NAL playback keeps its previous contract: any failed
+     * admission retires the peer/codec, including a late-acquired slot. */
+    static int awaitStartupInput(long budget,java.util.function.LongToIntFunction dequeue,
+                                 Runnable drain,java.util.function.BooleanSupplier stopped,
+                                 java.util.function.LongSupplier clock) {
+        long started=clock.getAsLong();
+        int index=awaitInputAdmission(started,budget,(timeout,retry)->dequeue.applyAsInt(timeout),drain,stopped,clock,null);
+        return index>=0?index:-1;
     }
     /** Poll finished codec outputs four times per refresh, regardless of TCP chunk timing.
      * The floor avoids spinning; unknown display rates use the low-latency default. */

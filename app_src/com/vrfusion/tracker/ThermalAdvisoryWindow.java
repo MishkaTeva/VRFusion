@@ -1,8 +1,9 @@
 package com.vrfusion.tracker;
 
-/** Per-dialog, explicitly sampled numerical thermal advice. No hardware, settings or network access. */
+/** Per-dialog, explicitly sampled numerical or categorical Android thermal advice.
+ * No hardware, settings or network access. */
 final class ThermalAdvisoryWindow {
-    enum Advice { UNKNOWN, WAIT, PENDING, NORMAL, WARM, HOT, CRITICAL, OS_CRITICAL }
+    enum Advice { UNKNOWN, WAIT, PENDING, NORMAL, WARM, HOT, OS_SEVERE, CRITICAL, OS_CRITICAL }
     private final ThermalGovernor governor = new ThermalGovernor();
     private long last = -1L;
     private long lastNow = -1L, lastSampled = -1L;
@@ -52,6 +53,14 @@ final class ThermalAdvisoryWindow {
         // Headroom is already absent on samples that did not acquire the gate.
         final boolean critical = (validH && sample.headroom >= ThermalGovernor.ENTER_CRIT_HEADROOM)
                 || (validT && sample.temperatureTenthsC >= ThermalGovernor.ENTER_CRIT_TEMP_C10);
+        // A genuine OS SEVERE observation must not be hidden by the numeric
+        // sampling cooldown (or contradicted by a previous NORMAL window).
+        // Current numeric critical still outranks this categorical warning;
+        // OS critical and higher were handled before any numeric evidence.
+        if (!critical && sample.thermal == PowerDiagnostics.Thermal.SEVERE) {
+            reset();
+            return Advice.OS_SEVERE;
+        }
         if (!critical && !sample.advisoryFresh) return Advice.WAIT;
         if (last >= 0L) {
             if (at - last > ThermalGovernor.MAX_SAMPLE_GAP_MS) reset();

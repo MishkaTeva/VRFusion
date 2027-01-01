@@ -1358,8 +1358,9 @@ $ErrorActionPreference = 'Stop'
 $tokens = $null; $errors = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($Launcher, [ref]$tokens, [ref]$errors)
 if ($errors.Count) { throw $errors[0] }
-$node = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq 'Find-WirelessDebugService' }, $false)
-. ([scriptblock]::Create($node.Extent.Text))
+foreach ($node in $ast.FindAll({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -in @('Find-WirelessDebugService','Find-ConnectedPhone') }, $false)) {
+    . ([scriptblock]::Create($node.Extent.Text))
+}
 $wanted = 'adb-phone _adb-tls-connect._tcp. 192.0.2.6:38587'
 $other = 'adb-other _adb-tls-connect._tcp. 192.0.2.60:38587'
 $pair = 'adb-phone _adb-tls-pairing._tcp. 192.0.2.6:39999'
@@ -1367,6 +1368,26 @@ $name, $port = Find-WirelessDebugService @($wanted, $other, $pair, $wanted) '192
 if ($name -cne 'adb-phone._adb-tls-connect._tcp' -or $port -ne '192.0.2.6:38587') { throw 'Wrong connection service' }
 if (Find-WirelessDebugService @($wanted, $wanted.Replace('38587', '38588')) '192.0.2.6') { throw 'Ambiguous service selected' }
 if (Find-WirelessDebugService @($pair, $other, $wanted.Replace('38587', '65536')) '192.0.2.6') { throw 'Unusable service selected' }
+# A selected record alone is insufficient if the alias also identifies
+# another usable endpoint. Pairing rows and malformed rows do not count.
+foreach ($aliasConflict in @(
+    $wanted.Replace('192.0.2.6:', '192.0.2.61:'),
+    $wanted.Replace('192.0.2.6:', '[2001:db8::1]:'),
+    $wanted.Replace('adb-phone ', 'adb-phone. ').Replace('192.0.2.6:', '192.0.2.61:'))) {
+    if (Find-WirelessDebugService @($wanted,$aliasConflict) '192.0.2.6') { throw 'Cross-address service alias selected' }
+}
+$invalidOther=$wanted.Replace('192.0.2.6:38587','192.0.2.61:0')
+$invalidIp=$wanted.Replace('192.0.2.6:38587','192.0.2.061:38587')
+$name,$port=Find-WirelessDebugService @($wanted,$invalidOther,$invalidIp,$pair) '192.0.2.6'
+if ($name -cne 'adb-phone._adb-tls-connect._tcp' -or $port -cne '192.0.2.6:38587') { throw 'Invalid alias conflict poisoned the valid record' }
+if (Find-WirelessDebugService @($wanted.Replace('38587','0')) '192.0.2.6') { throw 'Zero service port accepted' }
+if (Find-WirelessDebugService @($wanted.Replace('192.0.2.6:','192.0.2.006:')) '192.0.2.6') { throw 'Noncanonical service IP accepted' }
+$name,$port=Find-WirelessDebugService @($wanted.Replace('38587','65535')) '192.0.2.6'
+if ($port -cne '192.0.2.6:65535') { throw 'Maximum valid port rejected' }
+$valid='192.0.2.6:65535'
+if ((Find-ConnectedPhone @($valid,$valid,'192.0.2.6:0','192.0.2.6:65536','192.0.2.60:5555','adb-phone._adb-tls-connect._tcp') '192.0.2.6') -cne $valid) { throw 'Valid connected endpoint rejected' }
+if (Find-ConnectedPhone @($valid,'192.0.2.6:5555') '192.0.2.6') { throw 'Mixed connected endpoints selected' }
+if (Find-ConnectedPhone @('192.0.2.6:0','192.0.2.6:65536','192.0.2.006:5555') '192.0.2.6') { throw 'Invalid connected endpoint selected' }
 ''', encoding="ascii")
         result = subprocess.run([PWSH, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
                                  str(script), str(self.launcher)], capture_output=True, text=True, timeout=15)

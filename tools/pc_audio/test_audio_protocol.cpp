@@ -167,15 +167,118 @@ static void test_local_queue_age(){
     q.push(Bytes(16*4,3),t+Ms(90));CHECK(q.discard_expired(t+Ms(89))==16&&q.empty());
     q.push(Bytes(7*4,4),t+Ms(100));q.clear();s=q.frame_ledger();
     CHECK(s.exact&&s.accepted==87&&s.consumed==34&&s.expired==46&&s.overflow==0&&s.cleared==7&&s.depth==0);
-    Queue tx;Sequence seq;uint16_t frames=99;
-    tx.push(Bytes(48*4,5),t);CHECK(take_playback_packet(tx,seq,frames,t+Ms(80)).empty()&&frames==0);
-    tx.push(Bytes(24*4,6),t+Ms(80));auto fresh=take_playback_packet(tx,seq,frames,t+Ms(81));
+    Queue tx;Sequence seq;
+    auto now=t+Ms(80);const auto clock=[&]()->std::optional<Clock::time_point>{return now;};
+    const auto not_due=[](Clock::time_point){return false;};
+    Bytes fresh;unsigned writes=0;
+    const auto write=[&](const uint8_t* data,size_t n){++writes;fresh.assign(data,data+n);return n;};
+    tx.push(Bytes(48*4,5),t);
+    CHECK(write_first_playback(tx,seq,clock,not_due,write).state==FirstPlaybackWrite::State::Empty&&writes==0&&seq.next()==0);
+    tx.push(Bytes(24*4,6),t+Ms(80));now=t+Ms(81);
+    CHECK(write_first_playback(tx,seq,clock,not_due,write).state==FirstPlaybackWrite::State::Complete&&writes==1);
     Decoder wire;unsigned seen=0;wire.feed(fresh.data(),fresh.size(),[&](Header h,const uint8_t* payload,size_t n){
         CHECK(h.seq==0&&h.frames==24&&n==24*4&&payload[0]==6);++seen;
     });CHECK(seen==1&&seq.take()==1);
 }
+static void test_playback_first_byte_admission(){
+    using Clock=std::chrono::steady_clock;using Ms=std::chrono::milliseconds;
+    using State=FirstPlaybackWrite::State;
+    const auto t=Clock::time_point{}+Ms(1000);
+    auto now=t;const auto clock=[&]()->std::optional<Clock::time_point>{return now;};
+    const auto not_due=[](Clock::time_point){return false;};
+    unsigned writes=0;Bytes observed;
+    const auto blocked=[&](const uint8_t* data,size_t n)->size_t{
+        ++writes;observed.assign(data,data+n);return 0;
+    };
+    Queue q;Sequence seq;
+    q.push(Bytes(48*4,5),t);
+    now=t+Ms(79);
+    CHECK(write_first_playback(q,seq,clock,not_due,blocked).state==State::WouldBlock);
+    CHECK(writes==1&&decode(observed.data()).seq==0&&seq.next()==0);
+    CHECK(q.pending_frames()==48&&q.frame_ledger().consumed==0&&q.frame_ledger().expired==0);
+    now=t+Ms(80);
+    CHECK(write_first_playback(q,seq,clock,not_due,blocked).state==State::Empty);
+    CHECK(writes==1&&q.empty()&&seq.next()==0&&q.frame_ledger().expired==48&&q.dropped==1);
+    now=t+Ms(81);q.push(Bytes(24*4,6),now);
+    const auto full=[&](const uint8_t* data,size_t n){++writes;observed.assign(data,data+n);return n;};
+    CHECK(write_first_playback(q,seq,clock,not_due,full).state==State::Complete);
+    CHECK(writes==2&&decode(observed.data()).seq==0&&seq.next()==1&&q.empty());
+    const auto ledger=q.frame_ledger();
+    CHECK(ledger.exact&&ledger.accepted==72&&ledger.consumed==24&&ledger.expired==48&&ledger.depth==0);
+
+    // Time consumed after reservation/serialization must be charged before
+    // entering the writer, exactly at the local 80ms boundary.
+    for(const auto end:{79,80,81}){
+        Queue head;Sequence outgoing;head.push(Bytes(12*4,7),t);
+        unsigned ticks=0,attempts=0;
+        const auto advancing=[&]()->std::optional<Clock::time_point>{return t+Ms(ticks++?end:78);};
+        const auto write=[&](const uint8_t*,size_t n){++attempts;return n;};
+        const auto a=write_first_playback(head,outgoing,advancing,not_due,write);
+        CHECK(ticks==2);
+        CHECK((end==79&&a.state==State::Complete&&attempts==1&&outgoing.next()==1&&head.frame_ledger().consumed==12)
+            ||(end>=80&&a.state==State::Empty&&attempts==0&&outgoing.next()==0&&head.frame_ledger().expired==12));
+        CHECK(head.empty());
+    }
+    // A vendor returning zero only after the age fence consumes no sequence.
+    Queue late;Sequence late_seq;late.push(Bytes(8*4,8),t);
+    unsigned clocks=0;
+    const auto late_clock=[&]()->std::optional<Clock::time_point>{return t+Ms(clocks++>=2?80:79);};
+    CHECK(write_first_playback(late,late_seq,late_clock,not_due,blocked).state==State::WouldBlock);
+    CHECK(clocks==3&&late.empty()&&late_seq.next()==0&&late.frame_ledger().expired==8);
+
+    // CONTROL due before the first byte (including while serializing) wins
+    // without popping PCM. The next fresh reservation keeps sequence zero.
+    Queue ctrl;Sequence ctrl_seq;ctrl.push(Bytes(12*4,9),t);
+    const auto due=[&](Clock::time_point at){return at>=t+Ms(70);};
+    unsigned samples=0;const auto crossing=[&]()->std::optional<Clock::time_point>{return t+Ms(samples++?70:69);};
+    const auto prior_writes=writes;
+    CHECK(write_first_playback(ctrl,ctrl_seq,crossing,due,blocked).state==State::ControlDue);
+    CHECK(samples==2&&writes==prior_writes&&ctrl.pending_frames()==12&&ctrl_seq.next()==0);
+    now=t+Ms(71);CHECK(write_first_playback(ctrl,ctrl_seq,clock,due,blocked).state==State::ControlDue);
+    CHECK(writes==prior_writes&&ctrl.pending_frames()==12);
+    CHECK(write_first_playback(ctrl,ctrl_seq,clock,not_due,full).state==State::Complete&&decode(observed.data()).seq==0);
+
+    // An observed owner retirement never enters the native writer.
+    for(unsigned retire_at:{0u,1u}){
+        Queue owned;Sequence owned_seq;owned.push(Bytes(10*4,1),t);
+        unsigned observations=0;
+        const auto retired=[&]()->std::optional<Clock::time_point>{
+            if(observations++==retire_at)return std::nullopt;
+            return t;
+        };
+        const auto before=writes;
+        CHECK(write_first_playback(owned,owned_seq,retired,not_due,full).state==State::Retired);
+        CHECK(writes==before&&owned_seq.next()==0&&owned.pending_frames()==10);
+    }
+
+    // A backwards admission clock or impossible native progress must
+    // fail closed; neither can silently change the queue or wire sequence.
+    Queue invalid;Sequence invalid_seq;invalid.push(Bytes(10*4,2),t);
+    unsigned invalid_ticks=0;
+    const auto rollback=[&]()->std::optional<Clock::time_point>{return t+Ms(invalid_ticks++?1:2);};
+    bool rejected=false;const auto before_bad=writes;
+    try{(void)write_first_playback(invalid,invalid_seq,rollback,not_due,full);}
+    catch(const std::runtime_error&){rejected=true;}
+    CHECK(rejected&&writes==before_bad&&invalid.pending_frames()==10&&invalid_seq.next()==0);
+    rejected=false;now=t;
+    const auto impossible=[](const uint8_t*,size_t n){return n+1;};
+    try{(void)write_first_playback(invalid,invalid_seq,clock,not_due,impossible);}
+    catch(const std::runtime_error&){rejected=true;}
+    CHECK(rejected&&invalid.pending_frames()==10&&invalid_seq.next()==0);
+
+    // Zero-progress never hides the front from the normal overflow ledger.
+    Queue overflow;Sequence overflow_seq;now=t;
+    for(unsigned i=0;i<6;++i)overflow.push(Bytes(max_payload,static_cast<uint8_t>(i)),t);
+    CHECK(write_first_playback(overflow,overflow_seq,clock,not_due,blocked).state==State::WouldBlock);
+    overflow.push(Bytes(max_payload,6),t);
+    CHECK(overflow.frame_ledger().overflow==max_frames&&overflow.frame_ledger().consumed==0);
+    CHECK(write_first_playback(overflow,overflow_seq,clock,not_due,full).state==State::Complete);
+    CHECK(decode(observed.data()).seq==0&&observed[header_bytes]==1);
+    const auto o=overflow.frame_ledger();
+    CHECK(o.exact&&o.accepted==o.consumed+o.overflow+o.expired+o.cleared+o.depth);
+}
 int main(){
-    test_status_freshness();test_local_queue_age();
+    test_status_freshness();test_local_queue_age();test_playback_first_byte_admission();
     test_frame_ledger();
     test_queue_model();
     std::array<uint8_t,max_payload> pcm{};pcm[0]=0x5a;pcm.back()=0x9c;
@@ -209,27 +312,44 @@ int main(){
     q.clear();CHECK(q.empty()&&q.pending_frames()==0);
     for(unsigned i=0;i<7;++i)q.push(Bytes(max_payload,static_cast<uint8_t>(i)));
     const auto droppedFront=q.pop();CHECK(!droppedFront.empty()&&droppedFront.front()==1&&q.pending_frames()==queue_frames-max_frames);
-    // Exercise the same pending-packet factory as the real bridge. Pop seven
-    // queued frames into a six-frame capacity, then clear before building the
-    // next packet. Neither discard nor an empty poll consumes a sequence.
+    // Exercise the same first-byte writer as the real bridge. A partial
+    // header commits the exact serialized suffix; clearing the queue,
+    // a due CONTROL and eventual PCM expiry cannot revoke prior TCP bytes.
+    using Clock=std::chrono::steady_clock;using Ms=std::chrono::milliseconds;
     Queue pending;Sequence outgoing, receiver;Decoder wire;
-    const auto queueNow=std::chrono::steady_clock::time_point{};
+    const auto queueNow=Clock::time_point{};
+    const auto clock=[&]()->std::optional<Clock::time_point>{return queueNow;};
+    const auto not_due=[](Clock::time_point){return false;};
     for(unsigned i=0;i<7;++i)pending.push(Bytes(max_payload,static_cast<uint8_t>(i)),queueNow);
     CHECK(pending.dropped==1&&pending.pending_frames()==queue_frames);
-    uint16_t sending_frames=0;
-    auto first=take_playback_packet(pending,outgoing,sending_frames,queueNow);
-    CHECK(sending_frames==max_frames&&first.size()==header_bytes+max_payload);
-    pending.clear(); // the already-serialized partial send remains authoritative
-    const auto emptyPacket=take_playback_packet(pending,outgoing,sending_frames,queueNow);CHECK(emptyPacket.empty()&&sending_frames==0);
+    Bytes serialized;
+    const auto partial_send=[&](const uint8_t* data,size_t n)->size_t{
+        CHECK(n==header_bytes+max_payload);
+        serialized.assign(data,data+3);return 3;
+    };
+    auto first=write_first_playback(pending,outgoing,clock,not_due,partial_send);
+    CHECK(first.state==FirstPlaybackWrite::State::Partial&&first.frames==max_frames&&first.sent==3&&outgoing.next()==1);
+    CHECK(first.wire.size()==header_bytes+max_payload&&pending.frame_ledger().consumed==max_frames);
+    CHECK(pending_wire_fresh(first.admitted,queueNow+Ms(499))&&pending_wire_fresh(first.admitted,queueNow+Ms(500)));
+    CHECK(!pending_wire_fresh(first.admitted,queueNow+Ms(501))&&!pending_wire_fresh(first.admitted,queueNow-Ms(1)));
+    CHECK(!pending_wire_fresh(Clock::time_point::min(),Clock::time_point::max()));
+    CHECK(pending_wire_fresh(Clock::time_point::max()-Ms(500),Clock::time_point::max()));
+    pending.clear(); // the committed wire suffix remains authoritative
+    CHECK(pending.empty()&&outgoing.next()==1);
+    serialized.insert(serialized.end(),first.wire.begin()+static_cast<std::ptrdiff_t>(first.sent),first.wire.end());
+    // CONTROL can only begin after that exact suffix (separate sequence).
+    const auto control=packet({Kind::Desired,0,0,3});
+    serialized.insert(serialized.end(),control.begin(),control.end());
+    const auto full_send=[&](const uint8_t* data,size_t n){serialized.insert(serialized.end(),data,data+n);return n;};
+    CHECK(write_first_playback(pending,outgoing,clock,not_due,full_send).state==FirstPlaybackWrite::State::Empty);
     pending.push(Bytes(24*4,0xab),queueNow);pending.push(Bytes(48*4,0xcd),queueNow);
-    auto second=take_playback_packet(pending,outgoing,sending_frames,queueNow);
-    CHECK(sending_frames==24);
-    auto third=take_playback_packet(pending,outgoing,sending_frames,queueNow);
-    CHECK(sending_frames==48&&pending.empty());
-    first.insert(first.end(),second.begin(),second.end());
-    first.insert(first.end(),third.begin(),third.end());
-    unsigned decoded=0;
-    for(auto byte:first)wire.feed(&byte,1,[&](Header h,const uint8_t* payload,size_t n){
+    auto second=write_first_playback(pending,outgoing,clock,not_due,full_send);
+    CHECK(second.state==FirstPlaybackWrite::State::Complete&&second.frames==24);
+    auto third=write_first_playback(pending,outgoing,clock,not_due,full_send);
+    CHECK(third.state==FirstPlaybackWrite::State::Complete&&third.frames==48&&pending.empty());
+    unsigned decoded=0,controls=0;
+    for(auto byte:serialized)wire.feed(&byte,1,[&](Header h,const uint8_t* payload,size_t n){
+        if(h.kind==Kind::Desired){CHECK(decoded==1&&controls==0&&h.seq==3&&n==0);++controls;return;}
         CHECK(decoded<3&&h.kind==Kind::Playback&&h.channels==2&&h.seq==decoded);
         receiver.accept(h.seq);
         const uint8_t expected[]={1,0xab,0xcd};const uint16_t frames[]={max_frames,24,48};
@@ -237,7 +357,7 @@ int main(){
         CHECK(std::all_of(payload,payload+n,[&](uint8_t sample){return sample==expected[decoded];}));
         ++decoded;
     });
-    const auto next=outgoing.take();CHECK(decoded==3&&!wire.incomplete()&&next==3);
+    const auto next=outgoing.take();CHECK(decoded==3&&controls==1&&!wire.incomplete()&&next==3);
     CHECK(valid_endpoint_id("{A}")&&!valid_endpoint_id("-A")&&!valid_endpoint_id("bad\tID")&&!valid_endpoint_id("bad\x7f"));
     std::wstring name=L"Head\x0001\x007f\x0085 phones";
     sanitize_endpoint_name(name);CHECK(name==L"Head    phones"&&nonblank_endpoint_name(name));

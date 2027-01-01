@@ -516,6 +516,7 @@ final class VideoWorker extends VideoSession {
         private static final long MIN_AU_IDLE_DRAIN_NS = 1_000_000L;
         private long sampleFrom, outputPollMillis, lastDrainNanos;
         private boolean inputSubmittedSinceDrain;
+        private final InputReceipt legacyAdmissionReceipt=new InputReceipt();
         private boolean directInputStarted, directOutputSeen;
         private long firstDirectInputNanos;
         private int queuedPictures, inputTimeouts, inputTooLarge, ready, coalesced, submitted, stalePtsDropped;
@@ -700,28 +701,22 @@ final class VideoWorker extends VideoSession {
                     && startup.begin(startupOwner(), allowed, System.nanoTime());
             if (!allowed) { auSkipped++; return false; }
             if (sampleFrom == 0) sampleFrom = System.nanoTime();
-            long before = observe ? System.nanoTime() : 0;
-            int index = codec.dequeueInputBuffer(10000);
-            if (observe) startup.dequeue(startupOwner(), false, index >= 0, before, System.nanoTime());
-            if (index < 0 && !stopped()) {
-                drainNow();
-                if (!stopped()) {
-                    // reportVideoSample may retire the startup observation during this drain.
-                    observe = observe && startup != null && startup.collecting();
-                    before = observe ? System.nanoTime() : 0;
-                    index = codec.dequeueInputBuffer(10000);
-                    if (observe) startup.dequeue(startupOwner(), true, index >= 0, before, System.nanoTime());
-                }
-            }
-            if (stopped()) return false;
-            if (index < 0) {
-                inputTimeouts++;
-                if (observe && startup != null) startup.timeout(startupOwner(), System.nanoTime());
-                recoverLegacyAu(false);
-                DecoderActivity.Window w = attachedDiagnostic();
-                if (w != null) w.timeout(SystemClock.elapsedRealtime());
-                return false;
-            }
+            final boolean observeAu=observe;
+            final long admissionStarted=System.nanoTime();
+            int index=awaitInputAdmission(admissionStarted,DIRECT_NORMAL_INPUT_NS,(timeout,retry)->{
+                // reportVideoSample may retire the startup observation during
+                // the shared drain. Record only native calls that really ran.
+                boolean sampling=observeAu&&startup!=null&&(!retry||startup.collecting());
+                long before=sampling?System.nanoTime():0;
+                int acquired=codec.dequeueInputBuffer(timeout);
+                if(sampling)startup.dequeue(startupOwner(),retry,acquired>=0,before,System.nanoTime());
+                return acquired;
+            },this::drainNow,VideoWorker.this::stopped,System::nanoTime,legacyAdmissionReceipt);
+            observe=observe&&startup!=null&&startup.collecting();
+            if(stopped())return false;
+            long admittedAt=System.nanoTime();
+            if(index<0||!inputBudgetCurrent(admissionStarted,legacyAdmissionReceipt.observedAt(),admittedAt,DIRECT_NORMAL_INPUT_NS))
+                return legacyInputTimeout(index>=0||index==INPUT_HELD_REJECTED,observe);
             ByteBuffer input = codec.getInputBuffer(index);
             if (input != null) input.clear();
             if (input == null || input.remaining() < length) {
@@ -735,6 +730,11 @@ final class VideoWorker extends VideoSession {
             input.put(data, 0, length);
             if (!stopped()) {
                 long pts = nextPts();
+                // A slow getInputBuffer or copy can also consume the last
+                // admission budget. Never queue that expired held slot.
+                if(!inputBudgetCurrent(admissionStarted,admittedAt,System.nanoTime(),DIRECT_NORMAL_INPUT_NS))
+                    return legacyInputTimeout(true,observe);
+                if(stopped())return false;
                 codec.queueInputBuffer(index, 0, length, pts, idr ? MediaCodec.BUFFER_FLAG_KEY_FRAME : 0);
                 inputSubmittedSinceDrain = true;
                 if (hdrFrameTracker != null) hdrFrameTracker.record(pts, hdr);
@@ -746,6 +746,16 @@ final class VideoWorker extends VideoSession {
                 hdr10PlusSeiQueued += hdr;
                 return true;
             }
+            return false;
+        }
+
+        private boolean legacyInputTimeout(boolean heldInput,boolean observe) {
+            if(stopped())return false;
+            inputTimeouts++;
+            if(observe&&startup!=null)startup.timeout(startupOwner(),System.nanoTime());
+            recoverLegacyAu(heldInput); // never queue a fabricated empty reference AU
+            DecoderActivity.Window w=attachedDiagnostic();
+            if(w!=null)w.timeout(SystemClock.elapsedRealtime());
             return false;
         }
 

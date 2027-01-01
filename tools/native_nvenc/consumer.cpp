@@ -471,8 +471,8 @@ struct Consumer{
 #endif
   return sendTcp(p,n,auEpoch,frameQpc,Clock::now,::send);
  }
- template<class Now,class Write>
- bool sendTcp(const char* p,size_t n,LONG64 auEpoch,LONG64 frameQpc,Now clockNow,Write writeBytes){
+ template<class Now,class Write,class SetOption=decltype(&::setsockopt)>
+ bool sendTcp(const char* p,size_t n,LONG64 auEpoch,LONG64 frameQpc,Now clockNow,Write writeBytes,SetOption setOption=::setsockopt){
   // One absolute budget for the entire AU, not a fresh 500 ms per chunk.
   // A partial AU is never resumed on the same connection after a timeout.
   const auto sendDeadline=clockNow()+std::chrono::milliseconds(kNativeAuSendBudgetMs);
@@ -491,9 +491,12 @@ struct Consumer{
    if(!n)return true;
    const DWORD remaining=static_cast<DWORD>(std::chrono::ceil<std::chrono::milliseconds>(sendDeadline-now).count());
    if(remaining!=tcp.sendTimeoutMs){
-    if(setsockopt(tcp.s,SOL_SOCKET,SO_SNDTIMEO,reinterpret_cast<const char*>(&remaining),sizeof(remaining))!=0)
+    if(setOption(tcp.s,SOL_SOCKET,SO_SNDTIMEO,reinterpret_cast<const char*>(&remaining),sizeof(remaining))!=0)
      throw TransportFailure("TCP send failed/timeout","send",WSAGetLastError());
     tcp.sendTimeoutMs=remaining;
+    // Setting an option can consume time or outlive the source/peer.
+    // Revalidate the original deadline and ownership before any write.
+    continue;
    }
    // Do not start a stale AU after guard or socket-option work consumed its
    // budget. After any byte enters TCP, finish or fail the original transport.

@@ -42,6 +42,24 @@ struct Matrix34 {
     m: [[f32; 4]; 3],
 }
 
+// Shared by the actual Standing pose and the raw-to-Standing floor
+// reference. OpenVR supplies a rigid, right-handed transform, not merely
+// a finite Y coordinate. Keep the existing floor alignment tolerances.
+fn rigid_transform(m:[[f32;4];3])->bool {
+    if m.iter().flatten().any(|value|!value.is_finite()){return false;}
+    for (i,row) in m.iter().enumerate(){
+        for (j,other) in m.iter().enumerate(){
+            let dot=(0..3).map(|k|row[k]*other[k]).sum::<f32>();
+            let expected=if i==j{1.0}else{0.0};
+            if !(0.0..=0.01).contains(&(dot-expected).abs()){return false;}
+        }
+    }
+    let det=m[0][0]*(m[1][1]*m[2][2]-m[1][2]*m[2][1])
+        -m[0][1]*(m[1][0]*m[2][2]-m[1][2]*m[2][0])
+        +m[0][2]*(m[1][0]*m[2][1]-m[1][1]*m[2][0]);
+    (0.99..=1.01).contains(&det)
+}
+
 #[derive(Clone, Copy, Default)]
 #[repr(C)]
 struct DevicePose {
@@ -68,24 +86,10 @@ impl Reading {
     /// Return the plane's Standing Y at raw X=Z=0 and its inclination to Standing Y=0.
     pub(super) fn floor_reference(self, applied_height: f32) -> Option<(f32, f32)> {
         let m = self.raw_to_standing.m;
-        if !applied_height.is_finite() || m.iter().flatten().any(|value| !value.is_finite()) {
-            return None;
-        }
-        // OpenVR supplies a rigid, right-handed transform. Reject incomplete/invalid data.
-        for (i, row) in m.iter().enumerate() {
-            for (j, other) in m.iter().enumerate() {
-                let dot = (0..3).map(|k| row[k] * other[k]).sum::<f32>();
-                let expected = if i == j { 1.0 } else { 0.0 };
-                if !(0.0..=0.01).contains(&(dot - expected).abs()) { return None; }
-            }
-        }
-        let det = m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
-            + m[0][1] * (m[1][2] * m[2][0] - m[1][0] * m[2][2])
-            + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
-        if !(0.99..=1.01).contains(&det) || m[1][1] <= 0.0 { return None; }
+        if !applied_height.is_finite()||!rigid_transform(m)||m[1][1]<=0.0{return None;}
         let center = m[1][1] * applied_height + m[1][3];
         let angle = m[0][1].hypot(m[2][1]).atan2(m[1][1]).to_degrees();
-        center.is_finite().then_some((center, angle))
+        (center*100.0).is_finite().then_some((center, angle))
     }
 }
 
@@ -163,7 +167,8 @@ fn body_index(serial: &[u8]) -> Option<usize> {
 fn tracker_pose(pose: DevicePose) -> Tracker {
     if pose.connected == 0 { return Tracker::Missing; }
     let y = pose.device_to_absolute.m[1][3];
-    if pose.pose_valid == 1 && pose.tracking_result == 200 && y.is_finite() {
+    if pose.connected==1&&pose.pose_valid==1&&pose.tracking_result==200
+        &&rigid_transform(pose.device_to_absolute.m)&&(y*100.0).is_finite(){
         Tracker::StandingY(y) // TrackingResult_Running_OK, not avatar or joint visibility.
     } else {
         Tracker::Untracked
@@ -219,14 +224,13 @@ impl OpenVr {
     }
 
     fn scene(&self) -> Scene {
-        let pid = unsafe { (self.scene_pid)() };
-        if pid == 0 { return Scene::OtherOrNone; }
-        let mut buf = [0u8; 128];
-        let error = unsafe { (self.app_key)(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
-        let Some(key) = nul_string(&buf).filter(|key| error == 0 && !key.is_empty()) else {
-            return Scene::Unknown;
-        };
-        if key == VRCHAT_APP_KEY { Scene::Vrchat } else { Scene::OtherOrNone }
+        sampled_scene(||unsafe{(self.scene_pid)()},|pid|{
+            // A pre-zeroed buffer can falsely supply the terminator if the
+            // accessor writes an incomplete key. Require the API's NUL.
+            let mut buf=[0xff;SCENE_KEY_CAPACITY];
+            let error=unsafe{(self.app_key)(pid,buf.as_mut_ptr().cast(),buf.len() as u32)};
+            (error==0).then_some(buf)
+        })
     }
 
     fn compare_scene(&self,job:crate::appkey_scene::Job){
@@ -275,8 +279,26 @@ impl Drop for OpenVr {
     fn drop(&mut self) { unsafe { (self.shutdown)() }; }
 }
 
-fn nul_string(buf: &[u8]) -> Option<&[u8]> {
-    Some(&buf[..buf.iter().position(|&b| b == 0)?])
+const SCENE_KEY_CAPACITY:usize=128;
+fn scene_key(buf:&[u8;SCENE_KEY_CAPACITY])->Option<&[u8]>{
+    let key=&buf[..buf.iter().position(|&b|b==0)?];
+    (!key.is_empty()&&key.iter().copied().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'.'|b'_'|b'-'))).then_some(key)
+}
+
+// Read-only UI evidence. Two matching bounded observations around PID
+// checks can reject seen changes; they do not prove a continuous scene
+// epoch, authorize controls, or expose the process/key to the UI.
+fn sampled_scene(mut pid:impl FnMut()->u32,mut key:impl FnMut(u32)->Option<[u8;SCENE_KEY_CAPACITY]>)->Scene{
+    let first=pid();
+    if first==0{return if pid()==0{Scene::OtherOrNone}else{Scene::Unknown};}
+    let a=key(first);
+    if pid()!=first{return Scene::Unknown;}
+    let b=key(first);
+    if pid()!=first{return Scene::Unknown;}
+    let (Some(a),Some(b))=(a,b)else{return Scene::Unknown;};
+    let (Some(a),Some(b))=(scene_key(&a),scene_key(&b))else{return Scene::Unknown;};
+    if a!=b{return Scene::Unknown;}
+    if a==VRCHAT_APP_KEY{Scene::Vrchat}else{Scene::OtherOrNone}
 }
 
 unsafe fn interface_table(interface: GetInterface, name: &[u8]) -> Option<*const *const c_void> {
@@ -380,7 +402,7 @@ mod tests {
         assert_eq!(body_index(b"vrfusion_tracker_left_foot"), Some(2));
         assert_eq!(body_index(b"vrfusion_tracker_left_foot_extra"), None);
         let mut p = DevicePose::default();
-        p.device_to_absolute.m[1][3] = 0.12;
+        p.device_to_absolute.m=[[1.0,0.0,0.0,0.0],[0.0,1.0,0.0,0.12],[0.0,0.0,1.0,0.0]];
         assert_eq!(tracker_pose(p), Tracker::Missing);
         p.connected = 1;
         p.pose_valid = 1;
@@ -389,6 +411,59 @@ mod tests {
         assert_eq!(tracker_pose(p), Tracker::StandingY(0.12));
         p.device_to_absolute.m[1][3] = f32::NAN;
         assert_eq!(tracker_pose(p), Tracker::Untracked);
+    }
+
+    #[test]
+    fn finite_height_does_not_make_an_invalid_spatial_pose_ready(){
+        let mut p=DevicePose::default();
+        p.connected=1;p.pose_valid=1;p.tracking_result=200;
+        // A genuine rotation (not necessarily upright) and translation.
+        let (sn,cs)=37.0f32.to_radians().sin_cos();
+        let good=[[cs,-sn,0.0,1.0],[sn,cs,0.0,-0.12],[0.0,0.0,1.0,2.0]];
+        p.device_to_absolute.m=good;assert_eq!(tracker_pose(p),Tracker::StandingY(-0.12));
+        let mut bad=good;bad[0][3]=f32::NAN;
+        p.device_to_absolute.m=bad;assert_eq!(tracker_pose(p),Tracker::Untracked);
+        bad=good;bad[2][3]=f32::INFINITY;
+        p.device_to_absolute.m=bad;assert_eq!(tracker_pose(p),Tracker::Untracked);
+        bad=good;bad[1][3]=f32::MAX;
+        p.device_to_absolute.m=bad;assert_eq!(tracker_pose(p),Tracker::Untracked);
+        bad=good;bad[0][0]*=2.0;
+        p.device_to_absolute.m=bad;assert_eq!(tracker_pose(p),Tracker::Untracked);
+        bad=good;bad[2][2]=-1.0;
+        p.device_to_absolute.m=bad;assert_eq!(tracker_pose(p),Tracker::Untracked);
+        bad=good;bad[1][0]=f32::NAN;
+        p.device_to_absolute.m=bad;assert_eq!(tracker_pose(p),Tracker::Untracked);
+        p.device_to_absolute.m=[[0.0,0.0,0.0,0.0],[0.0,0.0,0.0,0.12],[0.0,0.0,0.0,0.0]];
+        assert_eq!(tracker_pose(p),Tracker::Untracked);
+        p.device_to_absolute.m=good;p.connected=2;assert_eq!(tracker_pose(p),Tracker::Untracked);
+        p.connected=1;p.pose_valid=2;assert_eq!(tracker_pose(p),Tracker::Untracked);
+    }
+
+    #[test]
+    fn scene_status_requires_canonical_terminated_key_and_consistent_observations(){
+        let buf=|key:&[u8]|{
+            let mut b=[0xff;SCENE_KEY_CAPACITY];b[..key.len()].copy_from_slice(key);b[key.len()]=0;b
+        };
+        let vrchat=buf(VRCHAT_APP_KEY);let other=buf(b"steam.app.123");
+        let run=|pids:&[u32],keys:&[Option<[u8;SCENE_KEY_CAPACITY]>]|{
+            let mut p=pids.iter().copied();let mut k=keys.iter().copied();
+            let result=sampled_scene(||p.next().unwrap(),|id|{assert_ne!(id,0);k.next().unwrap()});
+            assert!(p.next().is_none()&&k.next().is_none());result
+        };
+        assert_eq!(run(&[1,1,1],&[Some(vrchat),Some(vrchat)]),Scene::Vrchat);
+        assert_eq!(run(&[1,1,1],&[Some(other),Some(other)]),Scene::OtherOrNone);
+        assert_eq!(run(&[0,0],&[]),Scene::OtherOrNone);
+        assert_eq!(run(&[0,1],&[]),Scene::Unknown);
+        assert_eq!(run(&[1,2],&[Some(vrchat)]),Scene::Unknown);
+        assert_eq!(run(&[1,1,2],&[Some(vrchat),Some(vrchat)]),Scene::Unknown);
+        assert_eq!(run(&[1,1,1],&[Some(vrchat),Some(other)]),Scene::Unknown);
+        assert_eq!(run(&[1,1,1],&[Some(vrchat),None]),Scene::Unknown);
+        let mut unterminated=[0xff;SCENE_KEY_CAPACITY];
+        unterminated[..VRCHAT_APP_KEY.len()].copy_from_slice(VRCHAT_APP_KEY);
+        assert_eq!(run(&[1,1,1],&[Some(unterminated),Some(unterminated)]),Scene::Unknown);
+        for bad in [b"".as_slice(),b"steam app.438100",b"steam.app.438100\n",b"steam.app.\xff"]{
+            let x=buf(bad);assert_eq!(run(&[1,1,1],&[Some(x),Some(x)]),Scene::Unknown);
+        }
     }
 
     #[test]
@@ -408,6 +483,9 @@ mod tests {
         assert!((center - (0.07 + c * 0.02)).abs() < 1e-6);
         assert!((tilt - 5.0).abs() < 1e-5);
         assert_eq!(sample.floor_reference(f32::NAN), None);
+        sample.raw_to_standing.m[1][3]=f32::MAX;
+        assert_eq!(sample.floor_reference(0.0),None);
+        sample.raw_to_standing.m[1][3]=0.07;
         sample.raw_to_standing.m[1][1] = 0.0;
         assert_eq!(sample.floor_reference(0.0), None);
     }

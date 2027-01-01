@@ -78,7 +78,7 @@ inline bool ValidAu(const uint8_t* p,size_t n,bool requireIdr) {
         if(anyVcl&&((type>=32&&type<=35)||type==39))return false;
         if(type==35){if(aud)return false;aud=true;}
         if(type==32)vps=true;else if(type==33)sps=true;else if(type==34)pps=true;
-        if(type>=22&&type<=31)return false;
+        if((type>=10&&type<=15)||(type>=22&&type<=31))return false; // reserved VCL, not a decodable picture
         if(type<=31){const bool isFirst=(p[h+2]&0x80)!=0;
             // H.265 v7 (11/2019), p. 67: a single-layer access
             // unit has one coded slice NAL type. Different VCL types
@@ -101,6 +101,7 @@ inline bool ValidAu(const uint8_t* p,size_t n,bool requireIdr) {
 inline bool ValidH264Au(const uint8_t* p,size_t n,bool requireIdr) {
     if(!p||n<5)return false;
     bool sps=false,pps=false,idr=false,first=false,anyVcl=false,aud=false;
+    bool pictureReference=false;
     unsigned terminal=0;
     size_t i=0;
     if(!AnnexBStartCodeSize(p,n,0))return false;
@@ -128,7 +129,11 @@ inline bool ValidH264Au(const uint8_t* p,size_t n,bool requireIdr) {
             const bool isIdr=type==5;
             // In one AVC picture, IDR and non-IDR VCL cannot be mixed;
             // an IDR slice must also have a nonzero nal_ref_idc (H.264 7.4.1).
-            if((isIdr&&!(p[h]&0x60))||(anyVcl&&idr!=isIdr))return false;
+            const bool isReference=(p[h]&0x60)!=0;
+            // A zero/nonzero nal_ref_idc transition also denotes a different
+            // picture; priority changes between nonzero values are allowed.
+            if((isIdr&&!isReference)||(anyVcl&&(idr!=isIdr||pictureReference!=isReference)))return false;
+            pictureReference=isReference;
             if(!anyVcl&&(!isFirst||(requireIdr&&!(sps&&pps))))return false;
             if(isFirst&&first)return false;
             if(isFirst)first=true;

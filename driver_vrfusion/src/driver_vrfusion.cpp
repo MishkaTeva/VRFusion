@@ -2376,28 +2376,29 @@ public:
         // Only FBT device classes publish a calibration hold, independent of live Kinect sampling.
         if(TryFrozenFbtPose(m_fbtIndex,pose)){if(flags)flags->frozen=true;return pose;}
         std::lock_guard<std::mutex> lk(m_mutex);
+        const auto poseNow=GetTickCount64();
         if (m_legSeated) {
-            const auto legAt=GetTickCount64();const bool standing=!m_legSeated->load();
-            if(flags)flags->held=standing&&m_leg.Phase(legAt)==KinectLegPhase::Held;
-            m_leg.FillPose(m_interp, pose, legAt, standing);
+            const bool standing=!m_legSeated->load();
+            if(flags)flags->held=standing&&m_leg.Phase(poseNow)==KinectLegPhase::Held;
+            m_leg.FillPose(m_interp, pose, poseNow, standing);
         } else {
             pose.poseIsValid = m_tracked;
             pose.result = m_tracked ? TrackingResult_Running_OK : TrackingResult_Uninitialized;
             m_interp.FillPose(pose);
-            // A still-selected body can keep arriving while just this segment
-            // is missing/rejected. Only that explicit hold arms this bound;
-            // whole-body loss alone retains the existing body-selection grace.
-            if(m_nonLegHolding) {
-                if(flags)flags->held=true;
-                if(m_tracked && !KinectObservationFresh(m_nonLegLastAccepted,GetTickCount64(),250)) {
-                    pose.poseIsValid=false;pose.result=TrackingResult_Running_OutOfRange;
-                }
+            // Preserve the shorter explicit segment-loss hold, and independently
+            // enforce the existing whole-body grace even if the Kinect worker
+            // is blocked inside the SDK and cannot call SetTracked(false).
+            const auto maxAge=m_nonLegHolding?uint64_t{250}:vrfusion::KinectBodySelection::kMaxGapMs;
+            const bool expired=m_tracked&&!KinectObservationFresh(m_nonLegLastAccepted,poseNow,maxAge);
+            if(expired) { pose.poseIsValid=false;pose.result=TrackingResult_Running_OutOfRange; }
+            if(m_nonLegHolding || expired) {
+                if(flags)flags->held=m_nonLegHolding; // expiry alone is not a measured/held update
                 for(size_t i=0;i<3;i++){pose.vecVelocity[i]=0;pose.vecAngularVelocity[i]=0;}
             }
         }
-        if(m_xyzStrict && !KinectObservationFresh(m_xyzLastMeasured,GetTickCount64(),150)) {
+        if(m_xyzStrict && !KinectObservationFresh(m_xyzLastMeasured,poseNow,150)) {
             pose.poseIsValid=false; pose.result=TrackingResult_Running_OutOfRange;
-            pose.vecVelocity[0]=pose.vecVelocity[1]=pose.vecVelocity[2]=0;
+            for(size_t i=0;i<3;i++){pose.vecVelocity[i]=0;pose.vecAngularVelocity[i]=0;}
         }
         return pose;
     }
@@ -2444,16 +2445,17 @@ public:
         }
     }
 
-    void UpdatePosition(float x, float y, float z, bool tracked) {
+    void UpdatePosition(uint64_t frameMs, float x, float y, float z, bool tracked) {
         std::lock_guard<std::mutex> lk(m_mutex);
+        if(!AcceptPoseReceipt(frameMs,tracked,m_xyzStrict))return;
         vr::HmdQuaternion_t q = m_interp.currQuat;
         const bool accepted=m_interp.OnKinectSample(x, y, z, q, false, tracked, 4.5f);
         if (!tracked) m_tracked=false;
         else if(accepted) m_tracked=true;
-        RecordNonLegAcceptance(accepted);
+        RecordNonLegAcceptance(accepted,frameMs);
         if(m_xyzStrict) {
             if(!tracked)m_xyzLastMeasured=0;
-            else if(accepted)m_xyzLastMeasured=GetTickCount64();
+            else if(accepted)m_xyzLastMeasured=frameMs;
         }
     }
 
@@ -2474,8 +2476,9 @@ public:
         if(!m_legSeated && m_tracked)m_nonLegHolding=true;
     }
 
-    void UpdatePose(float x, float y, float z, const vr::HmdQuaternion_t& qTarget, bool tracked, bool isInferred = false, bool placementChanged=false, bool xyzStrict=false) {
+    void UpdatePose(uint64_t frameMs, float x, float y, float z, const vr::HmdQuaternion_t& qTarget, bool tracked, bool isInferred = false, bool placementChanged=false, bool xyzStrict=false) {
         std::lock_guard<std::mutex> lk(m_mutex);
+        if(!AcceptPoseReceipt(frameMs,tracked,xyzStrict))return;
         if(m_xyzStrict!=xyzStrict || placementChanged || !tracked || isInferred) m_xyzLastMeasured=0;
         m_xyzStrict=xyzStrict;
         const bool accepted=placementChanged && tracked && !(isInferred&&m_interp.awaitMeasuredAfterAdaptive) ? m_interp.Reset(x,y,z,qTarget) :
@@ -2483,17 +2486,32 @@ public:
         if(accepted&&!isInferred)m_interp.awaitMeasuredAfterAdaptive=false;
         if (!tracked || (placementChanged && !accepted)) m_tracked=false;
         else if(accepted) m_tracked=true;
-        RecordNonLegAcceptance(accepted);
-        if(xyzStrict && tracked && !isInferred && accepted) m_xyzLastMeasured=GetTickCount64();
+        RecordNonLegAcceptance(accepted,frameMs);
+        if(xyzStrict && tracked && !isInferred && accepted) m_xyzLastMeasured=frameMs;
     }
 
-    // Caller holds m_mutex. A real accepted update (including the existing
-    // inferred path) keeps its old validity semantics; a rejection never
-    // extends the previous accepted pose or grants a new timestamp.
-    void RecordNonLegAcceptance(bool accepted) {
+    // Caller holds m_mutex. This is the worker's acquisition receipt, not
+    // the time its geometry processing happens to finish. A duplicate or
+    // regressing observation cannot be accepted again after a rejection.
+    bool AcceptPoseReceipt(uint64_t frameMs,bool tracked,bool xyzStrict) {
+        const auto now=GetTickCount64();
+        const bool ordered=frameMs!=0&&frameMs<=now&&frameMs>m_lastPoseReceipt;
+        if(ordered)m_lastPoseReceipt=frameMs;
+        // A loss frame is also ordered evidence. The separate SetTracked
+        // lifecycle path remains authoritative without a frame receipt.
+        if(!tracked)return ordered;
+        const auto maxAge=xyzStrict?uint64_t{150}:vrfusion::KinectBodySelection::kMaxGapMs;
+        if(ordered&&KinectObservationFresh(frameMs,now,maxAge))return true;
+        RecordNonLegAcceptance(false,frameMs);
+        return false;
+    }
+
+    // A real accepted update (including the existing inferred path) keeps
+    // its validity semantics; rejection never grants a new measurement time.
+    void RecordNonLegAcceptance(bool accepted,uint64_t frameMs) {
         if(m_legSeated)return;
         if(!m_tracked){m_nonLegLastAccepted=0;m_nonLegHolding=false;}
-        else if(accepted){m_nonLegLastAccepted=GetTickCount64();m_nonLegHolding=false;}
+        else if(accepted){m_nonLegLastAccepted=frameMs;m_nonLegHolding=false;}
         else {m_nonLegHolding=true;m_interp.ZeroVelocity();}
     }
 
@@ -2508,6 +2526,7 @@ private:
     MeasuredKinectLeg m_leg;
     bool m_xyzStrict=false;
     uint64_t m_xyzLastMeasured=0;
+    uint64_t m_lastPoseReceipt=0; // high-water mark, never lowered by a loss/hold
     uint64_t m_nonLegLastAccepted=0;
     bool m_nonLegHolding=false;
     std::atomic<uint32_t> m_deviceId{k_unTrackedDeviceIndexInvalid};
@@ -4490,12 +4509,12 @@ static void KinectThread() {
                         if (g_trackerWaist) {
                             if ((configured(0)||placementChanged[0])&&!fresh(0)) g_trackerWaist->InvalidateOffsetPose();
                             else if (!configured(0) && !placementChanged[0] && profile[0] && !measured[0]) g_trackerWaist->HoldPoseZeroVel();
-                            else g_trackerWaist->UpdatePose(waistOut.x,waistOut.y,waistOut.z,waistQuat,true,waistInferred,placementChanged[0],configured(0));
+                            else g_trackerWaist->UpdatePose(skeletonSampleMs,waistOut.x,waistOut.y,waistOut.z,waistQuat,true,waistInferred,placementChanged[0],configured(0));
                         }
                         if (g_trackerChest) {
                             if ((configured(1)||placementChanged[1])&&!fresh(1)) g_trackerChest->InvalidateOffsetPose();
                             else if (!configured(1) && !placementChanged[1] && profile[1] && !measured[1]) g_trackerChest->HoldPoseZeroVel();
-                            else g_trackerChest->UpdatePose(chestP.x,chestP.y,chestP.z,chestQuat,true,configured(1)?false:chestConf < 0.5f,placementChanged[1],configured(1));
+                            else g_trackerChest->UpdatePose(skeletonSampleMs,chestP.x,chestP.y,chestP.z,chestQuat,true,configured(1)?false:chestConf < 0.5f,placementChanged[1],configured(1));
                         }
                         const uint64_t legFrameMs = diagnostic.time;
                         auto updateLeg=[&](CVRFusionTracker* tracker,size_t i,vrfusion::FbtPoint3 p,const vr::HmdQuaternion_t& q) {
@@ -4574,14 +4593,14 @@ static void KinectThread() {
                             const auto elOut = applyElbowTorsoGuard(leP, st_lelbow);
                             if ((configured(6)||placementChanged[6])&&!fresh(6)) g_trackerLeftElbow->InvalidateOffsetPose();
                             else if ((changed&&st_lelbow!=NUI_SKELETON_POSITION_TRACKED)||st_lelbow == NUI_SKELETON_POSITION_NOT_TRACKED || (!configured(6)&&!placementChanged[6]&&profile[6]&&!measured[6])) g_trackerLeftElbow->HoldPoseZeroVel();
-                            else g_trackerLeftElbow->UpdatePose(elOut.x,elOut.y,elOut.z,proximalQuat(6,lelbQuat),true,st_lelbow == NUI_SKELETON_POSITION_INFERRED,placementChanged[6],configured(6));
+                            else g_trackerLeftElbow->UpdatePose(skeletonSampleMs,elOut.x,elOut.y,elOut.z,proximalQuat(6,lelbQuat),true,st_lelbow == NUI_SKELETON_POSITION_INFERRED,placementChanged[6],configured(6));
                         }
                         if (g_trackerRightElbow) {
                             const bool changed=g_trackerRightElbow->SetAdaptiveElbowOutput(elbowAdaptive);
                             const auto erOut = applyElbowTorsoGuard(reP, st_relbow);
                             if ((configured(7)||placementChanged[7])&&!fresh(7)) g_trackerRightElbow->InvalidateOffsetPose();
                             else if ((changed&&st_relbow!=NUI_SKELETON_POSITION_TRACKED)||st_relbow == NUI_SKELETON_POSITION_NOT_TRACKED || (!configured(7)&&!placementChanged[7]&&profile[7]&&!measured[7])) g_trackerRightElbow->HoldPoseZeroVel();
-                            else g_trackerRightElbow->UpdatePose(erOut.x,erOut.y,erOut.z,proximalQuat(7,relbQuat),true,st_relbow == NUI_SKELETON_POSITION_INFERRED,placementChanged[7],configured(7));
+                            else g_trackerRightElbow->UpdatePose(skeletonSampleMs,erOut.x,erOut.y,erOut.z,proximalQuat(7,relbQuat),true,st_relbow == NUI_SKELETON_POSITION_INFERRED,placementChanged[7],configured(7));
                         }
                         if(elbowOwner.owns_lock())elbowOwner.unlock();
                         {

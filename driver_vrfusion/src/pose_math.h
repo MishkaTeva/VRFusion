@@ -265,6 +265,12 @@ struct BasicPoseInterpolator {
     float avgDt = 0.0333f;
     float lastDt = 0.0333f;
     int outlierFrames = 0;
+    // Pending relocation evidence is separate from the published baseline.
+    // outlierFrames also tells measured-leg presentation that this is a
+    // rejected tracked spike rather than real occlusion/reacquisition.
+    bool outlierChainCurrent = false;
+    float outlierPos[3] = {0,0,0};
+    typename Clock::time_point outlierAt{};
     bool holdRotVel = true;
     bool initialized = false;
     // Optional output-position variant for explicitly scoped measured elbows.
@@ -298,29 +304,61 @@ struct BasicPoseInterpolator {
         tPrev = tCurr = now;
         avgDt = 0.0333f;
         lastDt = 0.0333f;
-        outlierFrames = 0;
+        ClearOutlierChain();
         holdRotVel = true;
         initialized = true;
         return true;
+    }
+
+    void ClearOutlierChain() {
+        outlierFrames=0;outlierChainCurrent=false;
+    }
+    void BreakOutlierChain(typename Clock::time_point now) {
+        if(outlierFrames>0) {
+            // Retain the pending-hold marker so a rejected sample cannot
+            // turn the next bad tracked position into an unconditional reset.
+            outlierFrames=1;outlierChainCurrent=false;
+            if(now>outlierAt)outlierAt=now;
+        }
+    }
+    bool ConfirmOutlier(float x,float y,float z,float maxVel,typename Clock::time_point now) {
+        bool consistent=false;
+        if(outlierFrames>0) {
+            const double elapsed=std::chrono::duration<double>(now-outlierAt).count();
+            // A replay, regressing receipt or burst is not another physical
+            // observation. Keep the prior anchor and count unchanged.
+            if(elapsed<0.012)return false;
+            // No evidence spans a missing Kinect interval. Compare candidate
+            // displacement using consecutive candidate time, not the age of
+            // the older accepted pose (which increases for every rejection).
+            const double distance=std::hypot(double(x)-outlierPos[0],double(y)-outlierPos[1],double(z)-outlierPos[2]);
+            consistent=outlierChainCurrent&&elapsed<=0.100&&std::isfinite(distance)&&distance<=double(maxVel)*elapsed;
+        }
+        if(consistent&&outlierFrames>=2)return true;
+        outlierFrames=consistent?outlierFrames+1:1;
+        outlierChainCurrent=true;
+        outlierPos[0]=x;outlierPos[1]=y;outlierPos[2]=z;outlierAt=now;
+        return false;
     }
 
     bool OnKinectSample(float x, float y, float z, const vr::HmdQuaternion_t& q, bool isInferred, bool tracked, float maxVel) {
         if (!tracked) {
             initialized = false;
             adaptiveFilter.Reset();
-            outlierFrames = 0;
+            ClearOutlierChain();
             ZeroVelocity();
             return false;
         }
-        if(!ValidPoseSample(x,y,z,q) || !std::isfinite(maxVel) || maxVel<=0){ZeroVelocity();return false;}
+        auto now = Clock::now();
+        if(outlierFrames>0&&now<=outlierAt){ZeroVelocity();return false;}
+        if(!ValidPoseSample(x,y,z,q) || !std::isfinite(maxVel) || maxVel<=0){BreakOutlierChain(now);ZeroVelocity();return false;}
         if((adaptivePosition||awaitMeasuredAfterAdaptive)&&isInferred){
             // No inferred evidence in the measured-only experimental path.
             // Hold the last published pose, invalidate only its motion baseline.
             HoldPublishedAndInvalidateBaseline();adaptiveFilter.Reset();return false;
         }
         // Inferred observations cannot confirm or replace a held tracked spike.
-        if(isInferred && outlierFrames>0){ZeroVelocity();return false;}
-        auto now = Clock::now();
+        if(isInferred && outlierFrames>0){BreakOutlierChain(now);ZeroVelocity();return false;}
         float dt = std::chrono::duration<float>(now - tCurr).count();
         if(adaptivePosition&&initialized&&dt<0){HoldPublishedAndInvalidateBaseline();return false;}
         if (!initialized || dt > 0.25f) {
@@ -337,19 +375,22 @@ struct BasicPoseInterpolator {
             bool inferredSpike = false;
             if (isInferred) {
                 // Inferred joints must not extrapolate using a past tracked sample.
-                outlierFrames = 0;
+                ClearOutlierChain();
                 ZeroVelocity();
                 inferredSpike = (vMag > maxVel);
             } else {
                 if (vMag > maxVel) {
-                    if (outlierFrames < 2) {
-                        // Hold previous position across transient single/double-frame spikes.
-                        ++outlierFrames;
+                    if (!ConfirmOutlier(x,y,z,maxVel,now)) {
+                        // Three over-speed frames alone are insufficient:
+                        // alternating glitches must not teleport the tracker.
                         ZeroVelocity();
                         return false;
                     }
-                    // Persistent jump (real teleport / re-acquisition): accept cleanly.
-                    return Reset(x, y, z, q);
+                    // Three coherent measured candidates: a genuine persistent
+                    // relocation resets cleanly with no pre-jump velocity.
+                    const bool accepted=Reset(x,y,z,q);
+                    if(!accepted)BreakOutlierChain(now);
+                    return accepted;
                 }
                 if(adaptivePosition){
                     // Commit the bounded filter only after the raw spike gate.
@@ -367,7 +408,7 @@ struct BasicPoseInterpolator {
                     if(!std::isfinite(filteredSpeed)){HoldPublishedAndInvalidateBaseline();adaptiveFilter.Reset();return false;}
                     if(filteredSpeed>maxVel){const float scale=maxVel/filteredSpeed;rx*=scale;ry*=scale;rz*=scale;}
                 }
-                outlierFrames = 0;
+                ClearOutlierChain();
                 holdRotVel = false;
                 vel[0] = vel[0] * 0.45f + rx * 0.55f;
                 vel[1] = vel[1] * 0.45f + ry * 0.55f;
@@ -405,7 +446,7 @@ struct BasicPoseInterpolator {
         }
         initialized = false;
         adaptiveFilter.Reset();
-        outlierFrames = 0;
+        ClearOutlierChain();
         ZeroVelocity();
     }
 

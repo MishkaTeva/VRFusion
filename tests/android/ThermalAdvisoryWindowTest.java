@@ -75,6 +75,31 @@ public final class ThermalAdvisoryWindowTest {
                 ThermalAdvisoryWindow.Advice.CRITICAL); // valid headroom at threshold
         eq(earlyHeadroom.observe(s(10000, true, .9f, absent, PowerDiagnostics.Thermal.CRITICAL), 10000),
                 ThermalAdvisoryWindow.Advice.OS_CRITICAL); // categorical status still takes precedence
+        final PowerDiagnostics.Thermal osSevere=PowerDiagnostics.Thermal.SEVERE;
+        final ThermalAdvisoryWindow.Advice severe=ThermalAdvisoryWindow.Advice.OS_SEVERE;
+        ThermalAdvisoryWindow categorical=new ThermalAdvisoryWindow();
+        eq(categorical.observe(s(0,true,.2f,320,none),0),pending);
+        eq(categorical.observe(s(10_000,true,.2f,320,none),10_000),pending);
+        eq(categorical.observe(s(20_000,true,.2f,320,none),20_000),ThermalAdvisoryWindow.Advice.NORMAL);
+        // A newly sampled OS warning supersedes numerical NORMAL immediately,
+        // even during the headroom cooldown and with no numeric sensors.
+        eq(categorical.observe(s(20_001,false,null,absent,osSevere),20_001),severe);
+        eq(categorical.observe(s(20_001,false,null,absent,osSevere),20_002),ThermalAdvisoryWindow.Advice.WAIT);
+        eq(categorical.observe(s(20_000,true,.2f,320,osSevere),20_003),ThermalAdvisoryWindow.Advice.UNKNOWN);
+        eq(categorical.observe(s(20_004,true,.2f,320,osSevere),20_004),severe);
+        eq(categorical.observe(s(20_003,false,null,absent,osSevere),20_003),ThermalAdvisoryWindow.Advice.UNKNOWN);
+        // Leaving SEVERE cannot resurrect the previously collected NORMAL window.
+        eq(categorical.observe(s(30_004,true,.2f,320,none),30_004),pending);
+        eq(categorical.observe(s(40_004,true,.2f,320,none),40_004),pending);
+        eq(categorical.observe(s(50_004,true,.2f,320,none),50_004),ThermalAdvisoryWindow.Advice.NORMAL);
+        eq(categorical.observe(s(50_005,false,null,absent,osSevere),65_006),ThermalAdvisoryWindow.Advice.UNKNOWN);
+        // Stale critical numerical evidence must not revive that aged OS receipt.
+        eq(categorical.observe(s(50_005,true,1.2f,460,osSevere),65_007),ThermalAdvisoryWindow.Advice.UNKNOWN);
+        // A current numeric critical warning is more urgent, and an OS critical
+        // status remains the strongest distinct categorical warning.
+        eq(categorical.observe(s(65_008,false,null,460,osSevere),65_008),ThermalAdvisoryWindow.Advice.CRITICAL);
+        eq(categorical.observe(s(65_009,true,1.2f,320,osSevere),65_009),ThermalAdvisoryWindow.Advice.CRITICAL);
+        eq(categorical.observe(s(65_010,true,1.2f,460,PowerDiagnostics.Thermal.SHUTDOWN),65_010),ThermalAdvisoryWindow.Advice.OS_CRITICAL);
         System.out.println("THERMAL_ADVISORY_WINDOW_PASS");
     }
 }

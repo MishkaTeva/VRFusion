@@ -406,27 +406,24 @@ fn probe_target(target: &Target, mut adb: impl FnMut(&[&str]) -> io::Result<Repl
             control_ip = target.ip; // Configured Wi-Fi identity, not USB-derived metadata.
         }
         // A successful metadata read proves neither that the mDNS name
-        // still identifies the selected IP nor that the transport survived
-        // the read. Always re-prove a selected alias, not just on recovery.
-        let selected_alias=wireless_binding.as_ref().is_some_and(|(service,_)| &serial==service);
-        if selected_alias || uncertain || battery.is_none() || control_ip.is_none() {
-            // Revalidate the exact selected mapping. No discovery fallback,
-            // connect, pairing or alternate endpoint in this probe.
-            if let Some((service, endpoint)) = wireless_binding.as_ref() {
-                if &serial == service {
-                    let reply = adb(&["mdns", "services"])?;
-                    let observed = if metadata_reply_ok(&reply, &serial) {
-                        target.ip.and_then(|ip| wireless_service(&reply.text, ip))
-                    } else { None };
-                    if !observed.as_ref().is_some_and(|(name, address)| name == service && address == endpoint) {
-                        return Ok(Status::Waiting);
-                    }
+        // still identifies the selected IP nor that the transport survived.
+        // Re-prove the selected alias and always close the metadata read with
+        // an exact state query, even for USB and literal IP:port targets.
+        // No reconnect, pairing or alternate endpoint is authorized here.
+        if let Some((service, endpoint)) = wireless_binding.as_ref() {
+            if &serial == service {
+                let reply = adb(&["mdns", "services"])?;
+                let observed = if metadata_reply_ok(&reply, &serial) {
+                    target.ip.and_then(|ip| wireless_service(&reply.text, ip))
+                } else { None };
+                if !observed.as_ref().is_some_and(|(name, address)| name == service && address == endpoint) {
+                    return Ok(Status::Waiting);
                 }
             }
-            let final_state = adb(&["-s", &serial, "get-state"])?;
-            if let Some(failure) = transport_failure_status(revalidated_transport(&final_state)) {
-                return Ok(failure);
-            }
+        }
+        let final_state = adb(&["-s", &serial, "get-state"])?;
+        if let Some(failure) = transport_failure_status(revalidated_transport(&final_state)) {
+            return Ok(failure);
         }
         Ok(Status::Connected {
             endpoint: serial,
@@ -592,6 +589,7 @@ mod tests {
                     true,
                     "level: 75\nUSB powered: true",
                 ),
+                ("-s 192.0.2.6:5555 get-state", true, "device"),
             ],
         );
         assert_eq!(
@@ -721,6 +719,7 @@ mod tests {
                 (connect, true, "connected"),
                 (read, true, "device"),
                 (battery, true, "level: 55"),
+                (read, true, "device"),
             ]);
             assert!(matches!(status, Status::Connected { endpoint, .. } if endpoint == format!("192.0.2.6:{port}")));
         }
@@ -736,9 +735,44 @@ mod tests {
             ("-s ExactUSB get-state",true,"device"),
             ("-s ExactUSB shell dumpsys battery",true,"level: 75"),
             ("-s ExactUSB shell ip -4 addr show wlan0",true,"inet 192.168.4.5/24"),
+            ("-s ExactUSB get-state",true,"device"),
         ]);
         assert_eq!(status,Status::Connected{endpoint:"ExactUSB".into(),ip:None,
             control_ip:Some("192.168.4.5".parse().unwrap()),battery:Some(75),charging:false});
+    }
+
+    #[test]
+    fn successful_direct_metadata_requires_final_exact_transport_state() {
+        // Even complete, well-formed metadata must not turn a final denial
+        // into a fresh Connected receipt. Test exact USB and explicit Wi-Fi
+        // identities with no discovery, connecting or pairing in the tail.
+        for (success,reply,expected) in [
+            (false,"offline",Status::Offline),
+            (false,"error: device unauthorized",Status::Unauthorized),
+            (false,"error: device busy",Status::Unavailable("ADB host is busy".into())),
+            (false,"error: device not found",Status::Waiting),
+            (true,"device\nerror: device offline",Status::Offline),
+            (true,"device\nunexpected suffix",Status::Waiting),
+            (false,"device",Status::Waiting),
+        ] {
+            assert_eq!(scripted("ExactUSB",&[
+                ("-s ExactUSB get-state",true,"device"),
+                ("-s ExactUSB shell dumpsys battery",true,"level: 42\nUSB powered: true"),
+                ("-s ExactUSB shell ip -4 addr show wlan0",true,"inet 192.168.4.5/24"),
+                ("-s ExactUSB get-state",success,reply),
+            ]),expected);
+            assert_eq!(scripted("192.0.2.6:38587",&[
+                ("-s 192.0.2.6:38587 get-state",true,"device"),
+                ("-s 192.0.2.6:38587 shell dumpsys battery",true,"level: 42\nUSB powered: true"),
+                ("-s 192.0.2.6:38587 get-state",success,reply),
+            ]),expected);
+        }
+        let address="192.0.2.6".parse().unwrap();
+        assert_eq!(scripted("192.0.2.6:38587",&[
+            ("-s 192.0.2.6:38587 get-state",true,"device"),
+            ("-s 192.0.2.6:38587 shell dumpsys battery",true,"level: 42\nUSB powered: true"),
+            ("-s 192.0.2.6:38587 get-state",true,"device"),
+        ]),Status::Connected{endpoint:"192.0.2.6:38587".into(),ip:Some(address),control_ip:Some(address),battery:Some(42),charging:true});
     }
 
     #[test]

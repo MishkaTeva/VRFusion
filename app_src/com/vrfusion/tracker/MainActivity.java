@@ -3258,6 +3258,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
                 case NORMAL: adviceText = R.string.power_advice_normal; break;
                 case WARM: adviceText = R.string.power_advice_warm; break;
                 case HOT: adviceText = R.string.power_advice_hot; break;
+                case OS_SEVERE: adviceText = R.string.power_advice_os_severe; break;
                 case CRITICAL: adviceText = R.string.power_advice_critical; break;
                 case OS_CRITICAL: adviceText = R.string.power_advice_os_critical; break;
                 default: adviceText = R.string.power_unknown;

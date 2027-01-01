@@ -226,8 +226,81 @@ static void FinalWriteCompletion(){
  CheckCompletion(499,Change::SlowAck,false,timeout);
  std::cout<<"Native TCP final write, deadline and ownership PASS\n";
 }
+static void CheckOptionRevalidation(int elapsedMs,Change change,bool partial,bool expectSuccess,const char* expectedError=""){
+ using namespace vrfusion_native::downscale;
+ Clock::time_point now{};
+ int writes=0,bytes=0;
+ std::vector<DWORD> timeoutValues;
+ Args a;
+ DecoderAck ack{{7,41,Codec::H264Sdr,1440,720,90,true},2,L"fixture",6004};
+ if(change==Change::Peer){
+  a.host=ack.host;a.port=ack.port;a.fps=90;a.codec=L"h264";
+  a.downscale.request={true,41,Codec::H264Sdr,720,90};
+  a.downscale.current=[&](){return ack;};
+ }
+ State state{};state.generation=7;state.producerPid=1;
+ Store32(&state.status,kActive);Store64(&state.epoch,2);
+ Consumer c(a);
+ struct Detach { Consumer& c; ~Detach(){c.claimed=false;c.st=nullptr;} } detach{c};
+ c.st=&state;c.gen=7;c.producer=1;c.claimed=c.active=true;
+ Store32(&state.consumerPid,static_cast<LONG>(c.pid));c.configureScale();
+ c.ageDrops.SetEpoch(2);c.ageDrops.Note(2,false);c.ageDrops.Note(2,true);
+ c.tcp.sendTimeoutMs=partial?500:1;
+ const char payload[]={'a','b'};
+ auto writeBytes=[&](SOCKET,const char* data,int count,int){
+  require(writes<2&&data==payload+bytes&&count==2-bytes,"unexpected option-test write or retry");
+  ++writes;
+  if(partial&&writes==1){now+=std::chrono::milliseconds(2);++bytes;return 1;}
+  bytes+=count;return count;
+ };
+ auto setOption=[&](SOCKET,int level,int name,const char* value,int length){
+  require(level==SOL_SOCKET&&name==SO_SNDTIMEO&&length==static_cast<int>(sizeof(DWORD)),"expected only send timeout");
+  DWORD timeoutValue=0;std::memcpy(&timeoutValue,value,sizeof(timeoutValue));
+  timeoutValues.push_back(timeoutValue);
+  if(timeoutValues.size()==1){
+   now=Clock::time_point{}+std::chrono::milliseconds(elapsedMs);
+   if(change==Change::Source)++state.generation;
+   if(change==Change::Claim)Store32(&state.consumerPid,0);
+   if(change==Change::Epoch)Store64(&state.epoch,4);
+   if(change==Change::Peer)ack.peer.exactCurrentAck=false;
+  }
+  return 0;
+ };
+ Store64(&state.producerHeartbeatMs,static_cast<LONG64>(GetTickCount64()));
+ bool complete=false;std::string failure;
+ try{complete=c.sendTcp(payload,sizeof(payload),2,ticks(),[&]{return now;},writeBytes,setOption);}
+ catch(const std::runtime_error& e){failure=e.what();}
+ if(complete!=expectSuccess||failure!=expectedError){
+  std::cerr<<"TCP option elapsed_ms="<<elapsedMs<<" change="<<static_cast<int>(change)
+           <<" partial="<<partial<<" bytes="<<bytes<<" error="<<failure<<"\n";
+  throw std::runtime_error("unexpected TCP option revalidation result");
+ }
+ require(bytes==(expectSuccess?2:partial?1:0),"no permission to emit extra bytes after option setter");
+ require(writes==(expectSuccess?(partial?2:1):(partial?1:0)),"no unauthorized write/retry");
+ require(!timeoutValues.empty()&&timeoutValues.front()==(partial?498u:500u),"initial timeout is remaining original budget");
+ if(expectSuccess){
+  require(timeoutValues.size()==2&&timeoutValues.back()==1,"reconfigure to one remaining millisecond, never renew the budget");
+ }else require(timeoutValues.size()==1,"no retry after deadline/ownership failure");
+ require(c.ageDrops.epoch==2&&c.ageDrops.beforeEncode==1&&c.ageDrops.beforeSend==1,"option work must not alter age-drop counters");
+}
+static void SocketOptionRevalidation(){
+ const char* timeout="TCP send failed/timeout stage=send WSA=10060";
+ const char* retired="producer generation/epoch/status/heartbeat changed";
+ for(bool partial:{false,true}){
+  CheckOptionRevalidation(499,Change::None,partial,true);
+  CheckOptionRevalidation(500,Change::None,partial,false,timeout);
+  CheckOptionRevalidation(501,Change::None,partial,false,timeout);
+  CheckOptionRevalidation(4,Change::Source,partial,false,retired);
+  CheckOptionRevalidation(4,Change::Claim,partial,false,retired);
+  CheckOptionRevalidation(4,Change::Epoch,partial,false,partial?"epoch changed mid-TCP access unit; restart transport":"");
+  CheckOptionRevalidation(4,Change::Peer,partial,false,"downscale peer changed");
+ }
+ std::cout<<"Native TCP socket-option deadline and ownership PASS\n";
+}
 int main(int argc,char** argv){try{
  FinalWriteCompletion();
+ SocketOptionRevalidation();
+ if(argc==2&&std::string(argv[1])=="--deadline-only")return 0;
  WSADATA w{};require(WSAStartup(MAKEWORD(2,2),&w)==0,"fixture Winsock");
  struct Runtime{~Runtime(){WSACleanup();}} runtime;
  PreFirstByteFreshness();
@@ -242,6 +315,6 @@ int main(int argc,char** argv){try{
  require(std::string(TransportFailure("TCP send failed/timeout","send",WSAETIMEDOUT).what())=="TCP send failed/timeout stage=send WSA=10060","send timeout preserved");
  if(argc==2&&std::string(argv[1])=="--stall"){Backpressure(true);Backpressure(false);Backpressure(true,true);}
  else if(argc==2&&std::string(argv[1])=="--trickle"){Trickle();}
- else require(argc==1,"usage: test_consumer_network [--stall|--trickle]");
+ else require(argc==1,"usage: test_consumer_network [--stall|--trickle|--deadline-only]");
  std::cout<<"Native consumer loopback refusal, success, config rejection and diagnostics PASS\n";return 0;
  }catch(const std::exception& e){std::cerr<<e.what()<<"\n";return 1;}}

@@ -198,7 +198,14 @@ int main(int argc,char**argv){
  auto postEob=both;nal(postEob,35);assert(!valid(postEob,true));
  auto nonemptyEos=v;nal(nonemptyEos,36);assert(!valid(nonemptyEos,true));
  std::vector<uint8_t> onlyEos;nal(onlyEos,36);onlyEos.resize(onlyEos.size()-2);assert(!valid(onlyEos,false));
- for(unsigned t=22;t<=31;++t){std::vector<uint8_t> rsv;nal(rsv,t,true);assert(!valid(rsv,false));assert(!valid(rsv,true));}
+ // Reserved VCL NAL types cannot establish a picture, even with valid
+ // headers and correctly-shaped first/continuation slice flags.
+ for(unsigned t=10;t<=31;++t){
+  if(t>=16&&t<=21)continue;
+  std::vector<uint8_t> rsv;nal(rsv,32);nal(rsv,33);nal(rsv,34);nal(rsv,t,true);
+  assert(!valid(rsv,false));assert(!valid(rsv,true));
+  nal(rsv,t,false);assert(!valid(rsv,false));assert(!valid(rsv,true));
+ }
  std::vector<uint8_t> avc;avcNal(avc,9);avcNal(avc,7);avcNal(avc,8);avcNal(avc,5,true);assert(avcValid(avc,true));assert(avcValid(avc,false));
  auto avcExtra=avc;avcNal(avcExtra,5,false);assert(avcValid(avcExtra,true));avcNal(avcExtra,5,true);assert(!avcValid(avcExtra,true));
  std::vector<uint8_t> avcP;avcNal(avcP,1,true);assert(avcValid(avcP,false));assert(!avcValid(avcP,true));
@@ -210,7 +217,21 @@ int main(int argc,char**argv){
  auto avcZeroRefFirst=avc;avcZeroRefFirst[avcZeroRefFirst.size()-3]=5;assert(!avcValid(avcZeroRefFirst,false));assert(!avcValid(avcZeroRefFirst,true));
  auto avcZeroRefLater=avcAllIdr;avcZeroRefLater[avcZeroRefLater.size()-3]=5;assert(!avcValid(avcZeroRefLater,false));assert(!avcValid(avcZeroRefLater,true));
  for(uint8_t refIdc=1;refIdc<=3;++refIdc){auto avcRef=avcAllIdr;avcRef[avcRef.size()-3]=static_cast<uint8_t>((refIdc<<5)|5);assert(avcValid(avcRef,false));assert(avcValid(avcRef,true));}
- auto avcNonRef=avcAllP;avcNonRef[4]=1;avcNonRef[avcNonRef.size()-3]=1;assert(avcValid(avcNonRef,false));
+ // Ordinary AVC slices cannot cross a reference/non-reference picture
+ // boundary, but nal_ref_idc priorities 1..3 may differ within a picture.
+ for(uint8_t firstRef=0;firstRef<=3;++firstRef)for(uint8_t nextRef=0;nextRef<=3;++nextRef){
+  auto pair=avcAllP;
+  pair[4]=static_cast<uint8_t>((firstRef<<5)|1);
+  pair[pair.size()-3]=static_cast<uint8_t>((nextRef<<5)|1);
+  assert(avcValid(pair,false)==((firstRef==0)==(nextRef==0)));
+  assert(!avcValid(pair,true));
+ }
+ for(uint8_t firstRef=1;firstRef<=3;++firstRef)for(uint8_t nextRef=1;nextRef<=3;++nextRef){
+  auto pair=avcAllIdr;
+  pair[avc.size()-3]=static_cast<uint8_t>((firstRef<<5)|5);
+  pair[pair.size()-3]=static_cast<uint8_t>((nextRef<<5)|5);
+  assert(avcValid(pair,true)&&avcValid(pair,false));
+ }
  std::vector<uint8_t> avcMissing;avcNal(avcMissing,7);avcNal(avcMissing,5,true);assert(!avcValid(avcMissing,true));
  std::vector<uint8_t> avcLate;avcNal(avcLate,5,true);avcNal(avcLate,7);avcNal(avcLate,8);assert(!avcValid(avcLate,true));
  std::vector<uint8_t> avcBroken;avcNal(avcBroken,1,false);assert(!avcValid(avcBroken,false));

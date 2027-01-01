@@ -410,6 +410,20 @@ int bridge(const Args& a,std::string token,const Lifetime& life){
     uint64_t tx_frames=0,rx_frames=0;uint32_t actual=0;unsigned mic_channels=0;
     auto now=Clock::now(),last_status=now,last_control=now-Ms(1000),last_report=now,last_clock_report=now,sending_since=now,next_synth=now;
     auto last_render_sample=now,last_render_report=now;
+    // Every first-byte admission takes an exact current-owner/status
+    // observation, after any prior optional native/report work.
+    const auto current_wire_clock=[&]() -> std::optional<Clock::time_point>{
+        if(life.stopped())return std::nullopt;
+        const auto at=Clock::now();
+        if(!status_fresh(last_status,at))throw std::runtime_error("phone audio status timeout");
+        return at;
+    };
+    const auto send_wire=[&](const uint8_t* data,size_t bytes)->size_t{
+        const int n=send(s.value,reinterpret_cast<const char*>(data),static_cast<int>(bytes),0);
+        if(n>0)return static_cast<size_t>(n);
+        if(n==0||WSAGetLastError()!=WSAEWOULDBLOCK)throw std::runtime_error("audio send failed");
+        return 0;
+    };
     while(!life.stopped()){
         now=Clock::now();
         if(!status_fresh(last_status,now))throw std::runtime_error("phone audio status timeout");
@@ -474,18 +488,39 @@ int bridge(const Args& a,std::string token,const Lifetime& life){
                 clock_evidence::write_render_report(std::cout,render->clock_counts());last_render_report=now;
             }
         }
+        // An optional render-clock sample/report could have delayed this
+        // iteration. Recheck ownership and the actual CONTROL deadline.
+        const auto wire_now=current_wire_clock();
+        if(!wire_now)break;
+        now=*wire_now;
         if(sending.empty()){
-            if(now-last_control>=Ms(800)){sending=packet({Kind::Desired,0,0,desired});sending_frames=0;last_control=now;}
-            else if(!tx.empty()){
-                sending=take_playback_packet(tx,txseq,sending_frames,Clock::now());
+            if(now-last_control>=Ms(800)){
+                sending=packet({Kind::Desired,0,0,desired});sending_frames=0;last_control=now;
+                sent=0;sending_since=now;
+            }else if(!tx.empty()){
+                // Only a positive first write commits a PLAYBACK sequence.
+                // A zero-progress reservation stays in the queue, where
+                // expiry/overflow is counted; CONTROL may then preempt it.
+                auto first=write_first_playback(tx,txseq,current_wire_clock,
+                    [&](Clock::time_point at){return at-last_control>=Ms(800);},send_wire);
+                if(first.state==FirstPlaybackWrite::State::Retired)break;
+                if(first.state==FirstPlaybackWrite::State::Complete)tx_frames+=first.frames;
+                else if(first.state==FirstPlaybackWrite::State::Partial){
+                    sending=std::move(first.wire);sent=first.sent;sending_frames=first.frames;sending_since=first.admitted;
+                }
+                // At most one TCP write per iteration, including a partial
+                // first write. The exact suffix owns later iterations.
+                Sleep(2);continue;
             }
-            if(!sending.empty()){sent=0;sending_since=now;}
         }
         if(!sending.empty()){
-            if(now-sending_since>Ms(500))throw std::runtime_error("audio network backpressure timeout");
-            int n=send(s.value,reinterpret_cast<const char*>(sending.data()+sent),static_cast<int>(sending.size()-sent),0);
-            if(n>0){sent+=static_cast<size_t>(n);if(sent==sending.size()){tx_frames+=sending_frames;sending.clear();}}
-            else if(n==0||WSAGetLastError()!=WSAEWOULDBLOCK)throw std::runtime_error("audio send failed");
+            const auto admitted=current_wire_clock();
+            if(!admitted)break;
+            if(!pending_wire_fresh(sending_since,*admitted))throw std::runtime_error("audio network backpressure timeout");
+            const size_t accepted=send_wire(sending.data()+sent,sending.size()-sent);
+            if(accepted>sending.size()-sent)throw std::runtime_error("invalid audio write progress");
+            sent+=accepted;
+            if(sent==sending.size()){tx_frames+=sending_frames;sending.clear();}
         }
         Sleep(2);
     }

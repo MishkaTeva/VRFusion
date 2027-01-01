@@ -475,6 +475,48 @@ public final class VideoSessionTest {
                 ()->drains[0]++,()->calls[0]>0,()->now[0])==-1&&calls[0]==1&&drains[0]==0,
                 "stop revokes even a successfully held buffer");
     }
+    private static void boundedCompleteAuInput() {
+        final long budget=VideoSession.DIRECT_NORMAL_INPUT_NS;
+        long[] now={0};int[] calls={0},drains={0};
+        VideoSession.InputReceipt receipt=new VideoSession.InputReceipt();
+        for(long extra:new long[]{-1,0,1}){
+            now[0]=0;calls[0]=drains[0]=0;
+            int result=VideoSession.awaitInputAdmission(0,budget,(us,retry)->{
+                if(++calls[0]==1){check(!retry&&us==10_000,"first AU input poll");now[0]+=10_000_000;return -1;}
+                check(retry&&us==3_000,"retry receives only post-drain time");now[0]+=us*1_000+extra;return 7;
+            },()->{now[0]+=7_000_000;drains[0]++;},()->false,()->now[0],receipt);
+            check(result==(extra<0?7:VideoSession.INPUT_HELD_REJECTED)&&calls[0]==2&&drains[0]==1,
+                    "AU exact deadline and held input recovery, delta="+extra);
+            HevcAccessUnit.Recovery recover=new HevcAccessUnit.Recovery();
+            // Awaiting-IDR state still requires flush if the codec owns an
+            // acquired late buffer. The same loss without a held slot needn't flush.
+            if(result==VideoSession.INPUT_HELD_REJECTED)check(recover.lost(true)&&recover.awaiting(),"late held slot must flush");
+            if(extra<0){
+                check(receipt.observedAt()==budget-1,"exact accepted native receipt");
+                check(VideoSession.inputBudgetCurrent(0,receipt.observedAt(),budget-1,budget),"can queue before deadline");
+                check(!VideoSession.inputBudgetCurrent(0,receipt.observedAt(),budget,budget),"copy reaching deadline must not queue");
+                check(!VideoSession.inputBudgetCurrent(0,receipt.observedAt(),budget-2,budget),"clock regression after acquisition must not queue");
+            }
+        }
+        now[0]=0;calls[0]=drains[0]=0;
+        check(VideoSession.awaitInputAdmission(0,budget,(us,retry)->{calls[0]++;now[0]+=10_000_000;return -1;},
+                ()->{now[0]+=10_000_000;drains[0]++;},()->false,()->now[0],receipt)==-1
+                &&calls[0]==1&&drains[0]==1,"slow drain exhausts deadline without retry");
+        now[0]=0;calls[0]=drains[0]=0;
+        check(VideoSession.awaitInputAdmission(0,budget,(us,retry)->{calls[0]++;return 8;},
+                ()->drains[0]++,()->calls[0]>0,()->now[0],receipt)==VideoSession.INPUT_HELD_REJECTED
+                &&calls[0]==1&&drains[0]==0,"Stop revokes held input; owner retires without queueing");
+        now[0]=0;calls[0]=drains[0]=0;
+        check(VideoSession.awaitInputAdmission(0,budget,(us,retry)->{
+                    if(++calls[0]==1){now[0]=10_000_000;return -1;}
+                    now[0]=11_000_000;return 9;
+                },()->{now[0]=12_000_000;drains[0]++;},()->false,()->now[0],receipt)==VideoSession.INPUT_HELD_REJECTED
+                &&calls[0]==2&&drains[0]==1,"regressing positive clock rejects real held input");
+        now[0]=0;calls[0]=drains[0]=0;
+        check(VideoSession.awaitInputAdmission(0,budget,(us,retry)->{calls[0]++;return -1;},
+                ()->drains[0]++,()->false,()->now[0],receipt)==-1&&calls[0]==2&&drains[0]==1,
+                "bounded two-poll cap even with a stalled clock");
+    }
     private static void transientRecovery() throws Exception {
         VideoSession.Gate gate = new VideoSession.Gate();
         Fake f = new Fake("recover", VideoSession.AVC, "", log());
@@ -1591,6 +1633,7 @@ public final class VideoSessionTest {
                 firstPeerProfileChange();
                 connectRefreshesPreferredMime();
                 boundedStartupInput();
+        boundedCompleteAuInput();
                 transientRecovery();
                 directTransientRecovery(false);
                 directTransientRecovery(true);

@@ -86,6 +86,7 @@ fixture = r'''
 #include "gpu_device_loss.h"
 #include "kinect_tilt_mailbox.h"
 #include "kinect_smoothing.h"
+#include "kinect_body_selection.h"
 #include "pose_math.h"
 #include "input_publish_retry.h"
 #include "pad_route.h"
@@ -2017,6 +2018,7 @@ struct FixtureTrackerUpdates {
     FixtureMeasuredKinectLeg m_leg;
     bool m_xyzStrict=false;
     uint64_t m_xyzLastMeasured=0;
+    uint64_t m_lastPoseReceipt=0;
     uint64_t m_nonLegLastAccepted=0;
     bool m_nonLegHolding=false;
 ''' + tracker_pose + tracker_updates + r'''
@@ -2047,9 +2049,9 @@ static void testNonLegExplicitHoldExpiry() {
         FixtureTrackerUpdates role;
         role.m_legSeated=nullptr;role.m_fbtIndex=joint;
         const uint64_t t=5000+1000*joint;
-        at(t);role.UpdatePose(0,0,0,identity,true);
+        at(t);role.UpdatePose(fixtureTickMs,0,0,0,identity,true);
         assert(role.m_tracked&&!role.m_nonLegHolding&&role.m_nonLegLastAccepted==t);
-        at(t+33);role.UpdatePose(.03f,0,0,identity,true);
+        at(t+33);role.UpdatePose(fixtureTickMs,.03f,0,0,identity,true);
         assert(role.m_nonLegLastAccepted==t+33&&role.GetPose().poseIsValid);
         at(t+65);role.HoldPoseZeroVel();
         assert(role.m_nonLegHolding&&role.m_nonLegLastAccepted==t+33);
@@ -2061,25 +2063,25 @@ static void testNonLegExplicitHoldExpiry() {
         assert(output.held&&!output.frozen&&!pose.poseIsValid&&pose.result==TrackingResult_Running_OutOfRange);held(pose);
         at(t+400);role.HoldPoseZeroVel();pose=role.GetPose();
         assert(!pose.poseIsValid&&role.m_nonLegLastAccepted==t+33);held(pose);
-        at(t+433);role.UpdatePose(.4f,0,0,identity,true);
+        at(t+433);role.UpdatePose(fixtureTickMs,.4f,0,0,identity,true);
         assert(role.PoseForPublication(&output).poseIsValid&&!output.held&&!output.frozen&&!role.m_nonLegHolding&&role.m_nonLegLastAccepted==t+433);
         // No explicit loss observation: preserve pre-existing whole-body grace.
         at(t+700);assert(role.GetPose().poseIsValid&&!role.m_nonLegHolding);
         role.SetTracked(false);assert(!role.GetPose().poseIsValid&&!role.m_nonLegHolding&&role.m_nonLegLastAccepted==0);
     }
     FixtureTrackerUpdates rejected;rejected.m_legSeated=nullptr;
-    at(20000);rejected.UpdatePose(0,0,0,identity,true);
-    at(20033);rejected.UpdatePose(.02f,0,0,identity,true);
-    at(20066);rejected.UpdatePose(0,0,0,zero,true); // invalid pose, old tracked bit remains
-    at(20100);rejected.UpdatePosition(std::numeric_limits<float>::quiet_NaN(),0,0,true);
+    at(20000);rejected.UpdatePose(fixtureTickMs,0,0,0,identity,true);
+    at(20033);rejected.UpdatePose(fixtureTickMs,.02f,0,0,identity,true);
+    at(20066);rejected.UpdatePose(fixtureTickMs,0,0,0,zero,true); // invalid pose, old tracked bit remains
+    at(20100);rejected.UpdatePosition(fixtureTickMs,std::numeric_limits<float>::quiet_NaN(),0,0,true);
     assert(rejected.m_nonLegHolding&&rejected.m_nonLegLastAccepted==20033);
     at(20282);assert(rejected.GetPose().poseIsValid);held(rejected.GetPose());
     at(20283);assert(!rejected.GetPose().poseIsValid);held(rejected.GetPose());
-    at(20333);rejected.UpdatePose(.3f,0,0,identity,true,true); // preserve accepted inferred legacy semantics
+    at(20333);rejected.UpdatePose(fixtureTickMs,.3f,0,0,identity,true,true); // preserve accepted inferred legacy semantics
     assert(rejected.GetPose().poseIsValid&&!rejected.m_nonLegHolding&&rejected.m_nonLegLastAccepted==20333);
     at(20366);rejected.HoldPoseZeroVel();rejected.InvalidateOffsetPose();
     assert(!rejected.GetPose().poseIsValid&&!rejected.m_nonLegHolding&&rejected.m_nonLegLastAccepted==0);
-    at(21000);rejected.UpdatePose(0,0,0,identity,true,false,false,true);
+    at(21000);rejected.UpdatePose(fixtureTickMs,0,0,0,identity,true,false,false,true);
     at(21033);rejected.HoldPoseZeroVel();
     at(21149);assert(rejected.GetPose().poseIsValid);
     at(21150);assert(!rejected.GetPose().poseIsValid&&rejected.GetPose().result==TrackingResult_Running_OutOfRange);
@@ -2101,38 +2103,94 @@ static void testNonLegExplicitHoldExpiry() {
     at(22283);leg.UpdateMeasuredLeg(22283,true,0,.5f,0,identity);leg.seated=true;
     assert(!leg.PoseForPublication(&flags).poseIsValid&&!flags.held&&!flags.frozen);
 }
+static void testNonLegReceiptAndIndependentExpiry() {
+    const vr::HmdQuaternion_t identity{1,0,0,0};
+    const auto at=[](uint64_t ms){fixtureTickMs=ms;FixtureClock::value=FixtureClock::time_point{}+std::chrono::milliseconds(ms);};
+    for(int joint:{0,1,6,7}) {
+        FixtureTrackerUpdates role;role.m_legSeated=nullptr;role.m_fbtIndex=joint;
+        const uint64_t t=30000+uint64_t(joint)*2000;
+        at(t+20);role.UpdatePose(t,0,0,0,identity,true);
+        assert(role.m_nonLegLastAccepted==t&&role.m_lastPoseReceipt==t);
+        at(t+53);role.UpdatePose(t+33,.03f,0,0,identity,true);
+        assert(role.m_nonLegLastAccepted==t+33&&role.m_lastPoseReceipt==t+33);
+        const auto before=role.m_interp.currPos[0];
+        // Producer is blocked: no hold/loss callback arrives. The runtime
+        // still invalidates precisely at the pre-existing body grace limit.
+        vrfusion::FbtOutputFlags flags{};
+        at(t+33+1149);auto pose=role.PoseForPublication(&flags);
+        assert(pose.poseIsValid&&!flags.held&&!flags.frozen&&!role.m_nonLegHolding);
+        at(t+33+1150);pose=role.PoseForPublication(&flags);
+        assert(!pose.poseIsValid&&pose.result==TrackingResult_Running_OutOfRange&&!flags.held&&!flags.frozen);
+        for(int i=0;i<3;++i)assert(pose.vecVelocity[i]==0&&pose.vecAngularVelocity[i]==0);
+        // A late duplicate, reordered receipt or impossible future cannot
+        // move the baseline or resurrect a stale pose. A new measured sample can.
+        at(t+33+1151);const auto now=fixtureTickMs;
+        role.UpdatePose(t+33,7,0,0,identity,true);
+        role.UpdatePose(t+32,7,0,0,identity,true);
+        role.UpdatePose(now+1,7,0,0,identity,true);
+        role.UpdatePose(0,7,0,0,identity,true);
+        assert(role.m_interp.currPos[0]==before&&role.m_nonLegLastAccepted==t+33&&role.m_lastPoseReceipt==t+33);
+        assert(!role.GetPose().poseIsValid);
+        role.UpdatePose(now,.04f,0,0,identity,true);
+        assert(role.GetPose().poseIsValid&&role.m_nonLegLastAccepted==now&&role.m_lastPoseReceipt==now);
+        // A valid but rejected geometry observation consumes the receipt;
+        // sending different geometry at the same timestamp cannot bless it.
+        at(now+33);role.UpdatePose(fixtureTickMs,0,0,0,{0,0,0,0},true);
+        role.UpdatePose(fixtureTickMs,.05f,0,0,identity,true);
+        assert(role.m_nonLegLastAccepted==now&&role.m_lastPoseReceipt==now+33&&role.m_nonLegHolding);
+        role.UpdatePosition(now,0,0,0,false); // an old loss frame cannot retire newer authority
+        assert(role.m_tracked&&role.m_nonLegLastAccepted==now);
+        role.SetTracked(false);
+        role.UpdatePose(fixtureTickMs,.05f,0,0,identity,true);
+        assert(!role.GetPose().poseIsValid&&role.m_lastPoseReceipt==now+33);
+        at(now+34);role.UpdatePose(fixtureTickMs,.05f,0,0,identity,true);
+        assert(role.GetPose().poseIsValid&&role.m_nonLegLastAccepted==now+34);
+    }
+    FixtureTrackerUpdates strict;strict.m_legSeated=nullptr;
+    at(60100);strict.UpdatePose(60000,0,0,0,identity,true,false,false,true);
+    assert(strict.m_xyzLastMeasured==60000&&strict.GetPose().poseIsValid);
+    at(60149);assert(strict.GetPose().poseIsValid);
+    at(60150);auto pose=strict.GetPose();assert(!pose.poseIsValid);
+    for(int i=0;i<3;++i)assert(pose.vecVelocity[i]==0&&pose.vecAngularVelocity[i]==0);
+    at(60200);strict.UpdatePose(60050,7,0,0,identity,true,false,false,true); // exactly expired input
+    assert(strict.m_xyzLastMeasured==60000&&strict.m_lastPoseReceipt==60050&&!strict.GetPose().poseIsValid);
+    at(60201);strict.UpdatePose(60050,7,0,0,identity,true,false,false,true);
+    assert(strict.m_xyzLastMeasured==60000&&strict.m_interp.currPos[0]==0);
+    strict.UpdatePose(60201,0,0,0,identity,true,false,false,true);
+    assert(strict.GetPose().poseIsValid&&strict.m_xyzLastMeasured==60201);
+}
 static void testTrackerAcceptance() {
     const vr::HmdQuaternion_t identity{1,0,0,0},zero{0,0,0,0};
     const float nan=std::numeric_limits<float>::quiet_NaN();
     const auto at=[](uint64_t ms){fixtureTickMs=ms;FixtureClock::value=FixtureClock::time_point{}+std::chrono::milliseconds(ms);};
     FixtureTrackerUpdates tracker;
-    at(100);tracker.UpdatePose(0,0,0,zero,true,false,false,true);
+    at(100);tracker.UpdatePose(fixtureTickMs,0,0,0,zero,true,false,false,true);
     assert(!tracker.m_tracked && tracker.m_xyzLastMeasured==0);
-    at(133);tracker.UpdatePose(0,0,0,identity,true,false,false,true);
+    at(133);tracker.UpdatePose(fixtureTickMs,0,0,0,identity,true,false,false,true);
     assert(tracker.m_tracked && tracker.m_xyzLastMeasured==133);
-    at(138);tracker.UpdatePose(1,0,0,identity,true,false,false,true);
+    at(138);tracker.UpdatePose(fixtureTickMs,1,0,0,identity,true,false,false,true);
     assert(tracker.m_xyzLastMeasured==133);
-    at(166);tracker.UpdatePosition(nan,0,0,true);
+    at(166);tracker.UpdatePosition(fixtureTickMs,nan,0,0,true);
     assert(tracker.m_xyzLastMeasured==133 && tracker.m_tracked);
-    at(199);tracker.UpdatePosition(4,0,0,true);
+    at(199);tracker.UpdatePosition(fixtureTickMs,4,0,0,true);
     assert(tracker.m_xyzLastMeasured==133 && tracker.m_tracked);
-    at(232);tracker.UpdatePosition(0,0,0,false);
+    at(232);tracker.UpdatePosition(fixtureTickMs,0,0,0,false);
     assert(!tracker.m_tracked && tracker.m_xyzLastMeasured==0);
-    at(265);tracker.UpdatePosition(nan,0,0,true);
+    at(265);tracker.UpdatePosition(fixtureTickMs,nan,0,0,true);
     assert(!tracker.m_tracked && tracker.m_xyzLastMeasured==0);
-    at(298);tracker.UpdatePose(.1f,0,0,identity,true,false,true,true);
+    at(298);tracker.UpdatePose(fixtureTickMs,.1f,0,0,identity,true,false,true,true);
     assert(tracker.m_tracked&&tracker.m_xyzLastMeasured==298);
-    at(331);tracker.UpdatePose(0,0,0,zero,true,false,true,true);
+    at(331);tracker.UpdatePose(fixtureTickMs,0,0,0,zero,true,false,true,true);
     assert(!tracker.m_tracked&&tracker.m_xyzLastMeasured==0);
     // The common nonleg path serves waist, chest and BOTH elbows. A small
     // user placement change otherwise yields fake linear/rotational velocity.
     for(int joint:{0,1,6,7}) {
         FixtureTrackerUpdates role;
         const uint64_t t=1000+uint64_t(joint)*100;
-        at(t);role.UpdatePose(0,0,0,identity,true);
-        at(t+33);role.UpdatePose(.03f,0,0,identity,true);
+        at(t);role.UpdatePose(fixtureTickMs,0,0,0,identity,true);
+        at(t+33);role.UpdatePose(fixtureTickMs,.03f,0,0,identity,true);
         assert(role.m_interp.vel[0]>0);
-        at(t+66);role.UpdatePose(.12f,0,0,{0,0,1,0},true,false,true,false);
+        at(t+66);role.UpdatePose(fixtureTickMs,.12f,0,0,{0,0,1,0},true,false,true,false);
         assert(role.m_interp.currPos[0]==.12f&&role.m_interp.vel[0]==0&&role.m_interp.holdRotVel);
         assert(role.m_interp.currQuat.y==1&&role.m_interp.prevQuat.y==1&&role.m_interp.outlierFrames==0);
         role.InvalidateOffsetPose();assert(!role.m_tracked&&!role.m_interp.initialized);
@@ -2201,13 +2259,13 @@ static void testSdkSmoothingRebase() {
         for(auto& c:hands)c.UpdatePose(0,0,0,1,0,0,0);
         for(int i=0;i<8;i++) {
             if(i>=2&&i<=5)roles[i].UpdateMeasuredLeg(1000,true,0,0,0,identity,false,true);
-            else roles[i].UpdatePose(0,0,0,identity,true,false,false,true);
+            else roles[i].UpdatePose(fixtureTickMs,0,0,0,identity,true,false,false,true);
         }
         at(1033);
         for(auto& c:hands)c.UpdatePose(.03f,0,0,1,0,0,0);
         for(int i=0;i<8;i++) {
             if(i>=2&&i<=5)roles[i].UpdateMeasuredLeg(1033,true,.03f,0,0,identity,false,true);
-            else roles[i].UpdatePose(.03f,0,0,identity,true,false,false,true);
+            else roles[i].UpdatePose(fixtureTickMs,.03f,0,0,identity,true,false,false,true);
         }
         at(1066);
         // Counterfactual: .09 m filter phase shift below the velocity guard.
@@ -2242,10 +2300,10 @@ static void testSdkSmoothingRebase() {
         assert(!hands[1].m_interp.initialized);
         for(int i=0;i<8;i++) {
             if(i>=2&&i<=5)roles[i].UpdateMeasuredLeg(1066,i!=3,.12f,0,0,turn,false,true);
-            else if(i!=6)roles[i].UpdatePose(.12f,0,0,turn,true,false,false,true);
+            else if(i!=6)roles[i].UpdatePose(fixtureTickMs,.12f,0,0,turn,true,false,false,true);
             else {
                 roles[i].HoldPoseZeroVel();
-                roles[i].UpdatePose(.12f,0,0,{0,0,0,0},true,false,false,true);
+                roles[i].UpdatePose(fixtureTickMs,.12f,0,0,{0,0,0,0},true,false,false,true);
                 assert(!roles[i].m_interp.initialized&&roles[i].m_xyzLastMeasured==1033);
             }
         }
@@ -2259,14 +2317,14 @@ static void testSdkSmoothingRebase() {
         for(auto& c:hands)c.UpdatePose(.12f,0,0,float(turn.w),0,float(turn.y),0);
         for(int i=0;i<8;i++) {
             if(i>=2&&i<=5)roles[i].UpdateMeasuredLeg(1099,true,.12f,0,0,turn,false,true);
-            else roles[i].UpdatePose(.12f,0,0,turn,true,false,false,true);
+            else roles[i].UpdatePose(fixtureTickMs,.12f,0,0,turn,true,false,false,true);
         }
         rebased(hands[1]);rebased(roles[3]);rebased(roles[6]);
         at(1132);
         for(auto& c:hands)c.UpdatePose(.15f,0,0,float(turn.w),0,float(turn.y),0);
         for(int i=0;i<8;i++) {
             if(i>=2&&i<=5)roles[i].UpdateMeasuredLeg(1132,true,.15f,0,0,turn,false,true);
-            else roles[i].UpdatePose(.15f,0,0,turn,true,false,false,true);
+            else roles[i].UpdatePose(fixtureTickMs,.15f,0,0,turn,true,false,false,true);
         }
         for(auto& c:hands)assert(c.m_interp.vel[0]>0);
         // First fresh-domain sample followed by ordinary prediction (no lasting disable).
@@ -2288,7 +2346,7 @@ static void testAdaptiveElbowOutputRawGate(){
     FixtureClock::step(33);assert(f.OnKinectSample(.30f,0,0,q,false,true,4.5f));assert(near(f.currPos[0],.30)&&near(f.vel[0],0));
     FixtureClock::step(-50);assert(!f.OnKinectSample(.31f,0,0,q,false,true,4.5f));assert(!f.initialized&&near(f.vel[0],0));FixtureClock::step(100);assert(f.OnKinectSample(.30f,0,0,q,false,true,4.5f));
     f.SetAdaptivePosition(false);assert(!f.initialized);FixtureClock::step(33);assert(!f.OnKinectSample(2.f,0,0,q,true,true,4.5f));assert(!f.initialized&&f.awaitMeasuredAfterAdaptive);FixtureClock::step(33);assert(!f.OnKinectSample(2.f,0,0,q,true,true,4.5f));FixtureClock::step(33);assert(f.OnKinectSample(.25f,0,0,q,false,true,4.5f));assert(!f.awaitMeasuredAfterAdaptive);assert(near(f.currPos[0],.25)&&near(f.vel[0],0));
-    FixtureTrackerUpdates t;t.m_legSeated=nullptr;t.m_fbtIndex=6;assert(t.SetAdaptiveElbowOutput(true));assert(!t.SetAdaptiveElbowOutput(true));t.SetTracked(false);assert(!t.m_interp.adaptivePosition);FixtureClock::step(33);t.UpdatePose(1.f,0,0,q,true,true,true);assert(!t.m_tracked&&t.m_interp.awaitMeasuredAfterAdaptive);FixtureClock::step(33);t.UpdatePose(.2f,0,0,q,true,false,true);assert(t.m_tracked&&!t.m_interp.awaitMeasuredAfterAdaptive);
+    FixtureTrackerUpdates t;t.m_legSeated=nullptr;t.m_fbtIndex=6;assert(t.SetAdaptiveElbowOutput(true));assert(!t.SetAdaptiveElbowOutput(true));t.SetTracked(false);assert(!t.m_interp.adaptivePosition);FixtureClock::step(33);fixtureTickMs+=33;t.UpdatePose(fixtureTickMs,1.f,0,0,q,true,true,true);assert(!t.m_tracked&&t.m_interp.awaitMeasuredAfterAdaptive);FixtureClock::step(33);fixtureTickMs+=33;t.UpdatePose(fixtureTickMs,.2f,0,0,q,true,false,true);assert(t.m_tracked&&!t.m_interp.awaitMeasuredAfterAdaptive);
     t.m_fbtIndex=0;assert(!t.SetAdaptiveElbowOutput(true));assert(!t.m_interp.adaptivePosition);
 }
 static void testSdkSmoothingRebaseInferredAndPendingSpike() {
@@ -2301,11 +2359,11 @@ static void testSdkSmoothingRebaseInferredAndPendingSpike() {
         FixtureTrackerUpdates elbow, leg;
         at(2000);
         controller.UpdatePose(0,0,0,1,0,0,0);
-        elbow.UpdatePose(0,0,0,identity,true);
+        elbow.UpdatePose(fixtureTickMs,0,0,0,identity,true);
         leg.UpdateMeasuredLeg(2000,true,0,0,0,identity,false,true);
         at(2033);
         controller.UpdatePose(.03f,0,0,1,0,0,0);
-        elbow.UpdatePose(.03f,0,0,identity,true);
+        elbow.UpdatePose(fixtureTickMs,.03f,0,0,identity,true);
         // A measured outlier is rejected and cannot refresh leg freshness.
         leg.UpdateMeasuredLeg(2033,true,2.f,0,0,identity,false,true);
         assert(leg.m_interp.outlierFrames==1&&leg.m_xyzLastMeasured==2000);
@@ -2323,7 +2381,7 @@ static void testSdkSmoothingRebaseInferredAndPendingSpike() {
         // A first inferred sample is accepted on the new baseline exactly,
         // with neither old-domain position damping nor orientation slerp.
         controller.UpdatePose(.9f,0,0,0,0,1,0,true);
-        elbow.UpdatePose(.9f,0,0,turn,true,true,false,false);
+        elbow.UpdatePose(fixtureTickMs,.9f,0,0,turn,true,true,false,false);
         for(const auto* interp:{&controller.m_interp,&elbow.m_interp}) {
             assert(interp->currPos[0]==.9f&&interp->prevPos[0]==.9f&&interp->vel[0]==0);
             assert(interp->currQuat.y==1&&interp->prevQuat.y==1&&interp->holdRotVel);
@@ -2484,6 +2542,67 @@ static void testTrustedParallelPole() {
     assert(maxCore<.15&&maxCross<4.0&&maxRing<.6);
 }
 
+static void testPoseOutlierConsistency() {
+    const vr::HmdQuaternion_t identity{1,0,0,0}, turn{0,0,1,0};
+    const auto at=[](uint64_t ms){FixtureClock::value=FixtureClock::time_point{}+std::chrono::milliseconds(ms);};
+    for(bool adaptive:{false,true})for(float maxVel:{4.5f,11.0f}) {
+        FixturePoseInterpolator f;
+        f.SetAdaptivePosition(adaptive);at(1000);
+        assert(f.OnKinectSample(0,0,0,identity,false,true,maxVel));
+        // All of these are far beyond plausible motion from the published
+        // baseline. Three unrelated positions used to authorize a jump.
+        for(int i=1;i<=5;++i){
+            at(1000+33*i);
+            assert(!f.OnKinectSample(i%2?3.f:-3.f,0,0,turn,false,true,maxVel));
+            assert(f.outlierFrames==1&&f.currPos[0]==0&&f.vel[0]==0&&f.holdRotVel);
+        }
+        at(1198);assert(!f.OnKinectSample(3.05f,0,0,turn,false,true,maxVel));
+        assert(f.outlierFrames==2&&f.currPos[0]==0);
+        at(1231);assert(f.OnKinectSample(3.10f,0,0,turn,false,true,maxVel));
+        assert(f.currPos[0]==3.10f&&f.outlierFrames==0&&f.vel[0]==0&&f.holdRotVel&&f.currQuat.y==1);
+        if(adaptive)assert(f.adaptiveRaw[0]==3.10f);
+        // Equal/rollback/too-close host receipts cannot confirm a chain.
+        at(2000);assert(f.Reset(0,0,0,identity));
+        at(2033);assert(!f.OnKinectSample(3,0,0,turn,false,true,maxVel));
+        assert(!f.OnKinectSample(3,0,0,turn,false,true,maxVel));
+        at(2032);assert(!f.OnKinectSample(3,0,0,turn,false,true,maxVel));
+        at(2034);assert(!f.OnKinectSample(3,0,0,turn,false,true,maxVel));
+        assert(f.outlierFrames==1);
+        at(2066);assert(!f.OnKinectSample(3,0,0,turn,false,true,maxVel));
+        at(2099);assert(f.OnKinectSample(3,0,0,turn,false,true,maxVel));
+        // A missing >100ms candidate interval must start over, while the
+        // established 250ms explicit baseline-reset horizon is unchanged.
+        at(3000);assert(f.Reset(0,0,0,identity));
+        at(3033);assert(!f.OnKinectSample(3,0,0,turn,false,true,maxVel));
+        at(3150);assert(!f.OnKinectSample(3,0,0,turn,false,true,maxVel));
+        assert(f.outlierFrames==1);
+        at(3183);assert(!f.OnKinectSample(3,0,0,turn,false,true,maxVel));
+        at(3216);assert(f.OnKinectSample(3,0,0,turn,false,true,maxVel));
+        at(3500);assert(f.OnKinectSample(-3,0,0,identity,false,true,maxVel));
+        assert(f.currPos[0]==-3&&f.outlierFrames==0&&f.vel[0]==0);
+        // A normal measured point near the old baseline immediately ends
+        // the transient spike hold, without waiting for more candidates.
+        at(4000);assert(f.Reset(0,0,0,identity));
+        at(4033);assert(!f.OnKinectSample(3,0,0,turn,false,true,maxVel));
+        at(4066);assert(f.OnKinectSample(.03f,0,0,identity,false,true,maxVel));
+        assert(f.outlierFrames==0&&f.currPos[0]<.05f);
+    }
+    // Inferred or invalid geometry cannot confirm or bridge the pending
+    // tracked chain. The legacy held marker remains until actual recovery.
+    for(bool inferred:{false,true}) {
+        FixturePoseInterpolator f;at(5000);assert(f.Reset(0,0,0,identity));
+        at(5033);assert(!f.OnKinectSample(3,0,0,turn,false,true,4.5f));
+        at(5066);assert(!f.OnKinectSample(3,0,0,turn,false,true,4.5f));
+        at(5099);assert(!f.OnKinectSample(3,0,0,inferred?turn:vr::HmdQuaternion_t{0,0,0,0},inferred,true,4.5f));
+        assert(f.outlierFrames>0&&f.currPos[0]==0&&f.vel[0]==0);
+        at(5132);assert(!f.OnKinectSample(3,0,0,turn,false,true,4.5f));
+        assert(f.outlierFrames==1);
+        at(5165);assert(!f.OnKinectSample(3,0,0,turn,false,true,4.5f));
+        at(5198);assert(f.OnKinectSample(3,0,0,turn,false,true,4.5f));
+        assert(f.currPos[0]==3&&f.vel[0]==0&&f.outlierFrames==0);
+    }
+}
+
 static void testPoseValidation() {
     const vr::HmdQuaternion_t identity{1,0,0,0}, zero{0,0,0,0};
     const float nan=std::numeric_limits<float>::quiet_NaN();
@@ -2638,7 +2757,7 @@ int main() {
     testHmdWorldAlignment(); testFbtPersistenceWithoutPoseLock(); testFrozenDriverEntryPoint();
     testKinectSilenceExpiresWithoutEmptyFrames(); testRadarLifecycleRetirement();
     testPose(); testFlip(); testMirrorFacingAndHypot(); testFacingNeedsFreshImu(); testYaw(); testYawEpoch(); testNeutralYawClickQuality(); testNeutralYawOneShot();
-    testPhoneSceneRate(); testPhoneCaptureAge(); testPresenceEntry(); testPresencePublicationRetry(); testPhoneStandby(); testPhoneActivityAndHeadTranslation(); testMeasuredKinectLeg(); testForwardUpPoleContinuity(); testTrustedParallelPole(); testControllerFlipMissing(); testPoseValidation(); testTrackerAcceptance(); testNonLegExplicitHoldExpiry(); testBaseStationSelectionValidity();
+    testPhoneSceneRate(); testPhoneCaptureAge(); testPresenceEntry(); testPresencePublicationRetry(); testPhoneStandby(); testPhoneActivityAndHeadTranslation(); testMeasuredKinectLeg(); testForwardUpPoleContinuity(); testTrustedParallelPole(); testControllerFlipMissing(); testPoseValidation(); testPoseOutlierConsistency(); testTrackerAcceptance(); testNonLegExplicitHoldExpiry(); testNonLegReceiptAndIndependentExpiry(); testBaseStationSelectionValidity();
     testPadInputSourceChanges(); testPadMappingSnapshot(); testKinectTiltMailbox(); testSynchronizedTimerAndWorkerRestart(); testMirrorReadinessAndVsyncFallback(); testVirtualVsyncTiming(); testDisplayLeaseDispatch();
 }
 '''
@@ -2892,8 +3011,8 @@ chair_sit_fixture = r'''
 enum TrackingState { NOT_TRACKED, INFERRED, TRACKED };
 struct Vector4 {float x=0,y=0,z=0;};
 struct WaistCall {
-    float x=0,y=0,z=0;bool inferred=false;int updates=0,holds=0;
-    void UpdatePose(float a,float b,float c,int,bool,bool i,bool,bool){x=a;y=b;z=c;inferred=i;++updates;}
+    float x=0,y=0,z=0;bool inferred=false;int updates=0,holds=0;uint64_t receipt=0;
+    void UpdatePose(uint64_t frameMs,float a,float b,float c,int,bool,bool i,bool,bool){receipt=frameMs;x=a;y=b;z=c;inferred=i;++updates;}
     void InvalidateOffsetPose(){++holds;}
     void HoldPoseZeroVel(){++holds;}
 };
@@ -2906,8 +3025,9 @@ static bool KinectObservationFresh(uint64_t at,uint64_t now,uint64_t ttl){return
 static void ResetCase(){chairSitSession.Reset();waist={};g_optInChairSitGuard=true;}
 enum Lower { Full, HipOccluded, BothOffFloor, OneUnknown, KnownGroundedOtherMissing, OneNonfinite, LeftStraightRightOccluded, RightStraightLeftOccluded };
 static void Sample(uint64_t skeletonSampleMs,bool sitting,bool lowConfidence,Lower lower=Full,
-                   float headOverride=0.f,bool headMeasured=true,bool shoulderCenterMeasured=true,bool g_kinectSeated=false){
-    fixtureTick=skeletonSampleMs;
+                   float headOverride=0.f,bool headMeasured=true,bool shoulderCenterMeasured=true,bool g_kinectSeated=false,uint64_t processingDelayMs=0){
+    fixtureTick=skeletonSampleMs+processingDelayMs;
+    const int before=waist.updates;
     const bool guardRoomStable=true;const double heightOffset=0;
     struct {bool measured;} floorBasis{true};
     const uint64_t lastMeasuredFloorMs=skeletonSampleMs;
@@ -2934,11 +3054,14 @@ static void Sample(uint64_t skeletonSampleMs,bool sitting,bool lowConfidence,Low
     std::array<int,8> profile{};const int waistQuat=0;
     const auto resetChairSit=[](){chairSitSession.Reset();};
 ''' + section("vrfusion::FbtPoint3 waistOut = waistP;", "if (g_trackerChest)") + r'''
+    if(waist.updates!=before)assert(waist.receipt==skeletonSampleMs);
 }
 static void Chair(){ResetCase();Sample(50,false,false);Sample(100,true,false);Sample(300,true,false);}
 int main(){
     Chair();assert(waist.y==.85f&&!waist.inferred&&chairSitSession.guard.IsChairSitActive());
-    Sample(333,true,true,HipOccluded);assert(waist.y>.72f&&waist.y<.85f&&waist.inferred);
+    Sample(333,true,true,HipOccluded,0.f,true,true,false,20);
+    assert(waist.receipt==333&&fixtureTick==353); // completion is not acquisition
+    Chair();Sample(333,true,true,HipOccluded);assert(waist.y>.72f&&waist.y<.85f&&waist.inferred);
     Sample(549,true,true,HipOccluded);assert(waist.y>.72f&&waist.inferred);
     Sample(550,true,true,HipOccluded);assert(waist.y==.72f&&waist.inferred&&!chairSitSession.guard.IsChairSitActive());
     Chair();Sample(333,true,true,BothOffFloor);assert(waist.y==.72f&&!chairSitSession.guard.IsChairSitActive());
@@ -2983,8 +3106,8 @@ constexpr auto inferredState=NUI_SKELETON_POSITION_INFERRED;
 constexpr auto missingState=NUI_SKELETON_POSITION_NOT_TRACKED;
 struct Vector4 {float x=0,y=0,z=0;};
 struct ElbowCall {
-    float x=0,y=0,z=0;bool inferred=false,strict=false;int updates=0,holds=0,invalid=0;
-    void UpdatePose(float a,float b,float c,int,bool,bool i,bool,bool config){x=a;y=b;z=c;inferred=i;strict=config;++updates;}
+    float x=0,y=0,z=0;bool inferred=false,strict=false;int updates=0,holds=0,invalid=0;uint64_t receipt=0;
+    void UpdatePose(uint64_t frameMs,float a,float b,float c,int,bool,bool i,bool,bool config){receipt=frameMs;x=a;y=b;z=c;inferred=i;strict=config;++updates;}
     void InvalidateOffsetPose(){++invalid;}
     void HoldPoseZeroVel(){++holds;}
     bool SetAdaptiveElbowOutput(bool enabled){assert(!enabled);return false;}
@@ -3053,6 +3176,8 @@ static void Sample(Case c={}){
     const auto proximalQuat=[](size_t,int q){return q;};
     const bool elbowAdaptive=false;std::unique_lock<std::mutex> elbowOwner;
 ''' + section("auto applyElbowTorsoGuard =", "                        {\n                            std::lock_guard<std::mutex> lock(g_fbtMutex);") + r'''
+    if(left.updates)assert(left.receipt==skeletonSampleMs);
+    if(right.updates)assert(right.receipt==skeletonSampleMs);
 }
 static void raw(bool mirror=false){
     assert(left.updates==1&&right.updates==1&&left.x==(mirror?.04f:-.04f)&&right.x==(mirror?-.04f:.04f));
@@ -3085,6 +3210,7 @@ int main(){
     c={};c.floorAt=0;Sample(c);raw();
     c={};c.floorAt=1000;c.receipt=c.now=2000;Sample(c);raw();
     c={};c.now=1099;Sample(c);assert(left.x<-.04f&&right.x>.04f);
+    assert(left.receipt==1000&&right.receipt==1000&&fixtureTick==1099); // delayed processing
     c={};c.now=1100;Sample(c);raw();
     c={};c.now=999;Sample(c);raw();
     c={};c.before.reset();Sample(c);raw();
@@ -3378,6 +3504,8 @@ class DriverPoseTests(unittest.TestCase):
         self.assertLess(admission,kinect.index("skeletonDiag.Acquisition(vrfusion::KinectAcquisition::Frame,skeletonSampleMs);"))
         self.assertLess(admission,kinect.index("g_lastRadarFloorSampleMs = skeletonSampleMs;"))
         self.assertLess(admission,kinect.index("lastTrackedBodyMs = skeletonSampleMs;"))
+        for tracker in ("g_trackerWaist", "g_trackerChest", "g_trackerLeftElbow", "g_trackerRightElbow"):
+            self.assertIn(f"{tracker}->UpdatePose(skeletonSampleMs,",kinect)
         self.assertLess(admission,kinect.index("frameBudget.ObserveSkeletonWorkMs(GetTickCount64(), skeletonWorkMs);"))
         radar=kinect[kinect.index("if (SafeGetImageFrame(sensor, hDepthStream, &imgFrame))"):kinect.index("if ((activeMode == 1 || activeMode == 4)")]
         self.assertLess(radar.index("const uint64_t depthSampleMs = GetTickCount64();"),radar.index("pTex->LockRect"))

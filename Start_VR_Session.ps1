@@ -1024,18 +1024,48 @@ function Get-AdbDevices([string]$Adb) {
 }
 
 function Find-ConnectedPhone([string[]]$Devices, [string]$Address) {
-    $matched = @($Devices | Where-Object { $_ -match ('^{0}:\d{{1,5}}$' -f [regex]::Escape($Address)) } | Select-Object -Unique)
+    # The configured bare IP is canonical IPv4 at the call site. Only a
+    # literal endpoint on that address and a usable TCP port can be a match.
+    $pattern = '^{0}:([0-9]{{1,5}})\z' -f [regex]::Escape($Address)
+    $matched = @($Devices | Where-Object {
+        $_ -cmatch $pattern -and [int]$matches[1] -ge 1 -and [int]$matches[1] -le 65535
+    } | Select-Object -Unique)
     if ($matched.Count -eq 1) { return $matched[0] }
 }
 
 function Find-WirelessDebugService([string[]]$Rows, [string]$Address) {
-    $pattern = '^\s*(adb-[a-zA-Z0-9_-]{{1,59}})\.?\s+_adb-tls-connect\._tcp\.?\s+({0}:(\d{{1,5}}))\s*$' -f [regex]::Escape($Address)
+    # First parse *all* usable connect records, not only the selected IP.
+    # The serial is the mDNS service alias; an identical alias advertised on
+    # another IP/interface/port cannot prove which connected device it names.
+    # Match the desktop ADB parser, including bracketed IPv6 alias conflicts.
+    $pattern = '^\s*(adb-[a-zA-Z0-9_-]{1,59})\.?\s+_adb-tls-connect\._tcp\.?\s+(\S+)\s*\z'
     $services = @($Rows | ForEach-Object {
-        if ($_ -cmatch $pattern -and [int]$matches[3] -ge 1 -and [int]$matches[3] -le 65535) {
-            "$($matches[1])._adb-tls-connect._tcp|$($matches[2])"
+        if ($_ -cmatch $pattern) {
+            $alias = "$($matches[1])._adb-tls-connect._tcp"
+            $rawEndpoint = $matches[2]
+            $ip = $null
+            $endpoint = $null
+            if ($rawEndpoint -cmatch '^((?:0|[1-9][0-9]{0,2})(?:\.(?:0|[1-9][0-9]{0,2})){3}):([0-9]{1,5})\z') {
+                $rawIp = $matches[1]; $port = [int]$matches[2]
+                if ($port -ge 1 -and $port -le 65535 -and [Net.IPAddress]::TryParse($rawIp,[ref]$ip) -and
+                        $ip.AddressFamily -eq [Net.Sockets.AddressFamily]::InterNetwork -and $ip.ToString() -ceq $rawIp) {
+                    $endpoint = "${rawIp}:$port"
+                }
+            } elseif ($rawEndpoint -cmatch '^\[([^\[\]]+)\]:([0-9]{1,5})\z') {
+                $rawIp = $matches[1]; $port = [int]$matches[2]
+                if ($port -ge 1 -and $port -le 65535 -and [Net.IPAddress]::TryParse($rawIp,[ref]$ip) -and
+                        $ip.AddressFamily -eq [Net.Sockets.AddressFamily]::InterNetworkV6) {
+                    $endpoint = "[$($ip.ToString())]:$port"
+                }
+            }
+            if ($endpoint) { [pscustomobject]@{ Alias=$alias; Address=$ip.ToString(); Endpoint=$endpoint; Key="$alias|$endpoint" } }
         }
-    } | Select-Object -Unique)
-    if ($services.Count -eq 1) { return ($services[0] -split '\|', 2) }
+    })
+    $selected = @($services | Where-Object { $_.Address -ceq $Address } | Select-Object -ExpandProperty Key -Unique)
+    if ($selected.Count -ne 1) { return }
+    $alias,$endpoint = $selected[0] -split '\|', 2
+    if ($services | Where-Object { $_.Alias -ceq $alias -and $_.Endpoint -cne $endpoint }) { return }
+    return $alias,$endpoint
 }
 
 function Wait-StreamExit($Process, [int]$Milliseconds, [switch]$KeepLeases) {

@@ -239,6 +239,7 @@
     <string name="power_advice_warm">Нагрев: можно вручную снизить битрейт. Состояние кодека неизвестно.</string>
     <string name="power_advice_hot">Сильный нагрев: можно вручную снизить FPS. Состояние кодека неизвестно.</string>
     <string name="power_advice_critical">Критическое числовое показание нагрева: сделай паузу или дай телефону остыть.</string>
+    <string name="power_advice_os_severe">Android сообщает о сильной тепловой нагрузке: можно снизить FPS или сделать паузу. Состояние кодека неизвестно.</string>
     <string name="power_advice_os_critical">Android сообщает критический или более высокий тепловой статус: сделай паузу или дай телефону остыть.</string>
     <string name="power_decoder_unknown">Локальное наблюдение декодера: неизвестно. Сделай замер во время стрима.</string>
     <string name="power_decoder_wait">Локальное наблюдение декодера: ожидание полного свежего интервала (до 8 секунд).</string>
