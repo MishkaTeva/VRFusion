@@ -11,10 +11,34 @@ using namespace vrfusion_native::h2;
 namespace {
 struct FakeBinding final : VerifiedBinding {
     bool live=true;
+    std::function<void(int64_t)> probe;
     bool Current(const Scope&,int64_t decoder) const noexcept override {
+        if(probe)probe(decoder);
         return live && (decoder==0 || decoder==5);
     }
 };
+bool ownerDeadline(){
+    const Scope s{1,2,-3,4,1,1600,800,60000};
+    for(const bool visible:{false,true}){
+        for(const int64_t after:{-1,998,999,1000}){
+            int64_t tick=0;
+            auto owner=std::make_shared<FakeBinding>();
+            DecoderAck ack([&]{return tick;});
+            if(!ack.Arm(s,owner,tick)||!ack.Accept(Event::Offer,owner.get(),s,tick))return false;
+            if(visible&&(!ack.Accept(Event::Configured,owner.get(),s,tick,5)||
+                         !ack.Accept(Event::AccessUnit,owner.get(),s,tick,5,1,true)))return false;
+            tick=999;
+            // Cross the old phase deadline inside the decoder-specific check.
+            owner->probe=[&](int64_t decoder){if(decoder==5)tick=after;};
+            const bool accepted=visible?
+                ack.Accept(Event::Visible,owner.get(),s,tick,5,1,false,{1600,800,0,0,0,0,0}):
+                ack.Accept(Event::Configured,owner.get(),s,tick,5);
+            if(accepted!=(after==999))return false;
+            if(!accepted&&(ack.State()!=Phase::Retired||ack.LeaseCurrent(owner.get(),s,999)))return false;
+        }
+    }
+    return true;
+}
 const std::map<std::string,Event> events{
     {"OFFER",Event::Offer},{"CONFIGURED",Event::Configured},{"AU",Event::AccessUnit},
     {"VISIBLE",Event::Visible},{"REVOKE",Event::Revoke},{"CHECK",Event::Check}
@@ -62,5 +86,6 @@ int main(int argc,char** argv){
         }
     }
     if(!file.eof() || cases.size()!=61 || rows!=356)return 2;
+    if(!ownerDeadline()){std::cerr<<"H2 decoder callback crossed its lease\n";return 1;}
     std::cout<<"H2 C++ PASS "<<cases.size()<<" cases, "<<rows<<" transitions\n";
 }

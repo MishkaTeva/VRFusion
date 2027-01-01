@@ -2020,6 +2020,28 @@ bandwidth or selected phone identity. No automatic clipboard read or send.
 
 ### Manual Android report viewer / Ручной просмотр отчёта Android
 
-Dashboard → Android report viewer: explicitly arm the paste target, then press Ctrl+V. The five exact V1 Android local reports (occupancy, playback queue, frame timeline, VSync callbacks, power snapshot) are parsed into bounded typed fields only. Unknown, extra, malformed, oversized or multiple records are rejected. No raw text editor, automatic clipboard read, history, file, network, settings or session action. The imported result is historical and unverified, never remote retirement proof or end-to-end latency. Clear, leave the Dashboard, or lose focus to discard. This is a local viewer, not a transfer mechanism between devices.
+Dashboard → Android report viewer: explicitly arm the paste target, then press Ctrl+V. The six exact V1 Android local reports (occupancy, playback queue, frame timeline, VSync callbacks, power snapshot, resting gyroscope observation) are parsed into bounded typed fields only. Unknown, extra, malformed, oversized or multiple records are rejected. No raw text editor, automatic clipboard read, history, file, network, settings or session action. The imported result is historical and unverified, never remote retirement proof or end-to-end latency. Clear, leave the Dashboard, or lose focus to discard. This is a local viewer, not a transfer mechanism between devices.
 
 The power snapshot is copied explicitly from a recent local read (strictly under five seconds from the oldest sample), at most once per read. Only temperature, battery voltage and fixed plug/charge/thermal state are exported; no raw current, clock, charger wattage inference or identifiers. Losing scope clears the receipt. Shared synthetic JSONL golden fixtures are consumed by Java and Rust tests.
+
+The gyroscope rest export is available only after an explicitly completed local
+rest observation in the same scoped, idle and focused Settings window. It
+accepts one deliberate copy within the existing ten-second receipt lifetime;
+loss of scope, new measurement or expiry retires it. The fixed report contains
+only pair count (32–512), overlapping span (1500–3000 ms), gyro mean norm/RMS
+and accelerometer RMS as bounded aggregate integers; no axes, sensor timestamps,
+raw samples, identifiers or calibration changes. The desktop displays the
+historical aggregate only; a slow physical rotation may resemble residual gyro
+output, so the report does not prove stillness, true bias or calibration.
+
+The read-only frozen FBT comparison is additionally fenced by the current local
+Kinect selector epoch, slot and exact frozen snapshot ID. Leaving the Kinect
+tab, losing focus, an expired/changed selector route or freeze, or editing the
+comparison draft retires the pending request/result; the same later tuple does
+not resurrect it. Control Center sends the new local-only `GET_FBT_PREVIEW_V2`
+with the exact selector epoch, slot, request nonce and frozen ID; the driver
+checks the active route and immutable freeze under selector-then-FBT locks and
+echoes the tuple. The older V1 command remains available to older tools but the
+new viewer does not fall back to it. This is local scope evidence, not a
+physical or cryptographic ownership proof; it never renews the freeze or
+applies settings.

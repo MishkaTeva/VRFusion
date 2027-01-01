@@ -301,6 +301,21 @@ inline bool ParseFbtPreviewRequest(std::string_view args,FbtPreviewRequest& out)
         !ParseFbtOffsets(std::string(values[5]),next.draftOffsets)||FormatFbtOffsets(next.draftOffsets)!=values[5])return false;
     out=next;return true;
 }
+// Scoped V2 adds only a public current selector epoch/slot to the read-only
+// comparison. V1 remains unchanged for older callers, with no fallback from V2.
+struct FbtPreviewRequestV2 {KinectActiveRoute route{};FbtPreviewRequest preview{};};
+inline bool ParseFbtPreviewRequestV2(std::string_view args,FbtPreviewRequestV2& out) {
+    if(args.size()>520)return false;
+    const auto first=args.find(' ');if(first==std::string_view::npos)return false;
+    const auto epoch=args.substr(0,first);if(!KinectOpaqueHex(epoch,32))return false;
+    args.remove_prefix(first+1);const auto second=args.find(' ');if(second==std::string_view::npos||second!=1)return false;
+    const char slot=args.front();if(slot<'1'||slot>'8')return false;
+    args.remove_prefix(second+1);const auto nonceEnd=args.find(' ');if(nonceEnd==std::string_view::npos||args.empty()||args.front()=='0')return false;
+    const auto idStart=nonceEnd+1;if(idStart>=args.size()||args[idStart]=='0')return false;
+    FbtPreviewRequestV2 next{};for(size_t i=0;i<32;++i)next.route.epoch[i]=epoch[i];next.route.slot=static_cast<size_t>(slot-'0');
+    if(!ParseFbtPreviewRequest(args,next.preview))return false;
+    out=next;return true;
+}
 struct FbtPreviewDelta { unsigned mm=0, angleTenths=0; };
 using FbtPreviewDeltas = std::array<FbtPreviewDelta,8>;
 inline bool CompareFbtFrozen(const FbtFreeze& freeze,uint64_t now,uint64_t id,
@@ -324,6 +339,12 @@ inline bool CompareFbtFrozen(const FbtFreeze& freeze,uint64_t now,uint64_t id,
         next[i]={static_cast<unsigned>(std::lround(1000*distance)),static_cast<unsigned>(std::lround(3600.0/std::acos(-1.0)*std::acos(dot)))};
     }
     out=next;return true;
+}
+inline bool CompareFbtFrozenV2(const FbtFreeze& freeze,const KinectActiveRoute& active,uint64_t now,
+        const FbtPreviewRequestV2& request,FbtPreviewDeltas& out) {
+    if(!(request.route==active)||!freeze.OwnedBy(active))return false;
+    const auto& p=request.preview;
+    return CompareFbtFrozen(freeze,now,p.id,p.saved,p.savedOffsets,p.draft,p.draftOffsets,out);
 }
 using FbtAvatarTargets = std::array<FbtPoint2, 8>;
 struct FbtAvatarPose { FbtAvatarTargets joints{}, proximal{}; };

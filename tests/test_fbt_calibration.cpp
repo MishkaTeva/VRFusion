@@ -223,6 +223,25 @@ int main() {
     assert(!CompareFbtFrozen(freeze,freeze.frozenAt+kFbtFreezeHoldMs,freeze.frozenAt,previewSaved,zero,draft,xyz,diffs));
     xyz[7]={20,20,20};
     assert(!CompareFbtFrozen(freeze,freeze.frozenAt+1,freeze.frozenAt,previewSaved,zero,draft,xyz,diffs));
+    // V2 protocol binds the comparison to the exact selected route and
+    // immutable freeze, even if another provider/slot has the same frozenAt.
+    KinectActiveRoute previewRoute{};previewRoute.slot=2;previewRoute.epoch.fill('b');
+    auto scopedFreeze=freeze;scopedFreeze.route=previewRoute;scopedFreeze.generation=7;
+    const auto scopedPayload=std::string(32,'b')+" 2 42 "+std::to_string(scopedFreeze.frozenAt)+" "+FormatFbtProfile(previewSaved)+" "+FormatFbtOffsets(zero)+" "+FormatFbtProfile(draft)+" "+FormatFbtOffsets(zero);
+    FbtPreviewRequestV2 scopedReq{};
+    assert(ParseFbtPreviewRequestV2(scopedPayload,scopedReq)&&scopedReq.route==previewRoute&&scopedReq.preview.nonce==42);
+    assert(!ParseFbtPreviewRequestV2("0"+scopedPayload,scopedReq));
+    auto bad=scopedPayload;bad[33]='0';assert(!ParseFbtPreviewRequestV2(bad,scopedReq));
+    bad=scopedPayload;bad.insert(35,"0");assert(!ParseFbtPreviewRequestV2(bad,scopedReq));
+    assert(CompareFbtFrozenV2(scopedFreeze,previewRoute,scopedFreeze.frozenAt+1,scopedReq,diffs));
+    auto otherRoute=previewRoute;otherRoute.epoch.fill('c');
+    assert(!CompareFbtFrozenV2(scopedFreeze,otherRoute,scopedFreeze.frozenAt+1,scopedReq,diffs));
+    otherRoute=previewRoute;otherRoute.slot=1;
+    assert(!CompareFbtFrozenV2(scopedFreeze,otherRoute,scopedFreeze.frozenAt+1,scopedReq,diffs));
+    auto replaced=scopedFreeze;replaced.route=otherRoute;
+    assert(!CompareFbtFrozenV2(replaced,previewRoute,scopedFreeze.frozenAt+1,scopedReq,diffs));
+    assert(!CompareFbtFrozenV2(scopedFreeze,previewRoute,scopedFreeze.frozenAt+kFbtFreezeHoldMs,scopedReq,diffs));
+    assert(scopedFreeze.renewedAt==scopedFreeze.frozenAt);
     assert(freeze.renewedAt==freeze.frozenAt&&freeze.status==FbtFreezeStatus::Frozen);
 
     const uint64_t expire=freeze.frozenAt+kFbtFreezeHoldMs;

@@ -16,6 +16,7 @@ impl Request{
 #[derive(Default)] pub(crate) struct Draft{pub serial:String,prepared:Option<Request>}
 impl Draft{
     pub fn clear(&mut self){self.prepared=None;}
+    pub fn reconcile(&mut self,eligible:bool){if !eligible{self.clear();}}
     pub fn eligible(&self,primary:Option<&str>,slot:i32)->bool{primary.is_some_and(|p|serial_ok(p)&&serial_ok(&self.serial)&&!p.eq_ignore_ascii_case(&self.serial))&&(0..=3).contains(&slot)}
     pub fn prepare(&mut self,primary:Option<&str>,slot:i32,now:Instant,nonce:Option<String>){self.prepared=None;if self.eligible(primary,slot){self.prepared=nonce.and_then(|n|Request::new(primary.unwrap(),&self.serial,slot as u8,n,now));}}
     pub fn ready(&mut self,primary:Option<&str>,slot:i32,now:Instant)->Option<&str>{
@@ -27,4 +28,6 @@ impl Draft{
 #[cfg(test)]mod tests{use super::*;#[test]fn one_shot_exact_role_and_expiry(){let t=Instant::now();let c="0123456789abcdef0123456789abcdef".to_string();let mut d=Draft{serial:"second".into(),..Default::default()};
     d.prepare(Some("primary"),2,t,Some(c.clone()));assert_eq!(d.ready(Some("primary"),2,t),Some(c.as_str()));assert!(d.take(Some("primary"),2,t).is_some());assert!(d.take(Some("primary"),2,t).is_none());
     d.prepare(Some("primary"),2,t,Some(c.clone()));assert!(d.ready(Some("other"),2,t).is_none());d.prepare(Some("primary"),2,t,Some(c.clone()));assert!(d.ready(Some("primary"),1,t).is_none());d.prepare(Some("primary"),2,t,Some(c));assert!(d.ready(Some("primary"),2,t+TTL).is_none());
+    d.prepare(Some("primary"),2,t,Some("0123456789abcdef0123456789abcdef".into()));d.reconcile(false);d.reconcile(true);assert!(d.ready(Some("primary"),2,t).is_none());
+    d.prepare(Some("primary"),2,t,Some("0123456789abcdef0123456789abcdef".into()));d.reconcile(true);assert!(d.take(Some("primary"),2,t).is_some());
     assert!(!d.eligible(Some("SECOND"),2));d.serial="-bad".into();assert!(!d.eligible(Some("primary"),2));}}

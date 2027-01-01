@@ -1,9 +1,10 @@
 #pragma once
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <utility>
 
-// Offline H2 acceptance model. Serialized calls for ONE attempt, no wire
+// H2 decoder admission. Serialized calls for ONE attempt, no wire
 // parser, authentication, transport, codec or renderer. A new connection,
 // surface, route or epoch needs a new attempt and trusted binding.
 namespace vrfusion_native::h2 {
@@ -48,10 +49,26 @@ class DecoderAck {
     Phase phase_=Phase::Off;
     Scope intent_{};
     std::shared_ptr<const VerifiedBinding> owner_;
+    const std::function<int64_t()> clock_;
     int64_t since_=0, last_=0, decoder_=0, sent_=0, observed_=0, renewalFloor_=0;
     int64_t pending_=0; // One presentation, zero when consumed or superseded.
 
     bool Retire() noexcept { phase_=Phase::Retired; return false; }
+    // Validate against the old phase before Enter can replace its start.
+    // Fixture replays supply explicit event times. A live sender also samples
+    // its clock after every owner probe, without extending the phase by the
+    // time that probe took.
+    bool Confirm(const VerifiedBinding& binding,const Scope& s,int64_t decoder,
+                 int64_t now,int64_t since) noexcept {
+        if(now<last_||now-since>=leaseMs||!binding.Current(s,decoder))return false;
+        int64_t after=now;
+        if(clock_){
+            try{after=clock_();}catch(...){return false;}
+        }
+        if(after<now||after-since>=leaseMs)return false;
+        last_=after;
+        return true;
+    }
     bool Enter(Phase phase,int64_t now) noexcept {
         phase_=phase;
         since_=now;
@@ -59,14 +76,14 @@ class DecoderAck {
     }
 public:
     DecoderAck()=default; // OFF, no implicit opt-in from an incoming OFFER
+    explicit DecoderAck(std::function<int64_t()> clock):clock_(std::move(clock)){}
     DecoderAck(const DecoderAck&)=delete;
     DecoderAck& operator=(const DecoderAck&)=delete;
     Phase State() const noexcept { return phase_; } // diagnostic only, never permission
     bool Arm(const Scope& intent,std::shared_ptr<const VerifiedBinding> binding,int64_t now) noexcept {
-        if(phase_!=Phase::Off || !binding || now<0 || !intent.Valid() || !binding->Current(intent,0))return false;
+        if(phase_!=Phase::Off || !binding || now<0 || !intent.Valid() || !Confirm(*binding,intent,0,now,now))return false;
         intent_=intent;
         owner_=std::move(binding);
-        last_=now;
         return Enter(Phase::Armed,now);
     }
 
@@ -74,8 +91,8 @@ public:
     // wait for the eighth startup AU's VISIBLE without discarding the owner.
     bool LeaseCurrent(const VerifiedBinding* binding,const Scope& s,int64_t now) noexcept {
         if(phase_==Phase::Off||phase_==Phase::Retired)return false;
-        if(binding!=owner_.get()||!intent_.Matches(s)||now<last_||now-since_>=leaseMs||!owner_->Current(intent_,decoder_))return Retire();
-        last_=now;return true;
+        if(binding!=owner_.get()||!intent_.Matches(s)||!Confirm(*owner_,intent_,decoder_,now,since_))return Retire();
+        return true;
     }
     bool ReadyToAdmit()const noexcept{return phase_==Phase::Visible||(phase_==Phase::Configured&&sent_<startupLimit);}
 
@@ -87,8 +104,7 @@ public:
     bool Accept(Event event,const VerifiedBinding* binding,const Scope& s,int64_t now,
                 int64_t decoder=0,int64_t ordinal=0,bool idrWithHeaders=false,Output output={}) noexcept {
         if(phase_==Phase::Off || phase_==Phase::Retired)return false;
-        if(now<last_ || now-since_>=leaseMs || !owner_->Current(intent_,decoder_))return Retire();
-        last_=now;
+        if(!Confirm(*owner_,intent_,decoder_,now,since_))return Retire();
         if(binding!=owner_.get() || s.attempt!=intent_.attempt)return false;
         if(!intent_.Matches(s) || event==Event::Revoke)return Retire();
         if(event==Event::Offer){
@@ -96,7 +112,7 @@ public:
             return Enter(Phase::Offered,now);
         }
         if(event==Event::Configured && phase_==Phase::Offered){
-            if(decoder<=0 || !owner_->Current(intent_,decoder))return Retire();
+            if(decoder<=0 || !Confirm(*owner_,intent_,decoder,last_,since_))return Retire();
             decoder_=decoder;
             return Enter(Phase::Configured,now);
         }

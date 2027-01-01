@@ -56,6 +56,20 @@ final class LocalDiagnosticExport {
                 ",\"median_interval_us\":"+Math.round(r.medianMs*1000)+
                 ",\"jitter_p95_us\":"+Math.round(r.jitterP95Ms*1000)+"}";
     }
+    /** Aggregated local rest observation, not raw axes, physical stillness,
+     * calibration, orientation, bias estimate or measured input latency. */
+    static String gyroRest(GyroRestDiagnostic.Result r){
+        if(r==null||r.pairCount<GyroRestDiagnostic.MIN_PAIRS||r.pairCount>GyroRestDiagnostic.MAX_SAMPLES||
+                r.elapsedNs<GyroRestDiagnostic.MIN_SPAN_NS||r.elapsedNs>GyroRestDiagnostic.MAX_DURATION_NS||
+                !bounded(r.gyroMeanNorm,0,GyroRestDiagnostic.MAX_GYRO_NORM)||
+                !bounded(r.gyroRms,0,GyroRestDiagnostic.MAX_GYRO_RMS)||!bounded(r.accelRms,0,GyroRestDiagnostic.MAX_ACCEL_RMS))return null;
+        return PREFIX+"\"kind\":\"gyro_rest_observation\",\"pair_count\":"+r.pairCount+
+                ",\"span_ms\":"+Math.round(r.elapsedNs/1_000_000.0)+
+                ",\"gyro_mean_norm_urad_s\":"+Math.round(r.gyroMeanNorm*1_000_000)+
+                ",\"gyro_rms_urad_s\":"+Math.round(r.gyroRms*1_000_000)+
+                ",\"accel_rms_mm_s2\":"+Math.round(r.accelRms*1000)+"}";
+    }
+    static TimedReceipt gyroRestReceipt(GyroRestDiagnostic.Result r,long at){return new TimedReceipt(gyroRest(r),at);}
     static TimedReceipt timelineReceipt(FrameTimelineSample.Result r,long at){return new TimedReceipt(timeline(r),at);}
     static TimedReceipt vsyncReceipt(VsyncCallbackSample.Result r,long at){return new TimedReceipt(vsync(r),at);}
 
@@ -69,6 +83,7 @@ final class LocalDiagnosticExport {
             this.finished=finished;high=finished;
             this.value=finished>=0?value:null;
         }
+        void clear(){value=null;}
         String current(long now,boolean eligible){
             if(!eligible||value==null||now<high||now<finished||
                     now-finished>=FrameTimelineSample.RESULT_TTL_NS){value=null;return null;}

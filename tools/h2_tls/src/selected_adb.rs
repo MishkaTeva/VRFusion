@@ -344,10 +344,29 @@ impl<'a, F: Fn(Option<&TcpStream>) -> Option<Selection<'a>>, A: Fn(&TcpStream) -
     }
 }
 
-/// The owner must supply a nonblocking, independently verified lease. Invalidate
-/// on reselect (even the same serial), detach, server exit or lost supervision.
-/// For Some(socket), also attest that the peer belongs to that very daemon.
-/// Return None if uncertain. No real owner is wired into the example.
+#[cfg(any(windows, test))]
+fn setup_deadline(budget: Duration) -> Instant {
+    Instant::now() + budget.min(Duration::from_secs(5))
+}
+
+// Owner callbacks may cross the deadline, even when they return success.
+// Use the checked timestamp for renewal as well as for the time left.
+#[cfg(any(windows, test))]
+fn confirmed_at(
+    until: Instant,
+    current: impl FnOnce() -> bool,
+    now: impl Fn() -> Instant,
+) -> Option<Instant> {
+    let before = now();
+    if before >= until || !current() {
+        return None;
+    }
+    let after = now();
+    (before <= after && after < until).then_some(after)
+}
+
+/// The caller invalidates the selection on reselect (even the same serial)
+/// or detach. The daemon attests each fresh socket before the first request.
 #[cfg(windows)]
 pub fn prepare_selected_windows<'a>(
     pc: Identity,
@@ -356,6 +375,7 @@ pub fn prepare_selected_windows<'a>(
     current: impl Fn() -> Option<Selection<'a>>,
     budget: Duration,
 ) -> Option<Candidate> {
+    let until = setup_deadline(budget);
     if [
         "ADB_SERVER_SOCKET",
         "ANDROID_ADB_SERVER_ADDRESS",
@@ -367,9 +387,9 @@ pub fn prepare_selected_windows<'a>(
     {
         return None;
     }
-    if daemon.verify(None)? != selected.daemon_epoch || current()? != selected {
-        return None;
-    }
+    let owner_current =
+        || daemon.verify(None) == Some(selected.daemon_epoch) && current() == Some(selected);
+    confirmed_at(until, owner_current, Instant::now)?;
     let result = prepare_bound(
         5037,
         pc,
@@ -382,10 +402,10 @@ pub fn prepare_selected_windows<'a>(
             }
         },
         |socket| daemon.verify(Some(socket)) == Some(selected.daemon_epoch),
-        budget,
+        until,
     )?;
-    (daemon.verify(None) == Some(selected.daemon_epoch) && current() == Some(selected))
-        .then_some(result)
+    confirmed_at(until, owner_current, Instant::now)?;
+    Some(result)
 }
 
 #[cfg(test)]
@@ -396,7 +416,14 @@ fn prepare_on<'a>(
     current: impl Fn(Option<&TcpStream>) -> Option<Selection<'a>>,
     budget: Duration,
 ) -> Option<Candidate> {
-    prepare_bound(port, pc, selected, current, |_| true, budget)
+    prepare_bound(
+        port,
+        pc,
+        selected,
+        current,
+        |_| true,
+        setup_deadline(budget),
+    )
 }
 
 #[cfg(any(windows, test))]
@@ -406,9 +433,8 @@ fn prepare_bound<'a>(
     selected: Selection<'a>,
     current: impl Fn(Option<&TcpStream>) -> Option<Selection<'a>>,
     attest: impl Fn(&TcpStream) -> bool,
-    budget: Duration,
+    until: Instant,
 ) -> Option<Candidate> {
-    let until = Instant::now() + budget.min(Duration::from_secs(5));
     if !selected.valid() {
         return None;
     }
@@ -454,28 +480,30 @@ struct VideoLife<'a> {
 #[cfg(any(windows, test))]
 impl VideoLife<'_> {
     fn remaining(&self) -> Option<Duration> {
+        let (now, until) = self.checked_window(Instant::now)?;
+        Some(until - now)
+    }
+    fn checked_window(&self, now: impl Fn() -> Instant) -> Option<(Instant, Instant)> {
         if self.retired.get() {
             return None;
         }
-        let left = self
-            .window
-            .get()
-            .min(self.hard)
-            .checked_duration_since(Instant::now())
-            .filter(|d| !d.is_zero());
-        if left.is_none() || !(self.owner)() {
+        let until = self.window.get().min(self.hard);
+        let Some(at) = confirmed_at(until, &self.owner, now) else {
             self.retired.set(true);
             return None;
-        }
-        left
+        };
+        Some((at, until))
     }
-    fn begin_window(&self, budget: Duration) -> bool {
-        if self.remaining().is_none() || budget.is_zero() {
+    fn begin_window(&self, budget: Duration, now: impl Fn() -> Instant) -> bool {
+        if budget.is_zero() {
             self.retired.set(true);
             return false;
         }
+        let Some((at, _)) = self.checked_window(now) else {
+            return false;
+        };
         self.window
-            .set((Instant::now() + budget.min(Duration::from_secs(1))).min(self.hard));
+            .set((at + budget.min(Duration::from_secs(1))).min(self.hard));
         true
     }
 }
@@ -552,7 +580,7 @@ impl SelectedVideo<'_> {
     /// Begin one bounded complete control record/AU transaction. No extension
     /// of an expired window or of the fixed 30-second test lifetime.
     pub fn begin_io_window(&mut self, budget: Duration) -> bool {
-        if !self.channel.is_current() || !self.life.begin_window(budget) {
+        if !self.channel.is_current() || !self.life.begin_window(budget, Instant::now) {
             self.channel.retire();
             return false;
         }
@@ -599,6 +627,7 @@ pub fn open_selected_video_windows<'a>(
     scope_current: impl Fn() -> bool + 'a,
     budget: Duration,
 ) -> Option<SelectedVideo<'a>> {
+    let until = setup_deadline(budget);
     if [
         "ADB_SERVER_SOCKET",
         "ANDROID_ADB_SERVER_ADDRESS",
@@ -612,9 +641,15 @@ pub fn open_selected_video_windows<'a>(
     }
     let selected = candidate.selected.clone();
     let epoch = selected.daemon_epoch;
-    if daemon.verify(None)? != epoch || current()? != selected.view() || !scope_current() {
-        return None;
-    }
+    confirmed_at(
+        until,
+        || {
+            daemon.verify(None) == Some(epoch)
+                && current() == Some(selected.view())
+                && scope_current()
+        },
+        Instant::now,
+    )?;
     open_video_bound(
         5037,
         candidate,
@@ -626,7 +661,7 @@ pub fn open_selected_video_windows<'a>(
         }),
         |socket| daemon.verify(Some(socket)) == Some(epoch),
         || daemon.verify(None) == Some(epoch),
-        budget,
+        until,
     )
 }
 
@@ -641,6 +676,7 @@ pub(crate) fn open_selected_video_owned_windows(
     current: Rc<dyn Fn() -> bool>,
     budget: Duration,
 ) -> Option<SelectedVideo<'static>> {
+    let until = setup_deadline(budget);
     if [
         "ADB_SERVER_SOCKET",
         "ANDROID_ADB_SERVER_ADDRESS",
@@ -653,9 +689,11 @@ pub(crate) fn open_selected_video_owned_windows(
         return None;
     }
     let epoch = candidate.selection().daemon_epoch;
-    if daemon.verify(None)? != epoch || !current() {
-        return None;
-    }
+    confirmed_at(
+        until,
+        || daemon.verify(None) == Some(epoch) && current(),
+        Instant::now,
+    )?;
     let held = daemon.clone();
     open_video_bound(
         5037,
@@ -664,7 +702,7 @@ pub(crate) fn open_selected_video_owned_windows(
         Box::new(move || held.liveness_epoch() == Some(epoch) && current()),
         |socket| daemon.verify(Some(socket)) == Some(epoch),
         || daemon.verify(None) == Some(epoch),
-        budget,
+        until,
     )
 }
 
@@ -676,14 +714,13 @@ fn open_video_bound<'a>(
     owner: Box<dyn Fn() -> bool + 'a>,
     attest: impl Fn(&TcpStream) -> bool,
     final_owner: impl Fn() -> bool,
-    budget: Duration,
+    until: Instant,
 ) -> Option<SelectedVideo<'a>> {
     use ring::rand::{SecureRandom, SystemRandom};
     if !scope.valid()
         || !candidate.selected.view().valid()
         || candidate.pc.born.elapsed() >= OFFER_TTL
-        || budget.is_zero()
-        || !owner()
+        || confirmed_at(until, &owner, Instant::now).is_none()
     {
         return None;
     }
@@ -691,7 +728,6 @@ fn open_video_bound<'a>(
     SystemRandom::new().fill(&mut challenge).ok()?;
     let arg = scope.provision_argument(candidate.pc.pin(), challenge)?;
     let now = Instant::now();
-    let until = now + budget.min(Duration::from_secs(5));
     let selected = candidate.selected.view();
     let life = Rc::new(VideoLife {
         owner,
@@ -739,7 +775,7 @@ fn open_video_bound<'a>(
         Box::new(move || check.remaining().is_some()) as Box<dyn Fn() -> bool + 'a>,
     )
     .ok()?;
-    if !life.begin_window(Duration::from_secs(1)) {
+    if !life.begin_window(Duration::from_secs(1), Instant::now) {
         return None;
     }
     Some(SelectedVideo {
@@ -934,6 +970,100 @@ mod tests {
     }
 
     #[test]
+    fn owner_check_cannot_renew_expired_window() {
+        let tick = Duration::from_nanos(1);
+        let end = Instant::now() + LIMIT;
+        for (window, hard) in [(end, end + LIMIT), (end + LIMIT, end)] {
+            for after in [end, end + tick] {
+                let clock = Cell::new(end - tick);
+                let life = VideoLife {
+                    owner: Box::new(|| {
+                        clock.set(after);
+                        true
+                    }),
+                    hard,
+                    window: Cell::new(window),
+                    retired: Cell::new(false),
+                    poll: Cell::new(false),
+                };
+                assert!(!life.begin_window(LIMIT, || clock.get()));
+                assert_eq!(life.window.get(), window);
+                assert!(life.retired.get());
+                assert!(!life.begin_window(LIMIT, || end - tick));
+            }
+        }
+    }
+
+    #[test]
+    fn renewal_uses_confirmed_time_and_never_exceeds_hard_stop() {
+        let tick = Duration::from_nanos(1);
+        let end = Instant::now() + LIMIT;
+        let clock = Cell::new(end - tick - tick);
+        let life = VideoLife {
+            owner: Box::new(|| {
+                clock.set(clock.get() + tick);
+                true
+            }),
+            hard: end + Duration::from_secs(1),
+            window: Cell::new(end),
+            retired: Cell::new(false),
+            poll: Cell::new(false),
+        };
+        assert!(life.begin_window(LIMIT, || clock.get()));
+        assert_eq!(life.window.get(), end - tick + Duration::from_secs(1));
+        clock.set(life.hard - tick - tick - tick);
+        assert!(life.begin_window(LIMIT, || clock.get()));
+        assert_eq!(life.window.get(), life.hard);
+        clock.set(life.hard - tick);
+        assert!(life.checked_window(|| clock.get()).is_none());
+        assert!(life.retired.get());
+    }
+
+    #[test]
+    fn expired_setup_cannot_publish_after_successful_owner_check() {
+        let end = Instant::now() + LIMIT;
+        let clock = Cell::new(end - Duration::from_nanos(1));
+        assert!(confirmed_at(
+            end,
+            || {
+                clock.set(end);
+                true
+            },
+            || clock.get()
+        )
+        .is_none());
+        assert!(confirmed_at(end, || panic!("already expired"), || end).is_none());
+        assert!(confirmed_at(end, || false, Instant::now).is_none());
+    }
+
+    #[test]
+    fn expired_setup_cannot_start_video_route() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let phone = Identity::create(true).unwrap();
+        let candidate = Candidate {
+            selected: OwnedSelection::from_selection(ROUTE),
+            pc: Identity::new().unwrap(),
+            phone_der: phone.public_der().to_vec(),
+            phone_pin: phone.pin(),
+        };
+        assert!(open_video_bound(
+            listener.local_addr().unwrap().port(),
+            candidate,
+            VIDEO_SCOPE,
+            Box::new(|| panic!("owner queried after expiry")),
+            |_| panic!("unexpected socket"),
+            || panic!("unexpected handoff"),
+            Instant::now(),
+        )
+        .is_none());
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[test]
     fn exact_pin_fragmented_stdout_and_exit() {
         let phone = Identity::new().unwrap();
         let text = bundle(phone.public_der());
@@ -1045,7 +1175,7 @@ mod tests {
                 ROUTE,
                 |_| Some(ROUTE),
                 |_| false,
-                LIMIT
+                setup_deadline(LIMIT)
             )
             .is_none());
             server.join().unwrap();
@@ -1155,7 +1285,7 @@ mod tests {
                     attestations.set(attestations.get() + 1);
                     true
                 },
-                LIMIT,
+                setup_deadline(LIMIT),
             )
             .unwrap();
             let check = live.clone();
@@ -1169,7 +1299,7 @@ mod tests {
                     true
                 },
                 || true,
-                LIMIT,
+                setup_deadline(LIMIT),
             )
             .unwrap();
             assert_eq!(attestations.get(), 5);

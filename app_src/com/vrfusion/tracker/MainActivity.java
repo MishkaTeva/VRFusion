@@ -2541,7 +2541,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         final Button updateBtn;
         final Button cableZero,cableDisable;
         final TextView cableReport;
-        final Button gyroRestButton, gyroRestCancel;
+        final Button gyroRestButton, gyroRestCancel, gyroRestCopy;
+        private LocalDiagnosticExport.TimedReceipt gyroRestExport;
         final TextView gyroRestReport;
         final Button magneticRead,magneticCancel;
         final TextView magneticReport;
@@ -3062,6 +3063,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             addHint(controls, R.string.gyro_rest_scope_hint);
             gyroRestButton = createStyledButton(text(R.string.gyro_rest_start), UI_CARD);
             gyroRestCancel = createStyledButton(text(R.string.gyro_rest_cancel), UI_CARD);
+            gyroRestCopy = createStyledButton(text(R.string.local_diag_copy), UI_CARD);gyroRestCopy.setEnabled(false);
             gyroRestReport = label(text(R.string.gyro_rest_idle), 12, UI_MUTED, false);
             gyroRestButton.setEnabled(false);
             gyroRestCancel.setEnabled(false);
@@ -3069,7 +3071,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             addWeighted(gyroActions, gyroRestButton, 1f);
             addWeighted(gyroActions, gyroRestCancel, 1f);
             controls.addView(gyroActions);
-            controls.addView(gyroRestReport);
+            controls.addView(gyroRestReport);controls.addView(gyroRestCopy);
+            gyroRestCopy.setOnClickListener(v -> copyGyroRest());
             gyroRestButton.setOnClickListener(v -> beginGyroRest());
             gyroRestCancel.setOnClickListener(v -> {
                 if (settingsPanel != this || settingsDialog != dialog) return;
@@ -3644,6 +3647,11 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
                     if (!scope.current()) return;
                     gyroRestCollecting = false;
                     gyroRestReport.setText(formatGyroRest(completion));
+                    if(completion.end==AndroidGyroRestProbe.End.MEASURED&&completion.result!=null&&gyroRestExportAllowed()){
+                        LocalDiagnosticExport.TimedReceipt candidate=LocalDiagnosticExport.gyroRestReceipt(completion.result,SystemClock.elapsedRealtimeNanos());
+                        gyroRestExport=candidate;
+                        gyroRestCopy.postDelayed(() -> {if(gyroRestExport==candidate&&candidate.current(SystemClock.elapsedRealtimeNanos(),gyroRestExportAllowed())==null)clearGyroRestExport();},FrameTimelineSample.RESULT_TTL_NS/1_000_000L);
+                    }
                     reconcileGyroRest();
                 });
             } catch (RuntimeException unavailable) {
@@ -3677,7 +3685,24 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             }
         }
 
+        private boolean gyroRestExportAllowed(){
+            return gyroRestScope!=null&&gyroRestScope.current()&&!gyroRestCollecting&&!magneticRunning()&&
+                    (gyroRestProbe==null||!gyroRestProbe.running())&&proximityInteractiveUnlocked()&&cameraDialog==null;
+        }
+        private void clearGyroRestExport(){
+            if(gyroRestExport!=null)gyroRestExport.clear();gyroRestExport=null;
+            if(gyroRestCopy!=null){gyroRestCopy.setEnabled(false);gyroRestCopy.setText(text(R.string.local_diag_copy));}
+        }
+        private void copyGyroRest(){
+            LocalDiagnosticExport.TimedReceipt receipt=gyroRestExport;
+            if(receipt==null)return;
+            String value=receipt.current(SystemClock.elapsedRealtimeNanos(),gyroRestExportAllowed()&&diagnosticCopyVisible(gyroRestCopy));
+            String checked=receipt.current(SystemClock.elapsedRealtimeNanos(),gyroRestExport==receipt&&gyroRestExportAllowed()&&diagnosticCopyVisible(gyroRestCopy));
+            boolean copied=value!=null&&value.equals(checked)&&copyLocalDiagnostic(checked);
+            clearGyroRestExport();if(copied)gyroRestCopy.setText(text(R.string.local_diag_copied));
+        }
         void clearGyroRestView() {
+            clearGyroRestExport();
             gyroRestScope = null;
             gyroRestCollecting = false;
             gyroRestReport.setText(text(R.string.gyro_rest_idle));
@@ -3695,6 +3720,9 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             gyroRestButton.setEnabled(allowed && !gyroRestCollecting && !magneticRunning()
                     && (gyroRestProbe == null || !gyroRestProbe.running()));
             gyroRestCancel.setEnabled(gyroRestScope != null);
+            boolean copyReady=gyroRestExport!=null&&gyroRestExport.current(SystemClock.elapsedRealtimeNanos(),gyroRestExportAllowed())!=null;
+            if(gyroRestExport!=null&&!copyReady)clearGyroRestExport();
+            gyroRestCopy.setEnabled(copyReady);
             reconcileMagnetic();
         }
 

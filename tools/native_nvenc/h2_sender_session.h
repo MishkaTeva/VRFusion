@@ -32,23 +32,41 @@ class SenderSession {
     std::string partial_;int64_t partialAt_=0,sent_=0,observed_=0;
     bool retired_=false;
     bool Retire()noexcept{if(!retired_){retired_=true;transport_.Close();}return false;}
-    bool Lease(){return !retired_&&ack_.LeaseCurrent(binding_.get(),scope_,now_());}
+    bool PartialFresh(int64_t now)const noexcept{
+        return partial_.empty()||(partialAt_>=0&&now>=partialAt_&&now-partialAt_<250);
+    }
+    bool Lease(){
+        if(retired_)return false;
+        const auto now=now_();
+        return PartialFresh(now)&&ack_.LeaseCurrent(binding_.get(),scope_,now);
+    }
+    // A short write may have consumed bytes before revocation. Never send
+    // another fragment or flush the remainder on that expired permission.
+    ptrdiff_t WritePart(const uint8_t* p,size_t n){
+        if(!Lease())return -1;
+        const auto written=transport_.Write(p,n);
+        if(written<=0||static_cast<size_t>(written)>n||!Lease())return -1;
+        return written;
+    }
+    bool Flush(){return Lease()&&transport_.Flush()&&Lease();}
     bool SendAll(std::string_view s){
         const auto* p=reinterpret_cast<const uint8_t*>(s.data());size_t n=s.size();
-        while(n){const auto w=transport_.Write(p,n);if(w<=0||static_cast<size_t>(w)>n)return false;p+=w;n-=static_cast<size_t>(w);}return true;
+        while(n){const auto w=WritePart(p,n);if(w<=0)return false;p+=w;n-=static_cast<size_t>(w);}return true;
     }
     bool Control(const wire::Record& r){
         const auto now=now_();
-        if(r.kind==wire::Kind::Revoke)return Retire();
+        if(!PartialFresh(now)||r.kind==wire::Kind::Revoke)return Retire();
         if(ack_.State()==Phase::Offered){
             if(r.kind!=wire::Kind::Configured||r.decoder<=0)return Retire();
             binding_->decoder=r.decoder;
-            return ack_.Accept(Event::Configured,binding_.get(),scope_,now,r.decoder)||Retire();
+            if(ack_.Accept(Event::Configured,binding_.get(),scope_,now,r.decoder))return true;
+            binding_->decoder=0;
+            return Retire();
         }
         if(r.kind!=wire::Kind::Visible||r.decoder!=binding_->decoder||!r.output||r.ordinal<=observed_||r.ordinal>sent_)return Retire();
         observed_=r.ordinal;
         if(ack_.Accept(Event::Visible,binding_.get(),scope_,now,r.decoder,r.ordinal,false,*r.output))
-            return ack_.Accept(Event::Check,binding_.get(),scope_,now,r.decoder,r.ordinal)||Retire();
+            return ack_.Accept(Event::Check,binding_.get(),scope_,now_(),r.decoder,r.ordinal)||Retire();
         // A delayed already-in-flight VISIBLE deliberately does not renew
         // the lease, but is not a new presentation grant or protocol error.
         return ack_.State()!=Phase::Retired||Retire();
@@ -56,30 +74,39 @@ class SenderSession {
     bool Pump(){
         for(unsigned j=0;j<8;++j){
             if(!Lease())return Retire();
-            if(!partial_.empty()&&(now_()<partialAt_||now_()-partialAt_>=250))return Retire();
             std::array<uint8_t,512> chunk{};const auto n=transport_.Poll(chunk.data(),chunk.size());
-            if(n<0||static_cast<size_t>(n)>chunk.size())return Retire();
+            // Even a no-data poll can cross the decoder or partial-line
+            // deadline, or lose its owner while the transport is running.
+            if(n<0||static_cast<size_t>(n)>chunk.size()||!Lease())return Retire();
             if(!n)return true;
             for(ptrdiff_t i=0;i<n;++i){
                 const auto c=chunk[static_cast<size_t>(i)];
                 if(c!=10&&(c<32||c>126))return Retire();
                 if(partial_.empty())partialAt_=now_();
                 partial_.push_back(static_cast<char>(c));if(partial_.size()>wire::MaxLineBytes)return Retire();
-                if(c==10){auto record=wire::Parse(partial_,challenge_,scope_);partial_.clear();if(!record||!Control(*record))return Retire();}
+                if(c==10){
+                    const auto record=wire::Parse(partial_,challenge_,scope_);
+                    if(!record||!Control(*record))return Retire();
+                    partial_.clear();
+                }
             }
         }
         return Lease()||Retire(); // bounded per frame; continuation next poll
     }
 public:
     SenderSession(SenderTransport& t,Scope scope,std::string challenge,std::function<int64_t()> now,std::function<void()> wait):
-        transport_(t),scope_(scope),challenge_(std::move(challenge)),now_(std::move(now)),wait_(std::move(wait)),binding_(std::make_shared<Binding>(t,scope)),sender_(scope.codec){}
+        transport_(t),scope_(scope),challenge_(std::move(challenge)),now_(std::move(now)),wait_(std::move(wait)),
+        binding_(std::make_shared<Binding>(t,scope)),ack_([this]{
+            const auto checked=now_();
+            return PartialFresh(checked)?checked:int64_t{-1};
+        }),sender_(scope.codec){}
     SenderSession(const SenderSession&)=delete;SenderSession& operator=(const SenderSession&)=delete;
     ~SenderSession(){Retire();}
     bool Start(){
         try{
             if(retired_||!now_||!wait_||!wire::Hex(challenge_,32)||!ack_.Arm(scope_,binding_,now_())||!ack_.Accept(Event::Offer,binding_.get(),scope_,now_()))return Retire();
             const auto offer=wire::Encode({wire::Kind::Offer,scope_,0,0,{}},challenge_);
-            if(offer.empty()||!transport_.Window(1000)||!SendAll(offer)||!transport_.Flush())return Retire();
+            if(offer.empty()||!transport_.Window(1000)||!SendAll(offer)||!Flush())return Retire();
             for(unsigned i=0;i<1100;++i){if(!Pump())return false;if(ack_.State()==Phase::Configured)return true;wait_();}
         }catch(...){return Retire();}return Retire();
     }
@@ -94,8 +121,8 @@ public:
         try{
             if(!AllowEncode()||!transport_.Window(500))return Retire();
             auto admit=[&](int64_t ordinal,bool startup){if(!ack_.Accept(Event::AccessUnit,binding_.get(),scope_,now_(),binding_->decoder,ordinal,startup))return false;sent_=ordinal;return true;};
-            auto write=[&](const uint8_t* p,size_t bytes){return transport_.Write(p,bytes);};
-            if(!sender_.Send(data,n,admit,write)||!transport_.Flush())return Retire();
+            auto write=[&](const uint8_t* p,size_t bytes){return WritePart(p,bytes);};
+            if(!sender_.Send(data,n,admit,write)||!Flush())return Retire();
             return Pump();
         }catch(...){return Retire();}
     }

@@ -1,4 +1,5 @@
 #include "../driver_vrfusion/src/kinect_body_selection.h"
+#include "../driver_vrfusion/src/kinect_pair_cadence.h"
 #include "../driver_vrfusion/src/kinect_diagnostic.h"
 #include "../driver_vrfusion/src/driver_command_dispatch.h"
 #include <cassert>
@@ -65,6 +66,51 @@ void BackwardsAndSdkDisconnect() {
     KinectBodySelection top;
     const auto max=std::numeric_limits<std::uint64_t>::max();
     Check(top.Observe(Frame{a},max-1150),0);assert(!top.Expire(max-1));assert(top.Expire(max));
+}
+void RollbackDuringGrace() {
+    using namespace vrfusion;
+    for (const Frame& missed : {Frame{},Frame{b},Frame{a,a},Frame{invalid}}) {
+        KinectBodySelection s;
+        Check(s.Observe(Frame{a},100),0);
+        Check(s.Observe(missed,300),std::nullopt,missed[0].tracked);
+        // The rejected frame advances the clock, but cannot renew the body.
+        Check(s.Observe(Frame{a},299),std::nullopt,true);
+        assert(s.Terminal()==KinectSelectionTerminal::InvalidClock);
+        Check(s.Observe(Frame{a},301),std::nullopt,true);
+        assert(s.Disconnect()&&s.Terminal()==KinectSelectionTerminal::InvalidClock);
+
+        KinectBodySelection grace;
+        Check(grace.Observe(Frame{a},100),0);
+        Check(grace.Observe(missed,1249),std::nullopt,missed[0].tracked);
+        assert(grace.Expire(1250)&&grace.Terminal()==KinectSelectionTerminal::Gap);
+    }
+    KinectBodySelection poll;
+    Check(poll.Observe(Frame{a},100),0);
+    assert(!poll.Expire(350));
+    assert(poll.Expire(349)&&poll.Terminal()==KinectSelectionTerminal::InvalidClock);
+    KinectBodySelection sameTick;
+    Check(sameTick.Observe(Frame{a},100),0);
+    assert(!sameTick.Expire(200));
+    Check(sameTick.Observe(Frame{b,a},200),1);
+    assert(!sameTick.Expire(1349)&&sameTick.Expire(1350));
+}
+bool RegressedBodyCannotFeedDepth() {
+    using namespace vrfusion;
+    KinectBodySelection s;
+    DepthPairWindow pair;
+    KinectActiveRoute route;
+    route.slot=1;route.epoch.fill('a');
+    Check(s.Observe(Frame{a},100),0);
+    assert(pair.Skeleton(route,a.id,0,false,900,100));
+    assert(pair.Depth(route,0,false,901,101));
+    Check(s.Observe(Frame{b},300),std::nullopt,true);
+    pair.Reset();
+    // Both SDK clocks increase, yet the host clock moved back after loss.
+    // Only selected skeletons may start a fresh metadata pair.
+    const auto d=s.Observe(Frame{a},299);
+    if(d.index)pair.Skeleton(route,a.id,0,false,1000,299);
+    const bool paired=pair.Depth(route,0,false,1001,300);
+    return !paired&&!d.index&&d.invalidate&&s.Terminal()==KinectSelectionTerminal::InvalidClock;
 }
 void DiagnosticsOnly() {
     using namespace vrfusion;
@@ -171,6 +217,10 @@ void SdkPhaseDiagnostics() {
 int main() {
     InitialAmbiguityAndReorder();ForeignAndTemporaryOcclusion();
     ExactTimeoutAndNoAutoReselect();BackwardsAndSdkDisconnect();
-    DiagnosticsOnly();SdkPhaseDiagnostics();
-    std::puts("KINECT_BODY_SELECTION_PASS (6 groups, including diagnostic-only snapshots)");
+    if(!RegressedBodyCannotFeedDepth()) {
+        std::puts("FAIL: selected body admitted after host clock rollback during loss");
+        return 1;
+    }
+    RollbackDuringGrace();DiagnosticsOnly();SdkPhaseDiagnostics();
+    std::puts("KINECT_BODY_SELECTION_PASS (8 groups, including rollback during loss)");
 }

@@ -369,9 +369,12 @@ static void testLocalDriverControls() {
         if(spec.verb.find("FBT")!=std::string_view::npos){assert(spec.loopbackOnly);++localFbt;}
         if(spec.verb.find("IMU_SESSION")!=std::string_view::npos){assert(spec.loopbackOnly);++localSession;}
     }
-    assert(localFbt==18&&localSession==5);
+    assert(localFbt==19&&localSession==5);
     const auto preview=ParseDriverCommand("GET_FBT_PREVIEW 1 2 0 0 1 0");
     assert(preview.Is(Cmd::GET_FBT_PREVIEW)&&preview.loopbackOnly);
+    const auto previewV2=ParseDriverCommand("GET_FBT_PREVIEW_V2 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa 1 1 2 0 0 1 0");
+    assert(previewV2.Is(Cmd::GET_FBT_PREVIEW_V2)&&previewV2.loopbackOnly);
+    assert(!ParseDriverCommand("GET_FBT_PREVIEW_V2").valid);
     for(auto bad:{"SET_KINECT_TILT 5junk","SET_XINPUT_IDX 99","SET_CTRL_MODE 2","SET_IPD nan","SET_NECK_OFFSET inf",
         "SET_HAPTIC 1.1","SET_SMOOTH .91","SET_KINECT_TILT  2","SET_KINECT_TILT \t2","SET_KINECT_TILT \v2",
         "SET_KINECT_TILT \f2","SET_KINECT_TILT 2 ","MAP_AXIS 1 2 junk","MAP_BTN 1 2 extra","PHONE_BATT 101","SWAP_STICKS 1x"})

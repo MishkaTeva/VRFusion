@@ -35,3 +35,39 @@ shared-hub, stale, contradictory role/endpoint, unknown problem status,
 direct-camera and exact-hub cases on Windows/Linux. The SDK binary can be
 built/run only on a compatible local Windows installation. No device metadata
 is kept on disk beyond the fixed redacted output.
+
+## Optional C4 microphone endpoint association (`--audio`)
+
+Run the same diagnostic with `--audio` to enumerate metadata for active WASAPI
+capture endpoints (never activate an audio client). The native collector finds
+only exact Kinect USB audio-root hardware IDs `02AD`/`02BB`, requires the
+unique nearest USB hub and matching camera/audio-root physical container,
+then follows the reverse-verified whole opaque MMDevice ID through the exact
+PnP parent chain to that root. The optional documented `PKEY_Device_InstanceId`,
+if present, must independently resolve to the same root. The endpoint's
+`PKEY_Device_ContainerId` is the documented implementing-device container,
+not the SWD facade's separate devnode container. No IDs are printed or stored.
+Both snapshots must agree, including all active capture endpoints and roots.
+For a uniquely linked endpoint, the diagnostic may also display its declared
+shared-mode format from `PKEY_AudioEngine_DeviceFormat`: channels, rate,
+container/valid bits and PCM/float. This is a bounded parse of the endpoint
+property, not PCM data or accepted stream format. Unrelated endpoint formats
+are not read; unstable formats invalidate the observation. `TOPOLOGY_ONLY`
+reports may include declared format but may never authorize automatic capture.
+
+- `MATCHED`: unique full metadata agreement, **not** audio/capture permission.
+- `TOPOLOGY_ONLY`: unique exact physical association from the parent chain,
+  but endpoint container differs, is unavailable, or shared across cameras; not an eligible route.
+- `AMBIGUOUS`, `UNAVAILABLE`, `UNKNOWN`: no route established. The reason is
+  a fixed enum identifying the missing or conflicting evidence.
+
+Do not treat any result as physical sensor health, a microphone recording,
+multichannel support, steering/AEC, or a handover receipt. The previous
+metadata-only report is unchanged when `--audio` is omitted. No settings,
+endpoint defaults, or audio/video streams are changed or opened. The Windows
+and headless existing `test_kinect_metadata_match.cpp` exercise both the
+original policy and the C4 ambiguity/contradiction gates.
+
+API references: [Declared shared-mode format](https://learn.microsoft.com/en-us/windows/win32/coreaudio/pkey-audioengine-deviceformat),
+[Core Audio device properties](https://learn.microsoft.com/en-us/windows/win32/coreaudio/device-properties),
+[PnP container IDs](https://learn.microsoft.com/en-us/windows-hardware/drivers/install/devpkey-device-containerid).

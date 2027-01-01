@@ -3,7 +3,7 @@ public final class LocalDiagnosticExportTest {
     private static void check(boolean ok){if(!ok)throw new AssertionError("export contract");}
     public static void main(String[] args)throws Exception{
         java.util.List<String> shared=java.nio.file.Files.readAllLines(java.nio.file.Paths.get("tests/fixtures/android_local_report_v1.jsonl"),java.nio.charset.StandardCharsets.UTF_8);
-        check(shared.size()==6);
+        check(shared.size()==7);
         PlaybackQueueSample.Result p=new PlaybackQueueSample.Result(96000,480,95520,0,1920);
         String q=LocalDiagnosticExport.playback(p);
         check(q.equals(shared.get(0)));
@@ -47,6 +47,20 @@ public final class LocalDiagnosticExportTest {
             check(report.contains("\"remote_retirement_proof\":false"));
             for(String forbidden:new String[]{"serial","nonce","token","timestamp","192.0.2."})check(!report.contains(forbidden));
         }
+        GyroRestDiagnostic d=new GyroRestDiagnostic(0);
+        for(int i=0;i<76;i++){
+            long at=i*20_000_000L;double sign=(i&1)==0?1:-1;
+            check(d.gyro(at,at,.003+sign*.001,-.002,.001));
+            check(d.accel(at,at,0,0,GyroRestDiagnostic.GRAVITY+sign*.02));
+        }
+        GyroRestDiagnostic.Outcome outcome=d.evaluate(1_500_000_000L);
+        check(outcome.verdict==GyroRestDiagnostic.Verdict.MEASURED&&outcome.result!=null);
+        String gyro=LocalDiagnosticExport.gyroRest(outcome.result);check(gyro.equals(shared.get(6)));
+        check(LocalDiagnosticExport.gyroRest(null)==null&&!gyro.contains("meanX")&&!gyro.contains("timestamp"));
+        r=LocalDiagnosticExport.gyroRestReceipt(outcome.result,100);
+        check(gyro.equals(r.current(100,true)));r.clear();check(r.current(101,true)==null);
+        r=LocalDiagnosticExport.gyroRestReceipt(outcome.result,100);check(r.current(100,false)==null&&r.current(101,true)==null);
+        r=LocalDiagnosticExport.gyroRestReceipt(outcome.result,100);check(gyro.equals(r.current(100+FrameTimelineSample.RESULT_TTL_NS-1,true))&&r.current(100+FrameTimelineSample.RESULT_TTL_NS,true)==null);
         System.out.println("LOCAL_DIAGNOSTIC_EXPORT_PASS");
     }
 }

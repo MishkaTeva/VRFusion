@@ -29,8 +29,9 @@ class KinectBodySelection {
     int lastMatchCount_=-1; // no pre-existing identity to compare
     std::uint32_t selected_=0;
     std::uint64_t lastAccepted_=0;
+    std::uint64_t lastChecked_=0; // includes rejected frames and no-frame polls
     void RequireReselect(KinectSelectionTerminal reason) {
-        state_=State::ReselectRequired;selected_=0;lastAccepted_=0;terminal_=reason;
+        state_=State::ReselectRequired;selected_=0;lastAccepted_=lastChecked_=0;terminal_=reason;
     }
 public:
     // Same strict elapsed boundary as the existing driver body freshness.
@@ -42,8 +43,12 @@ public:
     int LastMatchCount() const {return lastMatchCount_;}
 
     bool Expire(std::uint64_t now) {
-        if(state_==State::Selected && (now==0||now<lastAccepted_||now-lastAccepted_>=kMaxGapMs))
-            RequireReselect((now==0||now<lastAccepted_)?KinectSelectionTerminal::InvalidClock:KinectSelectionTerminal::Gap);
+        if(state_==State::Selected) {
+            // Equal ticks are possible. Only accepted frames renew the grace period.
+            if(now<lastChecked_)RequireReselect(KinectSelectionTerminal::InvalidClock);
+            else if(now-lastAccepted_>=kMaxGapMs)RequireReselect(KinectSelectionTerminal::Gap);
+            else lastChecked_=now;
+        }
         return state_==State::ReselectRequired;
     }
     bool Disconnect() {
@@ -69,7 +74,7 @@ public:
                     (tracked>1?KinectSelectionOutcome::Ambiguous:KinectSelectionOutcome::InvalidId);
                 return {};
             }
-            state_=State::Selected;selected_=candidates[candidateIndex].id;lastAccepted_=now;
+            state_=State::Selected;selected_=candidates[candidateIndex].id;lastAccepted_=lastChecked_=now;
             outcome_=KinectSelectionOutcome::Selected;
             return {candidateIndex,false};
         }

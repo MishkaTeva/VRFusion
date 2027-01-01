@@ -1,7 +1,6 @@
 //! A separate HMD-relative, view-only panel; no input method or action dispatch.
 use super::{Canvas,HmdMatrix34,VrOverlayApi,TextureBackend,menu_client::{Client,Config}};
 use super::{reading_lock::{Filter,panel_matrix},reading_pose::Source,companion_client::{self,Pointer}};
-use std::time::Instant;
 const W:usize=480;
 const H:usize=192;
 fn render(reading:Option<bool>,pointer:Option<Pointer>)->Canvas{
@@ -45,7 +44,7 @@ impl Reading{
         true
     }
 }
-pub struct Panel{handle:u64,generation:u64,client:Client,shown:bool,reading:Option<Reading>,reading_retired_display:bool,companion:Option<companion_client::Client>,opened:Option<Instant>,last_pointer:Option<Pointer>}
+pub struct Panel{handle:u64,generation:u64,client:Client,shown:bool,reading:Option<Reading>,reading_retired_display:bool,companion:Option<companion_client::Client>,pointer_window:companion_client::Window,last_pointer:Option<Pointer>}
 impl Panel {
     pub fn start(vr:&VrOverlayApi,c:Config,token:Option<[u8;16]>)->Option<Self>{
         if c.companion_port.is_some()!=token.is_some(){return None;}
@@ -58,7 +57,7 @@ impl Panel {
         if !configured{vr.set_alpha(h,0.);vr.hide(h);vr.clear(h);vr.destroy_overlay(h);return None;}
         // Only a successfully configured hidden panel may acquire the driver lease.
         let companion=c.companion_port.zip(token).map(|(port,token)|companion_client::Client::start(port,token));
-        Some(Self{handle:h,generation,client:Client::start(c),shown:false,reading,reading_retired_display:false,companion,opened:None,last_pointer:None})
+        Some(Self{handle:h,generation,client:Client::start(c),shown:false,reading,reading_retired_display:false,companion,pointer_window:companion_client::Window::default(),last_pointer:None})
     }
     pub fn status(&self)->&'static str{if !self.client.healthy(){"retired"}else if self.client.armed(){"armed"}else{"pending"}}
     pub fn reading_status(&self)->&'static str{match &self.reading{None=>"off",Some(r) if r.filter.retired()=>"retired",Some(_)=>"ready"}}
@@ -67,11 +66,10 @@ impl Panel {
         if !self.client.healthy()||self.generation!=vr.generation(){return false;}
         if self.client.visible(){if let Some(r)=&mut self.reading{if !r.update(vr,self.handle,&self.client){return false;}}}
         let visible=self.client.visible();
-        if visible&&self.opened.is_none(){self.opened=Some(Instant::now());}
-        if !visible{self.opened=None;}
-        // Receipt must belong to this visible C5 window, not a held pointer
-        // from before the latest intentional chord. No OS/game input path.
-        let pointer=self.opened.and_then(|opened|self.companion.as_ref()?.pointer_after(opened));
+        // The real request must start within this visible C5 window, and
+        // verified neutral must precede any active pointer in that window.
+        // No OS/game input path. Closing or loss retires presentation state.
+        let pointer=self.companion.as_ref().and_then(|c|c.window_pointer(&mut self.pointer_window,visible));
         let retired=self.reading.as_ref().is_some_and(|r|r.filter.retired());
         if (retired&&!self.reading_retired_display)||pointer!=self.last_pointer{
             let pixels=render(self.reading.as_ref().map(|_|!retired),pointer);
@@ -84,7 +82,7 @@ impl Panel {
         }
         // Recheck the lease after any potentially blocking compositor call.
         if !self.client.visible(){
-            self.opened=None;
+            self.pointer_window.close();
             if self.shown{if vr.hide(self.handle)!=0{return false;}self.shown=false;}
             if let Some(r)=&mut self.reading{if !r.window_closed(vr,self.handle){return false;}}
         }

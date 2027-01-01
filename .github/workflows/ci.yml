@@ -669,6 +669,7 @@ jobs:
           app_src/com/vrfusion/tracker/H2TlsChannel.java \
           app_src/com/vrfusion/tracker/CompanionRole.java \
           app_src/com/vrfusion/tracker/CompanionProtocol.java \
+          app_src/com/vrfusion/tracker/CompanionTouchGesture.java \
           app_src/com/vrfusion/tracker/CompanionGate.java \
           app_src/com/vrfusion/tracker/CompanionWireSession.java \
           app_src/com/vrfusion/tracker/H2PairingGate.java \

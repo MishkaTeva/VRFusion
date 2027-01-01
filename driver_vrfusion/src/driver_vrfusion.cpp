@@ -2853,6 +2853,22 @@ static std::string DesktopV2Reply(const vrfusion::DriverCommandDispatch& dispatc
     return reply;
 }
 
+static std::string FbtPreviewV2Reply(std::string_view args,bool local) {
+    if(!local)return "ERROR:local-only";
+    vrfusion::FbtPreviewRequestV2 request{};
+    if(!vrfusion::ParseFbtPreviewRequestV2(args,request))return "ERROR:invalid-preview-v2";
+    // Selector before FBT, no lock retained over sendto.
+    std::lock_guard<std::mutex> sensorLock(g_kinectSensorMutex);
+    std::lock_guard<std::mutex> freezeLock(g_fbtMutex);
+    const auto active=CurrentFbtRouteLocked();const auto now=GetTickCount64();
+    vrfusion::FbtPreviewDeltas deltas{};const auto& p=request.preview;
+    if(g_fbtProfileSaving||g_fbtProfile!=p.saved||g_fbtOffsets!=p.savedOffsets||
+        !vrfusion::CompareFbtFrozenV2(g_fbtFreeze,active,now,request,deltas))return "ERROR:stale-preview-v2";
+    std::string reply="FBT_PREVIEW_V2:"+std::string(active.epoch.data(),active.epoch.size())+","+std::to_string(active.slot)+","+std::to_string(p.nonce)+","+std::to_string(p.id);
+    for(const auto& row:deltas)reply+=","+std::to_string(row.mm)+","+std::to_string(row.angleTenths);
+    return reply;
+}
+
 static bool TryFrozenFbtPose(size_t index,vr::DriverPose_t& pose) {
     if(!g_running.load(std::memory_order_relaxed)||!g_fbtFreezeActive.load(std::memory_order_acquire)) return false;
     std::lock_guard<std::mutex> lock(g_fbtMutex);
@@ -5075,6 +5091,11 @@ static void DriverCommandThread() {
                     }
                 }
                 if(selectedActionLock.owns_lock())selectedActionLock.unlock();
+                sendto(sock,reply.c_str(),static_cast<int>(reply.size()),0,(sockaddr*)&clientAddr,clientLen);
+                continue;
+            }
+            if(dispatch.Is(Command::GET_FBT_PREVIEW_V2)) {
+                const auto reply=FbtPreviewV2Reply(cmd.substr(19),local);
                 sendto(sock,reply.c_str(),static_cast<int>(reply.size()),0,(sockaddr*)&clientAddr,clientLen);
                 continue;
             }

@@ -4,3 +4,4 @@
 {"schema_version":1,"scope":"android_local","kind":"local_session_occupancy","state":"inactive","remote_retirement_proof":false}
 {"schema_version":1,"scope":"android_local","kind":"power_snapshot","temperature_tenths_c":420,"voltage_mv":4120,"plug":"usb","charge":"charging","thermal":"moderate"}
 {"schema_version":1,"scope":"android_local","kind":"power_snapshot","temperature_tenths_c":null,"voltage_mv":null,"plug":"unknown","charge":"unknown","thermal":"light"}
+{"schema_version":1,"scope":"android_local","kind":"gyro_rest_observation","pair_count":76,"span_ms":1500,"gyro_mean_norm_urad_s":3742,"gyro_rms_urad_s":1000,"accel_rms_mm_s2":20}

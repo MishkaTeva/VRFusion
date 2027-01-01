@@ -17,6 +17,27 @@ public final class CompanionProtocolTest {
         ByteBuffer r=ByteBuffer.wrap(b).order(ByteOrder.LITTLE_ENDIAN);check(b.length==48&&r.getInt()==0x31503146&&r.getInt()==1);byte[] actual=new byte[16];r.get(actual);
         check(CompanionProtocol.same(actual,token)&&r.getLong()==7&&r.getInt()==16384&&r.getInt()==65535&&r.getInt()==1&&r.getInt()==0);
         check(CompanionProtocol.pointer(Double.NaN,0,true)==CompanionProtocol.NEUTRAL&&CompanionProtocol.pointer(-1,0,true)==CompanionProtocol.NEUTRAL&&CompanionProtocol.pointer(.5,.5,false)==CompanionProtocol.NEUTRAL);
+        CompanionTouchGesture g=new CompanionTouchGesture();
+        CompanionTouchGesture.Action down=CompanionTouchGesture.Action.DOWN,move=CompanionTouchGesture.Action.MOVE,end=CompanionTouchGesture.Action.END;
+        // Finger held while connection becomes ready cannot become a pointer.
+        g.scope(false,100);g.event(down,false,1,7,.2,.3,100,100,100);g.scope(true,110);
+        g.event(move,true,1,7,.3,.4,100,111,111);check(!g.active()&&g.x()==0&&g.y()==0);
+        // Queued DOWN from before readiness also stays neutral.
+        g.event(down,true,1,7,.2,.3,109,109,112);check(!g.active());
+        g.event(down,true,1,7,.2,.3,113,113,113);check(g.active()&&g.x()==.2&&g.y()==.3);
+        g.event(move,true,1,7,.4,.5,113,114,114);check(g.active()&&g.x()==.4);
+        g.event(move,true,2,7,.6,.7,113,115,115);g.event(move,true,1,7,.6,.7,113,116,116);check(!g.active());
+        g.event(down,true,1,8,.1,.2,117,117,117);g.event(move,true,1,7,.2,.3,117,118,118);g.event(move,true,1,8,.3,.4,117,119,119);check(!g.active());
+        g.event(down,true,1,8,.1,.2,120,120,120);g.event(move,false,1,8,.2,.3,120,121,121);g.scope(true,122);g.event(move,true,1,8,.3,.4,120,123,123);check(!g.active());
+        g.event(down,true,1,8,.1,.2,124,124,124);g.scope(false,125);g.scope(true,126);g.event(move,true,1,8,.3,.4,124,127,127);check(!g.active());
+        g.event(down,true,1,8,.1,.2,128,128,128);g.event(end,true,1,8,.2,.3,128,129,129);g.event(move,true,1,8,.3,.4,128,130,130);check(!g.active());
+        g.event(down,true,1,8,Double.NaN,.2,131,131,131);g.event(move,true,1,8,.3,.4,131,132,132);check(!g.active());
+        g.event(down,true,1,8,0,1,133,133,133);check(g.active()&&g.x()==0&&g.y()==1);
+        g.event(move,true,1,8,.4,.5,134,135,135);check(!g.active()); // ID reuse with a different down time
+        g.event(down,true,1,8,.1,.2,140,140,139);check(!g.active()); // future event
+        g.scope(true,136);check(!g.active()); // regressing uptime retires scope
+        g.event(down,true,1,8,.1,.2,137,137,137);check(!g.active());
+        g.scope(true,138);g.event(down,true,1,8,.1,.2,139,139,139);check(g.active());g.scope(false,140);
         Object owner=new Object(),foreign=new Object();CompanionGate gate=new CompanionGate();
         check(!CompanionRole.reserve(owner,false));check(CompanionRole.reserve(owner,true));check(!CompanionRole.reserve(foreign,true));
         check(gate.arm(foreign,code,100)==null);CompanionGate.Ticket t=gate.arm(owner,code,100);check(t!=null);

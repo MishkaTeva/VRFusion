@@ -20,7 +20,21 @@ fn decode(b:&[u8;48],token:[u8;16],seq:u64)->Option<Option<Pointer>>{
     if active==0{if x!=0||y!=0{return None;}return Some(None);}
     Some(Some(Pointer{x:x as u16,y:y as u16}))
 }
+// The beginning of the request is a conservative PC-local observation fence.
+// A reply crossing a menu-open boundary cannot be made fresh by a slow read.
 #[derive(Clone,Copy)] struct Receipt{at:Instant,pointer:Option<Pointer>}
+#[derive(Default)] pub struct Window{opened:Option<Instant>,neutral_seen:bool}
+impl Window{
+    pub fn close(&mut self){*self=Self::default();}
+    fn observe(&mut self,visible:bool,now:Instant,receipt:Option<Receipt>)->Option<Pointer>{
+        if !visible{self.close();return None;}
+        let opened=*self.opened.get_or_insert(now);
+        let Some(r)=receipt.filter(|r|r.at>opened&&now.checked_duration_since(r.at).is_some_and(|age|age<FRESH))else{self.neutral_seen=false;return None;};
+        // A held finger from another C5 window cannot reactivate on a new
+        // response. Require independent verified neutral in this window.
+        match r.pointer{None=>{self.neutral_seen=true;None},Some(p) if self.neutral_seen=>Some(p),_=>None}
+    }
+}
 struct Shared{run:AtomicBool,latest:Mutex<Option<Receipt>>}
 pub struct Client{shared:Arc<Shared>,thread:Option<thread::JoinHandle<()>>}
 impl Client{
@@ -32,7 +46,8 @@ impl Client{
     fn current(&self)->Option<Receipt>{if !self.shared.run.load(Ordering::Acquire){return None;}let r=(*self.shared.latest.lock().ok()?)?;
         (Instant::now().checked_duration_since(r.at).is_some_and(|age|age<FRESH)&&self.shared.run.load(Ordering::Acquire)).then_some(r)}
     pub fn status(&self)->&'static str{if !self.shared.run.load(Ordering::Acquire){"retired"}else if self.current().is_some(){"ready"}else{"pending"}}
-    pub fn pointer_after(&self,opened:Instant)->Option<Pointer>{let r=self.current()?;if r.at<opened{return None;}r.pointer}
+    pub fn window_pointer(&self,window:&mut Window,visible:bool)->Option<Pointer>{let receipt=self.current();window.observe(visible,Instant::now(),receipt)}
+    #[cfg(test)]fn pointer_after(&self,opened:Instant)->Option<Pointer>{let r=self.current()?;if r.at<=opened{return None;}r.pointer}
     pub fn cancel(&self){self.shared.run.store(false,Ordering::Release);if let Ok(mut r)=self.shared.latest.lock(){*r=None;}}
     pub fn stop(&mut self){self.cancel();if let Some(t)=self.thread.take(){let _=t.join();}}
 }
@@ -50,9 +65,9 @@ fn run(port:u16,token:[u8;16],state:&Shared){
     if s.set_nodelay(true).is_err(){return;}
     let mut seq=1u64;
     while state.run.load(Ordering::Acquire){
-        let mut b=[0;48];if exchange(&mut s,&request(token,seq),&mut b,state).is_none(){return;}
+        let started=Instant::now();let mut b=[0;48];if exchange(&mut s,&request(token,seq),&mut b,state).is_none(){return;}
         let Some(pointer)=decode(&b,token,seq)else{return;};
-        if !state.run.load(Ordering::Acquire){return;}if let Ok(mut latest)=state.latest.lock(){*latest=Some(Receipt{at:Instant::now(),pointer});}else{return;}
+        if !state.run.load(Ordering::Acquire){return;}if let Ok(mut latest)=state.latest.lock(){*latest=Some(Receipt{at:started,pointer});}else{return;}
         if seq==i64::MAX as u64{return;}seq+=1;thread::sleep(Duration::from_millis(20));
     }
 }
@@ -62,6 +77,28 @@ fn run(port:u16,token:[u8;16],state:&Shared){
     #[test]fn exact_wire(){let t=challenge("0123456789abcdef0123456789abcdef").unwrap();assert_eq!(&request(t,1)[..4],b"F1Q1");assert!(challenge("0123456789ABCDEF0123456789abcdef").is_none());
         assert_eq!(decode(&response(t,1,16384,65535,1),t,1),Some(Some(Pointer{x:16384,y:65535})));assert_eq!(decode(&response(t,2,0,0,0),t,2),Some(None));
         assert!(decode(&response(t,1,65536,0,1),t,1).is_none());assert!(decode(&response(t,1,1,0,0),t,1).is_none());assert!(decode(&response(t,1,0,0,2),t,1).is_none());assert!(decode(&response(t,1,0,0,0),t,2).is_none());assert!(decode(&response(t,1,0,0,0),[2;16],1).is_none());}
+    #[test]fn window_rejects_straddled_replies_held_touch_and_missing_freshness(){
+        let t=Instant::now();let at=|ms|t+Duration::from_millis(ms);let p=Pointer{x:123,y:456};
+        let r=|ms,pointer|Some(Receipt{at:at(ms),pointer});let mut w=Window::default();
+        // First menu opens after an old request went out; even its late
+        // neutral reply is not a neutral observation in the new window.
+        assert_eq!(w.observe(true,at(10),r(5,None)),None);
+        assert_eq!(w.observe(true,at(20),r(15,Some(p))),None);
+        assert_eq!(w.observe(true,at(30),r(25,None)),None);
+        assert_eq!(w.observe(true,at(40),r(35,Some(p))),Some(p));
+        // Invalid/stale gap needs a new in-window neutral before active.
+        assert_eq!(w.observe(true,at(135),r(35,Some(p))),None);
+        assert_eq!(w.observe(true,at(145),r(140,Some(p))),None);
+        assert_eq!(w.observe(true,at(150),r(146,None)),None);
+        assert_eq!(w.observe(true,at(155),r(151,Some(p))),Some(p));
+        assert_eq!(w.observe(false,at(160),r(158,Some(p))),None);
+        assert_eq!(w.observe(true,at(170),r(169,None)),None);
+        assert_eq!(w.observe(true,at(175),r(173,Some(p))),None);
+        assert_eq!(w.observe(true,at(180),r(177,None)),None);
+        assert_eq!(w.observe(true,at(185),r(182,Some(p))),Some(p));
+        assert_eq!(w.observe(true,at(190),None),None);
+        assert_eq!(w.observe(true,at(195),r(194,Some(p))),None);
+    }
     #[test]fn real_local_socket_lifecycle_and_open_ticket(){let t=[7;16];let l=TcpListener::bind(("127.0.0.1",0)).unwrap();let port=l.local_addr().unwrap().port();
         let server=thread::spawn(move||{let (mut s,_)=l.accept().unwrap();s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();let mut q=[0;32];
             for seq in 1..=4{s.read_exact(&mut q).unwrap();assert_eq!(q,request(t,seq));s.write_all(&response(t,seq,123,456,1)).unwrap();}
@@ -70,6 +107,19 @@ fn run(port:u16,token:[u8;16],state:&Shared){
         let mut client=Client::start(port,t);let opened=Instant::now();let deadline=Instant::now()+Duration::from_secs(2);let mut seen=false;
         while Instant::now()<deadline&&client.status()!="retired"{if let Some(p)=client.pointer_after(opened){assert_eq!(p,Pointer{x:123,y:456});seen=true;assert!(client.pointer_after(Instant::now()+Duration::from_secs(1)).is_none());}thread::sleep(Duration::from_millis(2));}
         assert!(seen);assert_eq!(client.status(),"retired");assert!(client.pointer_after(opened).is_none());client.stop();server.join().unwrap();}
+    #[test]fn real_socket_window_requires_neutral_before_representing_held_pointer(){
+        let t=[6;16];let l=TcpListener::bind(("127.0.0.1",0)).unwrap();let port=l.local_addr().unwrap().port();
+        let server=thread::spawn(move||{let (mut s,_)=l.accept().unwrap();s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();let mut q=[0;32];
+            // Old held pointer, then release, then a different pointer.
+            for seq in 1..=12{s.read_exact(&mut q).unwrap();assert_eq!(q,request(t,seq));let(x,y,active)=if seq<=4{(9,8,1)}else if seq<=8{(0,0,0)}else{(123,456,1)};s.write_all(&response(t,seq,x,y,active)).unwrap();}
+            s.read_exact(&mut q).unwrap();s.write_all(&response(t,12,0,0,0)).unwrap();});
+        let mut c=Client::start(port,t);let mut window=Window::default();let limit=Instant::now()+Duration::from_secs(2);let mut accepted=false;
+        while c.status()!="retired"&&Instant::now()<limit{
+            if let Some(p)=c.window_pointer(&mut window,true){assert_eq!(p,Pointer{x:123,y:456});accepted=true;}
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(accepted);assert_eq!(c.status(),"retired");assert!(c.window_pointer(&mut window,true).is_none());c.stop();server.join().unwrap();
+    }
     #[test]fn stale_receipt_and_dribbled_reply_timeout(){let t=[8;16];let l=TcpListener::bind(("127.0.0.1",0)).unwrap();let port=l.local_addr().unwrap().port();
         let server=thread::spawn(move||{let (mut s,_)=l.accept().unwrap();s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();let mut q=[0;32];s.read_exact(&mut q).unwrap();s.write_all(&response(t,1,1,2,1)).unwrap();s.read_exact(&mut q).unwrap();let b=response(t,2,1,2,1);for byte in b{if s.write_all(&[byte]).is_err(){break;}thread::sleep(Duration::from_millis(12));}});
         let mut c=Client::start(port,t);let opened=Instant::now();let deadline=opened+Duration::from_secs(2);while c.status()!="retired"&&Instant::now()<deadline{thread::sleep(Duration::from_millis(5));}assert_eq!(c.status(),"retired");assert!(c.pointer_after(opened).is_none());c.stop();server.join().unwrap();}

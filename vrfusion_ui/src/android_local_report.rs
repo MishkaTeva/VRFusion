@@ -1,4 +1,4 @@
-//! Strict decoder for the four canonical Java LocalDiagnosticExport V1 records.
+//! Strict decoder for the six canonical Java LocalDiagnosticExport V1 records.
 //! No generic JSON, paths, arbitrary keys, strings, device identity or I/O.
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub(super) enum Occupancy { Inactive, Active, Settling, Unknown }
@@ -12,6 +12,7 @@ pub(super) enum Report {
     Playback{offered:i64,overflow:i64,written:i64,min:i64,max:i64},
     Timeline{min:i64,median:i64,gap:i64,deadlines:i64},
     Vsync{millihz:i64,median_us:i64,jitter_us:i64},
+    GyroRest{pairs:i64,span_ms:i64,mean_urad_s:i64,rms_urad_s:i64,accel_mm_s2:i64},
 }
 const MAX:usize=512;
 const PREFIX:&str="{\"schema_version\":1,\"scope\":\"android_local\",\"kind\":";
@@ -40,6 +41,12 @@ pub(super) fn parse(text:&str)->Option<Report>{
             let thermal=match enum_field(f.next()?,"thermal")?{"unknown"=>Thermal::Unknown,"none"=>Thermal::None,"light"=>Thermal::Light,"moderate"=>Thermal::Moderate,"severe"=>Thermal::Severe,"critical"=>Thermal::Critical,"emergency"=>Thermal::Emergency,"shutdown"=>Thermal::Shutdown,_=>return None};
             if temp.is_none()&&voltage.is_none()&&plug==Plug::Unknown&&charge==Charge::Unknown&&thermal==Thermal::Unknown{return None;}
             Report::Power{temp,voltage,plug,charge,thermal}
+        },
+        "\"gyro_rest_observation\""=>{
+            let pairs=number(f.next()?,"pair_count",32,512)?;let span_ms=number(f.next()?,"span_ms",1500,3000)?;
+            let mean_urad_s=number(f.next()?,"gyro_mean_norm_urad_s",0,15000)?;let rms_urad_s=number(f.next()?,"gyro_rms_urad_s",0,5000)?;
+            let accel_mm_s2=number(f.next()?,"accel_rms_mm_s2",0,120)?;
+            Report::GyroRest{pairs,span_ms,mean_urad_s,rms_urad_s,accel_mm_s2}
         },
         "\"playback_queue\""=>{
             number(f.next()?,"window_ms",2000,2000)?;number(f.next()?,"sample_rate_hz",48000,48000)?;
@@ -75,10 +82,12 @@ pub(super) fn parse(text:&str)->Option<Report>{
         assert_eq!(parse(&format!(" \r\n{O}\r\n")),parse(O));assert!(parse("☃").is_none());
     }
     #[test]fn shared_java_fixture_and_power_bounds(){
-        let values:Vec<_>=include_str!("../../tests/fixtures/android_local_report_v1.jsonl").lines().collect();assert_eq!(values.len(),6);
+        let values:Vec<_>=include_str!("../../tests/fixtures/android_local_report_v1.jsonl").lines().collect();assert_eq!(values.len(),7);
         assert_eq!(&values[..4],&[P,T,V,O]);for v in &values{assert!(parse(v).is_some());}
         assert_eq!(parse(values[4]),Some(Report::Power{temp:Some(420),voltage:Some(4120),plug:Plug::Usb,charge:Charge::Charging,thermal:Thermal::Moderate}));
         assert_eq!(parse(values[5]),Some(Report::Power{temp:None,voltage:None,plug:Plug::Unknown,charge:Charge::Unknown,thermal:Thermal::Light}));
+        assert_eq!(parse(values[6]),Some(Report::GyroRest{pairs:76,span_ms:1500,mean_urad_s:3742,rms_urad_s:1000,accel_mm_s2:20}));
+        for s in [values[6].replace("\"pair_count\":76","\"pair_count\":31"),values[6].replace("1500","1499"),values[6].replace("3742","15001"),values[6].replace("1000","5001"),values[6].replace("\"accel_rms_mm_s2\":20","\"accel_rms_mm_s2\":121"),format!("{},\"raw_axis\":1}}",values[6].trim_end_matches('}'))]{assert!(parse(&s).is_none());}
         for s in [values[4].replace("420", "0"),values[4].replace("420", "1001"),values[4].replace("4120", "6001"),values[4].replace("usb", "private"),values[5].replace("light", "unknown"),format!("{},\"current_raw\":123}}",values[4].trim_end_matches('}'))]{assert!(parse(&s).is_none());}
     }
 

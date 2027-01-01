@@ -24,10 +24,11 @@ public final class CompanionActivity extends Activity {
     private final Handler ui=new Handler(Looper.getMainLooper());
     private UiStrings strings;
     private EditText challenge;private Button arm;private TextView status;
-    private Pad pad;private boolean resumed,held;private double x,y;
+    private Pad pad;private boolean resumed;
+    private final CompanionTouchGesture gesture=new CompanionTouchGesture();
     private long waitUntil;
     private final Runnable tick=new Runnable(){@Override public void run(){
-        if(!resumed||!CompanionRole.owns(owner))return;
+        if(!resumed||!CompanionRole.owns(owner)){cancel();return;}
         if(VRFusionService.trackingBusy()||!CompanionProvider.interactiveUnlocked(CompanionActivity.this)){
             cancel();CompanionRole.release(owner);finish();return;
         }
@@ -36,7 +37,7 @@ public final class CompanionActivity extends Activity {
             cancel();CompanionRole.release(owner);Toast.makeText(CompanionActivity.this,text(R.string.companion_busy),Toast.LENGTH_SHORT).show();finish();return;
         }
         if(!hasWindowFocus()||!idle){cancel();}
-        else CompanionTransport.touch(owner,x,y,held);
+        else CompanionTransport.touch(owner,gesture.x(),gesture.y(),gesture.active());
         repaint(idle);ui.postDelayed(this,20L);
     }};
     private String text(int id){return strings.get(id);}
@@ -71,31 +72,35 @@ public final class CompanionActivity extends Activity {
     @Override protected void onPause(){resumed=false;ui.removeCallbacks(tick);cancel();CompanionRole.release(owner);super.onPause();}
     @Override protected void onDestroy(){cancel();CompanionRole.release(owner);super.onDestroy();}
     @Override public void onWindowFocusChanged(boolean focused){super.onWindowFocusChanged(focused);if(!focused)cancel();}
-    private void cancel(){held=false;x=0;y=0;CompanionTransport.cancel(owner);if(pad!=null)pad.invalidate();}
+    private void cancel(){gesture.scope(false,android.os.SystemClock.uptimeMillis());CompanionTransport.cancel(owner);if(pad!=null)pad.invalidate();}
     private void repaint(boolean idle){
         CompanionGate.State s=CompanionTransport.status(owner);
         boolean free=s==CompanionGate.State.OFF||s==CompanionGate.State.RETIRED;
         arm.setEnabled(idle&&hasWindowFocus()&&free);challenge.setEnabled(free);
         int message=!idle?R.string.companion_busy:s==CompanionGate.State.WAITING?R.string.companion_waiting:s==CompanionGate.State.CLAIMED?R.string.companion_connecting:s==CompanionGate.State.CONNECTED?R.string.companion_connected:s==CompanionGate.State.RETIRED?R.string.companion_retired:R.string.companion_off;
         String label=text(message);if(!label.contentEquals(status.getText()))status.setText(label);
-        if(s!=CompanionGate.State.CONNECTED&&held){held=false;pad.invalidate();}
+        boolean wasActive=gesture.active();gesture.scope(idle&&hasWindowFocus()&&s==CompanionGate.State.CONNECTED,android.os.SystemClock.uptimeMillis());
+        if(wasActive&&!gesture.active())pad.invalidate();
     }
     private final class Pad extends View {
         final Paint paint=new Paint(Paint.ANTI_ALIAS_FLAG);
-        private boolean disallowed;
         Pad(){super(CompanionActivity.this);setBackgroundColor(0xff15263e);}
         @Override public boolean onTouchEvent(MotionEvent event){
-            int action=event.getActionMasked();
-            if(action==MotionEvent.ACTION_DOWN)disallowed=false;
-            if(action==MotionEvent.ACTION_POINTER_DOWN||event.getPointerCount()!=1)disallowed=true;
-            if(disallowed||action==MotionEvent.ACTION_UP||action==MotionEvent.ACTION_CANCEL||!resumed||!hasWindowFocus()||CompanionTransport.status(owner)!=CompanionGate.State.CONNECTED){held=false;}
-            else if(action==MotionEvent.ACTION_DOWN||action==MotionEvent.ACTION_MOVE){
-                x=Math.max(0,Math.min(1,event.getX()/Math.max(1,getWidth())));y=Math.max(0,Math.min(1,event.getY()/Math.max(1,getHeight())));held=true;
-            }
-            CompanionTransport.touch(owner,x,y,held);invalidate();return true;
+            int action=event.getActionMasked(),count=event.getPointerCount();
+            boolean eligible=resumed&&hasWindowFocus()&&getWidth()>0&&getHeight()>0&&CompanionRole.owns(owner)&&
+                    MainActivity.companionDecoderIdle()&&!VRFusionService.trackingBusy()&&
+                    CompanionProvider.interactiveUnlocked(CompanionActivity.this)&&CompanionTransport.status(owner)==CompanionGate.State.CONNECTED;
+            CompanionTouchGesture.Action kind=action==MotionEvent.ACTION_DOWN?CompanionTouchGesture.Action.DOWN:
+                    action==MotionEvent.ACTION_MOVE?CompanionTouchGesture.Action.MOVE:CompanionTouchGesture.Action.END;
+            // Only a one-finger event can have a meaningful pointer ID/position.
+            int id=count==1?event.getPointerId(0):-1;
+            double x=count==1?Math.max(0,Math.min(1,event.getX()/Math.max(1,getWidth()))):0;
+            double y=count==1?Math.max(0,Math.min(1,event.getY()/Math.max(1,getHeight()))):0;
+            gesture.event(kind,eligible,count,id,x,y,event.getDownTime(),event.getEventTime(),android.os.SystemClock.uptimeMillis());
+            CompanionTransport.touch(owner,gesture.x(),gesture.y(),gesture.active());invalidate();return true;
         }
         @Override protected void onDraw(Canvas canvas){super.onDraw(canvas);paint.setColor(0xff385a7b);paint.setStrokeWidth(dp(1));canvas.drawLine(getWidth()/2f,dp(8),getWidth()/2f,getHeight()-dp(8),paint);canvas.drawLine(dp(8),getHeight()/2f,getWidth()-dp(8),getHeight()/2f,paint);
-            if(held){paint.setColor(0xff79d8fa);canvas.drawCircle((float)(x*getWidth()),(float)(y*getHeight()),dp(10),paint);}
+            if(gesture.active()){paint.setColor(0xff79d8fa);canvas.drawCircle((float)(gesture.x()*getWidth()),(float)(gesture.y()*getHeight()),dp(10),paint);}
         }
     }
 }

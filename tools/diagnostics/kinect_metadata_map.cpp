@@ -6,6 +6,11 @@
 #include <oleauto.h>
 #include <NuiApi.h>
 #include "kinect_metadata_match.h"
+#include "kinect_audio_metadata_match.h"
+#include <initguid.h>
+#include "../../driver_vrfusion/src/audio_endpoints_win.h"
+#include <devpkey.h>
+#include <cstring>
 #include <cstdio>
 #include <cwchar>
 #pragma comment(lib,"setupapi.lib")
@@ -63,7 +68,7 @@ static std::vector<Node> Branch(DEVINST endpoint){
     }
     return {};
 }
-static std::optional<bool> CameraFunction(HDEVINFO set,SP_DEVINFO_DATA& dev){
+static std::optional<bool> UsbFunction(HDEVINFO set,SP_DEVINFO_DATA& dev,const wchar_t* first,const wchar_t* second){
     wchar_t ids[4096]{};DWORD bytes=0,type=0;
     if(!SetupDiGetDeviceRegistryPropertyW(set,&dev,SPDRP_HARDWAREID,&type,reinterpret_cast<PBYTE>(ids),sizeof(ids),&bytes)){
         if(GetLastError()==ERROR_INVALID_DATA)return false;
@@ -77,7 +82,7 @@ static std::optional<bool> CameraFunction(HDEVINFO set,SP_DEVINFO_DATA& dev){
         size_t end=pos;while(end<count&&ids[end])++end;
         if(end>=count)return {};
         const std::wstring id(ids+pos,end-pos);
-        if(Eq(id,L"USB\\VID_045E&PID_02AE")||Eq(id,L"USB\\VID_045E&PID_02BF"))camera=true;
+        if(Eq(id,first)||Eq(id,second))camera=true;
         pos=end+1;
     }
     for(;pos<count;++pos)if(ids[pos])return {};
@@ -93,7 +98,7 @@ static bool Pnp(Snapshot& s){
             std::sort(s.pnp.begin(),s.pnp.end(),[](const Camera& a,const Camera& b){return a.id<b.id;});
             return true;
         }
-        const auto camera=CameraFunction(set.h,dev);
+        const auto camera=UsbFunction(set.h,dev,L"USB\\VID_045E&PID_02AE",L"USB\\VID_045E&PID_02BF");
         if(!camera)return false;
         if(!*camera)continue;
         if(s.pnp.size()>=MaxSensors)return false;
@@ -169,11 +174,131 @@ static Snapshot Observe(){
     if(!Pnp(s)||!Sdk(s))return {};
     s.complete=true;return s;
 }
-int main(){
+// C4: exact physical audio root and active capture endpoint metadata. No stream
+// activation, waveform/format query, endpoint change or capture is performed.
+namespace audio=vrfusion::kinect_audio_metadata;
+static std::optional<std::wstring> ContainerText(const GUID& id){
+    if(IsEqualGUID(id,GUID_NULL))return {};
+    wchar_t text[40]{};if(StringFromGUID2(id,text,static_cast<int>(sizeof(text)/sizeof(text[0])))!=39)return {};
+    return std::wstring(text);
+}
+static std::optional<std::wstring> Container(DEVINST node){
+    GUID id{}; DEVPROPTYPE type=0; ULONG bytes=sizeof(id);
+    if(CM_Get_DevNode_PropertyW(node,&DEVPKEY_Device_ContainerId,&type,reinterpret_cast<PBYTE>(&id),&bytes,0)!=CR_SUCCESS||
+       type!=DEVPROP_TYPE_GUID||bytes!=sizeof(id))return {};
+    return ContainerText(id);
+}
+// Microsoft Core Audio Device Properties: PKEY_Device_ContainerId is the
+// container of the PnP device implementing the endpoint. The SWD facade's
+// own DEVPKEY_Device_ContainerId need not identify the implementing device.
+static std::optional<std::wstring> ImplementingContainer(IMMDevice* device){
+    Microsoft::WRL::ComPtr<IPropertyStore> store;vrfusion::audio_detail::PropValue property;
+    if(!device||FAILED(device->OpenPropertyStore(STGM_READ,&store))||!store||
+       FAILED(store->GetValue(PKEY_Device_ContainerId,&property.value))||property.value.vt!=VT_CLSID||!property.value.puuid)return {};
+    return ContainerText(*property.value.puuid);
+}
+static bool AudioRoots(audio::AudioSnapshot& out){
+    InfoSet set(SetupDiGetClassDevsW(nullptr,nullptr,nullptr,DIGCF_ALLCLASSES|DIGCF_PRESENT));
+    if(set.h==INVALID_HANDLE_VALUE)return false;
+    for(DWORD i=0;i<1024;++i){
+        SP_DEVINFO_DATA dev{};dev.cbSize=sizeof(dev);
+        if(!SetupDiEnumDeviceInfo(set.h,i,&dev)){
+            if(GetLastError()!=ERROR_NO_MORE_ITEMS)return false;
+            std::sort(out.roots.begin(),out.roots.end(),[](const auto& a,const auto& b){return a.id<b.id;});return true;
+        }
+        // Exact full base hardware IDs, not composite MI child or friendly name.
+        const auto audioRoot=UsbFunction(set.h,dev,L"USB\\VID_045E&PID_02AD",L"USB\\VID_045E&PID_02BB");
+        if(!audioRoot)return false;
+        if(!*audioRoot)continue;
+        if(out.roots.size()>=MaxSensors)return false;
+        const auto id=InstanceId(dev.DevInst),container=Container(dev.DevInst);const auto branch=Branch(dev.DevInst);
+        if(!id||!container||!ValidBranch(dev.DevInst,branch))return false;
+        ULONG status=0,problem=0;const bool known=CM_Get_DevNode_Status(&status,&problem,dev.DevInst,0)==CR_SUCCESS;
+        if(!known)return false;
+        out.roots.push_back({dev.DevInst,branch.front().alias,*id,*container,(status&DN_STARTED)!=0&&(status&DN_HAS_PROBLEM)==0&&problem==0});
+    }
+    return false;
+}
+static std::optional<uint32_t> CaptureRoot(DEVINST endpoint,const std::vector<audio::AudioRoot>& roots){
+    std::vector<DEVINST> seen;uint32_t found=0;DEVINST node=endpoint;
+    for(size_t i=0;i<MaxNodes;++i){
+        if(!node||std::find(seen.begin(),seen.end(),node)!=seen.end())return {};
+        seen.push_back(node);
+        for(const auto& r:roots)if(r.node==node){if(found)return {};found=r.node;}
+        DEVINST parent=0;const auto result=CM_Get_Parent(&parent,node,0);
+        if(result==CR_NO_SUCH_DEVNODE)return found;
+        if(result!=CR_SUCCESS||parent==node)return {};
+        node=parent;
+    }
+    return {};
+}
+// Optional documented implementing PnP instance property, independently
+// reverse-verified. A property which is present but not exactly resolvable
+// fails closed; absence alone is not a contradiction.
+static bool PropertyRoot(IMMDevice* device,const std::vector<audio::AudioRoot>& roots,std::optional<uint32_t>& out){
+    Microsoft::WRL::ComPtr<IPropertyStore> store;vrfusion::audio_detail::PropValue property;
+    if(!device||FAILED(device->OpenPropertyStore(STGM_READ,&store))||!store)return false;
+    if(FAILED(store->GetValue(PKEY_Device_InstanceId,&property.value)))return false;
+    if(property.value.vt==VT_EMPTY)return true;
+    if(property.value.vt!=VT_LPWSTR||!property.value.pwszVal||!ValidId(property.value.pwszVal))return false;
+    std::wstring id(property.value.pwszVal);DEVINST node=0;
+    if(CM_Locate_DevNodeW(&node,id.data(),CM_LOCATE_DEVNODE_NORMAL)!=CR_SUCCESS)return false;
+    const auto exact=InstanceId(node);if(!exact||!Eq(*exact,id.c_str()))return false;
+    out=CaptureRoot(node,roots);return out.has_value();
+}
+static std::optional<vrfusion::audio_format_metadata::Format> DeclaredFormat(IMMDevice* device){
+    Microsoft::WRL::ComPtr<IPropertyStore> store;vrfusion::audio_detail::PropValue property;
+    if(!device||FAILED(device->OpenPropertyStore(STGM_READ,&store))||!store||
+       FAILED(store->GetValue(PKEY_AudioEngine_DeviceFormat,&property.value))||property.value.vt!=VT_BLOB)return {};
+    return vrfusion::audio_format_metadata::Parse(property.value.blob.pBlobData,property.value.blob.cbSize);
+}
+static bool ActiveCapture(audio::AudioSnapshot& out){
+    using Microsoft::WRL::ComPtr;
+    ComPtr<IMMDeviceEnumerator> enumerator;ComPtr<IMMDeviceCollection> collection;
+    if(FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator),nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&enumerator)))||!enumerator||
+       FAILED(enumerator->EnumAudioEndpoints(eCapture,DEVICE_STATE_ACTIVE,&collection))||!collection)return false;
+    UINT count=0;if(FAILED(collection->GetCount(&count))||count>audio::MaxCaptureEndpoints)return false;
+    for(UINT i=0;i<count;++i){
+        ComPtr<IMMDevice> device;ComPtr<IMMEndpoint> endpoint;DWORD state=0;EDataFlow flow=eAll;
+        if(FAILED(collection->Item(i,&device))||!device||FAILED(device->GetState(&state))||state!=DEVICE_STATE_ACTIVE||
+           FAILED(device.As(&endpoint))||!endpoint||FAILED(endpoint->GetDataFlow(&flow))||flow!=eCapture)return false;
+        vrfusion::audio_detail::ComString id;DEVINST node=0;
+        if(FAILED(device->GetId(&id.value))||!id.value||!ValidId(id.value)||
+           !vrfusion::audio_detail::EndpointDevnodeByWholeId(id.value,node))return false;
+        const auto root=CaptureRoot(node,out.roots);if(!root)return false;
+        const auto container=ImplementingContainer(device.Get());
+        std::optional<uint32_t> propertyRoot;if(!PropertyRoot(device.Get(),out.roots,propertyRoot))return false;
+        if(FAILED(device->GetState(&state))||state!=DEVICE_STATE_ACTIVE)return false;
+        out.capture.push_back({id.value,container.value_or(L""),*root,propertyRoot,*root?DeclaredFormat(device.Get()):std::nullopt});
+    }
+    std::sort(out.capture.begin(),out.capture.end(),[](const auto& a,const auto& b){return a.id<b.id;});
+    return true;
+}
+static audio::AudioSnapshot ObserveAudio(const Snapshot& s){
+    audio::AudioSnapshot out;if(!Valid(s))return {};
+    for(const auto& c:s.pnp){const auto container=Container(c.alias);if(!container)return {};out.cameras.push_back({c.alias,*container});}
+    if(!AudioRoots(out)||!ActiveCapture(out))return {};
+    out.complete=true;return out;
+}
+static const char* AssociationLabel(audio::Association a){
+    switch(a){case audio::Association::Matched:return "MATCHED";case audio::Association::Unavailable:return "UNAVAILABLE";case audio::Association::Ambiguous:return "AMBIGUOUS";case audio::Association::TopologyOnly:return "TOPOLOGY_ONLY";default:return "UNKNOWN";}
+}
+static const char* ReasonLabel(audio::Reason r){
+    switch(r){case audio::Reason::None:return "NONE";case audio::Reason::CameraNotReady:return "CAMERA_NOT_READY";
+    case audio::Reason::CameraBranchUnknown:return "CAMERA_BRANCH_UNKNOWN";case audio::Reason::SharedCameraHub:return "SHARED_CAMERA_HUB";
+    case audio::Reason::AudioRootMissing:return "AUDIO_ROOT_MISSING";case audio::Reason::AudioRootAmbiguous:return "AUDIO_ROOT_AMBIGUOUS";
+    case audio::Reason::RootContainerMismatch:return "ROOT_CONTAINER_MISMATCH";case audio::Reason::RootNotStarted:return "ROOT_NOT_STARTED";
+    case audio::Reason::CaptureMissing:return "CAPTURE_MISSING";case audio::Reason::CaptureAmbiguous:return "CAPTURE_AMBIGUOUS";
+    case audio::Reason::CaptureContainerMismatch:return "CAPTURE_CONTAINER_MISMATCH";case audio::Reason::CaptureContainerUnknown:return "CAPTURE_CONTAINER_UNKNOWN";case audio::Reason::SharedContainer:return "SHARED_CONTAINER";default:return "UNKNOWN";}
+}
+int main(int argc,char** argv){
+    const bool includeAudio=argc==2&&std::strcmp(argv[1],"--audio")==0;
+    if(argc!=1&&!includeAudio){std::puts("usage: kinect-metadata [--audio]");return 2;}
     const auto com=CoInitializeEx(nullptr,COINIT_MULTITHREADED);
     if(FAILED(com))return 2;
-    const auto a=Observe();Sleep(100);const auto b=Observe();
-    const auto reports=Compare(a,b);CoUninitialize();
+    const auto a=Observe();const auto aa=includeAudio?ObserveAudio(a):audio::AudioSnapshot{};
+    Sleep(100);const auto b=Observe();const auto ab=includeAudio?ObserveAudio(b):audio::AudioSnapshot{};
+    const auto reports=Compare(a,b);const auto audioReports=includeAudio?audio::CompareAudio(a,aa,b,ab):std::nullopt;CoUninitialize();
     if(!reports){std::puts("KINECT_METADATA_V1 UNKNOWN");return 2;}
     size_t ready=0;
     std::printf("KINECT_METADATA_V1 SDK_COUNT=%zu PNP_CAMERAS=%zu STABLE=1\n",a.sdk.size(),a.pnp.size());
@@ -184,5 +309,19 @@ int main(){
             unsigned(r.problem),r.problemCode,unsigned(r.branchKnown),unsigned(MetadataReady(r)),unsigned(r.match));
     }
     std::printf("KINECT_METADATA_READY_COUNT=%zu PHYSICAL_HEALTH=UNKNOWN\n",ready);
+    if(includeAudio){
+        if(!audioReports){std::puts("KINECT_AUDIO_METADATA_V1 UNKNOWN");return 2;}
+        const auto propertyCount=static_cast<size_t>(std::count_if(aa.capture.begin(),aa.capture.end(),[](const auto& e){return e.propertyRoot.has_value();}));
+        std::printf("KINECT_AUDIO_METADATA_V1 USB_ROOTS=%zu ACTIVE_CAPTURE=%zu INSTANCE_PROPERTY=%zu STABLE=1\n",aa.roots.size(),aa.capture.size(),propertyCount);
+        for(const auto& r:*audioReports){
+            std::printf("SDK_INDEX=%zu UI_ALIAS=%zu CAPTURE_ASSOCIATION=%s REASON=%s",r.sdkIndex,r.uiAlias,AssociationLabel(r.association),ReasonLabel(r.reason));
+            if(r.format)std::printf(" DECLARED_SHARED_RATE=%u DECLARED_SHARED_CHANNELS=%u DECLARED_CONTAINER_BITS=%u DECLARED_VALID_BITS=%u DECLARED_ENCODING=%s",
+                r.format->rate,unsigned(r.format->channels),unsigned(r.format->bits),unsigned(r.format->validBits),
+                r.format->encoding==vrfusion::audio_format_metadata::Encoding::Pcm?"PCM":"FLOAT");
+            else std::printf(" DECLARED_SHARED_FORMAT=UNKNOWN");
+            std::puts("");
+        }
+        std::puts("MIC_CAPTURE=NOT_ATTEMPTED BEAM=UNKNOWN AEC=UNKNOWN PHYSICAL_HEALTH=UNKNOWN");
+    }
     return 0;
 }

@@ -47,6 +47,13 @@ pub(super) fn draw(ui:&mut egui::Ui,en:bool,p:&mut Panel,allowed:bool){
                 ui.label(format!("{}: {:+.3} / {:+.3} ms",Text::AndroidReportSlack.get(en),min as f64/1000.0,median as f64/1000.0));
                 ui.label(format!("{}: {:.3} ms | {deadlines}/60",Text::AndroidReportGapDeadline.get(en),gap as f64/1000.0));
             },
+            Report::GyroRest{pairs,span_ms,mean_urad_s,rms_urad_s,accel_mm_s2}=>{
+                ui.label(Text::AndroidReportGyroRest.get(en));
+                ui.label(format!("{}: {pairs} | {:.3} s",Text::AndroidReportGyroPairs.get(en),span_ms as f64/1000.0));
+                ui.label(format!("{}: {:.3} / {:.3} mrad/s",Text::AndroidReportGyroMeanRms.get(en),mean_urad_s as f64/1000.0,rms_urad_s as f64/1000.0));
+                ui.label(format!("{}: {:.3} m/s²",Text::AndroidReportAccelRms.get(en),accel_mm_s2 as f64/1000.0));
+                ui.small(Text::AndroidReportGyroLimit.get(en));
+            },
             Report::Vsync{millihz,median_us,jitter_us}=>{
                 ui.label(Text::AndroidReportVsync.get(en));
                 ui.label(format!("{:.3} Hz | {:.3} ms | {:.3} ms",millihz as f64/1000.0,median_us as f64/1000.0,jitter_us as f64/1000.0));
@@ -61,6 +68,16 @@ pub(super) fn draw(ui:&mut egui::Ui,en:bool,p:&mut Panel,allowed:bool){
     use super::*;
     const GOOD:&str=r#"{"schema_version":1,"scope":"android_local","kind":"local_session_occupancy","state":"inactive","remote_retirement_proof":false}"#;
     #[test]fn explicit_single_paste_and_no_raw_retention(){let mut p=Panel::default();let mut es=vec![egui::Event::Paste(GOOD.into())];p.consume(&mut es);assert_eq!(es.len(),1);p.arm();p.consume(&mut es);assert!(es.is_empty());assert_eq!(p.report,Some(Report::Occupancy(Occupancy::Inactive)));assert!(!p.armed);p.arm();es.push(egui::Event::Paste(GOOD.into()));es.push(egui::Event::Paste("private unknown input".into()));p.consume(&mut es);assert!(es.is_empty()&&p.invalid&&p.report.is_none());p.reconcile(false);assert!(!p.armed&&!p.invalid&&p.report.is_none());}
+    #[test]fn gyro_report_renders_aggregates_and_limit_without_raw_text(){
+        let ctx=egui::Context::default();let mut p=Panel::default();
+        let report=include_str!("../../tests/fixtures/android_local_report_v1.jsonl").lines().nth(6).unwrap();
+        p.arm();let mut events=vec![egui::Event::Paste(report.into())];p.consume(&mut events);
+        assert!(events.is_empty()&&!p.armed);assert!(matches!(p.report,Some(Report::GyroRest{pairs:76,..})));
+        let out=ctx.run(egui::RawInput{focused:true,screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(800.,500.))),..Default::default()},|ctx|{egui::CentralPanel::default().show(ctx,|ui|draw(ui,true,&mut p,true));});
+        assert!(out.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text()==Text::AndroidReportGyroLimit.get(true))));
+        assert!(out.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text().contains("3.742 / 1.000 mrad/s"))));
+        assert!(out.platform_output.copied_text.is_empty());p.reconcile(false);assert!(p.report.is_none());
+    }
     #[test]fn real_egui_button_paste_and_focus_revocation(){
         let ctx=egui::Context::default();let mut p=Panel::default();
         let draw_frame=|p:&mut Panel,events:Vec<egui::Event>,allowed:bool|ctx.run(egui::RawInput{events,focused:true,screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(800.,500.))),..Default::default()},|ctx|{egui::CentralPanel::default().show(ctx,|ui|draw(ui,true,p,allowed));});

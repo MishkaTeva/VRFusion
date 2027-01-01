@@ -2545,8 +2545,8 @@ impl VRFusionApp {
     fn select_tab(&mut self,tab:Tab,pad_current:&mut Option<pad_route::Sample>) {
         if tab!=Tab::Dashboard{self.lan_route_prep.clear();}
         if self.tab==Tab::Optics && tab!=Tab::Optics {self.profile_recipe.clear();self.appkey_advisory.clear();self.mount_alignment.clear();self.seated_preview.clear();self.lens_fit_manual.clear();self.neck_fit_manual.clear();}
-        if self.tab==Tab::Controller&&tab!=Tab::Controller {self.cancel_pad_route(pad_current);self.grip_preview.clear();}
-        if tab!=Tab::Kinect {self.kinect_select.cancel();self.fbt_desktop.cancel();self.historical_audit.clear(false);self.floor_fit_manual.clear();self.floor_gravity_manual.clear();self.sole_fit_manual.clear();self.twist_fit_manual.clear();}
+        if self.tab==Tab::Controller&&tab!=Tab::Controller {self.cancel_pad_route(pad_current);self.grip_preview.clear();self.companion_draft.clear();}
+        if tab!=Tab::Kinect {self.kinect_select.cancel();self.fbt_desktop.cancel();self.frozen_preview.clear();self.historical_audit.clear(false);self.floor_fit_manual.clear();self.floor_gravity_manual.clear();self.sole_fit_manual.clear();self.twist_fit_manual.clear();}
         if self.tab!=tab{self.android_local_report.clear();}
         self.tab=tab;
     }
@@ -3667,6 +3667,11 @@ impl VRFusionApp {
         !self.phone_session_uncertain(&lock_unpoisoned(&self.state),Instant::now())
     }
 
+    fn reconcile_companion_draft(&mut self,focused:bool,closing:bool,update_busy:bool){
+        self.companion_draft.reconcile(!closing&&!self.preview&&self.tab==Tab::Controller&&focused&&!update_busy
+            &&!self.update_probe.installing()&&self.owned_stages.is_none()&&self.pending_start_save.is_none()
+            &&self.starting.is_none()&&self.stopping.is_none()&&!self.retry_stop_after_start);
+    }
     fn grip_preview_allowed(&self,ctx:&egui::Context,closing:bool,update_busy:bool)->bool {
         if closing||update_busy||self.preview||self.tab!=Tab::Controller||!ctx.input(|i|i.focused)
             ||self.owned_stages.is_some()||self.update_probe.installing()||self.stick_active()
@@ -3692,6 +3697,7 @@ impl VRFusionApp {
         }
         let closing=ctx.input(|i|i.viewport().close_requested());
         self.android_local_report.reconcile(!closing&&!self.preview&&self.tab==Tab::Dashboard&&ctx.input(|i|i.focused));
+        self.reconcile_companion_draft(ctx.input(|i|i.focused),closing,false);
         let mount_allowed=self.mount_preview_allowed(ctx,closing,false);
         self.mount_alignment.reconcile(mount_allowed);self.seated_preview.reconcile(mount_allowed);
         self.lens_fit_manual.reconcile(mount_allowed);self.neck_fit_manual.reconcile(mount_allowed);
@@ -3796,6 +3802,10 @@ impl VRFusionApp {
         let desktop_route_at=Instant::now();
         let desktop_route=fbt_desktop::Scope::from_sample(st.driver_sample,self.kinect_select.snapshot(desktop_route_at),desktop_route_at);
         self.fbt_desktop.check_route(desktop_route.as_ref(),desktop_route_at);
+        let preview_scope=if driver_current&&!closing&&self.tab==Tab::Kinect&&ctx.input(|i|i.focused)&&!self.update_probe.installing(){
+            fbt_preview::Scope::from_sample(st.driver_sample,self.kinect_select.snapshot(desktop_route_at),desktop_route_at)
+        }else{None};
+        self.frozen_preview.reconcile(preview_scope,desktop_route_at);
         let adb_status = apply_adb_snapshot(&mut st, adb_status, self.preview);
         let target_locked = self.selection_locked(&st, now);
         if self.phone_session_uncertain(&st,now)||self.explicit_phone_settings_target.as_ref()
@@ -4093,9 +4103,9 @@ impl VRFusionApp {
                     ui.separator();ui.small(if en{"Separate ADB companion phone (pointer only)"}else{"Отдельный телефон ADB (только указка)"});
                     if ui.add_enabled(!self.preview,egui::TextEdit::singleline(&mut self.companion_draft.serial).hint_text(if en{"Exact second ADB serial"}else{"Точный ADB ID второго телефона"})).changed(){self.companion_draft.clear();}
                     let primary=destination.as_ref().and_then(|(serial,_)|serial.as_deref());let now=Instant::now();
-                    let can_companion=can_start&&!ordinary_start&&!start&&!reading&&!st.lan_selection&&reserved&&self.companion_draft.eligible(primary,st.xinput_slot);
+                    let can_companion=can_start&&!closing&&ctx.input(|i|i.focused)&&!ordinary_start&&!start&&!reading&&!st.lan_selection&&reserved&&self.companion_draft.eligible(primary,st.xinput_slot);
+                    self.companion_draft.reconcile(can_companion);
                     if ui.add_enabled(can_companion,egui::Button::new(if en{"New one-time challenge"}else{"Новый одноразовый код"})).clicked(){self.companion_draft.prepare(primary,st.xinput_slot,now,session_control::companion_nonce());}
-                    if self.preview{self.companion_draft.clear();}
                     let ready=self.companion_draft.ready(primary,st.xinput_slot,now).map(str::to_owned);
                     if let Some(code)=&ready{ui.small(if en{"Enter this code on the second phone, arm locally, then Start."}else{"Введи код на втором телефоне, разреши указку, затем запусти."});ui.monospace(code);
                         if ui.add_enabled(can_companion,egui::Button::new(if en{"Copy code"}else{"Копировать код"})).clicked(){ui.output_mut(|o|o.copied_text=code.clone());}}
@@ -5628,20 +5638,24 @@ impl VRFusionApp {
                         });
                         Self::card(ui, if en{"Frozen FBT preview"}else{"Предпросмотр замороженных FBT"},|ui|{
                             ui.label(if en{"Compare combined drafts against saved settings on one frozen snapshot. Read-only; does not apply or renew tracking."}else{"Сравнение обоих черновиков с сохранёнными параметрами по одному замороженному снимку. Без применения и продления заморозки."});
+                            let preview_at=Instant::now();
+                            let scope=if !self.preview&&!closing&&st.driver_ok&&ctx.input(|i|i.focused)&&!self.update_probe.installing(){
+                                fbt_preview::Scope::from_sample(st.driver_sample,self.kinect_select.snapshot(preview_at),preview_at)
+                            }else{None};
+                            self.frozen_preview.reconcile(scope,preview_at);
                             let key=st.driver_sample.and_then(|sample|{
-                                let f=sample.fbt_freeze_at_poll(now)?;
-                                if !st.driver_ok||f.status!=telemetry::FbtFreezeStatus::Frozen||f.left.is_zero(){return None;}
-                                let (saved,cal)=sample.fbt_profile_at_poll(now)?;
+                                let route=scope?.route;
+                                let (saved,cal)=sample.fbt_profile_at_poll(preview_at)?;
                                 if cal==telemetry::FbtCalibration::Sampling{return None;}
-                                let (saved_xyz,xyz)=sample.fbt_offsets_at_poll(now)?;
+                                let (saved_xyz,xyz)=sample.fbt_offsets_at_poll(preview_at)?;
                                 if xyz==telemetry::FbtXyzStatus::InvalidSaved||xyz==telemetry::FbtXyzStatus::SaveError{return None;}
                                 let draft=self.fbt_draft.unwrap_or(saved);
                                 let draft_xyz=self.fbt_xyz_draft.unwrap_or(saved_xyz);
-                                telemetry::valid_fbt_offsets(&draft_xyz).then_some(fbt_preview::Key{id:f.id?,saved,saved_xyz,draft,draft_xyz})
+                                telemetry::valid_fbt_offsets(&draft_xyz).then_some(fbt_preview::Key{route,saved,saved_xyz,draft,draft_xyz})
                             });
-                            let result=self.frozen_preview.poll(key,now);
+                            let result=self.frozen_preview.poll(key,preview_at);
                             if ui.add_enabled(!self.preview&&key.is_some()&&!self.frozen_preview.busy(),egui::Button::new(if en{"Compare drafts"}else{"Сравнить черновики"})).clicked(){
-                                if let Some(k)=key{self.frozen_preview.start(k,DRIVER_PORT);}
+                                if let Some(k)=key{self.frozen_preview.start(k,DRIVER_PORT,preview_at);}
                             }
                             if let Some(Some(rows))=result{
                                 let labels=[Text::FbtWaist,Text::FbtChest,Text::FbtLeftFoot,Text::FbtRightFoot,Text::FbtLeftKnee,Text::FbtRightKnee,Text::FbtLeftArm,Text::FbtRightArm];
@@ -7927,6 +7941,27 @@ mod tests {
         assert!(app.historical_audit.begin_with(true,|_,cancel|{token=Some(cancel);Ok(rx)}));
         let token=token.unwrap();app.preview=true;drop(app);
         assert!(token.load(Ordering::Acquire));assert!(tx.send(Ok(report)).is_err());
+    }
+
+    #[test]
+    fn companion_draft_retires_on_actual_app_focus_tab_update_or_session_loss(){
+        let t=Instant::now();let code="0123456789abcdef0123456789abcdef";
+        let mut app=offline_test_app(Path::new("synthetic-no-writes"));app.preview=false;app.tab=Tab::Controller;
+        app.companion_draft.serial="secondary".into();
+        for gate in 0..5{
+            app.tab=Tab::Controller;app.preview=false;app.owned_stages=None;
+            app.companion_draft.prepare(Some("primary"),2,t,Some(code.into()));
+            app.reconcile_companion_draft(true,false,false);assert_eq!(app.companion_draft.ready(Some("primary"),2,t),Some(code));
+            match gate{
+                0=>app.reconcile_companion_draft(false,false,false),
+                1=>{let mut pad=None;app.select_tab(Tab::Dashboard,&mut pad);app.tab=Tab::Controller;},
+                2=>app.reconcile_companion_draft(true,false,true),
+                3=>app.reconcile_companion_draft(true,true,false),
+                _=>{app.owned_stages=Some(stage_telemetry::Session::default());app.reconcile_companion_draft(true,false,false);app.owned_stages=None;},
+            }
+            app.reconcile_companion_draft(true,false,false);assert!(app.companion_draft.take(Some("primary"),2,t).is_none());
+        }
+        app.preview=true;
     }
 
     fn offline_test_app(dummy_root: &Path) -> VRFusionApp {

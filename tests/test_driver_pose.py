@@ -518,6 +518,23 @@ static void testDesktopV2() {
         assert(AcceptFbtFrame(second)&&AcceptFbtFrame(second,&frame,fixtureTickMs,true));
     }
     assert(g_fbtFreeze.DesktopAvailable()&&!PendingFbtGeneration());
+    // Actual scoped preview handler: the same frozen ID with wrong route,
+    // deadline or settings must never publish a comparison, and success is
+    // observational only. This is the extracted production helper.
+    const auto profiles=FormatFbtProfile(g_fbtProfile)+" "+FormatFbtOffsets(g_fbtOffsets);
+    const auto previewArgs=epoch+" 1 77 1150 "+profiles+" "+profiles;
+    const auto priorRenewal=g_fbtFreeze.renewedAt;
+    const auto preview=FbtPreviewV2Reply(previewArgs,true);
+    std::string expectedPreview="FBT_PREVIEW_V2:"+epoch+",1,77,1150";
+    for(size_t i=0;i<8;i++)expectedPreview+=",0,0";
+    assert(preview==expectedPreview&&g_fbtFreeze.renewedAt==priorRenewal);
+    assert(FbtPreviewV2Reply(previewArgs,false)=="ERROR:local-only");
+    assert(FbtPreviewV2Reply(std::string(32,'b')+previewArgs.substr(32),true)=="ERROR:stale-preview-v2");
+    assert(FbtPreviewV2Reply(epoch+" 2"+previewArgs.substr(34),true)=="ERROR:stale-preview-v2");
+    g_kinectSelectedActive=false;assert(FbtPreviewV2Reply(previewArgs,true)=="ERROR:stale-preview-v2");g_kinectSelectedActive=true;
+    fixtureTickMs=1150+kFbtFreezeHoldMs;assert(FbtPreviewV2Reply(previewArgs,true)=="ERROR:stale-preview-v2");fixtureTickMs=1150;
+    g_fbtProfileSaving=true;assert(FbtPreviewV2Reply(previewArgs,true)=="ERROR:stale-preview-v2");g_fbtProfileSaving=false;
+    assert(g_fbtFreeze.renewedAt==priorRenewal&&g_fbtFreeze.status==FbtFreezeStatus::Frozen);
     const std::string tuple=nonce+","+epoch+",1,2,1150";
     const std::string lock=prefix+"1 2 1150"+confirm;
     const std::string ack="FBT_DESKTOP_ACK_V2:"+tuple+",";
