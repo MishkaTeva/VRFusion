@@ -572,17 +572,8 @@ final class VideoWorker extends VideoSession {
             long now = System.nanoTime();
             if (!directInputStarted) { directInputStarted = true; firstDirectInputNanos = now; }
             long budget = directInputBudget(firstDirectInputNanos, now, directOutputSeen);
-            int index;
-            if (budget > DIRECT_NORMAL_INPUT_NS) {
-                index = awaitStartupInput(budget, codec::dequeueInputBuffer, this::drainNow,
-                        VideoWorker.this::stopped, System::nanoTime);
-            } else {
-                index = codec.dequeueInputBuffer(10000);
-                if (index < 0 && !stopped()) {
-                    drainNow();
-                    if (!stopped()) index = codec.dequeueInputBuffer(10000);
-                }
-            }
+            int index = awaitStartupInput(budget, codec::dequeueInputBuffer, this::drainNow,
+                    VideoWorker.this::stopped, System::nanoTime);
             if (stopped()) return;
             if (index < 0) {
                 if (picture) {inputTimeouts++; DecoderActivity.Window w=attachedDiagnostic(); if(w!=null)w.timeout(SystemClock.elapsedRealtime());}

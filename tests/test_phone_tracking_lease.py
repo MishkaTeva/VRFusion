@@ -150,6 +150,85 @@ Stop-PhoneTrackingLease $lease
                         if peer.poll() is None:peer.kill()
                         peer.communicate(timeout=5)
 
+    def test_typed_receipt_owns_whole_one_shot_stream_and_deadline(self):
+        # In-memory ReadAsync completions exercise the actual production
+        # poller in deterministic chunks and at exact clock boundaries.
+        # No socket, hardware, process, or real lease is touched.
+        self.run_ps(r"""
+function New-ReceiptFixture([string]$Command,[string[]]$Chunks,[long]$EofAt=499,[long]$CloseAt=-1,[bool]$HoldOpen=$false) {
+    $probe=New-RefreshProbe '127.0.0.1' 12345 $Command
+    $clock=@{ElapsedMilliseconds=0L}
+    $stream=[pscustomobject]@{Clock=$clock;Chunks=[Collections.Generic.Queue[string]]::new();EofAt=$EofAt;HoldOpen=$HoldOpen;EofCompletion=$null}
+    foreach($chunk in $Chunks){$stream.Chunks.Enqueue($chunk)}
+    $stream | Add-Member ScriptMethod ReadAsync {
+        param([byte[]]$Buffer,[int]$Offset,[int]$Length)
+        $completion=[Threading.Tasks.TaskCompletionSource[int]]::new()
+        if (!$this.Chunks.Count) {
+            $this.EofCompletion=$completion
+            if (!$this.HoldOpen){$this.Clock.ElapsedMilliseconds=$this.EofAt;$completion.SetResult(0)}
+        } else {
+            $bytes=[Text.Encoding]::ASCII.GetBytes($this.Chunks.Dequeue())
+            if ($bytes.Length -gt $Length){throw 'fixture bounds'}
+            [Array]::Copy($bytes,0,$Buffer,$Offset,$bytes.Length)
+            $completion.SetResult($bytes.Length)
+        }
+        return $completion.Task
+    }
+    $client=[pscustomobject]@{Stream=$stream;Clock=$clock;CloseAt=$CloseAt;Disposed=$false}
+    $client | Add-Member ScriptMethod GetStream { return $this.Stream }
+    $client | Add-Member ScriptMethod Dispose { $this.Disposed=$true;if($this.CloseAt -ge 0){$this.Clock.ElapsedMilliseconds=$this.CloseAt} }
+    $probe.Clock=$clock;$probe.Client=$client;$probe.Phase='read';$probe.Deadline=500L
+    $probe.Task=$stream.ReadAsync($probe.Buffer,0,$probe.Buffer.Length)
+    return $probe
+}
+$renew='PC_RENEW 0123456789abcdef0123456789abcdef'
+$stop='PC_STOP 0123456789abcdef0123456789abcdef'
+$idle='PC_VIDEO_IDLE 0123456789abcdef0123456789abcdef'
+$probe=New-ReceiptFixture $renew @('PC_SES',"SION:OWNED`r`n")
+$client=$probe.Client
+$reply=Poll-DisplayRefresh $probe
+Equal $reply.SessionReply 'OWNED' 'fragmented exact receipt at 499ms'
+Equal $client.Disposed $true 'one-shot socket retired'
+Equal $probe.Client $null 'probe released'
+foreach($case in @(
+    @{Command=$renew;Chunks=@("PC_SESSION:OWNED`n","PC_SESSION:STALE`n");Field='SessionReply'},
+    @{Command=$stop;Chunks=@("PC_SESSION:STOPPED`n",'garbage');Field='SessionReply'},
+    @{Command=$stop;Chunks=@("PC_SESSION:STOPPED`r`r`n");Field='SessionReply'},
+    @{Command=$renew;Chunks=@('PC_SESSION:OWNED');Field='SessionReply'},
+    @{Command=$idle;Chunks=@("PC_VIDEO_IDLE:IDLE`n","PC_VIDEO_IDLE:BUSY`n");Field='VideoIdleReply'},
+    @{Command=$idle;Chunks=@("PC_SESSION:STOPPED`n");Field='VideoIdleReply'},
+    @{Command=$renew;Chunks=@("PC_VIDEO_IDLE:IDLE`n");Field='SessionReply'})) {
+    $probe=New-ReceiptFixture $case.Command $case.Chunks
+    $reply=Poll-DisplayRefresh $probe
+    Equal $reply[$case.Field] 'INVALID' 'contradictory, malformed or wrong-family typed receipt'
+    Equal $probe.Client $null 'invalid socket retired'
+}
+$probe=New-ReceiptFixture $idle @("PC_VIDEO_IDLE:IDLE`n")
+Equal (Poll-DisplayRefresh $probe).VideoIdleReply 'IDLE' 'exact retirement EOF'
+foreach($time in @(500L,501L)) {
+    $probe=New-ReceiptFixture $stop @("PC_SESSION:STOPPED`n") $time
+    Equal (Poll-DisplayRefresh $probe).SessionReply $null 'late EOF does not acknowledge Stop'
+}
+$probe=New-ReceiptFixture $renew @("PC_SESSION:OWNED`n") 499 500
+Equal (Poll-DisplayRefresh $probe).SessionReply $null 'retirement crosses deadline'
+$probe=New-ReceiptFixture $renew @("PC_SESSION:OWNED`n") -HoldOpen:$true
+$client=$probe.Client
+Equal (Poll-DisplayRefresh $probe) $null 'complete line without EOF is pending'
+Equal $client.Disposed $false 'same socket remains open'
+$probe.Clock.ElapsedMilliseconds=500L
+$client.Stream.EofCompletion.SetResult(0)
+Equal (Poll-DisplayRefresh $probe).SessionReply $null 'late EOF cannot grant owner'
+$probe=New-ReceiptFixture $renew @("STAT:YAW=0;DISPLAY_HZ=60`n") -HoldOpen:$true
+$reply=Poll-DisplayRefresh $probe
+Equal $reply.StatusReceived $true 'ordinary legacy status remains compatible'
+Equal $reply.PcLeaseAdvertised $false 'no modern marker invented'
+$probe=New-ReceiptFixture 'GET_STAT' @("PC_SESSION:OWNED`n")
+$reply=Poll-DisplayRefresh $probe
+Equal $reply.StatusReceived $false 'ownership receipt on status is not a status'
+Equal $reply.SessionReply $null 'status request cannot grant ownership'
+Equal $reply.PcLeaseAdvertised $true 'modern evidence stays sticky'
+""")
+
     def test_exact_owned_renew_and_stop_after_cancellation(self):
         peer=ReplyPeer([b"PC_SESSION:OWNED\n",b"PC_SESSION:OWNED\n",b"PC_SESSION:STOPPED\n"])
         self.addCleanup(peer.close)

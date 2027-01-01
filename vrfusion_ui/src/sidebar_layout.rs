@@ -20,7 +20,7 @@ fn limits(available:f32)->(f32,f32){
     let max=(w-360.0).max(w*0.35).min(MAX).min(w*0.55);
     (MIN.min(max),max)
 }
-pub(super) fn show<R>(ctx:&egui::Context,contents:impl FnOnce(&mut egui::Ui)->R)->egui::InnerResponse<egui::scroll_area::ScrollAreaOutput<R>>{
+pub(super) fn show<R>(ctx:&egui::Context,hint:&str,contents:impl FnOnce(&mut egui::Ui)->R)->egui::InnerResponse<egui::scroll_area::ScrollAreaOutput<R>>{
     let available=ctx.available_rect();let(min,max)=limits(available.width());
     let id=egui::Id::new("sidebar");let wanted_id=wanted_id();
     // egui 0.29's PanelState remembers the *clamped* previous width. Keep a
@@ -36,8 +36,30 @@ pub(super) fn show<R>(ctx:&egui::Context,contents:impl FnOnce(&mut egui::Ui)->R)
             .show_viewport(ui,|ui,viewport|{ui.set_width(viewport.width().max(1.0));ui.style_mut().wrap_mode=Some(egui::TextWrapMode::Wrap);contents(ui)}));
     // This is the resize interaction ID of the pinned egui 0.29 SidePanel.
     // The full mouse regression below exercises the actual panel interaction.
-    if max>min&&ctx.input(|i|i.focused)&&ctx.read_response(id.with("__resize")).is_some_and(|r|r.dragged()){
+    let last_click_id=id.with("divider_previous_click");
+    let resize=ctx.read_response(id.with("__resize"));
+    if max>min && !hint.is_empty(){if let Some(response)=&resize{response.clone().on_hover_text(hint);}}
+    let (focused,released,clicked,double_clicked)=ctx.input(|i|{
+        let p=&i.pointer;let primary=egui::PointerButton::Primary;
+        (i.focused,p.button_released(primary),p.button_clicked(primary),p.button_double_clicked(primary))
+    });
+    let eligible=max>min&&focused;
+    if eligible&&resize.as_ref().is_some_and(|r|r.dragged()){
         let width=result.response.rect.width();if width.is_finite(){ctx.data_mut(|d|d.insert_temp(wanted_id,width.clamp(MIN,MAX)));}
+    }
+    // SidePanel's handle has Sense::drag(), not Sense::click(). Use the raw
+    // primary click together with ownership of that drag, and require both
+    // clicks to belong to the handle (not a neighboring navigation button).
+    if !eligible||released{
+        let on_divider=eligible&&clicked&&resize.as_ref().is_some_and(|r|r.drag_stopped_by(egui::PointerButton::Primary));
+        let previous=ctx.data_mut(|d|d.get_temp::<bool>(last_click_id)).unwrap_or(false);
+        if on_divider&&previous&&double_clicked{
+            ctx.data_mut(|d|d.insert_temp(wanted_id,DEFAULT));
+            ctx.data_mut(|d|d.insert_temp(last_click_id,false));
+            ctx.request_repaint();
+        }else{
+            ctx.data_mut(|d|d.insert_temp(last_click_id,on_divider));
+        }
     }
     result
 }
@@ -47,7 +69,7 @@ pub(super) fn show<R>(ctx:&egui::Context,contents:impl FnOnce(&mut egui::Ui)->R)
         let old=egui::Context::default();restore(&old,Some(340.));let saved=desired(&old);
         let ctx=egui::Context::default();ctx.style_mut(|s|s.animation_time=0.0);restore(&ctx,Some(saved));
         for (window,expected) in [(640.,limits(640.).1),(1024.,340.)]{
-            let mut width=0.;let _=ctx.run(egui::RawInput{focused:true,screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(window,800.))),..Default::default()},|ctx|{width=show(ctx,|ui|{ui.label("example");}).response.rect.width();});
+            let mut width=0.;let _=ctx.run(egui::RawInput{focused:true,screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(window,800.))),..Default::default()},|ctx|{width=show(ctx,"",|ui|{ui.label("example");}).response.rect.width();});
             assert!((width-expected).abs()<2.,"{width}/{expected}");assert_eq!(desired(&ctx),saved);
         }
         for bad in [None,Some(f32::NAN),Some(f32::INFINITY),Some(100.),Some(900.)]{let ctx=egui::Context::default();restore(&ctx,bad);assert_eq!(desired(&ctx),DEFAULT);}
@@ -56,7 +78,7 @@ pub(super) fn show<R>(ctx:&egui::Context,contents:impl FnOnce(&mut egui::Ui)->R)
     #[test]fn actual_mouse_drag_expands_and_clamps_sidebar(){
         let ctx=egui::Context::default();ctx.style_mut(|s|s.animation_time=0.0);
         let frame=|w:f32,events:Vec<egui::Event>|{let mut rects=None;let _=ctx.run(egui::RawInput{focused:true,screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(w,800.))),events,..Default::default()},|ctx|{
-            let side=show(ctx,|ui|{ui.label("Launch / Stop");ui.label("Ordinary wrapped navigation");});let central=egui::CentralPanel::default().frame(egui::Frame::none()).show(ctx,|ui|ui.min_rect().left());rects=Some((side.response.rect.right(),central.inner));
+            let side=show(ctx,"",|ui|{ui.label("Launch / Stop");ui.label("Ordinary wrapped navigation");});let central=egui::CentralPanel::default().frame(egui::Frame::none()).show(ctx,|ui|ui.min_rect().left());rects=Some((side.response.rect.right(),central.inner));
         });rects.unwrap()};
         let initial=frame(1024.,vec![]);assert!((initial.0-DEFAULT).abs()<1.0);assert!((initial.0-initial.1).abs()<1.0);
         let from=egui::pos2(initial.0,300.);let end=egui::pos2(340.,300.);
@@ -74,5 +96,17 @@ pub(super) fn show<R>(ctx:&egui::Context,contents:impl FnOnce(&mut egui::Ui)->R)
         let _=frame(1024.,vec![egui::Event::PointerMoved(end)]);let _=frame(1024.,vec![]);let _=frame(1024.,vec![press(end,false)]);
         let adjusted=frame(1024.,vec![]);assert!((adjusted.0-230.).abs()<3.,"{adjusted:?}");
         let _=frame(400.,vec![]);let restored=frame(1024.,vec![]);assert!((restored.0-adjusted.0).abs()<3.);
+    }
+    #[test]fn double_click_resets_only_the_divider(){
+        let ctx=egui::Context::default();ctx.style_mut(|s|s.animation_time=0.0);restore(&ctx,Some(340.));
+        let mut time=1.0;let mut frame=|events:Vec<egui::Event>|{time+=0.04;let mut width=0.;let _=ctx.run(egui::RawInput{focused:true,time:Some(time),screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(1024.,800.))),events,..Default::default()},|ctx|{width=show(ctx,"",|ui|{ui.label("navigation");}).response.rect.width();let _=egui::CentralPanel::default().show(ctx,|ui|{ui.label("content");});});width};
+        let press=|pos,pressed|egui::Event::PointerButton{pos,button:egui::PointerButton::Primary,pressed,modifiers:egui::Modifiers::NONE};
+        let initial=frame(vec![]);assert!((initial-340.).abs()<1.);
+        let inside=egui::pos2(100.,300.);let divider=egui::pos2(initial,300.);
+        for p in [inside,divider]{let _=frame(vec![egui::Event::PointerMoved(p)]);let _=frame(vec![press(p,true)]);let _=frame(vec![press(p,false)]);}
+        assert!((frame(vec![])-340.).abs()<2.,"a click away from the separator must not count");
+        for _ in 0..15{let _=frame(vec![]);}
+        for _ in 0..2{let _=frame(vec![egui::Event::PointerMoved(divider)]);let _=frame(vec![press(divider,true)]);let _=frame(vec![press(divider,false)]);}
+        assert!((frame(vec![])-DEFAULT).abs()<2.,"double click did not restore the default");assert_eq!(desired(&ctx),DEFAULT);
     }
 }

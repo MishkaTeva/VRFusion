@@ -42,15 +42,21 @@ final class ThermalAdvisoryWindow {
             reset();
             return Advice.OS_CRITICAL;
         }
-        if (!sample.advisoryFresh) return Advice.WAIT;
-        if (last >= 0L) {
-            if (at - last > ThermalGovernor.MAX_SAMPLE_GAP_MS) reset();
-            else if (at - last < PowerDiagnostics.ReadGate.MIN_INTERVAL_MS) return Advice.WAIT;
-        }
         final boolean validH = sample.headroom != null;
         final boolean validT = sample.temperatureTenthsC != null
                 && sample.temperatureTenthsC >= ThermalGovernor.MIN_TEMP_VALID_C10
                 && sample.temperatureTenthsC <= ThermalGovernor.MAX_TEMP_VALID_C10;
+        // The global read gate limits repeated headroom API calls; it does
+        // not erase this explicit snapshot's independently read battery
+        // temperature. Never tell the user to wait on a new critical value.
+        // Headroom is already absent on samples that did not acquire the gate.
+        final boolean critical = (validH && sample.headroom >= ThermalGovernor.ENTER_CRIT_HEADROOM)
+                || (validT && sample.temperatureTenthsC >= ThermalGovernor.ENTER_CRIT_TEMP_C10);
+        if (!critical && !sample.advisoryFresh) return Advice.WAIT;
+        if (last >= 0L) {
+            if (at - last > ThermalGovernor.MAX_SAMPLE_GAP_MS) reset();
+            else if (!critical && at - last < PowerDiagnostics.ReadGate.MIN_INTERVAL_MS) return Advice.WAIT;
+        }
         if (!validH && !validT) {
             reset();
             return Advice.UNKNOWN;

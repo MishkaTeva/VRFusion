@@ -435,6 +435,45 @@ public final class VideoSessionTest {
         calls[0]=drains[0]=0;
         check(VideoSession.awaitStartupInput(250_000_000L,us->{calls[0]++;return -1;},()->drains[0]++,()->false,()->now[0])==-1
                 && calls[0]==32,"broken clock cannot busy loop");
+        // A native call can return a held slot after its requested timeout.
+        // Late success must not bypass the absolute admission fence.
+        for (long budget : new long[]{20_000_000L, 50_000_000L, 250_000_000L}) {
+            for (long delta : new long[]{-1L, 0L, 1L}) {
+                now[0]=0;calls[0]=drains[0]=0;
+                int result=VideoSession.awaitStartupInput(budget,us->{
+                    check(us<=10000,"native dequeue slice bounded");calls[0]++;
+                    now[0]=budget+delta;return 7;
+                },()->drains[0]++,()->false,()->now[0]);
+                check(result==(delta<0?7:-1)&&calls[0]==1&&drains[0]==0,
+                        "successful dequeue may not cross budget="+budget+" delta="+delta);
+            }
+        }
+        now[0]=0;calls[0]=drains[0]=0;
+        int regressed=VideoSession.awaitStartupInput(20_000_000L,us->{now[0]=-1;return 9;},
+                ()->drains[0]++,()->false,()->now[0]);
+        check(regressed==-1&&drains[0]==0,"clock regression during successful dequeue");
+        // Steady-state recovery must spend one total 20ms allowance, not two
+        // fresh 10ms native waits plus a potentially slow output drain.
+        for (long delta : new long[]{-1L, 0L, 1L}) {
+            now[0]=0;calls[0]=drains[0]=0;
+            int result=VideoSession.awaitStartupInput(20_000_000L,us->{
+                if (++calls[0]==1) {
+                    check(us==10000,"first steady-state poll");now[0]+=10_000_000L;return -1;
+                }
+                check(us==3000,"second steady-state poll shares remaining budget");
+                now[0]+=us*1000L+delta;return 8;
+            },()->{now[0]+=7_000_000L;drains[0]++;},()->false,()->now[0]);
+            check(result==(delta<0?8:-1)&&calls[0]==2&&drains[0]==1,
+                    "steady-state end-of-budget result delta="+delta);
+        }
+        now[0]=0;calls[0]=drains[0]=0;
+        check(VideoSession.awaitStartupInput(20_000_000L,us->{calls[0]++;return -1;},
+                ()->drains[0]++,()->false,()->now[0])==-1&&calls[0]==2&&drains[0]==1,
+                "steady-state two-poll cap even with a stalled clock");
+        now[0]=0;calls[0]=drains[0]=0;
+        check(VideoSession.awaitStartupInput(20_000_000L,us->{calls[0]++;return 9;},
+                ()->drains[0]++,()->calls[0]>0,()->now[0])==-1&&calls[0]==1&&drains[0]==0,
+                "stop revokes even a successfully held buffer");
     }
     private static void transientRecovery() throws Exception {
         VideoSession.Gate gate = new VideoSession.Gate();

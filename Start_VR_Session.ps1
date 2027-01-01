@@ -1846,6 +1846,8 @@ function New-RefreshProbe([string]$Address, [int]$Port,
         Client = $null; Task = $null; Phase = ''; Deadline = 0L; Next = 0L; RequestTimeoutMs=$RequestTimeoutMs
         Buffer = [byte[]]::new(4096); Used = 0
         Request = [Text.Encoding]::ASCII.GetBytes(($Command + [char]10))
+        ReceiptKind = if ($Command.StartsWith('PC_VIDEO_IDLE ', [StringComparison]::Ordinal)) { 'video-idle' }
+            elseif ($Command.StartsWith('PC_RENEW ', [StringComparison]::Ordinal) -or $Command.StartsWith('PC_STOP ', [StringComparison]::Ordinal)) { 'session' } else { 'status' }
     }
 }
 
@@ -1872,6 +1874,43 @@ function Close-RefreshProbe($Probe) {
         }
     }
     if ($failure) { throw $failure }
+}
+
+# Every ownership/retirement query uses the one-shot selected socket. Android
+# writes one reply and closes it (not HELLO_V2). A positive first line alone
+# is not proof: additional contradictory bytes may be in the next TCP chunk.
+# Retain a complete typed line until EOF, within the original request budget.
+function Get-RefreshTypedReceipt([string]$Text,[string]$ExpectedKind,[bool]$EndOfStream) {
+    $isSession=$Text.StartsWith('PC_SESSION:',[StringComparison]::Ordinal)
+    $isIdle=$Text.StartsWith('PC_VIDEO_IDLE:',[StringComparison]::Ordinal)
+    if (!$isSession -and !$isIdle) { return }
+    $kind=if($isSession){'session'}else{'video-idle'}
+    if ($kind -cne $ExpectedKind) {
+        $wrong=if($ExpectedKind -ceq 'session'){@{SessionReply='INVALID'}}
+            elseif($ExpectedKind -ceq 'video-idle'){@{VideoIdleReply='INVALID'}}
+            else {@{StatusReceived=$false;PcLeaseAdvertised=$isSession;VideoIdleAdvertised=$isIdle;VideoIdleSupported=$false}}
+        return @{Result=$wrong}
+    }
+    $pattern=if($isSession){'^PC_SESSION:(OWNED|MANUAL|STALE|EXPIRED|STOPPED|DENIED|INVALID|PENDING)\r?\n\z'}
+        else {'^PC_VIDEO_IDLE:(IDLE|BUSY|UNKNOWN|DENIED)\r?\n\z'}
+    if ($Text -cmatch $pattern) {
+        $state=$Matches[1]
+        if (!$EndOfStream) { return @{Pending=$true} }
+        $result=if($isSession){@{SessionReply=$state}}else{@{VideoIdleReply=$state}}
+        return @{Result=$result}
+    }
+    if (!$EndOfStream -and $Text.IndexOf([char]10) -lt 0 -and $Text.Length -lt 64) { return @{Pending=$true} }
+    $invalid=if($isSession){@{SessionReply='INVALID'}}else{@{VideoIdleReply='INVALID'}}
+    return @{Result=$invalid}
+}
+
+# Closing a probe resets its stored deadline, so snapshot it before closing.
+# A reply consumed/dispatched too late is not a successful fresh observation.
+function Complete-RefreshProbe($Probe,$Result) {
+    $deadline=$Probe.Deadline
+    Close-RefreshProbe $Probe
+    if ($Probe.Clock.ElapsedMilliseconds -ge $deadline) { return @{Hz=$null} }
+    return $Result
 }
 
 function Poll-DisplayRefresh($Probe) {
@@ -1902,27 +1941,16 @@ function Poll-DisplayRefresh($Probe) {
                 }
                 'read' {
                     $count = $Probe.Task.GetAwaiter().GetResult()
-                    if ($count -gt 0) {
-                        $Probe.Used += $count
+                    if ($count -gt 0) { $Probe.Used += $count }
+                    if ($Probe.Used -gt 0) {
                         $text = [Text.Encoding]::ASCII.GetString($Probe.Buffer, 0, $Probe.Used)
-                        $newline = $text.IndexOf([char]10)
-                        if ($newline -ge 0) {
+                        $typed=Get-RefreshTypedReceipt $text $Probe.ReceiptKind ($count -eq 0)
+                        if ($typed) {
+                            if (!$typed.Pending) { return (Complete-RefreshProbe $Probe $typed.Result) }
+                            # A complete valid line may still be followed by extra
+                            # bytes; keep reading until close, not a second socket.
+                        } elseif ($count -gt 0 -and ($newline = $text.IndexOf([char]10)) -ge 0) {
                             $statusLine = $text.Substring(0, $newline).TrimEnd([char]13)
-                            # This one-command readiness receipt is not a
-                            # tracking ACK and never extends the ownership TTL.
-                            if ($statusLine.StartsWith('PC_VIDEO_IDLE:',[StringComparison]::Ordinal)) {
-                                $raw=$text.Substring(0,$newline)
-                                if($raw.EndsWith("`r")){$raw=$raw.Substring(0,$raw.Length-1)}
-                                if($newline -eq $text.Length-1 -and $raw -cmatch '^PC_VIDEO_IDLE:(IDLE|BUSY|UNKNOWN|DENIED)\z'){
-                                    $idle=$Matches[1];Close-RefreshProbe $Probe;return @{VideoIdleReply=$idle}
-                                }
-                                Close-RefreshProbe $Probe;return @{VideoIdleReply='INVALID'}
-                            }
-                            if ($statusLine -cmatch '^PC_SESSION:(OWNED|MANUAL|STALE|EXPIRED|STOPPED|DENIED|INVALID|PENDING)$') {
-                                $state=$matches[1]
-                                Close-RefreshProbe $Probe
-                                return @{ SessionReply=$state }
-                            }
                             if (!$statusLine.StartsWith('STAT:', [StringComparison]::Ordinal)) {
                                 Close-RefreshProbe $Probe
                                 return @{ Hz=$null; StatusReceived=$false }
@@ -1937,8 +1965,7 @@ function Poll-DisplayRefresh($Probe) {
                             $optical = Get-ReportedOpticalControls $statusLine
                             $hdr = Get-ReportedHdrCapabilities $statusLine
                             $audio = Get-ReportedAudioCapabilities $statusLine
-                            Close-RefreshProbe $Probe
-                            return @{ Audio=$audio; Hz = $hz; Dimensions = $dimensions; RenderScalePercent = $renderScalePercent; Optical = $optical; PcLeaseSupported = $pcLeaseSupported; PcLeaseAdvertised = ($leaseFields.Count -gt 0); VideoIdleAdvertised=($idleFields.Count -gt 0); VideoIdleSupported=$videoIdleSupported; Hdr = $hdr; StatusReceived = $statusLine.StartsWith('STAT:', [StringComparison]::Ordinal) }
+                            return (Complete-RefreshProbe $Probe @{ Audio=$audio; Hz = $hz; Dimensions = $dimensions; RenderScalePercent = $renderScalePercent; Optical = $optical; PcLeaseSupported = $pcLeaseSupported; PcLeaseAdvertised = ($leaseFields.Count -gt 0); VideoIdleAdvertised=($idleFields.Count -gt 0); VideoIdleSupported=$videoIdleSupported; Hdr = $hdr; StatusReceived = $statusLine.StartsWith('STAT:', [StringComparison]::Ordinal) })
                         }
                     }
                     if ($count -le 0 -or $Probe.Used -ge $Probe.Buffer.Length) {

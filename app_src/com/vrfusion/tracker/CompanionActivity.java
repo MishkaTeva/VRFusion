@@ -36,9 +36,13 @@ public final class CompanionActivity extends Activity {
         if(!idle&&android.os.SystemClock.elapsedRealtime()>=waitUntil){
             cancel();CompanionRole.release(owner);Toast.makeText(CompanionActivity.this,text(R.string.companion_busy),Toast.LENGTH_SHORT).show();finish();return;
         }
-        if(!hasWindowFocus()||!idle){cancel();}
-        else CompanionTransport.touch(owner,gesture.x(),gesture.y(),gesture.active());
-        repaint(idle);ui.postDelayed(this,20L);
+        if(!hasWindowFocus()||!idle){cancel();repaint(idle);}
+        else {
+            // Validate/expire the local touch scope BEFORE publishing its heartbeat.
+            repaint(true);
+            CompanionTransport.touch(owner,gesture.x(),gesture.y(),gesture.active());
+        }
+        ui.postDelayed(this,20L);
     }};
     private String text(int id){return strings.get(id);}
     private int dp(int value){return (int)(value*getResources().getDisplayMetrics().density+.5f);}
@@ -85,6 +89,14 @@ public final class CompanionActivity extends Activity {
     private final class Pad extends View {
         final Paint paint=new Paint(Paint.ANTI_ALIAS_FLAG);
         Pad(){super(CompanionActivity.this);setBackgroundColor(0xff15263e);}
+        @Override protected void onSizeChanged(int w,int h,int oldw,int oldh){
+            super.onSizeChanged(w,h,oldw,oldh);
+            // Coordinates normalized against an old pad size are no longer valid.
+            if(w!=oldw||h!=oldh){
+                gesture.scope(false,android.os.SystemClock.uptimeMillis());
+                CompanionTransport.touch(owner,0,0,false);invalidate();
+            }
+        }
         @Override public boolean onTouchEvent(MotionEvent event){
             int action=event.getActionMasked(),count=event.getPointerCount();
             boolean eligible=resumed&&hasWindowFocus()&&getWidth()>0&&getHeight()>0&&CompanionRole.owns(owner)&&

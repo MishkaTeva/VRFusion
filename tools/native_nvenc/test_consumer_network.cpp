@@ -154,7 +154,80 @@ static void PreFirstByteFreshness(){
  require(std::memcmp(received,fresh,sizeof(fresh))==0,"no stale prefix leaked");
  std::cout<<"Native pre-first-byte stale discard PASS\n";
 }
+// Drive the real TCP loop without sleeping or opening a socket. Only the
+// injected write and the optional decoder acknowledgement advance the clock.
+enum class Change { None, Source, Claim, Epoch, PartialEpoch, Peer, SlowAck, Split };
+static void CheckCompletion(int elapsedMs,Change change,bool expectSuccess,const char* expectedError=""){
+ using namespace vrfusion_native::downscale;
+ Clock::time_point now{};
+ int writes=0;
+ Args a;
+ DecoderAck ack{{7,41,Codec::H264Sdr,1440,720,90,true},2,L"fixture",6004};
+ if(change==Change::Peer||change==Change::SlowAck){
+  a.host=ack.host;a.port=ack.port;a.fps=90;a.codec=L"h264";
+  a.downscale.request={true,41,Codec::H264Sdr,720,90};
+  a.downscale.current=[&](){
+   if(writes&&change==Change::SlowAck)now+=std::chrono::milliseconds(1);
+   return ack;
+  };
+ }
+ State state{};state.generation=7;state.producerPid=1;
+ Store32(&state.status,kActive);Store64(&state.epoch,2);
+ Consumer c(a);
+ struct Detach { Consumer& c; ~Detach(){c.claimed=false;c.st=nullptr;} } detach{c};
+ c.st=&state;c.gen=7;c.producer=1;c.claimed=c.active=true;
+ Store32(&state.consumerPid,static_cast<LONG>(c.pid));
+ c.configureScale();
+ c.ageDrops.SetEpoch(2);
+ c.ageDrops.Note(2,false);c.ageDrops.Note(2,true);c.ageDrops.Note(2,true);
+ const char payload[]={'a','b'};
+ auto writeBytes=[&](SOCKET,const char* data,int count,int){
+  require(writes<2&&data==payload+writes&&count==2-writes,"unexpected TCP retry or offset");
+  ++writes;
+  if(change==Change::Split&&writes==1){
+   // Consume part of the AU budget while leaving the rounded socket
+   // timeout at 500 ms. A per-write deadline would now accept 500 ms.
+   now+=std::chrono::microseconds(500);
+   return 1;
+  }
+  now=Clock::time_point{}+std::chrono::milliseconds(elapsedMs);
+  if(change==Change::Source)++state.generation;
+  if(change==Change::Claim)Store32(&state.consumerPid,0);
+  if(change==Change::Epoch||change==Change::PartialEpoch)Store64(&state.epoch,4);
+  if(change==Change::Peer)ack.peer.exactCurrentAck=false;
+  return change==Change::PartialEpoch?1:count;
+ };
+ Store64(&state.producerHeartbeatMs,static_cast<LONG64>(GetTickCount64()));
+ bool complete=false;std::string failure;
+ try{complete=c.sendTcp(payload,sizeof(payload),2,ticks(),[&]{return now;},writeBytes);}
+ catch(const std::runtime_error& e){failure=e.what();}
+ require(writes==(change==Change::Split?2:1),"unexpected write count");
+ if(complete!=expectSuccess||failure!=expectedError){
+  std::cerr<<"TCP completion elapsed_ms="<<elapsedMs<<" change="<<static_cast<int>(change)
+           <<" complete="<<complete<<" error="<<failure<<"\n";
+  throw std::runtime_error("unexpected TCP completion result");
+ }
+ require(c.ageDrops.epoch==2&&c.ageDrops.beforeEncode==1&&c.ageDrops.beforeSend==2,
+         "completion must preserve both source age counters");
+}
+static void FinalWriteCompletion(){
+ const char* timeout="TCP send failed/timeout stage=send WSA=10060";
+ const char* retired="producer generation/epoch/status/heartbeat changed";
+ CheckCompletion(499,Change::None,true);
+ CheckCompletion(500,Change::None,false,timeout);
+ CheckCompletion(501,Change::None,false,timeout);
+ CheckCompletion(499,Change::Split,true);
+ CheckCompletion(500,Change::Split,false,timeout);
+ CheckCompletion(1,Change::Source,false,retired);
+ CheckCompletion(1,Change::Claim,false,retired);
+ CheckCompletion(1,Change::Epoch,false);
+ CheckCompletion(1,Change::PartialEpoch,false,"epoch changed mid-TCP access unit; restart transport");
+ CheckCompletion(1,Change::Peer,false,"downscale peer changed");
+ CheckCompletion(499,Change::SlowAck,false,timeout);
+ std::cout<<"Native TCP final write, deadline and ownership PASS\n";
+}
 int main(int argc,char** argv){try{
+ FinalWriteCompletion();
  WSADATA w{};require(WSAStartup(MAKEWORD(2,2),&w)==0,"fixture Winsock");
  struct Runtime{~Runtime(){WSACleanup();}} runtime;
  PreFirstByteFreshness();

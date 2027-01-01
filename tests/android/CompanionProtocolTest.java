@@ -38,6 +38,29 @@ public final class CompanionProtocolTest {
         g.scope(true,136);check(!g.active()); // regressing uptime retires scope
         g.event(down,true,1,8,.1,.2,137,137,137);check(!g.active());
         g.scope(true,138);g.event(down,true,1,8,.1,.2,139,139,139);check(g.active());g.scope(false,140);
+        // A held pointer must not reappear after a UI heartbeat stalls, even
+        // if Android queues an old DOWN/MOVE while the UI thread is blocked.
+        CompanionTouchGesture stalled=new CompanionTouchGesture();
+        stalled.scope(true,1000);stalled.event(down,true,1,1,.1,.2,1001,1001,1001);
+        check(stalled.active());
+        stalled.scope(true,1099);check(stalled.active());
+        stalled.scope(true,1199);check(!stalled.active()&&stalled.x()==0&&stalled.y()==0);
+        stalled.event(move,true,1,1,.2,.3,1001,1198,1199);check(!stalled.active());
+        stalled.event(down,true,1,1,.3,.4,1198,1198,1199);check(!stalled.active());
+        stalled.event(down,true,1,1,.3,.4,1200,1200,1200);check(stalled.active());
+        stalled.event(move,true,1,1,.5,.5,1200,1210,1210);check(stalled.active());
+        stalled.event(move,true,1,1,.2,.2,1200,1209,1211);check(!stalled.active()); // reversed move time
+        stalled.event(down,true,1,1,.2,.2,1212,1212,1212);check(stalled.active());
+        stalled.event(end,true,1,1,.2,.2,1212,1213,1213);check(!stalled.active());
+        stalled.event(down,true,1,1,.2,.2,1212,1212,1214);check(!stalled.active()); // replay after END
+        stalled.event(down,true,1,1,.3,.3,1215,1215,1215);check(stalled.active());
+        stalled.event(down,true,1,2,.4,.4,1216,1216,1216);check(!stalled.active()); // a second DOWN is not ownership
+        stalled.event(down,true,1,2,.4,.4,1217,1217,1217);check(stalled.active());
+        // Event path can be first callback after stall; no scope tick required.
+        stalled.event(move,true,1,2,.7,.7,1217,1317,1317);check(!stalled.active());
+        stalled.scope(true,1318);
+        stalled.event(down,true,1,2,.4,.4,1319,1319,1419);check(!stalled.active());
+        stalled.event(down,true,1,2,.4,.4,1420,1420,1420);check(stalled.active());
         Object owner=new Object(),foreign=new Object();CompanionGate gate=new CompanionGate();
         check(!CompanionRole.reserve(owner,false));check(CompanionRole.reserve(owner,true));check(!CompanionRole.reserve(foreign,true));
         check(gate.arm(foreign,code,100)==null);CompanionGate.Ticket t=gate.arm(owner,code,100);check(t!=null);
@@ -51,6 +74,23 @@ public final class CompanionProtocolTest {
         CompanionGate.Ticket fresh=gate.arm(owner,other,312);check(fresh!=null);check(gate.claim(2000,other,313)==fresh);check(gate.connected(fresh,314));gate.retire(t);check(gate.poll(fresh,315)!=null);
         CompanionRole.release(foreign);check(CompanionRole.active());CompanionRole.release(owner);check(!CompanionRole.active()&&gate.poll(fresh,316)==null);gate.cancel(owner);
         check(CompanionRole.reserve(owner,true));CompanionGate expiry=new CompanionGate();CompanionGate.Ticket exp=expiry.arm(owner,code,10);check(exp!=null&&expiry.claim(2000,code,30010)==null&&expiry.status(owner,30011)==CompanionGate.State.RETIRED);
+        CompanionRole.release(owner);
+        // Keep the wire session alive while only the phone-local heartbeat
+        // lapses. A stale active heartbeat must be neutral until an explicit
+        // release, whether poll or localTouch is first to observe expiration.
+        check(CompanionRole.reserve(owner,true));
+        CompanionGate gap=new CompanionGate();
+        CompanionGate.Ticket gapTicket=gap.arm(owner,code,1000);
+        check(gapTicket!=null&&gap.claim(2000,code,1001)==gapTicket&&gap.connected(gapTicket,1002));
+        gap.localTouch(owner,.3,.4,true,1003);check(gap.poll(gapTicket,1050).active);
+        check(gap.poll(gapTicket,1103)==CompanionProtocol.NEUTRAL);
+        gap.localTouch(owner,.3,.4,true,1104);check(gap.poll(gapTicket,1105)==CompanionProtocol.NEUTRAL);
+        gap.localTouch(foreign,0,0,false,1106);
+        gap.localTouch(owner,.3,.4,true,1107);check(gap.poll(gapTicket,1108)==CompanionProtocol.NEUTRAL);
+        gap.localTouch(owner,0,0,false,1109);gap.localTouch(owner,.3,.4,true,1110);
+        check(gap.poll(gapTicket,1150).active);
+        gap.localTouch(owner,.3,.4,true,1210);check(gap.poll(gapTicket,1211)==CompanionProtocol.NEUTRAL);
+        gap.localTouch(owner,0,0,false,1212);gap.localTouch(owner,.3,.4,true,1213);check(gap.poll(gapTicket,1214).active);
         CompanionRole.release(owner);System.out.println("F1_COMPANION_PROTOCOL_PASS");
     }
 }

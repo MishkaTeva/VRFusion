@@ -14,6 +14,37 @@ static void nal(std::vector<uint8_t>& v,unsigned t,bool first=false){v.insert(v.
 static bool valid(const std::vector<uint8_t>& v,bool idr){return ValidAu(v.data(),v.size(),idr);}
 static void avcNal(std::vector<uint8_t>& v,unsigned t,bool first=false){v.insert(v.end(),{0,0,0,1,static_cast<uint8_t>((t==5?0x60:0x20)|t),static_cast<uint8_t>(first?0x80:0x42),0x55});}
 static bool avcValid(const std::vector<uint8_t>& v,bool idr){return ValidH264Au(v.data(),v.size(),idr);}
+static void testAccessUnitBoundaries(){
+ // Allow parameter sets before the first AUD, but never combine headers
+ // across two AUDs to claim a complete recovery picture.
+ std::vector<uint8_t> hevc,avc;
+ nal(hevc,32);nal(hevc,33);nal(hevc,34);nal(hevc,35);nal(hevc,39);
+ avcNal(avc,7);avcNal(avc,8);avcNal(avc,9);avcNal(avc,6);
+ auto twoHevc=hevc,twoAvc=avc;
+ nal(twoHevc,35);nal(twoHevc,19,true);
+ avcNal(twoAvc,9);avcNal(twoAvc,5,true);
+ nal(hevc,19,true);avcNal(avc,5,true);
+ auto suffix=hevc;nal(suffix,19,false);nal(suffix,40);
+ auto filler=avc;avcNal(filler,5,false);avcNal(filler,12);
+ // Even the first AUD is too late once an ordinary picture has begun.
+ std::vector<uint8_t> hevcP,avcP;
+ nal(hevcP,1,true);nal(hevcP,35);nal(hevcP,1,false);
+ avcNal(avcP,1,true);avcNal(avcP,9);avcNal(avcP,1,false);
+ assert(!valid(hevcP,false)&&!avcValid(avcP,false));
+ for(bool forceIdr:{false,true}){
+  assert(valid(suffix,forceIdr)&&avcValid(filler,forceIdr));
+  assert(!valid(twoHevc,forceIdr)&&!avcValid(twoAvc,forceIdr));
+  // A new prefix ends the picture even if a continuation slice follows.
+  for(unsigned prefix:{32u,33u,34u,35u,39u}){
+   auto split=hevc;nal(split,prefix);assert(!valid(split,forceIdr));
+   nal(split,19,false);assert(!valid(split,forceIdr));
+  }
+  for(unsigned prefix:{6u,7u,8u,9u}){
+   auto split=avc;avcNal(split,prefix);assert(!avcValid(split,forceIdr));
+   avcNal(split,5,false);assert(!avcValid(split,forceIdr));
+  }
+ }
+}
 static void testAdapterAffinity(){
  using Code=vrfusion::DiagnosticCode;
  const AdapterKey producer{-7,0xdeadbeefu};
@@ -116,6 +147,7 @@ static void testSourceAgeAndDrops(){
  drops.beforeSend=UINT64_MAX;drops.Note(4,true);assert(drops.beforeSend==UINT64_MAX);
 }
 int main(int argc,char**argv){
+ testAccessUnitBoundaries();
  testSourceAgeAndDrops();
  testNativePowerFence();
  testNativeDeviceLoss();

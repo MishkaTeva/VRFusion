@@ -72,11 +72,25 @@ final class AudioWire {
     }
     /** Actual AudioTrack write proof, not a queue-occupancy or desired-state indicator. */
     static final class PlaybackFreshness {
-        static final long MAX_AGE_MS=350;
+        static final long MAX_AGE_MS=350, WRITE_BUDGET_MS=20;
         private boolean enabled;
         private long lastWrite=-1;
         void control(boolean wanted) { enabled=wanted; if(!wanted) lastWrite=-1; }
-        void wrote(long now) { if(enabled && now>=0) lastWrite=now; }
+        // The entire packet shares one strict write budget. Check both before
+        // entering JNI and at the synchronized receipt, not just at admission.
+        static boolean writeWindow(Packet packet,long startedAt,long now){
+            return packet!=null&&startedAt>=0&&now>=startedAt
+                    &&now-startedAt<WRITE_BUDGET_MS&&packet.playbackFresh(now);
+        }
+        // Late accepted native bytes cannot be recalled, but cannot prove
+        // fresh playback or diagnostic progress. No age-drop counter here:
+        // only an unaccepted expired remainder is actually discarded.
+        boolean wrote(Packet packet,long startedAt,long now){
+            if(!enabled||!writeWindow(packet,startedAt,now)||(lastWrite>=0&&now<lastWrite)){
+                failed();return false;
+            }
+            lastWrite=now;return true;
+        }
         void failed() { lastWrite=-1; }
         boolean active(long now) { return enabled && lastWrite>=0 && now>=lastWrite && now-lastWrite<MAX_AGE_MS; }
         long remaining(long now) { return active(now) ? MAX_AGE_MS-(now-lastWrite) : Long.MAX_VALUE; }

@@ -3012,9 +3012,9 @@ impl VRFusionApp {
     // egui 0.29 reserves the measured child width even when SidePanel clips
     // its paint at exact_width. Let the scroll viewport own both dimensions;
     // wrap ordinary text to that viewport, and scroll only intrinsic overflow.
-    fn sidebar_panel<R>(ctx: &egui::Context, contents: impl FnOnce(&mut egui::Ui) -> R)
+    fn sidebar_panel<R>(ctx: &egui::Context, english: bool, contents: impl FnOnce(&mut egui::Ui) -> R)
         -> egui::InnerResponse<egui::scroll_area::ScrollAreaOutput<R>> {
-        sidebar_layout::show(ctx,contents)
+        sidebar_layout::show(ctx,Text::SidebarResizeHint.get(english),contents)
     }
 
     // Egui's set_max_width is not a clamp: giving it 1600 on a 1024-wide
@@ -4121,7 +4121,7 @@ impl VRFusionApp {
         self.top_status_bar(ctx, &st, &adb_status, en);
 
         // Left Sidebar Navigation (VR controls on top, tabs at bottom-left)
-        Self::sidebar_panel(ctx, |ui| {
+        Self::sidebar_panel(ctx, en, |ui| {
                 ui.label(egui::RichText::new(Text::SESSION.get(en)).small().strong().color(Self::MUTED));
                 ui.add_space(5.0);
                 let any_pending = self.pending_start_save.is_some() || self.starting.is_some() || self.stopping.is_some() || self.retry_stop_after_start;
@@ -6539,7 +6539,7 @@ mod tests {
                         ] } else {vec![]},
                         ..Default::default()
                     }, |ctx| {
-                        let sidebar=VRFusionApp::sidebar_panel(ctx, |ui| {
+                        let sidebar=VRFusionApp::sidebar_panel(ctx, en, |ui| {
                             probe.ui(ui,false,en); // No OS port scan in this fixture.
                             ui.label("Extended diagnostic status and additional text that should wrap inside the sidebar.");
                             // Simulate an intrinsically wide fixed widget; it must

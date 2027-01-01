@@ -263,8 +263,10 @@ struct FakeHmd {
     struct {
         vrfusion::ImuSample sample;
         vrfusion::ImuPhase status = vrfusion::ImuPhase::Live;
+        bool gyroUsable=true;
         auto Phase(std::uint64_t) const { return status; }
         const auto &Last() const { return sample; }
+        bool LastGyroUsable() const { return gyroUsable; }
     } m_imu;
     float m_px = 0.8f, m_py = 1.65f, m_pz = 1.2f;
     vrfusion::FloorVec3 m_headVelocity{};
@@ -892,13 +894,23 @@ static void testYawEpoch() {
 static void testNeutralYawClickQuality() {
     // Exercise the real production CVRFusionHMD::ConfirmNeutralYawClick method.
     // Motion and tilt are changed after a ready observation, not just at observation time.
-    for(int caseId=0;caseId<3;++caseId){
+    for(int caseId=0;caseId<4;++caseId){
         FakeHmd h;ResetHmdYawCorrection();fixtureTickMs+=20;
         const auto initial=SnapshotHmdYawCorrection();
         ObserveHmdYawNeutral(initial.epoch,.15f,0,true);
         assert(HmdYawNeutralReady(fixtureTickMs));
         if(caseId==0) h.m_imu.sample.gx=.2f;
-        else {
+        else if(caseId==3) {
+            // Production decoder retains a valid quaternion and clamps
+            // rate outliers to zero; zero must not imply physical stillness.
+            h.m_imu.gyroUsable=false;
+            double mag=0;bool live=false;
+            const auto raw=h.GetRawRotation(mag,live);
+            assert(live&&std::isinf(mag)&&near(raw.w,1));
+            const auto pose=h.GetPose();
+            assert(pose.poseIsValid&&near(pose.qRotation.w,1));
+            for(int i=0;i<3;++i)assert(near(pose.vecAngularVelocity[i],0));
+        } else {
             const float angle=caseId==1?.8f:-.8f;
             h.m_imu.sample.qw=std::cos(angle/2);
             h.m_imu.sample.qx=std::sin(angle/2);
@@ -908,7 +920,7 @@ static void testNeutralYawClickQuality() {
         assert(!HmdYawNeutralReady(fixtureTickMs));
         assert(near(SnapshotHmdYawCorrection().radians,0));
         // Recover quality, but the burned click must not become a queued action.
-        h.m_imu.sample.gx=0;h.m_imu.sample.qw=1;h.m_imu.sample.qx=0;
+        h.m_imu.gyroUsable=true;h.m_imu.sample.gx=0;h.m_imu.sample.qw=1;h.m_imu.sample.qx=0;
         fixtureTickMs+=10;ObserveHmdYawNeutral(initial.epoch,.15f,0,true);
         assert(!h.ConfirmNeutralYawClick(click,true));
         fixtureTickMs+=10;

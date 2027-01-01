@@ -51,6 +51,30 @@ public final class ThermalAdvisoryWindowTest {
                 ThermalAdvisoryWindow.Advice.UNKNOWN);
         eq(replay.observe(s(102000, true, 1.1f, 460, none), 102000),
                 ThermalAdvisoryWindow.Advice.CRITICAL);
+        // A throttled headroom API read must not suppress a critical battery
+        // value independently sampled by the same explicit snapshot.
+        ThermalAdvisoryWindow criticalAtCooldown = new ThermalAdvisoryWindow();
+        eq(criticalAtCooldown.observe(s(10000, true, .4f, 320, none), 10000), pending);
+        eq(criticalAtCooldown.observe(s(10001, false, 1.2f, 459, none), 10001),
+                ThermalAdvisoryWindow.Advice.WAIT); // gated out headroom; temperature below critical
+        eq(criticalAtCooldown.observe(s(10002, false, null, 460, none), 10002),
+                ThermalAdvisoryWindow.Advice.CRITICAL); // immediate numerical warning
+        eq(criticalAtCooldown.observe(s(10002, false, null, 460, none), 10003),
+                ThermalAdvisoryWindow.Advice.WAIT); // duplicate does not advance evidence
+        eq(criticalAtCooldown.observe(s(10003, false, null, 320, none), 10004),
+                ThermalAdvisoryWindow.Advice.WAIT); // no rapid recovery on noncritical reads
+        eq(criticalAtCooldown.observe(s(10004, false, null, 460, none), 25005),
+                ThermalAdvisoryWindow.Advice.UNKNOWN); // stale critical cannot bypass age
+        eq(criticalAtCooldown.observe(s(10003, false, null, 460, none), 25006),
+                ThermalAdvisoryWindow.Advice.UNKNOWN); // old timestamp cannot resurrect it
+        eq(criticalAtCooldown.observe(s(25007, false, null, 460, none), 25007),
+                ThermalAdvisoryWindow.Advice.CRITICAL);
+        ThermalAdvisoryWindow earlyHeadroom=new ThermalAdvisoryWindow();
+        eq(earlyHeadroom.observe(s(1000, true, .4f, 320, none), 1000), pending);
+        eq(earlyHeadroom.observe(s(9999, true, 1.0f, absent, none), 9999),
+                ThermalAdvisoryWindow.Advice.CRITICAL); // valid headroom at threshold
+        eq(earlyHeadroom.observe(s(10000, true, .9f, absent, PowerDiagnostics.Thermal.CRITICAL), 10000),
+                ThermalAdvisoryWindow.Advice.OS_CRITICAL); // categorical status still takes precedence
         System.out.println("THERMAL_ADVISORY_WINDOW_PASS");
     }
 }

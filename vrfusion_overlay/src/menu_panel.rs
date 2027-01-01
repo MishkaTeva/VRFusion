@@ -81,7 +81,13 @@ impl Panel {
     fn finish_frame(&mut self,vr:&VrOverlayApi,epoch:Option<u64>)->bool{
         if self.client.visible_window()!=epoch&&!self.sync_window(vr,None){return false;}
         if !self.client.healthy()||self.generation!=vr.generation(){return false;}
-        self.client.rendered();true
+        if !self.client.rendered(){
+            // The heartbeat may expire between the window check and renewal.
+            // Retire companion presentation and hide the panel before returning.
+            self.sync_window(vr,None);
+            return false;
+        }
+        true
     }
     pub fn tick(&mut self,vr:&VrOverlayApi)->bool{
         if !self.client.healthy()||self.generation!=vr.generation(){return false;}

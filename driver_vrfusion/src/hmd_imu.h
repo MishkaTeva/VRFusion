@@ -110,7 +110,10 @@ inline std::uint32_t KvriU32(const std::uint8_t *p) {
            (std::uint32_t(p[2]) << 16) | (std::uint32_t(p[3]) << 24);
 }
 
-inline bool DecodeKvri(const void *data, int bytes, ImuSample &out) {
+// Keep the wire and ImuSample layout unchanged. The accepted rate's
+// quality is driver-local evidence: a finite outlier is not stationary just
+// because its unsafe prediction vector is clamped to zero.
+inline bool DecodeKvriWithQuality(const void *data, int bytes, ImuSample &out, bool &gyroRateUsable) {
     static_assert(sizeof(float) == 4 && std::numeric_limits<float>::is_iec559, "KVRI uses IEEE binary32");
     const auto *p = static_cast<const std::uint8_t *>(data);
     if (bytes != kKvriBytes || !p || std::memcmp(p, "KVRI", 4) != 0 || p[4] != 1 || p[5] != 0)
@@ -138,7 +141,13 @@ inline bool DecodeKvri(const void *data, int bytes, ImuSample &out) {
            static_cast<std::uint16_t>(p[6] | (std::uint16_t(p[7]) << 8)),
            float(v[0]/n), float(v[1]/n), float(v[2]/n), float(v[3]/n),
            gyroUsable?v[4]:0.0f, gyroUsable?v[5]:0.0f, gyroUsable?v[6]:0.0f};
+    gyroRateUsable = gyroUsable;
     return true;
+}
+
+inline bool DecodeKvri(const void *data, int bytes, ImuSample &out) {
+    bool ignoredQuality=false;
+    return DecodeKvriWithQuality(data, bytes, out, ignoredQuality);
 }
 
 // Display-only Euler decomposition, matching Android's R = Ry(yaw)Rx(pitch)Rz(roll).
@@ -174,6 +183,7 @@ public:
     static constexpr std::uint64_t kStaleMs = 2000;
 
     const ImuSample &Last() const { return last_; }
+    bool LastGyroUsable() const { return seen_ && lastGyroUsable_; }
 
     ImuPhase Phase(std::uint64_t nowMs) const {
         if (!seen_) return ImuPhase::Missing;
@@ -183,7 +193,8 @@ public:
 
     bool Receive(const void *data, int bytes, std::uint64_t peer, std::uint64_t nowMs) {
         ImuSample next;
-        if (!DecodeKvri(data, bytes, next)) return false;
+        bool nextGyroUsable=false;
+        if (!DecodeKvriWithQuality(data, bytes, next, nextGyroUsable)) return false;
         if (seen_) {
             if (nowMs < acceptedMs_ || (peer == peer_ && next.stampUs == last_.stampUs)) return false;
             const auto gap = nowMs - acceptedMs_;
@@ -202,7 +213,8 @@ public:
                 }
             }
         }
-        last_ = next; peer_ = peer; acceptedMs_ = nowMs;
+        last_ = next; lastGyroUsable_ = nextGyroUsable;
+        peer_ = peer; acceptedMs_ = nowMs;
         seen_ = true; pending_ = false;
         return true;
     }
@@ -216,7 +228,7 @@ private:
         return stepMs <= elapsedMs || stepMs - elapsedMs <= kRestartQuietMs;
     }
     ImuSample last_{};
-    bool seen_ = false, pending_ = false;
+    bool seen_ = false, pending_ = false, lastGyroUsable_ = false;
     std::uint64_t peer_ = 0, acceptedMs_ = 0;
     std::uint64_t candidatePeer_ = 0, candidateUs_ = 0, candidateMs_ = 0;
 };

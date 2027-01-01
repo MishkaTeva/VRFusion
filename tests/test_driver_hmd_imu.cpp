@@ -102,17 +102,33 @@ void GyroOutlierDoesNotPredict() {
         Checksum(w);return w;
     };
     HmdImuStream s;
+    assert(!s.LastGyroUsable());
     assert(vrfusion::GyroRateUsable(60.f,80.f,0.f)&&!vrfusion::GyroRateUsable(100.01f,0.f,0.f));
     assert(Receive(s,with(1000,60.f,80.f,0.f),A,1));
-    assert(s.Last().gx==60.f&&s.Last().gy==80.f);
+    assert(s.Last().gx==60.f&&s.Last().gy==80.f&&s.LastGyroUsable());
     assert(Receive(s,with(2000,80.f,80.f,0.f),A,2));
     assert(s.Last().stampUs==2000&&s.Last().flags==1&&s.Last().qw==1.f&&s.Last().gx==0.f&&s.Last().gy==0.f&&s.Last().gz==0.f);
+    assert(!s.LastGyroUsable()&&s.Phase(2)==ImuPhase::Live);
+    // A duplicate healthy or differently sourced sample cannot bless this
+    // accepted outlier. Neither may a rejected candidate or malformed wire.
+    assert(!Receive(s,with(2000,0.f,0.f,0.f),A,2));
+    assert(!Receive(s,with(2500,0.f,0.f,0.f),B,2));
+    assert(!s.LastGyroUsable());
     assert(Receive(s,with(3000,(std::numeric_limits<float>::max)(),0.f,0.f),A,3));
-    assert(s.Last().gx==0.f&&s.Last().flags==1&&s.Phase(3)==ImuPhase::Live);
+    assert(s.Last().gx==0.f&&s.Last().flags==1&&s.Phase(3)==ImuPhase::Live&&!s.LastGyroUsable());
     assert(!Receive(s,with(4000,std::numeric_limits<float>::quiet_NaN(),0.f,0.f),A,4));
-    assert(s.Last().stampUs==3000); // existing malformed nonfinite wire rejection
+    assert(s.Last().stampUs==3000&&!s.LastGyroUsable()); // existing malformed nonfinite wire rejection
     assert(Receive(s,with(5000,1.f,2.f,3.f),A,5));
-    assert(s.Last().gx==1.f&&s.Last().gy==2.f&&s.Last().gz==3.f);
+    assert(s.Last().gx==1.f&&s.Last().gy==2.f&&s.Last().gz==3.f&&s.LastGyroUsable());
+    assert(!Receive(s,with(5000,1000.f,0.f,0.f),A,6));
+    assert(s.LastGyroUsable()); // rejected duplicate cannot retire quality either
+    // A real zero rate is valid stillness; a rejected candidate during a
+    // restart cannot change the prior accepted quality.
+    assert(Receive(s,Packet(6000),A,6)&&s.LastGyroUsable());
+    assert(!Receive(s,with(10,1000.f,0.f,0.f),B,1006)&&s.LastGyroUsable());
+    assert(Receive(s,with(20,1000.f,0.f,0.f),B,1007)&&!s.LastGyroUsable());
+    assert(s.Phase(1057)==ImuPhase::Held&&!s.LastGyroUsable());
+    s={};assert(!s.LastGyroUsable()&&s.Phase(1057)==ImuPhase::Missing);
 }
 void RestartAndPeerChanges() {
     HmdImuStream s;

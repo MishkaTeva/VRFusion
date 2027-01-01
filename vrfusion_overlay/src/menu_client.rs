@@ -43,6 +43,12 @@ impl Config {
 }
 fn now()->u64{unsafe{GetTickCount64()}}
 fn fresh(stamp:u64,at:u64,limit:u64)->bool{stamp!=0&&at.checked_sub(stamp).is_some_and(|age|age<limit)}
+// An expired render heartbeat cannot be revived by the next frame, even
+// if the pipe worker was blocked and did not observe the intervening gap.
+fn renew_render(stamp:&AtomicU64,at:u64)->bool{
+    let previous=stamp.load(Ordering::Acquire);
+    fresh(previous,at,FRAME_MS)&&stamp.compare_exchange(previous,at,Ordering::AcqRel,Ordering::Acquire).is_ok()
+}
 fn put32(b:&mut [u8],i:usize,v:u32){b[i..i+4].copy_from_slice(&v.to_le_bytes());}
 fn put64(b:&mut [u8],i:usize,v:u64){b[i..i+8].copy_from_slice(&v.to_le_bytes());}
 fn u32at(b:&[u8],i:usize)->u32{u32::from_le_bytes(b[i..i+4].try_into().unwrap())}
@@ -102,11 +108,16 @@ impl Client {
     }
     pub fn healthy(&self)->bool{self.shared.run.load(Ordering::Acquire)}
     pub fn armed(&self)->bool{self.healthy()&&self.shared.armed.load(Ordering::Acquire)}
-    pub fn rendered(&self){self.shared.render.store(now(),Ordering::Release);}
+    pub fn rendered(&self)->bool{
+        if !self.healthy(){return false;}
+        if !renew_render(&self.shared.render,now()){self.cancel();return false;}
+        self.healthy()
+    }
+    fn render_live(&self)->bool{self.healthy()&&fresh(self.shared.render.load(Ordering::Acquire),now(),FRAME_MS)}
     pub(super) fn visible_window(&self)->Option<u64>{
-        if !self.healthy(){return None;}
+        if !self.render_live(){return None;}
         let window=self.shared.visible.lock().ok()?.window(now());
-        if self.healthy(){window}else{None}
+        if self.render_live(){window}else{None}
     }
     #[cfg(test)]pub fn visible(&self)->bool{self.visible_window().is_some()}
     pub fn cancel(&self){self.shared.run.store(false,Ordering::Release);if let Ok(mut v)=self.shared.visible.lock(){v.close();}}
@@ -139,6 +150,15 @@ fn run(c:Config,s:&Shared,name:&str){
         assert_eq!(Config::parse(&[]),Ok(None));assert_eq!(Config::parse(&a(&["--view-menu-reading","2","11","22"])),Ok(Some(Config{reading:true,..c})));assert_eq!(Config::parse(&a(&["--view-menu","2","11","22"])),Ok(Some(c)));
         for v in [["--view-menu","02","11","22"],["--view-menu","4","11","22"],["--view-menu","2","0","22"],["--view-menu","2","11","0"]]{assert!(Config::parse(&a(&v)).is_err());}
         let q=request(c,[7,9],1);assert_eq!(&q[..4],b"C5Q1");assert_eq!(u32at(&q,12),2);assert_eq!(u64at(&q,24),22);assert_eq!(u64at(&q,48),1);
+    }
+    #[test]fn expired_render_heartbeat_cannot_be_renewed(){
+        let stamp=AtomicU64::new(1000);
+        assert!(renew_render(&stamp,1099));assert_eq!(stamp.load(Ordering::Acquire),1099);
+        assert!(!renew_render(&stamp,1199));assert_eq!(stamp.load(Ordering::Acquire),1099);
+        assert!(!renew_render(&stamp,1200));assert_eq!(stamp.load(Ordering::Acquire),1099);
+        let stamp=AtomicU64::new(2000);
+        assert!(!renew_render(&stamp,1999));assert_eq!(stamp.load(Ordering::Acquire),2000);
+        assert!(!renew_render(&AtomicU64::new(0),1));
     }
     #[test]fn receipt_windows_survive_skipped_close_and_expired_gap(){
         let r=|observed,visible|Receipt{state:2,session:1,observed,visible};let mut v=Visibility::default();

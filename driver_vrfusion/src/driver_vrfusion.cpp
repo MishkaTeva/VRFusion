@@ -1520,7 +1520,7 @@ public:
             pose.vecVelocity[1]=outHeadVel.y;
             pose.vecVelocity[2]=outHeadVel.z;
         }
-        if (phase == vrfusion::ImuPhase::Live) {
+        if (phase == vrfusion::ImuPhase::Live && m_imu.LastGyroUsable()) {
             const auto gyroWorld = vrfusion::HmdWorldAngularVelocity(sample, vrfusion::coordinates::Radians{yaw});
             const auto gyroBody = vrfusion::HmdBodyAngularVelocity(rotation,gyroWorld);
             pose.vecAngularVelocity[0] = gyroBody.x;
@@ -1538,7 +1538,11 @@ public:
         std::lock_guard<std::mutex> lk(m_mutex);
         const auto &sample = m_imu.Last();
         live = m_imu.Phase(GetTickCount64()) == vrfusion::ImuPhase::Live;
-        gyroMag = std::sqrt(double(sample.gx)*sample.gx + double(sample.gy)*sample.gy + double(sample.gz)*sample.gz);
+        // Preserve live orientation for forward-vector/flip logic, but an
+        // outlier-clamped gyro cannot establish stationary yaw evidence.
+        gyroMag = m_imu.LastGyroUsable() ?
+            std::sqrt(double(sample.gx)*sample.gx + double(sample.gy)*sample.gy + double(sample.gz)*sample.gz) :
+            std::numeric_limits<double>::infinity();
         // Same m_mutex -> yaw mutex order as ReceiveImu/ResetPhoneImu.
         const auto yaw=SnapshotHmdYawCorrection();
         if(yawEpoch)*yawEpoch=yaw.epoch;
@@ -1558,7 +1562,7 @@ public:
         const float y=static_cast<float>(-2.0*(hq.y*hq.z-hq.w*hq.x));
         const float z=static_cast<float>(-(1.0-2.0*(hq.x*hq.x+hq.y*hq.y)));
         const bool quality=roomValid&&m_imu.Phase(GetTickCount64())==vrfusion::ImuPhase::Live&&
-            gyro<0.08&&std::abs(y)<0.50f&&std::hypot(x,z)>=0.25f;
+            m_imu.LastGyroUsable()&&gyro<0.08&&std::abs(y)<0.50f&&std::hypot(x,z)>=0.25f;
         return ConfirmHmdYawNeutral(yaw.epoch,clickMs,std::atan2(-x,-z),quality);
     }
 

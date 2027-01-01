@@ -55,7 +55,7 @@ inline size_t AnnexBPayloadEnd(const uint8_t* p,size_t header,size_t end) {
 // Annex B HEVC access unit. Force-IDR boundary must include VPS/SPS/PPS + IDR.
 inline bool ValidAu(const uint8_t* p,size_t n,bool requireIdr) {
     if(!p||n<5)return false;
-    bool vps=false,sps=false,pps=false,idr=false,first=false,anyVcl=false;
+    bool vps=false,sps=false,pps=false,idr=false,first=false,anyVcl=false,aud=false;
     unsigned terminal=0, pictureNalType=64;
     size_t i=0;
     if(!AnnexBStartCodeSize(p,n,0))return false;
@@ -73,6 +73,10 @@ inline bool ValidAu(const uint8_t* p,size_t n,bool requireIdr) {
             terminal=type;i=next;continue;
         }
         if(nalBytes<3)return false;
+        // Match the receiver's AU boundaries. Prefix SEI (39) starts a new
+        // picture after VCL, while suffix SEI (40) stays with this one.
+        if(anyVcl&&((type>=32&&type<=35)||type==39))return false;
+        if(type==35){if(aud)return false;aud=true;}
         if(type==32)vps=true;else if(type==33)sps=true;else if(type==34)pps=true;
         if(type>=22&&type<=31)return false;
         if(type<=31){const bool isFirst=(p[h+2]&0x80)!=0;
@@ -96,7 +100,7 @@ inline bool ValidAu(const uint8_t* p,size_t n,bool requireIdr) {
 // so its first RBSP bit identifies the first slice without a full decoder.
 inline bool ValidH264Au(const uint8_t* p,size_t n,bool requireIdr) {
     if(!p||n<5)return false;
-    bool sps=false,pps=false,idr=false,first=false,anyVcl=false;
+    bool sps=false,pps=false,idr=false,first=false,anyVcl=false,aud=false;
     unsigned terminal=0;
     size_t i=0;
     if(!AnnexBStartCodeSize(p,n,0))return false;
@@ -116,6 +120,9 @@ inline bool ValidH264Au(const uint8_t* p,size_t n,bool requireIdr) {
         }
         if(nalBytes<2)return false;
         if(type==0||type>12||type==2||type==3||type==4)return false; // no reserved/partitioned/multilayer NALs
+        // A second AUD or a post-slice SEI/SPS/PPS/AUD crosses an AU boundary.
+        if(anyVcl&&type>=6&&type<=9)return false;
+        if(type==9){if(aud)return false;aud=true;}
         if(type==7)sps=true;else if(type==8)pps=true;
         if(type==1||type==5){const bool isFirst=(p[h+1]&0x80)!=0;
             const bool isIdr=type==5;

@@ -277,14 +277,19 @@ final class AudioDuplex implements AutoCloseable {
             return PlaybackFadeIn.controlFresh(controlAt,now)&&!closed&&fresh()&&playWanted&&playbackEpoch==epoch;
         }
         private boolean playbackCurrent(long epoch){return playbackCurrent(epoch,SystemClock.elapsedRealtime());}
-        private synchronized void playbackWritten(long epoch,Object muteEpoch,int frames){
-            long now=SystemClock.elapsedRealtime();boolean was=isPlaybackActive();
-            if(!was)retireDiagnostic();
-            if(playbackCurrent(epoch,now)&&MainActivity.playbackMuteState().allows(muteEpoch)){
-                playbackMuteProofEpoch=muteEpoch;playbackProof.wrote(now);
-                PlaybackDiagnostic d=playbackDiagnostic;if(d!=null&&diagnosticCurrent(d))d.sample.nativeWrite(now,frames,playback.frames());
+        private synchronized boolean playbackWritten(long epoch,Object muteEpoch,AudioWire.Packet packet,long startedAt,int frames){
+            boolean was=isPlaybackActive();long now=SystemClock.elapsedRealtime();
+            if(!playbackCurrent(epoch,now)||!MainActivity.playbackMuteState().allows(muteEpoch)
+                    ||!playbackProof.wrote(packet,startedAt,now)){
+                // A vendor write may have accepted bytes while stale, including
+                // the final write. Never publish this as fresh output.
+                playbackFailed();if(was)notifyAll();return false;
             }
+            if(!was)retireDiagnostic();
+            playbackMuteProofEpoch=muteEpoch;
+            PlaybackDiagnostic d=playbackDiagnostic;if(d!=null&&diagnosticCurrent(d))d.sample.nativeWrite(now,frames,playback.frames());
             if(was!=isPlaybackActive())notifyAll();
+            return true;
         }
         private synchronized void playbackFailed(){
             retireDiagnostic();
@@ -441,8 +446,11 @@ final class AudioDuplex implements AutoCloseable {
                     // Only transform a queued PLAYBACK packet, once. Retried partial
                     // writes use the same bytes; progress counts actual accepted frames.
                     fade.preparePacket(packet.sequence,packet.data);
-                    int offset=0;long deadline=SystemClock.elapsedRealtime()+20;
-                    while(playbackCurrent(trackEpoch)&&MainActivity.playbackMuteState().allows(muteEpoch)&&offset<packet.data.length&&SystemClock.elapsedRealtime()<deadline&&packet.playbackFresh(SystemClock.elapsedRealtime())){
+                    int offset=0;long startedAt=SystemClock.elapsedRealtime();boolean receiptsCurrent=true;
+                    while(offset<packet.data.length){
+                        long now=SystemClock.elapsedRealtime();
+                        if(!playbackCurrent(trackEpoch,now)||!MainActivity.playbackMuteState().allows(muteEpoch)
+                                ||!AudioWire.PlaybackFreshness.writeWindow(packet,startedAt,now))break;
                         // No monitor held across JNI; once the native syscall begins,
                         // its already-entered write cannot be atomically recalled.
                         int written=track.write(packet.data,offset,packet.data.length-offset,AudioTrack.WRITE_NON_BLOCKING);
@@ -453,7 +461,12 @@ final class AudioDuplex implements AutoCloseable {
                             // closed until playback authorization changes.
                             playbackFailed();retirePlayback(trackOwner);trackOwner=null;track=null;failed=true;lastVolume=-1f;break;
                         }
-                        offset+=written;playbackWritten(trackEpoch,muteEpoch,written/4);
+                        // Account for bytes actually accepted before checking
+                        // receipt freshness. Never retry late accepted bytes.
+                        offset+=written;
+                        if(!playbackWritten(trackEpoch,muteEpoch,packet,startedAt,written/4)){
+                            receiptsCurrent=false;break;
+                        }
                     }
                     // An observed revoke/mute cannot leave even a completed write's
                     // sequence proof behind. Already-entered native writes are not recalled.
@@ -461,8 +474,8 @@ final class AudioDuplex implements AutoCloseable {
                         if(track!=null&&playbackCurrent(trackEpoch)&&MainActivity.playbackMuteState().allows(muteEpoch))ageDrops.playback();
                         playbackFailed();
                     }
-                    if(playbackCurrent(trackEpoch)&&MainActivity.playbackMuteState().allows(muteEpoch))fade.finish();
-                    else fade.reset(); // also reset on an abandoned partial packet
+                    if(receiptsCurrent&&playbackCurrent(trackEpoch)&&MainActivity.playbackMuteState().allows(muteEpoch))fade.finish();
+                    else fade.reset(); // late final write also breaks sequence continuity
                 }
             }catch(Exception e){if(!closed){Log.w(TAG,"Playback interrupted",e);close();}}
             finally{fade.reset();playbackFailed();retirePlayback(trackOwner);}

@@ -438,6 +438,15 @@ fn observe_download_bytes(job:&Job,headers:&[u8],sample:impl FnOnce()->std::io::
     if job.current(){Ok(())}else{Err(cancelled())}
 }
 #[cfg(windows)]
+fn probe_update_guard(ps:&std::path::Path,root:&std::path::Path,pid:&str,check:impl Fn()->std::io::Result<()>)->Option<i64>{
+    let idle_cmd=format!("{SESSION_GUARD_PS1}\n{GUARD_PROBE_PS1}");
+    let probe=run_process_with_timeout_env_observed(ps,&["-NoProfile","-NonInteractive","-Command",&idle_cmd],
+        &[(OsStr::new("VRFUSION_UPDATE_PATH"),root.as_os_str()),
+          (OsStr::new("VRFUSION_UPDATE_PID"),OsStr::new(pid))],FETCH_TIMEOUT,false,|_|check()).ok()?;
+    if !probe.status.success(){return None;}
+    std::str::from_utf8(&probe.stdout).ok()?.trim().parse::<i64>().ok().filter(|v|*v>0)
+}
+#[cfg(windows)]
 fn download_and_launch_installer(asset:AssetInfo,tag:String,root_dir:PathBuf,job:Arc<Job>)->bool{
     let check=||if job.current(){Ok(())}else{Err(std::io::Error::new(std::io::ErrorKind::Interrupted,"update cancelled"))};
     if check().is_err()||!exact_asset(&asset,&tag) {
@@ -449,14 +458,8 @@ fn download_and_launch_installer(asset:AssetInfo,tag:String,root_dir:PathBuf,job
     if !portable_install(&root_dir,&exe){return false;}
     // Probe the same launch gate/owner before downloading; the installer
     // acquires both for the entire transaction and rollback after UI exit.
-    let idle_cmd=format!("{SESSION_GUARD_PS1}\n{GUARD_PROBE_PS1}");
     let pid_s=std::process::id().to_string();
-    let Ok(probe)=run_process_with_timeout_env_observed(&ps,&["-NoProfile","-NonInteractive","-Command",&idle_cmd],
-        &[(OsStr::new("VRFUSION_UPDATE_PATH"),root_dir.as_os_str()),
-          (OsStr::new("VRFUSION_UPDATE_PID"),OsStr::new(&pid_s))],FETCH_TIMEOUT,false,|_|check()) else{return false;};
-    if !probe.status.success(){return false;}
-    let Some(started_ticks)=std::str::from_utf8(&probe.stdout).ok().and_then(|s|s.trim().parse::<i64>().ok()).filter(|v|*v>0)
-        else{return false;};
+    let Some(started_ticks)=probe_update_guard(&ps,&root_dir,&pid_s,&check) else{return false;};
     let started_s=started_ticks.to_string();if !job.begin_download(){return false;}
     let Some(epoch)=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok().map(|d|d.as_nanos()) else{return false;};
     let path=std::env::temp_dir().join(format!("vrfusion-update-{}-{epoch}",std::process::id()));
@@ -509,8 +512,14 @@ fn download_and_launch_installer(asset:AssetInfo,tag:String,root_dir:PathBuf,job
         return false;
     }
     use std::os::windows::process::CommandExt;
-    // Exact point of no return: cancellation and handoff share one lock.
-    if !job.claim_handoff(){return false;}
+    // Download and verification may have taken minutes. An external VR
+    // session could have started since the first probe. Recheck while the
+    // Control Center is still open, without weakening the installer's own
+    // locking/validation after the original UI has exited.
+    if !job.claim_handoff_after(|| {
+        portable_install(&root_dir,&exe) &&
+            probe_update_guard(&ps,&root_dir,&pid_s,&check)==Some(started_ticks)
+    }){return false;}
     let spawned = std::process::Command::new(&ps)
         .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"])
         .arg(&script)
@@ -897,6 +906,9 @@ impl UpdateProbe {
     }
     fn check_again_with(&mut self,now:Instant,spawn:impl FnOnce(Box<dyn FnOnce()+Send>)->std::io::Result<()>)->bool{
         if !self.can_check(now){return false;}
+        // A refresh supersedes the old receipt. Never leave a stale asset
+        // actionable if the new check is pending, fails, or reports no update.
+        self.available=None;
         self.next_check=Some(now+CHECK_COOLDOWN);self.check_failed=false;self.checked=false;
         let (tx,rx)=mpsc::channel();
         if spawn(Box::new(move||{let _=tx.send(fetch_latest_release());})).is_err(){
@@ -920,7 +932,7 @@ impl UpdateProbe {
     pub(super) fn install_phase(&self)->Option<Phase>{self.install_job.as_ref().map(|j|j.phase())}
     pub(crate) fn cancel_install(&self)->bool{self.install_job.as_ref().is_some_and(|j|j.cancel())}
     pub(crate) fn start_install(&mut self,asset:AssetInfo,root_dir:PathBuf,session_active:bool)->bool{
-        if session_active||self.installing()||!current_portable_install(&root_dir){return false;}
+        if session_active||self.checking()||self.installing()||!current_portable_install(&root_dir){return false;}
         let Some(release)=self.available.as_ref().filter(|r|r.pc_asset.as_ref()==Some(&asset)) else{return false;};
         let tag=release.tag.clone();if !exact_asset(&asset,&tag){return false;}
         self.failed=false;self.cancelled=false;
@@ -1118,6 +1130,27 @@ mod tests {
         assert!(parse_latest_release(&release(&first).replacen(r#""assets":"#,r#""assets":[],"assets":"#,1),APP_VERSION).is_none());
         assert!(parse_latest_release(&release(&wrong),APP_VERSION).unwrap().pc_asset.is_none());
         assert!(parse_latest_release(&release(&first).replace("tag/v2.2.1","tag/v2.2.2"),APP_VERSION).is_none());
+    }
+
+    #[test]
+    fn refresh_revokes_old_release_until_new_receipt_and_failed_refresh_stays_empty(){
+        let release=|tag:&str| ReleaseInfo{tag:tag.into(),version:parse_semver(tag).unwrap(),
+            url:format!("{ALLOWED_RELEASE_PREFIX}tag/{tag}"),pc_asset:None};
+        let t=Instant::now();let mut probe=UpdateProbe::fixture_available(release("v3.0.0"));
+        assert_eq!(probe.available().unwrap().tag,"v3.0.0");
+        let mut pending=None;
+        assert!(probe.check_again_with(t,|task|{pending=Some(task);Ok(())}));
+        assert!(probe.checking()&&!probe.checked&&probe.available().is_none());
+        drop(pending.take());
+        assert!(probe.available().is_none()&&!probe.checking()&&probe.checked&&probe.check_failed);
+        // A later successful result may publish a new release, but never
+        // silently resurrects the previous result through an error path.
+        let(tx,rx)=mpsc::channel();probe.rx=Some(rx);
+        tx.send(Ok(Some(release("v3.1.0")))).unwrap();
+        assert_eq!(probe.available().unwrap().tag,"v3.1.0");assert!(!probe.check_failed);
+        let retry=t+CHECK_COOLDOWN;
+        assert!(!probe.check_again_with(retry,|task|{drop(task);Err(std::io::Error::other("synthetic spawn error"))}));
+        assert!(probe.available().is_none()&&!probe.checking()&&probe.check_failed);
     }
 
     #[test]

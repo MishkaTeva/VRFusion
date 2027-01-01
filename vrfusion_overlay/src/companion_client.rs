@@ -22,18 +22,52 @@ fn decode(b:&[u8;48],token:[u8;16],seq:u64)->Option<Option<Pointer>>{
 }
 // The beginning of the request is a conservative PC-local observation fence.
 // A reply crossing a menu-open boundary cannot be made fresh by a slow read.
-#[derive(Clone,Copy)] struct Receipt{at:Instant,pointer:Option<Pointer>}
-#[derive(Default)] pub struct Window{epoch:Option<u64>,opened:Option<Instant>,neutral_seen:bool}
+#[derive(Clone,Copy)] struct Receipt{at:Instant,pointer:Option<Pointer>,continuity:u64}
+// The worker, not the renderer, sees all completed exchanges. Carry a
+// generation across publication so a skipped stale interval cannot look
+// continuous merely because the newest receipt is fresh.
+#[derive(Default)] struct Continuity{previous:Option<Instant>,generation:u64}
+impl Continuity{
+    fn publish(&mut self,at:Instant,pointer:Option<Pointer>)->Option<Receipt>{
+        if let Some(previous)=self.previous{
+            if at.checked_duration_since(previous)?>=FRESH{self.generation=self.generation.checked_add(1)?;}
+        }else{self.generation=1;}
+        self.previous=Some(at);
+        Some(Receipt{at,pointer,continuity:self.generation})
+    }
+}
+#[derive(Default)] pub struct Window{
+    epoch:Option<u64>,opened:Option<Instant>,neutral_seen:bool,
+    last_render:Option<Instant>,last_receipt:Option<Receipt>,
+}
 impl Window{
     pub fn close(&mut self){*self=Self::default();}
     pub(super) fn neutral_ready(&self)->bool{self.epoch.is_some()&&self.neutral_seen}
+    fn revoke(&mut self,now:Instant){self.opened=Some(now);self.neutral_seen=false;self.last_receipt=None;}
     fn observe(&mut self,epoch:Option<u64>,now:Instant,receipt:Option<Receipt>)->Option<Pointer>{
         let Some(epoch)=epoch.filter(|e|*e!=0)else{self.close();return None;};
         if self.epoch!=Some(epoch){self.close();self.epoch=Some(epoch);}
+        if self.last_render.is_some_and(|last|!now.checked_duration_since(last).is_some_and(|age|age<FRESH)){
+            self.revoke(now);
+        }
+        self.last_render=Some(now);
         let opened=*self.opened.get_or_insert(now);
-        let Some(r)=receipt.filter(|r|r.at>opened&&now.checked_duration_since(r.at).is_some_and(|age|age<FRESH))else{self.neutral_seen=false;return None;};
-        // A held finger from another C5 window cannot reactivate on a new
-        // response. Require independent verified neutral in this window.
+        let Some(r)=receipt.filter(|r|r.continuity!=0&&r.at>opened&&now.checked_duration_since(r.at).is_some_and(|age|age<FRESH))else{
+            // Fence the transition once, not every stale render. Repeated
+            // old samples must not keep pushing the opening time forward.
+            if self.last_receipt.is_some(){self.revoke(now);}else{self.neutral_seen=false;}
+            return None;
+        };
+        if let Some(last)=self.last_receipt{
+            if r.continuity<last.continuity||r.at<last.at||
+                (r.at==last.at&&(r.continuity!=last.continuity||r.pointer!=last.pointer)){
+                self.revoke(now);return None;
+            }
+            if r.continuity!=last.continuity{self.neutral_seen=false;}
+        }
+        self.last_receipt=Some(r);
+        // A held finger from another C5 window, a stalled render, or a gap
+        // in worker receipts needs a new in-window verified neutral.
         match r.pointer{None=>{self.neutral_seen=true;None},Some(p) if self.neutral_seen=>Some(p),_=>None}
     }
 }
@@ -65,11 +99,12 @@ fn run(port:u16,token:[u8;16],state:&Shared){
     if port==0||token==[0;16]{return;}
     let Ok(mut s)=TcpStream::connect_timeout(&SocketAddr::from(([127,0,0,1],port)),Duration::from_millis(250))else{return;};
     if s.set_nodelay(true).is_err(){return;}
-    let mut seq=1u64;
+    let mut seq=1u64;let mut continuity=Continuity::default();
     while state.run.load(Ordering::Acquire){
         let started=Instant::now();let mut b=[0;48];if exchange(&mut s,&request(token,seq),&mut b,state).is_none(){return;}
         let Some(pointer)=decode(&b,token,seq)else{return;};
-        if !state.run.load(Ordering::Acquire){return;}if let Ok(mut latest)=state.latest.lock(){*latest=Some(Receipt{at:started,pointer});}else{return;}
+        let Some(receipt)=continuity.publish(started,pointer)else{return;};
+        if !state.run.load(Ordering::Acquire){return;}if let Ok(mut latest)=state.latest.lock(){*latest=Some(receipt);}else{return;}
         if seq==i64::MAX as u64{return;}seq+=1;thread::sleep(Duration::from_millis(20));
     }
 }
@@ -81,7 +116,7 @@ fn run(port:u16,token:[u8;16],state:&Shared){
         assert!(decode(&response(t,1,65536,0,1),t,1).is_none());assert!(decode(&response(t,1,1,0,0),t,1).is_none());assert!(decode(&response(t,1,0,0,2),t,1).is_none());assert!(decode(&response(t,1,0,0,0),t,2).is_none());assert!(decode(&response(t,1,0,0,0),[2;16],1).is_none());}
     #[test]fn window_rejects_straddled_replies_held_touch_and_missing_freshness(){
         let t=Instant::now();let at=|ms|t+Duration::from_millis(ms);let p=Pointer{x:123,y:456};
-        let r=|ms,pointer|Some(Receipt{at:at(ms),pointer});let mut w=Window::default();
+        let r=|ms,pointer|Some(Receipt{at:at(ms),pointer,continuity:1});let mut w=Window::default();
         // First menu opens after an old request went out; even its late
         // neutral reply is not a neutral observation in the new window.
         assert_eq!(w.observe(Some(1),at(10),r(5,None)),None);
@@ -102,13 +137,55 @@ fn run(port:u16,token:[u8;16],state:&Shared){
         assert_eq!(w.observe(Some(1),at(195),r(194,Some(p))),None);
     }
     #[test]fn epoch_change_without_rendered_close_requires_new_neutral(){
-        let t=Instant::now();let at=|ms|t+Duration::from_millis(ms);let p=Pointer{x:123,y:456};let r=|ms,pointer|Some(Receipt{at:at(ms),pointer});let mut w=Window::default();
+        let t=Instant::now();let at=|ms|t+Duration::from_millis(ms);let p=Pointer{x:123,y:456};let r=|ms,pointer|Some(Receipt{at:at(ms),pointer,continuity:1});let mut w=Window::default();
         assert_eq!(w.observe(Some(1),at(10),None),None);assert_eq!(w.observe(Some(1),at(20),r(15,None)),None);
         assert_eq!(w.observe(Some(1),at(30),r(25,Some(p))),Some(p));
         assert_eq!(w.observe(Some(2),at(40),r(35,Some(p))),None);assert!(!w.neutral_ready());
         assert_eq!(w.observe(Some(2),at(50),r(45,Some(p))),None);
         assert_eq!(w.observe(Some(2),at(60),r(55,None)),None);assert!(w.neutral_ready());
         assert_eq!(w.observe(Some(2),at(70),r(65,Some(p))),Some(p));
+    }
+    #[test]fn worker_continuity_gap_survives_skipped_receipts(){
+        let t=Instant::now();let at=|ms|t+Duration::from_millis(ms);let p=Pointer{x:123,y:456};
+        let mut worker=Continuity::default();let mut w=Window::default();
+        assert_eq!(w.observe(Some(1),at(0),None),None);
+        let neutral=worker.publish(at(1),None).unwrap();
+        assert_eq!(w.observe(Some(1),at(2),Some(neutral)),None);assert!(w.neutral_ready());
+        let held=worker.publish(at(20),Some(p)).unwrap();
+        assert_eq!(w.observe(Some(1),at(21),Some(held)),Some(p));
+        // Renderer did observe the old sample repeatedly; no render gap.
+        assert_eq!(w.observe(Some(1),at(90),Some(held)),Some(p));
+        // The worker never published another sample for >=100ms, but a
+        // fresh active arrives before the renderer observes any stale age.
+        let after=worker.publish(at(120),Some(p)).unwrap();
+        assert_ne!(after.continuity,held.continuity);
+        assert_eq!(w.observe(Some(1),at(121),Some(after)),None);assert!(!w.neutral_ready());
+        assert_eq!(w.observe(Some(1),at(130),worker.publish(at(129),None)),None);assert!(w.neutral_ready());
+        assert_eq!(w.observe(Some(1),at(140),worker.publish(at(139),Some(p))),Some(p));
+        assert!(worker.publish(at(138),None).is_none());
+        let mut saturated=Continuity{previous:Some(at(1)),generation:u64::MAX};
+        assert!(saturated.publish(at(101),None).is_none());
+    }
+    #[test]fn render_gap_and_replayed_receipt_require_fresh_neutral(){
+        let t=Instant::now();let at=|ms|t+Duration::from_millis(ms);let p=Pointer{x:123,y:456};
+        let r=|ms,pointer|Some(Receipt{at:at(ms),pointer,continuity:1});let mut w=Window::default();
+        assert_eq!(w.observe(Some(1),at(0),None),None);
+        assert_eq!(w.observe(Some(1),at(2),r(1,None)),None);
+        assert_eq!(w.observe(Some(1),at(20),r(19,Some(p))),Some(p));
+        // Rendering stalls while worker receipts stay fresh.
+        assert_eq!(w.observe(Some(1),at(120),r(119,Some(p))),None);
+        assert_eq!(w.observe(Some(1),at(121),r(119,None)),None);assert!(!w.neutral_ready());
+        assert_eq!(w.observe(Some(1),at(125),r(119,None)),None);
+        // Request started before the last stale observation but after gap.
+        assert_eq!(w.observe(Some(1),at(126),r(124,None)),None);assert!(w.neutral_ready());
+        assert_eq!(w.observe(Some(1),at(131),r(130,Some(p))),Some(p));
+        // Same immutable current receipt can appear in more than one frame.
+        assert_eq!(w.observe(Some(1),at(132),r(130,Some(p))),Some(p));
+        // An older neutral must not grant ownership after the active sample.
+        assert_eq!(w.observe(Some(1),at(133),r(125,None)),None);assert!(!w.neutral_ready());
+        assert_eq!(w.observe(Some(1),at(134),r(133,Some(p))),None);
+        assert_eq!(w.observe(Some(1),at(136),r(135,None)),None);
+        assert_eq!(w.observe(Some(1),at(137),r(136,Some(p))),Some(p));
     }
     #[test]fn real_local_socket_lifecycle_and_open_ticket(){let t=[7;16];let l=TcpListener::bind(("127.0.0.1",0)).unwrap();let port=l.local_addr().unwrap().port();
         let server=thread::spawn(move||{let (mut s,_)=l.accept().unwrap();s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();let mut q=[0;32];

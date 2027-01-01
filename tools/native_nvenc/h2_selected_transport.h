@@ -15,7 +15,13 @@ class SelectedSenderTransport final:public SenderTransport{
     H2SelectedHandle* handle_=nullptr;
     std::optional<Scope> scope_;std::function<bool()> source_;
     explicit SelectedSenderTransport(H2SelectedHandle* h):handle_(h){}
-    bool SourceCurrent()const noexcept{try{return scope_&&source_&&source_();}catch(...){return false;}}
+    bool SourceCurrent()noexcept{
+        if(!scope_||!source_)return false;
+        try{if(source_())return true;}catch(...){}
+        // A failed source lease is terminal, even if a later probe would pass.
+        Close();
+        return false;
+    }
 public:
     static std::unique_ptr<SelectedSenderTransport> Begin(std::wstring_view adb,H2SelectedRoute route,H2SelectedCallbacks callbacks){
         static_assert(sizeof(wchar_t)==sizeof(uint16_t));
@@ -34,12 +40,14 @@ public:
         std::array<uint8_t,16> b{};if(h2_selected_challenge(handle_,b.data(),b.size())!=1)return {};
         static constexpr char hex[]="0123456789abcdef";std::string value;value.reserve(32);for(auto n:b){value+=hex[n>>4];value+=hex[n&15];}return value;
     }
-    bool Current()noexcept override{return SourceCurrent()&&h2_selected_current(handle_)==1;}
-    bool Window(unsigned ms)noexcept override{return Current()&&h2_selected_window(handle_,ms)==1;}
+    // Both ABI calls can consult the selected owner. Its source may retire
+    // during the call, before admission or the first byte of a write.
+    bool Current()noexcept override{return SourceCurrent()&&h2_selected_current(handle_)==1&&SourceCurrent();}
+    bool Window(unsigned ms)noexcept override{return Current()&&h2_selected_window(handle_,ms)==1&&SourceCurrent();}
     ptrdiff_t Write(const uint8_t* d,size_t n)noexcept override{if(!Current())return -1;const auto w=h2_selected_write(handle_,d,n);return SourceCurrent()?w:-1;}
     bool Flush()noexcept override{return Current()&&h2_selected_flush(handle_)==1&&SourceCurrent();}
     ptrdiff_t Poll(uint8_t* d,size_t n)noexcept override{if(!Current())return -1;const auto r=h2_selected_poll(handle_,d,n);return SourceCurrent()?r:-1;}
-    void Close()noexcept override{h2_selected_retire(handle_);}
+    void Close()noexcept override{scope_.reset();source_=nullptr;h2_selected_retire(handle_);}
 };
 } // namespace vrfusion_native::h2
 #endif

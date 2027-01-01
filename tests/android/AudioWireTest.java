@@ -232,15 +232,35 @@ public final class AudioWireTest {
         check(!suspended.microphone&&suspended.playback,"screen revocation preserves playback and remote cannot rearm");
         suspended.toggleLocalMic();check(suspended.microphone&&suspended.playback,"local control rearm remains explicit");
         AudioWire.PlaybackFreshness proof=new AudioWire.PlaybackFreshness();
-        proof.wrote(100);check(!proof.active(100),"disabled writes never activate playback");
+        AudioWire.Packet proofBlock=new AudioWire.Packet(AudioWire.PLAYBACK,2,1,7,new byte[4]);
+        check(!proof.wrote(proofBlock.receivedPlayback(100),100,100)&&!proof.active(100),"disabled writes never activate playback");
         proof.control(true);check(!proof.active(100),"requested playback not actual output");
-        proof.wrote(100);check(proof.active(100)&&proof.active(449)&&proof.remaining(449)==1,"recent write remains active across empty queue wakes");
+        check(proof.wrote(proofBlock.receivedPlayback(100),100,100)&&proof.active(100)&&proof.active(449)&&proof.remaining(449)==1,"recent write remains active across empty queue wakes");
         check(!proof.active(450)&&proof.remaining(450)==Long.MAX_VALUE,"real stall expires at bounded age");
-        proof.wrote(500);proof.control(true);check(proof.active(549),"heartbeat preserves actual write evidence");
+        check(proof.wrote(proofBlock.receivedPlayback(500),500,500),"fresh heartbeat receipt");proof.control(true);check(proof.active(549),"heartbeat preserves actual write evidence");
         proof.control(false);check(!proof.active(550),"explicit disable immediate");
         proof.control(true);check(!proof.active(551),"new enable needs fresh write");
-        proof.wrote(600);proof.failed();check(!proof.active(601),"write failure immediate");
-        proof.wrote(700);check(!proof.active(699),"monotonic regression cannot falsely activate");
+        check(proof.wrote(proofBlock.receivedPlayback(600),600,600),"fresh write");proof.failed();check(!proof.active(601),"write failure immediate");
+        check(proof.wrote(proofBlock.receivedPlayback(700),700,700)&&!proof.active(699),"monotonic regression cannot falsely activate");
+        // Simulate an already-entered native call completing after either
+        // local fence. The preceding timely partial receipt must not survive
+        // a late final receipt, and fresh evidence must recover normally.
+        AudioWire.Packet timed=proofBlock.receivedPlayback(1000);
+        check(AudioWire.PlaybackFreshness.writeWindow(timed,1000,1019),"19ms admission");
+        check(!AudioWire.PlaybackFreshness.writeWindow(timed,1000,1020),"20ms exact write deadline");
+        check(!AudioWire.PlaybackFreshness.writeWindow(timed,1000,1021),"21ms write deadline");
+        check(proof.wrote(timed,1000,1005)&&proof.wrote(timed,1000,1019)&&proof.active(1019),"partial and final timely receipts");
+        check(!proof.wrote(timed,1000,1020)&&!proof.active(1020),"late final receipt retires prior timely proof");
+        check(!proof.wrote(timed,1000,1021)&&!proof.active(1021),"late return cannot resurrect proof");
+        check(proof.wrote(timed,1065,1079)&&proof.active(1079),"79ms PCM receipt accepted");
+        check(!proof.wrote(timed,1065,1080)&&!proof.active(1080),"80ms exact packet deadline");
+        check(!proof.wrote(timed,1065,1081)&&!proof.active(1081),"81ms packet deadline");
+        check(!proof.wrote(proofBlock,1100,1100),"unstamped PCM never proves playback");
+        check(!proof.wrote(timed,1070,1069),"write clock rollback");
+        check(!proof.wrote(timed,-1,1000),"unknown write start");
+        check(!proof.wrote(timed,1000,999),"receipt clock rollback");
+        AudioWire.Packet nearMax=proofBlock.receivedPlayback(Long.MAX_VALUE-19);
+        check(proof.wrote(nearMax,Long.MAX_VALUE-19,Long.MAX_VALUE),"non-overflowing write budget");
         byte[] hdr=new byte[AudioWire.HEADER];
         out.reset();AudioWire.write(out,new AudioWire.Packet(AudioWire.PLAYBACK,2,480,0x11223344,tone),hdr);
         AudioWire.Packet reused=AudioWire.read(new ByteArrayInputStream(out.toByteArray()),hdr);

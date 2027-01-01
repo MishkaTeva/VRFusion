@@ -172,25 +172,31 @@ abstract class VideoSession {
         return Math.max(DIRECT_NORMAL_INPUT_NS, DIRECT_STARTUP_INPUT_NS - elapsed);
     }
 
-    /** Retain the same NAL while the vendor codec starts. Poll and drain under
-     * one monotonic budget, checking cancellation between native calls. This
-     * cannot preempt a native call already entered. */
+    /** Retain the same NAL during direct input admission. Poll and drain under
+     * one monotonic budget, checking cancellation between native calls. Keep
+     * the two-poll steady-state cap and the longer bounded startup allowance.
+     * A native call already entered cannot be preempted; an index returned at
+     * or after the deadline is NOT admitted. The owning decoder must retire
+     * the peer and close its codec to release any such held input. */
     static int awaitStartupInput(long budget, java.util.function.LongToIntFunction dequeue,
                                  Runnable drain, java.util.function.BooleanSupplier stopped,
                                  java.util.function.LongSupplier clock) {
         long started = clock.getAsLong();
         budget = Math.min(DIRECT_STARTUP_INPUT_NS, budget);
-        for (int attempt=0; attempt<32 && !stopped.getAsBoolean(); attempt++) {
+        int maxPolls = budget > DIRECT_NORMAL_INPUT_NS ? 32 : 2;
+        for (int attempt=0; attempt<maxPolls && !stopped.getAsBoolean(); attempt++) {
             long elapsed=clock.getAsLong()-started;
             if (elapsed<0 || elapsed>=budget) break;
             long remainingUs=(budget-elapsed)/1000L;
             if (remainingUs<=0) break;
             int index=dequeue.applyAsInt(Math.min(10_000L,remainingUs));
             if (stopped.getAsBoolean()) break;
-            if (index>=0) return index;
+            // A successful dequeue is not evidence that the vendor respected
+            // its timeout. Recheck even if a real input buffer is now held.
             elapsed=clock.getAsLong()-started;
             if (elapsed<0 || elapsed>=budget) break;
-            drain.run();
+            if (index>=0) return index;
+            if (attempt+1<maxPolls) drain.run();
         }
         return -1;
     }

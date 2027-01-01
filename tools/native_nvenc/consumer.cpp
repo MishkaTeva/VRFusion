@@ -469,13 +469,26 @@ struct Consumer{
    if(vrfusion_native::ClassifySourceAge(frameQpc,ticks(),qpf.QuadPart)!=vrfusion_native::FrameAge::Fresh){ageDrops.Note(static_cast<uint64_t>(auEpoch),true);return false;}
    return selectedSender->SendAu(reinterpret_cast<const uint8_t*>(p),n);}
 #endif
+  return sendTcp(p,n,auEpoch,frameQpc,Clock::now,::send);
+ }
+ template<class Now,class Write>
+ bool sendTcp(const char* p,size_t n,LONG64 auEpoch,LONG64 frameQpc,Now clockNow,Write writeBytes){
   // One absolute budget for the entire AU, not a fresh 500 ms per chunk.
   // A partial AU is never resumed on the same connection after a timeout.
-  const auto sendDeadline=Clock::now()+std::chrono::milliseconds(kNativeAuSendBudgetMs);
-  bool began=false;while(n){guard(true);if(currentEpoch()!=auEpoch){if(began)throw std::runtime_error("epoch changed mid-TCP access unit; restart transport");return false;}
+  const auto sendDeadline=clockNow()+std::chrono::milliseconds(kNativeAuSendBudgetMs);
+  bool began=false;
+  for(;;){
+   guard(true);
+   if(currentEpoch()!=auEpoch){
+    if(began&&n)throw std::runtime_error("epoch changed mid-TCP access unit; restart transport");
+    return false;
+   }
    checkScalePeer(auEpoch);
-   const auto now=Clock::now();
+   const auto now=clockNow();
    if(now>=sendDeadline)throw TransportFailure("TCP send failed/timeout","send",WSAETIMEDOUT);
+   // The final write can block too. Only commit a still-current AU after
+   // these checks. Bytes already accepted by TCP cannot be retracted.
+   if(!n)return true;
    const DWORD remaining=static_cast<DWORD>(std::chrono::ceil<std::chrono::milliseconds>(sendDeadline-now).count());
    if(remaining!=tcp.sendTimeoutMs){
     if(setsockopt(tcp.s,SOL_SOCKET,SO_SNDTIMEO,reinterpret_cast<const char*>(&remaining),sizeof(remaining))!=0)
@@ -485,9 +498,10 @@ struct Consumer{
    // Do not start a stale AU after guard or socket-option work consumed its
    // budget. After any byte enters TCP, finish or fail the original transport.
    if(!began&&vrfusion_native::ClassifySourceAge(frameQpc,ticks(),qpf.QuadPart)!=vrfusion_native::FrameAge::Fresh){ageDrops.Note(static_cast<uint64_t>(auEpoch),true);return false;}
-   int got=::send(tcp.s,p,static_cast<int>(std::min(n,size_t(65536))),0);if(got<=0)throw TransportFailure("TCP send failed/timeout",got==0?"closed":"send",got==0?0:WSAGetLastError());began=true;p+=got;n-=static_cast<size_t>(got);}
-  // Already handed to TCP before this check; cannot retract in-flight bytes.
-  return true;
+   const int got=writeBytes(tcp.s,p,static_cast<int>(std::min(n,size_t(65536))),0);
+   if(got<=0)throw TransportFailure("TCP send failed/timeout",got==0?"closed":"send",got==0?0:WSAGetLastError());
+   began=true;p+=got;n-=static_cast<size_t>(got);
+  }
  }
  vrfusion_native::sdr_luma_contrast::FrameEvidence checkContrastFrame(const SlotIn& sl,vrfusion_native::sdr_luma_contrast::Stage stage){
   using namespace vrfusion_native::sdr_luma_contrast;

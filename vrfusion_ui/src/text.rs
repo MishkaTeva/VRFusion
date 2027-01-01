@@ -21,6 +21,7 @@ macro_rules! catalog {
 }
 
 catalog! {
+    SidebarResizeHint => ("Перетащите для изменения ширины; двойной щелчок — сброс", "Drag to resize; double-click to reset"),
     AdviceTitle => ("Совет по производительности", "Performance advice"),
     AdviceRead => ("Показывать советы для этой сессии", "Show advice for this session"),
     AdviceOff => ("Скрыть советы", "Hide advice"),
