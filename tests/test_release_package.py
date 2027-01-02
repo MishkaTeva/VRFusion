@@ -456,6 +456,95 @@ class ReleasePackage(unittest.TestCase):
                 pc.package(self.repo, self.manifest, self.out, "v" + self.version)
         self.assertEqual(list(self.out.iterdir()), [])
 
+    def test_pc_package_and_existing_verifier_share_inclusive_updater_budgets(self):
+        baseline = self.build()
+        original = baseline.read_bytes()
+        with zipfile.ZipFile(baseline) as z:
+            sizes = [entry.file_size for entry in z.infolist()]
+        exact = {"MAX_PC_MEMBER_BYTES": max(sizes), "MAX_PC_EXPANDED_BYTES": sum(sizes),
+                 "MAX_PC_ARCHIVE_BYTES": len(original)}
+        stage_pin = pc.sha256_file(self.manifest)
+        archive_pin = pc.sha256_file(baseline)
+        # Every limit is independently inclusive. A failure during packaging
+        # must leave neither a destination nor a partial temporary ZIP.
+        for key, message in (("MAX_PC_MEMBER_BYTES", "expanded member"),
+                             ("MAX_PC_EXPANDED_BYTES", "expanded payload"),
+                             ("MAX_PC_ARCHIVE_BYTES", "ZIP exceeds updater")):
+            with self.subTest(cap=key), mock.patch.multiple(pc, **{**exact,key:exact[key]-1}):
+                with self.assertRaisesRegex(ValueError, message):
+                    self.build(self.out2)
+                self.assertEqual(list(self.out2.iterdir()), [])
+                with self.assertRaisesRegex(ValueError, message):
+                    pc.verify_existing_pc_archive(self.repo,self.manifest,baseline,stage_pin,archive_pin)
+                self.assertEqual(baseline.read_bytes(),original)
+        with mock.patch.multiple(pc, **exact):
+            at_limit = self.build(self.out2)
+            self.assertEqual(at_limit.read_bytes(),original)
+            self.assertEqual(pc.verify_existing_pc_archive(self.repo,self.manifest,at_limit,stage_pin,archive_pin)["archive_sha256"],archive_pin)
+
+    def test_pc_input_growth_cannot_bypass_actual_read_budget(self):
+        # A tiny fake regular-file size simulates a file growing after the
+        # fstat check. Never allocate large test files to exercise this bound.
+        for data, expected in ((b"abcd",b"abcd"),(b"abcde",None)):
+            with self.subTest(data=data), mock.patch.object(pc,"MAX_PC_MEMBER_BYTES",4):
+                stream=mock.MagicMock()
+                stream.__enter__.return_value=stream
+                stream.read.return_value=data
+                with mock.patch.object(pc.Path,"open",return_value=stream), \
+                        mock.patch.object(pc.os,"fstat",return_value=mock.Mock(st_size=1)):
+                    if expected is None:
+                        with self.assertRaisesRegex(ValueError,"expanded member"):
+                            pc.read_pc_input(Path("fixture.bin"))
+                    else:
+                        self.assertEqual(pc.read_pc_input(Path("fixture.bin")),expected)
+                stream.read.assert_called_once_with(5)
+        # Pinning opens its own file handle, so enforce actual compressed-byte
+        # count there too. Only one overflow byte is ever requested.
+        with mock.patch.object(pc,"MAX_PC_ARCHIVE_BYTES",4):
+            stream=mock.MagicMock()
+            stream.__enter__.return_value=stream
+            stream.read.side_effect=[b"abcd",b"e"]
+            with mock.patch.object(pc.Path,"open",return_value=stream), \
+                    mock.patch.object(pc.os,"fstat",return_value=mock.Mock(st_size=1)):
+                with self.assertRaisesRegex(ValueError,"ZIP exceeds updater"):
+                    pc.sha256_file(Path("fixture.zip"),pc_archive=True)
+            self.assertEqual(stream.read.call_args_list,[mock.call(5),mock.call(1)])
+
+    def test_merged_license_and_nonbinary_payload_obey_member_bound(self):
+        # License and mandatory notices are separate inputs but one installed
+        # member. Small individually valid files may overflow only after merge.
+        limit = 512
+        (self.repo/"LICENSE").write_bytes(b"a"*(limit-1))
+        (self.repo/pc.H2_NOTICES).write_bytes(b"b")
+        with mock.patch.object(pc,"MAX_PC_MEMBER_BYTES",limit):
+            with self.assertRaisesRegex(ValueError,"expanded member"):
+                self.build()
+            self.assertEqual(list(self.out.iterdir()),[])
+            (self.repo/"LICENSE").write_bytes(b"a"*(limit-3))
+            archive=self.build()
+            with zipfile.ZipFile(archive) as z:
+                self.assertEqual(z.getinfo("LICENSE").file_size,limit)
+            (self.repo/"README.md").write_bytes(b"a"*(limit+1))
+            with self.assertRaisesRegex(ValueError,"expanded member"):
+                self.build(self.out2)
+            self.assertEqual(list(self.out2.iterdir()),[])
+
+    def test_archive_payload_checks_expanded_limits_before_inflation(self):
+        archive=self.out/"tiny.zip"
+        members={"a.txt":b"abcd","b.txt":b"efgh"}
+        with zipfile.ZipFile(archive,"w") as z:
+            for name,data in members.items():
+                z.writestr(name,data)
+        expected={name:(len(data),hashlib.sha256(data).hexdigest()) for name,data in members.items()}
+        for caps,message in (({"MAX_PC_MEMBER_BYTES":3},"expanded member"),
+                             ({"MAX_PC_EXPANDED_BYTES":7},"expanded payload")):
+            with self.subTest(caps=caps),mock.patch.multiple(pc,**caps),mock.patch.object(zipfile.ZipFile,"open") as inflate:
+                with self.assertRaisesRegex(ValueError,message):
+                    pc.verify_archive_payload(archive,expected)
+                inflate.assert_not_called()
+        with mock.patch.multiple(pc,MAX_PC_MEMBER_BYTES=4,MAX_PC_EXPANDED_BYTES=8):
+            pc.verify_archive_payload(archive,expected)
+
     def test_existing_archive_verifier_is_read_only_and_requires_both_pins_and_payload(self):
         archive=self.build()
         original=archive.read_bytes()

@@ -2738,9 +2738,21 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             recipeUndo=createStyledButton(text(R.string.portable_optics_undo),UI_CARD);
             recipeUndo.setEnabled(false);recipeUndo.setVisibility(View.GONE);recipeUndo.setOnClickListener(v->undoRecipe());controls.addView(recipeUndo);
             recipeInput.setFilters(new android.text.InputFilter[]{(src,start,end,dest,dstart,dend)->{
-                boolean valid=dest.length()-(dend-dstart)+(end-start)<=PortableOpticsRecipe.MAX_BYTES;
-                for(int i=start;valid&&i<end;i++)valid=PortableOpticsRecipe.allowedChar(src.charAt(i));
-                if(!valid){recipeBadInput=true;recipeSession.edited(recipeTicket);recipeResult=null;recipeReview.setEnabled(false);recipeApply.setEnabled(false);setTextIfChanged(recipeReport,text(R.string.portable_optics_invalid));return "";}
+                boolean valid=OpticsRecipeSession.allowedEdit(src,start,end,dest,dstart,dend);
+                if(!valid){
+                    recipeBadInput=true;recipeSession.edited(recipeTicket);recipeResult=null;
+                    recipeReview.setEnabled(false);recipeApply.setEnabled(false);
+                    setTextIfChanged(recipeReport,text(R.string.portable_optics_bad_format));
+                    return OpticsRecipeSession.rejectedReplacement(dest,dstart,dend);
+                }
+                if(!recipeMutatingText&&recipeTicket!=null){
+                    // A valid correction (even re-pasting identical text) can
+                    // be reviewed again; it never restores a prior review.
+                    recipeBadInput=false;recipeSession.edited(recipeTicket);recipeResult=null;
+                    recipeApply.setEnabled(false);
+                    recipeReview.setEnabled(dest.length()-(dend-dstart)+(end-start)>0);
+                    setTextIfChanged(recipeReport,text(R.string.portable_optics_waiting));
+                }
                 return null;
             }});
             recipeInput.addTextChangedListener(new android.text.TextWatcher(){
@@ -4304,10 +4316,16 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             recipeOpen.setEnabled(false);recipeCopy.setEnabled(false);setTextIfChanged(recipeReport,text(R.string.portable_optics_waiting));
         }
         private void reviewRecipe(){
-            if(recipeBadInput||!recipeCurrent()){closeRecipe(false);setTextIfChanged(recipeReport,text(R.string.portable_optics_invalid));return;}
+            if(!recipeCurrent()){closeRecipe(false);setTextIfChanged(recipeReport,text(R.string.portable_optics_invalid));return;}
+            if(recipeBadInput){setTextIfChanged(recipeReport,text(R.string.portable_optics_bad_format));return;}
             recipeResult=recipeSession.prepare(recipeTicket,this,fullAlignmentScope(),localOptics(),fullAlignmentAllowed(),SystemClock.elapsedRealtime(),recipeInput.getText().toString());
+            if(recipeResult==null){
+                recipeApply.setEnabled(false);recipeApply.setVisibility(View.GONE);
+                if(!recipeCurrent()){closeRecipe(false);setTextIfChanged(recipeReport,text(R.string.portable_optics_invalid));}
+                else setTextIfChanged(recipeReport,text(R.string.portable_optics_bad_format));
+                return;
+            }
             hideRecipeKeyboard();clearRecipeInput();recipeInput.setVisibility(View.GONE);recipeReview.setVisibility(View.GONE);
-            if(recipeResult==null){closeRecipe(false);setTextIfChanged(recipeReport,text(R.string.portable_optics_invalid));return;}
             PortableOpticsRecipe.Local a=recipeTicket.before,b=recipeResult.after;
             setTextIfChanged(recipeReport,text(R.string.portable_optics_compare,a.scale,b.scale,a.vertical,b.vertical,a.divider,b.divider,a.hud,b.hud));
             recipeApply.setVisibility(View.VISIBLE);recipeApply.setEnabled(true);

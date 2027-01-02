@@ -374,7 +374,8 @@
     <string name="portable_optics_review">Review</string>
     <string name="portable_optics_apply">Apply local</string>
     <string name="portable_optics_cancel">Cancel</string>
-    <string name="portable_optics_invalid">Recipe invalid, expired or state changed. Reopen to retry.</string>
+    <string name="portable_optics_bad_format">Invalid recipe text. Correct it and review again before this review expires.</string>
+    <string name="portable_optics_invalid">Recipe expired, state changed or apply failed. Reopen to retry.</string>
     <string name="portable_optics_compare">Picture: %1$d%% → %2$d%%\nVertical: %3$d → %4$d px\nDivider: %5$d → %6$d px\nHUD: %7$d%% → %8$d%%\nPC IPD, neck and source shift are not applied.</string>
     <string name="portable_optics_applied">Four local display values applied.</string>
     <string name="companion_title">Companion pointer (F1)</string>

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run generated SDR H.264/HEVC CPU software round trips (no phone/GPU/audio).
+"""Run generated SDR H.264/HEVC and opt-in HEVC Main10 CPU software round trips (no phone/GPU/audio).
 
 This checks a tiny reference fixture, not an actual Android decoder, encoder
 throughput, HDR pipeline, or physical display. No external media or output file.
@@ -43,31 +43,48 @@ class FixtureError(Exception):
         return result
 
 
-def patch_value(frame, plane, patch):
+def patch_value(frame, plane, patch, bit_depth=8):
     # Independent rotations make each frame and chroma plane distinguishable.
-    return LEVELS[plane][(patch + frame * (plane + 1)) % 8]
+    value = LEVELS[plane][(patch + frame * (plane + 1)) % 8]
+    if bit_depth == 8:
+        return value
+    if bit_depth != 10:
+        raise ValueError("unsupported fixture bit depth")
+    # Real 10-bit limited range, not simply 8-bit values shifted by two.
+    # Preserve the endpoints (Y:64..940; C:64..960) and populate low bits
+    # at interior patches so an accidental 8-bit conversion cannot pass.
+    maximum = 235 if plane == 0 else 240
+    detail = 0 if value in (16, maximum) else 1 + (frame + plane + patch) % 3
+    return value * 4 + detail
 
 
 def plane_size(plane):
     return (WIDTH, HEIGHT, 32) if plane == 0 else (WIDTH // 2, HEIGHT // 2, 16)
 
 
-def fixture():
+def fixture(bit_depth=8):
+    if bit_depth not in (8, 10):
+        raise ValueError("unsupported fixture bit depth")
+    sample_bytes = 1 if bit_depth == 8 else 2
     raw = bytearray()
     for frame in range(FRAMES):
         for plane in range(3):
             width, height, block = plane_size(plane)
             for y in range(height):
-                row = b"".join(bytes((patch_value(frame, plane, y // block * 4 + x),)) * block
-                               for x in range(4))
-                assert len(row) == width
+                row = b"".join(patch_value(frame, plane, y // block * 4 + x, bit_depth)
+                               .to_bytes(sample_bytes, "little") * block for x in range(4))
+                assert len(row) == width * sample_bytes
                 raw.extend(row)
     return bytes(raw)
 
 
-def validate_decoded(raw):
-    """Check exact frame extent and every sample in each patch's central half."""
-    if len(raw) != FRAME_BYTES * FRAMES:
+def validate_decoded(raw, bit_depth=8):
+    """Check exact extent; SDR8 patch centers or every lossless Main10 sample."""
+    if bit_depth not in (8, 10):
+        raise ValueError("unsupported fixture bit depth")
+    sample_bytes = 1 if bit_depth == 8 else 2
+    tolerance = TOLERANCE if bit_depth == 8 else 0
+    if len(raw) != FRAME_BYTES * FRAMES * sample_bytes:
         raise FixtureError("decoded_extent")
     offset = 0
     worst = 0
@@ -77,16 +94,19 @@ def validate_decoded(raw):
             width, height, block = plane_size(plane)
             for patch in range(8):
                 x0, y0 = (patch % 4) * block, (patch // 4) * block
-                expected = patch_value(frame, plane, patch)
-                for y in range(y0 + block // 4, y0 + 3 * block // 4):
-                    for x in range(x0 + block // 4, x0 + 3 * block // 4):
-                        worst = max(worst, abs(raw[offset + y * width + x] - expected))
+                expected = patch_value(frame, plane, patch, bit_depth)
+                margin = block // 4 if bit_depth == 8 else 0
+                for y in range(y0 + margin, y0 + block - margin):
+                    for x in range(x0 + margin, x0 + block - margin):
+                        pos = offset + (y * width + x) * sample_bytes
+                        value = raw[pos] if bit_depth == 8 else int.from_bytes(raw[pos:pos + 2], "little")
+                        worst = max(worst, abs(value - expected))
                         checked += 1
-            offset += width * height
-    if worst > TOLERANCE:
+            offset += width * height * sample_bytes
+    if worst > tolerance:
         raise FixtureError("decoded_samples")
     return {"frames": FRAMES, "checked_samples": checked, "max_abs_error_code": worst,
-            "tolerance_code": TOLERANCE}
+            "tolerance_code": tolerance}
 
 
 def run_bounded(argv, data, cap, timeout=TIMEOUT):
@@ -207,6 +227,14 @@ def available_encoders(ffmpeg):
     return set(re.findall(rb"(?m)^\s*V[A-Z.]{5}\s+(libx264|libx265)\s+", raw))
 
 
+def main10_encoder_available(ffmpeg):
+    raw = run_bounded((ffmpeg, "-hide_banner", "-h", "encoder=libx265"), b"", INFO_CAP)
+    # A libx265 binary may be an 8-bit-only build. Lack of the exact advertised
+    # input format is unavailable, rather than a failed generated round trip.
+    formats = re.findall(rb"(?m)^[ \t]*Supported pixel formats:[ \t]+([^\r\n]+)", raw)
+    return len(formats) == 1 and b"yuv420p10le" in formats[0].split()
+
+
 def unique_object(pairs):
     result = {}
     for key, value in pairs:
@@ -216,16 +244,28 @@ def unique_object(pairs):
     return result
 
 
+def codec_parameters(codec):
+    # Keep CODECS limited to the public 8-bit registry used by annexb_fixture.
+    # Main10 is separately opted into with lossless encoding to prove that even
+    # the least significant bits survive the generated software round trip.
+    if codec == "hevc10":
+        encoder, _, options = CODECS["hevc"]
+        return encoder, "Main 10", (options[0], options[1] + ":lossless=1"), "hevc", "main10", "yuv420p10le", 10
+    encoder, profile, options = CODECS[codec]
+    return encoder, profile, options, codec, "main", "yuv420p", 8
+
+
 def validate_probe(raw, codec):
     """Exactly one video stream, native expected profile, sample format and tags."""
     try:
+        _, profile, _, elementary, _, pixel_format, _ = codec_parameters(codec)
         report = json.loads(raw.decode("utf-8", errors="strict"), object_pairs_hook=unique_object)
         streams = report["streams"]
         if not isinstance(streams, list) or len(streams) != 1:
             raise ValueError
         stream = streams[0]
-        expected = {"codec_name": codec, "codec_type": "video", "profile": CODECS[codec][1],
-                    "width": WIDTH, "height": HEIGHT, "pix_fmt": "yuv420p",
+        expected = {"codec_name": elementary, "codec_type": "video", "profile": profile,
+                    "width": WIDTH, "height": HEIGHT, "pix_fmt": pixel_format,
                     "color_range": "tv", "color_space": "bt709",
                     "color_transfer": "bt709", "color_primaries": "bt709"}
         if not isinstance(stream, dict) or any(
@@ -237,25 +277,28 @@ def validate_probe(raw, codec):
 
 
 def round_trip(ffmpeg, ffprobe, codec, encoders):
-    encoder, _, options = CODECS[codec]
+    encoder, _, options, elementary, profile_cli, pixel_format, bit_depth = codec_parameters(codec)
     if encoder.encode("ascii") not in encoders:
         raise FixtureError("encoder_unavailable")
-    raw = fixture()
+    if bit_depth == 10 and not main10_encoder_available(ffmpeg):
+        raise FixtureError("encoder_unavailable")
+    raw = fixture(bit_depth)
+    quality = ("-crf", "12") if bit_depth == 8 else ()
     # Tag input as well as output: changing an untagged raw input to BT.709
     # can insert a sample conversion, rather than only encode matching tags.
     encoded = run_bounded((ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin",
-                           "-f", "rawvideo", "-pixel_format", "yuv420p", "-video_size", f"{WIDTH}x{HEIGHT}",
+                           "-f", "rawvideo", "-pixel_format", pixel_format, "-video_size", f"{WIDTH}x{HEIGHT}",
                            "-framerate", str(FPS), "-color_range", "tv", "-colorspace", "bt709",
                            "-color_trc", "bt709", "-color_primaries", "bt709",
                            "-i", "pipe:0", "-map", "0:v:0", "-an",
-                           "-c:v", encoder, "-threads", "1", "-preset", "medium", "-crf", "12",
-                           "-profile:v", "main", "-pix_fmt", "yuv420p", "-color_range", "tv",
+                           "-c:v", encoder, "-threads", "1", "-preset", "medium", *quality,
+                           "-profile:v", profile_cli, "-pix_fmt", pixel_format, "-color_range", "tv",
                            "-colorspace", "bt709", "-color_trc", "bt709", "-color_primaries", "bt709",
-                           *options, "-frames:v", str(FRAMES), "-f", codec, "pipe:1"),
+                           *options, "-frames:v", str(FRAMES), "-f", elementary, "pipe:1"),
                           raw, ENCODED_CAP)
     if not encoded:
         raise FixtureError("encoded_empty")
-    probe = run_bounded((ffprobe, "-v", "error", "-f", codec, "-i", "pipe:0",
+    probe = run_bounded((ffprobe, "-v", "error", "-f", elementary, "-i", "pipe:0",
                          "-show_entries", "stream=codec_name,codec_type,profile,width,height,pix_fmt,"
                                           "color_range,color_space,color_transfer,color_primaries",
                          "-of", "json"), encoded, INFO_CAP)
@@ -263,17 +306,19 @@ def round_trip(ffmpeg, ffprobe, codec, encoders):
     # Explicit native software decoder, no hwaccel, no audio, no scaling/filter.
     # No -frames cap: extra decoded frames fail exact extent/cap.
     decoded = run_bounded((ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin",
-                           "-hwaccel", "none", "-c:v", codec, "-threads", "1",
-                           "-f", codec, "-i", "pipe:0", "-map", "0:v:0", "-an",
-                           "-fps_mode", "passthrough", "-pix_fmt", "yuv420p", "-f", "rawvideo", "pipe:1"),
+                           "-hwaccel", "none", "-c:v", elementary, "-threads", "1",
+                           "-f", elementary, "-i", "pipe:0", "-map", "0:v:0", "-an",
+                           "-fps_mode", "passthrough", "-pix_fmt", pixel_format, "-f", "rawvideo", "pipe:1"),
                           encoded, len(raw))
-    evidence = validate_decoded(decoded)
+    evidence = validate_decoded(decoded, bit_depth)
+    if bit_depth == 10:
+        evidence.update(bit_depth=10, sample_check="all_lossless")
     return {"status": "PASS", "encoder": encoder, **metadata, **evidence}
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--codec", choices=("h264", "hevc", "both"), default="both")
+    parser.add_argument("--codec", choices=("h264", "hevc", "both", "hevc10"), default="both")
     parser.add_argument("--ffmpeg", default="ffmpeg", help="explicit trusted local ffmpeg executable")
     parser.add_argument("--ffprobe", default="ffprobe", help="explicit trusted local ffprobe executable")
     args = parser.parse_args()

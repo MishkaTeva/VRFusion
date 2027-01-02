@@ -143,6 +143,46 @@ public:
         return used;
     }
 };
+// Render into one acquired native buffer. CurrentClock returns nullopt on
+// retirement and may reject an expired STATUS. The acquired buffer must be
+// released exactly once, even if a later owner observation fails or throws.
+// Queue consumption is not native playback proof: samples copied before a
+// late retirement are discarded, not requeued or counted as rendered.
+template<class CurrentClock,class Acquire,class Release>
+bool render_current_buffer(Queue& queue,size_t frames,CurrentClock&& current_clock,
+                           Acquire&& acquire,Release&& release){
+    if(!frames||frames>sample_rate)throw std::runtime_error("invalid render buffer size");
+    const auto before=current_clock();
+    if(!before){queue.clear();return false;}
+    auto* out=acquire(); // throws if native acquisition did not succeed
+    const auto bytes=frames*stereo_frame_bytes;
+    size_t got=0;
+    bool current=false;
+    try{
+        const auto acquired=current_clock();
+        if(acquired&&*acquired>=*before){
+            if(!out)throw std::runtime_error("null native render buffer");
+            queue.discard_expired(*acquired);
+            got=queue.read(out,bytes);
+            if(got<bytes)std::memset(out+got,0,bytes-got);
+            const auto admitted=current_clock();
+            current=admitted&&*admitted>=*acquired;
+        }
+    }catch(...){
+        if(out)std::memset(out,0,bytes);
+        queue.clear();
+        release(true);
+        throw;
+    }
+    if(!current){
+        if(out)std::memset(out,0,bytes);
+        queue.clear();
+    }
+    // A native call already entered cannot be recalled. Do not retry or
+    // release twice, even if ReleaseBuffer itself reports a native error.
+    release(!current||got==0);
+    return current;
+}
 enum class Kind:uint8_t { Playback=1, Mic=2, Desired=3, Status=4 };
 struct Header { Kind kind; uint8_t channels; uint16_t frames; uint32_t seq; };
 inline bool valid(const Header& h){

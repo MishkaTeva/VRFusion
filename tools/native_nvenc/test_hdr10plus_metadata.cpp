@@ -54,6 +54,37 @@ int main(){try{
  std::vector<std::uint8_t> picture{0,0,0,1,0x26,0x01,0x80,0x11};
  auto au=sei;au.insert(au.end(),picture.begin(),picture.end());
  req(h::HasExactT35(au.data(),au.size(),payload),"exact AU payload");
+ // EBSP must actually escape the forbidden byte triplets. Comparing the
+ // reconstructed payload alone cannot validate missing prevention bytes.
+ const auto withPicture=[&](std::vector<std::uint8_t> in){
+    in.insert(in.end(),picture.begin(),picture.end());return in;
+ };
+ for(std::uint8_t value=0;value<=3;++value){
+    auto variant=payload;
+    variant[20]=0;variant[21]=0;variant[22]=value;variant[23]=0x44;variant[24]=0x55;
+    const auto wrapped=h::PrefixSei(variant);
+    const auto exact=withPicture(wrapped);
+    req(h::HasExactT35(exact.data(),exact.size(),variant),"legal emulation prevention rejected");
+    const std::array<std::uint8_t,6> marker{0,0,3,value,0x44,0x55};
+    auto malformed=wrapped;
+    auto found=std::search(malformed.begin()+6,malformed.end(),marker.begin(),marker.end());
+    req(found!=malformed.end(),"required prevention byte fixture missing");
+    malformed.erase(found+2);
+    malformed=withPicture(std::move(malformed));
+    req(!h::HasExactT35(malformed.data(),malformed.size(),variant),"missing prevention byte accepted");
+ }
+ // Other legitimate SEI messages are not forbidden; nevertheless their
+ // encoded byte syntax must be valid alongside the exact HDR10+ receipt.
+ std::vector<std::uint8_t> unrelated{0,0,0,1,0x4e,1,5,4,0,0,3,2,0x66,0x80};
+ const auto prependExact=[&](std::vector<std::uint8_t> in){
+    in.insert(in.end(),au.begin(),au.end());return in;
+ };
+ const auto validOther=prependExact(unrelated);
+ req(h::HasExactT35(validOther.data(),validOther.size(),payload),"legal unrelated SEI rejected");
+ auto missingOther=unrelated;missingOther.erase(missingOther.begin()+10);missingOther=prependExact(std::move(missingOther));
+ req(!h::HasExactT35(missingOther.data(),missingOther.size(),payload),"missing unrelated prevention accepted");
+ auto wrongEscape=unrelated;wrongEscape[11]=4;wrongEscape=prependExact(std::move(wrongEscape));
+ req(!h::HasExactT35(wrongEscape.data(),wrongEscape.size(),payload),"invalid escape lookahead accepted");
  auto dup=sei;dup.insert(dup.end(),au.begin(),au.end());
  req(!h::HasExactT35(dup.data(),dup.size(),payload),"duplicate T35 accepted");
  auto wrong=payload;wrong[15]^=1;req(!h::HasExactT35(au.data(),au.size(),wrong),"different T35 accepted");

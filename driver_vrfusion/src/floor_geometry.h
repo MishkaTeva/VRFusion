@@ -9,6 +9,9 @@
 namespace vrfusion {
 constexpr int kMaxFloorAgeMs = 1000;
 constexpr int kUnknownFloorAgeMs = 99999;
+// Corruption ceiling for normalized perpendicular camera-to-plane distance.
+// A value below this ceiling is not proof of a physically correct floor.
+constexpr double kMaxKinectFloorDistanceM = 8.0;
 
 constexpr int FloorSampleAgeMs(std::uint64_t sample, std::uint64_t now) {
     return sample != 0 && now >= sample && now - sample < kUnknownFloorAgeMs
@@ -49,7 +52,9 @@ inline bool NormalizeKinectFloor(float a, float b, float c, float d, float (&pla
     const double sign = b < 0.0f ? -1.0 : 1.0;
     const double scale = sign / norm;
     const float up = static_cast<float>(b * scale);
-    const float offset = static_cast<float>(d * scale);
+    const double normalizedOffset = double(d) * scale;
+    if (!std::isfinite(normalizedOffset) || normalizedOffset > kMaxKinectFloorDistanceM) return false;
+    const float offset = static_cast<float>(normalizedOffset);
     if (up <= 0.5f || !std::isfinite(offset) || offset <= 0.1f) return false;
     plane[0] = static_cast<float>(a * scale);
     plane[1] = up;

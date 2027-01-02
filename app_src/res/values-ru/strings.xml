@@ -374,7 +374,8 @@
     <string name="portable_optics_review">Сравнить</string>
     <string name="portable_optics_apply">Применить локально</string>
     <string name="portable_optics_cancel">Отмена</string>
-    <string name="portable_optics_invalid">Рецепт неверен, истёк или состояние изменилось. Открой заново.</string>
+    <string name="portable_optics_bad_format">Неверный текст рецепта. Исправь его и снова проверь до окончания времени проверки.</string>
+    <string name="portable_optics_invalid">Время проверки истекло, состояние изменилось или не удалось применить рецепт. Открой заново.</string>
     <string name="portable_optics_compare">Картинка: %1$d%% → %2$d%%\nВертикаль: %3$d → %4$d px\nРазделитель: %5$d → %6$d px\nHUD: %7$d%% → %8$d%%\nIPD ПК, смещение шеи и сдвиг источника не применяются.</string>
     <string name="portable_optics_applied">4 локальных параметра экрана применены.</string>
     <string name="companion_title">Телефон-указка (F1)</string>

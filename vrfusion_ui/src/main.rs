@@ -3192,29 +3192,26 @@ impl VRFusionApp {
                             selection: &mut Option<String>, none_label: &str, en: bool) {
         let max_chars = ((ui.available_width() - 42.0).max(80.0) / 8.0) as usize;
         let max_chars = max_chars.clamp(10, 52);
-        let full_name = |endpoint: &audio_ui::Endpoint| {
-            if endpoints.iter().filter(|e| e.name == endpoint.name).count() > 1 {
-                let mut suffix: Vec<char> = endpoint.id.chars().rev().take(10).collect();
-                suffix.reverse();
-                format!("{} · …{}", endpoint.name, suffix.into_iter().collect::<String>())
-            } else { endpoint.name.clone() }
-        };
-        let current = match selection.as_deref() {
-            None => none_label.into(),
-            Some(id) => endpoints.iter().find(|e| e.id == id).map(full_name)
-                .unwrap_or_else(|| Text::AudioEndpointUnavailable.get(en).into()),
+        let labels = audio_ui::endpoint_labels(endpoints, max_chars, none_label);
+        let (current_short, current_full) = match selection.as_deref() {
+            None => (Self::short_audio_name(none_label, max_chars), none_label.to_owned()),
+            Some(id) => endpoints.iter().position(|e| e.id == id).map(|index| {
+                (labels[index].short.clone(), labels[index].full.clone())
+            }).unwrap_or_else(|| {
+                let name = Text::AudioEndpointUnavailable.get(en);
+                (Self::short_audio_name(name, max_chars), name.to_owned())
+            }),
         };
         egui::ComboBox::from_id_salt(salt)
             .width(ui.available_width().min(440.0).max(1.0))
-            .selected_text(Self::short_audio_name(&current, max_chars))
+            .selected_text(current_short)
             .show_ui(ui, |ui| {
                 ui.selectable_value(selection, None, none_label);
-                for endpoint in endpoints {
-                    let display = full_name(endpoint);
-                    ui.selectable_value(selection, Some(endpoint.id.clone()), Self::short_audio_name(&display, max_chars))
-                        .on_hover_text(display);
+                for (endpoint, label) in endpoints.iter().zip(&labels) {
+                    ui.selectable_value(selection, Some(endpoint.id.clone()), label.short.as_str())
+                        .on_hover_text(label.full.as_str());
                 }
-            }).response.on_hover_text(current);
+            }).response.on_hover_text(current_full);
     }
 
     fn start_audio_endpoint_scan(&mut self) {

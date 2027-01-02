@@ -234,10 +234,16 @@ inline bool HasExactT35(const std::uint8_t* data, std::size_t size, const Payloa
                 unsigned zeros = 0;
                 for (std::size_t i = payload + 2; i < end; ++i) {
                     const auto v = data[i];
-                    if (zeros >= 2 && v == 3) {
-                        if (i + 1 == end || data[i+1] > 3) return false;
-                        zeros = 0;
-                        continue;
+                    if (zeros >= 2) {
+                        // HEVC EBSP must escape 00 00 {00,01,02,03}.
+                        // Reconstructing the expected payload is insufficient
+                        // if the bytes sent to the decoder violate that syntax.
+                        if (v <= 2) return false;
+                        if (v == 3) {
+                            if (i + 1 == end || data[i+1] > 3) return false;
+                            zeros = 0;
+                            continue;
+                        }
                     }
                     rbsp.push_back(v);
                     zeros = v == 0 ? zeros + 1 : 0;

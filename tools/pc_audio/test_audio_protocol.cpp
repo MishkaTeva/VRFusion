@@ -277,7 +277,83 @@ static void test_playback_first_byte_admission(){
     const auto o=overflow.frame_ledger();
     CHECK(o.exact&&o.accepted==o.consumed+o.overflow+o.expired+o.cleared+o.depth);
 }
+static void test_render_owner_admission(){
+    using Clock=std::chrono::steady_clock;using Ms=std::chrono::milliseconds;
+    const auto t=Clock::time_point{};
+    // Each observation can retire independently; fake acquire/release are
+    // the same callbacks that wrap native GetBuffer/ReleaseBuffer.
+    for(unsigned stopAt=0;stopAt<=3;++stopAt){
+        Queue q;q.push(Bytes(2*4,0xab),t);q.push(Bytes(3*4,0xcd),t);
+        std::array<uint8_t,4*4> out{};out.fill(0x55);
+        unsigned observed=0,acquired=0,released=0;bool silent=false;
+        const auto clock=[&]()->std::optional<Clock::time_point>{
+            if(observed++==stopAt)return std::nullopt;
+            return t+Ms(1);
+        };
+        bool current=render_current_buffer(q,4,clock,[&](){++acquired;return out.data();},
+            [&](bool s){++released;silent=s;});
+        CHECK(current==(stopAt==3));
+        if(stopAt==0){CHECK(acquired==0&&released==0&&q.empty());continue;}
+        CHECK(acquired==1&&released==1&&silent==(stopAt!=3));
+        if(stopAt!=3){
+            CHECK(q.empty()&&std::all_of(out.begin(),out.end(),[](uint8_t b){return b==0;}));
+            check_ledger(q,5,stopAt==2?4:0,0,stopAt==2?1:5,0);
+        }else{
+            CHECK(out[0]==0xab&&out[7]==0xab&&out[8]==0xcd&&out.back()==0xcd);
+            check_ledger(q,5,4,0,0,1);
+        }
+    }
+    // Current owner can maintain silence without inventing capture data.
+    Queue partial;partial.push(Bytes(4,0x71),t);
+    std::array<uint8_t,16> out{};out.fill(0x55);
+    unsigned releases=0;bool silent=false;
+    const auto now=[&]()->std::optional<Clock::time_point>{return t;};
+    const auto acquire=[&](){return out.data();};
+    const auto release=[&](bool value){++releases;silent=value;};
+    CHECK(render_current_buffer(partial,4,now,acquire,release)&&!silent&&releases==1);
+    CHECK(out[0]==0x71&&out[3]==0x71&&std::all_of(out.begin()+4,out.end(),[](uint8_t b){return b==0;}));
+    CHECK(render_current_buffer(partial,4,now,acquire,release)&&silent&&releases==2);
+    // Exact 80ms stale queued PCM is discarded after acquisition.
+    partial.push(Bytes(4,0x71),t);
+    const auto expired=[&]()->std::optional<Clock::time_point>{return t+Ms(80);};
+    CHECK(render_current_buffer(partial,4,expired,acquire,release)&&silent&&releases==3);
+    CHECK(partial.frame_ledger().expired==1&&partial.empty());
+    // STATUS may expire during the native acquisition or after copying.
+    for(unsigned expiredAt=1;expiredAt<=2;++expiredAt){
+        Queue q;q.push(Bytes(4,0xcc),t+Ms(2499));
+        unsigned observed=0;bool threw=false;const auto before=releases;
+        const auto status=[&]()->std::optional<Clock::time_point>{
+            const auto at=t+Ms(observed++>=expiredAt?2500:2499);
+            if(!status_fresh(t,at))throw std::runtime_error("expired phone STATUS");
+            return at;
+        };
+        try{(void)render_current_buffer(q,4,status,acquire,release);}
+        catch(const std::runtime_error&){threw=true;}
+        CHECK(threw&&silent&&releases==before+1&&q.empty());
+        CHECK(std::all_of(out.begin(),out.end(),[](uint8_t b){return b==0;}));
+    }
+    // A native acquisition error did not acquire a buffer; a successful
+    // acquisition followed by a clock regression must release silently once.
+    {
+        Queue q;q.push(Bytes(4,0xff),t);
+        const auto before=releases;bool threw=false;
+        try{(void)render_current_buffer(q,4,now,[]()->uint8_t*{throw std::runtime_error("native acquire failed");},release);}
+        catch(const std::runtime_error&){threw=true;}
+        CHECK(threw&&releases==before&&q.pending_frames()==1);
+        unsigned observed=0;
+        const auto rollback=[&]()->std::optional<Clock::time_point>{return t+Ms(observed++?0:1);};
+        CHECK(!render_current_buffer(q,4,rollback,acquire,release)&&silent&&releases==before+1&&q.empty());
+        check_ledger(q,1,0,0,1,0);
+    }
+    // Native release error must not trigger a retry or second release.
+    Queue q;q.push(Bytes(4,0xff),t);
+    const auto before=releases;bool threw=false;
+    try{(void)render_current_buffer(q,4,now,acquire,[&](bool s){release(s);throw std::runtime_error("native release failed");});}
+    catch(const std::runtime_error&){threw=true;}
+    CHECK(threw&&releases==before+1&&!silent&&q.empty());
+}
 int main(){
+    test_render_owner_admission();
     test_status_freshness();test_local_queue_age();test_playback_first_byte_admission();
     test_frame_ledger();
     test_queue_model();

@@ -5,6 +5,12 @@ package com.vrfusion.tracker;
  * revokes authority until a later DOWN. All times use Android uptime. */
 final class CompanionTouchGesture {
     enum Action { DOWN, MOVE, END }
+    /** View-local pixels. Android keeps delivering MOVE after a finger
+     * leaves its original View: do not clamp an outside gesture to the edge. */
+    static double normalized(double pixels,int extent){
+        if(extent<=0||!Double.isFinite(pixels)||pixels<0||pixels>extent)return Double.NaN;
+        return pixels/extent;
+    }
     private int pointerId=-1;
     private double x,y;
     private long readySince=-1,lastNow=-1,pointerDown=-1,lastEvent=-1;

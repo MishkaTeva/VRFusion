@@ -172,6 +172,29 @@ inline bool ValidFreezeQuaternion(FbtQuaternion q) {
     double n=q.w*q.w+q.x*q.x+q.y*q.y+q.z*q.z;
     return std::isfinite(n)&&std::abs(n-1.0)<.01;
 }
+// Same angular tolerance as the desktop freeze check (about 16 degrees).
+// Compare normalized rotations, not quaternion signs or small norm drift.
+constexpr double kFbtFreezeQuaternionDot=.99;
+inline bool CoherentFreezeQuaternion(FbtQuaternion a,FbtQuaternion b) {
+    if(!ValidFreezeQuaternion(a)||!ValidFreezeQuaternion(b))return false;
+    const double dot=a.w*b.w+a.x*b.x+a.y*b.y+a.z*b.z;
+    const double aa=a.w*a.w+a.x*a.x+a.y*a.y+a.z*a.z;
+    const double bb=b.w*b.w+b.x*b.x+b.y*b.y+b.z*b.z;
+    return std::abs(dot)/std::sqrt(aa*bb)>kFbtFreezeQuaternionDot;
+}
+inline bool CoherentFreezeAxes(const FbtFrame& a,const FbtFrame& b) {
+    // Both frames have validated orthonormal axes. The trace of their
+    // relative rotation is 1+2*cos(angle); unlike quaternion sign, flipped
+    // anatomical directions really reverse signed XYZ offsets.
+    const auto normalizedDot=[](FbtPoint3 u,FbtPoint3 v) {
+        const double uu=FbtDot(u,u),vv=FbtDot(v,v);
+        if(!std::isfinite(uu)||!std::isfinite(vv)||uu<=0||vv<=0)return -2.0;
+        return double(FbtDot(u,v))/std::sqrt(uu*vv);
+    };
+    const double trace=normalizedDot(a.right,b.right)+normalizedDot(a.up,b.up)+normalizedDot(a.forward,b.forward);
+    constexpr double minTrace=1+2*(2*kFbtFreezeQuaternionDot*kFbtFreezeQuaternionDot-1);
+    return std::isfinite(trace)&&trace>minTrace;
+}
 inline bool ValidFreezeFrame(const FbtFreezeFrame& f) {
     for(size_t i=0;i<8;i++) {
         if(!FbtFinite(f.joints[i])||!FbtFinite(f.proximal[i])) return false;
@@ -242,7 +265,13 @@ struct FbtFreeze {
         if(count) {
             if(frame.mirror!=reference.mirror||frame.swapped!=reference.swapped) {reason="mapping_changed";ClearSamples();}
             else for(size_t i=0;i<8;i++) {
-                if(FbtLength(frame.joints[i],reference.joints[i])>.06f||FbtLength(frame.proximal[i],reference.proximal[i])>.06f) {
+                // A fixed joint position cannot prove a stable 6DoF pose:
+                // both placement orientations and the signed offset frame
+                // must agree with the same stable reference window.
+                if(FbtLength(frame.joints[i],reference.joints[i])>.06f||FbtLength(frame.proximal[i],reference.proximal[i])>.06f||
+                   !CoherentFreezeQuaternion(frame.legacyOrientation[i],reference.legacyOrientation[i])||
+                   !CoherentFreezeQuaternion(frame.proximalOrientation[i],reference.proximalOrientation[i])||
+                   !CoherentFreezeAxes(frame.axes[i],reference.axes[i])) {
                     reason="motion";ClearSamples();break;
                 }
             }
@@ -253,9 +282,7 @@ struct FbtFreeze {
             const auto& a=frame.desktop[i];const auto& b=reference.desktop[i];
             desktopOk=desktopOk&&FbtFinite(a.position)&&ValidFreezeQuaternion(a.orientation);
             if(desktopCount) {
-                const auto q=a.orientation;const auto r=b.orientation;
-                const double dot=q.w*r.w+q.x*r.x+q.y*r.y+q.z*r.z;
-                desktopOk=desktopOk&&FbtLength(a.position,b.position)<.06f&&std::abs(dot)>.99;
+                desktopOk=desktopOk&&FbtLength(a.position,b.position)<.06f&&CoherentFreezeQuaternion(a.orientation,b.orientation);
             }
         }
         if(!desktopOk) {desktopCount=0;desktopFirst=0;}

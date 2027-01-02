@@ -43,6 +43,34 @@ ROOT_FILES = {
 }
 ANDROID = "{http://schemas.android.com/apk/res/android}"
 REPARSE = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+# Keep these inclusive byte budgets in sync with the Rust downloader and
+# embedded PowerShell installer in vrfusion_ui/src/update_check.rs.
+MAX_PC_ARCHIVE_BYTES = 200 * 1024 * 1024
+MAX_PC_MEMBER_BYTES = 200 * 1024 * 1024
+MAX_PC_EXPANDED_BYTES = 400 * 1024 * 1024
+
+
+def bounded_read(stream, limit: int, error: str) -> bytes:
+    # The actual read is bounded even when a file grows after its size check.
+    data = stream.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError(error)
+    return data
+
+
+def read_pc_input(path: Path) -> bytes:
+    with path.open("rb") as stream:
+        if os.fstat(stream.fileno()).st_size > MAX_PC_MEMBER_BYTES:
+            raise ValueError("PC expanded member exceeds updater limit")
+        return bounded_read(stream, MAX_PC_MEMBER_BYTES, "PC expanded member exceeds updater limit")
+
+
+def add_pc_member(total: int, size: int) -> int:
+    if not 0 <= size <= MAX_PC_MEMBER_BYTES:
+        raise ValueError("PC expanded member exceeds updater limit")
+    if total + size > MAX_PC_EXPANDED_BYTES:
+        raise ValueError("PC expanded payload exceeds updater limit")
+    return total + size
 
 
 def relative_name(name: str) -> str:
@@ -103,13 +131,23 @@ def version_and_payload(repo: Path) -> tuple[str, list[str]]:
 def portable_bytes(repo: Path, name: str, binaries: dict[str, bytes]) -> bytes:
     if name in BINARIES:
         return binaries[name]
-    data = inside(repo, name).read_bytes()
+    data = read_pc_input(inside(repo, name))
     if name == "LICENSE":
-        notices = inside(repo, H2_NOTICES).read_bytes()
+        notices = read_pc_input(inside(repo, H2_NOTICES))
         if not notices:
             raise ValueError("empty H2 third-party notices")
-        return data.rstrip(b"\r\n") + b"\n\n" + notices
+        data = data.rstrip(b"\r\n")
+        add_pc_member(0, len(data) + 2 + len(notices))
+        return data + b"\n\n" + notices
     return data
+
+
+def portable_payload(repo: Path, names: list[str], binaries: dict[str, bytes]):
+    total = 0
+    for name in names:
+        data = portable_bytes(repo, name, binaries)
+        total = add_pc_member(total, len(data))
+        yield name, data
 
 
 def unique_pairs(items):
@@ -164,6 +202,7 @@ def artifact_bytes(manifest_path: Path) -> dict[str, bytes]:
     sources: set[str] = set()
     identities: set[tuple[int, int]] = set()
     digests: set[str] = set()
+    total = 0
     for entry in raw["artifacts"]:
         if not isinstance(entry, dict) or set(entry) != {"path", "file", "sha256"}:
             raise ValueError("invalid artifact entry")
@@ -183,7 +222,15 @@ def artifact_bytes(manifest_path: Path) -> dict[str, bytes]:
             identity = (info.st_dev, info.st_ino) if info.st_ino else None
             if identity is not None and identity in identities:
                 raise ValueError("duplicate staged artifact source")
-            data = stream.read()
+            # Reject oversized staging files early and bound the read against
+            # both the individual member and aggregate expanded-byte budget.
+            add_pc_member(total, info.st_size)
+            remaining = MAX_PC_EXPANDED_BYTES - total
+            limit = min(MAX_PC_MEMBER_BYTES, remaining)
+            error = ("PC expanded member exceeds updater limit" if MAX_PC_MEMBER_BYTES <= remaining
+                     else "PC expanded payload exceeds updater limit")
+            data = bounded_read(stream, limit, error)
+        total = add_pc_member(total, len(data))
         actual_digest = hashlib.sha256(data).hexdigest()
         if not data or actual_digest != digest.lower():
             raise ValueError("staged artifact SHA-256 mismatch")
@@ -201,11 +248,23 @@ def artifact_bytes(manifest_path: Path) -> dict[str, bytes]:
     return files
 
 
-def sha256_file(path: Path) -> str:
+def sha256_file(path: Path, *, pc_archive=False) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as stream:
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+        if pc_archive and not 1 <= os.fstat(stream.fileno()).st_size <= MAX_PC_ARCHIVE_BYTES:
+            raise ValueError("PC ZIP exceeds updater size limit")
+        total = 0
+        while True:
+            length = min(1024 * 1024, MAX_PC_ARCHIVE_BYTES - total + 1) if pc_archive else 1024 * 1024
+            chunk = stream.read(length)
+            if not chunk:
+                break
+            total += len(chunk)
+            if pc_archive and total > MAX_PC_ARCHIVE_BYTES:
+                raise ValueError("PC ZIP exceeds updater size limit")
             digest.update(chunk)
+        if pc_archive and total == 0:
+            raise ValueError("PC ZIP exceeds updater size limit")
     return digest.hexdigest()
 
 
@@ -450,29 +509,35 @@ def verify_archive_payload(archive: Path, expected: dict[str, tuple[int, str]], 
     Hash and size bind each entry to the bytes handed to ZipFile in this same
     package transaction; no source file is reopened or trusted after writing.
     """
-    with zipfile.ZipFile(archive, "r") as z:
-        infos = z.infolist()
-        if [info.filename for info in infos] != list(expected):
-            raise ValueError("ZIP payload names/order mismatch")
-        for info in infos:
-            if canonical and (info.is_dir() or info.create_system != 3
-                              or info.external_attr != 0o100644 << 16
-                              or info.compress_type != zipfile.ZIP_DEFLATED
-                              or info.flag_bits & 1):
-                raise ValueError("noncanonical ZIP member metadata")
-            size, digest = expected[info.filename]
-            if info.file_size != size:
-                raise ValueError("ZIP payload size mismatch")
-            observed = 0
-            actual = hashlib.sha256()
-            with z.open(info, "r") as stream:
-                while chunk := stream.read(1024 * 1024):
-                    observed += len(chunk)
-                    if observed > size:
-                        raise ValueError("ZIP payload size mismatch")
-                    actual.update(chunk)
-            if observed != size or actual.hexdigest() != digest:
-                raise ValueError("ZIP payload digest mismatch")
+    with archive.open("rb") as archive_stream:
+        if not 1 <= os.fstat(archive_stream.fileno()).st_size <= MAX_PC_ARCHIVE_BYTES:
+            raise ValueError("PC ZIP exceeds updater size limit")
+        with zipfile.ZipFile(archive_stream, "r") as z:
+            infos = z.infolist()
+            if [info.filename for info in infos] != list(expected):
+                raise ValueError("ZIP payload names/order mismatch")
+            total = 0
+            for info in infos:
+                total = add_pc_member(total, info.file_size)
+            for info in infos:
+                if canonical and (info.is_dir() or info.create_system != 3
+                                  or info.external_attr != 0o100644 << 16
+                                  or info.compress_type != zipfile.ZIP_DEFLATED
+                                  or info.flag_bits & 1):
+                    raise ValueError("noncanonical ZIP member metadata")
+                size, digest = expected[info.filename]
+                if info.file_size != size:
+                    raise ValueError("ZIP payload size mismatch")
+                observed = 0
+                actual = hashlib.sha256()
+                with z.open(info, "r") as stream:
+                    while chunk := stream.read(1024 * 1024):
+                        observed += len(chunk)
+                        if observed > size:
+                            raise ValueError("ZIP payload size mismatch")
+                        actual.update(chunk)
+                if observed != size or actual.hexdigest() != digest:
+                    raise ValueError("ZIP payload digest mismatch")
 
 
 def verify_existing_pc_archive(repo: Path, stage_manifest: Path, archive: Path,
@@ -506,8 +571,7 @@ def verify_existing_pc_archive(repo: Path, stage_manifest: Path, archive: Path,
         version, names = version_and_payload(repo)
         binaries = artifact_bytes(stage_manifest)
         expected = {}
-        for name in names:
-            data = portable_bytes(repo, name, binaries)
+        for name, data in portable_payload(repo, names, binaries):
             expected[name] = (len(data), hashlib.sha256(data).hexdigest())
         return version, expected
 
@@ -519,7 +583,7 @@ def verify_existing_pc_archive(repo: Path, stage_manifest: Path, archive: Path,
     def require_pins() -> None:
         if manifest_digest(unlinked_file(stage_manifest, ".json")) != expected_manifest_sha256:
             raise ValueError("PC stage manifest pin mismatch")
-        if sha256_file(unlinked_file(archive, ".zip")) != expected_archive_sha256:
+        if sha256_file(unlinked_file(archive, ".zip"), pc_archive=True) != expected_archive_sha256:
             raise ValueError("PC ZIP pin mismatch")
 
     require_pins()
@@ -558,8 +622,7 @@ def package(repo: Path, stage_manifest: Path, output_dir: Path, tag: str) -> Pat
         expected: dict[str, tuple[int, str]] = {}
         with zipfile.ZipFile(temporary, "w", compression=zipfile.ZIP_DEFLATED,
                              compresslevel=9, allowZip64=True) as z:
-            for name in paths:
-                data = portable_bytes(repo, name, binaries)
+            for name, data in portable_payload(repo, paths, binaries):
                 expected[name] = (len(data), hashlib.sha256(data).hexdigest())
                 info = zipfile.ZipInfo(name, (1980, 1, 1, 0, 0, 0))
                 info.create_system = 3
@@ -639,7 +702,7 @@ def main():
     if args.output_dir is None or args.tag is None or args.sdk_root is not None:
         parser.error("--stage-manifest requires --output-dir and --tag")
     output = package(REPO, args.stage_manifest, args.output_dir, args.tag)
-    print(f"{output.name} SHA256={hashlib.sha256(output.read_bytes()).hexdigest().upper()}")
+    print(f"{output.name} SHA256={sha256_file(output, pc_archive=True).upper()}")
 
 
 if __name__ == "__main__":

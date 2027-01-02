@@ -182,6 +182,56 @@ int main() {
     for(auto& q:frame.proximalOrientation) q={std::sqrt(.5),0,std::sqrt(.5),0};
     // The test pose is a 90° yaw fixture, but axes may be set independently here; all are unit bases.
     assert(ValidFreezeFrame(frame));
+    // A stationary T-pose must not freeze a flipping legacy or proximal
+    // orientation, nor an inconsistent signed XYZ basis. Exercise both
+    // explicit full-desktop capture and ordinary body-only capture.
+    auto stable=frame;
+    stable.desktopValid=true;stable.desktopMask=7;
+    stable.desktop[0]={{0,1.7f,0},{1,0,0,0}};
+    stable.desktop[1]={{-.65f,1.4f,0},{1,0,0,0}};
+    stable.desktop[2]={{.65f,1.4f,0},{1,0,0,0}};
+    for(bool full:{false,true})for(int kind=0;kind<3;++kind) {
+        auto flipped=stable;
+        if(kind==0)flipped.legacyOrientation[6]={0,0,1,0};
+        if(kind==1)flipped.proximalOrientation[7]={std::sqrt(.5),0,-std::sqrt(.5),0};
+        if(kind==2)assert(BuildFbtFrame(FbtMul(body.right,-1),body.up,flipped.axes[2]));
+        assert(ValidFreezeFrame(flipped)); // valid separately, unstable together
+        FbtFreeze unstable;unstable.Begin(900000,full);
+        for(unsigned i=0;i<40;++i) {
+            assert(!unstable.Observe(900000+i*33,true,i%2?flipped:stable));
+            assert(unstable.status==FbtFreezeStatus::Capturing&&unstable.count==1&&unstable.desktopCount==1);
+        }
+        // A genuine stable replacement starts a fresh window and commits
+        // without changing the existing body/desktop sample count or dwell.
+        const unsigned needed=full?6:24;
+        for(unsigned i=0;i<needed;++i)
+            assert(unstable.Observe(900000+(40+i)*33,true,stable)==(i+1==needed));
+        assert(unstable.status==FbtFreezeStatus::Frozen&&unstable.count==needed&&unstable.DesktopAvailable());
+    }
+    // Quaternion sign is representation only; small rotations and legal
+    // norm drift still fit the original tolerance, including signed axes.
+    auto slight=stable;
+    const double angle=5.0*3.14159265358979323846/180.0;
+    slight.legacyOrientation[6]={-std::cos(angle/2),0,-std::sin(angle/2),0};
+    for(auto& q:slight.proximalOrientation){q.w=-q.w*.996;q.y=-q.y*.996;}
+    for(auto& desktop:slight.desktop)desktop.orientation.w=-1;
+    assert(BuildFbtFrame(FbtAdd(FbtMul(body.right,float(std::cos(angle))),FbtMul(body.forward,float(std::sin(angle)))),body.up,slight.axes[2]));
+    assert(ValidFreezeFrame(slight));
+    for(bool full:{false,true}) {
+        FbtFreeze steady;steady.Begin(910000,full);
+        const unsigned needed=full?6:24;
+        for(unsigned i=0;i<needed;++i)
+            assert(steady.Observe(910000+i*33,true,i%2?slight:stable)==(i+1==needed));
+        assert(steady.status==FbtFreezeStatus::Frozen&&steady.count==needed&&steady.DesktopAvailable());
+    }
+    // Small adjacent rotations cannot accumulate unbounded drift: stability
+    // always uses the same reference until a true new window is started.
+    FbtFreeze drifting;drifting.Begin(920000);
+    for(unsigned i=0;i<5;++i) {
+        auto rotated=stable;rotated.legacyOrientation[0]={std::cos(i*angle/2),0,std::sin(i*angle/2),0};
+        assert(!drifting.Observe(920000+i*33,true,rotated));
+    }
+    assert(drifting.count==1&&drifting.first==920000+4*33);
     FbtFreeze freeze;
     freeze.Begin(100000);
     assert(!freeze.Observe(99999,true,frame)); // frame acquired before request is not counted.

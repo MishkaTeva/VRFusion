@@ -177,19 +177,22 @@ public:
         clock_.observe({{1,1},ps,fs,position,{qpc100ns},frequency});
     }
     const clock_evidence::CaptureCounts& clock_counts() const noexcept{return clock_.counts();}
-    void pump(Queue& q){
+    template<class CurrentClock>
+    bool pump(Queue& q,const CurrentClock& current_clock){
+        if(!current_clock()){q.clear();return false;}
         UINT32 padded=0;require(client_->GetCurrentPadding(&padded),"WASAPI render padding");
         if(padded>capacity_)throw std::runtime_error("invalid WASAPI render padding");
         // Keep only ~20 ms scheduled, rather than filling a potentially large endpoint buffer.
         const UINT32 target=std::min<UINT32>(capacity_,960);
-        if(padded>=target)return;
-        UINT32 frames=target-padded;BYTE* out=nullptr;
-        require(render_->GetBuffer(frames,&out),"WASAPI render buffer");
-        const size_t n=size_t(frames)*4;
-        q.discard_expired(Clock::now()); // native GetBuffer can consume queue lifetime
-        size_t got=q.read(out,n);
-        if(got<n)std::memset(out+got,0,n-got);
-        require(render_->ReleaseBuffer(frames,got?0:AUDCLNT_BUFFERFLAGS_SILENT),"WASAPI render release");
+        if(padded>=target)return true;
+        const UINT32 frames=target-padded;
+        return render_current_buffer(q,frames,current_clock,[&](){
+            BYTE* out=nullptr;
+            require(render_->GetBuffer(frames,&out),"WASAPI render buffer");
+            return out;
+        },[&](bool silent){
+            require(render_->ReleaseBuffer(frames,silent?AUDCLNT_BUFFERFLAGS_SILENT:0),"WASAPI render release");
+        });
     }
 };
 struct Args{
@@ -479,7 +482,7 @@ int bridge(const Args& a,std::string token,const Lifetime& life){
             });
         }
         if(!status_fresh(last_status,Clock::now()))throw std::runtime_error("phone audio status timeout");
-        if(render)render->pump(rx);
+        if(render&&!render->pump(rx,current_wire_clock))break;
         now=Clock::now();
         if(!status_fresh(last_status,now))throw std::runtime_error("phone audio status timeout");
         if(a.render_clock&&render&&(actual&2u)&&now-last_render_sample>=Ms(250)){

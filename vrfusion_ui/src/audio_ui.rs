@@ -52,6 +52,45 @@ pub fn parse_endpoints(bytes: &[u8]) -> Result<Vec<Endpoint>, ScanError> {
     Ok(list)
 }
 
+/// Keep labels distinguishable at the actual selector width, not only in a
+/// tooltip. IDs remain opaque selection values and never appear in labels.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EndpointLabel {
+    pub short: String,
+    pub full: String,
+}
+
+fn truncate_label(value: &str, chars: usize) -> String {
+    if value.chars().count() <= chars { value.to_owned() }
+    else { format!("{}…", value.chars().take(chars.saturating_sub(1)).collect::<String>()) }
+}
+
+pub fn endpoint_labels(endpoints: &[Endpoint], max_chars: usize, none_label: &str) -> Vec<EndpointLabel> {
+    let width = max_chars.clamp(10, 52);
+    let mut labels: Vec<_> = endpoints.iter().map(|endpoint| EndpointLabel {
+        short: truncate_label(&endpoint.name, width), full: endpoint.name.clone(),
+    }).collect();
+    let mut visible = std::collections::HashSet::new();
+    visible.insert(truncate_label(none_label, width).to_lowercase());
+    let ambiguous = labels.iter().any(|label| !visible.insert(label.short.to_lowercase()));
+    if !ambiguous { return labels; }
+
+    // Number the whole list when ambiguity exists. Otherwise an ordinary
+    // friendly name like "[1] Headphones" could collide with a prefixed
+    // label. Rank by exact stable ID, never by scan/display iteration order.
+    let mut order: Vec<_> = (0..endpoints.len()).collect();
+    order.sort_by(|&a, &b| endpoints[a].id.cmp(&endpoints[b].id));
+    for (rank, index) in order.into_iter().enumerate() {
+        let prefix = format!("[{}] ", rank + 1);
+        let budget = width.saturating_sub(prefix.chars().count());
+        labels[index] = EndpointLabel {
+            short: format!("{prefix}{}", truncate_label(&endpoints[index].name, budget)),
+            full: format!("{prefix}{}", endpoints[index].name),
+        };
+    }
+    labels
+}
+
 pub fn helper_path(root: &Path) -> PathBuf {
     root.join("tools").join("pc_audio").join("vrfusion_audio_bridge.exe")
 }
@@ -328,6 +367,48 @@ mod tests {
         assert_eq!(parse_endpoints(format!("{rows}VRAUDIO_ENDPOINT\t{{extra}}\tName\n").as_bytes()), Err(ScanError::Malformed));
         assert!(parse_endpoints("VRAUDIO_ENDPOINT\t{A}\tName   with spaces\n".as_bytes()).is_ok());
         assert_eq!(parse_endpoints("VRAUDIO_ENDPOINT\t{A}\tBad\u{0085}Name\n".as_bytes()), Err(ScanError::Malformed));
+    }
+    #[test]
+    fn endpoint_picker_disambiguates_visible_labels_without_exposing_ids() {
+        let fixture = |id: &str, name: &str| Endpoint { id: id.into(), name: name.into() };
+        let endpoints = vec![
+            fixture("fixture-A-same-tail!", "Длинные наушники USB"),
+            fixture("fixture-B-same-tail!", "Длинные наушники USB"),
+            fixture("fixture-C-same-tail!", "Длинные наушники HDMI"),
+            fixture("fixture-D-same-tail!", "[1] Длинные наушники"),
+        ];
+        for width in [10, 12, 19, 52] {
+            let labels = endpoint_labels(&endpoints, width, "None");
+            let unique: std::collections::HashSet<_> = labels.iter().map(|v| v.short.as_str()).collect();
+            assert_eq!(unique.len(), endpoints.len());
+            assert!(labels.iter().all(|v| v.short.chars().count() <= width && !v.full.contains("fixture-")));
+            assert!(labels[0].short.starts_with("[1] ") && labels[1].short.starts_with("[2] "));
+            assert_ne!(labels[0].full, labels[1].full);
+            let mut reordered = endpoints.clone();
+            reordered.reverse();
+            let mut relabeled = endpoint_labels(&reordered, width, "None");
+            relabeled.reverse();
+            assert_eq!(labels, relabeled, "same endpoints retain exact labels on refresh");
+        }
+        let plain = [fixture("x", "Speakers"), fixture("y", "Headphones")];
+        assert_eq!(endpoint_labels(&plain, 10, "None").iter().map(|l| l.short.as_str()).collect::<Vec<_>>(),
+            vec!["Speakers", "Headphones"]);
+        let prefix_only = [fixture("x","Shared long name A"), fixture("y","Shared long name B")];
+        assert_ne!(endpoint_labels(&prefix_only, 10, "None")[0].short, endpoint_labels(&prefix_only, 10, "None")[1].short);
+        let none_collision = [fixture("x","None")];
+        assert_eq!(endpoint_labels(&none_collision, 10, "None")[0].short, "[1] None");
+        let case_collision = [fixture("x","Speakers"),fixture("y","SPEAKERS")];
+        assert!(endpoint_labels(&case_collision,10,"None")[0].short.starts_with("[1] "));
+    }
+    #[test]
+    fn endpoint_picker_labels_all_128_endpoints_at_minimum_width() {
+        let endpoints: Vec<_> = (0..MAX_ENDPOINTS).map(|i| Endpoint {
+            id: format!("ID{i:03}"), name: "Very long duplicate endpoint".into(),
+        }).collect();
+        let labels = endpoint_labels(&endpoints, 10, "None");
+        assert!(labels.iter().all(|l| l.short.chars().count() <= 10));
+        assert_eq!(labels.iter().map(|l| l.short.as_str()).collect::<std::collections::HashSet<_>>().len(), MAX_ENDPOINTS);
+        assert!(labels.last().unwrap().short.starts_with("[128] "));
     }
     #[test]
     fn selections_are_opt_in_verified_and_explicit_with_feedback_guard() {

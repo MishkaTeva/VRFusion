@@ -105,6 +105,7 @@ class VRFusionControlCenter:
         self.phone_ip = self.adb_wifi_host or ""
         self.adb_waiting_for_auth = False
         self.start_process = None
+        self._start_stop_requested = False
         self.stop_result = None
         self.connection_type = "NONE"
         self.imu_alive = False
@@ -608,9 +609,39 @@ class VRFusionControlCenter:
         cmd = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "cmd.exe")
         return [cmd, "/d", "/c", script]
 
+    def _sync_session_buttons(self):
+        # A launcher process is not proof of an active stream. It is only the
+        # exact request owned by this panel, and remains owned until reaped.
+        enabled = self.polling_active
+        self.btn_start_vr.config(state=tk.NORMAL if enabled and self.start_process is None and self.stop_result is None else tk.DISABLED)
+        self.btn_stop_vr.config(state=tk.NORMAL if enabled and self.stop_result is None else tk.DISABLED)
+
+    def _poll_start_result(self, own_start):
+        # A delayed callback must never reap or change the status of a newer
+        # launch request. Poll only the exact child created by this panel.
+        if self.start_process is not own_start:
+            return
+        code = own_start.poll()
+        if code is None:
+            self.root.after(150, lambda: self._poll_start_result(own_start))
+            return
+        report = not self._start_stop_requested
+        self.start_process = None
+        self._start_stop_requested = False
+        self._sync_session_buttons()
+        # Explicit Stop owns its own outcome, even if the Start child exits
+        # fractionally later. Exit zero alone is not a startup/stream receipt.
+        if report:
+            if code == 0:
+                self.log("Процесс запуска завершился (код 0). Активный поток не подтверждён.")
+            else:
+                self.log(f"Процесс запуска завершился с ошибкой (код {code}). Проверьте консоль запуска.")
+
     def action_start_vr(self):
-        if getattr(self, "stop_result", None) is not None:
+        if self.stop_result is not None:
             self.log("Дождитесь результата остановки")
+            return
+        if self.start_process is not None:
             return
         if self.adb_target and not self.adb_wifi_host and not self.serial:
             self.log("Выбранное ADB-устройство пока не подключено")
@@ -626,10 +657,15 @@ class VRFusionControlCenter:
                 env["VRFUSION_PHONE_IP"] = self.adb_wifi_host
             else:
                 env.pop("VRFUSION_PHONE_IP", None)
-            self.start_process = subprocess.Popen(command, cwd=VR_DIR, env=env)
-            self.log("Запрошен запуск VR-сессии")
+            own_start = subprocess.Popen(command, cwd=VR_DIR, env=env)
         except OSError as exc:
             self.log(f"Не удалось запустить VR-сессию: {exc}")
+            return
+        self.start_process = own_start
+        self._start_stop_requested = False
+        self._sync_session_buttons()
+        self.log("Запрошен запуск VR-сессии")
+        self.root.after(150, lambda: self._poll_start_result(own_start))
 
     def action_stop_vr(self):
         if self.stop_result is not None:
@@ -641,6 +677,7 @@ class VRFusionControlCenter:
             return
         result = self.stop_result = queue.Queue(maxsize=1)
         own_start = self.start_process
+        self._sync_session_buttons()
         self.log("Останавливаю поток VRFusion…")
 
         def stop():
@@ -663,16 +700,27 @@ class VRFusionControlCenter:
             except OSError:
                 result.put("failed")
 
-        threading.Thread(target=stop, daemon=True).start()
-        self.root.after(70, self._poll_stop_result)
-
-    def _poll_stop_result(self):
         try:
-            outcome = self.stop_result.get_nowait()
+            threading.Thread(target=stop, daemon=True).start()
+        except (OSError, RuntimeError) as exc:
+            self.stop_result = None
+            self._sync_session_buttons()
+            self.log(f"Не удалось запустить остановку VR-сессии: {exc}")
+            return
+        if own_start is not None:
+            self._start_stop_requested = True
+        self.root.after(70, lambda: self._poll_stop_result(result))
+
+    def _poll_stop_result(self, result):
+        if self.stop_result is not result:
+            return
+        try:
+            outcome = result.get_nowait()
         except queue.Empty:
-            self.root.after(70, self._poll_stop_result)
+            self.root.after(70, lambda: self._poll_stop_result(result))
             return
         self.stop_result = None
+        self._sync_session_buttons()
         self.log({
             "stopped": "Поток остановлен. SteamVR не закрывался.",
             "idle": "Нет управляемой сессии VRFusion.",

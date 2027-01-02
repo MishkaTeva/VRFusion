@@ -38,6 +38,26 @@ public final class CompanionProtocolTest {
         g.scope(true,136);check(!g.active()); // regressing uptime retires scope
         g.event(down,true,1,8,.1,.2,137,137,137);check(!g.active());
         g.scope(true,138);g.event(down,true,1,8,.1,.2,139,139,139);check(g.active());g.scope(false,140);
+        // Actual pad pixel conversion must not hide an out-of-view MOVE.
+        check(CompanionTouchGesture.normalized(0,100)==0&&CompanionTouchGesture.normalized(100,100)==1
+                &&CompanionTouchGesture.normalized(25,100)==.25);
+        for(double invalid:new double[]{-0.01,100.01,Double.NaN,Double.POSITIVE_INFINITY,Double.NEGATIVE_INFINITY})
+            check(Double.isNaN(CompanionTouchGesture.normalized(invalid,100)));
+        check(Double.isNaN(CompanionTouchGesture.normalized(0,0))&&Double.isNaN(CompanionTouchGesture.normalized(0,-1)));
+        long at=200;
+        CompanionTouchGesture pad=new CompanionTouchGesture();pad.scope(true,at++);
+        for(double[] outside:new double[][]{{-1,50},{101,50},{50,-1},{50,101}}){
+            long pressed=at++;
+            pad.event(down,true,1,1,.5,.5,pressed,pressed,pressed);check(pad.active());
+            pad.event(move,true,1,1,CompanionTouchGesture.normalized(outside[0],100),
+                    CompanionTouchGesture.normalized(outside[1],100),pressed,at,at);at++;
+            check(!pad.active()&&pad.x()==0&&pad.y()==0&&CompanionProtocol.pointer(pad.x(),pad.y(),pad.active())==CompanionProtocol.NEUTRAL);
+            pad.event(move,true,1,1,.5,.5,pressed,at,at);at++;
+            check(!pad.active()); // re-entry does not re-arm; next fresh DOWN may do so
+        }
+        long freshDown=at;
+        pad.event(down,true,1,2,CompanionTouchGesture.normalized(0,100),CompanionTouchGesture.normalized(100,100),freshDown,freshDown,freshDown);
+        check(pad.active()&&pad.x()==0&&pad.y()==1);
         // A held pointer must not reappear after a UI heartbeat stalls, even
         // if Android queues an old DOWN/MOVE while the UI thread is blocked.
         CompanionTouchGesture stalled=new CompanionTouchGesture();

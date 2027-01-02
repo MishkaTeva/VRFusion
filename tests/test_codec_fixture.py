@@ -38,6 +38,76 @@ class FixtureTest(unittest.TestCase):
         self.assertEqual(result["checked_samples"], 5 * 8 * (16 * 16 + 2 * 8 * 8))
         self.assertEqual(result["max_abs_error_code"], 0)
 
+    def test_main10_fixture_preserves_full_range_and_low_bits(self):
+        raw = fixture.fixture(10)
+        self.assertEqual(len(raw), fixture.FRAME_BYTES * fixture.FRAMES * 2)
+        def value_at(sample):
+            return int.from_bytes(raw[sample * 2:sample * 2 + 2], "little")
+        self.assertEqual(value_at(0), 64)
+        self.assertEqual(value_at(32), 182)  # 45*4 + nonzero 2 LSBs
+        self.assertEqual(value_at(128 * 32 + 96), 940)
+        self.assertEqual(value_at(8192), 64)
+        self.assertEqual(value_at(8192 + 48), 960)
+        evidence = fixture.validate_decoded(raw, 10)
+        self.assertEqual(evidence, {"frames": 5, "checked_samples": fixture.FRAME_BYTES * 5,
+                                    "max_abs_error_code": 0, "tolerance_code": 0})
+        # Loss of only one low bit at a patch edge must fail, as must an
+        # 8-bit round trip masquerading as 10-bit via zero-fill.
+        damaged = bytearray(raw)
+        damaged[64] ^= 1
+        flattened = bytearray(raw)
+        for i in range(0, len(flattened), 2):
+            flattened[i] &= 0xfc
+        frame_bytes = fixture.FRAME_BYTES * 2
+        for bad in (damaged, flattened, raw[:-1], raw + b"\x00\x00",
+                    raw[frame_bytes:2*frame_bytes] + raw[:frame_bytes] + raw[2*frame_bytes:],
+                    b"".join(raw[i:i+2][::-1] for i in range(0,len(raw),2))):
+            with self.assertRaises(fixture.FixtureError):
+                fixture.validate_decoded(bad, 10)
+
+    def test_main10_metadata_exact_and_legacy_codec_registry(self):
+        self.assertEqual(tuple(fixture.CODECS), ("h264", "hevc"))
+        base = dict(codec_name="hevc", codec_type="video", profile="Main 10", width=128, height=64,
+                    pix_fmt="yuv420p10le", color_range="tv", color_space="bt709",
+                    color_transfer="bt709", color_primaries="bt709")
+        encode = lambda stream: json.dumps({"streams": [stream]}).encode()
+        self.assertEqual(fixture.validate_probe(encode(base), "hevc10"), base)
+        for field, value in (("pix_fmt", "yuv420p"), ("profile", "Main"),
+                             ("color_range", "pc"), ("color_transfer", "smpte2084"),
+                             ("color_primaries", "bt2020"), ("codec_name", "h264")):
+            with self.assertRaisesRegex(fixture.FixtureError, "stream_metadata"):
+                fixture.validate_probe(encode({**base, field: value}), "hevc10")
+        with self.assertRaisesRegex(fixture.FixtureError, "stream_metadata"):
+            fixture.validate_probe(encode(base), "hevc")
+
+    def test_main10_encoder_capability_is_exact_and_optional(self):
+        for help_text, expected in ((b"    Supported pixel formats: yuv420p yuv420p10le\r\n", True),
+                                    (b"    Supported pixel formats: yuv420p yuv420p12le\n", False),
+                                    (b"    Supported pixel formats: yuv420p10le_extra\n", False),
+                                    (b"no formats\n", False),
+                                    (b"Supported pixel formats: yuv420p10le\nSupported pixel formats: yuv420p\n", False)):
+            with mock.patch.object(fixture, "run_bounded", return_value=help_text) as run:
+                self.assertEqual(fixture.main10_encoder_available("local-ffmpeg"), expected)
+                run.assert_called_once_with(("local-ffmpeg", "-hide_banner", "-h", "encoder=libx265"),
+                                            b"", fixture.INFO_CAP)
+        with mock.patch.object(fixture, "main10_encoder_available", return_value=False), \
+                mock.patch.object(fixture, "run_bounded") as run:
+            with self.assertRaisesRegex(fixture.FixtureError, "encoder_unavailable"):
+                fixture.round_trip("unused", "unused", "hevc10", {b"libx265"})
+            run.assert_not_called()
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "local CPU tools unavailable")
+    def test_actual_local_cpu_main10_lossless(self):
+        encoders = fixture.available_encoders("ffmpeg")
+        if b"libx265" not in encoders or not fixture.main10_encoder_available("ffmpeg"):
+            self.skipTest("local explicit Main10 encoder unavailable")
+        evidence = fixture.round_trip("ffmpeg", "ffprobe", "hevc10", encoders)
+        self.assertEqual(evidence["profile"], "Main 10")
+        self.assertEqual(evidence["pix_fmt"], "yuv420p10le")
+        self.assertEqual(evidence["bit_depth"], 10)
+        self.assertEqual(evidence["sample_check"], "all_lossless")
+        self.assertEqual(evidence["max_abs_error_code"], 0)
+
     def test_truncation_extra_or_reordered_frames(self):
         n = fixture.FRAME_BYTES
         for bad in (self.raw[:-1], self.raw + b"x",

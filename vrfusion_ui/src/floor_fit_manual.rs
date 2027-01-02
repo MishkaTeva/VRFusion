@@ -14,7 +14,15 @@ fn valid(p:[i32;3])->bool {p.iter().all(|&x|(-MAX_MM..=MAX_MM).contains(&x))}
 // Match the existing equal-weight FitWalkAroundFloorPlane thresholds. A
 // minimum of four independent positions (like walkaround_floor_cli) avoids
 // implying that an exactly determined 3-point plane checks residuals.
-pub(crate) fn fit(points:&[[i32;3]])->Result<Fit,Rejection>{
+fn signed_residual_m(p:[i32;3],slope_x:f64,slope_z:f64,offset_m:f64)->f64{
+    p[1] as f64/1000.-(slope_x*p[0] as f64/1000.+slope_z*p[2] as f64/1000.+offset_m)
+}
+pub(crate) const RMS_LIMIT_M:f64=0.025;
+pub(crate) const MAX_RESIDUAL_M:f64=0.060;
+
+// Only a candidate with valid geometry, tilt and finite fit terms can
+// produce a provisional point report. Residual acceptance is separate.
+fn estimate(points:&[[i32;3]])->Result<Fit,Rejection>{
     if points.len()<4{return Err(Rejection::TooFew);}
     if points.len()>MAX_ROWS||points.iter().any(|&p|!valid(p))||points.iter().enumerate().any(|(i,p)|points[..i].iter().any(|q|q[0]==p[0]&&q[2]==p[2])){return Err(Rejection::Invalid);}
     let n=points.len() as f64;
@@ -31,10 +39,35 @@ pub(crate) fn fit(points:&[[i32;3]])->Result<Fit,Rejection>{
     let tilt_deg=slope_x.hypot(slope_z).atan().to_degrees();
     if !tilt_deg.is_finite()||tilt_deg>15.{return Err(Rejection::Tilt);}
     let(mut ss,mut max_m)=(0.,0_f64);
-    for p in points {let err=(p[1] as f64/1000.-(slope_x*p[0] as f64/1000.+slope_z*p[2] as f64/1000.+offset_m)).abs(); ss+=err*err;max_m=max_m.max(err);}
+    for &p in points {let err=signed_residual_m(p,slope_x,slope_z,offset_m).abs();ss+=err*err;max_m=max_m.max(err);}
     let rms_m=(ss/n).sqrt();
-    if !offset_m.is_finite()||!rms_m.is_finite()||rms_m>0.025||max_m>0.060{return Err(Rejection::Residual);}
+    if !offset_m.is_finite()||!rms_m.is_finite(){return Err(Rejection::Residual);}
     Ok(Fit{slope_x,slope_z,offset_m,spread_m:spread,tilt_deg,rms_m,max_m})
+}
+fn accept(f:Fit)->Result<Fit,Rejection>{
+    if f.rms_m>RMS_LIMIT_M||f.max_m>MAX_RESIDUAL_M{Err(Rejection::Residual)}else{Ok(f)}
+}
+#[cfg(test)]
+pub(crate) fn fit(points:&[[i32;3]])->Result<Fit,Rejection>{estimate(points).and_then(accept)}
+
+// The report is intentionally not a Fit or a source for the floor-gravity
+// card. Signed vertical residuals describe disagreement with this manual
+// candidate only; the maximum row is not necessarily a bad measurement.
+#[derive(Clone,Debug,PartialEq)]
+pub(crate) struct ResidualReport {
+    pub signed_mm:Vec<f64>,
+    pub largest:usize,
+    pub rms_mm:f64,
+    pub max_mm:f64,
+}
+impl ResidualReport{
+    fn from_estimate(points:&[[i32;3]],f:Fit)->Option<Self>{
+        let signed_mm:Vec<f64>=points.iter().map(|&p|1000.*signed_residual_m(p,f.slope_x,f.slope_z,f.offset_m)).collect();
+        if signed_mm.is_empty()||signed_mm.iter().any(|x|!x.is_finite()){return None;}
+        let mut largest=0;
+        for i in 1..signed_mm.len(){if signed_mm[i].abs()>signed_mm[largest].abs(){largest=i;}}
+        Some(Self{signed_mm,largest,rms_mm:f.rms_m*1000.,max_mm:f.max_m*1000.})
+    }
 }
 
 #[derive(Default)]
@@ -44,12 +77,17 @@ pub(crate) struct Draft {
     pub confirmed:bool,
     points:Vec<[i32;3]>,
     result:Option<Result<Fit,Rejection>>,
+    residuals:Option<ResidualReport>,
     editing:Option<usize>,
 }
 impl Draft{
     pub fn enabled(&self)->bool{self.enabled}
     pub fn points(&self)->&[[i32;3]]{&self.points}
     pub fn result(&self)->Option<Result<Fit,Rejection>>{self.result}
+    pub fn residuals(&self)->Option<&ResidualReport>{
+        if self.enabled&&self.editing.is_none(){self.residuals.as_ref()}else{None}
+    }
+    fn invalidate_result(&mut self){self.result=None;self.residuals=None;}
     pub fn clear(&mut self){*self=Self::default();}
     pub fn reconcile(&mut self,allowed:bool){if !allowed{self.clear();}}
     pub fn open(&mut self,allowed:bool)->bool{self.clear();self.enabled=allowed;allowed}
@@ -58,7 +96,7 @@ impl Draft{
     pub fn can_add(&self)->bool{self.editing.is_none()&&self.points.len()<MAX_ROWS&&self.valid_entry(None)}
     pub fn add(&mut self,allowed:bool)->bool{
         self.reconcile(allowed);if !self.can_add(){return false;}
-        self.points.push(self.entry);self.entry=[0;3];self.confirmed=false;self.result=None;true
+        self.points.push(self.entry);self.entry=[0;3];self.confirmed=false;self.invalidate_result();true
     }
     // Draft a correction without deleting or modifying the measured row.
     // All row removals and calculations are blocked until save/cancel.
@@ -69,7 +107,7 @@ impl Draft{
     pub fn can_replace(&self)->bool{self.editing.is_some_and(|i|self.points.get(i).is_some()&&self.valid_entry(Some(i)))}
     pub fn replace(&mut self,allowed:bool)->bool{
         self.reconcile(allowed);if !self.can_replace(){return false;}
-        let Some(i)=self.editing else{return false;};if self.points[i]!=self.entry{self.points[i]=self.entry;self.result=None;}
+        let Some(i)=self.editing else{return false;};if self.points[i]!=self.entry{self.points[i]=self.entry;self.invalidate_result();}
         self.editing=None;self.entry=[0;3];self.confirmed=false;true
     }
     pub fn cancel_edit(&mut self,allowed:bool)->bool{
@@ -78,9 +116,18 @@ impl Draft{
     }
     pub fn remove(&mut self,allowed:bool,i:usize)->bool{
         self.reconcile(allowed);if !self.enabled||self.editing.is_some()||i>=self.points.len(){return false;}
-        self.points.remove(i);self.result=None;true
+        self.points.remove(i);self.invalidate_result();true
     }
-    pub fn calculate(&mut self,allowed:bool){self.reconcile(allowed);if self.enabled&&self.editing.is_none(){self.result=Some(fit(&self.points));}}
+    pub fn calculate(&mut self,allowed:bool){
+        self.reconcile(allowed);
+        if self.enabled&&self.editing.is_none(){
+            // Compute once so displayed rows and the acceptance gate use
+            // exactly the same least-squares candidate.
+            let candidate=estimate(&self.points);
+            self.residuals=candidate.ok().and_then(|f|ResidualReport::from_estimate(&self.points,f));
+            self.result=Some(candidate.and_then(accept));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -98,6 +145,39 @@ mod tests{
         assert_eq!(fit(&[[0,0,0],[1000,500,0],[0,0,1000],[1000,500,1000]]),Err(Rejection::Tilt));
         assert_eq!(fit(&[[0,0,0],[1000,0,0],[0,0,1000],[1000,200,1000]]),Err(Rejection::Residual));
         assert_eq!(fit(&[[0,0,0],[1000,0,0],[0,0,1000],[10001,0,1000]]),Err(Rejection::Invalid));
+    }
+    #[test]fn rejected_residual_keeps_provisional_rows_not_an_accepted_fit(){
+        let mut d=Draft::default();d.open(true);
+        for p in [[-1000,0,-1000],[1000,0,-1000],[-1000,0,1000],[1000,0,1000],[0,200,0]]{
+            d.entry=p;d.confirmed=true;assert!(d.add(true));
+        }
+        d.calculate(true);
+        assert_eq!(d.result(),Some(Err(Rejection::Residual)));
+        let report=d.residuals().unwrap();
+        assert_eq!(report.largest,4);assert_eq!(report.signed_mm.len(),5);
+        for &r in &report.signed_mm[..4]{assert!((r+40.0).abs()<1e-8);}
+        assert!((report.signed_mm[4]-160.0).abs()<1e-8);
+        assert!((report.rms_mm-80.0).abs()<1e-8);
+        assert!((report.max_mm-160.0).abs()<1e-8);
+        assert!(d.begin_edit(true,4));assert!(d.residuals().is_none());
+        assert!(d.cancel_edit(true));assert_eq!(d.residuals().unwrap().largest,4);
+        assert!(d.begin_edit(true,4));d.entry=[0,0,0];d.confirmed=true;assert!(d.replace(true));
+        assert!(d.result().is_none()&&d.residuals().is_none());
+        d.calculate(true);assert!(d.result().unwrap().is_ok());
+        assert!(d.residuals().unwrap().signed_mm.iter().all(|v|v.abs()<1e-8));
+        assert!(d.remove(true,0)&&d.residuals().is_none());
+        d.reconcile(false);assert!(d.residuals().is_none()&&d.points().is_empty());
+    }
+    #[test]fn invalid_geometry_or_tilt_never_exposes_residual_report(){
+        for (points,rejection) in [
+            ([[0,0,0],[1000,0,0],[2000,0,0],[3000,0,0]],Rejection::Geometry),
+            ([[0,0,0],[1000,500,0],[0,0,1000],[1000,500,1000]],Rejection::Tilt),
+        ]{
+            let mut d=Draft::default();d.open(true);
+            for p in points{d.entry=p;d.confirmed=true;assert!(d.add(true));}
+            d.calculate(true);assert_eq!(d.result(),Some(Err(rejection)));
+            assert!(d.residuals().is_none());
+        }
     }
     #[test]fn correction_is_explicit_atomic_and_cancellable(){
         let mut d=Draft::default();d.open(true);let original=[[0,0,0],[0,0,1000],[1000,0,0],[1000,0,1000]];

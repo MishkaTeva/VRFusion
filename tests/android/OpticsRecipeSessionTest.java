@@ -27,9 +27,23 @@ public final class OpticsRecipeSessionTest {
         t=p.open(owner,a,base,true,30029);r=p.prepare(t,owner,a,base,true,30030,raw);check(p.consume(r,owner,a,base,true,30028)==null);
         t=p.open(owner,a,base,true,30031);p.close(t);OpticsRecipeSession.Ticket newer=p.open(owner,a,base,true,30032);p.close(t);
         check(newer!=null&&p.current(newer,owner,a,base,true,30033));
-        check(p.prepare(newer,owner,a,base,true,30034,"bad")==null&&!p.current(newer,owner,a,base,true,30035));
-        t=p.open(owner,a,base,true,30036);r=p.prepare(t,owner,a,base,true,30037,local);
-        check(r!=null&&p.consume(r,owner,a,base,true,30038).same(PortableOpticsRecipe.parse(local)));
+        r=p.prepare(newer,owner,a,base,true,30034,raw);check(r!=null);
+        check(p.prepare(newer,owner,a,base,true,30035,"bad")==null&&p.current(newer,owner,a,base,true,30036));
+        check(p.consume(r,owner,a,base,true,30037)==null); // malformed retry revokes old Apply
+        r=p.prepare(newer,owner,a,base,true,30038,local);check(r!=null);
+        check(p.consume(r,owner,a,base,true,60032)==null); // correction never extends original 30s
+        t=p.open(owner,a,base,true,60033);check(t!=null);
+        check(p.prepare(t,owner,a,base,true,60034,"bad")==null);
+        r=p.prepare(t,owner,a,base,true,60035,local);check(r!=null);
+        check(p.consume(r,owner,a,base,true,60036).same(PortableOpticsRecipe.parse(local)));
+        check(!OpticsRecipeSession.allowedEdit("bad!",0,4,local,0,local.length()));
+        check(local.equals(OpticsRecipeSession.rejectedReplacement(local,0,local.length()).toString()));
+        check(local.substring(2,7).contentEquals(OpticsRecipeSession.rejectedReplacement(local,2,7)));
+        check(OpticsRecipeSession.allowedEdit(raw,0,raw.length(),local,0,local.length()));
+        check(OpticsRecipeSession.allowedEdit("",0,0,local,0,local.length()));
+        check(!OpticsRecipeSession.allowedEdit(new String(new char[97]).replace('\0','A'),0,97,local,0,local.length()));
+        t=p.open(owner,a,base,true,60037);r=p.prepare(t,owner,a,base,true,60038,local);
+        check(r!=null&&p.consume(r,owner,a,base,true,60039).same(PortableOpticsRecipe.parse(local)));
         System.out.println("OPTICS_RECIPE_ANDROID_PASS");
     }
 }

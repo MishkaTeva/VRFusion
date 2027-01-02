@@ -29,6 +29,37 @@ void measured_plane_is_upward_and_scale_independent() {
     assert(near(vrfusion::CameraToFloorMeters(plane), 0.8f)); // Rejecting bad data leaves the last sample intact.
 }
 
+void corrupt_floor_distance_preserves_the_last_valid_plane() {
+    using namespace vrfusion;
+    float plane[4]{};
+    assert(NormalizeKinectFloor(0, 3, -4, 4, plane));
+    const std::array<float, 4> valid{plane[0], plane[1], plane[2], plane[3]};
+    const float huge = std::numeric_limits<float>::max();
+    const float above = std::nextafter(8.f, std::numeric_limits<float>::infinity());
+    const std::array<std::array<float, 4>, 6> bad{{
+        {{0, 1, 0, 1.0e9f}}, {{0, -1, 0, -1.0e9f}},
+        {{0, 1, 0, huge}}, {{0, .25f, 0, 2.25f}},
+        {{0, 1, 0, above}}, {{0, .001f, 0, huge}},
+    }};
+    for (const auto& candidate : bad) {
+        assert(!NormalizeKinectFloor(candidate[0], candidate[1], candidate[2], candidate[3], plane));
+        for (std::size_t i = 0; i < valid.size(); ++i) assert(plane[i] == valid[i]);
+        const auto fallback = KinectFloorBasis::FromPlane(candidate.data());
+        assert(!fallback.measured && near(fallback.distance, 1.f));
+        const auto p = fallback.Point({.4f, .3f, 2.f}, false, 1.8f, .05f);
+        assert(near(p.x, .4f) && near(p.y, 1.35f) && near(p.z, .2f));
+    }
+    // The limit is a normalized distance, not a limit on the raw coefficient.
+    for (const auto& candidate : std::array<std::array<float, 4>, 3>{{
+            {{0, 1, 0, 8}}, {{0, 2, 0, 16}}, {{0, -2, 0, -16}},
+        }}) {
+        assert(NormalizeKinectFloor(candidate[0], candidate[1], candidate[2], candidate[3], plane));
+        assert(near(plane[1], 1.f) && near(plane[3], 8.f));
+        const auto basis = KinectFloorBasis::FromPlane(candidate.data());
+        assert(basis.measured && near(basis.distance, 8.f));
+    }
+}
+
 void storage_must_cover_the_last_padded_depth_row() {
     constexpr int widthBytes = 640, pitch = 656;
     constexpr int size = pitch * 239 + widthBytes;
@@ -285,6 +316,7 @@ void depth_preview_matches_old_palette_for_every_raw_value() {
 
 int main() {
     measured_plane_is_upward_and_scale_independent();
+    corrupt_floor_distance_preserves_the_last_valid_plane();
     storage_must_cover_the_last_padded_depth_row();
     measured_side_tilt_is_not_camera_pitch();
     floor_basis_preserves_lengths_and_height_under_pitch_roll_and_mirror();

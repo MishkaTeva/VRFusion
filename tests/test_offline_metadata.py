@@ -24,6 +24,17 @@ class LegacyControlCenterTests(unittest.TestCase):
         self.ui = control.VRFusionControlCenter.__new__(control.VRFusionControlCenter)
         self.ui.connection_type = "WI-FI"
         self.ui.is_connected = True
+        self.ui.root = Mock()
+        self.ui.log = Mock()
+        self.ui.btn_start_vr = Mock()
+        self.ui.btn_stop_vr = Mock()
+        self.ui.polling_active = True
+        self.ui.start_process = None
+        self.ui._start_stop_requested = False
+        self.ui.stop_result = None
+        self.ui.serial = "fixture-usb"
+        self.ui.adb_target = self.ui.serial
+        self.ui.adb_wifi_host = None
 
     def test_driver_timeout_clears_radar_and_direct_imu(self):
         with patch.object(control.time, "monotonic", return_value=42):
@@ -85,6 +96,97 @@ class LegacyControlCenterTests(unittest.TestCase):
         env = start.call_args.kwargs["env"]
         self.assertEqual(env["VRFUSION_ADB_SERIAL"], "192.0.2.15:5555")
         self.assertEqual(env["VRFUSION_PHONE_IP"], "192.0.2.15")
+
+    def test_duplicate_start_retains_exact_owner_until_terminal_and_reenables(self):
+        first = Mock()
+        first.poll.side_effect = [None, 42]
+        second = Mock()
+        with patch.object(control.subprocess, "Popen", side_effect=[first, second]) as start:
+            self.ui.action_start_vr()
+            self.ui.action_start_vr()
+            start.assert_called_once()
+            self.assertIs(self.ui.start_process, first)
+            self.ui.btn_start_vr.config.assert_called_with(state=control.tk.DISABLED)
+            self.ui.btn_stop_vr.config.assert_called_with(state=control.tk.NORMAL)
+            first_callback = self.ui.root.after.call_args.args[1]
+            first_callback()  # Still alive, same request is retained.
+            self.assertIs(self.ui.start_process, first)
+            self.ui.action_start_vr()
+            start.assert_called_once()
+            self.ui.root.after.call_args.args[1]()  # Exact process exits 42.
+            self.assertIsNone(self.ui.start_process)
+            self.assertIn("код 42", self.ui.log.call_args.args[0])
+            self.ui.btn_start_vr.config.assert_called_with(state=control.tk.NORMAL)
+            self.ui.action_start_vr()
+            self.assertIs(self.ui.start_process, second)
+            self.assertEqual(start.call_count, 2)
+            first_callback()  # Old callback cannot touch the replacement.
+            self.assertIs(self.ui.start_process, second)
+            second.poll.assert_not_called()
+            self.assertIn("Запрошен запуск", self.ui.log.call_args.args[0])
+
+    def test_zero_exit_is_neutral_and_spawn_failure_allows_retry(self):
+        proc = Mock()
+        proc.poll.return_value = 0
+        with patch.object(control.subprocess, "Popen", side_effect=[OSError("fixture"), proc]) as start:
+            self.ui.action_start_vr()
+            self.assertIsNone(self.ui.start_process)
+            self.assertIn("Не удалось запустить", self.ui.log.call_args.args[0])
+            self.ui.action_start_vr()
+            self.assertEqual(start.call_count, 2)
+            self.ui.root.after.call_args.args[1]()
+            self.assertIsNone(self.ui.start_process)
+            self.assertIn("Активный поток не подтверждён", self.ui.log.call_args.args[0])
+            self.ui.btn_start_vr.config.assert_called_with(state=control.tk.NORMAL)
+
+    def test_stop_race_retains_start_owner_and_owns_terminal_message(self):
+        proc = Mock()
+        proc.poll.side_effect = [None, 0]
+        idle = Mock(returncode=0, stdout="VRFUSION_STOP status=idle\n")
+        stopped = Mock(returncode=0, stdout="VRFUSION_STOP status=stopped\n")
+        with patch.object(control.subprocess, "Popen", return_value=proc) as start, \
+                patch.object(control.subprocess, "run", side_effect=[idle, stopped]) as stop, \
+                patch.object(control.threading, "Thread", side_effect=lambda *, target, daemon: Mock(start=target)), \
+                patch.object(control.time, "sleep"):
+            self.ui.action_start_vr()
+            self.ui.action_start_vr()  # Must not discard the pending owner.
+            start_callback = self.ui.root.after.call_args.args[1]
+            self.ui.action_stop_vr()  # Idle is retried while exact owner is alive.
+            start.assert_called_once()
+            self.assertEqual(stop.call_count, 2)
+            self.assertIs(self.ui.start_process, proc)
+            self.ui.btn_start_vr.config.assert_called_with(state=control.tk.DISABLED)
+            self.ui.btn_stop_vr.config.assert_called_with(state=control.tk.DISABLED)
+            stop_callback = self.ui.root.after.call_args.args[1]
+            stop_callback()
+            self.assertIsNone(self.ui.stop_result)
+            self.assertEqual(self.ui.log.call_args.args[0], "Поток остановлен. SteamVR не закрывался.")
+            self.ui.btn_start_vr.config.assert_called_with(state=control.tk.DISABLED)
+            # Start exits after the confirmed stop: no contradictory neutral log.
+            start_callback()
+            self.assertIsNone(self.ui.start_process)
+            self.ui.btn_start_vr.config.assert_called_with(state=control.tk.NORMAL)
+            self.assertEqual(self.ui.log.call_args.args[0], "Поток остановлен. SteamVR не закрывался.")
+            stop_callback()  # Stale stop callback is harmless as well.
+            self.assertIsNone(self.ui.stop_result)
+
+    def test_stop_worker_spawn_failure_preserves_pending_start_and_retry(self):
+        proc = Mock()
+        proc.poll.return_value = 3
+        with patch.object(control.subprocess, "Popen", return_value=proc), \
+                patch.object(control.threading, "Thread", return_value=Mock(start=Mock(side_effect=RuntimeError("fixture")))):
+            self.ui.action_start_vr()
+            start_callback = self.ui.root.after.call_args.args[1]
+            self.ui.action_stop_vr()
+            self.assertIsNone(self.ui.stop_result)
+            self.assertIs(self.ui.start_process, proc)
+            self.assertFalse(self.ui._start_stop_requested)
+            self.ui.btn_start_vr.config.assert_called_with(state=control.tk.DISABLED)
+            self.ui.btn_stop_vr.config.assert_called_with(state=control.tk.NORMAL)
+            self.assertIn("Не удалось запустить остановку", self.ui.log.call_args.args[0])
+            start_callback()
+            self.assertIn("код 3", self.ui.log.call_args.args[0])
+            self.ui.btn_start_vr.config.assert_called_with(state=control.tk.NORMAL)
 
     def test_legacy_microphone_button_is_disabled_and_state_is_unknown(self):
         # Check the real widget construction without creating a Tk window.

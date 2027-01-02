@@ -106,8 +106,10 @@ public final class CompanionActivity extends Activity {
                     action==MotionEvent.ACTION_MOVE?CompanionTouchGesture.Action.MOVE:CompanionTouchGesture.Action.END;
             // Only a one-finger event can have a meaningful pointer ID/position.
             int id=count==1?event.getPointerId(0):-1;
-            double x=count==1?Math.max(0,Math.min(1,event.getX()/Math.max(1,getWidth()))):0;
-            double y=count==1?Math.max(0,Math.min(1,event.getY()/Math.max(1,getHeight()))):0;
+            // Reject outside-pad MOVE instead of pinning it to an active
+            // border. Returning inside cannot re-arm this old gesture.
+            double x=count==1?CompanionTouchGesture.normalized(event.getX(),getWidth()):0;
+            double y=count==1?CompanionTouchGesture.normalized(event.getY(),getHeight()):0;
             gesture.event(kind,eligible,count,id,x,y,event.getDownTime(),event.getEventTime(),android.os.SystemClock.uptimeMillis());
             CompanionTransport.touch(owner,gesture.x(),gesture.y(),gesture.active());invalidate();return true;
         }
