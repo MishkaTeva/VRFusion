@@ -1144,18 +1144,25 @@ class VRFusionControlCenter:
         self.kinect_tracking = False
         self.radar_sample = None
         fields = {}
+        duplicates = set()
         if self.driver_connected:
             for item in stat_str[5:].strip().split(";"):
                 key, sep, value = item.partition("=")
                 if sep:
-                    fields[key.strip().upper()] = value.strip()
+                    key = key.strip().upper()
+                    if key in fields:
+                        duplicates.add(key)
+                    fields[key] = value.strip()
 
+        # No age is not a zero-age sample. Older or ambiguous replies cannot
+        # establish a direct IMU link, but independently detected ADB survives.
         try:
-            imu_age = int(fields.get("IMU_AGE", "0"))
-        except ValueError:
+            imu_age = int(fields["IMU_AGE"])
+        except (KeyError, ValueError):
             imu_age = 2000
-        self.imu_alive = fields.get("IMU_ALIVE") == "1" and 0 <= imu_age < 2000
-        if self.imu_alive:
+        self.imu_alive = (fields.get("IMU_ALIVE") == "1" and 0 <= imu_age < 2000
+                          and not duplicates.intersection(("IMU_ALIVE", "IMU_AGE")))
+        if self.imu_alive and not duplicates.intersection(("YAW", "PITCH", "ROLL")):
             try:
                 angles = tuple(float(fields[key]) for key in ("YAW", "PITCH", "ROLL"))
                 if all(math.isfinite(angle) for angle in angles):
@@ -1169,7 +1176,8 @@ class VRFusionControlCenter:
         try:
             age = int(fields["OBS_AGE"])
             distance = float(fields["OBS"])
-            if 0 <= age < 1000 and 0 <= distance <= 99:
+            if (0 <= age < 1000 and 0 <= distance <= 99
+                    and not duplicates.intersection(("OBS", "OBS_AGE"))):
                 self.radar_sample = (distance, time.monotonic() + (1000 - age) / 1000)
         except (KeyError, ValueError):
             # Older drivers and incomplete replies do not prove a clear radar.

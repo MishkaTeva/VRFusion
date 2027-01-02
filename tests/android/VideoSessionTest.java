@@ -817,6 +817,27 @@ public final class VideoSessionTest {
                 && VideoSession.readIdleRemaining(11000L,1000L)==0L
                 && VideoSession.readIdleRemaining(11001L,1000L)==0L
                 && VideoSession.readIdleRemaining(11001L,11000L)==9999L, "monotonic idle budget");
+        for (long elapsed : new long[]{9999, 10000, 10001}) {
+            VideoSession.ReadIdle idle = new VideoSession.ReadIdle(1000);
+            check(idle.waitRemaining(10999) == 1, "one millisecond left to select");
+            boolean accepted = idle.onRead(12, 1000 + elapsed);
+            check(accepted == (elapsed < 10000), "positive read after wait at " + elapsed);
+            check(idle.waitRemaining(1000 + elapsed) == (accepted ? 10000 : 0),
+                    "only timely bytes renew the idle deadline");
+        }
+        VideoSession.ReadIdle pending = new VideoSession.ReadIdle(1000);
+        check(pending.waitRemaining(2000) == 9000 && pending.onRead(0, 9000)
+                && pending.waitRemaining(10999) == 1, "empty reread preserves the deadline");
+        check(!pending.onRead(0, 11000), "empty reread at deadline");
+        VideoSession.ReadIdle spurious = new VideoSession.ReadIdle(1000);
+        check(spurious.waitRemaining(2000) == 9000 && spurious.onRead(0, 10999)
+                && !spurious.onRead(1, 11000),
+                "first read after spurious wake still belongs to original wait");
+        VideoSession.ReadIdle next = new VideoSession.ReadIdle(11000);
+        check(next.waitRemaining(11000) == 10000 && next.onRead(1, 11001),
+                "new peer has its own budget");
+        check(next.onRead(1, 22000) && next.waitRemaining(22001) == 9999,
+                "immediately available bytes after decoder backpressure need no network wait");
         check(VideoSession.outputPollMillis(120f) == 2, "120 Hz poll budget");
         check(VideoSession.outputPollMillis(60f) == 4, "60 Hz poll budget");
         check(VideoSession.outputPollMillis(90f) == 2, "90 Hz poll budget");

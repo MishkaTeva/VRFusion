@@ -297,7 +297,70 @@ static void SocketOptionRevalidation(){
  }
  std::cout<<"Native TCP socket-option deadline and ownership PASS\n";
 }
+// Exercise the real connect decision before WSAStartup, with a synthetic
+// descriptor, socket operations and monotonic clock. Times in microseconds.
+static void ConnectDeadlines(){
+ enum Mode { Direct, Pending, Refused, SelectError, NoReady, OptionError, PeerError, ExceptionSet, SetupError };
+ const char* deadline="connect timed out/failed stage=deadline WSA=10060";
+ unsigned failures=0;
+ const auto check=[&](Mode mode,int beginUs,int readyUs,int verifiedUs,int finishUs,
+                      int expectedWaitUs,const char* expectedError){
+  int us=0,error=0,waitUs=-1,attempts=0;
+  std::string failure;
+  try{
+   ConnectTcp(SOCKET{42},[&]{return Clock::time_point{}+std::chrono::microseconds(us);},
+    [&]{
+     us=beginUs;
+     if(mode==Direct||mode==SetupError)return 0;
+     error=mode==Refused?WSAECONNREFUSED:WSAEWOULDBLOCK;return SOCKET_ERROR;
+    },
+    [&](fd_set* wr,fd_set* er,timeval* tv){
+     ++attempts;us=readyUs;
+     waitUs=static_cast<int>(tv->tv_sec*1000000+tv->tv_usec);
+     if(mode==SelectError){error=WSAENOTSOCK;return SOCKET_ERROR;}
+     if(mode==NoReady)return 0;
+     if(mode==ExceptionSet)FD_ZERO(wr);else FD_ZERO(er);
+     return 1;
+    },
+    [&](int& value){
+     us=verifiedUs;
+     if(mode==OptionError){error=WSAEINVAL;return SOCKET_ERROR;}
+     value=mode==PeerError?WSAECONNREFUSED:0;return 0;
+    },
+    [&]{us=finishUs;if(mode==SetupError)throw std::runtime_error("blocking socket");},
+    [&]{return error;});
+  }catch(const std::runtime_error& e){failure=e.what();}
+  if(failure!=expectedError||waitUs!=expectedWaitUs||attempts!=(expectedWaitUs<0?0:1)){
+   ++failures;std::cerr<<"connect mode="<<mode<<" times="<<beginUs<<"/"<<readyUs<<"/"<<verifiedUs<<"/"<<finishUs
+    <<" wait="<<waitUs<<" error="<<failure<<"\n";
+  }
+ };
+ for(int end:{1999000,2000000,2001000}){
+  const char* expected=end<2000000?"":deadline;
+  check(Direct,end,0,0,end,-1,expected);
+  check(Pending,1500000,end,end,end,500000,expected);
+  check(Pending,0,1800000,end,end,2000000,expected);
+  check(Pending,1,1900000,1998000,end,1999999,expected);
+ }
+ check(Pending,2000000,2000000,2000000,2000000,-1,deadline);
+ check(Pending,2001000,2001000,2001000,2001000,-1,deadline);
+ check(Pending,1999999,1999999,1999999,1999999,1,"");
+ check(Pending,-1,0,0,0,-1,deadline);
+ check(Pending,900,899,1000,1000,1999100,deadline);
+ check(Pending,0,900,899,1000,2000000,deadline);
+ check(Direct,900,0,0,899,-1,deadline);
+ check(Refused,2001000,0,0,0,-1,"connect timed out/failed stage=connect WSA=10061");
+ check(SelectError,0,2001000,0,0,2000000,"connect timed out/failed stage=select WSA=10038");
+ check(NoReady,0,1,0,0,2000000,deadline);
+ check(OptionError,0,1,2001000,0,2000000,"connect timed out/failed stage=getsockopt WSA=10022");
+ check(PeerError,0,1,2001000,0,2000000,"connect timed out/failed stage=SO_ERROR WSA=10061");
+ check(ExceptionSet,0,1,1,0,2000000,"connect timed out/failed stage=SO_ERROR WSA=0");
+ check(SetupError,0,0,0,2001000,-1,"blocking socket");
+ require(!failures,"native TCP connect deadline or error changed");
+ std::cout<<"Native TCP connect absolute deadline and Winsock errors PASS\n";
+}
 int main(int argc,char** argv){try{
+ ConnectDeadlines();
  FinalWriteCompletion();
  SocketOptionRevalidation();
  if(argc==2&&std::string(argv[1])=="--deadline-only")return 0;

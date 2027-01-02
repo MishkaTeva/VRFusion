@@ -194,7 +194,7 @@ VRFusion объединяет смартфон в VR-очках, SteamVR и оп
 ```text
 Windows PC                                      Android phone
 SteamVR compositor                              VRFusion app
-  │  2160 × 1080 SBS                               │
+  │  2160 × 1080 SBS                                │
   ├─ D3D11 shared textures ─┐                       │
   └─ versioned RGBA pipe ──┴─ NVENC ── TCP 6004 ─► MediaCodec
 OpenVR driver ◄────────────────────── UDP 9550 ─── IMU
@@ -349,7 +349,6 @@ tools/diagnostics/   Offline diagnostic tools
 tools/vrchat/        Explicit VRChat calibration aids
 tests/               Unit, contract and fixture tests
 docs/                Diagnostics and offline previews
-legacy/              Historical prototypes (not the current runtime)
 sdk/                 Bundled Android SDK dependency files
 platform-tools/      Android platform-tool dependencies
 build/               Local build output (ignored; created as needed)
@@ -360,9 +359,9 @@ build_driver.ps1     Driver build/installation entry point
 Start_VR_Session.ps1 Session coordinator
 ```
 
-[Legacy projects](legacy/README.md) are kept separately in `legacy/AndroidApp/`, `legacy/PCServer/` and `legacy/server_src/`. They are not the current APK, driver or launcher build entry points. The standalone legacy monitor must not run alongside a normal VRFusion session. The older Python Control Center remains a fallback; the Rust application is the primary UI. Root launch scripts, settings helpers and matching runtime binaries retain their established paths for portable releases. Local settings, caches and temporary artifacts are ignored; keep them out of source commits.
+Historical prototypes have been removed from the current tree; their sources remain in Git history. The Python Control Center remains a fallback; the Rust application is the primary UI. Root launch scripts, settings helpers and matching runtime binaries retain their established paths for portable releases. Local settings, caches and temporary artifacts are ignored; keep them out of source commits.
 
-[Устаревшие проекты](legacy/README.md) вынесены отдельно: `legacy/AndroidApp/`, `legacy/PCServer/` и `legacy/server_src/`. Они не являются актуальными точками сборки APK, драйвера или запуска. Отдельный старый монитор нельзя запускать одновременно с обычной сессией VRFusion. Python-панель сохранена как резервная, основная панель написана на Rust. Корневые скрипты и вспомогательные модули сохраняют привычные пути для переносимых релизов. Локальные настройки, кэши и временные артефакты исключены из Git.
+Исторические прототипы удалены из актуального дерева; их исходники сохранены в истории Git. Python-панель остаётся резервной, основная панель написана на Rust. Корневые скрипты, вспомогательные модули и соответствующие исполняемые файлы сохраняют привычные пути для переносимых релизов. Локальные настройки, кэши и временные артефакты исключены из Git.
 
 ## License / Лицензия
 

@@ -18,6 +18,7 @@ pub(crate) struct Route { pub(crate) serial: String, pub(crate) revision: u64 }
 #[derive(Clone, PartialEq, Eq, Debug)]
 enum Phase { Opening, Pin(String), Pairing, Paired, Connecting, Authenticated, Visible, Ended, Passed, Failed, Cancelled, Unavailable, TimedOut }
 const TOTAL_BUDGET:Duration=Duration::from_secs(88);
+const REPAINT_INTERVAL:Duration=Duration::from_millis(250);
 fn scope_fault(cancel:&adb_client::Cancel,deadline:Instant,now:Instant)->Option<Phase>{
     if cancel.canceled(){Some(Phase::Cancelled)}else if now>=deadline{Some(Phase::TimedOut)}else{None}
 }
@@ -25,6 +26,18 @@ fn scope_fault(cancel:&adb_client::Cancel,deadline:Instant,now:Instant)->Option<
 enum Gesture { Pair, Open }
 impl Phase {
     fn terminal(&self)->bool{matches!(self,Self::Ended|Self::Passed|Self::Failed|Self::Unavailable|Self::Cancelled|Self::TimedOut)}
+    fn step(&self,en:bool)->Option<(u8,u8,&'static str)>{
+        match self {
+            Self::Opening=>Some((1,7,if en{"Checking USB & READY"}else{"Проверка USB и READY"})),
+            Self::Pin(_)=>Some((2,7,if en{"Confirm PIN on phone"}else{"Подтвердите отпечаток"})),
+            Self::Pairing=>Some((3,7,if en{"Pairing handshake"}else{"Сопряжение"})),
+            Self::Paired=>Some((4,7,if en{"Confirm video on phone"}else{"Подтвердите видео"})),
+            Self::Connecting=>Some((5,7,if en{"TLS handshake"}else{"Соединение TLS"})),
+            Self::Authenticated=>Some((6,7,if en{"Awaiting visible frame"}else{"Ожидание кадра"})),
+            Self::Visible=>Some((7,7,if en{"Visible frame received"}else{"Кадр подтверждён"})),
+            Self::Ended|Self::Passed|Self::Failed|Self::Unavailable|Self::Cancelled|Self::TimedOut=>None,
+        }
+    }
     fn gesture(&mut self, gesture: Gesture) -> Option<&'static [u8]> {
         match (&*self, gesture) {
             (Self::Pin(_), Gesture::Pair) => { *self = Self::Pairing; Some(b"H2_PAIR\n") }
@@ -186,7 +199,19 @@ impl Preview {
             let _ = event_tx.send(result);
         });
     }
+    #[cfg(test)]
     fn gesture(&mut self,gesture:Gesture){self.gesture_at(gesture,Instant::now());}
+    fn active_budget(&self,route:Option<&Route>,now:Instant)->Option<(Duration,f32)>{
+        let w=self.work.as_ref()?;
+        if Some(&w.route)!=route || w.cancel.canceled() || self.phase.terminal() || now>=w.deadline { return None; }
+        let remaining=w.deadline.saturating_duration_since(now).min(TOTAL_BUDGET);
+        let fraction=(remaining.as_secs_f32()/TOTAL_BUDGET.as_secs_f32()).clamp(0.0,1.0);
+        Some((remaining,fraction))
+    }
+    fn remaining_secs_ceil(remaining:Duration,cap:u64)->u64{
+        if remaining.is_zero(){0}
+        else{remaining.as_secs().saturating_add(u64::from(remaining.subsec_nanos()>0)).min(cap)}
+    }
     fn gesture_at(&mut self,gesture:Gesture,now:Instant){
         if let Some(w)=&self.work {
             if !w.cancel.canceled()&&now>=w.deadline{w.cancel.cancel();self.phase=Phase::TimedOut;return;}
@@ -194,24 +219,61 @@ impl Preview {
         }
     }
     pub(crate) fn ui(&mut self, ui: &mut egui::Ui, en: bool, root: &Path, route: Option<Route>) {
+        self.ui_at(ui,en,root,route,Instant::now());
+    }
+    fn ui_at(&mut self, ui: &mut egui::Ui, en: bool, root: &Path, route: Option<Route>, now: Instant) {
         let route=route.filter(|_|ui.is_enabled()&&ui.ctx().input(|i|i.focused));
-        self.reconcile(route.as_ref());
+        self.reconcile_at(route.as_ref(),now);
         ui.label(if en { "Protected USB video preview (experimental)" } else { "Защищённый USB-тест видео (эксперимент)" });
         ui.label(if en { "Requires an already READY native producer, one authorized USB phone and stopped phone tracking. H.264 SDR, 1440×720, 60 FPS, up to 25 s. No SteamVR startup or normal streaming fallback." }
             else { "Нужны уже готовый нативный источник READY, один авторизованный USB-телефон и остановленный трекинг. H.264 SDR, 1440×720, 60 FPS, до 25 с. SteamVR не запускается, обычный стрим не включается." });
         if ui.add_enabled(!self.busy() && route.is_some(), egui::Button::new(if en {"Start protected test"} else {"Начать защищённый тест"})).clicked() {
-            if let Some(route) = route { self.start(root, route); }
+            if let Some(route) = route.clone() { self.start(root, route); }
+        }
+        if let Some((remaining,fraction))=self.active_budget(route.as_ref(),now){
+            let total_secs=TOTAL_BUDGET.as_secs();
+            let secs_left=Self::remaining_secs_ceil(remaining,total_secs);
+            if let Some((step,total_steps,label))=self.phase.step(en){
+                ui.horizontal_wrapped(|ui|{
+                    ui.small(if en{format!("Step {step}/{total_steps} · {label}")}else{format!("Шаг {step}/{total_steps} · {label}")});
+                    let (rect,_)=ui.allocate_exact_size(egui::vec2(118.0,8.0),egui::Sense::hover());
+                    let p=ui.painter_at(rect);
+                    let gap=3.0_f32;
+                    let pill_w=(rect.width()-gap*(total_steps as f32-1.0))/total_steps as f32;
+                    for i in 1..=total_steps {
+                        let x=rect.left()+(i as f32-1.0)*(pill_w+gap);
+                        let pill=egui::Rect::from_min_size(egui::pos2(x,rect.top()+1.0),egui::vec2(pill_w,6.0));
+                        let fill=if i<step {
+                            egui::Color32::from_rgb(56,178,108)
+                        } else if i==step {
+                            egui::Color32::from_rgb(86,168,240)
+                        } else {
+                            egui::Color32::from_rgb(48,52,60)
+                        };
+                        p.rect_filled(pill,2.0,fill);
+                    }
+                });
+            }
+            ui.add(egui::ProgressBar::new(fraction).text(if en{
+                format!("Budget left: {secs_left}/{total_secs} s")
+            }else{
+                format!("Осталось: {secs_left}/{total_secs} с")
+            }));
+            ui.small(if en{"Total test limit · no per-step timers"}else{"Общий лимит теста · без таймеров шагов"});
+            ui.ctx().request_repaint_after(REPAINT_INTERVAL.min(remaining));
+        } else if self.busy() {
+            ui.ctx().request_repaint_after(REPAINT_INTERVAL);
         }
         match self.phase.clone() {
             Phase::Pin(pin) => {
                 ui.label(if en {"Enter this public PC fingerprint on the phone and confirm local pairing."} else {"Введи этот публичный отпечаток ПК на телефоне и подтверди локальное сопряжение."});
                 ui.monospace(&pin);
                 if ui.button(if en {"Copy fingerprint"} else {"Скопировать отпечаток"}).clicked() { ui.ctx().copy_text(pin); }
-                if ui.button(if en {"Phone pairing confirmed"} else {"Сопряжение на телефоне подтверждено"}).clicked() { self.gesture(Gesture::Pair); }
+                if ui.button(if en {"Phone pairing confirmed"} else {"Сопряжение на телефоне подтверждено"}).clicked() { self.gesture_at(Gesture::Pair,now); }
             }
             Phase::Paired => {
                 ui.label(if en {"Now explicitly start protected video on the phone."} else {"Теперь явно запусти защищённое видео на телефоне."});
-                if ui.button(if en {"Phone video confirmed"} else {"Видео на телефоне подтверждено"}).clicked() { self.gesture(Gesture::Open); }
+                if ui.button(if en {"Phone video confirmed"} else {"Видео на телефоне подтверждено"}).clicked() { self.gesture_at(Gesture::Open,now); }
             }
             Phase::Opening => { ui.label(if en {"Checking selected USB and READY producer…"} else {"Проверяю выбранный USB и готовность источника…"}); }
             Phase::Pairing | Phase::Connecting => { ui.label(if en {"Waiting for authenticated handshake…"} else {"Ожидание защищённого соединения…"}); }
@@ -313,5 +375,166 @@ mod tests {
             "H2_ROUTE_V1 3 17 USB_1 usb:1-4.2 0043003a005c006100640062002e006500780065\n");
         assert!(route_line(&r,0,Path::new(r"C:\adb.exe")).is_none());
         assert!(route_line(&r,3,Path::new("adb.exe")).is_none());
+    }
+    #[test]
+    fn budget_countdown_steps_boundaries_ru_en_and_revoke() {
+        let pin = "a".repeat(64);
+        let steps = [
+            Phase::Opening,
+            Phase::Pin(pin.clone()),
+            Phase::Pairing,
+            Phase::Paired,
+            Phase::Connecting,
+            Phase::Authenticated,
+            Phase::Visible,
+        ];
+        for (idx, ph) in steps.iter().enumerate() {
+            for en in [false, true] {
+                let Some((s, total, label)) = ph.step(en) else { panic!("expected step for {ph:?}"); };
+                assert_eq!((s, total), (idx as u8 + 1, 7));
+                assert!(!label.is_empty());
+            }
+        }
+        for terminal in [Phase::Ended, Phase::Passed, Phase::Failed, Phase::Unavailable, Phase::Cancelled, Phase::TimedOut] {
+            assert!(terminal.step(true).is_none() && terminal.step(false).is_none());
+        }
+        assert_eq!(Preview::remaining_secs_ceil(Duration::ZERO, 88), 0);
+        assert_eq!(Preview::remaining_secs_ceil(Duration::from_nanos(1), 88), 1);
+        assert_eq!(Preview::remaining_secs_ceil(Duration::from_secs(88), 88), 88);
+        assert_eq!(Preview::remaining_secs_ceil(Duration::from_secs(120), 88), 88);
+
+        let start = Instant::now();
+        let deadline = start + TOTAL_BUDGET;
+        let route = Route { serial: "USB_1".into(), revision: 1 };
+        let other = Route { serial: "USB_1".into(), revision: 2 };
+        let done_fill = egui::Color32::from_rgb(56, 178, 108);
+        let cur_fill = egui::Color32::from_rgb(86, 168, 240);
+        let wait_fill = egui::Color32::from_rgb(48, 52, 60);
+        let inspect = |out: &egui::FullOutput| {
+            let mut texts = Vec::new();
+            let mut pills = (0usize, 0usize, 0usize);
+            for s in &out.shapes {
+                match &s.shape {
+                    egui::Shape::Text(t) => texts.push(t.galley.text().to_owned()),
+                    egui::Shape::Rect(r) if (r.rect.height() - 6.0).abs() < 0.1 => {
+                        if r.fill == done_fill { pills.0 += 1; }
+                        else if r.fill == cur_fill { pills.1 += 1; }
+                        else if r.fill == wait_fill { pills.2 += 1; }
+                    }
+                    _ => {}
+                }
+            }
+            let delay = out.viewport_output.get(&egui::ViewportId::ROOT).map(|v| v.repaint_delay).unwrap_or(Duration::MAX);
+            (texts.join("\n"), pills, delay)
+        };
+        let render = |ctx: &egui::Context, p: &mut Preview, en: bool, r: Option<Route>, now: Instant| {
+            let input = egui::RawInput {
+                focused: true,
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(300.0, 620.0))),
+                ..Default::default()
+            };
+            let _ = ctx.run(input.clone(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    p.ui_at(ui, en, Path::new("synthetic-not-used"), r.clone(), now);
+                });
+            });
+            ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    p.ui_at(ui, en, Path::new("synthetic-not-used"), r.clone(), now);
+                });
+            })
+        };
+
+        let cancel = Arc::new(adb_client::Cancel::default());
+        let (tx, events) = mpsc::channel();
+        let (commands, _rx) = mpsc::channel();
+        let mut p = Preview {
+            work: Some(Work { route: route.clone(), cancel: cancel.clone(), commands, events, deadline }),
+            phase: Phase::Opening,
+            epoch: 1,
+            result_route: Some(route.clone()),
+        };
+        let ctx = egui::Context::default();
+        // Start boundary (88/88 s, step 1/7) in RU and EN on narrow 300px viewport.
+        assert_eq!(p.active_budget(Some(&route), start), Some((TOTAL_BUDGET, 1.0)));
+        for en in [false, true] {
+            let out = render(&ctx, &mut p, en, Some(route.clone()), start);
+            let (txt, pills, delay) = inspect(&out);
+            assert_eq!(pills, (0, 1, 6), "en={en}");
+            assert!(delay > Duration::ZERO && delay <= REPAINT_INTERVAL, "en={en} delay={delay:?}");
+            if en {
+                assert!(txt.contains("Step 1/7"), "txt={txt}");
+                assert!(txt.contains("Budget left: 88/88 s"), "txt={txt}");
+                assert!(txt.contains("no per-step timers"), "txt={txt}");
+            } else {
+                assert!(txt.contains("Шаг 1/7"), "txt={txt}");
+                assert!(txt.contains("Осталось: 88/88 с"), "txt={txt}");
+                assert!(txt.contains("без таймеров шагов"), "txt={txt}");
+            }
+        }
+        // Midpoint (44/88 s, step 2/7 with live PIN).
+        let mid = start + Duration::from_secs(44);
+        tx.send(Phase::Pin(pin.clone())).unwrap();
+        assert_eq!(p.active_budget(Some(&route), mid), Some((Duration::from_secs(44), 0.5)));
+        for en in [false, true] {
+            let out = render(&ctx, &mut p, en, Some(route.clone()), mid);
+            let (txt, pills, delay) = inspect(&out);
+            assert_eq!(pills, (1, 1, 5), "en={en}");
+            assert!(txt.contains(&pin), "en={en}");
+            assert!(delay > Duration::ZERO && delay <= REPAINT_INTERVAL, "en={en} delay={delay:?}");
+            assert!(txt.contains(if en { "Step 2/7" } else { "Шаг 2/7" }), "txt={txt}");
+            assert!(txt.contains(if en { "Budget left: 44/88 s" } else { "Осталось: 44/88 с" }), "txt={txt}");
+        }
+        // Exact boundary 1 ns before deadline (still active, displays 1/88 s, never 0/88 s).
+        let almost = deadline - Duration::from_nanos(1);
+        tx.send(Phase::Visible).unwrap();
+        p.reconcile_at(Some(&route), almost);
+        let (rem, frac) = p.active_budget(Some(&route), almost).expect("active at deadline-1ns");
+        assert_eq!(rem, Duration::from_nanos(1));
+        assert!(frac > 0.0 && frac < 0.001);
+        let out = render(&ctx, &mut p, true, Some(route.clone()), almost);
+        let (txt, pills, delay) = inspect(&out);
+        assert_eq!(pills, (6, 1, 0));
+        assert!(txt.contains("Step 7/7") && txt.contains("Budget left: 1/88 s"), "txt={txt}");
+        assert!(delay <= REPAINT_INTERVAL, "delay={delay:?}");
+
+        // Exact deadline retires phase, hides countdown, step strip and any stale PIN.
+        tx.send(Phase::Pin(pin.clone())).unwrap();
+        let out = render(&ctx, &mut p, true, Some(route.clone()), deadline);
+        let (txt, pills, _) = inspect(&out);
+        assert_eq!(p.phase, Phase::TimedOut);
+        assert!(cancel.canceled());
+        assert_eq!(p.active_budget(Some(&route), deadline), None);
+        assert_eq!(pills, (0, 0, 0));
+        assert!(!txt.contains(&pin) && !txt.contains("Step ") && !txt.contains("Budget left"), "txt={txt}");
+
+        // After worker exits, no unnecessary repaint is requested.
+        drop(tx);
+        p.reconcile_at(Some(&route), deadline);
+        assert!(!p.busy());
+        let idle_ctx = egui::Context::default();
+        let _ = render(&idle_ctx, &mut p, true, Some(route.clone()), deadline);
+        let out = render(&idle_ctx, &mut p, true, Some(route.clone()), deadline);
+        let (_, pills, delay) = inspect(&out);
+        assert_eq!(pills, (0, 0, 0));
+        assert_eq!(delay, Duration::MAX, "delay={delay:?}");
+
+        // Route revocation retires pending PIN and hides countdown/steps immediately.
+        let cancel2 = Arc::new(adb_client::Cancel::default());
+        let (tx2, events2) = mpsc::channel();
+        let (cmd2, _rx2) = mpsc::channel();
+        let pin2 = "b".repeat(64);
+        let mut p2 = Preview {
+            work: Some(Work { route: route.clone(), cancel: cancel2.clone(), commands: cmd2, events: events2, deadline }),
+            phase: Phase::Pin(pin2.clone()),
+            epoch: 2,
+            result_route: Some(route),
+        };
+        let out = render(&ctx, &mut p2, true, Some(other), start);
+        let (txt, pills, _) = inspect(&out);
+        assert!(cancel2.canceled() && p2.phase == Phase::Cancelled);
+        assert_eq!(pills, (0, 0, 0));
+        assert!(!txt.contains(&pin2) && !txt.contains("Step ") && !txt.contains("Budget left"), "txt={txt}");
+        drop(tx2);
     }
 }

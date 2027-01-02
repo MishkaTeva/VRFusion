@@ -3,7 +3,7 @@ from pathlib import Path
 import socket
 import sys
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools" / "diagnostics"))
@@ -36,6 +36,47 @@ class WindowFlag(unittest.TestCase):
                           window().replace("mHaveFrame=true", "mHaveFrame=true mHaveFrame=false")):
             with self.assertRaises(direct.ProbeError):
                 p.screen_keep_flag(malformed)
+
+    def test_observe_rejects_replaced_app_after_window_dump(self):
+        for replacement in ("43", None):
+            with self.subTest(replacement=replacement):
+                session = Mock(pid="42")
+                session.current_pid.side_effect = ["42", replacement]
+                session.text.return_value = window("KEEP_SCREEN_ON")
+                with self.assertRaisesRegex(direct.ProbeError, "APP_OWNERSHIP_CHANGED"):
+                    p.observe(session)
+                self.assertEqual(session.current_pid.call_count, 2)
+        session = Mock(pid="42")
+        session.current_pid.side_effect = ["43"]
+        with self.assertRaisesRegex(direct.ProbeError, "APP_OWNERSHIP_CHANGED"):
+            p.observe(session)
+        session.text.assert_not_called()
+        session.current_pid.side_effect = ["42", "42"]
+        session.text.return_value = window("KEEP_SCREEN_ON")
+        self.assertTrue(p.observe(session))
+
+    def test_wait_flag_requires_timely_completed_observation(self):
+        session = Mock()
+        for finished, accepted in ((2.99, True), (3.0, True), (3.01, False)):
+            with self.subTest(finished=finished), patch.object(p, "observe", return_value=True) as observe, \
+                    patch.object(p.time, "monotonic", side_effect=[0, 0.1, finished]), \
+                    patch.object(p.time, "sleep") as sleep:
+                if accepted:
+                    self.assertTrue(p.wait_flag(session, True))
+                else:
+                    with self.assertRaisesRegex(direct.ProbeError, "WINDOW_FLAG_EXPECTATION_FAILED"):
+                        p.wait_flag(session, True)
+                observe.assert_called_once_with(session)
+                sleep.assert_not_called()
+
+    def test_wait_flag_retries_only_within_remaining_budget(self):
+        session = Mock()
+        with patch.object(p, "observe", side_effect=[True, False]) as observe, \
+                patch.object(p.time, "monotonic", side_effect=[0, 0.1, 2.95, 2.99, 3.0]), \
+                patch.object(p.time, "sleep") as sleep:
+            self.assertFalse(p.wait_flag(session, False))
+            self.assertEqual(observe.call_count, 2)
+            self.assertAlmostEqual(sleep.call_args.args[0], 0.05)
 
     def test_socket_peek_proves_not_eof_without_consuming(self):
         sock = Mock()

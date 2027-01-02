@@ -189,17 +189,49 @@ static std::runtime_error TransportFailure(const char* category,const char* stag
  return std::runtime_error(std::string(category)+" stage="+stage+" WSA="+std::to_string(error));
 }
 constexpr DWORD kNativeAuSendBudgetMs=500;
+template<class Now,class Begin,class Wait,class GetError,class Finish,class LastError>
+static void ConnectTcp(SOCKET s,Now clockNow,Begin begin,Wait wait,GetError getError,Finish finish,LastError lastError){
+ // A ready descriptor is not a new budget. Account for connect itself,
+ // SO_ERROR verification and socket setup before allowing the claim.
+ auto last=clockNow();
+ const auto deadline=last+std::chrono::seconds(2);
+ const auto checkTime=[&](Clock::time_point at){
+  if(at<last||at>=deadline)throw TransportFailure("connect timed out/failed","deadline",WSAETIMEDOUT);
+  last=at;
+ };
+ if(begin()!=0){
+  const int initial=lastError();if(initial!=WSAEWOULDBLOCK)throw TransportFailure("connect timed out/failed","connect",initial);
+  fd_set wr{},er{};FD_SET(s,&wr);FD_SET(s,&er);
+  checkTime(clockNow());
+  const auto us=std::chrono::duration_cast<std::chrono::microseconds>(deadline-last).count();
+  timeval tv{static_cast<long>(us/1000000),static_cast<long>(us%1000000)};
+  const int selected=wait(&wr,&er,&tv);
+  if(selected==SOCKET_ERROR)throw TransportFailure("connect timed out/failed","select",lastError());
+  if(selected==0)throw TransportFailure("connect timed out/failed","deadline",WSAETIMEDOUT);
+  // Keep the actual Winsock error when readiness reports a failed connect.
+  const auto readyAt=clockNow();
+  int err=0;if(getError(err)!=0)throw TransportFailure("connect timed out/failed","getsockopt",lastError());
+  if(err||!FD_ISSET(s,&wr)||FD_ISSET(s,&er))throw TransportFailure("connect timed out/failed","SO_ERROR",err);
+  checkTime(readyAt);
+ }
+ checkTime(clockNow());
+ finish();
+ checkTime(clockNow());
+}
 struct Sock {SOCKET s=INVALID_SOCKET;bool started=false;DWORD sendTimeoutMs=kNativeAuSendBudgetMs;~Sock(){if(s!=INVALID_SOCKET){shutdown(s,SD_BOTH);closesocket(s);}if(started)WSACleanup();}
  void connectTo(const Args& a){WSADATA w{};req(WSAStartup(MAKEWORD(2,2),&w)==0,"Winsock startup");started=true;SOCKADDR_IN addr{};addr.sin_family=AF_INET;addr.sin_port=htons(static_cast<u_short>(a.port));req(InetPtonW(AF_INET,a.host.c_str(),&addr.sin_addr)==1,"host must be numeric IPv4");
-  s=socket(AF_INET,SOCK_STREAM,IPPROTO_TCP);req(s!=INVALID_SOCKET,"create socket");u_long nonblock=1;req(ioctlsocket(s,FIONBIO,&nonblock)==0,"nonblocking socket");if(connect(s,reinterpret_cast<SOCKADDR*>(&addr),sizeof(addr))!=0){
-   const int initial=WSAGetLastError();if(initial!=WSAEWOULDBLOCK)throw TransportFailure("connect timed out/failed","connect",initial);
-   fd_set wr{},er{};FD_SET(s,&wr);FD_SET(s,&er);timeval tv{2,0};const int selected=select(0,nullptr,&wr,&er,&tv);
-   if(selected==SOCKET_ERROR)throw TransportFailure("connect timed out/failed","select",WSAGetLastError());
-   if(selected==0)throw TransportFailure("connect timed out/failed","deadline",WSAETIMEDOUT);
-   int err=0,len=sizeof(err);if(getsockopt(s,SOL_SOCKET,SO_ERROR,reinterpret_cast<char*>(&err),&len)!=0)throw TransportFailure("connect timed out/failed","getsockopt",WSAGetLastError());
-   if(err||!FD_ISSET(s,&wr)||FD_ISSET(s,&er))throw TransportFailure("connect timed out/failed","SO_ERROR",err);
-  }
-  nonblock=0;req(ioctlsocket(s,FIONBIO,&nonblock)==0,"blocking socket");BOOL noDelay=TRUE;req(setsockopt(s,SOL_SOCKET,SO_SNDTIMEO,reinterpret_cast<const char*>(&sendTimeoutMs),sizeof(sendTimeoutMs))==0,"TCP send timeout");req(setsockopt(s,IPPROTO_TCP,TCP_NODELAY,reinterpret_cast<const char*>(&noDelay),sizeof(noDelay))==0,"TCP_NODELAY"); }
+  s=socket(AF_INET,SOCK_STREAM,IPPROTO_TCP);req(s!=INVALID_SOCKET,"create socket");u_long nonblock=1;req(ioctlsocket(s,FIONBIO,&nonblock)==0,"nonblocking socket");
+  ConnectTcp(s,Clock::now,
+   [&]{return connect(s,reinterpret_cast<SOCKADDR*>(&addr),sizeof(addr));},
+   [](fd_set* wr,fd_set* er,timeval* tv){return select(0,nullptr,wr,er,tv);},
+   [&](int& err){int len=sizeof(err);return getsockopt(s,SOL_SOCKET,SO_ERROR,reinterpret_cast<char*>(&err),&len);},
+   [&]{
+    nonblock=0;req(ioctlsocket(s,FIONBIO,&nonblock)==0,"blocking socket");
+    BOOL noDelay=TRUE;
+    req(setsockopt(s,SOL_SOCKET,SO_SNDTIMEO,reinterpret_cast<const char*>(&sendTimeoutMs),sizeof(sendTimeoutMs))==0,"TCP send timeout");
+    req(setsockopt(s,IPPROTO_TCP,TCP_NODELAY,reinterpret_cast<const char*>(&noDelay),sizeof(noDelay))==0,"TCP_NODELAY");
+   },WSAGetLastError);
+ }
 };
 struct SlotIn{ComPtr<ID3D11Texture2D> texture;ComPtr<IDXGIKeyedMutex> key;ComPtr<ID3D11ShaderResourceView> sourceView;vrfusion_native::GpuHdrP010::Surface converted;NV_ENC_REGISTERED_PTR reg=nullptr;NV_ENC_INPUT_PTR mapped=nullptr;bool held=false,inFlight=false;LONG64 seq=0,epoch=0,qpc=0;
  std::unique_ptr<vrfusion_native::downscale::GpuAreaScaler> scaled;

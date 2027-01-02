@@ -324,6 +324,67 @@ class FakeDisplayPeer:
 @unittest.skipUnless(PWSH, "requires PowerShell")
 @unittest.skipUnless(PWSH, "PowerShell unavailable")
 class NativeStageChannel(unittest.TestCase):
+    def test_partial_epoch_abort_disarms_audio_without_native_retry(self):
+        # Exercise only the native exit decisions, with no launcher or audio process.
+        code = r"""
+$ErrorActionPreference='Stop'
+$errors=$null
+$ast=[System.Management.Automation.Language.Parser]::ParseFile($env:VRF_TEST_LAUNCHER,[ref]$null,[ref]$errors)
+if($errors.Count){throw 'launcher parse failed'}
+foreach($name in 'Test-TransientNativeNetworkError','Get-NativeRetryDelayMs'){
+    $fn=$ast.Find({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name},$true)
+    . ([scriptblock]::Create($fn.Extent.Text))
+}
+$start=$ast.Find({param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+    $n.Left.Extent.Text -eq '$transientNativeNetwork'},$true)
+$end=$start.Parent.Statements[-1]
+if($end.Left.Extent.Text -ne '$nativeFailed'){throw 'unexpected fallback block'}
+$exitPolicy=[scriptblock]::Create($ast.Extent.Text.Substring($start.Extent.StartOffset,
+    $end.Extent.EndOffset-$start.Extent.StartOffset))
+function Clear-CaptureClockUiReport($bridge){$events.Add('clear')}
+function Stop-PcAudioBridge($bridge){
+    if($bridge -ne 'owned' -or $audioRequested -or $phoneTrackingLease.AudioRequested){throw 'invalid audio stop'}
+    $events.Add('stop')
+}
+function Write-Warning($text){
+    if($text -like 'Native GPU *'){$events.Add('fallback')}
+}
+function CheckExit($nativeExitError,$disarm,$retry,$requested=$true){
+    $events=[Collections.Generic.List[string]]::new()
+    $audioCleanupRequested=$audioRequested=$requested
+    $phoneTrackingLease=@{AudioRequested=$requested}
+    $pcAudio=if($requested){'owned'}
+    $colorMode='h264';$ffmpegProcess=@{ExitCode=1}
+    $nativeFailed=$false;$nativeNetworkRetryCount=0
+    . $exitPolicy
+    $expected=if($disarm){'clear,stop,fallback'}else{'fallback'}
+    $live=$requested -and !$disarm
+    if(($events -join ',') -ne $expected -or $audioRequested -ne $live -or
+       $phoneTrackingLease.AudioRequested -ne $live -or [bool]$pcAudio -ne $live -or
+       $audioCleanupRequested -ne $requested){throw "audio policy failed: $nativeExitError"}
+    if(!$nativeFailed -or $fallbackName -ne 'FFmpeg' -or [bool]$nativeRetryClock -ne $retry -or
+       $nativeNetworkRetryCount -ne [int]$retry -or $nativeRetryDelayMs -ne (15000*[int]$retry)){
+        throw "retry policy failed: $nativeExitError"
+    }
+}
+$reason='epoch changed mid-TCP access unit; restart transport'
+$abort="GPU_NATIVE_FAILED: $reason"
+CheckExit $abort $true $false
+CheckExit $abort $false $false $false
+foreach($other in @($reason,"$abort extra",$abort.ToLowerInvariant(),"GPU_QA_FAILED: $reason",
+                    'GPU_NATIVE_FAILED: producer generation/epoch/status/heartbeat changed','GPU_NATIVE_FAILED: invalid codec AU')){
+    CheckExit $other $false $false
+}
+CheckExit 'GPU_NATIVE_FAILED: TCP send failed/timeout stage=send WSA=10060' $true $true
+CheckExit 'connect SO_ERROR' $true $true
+Write-Output 'PASS'
+"""
+        result = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-Command", code],
+                                env=dict(os.environ, VRF_TEST_LAUNCHER=str(LAUNCHER)),
+                                capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("PASS", result.stdout)
+
     def test_exact_native_adapter_failure_requires_complete_stderr_pair_and_exit(self):
         code = r"""
 $ErrorActionPreference='Stop'

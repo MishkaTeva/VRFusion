@@ -38,7 +38,7 @@ class LegacyControlCenterTests(unittest.TestCase):
 
     def test_driver_timeout_clears_radar_and_direct_imu(self):
         with patch.object(control.time, "monotonic", return_value=42):
-            self.assertTrue(self.ui._parse_stat("STAT:OBS=0.42;OBS_AGE=500;IMU_ALIVE=1;KINECT=1"))
+            self.assertTrue(self.ui._parse_stat("STAT:OBS=0.42;OBS_AGE=500;IMU_ALIVE=1;IMU_AGE=0;KINECT=1"))
             self.assertEqual(self.ui._current_obstacle_distance(), 0.42)
             self.assertFalse(self.ui._parse_stat(""))
             self.assertIsNone(self.ui._current_obstacle_distance())
@@ -57,6 +57,38 @@ class LegacyControlCenterTests(unittest.TestCase):
         self.ui._parse_stat("STAT:IMU_ALIVE=1;IMU_AGE=2000")
         self.assertFalse(self.ui.imu_alive)
         self.assertFalse(self.ui.is_connected)
+
+    def test_imu_age_must_be_explicit_and_unambiguous(self):
+        for age in ("", ";IMU_AGE=", ";IMU_AGE=-1", ";IMU_AGE=2000",
+                    ";IMU_AGE=500;IMU_AGE=0", ";IMU_AGE=0;IMU_ALIVE=1"):
+            with self.subTest(age=age):
+                self.ui.connection_type = "WI-FI"
+                self.ui.is_connected = True
+                self.ui._parse_stat("STAT:IMU_ALIVE=1;YAW=1;PITCH=2;ROLL=3" + age)
+                self.assertFalse(self.ui.imu_alive)
+                self.assertFalse(self.ui.is_connected)
+                self.assertEqual(self.ui._orientation_labels(), ("—", "—", "—"))
+        for age in (0, 1999):
+            with patch.object(control.time, "monotonic", return_value=33):
+                self.ui._parse_stat(f"STAT:IMU_ALIVE=1;IMU_AGE={age};YAW=1;PITCH=2;ROLL=3")
+                self.assertTrue(self.ui.imu_alive)
+                self.assertEqual(self.ui._orientation_labels(), ("+1.0°", "+2.0°", "+3.0°"))
+        for route in ("USB", "WI-FI (ADB)"):
+            self.ui.connection_type = route
+            self.ui.is_connected = True
+            self.ui._parse_stat("STAT:IMU_ALIVE=1;YAW=1;PITCH=2;ROLL=3")
+            self.assertFalse(self.ui.imu_alive)
+            self.assertTrue(self.ui.is_connected)
+            self.assertEqual(self.ui.connection_type, route)
+
+    def test_duplicate_angles_or_radar_fields_are_not_fresh_evidence(self):
+        with patch.object(control.time, "monotonic", return_value=33):
+            self.ui._parse_stat("STAT:IMU_ALIVE=1;IMU_AGE=0;YAW=1;YAW=2;PITCH=2;ROLL=3")
+            self.assertTrue(self.ui.imu_alive)
+            self.assertEqual(self.ui._orientation_labels(), ("—", "—", "—"))
+            for sample in ("OBS=1;OBS=99;OBS_AGE=0", "OBS=99;OBS_AGE=999;obs_age=0"):
+                self.ui._parse_stat("STAT:" + sample)
+                self.assertIsNone(self.ui._current_obstacle_distance())
 
     def test_orientation_expires_and_missing_sample_is_not_zero(self):
         with patch.object(control.time, "monotonic", return_value=33):

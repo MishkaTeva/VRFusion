@@ -35,11 +35,10 @@ class SenderSession {
     bool PartialFresh(int64_t now)const noexcept{
         return partial_.empty()||(partialAt_>=0&&now>=partialAt_&&now-partialAt_<250);
     }
-    bool Lease(){
-        if(retired_)return false;
-        const auto now=now_();
-        return PartialFresh(now)&&ack_.LeaseCurrent(binding_.get(),scope_,now);
+    bool LeaseAt(int64_t now){
+        return !retired_&&PartialFresh(now)&&ack_.LeaseCurrent(binding_.get(),scope_,now);
     }
+    bool Lease(){return !retired_&&LeaseAt(now_());}
     // A short write may have consumed bytes before revocation. Never send
     // another fragment or flush the remainder on that expired permission.
     ptrdiff_t WritePart(const uint8_t* p,size_t n){
@@ -77,12 +76,16 @@ class SenderSession {
             std::array<uint8_t,512> chunk{};const auto n=transport_.Poll(chunk.data(),chunk.size());
             // Even a no-data poll can cross the decoder or partial-line
             // deadline, or lose its owner while the transport is running.
-            if(n<0||static_cast<size_t>(n)>chunk.size()||!Lease())return Retire();
+            if(n<0||static_cast<size_t>(n)>chunk.size())return Retire();
+            // Every line starting in this block arrived before the owner
+            // probe, even if processing an earlier line also takes time.
+            const auto receivedAt=now_();
+            if(!LeaseAt(receivedAt))return Retire();
             if(!n)return true;
             for(ptrdiff_t i=0;i<n;++i){
                 const auto c=chunk[static_cast<size_t>(i)];
                 if(c!=10&&(c<32||c>126))return Retire();
-                if(partial_.empty())partialAt_=now_();
+                if(partial_.empty())partialAt_=receivedAt;
                 partial_.push_back(static_cast<char>(c));if(partial_.size()>wire::MaxLineBytes)return Retire();
                 if(c==10){
                     const auto record=wire::Parse(partial_,challenge_,scope_);

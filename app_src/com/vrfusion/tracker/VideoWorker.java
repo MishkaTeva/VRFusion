@@ -141,7 +141,7 @@ final class VideoWorker extends VideoSession {
                         Log.i(TAG, "Video stream connected, receiveBuffer=" + client.socket().getReceiveBufferSize());
                         if (!deliver(CONNECT)) return;
                         announced = true;
-                        long lastDataMs = SystemClock.elapsedRealtime();
+                        ReadIdle idle = new ReadIdle(SystemClock.elapsedRealtime());
                         long sampleFrom = System.nanoTime(), readNs = 0, handoffNs = 0;
                         long maxReadNs = 0, maxHandoffNs = 0, receivedBytes = 0;
                         int chunks = 0;
@@ -152,7 +152,7 @@ final class VideoWorker extends VideoSession {
                             int count = client.read(bytes);
                             if (count == 0) {
                                 long nowMs = SystemClock.elapsedRealtime();
-                                long remainingMs = readIdleRemaining(nowMs, lastDataMs);
+                                long remainingMs = idle.waitRemaining(nowMs);
                                 if (remainingMs <= 0L) {
                                     Log.w(TAG, "Video TCP read timeout; closing stalled peer");
                                     break;
@@ -160,26 +160,22 @@ final class VideoWorker extends VideoSession {
                                 int selected = selector.select(remainingMs);
                                 if (stopped() || Thread.currentThread().isInterrupted()) return;
                                 if (transport.retired) break;
-                                if (selected == 0) {
-                                    // A legal spurious selector wake is not a ten-second timeout.
-                                    // Re-read and recompute the monotonic deadline on the next turn.
-                                    continue;
+                                // A spurious wake leaves count at zero and the wait in progress.
+                                if (selected > 0) {
+                                    selector.selectedKeys().clear();
+                                    count = client.read(bytes);
                                 }
-                                selector.selectedKeys().clear();
-                                count = client.read(bytes);
                             }
                             long readFinished = System.nanoTime();
                             if (stopped()) return;
                             if (transport.retired || count < 0) break;
-                            if (count == 0) {
-                                if (readIdleRemaining(SystemClock.elapsedRealtime(), lastDataMs) == 0L) {
-                                    Log.w(TAG, "Video TCP read timeout; closing stalled peer");
-                                    break;
-                                }
-                                continue;
+                            long receivedMs = SystemClock.elapsedRealtime();
+                            if (!idle.onRead(count, receivedMs)) {
+                                Log.w(TAG, "Video TCP read timeout; closing stalled peer");
+                                break;
                             }
-                            lastDataMs = SystemClock.elapsedRealtime();
-                            lastPacketTime = lastDataMs;
+                            if (count == 0) continue;
+                            lastPacketTime = receivedMs;
                             if (!deliver(count)) return;
                             long handoffFinished = System.nanoTime();
                             long read = readFinished - readStarted, handoff = handoffFinished - readFinished;

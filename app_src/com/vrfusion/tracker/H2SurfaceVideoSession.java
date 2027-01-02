@@ -72,18 +72,15 @@ final class H2SurfaceVideoSession extends VideoSession {
                     codec.queueInputBuffer(id,0,length,pts,startup?MediaCodec.BUFFER_FLAG_KEY_FRAME:0);return true;
                 }
                 public H2DecodePump.Output poll(long timeoutUs){
-                    if(!current())return null;
                     // Bound format notifications; no ACK from global output format.
-                    for(int i=0;i<4;i++){
-                        int id=codec.dequeueOutputBuffer(info,i==0?timeoutUs:0);
-                        if(id==MediaCodec.INFO_TRY_AGAIN_LATER)return null;
-                        if(id<0)continue;
-                        boolean picture=(info.flags&MediaCodec.BUFFER_FLAG_CODEC_CONFIG)==0;
-                        boolean eos=(info.flags&MediaCodec.BUFFER_FLAG_END_OF_STREAM)!=0;
-                        H2DecoderAck.Output geometry=picture&&!eos?geometry(codec,id):null;
-                        return new H2DecodePump.Output(id,info.presentationTimeUs,picture,eos,geometry);
-                    }
-                    throw new IllegalStateException("H2 output format churn");
+                    int id=H2DecodePump.pollCodecIndex(timeoutUs,H2SurfaceVideoSession.this::current,
+                            ()->System.nanoTime()/1000L,wait->codec.dequeueOutputBuffer(info,wait),
+                            MediaCodec.INFO_TRY_AGAIN_LATER);
+                    if(id<0)return null;
+                    boolean picture=(info.flags&MediaCodec.BUFFER_FLAG_CODEC_CONFIG)==0;
+                    boolean eos=(info.flags&MediaCodec.BUFFER_FLAG_END_OF_STREAM)!=0;
+                    H2DecoderAck.Output geometry=picture&&!eos?geometry(codec,id):null;
+                    return new H2DecodePump.Output(id,info.presentationTimeUs,picture,eos,geometry);
                 }
                 public void release(int id,boolean render){
                     if(render&&!current()){codec.releaseOutputBuffer(id,false);throw new IllegalStateException("H2 Surface retired");}

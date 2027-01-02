@@ -261,6 +261,31 @@ inline bool pending_wire_fresh(std::chrono::steady_clock::time_point started,
     const auto limit=static_cast<Unsigned>(std::chrono::duration_cast<Duration>(std::chrono::milliseconds(500)).count());
     return age<=limit;
 }
+// Check after the writer, including the final byte. Accepted bytes cannot
+// be recalled, but a late return must not publish success or allow a retry.
+inline bool wire_write_current(std::chrono::steady_clock::time_point started,
+                               std::chrono::steady_clock::time_point before,
+                               std::optional<std::chrono::steady_clock::time_point> after){
+    if(!after)return false;
+    if(*after<before)throw std::runtime_error("audio write clock regressed");
+    if(!pending_wire_fresh(started,*after))throw std::runtime_error("audio network backpressure timeout");
+    return true;
+}
+// One attempt on CONTROL or a previously committed PLAYBACK suffix.
+// False retires the bridge. Only a true result with sent==wire.size()
+// allows the caller to publish a completed packet.
+template<class CurrentClock,class Writer>
+bool write_pending_wire(const Bytes& wire,size_t& sent,std::chrono::steady_clock::time_point started,
+                        CurrentClock&& current_clock,Writer&& writer){
+    if(sent>=wire.size())throw std::runtime_error("invalid audio write offset");
+    const auto admitted=current_clock();
+    if(!admitted)return false;
+    if(!pending_wire_fresh(started,*admitted))throw std::runtime_error("audio network backpressure timeout");
+    const size_t accepted=writer(wire.data()+sent,wire.size()-sent);
+    if(accepted>wire.size()-sent)throw std::runtime_error("invalid audio write progress");
+    sent+=accepted;
+    return wire_write_current(started,*admitted,current_clock());
+}
 struct FirstPlaybackWrite {
     enum class State { Empty, WouldBlock, ControlDue, Complete, Partial, Retired };
     State state=State::Empty;
@@ -315,6 +340,7 @@ FirstPlaybackWrite write_first_playback(Queue& queue,Sequence& outgoing,CurrentC
     // Already-entered bytes cannot be recalled, even if a later deadline
     // expires. The bridge owns this exact serialized suffix from here on.
     (void)queue.pop();outgoing.accept(number);
+    if(!wire_write_current(*admitted,*admitted,current_clock()))return {FirstPlaybackWrite::State::Retired};
     if(sent==wire.size())return {FirstPlaybackWrite::State::Complete,{},sent,frames,*admitted};
     return {FirstPlaybackWrite::State::Partial,std::move(wire),sent,frames,*admitted};
 }

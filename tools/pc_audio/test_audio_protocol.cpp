@@ -214,7 +214,7 @@ static void test_playback_first_byte_admission(){
         const auto advancing=[&]()->std::optional<Clock::time_point>{return t+Ms(ticks++?end:78);};
         const auto write=[&](const uint8_t*,size_t n){++attempts;return n;};
         const auto a=write_first_playback(head,outgoing,advancing,not_due,write);
-        CHECK(ticks==2);
+        CHECK(ticks==(end==79?3u:2u)); // accepted writes also check completion
         CHECK((end==79&&a.state==State::Complete&&attempts==1&&outgoing.next()==1&&head.frame_ledger().consumed==12)
             ||(end>=80&&a.state==State::Empty&&attempts==0&&outgoing.next()==0&&head.frame_ledger().expired==12));
         CHECK(head.empty());
@@ -276,6 +276,83 @@ static void test_playback_first_byte_admission(){
     CHECK(decode(observed.data()).seq==0&&observed[header_bytes]==1);
     const auto o=overflow.frame_ledger();
     CHECK(o.exact&&o.accepted==o.consumed+o.overflow+o.expired+o.cleared+o.depth);
+}
+static bool test_wire_completion(){
+    using Clock=std::chrono::steady_clock;using Ms=std::chrono::milliseconds;
+    using State=FirstPlaybackWrite::State;
+    const auto t=Clock::time_point{}+Ms(1000);
+    enum Result { Current, Retired, Timeout, Regression, StatusExpired };
+    bool ok=true;
+    // Two accepted shapes: all PCM in one write or just a header prefix.
+    // Either commits one sequence, even if the owner expires in the writer.
+    for(bool full:{true,false})for(auto result:{Current,Timeout,Regression,Retired,StatusExpired}){
+        Queue q;Sequence seq;q.push(Bytes(4,7),t);
+        unsigned writes=0;
+        const auto clock=[&]()->std::optional<Clock::time_point>{
+            if(!writes)return t;
+            if(result==Retired)return std::nullopt;
+            if(result==StatusExpired)throw std::runtime_error("phone audio status timeout");
+            return t+Ms(result==Timeout?501:result==Regression?-1:500);
+        };
+        const auto write=[&](const uint8_t*,size_t n){++writes;return full?n:size_t{3};};
+        bool threw=false;State state=State::Empty;
+        try{state=write_first_playback(q,seq,clock,[](Clock::time_point){return false;},write).state;}
+        catch(const std::runtime_error&){threw=true;}
+        CHECK(writes==1&&seq.next()==1&&q.empty());
+        check_ledger(q,1,1,0,0,0);
+        const auto expected=result==Retired?State::Retired:(full?State::Complete:State::Partial);
+        const bool expectThrow=result!=Current&&result!=Retired;
+        if(threw!=expectThrow||(!threw&&state!=expected)){
+            std::cerr<<"first write wrongly admitted: full="<<full<<" result="<<result<<"\n";ok=false;
+        }
+    }
+    // Enter at 499 ms, with CONTROL or an exact PLAYBACK suffix. Zero
+    // progress must not buy another iteration after a terminal observation.
+    const Bytes pcm(4,9);
+    for(bool control:{false,true})for(int progress:{0,1,2})for(auto result:{Current,Timeout,Regression,Retired,StatusExpired}){
+        const auto wire=control?packet({Kind::Desired,0,0,1}):packet({Kind::Playback,2,1,0},pcm.data());
+        const size_t offset=control?0:3;
+        size_t sent=offset;unsigned writes=0;
+        const auto clock=[&]()->std::optional<Clock::time_point>{
+            if(!writes)return t+Ms(499);
+            if(result==Retired)return std::nullopt;
+            if(result==StatusExpired)throw std::runtime_error("phone audio status timeout");
+            return t+Ms(result==Timeout?501:result==Regression?498:500);
+        };
+        const auto write=[&](const uint8_t* data,size_t n){
+            CHECK(data==wire.data()+offset&&n==wire.size()-offset);++writes;
+            return progress==2?n:static_cast<size_t>(progress);
+        };
+        bool threw=false,live=false;
+        try{live=write_pending_wire(wire,sent,t,clock,write);}
+        catch(const std::runtime_error&){threw=true;}
+        CHECK(writes==1&&sent==(progress==2?wire.size():offset+static_cast<size_t>(progress)));
+        if(live!=(result==Current)||threw!=(result!=Current&&result!=Retired)){
+            std::cerr<<"pending write wrongly admitted: control="<<control<<" progress="<<progress<<" result="<<result<<"\n";ok=false;
+        }
+    }
+    // Consecutive attempts share the first admission and never replay a
+    // committed prefix. A retired owner cannot enter the writer again.
+    const auto packetBytes=packet({Kind::Playback,2,1,0},pcm.data());
+    size_t sent=3;unsigned attempts=0;
+    auto now=t+Ms(499);bool owned=true;
+    const auto current=[&]()->std::optional<Clock::time_point>{
+        if(!owned)return std::nullopt;
+        return now;
+    };
+    const auto suffix=[&](const uint8_t* data,size_t n)->size_t{
+        CHECK(data==packetBytes.data()+3+attempts&&n==packetBytes.size()-3-attempts);
+        ++attempts;now=t+Ms(500);return 1;
+    };
+    CHECK(write_pending_wire(packetBytes,sent,t,current,suffix)&&sent==4);
+    CHECK(write_pending_wire(packetBytes,sent,t,current,suffix)&&sent==5);
+    now=t+Ms(501);bool timedOut=false;
+    try{(void)write_pending_wire(packetBytes,sent,t,current,suffix);}
+    catch(const std::runtime_error& e){timedOut=std::string(e.what())=="audio network backpressure timeout";}
+    CHECK(timedOut&&attempts==2&&sent==5);
+    owned=false;sent=0;
+    CHECK(!write_pending_wire(packetBytes,sent,t,current,suffix)&&attempts==2&&sent==0);
+    return ok;
 }
 static void test_render_owner_admission(){
     using Clock=std::chrono::steady_clock;using Ms=std::chrono::milliseconds;
@@ -353,6 +430,7 @@ static void test_render_owner_admission(){
     CHECK(threw&&releases==before+1&&!silent&&q.empty());
 }
 int main(){
+    if(!test_wire_completion())return 1;
     test_render_owner_admission();
     test_status_freshness();test_local_queue_age();test_playback_first_byte_admission();
     test_frame_ledger();

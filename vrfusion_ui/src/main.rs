@@ -2479,6 +2479,59 @@ impl VRFusionApp {
         Some((candidate,raw,corrected))
     }
 
+    fn draw_stick_sweep_ring(ui:&mut egui::Ui,en:bool,covered:usize,sectors:usize,sector_mask:u16){
+        let count=sectors.min(16);
+        if count==0 {return;}
+        let covered_n=(0..count).filter(|&i|(sector_mask&(1u16<<i))!=0).count();
+        let missing=count.saturating_sub(covered_n);
+        let step=std::f32::consts::TAU/count as f32;
+        let gap=0.035_f32;
+        let r_in=24.0_f32;
+        let r_out=40.0_f32;
+        let cov_fill=egui::Color32::from_rgb(56,178,108);
+        let cov_stroke=egui::Stroke::new(1.0,egui::Color32::from_rgb(138,224,174));
+        let mis_fill=egui::Color32::from_rgb(38,42,50);
+        let mis_stroke=egui::Stroke::new(1.0,egui::Color32::from_rgb(176,148,86));
+        let axis_color=egui::Color32::from_rgb(160,168,180);
+        let axis_font=egui::FontId::monospace(9.5);
+        ui.horizontal_wrapped(|ui|{
+            let (rect,_)=ui.allocate_exact_size(egui::vec2(108.0,108.0),egui::Sense::hover());
+            let p=ui.painter_at(rect);
+            let c=rect.center();
+            for i in 0..count {
+                // Match stick_calibration::SweepProgress raw axes (+X right, +Y up).
+                // Screen Y points down, so negate the raw angle.
+                let a0=-((i as f32)*step+gap);
+                let a1=-(((i+1) as f32)*step-gap);
+                let mid=(a0+a1)*0.5;
+                let pts=vec![
+                    c+egui::vec2(a0.cos(),a0.sin())*r_out,
+                    c+egui::vec2(mid.cos(),mid.sin())*r_out,
+                    c+egui::vec2(a1.cos(),a1.sin())*r_out,
+                    c+egui::vec2(a1.cos(),a1.sin())*r_in,
+                    c+egui::vec2(a0.cos(),a0.sin())*r_in,
+                ];
+                let hit=(sector_mask&(1u16<<i))!=0;
+                p.add(egui::Shape::convex_polygon(pts,if hit{cov_fill}else{mis_fill},if hit{cov_stroke}else{mis_stroke}));
+            }
+            p.text(c,egui::Align2::CENTER_CENTER,format!("{covered}/{count}"),egui::FontId::monospace(13.0),egui::Color32::from_rgb(235,240,245));
+            p.text(c+egui::vec2(0.0,-47.0),egui::Align2::CENTER_CENTER,"+Y",axis_font.clone(),axis_color);
+            p.text(c+egui::vec2(0.0,47.0),egui::Align2::CENTER_CENTER,"-Y",axis_font.clone(),axis_color);
+            p.text(c+egui::vec2(-47.5,0.0),egui::Align2::CENTER_CENTER,"-X",axis_font.clone(),axis_color);
+            p.text(c+egui::vec2(47.5,0.0),egui::Align2::CENTER_CENTER,"+X",axis_font,axis_color);
+            ui.vertical(|ui|{
+                if missing>0 {
+                    ui.small(if en{"Sweep missing sectors"}else{"Пройдите недостающие секторы"});
+                    ui.small(if en{format!("Covered: {covered}/{count} · Missing: {missing}")}else{format!("Пройдено: {covered}/{count} · Осталось: {missing}")});
+                    ui.small(if en{"Green: covered · Dark: missing"}else{"Зелёный: пройдено · Тёмный: нужно"});
+                } else {
+                    ui.small(if en{"All sectors covered"}else{"Все секторы пройдены"});
+                    ui.small(format!("{covered}/{count}"));
+                }
+            });
+        });
+    }
+
     fn stick_wizard_card(&mut self,ui:&mut egui::Ui,en:bool,st:&AppState,sample:Option<&pad_route::Sample>,
         poll:&StickPoll,enabled:bool,allow_start:bool,mut clock:impl FnMut()->Instant){
         use stick_calibration::{Phase,Status,Stick,WizardFailure,WizardStage};
@@ -2542,8 +2595,9 @@ impl VRFusionApp {
                                 ui.add(egui::ProgressBar::new(consecutive as f32/required as f32).text(format!("{consecutive}/{required}")));
                                 ui.small(format!("{}: {:.1} s",Text::StickWizardRemaining.get(en),remaining_ms as f32/1000.));
                             }
-                            CaptureProgress::Sweep{samples,required,covered,sectors,winding_deg,observed_ms,remaining_ms}=>{
+                            CaptureProgress::Sweep{samples,required,covered,sectors,sector_mask,winding_deg,observed_ms,remaining_ms}=>{
                                 ui.add(egui::ProgressBar::new(covered as f32/sectors as f32).text(format!("{} {covered}/{sectors}",Text::StickWizardSectors.get(en))));
+                                Self::draw_stick_sweep_ring(ui,en,covered,sectors,sector_mask);
                                 ui.small(format!("{}: {winding_deg}° · {}: {samples}/{required} · {:.2} s",
                                     Text::StickWizardWinding.get(en),Text::StickWizardSamples.get(en),observed_ms as f32/1000.));
                                 ui.small(format!("{}: {:.1} s",Text::StickWizardRemaining.get(en),remaining_ms as f32/1000.));
@@ -6393,6 +6447,93 @@ mod tests {
         app.finish_pad_frame(&mut st.clone(),Some(&sample),true,at);
         assert_eq!(app.stick_wizard.stage(),WizardStage::Cancelled);
         app.preview=true;
+    }
+
+    #[test]
+    fn stick_sweep_ring_renders_covered_missing_ru_en_and_hides_on_revoke(){
+        use stick_calibration::{CaptureProgress,Phase,Stick,WizardStage};
+        let at=Instant::now()-Duration::from_secs(10);
+        let mut app=offline_test_app(Path::new("synthetic-no-writes"));
+        app.preview=false;app.tab=Tab::Controller;app.stick_clock_origin=at;
+        let (st,sample,poll)=stick_test_frame(&mut app,at,[0,0]);
+        assert!(app.start_stick_capture(&st,Some(&sample),&poll,true,Stick::Right,||at));
+        let mut now=at+Duration::from_millis(50);
+        let feed=|app:&mut VRFusionApp,when:Instant,right:[i16;2]|{
+            let (st,sample,mut poll)=stick_test_frame(app,when,right);
+            app.tick_stick_capture(&st,Some(&sample),&mut poll,true,||when);
+        };
+        for _ in 0..41 {feed(&mut app,now,[0,0]);now+=Duration::from_millis(50);}
+        assert_eq!(app.stick_wizard.stage(),WizardStage::Capturing(Phase::TransitionFirst));
+        for _ in 0..4 {feed(&mut app,now,[28000,0]);now+=Duration::from_millis(20);}
+        assert_eq!(app.stick_wizard.stage(),WizardStage::Capturing(Phase::SweepFirst));
+        // Sweep raw (+X, +Y) from 0 to 56.25 deg so exactly bins 0, 1, 2 are covered.
+        for i in 1..=15 {
+            let angle=(56.25_f64*(i as f64/15.0)).to_radians();
+            let raw=[(angle.cos()*28000.0).round() as i16,(angle.sin()*28000.0).round() as i16];
+            feed(&mut app,now,raw);now+=Duration::from_millis(20);
+        }
+        let last=now-Duration::from_millis(20);
+        let (st,sample,poll)=stick_test_frame(&mut app,last,[15556,23281]);
+        let (_,scope)=app.stick_click_scope(&st,Some(&sample),&poll,true,||last);
+        let ms=app.stick_time_ms(last).unwrap();
+        let Some(CaptureProgress::Sweep{covered,sectors,sector_mask,..})=app.stick_wizard.progress(scope.as_ref(),ms)else{panic!("expected Sweep progress");};
+        assert_eq!((covered,sectors,sector_mask),(3,16,0b0111));
+        let cov_fill=egui::Color32::from_rgb(56,178,108);
+        let mis_fill=egui::Color32::from_rgb(38,42,50);
+        let inspect=|out:&egui::FullOutput|{
+            let mut cov=Vec::new();
+            let mut mis=Vec::new();
+            let mut texts=Vec::new();
+            for s in &out.shapes {
+                match &s.shape {
+                    egui::Shape::Path(p) if p.closed && p.points.len()==5 =>{
+                        let c=p.points.iter().fold(egui::Vec2::ZERO,|acc,pt|acc+pt.to_vec2())/p.points.len() as f32;
+                        if p.fill==cov_fill {cov.push(c);} else if p.fill==mis_fill {mis.push(c);}
+                    }
+                    egui::Shape::Text(t)=>texts.push(t.galley.text().to_owned()),
+                    _=>{}
+                }
+            }
+            (cov,mis,texts.join("\n"))
+        };
+        let ctx=egui::Context::default();
+        for en in [false,true]{
+            let mut input=egui::RawInput::default();
+            input.screen_rect=Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(300.0,620.0)));
+            let out=ctx.run(input,|ctx|{
+                egui::CentralPanel::default().show(ctx,|ui|{
+                    app.stick_wizard_card(ui,en,&st,Some(&sample),&poll,true,false,||last);
+                });
+            });
+            let (cov,mis,txt)=inspect(&out);
+            assert_eq!((cov.len(),mis.len()),(3,13),"en={en}");
+            let cov_avg=cov.iter().copied().fold(egui::Vec2::ZERO,|a,b|a+b)/cov.len() as f32;
+            let all_avg=cov.iter().chain(mis.iter()).copied().fold(egui::Vec2::ZERO,|a,b|a+b)/16.0;
+            // Raw bins 0..2 (+X, +Y) must render in top-right quadrant (+X right, -Y up on screen).
+            assert!(cov_avg.x>all_avg.x && cov_avg.y<all_avg.y,"en={en} cov={cov_avg:?} all={all_avg:?}");
+            assert!(txt.contains("3/16"),"en={en} txt={txt}");
+            for axis in ["+Y","-Y","-X","+X"]{assert!(txt.contains(axis),"en={en} missing {axis}");}
+            if en {
+                assert!(txt.contains("Sweep missing sectors"),"txt={txt}");
+                assert!(txt.contains("Missing: 13"),"txt={txt}");
+            } else {
+                assert!(txt.contains("недостающие секторы"),"txt={txt}");
+                assert!(txt.contains("Осталось: 13"),"txt={txt}");
+            }
+        }
+        // Revoked / stale scope hides the ring completely without inventing sectors.
+        let stale=last+Duration::from_secs(2);
+        let mut input=egui::RawInput::default();
+        input.screen_rect=Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(300.0,620.0)));
+        let out=ctx.run(input,|ctx|{
+            egui::CentralPanel::default().show(ctx,|ui|{
+                app.stick_wizard_card(ui,true,&st,None,&poll,false,false,||stale);
+            });
+        });
+        let (cov,mis,txt)=inspect(&out);
+        assert_eq!((cov.len(),mis.len()),(0,0));
+        assert!(!txt.contains("3/16"));
+        assert!(!txt.contains("Sweep missing sectors"));
     }
 
     #[test]

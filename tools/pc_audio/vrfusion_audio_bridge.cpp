@@ -517,12 +517,7 @@ int bridge(const Args& a,std::string token,const Lifetime& life){
             }
         }
         if(!sending.empty()){
-            const auto admitted=current_wire_clock();
-            if(!admitted)break;
-            if(!pending_wire_fresh(sending_since,*admitted))throw std::runtime_error("audio network backpressure timeout");
-            const size_t accepted=send_wire(sending.data()+sent,sending.size()-sent);
-            if(accepted>sending.size()-sent)throw std::runtime_error("invalid audio write progress");
-            sent+=accepted;
+            if(!write_pending_wire(sending,sent,sending_since,current_wire_clock,send_wire))break;
             if(sent==sending.size()){tx_frames+=sending_frames;sending.clear();}
         }
         Sleep(2);

@@ -5,6 +5,47 @@ use crate::{adb_client::{self,Cancel,Device,Error},phone_target::exact_adb_targe
 use std::{net::SocketAddr,sync::{Arc,mpsc::{self,Receiver,TryRecvError}},thread,time::{Duration,Instant}};
 
 const MAX_AGE:Duration=Duration::from_secs(10);
+const MAX_FILTER_CHARS:usize=64;
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum TargetKind { Network, Serial, Other }
+
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+struct Counts { total:usize, visible:usize, ready:usize, offline:usize, unauthorized:usize, other:usize }
+
+fn target_kind(serial:&str)->TargetKind{
+    if serial.parse::<SocketAddr>().is_ok() || exact_adb_target(serial).is_some_and(|(_,ip)|ip.is_some()){
+        TargetKind::Network
+    }else if exact_adb_target(serial).is_some_and(|(t,ip)|t==serial && ip.is_none()){
+        TargetKind::Serial
+    }else{
+        TargetKind::Other
+    }
+}
+fn target_badge(kind:TargetKind,en:bool)->(&'static str,egui::Color32,&'static str){
+    match kind {
+        TargetKind::Network=>(
+            if en{"[NET]"}else{"[СЕТЬ]"},
+            egui::Color32::from_rgb(96,178,245),
+            if en{"Exact network endpoint"}else{"Точный сетевой адрес"},
+        ),
+        TargetKind::Serial=>(
+            "[ID]",
+            egui::Color32::from_rgb(180,188,198),
+            if en{"Exact serial (transport not inferred)"}else{"Точный serial (тип подключения не определяется)"},
+        ),
+        TargetKind::Other=>(
+            "[?]",
+            egui::Color32::from_rgb(140,132,120),
+            if en{"Unsupported target format"}else{"Неподдерживаемый формат адреса"},
+        ),
+    }
+}
+fn matches_filter(serial:&str,filter:&str)->bool{
+    let needle=filter.trim();
+    if needle.is_empty(){return true;}
+    serial.to_lowercase().contains(&needle.to_lowercase())
+}
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 enum Status { Idle, Scanning, Ready, Unavailable, Failed, Expired, Cancelled }
@@ -17,9 +58,10 @@ pub(super) struct Inventory {
     last:Option<Instant>,
     pending:Option<Pending>,
     rows:Vec<Device>,
+    filter:String,
 }
 impl Default for Inventory {
-    fn default()->Self {Self{status:Status::Idle,scope:None,start:None,last:None,pending:None,rows:Vec::new()}}
+    fn default()->Self {Self{status:Status::Idle,scope:None,start:None,last:None,pending:None,rows:Vec::new(),filter:String::new()}}
 }
 impl Drop for Inventory {fn drop(&mut self){self.clear();}}
 
@@ -38,7 +80,7 @@ fn row_state(row:&Device,en:bool)->&'static str {
 impl Inventory {
     fn retire(&mut self,status:Status){
         if let Some(p)=self.pending.take(){p.cancel.cancel();}
-        self.status=status;self.start=None;self.rows.clear();
+        self.status=status;self.start=None;self.rows.clear();self.filter.clear();
     }
     pub(super) fn clear(&mut self){
         self.retire(Status::Idle);self.scope=None;self.last=None;
@@ -88,10 +130,36 @@ impl Inventory {
             }
         }
     }
+    fn visible_indices(&self)->Vec<usize>{
+        self.rows.iter().enumerate().filter_map(|(i,r)|matches_filter(&r.serial,&self.filter).then_some(i)).collect()
+    }
+    fn counts(&self,visible:usize)->Counts{
+        let mut c=Counts{total:self.rows.len(),visible,..Counts::default()};
+        for r in &self.rows {
+            match r.state.as_str() {
+                "device" if selectable(r)=>c.ready+=1,
+                "offline"=>c.offline+=1,
+                "unauthorized"=>c.unauthorized+=1,
+                _=>c.other+=1,
+            }
+        }
+        c
+    }
+    #[cfg(test)]
     fn choose(&mut self,scope:Option<&str>,now:Instant,index:usize)->Option<String>{
         self.reconcile(scope,now);
         if self.status!=Status::Ready{return None;}
         let value=self.rows.get(index).filter(|r|selectable(r))?.serial.clone();
+        self.clear();Some(value)
+    }
+    fn choose_filtered(&mut self,scope:Option<&str>,now:Instant,index:usize,expected_serial:&str)->Option<String>{
+        self.reconcile(scope,now);
+        if self.status!=Status::Ready{return None;}
+        let row=self.rows.get(index)?;
+        if !selectable(row) || row.serial!=expected_serial || !matches_filter(&row.serial,&self.filter){
+            return None;
+        }
+        let value=row.serial.clone();
         self.clear();Some(value)
     }
     pub(super) fn button(&mut self,ui:&mut egui::Ui,en:bool,scope:Option<&str>,now:Instant){
@@ -128,18 +196,51 @@ impl Inventory {
                     let step=if left.subsec_nanos()==0{Duration::from_secs(1)}else{Duration::from_nanos(u64::from(left.subsec_nanos()))};
                     ui.ctx().request_repaint_after(step.min(left));
                 }
-                if self.rows.is_empty(){ui.label(Text::AdbInventoryEmpty.get(en));return None;}
+                if self.rows.is_empty(){self.filter.clear();ui.label(Text::AdbInventoryEmpty.get(en));return None;}
                 ui.label(Text::AdbInventoryHint.get(en));
-                let mut selected=None;
-                egui::ScrollArea::vertical().id_salt("adb-inventory-rows").max_height(150.0).show(ui,|ui|{
-                    for (i,row) in self.rows.iter().enumerate(){
-                        ui.horizontal_wrapped(|ui|{
-                            if ui.add_enabled(scope.is_some()&&selectable(row),egui::Button::new(row.serial.as_str())).clicked(){selected=Some(i);}
-                            ui.label(row_state(row,en));
-                        });
+                ui.horizontal_wrapped(|ui|{
+                    ui.add(egui::TextEdit::singleline(&mut self.filter)
+                        .id_salt("adb-inventory-filter")
+                        .desired_width(160.0)
+                        .char_limit(MAX_FILTER_CHARS)
+                        .hint_text(if en{"Filter exact serial…"}else{"Фильтр по serial…"}));
+                    if !self.filter.is_empty() && ui.small_button(if en{"Clear"}else{"Сброс"}).clicked(){
+                        self.filter.clear();
                     }
                 });
-                if let Some(index)=selected{return self.choose(scope,Instant::now(),index);}
+                let visible=self.visible_indices();
+                let c=self.counts(visible.len());
+                let mut summary=if en{
+                    format!("Shown: {}/{} · Ready: {} · Offline: {} · Unauth: {}",c.visible,c.total,c.ready,c.offline,c.unauthorized)
+                }else{
+                    format!("Показано: {}/{} · Готово: {} · Офлайн: {} · Без дост.: {}",c.visible,c.total,c.ready,c.offline,c.unauthorized)
+                };
+                if c.other>0{
+                    summary.push_str(&if en{format!(" · Other: {}",c.other)}else{format!(" · Прочее: {}",c.other)});
+                }
+                ui.small(summary);
+                let mut selected=None;
+                if visible.is_empty(){
+                    ui.small(if en{"No devices match filter."}else{"По фильтру ничего не найдено."});
+                }else{
+                    egui::ScrollArea::vertical().id_salt("adb-inventory-rows").max_height(150.0).show(ui,|ui|{
+                        for i in visible{
+                            let row=&self.rows[i];
+                            let (badge,badge_color,badge_tip)=target_badge(target_kind(&row.serial),en);
+                            ui.push_id((i,row.serial.as_str()),|ui|{
+                                ui.horizontal_wrapped(|ui|{
+                                    ui.label(egui::RichText::new(badge).monospace().color(badge_color)).on_hover_text(badge_tip);
+                                    let btn=egui::Button::new(egui::RichText::new(row.serial.as_str()).monospace());
+                                    if ui.add_enabled(scope.is_some()&&selectable(row),btn).clicked(){
+                                        selected=Some((i,row.serial.clone()));
+                                    }
+                                    ui.label(row_state(row,en));
+                                });
+                            });
+                        }
+                    });
+                }
+                if let Some((index,serial))=selected{return self.choose_filtered(scope,Instant::now(),index,&serial);}
             }
         }
         None
@@ -216,5 +317,129 @@ mod tests{
         assert!(old.canceled());assert!(old_tx.send(Ok(vec![row("OLD","device")])).is_err());
         new_tx.send(Ok(vec![row("NEW","device")])).unwrap();
         assert_eq!(probe.choose(Some("old"),now+Duration::from_millis(2),0).as_deref(),Some("NEW"));
+    }
+    #[test]
+    fn target_kind_distinguishes_exact_network_from_serial_and_other(){
+        assert_eq!(target_kind("192.168.1.5:5555"),TargetKind::Network);
+        assert_eq!(target_kind("192.168.1.5"),TargetKind::Network);
+        assert_eq!(target_kind("127.0.0.1:5555"),TargetKind::Network);
+        assert_eq!(target_kind("USB_1"),TargetKind::Serial);
+        assert_eq!(target_kind("R5CR1234ABC"),TargetKind::Serial);
+        assert_eq!(target_kind("emulator-5554"),TargetKind::Serial);
+        assert_eq!(target_kind("example.local:5555"),TargetKind::Other);
+        assert_eq!(target_kind("-s"),TargetKind::Other);
+    }
+    #[test]
+    fn filter_preserves_order_counts_and_blocks_hidden_or_wrong_selection(){
+        let now=Instant::now();let mut probe=Inventory::default();
+        let(_,tx)=probe.reserve("draft",now);
+        tx.send(Ok(vec![
+            row("192.168.31.7:43965","device"),
+            row("192.168.31.5:42471","offline"),
+            row("R5CR001","unauthorized"),
+            row("192.168.31.6:40661","device"),
+            row("example.local:5555","device"),
+            row("R5CR002","device"),
+        ])).unwrap();
+        probe.reconcile(Some("draft"),now+Duration::from_millis(10));
+        // Original sort order preserved: selectable sorted lexicographically first, then non-selectable.
+        let ordered:Vec<&str>=probe.rows.iter().map(|r|r.serial.as_str()).collect();
+        assert_eq!(ordered,vec![
+            "192.168.31.6:40661",
+            "192.168.31.7:43965",
+            "R5CR002",
+            "192.168.31.5:42471",
+            "R5CR001",
+            "example.local:5555",
+        ]);
+        assert_eq!(probe.counts(probe.visible_indices().len()),Counts{total:6,visible:6,ready:3,offline:1,unauthorized:1,other:1});
+
+        // Filter case-insensitively without altering order or allowing hidden/wrong selection.
+        probe.filter="  r5cr ".into();
+        let vis=probe.visible_indices();
+        assert_eq!(vis,vec![2,4]);
+        assert_eq!(probe.counts(vis.len()),Counts{total:6,visible:2,ready:3,offline:1,unauthorized:1,other:1});
+        // Hidden selectable row (index 0) and wrong expected serial must be refused.
+        assert_eq!(probe.choose_filtered(Some("draft"),now+Duration::from_millis(20),0,"192.168.31.6:40661"),None);
+        assert_eq!(probe.choose_filtered(Some("draft"),now+Duration::from_millis(20),2,"192.168.31.7:43965"),None);
+        // Non-selectable visible row (index 4 unauthorized) refused.
+        assert_eq!(probe.choose_filtered(Some("draft"),now+Duration::from_millis(20),4,"R5CR001"),None);
+        // Exact visible selectable row succeeds and clears rows + filter.
+        assert_eq!(probe.choose_filtered(Some("draft"),now+Duration::from_millis(30),2,"R5CR002").as_deref(),Some("R5CR002"));
+        assert_eq!(probe.status,Status::Idle);
+        assert!(probe.rows.is_empty() && probe.filter.is_empty());
+    }
+    #[test]
+    fn filter_and_rows_clear_on_expiry_cancel_revoke_and_scope_change(){
+        for case in 0..4 {
+            let now=Instant::now();let mut probe=Inventory::default();
+            let(_,tx)=probe.reserve("draft",now);
+            tx.send(Ok(vec![row("R5CR001","device")])).unwrap();
+            probe.reconcile(Some("draft"),now+Duration::from_millis(5));
+            probe.filter="r5".into();
+            match case {
+                0=>{probe.reconcile(Some("draft"),now+MAX_AGE);assert_eq!(probe.status,Status::Expired);}
+                1=>{probe.clear();assert_eq!(probe.status,Status::Idle);}
+                2=>{probe.reconcile(None,now+Duration::from_millis(10));assert_eq!(probe.status,Status::Idle);}
+                _=>{probe.reconcile(Some("other"),now+Duration::from_millis(10));assert_eq!(probe.status,Status::Idle);}
+            }
+            assert!(probe.rows.is_empty() && probe.filter.is_empty());
+        }
+    }
+    #[test]
+    fn narrow_ru_en_ui_renders_filter_counts_badges_and_clears_on_revoke(){
+        let now=Instant::now();
+        let collect=|out:&egui::FullOutput|{
+            let mut texts=Vec::new();
+            for s in &out.shapes {
+                if let egui::Shape::Text(t)=&s.shape { texts.push(t.galley.text().to_owned()); }
+            }
+            texts.join("\n")
+        };
+        let mut probe=Inventory::default();
+        let(_,tx)=probe.reserve("draft",now);
+        // Include duplicate identical-looking labels, network endpoints, offline, unauthorized and unsupported.
+        tx.send(Ok(vec![
+            row("192.168.31.6:40661","device"),
+            row("192.168.31.5:42471","offline"),
+            row("DEV_DUP","device"),
+            row("DEV_DUP","device"),
+            row("R5CR_UA","unauthorized"),
+            row("bad.local:5555","device"),
+        ])).unwrap();
+        probe.reconcile(Some("draft"),now);
+        let ctx=egui::Context::default();
+        let render=|p:&mut Inventory,en:bool,scope:Option<&str>,at:Instant|{
+            let input=egui::RawInput{
+                screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(300.0,520.0))),
+                ..Default::default()
+            };
+            ctx.run(input,|ctx|{
+                egui::CentralPanel::default().show(ctx,|ui|{let _=p.ui(ui,en,scope,at);});
+            })
+        };
+        for en in [false,true]{
+            probe.filter.clear();
+            let txt=collect(&render(&mut probe,en,Some("draft"),now));
+            assert!(txt.contains(if en{"[NET]"}else{"[СЕТЬ]"}),"en={en} txt={txt}");
+            assert!(txt.contains("[ID]") && txt.contains("[?]"),"en={en} txt={txt}");
+            assert!(txt.contains(if en{"Shown: 6/6 · Ready: 3 · Offline: 1 · Unauth: 1 · Other: 1"}else{"Показано: 6/6 · Готово: 3 · Офлайн: 1 · Без дост.: 1 · Прочее: 1"}),"en={en} txt={txt}");
+            assert_eq!(txt.matches("DEV_DUP").count(),2,"en={en} duplicate labels must both render");
+            // Narrowed filter hides unrelated rows and shows honest visible/total count.
+            probe.filter="31.6".into();
+            let ftxt=collect(&render(&mut probe,en,Some("draft"),now));
+            assert!(ftxt.contains(if en{"Shown: 1/6"}else{"Показано: 1/6"}),"en={en} txt={ftxt}");
+            assert!(ftxt.contains("192.168.31.6:40661") && !ftxt.contains("DEV_DUP"),"en={en} txt={ftxt}");
+            // Non-matching filter shows explicit empty state with 0/6.
+            probe.filter="zzz-none".into();
+            let etxt=collect(&render(&mut probe,en,Some("draft"),now));
+            assert!(etxt.contains(if en{"Shown: 0/6"}else{"Показано: 0/6"}),"en={en} txt={etxt}");
+            assert!(etxt.contains(if en{"No devices match filter."}else{"По фильтру ничего не найдено."}),"en={en} txt={etxt}");
+        }
+        // Scope change clears filter and rows with zero stale output.
+        probe.filter="31.6".into();
+        let revoked=collect(&render(&mut probe,true,Some("other"),now));
+        assert!(probe.rows.is_empty() && probe.filter.is_empty());
+        assert!(!revoked.contains("192.168.31.6:40661") && !revoked.contains("Shown:"));
     }
 }

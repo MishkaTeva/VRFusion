@@ -42,18 +42,31 @@ def screen_keep_flag(dump):
 
 
 def observe(session):
-    direct.require(session.pid is not None and session.current_pid() == session.pid,
+    owner = session.pid
+    direct.require(owner is not None and session.current_pid() == owner,
                    "APP_OWNERSHIP_CHANGED")
     dump = session.text("shell", "dumpsys", "window", "windows", direct.APP, timeout=5)
+    # The dump is not evidence for the owned launch if the app exited or was
+    # replaced while dumpsys was running.
+    direct.require(session.current_pid() == owner and session.pid == owner,
+                   "APP_OWNERSHIP_CHANGED")
     return screen_keep_flag(dump)
 
 
 def wait_flag(session, expected, seconds=3.0):
     end = time.monotonic() + seconds
     while time.monotonic() < end:
-        if observe(session) == expected:
+        flag = observe(session)
+        finished = time.monotonic()
+        # A matching observation that completed too late does not establish
+        # freshness inside the requested window.
+        if finished > end:
+            break
+        if flag == expected:
             return expected
-        time.sleep(0.15)
+        if finished == end:
+            break
+        time.sleep(min(0.15, end - finished))
     raise direct.ProbeError("WINDOW_FLAG_EXPECTATION_FAILED")
 
 

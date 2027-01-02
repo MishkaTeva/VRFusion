@@ -16,6 +16,7 @@ struct Fake final:SenderTransport{
     std::function<void(size_t)> onPoll;
     std::function<void()> onCurrent,onWrite,onFlush;
     unsigned writes=0,flushes=0;
+    size_t pollLimit=17;
     bool Current()noexcept override{if(onCurrent)onCurrent();return live;}
     bool Window(unsigned ms)noexcept override{assert(ms>0&&ms<=1000);++windows;return live;}
     ptrdiff_t Write(const uint8_t* data,size_t n)noexcept override{
@@ -29,7 +30,7 @@ struct Fake final:SenderTransport{
     bool Flush()noexcept override{++flushes;if(onFlush)onFlush();return live;}
     ptrdiff_t Poll(uint8_t* data,size_t n)noexcept override{
         if(!live)return -1;
-        const auto k=(std::min)({n,input.size(),size_t{17}});
+        const auto k=(std::min)({n,input.size(),pollLimit});
         for(size_t i=0;i<k;++i){data[i]=input.front();input.pop_front();}
         if(onPoll)onPoll(k);
         return static_cast<ptrdiff_t>(k);
@@ -94,6 +95,46 @@ bool poll_boundaries(){
     }
     return ok;
 }
+bool first_fragment_deadline(){
+    bool ok=true;
+    for(const bool coalesced:{false,true})for(const int delay:{249,250,251}){
+        Fake f;int64_t tick=0;f.configured();
+        SenderSession s(f,scope,challenge,[&]{return tick;},[]{});
+        assert(s.Start()&&s.SendAu(key,sizeof(key)));
+        if(coalesced)f.visible(1);
+        f.text("H2V1 VISIBLE");
+        f.pollLimit=f.input.size();
+        // Poll itself takes 50 ms. Only the subsequent owner probe counts
+        // against the age of the bytes returned by this poll.
+        bool received=false;
+        f.onPoll=[&](size_t n){
+            if(n){assert(n==f.pollLimit&&!received);received=true;tick=50;}
+        };
+        f.onCurrent=[&]{if(received)tick=50+delay;};
+        const auto writes=f.writes,flushes=f.flushes;
+        const bool sent=s.SendAu(p,sizeof(p));
+        assert(received);
+        if(delay<250){
+            assert(sent&&s.Sent()==2&&f.writes>writes&&f.flushes==flushes+1);
+            if(coalesced)assert(s.State()==Phase::Visible);
+            f.onPoll=nullptr;f.onCurrent=nullptr;
+            tick=300;
+            if(s.CheckReady()){
+                std::cerr<<"partial deadline restarted, coalesced="<<coalesced<<"\n";ok=false;
+            }else check_retired(f,s);
+        }else if(sent||f.writes!=writes||f.flushes!=flushes||s.Sent()!=1){
+            std::cerr<<"late first fragment admitted at "<<delay<<" ms, coalesced="<<coalesced<<"\n";ok=false;
+        }else check_retired(f,s);
+    }
+    // A continuation in a later poll cannot restart the first byte's clock.
+    Fake f;int64_t tick=0;f.configured();
+    SenderSession s(f,scope,challenge,[&]{return tick;},[]{});
+    assert(s.Start());
+    f.text("H2V1");assert(s.CheckReady());
+    tick=249;f.text(" VISIBLE");assert(s.CheckReady());
+    tick=250;assert(!s.CheckReady());check_retired(f,s);
+    return ok;
+}
 bool callback_boundaries(){
     bool ok=true;
     // A successful owner probe may advance the clock. VISIBLE and its
@@ -155,6 +196,6 @@ void fail_closed(){
 }
 int main(){
     startup();no_ninth();delayed_does_not_renew();fail_closed();
-    if(!poll_boundaries()||!callback_boundaries())return 1;
+    if(!poll_boundaries()||!callback_boundaries()||!first_fragment_deadline())return 1;
     std::cout<<"H2 native authenticated sender: startup, delayed ACK, poll, callback and write boundaries PASS\n";
 }

@@ -5,6 +5,7 @@ import java.util.HashSet;
 import java.util.Set;
 import java.util.function.BooleanSupplier;
 import java.util.function.LongSupplier;
+import java.util.function.LongToIntFunction;
 
 /** Complete-AU decoder-owner loop. The channel is already authenticated and
  * the caller owns the exclusive Surface/codec reservation. No legacy sniff. */
@@ -29,6 +30,33 @@ final class H2DecodePump {
         Output(int id,long pts,boolean picture,boolean eos,H2DecoderAck.Output geometry){
             this.id=id;this.pts=pts;this.picture=picture;this.eos=eos;this.geometry=geometry;
         }
+    }
+    static int pollCodecIndex(long timeoutUs,BooleanSupplier owner,LongSupplier clock,
+                              LongToIntFunction dequeue,int tryAgain){
+        if(timeoutUs<0)throw new IllegalArgumentException("H2 output timeout");
+        final long start=clock.getAsLong();
+        long previous=start;
+        for(int i=0;i<4;i++){
+            if(!owner.getAsBoolean())return tryAgain;
+            // Negative format/buffer notifications are not a picture. Preserve
+            // the initial wait's remaining budget instead of forcing timeout 0.
+            long remaining=timeoutUs;
+            if(i!=0){
+                long now=clock.getAsLong();
+                final long elapsed;
+                try{elapsed=Math.subtractExact(now,start);}
+                catch(ArithmeticException invalid){return tryAgain;}
+                if(now<previous||elapsed<0)return tryAgain;
+                previous=now;
+                if(timeoutUs>0&&elapsed>=timeoutUs)return tryAgain;
+                remaining=Math.max(0,timeoutUs-elapsed);
+            }
+            int id=dequeue.applyAsInt(remaining);
+            // An acquired index must be returned to the owner loop for release,
+            // including when ownership changes during the platform call.
+            if(id==tryAgain||id>=0)return id;
+        }
+        throw new IllegalStateException("H2 output format churn");
     }
     private final Channel channel;
     private final H2DecoderAck.Scope scope;

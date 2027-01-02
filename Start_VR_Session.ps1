@@ -3191,18 +3191,20 @@ try {
                     }
                 }
                 if ($colorMode -eq 'hevc_dovi_p81') { throw "Native Dolby Vision P8.1 exited ($($ffmpegProcess.ExitCode)): $nativeExitError. No fallback allowed." }
-                # Disarm and retry use the same exact classifier, including the
-                # legacy unprefixed diagnostic accepted by older native helpers.
                 if ($ExperimentalSdrContrastPercent -gt 0) { throw 'Experimental SDR contrast native stream ended unexpectedly. No fallback allowed.' }
                 if ($ExperimentalCenterQp) { throw 'Experimental center QP native stream ended unexpectedly. No fallback allowed.' }
                 if ($ExperimentalHdrPip) { throw 'Experimental HDR PiP native stream ended unexpectedly. No fallback allowed.' }
                 $transientNativeNetwork = Test-TransientNativeNetworkError $nativeExitError
+                # An epoch change after a partial AU aborts TCP. Disarm audio
+                # across that reconnect without authorizing a native retry.
+                $partialEpochAbort = [string]::Equals($nativeExitError,
+                    'GPU_NATIVE_FAILED: epoch changed mid-TCP access unit; restart transport', [StringComparison]::Ordinal)
                 # A confirmed typed video transport failure crosses the reconnect
                 # boundary, even if the independent audio socket still responds.
                 # Stop the owned audio bridge before fallback/retry. Do not silently
                 # re-arm either direction in this session; keep original cleanup
                 # intent so the final exact-token stop can release a manual offer.
-                if ($audioRequested -and $transientNativeNetwork) {
+                if ($audioRequested -and ($transientNativeNetwork -or $partialEpochAbort)) {
                     Clear-CaptureClockUiReport $pcAudio
                     $audioRequested=$false
                     if ($phoneTrackingLease) { $phoneTrackingLease.AudioRequested=$false }

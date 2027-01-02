@@ -21,6 +21,29 @@ abstract class VideoSession {
         return Math.max(0L, 10_000L - Math.max(0L, now - lastData));
     }
 
+    /** One accepted peer. Only an empty nonblocking read starts a selector wait. */
+    static final class ReadIdle {
+        private long lastDataMs;
+        private boolean waiting;
+
+        ReadIdle(long connectedMs) { lastDataMs = connectedMs; }
+
+        long waitRemaining(long nowMs) {
+            waiting = true;
+            return readIdleRemaining(nowMs, lastDataMs);
+        }
+
+        boolean onRead(int count, long nowMs) {
+            // A ready key doesn't prove that the read finished in time.
+            // Without a wait, the delay may be local decoder backpressure.
+            if (waiting && readIdleRemaining(nowMs, lastDataMs) == 0) return false;
+            if (count == 0) return true;
+            waiting = false;
+            lastDataMs = nowMs;
+            return true;
+        }
+    }
+
     /** A recenter request is acknowledged only after its valid pose is committed. */
     static final class RecenterRequest {
         private final java.util.concurrent.atomic.AtomicReference<Object> pending =

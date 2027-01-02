@@ -21,7 +21,7 @@ impl Stability {
     }
     pub(super) fn at_poll(mut self,received:Instant,now:Instant)->Option<Self>{
         let age=Duration::from_millis(self.age_ms.into()).saturating_add(now.checked_duration_since(received)?);
-        if age>=Duration::from_secs(1){return None;}self.age_ms=age.as_millis() as u16;Some(self)
+        if age>=Duration::from_secs(1)||Duration::from_millis(self.span_ms.into()).saturating_add(age)>=Duration::from_secs(2){return None;}self.age_ms=age.as_millis() as u16;Some(self)
     }
 }
 
@@ -127,6 +127,15 @@ mod tests {
         assert!(sample.depth_stability(now+Duration::from_millis(970)).is_none());assert!(sample.depth_stability(now-Duration::from_millis(1)).is_none());
         for bad in [format!("{status};{status}"),format!("DEPTH_STABILITY ={body}"),format!("{status};DEPTH_STABILITY"),format!("{status},1"),status.replace("1,8,770,30","1,7,770,30"),status.replace("1,8,770,30","1,8,749,30"),status.replace("1,8,770,30","1,8,1700,300"),status.replace("1,8,770,30","1,8,1990,30"),status.replace("0,7,1,8","8,7,1,8"),status.replace("8,15","8,101"),status.replace("1,8,770,30","1,08,770,30")]{assert!(DriverSample::parse(&bad,now).depth_stability(now).is_none(),"{bad}");}
         let legacy=DriverSample::parse("DEPTH_AGE=0;DEPTH_GRID9=0,0,0,0,0,0,0,0,0;DEPTH_EDGE_BITS=0",now);assert!(legacy.depth_stability(now).is_none());assert!(legacy.depth_grid9(now).is_some());
+        let long_body="1,8,1900,20,0,7,1,8,2,9,3,10,4,11,5,12,6,13,7,14,8,15";
+        let long_status=format!("DEPTH_AGE=20;DEPTH_GRID9=1,2,3,4,5,6,7,8,9;DEPTH_EDGE_BITS=0;DEPTH_STABILITY={long_body}");
+        let long=DriverSample::parse(&long_status,now);
+        assert_eq!(long.depth_stability(now).unwrap().age_ms,20);
+        assert!(long.depth_stability(now-Duration::from_millis(1)).is_none());
+        assert_eq!(long.depth_stability(now+Duration::from_millis(79)).unwrap().age_ms,99);
+        assert!(long.depth_stability(now+Duration::from_millis(80)).is_none());
+        assert!(long.depth_stability(now+Duration::from_millis(81)).is_none());
+        assert!(long.depth_grid9(now+Duration::from_millis(80)).is_some());
     }
     #[test]
     fn independently_present_grid_without_lcr_and_respect_age() {

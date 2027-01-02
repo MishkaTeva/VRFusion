@@ -255,6 +255,11 @@ impl SweepProgress {
         self.range.negative.y = self.range.negative.y.max(-current.y);
         true
     }
+    fn sector_mask(&self) -> u16 {
+        self.bins.iter().enumerate().fold(0u16, |mask, (i, &hit)| {
+            if hit { mask | (1u16 << i) } else { mask }
+        })
+    }
     fn winding(&self) -> f64 { (self.positive - self.negative).abs() }
     fn qualified(&self, count: usize, duration: u64) -> bool {
         (MIN_SWEEP_SAMPLES..=MAX_SWEEP_SAMPLES).contains(&count)
@@ -398,7 +403,7 @@ pub(crate) enum WizardStage {
 pub(crate) enum CaptureProgress {
     Idle{samples:usize,required:usize,observed_ms:u64,required_ms:u64},
     Edge{consecutive:u8,required:u8,remaining_ms:u64},
-    Sweep{samples:usize,required:usize,covered:usize,sectors:usize,winding_deg:u16,observed_ms:u64,remaining_ms:u64},
+    Sweep{samples:usize,required:usize,covered:usize,sectors:usize,sector_mask:u16,winding_deg:u16,observed_ms:u64,remaining_ms:u64},
 }
 pub(crate) struct CaptureWizard<K> {
     epoch: u64, // never reuse a capture generation, including after cancellation
@@ -487,6 +492,7 @@ impl<K: Eq> CaptureWizard<K> {
                 remaining_ms:MAX_TRANSITION_MS.checked_sub(now_ms.checked_sub(self.transition_origin_ms)?)?}),
             Phase::SweepFirst|Phase::SweepSecond=>Some(CaptureProgress::Sweep{
                 samples,required:MIN_SWEEP_SAMPLES,covered:self.sweep.bins.iter().filter(|v|**v).count(),sectors:BINS,
+                sector_mask:self.sweep.sector_mask(),
                 winding_deg:self.sweep.winding().to_degrees().floor() as u16,observed_ms,
                 remaining_ms:MAX_SWEEP_MS.checked_sub(now_ms.checked_sub(self.samples.get(self.phase_start)?.time_ms)?)?}),
         }
@@ -785,11 +791,56 @@ mod tests {
         for i in 1..=3{assert!(w.observe(Some(&key),2100+i*50,raw(30000,0)));}
         assert_eq!(w.progress(Some(&key),2250),Some(CaptureProgress::Edge{consecutive:3,required:4,remaining_ms:2850}));
         assert!(w.observe(Some(&key),2300,raw(30000,0)));
-        assert_eq!(w.progress(Some(&key),2300),Some(CaptureProgress::Sweep{samples:1,required:64,covered:1,sectors:16,winding_deg:0,observed_ms:0,remaining_ms:15000}));
+        assert_eq!(w.progress(Some(&key),2300),Some(CaptureProgress::Sweep{samples:1,required:64,covered:1,sectors:16,sector_mask:1,winding_deg:0,observed_ms:0,remaining_ms:15000}));
         assert!(w.observe(Some(&key),2350,raw(29000,8000)));
-        let Some(CaptureProgress::Sweep{samples,covered,winding_deg,observed_ms,..})=w.progress(Some(&key),2350)else{panic!("sweep")};
-        assert_eq!(samples,2);assert_eq!(covered,1);assert!((14..=16).contains(&winding_deg));assert_eq!(observed_ms,50);
+        let Some(CaptureProgress::Sweep{samples,covered,sector_mask,winding_deg,observed_ms,..})=w.progress(Some(&key),2350)else{panic!("sweep")};
+        assert_eq!(samples,2);assert_eq!(covered,1);assert_eq!(sector_mask,1);assert!((14..=16).contains(&winding_deg));assert_eq!(observed_ms,50);
         w.cancel();assert!(w.progress(Some(&key),2350).is_none());
+    }
+
+    #[test]
+    fn sweep_sector_mask_covers_all_16_bins_asymmetric_and_resets_second_sweep() {
+        // Every individual bin maps strictly to raw (+X right, +Y up) angle [bin*22.5, (bin+1)*22.5).
+        for bin in 0..BINS {
+            let mut sp = SweepProgress::default();
+            let mid = (bin as f64 + 0.5) * (2.0 * PI / BINS as f64);
+            assert!(sp.push(Point { x: mid.cos(), y: mid.sin() }));
+            assert_eq!(sp.sector_mask(), 1u16 << bin, "bin {bin}");
+            assert_eq!(sp.bins.iter().filter(|v| **v).count(), 1);
+        }
+        // Asymmetric subset leaves exact missing sectors unlit; >60 deg jump does not pollute mask.
+        let mut partial = SweepProgress::default();
+        assert!(partial.push(Point { x: 0.98, y: 0.17 }));  // bin 0 (~10 deg, +X/+Y)
+        assert!(!partial.push(Point { x: -0.1, y: 0.9 }));  // rejected jump (> MAX_ANGULAR_STEP)
+        assert!(partial.push(Point { x: 0.57, y: 0.82 }));  // bin 2 (~55 deg, leaves bin 1 dark)
+        assert_eq!(partial.sector_mask(), (1u16 << 0) | (1u16 << 2));
+        // Second-sweep transition resets sector_mask cleanly so old SweepFirst bins never leak.
+        let key = 9_u64;
+        let mut w = CaptureWizard::default();
+        assert!(w.start(Some(key), Stick::Left, 100));
+        let mut t = 100_u64;
+        for _ in 0..41 { assert!(w.observe(Some(&key), t, raw(0, 0))); t += 50; }
+        assert_eq!(w.stage(), WizardStage::Capturing(Phase::TransitionFirst));
+        for _ in 0..4 { assert!(w.observe(Some(&key), t, raw(30000, 0))); t += 20; }
+        assert_eq!(w.stage(), WizardStage::Capturing(Phase::SweepFirst));
+        for i in 1..97 {
+            let ang = 2.0 * PI * (i as f64) / 96.0;
+            let p = raw((ang.cos() * 28000.0).round() as i32, (ang.sin() * 28000.0).round() as i32);
+            assert!(w.observe(Some(&key), t, p));
+            t += 20;
+            if matches!(w.stage(), WizardStage::Capturing(Phase::TransitionSecond)) { break; }
+        }
+        assert_eq!(w.stage(), WizardStage::Capturing(Phase::TransitionSecond));
+        assert!(w.progress(Some(&key), t - 20).is_some_and(|p| matches!(p, CaptureProgress::Edge { .. })));
+        // Enter SweepSecond on -X edge (bin 8 = 0x0100); prior SweepFirst bins must be cleared.
+        for _ in 0..4 { assert!(w.observe(Some(&key), t, raw(-30000, -1000))); t += 20; }
+        assert_eq!(w.stage(), WizardStage::Capturing(Phase::SweepSecond));
+        let Some(CaptureProgress::Sweep { covered, sector_mask, .. }) = w.progress(Some(&key), t - 20) else { panic!("sweep2"); };
+        assert_eq!(covered, 1);
+        assert_eq!(sector_mask, 1u16 << 8);
+        assert!(w.progress(None, t - 20).is_none());
+        assert!(w.progress(Some(&999), t - 20).is_none());
+        assert!(w.progress(Some(&key), t - 20 + MAX_GAP_MS + 1).is_none());
     }
 
     #[test]
