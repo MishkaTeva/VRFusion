@@ -37,6 +37,8 @@
     <string name="tracking_state_resolve_failed_previous">New address unavailable; previous tracker still running</string>
     <string name="tracking_state_setup_failed">Tracking start failed: local service or sensor/socket setup</string>
     <string name="tracking_state_setup_failed_previous">Tracking start failed; previous tracker still running</string>
+    <string name="tracking_dispatch_start_failed">Start request not accepted. Tap Start to retry.</string>
+    <string name="tracking_dispatch_stop_failed">Stop request not accepted. Tracking may still be running.</string>
     <string name="view_auto_recentered">VIEW AUTO-RECENTERED</string>
     <string name="video_receiving">Video receiving</string>
     <string name="settings_center">Center</string>
@@ -408,7 +410,7 @@
     <string name="playback_route_unknown">Playback output: unknown</string>
     <string name="playback_route_running">Reading playback output…</string>
     <string name="playback_route_result">Last Android route: %1$s</string>
-    <string name="playback_route_hint">Reads the already-playing AudioTrack only. Expires after 3 seconds; no device names, route switching or proof of audible output.</string>
+    <string name="playback_route_hint">Reads the already-playing AudioTrack only, within 3 seconds. The last observed category is available for 10 seconds while the same track and this section remain current. No device names, route switching or proof of audible output.</string>
     <string name="playback_route_speaker">built-in speaker</string>
     <string name="playback_route_earpiece">earpiece</string>
     <string name="playback_route_wired">wired output</string>

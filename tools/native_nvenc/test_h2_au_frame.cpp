@@ -36,6 +36,33 @@ int main(int argc,char** argv){
     Sender bad(1);assert(!bad.Send(p.data(),p.size(),admit,failure)&&bad.Retired()&&calls==2);
     assert(EncodeHeader(MaxPayload+1,1)==Header{}&&EncodeHeader(1,0)==Header{});
     assert(EncodeHeader(19,1)==(Header{'H','2','A','1',0,0,0,19,0,0,0,0,0,0,0,1}));
+    // A validated but aged AU can be discarded only before admission. It
+    // must not spend an ordinal or make a later ordinary picture a startup.
+    for(int codec:{1,2}){
+        const auto first=codec==1?key:hex("0000000140014255000001420142550000014401425500000126018055");
+        const auto ordinary=codec==1?p:hex("0000010201805500000102014255");
+        Sender sender(codec);unsigned decisions=0,written=0;int64_t last=0;
+        auto drop=[&](int64_t ordinal,bool startup){assert(ordinal==last+1&&startup==(last==0));++decisions;return Admission::DropBeforeAdmission;};
+        auto approve=[&](int64_t ordinal,bool startup){assert(ordinal==last+1&&startup==(last==0));++decisions;last=ordinal;return Admission::Accept;};
+        auto emit=[&](const uint8_t*,size_t len){++written;return static_cast<int>((std::min)(len,size_t{3}));};
+        assert(sender.TrySend(first.data(),first.size(),drop,emit)==SendOutcome::Dropped&&!sender.Retired()&&last==0&&written==0);
+        assert(sender.TrySend(first.data(),first.size(),approve,emit)==SendOutcome::Sent&&last==1);
+        const auto before=written;
+        assert(sender.TrySend(ordinary.data(),ordinary.size(),drop,emit)==SendOutcome::Dropped&&!sender.Retired()&&written==before&&last==1);
+        assert(sender.TrySend(first.data(),first.size(),approve,emit)==SendOutcome::Sent&&last==2&&decisions==4);
+        // Dropping startup does not admit a non-IDR or bypass validation.
+        Sender startup(codec);last=0;
+        assert(startup.TrySend(first.data(),first.size(),drop,emit)==SendOutcome::Dropped);
+        const auto beforeBad=decisions;
+        assert(startup.TrySend(ordinary.data(),ordinary.size(),drop,emit)==SendOutcome::Retired&&startup.Retired()&&decisions==beforeBad);
+        // Failure after the admission callback is terminal even before a
+        // native byte is accepted. No second registration or ordinal retry.
+        Sender late(codec);last=0;unsigned firstWrites=0;
+        auto rejectFirst=[&](const uint8_t*,size_t)->int{++firstWrites;return -1;};
+        assert(late.TrySend(first.data(),first.size(),approve,rejectFirst)==SendOutcome::Retired&&late.Retired()&&last==1&&firstWrites==1);
+        const auto beforeRetry=decisions;
+        assert(late.TrySend(first.data(),first.size(),drop,emit)==SendOutcome::Retired&&firstWrites==1&&decisions==beforeRetry);
+    }
     // Test the actual sender against the existing admission gate. Startup
     // must stop at eight even if the transport is still accepting bytes.
     using namespace vrfusion_native::h2;

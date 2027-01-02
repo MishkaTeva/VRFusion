@@ -564,8 +564,15 @@ struct Consumer{
  bool send(const char* p,size_t n,LONG64 auEpoch,LONG64 frameQpc,vrfusion_native::pressure::WriteSample* sample=nullptr){
 #ifdef VRFUSION_H2_SELECTED_ADB
   if(selectedSender){guard(true);req(Load64(&st->epoch)==auEpoch,"H2 source epoch retired");
-   if(vrfusion_native::ClassifySourceAge(frameQpc,ticks(),qpf.QuadPart)!=vrfusion_native::FrameAge::Fresh){ageDrops.Note(static_cast<uint64_t>(auEpoch),true);return false;}
-   return selectedSender->SendAu(reinterpret_cast<const uint8_t*>(p),n);}
+    bool ageRejected=false;
+    const auto sourceAge=[&](){const auto observed=vrfusion_native::ClassifySourceAge(frameQpc,ticks(),qpf.QuadPart);
+     ageRejected|=observed!=vrfusion_native::FrameAge::Fresh;return observed;};
+    const auto initial=sourceAge();
+    if(initial!=vrfusion_native::FrameAge::Fresh){ageDrops.Note(static_cast<uint64_t>(auEpoch),true);
+     if(initial==vrfusion_native::FrameAge::Invalid)selectedSender->Stop();return false;}
+    const bool delivered=selectedSender->SendAu(reinterpret_cast<const uint8_t*>(p),n,sourceAge);
+    if(ageRejected)ageDrops.Note(static_cast<uint64_t>(auEpoch),true);
+    return delivered;}
 #endif
   return sendTcp(p,n,auEpoch,frameQpc,Clock::now,::send,::setsockopt,sample);
  }

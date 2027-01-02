@@ -43,6 +43,8 @@ inline Header EncodeHeader(size_t bytes,int64_t ordinal){
 // One sender per verified attempt. A short write is resumed; any failed or
 // partial record permanently retires the sender. Admit exactly once before
 // transmitting; a later socket failure must also revoke the external owner.
+enum class Admission { Accept, DropBeforeAdmission, Reject };
+enum class SendOutcome { Sent, Dropped, Retired };
 class Sender {
     const int codec_;
     int64_t ordinal_=0;
@@ -57,15 +59,24 @@ public:
     Sender(const Sender&)=delete;
     Sender& operator=(const Sender&)=delete;
     bool Retired()const noexcept{return retired_;}
-    template<class Admit,class Write> bool Send(const uint8_t* data,size_t bytes,Admit&& admit,Write&& write){
-        if(retired_)return false;
+    template<class Admit,class Write> SendOutcome TrySend(const uint8_t* data,size_t bytes,Admit&& admit,Write&& write){
+        if(retired_)return SendOutcome::Retired;
         retired_=true; // exception paths also fail closed
-        if(ordinal_==(std::numeric_limits<int64_t>::max)()||!ValidPayload(codec_,data,bytes,ordinal_==0))return false;
+        if(ordinal_==(std::numeric_limits<int64_t>::max)()||!ValidPayload(codec_,data,bytes,ordinal_==0))return SendOutcome::Retired;
         const int64_t next=ordinal_+1;
-        if(!admit(next,ordinal_==0))return false;
+        const auto decision=admit(next,ordinal_==0);
+        // Only a positively identified age expiry BEFORE admission may
+        // discard without using an ordinal or retiring this byte stream.
+        if(decision==Admission::DropBeforeAdmission){retired_=false;return SendOutcome::Dropped;}
+        if(decision!=Admission::Accept)return SendOutcome::Retired;
         const auto h=EncodeHeader(bytes,next);
-        if(!All(write,h.data(),h.size())||!All(write,data,bytes))return false;
-        ordinal_=next;retired_=false;return true;
+        if(!All(write,h.data(),h.size())||!All(write,data,bytes))return SendOutcome::Retired;
+        ordinal_=next;retired_=false;return SendOutcome::Sent;
+    }
+    template<class Admit,class Write> bool Send(const uint8_t* data,size_t bytes,Admit&& admit,Write&& write){
+        // Legacy boolean admission cannot manufacture a benign drop.
+        auto decision=[&](int64_t ordinal,bool startup){return admit(ordinal,startup)?Admission::Accept:Admission::Reject;};
+        return TrySend(data,bytes,decision,write)==SendOutcome::Sent;
     }
 };
 } // namespace vrfusion_native::h2::au

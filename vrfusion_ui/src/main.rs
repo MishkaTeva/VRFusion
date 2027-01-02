@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 mod adb_auto;
 mod adb_client;
 mod adb_inventory;
+mod adb_setup_ui;
 mod h2_preview;
 mod sdr_contrast_ui;
 mod audio_ui;
@@ -1204,6 +1205,7 @@ struct VRFusionApp {
     preview: bool,
     close_after: Option<Instant>,
     adb_target: String,
+    adb_setup: adb_setup_ui::Guide,
     // Runtime-only explicit idle target; never inferred from config/default/discovery scan.
     explicit_phone_settings_target: Option<ExplicitIdleToken>,
     adb_auto: Option<AdbAuto>,
@@ -1400,6 +1402,7 @@ impl VRFusionApp {
             preview,
             close_after,
             adb_target,
+            adb_setup:Default::default(),
             explicit_phone_settings_target:None,
             adb_auto,
             adb_inventory: Default::default(),
@@ -2650,6 +2653,7 @@ impl VRFusionApp {
 
     fn select_tab(&mut self,tab:Tab,pad_current:&mut Option<pad_route::Sample>) {
         if tab!=Tab::Dashboard{self.lan_route_prep.clear();self.adb_inventory.clear();self.vram_history.hide();}
+        if tab!=Tab::Optics{self.stream_presets.clear_review();self.adb_setup.clear();}
         if self.tab==Tab::Optics && tab!=Tab::Optics {self.h2_preview.reconcile(None);self.profile_recipe.clear();self.appkey_advisory.clear();self.mount_alignment.clear();self.seated_preview.clear();self.lens_fit_manual.clear();self.neck_fit_manual.clear();}
         if self.tab==Tab::Controller&&tab!=Tab::Controller {self.cancel_pad_route(pad_current);self.grip_preview.clear();self.companion_draft.clear();}
         if tab!=Tab::Kinect {self.kinect_select.cancel();self.fbt_desktop.cancel();self.frozen_preview.clear();self.historical_audit.clear(false);self.floor_fit_manual.clear();self.floor_gravity_manual.clear();self.sole_fit_manual.clear();self.twist_fit_manual.clear();}
@@ -3362,6 +3366,40 @@ impl VRFusionApp {
         Self::help(ui,if counts.exact{Text::AudioClockExactCounts}else{Text::AudioClockSaturated}.get(en));
     }
 
+    fn draw_phone_connection_card(&mut self,ui:&mut egui::Ui,st:&AppState,en:bool,target_locked:bool,closing:bool,update_busy:bool){
+        if self.preview||closing||self.tab!=Tab::Optics||!ui.input(|i|i.focused){self.adb_setup.clear();}
+        Self::card(ui, Text::PhoneConnectionWiFiADB.get(en), |ui| {
+            ui.horizontal_wrapped(|ui| {
+                Self::field_label(ui, Text::PhoneIP.get(en));
+                let response = ui.add_enabled(!target_locked, egui::TextEdit::singleline(&mut self.adb_target)
+                    .desired_width(130.0).char_limit(128));
+                if ui.add_enabled(!target_locked, egui::Button::new(Text::Save.get(en))).clicked()
+                    || (!target_locked && !self.adb_setup.is_open() && response.lost_focus() && ui.input(|i| i.focused&&i.key_pressed(egui::Key::Enter))) {
+                    self.set_adb_target();
+                    self.adb_setup.clear();
+                }
+                if ui.add_enabled(!target_locked && !st.serial.is_empty(), egui::Button::new(Text::OpenVRFusion.get(en))).clicked() {
+                    self.open_phone(&st.serial);
+                }
+            });
+            if !self.preview {
+                // Reobserve the exact committed selection after
+                // earlier same-frame Save/Start/update actions.
+                let (committed,direct_lan,locked)={let current=lock_unpoisoned(&self.state);
+                    (current.adb_target.clone(),current.lan_selection,self.selection_locked(&current,Instant::now()))};
+                let allowed=self.tab==Tab::Optics&&!closing&&!update_busy&&!self.update_probe.installing()&&!locked&&!self.h2_preview.busy()&&self.lan_scan.is_none();
+                match self.adb_setup.draw(ui,en,allowed,&self.adb_target,&committed,direct_lan){
+                    Some(adb_setup_ui::Action::Fill(value))=>self.adb_target=value,
+                    Some(adb_setup_ui::Action::Revert)=>self.adb_target=committed,
+                    None=>{},
+                }
+                // Intentionally no Save, connection, retry or
+                // route change in either draft-only action.
+            }
+        });
+        self.adb_setup.purge(ui.ctx());
+    }
+
     fn draw_audio_card(&mut self, ui: &mut egui::Ui, st: &AppState, en: bool,
                        locked: bool, helper_present: bool, phone_key: Option<&phone_hdr::PhoneKey>,
                        support: audio_ui::PhoneAudioSupport) {
@@ -3831,6 +3869,8 @@ impl VRFusionApp {
             st.last_log = Some(Notice::Message(Text::CommandQueueFull));
         }
         let closing=ctx.input(|i|i.viewport().close_requested());
+        if closing||self.preview||self.tab!=Tab::Optics||!ctx.input(|i|i.focused){self.stream_presets.clear_review();self.adb_setup.clear();}
+        self.adb_setup.purge(ctx);
         self.android_local_report.reconcile(!closing&&!self.preview&&self.tab==Tab::Dashboard&&ctx.input(|i|i.focused));
         self.reconcile_companion_draft(ctx.input(|i|i.focused),closing,false);
         let mount_allowed=self.mount_preview_allowed(ctx,closing,false);
@@ -5045,20 +5085,7 @@ impl VRFusionApp {
                         });
                         ui.add_space(12.0);
                         settings_jump::anchor(ui,settings_jump::Target::PhoneConnection);
-                        Self::card(ui, Text::PhoneConnectionWiFiADB.get(en), |ui| {
-                            ui.horizontal_wrapped(|ui| {
-                                Self::field_label(ui, Text::PhoneIP.get(en));
-                                let response = ui.add_enabled(!target_locked, egui::TextEdit::singleline(&mut self.adb_target)
-                                    .desired_width(130.0).char_limit(128));
-                                if ui.add_enabled(!target_locked, egui::Button::new(Text::Save.get(en))).clicked()
-                                    || (!target_locked && response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
-                                    self.set_adb_target();
-                                }
-                                if ui.add_enabled(!target_locked && !st.serial.is_empty(), egui::Button::new(Text::OpenVRFusion.get(en))).clicked() {
-                                    self.open_phone(&st.serial);
-                                }
-                            });
-                        });
+                        self.draw_phone_connection_card(ui,&st,en,target_locked,closing,update_busy);
                         ui.add_space(6.0);
                         self.draw_audio_card(ui, &st, en, target_locked, audio_helper_present, phone_key.as_ref(), audio_support);
                             } else {
@@ -5138,7 +5165,7 @@ impl VRFusionApp {
                                 ui.label(egui::RichText::new(Text::UsbForwardUncertain.get(en)).color(Self::AMBER));
                             }
                             let current_preset=stream_presets::Preset::new(&st.video_codec,st.bitrate_mbps,st.stream_fps);
-                            let preset_editable=profile_editable&&!self.preview&&self.config_writer.is_some()&&!update_busy&&!self.update_probe.installing();
+                            let preset_editable=profile_editable&&!self.preview&&!closing&&ctx.input(|i|i.focused)&&self.config_writer.is_some()&&!update_busy&&!self.update_probe.installing();
                             if let Some(action)=self.stream_presets.draw(ui,en,preset_editable,current_preset,|codec|mode_available(codec)){
                                 match action {
                                     stream_presets::Action::Load(preset) if preset_editable&&mode_available(preset.codec)=>{
@@ -6180,6 +6207,7 @@ if ui.add_enabled(sensor_controls_allowed,egui::Button::new(Text::SetCurrentAsCe
         });
 
         settings_jump::finish_frame(ctx);
+        self.adb_setup.purge(ctx);
         if !desktop_seen{self.fbt_desktop.cancel();}
         self.historical_audit.purge_text_state(ctx);
         manual_measurements_ui::purge(&mut self.twist_fit_manual,ctx,twist_fit_manual_ui::id());floor_gravity_manual_ui::purge(&mut self.floor_gravity_manual,ctx);
@@ -8389,6 +8417,7 @@ mod tests {
             preview: true,
             close_after: None,
             adb_target: "192.0.2.10:5555".into(),
+            adb_setup:Default::default(),
             explicit_phone_settings_target:None,
             adb_auto: None,
             adb_inventory: Default::default(),
@@ -9314,6 +9343,55 @@ mod tests {
         assert!(!scope.matches(&app.appkey_scene_scope().unwrap()));
         owner.finish(stage_telemetry::OwnedExit::Clean);
         assert!(app.appkey_scene_scope().is_none());
+    }
+
+    #[test]
+    fn adb_setup_actual_control_center_fill_revert_and_revocation_are_draft_only(){
+        let root=std::env::temp_dir().join(format!("vrfusion-adb-setup-{}",std::process::id()));assert!(!root.exists());
+        for en in [false,true] {
+            let ctx=egui::Context::default();ctx.set_style(VRFusionApp::control_style());ctx.style_mut(|style|style.animation_time=0.0);
+            let mut app=offline_test_app(&root);app.preview=false;app.tab=Tab::Optics;app.adb_target="USB_TEST".into();
+            app.audio_scanned=true;app.vrchat_retry_at=Some(Instant::now()+Duration::from_secs(60));app.last_win_save=Instant::now();app.last_helper_check=Instant::now();
+            {let mut st=lock_unpoisoned(&app.state);st.lang_en=en;st.adb_target="USB_TEST".into();st.lan_selection=false;}
+            let baseline=lock_unpoisoned(&app.state).clone();let audio=app.audio_preferences.clone();
+            let draw=|app:&mut VRFusionApp,events:Vec<egui::Event>,focused:bool|ctx.run(egui::RawInput{
+                focused,events,screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(360.,900.))),..Default::default()
+            },|ctx|{
+                let st=lock_unpoisoned(&app.state).clone();let locked=app.selection_locked(&st,Instant::now());
+                egui::CentralPanel::default().show(ctx,|ui|app.draw_phone_connection_card(ui,&st,en,locked,false,false));
+            });
+            let find=|out:&egui::FullOutput,label:&str|out.shapes.iter().find_map(|s|match &s.shape{
+                egui::Shape::Text(t) if t.galley.text()==label&&s.clip_rect.contains_rect(t.visual_bounding_rect())=>Some(t.visual_bounding_rect().center()),_=>None});
+            let click=|app:&mut VRFusionApp,label:&str|{
+                let mut out=draw(app,vec![],true);for _ in 0..3{if find(&out,label).is_some(){break;}out=draw(app,vec![],true);}
+                let pos=find(&out,label).unwrap_or_else(||panic!("actual connection control visible: {label}"));
+                let press=|pressed|egui::Event::PointerButton{pos,button:egui::PointerButton::Primary,pressed,modifiers:egui::Modifiers::NONE};
+                let _=draw(app,vec![egui::Event::PointerMoved(pos),press(true)],true);
+                draw(app,vec![press(false)],true)
+            };
+            let _=draw(&mut app,vec![],true);
+            click(&mut app,Text::AdbSetupOpen.get(en));assert!(app.adb_setup.is_open());
+            click(&mut app,"192.168.1.23");let _=draw(&mut app,vec![egui::Event::Text("192.0.2.10".into())],true);
+            click(&mut app,"37123");let _=draw(&mut app,vec![egui::Event::Text("42875".into())],true);
+            let _=draw(&mut app,vec![egui::Event::Key{key:egui::Key::Enter,physical_key:Some(egui::Key::Enter),pressed:true,repeat:false,modifiers:egui::Modifiers::NONE}],true);
+            assert!(app.adb_setup.is_open(),"Enter in the guide must not execute raw target Save");assert_eq!(app.adb_target,"USB_TEST");
+            click(&mut app,Text::AdbSetupFill.get(en));assert_eq!(app.adb_target,"192.0.2.10:42875");assert!(!app.adb_setup.is_open());
+            assert_eq!(lock_unpoisoned(&app.state).adb_target,"USB_TEST");
+            click(&mut app,Text::AdbSetupRevert.get(en));assert_eq!(app.adb_target,"USB_TEST");
+            click(&mut app,Text::AdbSetupOpen.get(en));assert!(app.adb_setup.is_open());
+            lock_unpoisoned(&app.state).driver_binding_fault=true;let _=draw(&mut app,vec![],true);assert!(!app.adb_setup.is_open());
+            lock_unpoisoned(&app.state).driver_binding_fault=false;
+            click(&mut app,Text::AdbSetupOpen.get(en));let _=draw(&mut app,vec![],false);assert!(!app.adb_setup.is_open());
+            click(&mut app,Text::AdbSetupOpen.get(en));let mut pad=None;app.select_tab(Tab::Dashboard,&mut pad);assert!(!app.adb_setup.is_open());
+            app.adb_setup.purge(&ctx);
+            let st=lock_unpoisoned(&app.state);
+            assert_eq!((&st.adb_target,st.lan_selection,&st.serial,&st.phone_ip),(&baseline.adb_target,baseline.lan_selection,&baseline.serial,&baseline.phone_ip));
+            assert!(state_optics(&st)==state_optics(&baseline));drop(st);
+            assert_eq!(app.audio_preferences,audio);assert!(app.explicit_phone_settings_target.is_none()&&app.adb_auto.is_none()&&app.config_writer.is_none());
+            assert!(!app.ui_cfg_dirty&&!app.stream_cfg_dirty&&app.starting.is_none()&&app.stopping.is_none());
+            app.preview=true;app.select_tab(Tab::Optics,&mut pad);let out=draw(&mut app,vec![],true);assert!(find(&out,Text::AdbSetupOpen.get(en)).is_none());
+        }
+        assert!(!root.exists());
     }
 
     #[test]

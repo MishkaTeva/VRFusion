@@ -1042,6 +1042,33 @@ function Get-AdbDevices([string]$Adb) {
     }
 }
 
+# A creation ACK proves what this launcher claimed, not what another ADB
+# client may have rebound since. Check the current tuple immediately before
+# each terminal removal. ADB has no mapping generation or compare-and-remove:
+# identical-tuple ABA and a race after the list cannot be distinguished.
+function Test-PrimaryUsbForwardOwnership([string]$Adb,[string]$Serial,[int]$Port) {
+    $reply=Invoke-SessionAdb $Adb @('forward','--list') -TimeoutMs 1000 -FinishOnStop -Quiet
+    if ($reply.Code -ne 0 -or $reply.Cancelled -or $null -eq $reply.Lines) { throw 'Cannot verify ADB forward ownership; left intact.' }
+    $local="tcp:$Port"; $expected="${Serial} $local $local"; $matching=0
+    foreach ($row in $reply.Lines) {
+        if ($row -ceq '') { continue }
+        $fields=[regex]::Match($row,'\A(\S+) (\S+) (\S+)\z')
+        if (!$fields.Success) { throw 'Malformed ADB forward inventory; left intact.' }
+        $entry=$fields.Groups[2].Value
+        if ($entry.StartsWith('tcp:',[StringComparison]::Ordinal)) {
+            # A noncanonical TCP spelling is not proof of absence either.
+            if ($entry -cnotmatch '\Atcp:[1-9][0-9]{0,4}\z' -or [int]$entry.Substring(4) -gt 65535) {
+                throw 'Malformed ADB TCP forward inventory; left intact.'
+            }
+        }
+        if ($entry -cne $local) { continue }
+        $matching++
+        if ($matching -ne 1 -or $row -cne $expected) { throw 'ADB forward ownership changed or is ambiguous; left intact.' }
+    }
+    # No exact local mapping remains, so no remove command is needed.
+    return ($matching -eq 1)
+}
+
 function Find-ConnectedPhone([string[]]$Devices, [string]$Address) {
     # The configured bare IP is canonical IPv4 at the call site. Only a
     # literal endpoint on that address and a usable TCP port can be a match.
@@ -3360,6 +3387,7 @@ try {
         $companionForward=$null; $companionChallenge=$null; $companionProof=$null
         foreach ($port in $forwards) {
             try {
+                if (!(Test-PrimaryUsbForwardOwnership $adb $serial $port)) { continue }
                 $reply = Invoke-SessionAdb $adb @('-s', $serial, 'forward', '--remove', "tcp:$port") -TimeoutMs 2000 -FinishOnStop -ExitCodeOnly
                 if ($reply.Code -ne 0) { throw "Cannot remove ADB TCP forward for port $port." }
             } catch { Write-Warning "Cannot remove ADB TCP forward for port $($port): $_"; $result = 1 }

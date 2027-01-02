@@ -22,7 +22,7 @@ fn decode(b:&[u8;48],token:[u8;16],seq:u64)->Option<Option<Pointer>>{
 }
 // The beginning of the request is a conservative PC-local observation fence.
 // A reply crossing a menu-open boundary cannot be made fresh by a slow read.
-#[derive(Clone,Copy)] struct Receipt{at:Instant,pointer:Option<Pointer>,continuity:u64,contact:u64}
+#[derive(Clone,Copy,PartialEq,Eq)] struct Receipt{at:Instant,pointer:Option<Pointer>,continuity:u64,contact:u64}
 // The worker, not the renderer, sees all completed exchanges. Carry a
 // generation across publication so a skipped stale interval cannot look
 // continuous merely because the newest receipt is fresh.
@@ -105,15 +105,42 @@ impl Active {
                 (r.at!=self.receipt.at||r.pointer==self.receipt.pointer))
     }
 }
-pub(super) struct Sample {pub status:&'static str,pub neutral:bool,pub active:Option<Active>}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(super) enum WindowHint { Connecting, WaitingFrame, Release, Ready, Active, Offline }
+
+// The two actionable labels are observations, not optimistic link status.
+// Only an accepted in-window receipt may authorize their presentation.
+#[derive(Clone,Copy)]
+pub(super) struct Advisory {epoch:u64,selected:Instant,receipt:Receipt,ready:bool}
+impl Advisory{
+    fn current(self,now:Instant,latest:Option<Receipt>)->bool{
+        now.checked_duration_since(self.selected).is_some_and(|age|age<FRESH)&&
+            now.checked_duration_since(self.receipt.at).is_some_and(|age|age<FRESH)&&
+            latest.is_some_and(|r|r.continuity==self.receipt.continuity&&r.contact==self.receipt.contact&&
+                r.pointer.is_none()==self.ready&&r.at>=self.receipt.at&&
+                now.checked_duration_since(r.at).is_some_and(|age|age<FRESH)&&
+                (r.at!=self.receipt.at||r.pointer==self.receipt.pointer))
+    }
+}
+pub(super) struct Sample {pub hint:WindowHint,pub active:Option<Active>,pub advisory:Option<Advisory>}
 impl Window {
     fn sample(&mut self,epoch:Option<u64>,now:Instant,live:bool,receipt:Option<Receipt>)->Sample {
         let receipt=receipt.filter(|r|live&&now.checked_duration_since(r.at).is_some_and(|age|age<FRESH));
         let pointer=self.observe(epoch,now,receipt);
-        let active=pointer.zip(self.last_receipt).zip(epoch).map(|((pointer,receipt),epoch)|Active{pointer,epoch,selected:now,receipt});
-        // Status and pointer come from the same observation, not two
-        // separately sampled mailbox reads.
-        Sample{status:if !live{"retired"}else if receipt.is_some(){"ready"}else{"pending"},neutral:self.neutral_ready(),active}
+        let accepted=self.last_receipt.zip(self.epoch);
+        let active=pointer.zip(accepted).map(|(pointer,(receipt,epoch))|Active{pointer,epoch,selected:now,receipt});
+        // A transport-fresh receipt can be rejected by Window (straddled
+        // open, chronology, render fence). Never infer a held finger from it.
+        let hint=if !live{WindowHint::Offline}else if receipt.is_none(){WindowHint::Connecting}
+            else if active.is_some(){WindowHint::Active}
+            else if let Some((r,_))=accepted{
+                if r.pointer.is_some()&&!self.neutral_ready(){WindowHint::Release}
+                else if r.pointer.is_none()&&self.neutral_ready(){WindowHint::Ready}
+                else{WindowHint::WaitingFrame}
+            }else{WindowHint::WaitingFrame};
+        let advisory=accepted.filter(|_|matches!(hint,WindowHint::Ready|WindowHint::Release))
+            .map(|(receipt,epoch)|Advisory{epoch,selected:now,receipt,ready:hint==WindowHint::Ready});
+        Sample{hint,active,advisory}
     }
     fn validate_active(&mut self,active:Active,now:Instant,live:bool,receipt:Option<Receipt>)->bool {
         let receipt=receipt.filter(|r|live&&now.checked_duration_since(r.at).is_some_and(|age|age<FRESH));
@@ -121,6 +148,13 @@ impl Window {
         // Apply the same existing Window fence to failures encountered
         // during rendering, not only to observations on the next tick.
         if self.epoch==Some(active.epoch){self.observe(Some(active.epoch),now,receipt);}
+        false
+    }
+    fn validate_advisory(&mut self,ticket:Advisory,now:Instant,live:bool,receipt:Option<Receipt>)->bool{
+        let receipt=receipt.filter(|r|live&&now.checked_duration_since(r.at).is_some_and(|age|age<FRESH));
+        if self.epoch==Some(ticket.epoch)&&self.last_receipt==Some(ticket.receipt)&&
+            self.neutral_ready()==ticket.ready&&ticket.current(now,receipt){return true;}
+        if self.epoch==Some(ticket.epoch){self.observe(Some(ticket.epoch),now,receipt);}
         false
     }
 }
@@ -142,6 +176,10 @@ impl Client{
     pub(super) fn presentation_current(&self,window:&mut Window,active:Active)->bool {
         let receipt=self.current();let now=Instant::now();let live=self.shared.run.load(Ordering::Acquire);
         window.validate_active(active,now,live,receipt)
+    }
+    pub(super) fn advisory_current(&self,window:&mut Window,ticket:Advisory)->bool {
+        let receipt=self.current();let now=Instant::now();let live=self.shared.run.load(Ordering::Acquire);
+        window.validate_advisory(ticket,now,live,receipt)
     }
     #[cfg(test)]fn window_pointer(&self,window:&mut Window,epoch:Option<u64>)->Option<Pointer>{self.observe_window(window,epoch).active.map(|a|a.pointer)}
     #[cfg(test)]fn pointer_after(&self,opened:Instant)->Option<Pointer>{let r=self.current()?;if r.at<=opened{return None;}r.pointer}
@@ -331,16 +369,102 @@ fn run(port:u16,token:[u8;16],state:&Shared){
         let neutral=worker.publish(at(5),at(5),None).unwrap();window.observe(Some(4),at(6),Some(neutral));
         let active=worker.publish(at(20),at(20),Some(p)).unwrap();
         let sample=window.sample(Some(4),at(21),true,Some(active));
-        assert_eq!(sample.status,"ready");assert!(sample.neutral);let ticket=sample.active.unwrap();assert_eq!(ticket.pointer,p);
+        assert_eq!(sample.hint,WindowHint::Active);assert!(sample.advisory.is_none());assert!(window.neutral_ready());let ticket=sample.active.unwrap();assert_eq!(ticket.pointer,p);
         assert!(window.validate_active(ticket,at(22),true,Some(active)));
         // Cancellation/retirement must suppress even a still-fresh cached receipt.
         assert!(!window.validate_active(ticket,at(23),false,Some(active)));assert!(!window.neutral_ready());
         let sample=window.sample(Some(4),at(24),false,Some(active));
-        assert_eq!(sample.status,"retired");assert!(!sample.neutral);assert!(sample.active.is_none());
+        assert_eq!(sample.hint,WindowHint::Offline);assert!(!window.neutral_ready());assert!(sample.active.is_none()&&sample.advisory.is_none());
         // An expired sample cannot retain a ready hint just because the
         // worker thread is still running.
         let sample=window.sample(Some(4),at(120),true,Some(active));
-        assert_eq!(sample.status,"pending");assert!(!sample.neutral);assert!(sample.active.is_none());
+        assert_eq!(sample.hint,WindowHint::Connecting);assert!(!window.neutral_ready());assert!(sample.active.is_none()&&sample.advisory.is_none());
+    }
+    #[test]fn actionable_hints_require_accepted_receipt_not_just_fresh_transport(){
+        use WindowHint::*;
+        let t=Instant::now();let at=|ms|t+Duration::from_millis(ms);
+        let point=Pointer{x:123,y:456};let mut worker=Continuity::default();let mut w=Window::default();
+        let pre=worker.publish(at(5),at(10),None).unwrap();
+        let sample=w.sample(Some(1),at(10),true,Some(pre));
+        assert_eq!(sample.hint,WaitingFrame);assert!(sample.advisory.is_none()&&sample.active.is_none());
+        let held=worker.publish(at(15),at(16),Some(point)).unwrap();
+        let sample=w.sample(Some(1),at(17),true,Some(held));
+        assert_eq!(sample.hint,Release);assert!(!sample.advisory.unwrap().ready&&sample.active.is_none());
+        let neutral=worker.publish(at(18),at(18),None).unwrap();
+        let sample=w.sample(Some(1),at(19),true,Some(neutral));
+        assert_eq!(sample.hint,Ready);assert!(sample.advisory.unwrap().ready&&sample.active.is_none());
+        let active=worker.publish(at(20),at(20),Some(point)).unwrap();
+        let sample=w.sample(Some(1),at(21),true,Some(active));
+        assert_eq!(sample.hint,Active);assert!(sample.advisory.is_none());assert_eq!(sample.active.unwrap().pointer,point);
+        // Old but transport-fresh neutral must not revive READY.
+        let sample=w.sample(Some(1),at(22),true,Some(neutral));
+        assert_eq!(sample.hint,WaitingFrame);assert!(sample.advisory.is_none()&&sample.active.is_none());
+        let new_neutral=worker.publish(at(23),at(23),None).unwrap();
+        let sample=w.sample(Some(1),at(24),true,Some(new_neutral));assert_eq!(sample.hint,Ready);
+        // Menu-open boundary invalidates even that exact valid neutral.
+        let sample=w.sample(Some(2),at(25),true,Some(new_neutral));
+        assert_eq!(sample.hint,WaitingFrame);assert!(sample.advisory.is_none()&&sample.active.is_none());
+        let sample=w.sample(Some(2),at(123),true,Some(new_neutral));assert_eq!(sample.hint,Connecting);
+        let sample=w.sample(Some(2),at(124),false,Some(new_neutral));assert_eq!(sample.hint,Offline);
+    }
+    #[test]fn advisory_ticket_rejects_exact_expiry_regression_contact_aba_and_gap(){
+        use WindowHint::*;
+        let t=Instant::now();let at=|ms|t+Duration::from_millis(ms);
+        let point=Pointer{x:123,y:456};let moving=Pointer{x:124,y:458};
+        for ready in [true,false]{
+            let mut worker=Continuity::default();let mut w=Window::default();
+            let state=if ready{None}else{Some(point)};
+            w.sample(Some(1),at(0),true,None);
+            let accepted=worker.publish(at(10),at(10),state).unwrap();
+            let sample=w.sample(Some(1),at(11),true,Some(accepted));
+            assert_eq!(sample.hint,if ready{Ready}else{Release});
+            let ticket=sample.advisory.unwrap();
+            let continuation=worker.publish(at(20),at(21),if ready{None}else{Some(moving)}).unwrap();
+            assert!(w.validate_advisory(ticket,at(22),true,Some(continuation)));
+            assert!(!ticket.current(at(10),Some(accepted))); // local time prior to selection
+            assert!(!ticket.current(at(22),Some(Receipt{at:at(9),..accepted})));
+            assert!(!ticket.current(at(22),Some(Receipt{at:at(23),..continuation})));
+            if !ready{assert!(!ticket.current(at(22),Some(Receipt{pointer:Some(moving),..accepted})));}
+            // Skip the intervening opposite touch and return to same state.
+            let opposite=if ready{Some(point)}else{None};
+            let flip=worker.publish(at(25),at(25),opposite).unwrap();assert!(!ticket.current(at(26),Some(flip)));
+            let aba=worker.publish(at(26),at(26),state).unwrap();
+            assert_eq!(aba.continuity,accepted.continuity);assert_ne!(aba.contact,accepted.contact);
+            assert!(!w.validate_advisory(ticket,at(27),true,Some(aba)));
+            // A new accepted receipt can support a new advisory after loss.
+            let sample=w.sample(Some(1),at(28),true,Some(aba));assert_eq!(sample.hint,if ready{Ready}else{Release});
+            let renewed=sample.advisory.unwrap();
+            let fresh=worker.publish(at(100),at(100),state).unwrap();
+            assert!(renewed.current(at(125),Some(fresh))); // selected 26 receipt is 99ms old
+            assert!(!renewed.current(at(126),Some(fresh))); // EXACT existing F1 limit
+            assert!(!renewed.current(at(126),None));
+            let new_gap=worker.publish(at(200),at(200),state).unwrap();
+            let before_gap=Advisory{receipt:fresh,selected:at(101),..renewed};
+            assert_ne!(new_gap.continuity,fresh.continuity);
+            assert!(!before_gap.current(at(201),Some(new_gap)));
+        }
+    }
+    #[test]fn advisory_validation_failure_does_not_authorize_another_window_or_retired_link(){
+        use WindowHint::*;
+        let t=Instant::now();let at=|ms|t+Duration::from_millis(ms);
+        let point=Pointer{x:123,y:456};
+        for ready in [true,false]{
+            let mut worker=Continuity::default();let mut w=Window::default();
+            let state=if ready{None}else{Some(point)};
+            w.sample(Some(1),at(0),true,None);
+            let first=worker.publish(at(1),at(1),state).unwrap();
+            let old=w.sample(Some(1),at(2),true,Some(first)).advisory.unwrap();
+            let sample=w.sample(Some(2),at(3),true,Some(first));assert_eq!(sample.hint,WaitingFrame);
+            assert!(!w.validate_advisory(old,at(4),true,Some(first)));
+            let new=worker.publish(at(5),at(6),state).unwrap();
+            let sample=w.sample(Some(2),at(7),true,Some(new));assert_eq!(sample.hint,if ready{Ready}else{Release});
+            let ticket=sample.advisory.unwrap();assert!(w.validate_advisory(ticket,at(8),true,Some(new)));
+            assert!(!w.validate_advisory(old,at(8),true,Some(new)));
+            assert!(w.validate_advisory(ticket,at(8),true,Some(new))); // old ticket never mutated second epoch
+            assert!(!w.validate_advisory(ticket,at(9),false,Some(new)));
+            let sample=w.sample(Some(2),at(10),false,Some(new));assert_eq!(sample.hint,Offline);
+            assert!(sample.advisory.is_none()&&sample.active.is_none()&&!w.neutral_ready());
+        }
     }
     #[test]fn real_local_socket_lifecycle_and_open_ticket(){let t=[7;16];let l=TcpListener::bind(("127.0.0.1",0)).unwrap();let port=l.local_addr().unwrap().port();
         let server=thread::spawn(move||{let (mut s,_)=l.accept().unwrap();s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();let mut q=[0;32];

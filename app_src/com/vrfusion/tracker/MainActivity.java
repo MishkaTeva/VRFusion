@@ -131,6 +131,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     private EditText ipInput;
     private static final String STATE_MANUAL_PC_DRAFT = "manual_pc_draft";
     private final TrackingAddressDraft trackingAddressDraft = new TrackingAddressDraft();
+    private final TrackingStartStatus.LocalDispatchFeedback trackingDispatchFeedback = new TrackingStartStatus.LocalDispatchFeedback();
     private final Object imuPriorityOwner=new Object();
     private void cancelImuPriorityConsent(){ImuTrafficPriority.LOCAL_CONSENT.cancel(imuPriorityOwner);}
     private final Object h2PairingOwner=new Object();
@@ -693,7 +694,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
                 getSharedPreferences("vr_settings", MODE_PRIVATE).getString("ui_pc_draft", "")));
         ipInput.addTextChangedListener(new android.text.TextWatcher(){
             public void beforeTextChanged(CharSequence s,int start,int count,int after){}
-            public void onTextChanged(CharSequence s,int start,int before,int count){ipInput.setError(null);cancelImuPriorityConsent();cancelH2Pairing();}
+            public void onTextChanged(CharSequence s,int start,int before,int count){ipInput.setError(null);trackingDispatchFeedback.clearStart();cancelImuPriorityConsent();cancelH2Pairing();}
             public void afterTextChanged(android.text.Editable s){}
         });
         ipInput.setHint(text(R.string.ui_pc_address));
@@ -713,7 +714,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         startBtn.setOnClickListener(this);
         addWeighted(connectionRow, startBtn, 1.1f);
         trackingStartStatus=label(text(R.string.tracking_state_idle),12,UI_MUTED,false);
-        trackingStartStatus.setMaxLines(2);
+        trackingStartStatus.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
         bar.addView(connectionRow);bar.addView(trackingStartStatus);
         localHandoffStatus=label(text(R.string.local_handoff_unknown),12,UI_MUTED,false);
         localHandoffStatus.setMaxLines(2);bar.addView(localHandoffStatus);
@@ -994,6 +995,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             return;
         }
 
+        trackingDispatchFeedback.clear();
         String destination=null;
         if(action==ButtonAction.START){
             String raw=ipInput==null?"":ipInput.getText().toString();
@@ -1019,7 +1021,11 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             intent.putExtra(EXTRA_VIDEO_STOP, token);
             updateStartButton();
             stopVideoReceiver();
-            if (!dispatchTrackingIntent(intent)) videoStopHandled(token);
+            if (!dispatchTrackingIntent(intent)) {
+                trackingDispatchFeedback.failed(TrackingStartStatus.DispatchFailure.STOP,VRFusionService.trackingStartPhase(),SystemClock.elapsedRealtime());
+                // The existing generic cleanup never issues a local Stop ACK.
+                videoStopHandled(token);
+            }
         } else {
             clearAlignmentSchematic();
             intent.setAction(VRFusionService.ACTION_START);
@@ -1032,6 +1038,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             else cancelImuPriorityConsent();
             boolean dispatched=dispatchTrackingIntent(intent);
             if(!dispatched)cancelImuPriorityConsent();
+            if(!dispatched)trackingDispatchFeedback.failed(TrackingStartStatus.DispatchFailure.START,VRFusionService.trackingStartPhase(),SystemClock.elapsedRealtime());
             if (dispatched && VIDEO_REQUESTS.acceptedStart()) startVideoReceiver();
             updateStartButton();
         }
@@ -1068,6 +1075,9 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             case SETUP_FAILED:label=running?R.string.tracking_state_setup_failed_previous:R.string.tracking_state_setup_failed;color=UI_WARN;break;
             default:label=R.string.tracking_state_idle;break;
         }
+        TrackingStartStatus.DispatchFailure dispatchFailure=trackingDispatchFeedback.current(phase,running,SystemClock.elapsedRealtime());
+        if(dispatchFailure==TrackingStartStatus.DispatchFailure.START){label=R.string.tracking_dispatch_start_failed;color=UI_WARN;}
+        else if(dispatchFailure==TrackingStartStatus.DispatchFailure.STOP){label=R.string.tracking_dispatch_stop_failed;color=UI_WARN;}
         setTextIfChanged(trackingStartStatus,text(label));trackingStartStatus.setTextColor(color);
         if(localHandoffStatus!=null){
             LocalHandoffStatus.State local=observeLocalHandoff();
@@ -2397,6 +2407,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         // Opening its own dialog naturally removes the Activity's focus.
         android.view.ViewTreeObserver.OnWindowFocusChangeListener gyroFocus = hasFocus -> {
             if(!hasFocus&&settingsPanel==panel&&settingsDialog==dialog){
+                panel.finishAdjustmentInputs();
                 panel.closeRecipe(true);
                 panel.clearVsyncView();panel.clearPlaybackStats();panel.clearPlaybackRoute();
                 panel.clearPowerDecoderObservation();panel.clearPowerDisplayObservation();
@@ -2414,6 +2425,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             panel.clearCodecAdvertisementView();
             panel.clearCodecDoctorView();
             panel.clearCalibrationPreviews();
+            panel.finishAdjustmentInputs();
             if(settingsDialog==dialog&&settingsPanel==panel){if(!h2ClosingSettings)cancelH2Pairing();h2ClosingSettings=false;}
             panel.clearPowerDecoderObservation();
             panel.clearPowerDisplayObservation();
@@ -4521,6 +4533,9 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             refreshPreviewInfo();
             preview.invalidate();
         }
+        private boolean playbackRouteVisible(View view){
+            return view!=null&&view.isShown()&&view.getGlobalVisibleRect(new android.graphics.Rect());
+        }
         private boolean playbackRouteAllowed(){
             Window window=dialog.getWindow();
             return android.os.Looper.myLooper()==android.os.Looper.getMainLooper()
@@ -4528,14 +4543,17 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
                     &&settingsPanel==this&&settingsDialog==dialog&&dialog.isShowing()&&window!=null
                     &&window.getDecorView().getWindowVisibility()==View.VISIBLE&&window.getDecorView().hasWindowFocus()
                     &&proximityInteractiveUnlocked()&&cameraDialog==null&&!UPDATES.busy()&&uiHandler!=null
-                    &&playbackRouteRead.isShown()&&playbackRouteRead.getGlobalVisibleRect(new android.graphics.Rect());
+                    &&(playbackRouteVisible(playbackRouteRead)||playbackRouteVisible(playbackRouteReport)||playbackRouteVisible(playbackRouteCopy));
         }
         private void beginPlaybackRoute(){
-            if(!playbackRouteAllowed())return;
+            // Acquisition still requires the actual Read control, not simply
+            // another visible piece of this adjacent report section.
+            if(!playbackRouteAllowed()||!playbackRouteVisible(playbackRouteRead))return;
             Object flight=PlaybackRouteEvidence.LOCAL.acquire();if(flight==null)return;
             AudioDuplex.PlaybackRouteRequest request=VRFusionService.beginLocalPlaybackRoute();
             if(request==null){PlaybackRouteEvidence.LOCAL.release(flight);clearPlaybackRoute();return;}
-            playbackRouteRequest=request;playbackRouteKind=null;setTextIfChanged(playbackRouteCopy,text(R.string.local_diag_copy));refreshPlaybackRoute();
+            clearPlaybackRoute();playbackRouteRequest=request;refreshPlaybackRoute();
+            if(playbackRouteRequest!=request){PlaybackRouteEvidence.LOCAL.release(flight);return;}
             Handler handler=uiHandler;
             try{new Thread(()->{
                 PlaybackRouteEvidence.Kind result;
@@ -4544,6 +4562,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             },"VRFusion-playback-route-read").start();}catch(RuntimeException e){PlaybackRouteEvidence.LOCAL.release(flight);clearPlaybackRoute();}
         }
         private void clearPlaybackRoute(){
+            if(playbackRouteRequest!=null)playbackRouteRequest.cancel();
             playbackRouteRequest=null;playbackRouteKind=null;
             if(playbackRouteReport!=null)setTextIfChanged(playbackRouteReport,text(R.string.playback_route_unknown));
             if(playbackRouteCopy!=null){playbackRouteCopy.setEnabled(false);setTextIfChanged(playbackRouteCopy,text(R.string.local_diag_copy));}
@@ -4559,7 +4578,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         private void refreshPlaybackRoute(){
             if(playbackRouteRead==null||playbackRouteReport==null||playbackRouteCopy==null)return;
             boolean allowed=playbackRouteAllowed();
-            playbackRouteRead.setEnabled(allowed&&!PlaybackRouteEvidence.LOCAL.busy());
+            playbackRouteRead.setEnabled(allowed&&playbackRouteVisible(playbackRouteRead)&&!PlaybackRouteEvidence.LOCAL.busy());
             if(!allowed||playbackRouteRequest==null||!playbackRouteRequest.current()){clearPlaybackRoute();return;}
             playbackRouteCopy.setEnabled(LocalDiagnosticExport.playbackRoute(playbackRouteKind)!=null);
             if(playbackRouteKind==null){setTextIfChanged(playbackRouteReport,text(R.string.playback_route_running));return;}
@@ -4778,7 +4797,23 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             refreshing = false;
         }
 
+        private boolean adjustmentInputAllowed(View control){
+            return !refreshing&&settingsNavigationAllowed()&&control.isEnabled()&&control.isShown()
+                    &&control.getGlobalVisibleRect(new android.graphics.Rect());
+        }
+        private void persistAdjustmentIfCurrent(boolean requested){
+            // Focus may already have left during an interrupted drag. Save
+            // accepted values only if this exact Activity/panel still owns them.
+            if(requested&&activeMainActivity==MainActivity.this&&settingsPanel==this&&settingsDialog==dialog)
+                saveDisplaySettings();
+        }
+        void finishAdjustmentInputs(){
+            boolean dirty=false;
+            for(AdjustmentRow row:adjustments)dirty|=row.input.finishTouch();
+            persistAdjustmentIfCurrent(dirty);
+        }
         final class AdjustmentRow {
+            final AdjustmentInputSession input=new AdjustmentInputSession();
             final LinearLayout layout;
             final TextView value;
             final SeekBar slider;
@@ -4786,16 +4821,16 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             final int min, max, step;
             final IntSupplier get;
             final IntConsumer set;
-            final String unit;
+            final String unit,title;
             final boolean signed;
             AdjustmentRow(int id, int min, int max, int step, IntSupplier get, IntConsumer set,
                           String unit, boolean signed) {
                 this.min = min; this.max = max; this.step = step; this.get = get; this.set = set;
-                this.unit = unit; this.signed = signed;
+                this.unit = unit; this.signed = signed; this.title = text(id);
                 layout = column();
                 layout.setPadding(dp(2), dp(2), dp(2), dp(3));
                 LinearLayout header = row();
-                TextView name = label(text(id), 13, UI_TEXT, true);
+                TextView name = label(title, 13, UI_TEXT, true);
                 addWeighted(header, name, 1);
                 value = label("", 13, 0xff94d3ff, true);
                 value.setGravity(Gravity.END);
@@ -4804,47 +4839,74 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
                 LinearLayout adjust = row();
                 minus = createStyledButton("-", UI_CARD);
                 plus = createStyledButton("+", UI_CARD);
-                minus.setContentDescription(text(R.string.ui_decrease, text(id)));
-                plus.setContentDescription(text(R.string.ui_increase, text(id)));
+                minus.setContentDescription(text(R.string.ui_decrease, title));
+                plus.setContentDescription(text(R.string.ui_increase, title));
                 adjust.addView(minus, new LinearLayout.LayoutParams(dp(48), dp(48)));
-                slider = new SeekBar(MainActivity.this);
-                slider.setContentDescription(text(id));
+                slider = new SeekBar(MainActivity.this){
+                    @Override public boolean performAccessibilityAction(int action,Bundle args){
+                        // Native scroll accessibility steps are range-relative.
+                        // Match the existing +/- step, without changing direct
+                        // set-progress or other native accessibility actions.
+                        if(action==AccessibilityNodeInfo.ACTION_SCROLL_FORWARD||action==AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD)
+                            return stepBy(this,action==AccessibilityNodeInfo.ACTION_SCROLL_FORWARD?step:-step);
+                        return super.performAccessibilityAction(action,args);
+                    }
+                };
+                slider.setContentDescription(title);
                 slider.setMax(max - min);
+                slider.setKeyProgressIncrement(step);
+                slider.setSaveEnabled(false);
                 slider.setPadding(dp(8), 0, dp(8), 0);
                 slider.setProgressTintList(ColorStateList.valueOf(0xff6cb8f7));
                 slider.setThumbTintList(ColorStateList.valueOf(0xff94d3ff));
                 adjust.addView(slider, new LinearLayout.LayoutParams(0, dp(48), 1f));
                 adjust.addView(plus, new LinearLayout.LayoutParams(dp(48), dp(48)));
                 layout.addView(adjust);
-                minus.setOnClickListener(v -> change(get.getAsInt() - step, true));
-                plus.setOnClickListener(v -> change(get.getAsInt() + step, true));
+                minus.setOnClickListener(v -> stepBy(minus,-step));
+                plus.setOnClickListener(v -> stepBy(plus,step));
                 slider.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
-                    private boolean dirty;
                     public void onProgressChanged(SeekBar bar, int progress, boolean fromUser) {
-                        if (fromUser && !refreshing && change(min + progress, false)) dirty = true;
+                        if(!fromUser||refreshing)return;
+                        if(!adjustmentInputAllowed(slider)){refresh();return;}
+                        // Keyboard and accessibility changes have no touch-stop
+                        // callback. Persist a changed discrete value immediately.
+                        persistAdjustmentIfCurrent(input.changed(change(min + progress)));
                     }
-                    public void onStartTrackingTouch(SeekBar bar) { dirty = false; }
+                    public void onStartTrackingTouch(SeekBar bar) {
+                        if(adjustmentInputAllowed(slider))input.beginTouch();
+                    }
                     public void onStopTrackingTouch(SeekBar bar) {
-                        if (dirty) {
-                            dirty = false;
-                            saveDisplaySettings();
-                        }
+                        persistAdjustmentIfCurrent(input.finishTouch());
                     }
                 });
             }
-            boolean change(int requested, boolean persist) {
+            private boolean stepBy(View control,int delta){
+                if(!adjustmentInputAllowed(control))return false;
+                boolean changed=change(get.getAsInt()+delta);
+                persistAdjustmentIfCurrent(input.discrete(changed));
+                return changed;
+            }
+            boolean change(int requested) {
                 int next = Math.max(min, Math.min(max, requested));
                 if (next == get.getAsInt()) return false;
                 clearRecipeRollback();set.accept(next);
                 applyDisplaySettings();
-                if (persist) saveDisplaySettings();
                 return true;
             }
             void refresh() {
                 int current = Math.max(min, Math.min(max, get.getAsInt()));
                 if (slider.getProgress() != current - min) slider.setProgress(current - min);
-                setTextIfChanged(value, (signed && current > 0 ? "+" : "") + current + unit);
-                value.setContentDescription(value.getText());
+                String displayed=(signed && current > 0 ? "+" : "") + current + unit;
+                setTextIfChanged(value,displayed);
+                if(!TextUtils.equals(value.getContentDescription(),displayed))value.setContentDescription(displayed);
+                // Native progress is offset from min and may be announced as a
+                // percentage. Report the same real units/value shown in the row.
+                if(Build.VERSION.SDK_INT>=Build.VERSION_CODES.R){
+                    if(!TextUtils.equals(slider.getStateDescription(),displayed))slider.setStateDescription(displayed);
+                }else{
+                    String accessible=title+": "+displayed;
+                    if(!TextUtils.equals(slider.getContentDescription(),accessible))slider.setContentDescription(accessible);
+                }
                 minus.setEnabled(current > min);
                 plus.setEnabled(current < max);
             }
@@ -4875,6 +4937,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     private void makeCurrentActivity() {
         MainActivity previous = activeMainActivity;
         if (previous != null && previous != this) {
+            if(previous.settingsPanel!=null)previous.settingsPanel.finishAdjustmentInputs();
             previous.cancelImuPriorityConsent();
             previous.cancelH2Pairing();
             previous.retireCableTurn();
@@ -4975,6 +5038,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
 
     @Override
     protected void onPause() {
+        if(settingsPanel!=null)settingsPanel.finishAdjustmentInputs();
         cancelImuPriorityConsent();
         cancelH2Pairing();
         if(settingsPanel!=null){settingsPanel.clearPowerDecoderObservation();settingsPanel.clearPowerDisplayObservation();settingsPanel.clearPlaybackStats();settingsPanel.clearPlaybackRoute();}

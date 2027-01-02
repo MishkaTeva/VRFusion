@@ -2,8 +2,23 @@
 #include "h2_wire.h"
 #include "h2_au_frame.h"
 #include <functional>
+#include <memory>
 
 namespace vrfusion_native::h2 {
+// Non-owning synchronous callback bound to one source frame. No allocation,
+// timestamp from the phone, or change to the authenticated session scope.
+// A transport must not retain this borrowed callback beyond WriteFirst.
+// Invalid/throwing observations are not a benign frame-age expiry.
+struct SourceAgeFence {
+    const void* context=nullptr;
+    FrameAge (*read)(const void*) noexcept=nullptr;
+    FrameAge Current()const noexcept{return read?read(context):FrameAge::Invalid;}
+    template<class Observe> static SourceAgeFence Bind(const Observe& observation)noexcept{
+        return {std::addressof(observation),[](const void* contextPtr)noexcept{
+            try{return (*static_cast<const Observe*>(contextPtr))();}catch(...){return FrameAge::Invalid;}
+        }};
+    }
+};
 // Dedicated authenticated byte stream, never the legacy socket. The owner
 // provides bounded transaction windows; Poll returns 0 only for no data,
 // negative for EOF/terminal failure, positive plaintext bytes otherwise.
@@ -12,6 +27,12 @@ struct SenderTransport {
     virtual bool Current() noexcept=0;
     virtual bool Window(unsigned ms) noexcept=0;
     virtual ptrdiff_t Write(const uint8_t*,size_t) noexcept=0;
+    // Called only for the first header fragment of an admitted AU. Concrete
+    // transports with additional owner probes override this to check source
+    // age after those probes, immediately before their native write boundary.
+    virtual ptrdiff_t WriteFirst(const uint8_t* p,size_t n,SourceAgeFence source)noexcept{
+        return source.Current()==FrameAge::Fresh?Write(p,n):-1;
+    }
     virtual bool Flush() noexcept=0;
     virtual ptrdiff_t Poll(uint8_t*,size_t) noexcept=0;
     virtual void Close() noexcept=0;
@@ -44,6 +65,12 @@ class SenderSession {
     ptrdiff_t WritePart(const uint8_t* p,size_t n){
         if(!Lease())return -1;
         const auto written=transport_.Write(p,n);
+        if(written<=0||static_cast<size_t>(written)>n||!Lease())return -1;
+        return written;
+    }
+    ptrdiff_t WriteFirstPart(const uint8_t* p,size_t n,SourceAgeFence source){
+        if(!Lease())return -1;
+        const auto written=transport_.WriteFirst(p,n,source);
         if(written<=0||static_cast<size_t>(written)>n||!Lease())return -1;
         return written;
     }
@@ -96,6 +123,20 @@ class SenderSession {
         }
         return Lease()||Retire(); // bounded per frame; continuation next poll
     }
+    enum class ReadyOutcome { Ready, Dropped, Retired };
+    ReadyOutcome AwaitSource(SourceAgeFence source){
+        // Unlike the pre-encode wait, this loop owns an already encoded AU.
+        // Do not wait out a full decoder lease with an expired source frame.
+        for(unsigned i=0;i<1100;++i){
+            if(!Pump())return ReadyOutcome::Retired;
+            const auto age=source.Current();
+            if(age==FrameAge::Expired)return Lease()?ReadyOutcome::Dropped:ReadyOutcome::Retired;
+            if(age!=FrameAge::Fresh)return ReadyOutcome::Retired;
+            if(ack_.ReadyToAdmit())return ReadyOutcome::Ready;
+            wait_();
+        }
+        return ReadyOutcome::Retired;
+    }
 public:
     SenderSession(SenderTransport& t,Scope scope,std::string challenge,std::function<int64_t()> now,std::function<void()> wait):
         transport_(t),scope_(scope),challenge_(std::move(challenge)),now_(std::move(now)),wait_(std::move(wait)),
@@ -120,12 +161,36 @@ public:
     // Nonblocking check for an already admitted ownership/geometry stage.
     // Wait for startup output BEFORE taking a producer keyed texture.
     bool CheckReady(){try{return Pump()&&ack_.ReadyToAdmit();}catch(...){return Retire();}}
-    bool SendAu(const uint8_t* data,size_t n){
+    template<class Observe> bool SendAu(const uint8_t* data,size_t n,const Observe& observation){
         try{
-            if(!AllowEncode()||!transport_.Window(500))return Retire();
-            auto admit=[&](int64_t ordinal,bool startup){if(!ack_.Accept(Event::AccessUnit,binding_.get(),scope_,now_(),binding_->decoder,ordinal,startup))return false;sent_=ordinal;return true;};
-            auto write=[&](const uint8_t* p,size_t bytes){return WritePart(p,bytes);};
-            if(!sender_.Send(data,n,admit,write)||!Flush())return Retire();
+            const auto source=SourceAgeFence::Bind(observation);
+            const auto ready=AwaitSource(source);
+            if(ready==ReadyOutcome::Dropped)return false;
+            if(ready!=ReadyOutcome::Ready||!transport_.Window(500)||!Lease())return Retire();
+            const auto afterWait=source.Current();
+            if(afterWait==FrameAge::Expired){if(!Lease())return Retire();return false;} // no admission yet
+            if(afterWait!=FrameAge::Fresh)return Retire();
+            auto admit=[&](int64_t ordinal,bool startup){
+                // Validation/owner probing may consume the source age budget.
+                if(!Lease())return au::Admission::Reject;
+                const auto age=source.Current();
+                if(age==FrameAge::Expired)return Lease()?au::Admission::DropBeforeAdmission:au::Admission::Reject;
+                if(age!=FrameAge::Fresh||!ack_.Accept(Event::AccessUnit,binding_.get(),scope_,now_(),binding_->decoder,ordinal,startup))
+                    return au::Admission::Reject;
+                sent_=ordinal;return au::Admission::Accept;
+            };
+            bool first=true;
+            auto write=[&](const uint8_t* payloadBytes,size_t bytes){
+                if(!first)return WritePart(payloadBytes,bytes);
+                first=false;
+                // ACK admission is irreversible; a stale first-byte fence is
+                // now terminal, not a reusable ordinal. Once any byte enters
+                // the stream, retain the original finish-or-retire behavior.
+                return WriteFirstPart(payloadBytes,bytes,source);
+            };
+            const auto outcome=sender_.TrySend(data,n,admit,write);
+            if(outcome==au::SendOutcome::Dropped)return false;
+            if(outcome!=au::SendOutcome::Sent||!Flush())return Retire();
             return Pump();
         }catch(...){return Retire();}
     }

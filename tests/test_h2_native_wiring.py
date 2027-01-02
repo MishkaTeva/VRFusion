@@ -31,7 +31,12 @@ class NativeH2Wiring(unittest.TestCase):
         self.assertLess(run.index('configureSelectedH2()'), run.index('configureScale()'))
         self.assertLess(run.index('configureScale()'), run.index('initEncoder()'))
         self.assertIn('if(!selectedSender)tcp.connectTo(a);', run)
-        self.assertIn('returnselectedSender->SendAu(reinterpret_cast<constuint8_t*>(p),n)', native)
+        self.assertIn('constbooldelivered=selectedSender->SendAu(reinterpret_cast<constuint8_t*>(p),n,sourceAge)', native)
+        self.assertIn('if(ageRejected)ageDrops.Note(static_cast<uint64_t>(auEpoch),true);', native)
+        selected = compact("tools/native_nvenc/h2_selected_transport.h")
+        first = selected[selected.index("WriteFirst("):selected.index("boolFlush()")]
+        self.assertIn('if(!Current()||source.Current()!=FrameAge::Fresh)return-1;', first)
+        self.assertLess(first.index('source.Current()'), first.index('h2_selected_write('))
         self.assertIn('if(selectedSender){selectedSender->Stop();selectedSender.reset();}', native)
         self.assertIn('selectedSender->Start()', native)
 
@@ -47,7 +52,64 @@ class NativeH2Wiring(unittest.TestCase):
         self.assertIn('b"H2_PAIR\\n"', parent)
         self.assertIn('b"H2_OPEN\\n"', parent)
         self.assertIn("self.h2_preview.reconcile(h2_route.as_ref())", ui)
-        self.assertIn("!self.h2_preview.busy()&&!target_locked", ui)
+        # Typed readiness replaced the old inline conjunction. Inspect the
+        # actual initializer, not an unrelated H2/status display in main.rs.
+        # The Rust exact_old_start_truth_table_and_every_blocker test exercises
+        # all 512 combinations of this same nine-input policy.
+        gates = re.search(
+            r"letreadiness=start_readiness::Readiness::evaluate\(start_readiness::Gates\{([^{}]*)\}\);",
+            ui,
+        )
+        self.assertIsNotNone(gates, "Start must evaluate the typed readiness policy")
+        fields = [part.split(":", 1) for part in gates.group(1).rstrip(",").split(",")]
+        mapping = {field[0]: field[-1] for field in fields}
+        self.assertEqual(len(fields), 9)
+        self.assertEqual(mapping, {
+            "exclusive_retirement_blocked": "self.exclusive_handoff.blocks_start()",
+            "preview": "self.preview",
+            "update_in_progress": "update_in_progress",
+            "operation_pending": "any_pending",
+            "h2_busy": "self.h2_preview.busy()",
+            "selection_locked": "target_locked",
+            "destination_available": "destination.is_some()",
+            "video_mode_available": "selected_mode_available",
+            "bitrate_valid": "selected_bitrate_valid",
+        })
+        policy = compact("vrfusion_ui/src/start_readiness.rs")
+        flags = re.search(r"letflags=\[(.*?)\];", policy)
+        self.assertIsNotNone(flags, "Typed readiness must evaluate blocker flags")
+        pairs = re.findall(r"\((!?g\.[a-z0-9_]+),(Blocker::[A-Za-z0-9_]+)\)", flags.group(1))
+        self.assertEqual(len(pairs), 9)
+        self.assertEqual(dict(pairs), {
+            "g.preview": "Blocker::Preview",
+            "g.update_in_progress": "Blocker::Update",
+            "g.operation_pending": "Blocker::Operation",
+            "g.exclusive_retirement_blocked": "Blocker::ExclusiveRetirement",
+            "g.h2_busy": "Blocker::H2",
+            "g.selection_locked": "Blocker::Selection",
+            "!g.destination_available": "Blocker::Destination",
+            "!g.video_mode_available": "Blocker::VideoMode",
+            "!g.bitrate_valid": "Blocker::Bitrate",
+        })
+        self.assertIn("fncan_start(self)->bool{self.0==0}", policy)
+        self.assertIn("letresponse=ui.add_enabled(self.can_start(),button);", policy)
+        # All existing Start modes consume the readiness decision. Do not let
+        # experimental or direct-LAN modes bypass H2/selection ownership.
+        controls = ui[gates.end():ui.index("ifordinary_start||contrast_start", gates.end())]
+        self.assertIn("letcan_start=readiness.can_start();", controls)
+        self.assertIn("letordinary_start=readiness.start_button(ui,en,start_btn).clicked();", controls)
+        for start_guard in (
+            "letcontrast_start=self.tab==Tab::Optics&&sdr_contrast_ui::draw(ui,en,can_start&&!ordinary_start",
+            "letcenter_qp_start=self.tab==Tab::Optics&&crate::sdr_contrast_ui::draw_center_qp(ui,en,can_start&&!ordinary_start",
+            "lethdr_pip_start=self.tab==Tab::Optics&&crate::sdr_contrast_ui::draw_hdr_pip(ui,en,can_start&&!ordinary_start",
+            "letexclusive_start=self.tab==Tab::Optics&&ui.add_enabled(can_start&&!ordinary_start",
+            "letstart=ui.add_enabled(can_start&&!ordinary_start",
+            "letreading=ui.add_enabled(can_start&&!ordinary_start",
+            "letcan_companion=can_start&&!closing",
+            "letcompanion_start=ui.add_enabled(can_companion&&ready.is_some()",
+            "letdirect_start=st.lan_selection&&ui.add_enabled(can_start&&!ordinary_start",
+        ):
+            self.assertIn(start_guard, controls)
         self.assertIn("drop(self.0.stdin.take())", parent)
 
     def test_candidate_cli_closed_pipe_never_starts_native_resources(self):

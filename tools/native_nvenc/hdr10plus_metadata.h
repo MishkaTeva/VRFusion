@@ -8,6 +8,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <stdexcept>
 #include <vector>
@@ -200,6 +201,110 @@ inline std::vector<std::uint8_t> PrefixSei(const Payload& payload) {
     append(0x80); // rbsp_trailing_bits
     return nal;
 }
+namespace detail {
+// Borrow a single bounded SEI EBSP. Decode only the bytes the parser needs;
+// copying this cursor for trailing-bit lookahead does not own/copy payload.
+// The producer AU size is already bounded by the native consumer.
+class SeiReader {
+    const std::uint8_t* data_;
+    std::size_t pos_,end_;
+    unsigned zeros_=0;
+public:
+    enum class Result { Byte, End, Invalid };
+    SeiReader(const std::uint8_t* data,std::size_t start,std::size_t end) noexcept
+        :data_(data),pos_(start),end_(end){}
+    std::size_t RemainingEbsp()const noexcept{return end_-pos_;}
+    Result Read(std::uint8_t& value) noexcept {
+        if(pos_==end_)return Result::End;
+        value=data_[pos_++];
+        if(zeros_>=2){
+            if(value<=2)return Result::Invalid;
+            if(value==3){
+                // In the old full-RBSP decoder this escape resets the zero
+                // counter, and only the following decoded byte is retained.
+                if(pos_==end_||data_[pos_]>3)return Result::Invalid;
+                zeros_=0;value=data_[pos_++];
+            }
+        }
+        zeros_=value==0?zeros_+1:0;
+        return Result::Byte;
+    }
+    bool Number(std::uint8_t first,std::size_t& out) noexcept {
+        out=first;
+        while(first==255){
+            if(Read(first)!=Result::Byte||out>(std::numeric_limits<std::size_t>::max)()-first)return false;
+            out+=first;
+        }
+        return true;
+    }
+    bool Skip(std::size_t count) noexcept {
+        if(count>RemainingEbsp())return false; // decoded bytes cannot outnumber EBSP bytes
+        while(count){
+            const auto limit=(std::min)(count,RemainingEbsp());
+            // Unrelated large SEI may be mostly nonzero. A nonzero run from
+            // a clean escape state is valid byte-for-byte, so skip in bulk.
+            // A zero or pending escape always returns to the exact decoder.
+            if(zeros_==0&&limit>=16&&data_[pos_]&&data_[pos_+1]&&data_[pos_+2]){
+                const auto* begin=data_+pos_;
+                const auto* zero=static_cast<const std::uint8_t*>(std::memchr(begin+3,0,limit-3));
+                const auto run=zero?static_cast<std::size_t>(zero-begin):limit;
+                pos_+=run;count-=run;continue;
+            }
+            std::uint8_t ignored=0;
+            if(Read(ignored)!=Result::Byte)return false;
+            --count;
+        }
+        return true;
+    }
+};
+
+inline bool VerifySei(const std::uint8_t* data,std::size_t start,std::size_t end,
+                      unsigned nalType,bool picture,const Payload& expected,unsigned& matches) noexcept {
+    using Result=SeiReader::Result;
+    SeiReader reader(data,start,end);
+    for(;;){
+        std::uint8_t first=0;
+        if(reader.Read(first)!=Result::Byte)return false; // trailing bits required
+        if(first==0x80){
+            // 0x80 is trailing bits only when every remaining decoded byte
+            // is zero. Otherwise it can be an unrelated SEI payload type.
+            auto tail=reader;
+            std::uint8_t v=0;
+            for(;;){
+                const auto r=tail.Read(v);
+                if(r==Result::End)return true;
+                if(r==Result::Invalid)return false;
+                if(v!=0)break;
+            }
+        }
+        std::size_t payloadType=0,length=0;
+        if(!reader.Number(first,payloadType)||reader.Read(first)!=Result::Byte||
+           !reader.Number(first,length)||length>reader.RemainingEbsp())return false;
+        if(payloadType!=4||length<kT35Header.size()){
+            if(!reader.Skip(length))return false;
+            continue;
+        }
+        bool header=true;
+        for(const auto wanted:kT35Header){
+            std::uint8_t v=0;
+            if(reader.Read(v)!=Result::Byte)return false;
+            if(v!=wanted)header=false;
+        }
+        if(!header){
+            if(!reader.Skip(length-kT35Header.size()))return false;
+            continue;
+        }
+        if(nalType!=39||picture||length!=expected.size()||matches!=0||
+           !std::equal(kT35Header.begin(),kT35Header.end(),expected.begin()))return false;
+        for(std::size_t i=kT35Header.size();i<length;++i){
+            std::uint8_t v=0;
+            if(reader.Read(v)!=Result::Byte||v!=expected[i])return false;
+        }
+        ++matches;
+    }
+}
+} // namespace detail
+
 // Verify actual encoded HEVC AU: exactly one matching, pre-picture prefix
 // HDR10+ registered T.35 payload, no duplicate/different HDR10+ message.
 // This complements the consumer's frame sequence/epoch and AU validators;
@@ -228,54 +333,8 @@ inline bool HasExactT35(const std::uint8_t* data, std::size_t size, const Payloa
             }
             if(end-payload<3)return false;
             if (type <= 31) picture = true;
-            if (type == 39 || type == 40) {
-                std::vector<std::uint8_t> rbsp;
-                rbsp.reserve(end - payload - 2);
-                unsigned zeros = 0;
-                for (std::size_t i = payload + 2; i < end; ++i) {
-                    const auto v = data[i];
-                    if (zeros >= 2) {
-                        // HEVC EBSP must escape 00 00 {00,01,02,03}.
-                        // Reconstructing the expected payload is insufficient
-                        // if the bytes sent to the decoder violate that syntax.
-                        if (v <= 2) return false;
-                        if (v == 3) {
-                            if (i + 1 == end || data[i+1] > 3) return false;
-                            zeros = 0;
-                            continue;
-                        }
-                    }
-                    rbsp.push_back(v);
-                    zeros = v == 0 ? zeros + 1 : 0;
-                }
-                std::size_t i = 0;
-                bool trailing = false;
-                const auto number = [&](std::size_t& out)->bool {
-                    out = 0;
-                    while (i < rbsp.size()) {
-                        const auto v = rbsp[i++];
-                        if (out > (std::numeric_limits<std::size_t>::max)() - v) return false;
-                        out += v;
-                        if (v != 255) return true;
-                    }
-                    return false;
-                };
-                while (i < rbsp.size()) {
-                    if (rbsp[i] == 0x80 && std::all_of(rbsp.begin()+i+1,rbsp.end(),[](auto v){return v == 0;})) {
-                        trailing = true;
-                        break;
-                    }
-                    std::size_t payloadType = 0, length = 0;
-                    if (!number(payloadType) || !number(length) || length > rbsp.size() - i) return false;
-                    if (payloadType == 4 && length >= kT35Header.size() &&
-                        std::equal(kT35Header.begin(), kT35Header.end(), rbsp.begin()+i)) {
-                        if (type != 39 || picture || length != expected.size() ||
-                            !std::equal(expected.begin(), expected.end(), rbsp.begin()+i) || ++matches != 1) return false;
-                    }
-                    i += length;
-                }
-                if (!trailing) return false;
-            }
+            if ((type == 39 || type == 40)&&
+                !detail::VerifySei(data,payload+2,end,type,picture,expected,matches))return false;
             start=next;
         }
         return picture && matches == 1;

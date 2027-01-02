@@ -69,12 +69,15 @@ final class AudioDuplex implements AutoCloseable {
     PlaybackRouteRequest beginPlaybackRoute(){Connection c=current;return fresh()&&c!=null?c.beginPlaybackRoute():null;}
     /** Exact already-playing track only. Cancel/stop invalidates the ticket before or after a vendor read. */
     final class PlaybackRouteRequest {
-        private final Connection owner;private final AudioTrack track;private final Object lifetime,muteEpoch;private final long epoch,requested;
+        private final Connection owner;private final AudioTrack track;private final Object lifetime,muteEpoch;private final long epoch;
+        private final PlaybackRouteEvidence.Request evidence;
         private PlaybackRouteRequest(Connection owner,AudioTrack track,Object lifetime,Object muteEpoch,long epoch,long requested){
-            this.owner=owner;this.track=track;this.lifetime=lifetime;this.muteEpoch=muteEpoch;this.epoch=epoch;this.requested=requested;
+            this.owner=owner;this.track=track;this.lifetime=lifetime;this.muteEpoch=muteEpoch;this.epoch=epoch;
+            evidence=new PlaybackRouteEvidence.Request(requested);
         }
-        boolean current(){return PlaybackRouteEvidence.fresh(requested,SystemClock.elapsedRealtime())&&owner.routeCurrent(this);}
-        PlaybackRouteEvidence.Kind read(){return PlaybackRouteEvidence.observe(requested,SystemClock::elapsedRealtime,this::current,()->readPlaybackRoute(track));}
+        boolean current(){return evidence.current(SystemClock::elapsedRealtime,owner.routeCurrent(this));}
+        PlaybackRouteEvidence.Kind read(){return evidence.read(SystemClock::elapsedRealtime,()->owner.routeCurrent(this),()->readPlaybackRoute(track));}
+        void cancel(){evidence.cancel();}
     }
     private static PlaybackRouteEvidence.Kind readPlaybackRoute(AudioTrack track){
         AudioDeviceInfo device=track.getRoutedDevice();

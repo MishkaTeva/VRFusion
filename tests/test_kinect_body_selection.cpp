@@ -1,4 +1,5 @@
 #include "../driver_vrfusion/src/kinect_body_selection.h"
+#include "../driver_vrfusion/src/kinect_smoothing.h"
 #include "../driver_vrfusion/src/kinect_pair_cadence.h"
 #include "../driver_vrfusion/src/kinect_diagnostic.h"
 #include "../driver_vrfusion/src/driver_command_dispatch.h"
@@ -191,6 +192,71 @@ void DiagnosticsOnly() {
     for(auto bad:{"GET_KINECT_DIAG 1","GET_KINECT_DIAG ","GET_KINECT_DIAG\n"," GET_KINECT_DIAG","get_kinect_diag","GET_KINECT_DIAG_EXTRA"})
         assert(!ParseDriverCommand(bad).valid);
 }
+// Shared SDK-shaped fixture, with explicit raw metadata and mutable positions.
+struct SmoothVector { float x=0,y=0,z=0,w=0; };
+struct SmoothBody {
+    uint32_t eTrackingState=0,dwTrackingID=0,dwEnrollmentIndex=0,dwUserIndex=0,dwQualityFlags=0;
+    uint32_t eSkeletonPositionTrackingState[3]{};
+    SmoothVector Position{},SkeletonPositions[3]{};
+};
+struct SmoothFrame {
+    struct { int64_t QuadPart=1; } liTimeStamp;
+    uint32_t dwFrameNumber=1,dwFlags=0;
+    SmoothVector vFloorClipPlane{},vNormalToGravity{};
+    SmoothBody SkeletonData[6]{};
+};
+void SmoothingTransaction() {
+    using namespace vrfusion;
+    SmoothFrame raw;
+    raw.vFloorClipPlane.x=std::numeric_limits<float>::quiet_NaN();
+    raw.SkeletonData[0].eTrackingState=2;
+    raw.SkeletonData[0].dwTrackingID=123;
+    raw.SkeletonData[0].eSkeletonPositionTrackingState[0]=2;
+    raw.SkeletonData[0].SkeletonPositions[0].x=0.1f;
+    SmoothFrame working=raw;
+    KinectSdkSmoothing mode;
+    int calls=0;
+    const auto run=[&](float requested,int mutation) {
+        working=raw;
+        return mode.Observe(requested,[&](float amount){
+            return ApplyKinectSdkSmoothing(raw,working,amount,[&](auto& f,float sm){
+                assert(sm>0.0f&&sm<=0.9f);
+                ++calls;
+                f.SkeletonData[0].SkeletonPositions[0].x=0.2f;
+                f.SkeletonData[0].Position.x=0.3f;
+                switch(mutation){
+                    case 1:return false; // partial in/out write then SDK error
+                    case 2:++f.liTimeStamp.QuadPart;break;
+                    case 3:++f.dwFrameNumber;break;
+                    case 4:++f.dwFlags;break;
+                    case 5:f.vFloorClipPlane.x=0;break;
+                    case 6:f.vNormalToGravity.w=1;break;
+                    case 7:f.SkeletonData[0].eTrackingState=0;break;
+                    case 8:++f.SkeletonData[0].dwTrackingID;break;
+                    case 9:++f.SkeletonData[0].dwEnrollmentIndex;break;
+                    case 10:++f.SkeletonData[0].dwUserIndex;break;
+                    case 11:++f.SkeletonData[0].dwQualityFlags;break;
+                    case 12:f.SkeletonData[0].eSkeletonPositionTrackingState[0]=1;break;
+                    case 13:f.SkeletonData[5].eTrackingState=2;f.SkeletonData[5].dwTrackingID=123;break;
+                }
+                return true;
+            });
+        });
+    };
+    auto d=run(0.35f,0);
+    assert(d.enabled&&!d.modeChanged&&working.SkeletonData[0].SkeletonPositions[0].x==0.2f);
+    assert(working.SkeletonData[0].Position.x==0.3f&&SameKinectSmoothingMetadata(raw,working));
+    for(int mutation=1;mutation<=13;++mutation){
+        d=run(0.35f,mutation);
+        assert(!d.enabled&&d.modeChanged==(mutation==1));
+        assert(SameKinectSmoothingMetadata(raw,working));
+        assert(working.SkeletonData[0].SkeletonPositions[0].x==0.1f&&working.SkeletonData[0].Position.x==0.0f);
+    }
+    const int before=calls;
+    d=run(0.f,0);assert(!d.enabled&&!d.modeChanged&&calls==before);
+    d=run(0.35f,0);assert(d.enabled&&d.modeChanged);
+    d=run(0.f,0);assert(!d.enabled&&d.modeChanged&&calls==before+1);
+}
 void SdkPhaseDiagnostics() {
     using namespace vrfusion;
     KinectSdkPhaseSnapshot p;
@@ -221,6 +287,6 @@ int main() {
         std::puts("FAIL: selected body admitted after host clock rollback during loss");
         return 1;
     }
-    RollbackDuringGrace();DiagnosticsOnly();SdkPhaseDiagnostics();
-    std::puts("KINECT_BODY_SELECTION_PASS (8 groups, including rollback during loss)");
+    RollbackDuringGrace();DiagnosticsOnly();SdkPhaseDiagnostics();SmoothingTransaction();
+    std::puts("KINECT_BODY_SELECTION_PASS (9 groups, including failed SDK smoothing transaction)");
 }

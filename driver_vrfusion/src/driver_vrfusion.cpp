@@ -4053,7 +4053,12 @@ static void KinectThread() {
                 radarSkeleton.ClearHands(); // A newer inferred/empty frame must not retain old hands.
                 // Read once per acquired frame. 0% bypasses the SDK transform, not
                 // the independent downstream pose interpolation.
-                const auto smoothing = sdkSmoothing.Observe(g_kinectSmooth.load());
+                const auto smoothing = sdkSmoothing.Observe(g_kinectSmooth.load(), [&](float amount) {
+                    return vrfusion::ApplyKinectSdkSmoothing(rawConfidenceFrame, frame, amount,
+                        [&](NUI_SKELETON_FRAME& candidate, float sm) {
+                            return SafeSmoothSkeleton(sensor, &candidate, sm);
+                        });
+                });
                 if (smoothing.modeChanged) {
                     coupledHandsGuard.Reset();
                     resetChairSit();
@@ -4069,8 +4074,6 @@ static void KinectThread() {
                                          g_trackerLeftKnee,g_trackerRightKnee,g_trackerLeftElbow,g_trackerRightElbow})
                         if(tracker)tracker->RebaseSmoothingMode();
                 }
-                if (smoothing.enabled) SafeSmoothSkeleton(sensor, &frame, smoothing.amount);
-
                 const auto& floor = frame.vFloorClipPlane;
                 const bool floorMeasuredThisFrame=vrfusion::NormalizeKinectFloor(floor.x, floor.y, floor.z, floor.w, s_lastFloorPlane);
                 if (floorMeasuredThisFrame) {
@@ -4113,7 +4116,7 @@ static void KinectThread() {
                 std::array<vrfusion::KinectBodyCandidate,NUI_SKELETON_COUNT> candidates{};
                 int trackedCount=0,positionOnlyCount=0,invalidIdCount=0;
                 for (int i=0;i<NUI_SKELETON_COUNT;++i) {
-                    const auto& skel=frame.SkeletonData[i];
+                    const auto& skel=rawConfidenceFrame.SkeletonData[i];
                     const bool tracked=skel.eTrackingState==NUI_SKELETON_TRACKED;
                     candidates[static_cast<std::size_t>(i)]={tracked,static_cast<std::uint32_t>(skel.dwTrackingID)};
                     if(tracked) {++trackedCount;if(skel.dwTrackingID==0)++invalidIdCount;}
@@ -4845,9 +4848,12 @@ static void KinectThread() {
                         if (!g_optInChairSitGuard.load(std::memory_order_relaxed) || !guardRoomStable ||
                             !floorBasis.measured || !KinectObservationFresh(lastMeasuredFloorMs,skeletonSampleMs,vrfusion::kMaxFloorAgeMs) ||
                             configured(0) || placementChanged[0] || g_kinectSeated ||
-                            !headMeasured || !KinectObservationFresh(skeletonSampleMs,GetTickCount64(),100) ||
                             !chairSitSession.SyncHeightOffset(heightOffset)) {
                             resetChairSit();
+                        } else if (!headMeasured || !KinectObservationFresh(skeletonSampleMs,GetTickCount64(),100)) {
+                            // Current posture is unknown, but a qualified
+                            // standing reference for this body/room remains.
+                            chairSitSession.InterruptPosture();
                         } else {
                             const bool p2HipConf = (hipConf > 0.5f) && fresh(0);
                             if (p2HipConf) {
@@ -4874,12 +4880,13 @@ static void KinectThread() {
                             const double rightFootFloorY=pointOf(rfoot).y-heightOffset;
                             const bool feetBothMeasured=tracked(st_lfoot)&&tracked(st_rfoot)&&
                                 std::isfinite(leftFootFloorY)&&std::isfinite(rightFootFloorY);
-                            const bool feetGrounded =
-                                vrfusion_fbt::ChairFootGrounded(tracked(st_lfoot),leftFootFloorY) ||
-                                vrfusion_fbt::ChairFootGrounded(tracked(st_rfoot),rightFootFloorY);
+                            const bool leftFootGrounded=vrfusion_fbt::ChairFootGrounded(tracked(st_lfoot),leftFootFloorY);
+                            const bool rightFootGrounded=vrfusion_fbt::ChairFootGrounded(tracked(st_rfoot),rightFootFloorY);
+                            const bool feetGrounded=leftFootGrounded || rightFootGrounded;
                             const double physicalHeadY = hy-heightOffset;
-                            chairSitSession.MaybeSeedStanding(g_kinectSeated, headMeasured, torsoOk,
-                                hipsAndKneesOk, anklesOk, lKneeFlex, rKneeFlex, feetGrounded, physicalHeadY, torsoPitch);
+                            chairSitSession.MaybeSeedStanding(skeletonSampleMs, g_kinectSeated, headMeasured, torsoOk,
+                                hipsAndKneesOk, anklesOk, lKneeFlex, rKneeFlex,
+                                leftFootGrounded && rightFootGrounded, physicalHeadY, torsoPitch);
                             if (chairSitSession.standingHeadM > 0.9 && headMeasured) {
                                 vrfusion_fbt::ChairSitInput sin{};
                                 sin.enabled = true;
@@ -5257,6 +5264,7 @@ static void KinectThread() {
                     if(g_trackerLeftElbow)g_trackerLeftElbow->SetAdaptiveElbowOutput(false);
                     if(g_trackerRightElbow)g_trackerRightElbow->SetAdaptiveElbowOutput(false);
                     coupledHandsGuard.Reset();
+                    chairSitSession.InterruptPosture();
                     legKinematicsGuard.ReleaseLocks();
                     if (g_ctrlLeft) g_ctrlLeft->ResetThrowHistory();
                     if (g_ctrlRight) g_ctrlRight->ResetThrowHistory();
@@ -5290,6 +5298,7 @@ static void KinectThread() {
                 frameBudget.InterruptSkeletonWork();
                 skeletonDiag.Acquisition(vrfusion::KinectAcquisition::ReadFailed,0);
                 coupledHandsGuard.Reset();
+                chairSitSession.InterruptPosture();
                 legKinematicsGuard.ReleaseLocks();
                 if (g_ctrlLeft) g_ctrlLeft->ResetThrowHistory();
                 if (g_ctrlRight) g_ctrlRight->ResetThrowHistory();
@@ -5302,6 +5311,7 @@ static void KinectThread() {
             if(g_trackerRightElbow)g_trackerRightElbow->SetAdaptiveElbowOutput(false);
             frameBudget.InterruptSkeletonWork();
             coupledHandsGuard.Reset();
+            chairSitSession.InterruptPosture();
             legKinematicsGuard.ReleaseLocks();
             if (g_ctrlLeft) g_ctrlLeft->ResetThrowHistory();
             if (g_ctrlRight) g_ctrlRight->ResetThrowHistory();

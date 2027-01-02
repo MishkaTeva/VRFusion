@@ -12,6 +12,7 @@ mod radar;
 mod texture_backend;
 mod radar_texture;
 mod camera_texture;
+mod camera_status;
 mod menu_client;
 mod menu_panel;
 mod companion_client;
@@ -999,7 +1000,8 @@ fn main() {
             }
         }
 
-        // Update Kinect Camera VR Overlay (fail-closed on upload/show/hide errors)
+        // Update Kinect Camera VR Overlay (real image or synthetic no-image card;
+        // fail-closed on upload/show/hide errors).
         if let Some(h) = cam_handle {
             let mut upload = None;
             if let Some(enabled) = cam_enabled_since {

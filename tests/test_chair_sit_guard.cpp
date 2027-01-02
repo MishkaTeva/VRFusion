@@ -230,23 +230,49 @@ int main() {
         ChairSitSessionTracker s;
         s.SyncHeightOffset(0.0);
         s.RememberConfidentPelvis({0.1, 0.9, 0.0},100);
-        s.MaybeSeedStanding(false, true, true, true, false, 5.0, 5.0, true, 1.72, 2.0);
+        for(uint64_t t=10;t<=274;t+=33)
+            s.MaybeSeedStanding(t,false,true,true,true,false,5.0,5.0,true,1.72,2.0);
         assert(s.standingHeadM == 0.0);
-        s.MaybeSeedStanding(false, true, true, true, true, std::nullopt, 5.0, true, 1.72, 2.0);
+        for(uint64_t t=307;t<=571;t+=33)
+            s.MaybeSeedStanding(t,false,true,true,true,true,std::nullopt,5.0,true,1.72,2.0);
         assert(s.standingHeadM == 0.0);
-        s.MaybeSeedStanding(true, true, true, true, true, 5.0, 5.0, true, 1.72, 2.0);
+        for(uint64_t t=604;t<=868;t+=33)
+            s.MaybeSeedStanding(t,true,true,true,true,true,5.0,5.0,true,1.72,2.0);
         assert(s.standingHeadM == 0.0);
-        s.MaybeSeedStanding(false, true, true, true, true, 5.0, 6.0, true, 1.72, 2.0);
+        const auto stand=[&](uint64_t t,double head=1.72,bool feet=true){
+            s.MaybeSeedStanding(t,false,true,true,true,true,5.0,6.0,feet,head,2.0);
+        };
+        stand(901,2.40);
+        assert(s.standingHeadM == 0.0); // isolated plausible SDK head spike
+        for(uint64_t t=934;t<=1198;t+=33)stand(t);
         assert(std::fabs(s.standingHeadM - 1.72) < 1e-9);
+        stand(1231,2.40);stand(1264,3.0);stand(1297,NAN);
+        assert(std::fabs(s.standingHeadM - 1.72) < 1e-9);
+        for(uint64_t t=1330;t<=1594;t+=33)stand(t,2.1,false);
+        assert(std::fabs(s.standingHeadM - 1.72) < 1e-9);
+        // One-foot/missing evidence and loss clear candidates, not a qualified
+        // physical baseline. A sustained new standing height may requalify down.
+        for(uint64_t t=1627;t<1825;t+=33)stand(t,1.65);
+        s.InterruptPosture();
+        assert(std::fabs(s.standingHeadM - 1.72) < 1e-9 && !s.FreshConfidentPelvis(1825));
+        stand(1825,1.65);stand(1825,1.65);stand(1926,1.65); // gap + duplicate
+        assert(std::fabs(s.standingHeadM - 1.72) < 1e-9);
+        for(uint64_t t=1959;t<=2190;t+=33)stand(t,1.65);
+        assert(std::fabs(s.standingHeadM - 1.65) < 1e-9);
+        // Backward host receipt retires the clock lifetime and all calibration.
+        stand(2189,2.2);assert(s.standingHeadM==0.0);
+        assert(s.SyncHeightOffset(0.0));
+        for(uint64_t t=2200;t<=2464;t+=33)stand(t);
+        assert(std::fabs(s.standingHeadM-1.72)<1e-9);
         s.SyncHeightOffset(0.15);
         assert(s.standingHeadM == 0.0 && !s.FreshConfidentPelvis(100).has_value());
-        s.MaybeSeedStanding(false, true, true, true, true, 5.0, 6.0, true, 1.70, 2.0);
+        for(uint64_t t=10;t<=274;t+=33)stand(t,1.70);
         s.RememberConfidentPelvis({0.0, 0.85, 0.0},100);
         assert(!s.SyncHeightOffset(NAN));
         assert(s.standingHeadM == 0.0 && !s.FreshConfidentPelvis(100).has_value());
         // Codex 391: small cumulative drift 0 -> 0.00006 -> 0.00012 resets against anchor 0.
         assert(s.SyncHeightOffset(0.0));
-        s.MaybeSeedStanding(false, true, true, true, true, 5.0, 6.0, true, 1.72, 2.0);
+        for(uint64_t t=10;t<=274;t+=33)stand(t);
         s.RememberConfidentPelvis({0.0, 0.90, 0.0},100);
         assert(s.SyncHeightOffset(0.00006));
         assert(std::fabs(s.standingHeadM - 1.72) < 1e-9 && s.FreshConfidentPelvis(100).has_value());

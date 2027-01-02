@@ -45,6 +45,13 @@ public:
     bool Current()noexcept override{return SourceCurrent()&&h2_selected_current(handle_)==1&&SourceCurrent();}
     bool Window(unsigned ms)noexcept override{return Current()&&h2_selected_window(handle_,ms)==1&&SourceCurrent();}
     ptrdiff_t Write(const uint8_t* d,size_t n)noexcept override{if(!Current())return -1;const auto w=h2_selected_write(handle_,d,n);return SourceCurrent()?w:-1;}
+    ptrdiff_t WriteFirst(const uint8_t* d,size_t n,SourceAgeFence source)noexcept override{
+        // The extra owner probe may itself consume the source deadline.
+        // Observe age at this last C++ boundary; an ABI call already entered
+        // cannot be recalled, even if a later deadline/owner check fails.
+        if(!Current()||source.Current()!=FrameAge::Fresh)return -1;
+        const auto w=h2_selected_write(handle_,d,n);return SourceCurrent()?w:-1;
+    }
     bool Flush()noexcept override{return Current()&&h2_selected_flush(handle_)==1&&SourceCurrent();}
     ptrdiff_t Poll(uint8_t* d,size_t n)noexcept override{if(!Current())return -1;const auto r=h2_selected_poll(handle_,d,n);return SourceCurrent()?r:-1;}
     void Close()noexcept override{scope_.reset();source_=nullptr;h2_selected_retire(handle_);}

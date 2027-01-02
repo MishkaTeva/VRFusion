@@ -221,6 +221,19 @@ For real observations, the two nondegenerate directions must be independently me
 
 Для R7 нужен точный заголовок `VRFUSION_FLOOR_FIT_V1` и 4–256 завершённых строк `x_m y_m z_m confidence weight`. Координаты конечны, в метрах (±1000); доверие 0 или 1, вес (0,1]. Использовать только независимо измеренные точки контакта с полом в одной системе +Y вверх, а не суставы Kinect, позы аватара или точки, уже спроецированные на оценённую плоскость. Принятый результат содержит коэффициенты кандидата и агрегированные невязки, разброс, число точек и наклон; при отказе плоскость не выдаётся. Флаги проверки происхождения, применения калибровки и подтверждения безопасной зоны всегда false. Коды: 0 — кандидат принят, 1 — отказ аппроксимации, 2 — неверный ввод. Это не доказательство физического пола или безопасной зоны.
 
+For a withheld checkpoint, use the additional `--verify-holdout` option with `--independent-floor-points`. Use exact header `VRFUSION_FLOOR_FIT_V2`, then all `FIT x_m y_m z_m confidence weight` rows before `CHECK` rows, 5–256 total. At least four distinct confident FIT positions and one independent confident CHECK position are required. Every CHECK row must be confident, and XZ positions must be unique across all FIT and CHECK rows, including unconfident FIT. CHECK points must lie strictly inside the confident FIT convex hull in XZ; they never influence the fitted model. The same 25 mm RMS / 60 mm maximum residual limits are engineering checks on independently reserved points. A refusal returns no candidate plane. Synthetic example:
+
+```text
+VRFUSION_FLOOR_FIT_V2
+FIT -1 0 -1 1 1
+FIT 1 0 -1 1 1
+FIT 1 0 1 1 1
+FIT -1 0 1 1 1
+CHECK 0 0 0 1 1
+```
+
+Для независимой проверки добавь `--verify-holdout` к `--independent-floor-points`: заголовок `VRFUSION_FLOOR_FIT_V2`, сначала строки `FIT`, затем `CHECK` с теми же пятью полями. Минимум четыре отдельные доверенные точки FIT и одна независимая доверенная точка CHECK, строго внутри выпуклой оболочки FIT в XZ. Каждая строка CHECK должна быть доверенной, а координаты XZ всех строк FIT и CHECK — уникальными, включая недоверенные FIT. CHECK не участвуют в расчёте плоскости; они проверяют её на независимых точках по порогам 25/60 мм. При отказе кандидат не выдаётся. Выпуклая оболочка относится только к математической области измерений, не к безопасной зоне или реальному состоянию пола.
+
 Host-only synthetic checks (no headset, phone, Kinect, GPU or microphone):
 
 ```text
@@ -424,6 +437,17 @@ The explicitly enabled, read-only Control Center advice uses only current native
 The typed reference separates a local phone-to-head mount-pitch hypothesis (±10°) from relative left/right vertical disparity (±15 declared source pixels, split symmetrically with zero net shift). It requires the exact current phone/mount pair, generation and valid provenance; unknown, stale, cross-pair or revoked evidence is rejected. The offline CLI accepts strict synthetic or explicitly operator-declared input and reports `provenance_verified=0` and `runtime_applied=0`. Independent host MSVC and CLI cases passed. No world horizon, Kinect floor, IPD, yaw, runtime transform or setting is inferred or changed; these are not physical alignment or comfort measurements.
 
 Типизированный эталон разделяет локальную гипотезу наклона телефона относительно головы (±10°) и относительное вертикальное расхождение глаз (±15 заявленных пикселей исходного кадра, симметрично с нулевым суммарным сдвигом). Требуются точная актуальная пара телефон/крепление, поколение и допустимое происхождение данных; неизвестные, просроченные, чужие или отозванные сведения отклоняются. Офлайн-CLI строго принимает синтетические либо явно заявленные оператором данные, возвращая `provenance_verified=0` и `runtime_applied=0`. Независимые проверки MSVC и CLI прошли. Горизонт мира, пол Kinect, IPD, ориентация, рабочие преобразования и настройки не выводятся из этих данных и не меняются; это не замер физической юстировки или комфорта.
+
+For a manual, explicitly operator-declared observation, `phone_mount_alignment_cli --independent-mount-observation` reads exactly four terminated lines from stdin, with the actual source frame dimensions rather than implicit defaults. Use two rows of the **same feature**, already measured in the declared source pixel coordinates; `left − right` is the signed disparity, corrected symmetrically by `−d/2` and `+d/2`. The separate local mount pitch is supplied by the operator, not inferred from a horizon. Synthetic example (not a measured phone):
+
+```text
+VRFUSION_PHONE_MOUNT_OBSERVATION_V1
+SOURCE 2160 1080 0
+POSE 0 0 0
+MEASURE 0 543 537
+```
+
+Режим `--independent-mount-observation` принимает ровно четыре завершённые строки с явно указанным размером исходного кадра, локальной позой и наблюдением. Строки слева/справа должны относиться к одной и той же реально замеченной метке в заявленных пикселях. Разница `left − right` делится на симметричные поправки с нулевым суммарным сдвигом. Локальный наклон крепления задаёт оператор; горизонт не вычисляется. Пример синтетический; результат не подтверждает происхождение измерений, не сохраняет настройки, не применяет калибровку и не доказывает физический комфорт.
 
 ## Offline software callback phase advice / Оффлайн-подсказка по фазе программных callback
 

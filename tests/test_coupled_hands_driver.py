@@ -16,7 +16,7 @@ def fixture():
     # Keep the actual driver controller calls and the production failure branches.
     head_tail = section("if(g_hmd) g_hmd->UpdatePosition(hx,", "bool ctrlLeftInferred =")
     preflight = head_tail.split("if(g_hmd)g_hmd->HoldHeadVelocity();", 1)[1].split("}", 1)[1]
-    invalidate = section("const auto invalidateBody = [&]()", "resetChairSit();")
+    invalidate = section("const auto invalidateBody = [&]()", "guardRoomEpoch.Reset();")
     selection_gate = section("if(selection.invalidate) invalidateBody();", "// B2: use exactly")
     empty = section("if (found) {", "jointRollMemory={};").split("} else {", 1)[1]
     failed = section("frameBudget.ObserveSkeletonWorkMs(GetTickCount64(), skeletonWorkMs);",
@@ -42,6 +42,12 @@ PREAMBLE = r"""
 #include <optional>
 #include "kinect_body_selection.h"
 #include "latency_alignment.h"
+#include "chair_sit_guard.h"
+// Seed a real chair session independently of the P6 packet replay. The
+// exact acquisition failure branches must retire active posture evidence,
+// but only body ownership invalidation retires the qualified reference.
+static vrfusion_fbt::ChairSitSessionTracker chairSitSession;
+static void resetChairSit(){chairSitSession.Reset();}
 namespace vrfusion { enum class KinectAcquisition { ReadFailed, Timeout, WaitFailed }; }
 constexpr int WAIT_TIMEOUT=2;
 struct Stub {
@@ -85,6 +91,19 @@ int main() {
     int failures=0;
     for(int kind=0;kind<12;++kind) {
         coupledHandsGuard.Reset();
+        chairSitSession.Reset();
+        for(uint64_t t=1000;t<=1264;t+=33)
+            chairSitSession.MaybeSeedStanding(t,false,true,true,true,true,5.0,5.0,true,1.70,2.0);
+        vrfusion_fbt::ChairSitInput posture{};
+        posture.enabled=true;posture.standingHeadHeightM=chairSitSession.standingHeadM;
+        posture.head={0,1.30,0};posture.pelvis={0,.72,.05};posture.torsoTracked=true;
+        posture.leftKneeMeasured=posture.rightKneeMeasured=true;
+        posture.leftKneeFlexDeg=posture.rightKneeFlexDeg=90;
+        posture.feetGrounded=posture.feetBothMeasured=true;
+        posture.timestampMs=1300;chairSitSession.guard.Observe(posture);
+        posture.timestampMs=1500;chairSitSession.guard.Observe(posture);
+        chairSitSession.RememberConfidentPelvis({0,.85,.05},1500);
+        if(std::fabs(chairSitSession.standingHeadM-1.70)>1e-9||!chairSitSession.guard.IsChairSitActive())return 27;
         elbowRetireCalls=0;soleRetireCalls=0;depthPairRetireCalls=0;leftElbow={};rightElbow={};
         shadowTiltBefore=shadowTiltAtReceipt=g_kinectTiltMailbox.current=1;
         vrfusion::KinectAlignmentFrameFence frames;
@@ -123,6 +142,16 @@ int main() {
             if(!elbowRetireCalls||!soleRetireCalls||!depthPairRetireCalls||leftElbow.adaptive||rightElbow.adaptive||!leftElbow.disableCalls||!rightElbow.disableCalls)return 25;
         }else if(kind==11){
             if(elbowRetireCalls||soleRetireCalls||!leftElbow.adaptive||!rightElbow.adaptive||leftElbow.disableCalls||rightElbow.disableCalls)return 26;
+        }
+        if(kind<4){
+            if(std::fabs(chairSitSession.standingHeadM-1.70)>1e-9||chairSitSession.guard.IsChairSitActive()||
+                chairSitSession.FreshConfidentPelvis(1501))return 28;
+        }else if(kind==9||kind==10){
+            if(chairSitSession.standingHeadM!=0||chairSitSession.guard.IsChairSitActive()||
+                chairSitSession.FreshConfidentPelvis(1501))return 29;
+        }else if(kind==11){
+            if(std::fabs(chairSitSession.standingHeadM-1.70)>1e-9||!chairSitSession.guard.IsChairSitActive()||
+                !chairSitSession.FreshConfidentPelvis(1501))return 30;
         }
         if(bodies.Observe(Frame{b,a},166).index!=1) return 23;
         alignmentFrameCurrent=frames.Observe(12,166);

@@ -133,7 +133,7 @@ constexpr double kUnlockPivotCos = 0.9063077870366499; // cos(25 deg)
 constexpr double kUnlockOverStretchRatio = 1.005;
 constexpr double kMinFootDirXzM = 0.03;
 
-constexpr double kFootSpeedEmaAlpha = 0.35;
+constexpr double kContactSpeedEmaAlpha = 0.35;
 constexpr double kPoleTempBlendAlpha = 0.50;
 
 inline bool IsFinite(double v) noexcept { return std::isfinite(v); }
@@ -451,25 +451,26 @@ public:
                 continue;
             }
 
-            // Compute raw foot kinematics (EMA-filtered speed + vertical velocity).
+            // A planted toe is not a stationary foot: heel raise or ankle
+            // motion must not inherit a ground lock from that toe alone.
             double rawSpeed = 0.0;
-            double footVy = 0.0;
+            double contactLiftVy = 0.0;
             double maxJointSpeed = 0.0;
             bool dtGoodForSpeed = false;
             if (st.hasPrevPose && dtSec >= kMinDtSec && dtSec <= kMaxDtSec) {
                 dtGoodForSpeed = true;
                 const LegVec3d df = Sub(j.foot, st.prevFoot);
-                rawSpeed = Norm(df) / dtSec;
-                footVy = df.y / dtSec;
+                const LegVec3d da = Sub(j.ankle, st.prevAnkle);
+                rawSpeed = (std::max)(Norm(df), Norm(da)) / dtSec;
+                contactLiftVy = (std::max)(df.y, da.y) / dtSec;
                 const double sHip = Norm(Sub(j.hip, st.prevHip)) / dtSec;
                 const double sKnee = Norm(Sub(j.knee, st.prevKnee)) / dtSec;
-                const double sAnkle = Norm(Sub(j.ankle, st.prevAnkle)) / dtSec;
-                maxJointSpeed = (std::max)((std::max)(sHip, sKnee), (std::max)(sAnkle, rawSpeed));
+                maxJointSpeed = (std::max)((std::max)(sHip, sKnee), rawSpeed);
                 if (!st.hasFiltSpeed) {
-                    st.filtFootSpeed = rawSpeed;
+                    st.filtContactSpeed = rawSpeed;
                     st.hasFiltSpeed = true;
                 } else {
-                    st.filtFootSpeed = st.filtFootSpeed * (1.0 - kFootSpeedEmaAlpha) + rawSpeed * kFootSpeedEmaAlpha;
+                    st.filtContactSpeed = st.filtContactSpeed * (1.0 - kContactSpeedEmaAlpha) + rawSpeed * kContactSpeedEmaAlpha;
                 }
             }
             const double footAboveFloor = j.foot.y - in.floorY;
@@ -504,7 +505,7 @@ public:
 
             // B. Stance foot-lock hysteresis FSM.
             const double rampDt = Clamp(dtSec, 0.0, kMaxRampDtSec);
-            UpdateFootLock(st, j, footAboveFloor, footVy, rawSpeed, rampDt, in.timestampMs, dtGoodForSpeed);
+            UpdateFootLock(st, j, footAboveFloor, contactLiftVy, rawSpeed, rampDt, in.timestampMs, dtGoodForSpeed);
 
             // C. Desired ankle & foot direction from soft lock weight.
             LegVec3d desiredAnkle = j.ankle;
@@ -584,7 +585,7 @@ private:
         LegVec3d prevAnkle{};
         LegVec3d prevFoot{};
         bool hasFiltSpeed = false;
-        double filtFootSpeed = 0.0;
+        double filtContactSpeed = 0.0;
 
         FootLockState lockState = FootLockState::Unlocked;
         double lockWeight = 0.0;
@@ -593,6 +594,7 @@ private:
         LegVec3d anchorAnkle{};
         bool hasAnchorDir = false;
         LegVec3d anchorFootDirXz{};
+        LegVec3d anchorFootDir3d{};
         uint8_t softExitFrames = 0;
         uint8_t liftExitFrames = 0;
 
@@ -602,6 +604,7 @@ private:
         LegVec3d dwellFootSum{};
         LegVec3d dwellAnkleSum{};
         LegVec3d dwellSeedFoot{};
+        LegVec3d dwellSeedAnkle{};
 
         bool hasPole = false;
         LegVec3d prevPole{};
@@ -618,11 +621,12 @@ private:
             dwellFootSum = {};
             dwellAnkleSum = {};
             dwellSeedFoot = {};
+            dwellSeedAnkle = {};
         }
         void ClearPrevPose() noexcept {
             hasPrevPose = false;
             hasFiltSpeed = false;
-            filtFootSpeed = 0.0;
+            filtContactSpeed = 0.0;
         }
         void ClearLock() noexcept {
             lockState = FootLockState::Unlocked;
@@ -632,6 +636,7 @@ private:
             anchorFoot = {};
             anchorAnkle = {};
             anchorFootDirXz = {};
+            anchorFootDir3d = {};
             softExitFrames = 0;
             liftExitFrames = 0;
             ClearDwell();
@@ -706,22 +711,27 @@ private:
         LegState& st,
         const LegJointInput& j,
         double footAboveFloor,
-        double footVy,
+        double contactLiftVy,
         double rawSpeed,
         double rampDt,
         uint64_t nowMs,
         bool dtGoodForSpeed) noexcept {
         using namespace leg_detail;
+        LegVec3d curDir3d{};
+        const bool directionKnown = Normalize(Sub(j.foot, j.ankle), curDir3d, kMinFootDirXzM);
         if (st.lockState == FootLockState::Unlocked) {
             st.lockWeight = 0.0;
             const bool inHeight = footAboveFloor >= kLockEnterFloorMinM && footAboveFloor <= kLockEnterFloorMaxM;
-            const bool slow = dtGoodForSpeed && st.hasFiltSpeed && st.filtFootSpeed <= kLockEnterSpeedMs;
-            if (inHeight && slow) {
-                if (!st.hasDwell || Norm(Sub(j.foot, st.dwellSeedFoot)) > kLockEnterAnchorRadiusM) {
+            const bool slow = dtGoodForSpeed && st.hasFiltSpeed && st.filtContactSpeed <= kLockEnterSpeedMs;
+            if (inHeight && slow && directionKnown) {
+                if (!st.hasDwell ||
+                    Norm(Sub(j.foot, st.dwellSeedFoot)) > kLockEnterAnchorRadiusM ||
+                    Norm(Sub(j.ankle, st.dwellSeedAnkle)) > kLockEnterAnchorRadiusM) {
                     st.hasDwell = true;
                     st.dwellStartMs = nowMs;
                     st.dwellFrames = 1;
                     st.dwellSeedFoot = j.foot;
+                    st.dwellSeedAnkle = j.ankle;
                     st.dwellFootSum = j.foot;
                     st.dwellAnkleSum = j.ankle;
                 } else {
@@ -733,8 +743,13 @@ private:
                         const double inv = 1.0 / static_cast<double>(st.dwellFrames);
                         st.anchorFoot = Mul(st.dwellFootSum, inv);
                         st.anchorAnkle = Mul(st.dwellAnkleSum, inv);
+                        const LegVec3d anchorDirection = Sub(st.anchorFoot, st.anchorAnkle);
+                        if (!Normalize(anchorDirection, st.anchorFootDir3d, kMinFootDirXzM)) {
+                            st.ClearLock();
+                            return;
+                        }
                         st.hasAnchor = true;
-                        st.hasAnchorDir = UnitXz(Sub(st.anchorFoot, st.anchorAnkle), st.anchorFootDirXz);
+                        st.hasAnchorDir = UnitXz(anchorDirection, st.anchorFootDirXz);
                         st.softExitFrames = 0;
                         st.liftExitFrames = 0;
                         st.lockState = FootLockState::Locked;
@@ -750,20 +765,26 @@ private:
         if (st.lockState == FootLockState::Locked) {
             bool release = false;
             if (footAboveFloor < kUnlockFloorMinM || footAboveFloor > kUnlockFloorMaxM) release = true;
-            const LegVec3d slip = Sub(j.foot, st.anchorFoot);
-            const double slipXz = NormXz(slip);
-            const double slip3d = Norm(slip);
+            const LegVec3d toeSlip = Sub(j.foot, st.anchorFoot);
+            const LegVec3d ankleSlip = Sub(j.ankle, st.anchorAnkle);
+            const double slipXz = (std::max)(NormXz(toeSlip), NormXz(ankleSlip));
+            const double slip3d = (std::max)(Norm(toeSlip), Norm(ankleSlip));
             if (slipXz > kUnlockSlipXzM || slip3d > kUnlockSlip3dM) release = true;
             if (dtGoodForSpeed && rawSpeed > kUnlockSpeedHardMs && slip3d > kLockEnterAnchorRadiusM) release = true;
-            if (dtGoodForSpeed && footVy > kUnlockLiftVyMs) {
+            if (dtGoodForSpeed && contactLiftVy > kUnlockLiftVyMs) {
                 if (++st.liftExitFrames >= 2) release = true;
             } else {
                 st.liftExitFrames = 0;
             }
-            if (dtGoodForSpeed && st.hasFiltSpeed && st.filtFootSpeed > kUnlockSpeedSoftMs && slip3d > 0.030) {
+            if (dtGoodForSpeed && st.hasFiltSpeed && st.filtContactSpeed > kUnlockSpeedSoftMs && slip3d > 0.030) {
                 if (++st.softExitFrames >= 2) release = true;
             } else {
                 st.softExitFrames = 0;
+            }
+            // Full pitch/roll movement matters even if the horizontal
+            // projection has the same yaw (toe planted, heel lifted).
+            if (!directionKnown || Dot(curDir3d, st.anchorFootDir3d) < kUnlockPivotCos) {
+                release = true;
             }
             if (st.hasAnchorDir) {
                 LegVec3d curDirXz{};

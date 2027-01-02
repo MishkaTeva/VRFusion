@@ -36,6 +36,24 @@ def encode(rows, ending=b"\n", terminated=True):
     return ending.join(lines) + (ending if terminated else b"")
 
 
+HOLDOUT = (CONSENT, "--verify-holdout")
+HOLDOUT_HEADER = b"VRFUSION_FLOOR_FIT_V2"
+HOLDOUT_COMMON = dict(COMMON, scope="explicit_independent_floor_holdout", checkpoints_in_fit=False)
+HOLDOUT_FIELDS = {"reason", "fit_rows", "fit_confident", "check_rows", "check_confident",
+                  "check_evaluated", "check_rms_residual_m", "check_max_residual_m"}
+
+
+def encode_holdout(fit, check, ending=b"\n", terminated=True):
+    lines = [HOLDOUT_HEADER]
+    for phase, rows in ((b"FIT", fit), (b"CHECK", check)):
+        lines.extend(phase + b" " + " ".join(str(v) for v in row).encode("ascii") for row in rows)
+    return ending.join(lines) + (ending if terminated else b"")
+
+
+def checkpoint(x, z, delta=0, weight=1, confident=1):
+    return [x, 0.1*x - 0.07*z + 1.25 + delta, z, confident, weight]
+
+
 class WalkaroundFloorCliTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -99,6 +117,38 @@ class WalkaroundFloorCliTest(unittest.TestCase):
             self.assertLess(report["rms_residual_m"], 1e-9)
             self.assertLess(report["max_residual_m"], 1e-9)
         return result.stdout, report
+
+    def invoke_holdout(self, data, status="HOLDOUT_PASSED", reason="NONE", evaluated=True):
+        result = subprocess.run([str(self.exe), *HOLDOUT], input=data, capture_output=True,
+                                cwd=self.tmp.name, timeout=4)
+        self.assertEqual(result.stderr, b"")
+        report = json.loads(result.stdout)
+        for k, v in HOLDOUT_COMMON.items():
+            if isinstance(v, bool):
+                self.assertIs(report[k], v)
+            else:
+                self.assertEqual(report[k], v)
+        self.assertEqual(report["status"], status)
+        self.assertEqual(result.returncode, {"HOLDOUT_PASSED": 0, "HOLDOUT_REFUSED": 1,
+                                             "INVALID_INPUT": 2}[status])
+        expected = set(HOLDOUT_COMMON) | {"status"}
+        if status != "INVALID_INPUT":
+            expected |= HOLDOUT_FIELDS
+            self.assertEqual(report["reason"], reason)
+            self.assertIs(report["check_evaluated"], evaluated)
+            for metric in ("check_rms_residual_m", "check_max_residual_m"):
+                if evaluated:
+                    self.assertTrue(math.isfinite(report[metric]))
+                else:
+                    self.assertIsNone(report[metric])
+        if status == "HOLDOUT_PASSED":
+            expected |= FIELDS
+        # Refusal/output cannot leak source coordinates, indexes or a candidate.
+        self.assertEqual(set(report), expected)
+        return result.stdout, report
+
+    def holdout_refused(self, fit, check, reason, evaluated=False):
+        return self.invoke_holdout(encode_holdout(fit, check), "HOLDOUT_REFUSED", reason, evaluated)[1]
 
     def test_explicit_opt_in_and_same_frame_metadata_contract(self):
         data = encode(plane_rows())
@@ -208,6 +258,115 @@ class WalkaroundFloorCliTest(unittest.TestCase):
                 self.refused(item)
         for row in ([0, 0, 0, 1], [0, 0, 0, 1, 1, 0]):
             self.refused(encode([row]+plane_rows()))
+
+
+    def test_holdout_uses_fit_only_and_retains_legacy_model_bytes(self):
+        fit = plane_rows()
+        check = [checkpoint(-0.2, 0.1, 0.02, 0.2), checkpoint(0.3, -0.4, -0.01, 0.8)]
+        data = encode_holdout(fit, check, ending=b"\r\n")
+        stdout, report = self.invoke_holdout(data)
+        self.assertEqual(stdout, self.invoke_holdout(data)[0])
+        legacy_stdout, legacy = self.accepted(encode(fit))
+        self.assertEqual(legacy_stdout, self.accepted(encode(fit))[0])
+        # Every candidate field MUST be identical to V1 FIT-only; the CHECK
+        # residuals deliberately have a weighted nonzero mean.
+        for field in FIELDS:
+            self.assertEqual(report[field], legacy[field], field)
+        self.assertEqual((report["fit_rows"], report["fit_confident"],
+                          report["check_rows"], report["check_confident"]), (4, 4, 2, 2))
+        self.assertAlmostEqual(report["check_rms_residual_m"],
+                               math.sqrt(0.2*0.02**2 + 0.8*0.01**2), places=11)
+        self.assertAlmostEqual(report["check_max_residual_m"], 0.02, places=11)
+        # Reordering FIT and CHECK within their own partitions does not change model.
+        _, reordered = self.invoke_holdout(encode_holdout(fit[::-1], check[::-1]))
+        for field in FIELDS:
+            self.assertAlmostEqual(report[field], reordered[field], places=10)
+        self.refused(encode_holdout(fit, check))  # V1 never accepts the V2 grammar.
+        self.invoke_holdout(encode(fit), "INVALID_INPUT")
+        self.refused(data, "INVALID_USAGE", args=("--verify-holdout", CONSENT))
+
+    def test_holdout_detects_hidden_bias_and_both_residual_limits(self):
+        fit = plane_rows(0, 0, 0)
+        self.accepted(encode(fit), sx=0, sz=0, offset=0)
+        # Perfect training points still cannot certify a biased held-out point.
+        checked = [[0, 0.03, 0, 1, 1]]
+        report = self.holdout_refused(fit, checked, "CHECK_RESIDUAL_LIMIT", evaluated=True)
+        self.assertAlmostEqual(report["check_rms_residual_m"], 0.03)
+        self.assertAlmostEqual(report["check_max_residual_m"], 0.03)
+        # Independent RMS gate exact boundary and one representable step above.
+        self.invoke_holdout(encode_holdout(fit, [[0, 0.025, 0, 1, 1]]))
+        self.holdout_refused(fit, [[0, 0.0250001, 0, 1, 1]], "CHECK_RESIDUAL_LIMIT", True)
+        # A low-weight outlier still contributes to the single-point max.
+        near = [[0, 0.06, 0, 1, 0.001], [0.1, 0, 0.2, 1, 1]]
+        self.invoke_holdout(encode_holdout(fit, near))
+        near[0][1] = 0.060001
+        report = self.holdout_refused(fit, near, "CHECK_RESIDUAL_LIMIT", True)
+        self.assertLess(report["check_rms_residual_m"], 0.025)
+        self.assertGreater(report["check_max_residual_m"], 0.06)
+        # Uniform tiny validation weights must never wash the RMS to zero.
+        report = self.holdout_refused(fit, [[0, 0.04, 0, 1, "1e-300"],
+                                           [0.1, 0.04, 0.2, 1, "1e-300"]],
+                                      "CHECK_RESIDUAL_LIMIT", True)
+        self.assertAlmostEqual(report["check_rms_residual_m"], 0.04)
+
+    def test_holdout_enforces_confident_convex_interior_not_bounding_box(self):
+        # Rotated diamond. (.6,.6) is in the XZ box but outside fitted hull.
+        fit = [[-1, 0, 0, 1, 1], [0, 0, -1, 1, 1], [1, 0, 0, 1, 1], [0, 0, 1, 1, 1]]
+        self.invoke_holdout(encode_holdout(fit, [[0.1, 0, 0.2, 1, 1]]))
+        for x, z in [(0.6, 0.6), (0.5, 0.5), (-0.5, 0.5), (1.01, 0),
+                     (0.49999999999, 0.5)]:
+            self.holdout_refused(fit, [[x, 0, z, 1, 1]], "CHECK_OUTSIDE_FIT_INTERIOR")
+        # A large unconfident FIT point never expands the check domain.
+        report = self.holdout_refused(fit + [[2, 999, 2, 0, 1]],
+                                      [[0.6, 0, 0.6, 1, 1]], "CHECK_OUTSIDE_FIT_INTERIOR")
+        self.assertEqual((report["fit_rows"], report["fit_confident"]), (5, 4))
+        # One valid and one extrapolated check is NOT a partial pass.
+        self.holdout_refused(fit, [[0, 0, 0, 1, 1], [1.01, 0, 0, 1, 1]], "CHECK_OUTSIDE_FIT_INTERIOR")
+
+    def test_holdout_refuses_duplicate_unconfirmed_or_insufficient_positions(self):
+        fit = plane_rows()
+        check = [checkpoint(0.2, 0.1)]
+        for training, validation in (
+            (fit + [fit[0]], check),
+            (fit, [fit[1]]),
+            (fit, check+[[check[0][0], 999, check[0][2], 1, 1]]),
+            (fit + [[0, 999, 0, 0, 1]], [[-0.0, 1.25, 0, 1, 1]]),
+        ):
+            self.holdout_refused(training, validation, "DUPLICATE_XZ")
+        insufficient = [row[:] for row in fit]
+        insufficient[0][3] = 0
+        self.holdout_refused(insufficient, check, "FIT_TOO_FEW_CONFIDENT")
+        self.holdout_refused(fit, [], "CHECK_MISSING")
+        unconfirmed = [checkpoint(0.3, 0.1, confident=0)]
+        self.holdout_refused(fit, check+unconfirmed, "CHECK_UNCONFIRMED")
+        self.holdout_refused(fit, unconfirmed, "CHECK_UNCONFIRMED")
+        # A weak model is refused before withheld data could "fix" training.
+        for training in [plane_rows(sx=0.3, sz=0), plane_rows(extent=0.1),
+                         [[i, 0, i, 1, 1] for i in range(4)],
+                         fit + [[0, 1.5, 0, 1, 1]]]:
+            self.holdout_refused(training, check, "FIT_MODEL_REFUSED")
+
+    def test_holdout_partition_and_bounded_full_input(self):
+        fit = plane_rows()
+        check = [checkpoint(-0.7+i*0.08, -0.7+j*0.10)
+                 for i in range(18) for j in range(14)]
+        self.assertEqual(len(check), 252)
+        _, report = self.invoke_holdout(encode_holdout(fit, check))
+        self.assertEqual((report["fit_rows"], report["check_rows"], report["used_samples"]), (4, 252, 4))
+        self.invoke_holdout(encode_holdout(fit, check+[checkpoint(0.75, 0.75)]), "INVALID_INPUT")
+        valid = encode_holdout(fit, check[:1])
+        for malformed in (valid[:-1], valid+b"\n", valid+b"\x1a", valid+b"\x00", valid+b"garbage",
+                          valid.replace(b"CHECK ", b"check ", 1),
+                          valid.replace(b"CHECK ", b"CHECK  ", 1),
+                          valid.replace(b"CHECK ", b"CHECK\t", 1),
+                          valid.replace(b"CHECK ", b"OTHER ", 1),
+                          valid+b"FIT 0 0 0 1 1\n",
+                          encode_holdout([], check[:1])+b"FIT 0 0 0 1 1\n",
+                          valid.replace(HOLDOUT_HEADER, HEADER)):
+            self.invoke_holdout(malformed, "INVALID_INPUT")
+        for bad in ([0, 0, 0, 1, "NaN"], [0, 0, 0, 2, 1], [0, 1001, 0, 1, 1],
+                    [0, 0, 0, 0, "Inf"], [0, 0, 0, 1], [0, 0, 0, 1, 1, 0]):
+            self.invoke_holdout(encode_holdout(fit, [bad]), "INVALID_INPUT")
 
 
 if __name__ == "__main__":

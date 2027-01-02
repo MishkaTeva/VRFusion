@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <cstring>
 #include <stdexcept>
 #include <cstdint>
 namespace vrfusion_native {
@@ -44,7 +45,36 @@ inline size_t AnnexBStartCodeSize(const uint8_t* p,size_t n,size_t at) {
     return 0;
 }
 inline size_t AnnexBNextStart(const uint8_t* p,size_t n,size_t from) {
-    for(size_t at=from;at<n;++at)if(AnnexBStartCodeSize(p,n,at))return at;
+    if(!p||from>=n)return n;
+    size_t at=from;
+    while(n-at>=3){
+        // Most encoded payload bytes are nonzero. Let the CRT scan those
+        // runs in bulk rather than checking each byte for a start code.
+        // Check the next two bytes directly first to avoid repeated tiny
+        // memchr calls on dense malformed input or short zero runs.
+        if(p[at]!=0){
+            if(p[at+1]==0)++at;
+            else if(p[at+2]==0)at+=2;
+            else {
+                if(n-at==3)return n;
+                const auto* zero=static_cast<const uint8_t*>(std::memchr(p+at+3,0,n-at-3));
+                if(!zero)return n;
+                at=static_cast<size_t>(zero-p);
+            }
+            if(n-at<3)return n;
+        }
+        if(p[at+1]!=0){at+=2;continue;}
+        if(p[at+2]==1)return at; // exactly two zeros + one
+        if(p[at+2]!=0){at+=3;continue;} // e.g. emulation-prevention byte
+        // Three or more zeros: the earliest four-byte start code is at
+        // the final three zeros before a 1. Earlier zeros remain padding.
+        // A long zero run is visited only once, including at the end of AU.
+        size_t end=at+3;
+        while(end<n&&p[end]==0)++end;
+        if(end==n)return n;
+        if(p[end]==1)return end-3;
+        at=end+1;
+    }
     return n;
 }
 inline size_t AnnexBPayloadEnd(const uint8_t* p,size_t header,size_t end) {

@@ -1,14 +1,21 @@
 //! A separate HMD-relative, view-only panel; no input method or action dispatch.
 use super::{Canvas,HmdMatrix34,VrOverlayApi,TextureBackend,menu_client::{Client,Config}};
-use super::{reading_lock::{Activity,Filter,panel_matrix},reading_pose::Source,companion_client::{self,Pointer}};
+use super::{reading_lock::{Activity,Filter,panel_matrix},reading_pose::Source,companion_client::{self,Pointer,WindowHint}};
 const W:usize=480;
 const H:usize=192;
-#[derive(Clone,Copy,Debug,PartialEq,Eq)]enum PointerHint{Off,Waiting,Release,Ready,Active,Offline}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]enum PointerHint{Off,Waiting,WaitingFrame,Release,Ready,Active,Offline}
 impl PointerHint{
-    fn text(self)->&'static str{match self{Self::Off=>"",Self::Waiting=>"PHONE POINTER: WAIT FOR LINK",Self::Release=>"PHONE POINTER: RELEASE TOUCH",Self::Ready=>"PHONE POINTER: READY",Self::Active=>"PHONE POINTER: ACTIVE",Self::Offline=>"PHONE POINTER: OFFLINE"}}
-    fn observe(status:Option<&str>,neutral:bool,active:bool)->Self{match status{
-        None=>Self::Off,Some("retired")=>Self::Offline,Some("ready") if neutral&&active=>Self::Active,
-        Some("ready") if neutral=>Self::Ready,Some("ready")=>Self::Release,_=>Self::Waiting}}
+    fn text(self)->&'static str{match self{
+        Self::Off=>"",Self::Waiting=>"PHONE POINTER: WAIT FOR LINK",Self::WaitingFrame=>"PHONE POINTER: WAIT FOR FRAME",
+        Self::Release=>"PHONE POINTER: RELEASE TOUCH",Self::Ready=>"PHONE POINTER: READY - TOUCH PAD",
+        Self::Active=>"PHONE POINTER: ACTIVE",Self::Offline=>"PHONE POINTER: OFFLINE - RESTART"}}
+    fn color(self)->[u8;3]{match self{
+        Self::Off|Self::Waiting|Self::WaitingFrame=>[160,185,208],
+        Self::Release|Self::Offline=>[255,195,90],Self::Ready=>[153,240,184],Self::Active=>[156,217,255]}}
+    fn observe(hint:Option<WindowHint>)->Self{match hint{
+        None=>Self::Off,Some(WindowHint::Connecting)=>Self::Waiting,Some(WindowHint::WaitingFrame)=>Self::WaitingFrame,
+        Some(WindowHint::Release)=>Self::Release,Some(WindowHint::Ready)=>Self::Ready,
+        Some(WindowHint::Active)=>Self::Active,Some(WindowHint::Offline)=>Self::Offline}}
 }
 fn reading_label(reading:Option<Activity>)->(&'static str,[u8;3]){
     match reading{
@@ -31,7 +38,7 @@ fn render(reading:Option<Activity>,pointer:Option<Pointer>,hint:PointerHint)->Ca
     c.draw_text(24,97,"VIEW ONLY - GAME INPUT PAUSED",2,245,249,255,255);
     c.draw_text(24,126,"RELEASE BOTH BUTTONS",2,160,185,208,255);
     c.draw_text(24,151,"HOLD BACK + START TO CLOSE",2,160,185,208,255);
-    if hint!=PointerHint::Off{c.draw_text(24,170,hint.text(),2,255,219,92,255);}
+    if hint!=PointerHint::Off{let[r,g,b]=hint.color();c.draw_text(24,170,hint.text(),2,r,g,b,255);}
     // If connection/authority changed between samples, never present an
     // old coordinate alongside a waiting/release/offline label.
     if let Some(p)=pointer.filter(|_|hint==PointerHint::Active){
@@ -70,6 +77,9 @@ impl Surface {
         if vr.generation()!=generation {let _=self.hide(vr,h);return Some(false);}
         if !valid{return Some(self.hide(vr,h));}
         None
+    }
+    fn recheck_after_heartbeat(&mut self,vr:&impl TextureBackend,h:u64,current:impl FnOnce()->bool)->bool{
+        !self.shown||current()||self.hide(vr,h)
     }
     fn present(&mut self,vr:&impl TextureBackend,h:u64,generation:u64,content:Content,mut current:impl FnMut()->bool)->bool {
         if let Some(ok)=self.abort(vr,h,generation,&mut current){return ok;}
@@ -161,25 +171,28 @@ impl Panel {
         let Some(id)=epoch else{return self.finish_frame(vr,epoch);};
         if let Some(r)=&mut self.reading{if !r.update(vr,self.handle,&self.client,id){return false;}}
         if self.client.visible_window()!=epoch{return self.finish_frame(vr,epoch);}
-        // Single F1 observation: pointer and ready/release/offline hint must
-        // agree. Only a verified active sample carries presentation proof.
+        // Single F1 observation: pointer and actionable hint must agree with
+        // an accepted in-window receipt; status cannot bypass its fence.
         let sample=self.companion.as_ref().map(|c|c.observe_window(&mut self.pointer_window,epoch));
         let active=sample.as_ref().and_then(|s|s.active);
-        let hint=PointerHint::observe(sample.as_ref().map(|s|s.status),sample.as_ref().is_some_and(|s|s.neutral),active.is_some());
+        let hint=PointerHint::observe(sample.as_ref().map(|s|s.hint));
         let active=active.filter(|_|hint==PointerHint::Active);
+        let advisory=sample.as_ref().and_then(|s|s.advisory);
         let content=Content{reading:self.reading.as_ref().map(|r|r.filter.activity()),pointer:active.map(|a|a.pointer),hint};
         let menu=&self.client;let companion=&self.companion;let window=&mut self.pointer_window;
-        let current=||menu.visible_window()==epoch&&active.is_none_or(|a|companion.as_ref().is_some_and(|c|c.presentation_current(window,a)));
+        let current=||menu.visible_window()==epoch&&
+            active.is_none_or(|a|companion.as_ref().is_some_and(|c|c.presentation_current(window,a)))&&
+            advisory.is_none_or(|a|companion.as_ref().is_some_and(|c|c.advisory_current(window,a)));
         if !self.surface.present(vr,self.handle,self.generation,content,current){return false;}
         if !self.finish_frame(vr,epoch){return false;}
         // Recheck the presentation after renewing the render heartbeat as
-        // well. An expired/changed F1 touch suppresses the panel image until
-        // the next receipt; it does not end an otherwise valid C5 lease.
+        // well. An expired/changed F1 receipt suppresses the actionable
+        // hint/coordinate until the next sample, without retiring C5.
         if self.client.visible_window()!=epoch{return self.sync_window(vr,None);}
-        if self.surface.shown&&active.is_some_and(|a|!self.companion.as_ref().is_some_and(|c|c.presentation_current(&mut self.pointer_window,a))){
-            return self.surface.hide(vr,self.handle);
-        }
-        true
+        let companion=&self.companion;let window=&mut self.pointer_window;
+        self.surface.recheck_after_heartbeat(vr,self.handle,||
+            active.is_none_or(|a|companion.as_ref().is_some_and(|c|c.presentation_current(window,a)))&&
+            advisory.is_none_or(|a|companion.as_ref().is_some_and(|c|c.advisory_current(window,a))))
     }
     pub fn close(mut self,vr:&VrOverlayApi)->bool{
         self.client.cancel();if let Some(c)=&self.companion{c.cancel();}
@@ -191,12 +204,15 @@ impl Panel {
 }
 #[cfg(test)] mod tests{use super::*;#[test]fn panel_dimensions_and_pixels(){let c=render(None,None,PointerHint::Off);assert_eq!((c.w,c.h,c.buf.len()),(W,H,W*H*4));assert_eq!(&c.buf[..4],&[0,0,0,0]);assert!(c.buf.chunks_exact(4).any(|p|p==[245,249,255,255]));assert!(c.buf.chunks_exact(4).any(|p|p==[72,187,255,255]));}
 #[test]fn pointer_hint_reports_release_not_false_ready(){
-    assert_eq!(PointerHint::observe(None,false,false),PointerHint::Off);
-    assert_eq!(PointerHint::observe(Some("pending"),true,true),PointerHint::Waiting);
-    assert_eq!(PointerHint::observe(Some("ready"),false,true),PointerHint::Release);
-    assert_eq!(PointerHint::observe(Some("ready"),true,false),PointerHint::Ready);
-    assert_eq!(PointerHint::observe(Some("ready"),true,true),PointerHint::Active);
-    assert_eq!(PointerHint::observe(Some("retired"),true,true),PointerHint::Offline);
+    assert_eq!(PointerHint::observe(None),PointerHint::Off);
+    for (sample,expected) in [(WindowHint::Connecting,PointerHint::Waiting),(WindowHint::WaitingFrame,PointerHint::WaitingFrame),
+        (WindowHint::Release,PointerHint::Release),(WindowHint::Ready,PointerHint::Ready),
+        (WindowHint::Active,PointerHint::Active),(WindowHint::Offline,PointerHint::Offline)]{
+        assert_eq!(PointerHint::observe(Some(sample)),expected);
+        assert!(24+expected.text().len()*12<=W-4);
+    }
+    assert_ne!(PointerHint::WaitingFrame.text(),PointerHint::Release.text());
+    assert_ne!(PointerHint::Ready.color(),PointerHint::Release.color());
     let release=render(None,None,PointerHint::Release);let ready=render(None,None,PointerHint::Ready);let off=render(None,None,PointerHint::Off);
     let offset=W*4*170;assert_ne!(&release.buf[offset..],&ready.buf[offset..]);assert_ne!(&release.buf[offset..],&off.buf[offset..]);assert_eq!(&release.buf[..offset],&ready.buf[..offset]);
 }
@@ -220,7 +236,7 @@ impl Panel {
 }
 #[test]fn active_pointer_has_contrast_and_no_marker_on_lost_authority(){
     let active=render(None,None,PointerHint::Active);
-    for hint in [PointerHint::Waiting,PointerHint::Release,PointerHint::Ready,PointerHint::Offline]{
+    for hint in [PointerHint::Waiting,PointerHint::WaitingFrame,PointerHint::Release,PointerHint::Ready,PointerHint::Offline]{
         let with=render(None,Some(Pointer{x:0,y:0}),hint);
         let without=render(None,None,hint);assert_eq!(with.buf,without.buf);
     }
@@ -270,6 +286,36 @@ fn waiting_content()->Content{Content{reading:None,pointer:None,hint:PointerHint
         // stale uploaded coordinates cannot be shown from the cache.
         vr.fresh.set(true);assert!(surface.present(&vr,1,0,waiting_content(),||true));
         assert_eq!(vr.take(),["upload","show"]);assert!(surface.shown);
+    }
+}
+#[test]fn actionable_label_suppression_at_upload_show_cache_and_heartbeat(){
+    for hint in [PointerHint::Ready,PointerHint::Release]{
+        let content=Content{reading:None,pointer:None,hint};
+        for (stage,expected) in [("upload",vec!["upload"]),("show",vec!["upload","show","hide"])]{
+            let vr=MockSurface::healthy();let mut surface=Surface{content:None,shown:false};
+            vr.invalidate_on.set(Some(stage));
+            assert!(surface.present(&vr,1,0,content,||vr.fresh.get()));
+            assert_eq!(vr.take(),expected);assert!(surface.content.is_none()&&!surface.shown);
+            // Recover only with a newly rendered non-actionable label.
+            let waiting=Content{reading:None,pointer:None,hint:PointerHint::WaitingFrame};
+            assert!(surface.present(&vr,1,0,waiting,||true));assert_eq!(vr.take(),["upload","show"]);
+            assert_eq!(surface.content,Some(waiting));
+        }
+        let vr=MockSurface::healthy();let mut surface=Surface{content:None,shown:false};
+        assert!(surface.present(&vr,1,0,content,||true));assert_eq!(vr.take(),["upload","show"]);
+        // Same pixels don't skip the ticket guard even with no backend upload.
+        let mut checks=0;
+        assert!(surface.present(&vr,1,0,content,||{checks+=1;checks<2}));
+        assert_eq!(vr.take(),["hide"]);assert!(surface.content.is_none()&&!surface.shown);
+        assert!(surface.present(&vr,1,0,content,||true));vr.take();
+        // Equivalent to expiry while renewing C5 heartbeat, after presentation
+        // itself succeeded. Use the same final suppression function as Panel.
+        assert!(surface.recheck_after_heartbeat(&vr,1,||false));
+        assert_eq!(vr.take(),["hide"]);assert!(surface.content.is_none()&&!surface.shown);
+        assert!(surface.present(&vr,1,0,content,||true));vr.take();
+        vr.fail_hide.set(true);
+        assert!(!surface.recheck_after_heartbeat(&vr,1,||false));
+        assert!(surface.content.is_none()&&surface.shown);assert_eq!(vr.take(),["hide"]);
     }
 }
 #[test]fn already_visible_pointer_is_hidden_on_upload_or_cached_authority_loss(){

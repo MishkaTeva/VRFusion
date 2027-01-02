@@ -21,7 +21,7 @@ class CodecDoctorRuntimeWiring(unittest.TestCase):
     def test_exact_local_stop_and_accepted_start(self):
         local=method(self.activity,'toggleTrackingService')
         self.assertIn('VIDEO_REQUESTS.localManualStop(SystemClock.elapsedRealtime())',local)
-        self.assertIn('if(!dispatchTrackingIntent(intent))videoStopHandled(token)',local)
+        self.assertIn('if(!dispatchTrackingIntent(intent)){trackingDispatchFeedback.failed(TrackingStartStatus.DispatchFailure.STOP,VRFusionService.trackingStartPhase(),SystemClock.elapsedRealtime());videoStopHandled(token);}',local)
         self.assertNotIn('confirmLocalStop',method(self.activity,'videoStopHandled'))
         ack=method(self.activity,'videoLocalStopAcknowledged')
         self.assertIn('VIDEO_REQUESTS.confirmLocalStop(token,SystemClock.elapsedRealtime())',ack)

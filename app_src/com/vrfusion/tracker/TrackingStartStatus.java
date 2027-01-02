@@ -4,6 +4,35 @@ package com.vrfusion.tracker;
 final class TrackingStartStatus {
     static final long ERROR_TTL_MS=10_000;
     enum Phase { IDLE, STARTING, RESOLVING, ACTIVE, INVALID_ADDRESS, RESOLUTION_FAILED, SETUP_FAILED }
+    enum DispatchFailure { NONE, START, STOP }
+    /** Activity-local feedback for a rejected Intent dispatch, separate from
+     * the service's observed phase. Main-thread only; never an ACK or request. */
+    static final class LocalDispatchFeedback {
+        private DispatchFailure failure=DispatchFailure.NONE;
+        private Phase phaseAtFailure;
+        private long failedAt=-1,high=-1;
+        void clear(){failure=DispatchFailure.NONE;phaseAtFailure=null;failedAt=-1;}
+        void clearStart(){if(failure==DispatchFailure.START)clear();}
+        private boolean advance(long now){
+            if(now<0||now<high){clear();return false;}
+            high=now;return true;
+        }
+        void failed(DispatchFailure kind,Phase phase,long now){
+            if(!advance(now)||kind==null||kind==DispatchFailure.NONE||phase==null){clear();return;}
+            failure=kind;phaseAtFailure=phase;failedAt=now;
+        }
+        DispatchFailure current(Phase phase,boolean running,long now){
+            if(!advance(now)||failure==DispatchFailure.NONE)return DispatchFailure.NONE;
+            // Actual service activity or a newer non-idle start outcome wins
+            // over a rejected local Start. Stop failure is useful only while
+            // tracking remains active, never evidence that it has retired.
+            if(phase==null||failedAt<0||now-failedAt>=ERROR_TTL_MS
+                    ||(failure==DispatchFailure.START&&(running||phase==Phase.STARTING||phase==Phase.RESOLVING
+                        ||phase==Phase.ACTIVE||(phase!=Phase.IDLE&&phase!=phaseAtFailure)))
+                    ||(failure==DispatchFailure.STOP&&!running))clear();
+            return failure;
+        }
+    }
     static final class Attempt { private Attempt(){} }
     private Object owner;
     private Attempt attempt;

@@ -76,8 +76,19 @@ elif args == ["connect", "192.0.2.33:38587"]:
 elif "ip -4 addr show wlan0" in args:
     wifi = directory / "adb-wifi"
     print(wifi.read_text() if wifi.exists() else " inet 192.0.2.33/24")
-elif mode == "usb-forward-conflict" and args[-4:] == ["forward", "--no-rebind", "tcp:9552", "tcp:9552"]:
-    sys.exit(1)
+elif args == ["forward", "--list"]:
+    state = directory / "adb-forwards"
+    if state.exists():
+        print(state.read_text(), end="")
+elif len(args) == 6 and args[0] == "-s" and args[2:4] == ["forward", "--no-rebind"]:
+    if mode == "usb-forward-conflict" and args[4] == "tcp:9552":
+        sys.exit(1)
+    with (directory / "adb-forwards").open("a") as state:
+        state.write(f"{args[1]} {args[4]} {args[5]}\n")
+elif len(args) == 5 and args[0] == "-s" and args[2:4] == ["forward", "--remove"]:
+    state = directory / "adb-forwards"
+    rows = state.read_text().splitlines() if state.exists() else []
+    state.write_text("".join(row+"\n" for row in rows if row.split()[:2] != [args[1], args[4]]))
 """
 WRAPPER = """
 param([string]$Path, [string]$Phone)
@@ -1823,6 +1834,35 @@ public class MockAdb {
             using (var child = Process.Start(start)) {
                 File.WriteAllText(Path.Combine(root, "adb-hang.pid"), child.Id.ToString());
             }
+        }
+        var forwardState = Path.Combine(root, "adb-forwards");
+        if (args.Length == 2 && args[0] == "forward" && args[1] == "--list") {
+            if (File.Exists(Path.Combine(root, "fixture-forward-list-fail"))) {
+                Environment.Exit(7);
+            }
+            var hangOnce = Path.Combine(root, "fixture-forward-list-hang-once");
+            if (File.Exists(hangOnce)) {
+                File.Delete(hangOnce);
+                File.WriteAllText(Path.Combine(root, "adb-hang.pid"), Process.GetCurrentProcess().Id.ToString());
+                Thread.Sleep(Timeout.Infinite);
+            }
+            if (File.Exists(forwardState)) Console.Write(File.ReadAllText(forwardState));
+            return;
+        }
+        if (creating) {
+            File.AppendAllText(forwardState, args[1]+" "+args[4]+" "+args[5]+"\n");
+            return;
+        }
+        if (removal) {
+            var keep = new System.Collections.Generic.List<string>();
+            if (File.Exists(forwardState)) {
+                foreach (var row in File.ReadAllLines(forwardState)) {
+                    var fields = row.Split(new char[]{' '}, StringSplitOptions.RemoveEmptyEntries);
+                    if (fields.Length < 2 || fields[0] != args[1] || fields[1] != args[4]) keep.Add(row);
+                }
+            }
+            File.WriteAllLines(forwardState, keep.ToArray());
+            return;
         }
         if (args.Length==4 && args[2]=="shell" && args[3]=="ip -4 addr show wlan0") {
             string file=Path.Combine(root,"adb-wifi");
@@ -4061,6 +4101,96 @@ with open('helper.stopped','a',encoding='utf-8') as f:
         self.assertEqual(len(binds),1)
         self.assertEqual(binds[0][1],"192.0.2.33")
         self.assertIn("UNBIND_IMU_SESSION "+binds[0][2],self.imu.requests)
+
+    def primary_forward_cleanup_case(self, rows, *, result, removed, remaining, failure=None):
+        self.install_adb_fixture("usb")
+        self.display.set_rate("60")
+        launcher=self.start()
+        first=self.wait_encoder_history(launcher,1)[0]
+        encoder_exit=self.encoder_handle(int(first[0]))
+        forwards=self.root/"adb-forwards"
+        self.assertEqual(forwards.read_text().splitlines(),["MockUSB tcp:6004 tcp:6004", "MockUSB tcp:9552 tcp:9552"])
+        # External replacement/removal is modeled only in the isolated fake
+        # ADB state; no real routes, device or SteamVR are accessed.
+        forwards.write_text("".join(row+"\n" for row in rows),encoding="ascii")
+        if failure:
+            (self.root/failure).touch()
+        before=time.monotonic()
+        if failure=="fixture-forward-list-hang-once":
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor() as pool:
+                stopping=pool.submit(self.stop)
+                wait_adb=self.encoder_handle(self.wait_adb_pid(launcher))
+                stopped=stopping.result(timeout=12)
+            self.assertTrue(wait_adb(0))
+        else:
+            stopped=self.stop()
+        self.assertEqual(stopped.returncode,result,(stopped.stdout,stopped.stderr))
+        self.assertIn("status=stopped" if result==0 else "status=failed",stopped.stdout)
+        self.assertLess(time.monotonic()-before,8)
+        self.assertEqual(launcher.wait(timeout=10),result)
+        self.assertTrue(encoder_exit(1000))
+        self.assertIsNone(self.display.pc_token)
+        self.assertTrue(any(command==b"PC_STOP" for command,_ in self.display.pc_lease_commands))
+        self.assertIsNone(self.imu.bound)
+        self.assertEqual(forwards.read_text().splitlines(),remaining)
+        commands=(self.root/"adb-args").read_text().splitlines()
+        self.assertEqual([row for row in commands if "|--remove|" in row],
+                         [f"-s|MockUSB|forward|--remove|tcp:{port}" for port in removed])
+        self.assertEqual(commands.count("forward|--list"),2)
+        # Exact checks happen before the corresponding destructive command;
+        # unrelated private inventory rows must not appear in launcher output.
+        for port in removed:
+            ix=commands.index(f"-s|MockUSB|forward|--remove|tcp:{port}")
+            self.assertEqual(commands[ix-1],"forward|--list")
+        output=launcher.stdout.read()
+        self.assertNotIn("fixture-private-other",output)
+        self.assertNotIn("tcp:7777",output)
+        if failure=="fixture-forward-list-hang-once":
+            self.assertFalse((self.root/failure).exists())
+
+    def test_primary_forward_cleanup_exact_and_unrelated_untouched(self):
+        unrelated="fixture-private-other tcp:6111 localabstract:fixture"
+        self.primary_forward_cleanup_case(["MockUSB tcp:6004 tcp:6004","MockUSB tcp:9552 tcp:9552",unrelated],
+                                          result=0,removed=[6004,9552],remaining=[unrelated])
+
+    def test_primary_forward_cleanup_replacement_never_removed(self):
+        replacement="MockUSB tcp:6004 tcp:7777"
+        self.primary_forward_cleanup_case([replacement,"MockUSB tcp:9552 tcp:9552"],
+                                          result=1,removed=[9552],remaining=[replacement])
+
+    def test_primary_forward_cleanup_foreign_serial_never_removed(self):
+        foreign="fixture-private-other tcp:6004 tcp:6004"
+        self.primary_forward_cleanup_case([foreign,"MockUSB tcp:9552 tcp:9552"],
+                                          result=1,removed=[9552],remaining=[foreign])
+
+    def test_primary_forward_cleanup_ambiguous_never_removed(self):
+        duplicate="MockUSB tcp:6004 tcp:6004"
+        self.primary_forward_cleanup_case([duplicate,duplicate,"MockUSB tcp:9552 tcp:9552"],
+                                          result=1,removed=[9552],remaining=[duplicate,duplicate])
+
+    def test_primary_forward_cleanup_absent_is_already_clean(self):
+        self.primary_forward_cleanup_case(["MockUSB tcp:9552 tcp:9552"],
+                                          result=0,removed=[9552],remaining=[])
+
+    def test_primary_forward_cleanup_malformed_receipt_never_removed(self):
+        rows=["MockUSB tcp:6004","MockUSB tcp:9552 tcp:9552"]
+        self.primary_forward_cleanup_case(rows,result=1,removed=[],remaining=rows)
+
+    def test_primary_forward_cleanup_noncanonical_tcp_is_not_proof_of_absence(self):
+        rows=["MockUSB tcp:06004 tcp:6004","MockUSB tcp:9552 tcp:9552"]
+        self.primary_forward_cleanup_case(rows,result=1,removed=[],remaining=rows)
+
+    def test_primary_forward_cleanup_list_failure_never_removed(self):
+        rows=["MockUSB tcp:6004 tcp:6004","MockUSB tcp:9552 tcp:9552"]
+        self.primary_forward_cleanup_case(rows,result=1,removed=[],remaining=rows,
+                                          failure="fixture-forward-list-fail")
+
+    def test_primary_forward_cleanup_list_timeout_continues_other_port(self):
+        first="MockUSB tcp:6004 tcp:6004"
+        self.primary_forward_cleanup_case([first,"MockUSB tcp:9552 tcp:9552"],
+                                          result=1,removed=[9552],remaining=[first],
+                                          failure="fixture-forward-list-hang-once")
 
     def test_early_cancel_with_failed_cleanup_returns_nonzero(self):
         self.install_adb_fixture("hang-cleanup")

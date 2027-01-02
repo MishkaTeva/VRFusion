@@ -36,6 +36,8 @@
     <string name="tracking_state_resolve_failed_previous">Новый адрес недоступен, прежний трекер работает</string>
     <string name="tracking_state_setup_failed">Трекинг не запущен: ошибка локальной службы, датчиков или сокета</string>
     <string name="tracking_state_setup_failed_previous">Ошибка нового запуска, прежний трекер работает</string>
+    <string name="tracking_dispatch_start_failed">Запрос запуска не принят. Нажми «Старт» ещё раз.</string>
+    <string name="tracking_dispatch_stop_failed">Запрос остановки не принят. Трекинг может продолжаться.</string>
     <string name="status_start">Старт</string>
     <string name="view_auto_recentered">АВТО-ЦЕНТРОВКА ВЗГЛЯДА</string>
     <string name="video_receiving">Приём видео</string>
@@ -408,7 +410,7 @@
     <string name="playback_route_unknown">Аудиовыход: неизвестен</string>
     <string name="playback_route_running">Определение аудиовыхода…</string>
     <string name="playback_route_result">Последний маршрут Android: %1$s</string>
-    <string name="playback_route_hint">Только уже воспроизводящий AudioTrack. Снимок действует 3 секунды; без имён устройств, переключения маршрута или доказательства слышимого звука.</string>
+    <string name="playback_route_hint">Чтение уже воспроизводящего AudioTrack за 3 секунды. Последняя категория доступна 10 секунд, пока действуют тот же аудиопоток и этот раздел. Без имён устройств, переключения маршрута или доказательства слышимого звука.</string>
     <string name="playback_route_speaker">встроенный динамик</string>
     <string name="playback_route_earpiece">разговорный динамик</string>
     <string name="playback_route_wired">проводной выход</string>

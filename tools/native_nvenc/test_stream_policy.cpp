@@ -3,14 +3,143 @@
 #include "adapter_affinity.h"
 #include "native_device_loss.h"
 #include "native_power_fence.h"
+#include <array>
 #include <cassert>
 #include <initializer_list>
+#include <chrono>
+#include <cstdlib>
+#include <iostream>
+#include <iomanip>
 #include <limits>
 #include <fstream>
 #include <iterator>
 #include <string>
 #include <vector>
 using namespace vrfusion_native;
+
+// Independent pre-optimization byte-at-a-time oracle. It deliberately
+// doesn't call AnnexBStartCodeSize or the optimized search implementation.
+#if defined(_MSC_VER)
+#define TEST_NOINLINE __declspec(noinline)
+#elif defined(__GNUC__)
+#define TEST_NOINLINE __attribute__((noinline))
+#else
+#define TEST_NOINLINE
+#endif
+static TEST_NOINLINE size_t scalarAnnexBNext(const uint8_t* p,size_t n,size_t from){
+ for(size_t at=from;at<n;++at){
+  if(n-at<3||p[at]!=0||p[at+1]!=0)continue;
+  if(p[at+2]==1||(n-at>=4&&p[at+2]==0&&p[at+3]==1))return at;
+ }
+ return n;
+}
+static TEST_NOINLINE size_t bulkAnnexBNext(const uint8_t* p,size_t n,size_t from){return AnnexBNextStart(p,n,from);}
+static uint32_t scannerRandom(uint32_t& s){s^=s<<13;s^=s>>17;s^=s<<5;return s;}
+static void checkStart(const uint8_t* p,size_t n,size_t from,uint64_t& comparisons){
+ const auto expected=scalarAnnexBNext(p,n,from);
+ const auto actual=bulkAnnexBNext(p,n,from);
+ if(actual!=expected){std::cerr<<"AnnexB search mismatch size="<<n<<" from="<<from<<" expected="<<expected<<" actual="<<actual<<"\n";std::abort();}
+ ++comparisons;
+}
+static void testAnnexBScannerDifferential(){
+ uint64_t comparisons=0;
+ constexpr uint8_t alphabet[]{0,1,2,3,255};
+ // Exhaust all byte words up to length 8, including overlapping 3/4-byte
+ // boundaries and every possible starting offset. The visible span is
+ // surrounded by bytes that could complete a start code outside the span.
+ std::array<uint8_t,16> small{};
+ small[0]=1;small[15]=1;
+ size_t words=1;
+ for(size_t n=0;n<=8;++n){
+  for(size_t code=0;code<words;++code){
+   auto q=code;
+   for(size_t i=0;i<n;++i){small[i+1]=alphabet[q%5];q/=5;}
+   small[n+1]=1;small[n+2]=0;
+   for(size_t from=0;from<=n+2;++from)checkStart(small.data()+1,n,from,comparisons);
+  }
+  words*=5;
+ }
+ // Vary alignment, small tails, entropy and zero density. Insert real
+ // boundary and escaped-looking 00 00 03 sequences among random bytes.
+ uint32_t seed=0x9e3779b9u;
+ std::array<uint8_t,2064> random{};
+ for(unsigned sample=0;sample<8192;++sample){
+  const size_t n=scannerRandom(seed)%2049,offset=scannerRandom(seed)%16;
+  const unsigned mode=sample%4;
+  for(size_t i=0;i<n;++i){
+   const auto r=scannerRandom(seed);
+   random[offset+i]=static_cast<uint8_t>(mode==0?r:mode==1?r%4:mode==2?(r%8?0:3):(r%2?0:255));
+  }
+  if(n>=8){const size_t at=offset+scannerRandom(seed)%(n-7);random[at]=0;random[at+1]=0;random[at+2]=3;random[at+3]=1;
+   random[at+4]=0;random[at+5]=0;random[at+6]=0;random[at+7]=1;}
+  for(unsigned i=0;i<16;++i)checkStart(random.data()+offset,n,scannerRandom(seed)%(n+3),comparisons);
+ }
+ // Long AV payload-like nonzero runs, boundary starts around alignment and
+ // page-size cliffs, trailing zeros, and a long run ending exactly at 1.
+ std::vector<uint8_t> longRun(1024*1024+64,0x55);
+ for(size_t at:{size_t{31},size_t{64},size_t{4094},size_t{65533},size_t{1048573}}){
+  longRun[at]=0;longRun[at+1]=0;longRun[at+2]=0;longRun[at+3]=1;
+  for(size_t from=at-2;from<=at+5;++from)for(size_t extra=0;extra<=5;++extra)checkStart(longRun.data(),at+extra,from,comparisons);
+ }
+ checkStart(longRun.data(),longRun.size(),0,comparisons);
+ std::fill(longRun.begin(),longRun.end(),uint8_t{0});
+ checkStart(longRun.data(),longRun.size(),0,comparisons);
+ longRun.back()=1;
+ for(size_t from:{size_t{0},size_t{1},longRun.size()-4,longRun.size()-3,longRun.size()-2,longRun.size()})
+  checkStart(longRun.data(),longRun.size(),from,comparisons);
+ checkStart(longRun.data(),longRun.size(),(std::numeric_limits<size_t>::max)(),comparisons);
+ assert(AnnexBNextStart(nullptr,0,0)==0&&AnnexBNextStart(nullptr,5,0)==5);
+ std::cout<<"AnnexB boundary differential: "<<comparisons<<" comparisons PASS\n";
+}
+
+// Optional developer-only CPU microbenchmark. Fixed byte distributions are
+// synthetic (not actual encoded pictures), alternating execution order and
+// taking the fastest run to reduce scheduling noise. No timing threshold in CI.
+using StartFinder=size_t(*)(const uint8_t*,size_t,size_t);
+static TEST_NOINLINE uint64_t scanAll(StartFinder find,const std::vector<uint8_t>& data,size_t from){
+ uint64_t check=0;
+ while(from<data.size()){
+  const auto start=find(data.data(),data.size(),from);
+  if(start==data.size())break;
+  const auto size=AnnexBStartCodeSize(data.data(),data.size(),start);
+  if(!size)std::abort();
+  check=check*257+start;from=start+size;
+ }
+ return check;
+}
+struct ScanMeasure {double milliseconds;uint64_t checksum;};
+static ScanMeasure scanMeasure(StartFinder find,const std::vector<uint8_t>& data,size_t repeats){
+ volatile uint64_t checksum=0;const auto begin=std::chrono::steady_clock::now();
+ for(size_t i=0;i<repeats;++i)checksum=checksum+scanAll(find,data,i%8);
+ const double elapsed=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count();
+ return {elapsed,checksum};
+}
+static void benchmarkAnnexBScanner(){
+ const char* names[]={"64KiB payload-like","256KiB payload-like","zero run","alternating zero/2","dense mixed bytes","90% zeros"};
+ for(unsigned mode=0;mode<6;++mode){
+  const size_t n=mode==0?65536:262144;
+  std::vector<uint8_t> data(n);uint32_t seed=0x9e3779b9u;
+  for(size_t i=0;i<n;++i){
+   const auto r=scannerRandom(seed);
+   data[i]=static_cast<uint8_t>(mode<=1?r:mode==2?0:mode==3?(i%2?2:0):mode==4?r%4:(r%10?0:3));
+  }
+  if(mode<=1)for(size_t i=0;i+8<n;i+=n/8){data[i]=0;data[i+1]=0;data[i+2]=0;data[i+3]=1;data[i+4]=0x42;}
+  if(mode==2)data.back()=1;
+  const size_t repeats=(64u*1024u*1024u)/n;
+  double scalar=1e9,bulk=1e9;uint64_t checksum=0;
+  for(unsigned pass=0;pass<4;++pass){
+   const auto first=scanMeasure(pass%2?bulkAnnexBNext:scalarAnnexBNext,data,repeats);
+   const auto second=scanMeasure(pass%2?scalarAnnexBNext:bulkAnnexBNext,data,repeats);
+   if(first.checksum!=second.checksum)std::abort();
+   checksum=first.checksum;
+   scalar=(std::min)(scalar,pass%2?second.milliseconds:first.milliseconds);
+   bulk=(std::min)(bulk,pass%2?first.milliseconds:second.milliseconds);
+  }
+  std::cout<<names[mode]<<": scalar="<<std::fixed<<std::setprecision(3)<<scalar<<" ms bulk="<<bulk
+           <<" ms speedup="<<scalar/bulk<<" checksum="<<checksum<<"\n";
+ }
+}
+#undef TEST_NOINLINE
 static void nal(std::vector<uint8_t>& v,unsigned t,bool first=false){v.insert(v.end(),{0,0,0,1,static_cast<uint8_t>(t<<1),1,static_cast<uint8_t>(first?0x80:0x42),0x55});}
 static bool valid(const std::vector<uint8_t>& v,bool idr){return ValidAu(v.data(),v.size(),idr);}
 static void avcNal(std::vector<uint8_t>& v,unsigned t,bool first=false){v.insert(v.end(),{0,0,0,1,static_cast<uint8_t>((t==5?0x60:0x20)|t),static_cast<uint8_t>(first?0x80:0x42),0x55});}
@@ -163,6 +292,8 @@ static void testSceneRate(){
  window.Completed(4,125000);assert(!window.Drain(6,11300)); // new owner epoch cannot inherit data
 }
 int main(int argc,char**argv){
+ if(argc==2&&std::string(argv[1])=="--benchmark-annexb"){benchmarkAnnexBScanner();return 0;}
+ testAnnexBScannerDifferential();
  testSceneRate();
  testAccessUnitBoundaries();
  testSourceAgeAndDrops();

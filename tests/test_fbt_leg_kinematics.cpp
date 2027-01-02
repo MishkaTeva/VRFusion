@@ -298,6 +298,116 @@ int main() {
         }
     }
 
+    // Planted toe, raised heel: horizontal direction and toe position stay
+    // fixed while the full foot rotates about the toe at its measured length.
+    // Slow pitch pivot must release before the ankle is dragged 8cm from the
+    // anchor, even though neither yaw nor the toe-only motion gate changed.
+    {
+        LegKinematicsGuard g;
+        uint64_t t = 85000;
+        SeedAndFreeze(g, t);
+        auto pose = MakeStandingInput(t);
+        const auto initial = g.Update(pose);
+        assert(initial.legs[0].lockState == FootLockState::Locked);
+        const auto toe = pose.legs[0].foot;
+        const double length = Dist(pose.legs[0].foot, pose.legs[0].ankle);
+        const double initialPitch = std::atan2(pose.legs[0].ankle.y-toe.y, pose.legs[0].ankle.z-toe.z);
+        const auto rotate = [&](double deltaDeg, uint64_t stamp) {
+            auto next=MakeStandingInput(stamp);
+            const double angle=initialPitch+deltaDeg*std::acos(-1.0)/180.0;
+            next.legs[0].ankle.y=toe.y+length*std::sin(angle);
+            next.legs[0].ankle.z=toe.z+length*std::cos(angle);
+            return next;
+        };
+        for(int i=1;i<=9;++i) {
+            t+=66;
+            assert(g.Update(rotate(i*2.5,t)).legs[0].lockState==FootLockState::Locked);
+        }
+        t+=66;auto raised=rotate(27.5,t);
+        assert(Dist(raised.legs[0].foot,toe)<1e-12);
+        assert(Dist(raised.legs[0].ankle,pose.legs[0].ankle)<0.08);
+        const auto released=g.Update(raised);
+        assert(released.legs[0].lockState==FootLockState::Releasing);
+        assert(released.legs[0].lockWeight<1.0&&released.legs[0].lockWeight>0.0);
+        assert(released.legs[1].lockState==FootLockState::Locked);
+        t+=66;raised.timestampMs=t;
+        const auto free=g.Update(raised);
+        assert(free.legs[0].lockState==FootLockState::Unlocked&&free.legs[0].ikApplied);
+        assert(Dist(free.legs[0].ankle,raised.legs[0].ankle)<0.001);
+        assert(std::fabs(Dist(free.legs[0].knee,raised.legs[0].hip)-free.legs[0].lengths.thigh)<kEps);
+        assert(std::fabs(Dist(free.legs[0].ankle,free.legs[0].knee)-free.legs[0].lengths.shin)<kEps);
+        assert(std::fabs(Dist(free.legs[0].foot,free.legs[0].ankle)-free.legs[0].lengths.foot)<kEps);
+        assert(free.legs[1].lockState==FootLockState::Locked);
+    }
+
+    // Heel lift velocity (toe remains planted, no 25-degree pivot yet).
+    {
+        LegKinematicsGuard g;
+        uint64_t t=86000;SeedAndFreeze(g,t);
+        for(int i=1;i<=2;++i){
+            auto next=MakeStandingInput(t);
+            next.legs[0].ankle.y+=0.012*i;
+            const auto o=g.Update(next);
+            assert(o.legs[0].lockState==(i==1?FootLockState::Locked:FootLockState::Releasing));
+            assert(o.legs[1].lockState==FootLockState::Locked);
+            t+=33;
+        }
+    }
+
+    // Ankle-only forward/back slip, with stationary toe and unchanged yaw.
+    {
+        LegKinematicsGuard g;
+        uint64_t t=87000;SeedAndFreeze(g,t);
+        for(int i=1;i<=7;++i){
+            auto next=MakeStandingInput(t);
+            next.legs[0].ankle.z+=0.010*i;
+            const auto o=g.Update(next);
+            assert(o.legs[0].lockState==(i<7?FootLockState::Locked:FootLockState::Releasing));
+            assert(o.legs[1].lockState==FootLockState::Locked);
+            t+=66;
+        }
+    }
+
+    // Dwell must include slow and spatially stable ankle, not just toe.
+    // Untracked left leg retires only that lock; stationary recovery re-locks
+    // with the same Frozen bone lengths, while the other foot remains locked.
+    {
+        LegKinematicsGuard g;
+        uint64_t t=88000;SeedAndFreeze(g,t);
+        auto lost=MakeStandingInput(t);lost.legs[0].tracked=false;
+        const auto before=g.Update(lost);t+=33;
+        assert(before.legs[0].lockState==FootLockState::Unlocked);
+        assert(before.legs[1].lockState==FootLockState::Locked);
+        for(int i=0;i<20;++i){
+            auto moving=MakeStandingInput(t);
+            moving.legs[0].ankle.z+=(i%2==0?0.025:-0.025);
+            const auto o=g.Update(moving);
+            assert(o.legs[0].lockState==FootLockState::Unlocked);
+            assert(o.legs[0].calibState==LegCalibState::Frozen&&o.legs[1].lockState==FootLockState::Locked);
+            t+=33;
+        }
+        for(int i=0;i<20;++i){(void)g.Update(MakeStandingInput(t));t+=33;}
+        const auto stable=g.Update(MakeStandingInput(t));t+=33;
+        assert(stable.legs[0].lockState==FootLockState::Locked&&stable.legs[0].lockWeight>.99);
+        assert(stable.legs[0].lengths.thigh==before.legs[0].lengths.thigh&&stable.legs[0].lengths.shin==before.legs[0].lengths.shin);
+        for(int i=0;i<8;++i){
+            auto jitter=MakeStandingInput(t);
+            jitter.legs[0].ankle.x+=(i%2==0?0.010:-0.010);
+            const auto o=g.Update(jitter);
+            assert(o.legs[0].lockState==FootLockState::Locked&&o.legs[1].lockState==FootLockState::Locked);
+            t+=33;
+        }
+        // Slow cumulative ankle drift also prevents dwell on a fixed toe.
+        lost=MakeStandingInput(t);lost.legs[0].tracked=false;(void)g.Update(lost);t+=100;
+        for(int i=0;i<10;++i){
+            auto drift=MakeStandingInput(t);
+            drift.legs[0].ankle.z+=0.019*i; // <0.25 m/s, but >35mm over the dwell
+            const auto o=g.Update(drift);
+            assert(o.legs[0].lockState==FootLockState::Unlocked&&o.legs[1].lockState==FootLockState::Locked);
+            t+=100;
+        }
+    }
+
     // 9. LOW #4b: ReleaseLocks() during Refining demotes to Collecting and clears stale draft lengths.
     {
         LegKinematicsGuard g;

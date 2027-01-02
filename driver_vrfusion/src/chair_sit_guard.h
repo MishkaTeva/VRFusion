@@ -323,15 +323,31 @@ struct ChairSitSessionTracker {
     bool hasHeightOffset = false;
 
     void Reset() noexcept {
-        guard.Reset();
         standingHeadM = 0.0;
-        lastConfidentPelvis_ = {};
-        lastConfidentPelvisMs_ = 0;
+        InterruptPosture();
+        lastStandingReceiptMs_ = 0;
         lastHeightOffsetM = 0.0;
         hasHeightOffset = false;
     }
 
+    // Loss of current posture evidence must not manufacture a chair pose or
+    // erase a qualified standing height for the same body/room context.
+    // The full Reset() still retires the baseline on lifecycle changes.
+    void InterruptPosture() noexcept {
+        guard.Reset();
+        lastConfidentPelvis_ = {};
+        lastConfidentPelvisMs_ = 0;
+        ClearStandingCandidate();
+    }
+
     static constexpr uint64_t kPelvisFreshMs = 250;
+    // Conservative software bounds, pending physical calibration.
+    static constexpr double kMinStandingHeadM = 0.9;
+    static constexpr double kMaxStandingHeadM = 2.6;
+    static constexpr double kStandingSpreadM = 0.04;
+    static constexpr uint64_t kStandingDwellMs = 250;
+    static constexpr uint64_t kStandingGapMs = 100;
+    static constexpr unsigned kStandingSamples = 8;
 
     void RememberConfidentPelvis(SitVec3d pelvis, uint64_t nowMs) noexcept {
         if (nowMs == 0 || !std::isfinite(pelvis.x) || !std::isfinite(pelvis.y) ||
@@ -370,26 +386,63 @@ struct ChairSitSessionTracker {
         return true;
     }
 
-    void MaybeSeedStanding(bool seatedUpperOnly, bool headMeasured, bool torsoOk,
+    void MaybeSeedStanding(uint64_t nowMs, bool seatedUpperOnly, bool headMeasured, bool torsoOk,
                            bool hipsAndKneesTracked, bool anklesTracked,
                            std::optional<double> lKneeFlex, std::optional<double> rKneeFlex,
-                           bool feetGrounded, double headY, double torsoPitchDeg) noexcept {
-        if (seatedUpperOnly || !headMeasured || !torsoOk ||
-            !hipsAndKneesTracked || !anklesTracked ||
-            !lKneeFlex || !rKneeFlex || !feetGrounded) {
+                           bool bothFeetGrounded, double headY, double torsoPitchDeg) noexcept {
+        // A single outlier must never become the permanent standing maximum.
+        const bool valid = !seatedUpperOnly && headMeasured && torsoOk &&
+            hipsAndKneesTracked && anklesTracked && lKneeFlex && rKneeFlex && bothFeetGrounded &&
+            std::isfinite(headY) && headY > kMinStandingHeadM && headY <= kMaxStandingHeadM &&
+            std::isfinite(torsoPitchDeg) && torsoPitchDeg >= 0.0 && torsoPitchDeg < 15.0 &&
+            std::isfinite(*lKneeFlex) && *lKneeFlex >= 0.0 && *lKneeFlex < 25.0 &&
+            std::isfinite(*rKneeFlex) && *rKneeFlex >= 0.0 && *rKneeFlex < 25.0;
+        if (!nowMs || (lastStandingReceiptMs_ && nowMs < lastStandingReceiptMs_)) {
+            Reset();
             return;
         }
-        if (!std::isfinite(headY) || !std::isfinite(torsoPitchDeg)) return;
-        if (headY > 0.9 && torsoPitchDeg < 15.0 && *lKneeFlex < 25.0 && *rKneeFlex < 25.0) {
-            if (standingHeadM <= 0.9 || headY > standingHeadM) {
-                standingHeadM = headY;
-            }
+        if (lastStandingReceiptMs_ == nowMs) {
+            if (!valid) ClearStandingCandidate();
+            return; // a duplicate cannot advance an uninterrupted standing window
+        }
+        if (lastStandingReceiptMs_ && nowMs - lastStandingReceiptMs_ > kStandingGapMs)
+            ClearStandingCandidate();
+        lastStandingReceiptMs_ = nowMs;
+        if (!valid) {
+            ClearStandingCandidate();
+            return;
+        }
+        if (standingCount_ && (std::max)(standingMax_, headY) -
+                              (std::min)(standingMin_, headY) > kStandingSpreadM)
+            ClearStandingCandidate();
+        if (!standingCount_) {
+            standingFirstMs_ = nowMs;
+            standingMin_ = standingMax_ = headY;
+        } else {
+            standingMin_ = (std::min)(standingMin_, headY);
+            standingMax_ = (std::max)(standingMax_, headY);
+        }
+        standingSum_ += headY;
+        ++standingCount_;
+        if (standingCount_ >= kStandingSamples && nowMs - standingFirstMs_ >= kStandingDwellMs) {
+            // Only another fully-qualified standing observation period can
+            // replace the baseline (including downward requalification).
+            standingHeadM = standingSum_ / static_cast<double>(standingCount_);
+            ClearStandingCandidate();
         }
     }
 
 private:
+    void ClearStandingCandidate() noexcept {
+        standingFirstMs_ = 0;
+        standingCount_ = 0;
+        standingMin_ = standingMax_ = standingSum_ = 0.0;
+    }
     SitVec3d lastConfidentPelvis_{};
     uint64_t lastConfidentPelvisMs_ = 0;
+    uint64_t lastStandingReceiptMs_ = 0, standingFirstMs_ = 0;
+    unsigned standingCount_ = 0;
+    double standingMin_ = 0.0, standingMax_ = 0.0, standingSum_ = 0.0;
 };
 
 } // namespace vrfusion_fbt

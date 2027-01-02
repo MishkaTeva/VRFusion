@@ -1,5 +1,7 @@
 #include "../../driver_vrfusion/src/phone_mount_alignment.h"
+#include "manual_input.h"
 
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -7,8 +9,15 @@
 #include <iomanip>
 #include <iostream>
 #include <limits>
+#include <locale>
 #include <string>
+#include <string_view>
 #include <unordered_set>
+#ifdef _WIN32
+#include <cstdio>
+#include <fcntl.h>
+#include <io.h>
+#endif
 
 using namespace vrfusion::coordinates;
 using namespace vrfusion::phone_mount;
@@ -163,9 +172,117 @@ int RunSyntheticSuite() {
     return 0;
 }
 
+// Explicit offline operator observation, without raw identifiers or implicit
+// source dimensions. Scope below is a constant local mathematical run, not
+// a verified phone pairing or physical measurement provenance.
+constexpr std::string_view kObservationHeader="VRFUSION_PHONE_MOUNT_OBSERVATION_V1";
+constexpr std::size_t kMaxObservationLine=256,kMaxObservationToken=48;
+constexpr std::size_t kMaxObservationTotal=4*(kMaxObservationLine+2);
+namespace parse=vrfusion_diag::manual_input;
+using Read=parse::Read;
+struct Observation{
+    Config cfg{};
+    double yaw=0.0,pitch=0.0,roll=0.0,leftRow=0.0,rightRow=0.0;
+};
+bool ReadObservation(std::istream& input,Observation& out){
+    std::string line;line.reserve(kMaxObservationLine);std::size_t total=0;
+    auto read=[&](){return parse::read_line(input,line,total,kMaxObservationLine,kMaxObservationTotal,false);};
+    if(read()!=Read::Line||line!=kObservationHeader)return false;
+    std::array<std::string_view,4> fields{};
+    uint64_t width=0,height=0;
+    if(read()!=Read::Line||!parse::split_exact(line,fields,kMaxObservationToken)||fields[0]!="SOURCE"||
+       !parse::positive_integer(fields[1],width)||!parse::positive_integer(fields[2],height)||
+       width>std::numeric_limits<uint32_t>::max()||height>std::numeric_limits<uint32_t>::max()||
+       !parse::finite_decimal(fields[3],out.cfg.baseEyeOffsetY))return false;
+    out.cfg.sourceWidth=static_cast<uint32_t>(width);
+    out.cfg.sourceHeight=static_cast<uint32_t>(height);
+    if(read()!=Read::Line||!parse::split_exact(line,fields,kMaxObservationToken)||fields[0]!="POSE"||
+       !parse::finite_decimal(fields[1],out.yaw)||!parse::finite_decimal(fields[2],out.pitch)||
+       !parse::finite_decimal(fields[3],out.roll)||std::abs(out.yaw)>360.0||
+       std::abs(out.pitch)>89.0||std::abs(out.roll)>180.0)return false;
+    if(read()!=Read::Line||!parse::split_exact(line,fields,kMaxObservationToken)||fields[0]!="MEASURE"||
+       !parse::finite_decimal(fields[1],out.cfg.mountPitchDeg)||
+       !parse::finite_decimal(fields[2],out.leftRow)||!parse::finite_decimal(fields[3],out.rightRow))return false;
+    return read()==Read::End;
+}
+
+void ObservationReport(const char* status,const char* reason,const PreviewResult* preview=nullptr){
+    std::cout.imbue(std::locale::classic());
+    std::cout<<"{\"status\":\""<<status<<"\",\"reason\":\""<<reason
+             <<"\",\"advisory_only\":true,\"provenance_verified\":false,\"runtime_applied\":false"
+             <<",\"physical_mount_claim\":false,\"physiological_claim\":false,\"world_horizon_derived\":false";
+    if(preview){
+        const auto& r=*preview;
+        // Only derived candidate values, never original feature rows, source
+        // identities or a claim that the image was physically transformed.
+        const double residual=r.lrVerticalDisparityPx+r.leftEye.deltaPx-r.rightEye.deltaPx;
+        const auto& q=*r.worldFromHead;
+        std::cout<<std::setprecision(std::numeric_limits<double>::max_digits10)
+                 <<",\"nonidentity_preview\":"<<(r.applied?"true":"false")
+                 <<",\"mount_pitch_deg\":"<<r.mountPitchDeg<<",\"lr_disparity_px\":"<<r.lrVerticalDisparityPx
+                 <<",\"base_eye_offset_y_px\":"<<r.baseEyeOffsetY<<",\"left_delta_px\":"<<r.leftEye.deltaPx
+                 <<",\"right_delta_px\":"<<r.rightEye.deltaPx<<",\"left_preview_y_px\":"<<r.leftEye.previewY
+                 <<",\"right_preview_y_px\":"<<r.rightEye.previewY<<",\"calculated_relative_residual_px\":"<<residual
+                 <<",\"preview_orientation_wxyz\":["<<q.w()<<','<<q.x()<<','<<q.y()<<','<<q.z()<<']';
+    }
+    std::cout<<"}\n";
+}
+int RunObservation(){
+    try{
+#ifdef _WIN32
+        if(_setmode(_fileno(stdin),_O_BINARY)==-1){ObservationReport("INVALID_INPUT","invalid_format");return 2;}
+#endif
+        Observation o;
+        if(!ReadObservation(std::cin,o)){ObservationReport("INVALID_INPUT","invalid_format");return 2;}
+        // Match the existing preview policy; no fallback source dimensions.
+        if(o.cfg.sourceWidth<4u||o.cfg.sourceHeight<2u||(o.cfg.sourceWidth%2u)!=0u){
+            ObservationReport("PREVIEW_REFUSED",RejectReasonName(RejectReason::InvalidDimensions));return 1;
+        }
+        const double lastRow=static_cast<double>(o.cfg.sourceHeight-1u);
+        if(o.leftRow<0.0||o.leftRow>lastRow||o.rightRow<0.0||o.rightRow>lastRow){
+            ObservationReport("PREVIEW_REFUSED","feature_row_out_of_bounds");return 1;
+        }
+        // Both independently observed feature rows use the same y-down
+        // source-pixel convention. For additive preview offsets, d=L-R
+        // makes L-d/2 and R+d/2 equal without changing their mean.
+        o.cfg.lrVerticalDisparityPx=o.leftRow-o.rightRow;
+        o.cfg.enabled=true;
+        o.cfg.expectedGeneration=1u;o.cfg.expectedPair={1u,1u};
+        SampleHeader hdr{};
+        hdr.expectedGeneration=hdr.sampleGeneration=hdr.sequence=1u;
+        hdr.provenance=Provenance::OperatorDeclared;hdr.pair=o.cfg.expectedPair;
+        const auto orientation=BuildMountOrientation(o.yaw,o.pitch,o.roll);
+        if(!orientation){ObservationReport("INVALID_INPUT","invalid_orientation");return 2;}
+        const auto result=EvaluatePreview(o.cfg,hdr,*orientation);
+        if(!result.valid){ObservationReport("PREVIEW_REFUSED",RejectReasonName(result.reason));return 1;}
+        if(!result.worldFromHead){ObservationReport("INVALID_INPUT","invalid_orientation");return 2;}
+        ObservationReport("PREVIEW_READY","none",&result);return 0;
+    }catch(...){ObservationReport("INVALID_INPUT","invalid_format");return 2;}
+}
+void Help(){
+    std::cout<<"P3 local mathematical phone-mount preview; no device access or applying settings.\n"
+             <<"Usage: phone_mount_alignment_cli --independent-mount-observation < explicit-input.txt\n"
+             <<"Provide four exact terminated ASCII lines, then EOF (LF or CRLF):\n"
+             <<"VRFUSION_PHONE_MOUNT_OBSERVATION_V1\n"
+             <<"SOURCE width height base_eye_offset_y_px\n"
+             <<"POSE yaw_deg imu_pitch_deg imu_roll_deg\n"
+             <<"MEASURE local_mount_pitch_deg left_feature_row_px right_feature_row_px\n"
+             <<"Explicit even stereo width >=4, height >=2; rows in [0,height-1], one source\n"
+             <<"pixel convention (+Y down), same independently observed feature in both eyes.\n"
+             <<"Disparity = left-right; symmetric additive mathematical shifts -d/2,+d/2.\n"
+             <<"Pitch is an independently supplied local hypothesis, not a world horizon.\n"
+             <<"Existing limits: +/-10 deg mount pitch, +/-15 px disparity, preview Y bounded\n"
+             <<"by one quarter of source height. No identity/stamp or implicit dimensions.\n"
+             <<"This does not verify physical provenance, calibration, visual comfort or\n"
+             <<"actual runtime adjustment. Exit 0: mathematical preview ready; 1: refused;\n"
+             <<"2: invalid input. Legacy flags and --synthetic remain available.\n";
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
+    if (argc==2&&std::strcmp(argv[1],"--independent-mount-observation")==0)return RunObservation();
+    if (argc==2&&std::strcmp(argv[1],"--help")==0){Help();return 0;}
     if (argc == 2 && std::strcmp(argv[1], "--synthetic") == 0) {
         return RunSyntheticSuite();
     }

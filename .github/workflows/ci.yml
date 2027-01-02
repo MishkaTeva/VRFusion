@@ -99,6 +99,8 @@ jobs:
       run: |
         python -B tests/test_stereo_contract.py || exit /b 1
         python -B tests/test_android_settings_navigation.py || exit /b 1
+        python -B tests/test_tracking_dispatch_feedback.py || exit /b 1
+        python -B tests/test_adjustment_input_wiring.py || exit /b 1
         python -B tests/test_companion_activity_layout.py || exit /b 1
         python -B tests/test_codec_doctor_runtime_wiring.py || exit /b 1
         python -B tests/test_h2_transport_wiring.py || exit /b 1
@@ -227,6 +229,8 @@ jobs:
         "%RUNNER_TEMP%\test_coupled_hands_guard.exe" || exit /b 1
         cl /nologo /W4 /WX /O2 /utf-8 /EHsc /std:c++17 /I"driver_vrfusion\src" /Fo"%RUNNER_TEMP%\test_chair_sit_guard.obj" /Fe"%RUNNER_TEMP%\test_chair_sit_guard.exe" "tests\test_chair_sit_guard.cpp" || exit /b 1
         "%RUNNER_TEMP%\test_chair_sit_guard.exe" || exit /b 1
+        cl /nologo /W4 /WX /O2 /utf-8 /EHsc /std:c++17 /I"driver_vrfusion\src" /Fo"%RUNNER_TEMP%\test_kinect_body_selection.obj" /Fe"%RUNNER_TEMP%\test_kinect_body_selection.exe" tests\test_kinect_body_selection.cpp || exit /b 1
+        "%RUNNER_TEMP%\test_kinect_body_selection.exe" || exit /b 1
         cl /nologo /W4 /WX /O2 /utf-8 /EHsc /std:c++17 /I"driver_vrfusion\src" /Fo"%RUNNER_TEMP%\test_throw_velocity_history.obj" /Fe"%RUNNER_TEMP%\test_throw_velocity_history.exe" "tests\test_throw_velocity_history.cpp" || exit /b 1
         "%RUNNER_TEMP%\test_throw_velocity_history.exe" || exit /b 1
         cl /nologo /W4 /WX /O2 /utf-8 /EHsc /std:c++17 /I"driver_vrfusion\src" /Fo"%RUNNER_TEMP%\test_haptic_arbiter.obj" /Fe"%RUNNER_TEMP%\test_haptic_arbiter.exe" "tests\test_haptic_arbiter.cpp" || exit /b 1
@@ -281,6 +285,7 @@ jobs:
         where cl.exe >nul || exit /b 1
         python -B tests/test_floor_gravity_cli.py || exit /b 1
         python -B tests/test_walkaround_floor_cli.py || exit /b 1
+        python -B tests/test_phone_mount_alignment_cli.py -v || exit /b 1
 
     - name: Test explicit-input calibration and seated previews without hardware
       timeout-minutes: 3
@@ -378,6 +383,8 @@ jobs:
       run: |
         python -B tests/test_stereo_contract.py
         python -B tests/test_android_settings_navigation.py
+        python -B tests/test_tracking_dispatch_feedback.py
+        python -B tests/test_adjustment_input_wiring.py
         python -B tests/test_companion_activity_layout.py
         python -B tests/test_codec_doctor_runtime_wiring.py
         python -B tests/test_h2_transport_wiring.py
@@ -560,6 +567,7 @@ jobs:
         command -v g++ >/dev/null
         python -B tests/test_floor_gravity_cli.py
         python -B tests/test_walkaround_floor_cli.py
+        python -B tests/test_phone_mount_alignment_cli.py -v
 
     - name: Test explicit-input calibration and seated previews without hardware
       timeout-minutes: 3
@@ -661,6 +669,7 @@ jobs:
           app_src/com/vrfusion/tracker/DecodedOutputDrain.java \
           app_src/com/vrfusion/tracker/DecoderSurfaceGeometry.java \
           app_src/com/vrfusion/tracker/StereoGeometry.java \
+          app_src/com/vrfusion/tracker/AdjustmentInputSession.java \
           app_src/com/vrfusion/tracker/PeripheralShade.java \
           app_src/com/vrfusion/tracker/FocusChartSession.java \
           app_src/com/vrfusion/tracker/FullPanelAlignmentSession.java \
@@ -765,6 +774,7 @@ jobs:
         java -cp "$classes" com.vrfusion.tracker.LocalVideoAgeTest
         java -cp "$classes" com.vrfusion.tracker.DecoderSurfaceGeometryTest
         java -cp "$classes" com.vrfusion.tracker.StereoGeometryTest
+        java -cp "$classes" com.vrfusion.tracker.AdjustmentInputSessionTest
         java -cp "$classes" com.vrfusion.tracker.PeripheralShadeTest
         java -cp "$classes" com.vrfusion.tracker.FocusChartSessionTest
         java -cp "$classes" com.vrfusion.tracker.FullPanelAlignmentSessionTest

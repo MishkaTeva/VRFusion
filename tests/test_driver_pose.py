@@ -2304,7 +2304,7 @@ static void testSdkSmoothingRebase() {
     const auto at=[](uint64_t t){fixtureTickMs=t;FixtureClock::value=FixtureClock::time_point{}+std::chrono::milliseconds(t);};
     for(float first:{0.f,.35f}) { // both raw->SDK and SDK->raw
         vrfusion::KinectSdkSmoothing mode;
-        assert(!mode.Observe(first).modeChanged);
+        assert(!mode.Observe(first, [](float){return true;}).modeChanged);
         FixtureController hands[2];
         FixtureTrackerUpdates roles[8];
         at(1000);
@@ -2324,7 +2324,7 @@ static void testSdkSmoothingRebase() {
         FixturePoseInterpolator old=hands[0].m_interp;
         assert(old.OnKinectSample(.12f,0,0,turn,false,true,4.5f));
         assert(old.vel[0]>1.f);
-        assert(mode.Observe(first==0.f?.35f:0.f).modeChanged);
+        assert(mode.Observe(first==0.f?.35f:0.f, [](float){return true;}).modeChanged);
         for(auto& c:hands) {
             vr::DriverPose_t before{}, held{};
             c.m_interp.FillPose(before);
@@ -2406,7 +2406,7 @@ static void testSdkSmoothingRebaseInferredAndPendingSpike() {
     const auto at=[](uint64_t t){fixtureTickMs=t;FixtureClock::value=FixtureClock::time_point{}+std::chrono::milliseconds(t);};
     for(float first:{0.f,.35f}) {
         vrfusion::KinectSdkSmoothing mode;
-        assert(!mode.Observe(first).modeChanged);
+        assert(!mode.Observe(first, [](float){return true;}).modeChanged);
         FixtureController controller;
         FixtureTrackerUpdates elbow, leg;
         at(2000);
@@ -2421,7 +2421,7 @@ static void testSdkSmoothingRebaseInferredAndPendingSpike() {
         assert(leg.m_interp.outlierFrames==1&&leg.m_xyzLastMeasured==2000);
         at(2066);
         assert(leg.m_leg.Phase(2066)==KinectLegPhase::Held);
-        assert(mode.Observe(first==0.f?.35f:0.f).modeChanged);
+        assert(mode.Observe(first==0.f?.35f:0.f, [](float){return true;}).modeChanged);
         controller.RebaseSmoothingMode();
         elbow.RebaseSmoothingMode();
         leg.RebaseSmoothingMode();
@@ -2773,28 +2773,28 @@ static void testMeasuredKinectLeg() {
 
 static void testSdkSmoothingMode() {
     vrfusion::KinectSdkSmoothing mode;
-    auto d = mode.Observe(0.35f);
+    auto d = mode.Observe(0.35f, [](float){return true;});
     assert(d.enabled && !d.modeChanged && near(d.amount, 0.35f));
-    d = mode.Observe(0.9f);
+    d = mode.Observe(0.9f, [](float){return true;});
     assert(d.enabled && !d.modeChanged && near(d.amount, 0.9f));
-    d = mode.Observe(0.f);
+    d = mode.Observe(0.f, [](float){return true;});
     assert(!d.enabled && d.modeChanged && d.amount == 0.f);
-    d = mode.Observe(0.f);
+    d = mode.Observe(0.f, [](float){return true;});
     assert(!d.enabled && !d.modeChanged);
-    d = mode.Observe(0.05f);
+    d = mode.Observe(0.05f, [](float){return true;});
     assert(d.enabled && d.modeChanged && near(d.amount, 0.05f));
-    d = mode.Observe(0.05f);
+    d = mode.Observe(0.05f, [](float){return true;});
     assert(d.enabled && !d.modeChanged);
     vrfusion::KinectSdkSmoothing rawStartup;
-    d = rawStartup.Observe(0.f);
+    d = rawStartup.Observe(0.f, [](float){return true;});
     assert(!d.enabled && !d.modeChanged);
-    d = rawStartup.Observe(-0.f);
+    d = rawStartup.Observe(-0.f, [](float){return true;});
     assert(!d.enabled && !d.modeChanged);
-    d = rawStartup.Observe(-.1f);
+    d = rawStartup.Observe(-.1f, [](float){return true;});
     assert(!d.enabled && !d.modeChanged);
-    d = rawStartup.Observe(std::numeric_limits<float>::quiet_NaN());
+    d = rawStartup.Observe(std::numeric_limits<float>::quiet_NaN(), [](float){return true;});
     assert(d.enabled && d.modeChanged && near(d.amount, 0.35f));
-    d = rawStartup.Observe(std::numeric_limits<float>::infinity());
+    d = rawStartup.Observe(std::numeric_limits<float>::infinity(), [](float){return true;});
     assert(d.enabled && !d.modeChanged && near(d.amount, 0.35f));
 }
 static void testThrowVelocityController() {
@@ -3457,33 +3457,53 @@ static void Sample(uint64_t skeletonSampleMs,bool sitting,bool lowConfidence,Low
 ''' + section("vrfusion::FbtPoint3 waistOut = waistP;", "// B2 torso confidence guard") + section("                        // Legacy waist publication", "                        }\n                        if (!chestGuardApplied)") + r'''
     if(waist.updates!=before)assert(waist.receipt==skeletonSampleMs);
 }
-static void Chair(){ResetCase();Sample(50,false,false);Sample(100,true,false);Sample(300,true,false);}
+static void Stand(){for(uint64_t t=10;t<=274;t+=33)Sample(t,false,false);}
+static void Chair(){ResetCase();Stand();Sample(400,true,false);Sample(600,true,false);}
 int main(){
     Chair();assert(waist.y==.85f&&!waist.inferred&&chairSitSession.guard.IsChairSitActive());
-    Sample(333,true,true,HipOccluded,0.f,true,true,false,20);
-    assert(waist.receipt==333&&fixtureTick==353); // completion is not acquisition
-    Chair();Sample(333,true,true,HipOccluded);assert(waist.y>.72f&&waist.y<.85f&&waist.inferred);
-    Sample(549,true,true,HipOccluded);assert(waist.y>.72f&&waist.inferred);
-    Sample(550,true,true,HipOccluded);assert(waist.y==.72f&&waist.inferred&&!chairSitSession.guard.IsChairSitActive());
-    Chair();Sample(333,true,true,BothOffFloor);assert(waist.y==.72f&&!chairSitSession.guard.IsChairSitActive());
-    Chair();Sample(333,true,true,LeftStraightRightOccluded);assert(waist.y==.72f&&!chairSitSession.guard.IsChairSitActive());
-    Chair();Sample(333,true,true,RightStraightLeftOccluded);assert(waist.y==.72f&&!chairSitSession.guard.IsChairSitActive());
-    ResetCase();Sample(50,false,false);Sample(100,true,false);Sample(350,true,false);
+    Sample(633,true,true,HipOccluded,0.f,true,true,false,20);
+    assert(waist.receipt==633&&fixtureTick==653); // completion is not acquisition
+    Chair();Sample(633,true,true,HipOccluded);assert(waist.y>.72f&&waist.y<.85f&&waist.inferred);
+    Sample(849,true,true,HipOccluded);assert(waist.y>.72f&&waist.inferred);
+    Sample(850,true,true,HipOccluded);assert(waist.y==.72f&&waist.inferred&&!chairSitSession.guard.IsChairSitActive());
+    Chair();Sample(633,true,true,BothOffFloor);assert(waist.y==.72f&&!chairSitSession.guard.IsChairSitActive());
+    Chair();Sample(633,true,true,LeftStraightRightOccluded);assert(waist.y==.72f&&!chairSitSession.guard.IsChairSitActive());
+    Chair();Sample(633,true,true,RightStraightLeftOccluded);assert(waist.y==.72f&&!chairSitSession.guard.IsChairSitActive());
+    ResetCase();Stand();Sample(400,true,false);Sample(650,true,false);
     assert(!chairSitSession.guard.IsChairSitActive());
-    Sample(549,true,false);assert(!chairSitSession.guard.IsChairSitActive());
-    Sample(550,true,false);assert(chairSitSession.guard.IsChairSitActive());
-    Chair();Sample(333,true,true,OneUnknown);assert(waist.y>.72f&&chairSitSession.guard.IsChairSitActive());
-    Chair();Sample(333,true,true,OneNonfinite);assert(waist.y>.72f&&chairSitSession.guard.IsChairSitActive());
-    Chair();Sample(500,true,false,KnownGroundedOtherMissing);assert(waist.y==.85f&&!waist.inferred);
-    Sample(749,true,true,HipOccluded);assert(waist.y>.72f);
-    Sample(750,true,true,HipOccluded);assert(waist.y==.72f&&!chairSitSession.guard.IsChairSitActive());
-    Chair();Sample(333,true,true,HipOccluded,.95f);assert(waist.y==.72f&&!chairSitSession.guard.IsChairSitActive());
-    Chair();Sample(333,true,true,HipOccluded,0.f,true,false);assert(waist.y==.72f&&!chairSitSession.guard.IsChairSitActive());
-    Chair();Sample(333,true,true,HipOccluded,0.f,false);assert(waist.y==.72f&&!chairSitSession.guard.IsChairSitActive());
-    Chair();Sample(333,true,true,HipOccluded,0.f,true,true,true);assert(waist.y==.72f&&!chairSitSession.guard.IsChairSitActive());
-    Chair();Sample(333,false,true,Full);assert(waist.y==.72f&&chairSitSession.guard.IsChairSitActive());
-    Sample(483,false,true,Full);assert(waist.y==.72f&&!chairSitSession.guard.IsChairSitActive());
-    ResetCase();g_optInChairSitGuard=false;Sample(50,false,false);Sample(100,true,false);Sample(300,true,true,HipOccluded);
+    Sample(849,true,false);assert(!chairSitSession.guard.IsChairSitActive());
+    Sample(850,true,false);assert(chairSitSession.guard.IsChairSitActive());
+    Chair();Sample(633,true,true,OneUnknown);assert(waist.y>.72f&&chairSitSession.guard.IsChairSitActive());
+    Chair();Sample(633,true,true,OneNonfinite);assert(waist.y>.72f&&chairSitSession.guard.IsChairSitActive());
+    Chair();Sample(800,true,false,KnownGroundedOtherMissing);assert(waist.y==.85f&&!waist.inferred);
+    Sample(1049,true,true,HipOccluded);assert(waist.y>.72f);
+    Sample(1050,true,true,HipOccluded);assert(waist.y==.72f&&!chairSitSession.guard.IsChairSitActive());
+    Chair();Sample(633,true,true,HipOccluded,.95f);assert(waist.y==.72f&&!chairSitSession.guard.IsChairSitActive());
+    Chair();Sample(633,true,true,HipOccluded,0.f,true,false);assert(waist.y==.72f&&!chairSitSession.guard.IsChairSitActive());
+    Chair();Sample(633,true,true,HipOccluded,0.f,false);assert(waist.y==.72f&&!chairSitSession.guard.IsChairSitActive());
+    assert(std::fabs(chairSitSession.standingHeadM-1.70)<1e-5);
+    Chair();Sample(633,true,true,HipOccluded,0.f,true,true,true);assert(waist.y==.72f&&!chairSitSession.guard.IsChairSitActive());
+    Chair();Sample(633,false,true,Full);assert(waist.y==.72f&&chairSitSession.guard.IsChairSitActive());
+    Sample(783,false,true,Full);assert(waist.y==.72f&&!chairSitSession.guard.IsChairSitActive());
+    // Actual callsite: no one-frame max, no one-foot qualification, no speculative
+    // sit while the baseline is still being acquired, and recovery after outlier.
+    ResetCase();Sample(10,false,false,Full,2.4f);
+    assert(chairSitSession.standingHeadM==0.0);
+    for(uint64_t t=43;t<=307;t+=33)Sample(t,false,false,KnownGroundedOtherMissing);
+    assert(chairSitSession.standingHeadM==0.0);
+    for(uint64_t t=340;t<=604;t+=33)Sample(t,false,false);
+    assert(std::fabs(chairSitSession.standingHeadM-1.70)<1e-5);
+    Sample(637,false,false,Full,2.4f);
+    assert(std::fabs(chairSitSession.standingHeadM-1.70)<1e-5);
+    Sample(670,true,false);Sample(870,true,false);
+    assert(chairSitSession.guard.IsChairSitActive());
+    Sample(903,true,true,HipOccluded);assert(waist.y>.72f&&waist.inferred);
+    Sample(936,true,true,HipOccluded,0.f,false);
+    assert(waist.y==.72f&&!chairSitSession.guard.IsChairSitActive());
+    assert(std::fabs(chairSitSession.standingHeadM-1.70)<1e-5);
+    for(uint64_t t=969;t<=1233;t+=33)Sample(t,false,false,Full,1.64f);
+    assert(std::fabs(chairSitSession.standingHeadM-1.64)<1e-5);
+    ResetCase();g_optInChairSitGuard=false;Stand();Sample(400,true,false);Sample(600,true,true,HipOccluded);
     assert(waist.y==.72f&&!chairSitSession.guard.IsChairSitActive());
 }
 '''
@@ -3899,7 +3919,7 @@ class DriverPoseTests(unittest.TestCase):
         self.assertIn("g_lastRadarFloorSampleMs = skeletonSampleMs;",kinect)
         self.assertIn("lastMeasuredRadarHeadMs = skeletonSampleMs;",kinect)
         self.assertIn("lastRadarHeadFloorMs = floorBasis.measured ? lastMeasuredFloorMs : 0;",kinect)
-        self.assertLess(kinect.index("const uint64_t skeletonSampleMs=GetTickCount64();"),kinect.index("SafeSmoothSkeleton(sensor"))
+        self.assertLess(kinect.index("const uint64_t skeletonSampleMs=GetTickCount64();"),kinect.index("SafeSmoothSkeleton(sensor, &candidate"))
         admission=kinect.index("if (alignmentFrameCurrent) {")
         self.assertLess(kinect.index("const bool alignmentFrameCurrent=skeletonRead && alignmentFrames.Observe("),admission)
         self.assertLess(admission,kinect.index("skeletonDiag.Acquisition(vrfusion::KinectAcquisition::Frame,skeletonSampleMs);"))
@@ -4054,14 +4074,18 @@ class DriverPoseTests(unittest.TestCase):
         self.assertIn("jointRollMemory={};sFallbackRight={1,0,0};", src)
         smoothing = section("const auto smoothing = sdkSmoothing.Observe(", "const auto& floor = frame.vFloorClipPlane;")
         self.assertEqual(smoothing.count("g_kinectSmooth.load()"), 1)
-        self.assertIn("if (smoothing.enabled) SafeSmoothSkeleton(sensor, &frame, smoothing.amount);", smoothing)
+        self.assertIn("ApplyKinectSdkSmoothing(rawConfidenceFrame, frame, amount", smoothing)
+        self.assertLess(smoothing.index("SafeSmoothSkeleton(sensor, &candidate, sm)"), smoothing.index("if (smoothing.modeChanged)"))
         for reset in ("headMotion.Reset();", "g_hmd->HoldHeadVelocity();", "InvalidateHmdYawObservation();"):
-            self.assertLess(smoothing.index(reset), smoothing.index("if (smoothing.enabled)"))
+            self.assertGreater(smoothing.index(reset), smoothing.index("if (smoothing.modeChanged)"))
+        selection = section("std::array<vrfusion::KinectBodyCandidate,NUI_SKELETON_COUNT> candidates{};", "// B2: use exactly")
+        self.assertIn("const auto& skel=rawConfidenceFrame.SkeletonData[i]", selection)
+        self.assertNotIn("const auto& skel=frame.SkeletonData[i]", selection)
         for name in ("g_ctrlLeft","g_ctrlRight","g_trackerWaist","g_trackerChest","g_trackerLeftFoot",
                      "g_trackerRightFoot","g_trackerLeftKnee","g_trackerRightKnee","g_trackerLeftElbow","g_trackerRightElbow"):
             self.assertIn(name, smoothing)
         self.assertIn("if(tracker)tracker->RebaseSmoothingMode();", smoothing)
-        self.assertLess(smoothing.index("g_ctrlRight->RebaseSmoothingMode()"), smoothing.index("if (smoothing.enabled)"))
+        self.assertGreater(smoothing.index("g_ctrlRight->RebaseSmoothingMode()"), smoothing.index("if (smoothing.modeChanged)"))
         guarded_rebase = section("    void UpdateGuardedTorso(", "    // Caller holds m_mutex. This is the worker's acquisition receipt")
         self.assertEqual(guarded_rebase.count("m_interp.HoldPublishedAndInvalidateBaseline();"), 2)
         self.assertEqual(src.count("m_interp.HoldPublishedAndInvalidateBaseline();") -
@@ -4306,6 +4330,108 @@ class DriverPoseTests(unittest.TestCase):
                 flags = ["/nologo", "/W4", "/WX", "/std:c++17", "/EHsc", "/utf-8", "/O2", str(source), f"/Fe:{binary}"]
             else:
                 flags = ["-std=c++17", "-Wall", "-Wextra", "-Werror", "-pedantic", "-O2", str(source), "-o", str(binary)]
+            subprocess.run([compiler, *flags], cwd=path, check=True)
+            subprocess.run([binary], cwd=path, check=True)
+
+    def test_isolated_sdk_smoothing_transaction_callsite(self):
+        compiler = os.environ.get("CXX") or next(
+            (path for name in ("g++", "clang++", "cl") if (path := shutil.which(name))), None)
+        if compiler is None:
+            self.skipTest("C++17 compiler required")
+        msvc = Path(compiler).stem.lower() in ("cl", "clang-cl")
+        harness = r'''
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
+#include <atomic>
+#include <cassert>
+#include <cstdint>
+#include "kinect_smoothing.h"
+#include "kinect_body_selection.h"
+static constexpr int NUI_SKELETON_COUNT=6, NUI_SKELETON_TRACKED=2, NUI_SKELETON_POSITION_ONLY=1;
+struct V {float x=0,y=0,z=0,w=0;};
+struct Body {
+    uint32_t eTrackingState=0,dwTrackingID=0,dwEnrollmentIndex=0,dwUserIndex=0,dwQualityFlags=0;
+    uint32_t eSkeletonPositionTrackingState[2]{};
+    V Position{},SkeletonPositions[2]{};
+};
+struct NUI_SKELETON_FRAME {
+    struct{int64_t QuadPart=1;} liTimeStamp;
+    uint32_t dwFrameNumber=1,dwFlags=0;
+    V vFloorClipPlane{},vNormalToGravity{};
+    Body SkeletonData[NUI_SKELETON_COUNT]{};
+};
+struct ResetSpy {int count=0;void Reset(){++count;}};
+struct Tracker {int rebases=0;void RebaseSmoothingMode(){++rebases;}};
+struct Hmd {int holds=0;void HoldHeadVelocity(){++holds;}};
+static Tracker trackers[10]{};
+static auto *g_ctrlLeft=&trackers[0],*g_ctrlRight=&trackers[1],*g_trackerWaist=&trackers[2],*g_trackerChest=&trackers[3];
+static auto *g_trackerLeftFoot=&trackers[4],*g_trackerRightFoot=&trackers[5],*g_trackerLeftKnee=&trackers[6],*g_trackerRightKnee=&trackers[7];
+static auto *g_trackerLeftElbow=&trackers[8],*g_trackerRightElbow=&trackers[9];
+static Hmd hmd{}, *g_hmd=&hmd;
+static ResetSpy coupledHandsGuard{},guardRoomEpoch{},legKinematicsGuard{},torsoConfidenceGuard{},headMotion{};
+static int chairResets=0,yawInvalids=0,transforms=0,invalids=0,mutation=0;
+static void resetChairSit(){++chairResets;}
+static void InvalidateHmdYawObservation(){++yawInvalids;}
+static std::atomic<float> g_kinectSmooth{.35f};
+static vrfusion::KinectSdkSmoothing sdkSmoothing{};
+static vrfusion::KinectBodySelection bodySelection{};
+struct Diag{int tracked=0;bool accepted=false;
+    void Observe(const vrfusion::KinectBodySelection&,int t,int,int,bool a,uint64_t){tracked=t;accepted=a;}
+} skeletonDiag;
+static void invalidateBody(){++invalids;}
+static int *sensor=nullptr;
+static bool SafeSmoothSkeleton(int*, NUI_SKELETON_FRAME* f,float sm){
+    assert(sm==.35f);++transforms;
+    f->SkeletonData[0].SkeletonPositions[0].x=.3f;
+    if(mutation==1){f->SkeletonData[0].dwTrackingID=777;return false;}
+    if(mutation==2){f->SkeletonData[0].dwTrackingID=123;}
+    if(mutation==3){f->SkeletonData[1].eTrackingState=0;}
+    return true;
+}
+static vrfusion::KinectBodyDecision Step(uint64_t skeletonSampleMs, float requested, int mut, uint32_t first, uint32_t second=0){
+    g_kinectSmooth=requested;mutation=mut;NUI_SKELETON_FRAME frame{};
+    frame.SkeletonData[0].dwTrackingID=first;frame.SkeletonData[0].eTrackingState=first?2:0;
+    frame.SkeletonData[0].SkeletonPositions[0].x=.1f;
+    frame.SkeletonData[1].dwTrackingID=second;frame.SkeletonData[1].eTrackingState=second?2:0;
+    const NUI_SKELETON_FRAME rawConfidenceFrame=frame;
+''' + section("const auto smoothing = sdkSmoothing.Observe(", "const auto& floor = frame.vFloorClipPlane;") + r'''
+    assert(frame.SkeletonData[0].SkeletonPositions[0].x==(requested>0&&mut==0?.3f:.1f));
+    assert(vrfusion::SameKinectSmoothingMetadata(rawConfidenceFrame,frame));
+''' + section("std::array<vrfusion::KinectBodyCandidate,NUI_SKELETON_COUNT> candidates{};", "// B2: use exactly") + r'''
+    return selection;
+}
+static void RebaseCount(int n){
+    for(auto& t:trackers)assert(t.rebases==n);
+    assert(coupledHandsGuard.count==n&&guardRoomEpoch.count==n&&legKinematicsGuard.count==n&&torsoConfidenceGuard.count==n&&headMotion.count==n);
+    assert(hmd.holds==n&&chairResets==n&&yawInvalids==n);
+}
+int main(){
+    auto d=Step(100,.35f,0,123);assert(d.index==0&&!d.invalidate);RebaseCount(0);
+    d=Step(133,.35f,1,123);assert(d.index==0&&!d.invalidate);RebaseCount(1);
+    d=Step(166,.35f,1,123);assert(d.index==0&&!d.invalidate);RebaseCount(1);
+    d=Step(199,.35f,0,123);assert(d.index==0&&!d.invalidate);RebaseCount(2);
+    // Transform tries to relabel foreign body as original selected tracking ID.
+    d=Step(232,.35f,2,456);assert(!d.index&&d.invalidate&&invalids==1);RebaseCount(3);
+    const int before=transforms;
+    d=Step(265,0.f,0,123);assert(d.index==0&&!d.invalidate&&transforms==before);RebaseCount(3);
+    d=Step(298,.35f,0,123);assert(d.index==0&&!d.invalidate);RebaseCount(4);
+    // On new worker, transformed frame must not hide a second raw tracked body.
+    bodySelection={};sdkSmoothing={};
+    d=Step(331,.35f,3,123,456);assert(!d.index&&!d.invalidate&&!skeletonDiag.accepted&&skeletonDiag.tracked==2);
+    d=Step(364,.35f,0,123);assert(d.index==0&&skeletonDiag.accepted&&skeletonDiag.tracked==1);
+    return 0;
+}
+'''
+        with tempfile.TemporaryDirectory(prefix="vrfusion-sdk-smooth-") as temp:
+            path = Path(temp)
+            source = path / "sdk_smooth.cpp"
+            source.write_text(harness, encoding="utf-8")
+            binary = path / ("sdk_smooth.exe" if os.name == "nt" else "sdk_smooth")
+            if msvc:
+                flags = ["/nologo", "/W4", "/WX", "/std:c++17", "/EHsc", "/utf-8", "/O2", f"/I{root / 'driver_vrfusion/src'}", str(source), f"/Fe:{binary}"]
+            else:
+                flags = ["-std=c++17", "-Wall", "-Wextra", "-Werror", "-pedantic", "-O2", "-I", str(root / "driver_vrfusion/src"), str(source), "-o", str(binary)]
             subprocess.run([compiler, *flags], cwd=path, check=True)
             subprocess.run([binary], cwd=path, check=True)
 
