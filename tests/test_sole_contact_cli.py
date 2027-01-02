@@ -168,4 +168,78 @@ class SoleContactCliTests(unittest.TestCase):
         self.assertEqual(help_result.returncode,0)
         self.assertIn(b"NOT verified",help_result.stdout)
 
+    def test_explain_identifies_missing_and_repeated_depth_without_candidate(self):
+        data=rows();data[1][3]=data[0][3];data=data[:-1]
+        plain,result=self.invoke(encode(data))
+        explained,out=self.invoke(encode(data),(CONSENT,"--explain"))
+        self.assertEqual(explained.returncode,plain.returncode)
+        details=out.pop("diagnostics")
+        self.assertEqual(out,result)
+        self.assertEqual(details["reason"],"INSUFFICIENT_BIN_EVIDENCE")
+        self.assertIsNone(details["input_line"])
+        self.assertEqual([x["coverage"] for x in details["bins"]],
+                         ["REPEATED_DEPTH","COVERED","COVERED","NEED_SECOND_SAMPLE"])
+        self.assertEqual([x["rows"] for x in details["bins"]],[2,2,2,1])
+        self.assertNotIn("knots",out)
+
+    def test_explain_rejection_reason_first_line_and_no_partial_input(self):
+        cases=[(b"",1,"HEADER_FRAMING"),
+               (encode(header="VRFUSION_SOLE_CONTACT_V2 987654321"),1,"HEADER_FORMAT"),
+               (encode(header="VRFUSION_SOLE_CONTACT_V1 0"),1,"HEADER_EPOCH"),
+               (encode(data=[]),2,"NO_SAMPLES"),
+               (encode(terminated=False),9,"ROW_FRAMING"),
+               (encode()+b"private_fixture\n",10,"ROW_FIELDS")]
+        for index,field,value,label in (
+            (2,0,EPOCH+1,"ROW_EPOCH"),(1,1,1,"ROW_TIMESTAMP"),(7,1,120001,"ROW_TIMESTAMP"),
+            (0,2,4,"ROW_BIN"),(0,3,1499,"ROW_DEPTH"),(2,3,1925,"DEPTH_BIN_BOUNDARY"),
+            (0,2,1,"DEPTH_BIN_MISMATCH"),(0,4,"private_fixture","ROW_FOOT_REFERENCE"),
+            (0,5,-10001,"ROW_FLOOR_REFERENCE"),(0,6,2,"ROW_CONFIDENCE"),
+            (0,4,1000,"REFERENCE_DIFFERENCE")):
+            data=rows();data[index][field]=value;cases.append((encode(data),index+2,label))
+        many=[row[:] for _ in range(32) for row in rows()]+[rows()[-1][:]]
+        for i,row in enumerate(many):row[1]=i+1
+        cases.append((encode(many),258,"ROW_LIMIT"))
+        for raw,line,reason in cases:
+            with self.subTest(line=line,reason=reason):
+                p,r=self.invoke(raw,(CONSENT,"--explain"))
+                self.assertEqual(p.returncode,2)
+                self.assertEqual(r["status"],"INVALID_INPUT")
+                self.assertEqual(set(r),set(COMMON)|{"status","diagnostics"})
+                d=r["diagnostics"]
+                self.assertEqual(set(d),{"reason","next","input_line"})
+                self.assertEqual(d["reason"],reason);self.assertEqual(d["input_line"],line)
+                self.assertNotIn(b"private_fixture",p.stdout)
+
+    def test_explain_confidence_and_all_bins_separately_without_relaxing_refusal(self):
+        data=rows();data[0][-1]=0;data[1][3]=data[0][3];data=data[:4]+data[6:7]
+        p,r=self.invoke(encode(data),(CONSENT,"--explain"))
+        self.assertEqual(p.returncode,1);self.assertEqual(r["status"],"LOW_CONFIDENCE_REFUSED")
+        d=r["diagnostics"]
+        self.assertEqual(d["reason"],"LOW_CONFIDENCE_REFUSED")
+        self.assertEqual(d["bins"],[
+            {"bin":0,"rows":2,"confident_rows":1,"distinct_depths":False,"coverage":"REPEATED_DEPTH","confidence":"LOW_CONFIDENCE_PRESENT"},
+            {"bin":1,"rows":2,"confident_rows":2,"distinct_depths":True,"coverage":"COVERED","confidence":"ALL_CONFIDENT"},
+            {"bin":2,"rows":0,"confident_rows":0,"distinct_depths":False,"coverage":"NO_SAMPLES","confidence":"NO_SAMPLES"},
+            {"bin":3,"rows":1,"confident_rows":1,"distinct_depths":False,"coverage":"NEED_SECOND_SAMPLE","confidence":"ALL_CONFIDENT"}])
+        self.assertEqual(set(r),set(COMMON)|{"status","diagnostics"})
+        for forbidden in (b"depth_m",b"offset_m",b"stamp",b"epoch"):
+            self.assertNotIn(forbidden,p.stdout)
+
+    def test_explain_accepted_parity_and_model_refusal_no_partial_knots(self):
+        for raw,reason in ((encode(),"NO_REJECTION"),(encode(rows((100,-100)*4)),"MODEL_REFUSED"),
+                           (encode(rows((200,)*8)),"MODEL_REFUSED")):
+            default,report=self.invoke(raw)
+            p,r=self.invoke(raw,(CONSENT,"--explain"))
+            self.assertEqual(default.returncode,p.returncode)
+            d=r.pop("diagnostics")
+            self.assertEqual(r,report)
+            self.assertEqual(d["reason"],reason)
+            self.assertIsNone(d["input_line"])
+            self.assertTrue(all(b["coverage"]=="COVERED" and b["confidence"]=="ALL_CONFIDENT" for b in d["bins"]))
+            if p.returncode!=0:
+                self.assertEqual(set(r),set(COMMON)|{"status"})
+                self.assertNotIn("knots",r)
+        for args in (("--explain",),("--explain",CONSENT),(CONSENT,"--explain","--save")):
+            self.refuse(encode(),"INVALID_USAGE",2,args)
+
 if __name__=="__main__":unittest.main(verbosity=2)

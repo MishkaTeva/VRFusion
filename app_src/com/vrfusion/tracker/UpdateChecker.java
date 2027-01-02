@@ -17,6 +17,7 @@ import java.util.Map;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.function.LongSupplier;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
@@ -401,8 +402,58 @@ public final class UpdateChecker {
     /** One revocable gesture, shared by the main looper, downloader and APK proof. */
     static final class DownloadCancellation {
         private final AtomicBoolean cancelled=new AtomicBoolean();
-        boolean cancel(){return cancelled.compareAndSet(false,true);}
+        private ConnectionLease active;
+        synchronized boolean attach(ConnectionLease lease){
+            if(cancelled()||active!=null)return false;
+            active=lease;return true;
+        }
+        synchronized void detach(ConnectionLease lease){if(active==lease)active=null;}
+        boolean cancel(){
+            final ConnectionLease exact;
+            synchronized(this){
+                if(!cancelled.compareAndSet(false,true))return false;
+                exact=active;
+            }
+            // Cancellation must not call a vendor network close on the UI
+            // thread. Capture this exact hop, once, before leaving the lock.
+            if(exact!=null)try{
+                Thread abort=new Thread(exact::abort,"vrfusion-apk-cancel");
+                abort.setDaemon(true);abort.start();
+            }catch(RuntimeException unavailable){/* original budget/worker still owns retirement */}
+            return true;
+        }
         boolean cancelled(){return cancelled.get();}
+    }
+    /** One exact connection per hop. Only the download worker waits for
+     * retirement; asynchronous abort cannot release a different hop or job. */
+    private static final class ConnectionLease {
+        final HttpURLConnection connection;
+        final DownloadCancellation cancellation;
+        private final AtomicBoolean closing=new AtomicBoolean();
+        private final CountDownLatch closed=new CountDownLatch(1);
+        private boolean retired; // download/check worker only
+        ConnectionLease(HttpURLConnection connection,DownloadCancellation cancellation){
+            this.connection=connection;this.cancellation=cancellation;
+        }
+        boolean attach(){return cancellation==null||cancellation.attach(this);}
+        private void firstDisconnect(){try{disconnect(connection);}finally{closed.countDown();}}
+        void abort(){if(closing.compareAndSet(false,true))firstDisconnect();}
+        void retire(){
+            if(retired)return;
+            retired=true;
+            if(cancellation!=null)cancellation.detach(this);
+            if(closing.compareAndSet(false,true)){firstDisconnect();return;}
+            // Some Android network stacks cannot promptly interrupt DNS, TLS
+            // or a native read. Do not promise forced cancellation, or let a
+            // replacement download race cleanup of the same private filename.
+            boolean interrupted=false;
+            for(;;)try{closed.await();break;}catch(InterruptedException ignored){interrupted=true;}
+            // The async disconnect could race just before a native call opens
+            // its socket. After that call returns, finish with one final close
+            // of the same exact object. Never overlap vendor disconnect calls.
+            disconnect(connection);
+            if(interrupted)Thread.currentThread().interrupt();
+        }
     }
     /** One monotonic budget spans connection, redirects, body, verification and publication.
      * Per-call socket timeouts are capped by it; a late OS return cannot publish proof. */
@@ -424,10 +475,14 @@ public final class UpdateChecker {
     }
     private static final ConnectionFactory HTTPS = url -> (HttpURLConnection)url.openConnection();
 
-    private static HttpURLConnection get(URL url, ConnectionFactory factory, int connectMs, int readMs,
-                                         String version,Budget budget) throws IOException {
+    private static ConnectionLease get(URL url, ConnectionFactory factory, int connectMs, int readMs,
+                                       String version,Budget budget) throws IOException {
         budget.check();HttpURLConnection conn = factory.open(url);
+        ConnectionLease lease=new ConnectionLease(conn,budget.cancellation);
         try {
+            // Cancellation during factory.open cannot arm a new request.
+            if(!lease.attach())throw new IOException("update cancelled or connection already owned");
+            budget.check();
             conn.setRequestMethod("GET");
             conn.setInstanceFollowRedirects(false);
             conn.setUseCaches(false);
@@ -435,9 +490,9 @@ public final class UpdateChecker {
             conn.setReadTimeout(budget.timeout(readMs));
             conn.setRequestProperty("User-Agent", "VRFusion-Android/" + version);
             conn.setRequestProperty("Accept-Encoding", "identity");
-            budget.check();return conn;
+            budget.check();return lease;
         } catch (IOException | RuntimeException failure) {
-            disconnect(conn);
+            lease.retire();
             throw failure;
         }
     }
@@ -469,16 +524,18 @@ public final class UpdateChecker {
         if (destPart.equals(destFinal) || parent == null || !parent.equals(destPart.getParentFile())
                 || (!parent.isDirectory() && !parent.mkdirs() && !parent.isDirectory())) return false;
         HttpURLConnection conn = null;
+        ConnectionLease lease=null;
         try {
             String current = info.apkUrl;
             for (int hop = 0; hop < 5; hop++) {
                 // Absolute approved HTTPS locations only, including after each redirect.
                 if (!allowedDownloadHost(current)) return false;
-                conn = get(new URL(current), factory, 8000, 15000, CURRENT_VERSION_FALLBACK,budget);
+                lease=get(new URL(current),factory,8000,15000,CURRENT_VERSION_FALLBACK,budget);
+                conn=lease.connection;
                 int status = conn.getResponseCode();budget.check();
                 if (redirect(status)) {
                     current = conn.getHeaderField("Location");
-                    disconnect(conn); conn = null;
+                    lease.retire();lease=null;conn=null;
                     if (current == null) return false;
                     continue;
                 }
@@ -508,7 +565,7 @@ public final class UpdateChecker {
         } catch (Exception ignored) {
             return false;
         } finally {
-            disconnect(conn);
+            if(lease!=null)lease.retire();
             if (destPart.isFile()) destPart.delete();
         }
     }
@@ -527,11 +584,12 @@ public final class UpdateChecker {
 
     static CheckResult fetchLatest(String currentVersion, ConnectionFactory factory) {return fetchLatest(currentVersion,factory,System::nanoTime);}
     static CheckResult fetchLatest(String currentVersion, ConnectionFactory factory,LongSupplier clock) {
-        HttpURLConnection conn = null;
+        ConnectionLease lease=null;
         try {
             Budget budget=new Budget(clock,CHECK_BUDGET_NS);
             String version = parseSemver(currentVersion) != null ? currentVersion : CURRENT_VERSION_FALLBACK;
-            conn = get(new URL(RELEASES_API_URL), factory, 4000, 4000, version,budget);
+            lease=get(new URL(RELEASES_API_URL),factory,4000,4000,version,budget);
+            HttpURLConnection conn=lease.connection;
             conn.setRequestProperty("Accept", "application/vnd.github+json");
             int status=conn.getResponseCode();budget.check();if(status!=HttpURLConnection.HTTP_OK)return CheckResult.FAILED;
             ByteArrayOutputStream out=new ByteArrayOutputStream();conn.setReadTimeout(budget.timeout(4000));
@@ -544,7 +602,7 @@ public final class UpdateChecker {
             CheckResult result=classifyRelease(body,currentVersion);budget.check();return result;
         } catch (Exception ignored) {
             return CheckResult.FAILED;
-        } finally { disconnect(conn); }
+        } finally { if(lease!=null)lease.retire(); }
     }
 
     static final String APK_CONTENT_URI = "content://com.vrfusion.tracker.updates/VRFusion.apk";

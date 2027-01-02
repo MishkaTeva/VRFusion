@@ -6,6 +6,7 @@
 #include <oleauto.h>
 #include <NuiApi.h>
 #include "kinect_metadata_match.h"
+#include "kinect_setup_report.h"
 #include "kinect_audio_metadata_match.h"
 #include <initguid.h>
 #include "../../driver_vrfusion/src/audio_endpoints_win.h"
@@ -293,13 +294,14 @@ static const char* ReasonLabel(audio::Reason r){
 }
 int main(int argc,char** argv){
     const bool includeAudio=argc==2&&std::strcmp(argv[1],"--audio")==0;
-    if(argc!=1&&!includeAudio){std::puts("usage: kinect-metadata [--audio]");return 2;}
+    const bool includeSetup=argc==2&&std::strcmp(argv[1],"--setup-report")==0;
+    if(argc!=1&&!includeAudio&&!includeSetup){std::puts("usage: kinect-metadata [--audio | --setup-report]");return 2;}
     const auto com=CoInitializeEx(nullptr,COINIT_MULTITHREADED);
     if(FAILED(com))return 2;
     const auto a=Observe();const auto aa=includeAudio?ObserveAudio(a):audio::AudioSnapshot{};
     Sleep(100);const auto b=Observe();const auto ab=includeAudio?ObserveAudio(b):audio::AudioSnapshot{};
     const auto reports=Compare(a,b);const auto audioReports=includeAudio?audio::CompareAudio(a,aa,b,ab):std::nullopt;CoUninitialize();
-    if(!reports){std::puts("KINECT_METADATA_V1 UNKNOWN");return 2;}
+    if(!reports){std::puts("KINECT_METADATA_V1 UNKNOWN");if(includeSetup)std::puts("KINECT_SETUP_V1 UNKNOWN");return 2;}
     size_t ready=0;
     std::printf("KINECT_METADATA_V1 SDK_COUNT=%zu PNP_CAMERAS=%zu STABLE=1\n",a.sdk.size(),a.pnp.size());
     for(const auto& r:*reports){
@@ -309,6 +311,11 @@ int main(int argc,char** argv){
             unsigned(r.problem),r.problemCode,unsigned(r.branchKnown),unsigned(MetadataReady(r)),unsigned(r.match));
     }
     std::printf("KINECT_METADATA_READY_COUNT=%zu PHYSICAL_HEALTH=UNKNOWN\n",ready);
+    if(includeSetup){
+        const auto setup=vrfusion::kinect_setup_report::Format(a,b);
+        if(!setup){std::puts("KINECT_SETUP_V1 UNKNOWN");return 2;}
+        std::fputs(setup->c_str(),stdout);
+    }
     if(includeAudio){
         if(!audioReports){std::puts("KINECT_AUDIO_METADATA_V1 UNKNOWN");return 2;}
         const auto propertyCount=static_cast<size_t>(std::count_if(aa.capture.begin(),aa.capture.end(),[](const auto& e){return e.propertyRoot.has_value();}));

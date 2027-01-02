@@ -7,6 +7,7 @@ mod software_blend;
 mod hud_text;
 mod hud_notice;
 mod hud_evidence;
+mod radar_status;
 mod radar;
 mod texture_backend;
 mod radar_texture;
@@ -644,7 +645,7 @@ fn render_radar_hud(c: &mut Canvas, pkt: &VFRadarPacket, alert_dist: f32) {
         c.draw_text(12, 10, &msg, 2, 255, 255, 255, 255);
     } else if zone == hud_notice::GridSafety::Unknown {
         c.fill_rect(3, 3, w - 6, 28, 70, 50, 15, 230);
-        c.draw_text(12, 10, hud_text::RADAR_LOW_GRID, 2, 255, 195, 90, 255);
+        c.draw_text(12, 10, hud_text::unknown_map(radar_status::unknown_map(pkt.min_obs_dist,alert_dist)), 2, 255, 195, 90, 255);
     } else {
         c.fill_rect(3, 3, w - 6, 28, 20, 35, 55, 230);
         c.draw_text(12, 10, hud_text::RADAR_TITLE, 2, 0, 230, 255, 255);
@@ -716,15 +717,22 @@ fn render_radar_hud(c: &mut Canvas, pkt: &VFRadarPacket, alert_dist: f32) {
 
 /// No map, ring, obstacle distance, pose marker or clear judgement without
 /// radar evidence. Only a fresh independent hand coordinate can fill one row.
-fn render_partial_hud(c:&mut Canvas,hand_y:Option<f32>){
+fn render_partial_hud(c:&mut Canvas,availability:radar_status::Availability,hand_y:Option<f32>){
     c.clear(14,17,26,220);
     c.draw_text(12,12,hud_text::RADAR_TITLE,2,0,230,255,255);
     c.draw_text(12,44,hud_text::RADAR_NO_DATA,2,255,195,90,255);
-    c.draw_text(12,72,hud_text::RADAR_UNKNOWN_NOT_SAFE,2,255,195,90,255);
-    if let Some(y)=hand_y.filter(|v|v.is_finite()&&v.abs()<=10.0){
-        c.draw_text(12,114,hud_text::HAND_REPORTED,2,140,180,210,255);
-        let near=y<0.35;
-        c.draw_text(12,146,&hud_text::hand(Some(y),near),2,if near{255}else{140},if near{190}else{210},120,255);
+    let (reason,hint)=hud_text::partial_reason(availability);
+    c.draw_text(12,76,reason,2,255,195,90,255);
+    c.draw_text(12,100,hint,2,140,180,210,255);
+    c.draw_text(12,132,hud_text::RADAR_UNKNOWN_NOT_SAFE,2,255,195,90,255);
+    // Head/stale/waiting causes cannot carry a valid hand receipt. Retain
+    // separately measured hands only with current tracking and missing map.
+    if matches!(availability,radar_status::Availability::GridMissing|radar_status::Availability::DistanceInvalid) {
+        if let Some(y)=hand_y.filter(|v|v.is_finite()&&v.abs()<=10.0){
+            c.draw_text(12,176,hud_text::HAND_REPORTED,2,140,180,210,255);
+            let near=y<0.35;
+            c.draw_text(12,208,&hud_text::hand(Some(y),near),2,if near{255}else{140},if near{190}else{210},120,255);
+        }
     }
 }
 
@@ -928,7 +936,7 @@ fn main() {
     let mut packet_count = 0u64;
     let mut rejected_packets = 0u64;
     let mut previous_live = false;
-    let mut previous_hud_content=hud_evidence::Content::Unavailable;
+    let mut previous_hud=radar_status::Presentation::default();
     let mut raw_buf = [0u8; 4608];
     let mut cmd_buf = [0u8; COMMAND_DATAGRAM_CAPACITY];
     let mut menu=menu_config.and_then(|config|menu_panel::Panel::start(&vr,config,companion_token));
@@ -1032,7 +1040,8 @@ fn main() {
                 let now = Instant::now();
                 has_current_grid = next.grid.iter().any(|&v| v != 0);
                 let evidence=hud_evidence::Evidence::observe(&next,Duration::ZERO,has_current_grid);
-                if age>=RADAR_MAX_AGE{radar_notice.reset();proximity.reset();}
+                if age>=RADAR_MAX_AGE{proximity.reset();}
+                radar_notice.observe_drained_packet(evidence.radar_live,age>=RADAR_MAX_AGE);
                 proximity.observe_drained_packet(evidence,evidence.radar_live&&next.min_obs_dist<alert_dist);
                 packet_count += 1;
                 pkt = next;
@@ -1069,8 +1078,9 @@ fn main() {
         let live_changed = previous_live != radar_live;
         previous_live = radar_live;
         let hud_content=evidence.content();
-        let hud_changed=previous_hud_content!=hud_content;
-        previous_hud_content=hud_content;
+        let hud=radar_status::Presentation{availability:radar_status::Availability::observe(&pkt,packet_age,packet_count!=0,has_current_grid),content:hud_content};
+        let hud_changed=hud.changed_from(previous_hud,got_pkt);
+        previous_hud=hud;
         if !radar_live {
             // Never fade an expired radar surface for automatic/off modes.
             if target_floor_alpha == 0.0 { floor_alpha = 0.0; }
@@ -1098,13 +1108,13 @@ fn main() {
             });
         }
         if let Some(h) = hud_handle {
-            if hud_changed || grid_changed || alert_distance_changed || (hud_content.requires_receipt() && got_pkt) { hud_texture.invalidate(); }
+            if hud_changed || grid_changed || alert_distance_changed { hud_texture.invalidate(); }
             hud_texture.update_guarded(&vr, h, hud_alpha, &mut hud_canvas,
-                || !hud_content.requires_receipt()||Instant::now().checked_duration_since(last_packet_time).is_some_and(|age|age<RADAR_MAX_AGE), |hud_canvas| {
+                || !hud.requires_receipt()||Instant::now().checked_duration_since(last_packet_time).is_some_and(|age|age<RADAR_MAX_AGE), |hud_canvas| {
                 if radar_live {
                     render_radar_hud(hud_canvas, &render_pkt, alert_dist);
                 } else {
-                    render_partial_hud(hud_canvas,evidence.hand_y);
+                    render_partial_hud(hud_canvas,hud.availability,evidence.hand_y);
                 }
             });
         }
@@ -1340,7 +1350,7 @@ mod tests {
         pkt.min_obs_dist=0.2;render_radar_hud(&mut c,&pkt,0.85);
         assert_eq!(count_map(&c),0); // inconsistent position does not create target
         assert_eq!(&c.buf[..4],&[255,70,70,255]); // retain reported distance warning
-        render_partial_hud(&mut c,None);
+        render_partial_hud(&mut c,radar_status::Availability::Stale,None);
         assert_eq!(count_map(&c),0);
     }
 
@@ -1348,17 +1358,65 @@ mod tests {
     fn partial_hud_keeps_current_hand_warning_but_no_map_or_old_marker(){
         let mut canvas=Canvas::new(HUD_W,HUD_H);
         let has=|c:&Canvas,rgba:[u8;4]|c.buf.chunks_exact(4).any(|p|p==rgba);
-        render_partial_hud(&mut canvas,Some(0.12));
+        render_partial_hud(&mut canvas,radar_status::Availability::GridMissing,Some(0.12));
         assert!(has(&canvas,[255,190,120,255]));
         assert!(!has(&canvas,[0,240,120,255])&&!has(&canvas,[0,220,255,255]));
         assert!(!has(&canvas,[0,240,180,160]));
-        render_partial_hud(&mut canvas,None);
+        render_partial_hud(&mut canvas,radar_status::Availability::GridMissing,None);
         assert!(!has(&canvas,[255,190,120,255]));
-        render_partial_hud(&mut canvas,Some(f32::NAN));
+        render_partial_hud(&mut canvas,radar_status::Availability::DistanceInvalid,Some(f32::NAN));
         assert!(!has(&canvas,[255,190,120,255]));
         assert!(has(&canvas,[255,195,90,255])); // unknown status remains
     }
 
+    #[test]
+    fn partial_fault_reason_hint_rows_fit_and_never_reuse_stale_hand_or_map(){
+        use radar_status::Availability::*;
+        let mut canvas=Canvas::new(HUD_W,HUD_H);
+        let mut old_reason=None;
+        for cause in [Waiting,Stale,HeadUnavailable,GridMissing,DistanceInvalid] {
+            let (reason,hint)=hud_text::partial_reason(cause);
+            for line in [reason,hint,hud_text::RADAR_UNKNOWN_NOT_SAFE] {
+                assert!(12+line.len()*12<=HUD_W-8,"clipped text: {line}");
+                assert!(line.bytes().all(|c|c.is_ascii_uppercase()||c==b' '));
+            }
+            // Ensure the actual rendered reason and hint rows match their
+            // glyph oracle and not a stale texture from the preceding cause.
+            render_partial_hud(&mut canvas,cause,Some(0.12));
+            let mut expected=Canvas::new(HUD_W,HUD_H);expected.clear(14,17,26,220);
+            expected.draw_text(12,76,reason,2,255,195,90,255);
+            expected.draw_text(12,100,hint,2,140,180,210,255);
+            let first=76*HUD_W*4;let last=114*HUD_W*4;
+            assert_eq!(&canvas.buf[first..last],&expected.buf[first..last]);
+            let current_reason=canvas.buf[first..90*HUD_W*4].to_vec();
+            assert!(old_reason.as_ref().is_none_or(|old|*old!=current_reason));
+            old_reason=Some(current_reason);
+            let has=|rgba:[u8;4]|canvas.buf.chunks_exact(4).any(|p|p==rgba);
+            assert_eq!(has([255,190,120,255]),matches!(cause,GridMissing|DistanceInvalid));
+            for color in [[0,240,120,255],[0,220,255,255],[0,240,180,160],[255,232,140,255]] {assert!(!has(color));}
+        }
+    }
+    #[test]
+    fn radar_unknown_header_explains_sparse_or_range_without_removing_near_warning(){
+        let mut pkt:VFRadarPacket=unsafe{std::mem::zeroed()};
+        pkt.kinect_tracking=1;pkt.head_y=1.6;pkt.grid[0]=1;
+        let mut canvas=Canvas::new(HUD_W,HUD_H);
+        let mut states=Vec::new();
+        for (distance,word) in [(99.0,"RADAR RANGE UNKNOWN"),(1.5,"RADAR GRID SPARSE"),(0.5,"OBJECT NEAR: 0.50M")] {
+            pkt.min_obs_dist=distance;
+            render_radar_hud(&mut canvas,&pkt,0.85);
+            let warn=distance<0.85;
+            assert_eq!(&canvas.buf[..4],if warn{&[255,70,70,255]}else{&[255,195,90,255]});
+            let mut expected=Canvas::new(HUD_W,HUD_H);expected.clear(14,17,26,220);
+            let (background,fg)=if warn{([170,25,25,230],[255,255,255,255])}else{([70,50,15,230],[255,195,90,255])};
+            expected.fill_rect(3,3,(HUD_W-6) as isize,28,background[0],background[1],background[2],background[3]);
+            expected.draw_text(12,10,word,2,fg[0],fg[1],fg[2],fg[3]);
+            let bits:Vec<_>=(10..24).flat_map(|y|canvas.buf[(y*HUD_W+12)*4..(y*HUD_W+HUD_W-8)*4].iter().copied()).collect();
+            let oracle:Vec<_>=(10..24).flat_map(|y|expected.buf[(y*HUD_W+12)*4..(y*HUD_W+HUD_W-8)*4].iter().copied()).collect();
+            assert_eq!(bits,oracle);states.push(bits);
+        }
+        assert_ne!(states[0],states[1]);assert_ne!(states[1],states[2]);
+    }
     #[test]
     fn radar_hud_does_not_invent_coordinates_or_warning_from_invalid_fields(){
         let mut pkt:VFRadarPacket=unsafe{std::mem::zeroed()};

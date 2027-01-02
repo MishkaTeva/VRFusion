@@ -50,10 +50,17 @@ pub(super) struct RadarLossNotice {
     measured_ticks: u8,
     armed: bool,
     expires: Option<Duration>,
+    drained_interruption: bool,
 }
 
 impl RadarLossNotice {
     pub(super) fn reset(&mut self) { *self = Self::default(); }
+    /// A loss or expired predecessor may be superseded by a recovered packet
+    /// in this same drain. Do not count the burst as several render ticks or
+    /// bridge a pre-loss confirmation across that hidden interruption.
+    pub(super) fn observe_drained_packet(&mut self, radar_live:bool, predecessor_expired:bool) {
+        self.drained_interruption |= !radar_live||predecessor_expired;
+    }
 
     pub(super) fn update(&mut self, now: Duration, auto: bool, radar_live: bool,
         accepted_measured_tick: bool) -> HudNotice {
@@ -62,6 +69,15 @@ impl RadarLossNotice {
             return HudNotice::None;
         }
         self.last_now = Some(now);
+        if std::mem::take(&mut self.drained_interruption) {
+            self.measured_ticks=0;
+            self.last_measured_tick=None;
+            // A recovered final packet should not show a stale loss notice;
+            // it must establish four new measured ticks to arm another one.
+            // If the final packet is still missing, consume a prior arm below
+            // so a real visible loss keeps its original bounded notice.
+            if radar_live { self.armed=false; }
+        }
         if radar_live {
             self.expires = None;
             if accepted_measured_tick && self.last_measured_tick != Some(now) {
@@ -150,6 +166,30 @@ mod tests {
         assert_eq!(n.update(t(100),true,false,false),HudNotice::None);
         arm(&mut n,400);n.reset();
         assert_eq!(n.update(t(530),true,false,false),HudNotice::None);
+    }
+    #[test]
+    fn superseded_loss_or_expired_predecessor_cannot_bridge_notice_confirmation(){
+        for expired in [false,true] {
+            let mut n=RadarLossNotice::default();
+            for ms in [0,40,80] { assert_eq!(n.update(t(ms),true,true,true),HudNotice::None); }
+            // All accepted datagrams are observed, but only the latest can
+            // contribute one measured tick. No display of superseded loss.
+            n.observe_drained_packet(expired,expired);
+            for _ in 0..64 {n.observe_drained_packet(true,false);}
+            assert_eq!(n.update(t(120),true,true,true),HudNotice::None);
+            assert_eq!(n.update(t(130),true,false,false),HudNotice::None);
+            arm(&mut n,200);
+            n.observe_drained_packet(false,false);n.observe_drained_packet(true,false);
+            assert_eq!(n.update(t(330),true,true,true),HudNotice::None);
+            assert_eq!(n.update(t(340),true,false,false),HudNotice::None);
+            arm(&mut n,400);
+            n.observe_drained_packet(false,true);
+            assert_eq!(n.update(t(530),true,false,false),HudNotice::P0RadarUnavailable);
+            // More missing packets cannot extend that original deadline.
+            n.observe_drained_packet(false,true);
+            assert_eq!(n.update(t(3529),true,false,false),HudNotice::P0RadarUnavailable);
+            assert_eq!(n.update(t(3530),true,false,false),HudNotice::None);
+        }
     }
     #[test]
     fn hud_target_preserves_off_always_and_proximity() {

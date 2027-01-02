@@ -23,6 +23,7 @@
 #include <string>
 #include <vector>
 #include <condition_variable>
+#include <type_traits>
 
 #include <timeapi.h>
 #include <d3d11.h>
@@ -58,6 +59,7 @@
 #include "chest_pitch_guard.h"
 #include "coupled_hands_guard.h"
 #include "fbt_leg_kinematics.h"
+#include "torso_confidence_guard.h"
 #include "throw_velocity_history.h"
 #include "torso_collision_guard.h"
 #include "thread_worker_schedule_win.h"
@@ -1278,6 +1280,8 @@ static std::atomic<bool>  g_optInChairSitGuard{ false };       // P2: opt_in_cha
 static std::atomic<bool>  g_optInRadarHaptic{ false };         // R3: opt_in_radar_haptic_v1
 static std::atomic<bool>  g_optInFootLock{ false };            // A4/D4: opt_in_foot_lock_v1
 static std::atomic<bool>  g_optInThrowVelocity{ false };       // R2/U2: opt_in_throw_velocity_history_v1
+static std::atomic<bool>  g_optInTorsoConfidence{ false };     // B2: opt_in_torso_confidence_v1
+static std::atomic<uint64_t> g_torsoLossEpoch{ 1 };            // B2: bumped on skeleton acquisition-loss sites.
 static KinectTiltMailbox g_kinectTiltMailbox;
 static std::mutex g_hmdYawCorrectionMutex;
 static std::atomic<float> g_hmdYawCorrectionRad{ 0.0f };
@@ -2568,15 +2572,37 @@ public:
             pose.poseIsValid = m_tracked;
             pose.result = m_tracked ? TrackingResult_Running_OK : TrackingResult_Uninitialized;
             m_interp.FillPose(pose);
-            // Preserve the shorter explicit segment-loss hold, and independently
-            // enforce the existing whole-body grace even if the Kinect worker
-            // is blocked inside the SDK and cannot call SetTracked(false).
-            const auto maxAge=m_nonLegHolding?uint64_t{250}:vrfusion::KinectBodySelection::kMaxGapMs;
-            const bool expired=m_tracked&&!KinectObservationFresh(m_nonLegLastAccepted,poseNow,maxAge);
-            if(expired) { pose.poseIsValid=false;pose.result=TrackingResult_Running_OutOfRange; }
-            if(m_nonLegHolding || expired) {
-                if(flags)flags->held=m_nonLegHolding; // expiry alone is not a measured/held update
-                for(size_t i=0;i<3;i++){pose.vecVelocity[i]=0;pose.vecAngularVelocity[i]=0;}
+            if (m_guardedLost) {
+                pose.poseIsValid = false;
+                pose.result = TrackingResult_Running_OutOfRange;
+                if (flags) flags->held = false;
+                for (size_t i = 0; i < 3; i++) { pose.vecVelocity[i] = 0; pose.vecAngularVelocity[i] = 0; }
+            } else if (m_guardedTorsoActive) {
+                // Strictly bound guarded torso (Measured, Held, Reacquiring) to true last
+                // measured receipt (<=350ms) and retire immediately on any acquisition-loss epoch.
+                constexpr uint64_t kGuardedMaxAgeMs = vrfusion_fbt::JointConfidenceTracker::kHoldMs + 1;
+                const bool lossRetired = m_guardedLossEpoch != g_torsoLossEpoch.load(std::memory_order_relaxed);
+                const bool expired = lossRetired || (m_tracked && !KinectObservationFresh(m_guardedLastMeasuredMs, poseNow, kGuardedMaxAgeMs));
+                if (expired) {
+                    pose.poseIsValid = false;
+                    pose.result = TrackingResult_Running_OutOfRange;
+                    if (flags) flags->held = false;
+                    for (size_t i = 0; i < 3; i++) { pose.vecVelocity[i] = 0; pose.vecAngularVelocity[i] = 0; }
+                } else if (m_guardedTorsoHold) {
+                    if (m_tracked && flags) flags->held = true;
+                    for (size_t i = 0; i < 3; i++) { pose.vecVelocity[i] = 0; pose.vecAngularVelocity[i] = 0; }
+                }
+            } else {
+                // Preserve the shorter explicit segment-loss hold, and independently
+                // enforce the existing whole-body grace even if the Kinect worker
+                // is blocked inside the SDK and cannot call SetTracked(false).
+                const auto maxAge=m_nonLegHolding?uint64_t{250}:vrfusion::KinectBodySelection::kMaxGapMs;
+                const bool expired=m_tracked&&!KinectObservationFresh(m_nonLegLastAccepted,poseNow,maxAge);
+                if(expired) { pose.poseIsValid=false;pose.result=TrackingResult_Running_OutOfRange; }
+                if(m_nonLegHolding || expired) {
+                    if(flags)flags->held=m_nonLegHolding; // expiry alone is not a measured/held update
+                    for(size_t i=0;i<3;i++){pose.vecVelocity[i]=0;pose.vecAngularVelocity[i]=0;}
+                }
             }
         }
         if(m_xyzStrict && !KinectObservationFresh(m_xyzLastMeasured,poseNow,150)) {
@@ -2616,6 +2642,7 @@ public:
         std::lock_guard<std::mutex> lk(m_mutex);
         m_interp.SetAdaptivePosition(false);
         m_tracked = false; m_xyzLastMeasured=0; m_nonLegLastAccepted=0; m_nonLegHolding=false;
+        m_guardedLastMeasuredMs=0; m_guardedLossEpoch=0; m_guardedTorsoActive=false; m_guardedTorsoHold=false; m_guardedLost=false;
         m_leg.Clear(); m_interp.initialized=false; m_interp.ZeroVelocity();
     }
 
@@ -2632,6 +2659,7 @@ public:
     void UpdatePosition(uint64_t frameMs, float x, float y, float z, bool tracked) {
         std::lock_guard<std::mutex> lk(m_mutex);
         if(!AcceptPoseReceipt(frameMs,tracked,m_xyzStrict))return;
+        m_guardedLastMeasuredMs=0; m_guardedLossEpoch=0; m_guardedTorsoActive=false; m_guardedTorsoHold=false; m_guardedLost=false;
         vr::HmdQuaternion_t q = m_interp.currQuat;
         const bool accepted=m_interp.OnKinectSample(x, y, z, q, false, tracked, 4.5f);
         if (!tracked) m_tracked=false;
@@ -2650,6 +2678,7 @@ public:
             m_interp.SetAdaptivePosition(false);
             m_interp.ZeroVelocity();
             m_leg.Clear(); m_xyzLastMeasured=0; m_nonLegLastAccepted=0; m_nonLegHolding=false;
+            m_guardedLastMeasuredMs=0; m_guardedLossEpoch=0; m_guardedTorsoActive=false; m_guardedTorsoHold=false; m_guardedLost=false;
         }
     }
 
@@ -2663,6 +2692,7 @@ public:
     void UpdatePose(uint64_t frameMs, float x, float y, float z, const vr::HmdQuaternion_t& qTarget, bool tracked, bool isInferred = false, bool placementChanged=false, bool xyzStrict=false) {
         std::lock_guard<std::mutex> lk(m_mutex);
         if(!AcceptPoseReceipt(frameMs,tracked,xyzStrict))return;
+        m_guardedLastMeasuredMs=0; m_guardedLossEpoch=0; m_guardedTorsoActive=false; m_guardedTorsoHold=false; m_guardedLost=false;
         if(m_xyzStrict!=xyzStrict || placementChanged || !tracked || isInferred) m_xyzLastMeasured=0;
         m_xyzStrict=xyzStrict;
         const bool accepted=placementChanged && tracked && !(isInferred&&m_interp.awaitMeasuredAfterAdaptive) ? m_interp.Reset(x,y,z,qTarget) :
@@ -2672,6 +2702,111 @@ public:
         else if(accepted) m_tracked=true;
         RecordNonLegAcceptance(accepted,frameMs);
         if(xyzStrict && tracked && !isInferred && accepted) m_xyzLastMeasured=frameMs;
+    }
+
+    // B2 opt-in torso publication with explicit provenance:
+    //   - Measured (non-synthetic) updates m_guardedLastMeasuredMs & m_nonLegLastAccepted -> V.
+    //   - Held/Reacquiring (synthetic) never refresh either clock -> H (<=350ms from true measured).
+    //   - Lost invalidates immediately (OutOfRange, zero vel, no 250ms synthetic extension).
+    void UpdateGuardedTorso(uint64_t frameMs, float x, float y, float z, const vr::HmdQuaternion_t& qTarget,
+                            vrfusion_fbt::JointState state, bool isMeasured, bool isSynthetic) {
+        std::lock_guard<std::mutex> lk(m_mutex);
+        const bool measured = state == vrfusion_fbt::JointState::Measured && isMeasured && !isSynthetic;
+        const bool held = state == vrfusion_fbt::JointState::Held && !isMeasured && isSynthetic;
+        const bool reacquiring = state == vrfusion_fbt::JointState::Reacquiring && !isMeasured && isSynthetic;
+        const bool isLost = (!measured && !held && !reacquiring) ||
+            !KinectObservationFresh(frameMs, GetTickCount64(), 100);
+        if (!AcceptPoseReceipt(frameMs, !isLost, false)) return;
+        m_xyzStrict = false;
+        m_xyzLastMeasured = 0;
+        if (isLost) {
+            m_tracked = false;
+            m_guardedTorsoActive = true;
+            m_guardedTorsoHold = false;
+            m_guardedLost = true;
+            m_nonLegHolding = false;
+            m_nonLegLastAccepted = 0;
+            m_guardedLastMeasuredMs = 0;
+            m_guardedLossEpoch = g_torsoLossEpoch.load(std::memory_order_relaxed);
+            m_interp.ZeroVelocity();
+            return;
+        }
+        const uint64_t curLossEpoch = g_torsoLossEpoch.load(std::memory_order_relaxed);
+        constexpr uint64_t kGuardedMaxAgeMs = vrfusion_fbt::JointConfidenceTracker::kHoldMs + 1;
+        if (measured) {
+            // No velocity baseline across a guard/legacy handoff, retired loss
+            // epoch or expired true measurement. The guard has already accepted
+            // this new measured candidate; initialize without fictitious motion.
+            if (!m_guardedTorsoActive || m_guardedLost || !m_tracked || m_guardedLossEpoch != curLossEpoch ||
+                !KinectObservationFresh(m_guardedLastMeasuredMs, frameMs, kGuardedMaxAgeMs))
+                m_interp.HoldPublishedAndInvalidateBaseline();
+            const bool accepted = m_interp.OnKinectSample(x, y, z, qTarget, false, true, 4.5f);
+            if (accepted) {
+                m_interp.awaitMeasuredAfterAdaptive = false;
+                m_tracked = true;
+                m_guardedLost = false;
+                m_guardedTorsoActive = true;
+                m_guardedTorsoHold = false;
+                m_nonLegHolding = false;
+                m_nonLegLastAccepted = frameMs;
+                m_guardedLastMeasuredMs = frameMs;
+                m_guardedLossEpoch = curLossEpoch;
+            } else {
+                m_interp.ZeroVelocity();
+                m_guardedTorsoActive = true;
+                m_guardedTorsoHold = true;
+                m_nonLegHolding = true;
+                if (m_guardedLastMeasuredMs == 0 || m_guardedLossEpoch != curLossEpoch ||
+                    !KinectObservationFresh(m_guardedLastMeasuredMs, frameMs, vrfusion_fbt::JointConfidenceTracker::kHoldMs + 1)) {
+                    m_tracked = false;
+                    m_guardedTorsoHold = false;
+                    m_guardedLost = true;
+                    m_nonLegHolding = false;
+                    m_nonLegLastAccepted = 0;
+                    m_guardedLastMeasuredMs = 0;
+                    m_guardedLossEpoch = curLossEpoch;
+                }
+            }
+            return;
+        }
+        // Synthetic Held / Reacquiring: require a fresh true measured receipt within <=350ms
+        // in the same acquisition-loss epoch.
+        if (!m_tracked || m_guardedLastMeasuredMs == 0 || m_guardedLossEpoch != curLossEpoch ||
+            !KinectObservationFresh(m_guardedLastMeasuredMs, frameMs, kGuardedMaxAgeMs)) {
+            m_tracked = false;
+            m_guardedTorsoActive = true;
+            m_guardedTorsoHold = false;
+            m_guardedLost = true;
+            m_nonLegHolding = false;
+            m_nonLegLastAccepted = 0;
+            m_guardedLastMeasuredMs = 0;
+            m_guardedLossEpoch = curLossEpoch;
+            m_interp.ZeroVelocity();
+            return;
+        }
+        // Held freezes the actual accepted pose, including its orientation.
+        // A bad raw ratio must not rotate it from the same rejected sample.
+        // Only a positively tracked synthetic reacquire may blend toward its candidate.
+        if (reacquiring) m_interp.OnKinectSample(x, y, z, qTarget, true, true, 4.5f);
+        m_interp.ZeroVelocity();
+        m_guardedLost = false;
+        m_guardedTorsoActive = true;
+        m_guardedTorsoHold = true;
+        m_nonLegHolding = true;
+    }
+
+    // Explicit placement/P2/profile/seated/frozen bypass owns legacy output
+    // even if its next action is Hold or Invalidate rather than UpdatePose.
+    // Never resurrect an expired guarded pose by dropping its stricter lease.
+    void LeaveGuardedTorso() {
+        std::lock_guard<std::mutex> lk(m_mutex);
+        if (!m_guardedTorsoActive && !m_guardedLost) return;
+        if (m_guardedLost || m_guardedLossEpoch != g_torsoLossEpoch.load(std::memory_order_relaxed) ||
+            !KinectObservationFresh(m_guardedLastMeasuredMs, GetTickCount64(), vrfusion_fbt::JointConfidenceTracker::kHoldMs + 1)) {
+            m_tracked = false; m_nonLegLastAccepted = 0; m_nonLegHolding = false;
+        }
+        m_interp.HoldPublishedAndInvalidateBaseline();
+        m_guardedLastMeasuredMs=0; m_guardedLossEpoch=0; m_guardedTorsoActive=false; m_guardedTorsoHold=false; m_guardedLost=false;
     }
 
     // Caller holds m_mutex. This is the worker's acquisition receipt, not
@@ -2713,6 +2848,11 @@ private:
     uint64_t m_lastPoseReceipt=0; // high-water mark, never lowered by a loss/hold
     uint64_t m_nonLegLastAccepted=0;
     bool m_nonLegHolding=false;
+    uint64_t m_guardedLastMeasuredMs=0;
+    uint64_t m_guardedLossEpoch=0;
+    bool m_guardedTorsoActive=false;
+    bool m_guardedTorsoHold=false;
+    bool m_guardedLost=false;
     std::atomic<uint32_t> m_deviceId{k_unTrackedDeviceIndexInvalid};
     PropertyContainerHandle_t m_container = k_ulInvalidPropertyContainer;
     std::atomic<bool> m_activated{false};
@@ -2904,7 +3044,7 @@ static std::optional<vrfusion::SoleReferenceReport> ReadSoleReference(const vrfu
 static std::mutex g_kinectSensorMutex;
 static vrfusion::KinectSensorSelector g_kinectSensorSelector;
 static vrfusion::ElbowPreviewLease g_elbowPreview; // g_kinectSensorMutex
-static void RetireElbowPreview(){std::lock_guard<std::mutex> lock(g_kinectSensorMutex);g_elbowPreview.Retire();}
+static void RetireElbowPreview(){g_torsoLossEpoch.fetch_add(1,std::memory_order_relaxed);std::lock_guard<std::mutex> lock(g_kinectSensorMutex);g_elbowPreview.Retire();}
 static std::mutex g_kinectDiagnosticMutex;
 static vrfusion::KinectDiagnostic g_kinectDiagnostic;
 static vrfusion::KinectSdkPhaseSnapshot g_kinectSdkPhase;
@@ -3178,6 +3318,7 @@ static void LoadOptionalGuardSettings() {
     g_optInRadarHaptic.store(readBool("opt_in_radar_haptic_v1"), std::memory_order_relaxed);
     g_optInFootLock.store(readBool("opt_in_foot_lock_v1"), std::memory_order_relaxed);
     g_optInThrowVelocity.store(readBool("opt_in_throw_velocity_history_v1"), std::memory_order_relaxed);
+    g_optInTorsoConfidence.store(readBool("opt_in_torso_confidence_v1"), std::memory_order_relaxed);
 }
 static HANDLE             g_hKinectSkelEvent = nullptr;
 
@@ -3753,6 +3894,7 @@ static void KinectThread() {
     vrfusion_fbt::ChairSitSessionTracker chairSitSession;
     vrfusion_fbt::GuardRoomEpoch guardRoomEpoch;
     vrfusion_fbt::LegKinematicsGuard legKinematicsGuard;
+    vrfusion_fbt::TorsoConfidenceGuard torsoConfidenceGuard;
     const auto resetChairSit = [&]() { chairSitSession.Reset(); };
     vrfusion::FbtProfile lastProfile{};
     vrfusion::FbtOffsets lastOffsets{};
@@ -3767,6 +3909,7 @@ static void KinectThread() {
         resetChairSit();
         guardRoomEpoch.Reset();
         legKinematicsGuard.Reset();
+        torsoConfidenceGuard.Reset();
         if (g_ctrlLeft) g_ctrlLeft->ResetThrowHistory();
         if (g_ctrlRight) g_ctrlRight->ResetThrowHistory();
         // Keep controller input and phone orientation available, but don't
@@ -3863,6 +4006,7 @@ static void KinectThread() {
             resetChairSit();
             guardRoomEpoch.Reset();
             legKinematicsGuard.Reset();
+            torsoConfidenceGuard.Reset();
             if (g_ctrlLeft) g_ctrlLeft->ResetThrowHistory();
             if (g_ctrlRight) g_ctrlRight->ResetThrowHistory();
             const bool seated = g_kinectSeated.load();
@@ -3915,6 +4059,7 @@ static void KinectThread() {
                     resetChairSit();
                     guardRoomEpoch.Reset();
                     legKinematicsGuard.Reset();
+                    torsoConfidenceGuard.Reset();
                     headMotion.Reset();
                     if(g_hmd)g_hmd->HoldHeadVelocity();
                     InvalidateHmdYawObservation();
@@ -4257,6 +4402,7 @@ static void KinectThread() {
                             jointRollMemory={};sFallbackRight={1,0,0};ikLegRollMemory={};
                             guardRoomEpoch.Reset();
                             legKinematicsGuard.Reset();
+                            torsoConfidenceGuard.Reset();
                         }
                         const bool guardRoomStable = guardRoomEpoch.Observe(
                             motionStableAtSample && g_kinectTiltMailbox.MotionStable(),
@@ -4266,6 +4412,7 @@ static void KinectThread() {
                             coupledHandsGuard.Reset();
                             resetChairSit();
                             legKinematicsGuard.ReleaseLocks();
+                            torsoConfidenceGuard.Reset();
                             if (g_ctrlLeft) g_ctrlLeft->ResetThrowHistory();
                             if (g_ctrlRight) g_ctrlRight->ResetThrowHistory();
                         }
@@ -4694,6 +4841,7 @@ static void KinectThread() {
                         }
                         vrfusion::FbtPoint3 waistOut = waistP;
                         bool waistInferred = configured(0) ? false : (hipConf < 0.5f);
+                        bool waistChairSitActive = false;
                         if (!g_optInChairSitGuard.load(std::memory_order_relaxed) || !guardRoomStable ||
                             !floorBasis.measured || !KinectObservationFresh(lastMeasuredFloorMs,skeletonSampleMs,vrfusion::kMaxFloorAgeMs) ||
                             configured(0) || placementChanged[0] || g_kinectSeated ||
@@ -4761,18 +4909,153 @@ static void KinectThread() {
                                                 static_cast<float>(sdec.pelvis.y),
                                                 static_cast<float>(sdec.pelvis.z)};
                                     waistInferred = true;
+                                    waistChairSitActive = true;
                                 }
                             }
                         }
+                        // B2 torso confidence guard (default-OFF; preserves legacy and P2 chair-sit priority)
+                        bool waistGuardApplied = false, chestGuardApplied = false;
+                        const bool torsoOptIn = g_optInTorsoConfidence.load(std::memory_order_relaxed);
+                        if (torsoOptIn) {
+                            const auto toTorsoKind = [](auto state) {
+                                return state == NUI_SKELETON_POSITION_TRACKED ? vrfusion_fbt::JointTrackKind::Tracked
+                                    : (state == NUI_SKELETON_POSITION_INFERRED ? vrfusion_fbt::JointTrackKind::Inferred
+                                                                               : vrfusion_fbt::JointTrackKind::NotTracked);
+                            };
+                            const auto minKind = [](vrfusion_fbt::JointTrackKind a, vrfusion_fbt::JointTrackKind b) {
+                                return static_cast<uint8_t>(a) < static_cast<uint8_t>(b) ? a : b;
+                            };
+                            // Match exact unique raw body from rawConfidenceFrame before SDK smoothing.
+                            using RawTorsoSkel = std::decay_t<decltype(rawConfidenceFrame.SkeletonData[0])>;
+                            const RawTorsoSkel* rawTorso = [&]() -> const RawTorsoSkel* {
+                                if (skel.dwTrackingID == 0) return nullptr;
+                                const RawTorsoSkel* match = nullptr;
+                                int matches = 0;
+                                for (int ri = 0; ri < NUI_SKELETON_COUNT; ++ri) {
+                                    const auto& cand = rawConfidenceFrame.SkeletonData[ri];
+                                    if (cand.eTrackingState == NUI_SKELETON_TRACKED && cand.dwTrackingID != 0 &&
+                                        cand.dwTrackingID == skel.dwTrackingID) {
+                                        match = &cand;
+                                        ++matches;
+                                    }
+                                }
+                                return matches == 1 ? match : nullptr;
+                            }();
+                            const auto smHipKind = toTorsoKind(skel.eSkeletonPositionTrackingState[NUI_SKELETON_POSITION_HIP_CENTER]);
+                            const auto smSpineKind = toTorsoKind(skel.eSkeletonPositionTrackingState[NUI_SKELETON_POSITION_SPINE]);
+                            const auto rawFinite = [](const Vector4& p) {
+                                return std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z);
+                            };
+                            const auto rawHipKind = rawTorso && rawFinite(rawTorso->SkeletonPositions[NUI_SKELETON_POSITION_HIP_CENTER])
+                                ? toTorsoKind(rawTorso->eSkeletonPositionTrackingState[NUI_SKELETON_POSITION_HIP_CENTER])
+                                : vrfusion_fbt::JointTrackKind::NotTracked;
+                            const auto rawSpineKind = rawTorso && rawFinite(rawTorso->SkeletonPositions[NUI_SKELETON_POSITION_SPINE])
+                                ? toTorsoKind(rawTorso->eSkeletonPositionTrackingState[NUI_SKELETON_POSITION_SPINE])
+                                : vrfusion_fbt::JointTrackKind::NotTracked;
+                            const bool torsoFloorOk = floorBasis.measured &&
+                                KinectObservationFresh(lastMeasuredFloorMs, skeletonSampleMs, vrfusion::kMaxFloorAgeMs);
+                            const bool torsoTiltOk = motionStableAtSample && shadowTiltBefore &&
+                                shadowTiltBefore == shadowTiltAtReceipt &&
+                                shadowTiltBefore == g_kinectTiltMailbox.StableGeneration();
+                            const bool torsoFreshOk = alignmentFrameCurrent &&
+                                KinectObservationFresh(skeletonSampleMs, GetTickCount64(), 100);
+                            const auto rawRoomPoint = [&](const Vector4& p) {
+                                // Preserve malformed raw evidence for the shared
+                                // torso-chain gate, rather than laundering it
+                                // through any coordinate transform/fallback.
+                                return rawFinite(p) ? unmirrored(p) : vrfusion::FbtPoint3{p.x, p.y, p.z};
+                            };
+                            const auto uHip = rawTorso ? rawRoomPoint(rawTorso->SkeletonPositions[NUI_SKELETON_POSITION_HIP_CENTER]) : vrfusion::FbtPoint3{};
+                            const auto uSpine = rawTorso ? rawRoomPoint(rawTorso->SkeletonPositions[NUI_SKELETON_POSITION_SPINE]) : vrfusion::FbtPoint3{};
+                            vrfusion_fbt::TorsoConfidenceInput tin{};
+                            tin.enabled = true;
+                            tin.frameFresh = torsoFreshOk;
+                            tin.roomStable = guardRoomStable;
+                            tin.floorValid = torsoFloorOk;
+                            tin.tiltStable = torsoTiltOk;
+                            tin.seated = shadowSeated || g_kinectSeated.load() || g_pendingSeatedChange.load();
+                            tin.freezeActive = g_fbtFreezeActive.load();
+                            tin.mirror = mirror;
+                            tin.swapped = s_isFacingBack;
+                            tin.trackingId = skel.dwTrackingID;
+                            tin.lossEpoch = g_torsoLossEpoch.load(std::memory_order_relaxed);
+                            tin.tiltGeneration = shadowTiltBefore.value_or(0);
+                            tin.timestampMs = skeletonSampleMs;
+                            tin.floorY = static_cast<double>(heightOffset);
+                            tin.rawHip = {uHip.x, uHip.y, uHip.z};
+                            tin.rawSpine = {uSpine.x, uSpine.y, uSpine.z};
+                            tin.hipKind = rawHipKind;
+                            tin.spineKind = rawSpineKind;
+                            tin.waistPos = {waistOut.x, waistOut.y, waistOut.z};
+                            tin.chestPos = {chestP.x, chestP.y, chestP.z};
+                            tin.waistKind = rawTorso ? minKind(minKind(rawHipKind, smHipKind),
+                                waistInferred ? vrfusion_fbt::JointTrackKind::Inferred : vrfusion_fbt::JointTrackKind::Tracked)
+                                                     : vrfusion_fbt::JointTrackKind::NotTracked;
+                            tin.chestKind = rawTorso ? minKind(minKind(rawSpineKind, smSpineKind),
+                                chestConf < 0.5f ? vrfusion_fbt::JointTrackKind::Inferred : vrfusion_fbt::JointTrackKind::Tracked)
+                                                     : vrfusion_fbt::JointTrackKind::NotTracked;
+                            tin.waistBypass = configured(0) || placementChanged[0] ||
+                                waistChairSitActive || chairSitSession.guard.IsChairSitActive() ||
+                                (profile[0] && !measured[0]);
+                            tin.chestBypass = configured(1) || placementChanged[1] ||
+                                (profile[1] && !measured[1]);
+                            const auto tout = torsoConfidenceGuard.Update(tin);
+                            if (tout.valid) {
+                                if (tout.duplicate) {
+                                    // Suppress duplicate publication only when NOT bypassed so
+                                    // config/placement/profile/P2 handoffs run immediately.
+                                    waistGuardApplied = !tout.waist.bypassed;
+                                    chestGuardApplied = !tout.chest.bypassed;
+                                } else {
+                                    if (tout.waist.apply && g_trackerWaist) {
+                                        waistGuardApplied = true;
+                                        const auto& d = tout.waist.decision;
+                                        g_trackerWaist->UpdateGuardedTorso(skeletonSampleMs,
+                                            d.position.x, d.position.y, d.position.z,
+                                            waistQuat, d.state, d.isMeasured, d.isSynthetic);
+                                    }
+                                    if (tout.chest.apply && g_trackerChest) {
+                                        chestGuardApplied = true;
+                                        const auto& d = tout.chest.decision;
+                                        g_trackerChest->UpdateGuardedTorso(skeletonSampleMs,
+                                            d.position.x, d.position.y, d.position.z,
+                                            chestQuat, d.state, d.isMeasured, d.isSynthetic);
+                                    }
+                                }
+                            } else if (!tin.seated && !tin.freezeActive) {
+                                // An invalid guard context is a retired observation,
+                                // not permission to refresh the old 1150ms legacy lease.
+                                // Explicit per-joint bypasses still win immediately.
+                                if (!tin.waistBypass && g_trackerWaist) {
+                                    waistGuardApplied = true;
+                                    g_trackerWaist->UpdateGuardedTorso(skeletonSampleMs, 0, 0, 0, waistQuat,
+                                        vrfusion_fbt::JointState::Lost, false, false);
+                                }
+                                if (!tin.chestBypass && g_trackerChest) {
+                                    chestGuardApplied = true;
+                                    g_trackerChest->UpdateGuardedTorso(skeletonSampleMs, 0, 0, 0, chestQuat,
+                                        vrfusion_fbt::JointState::Lost, false, false);
+                                }
+                            }
+                        } else {
+                            torsoConfidenceGuard.Reset();
+                        }
+                        if (!waistGuardApplied) {
+                        if (torsoOptIn && g_trackerWaist) g_trackerWaist->LeaveGuardedTorso();
+                        // Legacy waist publication
                         if (g_trackerWaist) {
                             if ((configured(0)||placementChanged[0])&&!fresh(0)) g_trackerWaist->InvalidateOffsetPose();
                             else if (!configured(0) && !placementChanged[0] && profile[0] && !measured[0]) g_trackerWaist->HoldPoseZeroVel();
                             else g_trackerWaist->UpdatePose(skeletonSampleMs,waistOut.x,waistOut.y,waistOut.z,waistQuat,true,waistInferred,placementChanged[0],configured(0));
                         }
+                        }
+                        if (!chestGuardApplied) {
+                        if (torsoOptIn && g_trackerChest) g_trackerChest->LeaveGuardedTorso();
                         if (g_trackerChest) {
                             if ((configured(1)||placementChanged[1])&&!fresh(1)) g_trackerChest->InvalidateOffsetPose();
                             else if (!configured(1) && !placementChanged[1] && profile[1] && !measured[1]) g_trackerChest->HoldPoseZeroVel();
                             else g_trackerChest->UpdatePose(skeletonSampleMs,chestP.x,chestP.y,chestP.z,chestQuat,true,configured(1)?false:chestConf < 0.5f,placementChanged[1],configured(1));
+                        }
                         }
                         auto lfOut=lfP, rfOut=rfP, lkOut=lkP, rkOut=rkP;
                         auto lfQOut=lfootQuat, rfQOut=rfootQuat;

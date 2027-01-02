@@ -80,6 +80,9 @@ jobs:
     - name: Test Windows launcher session ownership
       run: python -B tests/test_session_launcher.py
 
+    - name: Test portable Windows launcher wrappers
+      run: python -B tests/test_launcher_wrappers.py -v
+
     - name: Test Windows render ceiling lease and watchdog with isolated fixtures
       shell: cmd
       run: |
@@ -92,15 +95,18 @@ jobs:
       run: python -B tests/test_phone_tracking_lease.py
 
     - name: Test cross-component square stereo contract
+      shell: cmd
       run: |
-        python -B tests/test_stereo_contract.py
-        python -B tests/test_codec_doctor_runtime_wiring.py
-        python -B tests/test_h2_transport_wiring.py
-        python -B tests/test_h2_native_wiring.py
-        python -B tests/test_sdr_contrast_wiring.py
-        python -B tests/test_center_qp_wiring.py
-        python -B tests/test_direct_video_reconnect_probe.py
-        python -B tests/test_display_idle_probe.py
+        python -B tests/test_stereo_contract.py || exit /b 1
+        python -B tests/test_android_settings_navigation.py || exit /b 1
+        python -B tests/test_companion_activity_layout.py || exit /b 1
+        python -B tests/test_codec_doctor_runtime_wiring.py || exit /b 1
+        python -B tests/test_h2_transport_wiring.py || exit /b 1
+        python -B tests/test_h2_native_wiring.py || exit /b 1
+        python -B tests/test_sdr_contrast_wiring.py || exit /b 1
+        python -B tests/test_center_qp_wiring.py || exit /b 1
+        python -B tests/test_direct_video_reconnect_probe.py || exit /b 1
+        python -B tests/test_display_idle_probe.py || exit /b 1
 
     - name: Test adaptive refresh parser and rate debounce
       run: python -B tests/test_adaptive_refresh_contract.py
@@ -196,6 +202,8 @@ jobs:
         "%RUNNER_TEMP%\l4-session-contract.exe" || exit /b 1
         cl /nologo /W4 /WX /O2 /utf-8 /EHsc /std:c++17 /Fo"%RUNNER_TEMP%\kinect-metadata-match.obj" /Fe"%RUNNER_TEMP%\kinect-metadata-match.exe" tools\diagnostics\test_kinect_metadata_match.cpp || exit /b 1
         "%RUNNER_TEMP%\kinect-metadata-match.exe" || exit /b 1
+        cl /nologo /W4 /WX /O2 /utf-8 /EHsc /std:c++17 /Fo"%RUNNER_TEMP%\kinect-setup-report.obj" /Fe"%RUNNER_TEMP%\kinect-setup-report.exe" tools\diagnostics\test_kinect_setup_report.cpp || exit /b 1
+        "%RUNNER_TEMP%\kinect-setup-report.exe" || exit /b 1
         cl /nologo /W4 /WX /O2 /utf-8 /EHsc /std:c++17 /Fo"%RUNNER_TEMP%\l4-local-offer.obj" /Fe"%RUNNER_TEMP%\l4-local-offer.exe" tests\test_l4_local_offer_contract.cpp || exit /b 1
         "%RUNNER_TEMP%\l4-local-offer.exe" || exit /b 1
         cl /nologo /W4 /WX /O2 /utf-8 /EHsc /std:c++17 /I"driver_vrfusion\src" /Fo"%RUNNER_TEMP%\c5-pipe-fixture.obj" /Fe"%RUNNER_TEMP%\c5-pipe-fixture.exe" tests\test_menu_owner_pipe_win.cpp /link d3d11.lib dxgi.lib || exit /b 1
@@ -233,6 +241,8 @@ jobs:
         "%RUNNER_TEMP%\test_consumer_stats.exe" || exit /b 1
         cl /nologo /std:c++17 /EHsc /utf-8 /O2 /W4 /WX /UNDEBUG /Fo:"%RUNNER_TEMP%\pressure.obj" /Fe:"%RUNNER_TEMP%\pressure.exe" tools\native_nvenc\test_pressure_bitrate.cpp || exit /b 1
         "%RUNNER_TEMP%\pressure.exe" || exit /b 1
+        cl /nologo /std:c++17 /EHsc /utf-8 /O2 /W4 /WX /UNDEBUG /Fo:"%RUNNER_TEMP%\gop-recovery.obj" /Fe:"%RUNNER_TEMP%\gop-recovery.exe" tools\native_nvenc\test_gop_recovery.cpp || exit /b 1
+        "%RUNNER_TEMP%\gop-recovery.exe" || exit /b 1
         cl /nologo /std:c++17 /EHsc /utf-8 /O2 /W4 /WX /UNDEBUG /Idriver_vrfusion/src /Itools/native_nvenc/third_party /Fo:"%RUNNER_TEMP%\pressure-native.obj" /Fe:"%RUNNER_TEMP%\pressure-native.exe" tools\native_nvenc\test_pressure_bitrate_native.cpp /link /WX d3d11.lib dxgi.lib ws2_32.lib || exit /b 1
         "%RUNNER_TEMP%\pressure-native.exe" || exit /b 1
         cl /nologo /W4 /WX /O2 /utf-8 /EHsc /std:c++17 /I"driver_vrfusion\src" /Fo"%RUNNER_TEMP%\test_system_menu_chord.obj" /Fe"%RUNNER_TEMP%\test_system_menu_chord.exe" "tests\test_system_menu_chord.cpp" || exit /b 1
@@ -259,6 +269,8 @@ jobs:
         "%RUNNER_TEMP%\test_fbt_twist_axis.exe" || exit /b 1
         cl /nologo /W4 /WX /O2 /utf-8 /EHsc /std:c++17 /I"driver_vrfusion\src" /Fo"%RUNNER_TEMP%\fbt-leg-kinematics.obj" /Fe"%RUNNER_TEMP%\fbt-leg-kinematics.exe" tests\test_fbt_leg_kinematics.cpp || exit /b 1
         "%RUNNER_TEMP%\fbt-leg-kinematics.exe" || exit /b 1
+        cl /nologo /W4 /WX /O2 /utf-8 /EHsc /std:c++17 /I"driver_vrfusion\src" /Fo"%RUNNER_TEMP%\torso-confidence-guard.obj" /Fe"%RUNNER_TEMP%\torso-confidence-guard.exe" tests\test_torso_confidence_guard.cpp || exit /b 1
+        "%RUNNER_TEMP%\torso-confidence-guard.exe" || exit /b 1
         python -B tests/test_neck_offset_cli.py || exit /b 1
 
     - name: Test explicit-input floor diagnostics without hardware
@@ -365,6 +377,8 @@ jobs:
     - name: Test driver math and haptic adapter without hardware
       run: |
         python -B tests/test_stereo_contract.py
+        python -B tests/test_android_settings_navigation.py
+        python -B tests/test_companion_activity_layout.py
         python -B tests/test_codec_doctor_runtime_wiring.py
         python -B tests/test_h2_transport_wiring.py
         python -B tests/test_h2_native_wiring.py
@@ -403,6 +417,8 @@ jobs:
         "$RUNNER_TEMP/vrfusion-native-stream-policy-test"
         g++ -std=c++17 -Wall -Wextra -Werror -pedantic tools/native_nvenc/test_pressure_bitrate.cpp -o "$RUNNER_TEMP/pressure"
         "$RUNNER_TEMP/pressure"
+        g++ -std=c++17 -Wall -Wextra -Werror -pedantic tools/native_nvenc/test_gop_recovery.cpp -o "$RUNNER_TEMP/gop-recovery"
+        "$RUNNER_TEMP/gop-recovery"
         g++ -std=c++17 -Wall -Wextra -Werror -pedantic tools/native_nvenc/test_h264_qp_preview.cpp -o "$RUNNER_TEMP/vrfusion-h264-qp-preview-test"
         "$RUNNER_TEMP/vrfusion-h264-qp-preview-test"
         g++ -std=c++17 -Wall -Wextra -Werror -pedantic tools/native_nvenc/test_hdr10plus_metadata.cpp -o "$RUNNER_TEMP/vrfusion-hdr10plus-metadata-test"
@@ -478,6 +494,8 @@ jobs:
         "$RUNNER_TEMP/l4-local-offer"
         g++ -std=c++17 -Wall -Wextra -Werror -pedantic tools/diagnostics/test_kinect_metadata_match.cpp -o "$RUNNER_TEMP/kinect-metadata-match"
         "$RUNNER_TEMP/kinect-metadata-match"
+        g++ -std=c++17 -Wall -Wextra -Werror -pedantic tools/diagnostics/test_kinect_setup_report.cpp -o "$RUNNER_TEMP/kinect-setup-report"
+        "$RUNNER_TEMP/kinect-setup-report"
         g++ -std=c++17 -Wall -Wextra -Werror -pedantic tools/native_nvenc/test_l4_native_intent.cpp -o "$RUNNER_TEMP/l4-native-intent"
         "$RUNNER_TEMP/l4-native-intent"
         g++ -std=c++17 -Wall -Wextra -Werror -pedantic tests/test_fbt_submission.cpp -o "$RUNNER_TEMP/fbt-submission"
@@ -530,6 +548,8 @@ jobs:
         "$RUNNER_TEMP/test_fbt_twist_axis"
         g++ -std=c++17 -Wall -Wextra -Werror -pedantic -O2 -Idriver_vrfusion/src tests/test_fbt_leg_kinematics.cpp -o "$RUNNER_TEMP/fbt-leg-kinematics"
         "$RUNNER_TEMP/fbt-leg-kinematics"
+        g++ -std=c++17 -Wall -Wextra -Werror -pedantic -O2 -Idriver_vrfusion/src tests/test_torso_confidence_guard.cpp -o "$RUNNER_TEMP/torso-confidence-guard"
+        "$RUNNER_TEMP/torso-confidence-guard"
         python -B tests/test_neck_offset_cli.py
 
     - name: Test explicit-input floor diagnostics without hardware
@@ -619,6 +639,7 @@ jobs:
           app_src/com/vrfusion/tracker/CompanionRole.java \
           app_src/com/vrfusion/tracker/CompanionProtocol.java \
           app_src/com/vrfusion/tracker/CompanionTouchGesture.java \
+          app_src/com/vrfusion/tracker/CompanionPresentation.java \
           app_src/com/vrfusion/tracker/CompanionGate.java \
           app_src/com/vrfusion/tracker/CompanionWireSession.java \
           app_src/com/vrfusion/tracker/H2PairingGate.java \

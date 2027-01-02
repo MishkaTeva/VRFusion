@@ -42,6 +42,26 @@ ROOT_FILES = {
     "VRFusion_Control_Center.py", VERSION_FILE, "driver_vrfusion/driver.vrdrivermanifest",
     "tools/hdr10plus/stream.py",
 }
+# The deployed updater embeds the exact payload path set, not just the
+# executable set. These existing resource names (including icon aliases) are
+# part of its portable release compatibility contract. An intentional path
+# migration needs a coordinated updater change, not just a list edit.
+RESOURCE_ROOT = "driver_vrfusion/resources/"
+DRIVER_RESOURCES = {
+    RESOURCE_ROOT + "driver.vrresources",
+    *(RESOURCE_ROOT + "input/vrfusion_" + kind + "_profile.json"
+      for kind in ("controller", "hmd", "tracker")),
+}
+ICON_STATES = {"error": "b4bfb144", "off": "6e6c89c9", "ready_alert": "b4bfb144",
+               "ready": "b4bfb144", "standby": "b4bfb144"}
+DRIVER_RESOURCES.update(
+    RESOURCE_ROOT + f"icons/{kind}_status_{state}{suffix}.png"
+    for kind in ("controller", "headset")
+    for state, alias in ICON_STATES.items()
+    for suffix in ("", "." + alias)
+)
+COMPATIBLE_PC_PAYLOAD = frozenset(BINARIES | ROOT_FILES | DRIVER_RESOURCES)
+MAX_PC_PAYLOAD_LIST_BYTES = 16 * 1024
 ANDROID = "{http://schemas.android.com/apk/res/android}"
 REPARSE = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
 # Keep these inclusive byte budgets in sync with the Rust downloader and
@@ -114,20 +134,34 @@ def version_and_payload(repo: Path) -> tuple[str, list[str]]:
     manifest = ET.parse(inside(repo, "app_src/AndroidManifest.xml")).getroot()
     if manifest.get(ANDROID + "versionName") != version:
         raise ValueError("Android manifest and PC release version differ")
-    paths = [relative_name(line) for line in
-             inside(repo, PAYLOAD_FILE).read_text(encoding="ascii").splitlines()]
+    with inside(repo, PAYLOAD_FILE).open("rb") as stream:
+        raw_paths = bounded_read(stream, MAX_PC_PAYLOAD_LIST_BYTES, "PC payload list too large")
+    # Match the PowerShell updater's LF/CRLF split. Python universal newline
+    # conversion / splitlines() additionally accept bare CR, VT, FF and other
+    # separators which would become a different literal path in the updater.
+    normalized = raw_paths.replace(b"\r\n", b"\n")
+    if b"\r" in normalized:
+        raise ValueError("PC payload list requires ASCII LF/CRLF lines")
+    try:
+        rows = normalized.decode("ascii").split("\n")
+    except UnicodeDecodeError:
+        raise ValueError("PC payload list requires ASCII LF/CRLF lines") from None
+    if rows[-1] == "":
+        rows.pop()  # a single optional terminal line ending
+    paths = [relative_name(line) for line in rows]
     if len(set(p.casefold() for p in paths)) != len(paths):
         raise ValueError("duplicate payload path")
-    if not BINARIES | {VERSION_FILE, "LICENSE"} <= set(paths):
-        raise ValueError("incomplete PC payload")
+    names = set(paths)
+    if COMPATIBLE_PC_PAYLOAD - names:
+        raise ValueError("incomplete PC payload: restore all existing updater paths before packaging")
+    if names - COMPATIBLE_PC_PAYLOAD:
+        raise ValueError("unexpected portable payload path: coordinate updater path migration before packaging")
     for p in paths:
         low = p.lower()
         if ("_cfg.json" in low or "token" in low or "secret" in low or low.endswith((".apk", ".keystore", ".log", "_win.json"))
                 or any(part in (".git", "target", "build", "platform-tools", "sdk")
                        for part in low.split("/"))):
             raise ValueError("forbidden release payload path")
-        if p not in BINARIES | ROOT_FILES and not (p.startswith("driver_vrfusion/resources/") and p.endswith((".png", ".json", ".vrresources"))):
-            raise ValueError("unexpected portable payload path")
     # Keep the existing updater's exact payload names compatible. The notice
     # source is mandatory, but its bytes travel in the already allowed LICENSE.
     inside(repo, H2_NOTICES)

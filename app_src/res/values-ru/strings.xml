@@ -13,7 +13,10 @@
     <string name="button_flip">Разворот 0°</string>
     <string name="button_lenses">Настройки</string>
     <string name="button_camera">Камера</string>
-    <string name="settings_title">Экран и линзы</string>
+    <string name="settings_title">Настройки VRFusion</string>
+    <string name="settings_sections_show">Показать разделы</string>
+    <string name="settings_sections_hide">Скрыть разделы</string>
+    <string name="settings_sections_back">↑ Разделы</string>
     <string name="view_recentered">ВЗГЛЯД ОТЦЕНТРОВАН</string>
     <string name="camera_rgb">RGB</string>
     <string name="camera_pip">PiP</string>

@@ -11,7 +11,10 @@ import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.WindowManager;
 import android.widget.Button;
+import android.widget.FrameLayout;
+import android.widget.ScrollView;
 import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.TextView;
@@ -23,8 +26,9 @@ public final class CompanionActivity extends Activity {
     private final Object owner=new Object();
     private final Handler ui=new Handler(Looper.getMainLooper());
     private UiStrings strings;
-    private EditText challenge;private Button arm;private TextView status;
-    private Pad pad;private boolean resumed;
+    private EditText challenge;private Button arm;private TextView setupStatus,padStatus;
+    private ScrollView setupScroll;private LinearLayout padLayout;
+    private Pad pad;private boolean resumed,padVisible;
     private final CompanionTouchGesture gesture=new CompanionTouchGesture();
     private long waitUntil;
     private final Runnable tick=new Runnable(){@Override public void run(){
@@ -48,15 +52,31 @@ public final class CompanionActivity extends Activity {
     private int dp(int value){return (int)(value*getResources().getDisplayMetrics().density+.5f);}
     @Override public void onCreate(Bundle state){
         super.onCreate(state);strings=new UiStrings(this);
-        LinearLayout root=new LinearLayout(this);root.setOrientation(LinearLayout.VERTICAL);root.setPadding(dp(18),dp(12),dp(18),dp(12));root.setBackgroundColor(0xff101a2a);
-        TextView title=new TextView(this);title.setText(text(R.string.companion_title));title.setTextColor(0xff9cdbff);title.setTextSize(20);title.setGravity(Gravity.CENTER_HORIZONTAL);root.addView(title);
-        TextView help=new TextView(this);help.setText(text(R.string.companion_help));help.setTextColor(0xffd0e0ee);help.setTextSize(13);root.addView(help);
-        challenge=new EditText(this);challenge.setSingleLine(true);challenge.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS|InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD);challenge.setTextColor(0xfff0f8ff);challenge.setHintTextColor(0xff91a9c5);challenge.setHint(text(R.string.companion_challenge_hint));challenge.setSaveEnabled(false);root.addView(challenge,new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,ViewGroup.LayoutParams.WRAP_CONTENT));
+        // The application theme is fullscreen; that prevents IME resize on
+        // older Android versions. Keep this separate companion window resizable.
+        getWindow().clearFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN);
+        getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE|WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN);
+        FrameLayout root=new FrameLayout(this);root.setPadding(dp(18),dp(12),dp(18),dp(12));root.setBackgroundColor(0xff101a2a);
+        setupScroll=new ScrollView(this);setupScroll.setFillViewport(true);
+        LinearLayout setup=new LinearLayout(this);setup.setOrientation(LinearLayout.VERTICAL);
+        setupScroll.addView(setup,new ScrollView.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,ViewGroup.LayoutParams.WRAP_CONTENT));
+        root.addView(setupScroll,new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,ViewGroup.LayoutParams.MATCH_PARENT));
+        TextView title=new TextView(this);title.setText(text(R.string.companion_title));title.setTextColor(0xff9cdbff);title.setTextSize(20);title.setGravity(Gravity.CENTER_HORIZONTAL);setup.addView(title);
+        setupStatus=createStatus();setup.addView(setupStatus);
+        TextView help=new TextView(this);help.setText(text(R.string.companion_help));help.setTextColor(0xffd0e0ee);help.setTextSize(13);setup.addView(help);
+        challenge=new EditText(this);challenge.setSingleLine(true);challenge.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS|InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD);challenge.setTextColor(0xfff0f8ff);challenge.setHintTextColor(0xff91a9c5);challenge.setHint(text(R.string.companion_challenge_hint));challenge.setSaveEnabled(false);setup.addView(challenge,new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,ViewGroup.LayoutParams.WRAP_CONTENT));
         LinearLayout row=new LinearLayout(this);row.setOrientation(LinearLayout.HORIZONTAL);
-        arm=new Button(this);arm.setText(text(R.string.companion_arm));arm.setEnabled(false);row.addView(arm,new LinearLayout.LayoutParams(0,ViewGroup.LayoutParams.WRAP_CONTENT,1));
-        Button stop=new Button(this);stop.setText(text(R.string.companion_stop));row.addView(stop,new LinearLayout.LayoutParams(0,ViewGroup.LayoutParams.WRAP_CONTENT,1));root.addView(row);
-        status=new TextView(this);status.setTextColor(0xffd0e0ee);status.setText(text(R.string.companion_off));root.addView(status);
-        pad=new Pad();pad.setContentDescription(text(R.string.companion_pad));root.addView(pad,new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,0,1));setContentView(root);
+        arm=new Button(this);arm.setText(text(R.string.companion_arm));arm.setEnabled(false);arm.setMinHeight(dp(48));row.addView(arm,new LinearLayout.LayoutParams(0,ViewGroup.LayoutParams.WRAP_CONTENT,1));
+        row.addView(createStopButton(),new LinearLayout.LayoutParams(0,ViewGroup.LayoutParams.WRAP_CONTENT,1));setup.addView(row);
+        // The connected layout has only status, Stop and a weighted full-width
+        // pad. Setup stays intact but consumes no area and receives no input.
+        padLayout=new LinearLayout(this);padLayout.setOrientation(LinearLayout.VERTICAL);padLayout.setVisibility(View.GONE);
+        LinearLayout padHeader=new LinearLayout(this);padHeader.setOrientation(LinearLayout.HORIZONTAL);padHeader.setGravity(Gravity.CENTER_VERTICAL);
+        padStatus=createStatus();padHeader.addView(padStatus,new LinearLayout.LayoutParams(0,ViewGroup.LayoutParams.WRAP_CONTENT,1));
+        padHeader.addView(createStopButton(),new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT,ViewGroup.LayoutParams.WRAP_CONTENT));
+        padLayout.addView(padHeader);
+        pad=new Pad();pad.setContentDescription(text(R.string.companion_pad));padLayout.addView(pad,new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,0,1));
+        root.addView(padLayout,new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,ViewGroup.LayoutParams.MATCH_PARENT));setContentView(root);
         arm.setOnClickListener(v->{
             if(!resumed||!hasWindowFocus()||!CompanionRole.owns(owner)||!MainActivity.companionDecoderIdle()||VRFusionService.trackingBusy()||!CompanionProvider.interactiveUnlocked(this))return;
             String code=challenge.getText().toString();
@@ -66,7 +86,13 @@ public final class CompanionActivity extends Activity {
             challenge.setText("");android.view.inputmethod.InputMethodManager ime=(android.view.inputmethod.InputMethodManager)getSystemService(INPUT_METHOD_SERVICE);if(ime!=null)ime.hideSoftInputFromWindow(challenge.getWindowToken(),0);
             repaint(true);
         });
-        stop.setOnClickListener(v->{cancel();repaint(MainActivity.companionDecoderIdle());});
+    }
+    private TextView createStatus(){
+        TextView status=new TextView(this);status.setTextColor(0xffd0e0ee);status.setText(text(R.string.companion_off));return status;
+    }
+    private Button createStopButton(){
+        Button stop=new Button(this);stop.setText(text(R.string.companion_stop));stop.setMinHeight(dp(48));stop.setMinWidth(dp(48));
+        stop.setOnClickListener(v->{cancel();repaint(MainActivity.companionDecoderIdle());});return stop;
     }
     @Override protected void onResume(){
         super.onResume();resumed=true;
@@ -77,13 +103,29 @@ public final class CompanionActivity extends Activity {
     @Override protected void onDestroy(){cancel();CompanionRole.release(owner);super.onDestroy();}
     @Override public void onWindowFocusChanged(boolean focused){super.onWindowFocusChanged(focused);if(!focused)cancel();}
     private void cancel(){gesture.scope(false,android.os.SystemClock.uptimeMillis());CompanionTransport.cancel(owner);if(pad!=null)pad.invalidate();}
+    private boolean padReady(){
+        return padVisible&&padLayout.isShown()&&pad.isShown()&&pad.isLaidOut()
+                &&!padLayout.isLayoutRequested()&&!pad.isLayoutRequested()&&pad.getWidth()>0&&pad.getHeight()>0;
+    }
     private void repaint(boolean idle){
         CompanionGate.State s=CompanionTransport.status(owner);
-        boolean free=s==CompanionGate.State.OFF||s==CompanionGate.State.RETIRED;
-        arm.setEnabled(idle&&hasWindowFocus()&&free);challenge.setEnabled(free);
+        boolean focused=resumed&&hasWindowFocus();
+        boolean showPad=CompanionPresentation.showPad(s,idle,focused);
+        arm.setEnabled(CompanionPresentation.canArm(s,idle,focused));challenge.setEnabled(CompanionPresentation.canEdit(s));
         int message=!idle?R.string.companion_busy:s==CompanionGate.State.WAITING?R.string.companion_waiting:s==CompanionGate.State.CLAIMED?R.string.companion_connecting:s==CompanionGate.State.CONNECTED?R.string.companion_connected:s==CompanionGate.State.RETIRED?R.string.companion_retired:R.string.companion_off;
+        TextView status=showPad?padStatus:setupStatus;
         String label=text(message);if(!label.contentEquals(status.getText()))status.setText(label);
-        boolean wasActive=gesture.active();gesture.scope(idle&&hasWindowFocus()&&s==CompanionGate.State.CONNECTED,android.os.SystemClock.uptimeMillis());
+        boolean wasActive=gesture.active();long now=android.os.SystemClock.uptimeMillis();
+        if(showPad!=padVisible){
+            // Never project an existing DOWN through a presentation/size change.
+            // Neutralize before the visibility update, not at a later layout pass.
+            gesture.scope(false,now);CompanionTransport.touch(owner,0,0,false);
+            padVisible=showPad;
+            setupScroll.setVisibility(showPad?View.GONE:View.VISIBLE);
+            padLayout.setVisibility(showPad?View.VISIBLE:View.GONE);
+            pad.invalidate();
+        }
+        gesture.scope(showPad&&padReady(),now);
         if(wasActive&&!gesture.active())pad.invalidate();
     }
     private final class Pad extends View {
@@ -99,7 +141,7 @@ public final class CompanionActivity extends Activity {
         }
         @Override public boolean onTouchEvent(MotionEvent event){
             int action=event.getActionMasked(),count=event.getPointerCount();
-            boolean eligible=resumed&&hasWindowFocus()&&getWidth()>0&&getHeight()>0&&CompanionRole.owns(owner)&&
+            boolean eligible=resumed&&hasWindowFocus()&&padReady()&&CompanionRole.owns(owner)&&
                     MainActivity.companionDecoderIdle()&&!VRFusionService.trackingBusy()&&
                     CompanionProvider.interactiveUnlocked(CompanionActivity.this)&&CompanionTransport.status(owner)==CompanionGate.State.CONNECTED;
             CompanionTouchGesture.Action kind=action==MotionEvent.ACTION_DOWN?CompanionTouchGesture.Action.DOWN:

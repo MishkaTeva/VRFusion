@@ -17,6 +17,25 @@ public final class CompanionProtocolTest {
         ByteBuffer r=ByteBuffer.wrap(b).order(ByteOrder.LITTLE_ENDIAN);check(b.length==48&&r.getInt()==0x31503146&&r.getInt()==1);byte[] actual=new byte[16];r.get(actual);
         check(CompanionProtocol.same(actual,token)&&r.getLong()==7&&r.getInt()==16384&&r.getInt()==65535&&r.getInt()==1&&r.getInt()==0);
         check(CompanionProtocol.pointer(Double.NaN,0,true)==CompanionProtocol.NEUTRAL&&CompanionProtocol.pointer(-1,0,true)==CompanionProtocol.NEUTRAL&&CompanionProtocol.pointer(.5,.5,false)==CompanionProtocol.NEUTRAL);
+        // Screen presentation is not an authority grant. Setup is visible
+        // for every non-connected or unavailable state; only the exact live,
+        // idle and focused connection gets a full-size pad.
+        for(CompanionGate.State state:CompanionGate.State.values())for(boolean idle:new boolean[]{false,true})for(boolean focus:new boolean[]{false,true}){
+            boolean free=state==CompanionGate.State.OFF||state==CompanionGate.State.RETIRED;
+            check(CompanionPresentation.canEdit(state)==free);
+            check(CompanionPresentation.canArm(state,idle,focus)==(free&&idle&&focus));
+            check(CompanionPresentation.showPad(state,idle,focus)==(state==CompanionGate.State.CONNECTED&&idle&&focus));
+            check(!CompanionPresentation.canArm(state,idle,focus)||!CompanionPresentation.showPad(state,idle,focus));
+        }
+        check(!CompanionPresentation.canEdit(null)&&!CompanionPresentation.canArm(null,true,true)&&!CompanionPresentation.showPad(null,true,true));
+        CompanionTouchGesture presented=new CompanionTouchGesture();
+        presented.scope(CompanionPresentation.showPad(CompanionGate.State.CONNECTED,true,true),10);
+        presented.event(CompanionTouchGesture.Action.DOWN,true,1,1,.2,.3,11,11,11);check(presented.active());
+        presented.scope(CompanionPresentation.showPad(CompanionGate.State.RETIRED,true,true),12);check(!presented.active());
+        presented.scope(CompanionPresentation.showPad(CompanionGate.State.CONNECTED,true,true),13);
+        presented.event(CompanionTouchGesture.Action.MOVE,true,1,1,.4,.5,11,14,14);check(!presented.active());
+        presented.event(CompanionTouchGesture.Action.DOWN,true,1,1,.4,.5,15,15,15);check(presented.active());
+        presented.scope(CompanionPresentation.showPad(CompanionGate.State.CONNECTED,true,false),16);check(!presented.active());
         CompanionTouchGesture g=new CompanionTouchGesture();
         CompanionTouchGesture.Action down=CompanionTouchGesture.Action.DOWN,move=CompanionTouchGesture.Action.MOVE,end=CompanionTouchGesture.Action.END;
         // Finger held while connection becomes ready cannot become a pointer.

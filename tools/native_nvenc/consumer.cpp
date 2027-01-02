@@ -14,6 +14,7 @@
 #include "../../driver_vrfusion/src/frame_telemetry.h"
 #include "stream_policy.h"
 #include "pressure_bitrate_nvenc.h"
+#include "gop_recovery.h"
 #include "scene_rate.h"
 #include "adapter_affinity.h"
 #include "native_device_loss.h"
@@ -83,6 +84,7 @@ static LONG64 ticks(){LARGE_INTEGER t{};QueryPerformanceCounter(&t);return t.Qua
 struct Args{std::wstring host,stopFile,codec=L"hevc",hdr=L"off";int port=6004,bitrate=50,seconds=0;double fps=120;
  bool centerQp=false;
  unsigned pressureBitrate=0;
+ vrfusion_native::gop::Mode gopMode=vrfusion_native::gop::Mode::Off;
  vrfusion::l4::session::Process l4Producer{}; // explicit independently identified local vrserver
  unsigned contrastPercent=0; // one explicit experimental session only
  // Trusted in-process selection only. No CLI flag may manufacture a peer ACK.
@@ -116,7 +118,7 @@ static bool L4Conflicts(const Args& a){
 static bool L4Allowed(const Args& a){
     return vrfusion_native::l4::Allowed(a.l4Producer,a.codec==L"hevc",a.hdr==L"hdr10",!a.stopFile.empty(),L4Conflicts(a));
 }
-static bool PressureAllowed(const Args& a){
+static bool PlainSdrTcp(const Args& a){
     if(a.l4Producer.pid||a.centerQp||a.contrastPercent||a.downscale.request.explicitOptIn||a.downscale.current)return false;
 #ifdef VRFUSION_H2_SELECTED_ADB
     if(a.h2PreviewEye||a.selectedH2)return false;
@@ -127,10 +129,21 @@ static bool PressureAllowed(const Args& a){
 #ifdef VRFUSION_TEST_DOWNSCALE
     if(a.testDownscaleEye)return false;
 #endif
-    return !a.stopFile.empty()&&a.hdr==L"off"&&(a.codec==L"h264"||a.codec==L"hevc")&&
+    return !a.stopFile.empty()&&a.hdr==L"off"&&(a.codec==L"h264"||a.codec==L"hevc");
+}
+static bool PressureAllowed(const Args& a){
+    return PlainSdrTcp(a)&&a.gopMode==vrfusion_native::gop::Mode::Off&&
            vrfusion_native::pressure::Allowed(a.bitrate,a.pressureBitrate,a.fps);
 }
+static bool GopAllowed(const Args& a){
+    return PlainSdrTcp(a)&&!a.pressureBitrate&&vrfusion_native::gop::Allowed(a.gopMode,a.bitrate,a.fps);
+}
 static Args parse(int argc,wchar_t**argv){Args a;for(int i=1;i<argc;i+=2){if(i+1==argc)throw std::invalid_argument("missing value");std::wstring k=argv[i],v=argv[i+1];size_t pos=0;
+    if(k==L"--experimental-gop-recovery"){
+      if(a.gopMode!=vrfusion_native::gop::Mode::Off)throw std::invalid_argument("duplicate GOP recovery mode");
+      a.gopMode=vrfusion_native::gop::Parse(v);
+      continue;
+    }
     if(k==L"--experimental-pressure-bitrate"){
       if(a.pressureBitrate)throw std::invalid_argument("duplicate pressure bitrate");
       a.pressureBitrate=vrfusion_native::pressure::ParseTarget(v);
@@ -204,6 +217,8 @@ static Args parse(int argc,wchar_t**argv){Args a;for(int i=1;i<argc;i+=2){if(i+1
         throw std::invalid_argument("center QP requires native H264 SDR CBR <=60 FPS, no other preview");
     }
     if(a.l4Producer.pid&&!L4Allowed(a))throw std::invalid_argument("L4 requires explicit owned HEVC base HDR10 without other previews");
+    if(a.gopMode!=vrfusion_native::gop::Mode::Off&&!GopAllowed(a))
+        throw std::invalid_argument("GOP recovery requires plain TCP H264/HEVC SDR CBR 30..120 FPS without other previews");
     if(a.pressureBitrate&&!PressureAllowed(a))
         throw std::invalid_argument("pressure bitrate requires plain TCP SDR CBR 30..120 FPS and a lower target >=5 Mbps");
     return a;}
@@ -268,6 +283,7 @@ struct Consumer{
  vrfusion_native::AdapterKey producerAdapter{};
  vrfusion_native::NativePowerFence powerFence;
  std::unique_ptr<vrfusion_native::pressure::Transition> pressure;
+ std::unique_ptr<vrfusion_native::gop::Recovery> gop;
  Clock::time_point pressureStarted{};
  std::unique_ptr<vrfusion_native::l4::Source> l4Source;
  std::unique_ptr<vrfusion_native::GpuL4AtlasP010> l4Converter;
@@ -459,7 +475,7 @@ struct Consumer{
  void initEncoder(){dll=LoadLibraryExW(L"nvEncodeAPI64.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32);req(dll!=nullptr,"NVENC DLL unavailable");auto maxVersion=reinterpret_cast<NVENCSTATUS(NVENCAPI*)(uint32_t*)>(GetProcAddress(dll,"NvEncodeAPIGetMaxSupportedVersion"));auto create=reinterpret_cast<NVENCSTATUS(NVENCAPI*)(NV_ENCODE_API_FUNCTION_LIST*)>(GetProcAddress(dll,"NvEncodeAPICreateInstance"));req(maxVersion&&create,"NVENC exports");uint32_t v=0;check(maxVersion(&v),"max API");req(v>=((NVENCAPI_MAJOR_VERSION<<4)|NVENCAPI_MINOR_VERSION),"driver API too old");api.version=NV_ENCODE_API_FUNCTION_LIST_VER;check(create(&api),"create API");
   NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS open{};open.version=NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_VER;open.device=device.Get();open.deviceType=NV_ENC_DEVICE_TYPE_DIRECTX;open.apiVersion=NVENCAPI_VERSION;check(api.nvEncOpenEncodeSessionEx(&open,&enc),"open NVENC");
   const bool h264=a.codec==L"h264",main10=a.hdr!=L"off";const GUID codec=h264?NV_ENC_CODEC_H264_GUID:NV_ENC_CODEC_HEVC_GUID;
-  NV_ENC_PRESET_CONFIG p{};p.version=NV_ENC_PRESET_CONFIG_VER;p.presetCfg.version=NV_ENC_CONFIG_VER;check(api.nvEncGetEncodePresetConfigEx(enc,codec,NV_ENC_PRESET_P1_GUID,NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY,&p),"preset");NV_ENC_CONFIG cfg=p.presetCfg;cfg.version=NV_ENC_CONFIG_VER;cfg.profileGUID=h264?NV_ENC_H264_PROFILE_HIGH_GUID:(main10?NV_ENC_HEVC_PROFILE_MAIN10_GUID:NV_ENC_HEVC_PROFILE_MAIN_GUID);cfg.gopLength=std::max(1u,static_cast<unsigned>(std::lround(a.fps/4)));cfg.frameIntervalP=1;
+  NV_ENC_PRESET_CONFIG p{};p.version=NV_ENC_PRESET_CONFIG_VER;p.presetCfg.version=NV_ENC_CONFIG_VER;check(api.nvEncGetEncodePresetConfigEx(enc,codec,NV_ENC_PRESET_P1_GUID,NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY,&p),"preset");NV_ENC_CONFIG cfg=p.presetCfg;cfg.version=NV_ENC_CONFIG_VER;cfg.profileGUID=h264?NV_ENC_H264_PROFILE_HIGH_GUID:(main10?NV_ENC_HEVC_PROFILE_MAIN10_GUID:NV_ENC_HEVC_PROFILE_MAIN_GUID);configureGop(cfg);
   if(a.centerQp){
     req(!scale&&!converter&&!a.contrastPercent&&a.codec==L"h264"&&a.hdr==L"off"&&a.bitrate>0&&a.fps<=60,
         "center QP incompatible runtime geometry");
@@ -469,8 +485,8 @@ struct Consumer{
   if(a.bitrate==0){cfg.rcParams.rateControlMode=NV_ENC_PARAMS_RC_CONSTQP;cfg.rcParams.constQP={18,18,18};}else{cfg.rcParams.rateControlMode=NV_ENC_PARAMS_RC_CBR;cfg.rcParams.averageBitRate=static_cast<uint32_t>(a.bitrate)*1000000;cfg.rcParams.maxBitRate=cfg.rcParams.averageBitRate;const uint32_t vbvBits=vrfusion_native::VbvBits(cfg.rcParams.averageBitRate,a.fps);cfg.rcParams.vbvBufferSize=vbvBits;cfg.rcParams.vbvInitialDelay=vbvBits;}
   // Same SDR range/primaries/transfer for both codec-specific VUI structures.
   auto configureVui=[](auto& vui){vui.videoSignalTypePresentFlag=1;vui.videoFormat=NV_ENC_VUI_VIDEO_FORMAT_UNSPECIFIED;vui.videoFullRangeFlag=0;vui.colourDescriptionPresentFlag=1;vui.colourPrimaries=NV_ENC_VUI_COLOR_PRIMARIES_BT709;vui.transferCharacteristics=NV_ENC_VUI_TRANSFER_CHARACTERISTIC_SRGB;vui.colourMatrix=NV_ENC_VUI_MATRIX_COEFFS_BT709;};
-  if(h264){auto& h=cfg.encodeCodecConfig.h264Config;h.idrPeriod=cfg.gopLength;h.chromaFormatIDC=1;h.repeatSPSPPS=1;h.outputAUD=1;h.inputBitDepth=NV_ENC_BIT_DEPTH_8;h.outputBitDepth=NV_ENC_BIT_DEPTH_8;configureVui(h.h264VUIParameters);}
-  else{auto& h=cfg.encodeCodecConfig.hevcConfig;h.idrPeriod=cfg.gopLength;h.chromaFormatIDC=1;h.repeatSPSPPS=1;h.outputAUD=1;h.inputBitDepth=main10?NV_ENC_BIT_DEPTH_10:NV_ENC_BIT_DEPTH_8;h.outputBitDepth=h.inputBitDepth;configureVui(h.hevcVUIParameters);
+  if(h264){auto& h=cfg.encodeCodecConfig.h264Config;h.chromaFormatIDC=1;h.repeatSPSPPS=1;h.outputAUD=1;h.inputBitDepth=NV_ENC_BIT_DEPTH_8;h.outputBitDepth=NV_ENC_BIT_DEPTH_8;configureVui(h.h264VUIParameters);}
+  else{auto& h=cfg.encodeCodecConfig.hevcConfig;h.chromaFormatIDC=1;h.repeatSPSPPS=1;h.outputAUD=1;h.inputBitDepth=main10?NV_ENC_BIT_DEPTH_10:NV_ENC_BIT_DEPTH_8;h.outputBitDepth=h.inputBitDepth;configureVui(h.hevcVUIParameters);
    if(a.hdr==L"hdr10"||a.hdr==L"hdr10plus"||a.hdr==L"hlg"||a.hdr==L"dovi_p81"){auto& hdrVui=h.hevcVUIParameters;hdrVui.colourPrimaries=NV_ENC_VUI_COLOR_PRIMARIES_BT2020;hdrVui.colourMatrix=NV_ENC_VUI_MATRIX_COEFFS_BT2020_NCL;hdrVui.transferCharacteristics=a.hdr==L"hlg"?NV_ENC_VUI_TRANSFER_CHARACTERISTIC_ARIB_STD_B67:NV_ENC_VUI_TRANSFER_CHARACTERISTIC_SMPTE2084;}
    if(a.hdr==L"hdr10"||a.hdr==L"hdr10plus"||a.hdr==L"dovi_p81"){h.outputMasteringDisplay=1;h.outputMaxCll=1;}
    if(a.hdr==L"dovi_p81")h.tier=NV_ENC_TIER_HEVC_HIGH;
@@ -622,6 +638,32 @@ struct Consumer{
           vrfusion_native::HdrModeKind::Off,EncodeWidth(),EncodeHeight(),a.fps,static_cast<uint32_t>(a.bitrate),
           luid,gen,static_cast<uint64_t>(epoch)};
  }
+ void configureGop(NV_ENC_CONFIG& cfg){
+  if(a.gopMode!=vrfusion_native::gop::Mode::Off){
+   req(GopAllowed(a)&&!scale&&!l4Source&&EncodeWidth()==kWidth&&EncodeHeight()==kHeight,
+       "GOP recovery incompatible encoder");
+#ifdef VRFUSION_H2_SELECTED_ADB
+   req(!selectedSender,"GOP recovery requires plain TCP");
+#endif
+   gop=std::make_unique<vrfusion_native::gop::Recovery>(gen);
+  }
+  cfg.gopLength=vrfusion_native::gop::Frames(a.gopMode,a.fps);
+  cfg.frameIntervalP=1;
+  if(a.codec==L"h264")cfg.encodeCodecConfig.h264Config.idrPeriod=cfg.gopLength;
+  else cfg.encodeCodecConfig.hevcConfig.idrPeriod=cfg.gopLength;
+ }
+ void reportGop(){
+  if(!gop||!claimed||!active||epoch<=0||(epoch&1)||!alive(true)||currentEpoch()!=epoch)return;
+  const auto report=gop->Take(gen,static_cast<uint64_t>(epoch));
+  if(!report||!alive(true)||currentEpoch()!=epoch)return;
+  std::cout<<"GPU_NATIVE_GOP_V1 mode="<<(a.gopMode==vrfusion_native::gop::Mode::Long?"long":"baseline")
+           <<" gop_frames="<<vrfusion_native::gop::Frames(a.gopMode,a.fps)
+           <<" epoch="<<epoch<<" last_seq="<<report->lastSeq<<" n="<<report->count
+           <<" nvenc_idr="<<report->encoderIdrs<<" idle_idr="<<report->idleIdrs
+           <<" au_p95_bytes="<<report->p95Bytes<<" au_p99_bytes="<<report->p99Bytes
+           <<" local_age_n="<<report->ages<<" local_age_p95_us="<<report->p95AgeUs
+           <<" local_age_p99_us="<<report->p99AgeUs<<" END_GOP\n"<<std::flush;
+ }
  void preparePressure(const NV_ENC_INITIALIZE_PARAMS& init){
   if(!a.pressureBitrate)return;
   const auto profile=pressureProfile();
@@ -681,13 +723,16 @@ struct Consumer{
    return send(data,n,e,qpc,sample);
   });
  }
- template<class Deliver>
- bool encodeAndSend(SlotIn& sl,Deliver deliver){
+ template<class Deliver,class Now=decltype(&Clock::now)>
+ bool encodeAndSend(SlotIn& sl,Deliver deliver,Now clockNow=Clock::now){
   guard(true);const LONG64 auEpoch=sl.epoch;
   if(currentEpoch()!=auEpoch){lastSeq=sl.seq;release(sl);++skipped;return false;}
-  const auto capture=Clock::now();const auto tickNow=ticks();const auto sourceState=vrfusion_native::ClassifySourceAge(sl.qpc,tickNow,qpf.QuadPart);req(sourceState!=vrfusion_native::FrameAge::Invalid,"invalid source timestamp");const double sourceAge=(tickNow-sl.qpc)*1000.0/qpf.QuadPart;
+  const auto capture=clockNow();const auto tickNow=ticks();const auto sourceState=vrfusion_native::ClassifySourceAge(sl.qpc,tickNow,qpf.QuadPart);req(sourceState!=vrfusion_native::FrameAge::Invalid,"invalid source timestamp");const double sourceAge=(tickNow-sl.qpc)*1000.0/qpf.QuadPart;
   if(sourceState==vrfusion_native::FrameAge::Expired){ageDrops.Note(static_cast<uint64_t>(auEpoch),false);release(sl);++skipped;lastSeq=sl.seq;return false;}
-  const bool forceIdr=epochs.NeedsIdr(static_cast<uint64_t>(auEpoch));
+  if(gop)req(claimed&&active&&epoch==auEpoch&&sl.seq>lastSeq&&gop->Bind(gen,static_cast<uint64_t>(auEpoch)),
+             "GOP recovery source changed");
+  const bool idleIdr=gop&&gop->Idle(capture);
+  const bool forceIdr=idleIdr||epochs.NeedsIdr(static_cast<uint64_t>(auEpoch));
   vrfusion_native::hdr10plus::Payload dynamicPayload{};
   if(dynamicAnalysis)dynamicAnalysis->Dispatch(ctx.Get(),sl.sourceView.Get(),static_cast<uint64_t>(sl.seq));
   if(doviAnalysis)doviAnalysis->Dispatch(ctx.Get(),sl.sourceView.Get(),static_cast<uint64_t>(sl.seq));
@@ -759,6 +804,14 @@ struct Consumer{
   }
   vrfusion_native::pressure::WriteSample sample{};
   if(!deliver(packet.data(),packet.size(),auEpoch,sl.qpc,pressure&&pressure->Observing()?&sample:nullptr)){epochs.DiscardEncoded();++skipped;return false;}
+  if(gop&&!(auEpoch&1)){
+   const auto done=clockNow();
+   const auto ageUs=vrfusion_telemetry::QpcDeltaUs(sl.qpc,ticks(),qpf.QuadPart);
+   guard(true);
+   if(currentEpoch()!=auEpoch){epochs.DiscardEncoded();++skipped;return false;}
+   req(claimed&&active&&gop->Complete(gen,static_cast<uint64_t>(auEpoch),static_cast<uint64_t>(sl.seq),
+       done,packet.size(),ageUs,lock.pictureType==NV_ENC_PIC_TYPE_IDR,idleIdr),"GOP recovery completion invalid");
+  }
   if(currentEpoch()==auEpoch)sceneRate.Completed(static_cast<uint64_t>(auEpoch),packet.size());
 #ifdef VRFUSION_TEST_RECONFIGURE
   if(testPending){req(forceIdr&&auEpoch==testEpoch&&Load64(&st->epoch)==testEpoch,"test reconfigure first AU not current IDR");testPending=false;
@@ -771,7 +824,7 @@ struct Consumer{
     contrastReported=true;std::cout<<"GPU_NATIVE_SDR_CONTRAST_ACTIVE percent="<<a.contrastPercent<<"\n"<<std::flush;
   }
   if(a.centerQp&&!centerQpReported&&!(auEpoch&1)){centerQpReported=true;std::cout<<"GPU_NATIVE_CENTER_QP_ACTIVE\n"<<std::flush;}
-  const vrfusion_telemetry::FrameKey key{gen,static_cast<uint64_t>(auEpoch),static_cast<uint64_t>(sl.seq)};const vrfusion_telemetry::FrameTimings timings{qpf.QuadPart,sl.qpc,tickNow,encodeDoneQpc,ticks()};frameTelemetry.Observe(key,timings);sceneStages.Observe(key,timings);bytes+=packet.size();++sent;lag.push(ms(Clock::now()-capture));age.push(sourceAge+ms(Clock::now()-capture));
+  const vrfusion_telemetry::FrameKey key{gen,static_cast<uint64_t>(auEpoch),static_cast<uint64_t>(sl.seq)};const vrfusion_telemetry::FrameTimings timings{qpf.QuadPart,sl.qpc,tickNow,encodeDoneQpc,ticks()};frameTelemetry.Observe(key,timings);sceneStages.Observe(key,timings);bytes+=packet.size();++sent;lag.push(ms(clockNow()-capture));age.push(sourceAge+ms(clockNow()-capture));
   commitSent(auEpoch,forceIdr,sample);
   return true;
  }
@@ -819,6 +872,7 @@ struct Consumer{
  }
 #endif
  void runCore(){if(cancelled())throw Stop();
+  if(a.gopMode!=vrfusion_native::gop::Mode::Off)req(GopAllowed(a),"GOP recovery incompatible explicit session");
   if(a.pressureBitrate)req(PressureAllowed(a),"pressure bitrate incompatible explicit session");
   if(a.l4Producer.pid)req(L4Allowed(a),"L4 incompatible explicit session");attach();guard(false);
 #ifdef VRFUSION_H2_SELECTED_ADB
@@ -862,6 +916,7 @@ struct Consumer{
       if(encoded&&(epoch&1)==0&&a.fps<120.0){next+=interval;if(next<=now)next=now+interval;}}
     const auto reportNow=Clock::now();if(reportNow-reportAt>=std::chrono::seconds(1)){double sceneFps=(epoch&1)?0.0:sceneWindow/std::chrono::duration<double>(reportNow-reportAt).count();std::cout<<"GPU_NATIVE_PROGRESS frames="<<sent<<" fps="<<sceneFps<<" skipped="<<skipped<<" ringDrops="<<ringDrops()<<" black="<<(epoch&1)<<"\n"<<std::flush;reportVramAdvisory();
      const auto rateTick=GetTickCount64();
+     reportGop();
      if(currentEpoch()==epoch){
       const auto rate=sceneRate.Drain(static_cast<uint64_t>(epoch),rateTick);
       if(rate&&rateSeq!=UINT64_MAX&&currentEpoch()==epoch){std::cout<<"GPU_NATIVE_RATE_V1 "<<std::hex<<gen<<std::dec<<" "<<epoch<<" "<<++rateSeq<<" "<<rateTick<<" "<<rate->durationMs<<" "<<rate->count<<" "<<rate->bytes<<" END_RATE\n"<<std::flush;}
@@ -871,6 +926,7 @@ struct Consumer{
     if(pressure&&pressure->Pending())std::cout<<"GPU_NATIVE_PRESSURE_V1 status=stopped_before_confirmation\n"<<std::flush;
    }
   const double elapsed=std::chrono::duration<double>(Clock::now()-started).count();
+  reportGop();
   writeResult(std::cout,elapsed);
  }
  void writeResult(std::ostream& out,double elapsed) const {

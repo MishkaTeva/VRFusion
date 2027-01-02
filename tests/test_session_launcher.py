@@ -2095,7 +2095,7 @@ function Initialize-VrfusionRenderCapApiType {
     }
 }
 function Prepare-VrfusionRenderCapLease { }
-function Start-VrfusionRenderCapLease([int]$Eye,[scriptblock]$Heartbeat) {
+function Start-VrfusionRenderCapLease([int]$Eye,[scriptblock]$Heartbeat,$ColdStartupClock=$null) {
     if (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'cold-render-delay')) {
         $clock=[Diagnostics.Stopwatch]::StartNew()
         while (!(Test-Cancelled) -and $clock.ElapsedMilliseconds -lt 10000) {
@@ -3062,6 +3062,105 @@ function Stop-VrfusionRenderCapLease($Lease) {
         wrapper=self.mock_launcher.read_text()
         self.mock_launcher.write_text(wrapper.replace("-PcAddress '192.0.2.99'",directions+" -PcAddress '192.0.2.99'"))
         self.display.reply=b"STAT:DISPLAY_HZ=60;AUDIO_DUPLEX=1;AUDIO_READY=1\n"
+
+    def install_cold_steamvr_fixture(self, ready=True):
+        # Exercise the actual cold launch + render-cap identity wait in an
+        # isolated copy. Only fake process/identity APIs and mock ADB/encoder
+        # exist here: the Steam sentinel is not executable, and the module
+        # cannot open OpenVR, touch settings, start a watchdog or kill Steam.
+        self.install_adb_fixture("usb")
+        (self.root/"steam-fixture.exe").write_text("not an executable",encoding="ascii")
+        if ready:
+            (self.root/"fixture-headset-ready").touch()
+        self.display.set_rate("60")
+        wrapper=r"""
+param([string]$Path, [string]$Phone)
+$global:fixtureRoot=Split-Path -Parent $Path
+$env:VRFUSION_STEAM_EXE=Join-Path $global:fixtureRoot 'steam-fixture.exe'
+$global:fixtureSteamClock=$null
+function global:Get-Process {
+    param([string[]]$Name)
+    if(!$global:fixtureSteamClock){return}
+    if(($Name -contains 'vrserver') -and $global:fixtureSteamClock.ElapsedMilliseconds -ge 6500){return 'fixture vrserver'}
+    if(($Name -contains 'vrcompositor') -and $global:fixtureSteamClock.ElapsedMilliseconds -ge 8000){return 'fixture vrcompositor'}
+}
+function global:Start-Process {
+    param([string]$FilePath,[string]$ArgumentList)
+    if($FilePath -cne $env:VRFUSION_STEAM_EXE -or $ArgumentList -cne '-applaunch 250820' -or $global:fixtureSteamClock){throw 'Unexpected live launch or repeated Steam launch'}
+    $global:fixtureSteamClock=[Diagnostics.Stopwatch]::StartNew()
+    Add-Content -LiteralPath (Join-Path $global:fixtureRoot 'cold-steam.history') -Value 'LAUNCH'
+}
+& $Path -PhoneAddress $Phone -AdbSerial MockUSB -PcAddress '192.0.2.99'
+exit $LASTEXITCODE
+"""
+        self.mock_launcher.write_text(wrapper,encoding="ascii")
+        module=LAUNCHER.with_name("SteamVR_Render_Cap.ps1").read_text(encoding="utf-8")
+        module+=r"""
+function Initialize-VrfusionRenderCapApiType {}
+function Get-RenderCapPaths { return @{Config='fixture';Journal='fixture'} }
+function Recover-RenderCapLease { param($paths,[scriptblock]$Heartbeat) Invoke-RenderCapHeartbeat $Heartbeat }
+function Read-RenderCapJournal { return }
+function Enter-RenderCapMutex([scriptblock]$Heartbeat) {
+    Invoke-RenderCapHeartbeat $Heartbeat
+    return [Threading.Mutex]::new($true)
+}
+function Write-RenderCapJournal { throw 'Unexpected journal write' }
+function Start-RenderCapWatchdog { throw 'Unexpected watchdog launch' }
+function Open-RenderCapApi {
+    if(!$global:fixtureSteamClock -or $global:fixtureSteamClock.ElapsedMilliseconds -lt 8000){throw 'API opened before processes ready'}
+    $api=[pscustomobject]@{}
+    $api | Add-Member ScriptMethod IsVrfusionHmd {
+        return ((Test-Path -LiteralPath (Join-Path $global:fixtureRoot 'fixture-headset-ready')) -and $global:fixtureSteamClock.ElapsedMilliseconds -ge 12500)
+    }
+    $api | Add-Member ScriptMethod GetCap {
+        Add-Content -LiteralPath (Join-Path $global:fixtureRoot 'cold-steam.history') -Value "CAP:$($global:fixtureSteamClock.ElapsedMilliseconds)"
+        return 800
+    }
+    $api | Add-Member ScriptMethod SetCap { throw 'Unexpected cap mutation' }
+    $api | Add-Member ScriptMethod GetRecommendedSize { return @(800,800) }
+    $api | Add-Member ScriptMethod Dispose {}
+    return $api
+}
+"""
+        (self.root/"SteamVR_Render_Cap.ps1").write_text(module,encoding="utf-8")
+
+    def test_cold_process_and_verified_hmd_after_old_deadlines(self):
+        self.install_cold_steamvr_fixture()
+        launcher=self.start()
+        first=self.wait_encoder_history(launcher,1)[0]
+        history=(self.root/"cold-steam.history").read_text().splitlines()
+        self.assertEqual(history[0],"LAUNCH")
+        self.assertGreaterEqual(int(history[1].removeprefix("CAP:")),12500)
+        self.assertEqual(history.count("LAUNCH"),1)
+        self.assertGreaterEqual(self.display.pc_renew_acks,5)
+        self.assertIsNotNone(self.display.pc_token)
+        child_exit=self.encoder_handle(int(first[0]))
+        stopped=self.stop()
+        self.assertEqual(stopped.returncode,0,(stopped.stdout,stopped.stderr))
+        self.assertEqual(launcher.wait(timeout=10),0)
+        self.assertTrue(child_exit(1000))
+        self.assertIsNone(self.display.pc_token)
+        self.assertTrue(any(command==b"PC_STOP" for command,_ in self.display.pc_lease_commands))
+
+    def test_cancel_during_cold_steam_wait_never_establishes_cap(self):
+        self.install_cold_steamvr_fixture(ready=False)
+        launcher=self.start()
+        history=self.root/"cold-steam.history"
+        deadline=time.monotonic()+15
+        while time.monotonic()<deadline and (not history.exists() or self.display.pc_renew_acks<2):
+            if launcher.poll() is not None:
+                self.fail(self._launcher_failure_output(launcher))
+            time.sleep(.025)
+        self.assertTrue(history.exists())
+        self.assertGreaterEqual(self.display.pc_renew_acks,2)
+        stopped=self.stop()
+        self.assertEqual(stopped.returncode,0,(stopped.stdout,stopped.stderr))
+        self.assertEqual(launcher.wait(timeout=10),0)
+        self.assertEqual(history.read_text().splitlines(),["LAUNCH"])
+        self.assertFalse((self.root/"encoder.history").exists())
+        self.assertFalse((self.root/"native.history").exists())
+        self.assertIsNone(self.display.pc_token)
+        self.assertTrue(any(command==b"PC_STOP" for command,_ in self.display.pc_lease_commands))
 
     def test_cold_managed_precompile_precedes_phone_lease(self):
         self.install_adb_fixture("usb")

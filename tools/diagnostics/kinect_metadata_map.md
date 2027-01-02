@@ -36,6 +36,41 @@ direct-camera and exact-hub cases on Windows/Linux. The SDK binary can be
 built/run only on a compatible local Windows installation. No device metadata
 is kept on disk beyond the fixed redacted output.
 
+## Optional setup troubleshooting (`--setup-report`)
+
+Use `kinect-metadata.exe --setup-report` when a Kinect is missing or not
+ready in VRFusion. It appends a fixed redacted report to the normal metadata
+output, with no audio endpoint walk and no sensor activation. The default
+invocation and `--audio` retain their existing output formats. The report
+requires exactly the same complete, identical pair of snapshots; an invalid
+or changing observation returns `UNKNOWN` rather than guessing.
+
+- `SETUP_SDK_INDEX` identifies an SDK row (with its current UI alias).
+  `SETUP_CAMERA_ORDINAL` separately lists **every** observed Windows camera
+  devnode, even when the SDK sees none. `SDK_INDEX=0 UI_ALIAS=0` means no
+  exact association, not SDK slot zero or a guessed match. Ordinals apply
+  only to this snapshot, not a physical sensor or USB port over time.
+- `REASON` and `NEXT` distinguish unknown Windows status, an observed problem
+  code (for example 10), a not-started device, missing USB branch metadata,
+  an unmatched camera/SDK row, and SDK not-ready. Both counts zero means no
+  matching camera or SDK device was observed, not proof of disconnection.
+  A `METADATA_READY_ONLY` row still needs a separately coordinated physical
+  test. The tool never selects a sensor, changes settings or grants consent.
+- `KNOWN_NEAREST_HUB_CAMERAS` and `KNOWN_CONTROLLER_CAMERAS` count verified
+  current camera branches, including the row itself (zero for an unknown
+  branch). They are lower bounds if `TOPOLOGY_COMPLETE=0`. With a missing
+  branch, `PARTIAL` does not mean a dedicated controller. A proven shared
+  hub/controller is topology only; bandwidth, actual streams, device health
+  and the identity of a previously tested sensor remain unknown.
+
+For example, `PNP_WITHOUT_SDK` with a camera row `REASON=PNP_PROBLEM
+PROBLEM_CODE=10` means Windows reports that problem even though no SDK row
+exists. Start with the Windows device status rather than changing SDK slot
+selection. `BANDWIDTH_VERIFIED=0 PHYSICAL_HEALTH=UNKNOWN
+ACTIVATION_AUTHORIZED=0` is unconditional; this is a troubleshooting aid,
+not an activation or calibration receipt. The pure formatter is tested in
+`test_kinect_setup_report.cpp` (no SDK, hardware, registry or file access).
+
 ## Optional C4 microphone endpoint association (`--audio`)
 
 Run the same diagnostic with `--audio` to enumerate metadata for active WASAPI

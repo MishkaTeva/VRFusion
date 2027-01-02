@@ -504,9 +504,11 @@ final class VideoWorker extends VideoSession {
                 "crop-left", "crop-top", "crop-right", "crop-bottom", MediaFormat.KEY_COLOR_FORMAT,
                 MediaFormat.KEY_COLOR_STANDARD, MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.KEY_COLOR_RANGE,
                 MediaFormat.KEY_PROFILE, MediaFormat.KEY_LEVEL, "stride", "slice-height", "sar-width", "sar-height"};
-        private final int[] staticFormatValues = new int[staticFormatKeys.length];
+        // Include crop-key presence: missing and malformed present edges must
+        // not collapse to the same static format signature.
+        private final int[] staticFormatValues = new int[staticFormatKeys.length + 1];
         private final DecodedOutputDrain.FormatSignature formatSignature =
-                new DecodedOutputDrain.FormatSignature(staticFormatKeys.length);
+                new DecodedOutputDrain.FormatSignature(staticFormatValues.length);
         private int formatEvents, formatStaticChanges, formatHdr10PlusEvents, formatHdr10PlusMaxBytes;
         private static final long REPORT_INTERVAL_NS = 2_000_000_000L;
         private static final long MIN_AU_IDLE_DRAIN_NS = 1_000_000L;
@@ -661,7 +663,7 @@ final class VideoWorker extends VideoSession {
             if (flush && !stopped()) {
                 DecoderActivity.Window w = attachedDiagnostic();
                 if (w != null) w.invalidate();
-                if(geometryWindow!=null)geometryWindow.invalidate();
+                if(geometryWindow!=null)geometryWindow.flushed();
                 codec.flush();
                 if (hdrFrameTracker != null) hdrFrameTracker.clear();
             }
@@ -884,8 +886,17 @@ final class VideoWorker extends VideoSession {
             if (startup != null && startup.collecting()) startup.format(startupOwner(), System.nanoTime());
             // Dynamic HDR metadata may generate one format event per output. Process every
             // event but only print first/static changes, and sample dynamic sizes separately.
-            for (int i = 0; i < staticFormatKeys.length; i++)
-                staticFormatValues[i] = formatInteger(format, staticFormatKeys[i]);
+            int cropMask=0;
+            for (int i = 0; i < staticFormatKeys.length; i++) {
+                int value=staticFormatValues[i]=formatInteger(format,staticFormatKeys[i]);
+                if(i>=2&&i<=5){
+                    boolean present=true; // an unreadable present key is invalid, not missing
+                    try{present=value!=Integer.MIN_VALUE||format.containsKey(staticFormatKeys[i]);}
+                    catch(RuntimeException unavailable){}
+                    if(present)cropMask|=1<<(i-2);
+                }
+            }
+            staticFormatValues[staticFormatKeys.length]=cropMask;
             pqOutput = staticFormatValues[8] == MediaFormat.COLOR_TRANSFER_ST2084;
             ByteBuffer dynamic = formatBuffer(format, MediaFormat.KEY_HDR10_PLUS_INFO);
             int dynamicBytes = dynamic == null ? 0 : dynamic.remaining();
@@ -894,24 +905,42 @@ final class VideoWorker extends VideoSession {
             boolean staticChanged = formatSignature.changed(staticFormatValues,
                     formatBuffer(format, MediaFormat.KEY_HDR_STATIC_INFO));
             if (!staticChanged) return;
-            if(geometryWindow!=null)geometryWindow.invalidate();
+            DecoderSurfaceGeometry.Window geometry=geometryWindow;
+            if(geometry!=null)geometry.invalidate();
             formatStaticChanges++;
             Log.i(TAG, "MediaCodec Decoder Output Format: " + format);
-            int width = staticFormatValues[0], height = staticFormatValues[1];
-            if (width <= 0 || height <= 0) return;
-            StereoGeometry.Size visible = StereoGeometry.visibleSize(width, height,
-                    staticFormatValues[2] == Integer.MIN_VALUE ? 0 : staticFormatValues[2],
-                    staticFormatValues[3] == Integer.MIN_VALUE ? 0 : staticFormatValues[3],
-                    staticFormatValues[4] == Integer.MIN_VALUE ? width - 1 : staticFormatValues[4],
-                    staticFormatValues[5] == Integer.MIN_VALUE ? height - 1 : staticFormatValues[5]);
-            if (dolby && (visible.width != StereoGeometry.STREAM_WIDTH || visible.height != StereoGeometry.STREAM_HEIGHT))
+            DecoderSurfaceGeometry.Size visible=DecoderSurfaceGeometry.layout(staticFormatValues[0],staticFormatValues[1],
+                    cropMask,staticFormatValues[2],staticFormatValues[3],staticFormatValues[4],staticFormatValues[5],false);
+            if(dolby&&!negotiatedDolbyLayout(visible))
                 throw new IllegalStateException("DOVI P8.1 output size differs from negotiated stream");
+            // Never fabricate missing crop edges or re-layout on malformed evidence.
+            if(visible==null)return;
             // Dynamic-only format changes do not change crop/scaling; keep the exact existing
             // visible geometry policy and apply it on first/static changes only.
             try { codec.setVideoScalingMode(MediaCodec.VIDEO_SCALING_MODE_SCALE_TO_FIT); }
             catch (RuntimeException e) { Log.w(TAG, "Cannot set video scaling; using codec default", e); }
-            MainActivity target = activity.get();
-            if (target != null && isCurrentPeer(peer)) target.videoFormatChanged(VideoWorker.this, peer, visible);
+            if(currentGeometry(geometry))postLayout(geometry,geometry.offerLayout(visible),peer);
+        }
+        private boolean negotiatedDolbyLayout(DecoderSurfaceGeometry.Size size){
+            return size!=null&&size.width==StereoGeometry.STREAM_WIDTH&&size.height==StereoGeometry.STREAM_HEIGHT;
+        }
+        // Layout dispatch crosses threads: inspect only immutable window tokens
+        // and the outer worker's volatile peer/window publication.
+        private boolean currentLayoutOwner(DecoderSurfaceGeometry.Window geometry,long peer){
+            return geometry!=null&&geometry==surfaceGeometry&&geometry.matches(peerOutput,acceptedPeerLifetime)
+                    &&isCurrentPeer(peer)&&!stopped()&&surface.isValid();
+        }
+        private void postLayout(DecoderSurfaceGeometry.Window geometry,DecoderSurfaceGeometry.Window.LayoutUpdate update,long peer){
+            MainActivity target=activity.get();
+            if(target==null||update==null||!currentLayoutOwner(geometry,peer)
+                    ||(dolby&&!negotiatedDolbyLayout(update.size)))return;
+            // The MainActivity method dispatches inline when already on its UI
+            // thread. Recheck the decoder window and consume the exact newest
+            // format here, not just at the earlier enqueue on the codec thread.
+            target.runOnUiThread(()->{
+                if(!currentLayoutOwner(geometry,peer)||!geometry.claimLayout(update))return;
+                target.videoFormatChanged(VideoWorker.this,peer,new StereoGeometry.Size(update.size.width,update.size.height));
+            });
         }
         @Override public boolean stopped() { return VideoWorker.this.stopped(); }
         @Override public boolean canRender() {
@@ -957,8 +986,11 @@ final class VideoWorker extends VideoSession {
                 codec.releaseOutputBuffer(id, render);
                 submittedGeometry=render;
             }finally{
-                if(geometryProbe!=null)geometry.complete(geometryProbe,SystemClock.elapsedRealtime(),
-                        submittedGeometry&&currentGeometry(geometry)?size:null);
+                if(geometryProbe!=null){
+                    DecoderSurfaceGeometry.Window.LayoutUpdate update=geometry.complete(geometryProbe,SystemClock.elapsedRealtime(),
+                            submittedGeometry&&currentGeometry(geometry)?size:null);
+                    if(update!=null)postLayout(geometry,update,currentPeerId());
+                }
             }
             return expired?DecodedOutputDrain.ReleaseResult.EXPIRED:render?
                     DecodedOutputDrain.ReleaseResult.RENDERED:DecodedOutputDrain.ReleaseResult.DROPPED;

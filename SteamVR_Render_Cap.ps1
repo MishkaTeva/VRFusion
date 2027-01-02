@@ -247,26 +247,38 @@ function Prepare-VrfusionRenderCapLease([scriptblock]$Heartbeat) {
     Recover-RenderCapLease (Get-RenderCapPaths) -Heartbeat $Heartbeat
 }
 
-function Start-VrfusionRenderCapLease([int]$PhoneEyeCap,[scriptblock]$Heartbeat) {
+function Start-VrfusionRenderCapLease([int]$PhoneEyeCap,[scriptblock]$Heartbeat,$ColdStartupClock=$null) {
     $paths=Get-RenderCapPaths
     # Restore a crashed prior session before touching any new profile.
     Recover-RenderCapLease $paths -Heartbeat $Heartbeat
     $api=$null; $journalWritten=$false; $leaseReturned=$false
     try {
         $clock=[Diagnostics.Stopwatch]::StartNew()
-        $lastApiError=$null
-        while (!(Test-Cancelled) -and $clock.ElapsedMilliseconds -lt 5000) {
+        # A cold Steam launch starts one readiness clock before -applaunch.
+        # Waiting for the runtime processes and its exact active HMD shares
+        # that budget; a warm session keeps the original short probe window.
+        $readinessClock=if($ColdStartupClock){$ColdStartupClock}else{$clock}
+        $readinessTimeoutMs=if($ColdStartupClock){45000}else{5000}
+        $lastApiError=$null; $ready=$false
+        while (!(Test-Cancelled) -and $readinessClock.ElapsedMilliseconds -lt $readinessTimeoutMs) {
             Invoke-RenderCapHeartbeat $Heartbeat
+            if ((Test-Cancelled) -or $readinessClock.ElapsedMilliseconds -ge $readinessTimeoutMs) { break }
             try {
-                $api=Open-RenderCapApi $paths
-                if ($api -and $api.IsVrfusionHmd()) { break }
+                if (!$ColdStartupClock -or ((Get-Process -Name 'vrserver' -ErrorAction SilentlyContinue) -and
+                        (Get-Process -Name 'vrcompositor' -ErrorAction SilentlyContinue))) {
+                    $api=Open-RenderCapApi $paths
+                    if ($api -and $api.IsVrfusionHmd() -and $readinessClock.ElapsedMilliseconds -lt $readinessTimeoutMs) {
+                        $ready=$true; break
+                    }
+                }
             } catch { $lastApiError=$_.Exception.Message }
             if ($api) { $api.Dispose(); $api=$null }
-            Start-Sleep -Milliseconds 100
+            $remaining=$readinessTimeoutMs-$readinessClock.ElapsedMilliseconds
+            if ($remaining -gt 0 -and !(Test-Cancelled)) { Start-Sleep -Milliseconds ([int][Math]::Min(100,$remaining)) }
         }
         Invoke-RenderCapHeartbeat $Heartbeat
         if (Test-Cancelled) { return }
-        if (!$api -or !$api.IsVrfusionHmd()) {
+        if (!$ready -or !$api -or !$api.IsVrfusionHmd()) {
             $detail=if ($lastApiError) { " Last error: $lastApiError" } else { '' }
             throw "Active headset is not verified VRFusion; no global SteamVR render setting changed.$detail"
         }

@@ -1,14 +1,18 @@
 #!/usr/bin/env python3
 """Independent analytic oracle for the actual opt-in synthetic replay entry point."""
 from collections import Counter
+import copy
 from fractions import Fraction
 import importlib.util
 import json
 import math
+import os
 from pathlib import Path
 import subprocess
 import sys
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 ROOT=Path(__file__).resolve().parents[1]
 RUNNER=ROOT/"tools/diagnostics/run_pose_replay.py"
@@ -60,6 +64,169 @@ def expected_shadow():
                     "max_um":round(max(errors)*1000000)},
         "epoch_reset":{"first_missing_is_lost":True,"first_tracked_is_fresh_measured":True},
     }
+
+
+def fixture_report(joint=False):
+    # Legacy report shape, independent of the validator. Metric values here
+    # are illustrative bounded integers, not a second production pose oracle.
+    value = {
+        "schema": 1, "scope": "synthetic_pose_replay", "seed": 2654435769,
+        "sample_ms": 33, "presentation_offset_ms": 16,
+        "stationary": {"samples": 120, "raw_rms_um": 3051, "presented_rms_um": 3868,
+                       "raw_jitter_rms_um": 4218, "presented_jitter_rms_um": 5655},
+        "step_stop": {"peak_overshoot_um": 14540, "settled_after_ms": 214},
+        "leg_dropout": {"held_valid_samples": 7, "expired_samples": 5,
+                        "first_expiry_age_ms": 264, "reacquire_velocity_um_per_s": 0},
+        "orientation": {
+            "stationary": {"samples": 120, "jitter_samples": 119, "raw_rms_mdeg": 305,
+                           "presented_rms_mdeg": 274, "raw_jitter_rms_mdeg": 422,
+                           "presented_jitter_rms_mdeg": 363, "sign_flip_samples": 60,
+                           "sign_max_difference_mdeg": 0},
+            "ramp_stop": {"ramp_samples": 10, "stop_samples": 30, "target_yaw_mdeg": 30000,
+                          "settle_error_mdeg": 100, "settle_delta_mdeg": 100,
+                          "peak_error_mdeg": 1800, "settled_after_ms": 280},
+        },
+    }
+    if joint:
+        value["joint_confidence"] = expected_shadow()
+    return value
+
+
+def report_bytes(value):
+    return json.dumps(value, separators=(",", ":")).encode("ascii") + b"\r\n"
+
+
+class ReplayReportValidation(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        spec = importlib.util.spec_from_file_location("replay_validator", RUNNER)
+        cls.replay = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.replay)
+
+    def reject(self, raw, joint=False):
+        with self.assertRaises(ValueError) as error:
+            self.replay.validate_report(raw, joint_confidence=joint)
+        self.assertNotIn("fixture/private/path", str(error.exception))
+
+    def test_exact_legacy_and_opt_in_bytes(self):
+        for joint in (False, True):
+            doc = fixture_report(joint)
+            # Exact bytes survive whitespace and LF/CRLF differences. Null
+            # settle time means the finite trace did not settle, not invalid.
+            doc["step_stop"]["settled_after_ms"] = None
+            doc["orientation"]["ramp_stop"]["settled_after_ms"] = None
+            raw = b" \t" + report_bytes(doc)
+            self.assertIs(self.replay.validate_report(raw, joint_confidence=joint), raw)
+            self.reject(raw, not joint)
+        with self.assertRaises(ValueError):
+            self.replay.validate_report(report_bytes(fixture_report()), joint_confidence=1)
+
+    def test_reject_duplicate_noninteger_and_malformed_json(self):
+        raw = report_bytes(fixture_report())
+        for fake in (b"", b"[]", b"null", b"{\xff}", b"[" * 2000,
+                     b'{"scope":"synthetic_pose_replay"}',
+                     raw.replace(b'"schema":1', b'"schema":2,"schema":1'),
+                     raw.replace(b'"samples":120', b'"samples":0,"samples":120', 1),
+                     raw.replace(b'"samples":120', b'"samples":0,"samp\\u006ces":120', 1),
+                     *(raw.replace(b'"raw_rms_um":3051', b'"raw_rms_um":'+number)
+                       for number in (b"1e999", b"-1e999", b"1.0", b"NaN", b"Infinity", b"-Infinity"))):
+            with self.subTest(case=fake[:80]):
+                self.reject(fake)
+
+    def test_size_bound_exact_and_over(self):
+        raw = report_bytes(fixture_report())
+        edge = raw + b" " * (self.replay.MAX_REPORT_BYTES - len(raw))
+        self.assertIs(self.replay.validate_report(edge), edge)
+        self.reject(edge + b" ")
+        self.reject(bytearray(raw))
+
+    def test_no_unknown_fields_or_missing_metrics_at_any_object_depth(self):
+        # Walk independent fixtures, not the whitelist declaration itself.
+        def all_objects(obj, path=()):
+            if isinstance(obj, dict):
+                yield path
+                for key, value in obj.items():
+                    yield from all_objects(value, path+(key,))
+            elif isinstance(obj, list):
+                for index, value in enumerate(obj):
+                    yield from all_objects(value, path+(index,))
+        for joint in (False, True):
+            doc = fixture_report(joint)
+            for path in all_objects(doc):
+                changed = copy.deepcopy(doc)
+                target = changed
+                for key in path:
+                    target = target[key]
+                with self.subTest(path=path):
+                    target["extra"] = "fixture/private/path"
+                    self.reject(report_bytes(changed), joint)
+                    del target["extra"]
+                    del target[next(iter(target))]
+                    self.reject(report_bytes(changed), joint)
+
+    def test_reject_contradictory_types_values_and_provenance(self):
+        cases = (
+            (("schema",), True), (("schema",), 2), (("seed",), 7),
+            (("stationary","raw_rms_um"), True), (("stationary","raw_rms_um"), -1),
+            (("stationary","raw_rms_um"), 1_000_000_001),
+            (("orientation","stationary","raw_rms_mdeg"), 180001),
+            (("step_stop","settled_after_ms"), 17),
+            (("leg_dropout","held_valid_samples"), 8), (("leg_dropout","first_expiry_age_ms"), 297),
+            (("joint_confidence","runtime_wired"), True),
+            (("joint_confidence","provenance_verified"), True),
+            (("joint_confidence","pose_positions_overwritten"), True),
+            (("joint_confidence","heuristic_state_only"), False),
+            (("joint_confidence","bone_ratio_evidence"), "measured"),
+            (("joint_confidence","samples",0,"fresh"), 1),
+            (("joint_confidence","samples",0,"bone_ratio_verified"), True),
+            (("joint_confidence","samples",0,"input"), "fixture/private/path"),
+            (("joint_confidence","samples",0,"epoch"), 2),
+            (("joint_confidence","samples",1,"t_ms"), 0),
+            (("joint_confidence","samples",19,"residual_um"), 0),
+            (("joint_confidence","samples",3,"fresh"), True),
+            (("joint_confidence","samples",3,"synthetic"), False),
+            (("joint_confidence","state_counts","lost"), 0),
+            (("joint_confidence","residual","max_um"), 1),
+            (("joint_confidence","residual","valid_samples"), 1),
+            (("joint_confidence","dropout","first_loss_age_ms"), None),
+            (("joint_confidence","epoch_reset","first_missing_is_lost"), False),
+        )
+        for path, replacement in cases:
+            doc = fixture_report(True)
+            target = doc
+            for key in path[:-1]:
+                target = target[key]
+            target[path[-1]] = replacement
+            with self.subTest(path=path, replacement=replacement):
+                self.reject(report_bytes(doc), True)
+        doc = fixture_report(True)
+        doc["joint_confidence"]["samples"].append(doc["joint_confidence"]["samples"][0])
+        self.reject(report_bytes(doc), True)
+
+    def test_actual_runner_rejects_repeated_invalid_report_and_compiler_switch_injection(self):
+        raw = report_bytes(fixture_report())
+        fake = b'{"scope":"synthetic_pose_replay","metric":1e999,"report_path":"fixture/private/path"}'
+        cases = ((raw, raw, None), (fake, fake, ValueError), (raw, raw+b" ", RuntimeError))
+        for a,b,expected_error in cases:
+            results = [SimpleNamespace(returncode=0, stdout=b"", stderr=b""),
+                       SimpleNamespace(stdout=a), SimpleNamespace(stdout=b)]
+            environment = {"CL":"/w", "_CL_":"/DTEST", "LINK":"bad", "_LINK_":"bad",
+                           "INCLUDE":"compiler-include", "LIB":"compiler-lib", "PATH":"compiler-path"}
+            with patch.dict(os.environ, environment), patch.object(self.replay.subprocess, "run", side_effect=results) as run:
+                if expected_error is None:
+                    self.assertIs(self.replay.run_replay("cl.exe"), raw)
+                else:
+                    with self.assertRaises(expected_error):
+                        self.replay.run_replay("cl.exe")
+                self.assertEqual(len(run.call_args_list), 3)
+                for call in run.call_args_list:
+                    env = call.kwargs["env"]
+                    # Check only known injected switches and toolchain values;
+                    # never echo the developer's ambient environment on failure.
+                    self.assertFalse(any(key.upper() in {"CL", "_CL_", "LINK", "_LINK_"} for key in env))
+                    for key in ("INCLUDE", "LIB", "PATH"):
+                        self.assertEqual(env.get(key), environment[key])
+                self.assertIn("/WX", run.call_args_list[0].args[0])
 
 
 class JointConfidenceReplayTest(unittest.TestCase):

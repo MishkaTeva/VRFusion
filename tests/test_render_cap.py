@@ -277,6 +277,85 @@ catch [System.OperationCanceledException] { $failed=$true }
 if(!$failed){throw 'render startup swallowed ownership loss'}
 """)
 
+    def test_cold_launch_one_deadline_keeps_owned_lease_and_exact_hmd_gate(self):
+        # Virtual monotonic elapsed time makes delayed process/HMD startup and
+        # every terminal path deterministic. No registered OpenVR, process,
+        # shared mutex, watchdog, settings file or hardware is touched.
+        self.run_ps(r"""
+. (Join-Path $env:VRF_TEST_ROOT 'SteamVR_Render_Cap.ps1')
+function Get-RenderCapPaths { return @{Config='fixture';Journal='fixture'} }
+function Recover-RenderCapLease { param($paths,[scriptblock]$Heartbeat) Invoke-RenderCapHeartbeat $Heartbeat }
+function Read-RenderCapJournal { return }
+function Enter-RenderCapMutex([scriptblock]$Heartbeat) {
+    Invoke-RenderCapHeartbeat $Heartbeat
+    return [Threading.Mutex]::new($true)
+}
+function Write-RenderCapJournal { throw 'Unexpected journal write' }
+function Start-RenderCapWatchdog { throw 'Unexpected watchdog launch' }
+function Get-Process { param($Name,$ErrorAction)
+    if(($Name -ceq 'vrserver' -and $script:clock.ElapsedMilliseconds -ge $script:case.Server) -or
+       ($Name -ceq 'vrcompositor' -and $script:clock.ElapsedMilliseconds -ge $script:case.Compositor)) { return 'fixture process' }
+}
+function Start-Sleep { param([int]$Milliseconds)
+    if($Milliseconds -lt 1 -or $Milliseconds -gt 100){throw 'Unbounded readiness sleep'}
+    $script:clock.ElapsedMilliseconds+=$Milliseconds
+}
+function Test-Cancelled { return $script:clock.ElapsedMilliseconds -ge $script:case.Cancel }
+function Open-RenderCapApi {
+    $script:opens++
+    if($script:firstOpen -eq -1){$script:firstOpen=$script:clock.ElapsedMilliseconds}
+    if($script:clock.ElapsedMilliseconds -lt [Math]::Max($script:case.Server,$script:case.Compositor)) { $script:earlyOpens++ }
+    if($script:case.LateOpen -and $script:clock.ElapsedMilliseconds -ge 44900){$script:clock.ElapsedMilliseconds+=200}
+    $api=[pscustomobject]@{}
+    $api | Add-Member ScriptMethod IsVrfusionHmd { return $script:clock.ElapsedMilliseconds -ge $script:case.Headset }
+    $api | Add-Member ScriptMethod GetCap { $script:capReads++; return 800 }
+    $api | Add-Member ScriptMethod SetCap { throw 'Unexpected cap mutation' }
+    $api | Add-Member ScriptMethod GetRecommendedSize { return @(800,800) }
+    $api | Add-Member ScriptMethod Dispose { $script:disposes++ }
+    return $api
+}
+foreach($case in @(
+    @{Name='slow-success';Initial=0;Server=6500;Compositor=8000;Headset=16000;Cancel=99999;Lose=99999;Outcome='ready'},
+    @{Name='no-process';Initial=13000;Server=99999;Compositor=99999;Headset=99999;Cancel=99999;Lose=99999;Outcome='timeout'},
+    @{Name='wrong-headset';Initial=0;Server=100;Compositor=200;Headset=99999;Cancel=99999;Lose=99999;Outcome='timeout'},
+    @{Name='cancel';Initial=0;Server=7000;Compositor=8000;Headset=99999;Cancel=9200;Lose=99999;Outcome='cancel'},
+    @{Name='ownership-lost';Initial=0;Server=7000;Compositor=9000;Headset=12000;Cancel=99999;Lose=8000;Outcome='lost'},
+    @{Name='late-api';Initial=44900;Server=0;Compositor=0;Headset=44900;Cancel=99999;Lose=99999;LateOpen=$true;Outcome='timeout'}
+)) {
+    $script:case=$case
+    $script:clock=@{ElapsedMilliseconds=[long]$case.Initial}
+    $script:opens=0;$script:firstOpen=-1;$script:earlyOpens=0;$script:disposes=0;$script:capReads=0
+    $script:beats=0;$script:lastBeat=-1;$script:maxGap=0;$lease=$null;$errorText=''
+    try {
+        $lease=Start-VrfusionRenderCapLease 900 -ColdStartupClock $script:clock -Heartbeat {
+            $now=$script:clock.ElapsedMilliseconds
+            if($script:lastBeat -ge 0){$script:maxGap=[Math]::Max($script:maxGap,$now-$script:lastBeat)}
+            $script:lastBeat=$now;$script:beats++
+            if($now -ge $script:case.Lose){throw [System.OperationCanceledException]::new('synthetic ownership lost')}
+        }
+    } catch { $errorText=$_.Exception.Message }
+    $name=$case.Name
+    if($script:earlyOpens){throw "$name opened API before both processes"}
+    if($case.Outcome -ceq 'ready') {
+        if($errorText -or !$lease -or $lease.Cap -ne 800 -or $script:capReads -ne 1 -or
+           $script:clock.ElapsedMilliseconds -ne 16000 -or $script:firstOpen -ne 8000 -or $script:beats -lt 161 -or $script:maxGap -gt 100){throw "$name failed delayed exact readiness: $errorText"}
+        Stop-VrfusionRenderCapLease $lease
+    } else {
+        if($lease -or $script:capReads){throw "$name reached the cap before verified readiness"}
+        if($case.Outcome -ceq 'timeout') {
+            if($errorText -notlike 'Active headset is not verified VRFusion*'){throw "$name did not time out closed: $errorText"}
+            $end=if($case.LateOpen){45100}else{45000}
+            if($script:clock.ElapsedMilliseconds -ne $end){throw "$name did not honor the original deadline"}
+        } elseif($case.Outcome -ceq 'cancel') {
+            if($errorText -or $script:clock.ElapsedMilliseconds -ne 9200){throw "$name did not stop cooperatively: $errorText"}
+        } elseif($case.Outcome -ceq 'lost') {
+            if($errorText -cne 'synthetic ownership lost' -or $script:clock.ElapsedMilliseconds -ne 8000){throw "$name swallowed ownership loss: $errorText"}
+        }
+    }
+    if($script:opens -ne $script:disposes){throw "$name leaked an unowned/retired API"}
+}
+""")
+
     def test_plan_and_restore_preserve_other_settings_and_user_change(self):
         with tempfile.TemporaryDirectory(prefix="vrfusion render lease fixture ") as directory:
             env={**os.environ,"VRF_TEST_ROOT":str(ROOT),"VRF_TEST_TEMP":directory}

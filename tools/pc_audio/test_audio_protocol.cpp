@@ -559,9 +559,118 @@ static void test_render_owner_admission(){
     catch(const std::runtime_error&){threw=true;}
     CHECK(threw&&releases==before+1&&!silent&&q.empty());
 }
+static void test_capture_owner_admission(){
+    using Clock=std::chrono::steady_clock;using Ms=std::chrono::milliseconds;
+    const auto t=Clock::time_point{};
+    std::array<uint8_t,stereo_frame_bytes*(max_frames+2)> pcm{};
+    pcm.fill(0x47);
+    // All four observation boundaries can retire or expire independently.
+    // Native acquire/release and the evidence callback are the production seam.
+    for(bool expired:{false,true})for(unsigned stopAt=0;stopAt<4;++stopAt){
+        Queue q;q.push(Bytes(2*4,0xab),t);
+        unsigned polls=0,probes=0,acquired=0,released=0,observed=0;
+        const auto current=[&]()->std::optional<Clock::time_point>{
+            if(polls++>=stopAt){if(expired)throw std::runtime_error("phone audio status timeout");return std::nullopt;}
+            return t+Ms(1);
+        };
+        bool done=true,threw=false;
+        try{done=capture_current_packets(q,current,[&](){++probes;return 3u;},[&](){++acquired;return NativeCapturePacket{pcm.data(),3};},
+            [&](size_t n){CHECK(n==3);++released;},[&](size_t){++observed;});}
+        catch(const std::runtime_error&){threw=true;}
+        CHECK(threw==expired&&(expired||!done)&&q.empty()&&observed==0);
+        CHECK(probes==(stopAt>=1?1u:0u)&&acquired==(stopAt>=2?1u:0u)&&released==acquired);
+        check_ledger(q,stopAt==3?5:2,0,0,stopAt==3?5:2,0);
+    }
+    // Regressing times at any post-probe boundary fail closed, and no new
+    // acquisition follows a failed probe-time observation.
+    for(unsigned badAt=1;badAt<4;++badAt){
+        Queue q;q.push(Bytes(4,1),t);
+        unsigned polls=0,got=0,released=0,observed=0;
+        const auto current=[&]()->std::optional<Clock::time_point>{return t+Ms(polls++>=badAt?0:1);};
+        bool threw=false;
+        try{(void)capture_current_packets(q,current,[](){return 1u;},[&](){++got;return NativeCapturePacket{pcm.data(),1};},
+            [&](size_t n){CHECK(n==1);++released;},[&](size_t){++observed;});}
+        catch(const std::runtime_error& e){threw=std::string(e.what())=="audio capture clock regressed";}
+        CHECK(threw&&q.empty()&&got==(badAt>=2?1u:0u)&&released==got&&!observed);
+    }
+    // A native call cannot reset the original local-age budget. Exact 80ms
+    // across acquisition or release prohibits this packet from reaching TX.
+    for(bool delayRelease:{false,true})for(unsigned ms:{79u,80u,81u}){
+        Queue q;q.push(Bytes(1*4,0xab),t);
+        auto now=t;unsigned probes=0,got=0,done=0,observed=0;
+        const auto current=[&]()->std::optional<Clock::time_point>{return now;};
+        CHECK(capture_current_packets(q,current,[&](){return probes++?0u:2u;},[&](){
+            ++got;if(!delayRelease)now+=Ms(ms);return NativeCapturePacket{pcm.data(),2};
+        },[&](size_t n){CHECK(n==2);++done;if(delayRelease)now+=Ms(ms);},[&](size_t n){CHECK(n==2);++observed;}));
+        CHECK(got==1&&done==1&&observed==1&&probes==2);
+        const auto ledger=q.frame_ledger();
+        if(ms==79){CHECK(q.pending_frames()==3&&ledger.accepted==3&&ledger.expired==0);CHECK(q.front()->queued==t);}
+        else{
+            CHECK(q.empty()&&ledger.exact);
+            // An unadmitted native return is never counted in accepted/expired;
+            // a release-delayed admitted packet expires like ordinary backlog.
+            CHECK(ledger.accepted==(delayRelease?3U:1U)&&ledger.expired==ledger.accepted);
+        }
+    }
+    // Probe itself can take the owner past its exact STATUS deadline. It must
+    // not borrow a buffer even when GetNextPacketSize reported available data.
+    {
+        Queue q;q.push(Bytes(4,1),t);auto now=t+Ms(2499);unsigned gets=0,releases=0;
+        const auto current=[&]()->std::optional<Clock::time_point>{if(!status_fresh(t,now))throw std::runtime_error("phone STATUS expired");return now;};
+        bool threw=false;
+        try{(void)capture_current_packets(q,current,[&](){now+=Ms(1);return 1u;},[&](){++gets;return NativeCapturePacket{pcm.data(),1};},
+            [&](size_t){++releases;},[](size_t){CHECK(false);});}catch(const std::runtime_error&){threw=true;}
+        CHECK(threw&&!gets&&!releases&&q.empty());
+    }
+    // Native failures never retry release. Acquiring invalid data still owes
+    // the original frame count to the release API exactly once.
+    for(unsigned failure=0;failure<6;++failure){
+        Queue q;q.push(Bytes(4,1),t);unsigned releases=0,observations=0,gets=0;
+        const auto current=[&]()->std::optional<Clock::time_point>{return t;};
+        bool threw=false;
+        try{(void)capture_current_packets(q,current,[&](){if(failure==0)throw std::runtime_error("probe error");return 1u;},[&](){
+            ++gets;if(failure==1)throw std::runtime_error("acquire error");
+            if(failure==2)return NativeCapturePacket{nullptr,1};
+            return NativeCapturePacket{pcm.data(),failure==3?sample_rate+1u:1u};
+        },[&](size_t n){++releases;CHECK(n==(failure==3?sample_rate+1u:1u));if(failure==4)throw std::runtime_error("release error");},
+        [&](size_t){++observations;throw std::runtime_error("observation error");});}
+        catch(const std::runtime_error&){threw=true;}
+        CHECK(threw&&q.empty()&&gets==(failure?1u:0u)&&releases==(failure>=2?1u:0u)&&observations==(failure==5?1u:0u));
+    }
+    // Bounded pump handles one original native packet split into multiple
+    // queue entries, plus packet-limit and native SILENT flags. No new heap
+    // allocation and no access through a null silent-data pointer.
+    {
+        Queue q;unsigned probes=0,got=0,released=0,observed=0;
+        const auto current=[&]()->std::optional<Clock::time_point>{return t;};
+        allocation_probe::calls=0;allocation_probe::enabled=true;
+        const bool ok=capture_current_packets(q,current,[&](){++probes;return 481u;},[&](){++got;return NativeCapturePacket{nullptr,481,true};},
+            [&](size_t n){CHECK(n==481);++released;},[&](size_t n){CHECK(n==481);++observed;});
+        allocation_probe::enabled=false;
+        CHECK(ok&&probes==capture_packet_budget&&got==probes&&released==got&&observed==got&&allocation_probe::calls==0);
+        const auto ledger=q.frame_ledger();
+        CHECK(ledger.accepted==capture_packet_budget*481&&ledger.exact&&ledger.overflow==ledger.accepted-ledger.depth&&ledger.depth<=queue_frames);
+        const auto zero=q.pop();CHECK(!zero.empty()&&std::all_of(zero.begin(),zero.end(),[](uint8_t b){return b==0;}));
+    }
+    // The discontinuity drops only uncommitted queue data. A prior partial
+    // TCP write owns its exact bytes and sequence, independent of the pump.
+    {
+        Queue q;q.push(Bytes(4,0xcc),t);q.push(Bytes(4,0xaa),t);Sequence seq;
+        const auto current=[&]()->std::optional<Clock::time_point>{return t;};
+        auto pending=write_first_playback(q,seq,current,[](Clock::time_point){return false;},[](const uint8_t*,size_t){return size_t{3};});
+        CHECK(pending.state==FirstPlaybackWrite::State::Partial&&seq.next()==1);
+        const Bytes wire(pending.wire.begin(),pending.wire.end());unsigned n=0;
+        CHECK(capture_current_packets(q,current,[&](){return n++?0u:482u;},[&](){return NativeCapturePacket{pcm.data(),482,false,true};},
+            [](size_t original){CHECK(original==482);},[](size_t original){CHECK(original==482);}));
+        CHECK(q.pending_frames()==482&&q.frame_ledger().cleared==1&&seq.next()==1);
+        CHECK(Bytes(pending.wire.begin(),pending.wire.end())==wire&&pending.sent==3&&wire.back()==0xcc);
+        auto first=q.pop(),last=q.pop();CHECK(first.size()==480*4&&last.size()==2*4&&first.front()==0x47&&last.back()==0x47&&q.empty());
+        check_ledger(q,484,483,0,1,0);
+    }
+}
 int main(){
     if(!test_wire_completion())return 1;
-    test_render_owner_admission();
+    test_render_owner_admission();test_capture_owner_admission();
     test_status_freshness();test_local_queue_age();test_playback_first_byte_admission();
     test_frame_ledger();
     test_queue_model();

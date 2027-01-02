@@ -1,4 +1,4 @@
-// CPU only: production CLI, encode/validate, bounded send loop and transition.
+// CPU only: production CLI, encode/validate, bounded send loop, CBR and GOP recovery.
 // No NVENC DLL, D3D device, shared producer, socket, sleep or remote receiver.
 #define wmain unused_consumer_wmain
 #include "consumer.cpp"
@@ -42,6 +42,32 @@ void checkCli() {
     auto a = arguments({key,L"10"});
     a.downscale.request.explicitOptIn = true;
     assert(!PressureAllowed(a));
+
+    using vrfusion_native::gop::Mode;
+    const auto* g = L"--experimental-gop-recovery";
+    assert(arguments({}).gopMode == Mode::Off);
+    assert(arguments({g,L"baseline"}).gopMode == Mode::Baseline);
+    assert(arguments({g,L"long"}).gopMode == Mode::Long);
+    reject({g,L"off"});
+    reject({g,L"infinite"});
+    reject({g,L"baseline",g,L"long"});
+    reject({g,L"long",key,L"12"});
+    reject({key,L"12",g,L"baseline"});
+    reject({g,L"long",L"--bitrate",L"0"});
+    reject({g,L"baseline",L"--fps",L"29.99"});
+    for (auto hdr : {L"sdr10",L"hdr10",L"hdr10plus",L"hlg",L"dovi_p81"})
+        reject({g,L"long",L"--hdr",hdr});
+    reject({g,L"long",L"--fps",L"60",L"--experimental-sdr-contrast-percent",L"10"});
+    reject({g,L"baseline",L"--fps",L"60",L"--codec",L"h264",L"--experimental-center-qp",L"1"});
+    for (auto option : {L"--h2-selected-preview-eye",L"--test-reconfigure-bitrate",L"--test-downscale-eye"})
+        reject({g,L"long",L"--host",L"127.0.0.1",L"--seconds",L"5",L"--fps",L"60",
+                option,std::wstring_view(option)==L"--test-reconfigure-bitrate" ? L"20" : L"720"});
+    auto b = arguments({g,L"long"});
+    b.downscale.request.explicitOptIn = true;
+    assert(!GopAllowed(b));
+    b.downscale.request.explicitOptIn = false;
+    b.l4Producer.pid = 1;
+    assert(!GopAllowed(b));
 }
 
 struct FakeKey final : IDXGIKeyedMutex {
@@ -60,7 +86,7 @@ struct FakeKey final : IDXGIKeyedMutex {
 
 enum class Fault { None, NoSupport, QueryFailed, MissingApi, ReconfigureFailed, LostClaim,
                    NewEpoch, Stale, NoIdr, NoHeaders, Partial, FinalTimeout, FinalEpoch, FinalOwner,
-                   LateDriver, LateConfirmation };
+                   LateDriver, LateConfirmation, StaleSource, PostEpoch, PostOwner };
 struct Fixture {
     FakeKey key;
     State state{};
@@ -75,8 +101,12 @@ struct Fixture {
     std::ostringstream log;
     std::streambuf* previous = nullptr;
 
-    explicit Fixture(bool h264 = false, Fault issue = Fault::None, bool enabled = true)
-        : c(arguments({L"--fps", L"60", L"--codec", h264 ? L"h264" : L"hevc"})), avc(h264), fault(issue) {
+    explicit Fixture(bool h264 = false, Fault issue = Fault::None, bool enabled = true,
+                     const wchar_t* gopMode = nullptr)
+        : c(gopMode ? arguments({L"--fps",L"60",L"--codec",h264 ? L"h264" : L"hevc",
+                                 L"--experimental-gop-recovery",gopMode})
+                    : arguments({L"--fps",L"60",L"--codec",h264 ? L"h264" : L"hevc"})),
+          avc(h264), fault(issue) {
         if (enabled) c.a.pressureBitrate = 12;
         state.width = kWidth; state.height = kHeight; state.format = kFormat;
         state.generation = c.gen = 7; state.producerPid = c.producer = 3;
@@ -107,7 +137,11 @@ struct Fixture {
         NV_ENC_CONFIG cfg{};
         cfg.version = NV_ENC_CONFIG_VER;
         cfg.profileGUID = avc ? NV_ENC_H264_PROFILE_HIGH_GUID : NV_ENC_HEVC_PROFILE_MAIN_GUID;
-        cfg.gopLength = 15; cfg.frameIntervalP = 1;
+        c.configureGop(cfg);
+        const unsigned expected = c.a.gopMode == vrfusion_native::gop::Mode::Long ? 60u : 15u;
+        assert(cfg.gopLength == expected && cfg.frameIntervalP == 1);
+        assert((avc ? cfg.encodeCodecConfig.h264Config.idrPeriod :
+                      cfg.encodeCodecConfig.hevcConfig.idrPeriod) == expected);
         cfg.rcParams.rateControlMode = NV_ENC_PARAMS_RC_CBR;
         cfg.rcParams.averageBitRate = cfg.rcParams.maxBitRate = 50000000;
         cfg.rcParams.vbvBufferSize = cfg.rcParams.vbvInitialDelay = 1666667;
@@ -195,6 +229,7 @@ struct Fixture {
         Store64(&state.producerHeartbeatMs,static_cast<LONG64>(GetTickCount64()));
         auto& sl = c.slots[0];
         sl.seq = c.lastSeq + 1; sl.epoch = c.epoch; sl.held = true; sl.qpc = ticks();
+        if (fault == Fault::StaleSource) sl.qpc -= c.qpf.QuadPart/2;
         const auto start = now;
         const bool result = c.encodeAndSend(sl,[&](const char* data,size_t n,LONG64 epoch,LONG64 qpc,
                                                    vrfusion_native::pressure::WriteSample* sample) {
@@ -210,8 +245,11 @@ struct Fixture {
                 return calls == 1 ? 1 : count;
             };
             const auto option = [](SOCKET,int,int,const char*,int) { return 0; };
-            return c.sendTcp(data,n,epoch,qpc,[&] { return now; },write,option,sample);
-        });
+            const bool sent = c.sendTcp(data,n,epoch,qpc,[&] { return now; },write,option,sample);
+            if (fault == Fault::PostEpoch) Store64(&state.epoch,4);
+            if (fault == Fault::PostOwner) Store32(&state.consumerPid,0);
+            return sent;
+        },[&] { return now; });
         now = start + std::chrono::milliseconds(40);
         return result;
     }
@@ -331,6 +369,99 @@ void checkRefusals() {
         assert(f.changes == 1 && !f.confirmed() && f.c.a.bitrate == 50);
     }
 }
+void checkGapBoundary() {
+    unsigned mismatches = 0;
+    for (bool avc : {true,false}) {
+        for (auto mode : {L"baseline",L"long",L""}) {
+            for (int gap : {499,500,501}) {
+                Fixture f(avc,Fault::None,false,*mode ? mode : nullptr);
+                f.prepare();
+                assert(f.frame(40) && f.idr);
+                f.now += std::chrono::milliseconds(gap);
+                assert(f.frame(40));
+                const bool expected = *mode && gap >= 500;
+                if (f.idr != expected) {
+                    ++mismatches;
+                    std::cerr << "gap_ms=" << gap << " expected_forced=" << expected
+                              << " actual=" << f.idr << '\n';
+                }
+                assert(f.frame(40) && !f.idr);
+                f.c.reportGop();
+                const auto logged = f.log.str();
+                if (*mode) {
+                    assert(logged.find("GPU_NATIVE_GOP_V1 mode=") == 0);
+                    assert(logged.find(expected ? " n=3 nvenc_idr=2 idle_idr=1 " :
+                                                  " n=3 nvenc_idr=1 idle_idr=0 ") != std::string::npos);
+                    assert(logged.find(" local_age_n=3 ") != std::string::npos);
+                    assert(logged.find(" END_GOP\n") != std::string::npos);
+                    f.c.reportGop();
+                    assert(f.log.str() == logged);
+                } else assert(logged.empty() && !f.c.gop);
+            }
+        }
+    }
+    if (mismatches) throw std::runtime_error(std::to_string(mismatches) + " GOP boundary mismatches");
+}
+
+void checkGopRecovery(bool avc) {
+    Fixture f(avc,Fault::None,false,L"long");
+    f.prepare();
+    assert(f.frame(40) && f.idr);
+    f.now += std::chrono::milliseconds(500);
+    f.fault = Fault::StaleSource;
+    assert(!f.frame() && f.forced == 1 && f.writes == 2);
+    f.fault = Fault::Stale;
+    assert(!f.frame() && f.forced == 2 && f.writes == 2 && f.c.epochs.NeedsIdr(2));
+    f.fault = Fault::None;
+    assert(f.frame(40) && f.idr);
+    assert(f.frame(40) && !f.idr);
+    f.now += std::chrono::milliseconds(501);
+    assert(f.frame(40) && f.idr);
+    auto window = f.c.gop->Take(7,2);
+    assert(window && window->count == 4 && window->idleIdrs == 2 && window->encoderIdrs == 3);
+    assert(!f.queries && !f.changes);
+
+    f.c.epoch = 3; Store64(&f.state.epoch,3);
+    assert(f.frame(40) && f.idr); // first black still needs ordinary epoch IDR
+    f.now += std::chrono::milliseconds(501);
+    assert(f.frame(40) && !f.idr);
+    f.c.reportGop();
+    assert(f.log.str().empty() && !f.c.gop->Take(7,3));
+    f.c.epoch = 4; Store64(&f.state.epoch,4);
+    assert(f.frame(40) && f.idr);
+    window = f.c.gop->Take(7,4);
+    assert(window && window->count == 1 && !window->idleIdrs && window->encoderIdrs == 1);
+    // A discarded reference in the same scene still forces resync below 500 ms.
+    f.fault = Fault::Stale;
+    assert(!f.frame() && !f.idr);
+    f.fault = Fault::None;
+    assert(f.frame(40) && f.idr);
+    window = f.c.gop->Take(7,4);
+    assert(window && window->count == 2 && !window->idleIdrs);
+}
+
+void checkGopFaults(bool avc) {
+    for (auto fault : {Fault::NoIdr, Fault::NoHeaders, Fault::Partial, Fault::FinalTimeout,
+                       Fault::FinalEpoch, Fault::FinalOwner, Fault::PostEpoch, Fault::PostOwner}) {
+        Fixture f(avc,Fault::None,false,L"baseline");
+        f.prepare();
+        assert(f.frame(40) && f.c.gop->Take(7,2));
+        f.now += std::chrono::milliseconds(500);
+        f.fault = fault;
+        if (fault == Fault::NoIdr || fault == Fault::NoHeaders) {
+            mustFail([&] { f.frame(); },"missing epoch parameter sets/IDR");
+            assert(f.writes == 2);
+        } else if (fault == Fault::FinalEpoch || fault == Fault::PostEpoch) {
+            assert(!f.frame() && f.c.epochs.NeedsIdr(2));
+        } else if (fault == Fault::FinalOwner || fault == Fault::PostOwner) {
+            mustFail([&] { f.frame(); },"producer generation");
+        } else {
+            mustFail([&] { f.frame(); },"TCP send failed/timeout");
+            assert(f.writes == 4); // no retry of the failed partial AU
+        }
+        assert(f.forced == 2 && f.c.sent == 1 && !f.c.gop->Take(7,2));
+    }
+}
 } // namespace
 
 int main() try {
@@ -339,7 +470,13 @@ int main() try {
     checkIdr(false);
     checkIdr(true);
     checkRefusals();
-    std::cout << "Pressure bitrate native CLI, H264/HEVC, one-shot IDR, ownership and failure paths PASS\n";
+    checkGapBoundary();
+    for (bool avc : {true,false}) {
+        checkGopRecovery(avc);
+        checkGopFaults(avc);
+    }
+    std::cout << "Pressure bitrate native CLI, H264/HEVC, one-shot IDR, ownership and failure paths PASS\n"
+              << "GOP 499/500/501 ms, headers, stale recovery, epochs and partial writes PASS\n";
 } catch (const std::exception& e) {
     std::cerr << "Pressure fixture failed: " << e.what() << '\n';
     return 1;

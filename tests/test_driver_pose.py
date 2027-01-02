@@ -88,6 +88,8 @@ fixture = r'''
 #include "kinect_smoothing.h"
 #include "kinect_body_selection.h"
 #include "pose_math.h"
+#include "fbt_leg_kinematics.h"
+#include "torso_confidence_guard.h"
 #include "throw_velocity_history.h"
 static std::atomic<bool> g_optInThrowVelocity{false};
 #include "input_publish_retry.h"
@@ -2017,6 +2019,7 @@ static void testPhoneActivityAndHeadTranslation() {
     publish(true, 2.0f, 1.7f, 0.5f);
     assert(heldX == 2.0f);
 }
+static std::atomic<uint64_t> g_torsoLossEpoch{1};
 struct FixtureTrackerUpdates {
     using DriverPose_t = vr::DriverPose_t;
     size_t m_fbtIndex=6;
@@ -2031,6 +2034,11 @@ struct FixtureTrackerUpdates {
     uint64_t m_lastPoseReceipt=0;
     uint64_t m_nonLegLastAccepted=0;
     bool m_nonLegHolding=false;
+    uint64_t m_guardedLastMeasuredMs=0;
+    uint64_t m_guardedLossEpoch=0;
+    bool m_guardedTorsoActive=false;
+    bool m_guardedTorsoHold=false;
+    bool m_guardedLost=false;
 ''' + tracker_pose + tracker_updates + r'''
 };
 struct FixtureBaseStation {
@@ -3007,6 +3015,132 @@ static void testPadGripReleaseEdges() {
     fixtureTickMs = savedTick;
     testInput = savedInput;
 }
+static void testGuardedTorsoPublicationProvenance() {
+    const auto at=[](uint64_t t){fixtureTickMs=t;FixtureClock::value=FixtureClock::time_point{}+std::chrono::milliseconds(t);};
+    const vr::HmdQuaternion_t id{1,0,0,0};
+    struct Pub { vr::DriverPose_t p; vrfusion::FbtOutputFlags fl; char code; };
+    auto pub=[](FixtureTrackerUpdates& tr){
+        vrfusion::FbtOutputFlags fl{};
+        auto p=tr.PoseForPublication(&fl);
+        const char code=vrfusion::FbtSubmissionCode(p.deviceIsConnected,p.poseIsValid,p.result==TrackingResult_Running_OK,fl);
+        return Pub{p,fl,code};
+    };
+    FixtureTrackerUpdates w;
+    w.m_fbtIndex=0; w.m_legSeated=nullptr;
+    // Measured receipt establishes true measurement clock and publishes V.
+    at(30000);
+    w.UpdateGuardedTorso(30000,0.0f,0.9f,2.0f,id,vrfusion_fbt::JointState::Measured,true,false);
+    {
+        const auto r=pub(w);
+        assert(r.p.poseIsValid && !r.fl.held && r.code=='V' && w.m_nonLegLastAccepted==30000 && w.m_guardedLastMeasuredMs==30000);
+    }
+    // Held and Reacquiring never refresh true measured clock, zero velocity, and publish H (NOT V!).
+    at(30033);
+    const vr::HmdQuaternion_t rejectedRotation{0,0,1,0};
+    w.UpdateGuardedTorso(30033,4.0f,0.9f,2.0f,rejectedRotation,vrfusion_fbt::JointState::Held,false,true);
+    {
+        const auto r=pub(w);
+        assert(r.p.poseIsValid && r.fl.held && r.code=='H' && r.p.vecVelocity[0]==0 && w.m_nonLegLastAccepted==30000 && w.m_guardedLastMeasuredMs==30000);
+        // Bad ratio/occlusion does not change the held orientation or actual pose.
+        assert(near(r.p.qRotation.w,1)&&near(r.p.qRotation.y,0)&&near(r.p.vecPosition[0],0));
+    }
+    at(30066);
+    w.UpdateGuardedTorso(30066,0.05f,0.9f,2.0f,id,vrfusion_fbt::JointState::Reacquiring,false,true);
+    {
+        const auto r=pub(w);
+        assert(r.p.poseIsValid && r.fl.held && r.code=='H' && r.p.vecVelocity[0]==0 && w.m_nonLegLastAccepted==30000 && w.m_guardedLastMeasuredMs==30000);
+    }
+    // Exact 350ms boundary from true measured 30000 stays H; 351ms expires (never V/H).
+    at(30350);
+    {
+        const auto r=pub(w);
+        assert(r.p.poseIsValid && r.fl.held && r.code=='H' && r.p.vecVelocity[0]==0);
+    }
+    at(30351);
+    {
+        const auto r=pub(w);
+        assert(!r.p.poseIsValid && !r.fl.held && r.p.result==TrackingResult_Running_OutOfRange && r.code!='V' && r.code!='H' && r.p.vecVelocity[0]==0);
+    }
+    // Synthetic Reacquiring after expiry stays invalid (no fake clock revival).
+    at(30384);
+    w.UpdateGuardedTorso(30384,0.08f,0.9f,2.0f,id,vrfusion_fbt::JointState::Reacquiring,false,true);
+    {
+        const auto r=pub(w);
+        assert(!r.p.poseIsValid && !r.fl.held && r.code!='V' && r.code!='H' && w.m_guardedLastMeasuredMs==0);
+    }
+    // Clean Measured recovers V; #709 stall expires at 351ms (NOT 1150ms!).
+    at(30417);
+    w.UpdateGuardedTorso(30417,0.10f,0.9f,2.0f,id,vrfusion_fbt::JointState::Measured,true,false);
+    assert(pub(w).code=='V' && w.m_guardedLastMeasuredMs==30417);
+    at(30767); // 350ms
+    assert(pub(w).code=='V');
+    at(30768); // 351ms
+    {
+        const auto r=pub(w);
+        assert(!r.p.poseIsValid && !r.fl.held && r.p.result==TrackingResult_Running_OutOfRange && r.code!='V' && r.code!='H' && r.p.vecVelocity[0]==0);
+    }
+    // #709: acquisition-loss epoch bump (empty/read-failed/timeout) retires guarded torso immediately!
+    at(30800);
+    w.UpdateGuardedTorso(30800,0.10f,0.9f,2.0f,id,vrfusion_fbt::JointState::Measured,true,false);
+    assert(pub(w).code=='V');
+    g_torsoLossEpoch.fetch_add(1);
+    at(30801);
+    {
+        const auto r=pub(w);
+        assert(!r.p.poseIsValid && !r.fl.held && r.p.result==TrackingResult_Running_OutOfRange && r.code!='V' && r.code!='H' && r.p.vecVelocity[0]==0);
+    }
+    // Synthetic Reacquiring after loss epoch bump stays invalid.
+    at(30833);
+    w.UpdateGuardedTorso(30833,0.10f,0.9f,2.0f,id,vrfusion_fbt::JointState::Reacquiring,false,true);
+    assert(!pub(w).p.poseIsValid && w.m_guardedLastMeasuredMs==0);
+    // Clean Measured in new epoch recovers V; Lost immediately invalidates (NO 250ms synthetic validity!).
+    at(30866);
+    w.UpdateGuardedTorso(30866,0.10f,0.9f,2.0f,id,vrfusion_fbt::JointState::Measured,true,false);
+    assert(pub(w).code=='V' && w.m_guardedLastMeasuredMs==30866);
+    at(30899);
+    w.UpdateGuardedTorso(30899,0.10f,0.9f,2.0f,id,vrfusion_fbt::JointState::Lost,false,false);
+    {
+        const auto r=pub(w);
+        assert(!r.p.poseIsValid && !r.fl.held && r.p.result==TrackingResult_Running_OutOfRange && r.code!='V' && r.code!='H' && r.p.vecVelocity[0]==0 && w.m_guardedLastMeasuredMs==0);
+    }
+    // Legacy default-OFF UpdatePose remains unchanged and clears guarded flags.
+    at(30932);
+    w.UpdatePose(30932,0.12f,0.9f,2.0f,id,true,false,false,false);
+    {
+        const auto r=pub(w);
+        assert(r.p.poseIsValid && !r.fl.held && r.code=='V' && !w.m_guardedTorsoActive && !w.m_guardedTorsoHold && w.m_guardedLastMeasuredMs==0);
+    }
+    // Explicit bypass after guarded expiry can never revive the old pose by
+    // dropping the short guarded lease. An ordered legacy measurement recovers.
+    FixtureTrackerUpdates bypass; bypass.m_fbtIndex=1; bypass.m_legSeated=nullptr;
+    at(40000);bypass.UpdateGuardedTorso(40000,0,.9f,2,id,vrfusion_fbt::JointState::Measured,true,false);
+    at(40033);bypass.UpdateGuardedTorso(40033,0,.9f,2,id,vrfusion_fbt::JointState::Held,false,true);
+    at(40351);assert(!pub(bypass).p.poseIsValid);
+    bypass.LeaveGuardedTorso();bypass.HoldPoseZeroVel();
+    assert(!pub(bypass).p.poseIsValid&&!bypass.m_guardedTorsoActive&&bypass.m_nonLegLastAccepted==0);
+    at(40384);bypass.UpdatePose(40384,.1f,.9f,2,id,true);
+    assert(pub(bypass).code=='V');
+    // Profile !measured can hold a fresh prior pose but only the legacy 250ms
+    // expiry from the true measured receipt survives the policy handoff.
+    at(41000);bypass.UpdateGuardedTorso(41000,0,.9f,2,id,vrfusion_fbt::JointState::Measured,true,false);
+    at(41033);bypass.LeaveGuardedTorso();bypass.HoldPoseZeroVel();
+    assert(!bypass.m_guardedTorsoActive&&pub(bypass).code=='H'&&bypass.m_nonLegLastAccepted==41000);
+    at(41249);assert(pub(bypass).code=='H');
+    at(41250);assert(!pub(bypass).p.poseIsValid);
+    // New acquisition epoch must rebase a true measured candidate, even if a
+    // large relocation would have been rejected across the old motion baseline.
+    FixtureTrackerUpdates rebase;rebase.m_fbtIndex=0;rebase.m_legSeated=nullptr;
+    at(42000);rebase.UpdateGuardedTorso(42000,0,.9f,2,id,vrfusion_fbt::JointState::Measured,true,false);
+    at(42033);rebase.UpdateGuardedTorso(42033,.03f,.9f,2,id,vrfusion_fbt::JointState::Measured,true,false);
+    g_torsoLossEpoch.fetch_add(1);
+    at(42066);rebase.UpdateGuardedTorso(42066,2,.9f,2,id,vrfusion_fbt::JointState::Measured,true,false);
+    const auto relocated=pub(rebase);
+    assert(relocated.code=='V'&&near(relocated.p.vecPosition[0],2)&&near(relocated.p.vecVelocity[0],0));
+    at(42100);rebase.UpdateGuardedTorso(42100,2,.9f,2,id,vrfusion_fbt::JointState::Held,true,false);
+    assert(!pub(rebase).p.poseIsValid); // contradictory provenance fails closed
+    at(42300);rebase.UpdateGuardedTorso(42199,2,.9f,2,id,vrfusion_fbt::JointState::Measured,true,false);
+    assert(!pub(rebase).p.poseIsValid); // stale after vendor work, even though ordered
+}
 int main() {
     testCaptureDeviceLossRetirement();
     testNativeInitDeviceLossEvidence();
@@ -3023,6 +3157,7 @@ int main() {
     testPadInputSourceChanges(); testPadMappingSnapshot(); testKinectTiltMailbox(); testSynchronizedTimerAndWorkerRestart(); testMirrorReadinessAndVsyncFallback(); testVirtualVsyncTiming(); testDisplayLeaseDispatch();
     testThrowVelocityController();
     testPadGripReleaseEdges();
+    testGuardedTorsoPublicationProvenance();
 }
 '''
 
@@ -3319,7 +3454,7 @@ static void Sample(uint64_t skeletonSampleMs,bool sitting,bool lowConfidence,Low
     std::array<bool,8> placementChanged{};std::array<bool,8> measured{};measured.fill(true);
     std::array<int,8> profile{};const int waistQuat=0;
     const auto resetChairSit=[](){chairSitSession.Reset();};
-''' + section("vrfusion::FbtPoint3 waistOut = waistP;", "if (g_trackerChest)") + r'''
+''' + section("vrfusion::FbtPoint3 waistOut = waistP;", "// B2 torso confidence guard") + section("                        // Legacy waist publication", "                        }\n                        if (!chestGuardApplied)") + r'''
     if(waist.updates!=before)assert(waist.receipt==skeletonSampleMs);
 }
 static void Chair(){ResetCase();Sample(50,false,false);Sample(100,true,false);Sample(300,true,false);}
@@ -3927,7 +4062,10 @@ class DriverPoseTests(unittest.TestCase):
             self.assertIn(name, smoothing)
         self.assertIn("if(tracker)tracker->RebaseSmoothingMode();", smoothing)
         self.assertLess(smoothing.index("g_ctrlRight->RebaseSmoothingMode()"), smoothing.index("if (smoothing.enabled)"))
-        self.assertEqual(src.count("m_interp.HoldPublishedAndInvalidateBaseline();"),3)
+        guarded_rebase = section("    void UpdateGuardedTorso(", "    // Caller holds m_mutex. This is the worker's acquisition receipt")
+        self.assertEqual(guarded_rebase.count("m_interp.HoldPublishedAndInvalidateBaseline();"), 2)
+        self.assertEqual(src.count("m_interp.HoldPublishedAndInvalidateBaseline();") -
+                         guarded_rebase.count("m_interp.HoldPublishedAndInvalidateBaseline();"), 3)
         self.assertIn("if(m_interp.adaptivePosition)m_interp.HoldPublishedAndInvalidateBaseline();",src)
         sdk = section("static bool SafeSmoothSkeleton(", "static bool SafeGetImageFrame(")
         self.assertLess(sdk.index("sm <= 0.0f"), sdk.index("NuiTransformSmooth("))
@@ -4084,6 +4222,24 @@ class DriverPoseTests(unittest.TestCase):
         self.assertNotIn("quatFromFwdUp(6 + side", leg_block)
         self.assertNotIn("quatFromFwdUp(8 + kneeIdx", leg_block)
         self.assertEqual(src.count("ikLegRollMemory={};") + src.count("ikLegRollMemory = {};"), 3)
+        # B2 torso confidence guard (default-OFF parity, P2 chair-sit priority, lifecycle & bypass resets).
+        self.assertIn("g_optInTorsoConfidence{ false };", src)
+        self.assertIn("opt_in_torso_confidence_v1", load_cfg)
+        self.assertIn("torsoConfidenceGuard.Reset();", inv)
+        self.assertIn("torsoConfidenceGuard.Reset();", seated_sw)
+        retire_fn = section("static void RetireElbowPreview()", "\nstatic void ")
+        self.assertIn("g_torsoLossEpoch.fetch_add(1", retire_fn)
+        b2_block = section("// B2 torso confidence guard", "auto lfOut=lfP, rfOut=rfP")
+        self.assertIn("waistChairSitActive || chairSitSession.guard.IsChairSitActive()", b2_block)
+        self.assertIn("configured(0) || placementChanged[0]", b2_block)
+        self.assertIn("configured(1) || placementChanged[1]", b2_block)
+        self.assertIn("profile[0] && !measured[0]", b2_block)
+        self.assertIn("profile[1] && !measured[1]", b2_block)
+        self.assertIn("rawConfidenceFrame", b2_block)
+        self.assertIn("UpdateGuardedTorso(", b2_block)
+        self.assertIn("waistGuardApplied = !tout.waist.bypassed;", b2_block)
+        self.assertIn("chestGuardApplied = !tout.chest.bypassed;", b2_block)
+        self.assertIn("g_optInTorsoConfidence.load(std::memory_order_relaxed)", b2_block)
 
         tilt_fn = section("static bool ComputeAutoTiltMidAngleDeg(", "// End pure tracking helpers.")
         compiler = os.environ.get("CXX") or next(
@@ -4150,6 +4306,172 @@ class DriverPoseTests(unittest.TestCase):
                 flags = ["/nologo", "/W4", "/WX", "/std:c++17", "/EHsc", "/utf-8", "/O2", str(source), f"/Fe:{binary}"]
             else:
                 flags = ["-std=c++17", "-Wall", "-Wextra", "-Werror", "-pedantic", "-O2", str(source), "-o", str(binary)]
+            subprocess.run([compiler, *flags], cwd=path, check=True)
+            subprocess.run([binary], cwd=path, check=True)
+
+    def test_isolated_torso_confidence_callsite(self):
+        compiler = os.environ.get("CXX") or next(
+            (path for name in ("g++", "clang++", "cl") if (path := shutil.which(name))), None)
+        if compiler is None:
+            self.skipTest("C++17 compiler required")
+        msvc = Path(compiler).stem.lower() in ("cl", "clang-cl")
+        harness = "\n".join([
+            "#ifdef NDEBUG", "#undef NDEBUG", "#endif",
+            "#include <atomic>", "#include <cassert>", "#include <cmath>", "#include <cstdint>", "#include <limits>", "#include <optional>",
+            '#include "fbt_calibration.h"', '#include "floor_geometry.h"', '#include "torso_confidence_guard.h"',
+            "enum TrackingState { NUI_SKELETON_POSITION_NOT_TRACKED, NUI_SKELETON_POSITION_INFERRED, NUI_SKELETON_POSITION_TRACKED };",
+            "static constexpr int NUI_SKELETON_COUNT = 6;",
+            "static constexpr int NUI_SKELETON_TRACKED = 2;",
+            "static constexpr int NUI_SKELETON_POSITION_HIP_CENTER = 0;",
+            "static constexpr int NUI_SKELETON_POSITION_SPINE = 3;",
+            "struct Vector4 { float x=0,y=0,z=0; };",
+            "struct Skel { uint32_t dwTrackingID=7; int eTrackingState=NUI_SKELETON_TRACKED; Vector4 SkeletonPositions[20]{}; TrackingState eSkeletonPositionTrackingState[20]{}; };",
+            "struct RawFrame { Skel SkeletonData[NUI_SKELETON_COUNT]{}; };",
+            "namespace vr { struct HmdQuaternion_t { double w=1,x=0,y=0,z=0; }; }",
+            "struct TrackerSpy { float x=0,y=0,z=0; bool inferred=false,guarded=false,lost=false,isMeasured=false,isSynthetic=false; int updates=0,holds=0,invalids=0,leaves=0; uint64_t receipt=0;",
+            "  void UpdatePose(uint64_t ms,float a,float b,float c,int,bool,bool i,bool,bool){receipt=ms;x=a;y=b;z=c;inferred=i;guarded=false;++updates;}",
+            "  void UpdateGuardedTorso(uint64_t ms,float a,float b,float c,int,vrfusion_fbt::JointState st,bool meas,bool syn){",
+            "    receipt=ms;x=a;y=b;z=c;guarded=true;lost=(st==vrfusion_fbt::JointState::Lost);isMeasured=meas;isSynthetic=syn;inferred=(syn||!meas);++updates;",
+            "  }",
+            "  void LeaveGuardedTorso(){++leaves;}",
+            "  void HoldPoseZeroVel(){++holds;}",
+            "  void InvalidateOffsetPose(){++invalids;}",
+            "};",
+            "static TrackerSpy waistSpy{}, chestSpy{};",
+            "static TrackerSpy* g_trackerWaist=&waistSpy; static TrackerSpy* g_trackerChest=&chestSpy;",
+            "static std::atomic<bool> g_optInTorsoConfidence{false}, g_kinectSeated{false}, g_pendingSeatedChange{false}, g_fbtFreezeActive{false};",
+            "static std::atomic<uint64_t> g_torsoLossEpoch{1};",
+            "static uint64_t fixtureTick=0; static uint64_t GetTickCount64(){return fixtureTick;}",
+            "static bool KinectObservationFresh(uint64_t at,uint64_t now,uint64_t ttl){return at>0&&now>=at&&now-at<ttl;}",
+            "struct TiltBox { std::optional<uint64_t> g=1; std::optional<uint64_t> StableGeneration() const { return g; } } g_kinectTiltMailbox;",
+            "struct ChairGuard { bool active=false; bool IsChairSitActive() const { return active; } };",
+            "struct ChairSession { ChairGuard guard; } chairSitSession;",
+            "static vrfusion_fbt::TorsoConfidenceGuard torsoConfidenceGuard;",
+            "struct Case {",
+            "  uint64_t ms=1000; float rawSpineLen=0.25f, smoothSpineLen=0.25f; float waistX=0, chestX=0, rawX=0;",
+            "  uint32_t skelId=7, rawId=7; int rawSlot=3; bool dupRawId=false;",
+            "  int badRawAnchor=0; float badRawValue=0;",
+            "  TrackingState stHip=NUI_SKELETON_POSITION_TRACKED, stSpine=NUI_SKELETON_POSITION_TRACKED;",
+            "  TrackingState rawStHip=NUI_SKELETON_POSITION_TRACKED, rawStSpine=NUI_SKELETON_POSITION_TRACKED;",
+            "  float chestConf=1.f; bool cfgW=false,cfgC=false,plcW=false,plcC=false,profW=false,profC=false,measW=true,measC=true,chair=false,room=true,floorOk=true,tiltOk=true,freshFrame=true;",
+            "};",
+            "static void Step(Case c){",
+            "  fixtureTick=c.ms; waistSpy={}; chestSpy={}; chairSitSession.guard.active=c.chair;",
+            "  const uint64_t skeletonSampleMs=c.ms, lastMeasuredFloorMs=c.floorOk?c.ms:0;",
+            "  const bool guardRoomStable=c.room, motionStableAtSample=c.tiltOk, alignmentFrameCurrent=c.freshFrame;",
+            "  const bool shadowSeated=false, mirror=false, s_isFacingBack=false;",
+            "  const std::optional<uint64_t> shadowTiltBefore=1, shadowTiltAtReceipt=c.tiltOk?std::optional<uint64_t>(1):std::optional<uint64_t>(2);",
+            "  const double heightOffset=0.0; struct{bool measured;} floorBasis{c.floorOk};",
+            "  Skel skel{}; skel.dwTrackingID=c.skelId; skel.eSkeletonPositionTrackingState[0]=c.stHip; skel.eSkeletonPositionTrackingState[3]=c.stSpine;",
+            "  RawFrame rawConfidenceFrame{};",
+            "  for(int i=0;i<NUI_SKELETON_COUNT;++i){ rawConfidenceFrame.SkeletonData[i].eTrackingState=0; rawConfidenceFrame.SkeletonData[i].dwTrackingID=0; }",
+            "  if(c.rawSlot>=0){",
+            "    auto& r=rawConfidenceFrame.SkeletonData[c.rawSlot]; r.eTrackingState=NUI_SKELETON_TRACKED; r.dwTrackingID=c.rawId;",
+            "    r.SkeletonPositions[0]={c.rawX,0.90f,2.0f}; r.SkeletonPositions[3]={c.rawX,0.90f+c.rawSpineLen,2.0f};",
+            "    if(c.badRawAnchor==1) r.SkeletonPositions[0].z=c.badRawValue;",
+            "    if(c.badRawAnchor==2) r.SkeletonPositions[3].z=c.badRawValue;",
+            "    r.eSkeletonPositionTrackingState[0]=c.rawStHip; r.eSkeletonPositionTrackingState[3]=c.rawStSpine;",
+            "  }",
+            "  if(c.dupRawId){",
+            "    auto& r2=rawConfidenceFrame.SkeletonData[5]; r2.eTrackingState=NUI_SKELETON_TRACKED; r2.dwTrackingID=c.rawId;",
+            "    r2.SkeletonPositions[0]={c.rawX,0.90f,2.0f}; r2.SkeletonPositions[3]={c.rawX,0.90f+c.rawSpineLen,2.0f};",
+            "    r2.eSkeletonPositionTrackingState[0]=c.rawStHip; r2.eSkeletonPositionTrackingState[3]=c.rawStSpine;",
+            "  }",
+            "  const auto unmirrored=[](const Vector4& v){return vrfusion::FbtPoint3{v.x,v.y,v.z};};",
+            "  const vrfusion::FbtPoint3 waistOut{c.waistX,0.90f,2.0f}, chestP{c.chestX,0.90f+c.smoothSpineLen,2.0f};",
+            "  const float chestConf=c.chestConf;",
+            "  bool waistInferred=c.cfgW?false:false, waistChairSitActive=c.chair;",
+            "  const int waistQuat=0, chestQuat=0;",
+            "  const auto configured=[&](size_t i){return i==0?c.cfgW:c.cfgC;};",
+            "  const auto fresh=[&](size_t i){return i==0?c.stHip==NUI_SKELETON_POSITION_TRACKED:c.stSpine==NUI_SKELETON_POSITION_TRACKED;};",
+            "  const bool placementChanged[2]={c.plcW,c.plcC};",
+            "  const int profile[2]={c.profW?20:0,c.profC?20:0};",
+            "  const bool measured[2]={c.measW,c.measC};",
+            section("// B2 torso confidence guard", "auto lfOut=lfP, rfOut=rfP"),
+            "}",
+            "int main(){",
+            "  // Default OFF preserves exact legacy pass-through.",
+            "  Case off; off.ms=100; off.rawSpineLen=0.10f; Step(off);",
+            "  assert(waistSpy.updates==1 && !waistSpy.guarded && !waistSpy.inferred && chestSpy.updates==1 && !chestSpy.guarded && waistSpy.leaves==0 && chestSpy.leaves==0);",
+            "  off.ms=133; off.badRawAnchor=1; off.badRawValue=std::numeric_limits<float>::quiet_NaN(); Step(off);",
+            "  assert(waistSpy.updates==1 && !waistSpy.guarded && chestSpy.updates==1 && !chestSpy.guarded && waistSpy.leaves==0 && chestSpy.leaves==0);",
+            "  g_optInTorsoConfidence=true;",
+            "  // Tracked but malformed raw HIP/SPINE; finite smoothed pose cannot supply false evidence even before calibration.",
+            "  for (int anchor : {1,2}) for(float bad : {std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity(), -std::numeric_limits<float>::infinity()}){",
+            "    torsoConfidenceGuard.Reset(); Case c; c.ms=200; c.badRawAnchor=anchor; c.badRawValue=bad; Step(c);",
+            "    assert(!torsoConfidenceGuard.IsSpineCalibrated() && waistSpy.guarded && waistSpy.lost && !waistSpy.isMeasured && chestSpy.guarded && chestSpy.lost && !chestSpy.isMeasured);",
+            "    Case good; good.ms=233; Step(good); assert(waistSpy.isMeasured && chestSpy.isMeasured && !torsoConfidenceGuard.IsSpineCalibrated());",
+            "    for(uint64_t ms : {266ULL,583ULL,584ULL}){ c.ms=ms; Step(c);",
+            "      assert(waistSpy.guarded && !waistSpy.isMeasured && chestSpy.guarded && !chestSpy.isMeasured);",
+            "      assert(waistSpy.lost==(ms>583) && chestSpy.lost==(ms>583));",
+            "      assert(waistSpy.isSynthetic==(ms<=583) && chestSpy.isSynthetic==(ms<=583)); }",
+            "    c.ms=617; c.chair=true; c.plcC=true; Step(c);",
+            "    assert(!waistSpy.guarded && !chestSpy.guarded && waistSpy.leaves==1 && chestSpy.leaves==1);",
+            "  }",
+            "  torsoConfidenceGuard.Reset();",
+            "  // #708(2): raw (slot 3, len=0.25) calibrates & validates while smoothed output has len=0.10 (candidate room output kept smoothed).",
+            "  for(uint64_t i=0;i<15;++i){ Case c; c.ms=1000+i*33; c.rawSpineLen=0.25f; c.smoothSpineLen=0.10f; Step(c); assert(waistSpy.guarded && waistSpy.isMeasured && !waistSpy.isSynthetic); }",
+            "  assert(torsoConfidenceGuard.IsSpineCalibrated());",
+            "  assert(std::fabs(chestSpy.y - 1.00f) < 1e-4f);",
+            "  // #708(2): smoothed looks clean (0.25) but raw collapsed (0.10) -> rejected Held synthetic!",
+            "  const uint64_t lastOk = 1000 + 14*33;",
+            "  Case badRaw; badRaw.ms=lastOk+33; badRaw.rawSpineLen=0.10f; badRaw.smoothSpineLen=0.25f; Step(badRaw);",
+            "  assert(waistSpy.guarded && waistSpy.isSynthetic && !waistSpy.isMeasured && chestSpy.isSynthetic && !chestSpy.isMeasured);",
+            "  // #708(2): raw vs smoothed disagreement (raw Inferred, smoothed Tracked) downgrades to synthetic!",
+            "  Case dis; dis.ms=lastOk+66; dis.rawStSpine=NUI_SKELETON_POSITION_INFERRED; dis.stSpine=NUI_SKELETON_POSITION_TRACKED; Step(dis);",
+            "  assert(chestSpy.isSynthetic && !chestSpy.isMeasured);",
+            "  // #708(2): raw ID mismatch or duplicate raw ID rejects/downgrades!",
+            "  Case misId; misId.ms=lastOk+99; misId.rawId=99; Step(misId);",
+            "  assert(!waistSpy.isMeasured && !chestSpy.isMeasured);",
+            "  Case dupId; dupId.ms=lastOk+132; dupId.dupRawId=true; Step(dupId);",
+            "  assert(!waistSpy.isMeasured && !chestSpy.isMeasured);",
+            "  // #706: duplicate timestamp suppresses non-bypassed joint while executing legacy bypass immediately!",
+            "  const uint64_t dupMs = lastOk+132;",
+            "  Case normalDup; normalDup.ms=dupMs; Step(normalDup);",
+            "  assert(waistSpy.updates==0 && waistSpy.holds==0 && waistSpy.invalids==0 && chestSpy.updates==0 && chestSpy.holds==0);",
+            "  Case chairDup; chairDup.ms=dupMs; chairDup.chair=true; chairDup.waistX=2.0f; Step(chairDup);",
+            "  assert(waistSpy.updates==1 && !waistSpy.guarded && waistSpy.x==2.0f && waistSpy.leaves==1 && chestSpy.updates==0 && chestSpy.leaves==0);",
+            "  Case plcChestDup; plcChestDup.ms=dupMs; plcChestDup.plcC=true; plcChestDup.stSpine=NUI_SKELETON_POSITION_NOT_TRACKED; Step(plcChestDup);",
+            "  assert(chestSpy.invalids==1 && chestSpy.leaves==1 && waistSpy.updates==0 && waistSpy.leaves==0);",
+            "  Case profWaistDup; profWaistDup.ms=dupMs; profWaistDup.profW=true; profWaistDup.measW=false; Step(profWaistDup);",
+            "  assert(waistSpy.holds==1 && waistSpy.leaves==1 && chestSpy.updates==0 && chestSpy.leaves==0);",
+            "  // Waist and chest were both reset by duplicate bypass; fresh frame at +33 starts clean Measured.",
+            "  Case postDup; postDup.ms=dupMs+33; postDup.waistX=1.8f; postDup.chestX=1.8f; postDup.rawX=1.8f; Step(postDup);",
+            "  assert(waistSpy.guarded && waistSpy.isMeasured && waistSpy.x==1.8f);",
+            "  assert(chestSpy.guarded && chestSpy.isMeasured && chestSpy.x==1.8f);",
+            "  // Past 350ms hold from postDup emits Lost to UpdateGuardedTorso.",
+            "  Case exp; exp.ms=postDup.ms+351; exp.rawSpineLen=0.10f; Step(exp);",
+            "  assert(chestSpy.guarded && chestSpy.lost);",
+            "  // Acquisition loss epoch bump resets spine calibration.",
+            "  g_torsoLossEpoch.fetch_add(1);",
+            "  Case afterLoss; afterLoss.ms=exp.ms+33; Step(afterLoss);",
+            "  assert(!torsoConfidenceGuard.IsSpineCalibrated() && waistSpy.guarded && waistSpy.isMeasured);",
+            "  // Invalid opt-in room/freshness context retires non-bypassed poses, never a legacy validity refresh.",
+            "  Case badRoom; badRoom.ms=afterLoss.ms+33; badRoom.room=false; Step(badRoom);",
+            "  assert(waistSpy.guarded && waistSpy.lost && chestSpy.guarded && chestSpy.lost && waistSpy.leaves==0);",
+            "  Case badFloor; badFloor.ms=badRoom.ms+33; badFloor.floorOk=false; badFloor.cfgW=true; Step(badFloor);",
+            "  assert(!waistSpy.guarded && waistSpy.leaves==1 && waistSpy.updates==1 && chestSpy.guarded && chestSpy.lost);",
+            "  Case badTilt; badTilt.ms=badFloor.ms+33; badTilt.tiltOk=false; badTilt.chair=true; Step(badTilt);",
+            "  assert(waistSpy.leaves==1 && !waistSpy.guarded && chestSpy.guarded && chestSpy.lost);",
+            "  Case stale; stale.ms=badTilt.ms+33; stale.freshFrame=false; Step(stale);",
+            "  assert(waistSpy.guarded && waistSpy.lost && chestSpy.guarded && chestSpy.lost);",
+            "  // Unsupported explicit seated/frozen modes retain exact legacy authority.",
+            "  Case seated; seated.ms=stale.ms+33; g_kinectSeated=true; Step(seated); g_kinectSeated=false;",
+            "  assert(!waistSpy.guarded && !chestSpy.guarded && waistSpy.leaves==1 && chestSpy.leaves==1);",
+            "  Case frozen; frozen.ms=seated.ms+33; g_fbtFreezeActive=true; Step(frozen); g_fbtFreezeActive=false;",
+            "  assert(!waistSpy.guarded && !chestSpy.guarded && waistSpy.leaves==1 && chestSpy.leaves==1);",
+            "  return 0;",
+            "}",
+        ])
+        with tempfile.TemporaryDirectory(prefix="vrfusion-torso-conf-") as temp:
+            path = Path(temp)
+            source = path / "torso-conf-fixture.cpp"
+            source.write_text(harness, encoding="utf-8")
+            binary = path / ("torso-conf-fixture.exe" if os.name == "nt" else "torso-conf-fixture")
+            if msvc:
+                flags = ["/nologo", "/W4", "/WX", "/std:c++17", "/EHsc", "/utf-8", "/O2", f"/I{root / 'driver_vrfusion/src'}", str(source), f"/Fe:{binary}"]
+            else:
+                flags = ["-std=c++17", "-Wall", "-Wextra", "-Werror", "-pedantic", "-O2", "-I", str(root / "driver_vrfusion/src"), str(source), "-o", str(binary)]
             subprocess.run([compiler, *flags], cwd=path, check=True)
             subprocess.run([binary], cwd=path, check=True)
 

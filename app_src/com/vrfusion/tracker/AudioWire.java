@@ -130,26 +130,32 @@ final class AudioWire {
         PlaybackOwner(java.util.function.Consumer<T> release){this.release=release;}
         synchronized boolean uncertain(){return uncertain;}
         Lease<T> reserve(BusyRetry budget,java.util.function.LongSupplier clock){
-            if(!budget.retry(clock.getAsLong()))return null;
-            Lease<T> lease=reserveSlot();
+            return reserve(budget,clock,()->true);
+        }
+        // The worker's exact authorization generation follows the reservation
+        // to native allocation. Callbacks run outside the ownership monitor.
+        Lease<T> reserve(BusyRetry budget,java.util.function.LongSupplier clock,java.util.function.BooleanSupplier allowed){
+            if(!allowed.getAsBoolean()||!budget.retry(clock.getAsLong()))return null;
+            Lease<T> lease=reserveSlot(allowed);
             if(lease==null)return null;
             // Recheck after the actual slot acquisition, before handing it to
             // the caller for native allocation. A preempted/expired waiter
             // retires only its empty reservation. No clock callback under lock.
             boolean accepted=false;
-            try{accepted=budget.retry(clock.getAsLong());return accepted?lease:null;}
+            try{accepted=budget.retry(clock.getAsLong())&&allowed.getAsBoolean();return accepted?lease:null;}
             finally{if(!accepted)lease.retire();}
         }
-        private synchronized Lease<T> reserveSlot(){
+        private synchronized Lease<T> reserveSlot(java.util.function.BooleanSupplier allowed){
             if(uncertain||active!=null)return null;
-            active=new Lease<>(this,Thread.currentThread());return active;
+            active=new Lease<>(this,Thread.currentThread(),allowed);return active;
         }
         static final class Lease<T> {
             private final PlaybackOwner<T> owner;
             private final Thread worker;
+            private final java.util.function.BooleanSupplier allowed;
             private T resource;
             private boolean attempted,allocating,retiring;
-            private Lease(PlaybackOwner<T> owner,Thread worker){this.owner=owner;this.worker=worker;}
+            private Lease(PlaybackOwner<T> owner,Thread worker,java.util.function.BooleanSupplier allowed){this.owner=owner;this.worker=worker;this.allowed=allowed;}
             T allocate(java.util.function.Supplier<T> factory){
                 synchronized(owner){
                     if(owner.active!=this||worker!=Thread.currentThread()||attempted||retiring)
@@ -157,8 +163,10 @@ final class AudioWire {
                     attempted=allocating=true;
                 }
                 try{
-                    // Retain the exact returned native handle before any
-                    // validation, start or subsequent authorization check.
+                    // Reject an observed mute/revoke after reserve and before
+                    // native allocation. A call which has already entered
+                    // retains its exact handle for retirement.
+                    if(!allowed.getAsBoolean())return null;
                     resource=factory.get();return resource;
                 }finally{synchronized(owner){allocating=false;}}
             }
@@ -183,13 +191,21 @@ final class AudioWire {
                 }
             }
         }
-        /** Retry a known busy old worker only within this explicit playback
-         * epoch. An invalid clock or exhausted budget stays terminal. */
+        /** Retry a known busy old worker only within one explicit playback
+         * authorization generation. An invalid clock or exhausted budget
+         * stays terminal until a new authorization. */
         static final class BusyRetry {
             static final long MAX_MS=2000;
             private long since=-1,last=-1;
             private boolean terminal;
             void reset(){since=last=-1;terminal=false;}
+            // A mute generation can revoke a wait, not a genuine endpoint
+            // failure or uncertain native release. A new unmute must not
+            // inherit elapsed time from a previous busy generation.
+            boolean resetForAuthorization(boolean failed,boolean uncertain){
+                boolean retainFailure=uncertain||(failed&&!terminal);
+                reset();return retainFailure;
+            }
             boolean terminal(){return terminal;}
             boolean retry(long now){
                 if(terminal||now<0||now<last||(since>=0&&now-since>=MAX_MS)){terminal=true;return false;}

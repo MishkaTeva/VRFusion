@@ -13,7 +13,10 @@
     <string name="button_flip">Yaw 0°</string>
     <string name="button_lenses">Settings</string>
     <string name="button_camera">Camera</string>
-    <string name="settings_title">Display and lens settings</string>
+    <string name="settings_title">VRFusion settings</string>
+    <string name="settings_sections_show">Show sections</string>
+    <string name="settings_sections_hide">Hide sections</string>
+    <string name="settings_sections_back">↑ Sections</string>
     <string name="view_recentered">VIEW RECENTERED</string>
     <string name="camera_rgb">RGB</string>
     <string name="camera_pip">PiP</string>

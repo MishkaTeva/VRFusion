@@ -2529,6 +2529,9 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         final Dialog dialog;
         final LinearLayout root;
         final View contentView;
+        final ScrollView sectionScroll;
+        final LinearLayout sectionDirectory;
+        final Button sectionIndex;
         final CalibrationPreview preview;
         final TextView previewInfo;
         final TextView notice;
@@ -2630,12 +2633,13 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             int usableHeight = Math.max(0, rootLayout.getHeight() - safe[1] - safe[3]);
             boolean wide = usableWidth >= dp(620 * Math.min(systemFont, 1.35f))
                     && usableHeight >= dp(275 * systemFont);
+            ScrollView entirePanel = null;
             if (wide) {
                 contentView = root;
             } else {
                 // On tiny landscape viewports or large text, avoid a fixed header/footer
                 // consuming the entire weighted body. Everything lives in one scroll view.
-                ScrollView entirePanel = new ScrollView(MainActivity.this);
+                entirePanel = new ScrollView(MainActivity.this);
                 entirePanel.setFillViewport(false);
                 entirePanel.setVerticalScrollBarEnabled(true);
                 entirePanel.addView(root, new ScrollView.LayoutParams(
@@ -2659,11 +2663,24 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             controlsScroll.setFillViewport(false);
             controlsScroll.setClipToPadding(true);
             controlsScroll.setVerticalScrollBarEnabled(true);
+            sectionScroll = wide ? controlsScroll : entirePanel;
             LinearLayout controls = column();
             controls.setPadding(dp(4), 0, dp(6), 0);
             // The optional, potentially multi-line update button scrolls with the controls.
             // It must not consume the fixed height of the wide dialog's body.
             controls.addView(updateBtn, panelUpdateLp);
+            // A directory in the same scroll/window does not dismiss a diagnostic
+            // or consume fixed space on tiny or large-font landscape displays.
+            sectionIndex = createStyledButton(text(R.string.settings_sections_show), UI_CARD);
+            sectionIndex.setFocusableInTouchMode(true);
+            // Construct before registering the real section headings below.
+            sectionDirectory = column();
+            sectionDirectory.setVisibility(View.GONE);
+            sectionIndex.setOnClickListener(v -> {
+                if (settingsNavigationAllowed()) setSectionDirectoryVisible(sectionDirectory.getVisibility() != View.VISIBLE);
+            });
+            controls.addView(sectionIndex);
+            controls.addView(sectionDirectory);
             if (wide) controlsScroll.addView(controls, new ScrollView.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
@@ -3404,10 +3421,62 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
                     + "\n" + text(R.string.power_l5_hint);
         }
 
+        private boolean settingsNavigationAllowed(){
+            Window window=dialog.getWindow();
+            return isAlive(MainActivity.this)&&videoResumed&&settingsPanel==this&&settingsDialog==dialog
+                    &&dialog.isShowing()&&window!=null&&window.getDecorView().getWindowVisibility()==View.VISIBLE
+                    &&window.getDecorView().hasWindowFocus()&&proximityInteractiveUnlocked()&&fullAlignmentView==null;
+        }
+        private void setSectionDirectoryVisible(boolean visible){
+            sectionDirectory.setVisibility(visible?View.VISIBLE:View.GONE);
+            String title=text(visible?R.string.settings_sections_hide:R.string.settings_sections_show);
+            sectionIndex.setText(title);sectionIndex.setContentDescription(title);
+        }
+        private void focusSectionAnchor(View view,int top){
+            view.requestFocus();
+            sectionScroll.scrollTo(0,Math.max(0,top));
+            android.view.accessibility.AccessibilityManager manager=(android.view.accessibility.AccessibilityManager)
+                    getSystemService(Context.ACCESSIBILITY_SERVICE);
+            if(manager!=null&&manager.isTouchExplorationEnabled())
+                view.performAccessibilityAction(AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS,null);
+        }
+        private void returnToSectionIndex(){
+            if(!settingsNavigationAllowed())return;
+            setSectionDirectoryVisible(true);
+            focusSectionAnchor(sectionIndex,0);
+        }
+        private void jumpToSettingsSection(LinearLayout heading,TextView section){
+            if(!settingsNavigationAllowed()||sectionDirectory.getVisibility()!=View.VISIBLE
+                    ||!heading.isAttachedToWindow()||!heading.isShown()||heading.getHeight()<=0)return;
+            // A button is bound to the exact heading of its own panel, not a
+            // cached offset or another instance of the settings window.
+            android.view.ViewParent ancestor=heading.getParent();
+            while(ancestor!=null&&ancestor!=sectionScroll)ancestor=ancestor.getParent();
+            if(ancestor!=sectionScroll)return;
+            android.graphics.Rect target=new android.graphics.Rect();
+            heading.getDrawingRect(target);
+            sectionScroll.offsetDescendantRectToMyCoords(heading,target);
+            // Keep the directory open: collapsing it here would invalidate
+            // the measured offset until another layout pass.
+            focusSectionAnchor(section,target.top);
+        }
         void addSection(LinearLayout parent, int id) {
+            LinearLayout heading=row();
             TextView section = label(text(id), 13, 0xff87c7fe, true);
-            section.setPadding(dp(3), dp(8), 0, dp(2));
-            parent.addView(section);
+            section.setPadding(dp(3), dp(8), dp(4), dp(2));
+            section.setFocusableInTouchMode(true);
+            section.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_YES);
+            if(Build.VERSION.SDK_INT>=28)section.setAccessibilityHeading(true);
+            heading.addView(section,new LinearLayout.LayoutParams(0,ViewGroup.LayoutParams.WRAP_CONTENT,1f));
+            Button back=createStyledButton(text(R.string.settings_sections_back),UI_CARD);
+            back.setMinWidth(dp(48));back.setMaxLines(Integer.MAX_VALUE);
+            back.setOnClickListener(v->returnToSectionIndex());
+            heading.addView(back,new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT,ViewGroup.LayoutParams.WRAP_CONTENT));
+            parent.addView(heading);
+            Button jump=createStyledButton(text(id),UI_CARD);
+            jump.setMaxLines(Integer.MAX_VALUE);
+            jump.setOnClickListener(v->jumpToSettingsSection(heading,section));
+            sectionDirectory.addView(jump);
         }
         void addHint(LinearLayout parent, int id) {
             TextView hint = label(text(id), 11, UI_MUTED, false);

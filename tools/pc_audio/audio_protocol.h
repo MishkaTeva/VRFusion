@@ -178,6 +178,79 @@ public:
         return used;
     }
 };
+// A native capture reservation is valid only until its matching release.
+// This helper is independent of audio APIs so the actual loopback path can
+// exercise cancellation, discontinuity and slow native returns offline.
+struct NativeCapturePacket {
+    const uint8_t* samples=nullptr;
+    size_t frames=0;
+    bool silent=false,discontinuous=false;
+};
+constexpr unsigned capture_packet_budget=8;
+// One bounded native pump. CurrentClock returns nullopt on retirement and
+// may throw for expired STATUS. The pre-acquire tick conservatively charges
+// the time spent inside GetBuffer against the existing local queue-age limit;
+// it is NOT a capture/device timestamp. No data are published until the caller
+// returns from this single-threaded pump, including successful ReleaseBuffer.
+// A reported discontinuity invalidates unsent queued PCM only, never the
+// separately owned committed TCP bytes or sequence. Released observes metadata
+// only (no native buffer pointer) and must not run after owner retirement.
+template<class CurrentClock,class Next,class Acquire,class Release,class Released>
+bool capture_current_packets(Queue& queue,CurrentClock&& current_clock,Next&& next,
+                             Acquire&& acquire,Release&& release,Released&& released){
+    using Time=std::chrono::steady_clock::time_point;
+    std::optional<Time> previous;
+    const auto current=[&]()->std::optional<Time>{
+        const auto at=current_clock();
+        if(at&&previous&&*at<*previous)throw std::runtime_error("audio capture clock regressed");
+        if(at)previous=at;
+        return at;
+    };
+    const auto retire=[&](){queue.clear();return false;};
+    try{
+        for(unsigned i=0;i<capture_packet_budget;++i){
+            if(!current())return retire();
+            const auto available=next();
+            const auto admitted=current();
+            if(!admitted)return retire();
+            if(!available)return true;
+            const auto packet=acquire(); // throws only if native acquisition did not succeed
+            bool owned=false;
+            try{
+                const auto received=current();
+                owned=received.has_value();
+                if(owned){
+                    if(packet.frames>sample_rate)throw std::runtime_error("unexpectedly large WASAPI packet");
+                    if(packet.frames&&!packet.silent&&!packet.samples)throw std::runtime_error("null WASAPI capture buffer");
+                    if(packet.discontinuous)queue.clear();
+                    queue.discard_expired(*received);
+                    // A too-late native return never enters the queue ledger.
+                    // Only admitted PCM counts there, not all captured frames.
+                    if(local_audio_fresh(*admitted,*received)){
+                        for(size_t at=0;at<packet.frames;){
+                            const size_t take=(std::min)(packet.frames-at,static_cast<size_t>(max_frames));
+                            if(packet.silent)queue.push_silence(take,*admitted);
+                            else queue.push_stereo(packet.samples+at*stereo_frame_bytes,take,*admitted);
+                            at+=take;
+                        }
+                    }
+                }
+            }catch(...){
+                release(packet.frames);
+                throw;
+            }
+            // Exactly once, including if native ReleaseBuffer itself reports
+            // failure. Do not retry an already entered native release call.
+            release(packet.frames);
+            if(!owned)return retire();
+            const auto complete=current();
+            if(!complete)return retire();
+            queue.discard_expired(*complete);
+            released(packet.frames);
+        }
+        return true;
+    }catch(...){queue.clear();throw;}
+}
 // Render into one acquired native buffer. CurrentClock returns nullopt on
 // retirement and may reject an expired STATUS. The acquired buffer must be
 // released exactly once, even if a later owner observation fails or throws.

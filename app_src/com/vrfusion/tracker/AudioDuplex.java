@@ -33,7 +33,16 @@ final class AudioDuplex implements AutoCloseable {
             () -> Log.w(TAG,"AudioRecord release uncertain; capture quarantined until process restart"));
     // Playback ownership also survives a cancelled socket or a stalled vendor
     // write/configure/release. Never overlap two native playback tracks.
-    private static final AudioWire.PlaybackOwner<AudioTrack> PLAYBACK = new AudioWire.PlaybackOwner<>(AudioTrack::release);
+    private static final AudioWire.PlaybackOwner<AudioTrack> PLAYBACK = new AudioWire.PlaybackOwner<>(AudioDuplex::releasePlaybackTrack);
+    // The exact playback worker owns this handle until release returns. Silence
+    // before retiring queued native PCM, even if the session has been revoked.
+    // A gain refusal must not prevent release; uncertain release still quarantines.
+    private static void releasePlaybackTrack(AudioTrack track){
+        try{
+            if(track.setVolume(0f)!=AudioTrack.SUCCESS)Log.w(TAG,"Playback retirement gain rejected");
+        }catch(RuntimeException e){Log.w(TAG,"Playback retirement gain unavailable",e);}
+        finally{track.release();}
+    }
     private final VRFusionService service;
     private final InetAddress selectedPc;
     private final String token;
@@ -388,14 +397,17 @@ final class AudioDuplex implements AutoCloseable {
                 }
             }catch(IOException|InterruptedException|RuntimeException e){close();}
         }
-        private AudioTrack createTrack(AudioWire.PlaybackOwner.Lease<AudioTrack> owner,long epoch){
+        private boolean playbackAudible(long epoch,Object muteEpoch){
+            return playbackCurrent(epoch)&&MainActivity.playbackMuteState().allows(muteEpoch);
+        }
+        private AudioTrack createTrack(AudioWire.PlaybackOwner.Lease<AudioTrack> owner,long epoch,Object muteEpoch){
             int min=AudioTrack.getMinBufferSize(AudioWire.RATE,AudioFormat.CHANNEL_OUT_STEREO,AudioFormat.ENCODING_PCM_16BIT);
             if(min<=0)return null;
             AudioTrack.Builder b=new AudioTrack.Builder().setAudioAttributes(new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build())
                 .setAudioFormat(new AudioFormat.Builder().setSampleRate(AudioWire.RATE).setEncoding(AudioFormat.ENCODING_PCM_16BIT).setChannelMask(AudioFormat.CHANNEL_OUT_STEREO).build())
                 .setTransferMode(AudioTrack.MODE_STREAM).setBufferSizeInBytes(Math.max(min,AudioWire.MAX_FRAMES*16));
             if(Build.VERSION.SDK_INT>=26)b.setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY);
-            if(!playbackCurrent(epoch))return null;
+            if(!playbackAudible(epoch,muteEpoch))return null;
             return owner.allocate(b::build);
         }
         private void retirePlayback(AudioWire.PlaybackOwner.Lease<AudioTrack> owner){
@@ -418,11 +430,11 @@ final class AudioDuplex implements AutoCloseable {
                     PlaybackMute.Snapshot muteState=MainActivity.playbackMuteState();
                     if(muteEpoch!=muteState.epoch){
                         muteEpoch=muteState.epoch;fade.reset();discardMutedPlayback();
-                        // Even a zero/mute ABA observed after the latch reopened
-                        // re-silences the owned track until a fresh packet.
-                        if(track!=null&&playbackCurrent(trackEpoch)&&lastVolume!=0f){
-                            checkedTrackVolume(track,0f);lastVolume=0f;
-                        }
+                        // Native PCM is not in the Java queue. Even a mute ABA
+                        // observed after reopening must retire the old native
+                        // stream, rather than make any queued PCM audible again.
+                        if(trackOwner!=null){retirePlayback(trackOwner);trackOwner=null;track=null;lastVolume=-1f;}
+                        failed=busyRetry.resetForAuthorization(failed,PLAYBACK.uncertain());
                     }
                     long epoch=playbackEpoch;
                     if(trackEpoch!=epoch){
@@ -440,46 +452,60 @@ final class AudioDuplex implements AutoCloseable {
                         }
                         continue;
                     }
+                    if(muteState.muted()){
+                        // Do not allocate/start an idle native stream while muted.
+                        synchronized(this){if(!closed&&playWanted&&MainActivity.playbackMuteState().epoch==muteEpoch)wait(100);}
+                        continue;
+                    }
+                    if(!playbackAudible(trackEpoch,muteEpoch))continue;
                     if(track==null&&!failed){
-                        // The exact acquired slot is rechecked against a fresh
-                        // clock before native allocation; an expired waiter retires empty.
-                        trackOwner=PLAYBACK.reserve(busyRetry,SystemClock::elapsedRealtime);
+                        // Lease the exact remote and effective mute epochs; revoke
+                        // even a preempted empty reservation before native allocation.
+                        final long allocationEpoch=trackEpoch;
+                        final Object allocationMuteEpoch=muteEpoch;
+                        trackOwner=PLAYBACK.reserve(busyRetry,SystemClock::elapsedRealtime,
+                                ()->playbackAudible(allocationEpoch,allocationMuteEpoch));
                         if(trackOwner==null&&(PLAYBACK.uncertain()||busyRetry.terminal()))failed=true;
                         if(trackOwner!=null){
                             busyRetry.reset();boolean keep=false;
                             try{
-                                if(!playbackCurrent(trackEpoch))continue;
-                                track=createTrack(trackOwner,trackEpoch);
+                                if(!playbackAudible(trackEpoch,muteEpoch))continue;
+                                track=createTrack(trackOwner,trackEpoch,muteEpoch);
+                                // A revoked allocation is not a broken endpoint.
+                                if(!playbackAudible(trackEpoch,muteEpoch))continue;
                                 if(track==null||track.getState()!=AudioTrack.STATE_INITIALIZED
-                                        ||track.getSampleRate()!=AudioWire.RATE||track.getChannelCount()!=2){failed=true;continue;}
-                                if(!playbackCurrent(trackEpoch))continue;
-                                lastVolume=MainActivity.playbackMuteState().gain();checkedTrackVolume(track,lastVolume);
-                                if(!playbackCurrent(trackEpoch))continue;
-                                track.play();keep=playbackCurrent(trackEpoch);
-                            }catch(RuntimeException e){failed=true;Log.w(TAG,"Playback unavailable",e);}
+                                        ||track.getSampleRate()!=AudioWire.RATE||track.getChannelCount()!=2){
+                                    if(playbackAudible(trackEpoch,muteEpoch))failed=true;continue;
+                                }
+                                PlaybackMute.Snapshot volumeState=MainActivity.playbackMuteState();
+                                if(!volumeState.allows(muteEpoch)||!playbackAudible(trackEpoch,muteEpoch))continue;
+                                lastVolume=volumeState.gain();checkedTrackVolume(track,lastVolume);
+                                if(!playbackAudible(trackEpoch,muteEpoch))continue;
+                                track.play();keep=playbackAudible(trackEpoch,muteEpoch);
+                            }catch(RuntimeException e){
+                                // A late allocation/configure failure must not
+                                // poison the subsequent authorization epoch.
+                                if(playbackAudible(trackEpoch,muteEpoch)){failed=true;Log.w(TAG,"Playback unavailable",e);}
+                            }catch(IOException e){if(playbackAudible(trackEpoch,muteEpoch))throw e;}
                             finally{
                                 if(!keep){retirePlayback(trackOwner);trackOwner=null;track=null;lastVolume=-1f;fade.reset();playbackFailed();}
                             }
                         }
                     }
-                    // Observe current combined latches and local attenuation,
-                    // even on an empty queue. Zero is a real mute generation.
-                    // No native PCM write is added on mute, stop, revoke or expiry.
+                    // Positive attenuation is live, even on an empty queue.
+                    // An effective mute instead retires this native generation.
                     if(track!=null){
                         PlaybackMute.Snapshot volumeState=MainActivity.playbackMuteState();
-                        if(volumeState.epoch!=muteEpoch||!playbackCurrent(trackEpoch))continue;
+                        if(!volumeState.allows(muteEpoch)||!playbackAudible(trackEpoch,muteEpoch))continue;
                         float volume=volumeState.gain();
-                        // Never raise a muted track on an empty queue. The
-                        // first fresh packet retains the existing fade-in.
-                        if(volume!=lastVolume&&(volume==0f||lastVolume>0f)){
+                        if(volume!=lastVolume){
                             checkedTrackVolume(track,volume);lastVolume=volume;
                         }
-                        if(volumeState.muted()){fade.reset();playbackFailed();}
                     }
                     AudioWire.Packet packet;
                     synchronized(this){
                         if(playback.isEmpty()&&!closed&&playWanted)wait(100);
-                        if(!playbackCurrent(trackEpoch))continue;
+                        if(!playbackAudible(trackEpoch,muteEpoch))continue;
                         packet=playback.pollFirst();
                         PlaybackDiagnostic d=playbackDiagnostic;if(d!=null&&diagnosticCurrent(d))d.sample.observedQueue(SystemClock.elapsedRealtime(),playback.frames());
                     }
@@ -488,16 +514,13 @@ final class AudioDuplex implements AutoCloseable {
                         if(playbackCurrent(trackEpoch)&&MainActivity.playbackMuteState().allows(muteEpoch))ageDrops.playback();
                         fade.reset();playbackFailed();continue;
                     }
-                    if(track==null||!playbackCurrent(trackEpoch))continue;
+                    if(track==null||!playbackAudible(trackEpoch,muteEpoch))continue;
                     muteState=MainActivity.playbackMuteState();
                     // Mute/unmute can happen while waiting. Discard this old
-                    // packet, clear the queue and reset fade at the next epoch.
-                    if(muteState.epoch!=muteEpoch)continue;
-                    boolean muted=muteState.muted();
+                    // packet, clear the queue and retire the track at the next epoch.
+                    if(!muteState.allows(muteEpoch)||!playbackAudible(trackEpoch,muteEpoch))continue;
                     float vol=muteState.gain();
-                    if(MainActivity.playbackMuteState().epoch!=muteEpoch)continue;
                     if(vol!=lastVolume){checkedTrackVolume(track,vol);lastVolume=vol;}
-                    if(muted){fade.reset();playbackFailed();continue;}
                     // Only transform a queued PLAYBACK packet, once. Retried partial
                     // writes use the same bytes; progress counts actual accepted frames.
                     fade.preparePacket(packet.sequence,packet.data);

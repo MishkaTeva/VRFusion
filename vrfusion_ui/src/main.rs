@@ -36,6 +36,8 @@ mod exclusive_retirement;
 mod android_local_report;
 mod android_local_report_ui;
 mod sidebar_layout;
+mod start_readiness;
+mod settings_jump;
 mod companion_ui;
 mod telemetry;
 mod depth_quality;
@@ -3364,6 +3366,7 @@ impl VRFusionApp {
                        locked: bool, helper_present: bool, phone_key: Option<&phone_hdr::PhoneKey>,
                        support: audio_ui::PhoneAudioSupport) {
         let before = self.audio_preferences.clone();
+        settings_jump::anchor(ui,settings_jump::Target::Audio);
         Self::card(ui, Text::PhoneAudioCard.get(en), |ui| {
             Self::metric(ui, Text::AudioPhoneLink.get(en),
                 if st.phone_connected { Text::AudioLinkConfirmed.get(en) } else { Text::AudioLinkUnknown.get(en) },
@@ -4216,18 +4219,19 @@ impl VRFusionApp {
                 let destination = start_destination(&st);
                 // The top-bar click can start an update earlier in this same frame.
                 let update_in_progress=update_busy||self.update_probe.installing();
-                let can_start = !self.exclusive_handoff.blocks_start() && !self.preview && !update_in_progress && !any_pending && !self.h2_preview.busy() && !target_locked && destination.is_some() && selected_mode_available && selected_bitrate_valid;
+                let readiness=start_readiness::Readiness::evaluate(start_readiness::Gates{
+                    exclusive_retirement_blocked:self.exclusive_handoff.blocks_start(),preview:self.preview,
+                    update_in_progress,operation_pending:any_pending,h2_busy:self.h2_preview.busy(),
+                    selection_locked:target_locked,destination_available:destination.is_some(),
+                    video_mode_available:selected_mode_available,bitrate_valid:selected_bitrate_valid,
+                });
+                let can_start=readiness.can_start();
                 let start_btn = egui::Button::new(egui::RichText::new(Text::StartVR.get(en)).strong().color(egui::Color32::from_rgb(10, 30, 30)))
                     .fill(Self::ACCENT)
                     .rounding(8.0)
                     .min_size(egui::vec2(ui.available_width().min(170.0), 40.0));
-                let ordinary_start=ui.add_enabled(can_start, start_btn)
-                    .on_disabled_hover_text(if update_in_progress { Text::UpdateDownloading.get(en) }
-                    else if !selected_mode_available {
-                        Text::HdrSavedModeUnavailable.get(en)
-                    } else if !selected_bitrate_valid { Text::DolbyP81CbrOnly.get(en) }
-                    else { Text::SpecifyAWiFiIPOrVerify.get(en) })
-                    .clicked();
+                let ordinary_start=readiness.start_button(ui,en,start_btn).clicked();
+                readiness.details_ui(ui,en);
                 let contrast_start=self.tab==Tab::Optics&&sdr_contrast_ui::draw(ui,en,can_start&&!ordinary_start,&st.video_codec,st.stream_fps,st.bitrate_mbps,&mut self.contrast_percent);
                 let center_qp_start=self.tab==Tab::Optics&&crate::sdr_contrast_ui::draw_center_qp(ui,en,can_start&&!ordinary_start&&!contrast_start,&st.video_codec,st.stream_fps,st.bitrate_mbps);
                 let hdr_pip_start=self.tab==Tab::Optics&&crate::sdr_contrast_ui::draw_hdr_pip(ui,en,
@@ -4444,7 +4448,23 @@ impl VRFusionApp {
             .frame(egui::Frame::none().fill(Self::BG).inner_margin(egui::Margin::symmetric(16.0, 12.0)))
             .show(ctx, |ui| {
             let panel_width=Self::bounded_width(ui).min(1600.0);
-            ui.heading(self.tab.title().get(en));
+            if !self.preview&&!closing&&ctx.input(|i|i.focused){
+                // The jump is just navigation. Use the same cleanup path as
+                // the sidebar and consume the exact anchor in this frame.
+                ui.horizontal_wrapped(|ui|{
+                    ui.heading(self.tab.title().get(en));
+                    settings_jump::toggle(ui,en);
+                });
+                if let Some(target)=settings_jump::contents(ui,en){
+                    self.select_tab(target.tab(),&mut pad_current);
+                    self.usb_topology_probe.reconcile(self.usb_topology_allowed(ctx,closing,update_busy),Instant::now());
+                    settings_jump::request(ctx,target);
+                    ctx.request_repaint();
+                }
+            }else{
+                settings_jump::clear(ctx);
+                ui.heading(self.tab.title().get(en));
+            }
             ui.add_space(8.0);
             egui::ScrollArea::vertical().id_salt(("page-scroll",self.tab as u8)).auto_shrink([false,false]).show(ui, |ui| {
                 let page_width=panel_width.min(Self::bounded_width(ui));
@@ -4477,6 +4497,7 @@ impl VRFusionApp {
                         ui.add_space(6.0);
                         Self::responsive_columns(ui, page_width, 850.0, |ui, column| {
                             if column == 0 {
+                                settings_jump::anchor(ui,settings_jump::Target::Devices);
                                 Self::metric_card(ui, Text::Devices.get(en), |ui| {
                                 Self::health(ui, en, Text::Driver.get(en), st.driver_ok);
                                 Self::health(ui, en, Text::TitleOverlay.get(en), st.overlay_ok);
@@ -4486,6 +4507,7 @@ impl VRFusionApp {
                                 Self::metric(ui, "Kinect", skeleton, if st.kinect_tracking { Self::ACCENT } else { Self::MUTED });
                             });
                                 ui.add_space(6.0);
+                                settings_jump::anchor(ui,settings_jump::Target::PhoneStatus);
                                 Self::metric_card(ui, Text::PhoneADB.get(en), |ui| {
                                 let target_changed = self.adb_target.trim() != st.adb_target;
                                 let (connection, color) = if self.preview {
@@ -4546,6 +4568,7 @@ impl VRFusionApp {
                                 self.draw_lan_discovery(ui, &st, en, target_locked, idle_caps_possible,closing);
                             });
                             } else {
+                                settings_jump::anchor(ui,settings_jump::Target::VideoStatus);
                                 Self::metric_card(ui, Text::NavOptics.get(en), |ui| {
                                 let codec = match st.video_codec.as_str() {
                                     "hevc_dovi_p81" => Text::CodecDolbyP81Short.get(en),
@@ -4688,6 +4711,7 @@ impl VRFusionApp {
                                 if !can_recenter{Self::help(ui,Text::ImuMeasuredActionUnavailable.get(en));}
                             });
                                 ui.add_space(6.0);
+                                settings_jump::anchor(ui,settings_jump::Target::RoomFloor);
                                 Self::metric_card(ui, Text::RoomFloor.get(en), |ui| {
                                 let dist = st.driver_sample.and_then(|sample| sample.obstacle_distance(now));
                                 let near = dist.is_some_and(|d| d < st.alert_dist);
@@ -4749,6 +4773,7 @@ impl VRFusionApp {
                                 ui.label(egui::RichText::new(Text::PhysicalAndVRFloorsNotVerifiedAgainst.get(en)).size(14.0).color(Self::MUTED));
                             });
                                 ui.add_space(6.0);
+                                settings_jump::anchor(ui,settings_jump::Target::Session);
                                 Self::card(ui, Text::SESSION.get(en), |ui| {
                                     ui.horizontal_wrapped(|ui| {
                             if ui.add_enabled(!self.preview && !st.serial.is_empty(), egui::Button::new(Text::OpenOnPhone.get(en))).clicked() {
@@ -4779,6 +4804,7 @@ impl VRFusionApp {
                                 });
                             }
                         });
+                        settings_jump::anchor(ui,settings_jump::Target::AndroidReport);
                         Self::card(ui,Text::AndroidReportTitle.get(en),|ui|{
                             android_local_report_ui::draw(ui,en,&mut self.android_local_report,!closing&&!self.preview&&!update_busy&&ctx.input(|i|i.focused));
                         });
@@ -4787,6 +4813,7 @@ impl VRFusionApp {
                     Tab::Optics => {
                         Self::responsive_columns(ui, page_width, 970.0, |ui, column| {
                             if column == 0 {
+                        settings_jump::anchor(ui,settings_jump::Target::Optics);
                         Self::card(ui, Text::PhoneOpticsDisplay.get(en), |ui| {
                             let manual = self.profile_session.manual_permit(Instant::now());
                             Self::help(ui, Text::ProfileManualOnly.get(en));
@@ -4977,6 +5004,7 @@ impl VRFusionApp {
                         });
 
                         ui.add_space(12.0);
+                        settings_jump::anchor(ui,settings_jump::Target::Mount);
                         Self::card(ui,Text::MountPreviewTitle.get(en),|ui|{
                             let allowed=self.mount_preview_allowed(ctx,closing,update_busy);
                             mount_alignment_ui::draw(ui,en,&mut self.mount_alignment,allowed);
@@ -5016,6 +5044,7 @@ impl VRFusionApp {
                             }
                         });
                         ui.add_space(12.0);
+                        settings_jump::anchor(ui,settings_jump::Target::PhoneConnection);
                         Self::card(ui, Text::PhoneConnectionWiFiADB.get(en), |ui| {
                             ui.horizontal_wrapped(|ui| {
                                 Self::field_label(ui, Text::PhoneIP.get(en));
@@ -5033,6 +5062,7 @@ impl VRFusionApp {
                         ui.add_space(6.0);
                         self.draw_audio_card(ui, &st, en, target_locked, audio_helper_present, phone_key.as_ref(), audio_support);
                             } else {
+                        settings_jump::anchor(ui,settings_jump::Target::Video);
                         Self::card(ui, Text::VideoStreamCodecAudio.get(en), |ui| {
                             // Avoid writing a new profile while the launcher is reading it
                             // during start/stop. Once running, selection still stages the next session.
@@ -5326,6 +5356,7 @@ impl VRFusionApp {
                         });
                         ui.add_space(10.0);
                         ui.add_enabled_ui(!stick_locked,|ui|{
+                        settings_jump::anchor(ui,settings_jump::Target::Controller);
                         Self::card(ui, Text::ControllerXInputVirtualVRControllers.get(en), |ui| {
                             ui.horizontal_wrapped(|ui| {
                                 let slot_txt = if eff_slot >= 0 {
@@ -5452,6 +5483,7 @@ impl VRFusionApp {
                         });
 
                         ui.add_space(10.0);
+                        settings_jump::anchor(ui,settings_jump::Target::Remap);
                         Self::card(ui, Text::ButtonRemappingClickAVRButtonThen.get(en), |ui| {
                             if self.binding_vr_action.is_some() || self.binding_vr_axis.is_some() {
                                 ui.label(egui::RichText::new(Text::PressAGamepadButtonEscCancels.get(en)).strong().size(14.0).color(egui::Color32::from_rgb(251, 191, 36)));
@@ -5541,6 +5573,7 @@ impl VRFusionApp {
 
                     Tab::Kinect => {
 
+                        settings_jump::anchor(ui,settings_jump::Target::KinectSensor);
                         Self::card(ui, Text::KinectSensorSelectTitle.get(en), |ui| {
                             use kinect_select::{State,Feedback};
                             Self::help(ui,Text::KinectSensorSdkVisible.get(en));
@@ -5583,6 +5616,7 @@ impl VRFusionApp {
                         Self::kinect_diag_card(ui,&mut self.kinect_diag,driver_current&&!self.preview,en,now);
                         let usb_allowed=self.usb_topology_allowed(ctx,closing,update_busy);
                         let usb_shared=Arc::clone(&self.state);
+                        settings_jump::anchor(ui,settings_jump::Target::UsbTopology);
                         Self::card(ui, Text::UsbTopologyTitle.get(en), |ui| {
                             self.usb_topology_probe.ui(ui,usb_allowed,en,||{
                                 let shared=lock_unpoisoned(&usb_shared);
@@ -5637,6 +5671,7 @@ impl VRFusionApp {
                             twist_fit_manual_ui::draw(ui,en,&mut self.twist_fit_manual,allowed);
                         });
                         let actions = FbtActions::at(st.driver_sample, now, self.preview, sensor_controls_allowed);
+                        settings_jump::anchor(ui,settings_jump::Target::Calibration);
                         Self::card(ui, Text::FbtCalibrationTitle.get(en), |ui| {
                             use telemetry::FbtCalibration::*;
                             ui.label(Text::FbtDescription.get(en));
@@ -5892,6 +5927,7 @@ impl VRFusionApp {
                                 ui.label(if en{"Preview unavailable; compare again on active freeze."}else{"Предпросмотр недоступен; повтори сравнение при активной заморозке."});
                             }
                         });
+                        settings_jump::anchor(ui,settings_jump::Target::KinectTracking);
                         Self::card(ui, Text::Kinect360FullBodyTracking.get(en), |ui| {
                             ui.horizontal_wrapped(|ui| {
                                 let mode_lbl = if st.kinect_seated { Text::ModeSeated.get(en) } else { Text::ModeStandingFullBody.get(en) };
@@ -6085,6 +6121,7 @@ if ui.add_enabled(sensor_controls_allowed,egui::Button::new(Text::SetCurrentAsCe
                     }
 
                     Tab::Overlay => {
+                        settings_jump::anchor(ui,settings_jump::Target::Overlay);
                         Self::card(ui, Text::RustVROverlayRoomRadarFloorGrid.get(en), |ui| {
                             let mode_txt = [Text::OFF.get(en), Text::AUTOOnProximity.get(en), Text::ALWAYSON.get(en)];
                             ui.horizontal_wrapped(|ui| {
@@ -6138,9 +6175,11 @@ if ui.add_enabled(sensor_controls_allowed,egui::Button::new(Text::SetCurrentAsCe
                     }
                 }
                 });
+                settings_jump::apply_to_page(ui);
             });
         });
 
+        settings_jump::finish_frame(ctx);
         if !desktop_seen{self.fbt_desktop.cancel();}
         self.historical_audit.purge_text_state(ctx);
         manual_measurements_ui::purge(&mut self.twist_fit_manual,ctx,twist_fit_manual_ui::id());floor_gravity_manual_ui::purge(&mut self.floor_gravity_manual,ctx);
@@ -9275,6 +9314,69 @@ mod tests {
         assert!(!scope.matches(&app.appkey_scene_scope().unwrap()));
         owner.finish(stage_telemetry::OwnedExit::Clean);
         assert!(app.appkey_scene_scope().is_none());
+    }
+
+    #[test]
+    fn settings_jump_actual_headless_click_scroll_and_cleanup_without_settings_changes() {
+        let root=std::env::temp_dir().join(format!("vrfusion-settings-jump-{}",std::process::id()));
+        assert!(!root.exists());
+        for en in [false,true] {
+            let ctx=egui::Context::default();ctx.set_style(VRFusionApp::control_style());
+            ctx.style_mut(|style|style.animation_time=0.0);
+            let mut app=offline_test_app(&root);app.preview=false;
+            app.audio_scanned=true;app.vrchat_retry_at=Some(Instant::now()+Duration::from_secs(60));
+            app.last_win_save=Instant::now();app.last_helper_check=Instant::now();
+            lock_unpoisoned(&app.state).lang_en=en;
+            let baseline=lock_unpoisoned(&app.state).clone();
+            let audio=app.audio_preferences.clone();let adb=app.adb_target.clone();
+            // No live device probe: optional Kinect fixture has no running driver.
+            let (_tx,cancel,done,worker)=usb_topology_ui::Probe::fake_worker();
+            if en {app.tab=Tab::Kinect;assert!(app.usb_topology_probe.start_fake_for_test(true,Instant::now(),worker));}
+            let draw=|app:&mut VRFusionApp,events:Vec<egui::Event>,focused:bool|ctx.run(egui::RawInput{
+                focused,events,screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(860.,600.))),..Default::default()
+            },|ctx|app.paint(ctx));
+            let find=|out:&egui::FullOutput,label:&str|out.shapes.iter().find_map(|s|match &s.shape{
+                egui::Shape::Text(t) if t.galley.text()==label&&s.clip_rect.contains_rect(t.visual_bounding_rect())=>Some(t.visual_bounding_rect()),_=>None});
+            let click=|app:&mut VRFusionApp,p:egui::Pos2|{
+                let mouse=|pressed|egui::Event::PointerButton{pos:p,button:egui::PointerButton::Primary,pressed,modifiers:egui::Modifiers::NONE};
+                let _=draw(app,vec![egui::Event::PointerMoved(p),mouse(true)],true);
+                draw(app,vec![mouse(false)],true)
+            };
+            let initial=draw(&mut app,vec![],true);
+            let menu=find(&initial,Text::SettingsJump.get(en)).expect("jump menu fully visible at minimum window").center();
+            let _=click(&mut app,menu);
+            let _=draw(&mut app,vec![],true);
+            let _=draw(&mut app,vec![egui::Event::Text(if en{"codec HDR"}else{"КОДЕК HDR"}.into())],true);
+            let filtered=draw(&mut app,vec![],true); // settle the filtered list before interaction
+            let label=format!("{} / {}",Tab::Optics.title().get(en),Text::VideoStreamCodecAudio.get(en));
+            let row=find(&filtered,&label).expect("typing must expose actual matching navigation row").center();
+            let _=draw(&mut app,vec![egui::Event::PointerMoved(row)],true);
+            let out=click(&mut app,row);
+            assert!(app.tab==Tab::Optics,"real menu selection must navigate; en={en}, row={row:?}, still visible={:?}",find(&out,&label));
+            if en{assert!(cancel.load(Ordering::Acquire),"old Kinect worker retires in the navigation frame");done.store(true,Ordering::Release);}
+            let mut next=draw(&mut app,vec![],true);
+            for _ in 0..3{if find(&next,Text::VideoStreamCodecAudio.get(en)).is_some(){break;}next=draw(&mut app,vec![],true);}
+            assert!(find(&next,Text::VideoStreamCodecAudio.get(en)).is_some(),"actual distant video card must become visible after jump; en={en}; rendered={:?}",next.shapes.iter().filter_map(|s|match &s.shape{egui::Shape::Text(t) if t.galley.text()==Text::VideoStreamCodecAudio.get(en)=>Some((t.visual_bounding_rect(),s.clip_rect)),_=>None}).collect::<Vec<_>>());
+            // Scrolling manually after navigation is not overridden by leftover requests.
+            // Move onto the page margin before wheeling; no slider or nested
+            // result list may consume the scroll. Let egui's smooth wheel settle.
+            let _=draw(&mut app,vec![egui::Event::PointerMoved(egui::pos2(220.,350.))],true);
+            for _ in 0..3{let _=draw(&mut app,vec![egui::Event::MouseWheel{unit:egui::MouseWheelUnit::Point,delta:egui::vec2(0.,900.),modifiers:egui::Modifiers::NONE}],true);}
+            let mut moved=draw(&mut app,vec![],true);
+            for _ in 0..8{if find(&moved,Text::VideoStreamCodecAudio.get(en)).is_none(){break;}moved=draw(&mut app,vec![],true);}
+            assert!(find(&moved,Text::VideoStreamCodecAudio.get(en)).is_none(),"manual scroll must move away from the target");
+            let settled=draw(&mut app,vec![],true);
+            assert!(find(&settled,Text::VideoStreamCodecAudio.get(en)).is_none(),"one-shot scroll must not snap back");
+            let st=lock_unpoisoned(&app.state);
+            assert_eq!((st.video_codec.as_str(),st.bitrate_mbps,st.stream_fps),(baseline.video_codec.as_str(),baseline.bitrate_mbps,baseline.stream_fps));
+            assert!(state_optics(&st)==state_optics(&baseline));drop(st);
+            assert_eq!(app.audio_preferences,audio);assert_eq!(app.adb_target,adb);
+            assert!(!app.ui_cfg_dirty&&!app.stream_cfg_dirty&&app.starting.is_none()&&app.stopping.is_none());
+            assert!(app.adb_auto.is_none()&&app.vrchat_probe.is_none());
+            app.preview=true;
+            let preview=draw(&mut app,vec![],true);assert!(find(&preview,Text::SettingsJump.get(en)).is_none());
+        }
+        assert!(!root.exists());
     }
 
     #[test]

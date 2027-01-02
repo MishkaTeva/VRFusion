@@ -12,7 +12,80 @@ public final class DecoderSurfaceGeometryTest {
     }
     private static void check(boolean value){if(!value)throw new AssertionError("geometry contract");}
     private static void size(DecoderSurfaceGeometry.Size s,int w,int h){check(s!=null&&s.width==w&&s.height==h);}
+    private static void layoutEvidence(){
+        // Missing crop metadata is legitimate; partial or unreadable present
+        // edges must not be repaired into a different aspect ratio or padded frame.
+        for(int mask=0;mask<=15;mask++){
+            DecoderSurfaceGeometry.Size direct=DecoderSurfaceGeometry.layout(2176,1088,mask,8,4,2167,1083,false);
+            if(mask==0)size(direct,2176,1088);
+            else if(mask==15)size(direct,2160,1080);
+            else check(direct==null);
+        }
+        check(DecoderSurfaceGeometry.layout(2160,1080,1,Integer.MIN_VALUE,0,2159,1079,false)==null);
+        check(DecoderSurfaceGeometry.layout(2160,1080,15,0,0,Integer.MIN_VALUE,1079,false)==null);
+        check(DecoderSurfaceGeometry.layout(2160,1080,15,0,0,2160,1079,false)==null);
+        check(DecoderSurfaceGeometry.layout(2160,1080,15,0,1,2159,0,false)==null);
+        check(DecoderSurfaceGeometry.layout(2160,1080,16,0,0,2159,1079,false)==null);
+        check(DecoderSurfaceGeometry.layout(4097,1080,0,0,0,0,0,false)==null);
+        check(DecoderSurfaceGeometry.layout(2160,Integer.MIN_VALUE,0,0,0,0,0,false)==null);
+        size(DecoderSurfaceGeometry.layout(2160,1080,15,0,0,2159,1079,false),2160,1080);
+        Fake malformed=new Fake(2160,1080);malformed.values.put("crop-left",null);
+        check(DecoderSurfaceGeometry.read(malformed)==null);
+    }
+    private static void queuedLayouts(){
+        Object peer=new Object(),accepted=new Object();
+        DecoderSurfaceGeometry.Size old=DecoderSurfaceGeometry.layout(1440,720,0,0,0,0,0,false);
+        DecoderSurfaceGeometry.Size fresh=DecoderSurfaceGeometry.layout(2176,1088,15,8,4,2167,1083,false);
+        DecoderSurfaceGeometry.Window decoder1=new DecoderSurfaceGeometry.Window(peer,accepted);
+        DecoderSurfaceGeometry.Window.LayoutUpdate delayed=decoder1.offerLayout(old);
+        DecoderSurfaceGeometry.Window.LayoutUpdate newest=decoder1.offerLayout(fresh);
+        check(!decoder1.claimLayout(delayed)&&!decoder1.layoutCurrent(delayed));
+        check(decoder1.claimLayout(newest)&&decoder1.layoutCurrent(newest)&&newest.size==fresh);
+        check(!decoder1.claimLayout(newest)); // duplicate UI dispatch cannot replay
+        DecoderSurfaceGeometry.Window.LayoutUpdate malformedReplaces=decoder1.offerLayout(old);
+        decoder1.invalidate(); // invalid static FORMAT_CHANGED revokes pending valid evidence
+        check(!decoder1.claimLayout(malformedReplaces)&&!decoder1.layoutCurrent(malformedReplaces));
+        check(decoder1.offerLayout(null)==null);
+        DecoderSurfaceGeometry.Window.LayoutUpdate retired=decoder1.offerLayout(old);
+        decoder1.retire();
+        DecoderSurfaceGeometry.Window decoder2=new DecoderSurfaceGeometry.Window(peer,accepted);
+        // Recovery can preserve the same TCP peer and accepted lifetime, but
+        // the old codec's queued callback cannot mutate the replacement layout.
+        check(decoder1.matches(peer,accepted)&&decoder2.matches(peer,accepted));
+        check(!decoder1.claimLayout(retired)&&!decoder1.layoutCurrent(retired)&&decoder1.offerLayout(fresh)==null);
+        DecoderSurfaceGeometry.Window.LayoutUpdate replacement=decoder2.offerLayout(fresh);
+        check(!decoder2.claimLayout(retired)&&decoder2.claimLayout(replacement));
+
+        DecoderSurfaceGeometry.Window.LayoutUpdate beforeFlush=decoder2.offerLayout(old);
+        DecoderSurfaceGeometry.Window.Probe beforeFlushProbe=decoder2.begin(100);
+        decoder2.flushed();
+        check(!decoder2.claimLayout(beforeFlush)&&!decoder2.layoutCurrent(beforeFlush));
+        check(decoder2.complete(beforeFlushProbe,101,old)==null); // revoked pre-flush readback
+        DecoderSurfaceGeometry.Window.Probe unavailable=decoder2.begin(600);
+        check(decoder2.complete(unavailable,601,null)==null);
+        DecoderSurfaceGeometry.Window.Probe expired=decoder2.begin(1100);
+        check(decoder2.complete(expired,2600,old)==null);
+        // Same codec need not deliver another FORMAT_CHANGED after flush.
+        // Only a valid, timely post-flush Surface submission can re-arm layout.
+        DecoderSurfaceGeometry.Window.Probe real=decoder2.begin(2601);
+        DecoderSurfaceGeometry.Window.LayoutUpdate restored=decoder2.complete(real,2602,fresh);
+        check(restored!=null&&restored.size==fresh&&decoder2.claimLayout(restored));
+        DecoderSurfaceGeometry.Window.Probe later=decoder2.begin(3101);
+        check(decoder2.complete(later,3102,fresh)==null); // no recurring UI updates from diagnostics
+        decoder2.flushed();
+        DecoderSurfaceGeometry.Window.Probe pending=decoder2.begin(3601);
+        decoder2.invalidate(); // new format event supersedes pending flush fallback
+        DecoderSurfaceGeometry.Window.LayoutUpdate format=decoder2.offerLayout(old);
+        check(decoder2.complete(pending,3602,fresh)==null&&decoder2.claimLayout(format));
+        decoder2.flushed(); // already-applied layout doesn't create extra UI work
+        DecoderSurfaceGeometry.Window.Probe applied=decoder2.begin(4101);
+        check(decoder2.complete(applied,4102,old)==null);
+        decoder2.retire();decoder2.flushed();
+        check(decoder2.begin(4601)==null&&!decoder2.layoutCurrent(format));
+    }
     public static void main(String[] args){
+        layoutEvidence();
+        queuedLayouts();
         Fake f=new Fake(2176,1088);
         size(DecoderSurfaceGeometry.read(f),2176,1088);
         f.values.put("crop-left",0);check(DecoderSurfaceGeometry.read(f)==null);

@@ -7,12 +7,47 @@ final class GyroFreshness {
     static final long HOLD_NS = 50_000_000L;
     private long timestamp,observedTimestamp;
 
+    /** Immutable local coordinate frame. Identity, not its boolean value,
+     * distinguishes a 90 -> 270 -> 90 display change from the original basis. */
+    static final class LandscapeStamp {
+        final boolean flipped;
+        private final long boundary;
+        private LandscapeStamp(boolean flipped,long boundary){this.flipped=flipped;this.boundary=boundary;}
+        float localX(float deviceY){return flipped?deviceY:-deviceY;}
+        float localY(float deviceX){return flipped?-deviceX:deviceX;}
+    }
+    private LandscapeStamp landscape;
+    private long landscapeReceiptFloor;
+    GyroFreshness(){this(false);}
+    GyroFreshness(boolean flipped){landscape=new LandscapeStamp(flipped,0L);}
     void reset() { timestamp = observedTimestamp = 0L; }
+
+    // Caller holds the pose lock. Retire the transformed rate together with
+    // the old coordinate frame; even pre-boundary sensor events delivered later
+    // cannot regain authority. A duplicate display notification is harmless.
+    boolean changeLandscape(boolean flipped,long now){
+        if(landscape.flipped==flipped)return false;
+        long boundary=Math.max(landscapeReceiptFloor,Math.max(landscape.boundary,Math.max(observedTimestamp,now)));
+        landscapeReceiptFloor=boundary;
+        landscape=new LandscapeStamp(flipped,boundary);
+        reset();return true;
+    }
+    LandscapeStamp landscapeAt(long sample){return sample>landscape.boundary?landscape:null;}
+    LandscapeStamp captureLandscape(long sample,long receipt){
+        // Observe the trusted callback clock, not a possibly future sensor
+        // timestamp. Different sensor streams may have reordered timestamps.
+        if(receipt<0L||receipt<landscapeReceiptFloor)return null;
+        landscapeReceiptFloor=receipt;
+        return sample<=receipt?landscapeAt(sample):null;
+    }
+    boolean currentLandscape(LandscapeStamp stamp){return stamp!=null&&stamp==landscape;}
 
     /** A fresh invalid vector retires the old rate proof; a duplicate/older
      * callback cannot retire newer proof or restore a pre-fault vector. */
-    boolean accept(long sample,long now,float x,float y,float z) {
-        if(sample<=0L||sample<=observedTimestamp||now<sample||now-sample>=HOLD_NS)return false;
+    boolean accept(long sample,long now,float x,float y,float z){return accept(landscapeAt(sample),sample,now,x,y,z);}
+    boolean accept(LandscapeStamp stamp,long sample,long now,float x,float y,float z) {
+        if(!currentLandscape(stamp)||sample<=stamp.boundary||sample<=0L||sample<=observedTimestamp
+                ||now<landscapeReceiptFloor||now<sample||now-sample>=HOLD_NS)return false;
         observedTimestamp=sample;
         if(!KvriPacket.gyroRateUsable(x,y,z)){timestamp=0L;return false;}
         timestamp=sample;return true;

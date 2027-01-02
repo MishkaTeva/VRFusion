@@ -128,31 +128,25 @@ public:
         require(client_->GetService(IID_PPV_ARGS(&capture_)),"WASAPI loopback service");start();
     }
     const clock_evidence::CaptureCounts& clock_counts() const noexcept {return clock_.counts();}
-    void pump(Queue& q){
-        for(unsigned i=0;i<8;++i){
-            UINT32 frames=0;require(capture_->GetNextPacketSize(&frames),"WASAPI capture packet");if(!frames)break;
-            BYTE* data=nullptr;DWORD flags=0;UINT64 firstFrame=0,qpc100ns=0;
-            const HRESULT status=capture_->GetBuffer(&data,&frames,&flags,
+    template<class CurrentClock>
+    bool pump(Queue& q,const CurrentClock& current_clock){
+        DWORD flags=0;UINT64 firstFrame=0,qpc100ns=0;HRESULT status=E_FAIL;
+        return capture_current_packets(q,current_clock,[&](){
+            UINT32 frames=0;require(capture_->GetNextPacketSize(&frames),"WASAPI capture packet");return frames;
+        },[&](){
+            BYTE* data=nullptr;UINT32 frames=0;flags=0;firstFrame=0;qpc100ns=0;
+            status=capture_->GetBuffer(&data,&frames,&flags,
                 clock_enabled_?&firstFrame:nullptr,clock_enabled_?&qpc100ns:nullptr);
             require(status,"WASAPI capture buffer");
-            const auto queued=Clock::now(); // shared local receipt for all chunks of this buffer
-            try{
-                if(frames>sample_rate)throw std::runtime_error("unexpectedly large WASAPI packet");
-                for(UINT32 at=0;at<frames;){
-                    const UINT32 take=std::min<UINT32>(frames-at,max_frames);
-                    if(flags&AUDCLNT_BUFFERFLAGS_SILENT)q.push_silence(take,queued);
-                    else{
-                        if(!data)throw std::runtime_error("null WASAPI capture buffer");
-                        q.push_stereo(data+size_t(at)*stereo_frame_bytes,take,queued);
-                    }
-                    at+=take;
-                }
-            }catch(...){capture_->ReleaseBuffer(frames);throw;}
-            require(capture_->ReleaseBuffer(frames),"WASAPI capture release");
-            // This instance and its explicit endpoint live for one bridge only.
-            // Observe the original released packet once, not its queue chunks.
-            if(clock_enabled_)clock_.observe({{1,1},status,frames,flags,firstFrame,{qpc100ns},sample_rate});
-        }
+            return NativeCapturePacket{data,frames,(flags&AUDCLNT_BUFFERFLAGS_SILENT)!=0,
+                (flags&AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY)!=0};
+        },[&](size_t frames){
+            require(capture_->ReleaseBuffer(static_cast<UINT32>(frames)),"WASAPI capture release");
+        },[&](size_t frames){
+            // The existing opt-in clock evidence observes the original
+            // successfully released packet, not its queue chunks.
+            if(clock_enabled_)clock_.observe({{1,1},status,static_cast<UINT32>(frames),flags,firstFrame,{qpc100ns},sample_rate});
+        });
     }
 };
 class Render:public AudioClient{
@@ -451,7 +445,7 @@ int bridge(const Args& a,std::string token,const Lifetime& life){
             now=Clock::now();
             if(!status_fresh(last_status,now))throw std::runtime_error("phone audio status timeout");
         }
-        if(capture)capture->pump(tx);
+        if(capture&&!capture->pump(tx,current_wire_clock))break;
         if(a.synth_playback&&now>=next_synth){
             std::array<uint8_t,max_payload> b{};for(size_t i=0;i<b.size();++i)b[i]=static_cast<uint8_t>((i+tx_frames)%251);
             tx.push_stereo(b.data(),max_frames,now);next_synth=now+Ms(10);

@@ -275,17 +275,25 @@ public class VRFusionService extends Service implements SensorEventListener {
             int rot = display.getRotation();
             if (rot == android.view.Surface.ROTATION_270 || rot == android.view.Surface.ROTATION_90) {
                 boolean flipped = (rot == android.view.Surface.ROTATION_270);
-                if (flipped != isLandscapeFlipped) {
-                    isLandscapeFlipped = flipped;
-                    // Recenter is intentional when the sensor frame changes by
-                    // 180 degrees. It consumes any pending video recenter just
-                    // like an explicit user request, but initialization of an
-                    // inactive/stale service cannot consume another lifetime.
-                    if (activeService == this && isRunning) autoRecenter.manualRequest(needRecenter);
+                synchronized(curQuat){
+                    if(activeService!=this||!gyroFreshness.changeLandscape(flipped,SystemClock.elapsedRealtimeNanos()))return;
+                    isLandscapeFlipped=flipped;
+                    // Both axes change sign: an old transformed gyro cannot be
+                    // paired with the next landscape quaternion, even if fresh.
+                    poseLandscape=null;
+                    lastLocalWx=lastLocalWy=lastLocalWz=0f;
+                    curGyro[0]=curGyro[1]=curGyro[2]=0f;
+                    lastSendNanos=0L;
+                    // A calibration flag burst belongs to its committed pose,
+                    // not the old landscape after this boundary. A reliable
+                    // new horizontal recenter will arm its own ten packets.
+                    recenterFlagPackets.clear();
+                    // Recenter is intentional for the new sensor frame. Keep
+                    // its request in the same commit fence as the orientation;
+                    // a stale service cannot consume another tracking lifetime.
+                    if(isRunning)autoRecenter.manualRequest(needRecenter);
                     else needRecenter.request();
-                    synchronized(curQuat){
-                        if(activeService==this&&isRunning)clearStillnessMotionLocked();
-                    }
+                    clearStillnessMotionLocked();
                 }
             }
         } catch (RuntimeException ignored) {}
@@ -326,7 +334,8 @@ public class VRFusionService extends Service implements SensorEventListener {
     private boolean poseInverted;
     private float lastLocalWx, lastLocalWy, lastLocalWz;
     // Confined to curQuat; cleared with the sensor epoch. Never age gyro by packet time.
-    private final GyroFreshness gyroFreshness = new GyroFreshness();
+    private final GyroFreshness gyroFreshness = new GyroFreshness(VRFusionService.isLandscapeFlipped);
+    private GyroFreshness.LandscapeStamp poseLandscape; // exact committed pose under curQuat
     private final RotationSourceStatus rotationSource = new RotationSourceStatus(); // curQuat lock
     // Actual accepted rotation basis for the local brightness-only diagnostic.
     // These fields never participate in pose, audio, packet or rate policy.
@@ -754,7 +763,7 @@ public class VRFusionService extends Service implements SensorEventListener {
                     // Invalidate only old delivery timing and angular-velocity evidence.
                     lastSendNanos = 0;
                     lastLocalWx = lastLocalWy = lastLocalWz = 0f;
-                    gyroFreshness.reset();
+                    gyroFreshness.reset();poseLandscape=null;
                     curGyro[0] = curGyro[1] = curGyro[2] = 0f;
                 }
             }
@@ -1249,7 +1258,7 @@ public class VRFusionService extends Service implements SensorEventListener {
             lastSendNanos = 0;
             recenterFlagPackets.clear();
             lastLocalWx = lastLocalWy = lastLocalWz = 0f;
-            gyroFreshness.reset();
+            gyroFreshness.reset();poseLandscape=null;
             curGyro[0] = curGyro[1] = curGyro[2] = 0f;
             curRotMat[0] = 1f; curRotMat[1] = 0f; curRotMat[2] = 0f;
             curRotMat[3] = 0f; curRotMat[4] = 1f; curRotMat[5] = 0f;
@@ -1598,31 +1607,27 @@ public class VRFusionService extends Service implements SensorEventListener {
     @Override
     public void onSensorChanged(SensorEvent event) {
         final long generation;
+        final GyroFreshness.LandscapeStamp landscape;
         synchronized (curQuat) {
             if (!isRunning || activeService != this) return;
             generation = sensorEpoch.capture(event.timestamp);
             if (generation == VideoSession.RecenterRequest.SensorEpoch.INVALID) return;
+            landscape=gyroFreshness.captureLandscape(event.timestamp,SystemClock.elapsedRealtimeNanos());
+            if(landscape==null)return;
         }
 
         if (event.sensor.getType() == Sensor.TYPE_GYROSCOPE) {
             float wx = event.values[0];
             float wy = event.values[1];
             float wz = event.values[2];
-            float hx, hy, hz;
-            if (isLandscapeFlipped) {
-                hx =  wy;
-                hy = -wx;
-                hz =  wz;
-            } else {
-                hx = -wy;
-                hy =  wx;
-                hz =  wz;
-            }
+            float hx=landscape.localX(wy),hy=landscape.localY(wx),hz=wz;
             synchronized (curQuat) {
                 if (!isCurrentTracking(generation) ||
-                        !gyroFreshness.accept(event.timestamp, SystemClock.elapsedRealtimeNanos(),hx,hy,hz)) return;
+                        !gyroFreshness.accept(landscape,event.timestamp,SystemClock.elapsedRealtimeNanos(),hx,hy,hz)) return;
                 lastLocalWx = hx; lastLocalWy = hy; lastLocalWz = hz;
-                RollInversion.worldGyro(curRotMat, hx, hy, hz, poseInverted, curGyro);
+                if(gyroFreshness.currentLandscape(poseLandscape))
+                    RollInversion.worldGyro(curRotMat, hx, hy, hz, poseInverted, curGyro);
+                else curGyro[0]=curGyro[1]=curGyro[2]=0f;
             }
             return;
         }
@@ -1649,7 +1654,7 @@ public class VRFusionService extends Service implements SensorEventListener {
             final VideoSession.RecenterRequest.Attempt recenter;
             float candidateYaw, candidateRoll;
             synchronized (curQuat) {
-                if (!isCurrentTracking(generation)) return;
+                if (!isCurrentTracking(generation)||!gyroFreshness.currentLandscape(landscape)) return;
                 recenter = VideoSession.RecenterRequest.prepare(needRecenter, staticNeedRecenter,
                         headingCos2, hasInitialYaw);
                 candidateYaw = hasInitialYaw ? yawOffset : (flipYaw180 ? (float) Math.PI : 0f);
@@ -1663,7 +1668,7 @@ public class VRFusionService extends Service implements SensorEventListener {
             float r10, r11, r12;
             float r20, r21, r22;
 
-            final boolean landscapeFlipped=isLandscapeFlipped;
+            final boolean landscapeFlipped=landscape.flipped;
             if (landscapeFlipped) {
                 // Flipped Landscape (USB on left, front camera on right)
                 r00 =  inR[1]; r01 = -inR[0]; r02 =  inR[2];
@@ -1745,8 +1750,10 @@ public class VRFusionService extends Service implements SensorEventListener {
             synchronized (curQuat) {
                 long rotationReceipt=SystemClock.elapsedRealtimeNanos();
                 if (!isCurrentTracking(generation)||!KvriPacket.rotationFresh(event.timestamp,rotationReceipt)) return;
+                if(!gyroFreshness.currentLandscape(landscape))return;
                 if (!VideoSession.RecenterRequest.commitQuaternion(curQuat, qw, qx, qy, qz,
                         recenter, recenterFlagPackets)) return;
+                poseLandscape=landscape;
                 // Diagnostic only: a selected/registered sensor alone is not measured evidence.
                 boolean acceptedMotion=rotationSource.acceptPose(generation,
                         event.sensor.getType()==Sensor.TYPE_GAME_ROTATION_VECTOR
@@ -1917,9 +1924,12 @@ public class VRFusionService extends Service implements SensorEventListener {
         short flags;
         VideoSession.RecenterRequest.PacketFlags.Ticket pulse;
         long capturedGyro;
+        final GyroFreshness.LandscapeStamp landscape;
         synchronized (curQuat) {
             long captureNow=SystemClock.elapsedRealtimeNanos();
             if (!isCurrentTracking(generation)||!KvriPacket.rotationFresh(rotationTimestamp,captureNow)) return;
+            landscape=poseLandscape;
+            if(!gyroFreshness.currentLandscape(landscape))return;
             sender = imuSocket;
             destination = pcAddress;
             if (sender == null || destination == null) return;
@@ -1945,13 +1955,15 @@ public class VRFusionService extends Service implements SensorEventListener {
                 long sendNow=SystemClock.elapsedRealtimeNanos();
                 if (!isCurrentTracking(generation)||sender!=imuSocket||!destination.equals(pcAddress)
                         ||!KvriPacket.rotationFresh(rotationTimestamp,sendNow)) return;
+                if(poseLandscape!=landscape||!gyroFreshness.currentLandscape(landscape))return;
                 gyroFreshness.clearExpiredPacket(packetBuffer, capturedGyro, rotationTimestamp,
                         sendNow, flags, stampUs, qw, qx, qy, qz, gx, gy, gz);
             }
             sender.send(imuDatagram);
             synchronized(curQuat){
                 // The exact ticket cannot debit a newer calibration/cleared burst.
-                if(isCurrentTracking(generation)&&sender==imuSocket&&destination.equals(pcAddress))
+                if(isCurrentTracking(generation)&&sender==imuSocket&&destination.equals(pcAddress)
+                        &&poseLandscape==landscape&&gyroFreshness.currentLandscape(landscape))
                     recenterFlagPackets.sent(pulse);
             }
             lastImuStampUs=stampUs;

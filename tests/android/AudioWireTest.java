@@ -91,6 +91,107 @@ public final class AudioWireTest {
         retry.reset();check(retry.retry(50)&&retry.retry(60)&&!retry.retry(59)&&!retry.retry(61),"clock rollback above initial tick also retires retry");
         retry.reset();check(retry.retry(0),"new explicit generation resets retry");
     }
+    private static void playbackMuteOwnership()throws Exception {
+        final PlaybackMute mute=new PlaybackMute();
+        final java.util.concurrent.atomic.AtomicInteger allocations=new java.util.concurrent.atomic.AtomicInteger(),
+                releases=new java.util.concurrent.atomic.AtomicInteger();
+        final class NativeTrack {
+            int queued;boolean released;
+            NativeTrack(int buffered){queued=buffered;allocations.incrementAndGet();}
+        }
+        AudioWire.PlaybackOwner<NativeTrack> owner=new AudioWire.PlaybackOwner<>(resource->{
+            check(!resource.released,"exact native track retired once");
+            resource.released=true;resource.queued=0;releases.incrementAndGet();
+        });
+        // Muted startup cannot reserve the native slot or start the busy clock.
+        mute.setLocal(true);final Object muted=mute.snapshot().epoch;
+        AudioWire.PlaybackOwner.BusyRetry budget=new AudioWire.PlaybackOwner.BusyRetry();
+        check(owner.reserve(budget,()->{throw new AssertionError("muted startup touched clock");},
+                ()->mute.snapshot().allows(muted))==null&&!budget.terminal(),"muted startup owns no native slot");
+        mute.setLocal(false);final Object beforeReserve=mute.snapshot().epoch;
+        java.util.concurrent.atomic.AtomicInteger ticks=new java.util.concurrent.atomic.AtomicInteger();
+        // Simulate preemption after reserving the slot, but before final admission.
+        check(owner.reserve(budget,()->{
+            if(ticks.incrementAndGet()==2){mute.setLocalGain(0);mute.setLocalGain(60);}
+            return 0L;
+        },()->mute.snapshot().allows(beforeReserve))==null&&ticks.get()==2&&releases.get()==0,
+                "mute ABA after slot acquisition retires only the empty reservation");
+        final Object beforeAllocate=mute.snapshot().epoch;
+        AudioWire.PlaybackOwner.Lease<NativeTrack> revoked=owner.reserve(budget,()->0L,()->mute.snapshot().allows(beforeAllocate));
+        check(revoked!=null,"fresh epoch acquires freed slot");
+        mute.setRemote(true);mute.setRemote(false);
+        check(revoked.allocate(()->new NativeTrack(9))==null&&allocations.get()==0&&revoked.retire(),
+                "mute ABA after reservation cannot enter native allocation");
+        // A native call which already entered can return a handle despite an
+        // epoch change. It remains owned until its exact worker releases it.
+        final Object beforeNative=mute.snapshot().epoch;
+        AudioWire.PlaybackOwner.Lease<NativeTrack> stale=owner.reserve(budget,()->0L,()->mute.snapshot().allows(beforeNative));
+        NativeTrack buffered=stale.allocate(()->{
+            mute.setLocal(true);mute.setLocal(false);return new NativeTrack(19);
+        });
+        final Object afterNative=mute.snapshot().epoch;
+        check(buffered!=null&&!mute.snapshot().allows(beforeNative)&&mute.snapshot().allows(afterNative),"entered native handle cannot revive old epoch");
+        check(owner.reserve(budget,()->0L,()->mute.snapshot().allows(afterNative))==null&&buffered.queued==19,
+                "fresh epoch cannot overlap stale native stream with buffered PCM");
+        check(stale.retire()&&buffered.released&&buffered.queued==0&&releases.get()==1,"exact old native queue retired");
+        // A new stream starts empty. Positive attenuation alone must not
+        // invalidate the lease, but zero followed by gain restores a new epoch.
+        AudioWire.PlaybackOwner.Lease<NativeTrack> live=owner.reserve(budget,()->0L,()->mute.snapshot().allows(afterNative));
+        mute.setLocalGain(33);
+        NativeTrack clean=live.allocate(()->new NativeTrack(0));
+        check(clean!=null&&clean!=buffered&&clean.queued==0&&allocations.get()==2&&mute.snapshot().allows(afterNative),
+                "fresh stream and positive attenuation retain exact admission");
+        mute.setLocalGain(0);mute.setLocalGain(80);
+        check(!mute.snapshot().allows(afterNative)&&live.retire()&&releases.get()==2&&!owner.uncertain(),
+                "zero-gain ABA still requires distinct native stream");
+        // An uncertain old native release blocks a later unmuted epoch as well.
+        AudioWire.PlaybackOwner<NativeTrack> uncertain=new AudioWire.PlaybackOwner<>(resource->{throw new IllegalStateException("release uncertain");});
+        final Object stuckEpoch=mute.snapshot().epoch;
+        AudioWire.PlaybackOwner.Lease<NativeTrack> stuck=uncertain.reserve(budget,()->0L,()->mute.snapshot().allows(stuckEpoch));
+        check(stuck.allocate(()->new NativeTrack(2))!=null,"uncertain release fixture owns a track");
+        mute.setLocal(true);mute.setLocal(false);final Object replacement=mute.snapshot().epoch;
+        check(!stuck.retire()&&uncertain.uncertain()&&uncertain.reserve(budget,()->0L,()->mute.snapshot().allows(replacement))==null,
+                "unmute cannot bypass quarantine");
+    }
+    private static void playbackBusyReauthorization()throws Exception {
+        final PlaybackMute mute=new PlaybackMute();
+        for(long reopenedAt:new long[]{1999L,2000L,2001L}){
+            java.util.concurrent.atomic.AtomicInteger releases=new java.util.concurrent.atomic.AtomicInteger();
+            AudioWire.PlaybackOwner<Object> owner=new AudioWire.PlaybackOwner<>(resource->releases.incrementAndGet());
+            AudioWire.PlaybackOwner.Lease<Object> old=reserve(owner);old.allocate(Object::new);
+            AudioWire.PlaybackOwner.BusyRetry waiting=new AudioWire.PlaybackOwner.BusyRetry();
+            final Object original=mute.snapshot().epoch;
+            check(owner.reserve(waiting,()->0L,()->mute.snapshot().allows(original))==null,"busy old native worker");
+            check(owner.reserve(waiting,()->1999L,()->mute.snapshot().allows(original))==null&&!waiting.terminal(),"last eligible millisecond busy");
+            // The old release completes while muted. The playback worker may
+            // observe just the resulting ABA (without ever seeing mute=true).
+            mute.setLocal(true);check(old.retire()&&releases.get()==1,"exact old worker released during mute");
+            mute.setLocal(false);final Object reopened=mute.snapshot().epoch;
+            check(!waiting.resetForAuthorization(false,owner.uncertain())&&!waiting.terminal(),"new effective mute generation resets busy budget");
+            AudioWire.PlaybackOwner.Lease<Object> fresh=owner.reserve(waiting,()->reopenedAt,()->mute.snapshot().allows(reopened));
+            check(fresh!=null&&fresh.allocate(Object::new)!=null&&fresh.retire()&&releases.get()==2,
+                    "fresh epoch must acquire free slot at "+reopenedAt);
+        }
+        AudioWire.PlaybackOwner.BusyRetry expired=new AudioWire.PlaybackOwner.BusyRetry();
+        check(expired.retry(0)&&!expired.retry(2000)&&expired.terminal(),"old busy wait already terminal");
+        check(!expired.resetForAuthorization(true,false)&&expired.retry(2001),"new authorization clears only busy expiry failure");
+        expired.reset();check(expired.resetForAuthorization(true,false),"native/framing failure not a busy expiry");
+        check(expired.resetForAuthorization(false,true)&&!expired.terminal(),"uncertain release still a hard failure");
+        // If a factory fails after a mute ABA, the old exact admission is
+        // revoked; it must not be used to attribute failure to the new epoch.
+        AudioWire.PlaybackOwner<Object> available=new AudioWire.PlaybackOwner<>(resource->{throw new AssertionError("no returned native handle");});
+        final Object entering=mute.snapshot().epoch;
+        java.util.function.BooleanSupplier admission=()->mute.snapshot().allows(entering);
+        AudioWire.PlaybackOwner.Lease<Object> revoked=available.reserve(expired,()->2001L,admission);
+        check(revoked!=null,"late allocation exception fixture reserved");
+        try{revoked.allocate(()->{mute.setLocalGain(0);mute.setLocalGain(40);throw new IllegalStateException("old native allocation failed");});throw new AssertionError("expected allocation failure");}
+        catch(IllegalStateException expected){check(!admission.getAsBoolean(),"failure belongs only to revoked epoch");}
+        finally{check(revoked.retire(),"exact empty release after exception");}
+        final Object after=mute.snapshot().epoch;
+        check(!expired.resetForAuthorization(false,available.uncertain()),"revoked failure cannot poison new generation");
+        AudioWire.PlaybackOwner.Lease<Object> newLease=available.reserve(expired,()->2002L,()->mute.snapshot().allows(after));
+        check(newLease!=null&&newLease.retire(),"later allowed epoch gets a clean reservation");
+    }
     private static void playbackIngress()throws Exception {
         check(AudioWire.acceptPlaybackSequence(0,0,100,100)==1,"first playback sequence");
         check(AudioWire.acceptPlaybackSequence(Integer.MAX_VALUE,Integer.MAX_VALUE,100,2599)==Integer.MIN_VALUE,"signed rollover");
@@ -140,6 +241,8 @@ public final class AudioWireTest {
         check(new AudioWire.AgeDrops().snapshot().mic==0,"new connection never inherits count");
         playbackIngress();
         playbackOwnership();
+        playbackMuteOwnership();
+        playbackBusyReauthorization();
         byte[] tone=new byte[1920]; // synthetic stereo PCM impulse pattern, no recorded audio
         for(int i=0;i<tone.length;i++)tone[i]=(byte)(i&255);
         ByteArrayOutputStream out=new ByteArrayOutputStream();

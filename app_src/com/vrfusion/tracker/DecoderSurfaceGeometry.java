@@ -28,20 +28,32 @@ final class DecoderSurfaceGeometry {
             try{sdr=keys.contains("color-transfer")&&keys.integer("color-transfer")==3
                     &&!keys.contains("hdr-static-info")&&!keys.contains("hdr10-plus-info");}
             catch(RuntimeException unknown){/* preserve geometry, not color proof */}
-            if(mask==0)return new Size(width,height,sdr);
-            if(mask!=15||values[0]<0||values[1]<0||values[2]<values[0]||values[3]<values[1]
-                    ||values[2]>=width||values[3]>=height)return null;
-            return new Size(values[2]-values[0]+1,values[3]-values[1]+1,sdr);
+            return layout(width,height,mask,values[0],values[1],values[2],values[3],sdr);
         }catch(RuntimeException unavailable){return null;}
+    }
+
+    /** The same crop contract serves stream layout and sampled submitted output.
+     * Presence is separate from value: a malformed present edge is not absent. */
+    static Size layout(int width,int height,int cropMask,int left,int top,int right,int bottom,boolean sdr){
+        if(width<=0||height<=0||width>4096||height>4096)return null;
+        if(cropMask==0)return new Size(width,height,sdr);
+        if(cropMask!=15||left<0||top<0||right<left||bottom<top||right>=width||bottom>=height)return null;
+        return new Size(right-left+1,bottom-top+1,sdr);
     }
 
     static final class Window {
         static final long PROBE_INTERVAL_MS=500L, MAX_AGE_MS=1500L;
         static final class Probe { private final long at;private Probe(long at){this.at=at;} }
+        static final class LayoutUpdate {
+            final Size size;
+            private LayoutUpdate(Size size){this.size=size;}
+        }
         private final Object peerOutput,accepted;
         private long writeClock=-1L,readClock=-1L,lastProbe=-1L,publishedAt=-1L;
         private boolean retired;
         private Probe pending;
+        private LayoutUpdate latestLayout;
+        private boolean layoutClaimed,layoutAwaitingSubmission;
         private Size size,visualSize;
         private long visualAt=-1L;
         Window(Object peerOutput,Object accepted){this.peerOutput=peerOutput;this.accepted=accepted;}
@@ -57,17 +69,40 @@ final class DecoderSurfaceGeometry {
             size=null;publishedAt=-1L;lastProbe=now;
             pending=new Probe(now);return pending;
         }
-        synchronized void complete(Probe probe,long now,Size result){
-            if(retired||probe==null||probe!=pending)return;
+        synchronized LayoutUpdate complete(Probe probe,long now,Size result){
+            if(retired||probe==null||probe!=pending)return null;
             pending=null;
-            if(now<writeClock||now<probe.at){retire();return;}
+            if(now<writeClock||now<probe.at){retire();return null;}
             writeClock=now;
             visualSize=null;visualAt=-1L;
             if(result!=null&&now-probe.at<MAX_AGE_MS){size=result;publishedAt=probe.at;
                 if(result.sdr){visualSize=result;visualAt=probe.at;}
+                // A codec flush need not emit a new format event. Re-arm only
+                // from the next actual submitted buffer's exact timely readback.
+                if(layoutAwaitingSubmission)return offerLayout(result);
             }
+            return null;
         }
-        synchronized void invalidate(){pending=null;size=null;publishedAt=-1L;visualSize=null;visualAt=-1L;}
+        // Layout callbacks may wait on the UI looper. Only the newest exact
+        // format for this decoder/peer may be consumed, and at most once.
+        synchronized LayoutUpdate offerLayout(Size value){
+            layoutAwaitingSubmission=false;layoutClaimed=false;
+            return latestLayout=retired||value==null?null:new LayoutUpdate(value);
+        }
+        synchronized boolean layoutCurrent(LayoutUpdate update){return !retired&&update!=null&&latestLayout==update;}
+        synchronized boolean claimLayout(LayoutUpdate update){
+            if(!layoutCurrent(update)||layoutClaimed)return false;
+            layoutClaimed=true;
+            return true;
+        }
+        synchronized void invalidate(){pending=null;size=null;publishedAt=-1L;visualSize=null;visualAt=-1L;
+            latestLayout=null;layoutClaimed=false;layoutAwaitingSubmission=false;}
+        synchronized void flushed(){
+            // Preserve a previously applied layout. Only a queued update that
+            // never won UI dispatch needs re-observation after this flush.
+            boolean retry=layoutAwaitingSubmission||(latestLayout!=null&&!layoutClaimed);
+            invalidate();layoutAwaitingSubmission=!retired&&retry;
+        }
         synchronized void retire(){retired=true;invalidate();}
         // During the next metadata query, use only the last exact SDR
         // receipt for a short fixed interval. A failed query/format change,

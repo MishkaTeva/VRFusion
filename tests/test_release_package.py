@@ -1075,6 +1075,100 @@ class ReleasePackage(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     self.build()
 
+    def test_every_existing_updater_path_is_required_before_staging(self):
+        # A ZIP with just the seven EXEs/DLLs, LICENSE and version is not a
+        # portable install. A missing alias also breaks deployed exact-name
+        # update validation even if a fresh installation could work without it.
+        self.assertEqual(len(self.paths), 46)
+        p = self.repo / pc.PAYLOAD_FILE
+        with mock.patch.object(pc, "ArtifactReader", side_effect=AssertionError("invalid list reached staging")):
+            for omitted in self.paths:
+                with self.subTest(omitted=omitted):
+                    p.write_bytes(("\n".join(path for path in self.paths if path != omitted)+"\n").encode("ascii"))
+                    with self.assertRaisesRegex(ValueError, "incomplete PC payload"):
+                        self.build()
+                    self.assertEqual(list(self.out.iterdir()), [])
+
+    def test_plausible_extra_resource_requires_updater_migration(self):
+        p = self.repo / pc.PAYLOAD_FILE
+        for extra in ("driver_vrfusion/resources/input/fixture_extra.json",
+                      "driver_vrfusion/resources/icons/fixture_extra.png",
+                      "driver_vrfusion/resources/fixture_extra.vrresources"):
+            with self.subTest(extra=extra):
+                # The old packager's wildcard accepted these complete inputs,
+                # but an already-deployed updater rejects the unknown ZIP path.
+                (self.repo / extra).write_bytes(b"synthetic extra")
+                p.write_bytes(("\n".join(self.paths+[extra])+"\n").encode("ascii"))
+                with self.assertRaisesRegex(ValueError, "coordinate updater path migration"):
+                    self.build()
+                self.assertEqual(list(self.out.iterdir()), [])
+
+    def test_payload_line_endings_match_updater_without_archive_byte_change(self):
+        p = self.repo / pc.PAYLOAD_FILE
+        lf = "\n".join(self.paths).encode("ascii")
+        p.write_bytes(lf + b"\n")
+        a = self.build()
+        p.write_bytes(lf.replace(b"\n", b"\r\n") + b"\r\n")
+        b = self.build(self.out2)
+        self.assertEqual(a.read_bytes(), b.read_bytes())
+        # Both mixed proper separators and an absent final newline remain
+        # compatible, since the updater splits on optional CR followed by LF.
+        p.write_bytes(lf.replace(b"\n", b"\r\n", 1))
+        self.assertEqual(pc.version_and_payload(self.repo), (self.version, self.paths))
+        p.write_bytes(lf)
+        self.assertEqual(pc.version_and_payload(self.repo), (self.version, self.paths))
+
+    def test_payload_rejects_non_updater_delimiters_and_blank_paths(self):
+        p = self.repo / pc.PAYLOAD_FILE
+        lf = "\n".join(self.paths).encode("ascii")
+        for separator in (b"\r", b"\v", b"\f", b"\x1c", b"\x1d", b"\x1e", b"\r\r\n",
+                          b"\x00", b"\x85", b"\xc2\x85", b"\xe2\x80\xa8", b"\n\n"):
+            with self.subTest(separator=separator):
+                p.write_bytes(lf.replace(b"\n", separator, 1) + b"\n")
+                with self.assertRaises(ValueError):
+                    self.build()
+                self.assertEqual(list(self.out.iterdir()), [])
+        for raw in (b"\n"+lf, lf+b"\n\n", b"\xef\xbb\xbf"+lf):
+            with self.subTest(variant=raw[:12]):
+                p.write_bytes(raw)
+                with self.assertRaises(ValueError):
+                    self.build()
+                self.assertEqual(list(self.out.iterdir()), [])
+
+    def test_payload_list_read_budget_is_inclusive(self):
+        p = self.repo / pc.PAYLOAD_FILE
+        raw = "\n".join(self.paths).encode("ascii")
+        p.write_bytes(raw)
+        with mock.patch.object(pc, "MAX_PC_PAYLOAD_LIST_BYTES", len(raw)):
+            self.assertEqual(pc.version_and_payload(self.repo), (self.version, self.paths))
+            # A terminal LF is valid syntax but would exceed the read budget.
+            p.write_bytes(raw+b"\n")
+            with self.assertRaisesRegex(ValueError, "PC payload list too large"):
+                self.build()
+        p.write_bytes(b"x"*(pc.MAX_PC_PAYLOAD_LIST_BYTES+1))
+        with self.assertRaisesRegex(ValueError, "PC payload list too large"):
+            self.build()
+        self.assertEqual(list(self.out.iterdir()), [])
+
+    def test_verify_only_modes_reject_same_incomplete_path_set(self):
+        archive = self.build()
+        original = archive.read_bytes()
+        manifest_hash = pc.sha256_file(self.manifest)
+        archive_hash = hashlib.sha256(original).hexdigest()
+        _, _, bundle, bundle_path = self.bundle_fixture()
+        bundle_path.write_text(json.dumps(bundle), encoding="utf-8")
+        p = self.repo / pc.PAYLOAD_FILE
+        names = [name for name in self.paths if name != "Start_VR_Session.ps1"]
+        p.write_bytes(("\n".join(names)+"\n").encode("ascii"))
+        with self.assertRaisesRegex(ValueError, "incomplete PC payload"):
+            pc.verify_existing_pc_archive(self.repo, self.manifest, archive, manifest_hash, archive_hash)
+        inspect = mock.Mock(side_effect=AssertionError("invalid list reached APK inspection"))
+        with self.assertRaisesRegex(ValueError, "incomplete PC payload"):
+            pc.verify_bundle(self.repo, bundle_path, inspect)
+        inspect.assert_not_called()
+        self.assertEqual(archive.read_bytes(), original)
+        self.assertEqual(list(self.out2.iterdir()), [])
+
     def test_linked_source_refused(self):
         file = self.repo / "README.md"
         file.unlink()
@@ -1092,6 +1186,8 @@ class ReleaseContracts(unittest.TestCase):
     def test_real_payload_and_android_version(self):
         version, paths = pc.version_and_payload(ROOT)
         self.assertRegex(version, r"^[0-9]+\.[0-9]+\.[0-9]+$")
+        self.assertEqual(len(paths), 46)
+        self.assertEqual(set(paths), pc.COMPATIBLE_PC_PAYLOAD)
         self.assertIn("tools/hdr10plus/stream.py", paths)  # portable HDR10+ fallback
         for p in set(paths) - pc.BINARIES:
             self.assertTrue(pc.inside(ROOT, p).is_file())

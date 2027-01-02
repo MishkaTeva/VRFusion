@@ -1,6 +1,13 @@
 import importlib.util
+import contextlib
+import io
+import json
+import subprocess
+import sys
+import tempfile
 from pathlib import Path
 import unittest
+from unittest import mock
 
 spec = importlib.util.spec_from_file_location("audit_fbt_bindings", Path(__file__).resolve().parents[1] / "tools/vrchat/audit_fbt_bindings.py")
 a = importlib.util.module_from_spec(spec)
@@ -255,6 +262,108 @@ class FbtAuditTest(unittest.TestCase):
         for apply in ("Applying calibration to avatar", "Applying calibration to avatar...",
                       "Applying calibration to avatar... type: 11\t"):
             self.assertEqual(a.audit(rows[:1]+[row(apply)]+rows[2:])["evidence"],"historical_match")
+
+    def test_preparation_fences_previous_attempt_even_before_new_begin(self):
+        previous=[row("Calibrating trackers..."),bind("waist",13)]
+        pending=previous+[row("Preparing for calibration...","15:01:00"),
+                          row("Applying calibration to avatar...","15:01:01"),
+                          bind("right_foot",12,time="15:01:02")]
+        result=a.audit(pending)
+        self.assertEqual(result["status"],"pending")
+        self.assertEqual(result["evidence"],"unknown")
+        self.assertEqual(result["bindings"],a.audit(previous)["bindings"])
+        self.assertEqual(result["primary_count"],1)
+        self.assertIn("apply_not_observed",a.audit(pending,explain=True)["diagnostics"]["reason_codes"])
+        # Valid pending rows still set the high-water mark, so a stale BEGIN
+        # cannot reclaim authority by hiding behind the PREP barrier.
+        stale=[line.replace("15:00:00","15:01:01") for line in self.full_attempt()]
+        fresh=[line.replace("15:00:00","15:01:03") for line in self.full_attempt()]
+        self.assertEqual(a.audit(pending+stale)["evidence"],"unknown")
+        self.assertEqual(a.audit(pending+fresh)["evidence"],"historical_match")
+
+    def test_unique_binding_variants_are_bounded_and_overflow_is_unknown(self):
+        rows=self.full_attempt()
+        for role in range(1000,1100):
+            rows.append(bind("waist",role))
+        result=a.audit(rows)
+        self.assertEqual(result["evidence"],"unknown")
+        self.assertLessEqual(len(result["bindings"]["waist"]),32)
+        self.assertEqual(a.audit(rows+self.full_attempt())["evidence"],"historical_match")
+        limited=a.audit(rows,explain=True)
+        self.assertIn("binding_variant_limit",limited["diagnostics"]["reason_codes"])
+        self.assertEqual(limited["diagnostics"]["binding_variant_limit_per_tracker"],32)
+        # An exact duplicate is harmless, and the next distinct variant after
+        # the capacity boundary is rejected irrespective of primary/secondary.
+        base=self.full_attempt()
+        exact=base+[bind("waist",role) for role in range(1000,1031)]
+        duplicates=exact+[bind("waist",1000)]*100
+        self.assertEqual(a.audit(duplicates)["evidence"],"observed_mismatch")
+        overflow=a.audit(duplicates+[bind("waist",13,"secondary")],explain=True)
+        self.assertEqual(overflow["evidence"],"unknown")
+        self.assertEqual(len(overflow["bindings"]["waist"]),32)
+        self.assertIn("binding_variant_limit",overflow["diagnostics"]["reason_codes"])
+
+    def test_explanation_is_opt_in_reason_scoped_and_never_grants_physical_proof(self):
+        rows=self.full_attempt()
+        cases=(
+            ([],{"no_begin"}),
+            (rows[:1]+rows[2:],{"apply_not_observed"}),
+            (rows+[row("Preparing for calibration...","15:01:00"),bind("waist",24,time="15:01:01")],
+             {"prepare_pending","pending_rows_ignored"}),
+            (rows+[row("Applying calibration to avatar failed","23:59:59")],{"malformed_lifecycle"}),
+            (rows+[row("Applying calibration to avatar").replace("2026.12.25","2026.02.30")],{"invalid_timestamp"}),
+            (rows+[bind("waist",13,time="14:59:59")],{"timestamp_regression"}),
+            (rows+[bind("waist","013")],{"malformed_binding"}),
+            (rows+[bind("private_fixture",13)],{"unrecognized_binding"}),
+            (rows[:-1],{"missing_primary"}),
+            (rows+[bind("waist",24),bind("left_elbow",23,"secondary")],
+             {"unexpected_primary","duplicate_primary","unexpected_secondary"}),
+            (rows,{"historical_mapping_only"}),
+        )
+        for records,expected in cases:
+            with self.subTest(expected=expected):
+                default=a.audit(records)
+                self.assertNotIn("diagnostics",default)
+                result=a.audit(records,explain=True)
+                details=result.pop("diagnostics")
+                self.assertEqual(result,default)
+                self.assertEqual(set(details["reason_codes"]),expected)
+                self.assertEqual(len(details["next_steps"]),len(expected))
+                self.assertFalse(details["physical_tracking_verified"])
+                self.assertFalse(details["profile_changed_by_audit"])
+                self.assertNotIn("private_fixture",str(details))
+        # Fresh nonregressing BEGIN clears prior pending/format reasons.
+        reset=a.audit(rows+[row("Preparing for calibration..."),bind("waist",24),
+                            row("Applying calibration to avatar failed")]+rows,explain=True)
+        self.assertEqual(reset["diagnostics"]["reason_codes"],["historical_mapping_only"])
+
+    def test_cli_explain_uses_explicit_synthetic_log_and_redacts_missing_path(self):
+        script=Path(a.__file__)
+        with tempfile.TemporaryDirectory(prefix="vrfusion-audit-fixture-") as temp:
+            path=Path(temp)/"fixture.log"
+            rows=self.full_attempt()+[bind("private_fixture",13)]
+            path.write_text("\n".join(rows)+"\n",encoding="utf-8")
+            def run(args):
+                return subprocess.run([sys.executable,str(script),"--log",str(path),*args],
+                                      capture_output=True,text=True,timeout=10)
+            plain=run([]);explained=run(["--explain"])
+            self.assertEqual(plain.returncode,0);self.assertEqual(explained.returncode,0)
+            self.assertEqual(plain.stderr,"");self.assertEqual(explained.stderr,"")
+            payload=json.loads(explained.stdout);details=payload.pop("diagnostics")
+            self.assertEqual(payload,json.loads(plain.stdout))
+            self.assertEqual(details["reason_codes"],["unrecognized_binding"])
+            self.assertNotIn("private_fixture",explained.stdout)
+            path=Path(temp)/"private-path-does-not-exist.log"
+            missing=run(["--explain"])
+            self.assertEqual(missing.returncode,2)
+            self.assertEqual(json.loads(missing.stdout)["diagnostics"]["reason_codes"],["unreadable_log"])
+            self.assertNotIn(str(path),missing.stdout+missing.stderr)
+            # No-log lookup is exercised in an isolated empty home only.
+            with mock.patch.object(a.Path,"home",return_value=Path(temp)),contextlib.redirect_stdout(io.StringIO()) as capture:
+                self.assertEqual(a.main(["--explain"]),2)
+            no_log=json.loads(capture.getvalue())
+            self.assertEqual(no_log["diagnostics"]["reason_codes"],["no_log"])
+            self.assertNotIn(temp,capture.getvalue())
 
 
 if __name__ == "__main__":

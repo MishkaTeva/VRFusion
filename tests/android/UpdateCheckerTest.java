@@ -13,6 +13,11 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 public class UpdateCheckerTest {
     private static void require(boolean cond, String message) {
@@ -154,14 +159,15 @@ public class UpdateCheckerTest {
         final int status;
         final String location;
         final byte[] data;
-        boolean closed;Runnable onStatus,onEof;int maxRead=Integer.MAX_VALUE;
+        volatile boolean closed;final AtomicInteger disconnects=new AtomicInteger();
+        Runnable onStatus,onEof;int maxRead=Integer.MAX_VALUE;
         Reply(int status, String location, byte[] data) throws Exception {
             super(new URL("https://github.com/fixture"));
             this.status = status; this.location = location; this.data = data;
         }
         public void connect() {}
         public boolean usingProxy() { return false; }
-        public void disconnect() { closed = true; }
+        public void disconnect() { disconnects.incrementAndGet();closed = true; }
         public int getResponseCode() { if(onStatus!=null)onStatus.run();return status; }
         public String getHeaderField(String key) { return "Location".equals(key) ? location : null; }
         public InputStream getInputStream() throws IOException {
@@ -184,10 +190,109 @@ public class UpdateCheckerTest {
         }
         void closed(int count) {
             require(opened.size() == count, "exact request count");
-            for (int i = 0; i < count; i++) require(replies[i].closed, "all opened connections cleaned up");
+            for (int i = 0; i < count; i++) require(replies[i].closed&&replies[i].disconnects.get()==1,
+                    "all ordinary opened connections cleaned up exactly once");
+        }
+        void cancelledClosed(){
+            require(opened.size()==1&&replies[0].closed&&replies[0].disconnects.get()>=1&&replies[0].disconnects.get()<=2,
+                    "one exact cancelled hop, bounded abort and final close");
         }
     }
 
+    private static void await(CountDownLatch latch,String message) throws InterruptedException {
+        require(latch.await(5,TimeUnit.SECONDS),message);
+    }
+    private static void blockedIo(CountDownLatch latch) throws IOException {
+        try{if(!latch.await(15,TimeUnit.SECONDS))throw new IOException("fixture timeout");}
+        catch(InterruptedException interrupted){Thread.currentThread().interrupt();throw new IOException(interrupted);}
+    }
+    private static final class BlockingReply extends HttpURLConnection {
+        final boolean header;
+        final CountDownLatch reading=new CountDownLatch(1),unblock=new CountDownLatch(1),returned=new CountDownLatch(1),
+                disconnectEntered=new CountDownLatch(1),allowDisconnect=new CountDownLatch(1);
+        final AtomicInteger disconnects=new AtomicInteger(),disconnecting=new AtomicInteger();
+        final AtomicBoolean lateSocket=new AtomicBoolean(),overlap=new AtomicBoolean();
+        final AtomicReference<Thread> closer=new AtomicReference<>();
+        BlockingReply(boolean header)throws Exception{super(new URL("https://github.com/fixture"));this.header=header;}
+        @Override public void connect(){}
+        @Override public boolean usingProxy(){return false;}
+        private void nativeRead()throws IOException{
+            reading.countDown();blockedIo(unblock);
+            // Model a vendor call whose socket becomes live after the first
+            // interrupting close began. The worker must close it once more.
+            lateSocket.set(true);returned.countDown();
+        }
+        @Override public int getResponseCode()throws IOException{if(header)nativeRead();return 200;}
+        @Override public InputStream getInputStream(){return new InputStream(){
+            @Override public int read()throws IOException{nativeRead();return -1;}
+            @Override public int read(byte[] b,int off,int len)throws IOException{nativeRead();return -1;}
+        };}
+        @Override public void disconnect(){
+            disconnects.incrementAndGet();closer.compareAndSet(null,Thread.currentThread());
+            if(disconnecting.incrementAndGet()>1)overlap.set(true);
+            lateSocket.set(false);disconnectEntered.countDown();
+            unblock.countDown(); // wake the blocked header/body, but keep retirement incomplete
+            try{blockedIo(allowDisconnect);}catch(IOException timeout){throw new IllegalStateException(timeout);}
+            finally{disconnecting.decrementAndGet();}
+        }
+        void release(){unblock.countDown();allowDisconnect.countDown();}
+    }
+    private static void cancellationWhileBlocked(UpdateChecker.UpdateInfo info,File part,File apk,boolean header,boolean redirect)throws Exception{
+        byte[] previous=Files.readAllBytes(apk.toPath());
+        UpdateChecker.VerifiedApk proof=new UpdateChecker.VerifiedApk();
+        UpdateChecker.DownloadCancellation cancellation=new UpdateChecker.DownloadCancellation();
+        BlockingReply blocked=new BlockingReply(header);
+        Reply first=redirect?new Reply(302,"https://release-assets.githubusercontent.com/fixture",null):null;
+        AtomicInteger opened=new AtomicInteger();
+        AtomicReference<Boolean> success=new AtomicReference<>(),accepted=new AtomicReference<>();
+        AtomicReference<Throwable> failure=new AtomicReference<>();
+        CountDownLatch finished=new CountDownLatch(1),cancelReturned=new CountDownLatch(1);
+        Thread worker=new Thread(()->{
+            try{success.set(proof.download(info,part,apk,url->{
+                int index=opened.getAndIncrement();
+                if(first!=null&&index==0)return first;
+                if(index==(first==null?0:1))return blocked;
+                throw new IOException("unexpected request");
+            },n->{},()->0L,cancellation));}
+            catch(Throwable error){failure.set(error);}finally{finished.countDown();}
+        },"fixture-download");
+        Thread gesture=new Thread(()->{try{accepted.set(cancellation.cancel());}finally{cancelReturned.countDown();}},"fixture-ui");
+        worker.setDaemon(true);gesture.setDaemon(true);worker.start();
+        try{
+            await(blocked.reading,"native header/body entered");
+            if(first!=null)require(first.closed&&first.disconnects.get()==1,"old redirect already retired");
+            gesture.start();await(cancelReturned,"cancel gesture may not block on vendor disconnect");
+            require(Boolean.TRUE.equals(accepted.get())&&!cancellation.cancel(),"one cancellation worker per gesture");
+            await(blocked.disconnectEntered,"cancel must proactively disconnect active network call");
+            require(blocked.closer.get()!=gesture&&blocked.closer.get()!=worker,"disconnect off UI while old worker is blocked");
+            await(blocked.returned,"abort woke the old native read");
+            require(!finished.await(150,TimeUnit.MILLISECONDS),"download must retain its lifetime until exact disconnect retires");
+            require(proof.resolve(apk)==null,"cancel immediately revokes provider proof");
+        }finally{blocked.release();worker.join(5000);if(gesture.isAlive())gesture.join(5000);}
+        require(!worker.isAlive()&&failure.get()==null&&Boolean.FALSE.equals(success.get()),"cancelled worker retired without proof");
+        require(blocked.disconnects.get()==2&&!blocked.lateSocket.get()&&!blocked.overlap.get()&&opened.get()==(first==null?1:2),
+                "one exact connection abort and final sequential close, no late socket/replacement hop");
+        if(first!=null)require(first.disconnects.get()==1,"cancel cannot touch retired redirect");
+        require(!part.exists()&&proof.resolve(apk)==null&&Arrays.equals(previous,Files.readAllBytes(apk.toPath())),
+                "cancel cleanup preserves prior cache and removes only part");
+    }
+    private static void cancellationBeforeAttach(UpdateChecker.UpdateInfo info,File part,File apk)throws Exception{
+        UpdateChecker.VerifiedApk proof=new UpdateChecker.VerifiedApk();
+        UpdateChecker.DownloadCancellation cancellation=new UpdateChecker.DownloadCancellation();
+        Reply reply=new Reply(200,null,new byte[0]);
+        AtomicInteger responses=new AtomicInteger();reply.onStatus=responses::incrementAndGet;
+        CountDownLatch opening=new CountDownLatch(1),returnConnection=new CountDownLatch(1);
+        AtomicReference<Boolean> success=new AtomicReference<>();
+        Thread worker=new Thread(()->success.set(proof.download(info,part,apk,url->{
+            opening.countDown();blockedIo(returnConnection);return reply;
+        },n->{},()->0L,cancellation)),"fixture-opening");
+        worker.setDaemon(true);worker.start();
+        try{await(opening,"factory entered");require(cancellation.cancel(),"cancel before connection attach");}
+        finally{returnConnection.countDown();worker.join(5000);}
+        require(!worker.isAlive()&&Boolean.FALSE.equals(success.get())&&responses.get()==0
+                &&reply.disconnects.get()==1&&!part.exists()&&proof.resolve(apk)==null,
+                "connection returned after cancel retired once, with no request/body/proof");
+    }
     private static void downloadAndState() throws Exception {
         byte[] bytes = "non-APK local update fixture".getBytes(StandardCharsets.UTF_8);
         byte[] sha = MessageDigest.getInstance("SHA-256").digest(bytes);
@@ -302,7 +407,7 @@ public class UpdateCheckerTest {
             Network stopped=new Network(new Reply(200,null,bytes));
             require(!proof.download(info,part,apk,stopped,n->{require(n==bytes.length,"fixture exact bytes");during.cancel();},()->0L,during),
                     "cancel after bytes but before verification rejected");
-            stopped.closed(1);
+            stopped.cancelledClosed();
             require(!part.exists()&&proof.resolve(apk)==null&&Arrays.equals(Files.readAllBytes(apk.toPath()),new byte[]{0}),
                     "cancellation keeps prior untrusted cache and removes only part");
             // A cancellation can beat the queued main-looper completion even
@@ -320,6 +425,9 @@ public class UpdateCheckerTest {
             Network retryNet=new Network(new Reply(200,null,bytes));
             require(proof.download(info,part,apk,retryNet),"replacement succeeds");retryNet.closed(1);
             require(apk.equals(proof.resolve(apk)),"replacement proof independent of cancelled token");
+            cancellationWhileBlocked(info,part,apk,true,false);
+            cancellationWhileBlocked(info,part,apk,false,true);
+            cancellationBeforeAttach(info,part,apk);
         } finally {
             Files.deleteIfExists(part.toPath());
             Files.deleteIfExists(apk.toPath());

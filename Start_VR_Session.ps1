@@ -2497,7 +2497,9 @@ try {
     $sessionPrerequisites = {
     if ($phoneTrackingLease) { $phoneTrackingLease.Phase='steamvr-prepare' }
     if ($isWindowsHost) { Prepare-VrfusionRenderCapLease -Heartbeat { Update-PhoneTrackingLease $phoneTrackingLease; Update-ImuSession $imuSession } }
+    if (Test-Cancelled) { break SessionBody }
     if ($phoneTrackingLease) { $phoneTrackingLease.Phase='steamvr-start' }
+    $coldSteamVrClock=$null
     if (!(Get-Process -Name 'vrcompositor' -ErrorAction SilentlyContinue)) {
         $steamPath = $env:VRFUSION_STEAM_EXE
         if (!$steamPath -and $env:OS -eq 'Windows_NT') {
@@ -2511,14 +2513,23 @@ try {
             throw 'Steam executable not found. Open SteamVR or set VRFUSION_STEAM_EXE.'
         }
         # Room bounds must come from SteamVR Room Setup, not a bundled template.
+        if (Test-Cancelled) { break SessionBody }
+        if ($isWindowsHost) { $coldSteamVrClock=[Diagnostics.Stopwatch]::StartNew() }
         Start-Process -FilePath $steamPath -ArgumentList '-applaunch 250820'
-        $readyClock = [Diagnostics.Stopwatch]::StartNew()
-        while (!(Test-Cancelled) -and $readyClock.ElapsedMilliseconds -lt 6000) {
-            if ((Get-Process -Name 'vrserver' -ErrorAction SilentlyContinue) -and
-                    (Get-Process -Name 'vrcompositor' -ErrorAction SilentlyContinue)) {
-                break
+        if ($isWindowsHost) {
+            # Cold Steam startup can outlive a process-only wait. The render
+            # cap gate waits for both processes AND the verified active HMD,
+            # using this one deadline and the existing owned-lease heartbeat.
+            Write-Host 'Waiting up to 45 seconds for SteamVR and the verified VRFusion headset.'
+        } else {
+            $readyClock = [Diagnostics.Stopwatch]::StartNew()
+            while (!(Test-Cancelled) -and $readyClock.ElapsedMilliseconds -lt 6000) {
+                if ((Get-Process -Name 'vrserver' -ErrorAction SilentlyContinue) -and
+                        (Get-Process -Name 'vrcompositor' -ErrorAction SilentlyContinue)) {
+                    break
+                }
+                Wait-Session 200
             }
-            Wait-Session 200
         }
     }
     if (Test-Cancelled) { break SessionBody }
@@ -2526,7 +2537,7 @@ try {
 
     if ($isWindowsHost) {
         if ($phoneTrackingLease) { $phoneTrackingLease.Phase='steamvr-render-cap' }
-        $renderCapLease=Start-VrfusionRenderCapLease $requestedEyeCap -Heartbeat { Update-PhoneTrackingLease $phoneTrackingLease; Update-ImuSession $imuSession }
+        $renderCapLease=Start-VrfusionRenderCapLease $requestedEyeCap -ColdStartupClock $coldSteamVrClock -Heartbeat { Update-PhoneTrackingLease $phoneTrackingLease; Update-ImuSession $imuSession }
         if (Test-Cancelled) { break SessionBody }
         if (!$renderCapLease) { throw 'SteamVR render recommendation ceiling not established.' }
     }

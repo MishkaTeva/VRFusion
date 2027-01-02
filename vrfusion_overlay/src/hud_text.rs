@@ -1,4 +1,5 @@
 //! User-facing copy for the OpenVR overlay. Radar uses the built-in ASCII bitmap font.
+use super::radar_status::{Availability,UnknownMap};
 
 pub(super) const FLOOR_OVERLAY_NAME: &str = "VRFusion Floor & Obstacles";
 pub(super) const RADAR_OVERLAY_NAME: &str = "VRFusion Room Radar HUD";
@@ -8,6 +9,24 @@ pub(super) const RADAR_NO_DATA: &str = "NO CURRENT RADAR DATA";
 pub(super) const RADAR_UNKNOWN_NOT_SAFE: &str = "UNKNOWN IS NOT SAFE";
 // The unknown classification covers sparse grid OR unavailable distance.
 pub(super) const RADAR_LOW_GRID: &str = "RADAR UNKNOWN";
+pub(super) fn partial_reason(availability:Availability)->(&'static str,&'static str) {
+    match availability {
+        Availability::Waiting=>("WAITING FOR RADAR PACKET","CHECK VRFUSION SESSION"),
+        Availability::Stale=>("RADAR STREAM STALE","CHECK SESSION CONNECTION"),
+        Availability::HeadUnavailable=>("NO HEAD TRACKING","CHECK KINECT VIEW"),
+        Availability::GridMissing=>("NO CURRENT ROOM GRID","CHECK DEPTH SENSOR"),
+        Availability::DistanceInvalid=>("INVALID RADAR DISTANCE","CHECK DEPTH SENSOR"),
+        // Defensive copy only; a live map uses render_radar_hud.
+        Availability::Radar=>(RADAR_LOW_GRID,"CHECK RADAR STATUS"),
+    }
+}
+pub(super) fn unknown_map(reason:UnknownMap)->&'static str {
+    match reason {
+        UnknownMap::Range=>"RADAR RANGE UNKNOWN",
+        UnknownMap::Sparse=>"RADAR GRID SPARSE",
+        UnknownMap::Other=>RADAR_LOW_GRID,
+    }
+}
 pub(super) const HAND_REPORTED: &str = "HAND Y REPORTED";
 pub(super) const MAP_ONLY: &str = "MAP ONLY";
 pub(super) fn target(located:bool)->&'static str {
@@ -56,6 +75,14 @@ mod tests {
     #[test]
     fn hud_copy_preserves_values_and_placeholders() {
         assert_eq!(RADAR_LOW_GRID, "RADAR UNKNOWN");
+        assert_eq!(partial_reason(Availability::Waiting),("WAITING FOR RADAR PACKET","CHECK VRFUSION SESSION"));
+        assert_eq!(partial_reason(Availability::Stale),("RADAR STREAM STALE","CHECK SESSION CONNECTION"));
+        assert_eq!(partial_reason(Availability::HeadUnavailable),("NO HEAD TRACKING","CHECK KINECT VIEW"));
+        assert_eq!(partial_reason(Availability::GridMissing),("NO CURRENT ROOM GRID","CHECK DEPTH SENSOR"));
+        assert_eq!(partial_reason(Availability::DistanceInvalid),("INVALID RADAR DISTANCE","CHECK DEPTH SENSOR"));
+        assert_eq!(unknown_map(UnknownMap::Range),"RADAR RANGE UNKNOWN");
+        assert_eq!(unknown_map(UnknownMap::Sparse),"RADAR GRID SPARSE");
+        assert_eq!(unknown_map(UnknownMap::Other),RADAR_LOW_GRID);
         assert_eq!(MAP_ONLY, "MAP ONLY");
         assert_eq!(target(true), "TARGET:ON");
         assert_eq!(target(false), "TARGET:--");
