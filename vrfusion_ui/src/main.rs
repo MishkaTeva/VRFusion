@@ -26,6 +26,7 @@ mod adb_inventory;
 mod h2_preview;
 mod sdr_contrast_ui;
 mod audio_ui;
+mod stream_presets;
 mod lan_discovery;
 mod lan_route_prep;
 mod text;
@@ -88,6 +89,7 @@ mod render_timing_evidence;
 mod decoder_activity;
 mod diagnostic;
 mod diagnostic_snapshot;
+mod history_chart;
 mod port_preflight;
 mod firewall_preflight;
 mod firewall_ui;
@@ -1283,7 +1285,8 @@ struct VRFusionApp {
     lens_fit_manual: lens_fit_manual::Manual,
     neck_fit_manual: neck_fit_manual::Manual,
     config_writer: Option<ConfigWriter>,
-    config_retry: [std::cell::Cell<SaveRetry>; 3],
+    config_retry: [std::cell::Cell<SaveRetry>; ConfigKind::COUNT],
+    stream_presets: stream_presets::Panel,
     pending_start_save: Option<(u64, PendingStartSave)>,
     start_profile_unconfirmed: bool,
     stream_notice_ticket: Option<u64>,
@@ -1360,6 +1363,7 @@ impl VRFusionApp {
         let adb_target = init_state.adb_target.clone();
         let lan_selection = init_state.lan_selection;
         let audio_preferences = init_state.audio_preferences.clone();
+        let stream_presets=if preview {stream_presets::Panel::default()}else{stream_presets::Panel::from_disk(config::load_stream_presets(&root_dir))};
         let config_writer = if preview { None } else { ConfigWriter::new(root_dir.clone()).ok() };
         if !preview && config_writer.is_none() {
             init_state.ui_cfg_save_failed = true; init_state.stream_cfg_save_failed = true; init_state.win_cfg_save_failed = true;
@@ -1469,6 +1473,7 @@ impl VRFusionApp {
             neck_fit_manual: Default::default(),
             config_writer,
             config_retry: Default::default(),
+            stream_presets,
             pending_start_save: None,
             start_profile_unconfirmed: false,
             stream_notice_ticket: None,
@@ -1978,6 +1983,7 @@ impl VRFusionApp {
         let completions=writer.completions();
         if superseded { self.report_start_profile_unconfirmed(); }
         for done in completions.into_iter().flatten() {
+            if done.kind==ConfigKind::Presets {self.stream_presets.complete(done);continue;}
             self.record_config_retry(done.kind,done.success,Instant::now());
             {
                 let mut state=lock_unpoisoned(&self.state);
@@ -1990,6 +1996,7 @@ impl VRFusionApp {
                             if done.success { state.last_log=Some(Notice::Message(Text::StreamProfileSavedNextSession)); }
                         }
                     },
+                    ConfigKind::Presets=>{}, // handled by the preset panel above
                     ConfigKind::Window=>{
                         state.win_cfg_save_failed=!done.success;
                         if !done.success { self.last_win_sig.clear(); }
@@ -3256,12 +3263,37 @@ impl VRFusionApp {
                 (Self::short_audio_name(name, max_chars), name.to_owned())
             }),
         };
+        let filter_id = ui.make_persistent_id((salt, "output_search"));
+        let mut query = if ui.is_enabled() && !endpoints.is_empty() {
+            ui.ctx().data_mut(|d| d.get_temp::<String>(filter_id).unwrap_or_default())
+        } else {
+            ui.ctx().data_mut(|d| d.remove::<String>(filter_id));
+            String::new()
+        };
+        // egui 0.29's ComboBox closes on any click inside its popup. Keep the
+        // editable filter outside it so mouse focus and typing are dependable.
+        if ui.is_enabled() && !endpoints.is_empty() {
+            ui.horizontal(|ui| {
+                let width = (ui.available_width() - 34.0).clamp(1.0, 400.0);
+                ui.add(egui::TextEdit::singleline(&mut query).char_limit(80)
+                    .desired_width(width).hint_text(Text::AudioEndpointSearch.get(en)));
+                if !query.is_empty() && ui.small_button("×").clicked() { query.clear(); }
+            });
+            ui.ctx().data_mut(|d| d.insert_temp(filter_id, query.clone()));
+        }
+        let matches = audio_ui::endpoint_filter_indices(&labels, &query);
+        if !query.trim().is_empty() {
+            ui.weak(format!("{} / {}", matches.len(), endpoints.len()));
+            if matches.is_empty() { ui.weak(Text::AudioEndpointNoMatches.get(en)); }
+        }
         egui::ComboBox::from_id_salt(salt)
             .width(ui.available_width().min(440.0).max(1.0))
             .selected_text(current_short)
             .show_ui(ui, |ui| {
+                // Keep the explicit empty/receive-only choice even when no name matches.
                 ui.selectable_value(selection, None, none_label);
-                for (endpoint, label) in endpoints.iter().zip(&labels) {
+                for i in matches {
+                    let (endpoint, label) = (&endpoints[i], &labels[i]);
                     ui.selectable_value(selection, Some(endpoint.id.clone()), label.short.as_str())
                         .on_hover_text(label.full.as_str());
                 }
@@ -4116,6 +4148,7 @@ impl VRFusionApp {
                                 lock_unpoisoned(&self.state).last_log=Some(Notice::Message(Text::PhoneSettingSkipped));
                             }
                         }
+                        sidebar_layout::width_menu(ui,en);
                         if self.update_probe.cancelled{self.update_probe.cancelled=false;lock_unpoisoned(&self.state).last_log=Some(Notice::Message(Text::UpdateCancelled));}
                         if self.update_probe.failed {
                             self.update_probe.failed=false;
@@ -4368,6 +4401,11 @@ impl VRFusionApp {
                     }
                     diagnostic_snapshot::HistoryAction::None=>{}
                 }
+                if !self.preview&&!closing&&self.diagnostic_history.enabled(){
+                    let (at,scope,driver)=self.pc_history_context();
+                    self.diagnostic_history.reconcile_for_copy(at,scope,driver);
+                    self.diagnostic_history.show_chart(ui,en,at);
+                }
                 self.local_port_probe.ui(ui,!self.preview&&!closing,en);
                 self.firewall_probe.ui(ui,!self.preview&&!closing,en);
                 ui.add_space(9.0);
@@ -4550,6 +4588,10 @@ impl VRFusionApp {
                                     Self::metric(ui,scope,format!("{:.2} s",d.interval.as_secs_f64()),Self::INK);
                                     let queued=if d.complete_au{if en{"Queued access units"}else{"Поставлено AU"}}else{if en{"Queued VCL NAL units"}else{"Поставлено VCL NAL"}};
                                     Self::metric(ui,queued,d.queued.to_string(),Self::INK);
+                                    let input_rate=d.input_mbps();
+                                    let value=input_rate.map(|r|format!("{r:.1}{}",Text::Mbps.get(en))).unwrap_or_else(||Text::NativeScenePayloadRateUnknown.get(en).into());
+                                    Self::metric(ui,Text::PhoneDecoderInputRate.get(en),value,if input_rate.is_some(){Self::INK}else{Self::MUTED});
+                                    Self::help(ui,Text::PhoneDecoderInputRateHelp.get(en));
                                     Self::metric(ui,if en{"Input timeouts / too large"}else{"Таймауты / слишком большие входы"},format!("{} / {}",d.timeouts,d.too_large),Self::INK);
                                     Self::metric(ui,if en{"Decoded ready / coalesced"}else{"Готовые / объединённые выходы"},format!("{} / {}",d.ready,d.coalesced),Self::INK);
                                     Self::metric(ui,if en{"Stale/duplicate presentation frames"}else{"Отброшено старых / повторных кадров"},
@@ -4557,7 +4599,10 @@ impl VRFusionApp {
                                     Self::metric(ui,if en{"Surface submissions (not display FPS)"}else{"Отправлено в Surface (не FPS дисплея)"},d.submitted.to_string(),Self::INK);
                                 }
                                 if path==Some(FrameDeliveryPath::NativeGpu) {
-                                    let (stage,age_drops)=self.owned_stages.as_ref().map(|owner|owner.stage_and_age_with_clock(stage_telemetry::ticks)).unwrap_or_default();
+                                    let (stage,age_drops,rate)=self.owned_stages.as_ref().map(|owner|owner.video_metrics_with_clock(stage_telemetry::ticks)).unwrap_or_default();
+                                    let value=rate.map(|r|format!("{:.1}{} · {} AU / {:.2} s",r.mbps(),Text::Mbps.get(en),r.frames,r.duration_ms as f64/1000.)).unwrap_or_else(||Text::NativeScenePayloadRateUnknown.get(en).into());
+                                    Self::metric(ui,Text::NativeScenePayloadRate.get(en),value,if rate.is_some(){Self::INK}else{Self::MUTED});
+                                    Self::help(ui,Text::NativeScenePayloadRateHint.get(en));
                                     if let Some(d)=age_drops{
                                         Self::metric(ui,if en{"Native stale drops (encode / send)"}else{"Старые кадры NVENC (до кодирования / отправки)"},
                                             format!("{} / {}",d.before_encode,d.before_send),Self::INK);
@@ -5050,6 +5095,24 @@ impl VRFusionApp {
                             if self.phone_hdr_probe.temporary_forward_uncertain() {
                                 ui.label(egui::RichText::new(Text::UsbForwardUncertain.get(en)).color(Self::AMBER));
                             }
+                            let current_preset=stream_presets::Preset::new(&st.video_codec,st.bitrate_mbps,st.stream_fps);
+                            let preset_editable=profile_editable&&!self.preview&&self.config_writer.is_some()&&!update_busy&&!self.update_probe.installing();
+                            if let Some(action)=self.stream_presets.draw(ui,en,preset_editable,current_preset,|codec|mode_available(codec)){
+                                match action {
+                                    stream_presets::Action::Load(preset) if preset_editable&&mode_available(preset.codec)=>{
+                                        st.video_codec=preset.codec.into();st.bitrate_mbps=preset.bitrate;st.stream_fps=preset.fps();
+                                        {let mut g=lock_unpoisoned(&self.state);g.video_codec=st.video_codec.clone();g.bitrate_mbps=st.bitrate_mbps;g.stream_fps=st.stream_fps;}
+                                        self.stage_stream_profile(&st.video_codec,st.bitrate_mbps,st.stream_fps);
+                                    },
+                                    stream_presets::Action::Reload if preset_editable=>{
+                                        self.stream_presets=stream_presets::Panel::from_disk(config::load_stream_presets(&self.root_dir));
+                                    },
+                                    stream_presets::Action::Save(..)|stream_presets::Action::Clear(..) if preset_editable=>{
+                                        let writer=self.config_writer.as_ref();self.stream_presets.write(action,|payload|writer?.submit(ConfigKind::Presets,payload));
+                                    },
+                                    _=>{},
+                                }
+                            }
                             Self::help(ui,Text::VideoNextSessionCompact.get(en));
                             if !mode_available(&st.video_codec) {
                                 ui.label(egui::RichText::new(Text::HdrSavedModeUnavailable.get(en)).color(Self::AMBER));
@@ -5480,14 +5543,17 @@ impl VRFusionApp {
                                 if snapshot.state==State::Waiting {Self::help(ui, Text::KinectSensorChoiceHelp.get(en));}
                                 for (index,available) in snapshot.slots.iter().enumerate(){
                                     let slot=(index+1) as u8;
-                                    let status=if *available {Text::KinectSensorReady} else {Text::KinectSensorNotReady};
+                                    let status=available.label();
                                     ui.horizontal_wrapped(|ui|{
                                         ui.label(format!("Kinect {slot} · {}",status.get(en)));
                                         if snapshot.state==State::Active&&snapshot.selected==slot {ui.colored_label(Self::ACCENT,Text::KinectSensorActive.get(en));}
-                                        if snapshot.state==State::Waiting && ui.add_enabled(*available&&!self.kinect_select.busy()&&!self.preview,egui::Button::new(Text::KinectSensorChoose.get(en))).clicked(){self.kinect_select.choose(slot,now);}
+                                        if snapshot.state==State::Waiting && ui.add_enabled(available.ready()&&!self.kinect_select.busy()&&!self.preview,egui::Button::new(Text::KinectSensorChoose.get(en))).clicked(){self.kinect_select.choose(slot,now);}
                                     });
                                 }
-                                if matches!(snapshot.state,State::Initializing|State::Active|State::Failed|State::Disconnected|State::Stopped){Self::help(ui,Text::KinectSensorRestart.get(en));}
+                                if matches!(snapshot.state,State::Initializing|State::Active|State::Failed|State::Disconnected|State::Stopped){
+                                    if snapshot.slots.len()>1{Self::help(ui,Text::KinectSensorSnapshotHelp.get(en));}
+                                    Self::help(ui,Text::KinectSensorRestart.get(en));
+                                }
                                 if let Some(slot)=self.kinect_select.confirm_slot(now) {
                                     ui.label(format!("{} Kinect {slot}?",Text::KinectSensorConfirmPrompt.get(en)));
                                     ui.horizontal_wrapped(|ui|{
@@ -6149,6 +6215,49 @@ fn main() -> eframe::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn audio_endpoint_picker_search_keeps_selection_and_resets_when_disabled() {
+        let devices = vec![
+            audio_ui::Endpoint { id: "device-a".into(), name: "Speakers".into() },
+            audio_ui::Endpoint { id: "device-b".into(), name: "Headphones".into() },
+        ];
+        for en in [false, true] {
+            let ctx = egui::Context::default();
+            let mut selected = Some("device-a".to_owned());
+            let mut second = Some("device-b".to_owned());
+            let frame = |selected: &mut Option<String>, second: &mut Option<String>, enabled, events| {
+                ctx.run(egui::RawInput { focused: true,
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320., 460.))),
+                    events, ..Default::default() }, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        ui.add_enabled_ui(enabled, |ui| VRFusionApp::audio_endpoint_picker(ui, "playback_test", &devices, selected, "None", en));
+                        ui.separator();
+                        VRFusionApp::audio_endpoint_picker(ui, "mic_test", &devices, second, "Receive only", en);
+                    });
+                })
+            };
+            let shown = |out: &egui::FullOutput, value: &str| out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == value));
+            let initial = frame(&mut selected, &mut second, true, vec![]);
+            let search = initial.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == Text::AudioEndpointSearch.get(en) => Some(t.visual_bounding_rect().center()),
+                _ => None,
+            }).expect("actual search field visible");
+            let mouse = |pressed| egui::Event::PointerButton { pos: search, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+            let _ = frame(&mut selected, &mut second, true, vec![egui::Event::PointerMoved(search), mouse(true)]);
+            let _ = frame(&mut selected, &mut second, true, vec![mouse(false)]);
+            let filtered = frame(&mut selected, &mut second, true, vec![egui::Event::Text("unmatched".into())]);
+            assert!(shown(&filtered, Text::AudioEndpointNoMatches.get(en)), "real typed filter must render empty state");
+            assert!(shown(&filtered, "Speakers"), "current exact selection must remain visible");
+            assert!(shown(&filtered, "Headphones"), "second picker is independent");
+            assert_eq!(selected.as_deref(), Some("device-a"));
+            assert_eq!(second.as_deref(), Some("device-b"));
+            let _ = frame(&mut selected, &mut second, false, vec![]);
+            let restored = frame(&mut selected, &mut second, true, vec![]);
+            assert!(!shown(&restored, Text::AudioEndpointNoMatches.get(en)), "scope disable clears query");
+            assert_eq!(selected.as_deref(), Some("device-a"));
+        }
+    }
 
     #[test]
     fn protected_usb_scope_requires_focused_exact_draft_and_connected_route(){
@@ -8306,6 +8415,7 @@ mod tests {
             neck_fit_manual: Default::default(),
             config_writer: None,
             config_retry: Default::default(),
+            stream_presets: Default::default(),
             pending_start_save: None,
             start_profile_unconfirmed: false,
             stream_notice_ticket: None,

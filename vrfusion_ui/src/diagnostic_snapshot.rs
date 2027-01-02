@@ -29,6 +29,7 @@ pub(super) struct Snapshot{
     publication_rate_millifps:Option<u32>,
     raw_stale_drops:Option<u64>,
     native_age_drops:Option<stage_telemetry::AgeDropsSnapshot>,
+    native_rate:Option<stage_telemetry::RateSnapshot>,
     stage:Option<stage_telemetry::Snapshot>,
     adapter_failure:Option<crate::diagnostic::Code>,
     decoder:Option<DecoderActivity>,
@@ -51,17 +52,17 @@ impl Snapshot{
         let (path,rate)=driver.map(|s|s.frame_delivery_at_poll(now)).unwrap_or_default();
         let publication_rate_millifps=rate.filter(|v|v.is_finite()&&(0.0..=240.0).contains(v))
             .map(|v|(v*1000.0).round() as u32);
-        let (stage,mut native_age_drops)=if owned&&path==Some(FrameDeliveryPath::NativeGpu){
-            stages.map(|s|s.stage_and_age_with_clock(pc_clock)).unwrap_or_default()
-        }else{(None,None)};
+        let (stage,mut native_age_drops,mut native_rate)=if owned&&path==Some(FrameDeliveryPath::NativeGpu){
+            stages.map(|s|s.video_metrics_with_clock(pc_clock)).unwrap_or_default()
+        }else{(None,None,None)};
         let mut stage=stage.filter(|s|(1..=128).contains(&s.count)&&
             s.us.iter().all(|v|*v<=10_000_000)&&s.us[..3].iter().all(|v|*v<=s.us[3]));
         let mut decoder=decoder.filter(|d|owned&&d.fresh_at(now));
         let mut adapter_failure=if owned{stages.and_then(|s|s.adapter_failure())}else{None};
-        if stages.is_some_and(|s|s.ended().is_some()){stage=None;native_age_drops=None;decoder=None;adapter_failure=None;}
+        if stages.is_some_and(|s|s.ended().is_some()){stage=None;native_age_drops=None;native_rate=None;decoder=None;adapter_failure=None;}
         let raw_stale_drops=driver.and_then(|s|s.pipe_stale_drops_at_poll(now));
         let depth=driver.and_then(|s|s.depth_grid9(now)).filter(|(cells,bits)|cells.iter().all(|v|*v<=100)&&*bits<=15);
-        Self{session,path,publication_rate_millifps,raw_stale_drops,native_age_drops,stage,adapter_failure,decoder,depth,rotation_source,binding_evidence:BindingEvidence::Unknown,exclusive_handoff:crate::exclusive_retirement::HandoffView::Idle}
+        Self{session,path,publication_rate_millifps,raw_stale_drops,native_age_drops,native_rate,stage,adapter_failure,decoder,depth,rotation_source,binding_evidence:BindingEvidence::Unknown,exclusive_handoff:crate::exclusive_retirement::HandoffView::Idle}
     }
     pub(super) fn with_binding_evidence(mut self,evidence:BindingEvidence)->Self {self.binding_evidence=evidence;self}
     pub(super) fn with_exclusive_handoff(mut self,evidence:crate::exclusive_retirement::HandoffView)->Self{self.exclusive_handoff=evidence;self}
@@ -82,10 +83,11 @@ impl Snapshot{
         let rate=opt(self.publication_rate_millifps,|n|n.to_string());
         let stage=opt(self.stage,|s|format!("{{\"samples\":{},\"publication_to_encode_entry_p95_us\":{},\"encode_entry_to_lock_p95_us\":{},\"lock_to_local_tcp_send_p95_us\":{},\"pc_total_p95_us\":{}}}",s.count,s.us[0],s.us[1],s.us[2],s.us[3]));
         let adapter=opt(self.adapter_failure,|code|format!("{{\"id\":{},\"symbol\":\"{}\"}}",code.id(),code.symbol()));
-        let decoder=opt(self.decoder,|d|format!("{{\"route\":\"{}\",\"interval_ms\":{},\"queued_unit\":\"{}\",\"queued\":{},\"input_timeouts\":{},\"input_too_large\":{},\"decoded_ready\":{},\"coalesced\":{},\"surface_submissions\":{}{}}}",
+        let decoder=opt(self.decoder,|d|format!("{{\"route\":\"{}\",\"interval_ms\":{},\"queued_unit\":\"{}\",\"queued\":{},\"input_timeouts\":{},\"input_too_large\":{},\"decoded_ready\":{},\"coalesced\":{},\"surface_submissions\":{}{}{}}}",
             if d.local_only{"loopback_sender_unverified"}else{"selected_lan_route"},d.interval.as_millis(),
             if d.complete_au{"access_unit"}else{"vcl_nal"},d.queued,d.timeouts,d.too_large,d.ready,d.coalesced,d.submitted,
-            d.stale_pts_dropped.map(|n|format!(",\"stale_pts_dropped\":{n}")).unwrap_or_default()));
+            d.stale_pts_dropped.map(|n|format!(",\"stale_pts_dropped\":{n}")).unwrap_or_default(),
+            d.input_bytes.map(|n|format!(",\"input_payload_bytes\":{n}")).unwrap_or_default()));
         let depth=opt(self.depth,|(cells,edge)|format!("{{\"valid_percent_3x3\":[{}],\"edge_mask\":{},\"not_safety_boundary\":true}}",cells.iter().map(u8::to_string).collect::<Vec<_>>().join(","),edge));
         let rotation=match self.rotation_source {
             Some(RotationSource::Game)=>"\"game\"",
@@ -95,6 +97,7 @@ impl Snapshot{
         let raw_drops=self.raw_stale_drops.map(|n|format!(",\"raw_stale_scene_drops\":{n}")).unwrap_or_default();
         let native_drops=self.native_age_drops.map(|d|format!(",\"native_source_age_drops\":{{\"before_encode\":{},\"before_send\":{}}}{}",d.before_encode,d.before_send,
             d.interval.map(|i|format!(",\"native_source_age_recent\":{{\"before_encode\":{},\"before_send\":{},\"interval_ms\":{}}}",i.before_encode,i.before_send,i.duration_ms)).unwrap_or_default())).unwrap_or_default();
+        let native_rate=self.native_rate.map(|r|format!(",\"native_encoded_payload\":{{\"interval_ms\":{},\"complete_aus\":{},\"bytes\":{}}}",r.duration_ms,r.frames,r.bytes)).unwrap_or_default();
         let handoff=match self.exclusive_handoff{
             crate::exclusive_retirement::HandoffView::Idle=>"not_requested",
             crate::exclusive_retirement::HandoffView::Pending=>"pending",
@@ -102,7 +105,7 @@ impl Snapshot{
             crate::exclusive_retirement::HandoffView::Unconfirmed=>"unconfirmed",
             crate::exclusive_retirement::HandoffView::ManualAcknowledged=>"manual_acknowledged",
         };
-        format!("{{\"schema_version\":1,\"scope\":\"current_snapshot\",\"last_ui_outcome\":{session},\"pc\":{{\"delivery_path\":{path},\"publication_rate_millifps\":{rate},\"owned_native_stages\":{stage},\"last_native_adapter_failure\":{adapter}{raw_drops}{native_drops}}},\"phone_decoder_activity\":{decoder},\"depth_coverage\":{depth},\"phone_rotation_source_last_reported\":{rotation},\"phone_binding_evidence\":\"{}\",\"exclusive_primary_retirement\":\"{handoff}\"}}",self.binding_evidence.name())
+        format!("{{\"schema_version\":1,\"scope\":\"current_snapshot\",\"last_ui_outcome\":{session},\"pc\":{{\"delivery_path\":{path},\"publication_rate_millifps\":{rate},\"owned_native_stages\":{stage},\"last_native_adapter_failure\":{adapter}{raw_drops}{native_drops}{native_rate}}},\"phone_decoder_activity\":{decoder},\"depth_coverage\":{depth},\"phone_rotation_source_last_reported\":{rotation},\"phone_binding_evidence\":\"{}\",\"exclusive_primary_retirement\":\"{handoff}\"}}",self.binding_evidence.name())
     }
 }
 /// Only a deliberate click requests text for the local UI clipboard integration.
@@ -143,6 +146,9 @@ pub(super) struct PcHistory {
 }
 impl PcHistory {
     pub(super) fn enabled(&self) -> bool { self.enabled }
+    pub(super) fn show_chart(&self,ui:&mut egui::Ui,en:bool,now:Instant){
+        if self.enabled {crate::history_chart::show(ui,en,now,&self.samples);}
+    }
     pub(super) fn retain_on_failure(&self) -> bool { self.enabled && self.retain_on_failure }
     pub(super) fn frozen(&self) -> bool { self.frozen_failure.is_some() && self.has_samples() }
     pub(super) fn has_samples(&self) -> bool { self.enabled && !self.samples.is_empty() }
@@ -532,6 +538,28 @@ mod tests{
         let out=Snapshot::capture(Some(&failed),None,None,None,None,now,100).json();
         assert!(out.contains("\"diagnostic\":{\"id\":100,\"symbol\":\"ACK_TIMEOUT\"}"));
         assert!(!out.contains("secret raw output"));
+    }
+    #[test]fn payload_snapshot_keeps_only_owned_current_aggregates(){
+        let now=Instant::now();let owner=stage_telemetry::Session::default();
+        let outcome=Outcome{operation:Operation::Start,status:Status::Started,detail:"private raw message".into(),diagnostic:None};
+        let driver=DriverSample::parse("GPU_NATIVE_ACTIVE=1;GPU_NATIVE_SCENE_FPS_MILLI=60000;GPU_NATIVE_AGE_MS=0",now);
+        let fallback=DriverSample::parse("GPU_NATIVE_ACTIVE=0;PIPE_SCENE_FPS_MILLI=60000;PIPE_AGE_MS=0",now);
+        owner.record("VRFUSION_STAGE_OWNER_V1 ff 2",2000);
+        owner.record("VRFUSION_STAGE_RATE_V1 ff 2 1 2000 1000 2 250000 END_RATE",2000);
+        let phone=DecoderActivity::parse_modern("STAT:DEC_ACTIVITY_V1=4,1,100,2000,0,1,20,1,0,12,2,8;DEC_INPUT_BYTES_V1=4,1,375000",now,now);
+        let current=Snapshot::capture(Some(&outcome),Some(driver),Some(&owner),phone,None,now,2000).json();
+        assert!(current.contains("\"native_encoded_payload\":{\"interval_ms\":1000,\"complete_aus\":2,\"bytes\":250000}"));
+        assert!(current.contains("\"input_payload_bytes\":375000"));
+        for forbidden in ["generation","timestamp","private raw message","DEC_INPUT_BYTES","END_RATE"]{assert!(!current.contains(forbidden));}
+        let raw=Snapshot::capture(Some(&outcome),Some(fallback),Some(&owner),phone,None,now,2000).json();
+        assert!(!raw.contains("native_encoded_payload")&&raw.contains("input_payload_bytes"));
+        let unowned=Snapshot::capture(None,Some(driver),Some(&owner),phone,None,now,2000).json();
+        assert!(!unowned.contains("native_encoded_payload")&&!unowned.contains("input_payload_bytes"));
+        let stale=Snapshot::capture(Some(&outcome),Some(driver),Some(&owner),phone,None,now+Duration::from_secs(5),7000).json();
+        assert!(!stale.contains("native_encoded_payload")&&!stale.contains("input_payload_bytes"));
+        owner.finish(stage_telemetry::OwnedExit::Clean);
+        let ended=Snapshot::capture(Some(&outcome),Some(driver),Some(&owner),phone,None,now,7000).json();
+        assert!(!ended.contains("native_encoded_payload")&&!ended.contains("input_payload_bytes"));
     }
     #[test]fn diagnostic_copy_cannot_revive_retired_native_stage_on_clock_rollback(){
         let now=Instant::now();let owner=stage_telemetry::Session::default();

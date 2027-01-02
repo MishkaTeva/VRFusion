@@ -1,6 +1,6 @@
 //! One-shot explicit paste target. Raw paste never enters an edit buffer,
 //! app state, logs, clipboard output, configuration, or network.
-use crate::{android_local_report::{self,Report,Occupancy,Plug,Charge,Thermal},text::Text};
+use crate::{android_local_report::{self,Report,Occupancy,Plug,Charge,Thermal,RouteCategory},text::Text};
 use eframe::egui;
 
 const AUDIO_QUEUE_MAX_FRAMES:i64=1920;
@@ -108,6 +108,13 @@ pub(super) fn draw(ui:&mut egui::Ui,en:bool,p:&mut Panel,allowed:bool){
                 let thermal=match thermal{Thermal::Unknown=>unknown,Thermal::None=>if en{"None"}else{"Нет"},Thermal::Light=>if en{"Light"}else{"Лёгкий"},Thermal::Moderate=>if en{"Moderate"}else{"Умеренный"},Thermal::Severe=>if en{"Severe"}else{"Сильный"},Thermal::Critical=>if en{"Critical"}else{"Критический"},Thermal::Emergency=>if en{"Emergency"}else{"Аварийный"},Thermal::Shutdown=>if en{"Shutdown"}else{"Отключение"}};
                 ui.label(format!("{}: {plug} | {}: {charge}",Text::AndroidReportPlug.get(en),Text::AndroidReportCharge.get(en)));ui.label(format!("{}: {thermal}",Text::AndroidReportThermal.get(en)));ui.small(Text::AndroidReportNoWatts.get(en));
             },
+            Report::PlaybackRoute(category)=>{
+                let label=match category{RouteCategory::Speaker=>Text::AndroidRouteSpeaker,RouteCategory::Earpiece=>Text::AndroidRouteEarpiece,
+                    RouteCategory::Wired=>Text::AndroidRouteWired,RouteCategory::Bluetooth=>Text::AndroidRouteBluetooth,
+                    RouteCategory::Usb=>Text::AndroidRouteUsb,RouteCategory::Hdmi=>Text::AndroidRouteHdmi,RouteCategory::Other=>Text::AndroidRouteOther};
+                ui.label(format!("{}: {}",Text::AndroidReportRoute.get(en),label.get(en)));
+                ui.small(Text::AndroidReportRouteLimit.get(en));
+            },
             Report::Playback{offered,overflow,written,min,max}=>{
                 ui.label(Text::AndroidReportPlayback.get(en));
                 ui.label(format!("{}: {offered} / {overflow} / {written}",Text::AndroidReportFrameCounts.get(en)));
@@ -194,6 +201,18 @@ pub(super) fn draw(ui:&mut egui::Ui,en:bool,p:&mut Panel,allowed:bool){
         assert_eq!(timeline_deadline_fraction(60),Some((60,1.0)));
         assert_eq!(timeline_deadline_fraction(-1),None);
         assert_eq!(timeline_deadline_fraction(61),None);
+    }
+    #[test]fn historical_route_category_renders_and_retires_without_copy(){
+        let ctx=egui::Context::default();for en in [false,true]{
+            let mut p=Panel{armed:false,report:Some(Report::PlaybackRoute(RouteCategory::Bluetooth)),invalid:false};
+            for allowed in [true,false]{
+                let out=ctx.run(egui::RawInput{focused:true,screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(260.,320.))),..Default::default()},|ctx|{egui::CentralPanel::default().show(ctx,|ui|draw(ui,en,&mut p,allowed));});
+                let texts=out.shapes.iter().filter_map(|s|match &s.shape{egui::Shape::Text(t)=>Some(t.galley.text()),_=>None}).collect::<Vec<_>>().join("\n");
+                assert_eq!(p.report.is_some(),allowed);assert_eq!(texts.contains(Text::AndroidReportRoute.get(en)),allowed);
+                if allowed{assert!(texts.contains(Text::AndroidReportHistorical.get(en))&&texts.contains(Text::AndroidReportRouteLimit.get(en))&&texts.contains("Bluetooth"));}
+                assert!(out.platform_output.copied_text.is_empty());
+            }
+        }
     }
     #[test]fn playback_and_timeline_reports_render_narrow_ru_en_zero_equal_max_and_revoke(){
         let ctx=egui::Context::default();

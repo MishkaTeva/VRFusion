@@ -8,6 +8,7 @@ pub(crate) struct DecoderActivity {
     pub local_only:bool,pub complete_au:bool,
     pub queued:u32,pub timeouts:u32,pub too_large:u32,pub ready:u32,pub coalesced:u32,pub submitted:u32,
     pub stale_pts_dropped:Option<u32>,
+    pub input_bytes:Option<u64>,
     received:Instant,age_at_receipt:Duration,
 }
 impl DecoderActivity {
@@ -37,12 +38,23 @@ impl DecoderActivity {
             if parts.next().is_some()||n[0]!=nums[0]||n[1]!=nums[1]||n[2]>nums[9]-nums[10]-nums[11]{return None;}
             Some(n[2] as u32)
         })();
+        // Bytes describe exactly the queued picture input units in this same
+        // immutable decoder interval, not link bytes or delivered frames.
+        let input_bytes=(||{
+            let mut fields=body.split(';').filter_map(|s|s.strip_prefix("DEC_INPUT_BYTES_V1="));
+            let raw=fields.next()?;if fields.next().is_some()||raw.len()>80{return None;}
+            let mut parts=raw.split(',');let mut n=[0u64;3];
+            for v in &mut n{let s=parts.next()?;if s.is_empty()||!s.bytes().all(|b|b.is_ascii_digit()){return None;}*v=s.parse().ok()?;if v.to_string()!=s{return None;}}
+            if parts.next().is_some()||n[0]!=nums[0]||n[1]!=nums[1]||nums[6]==0||n[2]<nums[6]||n[2]>nums[6]*16_777_216{return None;}
+            Some(n[2])
+        })();
         // Conservative bound: source-relative age + entire command RTT, never subtract device clocks.
         let age=Duration::from_millis(nums[2]).checked_add(received.checked_duration_since(request)?)?;
         if age>=MAX_AGE{return None;}
         Some(Self {generation:nums[0],seq:nums[1],interval:Duration::from_millis(nums[3]),local_only:nums[4]==1,complete_au:nums[5]==1,
-            queued:nums[6] as u32,timeouts:nums[7] as u32,too_large:nums[8] as u32,ready:nums[9] as u32,coalesced:nums[10] as u32,submitted:nums[11] as u32,stale_pts_dropped,received,age_at_receipt:age})
+            queued:nums[6] as u32,timeouts:nums[7] as u32,too_large:nums[8] as u32,ready:nums[9] as u32,coalesced:nums[10] as u32,submitted:nums[11] as u32,stale_pts_dropped,input_bytes,received,age_at_receipt:age})
     }
+    pub(super) fn input_mbps(self)->Option<f64>{self.input_bytes.map(|n|n as f64*8.0/(self.interval.as_secs_f64()*1_000_000.0))}
     pub(super) fn fresh_at(self,now:Instant)->bool{self.age(now).is_some()}
     // Android Sample.at is the publish/end time of a Window, and interval is
     // now-from at publication. Receipt age already charges the full RTT.
@@ -116,6 +128,21 @@ mod tests{
         assert_eq!(owner.observe(Some(&7),route,Some(original),later).unwrap().stale_pts_dropped,None);
         let revised=DecoderActivity::parse_modern(&format!("{base};DEC_STALE_PTS_V1=4,1,2"),later,later).unwrap();
         assert_eq!(owner.observe(Some(&7),route,Some(revised),later).unwrap().stale_pts_dropped,None);
+        assert!(owner.observe(Some(&7),route,None,later).is_none());
+        assert!(owner.observe(Some(&7),route,Some(revised),later).is_none());
+    }
+    #[test]fn input_payload_same_window_exact_and_never_resurrected(){
+        let at=Instant::now();let base="STAT:DEC_ACTIVITY_V1=4,1,100,2000,0,1,20,1,0,12,2,8";
+        let parse=|extra:&str|DecoderActivity::parse_modern(&format!("{base}{extra}"),at,at).unwrap();
+        assert_eq!(parse("").input_mbps(),None);
+        let good=parse(";DEC_INPUT_BYTES_V1=4,1,375000");assert_eq!((good.input_bytes,good.input_mbps()),(Some(375000),Some(1.5)));
+        for bad in [";DEC_INPUT_BYTES_V1=4,2,375000",";DEC_INPUT_BYTES_V1=5,1,375000",";DEC_INPUT_BYTES_V1=4,1,0",";DEC_INPUT_BYTES_V1=4,1,19",";DEC_INPUT_BYTES_V1=4,1,335544321",";DEC_INPUT_BYTES_V1=4,1,0375000",";DEC_INPUT_BYTES_V1=4,1,375000,1",";DEC_INPUT_BYTES_V1=4,1,375000;DEC_INPUT_BYTES_V1=4,1,1"]{assert_eq!(parse(bad).input_bytes,None,"{bad}");}
+        let later=at+Duration::from_secs(3);let route=Some((0,at));let mut owner=Owner::new(at);
+        assert!(owner.observe(Some(&7),route,None,at).is_none());
+        let original=DecoderActivity::parse_modern(base,later,later).unwrap();
+        assert_eq!(owner.observe(Some(&7),route,Some(original),later).unwrap().input_bytes,None);
+        let revised=DecoderActivity::parse_modern(&format!("{base};DEC_INPUT_BYTES_V1=4,1,375000"),later,later).unwrap();
+        assert_eq!(owner.observe(Some(&7),route,Some(revised),later).unwrap().input_bytes,None);
         assert!(owner.observe(Some(&7),route,None,later).is_none());
         assert!(owner.observe(Some(&7),route,Some(revised),later).is_none());
     }

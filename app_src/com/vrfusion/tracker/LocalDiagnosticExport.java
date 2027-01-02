@@ -25,6 +25,11 @@ final class LocalDiagnosticExport {
         return PREFIX+"\"kind\":\"power_snapshot\",\"temperature_tenths_c\":"+temp+",\"voltage_mv\":"+voltage+
                 ",\"plug\":\""+sample.plug.name().toLowerCase(java.util.Locale.ROOT)+"\",\"charge\":\""+sample.charge.name().toLowerCase(java.util.Locale.ROOT)+"\",\"thermal\":\""+sample.thermal.name().toLowerCase(java.util.Locale.ROOT)+"\"}";
     }
+    /** A historical Android AudioTrack route category only, never audible output proof. */
+    static String playbackRoute(PlaybackRouteEvidence.Kind kind){
+        if(kind==null||kind==PlaybackRouteEvidence.Kind.UNKNOWN)return null;
+        return PREFIX+"\"kind\":\"playback_route_observation\",\"category\":\""+kind.name().toLowerCase(java.util.Locale.ROOT)+"\",\"audible_output_proof\":false}";
+    }
     static String playback(PlaybackQueueSample.Result r){
         if(r==null||r.offeredFrames<=0||r.offeredFrames>PlaybackQueueSample.MAX_COUNT||
                 r.writtenFrames<=0||r.writtenFrames>PlaybackQueueSample.MAX_COUNT||

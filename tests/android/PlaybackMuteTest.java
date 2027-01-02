@@ -72,6 +72,17 @@ public final class PlaybackMuteTest {
         check(gain.setRemote(true)&&gain.setLocalGain(10)&&gain.snapshot().gain()==0f,"remote mute dominates new gain");
         gain.setRemote(false);check(gain.snapshot().gain()==.1f,"remote clear resumes local attenuation");
         check(!new PlaybackMute().snapshot().muted()&&new PlaybackMute().snapshot().gain()==1f,"process restart default, no persistence");
+        PlaybackMute restore=new PlaybackMute();Object startup=restore.snapshot().epoch;
+        check(restore.restoreGainOnce(true,0)&&restore.snapshot().muted()&&restore.snapshot().gain()==0f,"remembered zero is real mute");
+        check(!restore.snapshot().allows(startup)&&!restore.restoreGainOnce(true,80)&&restore.snapshot().gainPercent==0,"once only, no late unmute");
+        restore.setLocalGain(25);check(!restore.snapshot().muted()&&restore.snapshot().gain()==.25f,"explicit edit after restore");
+        PlaybackMute optedOut=new PlaybackMute();check(!optedOut.restoreGainOnce(false,10)&&optedOut.snapshot().gain()==1f,"default off");
+        check(!optedOut.restoreGainOnce(true,10),"disabled initialization cannot later alter live gain");
+        PlaybackMute invalid=new PlaybackMute();check(!invalid.restoreGainOnce(true,-1)&&invalid.snapshot().gain()==1f,"invalid stored value ignored");
+        check(!invalid.restoreGainOnce(true,30),"invalid startup still resolves once");
+        PlaybackMute editFirst=new PlaybackMute();editFirst.setLocalGain(40);check(!editFirst.restoreGainOnce(true,100)&&editFirst.snapshot().gainPercent==40,"user edit wins late restoration");
+        PlaybackMute remoteFirst=new PlaybackMute();remoteFirst.setRemote(true);check(remoteFirst.restoreGainOnce(true,20)&&remoteFirst.snapshot().gain()==0f,"restore never releases remote mute");
+        remoteFirst.setRemote(false);check(remoteFirst.snapshot().gain()==.2f,"remote release keeps saved attenuation");
         System.out.println("PLAYBACK_MUTE_PASS");
     }
 }

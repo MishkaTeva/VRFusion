@@ -129,6 +129,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     public static volatile MainActivity activeMainActivity = null;
 
     private EditText ipInput;
+    private static final String STATE_MANUAL_PC_DRAFT = "manual_pc_draft";
     private final TrackingAddressDraft trackingAddressDraft = new TrackingAddressDraft();
     private final Object imuPriorityOwner=new Object();
     private void cancelImuPriorityConsent(){ImuTrafficPriority.LOCAL_CONSENT.cancel(imuPriorityOwner);}
@@ -223,7 +224,34 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     public static volatile int camMode = 0; // 0: OFF, 1: RGB, 2: DEPTH, 3: IR, 4: PIP
     private static final VideoSession.Preferences VIDEO_PREFERENCES = new VideoSession.Preferences();
     private static final PlaybackMute PLAYBACK_MUTE=new PlaybackMute();
+    private static boolean playbackGainLoaded;
+    private static volatile boolean rememberPlaybackGain;
     static PlaybackMute.Snapshot playbackMuteState(){return PLAYBACK_MUTE.snapshot();}
+    // Both Activity and Service initialize before creating/starting playback. Never reload a live gain.
+    static synchronized void loadPlaybackGain(Context context){
+        if(playbackGainLoaded)return;playbackGainLoaded=true;
+        boolean remember=false;int gain=100;
+        try{
+            SharedPreferences p=context.getSharedPreferences("vr_settings",MODE_PRIVATE);
+            remember=p.getBoolean("remember_playback_gain",false);gain=p.getInt("remembered_playback_gain",-1);
+        }catch(RuntimeException ignored){remember=false;}
+        rememberPlaybackGain=remember&&gain>=0&&gain<=100;
+        PLAYBACK_MUTE.restoreGainOnce(rememberPlaybackGain,gain);
+    }
+    private static synchronized void setRememberPlaybackGain(Context context,boolean remember){
+        if(!playbackGainLoaded||rememberPlaybackGain==remember)return;
+        try{
+            SharedPreferences.Editor edit=context.getSharedPreferences("vr_settings",MODE_PRIVATE).edit().putBoolean("remember_playback_gain",remember);
+            if(remember)edit.putInt("remembered_playback_gain",PLAYBACK_MUTE.snapshot().gainPercent);
+            else edit.remove("remembered_playback_gain");
+            edit.apply();rememberPlaybackGain=remember;
+        }catch(RuntimeException ignored){Log.w(TAG,"Playback gain preference unavailable");}
+    }
+    private static synchronized void saveRememberedPlaybackGain(Context context){
+        if(!playbackGainLoaded||!rememberPlaybackGain)return;
+        try{context.getSharedPreferences("vr_settings",MODE_PRIVATE).edit().putInt("remembered_playback_gain",PLAYBACK_MUTE.snapshot().gainPercent).apply();}
+        catch(RuntimeException ignored){Log.w(TAG,"Playback gain preference unavailable");}
+    }
     private Button camBtn = null;
     private boolean autoRecenterOnVideo = true;
     private long lastTapTime = 0;
@@ -250,6 +278,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         VRFusionService.loadLanguage(this);
+        loadPlaybackGain(this);
         uiStrings = new UiStrings(this);
         String savedMime = getSharedPreferences("vr_settings", MODE_PRIVATE).getString(
                 "video_codec", MediaFormat.MIMETYPE_VIDEO_AVC);
@@ -288,7 +317,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         VIDEO_REQUESTS.restore(savedInstanceState == null || savedInstanceState.getBoolean("video_requested", true));
 
         // 4. Build Stereo VR UI
-        buildStereoVRUI();
+        buildStereoVRUI(savedInstanceState == null ? null : savedInstanceState.getString(STATE_MANUAL_PC_DRAFT));
 
         // 5. Load custom display settings (Scale, Y Offset, IPD Divider)
         loadDisplaySettings();
@@ -343,7 +372,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         }
     }
 
-    private void buildStereoVRUI() {
+    private void buildStereoVRUI(String restoredManualDraft) {
         cancelImuPriorityConsent();
         cancelH2Pairing();
         retireCableTurn();
@@ -422,7 +451,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
                 ViewGroup.LayoutParams.MATCH_PARENT, Gravity.CENTER));
 
         // 3. Floating Bottom Control Bar (semi-transparent)
-        bottomBar = buildBottomControls();
+        bottomBar = buildBottomControls(restoredManualDraft);
         controlViewport = new ScrollView(this);
         controlViewport.setFillViewport(false);
         controlViewport.setClipToPadding(true);
@@ -634,7 +663,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         row.addView(child, params);
     }
 
-    private LinearLayout buildBottomControls() {
+    private LinearLayout buildBottomControls(String restoredManualDraft) {
         LinearLayout bar = column();
         bar.setPadding(dp(8), dp(5), dp(8), dp(5));
         bar.setBackground(rounded(0xf2101722, UI_BORDER, 16));
@@ -659,7 +688,9 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         addWeighted(connectionRow, connectionStatus, 1.0f);
 
         ipInput = new EditText(this);
-        ipInput.setText(getSharedPreferences("vr_settings", MODE_PRIVATE).getString("ui_pc_draft", ""));
+        ipInput.setSaveEnabled(false); // saved state below owns the manual text, not the active overlay
+        ipInput.setText(TrackingAddressDraft.initialText(restoredManualDraft,
+                getSharedPreferences("vr_settings", MODE_PRIVATE).getString("ui_pc_draft", "")));
         ipInput.addTextChangedListener(new android.text.TextWatcher(){
             public void beforeTextChanged(CharSequence s,int start,int count,int after){}
             public void onTextChanged(CharSequence s,int start,int before,int count){ipInput.setError(null);cancelImuPriorityConsent();cancelH2Pairing();}
@@ -2367,7 +2398,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         android.view.ViewTreeObserver.OnWindowFocusChangeListener gyroFocus = hasFocus -> {
             if(!hasFocus&&settingsPanel==panel&&settingsDialog==dialog){
                 panel.closeRecipe(true);
-                panel.clearVsyncView();panel.clearPlaybackStats();
+                panel.clearVsyncView();panel.clearPlaybackStats();panel.clearPlaybackRoute();
                 panel.clearPowerDecoderObservation();panel.clearPowerDisplayObservation();
             }
             if (!hasFocus && settingsDialog == dialog && settingsPanel == panel)
@@ -2387,7 +2418,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             panel.clearPowerDecoderObservation();
             panel.clearPowerDisplayObservation();
             panel.clearVsyncView();
-            panel.clearPlaybackStats();
+            panel.clearPlaybackStats();panel.clearPlaybackRoute();
             if (settingsDialog == dialog && settingsPanel == panel) cancelLocalProximityDiagnostic();
             else panel.clearProximityView();
             if (settingsDialog == dialog) {
@@ -2509,8 +2540,12 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         final ToggleRow installIdentitySharing;
         final Button imuPriorityArm;
         final TextView imuPriorityReport;
-        final ToggleRow localPlaybackMute;
+        final ToggleRow localPlaybackMute,rememberGain;
         final TextView playbackMuteStatus,playbackGainValue,audioAgeStatus;
+        final Button playbackRouteRead,playbackRouteCopy;
+        final TextView playbackRouteReport;
+        AudioDuplex.PlaybackRouteRequest playbackRouteRequest;
+        PlaybackRouteEvidence.Kind playbackRouteKind;
         final SeekBar playbackGain;
         final SeekBar shadeSlider;final TextView shadeValue;
         final Button playbackStatsRead,playbackStatsCancel,playbackStatsCopy;
@@ -2816,13 +2851,24 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             playbackGain.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener(){
                 public void onProgressChanged(SeekBar bar,int progress,boolean fromUser){
                     if(!fromUser)return;
-                    if(localPlaybackGainAllowed())PLAYBACK_MUTE.setLocalGain(progress);
+                    if(localPlaybackGainAllowed()&&PLAYBACK_MUTE.setLocalGain(progress))saveRememberedPlaybackGain(MainActivity.this);
                     refreshPlaybackMute();
                 }
                 public void onStartTrackingTouch(SeekBar bar){}
                 public void onStopTrackingTouch(SeekBar bar){}
             });
             addHint(controls,R.string.ui_playback_gain_hint);
+            rememberGain=addSwitch(controls,R.string.ui_playback_remember_gain,rememberPlaybackGain,value->{
+                if(localRememberGainAllowed())setRememberPlaybackGain(MainActivity.this,value);
+                refreshPlaybackMute();
+            });
+            addHint(controls,R.string.ui_playback_remember_hint);
+            playbackRouteRead=createStyledButton(text(R.string.playback_route_read),UI_CARD);
+            playbackRouteRead.setOnClickListener(v->beginPlaybackRoute());controls.addView(playbackRouteRead);
+            playbackRouteReport=label(text(R.string.playback_route_unknown),12,UI_MUTED,false);controls.addView(playbackRouteReport);
+            playbackRouteCopy=createStyledButton(text(R.string.local_diag_copy),UI_CARD);playbackRouteCopy.setEnabled(false);
+            playbackRouteCopy.setOnClickListener(v->copyPlaybackRoute());controls.addView(playbackRouteCopy);
+            addHint(controls,R.string.playback_route_hint);
             LinearLayout playbackStatsActions=row();
             playbackStatsRead=createStyledButton(text(R.string.playback_stats_read),UI_CARD);
             playbackStatsCancel=createStyledButton(text(R.string.playback_stats_cancel),UI_CARD);
@@ -3219,6 +3265,9 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             DecoderActivity.Sample s=scope.observe(now);
             if(s==null){setTextIfChanged(powerDecoderReport,text(R.string.power_decoder_wait));return;}
             String result=text(R.string.power_decoder_observed,s.timeouts,s.tooLarge,s.interval);
+            result+="\n"+(s.inputBytes>=0&&s.interval>0?
+                    text(R.string.power_decoder_input_payload,s.inputBytes*8.0/(s.interval*1000.0)):
+                    text(R.string.power_decoder_input_unknown));
             if(s.timeouts>0||s.tooLarge>0)result+="\n"+text(R.string.power_decoder_fault_advice);
             setTextIfChanged(powerDecoderReport,result);
         }
@@ -4390,6 +4439,61 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             refreshPreviewInfo();
             preview.invalidate();
         }
+        private boolean playbackRouteAllowed(){
+            Window window=dialog.getWindow();
+            return android.os.Looper.myLooper()==android.os.Looper.getMainLooper()
+                    &&activeMainActivity==MainActivity.this&&isAlive(MainActivity.this)&&videoResumed
+                    &&settingsPanel==this&&settingsDialog==dialog&&dialog.isShowing()&&window!=null
+                    &&window.getDecorView().getWindowVisibility()==View.VISIBLE&&window.getDecorView().hasWindowFocus()
+                    &&proximityInteractiveUnlocked()&&cameraDialog==null&&!UPDATES.busy()&&uiHandler!=null
+                    &&playbackRouteRead.isShown()&&playbackRouteRead.getGlobalVisibleRect(new android.graphics.Rect());
+        }
+        private void beginPlaybackRoute(){
+            if(!playbackRouteAllowed())return;
+            Object flight=PlaybackRouteEvidence.LOCAL.acquire();if(flight==null)return;
+            AudioDuplex.PlaybackRouteRequest request=VRFusionService.beginLocalPlaybackRoute();
+            if(request==null){PlaybackRouteEvidence.LOCAL.release(flight);clearPlaybackRoute();return;}
+            playbackRouteRequest=request;playbackRouteKind=null;setTextIfChanged(playbackRouteCopy,text(R.string.local_diag_copy));refreshPlaybackRoute();
+            Handler handler=uiHandler;
+            try{new Thread(()->{
+                PlaybackRouteEvidence.Kind result;
+                try{result=request.read();}finally{PlaybackRouteEvidence.LOCAL.release(flight);}
+                handler.post(()->{if(playbackRouteRequest!=request)return;playbackRouteKind=result;refreshPlaybackRoute();});
+            },"VRFusion-playback-route-read").start();}catch(RuntimeException e){PlaybackRouteEvidence.LOCAL.release(flight);clearPlaybackRoute();}
+        }
+        private void clearPlaybackRoute(){
+            playbackRouteRequest=null;playbackRouteKind=null;
+            if(playbackRouteReport!=null)setTextIfChanged(playbackRouteReport,text(R.string.playback_route_unknown));
+            if(playbackRouteCopy!=null){playbackRouteCopy.setEnabled(false);setTextIfChanged(playbackRouteCopy,text(R.string.local_diag_copy));}
+        }
+        private void copyPlaybackRoute(){
+            AudioDuplex.PlaybackRouteRequest request=playbackRouteRequest;PlaybackRouteEvidence.Kind kind=playbackRouteKind;
+            if(request==null||!playbackRouteAllowed()||!diagnosticCopyVisible(playbackRouteCopy)||!request.current())return;
+            String value=LocalDiagnosticExport.playbackRoute(kind);
+            if(value==null||request!=playbackRouteRequest||kind!=playbackRouteKind||!playbackRouteAllowed()||
+                    !diagnosticCopyVisible(playbackRouteCopy)||!request.current())return;
+            if(copyLocalDiagnostic(value))setTextIfChanged(playbackRouteCopy,text(R.string.local_diag_copied));
+        }
+        private void refreshPlaybackRoute(){
+            if(playbackRouteRead==null||playbackRouteReport==null||playbackRouteCopy==null)return;
+            boolean allowed=playbackRouteAllowed();
+            playbackRouteRead.setEnabled(allowed&&!PlaybackRouteEvidence.LOCAL.busy());
+            if(!allowed||playbackRouteRequest==null||!playbackRouteRequest.current()){clearPlaybackRoute();return;}
+            playbackRouteCopy.setEnabled(LocalDiagnosticExport.playbackRoute(playbackRouteKind)!=null);
+            if(playbackRouteKind==null){setTextIfChanged(playbackRouteReport,text(R.string.playback_route_running));return;}
+            int value;
+            switch(playbackRouteKind){
+                case SPEAKER:value=R.string.playback_route_speaker;break;
+                case EARPIECE:value=R.string.playback_route_earpiece;break;
+                case WIRED:value=R.string.playback_route_wired;break;
+                case BLUETOOTH:value=R.string.playback_route_bluetooth;break;
+                case USB:value=R.string.playback_route_usb;break;
+                case HDMI:value=R.string.playback_route_hdmi;break;
+                case OTHER:value=R.string.playback_route_other;break;
+                default:setTextIfChanged(playbackRouteReport,text(R.string.playback_route_unknown));return;
+            }
+            setTextIfChanged(playbackRouteReport,text(R.string.playback_route_result,text(value)));
+        }
         private boolean playbackStatsAllowed(){
             Window window=dialog.getWindow();
             return android.os.Looper.myLooper()==android.os.Looper.getMainLooper()
@@ -4473,16 +4577,27 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
                     &&proximityInteractiveUnlocked()&&cameraDialog==null&&!UPDATES.busy()
                     &&playbackGain.isShown()&&playbackGain.getGlobalVisibleRect(new android.graphics.Rect());
         }
+        private boolean localRememberGainAllowed(){
+            Window window=dialog.getWindow();
+            return android.os.Looper.myLooper()==android.os.Looper.getMainLooper()
+                    &&isAlive(MainActivity.this)&&videoResumed&&activeMainActivity==MainActivity.this
+                    &&settingsPanel==this&&settingsDialog==dialog&&dialog.isShowing()&&window!=null
+                    &&window.getDecorView().getWindowVisibility()==View.VISIBLE&&window.getDecorView().hasWindowFocus()
+                    &&proximityInteractiveUnlocked()&&cameraDialog==null&&!UPDATES.busy()&&rememberGain!=null
+                    &&rememberGain.isShown()&&rememberGain.getGlobalVisibleRect(new android.graphics.Rect());
+        }
         private void refreshPlaybackMute(){
             PlaybackMute.Snapshot mute=playbackMuteState();
             if(playbackDiagnostic!=null&&!playbackStatsAllowed())clearPlaybackStats();
             if(localPlaybackMute.isChecked()!=mute.local)localPlaybackMute.setChecked(mute.local);
+            if(rememberGain!=null&&rememberGain.isChecked()!=rememberPlaybackGain)rememberGain.setChecked(rememberPlaybackGain);
             setTextIfChanged(playbackMuteStatus,playbackMuteText(mute));
             AudioWire.AgeDrops.Snapshot age=localPlaybackMuteAllowed()?VRFusionService.localAudioAgeDrops():null;
             setTextIfChanged(audioAgeStatus,age==null?text(R.string.audio_age_unknown):
                     text(R.string.audio_age_counts,age.playback,age.mic));
             if(playbackGain.getProgress()!=mute.gainPercent)playbackGain.setProgress(mute.gainPercent);
             setTextIfChanged(playbackGainValue,text(R.string.ui_playback_gain_value,mute.gainPercent));
+            refreshPlaybackRoute();
         }
 
         private boolean imuPriorityArmAllowed(){
@@ -4689,7 +4804,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         cancelH2Pairing();
         videoResumed=false;
         if(videoWorker!=null)stopVideoReceiver();
-        if(settingsPanel!=null){settingsPanel.clearPowerDecoderObservation();settingsPanel.clearPowerDisplayObservation();settingsPanel.clearPlaybackStats();}
+        if(settingsPanel!=null){settingsPanel.clearPowerDecoderObservation();settingsPanel.clearPowerDisplayObservation();settingsPanel.clearPlaybackStats();settingsPanel.clearPlaybackRoute();}
         setKeepScreenAwake(false);
         retireCableTurn();
         clearStillnessDimmer();
@@ -4745,7 +4860,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     protected void onPause() {
         cancelImuPriorityConsent();
         cancelH2Pairing();
-        if(settingsPanel!=null){settingsPanel.clearPowerDecoderObservation();settingsPanel.clearPowerDisplayObservation();settingsPanel.clearPlaybackStats();}
+        if(settingsPanel!=null){settingsPanel.clearPowerDecoderObservation();settingsPanel.clearPowerDisplayObservation();settingsPanel.clearPlaybackStats();settingsPanel.clearPlaybackRoute();}
         videoResumed = false;
         setKeepScreenAwake(false);
         // Pause retires the transport/decoder generation without changing the
@@ -4769,13 +4884,17 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     protected void onSaveInstanceState(Bundle state) {
         super.onSaveInstanceState(state);
         state.putBoolean("video_requested", VIDEO_REQUESTS.wanted());
+        if (ipInput != null) {
+            String draft = trackingAddressDraft.manualForRecreation(ipInput.getText().toString());
+            if (draft != null) state.putString(STATE_MANUAL_PC_DRAFT, draft);
+        }
     }
 
     @Override
     protected void onDestroy() {
         cancelImuPriorityConsent();
         cancelH2Pairing();
-        if(settingsPanel!=null){settingsPanel.clearPowerDisplayObservation();settingsPanel.clearPlaybackStats();}
+        if(settingsPanel!=null){settingsPanel.clearPowerDisplayObservation();settingsPanel.clearPlaybackStats();settingsPanel.clearPlaybackRoute();}
         setKeepScreenAwake(false);
         retireCableTurn();
         clearStillnessDimmer();

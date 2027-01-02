@@ -43,6 +43,7 @@ enum class DriverCommandKind {
     GET_KINECT_BUDGET,
     GET_JOINT_CONFIDENCE,
     GET_KINECT_SENSORS,
+    GET_KINECT_SENSORS_V2,
     GET_PAD,
     GET_PAD_ROUTE,
     GET_STAT,
@@ -140,6 +141,7 @@ inline constexpr DriverCommandSpec kDriverCommands[] = {
     {DriverCommandKind::GET_KINECT_BUDGET, "GET_KINECT_BUDGET", DriverCommandForm::Exact, true},
     {DriverCommandKind::GET_JOINT_CONFIDENCE, "GET_JOINT_CONFIDENCE", DriverCommandForm::Exact, true},
     {DriverCommandKind::GET_KINECT_SENSORS, "GET_KINECT_SENSORS", DriverCommandForm::Arguments, true},
+    {DriverCommandKind::GET_KINECT_SENSORS_V2, "GET_KINECT_SENSORS_V2", DriverCommandForm::Arguments, true},
     {DriverCommandKind::GET_PAD, "GET_PAD", DriverCommandForm::Exact, false},
     {DriverCommandKind::GET_PAD_ROUTE, "GET_PAD_ROUTE", DriverCommandForm::Arguments, true},
     {DriverCommandKind::GET_STAT, "GET_STAT", DriverCommandForm::Exact, false},
@@ -277,7 +279,7 @@ inline bool ParseDriverArguments(std::string_view args, DriverCommandDispatch& d
     case K::MAP_AXIS_ROUTE:case K::MAP_BTN_ROUTE:{PadRouteCommand request;return ParsePadRouteMap(args,d.kind==K::MAP_AXIS_ROUTE,request);}
     case K::GET_FBT_DESKTOP_V2:return ParseDesktopV2(args,false,d.desktop);
     case K::FBT_FREEZE_DESKTOP_V2:return ParseDesktopV2(args,true,d.desktop);
-    case K::GET_KINECT_SENSORS: {KinectSelectionCommand request;return ParseKinectSensorQuery(args,request);}
+    case K::GET_KINECT_SENSORS:case K::GET_KINECT_SENSORS_V2: {KinectSelectionCommand request;return ParseKinectSensorQuery(args,request);}
     case K::SELECT_KINECT: {KinectSelectionCommand request;return ParseKinectSensorSelect(args,request);}
     case K::CANCEL_ELBOW_PREVIEW: {KinectSelectionCommand request;return ParseKinectSensorSelect(args,request);}
     case K::PREVIEW_ELBOW_FILTER: {ElbowPreviewCommand request;return ParseElbowPreview(args,request);}

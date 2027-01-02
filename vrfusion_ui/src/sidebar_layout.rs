@@ -1,6 +1,7 @@
 //! Resizable sidebar width policy and real egui panel. The central page keeps
 //! its own viewport; intrinsic child overflow remains inside the scroll area.
 use eframe::egui;
+use crate::text::Text;
 const DEFAULT:f32=195.0;
 const MIN:f32=164.0;
 const MAX:f32=420.0;
@@ -12,6 +13,21 @@ pub(super) fn desired(ctx:&egui::Context)->f32{
 }
 pub(super) fn restore(ctx:&egui::Context,width:Option<f32>){
     if let Some(width)=width.and_then(valid_width){ctx.data_mut(|d|d.insert_temp(wanted_id(),width));}
+}
+/// Explicit presets provide a keyboard-focusable alternative to the drag-only
+/// divider. The preference is independent of the current window clamp.
+fn width_choices(ui:&mut egui::Ui,english:bool)->[egui::Response;4]{
+    let desired=desired(ui.ctx());
+    [(MIN,Text::SidebarWidthCompact),(DEFAULT,Text::SidebarWidthDefault),
+        (320.,Text::SidebarWidthWide),(MAX,Text::SidebarWidthMaximum)].map(|(width,label)|{
+        let response=ui.selectable_label((desired-width).abs()<0.5,
+            format!("{} ({width:.0})",label.get(english)));
+        if response.clicked(){restore(ui.ctx(),Some(width));ui.close_menu();ui.ctx().request_repaint();}
+        response
+    })
+}
+pub(super) fn width_menu(ui:&mut egui::Ui,english:bool){
+    ui.menu_button(Text::SidebarWidth.get(english),|ui|{let _=width_choices(ui,english);});
 }
 fn limits(available:f32)->(f32,f32){
     let w=if available.is_finite(){available.max(0.0)}else{0.0};
@@ -73,6 +89,21 @@ pub(super) fn show<R>(ctx:&egui::Context,hint:&str,contents:impl FnOnce(&mut egu
             assert!((width-expected).abs()<2.,"{width}/{expected}");assert_eq!(desired(&ctx),saved);
         }
         for bad in [None,Some(f32::NAN),Some(f32::INFINITY),Some(100.),Some(900.)]{let ctx=egui::Context::default();restore(&ctx,bad);assert_eq!(desired(&ctx),DEFAULT);}
+    }
+    #[test]fn keyboard_width_presets_survive_window_clamping_and_restore(){
+        let ctx=egui::Context::default();ctx.style_mut(|s|s.animation_time=0.0);
+        let frame=|w:f32,focus:Option<usize>,events:Vec<egui::Event>|{
+            let mut width=0.;let _=ctx.run(egui::RawInput{focused:true,screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(w,800.))),events,..Default::default()},|ctx|{
+                egui::TopBottomPanel::top("test_width").show(ctx,|ui|{let choices=width_choices(ui,true);if let Some(index)=focus{choices[index].request_focus();}});
+                width=show(ctx,"",|ui|{ui.label("navigation");}).response.rect.width();
+            });width
+        };
+        let enter=||egui::Event::Key{key:egui::Key::Enter,physical_key:Some(egui::Key::Enter),pressed:true,repeat:false,modifiers:egui::Modifiers::NONE};
+        assert!((frame(640.,Some(3),vec![])-DEFAULT).abs()<2.);
+        let narrow=frame(640.,None,vec![enter()]);assert_eq!(desired(&ctx),MAX);assert!(narrow<=limits(640.).1+1.);
+        assert!((frame(1024.,None,vec![])-MAX).abs()<2.);
+        let _=frame(1024.,Some(1),vec![]);
+        let width=frame(1024.,None,vec![enter()]);assert_eq!(desired(&ctx),DEFAULT);assert!((width-DEFAULT).abs()<2.);
     }
     #[test]fn bounds_keep_central_page_visible(){for w in [0.,100.,400.,640.,860.,1024.,1920.,4096.,f32::NAN]{let(lo,hi)=limits(w);assert!(lo>=0.&&hi>=lo&&hi<=MAX);if w.is_finite(){assert!(hi<=w*0.55+0.001);if w>=600.{assert!(w-hi>=360.0);}}}assert_eq!(limits(860.),(MIN,MAX));}
     #[test]fn actual_mouse_drag_expands_and_clamps_sidebar(){

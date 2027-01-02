@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 const MAX_LIST_BYTES: usize = 64 * 1024;
 const MAX_ENDPOINTS: usize = 128;
+const SCAN_BUDGET: Duration = Duration::from_secs(4);
 use crate::CREATE_NO_WINDOW;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -91,13 +92,29 @@ pub fn endpoint_labels(endpoints: &[Endpoint], max_chars: usize, none_label: &st
     labels
 }
 
+/// Match only the user-visible, untruncated labels. Compute labels from the
+/// complete list before filtering so duplicate ranks and exact IDs never change.
+pub fn endpoint_filter_indices(labels: &[EndpointLabel], query: &str) -> Vec<usize> {
+    let terms: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
+    labels.iter().enumerate().filter_map(|(i, label)| {
+        let full = label.full.to_lowercase();
+        terms.iter().all(|term| full.contains(term)).then_some(i)
+    }).collect()
+}
+
 pub fn helper_path(root: &Path) -> PathBuf {
     root.join("tools").join("pc_audio").join("vrfusion_audio_bridge.exe")
 }
 
-fn enumerate(root: PathBuf) -> Result<Vec<Endpoint>, ScanError> {
+fn scan_remaining(started: Instant, now: Instant) -> Result<Duration, ScanError> {
+    now.checked_duration_since(started).and_then(|elapsed| SCAN_BUDGET.checked_sub(elapsed))
+        .filter(|left| !left.is_zero()).ok_or(ScanError::TimedOut)
+}
+
+fn enumerate(root: PathBuf, started: Instant) -> Result<Vec<Endpoint>, ScanError> {
     let path = helper_path(&root);
     if !path.is_file() { return Err(ScanError::Missing); }
+    scan_remaining(started, Instant::now())?;
     let mut child = Command::new(path)
         .arg("--list-endpoints")
         .current_dir(root)
@@ -117,26 +134,33 @@ fn enumerate(root: PathBuf) -> Result<Vec<Endpoint>, ScanError> {
     }).is_err() {
         let _ = child.kill(); let _ = child.wait(); return Err(ScanError::Failed);
     }
-    let deadline = Instant::now() + Duration::from_secs(4);
     let status = loop {
         match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(30)),
-            Ok(None) => { let _ = child.kill(); let _ = child.wait(); return Err(ScanError::TimedOut); }
+            Ok(Some(status)) => { scan_remaining(started, Instant::now())?; break status; }
+            Ok(None) => match scan_remaining(started, Instant::now()) {
+                Ok(left) => thread::sleep(left.min(Duration::from_millis(30))),
+                Err(error) => { let _ = child.kill(); let _ = child.wait(); return Err(error); }
+            },
             Err(_) => { let _ = child.kill(); let _ = child.wait(); return Err(ScanError::Failed); }
         }
     };
     if !status.success() { return Err(ScanError::Failed); }
-    let data = rx.recv_timeout(Duration::from_millis(250)).map_err(|_| ScanError::TimedOut)??;
-    parse_endpoints(&data)
+    // The stdout grace period must not renew the original scan budget.
+    let wait = scan_remaining(started, Instant::now())?.min(Duration::from_millis(250));
+    let data = rx.recv_timeout(wait).map_err(|_| ScanError::TimedOut)??;
+    scan_remaining(started, Instant::now())?;
+    let parsed = parse_endpoints(&data);
+    scan_remaining(started, Instant::now())?;
+    parsed
 }
 
 pub struct EndpointScan(Receiver<Result<Vec<Endpoint>, ScanError>>);
 impl EndpointScan {
     pub fn start(root: PathBuf) -> Result<Self, ScanError> {
+        let started = Instant::now();
         let (tx, rx) = mpsc::channel();
         thread::Builder::new().name("vrfusion-audio-list".into())
-            .spawn(move || { let _ = tx.send(enumerate(root)); })
+            .spawn(move || { let _ = tx.send(enumerate(root, started)); })
             .map_err(|_| ScanError::Failed)?;
         Ok(Self(rx))
     }
@@ -409,6 +433,35 @@ mod tests {
         assert!(labels.iter().all(|l| l.short.chars().count() <= 10));
         assert_eq!(labels.iter().map(|l| l.short.as_str()).collect::<std::collections::HashSet<_>>().len(), MAX_ENDPOINTS);
         assert!(labels.last().unwrap().short.starts_with("[128] "));
+    }
+    #[test]
+    fn endpoint_scan_deadline_covers_worker_wait_and_output_without_renewal() {
+        let start = Instant::now();
+        assert_eq!(scan_remaining(start, start), Ok(Duration::from_secs(4)));
+        assert_eq!(scan_remaining(start, start + Duration::from_millis(3750)), Ok(Duration::from_millis(250)));
+        assert_eq!(scan_remaining(start, start + Duration::from_millis(3999)), Ok(Duration::from_millis(1)));
+        assert_eq!(scan_remaining(start, start + SCAN_BUDGET - Duration::from_nanos(1)), Ok(Duration::from_nanos(1)));
+        assert_eq!(scan_remaining(start, start + SCAN_BUDGET), Err(ScanError::TimedOut));
+        assert_eq!(scan_remaining(start, start + SCAN_BUDGET + Duration::from_millis(1)), Err(ScanError::TimedOut));
+        assert_eq!(scan_remaining(start, start - Duration::from_millis(1)), Err(ScanError::TimedOut));
+    }
+    #[test]
+    fn endpoint_search_uses_full_names_without_reindexing_or_opaque_ids() {
+        let endpoints = vec![
+            Endpoint { id: "private-one".into(), name: "USB Headphones - long shared name".into() },
+            Endpoint { id: "private-two".into(), name: "USB Headphones - long shared name".into() },
+            Endpoint { id: "private-three".into(), name: "Динамики Bluetooth".into() },
+        ];
+        let labels = endpoint_labels(&endpoints, 10, "None");
+        assert_eq!(endpoint_filter_indices(&labels, ""), vec![0, 1, 2]);
+        assert_eq!(endpoint_filter_indices(&labels, "  "), vec![0, 1, 2]);
+        assert_eq!(endpoint_filter_indices(&labels, "  LONG  usb  "), vec![0, 1]);
+        assert_eq!(endpoint_filter_indices(&labels, "[3] shared"), vec![1]);
+        assert_eq!(endpoint_filter_indices(&labels, "ДИНАМИКИ blue"), vec![2]);
+        assert!(endpoint_filter_indices(&labels, "private-three").is_empty());
+        assert!(endpoint_filter_indices(&labels, "speaker").is_empty());
+        assert_ne!(labels[0].short, labels[1].short);
+        assert_eq!(endpoints[1].id, "private-two");
     }
     #[test]
     fn selections_are_opt_in_verified_and_explicit_with_feedback_guard() {

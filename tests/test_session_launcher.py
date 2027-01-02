@@ -555,6 +555,14 @@ Expect 'GPU_NATIVE_STAGE_V1 ff 2 3 1 100 1 2 3 5' $null
 Expect 'GPU_QA_ACTIVE generation=ff producer=1 epoch=2 codec=h264' $null
 Expect 'GPU_NATIVE_ACTIVE generation=ff producer=1 epoch=2 codec=h264' 'VRFUSION_STAGE_OWNER_V1 ff 2'
 Expect 'GPU_NATIVE_STAGE_V1 ff 2 3 1 100 1 2 3 5' 'VRFUSION_STAGE_V1 ff 2 3 1 100 1 2 3 5'
+Expect 'GPU_NATIVE_RATE_V1 ff 2 1 1100 1000 2 250000 END_RATE' 'VRFUSION_STAGE_RATE_V1 ff 2 1 1100 1000 2 250000 END_RATE'
+Expect 'GPU_NATIVE_RATE_V1 ff 2 1 1200 1000 2 250000 END_RATE' $null
+Expect 'GPU_NATIVE_RATE_V1 ff 2 2 1200 899 2 250000 END_RATE' $null
+Expect 'GPU_NATIVE_RATE_V1 ff 2 2 1200 1000 2 33554433 END_RATE' $null
+Expect 'GPU_NATIVE_RATE_V1 ff 2 2 1200 1000 2 250000' $null
+Expect 'GPU_NATIVE_RATE_V1 aa 2 2 1200 1000 2 250000 END_RATE' $null
+Expect 'GPU_NATIVE_RATE_V1 ff 2 2 1200 1000 0 0 END_RATE' $null
+Expect 'GPU_NATIVE_RATE_V1 ff 2 2 1200 1000 2 250000 END_RATE' 'VRFUSION_STAGE_RATE_V1 ff 2 2 1200 1000 2 250000 END_RATE'
 Expect 'GPU_NATIVE_AGE_DROPS_V1 ff 2 1 100 0 2 END_DROPS' 'VRFUSION_STAGE_AGE_DROPS_V1 ff 2 1 100 0 2 END_DROPS'
 Expect 'GPU_NATIVE_AGE_DROPS_V1 ff 2 1 101 0 3 END_DROPS' $null
 Expect 'GPU_NATIVE_AGE_DROPS_V1 ff 2 2 101 0 1 END_DROPS' $null
@@ -568,6 +576,7 @@ Expect 'GPU_NATIVE_STAGE_V1 ff 2 4 1 100 1 2 6 5' $null
 Expect 'GPU_NATIVE_STAGE_V1 ff 2 4 1 100 1 2 3 5 extra' $null
 Expect 'GPU_NATIVE_EPOCH epoch=3 black=0' $null
 Expect 'GPU_NATIVE_EPOCH epoch=3 black=1' 'VRFUSION_STAGE_EPOCH_V1 ff 3'
+Expect 'GPU_NATIVE_RATE_V1 ff 3 3 2200 1000 2 250000 END_RATE' $null
 Expect 'GPU_NATIVE_STAGE_V1 ff 3 4 1 100 1 2 3 5' $null
 Expect 'GPU_NATIVE_AGE_DROPS_V1 ff 3 3 102 0 0 END_DROPS' $null
 Expect 'GPU_NATIVE_EPOCH epoch=2 black=0' $null
@@ -1937,6 +1946,9 @@ public class MockNative {
             Console.WriteLine("GPU_NATIVE_ACTIVE generation=ff producer=1 epoch=2 codec=h264");
             Console.Error.WriteLine("GPU_NATIVE_STAGE_V1 ff 2 99 1 100 1 2 3 6");
             Console.Error.WriteLine("GPU_NATIVE_AGE_DROPS_V1 ff 2 99 100 9 9 END_DROPS");
+            Console.Error.WriteLine("GPU_NATIVE_RATE_V1 ff 2 99 2000 1000 2 250000 END_RATE");
+            Console.WriteLine("GPU_NATIVE_RATE_V1 ff 2 1 2000 1000 2 250000 END_RATE");
+            Console.WriteLine("GPU_NATIVE_RATE_V1 ff 2 1 2001 1000 2 250001 END_RATE");
             Console.WriteLine("GPU_NATIVE_AGE_DROPS_V1 ff 2 1 100 1 2 END_DROPS");
             Console.WriteLine("GPU_NATIVE_AGE_DROPS_V1 ff 2 1 101 1 3 END_DROPS");
             Console.WriteLine("GPU_NATIVE_STAGE_V1 ff 2 3 2 100 1 2 3 5");
@@ -1944,9 +1956,11 @@ public class MockNative {
             Console.WriteLine("GPU_NATIVE_EPOCH epoch=3 black=1");
             Console.WriteLine("GPU_NATIVE_STAGE_V1 ff 3 4 2 100 1 2 3 5");
             Console.WriteLine("GPU_NATIVE_AGE_DROPS_V1 ff 3 2 102 0 0 END_DROPS");
+            Console.WriteLine("GPU_NATIVE_RATE_V1 ff 3 2 3000 1000 2 250000 END_RATE");
             Console.WriteLine("GPU_NATIVE_EPOCH epoch=4 black=0");
             Console.WriteLine("GPU_NATIVE_STAGE_V1 ff 4 5 2 200 1 2 3 5");
             Console.WriteLine("GPU_NATIVE_AGE_DROPS_V1 ff 4 2 103 0 0 END_DROPS");
+            Console.WriteLine("GPU_NATIVE_RATE_V1 ff 4 2 4000 1000 3 375000 END_RATE");
         } else Console.WriteLine("GPU_NATIVE_ACTIVE generation=1 producer=1 epoch=2");
         Console.WriteLine("GPU_NATIVE_PROGRESS frames=120 fps=120.0 black=0");
         int index=Array.IndexOf(args,"--stop-file");
@@ -2818,6 +2832,8 @@ function Stop-VrfusionRenderCapLease($Lease) {
         self.assertIn("VRFUSION_STAGE_EPOCH_V1 ff 3", events)
         self.assertEqual([x for x in events if x.startswith("VRFUSION_STAGE_AGE_DROPS_V1 ")],
                          ["VRFUSION_STAGE_AGE_DROPS_V1 ff 2 1 100 1 2 END_DROPS", "VRFUSION_STAGE_AGE_DROPS_V1 ff 4 2 103 0 0 END_DROPS"])
+        self.assertEqual([x for x in events if x.startswith("VRFUSION_STAGE_RATE_V1 ")],
+                         ["VRFUSION_STAGE_RATE_V1 ff 2 1 2000 1000 2 250000 END_RATE", "VRFUSION_STAGE_RATE_V1 ff 4 2 4000 1000 3 375000 END_RATE"])
         self.assertEqual(events[-1], "VRFUSION_STAGE_CLEAR_V1")
 
     def test_native_adapter_failure_forwarded_only_for_owned_failed_attempt(self):

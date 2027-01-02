@@ -102,7 +102,9 @@
     <string name="ui_playback_local_mute">Mute VRFusion playback locally</string>
     <string name="ui_playback_gain">VRFusion playback volume</string>
     <string name="ui_playback_gain_value">%1$d%%</string>
-    <string name="ui_playback_gain_hint">Only this app’s playback attenuation; 0% is effective mute. PC mute and local mute still apply. No system volume or microphone change; resets on process restart.</string>
+    <string name="ui_playback_gain_hint">Only this app’s playback attenuation; 0% is effective mute. PC mute and local mute still apply. No system volume or microphone change; resets on process restart unless saved below.</string>
+    <string name="ui_playback_remember_gain">Remember playback level</string>
+    <string name="ui_playback_remember_hint">Off by default. Saves only the local 0–100% attenuation for the next process start. Disabling does not change the current level or mute state.</string>
     <string name="ui_playback_muted_gain">Playback muted by local volume (0%).</string>
     <string name="ui_playback_muted_local">Playback mute requested locally.</string>
     <string name="ui_playback_muted_remote">Playback mute requested by PC.</string>
@@ -244,6 +246,8 @@
     <string name="power_decoder_unknown">Local decoder observation: unknown. Read during an active stream.</string>
     <string name="power_decoder_wait">Local decoder observation: waiting for a complete fresh interval (up to 8 seconds).</string>
     <string name="power_decoder_observed">Local decoder observations: %1$d input timeouts, %2$d oversized inputs in %3$d ms. Not a stability or panel FPS test.</string>
+    <string name="power_decoder_input_payload">Picture input payload: %1$.1f Mbps (AU or VCL NAL; not link rate).</string>
+    <string name="power_decoder_input_unknown">Picture input payload: unknown.</string>
     <string name="power_decoder_fault_advice">Check decoder/stream compatibility separately. The cause of these events is unknown.</string>
     <string name="power_decoder_hint">One bounded local observation alongside the power read, from the same selected video connection; not a synchronized or causal thermal measurement. Results expire or clear on connection or focus loss; nothing is sent or changed.</string>
     <string name="power_temperature_value">%1$.1f °C</string>
@@ -397,4 +401,16 @@
     <string name="local_handoff_settling">Phone: local session still settling</string>
     <string name="local_handoff_unknown">Phone: local session state uncertain</string>
     <string name="local_handoff_copy">Copy local phone session state</string>
+    <string name="playback_route_read">Check playback output</string>
+    <string name="playback_route_unknown">Playback output: unknown</string>
+    <string name="playback_route_running">Reading playback output…</string>
+    <string name="playback_route_result">Last Android route: %1$s</string>
+    <string name="playback_route_hint">Reads the already-playing AudioTrack only. Expires after 3 seconds; no device names, route switching or proof of audible output.</string>
+    <string name="playback_route_speaker">built-in speaker</string>
+    <string name="playback_route_earpiece">earpiece</string>
+    <string name="playback_route_wired">wired output</string>
+    <string name="playback_route_bluetooth">Bluetooth</string>
+    <string name="playback_route_usb">USB audio</string>
+    <string name="playback_route_hdmi">HDMI</string>
+    <string name="playback_route_other">other output</string>
 </resources>

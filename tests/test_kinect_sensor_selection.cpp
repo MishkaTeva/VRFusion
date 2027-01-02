@@ -178,10 +178,40 @@ void FinalAndRuntimeReadiness() {
     assert(running.opens==1&&running.a.init==0&&running.b.init==1);
     running.Shutdown(sensor);running.Release(sensor);assert(running.b.shutdown==1&&running.b.release==1);
 }
+void DetailedStatus() {
+    using R=KinectSensorReason;
+    auto two=Inventory({{L"private-B",false,R::Bandwidth},{L"private-A",true}});
+    auto changed=Inventory({{L"private-A",true},{L"private-B",false,R::NotPowered}});
+    assert(!SameKinectInventory(two,changed));
+    KinectSensorSelector s;s.Observe(two,e1);
+    const std::string prefix=std::string(nonce)+","+e1+",WAITING,0,2,1:READY,2:";
+    assert(s.Format(nonce)=="KINECT_SENSORS_V1:"+prefix+"UNAVAILABLE");
+    assert(s.Format(nonce,true)=="KINECT_SENSORS_V2:"+prefix+"BANDWIDTH");
+    assert(s.Format(nonce,true).find("private-")==std::string::npos);
+    assert(s.Select(e1,2)==KinectSelectResult::Unavailable);
+    assert(s.Select(e1,1)==KinectSelectResult::Queued);
+    // Status change from even the unchosen row invalidates the pending epoch.
+    assert(s.CommitPending(changed,e2).empty());assert(s.Select(e1,1)==KinectSelectResult::Stale);
+    assert(s.Select(e2,1)==KinectSelectResult::Queued);assert(s.CommitPending(changed,{})==L"private-A");s.Finish(false);
+    assert(s.Format(nonce,true)==std::string("KINECT_SENSORS_V2:")+nonce+","+e2+",FAILED,1,2,1:UNAVAILABLE,2:NOT_POWERED");
+    const auto all=Inventory({{L"1",false,R::Initializing},{L"2",false,R::Bandwidth},{L"3",false,R::NotConnected},{L"4",false,R::NotReady},
+        {L"5",false,R::NotPowered},{L"6",false,R::InUse},{L"7",false,R::NotGenuine},{L"8",false,R::NotSupported}});
+    KinectSensorSelector a;a.Observe(all,e1);const auto wire=a.Format(nonce,true);
+    assert(wire==std::string("KINECT_SENSORS_V2:")+nonce+","+e1+",WAITING,0,8,1:INITIALIZING,2:BANDWIDTH,3:NOT_CONNECTED,4:NOT_READY,5:NOT_POWERED,6:IN_USE,7:NOT_GENUINE,8:NOT_SUPPORTED");
+    assert(wire.size()<256);for(std::size_t n=1;n<=8;++n)assert(a.Select(e1,n)==KinectSelectResult::Unavailable);
+    KinectSensorSelector disconnected;disconnected.Observe(two,e1);assert(disconnected.Select(e1,1)==KinectSelectResult::Queued);
+    assert(!disconnected.CommitPending(two,{}).empty());disconnected.Finish(true);disconnected.Disconnect();
+    assert(disconnected.Format(nonce,true)==std::string("KINECT_SENSORS_V2:")+nonce+","+e1+",DISCONNECTED,1,2,1:UNAVAILABLE,2:BANDWIDTH");
+}
 void ProtocolAndGates() {
     using K=DriverCommandKind;
     const std::string get=std::string("GET_KINECT_SENSORS ")+nonce,select=std::string("SELECT_KINECT ")+nonce+" "+e1+" 2";
     assert(ParseDriverCommand(get).Is(K::GET_KINECT_SENSORS)&&ParseDriverCommand(get).loopbackOnly);
+    const std::string detailed=std::string("GET_KINECT_SENSORS_V2 ")+nonce;
+    assert(ParseDriverCommand(detailed).Is(K::GET_KINECT_SENSORS_V2)&&ParseDriverCommand(detailed).loopbackOnly);
+    assert(!RequiresActiveKinectSensor(ParseDriverCommand(detailed)));
+    for(auto bad:{detailed+" ",detailed+"\n",detailed+std::string("\0x",2),detailed+"0",std::string("GET_KINECT_SENSORS_V2 0000000000000000")})
+        assert(!ParseDriverCommand(bad).valid&&ParseDriverCommand(bad).loopbackOnly);
     assert(ParseDriverCommand(select).Is(K::SELECT_KINECT)&&ParseDriverCommand(select).loopbackOnly);
     KinectSelectionCommand req;assert(ParseKinectSensorSelect(std::string_view(select).substr(14),req));
     assert(FormatKinectSelection(req,KinectSelectResult::Queued)==std::string("KINECT_SELECT_V1:")+nonce+","+e1+",QUEUED");
@@ -198,4 +228,4 @@ void ProtocolAndGates() {
     assert(maxList.Format(nonce).size()<256);
 }
 }
-int main(){SelectionLifecycle();IncompleteNeverAuto();ObservationCausality();ExactInstanceCalls();FinalAndRuntimeReadiness();ProtocolAndGates();std::puts("KINECT_SENSOR_SELECTION_PASS (6 groups)");}
+int main(){SelectionLifecycle();IncompleteNeverAuto();ObservationCausality();ExactInstanceCalls();FinalAndRuntimeReadiness();DetailedStatus();ProtocolAndGates();std::puts("KINECT_SENSOR_SELECTION_PASS (7 groups)");}

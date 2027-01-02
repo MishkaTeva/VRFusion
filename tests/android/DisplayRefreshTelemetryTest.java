@@ -117,7 +117,35 @@ public final class DisplayRefreshTelemetryTest {
         }catch(Exception ex){throw new AssertionError(ex);}
     }
 
+    private static void interReplyClock() {
+        final long[][] cases={{100,110,150,140,151},{100,110,150,150,279},{100,110,150,150,280}};
+        try {
+            java.net.InetAddress loop=java.net.InetAddress.getByAddress(new byte[]{127,0,0,1});
+            for(int i=0;i<cases.length;i++)try(java.net.DatagramSocket server=new java.net.DatagramSocket(0,loop)){
+                server.setSoTimeout(2000);
+                java.util.concurrent.atomic.AtomicReference<Throwable> failure=new java.util.concurrent.atomic.AtomicReference<>();
+                Thread peer=new Thread(()->{
+                    try{
+                        java.net.DatagramPacket request=new java.net.DatagramPacket(new byte[128],128);
+                        server.receive(request);
+                        byte[] ignored={79,75};
+                        server.send(new java.net.DatagramPacket(ignored,ignored.length,request.getSocketAddress()));
+                        byte[] valid="DISPLAY_CONTROLS:SHIFT=7;CAM_MODE=2;CAM_READY=1".getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+                        server.send(new java.net.DatagramPacket(valid,valid.length,request.getSocketAddress()));
+                    }catch(Throwable ex){failure.set(ex);}
+                });peer.setDaemon(true);peer.start();
+                long[] ticks=cases[i];int[] at={0};
+                DisplayRefreshTelemetry.DriverDisplayReceipt r=DriverDisplayQuery.query(loop,server.getLocalPort(),5,()->ticks[Math.min(at[0]++,ticks.length-1)]);
+                peer.join(2500);check(!peer.isAlive()&&failure.get()==null,"inter-reply responder failed");
+                if(i==1)check(r!=null&&r.state.shift==7&&r.receivedAt==279,"monotonic inter-reply boundary accepted");
+                else check(r==null,i==0?"regression between ignored and valid reply must retire":"exact deadline must retire");
+                if(i==0)check(at[0]==4,"regression must prevent a second receive");
+            }
+        }catch(Exception ex){throw new AssertionError(ex);}
+    }
+
     public static void main(String[] args) {
+        interReplyClock();
         actualDriverQuery();
         driverReceiptScope();
         localSnapshot();

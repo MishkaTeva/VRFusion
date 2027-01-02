@@ -3285,6 +3285,20 @@ static bool CopyKinectConnectionId(INuiSensor* sensor,wchar_t* out) {
         out[size]=0;return true;
     } __except(EXCEPTION_EXECUTE_HANDLER) {return false;}
 }
+static constexpr vrfusion::KinectSensorReason ClassifyKinectStatus(HRESULT hr) {
+    using Reason=vrfusion::KinectSensorReason;
+    switch(hr) {
+    case S_NUI_INITIALIZING:return Reason::Initializing;
+    case E_NUI_INSUFFICIENTBANDWIDTH:return Reason::Bandwidth;
+    case E_NUI_NOTCONNECTED:return Reason::NotConnected;
+    case E_NUI_NOTREADY:return Reason::NotReady;
+    case E_NUI_NOTPOWERED:return Reason::NotPowered;
+    case E_NUI_DEVICE_IN_USE:case E_NUI_SKELETAL_ENGINE_BUSY:return Reason::InUse;
+    case E_NUI_NOTGENUINE:return Reason::NotGenuine;
+    case E_NUI_NOTSUPPORTED:return Reason::NotSupported;
+    default:return Reason::Unknown;
+    }
+}
 static vrfusion::KinectInventory EnumerateKinectSensors() {
     using namespace vrfusion;
     KinectInventory next;
@@ -3300,10 +3314,10 @@ static vrfusion::KinectInventory EnumerateKinectSensors() {
         if(FAILED(created)||!metadata){if(metadata)ObserveKinectSdkVoid(SdkPhase::InventoryRelease,[&]{metadata->Release();});return {};}
         wchar_t id[kMaxKinectConnectionId+1]{};
         const bool valid=ObserveKinectSdkCall(SdkPhase::InventoryId,[&]{return CopyKinectConnectionId(metadata,id);},[](bool ok){return ok;});
-        const bool ready=valid&&ObserveKinectSdkCall(SdkPhase::InventoryStatus,[&]{return metadata->NuiStatus();},[](HRESULT hr){return hr==S_OK;})==S_OK;
+        const HRESULT status=valid?ObserveKinectSdkCall(SdkPhase::InventoryStatus,[&]{return metadata->NuiStatus();},[](HRESULT hr){return hr==S_OK;}):E_FAIL;
         ObserveKinectSdkVoid(SdkPhase::InventoryRelease,[&]{metadata->Release();}); // metadata only, never Initialize
         if(!valid)return {};
-        next.entries[static_cast<size_t>(i)]={id,ready};
+        next.entries[static_cast<size_t>(i)]={id,status==S_OK,ClassifyKinectStatus(status)};
     }
     // Reject a changed count during enumeration instead of treating a partial
     // observation as a trustworthy singleton.
@@ -5038,14 +5052,14 @@ static void DriverCommandThread() {
                 }
                 sendto(sock,reply.c_str(),static_cast<int>(reply.size()),0,(sockaddr*)&clientAddr,clientLen);continue;
             }
-            if(dispatch.kind==Command::GET_KINECT_SENSORS||dispatch.kind==Command::SELECT_KINECT) {
+            if(dispatch.kind==Command::GET_KINECT_SENSORS||dispatch.kind==Command::GET_KINECT_SENSORS_V2||dispatch.kind==Command::SELECT_KINECT) {
                 std::string reply="ERROR:invalid-command";
                 if(dispatch.valid&&local) {
                     vrfusion::KinectSelectionCommand request;
                     const std::string_view args=std::string_view(cmd).substr(cmd.find(' ')+1);
                     std::lock_guard<std::mutex> lock(g_kinectSensorMutex);
-                    if(dispatch.Is(Command::GET_KINECT_SENSORS)&&vrfusion::ParseKinectSensorQuery(args,request))
-                        reply=g_kinectSensorSelector.Format(request.nonce);
+                    if((dispatch.Is(Command::GET_KINECT_SENSORS)||dispatch.Is(Command::GET_KINECT_SENSORS_V2))&&vrfusion::ParseKinectSensorQuery(args,request))
+                        reply=g_kinectSensorSelector.Format(request.nonce,dispatch.Is(Command::GET_KINECT_SENSORS_V2));
                     else if(dispatch.Is(Command::SELECT_KINECT)&&vrfusion::ParseKinectSensorSelect(args,request))
                         reply=vrfusion::FormatKinectSelection(request,g_kinectSensorSelector.Select(request.epoch,request.slot));
                 }

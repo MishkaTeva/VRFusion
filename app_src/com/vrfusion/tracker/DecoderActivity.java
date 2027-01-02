@@ -7,6 +7,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 final class DecoderActivity {
     static final long INTERVAL_MS = 2000, MAX_AGE_MS = 4000, MAX_INTERVAL_MS = 10000;
     static final int CAP = 100000;
+    static final int MAX_INPUT_BYTES = 16 * 1024 * 1024;
     /** Coarse, fixed-vocabulary local diagnostic reasons (no IPs, IDs, or payloads). */
     enum GateReason {
         NONE,
@@ -54,17 +55,19 @@ final class DecoderActivity {
         final long generation, seq, at, interval;
         final boolean completeAu;
         final int queued, timeouts, tooLarge, ready, coalesced, submitted, stalePtsDropped;
+        final long inputBytes; // -1 means unavailable; no payload content retained
         Sample(long generation,long seq,long at,long interval,boolean completeAu,
-                int queued,int timeouts,int tooLarge,int ready,int coalesced,int submitted,int stalePtsDropped) {
+                int queued,int timeouts,int tooLarge,int ready,int coalesced,int submitted,int stalePtsDropped,long inputBytes) {
             this.generation=generation;this.seq=seq;this.at=at;this.interval=interval;this.completeAu=completeAu;
             this.queued=queued;this.timeouts=timeouts;this.tooLarge=tooLarge;this.ready=ready;
-            this.coalesced=coalesced;this.submitted=submitted;this.stalePtsDropped=stalePtsDropped;
+            this.coalesced=coalesced;this.submitted=submitted;this.stalePtsDropped=stalePtsDropped;this.inputBytes=inputBytes;
         }
         String field(long now,boolean localOnly) {
             if(now<at||now-at>=MAX_AGE_MS)return "";
             return ";DEC_ACTIVITY_V1="+generation+","+seq+","+(now-at)+","+interval+","+
                     (localOnly?1:0)+","+(completeAu?1:0)+","+queued+","+timeouts+","+tooLarge+","+ready+","+coalesced+","+submitted
-                    +";DEC_STALE_PTS_V1="+generation+","+seq+","+stalePtsDropped;
+                    +";DEC_STALE_PTS_V1="+generation+","+seq+","+stalePtsDropped
+                    +(inputBytes>=0?";DEC_INPUT_BYTES_V1="+generation+","+seq+","+inputBytes:"");
         }
     }
     static final class Window {
@@ -72,6 +75,8 @@ final class DecoderActivity {
         final boolean completeAu;
         private long from=-1,seq;
         private int queued,timeouts,tooLarge,ready,coalesced,submitted,stalePtsDropped;
+        private long inputBytes;
+        private boolean bytesValid=true;
         private volatile Sample current;
         Window(long generation,long peer,boolean completeAu){this.generation=generation;this.peer=peer;this.completeAu=completeAu;}
         private static int add(int old,int n){return Math.min(CAP,old+Math.max(0,Math.min(CAP,n)));}
@@ -88,7 +93,13 @@ final class DecoderActivity {
             if(from<0)from=now;
             return true;
         }
-        void input(long now){if(begin(now))queued=add(queued,1);}
+        void input(long now){input(now,-1);} // legacy/test input without length
+        void input(long now,int length){
+            if(!begin(now))return;
+            if(length<1||length>MAX_INPUT_BYTES||queued>=CAP)bytesValid=false;
+            else if(bytesValid)inputBytes+=length;
+            queued=add(queued,1);
+        }
         void timeout(long now){if(begin(now))timeouts=add(timeouts,1);}
         void tooLarge(long now){if(begin(now))tooLarge=add(tooLarge,1);}
         void outputs(long now,int ready,int coalesced,boolean submitted,int stalePtsDropped){
@@ -98,7 +109,7 @@ final class DecoderActivity {
             this.stalePtsDropped=add(this.stalePtsDropped,stalePtsDropped);
             if(submitted)this.submitted=add(this.submitted,1);
         }
-        private void resetCounts(){from=-1;queued=timeouts=tooLarge=ready=coalesced=submitted=stalePtsDropped=0;}
+        private void resetCounts(){from=-1;queued=timeouts=tooLarge=ready=coalesced=submitted=stalePtsDropped=0;inputBytes=0;bytesValid=true;}
         void invalidate(){current=null;resetCounts();}
         void publish(long now){
             if(from<0)return;
@@ -108,7 +119,7 @@ final class DecoderActivity {
             if(duration<=MAX_INTERVAL_MS&&generation>0&&peer>0&&
                     (queued>0||timeouts>0||tooLarge>0||ready>0||submitted>0)&&
                     coalesced<=ready&&submitted<=ready-coalesced&&stalePtsDropped<=ready-coalesced-submitted) {
-                current=new Sample(generation,++seq,now,duration,completeAu,queued,timeouts,tooLarge,ready,coalesced,submitted,stalePtsDropped);
+                current=new Sample(generation,++seq,now,duration,completeAu,queued,timeouts,tooLarge,ready,coalesced,submitted,stalePtsDropped,bytesValid&&queued>0?inputBytes:-1);
             } else current=null;
             resetCounts();
         }

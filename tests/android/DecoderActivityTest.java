@@ -21,6 +21,18 @@ public final class DecoderActivityTest {
         next.input(8000);next.outputs(8001,2,1,true,0);next.publish(10000);
         check(next.current().generation==101&&next.current().seq==1&&next.current().completeAu);
         check(next.current().field(10000,false).startsWith(";DEC_ACTIVITY_V1=101,1,0,2000,0,1,"));
+        DecoderActivity.Window payload=new DecoderActivity.Window(110,4,true);
+        payload.input(1000,125000);payload.timeout(1001);payload.tooLarge(1002);payload.input(1800,250000);payload.publish(3000);
+        check(payload.current().queued==2&&payload.current().inputBytes==375000);
+        check(payload.current().field(3000,false).endsWith(";DEC_INPUT_BYTES_V1=110,1,375000"));
+        payload.input(3100,500);payload.input(3200);payload.publish(5100); // incomplete evidence
+        check(payload.current().queued==2&&payload.current().inputBytes==-1&&!payload.current().field(5100,false).contains("DEC_INPUT_BYTES"));
+        payload.input(5200,DecoderActivity.MAX_INPUT_BYTES+1);payload.input(5300,500);payload.publish(7200);
+        check(payload.current().inputBytes==-1);
+        payload.input(7300,1000);payload.invalidate();payload.input(7400,3000);payload.publish(9400);
+        check(payload.current().inputBytes==3000&&payload.current().seq==4);
+        payload.input(9500,2000);payload.input(9400,1000);payload.publish(11400);
+        check(payload.current().inputBytes==1000&&payload.current().seq==5);
         // A resumed input starts a new interval rather than being discarded with
         // the old pending counters. Exact 10s still belongs to the old interval.
         DecoderActivity.Window resumed=new DecoderActivity.Window(102,3,true);

@@ -612,6 +612,8 @@ class ReleasePackage(unittest.TestCase):
 
     def test_exact_reproducible_payload_excludes_private_files(self):
         (self.repo / "vrfusion_ui_cfg.json").write_text("private fixture", encoding="utf-8")
+        (self.repo / "vrfusion_stream_presets.json").write_text("local preset fixture", encoding="utf-8")
+        (self.repo / "vrfusion_stream_presets.lock").touch()
         (self.repo / "token.txt").write_text("synthetic secret", encoding="utf-8")
         a = self.build()
         b = self.build(self.out2)
@@ -620,6 +622,8 @@ class ReleasePackage(unittest.TestCase):
             self.assertEqual(z.namelist(), self.paths)
             self.assertIsNone(z.testzip())
             self.assertNotIn("vrfusion_ui_cfg.json", z.namelist())
+            self.assertNotIn("vrfusion_stream_presets.json", z.namelist())
+            self.assertNotIn("vrfusion_stream_presets.lock", z.namelist())
             self.assertNotIn("token.txt", z.namelist())
             for p in pc.BINARIES:
                 entry = next(x for x in self.records if x["path"] == p)

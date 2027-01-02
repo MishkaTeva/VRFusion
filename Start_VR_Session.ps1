@@ -1371,7 +1371,7 @@ function Get-NativePowerEvidence($Evidence,[bool]$Exited,[int]$ExitCode) {
 }
 
 function New-NativeStageOwner {
-    return @{Generation='';Epoch=[UInt64]0;Seq=[UInt64]0;VramSeq=[UInt64]0;VramEmitted=[UInt64]0;AgeSeq=[UInt64]0;AgeEmitted=[UInt64]0;AgeBefore=[UInt64]0;AgeAfter=[UInt64]0}
+    return @{Generation='';Epoch=[UInt64]0;Seq=[UInt64]0;VramSeq=[UInt64]0;VramEmitted=[UInt64]0;AgeSeq=[UInt64]0;AgeEmitted=[UInt64]0;AgeBefore=[UInt64]0;AgeAfter=[UInt64]0;RateSeq=[UInt64]0;RateEmitted=[UInt64]0}
 }
 function Read-NativeStageLine($Owner, [string]$Line) {
     if (!$Line -or $Line.Length -gt 256) { return }
@@ -1404,6 +1404,16 @@ function Read-NativeStageLine($Owner, [string]$Line) {
         if ($pressure -eq 'unknown' -and ($nums[3] -ne 0 -or $nums[4] -ne 0)) {return}
         $Owner.VramSeq=$nums[1];$Owner.VramEmitted=$nums[2]
         return "VRFUSION_VRAM_V2 $($groups[0]) $($nums[0]) $($nums[1]) $($nums[2]) $pressure $($nums[3]) $($nums[4]) $suggest $suppress END_VRAM"
+    }
+    # Rate is a self-contained bounded interval of complete local native AU
+    # payload, never inferred from configured CBR or re-stamped at receipt.
+    if ($Line -cmatch '^GPU_NATIVE_RATE_V1 ([0-9a-f]{1,16}) ([0-9]{1,20}) ([0-9]{1,20}) ([0-9]{1,20}) ([0-9]{1,4}) ([0-9]{1,4}) ([0-9]{1,12}) END_RATE\z') {
+        $groups=@();for($i=1;$i -le 7;$i++){$groups+=($Matches[$i])}
+        if($groups[0] -cne $Owner.Generation){return}
+        $nums=@();for($i=1;$i -le 6;$i++){$v=[UInt64]0;if(![UInt64]::TryParse($groups[$i],[ref]$v) -or $v.ToString() -cne $groups[$i]){return};$nums+=$v}
+        if($nums[0] -ne $Owner.Epoch -or ($nums[0]%2) -ne 0 -or $nums[1] -le $Owner.RateSeq -or $nums[2] -le $Owner.RateEmitted -or $nums[3] -lt 900 -or $nums[3] -gt 2500 -or $nums[2] -lt $nums[3] -or $nums[4] -lt 1 -or $nums[4] -gt 1024 -or $nums[5] -lt (5*$nums[4]) -or $nums[5] -gt (16777216*$nums[4])){return}
+        $Owner.RateSeq=$nums[1];$Owner.RateEmitted=$nums[2]
+        return "VRFUSION_STAGE_RATE_V1 $($Owner.Generation) $($nums -join ' ') END_RATE"
     }
     # Age counters are cumulative only within the exact scene epoch. The
     # completion delimiter protects an EOF tail from becoming a status report.

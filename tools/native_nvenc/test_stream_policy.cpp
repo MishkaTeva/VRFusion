@@ -1,4 +1,5 @@
 #include "stream_policy.h"
+#include "scene_rate.h"
 #include "adapter_affinity.h"
 #include "native_device_loss.h"
 #include "native_power_fence.h"
@@ -146,7 +147,23 @@ static void testSourceAgeAndDrops(){
  drops.SetEpoch(4);drops.Note(2,false);drops.Note(4,true);assert(drops.beforeSend==1&&!drops.beforeEncode);
  drops.beforeSend=UINT64_MAX;drops.Note(4,true);assert(drops.beforeSend==UINT64_MAX);
 }
+static void testSceneRate(){
+ SceneRateWindow window;assert(!window.Drain(2,100));
+ window.Completed(2,125000);window.Completed(2,125000);window.Completed(4,999999);
+ auto r=window.Drain(2,1100);assert(r&&r->bytes==250000&&r->count==2&&r->durationMs==1000);
+ assert(!window.Drain(2,2100)); // no completed AU is unknown, not zero rate
+ window.Completed(2,125000);window.SetEpoch(3,2200);window.Completed(3,125000);assert(!window.Drain(3,3200));
+ window.SetEpoch(4,3300);window.Completed(4,125000);assert(!window.Drain(4,3299)); // regression
+ window.SetEpoch(4,4000);window.Completed(4,125000);assert(!window.Drain(4,4899));
+ window.Completed(4,125000);r=window.Drain(4,5799);assert(r&&r->durationMs==900&&r->bytes==125000);
+ window.Completed(4,125000);assert(!window.Drain(4,8300)); // stale window
+ window.Completed(4,SceneRateWindow::kMaxAuBytes+1);window.Completed(4,125000);assert(!window.Drain(4,9300));
+ for(uint64_t i=0;i<SceneRateWindow::kMaxCount;++i)window.Completed(4,SceneRateWindow::kMaxAuBytes);
+ r=window.Drain(4,10300);assert(r&&r->count==SceneRateWindow::kMaxCount&&r->bytes==SceneRateWindow::kMaxAuBytes*SceneRateWindow::kMaxCount);
+ window.Completed(4,125000);assert(!window.Drain(6,11300)); // new owner epoch cannot inherit data
+}
 int main(int argc,char**argv){
+ testSceneRate();
  testAccessUnitBoundaries();
  testSourceAgeAndDrops();
  testNativePowerFence();

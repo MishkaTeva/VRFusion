@@ -11,8 +11,31 @@ const MAX_REPLY:usize=256;
 pub(super) enum State { Waiting,Initializing,Active,Unavailable,Failed,Disconnected,Stopped }
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
 pub(super) enum Feedback { Queued,Stale,Locked,Invalid,Unavailable,Unknown }
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub(super) enum SensorStatus { Ready,Unavailable,Initializing,Bandwidth,NotConnected,NotReady,NotPowered,InUse,NotGenuine,NotSupported }
+impl SensorStatus {
+    pub fn ready(self)->bool{self==Self::Ready}
+    fn parse(token:&str,detailed:bool)->Option<Self>{
+        Some(match token {
+            "READY"=>Self::Ready,"UNAVAILABLE"=>Self::Unavailable,
+            "INITIALIZING" if detailed=>Self::Initializing,"BANDWIDTH" if detailed=>Self::Bandwidth,
+            "NOT_CONNECTED" if detailed=>Self::NotConnected,"NOT_READY" if detailed=>Self::NotReady,
+            "NOT_POWERED" if detailed=>Self::NotPowered,"IN_USE" if detailed=>Self::InUse,
+            "NOT_GENUINE" if detailed=>Self::NotGenuine,"NOT_SUPPORTED" if detailed=>Self::NotSupported,
+            _=>return None,
+        })
+    }
+    pub fn label(self)->crate::text::Text{
+        use crate::text::Text;
+        match self {Self::Ready=>Text::KinectSensorReady,Self::Unavailable=>Text::KinectSensorNotReady,
+            Self::Initializing=>Text::KinectSensorInitializing,Self::Bandwidth=>Text::KinectSensorBandwidth,
+            Self::NotConnected=>Text::KinectSensorNotConnected,Self::NotReady=>Text::KinectSensorSdkNotReady,
+            Self::NotPowered=>Text::KinectSensorNotPowered,Self::InUse=>Text::KinectSensorInUse,
+            Self::NotGenuine=>Text::KinectSensorNotGenuine,Self::NotSupported=>Text::KinectSensorNotSupported}
+    }
+}
 #[derive(Clone,Debug,Eq,PartialEq)]
-pub(super) struct Snapshot { pub state:State,pub selected:u8,pub slots:Vec<bool>,epoch:String,at:Instant }
+pub(super) struct Snapshot { pub state:State,pub selected:u8,pub slots:Vec<SensorStatus>,epoch:String,at:Instant }
 #[derive(Clone,Debug,Eq,PartialEq)]
 struct Choice { epoch:String,slot:u8 }
 fn exact_hex(s:&str,n:usize)->bool {s.len()==n&&s.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))&&s.bytes().any(|b|b!=b'0')}
@@ -31,12 +54,13 @@ impl Snapshot {
         Some((&self.epoch,self.selected,self.at.checked_add(TTL)?))
     }
     fn choice(&self,slot:u8,now:Instant)->Option<Choice>{
-        (self.current(now)&&self.state==State::Waiting&&self.selected==0&&slot>0&&self.slots.get(usize::from(slot)-1)==Some(&true)).then(||Choice{epoch:self.epoch.clone(),slot})
+        (self.current(now)&&self.state==State::Waiting&&self.selected==0&&slot>0&&self.slots.get(usize::from(slot)-1)==Some(&SensorStatus::Ready)).then(||Choice{epoch:self.epoch.clone(),slot})
     }
 }
-fn parse_list(text:&str,nonce:&str,at:Instant)->Option<Snapshot>{
+fn parse_list(text:&str,nonce:&str,at:Instant)->Option<Snapshot>{parse_list_version(text,nonce,at,false)}
+fn parse_list_version(text:&str,nonce:&str,at:Instant,detailed:bool)->Option<Snapshot>{
     if text.len()>=MAX_REPLY||!exact_hex(nonce,16){return None;}
-    let mut f=text.strip_prefix("KINECT_SENSORS_V1:")?.split(',');
+    let mut f=text.strip_prefix(if detailed{"KINECT_SENSORS_V2:"}else{"KINECT_SENSORS_V1:"})?.split(',');
     if f.next()?!=nonce{return None;}
     let epoch=f.next()?;if !exact_hex(epoch,32){return None;}
     let state=match f.next()? {"WAITING"=>State::Waiting,"INITIALIZING"=>State::Initializing,"ACTIVE"=>State::Active,"UNAVAILABLE"=>State::Unavailable,"FAILED"=>State::Failed,"DISCONNECTED"=>State::Disconnected,"STOPPED"=>State::Stopped,_=>return None};
@@ -44,8 +68,8 @@ fn parse_list(text:&str,nonce:&str,at:Instant)->Option<Snapshot>{
     if state!=State::Stopped&&selected>count{return None;}
     if !match state {State::Waiting=>selected==0&&count>0,State::Unavailable=>selected==0&&count==0,State::Initializing|State::Active|State::Failed|State::Disconnected=>selected>0,State::Stopped=>true}{return None;}
     let mut slots=Vec::with_capacity(usize::from(count));
-    for i in 1..=count{let (slot,ready)=f.next()?.split_once(':')?;if number(slot,8)?!=i{return None;}slots.push(match ready {"READY"=>true,"UNAVAILABLE"=>false,_=>return None});}
-    if f.next().is_some()||state==State::Active&&slots.get(usize::from(selected)-1)!=Some(&true){return None;}
+    for i in 1..=count{let (slot,ready)=f.next()?.split_once(':')?;if number(slot,8)?!=i{return None;}slots.push(SensorStatus::parse(ready,detailed)?);}
+    if f.next().is_some()||state==State::Active&&slots.get(usize::from(selected)-1)!=Some(&SensorStatus::Ready){return None;}
     Some(Snapshot{state,selected,slots,epoch:epoch.into(),at})
 }
 fn parse_ack(text:&str,nonce:&str,epoch:&str)->Option<Feedback>{
@@ -65,6 +89,18 @@ fn request(port:u16,command:&str)->Option<String>{
     let sock=super::connect_telemetry_udp(port,Duration::from_millis(250))?;
     sock.send(command.as_bytes()).ok()?;let mut buf=[0u8;MAX_REPLY+1];let n=sock.recv(&mut buf).ok()?;if n>=MAX_REPLY{return None;}
     Some(std::str::from_utf8(&buf[..n]).ok()?.to_owned())
+}
+// Prefer detailed metadata; an older driver returns invalid-command, or may
+// not answer. Fall back only via an independent V1 request with a fresh nonce.
+// A malformed/wrong-nonce V2 response is not evidence of old protocol support.
+fn query_list(n:String,mut next_nonce:impl FnMut()->Option<String>,mut send:impl FnMut(&str)->Option<String>)->Option<Snapshot>{
+    let at=Instant::now();
+    match send(&format!("GET_KINECT_SENSORS_V2 {n}")) {
+        None=>{},Some(ref v) if v=="ERROR:invalid-command"=>{},
+        Some(v)=>return parse_list_version(&v,&n,at,true),
+    }
+    let legacy=next_nonce()?;if legacy==n||!exact_hex(&legacy,16){return None;}
+    let at=Instant::now();send(&format!("GET_KINECT_SENSORS {legacy}")).as_deref().and_then(|v|parse_list(v,&legacy,at))
 }
 // A request owns its cancellation gate. Reset/cancel and the final nonblocking
 // socket send are serialized; a datagram already handed to the OS cannot be recalled.
@@ -133,8 +169,7 @@ impl Probe {
         self.next_poll=now.checked_add(POLL);
         let Some(n)=nonce() else {self.snapshot=None;return;};let (tx,rx)=mpsc::channel();
         if std::thread::Builder::new().name("kinect-list".into()).spawn(move||{
-            let at=Instant::now();let response=request(port,&format!("GET_KINECT_SENSORS {n}"));
-            let _=tx.send(Reply::List(response.as_deref().and_then(|v|parse_list(v,&n,at))));
+            let _=tx.send(Reply::List(query_list(n,nonce,|cmd|request(port,cmd))));
         }).is_ok(){self.work=Some(rx);}else{self.snapshot=None;}
     }
     pub fn submit(&mut self,port:u16,now:Instant){
@@ -166,6 +201,37 @@ mod tests{
     let (tx,rx)=mpsc::channel();probe.pending=Some(rx);
     probe.reconcile(true,Some(&same),at+Duration::from_millis(100));assert!(probe.pending.is_some());
     probe.reconcile(true,Some(&restarted),at+Duration::from_millis(100));assert!(probe.pending.is_none());assert!(tx.send(None).is_err());
+ }
+ #[test]fn detailed_statuses_are_not_selection_authority(){
+    let at=Instant::now();let body="WAITING,0,8,1:INITIALIZING,2:BANDWIDTH,3:NOT_CONNECTED,4:NOT_READY,5:NOT_POWERED,6:IN_USE,7:NOT_GENUINE,8:NOT_SUPPORTED";
+    let detailed=format!("KINECT_SENSORS_V2:{N},{E},{body}");let s=parse_list_version(&detailed,N,at,true).unwrap();
+    assert_eq!(s.slots,[SensorStatus::Initializing,SensorStatus::Bandwidth,SensorStatus::NotConnected,SensorStatus::NotReady,SensorStatus::NotPowered,SensorStatus::InUse,SensorStatus::NotGenuine,SensorStatus::NotSupported]);
+    for (i,status) in s.slots.iter().enumerate(){assert!(!status.ready());assert!(s.choice((i+1) as u8,at).is_none());assert!(!status.label().get(true).is_empty());assert!(!status.label().get(false).is_empty());}
+    assert!(parse_list(&detailed,N,at).is_none());assert!(parse_list(&detailed.replace("V2:","V1:"),N,at).is_none());
+    for b in ["WAITING,0,1,1:UNKNOWN","ACTIVE,1,1,1:BANDWIDTH","WAITING,0,2,1:READY,1:IN_USE","WAITING,0,1,1:private-A"] {assert!(parse_list_version(&format!("KINECT_SENSORS_V2:{N},{E},{b}"),N,at,true).is_none(),"{b}");}
+    let ready=parse_list_version(&format!("KINECT_SENSORS_V2:{N},{E},WAITING,0,2,1:READY,2:NOT_POWERED"),N,at,true).unwrap();assert!(ready.choice(1,at).is_some());assert!(ready.choice(2,at).is_none());assert!(ready.choice(1,at+TTL).is_none());
+ }
+ #[test]fn version_fallback_uses_new_nonce_and_does_not_accept_malformed_v2(){
+    const ALT:&str="1123456789abcdef";let mut commands=Vec::new();
+    let s=query_list(N.into(),||Some(ALT.into()),|cmd|{commands.push(cmd.to_owned());if commands.len()==1{Some("ERROR:invalid-command".into())}else{Some(format!("KINECT_SENSORS_V1:{ALT},{E},WAITING,0,2,1:READY,2:UNAVAILABLE"))}}).unwrap();
+    assert_eq!(commands,[format!("GET_KINECT_SENSORS_V2 {N}"),format!("GET_KINECT_SENSORS {ALT}")]);assert_eq!(s.slots,[SensorStatus::Ready,SensorStatus::Unavailable]);
+    let v=query_list(N.into(),||panic!("modern reply must not downgrade"),|_|Some(format!("KINECT_SENSORS_V2:{N},{E},WAITING,0,1,1:BANDWIDTH"))).unwrap();assert_eq!(v.slots,[SensorStatus::Bandwidth]);
+    for malformed in [format!("KINECT_SENSORS_V2:{ALT},{E},WAITING,0,1,1:READY"),format!("KINECT_SENSORS_V2:{N},{E},WAITING,0,1,1:BOGUS"),format!("KINECT_SENSORS_V1:{N},{E},WAITING,0,1,1:READY"),"ERROR:kinect-unavailable".into()]{assert!(query_list(N.into(),||panic!("malformed V2 must not downgrade"),|_|Some(malformed.clone())).is_none());}
+    let mut calls=0;assert!(query_list(N.into(),||Some(N.into()),|_|{calls+=1;None}).is_none());assert_eq!(calls,1);
+    let mut calls=0;assert!(query_list(N.into(),||Some(ALT.into()),|_|{calls+=1;if calls==1{None}else{Some(format!("KINECT_SENSORS_V1:{N},{E},WAITING,0,1,1:READY"))}}).is_none());assert_eq!(calls,2);
+ }
+ #[test]fn actual_loopback_legacy_fallback_uses_new_request(){
+    use std::net::UdpSocket;
+    const ALT:&str="1123456789abcdef";
+    let server=UdpSocket::bind("127.0.0.1:0").unwrap();server.set_read_timeout(Some(Duration::from_secs(1))).unwrap();let port=server.local_addr().unwrap().port();
+    let worker=std::thread::spawn(move||{
+        let mut buf=[0u8;256];let (n,peer)=server.recv_from(&mut buf).unwrap();assert_eq!(&buf[..n],format!("GET_KINECT_SENSORS_V2 {N}").as_bytes());
+        server.send_to(b"ERROR:invalid-command",peer).unwrap();
+        let (n,legacy_peer)=server.recv_from(&mut buf).unwrap();assert_eq!(&buf[..n],format!("GET_KINECT_SENSORS {ALT}").as_bytes());
+        server.send_to(format!("KINECT_SENSORS_V1:{ALT},{E},WAITING,0,2,1:READY,2:UNAVAILABLE").as_bytes(),legacy_peer).unwrap();
+    });
+    let actual=query_list(N.into(),||Some(ALT.into()),|cmd|request(port,cmd));worker.join().unwrap();let s=actual.unwrap();
+    assert_eq!(s.slots,[SensorStatus::Ready,SensorStatus::Unavailable]);assert!(s.choice(1,Instant::now()).is_some());assert!(s.choice(2,Instant::now()).is_none());
  }
  #[test]fn exact_list_grammar_and_one_multiple(){let at=Instant::now();let s=list(E,"WAITING,0,2,1:READY,2:UNAVAILABLE",at).unwrap();assert!(s.choice(1,at).is_some());assert!(s.choice(2,at).is_none());assert!(list(E,"WAITING,0,1,1:READY",at).unwrap().choice(1,at).is_some());assert!(list(E,"ACTIVE,1,1,1:READY",at).unwrap().choice(1,at).is_none());assert!(list(E,"UNAVAILABLE,0,0",at).is_some());assert!(list(E,"FAILED,2,2,1:READY,2:UNAVAILABLE",at).is_some());}
  #[test]fn rejects_malformed_duplicate_reorder_or_extra(){let at=Instant::now();for b in ["WAITING,0,2,1:READY,1:READY","WAITING,0,2,2:READY,1:READY","WAITING,0,1,1:READY,2:READY","WAITING,0,01,1:READY","waiting,0,1,1:READY","ACTIVE,0,1,1:READY","UNAVAILABLE,0,1,1:READY","WAITING,0,0","WAITING,0,9","WAITING,0,1,1:ready"]{assert!(list(E,b,at).is_none(),"{b}");}assert!(list("00000000000000000000000000000000","WAITING,0,1,1:READY",at).is_none());}

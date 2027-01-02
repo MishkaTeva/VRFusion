@@ -94,6 +94,9 @@ vrfusion_ui/target/
 
 # --- Local Runtime Settings ---
 vrfusion_stream_cfg.json
+vrfusion_stream_presets.json
+vrfusion_stream_presets.json.tmp.*
+vrfusion_stream_presets.lock
 vrfusion_ui_cfg.json
 vrfusion_ui_win.json
 

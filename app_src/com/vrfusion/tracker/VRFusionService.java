@@ -397,6 +397,11 @@ public class VRFusionService extends Service implements SensorEventListener {
         return s!=null&&activeService==s&&s.isRunning&&audio!=null?audio.beginPlaybackDiagnostic():null;
     }
 
+    static AudioDuplex.PlaybackRouteRequest beginLocalPlaybackRoute(){
+        VRFusionService s=activeService;AudioDuplex audio=s==null?null:s.audioDuplex;
+        return s!=null&&audio!=null&&s.ownsPlaybackDiagnostic(audio)?audio.beginPlaybackRoute():null;
+    }
+
     /** Local settings-only count snapshot; no listener, route or permission mutation. */
     static AudioWire.AgeDrops.Snapshot localAudioAgeDrops(){
         VRFusionService s=activeService;
@@ -633,6 +638,7 @@ public class VRFusionService extends Service implements SensorEventListener {
         activeService = this;
         TRACKING_STATUS.install(trackingStatusOwner,SystemClock.elapsedRealtime());
         loadLanguage(this);
+        MainActivity.loadPlaybackGain(this);
         uiStrings = new UiStrings(this);
         createNotificationChannel();
         try {

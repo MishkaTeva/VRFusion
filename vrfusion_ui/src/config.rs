@@ -399,11 +399,12 @@ pub(super) fn saved_phone_commands(st: &AppState) -> Vec<String> {
 // deliberately bounded and sanitized; never query Git or launch tools at runtime.
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum ConfigKind { Ui, Stream, Window }
+pub(super) enum ConfigKind { Ui, Stream, Window, Presets }
 impl ConfigKind {
+    pub(super) const COUNT:usize=4;
     pub(super) fn index(self) -> usize { self as usize }
     fn filename(self) -> &'static str { match self {
-        Self::Ui => "vrfusion_ui_cfg.json", Self::Stream => "vrfusion_stream_cfg.json", Self::Window => "vrfusion_ui_win.json",
+        Self::Ui => "vrfusion_ui_cfg.json", Self::Stream => "vrfusion_stream_cfg.json", Self::Window => "vrfusion_ui_win.json", Self::Presets => "vrfusion_stream_presets.json",
     } }
 }
 /// Retry only automatic writes; UI edits/explicit save/close may request an immediate write.
@@ -447,11 +448,46 @@ pub(super) fn read_config(root:&str,kind:ConfigKind)->Option<String> {
     let original=read_existing(&config_path(root,kind)).ok()??;
     config_schema::canonical(kind,&original,false)
 }
+pub(super) fn load_stream_presets(root:&str)->Result<crate::stream_presets::Set,()> {
+    match read_existing(&config_path(root,ConfigKind::Presets)).map_err(|_|())? {
+        None=>Ok(Default::default()),Some(text)=>crate::stream_presets::Set::parse(&text).ok_or(()),
+    }
+}
+// Cooperating Control Centers serialize preset compare+replace with an OS
+// file lock. The empty sidecar can remain after a crash; the handle lock
+// itself is released by Windows. Never truncate or read a foreign lock file.
+fn lock_stream_presets(root:&str)->io::Result<std::fs::File>{
+    let path=format!(r"{}\vrfusion_stream_presets.lock",root);
+    let regular_empty=|meta:&std::fs::Metadata|{
+        let redirected=meta.file_type().is_symlink();
+        #[cfg(windows)]
+        let redirected=redirected||{use std::os::windows::fs::MetadataExt;meta.file_attributes()&0x400!=0};
+        !redirected&&meta.is_file()&&meta.len()==0
+    };
+    match std::fs::symlink_metadata(&path){
+        Ok(meta) if !regular_empty(&meta)=>return Err(invalid_config()),
+        Ok(_)=>{},Err(err) if err.kind()==io::ErrorKind::NotFound=>{},Err(err)=>return Err(err),
+    }
+    let file=std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path)?;
+    if !regular_empty(&file.metadata()?){return Err(invalid_config());}
+    file.try_lock().map_err(|_|io::Error::other("video preset file is busy"))?;
+    Ok(file)
+}
 fn write_config(root:&str,kind:ConfigKind,payload:&str)->io::Result<()> {
+    let job=if kind==ConfigKind::Presets{Some(crate::stream_presets::Set::parse_job(payload).ok_or_else(invalid_config)?)}else{None};
+    let replacement;
+    let payload=if let Some((_,next))=job{replacement=next.encode();replacement.as_str()}else{payload};
     config_schema::canonical(kind,payload,true).ok_or_else(invalid_config)?;
+    let _preset_lock=if job.is_some(){Some(lock_stream_presets(root)?)}else{None};
     let path=config_path(root,kind);
     let previous=read_existing(&path)?;
     if let Some(ref text)=previous {config_schema::canonical(kind,text,true).ok_or_else(invalid_config)?;}
+    // The panel may have been open while a second instance edited a different
+    // slot. Reject a stale logical set before touching the durable file.
+    if let Some((expected,_))=job{
+        let actual=match previous.as_deref(){None=>Default::default(),Some(text)=>crate::stream_presets::Set::parse(text).ok_or_else(invalid_config)?};
+        if actual!=expected{return Err(invalid_config());}
+    }
     // Detect ordinary competing edits before each atomic rename attempt.
     // The final compare+rename is not a hostile external path-race guarantee.
     write_file_atomic_checked(&path,payload,||{
@@ -464,8 +500,8 @@ pub(super) struct Completion { pub(super) kind: ConfigKind, pub(super) ticket: u
 struct Job { kind: ConfigKind, ticket: u64, payload: String }
 #[derive(Default)]
 struct Mailbox {
-    pending: [Option<Job>; 3], latest: [u64; 3], finished: [u64; 3],
-    completions: [Option<Completion>; 3], sequence: u64, closing: bool,
+    pending: [Option<Job>; ConfigKind::COUNT], latest: [u64; ConfigKind::COUNT], finished: [u64; ConfigKind::COUNT],
+    completions: [Option<Completion>; ConfigKind::COUNT], sequence: u64, closing: bool,
 }
 
 // On unexpected exit, fail every latest unfinished ticket (including a
@@ -475,7 +511,7 @@ impl Drop for WriterExit {
     fn drop(&mut self) {
         let mut state = lock_unpoisoned(&self.0.0);
         state.closing = true;
-        for kind in [ConfigKind::Ui, ConfigKind::Stream, ConfigKind::Window] {
+        for kind in [ConfigKind::Ui, ConfigKind::Stream, ConfigKind::Window, ConfigKind::Presets] {
             let i = kind.index();
             state.pending[i] = None;
             let ticket = state.latest[i];
@@ -488,7 +524,7 @@ impl Drop for WriterExit {
     }
 }
 
-/// One writer, three bounded latest-value slots. No state/UI lock is shared
+/// One writer, four bounded latest-value slots. No state/UI lock is shared
 /// with this worker. Old in-flight writes finish before newer ones of the same kind.
 pub(super) struct ConfigWriter {
     shared: Arc<(Mutex<Mailbox>, Condvar)>,
@@ -546,7 +582,7 @@ impl ConfigWriter {
     pub(super) fn is_latest(&self, kind: ConfigKind, ticket: u64) -> bool {
         lock_unpoisoned(&self.shared.0).latest[kind.index()] == ticket
     }
-    pub(super) fn completions(&self) -> [Option<Completion>;3] {
+    pub(super) fn completions(&self) -> [Option<Completion>;ConfigKind::COUNT] {
         std::mem::take(&mut lock_unpoisoned(&self.shared.0).completions)
     }
     pub(super) fn finish(&mut self) {
@@ -637,6 +673,35 @@ mod tests {
         std::fs::remove_file(path).unwrap();std::fs::remove_dir(dir).unwrap();
     }
 
+    #[test]
+    fn stream_preset_file_is_independent_and_preserves_invalid_existing_data(){
+        let dir=std::env::temp_dir().join(format!("vrfusion-presets-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir(&dir).unwrap();let root=dir.to_str().unwrap();
+        let path=dir.join("vrfusion_stream_presets.json");let stream=dir.join("vrfusion_stream_cfg.json");
+        let active=stream_json("h264",25,60.).unwrap();std::fs::write(&stream,&active).unwrap();
+        let payload="{\"schema_version\":1,\"slot1\":\"hevc,50,59940\",\"slot2\":\"\",\"slot3\":\"\"}";
+        assert_eq!(load_stream_presets(root),Ok(Default::default()));
+        let set=crate::stream_presets::Set::parse(payload).unwrap();
+        let mut writer=ConfigWriter::new(root.to_owned()).unwrap();let ticket=writer.submit(ConfigKind::Presets,crate::stream_presets::Set::default().write_job(set)).unwrap();writer.finish();
+        assert_eq!(writer.completions()[ConfigKind::Presets.index()],Some(Completion{kind:ConfigKind::Presets,ticket,success:true}));
+        assert_eq!(load_stream_presets(root).unwrap().encode(),crate::stream_presets::Set::parse(payload).unwrap().encode());
+        assert_eq!(std::fs::read_to_string(&stream).unwrap(),active);
+        // A second editor changes slot 2 after the first editor loaded an
+        // empty set. Its write must not erase the first durable slot.
+        let other=crate::stream_presets::Set::parse(&payload.replace("hevc,50,59940","").replace("\"slot2\":\"\"","\"slot2\":\"h264,25,60000\"")).unwrap();
+        let mut stale=ConfigWriter::new(root.to_owned()).unwrap();let stale_ticket=stale.submit(ConfigKind::Presets,crate::stream_presets::Set::default().write_job(other)).unwrap();stale.finish();
+        assert_eq!(stale.completions()[ConfigKind::Presets.index()],Some(Completion{kind:ConfigKind::Presets,ticket:stale_ticket,success:false}));
+        assert_eq!(load_stream_presets(root),Ok(set));
+        let held=lock_stream_presets(root).unwrap();
+        assert!(write_config(root,ConfigKind::Presets,&set.write_job(other)).is_err());
+        assert_eq!(load_stream_presets(root),Ok(set));drop(held);
+        write_config(root,ConfigKind::Presets,&set.write_job(other)).unwrap();assert_eq!(load_stream_presets(root),Ok(other));
+        let future=payload.replace("\"schema_version\":1","\"schema_version\":2");std::fs::write(&path,&future).unwrap();
+        assert!(load_stream_presets(root).is_err());assert!(write_config(root,ConfigKind::Presets,&other.write_job(set)).is_err());assert_eq!(std::fs::read_to_string(&path).unwrap(),future);
+        let lock=dir.join("vrfusion_stream_presets.lock");
+        assert_eq!(std::fs::metadata(&lock).unwrap().len(),0);
+        std::fs::remove_file(path).unwrap();std::fs::remove_file(stream).unwrap();std::fs::remove_file(lock).unwrap();std::fs::remove_dir(dir).unwrap();
+    }
     #[test]
     fn exponential_retry_is_bounded_and_resets() {
         let start = Instant::now();

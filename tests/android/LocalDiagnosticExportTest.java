@@ -3,7 +3,7 @@ public final class LocalDiagnosticExportTest {
     private static void check(boolean ok){if(!ok)throw new AssertionError("export contract");}
     public static void main(String[] args)throws Exception{
         java.util.List<String> shared=java.nio.file.Files.readAllLines(java.nio.file.Paths.get("tests/fixtures/android_local_report_v1.jsonl"),java.nio.charset.StandardCharsets.UTF_8);
-        check(shared.size()==8);
+        check(shared.size()==9);
         PlaybackQueueSample.Result p=new PlaybackQueueSample.Result(96000,480,95520,0,1920);
         String q=LocalDiagnosticExport.playback(p);
         check(q.equals(shared.get(0)));
@@ -64,6 +64,12 @@ public final class LocalDiagnosticExportTest {
         String magnetic=LocalDiagnosticExport.magnetic(MagneticFieldProbeTest.measuredFixture());
         check(magnetic.equals(shared.get(7))&&LocalDiagnosticExport.magnetic(null)==null);
         for(String forbidden:new String[]{"heading","latitude","longitude","timestamp","raw_axis","calibration"})check(!magnetic.contains(forbidden));
+        check(shared.get(8).equals(LocalDiagnosticExport.playbackRoute(PlaybackRouteEvidence.Kind.BLUETOOTH)));
+        check(LocalDiagnosticExport.playbackRoute(null)==null&&LocalDiagnosticExport.playbackRoute(PlaybackRouteEvidence.Kind.UNKNOWN)==null);
+        for(PlaybackRouteEvidence.Kind kind:PlaybackRouteEvidence.Kind.values())if(kind!=PlaybackRouteEvidence.Kind.UNKNOWN){
+            String report=LocalDiagnosticExport.playbackRoute(kind);check(report.equals(shared.get(8).replace("bluetooth",kind.name().toLowerCase(java.util.Locale.ROOT))));
+            for(String forbidden:new String[]{"device","address","serial","token","timestamp","192.0.2."})check(!report.contains(forbidden));
+        }
         System.out.println("LOCAL_DIAGNOSTIC_EXPORT_PASS");
     }
 }

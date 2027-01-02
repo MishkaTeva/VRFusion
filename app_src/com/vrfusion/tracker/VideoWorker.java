@@ -596,7 +596,7 @@ final class VideoWorker extends VideoSession {
                 long pts = nextPts();
                 codec.queueInputBuffer(index, 0, length, pts, flags);
                 inputSubmittedSinceDrain = true;
-                if (picture) {queuedPictures++; DecoderActivity.Window w=attachedDiagnostic(); if(w!=null)w.input(SystemClock.elapsedRealtime());}
+                if (picture) {queuedPictures++; DecoderActivity.Window w=attachedDiagnostic(); if(w!=null)w.input(SystemClock.elapsedRealtime(),length);}
                 hdr10PlusSeiQueued += hdrMessages;
             }
         }
@@ -738,7 +738,7 @@ final class VideoWorker extends VideoSession {
                 queuedPictures++;
                 if (observe && startup != null) startup.queued(startupOwner(), System.nanoTime());
                 DecoderActivity.Window w = attachedDiagnostic();
-                if (w != null) w.input(SystemClock.elapsedRealtime());
+                if (w != null) w.input(SystemClock.elapsedRealtime(),length);
                 hdr10PlusSeiQueued += hdr;
                 return true;
             }

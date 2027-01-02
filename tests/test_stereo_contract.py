@@ -248,7 +248,22 @@ class HudContractTest(unittest.TestCase):
         self.assertIn("localPlaybackMute=addSwitch(controls,R.string.ui_playback_local_mute,playbackMuteState().local,value->{",panel)
         self.assertIn("if(localPlaybackMuteAllowed()){PLAYBACK_MUTE.setLocal(value);}",panel)
         self.assertIn("refreshPlaybackMute();",self.method("refreshSwitchStates"))
-        self.assertIn("if(localPlaybackGainAllowed())PLAYBACK_MUTE.setLocalGain(progress);",panel)
+        self.assertIn("if(localPlaybackGainAllowed()&&PLAYBACK_MUTE.setLocalGain(progress))saveRememberedPlaybackGain(MainActivity.this);",panel)
+        self.assertIn("if(localRememberGainAllowed())setRememberPlaybackGain(MainActivity.this,value);",panel)
+        remember=self.method("localRememberGainAllowed")
+        for gate in ("activeMainActivity==MainActivity.this","settingsPanel==this","settingsDialog==dialog","hasWindowFocus()","proximityInteractiveUnlocked()","rememberGain.isShown()","getGlobalVisibleRect("):
+            self.assertIn(gate,remember)
+        load=java_block(self.java,r"\bloadPlaybackGain\(Context\s+context\)")
+        self.assertIn("if(playbackGainLoaded)return;playbackGainLoaded=true;",load)
+        self.assertIn("getBoolean(,false)",load)
+        self.assertIn('getBoolean("remember_playback_gain",false)',source(ANDROID.with_name("MainActivity.java")))
+        self.assertIn("PLAYBACK_MUTE.restoreGainOnce(rememberPlaybackGain,gain)",load)
+        pref=java_block(self.java,r"\bsetRememberPlaybackGain\(Context\s+context,boolean\s+remember\)")
+        self.assertIn("edit.remove()",pref)
+        self.assertIn('edit.remove("remembered_playback_gain")',source(ANDROID.with_name("MainActivity.java")))
+        self.assertNotIn("setLocalGain(",pref)
+        self.assertNotIn("setRemote(",pref)
+        service=source(ANDROID.with_name("VRFusionService.java"));self.assertIn("MainActivity.loadPlaybackGain(this);",service)
         self.assertIn("if(!fromUser)return;",panel)
         gain_allowed=self.method("localPlaybackGainAllowed")
         for gate in ("activeMainActivity==MainActivity.this","settingsPanel==this","settingsDialog==dialog","hasWindowFocus()","proximityInteractiveUnlocked()","playbackGain.isShown()","getGlobalVisibleRect("):
@@ -309,7 +324,7 @@ class HudContractTest(unittest.TestCase):
         self.assertIn("if(volumeState.epoch!=muteEpoch||!playbackCurrent(trackEpoch))continue;",loop)
         self.assertIn("floatvol=muteState.gain();",loop)
         self.assertIn("track.setVolume(volume)!=AudioTrack.SUCCESS",java_block(audio,r"\bcheckedTrackVolume\([^)]*\)\s*throws IOException"))
-        receipt="if(!playbackWritten(trackEpoch,muteEpoch,packet,startedAt,written/4)){receiptsCurrent=false;break;}"
+        receipt="if(!playbackWritten(trackEpoch,muteEpoch,packet,startedAt,written/4,track)){receiptsCurrent=false;break;}"
         self.assertLess(loop.index("intwritten=track.write("),loop.index("offset+=written;"))
         self.assertLess(loop.index("offset+=written;"),loop.index(receipt))
         self.assertIn("if(receiptsCurrent&&playbackCurrent(trackEpoch)&&MainActivity.playbackMuteState().allows(muteEpoch))fade.finish();elsefade.reset();",loop)
@@ -1597,6 +1612,31 @@ class StereoContractTest(unittest.TestCase):
             self.assertIn(token,adapter)
         for token in ("sendUdpToDriver", "setPreferredDisplayModeId", "setRefreshRate", "startAudioSession", "toggleLocalMic"):
             self.assertNotIn(token,begin+scope+adapter)
+
+    def test_android_playback_route_read_is_current_and_local_only(self):
+        audio=source(ANDROID.with_name("AudioDuplex.java"))
+        service=source(ANDROID.with_name("VRFusionService.java"))
+        ui=source(ANDROID.with_name("MainActivity.java"))
+        route=java_block(audio,r"\breadPlaybackRoute\(AudioTrack\s+track\)")
+        self.assertIn("track.getRoutedDevice()",route)
+        self.assertIn("device.getType()",route)
+        for forbidden in ("getProductName", "getAddress", "getId", "setPreferredDevice", "setCommunicationDevice", "setVolume", "track.play(", "write("):
+            self.assertNotIn(forbidden,route)
+        current=java_block(audio,r"\brouteCurrent\(PlaybackRouteRequest\s+r\)")
+        for fence in ("current==this", "service.ownsPlaybackDiagnostic(AudioDuplex.this)", "routedTrack==r.track", "routedLifetime==r.lifetime", "playbackEpoch==r.epoch", "playbackMuteProofEpoch==r.muteEpoch", "isPlaybackActive()"):
+            self.assertIn(fence,current)
+        begin=java_block(service,r"\bbeginLocalPlaybackRoute\(\)")
+        self.assertIn("s.ownsPlaybackDiagnostic(audio)",begin)
+        worker=java_block(ui,r"\bbeginPlaybackRoute\(\)")
+        for fence in ("playbackRouteAllowed()", "PlaybackRouteEvidence.LOCAL.acquire()", "VRFusionService.beginLocalPlaybackRoute()", "request.read()", "finally{PlaybackRouteEvidence.LOCAL.release(flight);}", "playbackRouteRequest!=request"):
+            self.assertIn(fence,worker)
+        refresh=java_block(ui,r"\brefreshPlaybackRoute\(\)")
+        self.assertIn("!playbackRouteRequest.current()",refresh)
+        self.assertIn("clearPlaybackRoute()",refresh)
+        self.assertNotIn("getRoutedDevice",ui)
+        copy=java_block(ui,r"\bcopyPlaybackRoute\(\)")
+        for fence in ("request.current()", "request!=playbackRouteRequest", "kind!=playbackRouteKind", "diagnosticCopyVisible(playbackRouteCopy)", "LocalDiagnosticExport.playbackRoute(kind)", "copyLocalDiagnostic(value)"):
+            self.assertIn(fence,copy)
 
     def test_android_default_geometry_matches_stream(self):
         geometry = driver_geometry()

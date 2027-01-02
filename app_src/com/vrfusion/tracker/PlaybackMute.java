@@ -15,12 +15,20 @@ final class PlaybackMute {
         boolean allows(Object expectedEpoch){return !muted()&&epoch==expectedEpoch;}
     }
     private volatile Snapshot state=new Snapshot(false,false,100,new Object());
+    private boolean initialGainResolved;
+    /** Resolve at most once before playback; a local edit permanently wins over late restoration. */
+    synchronized boolean restoreGainOnce(boolean remember,int percent){
+        if(initialGainResolved)return false;initialGainResolved=true;
+        if(!remember||percent<0||percent>100)return false;
+        return update(state.local,state.remote,percent);
+    }
     Snapshot snapshot(){return state;}
     synchronized boolean setLocal(boolean mute){return update(mute,state.remote,state.gainPercent);}
     synchronized boolean setRemote(boolean mute){return update(state.local,mute,state.gainPercent);}
     synchronized boolean toggleRemote(){return update(state.local,!state.remote,state.gainPercent);}
     synchronized boolean setLocalGain(int percent){
         if(percent<0||percent>100)return false; // no amplification or malformed setting
+        initialGainResolved=true;
         return update(state.local,state.remote,percent);
     }
     private boolean update(boolean local,boolean remote,int percent){

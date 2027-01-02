@@ -13,6 +13,7 @@ fn field(kind: ConfigKind,key:&str)->Option<Field> {
         ConfigKind::Stream=>match key {
             "codec"=>Codec,"bitrate_mbps"|"fps"=>Number,_=>return None,
         },
+        ConfigKind::Presets=>return None, // validated as a complete versioned envelope below
         ConfigKind::Window=>match key {
             "x"|"y"|"w"|"h"|"sidebar_width"=>Number,"max"=>Bool,_=>return None,
         },
@@ -29,6 +30,7 @@ fn field(kind: ConfigKind,key:&str)->Option<Field> {
     })
 }
 pub(crate) fn canonical(kind:ConfigKind,text:&str,for_write:bool)->Option<String> {
+    if kind==ConfigKind::Presets {return crate::stream_presets::Set::parse(text).map(|set|set.encode());}
     if text.len()>MAX_BYTES {return None;}
     let text=text.strip_prefix('﻿').unwrap_or(text);
     let mut cursor=JsonCursor::new(text);

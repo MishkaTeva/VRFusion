@@ -6,6 +6,7 @@ import android.media.AudioAttributes;
 import android.media.AudioFormat;
 import android.media.AudioRecord;
 import android.media.AudioTrack;
+import android.media.AudioDeviceInfo;
 import android.media.MediaRecorder;
 import android.media.MicrophoneInfo;
 import android.os.Build;
@@ -55,6 +56,30 @@ final class AudioDuplex implements AutoCloseable {
         if(!fresh()||c==null||c.closed||!service.ownsPlaybackDiagnostic(this))return null;
         AudioWire.AgeDrops.Snapshot snapshot=c.ageDrops.snapshot();
         return fresh()&&current==c&&!c.closed&&service.ownsPlaybackDiagnostic(this)?snapshot:null;
+    }
+    PlaybackRouteRequest beginPlaybackRoute(){Connection c=current;return fresh()&&c!=null?c.beginPlaybackRoute():null;}
+    /** Exact already-playing track only. Cancel/stop invalidates the ticket before or after a vendor read. */
+    final class PlaybackRouteRequest {
+        private final Connection owner;private final AudioTrack track;private final Object lifetime,muteEpoch;private final long epoch,requested;
+        private PlaybackRouteRequest(Connection owner,AudioTrack track,Object lifetime,Object muteEpoch,long epoch,long requested){
+            this.owner=owner;this.track=track;this.lifetime=lifetime;this.muteEpoch=muteEpoch;this.epoch=epoch;this.requested=requested;
+        }
+        boolean current(){return PlaybackRouteEvidence.fresh(requested,SystemClock.elapsedRealtime())&&owner.routeCurrent(this);}
+        PlaybackRouteEvidence.Kind read(){return PlaybackRouteEvidence.observe(requested,SystemClock::elapsedRealtime,this::current,()->readPlaybackRoute(track));}
+    }
+    private static PlaybackRouteEvidence.Kind readPlaybackRoute(AudioTrack track){
+        AudioDeviceInfo device=track.getRoutedDevice();
+        if(device==null||!device.isSink())return PlaybackRouteEvidence.Kind.UNKNOWN;
+        switch(device.getType()){
+            case AudioDeviceInfo.TYPE_BUILTIN_SPEAKER:case AudioDeviceInfo.TYPE_BUILTIN_SPEAKER_SAFE:return PlaybackRouteEvidence.Kind.SPEAKER;
+            case AudioDeviceInfo.TYPE_BUILTIN_EARPIECE:return PlaybackRouteEvidence.Kind.EARPIECE;
+            case AudioDeviceInfo.TYPE_WIRED_HEADSET:case AudioDeviceInfo.TYPE_WIRED_HEADPHONES:case AudioDeviceInfo.TYPE_LINE_ANALOG:return PlaybackRouteEvidence.Kind.WIRED;
+            case AudioDeviceInfo.TYPE_BLUETOOTH_A2DP:case AudioDeviceInfo.TYPE_BLUETOOTH_SCO:case AudioDeviceInfo.TYPE_HEARING_AID:
+            case AudioDeviceInfo.TYPE_BLE_HEADSET:case AudioDeviceInfo.TYPE_BLE_SPEAKER:case AudioDeviceInfo.TYPE_BLE_BROADCAST:return PlaybackRouteEvidence.Kind.BLUETOOTH;
+            case AudioDeviceInfo.TYPE_USB_DEVICE:case AudioDeviceInfo.TYPE_USB_ACCESSORY:case AudioDeviceInfo.TYPE_USB_HEADSET:return PlaybackRouteEvidence.Kind.USB;
+            case AudioDeviceInfo.TYPE_HDMI:case AudioDeviceInfo.TYPE_HDMI_ARC:case AudioDeviceInfo.TYPE_HDMI_EARC:return PlaybackRouteEvidence.Kind.HDMI;
+            default:return PlaybackRouteEvidence.Kind.OTHER;
+        }
     }
     PlaybackDiagnostic beginPlaybackDiagnostic(){Connection c=current;return fresh()&&c!=null?c.beginPlaybackDiagnostic():null;}
     /** A local explicit observation handle, never an audio authorization. */
@@ -129,6 +154,17 @@ final class AudioDuplex implements AutoCloseable {
         // A playback track belongs to one authorization generation. Never
         // reuse a pre-revocation track or its ramp after an off/on ABA.
         private volatile long playbackEpoch;
+        private AudioTrack routedTrack;
+        private Object routedLifetime;
+        private synchronized PlaybackRouteRequest beginPlaybackRoute(){
+            if(routedTrack==null||!isPlaybackActive()||!service.ownsPlaybackDiagnostic(AudioDuplex.this)||current!=this)return null;
+            return new PlaybackRouteRequest(this,routedTrack,routedLifetime,playbackMuteProofEpoch,playbackEpoch,SystemClock.elapsedRealtime());
+        }
+        private synchronized boolean routeCurrent(PlaybackRouteRequest r){
+            return current==this&&service.ownsPlaybackDiagnostic(AudioDuplex.this)&&routedTrack==r.track&&routedLifetime==r.lifetime
+                    &&playbackEpoch==r.epoch&&playbackMuteProofEpoch==r.muteEpoch&&isPlaybackActive();
+        }
+        private void clearRouteObservation(){routedTrack=null;routedLifetime=null;}
         final AudioCapture.Intent micIntent = new AudioCapture.Intent();
         volatile int micChannels;
         private volatile long screenMicApproval; // epoch 0 is only the first interactive service lifetime
@@ -204,7 +240,7 @@ final class AudioDuplex implements AutoCloseable {
                 control.revokeStaleMic();
             if(expired&&playWanted&&(flags&AudioWire.PLAY_MASK)!=0){
                 if(playbackEpoch==Long.MAX_VALUE){close();return;}
-                ++playbackEpoch;retireDiagnostic();playback.clear();playbackProof.failed();
+                ++playbackEpoch;retireDiagnostic();clearRouteObservation();playback.clear();playbackProof.failed();
             }
             control.remote(flags);applyControl();lastControlAt=now;
             if(expired)notifyAll();
@@ -282,7 +318,7 @@ final class AudioDuplex implements AutoCloseable {
             return PlaybackFadeIn.controlFresh(controlAt,now)&&!closed&&fresh()&&playWanted&&playbackEpoch==epoch;
         }
         private boolean playbackCurrent(long epoch){return playbackCurrent(epoch,SystemClock.elapsedRealtime());}
-        private synchronized boolean playbackWritten(long epoch,Object muteEpoch,AudioWire.Packet packet,long startedAt,int frames){
+        private synchronized boolean playbackWritten(long epoch,Object muteEpoch,AudioWire.Packet packet,long startedAt,int frames,AudioTrack track){
             boolean was=isPlaybackActive();long now=SystemClock.elapsedRealtime();
             if(!playbackCurrent(epoch,now)||!MainActivity.playbackMuteState().allows(muteEpoch)
                     ||!playbackProof.wrote(packet,startedAt,now)){
@@ -292,12 +328,13 @@ final class AudioDuplex implements AutoCloseable {
             }
             if(!was)retireDiagnostic();
             playbackMuteProofEpoch=muteEpoch;
+            if(!was||routedTrack!=track){routedTrack=track;routedLifetime=new Object();}
             PlaybackDiagnostic d=playbackDiagnostic;if(d!=null&&diagnosticCurrent(d))d.sample.nativeWrite(now,frames,playback.frames());
             if(was!=isPlaybackActive())notifyAll();
             return true;
         }
         private synchronized void playbackFailed(){
-            retireDiagnostic();
+            retireDiagnostic();clearRouteObservation();
             boolean was=playbackProof.active(SystemClock.elapsedRealtime());playbackMuteProofEpoch=null;playbackProof.failed();if(was)notifyAll();
         }
         private synchronized void discardMutedPlayback(){playback.clear();playbackFailed();}
@@ -482,7 +519,7 @@ final class AudioDuplex implements AutoCloseable {
                         // Account for bytes actually accepted before checking
                         // receipt freshness. Never retry late accepted bytes.
                         offset+=written;
-                        if(!playbackWritten(trackEpoch,muteEpoch,packet,startedAt,written/4)){
+                        if(!playbackWritten(trackEpoch,muteEpoch,packet,startedAt,written/4,track)){
                             receiptsCurrent=false;break;
                         }
                     }
@@ -661,7 +698,7 @@ final class AudioDuplex implements AutoCloseable {
             }catch(Exception e){if(!closed)Log.w(TAG,"Mic unavailable",e);}
             finally{releaseRecord(record);statusMic(0);if(foreground)service.finishAudioMic(AudioDuplex.this);if(captureOwned)CAPTURE_OWNED.set(false);}
         }
-        @Override public synchronized void close(){retireDiagnostic();closed=true;playWanted=false;micIntent.setWanted(false);playbackProof.control(false);micChannels=0;micProof.failed();playback.clear();mic.clear();notifyAll();try{peer.close();}catch(IOException ignored){}}
+        @Override public synchronized void close(){clearRouteObservation();retireDiagnostic();closed=true;playWanted=false;micIntent.setWanted(false);playbackProof.control(false);micChannels=0;micProof.failed();playback.clear();mic.clear();notifyAll();try{peer.close();}catch(IOException ignored){}}
         void awaitWorkers(){
             boolean interrupted=Thread.interrupted();
             try {

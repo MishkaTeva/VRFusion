@@ -31,7 +31,23 @@ inline bool ParseKinectSensorSelect(std::string_view args,KinectSelectionCommand
 // Raw SDK connection identifiers stay private to the acquisition thread and
 // selector mutex; never serialize them. Exact case-sensitive SDK ID, not a
 // hardware serial or stable physical/USB-port identity claim.
-struct KinectSensorEntry {std::wstring id;bool ready=false;};
+// Coarse SDK metadata only; Ready is always derived from the existing bool.
+enum class KinectSensorReason { Unknown,Initializing,Bandwidth,NotConnected,NotReady,NotPowered,InUse,NotGenuine,NotSupported };
+inline const char* KinectReasonName(KinectSensorReason reason) {
+    switch(reason) {
+    case KinectSensorReason::Initializing:return "INITIALIZING";
+    case KinectSensorReason::Bandwidth:return "BANDWIDTH";
+    case KinectSensorReason::NotConnected:return "NOT_CONNECTED";
+    case KinectSensorReason::NotReady:return "NOT_READY";
+    case KinectSensorReason::NotPowered:return "NOT_POWERED";
+    case KinectSensorReason::InUse:return "IN_USE";
+    case KinectSensorReason::NotGenuine:return "NOT_GENUINE";
+    case KinectSensorReason::NotSupported:return "NOT_SUPPORTED";
+    case KinectSensorReason::Unknown:return "UNAVAILABLE";
+    }
+    return "UNAVAILABLE";
+}
+struct KinectSensorEntry {std::wstring id;bool ready=false;KinectSensorReason reason=KinectSensorReason::Unknown;};
 struct KinectInventory {
     std::array<KinectSensorEntry,kMaxKinectSensors> entries{};
     std::size_t count=0;
@@ -50,7 +66,10 @@ inline KinectInventory NormalizeKinectInventory(KinectInventory inventory) {
 }
 inline bool SameKinectInventory(const KinectInventory& a,const KinectInventory& b) {
     if(a.complete!=b.complete||a.count!=b.count)return false;
-    for(std::size_t i=0;i<a.count;++i)if(a.entries[i].id!=b.entries[i].id||a.entries[i].ready!=b.entries[i].ready)return false;
+    for(std::size_t i=0;i<a.count;++i) {
+        const auto& x=a.entries[i];const auto& y=b.entries[i];
+        if(x.id!=y.id||x.ready!=y.ready||(!x.ready&&x.reason!=y.reason))return false;
+    }
     return true;
 }
 enum class KinectSensorState { Waiting,Initializing,Active,Unavailable,Failed,Disconnected,Stopped };
@@ -157,19 +176,19 @@ public:
     void Finish(bool ok) {
         if(!committed_||state_!=KinectSensorState::Initializing)return;
         state_=ok?KinectSensorState::Active:KinectSensorState::Failed;
-        if(!ok)inventory_.entries[selected_-1].ready=false;
+        if(!ok){inventory_.entries[selected_-1].ready=false;inventory_.entries[selected_-1].reason=KinectSensorReason::Unknown;}
     }
     void Disconnect() {
         if(!committed_||state_!=KinectSensorState::Active)return;
-        state_=KinectSensorState::Disconnected;inventory_.entries[selected_-1].ready=false;
+        state_=KinectSensorState::Disconnected;inventory_.entries[selected_-1].ready=false;inventory_.entries[selected_-1].reason=KinectSensorReason::Unknown;
     }
     void Stop() {if(state_!=KinectSensorState::Disconnected&&state_!=KinectSensorState::Failed)state_=KinectSensorState::Stopped;}
-    std::string Format(std::string_view nonce) const {
+    std::string Format(std::string_view nonce,bool detailed=false) const {
         if(!KinectOpaqueHex(nonce,16)||epoch_.empty())return "ERROR:kinect-unavailable";
-        std::string reply="KINECT_SENSORS_V1:"+std::string(nonce)+","+epoch_+","+KinectStateName(state_)+","+
+        std::string reply=std::string(detailed?"KINECT_SENSORS_V2:":"KINECT_SENSORS_V1:")+std::string(nonce)+","+epoch_+","+KinectStateName(state_)+","+
             std::to_string(selected_)+","+std::to_string(inventory_.count);
         for(std::size_t i=0;i<inventory_.count;++i)
-            reply+=","+std::to_string(i+1)+":"+(inventory_.entries[i].ready?"READY":"UNAVAILABLE");
+            reply+=","+std::to_string(i+1)+":"+(inventory_.entries[i].ready?"READY":detailed?KinectReasonName(inventory_.entries[i].reason):"UNAVAILABLE");
         return reply;
     }
 };

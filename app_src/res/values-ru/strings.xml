@@ -102,7 +102,9 @@
     <string name="ui_playback_local_mute">Отключить звук VRFusion локально</string>
     <string name="ui_playback_gain">Громкость звука VRFusion</string>
     <string name="ui_playback_gain_value">%1$d%%</string>
-    <string name="ui_playback_gain_hint">Только громкость воспроизведения VRFusion; 0% отключает звук. Локальное отключение и отключение с ПК сохраняются. Системная громкость и микрофон не меняются; сброс при перезапуске процесса.</string>
+    <string name="ui_playback_gain_hint">Только громкость воспроизведения VRFusion; 0% отключает звук. Локальное отключение и отключение с ПК сохраняются. Системная громкость и микрофон не меняются; сброс при перезапуске процесса, если не включено запоминание.</string>
+    <string name="ui_playback_remember_gain">Запоминать громкость воспроизведения</string>
+    <string name="ui_playback_remember_hint">По умолчанию выключено. Сохраняет только локальный уровень 0–100% для следующего запуска процесса. Отключение не меняет текущую громкость и состояние mute.</string>
     <string name="ui_playback_muted_gain">Звук отключён локальной громкостью (0%).</string>
     <string name="ui_playback_muted_local">Локально запрошено отключение звука.</string>
     <string name="ui_playback_muted_remote">Отключение звука запрошено с ПК.</string>
@@ -244,6 +246,8 @@
     <string name="power_decoder_unknown">Локальное наблюдение декодера: неизвестно. Сделай замер во время стрима.</string>
     <string name="power_decoder_wait">Локальное наблюдение декодера: ожидание полного свежего интервала (до 8 секунд).</string>
     <string name="power_decoder_observed">Локальные наблюдения декодера: тайм-ауты входа — %1$d, слишком большие входные блоки — %2$d за %3$d мс. Это не тест стабильности или FPS экрана.</string>
+    <string name="power_decoder_input_payload">Вход изображения: %1$.1f Мбит/с (AU или VCL NAL; не скорость сети).</string>
+    <string name="power_decoder_input_unknown">Вход изображения: неизвестно.</string>
     <string name="power_decoder_fault_advice">Отдельно проверь совместимость декодера и стрима. Причина этих событий неизвестна.</string>
     <string name="power_decoder_hint">Одно ограниченное локальное наблюдение при замере питания, в рамках того же выбранного видеосоединения. Это не синхронный замер и не доказательство причины нагрева. Данные устаревают или сбрасываются при потере соединения или фокуса; ничего не передаётся и не меняется.</string>
     <string name="power_temperature_value">%1$.1f °C</string>
@@ -397,4 +401,16 @@
     <string name="local_handoff_settling">Телефон: локальный сеанс ещё завершается</string>
     <string name="local_handoff_unknown">Телефон: состояние локального сеанса неясно</string>
     <string name="local_handoff_copy">Копировать состояние локального сеанса</string>
+    <string name="playback_route_read">Проверить аудиовыход</string>
+    <string name="playback_route_unknown">Аудиовыход: неизвестен</string>
+    <string name="playback_route_running">Определение аудиовыхода…</string>
+    <string name="playback_route_result">Последний маршрут Android: %1$s</string>
+    <string name="playback_route_hint">Только уже воспроизводящий AudioTrack. Снимок действует 3 секунды; без имён устройств, переключения маршрута или доказательства слышимого звука.</string>
+    <string name="playback_route_speaker">встроенный динамик</string>
+    <string name="playback_route_earpiece">разговорный динамик</string>
+    <string name="playback_route_wired">проводной выход</string>
+    <string name="playback_route_bluetooth">Bluetooth</string>
+    <string name="playback_route_usb">USB-аудио</string>
+    <string name="playback_route_hdmi">HDMI</string>
+    <string name="playback_route_other">другой выход</string>
 </resources>

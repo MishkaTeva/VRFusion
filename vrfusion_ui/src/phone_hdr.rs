@@ -1686,7 +1686,7 @@ mod tests {
 
     #[test]
     fn decoder_activity_requires_negotiated_modern_and_is_not_retained(){
-        const ACTIVITY:&[u8]=b"STAT:HDR_TYPES=2;HEVC_MAIN10=1;EXT_CAPS_V1=3;DEC_ACTIVITY_V1=4,1,100,2000,1,0,20,1,0,10,2,8;ROT_SOURCE=GAME\n";
+        const ACTIVITY:&[u8]=b"STAT:HDR_TYPES=2;HEVC_MAIN10=1;EXT_CAPS_V1=3;DEC_ACTIVITY_V1=4,1,100,2000,1,0,20,1,0,10,2,8;DEC_INPUT_BYTES_V1=4,1,1000000;ROT_SOURCE=GAME\n";
         let listener=std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr=listener.local_addr().unwrap();
         let worker=thread::spawn(move||{
@@ -1699,7 +1699,7 @@ mod tests {
         });
         let mut tcp=PhoneTcp::default();
         let current=tcp.query(addr,&ProbeCancel::default()).unwrap();
-        assert!(current.decoder_activity.is_some());
+        assert_eq!(current.decoder_activity.unwrap().input_bytes,Some(1000000));
         assert_eq!(current.extension_flags_at(Instant::now()),Some((true,true)));
         assert_eq!(current.rotation_source_at(Instant::now()),Some(RotationSource::Game));
         // Unnegotiated legacy parses existing capabilities but strips this grouped field.

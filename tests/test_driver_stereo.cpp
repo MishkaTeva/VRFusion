@@ -302,7 +302,7 @@ static void testLocalDriverControls() {
         std::string text(spec.verb);
         if (spec.form == DriverCommandForm::Arguments || spec.form == DriverCommandForm::OptionalArguments) {
             switch(spec.kind){
-            case Cmd::GET_PAD_ROUTE:case Cmd::GET_IMU_SESSION:case Cmd::GET_KINECT_SENSORS:text+=" 0123456789abcdef";break;
+            case Cmd::GET_PAD_ROUTE:case Cmd::GET_IMU_SESSION:case Cmd::GET_KINECT_SENSORS:case Cmd::GET_KINECT_SENSORS_V2:text+=" 0123456789abcdef";break;
             case Cmd::MAP_BTN_ROUTE:text+=" 0123456789abcdef 0123456789abcdef0123456789abcdef -1 1 1 1";break;
             case Cmd::MAP_AXIS_ROUTE:text+=" 0123456789abcdef 0123456789abcdef0123456789abcdef -1 1 1 1 -1";break;
             case Cmd::GET_FBT_DESKTOP_V2:text+=" 0123456789abcdef";break;

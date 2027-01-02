@@ -23,14 +23,17 @@ final class DriverDisplayQuery {
             byte[] reply = new byte[128];
             DatagramPacket packet = new DatagramPacket(reply,reply.length);
             long deadline=requestedAt+TIMEOUT_MS;
+            long highWater=requestedAt;
             for(int attempts=0;attempts<MAX_REPLIES;attempts++) {
                 long before=clock.getAsLong();
-                if(before<requestedAt||before>=deadline) break;
+                if(before<highWater||before>=deadline) break;
                 socket.setSoTimeout((int)(deadline-before));
                 packet.setLength(reply.length);
                 socket.receive(packet);
                 long receivedAt=clock.getAsLong();
                 if(receivedAt<before||receivedAt>=deadline) break;
+                // Even an ignored datagram advances the monotonic receipt fence.
+                highWater=receivedAt;
                 if (!peer.equals(packet.getAddress()) || packet.getPort()!=port || packet.getLength()>=reply.length) continue;
                 DisplayRefreshTelemetry.DriverDisplayState parsed=DisplayRefreshTelemetry.parseDriverDisplayState(
                         new String(reply,0,packet.getLength(),StandardCharsets.US_ASCII));
