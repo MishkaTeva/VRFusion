@@ -78,6 +78,7 @@ mod neck_fit_manual;
 mod neck_fit_manual_ui;
 mod avatar_profile;
 mod fbt_preview;
+mod fbt_xyz_editor;
 mod fbt_submission;
 mod fbt_desktop;
 mod kinect_select;
@@ -1266,6 +1267,7 @@ struct VRFusionApp {
     fbt_avatar_code: String,
     fbt_xyz_draft: Option<telemetry::FbtOffsets>,
     fbt_xyz_last: Option<telemetry::FbtOffsets>,
+    fbt_xyz_editor:fbt_xyz_editor::Editor,
     exe_path_label: String,
     hdr10plus_helper_present: bool,
     audio_helper_present: bool,
@@ -1461,6 +1463,7 @@ impl VRFusionApp {
             fbt_last_profile: None,
             fbt_xyz_draft: None,
             fbt_xyz_last: None,
+            fbt_xyz_editor:Default::default(),
             fbt_avatar_code: String::new(),
             exe_path_label,
             hdr10plus_helper_present,
@@ -2656,7 +2659,7 @@ impl VRFusionApp {
         if tab!=Tab::Optics{self.stream_presets.clear_review();self.adb_setup.clear();}
         if self.tab==Tab::Optics && tab!=Tab::Optics {self.h2_preview.reconcile(None);self.profile_recipe.clear();self.appkey_advisory.clear();self.mount_alignment.clear();self.seated_preview.clear();self.lens_fit_manual.clear();self.neck_fit_manual.clear();}
         if self.tab==Tab::Controller&&tab!=Tab::Controller {self.cancel_pad_route(pad_current);self.grip_preview.clear();self.companion_draft.clear();}
-        if tab!=Tab::Kinect {self.kinect_select.cancel();self.fbt_desktop.cancel();self.frozen_preview.clear();self.historical_audit.clear(false);self.floor_fit_manual.clear();self.floor_gravity_manual.clear();self.sole_fit_manual.clear();self.twist_fit_manual.clear();}
+        if tab!=Tab::Kinect {self.fbt_xyz_editor.clear();self.kinect_select.cancel();self.fbt_desktop.cancel();self.frozen_preview.clear();self.historical_audit.clear(false);self.floor_fit_manual.clear();self.floor_gravity_manual.clear();self.sole_fit_manual.clear();self.twist_fit_manual.clear();}
         if self.tab!=tab{self.android_local_report.clear();}
         self.tab=tab;
     }
@@ -3869,6 +3872,8 @@ impl VRFusionApp {
             st.last_log = Some(Notice::Message(Text::CommandQueueFull));
         }
         let closing=ctx.input(|i|i.viewport().close_requested());
+        if closing||self.preview||self.tab!=Tab::Kinect||!ctx.input(|i|i.focused){self.fbt_xyz_editor.clear();}
+        self.fbt_xyz_editor.purge(ctx);
         if closing||self.preview||self.tab!=Tab::Optics||!ctx.input(|i|i.focused){self.stream_presets.clear_review();self.adb_setup.clear();}
         self.adb_setup.purge(ctx);
         self.android_local_report.reconcile(!closing&&!self.preview&&self.tab==Tab::Dashboard&&ctx.input(|i|i.focused));
@@ -5873,7 +5878,7 @@ impl VRFusionApp {
                             let xyz_busy=freeze.map(|f|f.status)==Some(telemetry::FbtFreezeStatus::Capturing);
                             let active=st.driver_sample.and_then(|sample|sample.fbt_offsets_at_poll(now));
                             if let Some((confirmed,status))=active {
-                                if self.fbt_xyz_last!=Some(confirmed) {self.fbt_xyz_last=Some(confirmed);self.fbt_xyz_draft=Some(confirmed);}
+                                if self.fbt_xyz_last!=Some(confirmed) {self.fbt_xyz_editor.retire(ctx);self.fbt_xyz_last=Some(confirmed);self.fbt_xyz_draft=Some(confirmed);}
                                 use telemetry::FbtXyzStatus::*;
                                 match status {
                                     Saved=>{Self::help(ui, Text::FbtXyzSaved.get(en));},
@@ -5883,26 +5888,11 @@ impl VRFusionApp {
                                 }
                                 let diag=st.driver_sample.and_then(|sample|sample.fbt_xyz_diagnostic_at_poll(now));
                                 let mut draft=self.fbt_xyz_draft.unwrap_or(confirmed);
-                                let labels=[Text::FbtWaist,Text::FbtChest,Text::FbtLeftFoot,Text::FbtRightFoot,Text::FbtLeftKnee,Text::FbtRightKnee,Text::FbtLeftArm,Text::FbtRightArm];
-                                egui::ScrollArea::horizontal().id_salt("fbt_xyz_offsets_scroll").show(ui, |ui| {
-                                    egui::Grid::new("fbt_xyz_offsets").striped(true).show(ui,|ui| {
-                                    ui.label(""); ui.label("X"); ui.label("Y"); ui.label("Z"); ui.label(Text::FbtXyzConfirmed.get(en)); ui.label(Text::FbtXyzRaw.get(en)); ui.label(Text::FbtXyzSegment.get(en)); ui.label(Text::FbtXyzBasis.get(en)); ui.end_row();
-                                    for i in 0..8 {
-                                        ui.label(labels[i].get(en));
-                                        for j in 0..3 {ui.add_enabled(!self.preview&&!xyz_busy,egui::DragValue::new(&mut draft[i][j]).range(-20..=20).speed(0.5));}
-                                        ui.monospace(format!("{}/{}/{}",confirmed[i][0],confirmed[i][1],confirmed[i][2]));
-                                        if let Some(d)=diag {
-                                            let bit=1u8<<i;
-                                            ui.label(if d.joints&bit!=0 {Text::FbtXyzMeasured.get(en)} else {Text::FbtXyzMissing.get(en)});
-                                            ui.label(if d.segments&bit!=0 {Text::FbtXyzMeasured.get(en)} else {Text::FbtXyzMissing.get(en)});
-                                            let msg=if d.applied&bit!=0 {Text::FbtXyzApplied} else if d.frames&bit!=0 {Text::FbtXyzMeasured} else {Text::FbtXyzFallback};
-                                            ui.label(msg.get(en));
-                                        } else {ui.label("—"); ui.label("—"); ui.label("—");}
-                                        ui.end_row();
-                                    }
-                                });
-                                });
-                                if diag.is_none() {Self::help(ui, Text::FbtXyzNoFresh.get(en));}
+                                // Both views edit only the same local draft.
+                                // The original Apply/Reset validation and
+                                // driver command authority remain below.
+                                let visible=!self.preview&&!closing&&!update_busy&&!self.update_probe.installing()&&self.tab==Tab::Kinect&&ctx.input(|i|i.focused);
+                                self.fbt_xyz_editor.draw(ui,en,visible,!xyz_busy,confirmed,&mut draft,diag);
                                 let valid=telemetry::valid_fbt_offsets(&draft);
                                 if !valid {ui.colored_label(egui::Color32::YELLOW,Text::FbtXyzInvalid.get(en));}
                                 self.fbt_xyz_draft=Some(draft);
@@ -5911,11 +5901,11 @@ impl VRFusionApp {
                                         send_udp(DRIVER_PORT,&format!("SET_FBT_OFFSETS {}",telemetry::format_fbt_offsets(&draft)));
                                     }
                                     if ui.add_enabled(actions.xyz,egui::Button::new(Text::FbtXyzReset.get(en))).clicked() {
-                                        self.fbt_xyz_draft=Some([[0;3];8]);send_udp(DRIVER_PORT,"RESET_FBT_OFFSETS");
+                                        self.fbt_xyz_editor.retire(ctx);self.fbt_xyz_draft=Some([[0;3];8]);send_udp(DRIVER_PORT,"RESET_FBT_OFFSETS");
                                     }
-                                    if ui.button(Text::FbtReload.get(en)).clicked(){self.fbt_xyz_draft=Some(confirmed);}
+                                    if ui.button(Text::FbtReload.get(en)).clicked(){self.fbt_xyz_editor.retire(ctx);self.fbt_xyz_draft=Some(confirmed);}
                                 });
-                            } else { self.fbt_xyz_last=None;self.fbt_xyz_draft=None;Self::help(ui, Text::FbtXyzUnavailable.get(en)); }
+                            } else { self.fbt_xyz_last=None;self.fbt_xyz_draft=None;self.fbt_xyz_editor.clear();Self::help(ui, Text::FbtXyzUnavailable.get(en)); }
                         });
                         Self::card(ui, if en{"Frozen FBT preview"}else{"Предпросмотр замороженных FBT"},|ui|{
                             ui.label(if en{"Compare combined drafts against saved settings on one frozen snapshot. Read-only; does not apply or renew tracking."}else{"Сравнение обоих черновиков с сохранёнными параметрами по одному замороженному снимку. Без применения и продления заморозки."});
@@ -6207,6 +6197,7 @@ if ui.add_enabled(sensor_controls_allowed,egui::Button::new(Text::SetCurrentAsCe
         });
 
         settings_jump::finish_frame(ctx);
+        self.fbt_xyz_editor.purge(ctx);
         self.adb_setup.purge(ctx);
         if !desktop_seen{self.fbt_desktop.cancel();}
         self.historical_audit.purge_text_state(ctx);
@@ -8476,6 +8467,7 @@ mod tests {
             fbt_last_profile: None,
             fbt_xyz_draft: None,
             fbt_xyz_last: None,
+            fbt_xyz_editor:Default::default(),
             fbt_avatar_code: "VRFAV1:0,550,0,800,-100,30,100,30,-100,350,100,350,-300,820,300,820".into(),
             exe_path_label: String::new(),
             hdr10plus_helper_present: false,

@@ -1,6 +1,7 @@
 //! A separate HMD-relative, view-only panel; no input method or action dispatch.
 use super::{Canvas,HmdMatrix34,VrOverlayApi,TextureBackend,menu_client::{Client,Config}};
 use super::{reading_lock::{Activity,Filter,panel_matrix},reading_pose::Source,companion_client::{self,Pointer,WindowHint}};
+mod reading_card;
 const W:usize=480;
 const H:usize=192;
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]enum PointerHint{Off,Waiting,WaitingFrame,Release,Ready,Active,Offline}
@@ -17,28 +18,24 @@ impl PointerHint{
         Some(WindowHint::Release)=>Self::Release,Some(WindowHint::Ready)=>Self::Ready,
         Some(WindowHint::Active)=>Self::Active,Some(WindowHint::Offline)=>Self::Offline}}
 }
-fn reading_label(reading:Option<Activity>)->(&'static str,[u8;3]){
-    match reading{
-        None=>("SESSION MENU",[245,249,255]),
-        Some(Activity::Acquiring)=>("READ LOCK: WARMUP",[255,219,92]),
-        Some(Activity::Following)=>("READ LOCK: FOLLOW",[156,217,255]),
-        Some(Activity::Ready)=>("READ LOCK: READY",[245,249,255]),
-        Some(Activity::Retired)=>("READ LOCK: OFF",[255,195,90]),
-    }
-}
-fn render(reading:Option<Activity>,pointer:Option<Pointer>,hint:PointerHint)->Canvas{
+fn render_standard(hint:PointerHint)->Canvas{
     let mut c=Canvas::new(W,H);
     c.clear(0,0,0,0);
     c.fill_rect(4,4,472,184,15,23,36,246);
     c.fill_rect(4,4,472,4,72,187,255,255);
     c.draw_text(24,22,"VRFUSION",4,156,217,255,255);
-    let (label,rgb)=reading_label(reading);
-    c.draw_text(24,57,label,3,rgb[0],rgb[1],rgb[2],255);
+    c.draw_text(24,57,"SESSION MENU",3,245,249,255,255);
     c.fill_rect(24,84,432,2,70,91,117,255);
     c.draw_text(24,97,"VIEW ONLY - GAME INPUT PAUSED",2,245,249,255,255);
     c.draw_text(24,126,"RELEASE BOTH BUTTONS",2,160,185,208,255);
     c.draw_text(24,151,"HOLD BACK + START TO CLOSE",2,160,185,208,255);
     if hint!=PointerHint::Off{let[r,g,b]=hint.color();c.draw_text(24,170,hint.text(),2,r,g,b,255);}
+    c
+}
+fn render(reading:Option<Activity>,pointer:Option<Pointer>,hint:PointerHint)->Canvas{
+    // Only the existing explicit T5 selection changes the layout. The
+    // ordinary menu and all presentation/authority handling stay unchanged.
+    let mut c=match reading{Some(activity)=>reading_card::render(activity,hint),None=>render_standard(hint)};
     // If connection/authority changed between samples, never present an
     // old coordinate alongside a waiting/release/offline label.
     if let Some(p)=pointer.filter(|_|hint==PointerHint::Active){
@@ -203,6 +200,19 @@ impl Panel {
     }
 }
 #[cfg(test)] mod tests{use super::*;#[test]fn panel_dimensions_and_pixels(){let c=render(None,None,PointerHint::Off);assert_eq!((c.w,c.h,c.buf.len()),(W,H,W*H*4));assert_eq!(&c.buf[..4],&[0,0,0,0]);assert!(c.buf.chunks_exact(4).any(|p|p==[245,249,255,255]));assert!(c.buf.chunks_exact(4).any(|p|p==[72,187,255,255]));}
+#[test]fn default_menu_pixels_match_pre_large_print_baseline(){
+    // Full bytes of all seven hint states, including active/no active and
+    // extreme/center reticles; digest pinned from c6011f8 before layout edit.
+    let mut hash=0xcbf29ce484222325u64;
+    for hint in [PointerHint::Off,PointerHint::Waiting,PointerHint::WaitingFrame,PointerHint::Release,
+                 PointerHint::Ready,PointerHint::Active,PointerHint::Offline]{
+        for pointer in [None,Some(Pointer{x:0,y:0}),Some(Pointer{x:32768,y:32768}),Some(Pointer{x:65535,y:65535})]{
+            let frame=render(None,pointer,hint);
+            for b in frame.buf{hash=(hash^u64::from(b)).wrapping_mul(0x100000001b3);}
+        }
+    }
+    assert_eq!(hash,0xdda663523413dac0);
+}
 #[test]fn pointer_hint_reports_release_not_false_ready(){
     assert_eq!(PointerHint::observe(None),PointerHint::Off);
     for (sample,expected) in [(WindowHint::Connecting,PointerHint::Waiting),(WindowHint::WaitingFrame,PointerHint::WaitingFrame),
@@ -216,44 +226,41 @@ impl Panel {
     let release=render(None,None,PointerHint::Release);let ready=render(None,None,PointerHint::Ready);let off=render(None,None,PointerHint::Off);
     let offset=W*4*170;assert_ne!(&release.buf[offset..],&ready.buf[offset..]);assert_ne!(&release.buf[offset..],&off.buf[offset..]);assert_eq!(&release.buf[..offset],&ready.buf[..offset]);
 }
-#[test]fn reading_status_labels_fit_and_change_only_header(){
-    let plain=render(None,None,PointerHint::Off);
-    let start=W*4*57;let end=W*4*78;
-    let mut previous=plain.buf[start..end].to_vec();
+#[test]fn explicit_reading_option_uses_new_layout_even_when_stabilizer_is_unavailable(){
     for state in [Activity::Acquiring,Activity::Following,Activity::Ready,Activity::Retired]{
-        let (label,_)=reading_label(Some(state));
-        assert!(24+label.len()*6*3<=W-4);
-        for ch in label.chars().filter(|ch|!ch.is_ascii_whitespace()){
-            let mut glyph=Canvas::new(8,8);glyph.draw_text(0,0,&ch.to_string(),1,255,255,255,255);
-            assert!(glyph.buf.chunks_exact(4).any(|p|p[3]>0));
+        for hint in [PointerHint::Off,PointerHint::Waiting,PointerHint::WaitingFrame,PointerHint::Release,
+                     PointerHint::Ready,PointerHint::Active,PointerHint::Offline]{
+            let ordinary=render(None,None,hint);
+            let selected=render(Some(state),None,hint);
+            let expected=reading_card::render(state,hint);
+            assert_eq!(selected.buf,expected.buf);
+            assert_ne!(ordinary.buf,selected.buf);
         }
-        let c=render(Some(state),None,PointerHint::Off);
-        assert_eq!(&c.buf[..start],&plain.buf[..start]);
-        assert_eq!(&c.buf[end..],&plain.buf[end..]);
-        assert_ne!(&c.buf[start..end],previous.as_slice());
-        previous=c.buf[start..end].to_vec();
     }
 }
 #[test]fn active_pointer_has_contrast_and_no_marker_on_lost_authority(){
-    let active=render(None,None,PointerHint::Active);
-    for hint in [PointerHint::Waiting,PointerHint::WaitingFrame,PointerHint::Release,PointerHint::Ready,PointerHint::Offline]{
-        let with=render(None,Some(Pointer{x:0,y:0}),hint);
-        let without=render(None,None,hint);assert_eq!(with.buf,without.buf);
-    }
-    for p in [Pointer{x:0,y:0},Pointer{x:65535,y:65535},Pointer{x:32768,y:32768}]{
-        let c=render(None,Some(p),PointerHint::Active);
-        assert_ne!(c.buf,active.buf);
-        assert!(c.buf.chunks_exact(4).any(|v|v==[7,12,22,255]));
-        assert!(c.buf.chunks_exact(4).any(|v|v==[255,235,150,255]));
-        // Reticle stays on the opaque panel even at both extremes.
-        for y in 0..H{for x in 0..W{if x<4||x>=W-4||y<4||y>=H-4{
-            let i=(y*W+x)*4;assert_eq!(&c.buf[i..i+4],&active.buf[i..i+4]);
-        }}}
+    for reading in [None,Some(Activity::Ready),Some(Activity::Retired)]{
+        let active=render(reading,None,PointerHint::Active);
+        for hint in [PointerHint::Waiting,PointerHint::WaitingFrame,PointerHint::Release,PointerHint::Ready,PointerHint::Offline]{
+            let with=render(reading,Some(Pointer{x:0,y:0}),hint);
+            let without=render(reading,None,hint);assert_eq!(with.buf,without.buf);
+        }
+        for p in [Pointer{x:0,y:0},Pointer{x:65535,y:65535},Pointer{x:32768,y:32768}]{
+            let c=render(reading,Some(p),PointerHint::Active);
+            assert_ne!(c.buf,active.buf);
+            assert!(c.buf.chunks_exact(4).any(|v|v==[7,12,22,255]));
+            assert!(c.buf.chunks_exact(4).any(|v|v==[255,235,150,255]));
+            // Reticle stays on the opaque panel even at both extremes.
+            for y in 0..H{for x in 0..W{if x<4||x>=W-4||y<4||y>=H-4{
+                let i=(y*W+x)*4;assert_eq!(&c.buf[i..i+4],&active.buf[i..i+4]);
+            }}}
+        }
     }
 }
 
 #[derive(Default)]struct MockSurface{
     calls:std::cell::RefCell<Vec<&'static str>>,fresh:std::cell::Cell<bool>,
+    last_pixels:std::cell::RefCell<Vec<u8>>,
     invalidate_on:std::cell::Cell<Option<&'static str>>,gen:std::cell::Cell<u64>,
     bump_on:std::cell::Cell<Option<&'static str>>,fail_hide:std::cell::Cell<bool>,
 }
@@ -269,7 +276,7 @@ impl MockSurface{
 }
 impl TextureBackend for MockSurface{
     fn generation(&self)->u64{self.gen.get()}
-    fn upload(&self,_:u64,pixels:&[u8],w:u32,h:u32)->i32{assert_eq!((w,h,pixels.len()),(W as u32,H as u32,W*H*4));self.call("upload")}
+    fn upload(&self,_:u64,pixels:&[u8],w:u32,h:u32)->i32{assert_eq!((w,h,pixels.len()),(W as u32,H as u32,W*H*4));*self.last_pixels.borrow_mut()=pixels.to_vec();self.call("upload")}
     fn alpha(&self,_:u64,_:f32)->i32{self.call("alpha")}
     fn show(&self,_:u64)->i32{self.call("show")}
     fn hide(&self,_:u64)->i32{self.call("hide")}
@@ -277,6 +284,19 @@ impl TextureBackend for MockSurface{
 }
 fn active_content(x:u16)->Content{Content{reading:None,pointer:Some(Pointer{x,y:10}),hint:PointerHint::Active}}
 fn waiting_content()->Content{Content{reading:None,pointer:None,hint:PointerHint::Waiting}}
+#[test]fn surface_uploads_explicit_large_print_and_caches_only_current_content(){
+    let vr=MockSurface::healthy();let mut surface=Surface{content:None,shown:false};
+    let warmup=Content{reading:Some(Activity::Acquiring),pointer:None,hint:PointerHint::Waiting};
+    assert!(surface.present(&vr,1,0,warmup,||true));assert_eq!(vr.take(),["upload","show"]);
+    assert_eq!(*vr.last_pixels.borrow(),reading_card::render(Activity::Acquiring,PointerHint::Waiting).buf);
+    assert!(surface.present(&vr,1,0,warmup,||true));assert!(vr.take().is_empty());
+    let retired=Content{reading:Some(Activity::Retired),pointer:None,hint:PointerHint::Release};
+    assert!(surface.present(&vr,1,0,retired,||true));assert_eq!(vr.take(),["upload"]);
+    assert_eq!(*vr.last_pixels.borrow(),reading_card::render(Activity::Retired,PointerHint::Release).buf);
+    // The existing receipt fence is still mandatory for the larger label.
+    assert!(surface.present(&vr,1,0,retired,||false));assert_eq!(vr.take(),["hide"]);
+    assert!(surface.content.is_none()&&!surface.shown);
+}
 #[test]fn expired_pointer_is_never_shown_after_blocked_upload_and_show(){
     for (stage,expected) in [("upload",vec!["upload"]),("show",vec!["upload","show","hide"])]{
         let vr=MockSurface::healthy();let mut surface=Surface{content:None,shown:false};

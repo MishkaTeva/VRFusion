@@ -737,6 +737,48 @@ fn render_partial_hud(c:&mut Canvas,availability:radar_status::Availability,hand
     }
 }
 
+// End-of-frame suppression, after sibling/menu work. Each surface samples
+// the clock anew, including after any pending backend suppression. These are
+// local receipt deadlines, not a hard-realtime guarantee if OpenVR blocks.
+fn radar_receipt_current(received:Instant,now:Instant)->bool{
+    now.checked_duration_since(received).is_some_and(|age|age<RADAR_MAX_AGE)
+}
+struct DataFrameEvidence{
+    floor_requires_receipt:bool,
+    hud_requires_receipt:bool,
+    radar_received:Instant,
+    camera_scope:Option<camera_texture::Scope>,
+}
+fn finish_data_surfaces(
+    vr:&impl TextureBackend,
+    mut floor:Option<(u64,&mut RadarTexture)>,
+    mut hud:Option<(u64,&mut RadarTexture)>,
+    mut camera:Option<(u64,&mut camera_texture::CameraTexture)>,
+    evidence:DataFrameEvidence,
+    mut clock:impl FnMut()->Instant,
+){
+    let(mut check_floor,mut check_hud,mut check_camera)=(floor.is_some(),hud.is_some(),camera.is_some());
+    // If a *later* suppression call consumed time, recheck only the
+    // still-confirmed surfaces. Each changing pass removes at least one of
+    // three handles; no upload or repeated failed Hide/Clear in this sweep.
+    for _ in 0..3{
+        let before=(check_floor,check_hud,check_camera);
+        if check_floor{
+            let(handle,texture)=floor.as_mut().expect("floor selected");
+            check_floor=texture.finish_frame(vr,*handle,||!evidence.floor_requires_receipt||radar_receipt_current(evidence.radar_received,clock()));
+        }
+        if check_hud{
+            let(handle,texture)=hud.as_mut().expect("HUD selected");
+            check_hud=texture.finish_frame(vr,*handle,||!evidence.hud_requires_receipt||radar_receipt_current(evidence.radar_received,clock()));
+        }
+        if check_camera{
+            let(handle,texture)=camera.as_mut().expect("camera selected");
+            check_camera=texture.finish_frame(vr,*handle,evidence.camera_scope,&mut clock);
+        }
+        if before==(check_floor,check_hud,check_camera)||!(check_floor||check_hud||check_camera){break;}
+    }
+}
+
 fn main() {
     use std::fs::OpenOptions;
     use std::sync::{Arc, Mutex, atomic::{AtomicU64, Ordering}};
@@ -1105,14 +1147,14 @@ fn main() {
         if let Some(h) = floor_handle {
             if floor_changed { floor_texture.invalidate(); }
             floor_texture.update_guarded(&vr, h, floor_alpha, &mut floor_canvas,
-                || !radar_live||Instant::now().checked_duration_since(last_packet_time).is_some_and(|age|age<RADAR_MAX_AGE), |canvas| {
+                || !radar_live||radar_receipt_current(last_packet_time,Instant::now()), |canvas| {
                 render_floor_grid(canvas, radar_live.then_some(&render_pkt), alert_dist);
             });
         }
         if let Some(h) = hud_handle {
             if hud_changed || grid_changed || alert_distance_changed { hud_texture.invalidate(); }
             hud_texture.update_guarded(&vr, h, hud_alpha, &mut hud_canvas,
-                || !hud.requires_receipt()||Instant::now().checked_duration_since(last_packet_time).is_some_and(|age|age<RADAR_MAX_AGE), |hud_canvas| {
+                || !hud.requires_receipt()||radar_receipt_current(last_packet_time,Instant::now()), |hud_canvas| {
                 if radar_live {
                     render_radar_hud(hud_canvas, &render_pkt, alert_dist);
                 } else {
@@ -1121,9 +1163,8 @@ fn main() {
             });
         }
 
-        // Any overlay can discover a lost shared D3D11 device. Invalidate all
-        // cached submissions, including static/no-data radar surfaces that
-        // would otherwise never upload again, before the next status poll.
+        // Retain the pre-menu GPU barrier: an earlier overlay may already
+        // have discovered a lost shared device, before menu work starts.
         if let Some(h) = floor_handle { floor_texture.sync_generation(&vr, h); }
         if let Some(h) = hud_handle { hud_texture.sync_generation(&vr, h); }
         if let Some(h)=cam_handle{camera_texture.sync_generation(&vr,h);}
@@ -1132,6 +1173,21 @@ fn main() {
             eprintln!("[VRFusion Overlay] View-only menu retired; explicit new session required");
         }
 
+        // A later HUD/menu backend call may block past an earlier layer's
+        // receipt deadline, or menu itself may discover a GPU reset. Never
+        // sleep with a known expired presentation; this sweep never uploads.
+        finish_data_surfaces(&vr,
+            floor_handle.map(|h|(h,&mut floor_texture)),
+            hud_handle.map(|h|(h,&mut hud_texture)),
+            cam_handle.map(|h|(h,&mut camera_texture)),
+            DataFrameEvidence{
+                floor_requires_receipt:radar_live,hud_requires_receipt:hud.requires_receipt(),
+                radar_received:last_packet_time,
+                camera_scope:cam_enabled_since.map(|enabled|camera_texture::Scope{
+                    epoch:cam_vr_enabled.load(Ordering::Acquire),enabled,
+                }),
+            },Instant::now);
+
         thread::sleep(Duration::from_millis(33));
     }
 }
@@ -1139,6 +1195,113 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct SweepMock{
+        now:Cell<Instant>,generation:Cell<u64>,
+        events:RefCell<Vec<(u64,&'static str)>>,
+        delay:Cell<Option<(u64,&'static str,Duration)>>,
+    }
+    impl SweepMock{
+        fn new(now:Instant)->Self{Self{now:Cell::new(now),generation:Cell::new(0),events:RefCell::new(Vec::new()),delay:Cell::new(None)}}
+        fn call(&self,h:u64,op:&'static str)->i32{
+            self.events.borrow_mut().push((h,op));
+            if let Some((handle,stage,delay))=self.delay.get(){
+                if h==handle&&op==stage{self.now.set(self.now.get()+delay);self.delay.set(None);}
+            }
+            0
+        }
+        fn take(&self)->Vec<(u64,&'static str)>{std::mem::take(&mut *self.events.borrow_mut())}
+    }
+    impl TextureBackend for SweepMock{
+        fn generation(&self)->u64{self.generation.get()}
+        fn upload(&self,h:u64,_:&[u8],_:u32,_:u32)->i32{self.call(h,"upload")}
+        fn alpha(&self,h:u64,_:f32)->i32{self.call(h,"alpha")}
+        fn show(&self,h:u64)->i32{self.call(h,"show")}
+        fn hide(&self,h:u64)->i32{self.call(h,"hide")}
+        fn clear(&self,h:u64)->i32{self.call(h,"clear")}
+    }
+    fn prime_radar_surface(vr:&SweepMock,h:u64)->RadarTexture{
+        let mut texture=RadarTexture::default();
+        texture.update_guarded(vr,h,0.9,&mut Canvas::new(1,1),||true,|_|{});
+        assert!(texture.confirmed_visible(vr));texture
+    }
+    fn prime_camera_surface(vr:&SweepMock,scope:camera_texture::Scope)->camera_texture::CameraTexture{
+        let mut texture=camera_texture::CameraTexture::default();
+        texture.update(vr,3,Some(scope),Some(camera_texture::Frame{
+            epoch:scope.epoch,sequence:1,received:vr.now.get(),pixels:&[1,2,3,4],width:1,height:1,
+        }),||vr.now.get());
+        texture
+    }
+
+    #[test]
+    fn final_data_sweep_retires_camera_and_radar_at_their_exact_boundaries_after_menu(){
+        let t=Instant::now();let at=|ms|t+Duration::from_millis(ms);
+        let vr=SweepMock::new(t);let scope=camera_texture::Scope{epoch:1,enabled:t};
+        let(mut floor,mut hud,mut camera)=(prime_radar_surface(&vr,1),prime_radar_surface(&vr,2),prime_camera_surface(&vr,scope));
+        vr.take();
+        assert!(radar_receipt_current(t,at(999)));assert!(!radar_receipt_current(t,at(1000)));
+        assert!(!radar_receipt_current(at(1),t));
+        for (now,expected) in [
+            (499,vec![]),(500,vec![(3,"hide"),(3,"clear")]),(999,vec![]),
+            (1000,vec![(1,"hide"),(1,"clear"),(2,"hide"),(2,"clear")]),(1001,vec![]),
+        ]{
+            // A sibling/menu call consumed time after these earlier surfaces
+            // were admitted. The actual shared final helper must not upload.
+            vr.now.set(at(now));
+            finish_data_surfaces(&vr,Some((1,&mut floor)),Some((2,&mut hud)),Some((3,&mut camera)),
+                DataFrameEvidence{floor_requires_receipt:true,hud_requires_receipt:true,radar_received:t,camera_scope:Some(scope)},||vr.now.get());
+            assert_eq!(vr.take(),expected);
+        }
+        assert!(!floor.confirmed_visible(&vr)&&!hud.confirmed_visible(&vr));
+    }
+
+    #[test]
+    fn final_data_sweep_samples_clock_after_sibling_suppression_and_keeps_static_hud(){
+        let t=Instant::now();let at=|ms|t+Duration::from_millis(ms);
+        let vr=SweepMock::new(t);let scope=camera_texture::Scope{epoch:1,enabled:t};
+        let(mut floor,mut hud)=(prime_radar_surface(&vr,1),prime_radar_surface(&vr,2));
+        vr.now.set(at(700));let mut camera=prime_camera_surface(&vr,scope);vr.take();
+        vr.now.set(at(1000)); // camera still <500 ms old before floor Hide
+        vr.delay.set(Some((1,"hide",Duration::from_millis(200))));
+        finish_data_surfaces(&vr,Some((1,&mut floor)),Some((2,&mut hud)),Some((3,&mut camera)),
+            DataFrameEvidence{floor_requires_receipt:true,hud_requires_receipt:false,radar_received:t,camera_scope:Some(scope)},||vr.now.get());
+        assert_eq!(vr.take(),[(1,"hide"),(1,"clear"),(3,"hide"),(3,"clear")]);
+        assert!(hud.confirmed_visible(&vr));assert_eq!(vr.now.get(),at(1200));
+        // A later menu-discovered GPU generation loss also retires a
+        // truthful static card, with no implicit re-upload in this sweep.
+        vr.generation.set(1);
+        finish_data_surfaces(&vr,Some((1,&mut floor)),Some((2,&mut hud)),Some((3,&mut camera)),
+            DataFrameEvidence{floor_requires_receipt:true,hud_requires_receipt:false,radar_received:t,camera_scope:Some(scope)},||vr.now.get());
+        assert_eq!(vr.take(),[(2,"hide"),(2,"clear")]);assert!(!hud.confirmed_visible(&vr));
+    }
+
+    #[test]
+    fn final_data_sweep_rechecks_earlier_radar_when_last_camera_suppression_blocks(){
+        let t=Instant::now();let at=|ms|t+Duration::from_millis(ms);
+        let vr=SweepMock::new(t);let scope=camera_texture::Scope{epoch:1,enabled:t};
+        let mut camera=prime_camera_surface(&vr,scope);
+        vr.now.set(at(400));
+        let(mut floor,mut hud)=(prime_radar_surface(&vr,1),prime_radar_surface(&vr,2));vr.take();
+        // Radar is still fresh on the first checks, but the last camera's
+        // Hide consumes the remaining receipt time. The bounded second
+        // pass must suppress earlier surfaces, not wait for next tick.
+        vr.now.set(at(900));vr.delay.set(Some((3,"hide",Duration::from_millis(500))));
+        finish_data_surfaces(&vr,Some((1,&mut floor)),Some((2,&mut hud)),Some((3,&mut camera)),
+            DataFrameEvidence{floor_requires_receipt:true,hud_requires_receipt:true,radar_received:at(400),camera_scope:Some(scope)},||vr.now.get());
+        assert_eq!(vr.take(),[(3,"hide"),(3,"clear"),(1,"hide"),(1,"clear"),(2,"hide"),(2,"clear")]);
+        assert!(!floor.confirmed_visible(&vr)&&!hud.confirmed_visible(&vr));
+    }
+
+    #[test]
+    fn final_data_sweep_suppresses_every_current_surface_on_menu_gpu_loss(){
+        let t=Instant::now();let vr=SweepMock::new(t);let scope=camera_texture::Scope{epoch:1,enabled:t};
+        let(mut floor,mut hud,mut camera)=(prime_radar_surface(&vr,1),prime_radar_surface(&vr,2),prime_camera_surface(&vr,scope));
+        vr.take();vr.generation.set(1);
+        finish_data_surfaces(&vr,Some((1,&mut floor)),Some((2,&mut hud)),Some((3,&mut camera)),
+            DataFrameEvidence{floor_requires_receipt:true,hud_requires_receipt:true,radar_received:t,camera_scope:Some(scope)},||vr.now.get());
+        assert_eq!(vr.take(),[(1,"hide"),(1,"clear"),(2,"hide"),(2,"clear"),(3,"hide"),(3,"clear")]);
+        assert!(!floor.confirmed_visible(&vr)&&!hud.confirmed_visible(&vr));
+    }
 
     #[test]
     #[ignore = "requires running SteamVR; isolated hidden overlay"]

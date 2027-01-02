@@ -442,6 +442,64 @@ inline FbtFitResult FitFbtAvatar(const FbtAvatarTargets& targets,const FbtAvatar
     }
     return report;
 }
+// Auto calibration is explicitly a standing, frontal T-pose operation.
+// Physical floor-levelled room coordinates, with the current anatomical
+// role mapping. Body fit needs only the torso, thighs and upper arms; it
+// deliberately does NOT infer hand/foot/ankle visibility from that posture.
+struct FbtAutoPose {
+    FbtPoint3 head{};
+    std::array<FbtPoint3,8> joints{}, proximal{};
+    bool mirror=false, swapped=false;
+};
+inline bool FbtAutoPhysicalRole(size_t i,bool avatarMode) {
+    return avatarMode || i==0 || i==1 || i>=4;
+}
+inline bool ValidFbtAutoTpose(const FbtAutoPose& frame,bool avatarMode) {
+    if(frame.swapped || !FbtFinite(frame.head)) return false;
+    for(size_t i=0;i<8;i++) if(FbtAutoPhysicalRole(i,avatarMode)) {
+        if(!FbtFinite(frame.joints[i]) || !FbtFinite(frame.proximal[i])) return false;
+    }
+    const auto leftShoulder=frame.proximal[6],rightShoulder=frame.proximal[7];
+    const auto lateral=FbtSub(rightShoulder,leftShoulder);
+    FbtPoint3 right{};
+    if(!FbtUnit({lateral.x,0.f,lateral.z},right,.12f,.85f) ||
+       std::abs(lateral.y)>.35f*FbtLength(leftShoulder,rightShoulder))
+        return false;
+    // The driver's unmirrored body forward has Z=-right.x. A person
+    // facing the Kinect (toward -Z) needs positive unmirrored right.x;
+    // absolute X would also grant a 180-degree rear view. Reflection of
+    // room X does not change this physical facing test.
+    if((frame.mirror ? -right.x : right.x)<.8f)return false;
+    const auto outward=[&](size_t i,float sign) {
+        const auto arm=FbtSub(frame.joints[i],frame.proximal[i]);
+        const float reach=sign*FbtDot(arm,right);
+        const float length=FbtLength(frame.joints[i],frame.proximal[i]);
+        return std::isfinite(length)&&std::abs(arm.y)<.19f&&reach>.10f&&reach>.75f*length;
+    };
+    if(!outward(6,-1.f)||!outward(7,1.f))return false;
+    const auto upright=[](FbtPoint3 top,FbtPoint3 bottom,float minLength) {
+        const float length=FbtLength(top,bottom);
+        return std::isfinite(length)&&length>minLength&&length<.85f&&top.y-bottom.y>.75f*length;
+    };
+    // Upright thighs reject sitting/squatting with arms extended; no shin or
+    // foot is required for body-only fitting. Avatar mode has its additional
+    // full-leg geometry check in FbtNormalisePose.
+    return frame.head.y>frame.proximal[1].y+.03f &&
+        upright(frame.joints[1],frame.joints[0],.05f) &&
+        upright(frame.proximal[1],frame.joints[1],.05f) &&
+        upright(frame.proximal[4],frame.joints[4],.09f) &&
+        upright(frame.proximal[5],frame.joints[5],.09f);
+}
+inline bool CoherentFbtAutoPose(const FbtAutoPose& frame,const FbtAutoPose& reference,bool avatarMode) {
+    // Match the calibration freeze's conservative 6cm motion tolerance.
+    if(frame.mirror!=reference.mirror || frame.swapped!=reference.swapped ||
+       FbtLength(frame.head,reference.head)>.06f) return false;
+    for(size_t i=0;i<8;i++) if(FbtAutoPhysicalRole(i,avatarMode)) {
+        if(FbtLength(frame.joints[i],reference.joints[i])>.06f ||
+           FbtLength(frame.proximal[i],reference.proximal[i])>.06f)return false;
+    }
+    return true;
+}
 // Body-only and explicitly imported avatar modes share the stable-frame gate.
 
 struct FbtAuto {
@@ -456,8 +514,9 @@ struct FbtAuto {
     bool avatarMode=false;
     FbtAvatarTargets avatarTargets{};
     FbtAvatarPose poseSums{}, poseReference{};
+    FbtAutoPose physicalReference{};
     FbtFitResult fit{};
-    void ResetSamples() { first = last = 0; count = 0; sums = {}; poseSums = {}; }
+    void ResetSamples() { first = last = 0; count = 0; sums = {}; poseSums = {}; physicalReference={}; }
     void Begin(uint64_t now,KinectActiveRoute owner={},uint64_t serial=0) {
         route=owner;generation=serial;
         started = now; ResetSamples(); reason = "waiting"; status = FbtStatus::Sampling; avatarMode=false; fit={};
@@ -479,18 +538,22 @@ struct FbtAuto {
     // count or reset a new attempt; processing time authorizes the deadline,
     // while host acquisition-receipt time measures the stable sample span.
     bool ObserveOwned(const KinectActiveRoute& active,uint64_t serial,uint64_t sampleTime,uint64_t processingTime,
-            bool poseValid,const FbtLengths& lengths,FbtProfile& candidate,const FbtAvatarPose* pose=nullptr) {
+            bool poseValid,const FbtLengths& lengths,FbtProfile& candidate,
+            const FbtAutoPose& physical,const FbtAvatarPose* pose=nullptr) {
         if(!AcceptsFrame(active,serial))return false;
         Tick(processingTime);
         if(status!=FbtStatus::Sampling||!sampleTime||sampleTime<started||sampleTime>processingTime||
             sampleTime-started>=kCaptureMs||(count&&sampleTime<=last))return false;
-        return Observe(sampleTime,poseValid,lengths,candidate,pose);
+        return Observe(sampleTime,poseValid,lengths,candidate,physical,pose);
     }
-    bool Observe(uint64_t now, bool poseValid, const FbtLengths& lengths, FbtProfile& candidate, const FbtAvatarPose* pose=nullptr) {
+    bool Observe(uint64_t now, bool poseValid, const FbtLengths& lengths, FbtProfile& candidate,
+                 const FbtAutoPose& physical,const FbtAvatarPose* pose=nullptr) {
         Tick(now);
         if (status != FbtStatus::Sampling) return false;
         auto used=[&](size_t i){return avatarMode || i==1 || i>=4;};
-        if (!poseValid || (avatarMode && !pose)) { reason = "pose"; ResetSamples(); return false; }
+        if (!poseValid || !ValidFbtAutoTpose(physical,avatarMode) || (avatarMode && !pose)) {
+            reason = "pose"; ResetSamples(); return false;
+        }
         for (size_t i=0;i<8;i++) if (used(i)) {
             float v=lengths[i];
             if (!std::isfinite(v) || v < (avatarMode ? .025f : .06f) || v > .85f) {
@@ -498,13 +561,16 @@ struct FbtAuto {
             }
         }
         if (count && (now <= last || now-last > 400)) { reason = "gap"; ResetSamples(); }
+        if (count && !CoherentFbtAutoPose(physical,physicalReference,avatarMode)) {
+            reason = "motion"; ResetSamples();
+        }
         if (count) {
             for (size_t i=0;i<8;i++) if (used(i)) {
                 if (std::abs(lengths[i]-reference[i]) > .065f || (avatarMode &&
                     (FbtDist2(pose->joints[i],poseReference.joints[i])>.0016f || FbtDist2(pose->proximal[i],poseReference.proximal[i])>.0016f))) { reason = "motion"; ResetSamples(); break; }
             }
         }
-        if (!count) { reference = lengths; if (avatarMode) poseReference=*pose; first = now; }
+        if (!count) { reference = lengths; physicalReference=physical; if (avatarMode) poseReference=*pose; first = now; }
         last = now;
         ++count;
         for (size_t i=0;i<8;i++) if (used(i)) {

@@ -121,10 +121,68 @@ int main() {
         assert(!h.EstimateRelease(true, 7, evicted).valid);
         const auto first = h.EstimateRelease(true, 7, evicted + 1);
         assert(first.valid && first.usedSamples == 1 && near(first.velocity.x, 2.0));
-        assert(h.EstimateRelease(true, 7, end).usedSamples == ThrowVelocityHistory::kCapacity);
+        // Oldest retained sample moves opposite to the terminal segment.
+        // It still answers its exact historical release, but cannot bias
+        // the newer release on the other side of a reversal.
+        const auto terminal=h.EstimateRelease(true, 7, end);
+        assert(terminal.valid && terminal.usedSamples == ThrowVelocityHistory::kCapacity-1 && near(terminal.velocity.x,-3.0));
         // Even a rejected first sample in a new epoch must retire the old hand.
         assert(!h.Observe(true, 8, end, {}, false));
         assert(h.Size() == 0 && !h.EstimateRelease(true, 7, end).valid);
+    }
+
+    // A real release at a measured stop must override the prior swing,
+    // instead of averaging enough stale velocity to launch a held object.
+    {
+        ThrowVelocityHistory h;
+        assert(h.Observe(true,1,100,{3,0,0},true));
+        assert(h.Observe(true,1,133,{4,0,0},true));
+        assert(h.Observe(true,1,166,{0.03,0,0},true));
+        assert(h.Observe(true,1,199,{-2,0,0},true)); // future relative to stop
+        const auto stop=h.EstimateRelease(true,1,180);
+        assert(stop.valid&&stop.usedSamples==1&&stop.velocity.x==0&&stop.velocity.y==0&&stop.velocity.z==0);
+        const auto before=h.EstimateRelease(true,1,140);
+        assert(before.valid&&before.usedSamples==2&&before.velocity.x>3&&before.velocity.x<4);
+        const auto reverse=h.EstimateRelease(true,1,199);
+        assert(reverse.valid&&reverse.usedSamples==1&&near(reverse.velocity.x,-2));
+    }
+
+    // Direction discontinuity cuts the prior swing even without a stop;
+    // a coherent curved swing keeps its measured, recency-weighted samples.
+    {
+        ThrowVelocityHistory h;
+        assert(h.Observe(true,2,100,{4,0,0},true));
+        assert(h.Observe(true,2,133,{4,0,0},true));
+        assert(h.Observe(true,2,166,{-1,0,0},true));
+        const auto reversed=h.EstimateRelease(true,2,170);
+        assert(reversed.valid&&reversed.usedSamples==1&&near(reversed.velocity.x,-1));
+        assert(h.Observe(true,2,199,{-1,1,0},true));
+        assert(h.Observe(true,2,232,{0,1,0},true));
+        const auto curved=h.EstimateRelease(true,2,240);
+        assert(curved.valid&&curved.usedSamples==3&&curved.velocity.x<0&&curved.velocity.y>0);
+        assert(std::hypot(curved.velocity.x,curved.velocity.y)<=std::sqrt(2.0));
+        // A gradual turn into the opposite newest hemisphere cannot keep
+        // an initially opposing sample merely because adjacent angles agree.
+        h.Reset();
+        assert(h.Observe(true,3,100,{2,0,0},true));
+        assert(h.Observe(true,3,133,{1,2,0},true));
+        assert(h.Observe(true,3,166,{-0.5,2,0},true));
+        const auto turned=h.EstimateRelease(true,3,170);
+        assert(turned.valid&&turned.usedSamples==2&&turned.velocity.y>0);
+    }
+
+    // Do not cross a missing-sample gap. Equality at the 100ms boundary is
+    // continuous; 101ms is a different terminal segment, even within 200ms.
+    {
+        for(uint64_t gap:{100ULL,101ULL}){
+            ThrowVelocityHistory h;
+            assert(h.Observe(true,4,100,{5,0,0},true));
+            assert(h.Observe(true,4,100+gap,{1,0,0},true));
+            const auto o=h.EstimateRelease(true,4,100+gap);
+            assert(o.valid&&o.usedSamples==(gap==100?2u:1u));
+            assert(gap==100?o.velocity.x>1:near(o.velocity.x,1));
+            assert(!h.EstimateRelease(true,4,201+gap).valid);
+        }
     }
 
     // R2 local virtual grip geometry: no change of input/velocity or raw pose.

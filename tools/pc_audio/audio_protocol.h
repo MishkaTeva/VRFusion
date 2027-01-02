@@ -53,7 +53,8 @@ inline bool nonblank_endpoint_name(const std::wstring& name) {
     return false;
 }
 using Bytes=std::vector<uint8_t>;
-// Caller uses the same synchronization as Queue. Consumption ends at pop/read.
+// Caller uses the same synchronization as Queue. Consumption ends at pop/read
+// or a committed native render admission, not physical playback.
 // While exact, accepted == consumed + overflow + expired + cleared + depth (stereo frames).
 struct FrameLedger {
     uint64_t accepted=0,consumed=0,overflow=0,expired=0,cleared=0;
@@ -104,6 +105,41 @@ class Queue {
         ++count_;bytes_+=n;
         detail::add_frames(totals_.accepted,frames,totals_.exact);
     }
+    // Render owns one short synchronous reservation. No queue mutations
+    // (including from clock/native callbacks) are allowed between copy and commit.
+    // Copy directly from the ring in at most two spans, without consuming
+    // frames or claiming native playback while the final clock is unknown.
+    struct RenderPrefix {size_t bytes=0;Time oldest{};};
+    RenderPrefix copy_render_prefix(uint8_t* out,size_t n,Time now)const{
+        RenderPrefix prefix{};
+        Time previous{};
+        for(size_t i=0;i<count_&&prefix.bytes<n;++i){
+            const auto& e=entries_[(entry_+i)%queue_frames];
+            // Live receive timestamps are monotonic. A regressed entry must
+            // never hide a stale interior packet behind a fresh front.
+            if(i&&e.queued<previous)throw std::runtime_error("audio render queue clock regressed");
+            if(!local_audio_fresh(e.queued,now))break;
+            if(!i)prefix.oldest=e.queued;
+            previous=e.queued;
+            prefix.bytes+=(std::min)(n-prefix.bytes,static_cast<size_t>(e.bytes));
+        }
+        if(prefix.bytes){
+            const size_t contiguous=(std::min)(prefix.bytes,limit-read_);
+            std::memcpy(out,pcm_.data()+read_,contiguous);
+            if(prefix.bytes>contiguous)std::memcpy(out+contiguous,pcm_.data(),prefix.bytes-contiguous);
+        }
+        return prefix;
+    }
+    void commit_render_prefix(RenderPrefix prefix)noexcept{
+        auto bytes=prefix.bytes;
+        while(bytes){
+            const size_t n=(std::min)(bytes,static_cast<size_t>(entries_[entry_].bytes));
+            advance(n);bytes-=n;
+        }
+        detail::add_frames(totals_.consumed,prefix.bytes/stereo_frame_bytes,totals_.exact);
+    }
+    template<class CurrentClock,class Acquire,class Release>
+    friend bool render_current_buffer(Queue&,size_t,CurrentClock&&,Acquire&&,Release&&);
 public:
     uint64_t dropped=0;
     FrameLedger frame_ledger()const noexcept {
@@ -252,10 +288,12 @@ bool capture_current_packets(Queue& queue,CurrentClock&& current_clock,Next&& ne
     }catch(...){queue.clear();throw;}
 }
 // Render into one acquired native buffer. CurrentClock returns nullopt on
-// retirement and may reject an expired STATUS. The acquired buffer must be
-// released exactly once, even if a later owner observation fails or throws.
-// Queue consumption is not native playback proof: samples copied before a
-// late retirement are discarded, not requeued or counted as rendered.
+// retirement and may reject an expired STATUS; it does not mutate Queue.
+// The acquired buffer must be released exactly once, even if a later owner
+// observation fails or throws. Queue consumption is not native playback proof.
+// Only the final fresh, current reservation consumes PCM; if its oldest
+// sample expires while copying, emit silence and retain still-fresh PCM for
+// the next pump rather than handing known-late samples to the endpoint.
 template<class CurrentClock,class Acquire,class Release>
 bool render_current_buffer(Queue& queue,size_t frames,CurrentClock&& current_clock,
                            Acquire&& acquire,Release&& release){
@@ -264,17 +302,28 @@ bool render_current_buffer(Queue& queue,size_t frames,CurrentClock&& current_clo
     if(!before){queue.clear();return false;}
     auto* out=acquire(); // throws if native acquisition did not succeed
     const auto bytes=frames*stereo_frame_bytes;
-    size_t got=0;
+    Queue::RenderPrefix committed{};
     bool current=false;
     try{
         const auto acquired=current_clock();
         if(acquired&&*acquired>=*before){
             if(!out)throw std::runtime_error("null native render buffer");
             queue.discard_expired(*acquired);
-            got=queue.read(out,bytes);
-            if(got<bytes)std::memset(out+got,0,bytes-got);
+            const auto prefix=queue.copy_render_prefix(out,bytes,*acquired);
+            if(prefix.bytes<bytes)std::memset(out+prefix.bytes,0,bytes-prefix.bytes);
             const auto admitted=current_clock();
             current=admitted&&*admitted>=*acquired;
+            if(current){
+                // Every copied entry was fresh at acquisition and ordered.
+                // The oldest timestamp therefore proves the whole prefix is
+                // still fresh at this last local pre-ReleaseBuffer admission.
+                if(!prefix.bytes||local_audio_fresh(prefix.oldest,*admitted)){
+                    committed=prefix;
+                }else{
+                    queue.discard_expired(*admitted);
+                    std::memset(out,0,bytes);
+                }
+            }
         }
     }catch(...){
         if(out)std::memset(out,0,bytes);
@@ -288,7 +337,13 @@ bool render_current_buffer(Queue& queue,size_t frames,CurrentClock&& current_clo
     }
     // A native call already entered cannot be recalled. Do not retry or
     // release twice, even if ReleaseBuffer itself reports a native error.
-    release(!current||got==0);
+    // Leave only the release decision after the last positive clock check.
+    // Defer bounded queue bookkeeping until the native call returns. An
+    // entered release (even a failed/uncertain one) owns the reservation;
+    // do not replay it. Consumption still only means local admission.
+    try{release(!current||!committed.bytes);}
+    catch(...){queue.commit_render_prefix(committed);throw;}
+    queue.commit_render_prefix(committed);
     return current;
 }
 enum class Kind:uint8_t { Playback=1, Mic=2, Desired=3, Status=4 };

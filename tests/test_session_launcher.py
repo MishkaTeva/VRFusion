@@ -825,6 +825,137 @@ class UiSelection(unittest.TestCase):
         assert_diagnostic(self, result.stdout)
         self.assertNotIn(DIAG_NONCE, result.stderr)
 
+    def local_setup_fixture(self):
+        # Inert dummy binaries and invalid managed source files prove that
+        # CheckSetup only checks paths; it cannot start or compile them.
+        for name in ("ffmpeg.exe","Session_Power_Fence.cs","SteamVR_Render_Settings.cs","SteamVR_Render_Cap_Watchdog.ps1"):
+            (self.root/name).write_text("not executable or compilable",encoding="ascii")
+        shutil.copyfile(LAUNCHER.with_name("SteamVR_Render_Cap.ps1"),self.root/"SteamVR_Render_Cap.ps1")
+        shutil.copyfile(LAUNCHER.with_name("Start_VR_Session.bat"),self.root/"Start_VR_Session.bat")
+        local=self.root/"local-appdata"
+        registration=local/"openvr/openvrpaths.vrpath"
+        registration.parent.mkdir(parents=True)
+        runtime=self.root/"fixture runtime"
+        config=self.root/"fixture config"
+        (runtime/"bin/win64").mkdir(parents=True)
+        (runtime/"bin/win64/openvr_api.dll").write_bytes(b"not a DLL")
+        config.mkdir()
+        (config/"steamvr.vrsettings").write_text("not settings; only path read allowed",encoding="ascii")
+        import json
+        registration.write_text(json.dumps({"runtime":[str(runtime)],"config":[str(config)]}),encoding="utf-8")
+        return local
+
+    def check_setup(self, local, *args, batch=False):
+        # Hide PATH applications; only inert local files can satisfy paths.
+        env={**os.environ,"LOCALAPPDATA":str(local),"PATH":str(Path(os.environ["SystemRoot"])/"System32")}
+        env.update({key:str(self.root) for key in ("TEMP","TMP","TMPDIR")})
+        for key in ("VRFUSION_PHONE_IP","VRFUSION_PC_IP","VRFUSION_ADB_SERIAL"):
+            env.pop(key,None)
+        env[DIAG_ENV]=DIAG_NONCE
+        before={str(p.relative_to(self.root)):p.read_bytes() if p.is_file() else None for p in self.root.rglob('*')}
+        command=([str(Path(os.environ["SystemRoot"])/"System32/cmd.exe"),"/d","/c","Start_VR_Session.bat"]
+                 if batch else [PWSH,"-NoProfile","-NonInteractive","-ExecutionPolicy","Bypass","-File",str(self.launcher)])
+        res=subprocess.run([*command,"-CheckSetup",*args],cwd=self.root,env=env,
+                           capture_output=True,text=True,errors="replace",timeout=15)
+        after={str(p.relative_to(self.root)):p.read_bytes() if p.is_file() else None for p in self.root.rglob('*')}
+        self.assertEqual(after,before,"local setup check wrote files")
+        self.assertNotIn("VRFUSION_START status=",res.stdout)
+        self.assertNotIn(DIAG_NONCE,res.stdout+res.stderr)
+        return res
+
+    @unittest.skipUnless(sys.platform == "win32", "requires Windows OpenVR path fixture")
+    def test_check_setup_local_only_manual_lan_and_selected_phone(self):
+        local=self.local_setup_fixture()
+        for args in (("-PhoneAddress","192.0.2.33"),("-DirectLan","-PhoneAddress","192.168.77.33")):
+            with self.subTest(args=args):
+                result=self.check_setup(local,*args)
+                self.assertEqual(result.returncode,0,(result.stdout,result.stderr))
+                self.assertIn("VRFUSION_SETUP status=local_ready",result.stdout)
+                self.assertIn("openvr_registration: present",result.stdout)
+                self.assertIn("active VRFusion headset are unverified",result.stdout)
+        # The actual portable BAT entry point uses Windows PowerShell 5.1.
+        via_batch=self.check_setup(local,"-DirectLan","-PhoneAddress","192.168.77.33",batch=True)
+        self.assertEqual(via_batch.returncode,0,(via_batch.stdout,via_batch.stderr))
+        self.assertIn("VRFUSION_SETUP status=local_ready",via_batch.stdout)
+        missing=self.check_setup(local,"-AdbSerial","MockUSB")
+        self.assertEqual(missing.returncode,1,(missing.stdout,missing.stderr))
+        self.assertIn("adb_helper: missing",missing.stdout)
+        adb=self.root/"platform-tools/adb.exe"
+        adb.parent.mkdir()
+        adb.write_bytes(b"not executable")
+        valid=self.check_setup(local,"-AdbSerial","MockUSB")
+        self.assertEqual(valid.returncode,0,(valid.stdout,valid.stderr))
+        self.assertIn("adb_helper: present",valid.stdout)
+        self.assertNotIn("MockUSB",valid.stdout)
+        audio=self.check_setup(local,"-AdbSerial","MockUSB","-AudioMic")
+        self.assertEqual(audio.returncode,1,(audio.stdout,audio.stderr))
+        self.assertIn("audio_helper: missing",audio.stdout)
+        helper=self.root/"tools/pc_audio/vrfusion_audio_bridge.exe"
+        helper.parent.mkdir(parents=True)
+        helper.write_bytes(b"not executable")
+        audio=self.check_setup(local,"-AdbSerial","MockUSB","-AudioMic")
+        self.assertEqual(audio.returncode,0,(audio.stdout,audio.stderr))
+        self.assertIn("audio_helper: present",audio.stdout)
+
+    @unittest.skipUnless(sys.platform == "win32", "requires Windows OpenVR path fixture")
+    def test_check_setup_native_only_and_shared_saved_profile(self):
+        local=self.local_setup_fixture()
+        (self.root/"ffmpeg.exe").unlink()
+        config=self.root/"vrfusion_stream_cfg.json"
+        config.write_text('{"codec":"hevc_dovi_p81","bitrate_mbps":20,"fps":60}',encoding="ascii")
+        missing=self.check_setup(local,"-PhoneAddress","192.0.2.33")
+        self.assertEqual(missing.returncode,1,(missing.stdout,missing.stderr))
+        self.assertIn("mode=hevc_dovi_p81 profile=saved",missing.stdout)
+        self.assertIn("native_consumer: missing",missing.stdout)
+        self.assertIn("dovi_dll: missing",missing.stdout)
+        native=self.root/"tools/native_nvenc/vrfusion_gpu_consumer.exe"
+        native.parent.mkdir(parents=True)
+        native.write_bytes(b"not executable; no capabilities probe")
+        native.with_name("vrfusion_dovi_live.dll").write_bytes(b"not a DLL")
+        ok=self.check_setup(local,"-PhoneAddress","192.0.2.33")
+        self.assertEqual(ok.returncode,0,(ok.stdout,ok.stderr))
+        self.assertIn("ffmpeg_fallback: optional_or_not_requested",ok.stdout)
+        override=self.check_setup(local,"-PhoneAddress","192.0.2.33","-Codec","h264")
+        self.assertEqual(override.returncode,1,(override.stdout,override.stderr))
+        self.assertIn("mode=h264 profile=saved",override.stdout)
+        self.assertIn("ffmpeg_fallback: missing",override.stdout)
+        config.write_text('{"codec":"hevc_dovi_p81","codec":"h264"}',encoding="ascii")
+        (self.root/"ffmpeg.exe").write_bytes(b"not executable")
+        invalid=self.check_setup(local,"-PhoneAddress","192.0.2.33")
+        self.assertEqual(invalid.returncode,0,(invalid.stdout,invalid.stderr))
+        self.assertIn("mode=h264 profile=invalid_defaults",invalid.stdout)
+
+    @unittest.skipUnless(sys.platform == "win32", "requires Windows OpenVR path fixture")
+    def test_check_setup_rejects_static_request_errors_without_probes(self):
+        local=self.local_setup_fixture()
+        for args,message in (
+                (("-PhoneAddress","192.0.2.33","-Codec","hevc_dovi_p81","-BitrateMbps","0"),"not CQP"),
+                (("-PhoneAddress","192.0.2.33","-AudioMicRenderEndpoint","fixture-endpoint"),"explicit microphone opt-in"),
+                (("-PhoneAddress","not-an-ip"),"Phone address must be a non-loopback unicast IPv4 address"),
+                (("-PhoneAddress","192.0.2.33","-ExperimentalCenterQp","-OutputFps","120"),"1-60 FPS")):
+            with self.subTest(args=args):
+                result=self.check_setup(local,*args)
+                self.assertEqual(result.returncode,1,(result.stdout,result.stderr))
+                self.assertIn("request: invalid",result.stdout)
+                self.assertIn(message,result.stdout)
+                self.assertNotIn("fixture-endpoint",result.stdout)
+                self.assertNotIn("not-an-ip",result.stdout)
+
+    @unittest.skipUnless(sys.platform == "win32", "requires Windows OpenVR path fixture")
+    def test_check_setup_missing_registration_and_conflicting_actions(self):
+        local=self.local_setup_fixture()
+        (local/"openvr/openvrpaths.vrpath").unlink()
+        result=self.check_setup(local,"-PhoneAddress","192.0.2.33")
+        self.assertEqual(result.returncode,1,(result.stdout,result.stderr))
+        self.assertIn("openvr_registration: missing_or_invalid",result.stdout)
+        for action in ("-Stop","-ResolveUi","-OpenUi"):
+            with self.subTest(action=action):
+                result=self.check_setup(local,action)
+                self.assertNotEqual(result.returncode,0,(result.stdout,result.stderr))
+                self.assertNotIn("VRFUSION_STOP status=",result.stdout)
+        source=self.launcher.read_text(encoding="utf-8-sig")
+        self.assertLess(source.index("if ($CheckSetup) {"),source.index("$gate = [Threading.Mutex]::new"))
+
     def test_diagnostic_actual_start_gate_contention(self):
         # Hold only the exact isolated launcher gate, not a real session gate.
         holder = self.root / "gate-holder.ps1"
@@ -2120,6 +2251,8 @@ class WindowsStop(unittest.TestCase):
         self.addCleanup(self.imu.close)
         self.launcher.write_text(LAUNCHER.read_text(encoding='utf-8').replace('$statusAddress = $PhoneAddress', "$statusAddress = '127.0.0.1'").replace('$statusPort = 9552', f'$statusPort = {self.display.port}').replace('$imuDriverPort = 9555', f'$imuDriverPort = {self.imu.port}'), encoding='utf-8')
         shutil.copyfile(POWER_FENCE,self.root/POWER_FENCE.name)
+        for name in ("SteamVR_Render_Settings.cs","SteamVR_Render_Cap_Watchdog.ps1"):
+            shutil.copyfile(LAUNCHER.with_name(name),self.root/name)
         shutil.copyfile(LAUNCHER.with_name(self.bat.name), self.bat)
         # Production runtime API is tested independently. The launcher's
         # exact lifecycle uses this isolated fixture instead of live SteamVR.
@@ -2133,6 +2266,10 @@ function Initialize-VrfusionRenderCapApiType {
         if ((Test-Path -LiteralPath $adbArgs) -and ([IO.File]::ReadAllText($adbArgs).Contains('am start-foreground-service'))) { throw 'Phone started during managed precompile' }
         Add-Content -LiteralPath (Join-Path $PSScriptRoot 'render-warmup.history') -Value 'END'
     }
+}
+function Get-RenderCapPaths {
+    if (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'fixture-registration-unavailable')) { throw 'Fixture OpenVR registration unavailable.' }
+    return @{Config='fixture';Journal='fixture'}
 }
 function Prepare-VrfusionRenderCapLease { }
 function Start-VrfusionRenderCapLease([int]$Eye,[scriptblock]$Heartbeat,$ColdStartupClock=$null) {
@@ -3201,6 +3338,30 @@ function Open-RenderCapApi {
         self.assertFalse((self.root/"native.history").exists())
         self.assertIsNone(self.display.pc_token)
         self.assertTrue(any(command==b"PC_STOP" for command,_ in self.display.pc_lease_commands))
+
+    def test_missing_local_render_setup_stops_before_any_adb(self):
+        self.install_adb_fixture("usb")
+        (self.root/"SteamVR_Render_Cap.ps1").unlink()
+        launcher=self.start()
+        output=launcher.communicate(timeout=10)[0]
+        self.assertEqual(launcher.returncode,1,output)
+        self.assertIn("renderceilinghelpermissing","".join(output.split()))
+        self.assertFalse((self.root/"adb-args").exists(),"missing local setup still contacted ADB")
+        self.assertFalse((self.root/"encoder.history").exists())
+        self.assertFalse(self.display.pc_lease_commands)
+        self.assertFalse(self.imu.requests)
+
+    def test_invalid_local_runtime_registration_stops_before_any_adb(self):
+        self.install_adb_fixture("usb")
+        (self.root/"fixture-registration-unavailable").touch()
+        launcher=self.start()
+        output=launcher.communicate(timeout=10)[0]
+        self.assertEqual(launcher.returncode,1,output)
+        self.assertIn("FixtureOpenVRregistrationunavailable","".join(output.split()))
+        self.assertFalse((self.root/"adb-args").exists(),"missing local setup still contacted ADB")
+        self.assertFalse((self.root/"encoder.history").exists())
+        self.assertFalse(self.display.pc_lease_commands)
+        self.assertFalse(self.imu.requests)
 
     def test_cold_managed_precompile_precedes_phone_lease(self):
         self.install_adb_fixture("usb")

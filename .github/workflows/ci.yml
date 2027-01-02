@@ -83,6 +83,9 @@ jobs:
     - name: Test portable Windows launcher wrappers
       run: python -B tests/test_launcher_wrappers.py -v
 
+    - name: Test Windows driver build setup plan
+      run: python -B tests/test_build_driver.py -v
+
     - name: Test Windows render ceiling lease and watchdog with isolated fixtures
       shell: cmd
       run: |
@@ -101,6 +104,9 @@ jobs:
         python -B tests/test_android_settings_navigation.py || exit /b 1
         python -B tests/test_tracking_dispatch_feedback.py || exit /b 1
         python -B tests/test_adjustment_input_wiring.py || exit /b 1
+        python -B tests/test_playback_quick_control.py || exit /b 1
+        python -B tests/test_headset_tap_wiring.py || exit /b 1
+        python -B tests/test_display_reset_review.py || exit /b 1
         python -B tests/test_companion_activity_layout.py || exit /b 1
         python -B tests/test_codec_doctor_runtime_wiring.py || exit /b 1
         python -B tests/test_h2_transport_wiring.py || exit /b 1
@@ -247,6 +253,8 @@ jobs:
         "%RUNNER_TEMP%\pressure.exe" || exit /b 1
         cl /nologo /std:c++17 /EHsc /utf-8 /O2 /W4 /WX /UNDEBUG /Fo:"%RUNNER_TEMP%\gop-recovery.obj" /Fe:"%RUNNER_TEMP%\gop-recovery.exe" tools\native_nvenc\test_gop_recovery.cpp || exit /b 1
         "%RUNNER_TEMP%\gop-recovery.exe" || exit /b 1
+        cl /nologo /std:c++17 /EHsc /utf-8 /O2 /W4 /WX /UNDEBUG /DVRFUSION_TEST_METADATA_CONSUMER /Idriver_vrfusion/src /Itools/native_nvenc/third_party /Fo:"%RUNNER_TEMP%\metadata-wait.obj" /Fe:"%RUNNER_TEMP%\metadata-wait.exe" tools\native_nvenc\test_gpu_readback_wait.cpp /link /WX d3d11.lib dxgi.lib ws2_32.lib || exit /b 1
+        "%RUNNER_TEMP%\metadata-wait.exe" || exit /b 1
         cl /nologo /std:c++17 /EHsc /utf-8 /O2 /W4 /WX /UNDEBUG /Idriver_vrfusion/src /Itools/native_nvenc/third_party /Fo:"%RUNNER_TEMP%\pressure-native.obj" /Fe:"%RUNNER_TEMP%\pressure-native.exe" tools\native_nvenc\test_pressure_bitrate_native.cpp /link /WX d3d11.lib dxgi.lib ws2_32.lib || exit /b 1
         "%RUNNER_TEMP%\pressure-native.exe" || exit /b 1
         cl /nologo /W4 /WX /O2 /utf-8 /EHsc /std:c++17 /I"driver_vrfusion\src" /Fo"%RUNNER_TEMP%\test_system_menu_chord.obj" /Fe"%RUNNER_TEMP%\test_system_menu_chord.exe" "tests\test_system_menu_chord.cpp" || exit /b 1
@@ -385,6 +393,9 @@ jobs:
         python -B tests/test_android_settings_navigation.py
         python -B tests/test_tracking_dispatch_feedback.py
         python -B tests/test_adjustment_input_wiring.py
+        python -B tests/test_playback_quick_control.py
+        python -B tests/test_headset_tap_wiring.py
+        python -B tests/test_display_reset_review.py
         python -B tests/test_companion_activity_layout.py
         python -B tests/test_codec_doctor_runtime_wiring.py
         python -B tests/test_h2_transport_wiring.py
@@ -426,6 +437,8 @@ jobs:
         "$RUNNER_TEMP/pressure"
         g++ -std=c++17 -Wall -Wextra -Werror -pedantic tools/native_nvenc/test_gop_recovery.cpp -o "$RUNNER_TEMP/gop-recovery"
         "$RUNNER_TEMP/gop-recovery"
+        g++ -std=c++17 -Wall -Wextra -Werror -pedantic tools/native_nvenc/test_gpu_readback_wait.cpp -o "$RUNNER_TEMP/metadata-wait"
+        "$RUNNER_TEMP/metadata-wait"
         g++ -std=c++17 -Wall -Wextra -Werror -pedantic tools/native_nvenc/test_h264_qp_preview.cpp -o "$RUNNER_TEMP/vrfusion-h264-qp-preview-test"
         "$RUNNER_TEMP/vrfusion-h264-qp-preview-test"
         g++ -std=c++17 -Wall -Wextra -Werror -pedantic tools/native_nvenc/test_hdr10plus_metadata.cpp -o "$RUNNER_TEMP/vrfusion-hdr10plus-metadata-test"
@@ -670,6 +683,8 @@ jobs:
           app_src/com/vrfusion/tracker/DecoderSurfaceGeometry.java \
           app_src/com/vrfusion/tracker/StereoGeometry.java \
           app_src/com/vrfusion/tracker/AdjustmentInputSession.java \
+          app_src/com/vrfusion/tracker/HeadsetTapGesture.java \
+          app_src/com/vrfusion/tracker/DisplayResetReview.java \
           app_src/com/vrfusion/tracker/PeripheralShade.java \
           app_src/com/vrfusion/tracker/FocusChartSession.java \
           app_src/com/vrfusion/tracker/FullPanelAlignmentSession.java \
@@ -775,6 +790,8 @@ jobs:
         java -cp "$classes" com.vrfusion.tracker.DecoderSurfaceGeometryTest
         java -cp "$classes" com.vrfusion.tracker.StereoGeometryTest
         java -cp "$classes" com.vrfusion.tracker.AdjustmentInputSessionTest
+        java -cp "$classes" com.vrfusion.tracker.HeadsetTapGestureTest
+        java -cp "$classes" com.vrfusion.tracker.DisplayResetReviewTest
         java -cp "$classes" com.vrfusion.tracker.PeripheralShadeTest
         java -cp "$classes" com.vrfusion.tracker.FocusChartSessionTest
         java -cp "$classes" com.vrfusion.tracker.FullPanelAlignmentSessionTest

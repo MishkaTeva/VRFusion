@@ -19,6 +19,8 @@
 namespace {
 namespace n=vrfusion_diag::neck_fit;
 constexpr std::string_view kHeader="VRFUSION_NECK_FIT_V1";
+constexpr std::string_view kCompareHeader="VRFUSION_NECK_COMPARE_V1";
+constexpr std::string_view kCompare="--compare-fixed-offsets";
 constexpr std::string_view kConsent="--independent-marker-model";
 constexpr std::size_t kMaxLine=512, kMaxToken=48;
 constexpr std::size_t kMaxTotal=(n::kMaxSamples+1)*(kMaxLine+2);
@@ -26,21 +28,29 @@ constexpr double kUnitTolerance=0.001; // absolute squared-norm error
 
 namespace parse=vrfusion_diag::manual_input;
 using Read=parse::Read;
-Read readLine(std::istream& input,std::string& line,std::size_t& total){
-    return parse::read_line(input,line,total,kMaxLine,kMaxTotal);
+Read readLine(std::istream& input,std::string& line,std::size_t& total,bool compare){
+    return parse::read_line(input,line,total,kMaxLine,kMaxTotal+(compare?kMaxLine+2:0));
 }
 template<std::size_t N>
 bool split(std::string_view line,std::array<std::string_view,N>& fields){
     return parse::split_exact(line,fields,kMaxToken);
 }
 
-bool readSamples(std::istream& input,std::vector<n::Sample>& samples){
+struct Offsets { double saved=0.,draft=0.; };
+bool readSamples(std::istream& input,std::vector<n::Sample>& samples,Offsets* offsets){
     std::string line;line.reserve(kMaxLine);
     std::size_t total=0;
-    if(readLine(input,line,total)!=Read::Line||line!=kHeader)return false;
+    const bool compare=offsets!=nullptr;
+    if(readLine(input,line,total,compare)!=Read::Line||line!=(compare?kCompareHeader:kHeader))return false;
+    if(offsets){
+        std::array<std::string_view,3> fields{};
+        if(readLine(input,line,total,compare)!=Read::Line||!split(line,fields)||fields[0]!="OFFSETS_M"||
+           !parse::finite_decimal(fields[1],offsets->saved)||!parse::finite_decimal(fields[2],offsets->draft))
+            return false;
+    }
     uint64_t expectedEpoch=0,lastMicros=0;
     for(;;){
-        const auto read=readLine(input,line,total);
+        const auto read=readLine(input,line,total,compare);
         if(read==Read::End)return samples.size()>=n::kMinSamples;
         if(read!=Read::Line||samples.size()>=n::kMaxSamples)return false;
         std::array<std::string_view,12> fields{};
@@ -92,6 +102,24 @@ void report(const char* state,const n::Candidate* candidate=nullptr){
     }
     std::cout<<"}\n";
 }
+void reportComparison(const char* state,const n::FixedComparison* comparison=nullptr){
+    std::cout.imbue(std::locale::classic());
+    std::cout<<"{\"scope\":\"explicit_independent_marker_fixed_offsets\",\"status\":\""<<state
+             <<"\",\"provenance_verified\":false,\"calibration_applied\":false,\"offsets_refit\":false";
+    if(comparison){
+        const auto& a=comparison->saved;const auto& b=comparison->draft;
+        std::cout<<std::fixed<<std::setprecision(10)
+                 <<",\"saved_rms_residual_m\":"<<a.rmsResidualMetres
+                 <<",\"saved_max_residual_m\":"<<a.maxResidualMetres
+                 <<",\"saved_passes_model_limits\":"<<(a.passesModelLimits?"true":"false")
+                 <<",\"draft_rms_residual_m\":"<<b.rmsResidualMetres
+                 <<",\"draft_max_residual_m\":"<<b.maxResidualMetres
+                 <<",\"draft_passes_model_limits\":"<<(b.passesModelLimits?"true":"false")
+                 <<",\"draft_minus_saved_rms_m\":"<<b.rmsResidualMetres-a.rmsResidualMetres
+                 <<",\"draft_minus_saved_max_m\":"<<b.maxResidualMetres-a.maxResidualMetres;
+    }
+    std::cout<<"}\n";
+}
 void help(){
     std::cout<<"F2 local advisory model fit; no device, file search, calibration or save.\n"
              <<"Usage: neck_offset_cli --independent-marker-model < explicit-input.txt\n"
@@ -105,21 +133,46 @@ void help(){
              <<"maps HMD local to OpenVR world, squared norm within 0.001 of 1.\n"
              <<"One ASCII space between fields; LF/CRLF and EOF after final line.\n"
              <<"Use independently observed near-stationary torso and varied nod/turn.\n"
-             <<"Exit 0: accepted model candidate, 1: fit refused, 2: invalid input/usage.\n";
+             <<"Exit 0: accepted model candidate, 1: fit refused, 2: invalid input/usage.\n"
+             <<"Optional fixed-offset A/B comparison (no offset fit or recommendation):\n"
+             <<"neck_offset_cli --independent-marker-model --compare-fixed-offsets < explicit-input.txt\n"
+             <<"First line VRFUSION_NECK_COMPARE_V1, second line OFFSETS_M <saved> <draft>\n"
+             <<"(both in metres, 0..0.25), then the same independent marker rows.\n"
+             <<"Only an unknown stationary pivot is centered separately for each offset.\n"
+             <<"COMPARISON_READY (exit 0) reports RMS/max residuals and whether each\n"
+             <<"passes the 4/10 mm model limits; both may fail. Delta is draft minus saved.\n"
+             <<"Neither physical accuracy nor suitability for applying either is verified.\n";
 }
 }
 
 int main(int argc,char** argv){
+    const bool compare=argc==3&&std::string_view(argv[1])==kConsent&&std::string_view(argv[2])==kCompare;
     try{
         if(argc==2&&std::string_view(argv[1])=="--help"){help();return 0;}
-        if(argc!=2||std::string_view(argv[1])!=kConsent){report("INVALID_USAGE");return 2;}
+        if(!compare&&(argc!=2||std::string_view(argv[1])!=kConsent)){report("INVALID_USAGE");return 2;}
 #ifdef _WIN32
         // Text input mode can treat Ctrl-Z as EOF and hide trailing bytes.
         // Set only this process's stdin stream to binary for exact framing.
-        if(_setmode(_fileno(stdin),_O_BINARY)==-1){report("INVALID_INPUT");return 2;}
+        if(_setmode(_fileno(stdin),_O_BINARY)==-1){
+            if(compare)reportComparison("INVALID_INPUT");else report("INVALID_INPUT");
+            return 2;
+        }
 #endif
         std::vector<n::Sample> samples;samples.reserve(n::kMaxSamples);
-        if(!readSamples(std::cin,samples)){report("INVALID_INPUT");return 2;}
+        Offsets offsets{};
+        if(!readSamples(std::cin,samples,compare?&offsets:nullptr)){
+            if(compare)reportComparison("INVALID_INPUT");else report("INVALID_INPUT");
+            return 2;
+        }
+        if(compare){
+            const auto result=n::CompareFixedOffsets(samples.data(),samples.size(),offsets.saved,offsets.draft);
+            if(result.status==n::Status::Accepted&&result.comparison){
+                reportComparison("COMPARISON_READY",&*result.comparison);return 0;
+            }
+            if(result.status==n::Status::Accepted){reportComparison("INVALID_INPUT");return 2;}
+            reportComparison(status(result.status));
+            return result.status==n::Status::InvalidInput?2:1;
+        }
         const auto result=n::Fit(samples.data(),samples.size());
         if(result.status==n::Status::Accepted&&result.candidate){
             report(status(result.status),&*result.candidate);return 0;
@@ -127,5 +180,5 @@ int main(int argc,char** argv){
         if(result.status==n::Status::Accepted){report("INVALID_INPUT");return 2;}
         report(status(result.status));
         return result.status==n::Status::InvalidInput?2:1;
-    }catch(...){report("INVALID_INPUT");return 2;}
+    }catch(...){if(compare)reportComparison("INVALID_INPUT");else report("INVALID_INPUT");return 2;}
 }

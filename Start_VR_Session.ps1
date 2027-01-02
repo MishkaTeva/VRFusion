@@ -1,5 +1,6 @@
 param(
     [switch]$Stop,
+    [switch]$CheckSetup,
     [switch]$ResolveUi,
     [switch]$OpenUi,
     [string]$PhoneAddress = $env:VRFUSION_PHONE_IP,
@@ -26,6 +27,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+if ($CheckSetup -and ($Stop -or $ResolveUi -or $OpenUi)) { throw 'Choose -CheckSetup without -Stop, -ResolveUi or -OpenUi.' }
 $viewMenuRequested=$PSBoundParameters.ContainsKey('ViewMenuSlot')
 $companionRequested=$PSBoundParameters.ContainsKey('CompanionSerial')
 if($ExclusivePrimary -and (!$AdbSerial -or $AdbSerial -cnotmatch '\A[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}\z' -or
@@ -55,7 +57,7 @@ $uiDiagnosticNonce = [Environment]::GetEnvironmentVariable('VRFUSION_UI_DIAG_NON
 if ($null -ne $uiDiagnosticNonce) {
     Remove-Item -LiteralPath Env:VRFUSION_UI_DIAG_NONCE -ErrorAction Stop
 }
-if ($Stop -or $ResolveUi -or $OpenUi -or
+if ($Stop -or $ResolveUi -or $OpenUi -or $CheckSetup -or
         $uiDiagnosticNonce -cnotmatch '\A[0-9a-f]{32}\z' -or
         $uiDiagnosticNonce -ceq '00000000000000000000000000000000') {
     $uiDiagnosticNonce = $null
@@ -94,6 +96,121 @@ if (!(Test-CaptureClockRequest ([bool]$AudioCaptureClockEvidence) $AudioPlayback
     exit 1
 }
 
+# The saved profile is a small flat object. Reject ambiguous/unknown schema
+# before accessing fields; do not silently consume a future profile.
+function Read-StreamConfigText([string]$Text) {
+    if ($Text.Length -gt 65536) { throw 'Stream config too large.' }
+    $outer = [regex]::Match($Text, '\A[ \t\r\n]*\{(?<body>.*)\}[ \t\r\n]*\z', 'Singleline')
+    if (!$outer.Success) { throw 'Invalid stream config.' }
+    $body = $outer.Groups['body'].Value
+    $pos = 0
+    $seen = @{}
+    $ws = '[ \t\r\n]*'
+    $num = '-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?'
+    $codec = '"(?:h264|hevc|hevc10|hevc_hdr10|hevc_hlg|hevc_hdr10plus|hevc_dovi_p81)"'
+    $field = [regex]::new('\G'+$ws+'"(schema_version|codec|bitrate_mbps|fps)"'+$ws+':'+$ws+'('+ $num +'|'+ $codec +')'+$ws)
+    if ($body -notmatch '\A[ \t\r\n]*\z') {
+        while ($true) {
+            $m = $field.Match($body,$pos)
+            if (!$m.Success) { throw 'Invalid or unsupported stream config field.' }
+            $key=$m.Groups[1].Value; $value=$m.Groups[2].Value
+            if ($seen.ContainsKey($key)) { throw 'Duplicate stream config field.' }
+            $seen[$key]=$true
+            if (($key -ceq 'schema_version' -and $value -cne '1') -or
+                ($key -ceq 'codec' -and !$value.StartsWith('"')) -or
+                ($key -cne 'codec' -and $value.StartsWith('"'))) { throw 'Unsupported stream config schema or field.' }
+            $pos=$m.Index+$m.Length
+            if ($pos -eq $body.Length) { break }
+            if ($body[$pos] -ne ',') { throw 'Invalid stream config separator.' }
+            $pos++
+        }
+    }
+    return ($Text | ConvertFrom-Json -ErrorAction Stop)
+}
+
+function Test-StreamBitrateValue($Value) {
+    return ($Value -is [int] -or $Value -is [long]) -and ($Value -eq 0 -or ($Value -ge 5 -and $Value -le 150))
+}
+
+function Test-L4Request([string]$Mode,[double]$SourceRate,[bool]$OtherPreview) {
+    return $Mode -ceq 'hevc_hdr10' -and $SourceRate -eq 120 -and !$OtherPreview
+}
+
+function Test-SdrContrastRequest([int]$Strength,[string]$Mode,[double]$Fps,[int]$Bitrate,[int]$SourceRate,[bool]$FrameMarker) {
+    return ($Strength -ge 1 -and $Strength -le 40 -and $Mode -cin @('h264','hevc') -and
+        $Fps -ge 1 -and $Fps -le 60 -and $Bitrate -ge 5 -and $Bitrate -le 150 -and
+        $SourceRate -eq 120 -and !$FrameMarker)
+}
+
+function Confirm-IPv4([string]$Address) {
+    $parsed = $null
+    if ($Address -cnotmatch '^(?:0|[1-9][0-9]{0,2})(?:\.(?:0|[1-9][0-9]{0,2})){3}$' -or
+        ![Net.IPAddress]::TryParse($Address, [ref]$parsed) -or
+        [Net.IPAddress]::IsLoopback($parsed) -or $parsed.Equals([Net.IPAddress]::Any)) {
+        throw "Expected a non-loopback IPv4 address, got '$Address'."
+    }
+    $octets=$parsed.GetAddressBytes()
+    if ($octets[0] -eq 0 -or $octets[0] -ge 224) { throw "Expected a unicast IPv4 address, got '$Address'." }
+    return $parsed.ToString()
+}
+
+# Static request constraints are the same in CheckSetup and real Start.
+# No live capability, route or device query is implied by passing these.
+function Get-LocalSessionRequestError([string]$Mode,$Config,[bool]$ConfigFailed,$Overrides) {
+    if ($PhoneAddress) {
+        try { $null=Confirm-IPv4 $PhoneAddress } catch { return 'Phone address must be a non-loopback unicast IPv4 address.' }
+    }
+    if ($PcAddress) {
+        try { $null=Confirm-IPv4 $PcAddress } catch { return 'PC address must be a non-loopback unicast IPv4 address.' }
+    }
+    if ($ExperimentalHdrPip) {
+        $source=if ($Overrides.ContainsKey('SourceFps')) { $SourceFps } else { 120 }
+        if (!$isWindowsHost -or !(Test-L4Request $Mode $source $false)) {
+            return 'Experimental HDR PiP requires the verified native HEVC base HDR10 sender and 120-FPS source. No stream started.'
+        }
+    }
+    if ($ExperimentalSdrContrastPercent -gt 0 -or $ExperimentalCenterQp) {
+        $contrastMode=if ($Mode) { $Mode } else { 'h264' }
+        $contrastFps=if ($Overrides.ContainsKey('OutputFps')) { $OutputFps } elseif ($Config) { $Config.fps } else { 120.0 }
+        $contrastBitrate=if ($Overrides.ContainsKey('BitrateMbps')) { $BitrateMbps } elseif ($Config) { $Config.bitrate_mbps } else { 20 }
+        $contrastSource=if ($Overrides.ContainsKey('SourceFps')) { $SourceFps } else { 120 }
+        if ($ConfigFailed -or ($ExperimentalCenterQp -and $contrastMode -cne 'h264') -or !(Test-SdrContrastRequest $(if($ExperimentalCenterQp){1}else{$ExperimentalSdrContrastPercent}) $contrastMode $contrastFps $contrastBitrate $contrastSource ([bool]$ExperimentalFrameMarker))) {
+            return 'Experimental native quality requires SDR H264/HEVC (center QP: H264 only), 1-60 FPS, 5-150 Mbps CBR and native 120-FPS source. No stream started.'
+        }
+    }
+    if ($Mode -eq 'hevc_dovi_p81') {
+        if ($ExperimentalFrameMarker -or ($Overrides.ContainsKey('SourceFps') -and $SourceFps -ne 120)) {
+            return 'Dolby Vision P8.1 requires the native 120-FPS GPU source with no frame marker.'
+        }
+        $bitrate=20
+        if ($Config -and (Test-StreamBitrateValue $Config.bitrate_mbps)) { $bitrate=[int]$Config.bitrate_mbps }
+        if ($Overrides.ContainsKey('BitrateMbps')) { $bitrate=$BitrateMbps }
+        if ($bitrate -lt 5 -or $bitrate -gt 150) {
+            return 'Dolby Vision P8.1 requires bounded 5-150 Mbps bitrate, not CQP. No stream started; saved profile unchanged.'
+        }
+    }
+    if ($AudioMicRenderEndpoint -and !$AudioMic) { return 'Phone microphone destination requires explicit microphone opt-in.' }
+    if ($AudioPlaybackEndpoint -and $AudioMicRenderEndpoint -and $AudioPlaybackEndpoint -eq $AudioMicRenderEndpoint) {
+        return 'Choose separate playback and microphone render endpoints to prevent audio feedback.'
+    }
+    foreach($endpoint in @($AudioPlaybackEndpoint,$AudioMicRenderEndpoint)) {
+        if ($endpoint -and ($endpoint.Length -gt 512 -or $endpoint -match '[\x00-\x1f]')) { return 'Invalid explicit audio endpoint ID.' }
+    }
+    return $null
+}
+
+function Read-SessionStreamConfig {
+    $config=$null; $failed=$false
+    $path=Join-Path $root 'vrfusion_stream_cfg.json'
+    if (Test-Path -LiteralPath $path -PathType Leaf) {
+        try {
+            if ((Get-Item -LiteralPath $path).Length -gt 65536) { throw 'Stream config too large.' }
+            $config=Read-StreamConfigText ([IO.File]::ReadAllText($path,[Text.UTF8Encoding]::new($false,$true)))
+        } catch { $failed=$true }
+    }
+    return @{Config=$config;ReadFailed=$failed}
+}
+
 function Find-ReleaseExe([string]$Name) {
     # Prefer the source checkout build. A standalone release has only the root exe.
     return @((Join-Path $root "$Name/target/release/$Name.exe"), (Join-Path $root "$Name.exe")) |
@@ -119,6 +236,92 @@ function Open-ControlCenter([string]$Path) {
     }
 }
 
+$isWindowsHost = [Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT
+
+# Shared, path-only layer: neither a helper executable nor a device is
+# opened here. Normal Start still verifies live capabilities/ownership later.
+function Get-LocalSessionPrerequisites([string]$Mode) {
+    $checks=[Collections.Generic.List[object]]::new()
+    function Add-SetupCheck([string]$Name,[bool]$Present,[bool]$Required,[string]$Missing) {
+        [void]$checks.Add(@{Name=$Name;Present=$Present;Required=$Required;Missing=$Missing})
+    }
+    $renderModule=Join-Path $root 'SteamVR_Render_Cap.ps1'
+    $audioHelper=Join-Path $root 'tools/pc_audio/vrfusion_audio_bridge.exe'
+    $adb=Join-Path $root 'platform-tools/adb.exe'
+    $native=Join-Path $root 'tools/native_nvenc/vrfusion_gpu_consumer.exe'
+    $dovi=Join-Path $root 'tools/native_nvenc/vrfusion_dovi_live.dll'
+    $audio=[bool]($AudioPlaybackEndpoint -or $AudioMic)
+    $nativeOnly=($Mode -eq 'hevc_dovi_p81' -or $ExperimentalHdrPip)
+    $nativeRequired=($nativeOnly -or $ExperimentalCenterQp -or $ExperimentalSdrContrastPercent -gt 0)
+    $nativeMissing=if ($Mode -eq 'hevc_dovi_p81') { 'Experimental Dolby Vision P8.1 requires the verified native sender and sibling DLL. No stream started; saved profile unchanged.' }
+        elseif ($ExperimentalHdrPip) { 'Experimental HDR PiP requires the verified native HEVC base HDR10 sender and 120-FPS source. No stream started.' }
+        else { 'Experimental native quality helper unavailable. No fallback allowed.' }
+    $adbRequired=(!$DirectLan -and ($AdbSerial -or $audio -or !$PhoneAddress -or $ExperimentalHdrPip -or $companionRequested -or $ExclusivePrimary))
+    $ffmpeg=$null
+    if (!$nativeOnly) {
+        $ffmpeg=Join-Path $root 'ffmpeg.exe'
+        if (!(Test-Path -LiteralPath $ffmpeg -PathType Leaf)) {
+            $command=Get-Command 'ffmpeg.exe' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+            $ffmpeg=if ($command) { $command.Source } else { $null }
+        }
+    }
+    Add-SetupCheck 'ffmpeg_fallback' ([bool]$ffmpeg) (!$nativeOnly) 'FFmpeg with NVENC not found. Put ffmpeg.exe next to the launcher or on PATH.'
+    Add-SetupCheck 'native_consumer' ($isWindowsHost -and (Test-Path -LiteralPath $native -PathType Leaf)) $nativeRequired $nativeMissing
+    Add-SetupCheck 'dovi_dll' ($isWindowsHost -and (Test-Path -LiteralPath $dovi -PathType Leaf)) ($Mode -eq 'hevc_dovi_p81') $nativeMissing
+    Add-SetupCheck 'audio_helper' ($isWindowsHost -and (Test-Path -LiteralPath $audioHelper -PathType Leaf)) $audio 'Requested PC audio requires the native Windows audio helper; no audio capture started.'
+    Add-SetupCheck 'adb_helper' (!$DirectLan -and (Test-Path -LiteralPath $adb -PathType Leaf)) $adbRequired 'ADB executable missing. Connect a configured phone using platform-tools/adb.exe or select LAN-only for manual video/IMU.'
+    Add-SetupCheck 'frame_marker' (Test-Path -LiteralPath (Join-Path $root 'Video_Frame_Marker.cs') -PathType Leaf) ([bool]$ExperimentalFrameMarker) 'Experimental frame marker source is missing.'
+    Add-SetupCheck 'overlay' ([bool](Find-ReleaseExe 'vrfusion_overlay')) $viewMenuRequested 'View menu requires the matching VRFusion overlay executable.'
+    if ($isWindowsHost) {
+        Add-SetupCheck 'power_fence' (Test-Path -LiteralPath (Join-Path $root 'Session_Power_Fence.cs') -PathType Leaf) $true 'Windows session power fence source is missing.'
+        Add-SetupCheck 'render_cap' (Test-Path -LiteralPath $renderModule -PathType Leaf) $true 'SteamVR render ceiling helper missing; no uncapped stream started.'
+        Add-SetupCheck 'render_settings' (Test-Path -LiteralPath (Join-Path $root 'SteamVR_Render_Settings.cs') -PathType Leaf) $true 'SteamVR render ceiling settings adapter missing.'
+        Add-SetupCheck 'render_watchdog' (Test-Path -LiteralPath (Join-Path $root 'SteamVR_Render_Cap_Watchdog.ps1') -PathType Leaf) $true 'SteamVR render ceiling recovery watchdog missing.'
+    }
+    return @{Checks=$checks.ToArray();Ffmpeg=$ffmpeg;Adb=$adb;AudioHelper=$audioHelper;RenderModule=$renderModule}
+}
+
+# Explicit local-only setup check. It exits before session mutexes, device
+# discovery, native --capabilities, Add-Type, network or SteamVR startup.
+if ($CheckSetup) {
+    try {
+        $saved=Read-SessionStreamConfig
+        $earlyMode=if ($PSBoundParameters.ContainsKey('Codec')) { $Codec }
+            elseif ($saved.Config) { $saved.Config.codec } else { $null }
+        $mode=if ($earlyMode) { ([string]$earlyMode).ToLowerInvariant() } else { 'h264' }
+        $profile=if ($saved.ReadFailed) { 'invalid_defaults' } elseif ($saved.Config) { 'saved' } else { 'defaults' }
+        $setup=Get-LocalSessionPrerequisites $mode
+        $requestError=Get-LocalSessionRequestError $earlyMode $saved.Config $saved.ReadFailed $PSBoundParameters
+        $blocked=[bool]$requestError
+        Write-Output "VRFUSION_SETUP_V1 mode=$mode profile=$profile"
+        if ($requestError) { Write-Output '  request: invalid'; Write-Output "    $requestError" }
+        else { Write-Output '  request: local_constraints_ok' }
+        foreach($check in $setup.Checks) {
+            $state=if ($check.Present) { 'present' } elseif ($check.Required) { $blocked=$true; 'missing' } else { 'optional_or_not_requested' }
+            Write-Output "  $($check.Name): $state"
+            if ($check.Required -and !$check.Present) { Write-Output "    $($check.Missing)" }
+        }
+        if ($isWindowsHost) {
+            if (Test-Path -LiteralPath $setup.RenderModule -PathType Leaf) {
+                try {
+                    . $setup.RenderModule
+                    $null=Get-RenderCapPaths
+                    Write-Output '  openvr_registration: present'
+                } catch {
+                    $blocked=$true
+                    Write-Output '  openvr_registration: missing_or_invalid (open SteamVR once or repair its runtime/config registration)'
+                }
+            } else {
+                $blocked=$true
+                Write-Output '  openvr_registration: not_checked (render helper missing)'
+            }
+        }
+        Write-Output 'Local prerequisites only. Phone/ADB authorization, route, NVENC/decoder capabilities and the active VRFusion headset are unverified; no session started.'
+        if ($blocked) { Write-Output 'VRFUSION_SETUP status=blocked'; exit 1 }
+        Write-Output 'VRFUSION_SETUP status=local_ready'; exit 0
+    } catch { Write-Error $_ -ErrorAction Continue; exit 1 }
+}
+
 # UI-only modes never acquire the session lock, start SteamVR, or touch ADB.
 if ($ResolveUi -or $OpenUi) {
     if ($Stop -or ($ResolveUi -and $OpenUi)) {
@@ -134,7 +337,6 @@ if ($ResolveUi -or $OpenUi) {
     } catch { Write-Error $_ -ErrorAction Continue; exit 1 }
 }
 
-$isWindowsHost = [Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT
 $keyPath = [IO.Path]::GetFullPath($root)
 if ($isWindowsHost) { $keyPath = $keyPath.ToUpperInvariant() }
 $hash = [Security.Cryptography.SHA256]::Create()
@@ -775,42 +977,6 @@ function Wait-Session([int]$Milliseconds) {
     }
 }
 
-# The saved profile is a small flat object. Reject ambiguous/unknown schema
-# before accessing fields; do not silently consume a future profile.
-function Read-StreamConfigText([string]$Text) {
-    if ($Text.Length -gt 65536) { throw 'Stream config too large.' }
-    $outer = [regex]::Match($Text, '\A[ \t\r\n]*\{(?<body>.*)\}[ \t\r\n]*\z', 'Singleline')
-    if (!$outer.Success) { throw 'Invalid stream config.' }
-    $body = $outer.Groups['body'].Value
-    $pos = 0
-    $seen = @{}
-    $ws = '[ \t\r\n]*'
-    $num = '-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?'
-    $codec = '"(?:h264|hevc|hevc10|hevc_hdr10|hevc_hlg|hevc_hdr10plus|hevc_dovi_p81)"'
-    $field = [regex]::new('\G'+$ws+'"(schema_version|codec|bitrate_mbps|fps)"'+$ws+':'+$ws+'('+ $num +'|'+ $codec +')'+$ws)
-    if ($body -notmatch '\A[ \t\r\n]*\z') {
-        while ($true) {
-            $m = $field.Match($body,$pos)
-            if (!$m.Success) { throw 'Invalid or unsupported stream config field.' }
-            $key=$m.Groups[1].Value; $value=$m.Groups[2].Value
-            if ($seen.ContainsKey($key)) { throw 'Duplicate stream config field.' }
-            $seen[$key]=$true
-            if (($key -ceq 'schema_version' -and $value -cne '1') -or
-                ($key -ceq 'codec' -and !$value.StartsWith('"')) -or
-                ($key -cne 'codec' -and $value.StartsWith('"'))) { throw 'Unsupported stream config schema or field.' }
-            $pos=$m.Index+$m.Length
-            if ($pos -eq $body.Length) { break }
-            if ($body[$pos] -ne ',') { throw 'Invalid stream config separator.' }
-            $pos++
-        }
-    }
-    return ($Text | ConvertFrom-Json -ErrorAction Stop)
-}
-
-function Test-StreamBitrateValue($Value) {
-    return ($Value -is [int] -or $Value -is [long]) -and ($Value -eq 0 -or ($Value -ge 5 -and $Value -le 150))
-}
-
 function Get-DirectLanRouteSource([string]$Address) {
     # This is local OS source selection only; UDP Connect sends no datagram.
     $route=[Net.Sockets.UdpClient]::new()
@@ -818,18 +984,6 @@ function Get-DirectLanRouteSource([string]$Address) {
         $route.Connect($Address,9550)
         return (Confirm-IPv4 ($route.Client.LocalEndPoint.Address.ToString()))
     } finally { $route.Close() }
-}
-
-function Confirm-IPv4([string]$Address) {
-    $parsed = $null
-    if ($Address -cnotmatch '^(?:0|[1-9][0-9]{0,2})(?:\.(?:0|[1-9][0-9]{0,2})){3}$' -or
-        ![Net.IPAddress]::TryParse($Address, [ref]$parsed) -or
-        [Net.IPAddress]::IsLoopback($parsed) -or $parsed.Equals([Net.IPAddress]::Any)) {
-        throw "Expected a non-loopback IPv4 address, got '$Address'."
-    }
-    $octets=$parsed.GetAddressBytes()
-    if ($octets[0] -eq 0 -or $octets[0] -ge 224) { throw "Expected a unicast IPv4 address, got '$Address'." }
-    return $parsed.ToString()
 }
 
 function Get-AdbWifiAddress([string[]]$Lines) {
@@ -1490,10 +1644,6 @@ function Test-NativeStreamMode([string]$RequestedMode, [double]$SourceRate, [dou
         ($OutputRate -le $SourceRate) -and ($OutputRate -le $actual)
 }
 
-function Test-L4Request([string]$Mode,[double]$SourceRate,[bool]$OtherPreview) {
-    return $Mode -ceq 'hevc_hdr10' -and $SourceRate -eq 120 -and !$OtherPreview
-}
-
 function Test-NativeL4Helper([string]$Path) {
     try {
         $cap = Invoke-SessionAdb $Path @('--native-l4-capabilities') -TimeoutMs 5000 -Quiet
@@ -1645,12 +1795,6 @@ function Test-NativeH264Helper([string]$Path) {
         $lines = @($cap.Lines | Where-Object { $_ -ne '' })
         return ($lines.Count -eq 1) -and ($lines[0] -ceq 'GPU_NATIVE_CAPS:H264=1;HEVC=1')
     } catch [System.OperationCanceledException] { throw } catch { return $false }
-}
-
-function Test-SdrContrastRequest([int]$Strength,[string]$Mode,[double]$Fps,[int]$Bitrate,[int]$SourceRate,[bool]$FrameMarker) {
-    return ($Strength -ge 1 -and $Strength -le 40 -and $Mode -cin @('h264','hevc') -and
-        $Fps -ge 1 -and $Fps -le 60 -and $Bitrate -ge 5 -and $Bitrate -le 150 -and
-        $SourceRate -eq 120 -and !$FrameMarker)
 }
 
 function Test-NativeCenterQpHelper([string]$Path) {
@@ -2284,43 +2428,27 @@ try {
     Assert-SessionPowerLifetime
 
     # Parse saved stream configuration once so preflight and launch agree.
-    $streamCfg = $null
-    $streamCfgReadFailed = $false
-    $cfgPath = Join-Path $root 'vrfusion_stream_cfg.json'
-    if (Test-Path -LiteralPath $cfgPath -PathType Leaf) {
-        try {
-            if ((Get-Item -LiteralPath $cfgPath).Length -gt 65536) { throw 'Stream config too large.' }
-            $streamCfg = Read-StreamConfigText ([IO.File]::ReadAllText($cfgPath, [Text.UTF8Encoding]::new($false,$true)))
-        }
-        catch { $streamCfgReadFailed = $true }
-    }
+    $savedStreamConfig=Read-SessionStreamConfig
+    $streamCfg=$savedStreamConfig.Config
+    $streamCfgReadFailed=$savedStreamConfig.ReadFailed
     # Recognize the reserved Dolby mode in both CLI and saved profiles.
     # Reject unsupported native sender configurations before ADB/SteamVR.
     $earlyMode = $Codec
     if (!$PSBoundParameters.ContainsKey('Codec') -and $streamCfg) {
         $earlyMode = $streamCfg.codec
     }
+    $requestError=Get-LocalSessionRequestError $earlyMode $streamCfg $streamCfgReadFailed $PSBoundParameters
+    if ($requestError) { throw $requestError }
     $isDoviRequested = ($earlyMode -eq 'hevc_dovi_p81')
     $doviHelper = Join-Path $root 'tools/native_nvenc/vrfusion_gpu_consumer.exe'
     $doviDll = Join-Path $root 'tools/native_nvenc/vrfusion_dovi_live.dll'
     if ($ExperimentalHdrPip) {
-        $l4Input=if ($PSBoundParameters.ContainsKey('SourceFps')) { $SourceFps } else { 120 }
-        if (!$isWindowsHost -or !(Test-L4Request $earlyMode $l4Input $false) -or
-            !(Test-Path -LiteralPath $doviHelper -PathType Leaf) -or !(Test-NativeL4Helper $doviHelper)) {
+        if (!(Test-Path -LiteralPath $doviHelper -PathType Leaf) -or !(Test-NativeL4Helper $doviHelper)) {
             throw 'Experimental HDR PiP requires the verified native HEVC base HDR10 sender and 120-FPS source. No stream started.'
         }
         if (Test-Cancelled) { break SessionBody }
     }
     if ($ExperimentalSdrContrastPercent -gt 0 -or $ExperimentalCenterQp) {
-        # The saved profile is read exactly once above. Invalid/missing
-        # settings do not implicitly enable or downgrade an experimental route.
-        $contrastMode=if ($earlyMode) { $earlyMode } else { 'h264' }
-        $contrastFps=if ($PSBoundParameters.ContainsKey('OutputFps')) { $OutputFps } elseif ($streamCfg) { $streamCfg.fps } else { 120.0 }
-        $contrastBitrate=if ($PSBoundParameters.ContainsKey('BitrateMbps')) { $BitrateMbps } elseif ($streamCfg) { $streamCfg.bitrate_mbps } else { 20 }
-        $contrastSource=if ($PSBoundParameters.ContainsKey('SourceFps')) { $SourceFps } else { 120 }
-        if ($streamCfgReadFailed -or ($ExperimentalCenterQp -and $contrastMode -cne "h264") -or !(Test-SdrContrastRequest $(if($ExperimentalCenterQp){1}else{$ExperimentalSdrContrastPercent}) $contrastMode $contrastFps $contrastBitrate $contrastSource ([bool]$ExperimentalFrameMarker))) {
-            throw 'Experimental native quality requires SDR H264/HEVC (center QP: H264 only), 1-60 FPS, 5-150 Mbps CBR and native 120-FPS source. No stream started.'
-        }
         if (!$isWindowsHost -or !(Test-Path -LiteralPath $doviHelper -PathType Leaf) -or ($ExperimentalCenterQp -and !(Test-NativeCenterQpHelper $doviHelper)) -or (!$ExperimentalCenterQp -and !(Test-NativeSdrContrastHelper $doviHelper))) {
             throw 'Experimental native quality helper unavailable. No fallback allowed.'
         }
@@ -2328,17 +2456,6 @@ try {
     }
     $nativeDoviSupported = $false
     if ($isDoviRequested) {
-        if ($ExperimentalFrameMarker -or ($PSBoundParameters.ContainsKey('SourceFps') -and $SourceFps -ne 120)) {
-            throw 'Dolby Vision P8.1 requires the native 120-FPS GPU source with no frame marker.'
-        }
-        $earlyBitrate = 20
-        if ($streamCfg -and (Test-StreamBitrateValue $streamCfg.bitrate_mbps)) {
-            $earlyBitrate = [int]$streamCfg.bitrate_mbps
-        }
-        if ($PSBoundParameters.ContainsKey('BitrateMbps')) { $earlyBitrate = $BitrateMbps }
-        if ($earlyBitrate -lt 5 -or $earlyBitrate -gt 150) {
-            throw 'Dolby Vision P8.1 requires bounded 5-150 Mbps bitrate, not CQP. No stream started; saved profile unchanged.'
-        }
         if ($isWindowsHost -and (Test-Path -LiteralPath $doviHelper -PathType Leaf) -and (Test-Path -LiteralPath $doviDll -PathType Leaf)) {
             $nativeDoviSupported = Test-NativeDoviHelper $doviHelper
         }
@@ -2348,24 +2465,21 @@ try {
     $audioRequested=[bool]($AudioPlaybackEndpoint -or $AudioMic)
     $audioCleanupRequested=$audioRequested
     $audioHelper=Join-Path $root 'tools/pc_audio/vrfusion_audio_bridge.exe'
-    if ($AudioMicRenderEndpoint -and !$AudioMic) { throw 'Phone microphone destination requires explicit microphone opt-in.' }
-    if ($AudioPlaybackEndpoint -and $AudioMicRenderEndpoint -and $AudioPlaybackEndpoint -eq $AudioMicRenderEndpoint) {
-        throw 'Choose separate playback and microphone render endpoints to prevent audio feedback.'
-    }
-    foreach($endpoint in @($AudioPlaybackEndpoint,$AudioMicRenderEndpoint)) {
-        if ($endpoint -and ($endpoint.Length -gt 512 -or $endpoint -match '[\x00-\x1f]')) { throw 'Invalid explicit audio endpoint ID.' }
-    }
-    if ($audioRequested -and (!$isWindowsHost -or !(Test-Path -LiteralPath $audioHelper -PathType Leaf))) {
-        throw 'Requested PC audio requires the native Windows audio helper; no audio capture started.'
-    }
-    $ffmpeg = $null
-    if (!$isDoviRequested -and !$ExperimentalHdrPip) {
-        $ffmpeg = Join-Path $root 'ffmpeg.exe'
-        if (!(Test-Path -LiteralPath $ffmpeg -PathType Leaf)) {
-            $ffmpegCommand = Get-Command 'ffmpeg.exe' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-            if (!$ffmpegCommand) { throw 'FFmpeg with NVENC not found. Put ffmpeg.exe next to the launcher or on PATH.' }
-            $ffmpeg = $ffmpegCommand.Source
+    $localMode=if ($earlyMode) { $earlyMode } else { 'h264' }
+    $setup=Get-LocalSessionPrerequisites $localMode
+    foreach($check in $setup.Checks) {
+        if ($check.Required -and !$check.Present) {
+            if ($check.Name -ceq 'adb_helper' -and $AdbSerial) { $script:uiDiagnosticCode=110 }
+            throw $check.Missing
         }
+    }
+    $ffmpeg=$setup.Ffmpeg
+    $audioHelper=$setup.AudioHelper
+    # Verify local runtime registration before even discovering/connecting
+    # ADB. This reads paths only; no recovery, OpenVR API or global writes.
+    if ($isWindowsHost) {
+        . $setup.RenderModule
+        $null=Get-RenderCapPaths
     }
     if ($ExperimentalFrameMarker -and !('VrfusionFrameMarker' -as [type])) {
         Add-Type -Path (Join-Path $root 'Video_Frame_Marker.cs')
@@ -2385,7 +2499,7 @@ try {
             throw 'LAN-only local route could not be verified. No ADB fallback or session start.'
         }
     }
-    $adb = Join-Path $root 'platform-tools/adb.exe'
+    $adb=$setup.Adb
     $hasAdb = !$DirectLan -and (Test-Path -LiteralPath $adb -PathType Leaf)
     $devices = if ($hasAdb) { @(Get-AdbDevices $adb) } else { @() }
     if (Test-Cancelled) { break SessionBody }
@@ -2474,9 +2588,6 @@ try {
         throw 'Requested phone audio requires the selected ADB PC tracking lease (USB or wireless ADB). No audio capture started.'
     }
     if ($isWindowsHost) {
-        $renderCapModule=Join-Path $root 'SteamVR_Render_Cap.ps1'
-        if (!(Test-Path -LiteralPath $renderCapModule -PathType Leaf)) { throw 'SteamVR render ceiling helper missing; no uncapped stream started.' }
-        . $renderCapModule
         Initialize-VrfusionRenderCapApiType
     }
     if (Test-Cancelled) { break SessionBody }

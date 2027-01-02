@@ -1,5 +1,6 @@
 #pragma once
 #include <d3d11.h>
+#include "gpu_readback_wait.h"
 #include <d3dcompiler.h>
 #include <wrl/client.h>
 #include <array>
@@ -7,6 +8,8 @@
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <thread>
+#include <utility>
 #pragma comment(lib,"d3dcompiler.lib")
 namespace vrfusion_native {
 // Statistics only: one deterministic sample per 12x12 source region. Units are
@@ -85,12 +88,15 @@ public:
    ctx->CSSetShaderResources(0,1,&noSrc);ctx->CSSetShader(nullptr,nullptr,0);
    ctx->CopyResource(staging.Get(),gpu.Get());
  }
- GpuHdr10PlusStats Readback(ID3D11DeviceContext*ctx){
-   D3D11_MAPPED_SUBRESOURCE m{};Check(ctx->Map(staging.Get(),0,D3D11_MAP_READ,0,&m),"HDR10+ compact stats Map");
-   GpuHdr10PlusStats out;const auto* v=static_cast<const uint32_t*>(m.pData);
-   std::memcpy(out.histogram.data(),v,bins*4);std::memcpy(out.maxScl.data(),v+bins,3*4);
-   out.sumMaxQ6=uint64_t(v[bins+3])|(uint64_t(v[bins+4])<<32);out.count=v[bins+5];
-   ctx->Unmap(staging.Get(),0);
+ template<class Current,class Wait>
+ GpuHdr10PlusStats Readback(ID3D11DeviceContext*ctx,Current&& current,Wait&& wait){
+   const auto out=metadata_readback::CopyStaging(ctx,staging.Get(),"HDR10+ compact stats Map",
+     std::forward<Current>(current),[](const void* data){
+       GpuHdr10PlusStats value;const auto* v=static_cast<const uint32_t*>(data);
+       std::memcpy(value.histogram.data(),v,bins*4);std::memcpy(value.maxScl.data(),v+bins,3*4);
+       value.sumMaxQ6=uint64_t(v[bins+3])|(uint64_t(v[bins+4])<<32);value.count=v[bins+5];
+       return value;
+     },std::forward<Wait>(wait),metadata_readback::Clock::now);
    uint64_t count=0,sum=0;for(unsigned i=0;i<bins;++i){count+=out.histogram[i];sum+=uint64_t(out.histogram[i])*i;}
    if(out.count!=uint64_t(width/stride)*(height/stride)||count!=out.count||
       out.sumMaxQ6>count*2030*64 || out.sumMaxQ6+count*32<sum*64 || out.sumMaxQ6>sum*64+count*32 ||
@@ -98,9 +104,12 @@ public:
        throw std::runtime_error("HDR10+ invalid GPU stats (no metadata emitted)");
    return out;
  }
+ // Standalone statistics fixture has no producer lease. Submit its copy
+ // explicitly before nonblocking Map; the live consumer already Flushes
+ // the same immediate context with its conversion work.
  GpuHdr10PlusStats Analyze(ID3D11DeviceContext*ctx,ID3D11ShaderResourceView*src,uint64_t seq){
-   Dispatch(ctx,src,seq);
-   return Readback(ctx);
+   Dispatch(ctx,src,seq);ctx->Flush();
+   return Readback(ctx,[]{},[]{std::this_thread::sleep_for(std::chrono::milliseconds(1));});
  }
 };
 }

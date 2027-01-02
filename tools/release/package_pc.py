@@ -62,6 +62,11 @@ DRIVER_RESOURCES.update(
 )
 COMPATIBLE_PC_PAYLOAD = frozenset(BINARIES | ROOT_FILES | DRIVER_RESOURCES)
 MAX_PC_PAYLOAD_LIST_BYTES = 16 * 1024
+MAX_STAGE_MANIFEST_BYTES = 64 * 1024
+# Exact installed Android UpdateChecker.MAX_APK_BYTES contract. A locally
+# valid/signed APK outside this inclusive update budget is not deployable by
+# the existing updater; reject it before running the SDK verification tools.
+MAX_APK_BYTES = 100 * 1024 * 1024
 ANDROID = "{http://schemas.android.com/apk/res/android}"
 REPARSE = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
 # Keep these inclusive byte budgets in sync with the Rust downloader and
@@ -334,8 +339,8 @@ class ArtifactReader:
         self.manifest_path = manifest_path.resolve(strict=True)
         # Parse one bounded manifest snapshot before opening any staged binary.
         with self.manifest_path.open("rb") as stream:
-            manifest_bytes = stream.read(64 * 1024 + 1)
-        if len(manifest_bytes) > 64 * 1024:
+            manifest_bytes = stream.read(MAX_STAGE_MANIFEST_BYTES + 1)
+        if len(manifest_bytes) > MAX_STAGE_MANIFEST_BYTES:
             raise ValueError("stage manifest too large")
         raw = json.loads(manifest_bytes.decode("utf-8-sig"), object_pairs_hook=unique_pairs)
         if not isinstance(raw, dict) or set(raw) != {"artifacts"} or not isinstance(raw["artifacts"], list):
@@ -416,25 +421,39 @@ def artifact_bytes(manifest_path: Path) -> dict[str, bytes]:
         files[name] = bytes(data)
     return files
 
-def sha256_file(path: Path, *, pc_archive=False) -> str:
+def _file_sha256(path: Path, limit: int | None, size_error: str) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as stream:
-        if pc_archive and not 1 <= os.fstat(stream.fileno()).st_size <= MAX_PC_ARCHIVE_BYTES:
-            raise ValueError("PC ZIP exceeds updater size limit")
+        if limit is not None and not 1 <= os.fstat(stream.fileno()).st_size <= limit:
+            raise ValueError(size_error)
         total = 0
         while True:
-            length = min(1024 * 1024, MAX_PC_ARCHIVE_BYTES - total + 1) if pc_archive else 1024 * 1024
+            # Charge the actual bytes read, including at most one overflow
+            # sentinel, not just the size seen before the read.
+            length = min(PC_CHUNK_BYTES, limit - total + 1) if limit is not None else PC_CHUNK_BYTES
             chunk = stream.read(length)
             if not chunk:
                 break
             total += len(chunk)
-            if pc_archive and total > MAX_PC_ARCHIVE_BYTES:
-                raise ValueError("PC ZIP exceeds updater size limit")
+            if limit is not None and total > limit:
+                raise ValueError(size_error)
             digest.update(chunk)
-        if pc_archive and total == 0:
-            raise ValueError("PC ZIP exceeds updater size limit")
+        if limit is not None and total == 0:
+            raise ValueError(size_error)
     return digest.hexdigest()
 
+
+def sha256_file(path: Path, *, pc_archive=False) -> str:
+    return _file_sha256(path, MAX_PC_ARCHIVE_BYTES if pc_archive else None,
+                        "PC ZIP exceeds updater size limit")
+
+
+def bundle_reference_sha256(path: Path, suffix: str) -> str:
+    if suffix == ".apk":
+        return _file_sha256(path, MAX_APK_BYTES, "APK size outside Android updater limit")
+    if suffix == ".json":
+        return _file_sha256(path, MAX_STAGE_MANIFEST_BYTES, "stage manifest too large or empty")
+    raise ValueError("invalid bundle file/hash reference")
 
 def checked_reference(root: Path, entry: dict, expected_suffix: str) -> Path:
     if (not isinstance(entry.get("file"), str)
@@ -443,13 +462,14 @@ def checked_reference(root: Path, entry: dict, expected_suffix: str) -> Path:
             or not re.fullmatch(r"[0-9a-fA-F]{64}", entry["sha256"])):
         raise ValueError("invalid bundle file/hash reference")
     file = inside(root, entry["file"])
-    if sha256_file(file) != entry["sha256"].lower():
+    if bundle_reference_sha256(file, expected_suffix) != entry["sha256"].lower():
         raise ValueError("bundle artifact SHA-256 mismatch")
     return file
 
 
 def apk_metadata(badging: str, apk: Path) -> dict:
     """Parse actual SDK badging and ZIP ABI entries; no installation or extraction."""
+    require_apk_input(apk)
     package_lines = [line for line in badging.splitlines() if line.startswith("package:")]
     if len(package_lines) != 1:
         raise ValueError("missing/ambiguous APK package metadata")
@@ -486,7 +506,23 @@ class VerifierUnavailable(ValueError):
 
 
 class InvalidApk(ValueError):
-    """An available verifier rejected the APK or its required payload."""
+    """An invalid APK input or a verifier rejected its required payload."""
+
+
+def require_apk_input(apk: Path) -> None:
+    """Cheap local path/size check before each SDK phase, no SDK access.
+
+    This is not a filesystem lock. The bundle path additionally hashes
+    actual bounded bytes before and after the SDK inspection.
+    """
+    try:
+        info = apk.lstat()
+    except OSError as exc:
+        raise InvalidApk("APK input unavailable") from exc
+    if not stat.S_ISREG(info.st_mode) or getattr(info, "st_file_attributes", 0) & REPARSE:
+        raise InvalidApk("APK input unavailable")
+    if not 1 <= info.st_size <= MAX_APK_BYTES:
+        raise InvalidApk("APK size outside Android updater limit")
 
 
 def java_launcher() -> str:
@@ -562,6 +598,7 @@ def inspect_apk(apk: Path, sdk_root: Path, *, expected_signer_sha256: str | None
     """
     if expected_signer_sha256 is not None and not valid_signer_pin(expected_signer_sha256):
         raise ValueError("invalid APK signer SHA-256 pin")
+    require_apk_input(apk)
     try:
         sdk_root = sdk_root.resolve(strict=True)
         suffix = ".exe" if os.name == "nt" else ""
@@ -578,18 +615,24 @@ def inspect_apk(apk: Path, sdk_root: Path, *, expected_signer_sha256: str | None
     verify_args = [java,"-jar",str(signer),"verify"]
     if expected_signer_sha256 is not None:
         verify_args.append("--print-certs")
+    require_apk_input(apk)
     verify = run_verifier([*verify_args,str(apk)])
     if verify.returncode != 0:
         raise InvalidApk("APK signature verification failed")
     if expected_signer_sha256 is not None:
         require_signer_pin(verify.stdout, expected_signer_sha256)
+    require_apk_input(apk)
     badging = run_verifier([str(aapt),"dump","badging",str(apk)])
     if badging.returncode != 0:
         raise InvalidApk("APK SDK metadata read failed")
     try:
-        return apk_metadata(badging.stdout.decode("utf-8", errors="strict"), apk)
+        metadata = apk_metadata(badging.stdout.decode("utf-8", errors="strict"), apk)
+    except InvalidApk:
+        raise
     except (OSError, ValueError, UnicodeDecodeError, zipfile.BadZipFile) as exc:
         raise InvalidApk("APK metadata or payload invalid") from exc
+    require_apk_input(apk)
+    return metadata
 
 
 def verify_bundle(repo: Path, bundle_manifest: Path, inspect) -> dict:
@@ -658,11 +701,17 @@ def verify_bundle(repo: Path, bundle_manifest: Path, inspect) -> dict:
     # not just the unchanged manifest that names it. This detects ordinary
     # local edits during verification, not adversarial ABA or later edits.
     # Do not follow a manifest already known to differ from the original.
+    def reference_matches(path: Path, entry: dict, suffix: str) -> bool:
+        # Do not follow a newly linked/reparented reference on the second
+        # hash. Both hashes charge the same exact local byte budgets.
+        candidate = inside(bundle_manifest.parent, entry["file"])
+        return candidate == path and bundle_reference_sha256(candidate, suffix) == entry["sha256"].lower()
+
     require_unchanged_manifest()
-    if sha256_file(pc_path) != pc["sha256"].lower():
+    if not reference_matches(pc_path, pc, ".json"):
         raise ValueError("bundle changed during verification")
     artifact_metadata(pc_path)
-    if sha256_file(pc_path) != pc["sha256"].lower() or sha256_file(apk_path) != apk["sha256"].lower():
+    if not reference_matches(pc_path, pc, ".json") or not reference_matches(apk_path, apk, ".apk"):
         raise ValueError("bundle changed during verification")
     require_unchanged_manifest()
     return {"tag": raw["tag"], "pc_x64_count": pc_count, "apk": actual,
@@ -730,8 +779,8 @@ def verify_existing_pc_archive(repo: Path, stage_manifest: Path, archive: Path,
 
     def manifest_digest(path: Path) -> str:
         with path.open("rb") as stream:
-            data = stream.read(64 * 1024 + 1)
-        if len(data) > 64 * 1024:
+            data = stream.read(MAX_STAGE_MANIFEST_BYTES + 1)
+        if len(data) > MAX_STAGE_MANIFEST_BYTES:
             raise ValueError("stage manifest too large")
         return hashlib.sha256(data).hexdigest()
 

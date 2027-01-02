@@ -131,6 +131,55 @@ void floor_basis_preserves_lengths_and_height_under_pitch_roll_and_mirror() {
     }
 }
 
+void explicit_recenter_requires_current_measured_level_head() {
+    using namespace vrfusion;
+    KinectActiveRoute route{},replacement{};route.slot=replacement.slot=1;
+    route.epoch.fill('a');replacement.epoch.fill('b');
+    const float plane[4]={0,.8f,-.6f,1};
+    const auto basis=KinectFloorBasis::FromPlane(plane);
+    const FloorVec3 head{0,.4f,2.f},selected{0,.42f,2.1f};
+    KinectRecenterSample center;
+    const auto publish=[&](uint64_t time=1000,uint64_t floor=950,std::optional<uint64_t> tilt=3,
+                         std::optional<uint64_t> floorTilt=3,bool tracked=true,FloorVec3 raw={0,.4f,2.f},
+                         FloorVec3 smoothed={0,.42f,2.1f},bool seated=false) {
+        return center.Observe(route,7,tilt,seated,time,time,floor,floorTilt,basis,tracked,raw,smoothed);
+    };
+    assert(!center.Read(route,3,false,1000));
+    assert(publish());
+    const auto first=center.Read(route,3,false,1249);
+    assert(first&&near(*first,basis.Vector(selected,false).z));
+    assert(near(basis.Point(selected,true,*first,0).z,0));
+    assert(!center.Read(route,3,false,1250));
+    assert(!center.Read(route,3,false,999));
+    assert(!center.Read(replacement,3,false,1001));
+    assert(!center.Read(route,4,false,1001));
+    assert(!center.Read(route,std::nullopt,false,1001));
+    assert(!center.Read(route,3,true,1001));
+    assert(!publish(1001,950,3,3,false));
+    assert(!center.Read(route,3,false,1001));
+    const float nan=std::numeric_limits<float>::quiet_NaN(), inf=std::numeric_limits<float>::infinity();
+    for (const auto& bad : {FloorVec3{nan,0,2},FloorVec3{0,inf,2},FloorVec3{0,0,nan},FloorVec3{0,0,0},FloorVec3{0,0,100}}) {
+        assert(publish());assert(!publish(1001,950,3,3,true,bad,selected));
+        assert(!center.Read(route,3,false,1001));
+        assert(publish());assert(!publish(1001,950,3,3,true,head,bad));
+    }
+    assert(!publish(1001,950,4,3)); // stale floor after same-angle move
+    assert(!publish(1001,950,std::nullopt,std::nullopt));
+    assert(!publish(1001,1,3,3));
+    assert(!publish(1001,1002,3,3));
+    assert(!center.Observe(route,7,3,false,1001,1251,950,3,basis,true,head,selected));
+    assert(!center.Observe(route,7,3,false,1001,1000,950,3,basis,true,head,selected));
+    assert(!center.Observe(route,0,3,false,1001,1001,950,3,basis,true,head,selected));
+    assert(!center.Observe({},7,3,false,1001,1001,950,3,basis,true,head,selected));
+    assert(!center.Observe(route,7,3,false,1001,1001,950,3,{},true,head,selected));
+    assert(publish(1001,2,3,3,true,head,selected,true));
+    assert(center.Read(route,3,true,1001));
+    assert(!center.Read(route,3,true,1002)); // measured plane expired independently
+    assert(publish(1002,1002,4,4,true,head,selected,true));
+    assert(center.Read(route,4,true,1003));
+    center.Retire();assert(!center.Read(route,4,true,1003));
+}
+
 void center_depth_and_head_velocity_use_level_coordinates() {
     using namespace vrfusion;
     // +27° pitch and -27° pitch: centerZ must be leveled depth, not raw camera Z.
@@ -320,6 +369,7 @@ int main() {
     storage_must_cover_the_last_padded_depth_row();
     measured_side_tilt_is_not_camera_pitch();
     floor_basis_preserves_lengths_and_height_under_pitch_roll_and_mirror();
+    explicit_recenter_requires_current_measured_level_head();
     center_depth_and_head_velocity_use_level_coordinates();
     head_velocity_rejected_points_do_not_seed_next_derivative();
     radar_block_centers_are_symmetric();

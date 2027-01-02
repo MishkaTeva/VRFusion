@@ -11,6 +11,8 @@ import unittest
 ROOT=Path(__file__).resolve().parents[1]
 HEADER="VRFUSION_NECK_FIT_V1"
 CONSENT="--independent-marker-model"
+COMPARE_HEADER="VRFUSION_NECK_COMPARE_V1"
+COMPARE="--compare-fixed-offsets"
 
 
 def qmul(a,b):
@@ -51,6 +53,20 @@ def rows(offset=.09,count=9,world=False,sign=False,flat=False):
 
 def encode(data, ending="\n", terminated=True):
     return (ending.join([HEADER]+[" ".join(row) for row in data])+(ending if terminated else "")).encode("ascii")
+
+
+def encode_comparison(data,saved,draft,ending="\n",terminated=True):
+    return (ending.join([COMPARE_HEADER,f"OFFSETS_M {saved} {draft}"]+
+                         [" ".join(row) for row in data])+(ending if terminated else "")).encode("ascii")
+
+
+def model_residual(actual,offset,world=False):
+    predicted=rows(offset,count=len(actual),world=world)
+    differences=[[float(a[k])-float(p[k]) for k in (2,3,4)] for a,p in zip(actual,predicted)]
+    mean=[sum(v[k] for v in differences)/len(differences) for k in range(3)]
+    residual=[math.sqrt(sum((v[k]-mean[k])**2 for k in range(3))) for v in differences]
+    rms=math.sqrt(sum(x*x for x in residual)/len(residual))
+    return rms,max(residual),rms<=.004 and max(residual)<=.010
 
 
 class NeckOffsetCliTest(unittest.TestCase):
@@ -160,6 +176,85 @@ class NeckOffsetCliTest(unittest.TestCase):
         data[1][5]=str(float(data[1][5])+.04)
         self.refused(encode(data),"MOVING_TORSO",1)
         self.refused(encode(rows(.251)),"OUT_OF_RANGE",1)
+
+
+    def compare(self,data,status="COMPARISON_READY",exit_code=0):
+        result=subprocess.run([str(self.exe),CONSENT,COMPARE],input=data,capture_output=True,timeout=3)
+        self.assertEqual(result.returncode,exit_code)
+        self.assertEqual(result.stderr,b"")
+        report=json.loads(result.stdout)
+        self.assertEqual(report["scope"],"explicit_independent_marker_fixed_offsets")
+        self.assertEqual(report["status"],status)
+        for key in ("provenance_verified","calibration_applied","offsets_refit"):
+            self.assertIs(report[key],False)
+        keys={"scope","status","provenance_verified","calibration_applied","offsets_refit"}
+        if status=="COMPARISON_READY":
+            keys.update({"saved_rms_residual_m","saved_max_residual_m","saved_passes_model_limits",
+                         "draft_rms_residual_m","draft_max_residual_m","draft_passes_model_limits",
+                         "draft_minus_saved_rms_m","draft_minus_saved_max_m"})
+        self.assertEqual(set(report),keys)
+        return report
+
+    def test_compare_fixed_offsets_analytic_oracle(self):
+        for true_d,saved,draft in ((0,0,.09),(.019,.019,.02),(.02,.019,.02),(.021,.02,.021),
+                                    (.09,.18,.09),(.18,.18,.09),(.25,.25,0),(.09,.18,.25)):
+            for world in (False,True):
+                for count in (8,9,256):
+                    with self.subTest(true_d=true_d,saved=saved,draft=draft,world=world,count=count):
+                        samples=rows(true_d,count=count,world=world,sign=True)
+                        # Small deterministic error avoids trivial zero-only tests.
+                        samples[3][2]=str(float(samples[3][2])+.0002)
+                        r=self.compare(encode_comparison(samples,saved,draft,ending="\r\n" if world else "\n"))
+                        a=model_residual(samples,saved,world)
+                        b=model_residual(samples,draft,world)
+                        for label,expected in (("saved",a),("draft",b)):
+                            self.assertAlmostEqual(r[label+"_rms_residual_m"],expected[0],places=9)
+                            self.assertAlmostEqual(r[label+"_max_residual_m"],expected[1],places=9)
+                            self.assertIs(r[label+"_passes_model_limits"],expected[2])
+                        self.assertAlmostEqual(r["draft_minus_saved_rms_m"],b[0]-a[0],places=9)
+                        self.assertAlmostEqual(r["draft_minus_saved_max_m"],b[1]-a[1],places=9)
+
+    def test_compare_no_automatic_winner_and_dual_residual_limits(self):
+        same=self.compare(encode_comparison(rows(.09),.18,.18))
+        self.assertEqual(same["draft_minus_saved_rms_m"],0)
+        self.assertEqual(same["draft_minus_saved_max_m"],0)
+        self.assertIs(same["saved_passes_model_limits"],False)
+        self.assertIs(same["draft_passes_model_limits"],False)
+        data=rows(.09)
+        data[4][3]=str(float(data[4][3])+.012)
+        spike=self.compare(encode_comparison(data,.09,.09))
+        self.assertLess(spike["saved_rms_residual_m"],.004)
+        self.assertGreater(spike["saved_max_residual_m"],.010)
+        self.assertIs(spike["saved_passes_model_limits"],False)
+        self.assertIs(spike["draft_passes_model_limits"],False)
+
+    def test_compare_strict_whole_sweep_and_consent(self):
+        valid=encode_comparison(rows(),.09,.18)
+        for args in ((COMPARE,), (COMPARE,CONSENT), (CONSENT,COMPARE,"--apply")):
+            self.refused(valid,"INVALID_USAGE",args=args)
+        self.refused(valid)
+        for raw in (encode(rows()),valid[:-1],valid+b"\n",valid.replace(b"OFFSETS_M ",b"OFFSETS_M  "),
+                    valid.replace(b"OFFSETS_M ",b"OFFSET_M "),valid.replace(b".09",b"NaN",1),
+                    valid.replace(b"0.09",b"1e-9999",1),valid.replace(b"0.18",b"inf",1),
+                    valid.replace(b"OFFSETS_M 0.09 0.18",b"OFFSETS_M 0.09 0.18 0.2"),
+                    valid.replace(b"7 1000",b"7\x1a1000",1),encode_comparison(rows(count=7),.09,.18),
+                    encode_comparison(rows(count=257),.09,.18)):
+            self.compare(raw,"INVALID_INPUT",2)
+        for a,b in ((-.001,.09),(.09,.251)):
+            self.compare(encode_comparison(rows(),a,b),"OUT_OF_RANGE",1)
+        for index,bad in ((0,"8"),(1,"1000"),(8,"2"),(2,"NaN"),(5,"1001")):
+            data=rows();data[1][index]=bad
+            self.compare(encode_comparison(data,.09,.18),"INVALID_INPUT",2)
+        data=rows();data[1][5]=str(float(data[1][5])+.04)
+        self.compare(encode_comparison(data,.09,.18),"MOVING_TORSO",1)
+        self.compare(encode_comparison(rows(flat=True),.09,.18),"INSUFFICIENT_EXCITATION",1)
+        # One low-branch predictor is excited, high-branch is not. Full range
+        # of directions alone does not establish a useful comparable sweep.
+        data=rows(count=256,flat=True)
+        excited=rows(count=72)
+        for i,j in enumerate([1,2,3,6]*8):
+            data[-32+i]=data[-32+i][:2]+excited[j][2:]
+        self.compare(encode_comparison(data,.01,.09),"INSUFFICIENT_EXCITATION",1)
 
 
 class NeckOffsetDesktopTest(unittest.TestCase):

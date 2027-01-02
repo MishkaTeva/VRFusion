@@ -1,5 +1,6 @@
 #pragma once
 #include <d3d11.h>
+#include "gpu_readback_wait.h"
 #include <d3dcompiler.h>
 #include <wrl/client.h>
 #include <array>
@@ -7,6 +8,8 @@
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <thread>
+#include <utility>
 #pragma comment(lib,"d3dcompiler.lib")
 namespace vrfusion_native {
 // Sampled luminance proxy, not source HDR mastering metadata. All inputs are
@@ -72,9 +75,12 @@ public:
    ctx->CSSetShaderResources(0,1,&noSrc);ctx->CSSetShader(nullptr,nullptr,0);
    ctx->CopyResource(staging.Get(),gpu.Get());
  }
- Luma Readback(ID3D11DeviceContext*ctx){
-   D3D11_MAPPED_SUBRESOURCE m{};Check(ctx->Map(staging.Get(),0,D3D11_MAP_READ,0,&m),"DOVI 20-byte stats Map");
-   std::array<uint32_t,words> v{};std::memcpy(v.data(),m.pData,words*4);ctx->Unmap(staging.Get(),0);
+ template<class Current,class Wait>
+ Luma Readback(ID3D11DeviceContext*ctx,Current&& current,Wait&& wait){
+   const auto v=metadata_readback::CopyStaging(ctx,staging.Get(),"DOVI 20-byte stats Map",
+     std::forward<Current>(current),[](const void* data){
+       std::array<uint32_t,words> value{};std::memcpy(value.data(),data,words*4);return value;
+     },std::forward<Wait>(wait),metadata_readback::Clock::now);
    const unsigned expected=(width/stride)*(height/stride);
    if(v[4]!=expected||v[0]>peak||v[1]>peak)throw std::runtime_error("DOVI invalid GPU stats");
    const unsigned min=peak-v[0],max=v[1];const uint64_t sum=uint64_t(v[2])|(uint64_t(v[3])<<32);
@@ -85,9 +91,10 @@ public:
    if(meanNits>maxNits)meanNits=maxNits;
    return {minNits,maxNits,meanNits,expected};
  }
+ // Standalone statistics fixture owns its context, not a producer lease.
  Luma Analyze(ID3D11DeviceContext*ctx,ID3D11ShaderResourceView*src,uint64_t seq){
-   Dispatch(ctx,src,seq);
-   return Readback(ctx);
+   Dispatch(ctx,src,seq);ctx->Flush();
+   return Readback(ctx,[]{},[]{std::this_thread::sleep_for(std::chrono::milliseconds(1));});
  }
 };
 }

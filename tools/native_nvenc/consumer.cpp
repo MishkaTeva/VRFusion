@@ -725,6 +725,20 @@ struct Consumer{
   sceneRate.SetEpoch(scene,GetTickCount64()); // do not mix the two targets in a rate receipt
   std::cout<<"GPU_NATIVE_PRESSURE_V1 status=pending_idr epoch="<<scene<<" target="<<pressure->Target()<<"\n"<<std::flush;
  }
+ // Compact GPU metadata readback owns the same current source/consumer
+ // as encode. While a staging Map is busy, keep the claim heartbeat alive
+ // and observe cancellation/power instead of blocking inside Map. An epoch
+ // change alone still follows the existing finish-and-discard path.
+ template<class Analysis>
+ auto readCurrentMetadata(Analysis& analysis){
+  try{return analysis.Readback(ctx.Get(),[this]{guard(true);},[this]{pollWait.OneMs();});}
+  catch(...){
+   // The GPU may still read our keyed producer texture, or NVENC may have
+   // accepted it already (DOVI). Never recycle this generation after an
+   // uncertain readback, including Stop which bypasses the generic catch.
+   abandoned=true;throw;
+  }
+ }
  bool encode(SlotIn& sl){
   return encodeAndSend(sl,[this](const char* data,size_t n,LONG64 e,LONG64 qpc,vrfusion_native::pressure::WriteSample* sample){
    return send(data,n,e,qpc,sample);
@@ -744,7 +758,7 @@ struct Consumer{
   if(dynamicAnalysis)dynamicAnalysis->Dispatch(ctx.Get(),sl.sourceView.Get(),static_cast<uint64_t>(sl.seq));
   if(doviAnalysis)doviAnalysis->Dispatch(ctx.Get(),sl.sourceView.Get(),static_cast<uint64_t>(sl.seq));
   if(converter&&!l4Source){const auto mode=(a.hdr==L"hdr10"||a.hdr==L"hdr10plus"||a.hdr==L"dovi_p81")?vrfusion_native::HdrTransfer::PQ:(a.hdr==L"hlg"?vrfusion_native::HdrTransfer::HLG:vrfusion_native::HdrTransfer::SDR10);converter->Convert(ctx.Get(),sl.sourceView.Get(),sl.converted,mode);ctx->Flush();}
-  if(dynamicAnalysis){const auto measured=dynamicAnalysis->Readback(ctx.Get());const auto stats=vrfusion_native::hdr10plus::ReduceSampled(measured.histogram,measured.maxScl,measured.sumMaxQ6,measured.count,(kWidth/12)*(kHeight/12));dynamicPayload=vrfusion_native::hdr10plus::SerializeT35(stats);}
+  if(dynamicAnalysis){const auto measured=readCurrentMetadata(*dynamicAnalysis);const auto stats=vrfusion_native::hdr10plus::ReduceSampled(measured.histogram,measured.maxScl,measured.sumMaxQ6,measured.count,(kWidth/12)*(kHeight/12));dynamicPayload=vrfusion_native::hdr10plus::SerializeT35(stats);}
   if(sl.scaled){
    const auto evidence=checkScaleFrame(sl,vrfusion_native::downscale::ScaleStage::Dispatch);
    req(sl.scaled->Dispatch(ctx.Get(),scale->Input(),evidence),"downscale dispatch rejected");
@@ -787,7 +801,7 @@ struct Consumer{
   }
   if(l4Source){guard(true);req(currentEpoch()==auEpoch,"L4 frame retired before encode");}
   const auto code=api.nvEncEncodePicture(enc,&p);if(code!=NV_ENC_SUCCESS){check(code,"encode picture");}sl.inFlight=true;
-  if(doviAnalysis){try{const auto luma=doviAnalysis->Readback(ctx.Get());rpu=doviRpu->Generate(luma.minNits,luma.maxNits,luma.meanNits);if(rpu.stats.normalized)++doviNormalized;if(doviLoggedEpoch!=static_cast<uint64_t>(auEpoch)){doviLoggedEpoch=static_cast<uint64_t>(auEpoch);const auto& stt=rpu.stats;std::cout<<"GPU_NATIVE_DOVI_L1 epoch="<<auEpoch<<" measured="<<stt.measured_min<<","<<stt.measured_max<<","<<stt.measured_avg<<" encoded="<<stt.encoded_min<<","<<stt.encoded_max<<","<<stt.encoded_avg<<" normalized="<<stt.normalized<<" samples="<<luma.samples<<"\n"<<std::flush;}}catch(...){if(WaitForSingleObject(event,1000)==WAIT_OBJECT_0)sl.inFlight=false;else abandoned=true;throw;}}
+  if(doviAnalysis){try{const auto luma=readCurrentMetadata(*doviAnalysis);rpu=doviRpu->Generate(luma.minNits,luma.maxNits,luma.meanNits);if(rpu.stats.normalized)++doviNormalized;if(doviLoggedEpoch!=static_cast<uint64_t>(auEpoch)){doviLoggedEpoch=static_cast<uint64_t>(auEpoch);const auto& stt=rpu.stats;std::cout<<"GPU_NATIVE_DOVI_L1 epoch="<<auEpoch<<" measured="<<stt.measured_min<<","<<stt.measured_max<<","<<stt.measured_avg<<" encoded="<<stt.encoded_min<<","<<stt.encoded_max<<","<<stt.encoded_avg<<" normalized="<<stt.normalized<<" samples="<<luma.samples<<"\n"<<std::flush;}}catch(...){if(!abandoned){if(WaitForSingleObject(event,1000)==WAIT_OBJECT_0)sl.inFlight=false;else abandoned=true;}throw;}}
   const auto until=Clock::now()+std::chrono::seconds(1);bool stale=false;
   for(;;){checkPowerFence();DWORD r=WaitForSingleObject(event,5);checkPowerFence();if(r==WAIT_OBJECT_0)break;if(r!=WAIT_TIMEOUT||Clock::now()>=until){abandoned=true;throw std::runtime_error("NVENC completion timeout; abandon generation");}
    if(!alive(true)||currentEpoch()!=auEpoch||cancelled()||(a.seconds&&Clock::now()>=deadline))stale=true;

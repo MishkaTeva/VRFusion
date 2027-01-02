@@ -10,7 +10,7 @@ namespace vrfusion_fbt {
 // R2: Opt-in temporally aligned release velocity history (VRFUSION_IDEAS.md).
 //
 // Standalone pure C++17 header: zero heap, zero Win32/OpenVR/Kinect SDK deps.
-// NOTE: Not wired into driver_vrfusion.cpp; default is disabled (opt-in).
+// Wired into the optional controller release hold; default is disabled.
 // Window (200 ms, bounded 150..250 ms) and max fresh age (100 ms) are
 // hypotheses pending synthetic trajectory tests and real VR app checks.
 //
@@ -20,7 +20,8 @@ namespace vrfusion_fbt {
 //     maximum observed sample in the active window.
 //   - Invalid/inferred samples clear history; backward time within the same epoch
 //     retires it until a new epoch or explicit Reset. No stale velocity revival.
-//   - Never reads samples newer than the requested releaseTimestampMs.
+//   - Never reads future samples. Only the terminal coherent motion segment
+//     contributes; a measured stop is zero, not the preceding swing.
 
 struct VelVec3d {
     double x = 0.0;
@@ -42,6 +43,10 @@ public:
     static constexpr uint64_t kMaxWindowMs = 250;
     static constexpr uint64_t kMaxFreshAgeMs = 100;
     static constexpr double kMaxPlausibleSpeedMs = 12.0;
+    // Small dead zone and gap boundary are engineering hypotheses, not a
+    // calibrated promise for a particular Kinect/controller combination.
+    static constexpr double kStopSpeedMs = 0.08;
+    static constexpr uint64_t kMaxSegmentGapMs = 100;
 
     explicit ThrowVelocityHistory(uint64_t windowMs = kDefaultWindowMs) noexcept
         : windowMs_(std::clamp(windowMs, kMinWindowMs, kMaxWindowMs)) {}
@@ -107,33 +112,50 @@ public:
 
         double wSum = 0.0;
         VelVec3d vSum{};
-        uint64_t newestMs = 0;
-        bool foundAny = false;
+        uint64_t newerMs = 0;
+        VelVec3d newestVelocity{}, newerVelocity{};
         size_t used = 0;
 
-        for (size_t i = 0; i < count_; ++i) {
-            const Sample& s = samples_[i];
-            if (s.timestampMs > releaseTimestampMs) continue; // Never use future samples.
+        // Walk newest to oldest in ring order. A historical release can
+        // still use its own samples even after the ring receives a later
+        // stop or reversal. Do not truncate at a future sample.
+        for (size_t offset = 0; offset < count_; ++offset) {
+            const size_t index = (write_ + kCapacity - 1 - offset) % kCapacity;
+            const Sample& s = samples_[index];
+            if (s.timestampMs > releaseTimestampMs) continue;
             const uint64_t ageMs = releaseTimestampMs - s.timestampMs;
-            if (ageMs > windowMs_) continue;
+            if (ageMs > windowMs_) break;
+            const double speed = Norm(s.velocity);
+            if (!used) {
+                if (ageMs > kMaxFreshAgeMs) return out;
+                // A fresh measured stop explicitly overrides interpolation's
+                // residual velocity; returning invalid would leave it active.
+                if (speed <= kStopSpeedMs) return {{}, 1, true};
+                newestVelocity = s.velocity;
+            } else if (newerMs - s.timestampMs > kMaxSegmentGapMs ||
+                       speed <= kStopSpeedMs ||
+                       Dot(s.velocity, newerVelocity) < 0.0 ||
+                       Dot(s.velocity, newestVelocity) < 0.0) {
+                // Older motion across a stop, missing interval or opposed
+                // direction must not launch an object after the hand stops
+                // or reverses. Ordinary curved swings remain weighted.
+                break;
+            }
 
             // Linear recency decay strictly in (0, 1].
             const double w = 1.0 - (static_cast<double>(ageMs) / static_cast<double>(windowMs_ + 1));
-            if (w <= 0.0 || !std::isfinite(w)) continue;
+            if (w <= 0.0 || !std::isfinite(w)) break;
 
             vSum.x += s.velocity.x * w;
             vSum.y += s.velocity.y * w;
             vSum.z += s.velocity.z * w;
             wSum += w;
             ++used;
-            if (!foundAny || s.timestampMs > newestMs) {
-                newestMs = s.timestampMs;
-                foundAny = true;
-            }
+            newerMs = s.timestampMs;
+            newerVelocity = s.velocity;
         }
 
-        if (!foundAny || (releaseTimestampMs - newestMs) > kMaxFreshAgeMs ||
-            !std::isfinite(wSum) || wSum <= 0.0) {
+        if (!used || !std::isfinite(wSum) || wSum <= 0.0) {
             return out;
         }
 
@@ -160,6 +182,9 @@ private:
     }
     static double Norm(VelVec3d v) noexcept {
         return std::hypot(std::hypot(v.x, v.y), v.z);
+    }
+    static double Dot(VelVec3d a, VelVec3d b) noexcept {
+        return a.x*b.x + a.y*b.y + a.z*b.z;
     }
 
     void ClearSamples() noexcept {

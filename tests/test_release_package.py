@@ -231,6 +231,122 @@ class ReleasePackage(unittest.TestCase):
         inspect.assert_not_called()
         self.assertEqual(list(self.out.iterdir()),[])
 
+    def test_bundle_reference_byte_budgets_are_inclusive_before_inspection(self):
+        apk,actual,bundle,path=self.bundle_fixture()
+        path.write_text(json.dumps(bundle),encoding="utf-8")
+        apk_size,manifest_size=apk.stat().st_size,self.manifest.stat().st_size
+        exact={"MAX_APK_BYTES":apk_size,"MAX_STAGE_MANIFEST_BYTES":manifest_size}
+        before={p.name:p.read_bytes() for p in self.stage.iterdir() if p.is_file()}
+        with mock.patch.multiple(pc,**exact):
+            inspect=mock.Mock(return_value=actual)
+            result=pc.verify_bundle(self.repo,path,inspect)
+            self.assertEqual(result["apk"],actual)
+            self.assertEqual(result["pc_x64_count"],len(pc.BINARIES))
+            inspect.assert_called_once_with(apk.resolve())
+        # Valid hashes and synthetic valid APK metadata cannot make a release
+        # outside the deployed updater's byte budget acceptable.
+        for key,message in (("MAX_APK_BYTES","APK size outside Android updater limit"),
+                            ("MAX_STAGE_MANIFEST_BYTES","stage manifest too large")):
+            with self.subTest(cap=key),mock.patch.multiple(pc,**{**exact,key:exact[key]-1}):
+                inspect=mock.Mock(side_effect=AssertionError("invalid reference reached SDK"))
+                with mock.patch.object(pc,"artifact_metadata",wraps=pc.artifact_metadata) as artifacts:
+                    with self.assertRaisesRegex(ValueError,message):
+                        pc.verify_bundle(self.repo,path,inspect)
+                    if key=="MAX_STAGE_MANIFEST_BYTES":artifacts.assert_not_called()
+                inspect.assert_not_called()
+        self.assertEqual(before,{p.name:p.read_bytes() for p in self.stage.iterdir() if p.is_file()})
+        original=apk.read_bytes()
+        try:
+            apk.write_bytes(b"")
+            bundle["apk"]["sha256"]=hashlib.sha256(b"").hexdigest()
+            path.write_text(json.dumps(bundle),encoding="utf-8")
+            inspect=mock.Mock(return_value=actual)
+            with self.assertRaisesRegex(ValueError,"APK size outside Android updater limit"):
+                pc.verify_bundle(self.repo,path,inspect)
+            inspect.assert_not_called()
+        finally:
+            apk.write_bytes(original)
+        self.assertEqual(list(self.out.iterdir()),[])
+
+    def test_bundle_final_reference_hashes_reapply_same_byte_budgets(self):
+        apk,actual,bundle,path=self.bundle_fixture()
+        path.write_text(json.dumps(bundle),encoding="utf-8")
+        exact={"MAX_APK_BYTES":apk.stat().st_size,"MAX_STAGE_MANIFEST_BYTES":self.manifest.stat().st_size}
+        for candidate,error in ((apk,"APK size outside Android updater limit"),
+                                (self.manifest,"stage manifest too large")):
+            with self.subTest(reference=candidate.name),mock.patch.multiple(pc,**exact):
+                original=candidate.read_bytes()
+                def inspect(selected):
+                    self.assertEqual(selected,apk.resolve())
+                    with candidate.open("ab") as stream:stream.write(b" ")
+                    return actual
+                try:
+                    with mock.patch.object(pc,"artifact_metadata",wraps=pc.artifact_metadata) as artifacts:
+                        with self.assertRaisesRegex(ValueError,error):
+                            pc.verify_bundle(self.repo,path,inspect)
+                        self.assertEqual(artifacts.call_count,1 if candidate==self.manifest else 2)
+                    self.assertEqual(candidate.read_bytes(),original+b" ")
+                    self.assertEqual(list(self.out.iterdir()),[])
+                finally:
+                    candidate.write_bytes(original)
+
+    def test_bundle_reference_hashes_charge_actual_growth_and_empty_read(self):
+        # Small caps exercise an actual streamed growth boundary without
+        # creating multi-megabyte synthetic APKs or manifests.
+        for suffix,key,error in ((".apk","MAX_APK_BYTES","APK size outside Android updater limit"),
+                                 (".json","MAX_STAGE_MANIFEST_BYTES","stage manifest too large")):
+            with self.subTest(kind=suffix),mock.patch.object(pc,key,4):
+                for data,estimate,accepted,reads in (
+                    ([b"abcd",b""],1,True,[mock.call(5),mock.call(1)]),
+                    ([b"abcd",b"e"],1,False,[mock.call(5),mock.call(1)]),
+                    ([b"abcde"],1,False,[mock.call(5)]),
+                    ([b""],1,False,[mock.call(5)]),
+                    ([],0,False,[]),([],5,False,[])):
+                    stream=mock.MagicMock();stream.__enter__.return_value=stream;stream.read.side_effect=data
+                    with mock.patch.object(pc.Path,"open",return_value=stream), \
+                         mock.patch.object(pc.os,"fstat",return_value=mock.Mock(st_size=estimate)):
+                        if accepted:
+                            self.assertEqual(pc.bundle_reference_sha256(Path("fixture"+suffix),suffix),hashlib.sha256(b"abcd").hexdigest())
+                        else:
+                            with self.assertRaisesRegex(ValueError,error):
+                                pc.bundle_reference_sha256(Path("fixture"+suffix),suffix)
+                    self.assertEqual(stream.read.call_args_list,reads)
+        # Valid reference digests remain the exact generic hash bytes.
+        apk,_,_,_=self.bundle_fixture()
+        for ref in (apk,self.manifest):
+            self.assertEqual(pc.bundle_reference_sha256(ref,ref.suffix),pc.sha256_file(ref))
+
+    def test_inspect_apk_size_preflight_and_between_sdk_phases(self):
+        apk,actual,_,sdk,_,_,_,_,result,badging=self.signer_pin_fixture()
+        original=apk.read_bytes();size=len(original)
+        for candidate in (apk,self.stage/"missing.apk",self.stage):
+            with self.subTest(input=candidate.name),mock.patch.object(pc,"MAX_APK_BYTES",size-1), \
+                 mock.patch.object(pc,"run_verifier",side_effect=AssertionError("malformed APK accessed SDK")) as verify, \
+                 mock.patch.object(pc,"java_launcher",side_effect=AssertionError("malformed APK accessed Java")) as java:
+                with self.assertRaises(pc.InvalidApk):pc.inspect_apk(candidate,sdk)
+                verify.assert_not_called();java.assert_not_called()
+        with mock.patch.object(pc,"MAX_APK_BYTES",size),mock.patch.object(pc,"java_launcher",return_value="fixture-java"):
+            with mock.patch.object(pc,"run_verifier",side_effect=[result(0),result(0),result(0),result(0,badging)]) as run:
+                self.assertEqual(pc.inspect_apk(apk,sdk),actual)
+                self.assertEqual(run.call_count,4)
+            # Grow the file during the SDK version check, signature check,
+            # or badging. Do not follow up with another tool/ZIP read.
+            for grow_at in (1,2,3,4):
+                calls=[]
+                def verifier(args):
+                    calls.append(args)
+                    if len(calls)==grow_at:
+                        with apk.open("ab") as stream:stream.write(b"x")
+                    return result(0,badging if len(calls)==4 else b"")
+                try:
+                    with mock.patch.object(pc,"run_verifier",side_effect=verifier), \
+                         mock.patch.object(pc.zipfile,"ZipFile",wraps=pc.zipfile.ZipFile) as read_zip:
+                        with self.assertRaisesRegex(pc.InvalidApk,"APK size outside Android updater limit"):
+                            pc.inspect_apk(apk,sdk)
+                        self.assertEqual(len(calls),max(2,grow_at))
+                        read_zip.assert_not_called()
+                finally:apk.write_bytes(original)
+
     def test_verify_bundle_declared_and_actual_mismatches(self):
         apk,actual,original,bundle_path=self.bundle_fixture()
         for kind in ("apk_hash","pc_hash","pc_binary_hash","tag","schema","apk_path","package",
@@ -1193,6 +1309,16 @@ class ReleaseContracts(unittest.TestCase):
             self.assertTrue(pc.inside(ROOT, p).is_file())
         xml = ET.parse(ROOT / "app_src/AndroidManifest.xml").getroot()
         self.assertGreater(int(xml.get(pc.ANDROID + "versionCode")), 0)
+
+    def test_bundle_apk_limit_matches_deployed_android_update_contract(self):
+        source=(ROOT/"app_src/com/vrfusion/tracker/UpdateChecker.java").read_text(encoding="utf-8")
+        match=re.search(r"public\s+static\s+final\s+long\s+MAX_APK_BYTES\s*=\s*(\d+)L\s*\*\s*(\d+)L\s*\*\s*(\d+)L\s*;",source)
+        self.assertIsNotNone(match,"coordinate verifier and Android byte-budget migration")
+        factors=list(map(int,match.groups()))
+        self.assertEqual(pc.MAX_APK_BYTES,factors[0]*factors[1]*factors[2])
+        self.assertEqual(pc.MAX_APK_BYTES,100*1024*1024)
+        self.assertRegex(source,r"info\.apkSize\s*>\s*0\s*&&\s*info\.apkSize\s*<=\s*MAX_APK_BYTES")
+        self.assertEqual(pc.MAX_STAGE_MANIFEST_BYTES,64*1024)
 
     def test_strings_locale_parity(self):
         def names(file):

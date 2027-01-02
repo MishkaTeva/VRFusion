@@ -504,7 +504,8 @@ static void test_render_owner_admission(){
         CHECK(acquired==1&&released==1&&silent==(stopAt!=3));
         if(stopAt!=3){
             CHECK(q.empty()&&std::all_of(out.begin(),out.end(),[](uint8_t b){return b==0;}));
-            check_ledger(q,5,stopAt==2?4:0,0,stopAt==2?1:5,0);
+            // Tentatively copied PCM was never committed at final admission.
+            check_ledger(q,5,0,0,5,0);
         }else{
             CHECK(out[0]==0xab&&out[7]==0xab&&out[8]==0xcd&&out.back()==0xcd);
             check_ledger(q,5,4,0,0,1);
@@ -558,6 +559,104 @@ static void test_render_owner_admission(){
     try{(void)render_current_buffer(q,4,now,acquire,[&](bool s){release(s);throw std::runtime_error("native release failed");});}
     catch(const std::runtime_error&){threw=true;}
     CHECK(threw&&releases==before+1&&!silent&&q.empty());
+}
+static void test_render_final_age_admission(){
+    using Clock=std::chrono::steady_clock;using Ms=std::chrono::milliseconds;
+    const auto t=Clock::time_point{}+Ms(1000);
+    const auto all=[](const uint8_t* from,const uint8_t* to,uint8_t value){
+        return std::all_of(from,to,[&](uint8_t b){return b==value;});
+    };
+    unsigned scenarios=0;
+    // Reproduce expiry between copy and ReleaseBuffer, including a partial
+    // entry already consumed by a preceding native render. A stale copy
+    // never consumes fresh following PCM or records it as rendered.
+    for(bool partial:{false,true})for(unsigned finalMs:{79u,80u,81u}){
+        Queue q;q.push(Bytes((partial?3u:2u)*4,0x71),t);q.push(Bytes(3*4,0x42),t+Ms(2));
+        if(partial){std::array<uint8_t,4> old{};CHECK(q.read(old.data(),old.size())==old.size()&&old[0]==0x71);}
+        std::array<uint8_t,20> out{};out.fill(0x55);
+        unsigned observed=0,released=0;
+        bool late=finalMs>=80;
+        const auto now=[&]()->std::optional<Clock::time_point>{
+            if(observed==2){const auto ledger=q.frame_ledger();CHECK(ledger.depth==5&&ledger.consumed==(partial?1u:0u));}
+            return t+Ms(observed++<2?79:finalMs);
+        };
+        CHECK(render_current_buffer(q,4,now,[&](){return out.data();},[&](bool silent){
+            ++released;CHECK(silent==late&&all(out.data()+16,out.data()+20,0x55));
+            // No descriptor/ledger traversal between the last fresh owner
+            // observation and entering the native ReleaseBuffer callback.
+            if(!late)CHECK(q.pending_frames()==5&&q.frame_ledger().consumed==(partial?1u:0u));
+            if(late)CHECK(all(out.data(),out.data()+16,0));
+            else CHECK(all(out.data(),out.data()+8,0x71)&&all(out.data()+8,out.data()+16,0x42));
+        }));
+        CHECK(observed==3&&released==1);
+        auto ledger=q.frame_ledger();
+        CHECK(ledger.exact&&ledger.accepted==5u+(partial?1u:0u)&&ledger.expired==(late?2u:0u)&&
+            ledger.consumed==(partial?1u:0u)+(late?0u:4u)&&ledger.depth==(late?3u:1u)&&q.dropped==(late?1u:0u));
+        const auto again=[&]()->std::optional<Clock::time_point>{return t+Ms(finalMs);};
+        CHECK(render_current_buffer(q,4,again,[&](){return out.data();},[&](bool silent){
+            ++released;CHECK(!silent&&all(out.data(),out.data()+(late?12:4),0x42)&&
+                all(out.data()+(late?12:4),out.data()+16,0)&&all(out.data()+16,out.data()+20,0x55));
+        }));
+        ledger=q.frame_ledger();CHECK(released==2&&q.empty()&&ledger.exact&&ledger.accepted==ledger.consumed+ledger.expired);
+        ++scenarios;
+    }
+    // A copied interior entry with a regressed queued timestamp cannot hide
+    // stale data behind a fresh front; fail closed and release exactly once.
+    {
+        Queue q;q.push(Bytes(4,1),t+Ms(10));q.push(Bytes(4,2),t);
+        std::array<uint8_t,12> out{};out.fill(0x55);unsigned released=0;bool threw=false;
+        try{(void)render_current_buffer(q,2,[&]()->std::optional<Clock::time_point>{return t+Ms(79);},
+            [&](){return out.data();},[&](bool silent){++released;CHECK(silent&&all(out.data(),out.data()+8,0));});}
+        catch(const std::runtime_error& e){threw=std::string(e.what())=="audio render queue clock regressed";}
+        CHECK(threw&&released==1&&all(out.data()+8,out.data()+12,0x55)&&q.empty());
+        check_ledger(q,2,0,0,2,0);++scenarios;
+    }
+    // Do not leak old copied data if ownership is retired/regresses at final
+    // admission; the entire uncommitted reservation is cleared, not consumed.
+    {
+        Queue q;q.push(Bytes(8,3),t);std::array<uint8_t,8> out{};unsigned observed=0,released=0;
+        CHECK(!render_current_buffer(q,2,[&]()->std::optional<Clock::time_point>{return t+Ms(observed++<2?79:78);},
+            [&](){return out.data();},[&](bool silent){++released;CHECK(silent&&all(out.data(),out.data()+8,0));}));
+        CHECK(released==1&&q.empty());check_ledger(q,2,0,0,2,0);++scenarios;
+    }
+    // One-frame descriptors exercise the full bounded capacity, followed by
+    // variable-size writes/reads crossing both the PCM and descriptor rings.
+    // Verify exact bytes, inactive tail guards, ledger and zero allocations.
+    Queue q;std::array<uint8_t,stereo_frame_bytes*queue_frames+4> out{};
+    std::array<uint8_t,max_payload> pcm{};
+    unsigned released=0;
+    const auto now=[&]()->std::optional<Clock::time_point>{return t+Ms(79);};
+    allocation_probe::calls=0;allocation_probe::enabled=true;
+    for(size_t i=0;i<queue_frames;++i){const std::array<uint8_t,4> frame{uint8_t(i&255),uint8_t(i>>8),0x42,0x71};q.push_stereo(frame.data(),1,t);}
+    CHECK(q.pending_frames()==queue_frames);
+    out.fill(0x55);
+    CHECK(render_current_buffer(q,queue_frames,now,[&](){return out.data();},[&](bool silent){++released;CHECK(!silent); }));
+    for(size_t i=0;i<queue_frames;++i)CHECK(out[4*i]==uint8_t(i&255)&&out[4*i+1]==uint8_t(i>>8)&&out[4*i+2]==0x42&&out[4*i+3]==0x71);
+    CHECK(all(out.data()+queue_frames*4,out.data()+queue_frames*4+4,0x55)&&q.empty());
+    constexpr size_t cycles=3000;
+    size_t accepted=queue_frames;
+    for(size_t i=0;i<cycles;++i){
+        const size_t first=1+(i*137)%max_frames,second=1+(i*89)%max_frames;
+        const auto firstBytes=first*stereo_frame_bytes,secondBytes=second*stereo_frame_bytes;
+        for(size_t j=0;j<firstBytes;++j)pcm[j]=static_cast<uint8_t>((i*7+j)%251);
+        q.push_stereo(pcm.data(),first,t);
+        for(size_t j=0;j<secondBytes;++j)pcm[j]=static_cast<uint8_t>((i*11+j+3)%251);
+        q.push_stereo(pcm.data(),second,t+Ms(1));accepted+=first+second;
+        const size_t frames=first+second/2,bytes=frames*stereo_frame_bytes;
+        out.fill(0x55);
+        CHECK(render_current_buffer(q,frames,now,[&](){return out.data();},[&](bool silent){++released;CHECK(!silent);}));
+        for(size_t j=0;j<firstBytes;++j)CHECK(out[j]==static_cast<uint8_t>((i*7+j)%251));
+        CHECK(std::equal(pcm.data(),pcm.data()+bytes-firstBytes,out.data()+firstBytes)&&all(out.data()+bytes,out.data()+bytes+4,0x55));
+        const size_t remain=second-second/2;out.fill(0x55);
+        CHECK(render_current_buffer(q,remain+1,now,[&](){return out.data();},[&](bool silent){++released;CHECK(!silent);}));
+        CHECK(std::equal(pcm.data()+secondBytes-remain*4,pcm.data()+secondBytes,out.data())&&
+            all(out.data()+remain*4,out.data()+remain*4+4,0)&&all(out.data()+remain*4+4,out.data()+remain*4+8,0x55)&&q.empty());
+    }
+    allocation_probe::enabled=false;
+    CHECK(allocation_probe::calls==0&&released==1+2*cycles);
+    check_ledger(q,accepted,accepted,0,0,0);
+    std::cout<<"VRA1 render final-age admission: "<<scenarios<<" expiry/owner cases, "<<cycles
+        <<" ring cycles, full descriptor capacity, allocations="<<allocation_probe::calls<<" PASS\n";
 }
 static void test_capture_owner_admission(){
     using Clock=std::chrono::steady_clock;using Ms=std::chrono::milliseconds;
@@ -670,7 +769,7 @@ static void test_capture_owner_admission(){
 }
 int main(){
     if(!test_wire_completion())return 1;
-    test_render_owner_admission();test_capture_owner_admission();
+    test_render_owner_admission();test_render_final_age_admission();test_capture_owner_admission();
     test_status_freshness();test_local_queue_age();test_playback_first_byte_admission();
     test_frame_ledger();
     test_queue_model();

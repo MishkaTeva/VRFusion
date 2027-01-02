@@ -20,6 +20,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.IntConsumer;
 import java.util.function.IntSupplier;
 import android.content.Context;
+import android.content.DialogInterface;
 import android.content.Intent;
 import android.content.pm.ActivityInfo;
 import android.graphics.Color;
@@ -41,6 +42,7 @@ import android.view.SurfaceHolder;
 import android.view.SurfaceView;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.ViewTreeObserver;
 import android.view.WindowManager;
 import android.widget.Button;
 import android.widget.EditText;
@@ -177,6 +179,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     private ButtonAction startButtonAction;
     private Button centerBtn;
     private Button micBtn;
+    private Button playbackBtn;
+    private Object displayedPlaybackLocalRevision;
     private Button hudBtn;
     private Button flipBtn;
     private Button settingsBtn;
@@ -255,7 +259,10 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     }
     private Button camBtn = null;
     private boolean autoRecenterOnVideo = true;
-    private long lastTapTime = 0;
+    private final HeadsetTapGesture headsetTaps = new HeadsetTapGesture();
+    private Runnable headsetTapTimeout;
+    private boolean headsetTouchOwned, headsetTouchHandled;
+    private Object displayResetGeneration=new Object();
 
     // Anti-OLED Burn-in Protection (bounded +/-2 px orbit on static eye info boxes only)
     private boolean hudOrbitEnabled = true;
@@ -471,6 +478,12 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         });
 
         setContentView(root);
+        root.getViewTreeObserver().addOnGlobalFocusChangeListener((oldFocus,newFocus)->{
+            if(oldFocus!=newFocus)cancelHeadsetTap();
+        });
+        root.addOnLayoutChangeListener((v,l,t,r,b,ol,ot,or,ob)->{
+            if(l!=ol||t!=ot||r!=or||b!=ob)cancelHeadsetTap();
+        });
         root.requestFocus();
     }
 
@@ -727,17 +740,19 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         secondaryActions.setVisibility(View.GONE);
         centerBtn = createStyledButton(text(R.string.button_center), UI_CARD);
         micBtn = createStyledButton(text(R.string.button_mic), UI_CARD);
+        playbackBtn = createStyledButton(text(R.string.button_playback_unmuted), UI_CARD);
         hudBtn = createStyledButton(text(R.string.button_hud), UI_CARD);
         flipBtn = createStyledButton(text(R.string.button_flip), UI_CARD);
         settingsBtn = createStyledButton(text(R.string.button_lenses), UI_ACCENT);
         camBtn = createStyledButton(text(R.string.button_camera), UI_CARD);
-        for (Button button : new Button[] {centerBtn, micBtn, hudBtn, flipBtn, settingsBtn, camBtn}) {
+        for (Button button : new Button[] {centerBtn, micBtn, playbackBtn, hudBtn, flipBtn, settingsBtn, camBtn}) {
             button.setOnClickListener(this);
             addWeighted(primaryActions, button, 1f);
         }
         bar.addView(primaryActions);
         bar.addView(secondaryActions);
         updateCamButtonState();
+        refreshQuickPlayback();
         return bar;
     }
 
@@ -792,7 +807,9 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             controlViewport.setLayoutParams(params);
         }
         float systemFont = getResources().getConfiguration().fontScale;
-        boolean wantCompact = width < dp(620 * Math.max(1f, systemFont));
+        // Seven controls in wide mode; keep Mic and local playback next to
+        // each other in the compact four/three split.
+        boolean wantCompact = width < dp(720 * Math.max(1f, systemFont));
         if (compactActions != wantCompact && primaryActions != null && secondaryActions != null) {
             compactActions = wantCompact;
             for (Button button : new Button[] {flipBtn, settingsBtn, camBtn}) {
@@ -803,7 +820,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         }
         float font = Math.max(11f, Math.min(14f, 13f * uiScale));
         if (width < dp(560)) font = Math.min(font, 12f);
-        for (Button button : new Button[] {startBtn, centerBtn, micBtn, hudBtn, flipBtn, settingsBtn, camBtn, updateBtn})
+        for (Button button : new Button[] {startBtn, centerBtn, micBtn, playbackBtn, hudBtn, flipBtn, settingsBtn, camBtn, updateBtn})
             if (button != null && Math.abs(button.getTextSize() / getResources().getDisplayMetrics().scaledDensity - font) > .05f)
                 button.setTextSize(font);
     }
@@ -824,12 +841,47 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             micBtn.setContentDescription(title);
             colorButton(micBtn, uncertain ? 0xffad6540 : active ? UI_OK : UI_CARD);
         }
+        refreshQuickPlayback();
         if (flipBtn != null) {
             String title = text(VRFusionService.flipYaw180 ? R.string.ui_flip_active : R.string.ui_flip_standard);
             setTextIfChanged(flipBtn, title);
             flipBtn.setContentDescription(title);
             colorButton(flipBtn, VRFusionService.flipYaw180 ? UI_ACCENT : UI_CARD);
         }
+    }
+
+    private boolean quickPlaybackAllowed(){
+        return android.os.Looper.myLooper()==android.os.Looper.getMainLooper()
+                &&isAlive(this)&&videoResumed&&isHudVisible&&hasWindowFocus()
+                &&settingsDialog==null&&settingsPanel==null&&cameraDialog==null&&!UPDATES.busy()
+                &&playbackBtn!=null&&playbackBtn.isShown()&&playbackBtn.getGlobalVisibleRect(new android.graphics.Rect())
+                &&proximityInteractiveUnlocked();
+    }
+    private void refreshQuickPlayback(){
+        if(playbackBtn==null)return;
+        PlaybackMute.Snapshot mute=playbackMuteState();
+        final int label;
+        switch(mute.quickState()){
+            case LOCAL_MUTED:label=R.string.button_playback_local;break;
+            case REMOTE_MUTED:label=R.string.button_playback_remote;break;
+            case BOTH_MUTED:label=R.string.button_playback_both;break;
+            case ZERO_GAIN:label=R.string.button_playback_zero;break;
+            default:label=R.string.button_playback_unmuted;break;
+        }
+        setTextIfChanged(playbackBtn,text(label));
+        String accessible=text(mute.local?R.string.ui_playback_clear_local_mute:R.string.ui_playback_local_mute)
+                +". "+playbackMuteText(mute);
+        if(mute.gainPercent==0&&(mute.local||mute.remote))accessible+=" "+text(R.string.ui_playback_muted_gain);
+        if(!TextUtils.equals(playbackBtn.getContentDescription(),accessible))playbackBtn.setContentDescription(accessible);
+        displayedPlaybackLocalRevision=mute.localRevision;
+        boolean allowed=quickPlaybackAllowed();
+        if(playbackBtn.isEnabled()!=allowed)playbackBtn.setEnabled(allowed);
+        colorButton(playbackBtn,mute.muted()?UI_WARN:UI_CARD);
+    }
+    private void toggleQuickPlayback(){
+        if(!quickPlaybackAllowed())return;
+        if(!PLAYBACK_MUTE.toggleLocalIf(displayedPlaybackLocalRevision)){refreshQuickPlayback();return;}
+        notifyPlaybackMuteState();
     }
 
     boolean isMicGestureCurrent(){
@@ -869,6 +921,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
 
     @Override
     public void onClick(View v) {
+        cancelHeadsetTap();
         hudHideTime = SystemClock.elapsedRealtime() + 10000;
         if (v == startBtn) {
             toggleTrackingService();
@@ -877,6 +930,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             showCenteredNotice(text(R.string.view_recentered));
         } else if (v == micBtn) {
             toggleMicrophone();
+        } else if (v == playbackBtn) {
+            toggleQuickPlayback();
         } else if (v == hudBtn) {
             toggleHud();
         } else if (v == flipBtn) {
@@ -918,6 +973,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     }
 
     private void showCameraPicker() {
+        cancelHeadsetTap();
         if (isFinishing() || isDestroyed()) return;
         if (cameraDialog != null && cameraDialog.isShowing()) return;
         if (!hasCameraDestination()) {
@@ -1573,6 +1629,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     }
 
     private void setHudVisibility(boolean visible) {
+        cancelHeadsetTap(); // includes auto-hide and remote HUD changes
         wakeStillnessDimmer();
         clearVideoOutputNotice();
         isHudVisible = visible;
@@ -1587,51 +1644,118 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         }
     }
 
+    private boolean headsetTapAllowed(){
+        return Looper.myLooper()==Looper.getMainLooper()&&isAlive(this)&&videoResumed
+                &&hasWindowFocus()&&settingsDialog==null&&settingsPanel==null&&cameraDialog==null
+                &&!UPDATES.busy()&&proximityInteractiveUnlocked();
+    }
+
+    private boolean headsetControlHit(android.view.MotionEvent event){
+        if(controlViewport==null||!controlViewport.isShown())return false;
+        int[] loc=new int[2];controlViewport.getLocationOnScreen(loc);
+        float x=event.getRawX(),y=event.getRawY();
+        return x>=loc[0]&&x<=loc[0]+controlViewport.getWidth()
+                &&y>=loc[1]&&y<=loc[1]+controlViewport.getHeight();
+    }
+
+    private void removeHeadsetTapTimeout(){
+        if(headsetTapTimeout!=null&&uiHandler!=null)uiHandler.removeCallbacks(headsetTapTimeout);
+        headsetTapTimeout=null;
+    }
+
+    private void cancelHeadsetTap(){
+        headsetTaps.cancel();removeHeadsetTapTimeout();headsetTouchOwned=false;
+    }
+
+    private void scheduleHeadsetTap(){
+        removeHeadsetTapTimeout();
+        final HeadsetTapGesture.Ticket ticket=headsetTaps.pending();
+        if(ticket==null)return;
+        if(uiHandler==null){cancelHeadsetTap();return;}
+        headsetTapTimeout=new Runnable(){
+            @Override public void run(){
+                if(headsetTapTimeout!=this)return;
+                long now=SystemClock.uptimeMillis();
+                HeadsetTapGesture.Action action=headsetTaps.finish(ticket,now,headsetTapAllowed());
+                if(action==HeadsetTapGesture.Action.TOGGLE_HUD){headsetTapTimeout=null;toggleHud();return;}
+                if(headsetTaps.pending()==ticket){
+                    if(!uiHandler.postDelayed(this,ticket.remaining(now)))cancelHeadsetTap();
+                }else headsetTapTimeout=null;
+            }
+        };
+        if(!uiHandler.postDelayed(headsetTapTimeout,ticket.remaining(SystemClock.uptimeMillis())))cancelHeadsetTap();
+    }
+
     @Override
     public boolean dispatchTouchEvent(android.view.MotionEvent event) {
-        // Wake even when an existing child consumes the touch; preserve
-        // the Activity's original dispatch and double-tap handling.
+        // Wake even when a child consumes the touch. Do not steal its input.
         if(event.getAction()==android.view.MotionEvent.ACTION_DOWN)wakeStillnessDimmer();
-        return super.dispatchTouchEvent(event);
+        int action=event.getActionMasked();
+        if(action==android.view.MotionEvent.ACTION_DOWN){
+            headsetTouchOwned=false;
+            if(headsetControlHit(event))cancelHeadsetTap();
+        }
+        headsetTouchHandled=false;
+        boolean result=super.dispatchTouchEvent(event);
+        // A child (including a scroll or address editor) may consume a new
+        // sequence without ever calling Activity.onTouchEvent.
+        if(!headsetTouchHandled&&(action==android.view.MotionEvent.ACTION_DOWN
+                ||headsetTouchOwned||action==android.view.MotionEvent.ACTION_CANCEL))cancelHeadsetTap();
+        return result;
     }
 
     @Override
     public boolean onTouchEvent(android.view.MotionEvent event) {
         if (event.getAction() == android.view.MotionEvent.ACTION_DOWN) {
-            long now = SystemClock.elapsedRealtime();
             wakeStillnessDimmer();
-            if (now - lastTapTime < 350) {
-                manualRecenter();
-                showCenteredNotice(text(R.string.view_recentered));
-                lastTapTime = 0;
-                enableImmersiveMode();
-                return true;
+            if(!headsetTapAllowed()||headsetControlHit(event)||event.getPointerCount()!=1){
+                cancelHeadsetTap();return super.onTouchEvent(event);
             }
-            lastTapTime = now;
-
-            // If click landed on bottomBar, let the buttons handle it directly
-            if (controlViewport != null && controlViewport.getVisibility() == View.VISIBLE) {
-                int[] loc = new int[2];
-                controlViewport.getLocationOnScreen(loc);
-                float x = event.getRawX();
-                float y = event.getRawY();
-                if (x >= loc[0] && x <= (loc[0] + controlViewport.getWidth()) &&
-                    y >= loc[1] && y <= (loc[1] + controlViewport.getHeight())) {
-                    return super.onTouchEvent(event);
-                }
-            }
-
-            toggleHud();
-            enableImmersiveMode();
+            android.view.ViewConfiguration config=android.view.ViewConfiguration.get(this);
+            removeHeadsetTapTimeout();
+            headsetTouchOwned=headsetTaps.down(event.getPointerId(0),event.getDownTime(),event.getEventTime(),
+                    event.getX(),event.getY(),config.getScaledTouchSlop(),config.getScaledDoubleTapSlop(),
+                    SystemClock.uptimeMillis(),true);
+            headsetTouchHandled=headsetTouchOwned;
+            return headsetTouchOwned||super.onTouchEvent(event);
+        }
+        if(!headsetTouchOwned)return super.onTouchEvent(event);
+        headsetTouchHandled=true;
+        int action=event.getActionMasked();
+        boolean eligible=headsetTapAllowed()&&!headsetControlHit(event);
+        if(!eligible||event.getPointerCount()!=1||action==android.view.MotionEvent.ACTION_CANCEL
+                ||action==android.view.MotionEvent.ACTION_POINTER_DOWN||action==android.view.MotionEvent.ACTION_POINTER_UP){
+            // Consume the remainder of an invalid sequence, but never let it
+            // produce either action or become a new tap on pointer-up.
+            headsetTaps.cancel();removeHeadsetTapTimeout();
+            if(action==android.view.MotionEvent.ACTION_CANCEL||action==android.view.MotionEvent.ACTION_UP)headsetTouchOwned=false;
             return true;
         }
-        return super.onTouchEvent(event);
+        int pointer=event.getPointerId(0);long now=SystemClock.uptimeMillis();
+        // A coalesced move may have left the tap radius and returned. Inspect
+        // historical points as well as the final UP/MOVE position.
+        for(int i=0;i<event.getHistorySize();i++){
+            if(!headsetTaps.move(pointer,event.getDownTime(),event.getHistoricalEventTime(i),
+                    event.getHistoricalX(0,i),event.getHistoricalY(0,i),now,true))break;
+        }
+        if(action==android.view.MotionEvent.ACTION_MOVE){
+            headsetTaps.move(pointer,event.getDownTime(),event.getEventTime(),event.getX(),event.getY(),now,true);
+        }else if(action==android.view.MotionEvent.ACTION_UP){
+            headsetTouchOwned=false;
+            HeadsetTapGesture.Action result=headsetTaps.up(pointer,event.getDownTime(),event.getEventTime(),
+                    event.getX(),event.getY(),now,true);
+            if(result==HeadsetTapGesture.Action.RECENTER){
+                manualRecenter();showCenteredNotice(text(R.string.view_recentered));enableImmersiveMode();
+            }else scheduleHeadsetTap();
+        }else headsetTaps.cancel();
+        return true;
     }
 
     // в”Ђв”Ђ SurfaceHolder & MediaCodec Low-Latency H.264 Decoder в”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђв”Ђ
     @Override
     public void surfaceCreated(SurfaceHolder holder) {
         if (holder != surfaceView.getHolder()) return;
+        cancelHeadsetTap();
         resetHudOrbit(HudOrbitPolicy.Reason.RESET_REVOKED);
         if(settingsPanel!=null)settingsPanel.clearPowerDecoderObservation();
         retireCableTurn();
@@ -1662,6 +1786,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     @Override
     public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {
         if (holder == videoHolder) {
+            cancelHeadsetTap();
             clearShade();
             if(h2SurfaceFence!=null){cancelH2Pairing();startVideoReceiver();}
             resetHudOrbit(HudOrbitPolicy.Reason.RESET_REVOKED);
@@ -1679,6 +1804,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     @Override
     public void surfaceDestroyed(SurfaceHolder holder) {
         if (holder != videoHolder) return;
+        cancelHeadsetTap();
         resetHudOrbit(HudOrbitPolicy.Reason.RESET_REVOKED);
         if(settingsPanel!=null)settingsPanel.clearPowerDecoderObservation();
         retireCableTurn();
@@ -1707,6 +1833,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         MainActivity activity=activeMainActivity;
         if(!isAlive(activity))return;
         if(!interactive){
+            if(activity.settingsPanel!=null)activity.settingsPanel.closeDisplayResetReview();
+            activity.cancelHeadsetTap();
             activity.cancelImuPriorityConsent();
             activity.cancelH2Pairing();
             activity.videoDisplayInteractive=false;
@@ -1740,6 +1868,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     }
 
     private void stopVideoReceiver() {
+        cancelHeadsetTap();
         clearShade();
         cancelH2Pairing();
         if(settingsPanel!=null)settingsPanel.clearPowerDecoderObservation();
@@ -1760,6 +1889,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     }
 
     private void manualRecenter() {
+        cancelHeadsetTap();
         cancelCodecDoctorReadback();
         wakeStillnessDimmer();
         cancelGyroRestDiagnostic();
@@ -1784,11 +1914,16 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
 
     static boolean isManualStopPending(long token) { return VIDEO_REQUESTS.pending(token); }
 
+    private void retireDisplayResetTracking(){
+        displayResetGeneration=new Object();
+        if(settingsPanel!=null)settingsPanel.closeDisplayResetReview();
+    }
+
     static void trackingStartAccepted() {
         VIDEO_REQUESTS.revokeDiagnosticAuthority();
         CODEC_DOCTOR_FLIGHT.cancelCurrent();
         MainActivity activity=activeMainActivity;
-        if(activity!=null)activity.cancelCodecDoctorReadback();
+        if(activity!=null){activity.retireDisplayResetTracking();activity.cancelHeadsetTap();activity.cancelCodecDoctorReadback();}
         if(activity!=null&&activity.settingsPanel!=null)activity.settingsPanel.clearVsyncView();
         if(activity!=null)activity.cancelH2Pairing();
     }
@@ -1797,13 +1932,15 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         if(!VIDEO_REQUESTS.confirmLocalStop(token,SystemClock.elapsedRealtime()))
             VIDEO_REQUESTS.stopHandled(token);
         MainActivity activity=activeMainActivity;
-        if(activity!=null){activity.updateStartButton();activity.reconcileKeepScreenAwake();}
+        if(activity!=null){activity.retireDisplayResetTracking();activity.cancelHeadsetTap();activity.updateStartButton();activity.reconcileKeepScreenAwake();}
     }
 
     static void videoStopHandled(long token) {
         VIDEO_REQUESTS.stopHandled(token);
         MainActivity activity = activeMainActivity;
         if (activity != null) {
+            activity.retireDisplayResetTracking();
+            activity.cancelHeadsetTap();
             activity.updateStartButton();
             activity.reconcileKeepScreenAwake();
         }
@@ -1815,7 +1952,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         CODEC_DOCTOR_FLIGHT.cancelCurrent();
         long token = VIDEO_REQUESTS.manualStop(SystemClock.elapsedRealtime());
         MainActivity activity = activeMainActivity;
-        if (activity != null) activity.stopVideoReceiver();
+        if (activity != null){activity.retireDisplayResetTracking();activity.stopVideoReceiver();}
         VIDEO_REQUESTS.stopHandled(token);
         if (activity != null) activity.updateStartButton();
     }
@@ -1825,6 +1962,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         if(accepted)CODEC_DOCTOR_FLIGHT.cancelCurrent();
         MainActivity activity = activeMainActivity;
         if (activity != null) {
+            activity.retireDisplayResetTracking();
+            activity.cancelHeadsetTap();
             activity.retireCableTurn();
             activity.wakeStillnessDimmer();
             activity.clearVideoOutputNotice();
@@ -1986,6 +2125,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     }
 
     private void saveDisplaySettings() {
+        if(settingsPanel!=null)settingsPanel.reconcileDisplayReset();
         try {
             SharedPreferences prefs = getSharedPreferences("vr_settings", MODE_PRIVATE);
             prefs.edit()
@@ -2023,6 +2163,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     }
 
     private void applyDisplaySettings() {
+        if(settingsPanel!=null)settingsPanel.reconcileDisplayReset();
         fitControlBar();
         StereoGeometry.Placement placement = displayPlacement(false);
         int screenW = rootLayout == null ? 0 : rootLayout.getWidth();
@@ -2367,6 +2508,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     }
 
     private void showSettingsDialog() {
+        cancelHeadsetTap();
         if (isFinishing() || isDestroyed()) return;
         if (settingsDialog != null && settingsDialog.isShowing()) return;
         if(h2SurfaceFence!=null){cancelH2Pairing();startVideoReceiver();}
@@ -2426,6 +2568,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             panel.clearCodecDoctorView();
             panel.clearCalibrationPreviews();
             panel.finishAdjustmentInputs();
+            panel.closeDisplayResetReview();
             if(settingsDialog==dialog&&settingsPanel==panel){if(!h2ClosingSettings)cancelH2Pairing();h2ClosingSettings=false;}
             panel.clearPowerDecoderObservation();
             panel.clearPowerDisplayObservation();
@@ -2547,6 +2690,14 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         final CalibrationPreview preview;
         final TextView previewInfo;
         final TextView notice;
+        final DisplayResetReview displayReset=new DisplayResetReview();
+        private DisplayResetReview.Ticket displayResetTicket;
+        private AlertDialog displayResetDialog;
+        private Runnable displayResetTimeout;
+        private ViewTreeObserver.OnWindowFocusChangeListener displayResetFocus;
+        private android.content.SharedPreferences displayResetPrefs;
+        private android.content.SharedPreferences.OnSharedPreferenceChangeListener displayResetPrefListener;
+        private boolean displayResetOpened,displayResetHadFocus;
         final ArrayList<AdjustmentRow> adjustments = new ArrayList<>();
         final ToggleRow linkScale;
         final ToggleRow roll;
@@ -3263,13 +3414,153 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
                 showCenteredNotice(text(R.string.view_recentered));
             });
             Button reset = createStyledButton(text(R.string.settings_reset), UI_WARN);
-            reset.setOnClickListener(v -> resetDisplayDefaults());
+            reset.setOnClickListener(v -> openDisplayResetReview(reset));
             Button close = createStyledButton(text(R.string.settings_close), UI_ACCENT);
             close.setOnClickListener(v -> dialog.dismiss());
             addWeighted(footer, recenter, 1f);
             addWeighted(footer, reset, 1f);
             addWeighted(footer, close, 1.2f);
             root.addView(footer);
+        }
+
+        private DisplayResetReview.State displayResetState(){
+            return new DisplayResetReview.State(eyeScale,uiScale,eyeOffsetY,dividerWidth,eyeSepX,shadePercent,camMode,
+                    linkRenderScale,VRFusionService.invertRoll,VRFusionService.flipYaw180,autoRecenterOnVideo);
+        }
+        private DisplayResetReview.Scope displayResetScope(){
+            if(VIDEO_REQUESTS.buttonAction(VRFusionService.isServiceActive)==ButtonAction.STOPPING)return null;
+            LocalHandoffStatus.Tracking observed=VRFusionService.localTrackingForHandoff();
+            VRFusionService service=VRFusionService.activeService;
+            String destination=VRFusionService.getTrackingDestination();
+            if(observed==LocalHandoffStatus.Tracking.ACTIVE&&VRFusionService.isServiceActive&&service!=null&&!destination.isEmpty())
+                return new DisplayResetReview.Scope(displayResetGeneration,service,true,destination);
+            if(observed==LocalHandoffStatus.Tracking.INACTIVE&&!VRFusionService.isServiceActive&&destination.isEmpty())
+                return new DisplayResetReview.Scope(displayResetGeneration,service,false,destination);
+            return null; // a pending, retiring or uncertain destination is not a review scope
+        }
+        private boolean displayResetBaseAllowed(){
+            Window window=dialog.getWindow();
+            return Looper.myLooper()==Looper.getMainLooper()&&isAlive(MainActivity.this)&&videoResumed
+                    &&settingsPanel==this&&settingsDialog==dialog&&dialog.isShowing()&&window!=null
+                    &&window.getDecorView().getWindowVisibility()==View.VISIBLE&&fullAlignmentView==null
+                    &&cameraDialog==null&&!UPDATES.busy()&&h2SurfaceFence==null&&!CompanionRole.active()
+                    &&proximityInteractiveUnlocked();
+        }
+        private boolean displayResetConfirmAllowed(AlertDialog review){
+            Window window=review==null?null:review.getWindow();
+            Button confirm=review==null?null:review.getButton(DialogInterface.BUTTON_POSITIVE);
+            return review!=null&&displayResetBaseAllowed()&&displayResetDialog==review&&review.isShowing()&&window!=null
+                    &&window.getDecorView().getWindowVisibility()==View.VISIBLE&&window.getDecorView().hasWindowFocus()
+                    &&confirm!=null&&confirm.isShown()&&confirm.getGlobalVisibleRect(new android.graphics.Rect());
+        }
+        private String resetPercent(float value){return String.format(java.util.Locale.ROOT,"%.2f%%",value*100f);}
+        private String resetPx(int value){return value+" px";}
+        private String resetToggle(boolean value){return text(value?R.string.ui_toggle_on:R.string.ui_toggle_off);}
+        private void addResetRow(LinearLayout list,int labelId,String before,String after){
+            TextView value=label(text(R.string.display_reset_transition,text(labelId),before,after),14,UI_TEXT,false);
+            value.setPadding(0,dp(4),0,dp(4));list.addView(value);
+        }
+        private void populateResetReview(LinearLayout list,DisplayResetReview.State before){
+            DisplayResetReview.State after=DisplayResetReview.DEFAULTS;
+            list.addView(label(text(R.string.display_reset_effects),14,UI_WARN,false));
+            addResetRow(list,R.string.ui_picture_scale,resetPercent(before.picture),resetPercent(after.picture));
+            addResetRow(list,R.string.ui_hud_scale,resetPercent(before.hud),resetPercent(after.hud));
+            addResetRow(list,R.string.ui_vertical_offset,resetPx(before.vertical),resetPx(after.vertical));
+            addResetRow(list,R.string.ui_screen_divider,resetPx(before.divider),resetPx(after.divider));
+            addResetRow(list,R.string.ui_eye_shift,resetPx(before.shift),resetPx(after.shift));
+            addResetRow(list,R.string.peripheral_shade_title,before.shade+"%",after.shade+"%");
+            addResetRow(list,R.string.ui_camera_requested,getCamModeFullName(before.camera),getCamModeFullName(after.camera));
+            addResetRow(list,R.string.ui_link_render_scale,resetToggle(before.link),resetToggle(after.link));
+            addResetRow(list,R.string.ui_roll_inversion,resetToggle(before.roll),resetToggle(after.roll));
+            addResetRow(list,R.string.ui_flip_orientation,resetToggle(before.flip),resetToggle(after.flip));
+            addResetRow(list,R.string.ui_auto_recenter,resetToggle(before.auto),resetToggle(after.auto));
+        }
+        private boolean displayResetPreference(String key){
+            return key==null||key.equals("eye_scale")||key.equals("ui_scale")||key.equals("eye_offset_y")
+                    ||key.equals("divider_width")||key.equals("eye_sep_x")||key.equals("invert_roll")
+                    ||key.equals("flip_yaw_180")||key.equals("link_render_scale")||key.equals("auto_recenter_video");
+        }
+        private void openDisplayResetReview(Button reset){
+            if(displayResetDialog!=null||!displayResetBaseAllowed()||!settingsNavigationAllowed()
+                    ||!reset.isShown()||!reset.getGlobalVisibleRect(new android.graphics.Rect()))return;
+            finishAdjustmentInputs(); // settle an already explicit adjustment before snapshot
+            DisplayResetReview.State before=displayResetState();
+            DisplayResetReview.Scope scope=displayResetScope();
+            if(scope==null||!before.valid()){setTextIfChanged(notice,text(R.string.display_reset_stale));return;}
+            try{
+                ScrollView scroll=new ScrollView(MainActivity.this);scroll.setFillViewport(false);
+                LinearLayout list=column();list.setPadding(dp(20),dp(8),dp(20),dp(8));
+                populateResetReview(list,before);scroll.addView(list,new ScrollView.LayoutParams(-1,-2));
+                AlertDialog review=new AlertDialog.Builder(MainActivity.this,android.R.style.Theme_Material_Dialog_Alert)
+                        .setTitle(text(R.string.display_reset_title)).setView(scroll)
+                        .setNegativeButton(text(R.string.portable_optics_cancel),(d,w)->closeDisplayResetReview())
+                        .setPositiveButton(text(R.string.display_reset_confirm),null).create();
+                DisplayResetReview.Ticket ticket=displayReset.open(this,review,scope,before,displayResetBaseAllowed(),SystemClock.elapsedRealtime());
+                if(ticket==null){setTextIfChanged(notice,text(R.string.display_reset_stale));return;}
+                displayResetDialog=review;displayResetTicket=ticket;displayResetOpened=false;displayResetHadFocus=false;
+                // Remote orientation changes may be saved by the Service on a
+                // different thread. Revoke even an observed preference ABA.
+                displayResetPrefs=getSharedPreferences("vr_settings",MODE_PRIVATE);
+                displayResetPrefListener=(prefs,key)->{
+                    if(displayResetDialog==review&&displayResetPreference(key))rejectDisplayResetReview();
+                };
+                displayResetPrefs.registerOnSharedPreferenceChangeListener(displayResetPrefListener);
+                review.setOnDismissListener(d->{if(displayResetDialog==review)closeDisplayResetReview();});
+                review.show();
+                if(displayResetDialog!=review)return;
+                Window window=review.getWindow();Button confirm=review.getButton(DialogInterface.BUTTON_POSITIVE);
+                Button cancel=review.getButton(DialogInterface.BUTTON_NEGATIVE);
+                if(window==null||confirm==null||cancel==null)throw new IllegalStateException("reset review window unavailable");
+                confirm.setMinHeight(dp(48));cancel.setMinHeight(dp(48));
+                confirm.setOnClickListener(v->confirmDisplayReset(review,ticket));
+                View decor=window.getDecorView();displayResetHadFocus=decor.hasWindowFocus();
+                displayResetFocus=focused->{
+                    if(displayResetDialog!=review)return;
+                    if(focused){displayResetHadFocus=true;reconcileDisplayReset();}
+                    else if(displayResetHadFocus)closeDisplayResetReview();
+                };
+                decor.getViewTreeObserver().addOnWindowFocusChangeListener(displayResetFocus);
+                displayResetOpened=true;
+                displayResetTimeout=()->{if(displayResetDialog==review)rejectDisplayResetReview();};
+                if(uiHandler==null||!uiHandler.postDelayed(displayResetTimeout,DisplayResetReview.LIMIT_MS))rejectDisplayResetReview();
+                else reconcileDisplayReset();
+            }catch(RuntimeException unavailable){rejectDisplayResetReview();}
+        }
+        private void confirmDisplayReset(AlertDialog review,DisplayResetReview.Ticket ticket){
+            if(displayResetDialog!=review||displayResetTicket!=ticket)return;
+            if(!displayReset.consume(ticket,this,review,displayResetScope(),displayResetState(),displayResetConfirmAllowed(review),SystemClock.elapsedRealtime())){
+                rejectDisplayResetReview();return;
+            }
+            closeDisplayResetReview();
+            resetDisplayDefaults(); // only the exact, consumed, explicit local confirmation
+        }
+        private void reconcileDisplayReset(){
+            AlertDialog review=displayResetDialog;
+            if(review==null||!displayResetOpened)return;
+            if(!displayReset.current(displayResetTicket,this,review,displayResetScope(),displayResetState(),
+                    displayResetBaseAllowed()&&review.isShowing(),SystemClock.elapsedRealtime()))rejectDisplayResetReview();
+        }
+        private void rejectDisplayResetReview(){
+            closeDisplayResetReview();
+            if(settingsPanel==this&&settingsDialog==dialog)setTextIfChanged(notice,text(R.string.display_reset_stale));
+        }
+        void closeDisplayResetReview(){
+            AlertDialog review=displayResetDialog;
+            displayResetDialog=null;displayResetOpened=false;displayResetHadFocus=false;
+            displayReset.close(displayResetTicket);displayResetTicket=null;
+            if(uiHandler!=null&&displayResetTimeout!=null)uiHandler.removeCallbacks(displayResetTimeout);
+            displayResetTimeout=null;
+            if(displayResetPrefs!=null&&displayResetPrefListener!=null)
+                displayResetPrefs.unregisterOnSharedPreferenceChangeListener(displayResetPrefListener);
+            displayResetPrefs=null;displayResetPrefListener=null;
+            if(review!=null){
+                Window window=review.getWindow();
+                if(window!=null&&displayResetFocus!=null){ViewTreeObserver observer=window.getDecorView().getViewTreeObserver();
+                    if(observer.isAlive())observer.removeOnWindowFocusChangeListener(displayResetFocus);}
+                review.setOnDismissListener(null);
+                if(review.isShowing())try{review.dismiss();}catch(IllegalArgumentException ignored){}
+            }
+            displayResetFocus=null;
         }
 
         private boolean powerDecoderAllowed(VideoWorker worker){
@@ -4689,6 +4980,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         }
         private void refreshPlaybackMute(){
             PlaybackMute.Snapshot mute=playbackMuteState();
+            refreshQuickPlayback();
             if(playbackDiagnostic!=null&&!playbackStatsAllowed())clearPlaybackStats();
             if(localPlaybackMute.isChecked()!=mute.local)localPlaybackMute.setChecked(mute.local);
             if(rememberGain!=null&&rememberGain.isChecked()!=rememberPlaybackGain)rememberGain.setChecked(rememberPlaybackGain);
@@ -4755,6 +5047,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
             setTextIfChanged(languageStatus,text(R.string.ui_language_selected,text(languageChoiceLabel(saved))));
         }
         void refreshSwitchStates() {
+            reconcileDisplayReset();
             refreshLanguageChoice();
             refreshShade();
             refreshPlaybackMute();
@@ -4914,6 +5207,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     }
 
     private void resetDisplayDefaults() {
+        if(settingsPanel!=null)settingsPanel.closeDisplayResetReview();
         clearShade();
         cancelGyroRestDiagnostic();
         cancelLocalProximityDiagnostic();
@@ -4937,6 +5231,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     private void makeCurrentActivity() {
         MainActivity previous = activeMainActivity;
         if (previous != null && previous != this) {
+            previous.cancelHeadsetTap();
+            if(previous.settingsPanel!=null)previous.settingsPanel.closeDisplayResetReview();
             if(previous.settingsPanel!=null)previous.settingsPanel.finishAdjustmentInputs();
             previous.cancelImuPriorityConsent();
             previous.cancelH2Pairing();
@@ -4980,6 +5276,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
 
     @Override
     protected void onStop() {
+        if(settingsPanel!=null)settingsPanel.closeDisplayResetReview();
+        cancelHeadsetTap();
         cancelImuPriorityConsent();
         cancelH2Pairing();
         videoResumed=false;
@@ -5024,6 +5322,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
     public void onWindowFocusChanged(boolean hasWindowFocus) {
         super.onWindowFocusChanged(hasWindowFocus);
         if (!hasWindowFocus) {
+            cancelHeadsetTap();
             if(shadeView!=null)shadeView.setVisibility(View.GONE);
             if(settingsDialog==null)clearShade();
             clearVideoOutputNotice(); wakeStillnessDimmer(); resetHudOrbit(HudOrbitPolicy.Reason.RESET_DISALLOWED);
@@ -5038,6 +5337,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
 
     @Override
     protected void onPause() {
+        if(settingsPanel!=null)settingsPanel.closeDisplayResetReview();
+        cancelHeadsetTap();
         if(settingsPanel!=null)settingsPanel.finishAdjustmentInputs();
         cancelImuPriorityConsent();
         cancelH2Pairing();
@@ -5073,6 +5374,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
 
     @Override
     protected void onDestroy() {
+        if(settingsPanel!=null)settingsPanel.closeDisplayResetReview();
+        cancelHeadsetTap();
         cancelImuPriorityConsent();
         cancelH2Pairing();
         if(settingsPanel!=null){settingsPanel.clearPowerDisplayObservation();settingsPanel.clearPlaybackStats();settingsPanel.clearPlaybackRoute();}
@@ -5393,6 +5696,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Ru
         if(activity!=null)activity.runOnUiThread(() -> {
             if(isAlive(activity)){
                 if(activity.settingsPanel!=null)activity.settingsPanel.refreshPlaybackMute();
+                else activity.refreshQuickPlayback();
                 // Read the current effective state, not a delayed remote command's old parameter.
                 activity.showCenteredNotice(activity.playbackMuteText(playbackMuteState()));
             }

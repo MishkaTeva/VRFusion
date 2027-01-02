@@ -460,6 +460,12 @@ static void testDesktopV2() {
     // Actual production auto ownership helpers; identical tick replacement and
     // cancel/rebegin cannot accept a frame captured before the new request.
     const FbtLengths lengths{.20f,.30f,.15f,.15f,.40f,.35f,.28f,.30f};
+    FbtAutoPose physical{};physical.head={0,1.65f,0};
+    physical.joints={{{0,.90f,0},{0,1.20f,0},{-.12f,.03f,0},{.12f,.03f,0},
+        {-.12f,.49f,0},{.12f,.49f,0},{-.46f,1.40f,0},{.46f,1.40f,0}}};
+    physical.proximal={{{0,1.20f,0},{0,1.40f,0},{-.12f,.10f,0},{.12f,.10f,0},
+        {-.12f,.90f,0},{.12f,.90f,0},{-.20f,1.40f,0},{.20f,1.40f,0}}};
+    assert(ValidFbtAutoTpose(physical,false));
     FbtProfile profile{};const auto initialProfile=profile;
     const auto beginAuto=[&](const FbtAvatarTargets* target=nullptr) {
         std::lock_guard<std::mutex> sensorLock(g_kinectSensorMutex);
@@ -470,7 +476,7 @@ static void testDesktopV2() {
     const auto observeAuto=[&](uint64_t token,uint64_t sample) {
         std::lock_guard<std::mutex> sensorLock(g_kinectSensorMutex);
         std::lock_guard<std::mutex> fbtLock(g_fbtMutex);
-        return AcceptFbtAutoFrameLocked(token,sample,true,lengths,profile,nullptr);
+        return AcceptFbtAutoFrameLocked(token,sample,true,lengths,profile,physical,nullptr);
     };
     assert(!PendingFbtAutoGeneration());
     assert(beginAuto()=="OK");const auto firstAuto=PendingFbtAutoGeneration();assert(firstAuto);
@@ -2296,7 +2302,6 @@ struct FixtureController {
     uint64_t m_throwPrevSampleMs = 0;
     uint64_t m_throwLastSeenSampleMs = 0;
     float m_throwPrevPos[3] = {0.0f, 0.0f, 0.0f};
-    decltype(m_interp.tCurr) m_throwPrevAt{};
 ''' + controller_updates + r'''
 };
 static void testSdkSmoothingRebase() {
@@ -2950,6 +2955,57 @@ static void testThrowVelocityController() {
         }
         g_optInThrowVelocity = false;
     }
+    // Genuine stop/reversal must not inherit the earlier throw, even when
+    // interpolation itself is still carrying a smoothed residual velocity.
+    {
+        g_optInThrowVelocity = true;
+        FixtureController stopped;
+        at(5000); stopped.UpdatePose(0.000f,1,0,1,0,0,0,false,5000);
+        at(5033); stopped.UpdatePose(0.066f,1,0,1,0,0,0,false,5033);
+        at(5066); stopped.UpdatePose(0.132f,1,0,1,0,0,0,false,5066);
+        at(5099); stopped.UpdatePose(0.132f,1,0,1,0,0,0,false,5099);
+        vr::DriverPose_t raw{}; stopped.m_interp.FillPose(raw);
+        assert(raw.vecVelocity[0]>.1); // legacy interpolation still moving
+        stopped.HandleGripEdge(false,true,5099);
+        assert(stopped.m_hasReleaseHold&&readPose(stopped,5099).vecVelocity[0]==0.0);
+        assert(readPose(stopped,5158).vecVelocity[0]==0.0);
+        FixtureController reverse;
+        at(5200); reverse.UpdatePose(0.000f,1,0,1,0,0,0,false,5200);
+        at(5233); reverse.UpdatePose(0.066f,1,0,1,0,0,0,false,5233);
+        at(5266); reverse.UpdatePose(0.132f,1,0,1,0,0,0,false,5266);
+        at(5299); reverse.UpdatePose(0.099f,1,0,1,0,0,0,false,5299);
+        reverse.HandleGripEdge(false,true,5299);
+        assert(reverse.m_hasReleaseHold&&near(readPose(reverse,5299).vecVelocity[0],-1.,1e-4));
+    }
+    // Constant 2 m/s physical motion, acquisition every 33ms, worker
+    // completions separated by 60ms then 16ms. Release must remain 2 m/s,
+    // not the old misleading processing-clock average.
+    {
+        g_optInThrowVelocity = true;
+        FixtureController delayed;
+        at(6010); delayed.UpdatePose(0.000f,1,0,1,0,0,0,false,6000);
+        at(6070); delayed.UpdatePose(0.066f,1,0,1,0,0,0,false,6033);
+        at(6086); delayed.UpdatePose(0.132f,1,0,1,0,0,0,false,6066);
+        assert(delayed.m_throwHistory.Size()==2);
+        delayed.HandleGripEdge(false,true,6086);
+        assert(delayed.m_hasReleaseHold&&near(readPose(delayed,6086).vecVelocity[0],2.,1e-4));
+    }
+    // A real acquisition gap must not manufacture a derivative across
+    // the missing period merely because worker completions are close.
+    {
+        g_optInThrowVelocity = true;
+        FixtureController missing;
+        at(7100); missing.UpdatePose(0.000f,1,0,1,0,0,0,false,7000);
+        at(7133); missing.UpdatePose(0.066f,1,0,1,0,0,0,false,7033);
+        const auto previousEpoch=missing.m_throwEpoch;
+        at(7166); missing.UpdatePose(0.132f,1,0,1,0,0,0,false,7134);
+        assert(missing.m_throwHistory.Size()==0&&missing.m_throwEpoch!=previousEpoch);
+        missing.HandleGripEdge(false,true,7166);
+        assert(!missing.m_hasReleaseHold);
+        at(7199); missing.UpdatePose(0.198f,1,0,1,0,0,0,false,7167);
+        missing.HandleGripEdge(false,true,7199);
+        assert(missing.m_hasReleaseHold&&near(readPose(missing,7199).vecVelocity[0],2.,1e-4));
+    }
     fixtureTickMs = savedTick;
     FixtureClock::value = savedClock;
     g_optInThrowVelocity = savedOptIn;
@@ -3420,10 +3476,11 @@ struct WaistCall {
 static WaistCall waist{};static WaistCall* g_trackerWaist=&waist;
 static std::atomic<bool> g_optInChairSitGuard{true};
 static vrfusion_fbt::ChairSitSessionTracker chairSitSession;
+static bool chairBlendApplied=false;
 static uint64_t fixtureTick=0;
 static uint64_t GetTickCount64(){return fixtureTick;}
 static bool KinectObservationFresh(uint64_t at,uint64_t now,uint64_t ttl){return at>0&&now>=at&&now-at<ttl;}
-static void ResetCase(){chairSitSession.Reset();waist={};g_optInChairSitGuard=true;}
+static void ResetCase(){chairSitSession.Reset();waist={};chairBlendApplied=false;g_optInChairSitGuard=true;}
 enum Lower { Full, HipOccluded, BothOffFloor, OneUnknown, KnownGroundedOtherMissing, OneNonfinite, LeftStraightRightOccluded, RightStraightLeftOccluded };
 static void Sample(uint64_t skeletonSampleMs,bool sitting,bool lowConfidence,Lower lower=Full,
                    float headOverride=0.f,bool headMeasured=true,bool shoulderCenterMeasured=true,bool g_kinectSeated=false,uint64_t processingDelayMs=0){
@@ -3455,20 +3512,28 @@ static void Sample(uint64_t skeletonSampleMs,bool sitting,bool lowConfidence,Low
     std::array<int,8> profile{};const int waistQuat=0;
     const auto resetChairSit=[](){chairSitSession.Reset();};
 ''' + section("vrfusion::FbtPoint3 waistOut = waistP;", "// B2 torso confidence guard") + section("                        // Legacy waist publication", "                        }\n                        if (!chestGuardApplied)") + r'''
+    // The production B2 guard uses this per-frame marker, not merely the
+    // chair posture latch. This fixture's cached confident pelvis is at
+    // .85m and its low-confidence pelvis at .72m, so an actual blend must
+    // change Y and mark the output inferred; a rejected/absent blend must
+    // leave the raw placement and clear the marker.
+    chairBlendApplied=waistChairSitActive;
+    assert(chairBlendApplied==(waistOut.y!=waistP.y));
+    if(chairBlendApplied)assert(lowConfidence&&waistInferred&&chairSitSession.guard.IsChairSitActive());
     if(waist.updates!=before)assert(waist.receipt==skeletonSampleMs);
 }
 static void Stand(){for(uint64_t t=10;t<=274;t+=33)Sample(t,false,false);}
 static void Chair(){ResetCase();Stand();Sample(400,true,false);Sample(600,true,false);}
 int main(){
-    Chair();assert(waist.y==.85f&&!waist.inferred&&chairSitSession.guard.IsChairSitActive());
+    Chair();assert(waist.y==.85f&&!waist.inferred&&chairSitSession.guard.IsChairSitActive()&&!chairBlendApplied);
     Sample(633,true,true,HipOccluded,0.f,true,true,false,20);
-    assert(waist.receipt==633&&fixtureTick==653); // completion is not acquisition
-    Chair();Sample(633,true,true,HipOccluded);assert(waist.y>.72f&&waist.y<.85f&&waist.inferred);
-    Sample(849,true,true,HipOccluded);assert(waist.y>.72f&&waist.inferred);
-    Sample(850,true,true,HipOccluded);assert(waist.y==.72f&&waist.inferred&&!chairSitSession.guard.IsChairSitActive());
-    Chair();Sample(633,true,true,BothOffFloor);assert(waist.y==.72f&&!chairSitSession.guard.IsChairSitActive());
-    Chair();Sample(633,true,true,LeftStraightRightOccluded);assert(waist.y==.72f&&!chairSitSession.guard.IsChairSitActive());
-    Chair();Sample(633,true,true,RightStraightLeftOccluded);assert(waist.y==.72f&&!chairSitSession.guard.IsChairSitActive());
+    assert(waist.receipt==633&&fixtureTick==653&&chairBlendApplied); // completion is not acquisition
+    Chair();Sample(633,true,true,HipOccluded);assert(waist.y>.72f&&waist.y<.85f&&waist.inferred&&chairBlendApplied);
+    Sample(849,true,true,HipOccluded);assert(waist.y>.72f&&waist.inferred&&chairBlendApplied);
+    Sample(850,true,true,HipOccluded);assert(waist.y==.72f&&waist.inferred&&!chairSitSession.guard.IsChairSitActive()&&!chairBlendApplied);
+    Chair();Sample(633,true,true,BothOffFloor);assert(waist.y==.72f&&!chairSitSession.guard.IsChairSitActive()&&!chairBlendApplied);
+    Chair();Sample(633,true,true,LeftStraightRightOccluded);assert(waist.y==.72f&&!chairSitSession.guard.IsChairSitActive()&&!chairBlendApplied);
+    Chair();Sample(633,true,true,RightStraightLeftOccluded);assert(waist.y==.72f&&!chairSitSession.guard.IsChairSitActive()&&!chairBlendApplied);
     ResetCase();Stand();Sample(400,true,false);Sample(650,true,false);
     assert(!chairSitSession.guard.IsChairSitActive());
     Sample(849,true,false);assert(!chairSitSession.guard.IsChairSitActive());
@@ -3483,8 +3548,8 @@ int main(){
     Chair();Sample(633,true,true,HipOccluded,0.f,false);assert(waist.y==.72f&&!chairSitSession.guard.IsChairSitActive());
     assert(std::fabs(chairSitSession.standingHeadM-1.70)<1e-5);
     Chair();Sample(633,true,true,HipOccluded,0.f,true,true,true);assert(waist.y==.72f&&!chairSitSession.guard.IsChairSitActive());
-    Chair();Sample(633,false,true,Full);assert(waist.y==.72f&&chairSitSession.guard.IsChairSitActive());
-    Sample(783,false,true,Full);assert(waist.y==.72f&&!chairSitSession.guard.IsChairSitActive());
+    Chair();Sample(633,false,true,Full);assert(waist.y==.72f&&chairSitSession.guard.IsChairSitActive()&&!chairBlendApplied);
+    Sample(783,false,true,Full);assert(waist.y==.72f&&!chairSitSession.guard.IsChairSitActive()&&!chairBlendApplied);
     // Actual callsite: no one-frame max, no one-foot qualification, no speculative
     // sit while the baseline is still being acquired, and recovery after outlier.
     ResetCase();Sample(10,false,false,Full,2.4f);
@@ -3497,14 +3562,14 @@ int main(){
     assert(std::fabs(chairSitSession.standingHeadM-1.70)<1e-5);
     Sample(670,true,false);Sample(870,true,false);
     assert(chairSitSession.guard.IsChairSitActive());
-    Sample(903,true,true,HipOccluded);assert(waist.y>.72f&&waist.inferred);
+    Sample(903,true,true,HipOccluded);assert(waist.y>.72f&&waist.inferred&&chairBlendApplied);
     Sample(936,true,true,HipOccluded,0.f,false);
-    assert(waist.y==.72f&&!chairSitSession.guard.IsChairSitActive());
+    assert(waist.y==.72f&&!chairSitSession.guard.IsChairSitActive()&&!chairBlendApplied);
     assert(std::fabs(chairSitSession.standingHeadM-1.70)<1e-5);
     for(uint64_t t=969;t<=1233;t+=33)Sample(t,false,false,Full,1.64f);
     assert(std::fabs(chairSitSession.standingHeadM-1.64)<1e-5);
     ResetCase();g_optInChairSitGuard=false;Stand();Sample(400,true,false);Sample(600,true,true,HipOccluded);
-    assert(waist.y==.72f&&!chairSitSession.guard.IsChairSitActive());
+    assert(waist.y==.72f&&!chairSitSession.guard.IsChairSitActive()&&!chairBlendApplied);
 }
 '''
 
@@ -4330,6 +4395,229 @@ class DriverPoseTests(unittest.TestCase):
                 flags = ["/nologo", "/W4", "/WX", "/std:c++17", "/EHsc", "/utf-8", "/O2", str(source), f"/Fe:{binary}"]
             else:
                 flags = ["-std=c++17", "-Wall", "-Wextra", "-Werror", "-pedantic", "-O2", str(source), "-o", str(binary)]
+            subprocess.run([compiler, *flags], cwd=path, check=True)
+            subprocess.run([binary], cwd=path, check=True)
+
+    def test_isolated_kinect_recenter_callsite(self):
+        compiler = os.environ.get("CXX") or next(
+            (path for name in ("g++", "clang++", "cl") if (path := shutil.which(name))), None)
+        if compiler is None:
+            self.skipTest("C++17 compiler required")
+        msvc = Path(compiler).stem.lower() in ("cl", "clang-cl")
+        harness = r'''
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
+#include <atomic>
+#include <cassert>
+#include <limits>
+#include <mutex>
+#include "floor_geometry.h"
+#include "kinect_tilt_mailbox.h"
+#include "kinect_diagnostic.h"
+#include "driver_command_dispatch.h"
+using namespace vrfusion;
+using Command=DriverCommandKind;
+static std::mutex g_kinectSensorMutex;
+static KinectSensorSelector g_kinectSensorSelector;
+static KinectRecenterSample g_kinectCenterObservation;
+static KinectTiltMailbox g_kinectTiltMailbox;
+static std::atomic<bool> g_running{true},g_kinectSelectedActive{false},g_kinectTracking{false},
+    g_pendingSeatedChange{false},g_kinectSeated{false};
+static std::atomic<float> g_kinectCenterZ{1.5f};
+static uint64_t tick=0;
+static unsigned yawResets=0;
+static uint64_t GetTickCount64(){return tick;}
+static void ResetHmdYawCorrection(){++yawResets;}
+''' + section("static bool ApplyKinectRecenterLocked()", "static std::atomic<float> g_kinectHeightOffset") + r'''
+static bool Dispatch(const char* command){
+    std::lock_guard<std::mutex> selectedActionLock(g_kinectSensorMutex);
+    const auto dispatch=ParseDriverCommand(command);
+    bool applied=dispatch.valid;
+''' + section("if (dispatch.Is(Command::RECENTER_KINECT)) {", " else if (dispatch.Is(Command::RESET_YAW_FIX))") + r'''
+    else
+''' + section("if (dispatch.Is(Command::SET_KINECT_SEATED)) {", " else if (dispatch.Is(Command::SET_KINECT_HEIGHT))") + r'''
+    return applied;
+}
+static constexpr int NUI_SKELETON_TRACKED=2,NUI_SKELETON_POSITION_TRACKED=2,NUI_SKELETON_POSITION_HEAD=0;
+struct RawBody {
+    uint32_t dwTrackingID=7;int eTrackingState=NUI_SKELETON_TRACKED;
+    FloorVec3 SkeletonPositions[1]{{0,.4f,2.f}};
+    int eSkeletonPositionTrackingState[1]{NUI_SKELETON_POSITION_TRACKED};
+};
+static const float plane[4]={0,.8f,-.6f,1};
+static const auto floorBasis=KinectFloorBasis::FromPlane(plane);
+static std::optional<uint64_t> recenterFloorTilt;
+static uint64_t lastMeasuredFloorMs=0;
+static void Acquire(uint64_t skeletonSampleMs,bool newFloor=true,int kind=0){
+    tick=skeletonSampleMs;
+    const auto shadowTiltBefore=g_kinectTiltMailbox.StableGeneration();
+    const auto shadowTiltAtReceipt=kind==6?std::optional<uint64_t>{999}:shadowTiltBefore;
+    const bool motionStableAtSample=kind!=7, shadowSeated=g_kinectSeated.load();
+    if(newFloor){
+''' + section("recenterFloorTilt=motionStableAtSample", "s_hasLastFloor = true;") + r'''
+        lastMeasuredFloorMs=skeletonSampleMs;
+    }
+    constexpr int i=0;
+    struct {RawBody SkeletonData[1];} rawConfidenceFrame{};
+    auto& inputRaw=rawConfidenceFrame.SkeletonData[i];
+    RawBody skel{};
+    const int st_head=kind==1?1:NUI_SKELETON_POSITION_TRACKED;
+    if(kind==2) inputRaw.eSkeletonPositionTrackingState[0]=1;
+    if(kind==3) inputRaw.SkeletonPositions[0].z=std::numeric_limits<float>::quiet_NaN();
+    if(kind==4) inputRaw.dwTrackingID=8;
+    const struct {bool invalidate;} selection{kind==5};
+    const struct {KinectEnable enable;} skeletonDiag{kind==8?KinectEnable::Failed:KinectEnable::Enabled};
+    const FloorVec3 rawHead{0,.42f,2.1f};
+''' + section("// Manual recenter evidence:", "// ─── Auto-Tilt") + r'''
+}
+static void Select(char generation){
+    KinectInventory inventory{};inventory.complete=true;inventory.count=1;
+    inventory.entries[0]={L"fixture",true};
+    g_kinectSensorSelector={};g_kinectSensorSelector.Observe(inventory,std::string(32,generation));
+    assert(!g_kinectSensorSelector.CommitPending(inventory,{}).empty());
+    g_kinectSensorSelector.Finish(true);g_kinectSelectedActive=true;g_kinectTracking=true;
+}
+static void Refuse(){
+    const float old=g_kinectCenterZ.load();const unsigned yaw=yawResets;
+    assert(!Dispatch("RECENTER_KINECT"));assert(g_kinectCenterZ.load()==old&&yawResets==yaw);
+}
+int main(){
+    Select('a');tick=1000;Refuse(); // selected camera but no head has ever been measured
+    Acquire(1000);tick=1249;assert(Dispatch("RECENTER_KINECT"));
+    assert(std::abs(g_kinectCenterZ.load()-floorBasis.Vector({0,.42f,2.1f},false).z)<.00001f&&yawResets==1);
+    tick=1250;Refuse(); // SDK stalled while ordinary body-tracked bit remains set
+    for(int kind=1;kind<=8;++kind){Acquire(tick+1);Acquire(tick+1,true,kind);Refuse();}
+    Acquire(tick+1);
+    assert(g_kinectTiltMailbox.QueueManual(0));Refuse();
+    auto move=g_kinectTiltMailbox.Claim();assert(g_kinectTiltMailbox.BeginDispatch(move));
+    g_kinectTiltMailbox.Complete(move);Refuse(); // another same-angle generation
+    Acquire(tick+1,false);Refuse(); // head fresh but floor belongs to prior tilt
+    Acquire(tick+1);assert(Dispatch("RECENTER_KINECT"));assert(yawResets==2);
+    Acquire(tick+1);Select('b');Refuse(); // old route even at a matching tick
+    Acquire(tick+1);assert(Dispatch("TOGGLE_KINECT_SEATED"));Refuse();
+    assert(Dispatch("TOGGLE_KINECT_SEATED"));g_pendingSeatedChange=false;Refuse(); // seat ABA
+    Acquire(tick+1);assert(Dispatch("SET_KINECT_SEATED 1"));Refuse();
+    g_pendingSeatedChange=false;Acquire(tick+1);assert(Dispatch("RECENTER_KINECT"));assert(yawResets==3);
+    g_kinectTracking=false;Refuse();g_kinectTracking=true;
+    g_kinectSelectedActive=false;Refuse();g_kinectSelectedActive=true;
+    g_running=false;Refuse();g_running=true;
+    g_kinectCenterObservation.Retire();Refuse();
+    return 0;
+}
+'''
+        self.assertIn("RetireKinectCenterObservation();", section("const auto invalidateBody =", "SOCKET radarSock"))
+        self.assertIn("RetireKinectCenterObservation();", section("// A failed read and an unusable SDK frame", "// The SDK may stop delivering frames altogether"))
+        self.assertIn("RetireKinectCenterObservation();", section("if (found) {", "const double skeletonWorkMs"))
+        self.assertIn("selectedActionLock.lock();", section("if(vrfusion::RequiresActiveKinectSensor(dispatch)) {", "if(dispatch.Is(Command::FBT_FREEZE_CAPTURE)"))
+        with tempfile.TemporaryDirectory(prefix="vrfusion-kinect-recenter-") as temp:
+            path = Path(temp)
+            source = path / "recenter.cpp"
+            source.write_text(harness, encoding="utf-8")
+            binary = path / ("recenter.exe" if os.name == "nt" else "recenter")
+            if msvc:
+                flags = ["/nologo", "/W4", "/WX", "/std:c++17", "/EHsc", "/utf-8", "/O2", f"/I{root / 'driver_vrfusion/src'}", str(source), f"/Fe:{binary}"]
+            else:
+                flags = ["-std=c++17", "-Wall", "-Wextra", "-Werror", "-pedantic", "-O2", "-pthread", "-I", str(root / "driver_vrfusion/src"), str(source), "-o", str(binary)]
+            subprocess.run([compiler, *flags], cwd=path, check=True)
+            subprocess.run([binary], cwd=path, check=True)
+
+    def test_isolated_fbt_auto_tpose_callsite(self):
+        compiler = os.environ.get("CXX") or next(
+            (path for name in ("g++", "clang++", "cl") if (path := shutil.which(name))), None)
+        if compiler is None:
+            self.skipTest("C++17 compiler required")
+        msvc = Path(compiler).stem.lower() in ("cl", "clang-cl")
+        harness = r'''
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
+#include <array>
+#include <atomic>
+#include <cassert>
+#include <cstdint>
+#include <mutex>
+#include "fbt_calibration.h"
+struct Vector4 {float x=0,y=0,z=0;};
+enum TrackingState {NOT_TRACKED, TRACKED};
+static std::mutex g_kinectSensorMutex,g_fbtMutex;
+static vrfusion::KinectActiveRoute owner{};
+static vrfusion::KinectActiveRoute CurrentFbtRouteLocked(){return owner;}
+static vrfusion::FbtAuto g_fbtAuto;
+static vrfusion::FbtProfile prior{1,2,3,4,5,6,7,8}, g_fbtProfile=prior;
+static vrfusion::FbtOffsets g_fbtOffsets{};
+static uint64_t g_fbtOffsetRevision=9, fixtureRevision=0, tick=0;
+static uint64_t GetTickCount64(){return tick;}
+static unsigned saves=0;
+static uint64_t BeginFbtProfileWriteLocked(){return ++fixtureRevision;}
+static bool SaveFbtAutoCandidate(const vrfusion::FbtProfile& candidate,uint64_t serial,uint64_t generation){
+    assert(serial==fixtureRevision&&generation==g_fbtAuto.generation);
+    g_fbtProfile=candidate;++saves;return true;
+}
+static std::atomic<bool> g_kinectSeated{false},g_pendingSeatedChange{false};
+''' + section("static bool AcceptFbtAutoFrameLocked(", "static void InvalidateFbtProfileWriteLocked();") + r'''
+static void Step(uint64_t skeletonSampleMs,int kind=0,bool mirror=false,float shift=0,bool feetTracked=false){
+    tick=skeletonSampleMs;const auto autoFrameGeneration=g_fbtAuto.generation;
+    g_kinectSeated=false;g_pendingSeatedChange=kind==6;
+    const bool guardRoomStable=kind!=7,s_isFacingBack=kind==5;
+    const bool headMeasured=true,hipMeasured=kind!=8,chestMeasured=true,shoulderCenterMeasured=true;
+    Vector4 head{0,1.65f,0},hip{0,.90f,0},chest{0,1.20f,0},shCenter{0,1.40f,0};
+    Vector4 lhip{-.12f,.90f,0},rhip{.12f,.90f,0},lknee{-.12f,.49f,0},rknee{.12f,.49f,0};
+    Vector4 lshoulder{-.20f,1.40f,0},rshoulder{.20f,1.40f,0},lelbow{-.46f,1.40f,0},relbow{.46f,1.40f,0};
+    Vector4 lfoot{-.12f,.03f,0},rfoot{.12f,.03f,0},lankle{-.12f,.10f,0},rankle{.12f,.10f,0};
+    if(kind==1){lelbow.x=.06f;relbow.x=-.06f;}
+    if(kind==2){lknee.y=rknee.y=.90f;lknee.z=rknee.z=.41f;}
+    if(kind==3){for(auto* p:{&lshoulder,&rshoulder,&lelbow,&relbow}){p->z=p->x;p->x=0;}}
+    if(kind==4){chest.z=.45f;}
+    const TrackingState st_lhip=TRACKED,st_rhip=TRACKED,st_lknee=TRACKED,st_rknee=TRACKED;
+    const TrackingState st_lelbow=TRACKED,st_relbow=TRACKED,st_lsh=TRACKED,st_rsh=TRACKED;
+    const TrackingState st_lfoot=feetTracked?TRACKED:NOT_TRACKED,st_rfoot=st_lfoot,st_lankle=st_lfoot,st_rankle=st_lfoot;
+    const auto tracked=[](TrackingState s){return s==TRACKED;};
+    const auto pointOf=[&](Vector4 p){if(kind==9){p.x=-p.x;p.z=-p.z;}return Vector4{(mirror?-p.x:p.x)+shift,p.y,p.z};};
+''' + section("const Vector4 joints[] = {hip,chest,lfoot,rfoot,lknee,rknee,lelbow,relbow};", "const bool jointMeasured[]=") + r'''
+    assert(profile==g_fbtProfile&&offsets==g_fbtOffsets&&offsetRevision==g_fbtOffsetRevision);
+}
+static void Begin(uint64_t start,bool avatar=false){
+    g_fbtProfile=prior;saves=0;
+    if(avatar)g_fbtAuto.BeginAvatar(start,{},owner,1);
+    else g_fbtAuto.Begin(start,owner,1);
+}
+int main(){
+    owner.slot=1;owner.epoch.fill('a');
+    uint64_t start=1000;
+    for(int kind=1;kind<=9;++kind){
+        Begin(start);
+        for(unsigned i=0;i<24;++i)Step(start+i*33,kind);
+        assert(!saves&&!g_fbtAuto.count&&g_fbtProfile==prior);
+        start+=1500;
+    }
+    // A real length-only false positive: all relative segment lengths
+    // are constant during translation; no automatic save until still.
+    Begin(start);
+    for(unsigned i=0;i<30;++i){Step(start+i*33,0,false,(i%2)?.10f:0.f);assert(!saves&&g_fbtAuto.count==1);}
+    // The marker is measured in a frontal, mirrored anatomical frame.
+    // Mapping change interrupts old sample accumulation.
+    for(unsigned i=0;i<23;++i){Step(start+(30+i)*33,0,true);assert(!saves);}
+    Step(start+53*33,0,true);
+    assert(saves==1&&g_fbtAuto.status==vrfusion::FbtStatus::Ready&&g_fbtAuto.count==24);
+    assert(g_fbtProfile[0]==prior[0]&&g_fbtProfile[2]==prior[2]&&g_fbtProfile[3]==prior[3]);
+    // Unlike body-only fit, avatar fit retains the previous requirement
+    // for measured feet/ankles. Missing geometry cannot commit.
+    Begin(start+3000,true);
+    for(unsigned i=0;i<24;++i)Step(start+3000+i*33);
+    assert(!saves&&g_fbtAuto.count==0&&g_fbtProfile==prior);
+    return 0;
+}
+'''
+        with tempfile.TemporaryDirectory(prefix="vrfusion-fbt-auto-tpose-") as temp:
+            path = Path(temp)
+            source = path / "auto_tpose.cpp"
+            source.write_text(harness, encoding="utf-8")
+            binary = path / ("auto_tpose.exe" if os.name == "nt" else "auto_tpose")
+            if msvc:
+                flags = ["/nologo", "/W4", "/WX", "/std:c++17", "/EHsc", "/utf-8", "/O2", f"/I{root / 'driver_vrfusion/src'}", str(source), f"/Fe:{binary}"]
+            else:
+                flags = ["-std=c++17", "-Wall", "-Wextra", "-Werror", "-pedantic", "-O2", "-pthread", "-I", str(root / "driver_vrfusion/src"), str(source), "-o", str(binary)]
             subprocess.run([compiler, *flags], cwd=path, check=True)
             subprocess.run([binary], cwd=path, check=True)
 

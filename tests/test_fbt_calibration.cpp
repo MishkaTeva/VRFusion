@@ -3,7 +3,18 @@
 #include <limits>
 using namespace vrfusion;
 struct Point { float x,y,z,w; };
+static FbtAutoPose StandingPose() {
+    FbtAutoPose f{};
+    f.head={0,1.65f,0};
+    f.joints={{{0,.90f,0},{0,1.20f,0},{-.12f,.03f,0},{.12f,.03f,0},
+        {-.12f,.49f,0},{.12f,.49f,0},{-.46f,1.40f,0},{.46f,1.40f,0}}};
+    f.proximal={{{0,1.20f,0},{0,1.40f,0},{-.12f,.10f,0},{.12f,.10f,0},
+        {-.12f,.90f,0},{.12f,.90f,0},{-.20f,1.40f,0},{.20f,1.40f,0}}};
+    return f;
+}
 int main() {
+    const auto physical=StandingPose();
+    assert(ValidFbtAutoTpose(physical,false)&&ValidFbtAutoTpose(physical,true));
     FbtProfile p{1,2,3,4,5,6,7,8};
     assert(ParseFbtProfile("0,10,20,30,40,50,60,100", p));
     assert(p[7] == 100 && FormatFbtProfile(p) == "0,10,20,30,40,50,60,100");
@@ -18,22 +29,22 @@ int main() {
     FbtAuto cal;
     FbtLengths lengths{.20f,.30f,.15f,.15f,.40f,.35f,.28f,.30f};
     cal.Begin(1000);
-    for (int i=0;i<12;i++) assert(!cal.Observe(1000+i*33,true,lengths,p));
-    assert(!cal.Observe(1400,false,lengths,p));
+    for (int i=0;i<12;i++) assert(!cal.Observe(1000+i*33,true,lengths,p,physical));
+    assert(!cal.Observe(1400,false,lengths,p,physical));
     assert(p==saved);
-    for(int i=0;i<23;i++) assert(!cal.Observe(1433+i*33,true,lengths,p));
-    assert(cal.Observe(1433+23*33,true,lengths,p));
+    for(int i=0;i<23;i++) assert(!cal.Observe(1433+i*33,true,lengths,p,physical));
+    assert(cal.Observe(1433+23*33,true,lengths,p,physical));
     assert(cal.status==FbtStatus::Ready);
     assert(p[0]==saved[0] && p[1]==27 && p[2]==saved[2] && p[3]==saved[3] && p[4]==25 && p[5]==29 && p[6]==29 && p[7]==27);
     cal.Begin(3000); saved=p;
     lengths[6]=std::numeric_limits<float>::quiet_NaN();
-    for(int i=0;i<40;i++) assert(!cal.Observe(3000+i*33,true,lengths,p));
+    for(int i=0;i<40;i++) assert(!cal.Observe(3000+i*33,true,lengths,p,physical));
     cal.Tick(18000);
     assert(cal.status==FbtStatus::Timeout && saved==p);
     cal.Begin(20000); lengths[6]=.28f; lengths[2]=0.0f;
-    for(int i=0;i<23;i++) assert(!cal.Observe(20000+i*33,true,lengths,p));
+    for(int i=0;i<23;i++) assert(!cal.Observe(20000+i*33,true,lengths,p,physical));
     lengths[4]=.49f;
-    assert(!cal.Observe(21000,true,lengths,p));
+    assert(!cal.Observe(21000,true,lengths,p,physical));
     assert(cal.count==1 && saved==p);
 
     // Explicit, role-ordered avatar measurements. Invalid profile never mutates output.
@@ -64,19 +75,19 @@ int main() {
     FbtLengths all{.20f,.20f,.06f,.06f,.20f,.20f,.20f,.20f};
     avatar.BeginAvatar(30000, targets);
     saved=p;
-    for(int i=0;i<24;i++) assert(!avatar.Observe(30000+i*33,true,all,p,nullptr));
+    for(int i=0;i<24;i++) assert(!avatar.Observe(30000+i*33,true,all,p,physical,nullptr));
     assert(p==saved);
-    for(int i=0;i<23;i++) assert(!avatar.Observe(31000+i*33,true,all,p,&pose));
-    assert(avatar.Observe(31000+23*33,true,all,p,&pose));
+    for(int i=0;i<23;i++) assert(!avatar.Observe(31000+i*33,true,all,p,physical,&pose));
+    assert(avatar.Observe(31000+23*33,true,all,p,physical,&pose));
     assert(avatar.status==FbtStatus::Ready && p[2]==50 && p[6]==50);
     avatar.BeginAvatar(34000, limited);
-    for(int i=0;i<23;i++) assert(!avatar.Observe(34000+i*33,true,all,p,&pose));
-    assert(avatar.Observe(34000+23*33,true,all,p,&pose));
+    for(int i=0;i<23;i++) assert(!avatar.Observe(34000+i*33,true,all,p,physical,&pose));
+    assert(avatar.Observe(34000+23*33,true,all,p,physical,&pose));
     assert(avatar.status==FbtStatus::FitLimited && p[2]==0 && avatar.fit.errorPermille==10);
     auto badFit=targets; badFit[6].x=-.85f;
     saved=p;
     avatar.BeginAvatar(37000,badFit);
-    for(int i=0;i<24;i++) assert(!avatar.Observe(37000+i*33,true,all,p,&pose));
+    for(int i=0;i<24;i++) assert(!avatar.Observe(37000+i*33,true,all,p,physical,&pose));
     assert(avatar.status==FbtStatus::BadFit && avatar.fit.errorPermille>180 && p==saved);
 
     // Actual owned auto capture: identity is independent of host tick, and
@@ -87,7 +98,7 @@ int main() {
     FbtAuto owned;FbtProfile prior{1,2,3,4,5,6,7,8},ownedProfile=prior;
     const auto firstAuto=autoSeq.Next();owned.Begin(40000,owner,firstAuto);
     assert(owned.CaptureGeneration(owner)==firstAuto&&!owned.CaptureGeneration(foreign));
-    auto observe=[&](uint64_t gen,uint64_t sample,uint64_t now,const KinectActiveRoute& route){return owned.ObserveOwned(route,gen,sample,now,true,all,ownedProfile);};
+    auto observe=[&](uint64_t gen,uint64_t sample,uint64_t now,const KinectActiveRoute& route){return owned.ObserveOwned(route,gen,sample,now,true,all,ownedProfile,physical);};
     assert(!observe(firstAuto,0,40000,owner)&&!observe(firstAuto,39999,40000,owner)&&!observe(firstAuto,40001,40000,owner));
     assert(owned.count==0&&ownedProfile==prior);
     assert(!observe(firstAuto,40000,40000,owner)&&owned.count==1);
@@ -116,10 +127,72 @@ int main() {
         if(processing==115000)assert(owned.status==FbtStatus::Timeout&&ownedProfile==prior);
     }
     ownedProfile=prior;owned.BeginAvatar(120000,targets,owner,autoSeq.Next());deadlineGen=owned.generation;
-    for(unsigned i=0;i<23;++i)assert(!owned.ObserveOwned(owner,deadlineGen,120000+i*33,120005+i*33,true,all,ownedProfile,&pose));
-    assert(owned.ObserveOwned(owner,deadlineGen,120000+23*33,120005+23*33,true,all,ownedProfile,&pose));
+    for(unsigned i=0;i<23;++i)assert(!owned.ObserveOwned(owner,deadlineGen,120000+i*33,120005+i*33,true,all,ownedProfile,physical,&pose));
+    assert(owned.ObserveOwned(owner,deadlineGen,120000+23*33,120005+23*33,true,all,ownedProfile,physical,&pose));
     assert(owned.status==FbtStatus::Ready&&ownedProfile[2]==50&&ownedProfile[6]==50);
     FbtCaptureSequence exhaustedAuto{UINT64_MAX-1};assert(exhaustedAuto.Next()==UINT64_MAX&&!exhaustedAuto.Next()&&!exhaustedAuto.Next());
+
+    // Real T-pose geometry: inward/crossed/parallel elbows and horizontal
+    // thighs can have plausible stable lengths but fail the physical posture.
+    {
+        auto mirrored=physical;mirrored.mirror=true;
+        mirrored.head.x=-mirrored.head.x;
+        for(auto& q:mirrored.joints)q.x=-q.x;
+        for(auto& q:mirrored.proximal)q.x=-q.x;
+        assert(ValidFbtAutoTpose(mirrored,false));
+        assert(!CoherentFbtAutoPose(mirrored,physical,false));
+        auto feetMissing=physical;
+        feetMissing.joints[2].x=feetMissing.proximal[3].z=std::numeric_limits<float>::quiet_NaN();
+        assert(ValidFbtAutoTpose(feetMissing,false)&&!ValidFbtAutoTpose(feetMissing,true));
+        auto crossed=physical;crossed.joints[6].x=.06f;crossed.joints[7].x=-.06f;
+        auto parallel=physical;parallel.joints[7].x=-.06f;
+        auto sitting=physical;sitting.joints[4].y=.90f;sitting.joints[4].z=.41f;
+        sitting.joints[5].y=.90f;sitting.joints[5].z=.41f;
+        auto sideways=physical;
+        for(auto& q:sideways.joints){q.z=q.x;q.x=0;}
+        for(auto& q:sideways.proximal){q.z=q.x;q.x=0;}
+        auto leaning=physical;leaning.joints[1].z=.45f;leaning.proximal[0].z=.45f;
+        auto rear=physical;rear.head.x=-rear.head.x;rear.head.z=-rear.head.z;
+        for(auto& q:rear.joints){q.x=-q.x;q.z=-q.z;}
+        for(auto& q:rear.proximal){q.x=-q.x;q.z=-q.z;}
+        assert(!ValidFbtAutoTpose(rear,false)); // genuine rear, not SDK role swap
+        auto rearMirrored=rear;rearMirrored.mirror=true;rearMirrored.head.x=-rearMirrored.head.x;
+        for(auto& q:rearMirrored.joints)q.x=-q.x;
+        for(auto& q:rearMirrored.proximal)q.x=-q.x;
+        assert(!ValidFbtAutoTpose(rearMirrored,false));
+        auto swapped=physical;swapped.swapped=true;
+        auto invalid=physical;invalid.head.y=std::numeric_limits<float>::infinity();
+        FbtAuto gated;FbtProfile result=prior;
+        uint64_t start=130000;
+        for(const auto& bad:{crossed,parallel,sitting,sideways,leaning,rear,rearMirrored,swapped,invalid}){
+            assert(!ValidFbtAutoTpose(bad,false));
+            gated.Begin(start);
+            for(unsigned i=0;i<24;i++)assert(!gated.Observe(start+i*33,true,all,result,bad));
+            assert(gated.count==0&&gated.status==FbtStatus::Sampling&&result==prior);
+            start+=2000;
+        }
+        // Translating the whole valid pose leaves every measured segment
+        // length invariant; calibration must still wait for a stable window.
+        auto moved=physical;moved.head.x+=.10f;
+        for(auto& q:moved.joints)q.x+=.10f;
+        for(auto& q:moved.proximal)q.x+=.10f;
+        assert(ValidFbtAutoTpose(moved,false)&&!CoherentFbtAutoPose(moved,physical,false));
+        gated.Begin(start);
+        for(unsigned i=0;i<30;i++){
+            assert(!gated.Observe(start+i*33,true,all,result,i%2?moved:physical));
+            assert(gated.count==1&&result==prior);
+        }
+        // Changing the mirror mapping also starts a fresh window.
+        assert(!gated.Observe(start+30*33,true,all,result,mirrored)&&gated.count==1);
+        for(unsigned i=1;i<23;i++)assert(!gated.Observe(start+(30+i)*33,true,all,result,mirrored));
+        assert(gated.Observe(start+53*33,true,all,result,mirrored));
+        assert(gated.status==FbtStatus::Ready&&gated.count==24);
+        assert(result[0]==prior[0]&&result[2]==prior[2]&&result[3]==prior[3]);
+        // Foot/ankle absence does not prevent body-only auto length fitting.
+        gated.Begin(start+3000);result=prior;
+        for(unsigned i=0;i<23;i++)assert(!gated.Observe(start+3000+i*33,true,all,result,feetMissing));
+        assert(gated.Observe(start+3000+23*33,true,all,result,feetMissing)&&gated.status==FbtStatus::Ready);
+    }
 
     // Independent XYZ profile has exact 24-value format, signed cm, and bounded vector length.
     FbtOffsets offsets{};

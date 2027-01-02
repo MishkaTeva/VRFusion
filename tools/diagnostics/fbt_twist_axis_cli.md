@@ -51,6 +51,51 @@ The real estimator requires at least eight observed samples, ≥30° flexion
 sweep and ≤12° RMS hinge-axis wobble. These are engineering hypotheses, not a
 validation of biomechanics or body-tracking precision.
 
+## Independent marker workflow (optional)
+
+When you already have independent marker positions and a measured orientation
+of the proximal segment, there is no need to calculate local direction vectors
+by hand. Use the same binary with:
+
+```text
+fbt_twist_axis_cli --independent-proximal-markers < markers.txt
+```
+
+This separate opt-in mode expects a different exact header and the same scope:
+
+```text
+VRFUSION_TWIST_AXIS_MARKERS_V1
+SCOPE epoch limb hint_x hint_y hint_z
+SAMPLE epoch limb time_us proximal_x proximal_y proximal_z hinge_x hinge_y hinge_z distal_x distal_y distal_z qw qx qy qz
+```
+
+The example shows the field grammar, not measured data. For an elbow the
+three independent markers are proximal (shoulder), hinge (elbow), distal
+(wrist); for a knee, hip, knee and ankle. All three are in metres, within
+±1000 m, in the same declared right-handed world frame for that observation.
+The independently measured quaternion is **wxyz, proximal-local → world**.
+Its squared norm must be within 0.001 of 1 before normalization. Maintain
+one consistent proximal-local axis convention and anatomical sign hint for
+the entire sweep. Neither positions nor orientation may be reconstructed
+from the solved VRFusion pose; this would make the validation circular.
+
+The helper subtracts `hinge - proximal` and `distal - hinge` as world
+displacements, then inverse-rotates both into the proximal frame. Translation
+does not enter the calculation. The original L1 estimator and all sample,
+sweep, wobble and sign gates remain exactly the same (including the 5 cm
+minimum length and observable bend). A malformed, short or unobservable
+sample rejects the whole sweep. The same 8–128 rows, epoch, limb, strictly
+increasing relative microseconds, single spaces and terminated LF/CRLF rules
+apply. Use existing independent observations; this tool does not instruct a
+person to move into an unsafe or unobserved region.
+
+Only aggregate proximal-axis/sweep/wobble/count output is returned on
+acceptance, with `scope: "explicit_independent_proximal_markers"`; raw
+markers, orientation, epoch and limb are never echoed. The original direction
+mode/header/output schema are unchanged. This is mathematical advisory
+evidence only, not verified anatomy, physical calibration, visual comfort or
+a runtime tracker adjustment.
+
 ## Output
 
 Exactly one JSON line. Exit 0: accepted model candidate with the aggregate

@@ -9,6 +9,11 @@
     <string name="video_waiting">Ожидание видео</string>
     <string name="button_center">Центр</string>
     <string name="button_mic">Микрофон</string>
+    <string name="button_playback_unmuted">Звук: разрешён</string>
+    <string name="button_playback_local">Звук: лок. выкл.</string>
+    <string name="button_playback_remote">Звук: выкл. ПК</string>
+    <string name="button_playback_both">Звук: лок.+ПК</string>
+    <string name="button_playback_zero">Звук: 0%</string>
     <string name="button_hud">Скрыть HUD</string>
     <string name="button_flip">Разворот 0°</string>
     <string name="button_lenses">Настройки</string>
@@ -105,6 +110,7 @@
     <string name="ui_hud_scale">Размер HUD</string>
     <string name="ui_playback_section">ЗВУК VRFUSION</string>
     <string name="ui_playback_local_mute">Отключить звук VRFusion локально</string>
+    <string name="ui_playback_clear_local_mute">Снять локальное отключение звука</string>
     <string name="ui_playback_gain">Громкость звука VRFusion</string>
     <string name="ui_playback_gain_value">%1$d%%</string>
     <string name="ui_playback_gain_hint">Только громкость воспроизведения VRFusion; 0% отключает звук. Локальное отключение и отключение с ПК сохраняются. Системная громкость и микрофон не меняются; сброс при перезапуске процесса, если не включено запоминание.</string>
@@ -424,4 +430,9 @@
     <string name="ui_language_russian">Русский</string>
     <string name="ui_language_selected">При следующем открытии: %1$s</string>
     <string name="ui_language_hint">Выбор доступен без активной сессии. Переоткройте приложение. Подключённая панель ПК может изменить сохранённый язык, как и раньше.</string>
+    <string name="display_reset_title">Проверка сброса настроек экрана</string>
+    <string name="display_reset_effects">Подтверди, только если хочешь восстановить указанные ниже настройки. Будут сохранены значения по умолчанию, отключено затемнение и отправлены запросы: выключить камеру, обнулить сдвиг глаз на ПК (пиксели источника, не физический IPD) и отцентрировать обзор в текущем сеансе, если он доступен. Выполнение запросов на ПК не подтверждается. Автоматической отмены нет.</string>
+    <string name="display_reset_transition">%1$s: %2$s → %3$s</string>
+    <string name="display_reset_confirm">Сбросить настройки</string>
+    <string name="display_reset_stale">Подтверждение устарело или сеанс/настройки изменились. Открой сброс ещё раз; сброс не выполнен.</string>
 </resources>

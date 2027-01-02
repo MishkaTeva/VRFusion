@@ -40,6 +40,8 @@ static void Interrupt(int kind) {
 PREAMBLE = r"""
 #include <cstdio>
 #include <optional>
+#include <mutex>
+#include "floor_geometry.h"
 #include "kinect_body_selection.h"
 #include "latency_alignment.h"
 #include "chair_sit_guard.h"
@@ -48,6 +50,11 @@ PREAMBLE = r"""
 // but only body ownership invalidation retires the qualified reference.
 static vrfusion_fbt::ChairSitSessionTracker chairSitSession;
 static void resetChairSit(){chairSitSession.Reset();}
+// Exercise actual recenter retirement in the same production loss blocks.
+static std::mutex g_kinectSensorMutex;
+static vrfusion::KinectRecenterSample g_kinectCenterObservation;
+static vrfusion::KinectActiveRoute recenterRoute;
+""" + section("static void RetireKinectCenterObservation()", "static vrfusion::ElbowPreviewLease") + r"""
 namespace vrfusion { enum class KinectAcquisition { ReadFailed, Timeout, WaitFailed }; }
 constexpr int WAIT_TIMEOUT=2;
 struct Stub {
@@ -89,6 +96,9 @@ int main() {
     g_optInCoupledHandsGuard=true;
     constexpr auto measured=NUI_SKELETON_POSITION_TRACKED, inferred=NUI_SKELETON_POSITION_INFERRED;
     int failures=0;
+    recenterRoute.slot=1;recenterRoute.epoch.fill('a');
+    const float plane[4]={0,1,0,1};
+    const auto floorBasis=vrfusion::KinectFloorBasis::FromPlane(plane);
     for(int kind=0;kind<12;++kind) {
         coupledHandsGuard.Reset();
         chairSitSession.Reset();
@@ -106,6 +116,8 @@ int main() {
         if(std::fabs(chairSitSession.standingHeadM-1.70)>1e-9||!chairSitSession.guard.IsChairSitActive())return 27;
         elbowRetireCalls=0;soleRetireCalls=0;depthPairRetireCalls=0;leftElbow={};rightElbow={};
         shadowTiltBefore=shadowTiltAtReceipt=g_kinectTiltMailbox.current=1;
+        if(!g_kinectCenterObservation.Observe(recenterRoute,1,1,false,100,100,100,1,floorBasis,true,{0,.4f,2},{0,.4f,2})||
+           !g_kinectCenterObservation.Read(recenterRoute,1,false,100))return 31;
         vrfusion::KinectAlignmentFrameFence frames;
         vrfusion::KinectBodySelection bodies;
         using Frame=std::array<vrfusion::KinectBodyCandidate,2>;
@@ -139,8 +151,10 @@ int main() {
             shadowTiltAtReceipt=g_kinectTiltMailbox.current=1;
         }
         if(kind<4||kind==9||kind==10){
+            if(g_kinectCenterObservation.Read(recenterRoute,1,false,133))return 32;
             if(!elbowRetireCalls||!soleRetireCalls||!depthPairRetireCalls||leftElbow.adaptive||rightElbow.adaptive||!leftElbow.disableCalls||!rightElbow.disableCalls)return 25;
         }else if(kind==11){
+            if(!g_kinectCenterObservation.Read(recenterRoute,1,false,133))return 33;
             if(elbowRetireCalls||soleRetireCalls||!leftElbow.adaptive||!rightElbow.adaptive||leftElbow.disableCalls||rightElbow.disableCalls)return 26;
         }
         if(kind<4){

@@ -68,6 +68,91 @@ void world_transform_and_quaternion_sign(){
     const auto expected=transform.Point(pivot);
     close(result.candidate->stationaryPivot.x,expected.x);close(result.candidate->stationaryPivot.y,expected.y);close(result.candidate->stationaryPivot.z,expected.z);
 }
+n::ComparisonResult compare(const std::vector<n::Sample>& samples,double saved,double draft){
+    return n::CompareFixedOffsets(samples.data(),samples.size(),saved,draft);
+}
+n::FixedResidual analyticResidual(const std::vector<n::Sample>& actual,double d){
+    // Independent analytic matrix oracle, centering the marker differences
+    // directly in world coordinates instead of the solver's U/V branch model.
+    const auto predicted=trace(d);
+    assert(actual.size()==predicted.size());
+    std::vector<n::Point> differences;
+    n::Point mean{0,0,0};
+    for(std::size_t i=0;i<actual.size();++i){
+        const auto a=actual[i].eye,b=predicted[i].eye;
+        differences.push_back({a.x-b.x,a.y-b.y,a.z-b.z});
+        mean.x+=(a.x-b.x)/double(actual.size());
+        mean.y+=(a.y-b.y)/double(actual.size());
+        mean.z+=(a.z-b.z)/double(actual.size());
+    }
+    double sum=0.,maximum=0.;
+    for(const auto& v:differences){
+        const double r=std::hypot(v.x-mean.x,v.y-mean.y,v.z-mean.z);
+        sum+=r*r;maximum=std::max(maximum,r);
+    }
+    const double rms=std::sqrt(sum/double(actual.size()));
+    return {rms,maximum,rms<=n::kMaxRmsMetres&&maximum<=n::kMaxResidualMetres};
+}
+void fixed_comparison(){
+    const auto matches=[](const n::FixedResidual& actual,const n::FixedResidual& expected){
+        close(actual.rmsResidualMetres,expected.rmsResidualMetres);
+        close(actual.maxResidualMetres,expected.maxResidualMetres);
+        assert(actual.passesModelLimits==expected.passesModelLimits);
+    };
+    for(double trueD:{0.,.005,.019,.02,.021,.09,.18,.25}){
+        const auto samples=trace(trueD,true);
+        for(double saved:{0.,.019,.02,.021,.18,.25}){
+            const auto result=compare(samples,saved,trueD);
+            assert(result.status==n::Status::Accepted&&result.comparison);
+            matches(result.comparison->saved,analyticResidual(samples,saved));
+            matches(result.comparison->draft,analyticResidual(samples,trueD));
+            assert(result.comparison->draft.passesModelLimits);
+        }
+    }
+    auto actual=trace(.09);
+    const auto better=compare(actual,.18,.09);
+    assert(better.comparison&&!better.comparison->saved.passesModelLimits&&better.comparison->draft.passesModelLimits);
+    const auto worse=compare(actual,.09,.18);
+    assert(worse.comparison&&worse.comparison->saved.passesModelLimits&&!worse.comparison->draft.passesModelLimits);
+    matches(worse.comparison->saved,better.comparison->draft);
+    matches(worse.comparison->draft,better.comparison->saved);
+    const auto bothBad=compare(actual,.18,.25);
+    assert(bothBad.comparison&&!bothBad.comparison->saved.passesModelLimits&&!bothBad.comparison->draft.passesModelLimits);
+    const auto same=compare(actual,.18,.18);
+    assert(same.comparison&&same.comparison->saved.rmsResidualMetres==same.comparison->draft.rmsResidualMetres);
+    assert(same.comparison->saved.maxResidualMetres==same.comparison->draft.maxResidualMetres);
+    // Limits are conjunctive: a low aggregate RMS cannot hide one bad sample.
+    auto outlier=trace(.09);
+    outlier[4].eye.y+=.012;
+    const auto spike=compare(outlier,.09,.09);
+    assert(spike.comparison&&spike.comparison->saved.rmsResidualMetres<n::kMaxRmsMetres&&
+           spike.comparison->saved.maxResidualMetres>n::kMaxResidualMetres&&!spike.comparison->saved.passesModelLimits);
+    const auto rotation=*c::TaggedQuat<c::OpenVrWorld,c::OpenVrWorld>::FromAxisAngle({.3,.8,-.4},c::Radians{1.2});
+    const auto transform=*c::RigidTransform<c::OpenVrWorld,c::OpenVrWorld>::FromParts(rotation,{45.,-30.,70.});
+    for(auto& row:actual){
+        row.eye=transform.Point(row.eye);row.torso=transform.Point(row.torso);
+        const auto qRotated=*rotation.Compose(row.orientation);
+        row.orientation=*Q::FromComponents(-qRotated.w(),-qRotated.x(),-qRotated.y(),-qRotated.z());
+    }
+    const auto transformed=compare(actual,.18,.09);
+    assert(transformed.comparison);
+    matches(transformed.comparison->saved,better.comparison->saved);
+    matches(transformed.comparison->draft,better.comparison->draft);
+    auto malformed=actual;
+    malformed[1].time=malformed[0].time;
+    const auto reject=[](const n::ComparisonResult& r,n::Status reason){assert(r.status==reason&&!r.comparison);};
+    reject(compare(malformed,.09,.18),n::Status::InvalidInput);
+    malformed=actual;malformed[1].time.epoch++;
+    reject(compare(malformed,.09,.18),n::Status::InvalidInput);
+    malformed=actual;malformed[1].torso.x+=.04;
+    reject(compare(malformed,.09,.18),n::Status::MovingTorso);
+    malformed=actual;for(auto& row:malformed)row.orientation=q(0,0);
+    reject(compare(malformed,.09,.18),n::Status::InsufficientExcitation);
+    reject(compare(actual,-.001,.18),n::Status::OutOfRange);
+    reject(compare(actual,.09,.251),n::Status::OutOfRange);
+    reject(compare(actual,std::numeric_limits<double>::quiet_NaN(),.18),n::Status::InvalidInput);
+    reject(compare(actual,.09,std::numeric_limits<double>::infinity()),n::Status::InvalidInput);
+}
 void refusal(){
     auto original=trace(.09),s=original;
     const auto reject=[](const std::vector<n::Sample>& samples,n::Status reason){const auto r=fit(samples);assert(r.status==reason&&!r.candidate);};
@@ -115,10 +200,12 @@ void refusal(){
         assert(n::detail::FitBranch(band8.data(),band8.size(),true,0.).excited);
         assert(!n::detail::FitBranch(band8.data(),band8.size(),false,0.).excited);
         reject(band8,n::Status::InsufficientExcitation);
+        const auto fixed=compare(band8,.01,.09);
+        assert(fixed.status==n::Status::InsufficientExcitation&&!fixed.comparison);
         const auto band12=fit(makeBand(12));
         assert(band12.status==n::Status::Accepted&&band12.candidate);
         close(band12.candidate->neckOffsetMetres,.09);
     }
 }
 }
-int main(){known_offsets();world_transform_and_quaternion_sign();refusal();}
+int main(){known_offsets();world_transform_and_quaternion_sign();refusal();fixed_comparison();}

@@ -9,6 +9,11 @@
     <string name="video_waiting">Waiting for video</string>
     <string name="button_center">Center</string>
     <string name="button_mic">Mic</string>
+    <string name="button_playback_unmuted">Sound: unmuted</string>
+    <string name="button_playback_local">Sound: local mute</string>
+    <string name="button_playback_remote">Sound: PC mute</string>
+    <string name="button_playback_both">Sound: local+PC</string>
+    <string name="button_playback_zero">Sound: 0%</string>
     <string name="button_hud">Hide HUD</string>
     <string name="button_flip">Yaw 0°</string>
     <string name="button_lenses">Settings</string>
@@ -105,6 +110,7 @@
     <string name="ui_hud_scale">HUD size</string>
     <string name="ui_playback_section">VRFUSION PLAYBACK</string>
     <string name="ui_playback_local_mute">Mute VRFusion playback locally</string>
+    <string name="ui_playback_clear_local_mute">Clear local playback mute</string>
     <string name="ui_playback_gain">VRFusion playback volume</string>
     <string name="ui_playback_gain_value">%1$d%%</string>
     <string name="ui_playback_gain_hint">Only this app’s playback attenuation; 0% is effective mute. PC mute and local mute still apply. No system volume or microphone change; resets on process restart unless saved below.</string>
@@ -424,4 +430,9 @@
     <string name="ui_language_russian">Русский</string>
     <string name="ui_language_selected">Saved for next opening: %1$s</string>
     <string name="ui_language_hint">Change while idle. Reopen the app to apply. The connected Control Center may override the saved language as before.</string>
+    <string name="display_reset_title">Review display reset</string>
+    <string name="display_reset_effects">Confirm only if you want to restore the requested settings shown below. This saves defaults, clears the shade and requests camera Off, PC eye shift 0 (source pixels, not biometric IPD) and recentering in the current session when available. It does not confirm PC acceptance. No automatic undo.</string>
+    <string name="display_reset_transition">%1$s: %2$s → %3$s</string>
+    <string name="display_reset_confirm">Restore defaults</string>
+    <string name="display_reset_stale">Reset review expired or settings/session changed. Open Reset again; nothing was reset.</string>
 </resources>

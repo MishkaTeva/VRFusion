@@ -96,6 +96,21 @@ impl RadarTexture {
         }
     }
 
+    /// Suppression-only check after the other overlays' potentially blocking
+    /// backend work. Never renew a receipt, upload or show a texture here.
+    /// False means no confirmed current visibility, not proof of compositor
+    /// suppression when Hide/Clear fails.
+    pub(super) fn finish_frame(&mut self,vr:&impl TextureBackend,handle:u64,current:impl FnOnce()->bool)->bool{
+        if !self.sync_generation(vr,handle){return false;}
+        if (self.hide_pending||self.clear_pending)&&!self.suppress_pending(vr,handle){return false;}
+        // Sample freshness after any suppression calls; another layer or
+        // deferred Hide/Clear may have consumed the remaining receipt time.
+        if !current()||!self.generation_current(vr){
+            self.retire(vr,handle);return false;
+        }
+        self.confirmed_visible(vr)
+    }
+
     #[cfg(test)]
     pub(super) fn update(
         &mut self,
@@ -337,6 +352,44 @@ mod tests {
         fake.clear_error.set(0);
         assert!(tick(&mut s,&fake,0.9).contains(&"upload"));
         assert!(s.visible);
+    }
+
+    #[test]
+    fn final_suppression_retries_pending_hide_clear_without_upload_even_if_current(){
+        let fake=Fake::default();let mut s=RadarTexture::default();
+        assert_eq!(tick(&mut s,&fake,0.9),["upload","alpha","show"]);
+        fake.events.borrow_mut().clear();
+        fake.hide_error.set(23);fake.clear_error.set(24);
+        assert!(!s.finish_frame(&fake,1,||false));
+        assert_eq!(*fake.events.borrow(),["hide","alpha","clear"]);assert!(!s.confirmed_visible(&fake));
+        fake.events.borrow_mut().clear();
+        // Rechecking a fault is not permission to rebuild an otherwise
+        // fresh or static image on this suppression-only path.
+        assert!(!s.finish_frame(&fake,1,||true));
+        assert_eq!(*fake.events.borrow(),["hide","alpha","clear"]);
+        fake.hide_error.set(0);fake.events.borrow_mut().clear();
+        assert!(!s.finish_frame(&fake,1,||true));
+        assert_eq!(*fake.events.borrow(),["hide","clear"]);
+        fake.clear_error.set(0);fake.events.borrow_mut().clear();
+        assert!(!s.finish_frame(&fake,1,||true));
+        assert_eq!(*fake.events.borrow(),["clear"]);
+        fake.events.borrow_mut().clear();
+        assert!(!s.finish_frame(&fake,1,||true));assert!(fake.events.borrow().is_empty());
+        assert_eq!(s.uploads,1);
+        assert_eq!(tick(&mut s,&fake,0.9),["upload","alpha","show"]);
+    }
+
+    #[test]
+    fn final_generation_change_during_suppression_is_retried_without_confirmation(){
+        let fake=Fake::default();let mut s=RadarTexture::default();tick(&mut s,&fake,0.9);
+        fake.events.borrow_mut().clear();fake.generation.set(1);fake.bump_on.set(Some("hide"));
+        assert!(!s.finish_frame(&fake,1,||true));
+        assert_eq!(*fake.events.borrow(),["hide","alpha","clear"]);assert!(!s.confirmed_visible(&fake));
+        fake.events.borrow_mut().clear();
+        assert!(!s.finish_frame(&fake,1,||true));assert_eq!(*fake.events.borrow(),["hide","clear"]);
+        fake.events.borrow_mut().clear();
+        assert!(!s.finish_frame(&fake,1,||true));assert!(fake.events.borrow().is_empty());
+        assert_eq!(tick(&mut s,&fake,0.9),["upload","alpha","show"]);
     }
 
     #[test]

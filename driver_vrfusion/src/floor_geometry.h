@@ -4,7 +4,9 @@
 #include <cstddef>
 #include <cstring>
 #include <cstdint>
+#include <optional>
 #include "coordinate_frames.h"
+#include "kinect_sensor_selection.h"
 
 namespace vrfusion {
 constexpr int kMaxFloorAgeMs = 1000;
@@ -119,6 +121,42 @@ inline bool KinectCenterDepth(const KinectFloorBasis& basis,FloorVec3 rawHead,fl
     if(!std::isfinite(z)||z<=.5f)return false;
     depth=z;return true;
 }
+
+// Explicit recenter is a user action, not an instruction to reuse the last
+// remembered depth. All evidence belongs to one selected sensor/body and
+// stable floor/tilt generation. Caller serializes observation and command.
+class KinectRecenterSample {
+    KinectActiveRoute route_{};
+    std::optional<std::uint64_t> tilt_;
+    std::uint64_t sampleMs_=0, floorMs_=0;
+    float center_=0.f;
+    bool seated_=false;
+public:
+    static constexpr std::uint64_t kFreshMs=250;
+    void Retire() {*this={};}
+    bool Observe(const KinectActiveRoute& route,std::uint32_t person,
+                 std::optional<std::uint64_t> tilt,bool seated,
+                 std::uint64_t sampleMs,std::uint64_t nowMs,
+                 std::uint64_t floorMs,std::optional<std::uint64_t> floorTilt,
+                 const KinectFloorBasis& basis,bool rawTracked,
+                 FloorVec3 rawHead,FloorVec3 selectedHead) {
+        Retire();
+        float rawDepth=0.f, selectedDepth=0.f;
+        if(!route.slot||!person||!tilt||tilt!=floorTilt||!basis.measured||!rawTracked||
+           !RadarSampleFresh(sampleMs,nowMs,kFreshMs)||!RadarSampleFresh(floorMs,sampleMs,kMaxFloorAgeMs)||
+           !RadarSampleFresh(floorMs,nowMs,kMaxFloorAgeMs)||
+           !KinectCenterDepth(basis,rawHead,rawDepth)||!KinectCenterDepth(basis,selectedHead,selectedDepth)||
+           rawDepth>kMaxKinectFloorDistanceM||selectedDepth>kMaxKinectFloorDistanceM)return false;
+        route_=route;tilt_=tilt;sampleMs_=sampleMs;floorMs_=floorMs;center_=selectedDepth;seated_=seated;
+        return true;
+    }
+    std::optional<float> Read(const KinectActiveRoute& route,std::optional<std::uint64_t> tilt,
+                              bool seated,std::uint64_t nowMs) const {
+        if(!route.slot||!(route==route_)||!tilt||tilt!=tilt_||seated!=seated_||
+           !RadarSampleFresh(sampleMs_,nowMs,kFreshMs)||!RadarSampleFresh(floorMs_,nowMs,kMaxFloorAgeMs))return {};
+        return center_;
+    }
+};
 
 // Differentiate consecutive measured raw head samples, then rotate the
 // velocity vector into the current level frame. Do not differentiate centerZ,

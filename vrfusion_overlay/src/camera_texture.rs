@@ -43,6 +43,30 @@ impl CameraTexture {
         self.accepted=None;self.shown_status=None;self.texture.retire(vr,handle);
     }
 
+    /// Retire real pixels or an obsolete synthetic status after late sibling
+    /// backend work, without rebuilding a frame or changing receipt chronology.
+    pub(super) fn finish_frame(&mut self,vr:&impl TextureBackend,handle:u64,scope:Option<Scope>,
+                              mut clock:impl FnMut()->Instant)->bool{
+        let owner=self.scope;let accepted=self.accepted;let status=self.shown_status;
+        let receipt=self.high_received;let last=&mut self.last_now;
+        let current=||{
+            let now=clock();
+            if !monotonic(last,now){return false;}
+            let scope=scope.filter(|s|s.epoch&1!=0&&s.enabled<=now);
+            if scope!=owner{return false;}
+            match (scope,accepted,status){
+                (Some(s),Some(received),None)=>camera_frame_current(received,s.enabled,now),
+                (Some(s),None,Some(kind))=>MissingImage::observe(s.enabled,receipt,now)==Some(kind),
+                // No owned presentation. If any backend pixels survived a
+                // failure, retry suppression rather than trust them.
+                _=>false,
+            }
+        };
+        let visible=self.texture.finish_frame(vr,handle,current);
+        if !visible{self.accepted=None;self.shown_status=None;}
+        visible
+    }
+
     pub(super) fn update(
         &mut self,vr:&impl TextureBackend,handle:u64,scope:Option<Scope>,
         frame:Option<Frame<'_>>,mut clock:impl FnMut()->Instant,
@@ -285,6 +309,61 @@ mod tests{
         assert!(!vr.take().contains(&"upload"));assert!(cam.accepted.is_none());
         cam.update(&vr,1,Some(scope),Some(frame(1,4,at(201))),||at(201));
         assert!(vr.take().contains(&"show"));assert_eq!(cam.accepted,Some(at(201)));
+    }
+
+    #[test]
+    fn final_camera_receipt_expiry_retires_only_old_image_and_preserves_high_water(){
+        let t=Instant::now();let at=|ms|t+Duration::from_millis(ms);
+        let vr=Mock::default();let mut cam=CameraTexture::default();let scope=Scope{epoch:1,enabled:t};
+        cam.update(&vr,1,Some(scope),Some(frame(1,1,t)),||t);vr.take();
+        cam.finish_frame(&vr,1,Some(scope),||at(499));assert!(vr.take().is_empty());
+        assert_eq!(cam.accepted,Some(t));
+        cam.finish_frame(&vr,1,Some(scope),||at(500));assert_eq!(vr.take(),["hide","clear"]);
+        assert!(cam.accepted.is_none()&&cam.shown_status.is_none());assert_eq!(cam.high_sequence,1);
+        cam.finish_frame(&vr,1,Some(scope),||at(501));assert!(vr.take().is_empty());
+        // Final sweep cannot upload stale or synthetic pixels; next update
+        // may show the static reason or a truly new sample.
+        cam.update(&vr,1,Some(scope),Some(frame(1,1,at(501))),||at(501));assert!(vr.take().is_empty());
+        cam.update(&vr,1,Some(scope),Some(frame(1,2,at(502))),||at(502));assert!(vr.take().contains(&"show"));
+        cam.finish_frame(&vr,1,Some(scope),||at(501));assert_eq!(vr.take(),["hide","clear"]);
+        assert_eq!(cam.high_sequence,2);assert!(cam.accepted.is_none());
+    }
+
+    #[test]
+    fn final_static_card_is_scoped_and_reason_transition_never_uploads(){
+        use MissingImage::*;
+        let t=Instant::now();let at=|ms|t+Duration::from_millis(ms);
+        let vr=Mock::default();let mut cam=CameraTexture::default();let a=Scope{epoch:1,enabled:t};
+        cam.update(&vr,1,Some(a),None,||at(500));assert_eq!(cam.shown_status,Some(FirstFrame));vr.take();
+        cam.finish_frame(&vr,1,Some(a),||at(2000));assert!(vr.take().is_empty());assert_eq!(cam.shown_status,Some(FirstFrame));
+        // A new/disabled enable epoch cannot inherit any prior card, even
+        // if the renderer hasn't processed a replacement frame.
+        let b=Scope{epoch:3,enabled:at(2000)};
+        cam.finish_frame(&vr,1,Some(b),||at(2000));assert_eq!(vr.take(),["hide","clear"]);assert!(cam.shown_status.is_none());
+        cam.update(&vr,1,Some(b),Some(frame(3,1,at(2200))),||at(2200));vr.take();
+        vr.gen.set(1);cam.sync_generation(&vr,1);vr.take();
+        cam.update(&vr,1,Some(b),None,||at(2600));assert_eq!(cam.shown_status,Some(FreshFrame));vr.take();
+        cam.finish_frame(&vr,1,Some(b),||at(2699));assert!(vr.take().is_empty());
+        cam.finish_frame(&vr,1,Some(b),||at(2700));assert_eq!(vr.take(),["hide","clear"]);
+        assert!(cam.shown_status.is_none());
+        cam.update(&vr,1,Some(b),None,||at(2701));assert_status_upload(&vr,ExpiredReceipt);vr.take();
+        cam.finish_frame(&vr,1,None,||at(2701));assert_eq!(vr.take(),["hide","clear"]);
+    }
+
+    #[test]
+    fn final_camera_pending_clear_and_gpu_retirement_do_not_revive_pixels(){
+        let t=Instant::now();let at=|ms|t+Duration::from_millis(ms);
+        let vr=Mock::default();let mut cam=CameraTexture::default();let scope=Scope{epoch:1,enabled:t};
+        cam.update(&vr,1,Some(scope),Some(frame(1,1,t)),||t);vr.take();
+        vr.gen.set(1);vr.fail_clear.set(true);
+        cam.finish_frame(&vr,1,Some(scope),||at(1));assert_eq!(vr.take(),["hide","clear"]);
+        assert!(cam.accepted.is_none()&&!cam.texture.confirmed_visible(&vr));assert_eq!(cam.high_sequence,1);
+        cam.finish_frame(&vr,1,Some(scope),||at(2));assert_eq!(vr.take(),["clear"]);
+        vr.fail_clear.set(false);
+        cam.finish_frame(&vr,1,Some(scope),||at(3));assert_eq!(vr.take(),["clear"]);
+        cam.finish_frame(&vr,1,Some(scope),||at(4));assert!(vr.take().is_empty());
+        cam.update(&vr,1,Some(scope),Some(frame(1,2,at(4))),||at(4));
+        assert_eq!(vr.take(),["upload","alpha","show"]);
     }
 
     #[test]
